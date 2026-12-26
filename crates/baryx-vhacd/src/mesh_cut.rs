@@ -29,6 +29,7 @@ const MAX_INPUT_TRIANGLES: usize = 1 << 20;
 const EXACT_SAMPLE_BUDGET: usize = 96;
 const FAST_SAMPLE_BUDGET: usize = 24;
 const NEIGHBOR_K: usize = 12;
+const CUT_EPS: f64 = 1.0e-6;
 
 #[derive(Clone, Copy)]
 struct CutContext {
@@ -2105,7 +2106,7 @@ fn clip_and_split_indexed(
     extent: f64,
     cap_boundaries: bool,
 ) -> Option<(Vec<IndexedMesh>, Vec<IndexedMesh>)> {
-    let eps = 1.0e-6 * extent;
+    let eps = CUT_EPS * extent;
     let mut dists = Vec::with_capacity(mesh.verts.len());
     let mut any_neg = false;
     let mut any_pos = false;
@@ -2408,7 +2409,7 @@ impl MeshPart {
 /// geometry still cannot be enclosed in a 3D hull.
 fn build_parts_retaining_all(
     comps: Vec<IndexedMesh>,
-    depth: u32,
+    depth_at: impl Fn(usize) -> u32,
     global_diag: f64,
     sample_budget: usize,
     hull_vert_cap: usize,
@@ -2418,13 +2419,13 @@ fn build_parts_retaining_all(
     let mut buildable: Vec<MeshPart> = Vec::with_capacity(comps.len());
     let mut unbuildable: Vec<IndexedMesh> = Vec::new();
 
-    for comp in comps {
+    for (i, comp) in comps.into_iter().enumerate() {
         if comp.tris.is_empty() {
             continue;
         }
         match MeshPart::try_build(
             comp,
-            depth,
+            depth_at(i),
             global_diag,
             sample_budget,
             hull_vert_cap,
@@ -2435,7 +2436,7 @@ fn build_parts_retaining_all(
         }
     }
 
-    let rebuild = |mesh: IndexedMesh| -> Option<MeshPart> {
+    let rebuild = |mesh: IndexedMesh, depth: u32| -> Option<MeshPart> {
         if allow_aabb_fallback {
             MeshPart::build_with_aabb_fallback(
                 mesh,
@@ -2466,7 +2467,7 @@ fn build_parts_retaining_all(
         for extra in iter {
             combined = merge_two_indexed(&combined, &extra);
         }
-        return Some(vec![rebuild(combined)?]);
+        return Some(vec![rebuild(combined, depth_at(0))?]);
     }
 
     for extra in unbuildable {
@@ -2481,7 +2482,7 @@ fn build_parts_retaining_all(
         let mut absorbed = false;
         for (_, idx) in order {
             let combined = merge_two_indexed(&buildable[idx].mesh, &extra);
-            if let Some(rebuilt) = rebuild(combined) {
+            if let Some(rebuilt) = rebuild(combined, buildable[idx].depth) {
                 buildable[idx] = rebuilt;
                 absorbed = true;
                 break;
@@ -2534,13 +2535,29 @@ fn candidate_planes_for_part(mesh: &IndexedMesh, extent: f64) -> Vec<CutPlane> {
             n.z
         };
         let cn = if lead < 0.0 { -n } else { n };
-        if dirs.iter().any(|&d| abs_f64(d.dot(cn)) > 0.999) {
+        if dirs.iter().any(|&d| abs_f64(d.dot(cn)) > 1.0 - 1.0e-10) {
             return;
         }
         dirs.push(cn);
     };
 
-    for dir in basis.axes {
+    // Equal principal moments do not define a stable in-plane direction. Project
+    // the coordinate axes onto that eigenspace instead of amplifying f32 noise.
+    let mut axes = basis.axes;
+    for (i, j, k) in [(0, 1, 2), (1, 2, 0)] {
+        if abs_f64(basis.values[i] - basis.values[j]) <= 1.0e-6 * basis.values[0] {
+            let n = axes[k];
+            let seed = if abs_f64(n.x) < 0.9 {
+                DVec3::X
+            } else {
+                DVec3::Y
+            };
+            axes[i] = (seed - n * seed.dot(n)).normalize_or_zero();
+            axes[j] = n.cross(axes[i]);
+            break;
+        }
+    }
+    for dir in axes {
         push_dir(dir);
     }
     // Add 45° diagonal bisectors when eigenvalues tie (symmetric torus / bowl / X-cross).
@@ -2549,14 +2566,26 @@ fn candidate_planes_for_part(mesh: &IndexedMesh, extent: f64) -> Vec<CutPlane> {
         let vb = basis.values[j];
         let mx = max_f64(abs_f64(va), abs_f64(vb));
         if mx > 0.0 && abs_f64(va - vb) <= 0.15 * mx {
-            push_dir((basis.axes[i] + basis.axes[j]) * FRAC_1_SQRT_2);
-            push_dir((basis.axes[i] - basis.axes[j]) * FRAC_1_SQRT_2);
+            push_dir((axes[i] + axes[j]) * FRAC_1_SQRT_2);
+            push_dir((axes[i] - axes[j]) * FRAC_1_SQRT_2);
         }
     }
 
     let mut out: Vec<CutPlane> = Vec::with_capacity(28);
     let min_span = 1.0e-4 * extent;
 
+    // Actual flat faces remain available after a rotation, even when the
+    // principal axes of a partially cut component no longer follow its walls.
+    let area_sum: f64 = dtris
+        .iter()
+        .map(|&[a, b, c]| (b - a).cross(c - a).length())
+        .sum();
+    for &[a, b, c] in &dtris {
+        let cross = (b - a).cross(c - a);
+        if cross.length() > 0.02 * area_sum {
+            push_dir(cross);
+        }
+    }
     for n in dirs {
         let mut lo = f64::MAX;
         let mut hi = f64::MIN;
@@ -2685,7 +2714,7 @@ fn eval_split_parts(
     )?;
     let mut children = build_parts_retaining_all(
         neg_comps,
-        part.depth + 1,
+        |_| part.depth + 1,
         ctx.global_diag,
         sample_budget,
         hull_vert_cap,
@@ -2694,7 +2723,7 @@ fn eval_split_parts(
     )?;
     let pos_children = build_parts_retaining_all(
         pos_comps,
-        part.depth + 1,
+        |_| part.depth + 1,
         ctx.global_diag,
         sample_budget,
         hull_vert_cap,
@@ -2736,6 +2765,7 @@ fn mcts_select_cut(
     }
 
     let root_vol = root_part.hull_volume;
+    let volume_tol = 1.0e-6 * root_vol;
     let max_depth = params.mcts_max_depth.max(1);
     let iterations = params.mcts_iterations.max(1) as usize;
     let threshold = params.hausdorff_threshold;
@@ -2919,8 +2949,9 @@ fn mcts_select_cut(
                             || (abs_f64(cand_score - br) <= 1.0e-6
                                 && (imm_worst < bw - 1.0e-6
                                     || (abs_f64(imm_worst - bw) <= 1.0e-6
-                                        && (imm_vol < bv - 1.0e-6
-                                            || (abs_f64(imm_vol - bv) <= 1.0e-6 && r_idx < bi)))))
+                                        && (imm_vol < bv - volume_tol
+                                            || (abs_f64(imm_vol - bv) <= volume_tol
+                                                && r_idx < bi)))))
                     }
                 };
                 if replace {
@@ -3195,11 +3226,29 @@ fn merge_mesh_parts(
 
 fn cook_mesh_part(
     part: &MeshPart,
-    center: DVec3,
+    restore: impl Fn(DVec3) -> DVec3,
     params: &VhacdParams,
 ) -> Result<ConvexHull3d, PhysicsError> {
     let radius = flush_subnormal_f32(params.convex_radius);
-    let world_pts: Vec<DVec3> = part.mesh.verts.iter().map(|&v| v + center).collect();
+    let world_pts: Vec<DVec3> = part.mesh.verts.iter().map(|&v| restore(v)).collect();
+    // The indexed f64 hull has already rejected collinear cut points. Try its
+    // support set first, verifying it against the entire surface after rounding.
+    if part.hull_verts.len() < world_pts.len() {
+        let hull_world: Vec<DVec3> = part.hull_verts.iter().map(|&v| restore(v)).collect();
+        let tol = (restore(part.aabb.1) - restore(part.aabb.0)).length() as f32 * 1.0e-5;
+        if let Ok(hull) = simplify_outer_hull(
+            &hull_world,
+            params.max_vertices_per_hull,
+            params.enforce_fast_sat_tier,
+            radius,
+        ) && world_pts.iter().all(|&p| {
+            hull.planes()
+                .iter()
+                .all(|pl| pl.separation(p.sub_to_f32(DVec3::ZERO)) <= tol)
+        }) {
+            return Ok(hull);
+        }
+    }
     match simplify_outer_hull(
         &world_pts,
         params.max_vertices_per_hull,
@@ -3208,16 +3257,12 @@ fn cook_mesh_part(
     ) {
         Ok(hull) => Ok(hull),
         Err(DegenerateShape) => {
-            let hull_world: Vec<DVec3> = part.hull_verts.iter().map(|&v| v + center).collect();
-            if let Ok(hull) = simplify_outer_hull(
-                &hull_world,
-                params.max_vertices_per_hull,
-                params.enforce_fast_sat_tier,
-                radius,
-            ) {
-                return Ok(hull);
+            let mut lo = DVec3::splat(f64::MAX);
+            let mut hi = DVec3::splat(f64::MIN);
+            for &p in &world_pts {
+                lo = lo.min(p);
+                hi = hi.max(p);
             }
-            let (lo, hi) = (part.aabb.0 + center, part.aabb.1 + center);
             let aabb_corners: [DVec3; 8] = core::array::from_fn(|i| {
                 DVec3::new(
                     if i & 1 == 0 { lo.x } else { hi.x },
@@ -3234,6 +3279,82 @@ fn cook_mesh_part(
         }
         Err(e) => Err(e),
     }
+}
+
+// A densely tessellated open shell can have very few rim edges relative to its
+// interior. Require each connected boundary to be a simple, short loop.
+fn can_cap_boundaries(mesh: &IndexedMesh, extent: f64) -> bool {
+    let mut counts = BTreeMap::new();
+    for &[a, b, c] in &mesh.tris {
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            *counts.entry((u.min(v), u.max(v))).or_insert(0u32) += 1;
+        }
+    }
+    let mut neighbors: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for ((u, v), count) in counts {
+        if count == 1 {
+            neighbors.entry(u).or_default().push(v);
+            neighbors.entry(v).or_default().push(u);
+        }
+    }
+    while let Some(&start) = neighbors.keys().next() {
+        let mut prev = start;
+        let mut cur = start;
+        let mut perimeter = 0.0;
+        loop {
+            let Some(edges) = neighbors.remove(&cur) else {
+                return false;
+            };
+            let &[a, b] = edges.as_slice() else {
+                return false;
+            };
+            let next = if a == prev { b } else { a };
+            perimeter += (mesh.verts[next as usize] - mesh.verts[cur as usize]).length();
+            if perimeter >= 0.05 * extent {
+                return false;
+            }
+            if next == start {
+                break;
+            }
+            prev = cur;
+            cur = next;
+        }
+    }
+    true
+}
+
+// Evaluate cuts in units of mesh extent, rounding at the clipper's on-plane
+// tolerance. Otherwise f32 rescaling noise can change the order of symmetric
+// vertices and the entire MCTS rollout. Preserve the exact source points for
+// cooking, and reject any rounding that welds vertices or flips a triangle.
+fn normalize_for_cuts(
+    mesh: IndexedMesh,
+    extent: f64,
+) -> (IndexedMesh, f64, BTreeMap<[u64; 3], DVec3>) {
+    let mut original = BTreeMap::new();
+    let mut normalized = Vec::with_capacity(mesh.verts.len());
+    for &p in &mesh.verts {
+        let q = DVec3::from_array(p.to_array().map(|x| {
+            let t = x / extent * (1.0 / CUT_EPS);
+            (t + if t < 0.0 { -0.5 } else { 0.5 }) as i64 as f64 / (1.0 / CUT_EPS)
+        }));
+        if original.insert(q.to_array().map(f64::to_bits), p).is_some() {
+            return (mesh, 1.0, BTreeMap::new());
+        }
+        normalized.push(q);
+    }
+    for &tri in &mesh.tris {
+        let [i, j, k] = tri.map(|id| mesh.verts[id as usize]);
+        let [x, y, z] = tri.map(|id| normalized[id as usize]);
+        if (j - i).cross(k - i).dot((y - x).cross(z - x)) <= 0.0 {
+            return (mesh, 1.0, BTreeMap::new());
+        }
+    }
+    (
+        IndexedMesh::compact(&normalized, &mesh.tris),
+        extent,
+        original,
+    )
 }
 
 /// Executes CoACD-style direct mesh cutting with cooperative observer cancellation.
@@ -3333,49 +3454,59 @@ pub(crate) fn decompose(
         return Err(DegenerateShape);
     }
 
-    // Check whether the input mesh is predominantly closed (enable cross-section capping).
-    let cap_boundaries = {
-        let mut e_cnt: BTreeMap<(u32, u32), u32> = BTreeMap::new();
-        for &[a, b, c] in &root_mesh.tris {
-            for (u, v) in [(a, b), (b, c), (c, a)] {
-                let key = if u < v { (u, v) } else { (v, u) };
-                *e_cnt.entry(key).or_insert(0) += 1;
-            }
-        }
-        let open = e_cnt.values().filter(|&&c| c == 1).count();
-        e_cnt.is_empty() || open * 4 <= e_cnt.len()
-    };
+    let cap_boundaries = can_cap_boundaries(&root_mesh, extent);
 
     if !tracker.report(0.08, VhacdStage::LabelIslands) {
         return Ok(None);
     }
 
+    let (root_mesh, unit, original) =
+        if params.max_convex_hulls > 1 && params.max_recursion_depth > 0 {
+            normalize_for_cuts(root_mesh, extent)
+        } else {
+            (root_mesh, 1.0, BTreeMap::new())
+        };
+    let global_diag = global_diag / unit;
+    let extent = extent / unit;
     let root_tagged: Vec<([u32; 3], bool)> = root_mesh
         .tris
         .iter()
         .zip(&root_mesh.is_cap)
         .map(|(&t, &c)| (t, c))
         .collect();
-    let mut comps = extract_indexed_components(&root_mesh.verts, &root_tagged);
+    let comps = extract_indexed_components(&root_mesh.verts, &root_tagged);
     if comps.is_empty() {
         return Err(DegenerateShape);
     }
 
-    let precluster_gate = params.max_convex_hulls.max(64);
-    let precluster_target = if params.max_convex_hulls <= 1 {
-        1
-    } else {
-        (2 * params.max_convex_hulls).min(128)
+    let (comps, individual) = crate::components::cluster_excess(
+        comps,
+        params.max_convex_hulls,
+        |mesh| {
+            let (lo, hi) = mesh.aabb();
+            (hi - lo).length_squared()
+        },
+        |small, target| {
+            precluster_mesh_morton(small, (world_lo - center) / unit, span / unit, target)
+        },
+    );
+    let depth_at = |i| {
+        if i < individual {
+            0
+        } else {
+            params.max_recursion_depth
+        }
     };
-    let was_preclustered = comps.len() > precluster_gate && comps.len() > precluster_target;
-    if was_preclustered {
-        let local_lo = world_lo - center;
-        comps = precluster_mesh_morton(comps, local_lo, span, precluster_target);
-    }
-
-    let mut parts =
-        build_parts_retaining_all(comps, 0, global_diag, EXACT_SAMPLE_BUDGET, 192, true, true)
-            .ok_or(DegenerateShape)?;
+    let mut parts = build_parts_retaining_all(
+        comps,
+        depth_at,
+        global_diag,
+        EXACT_SAMPLE_BUDGET,
+        192,
+        true,
+        true,
+    )
+    .ok_or(DegenerateShape)?;
     if parts.is_empty() {
         return Err(DegenerateShape);
     }
@@ -3391,10 +3522,11 @@ pub(crate) fn decompose(
     }
 
     // Recursive CoACD-style MCTS Mesh Cutting
-    if !was_preclustered && params.max_convex_hulls > 1 && params.max_recursion_depth > 0 {
+    if params.max_convex_hulls > 1 && params.max_recursion_depth > 0 {
         let split_limit = if parts.len() > params.max_convex_hulls {
             (3 * parts.len())
                 .min(96)
+                .max(parts.len() + params.max_convex_hulls)
                 .max(2 * params.max_convex_hulls)
                 .min(256)
         } else {
@@ -3457,6 +3589,13 @@ pub(crate) fn decompose(
         return Ok(None);
     }
 
+    let restore = |v: DVec3| {
+        original
+            .get(&v.to_array().map(f64::to_bits))
+            .copied()
+            .unwrap_or(v * unit)
+            + center
+    };
     let mut survived: Vec<(MeshPart, ConvexHull3d)> = Vec::with_capacity(parts.len());
     let mut failed: Vec<MeshPart> = Vec::new();
     let cook_total = parts.len();
@@ -3465,7 +3604,7 @@ pub(crate) fn decompose(
         if !tracker.report_sub(0.90, 0.99, idx, cook_total, VhacdStage::Cook) {
             return Ok(None);
         }
-        match cook_mesh_part(&part, center, params) {
+        match cook_mesh_part(&part, restore, params) {
             Ok(hull) => survived.push((part, hull)),
             Err(DegenerateShape) => failed.push(part),
             Err(e) => return Err(e),
@@ -3492,7 +3631,7 @@ pub(crate) fn decompose(
             true,
         )
         .ok_or(DegenerateShape)?;
-        let hull = cook_mesh_part(&combined, center, params)?;
+        let hull = cook_mesh_part(&combined, restore, params)?;
         survived.push((combined, hull));
     } else if !failed.is_empty() {
         let mut unabsorbed: Vec<MeshPart> = Vec::new();
@@ -3514,7 +3653,7 @@ pub(crate) fn decompose(
                     EXACT_SAMPLE_BUDGET,
                     192,
                     true,
-                ) && let Ok(hull) = cook_mesh_part(&merged, center, params)
+                ) && let Ok(hull) = cook_mesh_part(&merged, restore, params)
                 {
                     survived[idx] = (merged, hull);
                     absorbed = true;
@@ -3544,7 +3683,7 @@ pub(crate) fn decompose(
                 true,
             )
             .ok_or(DegenerateShape)?;
-            let hull = cook_mesh_part(&combined, center, params)?;
+            let hull = cook_mesh_part(&combined, restore, params)?;
             survived = vec![(combined, hull)];
         }
     }
@@ -3613,6 +3752,31 @@ mod tests {
             tris.push([a, c, d]);
         }
         IndexedMesh::compact(&verts, &tris)
+    }
+
+    #[test]
+    fn capping_requires_every_open_loop_to_be_a_pinhole() {
+        let mut mesh = unit_cube_indexed();
+        assert!(can_cap_boundaries(&mesh, 1.0));
+        // Each removed tip leaves a triangular loop of perimeter ~0.034.
+        // The combined perimeter exceeds the threshold, but each loop passes.
+        for x in [0.25, 0.75] {
+            let i = mesh.verts.len() as u32;
+            let p = DVec3::new(x, 0.25, 0.25);
+            mesh.verts.extend([
+                p,
+                p + DVec3::X * 0.01,
+                p + DVec3::Y * 0.01,
+                p + DVec3::Z * 0.01,
+            ]);
+            mesh.tris
+                .extend([[i, i + 1, i + 3], [i, i + 2, i + 3], [i + 1, i + 2, i + 3]]);
+            mesh.is_cap.extend([false; 3]);
+        }
+        assert!(can_cap_boundaries(&mesh, 1.0));
+        mesh.tris.remove(0);
+        mesh.is_cap.remove(0);
+        assert!(!can_cap_boundaries(&mesh, 1.0));
     }
 
     fn assert_watertight_manifold(mesh: &IndexedMesh) {

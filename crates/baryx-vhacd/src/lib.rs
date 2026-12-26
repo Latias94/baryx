@@ -189,43 +189,47 @@ fn decompose_voxel(
     if !tracker.report(0.05, VhacdStage::Voxelize) {
         return Ok(None);
     }
-    let grid = voxelize::rasterize(&mesh, params)?;
+    let (grid, gaps) = voxelize::rasterize(&mesh, params)?;
     if !tracker.report(0.25, VhacdStage::LabelIslands) {
         return Ok(None);
     }
     let diagonal = params.fill_mode == FillMode::SurfaceOnly;
-    let (islands, cell_to_island) = components::label(grid, mesh.dims, diagonal);
+    let (mut islands, cell_to_island) = components::label(grid, mesh.dims, diagonal);
     if islands.is_empty() {
         return Err(PhysicsError::DegenerateShape);
     }
 
     let island_tris = voxelize::assign_triangles(&mesh, &cell_to_island, islands.len());
 
-    // Pre-cluster massive island counts only when they exceed both the user's hull
-    // budget and the work cap so distinct islands within budget stay unmerged and
-    // remain eligible for recursive concave splitting.
-    let precluster_gate = params.max_convex_hulls.max(64);
-    let precluster_target = if params.max_convex_hulls <= 1 {
-        1
-    } else {
-        (2 * params.max_convex_hulls).min(128)
-    };
-    let was_preclustered = islands.len() > precluster_gate && islands.len() > precluster_target;
-    let (islands, island_tris) = if was_preclustered {
-        components::precluster_morton(islands, island_tris, precluster_target)
-    } else {
-        (islands, island_tris)
-    };
-
+    if !gaps.is_empty() {
+        for cells in &mut islands {
+            cells.retain(|&c| gaps.binary_search(&voxelize::index(c, mesh.dims)).is_err());
+        }
+    }
+    let (islands, individual) = components::cluster_excess(
+        islands.into_iter().zip(island_tris).collect(),
+        params.max_convex_hulls,
+        |(cells, _)| cells.len() as f64,
+        |small, target| {
+            let (cells, tris) = small.into_iter().unzip();
+            let (groups, surfaces) = components::precluster_morton(cells, tris, target);
+            groups.into_iter().zip(surfaces).collect()
+        },
+    );
     let mut parts: Vec<_> = islands
         .into_iter()
-        .zip(island_tris)
-        .map(|(cells, tris)| {
+        .enumerate()
+        .map(|(i, (cells, tris))| {
+            let depth = if i < individual {
+                0
+            } else {
+                params.max_recursion_depth
+            };
             let polys = tris
                 .into_iter()
                 .map(|t| alloc::vec![t[0], t[1], t[2]])
                 .collect();
-            concavity::Part::new(cells, 0, polys, Vec::new())
+            concavity::Part::new(cells, depth, polys, Vec::new())
         })
         .collect();
     let total = concavity::total_volume(&parts);
@@ -237,7 +241,7 @@ fn decompose_voxel(
         return Ok(None);
     }
 
-    if !was_preclustered && params.max_convex_hulls > 1 && params.max_recursion_depth > 0 {
+    if params.max_convex_hulls > 1 && params.max_recursion_depth > 0 {
         let over_split_cap = (2 * params.max_convex_hulls).min(256);
         let has_concave = parts
             .iter()
@@ -246,7 +250,7 @@ fn decompose_voxel(
         // decomposition, pre-merge excess islands so splitting has headroom.
         if has_concave
             && parts.len() > over_split_cap
-            && !merge::reduce_to(&mut parts, params.max_convex_hulls, tracker)
+            && !merge::reduce_to(&mut parts, params.max_convex_hulls, mesh.scale, tracker)
         {
             return Ok(None);
         }
@@ -258,14 +262,18 @@ fn decompose_voxel(
     if !tracker.report(0.75, VhacdStage::Merge) {
         return Ok(None);
     }
-    if !merge::reduce(&mut parts, total, params, tracker) {
+    if !merge::reduce(&mut parts, total, params, mesh.scale, tracker) {
         return Ok(None);
     }
 
     if !tracker.report(0.90, VhacdStage::Cook) {
         return Ok(None);
     }
-    output::cook(parts, total, &mesh, params, tracker)
+    let mut result = output::cook(parts, total, &mesh, params, tracker)?;
+    if let Some(output) = &mut result {
+        output.voxel_count += gaps.len();
+    }
+    Ok(result)
 }
 
 /// Decomposes an indexed triangle soup with monotonic progress reporting and cooperative

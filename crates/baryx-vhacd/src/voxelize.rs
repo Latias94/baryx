@@ -77,7 +77,16 @@ pub(crate) fn flood(
 
 // The three coordinate intervals bound the raster loop. Cache the other
 // ten separating axes as slabs expanded by the support radius of a unit cube.
-fn paint(grid: &mut [u8], dims: [u32; 3], [a, b, c]: [DVec3; 3], shift: u8) {
+fn paint(grid: &mut [u8], dims: [u32; 3], tri: [DVec3; 3], shift: u8) {
+    visit_triangle_cells(dims, tri, shift, |idx| grid[idx] = 1);
+}
+
+fn visit_triangle_cells(
+    dims: [u32; 3],
+    [a, b, c]: [DVec3; 3],
+    shift: u8,
+    mut visit: impl FnMut(usize),
+) {
     let shift_f = shift as f64;
     let [a, b, c] = [a, b, c].map(|v| v + DVec3::splat(shift_f));
     let edges = [b - a, c - b, a - c];
@@ -110,16 +119,12 @@ fn paint(grid: &mut [u8], dims: [u32; 3], [a, b, c]: [DVec3; 3], shift: u8) {
     for x in range(0) {
         for y in range(1) {
             for z in range(2) {
-                let cell = &mut grid[index([x, y, z], dims)];
-                if *cell != 0 {
-                    continue;
-                }
                 let center = DVec3::new(x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5);
                 if slabs.iter().all(|&(n, lo, hi)| {
                     let d = n.dot(center);
                     lo <= d && d <= hi
                 }) {
-                    *cell = 1;
+                    visit(index([x, y, z], dims));
                 }
             }
         }
@@ -155,7 +160,7 @@ fn sos_edge_positive(p: [f64; 2], q: [f64; 2], r: [f64; 2]) -> bool {
 
 // 3-axis odd-even raycast parity voting using watertight SoS 2D triangle tests
 // and scanline prefix-XOR sweeps. Majority (>= 2 of 3 axes) classifies interior cells.
-fn rasterize_raycast_parity(mesh: &Mesh) -> Vec<u8> {
+fn rasterize_raycast_parity(mesh: &Mesh, gaps: &mut Vec<usize>) -> Vec<u8> {
     let dims = mesh.dims;
     let total_cells = dims.iter().product::<u32>() as usize;
     let mut votes = vec![0u8; total_cells];
@@ -247,23 +252,37 @@ fn rasterize_raycast_parity(mesh: &Mesh) -> Vec<u8> {
         }
     }
 
-    let mut grid = vec![0u8; total_cells];
-    let mut any = false;
-    for (g, v) in grid.iter_mut().zip(votes) {
-        if v >= 2 {
-            *g = 1;
-            any = true;
-        }
+    let mut grid: Vec<u8> = votes.iter().map(|&v| u8::from(v >= 2)).collect();
+    // Parity samples cell centers. Always include intersected cells for sub-cell walls.
+    for tri in &mesh.local_tris {
+        paint(&mut grid, dims, tri.map(|p| mesh.to_grid(p)), 0);
     }
-    if !any {
-        for tri in &mesh.local_tris {
-            paint(&mut grid, dims, tri.map(|p| mesh.to_grid(p)), 0);
+    // Keep sub-cell slots visible to split scoring. A surface cell whose
+    // outside center lies between two inside centers can straddle both walls.
+    // Connectivity and triangle ownership still use the entire painted grid.
+    let strides = [(dims[1] * dims[2]) as usize, dims[2] as usize, 1];
+    for (i, &filled) in grid.iter().enumerate() {
+        if filled == 0 || votes[i] >= 2 {
+            continue;
+        }
+        let c = coords(i, dims);
+        if (0..3).any(|k| {
+            c[k] > 0
+                && u32::from(c[k]) + 1 < dims[k]
+                && votes[i - strides[k]] >= 2
+                && votes[i + strides[k]] >= 2
+        }) {
+            gaps.push(i);
         }
     }
     grid
 }
 
-pub(crate) fn rasterize(mesh: &Mesh, params: &VhacdParams) -> Result<Vec<u8>, PhysicsError> {
+pub(crate) fn rasterize(
+    mesh: &Mesh,
+    params: &VhacdParams,
+) -> Result<(Vec<u8>, Vec<usize>), PhysicsError> {
+    let mut gaps = Vec::new();
     let dims = mesh.dims;
     let grid = match params.fill_mode {
         FillMode::SurfaceOnly => {
@@ -296,12 +315,12 @@ pub(crate) fn rasterize(mesh: &Mesh, params: &VhacdParams) -> Result<Vec<u8>, Ph
             }
             grid
         }
-        FillMode::RaycastParity => rasterize_raycast_parity(mesh),
+        FillMode::RaycastParity => rasterize_raycast_parity(mesh, &mut gaps),
     };
     if !grid.contains(&1) {
         return Err(PhysicsError::DegenerateShape);
     }
-    Ok(grid)
+    Ok((grid, gaps))
 }
 
 /// Associates each valid mesh triangle with the connected island(s) it touches.
@@ -315,59 +334,44 @@ pub(crate) fn assign_triangles(
         out[0] = mesh.local_tris.clone();
         return out;
     }
-    let dims = mesh.dims;
-    let sample_cell = |p: DVec3| -> Cell {
-        let g = mesh.to_grid(p).to_array();
-        [
-            clamp_f64(g[0], 0.0, (dims[0] - 1) as f64) as u8,
-            clamp_f64(g[1], 0.0, (dims[1] - 1) as f64) as u8,
-            clamp_f64(g[2], 0.0, (dims[2] - 1) as f64) as u8,
-        ]
-    };
-
-    let mut touched = Vec::with_capacity(8);
-    for &tri in &mesh.local_tris {
-        touched.clear();
-        let samples = [
-            tri[0],
-            tri[1],
-            tri[2],
-            (tri[0] + tri[1] + tri[2]) / 3.0,
-            (tri[0] + tri[1]) * 0.5,
-            (tri[1] + tri[2]) * 0.5,
-            (tri[2] + tri[0]) * 0.5,
-        ];
-        for s in samples {
-            let id = cell_to_island[index(sample_cell(s), dims)];
-            if id != u32::MAX && !touched.contains(&id) {
-                touched.push(id);
+    // Reuse the full raster footprint. Vertex/centroid samples can miss islands,
+    // while an unfiltered AABB includes unrelated cells beyond a diagonal edge.
+    let mut last_seen = vec![usize::MAX; island_count];
+    for (i, &tri) in mesh.local_tris.iter().enumerate() {
+        visit_triangle_cells(mesh.dims, tri.map(|p| mesh.to_grid(p)), 0, |idx| {
+            let id = cell_to_island[idx] as usize;
+            if id < island_count && last_seen[id] != i {
+                last_seen[id] = i;
+                out[id].push(tri);
             }
-        }
-        if touched.is_empty() {
-            // Scan the triangle's grid AABB (expanded by 1 cell for RaycastParity boundaries).
-            let g = tri.map(|p| mesh.to_grid(p).to_array());
-            let mut lo = [0u8; 3];
-            let mut hi = [0u8; 3];
-            for k in 0..3 {
-                let mn = min_f64(g[0][k], min_f64(g[1][k], g[2][k])) - 1.0;
-                let mx = max_f64(g[0][k], max_f64(g[1][k], g[2][k])) + 1.0;
-                lo[k] = clamp_f64(mn, 0.0, (dims[k] - 1) as f64) as u8;
-                hi[k] = clamp_f64(mx, 0.0, (dims[k] - 1) as f64) as u8;
-            }
-            for x in lo[0]..=hi[0] {
-                for y in lo[1]..=hi[1] {
-                    for z in lo[2]..=hi[2] {
-                        let id = cell_to_island[index([x, y, z], dims)];
-                        if id != u32::MAX && !touched.contains(&id) {
-                            touched.push(id);
-                        }
-                    }
-                }
-            }
-        }
-        for &id in &touched {
-            out[id as usize].push(tri);
-        }
+        });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use baryx_foundation::math::DMat3;
+
+    #[test]
+    fn triangle_assignment_includes_interior_contacts_only_inside_the_triangle() {
+        let tri = [DVec3::ZERO, DVec3::X * 8.0, DVec3::Y * 8.0];
+        let mesh = Mesh {
+            local_tris: vec![tri],
+            frame_rot: DMat3::IDENTITY,
+            scale: 8.0,
+            anisotropic: false,
+            origin: DVec3::ZERO,
+            cell_size: DVec3::splat(1.0),
+            dims: [8, 8, 1],
+        };
+        let mut labels = vec![u32::MAX; 64];
+        labels[index([0, 0, 0], mesh.dims)] = 0;
+        labels[index([1, 5, 0], mesh.dims)] = 1;
+        labels[index([1, 4, 0], mesh.dims)] = 1;
+        labels[index([7, 7, 0], mesh.dims)] = 2;
+        let assigned = assign_triangles(&mesh, &labels, 3);
+        assert_eq!(assigned, [vec![tri], vec![tri], vec![]]);
+    }
 }

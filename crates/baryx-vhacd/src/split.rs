@@ -3,7 +3,7 @@ use crate::{
     voxelize::Cell,
 };
 use alloc::vec::Vec;
-use baryx_foundation::math::{DVec3, abs_f64, max_f64, min_f64};
+use baryx_foundation::math::{DVec3, abs_f64, clamp_f64, max_f64, min_f64};
 use core::cmp::Reverse;
 use core::f64::consts::FRAC_1_SQRT_2;
 
@@ -54,6 +54,8 @@ fn clip_polygon_half_space(poly: &[DVec3], normal: DVec3, offset: f64, eps: f64)
         let b = poly[(i + 1) % n];
         let da = normal.dot(a) - offset;
         let db = normal.dot(b) - offset;
+        // An endpoint inside the epsilon band can be on the same side as
+        // its rejected neighbor. Never extrapolate beyond the source edge.
         let a_in = da <= eps;
         let b_in = db <= eps;
         if a_in {
@@ -66,7 +68,7 @@ fn clip_polygon_half_space(poly: &[DVec3], normal: DVec3, offset: f64, eps: f64)
             if !b_in {
                 let denom = da - db;
                 if abs_f64(denom) > 0.0 {
-                    let t = da / denom;
+                    let t = clamp_f64(da / denom, 0.0, 1.0);
                     let inter = a + (b - a) * t;
                     if out
                         .last()
@@ -79,7 +81,7 @@ fn clip_polygon_half_space(poly: &[DVec3], normal: DVec3, offset: f64, eps: f64)
         } else if b_in {
             let denom = da - db;
             if abs_f64(denom) > 0.0 {
-                let t = da / denom;
+                let t = clamp_f64(da / denom, 0.0, 1.0);
                 let inter = a + (b - a) * t;
                 if out
                     .last()
@@ -142,19 +144,14 @@ fn split_polygons(
     right_cells: &[Cell],
     mesh: &Mesh,
 ) -> (Vec<Vec<DVec3>>, Vec<Vec<DVec3>>) {
-    let extent = max_f64(
-        mesh.dims[0] as f64 * mesh.cell_size.x,
-        max_f64(
-            mesh.dims[1] as f64 * mesh.cell_size.y,
-            mesh.dims[2] as f64 * mesh.cell_size.z,
-        ),
-    );
-    let scale = max_f64(extent, 1.0);
+    let scale = mesh.scale;
     // Cover f32 rotation quantization jitter (~1e-6 * extent) so rotated faces on a
     // snapped cut plane classify cleanly as on-plane instead of leaking 1e-7 slivers.
     let plane_eps = 1.0e-5 * scale;
-    let clip_eps = 1.0e-7 * max_f64(mesh.max_cell_size(), 1.0);
-    let area_eps = 1.0e-12 * scale * scale;
+    let clip_eps = 1.0e-7 * mesh.max_cell_size();
+    // polygon_area_sq has units of length to the fourth power.
+    let area_tol = 1.0e-6 * scale * scale;
+    let area_eps = area_tol * area_tol;
 
     let mut left_polys = Vec::with_capacity(polys.len() / 2 + 4);
     let mut right_polys = Vec::with_capacity(polys.len() / 2 + 4);
@@ -176,10 +173,27 @@ fn split_polygons(
             // cells directly adjacent to its centroid so concave cavity walls never leak
             // across open space into the opposing child.
             let cent = poly.iter().fold(DVec3::ZERO, |acc, &v| acc + v) / poly.len() as f64;
-            if has_adjacent_cell(left_cells, cent, -normal, step, mesh) {
+            let left = has_adjacent_cell(left_cells, cent, -normal, step, mesh);
+            let right = has_adjacent_cell(right_cells, cent, normal, step, mesh);
+            // A broad coplanar base may extend across a narrow slot. If both
+            // sides touch its centroid, route it to the side supporting more
+            // corners so the opposite wall cannot acquire a projecting wedge.
+            let support = |cells: &[Cell], dir: DVec3| {
+                poly.iter()
+                    .filter(|&&p| {
+                        has_adjacent_cell(cells, p + (cent - p) * 1.0e-5, dir, step, mesh)
+                    })
+                    .count()
+            };
+            let (l, r) = if left && right {
+                (support(left_cells, -normal), support(right_cells, normal))
+            } else {
+                (0, 0)
+            };
+            if left && l >= r {
                 left_polys.push(poly.clone());
             }
-            if has_adjacent_cell(right_cells, cent, normal, step, mesh) {
+            if right && r >= l {
                 right_polys.push(poly.clone());
             }
         } else {
@@ -240,8 +254,8 @@ fn candidate_directions(cells: &[Cell], cell_size: DVec3) -> Vec<DVec3> {
     dirs
 }
 
-// On anisotropic or PCA-aligned meshes, snap a voxel-quantized split plane onto the
-// largest strictly-interior mesh face co-aligned with `normal` inside the adjacent cell.
+// Snap a voxel-quantized split plane onto the largest strictly interior mesh face
+// co-aligned with the normal inside the adjacent cell.
 // This eliminates coarse-cell stub wedges on extreme-aspect beams and doorways.
 fn snap_cut_to_interior_face(polys: &[Vec<DVec3>], normal: DVec3, offset: f64, step: f64) -> f64 {
     if polys.is_empty() || step <= 0.0 {
@@ -260,7 +274,7 @@ fn snap_cut_to_interior_face(polys: &[Vec<DVec3>], normal: DVec3, offset: f64, s
     if span <= 0.0 {
         return offset;
     }
-    let margin = max_f64(1.0e-5 * span, 1.0e-6);
+    let margin = 1.0e-5 * span;
     let band_lo = max_f64(offset - step, part_min + margin);
     let band_hi = min_f64(offset + step, part_max - margin);
     if band_lo >= band_hi {
@@ -268,7 +282,7 @@ fn snap_cut_to_interior_face(polys: &[Vec<DVec3>], normal: DVec3, offset: f64, s
     }
 
     // Accumulate total area per distinct co-aligned plane offset in the neighborhood band.
-    let plane_tol = 1.0e-5 * max_f64(step, 1.0);
+    let plane_tol = 1.0e-5 * step;
     let mut buckets: Vec<(f64, f64)> = Vec::new(); // (plane_d, area)
     for poly in polys {
         if poly.len() < 3 {
@@ -304,7 +318,10 @@ fn snap_cut_to_interior_face(polys: &[Vec<DVec3>], normal: DVec3, offset: f64, s
 
     buckets
         .into_iter()
-        .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.total_cmp(&b.0)))
+        .max_by(|a, b| {
+            a.1.total_cmp(&b.1)
+                .then_with(|| abs_f64(b.0 - offset).total_cmp(&abs_f64(a.0 - offset)))
+        })
         .map_or(offset, |(d, _)| d)
 }
 
@@ -416,6 +433,9 @@ fn best_cut(
             let dig_err = left_part.error() + right_part.error();
             let out_err = left_part.outer_error() + right_part.outer_error();
             let primary = if use_outer_metric { out_err } else { dig_err } as f64 / total as f64;
+            // For comparable residual errors prefer cutting along a long span.
+            // Peeling thin layers leaves through-holes sealed in every layer.
+            let primary = primary * (1.0 + 1.0 / (cut - lo) as f64 + 1.0 / (hi + 1 - cut) as f64);
             let secondary = if use_outer_metric { dig_err } else { out_err } as f64 / total as f64;
             // On anisotropic grids, break equal-error ties toward the physically finer axis
             // so thin beams/walls split along their tight dimension instead of a coarse cell.
@@ -470,6 +490,7 @@ pub(crate) fn refine(
     } else if parts.len() > params.max_convex_hulls {
         (3 * parts.len())
             .min(96)
+            .max(parts.len() + params.max_convex_hulls)
             .max(2 * params.max_convex_hulls)
             .min(256)
     } else {
@@ -518,11 +539,8 @@ pub(crate) fn refine(
             None => false,
         };
         if accept && let Some(cut) = cut {
-            let clip_offset = if mesh.anisotropic || mesh.use_pca {
-                snap_cut_to_interior_face(&parts[i].polys, cut.normal, cut.offset, cut.step)
-            } else {
-                cut.offset
-            };
+            let clip_offset =
+                snap_cut_to_interior_face(&parts[i].polys, cut.normal, cut.offset, cut.step);
             let (left_polys, right_polys) = split_polygons(
                 &parts[i].polys,
                 cut.normal,
@@ -545,4 +563,25 @@ pub(crate) fn refine(
     }
     parts.sort_unstable_by_key(|p| p.cells[0]);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipping_near_parallel_edges_never_extrapolates() {
+        let eps = 1.0e-7;
+        let mut triangle = [
+            DVec3::new(0.99 * eps, 0.0, 0.0),
+            DVec3::new(1.01 * eps, 1.0, 0.0),
+            -DVec3::X,
+        ];
+        for _ in 0..2 {
+            let clipped = clip_polygon_half_space(&triangle, DVec3::X, 0.0, eps);
+            assert!(clipped.len() >= 3);
+            assert!(clipped.iter().all(|p| (0.0..=1.0).contains(&p.y)));
+            triangle.reverse();
+        }
+    }
 }

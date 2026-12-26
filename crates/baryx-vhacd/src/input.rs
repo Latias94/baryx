@@ -34,7 +34,7 @@ impl VhacdParams {
 pub(crate) struct Mesh {
     pub local_tris: Vec<[DVec3; 3]>,
     pub frame_rot: DMat3,
-    pub use_pca: bool,
+    pub scale: f64,
     pub anisotropic: bool,
     pub origin: DVec3,
     pub cell_size: DVec3,
@@ -240,8 +240,8 @@ impl Mesh {
         Ok(Self {
             local_tris,
             frame_rot,
-            use_pca,
             anisotropic,
+            scale: max_f64(longest, 1.0e-15),
             origin,
             cell_size,
             dims,

@@ -1,12 +1,12 @@
 use crate::{
-    ConvexHull3d, PhysicsError, Vec3, VhacdOutput, VhacdParams, VhacdStage,
+    ConvexHull3d, PhysicsError, VhacdOutput, VhacdParams, VhacdStage,
     concavity::{Part, aabb_dist_sq, union_aabb},
     hull::{compare_dvec3, hull_volume, simplify_outer_hull},
     input::Mesh,
     observer::ProgressTracker,
 };
 use alloc::vec::Vec;
-use baryx_foundation::math::{DVec3, clamp_f64, flush_subnormal_f32, max_f64};
+use baryx_foundation::math::{DVec3, flush_subnormal_f32};
 use baryx_geom3d::HullDispatchTier;
 
 // Exact Voronoi-region closest point on triangle (a, b, c) in f64 (Ericson, Real-Time Collision Detection).
@@ -247,7 +247,7 @@ fn shrink_wrap_hull(
     }
     let inv_rot = mesh.frame_rot.transpose();
     let max_dist_sq = mesh.cell_size.length_squared();
-    let scale = max_f64(mesh.max_cell_size(), 1.0);
+    let scale = mesh.max_cell_size();
     let slab_tol = 1.0e-4 * scale;
 
     let mut snapped_world = Vec::with_capacity(base_hull.vertices().len());
@@ -290,7 +290,7 @@ fn shrink_wrap_hull(
     if params.enforce_fast_sat_tier && candidate.tier() != HullDispatchTier::FastSimdSat {
         return None;
     }
-    let post_tol = 2.0e-4 * clamp_f64(scale, 1.0, 1.0e6);
+    let post_tol = 2.0e-4 * scale;
     if !candidate
         .vertices()
         .iter()
@@ -304,69 +304,19 @@ fn shrink_wrap_hull(
 fn cook_part(part: &Part, mesh: &Mesh, params: &VhacdParams) -> Result<ConvexHull3d, PhysicsError> {
     let radius = flush_subnormal_f32(params.convex_radius);
     let poly_pts = part_poly_world_points(part, mesh);
-    let voxel_pts = part_voxel_world_points(part, mesh);
-
-    // For anisotropic grids or PCA-rotated OBB frames (V2), prefer exact clipped mesh
-    // polygons so thin beams and rotated doorways retain tight analytical volume.
-    let base_hull = if (mesh.anisotropic || mesh.use_pca) && poly_pts.len() >= 4 {
-        match simplify_outer_hull(
-            &poly_pts,
+    // Use the same surface in every grid frame. Only flat or empty parts need
+    // the thickness provided by voxel corners.
+    let cook = |points: &[DVec3]| {
+        simplify_outer_hull(
+            points,
             params.max_vertices_per_hull,
             params.enforce_fast_sat_tier,
             radius,
-        ) {
-            Ok(h) => h,
-            Err(PhysicsError::DegenerateShape) => simplify_outer_hull(
-                &voxel_pts,
-                params.max_vertices_per_hull,
-                params.enforce_fast_sat_tier,
-                radius,
-            )?,
-            Err(e) => return Err(e),
-        }
-    } else {
-        // Isotropic unrotated path: keep exact voxel hull directly when it already fits
-        // the vertex and FastSimdSat budgets; when conservative outer thinning is required,
-        // bound the exact clipped mesh vertices (falling back to voxel corners if flat/empty).
-        let voxel_f32: Vec<Vec3> = voxel_pts
-            .iter()
-            .map(|&p| p.sub_to_f32(DVec3::ZERO).flush_subnormal())
-            .collect();
-        match ConvexHull3d::try_from_points(&voxel_f32, radius) {
-            Ok(h)
-                if h.vertices().len() <= params.max_vertices_per_hull
-                    && (!params.enforce_fast_sat_tier
-                        || h.tier() == HullDispatchTier::FastSimdSat) =>
-            {
-                h
-            }
-            _ => {
-                if poly_pts.len() >= 4 {
-                    match simplify_outer_hull(
-                        &poly_pts,
-                        params.max_vertices_per_hull,
-                        params.enforce_fast_sat_tier,
-                        radius,
-                    ) {
-                        Ok(h) => h,
-                        Err(PhysicsError::DegenerateShape) => simplify_outer_hull(
-                            &voxel_pts,
-                            params.max_vertices_per_hull,
-                            params.enforce_fast_sat_tier,
-                            radius,
-                        )?,
-                        Err(e) => return Err(e),
-                    }
-                } else {
-                    simplify_outer_hull(
-                        &voxel_pts,
-                        params.max_vertices_per_hull,
-                        params.enforce_fast_sat_tier,
-                        radius,
-                    )?
-                }
-            }
-        }
+        )
+    };
+    let base_hull = match cook(&poly_pts) {
+        Err(PhysicsError::DegenerateShape) => cook(&part_voxel_world_points(part, mesh))?,
+        result => result?,
     };
 
     if params.shrink_wrap
@@ -377,7 +327,7 @@ fn cook_part(part: &Part, mesh: &Mesh, params: &VhacdParams) -> Result<ConvexHul
     Ok(base_hull)
 }
 
-fn absorb_sliver(host: &Part, sliver: &Part) -> Part {
+fn absorb_sliver(host: &Part, sliver: &Part, mesh_scale: f64) -> Part {
     let mut cells = host.cells.clone();
     cells.extend_from_slice(&sliver.cells);
     cells.sort_unstable();
@@ -390,7 +340,7 @@ fn absorb_sliver(host: &Part, sliver: &Part) -> Part {
             .polys
             .iter()
             .flatten()
-            .all(|&v| n.dot(v) <= d + 1.0e-5)
+            .all(|&v| n.dot(v) <= d + 1.0e-5 * mesh_scale)
         {
             slabs.push((n, d));
         }
@@ -431,7 +381,7 @@ pub(crate) fn cook(
         let mut iter = failed.into_iter();
         let mut combined = iter.next().ok_or(PhysicsError::DegenerateShape)?;
         for sliver in iter {
-            combined = absorb_sliver(&combined, &sliver);
+            combined = absorb_sliver(&combined, &sliver, mesh.scale);
         }
         let hull = cook_part(&combined, mesh, params)?;
         survived.push((combined, hull));
@@ -444,7 +394,7 @@ pub(crate) fn cook(
             else {
                 continue;
             };
-            let merged = absorb_sliver(&survived[best_idx].0, &sliver);
+            let merged = absorb_sliver(&survived[best_idx].0, &sliver, mesh.scale);
             if let Ok(hull) = cook_part(&merged, mesh, params) {
                 survived[best_idx] = (merged, hull);
             }

@@ -60,6 +60,38 @@ fn island_morton(cells: &[Cell]) -> u32 {
     )
 }
 
+/// Keep larger islands individually splittable. Only the smaller tail competes
+/// for Morton buckets. Splitting a bucket would simply rediscover its islands.
+/// The returned prefix length counts the unclustered components.
+pub(crate) fn cluster_excess<T>(
+    mut items: Vec<T>,
+    budget: usize,
+    size: impl Fn(&T) -> f64,
+    cluster: impl FnOnce(Vec<T>, usize) -> Vec<T>,
+) -> (Vec<T>, usize) {
+    let target = if budget == 1 {
+        1
+    } else {
+        (2 * budget).min(128)
+    };
+    let n = items.len();
+    if n <= budget.max(64).max(target) {
+        return (items, n);
+    }
+    // Stable ties retain the canonical component order. Compare to the first
+    // excess island, ignoring roundoff in otherwise identical mesh extents.
+    items.sort_by_cached_key(|item| core::cmp::Reverse(size(item).to_bits()));
+    let cutoff = size(&items[target]) * (1.0 + 1.0e-5);
+    let keep = items
+        .iter()
+        .take(target - 1)
+        .take_while(|item| size(item) > cutoff)
+        .count();
+    let small = items.split_off(keep);
+    items.extend(cluster(small, target - keep));
+    (items, keep)
+}
+
 /// Deterministically clusters many disconnected islands down to `target` spatially
 /// coherent groups along a 3D Morton Z-order curve before building convex envelopes.
 pub(crate) fn precluster_morton(

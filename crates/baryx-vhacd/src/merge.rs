@@ -8,14 +8,17 @@ use baryx_foundation::math::DVec3;
 
 const NEIGHBOR_K: usize = 12;
 
-fn merge_slabs(a: &Part, b: &Part) -> Vec<(DVec3, f64)> {
+fn merge_slabs(a: &Part, b: &Part, mesh_scale: f64) -> Vec<(DVec3, f64)> {
     let mut kept = Vec::new();
     let check_polys = |polys: &[Vec<DVec3>], n: DVec3, d: f64| -> bool {
-        polys.iter().flatten().all(|&v| n.dot(v) <= d + 1.0e-5)
+        polys
+            .iter()
+            .flatten()
+            .all(|&v| n.dot(v) <= d + 1.0e-5 * mesh_scale)
     };
     let mut push_if_valid = |n: DVec3, d: f64| {
         if kept.iter().any(|&(kn, kd): &(DVec3, f64)| {
-            kn.dot(n) > 0.99999 && baryx_foundation::math::abs_f64(kd - d) <= 1.0e-5
+            kn.dot(n) > 0.99999 && baryx_foundation::math::abs_f64(kd - d) <= 1.0e-5 * mesh_scale
         }) {
             return;
         }
@@ -82,9 +85,13 @@ fn merge_loop(
     stop_threshold: Option<f64>,
     total: usize,
     tracker: &mut ProgressTracker<'_>,
-    stage: VhacdStage,
-    prog_range: (f32, f32),
+    mesh_scale: f64,
 ) -> bool {
+    let (stage, prog_range) = if stop_threshold.is_some() {
+        (VhacdStage::Merge, (0.75, 0.90))
+    } else {
+        (VhacdStage::Split, (0.35, 0.40))
+    };
     let n = parts.len();
     if n <= 1 {
         return true;
@@ -125,7 +132,7 @@ fn merge_loop(
         }
         let hull = parts[i].union(&parts[j]);
         let aabb = union_aabb(parts[i].aabb, parts[j].aabb);
-        let slabs = merge_slabs(&parts[i], &parts[j]);
+        let slabs = merge_slabs(&parts[i], &parts[j], mesh_scale);
         let cells = core::mem::take(&mut parts[j].cells);
         let polys = core::mem::take(&mut parts[j].polys);
         parts[j].slabs.clear();
@@ -149,20 +156,13 @@ fn merge_loop(
 pub(crate) fn reduce_to(
     parts: &mut Vec<Part>,
     target_hulls: usize,
+    mesh_scale: f64,
     tracker: &mut ProgressTracker<'_>,
 ) -> bool {
     if parts.len() <= target_hulls {
         return true;
     }
-    merge_loop(
-        parts,
-        target_hulls,
-        None,
-        1,
-        tracker,
-        VhacdStage::Split,
-        (0.35, 0.40),
-    )
+    merge_loop(parts, target_hulls, None, 1, tracker, mesh_scale)
 }
 
 // Stable slots preserve canonical pair indices. Only costs incident to the
@@ -171,6 +171,7 @@ pub(crate) fn reduce(
     parts: &mut Vec<Part>,
     total: usize,
     params: &VhacdParams,
+    mesh_scale: f64,
     tracker: &mut ProgressTracker<'_>,
 ) -> bool {
     merge_loop(
@@ -179,7 +180,6 @@ pub(crate) fn reduce(
         Some(params.concavity * 0.5),
         total,
         tracker,
-        VhacdStage::Merge,
-        (0.75, 0.90),
+        mesh_scale,
     )
 }
