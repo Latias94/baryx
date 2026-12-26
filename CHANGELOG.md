@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.4.0]
+
 ### Changed
 
 - **Breaking (`baryx-foundation`, `baryx-core`, `baryx-2d`, `baryx-3d`)**: Collapsed the `BARYXWLD` v1 wire format into a single flat schema (70-byte `SolverConfig` plus flattened 2D/3D shape, joint, `BackFaceMode`, and extension records); frames encoded by `v0.3.0` no longer decode and must be re-encoded.
@@ -31,6 +33,10 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - **Core pool ownership, `f64` BVH slabs & numeric edge cases (`verim`, `baryx-foundation`, `baryx-core`)**: Hardened single-owner `ResidentThreadPool` / `GangWorker` synchronization, added `f64` BVH slab fallback for extreme-coordinate rays, canonicalized `dot3_f64` overflow NaNs, and saturated finite `CoefficientCombineRule::Multiply` overflow.
 - **2D/3D solver, narrowphase, CCD & articulation stability (`baryx-geom2d`, `baryx-geom3d`, `baryx-2d`, `baryx-3d`)**: Fixed extra-manifold `W8`/`W4` parity, warm-start retention across sliding feature-ID matches, continuous speculative relax engagement, 2D/3D CCD recast and link-sweep safety, `f64` SAT/sweep precision and exact rounded-frustum moments, articulation spherical soft-limit panics and stale dense-index lookups, Delassus friction passivity, and articulation stop active-set tolerance against roundoff noise.
 - **Character, buoyancy & extension edge cases (`baryx-character`, `baryx-2d`, `baryx-3d`)**: Fixed 2D/3D character V-groove, steep-slope, moving-platform, recovery, and shape-switch edge cases alongside 2D/3D buoyancy and mutable-compound rollback edge cases.
+
+### Verification
+
+- **Cross-ISA, Miri & release gate matrix**: Verified **2,022/2,022** passing workspace tests, **94/94** Miri-clean checks (`verim` + `baryx-core`), real 3-platform `verim` hardware parity across Windows x86-64 AVX2, Apple Silicon AArch64 NEON, and `wasm32-wasip1 +simd128` (`wasmtime` ARM64 JIT: `parity_f32 = 0x3c70ddd09aecfda7`, `parity_f64 = 0xaa2e6373e1605cbe`), **21/21** `bench` gates (including **16/16** `E1–E15`/`V1` with 0 steady-state allocations on runtime workloads), **25/25** runnable examples, **9/9** `wasm32-unknown-unknown --no-default-features` crates, **30/30** WASM Playground tests across **14/14** interactive scenes, and bilingual 57-page Starlight docs (**70** Rust snippets / **52** executable tests).
 
 ## [0.3.0]
 
@@ -135,7 +141,8 @@ Initial `0.1.0` release of the 11-crate Baryx physics workspace (`baryx`, `baryx
 - **0.x SemVer maturity**: Public APIs across the `0.1` workspace are ready for real engine integration, while minor ergonomic refinements remain possible before `1.0`.
 - **Planned `0.2` performance targets**: Large 3D joint networks (`3D-JointGrid-10k`, `3D-OneIsland-4k`, `3D-ManyIslands-4k`) do not yet match the 8-wide SIMD joint path shipped in `baryx-2d`, and dense mesh drop / raycast throughput (`3D-MeshDrop-4k`, `3D-RayMesh-128k`) leaves room for optimization.
 
-[Unreleased]: https://github.com/Latias94/baryx/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Latias94/baryx/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Latias94/baryx/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Latias94/baryx/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Latias94/baryx/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Latias94/baryx/releases/tag/v0.1.0

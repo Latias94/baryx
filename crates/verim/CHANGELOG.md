@@ -6,6 +6,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.4.0]
+
 ### Changed
 
 - **Linear algebra & quantization hot paths**: Added internal non-negative `sqrt` fast paths (`sqrt_f32_nonneg`) with cold fallback paths for `Vec2`/`Vec3`/`Vec4::normalize_or_zero` and `Quat::normalized_blend`, rewrote `Mat4::mul_mat4` and `Mat4::inverse_or_zero` around in-register 4-lane swizzles (`Simd4Ext`) with deferred NaN canonicalization and zero intermediate scalar spills, replaced scalar `sin_cos` and `Quat::slerp` interior trig with single-lane paths, and replaced dynamic component indexing in `pack_quat_smallest_three_u32`/`u64` and `unpack_quat_smallest_three_u32`/`u64` with explicit registerized 4-arm matches.
@@ -50,7 +52,8 @@ Initial standalone release of `verim` (`#![no_std]`, zero mandatory dependencies
 - **5-backend bit-exact `Simd` abstraction**: Added `Scalar4`, `Sse2`, `Avx2` (8-wide), `Neon`, and `Wasm128` backends with zero FMA, exact IEEE `div`/`sqrt`, canonical `min`/`max`, software subnormal flush at `1e-20`, transcendental kernels (`sin_cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `exp2`, `ln`, `log2`, `powf`), `DeterministicFpGuard`, and `parity_digest`.
 - **Network quantization**: Added smallest-three quaternion packing (`pack_quat_smallest_three_u32` / `u64`), bounded uniform grids (`quantize_u16`, `quantize_u32`, `quantize_unit_i16`), and `pack_vec3_u16`.
 
-[Unreleased]: https://github.com/Latias94/baryx/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Latias94/baryx/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Latias94/baryx/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Latias94/baryx/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Latias94/baryx/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Latias94/baryx/releases/tag/v0.1.0

@@ -52,7 +52,7 @@
 
 ## 为什么选择 Baryx？
 
-- **回滚期间全程保持 SIMD 开启。** 在相同的固定输入与配置下，跨 `Scalar4`、`Sse2`、`Avx2`（8 路宽）、`Neon` 与 `Wasm128` 以及 1–16 个工作线程保持逐比特一致仿真——已通过 **2,003/2,003** 项工作区测试、**94/94** 项 Miri 零 UB 检查（`verim` + `baryx-core`）、Windows x86-64 AVX2 与 Apple Silicon AArch64 NEON 之间 **26/26** 项逐比特一致的 `parity_v1` BLAKE3 摘要校验、`verim` 三平台实机硬件一致校验（`x86_64`、Apple Silicon `aarch64`、`wasm32-wasip1 +simd128` via `wasmtime`），以及 53 项真实工作室问题回归测试与 **14/14** 个 WebAssembly 场景验证。
+- **回滚期间全程保持 SIMD 开启。** 在相同的固定输入与配置下，跨 `Scalar4`、`Sse2`、`Avx2`（8 路宽）、`Neon` 与 `Wasm128` 以及 1–16 个工作线程保持逐比特一致仿真——已通过 **2,022/2,022** 项工作区测试、**94/94** 项 Miri 零 UB 检查（`verim` + `baryx-core`）、Windows x86-64 AVX2 与 Apple Silicon AArch64 NEON 之间 **26/26** 项逐比特一致的 `parity_v1` BLAKE3 摘要校验、`verim` 三平台实机硬件一致校验（`x86_64`、Apple Silicon `aarch64`、`wasm32-wasip1 +simd128` via `wasmtime`），以及 53 项真实工作室问题回归测试与 **14/14** 个 WebAssembly 场景验证。
 - **只为你发布的 crate 付费。** `baryx-2d` 与 `baryx-3d` 按维度严格隔离（`#![no_std]` + `alloc`），13 个工作区库中有 11 个强制启用 `#![forbid(unsafe_code)]`（由 CI 中的 `ci/check_boundaries.py` 强制门禁；库代码中的 `unsafe` 仅严格收口于 `verim` 的 SIMD/`fp_guard` 以及 `baryx-core` 的 `disjoint` 图着色散射写入与常驻线程池，并通过 Miri 零 UB 审计），无 C++ 工具链依赖，也无强制 ECS 绑定。
 - **零分配回滚、网络纠偏、量化增量与二进制持久化。** 两级写时复制（CoW）快照（`capture_snapshot`、`restore_snapshot`、`recycle_snapshot`、`RollbackRing` 与通过 `reserve_rollback_capacity` 自动计算的动态 CoW 目录池预算）在三大桌面平台共享未变更页并维持 0 稳态分配；非破坏性 `reconcile_body_state` + `BodyChangeFlags` 在不重置接触热启动的前提下平滑纠偏；`BARYXDLT` 量化帧用于低带宽增量同步；扁平规范二进制 `BARYXWLD` v1 `encode_binary_state` / `decode_binary_state`（默认自动启用安全 `BinaryLimits` 预算；`E10` quick 约 259 MiB/s 编码、约 219 MiB/s 解码）配合 `BARYXREC`/`BARYXSTR` 离线双端 1-ULP 回放与浏览器实时 WebSocket 调试器闭环解决中途加入与失步排查。
 - **一流的 2D / 3D 几何体、地形与宽 SIMD 求解器。** `baryx-2d` 与 `baryx-3d` 均提供 8 路宽 SIMD 接触与刚体关节求解器、统一 RAII 拉取步进（`WorldStep2d` / `WorldStep3d`，通过 `begin_step`/`continue_step`/`continue_step_batched`/`finish_step` 推进并在提前 `drop` 时自动回滚）、无世界纯几何工具套件（`StaticScene2d`/`3d`、`PolylineBvh2d`、`TriangleBvh3d`、`try_project_point`、`shape_distance`、`split_mesh_by_plane_3d`）、`ContactEventKind::Hit` 速度阈值事件、径向爆炸 `explode`、`CoefficientCombineRule` 与自定义材质组合回调、`enable_restitution_propagation`、`enable_dynamic_ccd`、可断裂关节（`JointBrokenEvent`）、浮力与可变复合体。`baryx-2d` 新增 `Wheel`/`Filter`/`Mover`/`Pogo` 关节、统一 `JointSpring2d`、`CustomConstraint2d`、`ChainDesc2d`、`decompose_polygon_2d` 与 `apply_wind`；`baryx-3d` 新增 `PathConstraint3d`、`TaperedCylinder3d`、`OffsetCenterOfMassShape3d`、`EmptyShape3d`、支持局部热更新的 `HeightField3d`/`VoxelGrid3d`、QBVH4 `TriMesh3d`、`HalfSpace3d`、`TaperedCapsule3d`、Featherstone RNEA/IK 铰接树以及支持 `Voxel` + CoACD 级 `MeshCut` 与 `BARYXVHC` 缓存的纯 Rust `baryx-vhacd`。
@@ -74,7 +74,7 @@ cargo run --locked --example hello_3d
 
 ```toml
 [dependencies]
-baryx = "0.3"
+baryx = "0.4"
 ```
 
 ### 2D · 让一个圆形自由下落一步
@@ -191,7 +191,7 @@ Phase H 专项性能优化（Windows x86-64 Intel i7-11700 AVX2 空闲 CPU Relea
 
 ```toml
 [dependencies]
-baryx = { version = "0.3", default-features = false, features = ["3d"] }
+baryx = { version = "0.4", default-features = false, features = ["3d"] }
 ```
 
 | Feature | 作用 |

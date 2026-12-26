@@ -31,7 +31,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "baryx"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "baryx-2d",
  "baryx-3d",
@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "baryx-2d"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "baryx-core",
  "baryx-foundation",
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "baryx-3d"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "baryx-core",
  "baryx-foundation",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "baryx-character"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "baryx-2d",
  "baryx-3d",
@@ -93,14 +93,14 @@ dependencies = [
 
 [[package]]
 name = "baryx-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-foundation"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "verim",
@@ -108,21 +108,21 @@ dependencies = [
 
 [[package]]
 name = "baryx-geom2d"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-geom3d"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-ragdoll"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "baryx-3d",
  "baryx-core",
@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "baryx-softbody"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "baryx-3d",
  "baryx-core",
@@ -142,7 +142,7 @@ dependencies = [
 
 [[package]]
 name = "baryx-vehicle"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "baryx-3d",
  "baryx-core",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "baryx-vhacd"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "baryx-foundation",
  "baryx-geom3d",
@@ -907,7 +907,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "verim"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "wide"

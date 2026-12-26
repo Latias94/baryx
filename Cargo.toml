@@ -51,7 +51,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -70,18 +70,18 @@ disallowed_types = "deny"
 
 [workspace.dependencies]
 serde = { version = "1.0", default-features = false }
-verim = { version = "0.3.0", path = "crates/verim", default-features = false }
-baryx-foundation = { version = "0.3.0", path = "crates/baryx-foundation", default-features = false }
-baryx-core = { version = "0.3.0", path = "crates/baryx-core", default-features = false }
-baryx-geom2d = { version = "0.3.0", path = "crates/baryx-geom2d", default-features = false }
-baryx-geom3d = { version = "0.3.0", path = "crates/baryx-geom3d", default-features = false }
-baryx-2d = { version = "0.3.0", path = "crates/baryx-2d", default-features = false }
-baryx-3d = { version = "0.3.0", path = "crates/baryx-3d", default-features = false }
-baryx-character = { version = "0.3.0", path = "crates/baryx-character", default-features = false }
-baryx-vehicle = { version = "0.3.0", path = "crates/baryx-vehicle", default-features = false }
-baryx-ragdoll = { version = "0.3.0", path = "crates/baryx-ragdoll", default-features = false }
-baryx-vhacd = { version = "0.3.0", path = "crates/baryx-vhacd", default-features = false }
-baryx-softbody = { version = "0.3.0", path = "crates/baryx-softbody", default-features = false }
+verim = { version = "0.4.0", path = "crates/verim", default-features = false }
+baryx-foundation = { version = "0.4.0", path = "crates/baryx-foundation", default-features = false }
+baryx-core = { version = "0.4.0", path = "crates/baryx-core", default-features = false }
+baryx-geom2d = { version = "0.4.0", path = "crates/baryx-geom2d", default-features = false }
+baryx-geom3d = { version = "0.4.0", path = "crates/baryx-geom3d", default-features = false }
+baryx-2d = { version = "0.4.0", path = "crates/baryx-2d", default-features = false }
+baryx-3d = { version = "0.4.0", path = "crates/baryx-3d", default-features = false }
+baryx-character = { version = "0.4.0", path = "crates/baryx-character", default-features = false }
+baryx-vehicle = { version = "0.4.0", path = "crates/baryx-vehicle", default-features = false }
+baryx-ragdoll = { version = "0.4.0", path = "crates/baryx-ragdoll", default-features = false }
+baryx-vhacd = { version = "0.4.0", path = "crates/baryx-vhacd", default-features = false }
+baryx-softbody = { version = "0.4.0", path = "crates/baryx-softbody", default-features = false }
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 bytemuck = { version = "1.25", default-features = false, features = ["derive"] }
 glam = { version = "0.34", default-features = false, features = ["nostd-libm", "f64"] }

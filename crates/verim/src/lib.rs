@@ -21,7 +21,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! verim = { version = "0.3", default-features = false }
+//! verim = { version = "0.4", default-features = false }
 //! ```
 //!
 //! A point at the local origin follows the translation of its model matrix.

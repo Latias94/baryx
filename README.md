@@ -52,7 +52,7 @@ All recordings are generated directly from Baryx's `DebugDraw` callbacks ([tools
 
 ## Why Baryx?
 
-- **SIMD stays on during rollback.** Bit-identical simulation across `Scalar4`, `Sse2`, `Avx2` (8-wide), `Neon`, and `Wasm128`, and across 1–16 worker threads for identical fixed inputs and configuration—verified by **2,003/2,003** passing workspace tests, **94/94** Miri-clean checks (`verim` + `baryx-core`), **26/26** bit-identical `parity_v1` BLAKE3 digests across Windows x86-64 AVX2 and Apple Silicon AArch64 NEON, real 3-platform `verim` hardware parity (`x86_64`, Apple Silicon `aarch64`, and `wasm32-wasip1 +simd128` via `wasmtime`), 53 real-world studio regressions, and **14/14** WebAssembly scenes.
+- **SIMD stays on during rollback.** Bit-identical simulation across `Scalar4`, `Sse2`, `Avx2` (8-wide), `Neon`, and `Wasm128`, and across 1–16 worker threads for identical fixed inputs and configuration—verified by **2,022/2,022** passing workspace tests, **94/94** Miri-clean checks (`verim` + `baryx-core`), **26/26** bit-identical `parity_v1` BLAKE3 digests across Windows x86-64 AVX2 and Apple Silicon AArch64 NEON, real 3-platform `verim` hardware parity (`x86_64`, Apple Silicon `aarch64`, and `wasm32-wasip1 +simd128` via `wasmtime`), 53 real-world studio regressions, and **14/14** WebAssembly scenes.
 - **Pay only for the crates you ship.** `baryx-2d` and `baryx-3d` are dimension-isolated (`#![no_std]` + `alloc`), `#![forbid(unsafe_code)]` covers 11 of the 13 workspace libraries (CI-enforced via `ci/check_boundaries.py`; library `unsafe` is strictly confined to `verim`'s SIMD/`fp_guard` and `baryx-core`'s `disjoint` graph-colored scatter & resident pool, audited under Miri with 0 UB), and there is no C++ toolchain or mandatory ECS coupling.
 - **Zero-allocation rollback, netcode reconcile, quantized deltas & binary persistence.** Two-tier CoW snapshots (`capture_snapshot`, `restore_snapshot`, `recycle_snapshot`, `RollbackRing`, dynamic CoW directory pool sizing via `reserve_rollback_capacity`) share unchanged pages with 0 steady-state allocations across Windows, Linux, and macOS; non-destructive `reconcile_body_state` + `BodyChangeFlags` preserve contact warm-starts; `BARYXDLT` quantized deltas serve constrained-bandwidth sync; and flat canonical `BARYXWLD` v1 `encode_binary_state` / `decode_binary_state` (enforcing safe-default `BinaryLimits` automatically; ~259 MiB/s encode, ~219 MiB/s decode on `E10` quick) plus `BARYXREC`/`BARYXSTR` offline diff replay and Live WebSocket Inspector close late-join and 1-ULP desync diagnosis.
 - **First-class 2D & 3D geometry, terrain & wide-SIMD solvers.** Both `baryx-2d` and `baryx-3d` run 8-wide SIMD contact and rigid joint solvers, unified RAII pull-model stepping (`WorldStep2d` / `WorldStep3d` with `begin_step`/`continue_step`/`continue_step_batched`/`finish_step` and automatic drop rollback), world-free pure-geometry suites (`StaticScene2d`/`3d`, `PolylineBvh2d`, `TriangleBvh3d`, `try_project_point`, `shape_distance`, `split_mesh_by_plane_3d`), `ContactEventKind::Hit` speed thresholds, radial `explode`, `CoefficientCombineRule` + custom material combiners, `enable_restitution_propagation`, `enable_dynamic_ccd`, breakable joints (`JointBrokenEvent`), buoyancy, and mutable compounds. `baryx-2d` adds `Wheel`, `Filter`, `Mover`, `Pogo` joints, unified `JointSpring2d`, `CustomConstraint2d`, `ChainDesc2d`, `decompose_polygon_2d`, and `apply_wind`; `baryx-3d` adds `PathConstraint3d`, `TaperedCylinder3d`, `OffsetCenterOfMassShape3d`, `EmptyShape3d`, hot-refit `HeightField3d`/`VoxelGrid3d`, QBVH4 `TriMesh3d`, `HalfSpace3d`, `TaperedCapsule3d`, Featherstone RNEA/IK articulations, and `baryx-vhacd` (`Voxel` + CoACD-style `MeshCut` + `BARYXVHC` cache).
@@ -74,7 +74,7 @@ To add the facade crate to a project:
 
 ```toml
 [dependencies]
-baryx = "0.3"
+baryx = "0.4"
 ```
 
 ### 2D · Step a falling circle
@@ -191,7 +191,7 @@ For a lean 3D-only `no_std` + `alloc` build:
 
 ```toml
 [dependencies]
-baryx = { version = "0.3", default-features = false, features = ["3d"] }
+baryx = { version = "0.4", default-features = false, features = ["3d"] }
 ```
 
 | Feature | Effect |

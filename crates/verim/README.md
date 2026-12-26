@@ -46,7 +46,7 @@ fn tick_and_build_render_matrix(angles: &[f32], weights: &[f32]) -> glam::Mat4 {
 
 ```toml
 [dependencies]
-verim = { version = "0.3", default-features = false }
+verim = { version = "0.4", default-features = false }
 ```
 
 ```rust
@@ -129,7 +129,7 @@ the standard library nor a heap. A format may have its own requirements.
 
 ```toml
 [dependencies]
-verim = { version = "0.3", default-features = false, features = ["serde"] }
+verim = { version = "0.4", default-features = false, features = ["serde"] }
 serde = { version = "1.0", default-features = false }
 ```
 
