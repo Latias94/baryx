@@ -228,6 +228,7 @@ pub struct SoftBodyController3d<P: WorldPos3 = Vec3> {
     asset: Arc<SoftBodyAsset3d>,
     config: SoftBodyConfig3d,
     pub(crate) shared: Arc<Shared>,
+    cached_gen: Option<u32>,
     frame: Frame<P>,
     backup: Frame<P>,
     positions: Vec<P>,
@@ -263,10 +264,12 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
             tears: asset.tears.clone(),
             scratch: frame.clone(),
         }))?;
+        let cached_gen = Some(shared.generation());
         Ok(Self {
             asset,
             config,
             shared,
+            cached_gen,
             backup: frame.clone(),
             frame,
             positions,
@@ -274,6 +277,18 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
             solver,
             checkpoint: CoreCheckpoint3d::default(),
         })
+    }
+
+    /// Reloads `self.frame` from `self.shared` only if an external host operation
+    /// (`restore_tier1`, `on_shift_origin_3d`) or an aborted mutation invalidated the local cache.
+    #[inline]
+    fn sync_frame(&mut self) -> Result<u32> {
+        let epoch = self.shared.generation();
+        if self.cached_gen != Some(epoch) {
+            self.shared.load(&mut self.frame)?;
+            self.cached_gen = Some(epoch);
+        }
+        Ok(epoch)
     }
 
     /// Immutable rest data, faces, constraints, and render edges.
@@ -316,7 +331,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     /// Updates local-space inertia scaling and velocity caps at runtime (rollback-tracked).
     pub fn set_local_space_config(&mut self, config: LocalSpaceConfig3d) -> Result {
         config.validate()?;
-        self.shared.load(&mut self.frame)?;
+        self.sync_frame()?;
         self.frame.local_space = config;
         self.frame.wake();
         self.shared.store(&self.frame);
@@ -400,9 +415,11 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         )?;
         require(transform.q.dot(transform.q) > 1e-12 && dt > 0.0)?;
         let q = transform.q.normalize();
-        self.shared.load(&mut self.frame)?;
+        let epoch = self.sync_frame()?;
+        let was_local = self.frame.local_frame_active;
+        self.cached_gen = None;
 
-        if !self.frame.local_frame_active {
+        if !was_local {
             self.enter_local_frame()?;
             self.frame.prev_ref_pos = transform.p;
             self.frame.prev_ref_rot = q;
@@ -422,8 +439,14 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         if moved {
             self.frame.wake();
         }
-        self.frame.validate()?;
-        self.shared.store(&self.frame);
+        if was_local {
+            self.frame.validate_reference_frame_update()?;
+            self.shared.patch_reference_frame(&self.frame);
+        } else {
+            self.frame.validate()?;
+            self.shared.store(&self.frame);
+        }
+        self.cached_gen = Some(epoch);
         Ok(())
     }
 
@@ -438,7 +461,8 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         )?;
         require(transform.q.dot(transform.q) > 1e-12)?;
         let q = transform.q.normalize();
-        self.shared.load(&mut self.frame)?;
+        let epoch = self.sync_frame()?;
+        self.cached_gen = None;
 
         let active_n = self.frame.active_particles;
         if !self.frame.local_frame_active {
@@ -496,6 +520,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         self.frame.wake();
         self.frame.validate()?;
         self.shared.store(&self.frame);
+        self.cached_gen = Some(epoch);
         Ok(())
     }
 
@@ -538,11 +563,13 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         for &c in colliders {
             let _ = c.validated()?;
         }
-        self.shared.load(&mut self.frame)?;
-        let preserve_prev = colliders.len() == self.frame.local_collider_count
+        let epoch = self.sync_frame()?;
+        let old_count = self.frame.local_collider_count;
+        self.cached_gen = None;
+        let preserve_prev = colliders.len() == old_count
             && colliders
                 .iter()
-                .zip(&self.frame.local_colliders[..self.frame.local_collider_count])
+                .zip(&self.frame.local_colliders[..old_count])
                 .all(|(n, old)| n.shape.tag() == old.curr.shape.tag());
         let lod_pending = self.frame.lod_tick_accum > 0;
         for (i, &c) in colliders.iter().enumerate() {
@@ -564,7 +591,12 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         }
         self.frame.local_collider_count = colliders.len();
         self.frame.wake();
-        self.shared.store(&self.frame);
+        if old_count > 0 && colliders.len() == old_count {
+            self.shared.patch_all_local_colliders(&self.frame);
+        } else {
+            self.shared.store(&self.frame);
+        }
+        self.cached_gen = Some(epoch);
         Ok(())
     }
 
@@ -576,7 +608,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         shape: LocalColliderShape3d,
     ) -> Result {
         let mut validated = shape.validated()?;
-        self.shared.load(&mut self.frame)?;
+        self.sync_frame()?;
         require(index < self.frame.local_collider_count)?;
         validated = self.collider_to_sim(validated)?;
         let lod_pending = self.frame.lod_tick_accum > 0;
@@ -590,7 +622,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         }
         entry.curr.shape = validated;
         self.frame.wake();
-        self.shared.store(&self.frame);
+        self.shared.patch_local_collider(&self.frame, index);
         Ok(())
     }
 
@@ -607,19 +639,24 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         for &z in zones {
             let _ = z.validated()?;
         }
-        self.shared.load(&mut self.frame)?;
+        self.sync_frame()?;
+        let old_count = self.frame.wind_zone_count;
         for (i, &z) in zones.iter().enumerate() {
             self.frame.wind_zones[i] = z.validated()?;
         }
         self.frame.wind_zone_count = zones.len();
         self.frame.wake();
-        self.shared.store(&self.frame);
+        if old_count > 0 && zones.len() == old_count {
+            self.shared.patch_wind_zones(&self.frame);
+        } else {
+            self.shared.store(&self.frame);
+        }
         Ok(())
     }
 
     /// Removes all local wind zones.
     pub fn clear_wind_zones(&mut self) {
-        let res = self.shared.load(&mut self.frame);
+        let res = self.sync_frame();
         debug_assert!(res.is_ok(), "clear_wind_zones load failed: {res:?}");
         if self.frame.wind_zone_count > 0 {
             self.frame.wind_zone_count = 0;
@@ -636,7 +673,8 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
             step_interval,
         };
         lod.validate()?;
-        self.shared.load(&mut self.frame)?;
+        let epoch = self.sync_frame()?;
+        self.cached_gen = None;
         self.frame.lod_blend = blend;
         self.frame.lod_step_interval = step_interval;
         if blend <= 0.0 || step_interval == 1 {
@@ -648,6 +686,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         self.frame.wake();
         self.frame.validate()?;
         self.shared.store(&self.frame);
+        self.cached_gen = Some(epoch);
         Ok(())
     }
 
@@ -683,7 +722,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
 
     /// Resets any accumulated plastic deformation back to the asset's initial rest lengths and angles.
     pub fn reset_plasticity(&mut self) {
-        let res = self.shared.load(&mut self.frame);
+        let res = self.sync_frame();
         debug_assert!(res.is_ok(), "reset_plasticity load failed: {res:?}");
         self.frame.reset_plasticity_to_asset(&self.asset);
         self.frame.wake();
@@ -709,7 +748,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     /// Sever a distance constraint (or split its vertex in [`TearMode::VertexSplit`] mode).
     /// Returns true and wakes the body only on the first cut. Invalid indices return an error.
     pub fn tear_edge(&mut self, edge_index: usize) -> Result<bool> {
-        self.shared.load(&mut self.frame)?;
+        self.sync_frame()?;
         let changed = match self.config.tear_mode {
             TearMode::Bitset => {
                 require(edge_index < self.asset.distances.len())?;
@@ -738,7 +777,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         let _fp = DeterministicFpGuard::enter();
         finite(center.to_dvec3().is_finite() && radius.is_finite())?;
         require(radius >= 0.0)?;
-        self.shared.load(&mut self.frame)?;
+        self.sync_frame()?;
         let rel = center.to_dvec3() - self.frame.origin.to_dvec3();
         finite(rel.is_finite())?;
         let center_sim = if self.frame.local_frame_active {
@@ -827,10 +866,12 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
 
     /// Explicitly wakes the soft body and resets its sleep timer.
     pub fn wake(&mut self) {
-        let res = self.shared.load(&mut self.frame);
+        let res = self.sync_frame();
         debug_assert!(res.is_ok(), "wake load failed: {res:?}");
-        self.frame.wake();
-        self.shared.store(&self.frame);
+        if self.frame.sleeping || self.frame.sleep_timer != 0.0 {
+            self.frame.wake();
+            self.shared.patch_wake();
+        }
     }
 
     /// Current world positions in active particle order.
@@ -909,11 +950,11 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     /// aerodynamic drag and lift). Wakes the soft body if the wind vector changes.
     pub fn set_wind(&mut self, wind_velocity: Vec3) -> Result {
         finite(wind_velocity.is_finite())?;
-        self.shared.load(&mut self.frame)?;
+        self.sync_frame()?;
         if self.frame.wind != wind_velocity {
             self.frame.wind = wind_velocity;
             self.frame.wake();
-            self.shared.store(&self.frame);
+            self.shared.patch_wind(&self.frame);
         }
         Ok(())
     }
@@ -921,7 +962,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     /// Applies an instantaneous world-space impulse (`N*s`) to particle `i` and wakes the soft body.
     pub fn apply_particle_impulse(&mut self, i: usize, impulse: Vec3) -> Result {
         finite(impulse.is_finite())?;
-        self.shared.load(&mut self.frame)?;
+        let epoch = self.sync_frame()?;
         require(i < self.frame.active_particles)?;
         let raw_w = if self.frame.split_dirty {
             self.frame.dyn_inv_mass[i]
@@ -939,26 +980,30 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
             } else {
                 impulse
             };
+            self.cached_gen = None;
             self.frame.velocity[i] = (self.frame.velocity[i] + imp_local * w).flush_subnormal();
             self.frame.wake();
             self.frame.validate()?;
-            self.shared.store(&self.frame);
+            self.shared.patch_base_particle(&self.frame, i);
+            self.cached_gen = Some(epoch);
         }
         Ok(())
     }
 
     /// Teleports a particle to a fixed world-space pin, clears its velocity, and wakes the soft body.
     pub fn set_particle_pin(&mut self, i: usize, position: P) -> Result {
-        self.shared.load(&mut self.frame)?;
+        let epoch = self.sync_frame()?;
         require(i < self.frame.active_particles)?;
         let p = self.frame.world_to_local(position);
         finite(p.is_finite())?;
+        self.cached_gen = None;
         self.frame.pins[i] = Pin::Fixed(p);
         self.frame.x[i] = p;
         self.frame.velocity[i] = Vec3::ZERO;
         self.frame.wake();
         self.frame.validate()?;
-        self.shared.store(&self.frame);
+        self.shared.patch_base_particle(&self.frame, i);
+        self.cached_gen = Some(epoch);
         Ok(())
     }
 
@@ -983,11 +1028,11 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     }
 
     fn pin(&mut self, i: usize, pin: Pin) -> Result {
-        self.shared.load(&mut self.frame)?;
+        self.sync_frame()?;
         require(i < self.frame.active_particles)?;
         self.frame.pins[i] = pin;
         self.frame.wake();
-        self.shared.store(&self.frame);
+        self.shared.patch_base_particle(&self.frame, i);
         Ok(())
     }
 
@@ -1031,7 +1076,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
             require(by_vertex && (normals_empty || normals_by_vertex))?;
         }
 
-        self.shared.load(&mut self.frame)?;
+        let epoch = self.sync_frame()?;
 
         // Pre-validate EVERY incoming target and normal before mutating ANY live state.
         for &t in targets {
@@ -1045,6 +1090,8 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         for &n in normals {
             finite(n.is_finite())?;
         }
+
+        self.cached_gen = None;
 
         let lod_pending = self.frame.lod_tick_accum > 0;
         let mut moved = false;
@@ -1157,6 +1204,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         }
         self.frame.validate()?;
         self.shared.store(&self.frame);
+        self.cached_gen = Some(epoch);
         Ok(())
     }
 
@@ -1165,11 +1213,11 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     pub fn set_skinned_max_distance_multiplier(&mut self, scale: f32) -> Result {
         finite(scale.is_finite())?;
         require(scale >= 0.0)?;
-        self.shared.load(&mut self.frame)?;
+        self.sync_frame()?;
         if self.frame.skinned_scale != scale {
             self.frame.skinned_scale = scale;
             self.frame.wake();
-            self.shared.store(&self.frame);
+            self.shared.patch_skinned_scale(&self.frame);
         }
         Ok(())
     }
@@ -1235,9 +1283,64 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         self.solver.tear_events.clear();
         finite(dt.is_finite())?;
         require((1e-8..=1e3).contains(&dt))?;
-        self.shared.load(&mut self.frame)?;
+        let epoch = self.sync_frame()?;
         let tick = world.step_index();
         require(self.frame.tick != Some(tick))?;
+
+        // When rigid coupling is disabled and host step is not requested (`prepare_step`),
+        // `world` is only read; skip `try_core_transaction` and backup decode completely.
+        if !self.config.enable_rigid_coupling && !step {
+            self.cached_gen = None;
+            let res = self.solver.solve(
+                world,
+                &self.asset,
+                self.config,
+                &mut self.frame,
+                dt,
+                scheduler,
+                listener,
+            );
+            if res.is_err() {
+                self.solver.tear_events.clear();
+                return res;
+            }
+            self.frame.tick = Some(tick);
+            self.shared.store(&self.frame);
+            self.cached_gen = Some(epoch);
+            return Ok(());
+        }
+
+        // Coupled `prepare_step`: `world` does not run `step`, so publish directly after the
+        // core transaction commits (zero backup decode; any error leaves `Shared` untouched).
+        if !step {
+            self.cached_gen = None;
+            let result = world.try_core_transaction(&mut self.checkpoint, |world| {
+                if self.config.enable_rigid_coupling && self.frame.lod_blend > 0.0 {
+                    world.commit_static_chunks()?;
+                    world.sync_queries()?;
+                }
+                self.solver.solve(
+                    world,
+                    &self.asset,
+                    self.config,
+                    &mut self.frame,
+                    dt,
+                    scheduler,
+                    listener,
+                )?;
+                Ok(())
+            });
+            if result.is_err() {
+                self.solver.tear_events.clear();
+                return result;
+            }
+            self.frame.tick = Some(tick);
+            self.shared.store(&self.frame);
+            self.cached_gen = Some(epoch);
+            return Ok(());
+        }
+
+        self.cached_gen = None;
         let mut published = false;
         let result = world.try_core_transaction(&mut self.checkpoint, |world| {
             if self.config.enable_rigid_coupling && self.frame.lod_blend > 0.0 {
@@ -1257,9 +1360,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
             // Host step digests include the just-prepared frame. Core checkpoints omit extensions.
             self.shared.publish(&self.frame, &mut self.backup)?;
             published = true;
-            if step {
-                world.step_with_scheduler(dt, scheduler)?;
-            }
+            world.step_with_scheduler(dt, scheduler)?;
             Ok(())
         });
         if result.is_err() {
@@ -1267,6 +1368,8 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
             if published {
                 self.shared.store(&self.backup);
             }
+        } else {
+            self.cached_gen = Some(epoch);
         }
         result
     }
@@ -1375,5 +1478,129 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn direct_shared_patches_match_full_store_and_invalidate_on_restore_and_origin_shift() {
+        use baryx_3d::{DigestMode, World3d, World3dSnapshot};
+
+        let asset = SoftBodyAsset3d::cloth_grid(3, 3, 0.2, 0.02, 1e-4, 1e-3).unwrap();
+        let cfg = SoftBodyConfig3d {
+            enable_rigid_coupling: false,
+            allow_sleeping: true,
+            sleep_time_threshold: 0.0,
+            ..Default::default()
+        };
+        let pose0 = BodyPose3d::new(Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY);
+        let mut w = World3d::new();
+        let mut sb = SoftBodyController3d::register(&mut w, 1, asset.clone(), pose0, cfg).unwrap();
+
+        let assert_shared_exact = |sb: &SoftBodyController3d<Vec3>| {
+            let patched = sb.state_digest();
+            let mut reloaded = sb.frame.clone();
+            sb.shared.load(&mut reloaded).unwrap();
+            sb.shared.store(&reloaded);
+            assert_eq!(patched, sb.state_digest());
+        };
+
+        // 1. Enter local frame (full store) then patch reference frame repeatedly.
+        sb.set_reference_frame(pose0, 1.0 / 60.0).unwrap();
+        assert_shared_exact(&sb);
+        let pose1 = BodyPose3d::new(
+            Vec3::new(0.25, 1.0, -0.1),
+            Quat::from_axis_angle(Vec3::Y, 0.35).normalize(),
+        );
+        sb.set_reference_frame(pose1, 1.0 / 60.0).unwrap();
+        assert_shared_exact(&sb);
+        assert_eq!(sb.reference_frame(), Some(pose1));
+
+        // 2. Set local colliders, then patch individual and full lists.
+        let cols = [
+            LocalCollider3d::sphere(Vec3::new(0.0, 0.2, 0.0), 0.1),
+            LocalCollider3d::capsule(Vec3::ZERO, Vec3::Y * 0.3, 0.08),
+        ];
+        sb.set_local_colliders(&cols).unwrap();
+        assert_shared_exact(&sb);
+        sb.update_local_collider_pose(
+            1,
+            LocalColliderShape3d::Capsule {
+                a: Vec3::new(0.05, 0.0, 0.0),
+                b: Vec3::new(0.05, 0.35, 0.0),
+                radius: 0.09,
+            },
+        )
+        .unwrap();
+        assert_shared_exact(&sb);
+        sb.set_local_colliders(&cols).unwrap();
+        assert_shared_exact(&sb);
+
+        // 3. Patch wind, wind zones, pins, impulses, and skinned scale.
+        sb.set_wind(Vec3::new(1.5, 0.0, -0.5)).unwrap();
+        assert_shared_exact(&sb);
+        let wz = [WindZone3d::Directional {
+            velocity: Vec3::new(2.0, 0.0, 0.0),
+        }];
+        sb.set_wind_zones(&wz).unwrap();
+        assert_shared_exact(&sb);
+        sb.set_wind_zones(&[WindZone3d::Directional {
+            velocity: Vec3::new(3.0, 0.5, 0.0),
+        }])
+        .unwrap();
+        assert_shared_exact(&sb);
+        sb.set_particle_pin(4, Vec3::new(0.2, 0.9, 0.0)).unwrap();
+        assert_shared_exact(&sb);
+        sb.clear_particle_pin(4).unwrap();
+        assert_shared_exact(&sb);
+        sb.apply_particle_impulse(4, Vec3::new(0.0, 0.02, 0.0))
+            .unwrap();
+        assert_shared_exact(&sb);
+        sb.set_skinned_max_distance_multiplier(0.5).unwrap();
+        assert_shared_exact(&sb);
+
+        // 4. Snapshot restore + origin shift must bump Shared::generation and resync cached frame!
+        let mut snap = World3dSnapshot::default();
+        w.capture_snapshot(&mut snap);
+        let snap_digest = w.state_digest(DigestMode::ExactInternal).unwrap();
+        sb.prepare_step(&mut w, 1.0 / 60.0, &InlineScheduler)
+            .unwrap();
+        w.step(1.0 / 60.0).unwrap();
+        let after_step_digest = w.state_digest(DigestMode::ExactInternal).unwrap();
+        assert_ne!(after_step_digest, snap_digest);
+
+        w.restore_snapshot(&snap).unwrap();
+        // Now immediately step; must reload restored Shared and match fresh replay bit-for-bit!
+        sb.prepare_step(&mut w, 1.0 / 60.0, &InlineScheduler)
+            .unwrap();
+        w.step(1.0 / 60.0).unwrap();
+        assert_eq!(
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+            after_step_digest
+        );
+
+        // Origin shift must also bump generation so subsequent setter sees shifted origin.
+        w.shift_origin(Vec3::new(10.0, 0.0, 0.0)).unwrap();
+        let shifted_ref = sb.reference_frame().unwrap();
+        assert!((shifted_ref.p.x - (pose1.p.x - 10.0)).abs() < 1e-4);
+        sb.update_local_collider_pose(
+            0,
+            LocalColliderShape3d::Sphere {
+                center: Vec3::new(0.0, 0.25, 0.0),
+                radius: 0.11,
+            },
+        )
+        .unwrap();
+        assert_shared_exact(&sb);
+        assert!((sb.reference_frame().unwrap().p.x - (pose1.p.x - 10.0)).abs() < 1e-4);
+
+        // 5. Failed validation AFTER mutating `self.frame` must invalidate `cached_gen` and leave `Shared` intact.
+        sb.set_particle_pin(4, Vec3::new(1.0e38, 0.0, 0.0)).unwrap();
+        let before_err = sb.state_digest();
+        let bad_pose = BodyPose3d::new(Vec3::new(f32::MAX, 0.0, 0.0), Quat::IDENTITY);
+        assert!(sb.set_reference_frame(bad_pose, 1.0 / 60.0).is_err());
+        assert_eq!(sb.state_digest(), before_err);
+        assert!(sb.cached_gen.is_none());
+        // Next valid call must reload clean Shared and succeed.
+        sb.set_reference_frame(shifted_ref, 1.0 / 60.0).unwrap();
+        assert_shared_exact(&sb);
     }
 }

@@ -572,6 +572,34 @@ impl<P: WorldPos3> Frame<P> {
         }
     }
 
+    /// Fast validation restricted to `origin` + `ref_rot` after an in-place `set_reference_frame`
+    /// update on an already-validated local-frame state.
+    pub fn validate_reference_frame_update(&self) -> Result {
+        require(abs_f32(self.ref_rot.dot(self.ref_rot) - 1.0) < 1e-2)?;
+        let point = |p: Vec3| p.is_finite() && self.origin.add_f32(p).to_dvec3().is_finite();
+        finite(
+            self.origin.to_dvec3().is_finite()
+                && self.ref_pos.to_dvec3().is_finite()
+                && self.ref_rot.is_finite()
+                && self.ref_step_dt.is_finite()
+                && self.ref_step_dt >= 0.0
+                && self.x[..self.active_particles].iter().all(|&p| point(p))
+                && self.pins[..self.active_particles].iter().all(|p| match *p {
+                    Pin::Free | Pin::Body(_, _) => true,
+                    Pin::Fixed(p) => point(p),
+                })
+                && self.skinned_curr.iter().all(|&p| point(p))
+                && self.skinned_prev.iter().all(|&p| point(p)),
+        )?;
+        if self.anim_targets_active {
+            finite(
+                self.anim_targets_curr.iter().all(|&p| point(p))
+                    && self.anim_targets_prev.iter().all(|&p| point(p)),
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result {
         for (mask, count) in [&self.torn_edges, &self.torn_bends, &self.torn_faces]
             .into_iter()

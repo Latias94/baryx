@@ -18,6 +18,9 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 const HEADER_WORDS: usize = 18;
+const WIND_OFFSET: usize = 9;
+const SLEEP_TIMER_OFFSET: usize = 15;
+const SKINNED_SCALE_OFFSET: usize = 16;
 const FLAGS_OFFSET: usize = 17;
 const PARTICLE_STRIDE: usize = 12;
 const PARTICLE_X_OFFSET: usize = 3;
@@ -61,6 +64,7 @@ pub(crate) struct Shared {
     id: u32,
     config: [u8; 32],
     locked: AtomicBool,
+    generation: AtomicU32,
     words: Vec<AtomicU32>,
     live_len: AtomicU32,
     section_mask: AtomicU32,
@@ -246,6 +250,7 @@ impl Shared {
             id,
             config,
             locked: AtomicBool::new(false),
+            generation: AtomicU32::new(1),
             words,
             live_len: AtomicU32::new(0),
             section_mask: AtomicU32::new(0),
@@ -362,9 +367,198 @@ impl Shared {
         Ok(())
     }
 
+    #[inline]
+    pub fn generation(&self) -> u32 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn bump_generation_locked(&self) {
+        let next = self.generation.load(Ordering::Relaxed).wrapping_add(1);
+        self.generation.store(next, Ordering::Release);
+    }
+
+    fn write_dvec3_locked<P: WorldPos3>(&self, offset: usize, pos: P) {
+        let p = pos.to_dvec3();
+        let mut idx = offset;
+        for v in [p.x, p.y, p.z] {
+            let bits = canonicalize_zero_f64(v).to_bits();
+            self.words[idx].store(bits as u32, Ordering::Relaxed);
+            self.words[idx + 1].store((bits >> 32) as u32, Ordering::Relaxed);
+            idx += 2;
+        }
+    }
+
+    fn write_words_locked(&self, offset: usize, slice: &[u32]) {
+        for (i, &w) in slice.iter().enumerate() {
+            self.words[offset + i].store(w, Ordering::Relaxed);
+        }
+    }
+
+    fn wake_locked(&self) {
+        self.words[SLEEP_TIMER_OFFSET].store(0, Ordering::Relaxed);
+        let flags = self.words[FLAGS_OFFSET].load(Ordering::Relaxed);
+        self.words[FLAGS_OFFSET].store(flags & !FLAG_SLEEPING, Ordering::Relaxed);
+    }
+
     pub fn store<P: WorldPos3>(&self, f: &Frame<P>) {
         let _guard = self.lock();
         self.write(f);
+    }
+
+    fn store_external<P: WorldPos3>(&self, f: &Frame<P>) {
+        let _guard = self.lock();
+        self.write(f);
+        self.bump_generation_locked();
+    }
+
+    /// Directly patches the wire words mutated by `set_reference_frame` when `SEC_LOCAL_SPACE`
+    /// is already present, matching a full `store` bit-for-bit without re-encoding all words.
+    pub fn patch_reference_frame<P: WorldPos3>(&self, f: &Frame<P>) {
+        let _guard = self.lock();
+        if (self.section_mask.load(Ordering::Relaxed) & SEC_LOCAL_SPACE) == 0 {
+            self.write(f);
+            return;
+        }
+        self.write_dvec3_locked(0, f.origin);
+        self.words[SLEEP_TIMER_OFFSET].store(
+            flush_subnormal_f32(f.sleep_timer).to_bits(),
+            Ordering::Relaxed,
+        );
+        let flags = self.words[FLAGS_OFFSET].load(Ordering::Relaxed);
+        let new_flags = if f.sleeping {
+            flags | FLAG_SLEEPING
+        } else {
+            flags & !FLAG_SLEEPING
+        };
+        self.words[FLAGS_OFFSET].store(new_flags, Ordering::Relaxed);
+
+        let off = self.sec_offsets[0].load(Ordering::Relaxed) as usize;
+        self.words[off].store(
+            (f.local_frame_active as u32) | ((f.ref_has_delta as u32) << 1),
+            Ordering::Relaxed,
+        );
+        self.words[off + 6].store(
+            flush_subnormal_f32(f.ref_step_dt).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.write_dvec3_locked(off + 7, f.ref_pos);
+        self.write_words_locked(off + 13, &xyzw(f.ref_rot));
+
+        self.local_frame_active
+            .store(f.local_frame_active, Ordering::Relaxed);
+        self.ref_rot_bits[0].store(f.ref_rot.x.to_bits(), Ordering::Relaxed);
+        self.ref_rot_bits[1].store(f.ref_rot.y.to_bits(), Ordering::Relaxed);
+        self.ref_rot_bits[2].store(f.ref_rot.z.to_bits(), Ordering::Relaxed);
+        self.ref_rot_bits[3].store(f.ref_rot.w.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Directly patches a single local proxy collider entry (20 words) + wake flags.
+    pub fn patch_local_collider<P: WorldPos3>(&self, f: &Frame<P>, index: usize) {
+        let _guard = self.lock();
+        if (self.section_mask.load(Ordering::Relaxed) & SEC_LOCAL_COLLIDERS) == 0
+            || index >= self.local_collider_count.load(Ordering::Relaxed) as usize
+        {
+            self.write(f);
+            return;
+        }
+        let off = self.sec_offsets[2].load(Ordering::Relaxed) as usize;
+        let mut cursor = off + 1 + index * LocalColliderState::WORDS_PER_ENTRY;
+        f.local_colliders[index].encode(|w| {
+            self.words[cursor].store(w, Ordering::Relaxed);
+            cursor += 1;
+        });
+        self.wake_locked();
+    }
+
+    /// Directly patches all local proxy collider entries when their count is unchanged and > 0.
+    pub fn patch_all_local_colliders<P: WorldPos3>(&self, f: &Frame<P>) {
+        let _guard = self.lock();
+        let count = f.local_collider_count;
+        if count == 0
+            || (self.section_mask.load(Ordering::Relaxed) & SEC_LOCAL_COLLIDERS) == 0
+            || count != self.local_collider_count.load(Ordering::Relaxed) as usize
+        {
+            self.write(f);
+            return;
+        }
+        let off = self.sec_offsets[2].load(Ordering::Relaxed) as usize;
+        let mut cursor = off + 1;
+        for c in &f.local_colliders[..count] {
+            c.encode(|w| {
+                self.words[cursor].store(w, Ordering::Relaxed);
+                cursor += 1;
+            });
+        }
+        self.wake_locked();
+    }
+
+    /// Directly patches wind zones when their count is unchanged and > 0.
+    pub fn patch_wind_zones<P: WorldPos3>(&self, f: &Frame<P>) {
+        let _guard = self.lock();
+        let count = f.wind_zone_count;
+        if count == 0 || (self.section_mask.load(Ordering::Relaxed) & SEC_WIND_ZONES) == 0 {
+            self.write(f);
+            return;
+        }
+        let off = self.sec_offsets[3].load(Ordering::Relaxed) as usize;
+        if self.words[off].load(Ordering::Relaxed) as usize != count {
+            self.write(f);
+            return;
+        }
+        let mut cursor = off + 2;
+        for z in &f.wind_zones[..count] {
+            z.encode(|w| {
+                self.words[cursor].store(w, Ordering::Relaxed);
+                cursor += 1;
+            });
+        }
+        self.wake_locked();
+    }
+
+    /// Directly patches global wind vector + wake flags.
+    pub fn patch_wind<P: WorldPos3>(&self, f: &Frame<P>) {
+        let _guard = self.lock();
+        self.write_words_locked(WIND_OFFSET, &xyz(f.wind));
+        self.wake_locked();
+    }
+
+    /// Directly patches sleep timer and sleeping flag.
+    pub fn patch_wake(&self) {
+        let _guard = self.lock();
+        self.wake_locked();
+    }
+
+    /// Directly patches `skinned_scale` + wake flags.
+    pub fn patch_skinned_scale<P: WorldPos3>(&self, f: &Frame<P>) {
+        let _guard = self.lock();
+        self.words[SKINNED_SCALE_OFFSET].store(
+            flush_subnormal_f32(f.skinned_scale).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.wake_locked();
+    }
+
+    /// Directly patches a single base particle slot (pin, position, velocity) + wake flags.
+    pub fn patch_base_particle<P: WorldPos3>(&self, f: &Frame<P>, i: usize) {
+        let _guard = self.lock();
+        if i >= self.base_particles {
+            self.write(f);
+            return;
+        }
+        let base = HEADER_WORDS + i * PARTICLE_STRIDE;
+        let (tag, body, anchor) = match f.pins[i] {
+            Pin::Free => (0, BodyId::NULL, Vec3::ZERO),
+            Pin::Fixed(p) => (1, BodyId::NULL, p),
+            Pin::Body(id, p) => (2, id, p),
+        };
+        self.words[base].store(tag, Ordering::Relaxed);
+        self.words[base + 1].store(body.index, Ordering::Relaxed);
+        self.words[base + 2].store(body.generation, Ordering::Relaxed);
+        self.write_words_locked(base + 3, &xyz(f.x[i]));
+        self.write_words_locked(base + 6, &xyz(f.velocity[i]));
+        self.write_words_locked(base + 9, &xyz(anchor));
+        self.wake_locked();
     }
 
     pub fn hash(&self, h: &mut CanonicalHasher) {
@@ -1258,6 +1452,7 @@ impl<P: WorldPos3> WorldExtension for Extension<P> {
         }
         f.validate()?;
         self.shared.write(f);
+        self.shared.bump_generation_locked();
         Ok(())
     }
 
@@ -1317,7 +1512,7 @@ impl<P: WorldPos3> WorldExtension for Extension<P> {
                 valid &= words.next() == Some(w);
             });
         require(valid && words.next().is_none())?;
-        self.shared.store(&self.scratch);
+        self.shared.store_external(&self.scratch);
         Ok(())
     }
 

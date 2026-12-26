@@ -264,15 +264,29 @@ pub(crate) struct Pass<'a> {
 
 impl Pass<'_> {
     pub fn run(self) {
+        let max_workers = self.scheduler.worker_count().clamp(1, 16);
         for ids in &self.asset.colors[2] {
             if ids.is_empty() {
                 continue;
             }
-            let workers = self
-                .scheduler
-                .worker_count()
-                .clamp(1, 16)
-                .min(ids.len().div_ceil(16));
+            let workers = max_workers.min(ids.len().div_ceil(16));
+            if workers == 1 {
+                for &id in ids {
+                    let row = self.asset.volumes[id];
+                    let mut p = row.vertices.map(|i| self.x[i]);
+                    let rest = row.vertices.map(|i| self.asset.rest[i]);
+                    let w = row.vertices.map(|i| self.weights[i]);
+                    let mut lam = self.lambda[id];
+                    solve_tet(&mut p, rest, w, row, self.hh, &mut lam);
+                    self.lambda[id] = lam;
+                    for (k, &vi) in row.vertices.iter().enumerate() {
+                        if self.weights[vi] > 0.0 {
+                            self.x[vi] = p[k];
+                        }
+                    }
+                }
+                continue;
+            }
             let worker_fn = |worker: usize| {
                 let _fp = DeterministicFpGuard::enter();
                 for (slot, &id) in ids.iter().enumerate().skip(worker).step_by(workers) {
@@ -292,12 +306,8 @@ impl Pass<'_> {
                     }
                 }
             };
-            if workers > 1 {
-                self.scheduler
-                    .scope_workers(TaskKind::SolverGang, workers, &worker_fn);
-            } else {
-                worker_fn(0);
-            }
+            self.scheduler
+                .scope_workers(TaskKind::SolverGang, workers, &worker_fn);
             for (&id, out) in ids.iter().zip(self.out) {
                 let verts = self.asset.volumes[id].vertices;
                 self.lambda[id] = f32::from_bits(out.lambda.load(Relaxed));

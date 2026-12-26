@@ -1,6 +1,7 @@
 //! Lightweight character local proxy colliders bypassing full-world BVH queries.
 
 use crate::{Result, finite, require};
+use alloc::vec::Vec;
 use baryx_3d::{Transform3, Vec3};
 use baryx_foundation::math::{
     abs_f32, build_orthonormal_basis, clamp_f32, flush_subnormal_f32, max_f32, min_f32, sqrt_f32,
@@ -873,10 +874,363 @@ fn decode_shape(next: &mut impl FnMut() -> u32) -> Result<LocalColliderShape3d> 
     }
 }
 
-/// Pure position clearance pass against local proxy colliders (used after multilayer re-projection).
-pub(crate) fn project_local_colliders_clearance(
+#[derive(Clone, Copy)]
+enum PreparedGeom {
+    Sphere {
+        center: Vec3,
+        radius: f32,
+    },
+    Capsule {
+        a: Vec3,
+        ab: Vec3,
+        len_sq: f32,
+        radius: f32,
+        aabb_min: Vec3,
+        aabb_max: Vec3,
+    },
+    TaperedCapsule {
+        a: Vec3,
+        ab: Vec3,
+        radius_a: f32,
+        radius_b: f32,
+        inv_len: f32,
+        u: Vec3,
+        sin_a: f32,
+        cos_a: f32,
+        tan_a: f32,
+        aabb_min: Vec3,
+        aabb_max: Vec3,
+    },
+    DegenerateTaperedSphere {
+        center: Vec3,
+        radius: f32,
+        param: f32,
+    },
+    Plane {
+        normal: Vec3,
+        offset: f32,
+    },
+    InsideSphere {
+        center: Vec3,
+        radius: f32,
+    },
+    InsideCapsule {
+        a: Vec3,
+        ab: Vec3,
+        len_sq: f32,
+        radius: f32,
+    },
+}
+
+/// Substep-hoisted local collider with pre-lerped shape, AABB, and capsule/cone constants.
+#[derive(Clone, Copy)]
+pub(crate) struct PreparedLocalCollider {
+    geom: PreparedGeom,
+    prev_shape: LocalColliderShape3d,
+    curr_shape: LocalColliderShape3d,
+    collision_group: u32,
+    friction: f32,
+}
+
+impl PreparedLocalCollider {
+    #[inline]
+    fn from_state(c: &LocalColliderState, alpha: f32) -> Self {
+        let shape = LocalColliderShape3d::lerp(c.prev_shape, c.curr.shape, alpha);
+        let geom = match shape {
+            LocalColliderShape3d::Sphere { center, radius } => {
+                PreparedGeom::Sphere { center, radius }
+            }
+            LocalColliderShape3d::Capsule { a, b, radius } => {
+                let pad = Vec3::splat(radius + 1e-5);
+                PreparedGeom::Capsule {
+                    a,
+                    ab: b - a,
+                    len_sq: (b - a).length_squared(),
+                    radius,
+                    aabb_min: a.min(b) - pad,
+                    aabb_max: a.max(b) + pad,
+                }
+            }
+            LocalColliderShape3d::TaperedCapsule {
+                a,
+                b,
+                radius_a,
+                radius_b,
+            } => {
+                let ab = b - a;
+                let len = ab.length();
+                let dr = radius_a - radius_b;
+                if len <= 1e-6 || abs_f32(dr) >= len * (1.0 - 1e-6) {
+                    let (center, radius, param) = if radius_a >= radius_b {
+                        (a, radius_a, 0.0)
+                    } else {
+                        (b, radius_b, 1.0)
+                    };
+                    PreparedGeom::DegenerateTaperedSphere {
+                        center,
+                        radius,
+                        param,
+                    }
+                } else {
+                    let inv_len = 1.0 / len;
+                    let u = ab * inv_len;
+                    let sin_a = dr * inv_len;
+                    let cos_a = sqrt_f32(max_f32(1e-12, 1.0 - sin_a * sin_a));
+                    let tan_a = sin_a / cos_a;
+                    let pa_r = Vec3::splat(radius_a + 1e-5);
+                    let pb_r = Vec3::splat(radius_b + 1e-5);
+                    PreparedGeom::TaperedCapsule {
+                        a,
+                        ab,
+                        radius_a,
+                        radius_b,
+                        inv_len,
+                        u,
+                        sin_a,
+                        cos_a,
+                        tan_a,
+                        aabb_min: (a - pa_r).min(b - pb_r),
+                        aabb_max: (a + pa_r).max(b + pb_r),
+                    }
+                }
+            }
+            LocalColliderShape3d::Plane { normal, offset } => {
+                PreparedGeom::Plane { normal, offset }
+            }
+            LocalColliderShape3d::InsideSphere { center, radius } => {
+                PreparedGeom::InsideSphere { center, radius }
+            }
+            LocalColliderShape3d::InsideCapsule { a, b, radius } => {
+                let ab = b - a;
+                PreparedGeom::InsideCapsule {
+                    a,
+                    ab,
+                    len_sq: ab.length_squared(),
+                    radius,
+                }
+            }
+        };
+        Self {
+            geom,
+            prev_shape: c.prev_shape,
+            curr_shape: c.curr.shape,
+            collision_group: c.curr.collision_group,
+            friction: c.curr.friction,
+        }
+    }
+
+    #[inline(always)]
+    fn evaluate_contact(&self, p: Vec3, particle_radius: f32) -> Option<(Vec3, f32, f32)> {
+        match self.geom {
+            PreparedGeom::Sphere { center, radius } => {
+                let target = radius + particle_radius;
+                let d = p - center;
+                let d2 = d.length_squared();
+                if d2 < target * target {
+                    let dist = sqrt_f32(d2);
+                    let normal = if dist > 1e-12 {
+                        d * (1.0 / dist)
+                    } else {
+                        Vec3::Y
+                    };
+                    Some((normal, target - dist, 0.5))
+                } else {
+                    None
+                }
+            }
+            PreparedGeom::DegenerateTaperedSphere {
+                center,
+                radius,
+                param,
+            } => {
+                let target = radius + particle_radius;
+                let d = p - center;
+                let d2 = d.length_squared();
+                if d2 < target * target {
+                    let dist = sqrt_f32(d2);
+                    let normal = if dist > 1e-12 {
+                        d * (1.0 / dist)
+                    } else {
+                        Vec3::Y
+                    };
+                    Some((normal, target - dist, param))
+                } else {
+                    None
+                }
+            }
+            PreparedGeom::Capsule {
+                a,
+                ab,
+                len_sq,
+                radius,
+                aabb_min,
+                aabb_max,
+            } => {
+                if p.x < aabb_min.x - particle_radius
+                    || p.x > aabb_max.x + particle_radius
+                    || p.y < aabb_min.y - particle_radius
+                    || p.y > aabb_max.y + particle_radius
+                    || p.z < aabb_min.z - particle_radius
+                    || p.z > aabb_max.z + particle_radius
+                {
+                    return None;
+                }
+                let target = radius + particle_radius;
+                let t = if len_sq > 1e-12 {
+                    clamp_f32((p - a).dot(ab) / len_sq, 0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let closest = a + ab * t;
+                let d = p - closest;
+                let d2 = d.length_squared();
+                if d2 < target * target {
+                    let dist = sqrt_f32(d2);
+                    let normal = if dist > 1e-12 {
+                        d * (1.0 / dist)
+                    } else if len_sq > 1e-12 {
+                        build_orthonormal_basis(ab * (1.0 / sqrt_f32(len_sq))).0
+                    } else {
+                        Vec3::Y
+                    };
+                    Some((normal, target - dist, t))
+                } else {
+                    None
+                }
+            }
+            PreparedGeom::TaperedCapsule {
+                a,
+                ab,
+                radius_a,
+                radius_b,
+                inv_len,
+                u,
+                sin_a,
+                cos_a,
+                tan_a,
+                aabb_min,
+                aabb_max,
+            } => {
+                if p.x < aabb_min.x - particle_radius
+                    || p.x > aabb_max.x + particle_radius
+                    || p.y < aabb_min.y - particle_radius
+                    || p.y > aabb_max.y + particle_radius
+                    || p.z < aabb_min.z - particle_radius
+                    || p.z > aabb_max.z + particle_radius
+                {
+                    return None;
+                }
+                let ap = p - a;
+                let z = ap.dot(u);
+                let radial = ap - u * z;
+                let rho = radial.length();
+                let t = clamp_f32((z - rho * tan_a) * inv_len, 0.0, 1.0);
+                let center = a + ab * t;
+                let r_t = radius_a + (radius_b - radius_a) * t;
+                let d = p - center;
+                let dist = d.length();
+                let signed_dist = if t > 0.0 && t < 1.0 {
+                    (z * sin_a + rho * cos_a) - radius_a
+                } else {
+                    dist - r_t
+                };
+                let pen = particle_radius - signed_dist;
+                if pen > 0.0 {
+                    let normal = if t > 0.0 && t < 1.0 {
+                        let r_hat = if rho > 1e-12 {
+                            radial * (1.0 / rho)
+                        } else {
+                            build_orthonormal_basis(u).0
+                        };
+                        (r_hat * cos_a + u * sin_a).normalize_or_zero()
+                    } else if dist > 1e-12 {
+                        d * (1.0 / dist)
+                    } else if t <= 0.0 {
+                        -u
+                    } else {
+                        u
+                    };
+                    let n = if normal == Vec3::ZERO {
+                        Vec3::Y
+                    } else {
+                        normal
+                    };
+                    Some((n, pen, t))
+                } else {
+                    None
+                }
+            }
+            PreparedGeom::Plane { normal, offset } => {
+                let sd = p.dot(normal) - offset;
+                let pen = particle_radius - sd;
+                if pen > 0.0 {
+                    Some((normal, pen, 0.0))
+                } else {
+                    None
+                }
+            }
+            PreparedGeom::InsideSphere { center, radius } => {
+                let max_r = max_f32(0.0, radius - particle_radius);
+                let d = p - center;
+                let d2 = d.length_squared();
+                if d2 > max_r * max_r {
+                    let dist = sqrt_f32(d2);
+                    let normal = if dist > 1e-12 {
+                        -d * (1.0 / dist)
+                    } else {
+                        -Vec3::Y
+                    };
+                    Some((normal, dist - max_r, 0.5))
+                } else {
+                    None
+                }
+            }
+            PreparedGeom::InsideCapsule {
+                a,
+                ab,
+                len_sq,
+                radius,
+            } => {
+                let max_r = max_f32(0.0, radius - particle_radius);
+                let t = if len_sq > 1e-12 {
+                    clamp_f32((p - a).dot(ab) / len_sq, 0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let closest = a + ab * t;
+                let d = p - closest;
+                let d2 = d.length_squared();
+                if d2 > max_r * max_r {
+                    let dist = sqrt_f32(d2);
+                    let normal = if dist > 1e-12 {
+                        -d * (1.0 / dist)
+                    } else {
+                        -Vec3::Y
+                    };
+                    Some((normal, dist - max_r, t))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Pre-interpolates all local proxy colliders ONCE per substep into a preallocated scratch buffer.
+pub(crate) fn prepare_local_colliders(
     colliders: &[LocalColliderState],
     alpha: f32,
+    out: &mut Vec<PreparedLocalCollider>,
+) {
+    out.clear();
+    for c in colliders {
+        out.push(PreparedLocalCollider::from_state(c, alpha));
+    }
+}
+
+/// Pure position clearance pass against substep-prepared local proxy colliders.
+pub(crate) fn project_local_colliders_clearance(
+    colliders: &[PreparedLocalCollider],
     x: &mut [Vec3],
     w: &[f32],
     radii: &[f32],
@@ -896,11 +1250,10 @@ pub(crate) fn project_local_colliders_clearance(
         }
         let r = radii[i] + margin;
         for c in colliders {
-            if (c.curr.collision_group & mask) == 0 {
+            if (c.collision_group & mask) == 0 {
                 continue;
             }
-            let shape = LocalColliderShape3d::lerp(c.prev_shape, c.curr.shape, alpha);
-            if let Some((normal, depth, _)) = shape.evaluate_contact(*pos, r) {
+            if let Some((normal, depth, _)) = c.evaluate_contact(*pos, r) {
                 *pos = (*pos + normal * depth).flush_subnormal();
             }
         }
@@ -910,8 +1263,7 @@ pub(crate) fn project_local_colliders_clearance(
 /// Single split-impulse projection and Coulomb impulse per particle/collider pair.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_local_colliders_velocity(
-    colliders: &[LocalColliderState],
-    alpha: f32,
+    colliders: &[PreparedLocalCollider],
     tick_dt: f32,
     x: &mut [Vec3],
     vel: &mut [Vec3],
@@ -951,20 +1303,19 @@ pub(crate) fn resolve_local_colliders_velocity(
         }
         let r = radii[i] + margin;
         for c in colliders {
-            if (c.curr.collision_group & mask) == 0 {
+            if (c.collision_group & mask) == 0 {
                 continue;
             }
-            let shape = LocalColliderShape3d::lerp(c.prev_shape, c.curr.shape, alpha);
-            if let Some((normal, depth, param_t)) = shape.evaluate_contact(x[i], r) {
+            if let Some((normal, depth, param_t)) = c.evaluate_contact(x[i], r) {
                 x[i] = (x[i] + normal * depth).flush_subnormal();
                 let v_surf_local = LocalColliderShape3d::surface_velocity(
                     c.prev_shape,
-                    c.curr.shape,
+                    c.curr_shape,
                     param_t,
                     inv_dt,
                 );
                 let v_surf = (v_surf_local + carried_vel(i, x[i])).flush_subnormal();
-                apply_impulse(&mut vel[i], normal, v_surf, c.curr.friction);
+                apply_impulse(&mut vel[i], normal, v_surf, c.friction);
             }
         }
     }

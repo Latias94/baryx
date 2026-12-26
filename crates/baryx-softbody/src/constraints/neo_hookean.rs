@@ -12,7 +12,7 @@ use baryx_core::scheduler::TaskKind;
 use baryx_foundation::{
     fp_guard::DeterministicFpGuard,
     math::{Mat3, abs_f64, flush_subnormal_f32, max_f64, sqrt_f64},
-    simd::{Simd, SimdDispatch},
+    simd::{Simd, SimdDispatch, SimdLevel, dispatch_simd},
 };
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
@@ -411,6 +411,7 @@ pub(crate) fn scratch(a: &SoftBodyAsset3d) -> Vec<Output> {
 }
 
 pub(crate) struct Pass<'a> {
+    pub level: SimdLevel,
     pub asset: &'a SoftBodyAsset3d,
     pub x: &'a mut [Vec3],
     pub weights: &'a [f32],
@@ -420,62 +421,218 @@ pub(crate) struct Pass<'a> {
     pub scheduler: &'a dyn TaskScheduler,
 }
 
-impl SimdDispatch for Pass<'_> {
+#[inline(always)]
+fn run_serial_color<S: Simd>(
+    s: S,
+    ids: &[usize],
+    asset: &SoftBodyAsset3d,
+    x: &mut [Vec3],
+    weights: &[f32],
+    hh: f32,
+    lambda: &mut [[f64; 2]],
+) {
+    for group in ids.chunks(S::LANES) {
+        let mut coords = [[0.0; 8]; 12];
+        for (lane, &id) in group.iter().enumerate() {
+            let tet = asset.neo_hookean_tets[id];
+            let mut p = tet.vertices.map(|i| x[i]);
+            let rest = tet.vertices.map(|i| asset.rest[i]);
+            let w = tet.vertices.map(|i| weights[i]);
+            let mut dual = lambda[id];
+            solve_neo_hookean_tet(&mut p, rest, w, tet, hh, &mut dual);
+            lambda[id] = dual;
+            for (k, pt) in p.into_iter().enumerate() {
+                coords[k * 3][lane] = pt.x;
+                coords[k * 3 + 1][lane] = pt.y;
+                coords[k * 3 + 2][lane] = pt.z;
+            }
+        }
+        for values in &mut coords {
+            s.store_f32s(s.flush_subnormal(s.load_f32s(values)), values);
+        }
+        for (lane, &id) in group.iter().enumerate() {
+            let verts = asset.neo_hookean_tets[id].vertices;
+            for (k, &vi) in verts.iter().enumerate() {
+                if weights[vi] > 0.0 {
+                    let base = k * 3;
+                    x[vi] = Vec3::new(
+                        coords[base][lane],
+                        coords[base + 1][lane],
+                        coords[base + 2][lane],
+                    );
+                }
+            }
+        }
+    }
+}
+
+struct SerialPass<'a> {
+    asset: &'a SoftBodyAsset3d,
+    x: &'a mut [Vec3],
+    weights: &'a [f32],
+    hh: f32,
+    lambda: &'a mut [[f64; 2]],
+}
+
+impl SimdDispatch for SerialPass<'_> {
     type Output = ();
+
+    #[inline(always)]
     fn call<S: Simd>(self, s: S) {
         for ids in &self.asset.neo_hookean_colors {
             if ids.is_empty() {
                 continue;
             }
-            let workers = self
-                .scheduler
-                .worker_count()
-                .clamp(1, 16)
-                .min(ids.len().div_ceil(16));
-            let worker_fn = |worker: usize| {
-                let _fp = DeterministicFpGuard::enter();
-                // Each lane owns a whole tet. Keep the ill-conditioned Schur solve in
-                // f64, then canonicalize all twelve f32 output streams in wide batches.
-                for (batch, group) in ids
-                    .chunks(S::LANES)
-                    .enumerate()
-                    .skip(worker)
-                    .step_by(workers)
-                {
-                    let base = batch * S::LANES;
-                    let mut coords = [[0.0; 8]; 12];
-                    for (lane, &id) in group.iter().enumerate() {
-                        let slot = base + lane;
-                        let tet = self.asset.neo_hookean_tets[id];
-                        let mut p = tet.vertices.map(|i| self.x[i]);
-                        let rest = tet.vertices.map(|i| self.asset.rest[i]);
-                        let w = tet.vertices.map(|i| self.weights[i]);
-                        let mut dual = self.lambda[id];
-                        solve_neo_hookean_tet(&mut p, rest, w, tet, self.hh, &mut dual);
-                        for (dst, v) in self.out[slot].dual.iter().zip(dual) {
-                            dst[0].store(v.to_bits() as u32, Relaxed);
-                            dst[1].store((v.to_bits() >> 32) as u32, Relaxed);
-                        }
-                        for (k, pt) in p.into_iter().enumerate() {
-                            coords[k * 3][lane] = pt.x;
-                            coords[k * 3 + 1][lane] = pt.y;
-                            coords[k * 3 + 2][lane] = pt.z;
-                        }
-                    }
-                    for (k, values) in coords.iter_mut().enumerate() {
-                        s.store_f32s(s.flush_subnormal(s.load_f32s(values)), values);
-                        for (lane, &value) in values[..group.len()].iter().enumerate() {
-                            self.out[base + lane].pos[k].store(value.to_bits(), Relaxed);
-                        }
-                    }
+            run_serial_color(
+                s,
+                ids,
+                self.asset,
+                self.x,
+                self.weights,
+                self.hh,
+                self.lambda,
+            );
+        }
+    }
+}
+
+struct SerialColor<'a> {
+    ids: &'a [usize],
+    asset: &'a SoftBodyAsset3d,
+    x: &'a mut [Vec3],
+    weights: &'a [f32],
+    hh: f32,
+    lambda: &'a mut [[f64; 2]],
+}
+
+impl SimdDispatch for SerialColor<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn call<S: Simd>(self, s: S) {
+        run_serial_color(
+            s,
+            self.ids,
+            self.asset,
+            self.x,
+            self.weights,
+            self.hh,
+            self.lambda,
+        );
+    }
+}
+
+struct ParallelColor<'a> {
+    ids: &'a [usize],
+    worker: usize,
+    workers: usize,
+    asset: &'a SoftBodyAsset3d,
+    x: &'a [Vec3],
+    weights: &'a [f32],
+    hh: f32,
+    lambda: &'a [[f64; 2]],
+    out: &'a [Output],
+}
+
+impl SimdDispatch for ParallelColor<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn call<S: Simd>(self, s: S) {
+        // Each lane owns a whole tet. Keep the ill-conditioned Schur solve in
+        // f64, then canonicalize all twelve f32 output streams in wide batches.
+        for (batch, group) in self
+            .ids
+            .chunks(S::LANES)
+            .enumerate()
+            .skip(self.worker)
+            .step_by(self.workers)
+        {
+            let base = batch * S::LANES;
+            let mut coords = [[0.0; 8]; 12];
+            for (lane, &id) in group.iter().enumerate() {
+                let slot = base + lane;
+                let tet = self.asset.neo_hookean_tets[id];
+                let mut p = tet.vertices.map(|i| self.x[i]);
+                let rest = tet.vertices.map(|i| self.asset.rest[i]);
+                let w = tet.vertices.map(|i| self.weights[i]);
+                let mut dual = self.lambda[id];
+                solve_neo_hookean_tet(&mut p, rest, w, tet, self.hh, &mut dual);
+                for (dst, v) in self.out[slot].dual.iter().zip(dual) {
+                    dst[0].store(v.to_bits() as u32, Relaxed);
+                    dst[1].store((v.to_bits() >> 32) as u32, Relaxed);
                 }
-            };
-            if workers > 1 {
-                self.scheduler
-                    .scope_workers(TaskKind::SolverGang, workers, &worker_fn);
-            } else {
-                worker_fn(0);
+                for (k, pt) in p.into_iter().enumerate() {
+                    coords[k * 3][lane] = pt.x;
+                    coords[k * 3 + 1][lane] = pt.y;
+                    coords[k * 3 + 2][lane] = pt.z;
+                }
             }
+            for (k, values) in coords.iter_mut().enumerate() {
+                s.store_f32s(s.flush_subnormal(s.load_f32s(values)), values);
+                for (lane, &value) in values[..group.len()].iter().enumerate() {
+                    self.out[base + lane].pos[k].store(value.to_bits(), Relaxed);
+                }
+            }
+        }
+    }
+}
+
+impl Pass<'_> {
+    pub(crate) fn run(self) {
+        let max_workers = self.scheduler.worker_count().clamp(1, 16);
+        if max_workers == 1 {
+            dispatch_simd(
+                self.level,
+                SerialPass {
+                    asset: self.asset,
+                    x: self.x,
+                    weights: self.weights,
+                    hh: self.hh,
+                    lambda: self.lambda,
+                },
+            );
+            return;
+        }
+        for ids in &self.asset.neo_hookean_colors {
+            if ids.is_empty() {
+                continue;
+            }
+            let workers = max_workers.min(ids.len().div_ceil(16));
+            if workers == 1 {
+                dispatch_simd(
+                    self.level,
+                    SerialColor {
+                        ids,
+                        asset: self.asset,
+                        x: self.x,
+                        weights: self.weights,
+                        hh: self.hh,
+                        lambda: self.lambda,
+                    },
+                );
+                continue;
+            }
+            let x: &[Vec3] = &*self.x;
+            let lambda: &[[f64; 2]] = &*self.lambda;
+            self.scheduler
+                .scope_workers(TaskKind::SolverGang, workers, &|worker| {
+                    let _fp = DeterministicFpGuard::enter();
+                    dispatch_simd(
+                        self.level,
+                        ParallelColor {
+                            ids,
+                            worker,
+                            workers,
+                            asset: self.asset,
+                            x,
+                            weights: self.weights,
+                            hh: self.hh,
+                            lambda,
+                            out: self.out,
+                        },
+                    );
+                });
             for (&id, out) in ids.iter().zip(self.out) {
                 for (v, src) in self.lambda[id].iter_mut().zip(out.dual.iter()) {
                     *v = f64::from_bits(

@@ -7,8 +7,8 @@ use crate::{
 };
 use alloc::vec::Vec;
 use baryx_3d::{
-    Aabb3, BodyId, BodyType, BodyWrite3d, CommandBuffer3d, LockedAxes3d, PhysicsError, Quat,
-    QueryFilter3d, SensorMode, Shape3d, ShapeId, SymMat3, Transform3, Vec3, World3dCore, WorldPos3,
+    Aabb3, BodyId, BodyType, LockedAxes3d, PhysicsError, Quat, QueryFilter3d, SensorMode, Shape3d,
+    ShapeId, SymMat3, Transform3, Vec3, World3dCore, WorldPos3,
 };
 use baryx_foundation::math::{
     Mat3, abs_f32, atan2, clamp_f32, flush_subnormal_f32, max_f32, min_f32, sqrt_f32,
@@ -216,17 +216,39 @@ impl<P: WorldPos3> CachedBody<P> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct CachedShape {
     body_id: BodyId,
     shape_id: ShapeId,
     body_idx: usize,
+    shape: Shape3d,
     local_tf: Transform3,
+    local_aabb: Aabb3,
+    sweep_sphere: Option<(Vec3, f32)>,
+    is_half_space: bool,
+    extra_pad: f32,
+    sim_tf: Transform3,
+    sim_aabb_min: Vec3,
+    sim_aabb_max: Vec3,
     friction: f32,
     restitution: f32,
     inv_mass_scale_soft: f32,
     inv_mass_scale_rigid: f32,
     is_sensor: bool,
+}
+
+#[inline]
+fn transform_aabb(local: Aabb3, pos: Vec3, rot: Quat) -> (Vec3, Vec3) {
+    let center = (local.min + local.max) * 0.5;
+    let half = (local.max - local.min) * 0.5;
+    let m = Mat3::from_quat(rot);
+    let wc = pos + m.mul_vec3(center);
+    let wh = Vec3::new(
+        abs_f32(m.x_axis.x) * half.x + abs_f32(m.y_axis.x) * half.y + abs_f32(m.z_axis.x) * half.z,
+        abs_f32(m.x_axis.y) * half.x + abs_f32(m.y_axis.y) * half.y + abs_f32(m.z_axis.y) * half.z,
+        abs_f32(m.x_axis.z) * half.x + abs_f32(m.y_axis.z) * half.y + abs_f32(m.z_axis.z) * half.z,
+    );
+    (wc - wh, wc + wh)
 }
 
 #[derive(Clone, Copy)]
@@ -243,7 +265,6 @@ pub(crate) struct CollidingShapeCache<P: WorldPos3> {
     bodies: Vec<CachedBody<P>>,
     shapes: Vec<CachedShape>,
     pin_rows: Vec<PinRow>,
-    cmd_buf: CommandBuffer3d<P>,
     local_frame_active: bool,
     ref_prev_offset: Vec3,
     ref_prev_rot: Quat,
@@ -253,7 +274,7 @@ pub(crate) struct CollidingShapeCache<P: WorldPos3> {
 }
 
 impl<P: WorldPos3> CollidingShapeCache<P> {
-    pub fn new(extension_id: u32, a: &SoftBodyAsset3d, c: SoftBodyConfig3d) -> Result<Self> {
+    pub fn new(_extension_id: u32, a: &SoftBodyAsset3d, c: SoftBodyConfig3d) -> Result<Self> {
         let max_n = a.particle_count() + effective_split_capacity(a, c)?;
         let mut bvh_shapes = Vec::new();
         bvh_shapes
@@ -273,17 +294,11 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 .try_reserve(max_n)
                 .map_err(|_| PhysicsError::CapacityExceeded)?;
         }
-        let mut cmd_buf = CommandBuffer3d::new(0, 0, u64::from(extension_id));
-        for _ in 0..16 {
-            cmd_buf.push(BodyId::NULL, BodyWrite3d::Wake);
-        }
-        cmd_buf.clear(0);
         Ok(Self {
             bvh_shapes,
             bodies,
             shapes,
             pin_rows,
-            cmd_buf,
             local_frame_active: false,
             ref_prev_offset: Vec3::ZERO,
             ref_prev_rot: Quat::IDENTITY,
@@ -291,6 +306,13 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             ref_p_u: Vec3::ZERO,
             ref_q_u: Quat::IDENTITY,
         })
+    }
+
+    /// Drops cloned `Shape3d` handles while the host world still owns them so steady-state
+    /// ticks never trigger last-ref `Arc` deallocations after a shape is removed between ticks.
+    #[inline]
+    pub fn release_shape_refs(&mut self) {
+        self.shapes.clear();
     }
 
     pub fn has_any_moving_candidate(&self) -> bool {
@@ -570,11 +592,34 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             }
 
             let body_idx = self.register_body_stub(owner);
+            let is_half_space = matches!(desc.shape.baked(), Shape3d::HalfSpace(_));
+            let local_aabb = if is_half_space {
+                Aabb3::new(Vec3::ZERO, Vec3::ZERO)
+            } else {
+                desc.shape.compute_aabb(desc.local_transform)
+            };
+            let extra_pad = if matches!(
+                desc.shape.baked(),
+                Shape3d::TriMesh(_) | Shape3d::HeightField(_) | Shape3d::Voxels(_)
+            ) {
+                c.triangle_thickness + 1e-4
+            } else {
+                1e-4
+            };
+            let sweep_sphere = convex_sweep_sphere(&desc.shape);
             self.shapes.push(CachedShape {
                 body_id: owner,
                 shape_id: sid,
                 body_idx,
+                shape: desc.shape.clone(),
                 local_tf: desc.local_transform,
+                local_aabb,
+                sweep_sphere,
+                is_half_space,
+                extra_pad,
+                sim_tf: Transform3::IDENTITY,
+                sim_aabb_min: Vec3::ZERO,
+                sim_aabb_max: Vec3::ZERO,
                 friction: settings.friction,
                 restitution: settings.restitution,
                 inv_mass_scale_soft: settings.inv_mass_scale_soft,
@@ -896,6 +941,21 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
         let ref_q = self.ref_q_u;
         let local_ref_rot = local_active.then_some(ref_q);
         let ls_cfg = f.local_space;
+
+        // Precompute substep simulation-space transform and conservative AABB ONCE per shape.
+        for cs in &mut self.shapes {
+            let rb = &self.bodies[cs.body_idx];
+            cs.sim_tf = Transform3 {
+                p: rb.cur_pos + rb.cur_rot.rotate(cs.local_tf.p),
+                q: rb.cur_rot * cs.local_tf.q,
+            };
+            if !cs.is_half_space {
+                let (lo, hi) = transform_aabb(cs.local_aabb, rb.cur_pos, rb.cur_rot);
+                cs.sim_aabb_min = lo;
+                cs.sim_aabb_max = hi;
+            }
+        }
+
         for i in 0..active_n {
             if matches!(f.pins[i], Pin::Fixed(_) | Pin::Body(_, _)) || w[i] <= 0.0 {
                 continue;
@@ -918,14 +978,33 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             };
 
             for cs_idx in 0..self.shapes.len() {
-                let cs = self.shapes[cs_idx];
-                let Some(desc) = world.shape(cs.shape_id) else {
-                    continue;
-                };
+                let cs = &self.shapes[cs_idx];
+                if !cs.is_half_space {
+                    let p = f.x[i];
+                    let pad = r + cs.extra_pad;
+                    if p.x < cs.sim_aabb_min.x - pad
+                        || p.x > cs.sim_aabb_max.x + pad
+                        || p.y < cs.sim_aabb_min.y - pad
+                        || p.y > cs.sim_aabb_max.y + pad
+                        || p.z < cs.sim_aabb_min.z - pad
+                        || p.z > cs.sim_aabb_max.z + pad
+                    {
+                        continue;
+                    }
+                }
+                let cs_body_id = cs.body_id;
+                let cs_shape_id = cs.shape_id;
+                let cs_body_idx = cs.body_idx;
+                let cs_friction = cs.friction;
+                let cs_restitution = cs.restitution;
+                let cs_inv_mass_scale_soft = cs.inv_mass_scale_soft;
+                let cs_inv_mass_scale_rigid = cs.inv_mass_scale_rigid;
+                let cs_is_sensor = cs.is_sensor;
                 let hit = {
-                    let rb = &self.bodies[cs.body_idx];
+                    let rb = &self.bodies[cs_body_idx];
                     collide_vertex_against_cached(
-                        &desc.shape,
+                        &cs.shape,
+                        cs.sim_tf,
                         rb,
                         cs.local_tf,
                         f.origin,
@@ -941,11 +1020,11 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                     continue;
                 };
 
-                if cs.is_sensor {
+                if cs_is_sensor {
                     manifold.record(SoftBodyParticleContact3d {
                         particle: i,
-                        body: cs.body_id,
-                        shape: cs.shape_id,
+                        body: cs_body_id,
+                        shape: cs_shape_id,
                         sub_shape_id: hit.sub_shape_id,
                         normal: hit.normal,
                         penetration: hit.penetration,
@@ -962,7 +1041,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
 
                 let n = hit.normal;
                 let depth = hit.penetration;
-                let w_p = w[i] * cs.inv_mass_scale_soft;
+                let w_p = w[i] * cs_inv_mass_scale_soft;
 
                 // 1. PURE POSITION PROJECTION (does NOT pollute f.velocity[i]!).
                 if w_p > 0.0 {
@@ -976,7 +1055,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 }
 
                 // 2. INDEPENDENT VELOCITY-LEVEL IMPULSE (normal + gravity-adaptive restitution + Coulomb friction).
-                let rb = &mut self.bodies[cs.body_idx];
+                let rb = &mut self.bodies[cs_body_idx];
                 let contact_point = f.x[i] - n * r;
                 let r2 = contact_point - rb.cur_com;
                 let v_rb = if rb.body_type == BodyType::Static {
@@ -994,7 +1073,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 let v_tan = v_rel - n * vn;
                 let vt_len = v_tan.length();
 
-                let dyn_active = rb.body_type == BodyType::Dynamic && cs.inv_mass_scale_rigid > 0.0;
+                let dyn_active = rb.body_type == BodyType::Dynamic && cs_inv_mass_scale_rigid > 0.0;
                 let rigid_inv_mass_along = |dir: Vec3, rb: &CachedBody<P>| -> f32 {
                     if !dyn_active {
                         return 0.0;
@@ -1008,7 +1087,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                             + dir.z * dir.z * rb.inv_mass.z
                     };
                     let ang = rxn.dot(rb.cur_inv_i.mul_vec3(rxn));
-                    (lin + ang) * cs.inv_mass_scale_rigid
+                    (lin + ang) * cs_inv_mass_scale_rigid
                 };
 
                 let w_rb_n = rigid_inv_mass_along(n, rb);
@@ -1016,8 +1095,8 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 let mut j_total = Vec3::ZERO;
 
                 if vn < 0.0 && w_eff_n > 1e-30 {
-                    let e = if vn < restitution_threshold && cs.restitution > 0.0 {
-                        cs.restitution
+                    let e = if vn < restitution_threshold && cs_restitution > 0.0 {
+                        cs_restitution
                     } else {
                         0.0
                     };
@@ -1025,11 +1104,11 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                     let jn = (1.0 + e) * jn_base;
                     j_total = n * jn;
 
-                    if vt_len > 1e-10 && cs.friction > 0.0 {
+                    if vt_len > 1e-10 && cs_friction > 0.0 {
                         let t_dir = v_tan * (1.0 / vt_len);
                         let w_eff_t = w_p + rigid_inv_mass_along(t_dir, rb);
                         if w_eff_t > 1e-30 {
-                            let jt = min_f32(cs.friction * jn_base, vt_len / w_eff_t);
+                            let jt = min_f32(cs_friction * jn_base, vt_len / w_eff_t);
                             j_total -= t_dir * jt;
                         }
                     }
@@ -1039,7 +1118,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 if j_total != Vec3::ZERO {
                     f.velocity[i] = (f.velocity[i] + j_total * w_p).flush_subnormal();
                     if dyn_active {
-                        let j_rb = -j_total * cs.inv_mass_scale_rigid;
+                        let j_rb = -j_total * cs_inv_mass_scale_rigid;
                         let l_rb = r2.cross(j_rb);
                         if local_active {
                             let j_rb_w = ref_q.rotate(j_rb);
@@ -1074,8 +1153,8 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
 
                 manifold.record(SoftBodyParticleContact3d {
                     particle: i,
-                    body: cs.body_id,
-                    shape: cs.shape_id,
+                    body: cs_body_id,
+                    shape: cs_shape_id,
                     sub_shape_id: hit.sub_shape_id,
                     normal: n,
                     penetration: depth,
@@ -1088,17 +1167,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
 
         // 3. Moving-rigid vs surface-face CCD so fast bullets cannot slip between mesh vertices.
         if !a.faces.is_empty() {
-            self.solve_face_ccd(
-                world,
-                a,
-                c,
-                f,
-                w,
-                h,
-                frame_delta,
-                restitution_threshold,
-                manifold,
-            )?;
+            self.solve_face_ccd(a, c, f, w, h, frame_delta, restitution_threshold, manifold)?;
         }
         Ok(())
     }
@@ -1106,7 +1175,6 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
     #[allow(clippy::too_many_arguments)]
     fn solve_face_ccd(
         &mut self,
-        world: &World3dCore<P>,
         a: &SoftBodyAsset3d,
         c: SoftBodyConfig3d,
         f: &mut Frame<P>,
@@ -1116,26 +1184,34 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
         restitution_threshold: f32,
         manifold: &mut SoftBodyManifold3d,
     ) -> Result {
+        // Compute conservative mesh swept AABB once per substep (world-space fast cull)
+        // when at least one non-sensor awake convex shape is moving.
+        let use_mesh_cull = !self.local_frame_active || !frame_delta.has_motion;
+        let mut mesh_bounds: Option<(Vec3, Vec3)> = None;
+
         for cs_idx in 0..self.shapes.len() {
-            let cs = self.shapes[cs_idx];
+            let cs = &self.shapes[cs_idx];
             if cs.is_sensor {
                 continue;
             }
-            let Some(desc) = world.shape(cs.shape_id) else {
+            let Some((local_center, shape_radius)) = cs.sweep_sphere else {
                 continue;
             };
-            let Some((local_center, shape_radius)) = convex_sweep_sphere(&desc.shape) else {
-                continue;
-            };
+            let cs_body_id = cs.body_id;
+            let cs_shape_id = cs.shape_id;
+            let cs_body_idx = cs.body_idx;
+            let cs_local_tf = cs.local_tf;
+            let cs_restitution = cs.restitution;
+            let cs_inv_mass_scale_soft = cs.inv_mass_scale_soft;
+            let cs_inv_mass_scale_rigid = cs.inv_mass_scale_rigid;
             let (s0, s1) = {
-                let rb = &self.bodies[cs.body_idx];
+                let rb = &self.bodies[cs_body_idx];
                 if rb.body_type == BodyType::Static || !rb.was_awake {
                     continue;
                 }
-                let p0 = rb.prev_pos
-                    + rb.prev_rot
-                        .rotate(cs.local_tf.transform_point(local_center));
-                let p1 = rb.cur_pos + rb.cur_rot.rotate(cs.local_tf.transform_point(local_center));
+                let local_pt = cs_local_tf.transform_point(local_center);
+                let p0 = rb.prev_pos + rb.prev_rot.rotate(local_pt);
+                let p1 = rb.cur_pos + rb.cur_rot.rotate(local_pt);
                 (p0, p1)
             };
             let disp = s1 - s0;
@@ -1147,7 +1223,38 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             let sweep_lo = s0.min(s1) - pad;
             let sweep_hi = s0.max(s1) + pad;
 
+            if use_mesh_cull {
+                let (mesh_lo, mesh_hi) = *mesh_bounds.get_or_insert_with(|| {
+                    let active_n = f.active_particles;
+                    let mut lo = f.x[0];
+                    let mut hi = lo;
+                    let mut v_min = f.velocity[0];
+                    let mut v_max = v_min;
+                    for i in 1..active_n {
+                        lo = lo.min(f.x[i]);
+                        hi = hi.max(f.x[i]);
+                        v_min = v_min.min(f.velocity[i]);
+                        v_max = v_max.max(f.velocity[i]);
+                    }
+                    let slack = Vec3::splat(1e-4);
+                    (
+                        lo - v_max.max(Vec3::ZERO) * h - slack,
+                        hi - v_min.min(Vec3::ZERO) * h + slack,
+                    )
+                });
+                if mesh_hi.x < sweep_lo.x
+                    || mesh_lo.x > sweep_hi.x
+                    || mesh_hi.y < sweep_lo.y
+                    || mesh_lo.y > sweep_hi.y
+                    || mesh_hi.z < sweep_lo.z
+                    || mesh_lo.z > sweep_hi.z
+                {
+                    continue;
+                }
+            }
+
             let face_count = a.faces.len();
+            let mut mesh_mutated = false;
             for face in 0..face_count {
                 if is_bit_set(&f.torn_faces, face) {
                     continue;
@@ -1163,7 +1270,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 // Never CCD-collide a rigid body against a surface face pinned to that same body.
                 if [i0, i1, i2]
                     .into_iter()
-                    .any(|vi| matches!(f.pins[vi], Pin::Body(b, _) if b == cs.body_id))
+                    .any(|vi| matches!(f.pins[vi], Pin::Body(b, _) if b == cs_body_id))
                 {
                     continue;
                 }
@@ -1243,7 +1350,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                     continue;
                 }
 
-                let rb = &mut self.bodies[cs.body_idx];
+                let rb = &mut self.bodies[cs_body_idx];
                 let r2 = closest - rb.cur_com;
                 let v_rb = rb.lin_vel + rb.ang_vel.cross(r2);
                 let v_tri = v0 * bary[0] + v1 * bary[1] + v2 * bary[2];
@@ -1255,8 +1362,8 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 let w_tri = (bary[0] * bary[0] * w[i0]
                     + bary[1] * bary[1] * w[i1]
                     + bary[2] * bary[2] * w[i2])
-                    * cs.inv_mass_scale_soft;
-                let dyn_active = rb.body_type == BodyType::Dynamic && cs.inv_mass_scale_rigid > 0.0;
+                    * cs_inv_mass_scale_soft;
+                let dyn_active = rb.body_type == BodyType::Dynamic && cs_inv_mass_scale_rigid > 0.0;
                 let local_active = self.local_frame_active;
                 let ref_q = self.ref_q_u;
                 let w_rb_n = if dyn_active {
@@ -1269,7 +1376,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                             + n_hit.z * n_hit.z * rb.inv_mass.z
                     };
                     let ang = rxn.dot(rb.cur_inv_i.mul_vec3(rxn));
-                    (lin + ang) * cs.inv_mass_scale_rigid
+                    (lin + ang) * cs_inv_mass_scale_rigid
                 } else {
                     0.0
                 };
@@ -1277,8 +1384,8 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 if w_eff <= 1e-30 {
                     continue;
                 }
-                let e = if vn < restitution_threshold && cs.restitution > 0.0 {
-                    cs.restitution
+                let e = if vn < restitution_threshold && cs_restitution > 0.0 {
+                    cs_restitution
                 } else {
                     0.0
                 };
@@ -1292,14 +1399,15 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 let verts = [i0, i1, i2];
                 for k in 0..3 {
                     let vi = verts[k];
-                    if w[vi] > 0.0 && cs.inv_mass_scale_soft > 0.0 {
-                        let wk = bary[k] * w[vi] * cs.inv_mass_scale_soft;
+                    if w[vi] > 0.0 && cs_inv_mass_scale_soft > 0.0 {
+                        let wk = bary[k] * w[vi] * cs_inv_mass_scale_soft;
                         f.x[vi] = (f.x[vi] + n_hit * (push_scale * wk)).flush_subnormal();
                         f.velocity[vi] = (f.velocity[vi] + j_vec * wk).flush_subnormal();
+                        mesh_mutated = true;
                     }
                 }
                 if dyn_active {
-                    let j_rb = -j_vec * cs.inv_mass_scale_rigid;
+                    let j_rb = -j_vec * cs_inv_mass_scale_rigid;
                     let l_rb = r2.cross(j_rb);
                     if local_active {
                         let j_rb_w = ref_q.rotate(j_rb);
@@ -1342,8 +1450,8 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 }
                 manifold.record(SoftBodyParticleContact3d {
                     particle: i0,
-                    body: cs.body_id,
-                    shape: cs.shape_id,
+                    body: cs_body_id,
+                    shape: cs_shape_id,
                     sub_shape_id: 0,
                     normal: n_hit,
                     penetration: pen,
@@ -1352,18 +1460,21 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                     is_sensor: false,
                 });
             }
+            if mesh_mutated {
+                mesh_bounds = None;
+            }
         }
         Ok(())
     }
 
-    /// Flushes accumulated world-space rigid-body impulses ONCE at tick end via `CommandBuffer3d`.
+    /// Flushes accumulated world-space rigid-body impulses ONCE at tick end directly inside the
+    /// controller's enclosing `try_core_transaction` (avoiding a nested `world.transaction`).
     /// Resting loads on sleeping dynamic bodies below the host sleep threshold do not wake them.
     pub fn flush_impulses(&mut self, world: &mut World3dCore<P>) -> Result {
-        self.cmd_buf.clear(world.step_index());
         let sleep_lin = world.config().sleep_linear_threshold;
         let sleep_ang = world.config().sleep_angular_threshold;
-        let mut has_writes = false;
 
+        // `self.bodies` is canonically sorted by `BodyId`, matching `apply_batch_ordered`.
         for rb in &self.bodies {
             if rb.body_type != BodyType::Dynamic || !rb.has_impulse {
                 continue;
@@ -1385,17 +1496,11 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             let lin_imp = rb.accum_lin_impulse.flush_subnormal();
             let ang_imp = rb.accum_ang_impulse.flush_subnormal();
             if lin_imp != Vec3::ZERO {
-                self.cmd_buf.push(rb.id, BodyWrite3d::Impulse(lin_imp));
-                has_writes = true;
+                world.apply_impulse(rb.id, lin_imp)?;
             }
             if ang_imp != Vec3::ZERO {
-                self.cmd_buf
-                    .push(rb.id, BodyWrite3d::AngularImpulse(ang_imp));
-                has_writes = true;
+                world.apply_angular_impulse(rb.id, ang_imp)?;
             }
-        }
-        if has_writes {
-            world.apply_batch_ordered(core::slice::from_mut(&mut self.cmd_buf))?;
         }
         Ok(())
     }
@@ -1404,6 +1509,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
 #[allow(clippy::too_many_arguments)]
 fn collide_vertex_against_cached<P: WorldPos3>(
     shape: &Shape3d,
+    shape_tf_rel: Transform3,
     rb: &CachedBody<P>,
     local_tf: Transform3,
     soft_origin: P,
@@ -1456,10 +1562,6 @@ fn collide_vertex_against_cached<P: WorldPos3>(
         };
     }
 
-    let shape_tf_rel = Transform3 {
-        p: rb.cur_pos + rb.cur_rot.rotate(local_tf.p),
-        q: rb.cur_rot * local_tf.q,
-    };
     shape.collide_softbody_vertex_world_with_mode(
         shape_tf_rel,
         vertex_local,

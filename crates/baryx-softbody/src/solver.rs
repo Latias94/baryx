@@ -6,11 +6,13 @@ use crate::{
         HairGridScratch, apply_hair_global_pose, derive_rod_angular_velocities, integrate_rods,
         rod_world_influence, solve_angle_limits, solve_cosserat_rods,
     },
-    local_collider::{project_local_colliders_clearance, resolve_local_colliders_velocity},
+    local_collider::{
+        PreparedLocalCollider, prepare_local_colliders, project_local_colliders_clearance,
+        resolve_local_colliders_velocity,
+    },
     local_space::{FrameMotionPlan, SubstepFrameDelta},
     skinning::{
-        are_self_collision_excluded, cell_key_clamped, floor_cell_clamped,
-        multilayer_self_collision,
+        SpatialHashGrid, are_self_collision_excluded, floor_cell_clamped, multilayer_self_collision,
     },
     state::{
         Frame, Pin, effective_split_capacity, extra_edge_capacity_for, is_bit_set, mark_edge_torn,
@@ -25,7 +27,7 @@ use alloc::{vec, vec::Vec};
 use baryx_3d::{DVec3, Quat, TaskScheduler, Vec3, World3dCore, WorldPos3};
 use baryx_foundation::{
     math::{abs_f32, ceil_f32, flush_subnormal_f32, max_f32, min_f32, powf, sqrt_f32, sqrt_f64},
-    simd::{SimdLevel, dispatch_simd},
+    simd::SimdLevel,
 };
 
 const AUTO_RECENTER_THRESHOLD_SQ: f32 = 64.0; // 8.0 metres
@@ -49,9 +51,10 @@ pub(crate) struct Solver<P: WorldPos3> {
     bend_out: Vec<bending::Output>,
     vol_out: Vec<volume::Output>,
     nh_out: Vec<neo_hookean::Output>,
-    self_cells: Vec<(u64, u32)>,
+    self_grid: SpatialHashGrid,
     vertex_normals: Vec<Vec3>,
     face_cache: Vec<[u32; 3]>,
+    prepared_local_colliders: Vec<PreparedLocalCollider>,
     hair_grid: HairGridScratch,
     pub(crate) split_scratch: VertexSplitScratch,
     pub(crate) manifold: SoftBodyManifold3d,
@@ -64,13 +67,11 @@ impl<P: WorldPos3> Solver<P> {
         let split_cap = effective_split_capacity(a, c)?;
         let max_n = base_n + split_cap;
         let extra_edges = extra_edge_capacity_for(a.distances.len(), split_cap)?;
-        let mut self_cells = Vec::new();
+        let mut self_grid = SpatialHashGrid::empty();
         let mut vertex_normals = Vec::new();
         let mut face_cache = Vec::new();
         if c.enable_self_collision {
-            self_cells
-                .try_reserve_exact(max_n)
-                .map_err(|_| baryx_3d::PhysicsError::CapacityExceeded)?;
+            self_grid = SpatialHashGrid::try_new(max_n)?;
             let needs_surface = c.enable_surface_self_collision
                 || a.weight_map.as_ref().is_some_and(|wm| wm.has_multilayer());
             if needs_surface {
@@ -81,6 +82,12 @@ impl<P: WorldPos3> Solver<P> {
                     .map(|&[f0, f1, f2]| [f0 as u32, f1 as u32, f2 as u32])
                     .collect();
             }
+        }
+        let mut prepared_local_colliders = Vec::new();
+        if c.max_local_colliders > 0 {
+            prepared_local_colliders
+                .try_reserve_exact(c.max_local_colliders)
+                .map_err(|_| baryx_3d::PhysicsError::CapacityExceeded)?;
         }
         let mut manifold = SoftBodyManifold3d::default();
         if c.enable_rigid_coupling {
@@ -129,9 +136,10 @@ impl<P: WorldPos3> Solver<P> {
             bend_out: bending::scratch(a),
             vol_out: volume::scratch(a),
             nh_out: neo_hookean::scratch(a),
-            self_cells,
+            self_grid,
             vertex_normals,
             face_cache,
+            prepared_local_colliders,
             hair_grid,
             split_scratch,
             manifold,
@@ -141,6 +149,22 @@ impl<P: WorldPos3> Solver<P> {
 
     #[allow(clippy::too_many_arguments)]
     pub fn solve(
+        &mut self,
+        world: &mut World3dCore<P>,
+        a: &SoftBodyAsset3d,
+        c: SoftBodyConfig3d,
+        f: &mut Frame<P>,
+        dt: f32,
+        scheduler: &dyn TaskScheduler,
+        listener: Option<&mut (dyn SoftBodyContactListener + '_)>,
+    ) -> Result {
+        let res = self.solve_inner(world, a, c, f, dt, scheduler, listener);
+        self.coupling.release_shape_refs();
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_inner(
         &mut self,
         world: &mut World3dCore<P>,
         a: &SoftBodyAsset3d,
@@ -451,28 +475,27 @@ impl<P: WorldPos3> Solver<P> {
 
             for iter in 0..c.iterations {
                 if !a.distances.is_empty() {
-                    dispatch_simd(
+                    distance::Pass {
                         level,
-                        distance::Pass {
-                            torn_edges: &f.torn_edges,
-                            dyn_edges: f.split_dirty.then_some(f.dyn_edges.as_slice()),
-                            plastic_rest: (!f.plastic_edge_rest.is_empty())
-                                .then_some(f.plastic_edge_rest.as_slice()),
-                            split_parent: &f.split_parent,
-                            rest_rot: if f.local_frame_active {
-                                Quat::IDENTITY
-                            } else {
-                                f.initial_rot
-                            },
-                            asset: a,
-                            x: &mut f.x[..active_n],
-                            weights: &self.weights[..active_n],
-                            lambda: &mut self.lambda[0],
-                            hh,
-                            out: &self.dist_out,
-                            scheduler,
+                        torn_edges: &f.torn_edges,
+                        dyn_edges: f.split_dirty.then_some(f.dyn_edges.as_slice()),
+                        plastic_rest: (!f.plastic_edge_rest.is_empty())
+                            .then_some(f.plastic_edge_rest.as_slice()),
+                        split_parent: &f.split_parent,
+                        rest_rot: if f.local_frame_active {
+                            Quat::IDENTITY
+                        } else {
+                            f.initial_rot
                         },
-                    );
+                        asset: a,
+                        x: &mut f.x[..active_n],
+                        weights: &self.weights[..active_n],
+                        lambda: &mut self.lambda[0],
+                        hh,
+                        out: &self.dist_out,
+                        scheduler,
+                    }
+                    .run();
                     if f.active_edges > f.base_edges {
                         distance::solve_extra_edges(
                             &a.rest,
@@ -496,22 +519,21 @@ impl<P: WorldPos3> Solver<P> {
                     }
                 }
                 if !a.bends.is_empty() {
-                    dispatch_simd(
+                    bending::Pass {
                         level,
-                        bending::Pass {
-                            torn_bends: &f.torn_bends,
-                            dyn_bends: f.split_dirty.then_some(f.dyn_bends.as_slice()),
-                            plastic_rest: (!f.plastic_bend_rest.is_empty())
-                                .then_some(f.plastic_bend_rest.as_slice()),
-                            asset: a,
-                            x: &mut f.x[..active_n],
-                            weights: &self.weights[..active_n],
-                            lambda: &mut self.lambda[1],
-                            hh,
-                            out: &self.bend_out,
-                            scheduler,
-                        },
-                    );
+                        torn_bends: &f.torn_bends,
+                        dyn_bends: f.split_dirty.then_some(f.dyn_bends.as_slice()),
+                        plastic_rest: (!f.plastic_bend_rest.is_empty())
+                            .then_some(f.plastic_bend_rest.as_slice()),
+                        asset: a,
+                        x: &mut f.x[..active_n],
+                        weights: &self.weights[..active_n],
+                        lambda: &mut self.lambda[1],
+                        hh,
+                        out: &self.bend_out,
+                        scheduler,
+                    }
+                    .run();
                 }
                 if !a.volumes.is_empty() {
                     volume::Pass {
@@ -526,18 +548,17 @@ impl<P: WorldPos3> Solver<P> {
                     .run();
                 }
                 if !a.neo_hookean_tets.is_empty() {
-                    dispatch_simd(
+                    neo_hookean::Pass {
                         level,
-                        neo_hookean::Pass {
-                            asset: a,
-                            x: &mut f.x[..active_n],
-                            weights: &self.weights[..active_n],
-                            hh,
-                            lambda: &mut self.lambda_nh,
-                            out: &self.nh_out,
-                            scheduler,
-                        },
-                    );
+                        asset: a,
+                        x: &mut f.x[..active_n],
+                        weights: &self.weights[..active_n],
+                        hh,
+                        lambda: &mut self.lambda_nh,
+                        out: &self.nh_out,
+                        scheduler,
+                    }
+                    .run();
                 }
                 if !a.hair_strands.is_empty() && iter == 0 {
                     apply_hair_global_pose(
@@ -571,7 +592,7 @@ impl<P: WorldPos3> Solver<P> {
                     apply_skinned(a, f, skin_alpha);
                 }
                 if c.enable_self_collision && !has_multilayer_or_surface_self {
-                    self_contacts_spatial_hash(a, f, &self.weights, &mut self.self_cells);
+                    self_contacts_spatial_hash(a, f, &self.weights, &mut self.self_grid);
                 }
                 if !a.angle_limits.is_empty() {
                     solve_angle_limits(
@@ -634,6 +655,11 @@ impl<P: WorldPos3> Solver<P> {
             )?;
 
             if has_local_colliders {
+                prepare_local_colliders(
+                    &f.local_colliders[..f.local_collider_count],
+                    sub_alpha,
+                    &mut self.prepared_local_colliders,
+                );
                 let radii = if f.split_dirty {
                     f.dyn_radii.as_slice()
                 } else {
@@ -643,8 +669,7 @@ impl<P: WorldPos3> Solver<P> {
                 let local_active = f.local_frame_active;
                 let split_parent = &f.split_parent;
                 resolve_local_colliders_velocity(
-                    &f.local_colliders[..f.local_collider_count],
-                    sub_alpha,
+                    &self.prepared_local_colliders,
                     eff_dt,
                     &mut f.x[..active_n],
                     &mut f.velocity[..active_n],
@@ -691,7 +716,7 @@ impl<P: WorldPos3> Solver<P> {
                     &f.dyn_extra_torn_edges,
                     &f.torn_faces,
                     &f.split_parent,
-                    &mut self.self_cells,
+                    &mut self.self_grid,
                     &mut self.vertex_normals,
                 );
             }
@@ -719,8 +744,7 @@ impl<P: WorldPos3> Solver<P> {
                     &a.radii
                 };
                 project_local_colliders_clearance(
-                    &f.local_colliders[..f.local_collider_count],
-                    sub_alpha,
+                    &self.prepared_local_colliders,
                     &mut f.x[..active_n],
                     &self.weights[..active_n],
                     radii,
@@ -827,7 +851,8 @@ impl<P: WorldPos3> Solver<P> {
         self.tear_events
             .sort_unstable_by_key(|event| event.edge_index);
 
-        // Tick-end: flush accumulated world-space rigid-body impulses ONCE via CommandBuffer3d.
+        // Tick-end: release cloned shape refs before world writes, then flush impulses.
+        self.coupling.release_shape_refs();
         self.coupling.flush_impulses(world)?;
 
         // Commit moving reference frame, last-solved carried velocities, local colliders, and skinning histories.
@@ -1574,16 +1599,15 @@ fn apply_pressure<P>(
     }
 }
 
-/// Deterministic sorted spatial-hash self-collision with 1-ring topological neighbor exclusion
-/// (including dynamic split neighbors and fresh split siblings) and zero steady-state allocations.
+/// Deterministic spatial-hash self-collision with O(1) cell span lookup, 1-ring topological
+/// neighbor exclusion (including dynamic split neighbors and fresh split siblings), and zero
+/// steady-state allocations.
 fn self_contacts_spatial_hash<P>(
     a: &SoftBodyAsset3d,
     f: &mut Frame<P>,
     w: &[f32],
-    cells: &mut Vec<(u64, u32)>,
+    grid: &mut SpatialHashGrid,
 ) {
-    const CELL_LO: i64 = -(1_i64 << 20);
-    const CELL_HI: i64 = (1_i64 << 20) - 1;
     let n = f.active_particles;
     if n < 2 || a.max_radius <= 0.0 {
         return;
@@ -1595,15 +1619,7 @@ fn self_contacts_spatial_hash<P>(
         .any(|&word| word != 0);
     let cell_size = max_f32(2.0 * a.max_radius, 1e-4);
     let inv_cell = 1.0 / cell_size;
-
-    cells.clear();
-    for (i, &p) in f.x[..n].iter().enumerate() {
-        let cx = floor_cell_clamped(p.x * inv_cell);
-        let cy = floor_cell_clamped(p.y * inv_cell);
-        let cz = floor_cell_clamped(p.z * inv_cell);
-        cells.push((cell_key_clamped(cx, cy, cz), i as u32));
-    }
-    cells.sort_unstable();
+    grid.build(&f.x[..n], inv_cell);
 
     let split_dirty = f.split_dirty;
     let base_n = f.base_particles;
@@ -1620,61 +1636,56 @@ fn self_contacts_spatial_hash<P>(
         let cx = floor_cell_clamped(pi.x * inv_cell);
         let cy = floor_cell_clamped(pi.y * inv_cell);
         let cz = floor_cell_clamped(pi.z * inv_cell);
-        let x_lo = (cx - 1).max(CELL_LO);
-        let x_hi = (cx + 1).min(CELL_HI);
-        let y_lo = (cy - 1).max(CELL_LO);
-        let y_hi = (cy + 1).min(CELL_HI);
-        let z_lo = (cz - 1).max(CELL_LO);
-        let z_hi = (cz + 1).min(CELL_HI);
-        for nx in x_lo..=x_hi {
-            for ny in y_lo..=y_hi {
-                for nz in z_lo..=z_hi {
-                    let key = cell_key_clamped(nx, ny, nz);
-                    let mut idx = cells.partition_point(|&(k, _)| k < key);
-                    while idx < cells.len() && cells[idx].0 == key {
-                        let j = cells[idx].1 as usize;
-                        idx += 1;
-                        if j <= i
-                            || are_self_collision_excluded(
-                                a,
-                                i,
-                                j,
-                                base_n,
-                                split_dirty,
-                                &f.split_parent,
-                                &f.dyn_edges,
-                                active_edges,
-                                base_edges,
-                                &f.torn_edges,
-                                &f.dyn_extra_torn_edges,
-                                &f.dyn_faces,
-                                &f.torn_faces,
-                                torn,
-                            )
-                        {
-                            continue;
-                        }
-                        let sum = w[i] + w[j];
-                        if sum <= 0.0 {
-                            continue;
-                        }
-                        let r = f.x[j] - f.x[i];
-                        let d = radii[i] + radii[j];
-                        if r.length_squared() < d * d {
-                            let len = r.length();
-                            let n_dir = if len > 1e-20 {
-                                r * (1.0 / len)
-                            } else {
-                                Vec3::X
-                            };
-                            let corr = n_dir * ((d - len) / sum);
-                            f.x[i] -= corr * w[i];
-                            f.x[j] += corr * w[j];
-                        }
-                    }
-                }
-            }
+        let x_lo = (cx - 1).max(grid.min_cx);
+        let x_hi = (cx + 1).min(grid.max_cx);
+        let y_lo = (cy - 1).max(grid.min_cy);
+        let y_hi = (cy + 1).min(grid.max_cy);
+        let z_lo = (cz - 1).max(grid.min_cz);
+        let z_hi = (cz + 1).min(grid.max_cz);
+        if x_lo > x_hi || y_lo > y_hi || z_lo > z_hi {
+            continue;
         }
+        grid.visit_box([x_lo, y_lo, z_lo], [x_hi, y_hi, z_hi], |j| {
+            if j <= i {
+                return;
+            }
+            let sum = w[i] + w[j];
+            if sum <= 0.0 {
+                return;
+            }
+            let r = f.x[j] - f.x[i];
+            let d = radii[i] + radii[j];
+            if r.length_squared() >= d * d {
+                return;
+            }
+            if are_self_collision_excluded(
+                a,
+                i,
+                j,
+                base_n,
+                split_dirty,
+                &f.split_parent,
+                &f.dyn_edges,
+                active_edges,
+                base_edges,
+                &f.torn_edges,
+                &f.dyn_extra_torn_edges,
+                &f.dyn_faces,
+                &f.torn_faces,
+                torn,
+            ) {
+                return;
+            }
+            let len = r.length();
+            let n_dir = if len > 1e-20 {
+                r * (1.0 / len)
+            } else {
+                Vec3::X
+            };
+            let corr = n_dir * ((d - len) / sum);
+            f.x[i] -= corr * w[i];
+            f.x[j] += corr * w[j];
+        });
     }
 }
 
