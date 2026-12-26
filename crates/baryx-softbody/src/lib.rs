@@ -21,9 +21,12 @@ mod controller;
 mod coupling;
 mod debug;
 mod hair;
+mod local_ccd;
 mod local_collider;
 mod local_space;
+mod render_output;
 mod rollback;
+mod skeleton_binding;
 mod skinning;
 mod solver;
 mod state;
@@ -36,7 +39,9 @@ pub use asset::{
     LraDistanceMode, SkinnedConstraint3d, SoftBodyAsset3d, VolumeConstraint3d,
 };
 pub use constraints::neo_hookean::NeoHookeanTet3d;
-pub use controller::{SoftBodyConfig3d, SoftBodyController3d, SoftBodyRayHit3d, SoftBodyTearEvent};
+pub use controller::{
+    SkinTargetLayout3d, SoftBodyConfig3d, SoftBodyController3d, SoftBodyRayHit3d, SoftBodyTearEvent,
+};
 pub use coupling::{
     SoftBodyContactListener, SoftBodyContactSettings, SoftBodyManifold3d, SoftBodyParticleContact3d,
 };
@@ -47,6 +52,12 @@ pub use hair::{
 };
 pub use local_collider::{DEFAULT_MAX_LOCAL_COLLIDERS, LocalCollider3d, LocalColliderShape3d};
 pub use local_space::LocalSpaceConfig3d;
+pub use render_output::{
+    RenderReadbackScratch3d, RenderVertex3d, RenderWrite3d, SkinMatrix3d, write_bone_skin_matrices,
+};
+pub use skeleton_binding::{
+    BoneProxyBinding3d, SkeletonBinding3d, SkinInfluence3d, VrmSpringBoneParams3d,
+};
 pub use skinning::{ClothProxySkinning3d, ClothRenderBinding3d, VertexWeightMap3d};
 pub use tearing::{PlasticityConfig3d, SoftBodyLod3d, TearMode};
 pub use wind::{DEFAULT_MAX_WIND_ZONES, WindZone3d};

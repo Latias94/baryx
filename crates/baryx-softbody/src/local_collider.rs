@@ -926,15 +926,16 @@ enum PreparedGeom {
 #[derive(Clone, Copy)]
 pub(crate) struct PreparedLocalCollider {
     geom: PreparedGeom,
+    sweep: Option<crate::local_ccd::Sweep>,
     prev_shape: LocalColliderShape3d,
     curr_shape: LocalColliderShape3d,
-    collision_group: u32,
+    pub(crate) collision_group: u32,
     friction: f32,
 }
 
 impl PreparedLocalCollider {
     #[inline]
-    fn from_state(c: &LocalColliderState, alpha: f32) -> Self {
+    fn from_state(c: &LocalColliderState, prev_alpha: f32, alpha: f32) -> Self {
         let shape = LocalColliderShape3d::lerp(c.prev_shape, c.curr.shape, alpha);
         let geom = match shape {
             LocalColliderShape3d::Sphere { center, radius } => {
@@ -1012,6 +1013,10 @@ impl PreparedLocalCollider {
         };
         Self {
             geom,
+            sweep: crate::local_ccd::Sweep::new(
+                LocalColliderShape3d::lerp(c.prev_shape, c.curr.shape, prev_alpha),
+                shape,
+            ),
             prev_shape: c.prev_shape,
             curr_shape: c.curr.shape,
             collision_group: c.curr.collision_group,
@@ -1020,7 +1025,11 @@ impl PreparedLocalCollider {
     }
 
     #[inline(always)]
-    fn evaluate_contact(&self, p: Vec3, particle_radius: f32) -> Option<(Vec3, f32, f32)> {
+    pub(crate) fn evaluate_contact(
+        &self,
+        p: Vec3,
+        particle_radius: f32,
+    ) -> Option<(Vec3, f32, f32)> {
         match self.geom {
             PreparedGeom::Sphere { center, radius } => {
                 let target = radius + particle_radius;
@@ -1219,12 +1228,13 @@ impl PreparedLocalCollider {
 /// Pre-interpolates all local proxy colliders ONCE per substep into a preallocated scratch buffer.
 pub(crate) fn prepare_local_colliders(
     colliders: &[LocalColliderState],
+    prev_alpha: f32,
     alpha: f32,
     out: &mut Vec<PreparedLocalCollider>,
 ) {
     out.clear();
     for c in colliders {
-        out.push(PreparedLocalCollider::from_state(c, alpha));
+        out.push(PreparedLocalCollider::from_state(c, prev_alpha, alpha));
     }
 }
 
@@ -1265,6 +1275,7 @@ pub(crate) fn project_local_colliders_clearance(
 pub(crate) fn resolve_local_colliders_velocity(
     colliders: &[PreparedLocalCollider],
     tick_dt: f32,
+    previous: &[Vec3],
     x: &mut [Vec3],
     vel: &mut [Vec3],
     w: &[f32],
@@ -1306,7 +1317,14 @@ pub(crate) fn resolve_local_colliders_velocity(
             if (c.collision_group & mask) == 0 {
                 continue;
             }
-            if let Some((normal, depth, param_t)) = c.evaluate_contact(x[i], r) {
+            let discrete = c.evaluate_contact(x[i], r);
+            let swept = c.sweep.and_then(|s| s.contact(previous[i], x[i], r));
+            // Keep the exact end-pose normal for shallow contacts on the entry side.
+            let hit = match (discrete, swept) {
+                (Some(d), Some(s)) if d.0.dot(s.0) > 0.0 => Some(d),
+                _ => swept.or(discrete),
+            };
+            if let Some((normal, depth, param_t)) = hit {
                 x[i] = (x[i] + normal * depth).flush_subnormal();
                 let v_surf_local = LocalColliderShape3d::surface_velocity(
                     c.prev_shape,

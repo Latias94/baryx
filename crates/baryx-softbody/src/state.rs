@@ -560,8 +560,7 @@ impl<P: WorldPos3> Frame<P> {
             return self.anim_targets_curr[base_i];
         }
         if self.skinned_initialized
-            && !a.skinned.is_empty()
-            && let Some(k) = a.skinned.iter().position(|s| s.vertex == base_i)
+            && let Some(k) = a.skinned_row(base_i)
         {
             return self.skinned_curr[k];
         }

@@ -136,6 +136,8 @@ impl StrandGradient3d {
 pub struct HairMaterial3d {
     /// Root-to-tip gravity multiplier (`0.0` = weightless, `1.0` = full gravity).
     pub gravity_factor: StrandGradient3d,
+    /// Optional world-space acceleration replacing host gravity for this strand.
+    pub gravity_override: Option<Vec3>,
     /// Base bend/twist compliance in physical SI units (`>= 0.0`, inverse torsional stiffness).
     ///
     /// At static equilibrium each joint bends by `dtheta = 4 * bend_compliance * torque`
@@ -175,6 +177,7 @@ pub struct HairMaterial3d {
 impl Default for HairMaterial3d {
     fn default() -> Self {
         Self {
+            gravity_override: None,
             gravity_factor: StrandGradient3d::new(0.25, 1.0, 0.0, 1.0),
             bend_compliance: 0.06,
             bend_compliance_multiplier: [0.25, 1.0, 2.5, 4.0],
@@ -198,6 +201,7 @@ impl HairMaterial3d {
     /// Preset for long flowing anime / character hair locks (`~0.01 kg/vertex`).
     pub const fn silky_hair() -> Self {
         Self {
+            gravity_override: None,
             gravity_factor: StrandGradient3d::new(0.35, 1.0, 0.0, 1.0),
             bend_compliance: 0.18,
             bend_compliance_multiplier: [0.25, 1.0, 2.5, 4.5],
@@ -219,6 +223,7 @@ impl HairMaterial3d {
     /// Preset for short forehead bangs that bounce lightly while preserving modeled silhouette.
     pub const fn anime_bangs() -> Self {
         Self {
+            gravity_override: None,
             gravity_factor: StrandGradient3d::new(0.20, 0.75, 0.0, 1.0),
             bend_compliance: 0.08,
             bend_compliance_multiplier: [0.25, 0.8, 1.6, 2.5],
@@ -240,6 +245,7 @@ impl HairMaterial3d {
     /// Preset for flowing silk ribbons and twin-tails with continuous twist framing.
     pub const fn ribbon() -> Self {
         Self {
+            gravity_override: None,
             gravity_factor: StrandGradient3d::new(0.30, 1.0, 0.0, 1.0),
             bend_compliance: 0.12,
             bend_compliance_multiplier: [0.3, 1.0, 2.0, 3.0],
@@ -262,6 +268,7 @@ impl HairMaterial3d {
     /// Euler-Bernoulli elastic beam of flexural rigidity `ei` (`N * m^2`).
     pub fn cantilever(ei: f32, seg_len: f32) -> Self {
         Self {
+            gravity_override: None,
             gravity_factor: StrandGradient3d::constant(0.0),
             bend_compliance: seg_len / (4.0 * ei),
             bend_compliance_multiplier: [1.0, 1.0, 1.0, 1.0],
@@ -292,6 +299,9 @@ impl HairMaterial3d {
     }
 
     pub(crate) fn validate(&self) -> Result {
+        if let Some(g) = self.gravity_override {
+            finite(g.is_finite())?;
+        }
         self.gravity_factor.validate()?;
         self.global_pose_stiffness.validate()?;
         self.radius.validate()?;
@@ -1171,15 +1181,18 @@ pub(crate) fn build_hair_strands_asset(strands: &[HairStrandDesc3d]) -> Result<S
         let mut unloaded_len = seg_lens.clone();
         let elastic_root = desc.pin_root && !desc.clamp_root_tangent;
         let mut root_target_bishop = bishops[0];
-        if desc.material.gravity_preload_factor > 0.0 && desc.initial_gravity.length_squared() > 0.0
-        {
+        let preload_gravity = desc
+            .material
+            .gravity_override
+            .unwrap_or(desc.initial_gravity);
+        if desc.material.gravity_preload_factor > 0.0 && preload_gravity.length_squared() > 0.0 {
             let mut down_force = vec![Vec3::ZERO; segs];
             let mut running_f = Vec3::ZERO;
             for k in (0..segs).rev() {
                 let j = k + 1;
                 if weights[v_start + j] > 0.0 {
                     let gf = desc.material.gravity_factor.sample(local_fracs[j]);
-                    running_f += desc.initial_gravity
+                    running_f += preload_gravity
                         * (desc.mass_per_vertex * gf * desc.material.gravity_preload_factor);
                 }
                 down_force[k] = running_f;
@@ -1332,6 +1345,15 @@ pub(crate) fn build_hair_strands_asset(strands: &[HairStrandDesc3d]) -> Result<S
         let start = meta.rod_start as usize;
         let end = (start + meta.rod_count as usize).min(rod_to_strand.len());
         rod_to_strand[start..end].fill(s_idx as u32);
+    }
+    if strands
+        .iter()
+        .any(|s| s.material.gravity_override.is_some())
+    {
+        asset.hair_gravity = strands
+            .iter()
+            .flat_map(|s| core::iter::repeat_n(s.material.gravity_override, s.positions.len()))
+            .collect();
     }
     asset.hair_strands = strand_metas;
     asset.rod_to_strand = rod_to_strand;
@@ -1593,6 +1615,7 @@ pub(crate) fn solve_cosserat_rods(
 }
 
 /// Applies per-bone angular cone limits clamping child bone direction within `max_angle`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_angle_limits(
     limits: &[AngleLimit3d],
     mut lambda: Option<&mut [f32]>,
@@ -1601,6 +1624,7 @@ pub(crate) fn solve_angle_limits(
     initial_rot: Quat,
     local_frame_active: bool,
     hh: f32,
+    contact: impl Fn(usize, Vec3) -> Option<(Vec3, f32)>,
 ) {
     if limits.is_empty() {
         return;
@@ -1699,6 +1723,25 @@ pub(crate) fn solve_angle_limits(
         let q = Quat::from_axis_angle(rot_axis, -angle);
         let new_dir = q.rotate(dir).normalize_or_zero();
         x[lim.child] = (x[lim.vertex] + new_dir * len).flush_subnormal();
+        // Split an incompatible contact correction between the two adjoining
+        // segments. Moving the pivot rotates the parent axis towards the
+        // cleared child rather than forcing the child back into the proxy.
+        if let Some((normal, depth)) = contact(lim.child, x[lim.child])
+            && lim.vertex != lim.parent
+            && w[lim.vertex] > 0.0
+        {
+            let parent_dir = (x[lim.vertex] - x[lim.parent]).normalize_or_zero();
+            let lateral = normal - parent_dir * parent_dir.dot(normal);
+            // For equal adjacent lengths L, a transverse pivot shift s adds
+            // s/L upstream and removes 2s/L here. Equating the two residuals
+            // gives s = depth/3. Keep that conservative split for uneven rods.
+            let shift = lateral * (depth / 3.0);
+            let pivot = x[lim.vertex] + shift;
+            if contact(lim.vertex, pivot).is_none() {
+                x[lim.vertex] = pivot.flush_subnormal();
+            }
+        }
+        // Carry only the cone rotation. Final clearance moves this child independently.
         carry = Some((lim.child, x[lim.child] - old));
     }
 }

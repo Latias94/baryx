@@ -657,8 +657,7 @@ impl Shared {
         }
         let flags = self.words[FLAGS_OFFSET].load(Ordering::Relaxed);
         if (flags & FLAG_SKINNED_INIT) != 0
-            && !self.asset.skinned.is_empty()
-            && let Some(k) = self.asset.skinned.iter().position(|s| s.vertex == base_idx)
+            && let Some(k) = self.asset.skinned_row(base_idx)
         {
             let base = HEADER_WORDS + self.base_particles * PARTICLE_STRIDE + k * SKINNED_STRIDE;
             return self.load_vec3(base);
@@ -816,6 +815,30 @@ impl Shared {
         out: &mut [Vec3],
     ) -> Result<usize> {
         let _guard = self.lock();
+        self.relative_locked(origin, out)
+    }
+
+    // Positions, tear flags and split indices must come from the same publication.
+    pub fn read_render_snapshot<P: WorldPos3>(
+        &self,
+        origin: P,
+        out: &mut [Vec3],
+        faces: &mut [[usize; 3]],
+    ) -> Result<usize> {
+        require(faces.len() == self.asset.faces.len())?;
+        let _guard = self.lock();
+        let count = self.relative_locked(origin, out)?;
+        for (i, face) in faces.iter_mut().enumerate() {
+            *face = if self.tear_bit(self.faces.start, i) {
+                [usize::MAX; 3]
+            } else {
+                self.load_face_locked(i)
+            };
+        }
+        Ok(count)
+    }
+
+    fn relative_locked<P: WorldPos3>(&self, origin: P, out: &mut [Vec3]) -> Result<usize> {
         let count = self.active_particles.load(Ordering::Relaxed) as usize;
         require(out.len() >= count)?;
         let frame_origin = self.load_origin::<P>();

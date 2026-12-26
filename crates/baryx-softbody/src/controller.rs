@@ -20,6 +20,15 @@ use baryx_3d::{
 };
 use baryx_foundation::{fp_guard::DeterministicFpGuard, hash::CanonicalHasher, math::clamp_f32};
 
+/// Index convention for skin targets and normals. Legacy methods prefer rows on ties.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkinTargetLayout3d {
+    /// One entry per base vertex in mesh order.
+    VertexOrder,
+    /// One entry per skinned constraint in authored row order.
+    ConstraintOrder,
+}
+
 /// Result of casting a ray against a soft body's surface triangles (`asset.faces()`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SoftBodyRayHit3d<P = Vec3> {
@@ -1036,13 +1045,61 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         Ok(())
     }
 
+    /// Publishes an asset-space bone palette in this controller's current frame.
+    /// Collider history is preserved across successive matching bindings.
+    pub fn apply_skeleton_binding(&mut self, binding: &crate::SkeletonBinding3d) -> Result {
+        require(
+            binding.is_initialized()
+                && binding.skinned_targets().len() == self.asset.particle_count(),
+        )?;
+        self.sync_frame()?;
+        if binding.local_colliders().len() > self.frame.max_local_colliders {
+            return Err(baryx_3d::PhysicsError::CapacityExceeded);
+        }
+        for c in binding.local_colliders() {
+            self.collider_to_sim(c.shape)?;
+        }
+        let n = self.asset.particle_count();
+        let mut points = core::mem::take(&mut self.positions);
+        for (dst, &p) in points.iter_mut().zip(binding.skinned_targets()) {
+            let offset = if self.frame.local_frame_active {
+                self.frame.ref_rot.rotate(p)
+            } else {
+                self.frame.initial_rot.rotate(p) - self.frame.recenter_offset
+            };
+            *dst = self.frame.origin.add_f32(offset);
+        }
+        let result = self.set_skinned_targets_with_layout(
+            &points[..n],
+            None,
+            SkinTargetLayout3d::VertexOrder,
+        );
+        self.positions = points;
+        result?;
+        self.set_local_colliders(binding.local_colliders())
+    }
+
     /// Updates animated world-space skinned targets and outward normals for `SkinnedConstraint3d`,
     /// `AnimDrive` ([`crate::VertexWeightMap3d::anim_drive_stiffness`]), and [`SoftBodyLod3d`].
     ///
+    /// Constraint order takes precedence when both lengths match.
     /// Atomically validates ALL incoming targets and normals before mutating live state, and keeps
     /// skinned-row and full-mesh animation target buffers synchronized across mixed calls.
     pub fn set_skinned_targets(&mut self, targets: &[P], normals: &[Vec3]) -> Result {
-        self.apply_skinned_targets_atomic(targets, normals, true)
+        self.apply_skinned_targets_atomic(targets, normals, true, None)
+    }
+
+    /// Sets world-space targets and optional normals in the same explicit layout.
+    pub fn set_skinned_targets_with_layout(
+        &mut self,
+        targets: &[P],
+        normals: Option<&[Vec3]>,
+        layout: SkinTargetLayout3d,
+    ) -> Result {
+        if let Some(values) = normals {
+            require(values.len() == targets.len())?;
+        }
+        self.apply_skinned_targets_atomic(targets, normals.unwrap_or_default(), true, Some(layout))
     }
 
     /// Updates animated world-space skinned targets and outward normals for linear `prev -> curr`
@@ -1054,7 +1111,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     /// `targets` supplies all mesh vertices.
     pub fn update_skinned_targets(&mut self, targets: &[P], normals: &[Vec3]) -> Result {
         require(!self.asset.skinned.is_empty())?;
-        self.apply_skinned_targets_atomic(targets, normals, false)
+        self.apply_skinned_targets_atomic(targets, normals, false, None)
     }
 
     fn apply_skinned_targets_atomic(
@@ -1062,22 +1119,38 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         targets: &[P],
         normals: &[Vec3],
         populate_full_anim: bool,
+        layout: Option<SkinTargetLayout3d>,
     ) -> Result {
         let skin_n = self.asset.skinned.len();
         let part_n = self.asset.particle_count();
-        let by_row = skin_n > 0 && targets.len() == skin_n;
-        let by_vertex = targets.len() == part_n;
+        let by_row = layout != Some(SkinTargetLayout3d::VertexOrder)
+            && skin_n > 0
+            && targets.len() == skin_n;
+        let by_vertex =
+            layout != Some(SkinTargetLayout3d::ConstraintOrder) && targets.len() == part_n;
         require(by_row || by_vertex)?;
         let normals_empty = normals.is_empty();
-        let normals_by_row = skin_n > 0 && normals.len() == skin_n;
+        let normals_by_row = layout != Some(SkinTargetLayout3d::VertexOrder)
+            && skin_n > 0
+            && normals.len() == skin_n;
         let normals_by_vertex = normals.len() == part_n;
         require(normals_empty || normals_by_row || normals_by_vertex)?;
         if skin_n == 0 {
             require(by_vertex && (normals_empty || normals_by_vertex))?;
         }
 
+        // A complete row set is a permutation of the mesh. Use its inverse for
+        // both derived face normals and the LOD/AnimDrive vertex buffer.
+        let full = targets.len() == part_n;
         let epoch = self.sync_frame()?;
 
+        let source = |i: usize| {
+            if by_row {
+                self.asset.skinned_row(i).unwrap_or(i)
+            } else {
+                i
+            }
+        };
         // Pre-validate EVERY incoming target and normal before mutating ANY live state.
         for &t in targets {
             let local = self.frame.world_to_local(t);
@@ -1133,7 +1206,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
                     } else {
                         raw
                     }
-                } else if by_vertex && self.asset.skinned[k].normal_face_count > 0 {
+                } else if full && self.asset.skinned[k].normal_face_count > 0 {
                     let row = self.asset.skinned[k];
                     let mut sum = Vec3::ZERO;
                     for &fi in &row.normal_face_indices[..row.normal_face_count as usize] {
@@ -1142,9 +1215,9 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
                             continue;
                         }
                         let [a, b, c] = self.asset.faces[face];
-                        let p0 = self.frame.world_to_local(targets[a]);
-                        let p1 = self.frame.world_to_local(targets[b]);
-                        let p2 = self.frame.world_to_local(targets[c]);
+                        let p0 = self.frame.world_to_local(targets[source(a)]);
+                        let p1 = self.frame.world_to_local(targets[source(b)]);
+                        let p2 = self.frame.world_to_local(targets[source(c)]);
                         sum += (p1 - p0).cross(p2 - p0).normalize_or_zero();
                     }
                     sum.normalize_or_zero()
@@ -1158,13 +1231,13 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         }
 
         // Keep full-mesh animation target buffer synchronized with skinned rows.
-        if by_vertex && (populate_full_anim || self.frame.anim_targets_active) {
+        if full && (populate_full_anim || self.frame.anim_targets_active) {
             let was_init = self.frame.anim_targets_active;
             if !was_init {
                 moved = true;
             }
-            for (i, &t) in targets.iter().enumerate() {
-                let local = self.frame.world_to_local(t);
+            for i in 0..part_n {
+                let local = self.frame.world_to_local(targets[source(i)]);
                 if was_init {
                     if !lod_pending {
                         let prev = self.frame.anim_targets_curr[i];

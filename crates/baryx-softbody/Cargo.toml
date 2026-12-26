@@ -32,6 +32,7 @@ glam = [
     "baryx-3d/glam",
 ]
 bytemuck = [
+    "dep:bytemuck",
     "baryx-foundation/bytemuck",
     "baryx-core/bytemuck",
     "baryx-geom3d/bytemuck",
@@ -45,6 +46,7 @@ serde = [
 ]
 
 [dependencies]
+bytemuck = { workspace = true, optional = true }
 baryx-foundation = { workspace = true }
 baryx-core = { workspace = true }
 baryx-geom3d = { workspace = true }

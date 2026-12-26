@@ -122,6 +122,28 @@ preparation if the entire group must roll back together.
   `read_local_positions`, `read_rod_rotations`, `world_aabb`, and `cast_ray` read live
   state without steady-state heap allocation.
 
+## Bone palettes and render buffers
+
+Resolve the VRM or glTF hierarchy into rigid, asset-space bone poses. Construct
+`SkeletonBinding3d` once with the rest positions, inverse bind transforms, four
+joint influences per vertex and bone-local proxies. Each tick, call
+`update_bone_transforms` and then `controller.apply_skeleton_binding(&binding)`.
+Skinning uses pose times inverse bind. Proxies follow the bone pose directly.
+`VrmSpringBoneParams3d::to_hair_material` maps reference-step drag to the implicit
+damping law and preserves each strand's world-space gravity vector.
+
+When supplying world targets directly, `set_skinned_targets_with_layout` selects
+vertex or constraint order for both positions and normals. The legacy methods
+prefer constraint order when both lengths match. Frozen LOD uses a baked reverse
+index for sparse constraints and resolves split vertices through their parents.
+
+Allocate `RenderReadbackScratch3d::new(&controller)` once per stream. Pass it to
+`write_render_vertices` with the camera origin and optional active-vertex UVs.
+The method writes the full active prefix and flags changed 64-vertex pages for
+partial uploads. Topology changes rebuild incidence in permanent face order.
+Both vertex and row-major skin matrix records have a 48-byte stride and 16-byte
+alignment. Enable `bytemuck` to cast either slice directly to bytes.
+
 ## Integration, contacts, and self-collision
 
 Each tick defaults to four substeps and two constraint iterations. Damping is an
@@ -141,7 +163,10 @@ Optional self-collision (`enable_self_collision`) uses a deterministic, prealloc
 `SpatialHashGrid` for sphere separation while excluding 1-ring topological neighbors
 (rather than quadratic all-pairs scans). Multilayer cloth assets—or any asset with
 `enable_surface_self_collision` enabled—additionally run vertex-vs-triangle surface
-self-collision separation.
+self-collision separation. Oversized triangles traverse a preallocated BVH4 in
+ascending vertex order without a candidate budget. Solid local spheres, capsules
+and tapered capsules use swept support planes when relative endpoint travel
+exceeds half the combined minimum radius during a substep.
 
 ## Reproducibility, section-framed storage, and errors
 

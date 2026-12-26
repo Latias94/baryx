@@ -206,6 +206,7 @@ pub struct SoftBodyAsset3d {
     pub(crate) lra: Vec<LraConstraint3d>,
     pub(crate) lra_graph_connected: Vec<u32>,
     pub(crate) skinned: Vec<SkinnedConstraint3d>,
+    vertex_to_skinned: Vec<u32>,
     pub(crate) colors: [Vec<Vec<usize>>; 3],
     pub(crate) adj_offsets: Vec<u32>,
     pub(crate) adj_neighbors: Vec<u32>,
@@ -219,6 +220,7 @@ pub struct SoftBodyAsset3d {
     pub(crate) rods: Vec<RodStretchShear3d>,
     pub(crate) rod_bends: Vec<RodBendTwist3d>,
     pub(crate) hair_strands: Vec<HairStrandMeta>,
+    pub(crate) hair_gravity: Vec<Option<Vec3>>,
     pub(crate) rod_to_strand: Vec<u32>,
     pub(crate) strand_fractions: Vec<f32>,
     pub(crate) angle_limits: Vec<AngleLimit3d>,
@@ -486,6 +488,7 @@ impl SoftBodyAsset3d {
             lra: Vec::new(),
             lra_graph_connected: Vec::new(),
             skinned: Vec::new(),
+            vertex_to_skinned: vec![u32::MAX; n],
             colors,
             adj_offsets,
             adj_neighbors,
@@ -498,6 +501,7 @@ impl SoftBodyAsset3d {
             rods: Vec::new(),
             rod_bends: Vec::new(),
             hair_strands: Vec::new(),
+            hair_gravity: Vec::new(),
             rod_to_strand: Vec::new(),
             strand_fractions: Vec::new(),
             angle_limits: Vec::new(),
@@ -715,8 +719,8 @@ impl SoftBodyAsset3d {
     ) -> Result<Self> {
         let n = self.rest.len();
         let face_count = self.faces.len();
-        let mut seen = vec![false; n];
-        for row in &mut skinned {
+        self.vertex_to_skinned.fill(u32::MAX);
+        for (k, row) in skinned.iter_mut().enumerate() {
             finite(
                 row.max_distance.is_finite()
                     && row.backstop_distance.is_finite()
@@ -724,33 +728,32 @@ impl SoftBodyAsset3d {
             )?;
             require(
                 row.vertex < n
-                    && !seen[row.vertex]
+                    && self.vertex_to_skinned[row.vertex] == u32::MAX
                     && row.max_distance >= 0.0
                     && row.backstop_distance >= 0.0
                     && row.backstop_radius >= 0.0
                     && row.normal_face_count <= 4,
             )?;
-            seen[row.vertex] = true;
+            self.vertex_to_skinned[row.vertex] = k as u32;
             for &fi in &row.normal_face_indices[..row.normal_face_count as usize] {
                 require((fi as usize) < face_count)?;
             }
             // Populate up to 4 incident surface faces automatically if none were specified.
             if row.normal_face_count == 0 && !self.faces.is_empty() {
-                let mut count = 0usize;
-                for (fi, &tri) in self.faces.iter().enumerate() {
-                    if tri.contains(&row.vertex) {
-                        row.normal_face_indices[count] = fi as u32;
-                        count += 1;
-                        if count == 4 {
-                            break;
-                        }
-                    }
-                }
+                let incident = self.vert_faces.row(row.vertex);
+                let count = incident.len().min(row.normal_face_indices.len());
+                row.normal_face_indices[..count].copy_from_slice(&incident[..count]);
                 row.normal_face_count = count as u8;
             }
         }
         self.skinned = skinned;
         Ok(self)
+    }
+
+    /// Returns the unique skin constraint row for a base vertex, if present.
+    pub fn skinned_row(&self, vertex: usize) -> Option<usize> {
+        let k = *self.vertex_to_skinned.get(vertex)?;
+        (k != u32::MAX).then_some(k as usize)
     }
 
     /// Particle count.
@@ -843,6 +846,7 @@ impl SoftBodyAsset3d {
         self.rods = rods;
         self.rod_bends = rod_bends;
         self.hair_strands.clear();
+        self.hair_gravity.clear();
         self.rod_to_strand.clear();
         Ok(self)
     }
@@ -1014,6 +1018,18 @@ impl SoftBodyAsset3d {
             h.push_f32(b.omega0.y)?;
             h.push_f32(b.omega0.z)?;
             h.push_f32(b.omega0.w)?;
+        }
+        // Preserve existing asset fingerprints when no gravity is overridden.
+        // An impossible strand count tags the optional extension.
+        if !self.hair_gravity.is_empty() {
+            h.push_u64(u64::MAX);
+            h.push_u64(self.hair_gravity.len() as u64);
+            for g in &self.hair_gravity {
+                h.push_u32(u32::from(g.is_some()));
+                if let Some(v) = g {
+                    h.push_vec3(*v)?;
+                }
+            }
         }
         h.push_u64(self.hair_strands.len() as u64);
         for m in &self.hair_strands {

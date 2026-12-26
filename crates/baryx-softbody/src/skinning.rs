@@ -884,6 +884,7 @@ pub(crate) fn multilayer_self_collision(
     split_parent: &[u32],
     grid: &mut SpatialHashGrid,
     vertex_normals: &mut [Vec3],
+    tree: &mut SurfaceTree,
 ) {
     if active_n < 2 || asset.max_radius <= 0.0 {
         return;
@@ -1058,8 +1059,8 @@ pub(crate) fn multilayer_self_collision(
     let inv_tri_cell = 1.0 / tri_cell_size;
     grid.build(&x[..active_n], inv_tri_cell);
 
-    const MAX_LARGE_TRI_FALLBACK_CHECKS: usize = 262_144;
-    let mut fallback_checks = 0usize;
+    // Build lazily, only for meshes that overflow the fine grid.
+    let mut built = false;
 
     for (fi, &tri) in faces.iter().enumerate() {
         if is_bit_set(torn_faces, fi) {
@@ -1146,8 +1147,8 @@ pub(crate) fn multilayer_self_collision(
                                 && pv_n - plane_max <= max_thick_v + 1e-4
                                 && pv_n - plane_min >= -max_thick_v - 1e-4
                         };
-                        if pass
-                            && resolve_vertex_tri_narrow(
+                        if pass {
+                            let tri_modified = resolve_vertex_tri_narrow(
                                 asset,
                                 x,
                                 w,
@@ -1172,20 +1173,29 @@ pub(crate) fn multilayer_self_collision(
                                 n_tri,
                                 tri_min_l,
                                 tri_max_l,
-                            )
-                        {
-                            let pa = x[a];
-                            let pb = x[b];
-                            let pc = x[c];
-                            tri_min = pa.min(pb).min(pc);
-                            tri_max = pa.max(pb).max(pc);
-                            box_min = tri_min - Vec3::splat(max_reach);
-                            box_max = tri_max + Vec3::splat(max_reach);
-                            let da = pa.dot(n_tri);
-                            let db = pb.dot(n_tri);
-                            let dc = pc.dot(n_tri);
-                            plane_min = min_f32(min_f32(da, db), dc);
-                            plane_max = max_f32(max_f32(da, db), dc);
+                            );
+                            if built && pv != x[v] {
+                                tree.expand(v, x[v]);
+                            }
+                            if tri_modified {
+                                if built {
+                                    for i in [a, b, c] {
+                                        tree.expand(i, x[i]);
+                                    }
+                                }
+                                let pa = x[a];
+                                let pb = x[b];
+                                let pc = x[c];
+                                tri_min = pa.min(pb).min(pc);
+                                tri_max = pa.max(pb).max(pc);
+                                box_min = tri_min - Vec3::splat(max_reach);
+                                box_max = tri_max + Vec3::splat(max_reach);
+                                let da = pa.dot(n_tri);
+                                let db = pb.dot(n_tri);
+                                let dc = pc.dot(n_tri);
+                                plane_min = min_f32(min_f32(da, db), dc);
+                                plane_max = max_f32(max_f32(da, db), dc);
+                            }
                         }
                     }
                 }
@@ -1205,12 +1215,89 @@ pub(crate) fn multilayer_self_collision(
             grid.visit_box([qx0, qy0, qz0], [qx1, qy1, qz1], |v| {
                 check_vertex!(v);
             });
-        } else if active_n <= 4096 || fallback_checks < MAX_LARGE_TRI_FALLBACK_CHECKS {
-            // Large proxy triangle: bounded direct AABB vertex scan instead of silently skipping.
-            fallback_checks = fallback_checks.saturating_add(active_n);
-            for v in 0..active_n {
-                check_vertex!(v);
+        } else {
+            if !built {
+                tree.refit(&x[..active_n]);
+                built = true;
+            }
+            // Re-test against the current triangle box after every leaf. Corrections
+            // can move both the triangle and a vertex used by a later face.
+            let mut node = Some(0);
+            while let Some(i) = node {
+                if tree.overlaps(i, box_min, box_max) {
+                    if i < tree.first_leaf {
+                        node = Some(4 * i + 1);
+                        continue;
+                    }
+                    let start = (i - tree.first_leaf) * LEAF_SIZE;
+                    for v in start..(start + LEAF_SIZE).min(active_n) {
+                        check_vertex!(v);
+                    }
+                }
+                node = SurfaceTree::next_sibling(i);
             }
         }
+    }
+}
+
+// Complete BVH4 over consecutive vertex IDs. Left-to-right depth-first traversal
+// is the canonical brute-force order, without sorting or a candidate limit.
+const LEAF_SIZE: usize = 16;
+pub(crate) struct SurfaceTree {
+    bounds: Vec<(Vec3, Vec3)>,
+    first_leaf: usize,
+}
+impl SurfaceTree {
+    pub fn new(n: usize) -> Self {
+        let mut leaves = usize::from(n > 0);
+        while leaves * LEAF_SIZE < n {
+            leaves *= 4;
+        }
+        let first_leaf = leaves.saturating_sub(1) / 3;
+        Self {
+            bounds: vec![(Vec3::ZERO, Vec3::ZERO); first_leaf + leaves],
+            first_leaf,
+        }
+    }
+    fn refit(&mut self, x: &[Vec3]) {
+        self.bounds
+            .fill((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)));
+        for (b, chunk) in self.bounds[self.first_leaf..]
+            .iter_mut()
+            .zip(x.chunks(LEAF_SIZE))
+        {
+            for &p in chunk {
+                b.0 = b.0.min(p);
+                b.1 = b.1.max(p);
+            }
+        }
+        for i in (0..self.first_leaf).rev() {
+            for j in 4 * i + 1..=4 * i + 4 {
+                self.bounds[i].0 = self.bounds[i].0.min(self.bounds[j].0);
+                self.bounds[i].1 = self.bounds[i].1.max(self.bounds[j].1);
+            }
+        }
+    }
+    fn expand(&mut self, v: usize, p: Vec3) {
+        let mut i = self.first_leaf + v / LEAF_SIZE;
+        loop {
+            let b = &mut self.bounds[i];
+            b.0 = b.0.min(p);
+            b.1 = b.1.max(p);
+            if i == 0 {
+                break;
+            }
+            i = (i - 1) / 4;
+        }
+    }
+    fn overlaps(&self, i: usize, lo: Vec3, hi: Vec3) -> bool {
+        let (a, b) = self.bounds[i];
+        a.x <= hi.x && a.y <= hi.y && a.z <= hi.z && b.x >= lo.x && b.y >= lo.y && b.z >= lo.z
+    }
+    fn next_sibling(mut i: usize) -> Option<usize> {
+        while i != 0 && i.is_multiple_of(4) {
+            i = (i - 1) / 4;
+        }
+        (i != 0).then_some(i + 1)
     }
 }

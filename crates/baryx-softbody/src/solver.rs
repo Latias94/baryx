@@ -52,6 +52,7 @@ pub(crate) struct Solver<P: WorldPos3> {
     vol_out: Vec<volume::Output>,
     nh_out: Vec<neo_hookean::Output>,
     self_grid: SpatialHashGrid,
+    surface_tree: crate::skinning::SurfaceTree,
     vertex_normals: Vec<Vec3>,
     face_cache: Vec<[u32; 3]>,
     prepared_local_colliders: Vec<PreparedLocalCollider>,
@@ -137,6 +138,7 @@ impl<P: WorldPos3> Solver<P> {
             vol_out: volume::scratch(a),
             nh_out: neo_hookean::scratch(a),
             self_grid,
+            surface_tree: crate::skinning::SurfaceTree::new(vertex_normals.len()),
             vertex_normals,
             face_cache,
             prepared_local_colliders,
@@ -362,8 +364,13 @@ impl<P: WorldPos3> Solver<P> {
                     f.x[i] = p;
                     f.velocity[i] = Vec3::ZERO;
                 } else if let Some(wm) = a.weight_map.as_ref() {
-                    let gs = wm.gravity_scale[base_vertex(i, base_n, &f.split_parent)];
-                    f.velocity[i] += g_accel_sub * (gs * h);
+                    let bi = base_vertex(i, base_n, &f.split_parent);
+                    let gs = wm.gravity_scale[bi];
+                    let accel = match a.hair_gravity.get(bi) {
+                        Some(Some(g)) => q_sub.inv_rotate(*g * c.gravity_scale).flush_subnormal(),
+                        _ => g_accel_sub,
+                    };
+                    f.velocity[i] += accel * (gs * h);
                 } else {
                     f.velocity[i] += g_accel_sub * h;
                 }
@@ -601,6 +608,7 @@ impl<P: WorldPos3> Solver<P> {
                         f.initial_rot,
                         f.local_frame_active,
                         hh,
+                        |_, _| None,
                     );
                 }
             }
@@ -655,6 +663,7 @@ impl<P: WorldPos3> Solver<P> {
             if has_local_colliders {
                 prepare_local_colliders(
                     &f.local_colliders[..f.local_collider_count],
+                    (step - 1) as f32 / eff_substeps as f32,
                     sub_alpha,
                     &mut self.prepared_local_colliders,
                 );
@@ -669,6 +678,7 @@ impl<P: WorldPos3> Solver<P> {
                 resolve_local_colliders_velocity(
                     &self.prepared_local_colliders,
                     eff_dt,
+                    &self.previous[..active_n],
                     &mut f.x[..active_n],
                     &mut f.velocity[..active_n],
                     &self.weights[..active_n],
@@ -716,6 +726,7 @@ impl<P: WorldPos3> Solver<P> {
                     &f.split_parent,
                     &mut self.self_grid,
                     &mut self.vertex_normals,
+                    &mut self.surface_tree,
                 );
             }
             // Reconcile hard cones after split position corrections. Conflicting
@@ -725,6 +736,11 @@ impl<P: WorldPos3> Solver<P> {
                     || has_multilayer_or_surface_self
                     || !self.manifold.contacts.is_empty());
             if repair_cones {
+                let radii = if f.split_dirty {
+                    &f.dyn_radii
+                } else {
+                    &a.radii
+                };
                 solve_angle_limits(
                     &a.angle_limits,
                     None,
@@ -733,6 +749,19 @@ impl<P: WorldPos3> Solver<P> {
                     f.initial_rot,
                     f.local_frame_active,
                     hh,
+                    |i, p| {
+                        if !has_local_colliders {
+                            return None;
+                        }
+                        let mask = vertex_collider_mask(a, base_n, &f.split_parent, i);
+                        self.prepared_local_colliders
+                            .iter()
+                            .filter(|col| col.collision_group & mask != 0)
+                            .find_map(|col| {
+                                col.evaluate_contact(p, radii[i] + c.collision_margin)
+                                    .map(|(n, d, _)| (n, d))
+                            })
+                    },
                 );
             }
             if has_local_colliders && (repair_cones || has_multilayer_or_surface_self) {

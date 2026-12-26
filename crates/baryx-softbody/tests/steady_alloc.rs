@@ -4,11 +4,16 @@
 use baryx_3d::{core::disjoint::CountingSystem, *};
 use baryx_softbody::*;
 
+#[path = "v05/steady.rs"]
+mod v05;
+
 #[global_allocator]
 static COUNTER: CountingSystem = CountingSystem::new();
 
 #[test]
 fn step_capture_restore_reuse_storage() {
+    v05::large_faces();
+    v05::palette_sweep_and_readback();
     let mut w = World3d::new();
     w.reserve_rollback_capacity(8, 8, 16, 12).unwrap();
     let floor = w
