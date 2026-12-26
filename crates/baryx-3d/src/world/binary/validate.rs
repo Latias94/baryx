@@ -64,16 +64,7 @@ fn bodies<P: WorldPos3>(world: &World3dCore<P>) -> Res {
         if slot.body_type() != BodyType::Dynamic {
             check(b.inv_mass == 0. && b.inertia == SymMat3::ZERO)?;
         } else if b.inv_mass > 0. {
-            check(b.inertia.xx > 0. && b.inertia.yy > 0. && b.inertia.zz > 0.)?;
-            let inv_i = b.world_inv_i(0, Quat::IDENTITY);
-            check(
-                inv_i.xx > 0.
-                    && inv_i.yy > 0.
-                    && inv_i.zz > 0.
-                    && [inv_i.xx, inv_i.yy, inv_i.zz, inv_i.xy, inv_i.xz, inv_i.yz]
-                        .iter()
-                        .all(|v| v.is_finite()),
-            )?;
+            check(valid_inertia(b.inertia))?;
         } else {
             check(b.inertia == SymMat3::ZERO)?;
         }

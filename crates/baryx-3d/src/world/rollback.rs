@@ -239,10 +239,6 @@ impl<P: WorldPos3> World3dCore<P> {
         reserve(&mut self.events.sensors, pairs.saturating_mul(2))?;
         reserve(&mut self.events.quarantined, bodies)?;
         reserve(&mut self.events.broken_joints, pairs)?;
-        reserve(&mut self.spare_events.contacts, pairs)?;
-        reserve(&mut self.spare_events.sensors, pairs)?;
-        reserve(&mut self.spare_events.quarantined, bodies)?;
-        reserve(&mut self.spare_events.broken_joints, pairs)?;
         let mut journal = self.journal.take().unwrap_or_default();
         let reserved = journal.reserve(bodies, shapes, pairs);
         self.journal = Some(journal);
@@ -860,6 +856,14 @@ pub type World3dCoreCheckpoint = CoreCheckpoint3d<Vec3>;
 #[cfg(feature = "f64-world")]
 pub type World3dF64CoreCheckpoint = CoreCheckpoint3d<DVec3>;
 
+impl<P: WorldPos3> State<P> {
+    fn release_cold_roots(&mut self, empty: &Self) {
+        self.ignored.clone_from(&empty.ignored);
+        self.chunks.clone_from(&empty.chunks);
+        self.paths.clone_from(&empty.paths);
+    }
+}
+
 /// Reusable core-only undo buffer. After each transaction the checkpoint releases
 /// shared page directories and cold roots while retaining hot buffer capacity.
 #[derive(Default)]
@@ -944,9 +948,7 @@ impl<P: WorldPos3> World3dCore<P> {
         d.queue.clear();
         #[cfg(feature = "articulation")]
         d.trees.release_checkpoint_roots(&j.empty_topology);
-        d.ignored.clone_from(&empty.ignored);
-        d.chunks.clone_from(&empty.chunks);
-        d.paths.clone_from(&empty.paths);
+        d.release_cold_roots(empty);
         recycle_ids(&mut d.ids, &empty.ids, &mut self.spare_ids);
         let old_cold = ::core::mem::replace(&mut d.cold, empty.cold.clone());
         if Arc::strong_count(&old_cold) == 1 && !Arc::ptr_eq(&old_cold, &empty.cold) {

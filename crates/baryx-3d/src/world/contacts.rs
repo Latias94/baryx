@@ -458,11 +458,7 @@ impl NarrowBlock {
             p.touching = touching;
             if let Storage::Inline1(w) = &mut p.storage {
                 let aligned = w.normal.dot(m.normal) > 0.9;
-                if !aligned
-                    || w.count != 4
-                    || m.point_count != 4
-                    || w.ids != m.points.map(|p| p.feature_id.0)
-                {
+                if !aligned || w.count != 4 || m.point_count != 4 || !same_witnesses(w, m) {
                     let mut next = Warm::default();
                     if aligned {
                         next.slide = w.slide;
@@ -1506,6 +1502,10 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.s.trees.pairs_emitted = 0;
             }
         }
+        #[cfg(feature = "articulation")]
+        if !self.s.trees.is_empty() {
+            self.close_support_wakes()?;
+        }
         let mut unchanged;
         let mut persistent;
         loop {
@@ -1765,6 +1765,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     while let Some(id) = self.broad.wake.pop() {
                         self.wake_body(id)?;
                     }
+                    self.close_support_wakes()?;
                     continue;
                 }
             }
@@ -2078,13 +2079,21 @@ impl<P: WorldPos3> World3dCore<P> {
                     let d = sh.data();
                     if !staged
                         && slot.body_type() == BodyType::Dynamic
+                        && !d.is_sensor
+                        && !self.solver.path(slot.local_index as usize).is_empty()
+                    {
+                        // The endpoints alone cannot bound a sampled arc, even
+                        // when a full turn returns to the original orientation.
+                        continue;
+                    }
+                    if !staged
+                        && slot.body_type() == BodyType::Dynamic
                         && (v.delta_pos != Vec3::ZERO || v.delta_rot != Quat::IDENTITY)
                         && !d.is_sensor
                     {
                         if slot.flags() & body_flags::IS_BULLET != 0 {
                             continue;
                         }
-                        let cap = max_f32(c.speculative_distance, c.linear_slop);
                         let dist_sq = v.delta_pos.length_squared();
                         let centered_sphere = matches!(
                             d.shape.baked(),
@@ -2109,33 +2118,9 @@ impl<P: WorldPos3> World3dCore<P> {
                         } else {
                             0.0
                         };
-                        if dist_sq >= cap * cap || travel >= cap {
+                        let threshold = ccd::sweep_threshold(&d.shape, c);
+                        if dist_sq >= threshold * threshold || travel >= threshold {
                             continue;
-                        }
-                        // Fast conservative lower bound on world AABB width avoids a
-                        // redundant compute_aabb when the shape is clearly thicker than 4*cap.
-                        let min_width = match d.shape.baked() {
-                            Shape3d::Box(b) => {
-                                2.0 * min_f32(
-                                    b.half_extents.x,
-                                    min_f32(b.half_extents.y, b.half_extents.z),
-                                )
-                            }
-                            Shape3d::Sphere(s) => 2.0 * s.radius,
-                            Shape3d::Capsule(cap_shape) => 2.0 * cap_shape.radius,
-                            _ => 0.0,
-                        };
-                        if min_width * 0.24 < cap {
-                            // Same threshold as sweep(). Close the velocity gap between
-                            // speculative_distance and 0.25 * shape width so falling non-bullets
-                            // never punch through static geometry in one tick.
-                            let aabb = d.shape.compute_aabb(pose(sim, sim.position, d));
-                            let size = aabb.max - aabb.min;
-                            let width = min_f32(size.x, min_f32(size.y, size.z));
-                            let thresh = min_f32(width * 0.25, cap);
-                            if dist_sq >= thresh * thresh || travel >= thresh {
-                                continue;
-                            }
                         }
                     }
                     let (next, state, movement, quarantined) =
@@ -2712,7 +2697,19 @@ fn flat_grid(
     let lo = (-h).max(bounds.min - center);
     let hi = h.min(bounds.max - center);
     let delta = center.y - bounds.min.y;
-    let gap = abs_f32(delta) - h.y;
+    let front = match surface {
+        Shape3d::HeightField(grid)
+            if grid.back_face_mode() == geom::BackFaceMode::IgnoreBackFaces =>
+        {
+            grid.scale().y.signum()
+        }
+        _ if delta < 0. => -1.,
+        _ => 1.,
+    };
+    if delta * front < -h.y {
+        return None;
+    }
+    let gap = delta * front - h.y;
     let near = (center - h) - bounds.min;
     let far = bounds.max - (center + h);
     if [near.x, near.z, far.x, far.z]
@@ -2727,7 +2724,7 @@ fn flat_grid(
     {
         return None;
     }
-    let n = if delta >= 0. { Vec3::Y } else { -Vec3::Y };
+    let n = Vec3::Y * front;
     if [near.x, near.z, far.x, far.z].contains(&0.) {
         // A flush rim requires the full surface SAT. Preserve the four stable
         // support corners only after the general path confirms the plane.
@@ -2822,17 +2819,30 @@ fn aligned_faces(
 }
 
 // Give exact features first choice, then match unused local witnesses on both bodies.
+fn nearby(anchors: [Vec3; 2], a: Vec3, b: Vec3) -> bool {
+    let tol = 0.005 * 0.005;
+    (anchors[0] - a).length_squared() <= tol && (anchors[1] - b).length_squared() <= tol
+}
+fn same_witnesses(old: &Warm, m: &Manifold3d) -> bool {
+    old.ids == m.points.map(|p| p.feature_id.0)
+        && m.points
+            .iter()
+            .enumerate()
+            .all(|(i, p)| nearby(old.anchors[i], p.local_anchor_a, p.local_anchor_b))
+}
 fn transfer_loads(old: &Warm, m: &Manifold3d, new: &mut Warm) {
-    if old.count == 4 && m.point_count == 4 && old.ids == m.points.map(|p| p.feature_id.0) {
+    if old.count == 4 && m.point_count == 4 && same_witnesses(old, m) {
         new.lambda = old.lambda;
         return;
     }
     let mut used = 0u8;
     let mut matched = 0u8;
     for (i, p) in m.points().iter().enumerate() {
-        if let Some(j) =
-            (0..old.count).find(|&j| used & (1 << j) == 0 && old.ids[j] == p.feature_id.0)
-        {
+        if let Some(j) = (0..old.count).find(|&j| {
+            used & (1 << j) == 0
+                && old.ids[j] == p.feature_id.0
+                && nearby(old.anchors[j], p.local_anchor_a, p.local_anchor_b)
+        }) {
             used |= 1 << j;
             matched |= 1 << i;
             new.lambda[i] = old.lambda[j];
@@ -3235,6 +3245,28 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn matching_ids_require_both_local_witnesses() {
+        let mut patch = Manifold3d {
+            normal: Vec3::Y,
+            point_count: 4,
+            ..Default::default()
+        };
+        for (i, p) in patch.points.iter_mut().enumerate() {
+            p.feature_id = FeatureId3d::new(11, 0, i as u8, false);
+            p.local_anchor_a = Vec3::X * i as f32;
+        }
+        let mut old = Warm {
+            lambda: [2., 3., 4., 5.],
+            ..Default::default()
+        };
+        old.set_geometry(&patch);
+        patch.points[0].local_anchor_a += Vec3::Z * ::core::f32::consts::SQRT_2;
+        patch.points[1].local_anchor_b += Vec3::Y * 0.007;
+        let mut new = Warm::default();
+        transfer_loads(&old, &patch, &mut new);
+        assert_eq!(new.lambda, [0., 0., 4., 5.]);
     }
     #[test]
     fn box_warm_round_trip_and_unique_fallback() {

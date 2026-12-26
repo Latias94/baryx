@@ -380,6 +380,9 @@ impl PathConstraintPathHermite3d {
         for seg in 0..seg_count {
             let p0 = points[seg];
             let p1 = points[(seg + 1) % points.len()];
+            if !regular_frame(p0, p1) {
+                return Err(PhysicsError::DegenerateShape);
+            }
             let seg_start = acc;
             for sub in 0..ARC_SUBDIVS {
                 let t0 = sub as f64 / ARC_SUBDIVS as f64;
@@ -558,6 +561,22 @@ impl PathConstraintPathHermite3d {
         let r01 = t1.x * t0.y + n1.x * n0.y + b1.x * b0.y;
         let v = DVec3::new(r21 - r12, r02 - r20, r10 - r01);
         let v_len = sqrt_f64(v.length_squared());
+        if v_len < 1.0e-6 && r00 + r11 + r22 < 0. {
+            // At pi the skew part vanishes. The largest column of R+I
+            // retains the rotation axis and the skew part fixes its sign.
+            let mut axis = if r00 >= r11 && r00 >= r22 {
+                DVec3::new(1. + r00, r10, r20)
+            } else if r11 >= r22 {
+                DVec3::new(r01, 1. + r11, r21)
+            } else {
+                DVec3::new(r02, r12, 1. + r22)
+            };
+            if axis.dot(v) < 0. {
+                axis = -axis;
+            }
+            return (axis * (core::f64::consts::PI / (axis.length() * span)))
+                .sub_to_f32(DVec3::ZERO);
+        }
         if v_len <= 1.0e-15 {
             return Vec3::ZERO;
         }
@@ -1149,6 +1168,55 @@ fn dvec(v: Vec3) -> DVec3 {
 }
 
 #[inline]
+// p'(t) cross n(t) is cubic. Any singular frame must be a root of
+// its largest component. Check stationary points too for touching roots.
+fn regular_frame(a: PathHermitePoint3d, b: PathHermitePoint3d) -> bool {
+    let u = dvec(a.tangent);
+    let v = dvec(b.tangent);
+    let delta = dvec(b.position) - dvec(a.position);
+    let n = dvec(a.normal);
+    let dn = dvec(b.normal) - n;
+    let l = delta * 6. - u * 4. - v * 2.;
+    let q = (u + v) * 3. - delta * 6.;
+    let coeff = [
+        u.cross(n),
+        u.cross(dn) + l.cross(n),
+        l.cross(dn) + q.cross(n),
+        q.cross(dn),
+    ];
+    let mut c = [0.; 6];
+    let mut peak = 0.;
+    for axis in [DVec3::X, DVec3::Y, DVec3::Z] {
+        let component = coeff.map(|v| v.dot(axis));
+        let scale = component.iter().map(|&x| abs_f64(x)).fold(0., max_f64);
+        if scale > peak {
+            peak = scale;
+            c[..4].copy_from_slice(&component);
+        }
+    }
+    if peak == 0. {
+        return false;
+    }
+    let c = c.map(|x| x / peak);
+    let (points, len) = isolate_degree5_monotone_intervals(c);
+    let valid = |t: f64| {
+        let tangent = u + (l + q * t) * t;
+        let length = tangent.length();
+        length > 1e-12 && tangent.cross(n + dn * t).length() > max_f64(length * 1e-12, peak * 1e-14)
+    };
+    for w in points[..len].windows(2) {
+        let (lo, hi) = (w[0], w[1]);
+        let fl = eval_poly(&c, lo);
+        if !valid(lo)
+            || !valid(hi)
+            || (fl * eval_poly(&c, hi) < 0. && !valid(bisect_poly_root(&c, lo, hi, fl)))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn hermite_pos_tan(p0: PathHermitePoint3d, p1: PathHermitePoint3d, t: f64) -> (DVec3, DVec3) {
     let t2 = t * t;
     let t3 = t * t2;

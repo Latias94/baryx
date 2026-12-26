@@ -253,12 +253,23 @@ fn proxy_bounds<P: WorldPos3>(sim: &BodySim3d<P>, d: &ShapeDesc3d, distance: f32
     if matches!(d.shape.baked(), Shape3d::HalfSpace(_)) || d.shape.is_empty() {
         return Aabb3::EMPTY;
     }
-    let a = d.shape.compute_aabb(pose(sim, sim.position, d));
     let pad = Vec3::splat(distance * 0.5);
+    if P::DOUBLE {
+        let p = query::instance(sim, d);
+        let a = d.shape.compute_aabb(Transform3 {
+            p: Vec3::ZERO,
+            q: sim.rotation * d.local_transform.q,
+        });
+        return P::from_dvec3(p).conservative_world_aabb(Aabb3::new(a.min - pad, a.max + pad));
+    }
+    let a = d.shape.compute_aabb(pose(sim, sim.position, d));
     sim.position
         .conservative_world_aabb(Aabb3::new(a.min - pad, a.max + pad))
 }
 fn pose<P: WorldPos3>(s: &BodySim3d<P>, o: P, d: &ShapeDesc3d) -> Transform3 {
+    if P::DOUBLE {
+        return query::relative_instance(s, d, o.to_dvec3());
+    }
     Transform3 {
         p: s.position.sub_to_f32(o) + s.rotation.rotate(d.local_transform.p),
         q: s.rotation * d.local_transform.q,
@@ -315,8 +326,6 @@ pub struct World3dCore<P: WorldPos3> {
     epoch: u64,
     epoch_kind: QueryEpoch3d,
     spare_ids: Option<Arc<Ids>>,
-    spare_events: StepEvents,
-    spare_log: DeterminismLog,
     limits: Option<(usize, usize, usize)>,
     pages: usize,
 }
@@ -358,8 +367,6 @@ impl<P: WorldPos3> Default for World3dCore<P> {
             epoch: 0,
             epoch_kind: QueryEpoch3d::Committed,
             spare_ids: None,
-            spare_events: Default::default(),
-            spare_log: Default::default(),
             limits: None,
             pages: 0,
         }
@@ -688,6 +695,18 @@ impl<P: WorldPos3> World3dCore<P> {
         let bounds = bounds(&self.s, sh);
         let register = plane && bounds.is_some() && slot.set_index == SET_STATIC;
         let bounds = bounds.filter(|_| !plane && !empty);
+        let disabled = slot.set_index == SET_DISABLED;
+        // Private pages record inactive proxy edits for rollback, even if ownership stays fixed.
+        let owner = if bounds.is_none() || disabled {
+            ProxyOwner::Disabled
+        } else if awake {
+            ProxyOwner::Awake
+        } else {
+            ProxyOwner::Inactive
+        };
+        if owner != old_owner || owner == ProxyOwner::Inactive {
+            self.shape_mut(id)?;
+        }
         if !awake {
             self.broad.cold_changed = true;
         }
@@ -716,7 +735,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let new = if keep {
             p
         } else if let Some(bounds) = bounds
-            && slot.set_index != SET_DISABLED
+            && !disabled
         {
             Some(tree.insert_proxy(bounds, Vec3::ZERO, filter, id.index, id.raw())?)
         } else {
@@ -724,13 +743,6 @@ impl<P: WorldPos3> World3dCore<P> {
         };
         self.proxies_by_shape[id.index as usize] = new;
         self.s.register_plane(id, register);
-        let owner = if new.is_none() {
-            ProxyOwner::Disabled
-        } else if awake {
-            ProxyOwner::Awake
-        } else {
-            ProxyOwner::Inactive
-        };
         if owner != old_owner || owner == ProxyOwner::Inactive {
             self.shape_mut(id)?.proxy_owner = owner;
         }
@@ -746,6 +758,14 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
     fn refresh_all(&mut self) -> Res {
+        if self.limits.is_some() {
+            for i in 0..self.s.shapes.len() {
+                let sh = self.s.by_index(i as u32);
+                if !sh.id.is_null() && sh.proxy_owner == ProxyOwner::Inactive {
+                    self.shape_mut(sh.id)?;
+                }
+            }
+        }
         self.cold_scans += 1;
         for i in 0..self.s.shapes.len() {
             let id = self.s.by_index(i as u32).id;
@@ -1150,19 +1170,29 @@ impl<P: WorldPos3> World3dCore<P> {
         let d = self.shape(id)?;
         Some((d.friction_combine_rule, d.restitution_combine_rule))
     }
-    /// Install or clear a world-level custom friction combiner callback.
-    ///
-    /// Takes precedence over per-shape [`CoefficientCombineRule`] and runs before
-    /// [`PhysicsHooks3d::modify_solver_contacts`]. Wakes sleeping islands and articulation trees.
-    pub fn set_friction_combiner(&mut self, combiner: Option<MaterialCombiner3d>) {
-        self.combiners.friction = combiner;
-        let _ = self.wake_all();
+    fn wake_for_material_change(&mut self) -> Res {
+        self.wake_all()?;
         for body in &mut self.s.sets.awake_set.sims {
             body.sleep = 0.;
         }
         #[cfg(feature = "articulation")]
         self.s.trees.wake_all();
         self.solver.invalidate_plan();
+        Ok(())
+    }
+    /// Install or clear a world-level custom friction combiner callback.
+    ///
+    /// Returns false without changing the rule if waking fails.
+    /// Takes precedence over per-shape [`CoefficientCombineRule`] and runs before
+    /// [`PhysicsHooks3d::modify_solver_contacts`]. Wakes sleeping islands and articulation trees.
+    pub fn set_friction_combiner(&mut self, combiner: Option<MaterialCombiner3d>) -> bool {
+        self.try_set_friction_combiner(combiner).is_ok()
+    }
+    /// Install the friction rule only after all required islands can wake.
+    pub fn try_set_friction_combiner(&mut self, combiner: Option<MaterialCombiner3d>) -> Res {
+        self.wake_for_material_change()?;
+        self.combiners.friction = combiner;
+        Ok(())
     }
     /// Returns the active world-level custom friction combiner, if any.
     pub fn friction_combiner(&self) -> Option<MaterialCombiner3d> {
@@ -1170,17 +1200,17 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Install or clear a world-level custom restitution combiner callback.
     ///
+    /// Returns false without changing the rule if waking fails.
     /// Takes precedence over per-shape [`CoefficientCombineRule`] and runs before
     /// [`PhysicsHooks3d::modify_solver_contacts`]. Wakes sleeping islands and articulation trees.
-    pub fn set_restitution_combiner(&mut self, combiner: Option<MaterialCombiner3d>) {
+    pub fn set_restitution_combiner(&mut self, combiner: Option<MaterialCombiner3d>) -> bool {
+        self.try_set_restitution_combiner(combiner).is_ok()
+    }
+    /// Install the restitution rule only after all required islands can wake.
+    pub fn try_set_restitution_combiner(&mut self, combiner: Option<MaterialCombiner3d>) -> Res {
+        self.wake_for_material_change()?;
         self.combiners.restitution = combiner;
-        let _ = self.wake_all();
-        for body in &mut self.s.sets.awake_set.sims {
-            body.sleep = 0.;
-        }
-        #[cfg(feature = "articulation")]
-        self.s.trees.wake_all();
-        self.solver.invalidate_plan();
+        Ok(())
     }
     /// Returns the active world-level custom restitution combiner, if any.
     pub fn restitution_combiner(&self) -> Option<MaterialCombiner3d> {
@@ -1966,23 +1996,7 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res {
         finite(dt.is_finite())?;
         check((1e-8..=1e3).contains(&dt))?;
-        let journaled = self.needs_step_journal(hooks);
-        let run = |w: &mut Self| w.step_inner(dt, scheduler, filter, hooks, journaled);
-        if journaled {
-            self.transaction(run)
-        } else {
-            // Publish outputs only on success, retaining both buffer capacities.
-            self.swap_outputs();
-            let result = run(self);
-            if result.is_err() {
-                self.swap_outputs();
-            }
-            result
-        }
-    }
-    fn swap_outputs(&mut self) {
-        ::core::mem::swap(&mut self.events, &mut self.spare_events);
-        ::core::mem::swap(&mut self.log, &mut self.spare_log);
+        self.transaction(|w| w.step_inner(dt, scheduler, filter, hooks))
     }
     fn step_inner(
         &mut self,
@@ -1990,9 +2004,8 @@ impl<P: WorldPos3> World3dCore<P> {
         scheduler: &dyn TaskScheduler,
         filter: &dyn PureParallelContactFilter,
         hooks: Option<&dyn PhysicsHooks3d>,
-        journaled: bool,
     ) -> Res {
-        self.prepare_step_stages(dt, journaled)?;
+        self.prepare_step_stages(dt)?;
         let mut session = ::core::mem::take(&mut self.session);
         session.begin_step(
             self.s.tick,
@@ -2150,6 +2163,10 @@ fn validate_body<P: WorldPos3>(d: &BodyDesc3d<P>) -> Res<Quat> {
     rotation(d.rotation)
 }
 
+fn valid_inertia(i: SymMat3) -> bool {
+    let inv = i.inverse_or_zero();
+    i.is_positive_definite_f64() && inv.xx > 0. && inv.yy > 0. && inv.zz > 0. && finite_tensor(inv)
+}
 fn finite_tensor(i: SymMat3) -> bool {
     [i.xx, i.xy, i.xz, i.yy, i.yz, i.zz]
         .iter()

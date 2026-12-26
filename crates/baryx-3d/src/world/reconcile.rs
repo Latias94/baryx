@@ -282,8 +282,7 @@ impl<P: WorldPos3> World3dCore<P> {
         d.queue.clear();
         #[cfg(feature = "articulation")]
         d.trees.release_checkpoint_roots(&journal.empty_topology);
-        d.ignored.clone_from(&empty.ignored);
-        d.chunks.clone_from(&empty.chunks);
+        d.release_cold_roots(empty);
         recycle_ids(&mut d.ids, &empty.ids, &mut self.spare_ids);
         d.cold.clone_from(&empty.cold);
         d.slots

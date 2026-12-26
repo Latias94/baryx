@@ -1,0 +1,968 @@
+//! Counterexamples for solver, CCD, rollback and geometry persistence.
+use baryx_3d::*;
+use foundation::{bvh::Bvh4Leaf3d, hash::CanonicalHasher};
+use std::{f32::consts::PI, sync::Arc};
+const DT: f32 = 1. / 60.;
+const O: Vec3 = Vec3::ZERO;
+const X: Vec3 = Vec3::X;
+const Y: Vec3 = Vec3::Y;
+const Z: Vec3 = Vec3::Z;
+fn config() -> SolverConfig {
+    SolverConfig {
+        substeps: 1,
+        contact_hertz: 0.,
+        ..Default::default()
+    }
+}
+fn world() -> World3d {
+    World3d::try_with_config(O, config()).unwrap()
+}
+fn ccd() -> World3d {
+    World3d::try_with_config(
+        O,
+        SolverConfig {
+            speculative_distance: 0.,
+            ..config()
+        },
+    )
+    .unwrap()
+}
+fn sphere(radius: f32) -> ShapeDesc3d {
+    ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(radius).unwrap()))
+}
+fn cuboid(h: Vec3) -> ShapeDesc3d {
+    ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(h).unwrap()))
+}
+fn add(w: &mut World3d, b: BodyDesc3d, d: ShapeDesc3d) -> (BodyId, ShapeId) {
+    let i = w.create_body(b).unwrap();
+    (i, w.attach_shape(i, d).unwrap())
+}
+fn fixed(w: &mut World3d) -> BodyId {
+    w.create_body(BodyDesc3d::static_at(O)).unwrap()
+}
+fn mass(w: &mut World3d, p: Vec3, m: f32) -> BodyId {
+    let i = w.create_body(BodyDesc3d::dynamic_at(p)).unwrap();
+    w.set_body_mass_properties(i, m, O, SymMat3::from_diagonal(Vec3::splat(2.)))
+        .unwrap();
+    i
+}
+fn plane() -> ShapeDesc3d {
+    ShapeDesc3d::new(Shape3d::HalfSpace(HalfSpace3d {
+        normal: Y,
+        offset: 0.,
+    }))
+}
+fn pos(w: &World3d, i: BodyId) -> Vec3 {
+    w.body_transform(i).unwrap().p
+}
+fn vel(w: &World3d, i: BodyId) -> Vec3 {
+    w.body_velocity(i).unwrap().0
+}
+fn spin(w: &World3d, i: BodyId) -> Vec3 {
+    w.body_velocity(i).unwrap().1
+}
+fn near(a: f32, b: f32, t: f32) {
+    assert!((a - b).abs() < t, "{a} != {b}");
+}
+fn digest(w: &World3d) -> [u8; 32] {
+    w.state_digest(DigestMode::ExactInternal).unwrap()
+}
+fn restore(w: &World3d) -> World3d {
+    let mut bytes = vec![];
+    w.encode_binary_state(&mut bytes).unwrap();
+    let mut d = World3d::new();
+    d.decode_binary_state(&bytes).unwrap();
+    assert_eq!(digest(w), digest(&d));
+    let mut after = vec![];
+    d.encode_binary_state(&mut after).unwrap();
+    assert_eq!(bytes, after);
+    d
+}
+fn corner() -> TriMesh3d {
+    TriMesh3d::try_new(
+        vec![
+            Vec3::new(0., -3., -5.),
+            Vec3::new(0., 4., 0.),
+            Vec3::new(0., -3., 5.),
+            Vec3::new(-4., 0., -3.),
+            Vec3::new(0., 0., 3.),
+            Vec3::new(4., 0., -3.),
+        ],
+        vec![[0, 1, 2], [3, 4, 5]],
+    )
+    .unwrap()
+}
+#[cfg(feature = "std")]
+#[test]
+fn c1_p0_1_mixed_mesh_lanes_replay() {
+    fn run(mode: SimdMode, pool: &dyn TaskScheduler) -> [u8; 32] {
+        let mut w = World3d::try_with_config(
+            O,
+            SolverConfig {
+                simd_mode: mode,
+                min_parallel_color_constraints: 1,
+                ..config()
+            },
+        )
+        .unwrap();
+        let mut pairs = vec![];
+        let mesh = Arc::new(corner());
+        for i in 0..8 {
+            let p = Z * (i as f32 * 16.);
+            let (_, a) = add(
+                &mut w,
+                BodyDesc3d::static_at(p),
+                ShapeDesc3d::new(Shape3d::TriMesh(mesh.clone())),
+            );
+            let mut d = sphere(0.25);
+            d.friction = 0.;
+            let (id, b) = add(&mut w, BodyDesc3d::dynamic_at(p + (X + Y) * 0.25), d);
+            w.set_body_mass_properties(id, 0.2, O, SymMat3::from_diagonal(Vec3::splat(0.02)))
+                .unwrap();
+            pairs.push((id, a, b));
+        }
+        w.step_with_scheduler(DT, pool).unwrap();
+        for (i, &(id, a, b)) in pairs.iter().enumerate() {
+            assert_eq!(w.manifold_count(a, b), 2);
+            assert!(w.contact_impulse(a, b, 1).unwrap().normal.y > 0.999);
+            if i < 4 {
+                let p = pos(&w, id);
+                w.set_body_transform(id, p + Y * 0.5, Quat::IDENTITY)
+                    .unwrap();
+            }
+            w.set_body_linear_velocity(id, -Y * 2.).unwrap();
+        }
+        let mut snap = World3dSnapshot::default();
+        w.capture_snapshot(&mut snap);
+        w.step_with_scheduler(DT, pool).unwrap();
+        for (i, &(id, a, b)) in pairs.iter().enumerate() {
+            assert_eq!(w.manifold_count(a, b), if i < 4 { 1 } else { 2 });
+            if i < 4 {
+                assert_eq!(vel(&w, id).y, -2.);
+            }
+        }
+        let expected = digest(&w);
+        w.restore_snapshot(&snap).unwrap();
+        w.step_with_scheduler(DT, pool).unwrap();
+        assert_eq!(digest(&w), expected);
+        expected
+    }
+    let reference = run(SimdMode::Scalar4, &InlineScheduler);
+    for n in 1..=16 {
+        let pool = ResidentThreadPool::new(n);
+        for mode in [
+            SimdMode::Scalar4,
+            SimdMode::Wide4,
+            SimdMode::Auto,
+            #[cfg(target_arch = "x86_64")]
+            SimdMode::Avx2,
+        ] {
+            assert_eq!(run(mode, &pool), reference);
+        }
+    }
+}
+#[test]
+fn c1_p1_1_no_airborne_hit() {
+    let mut w = world();
+    add(&mut w, BodyDesc3d::static_at(O), plane());
+    let mut d = sphere(0.5);
+    d.enable_hit_events = true;
+    d.restitution = 1.;
+    let (b, _) = add(&mut w, BodyDesc3d::dynamic_at(Y * 0.5125), d);
+    w.set_body_linear_velocity(b, -Y * 2.4).unwrap();
+    w.step(DT / 4.).unwrap();
+    assert_eq!(vel(&w, b).y, -2.4);
+    assert!(w.events().contacts.is_empty());
+}
+#[test]
+fn c1_p1_2_gravity_is_not_impact() {
+    let mut w = World3d::try_with_config(
+        -Y * 12.,
+        SolverConfig {
+            restitution_threshold: 0.1,
+            enable_restitution_propagation: true,
+            ..config()
+        },
+    )
+    .unwrap();
+    add(&mut w, BodyDesc3d::static_at(O), plane());
+    let mut d = sphere(0.375);
+    d.restitution = 1.;
+    let (b, _) = add(&mut w, BodyDesc3d::dynamic_at(Y * 0.375), d);
+    w.step(DT).unwrap();
+    near(vel(&w, b).y, 0., 1e-5);
+    near(pos(&w, b).y, 0.375, 1e-5);
+}
+#[test]
+fn c1_p1_3_pulley_pivot() {
+    for speed in [0., 1.7] {
+        let mut w = world();
+        let a = mass(&mut w, O, 0.2);
+        let b = mass(&mut w, X * 1.25, 500.);
+        w.set_body_linear_velocity(a, Z * speed).unwrap();
+        w.set_body_linear_velocity(b, X * 2.).unwrap();
+        w.create_joint(JointDesc3d::pulley(a, b, O, O, O, O, 1., 1.25, true))
+            .unwrap();
+        w.step(DT).unwrap();
+        assert!(vel(&w, a).length() < 1e-4);
+        assert!(vel(&w, b).length() < 1e-4);
+        near(pos(&w, a).length() + pos(&w, b).length(), 1.25, 1e-5);
+    }
+}
+#[test]
+fn c1_p1_4_twist_gradient() {
+    for axis in [JointAxis3d::Locked, JointAxis3d::Limited(-0.3, 0.)] {
+        let mut w = world();
+        let a = fixed(&mut w);
+        let b = mass(&mut w, O, 0.7);
+        w.set_body_transform(b, O, Quat::from_axis_angle(Y, PI / 2.))
+            .unwrap();
+        w.set_body_angular_velocity(b, X * 6.).unwrap();
+        let mut axes = [JointAxis3d::Free; 6];
+        axes[3] = axis;
+        w.create_joint(JointDesc3d::generic_6dof(a, b, Default::default(), axes))
+            .unwrap();
+        w.step(DT).unwrap();
+        near(spin(&w, b).x, 3., 0.01);
+        near(spin(&w, b).z, 3., 0.01);
+    }
+}
+#[test]
+fn c1_p1_5_driven_phase() {
+    for rack in [false, true] {
+        let mut w = world();
+        let mut d = BodyDesc3d::kinematic_at(O);
+        d.angular_velocity = Z * (90. * PI);
+        let a = w.create_body(d).unwrap();
+        let b = mass(&mut w, O, 1.3);
+        let joint = if rack {
+            w.set_body_linear_velocity(b, X * (9. * PI)).unwrap();
+            JointDesc3d::rack_and_pinion(b, a, X, Z, 0.1)
+        } else {
+            w.set_body_angular_velocity(b, -Z * (22.5 * PI)).unwrap();
+            JointDesc3d::gear(a, b, Z, Z, 4.)
+        };
+        w.create_joint(joint.with_break_torque(10.).with_break_force(10.))
+            .unwrap();
+        for _ in 0..3 {
+            w.step(DT).unwrap();
+            assert!(w.broken_joints().is_empty());
+            if rack {
+                near(pos(&w, b).x, 9. * PI * DT * w.step_index() as f32, 1e-4);
+            } else {
+                near(spin(&w, b).z, -22.5 * PI, 1e-3);
+            }
+        }
+    }
+}
+#[test]
+fn c1_p1_6_oblique_anchor() {
+    for r in [X + Y, X * std::f32::consts::SQRT_2] {
+        let mut w = world();
+        let a = fixed(&mut w);
+        let b = mass(&mut w, O, 1.);
+        w.set_body_mass_properties(b, 1., O, SymMat3::from_diagonal(Vec3::splat(1. / 1048576.)))
+            .unwrap();
+        w.set_body_linear_velocity(b, r).unwrap();
+        w.create_joint(JointDesc3d::spherical(
+            a,
+            b,
+            JointFrame3d {
+                local_anchor_a: r,
+                local_anchor_b: r,
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        w.step(DT).unwrap();
+        assert!(vel(&w, b).length() < 1e-4);
+    }
+}
+#[derive(Clone)]
+struct Support([BodyId; 3]);
+impl UserConstraint for Support {
+    fn bodies(&self) -> &[BodyId] {
+        &self.0[..1]
+    }
+    fn solve_rows(&mut self, c: &mut ConstraintStageContext<'_>) {
+        if c.use_bias {
+            c.rows_mut()[0].impulse = 1.4;
+        }
+    }
+}
+impl UserConstraint3d for Support {
+    fn dynamic_support_bodies(&self, out: &mut Vec<BodyId>) {
+        out.extend_from_slice(&self.0[1..]);
+    }
+    fn jacobian(&self, _: usize, id: BodyId) -> (Vec3, Vec3) {
+        (
+            if id == self.0[0] {
+                X
+            } else if id == self.0[2] {
+                -X
+            } else {
+                O
+            },
+            O,
+        )
+    }
+    fn encode_deterministic(&self, _: &mut CanonicalHasher) -> Result<(), PhysicsError> {
+        Ok(())
+    }
+}
+#[test]
+fn c1_p1_7_mixed_support_wake() {
+    let mut w = world();
+    let ids = [O, X * 2., X * 4.].map(|p| mass(&mut w, p, 0.7));
+    w.set_body_sleeping(ids[2], true).unwrap();
+    w.register_user_constraint(Support(ids)).unwrap();
+    w.step(DT).unwrap();
+    near(vel(&w, ids[0]).x, 2., 1e-5);
+    near(vel(&w, ids[2]).x, -2., 1e-5);
+}
+fn line() -> Arc<PathConstraintPathHermite3d> {
+    Arc::new(
+        PathConstraintPathHermite3d::try_new(
+            vec![
+                PathHermitePoint3d::new(O, X, Y),
+                PathHermitePoint3d::new(X * 2., X, Y),
+            ],
+            false,
+        )
+        .unwrap(),
+    )
+}
+#[test]
+fn c1_p1_8_path_reaction() {
+    for mode in [PathRotationMode3d::Tangent, PathRotationMode3d::Normal] {
+        let mut w = world();
+        let a = fixed(&mut w);
+        let b = mass(&mut w, O, 1.7);
+        w.set_body_transform(b, O, Quat::from_axis_angle(Z, PI / 3.))
+            .unwrap();
+        let path = w.register_path(line()).unwrap();
+        w.create_joint(
+            JointDesc3d::path(
+                a,
+                b,
+                Default::default(),
+                PathConstraint3d::new(path).with_rotation_mode(mode),
+            )
+            .with_break_torque(4500.),
+        )
+        .unwrap();
+        w.step(DT).unwrap();
+        assert!(w.broken_joints().is_empty());
+        assert!(w.body_transform(b).unwrap().q.z.abs() < 0.49);
+    }
+}
+#[test]
+fn c1_p1_9_far_com() {
+    for offset in [0., 50000.] {
+        let mut w = world();
+        let p = X * offset;
+        let a = w.create_body(BodyDesc3d::static_at(p)).unwrap();
+        let b = mass(&mut w, p, 0.2);
+        w.set_body_mass_properties(b, 0.2, X * 0.001, SymMat3::from_diagonal(Vec3::splat(0.02)))
+            .unwrap();
+        w.create_joint(JointDesc3d::spherical(a, b, Default::default()))
+            .unwrap();
+        w.step(DT).unwrap();
+        assert_eq!(vel(&w, b), O);
+        let mut w = world();
+        let mut d = sphere(0.5);
+        d.local_transform.p = X * 0.001;
+        let (b, _) = add(&mut w, BodyDesc3d::dynamic_at(p + Y * 2.), d);
+        w.set_body_mass_properties(b, 0.2, X * 0.001, SymMat3::from_diagonal(Vec3::splat(0.02)))
+            .unwrap();
+        w.sync_queries().unwrap();
+        w.explode(ExplosionDesc3d::new(p, 4., 4., 4. / PI)).unwrap();
+        assert!(vel(&w, b).y > 0.);
+        assert!(spin(&w, b).length() < 1e-5);
+    }
+}
+#[test]
+fn c1_p2_1_restricted_gyro() {
+    for dt in [DT, DT / 2., DT / 4.] {
+        let mut w = world();
+        let b = mass(&mut w, O, 1.3);
+        w.set_body_mass_properties(
+            b,
+            1.3,
+            O,
+            SymMat3 {
+                xz: 0.5,
+                ..SymMat3::from_diagonal(Vec3::splat(2.))
+            },
+        )
+        .unwrap();
+        w.set_body_locked_axes(b, LockedAxes3d::LOCK_ANG_Z).unwrap();
+        w.set_body_angular_velocity(b, X * 10.).unwrap();
+        w.step(dt).unwrap();
+        near(spin(&w, b).y, 25. * dt, 1e-4);
+        assert_eq!(spin(&w, b).z, 0.);
+    }
+}
+#[test]
+fn c1_p2_2_remote_island() {
+    let run = |remote| {
+        let mut w = world();
+        add(&mut w, BodyDesc3d::static_at(O), plane());
+        let ids = [0.5, 1.5].map(|h| add(&mut w, BodyDesc3d::dynamic_at(Y * h), sphere(0.5)).0);
+        w.set_body_linear_velocity(ids[1], -Y * 4.).unwrap();
+        if remote {
+            let mut d = sphere(0.25);
+            d.restitution = 1.;
+            add(&mut w, BodyDesc3d::dynamic_at(X * 20. + Y * 0.25), d);
+        }
+        w.step(DT / 4.).unwrap();
+        ids.map(|b| vel(&w, b))
+    };
+    assert_eq!(run(false), run(true));
+}
+#[test]
+fn c1_p2_3_conveyor_order() {
+    for reverse in [false, true] {
+        let mut w = world();
+        let mut belt = cuboid(Vec3::splat(0.5));
+        belt.tangent_speed = 2.;
+        belt.friction = 2.;
+        let mut ball = sphere(0.5);
+        ball.friction = 2.;
+        let mut d = BodyDesc3d::dynamic_at(X);
+        d.fixed_rotation = true;
+        d.linear_velocity = -X * 4.;
+        let floor = BodyDesc3d::static_at(O);
+        let id = if reverse {
+            let id = add(&mut w, d, ball).0;
+            add(&mut w, floor, belt);
+            id
+        } else {
+            add(&mut w, floor, belt);
+            add(&mut w, d, ball).0
+        };
+        w.step(DT).unwrap();
+        near(vel(&w, id).z, -2., 1e-4);
+    }
+}
+#[test]
+fn c1_p2_4_distance_launch() {
+    let mut w = world();
+    let a = fixed(&mut w);
+    let b = mass(&mut w, O, 1.4);
+    w.set_body_linear_velocity(b, Y * 24.).unwrap();
+    w.create_joint(JointDesc3d::distance(a, b, Default::default(), 0.1, 0.2))
+        .unwrap();
+    w.step(DT).unwrap();
+    near(pos(&w, b).y, 0.2, 1e-5);
+    assert_eq!(pos(&w, b).x, 0.);
+}
+#[test]
+fn c1_p2_5_singular_frames() {
+    for (u, v, n, m) in [
+        (X, X, Y, -Y),
+        (X * 3. + Y, X * 3. - Y, Z, Z),
+        (X, X, Y, -Y * 2.),
+    ] {
+        assert!(matches!(
+            PathConstraintPathHermite3d::try_new(
+                vec![
+                    PathHermitePoint3d::new(O, u, n),
+                    PathHermitePoint3d::new(X, v, m)
+                ],
+                false
+            ),
+            Err(PhysicsError::DegenerateShape)
+        ));
+    }
+}
+#[test]
+fn c1_p2_6_stiffness_sleep() {
+    let mut w = world();
+    let a = fixed(&mut w);
+    let b = mass(&mut w, O, 0.8);
+    let drive = AngularMotor3d {
+        target_orientation: Quat::from_axis_angle(X, 1.1),
+        twist: AngularMotorSpring3d::stiffness_damping(0.01, 0., 1.2),
+        ..Default::default()
+    };
+    w.create_joint(JointDesc3d::swing_twist(
+        a,
+        b,
+        Default::default(),
+        SwingTwistJoint3d::new(PI, PI, -PI, PI).with_motor(drive),
+    ))
+    .unwrap();
+    for _ in 0..65 {
+        w.step(DT).unwrap();
+    }
+    assert_eq!(w.is_body_awake(b), Some(true));
+    assert!(spin(&w, b).x > 0.003);
+}
+fn shot(p: Vec3, delta: Vec3) -> BodyDesc3d {
+    let mut b = BodyDesc3d::dynamic_at(p);
+    b.is_bullet = true;
+    b.linear_velocity = delta * (1. / DT);
+    b
+}
+#[test]
+fn c3_p1_1_none_recast() {
+    for base in [O, X * 50000.] {
+        let mut w = ccd();
+        let (a, _) = add(&mut w, shot(base - X, X * 2.), sphere(0.125));
+        let (b, _) = add(
+            &mut w,
+            shot(base - X * 0.0625 - Y * 1.625, Y * 2.),
+            sphere(0.125),
+        );
+        add(
+            &mut w,
+            BodyDesc3d::static_at(base + X * 0.1875),
+            cuboid(Vec3::new(0.0625, 0.5, 0.5)),
+        );
+        w.step(DT).unwrap();
+        near(pos(&w, a).x, base.x, 0.005);
+        near(pos(&w, b).y, -0.24206, 0.005);
+    }
+}
+#[test]
+fn c3_p1_2_same_mesh_second_face() {
+    for bullet in [false, true] {
+        let mut w = ccd();
+        let mesh = TriMesh3d::try_new(
+            vec![
+                Vec3::new(-5., 0., -5.),
+                Z * 5.,
+                Vec3::new(5., 0., -5.),
+                Vec3::new(1.5, 0.01, -2.),
+                Vec3::new(1.5, 0.01, 2.),
+                Vec3::new(1.5, 2., 0.),
+            ],
+            vec![[0, 1, 2], [3, 4, 5]],
+        )
+        .unwrap();
+        add(
+            &mut w,
+            BodyDesc3d::static_at(O),
+            ShapeDesc3d::new(Shape3d::TriMesh(Arc::new(mesh))),
+        );
+        let mut d = sphere(0.125);
+        d.friction = 0.;
+        let mut body = shot(Y * 0.625, (X - Y) * 2.);
+        body.is_bullet = bullet;
+        let (b, _) = add(&mut w, body, d);
+        w.step(DT).unwrap();
+        near(pos(&w, b).x, 1.375, 0.005);
+        near(pos(&w, b).y, 0.125, 0.005);
+    }
+}
+#[test]
+fn c3_p1_3_rotating_compound() {
+    let mut w = World3d::try_with_config(O, SolverConfig::default()).unwrap();
+    let b = w.create_body(BodyDesc3d::dynamic_at(O)).unwrap();
+    for p in [X, -X] {
+        let mut d = sphere(0.1);
+        d.local_transform.p = p;
+        w.attach_shape(b, d).unwrap();
+    }
+    w.set_body_angular_velocity(b, Z * (90. * PI)).unwrap();
+    add(
+        &mut w,
+        BodyDesc3d::static_at((X + Y) * std::f32::consts::FRAC_1_SQRT_2),
+        sphere(0.1),
+    );
+    w.step(DT).unwrap();
+    let tip = w.body_transform(b).unwrap().q.rotate(X);
+    assert!(tip.x > 0.8 && tip.y > 0.5, "{tip:?}");
+}
+#[test]
+fn c3_p1_4_thin_rotated() {
+    for degrees in [0., 137.] {
+        let mut w = World3d::try_with_config(
+            O,
+            SolverConfig {
+                speculative_distance: 0.,
+                linear_slop: 0.02,
+                ..config()
+            },
+        )
+        .unwrap();
+        let rotation = Quat::from_axis_angle(Z, degrees * PI / 180.);
+        let n = rotation.rotate(X);
+        let d = cuboid(Vec3::new(0.003, 0.5, 0.5));
+        add(
+            &mut w,
+            {
+                let mut b = BodyDesc3d::static_at(O);
+                b.rotation = rotation;
+                b
+            },
+            d.clone(),
+        );
+        let (b, _) = add(
+            &mut w,
+            {
+                let mut b = BodyDesc3d::dynamic_at(n * 0.008);
+                b.rotation = rotation;
+                b.linear_velocity = n * (-0.016 / DT);
+                b
+            },
+            d,
+        );
+        w.step(DT).unwrap();
+        assert!(pos(&w, b).dot(n) > 0.004);
+    }
+}
+fn grid() -> HeightField3d {
+    HeightField3d::try_new(2, 2, Vec3::new(4., 1., 4.), vec![0.; 4], None, None).unwrap()
+}
+#[test]
+fn c3_p1_9_grid_front() {
+    for sign in [1., -1.] {
+        let mut w = world();
+        let hf = grid().scaled(Vec3::new(1., sign, 1.)).unwrap();
+        let (_, a) = add(
+            &mut w,
+            BodyDesc3d::static_at(O),
+            ShapeDesc3d::new(Shape3d::HeightField(Arc::new(hf))),
+        );
+        let (_, b) = add(
+            &mut w,
+            BodyDesc3d::dynamic_at(Vec3::new(1., -0.1 * sign, 2.)),
+            cuboid(Vec3::splat(0.25)),
+        );
+        w.step(DT).unwrap();
+        assert_eq!(w.contact_impulse(a, b, 0).unwrap().normal.y, sign);
+    }
+}
+#[test]
+fn c3_p2_6_moving_sensor() {
+    let mut w = world();
+    add(&mut w, BodyDesc3d::dynamic_at(O), sphere(0.125));
+    let mut d = sphere(0.125);
+    d.is_sensor = true;
+    let (s, _) = add(&mut w, BodyDesc3d::kinematic_at(-X), d);
+    w.set_kinematic_target(s, X, Quat::IDENTITY).unwrap();
+    w.step(DT).unwrap();
+    assert_eq!(
+        w.events()
+            .sensors
+            .iter()
+            .map(|e| e.entered)
+            .collect::<Vec<_>>(),
+        [true, false]
+    );
+}
+#[test]
+fn c3_p2_1_cap_witnesses() {
+    let cylinder = Shape3d::Cylinder(Cylinder3d::try_new(1., 1.).unwrap());
+    let [a, b] = [4.99, 5.01].map(|angle| {
+        geom::collide_shapes_3d(
+            &cylinder,
+            Transform3 {
+                p: Y * 1.055,
+                q: Quat::from_axis_angle(X, angle * PI / 180.),
+            },
+            &plane().shape,
+            Transform3::IDENTITY,
+            0.,
+            SimdMode::Scalar4,
+        )
+    });
+    assert_eq!((a.point_count, b.point_count), (3, 3));
+    for x in a.points() {
+        for y in b.points() {
+            if x.feature_id == y.feature_id {
+                assert!((x.local_anchor_a - y.local_anchor_a).length() < 0.005);
+            }
+        }
+    }
+}
+#[test]
+fn c5_p1_2_failed_rebase() {
+    let mut w = world();
+    let (_, id) = add(
+        &mut w,
+        BodyDesc3d::static_at(X * 3.),
+        cuboid(Vec3::splat(0.4)),
+    );
+    w.sync_queries().unwrap();
+    w.reserve_rollback_capacity(4, 4, 4, 0).unwrap();
+    let before = digest(&w);
+    assert_eq!(w.shift_origin(X * 10.), Err(PhysicsError::CapacityExceeded));
+    assert_eq!(before, digest(&w));
+    assert_eq!(
+        w.cast_ray_f64(DVec3::ZERO, X, 6., QueryFilter3d::ALL)
+            .unwrap()
+            .unwrap()
+            .shape_id,
+        id
+    );
+}
+#[test]
+fn c5_p1_3_failed_step_retry() {
+    fn run(pull: bool, speed: f32) -> [u8; 32] {
+        let mut w = world();
+        let mut s = sphere(0.3);
+        s.is_sensor = true;
+        add(&mut w, BodyDesc3d::static_at(O), s);
+        add(&mut w, BodyDesc3d::dynamic_at(X * 0.25), sphere(0.25));
+        let k = w.create_body(BodyDesc3d::kinematic_at(X * 5.)).unwrap();
+        if speed == 0. {
+            w.step(DT).unwrap();
+            return digest(&w);
+        }
+        w.set_body_angular_velocity(k, Z * speed).unwrap();
+        let before = digest(&w);
+        let result = if pull {
+            w.begin_step(DT).and_then(|step| step.finish_step())
+        } else {
+            w.step(DT)
+        };
+        assert_eq!(result, Err(PhysicsError::CapacityExceeded));
+        assert_eq!(before, digest(&w));
+        w.set_body_angular_velocity(k, O).unwrap();
+        w.step(DT).unwrap();
+        assert_eq!(w.events().sensors.len(), 1);
+        assert!(w.events().sensors[0].entered);
+        digest(&w)
+    }
+    let direct = run(false, 0.);
+    for pull in [false, true] {
+        // The first rate exceeds even the preflight budget. The second fails
+        // only after detection resolves this island to a single substep.
+        for speed in [1e9, 1e6] {
+            assert_eq!(run(pull, speed), direct);
+        }
+    }
+}
+#[test]
+fn c5_p1_4_sleeping_chunk() {
+    let mut w = world();
+    w.mount_static_chunk(StaticChunkBvh4_3d::prepare(
+        DVec3::ZERO,
+        vec![Bvh4Leaf3d {
+            bounds: Aabb3::new(-Vec3::splat(0.6), Vec3::splat(0.6)),
+            leaf_id: 7,
+            tie_key: 0,
+            filter: CollisionFilter::ALL,
+        }],
+    ))
+    .unwrap();
+    let mut d = sphere(0.25);
+    d.is_sensor = true;
+    let (b, _) = add(&mut w, BodyDesc3d::dynamic_at(X * 0.4), d);
+    w.step(DT).unwrap();
+    assert!(w.events().sensors[0].entered);
+    for sleep in [true, false] {
+        w.set_body_sleeping(b, sleep).unwrap();
+        w.step(DT).unwrap();
+        assert!(w.events().sensors.is_empty());
+    }
+}
+#[cfg(feature = "f64-world")]
+#[test]
+fn c5_p1_5_offset_cancellation() {
+    let mut w = World3dF64::new();
+    let b = w
+        .create_body(BodyDesc3d::static_at(DVec3::new(16777216.5, 0., 0.)))
+        .unwrap();
+    let mut d = cuboid(Vec3::splat(0.25));
+    d.local_transform.p = -X * 16777216.;
+    let id = w.attach_shape(b, d).unwrap();
+    w.sync_queries().unwrap();
+    let mut out = vec![];
+    let f = QueryFilter3d::ALL;
+    w.overlap_point(DVec3::ZERO, f, &mut out).unwrap();
+    assert!(out.is_empty());
+    w.overlap_shape(
+        &sphere(0.125).shape,
+        BodyPose3d::new(DVec3::ZERO, Quat::IDENTITY),
+        f,
+        &mut out,
+    )
+    .unwrap();
+    assert!(out.is_empty());
+    w.overlap_point(DVec3::new(0.5, 0., 0.), f, &mut out)
+        .unwrap();
+    assert_eq!(out, [id]);
+    near(
+        w.project_point(DVec3::ZERO, 2., f)
+            .unwrap()
+            .unwrap()
+            .distance,
+        0.25,
+        1e-6,
+    );
+}
+#[test]
+fn c5_p2_2_combiner_capacity() {
+    let mut w = world();
+    let (b, _) = add(&mut w, BodyDesc3d::dynamic_at(O), sphere(0.3));
+    w.set_body_sleeping(b, true).unwrap();
+    w.reserve_rollback_capacity(8, 8, 8, 0).unwrap();
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let f: MaterialCombiner3d = |_, _, _, _| 0.3;
+    assert_eq!(
+        w.try_set_friction_combiner(Some(f)),
+        Err(PhysicsError::CapacityExceeded)
+    );
+    assert_eq!(
+        w.try_set_restitution_combiner(Some(f)),
+        Err(PhysicsError::CapacityExceeded)
+    );
+    assert!(w.friction_combiner().is_none() && w.restitution_combiner().is_none());
+    assert_eq!(w.is_body_awake(b), Some(false));
+}
+#[test]
+fn c5_p2_3_release_path() {
+    let mut w = world();
+    let path = line();
+    let weak = Arc::downgrade(&path);
+    let id = w.register_path(path).unwrap();
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    w.unregister_path(id).unwrap();
+    assert!(weak.upgrade().is_some());
+    w.recycle_snapshot(&mut snap);
+    assert!(weak.upgrade().is_none());
+}
+#[test]
+fn c5_p2_4_filtered_planes() {
+    let mut w = world();
+    for h in [0., 0.1] {
+        let mut d = plane();
+        d.filter.filters = 0;
+        add(&mut w, BodyDesc3d::static_at(Y * h), d);
+    }
+    let mut d = sphere(0.375);
+    d.is_sensor = true;
+    let (b, _) = add(&mut w, BodyDesc3d::dynamic_at(O), d);
+    w.set_body_sleeping(b, true).unwrap();
+    w.reserve_rollback_capacity(8, 8, 1, 4).unwrap();
+    w.step(DT).unwrap();
+    assert!(w.events().sensors.is_empty());
+}
+#[cfg(feature = "f64-world")]
+#[test]
+fn c5_p2_5_outside_round_ray() {
+    for shape in [
+        sphere(1.).shape,
+        Shape3d::Capsule(Capsule3d {
+            a: -Y,
+            b: Y,
+            radius: 1.,
+        }),
+    ] {
+        let mut w = World3dF64::new();
+        let b = w.create_body(BodyDesc3d::static_at(DVec3::ZERO)).unwrap();
+        w.attach_shape(b, ShapeDesc3d::new(shape)).unwrap();
+        w.sync_queries().unwrap();
+        let hit = w
+            .cast_ray_f64(DVec3::new(1.00000001, 0., 0.), -X, 2., QueryFilter3d::ALL)
+            .unwrap()
+            .unwrap();
+        assert!(!hit.started_inside);
+        assert!((hit.t - 1e-8).abs() < 1e-14);
+        assert_eq!(hit.normal, X);
+    }
+}
+#[test]
+fn c6_p1_5_large_inertia() {
+    let mut w = world();
+    let b = mass(&mut w, O, 1.7);
+    for i in [
+        SymMat3::from_diagonal(Vec3::new(2e20, 2e20, 5e19)),
+        SymMat3 {
+            xy: 5e19,
+            ..SymMat3::from_diagonal(Vec3::splat(1e20))
+        },
+    ] {
+        w.set_body_mass_properties(b, 1.7, O, i).unwrap();
+        for axis in [X, Y, Z] {
+            assert!((i.mul_vec3(i.inverse_or_zero().mul_vec3(axis)) - axis).length() < 1e-5);
+        }
+        restore(&w);
+    }
+}
+#[test]
+fn c6_p1_1_and_6_signed_surfaces() {
+    let mirror = Vec3::new(-1., 1., 1.);
+    for kind in 0..3 {
+        for signed in [false, true] {
+            for wrapped in [false, true] {
+                let mut previous = None;
+                for mode in [
+                    BackFaceMode::IgnoreBackFaces,
+                    BackFaceMode::CollideWithBackFaces,
+                ] {
+                    let scale = if signed { mirror } else { Vec3::splat(1.) };
+                    let shape = match kind {
+                        0 => Shape3d::TriMesh(Arc::new(corner().with_back_face_mode(mode))),
+                        1 => Shape3d::HeightField(Arc::new(
+                            grid().scaled(scale).unwrap().with_back_face_mode(mode),
+                        )),
+                        _ => Shape3d::Voxels(Arc::new(
+                            VoxelGrid3d::try_new([1, 1, 1], Vec3::splat(0.75), vec![1], None)
+                                .unwrap()
+                                .scaled(scale)
+                                .unwrap()
+                                .with_back_face_mode(mode),
+                        )),
+                    };
+                    let shape = if wrapped {
+                        Shape3d::Scaled(Arc::new(ScaledShape3d::try_new(shape, mirror).unwrap()))
+                    } else {
+                        shape
+                    };
+                    let mut w = world();
+                    let (_, s) = add(&mut w, BodyDesc3d::static_at(O), ShapeDesc3d::new(shape));
+                    let d = restore(&w);
+                    let saved = match d.shape(s).unwrap().shape.baked() {
+                        Shape3d::TriMesh(x) => x.back_face_mode(),
+                        Shape3d::HeightField(x) => x.back_face_mode(),
+                        Shape3d::Voxels(x) => x.back_face_mode(),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(mode, saved);
+                    // Cast toward each side of an isolated face. The voxel back
+                    // probe starts inside the cell, away from every other face.
+                    let side = if wrapped { -1. } else { 1. };
+                    let center = match kind {
+                        0 => X * (0.75 * side) - Z,
+                        1 => X * (scale.x * side) + Z,
+                        _ => Vec3::new(0.375 * scale.x * side, 0.75, 0.375),
+                    };
+                    for direction in [1., -1.] {
+                        let probe = Transform3 {
+                            p: center + Y * (direction * 0.23),
+                            q: Quat::IDENTITY,
+                        };
+                        let cast = |world: &World3d| {
+                            geom::cast_shape_3d(
+                                &sphere(0.0625).shape,
+                                probe,
+                                Y * (-direction * 0.4),
+                                &world.shape(s).unwrap().shape,
+                                Transform3::IDENTITY,
+                                1.,
+                                SimdMode::Scalar4,
+                            )
+                            .map(|h| h.fraction)
+                        };
+                        let hit = cast(&d);
+                        assert_eq!(hit, cast(&w));
+                        assert_eq!(
+                            hit.is_some(),
+                            direction > 0. || mode == BackFaceMode::CollideWithBackFaces,
+                            "{kind} {signed} {wrapped} {mode:?} {direction}"
+                        );
+                    }
+                    assert_ne!(previous, Some(digest(&w)));
+                    previous = Some(digest(&w));
+                }
+            }
+        }
+    }
+}

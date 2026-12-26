@@ -206,14 +206,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 && finite_tensor(inertia)
                 && valid_pos(b.position.add_f32(b.rotation.rotate(center))),
         )?;
-        let inv = inertia.inverse_or_zero();
-        check(
-            mass > 0.
-                && (1. / mass).is_finite()
-                && inertia.is_positive_definite_f64()
-                && inv.zz > 0.
-                && finite_tensor(inv),
-        )?;
+
+        check(mass > 0. && (1. / mass).is_finite() && valid_inertia(inertia))?;
         finite(self.shifted_velocity(s, center).is_finite())?;
         self.invalidate(id, None)?;
         let s = self.s.slot(id)?;

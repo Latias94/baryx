@@ -312,10 +312,7 @@ impl<P: WorldPos3> World3dCore<P> {
             };
             let d = sh.data();
             let b = self.s.sim(slot);
-            let rel_tf = Transform3 {
-                p: b.position.sub_to_f32(desc.position) + b.rotation.rotate(d.local_transform.p),
-                q: b.rotation * d.local_transform.q,
-            };
+            let rel_tf = pose(b, desc.position, d);
             let proj = geom::project_point_3d(&d.shape, rel_tf, Vec3::ZERO, mode);
             if !proj.distance.is_finite() {
                 continue;
@@ -385,7 +382,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 continue;
             }
             let j = (dir * mag).flush_subnormal();
-            let com_rel = b.com().sub_to_f32(desc.position);
+            let com_rel = b.com_relative_to(desc.position.to_dvec3());
             let arm = apply_pt - com_rel;
             let torque = arm.cross(j).flush_subnormal();
             finite(j.is_finite() && torque.is_finite())?;

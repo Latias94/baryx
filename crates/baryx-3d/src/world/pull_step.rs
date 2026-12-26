@@ -28,7 +28,6 @@ pub struct WorldStepExecutor3d<'a, P: WorldPos3 = Vec3> {
     scheduler: &'a dyn TaskScheduler,
     filter: &'a dyn PureParallelContactFilter,
     hooks: Option<&'a dyn PhysicsHooks3d>,
-    journaled: bool,
     generation: u64,
     executed_stages: usize,
     failed: Option<PhysicsError>,
@@ -137,31 +136,26 @@ impl<P: WorldPos3> WorldStepExecutor3d<'_, P> {
             return Ok(());
         }
         self.committed = true;
-        if self.journaled {
-            let undo = self.world.pools.cow_undo.take().unwrap_or_default();
-            let mut result = Ok(());
-            if let Some(mut j) = self.checkpoint.take() {
-                match self.world.restore_core(&j.before, undo.original) {
-                    Ok(()) => {
-                        self.world.epoch = self.saved_epoch;
-                        self.world.epoch_kind = self.saved_kind;
-                        self.world.dirty = self.saved_dirty;
-                        self.world.moves.clone_from(&j.moves);
-                        self.world.broad.candidates.clone_from(&j.candidates);
-                    }
-                    Err(e) => result = Err(e),
+        let undo = self.world.pools.cow_undo.take().unwrap_or_default();
+        let mut result = Ok(());
+        if let Some(mut j) = self.checkpoint.take() {
+            match self.world.restore_core(&j.before, undo.original) {
+                Ok(()) => {
+                    self.world.epoch = self.saved_epoch;
+                    self.world.epoch_kind = self.saved_kind;
+                    self.world.dirty = self.saved_dirty;
+                    self.world.moves.clone_from(&j.moves);
+                    self.world.broad.candidates.clone_from(&j.candidates);
                 }
-                ::core::mem::swap(&mut j.events, &mut self.world.events);
-                ::core::mem::swap(&mut j.log, &mut self.world.log);
-                self.world.release_checkpoint(&mut j);
-                self.world.journal = Some(j);
+                Err(e) => result = Err(e),
             }
-            self.world.pools.cow_undo = self.outer_cow.take();
-            result
-        } else {
-            self.world.swap_outputs();
-            Ok(())
+            ::core::mem::swap(&mut j.events, &mut self.world.events);
+            ::core::mem::swap(&mut j.log, &mut self.world.log);
+            self.world.release_checkpoint(&mut j);
+            self.world.journal = Some(j);
         }
+        self.world.pools.cow_undo = self.outer_cow.take();
+        result
     }
 
     fn finish_commit(&mut self) -> Res {
@@ -176,22 +170,20 @@ impl<P: WorldPos3> WorldStepExecutor3d<'_, P> {
             return Err(err);
         }
         self.committed = true;
-        if self.journaled {
-            let undo = self.world.pools.cow_undo.take().unwrap_or_default();
-            if let Some(parent) = &mut self.outer_cow
-                && parent.original.is_none()
-            {
-                parent.original = undo.original;
+        let undo = self.world.pools.cow_undo.take().unwrap_or_default();
+        if let Some(parent) = &mut self.outer_cow
+            && parent.original.is_none()
+        {
+            parent.original = undo.original;
+        }
+        self.world.pools.cow_undo = self.outer_cow.take();
+        if let Some(mut j) = self.checkpoint.take() {
+            if self.world.s.tick == j.before.step_index() {
+                ::core::mem::swap(&mut j.events, &mut self.world.events);
+                ::core::mem::swap(&mut j.log, &mut self.world.log);
             }
-            self.world.pools.cow_undo = self.outer_cow.take();
-            if let Some(mut j) = self.checkpoint.take() {
-                if self.world.s.tick == j.before.step_index() {
-                    ::core::mem::swap(&mut j.events, &mut self.world.events);
-                    ::core::mem::swap(&mut j.log, &mut self.world.log);
-                }
-                self.world.release_checkpoint(&mut j);
-                self.world.journal = Some(j);
-            }
+            self.world.release_checkpoint(&mut j);
+            self.world.journal = Some(j);
         }
         Ok(())
     }
@@ -324,35 +316,20 @@ impl<P: WorldPos3> Drop for WorldStep3d<'_, P> {
 }
 
 impl<P: WorldPos3> World3dCore<P> {
-    pub(super) fn needs_step_journal(&self, hooks: Option<&dyn PhysicsHooks3d>) -> bool {
-        let journaled = hooks.is_some()
-            || self.combiners.friction.is_some()
-            || self.combiners.restitution.is_some()
-            || !self.s.custom.is_empty()
-            || self.limits.is_some()
-            || self
-                .s
-                .queue
-                .first()
-                .is_some_and(|op| op.tick() <= self.s.tick);
-        #[cfg(feature = "articulation")]
-        let journaled = journaled || !self.s.trees.is_empty();
-        journaled
-    }
-
-    pub(super) fn prepare_step_stages(&mut self, dt: f32, journaled: bool) -> Res {
+    pub(super) fn prepare_step_stages(&mut self, dt: f32) -> Res {
         if self
             .s
             .queue
             .first()
             .is_some_and(|x| x.tick() <= self.s.tick)
         {
-            self.commit_due(journaled)?;
+            self.commit_due(true)?;
         }
         #[cfg(feature = "articulation")]
         if !self.s.trees.is_empty() {
             self.preflight_trees(dt)?;
         }
+        self.preflight_trajectories(dt)?;
         self.preflight_sleep(dt)?;
         self.refresh_passage()?;
         self.profile.begin();
@@ -441,7 +418,6 @@ impl<P: WorldPos3> World3dCore<P> {
         check((1e-8..=1e3).contains(&dt))?;
         // Always capture the reusable CoW checkpoint so dropping, aborting, or erroring a
         // `WorldStep3d` on any world rolls back cleanly with zero steady-state heap allocations.
-        let journaled = true;
         let (saved_epoch, saved_kind, saved_dirty) = (self.epoch, self.epoch_kind, self.dirty);
         let mut j = self.journal.take().unwrap_or_default();
         self.capture_step_checkpoint(&mut j);
@@ -458,7 +434,6 @@ impl<P: WorldPos3> World3dCore<P> {
                 scheduler,
                 filter,
                 hooks,
-                journaled,
                 generation,
                 executed_stages: 0,
                 failed: None,
@@ -470,7 +445,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 committed: false,
             },
         };
-        if let Err(err) = step.exec.world.prepare_step_stages(dt, journaled) {
+        if let Err(err) = step.exec.world.prepare_step_stages(dt) {
             step.exec.failed = Some(err);
             let _ = step.exec.rollback_if_needed();
             return Err(err);

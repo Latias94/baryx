@@ -116,7 +116,8 @@ pub struct ShapeDesc3d {
     pub restitution_combine_rule: CoefficientCombineRule,
     /// Rolling resistance coefficient (`>= 0.0`, default `0.0`).
     pub rolling_resistance: f32,
-    /// Conveyor surface tangent speed (m/s, default `0.0`).
+    /// Conveyor speed along the first tangent of the normal oriented so its
+    /// largest absolute component is positive (ties prefer X, then Y).
     pub tangent_speed: f32,
     /// Bilateral 32-bit collision filter.
     pub filter: CollisionFilter,
@@ -200,10 +201,16 @@ pub trait WorldPos3:
     fn encode_canonical(self, h: &mut CanonicalHasher) -> Result<(), PhysicsError>;
 }
 mod private {
-    pub trait Sealed {}
-    impl Sealed for crate::Vec3 {}
+    pub trait Sealed {
+        const DOUBLE: bool;
+    }
+    impl Sealed for crate::Vec3 {
+        const DOUBLE: bool = false;
+    }
     #[cfg(feature = "f64-world")]
-    impl Sealed for crate::DVec3 {}
+    impl Sealed for crate::DVec3 {
+        const DOUBLE: bool = true;
+    }
 }
 impl WorldPos3 for Vec3 {
     fn locked_translation(self, target: Self, bits: u8) -> Self {
@@ -327,6 +334,13 @@ impl<P: WorldPos3> BodySim3d<P> {
         self.torque = Vec3::ZERO;
     }
 
+    pub(crate) fn com_relative_to(&self, origin: DVec3) -> Vec3 {
+        self.position.to_dvec3().sub_to_f32(origin) + self.rotation.rotate(self.center)
+    }
+    pub(crate) fn com_delta(&self, other: &Self) -> Vec3 {
+        self.position.sub_to_f32(other.position)
+            + (self.rotation.rotate(self.center) - other.rotation.rotate(other.center))
+    }
     pub fn com(&self) -> P {
         self.position.add_f32(self.rotation.rotate(self.center))
     }
@@ -426,6 +440,11 @@ pub(crate) fn response(a: &Rigid, b: &Rigid, ra: Vec3, rb: Vec3, p: Vec3) -> Vec
 }
 
 pub(crate) fn anchor_mass(a: &Rigid, b: &Rigid, ra: Vec3, rb: Vec3) -> SymMat3 {
+    if let Some(m) =
+        crate::mass::anchor_inverse(a.inv_mass + b.inv_mass, [ra, rb], [a.inv_i, b.inv_i])
+    {
+        return m;
+    }
     let x = response(a, b, ra, rb, Vec3::X);
     let y = response(a, b, ra, rb, Vec3::Y);
     let z = response(a, b, ra, rb, Vec3::Z);

@@ -96,6 +96,7 @@ impl<P: WorldPos3> State<P> {
                     let mut add = |i| {
                         let other = self.by_index(i);
                         if other.owner != b.id
+                            && d.filter.matches(other.data().filter)
                             && (other.data().is_sensor || d.is_sensor)
                             && self.bounds(other).intersects(a)
                             && (id < other.id
@@ -107,16 +108,20 @@ impl<P: WorldPos3> State<P> {
                         }
                     };
                     tree.query_aabb_with(a, d.filter, self.config.simd_mode, &mut add);
+                    self.chunks.visit(
+                        chunk_search(a, self.config.speculative_distance),
+                        d.filter,
+                        self.config.simd_mode,
+                        &mut add,
+                    );
                     for &plane in &self.ids.planes {
                         let p = self.shape(plane)?;
                         if (p.data().is_sensor || d.is_sensor)
+                            && d.filter.matches(p.data().filter)
                             && planes::intersects(self.sim(self.slot(p.owner)?), p.data(), a, 0.)
                         {
                             out.push(PairKey::new(id.index, plane.index));
                         }
-                    }
-                    if out.len() > limit {
-                        return Err(PhysicsError::CapacityExceeded);
                     }
                 }
             }
@@ -124,6 +129,9 @@ impl<P: WorldPos3> State<P> {
         if out.len() > n {
             out.sort_unstable();
             out.dedup();
+            if out.len() > limit {
+                return Err(PhysicsError::CapacityExceeded);
+            }
         }
         Ok(())
     }

@@ -12,6 +12,7 @@ struct Point {
     mass: f32,
     lambda: f32,
     incoming: f32,
+    force_delta: f32,
 }
 
 /// Scalar material and warm-start cache. Anchor pairs are body-local and feature ordered.
@@ -55,6 +56,18 @@ pub(super) fn meets_hit_event_threshold(cfg: SolverConfig, speed: f32) -> bool {
     } else {
         speed > cfg.restitution_threshold
     }
+}
+
+pub(super) fn conveyor_axis(n: Vec3) -> Vec3 {
+    let a = n.abs();
+    let major = if a.x >= a.y && a.x >= a.z {
+        n.x
+    } else if a.y >= a.z {
+        n.y
+    } else {
+        n.z
+    };
+    build_orthonormal_basis(if major < 0. { -n } else { n }).0
 }
 
 fn rolling_skin_radius(shape: &Shape3d) -> f32 {
@@ -207,8 +220,10 @@ impl Contact {
             self.points[0].arm = 0.0;
         }
         // Preserve the extrusion axis exactly for planar motion. Conveyor speed
-        // is defined in the default basis, so keep that basis for conveyors.
-        self.u = if n.z == 0. && self.speed == 0. {
+        // uses the same world tangent when endpoints are exchanged.
+        self.u = if self.speed != 0. {
+            conveyor_axis(n)
+        } else if n.z == 0. {
             Vec3::new(n.y, -n.x, 0.)
         } else {
             build_orthonormal_basis(n).0
@@ -363,6 +378,7 @@ struct PatchCold<const W: usize> {
     soft_mass_scale: Column<W>,
     soft_impulse_scale: Column<W>,
     incoming: [Column<W>; 4],
+    force_delta: [Column<W>; 4],
     propagate_lambda: Column<W>,
     propagate_twist_load: Column<W>,
     approach: Column<W>,
@@ -594,7 +610,7 @@ impl<const W: usize> Patch<W> {
         };
         let count = self.max_points;
         for (k, sp) in speeds.iter().enumerate().take(count) {
-            let inc = sp.lanes::<W>();
+            let inc = (*sp + cold.force_delta[k].read(sp.0).min(X::splat(sp.0, 0.))).lanes::<W>();
             for i in 0..W {
                 if active[i] && cold.measure.0[i] != 0. && inc[i] > 0.0 {
                     cold.incoming[k].0[i] = max_f32(cold.incoming[k].0[i], inc[i]);
@@ -614,6 +630,7 @@ impl<const W: usize> Patch<W> {
                 cold.soft_impulse_scale = Default::default();
             }
             if self.any_measure {
+                cold.force_delta = Default::default();
                 cold.incoming = Default::default();
                 cold.approach = Default::default();
                 cold.measure = Default::default();
@@ -684,6 +701,7 @@ impl<const W: usize> Patch<W> {
                         0.0
                     };
                     cold.incoming[k].0[i] = v;
+                    cold.force_delta[k].0[i] = c.points[k].force_delta;
                     max_inc = max_f32(max_inc, v);
                 }
                 cold.approach.0[i] = max_inc;
@@ -1495,17 +1513,37 @@ fn solve_anchor_simd<S: Simd, const W: usize>(
         kyz.lanes::<W>(),
         kzz.lanes::<W>(),
     ];
+    let linear = lin.lanes::<W>();
+    let [arm_a, arm_b] = [ra, rb].map(V::lanes::<W>);
+    let [tensor_a, tensor_b] = [a.inertia, b.inertia].map(|m| {
+        let [x, y, z] = [m.0, m.1, m.2].map(V::lanes::<W>);
+        from_fn::<_, W, _>(|i| SymMat3 {
+            xx: x[i].x,
+            xy: x[i].y,
+            xz: x[i].z,
+            yy: y[i].y,
+            yz: y[i].z,
+            zz: z[i].z,
+        })
+    });
     let rhs_l = rhs.lanes::<W>();
     let mut res = out.lanes::<W>();
     for i in 0..W {
         if fb[i] > 0. {
-            let m = crate::mass::solve_spd3(SymMat3 {
-                xx: lxx[i],
-                xy: lxy[i],
-                xz: lxz[i],
-                yy: lyy[i],
-                yz: lyz[i],
-                zz: lzz[i],
+            let m = crate::mass::anchor_inverse(
+                linear[i],
+                [arm_a[i], arm_b[i]],
+                [tensor_a[i], tensor_b[i]],
+            )
+            .unwrap_or_else(|| {
+                crate::mass::solve_spd3(SymMat3 {
+                    xx: lxx[i],
+                    xy: lxy[i],
+                    xz: lxz[i],
+                    yy: lyy[i],
+                    yz: lyz[i],
+                    zz: lzz[i],
+                })
             });
             res[i] = m.mul_vec3(rhs_l[i]);
         }
@@ -1702,8 +1740,11 @@ impl<S: Simd> Sweep<S> {
     fn update_relax(&self, v: X<S>, d: X<S>, m: X<S>, old: X<S>) -> X<S> {
         let s = self.h.0;
         let z = X::splat(s, 0.);
-        let bias = (d / self.h).when(d.gt(z), z);
-        (old - m * (v + bias)).max(z).when(m.gt(z), z).flush()
+        // A separated witness can unload an existing impulse, but cannot
+        // gain a new compressive load by predicting the next step.
+        let separated = d.gt(X::splat(s, 1e-6));
+        let next = (old - m * (v + (d / self.h).when(separated, z))).max(z);
+        next.min(old).when(separated, next).when(m.gt(z), z).flush()
     }
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
@@ -1729,7 +1770,7 @@ impl<S: Simd> Sweep<S> {
         let d = gap.at(x, y);
         let spec = d.gt(z);
         let bias = if relax {
-            (d / self.h).when(spec, z)
+            z
         } else {
             (d / self.h).when(spec, (d * self.rate).max(self.limit))
         };
@@ -1909,21 +1950,23 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
             let (x, y) = c.points[k].arms(s);
             let vn = n.dot(a.rel_vel(b, x, y));
             let g = gap.at(x, y);
+            // Only pre-force approach and impulses propagated by other rows bounce.
+            let impact = -vn + cold.force_delta[k].read(s).min(z);
             let closing = s.mask_and(
                 live,
                 s.mask_and(
                     has_e,
-                    s.mask_and((-vn).gt(thresh), s.mask_not((g + vn * h).gt(z))),
+                    s.mask_and(impact.gt(thresh), s.mask_not((g + vn * h).gt(z))),
                 ),
             );
             any_hit = s.mask_or(any_hit, closing);
             let w = one.when(closing, z);
             sum_ra = sum_ra + x * w;
             sum_rb = sum_rb + y * w;
-            sum_vn = sum_vn + (-vn).when(closing, z);
+            sum_vn = sum_vn + (-vn + e_col * impact).when(closing, z);
             sum_arm = sum_arm + c.points[k].arm.read(s).when(closing, z);
             hit_count = hit_count + w;
-            max_speed = max_speed.max((-vn).when(closing, z));
+            max_speed = max_speed.max(impact.when(closing, z));
         }
         if !s.any_true(any_hit) {
             return;
@@ -1938,9 +1981,7 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
         if !s.any_true(valid) {
             return;
         }
-        let dp = ((one + e_col) * avg_speed / k_eff.when(valid, one))
-            .when(valid, z)
-            .flush();
+        let dp = (avg_speed / k_eff.when(valid, one)).when(valid, z).flush();
         a.impulse_pair_masked(b, avg_ra, avg_rb, n * dp, valid);
         let dp_l = dp.lanes::<W>();
         let arm_l = avg_arm.lanes::<W>();
@@ -2057,6 +2098,29 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
         } else {
             z.gt(one)
         };
+        // A symmetric four-point support must not acquire a torque from
+        // the order of its corners in this final projection.
+        let mut balanced = z.gt(one);
+        if c.has_balanced
+            && let Some(cold) = c.cold.as_deref()
+        {
+            let speed = n.dot(a.rel_vel(b, ra, rb));
+            balanced = cold.balanced.read(s).gt(z);
+            for pt in &c.points {
+                let (x, y) = pt.arms(s);
+                balanced = s.mask_and(
+                    balanced,
+                    s.mask_and(
+                        n.dot(a.rel_vel(b, x, y)).eq(speed),
+                        s.mask_not(gap.at(x, y).gt(z)),
+                    ),
+                );
+            }
+            let k = a.normal_inv_mass(b, n);
+            let hit = s.mask_and(balanced, s.mask_and(z.gt(speed), k.gt(z)));
+            let dp = (-speed / k.when(hit, one)).when(hit, z);
+            a.impulse_pair_masked(b, ra, rb, n * dp, hit);
+        }
         for k in 0..count {
             let (x, y) = c.points[k].arms(s);
             let d = gap.at(x, y);
@@ -2070,7 +2134,7 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
                 raw
             };
             let hit = s.mask_and(
-                live,
+                s.mask_and(live, s.mask_not(balanced)),
                 s.mask_and(s.mask_not(d.gt(z)), s.mask_and(z.gt(v_rel), m.gt(z))),
             );
             if s.any_true(hit) {
@@ -2347,7 +2411,12 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
                         lambda[k],
                         relax,
                     );
-                    let [l0, l1] = normal_block(s, xx, cross, yy, r, t);
+                    let [mut l0, mut l1] = normal_block(s, xx, cross, yy, r, t);
+                    if relax {
+                        let tol = X::splat(s, 1e-6);
+                        l0 = l0.min(lambda[k]).when(gap.at(x0, y0).gt(tol), l0);
+                        l1 = l1.min(lambda[k + 1]).when(gap.at(x1, y1).gt(tol), l1);
+                    }
                     let u = (l0 - lambda[k]).when(block, z);
                     let v = (l1 - lambda[k + 1]).when(block, z);
                     a.impulse_block(b, n * (u + v), x0 * u + x1 * v, y0 * u + y1 * v, n);
@@ -2389,13 +2458,35 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
         #[inline(always)]
         |l| l.lanes::<W>(),
     );
-    let loads = load.lanes::<W>();
+    // Only witnesses that reached the surface at the integrated pose
+    // contribute to Hit or restitution. Keep the warm cache independent.
+    let mut compression = z;
+    if relax
+        && c.any_measure
+        && let Some(cold) = c.cold.as_deref_mut()
+    {
+        for (k, l) in lambda.iter().enumerate().take(count) {
+            let (x, y) = c.points[k].arms(s);
+            let separated = gap.at(x, y).gt(X::splat(s, 1e-6));
+            compression = compression + z.when(separated, *l);
+            let inc = cold.incoming[k].read(s);
+            let eligible = z.when(separated, inc).lanes::<W>();
+            for (i, &live) in active.iter().enumerate() {
+                if live {
+                    cold.incoming[k].0[i] = eligible[i];
+                }
+            }
+        }
+    }
+    let loads = compression.lanes::<W>();
     for i in 0..W {
         if active[i] {
             for (k, v) in values.iter().enumerate() {
                 c.points[k].lambda.0[i] = v[i];
             }
-            c.peak.0[i] = max_f32(c.peak.0[i], loads[i]);
+            if relax {
+                c.peak.0[i] = max_f32(c.peak.0[i], loads[i]);
+            }
         }
     }
     // Push must retract stale friction before the pose is integrated. Only
@@ -2622,7 +2713,7 @@ struct Budget {
 }
 impl Budget {
     #[inline(always)]
-    fn integrate_velocity<P>(&mut self, b: &BodySim3d<P>, v: &mut BodyState3d) {
+    fn integrate_velocity<P: WorldPos3>(&mut self, b: &BodySim3d<P>, v: &mut BodyState3d) {
         let h = self.h;
         v.lin_vel = mask(
             ((v.lin_vel + self.linear * h) * (1.0 / (1.0 + h * b.linear_damping)))
@@ -2639,7 +2730,7 @@ impl Budget {
         let m = b.inertia;
         if w != Vec3::ZERO
             && w_max <= QUARANTINE_VELOCITY_LIMIT
-            && self.bits & 56 == 0
+            && self.bits & 56 != 56
             && m.xx > 0.
             && m.yy > 0.
             && m.zz > 0.
@@ -2647,8 +2738,13 @@ impl Budget {
         {
             let q = v.delta_rot * b.rotation;
             let w0 = q.inv_rotate(w);
-            let w1 = gyro(m, w0, h);
-            w = q.rotate(w1);
+            if self.bits & 56 == 0 {
+                w = q.rotate(gyro(m, w0, h));
+            } else {
+                // Project the gyroscopic torque through the restricted world inertia.
+                let momentum = q.rotate(m.mul_vec3(w0));
+                w += b.world_inv_i(self.bits, q).mul_vec3(momentum.cross(w)) * h;
+            }
         }
         v.ang_vel = w.flush_subnormal();
     }
@@ -2686,6 +2782,18 @@ impl Budget {
     }
 }
 
+fn rotation_parts(angle: f32) -> Res<usize> {
+    finite(angle.is_finite())?;
+    let mut parts = 1;
+    while angle > ::core::f32::consts::FRAC_PI_2 * parts as f32 {
+        if parts >= 4096 {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        parts *= 2;
+    }
+    Ok(parts)
+}
+
 pub(super) fn target_velocity<P: WorldPos3>(
     b: &BodySim3d<P>,
     p: P,
@@ -2699,6 +2807,26 @@ pub(super) fn target_velocity<P: WorldPos3>(
 }
 
 impl<P: WorldPos3> World3dCore<P> {
+    pub(super) fn preflight_trajectories(&self, dt: f32) -> Res {
+        // Detection may merge islands. Reject tracks that cannot fit even
+        // with the maximum permitted extra budget, before publishing pairs.
+        let h = dt / (self.s.config.substeps + 64) as f32;
+        for &id in &self.s.continuous {
+            let slot = self.s.slot(id)?;
+            if slot.body_type() != BodyType::Kinematic {
+                continue;
+            }
+            // Pose targets use the shortest arc (at most pi). Leave overflow
+            // in their derived velocities to the normal quarantine path.
+            if self.s.sim(slot).target.is_some() {
+                continue;
+            }
+            let w = self.s.state(slot).ang_vel;
+            rotation_parts(w.length() * h)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn predict_free(
         &self,
         b: &BodySim3d<P>,
@@ -3327,27 +3455,30 @@ impl<const W: usize> Joints<W> {
                     let mut normals = n.lanes::<W>();
                     let lengths = len.lanes::<W>();
                     let speeds = relative.lanes::<W>();
-                    let dt = h.lanes::<W>();
                     let mut live = [1.; W];
                     for i in 0..W {
                         if active[i] && lengths[i] <= 1e-8 {
-                            let (l, u) = bounds(i);
-                            if l != 0. {
+                            let (l, _) = bounds(i);
+                            if speeds[i].length_squared() > 1e-16 {
+                                normals[i] = speeds[i].normalize_or_zero();
+                            } else if l != 0. {
                                 normals[i] = ((x[i].delta_rot * self.a[i])
                                     * self.joint[i].frame.local_rot_a)
                                     .rotate(Vec3::X);
-                            } else if u <= 0. || speeds[i].length() * dt[i] <= u {
+                            } else {
                                 live[i] = 0.;
                                 normals[i] = Vec3::ZERO;
-                            } else {
-                                normals[i] = speeds[i].normalize_or_zero();
                             }
                         }
                     }
                     enabled = X::load::<W>(s, |i| live[i]).gt(z);
                     n = V::load::<W>(s, |i| normals[i]);
                 }
-                let lower = min.when(min.gt(z), lo);
+                // A coincident pair already separating fast enough can reach the
+                // interval this step. Enforce its far stop on the predicted ray.
+                let separating =
+                    s.mask_and(s.mask_not(regular), s.mask_not(min.gt(n.dot(relative) * h)));
+                let lower = min.when(s.mask_and(min.gt(z), s.mask_not(separating)), lo);
                 let fixed = lower.eq(max);
                 let below = lower.gt(len);
                 let above = len.gt(max);
@@ -4315,7 +4446,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     j.joint[i].solve(&mut a, &mut b, self.h.0[i], phase, paths);
                     let joint = &mut j.joint[i];
                     if final_relax(i) {
-                        joint.advance_phase(&a, &b);
+                        joint.advance_phase(&a, &b, self.h.0[i]);
                     }
                     if final_push(i) || final_relax(i) {
                         let peak = &mut j.anchors.peaks.lanes[i];
@@ -4436,7 +4567,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             batch.isotropic &= pa.isotropic && pb.isotropic;
             batch.a.set_fast(i, &a, pa.isotropic);
             batch.b.set_fast(i, &b, pb.isotropic);
-            let base = pb.com.sub_to_f32(pa.com);
+            let base = bb.com_delta(ba);
             let rate = budget[owners(sa, sb).0[0] as usize];
             batch.h.0[i] = rate.h;
             batch.rate[i] = Rate {
@@ -4479,8 +4610,8 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 joint.phase = l.cache.phase;
                 if let JointKind3d::Pulley(p) = d.kind {
                     joint.spans = [
-                        pa.com.to_dvec3().sub_to_f32(p.ground_anchor_a),
-                        pb.com.to_dvec3().sub_to_f32(p.ground_anchor_b),
+                        ba.com_relative_to(p.ground_anchor_a),
+                        bb.com_relative_to(p.ground_anchor_b),
                     ];
                 }
                 joint.prepare(base, &a, &b, rate.h);
@@ -4660,6 +4791,15 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     for pt in &mut c.points[..c.count] {
                         let v_a = va.lin_vel + va.ang_vel.cross(pt.ra);
                         let v_b = vb.lin_vel + vb.ang_vel.cross(pt.rb);
+                        let force_step = |slot: BodySlot, arm: Vec3| {
+                            if slot.set_index != SET_AWAKE || slot.body_type() != BodyType::Dynamic
+                            {
+                                return Vec3::ZERO;
+                            }
+                            let r = budget[slot.local_index as usize];
+                            (mask(r.linear, r.bits) + r.angular.cross(arm)) * r.h
+                        };
+                        pt.force_delta = n.dot(force_step(sb, pt.rb) - force_step(sa, pt.ra));
                         pt.incoming = max_f32(0.0, -n.dot(v_b - v_a));
                     }
                 }
@@ -4672,7 +4812,8 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                             if p.extra.len() <= p.extra_len {
                                 p.extra.push(Patch::default());
                             }
-                            p.extra[p.extra_len].reset(batch.len);
+                            // Extra manifolds may be absent even in live lanes.
+                            p.extra[p.extra_len].reset(0);
                             p.extra_len += 1;
                         }
                         p.extra[t - 1].pack(i, &c);
@@ -5794,12 +5935,11 @@ impl<P: WorldPos3> Context<'_, P> {
                         for i in 0..iters {
                             dispatch_pass!(Relax, step, i);
                         }
-                        if any_bounce {
-                            if !cfg.enable_restitution_propagation {
-                                dispatch_pass!(Finish, step, 0);
-                            }
-                            dispatch_pass!(Finish, step, 1);
+                        if any_bounce && !cfg.enable_restitution_propagation {
+                            dispatch_pass!(Finish, step, 0);
                         }
+                        // Fixed final projection: an unrelated island cannot change the iteration count.
+                        dispatch_pass!(Finish, step, 1);
                     }
                     Ok(())
                 },
@@ -6162,12 +6302,7 @@ impl<P: WorldPos3> Context<'_, P> {
                 Pass::Finish,
                 0,
             )?;
-            #[cfg(feature = "articulation")]
-            let any_bounce_finish =
-                pack.any_bounce || (TREES && (trees.any_bounced || trees.has_bounce()));
-            #[cfg(not(feature = "articulation"))]
-            let any_bounce_finish = pack.any_bounce;
-            if any_bounce_finish {
+            {
                 run(
                     &mut pack.contacts,
                     &mut pack.spherical,
@@ -6650,8 +6785,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
         }
-        // Only continuous scenes need per-substep trajectories. The ordinary
-        // rigid solver does no additional work in its body integration loop.
+        // Retain bounded arcs for ordinary fast rotors too.
         for &id in &s.continuous {
             let slot = s.slot(id)?;
             let v = s.state(slot);
@@ -6661,20 +6795,35 @@ impl<P: WorldPos3> World3dCore<P> {
                 tracks.bullets = true;
             }
         }
-        if tracks.kinematic || tracks.bullets {
+        let mut sample = tracks.kinematic || tracks.bullets;
+        if !sample {
             for (i, budget) in self.solver.budget.iter().enumerate() {
-                let mut parts = 1;
-                if budget.kinematic {
-                    let angle = s.sets.awake_set.states[i].ang_vel.length() * budget.h;
-                    finite(angle.is_finite())?;
-                    // Bound work and memory even for pathological host velocities.
-                    while angle > ::core::f32::consts::FRAC_PI_2 * parts as f32 {
-                        if parts >= 4096 {
-                            return Err(PhysicsError::CapacityExceeded);
-                        }
-                        parts *= 2;
-                    }
+                if budget.steps <= 1 || budget.bits & 56 == 56 {
+                    continue;
                 }
+                let b = &sims[i];
+                let v = s.sets.awake_set.states[i];
+                let angle = (v.ang_vel.length() + budget.angular.length() * dt) * dt;
+                // Compound and eccentric shapes can pick up spin from a solver
+                // impulse even if the initial angular velocity was small.
+                if angle >= ::core::f32::consts::FRAC_PI_2
+                    || b.head.is_some_and(|id| {
+                        let sh = s.by_index(id.index);
+                        sh.next.is_some() || sh.data().local_transform.p != b.center
+                    })
+                {
+                    sample = true;
+                    break;
+                }
+            }
+        }
+        if sample {
+            for (i, budget) in self.solver.budget.iter().enumerate() {
+                let parts = if budget.kinematic {
+                    rotation_parts(s.sets.awake_set.states[i].ang_vel.length() * budget.h)?
+                } else {
+                    1
+                };
                 tracks.parts.push(parts);
                 tracks.offsets.push(tracks.samples.len());
                 let count = budget.steps as usize * parts;
