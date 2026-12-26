@@ -1,7 +1,7 @@
 //! Point-set bounds and half-plane clipping in double precision.
 use crate::{
     Circle2d,
-    precision::{Vector64, wide},
+    precision::{narrow, wide},
 };
 use alloc::vec::Vec;
 use baryx_foundation::math::{DVec2, Vec2, max_f64, narrow_up_f32, sqrt_f64};
@@ -29,9 +29,7 @@ pub fn split_polygon_by_line_2d(
     for &b in vertices {
         let db = dist(b);
         if da * db < 0. {
-            let q = wide(a)
-                .add(wide(b).sub(wide(a)).scale(da / (da - db)))
-                .narrow();
+            let q = narrow(wide(a) + (wide(b) - wide(a)) * (da / (da - db)));
             pos.push(q);
             neg.push(q)
         }
@@ -76,7 +74,7 @@ pub fn convex_hull_points_2d(points: &[Vec2]) -> Vec<Vec2> {
                 let n = hull.len();
                 let a = wide(hull[n - 2]);
                 let b = wide(hull[n - 1]);
-                if b.sub(a).cross(wide(v).sub(a)) > 0. {
+                if (b - a).perp_dot(wide(v) - a) > 0. {
                     break;
                 }
                 hull.pop();
@@ -99,19 +97,19 @@ struct Disk {
 }
 impl Disk {
     fn outside(self, p: DVec2) -> bool {
-        self.center.sub(p).norm2() > self.sq * (1. + 8. * f64::EPSILON)
+        (self.center - p).length_squared() > self.sq * (1. + 8. * f64::EPSILON)
     }
     fn diameter(a: DVec2, b: DVec2) -> Self {
-        let center = a.add(b).scale(0.5);
+        let center = (a + b) * 0.5;
         Self {
             center,
-            sq: center.sub(a).norm2(),
+            sq: (center - a).length_squared(),
         }
     }
     fn through(a: DVec2, b: DVec2, c: DVec2) -> Self {
-        let u = b.sub(a);
-        let v = c.sub(a);
-        let det = 2. * u.cross(v);
+        let u = b - a;
+        let v = c - a;
+        let det = 2. * u.perp_dot(v);
         if det == 0. {
             let mut best = Self::diameter(a, b);
             for pair in [Self::diameter(a, c), Self::diameter(b, c)] {
@@ -121,14 +119,12 @@ impl Disk {
             }
             return best;
         }
-        let delta = DVec2::new(
-            u.norm2() * v.y - v.norm2() * u.y,
-            u.x * v.norm2() - v.x * u.norm2(),
-        )
-        .scale(1. / det);
+        let u2 = u.length_squared();
+        let v2 = v.length_squared();
+        let delta = DVec2::new(u2 * v.y - v2 * u.y, u.x * v2 - v.x * u2) * (1. / det);
         Self {
-            center: a.add(delta),
-            sq: delta.norm2(),
+            center: a + delta,
+            sq: delta.length_squared(),
         }
     }
 }
@@ -166,11 +162,11 @@ pub fn bounding_circle_2d(points: &[Vec2]) -> Option<BoundingCircle2d> {
             }
         }
     }
-    let center = disk.center.narrow();
+    let center = narrow(disk.center);
     let radius = narrow_up_f32(sqrt_f64(
         points
             .iter()
-            .map(|&p| wide(center).sub(wide(p)).norm2())
+            .map(|&p| (wide(center) - wide(p)).length_squared())
             .fold(0., max_f64),
     ));
     (center.is_finite() && radius.is_finite()).then_some(Circle2d { center, radius })
@@ -200,17 +196,17 @@ pub fn oriented_bounding_box_2d(points: &[Vec2]) -> Option<Obb2d> {
             half_extents: Vec2::ZERO,
         });
     }
-    let at = |i: usize| wide(h[i % n]).sub(o);
+    let at = |i: usize| wide(h[i % n]) - o;
     let mut support = [0; 4];
     let mut best = f64::INFINITY;
     let mut center = Vec2::ZERO;
     let mut axis = Vec2::X;
     for i in 0..n {
-        let e = at(i + 1).sub(at(i));
-        let u = e.scale(1. / sqrt_f64(e.norm2()));
+        let e = at(i + 1) - at(i);
+        let u = e * (1. / sqrt_f64(e.length_squared()));
         let v = DVec2::new(-u.y, u.x);
         let mut d = [0.; 4];
-        for (j, a) in [u, v, u.scale(-1.), v.scale(-1.)].into_iter().enumerate() {
+        for (j, a) in [u, v, u * -1., v * -1.].into_iter().enumerate() {
             let k = &mut support[j];
             if i == 0 {
                 for l in 1..n {
@@ -227,11 +223,8 @@ pub fn oriented_bounding_box_2d(points: &[Vec2]) -> Option<Obb2d> {
         let area = (d[0] + d[2]) * (d[1] + d[3]);
         if area < best {
             best = area;
-            axis = u.narrow();
-            center = o
-                .add(u.scale((d[0] - d[2]) * 0.5))
-                .add(v.scale((d[1] - d[3]) * 0.5))
-                .narrow()
+            axis = narrow(u);
+            center = narrow(o + u * ((d[0] - d[2]) * 0.5) + v * ((d[1] - d[3]) * 0.5))
         }
     }
     let axis_y = Vec2::new(-axis.y, axis.x).flush_subnormal();
@@ -239,7 +232,7 @@ pub fn oriented_bounding_box_2d(points: &[Vec2]) -> Option<Obb2d> {
         narrow_up_f32(
             points
                 .iter()
-                .map(|&p| wide(p).sub(wide(center)).dot(wide(a)).abs())
+                .map(|&p| (wide(p) - wide(center)).dot(wide(a)).abs())
                 .fold(0., max_f64),
         )
     };

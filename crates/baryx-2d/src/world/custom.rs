@@ -9,7 +9,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 pub use baryx_core::extension::{ConstraintRow, ConstraintStageContext, UserConstraint};
 use baryx_core::graph::SolverOwner;
-use baryx_foundation::binary::{BinaryLimits, BinaryReader, BinaryWriter};
+use baryx_foundation::binary::{BinaryBudget, BinaryReader, BinaryWriter};
 use baryx_foundation::math::clamp_f32;
 use core::any::Any;
 
@@ -37,9 +37,7 @@ pub fn solve_tgs_row(row: &mut ConstraintRow, velocity: f32, use_bias: bool) -> 
     next - old
 }
 
-/// Stable registration key for a [`CustomConstraint2d`] block. Never reused along one timeline.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, Hash)]
-pub struct UserConstraintId(pub(super) u64);
+pub use baryx_core::UserConstraintId;
 
 /// Registry-backed 2D K-body custom constraint mirroring `baryx_3d::UserConstraint3d`.
 ///
@@ -313,7 +311,7 @@ impl Custom2d {
         h.push_u64(self.next);
         h.push_u64(self.blocks.len() as u64);
         for b in &self.blocks {
-            h.push_u64(b.id.0);
+            h.push_u64(b.id.raw());
             h.push_u32(b.ordinal);
             h.push_u64(b.object.bodies().len() as u64);
             for id in b.object.bodies() {
@@ -577,7 +575,7 @@ impl Custom2d {
                 continue;
             }
             let is_ground = b.owners.len() == 1 || b.ends.iter().any(|e| !e.dynamic);
-            self.order.push((is_ground, b.ordinal, b.id.0, index));
+            self.order.push((is_ground, b.ordinal, b.id.raw(), index));
         }
         self.order.sort_unstable();
         for &(_, _, _, index) in &self.order {
@@ -775,7 +773,7 @@ impl Custom2d {
             codec.validate_payload(&payload)?;
             w.u32(codec.codec_id())?;
             w.u32(codec.schema_version())?;
-            w.u64(b.id.0)?;
+            w.u64(b.id.raw())?;
             w.u32(b.ordinal)?;
             w.u64(b.object.bodies().len() as u64)?;
             for id in b.object.bodies() {
@@ -808,16 +806,13 @@ impl Custom2d {
 
     pub(in crate::world) fn decode_binary(
         r: &mut BinaryReader<'_>,
-        limits: BinaryLimits,
+        budget: &mut BinaryBudget,
         reg: &CustomConstraintRegistry2d,
         world: &World2d,
     ) -> Result<Self, PhysicsError> {
+        let limits = budget.limits();
         let next = r.u64()?;
-        let n = r.limited_records(
-            baryx_foundation::BinaryLimitKind::Joints,
-            limits.max_joints,
-            60,
-        )?;
+        let n = r.budget_records(budget, baryx_foundation::BinaryLimitKind::Joints, 60)?;
         let mut blocks = Vec::new();
         blocks
             .try_reserve(n)
@@ -829,12 +824,12 @@ impl Custom2d {
                 .iter()
                 .find(|x| (x.codec_id(), x.schema_version()) == key)
                 .ok_or(PhysicsError::BinaryCapabilityMissing)?;
-            let id = UserConstraintId(r.u64()?);
+            let id = UserConstraintId::from_raw(r.u64()?);
             let ordinal = r.u32()?;
-            if id.0 >= next
+            if id.raw() >= next
                 || blocks
                     .last()
-                    .is_some_and(|b: &CustomBlock2d| b.id.0 >= id.0)
+                    .is_some_and(|b: &CustomBlock2d| b.id.raw() >= id.raw())
             {
                 return Err(PhysicsError::BinaryMalformed);
             }
@@ -1081,7 +1076,6 @@ impl World2d {
         &mut self,
         object: T,
     ) -> Result<UserConstraintId, PhysicsError> {
-        self.reject_if_stepping()?;
         let count = object.row_count();
         if !(1..=MAX_USER_CONSTRAINT_ROWS_2D).contains(&count) {
             return Err(PhysicsError::InvalidParameter);
@@ -1111,8 +1105,11 @@ impl World2d {
             &mut owners,
         )?;
 
-        let id = UserConstraintId(self.custom.next);
-        let next = id.0.checked_add(1).ok_or(PhysicsError::CapacityExceeded)?;
+        let id = UserConstraintId::from_raw(self.custom.next);
+        let next = id
+            .raw()
+            .checked_add(1)
+            .ok_or(PhysicsError::CapacityExceeded)?;
         for &bid in bodies {
             self.wake_body_internal(bid.index as usize);
         }
@@ -1135,7 +1132,6 @@ impl World2d {
 
     /// Removes a previously registered [`CustomConstraint2d`] block and invokes `on_removed`.
     pub fn remove_custom_constraint(&mut self, id: UserConstraintId) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         let pos = self
             .custom
             .blocks
@@ -1166,14 +1162,10 @@ impl World2d {
     }
 
     /// Mutably borrows a live registered [`CustomConstraint2d`] by ID and concrete type.
-    /// Returns `None` while a pull-model step is in progress.
     pub fn custom_constraint_mut<T: CustomConstraint2d + 'static>(
         &mut self,
         id: UserConstraintId,
     ) -> Option<&mut T> {
-        if self.pull_step.is_active() {
-            return None;
-        }
         self.custom
             .blocks
             .iter_mut()

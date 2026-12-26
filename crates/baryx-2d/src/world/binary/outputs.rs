@@ -94,8 +94,9 @@ pub(super) fn decode(
     bytes: &[u8],
     world: &mut World2d,
     _f64_world: bool,
-    limits: BinaryLimits,
+    budget: &BinaryBudget,
 ) -> Result<Hybrid, PhysicsError> {
+    let limits = budget.limits();
     let mut r = BinaryReader::new(bytes);
     world.epoch = r.u64()?;
     world.epoch_kind = if read_bool(&mut r)? {

@@ -130,9 +130,10 @@ pub(super) fn encode(
 pub(super) fn decode(
     bytes: &[u8],
     world: &mut World2d,
-    limits: BinaryLimits,
+    budget: &BinaryBudget,
     f64_world: bool,
 ) -> Result<Vec<DVec2>, PhysicsError> {
+    let limits = budget.limits();
     let mut r = BinaryReader::new(bytes);
     let slots = r.limited_records(BinaryLimitKind::Bodies, limits.max_bodies, 16)?;
     if slots != world.body_ids.high_water_mark() {

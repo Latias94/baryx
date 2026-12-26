@@ -8,7 +8,6 @@ impl World2d {
         &mut self,
         desc: impl Into<BreakableJointDesc2d>,
     ) -> Result<JointId, PhysicsError> {
-        self.reject_if_stepping()?;
         let desc = desc.into();
         desc.validate_limits()?;
         if desc.body_a == desc.body_b
@@ -61,7 +60,6 @@ impl World2d {
 
     /// Destroys a previously created joint.
     pub fn destroy_joint(&mut self, joint_id: JointId) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         if !self.joint_ids.is_valid(joint_id.index, joint_id.generation) {
             return Err(PhysicsError::InvalidHandle);
         }

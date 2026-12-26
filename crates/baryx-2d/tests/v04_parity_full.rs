@@ -500,12 +500,19 @@ fn oracle_explode_2d_radial_symmetry_and_static_occlusion() {
     .unwrap();
     wo.sync_queries();
 
-    let mut blast = ExplosionDesc2d::new(Vec2::ZERO, 2.0, 4.0, 12.0);
-    blast.occlusion = true;
+    // Default `ExplosionDesc2d::new` enables static occlusion (matching 3D).
+    let blast = ExplosionDesc2d::new(Vec2::ZERO, 2.0, 4.0, 12.0);
+    assert!(blast.occlusion);
     let count = wo.explode(blast).unwrap();
     assert_eq!(count, 1);
     assert_eq!(wo.body_velocity(shielded).unwrap().0, Vec2::ZERO);
     assert!(wo.body_velocity(exposed).unwrap().0.x < -1.0);
+
+    // Explicitly disabling occlusion lets the blast pass through the wall.
+    let mut unoccluded = ExplosionDesc2d::new(Vec2::ZERO, 2.0, 4.0, 12.0);
+    unoccluded.occlusion = false;
+    assert_eq!(wo.explode(unoccluded).unwrap(), 2);
+    assert!(wo.body_velocity(shielded).unwrap().0.x > 1.0);
 }
 
 #[test]
@@ -1419,28 +1426,21 @@ fn layer2_pull_step_0bit_parity_and_simd_worker_invariance() {
         "CustomConstraint2d VelocityServo2d vx = {servo_vx} vs 3.0"
     );
 
-    // 2. Pull-model `begin_step` / `continue_step` matches `step` 0-bit across batch sizes [1, 2, 4, 64].
+    // 2. Pull-model `begin_step` / `continue_step_batched` / `finish_step` matches `step` 0-bit
+    // across batch sizes [1, 2, 4, 64].
     for &batch_size in &[1usize, 2, 4, 64] {
         let (mut pw, _, sw) = build_rich_v04_world(SimdMode::Auto);
         for _ in 0..30 {
             pw.apply_wind(sw, wind).unwrap();
-            pw.begin_step(DT).unwrap();
-            assert!(pw.is_step_in_progress());
-            // Re-entrant step/begin_step while active must fail cleanly.
-            assert_eq!(pw.begin_step(DT), Err(PhysicsError::InvalidParameter));
-            assert_eq!(pw.step_default(DT), Err(PhysicsError::InvalidParameter));
+            let mut step = pw.begin_step(DT).unwrap();
+            assert_eq!(step.stage_count(), 5);
             let mut batches = 0usize;
-            loop {
+            while step.continue_step_batched(batch_size).unwrap() {
                 batches += 1;
-                match pw.continue_step(batch_size).unwrap() {
-                    StepStatus2d::InProgress { units_executed, .. } => {
-                        assert!(units_executed >= 1 && units_executed <= batch_size);
-                    }
-                    StepStatus2d::Complete => break,
-                }
             }
-            assert!(!pw.is_step_in_progress());
+            assert!(step.is_complete());
             assert!(batches >= 5);
+            step.finish_step().unwrap();
         }
         assert_eq!(
             pw.canonical_digest(DigestMode::ExactInternal).unwrap(),
@@ -1471,8 +1471,11 @@ fn layer2_pull_step_0bit_parity_and_simd_worker_invariance() {
     let sched4 = ScopedThreadScheduler::new(4);
     for _ in 0..30 {
         mpw.apply_wind(sw, wind).unwrap();
-        mpw.begin_step(DT).unwrap();
-        while mpw.continue_step_with_scheduler(2, &sched4).unwrap() != StepStatus2d::Complete {}
+        let mut step = mpw
+            .begin_step_with_options(DT, &sched4, &AllowAllContactFilter, None)
+            .unwrap();
+        while step.continue_step_batched(2).unwrap() {}
+        step.finish_step().unwrap();
     }
     assert_eq!(
         mpw.canonical_digest(DigestMode::ExactInternal).unwrap(),
@@ -1578,8 +1581,9 @@ fn layer3_far_origin_world2d_f64_wheel_chain_explode_wind_kinematic_and_pull_ste
             };
             w.set_body_target_transform(elev, target, DT).unwrap();
             if use_pull {
-                w.begin_step(DT).unwrap();
-                while w.continue_step(2).unwrap() != StepStatus2d::Complete {}
+                let mut step = w.begin_step(DT).unwrap();
+                while step.continue_step_batched(2).unwrap() {}
+                step.finish_step().unwrap();
             } else {
                 w.step(DT, &InlineScheduler).unwrap();
             }

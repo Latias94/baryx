@@ -111,15 +111,7 @@ pub struct BuoyancyResult2d<P = Vec2> {
     pub relative_center_of_buoyancy: Vec2,
 }
 
-/// How a host fluid sample interacts with a parked island.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BuoyancyWakePolicy {
-    /// Leave equilibrated bodies parked until their environment changes.
-    #[default]
-    PreserveSleep,
-    /// Wake a submerged body after a change of level or current.
-    Wake,
-}
+pub use baryx_core::BuoyancyWakePolicy;
 
 fn narrow(v: DVec2) -> Vec2 {
     v.sub_to_f32(DVec2::ZERO).flush_subnormal()
@@ -230,7 +222,6 @@ impl World2d {
         wake: BuoyancyWakePolicy,
         quadratic_drag: f32,
     ) -> Res<BuoyancyResult2d<P>> {
-        self.reject_if_stepping()?;
         surface.validate()?;
         finite(
             dt.is_finite()

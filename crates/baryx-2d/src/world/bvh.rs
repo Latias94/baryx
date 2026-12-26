@@ -1,11 +1,11 @@
 //! Flat, allocation-free-in-steady-state incremental 4-wide 2D BVH (`DynamicBvh4_2d`).
 //!
 //! Built directly on [`Bvh4Node2d`] and [`Bvh4Leaf2d`] with:
-//! - 8-bin SAH construction and perimeter-ratio SAH rebalance watchdog (`M3-P1-9`),
+//! - 8-bin SAH construction and perimeter-ratio SAH rebalance watchdog,
 //! - O(k log N) incremental leaf refitting on fat-AABB escape,
-//! - scale-invariant `f64`-slab raycast traversal for both `f32` and conservative `f64` origins
-//!   (`M4-P0-5`, `M4-P1-7`), and
-//! - zero-allocation best-first squared-distance `project_point` traversal (`M4-P1-6`).
+//! - scale-invariant `f64`-slab raycast traversal for both `f32` and conservative `f64` origins,
+//!   and
+//! - zero-allocation best-first squared-distance `project_point` traversal.
 
 use alloc::vec::Vec;
 use baryx_foundation::bvh::{
@@ -263,7 +263,7 @@ impl DynamicBvh4_2d {
     }
 
     /// Scale-invariant, `f64`-slab ray traversal supporting both exact `f32` rays (`rel_pad == 0.0`)
-    /// and conservatively padded `f64`-origin rays (`M4-P0-5`, `M4-P1-7`).
+    /// and conservatively padded `f64`-origin rays.
     ///
     /// `leaf_eval(leaf, entry_t, current_limit)` returns `Some(new_limit)` whenever a closer hit
     /// tightens the traversal distance bound.
@@ -384,7 +384,7 @@ impl DynamicBvh4_2d {
         }
     }
 
-    /// Best-first bounded squared-distance traversal for `project_point` (`M4-P1-6`),
+    /// Best-first bounded squared-distance traversal for `project_point`,
     /// pruning subtrees whose padded AABB lies farther than the current best squared distance.
     ///
     /// `leaf_eval(leaf, current_best_d2)` returns `Some(new_d2)` when the leaf improves the bound.

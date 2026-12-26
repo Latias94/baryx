@@ -1,5 +1,5 @@
 //! Continuous convex queries and moving-body seam filtering.
-use crate::precision::{Vector64, wide};
+use crate::precision::{narrow, wide};
 use crate::{FeatureId, Manifold2d, Shape2d, collide_shapes_2d};
 use alloc::vec::Vec;
 use baryx_foundation::{
@@ -204,7 +204,7 @@ pub fn solve_planes_2d(planes: &[ConstraintPlane2d], velocity: Vec2, max_velocit
             .filter_map(|p| {
                 let n = wide(p.normal);
                 let scale = max_f64(n.x.abs(), n.y.abs());
-                (scale > 0.).then(|| (n.scale(1. / scale), p.offset as f64 / scale))
+                (scale > 0.).then(|| (n * (1. / scale), p.offset as f64 / scale))
             })
     };
     let input = wide(velocity);
@@ -229,7 +229,7 @@ pub fn solve_planes_2d(planes: &[ConstraintPlane2d], velocity: Vec2, max_velocit
                     if deficit > 32. * f64::EPSILON * magnitude {
                         return;
                     }
-                    v = v.add(n.scale(deficit / n.norm2()));
+                    v += n * (deficit / n.length_squared());
                     repaired = true;
                     nudged = true;
                 }
@@ -249,7 +249,7 @@ pub fn solve_planes_2d(planes: &[ConstraintPlane2d], velocity: Vec2, max_velocit
                 }
             }
         }
-        let d = v.sub(input).norm2();
+        let d = (v - input).length_squared();
         if d < cost {
             best = v;
             cost = d;
@@ -257,10 +257,10 @@ pub fn solve_planes_2d(planes: &[ConstraintPlane2d], velocity: Vec2, max_velocit
     };
     for (i, (n, h)) in constraints().enumerate() {
         // Build the tangent component directly to avoid cancellation near rest.
-        let tangent = DVec2::new(-n.y, n.x).scale(n.cross(input));
-        consider(tangent.add(n.scale(h)).scale(1. / n.norm2()));
+        let tangent = DVec2::new(-n.y, n.x) * n.perp_dot(input);
+        consider((tangent + n * h) * (1. / n.length_squared()));
         for (m, k) in constraints().take(i) {
-            let det = n.cross(m);
+            let det = n.perp_dot(m);
             if det != 0. {
                 consider(DVec2::new(
                     (h * m.y - k * n.y) / det,
@@ -274,7 +274,7 @@ pub fn solve_planes_2d(planes: &[ConstraintPlane2d], velocity: Vec2, max_velocit
     }
     // Nearest rounding can put a boundary solution just outside a wall.
     // Prefer a feasible corner of its f32 rounding cell (or 1-ULP ring) when one exists.
-    let mut rounded = best.narrow().min(cap).max(-cap).flush_subnormal();
+    let mut rounded = narrow(best).min(cap).max(-cap).flush_subnormal();
     let feasible = |v: Vec2| {
         v.is_finite()
             && abs_f32(v.x) <= cap.x
@@ -291,7 +291,7 @@ pub fn solve_planes_2d(planes: &[ConstraintPlane2d], velocity: Vec2, max_velocit
         for x in [lo_x, hi_x] {
             for y in [lo_y, hi_y] {
                 let v = Vec2::new(x, y).flush_subnormal();
-                let diff = wide(v).sub(best).norm2();
+                let diff = (wide(v) - best).length_squared();
                 if diff < error && feasible(v) {
                     rounded = v;
                     error = diff;
@@ -305,7 +305,7 @@ pub fn solve_planes_2d(planes: &[ConstraintPlane2d], velocity: Vec2, max_velocit
             for x in xs {
                 for y in ys {
                     let v = Vec2::new(x, y).flush_subnormal();
-                    let diff = wide(v).sub(best).norm2();
+                    let diff = (wide(v) - best).length_squared();
                     if diff < error && feasible(v) {
                         rounded = v;
                         error = diff;
@@ -465,23 +465,23 @@ fn segment_intersection(
     tb: Transform2,
 ) -> Manifold2d {
     let x = wide(ta.q.rotate(a.a));
-    let y = wide(tb.p).sub(wide(ta.p)).add(wide(tb.q.rotate(b.a)));
-    let u = wide(ta.q.rotate(a.b)).sub(x);
-    let v = wide(tb.q.rotate(b.b)).sub(wide(tb.q.rotate(b.a)));
-    let d = y.sub(x);
-    let det = u.cross(v);
+    let y = wide(tb.p) - wide(ta.p) + wide(tb.q.rotate(b.a));
+    let u = wide(ta.q.rotate(a.b)) - x;
+    let v = wide(tb.q.rotate(b.b)) - wide(tb.q.rotate(b.a));
+    let d = y - x;
+    let det = u.perp_dot(v);
     let unit = 0.0..=1.0;
     let t = if det != 0. {
-        if !unit.contains(&(d.cross(u) / det)) {
+        if !unit.contains(&(d.perp_dot(u) / det)) {
             return Manifold2d::default();
         }
-        d.cross(v) / det
+        d.perp_dot(v) / det
     } else {
-        if d.cross(u) != 0. {
+        if d.perp_dot(u) != 0. {
             return Manifold2d::default();
         }
-        let t0 = d.dot(u) / u.norm2();
-        let t1 = d.add(v).dot(u) / u.norm2();
+        let t0 = d.dot(u) / u.length_squared();
+        let t1 = (d + v).dot(u) / u.length_squared();
         if max_f64(t0, t1) < 0. {
             return Manifold2d::default();
         }
@@ -490,15 +490,15 @@ fn segment_intersection(
     if !unit.contains(&t) {
         return Manifold2d::default();
     }
-    let p = x.add(u.scale(t));
+    let p = x + u * t;
     let mut m = Manifold2d {
-        normal: -perp(v.narrow()).normalize_or_zero(),
+        normal: -perp(narrow(v)).normalize_or_zero(),
         point_count: 1,
         ..Default::default()
     };
-    m.points[0].local_anchor_a = ta.q.inv_rotate(p.narrow());
-    m.points[0].local_anchor_b = tb.q.inv_rotate(p.sub(wide(tb.p).sub(wide(ta.p))).narrow());
-    m.points[0].point = wide(ta.p).add(p).narrow();
+    m.points[0].local_anchor_a = ta.q.inv_rotate(narrow(p));
+    m.points[0].local_anchor_b = tb.q.inv_rotate(narrow(p - (wide(tb.p) - wide(ta.p))));
+    m.points[0].point = narrow(wide(ta.p) + p);
     m
 }
 /// Tests touching or penetration, respecting chain sidedness.
@@ -675,7 +675,7 @@ pub fn cast_shape_about_2d(
         d,
         angle,
         b,
-        wide(target.p).sub(wide(start.p)),
+        wide(target.p) - wide(start.p),
         target.q,
         Vec2::ZERO,
         0.,
@@ -745,9 +745,9 @@ pub fn cast_relative_2d(
     let mut last = None;
     const EPS: f32 = 4.0e-6;
     for _ in 0..iterations.min(4096) {
-        let shift = motion.scale(time);
-        let origin = wide(start.p).add(shift);
-        let relative = offset.sub(shift);
+        let shift = motion * time;
+        let origin = wide(start.p) + shift;
+        let relative = offset - shift;
         let mut ta = Transform2 {
             p: Vec2::ZERO,
             q: if angle == 0. || time == 0. {
@@ -769,7 +769,7 @@ pub fn cast_relative_2d(
         let target_core = Core::new(b, target_local);
         let tb = Transform2 {
             q,
-            p: relative.add(wide(target_local.p)).narrow(),
+            p: narrow(relative + wide(target_local.p)),
         };
         let ca = Core::new(a, ta);
         let (mut gap, mut n, mut x, mut y) = ca.separate(&Core::new(b, tb));
@@ -784,7 +784,7 @@ pub fn cast_relative_2d(
         if gap <= EPS && !rejected {
             let m = collide_shapes_2d(a, ta, b, tb, EPS * 2.);
             let relative_speed =
-                |x: Vec2| d + perp(x) * angle - perp(x - relative.narrow()) * target_angle;
+                |x: Vec2| d + perp(x) * angle - perp(x - narrow(relative)) * target_angle;
             let speed = |anchor| (-m.normal).dot(relative_speed(world(ta, anchor)));
             if let Some(p) = m.points().iter().min_by(|p, q| {
                 let initial = if time == 0. {
@@ -873,8 +873,8 @@ pub fn cast_relative_2d(
             target_id: 0,
             translation: (angle == 0.).then_some(d),
             fraction: flush_subnormal_f32(narrow_down_f32(time)),
-            witness_query: origin.add(wide(x)).narrow(),
-            witness_target: origin.add(wide(y)).narrow(),
+            witness_query: narrow(origin + wide(x)),
+            witness_target: narrow(origin + wide(y)),
             contact_normal: n.flush_subnormal(),
             surface_normal: surface.flush_subnormal(),
             separation: flush_subnormal_f32(gap),
@@ -905,7 +905,7 @@ pub fn cast_relative_2d(
             // Evaluate the support plane before adding the relative translation
             // or rounding either skin. (1+|n|^2)/2 bounds |n| from above.
             let axis = wide(n);
-            let len = (1. + axis.norm2()) * 0.5;
+            let len = (1. + axis.length_squared()) * 0.5;
             let near = ca
                 .points()
                 .iter()

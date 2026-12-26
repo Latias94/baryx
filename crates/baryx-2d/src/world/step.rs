@@ -28,9 +28,6 @@ impl World2d {
         hooks: Option<&dyn PhysicsHooks2d>,
         mut positions: Option<WorldPositions<'_>>,
     ) -> Result<(), PhysicsError> {
-        if self.pull_step.is_active() {
-            return Err(PhysicsError::InvalidParameter);
-        }
         if !dt.is_finite() || !self.gravity.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -249,7 +246,7 @@ impl World2d {
         self.update_contacts_narrowphase(filter, scheduler)?;
         // A new impact or withdrawn support can wake a whole component. Rejoin the previous
         // sorted table before rebuilding manifolds so warm starts, hooks (cached per pair),
-        // and BVH coherence survive across wake retries (`M3-P1-7`).
+        // and BVH coherence survive across wake retries.
         loop {
             if let Some(hooks) = hooks {
                 self.modify_contacts(hooks)?;

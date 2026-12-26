@@ -1,7 +1,7 @@
 //! Near-first traversal for live collector limits and nearest-boundary pruning.
 use crate::{
     PointProjection2d, QueryCollector2d, QueryHit2d,
-    precision::{Vector64, outward, wide},
+    precision::{outward, wide},
 };
 use alloc::vec::Vec;
 use baryx_foundation::{
@@ -182,7 +182,7 @@ impl Query {
             }
             Self::Ray(r) => {
                 let o = wide(r.origin);
-                let e = o.add(wide(r.dir).scale(limit.into()));
+                let e = o + wide(r.dir) * f64::from(limit);
                 (
                     Vec2::new(narrow_down_f32(e.x), narrow_down_f32(e.y)).min(r.origin),
                     Vec2::new(narrow_up_f32(e.x), narrow_up_f32(e.y)).max(r.origin),
@@ -195,7 +195,9 @@ impl Query {
         match self {
             Self::Ray(r) => slab(b, r.origin, wide(r.dir), f64::INFINITY)
                 .map_or(f32::INFINITY, |(lo, _)| lo as f32),
-            Self::Point(p) => sqrt_f64(wide(p).sub(wide(p.max(b.min).min(b.max))).norm2()) as f32,
+            Self::Point(p) => {
+                sqrt_f64((wide(p) - wide(p.max(b.min).min(b.max))).length_squared()) as f32
+            }
         }
     }
 }

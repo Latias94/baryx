@@ -158,7 +158,6 @@ impl World2d {
         id: ShapeId,
         mut surface: Option<OneWaySurface2d>,
     ) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         if !self.shape_ids.is_valid(id.index, id.generation) {
             return Err(PhysicsError::InvalidHandle);
         }
@@ -205,7 +204,6 @@ impl World2d {
         body: BodyId,
         surface: ShapeId,
     ) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         if !self.body_ids.is_valid(body.index, body.generation)
             || !self.shape_ids.is_valid(surface.index, surface.generation)
         {

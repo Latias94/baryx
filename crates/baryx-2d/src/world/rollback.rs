@@ -60,67 +60,7 @@ pub(super) struct SyncPublication {
 
 impl World2d {
     /// Captures a Two-Tier CoW rollback snapshot in-place into `dst` (**0 steady-state allocations**).
-    /// While a pull-model step is in progress, captures the exact committed pre-step state.
     pub fn capture_snapshot(&self, dst: &mut World2dSnapshot) {
-        if self.pull_step.is_active() {
-            let t = &self.trial;
-            dst.valid = true;
-            dst.bvh_dirty = (
-                t.publication.static_bvh_dirty,
-                t.publication.sleeping_bvh_dirty,
-                t.publication.awake_bvh_dirty,
-            );
-            if self.extensions.has_blocks() {
-                dst.extensions.clone_from(&t.payloads);
-            } else {
-                self.extensions.capture(&mut dst.extensions);
-            }
-            t.custom.copy_to(&mut dst.custom);
-            dst.ignored.clone_from(&self.ignored);
-            dst.step_index = t.publication.step_index;
-            dst.prev_substep_h = t.publication.prev_substep_h;
-            dst.gravity = self.gravity;
-            dst.config = self.config;
-            dst.body_slots.restore_from(&self.body_slots);
-            dst.body_user_data.restore_from(&self.body_user_data);
-            self.body_ids.copy_into(&mut dst.body_ids);
-            self.shape_ids.copy_into(&mut dst.shape_ids);
-            self.joint_ids.copy_into(&mut dst.joint_ids);
-            dst.compounds.clone_from(&self.compounds);
-
-            dst.bodies.clear();
-            dst.bodies.extend_from_slice(&self.bodies);
-            for &(i, v) in self.undo.bodies.iter().rev() {
-                dst.bodies[i] = v;
-            }
-            dst.targets.clone_from(&self.targets);
-            if !Arc::ptr_eq(&dst.shape_revision, &self.shape_revision) {
-                dst.shapes.clone_from(&self.shapes);
-                dst.shape_revision.clone_from(&self.shape_revision);
-            }
-            dst.joints.clear();
-            dst.joints.extend_from_slice(&self.joints);
-            for &(i, v) in self.undo.joints.iter().rev() {
-                dst.joints[i] = v;
-            }
-            dst.passages.clone_from(&t.passages);
-            dst.latches.clone_from(&t.latches);
-            dst.active.clone_from(&t.active);
-            dst.unstepped_start_asleep
-                .clone_from(&t.unstepped_start_asleep);
-            let sleeping = if self.undo.saved_parked {
-                &self.undo.parked
-            } else {
-                &self.sleeping_contacts
-            };
-            self.copy_live_contacts(&mut dst.sleeping_contacts, sleeping);
-            dst.changed_statics.clone_from(&t.changed_statics);
-            self.copy_live_contacts(&mut dst.contacts, &t.contacts);
-            dst.pending_lifecycle_events.copy_from(&t.pending);
-            dst.pending_lifecycle_events.sort_canonical();
-            t.islands.copy_into(&mut dst.islands);
-            return;
-        }
         dst.valid = true;
         dst.bvh_dirty = (
             self.static_bvh_dirty,
@@ -172,7 +112,6 @@ impl World2d {
         &mut self,
         run: impl FnOnce(&mut Self) -> Result<T, E>,
     ) -> Result<T, E> {
-        self.reject_if_stepping()?;
         let mut before = World2dSnapshot::default();
         self.capture_snapshot(&mut before);
         let publication = self.sync_publication();
@@ -238,14 +177,8 @@ impl World2d {
         if !snapshot.valid {
             return Err(PhysicsError::InvalidHandle);
         }
-        if let Err(e) = self.extensions.restore(&snapshot.extensions) {
-            if self.pull_step.is_active() && self.extensions.has_blocks() {
-                self.extensions.rehydrate_staging(&self.trial.payloads);
-            }
-            return Err(e);
-        }
+        self.extensions.restore(&snapshot.extensions)?;
         snapshot.custom.copy_to(&mut self.custom);
-        self.pull_step.reset();
         self.undo.recording = false;
         self.dense.clear();
         self.solver_scratch.body_to_encoded.clear();

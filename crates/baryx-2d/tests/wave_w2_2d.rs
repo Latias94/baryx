@@ -27,9 +27,9 @@ fn circle_desc(r: f32) -> ShapeDesc2d {
 }
 
 fn step_pull(w: &mut World2d, dt: f32, max_units: usize) -> Result<(), PhysicsError> {
-    w.begin_step(dt)?;
-    while w.continue_step(max_units)? != StepStatus2d::Complete {}
-    Ok(())
+    let mut step = w.begin_step(dt)?;
+    while step.continue_step_batched(max_units)? {}
+    step.finish_step()
 }
 
 // ============================================================================
@@ -266,26 +266,26 @@ impl CustomConstraint2d for QuarantineTriggerCustom {
 }
 
 // ============================================================================
-// Finding 1 [P0]: 2D Pull-Step read-only progress, mid-step mutation guards,
-// committed snapshot/clone, cancel_step, solver scratch clear, StepTrial parity
+// Finding 1 [P0]: 2D Pull-Step RAII borrow guard, progress inspection,
+// drop-rollback, split()/poll_batch execution, abort rejection, StepTrial parity
 // ============================================================================
 
 #[test]
-fn w2_01_pull_step_progress_guards_committed_snapshot_clone_and_cancel() {
+fn w2_01_pull_step_raii_progress_drop_rollback_split_and_f64_parity() {
     let mut w = World2d::new();
     let ground = w
         .create_body(BodyDesc2d::static_at(Vec2::new(0.0, -0.5)))
         .unwrap();
-    let gs = w.attach_shape(ground, box_desc(20.0, 0.5)).unwrap();
+    let _gs = w.attach_shape(ground, box_desc(20.0, 0.5)).unwrap();
     let b = w
         .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 1.5)))
         .unwrap();
-    let bs = w.attach_shape(b, box_desc(0.5, 0.5)).unwrap();
+    let _bs = w.attach_shape(b, box_desc(0.5, 0.5)).unwrap();
     let k = w
         .create_body(BodyDesc2d::kinematic_at(Vec2::new(5.0, 1.0)))
         .unwrap();
     w.attach_shape(k, circle_desc(0.3)).unwrap();
-    let j = w
+    let _j = w
         .create_joint(JointDesc2d::distance(
             ground,
             b,
@@ -294,14 +294,14 @@ fn w2_01_pull_step_progress_guards_committed_snapshot_clone_and_cancel() {
             2.0,
         ))
         .unwrap();
-    let cid = w
+    let _cid = w
         .register_custom_constraint(SimplePushCustom {
             bodies: [b],
             support: None,
             force_y: 1.0,
         })
         .unwrap();
-    let chain = w
+    let _chain = w
         .attach_chain(
             ground,
             &ChainDesc2d::open(vec![Vec2::new(-10.0, -2.0), Vec2::new(10.0, -2.0)]),
@@ -311,187 +311,103 @@ fn w2_01_pull_step_progress_guards_committed_snapshot_clone_and_cancel() {
     // Advance one tick so previous events/moves exist.
     w.step_default(DT).unwrap();
 
-    assert_eq!(w.step_progress(), StepProgress2d::default());
-    assert_eq!(w.pull_step_stage(), 0);
-    assert_eq!(w.pull_step_stage_count(), 0);
-
     let pre_digest = w.canonical_digest(DigestMode::ExactInternal).unwrap();
     let pre_moves = w.moved_bodies().to_vec();
-    let mut pre_snap = World2dSnapshot::default();
-    w.capture_snapshot(&mut pre_snap);
-
-    w.begin_step(DT).unwrap();
-    assert!(w.is_step_in_progress());
-    assert_eq!(w.pull_step_stage_count(), 5);
-    assert_eq!(w.pull_step_stage(), 0);
-    assert!(!w.step_progress().complete && !w.step_progress().aborted);
-
-    // Advance through stages 0, 1, 2, and half of stage 3 (substeps).
-    for expected_stage in [1usize, 2, 3] {
-        let st = w.continue_step(1).unwrap();
-        assert!(matches!(st, StepStatus2d::InProgress { .. }));
-        assert_eq!(w.pull_step_stage(), expected_stage);
-    }
-    let st = w.continue_step(1).unwrap();
-    assert!(matches!(st, StepStatus2d::InProgress { .. }));
-
-    // Mid-step: every mutator & binary codec MUST reject cleanly with InvalidParameter,
-    // and custom_constraint_mut must return None.
-    assert_eq!(
-        w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)),
-        Err(PhysicsError::InvalidParameter)
-    );
-    assert_eq!(w.destroy_body(b), Err(PhysicsError::InvalidParameter));
-    assert_eq!(
-        w.attach_shape(b, circle_desc(0.2)),
-        Err(PhysicsError::InvalidParameter)
-    );
-    assert_eq!(w.detach_shape(bs), Err(PhysicsError::InvalidParameter));
-    assert_eq!(
-        w.replace_shape(bs, circle_desc(0.4)),
-        Err(PhysicsError::InvalidParameter)
-    );
-    assert_eq!(
-        w.create_joint(JointDesc2d::filter(ground, b)),
-        Err(PhysicsError::InvalidParameter)
-    );
-    assert_eq!(w.destroy_joint(j), Err(PhysicsError::InvalidParameter));
-    assert_eq!(
-        w.set_body_transform(b, Transform2::IDENTITY),
-        Err(PhysicsError::InvalidParameter)
-    );
-    assert_eq!(
-        w.set_body_velocity(b, Vec2::X, 1.0),
-        Err(PhysicsError::InvalidParameter)
-    );
-    assert_eq!(
-        w.apply_force(b, Vec2::Y),
-        Err(PhysicsError::InvalidParameter)
-    );
-    assert_eq!(
-        w.apply_impulse(b, Vec2::Y),
-        Err(PhysicsError::InvalidParameter)
-    );
-    assert_eq!(
-        w.set_config(SolverConfig::default()),
-        Err(PhysicsError::InvalidParameter)
-    );
-    assert_eq!(
-        w.set_gravity(Vec2::ZERO),
-        Err(PhysicsError::InvalidParameter)
-    );
-    assert_eq!(w.shift_origin(Vec2::X), Err(PhysicsError::InvalidParameter));
-    assert_eq!(
-        w.register_custom_constraint(SimplePushCustom {
-            bodies: [b],
-            support: None,
-            force_y: 0.0,
-        }),
-        Err(PhysicsError::InvalidParameter)
-    );
-    assert_eq!(
-        w.remove_custom_constraint(cid),
-        Err(PhysicsError::InvalidParameter)
-    );
-    assert!(w.custom_constraint_mut::<SimplePushCustom>(cid).is_none());
-    let mut bin = Vec::new();
-    assert_eq!(
-        w.encode_binary_state(&mut bin),
-        Err(PhysicsError::InvalidParameter)
-    );
-    assert_eq!(
-        w.decode_binary_state(&bin),
-        Err(PhysicsError::InvalidParameter)
-    );
-    assert_eq!(
-        w.explode(ExplosionDesc2d::new(Vec2::ZERO, 5.0, 0.0, 10.0)),
-        Err(PhysicsError::InvalidParameter)
-    );
-    assert_eq!(
-        w.apply_wind(bs, WindDesc2d::new(Vec2::X, 1.0, 0.0)),
-        Err(PhysicsError::InvalidParameter)
-    );
-    assert_eq!(
-        w.set_body_target_transform(k, Transform2::IDENTITY, DT),
-        Err(PhysicsError::InvalidParameter)
-    );
-    assert_eq!(
-        w.set_kinematic_target(k, Vec2::ZERO, Rot2::IDENTITY),
-        Err(PhysicsError::InvalidParameter)
-    );
-    assert_eq!(
-        w.reconcile_body_state(
-            b,
-            Transform2::IDENTITY,
-            Vec2::ZERO,
-            0.0,
-            ReconcilePolicy::default()
-        ),
-        Err(PhysicsError::InvalidParameter)
-    );
-    let mut cmds = [CommandBuffer2d::new(1, 0, 0)];
-    assert_eq!(
-        w.apply_batch_ordered(&mut cmds),
-        Err(PhysicsError::InvalidParameter)
-    );
-    assert_eq!(w.detach_chain(&chain), Err(PhysicsError::InvalidParameter));
-    assert_eq!(
-        w.set_one_way_surface(
-            gs,
-            Some(OneWaySurface2d {
-                normal: Vec2::Y,
-                tolerance: 0.01,
-            }),
-        ),
-        Err(PhysicsError::InvalidParameter)
-    );
-    assert_eq!(
-        w.set_body_sleeping(b, true),
-        Err(PhysicsError::InvalidParameter)
-    );
-    assert_eq!(
-        w.set_joint_break_limits(j, Some(10.0), None),
-        Err(PhysicsError::InvalidParameter)
-    );
-    assert_eq!(w.step_default(DT), Err(PhysicsError::InvalidParameter));
-    assert_eq!(w.begin_step(DT), Err(PhysicsError::InvalidParameter));
-
-    // Mid-step capture_snapshot and clone MUST reflect committed pre-step state!
-    let mut mid_snap = World2dSnapshot::default();
-    w.capture_snapshot(&mut mid_snap);
     let cloned = w.clone();
-    assert!(!cloned.is_step_in_progress());
-    assert_eq!(
-        cloned.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        pre_digest
-    );
-    assert_eq!(cloned.moved_bodies(), pre_moves.as_slice());
 
-    let mut from_mid_snap = cloned.clone();
-    from_mid_snap.step_default(DT).unwrap();
-    from_mid_snap.restore_snapshot(&mid_snap).unwrap();
-    assert_eq!(
-        from_mid_snap
-            .canonical_digest(DigestMode::ExactInternal)
-            .unwrap(),
-        pre_digest
-    );
+    // 1. Mid-step RAII drop rolls back to exact pre-step committed state & clears scratch.
+    {
+        let mut step = w.begin_step(DT).unwrap();
+        assert_eq!(step.stage_count(), 5);
+        assert_eq!(step.current_stage(), 0);
+        assert!(!step.is_complete() && !step.is_aborted());
 
-    // Cancel mid-step: restores exact pre-step committed state and clears scratch mappings.
-    w.cancel_step();
-    assert!(!w.is_step_in_progress());
-    assert_eq!(w.step_progress(), StepProgress2d::default());
+        for expected_stage in [1usize, 2, 3] {
+            assert!(step.continue_step().unwrap());
+            assert_eq!(step.current_stage(), expected_stage);
+        }
+        // Advance one substep inside stage 3, then drop without calling finish_step.
+        assert!(step.continue_step().unwrap());
+        assert!(!step.is_complete() && !step.is_aborted());
+    }
     assert_eq!(
         w.canonical_digest(DigestMode::ExactInternal).unwrap(),
         pre_digest
     );
     assert_eq!(w.moved_bodies(), pre_moves.as_slice());
 
-    // After cancel (and after putting b to sleep / restoring), stepping produces identical state
-    // to a clean world without aliasing stale solver_scratch.body_to_encoded entries.
+    // 2. Even after draining all 5 stages (`is_complete() == true`), dropping without
+    // calling `finish_step()` rolls back cleanly.
+    {
+        let mut step = w.begin_step(DT).unwrap();
+        while step.continue_step_batched(2).unwrap() {}
+        assert!(step.is_complete());
+        assert_eq!(step.current_stage(), step.stage_count());
+    }
+    assert_eq!(
+        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        pre_digest
+    );
+    assert_eq!(w.moved_bodies(), pre_moves.as_slice());
+
+    // 3. `split()` abandoned batch sets `is_aborted()` and `finish_step()` rejects & rolls back.
+    {
+        let mut step = w.begin_step(DT).unwrap();
+        {
+            let (session, _exec) = step.split();
+            let batch = match session.poll_batch(1) {
+                baryx_2d::core::scheduler::StepBatchPoll::Work(b) => b,
+                _ => panic!("expected Work from StepSession::poll_batch"),
+            };
+            drop(batch); // Abandon claimed batch without executing.
+        }
+        assert!(step.is_aborted());
+        assert!(!step.is_complete());
+        assert_eq!(step.finish_step(), Err(PhysicsError::InvalidParameter));
+    }
+    assert_eq!(
+        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        pre_digest
+    );
+
+    // 4. `split()` bypassing executor causes `finish_step()` to reject & roll back.
+    {
+        let mut step = w.begin_step(DT).unwrap();
+        {
+            let (session, _exec) = step.split();
+            while let baryx_2d::core::scheduler::StepBatchPoll::Work(batch) = session.poll_batch(64)
+            {
+                batch.execute(|_, _, _| {}); // Skips physical executor!
+            }
+        }
+        assert!(!step.is_complete());
+        assert_eq!(step.finish_step(), Err(PhysicsError::InvalidParameter));
+    }
+    assert_eq!(
+        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        pre_digest
+    );
+
+    // 5. After drop-rollback, `split()` + `execute_batch` + `finish_step` produces 0-bit parity.
     let mut expected = cloned.clone();
     expected.step_default(DT).unwrap();
-    step_pull(&mut w, DT, 1).unwrap();
+    {
+        let mut step = w.begin_step(DT).unwrap();
+        {
+            let (session, exec) = step.split();
+            loop {
+                match session.poll_batch(2) {
+                    baryx_2d::core::scheduler::StepBatchPoll::Work(batch) => {
+                        exec.execute_batch(batch).unwrap();
+                    }
+                    baryx_2d::core::scheduler::StepBatchPoll::Complete => break,
+                    _ => panic!("unexpected StepBatchPoll state"),
+                }
+            }
+        }
+        assert!(step.is_complete());
+        step.finish_step().unwrap();
+    }
     assert_eq!(
         w.canonical_digest(DigestMode::ExactInternal).unwrap(),
         expected
@@ -500,19 +416,7 @@ fn w2_01_pull_step_progress_guards_committed_snapshot_clone_and_cancel() {
     );
     assert_eq!(w.moved_bodies(), expected.moved_bodies());
 
-    // Restoring a snapshot mid-pull-step cancels the pull-step and clears scratch cleanly.
-    w.begin_step(DT).unwrap();
-    w.continue_step(1).unwrap();
-    w.continue_step(1).unwrap();
-    w.continue_step(1).unwrap();
-    w.restore_snapshot(&pre_snap).unwrap();
-    assert!(!w.is_step_in_progress());
-    assert_eq!(
-        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
-        pre_digest
-    );
-
-    // World2dF64 parity: mid-step guards, snapshot/clone, and cancel_step restore f64 positions.
+    // 6. World2dF64 RAII parity: drop-rollback restores f64 positions; split+finish matches step.
     #[cfg(feature = "f64-world")]
     {
         let origin = DVec2::new(1.0e7, -2.0e7);
@@ -529,44 +433,46 @@ fn w2_01_pull_step_progress_guards_committed_snapshot_clone_and_cancel() {
         wf.step(DT, &InlineScheduler).unwrap();
         let pre_pos = wf.body_transform_f64(fb).unwrap();
         let pre_f64_digest = wf.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let mut wf_ref = wf.clone();
+        wf_ref.step_default(DT).unwrap();
 
-        wf.begin_step(DT).unwrap();
-        for _ in 0..4 {
-            assert!(matches!(
-                wf.continue_step(1).unwrap(),
-                StepStatus2d::InProgress { .. }
-            ));
+        {
+            let mut step = wf.begin_step(DT).unwrap();
+            assert_eq!(step.stage_count(), 5);
+            for _ in 0..4 {
+                assert!(step.continue_step().unwrap());
+            }
+            // Drop without finish_step -> rollback!
         }
-        assert_eq!(
-            wf.set_origin(origin + DVec2::new(10.0, 0.0)),
-            Err(PhysicsError::InvalidParameter)
-        );
-        assert_eq!(
-            wf.create_body_f64(origin, BodyDesc2d::dynamic_at(Vec2::ZERO)),
-            Err(PhysicsError::InvalidParameter)
-        );
-
-        let wf_clone = wf.clone();
-        assert!(!wf_clone.is_step_in_progress());
-        assert_eq!(wf_clone.body_transform_f64(fb).unwrap(), pre_pos);
-        assert_eq!(
-            wf_clone
-                .canonical_digest(DigestMode::ExactInternal)
-                .unwrap(),
-            pre_f64_digest
-        );
-
-        let mut wf_snap = World2dF64Snapshot::default();
-        wf.capture_snapshot(&mut wf_snap);
-        assert_eq!(wf_snap.body_transform(fb).unwrap().0, pre_pos.p);
-
-        wf.cancel_step();
-        assert!(!wf.is_step_in_progress());
         assert_eq!(wf.body_transform_f64(fb).unwrap(), pre_pos);
         assert_eq!(
             wf.canonical_digest(DigestMode::ExactInternal).unwrap(),
             pre_f64_digest
         );
+
+        // Full `split()` + `execute_work` + `finish_step()` parity on World2dF64.
+        {
+            let mut step = wf.begin_step(DT).unwrap();
+            {
+                let (session, exec) = step.split();
+                loop {
+                    match session.poll_work() {
+                        baryx_2d::core::scheduler::StepPoll::Work(work) => {
+                            exec.execute_work(work).unwrap();
+                        }
+                        baryx_2d::core::scheduler::StepPoll::Complete => break,
+                        _ => panic!("unexpected StepPoll state"),
+                    }
+                }
+            }
+            assert!(step.is_complete());
+            step.finish_step().unwrap();
+        }
+        assert_eq!(
+            wf.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            wf_ref.canonical_digest(DigestMode::ExactInternal).unwrap()
+        );
+        assert_eq!(wf.moved_bodies_f64(), wf_ref.moved_bodies_f64());
     }
 }
 
@@ -687,7 +593,6 @@ fn w2_01_pull_step_matches_step_on_timed_wake_quarantine_retry_and_error_rollbac
     let before_digest = err_w.canonical_digest(DigestMode::ExactInternal).unwrap();
     let err = step_pull(&mut err_w, DT, 1).unwrap_err();
     assert_eq!(err, PhysicsError::NonFinite);
-    assert!(!err_w.is_step_in_progress());
     assert_eq!(
         err_w.canonical_digest(DigestMode::ExactInternal).unwrap(),
         before_digest
@@ -2086,6 +1991,216 @@ fn w2_09_chain_prevalidation_atomic_and_multiply_friction_finite() {
             roundtrip
                 .canonical_digest(DigestMode::ExactInternal)
                 .unwrap()
+        );
+    }
+}
+
+#[test]
+fn phase_i1_2d_3d_symmetry_mobility_shift_origin_debug_draw_and_reexports() {
+    // 1. Unified Stage 1 re-exports are type-identical across crates.
+    let _: baryx_2d::BinaryLimits = baryx_2d::foundation::binary::BinaryLimits::default();
+    let _: baryx_2d::FeatureId = baryx_2d::geom::FeatureId::default();
+    let _: baryx_2d::CompoundChildId = baryx_2d::foundation::id::CompoundChildId {
+        index: 0,
+        generation: 1,
+    };
+    let _: baryx_2d::BuoyancyWakePolicy = baryx_2d::core::BuoyancyWakePolicy::PreserveSleep;
+    let _: baryx_2d::UserConstraintId = baryx_2d::core::UserConstraintId::from_raw(7);
+
+    // 2. World2d::shift_origin auto-syncs queries; World2d::body_mobility_world matches
+    // inverse_mass_at_point; debug_draw_relative_to / _in_bounds & unregister_extension work.
+    #[derive(Clone)]
+    struct ShiftCounterExt {
+        id: u32,
+        shifts: Arc<AtomicUsize>,
+    }
+    impl WorldExtension for ShiftCounterExt {
+        fn extension_id(&self) -> u32 {
+            self.id
+        }
+        fn capture_tier1(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(&(self.shifts.load(Ordering::Relaxed) as u64).to_le_bytes());
+        }
+        fn restore_tier1(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
+            let v = u64::from_le_bytes(
+                bytes
+                    .try_into()
+                    .map_err(|_| PhysicsError::InvalidParameter)?,
+            );
+            self.shifts.store(v as usize, Ordering::Relaxed);
+            Ok(())
+        }
+        fn encode_deterministic(&self, h: &mut CanonicalHasher) {
+            h.push_u64(self.shifts.load(Ordering::Relaxed) as u64);
+        }
+        fn on_shift_origin_2d(&mut self, _delta: Vec2) -> Result<(), PhysicsError> {
+            self.shifts.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let mut w = World2d::new();
+    let shifts_2d = Arc::new(AtomicUsize::new(0));
+    w.register_extension(ShiftCounterExt {
+        id: 9001,
+        shifts: Arc::clone(&shifts_2d),
+    })
+    .unwrap();
+    let dyn_b = w
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(10.0, 2.0)))
+        .unwrap();
+    let mut off_shape = circle_desc(0.5);
+    off_shape.local_transform.p = Vec2::new(0.25, -0.15);
+    let shape_id = w.attach_shape(dyn_b, off_shape).unwrap();
+    let static_b = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+
+    // Verify shift_origin automatically syncs queries AND invokes extension shift callback.
+    w.shift_origin(Vec2::new(4.0, 1.0)).unwrap();
+    assert_eq!(shifts_2d.load(Ordering::Relaxed), 1);
+    let ray = Ray2d {
+        origin: Vec2::new(4.0, 0.85),
+        dir: Vec2::X,
+        max_t: 5.0,
+    };
+    let hit = w
+        .cast_ray(ray, QueryFilter2d::ALL)
+        .expect("World2d::shift_origin must sync_queries automatically");
+    assert_eq!(hit.shape_id, shape_id);
+
+    // Verify body_mobility_world matches inverse_mass_at_point.
+    let (com, inv_m, inv_i) = w.body_mobility_world(dyn_b).unwrap();
+    assert!(inv_m.x > 0.0 && inv_m.x == inv_m.y && inv_i > 0.0);
+    let probe_pt = com + Vec2::new(0.3, 0.4);
+    let dir = Vec2::new(0.6, 0.8);
+    let r = probe_pt - com;
+    let cross = r.perp_dot(dir);
+    let from_mob = dir.dot(Vec2::new(dir.x * inv_m.x, dir.y * inv_m.y)) + inv_i * cross * cross;
+    let from_query = w.inverse_mass_at_point(dyn_b, probe_pt, dir).unwrap();
+    assert!((from_mob - from_query).abs() < 1.0e-6);
+    assert_eq!(w.body_mobility_world(static_b).unwrap().1, Vec2::ZERO);
+    assert_eq!(w.body_mobility_world(static_b).unwrap().2, 0.0);
+
+    // Verify debug_draw_relative_to and debug_draw_relative_to_in_bounds.
+    #[derive(Default)]
+    struct Sink2d {
+        points: Vec<Vec2>,
+        lines: usize,
+    }
+    impl DebugDraw2d for Sink2d {
+        fn line(&mut self, _a: Vec2, _b: Vec2, _color: u32) {
+            self.lines += 1;
+        }
+        fn point(&mut self, p: Vec2, _size: f32, _color: u32) {
+            self.points.push(p);
+        }
+    }
+    let mut sink = Sink2d::default();
+    let cam = Vec2::new(6.0, 1.0);
+    w.debug_draw_relative_to(
+        cam,
+        DebugDrawFlags {
+            bodies: true,
+            ..Default::default()
+        },
+        &mut sink,
+    );
+    assert!(
+        sink.points
+            .iter()
+            .any(|p| (*p - Vec2::ZERO).length() < 1.0e-4)
+    );
+    let mut culled = Sink2d::default();
+    w.debug_draw_relative_to_in_bounds(
+        cam,
+        Some(Aabb2::new(Vec2::new(100.0, 100.0), Vec2::new(110.0, 110.0))),
+        DebugDrawFlags {
+            bodies: true,
+            ..Default::default()
+        },
+        &mut culled,
+    );
+    assert!(culled.points.is_empty() && culled.lines == 0);
+
+    // Verify unregister_extension removes the extension and rejects double removal.
+    assert!(w.extension::<ShiftCounterExt>(9001).is_some());
+    w.unregister_extension(9001).unwrap();
+    assert!(w.extension::<ShiftCounterExt>(9001).is_none());
+    assert_eq!(
+        w.unregister_extension(9001),
+        Err(PhysicsError::InvalidHandle)
+    );
+
+    // 3. World2dF64 forwarded mutators, visit_bodies_f64, body_mobility_world,
+    // unregister_extension, and set_origin/shift_origin NOT firing on_shift_origin_2d.
+    #[cfg(feature = "f64-world")]
+    {
+        let origin = DVec2::new(1.0e6, -5.0e5);
+        let mut wf =
+            World2dF64::try_with_origin(origin, Vec2::new(0.0, -9.81), SolverConfig::default())
+                .unwrap();
+        let shifts_f64 = Arc::new(AtomicUsize::new(0));
+        wf.register_extension(ShiftCounterExt {
+            id: 9002,
+            shifts: Arc::clone(&shifts_f64),
+        })
+        .unwrap();
+
+        let b1 = wf
+            .create_body_f64(
+                origin.offset(Vec2::new(1.0, 2.0)),
+                BodyDesc2d::dynamic_at(Vec2::ZERO),
+            )
+            .unwrap();
+        let b2 = wf
+            .create_body_f64(
+                origin.offset(Vec2::new(2.0, 2.0)),
+                BodyDesc2d::dynamic_at(Vec2::ZERO),
+            )
+            .unwrap();
+        wf.attach_shape(b1, circle_desc(0.5)).unwrap();
+        wf.attach_shape(b2, circle_desc(0.5)).unwrap();
+
+        wf.ignore_body_pair(b1, b2).unwrap();
+        assert!(wf.is_body_pair_ignored(b1, b2));
+        wf.remove_ignored_body_pair(b1, b2).unwrap();
+        assert!(!wf.is_body_pair_ignored(b1, b2));
+
+        wf.set_body_can_sleep(b1, false).unwrap();
+        wf.set_body_bullet(b1, true).unwrap();
+        wf.set_body_damping(b1, 0.2, 0.3).unwrap();
+        wf.set_body_gravity_scale(b1, 0.5).unwrap();
+        wf.set_body_mass_properties(b1, 4.0, Vec2::new(0.1, 0.0), 2.0)
+            .unwrap();
+        wf.set_body_type(b2, BodyType::Kinematic).unwrap();
+        assert_eq!(wf.body_type(b2), Some(BodyType::Kinematic));
+        wf.set_body_enabled(b2, false).unwrap();
+        assert_eq!(wf.is_body_enabled(b2), Some(false));
+        wf.set_body_enabled(b2, true).unwrap();
+
+        let (com64, im64, ii64) = wf.body_mobility_world(b1).unwrap();
+        assert!((com64.x - (origin.x + 1.1)).abs() < 1.0e-5);
+        assert!((im64.x - 0.25).abs() < 1.0e-6 && (ii64 - 0.5).abs() < 1.0e-6);
+
+        let mut visited = Vec::new();
+        wf.visit_bodies_f64(|id, tf| visited.push((id, tf.p)));
+        assert_eq!(visited.len(), 2);
+        assert_eq!(visited[0].0, b1);
+        assert!((visited[0].1.x - (origin.x + 1.0)).abs() < 1.0e-6);
+
+        // Floating-origin rebase must NOT fire on_shift_origin_2d on extensions!
+        let pos_before = wf.body_transform_f64(b1).unwrap().p;
+        wf.shift_origin(DVec2::new(128.0, -64.0)).unwrap();
+        wf.set_origin(origin).unwrap();
+        assert_eq!(shifts_f64.load(Ordering::Relaxed), 0);
+        assert_eq!(wf.body_transform_f64(b1).unwrap().p, pos_before);
+
+        wf.step_default(DT).unwrap();
+        assert!(wf.body_transform_f64(b1).unwrap().p.y < pos_before.y);
+
+        wf.unregister_extension(9002).unwrap();
+        assert_eq!(
+            wf.unregister_extension(9002),
+            Err(PhysicsError::InvalidHandle)
         );
     }
 }

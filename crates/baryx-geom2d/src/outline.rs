@@ -1,7 +1,7 @@
 //! Deterministic local arc tessellation and world-space clipping.
 use crate::{
     ShapeParts2d,
-    precision::{Vector64, outward, wide},
+    precision::{narrow, outward, wide},
     spatial::{slab, valid_box},
     sweep::{Core, valid},
 };
@@ -75,11 +75,11 @@ pub(crate) fn emit(
         return;
     }
     let edge = if let Some(r) = region {
-        let d = wide(b).sub(wide(a));
+        let d = wide(b) - wide(a);
         let Some((l, h)) = slab(r, a, d, 1.) else {
             return;
         };
-        [l, h].map(|x| wide(a).add(d.scale(x)).narrow().max(r.min).min(r.max))
+        [l, h].map(|x| narrow(wide(a) + d * x).max(r.min).min(r.max))
     } else {
         [a, b]
     };
@@ -107,7 +107,7 @@ pub(crate) fn local_bounds(t: Transform2, points: impl IntoIterator<Item = DVec2
     let (c, s) = (f64::from(t.q.cos), f64::from(t.q.sin));
     let inv = 1. / (c * c + s * s);
     points.into_iter().fold(Aabb2::EMPTY, |b, p| {
-        let d = p.sub(wide(t.p));
+        let d = p - wide(t.p);
         let x = (c * d.x + s * d.y) * inv;
         let y = (c * d.y - s * d.x) * inv;
         let eps = f64::from(f32::EPSILON);

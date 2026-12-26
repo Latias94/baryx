@@ -67,7 +67,6 @@ impl World2d {
         ang_vel: f32,
         policy: ReconcilePolicy,
     ) -> Result<ReconcileOutcome, PhysicsError> {
-        self.reject_if_stepping()?;
         let old = self.body_transform(id).ok_or(PhysicsError::InvalidHandle)?;
         let delta = DVec2::from(pose.p) - DVec2::from(old.p);
         self.reconcile_local(id, pose, delta, (lin_vel, ang_vel), policy)
@@ -80,7 +79,6 @@ impl World2d {
         velocity: (Vec2, f32),
         policy: ReconcilePolicy,
     ) -> Result<ReconcileOutcome, PhysicsError> {
-        self.reject_if_stepping()?;
         policy.validate()?;
         let i = id.index as usize;
         let slot = self.body_slots.get(i).ok_or(PhysicsError::InvalidHandle)?;
@@ -169,7 +167,7 @@ impl World2d {
 
     /// Checks whether a soft-reconciled sleeping dynamic body transitioned any sensor overlap,
     /// lost contact with a support, penetrated an existing support deeper than before (beyond `linear_slop`), or struck a new
-    /// static/sleeping collider (`M3-P1-6`).
+    /// static/sleeping collider.
     fn soft_reconciled_sleeper_needs_wake(
         &self,
         id: BodyId,
@@ -381,7 +379,6 @@ impl World2dF64 {
         ang_vel: f32,
         policy: ReconcilePolicy,
     ) -> Result<ReconcileOutcome, PhysicsError> {
-        self.inner.reject_if_stepping()?;
         let old = self
             .body_transform_f64(id)
             .ok_or(PhysicsError::InvalidHandle)?;

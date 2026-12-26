@@ -31,7 +31,7 @@ pub struct ExplosionDesc2d<P = Vec2> {
 pub type ExplosionDesc2dF64 = ExplosionDesc2d<DVec2>;
 
 impl<P> ExplosionDesc2d<P> {
-    /// Creates an unoccluded explosion descriptor matching all shapes via [`QueryFilter2d::ALL`].
+    /// Creates an explosion descriptor with [`QueryFilter2d::ALL`] and static occlusion enabled.
     #[inline]
     pub const fn new(position: P, radius: f32, falloff: f32, impulse_per_length: f32) -> Self {
         Self {
@@ -40,7 +40,7 @@ impl<P> ExplosionDesc2d<P> {
             falloff,
             impulse_per_length,
             filter: QueryFilter2d::ALL,
-            occlusion: false,
+            occlusion: true,
         }
     }
 }
@@ -156,8 +156,13 @@ impl World2d {
     /// `desc.radius + desc.falloff`, returning the number of distinct bodies affected.
     ///
     /// Shapes are evaluated in canonical `(BodyId, ShapeId)` order for strict determinism.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PhysicsError::NonFinite`] if any numeric parameter or resulting velocity is
+    /// non-finite, or [`PhysicsError::InvalidParameter`] if `radius < 0.0`, `falloff < 0.0`,
+    /// or `desc.filter.body_types` contains unknown bits.
     pub fn explode(&mut self, desc: ExplosionDesc2d<Vec2>) -> Result<usize, PhysicsError> {
-        self.reject_if_stepping()?;
         if !desc.position.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -173,7 +178,6 @@ impl World2d {
         world_positions: Option<&[DVec2]>,
         desc: ExplosionDesc2d<P>,
     ) -> Result<usize, PhysicsError> {
-        self.reject_if_stepping()?;
         if !blast_world.is_finite()
             || !blast_local.is_finite()
             || !desc.radius.is_finite()
@@ -670,7 +674,6 @@ impl World2d {
     /// areas relative to `v_rel = desc.velocity - v_point`, applying stability clamping across
     /// both drag and lift so high winds cannot reverse relative velocity in a single step.
     pub fn apply_wind(&mut self, shape_id: ShapeId, desc: WindDesc2d) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         desc.validate()?;
         if !self.shape_ids.is_valid(shape_id.index, shape_id.generation) {
             return Err(PhysicsError::InvalidHandle);
@@ -739,7 +742,6 @@ impl World2d {
         body_id: BodyId,
         desc: WindDesc2d,
     ) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         desc.validate()?;
         if !self.body_ids.is_valid(body_id.index, body_id.generation) {
             return Err(PhysicsError::InvalidHandle);
@@ -870,7 +872,6 @@ impl World2dF64 {
     /// Applies a radial blast impulse in authoritative `f64` world coordinates, returning the
     /// number of distinct dynamic bodies affected.
     pub fn explode(&mut self, desc: ExplosionDesc2d<DVec2>) -> Result<usize, PhysicsError> {
-        self.inner.reject_if_stepping()?;
         if !desc.position.is_finite() {
             return Err(PhysicsError::NonFinite);
         }

@@ -266,15 +266,19 @@ fn v04_steady_state_step_pull_step_snapshot_and_raycast_zero_alloc() {
     world.step(dt, &InlineScheduler).unwrap();
     world.capture_snapshot(&mut snap_alt);
 
-    // Warm up alternating restores and pull-step cancel so spare pools and scratch buffers settle.
+    // Warm up alternating restores and pull-step drop-rollback so spare pools and scratch buffers settle.
     world.restore_snapshot(&snap).unwrap();
     world.restore_snapshot(&snap_alt).unwrap();
     world.restore_snapshot(&snap).unwrap();
-    world.begin_step(dt).unwrap();
-    let _ = world.continue_step(1).unwrap();
-    world.cancel_step();
-    world.begin_step(dt).unwrap();
-    while world.continue_step(2).unwrap() != StepStatus2d::Complete {}
+    {
+        let mut step = world.begin_step(dt).unwrap();
+        let _ = step.continue_step().unwrap();
+    }
+    {
+        let mut step = world.begin_step(dt).unwrap();
+        while step.continue_step_batched(2).unwrap() {}
+        step.finish_step().unwrap();
+    }
     world.capture_snapshot(&mut snap);
     world.restore_snapshot(&snap_alt).unwrap();
     world.restore_snapshot(&snap).unwrap();
@@ -286,15 +290,19 @@ fn v04_steady_state_step_pull_step_snapshot_and_raycast_zero_alloc() {
     let _ = world.cast_ray(ray, QueryFilter2d::ALL);
 
     // Measure steady-state allocations: MUST be 0 across all hot operations including
-    // alternating concrete custom-constraint snapshot restores and pull-step cancel!
+    // alternating concrete custom-constraint snapshot restores and RAII pull-step drop-rollback!
     let before = COUNTER.counts();
     world.step(dt, &InlineScheduler).unwrap();
     world.capture_snapshot(&mut snap);
-    world.begin_step(dt).unwrap();
-    let _ = world.continue_step(1).unwrap();
-    world.cancel_step();
-    world.begin_step(dt).unwrap();
-    while world.continue_step(1).unwrap() != StepStatus2d::Complete {}
+    {
+        let mut step = world.begin_step(dt).unwrap();
+        let _ = step.continue_step().unwrap();
+    }
+    {
+        let mut step = world.begin_step(dt).unwrap();
+        while step.continue_step().unwrap() {}
+        step.finish_step().unwrap();
+    }
     let hit = world.cast_ray(ray, QueryFilter2d::ALL);
     assert!(hit.is_some());
     world.restore_snapshot(&snap_alt).unwrap();

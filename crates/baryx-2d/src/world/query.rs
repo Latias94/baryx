@@ -8,7 +8,7 @@ use baryx_geom2d::{
 };
 type Res<T> = Result<T, PhysicsError>;
 
-/// Back-face handling policy for 2D shape casts (`M5-P1-4`).
+/// Back-face handling policy for 2D shape casts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BackFaceMode2d {
     /// Collide with both front and back faces (default).
@@ -18,7 +18,7 @@ pub enum BackFaceMode2d {
     IgnoreBackFaces,
 }
 
-/// Optional parameters for 2D shape casts (`M5-P1-4`, `M5-P1-6`).
+/// Optional parameters for 2D shape casts.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShapeCastOptions2d {
     /// Extra isotropic convex radius added to the swept query shape (`>= 0.0`, meters).
@@ -1086,7 +1086,7 @@ macro_rules! queries {
                 out.sort_unstable_by_key(|id| id.raw());
                 Ok(())
             }
-            /// Nearest boundary across all matching shapes using bounded best-first BVH pruning (`M4-P1-6`).
+            /// Nearest boundary across all matching shapes using bounded best-first BVH pruning.
             pub fn project_point(
                 &self,
                 p: $point,
