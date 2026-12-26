@@ -311,7 +311,7 @@ pub struct HeightField3d {
     holes: Option<Vec<u8>>,
     materials: Option<Vec<u16>>,
     angles: Vec<[i8; 3]>,
-    blocks: TerrainBvh4,
+    pub(crate) blocks: TerrainBvh4,
     bounds: Aabb3,
     mirrored: bool,
     back_face_mode: BackFaceMode,
@@ -780,7 +780,7 @@ impl HeightField3d {
             tri_idx: id,
         })
     }
-    fn visit_block(&self, id: u32, mut visit: impl FnMut(SurfaceTriangle)) {
+    pub(crate) fn visit_block(&self, id: u32, mut visit: impl FnMut(SurfaceTriangle)) {
         let x = id % (self.cols - 1);
         let z = id / (self.cols - 1);
         for j in z..(z + BLOCK).min(self.rows - 1) {
@@ -808,17 +808,47 @@ impl HeightField3d {
         &self,
         p: DVec3,
         max_dist_sq: f64,
+        mode: SimdMode,
     ) -> Option<(f64, DVec3, Vec3, u32)> {
         let mut best_d2 = max_dist_sq;
         let mut best = None;
-        visit_bvh4_nodes_closest_point(
+        // Seed the bound with expanding cell windows around the horizontal projection.
+        // The block tree handles large holes and rejects distant columns by full 3D distance.
+        let x = ((p.x / self.scale.x as f64) as u32).min(self.cols - 2);
+        let z = ((p.z / self.scale.z as f64) as u32).min(self.rows - 2);
+        let mut window = 0;
+        for r in 0..=BLOCK {
+            window = r;
+            for j in z.saturating_sub(r)..=(z + r).min(self.rows - 2) {
+                for i in x.saturating_sub(r)..=(x + r).min(self.cols - 2) {
+                    if i.abs_diff(x).max(j.abs_diff(z)) != r {
+                        continue;
+                    }
+                    for t in 0..2 {
+                        if let Some(f) = self.face(i, j, t) {
+                            project_triangle_into(p, f, &mut best_d2, &mut best);
+                        }
+                    }
+                }
+            }
+            if best.is_some() {
+                break;
+            }
+        }
+        visit_nearest(
             self.blocks.nodes(),
             self.blocks.leaves(),
-            p,
+            [p, p],
             &mut best_d2,
+            mode,
             |block_id, limit_d2| {
                 self.visit_block(block_id, |f| {
-                    project_triangle_into(p, f, limit_d2, &mut best);
+                    let cell = f.id / 2;
+                    if (cell % (self.cols - 1)).abs_diff(x) > window
+                        || (cell / (self.cols - 1)).abs_diff(z) > window
+                    {
+                        project_triangle_into(p, f, limit_d2, &mut best);
+                    }
                 });
             },
         );
@@ -860,56 +890,121 @@ pub(crate) fn visit_bvh4_nodes_closest_point(
     leaves: &[Bvh4Leaf3d],
     p: DVec3,
     best_d2: &mut f64,
-    mut visit_leaf: impl FnMut(u32, &mut f64),
+    visit_leaf: impl FnMut(u32, &mut f64),
 ) {
-    if nodes.is_empty() {
-        return;
+    visit_nearest(nodes, leaves, [p, p], best_d2, SimdMode::Auto, visit_leaf);
+}
+/// A negative bound from the visitor terminates the search immediately.
+pub(crate) fn visit_nearest(
+    nodes: &[Bvh4Node3d],
+    leaves: &[Bvh4Leaf3d],
+    area: [DVec3; 2],
+    best_d2: &mut f64,
+    mode: SimdMode,
+    visit_leaf: impl FnMut(u32, &mut f64),
+) {
+    struct Search<'a, F> {
+        nodes: &'a [Bvh4Node3d],
+        leaves: &'a [Bvh4Leaf3d],
+        area: [DVec3; 2],
+        best_d2: &'a mut f64,
+        visit_leaf: F,
     }
-    let mut stack = [(0.0_f64, 0u32); 128];
-    stack[0] = (0.0, 0);
-    let mut sp = 1usize;
-    while sp != 0 {
-        sp -= 1;
-        let (node_d2, child) = stack[sp];
-        if node_d2 > *best_d2 {
-            continue;
-        }
-        let idx = (child & CHILD_INDEX_MASK) as usize;
-        if child & IS_LEAF_BIT != 0 {
-            visit_leaf(leaves[idx].leaf_id, best_d2);
-            continue;
-        }
-        let node = &nodes[idx];
-        let base = sp;
-        for l in 0..4 {
-            let cid = node.child_id[l];
-            if cid == EMPTY_SLOT {
-                continue;
+    impl<F: FnMut(u32, &mut f64)> Simd4Dispatch for Search<'_, F> {
+        type Output = ();
+        fn call<S: Simd4>(self, simd: S) {
+            let Search {
+                nodes,
+                leaves,
+                area: [lo, hi],
+                best_d2,
+                mut visit_leaf,
+            } = self;
+            if nodes.is_empty() {
+                return;
             }
-            let dx = max_f64(
-                0.0,
-                max_f64(node.min_x[l] as f64 - p.x, p.x - node.max_x[l] as f64),
-            );
-            let dy = max_f64(
-                0.0,
-                max_f64(node.min_y[l] as f64 - p.y, p.y - node.max_y[l] as f64),
-            );
-            let dz = max_f64(
-                0.0,
-                max_f64(node.min_z[l] as f64 - p.z, p.z - node.max_z[l] as f64),
-            );
-            let d2 = dx * dx + dy * dy + dz * dz;
-            if d2 <= *best_d2 && sp < stack.len() {
-                let mut pos = sp;
-                while pos > base && stack[pos - 1].0 < d2 {
-                    stack[pos] = stack[pos - 1];
-                    pos -= 1;
+            let mut stack = [(0.0_f64, 0u32); 128];
+            stack[0] = (0.0, 0);
+            let mut sp = 1usize;
+            while sp != 0 {
+                sp -= 1;
+                let (node_d2, child) = stack[sp];
+                if node_d2 > *best_d2 {
+                    continue;
                 }
-                stack[pos] = (d2, cid);
-                sp += 1;
+                let idx = (child & CHILD_INDEX_MASK) as usize;
+                if child & IS_LEAF_BIT != 0 {
+                    visit_leaf(leaves[idx].leaf_id, best_d2);
+                    if *best_d2 < 0. {
+                        return;
+                    }
+                    continue;
+                }
+                let node = &nodes[idx];
+                let base = sp;
+                // Cull four lanes against a conservatively rounded search window, then
+                // order survivors by the precise squared lower bound.
+                let r = crate::precision::sqrt(*best_d2).next_up();
+                let axis = |lo: &[f32; 4], hi: &[f32; 4], a: f64, b: f64| {
+                    simd.mask_and(
+                        simd.cmp_le(
+                            simd.load_f32s(lo),
+                            simd.splat_f32(((b + r).next_up() as f32).next_up()),
+                        ),
+                        simd.cmp_ge(
+                            simd.load_f32s(hi),
+                            simd.splat_f32(((a - r).next_down() as f32).next_down()),
+                        ),
+                    )
+                };
+                let active = simd.bitmask(simd.mask_and(
+                    axis(&node.min_x, &node.max_x, lo.x, hi.x),
+                    simd.mask_and(
+                        axis(&node.min_y, &node.max_y, lo.y, hi.y),
+                        axis(&node.min_z, &node.max_z, lo.z, hi.z),
+                    ),
+                ));
+                for l in 0..4 {
+                    let cid = node.child_id[l];
+                    if cid == EMPTY_SLOT || active & (1 << l) == 0 {
+                        continue;
+                    }
+                    let dx = max_f64(
+                        0.0,
+                        max_f64(node.min_x[l] as f64 - hi.x, lo.x - node.max_x[l] as f64),
+                    );
+                    let dy = max_f64(
+                        0.0,
+                        max_f64(node.min_y[l] as f64 - hi.y, lo.y - node.max_y[l] as f64),
+                    );
+                    let dz = max_f64(
+                        0.0,
+                        max_f64(node.min_z[l] as f64 - hi.z, lo.z - node.max_z[l] as f64),
+                    );
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if d2 <= *best_d2 && sp < stack.len() {
+                        let mut pos = sp;
+                        while pos > base && stack[pos - 1].0 < d2 {
+                            stack[pos] = stack[pos - 1];
+                            pos -= 1;
+                        }
+                        stack[pos] = (d2, cid);
+                        sp += 1;
+                    }
+                }
             }
         }
     }
+    dispatch_simd4(
+        mode,
+        Search {
+            nodes,
+            leaves,
+            area,
+            best_d2,
+            visit_leaf,
+        },
+    )
 }
 pub(crate) fn project_triangle_into(
     p: DVec3,
@@ -995,13 +1090,28 @@ enum Grid<'a> {
 // Project along the dominant axis. Shared vertices use exactly the same shear,
 // so reversing a shared edge only negates its determinant. Defer division to
 // preserve zero edge functions for rays aimed directly at a vertex.
-struct TerrainRay {
+pub(crate) struct TerrainRay {
     origin: DVec3,
     dir: DVec3,
     axis: usize,
     limit: f64,
 }
 impl TerrainRay {
+    pub(crate) fn new(origin: DVec3, dir: DVec3, limit: f64) -> Self {
+        let d = [dir.x, dir.y, dir.z];
+        let mut axis = 0;
+        for k in 1..3 {
+            if d[k].abs() > d[axis].abs() {
+                axis = k;
+            }
+        }
+        Self {
+            origin,
+            dir,
+            axis,
+            limit,
+        }
+    }
     // An axial segment is its own AABB. Round only the broadphase bounds
     // outwards, including the product before adding a possibly distant origin.
     // The shared-edge predicate still uses the original f64 ray and limit.
@@ -1026,7 +1136,7 @@ impl TerrainRay {
         (bounds.min.is_finite() && bounds.max.is_finite()).then_some(bounds)
     }
 
-    fn triangle(&self, vertices: [Vec3; 3]) -> Option<f64> {
+    pub(crate) fn triangle(&self, vertices: [Vec3; 3]) -> Option<f64> {
         let k = self.axis;
         let i = (k + 1) % 3;
         let j = (k + 2) % 3;

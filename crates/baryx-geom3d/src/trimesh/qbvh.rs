@@ -1,6 +1,5 @@
 //! Runtime-only acceleration. V1 keeps the original SAH tree and compact IDs.
 use super::{SurfaceTriangle, TriMesh3d};
-use crate::precision::{Vector64, closest_segment, wide};
 use alloc::{
     sync::{Arc, Weak},
     vec,
@@ -371,143 +370,6 @@ impl<F: FnMut(SurfaceTriangle)> Simd4Dispatch for Query<'_, F> {
         };
     }
 }
-struct ProjectQuery<'a> {
-    mesh: &'a TriMesh3d,
-    p: DVec3,
-    max_dist_sq: f64,
-}
-impl Simd4Dispatch for ProjectQuery<'_> {
-    type Output = Option<(f64, DVec3, Vec3, u32)>;
-    fn call<S: Simd4>(self, s: S) -> Self::Output {
-        let tree = &self.mesh.accel;
-        if tree.nodes.is_empty() {
-            return None;
-        }
-        let p = self.p;
-        let p_arr = [p.x, p.y, p.z];
-        let mut best_d2 = self.max_dist_sq;
-        let mut best_q = p;
-        let mut best_n = Vec3::Y;
-        let mut best_id = u32::MAX;
-        let mut found = false;
-
-        let mut stack = [(0.0_f64, 0u32); STACK];
-        stack[0] = (0.0, (tree.nodes.len() - 1) as u32);
-        let mut len = 1usize;
-
-        while len != 0 {
-            len -= 1;
-            let (node_d2, id) = stack[len];
-            if node_d2 > best_d2 {
-                continue;
-            }
-            if id & LEAF != 0 {
-                let packet = &tree.packets[(id & !LEAF) as usize];
-                let mut mask = packet.valid;
-                while mask != 0 {
-                    let l = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let verts = packet.vertices(l);
-                    let [a, b, c] = verts.map(wide);
-                    // Tight per-triangle AABB lower bound before exact Voronoi projection.
-                    let bmin = [
-                        baryx_foundation::math::min_f64(
-                            a.x,
-                            baryx_foundation::math::min_f64(b.x, c.x),
-                        ),
-                        baryx_foundation::math::min_f64(
-                            a.y,
-                            baryx_foundation::math::min_f64(b.y, c.y),
-                        ),
-                        baryx_foundation::math::min_f64(
-                            a.z,
-                            baryx_foundation::math::min_f64(b.z, c.z),
-                        ),
-                    ];
-                    let bmax = [
-                        max_f64(a.x, max_f64(b.x, c.x)),
-                        max_f64(a.y, max_f64(b.y, c.y)),
-                        max_f64(a.z, max_f64(b.z, c.z)),
-                    ];
-                    let mut box_d2 = 0.0;
-                    for k in 0..3 {
-                        let d = max_f64(0.0, max_f64(bmin[k] - p_arr[k], p_arr[k] - bmax[k]));
-                        box_d2 += d * d;
-                    }
-                    if box_d2 > best_d2 {
-                        continue;
-                    }
-                    let orig_id = self.mesh.originals[packet.ids[l] as usize];
-                    let face_n = packet.normal(l);
-                    let edges = [(a, b), (b, c), (c, a)];
-                    let area_n = crate::trimesh::area_vector(verts);
-                    let mut test = |q: DVec3| {
-                        let delta = p.sub(q);
-                        let d = delta.norm2();
-                        if d <= best_d2 && (!found || (d, orig_id) < (best_d2, best_id)) {
-                            best_d2 = d;
-                            best_q = q;
-                            best_n = if d == 0.0 { face_n } else { delta.unit() };
-                            best_id = orig_id;
-                            found = true;
-                        }
-                    };
-                    if area_n.norm2() > 0.0
-                        && edges
-                            .iter()
-                            .all(|&(u, v)| v.sub(u).cross(p.sub(u)).dot(area_n) >= 0.0)
-                    {
-                        test(p.sub(area_n.scale(p.sub(a).dot(area_n) / area_n.norm2())));
-                    } else {
-                        for (u, v) in edges {
-                            test(closest_segment(u, v, p));
-                        }
-                    }
-                }
-            } else {
-                let node = &tree.nodes[id as usize];
-                let mut child_d2 = [0.0_f64; 4];
-                let mut lo_arr = [[0.0_f32; 4]; 3];
-                let mut hi_arr = [[0.0_f32; 4]; 3];
-                for k in 0..3 {
-                    let (lo, hi) = tree.slab(s, node, k);
-                    s.store_f32s(lo, &mut lo_arr[k]);
-                    s.store_f32s(hi, &mut hi_arr[k]);
-                }
-                let base = len;
-                for l in 0..4 {
-                    if node.child[l] == EMPTY {
-                        continue;
-                    }
-                    let mut d2 = 0.0;
-                    for k in 0..3 {
-                        let d = max_f64(
-                            0.0,
-                            max_f64(
-                                lo_arr[k][l] as f64 - p_arr[k],
-                                p_arr[k] - hi_arr[k][l] as f64,
-                            ),
-                        );
-                        d2 += d * d;
-                    }
-                    child_d2[l] = d2;
-                    if d2 <= best_d2 {
-                        // Insertion sort farthest-first so nearest child sits on top of the stack.
-                        let mut pos = len;
-                        while pos > base && stack[pos - 1].0 < d2 {
-                            stack[pos] = stack[pos - 1];
-                            pos -= 1;
-                        }
-                        stack[pos] = (d2, node.child[l]);
-                        len += 1;
-                    }
-                }
-                let _ = child_d2;
-            }
-        }
-        found.then_some((best_d2, best_q, best_n, best_id))
-    }
-}
 struct SoftBodyVertexQuery<'a> {
     mesh: &'a TriMesh3d,
     p: DVec3,
@@ -615,21 +477,35 @@ impl TriMesh3d {
             },
         );
     }
-    /// Best-first QBVH point projection bounded by `max_dist_sq`, zero allocations.
+    /// Best-first projection on the full-precision BVH shared with tile selection.
     pub(crate) fn project_point_bounded(
         &self,
         p: DVec3,
-        max_dist_sq: f64,
+        mut limit: f64,
         mode: SimdMode,
     ) -> Option<(f64, DVec3, Vec3, u32)> {
-        dispatch_simd4(
+        let mut best = None;
+        crate::heightfield::visit_nearest(
+            self.bvh().nodes(),
+            self.bvh().leaves(),
+            [p, p],
+            &mut limit,
             mode,
-            ProjectQuery {
-                mesh: self,
-                p,
-                max_dist_sq,
+            |id, l| {
+                crate::heightfield::project_triangle_into(p, self.surface_face(id), l, &mut best);
             },
-        )
+        );
+        best.map(|(q, n, id)| (limit, q, n, id))
+    }
+    pub(crate) fn surface_face(&self, id: u32) -> SurfaceTriangle {
+        let i = id as usize;
+        SurfaceTriangle {
+            vertices: self.triangle(i),
+            id: self.originals[i],
+            tri_idx: id,
+            normal: self.normals()[i],
+            angles: self.edge_angles()[i],
+        }
     }
     /// Distance-pruned best-first QBVH soft-body vertex collision with single-sided triangle
     /// thickness, zero allocations, and leaf-visit counter for pruning verification.

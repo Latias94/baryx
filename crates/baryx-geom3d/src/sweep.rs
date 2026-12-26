@@ -142,8 +142,25 @@ pub struct PointProjection3d {
     pub normal: Vec3,
     /// Original primitive ID.
     pub subshape: u32,
+    /// Solid containment including occupied voxel cells.
+    pub is_inside: bool,
+    /// Hull face index, or 0x10000 + half-edge index, or 0x20000 + vertex index.
+    /// Triangle surfaces use the original ordinal.
+    pub feature_id: FeatureId3d,
+    /// Compacted mesh index or packed terrain triangle ordinal.
+    pub triangle_index: Option<u32>,
+    /// Original triangle ordinal, terrain ID or compound child slot.
+    pub subshape_id: u32,
 }
 impl PointProjection3d {
+    /// Signed boundary distance, negative in the solid interior.
+    pub fn signed_distance(&self) -> f32 {
+        if self.is_inside && self.distance != 0.0 {
+            -self.distance
+        } else {
+            self.distance
+        }
+    }
     fn invalid() -> Self {
         Self {
             point: Vec3::ZERO,
@@ -151,6 +168,10 @@ impl PointProjection3d {
             inside: false,
             normal: Vec3::ZERO,
             subshape: 0,
+            is_inside: false,
+            feature_id: FeatureId3d(0),
+            triangle_index: None,
+            subshape_id: 0,
         }
     }
 }
@@ -1285,6 +1306,25 @@ impl<'a> Motion<'a> {
     }
 }
 
+/// Fallible boundary projection. Empty shapes and invalid queries have no result.
+pub fn try_project_point_3d(
+    shape: &Shape3d,
+    tf: Transform3,
+    point: Vec3,
+    mode: SimdMode,
+) -> Option<PointProjection3d> {
+    let hit = project_point_3d(shape, tf, point, mode);
+    hit.distance.is_finite().then_some(hit)
+}
+/// Unsigned distance to the closest boundary, including from inside a solid.
+pub fn distance_to_point_3d(
+    shape: &Shape3d,
+    tf: Transform3,
+    point: Vec3,
+    mode: SimdMode,
+) -> Option<f32> {
+    Some(try_project_point_3d(shape, tf, point, mode)?.distance)
+}
 /// Projects onto the nearest boundary. Triangle soups are two-sided with no interior.
 pub fn project_point_3d(
     shape: &Shape3d,
@@ -1318,6 +1358,7 @@ pub fn project_point_bounded_3d(
         let n = unit_or(p - q, fallback);
         (q + n * r, n)
     };
+    let mut feature_id = FeatureId3d(0);
     let (q, n) = match shape {
         Shape3d::Empty(_) => return PointProjection3d::invalid(),
         Shape3d::HalfSpace(h) => (p - h.normal * (p.dot(h.normal) - h.offset), h.normal),
@@ -1347,6 +1388,13 @@ pub fn project_point_bounded_3d(
                 Vec3::Z
             };
             let n = if axis.dot(p) < 0. { -axis } else { axis };
+            let mut mask = 0;
+            for (idx, a) in [Vec3::X, Vec3::Y, Vec3::Z].into_iter().enumerate() {
+                if (inside && axis == a) || (!inside && v.dot(a) <= 0.) {
+                    mask |= 1 << (2 * idx + usize::from(a.dot(p) > 0.));
+                }
+            }
+            feature_id = FeatureId3d(mask);
             if inside {
                 (p + n * axis.dot(v), n)
             } else {
@@ -1380,16 +1428,30 @@ pub fn project_point_bounded_3d(
                 }
             }
             let (d, i, n) = best;
+            feature_id = FeatureId3d(i as u32);
             if d <= 0. || crate::query::in_face(h, i, p) {
                 (p + n * (h.radius() - d), n)
             } else {
                 let mut closest = p;
                 let mut dist = f32::INFINITY;
-                for (a, b) in crate::query::hull_edges(h) {
+                for (k, e) in h.half_edges().iter().enumerate() {
+                    if k > e.twin as usize {
+                        continue;
+                    }
+                    let end = h.half_edges()[e.twin as usize].origin;
+                    let a = h.vertices()[e.origin as usize];
+                    let b = h.vertices()[end as usize];
                     let q = segment_point(a, b, p);
                     let d = (q - p).length_squared();
                     if d < dist {
                         dist = d;
+                        feature_id = FeatureId3d(if q == a {
+                            0x20000 + e.origin as u32
+                        } else if q == b {
+                            0x20000 + end as u32
+                        } else {
+                            0x10000 + k as u32
+                        });
                         closest = q
                     }
                 }
@@ -1412,8 +1474,8 @@ pub fn project_point_bounded_3d(
             };
             let hit = match shape {
                 Shape3d::TriMesh(m) => m.project_point_bounded(p_local, max_d2, mode),
-                Shape3d::HeightField(h) => h.project_point_bounded(p_local, max_d2),
-                Shape3d::Voxels(v) => v.project_point_bounded(p_local, max_d2),
+                Shape3d::HeightField(h) => h.project_point_bounded(p_local, max_d2, mode),
+                Shape3d::Voxels(v) => v.project_point_bounded(p_local, max_d2, mode),
                 _ => None,
             };
             let Some((best_d2, best_q, best_n, subshape)) = hit else {
@@ -1426,8 +1488,22 @@ pub fn project_point_bounded_3d(
             if !point.is_finite() || !distance.is_finite() || distance > max_distance {
                 return PointProjection3d::invalid();
             }
+            let triangle_index = match shape {
+                Shape3d::TriMesh(m) => m.originals.binary_search(&subshape).ok().map(|i| i as u32),
+                _ => Some(subshape),
+            };
+            let is_inside = matches!(shape,Shape3d::Voxels(v) if v.contains_cell_point(p));
+            let best_n = if is_inside && distance > 0. {
+                -best_n
+            } else {
+                best_n
+            };
             return PointProjection3d {
                 point,
+                is_inside,
+                feature_id: FeatureId3d(subshape),
+                triangle_index,
+                subshape_id: subshape,
                 normal: unit_or(tf.q.rotate(best_n), Vec3::Y),
                 distance: flush_subnormal_f32(distance),
                 inside: false,
@@ -1445,6 +1521,10 @@ pub fn project_point_bounded_3d(
         normal: unit_or(tf.q.rotate(n), Vec3::Y),
         distance: flush_subnormal_f32(distance),
         inside,
+        is_inside: inside,
+        feature_id,
+        triangle_index: None,
+        subshape_id: 0,
         subshape: 0,
     }
 }
@@ -2319,6 +2399,35 @@ fn build_rounded_box_hit(
     })
 }
 
+pub(crate) fn cast_index(
+    a: &Shape3d,
+    ta: Transform3,
+    d: Vec3,
+    index: &crate::TriangleBvh3d,
+    tb: Transform3,
+    end: f32,
+    mode: SimdMode,
+) -> Option<ShapeCastHit3d> {
+    let motion = Motion::new(a, ta, d, Vec3::ZERO, tb, end, 64, mode)?;
+    let mut best = None;
+    index.bvh().query_aabb_with(
+        motion.bounds(),
+        baryx_foundation::bvh::CollisionFilter::ALL,
+        mode,
+        |id| {
+            let f = index.face(id);
+            if let Some(hit) = motion.advance(&f.vertices, None, Some(f), BackFaceMode::DoubleSided)
+                && hit.status == ShapeCastStatus::Hit
+                && best
+                    .as_ref()
+                    .is_none_or(|b| cmp_cast_hit_3d(&hit, b).is_lt())
+            {
+                best = Some(hit);
+            }
+        },
+    );
+    best
+}
 #[cfg(test)]
 mod tests {
     use super::*;

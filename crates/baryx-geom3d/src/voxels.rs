@@ -522,6 +522,47 @@ impl VoxelGrid3d {
         let s = self.voxel_size;
         Vec3::new(x as f32 * s.x, y as f32 * s.y, z as f32 * s.z).flush_subnormal()
     }
+    pub(crate) fn contains_cell_point(&self, p: Vec3) -> bool {
+        let s = self.voxel_size;
+        let indices = |v: f32, d: f32| {
+            let i = (v / d) as u32;
+            [i.saturating_sub(1), i, i.saturating_add(1)]
+        };
+        for x in indices(p.x, s.x) {
+            for y in indices(p.y, s.y) {
+                for z in indices(p.z, s.z) {
+                    if self.is_solid(x, y, z)
+                        && self.cell_bounds([x, y, z]).intersects(Aabb3::new(p, p))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+    pub(crate) fn visit_solid_bounds(&self, b: Aabb3, mut f: impl FnMut(Aabb3) -> bool) {
+        if !self.bounds.intersects(b) {
+            return;
+        }
+        if self.filled {
+            f(self.bounds);
+            return;
+        }
+        let s = self.voxel_size;
+        for z in crate::export::grid_range(b.min.z, b.max.z, s.z, self.dims[2]) {
+            for y in crate::export::grid_range(b.min.y, b.max.y, s.y, self.dims[1]) {
+                for x in crate::export::grid_range(b.min.x, b.max.x, s.x, self.dims[0]) {
+                    if self.is_solid(x, y, z) {
+                        let cell = self.cell_bounds([x, y, z]);
+                        if cell.intersects(b) && f(cell) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
     fn cell_bounds(&self, c: Cell) -> Aabb3 {
         let a = self.vertex(c);
         let b = self.vertex(c.map(|i| i + 1));
@@ -665,14 +706,16 @@ impl VoxelGrid3d {
         &self,
         p: DVec3,
         max_dist_sq: f64,
+        mode: SimdMode,
     ) -> Option<(f64, DVec3, Vec3, u32)> {
         let mut best_d2 = max_dist_sq;
         let mut best = None;
-        visit_bvh4_nodes_closest_point(
+        crate::heightfield::visit_nearest(
             self.blocks.nodes(),
             self.blocks.leaves(),
-            p,
+            [p, p],
             &mut best_d2,
+            mode,
             |block_id, limit_d2| {
                 self.visit_block(block_id, None, |f| {
                     project_triangle_into(p, f, limit_d2, &mut best);
