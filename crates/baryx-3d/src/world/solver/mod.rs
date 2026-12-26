@@ -1,0 +1,343 @@
+use super::*;
+use crate::joint::{Joint, Phase, angular_error};
+use ::core::array::from_fn;
+use ::core::ops::{Add, Div, Mul, Neg, Sub};
+
+mod batch;
+mod contact;
+mod contact_kernel;
+mod integrate;
+mod joints;
+mod pack;
+mod patch;
+mod simd_ops;
+mod stages;
+mod step;
+#[cfg(test)]
+mod tests;
+
+pub(super) use contact::{conveyor_axis, meets_hit_event_threshold};
+pub(super) use integrate::target_velocity;
+pub(super) use simd_ops::Pass;
+
+use batch::Stage;
+use batch::*;
+use contact::*;
+use contact_kernel::*;
+use integrate::*;
+use joints::*;
+use pack::*;
+use patch::*;
+use simd_ops::*;
+use stages::Context;
+use step::{log_state, quarantine_pair, sanitize};
+
+// Exact, ordered inputs to greedy coloring. Full generational handles and
+// slots distinguish even a swap-remove followed by reuse of the same index.
+#[derive(PartialEq)]
+struct ContactKey {
+    key: PairKey,
+    shapes: [ShapeId; 2],
+    bodies: [BodyId; 2],
+    slots: [BodySlot; 2],
+    sensor: Option<usize>,
+    count: u8,
+    concave: [bool; 2],
+}
+#[derive(PartialEq)]
+struct JointKey {
+    id: JointId,
+    bodies: [BodyId; 2],
+    slots: [BodySlot; 2],
+    kind: Kind,
+    collide_connected: bool,
+}
+#[derive(Default)]
+struct Topology {
+    valid: bool,
+    body_epoch: u64,
+    shape_epoch: u64,
+    awake: Vec<(BodyId, BodySlot)>,
+    contacts: Vec<ContactKey>,
+    joints: Vec<JointKey>,
+}
+// Update in place, avoiding a second copy of the previous frame. A partial
+// update on error is never eligible for reuse.
+fn match_entry<T: PartialEq>(cache: &mut Vec<T>, index: usize, entry: T) -> bool {
+    if let Some(old) = cache.get_mut(index) {
+        if *old == entry {
+            return true;
+        }
+        *old = entry;
+    } else {
+        cache.push(entry);
+    }
+    false
+}
+impl Topology {
+    fn refresh<P: WorldPos3>(&mut self, s: &State<P>, persistent_contacts: bool) -> Res<bool> {
+        let awake = &s.sets.awake_set.sims;
+        let mut same = ::core::mem::take(&mut self.valid)
+            && self.awake.len() == awake.len()
+            && self.contacts.len() == s.contacts.pairs.len()
+            && self.joints.len() == s.links.len();
+        self.awake.truncate(awake.len());
+        self.contacts.truncate(s.contacts.pairs.len());
+        self.joints.truncate(s.links.len());
+        for (i, b) in awake.iter().enumerate() {
+            same &= match_entry(&mut self.awake, i, (b.id, s.slot(b.id)?));
+        }
+        let body_epoch = s.ids.body.epoch();
+        let shape_epoch = s.ids.shape.epoch();
+        let skip_contacts = same
+            && persistent_contacts
+            && self.body_epoch == body_epoch
+            && self.shape_epoch == shape_epoch;
+        if !skip_contacts {
+            for (i, p) in s.contacts.pairs.iter().enumerate() {
+                let [a, b] = p.bodies;
+                let [x, y] = p.shapes;
+                same &= match_entry(
+                    &mut self.contacts,
+                    i,
+                    ContactKey {
+                        key: p.key,
+                        shapes: p.shapes,
+                        bodies: p.bodies,
+                        slots: [s.slot(a)?, s.slot(b)?],
+                        sensor: p.sensor,
+                        count: p.count,
+                        concave: [
+                            s.shape(x)?.data().shape.is_concave(),
+                            s.shape(y)?.data().shape.is_concave(),
+                        ],
+                    },
+                );
+            }
+            self.body_epoch = body_epoch;
+            self.shape_epoch = shape_epoch;
+        }
+        for (i, l) in s.links.iter().enumerate() {
+            let d = l.desc;
+            same &= match_entry(
+                &mut self.joints,
+                i,
+                JointKey {
+                    id: l.id,
+                    bodies: [d.body_a, d.body_b],
+                    slots: [s.slot(d.body_a)?, s.slot(d.body_b)?],
+                    kind: Kind::joint(d.kind),
+                    collide_connected: d.collide_connected,
+                },
+            );
+        }
+        Ok(same)
+    }
+}
+#[derive(Clone, Copy, Default)]
+struct SlimBody<P> {
+    com: P,
+    inv_mass: Vec3,
+    inv_i: SymMat3,
+    rotation: Quat,
+    encoded_state: u32,
+    iso_inv_i: f32,
+    isotropic: bool,
+    is_static: bool,
+}
+impl<P: WorldPos3> SlimBody<P> {
+    #[inline(always)]
+    fn rigid(self) -> Rigid {
+        Rigid {
+            rotation: self.rotation,
+            state: BodyState3d::default(),
+            inv_mass: self.inv_mass,
+            inv_i: self.inv_i,
+        }
+    }
+}
+#[derive(Default)]
+struct Preparation<P> {
+    topology: Topology,
+    bodies: Vec<SlimBody<P>>,
+    has_rotating: bool,
+    // dt and material settings are constant within a tick. Index by substeps.
+    soft: Vec<Option<[Softness; 2]>>,
+}
+impl<P: WorldPos3> Preparation<P> {
+    #[inline(always)]
+    fn endpoint(&self, slot: BodySlot, sim: &BodySim3d<P>) -> SlimBody<P> {
+        if slot.set_index == SET_AWAKE {
+            self.bodies[slot.local_index as usize]
+        } else {
+            let p = sim.prepared(slot.locked_axes().0, 0);
+            let inv_mass = p.rigid.inv_mass;
+            let inv_i = p.rigid.inv_i;
+            let iso_i = isotropic(inv_i);
+            SlimBody {
+                com: p.com,
+                inv_mass,
+                inv_i,
+                rotation: p.rigid.rotation,
+                encoded_state: p.encoded_state,
+                iso_inv_i: if iso_i { inv_i.xx } else { -1.0 },
+                isotropic: iso_i && inv_mass.x == inv_mass.y && inv_mass.y == inv_mass.z,
+                is_static: p.encoded_state == STATIC_DUMMY_ENCODED
+                    && inv_mass == Vec3::ZERO
+                    && inv_i == SymMat3::ZERO,
+            }
+        }
+    }
+}
+#[derive(Default)]
+pub(super) struct Scratch<P> {
+    prepared: Preparation<P>,
+    pub tracks: Tracks,
+    graph: ConstraintGraph,
+    proof: DisjointVerifier,
+    budget: Vec<Budget>,
+    read: Vec<BodyState3d>,
+    w4: Pack<4>,
+    w8: Pack<8>,
+}
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Kind {
+    #[default]
+    Contact,
+    Spherical,
+    Fixed,
+    Hinge,
+    Rail,
+    Distance,
+    Joint,
+}
+impl Kind {
+    fn joint(k: JointKind3d) -> Self {
+        match k {
+            JointKind3d::Spherical => Self::Spherical,
+            JointKind3d::Fixed => Self::Fixed,
+            JointKind3d::Distance(..) => Self::Distance,
+            JointKind3d::Revolute(None, None) => Self::Hinge,
+            JointKind3d::Prismatic(None, None) => Self::Rail,
+            _ => Self::Joint,
+        }
+    }
+    // Only disjoint colors can be partitioned. Keep the original order
+    // within each partition and across the entire overflow stage.
+    fn partition<'a>(
+        ids: &'a [u32],
+        topology: &'a Topology,
+        overflow: bool,
+    ) -> impl Iterator<Item = (Kind, usize)> + 'a {
+        const KINDS: [Kind; 6] = [
+            Kind::Spherical,
+            Kind::Fixed,
+            Kind::Distance,
+            Kind::Hinge,
+            Kind::Rail,
+            Kind::Joint,
+        ];
+        let kinds = if overflow { &KINDS[..1] } else { &KINDS[..] };
+        kinds.iter().flat_map(move |&want| {
+            ids.iter().filter_map(move |&id| {
+                let kind = topology.joints[id as usize].kind;
+                (overflow || kind == want).then_some((kind, id as usize))
+            })
+        })
+    }
+    fn storage(self) -> Self {
+        match self {
+            Self::Spherical | Self::Contact => self,
+            _ => Self::Joint,
+        }
+    }
+}
+
+impl<P> Scratch<P> {
+    pub(super) fn reserve(&mut self, bodies: usize, pairs: usize, mode: SimdMode) -> Res {
+        reserve(&mut self.prepared.topology.awake, bodies)?;
+        reserve(&mut self.prepared.topology.contacts, pairs)?;
+        reserve(&mut self.prepared.topology.joints, pairs)?;
+        reserve(&mut self.prepared.bodies, bodies)?;
+        reserve(&mut self.prepared.soft, 128)?;
+        reserve(&mut self.tracks.offsets, bodies)?;
+        reserve(&mut self.tracks.parts, bodies)?;
+        reserve(&mut self.tracks.samples, bodies.saturating_mul(16))?;
+        reserve(&mut self.budget, bodies)?;
+        reserve(&mut self.read, bodies.saturating_add(1))?;
+        if bodies > 0 {
+            let last = (bodies - 1) as u32;
+            let _ = self.graph.try_add_contact(0, &[last]);
+            self.graph.clear_preserving_capacity();
+            let pair = if bodies > 1 {
+                &[0u32, 1][..]
+            } else {
+                &[0u32][..]
+            };
+            for _ in 0..32 {
+                let _ = self.graph.try_add_contact(0, pair);
+            }
+            self.graph.clear_preserving_capacity();
+            for _ in 0..32 {
+                let _ = self.graph.try_add_contact(0, &[0]);
+            }
+            self.graph.clear_preserving_capacity();
+            for _ in 0..32 {
+                let _ = self.graph.try_add_rigid_mesh_contact(0, 1, pair);
+            }
+            self.graph.clear_preserving_capacity();
+            for _ in 0..32 {
+                let _ = self.graph.try_add_rigid_mesh_contact(0, 1, &[0]);
+            }
+            self.graph.clear_preserving_capacity();
+            for _ in 0..32 {
+                let _ = self.graph.try_add_joint(0, pair);
+            }
+            self.graph.clear_preserving_capacity();
+            for _ in 0..32 {
+                let _ = self.graph.try_add_joint(0, &[0]);
+            }
+            self.graph.clear_preserving_capacity();
+        }
+        #[cfg(target_arch = "x86_64")]
+        if SimdLevel::resolve(mode) == SimdLevel::Avx2 {
+            return self.w8.reserve(pairs);
+        }
+        let _ = mode;
+        self.w4.reserve(pairs)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Tracks {
+    pub bullets: bool,
+    offsets: Vec<usize>,
+    parts: Vec<usize>,
+    samples: Vec<(Vec3, Quat)>,
+    pub kinematic: bool,
+}
+impl<P> Scratch<P> {
+    pub(super) fn prevents_sleep(&self, i: usize, velocity: Vec3) -> bool {
+        // An articulated contact can wake a body after the rigid solve. It
+        // has no substep sample yet and must stay awake for its first solve.
+        let Some(b) = self.budget.get(i) else {
+            return true;
+        };
+        self.read[i + 1].lin_vel == velocity && mask(b.linear, b.bits) != Vec3::ZERO
+    }
+    pub(super) fn invalidate_plan(&mut self) {
+        self.prepared.topology.valid = false;
+        self.w4.planned = false;
+        self.w8.planned = false;
+        self.w4.verified.invalidate();
+        self.w8.verified.invalidate();
+    }
+    pub fn path(&self, i: usize) -> &[(Vec3, Quat)] {
+        if let Some(&start) = self.tracks.offsets.get(i) {
+            &self.tracks.samples
+                [start..start + self.budget[i].steps as usize * self.tracks.parts[i]]
+        } else {
+            &[]
+        }
+    }
+}

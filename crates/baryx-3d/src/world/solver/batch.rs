@@ -1,0 +1,1040 @@
+use super::*;
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct Rate {
+    pub(super) steps: u32,
+    pub(super) iters: u32,
+}
+pub(super) struct Batch<const W: usize, D> {
+    pub(super) a: Mass<W>,
+    pub(super) b: Mass<W>,
+    pub(super) h: Column<W>,
+    pub(super) rate: [Rate; W],
+    pub(super) uniform: bool,
+    pub(super) bounce: bool,
+    pub(super) static_a: bool,
+    pub(super) isotropic: bool,
+    pub(super) invalid: [bool; W],
+    pub(super) ids: [usize; W],
+    pub(super) states: ([u32; W], [u32; W]),
+    pub(super) error: Option<PhysicsError>,
+    pub(super) len: usize,
+    pub(super) data: D,
+}
+impl<const W: usize, D: Default> Default for Batch<W, D> {
+    fn default() -> Self {
+        Self {
+            a: Default::default(),
+            b: Default::default(),
+            h: Column([1.; W]),
+            rate: [Rate::default(); W],
+            uniform: true,
+            bounce: false,
+            static_a: false,
+            isotropic: false,
+            invalid: [false; W],
+            ids: [0; W],
+            states: ([0; W], [0; W]),
+            error: None,
+            len: 0,
+            data: Default::default(),
+        }
+    }
+}
+#[derive(Clone, Copy, Default)]
+pub(super) struct Stage {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) overflow: bool,
+}
+#[derive(Clone, Copy)]
+pub(super) struct Run {
+    pub(super) kind: Kind,
+    pub(super) first: usize,
+    pub(super) end: usize,
+    pub(super) count: usize,
+    pub(super) stage: usize,
+    pub(super) offset: usize,
+    pub(super) all_static_a: bool,
+    pub(super) all_isotropic: bool,
+}
+#[derive(Default)]
+pub(super) struct Storage<const W: usize, D> {
+    pub(super) active: usize,
+    pub(super) items: Vec<Batch<W, D>>,
+    pub(super) len: usize,
+}
+pub(super) fn refresh_batches<const W: usize, D: Rows<W>>(
+    budget: &[Budget],
+    batches: &mut [Batch<W, D>],
+    rot_epoch: u32,
+) {
+    for batch in batches {
+        for i in 0..batch.len {
+            let id_a = batch.states.0[i];
+            let id_b = batch.states.1[i];
+            let da =
+                is_dynamic_state(id_a) && budget[decode_state_index(id_a)].rot_epoch == rot_epoch;
+            let db =
+                is_dynamic_state(id_b) && budget[decode_state_index(id_b)].rot_epoch == rot_epoch;
+            if !da && !db {
+                continue;
+            }
+            if da {
+                batch.a.set_inv_i(i, budget[decode_state_index(id_a)].inv_i);
+            }
+            if db {
+                batch.b.set_inv_i(i, budget[decode_state_index(id_b)].inv_i);
+            }
+            let a = batch.a.rigid(i, Quat::IDENTITY, Default::default());
+            let b = batch.b.rigid(i, Quat::IDENTITY, Default::default());
+            let static_a = batch.static_a
+                || (id_a == STATIC_DUMMY_ENCODED
+                    && a.inv_mass == Vec3::ZERO
+                    && a.inv_i == SymMat3::ZERO);
+            let static_b = id_b == STATIC_DUMMY_ENCODED
+                && b.inv_mass == Vec3::ZERO
+                && b.inv_i == SymMat3::ZERO;
+            match batch.data.view() {
+                View::Contact(p) => {
+                    for patch in ::core::iter::once(&mut p.first).chain(&mut p.extra[..p.extra_len])
+                    {
+                        patch.refresh_mass(i, &a, &b, static_a, static_b);
+                    }
+                }
+                View::Joint(j) => {
+                    if matches!(
+                        j.joint[i].kind,
+                        JointKind3d::Fixed | JointKind3d::Prismatic(..) | JointKind3d::Motor(..)
+                    ) {
+                        j.joint[i].angular_mass = crate::mass::solve_spd3(a.inv_i + b.inv_i);
+                    }
+                }
+                View::Spherical(j) => j.isotropic = false,
+            }
+        }
+    }
+}
+impl<const W: usize, D: Rows<W>> Storage<W, D> {
+    pub(super) fn mass_chunk(&self, minimum: usize) -> usize {
+        // Sparse batches can have as few as one active lane.
+        if self.active < minimum.max(129) {
+            self.len.max(1)
+        } else {
+            128 / W
+        }
+    }
+    pub(super) fn refresh_mass(
+        &mut self,
+        budget: &[Budget],
+        rot_epoch: u32,
+        scheduler: &dyn TaskScheduler,
+        minimum: usize,
+    ) -> Res {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let chunk = self.mass_chunk(minimum);
+        for_each_dense_chunk(
+            &mut self.items[..self.len],
+            chunk,
+            TaskKind::SolverGang,
+            scheduler,
+            |_, batches| refresh_batches(budget, batches, rot_epoch),
+        )
+    }
+    pub(super) fn push_local(&mut self, id: usize, new: bool, a: u32, b: u32, dummy: u32) -> usize {
+        let end = self.push(id, new);
+        let batch = &mut self.items[end - 1];
+        if new {
+            batch.states = ([dummy; W], [dummy; W]);
+        }
+        batch.states.0[batch.len - 1] = a;
+        batch.states.1[batch.len - 1] = b;
+        end
+    }
+    pub(super) fn push(&mut self, id: usize, new: bool) -> usize {
+        self.active += 1;
+        if new {
+            if self.len == self.items.len() {
+                self.items.push(Default::default());
+            }
+            self.items[self.len].len = 0;
+            self.len += 1;
+        }
+        let b = &mut self.items[self.len - 1];
+        b.ids[b.len] = id;
+        b.len += 1;
+        self.len
+    }
+}
+#[derive(Clone, Copy)]
+pub(super) struct Writeback {
+    pub(super) batch: usize,
+    pub(super) lane: usize,
+    // None means that the ordered store must handle a slab or empty pair.
+    pub(super) valid: Option<bool>,
+}
+
+#[inline(always)]
+pub(super) fn contact_pass_early_out(
+    pass: Pass,
+    iter: u32,
+    bounce: bool,
+    cfg: SolverConfig,
+) -> bool {
+    (pass == Pass::Finish && iter == 0 && (!bounce || cfg.enable_restitution_propagation))
+        || (pass == Pass::Propagate && !bounce)
+}
+
+#[inline(always)]
+pub(super) fn contact_pass_uses_pose(pass: Pass, step: u32, iter: u32) -> bool {
+    (pass == Pass::Push && step != 0)
+        || pass == Pass::Relax
+        || (pass == Pass::Warm && step != 0)
+        || (pass == Pass::Finish && iter != 0)
+        || (pass == Pass::Propagate && step != 0)
+}
+
+/// Shared contact-patch execution kernel used by both the fast gang path (`run_contact`) and
+/// the overflow / custom-constraint / articulation path (`Batch::run`), guaranteeing 0-bit
+/// parity across all scheduling paths.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(super) fn solve_contact_patches<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
+    s: S,
+    p: &mut Patches<W>,
+    body_a: &Mass<W>,
+    body_b: &Mass<W>,
+    h_col: &Column<W>,
+    len: usize,
+    x: &mut [BodyState3d; W],
+    y: &mut [BodyState3d; W],
+    pass: Pass,
+    step: u32,
+    iter: u32,
+    cfg: SolverConfig,
+    active: &[bool; W],
+    cold: bool,
+) {
+    let pose = contact_pass_uses_pose(pass, step, iter);
+    let mut a = A::gather(s, body_a, x, pose);
+    let mut b = ContactBody::<S, C>::gather(s, body_b, y, pose);
+    let h = h_col.read(s);
+    for c in ::core::iter::once(&mut p.first).chain(&mut p.extra[..p.extra_len]) {
+        if cold {
+            if c.any_measure && step > 0 {
+                let n = c.normal.read(s);
+                let z = X::splat(s, 0.);
+                let one = X::splat(s, 1.);
+                let (da, db, translation) = if pose {
+                    (a.rotate_inv(n), b.rotate(n, true), n.dot(a.sub_p(b.p)))
+                } else {
+                    (n, n, z)
+                };
+                let mut base = c.base.read(s);
+                if pose
+                    && c.has_skin_radius
+                    && let Some(cold_cols) = c.cold.as_deref()
+                {
+                    base = base
+                        + cold_cols.rad_b.read(s) * (db.dot(n) - one)
+                        + cold_cols.rad_a.read(s) * (da.dot(n) - one);
+                }
+                let gap = Gap {
+                    translation,
+                    da,
+                    db,
+                    base,
+                };
+                let mut speeds = [z; 4];
+                for (k, pt) in c.points.iter().take(c.max_points).enumerate() {
+                    let (ra, rb) = pt.arms(s);
+                    let l = pt.lambda.read(s);
+                    let v = n.dot(a.rel_vel(&b, ra, rb));
+                    let g = gap.at(ra, rb);
+                    let live = c.count.read(s).gt(X::splat(s, k as f32));
+                    let mid_hit =
+                        s.mask_and(live, s.mask_and(l.eq(z), s.mask_not((g + v * h).gt(z))));
+                    speeds[k] = (-v).max(z).when(mid_hit, z);
+                }
+                c.record_point_speeds(&speeds, active);
+            }
+            for i in 0..len {
+                if !active[i] {
+                    continue;
+                }
+                c.tangent_u.0[i] = 0.;
+                c.tangent_v.0[i] = 0.;
+                if c.has_rolling
+                    && let Some(cold_cols) = c.cold.as_deref_mut()
+                {
+                    cold_cols.roll.set(i, Vec3::ZERO);
+                }
+                c.spin.0[i] = 0.;
+                for pt in &mut c.points {
+                    pt.lambda.0[i] = 0.;
+                }
+            }
+        }
+        patch_contact(s, c, &mut a, &mut b, pass, step, iter, h, cfg, active, pose);
+        // Rolling drag and the contact-plane impulse share angular DOFs.
+        // Refine this coupled system locally before releasing the batch.
+        if pass == Pass::Relax
+            && c.has_rolling
+            && let Some(cold_cols) = c.cold.as_deref()
+        {
+            let refine = from_fn(|i| active[i] && cold_cols.rolling.0[i] > 0. && c.count.0[i] > 1.);
+            if refine.iter().any(|&v| v) {
+                a.scatter(x, active);
+                b.scatter(y, active);
+                for _ in 0..3 {
+                    patch_contact(
+                        s, c, &mut a, &mut b, pass, step, iter, h, cfg, &refine, pose,
+                    );
+                }
+                a.scatter(x, &refine);
+                b.scatter(y, &refine);
+                a = A::gather(s, body_a, x, pose);
+                b = ContactBody::<S, C>::gather(s, body_b, y, pose);
+            }
+        }
+    }
+    a.scatter(x, active);
+    b.scatter(y, active);
+}
+
+impl<const W: usize> Batch<W, Patches<W>> {
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(super) fn run_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>>(
+        &mut self,
+        s: S,
+        x: &mut [BodyState3d; W],
+        y: &mut [BodyState3d; W],
+        pass: Pass,
+        step: u32,
+        iter: u32,
+        cfg: SolverConfig,
+    ) {
+        let enabled = |r: Rate| {
+            step < r.steps && (pass == Pass::Finish || pass == Pass::Propagate || iter < r.iters)
+        };
+        if self.uniform && !enabled(self.rate[0]) {
+            return;
+        }
+        if contact_pass_early_out(pass, iter, self.bounce, cfg) {
+            return;
+        }
+        let mut active = [false; W];
+        for (i, lane) in active.iter_mut().enumerate() {
+            *lane = i < self.len && !self.invalid[i] && (self.uniform || enabled(self.rate[i]));
+        }
+        let cold = !cfg.enable_warm_starting && pass == Pass::Push && iter == 0;
+        solve_contact_patches::<S, C, A, W>(
+            s,
+            &mut self.data,
+            &self.a,
+            &self.b,
+            &self.h,
+            self.len,
+            x,
+            y,
+            pass,
+            step,
+            iter,
+            cfg,
+            &active,
+            cold,
+        );
+    }
+}
+impl<const W: usize, D: Rows<W>> Batch<W, D> {
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(super) fn run<S: Simd>(
+        &mut self,
+        s: S,
+        x: &mut [BodyState3d; W],
+        y: &mut [BodyState3d; W],
+        pass: Pass,
+        step: u32,
+        iter: u32,
+        cfg: SolverConfig,
+        paths: &crate::path::PathRegistry,
+    ) {
+        let enabled = |r: Rate| {
+            step < r.steps && (pass == Pass::Finish || pass == Pass::Propagate || iter < r.iters)
+        };
+        if self.uniform && !enabled(self.rate[0]) {
+            return;
+        }
+        let mut active = [false; W];
+        for (i, lane) in active.iter_mut().enumerate() {
+            *lane = i < self.len && !self.invalid[i] && (self.uniform || enabled(self.rate[i]));
+        }
+        // Rate is lane-local, including extra sweeps and substeps. Sample
+        // at final Push AND final Relax so stretch loads in Push and friction
+        // loads in Relax are both captured for breakable joints.
+        let final_push = |i: usize| pass == Pass::Push && iter + 1 == self.rate[i].iters;
+        let final_relax = |i: usize| pass == Pass::Relax && iter + 1 == self.rate[i].iters;
+        let cold = !cfg.enable_warm_starting && pass == Pass::Push && iter == 0;
+        if let View::Joint(j) = self.data.view() {
+            if j.kind != Kind::Joint {
+                let mut a = Body::gather(s, &self.a, x, true);
+                let mut b = Body::gather(s, &self.b, y, true);
+                if cold {
+                    for (i, &live) in active.iter().enumerate() {
+                        if live {
+                            j.anchors.linear.set(i, Vec3::ZERO);
+                            j.joint[i].angular = Vec3::ZERO;
+                            j.joint[i].rows.fill(0.);
+                        }
+                    }
+                }
+                j.solve_wide(s, &mut a, &mut b, x, y, self.h.read(s), pass, &active);
+                if (pass == Pass::Push || pass == Pass::Relax) && j.anchors.peaks.any {
+                    for i in 0..self.len {
+                        let peak = &mut j.anchors.peaks.lanes[i];
+                        if peak.enabled && active[i] && (final_push(i) || final_relax(i)) {
+                            let reaction = reaction_impulses(
+                                &j.joint[i],
+                                j.anchors.linear.get(i),
+                                x[i].delta_rot * j.a[i],
+                                y[i].delta_rot * j.b[i],
+                            );
+                            peak.record(reaction, self.h.0[i]);
+                        }
+                    }
+                }
+                a.scatter(x, &active);
+                b.scatter(y, &active);
+                return;
+            }
+            let phase = match pass {
+                Pass::Push => Phase::Push,
+                Pass::Relax => Phase::Relax,
+                Pass::Warm => Phase::Warm,
+                _ => return,
+            };
+            for i in 0..self.len {
+                if active[i] {
+                    let mut a = self.a.rigid(i, j.a[i], x[i]);
+                    let mut b = self.b.rigid(i, j.b[i], y[i]);
+                    if cold {
+                        j.joint[i].linear = Vec3::ZERO;
+                        j.joint[i].angular = Vec3::ZERO;
+                        j.joint[i].rows.fill(0.);
+                    }
+                    j.joint[i].solve(&mut a, &mut b, self.h.0[i], phase, paths);
+                    let joint = &mut j.joint[i];
+                    if final_relax(i) {
+                        joint.advance_phase(&a, &b, self.h.0[i]);
+                    }
+                    if final_push(i) || final_relax(i) {
+                        let peak = &mut j.anchors.peaks.lanes[i];
+                        if peak.enabled {
+                            peak.record(
+                                reaction_impulses(
+                                    joint,
+                                    joint.linear,
+                                    a.orientation(),
+                                    b.orientation(),
+                                ),
+                                self.h.0[i],
+                            );
+                        }
+                    }
+                    x[i] = a.state;
+                    y[i] = b.state;
+                }
+            }
+            return;
+        }
+        if contact_pass_early_out(pass, iter, self.bounce, cfg) {
+            return;
+        }
+        if D::KIND == Kind::Contact {
+            if let View::Contact(p) = self.data.view() {
+                solve_contact_patches::<S, FullMass<S>, DynSideA<S, FullMass<S>>, W>(
+                    s, p, &self.a, &self.b, &self.h, self.len, x, y, pass, step, iter, cfg,
+                    &active, cold,
+                );
+            }
+            return;
+        }
+        let mut a = Body::gather(s, &self.a, x, true);
+        let mut b = Body::gather(s, &self.b, y, true);
+        if let View::Spherical(j) = self.data.view() {
+            if cold {
+                for (i, &enabled) in active.iter().enumerate() {
+                    if enabled {
+                        j.linear.set(i, Vec3::ZERO);
+                    }
+                }
+            }
+            spherical(s, j, &mut a, &mut b, pass, &active);
+            if (pass == Pass::Push || pass == Pass::Relax) && j.peaks.any {
+                for (i, &live) in active.iter().take(self.len).enumerate() {
+                    let peak = &mut j.peaks.lanes[i];
+                    if peak.enabled && live && (final_push(i) || final_relax(i)) {
+                        peak.record((j.linear.get(i).to_dvec3().length(), 0.), self.h.0[i]);
+                    }
+                }
+            }
+        }
+        a.scatter(x, &active);
+        b.scatter(y, &active);
+    }
+}
+pub(super) fn owners(a: BodySlot, b: BodySlot) -> ([u32; 2], usize) {
+    let mut ids = [0; 2];
+    let mut n = 0;
+    for s in [a, b] {
+        if s.set_index == SET_AWAKE && s.body_type() == BodyType::Dynamic {
+            ids[n] = s.local_index;
+            n += 1;
+        }
+    }
+    (ids, n)
+}
+impl<const W: usize, D: Rows<W>> Batch<W, D> {
+    pub(super) fn prepare<P: WorldPos3, const CUSTOM: bool>(
+        &mut self,
+        s: &State<P>,
+        broad: &Broad,
+        budget: &[Budget],
+        prep: &Preparation<P>,
+        combiners: hooks::MaterialCombiners,
+        rebuild: bool,
+    ) -> Res {
+        let batch = self;
+        let kind = D::KIND;
+        if rebuild {
+            batch.states = ([0; W], [0; W]);
+        }
+        batch.invalid.fill(false);
+        batch.uniform = true;
+        batch.bounce = false;
+        batch.static_a = batch.len > 0;
+        batch.isotropic = batch.len > 0;
+        if let View::Contact(p) = batch.data.view() {
+            p.first.reset(batch.len);
+            p.extra_len = 0;
+        }
+        if rebuild && batch.len < W {
+            for i in batch.len..W {
+                batch.a.set_zero(i);
+                batch.b.set_zero(i);
+            }
+        }
+        for i in 0..batch.len {
+            let k = batch.ids[i];
+            // The exact topology comparison validated both generations and
+            // dense slots this tick, before any solver workers were launched.
+            let [sa, sb] = if kind == Kind::Contact {
+                prep.topology.contacts[k].slots
+            } else {
+                prep.topology.joints[k].slots
+            };
+            let ba = s.sim(sa);
+            let bb = s.sim(sb);
+            let pa = prep.endpoint(sa, ba);
+            let pb = prep.endpoint(sb, bb);
+            if rebuild {
+                batch.states.0[i] = pa.encoded_state;
+                batch.states.1[i] = pb.encoded_state;
+            }
+            let (a, b) = (pa.rigid(), pb.rigid());
+            batch.static_a &= pa.is_static;
+            batch.isotropic &= pa.isotropic && pb.isotropic;
+            batch.a.set_fast(i, &a, pa.isotropic);
+            batch.b.set_fast(i, &b, pb.isotropic);
+            let base = bb.com_delta(ba);
+            let rate = budget[owners(sa, sb).0[0] as usize];
+            batch.h.0[i] = rate.h;
+            batch.rate[i] = Rate {
+                steps: rate.steps,
+                iters: rate.iters,
+            };
+            batch.uniform &= batch.rate[i] == batch.rate[0];
+            if kind != Kind::Contact {
+                let l = s.links[k];
+                let d = l.desc;
+                let mut frame = d.frame;
+                frame.local_anchor_a -= ba.center;
+                frame.local_anchor_b -= bb.center;
+                let mut joint = Joint::new(frame, d.kind);
+                joint.hertz = d.hertz;
+                joint.zeta = d.zeta;
+                if s.config.enable_warm_starting {
+                    let warm_scale = if l.cache.last_h > 0.0 && l.cache.last_h != rate.h {
+                        min_f32(rate.h / l.cache.last_h, 4.0)
+                    } else {
+                        1.0
+                    };
+                    if warm_scale == 1.0 {
+                        joint.linear = l.cache.linear;
+                        joint.angular = l.cache.angular;
+                        joint.rows = l.cache.rows;
+                    } else {
+                        joint.linear = (l.cache.linear * warm_scale).flush_subnormal();
+                        joint.angular = (l.cache.angular * warm_scale).flush_subnormal();
+                        joint.rows = l.cache.rows;
+                        if matches!(d.kind, JointKind3d::Pulley(_)) {
+                            joint.rows[0] = flush_subnormal_f32(l.cache.rows[0] * warm_scale);
+                        } else {
+                            for r in &mut joint.rows {
+                                *r = flush_subnormal_f32(*r * warm_scale);
+                            }
+                        }
+                    }
+                }
+                joint.phase = l.cache.phase;
+                if let JointKind3d::Pulley(p) = d.kind {
+                    joint.spans = [
+                        ba.com_relative_to(p.ground_anchor_a),
+                        bb.com_relative_to(p.ground_anchor_b),
+                    ];
+                }
+                joint.prepare(base, &a, &b, rate.h);
+                let peak = breakage::Peak::new(&d);
+                if !joint.spans.iter().all(|v| v.length_squared().is_finite())
+                    || !joint.ra.length_squared().is_finite()
+                    || !joint.rb.length_squared().is_finite()
+                    || !(base + joint.rb - joint.ra).length_squared().is_finite()
+                    || !finite_tensor(joint.mass)
+                    || !finite_tensor(joint.angular_mass)
+                    || !joint.soft.mass_scale.is_finite()
+                    || !joint.soft.bias_rate.is_finite()
+                    || !joint.soft.impulse_scale.is_finite()
+                {
+                    batch.invalid[i] = true;
+                    joint = Joint::default();
+                }
+                match batch.data.view() {
+                    View::Joint(j) => {
+                        j.kind = Kind::joint(d.kind);
+                        j.anchors.peaks.set(i, peak);
+                        j.anchors.set(i, &joint);
+                        j.joint[i] = joint;
+                        j.a[i] = a.rotation;
+                        j.b[i] = b.rotation;
+                    }
+                    View::Spherical(j) => {
+                        j.isotropic =
+                            (i == 0 || j.isotropic) && isotropic(a.inv_i) && isotropic(b.inv_i);
+                        j.peaks.set(i, peak);
+                        j.set(i, &joint);
+                    }
+                    _ => return Err(BAD),
+                }
+                continue;
+            }
+            let p = &s.contacts.pairs[k];
+            let sha = s.shape(p.shapes[0])?;
+            let shb = s.shape(p.shapes[1])?;
+            let (da, db) = (sha.data(), shb.data());
+            let (friction, restitution) = if CUSTOM {
+                (0.0, 0.0)
+            } else {
+                hooks::combine_material_coeffs_ordered(
+                    sha.id,
+                    da,
+                    sha.sqrt_friction,
+                    shb.id,
+                    db,
+                    shb.sqrt_friction,
+                    combiners,
+                )?
+            };
+            let ground = sa.body_type() != BodyType::Dynamic || sb.body_type() != BodyType::Dynamic;
+            let soft = prep.soft[rate.steps as usize].ok_or(BAD)?[ground as usize];
+            // A mesh may promote from one to eight patches at the next tick.
+            // Pre-size both the retained Patch slots and their cold-column boxes
+            // so mid-run slab promotions perform zero heap allocations.
+            if (da.shape.is_concave() || db.shape.is_concave())
+                && let View::Contact(data) = batch.data.view()
+            {
+                if data.extra.len() < 7 {
+                    reserve(&mut data.extra, 7)?;
+                    while data.extra.len() < 7 {
+                        data.extra.push(Patch::default());
+                    }
+                }
+                for extra in &mut data.extra[..7] {
+                    if extra.cold.is_none() {
+                        extra.cold = Some(Box::default());
+                    }
+                }
+            }
+            for (t, w) in s.contacts.warm(p).iter().enumerate() {
+                let m = broad.manifold(p.start + t);
+                let shapes = (da.shape.baked(), db.shape.baked());
+                let cap = matches!(
+                    shapes,
+                    (Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_), _)
+                        | (_, Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_))
+                );
+                let corners = matches!(shapes, (Shape3d::Box(_), Shape3d::Box(_)))
+                    || m.points[0].feature_id == FeatureId3d::new(1, 0x7f, 0xf0, false);
+                let warm_scale = if w.last_h > 0.0 && w.last_h != rate.h {
+                    min_f32(rate.h / w.last_h, 4.0)
+                } else {
+                    1.0
+                };
+                let (w_slide, w_roll, w_spin) = if warm_scale == 1.0 {
+                    (w.slide, w.roll, w.spin)
+                } else {
+                    (
+                        (w.slide * warm_scale).flush_subnormal(),
+                        (w.roll * warm_scale).flush_subnormal(),
+                        flush_subnormal_f32(w.spin * warm_scale),
+                    )
+                };
+                let mut c = Contact {
+                    normal: m.normal,
+                    measure: da.enable_hit_events || db.enable_hit_events,
+                    friction,
+                    restitution,
+                    rolling: max_f32(da.rolling_resistance, db.rolling_resistance),
+                    twist: max_f32(da.twist_resistance, db.twist_resistance),
+                    speed: da.tangent_speed - db.tangent_speed,
+                    rad_a: rolling_skin_radius(shapes.0),
+                    rad_b: rolling_skin_radius(shapes.1),
+                    paired: m.point_count == 4
+                        && (cap
+                            || corners
+                                && m.points.iter().enumerate().all(|(i, p)| {
+                                    p.feature_id.0 & 0xffff00ff == 0x100f0 + i as u32
+                                })),
+                    count: m.point_count as usize,
+                    tangent: w_slide,
+                    roll: w_roll,
+                    spin: w_spin,
+                    ..Default::default()
+                };
+                if CUSTOM {
+                    let edit = broad.modified(p.start + t);
+                    c.friction = edit.friction;
+                    c.speed = edit.tangent_velocity;
+                    c.restitution = edit.restitution;
+                }
+                finite(c.friction.is_finite() && c.speed.is_finite())?;
+                let id_a = da.local_transform.q == Quat::IDENTITY
+                    && da.local_transform.p == Vec3::ZERO
+                    && ba.center == Vec3::ZERO;
+                let id_b = db.local_transform.q == Quat::IDENTITY
+                    && db.local_transform.p == Vec3::ZERO
+                    && bb.center == Vec3::ZERO;
+                let local = |d: &ShapeDesc3d, x: Vec3, center: Vec3, identity: bool| {
+                    if identity {
+                        x
+                    } else {
+                        d.local_transform.p + d.local_transform.q.rotate(x) - center
+                    }
+                };
+                for (l, v) in m.points().iter().enumerate() {
+                    c.points[l].local = [
+                        local(da, v.local_anchor_a, ba.center, id_a),
+                        local(db, v.local_anchor_b, bb.center, id_b),
+                    ];
+                    c.points[l].lambda = if warm_scale == 1.0 {
+                        w.lambda[l]
+                    } else {
+                        flush_subnormal_f32(w.lambda[l] * warm_scale)
+                    };
+                }
+                // Static planes have zero response. Measure the finite COM
+                // against the plane directly so a distant anchor cannot erase
+                // the manifold's sub-millimetre gap during the solve.
+                let mut base = base;
+                let plane = match shapes {
+                    (Shape3d::HalfSpace(_), _) => Some((0, ba, da, pb.com)),
+                    (_, Shape3d::HalfSpace(_)) => Some((1, bb, db, pa.com)),
+                    _ => None,
+                };
+                if let Some((side, body, desc, origin)) = plane
+                    && let Some(Shape3d::HalfSpace(h)) =
+                        planes::relative(body, desc, origin.to_dvec3())
+                {
+                    base = c.normal * (-h.offset);
+                    for point in &mut c.points[..c.count] {
+                        point.local[side] = Vec3::ZERO;
+                    }
+                }
+                c.prepare(&a, &b, base, soft, pa.is_static, pa.iso_inv_i, pb.iso_inv_i);
+                if c.measure || c.restitution > 0.0 {
+                    // Capture tick-start per-point approach speed BEFORE integrate_velocity
+                    // and Warm so resting contacts have incoming == 0 and graph color order
+                    // cannot pollute impact speeds.
+                    let va = s.state(sa);
+                    let vb = s.state(sb);
+                    let n = c.normal;
+                    for pt in &mut c.points[..c.count] {
+                        let v_a = va.lin_vel + va.ang_vel.cross(pt.ra);
+                        let v_b = vb.lin_vel + vb.ang_vel.cross(pt.rb);
+                        let force_step = |slot: BodySlot, arm: Vec3| {
+                            if slot.set_index != SET_AWAKE || slot.body_type() != BodyType::Dynamic
+                            {
+                                return Vec3::ZERO;
+                            }
+                            let r = budget[slot.local_index as usize];
+                            (mask(r.linear, r.bits) + r.angular.cross(arm)) * r.h
+                        };
+                        pt.force_delta = n.dot(force_step(sb, pt.rb) - force_step(sa, pt.ra));
+                        pt.incoming = max_f32(0.0, -n.dot(v_b - v_a));
+                    }
+                }
+                batch.bounce |= c.restitution > 0.;
+                if let View::Contact(p) = batch.data.view() {
+                    if t == 0 {
+                        p.first.pack(i, &c);
+                    } else {
+                        while p.extra_len < t {
+                            if p.extra.len() <= p.extra_len {
+                                p.extra.push(Patch::default());
+                            }
+                            // Extra manifolds may be absent even in live lanes.
+                            p.extra[p.extra_len].reset(0);
+                            p.extra_len += 1;
+                        }
+                        p.extra[t - 1].pack(i, &c);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// A worker callback is a fresh codegen boundary. Re-enter the selected
+// target-feature context here so the whole arithmetic kernel can inline.
+pub(super) struct ContactKernel<
+    'a,
+    const W: usize,
+    const PASS: u8,
+    const STATIC_A: bool,
+    const ISO: bool,
+> {
+    pub(super) view: DisjointColorSlice<'a, BodyState3d, Batch<W, Patches<W>>, W>,
+    pub(super) step: u32,
+    pub(super) iter: u32,
+    pub(super) cfg: SolverConfig,
+}
+impl<const W: usize, const PASS: u8, const STATIC_A: bool, const ISO: bool> SimdDispatch
+    for ContactKernel<'_, W, PASS, STATIC_A, ISO>
+{
+    type Output = ();
+    #[inline(always)]
+    fn call<S: Simd>(mut self, simd: S) {
+        if W != S::LANES {
+            return;
+        }
+        let pass = if PASS == Pass::Warm as u8 {
+            Pass::Warm
+        } else if PASS == Pass::Push as u8 {
+            Pass::Push
+        } else if PASS == Pass::Relax as u8 {
+            Pass::Relax
+        } else if PASS == Pass::Propagate as u8 {
+            Pass::Propagate
+        } else {
+            Pass::Finish
+        };
+        if STATIC_A {
+            let mut dummy = [BodyState3d::default(); W];
+            if ISO {
+                self.view.for_each_batch_b_only(
+                    #[inline(always)]
+                    |batch, y| {
+                        batch.run_contact::<S, IsoMass<S>, StaticSideA>(
+                            simd, &mut dummy, y, pass, self.step, self.iter, self.cfg,
+                        )
+                    },
+                );
+            } else {
+                self.view.for_each_batch_b_only(
+                    #[inline(always)]
+                    |batch, y| {
+                        batch.run_contact::<S, FullMass<S>, StaticSideA>(
+                            simd, &mut dummy, y, pass, self.step, self.iter, self.cfg,
+                        )
+                    },
+                );
+            }
+        } else if ISO {
+            self.view.for_each_batch(
+                #[inline(always)]
+                |batch, x, y| {
+                    batch.run_contact::<S, IsoMass<S>, DynSideA<S, IsoMass<S>>>(
+                        simd, x, y, pass, self.step, self.iter, self.cfg,
+                    )
+                },
+            );
+        } else {
+            self.view.for_each_batch(
+                #[inline(always)]
+                |batch, x, y| {
+                    batch.run_contact::<S, FullMass<S>, DynSideA<S, FullMass<S>>>(
+                        simd, x, y, pass, self.step, self.iter, self.cfg,
+                    )
+                },
+            );
+        }
+    }
+}
+pub(super) struct Kernel<'a, const W: usize, D, const PASS: u8> {
+    pub(super) view: DisjointColorSlice<'a, BodyState3d, Batch<W, D>, W>,
+    pub(super) step: u32,
+    pub(super) iter: u32,
+    pub(super) cfg: SolverConfig,
+    pub(super) paths: &'a crate::path::PathRegistry,
+}
+impl<const W: usize, D: Rows<W>, const PASS: u8> SimdDispatch for Kernel<'_, W, D, PASS> {
+    type Output = ();
+    #[inline(always)]
+    fn call<S: Simd>(mut self, simd: S) {
+        if W == S::LANES {
+            let pass = if PASS == Pass::Warm as u8 {
+                Pass::Warm
+            } else if PASS == Pass::Push as u8 {
+                Pass::Push
+            } else if PASS == Pass::Relax as u8 {
+                Pass::Relax
+            } else if PASS == Pass::Propagate as u8 {
+                Pass::Propagate
+            } else {
+                Pass::Finish
+            };
+            self.view.for_each_batch(
+                #[inline(always)]
+                |batch, x, y| {
+                    batch.run(simd, x, y, pass, self.step, self.iter, self.cfg, self.paths)
+                },
+            );
+        }
+    }
+}
+
+pub(super) struct Task<'a, const W: usize> {
+    pub(super) level: SimdLevel,
+    pub(super) states: &'a mut [BodyState3d],
+    pub(super) read: &'a [BodyState3d],
+    pub(super) indices: &'a [([u32; W], [u32; W])],
+    pub(super) proof: Option<VerifiedColorPairs<'a, W>>,
+    pub(super) pass: Pass,
+    pub(super) step: u32,
+    pub(super) iter: u32,
+    pub(super) cfg: SolverConfig,
+    pub(super) paths: &'a crate::path::PathRegistry,
+    pub(super) scheduler: &'a dyn TaskScheduler,
+    pub(super) count: usize,
+}
+impl<const W: usize> Task<'_, W> {
+    pub(super) fn execute<D: Rows<W>>(self, batches: &mut [Batch<W, D>]) -> Res {
+        let Some(v) = self.proof.as_ref() else {
+            return dispatch_simd(
+                self.level,
+                Overflow {
+                    task: self,
+                    batches,
+                },
+            );
+        };
+        let Self {
+            level,
+            states,
+            read,
+            pass,
+            step,
+            iter,
+            cfg,
+            paths,
+            scheduler,
+            count,
+            ..
+        } = self;
+        baryx_core::disjoint::run_verified_color_stage_with_grain(
+            states,
+            read,
+            v,
+            batches,
+            count,
+            scheduler,
+            cfg.min_parallel_color_constraints,
+            if D::KIND == Kind::Spherical { 128 } else { 32 },
+            |view| {
+                // One target-feature function per pass, with no vector ABI
+                // between the loop and its gather, solve and scatter.
+                macro_rules! apply {
+                    ($phase:ident) => {
+                        dispatch_simd(
+                            level,
+                            Kernel::<W, D, { Pass::$phase as u8 }> {
+                                view,
+                                step,
+                                iter,
+                                cfg,
+                                paths,
+                            },
+                        )
+                    };
+                }
+                match pass {
+                    Pass::Warm => apply!(Warm),
+                    Pass::Push => apply!(Push),
+                    Pass::Relax => apply!(Relax),
+                    Pass::Finish => apply!(Finish),
+                    Pass::Propagate => apply!(Propagate),
+                }
+            },
+        )
+    }
+}
+
+// Overflow has serial dependencies, but its arithmetic still needs the same
+// target-feature boundary. Commit lane zero before gathering the next row.
+pub(super) struct Overflow<'a, 'b, const W: usize, D> {
+    pub(super) task: Task<'a, W>,
+    pub(super) batches: &'b mut [Batch<W, D>],
+}
+impl<const W: usize, D: Rows<W>> SimdDispatch for Overflow<'_, '_, W, D> {
+    type Output = Res;
+    #[inline(always)]
+    fn call<S: Simd>(self, simd: S) -> Res {
+        if S::LANES != W {
+            return Err(BAD);
+        }
+        let Task {
+            states,
+            read,
+            indices,
+            pass,
+            step,
+            iter,
+            cfg,
+            paths,
+            ..
+        } = self.task;
+        for (batch, (x, y)) in self.batches.iter_mut().zip(indices) {
+            debug_assert_eq!(batch.len, 1);
+            let get = |id| {
+                if is_dynamic_state(id) {
+                    states[decode_state_index(id)]
+                } else {
+                    read[decode_state_index(id)]
+                }
+            };
+            let mut a = x.map(get);
+            let mut b = y.map(get);
+            batch.run(simd, &mut a, &mut b, pass, step, iter, cfg, paths);
+            for (id, st) in [(x[0], a[0]), (y[0], b[0])] {
+                if is_dynamic_state(id) {
+                    states[decode_state_index(id)] = st;
+                }
+            }
+        }
+        Ok(())
+    }
+}

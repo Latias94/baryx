@@ -1,0 +1,512 @@
+use super::ccd::{CcdImpact, CcdScratch};
+use super::*;
+
+mod detect;
+mod lifecycle;
+mod narrow;
+mod sleep;
+#[cfg(test)]
+mod tests;
+
+use narrow::*;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Warm {
+    pub normal: Vec3,
+    pub ids: [u32; 4],
+    pub anchors: [[Vec3; 2]; 4],
+    pub count: usize,
+    pub lambda: [f32; 4],
+    pub slide: Vec3,
+    pub roll: Vec3,
+    pub spin: f32,
+    pub last_h: f32,
+}
+impl Warm {
+    // Populate only live witnesses. The rest of a fresh cache stays zero
+    // even if geometry used the tail as scratch during clipping.
+    fn set_geometry(&mut self, m: &Manifold3d) {
+        self.count = m.point_count as usize;
+        self.normal = m.normal;
+        for (i, p) in m.points().iter().enumerate() {
+            self.ids[i] = p.feature_id.0;
+            self.anchors[i] = [p.local_anchor_a, p.local_anchor_b];
+        }
+    }
+}
+#[derive(Clone, Copy)]
+enum Storage {
+    Inline1(Warm),
+    Slab2(usize),
+    Slab4(usize),
+    Slab8(usize),
+}
+#[derive(Clone, Copy)]
+pub(super) struct Pair {
+    pub key: PairKey,
+    pub shapes: [ShapeId; 2],
+    pub bodies: [BodyId; 2],
+    pub sensor: Option<usize>,
+    pub touching: bool,
+    pub count: u8,
+    pub start: usize,
+    storage: Storage,
+}
+impl Pair {
+    fn is_live(&self) -> bool {
+        !self.shapes[0].is_null()
+    }
+    pub(super) fn inline_warm_mut(&mut self) -> Option<&mut Warm> {
+        match &mut self.storage {
+            Storage::Inline1(w) if self.count == 1 => Some(w),
+            _ => None,
+        }
+    }
+    pub(super) fn event(&self, e: &mut StepEvents, kind: ContactEventKind) {
+        if let Some(i) = self.sensor {
+            e.sensors.push(SensorEvent {
+                sensor_shape: self.shapes[i],
+                visitor_shape: self.shapes[1 - i],
+                sensor_body: self.bodies[i],
+                visitor_body: self.bodies[1 - i],
+                entered: matches!(kind, ContactEventKind::Begin),
+            })
+        } else {
+            e.contacts.push(ContactEvent {
+                shape_a: self.shapes[0],
+                shape_b: self.shapes[1],
+                body_a: self.bodies[0],
+                body_b: self.bodies[1],
+                kind,
+            })
+        }
+    }
+}
+
+// Keep canonical views for exact digests and snapshots while queuing lifecycle
+// events in constant payload space per removal. Only the small order indices
+// move on insertion; StepEvents sorts and merges the payload once per tick.
+#[derive(Default)]
+pub(super) struct PendingEvents {
+    events: PendingEndEvents,
+    contact_order: Vec<usize>,
+    sensor_order: Vec<usize>,
+}
+impl PendingEvents {
+    pub(super) fn from_binary(contacts: Vec<ContactEvent>, sensors: Vec<SensorEvent>) -> Self {
+        let mut out = Self::default();
+        for e in contacts {
+            out.events
+                .push_contact_end(e.shape_a, e.shape_b, e.body_a, e.body_b);
+        }
+        for e in sensors {
+            out.events.push_sensor_exit(
+                e.sensor_shape,
+                e.visitor_shape,
+                e.sensor_body,
+                e.visitor_body,
+            );
+        }
+        out.contact_order.extend(0..out.events.contacts().len());
+        out.sensor_order.extend(0..out.events.sensors().len());
+        out
+    }
+    pub(super) fn sensor_exit(&mut self, e: SensorEvent) {
+        let key = (e.sensor_shape, e.visitor_shape);
+        let events = self.events.sensors();
+        if let Err(i) = self
+            .sensor_order
+            .binary_search_by_key(&key, |&j| (events[j].sensor_shape, events[j].visitor_shape))
+        {
+            self.sensor_order.insert(i, events.len());
+            self.events
+                .push_sensor_exit(key.0, key.1, e.sensor_body, e.visitor_body);
+        }
+    }
+    fn push(&mut self, p: &Pair) {
+        if let Some(i) = p.sensor {
+            let key = (p.shapes[i], p.shapes[1 - i]);
+            let events = self.events.sensors();
+            if let Err(index) = self
+                .sensor_order
+                .binary_search_by_key(&key, |&j| (events[j].sensor_shape, events[j].visitor_shape))
+            {
+                self.sensor_order.insert(index, events.len());
+                self.events
+                    .push_sensor_exit(key.0, key.1, p.bodies[i], p.bodies[1 - i]);
+            }
+        } else {
+            let key = (p.shapes[0], p.shapes[1]);
+            let events = self.events.contacts();
+            if let Err(index) = self
+                .contact_order
+                .binary_search_by_key(&key, |&j| (events[j].shape_a, events[j].shape_b))
+            {
+                self.contact_order.insert(index, events.len());
+                self.events
+                    .push_contact_end(key.0, key.1, p.bodies[0], p.bodies[1]);
+            }
+        }
+    }
+    pub(super) fn contacts(&self) -> impl ExactSizeIterator<Item = &ContactEvent> {
+        self.contact_order
+            .iter()
+            .map(|&i| &self.events.contacts()[i])
+    }
+    pub(super) fn sensors(&self) -> impl ExactSizeIterator<Item = &SensorEvent> {
+        self.sensor_order.iter().map(|&i| &self.events.sensors()[i])
+    }
+    pub(super) fn bytes(&self) -> usize {
+        ::core::mem::size_of_val(self.events.contacts())
+            + ::core::mem::size_of_val(self.events.sensors())
+            + (self.contact_order.len() + self.sensor_order.len()) * size_of::<usize>()
+    }
+    pub(super) fn copy_from(&mut self, source: &Self) {
+        self.events.copy_from(&source.events);
+        self.contact_order.clone_from(&source.contact_order);
+        self.sensor_order.clone_from(&source.sensor_order);
+    }
+    pub(super) fn try_reserve(&mut self, pairs: usize) -> Res {
+        self.events.try_reserve(pairs)?;
+        reserve(&mut self.contact_order, pairs)?;
+        reserve(&mut self.sensor_order, pairs)
+    }
+    pub(super) fn finish(&mut self, events: &mut StepEvents) {
+        events.finalize_with_pending(&mut self.events);
+        self.contact_order.clear();
+        self.sensor_order.clear();
+    }
+}
+#[derive(Clone, Default)]
+pub(super) struct Contacts {
+    pub pairs: Vec<Pair>,
+    retired: usize,
+    pub mutated: bool,
+    two: Vec<[Warm; 2]>,
+    four: Vec<[Warm; 4]>,
+    eight: Vec<[Warm; 8]>,
+}
+impl Contacts {
+    // Storage offsets and solver row offsets are rebuilt from live pairs.
+    pub(super) fn push_binary(
+        &mut self,
+        shapes: [ShapeId; 2],
+        bodies: [BodyId; 2],
+        sensor: Option<usize>,
+        touching: bool,
+        warm: &[Warm],
+    ) -> Res {
+        check(warm.len() <= 8)?;
+        self.mutated = true;
+        self.add(
+            Pair {
+                key: PairKey::new(shapes[0].index, shapes[1].index),
+                shapes,
+                bodies,
+                sensor,
+                touching,
+                count: warm.len() as u8,
+                start: 0,
+                storage: Storage::Inline1(Warm::default()),
+            },
+            warm,
+        );
+        Ok(())
+    }
+    pub(super) fn len(&self) -> usize {
+        self.pairs.len() - self.retired
+    }
+    pub(super) fn live_pairs(&self) -> impl Iterator<Item = &Pair> {
+        self.pairs.iter().filter(|p| p.is_live())
+    }
+    fn compact(&mut self) -> bool {
+        if self.retired == 0 {
+            return false;
+        }
+        self.pairs.retain(Pair::is_live);
+        self.retired = 0;
+        true
+    }
+    pub(super) fn reserve(&mut self, pairs: usize) -> Res {
+        reserve(&mut self.pairs, pairs)?;
+        reserve(&mut self.two, pairs)?;
+        reserve(&mut self.four, pairs)?;
+        reserve(&mut self.eight, pairs)
+    }
+    // A CCD hit is already touching when it enters next tick's narrowphase.
+    // Seed lifecycle only, never replay the time-of-impact impulse as a warm start.
+    pub(super) fn impact(
+        &mut self,
+        index: &mut ContactIndex,
+        slots: usize,
+        impact: CcdImpact,
+        events: &mut StepEvents,
+    ) {
+        let CcdImpact {
+            source,
+            shapes,
+            bodies,
+            hit,
+        } = impact;
+        let key = PairKey::new(shapes[0].index, shapes[1].index);
+        index.update(&self.pairs, slots);
+        let existing = index
+            .incident(&self.pairs, source)
+            .find(|&i| self.pairs[i].key == key);
+        let p = if let Some(i) = existing {
+            let p = &mut self.pairs[i];
+            if !p.touching {
+                p.event(events, ContactEventKind::Begin);
+                p.touching = true;
+            }
+            *p
+        } else {
+            let p = Pair {
+                key,
+                shapes,
+                bodies,
+                sensor: None,
+                touching: true,
+                count: 0,
+                start: 0,
+                storage: Storage::Inline1(Default::default()),
+            };
+            p.event(events, ContactEventKind::Begin);
+            self.pairs.push(p);
+            self.mutated = true;
+            p
+        };
+        if let Some((approach_speed, normal_impulse)) = hit
+            && (existing.is_none()
+                || !events.contacts.iter().any(|e| {
+                    e.shape_a == shapes[0]
+                        && e.shape_b == shapes[1]
+                        && matches!(e.kind, ContactEventKind::Hit { .. })
+                }))
+        {
+            p.event(
+                events,
+                ContactEventKind::Hit {
+                    approach_speed,
+                    normal_impulse,
+                },
+            );
+        }
+    }
+
+    pub fn copy_into(&self, d: &mut Self) {
+        if self.retired == 0 {
+            d.pairs.clone_from(&self.pairs);
+        } else {
+            d.pairs.clear();
+            d.pairs.extend(self.live_pairs().copied());
+        }
+        d.retired = 0;
+        d.mutated = true;
+        d.two.clone_from(&self.two);
+        d.four.clone_from(&self.four);
+        d.eight.clone_from(&self.eight);
+    }
+    pub fn bytes(&self) -> usize {
+        self.pairs.len() * size_of::<Pair>()
+            + (2 * self.two.len() + 4 * self.four.len() + 8 * self.eight.len()) * size_of::<Warm>()
+    }
+    fn clear(&mut self) {
+        self.pairs.clear();
+        self.retired = 0;
+        self.two.clear();
+        self.four.clear();
+        self.eight.clear();
+    }
+    pub fn warm<'a>(&'a self, p: &'a Pair) -> &'a [Warm] {
+        let a: &[Warm] = match &p.storage {
+            Storage::Inline1(w) => ::core::slice::from_ref(w),
+            Storage::Slab2(i) => &self.two[*i],
+            Storage::Slab4(i) => &self.four[*i],
+            Storage::Slab8(i) => &self.eight[*i],
+        };
+        &a[..p.count as usize]
+    }
+    pub(super) fn reset_body_impulses(&mut self, owner: BodyId) {
+        for i in 0..self.pairs.len() {
+            if self.pairs[i].bodies.contains(&owner) {
+                for w in self.warm_mut(i) {
+                    w.lambda.fill(0.);
+                    w.slide = Vec3::ZERO;
+                    w.roll = Vec3::ZERO;
+                    w.spin = 0.;
+                }
+            }
+        }
+    }
+    pub fn warm_mut(&mut self, i: usize) -> &mut [Warm] {
+        let p = &mut self.pairs[i];
+        let a: &mut [Warm] = match &mut p.storage {
+            Storage::Inline1(w) => ::core::slice::from_mut(w),
+            Storage::Slab2(i) => &mut self.two[*i],
+            Storage::Slab4(i) => &mut self.four[*i],
+            Storage::Slab8(i) => &mut self.eight[*i],
+        };
+        &mut a[..p.count as usize]
+    }
+    fn add(&mut self, p: Pair, w: &[Warm]) {
+        self.allocate(p).copy_from_slice(w);
+    }
+    fn allocate(&mut self, mut p: Pair) -> &mut [Warm] {
+        p.storage = match p.count {
+            0 | 1 => Storage::Inline1(Warm::default()),
+            2 => {
+                self.two.push(Default::default());
+                Storage::Slab2(self.two.len() - 1)
+            }
+            3 | 4 => {
+                self.four.push(Default::default());
+                Storage::Slab4(self.four.len() - 1)
+            }
+            _ => {
+                self.eight.push(Default::default());
+                Storage::Slab8(self.eight.len() - 1)
+            }
+        };
+        let i = self.pairs.len();
+        self.pairs.push(p);
+        self.warm_mut(i)
+    }
+}
+
+// Reverse edges into the active cache. Retiring a pair leaves its position
+// intact until detection compacts the cache, preserving warm-start order.
+#[derive(Default)]
+pub(super) struct ContactIndex {
+    heads: Vec<usize>,
+    previous: Vec<[usize; 2]>,
+    valid: bool,
+    used_by_edits: bool,
+}
+impl ContactIndex {
+    pub(super) fn reset(&mut self) {
+        self.valid = false;
+    }
+    fn update(&mut self, pairs: &[Pair], slots: usize) {
+        const END: usize = usize::MAX;
+        if !self.valid {
+            self.previous.clear();
+            self.heads.fill(END);
+            self.valid = true;
+        }
+        self.heads.resize(slots, END);
+        for (i, p) in pairs.iter().enumerate().skip(self.previous.len()) {
+            let mut prev = [END; 2];
+            if p.is_live() {
+                for (body, prev) in p.bodies.into_iter().zip(&mut prev) {
+                    *prev = ::core::mem::replace(&mut self.heads[body.index as usize], i);
+                }
+            }
+            self.previous.push(prev);
+        }
+    }
+    fn incident<'a>(&'a self, pairs: &'a [Pair], body: BodyId) -> impl Iterator<Item = usize> + 'a {
+        let mut i = self.heads[body.index as usize];
+        ::core::iter::from_fn(move || {
+            while let Some(prev) = self.previous.get(i) {
+                let p = &pairs[i];
+                let edge = i;
+                let side = usize::from(p.bodies[0].index != body.index);
+                i = prev[side];
+                if p.is_live() && p.bodies[side] == body {
+                    return Some(edge);
+                }
+            }
+            None
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Finalized<P> {
+    pub(super) sim: BodySim3d<P>,
+    state: BodyState3d,
+    single: Option<(DynamicProxyId, Aabb3)>,
+    movement: Vec3,
+    quarantined: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Broad {
+    pub contact_index: ContactIndex,
+    pub sleep_graph: PersistentIslandGraph,
+    pub sleep_nodes: Vec<u32>,
+    retiring: Vec<usize>,
+    pub ccd: CcdScratch,
+    seams: Vec<Seam>,
+    pub table: PersistentPairTable,
+    pub keys: Vec<PairKey>,
+    pub candidates: Vec<PairKey>,
+    candidate_mask: Vec<u8>,
+    pub found: Vec<(u32, u32)>,
+    pub moved: Vec<u32>,
+    blocks: Vec<NarrowBlock>,
+    has_mesh_cache: bool,
+    mesh_cache_keys: Vec<PairKey>,
+    mesh_cache_scratch: Vec<(PairKey, [ShapeId; 2], geom::trimesh::MeshCandidateCache3d)>,
+    offsets: Vec<usize>,
+    pub next: Contacts,
+    transitions: Vec<bool>,
+    pub wake: Vec<BodyId>,
+    wake_sets: Vec<u32>,
+    wake_pairs: Vec<PairKey>,
+    preview: NarrowBlock,
+    pub static_wakes: Vec<BodyId>,
+    pub supports: Vec<Vec<BodyId>>,
+    pub members: Vec<u32>,
+    pub sleep: Vec<u32>,
+    pub suppressed: Vec<(BodyId, BodyId)>,
+    pub dirty_keys: bool,
+    pub relink: bool,
+    pub cold_changed: bool,
+    pub hook_cache: hooks::HookCache,
+    pub modified_contacts: bool,
+    pub overrides: Vec<Vec<SolverContact3d>>,
+    pub chunks_changed: bool,
+    pub persistent_contacts: bool,
+    contacts_mutated: bool,
+}
+pub(super) fn sorted(a: BodyId, b: BodyId) -> (BodyId, BodyId) {
+    (a.min(b), a.max(b))
+}
+
+/// World-space cached patch impulses, in canonical shape order.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct ContactImpulse3d {
+    /// Unit normal from the lower handle to the higher one.
+    pub normal: Vec3,
+    /// Total compressive impulse.
+    pub load: f32,
+    /// Coulomb-limited tangential impulse.
+    pub friction: Vec3,
+    /// Rolling torque impulse in the contact plane.
+    pub rolling: Vec3,
+    /// Twist torque impulse about the contact normal.
+    pub twist: f32,
+}
+impl<P: WorldPos3> World3dCore<P> {
+    /// Inspect one active contact patch without mutating the solver cache.
+    pub fn contact_impulse(
+        &self,
+        a: ShapeId,
+        b: ShapeId,
+        patch: usize,
+    ) -> Option<ContactImpulse3d> {
+        let c = &self.s.contacts;
+        let p = c.live_pairs().find(|p| p.shapes == [a.min(b), a.max(b)])?;
+        let w = c.warm(p).get(patch)?;
+        Some(ContactImpulse3d {
+            normal: w.normal,
+            load: w.lambda.iter().sum(),
+            friction: w.slide,
+            rolling: w.roll,
+            twist: w.spin,
+        })
+    }
+}

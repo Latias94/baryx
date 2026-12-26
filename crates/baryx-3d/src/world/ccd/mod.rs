@@ -1,0 +1,281 @@
+//! Swept bounds, time of impact, and ordered publication of continuous contacts.
+use super::{
+    query::{instance, relative_instance},
+    solver::Scratch,
+    *,
+};
+
+use ::core::cmp::Reverse;
+use alloc::collections::BinaryHeap;
+
+mod pipeline;
+mod search;
+#[cfg(test)]
+mod tests;
+mod toi;
+
+use pipeline::sample_path;
+pub(super) use toi::sweep_threshold;
+use toi::*;
+
+const CCD_BLOCK: usize = 64;
+const LINEAR_TARGETS: usize = 16;
+
+#[derive(Clone, Copy)]
+pub(super) struct CcdImpact {
+    pub source: BodyId,
+    pub shapes: [ShapeId; 2],
+    pub bodies: [BodyId; 2],
+    pub hit: Option<(f32, f32)>,
+}
+
+#[derive(Default)]
+pub(super) struct CcdScratch {
+    moving: MovingShapes,
+    states: Vec<BodyState3d>,
+    hits: Vec<Res<Option<SweepHit>>>,
+    order: BinaryHeap<Reverse<SweepOrder>>,
+    clamped: Vec<bool>,
+    solid_time: Vec<f32>,
+    moving_sensors: Vec<ShapeId>,
+    sensor_candidates: Vec<ShapeId>,
+    versions: Vec<u32>,
+    recasts: Vec<usize>,
+    pushes: Vec<Option<SweepHit>>,
+    passed: Vec<(ShapeId, ShapeId)>,
+    carried_bodies: Vec<bool>,
+    carried: Vec<(ShapeId, ShapeId)>,
+    before_projection: Vec<Vec3>,
+    carried_moved: Vec<bool>,
+    carried_next: Vec<bool>,
+}
+
+#[derive(Default)]
+struct MovingShapes {
+    kinematics: Option<Aabb3>,
+    leaves: Vec<Bvh4Leaf3d>,
+    targets: Vec<(u32, f32)>,
+    tree: Bvh4Tree3d,
+    build: Bvh4BuildScratch3d,
+    by_shape: Vec<usize>,
+    reuse: Option<SweepInflation>,
+}
+
+#[derive(Default)]
+struct SweepInflation {
+    negative: Vec3,
+    positive: Vec3,
+}
+impl SweepInflation {
+    fn include(&mut self, start: Aabb3, swept: Aabb3) {
+        self.negative = self.negative.max(start.min - swept.min);
+        self.positive = self.positive.max(swept.max - start.max);
+    }
+    fn fits_tree(&self, tree: &Bvh4Tree3d) -> bool {
+        let bounds = tree.root_bounds();
+        let span = self.negative + self.positive;
+        let limit = (bounds.max - bounds.min) * 0.25;
+        // Keep the committed tree when motion preserves separation along
+        // most axes. Wide motion in several axes warrants a swept rebuild.
+        usize::from(span.x > limit.x)
+            + usize::from(span.y > limit.y)
+            + usize::from(span.z > limit.z)
+            <= 1
+    }
+    fn search_area(&self, area: Aabb3) -> Aabb3 {
+        let up = |v: Vec3| Vec3::new(v.x.next_up(), v.y.next_up(), v.z.next_up());
+        Aabb3::new(
+            -up(up(self.positive) - area.min),
+            up(area.max + up(self.negative)),
+        )
+    }
+}
+
+struct SweptShape {
+    bounds: Aabb3,
+    travel: f32,
+}
+
+fn sphere_at_pivot(shape: &Shape3d, arm: Vec3) -> bool {
+    arm == Vec3::ZERO && matches!(shape.baked(), Shape3d::Sphere(s) if s.center == Vec3::ZERO)
+}
+
+// Each solver increment takes the short rotation arc. The rotated shape at
+// both endpoints bounds the chord of every point. For a point at radius r,
+// the sagitta is at most r * sin(half_angle)^2 for angles up to pi.
+fn swept_shape(
+    shape: &Shape3d,
+    start: Quat,
+    arm: Vec3,
+    base: Aabb3,
+    path: &[(Vec3, Quat)],
+) -> SweptShape {
+    let mut out = SweptShape {
+        bounds: base,
+        travel: 0.,
+    };
+    let (mut p, mut q, mut previous) = (Vec3::ZERO, Quat::IDENTITY, base);
+    let mut local = base;
+    let sphere_at_pivot = sphere_at_pivot(shape, arm);
+    let mut radius = None;
+    for &(next, rotation) in path {
+        let mut pad = 0.;
+        if !sphere_at_pivot && rotation != q {
+            let r = *radius
+                .get_or_insert_with(|| (base.min + arm).abs().max((base.max + arm).abs()).length());
+            let arc = rotation * q.conjugate();
+            let sin2 = Vec3::new(arc.x, arc.y, arc.z).length_squared();
+            let offset = rotation.rotate(arm) - arm;
+            local = shape.compute_aabb(Transform3 {
+                p: offset,
+                q: rotation * start,
+            });
+            pad = r * (sin2 + 8. * f32::EPSILON);
+            out.travel += r * turn(q, rotation).length();
+        }
+        let endpoint = Aabb3::new(local.min + next, local.max + next);
+        let span = previous.union(endpoint);
+        let pad = Vec3::splat(pad);
+        out.bounds = out.bounds.union(Aabb3::new(span.min - pad, span.max + pad));
+        out.travel += (next - p).length();
+        (p, q, previous) = (next, rotation, endpoint);
+    }
+    out
+}
+
+impl CcdScratch {
+    // After publication swaps the buffers these are the Relax predictions.
+    pub(super) fn predicted(&self, i: usize) -> BodyState3d {
+        self.states[i]
+    }
+
+    pub(super) fn reserve(&mut self, bodies: usize, shapes: usize) -> Res {
+        reserve(&mut self.states, bodies)?;
+        reserve(&mut self.hits, bodies)?;
+        reserve(&mut self.clamped, bodies)?;
+        reserve(&mut self.solid_time, bodies)?;
+        reserve(&mut self.versions, bodies)?;
+        reserve(&mut self.recasts, shapes)?;
+        reserve(&mut self.pushes, bodies)?;
+        reserve(&mut self.carried_bodies, bodies)?;
+        reserve(&mut self.before_projection, bodies)?;
+        reserve(&mut self.carried_moved, bodies)?;
+        reserve(&mut self.carried_next, bodies)?;
+        reserve(&mut self.moving_sensors, shapes)?;
+        reserve(&mut self.sensor_candidates, shapes)?;
+        reserve(&mut self.moving.leaves, shapes)?;
+        reserve(&mut self.moving.targets, shapes)?;
+        reserve(&mut self.moving.by_shape, shapes)?;
+        self.order
+            .try_reserve(bodies.saturating_sub(self.order.len()))
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        reserve(&mut self.passed, shapes)?;
+        reserve(&mut self.carried, shapes)?;
+        Ok(())
+    }
+}
+impl MovingShapes {
+    fn clear(&mut self) {
+        self.leaves.clear();
+        self.targets.clear();
+        self.kinematics = None;
+        self.reuse = None;
+    }
+
+    fn prepare<P: WorldPos3>(
+        &mut self,
+        s: &State<P>,
+        solver: &Scratch<P>,
+        _ordered: bool,
+        committed: Option<&Bvh4Tree3d>,
+    ) -> Res {
+        let awake = &s.sets.awake_set;
+        let committed = committed.filter(|tree| tree.leaf_count() > LINEAR_TARGETS);
+        let mut inflation = SweepInflation::default();
+        for (i, b) in awake.sims.iter().enumerate() {
+            let kinematic = s.slot(b.id)?.body_type() == BodyType::Kinematic;
+            if awake.states[i].flags != 0 {
+                continue;
+            }
+            let path = solver.path(i);
+            let mut cursor = b.head;
+            while let Some(id) = cursor {
+                let sh = s.shape(id)?;
+                cursor = sh.next;
+                let d = sh.data();
+                if d.is_sensor || d.shape.is_empty() {
+                    continue;
+                }
+                let origin = instance(b, d);
+                let q = b.rotation * d.local_transform.q;
+                let arm = b.rotation.rotate(d.local_transform.p - b.center);
+                let base = d.shape.compute_aabb(Transform3 { p: Vec3::ZERO, q });
+                let swept = swept_shape(&d.shape, q, arm, base, path);
+                let bounds = Aabb3::from_f64_offset(swept.bounds, origin);
+                if !bounds.min.is_finite() || !bounds.max.is_finite() {
+                    continue;
+                }
+                if kinematic && swept.travel > 0. {
+                    self.kinematics = Some(self.kinematics.map_or(bounds, |a| a.union(bounds)));
+                }
+                if committed.is_some() {
+                    inflation.include(s.bounds(sh), bounds);
+                }
+                self.leaves.push(Bvh4Leaf3d {
+                    bounds,
+                    leaf_id: self.targets.len() as u32,
+                    tie_key: id.raw(),
+                    filter: d.filter,
+                });
+                self.targets.push((id.index, swept.travel));
+            }
+        }
+        if self.leaves.len() > LINEAR_TARGETS {
+            if committed.is_some_and(|tree| inflation.fits_tree(tree)) {
+                self.by_shape.clear();
+                self.by_shape.resize(s.shapes.len(), usize::MAX);
+                for (i, &(shape, _)) in self.targets.iter().enumerate() {
+                    self.by_shape[shape as usize] = i;
+                }
+                self.reuse = Some(inflation);
+            } else {
+                self.tree
+                    .try_rebuild_sah_with_scratch(&self.leaves, &mut self.build)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit(
+        &self,
+        awake: &Bvh4Tree3d,
+        area: Aabb3,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        _ordered: bool,
+        mut visit: impl FnMut(u32, f32),
+    ) {
+        let expanded = self.reuse.as_ref().map(|r| r.search_area(area));
+        if let Some(query) = expanded.filter(|a| a.min.is_finite() && a.max.is_finite()) {
+            awake.query_aabb_with(query, filter, mode, |shape| {
+                let i = self.by_shape[shape as usize];
+                if let Some(leaf) = self.leaves.get(i)
+                    && leaf.bounds.intersects(area)
+                {
+                    visit(shape, self.targets[i].1);
+                }
+            });
+        } else if expanded.is_none() && self.leaves.len() > LINEAR_TARGETS {
+            self.tree.query_aabb_with(area, filter, mode, |i| {
+                let (shape, travel) = self.targets[i as usize];
+                visit(shape, travel);
+            });
+        } else {
+            for (leaf, &(shape, travel)) in self.leaves.iter().zip(&self.targets) {
+                if leaf.bounds.intersects(area) && leaf.filter.matches(filter) {
+                    visit(shape, travel);
+                }
+            }
+        }
+    }
+}

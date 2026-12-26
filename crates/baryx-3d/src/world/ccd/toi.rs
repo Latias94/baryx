@@ -1,0 +1,270 @@
+use super::*;
+
+pub(super) struct SerialEffects<'a> {
+    pub(super) hooks: Option<(&'a dyn PhysicsHooks3d, &'a mut hooks::HookCache)>,
+    pub(super) passed: &'a mut Vec<(ShapeId, ShapeId)>,
+}
+
+pub(super) struct SweepScene<'a, P> {
+    pub(super) s: &'a State<P>,
+    pub(super) solver: &'a Scratch<P>,
+    pub(super) inactive: &'a Bvh4Tree3d,
+    pub(super) awake: &'a Bvh4Tree3d,
+    pub(super) moving: &'a MovingShapes,
+    pub(super) versions: &'a [u32],
+    pub(super) cutoffs: &'a [f32],
+    pub(super) finals: &'a [BodyState3d],
+    pub(super) suppressed: &'a [(BodyId, BodyId)],
+    pub(super) filter: &'a dyn PureParallelContactFilter,
+    pub(super) combiners: hooks::MaterialCombiners,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct SweepOrder {
+    // Nonnegative finite fractions have the same order as their bit patterns.
+    pub(super) time: u32,
+    pub(super) key: (ShapeId, ShapeId, u32),
+    pub(super) source: usize,
+    pub(super) secondary: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SweepHit {
+    pub(super) time: f32,
+    pub(super) capped: bool,
+    pub(super) target_motion: (Vec3, Quat),
+    pub(super) target_carry: Vec3,
+    pub(super) target_lever: Vec3,
+    pub(super) carry: Vec3,
+    pub(super) key: (ShapeId, ShapeId, u32),
+    pub(super) motion: (Vec3, Quat),
+    pub(super) lever: Vec3,
+    pub(super) normal: Vec3,
+    pub(super) bounce: f32,
+    pub(super) friction: f32,
+    pub(super) tangent_speed: f32,
+    pub(super) target_version: u32,
+    #[cfg(feature = "articulation")]
+    pub(super) link: Option<ArticulationLinkId>,
+}
+
+pub(super) fn min_component(v: Vec3) -> f32 {
+    min_f32(v.x, min_f32(v.y, v.z))
+}
+
+pub(in crate::world) fn sweep_threshold(shape: &Shape3d, c: SolverConfig) -> f32 {
+    min_f32(
+        width(shape) * 0.25,
+        max_f32(c.speculative_distance, c.linear_slop),
+    )
+}
+
+pub(super) fn width(shape: &Shape3d) -> f32 {
+    match shape.baked() {
+        Shape3d::Box(b) => 2. * min_component(b.half_extents),
+        Shape3d::Sphere(s) => 2. * s.radius,
+        Shape3d::Capsule(c) => 2. * c.radius,
+        Shape3d::HalfSpace(_)
+        | Shape3d::TriMesh(_)
+        | Shape3d::HeightField(_)
+        | Shape3d::Voxels(_) => f32::INFINITY,
+        Shape3d::TaperedCapsule(c) => 2. * min_f32(c.radius_a, c.radius_b),
+        Shape3d::Cylinder(c) => 2. * min_f32(c.radius, c.half_height),
+        Shape3d::TaperedCylinder(c) => {
+            2. * min_f32(max_f32(c.top_radius, c.bottom_radius), c.half_height)
+        }
+        _ => geom::MIN_SHAPE_THICKNESS_3D,
+    }
+}
+
+pub(super) fn penetration_budget(a: &Shape3d, b: &Shape3d, slop: f32) -> f32 {
+    // For triangle surfaces and hulls without an analytic width use the
+    // minimum validated solid thickness, even when the host raises slop.
+    min_f32(slop, 0.25 * min_f32(width(a), width(b)))
+}
+
+pub(super) fn turn(a: Quat, b: Quat) -> Vec3 {
+    if a == b {
+        Vec3::ZERO
+    } else {
+        crate::joint::angular_error(Quat::IDENTITY, b * a.conjugate())
+    }
+}
+
+pub(super) fn rotate_by(q: Quat, spin: Vec3, t: f32) -> Quat {
+    if spin.length_squared() > 1e-16 {
+        (Quat::from_axis_angle(spin.normalize_or_zero(), spin.length() * t) * q).normalize()
+    } else {
+        q
+    }
+}
+
+pub(super) type Pose = (Vec3, Quat);
+pub(super) type Sample = (f32, Pose, Pose);
+
+// Support is the maximum over all material points. The same upper chord
+// bound applies to that maximum, including at a switch between features.
+#[derive(Clone, Copy)]
+pub(super) struct Support<'a> {
+    pub(super) shape: &'a Shape3d,
+    pub(super) arm: Vec3,
+    pub(super) base: Quat,
+}
+impl Support<'_> {
+    pub(super) fn height(&self, q: Quat, n: Vec3) -> f32 {
+        use geom::ConvexSupport3d;
+        let axis = q.inv_rotate(n);
+        let d = self.base.inv_rotate(axis);
+        // Spherical margins are invariant and cancel from the difference.
+        let v = match self.shape.baked() {
+            Shape3d::Box(x) => x.support(d),
+            Shape3d::Sphere(x) => x.center,
+            Shape3d::Capsule(x) => x.support(d),
+            Shape3d::TaperedCapsule(x) => x.support(d),
+            Shape3d::Cylinder(x) => x.support(d),
+            Shape3d::TaperedCylinder(x) => x.support(d),
+            Shape3d::ConvexHull(x) => x.support(d),
+            _ => return 0.,
+        };
+        self.arm.dot(axis) + v.dot(d)
+    }
+    pub(super) fn radius(&self) -> f32 {
+        match self.shape.baked() {
+            Shape3d::Sphere(s) => (self.arm + self.base.rotate(s.center)).length(),
+            Shape3d::HalfSpace(_) => 0.,
+            _ => {
+                let b = self.shape.compute_aabb(Transform3 {
+                    p: self.arm,
+                    q: self.base,
+                });
+                b.min.abs().max(b.max.abs()).length()
+            }
+        }
+    }
+}
+pub(super) fn fraction_plus_slop(
+    mut start: Sample,
+    rest: impl Iterator<Item = Sample>,
+    normal: Vec3,
+    mut r: Vec3,
+    mut rt: Vec3,
+    plane_query: Option<Support<'_>>,
+    budget: f32,
+) -> f32 {
+    let mut depth = 0.;
+    for end in rest {
+        let (t, (p, q), (tp, tq)) = start;
+        let (next, (ep, eq), (etp, etq)) = end;
+        if next <= t {
+            continue;
+        }
+        let linear = normal.dot(ep - p - (etp - tp));
+        let a = turn(q, eq);
+        let b = turn(tq, etq);
+        // Against an infinite HalfSpace every corner sees the plane, so track
+        // full convex support height. Between finite shapes track the actual
+        // contact witness levers so distant corners (e.g. a 10 m tumbler wall)
+        // cannot falsely clamp local motion.
+        let curvature = |radius: f32, spin: Vec3| {
+            let cross = normal.cross(spin).length();
+            if cross == 0. {
+                0.
+            } else {
+                cross * spin.length() * radius
+            }
+        };
+        let (last, next_r, next_rt) = if let Some(query) = plane_query {
+            let ca = curvature(query.radius(), a);
+            let cb = curvature(rt.length(), b);
+            let error = (ca + cb) * 0.125;
+            let ha = if ca == 0. {
+                0.
+            } else {
+                query.height(q, -normal)
+            };
+            let intrusion = |u: f32| {
+                let da = if ca == 0. {
+                    0.
+                } else {
+                    query.height(if u == 1. { eq } else { rotate_by(q, a, u) }, -normal) - ha
+                };
+                let dt = if cb == 0. {
+                    Vec3::ZERO
+                } else {
+                    rotate_by(Quat::IDENTITY, b, u).rotate(rt) - rt
+                };
+                depth - linear * u + da + normal.dot(dt)
+            };
+            let last = intrusion(1.);
+            if let Some(u) = first_crossing(&intrusion, budget, (0., depth), (1., last), error, 16)
+            {
+                return t + (next - t) * u;
+            }
+            (last, r, (etq * tq.conjugate()).rotate(rt))
+        } else {
+            let ca = curvature(r.length(), a);
+            let cb = curvature(rt.length(), b);
+            let error = (ca + cb) * 0.125;
+            let intrusion = |u: f32| {
+                let dr = if ca == 0. {
+                    Vec3::ZERO
+                } else {
+                    rotate_by(Quat::IDENTITY, a, u).rotate(r) - r
+                };
+                let dt = if cb == 0. {
+                    Vec3::ZERO
+                } else {
+                    rotate_by(Quat::IDENTITY, b, u).rotate(rt) - rt
+                };
+                depth - (linear * u + normal.dot(dr - dt))
+            };
+            let next_r = (eq * q.conjugate()).rotate(r);
+            let next_rt = (etq * tq.conjugate()).rotate(rt);
+            let last = depth - (linear + normal.dot((next_r - r) - (next_rt - rt)));
+            if let Some(u) = first_crossing(&intrusion, budget, (0., depth), (1., last), error, 16)
+            {
+                return t + (next - t) * u;
+            }
+            (last, next_r, next_rt)
+        };
+        depth = last;
+        (r, rt) = (next_r, next_rt);
+        start = end;
+    }
+    1.
+}
+
+// First crossing of a normal displacement budget on one constant-twist arc.
+// Linear motion gives Jolt's budget / closing_distance exactly. For rotation,
+// the chord error is bounded by max |d''| / 8. Split only ambiguous arcs,
+// left first, so an excursion that returns before the endpoint still blocks.
+pub(super) fn first_crossing(
+    at: &impl Fn(f32) -> f32,
+    budget: f32,
+    lo: (f32, f32),
+    hi: (f32, f32),
+    error: f32,
+    depth: u32,
+) -> Option<f32> {
+    if max_f32(lo.1, hi.1) + error <= budget {
+        return None;
+    }
+    if error == 0. {
+        // Never block separating or purely tangential motion (hi.1 <= lo.1),
+        // and clamp cleanly to lo.0 if already at/above budget while deepening.
+        if hi.1 <= lo.1 {
+            return None;
+        }
+        if lo.1 >= budget {
+            return Some(lo.0);
+        }
+        return Some(lo.0 + (hi.0 - lo.0) * ((budget - lo.1) / (hi.1 - lo.1)));
+    }
+    if depth == 0 {
+        return (hi.1 > lo.1 || lo.1 + error > budget).then_some(lo.0);
+    }
+    let t = (lo.0 + hi.0) * 0.5;
+    let mid = (t, at(t));
+    first_crossing(at, budget, lo, mid, error * 0.25, depth - 1)
+        .or_else(|| first_crossing(at, budget, mid, hi, error * 0.25, depth - 1))
+}

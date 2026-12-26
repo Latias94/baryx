@@ -1,0 +1,727 @@
+use super::*;
+
+impl Broad {
+    #[inline(always)]
+    pub(in crate::world) fn compact_keys(&mut self) {
+        if self.dirty_keys {
+            self.keys.retain(|k| self.table.find(*k).is_some());
+            self.keys.sort_unstable();
+            self.keys.dedup();
+            self.dirty_keys = false;
+        }
+    }
+    pub(in crate::world) fn partition(&mut self, pairs: usize) -> Res<usize> {
+        let n = pairs.div_ceil(BLOCK);
+        if n >= 1 << 31 {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        if n > self.blocks.len() {
+            let add = n - self.blocks.len();
+            self.blocks
+                .try_reserve(add)
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
+            while self.blocks.len() < n {
+                let mut manifolds = Vec::new();
+                manifolds
+                    .try_reserve_exact(BLOCK)
+                    .map_err(|_| PhysicsError::CapacityExceeded)?;
+                let mut mesh = Vec::new();
+                mesh.try_reserve_exact(8)
+                    .map_err(|_| PhysicsError::CapacityExceeded)?;
+                let mut hits = Vec::new();
+                hits.try_reserve_exact(BLOCK)
+                    .map_err(|_| PhysicsError::CapacityExceeded)?;
+                let mut seams = Vec::new();
+                seams
+                    .try_reserve_exact(BLOCK)
+                    .map_err(|_| PhysicsError::CapacityExceeded)?;
+                let mut triangle_cache = Vec::new();
+                triangle_cache
+                    .try_reserve_exact(BLOCK)
+                    .map_err(|_| PhysicsError::CapacityExceeded)?;
+                self.blocks.push(NarrowBlock {
+                    manifolds,
+                    mesh,
+                    hits,
+                    seams,
+                    triangle_cache,
+                    ..Default::default()
+                });
+            }
+        }
+        self.offsets.clear();
+        self.offsets
+            .try_reserve(n.saturating_add(1))
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        self.offsets.extend((0..n).map(|i| i * BLOCK));
+        self.offsets.push(pairs);
+        if self.candidate_mask.capacity() < pairs {
+            reserve(&mut self.candidate_mask, pairs)?;
+        }
+        reserve(&mut self.seams, pairs.saturating_mul(8))?;
+        reserve(&mut self.retiring, pairs)?;
+        reserve(&mut self.transitions, pairs)?;
+        reserve(&mut self.wake_sets, pairs.min(256))?;
+        reserve(&mut self.mesh_cache_keys, pairs)?;
+        reserve(&mut self.mesh_cache_scratch, pairs)?;
+        Ok(n)
+    }
+    pub(in crate::world) fn modified(&self, index: usize) -> &SolverContact3d {
+        &self.overrides[index / BLOCK_STRIDE][index % BLOCK_STRIDE]
+    }
+    pub(in crate::world) fn manifold(&self, index: usize) -> &Manifold3d {
+        &self.blocks[index / BLOCK_STRIDE].manifolds[index % BLOCK_STRIDE]
+    }
+}
+
+impl<P: WorldPos3> World3dCore<P> {
+    // Simulate discovery from each newly awake island while all proxies are
+    // still in the inactive tree. Only cold/cold pairs can be new on retry.
+    fn preflight_detection(&mut self, filter: &dyn PureParallelContactFilter, limit: usize) -> Res {
+        let s = &self.s;
+        let b = &mut self.broad;
+        b.wake_sets.clear();
+        b.wake_pairs.clear();
+        for &id in &b.wake {
+            b.wake_sets.push(s.slot(id)?.set_index);
+        }
+        b.wake_sets.sort_unstable();
+        b.wake_sets.dedup();
+        let tree = self.inactive.snapshot();
+        let mode = s.config.simd_mode;
+        let mut index = 0;
+        while index < b.wake_sets.len() {
+            let set = b.wake_sets[index];
+            index += 1;
+            let slab = s.sets.sleeping_directory()[(set - FIRST_SLEEPING_SET) as usize]
+                .as_ref()
+                .ok_or(BAD)?;
+            for body in &slab.bodies {
+                if !s.ids.planes.is_empty() {
+                    s.plane_pairs(
+                        body,
+                        &mut b.wake_pairs,
+                        limit.saturating_sub(b.candidates.len()),
+                    )?;
+                }
+                let mut cursor = body.head;
+                while let Some(id) = cursor {
+                    let sh = s.shape(id)?;
+                    cursor = sh.next;
+                    if sh.data().shape.is_empty() {
+                        continue;
+                    }
+                    let area = s.bounds(sh);
+                    let mask = sh.data().filter;
+                    let start = b.wake_pairs.len();
+                    let mut visit = |i| {
+                        let other = s.by_index(i);
+                        if other.owner != body.id
+                            && mask.matches(other.data().filter)
+                            && area.intersects(s.bounds(other))
+                        {
+                            let key = PairKey::new(id.index, i);
+                            if !b.wake_pairs.contains(&key) {
+                                b.wake_pairs.push(key);
+                            }
+                        }
+                    };
+                    tree.query_aabb_with(area, mask, mode, &mut visit);
+                    s.chunks.visit(
+                        chunk_search(area, s.config.speculative_distance),
+                        mask,
+                        mode,
+                        visit,
+                    );
+                    if b.candidates.len() + b.wake_pairs.len() > limit {
+                        return Err(PhysicsError::CapacityExceeded);
+                    }
+                    for key in &b.wake_pairs[start..] {
+                        b.preview.collide(
+                            s,
+                            ::core::slice::from_ref(key),
+                            self.inactive.committed(),
+                            &b.suppressed,
+                            filter,
+                            None,
+                        )?;
+                        if b.preview.hits.is_empty() {
+                            continue;
+                        }
+                        let (x, y) = key.shapes();
+                        let owner = s.by_index(if x == id.index { y } else { x }).owner;
+                        let other = s.slot(owner)?.set_index;
+                        if other >= FIRST_SLEEPING_SET && !b.wake_sets.contains(&other) {
+                            b.wake_sets.push(other);
+                        }
+                    }
+                }
+            }
+        }
+        let mut plan = ::core::mem::take(&mut self.pools.plan);
+        plan.clear();
+        for &set in &b.wake_sets {
+            let slab = s.sets.sleeping_directory()[(set - FIRST_SLEEPING_SET) as usize]
+                .as_ref()
+                .ok_or(BAD)?;
+            plan.wake(s, s.slot(slab.bodies[0].id)?)?;
+        }
+        let result = plan.check(self);
+        self.pools.plan = plan;
+        result
+    }
+    pub(in crate::world) fn detect(
+        &mut self,
+        dt: f32,
+        scheduler: &dyn TaskScheduler,
+        filter: &dyn PureParallelContactFilter,
+        hooks: Option<&dyn PhysicsHooks3d>,
+    ) -> Res {
+        self.broad.hook_cache.clear();
+        let compacted = self.s.contacts.compact();
+        if compacted {
+            self.broad.contact_index.reset();
+        }
+        let mutated = compacted
+            || ::core::mem::take(&mut self.broad.contacts_mutated)
+            || ::core::mem::take(&mut self.s.contacts.mutated);
+        self.broad.persistent_contacts = false;
+        self.wake_swept(dt, filter, hooks)?;
+        self.wake_custom_supports()?;
+        #[cfg(feature = "articulation")]
+        if !self.s.trees.is_empty() {
+            self.publish()?;
+            self.wake_tree_swept(dt, filter, hooks)?;
+            if self.s.trees.any_awake() {
+                let pair_limit = self.limits.map_or(usize::MAX, |v| v.2);
+                self.s.tree_rows_with_bvh(
+                    &self.awake,
+                    &self.inactive,
+                    trees::Policy {
+                        filter,
+                        hooks,
+                        combiners: self.combiners,
+                        pairs: pair_limit,
+                    },
+                    true,
+                    true,
+                )?;
+                self.wake_tree_contacts()?;
+            } else {
+                self.s.trees.pairs_emitted = 0;
+            }
+        }
+        #[cfg(feature = "articulation")]
+        if !self.s.trees.is_empty() {
+            self.close_support_wakes()?;
+        }
+        let mut unchanged;
+        let mut persistent;
+        loop {
+            self.publish()?;
+            unchanged = true;
+            let b = &mut self.broad;
+            b.compact_keys();
+            // Fat bounds only accelerate discovery. Expose the same tight pairs
+            // to capacity checks, filters, scheduling and logging after a refit.
+            b.candidates.clear();
+            let limit = self.limits.map_or(usize::MAX, |v| v.2);
+            let parallel_filter = scheduler.worker_count() > 1
+                && b.keys.len() >= self.s.config.min_parallel_color_constraints.max(256)
+                && (self.limits.is_none() || b.keys.len() <= b.candidate_mask.capacity());
+            if parallel_filter {
+                b.candidate_mask.resize(b.keys.len(), 0);
+                let s = &self.s;
+                let awake = &self.awake;
+                let inactive = &self.inactive;
+                let proxies = &self.proxies_by_shape;
+                let keys = &b.keys;
+                for_each_dense_chunk(
+                    &mut b.candidate_mask,
+                    256,
+                    TaskKind::NarrowPhaseCollide,
+                    scheduler,
+                    |base, flags| {
+                        let tight = |i: u32| -> (Aabb3, u8) {
+                            let sh = s.by_index(i);
+                            let (tree, inactive_flag) = if sh.proxy_owner == ProxyOwner::Inactive {
+                                (inactive, 1u8)
+                            } else {
+                                (awake, 0u8)
+                            };
+                            let aabb = proxies[i as usize]
+                                .and_then(|p| tree.proxy(p))
+                                .map_or_else(|| s.bounds(sh), |p| p.tight_aabb);
+                            (aabb, inactive_flag)
+                        };
+                        for (j, flag) in flags.iter_mut().enumerate() {
+                            let (x, y) = keys[base + j].shapes();
+                            let (ax, ix) = tight(x);
+                            let (ay, iy) = tight(y);
+                            *flag = u8::from(ax.intersects(ay)) | ((ix + iy) << 1);
+                        }
+                    },
+                )?;
+                for (&key, &flag) in b.keys.iter().zip(&b.candidate_mask) {
+                    self.profile.inactive_touches += (flag >> 1) as usize;
+                    if flag & 1 != 0 {
+                        if b.candidates.len() == limit {
+                            return Err(PhysicsError::CapacityExceeded);
+                        }
+                        b.candidates.push(key);
+                    }
+                }
+            } else {
+                let mut tight = |i| {
+                    let sh = self.s.by_index(i);
+                    let tree = if sh.proxy_owner == ProxyOwner::Inactive {
+                        self.profile.inactive_touches += 1;
+                        &self.inactive
+                    } else {
+                        &self.awake
+                    };
+                    self.proxies_by_shape[i as usize]
+                        .and_then(|p| tree.proxy(p))
+                        .map_or_else(|| self.s.bounds(sh), |p| p.tight_aabb)
+                };
+                for &key in &b.keys {
+                    let (x, y) = key.shapes();
+                    if tight(x).intersects(tight(y)) {
+                        if b.candidates.len() == limit {
+                            return Err(PhysicsError::CapacityExceeded);
+                        }
+                        b.candidates.push(key);
+                    }
+                }
+            }
+
+            if !self.s.sets.sleeping_directory().is_empty() {
+                self.s.sleeping_sensor_pairs(
+                    self.inactive.committed(),
+                    &mut b.candidates,
+                    limit,
+                )?;
+            }
+            if !self.s.ids.planes.is_empty() {
+                for body in &self.s.sets.awake_set.sims {
+                    self.s.plane_pairs(body, &mut b.candidates, limit)?;
+                }
+                b.candidates.sort_unstable();
+            }
+            #[cfg(feature = "articulation")]
+            if self
+                .s
+                .trees
+                .pairs_emitted
+                .saturating_add(b.candidates.len())
+                > limit
+            {
+                return Err(PhysicsError::CapacityExceeded);
+            }
+            b.wake.clear();
+            b.next.clear();
+            b.suppressed.clear();
+
+            let s = &mut self.s;
+            for j in &s.links {
+                if !j.desc.collide_connected {
+                    b.suppressed.push(sorted(j.desc.body_a, j.desc.body_b));
+                }
+            }
+            b.suppressed.sort_unstable();
+            let n = b.partition(b.candidates.len())?;
+            if b.has_mesh_cache && b.mesh_cache_keys != b.candidates {
+                // Remap persistent TriMesh candidate caches by PairKey so candidate
+                // insertions/removals never thrash QBVH4 caches on slot shifts.
+                b.mesh_cache_scratch.clear();
+                let old_blocks = b.mesh_cache_keys.len().div_ceil(BLOCK).min(b.blocks.len());
+                for (block_idx, block) in b.blocks[..old_blocks].iter_mut().enumerate() {
+                    let base = block_idx * BLOCK;
+                    for (slot, entry) in block.triangle_cache.iter_mut().enumerate() {
+                        if let Some((ids, cache)) = entry.take()
+                            && let Some(&key) = b.mesh_cache_keys.get(base + slot)
+                        {
+                            b.mesh_cache_scratch.push((key, ids, cache));
+                        }
+                    }
+                }
+                let mut new_i = 0;
+                for (old_key, ids, cache) in b.mesh_cache_scratch.drain(..) {
+                    while new_i < b.candidates.len() && b.candidates[new_i] < old_key {
+                        new_i += 1;
+                    }
+                    if new_i < b.candidates.len() && b.candidates[new_i] == old_key {
+                        let block = &mut b.blocks[new_i / BLOCK];
+                        let slot = new_i % BLOCK;
+                        if block.triangle_cache.len() <= slot {
+                            block.triangle_cache.resize_with(BLOCK, || None);
+                        }
+                        block.triangle_cache[slot] = Some((ids, cache));
+                        new_i += 1;
+                    }
+                }
+                b.mesh_cache_keys.clone_from(&b.candidates);
+            }
+            let keys = &b.candidates;
+            let suppressed = &b.suppressed;
+            let reuse = s.config.enable_warm_starting && keys.len() == s.contacts.pairs.len();
+            let clock = self.profile.clock;
+            let block_chunk = if keys.len() < s.config.min_parallel_color_constraints {
+                n.max(1)
+            } else if b.has_mesh_cache {
+                1
+            } else {
+                2
+            };
+            let offsets = &b.offsets;
+            for_each_dense_chunk(
+                &mut b.blocks[..n],
+                block_chunk,
+                TaskKind::NarrowPhaseCollide,
+                scheduler,
+                |block_base, blocks| {
+                    for (local_i, block) in blocks.iter_mut().enumerate() {
+                        let idx = block_base + local_i;
+                        let lo = offsets[idx];
+                        let hi = offsets[idx + 1];
+                        block.error = block
+                            .collide(
+                                s,
+                                &keys[lo..hi],
+                                self.inactive.committed(),
+                                suppressed,
+                                filter,
+                                clock,
+                            )
+                            .err();
+                        block.persistent = reuse
+                            && block.error.is_none()
+                            && block.persistent_pairs(&s.contacts.pairs[lo..hi]);
+                    }
+                },
+            )?;
+            if !b.has_mesh_cache && b.blocks[..n].iter().any(|block| block.has_mesh) {
+                b.has_mesh_cache = true;
+                b.mesh_cache_keys.clone_from(&b.candidates);
+            }
+            persistent = reuse && b.blocks[..n].iter().all(|block| block.persistent);
+            self.profile.mark(1);
+            self.profile.candidates = keys.len();
+            self.profile.active = 0;
+            self.profile.box_nanos = 0;
+            self.profile.box_pairs = 0;
+            self.profile.tight = 0;
+            self.profile.penetration = 0.;
+            if let Some(err) = b.blocks[..n].iter().find_map(|block| block.error) {
+                return Err(err);
+            }
+            let seams = b.blocks[..n].iter().any(|x| !x.seams.is_empty());
+            if seams && weld(s, &mut b.blocks[..n], &mut b.seams)? {
+                persistent = false;
+            }
+            b.modified_contacts = hooks.is_some() || !s.passage.surfaces.is_empty();
+            if b.modified_contacts {
+                persistent = false;
+                if n > b.overrides.len() {
+                    b.overrides.resize_with(n, Vec::new);
+                }
+                for (block, overrides) in b.blocks[..n].iter_mut().zip(&mut b.overrides) {
+                    hooks::modify(
+                        s,
+                        &mut b.hook_cache,
+                        &mut block.hits,
+                        &mut block.manifolds,
+                        overrides,
+                        hooks,
+                        self.combiners,
+                    )?;
+                }
+            }
+            // Delay even canonical sorting of live constraints until every
+            // capacity check succeeds. A failed retry must preserve their order.
+            if !persistent && !s.sets.sleeping_directory().is_empty() {
+                for block in &b.blocks[..n] {
+                    for &(key, _) in &block.hits {
+                        let (x, y) = key.shapes();
+                        if s.by_index(x).data().is_sensor || s.by_index(y).data().is_sensor {
+                            continue;
+                        }
+                        let sa = s.slot(s.by_index(x).owner)?;
+                        let sc = s.slot(s.by_index(y).owner)?;
+                        if [sa, sc].iter().any(|&sl| {
+                            sl.body_type() == BodyType::Kinematic
+                                && s.state(sl).lin_vel == Vec3::ZERO
+                                && s.state(sl).ang_vel == Vec3::ZERO
+                                && s.sim(sl).target.is_none()
+                        }) {
+                            continue;
+                        }
+                        for i in [x, y] {
+                            let id = s.by_index(i).owner;
+                            if s.slot(id)?.set_index >= FIRST_SLEEPING_SET {
+                                b.wake.push(id);
+                            }
+                        }
+                    }
+                }
+                if !b.wake.is_empty() {
+                    self.profile.mark(2);
+                    b.wake.sort_unstable_by_key(|id| ::core::cmp::Reverse(*id));
+                    b.wake.dedup();
+                    if self.limits.is_some() {
+                        self.preflight_detection(filter, limit)?;
+                    }
+                    while let Some(id) = self.broad.wake.pop() {
+                        self.wake_body(id)?;
+                    }
+                    self.close_support_wakes()?;
+                    continue;
+                }
+            }
+            if let Some(h) = hooks {
+                b.hook_cache.notify(h);
+            }
+            if !persistent && !s.contacts.pairs.is_sorted_by_key(|p| p.key) {
+                s.contacts.pairs.sort_unstable_by_key(|p| p.key);
+            }
+            s.links.sort_unstable_by_key(|j| j.id);
+            s.sensors.next.clear();
+            s.sensors.passes.clear();
+            if persistent {
+                let pairs = &mut s.contacts.pairs;
+                b.transitions.resize(pairs.len(), false);
+                let chunk =
+                    if seams || b.relink || pairs.len() < s.config.min_parallel_color_constraints {
+                        pairs.len().max(1)
+                    } else {
+                        BLOCK * 2
+                    };
+                let any_transition = ::core::sync::atomic::AtomicBool::new(false);
+                for_each_dense_pair(
+                    pairs,
+                    &mut b.transitions,
+                    chunk,
+                    TaskKind::NarrowPhaseCollide,
+                    scheduler,
+                    |base, pairs, flags| {
+                        let mut local_changed = false;
+                        // Serial execution can coalesce multiple whole blocks.
+                        for (j, (pairs, flags)) in pairs
+                            .chunks_mut(BLOCK)
+                            .zip(flags.chunks_mut(BLOCK))
+                            .enumerate()
+                        {
+                            let index = base / BLOCK + j;
+                            local_changed |=
+                                b.blocks[index].refresh(index * BLOCK_STRIDE, pairs, flags);
+                        }
+                        if local_changed {
+                            any_transition.store(true, ::core::sync::atomic::Ordering::Relaxed);
+                        }
+                    },
+                )?;
+                if any_transition.load(::core::sync::atomic::Ordering::Relaxed) {
+                    for (&changed, p) in b.transitions.iter().zip(pairs) {
+                        if changed {
+                            p.event(
+                                &mut self.events,
+                                if p.touching {
+                                    ContactEventKind::Begin
+                                } else {
+                                    ContactEventKind::End
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            let mut prev = 0;
+            for (index, block) in b.blocks[..n].iter().enumerate() {
+                self.profile.active += block.manifolds.len();
+                self.profile.box_nanos += block.box_nanos;
+                self.profile.box_pairs += block.box_pairs;
+                self.profile.tight += block.tight;
+                self.profile.penetration = max_f32(self.profile.penetration, block.penetration);
+                if persistent {
+                    continue;
+                }
+                let mut cursor = 0;
+                for &(key, count) in &block.hits {
+                    let start = index * BLOCK_STRIDE + cursor;
+                    let ms = &block.manifolds[cursor..cursor + count];
+                    cursor += count;
+                    let (x, y) = key.shapes();
+                    let a = s.by_index(x);
+                    let c = s.by_index(y);
+                    let sensor = if a.data().is_sensor {
+                        Some(0)
+                    } else if c.data().is_sensor {
+                        Some(1)
+                    } else {
+                        None
+                    };
+                    if let Some(i) = sensor {
+                        let [sensor, visitor] = if i == 0 { [a, c] } else { [c, a] };
+                        if ms.iter().any(|m| is_touching(m, false)) {
+                            s.sensors.next.push(SensorEvent {
+                                sensor_shape: sensor.id,
+                                visitor_shape: visitor.id,
+                                sensor_body: sensor.owner,
+                                visitor_body: visitor.owner,
+                                entered: true,
+                            });
+                        }
+                        continue;
+                    }
+                    if s.slot(a.owner)?.set_index >= FIRST_SLEEPING_SET
+                        || s.slot(c.owner)?.set_index >= FIRST_SLEEPING_SET
+                    {
+                        continue;
+                    }
+                    while prev < s.contacts.pairs.len() && s.contacts.pairs[prev].key < key {
+                        prev += 1;
+                    }
+                    let old = s.contacts.pairs.get(prev).filter(|p| p.key == key);
+                    b.relink |= old.is_none_or(|p| p.count == 0);
+                    let was_touching = old.is_some_and(|p| p.touching) && sensor.is_none();
+                    let touching = ms.iter().any(|m| is_touching(m, was_touching));
+                    unchanged &= old.is_some_and(|o| o.touching == touching);
+                    let p = Pair {
+                        key,
+                        shapes: [a.id, c.id],
+                        bodies: [a.owner, c.owner],
+                        sensor,
+                        touching,
+                        count: ms.len() as u8,
+                        start,
+                        storage: Storage::Inline1(Default::default()),
+                    };
+                    if let [m] = ms
+                        && let Some(Pair {
+                            storage: Storage::Inline1(o),
+                            count: 1,
+                            ..
+                        }) = old
+                        && m.point_count == 4
+                        && o.count == 4
+                        && o.ids == m.points.map(|p| p.feature_id.0)
+                        && s.config.enable_warm_starting
+                        && o.normal.dot(m.normal) > 0.9
+                    {
+                        let w = Warm {
+                            normal: m.normal,
+                            anchors: m.points.map(|p| [p.local_anchor_a, p.local_anchor_b]),
+                            ..*o
+                        };
+                        b.next.pairs.push(Pair {
+                            storage: Storage::Inline1(w),
+                            ..p
+                        });
+                        continue;
+                    }
+                    let warm = b.next.allocate(p);
+                    let mut used = 0u8;
+                    for (m, w) in ms.iter().zip(warm) {
+                        if s.config.enable_warm_starting
+                            && let Some((index, o)) = old.and_then(|p| {
+                                s.contacts
+                                    .warm(p)
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(i, o)| {
+                                        used & (1 << i) == 0 && o.normal.dot(m.normal) > 0.9
+                                    })
+                                    .max_by(|(_, a), (_, b)| {
+                                        a.normal.dot(m.normal).total_cmp(&b.normal.dot(m.normal))
+                                    })
+                            })
+                        {
+                            used |= 1 << index;
+                            w.slide = o.slide;
+                            w.roll = o.roll;
+                            w.spin = o.spin;
+                            w.last_h = o.last_h;
+                            transfer_loads(o, m, w);
+                            if old.is_some_and(|p| p.count as usize != ms.len())
+                                && w.lambda.iter().any(|&l| l > 0.)
+                            {
+                                self.profile.warm_transfers += 1;
+                            }
+                        }
+                        w.set_geometry(m);
+                    }
+                }
+            }
+            break;
+        }
+        let b = &mut self.broad;
+        let s = &mut self.s;
+        if !persistent && (!unchanged || s.contacts.pairs.len() != b.next.pairs.len()) {
+            let mut prev = 0;
+            for p in &b.next.pairs {
+                while prev < s.contacts.pairs.len() && s.contacts.pairs[prev].key < p.key {
+                    prev += 1;
+                }
+                if p.touching
+                    && !s
+                        .contacts
+                        .pairs
+                        .get(prev)
+                        .is_some_and(|o| o.key == p.key && o.touching)
+                {
+                    p.event(&mut self.events, ContactEventKind::Begin);
+                }
+            }
+            let mut next = 0;
+            for p in &s.contacts.pairs {
+                while next < b.next.pairs.len() && b.next.pairs[next].key < p.key {
+                    next += 1;
+                }
+                let q = b.next.pairs.get(next).filter(|q| q.key == p.key);
+                if p.touching && !q.is_some_and(|p| p.touching) {
+                    p.event(&mut self.events, ContactEventKind::End);
+                }
+                if q.is_none()
+                    && p.sensor.is_none()
+                    && let Some(i) = self.islands.island_of(p.bodies[0].index)
+                    && self.islands.island_of(p.bodies[1].index) == Some(i)
+                    && self.islands.body_count(i) > 1
+                {
+                    self.islands.mark_edge_removed(i);
+                }
+            }
+        }
+        if !persistent {
+            ::core::mem::swap(&mut s.contacts, &mut b.next);
+            b.contact_index.reset();
+        }
+        s.sensors.advance(&mut self.events);
+        b.persistent_contacts = persistent && !mutated;
+        if s.config.enable_determinism_log {
+            let mut h = CanonicalHasher::new("pairs");
+            for k in &b.candidates {
+                h.push_u32(k.shapes().0);
+                h.push_u32(k.shapes().1);
+            }
+            self.log
+                .record(s.tick + 1, DeterminismStage::BroadPhasePairs, h.finalize());
+            for m in b.blocks[..b.candidates.len().div_ceil(BLOCK)]
+                .iter()
+                .flat_map(|block| &block.manifolds)
+            {
+                h.push_vec3(m.normal)?;
+                for p in m.points() {
+                    h.push_u32(p.feature_id.0);
+                    h.push_f32(p.separation)?;
+                }
+            }
+            self.log.record(
+                s.tick + 1,
+                DeterminismStage::NarrowPhaseManifolds,
+                h.finalize(),
+            );
+        }
+        self.profile.mark(2);
+        Ok(())
+    }
+}

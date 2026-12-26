@@ -1,0 +1,602 @@
+use super::*;
+
+impl<P: WorldPos3> World3dCore<P> {
+    /// Current number of contact patches for a shape pair.
+    pub fn manifold_count(&self, a: ShapeId, b: ShapeId) -> usize {
+        self.s
+            .contacts
+            .live_pairs()
+            .find(|p| p.shapes == [a.min(b), a.max(b)])
+            .map_or(0, |p| p.count as usize)
+    }
+    /// Drop ephemeral mesh traversal results without changing physics.
+    pub fn clear_triangle_cache(&mut self) {
+        self.broad.preview.triangle_cache.clear();
+        self.broad.has_mesh_cache = false;
+        self.broad.mesh_cache_keys.clear();
+        self.broad.mesh_cache_scratch.clear();
+        for block in &mut self.broad.blocks {
+            block.has_mesh = false;
+            block.mesh.clear();
+            block.triangle_cache.clear();
+        }
+    }
+    // Reverse edges include suspended joints whose anchors may be far outside
+    // either shape. Geometry additions use the inactive BVH separately.
+    pub(in crate::world) fn index_slab(&mut self, slab: &SleepingIslandSlab3d<P>, insert: bool) {
+        let key = slab.bodies[0].id;
+        for id in slab.contacts.pairs.iter().flat_map(|p| p.bodies).chain(
+            slab.joints
+                .iter()
+                .flat_map(|j| [j.desc.body_a, j.desc.body_b]),
+        ) {
+            if self
+                .s
+                .slot(id)
+                .is_ok_and(|s| s.body_type() == BodyType::Dynamic && s.set_index != SET_DISABLED)
+            {
+                continue;
+            }
+            let i = id.index as usize;
+            let lists = &mut self.broad.supports;
+            if i >= lists.len() {
+                lists.resize_with(i + 1, Vec::new);
+            }
+            let list = &mut lists[i];
+            match (list.binary_search(&key), insert) {
+                (Ok(k), false) => {
+                    list.remove(k);
+                }
+                (Err(k), true) => list.insert(k, key),
+                _ => {}
+            }
+        }
+    }
+    pub(in crate::world) fn plan_static_shape(
+        &mut self,
+        b: BodySim3d<P>,
+        shape: &ShapeDesc3d,
+    ) -> Res {
+        self.broad.static_wakes.clear();
+        if matches!(shape.shape.baked(), Shape3d::HalfSpace(_)) {
+            self.collect_plane_wakes(b, shape);
+            return self.plan_wakes();
+        }
+        if shape.shape.is_empty() {
+            return Ok(());
+        }
+        self.collect_overlaps(
+            proxy_bounds(&b, shape, self.s.config.speculative_distance),
+            shape.filter,
+        );
+        self.plan_wakes()
+    }
+    pub(in crate::world) fn plan_static_body(&mut self, b: BodySim3d<P>) -> Res {
+        self.collect_static_body(b)?;
+        self.plan_wakes()
+    }
+    pub(in crate::world) fn collect_static_body(&mut self, b: BodySim3d<P>) -> Res {
+        self.broad.static_wakes.clear();
+        let mut cursor = b.head;
+        while let Some(id) = cursor {
+            let sh = self.s.shape(id)?;
+            cursor = sh.next;
+            if matches!(sh.data().shape.baked(), Shape3d::HalfSpace(_)) {
+                self.collect_plane_wakes(b, &sh.data().clone());
+                continue;
+            }
+            if sh.data().shape.is_empty() {
+                continue;
+            }
+            self.collect_overlaps(
+                proxy_bounds(&b, sh.data(), self.s.config.speculative_distance),
+                sh.data().filter,
+            );
+        }
+        Ok(())
+    }
+    pub(in crate::world) fn collect_overlaps(&mut self, area: Aabb3, filter: CollisionFilter) {
+        if self.s.sets.sleeping_directory().is_empty() {
+            return;
+        }
+        if self.broad.cold_changed {
+            self.inactive.flush_sparse_bounds();
+        }
+        self.inactive
+            .snapshot()
+            .query_aabb_with(area, filter, self.s.config.simd_mode, |i| {
+                let sh = self.s.by_index(i);
+                if let Ok(slot) = self.s.slot(sh.owner)
+                    && slot.set_index >= FIRST_SLEEPING_SET
+                    && filter.matches(sh.data().filter)
+                    && self.s.bounds(sh).intersects(area)
+                {
+                    self.broad.static_wakes.push(sh.owner);
+                }
+            });
+    }
+    pub(in crate::world) fn plan_wakes(&mut self) -> Res {
+        self.broad.static_wakes.sort_unstable();
+        self.broad.static_wakes.dedup();
+        for i in 0..self.broad.static_wakes.len() {
+            self.preflight_wake(self.broad.static_wakes[i])?;
+        }
+        Ok(())
+    }
+    pub(in crate::world) fn commit_wakes(&mut self) -> Res {
+        for i in 0..self.broad.static_wakes.len() {
+            self.wake_body(self.broad.static_wakes[i])?;
+        }
+        self.broad.static_wakes.clear();
+        Ok(())
+    }
+    pub(in crate::world) fn preflight_wake(&mut self, id: BodyId) -> Res {
+        if self.limits.is_none() {
+            return Ok(());
+        }
+        let slot = self.s.slot(id)?;
+        if slot.set_index >= FIRST_SLEEPING_SET {
+            let slab = self.s.sets.sleeping_directory()
+                [(slot.set_index - FIRST_SLEEPING_SET) as usize]
+                .clone()
+                .ok_or(BAD)?;
+            for b in &slab.bodies {
+                self.preflight_body(b.id)?;
+            }
+        }
+        Ok(())
+    }
+    pub(in crate::world) fn wake_all(&mut self) -> Res {
+        self.cold_scans += 1;
+        if self.limits.is_some() {
+            for i in 0..self.s.sets.sleeping_directory().len() {
+                if let Some(s) = &self.s.sets.sleeping_directory()[i] {
+                    self.preflight_wake(s.bodies[0].id)?;
+                }
+            }
+        }
+        for i in 0..self.s.sets.sleeping_directory().len() {
+            if let Some(s) = &self.s.sets.sleeping_directory()[i] {
+                self.wake_body(s.bodies[0].id)?;
+            }
+        }
+        Ok(())
+    }
+    /// Restore every member and cached constraint in the sleeping component.
+    pub fn wake_body(&mut self, id: BodyId) -> Res {
+        let slot = self.s.slot(id)?;
+        if slot.set_index < FIRST_SLEEPING_SET {
+            if slot.set_index == SET_AWAKE {
+                self.s.sim_mut(slot).sleep = 0.0;
+            }
+            return Ok(());
+        }
+        self.preflight_wake(id)?;
+        self.solver.invalidate_plan();
+        self.s.sets.prepare_sleeping_write(&mut self.pools.roots);
+        let slab = self.s.sets.take_sleeping_set(slot.set_index).ok_or(BAD)?;
+        self.index_slab(&slab, false);
+        for &b in &slab.bodies {
+            self.note_move(&b, false, true, false);
+            let mut s = self.s.slot(b.id)?;
+            let mut cur = b.head;
+            while let Some(id) = cur {
+                cur = self.s.shape(id)?.next;
+                self.proxy(id, false)?;
+            }
+            s.set_index = SET_AWAKE;
+            self.put(s, BodySim3d { sleep: 0.0, ..b }, Default::default())?;
+            self.proxies(self.s.slot(b.id)?, true)?;
+        }
+        for &p in &slab.contacts.pairs {
+            self.s
+                .contacts
+                .add(Pair { start: 0, ..p }, slab.contacts.warm(&p));
+        }
+        self.s.contacts.mutated = true;
+        self.s.links.extend_from_slice(&slab.joints);
+        if Arc::strong_count(&slab) == 1 && self.pools.sleep.len() < self.pools.sleep.capacity() {
+            self.pools.sleep.push(slab);
+        }
+        Ok(())
+    }
+    pub(in crate::world) fn unlink(&mut self, a: BodyId, b: BodyId) {
+        if let Some(i) = self.islands.island_of(a.index)
+            && self.islands.island_of(b.index) == Some(i)
+            && self.islands.body_count(i) > 1
+        {
+            self.islands.mark_edge_removed(i);
+        }
+    }
+    pub(super) fn forget(&mut self, i: u32, sh: Option<ShapeId>) {
+        let b = &mut self.broad;
+        b.candidates.clear();
+        b.table.visit_body_pairs(i, |k| {
+            let (x, y) = k.shapes();
+            if sh.is_none_or(|h| h.index == x || h.index == y) {
+                b.found.push((x, y));
+            }
+        });
+        for (x, y) in b.found.drain(..) {
+            b.table.remove_pair(PairKey::new(x, y));
+        }
+        b.dirty_keys = true;
+    }
+    pub(in crate::world) fn plan_dependents(&mut self, id: BodyId) -> Res {
+        if self.limits.is_some()
+            && let Some(list) = self.broad.supports.get(id.index as usize)
+        {
+            for i in 0..list.len() {
+                self.preflight_wake(self.broad.supports[id.index as usize][i])?;
+            }
+        }
+        Ok(())
+    }
+    pub(in crate::world) fn wake_dependents(&mut self, id: BodyId) -> Res {
+        self.plan_dependents(id)?;
+        while let Some(other) = self
+            .broad
+            .supports
+            .get(id.index as usize)
+            .and_then(|list| list.first())
+            .copied()
+        {
+            self.wake_body(other)?;
+        }
+        Ok(())
+    }
+    pub(in crate::world) fn invalidate(&mut self, id: BodyId, shape: Option<ShapeId>) -> Res {
+        let slot = self.s.editable(id)?;
+        if let Some(shape) = shape
+            && slot.set_index == SET_STATIC
+        {
+            // A compound static body may support many unrelated islands. Merge
+            // the old footprint with any proposed footprint before waking.
+            let old = self.s.shape(shape)?;
+            if matches!(old.data().shape.baked(), Shape3d::HalfSpace(_)) {
+                self.collect_plane_wakes(*self.s.sim(slot), &old.data().clone())
+            } else {
+                self.collect_overlaps(self.s.bounds(old), old.data().filter);
+            }
+            for event in &self.s.sensors.prev {
+                if event.sensor_shape == shape || event.visitor_shape == shape {
+                    for other in [event.sensor_body, event.visitor_body] {
+                        if self
+                            .s
+                            .slot(other)
+                            .is_ok_and(|slot| slot.set_index >= FIRST_SLEEPING_SET)
+                        {
+                            self.broad.static_wakes.push(other);
+                        }
+                    }
+                }
+            }
+            // A cached sensor witness can outlive geometric overlap at freeze.
+            if let Some(list) = self.broad.supports.get(id.index as usize) {
+                for &other in list {
+                    let set = self.s.slot(other)?.set_index;
+                    let slab = self.s.sets.sleeping_directory()
+                        [(set - FIRST_SLEEPING_SET) as usize]
+                        .as_ref()
+                        .ok_or(BAD)?;
+                    if slab
+                        .contacts
+                        .pairs
+                        .iter()
+                        .any(|p| p.shapes.contains(&shape))
+                    {
+                        self.broad.static_wakes.push(other);
+                    }
+                }
+            }
+            self.plan_wakes()?;
+            self.commit_wakes()?;
+        } else {
+            self.wake_body(id)?;
+            self.wake_dependents(id)?;
+        }
+        self.reset_links(id);
+        self.retire_contacts(id, shape);
+        Ok(())
+    }
+    pub(in crate::world) fn retire_contacts(&mut self, id: BodyId, shape: Option<ShapeId>) {
+        self.broad.contacts_mutated = true;
+        self.forget(id.index, shape);
+        self.s.sensors.retire(id, shape, &mut self.s.pending);
+        let s = &mut self.s;
+        let b = &mut self.broad;
+        if s.contacts.len() == 0 {
+            return;
+        }
+        let pairs = &mut s.contacts.pairs;
+        b.contact_index.used_by_edits = true;
+        b.contact_index.update(pairs, s.slots.len());
+        b.retiring.extend(
+            b.contact_index
+                .incident(pairs, id)
+                .filter(|&i| shape.is_none_or(|v| pairs[i].shapes.contains(&v))),
+        );
+        for i in b.retiring.drain(..).rev() {
+            let p = &mut pairs[i];
+            if p.touching {
+                s.pending.push(p);
+            }
+            if let Some(i) = self.islands.island_of(p.bodies[0].index)
+                && self.islands.island_of(p.bodies[1].index) == Some(i)
+                && self.islands.body_count(i) > 1
+            {
+                self.islands.mark_edge_removed(i);
+            }
+            p.shapes[0] = ShapeId::NULL;
+            s.contacts.retired += 1;
+        }
+    }
+    pub(super) fn ingest(&mut self) -> Res {
+        let b = &mut self.broad;
+        for (x, y) in b.found.drain(..) {
+            let key = PairKey::new(x, y);
+            if b.table.find(key).is_some() {
+                continue;
+            }
+            let (x, y) = key.shapes();
+            let a = self.s.by_index(x);
+            let c = self.s.by_index(y);
+            if a.owner == c.owner || a.id.is_null() || c.id.is_null() {
+                continue;
+            }
+            if self.s.slot(a.owner)?.set_index != SET_AWAKE
+                && self.s.slot(c.owner)?.set_index != SET_AWAKE
+            {
+                continue;
+            }
+            b.table.insert_or_touch(key, a.owner.index, c.owner.index)?;
+            b.keys.push(key);
+            b.dirty_keys = true;
+        }
+        Ok(())
+    }
+    pub(in crate::world) fn publish(&mut self) -> Res {
+        if !self.dirty {
+            return Ok(());
+        }
+        let mode = self.s.config.simd_mode;
+        self.awake.commit_updates(1.0);
+        let cold_changed = self.broad.cold_changed;
+        if cold_changed {
+            self.inactive.commit_sparse_updates();
+            self.broad.cold_changed = false;
+        }
+        let cold = self.inactive.snapshot();
+        let b = &mut self.broad;
+        b.moved.clear();
+        for &p in self.awake.moved_proxies() {
+            if let Some(sh) = self.awake.proxy(p) {
+                b.moved.push(sh.leaf_id);
+            }
+        }
+        let s = &self.s;
+        let awake = &self.awake;
+        let fat = |i| {
+            let sh = s.by_index(i);
+            let Some(p) = self.proxies_by_shape[i as usize] else {
+                return Some(s.bounds(sh));
+            };
+            let tree = if s.slot(sh.owner).ok()?.set_index == SET_AWAKE {
+                awake
+            } else {
+                &self.inactive
+            };
+            Some(tree.proxy(p)?.fat_aabb)
+        };
+        if b.table.prune_separated_for_moved(&b.moved, |a, c| {
+            fat(a).zip(fat(c)).is_some_and(|(x, y)| x.intersects(y))
+        }) != 0
+        {
+            b.dirty_keys = true;
+        }
+        self.awake.query_moved_self_pairs(mode, &mut b.found);
+        self.ingest()?;
+        self.awake
+            .query_moved_vs_tree(&cold, mode, &mut self.broad.found);
+        self.ingest()?;
+        if cold_changed {
+            self.inactive
+                .query_moved_vs_tree(&self.awake.snapshot(), mode, &mut self.broad.found);
+            self.ingest()?;
+        }
+        if !self.s.chunks.entries.is_empty() {
+            let b = &mut self.broad;
+            let mut query = |p: &DynamicProxy3d| {
+                self.s.chunks.visit(
+                    chunk_search(p.fat_aabb, self.s.config.speculative_distance),
+                    p.filter,
+                    mode,
+                    |i| b.found.push((p.leaf_id, i)),
+                )
+            };
+            if b.chunks_changed {
+                let mut i = 0;
+                while let Some(id) = self.awake.active_proxy(i) {
+                    if let Some(p) = self.awake.proxy(id) {
+                        query(p)
+                    }
+                    i += 1;
+                }
+                b.chunks_changed = false;
+            } else {
+                for &id in self.awake.moved_proxies() {
+                    if let Some(p) = self.awake.proxy(id) {
+                        query(p)
+                    }
+                }
+            }
+            self.ingest()?;
+        }
+        self.dirty = false;
+        self.epoch = self.epoch.wrapping_add(1);
+        Ok(())
+    }
+}
+
+impl<P: WorldPos3> World3dCore<P> {
+    pub(super) fn wake_swept(
+        &mut self,
+        dt: f32,
+        filter: &dyn PureParallelContactFilter,
+        hooks: Option<&dyn PhysicsHooks3d>,
+    ) -> Res {
+        if self.s.sets.sleeping_directory().is_empty() {
+            return Ok(());
+        }
+        self.broad.static_wakes.clear();
+        let mode = self.s.config.simd_mode;
+        for &body in &self.s.continuous {
+            let slot = self.s.slot(body)?;
+            if slot.body_type() == BodyType::Dynamic && !self.s.config.enable_dynamic_ccd {
+                continue;
+            }
+            let b = self.s.sim(slot);
+            let v = self.s.state(slot);
+            let d = b
+                .target
+                .map_or(v.lin_vel * dt, |t| t.0.sub_to_f32(b.position));
+            let spin = b.target.map_or(v.ang_vel * dt, |(_, q)| {
+                crate::joint::angular_error(Quat::IDENTITY, q * b.rotation.conjugate())
+            });
+            if d == Vec3::ZERO && spin == Vec3::ZERO {
+                continue;
+            }
+            if slot.body_type() == BodyType::Kinematic
+                && let Some(ids) = self.broad.supports.get(body.index as usize)
+            {
+                self.broad.static_wakes.extend_from_slice(ids);
+            }
+            let mut cursor = b.head;
+            while let Some(id) = cursor {
+                let sh = self.s.shape(id)?;
+                cursor = sh.next;
+                let a = sh.data();
+                if a.is_sensor || a.shape.is_empty() {
+                    continue;
+                }
+                let ta = pose(b, b.position, a);
+                let bounds = self.s.bounds(sh);
+                let arm = b.rotation.rotate(a.local_transform.p - b.center);
+                let area = if spin == Vec3::ZERO {
+                    bounds.union(Aabb3::new(bounds.min + d, bounds.max + d))
+                } else {
+                    let local = a.shape.compute_aabb(Transform3::default());
+                    let e =
+                        Vec3::splat(arm.length() + local.min.abs().max(local.max.abs()).length());
+                    b.com().conservative_world_aabb(Aabb3::new(
+                        d.min(Vec3::ZERO) - e,
+                        d.max(Vec3::ZERO) + e,
+                    ))
+                };
+                let mut error = None;
+                self.inactive
+                    .snapshot()
+                    .query_aabb_with(area, a.filter, mode, |i| {
+                        let other = self.s.by_index(i);
+                        let Ok(slot) = self.s.slot(other.owner) else {
+                            return;
+                        };
+                        let c = other.data();
+                        if slot.set_index < FIRST_SLEEPING_SET
+                            || c.is_sensor
+                            || self.s.ignored.contains(sh.owner, other.owner)
+                            || !a.filter.matches(c.filter)
+                        {
+                            return;
+                        }
+                        let (x, y) = if id < other.id {
+                            (sh, other)
+                        } else {
+                            (other, sh)
+                        };
+                        if !filter.should_collide(
+                            x.id,
+                            x.owner,
+                            x.data().user_data,
+                            y.id,
+                            y.owner,
+                            y.data().user_data,
+                        ) {
+                            return;
+                        }
+                        let tb = pose(self.s.sim(slot), b.position, c);
+                        if self.s.passage.ignores(id, other.owner)
+                            || self.s.passage.behind(id, ta, hooks::center(&c.shape, tb))
+                        {
+                            return;
+                        }
+                        geom::visit_pivot_hits_3d(
+                            &c.shape,
+                            tb,
+                            -d,
+                            Vec3::ZERO,
+                            Vec3::ZERO,
+                            &a.shape,
+                            ta,
+                            spin,
+                            arm,
+                            1.,
+                            mode,
+                            |hit| {
+                                if hit.status != ShapeCastStatus::Hit
+                                    || hit
+                                        .contact_normal
+                                        .dot(d + spin.cross(arm + hit.witness_target - ta.p))
+                                        <= 0.
+                                {
+                                    return;
+                                }
+                                if let Some(h) = hooks {
+                                    let edit = match SolverContact3d::new(
+                                        x,
+                                        y,
+                                        if x.id == id {
+                                            hit.contact_normal
+                                        } else {
+                                            -hit.contact_normal
+                                        },
+                                        hit.separation,
+                                        self.combiners,
+                                    ) {
+                                        Ok(edit) => edit,
+                                        Err(e) => {
+                                            error = Some(e);
+                                            return;
+                                        }
+                                    };
+                                    match self.broad.hook_cache.apply(
+                                        h,
+                                        edit,
+                                        if a.shape.is_concave() {
+                                            8 + hit.subshape as usize
+                                        } else {
+                                            0
+                                        },
+                                        self.s.passage.get(edit.shapes),
+                                    ) {
+                                        Ok(e) if e.enabled => {}
+                                        Ok(_) => return,
+                                        Err(e) => {
+                                            error = Some(e);
+                                            return;
+                                        }
+                                    }
+                                }
+                                self.broad.static_wakes.push(other.owner);
+                            },
+                        );
+                    });
+                if let Some(e) = error {
+                    return Err(e);
+                }
+            }
+        }
+        self.plan_wakes()?;
+        self.commit_wakes()
+    }
+}

@@ -1,0 +1,543 @@
+use super::*;
+
+pub(super) fn quarantine_pair<P: WorldPos3>(s: &mut State<P>, bodies: [BodyId; 2]) -> Res {
+    for id in bodies {
+        let slot = s.slot(id)?;
+        if slot.body_type() == BodyType::Dynamic && slot.set_index == SET_AWAKE {
+            quarantine(&mut s.sets.awake_set.states[slot.local_index as usize]);
+        }
+    }
+    Ok(())
+}
+pub(super) fn quarantine(v: &mut BodyState3d) {
+    *v = BodyState3d {
+        flags: 1,
+        ..Default::default()
+    };
+}
+pub(super) fn sanitize(states: &mut [BodyState3d]) {
+    for v in states {
+        if v.flags != 0
+            || !v.lin_vel.is_finite()
+            || !v.ang_vel.is_finite()
+            || !v.delta_pos.is_finite()
+            || !v.delta_rot.is_finite()
+        {
+            quarantine(v);
+        }
+    }
+}
+pub(super) fn log_state(
+    #[cfg(feature = "articulation")] trees: Option<&trees::Trees<impl WorldPos3>>,
+    log: &mut DeterminismLog,
+    t: u64,
+    stage: DeterminismStage,
+    states: &[BodyState3d],
+) -> Res {
+    let mut h = CanonicalHasher::new("solver");
+    for v in states {
+        h.push_vec3(v.lin_vel)?;
+        h.push_vec3(v.ang_vel)?;
+        h.push_vec3(v.delta_pos)?;
+        h.push_quat(v.delta_rot)?;
+    }
+    #[cfg(feature = "articulation")]
+    if let Some(trees) = trees {
+        trees.hash(&mut h, true)?;
+    }
+    log.record(t, stage, h.finalize());
+    Ok(())
+}
+impl<P: WorldPos3> World3dCore<P> {
+    pub(in crate::world) fn solve(
+        &mut self,
+        dt: f32,
+        scheduler: &dyn TaskScheduler,
+        #[cfg(feature = "articulation")] policy: trees::Policy<'_>,
+    ) -> Res {
+        #[cfg(feature = "articulation")]
+        if !self.s.trees.is_empty() {
+            self.preflight_trees(dt)?;
+        }
+        let s = &mut self.s;
+        let cfg = s.config;
+        let g = &mut self.islands;
+        let graph = &mut self.solver.graph;
+        let topology = &mut self.solver.prepared.topology;
+        // Custom blocks and awake articulated rows can reserve colors independently
+        // of rigid endpoints. Rebuild throughout those epochs and on exit.
+        let cacheable = s.custom.is_empty();
+        #[cfg(feature = "articulation")]
+        let cacheable = cacheable && !s.trees.any_awake();
+        let reuse =
+            topology.refresh(s, self.broad.persistent_contacts)? && cacheable && !self.broad.relink;
+        if !reuse {
+            self.solver.w4.islands.built = false;
+            self.solver.w8.islands.built = false;
+            self.solver.w4.planned = false;
+            self.solver.w8.planned = false;
+            self.solver.w4.verified.invalidate();
+            self.solver.w8.verified.invalidate();
+            graph.clear_for_awake_set(s.sets.awake_set.sims.len());
+        }
+        let edges = || {
+            s.contacts
+                .pairs
+                .iter()
+                .filter(|p| p.sensor.is_none())
+                .map(|p| (p.bodies[0].index, p.bodies[1].index))
+                .chain(
+                    s.links
+                        .iter()
+                        .map(|l| (l.desc.body_a.index, l.desc.body_b.index)),
+                )
+                .chain(s.custom.edges(s))
+        };
+        self.profile.splits = 0;
+        while g.next_split().is_some() {
+            g.split_one_island([]);
+            self.broad.relink = true;
+            self.profile.splits += 1;
+        }
+        // Expand every dirty component first. Replay the surviving edges once
+        // for the whole batch, including newly created or woken endpoints.
+        self.profile.links = 0;
+        if ::core::mem::take(&mut self.broad.relink) {
+            for (a, b) in edges() {
+                self.profile.links += 1;
+                g.link_bodies(a, b);
+            }
+        }
+        let mut any_extra_budget = false;
+        for b in &s.sets.awake_set.sims {
+            any_extra_budget |= b.steps != 0 || b.iters != 0;
+            if let Some(id) = g.island_of(b.id.index) {
+                g.set_state(
+                    id,
+                    true,
+                    f32::MAX,
+                    cfg.extra_substeps,
+                    cfg.extra_solver_iterations,
+                );
+            }
+        }
+        let mut request = |a: BodyId, steps: u32, iters: u32| {
+            if (steps != 0 || iters != 0)
+                && let Some(id) = g.island_of(a.index)
+                && let Some((_, t, x, y)) = g.state(id)
+            {
+                g.set_state(id, true, t, x.max(steps), y.max(iters));
+            }
+        };
+        if any_extra_budget {
+            for b in &s.sets.awake_set.sims {
+                request(b.id, b.steps, b.iters);
+            }
+        }
+        if !reuse {
+            for (k, p) in topology.contacts.iter().enumerate() {
+                if p.sensor.is_some() {
+                    continue;
+                }
+                let [a, b] = p.slots;
+                let (ids, n) = owners(a, b);
+                if n == 0 {
+                    continue;
+                }
+                if p.count > 1 || p.concave.contains(&true) {
+                    graph.try_add_rigid_mesh_contact(k as u32, p.count, &ids[..n])?;
+                } else {
+                    graph.try_add_contact(k as u32, &ids[..n])?;
+                }
+            }
+        }
+        let mut breakable = 0;
+        for (k, l) in s.links.iter().enumerate() {
+            let d = l.desc;
+            let [a, b] = topology.joints[k].slots;
+            if a.set_index >= SET_DISABLED
+                || b.set_index >= SET_DISABLED
+                || (a.body_type() != BodyType::Dynamic && b.body_type() != BodyType::Dynamic)
+            {
+                continue;
+            }
+            let (ids, n) = owners(a, b);
+            if n > 0 {
+                if !reuse {
+                    graph.try_add_joint(k as u32, &ids[..n])?;
+                }
+                breakable += usize::from(d.breakable());
+                for id in [d.body_a, d.body_b] {
+                    request(id, d.extra_substeps, d.extra_solver_iterations);
+                }
+            }
+        }
+        reserve(&mut self.events.broken_joints, breakable)?;
+        if !s.custom.is_empty() {
+            let mut blocks = ::core::mem::take(&mut s.custom);
+            let result = blocks.prepare(s, graph, g, dt);
+            s.custom = blocks;
+            result?;
+        }
+        #[cfg(feature = "articulation")]
+        if s.trees.any_awake() {
+            s.trees.sync_connected_budgets(cfg, g);
+        }
+        if !reuse {
+            graph.sort_mesh_contacts();
+        }
+        topology.valid = cacheable;
+        if cfg.enable_determinism_log {
+            let mut h = CanonicalHasher::new("colors");
+            // Canonicalize allocation-local island IDs by their lowest live body.
+            let awake = &s.sets.awake_set.sims;
+            let labels = &mut self.broad.members;
+            labels.clear();
+            labels.resize(awake.len(), NULL_INDEX);
+            h.push_u64(awake.len() as u64);
+            for (i, b) in awake.iter().enumerate() {
+                let root = g.island_of(b.id.index).ok_or(BAD)?;
+                if labels[i] == NULL_INDEX {
+                    let mut first = NULL_INDEX;
+                    g.visit_bodies(root, |k| first = first.min(k));
+                    g.visit_bodies(root, |k| {
+                        if let Some(slot) = s.slots.get(k as usize) {
+                            labels[slot.local_index as usize] = first;
+                        }
+                    });
+                }
+                let (_, _, steps, iters) = g.state(root).ok_or(BAD)?;
+                h.push_u64(b.id.raw());
+                h.push_u32(labels[i]);
+                h.push_u32(steps + cfg.substeps);
+                h.push_u32(iters + 1);
+                h.push_u32(graph.body_color_masks().get(i).copied().unwrap_or(0));
+            }
+            for (stage, (_, bucket)) in graph.ordered_color_stages().enumerate() {
+                h.push_u32(stage as u32);
+                h.push_u64(bucket.contacts.len() as u64);
+                h.push_u64(bucket.mesh_contacts.len() as u64);
+                for &k in bucket
+                    .contacts
+                    .iter()
+                    .chain(bucket.mesh_contacts.iter().map(|m| &m.0))
+                {
+                    let p = s.contacts.pairs[k as usize];
+                    for id in p.shapes {
+                        h.push_u64(id.raw());
+                    }
+                    h.push_u32(p.count as u32);
+                }
+                h.push_u64(bucket.joints.len() as u64);
+                for &k in &bucket.joints {
+                    h.push_u64(s.links[k as usize].id.raw());
+                }
+            }
+            self.log.record(
+                s.tick + 1,
+                DeterminismStage::IslandsAndColoring,
+                h.finalize(),
+            );
+        }
+        let awake_len = s.sets.awake_set.sims.len();
+        self.solver.budget.resize(awake_len, Budget::default());
+        let prep = &mut self.solver.prepared;
+        prep.bodies.resize(awake_len, SlimBody::default());
+        prep.has_rotating = false;
+        prep.soft.fill(None);
+        let tracks = &mut self.solver.tracks;
+        tracks.offsets.clear();
+        tracks.parts.clear();
+        tracks.bullets = false;
+        tracks.samples.clear();
+        tracks.kinematic = false;
+
+        let gravity = s.gravity;
+        let sims = &s.sets.awake_set.sims;
+        let awake_slots = &prep.topology.awake;
+        let islands = &*g;
+        let any_rot = ::core::sync::atomic::AtomicBool::new(false);
+        let max_steps = ::core::sync::atomic::AtomicU32::new(cfg.substeps);
+        let uniform_steps = ::core::sync::atomic::AtomicBool::new(true);
+        let expected_steps = cfg.substeps + cfg.extra_substeps;
+        if awake_len >= cfg.min_parallel_color_constraints.max(256) && scheduler.worker_count() > 1
+        {
+            for_each_dense_indexed(
+                &mut s.sets.awake_set.states,
+                &mut prep.bodies,
+                &mut self.solver.budget,
+                TaskKind::SolverGang,
+                scheduler,
+                |base, states, bodies, budgets| {
+                    let mut local_rot = false;
+                    let mut local_max = cfg.substeps;
+                    let mut local_uniform = true;
+                    for (j, ((v, body_out), budget_out)) in
+                        states.iter_mut().zip(bodies).zip(budgets).enumerate()
+                    {
+                        let i = base + j;
+                        let b = &sims[i];
+                        let slot = awake_slots[i].1;
+                        let bits = slot.locked_axes().0;
+                        let kinematic = slot.body_type() == BodyType::Kinematic;
+                        let (_, _, x, y) = islands
+                            .island_of(b.id.index)
+                            .and_then(|id| islands.state(id))
+                            .unwrap_or((true, 0., cfg.extra_substeps, cfg.extra_solver_iterations));
+                        let steps = x + cfg.substeps;
+                        local_max = local_max.max(steps);
+                        local_uniform &= steps == expected_steps;
+                        let encoded = if kinematic {
+                            slot.local_index + 1
+                        } else {
+                            encode_dynamic_state(slot.local_index)
+                        };
+                        let rotating = b.rotating_inertia(bits);
+                        local_rot |= rotating;
+                        let inv_mass = mask(Vec3::splat(b.inv_mass), bits);
+                        let (local_inv_i, inv_i) = if rotating && bits & 56 == 0 {
+                            let local = b.inertia.inverse_or_zero();
+                            (
+                                local,
+                                SymMat3::rotate_sym(Mat3::from_quat(b.rotation), local),
+                            )
+                        } else {
+                            (SymMat3::ZERO, b.world_inv_i(bits, b.rotation))
+                        };
+                        let iso_i = isotropic(inv_i);
+                        *body_out = SlimBody {
+                            com: b.com(),
+                            inv_mass,
+                            inv_i,
+                            rotation: b.rotation,
+                            encoded_state: encoded,
+                            iso_inv_i: if iso_i { inv_i.xx } else { -1.0 },
+                            isotropic: iso_i
+                                && inv_mass.x == inv_mass.y
+                                && inv_mass.y == inv_mass.z,
+                            is_static: encoded == STATIC_DUMMY_ENCODED
+                                && inv_mass == Vec3::ZERO
+                                && inv_i == SymMat3::ZERO,
+                        };
+                        let h = dt / steps as f32;
+                        *budget_out = Budget {
+                            h,
+                            steps,
+                            iters: y + 1,
+                            linear: gravity * (if b.inv_mass > 0. { b.gravity_scale } else { 0. })
+                                + product(b.force, inv_mass),
+                            angular: inv_i.mul_vec3(b.torque),
+                            inv_i,
+                            local_inv_i,
+                            rot_epoch: 0,
+                            bits,
+                            kinematic,
+                            bullet: slot.flags() & body_flags::IS_BULLET != 0,
+                            rotating,
+                        };
+                        if let Some((p, q)) = b.target
+                            && kinematic
+                        {
+                            (v.lin_vel, v.ang_vel) = target_velocity(b, p, q, dt);
+                        }
+                    }
+                    if local_rot {
+                        any_rot.store(true, ::core::sync::atomic::Ordering::Relaxed);
+                    }
+                    if !local_uniform {
+                        uniform_steps.store(false, ::core::sync::atomic::Ordering::Relaxed);
+                    }
+                    if local_max > cfg.substeps {
+                        max_steps.fetch_max(local_max, ::core::sync::atomic::Ordering::Relaxed);
+                    }
+                },
+            )?;
+            prep.has_rotating = any_rot.load(::core::sync::atomic::Ordering::Relaxed);
+            let peak = max_steps
+                .load(::core::sync::atomic::Ordering::Relaxed)
+                .max(expected_steps) as usize;
+            if prep.soft.len() <= peak {
+                prep.soft.resize(peak + 1, None);
+            }
+            if uniform_steps.load(::core::sync::atomic::Ordering::Relaxed) {
+                let s_idx = expected_steps as usize;
+                prep.soft[s_idx] = Some(contact_softness(cfg, dt / expected_steps as f32));
+            } else {
+                for r in &self.solver.budget {
+                    let s_idx = r.steps as usize;
+                    prep.soft[s_idx].get_or_insert_with(|| contact_softness(cfg, r.h));
+                }
+            }
+        } else {
+            for (i, b) in sims.iter().enumerate() {
+                let slot = awake_slots[i].1;
+                let bits = slot.locked_axes().0;
+                let kinematic = slot.body_type() == BodyType::Kinematic;
+                let (_, _, x, y) = islands
+                    .island_of(b.id.index)
+                    .and_then(|id| islands.state(id))
+                    .unwrap_or((true, 0., cfg.extra_substeps, cfg.extra_solver_iterations));
+                let steps = x + cfg.substeps;
+                let encoded = if kinematic {
+                    slot.local_index + 1
+                } else {
+                    encode_dynamic_state(slot.local_index)
+                };
+                let rotating = b.rotating_inertia(bits);
+                prep.has_rotating |= rotating;
+                let inv_mass = mask(Vec3::splat(b.inv_mass), bits);
+                let (local_inv_i, inv_i) = if rotating && bits & 56 == 0 {
+                    let local = b.inertia.inverse_or_zero();
+                    (
+                        local,
+                        SymMat3::rotate_sym(Mat3::from_quat(b.rotation), local),
+                    )
+                } else {
+                    (SymMat3::ZERO, b.world_inv_i(bits, b.rotation))
+                };
+                let iso_i = isotropic(inv_i);
+                prep.bodies[i] = SlimBody {
+                    com: b.com(),
+                    inv_mass,
+                    inv_i,
+                    rotation: b.rotation,
+                    encoded_state: encoded,
+                    iso_inv_i: if iso_i { inv_i.xx } else { -1.0 },
+                    isotropic: iso_i && inv_mass.x == inv_mass.y && inv_mass.y == inv_mass.z,
+                    is_static: encoded == STATIC_DUMMY_ENCODED
+                        && inv_mass == Vec3::ZERO
+                        && inv_i == SymMat3::ZERO,
+                };
+                let h = dt / steps as f32;
+                if prep.soft.len() <= steps as usize {
+                    prep.soft.resize(steps as usize + 1, None);
+                }
+                prep.soft[steps as usize].get_or_insert_with(|| contact_softness(cfg, h));
+                self.solver.budget[i] = Budget {
+                    h,
+                    steps,
+                    iters: y + 1,
+                    linear: gravity * (if b.inv_mass > 0. { b.gravity_scale } else { 0. })
+                        + product(b.force, inv_mass),
+                    angular: inv_i.mul_vec3(b.torque),
+                    inv_i,
+                    local_inv_i,
+                    rot_epoch: 0,
+                    bits,
+                    kinematic,
+                    bullet: slot.flags() & body_flags::IS_BULLET != 0,
+                    rotating,
+                };
+                if let Some((p, q)) = b.target
+                    && kinematic
+                {
+                    let v = &mut s.sets.awake_set.states[i];
+                    (v.lin_vel, v.ang_vel) = target_velocity(b, p, q, dt);
+                }
+            }
+        }
+        // Retain bounded arcs for ordinary fast rotors too.
+        for &id in &s.continuous {
+            let slot = s.slot(id)?;
+            let v = s.state(slot);
+            if slot.body_type() == BodyType::Kinematic {
+                tracks.kinematic |= v.lin_vel != Vec3::ZERO || v.ang_vel != Vec3::ZERO;
+            } else {
+                tracks.bullets = true;
+            }
+        }
+        let mut sample = tracks.kinematic || tracks.bullets;
+        if !sample {
+            for (i, budget) in self.solver.budget.iter().enumerate() {
+                if budget.steps <= 1 || budget.bits & 56 == 56 {
+                    continue;
+                }
+                let b = &sims[i];
+                let v = s.sets.awake_set.states[i];
+                let angle = (v.ang_vel.length() + budget.angular.length() * dt) * dt;
+                // Compound and eccentric shapes can pick up spin from a solver
+                // impulse even if the initial angular velocity was small.
+                if angle >= ::core::f32::consts::FRAC_PI_2
+                    || b.head.is_some_and(|id| {
+                        let sh = s.by_index(id.index);
+                        sh.next.is_some() || sh.data().local_transform.p != b.center
+                    })
+                {
+                    sample = true;
+                    break;
+                }
+            }
+        }
+        if sample {
+            for (i, budget) in self.solver.budget.iter().enumerate() {
+                let parts = if budget.kinematic {
+                    rotation_parts(s.sets.awake_set.states[i].ang_vel.length() * budget.h)?
+                } else {
+                    1
+                };
+                tracks.parts.push(parts);
+                tracks.offsets.push(tracks.samples.len());
+                let count = budget.steps as usize * parts;
+                tracks
+                    .samples
+                    .try_reserve(count)
+                    .map_err(|_| PhysicsError::CapacityExceeded)?;
+                tracks
+                    .samples
+                    .resize(tracks.samples.len() + count, (Vec3::ZERO, Quat::IDENTITY));
+            }
+        }
+        let overflow = graph.dynamic_overflow();
+        self.profile.overflow = overflow.contacts.len() + overflow.mesh_contacts.len();
+        self.profile.mark(3);
+        // Resolve the width once. Only kernels enter a native SIMD boundary.
+        let level = SimdLevel::resolve(solver_mode(cfg.simd_mode));
+        let Scratch {
+            prepared,
+            tracks,
+            graph,
+            proof,
+            budget,
+            read,
+            w4,
+            w8,
+        } = &mut self.solver;
+        let ctx = Context {
+            #[cfg(feature = "articulation")]
+            policy,
+            #[cfg(feature = "articulation")]
+            awake_bvh: &self.awake,
+            #[cfg(feature = "articulation")]
+            inactive_bvh: &self.inactive,
+            tracks,
+            prepared,
+            islands: g,
+            profile: &mut self.profile,
+            s,
+            graph,
+            proof,
+            budget,
+            read,
+            broad: &self.broad,
+            combiners: self.combiners,
+            events: &mut self.events,
+            log: &mut self.log,
+            scheduler,
+        };
+        let result = if level.lanes() == 8 {
+            ctx.run(level, w8)
+        } else {
+            ctx.run(level, w4)
+        };
+        result?;
+        self.commit_breakage()?;
+        #[cfg(feature = "articulation")]
+        if !self.s.trees.is_empty() {
+            self.s
+                .trees
+                .finish_tick(dt, self.s.config, self.s.gravity)?;
+            self.commit_tree_wakes()?;
+        }
+        Ok(())
+    }
+}

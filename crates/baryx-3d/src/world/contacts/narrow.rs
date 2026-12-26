@@ -1,0 +1,856 @@
+use super::*;
+
+// Each block owns a contiguous run of canonical keys, independent of SIMD
+// width and worker count. Persistent warm starts can refresh independently.
+// Only the ordered merge touches the island graph or publishes events.
+pub(super) const BLOCK: usize = 32;
+pub(super) const BLOCK_STRIDE: usize = BLOCK * 8;
+#[derive(Default)]
+pub(super) struct NarrowBlock {
+    pub(super) persistent: bool,
+    pub(super) has_mesh: bool,
+    pub(super) seams: Vec<(ShapeId, ShapeId, usize, bool)>,
+    pub(super) manifolds: Vec<Manifold3d>,
+    pub(super) mesh: Vec<Manifold3d>,
+    // Slots follow the canonical block keys, regardless of worker assignment.
+    pub(super) triangle_cache: Vec<Option<([ShapeId; 2], geom::trimesh::MeshCandidateCache3d)>>,
+    pub(super) hits: Vec<(PairKey, usize)>,
+    pub(super) tight: usize,
+    pub(super) box_nanos: u64,
+    pub(super) box_pairs: usize,
+    pub(super) penetration: f32,
+    pub(super) error: Option<PhysicsError>,
+}
+pub(super) fn is_touching(m: &Manifold3d, persisted: bool) -> bool {
+    let limit = if persisted { 1e-5 } else { 0. };
+    m.points().iter().any(|p| p.separation <= limit)
+}
+impl NarrowBlock {
+    // An unchanged sequence of single manifolds has no new endpoints or
+    // sleeping proxies. Verify the whole sequence before updating in place.
+    pub(super) fn persistent_pairs(&self, previous: &[Pair]) -> bool {
+        self.hits.len() == previous.len()
+            && self
+                .hits
+                .iter()
+                .zip(previous)
+                .all(|(&(key, n), p)| n == 1 && p.count == 1 && key == p.key)
+    }
+    pub(super) fn refresh(
+        &self,
+        start: usize,
+        pairs: &mut [Pair],
+        transitions: &mut [bool],
+    ) -> bool {
+        let mut any_changed = false;
+        for (i, (p, m)) in pairs.iter_mut().zip(&self.manifolds).enumerate() {
+            p.start = start + i;
+            let touching = is_touching(m, p.touching && p.sensor.is_none());
+            let changed = touching != p.touching;
+            transitions[i] = changed;
+            any_changed |= changed;
+            p.touching = touching;
+            if let Storage::Inline1(w) = &mut p.storage {
+                let aligned = w.normal.dot(m.normal) > 0.9;
+                if !aligned
+                    || w.count != 4
+                    || m.point_count != 4
+                    || w.ids != m.points.map(|p| p.feature_id.0)
+                {
+                    let mut next = Warm::default();
+                    if aligned {
+                        next.slide = w.slide;
+                        next.roll = w.roll;
+                        next.spin = w.spin;
+                        next.last_h = w.last_h;
+                        transfer_loads(w, m, &mut next);
+                    }
+                    next.set_geometry(m);
+                    *w = next;
+                    continue;
+                }
+                w.normal = m.normal;
+                w.anchors = m.points.map(|p| [p.local_anchor_a, p.local_anchor_b]);
+            }
+        }
+        any_changed
+    }
+    pub(super) fn collide<P: WorldPos3>(
+        &mut self,
+        s: &State<P>,
+        keys: &[PairKey],
+        cold: &Bvh4Tree3d,
+        suppressed: &[(BodyId, BodyId)],
+        filter: &dyn PureParallelContactFilter,
+        clock: Option<fn() -> u64>,
+    ) -> Res {
+        self.hits.clear();
+        self.seams.clear();
+        self.tight = 0;
+        self.box_nanos = 0;
+        self.box_pairs = 0;
+        self.penetration = 0.;
+        self.manifolds.clear();
+        let mode = s.config.simd_mode;
+        for (slot, &key) in keys.iter().enumerate() {
+            let (x, y) = key.shapes();
+            let a = s.by_index(x);
+            let c = s.by_index(y);
+            let da = a.data();
+            let dc = c.data();
+            let sa = s.slot(a.owner)?;
+            let sc = s.slot(c.owner)?;
+            let sensor = if da.is_sensor {
+                Some(0)
+            } else if dc.is_sensor {
+                Some(1)
+            } else {
+                None
+            };
+            if (sensor.is_none()
+                && sa.body_type() != BodyType::Dynamic
+                && sc.body_type() != BodyType::Dynamic)
+                || !da.filter.matches(dc.filter)
+                || s.ignored.contains(a.owner, c.owner)
+                || (!suppressed.is_empty()
+                    && suppressed.binary_search(&sorted(a.owner, c.owner)).is_ok())
+                || !filter.should_collide(a.id, a.owner, da.user_data, c.id, c.owner, dc.user_data)
+            {
+                continue;
+            }
+            let ba = s.sim(sa);
+            let bc = s.sim(sc);
+            let ta = pose(ba, ba.position, da);
+            let tc = pose(bc, ba.position, dc);
+            let limit = if sensor.is_some() {
+                0.0
+            } else {
+                s.config.speculative_distance
+            };
+            // The box SAT starts with three face tests in the relative frame.
+            // Recomputing both world AABBs first duplicates the candidate test.
+            let (left, right) = (da.shape.baked(), dc.shape.baked());
+            if left.is_empty() || right.is_empty() {
+                continue;
+            }
+            let boxes = matches!((left, right), (Shape3d::Box(_), Shape3d::Box(_)));
+            if !boxes
+                && !matches!(left, Shape3d::HalfSpace(_))
+                && !matches!(right, Shape3d::HalfSpace(_))
+            {
+                // Work in the same rebased coordinates as geometry (including f64 worlds).
+                let aabb = left.compute_aabb(ta);
+                let pad = Vec3::splat(limit);
+                if !Aabb3::new(aabb.min - pad, aabb.max + pad).intersects(right.compute_aabb(tc)) {
+                    continue;
+                }
+            }
+            self.tight += 1;
+            let start = self.manifolds.len();
+            match (left, right) {
+                (Shape3d::HalfSpace(_), _) | (_, Shape3d::HalfSpace(_)) => {
+                    let flip = matches!(left, Shape3d::HalfSpace(_));
+                    let (body, desc, ground, plane) = if flip {
+                        (bc, dc, ba, da)
+                    } else {
+                        (ba, da, bc, dc)
+                    };
+                    let origin = query::instance(body, desc);
+                    let local_plane = planes::relative(ground, plane, origin).ok_or(BAD)?;
+                    let tf = Transform3 {
+                        p: Vec3::ZERO,
+                        q: body.rotation * desc.local_transform.q,
+                    };
+                    let mut m = geom::collide_shape_3d(
+                        &desc.shape,
+                        tf,
+                        &local_plane,
+                        Transform3::IDENTITY,
+                        limit,
+                        mode,
+                    );
+                    if m.point_count != 0 {
+                        let surface = query::relative_instance(ground, plane, origin);
+                        for p in &mut m.points[..m.point_count as usize] {
+                            p.local_anchor_b = surface.q.inv_rotate(p.local_anchor_b - surface.p);
+                            p.point += origin.sub_to_f32(ba.position.to_dvec3());
+                        }
+                        self.manifolds.push(if flip { m.flip() } else { m });
+                    }
+                }
+                (Shape3d::TriMesh(mesh), other) | (other, Shape3d::TriMesh(mesh)) => {
+                    self.has_mesh = true;
+                    let flip = matches!(left, Shape3d::TriMesh(_));
+                    let (query, surface) = if flip { (tc, ta) } else { (ta, tc) };
+                    if self.triangle_cache.len() <= slot {
+                        self.triangle_cache.resize_with(BLOCK, || None);
+                    }
+                    let ids = [a.id, c.id];
+                    let (saved, cache) =
+                        self.triangle_cache[slot].get_or_insert_with(|| (ids, Default::default()));
+                    if *saved != ids {
+                        *saved = ids;
+                        *cache = Default::default();
+                    }
+                    geom::manifold::visit_cached_trimesh_3d(
+                        other,
+                        query,
+                        mesh,
+                        surface,
+                        limit,
+                        mode,
+                        cache,
+                        |m| self.manifolds.push(if flip { m.flip() } else { m }),
+                    );
+                }
+                (m @ (Shape3d::HeightField(_) | Shape3d::Voxels(_)), other) => {
+                    if let Some(patch) =
+                        flat_grid(m, ta, other, tc, limit, true, mode, &mut self.mesh)
+                    {
+                        self.manifolds.push(patch);
+                    } else {
+                        geom::collide_surface_3d(other, tc, m, ta, limit, mode, &mut self.mesh);
+                        self.manifolds
+                            .extend(self.mesh.iter().copied().map(Manifold3d::flip));
+                    }
+                }
+                (other, m @ (Shape3d::HeightField(_) | Shape3d::Voxels(_))) => {
+                    if let Some(patch) =
+                        flat_grid(m, tc, other, ta, limit, false, mode, &mut self.mesh)
+                    {
+                        self.manifolds.push(patch);
+                    } else {
+                        geom::collide_surface_3d(other, ta, m, tc, limit, mode, &mut self.mesh);
+                        self.manifolds.extend_from_slice(&self.mesh);
+                    }
+                }
+                _ => {
+                    let mut m = aligned_faces(left, ta, right, tc, limit).unwrap_or_else(|| {
+                        let time = clock.filter(|_| boxes);
+                        let begin = time.map_or(0, |now| now());
+                        let mut result = general_contact(left, ta, right, tc, limit, mode);
+                        if let Some(now) = time {
+                            self.box_nanos += now().saturating_sub(begin);
+                            self.box_pairs += 1;
+                        }
+                        if result.point_count == 4 && boxes {
+                            result.points.sort_unstable_by_key(|p| p.feature_id);
+                        }
+                        result
+                    });
+                    if m.point_count == 4
+                        && !boxes
+                        && (matches!(left, Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_))
+                            || matches!(right, Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_)))
+                    {
+                        // Cap clips are cyclic. Pair opposite rim witnesses to balance
+                        // the torque of a normal load without changing feature IDs.
+                        m.points.swap(1, 2);
+                    }
+                    if m.point_count != 0 {
+                        self.manifolds.push(m);
+                    }
+                }
+            }
+
+            // A speculative witness segment cannot transmit load across a wall.
+            if sensor.is_none()
+                && sa.body_type() == BodyType::Dynamic
+                && sc.body_type() == BodyType::Dynamic
+                && cold.leaf_count() != 0
+            {
+                for m in &mut self.manifolds[start..] {
+                    let mut n = 0;
+                    for i in 0..m.point_count as usize {
+                        let p = m.points[i];
+                        let mut blocked = false;
+                        if p.separation > 0. {
+                            let x = ta.transform_point(p.local_anchor_a);
+                            let y = tc.transform_point(p.local_anchor_b);
+                            let ray = Ray3d {
+                                origin: x,
+                                dir: y - x,
+                                max_t: 1.,
+                            };
+                            let area = Aabb3::from_f64_offset(
+                                Aabb3::new(x.min(y), x.max(y)),
+                                ba.position.to_dvec3(),
+                            );
+                            cold.query_aabb_with(area, da.filter, mode, |j| {
+                                let sh = s.by_index(j);
+                                let d = sh.data();
+                                if !blocked
+                                    && !d.is_sensor
+                                    && d.filter.matches(dc.filter)
+                                    && let Ok(slot) = s.slot(sh.owner)
+                                    && slot.body_type() == BodyType::Static
+                                {
+                                    blocked = geom::raycast_shape_3d(
+                                        &d.shape,
+                                        pose(s.sim(slot), ba.position, d),
+                                        ray,
+                                        mode,
+                                    )
+                                    .is_some_and(|h| h.t > 0. && h.t < 1.);
+                                }
+                            });
+                        }
+                        if !blocked {
+                            m.points[n] = p;
+                            n += 1;
+                        }
+                    }
+                    m.point_count = n as u8;
+                }
+                let mut write = start;
+                for read in start..self.manifolds.len() {
+                    if self.manifolds[read].point_count != 0 {
+                        if read != write {
+                            self.manifolds[write] = self.manifolds[read];
+                        }
+                        write += 1;
+                    }
+                }
+                self.manifolds.truncate(write);
+            }
+            let count = self.manifolds.len() - start;
+            if count > 8 {
+                return Err(PhysicsError::CapacityExceeded);
+            }
+            if count > 0 {
+                for m in &self.manifolds[start..] {
+                    for p in m.points() {
+                        self.penetration = max_f32(self.penetration, -p.separation);
+                    }
+                }
+                if sensor.is_none() {
+                    for (target, query, slot, flip) in [(a, c, sa, true), (c, a, sc, false)] {
+                        if slot.body_type() != BodyType::Dynamic
+                            && matches!(
+                                target.data().shape.baked(),
+                                Shape3d::HeightField(_)
+                                    | Shape3d::Voxels(_)
+                                    | Shape3d::TriMesh(_)
+                                    | Shape3d::Box(_)
+                            )
+                        {
+                            for index in start..start + count {
+                                self.seams.push((query.id, target.id, index, flip));
+                            }
+                        }
+                    }
+                }
+                self.hits.push((key, count));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn general_contact(
+    a: &Shape3d,
+    ta: Transform3,
+    b: &Shape3d,
+    tb: Transform3,
+    limit: f32,
+    mode: SimdMode,
+) -> Manifold3d {
+    let m = geom::collide_shapes_3d(a, ta, b, tb, limit, mode);
+    // For coplanar co-rotated boxes, clipping can round a boundary witness
+    // away in one reference frame. Check the opposite face before rejecting it.
+    if m.point_count == 0
+        && ta.q == tb.q
+        && ta.q != Quat::IDENTITY
+        && matches!((a, b), (Shape3d::Box(_), Shape3d::Box(_)))
+    {
+        return geom::collide_shapes_3d(b, tb, a, ta, limit, mode).flip();
+    }
+    m
+}
+
+// Boxes extruded along a common Z axis reduce to planar SAT and a Z interval.
+// For opposing local Y faces, clip the incident edge once and duplicate its
+// endpoints along the extrusion. Compute both Z intervals in their own frames
+// so a large support cannot round away the symmetry of the smaller box.
+pub(super) fn extruded_faces(
+    a: Vec3,
+    ta: Transform3,
+    b: Vec3,
+    tb: Transform3,
+    limit: f32,
+) -> Option<Manifold3d> {
+    if ta.q.x != 0. || ta.q.y != 0. || tb.q.x != 0. || tb.q.y != 0. {
+        return None;
+    }
+    let d = tb.p - ta.p;
+    let t = ta.q.inv_rotate(d);
+    let r = ta.q.inv_rotate(tb.q.rotate(Vec3::X));
+    if r.x <= r.y.abs() {
+        return None;
+    }
+    // Use the same columns and dot-product order as box SAT on both faces.
+    let ry = ta.q.inv_rotate(tb.q.rotate(Vec3::Y));
+    let u = Vec3::new(-t.dot(r), -t.dot(ry), -t.z);
+    let za = t.z.abs() - a.z - b.z;
+    let gx = t.x.abs() - a.x - (r.x.abs() * b.x + ry.x.abs() * b.y);
+    let gy = t.y.abs() - a.y - (r.y.abs() * b.x + ry.y.abs() * b.y);
+    let hx = u.x.abs() - b.x - (r.x.abs() * a.x + r.y.abs() * a.y);
+    let hy = u.y.abs() - b.y - (ry.x.abs() * a.x + ry.y.abs() * a.y);
+    let best = max_f32(max_f32(gx, gy), max_f32(hx, hy));
+    let band = 16. * f32::EPSILON * (a.x + a.y + a.z + b.x + b.y + b.z + limit);
+    if [za, gx, gy, hx, hy]
+        .iter()
+        .any(|gap| (*gap - limit).abs() <= band)
+    {
+        return None;
+    }
+    if za > limit {
+        return Some(Default::default());
+    }
+    if best > limit {
+        return Some(Default::default());
+    }
+    if za >= best || za >= 0. || gx >= best || hx >= best {
+        return None;
+    }
+    let swap = hy > gy + 1e-6;
+    let (h, k, tr, c, s) = if swap {
+        (b, a, tb, u, -r.y)
+    } else {
+        (a, b, ta, t, r.y)
+    };
+    let sign = if c.y > 0. { 1. } else { -1. };
+    let x = c.x + s * sign * k.y;
+    let lo = max_f32(-k.x, (-h.x - x) / r.x);
+    let hi = min_f32(k.x, (h.x - x) / r.x);
+    if lo >= hi {
+        return None;
+    }
+    let n = tr.q.rotate(Vec3::Y * sign);
+    let mut m = Manifold3d {
+        normal: if swap { -n } else { n },
+        point_count: 4,
+        ..Default::default()
+    };
+    // Canonical local face codes for +Y/-Y and -Y/+Y in input order.
+    let face = if (sign > 0.) != swap {
+        8 * 3 + 2
+    } else {
+        8 * 2 + 3
+    };
+    let rx_ky_hy = r.x * k.y + h.y;
+    let gap_lo = (c.y + s * lo) * sign - rx_ky_hy;
+    let gap_hi = (c.y + s * hi) * sign - rx_ky_hy;
+    if gap_lo > limit || gap_hi > limit {
+        return None;
+    }
+    let z0 = [max_f32(-a.z, d.z - b.z), max_f32(-b.z, -d.z - a.z)];
+    let z1 = [min_f32(a.z, d.z + b.z), min_f32(b.z, -d.z + a.z)];
+    let z_first = [z0[usize::from(swap)], z1[usize::from(swap)]];
+    let z_second = [z0[usize::from(!swap)], z1[usize::from(!swap)]];
+    let sign_hy = sign * h.y;
+    let neg_sign_ky = -sign * k.y;
+    // Since `tr.q` is a pure Z rotation (`x == 0, y == 0`), rotating a point
+    // leaves Z unchanged and depends only on (x, y). Compute once per edge end.
+    let rot_lo = tr.q.rotate(Vec3::new(x + r.x * lo, sign_hy, 0.));
+    let rot_hi = tr.q.rotate(Vec3::new(x + r.x * hi, sign_hy, 0.));
+    let base_lo = tr.p + rot_lo + n * (gap_lo * 0.5);
+    let base_hi = tr.p + rot_hi + n * (gap_hi * 0.5);
+    for (i, p) in m.points.iter_mut().enumerate() {
+        let zi = i & 1;
+        let (q, gap, base_pt) = if i < 2 {
+            (lo, gap_lo, base_lo)
+        } else {
+            (hi, gap_hi, base_hi)
+        };
+        let first = Vec3::new(x + r.x * q, sign_hy, z_first[zi]);
+        let second = Vec3::new(q, neg_sign_ky, z_second[zi]);
+        (p.local_anchor_a, p.local_anchor_b) = if swap {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        p.separation = gap;
+        p.point = Vec3::new(base_pt.x, base_pt.y, base_pt.z + z_first[zi]);
+        p.feature_id = geom::FeatureId3d::new(1, face, 0xf0 | i as u8, false);
+    }
+    Some(m)
+}
+
+// A flat unperforated surface can support a box or cylinder cap with four
+// stable witnesses. Interior diagonals must not perturb the paired normal rows.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn flat_grid(
+    surface: &Shape3d,
+    tf: Transform3,
+    other: &Shape3d,
+    t: Transform3,
+    limit: f32,
+    first: bool,
+    mode: SimdMode,
+    scratch: &mut Vec<Manifold3d>,
+) -> Option<Manifold3d> {
+    if tf.q != Quat::IDENTITY || t.q != Quat::IDENTITY {
+        return None;
+    }
+    let center = t.p - tf.p;
+    let (bounds, h, cap) = match (surface, other) {
+        (Shape3d::HeightField(grid), Shape3d::Box(b)) if grid.is_planar_rectangle() => {
+            (grid.local_aabb(), b.half_extents, false)
+        }
+        (Shape3d::Voxels(grid), _) if grid.is_filled() => {
+            let (h, cap) = match other {
+                Shape3d::Box(b) => (b.half_extents, false),
+                Shape3d::Cylinder(c) => (Vec3::new(c.radius, c.half_height, c.radius), true),
+                _ => return None,
+            };
+            // Only replace triangles when the footprint is strictly inside one
+            // horizontal face. Keep walls, rims and deep overlaps on the BVH path.
+            let mut bounds = grid.local_aabb();
+            let lo = center - h;
+            let hi = center + h;
+            if lo.x <= bounds.min.x
+                || hi.x >= bounds.max.x
+                || lo.z <= bounds.min.z
+                || hi.z >= bounds.max.z
+            {
+                return None;
+            }
+            if center.y > bounds.max.y && lo.y > bounds.min.y + limit {
+                bounds.min.y = bounds.max.y;
+            } else if center.y < bounds.min.y && hi.y < bounds.max.y - limit {
+                bounds.max.y = bounds.min.y;
+            } else {
+                return None;
+            }
+            (bounds, h, cap)
+        }
+        _ => return None,
+    };
+    let lo = (-h).max(bounds.min - center);
+    let hi = h.min(bounds.max - center);
+    let delta = center.y - bounds.min.y;
+    let front = match surface {
+        Shape3d::HeightField(grid)
+            if grid.back_face_mode() == geom::BackFaceMode::IgnoreBackFaces =>
+        {
+            grid.scale().y.signum()
+        }
+        _ if delta < 0. => -1.,
+        _ => 1.,
+    };
+    if delta * front < -h.y {
+        return None;
+    }
+    let gap = delta * front - h.y;
+    let near = (center - h) - bounds.min;
+    let far = bounds.max - (center + h);
+    if [near.x, near.z, far.x, far.z]
+        .into_iter()
+        .any(|side| side < 0.)
+        || gap
+            < -min_f32(
+                min_f32(near.x, far.x) + 2. * h.x,
+                min_f32(near.z, far.z) + 2. * h.z,
+            )
+        || gap > limit
+    {
+        return None;
+    }
+    let n = Vec3::Y * front;
+    if [near.x, near.z, far.x, far.z].contains(&0.) {
+        // A flush rim requires the full surface SAT. Preserve the four stable
+        // support corners only after the general path confirms the plane.
+        geom::collide_surface_3d(other, t, surface, tf, limit, mode, scratch);
+        if scratch.is_empty() || scratch.iter().any(|m| m.normal.dot(-n) < 0.99999) {
+            return None;
+        }
+    }
+    let mut m = Manifold3d {
+        normal: if first { n } else { -n },
+        point_count: 4,
+        ..Default::default()
+    };
+    for (i, p) in m.points.iter_mut().enumerate() {
+        let corner = if cap {
+            [-Vec3::X, -Vec3::Z, Vec3::Z, Vec3::X][i] * h.x
+        } else {
+            Vec3::new(
+                if i & 2 == 0 { lo.x } else { hi.x },
+                0.,
+                if i & 1 == 0 { lo.z } else { hi.z },
+            )
+        };
+        let a = Vec3::new(center.x + corner.x, bounds.min.y, center.z + corner.z);
+        let b = corner - n * h.y;
+        (p.local_anchor_a, p.local_anchor_b) = if first { (a, b) } else { (b, a) };
+        p.point = t.p + b - n * (0.5 * gap);
+        p.separation = gap;
+        p.feature_id = FeatureId3d::new(1, 0x7f, 0xf0 | i as u8, false);
+    }
+    Some(m)
+}
+// For parallel world-axis faces SAT reduces to three interval gaps. Keep
+// edge/corner degeneracies on the general geometry path.
+pub(super) fn aligned_faces(
+    a: &Shape3d,
+    ta: Transform3,
+    b: &Shape3d,
+    tb: Transform3,
+    limit: f32,
+) -> Option<Manifold3d> {
+    let (Shape3d::Box(a), Shape3d::Box(b)) = (a, b) else {
+        return None;
+    };
+    if ta.q != Quat::IDENTITY || tb.q != Quat::IDENTITY {
+        return extruded_faces(a.half_extents, ta, b.half_extents, tb, limit);
+    }
+    let (a, b) = (a.half_extents, b.half_extents);
+    let d = tb.p - ta.p;
+    let gaps = d.abs() - (a + b);
+    let (axis, u, v, face) = if gaps.x >= gaps.y && gaps.x >= gaps.z {
+        (Vec3::X, Vec3::Y, Vec3::Z, 0)
+    } else if gaps.y >= gaps.z {
+        (Vec3::Y, Vec3::Z, Vec3::X, 1)
+    } else {
+        (Vec3::Z, Vec3::X, Vec3::Y, 2)
+    };
+    let gap = axis.dot(gaps);
+    if gap > limit {
+        return Some(Default::default());
+    }
+    let lo = (-a).max(d - b);
+    let hi = a.min(d + b);
+    let span = hi - lo;
+    if span.dot(u) <= 0.0 || span.dot(v) <= 0.0 {
+        return None;
+    }
+    let n = if axis.dot(d) < 0. { -axis } else { axis };
+    let mut m = Manifold3d {
+        normal: n,
+        point_count: 4,
+        ..Default::default()
+    };
+    let lo_b = (-b).max(-d - a);
+    let hi_b = b.min(-d + a);
+    let na = product(n, a);
+    let nb = product(n, b);
+    let half_gap_n = n * (gap * 0.5);
+    let face_code = 8 * (2 * face + u8::from(n == axis)) + (2 * face + u8::from(n != axis));
+    for (i, p) in m.points.iter_mut().enumerate() {
+        let tangent = u * u.dot(if i & 1 == 0 { lo } else { hi })
+            + v * v.dot(if i & 2 == 0 { lo } else { hi });
+        p.local_anchor_a = tangent + na;
+        p.local_anchor_b = u * u.dot(if i & 1 == 0 { lo_b } else { hi_b })
+            + v * v.dot(if i & 2 == 0 { lo_b } else { hi_b })
+            - nb;
+        p.point = ta.p + p.local_anchor_a + half_gap_n;
+        p.separation = gap;
+        p.feature_id = geom::FeatureId3d::new(1, face_code, 0xf0 | i as u8, false);
+    }
+    Some(m)
+}
+
+// Match persistent topological feature IDs first (Box2D v3 / Box3D contract so sliding and
+// rolling contacts keep warm-start loads past 5 mm/tick), then fall back to local witness
+// proximity only for unmatched points under an unchanged normal.
+pub(super) fn transfer_loads(old: &Warm, m: &Manifold3d, new: &mut Warm) {
+    if old.count == 4 && m.point_count == 4 && old.ids == m.points.map(|p| p.feature_id.0) {
+        new.lambda = old.lambda;
+        return;
+    }
+    let mut used = 0u8;
+    let mut matched = 0u8;
+    for (i, p) in m.points().iter().enumerate() {
+        if let Some(j) =
+            (0..old.count).find(|&j| used & (1 << j) == 0 && old.ids[j] == p.feature_id.0)
+        {
+            used |= 1 << j;
+            matched |= 1 << i;
+            new.lambda[i] = old.lambda[j];
+        }
+    }
+    if old.normal.dot(m.normal) < 0.999 || used.count_ones() as usize == old.count {
+        return;
+    }
+    for (i, p) in m.points().iter().enumerate() {
+        if matched & (1 << i) != 0 {
+            continue;
+        }
+        let mut best = 0.005 * 0.005;
+        let mut index = None;
+        for (j, [x, y]) in old.anchors[..old.count].iter().enumerate() {
+            let dist = max_f32(
+                (*x - p.local_anchor_a).length_squared(),
+                (*y - p.local_anchor_b).length_squared(),
+            );
+            if used & (1 << j) == 0 && dist < best {
+                best = dist;
+                index = Some(j)
+            }
+        }
+        if let Some(j) = index {
+            used |= 1 << j;
+            new.lambda[i] = old.lambda[j];
+        }
+    }
+}
+
+pub(super) struct Seam {
+    pub(super) mover: ShapeId,
+    pub(super) target: ShapeId,
+    pub(super) block: usize,
+    pub(super) index: usize,
+    pub(super) point: usize,
+    pub(super) hit: ShapeCastHit3d,
+    pub(super) material: u16,
+    pub(super) layer: CollisionFilter,
+    pub(super) radius: f32,
+}
+// Gather in the moving body's frame across all parallel blocks. A rim may
+// only be suppressed by a different compatible instance at the same plane.
+pub(super) fn weld<P: WorldPos3>(
+    s: &State<P>,
+    blocks: &mut [NarrowBlock],
+    items: &mut Vec<Seam>,
+) -> Res<bool> {
+    items.clear();
+    for (block, b) in blocks.iter().enumerate() {
+        for &(mover, target, index, flip) in &b.seams {
+            let query = s.shape(mover)?;
+            let a = query.data();
+            let sh = s.shape(target)?;
+            let d = sh.data();
+            let body = s.sim(s.slot(query.owner)?);
+            let ta = pose(body, body.position, a);
+            let tb = pose(s.sim(s.slot(sh.owner)?), body.position, d);
+            let m = b.manifolds[index];
+            let m = if flip { m.flip() } else { m };
+            for point in 0..m.point_count as usize {
+                let Some(mut hit) = ShapeCastHit3d::from_manifold(&m, point, ta, tb, 0) else {
+                    continue;
+                };
+                let local = tb.q.inv_rotate(hit.contact_normal);
+                let (n, material) = match d.shape.baked() {
+                    Shape3d::TriMesh(mesh) => {
+                        let p = m.points[point].local_anchor_b;
+                        let pad = Vec3::splat(0.0001);
+                        let mut best = None;
+                        mesh.bvh().query_aabb_with(
+                            Aabb3::new(p - pad, p + pad),
+                            CollisionFilter::ALL,
+                            s.config.simd_mode,
+                            |i| {
+                                let k = i as usize;
+                                let n = mesh.normals()[k];
+                                let a = mesh.vertices()[mesh.indices()[k][0] as usize];
+                                let dist = n.dot(p - a).abs();
+                                if dist <= 0.0001 && best.is_none_or(|old| (dist, k) < old) {
+                                    best = Some((dist, k));
+                                }
+                            },
+                        );
+                        let Some((_, k)) = best else {
+                            continue;
+                        };
+                        (mesh.normals()[k], 0)
+                    }
+                    Shape3d::Voxels(grid) => {
+                        let Some(surface) = grid.surface_at(m.points[point].local_anchor_b, local)
+                        else {
+                            continue;
+                        };
+                        surface
+                    }
+                    Shape3d::HeightField(grid) => {
+                        let p = m.points[point].local_anchor_b;
+                        let scale = grid.scale();
+                        let x = ((p.x / scale.x) as u32).min(grid.cols() - 2);
+                        let z = ((p.z / scale.z) as u32).min(grid.rows() - 2);
+                        let side = u8::from(p.x / scale.x - x as f32 > p.z / scale.z - z as f32);
+                        let Some([a, b, c]) = grid.triangle(x, z, side) else {
+                            continue;
+                        };
+                        (
+                            (b - a).cross(c - a).normalize_or_zero(),
+                            grid.cell_material(x, z),
+                        )
+                    }
+                    Shape3d::Box(_) => {
+                        let v = local.abs();
+                        (
+                            if v.x >= v.y && v.x >= v.z {
+                                Vec3::X
+                            } else if v.y >= v.z {
+                                Vec3::Y
+                            } else {
+                                Vec3::Z
+                            },
+                            0,
+                        )
+                    }
+                    _ => continue,
+                };
+                hit.surface_normal = tb.q.rotate(if n.dot(local) < 0. { -n } else { n });
+                let radius = match a.shape.baked() {
+                    Shape3d::Sphere(ball) => ball.radius,
+                    _ => {
+                        let bounds = a.shape.compute_aabb(ta);
+                        (bounds.max - bounds.min).length() * 0.5
+                    }
+                };
+                items.push(Seam {
+                    mover,
+                    target,
+                    block,
+                    index,
+                    hit,
+                    material,
+                    layer: d.filter,
+                    radius,
+                    point,
+                });
+            }
+        }
+    }
+    items.sort_unstable_by_key(|x| (x.mover, x.block, x.index, ::core::cmp::Reverse(x.point)));
+    let mut changed = false;
+    for group in items.chunk_by(|a, b| a.mover == b.mover) {
+        for e in group {
+            if e.hit.contact_normal.dot(e.hit.surface_normal) < 0.99999
+                && group.iter().any(|f| {
+                    f.target != e.target
+                        && f.hit.contact_normal.dot(f.hit.surface_normal) >= 0.99999
+                        && InternalEdgeRemovingCollector3d::hides(
+                            f.hit,
+                            e.hit,
+                            e.radius,
+                            f.material == e.material && f.layer == e.layer,
+                        )
+                })
+            {
+                let m = &mut blocks[e.block].manifolds[e.index];
+                m.points
+                    .copy_within(e.point + 1..m.point_count as usize, e.point);
+                m.point_count -= 1;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        for block in blocks {
+            let mut read = 0;
+            block.hits.retain_mut(|(_, count)| {
+                let n = *count;
+                *count = block.manifolds[read..read + n]
+                    .iter()
+                    .filter(|m| m.point_count != 0)
+                    .count();
+                read += n;
+                *count > 0
+            });
+            block.manifolds.retain(|m| m.point_count != 0);
+        }
+    }
+    Ok(changed)
+}

@@ -1,0 +1,119 @@
+use super::*;
+#[test]
+fn near_boundary_eccentric_faces_defer_to_sat() {
+    let a = Vec3::new(2., 200., 0.5);
+    let b = Vec3::splat(0.5);
+    let q = Quat::from_xyzw(0., 0., 1., 1.).normalize();
+    let ta = Transform3 { p: Vec3::ZERO, q };
+    let tb = Transform3 {
+        p: Vec3::X * 200.5_f32.next_down(),
+        q,
+    };
+    for (a, ta, b, tb) in [(a, ta, b, tb), (b, tb, a, ta)] {
+        assert!(extruded_faces(a, ta, b, tb, 0.).is_none());
+        let shape = |h| Shape3d::Box(Box3d::try_new(h).unwrap());
+        let m = general_contact(&shape(a), ta, &shape(b), tb, 0., SimdMode::Scalar4);
+        assert!(m.point_count > 0);
+        assert!(m.points().iter().all(|p| p.separation <= 0.));
+    }
+}
+#[test]
+fn planar_box_clip_matches_sat_and_preserves_shared_axis() {
+    let h = Vec3::splat(0.5);
+    let shape = Shape3d::Box(Box3d::try_new(h).unwrap());
+    for angle in [-0.01, 0.01] {
+        for dx in [-0.525, 0.525] {
+            let a = Transform3::default();
+            let b = Transform3 {
+                p: Vec3::new(dx, 0.998, 0.),
+                q: Quat::from_axis_angle(Vec3::Z, angle),
+            };
+            for (a, b) in [(a, b), (b, a)] {
+                let fast = extruded_faces(h, a, h, b, 0.02).unwrap();
+                let mut sat =
+                    geom::collide_shapes_3d(&shape, a, &shape, b, 0.02, SimdMode::Scalar4);
+                sat.points.sort_unstable_by_key(|p| p.feature_id);
+                assert_eq!(fast.point_count, sat.point_count);
+                assert!((fast.normal - sat.normal).length() < 1e-5);
+                for (x, y) in fast.points.iter().zip(sat.points) {
+                    assert_eq!(x.feature_id, y.feature_id);
+                    assert_eq!(x.local_anchor_b.z.abs(), 0.5);
+                    assert!((x.separation - y.separation).abs() < 1e-5);
+                    assert!((x.local_anchor_a - y.local_anchor_a).length() < 1e-5);
+                    assert!((x.local_anchor_b - y.local_anchor_b).length() < 1e-5);
+                }
+            }
+        }
+    }
+}
+#[test]
+fn matching_feature_ids_preserve_warm_loads_while_sliding() {
+    let mut patch = Manifold3d {
+        normal: Vec3::Y,
+        point_count: 4,
+        ..Default::default()
+    };
+    for (i, p) in patch.points.iter_mut().enumerate() {
+        p.feature_id = FeatureId3d::new(11, 0, i as u8, false);
+        p.local_anchor_a = Vec3::X * i as f32;
+    }
+    let mut old = Warm {
+        lambda: [2., 3., 4., 5.],
+        ..Default::default()
+    };
+    old.set_geometry(&patch);
+    // Sliding at 1.5 m/s shifts the static-ramp anchor by 25 mm/tick (> 5 mm)
+    // while keeping the topological feature IDs intact.
+    for p in &mut patch.points {
+        p.local_anchor_a += Vec3::X * 0.025;
+    }
+    let mut new = Warm::default();
+    transfer_loads(&old, &patch, &mut new);
+    assert_eq!(new.lambda, [2., 3., 4., 5.]);
+}
+#[test]
+fn box_warm_round_trip_and_unique_fallback() {
+    let shape = Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap());
+    let ta = Transform3::default();
+    let tb = Transform3 {
+        p: Vec3::Y,
+        q: Quat::IDENTITY,
+    };
+    let flat = aligned_faces(&shape, ta, &shape, tb, 0.02).unwrap();
+    let cache = |m: &Manifold3d| Warm {
+        normal: m.normal,
+        ids: m.points.map(|p| p.feature_id.0),
+        anchors: m.points.map(|p| [p.local_anchor_a, p.local_anchor_b]),
+        lambda: [1., 2., 3., 4.],
+        count: 4,
+        ..Default::default()
+    };
+    for angle in [1e-7, 1e-5, 1e-3] {
+        let q = Quat::from_axis_angle(Vec3::X, angle);
+        let mut tilted = geom::collide_shapes_3d(
+            &shape,
+            ta,
+            &shape,
+            Transform3 { q, ..tb },
+            0.02,
+            SimdMode::Scalar4,
+        );
+        tilted.points.sort_unstable_by_key(|p| p.feature_id);
+        assert_eq!(tilted.point_count, 4);
+        for (a, b) in [(&flat, &tilted), (&tilted, &flat)] {
+            let mut old = cache(a);
+            let mut warm = Warm::default();
+            transfer_loads(&old, b, &mut warm);
+            assert_eq!(warm.lambda, old.lambda);
+            old.ids.fill(0);
+            warm.lambda.fill(0.);
+            transfer_loads(&old, b, &mut warm);
+            assert_eq!(warm.lambda, old.lambda);
+            let mut duplicate = *b;
+            duplicate.points[1] = duplicate.points[0];
+            warm.lambda.fill(0.);
+            transfer_loads(&old, &duplicate, &mut warm);
+            assert_eq!(warm.lambda[1], 0.);
+        }
+    }
+}
