@@ -31,9 +31,10 @@ baryx = "0.3"
 | 轮式、摩托与履带载具 | `vehicle` | 启用 3D 悬挂系统、摩托车倾角平衡与履带负重轮 |
 | 骨骼链 | `ragdoll`，可选 `articulation` | 3D 布娃娃对象池与缩减坐标关节树 |
 | 布料与可变形网格 | `softbody` | 确定性 XPBD 布料与四面体软体，支持刚软双向耦合 |
-| 离线凸分解 | `vhacd` | 纯 Rust 体素 VHACD，烘焙生成可直接走 SAT 的 `ConvexHull3d` 凸包组 |
+| 离线凸分解 | `vhacd` | 纯 Rust `Voxel` 与 CoACD 级 `MeshCut` 离线凸分解，烘焙生成 SAT 级 `ConvexHull3d` 凸包组并支持 BLAKE3 认证 `BARYXVHC` 缓存 |
+| 零分配序列化 | `serde` | 为工作区数学与几何 crate 启用可选 `#![no_std]` 零分配 `Serialize`/`Deserialize` |
 
-启用 `f64-world` 可额外获得双精度位置坐标的物理世界。需要与外部类型互转或内存布局互操作时，可启用 `glam` 与 `bytemuck`。由于 Cargo 特性会在整个依赖图中统一合并，如意外引入了另一维度，可用 `cargo tree -e features` 排查来源。
+启用 `f64-world` 可额外获得双精度位置坐标的物理世界。需要与外部类型互转、内存布局互操作或 `#![no_std]` 零分配数学/几何序列化时，可分别启用 `glam`、`bytemuck` 与 `serde`。由于 Cargo 特性会在整个依赖图中统一合并，如意外引入了另一维度，可用 `cargo tree -e features` 排查来源。
 
 运行时将 `SolverConfig::enable_determinism_log` 设为 `true` 即可记录确定性检查点，任何包含物理世界的特性组合均支持此功能。
 

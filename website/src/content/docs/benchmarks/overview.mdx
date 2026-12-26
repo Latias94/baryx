@@ -80,55 +80,74 @@ Real `World3d` + extension workloads (`cargo run --locked --release --manifest-p
 | `E9` | Offline pure-Rust `baryx-vhacd` (arch/U/chair/torus) | PASS | 2.30 / 69.78 | offline | 100% concavity reduction, ≤ 11 SAT-ready hulls |
 | `E10` | `BARYXWLD` v1 binary save/load (256 bodies + cloth) | PASS | 1.60 / 2.19 | load/save | **228.3 MiB/s** encode, **199.7 MiB/s** decode, `0` diff & `0` replay mismatches |
 
-**v0.4 extension suite expansion (`E11–E15` & `V1`)**: Baryx v0.4 extends the stability-gated `extensions` registry in `bench/src/extensions.rs` with:
-- **`E11`** — Anime Hair & Multi-Layer Skirt (`soft::anime_secondary_motion`)
-- **`E12`** — Vehicle Pacejka/Aero/ABS + Rubble (`controllers::vehicle_v04`)
-- **`E13`** — Active `PhysicsControl` Ragdoll + RNEA + IK (`controllers::active_ragdoll_v04`)
-- **`E14`** — Reelback Deep Rollback Ring (36 snapshots, `rigid::deep_rollback`)
-- **`E15`** — Core v0.4 Showcase (Newton's Cradle, `PathConstraint`, `TaperedCylinder` + `OffsetCenterOfMass`, `explode_3d`, 2D `WheelJoint2d` + `Chain2d`, `rigid::core_v04_showcase`)
-- **`V1`** — `baryx-vhacd` `MeshCut` vs `Voxel` Quality Gate (`vhacd::meshcut_quality_gate`)
+## Phase H throughput gains & v0.4 extensions (`b1`/`b2`/`b6`, `E1–E15`, `V1`)
+
+Phase H parallelized contact merge, finalize, graph construction, and warm-start store, accelerated box-box narrowphase and `SwingTwist`/articulation limit kernels, wired O(1) `body_mobility_world` fast paths, fixed AVX2 soft-body trampolines, and accelerated brush tire and cloth/local-collider passes while preserving 0-bit cross-ISA and 1–16 worker parity. Measured on idle-CPU Windows x86-64 Intel i7-11700 AVX2 Release (`--quick --profile` and `--suite extensions --scale quick`) against the pre-Phase H baseline:
+
+### Core 3D gates (Phase H before → after, `--quick --profile`)
+
+| Gate | Threads | Before → After (p50 ms) | Speedup | Notable stage wins & stability |
+| --- | ---: | ---: | ---: | --- |
+| `b1` (30×30 Box Pyramids, 9,265 contacts) | 1T | `21.44 →` **11.64** | **1.84×** | `narrow 8.60 → 1.98 ms` |
+| `b1` (30×30 Box Pyramids, 9,265 contacts) | 8T | `5.19 →` **3.46** | **1.50×** | `merge 0.93 → 0.12 ms`, `spread_z_m = 0.0000000` |
+| `b2` (100×50 Box Stacks) | 1T / 8T | `6.81 →` **5.45** / `3.05 →` **1.94** | **1.25× / 1.58×** | Parallel merge, graph, store & finalize |
+| `b6` (Joint Grid, 10 substeps) | 1T | `39.25 →` **30.49** | **1.29×** | Specialized spherical/finish kernels |
+| `b6` (Joint Grid, 10 substeps) | 8T | `12.40 →` **7.89** | **1.57×** | `graph 1.34 → 0.31 ms`, `store 0.61 → 0.14 ms`, `finalize 2.44 → 0.75 ms` |
+
+### Extension & quality gates (`E1–E15` & `V1`, `--suite extensions --scale quick`, **16/16 PASS**)
+
+| ID | Workload | Before → After (p50 ms) | Speedup | Steady allocs | Highlights |
+| --- | --- | ---: | ---: | ---: | --- |
+| `E4` | XPBD Cloth Sheets | `0.622 →` **0.083** | **7.51×** | **0** | AVX2 trampolines & direct solver passes |
+| `E6` | Two-Way Cloth-Rigid + Rollback | `1.491 →` **0.200** | **7.45×** | **0** | `0.000 mm` pen, `0` replay mismatches |
+| `E11` | Anime Skirt & Cosserat Twin-Tails | `2.329 →` **0.574** | **4.06×** | **0** | `0` body/layer penetrations, `0` replay mismatches |
+| `E2` | 6 Mixed Vehicles (wheeled/moto/tracked) | `2.840 →` **0.863** | **3.29×** | **0** | Brush tire + O(1) mobility fast paths |
+| `E5` | Neo-Hookean FEM Soft Body | `0.295 →` **0.124** | **2.39×** | **0** | `0` inversions, `0.16%` volume drift |
+| `E3` | 6 Pooled/Active Ragdolls | `1.752 →` **1.277** | **1.37×** | **0** | Faster `SwingTwist` & trimmed probes |
+| `E10` | `BARYXWLD` Binary Codec | `0.347 →` **0.253** | **1.37×** | codec | Encode `220 → 259 MiB/s`, decode `154 → 219 MiB/s` |
+| `E14` | Reelback Deep Rollback Ring (36 slots) | `0.825 →` **0.699** | **1.18×** | **0** | `0` `CapacityExceeded`, `0` replay mismatches |
+
+All remaining gates in the 16-gate suite also **PASS** (`E1` `0.147 ms`, `E7` `0.523 ms`, `E8` `0.073 ms`, `E9` `0.943 ms`, `E12` Vehicle v0.4 Pacejka/Aero/ABS + Rubble `0.149 ms`, `E13` Active `PhysicsControl` Ragdoll + RNEA + IK `1.562 ms`, `E15` Core v0.4 Showcase `0.097 ms`, and `V1` `baryx-vhacd` `MeshCut` vs `Voxel` Quality Gate `7.425 ms` with `0` false through-hole hits and `7/7` solid probe hits), with **0 steady-state allocations** across every runtime workload (`E1–E8`, `E11–E15`).
 
 ## Verim math (`verim-bench`)
 
-Median **ns per item** in batch mode (16,384 items/batch, idle-CPU Windows x64 Intel i7-11700 AVX2 release capture after Tier A + Tier B optimizations). On a single host, `verim-bench` measures batch latency and checks local `Scalar4 == Auto` bit parity (`parity: true` against that host's SIMD backend); full cross-ISA parity (`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`) is verified separately by the cross-architecture CI test matrix and exhaustive `f32` transcendental sweeps. Because `verim` spans linear algebra, wide-SIMD transcendentals, and network quantization, each category is compared only against libraries that provide that capability.
+Median **ns per item** in batch mode (3-run medians of 11 rounds × 32 batches × 16,384 items on Intel Core i7-11700 Windows x86-64 AVX2, Rust 1.100.0, release + thin LTO, matching [`crates/verim/README.md`](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md#performance) after Tier A + Tier B optimizations). Cross-ISA bit parity (`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`) is verified on real Windows x86-64, Apple Silicon `aarch64`, and `wasm32-wasip1 +simd128` (`wasmtime` ARM64 JIT) hardware (`parity_f32 = 0x3c70ddd09aecfda7`, `parity_f64 = 0xaa2e6373e1605cbe`).
 
-### Linear algebra (`f32`, Tier A + Tier B scalar batch)
+### Linear algebra (`f32`, batch)
 
 `verim` guarantees cross-ISA bit-exactness (zero FMA, zero platform `libm`), uses 4-byte-aligned `#[repr(C)]` types, rescales overflow/subnormal vectors in `normalize_or_zero`, and falls back to `f64` on ill-conditioned `Mat4::inverse_or_zero`.
 
-| Kernel (`f32`) | Before → After (`verim`) | Highlights vs `glam` / `nalgebra` |
-| --- | ---: | --- |
-| `Vec3::normalize_or_zero` | `1.904 → 1.580` | Overflow & subnormal safe |
-| `Quat` multiply + rotate `Vec3` | `4.042 → 2.627` | **1.59× faster than `glam`** |
-| `Quat::slerp` | `32.175 → 20.919` | Single `sin_cos`, zero `libm` |
-| `Mat4` multiply | `8.060 → 4.275` | **1.89× speedup** |
-| `Mat4` inverse (`inverse_or_zero`) | `16.275 → 10.773` | Within 2.7% of `glam`, **3.04× faster than `nalgebra`** |
-
-### Deterministic transcendentals (`f32`, 1× scalar / 4× SSE2 / 8× AVX2)
-
-Every backend yields bit-identical lanes across cross-ISA CI parity tests (`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`), while single-host `verim-bench` verifies local `Scalar4 == Auto` parity alongside the x64 timings below; exhaustive `f32` sweeps confirm tight ULP bounds (`atan2` max **2 ULP** over 4.26B inputs).
-
-| Kernel (`f32`) | verim scalar (1×) | verim SSE2 (4×) | verim AVX2 (8×) | Notes |
+| Kernel (`f32`) | `verim` (ns/op) | `glam 0.34.4` | `nalgebra 0.35.0` | Highlights |
 | --- | ---: | ---: | ---: | --- |
-| `sin_cos` | `11.119 → 6.075` | `1.744` | **`0.896`** | **2.09× faster than `libm`** (scalar) |
-| `atan2` | **`1.671`** | `1.605` | **`0.863`** | **16.9× faster than `libm`**, max 2 ULP over 4.26B inputs |
-| `exp` | `1.759` | `1.442` | **`0.844`** | ≤ 1 ULP |
-| `ln` | **`1.640`** | `2.078` | `2.273` | ≤ 1 ULP |
-| `powf` | `25.572 → 11.137` | `4.372` | **`2.757`** | Bit-exact across all SIMD widths |
+| `Vec3::normalize_or_zero` | `1.574` | `1.505` | — | Overflow & subnormal safe |
+| `Quat` multiply + rotate `Vec3` | **`3.006`** | `4.837` | `2.645` | **1.61× faster than `glam`** |
+| `Quat::slerp` | `23.096` | `18.179` | `29.898` | **1.29× vs `nalgebra`**, single `sin_cos`, zero `libm` |
+| `Mat4` multiply | `4.735` | `3.787` | `8.039` | **1.70× faster than `nalgebra`** |
+| `Mat4` inverse (`inverse_or_zero`) | **`9.952`** | `7.245` | `36.136` | **3.63× faster than `nalgebra`** |
 
-### Quaternion wire quantization (`verim::quant`, smallest-three)
+### Deterministic transcendentals (`f32`, `verim` vs `simba 0.10.2` & `std`)
 
-| Format | Wire size | Pack before → after (ns/op) | Unpack (ns/op) |
-| --- | --- | ---: | ---: |
-| `pack/unpack_quat_smallest_three_u32` | 4 bytes | `16.05 →` **`10.17`** | **`6.64`** |
-| `pack/unpack_quat_smallest_three_u64` | 8 bytes | `14.64 →` **`9.95`** | **`6.16`** |
+| Kernel (`f32`) | verim scalar | Scalar4 | SSE2 (4×) | AVX2 (8×) | `simba` wide | `simba + libm_force` | `std` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sin_cos` | `7.114` | `4.079` | `2.064` | **`1.029`** | `2.212` | `15.788` | `12.750` |
+| `atan2` | `1.838` | `1.937` | `1.958` | **`0.992`** | `15.337` | `18.895` | `16.019` |
+| `exp` | `1.444` | `1.548` | `1.642` | **`1.184`** | `2.693` | `4.755` | `2.762` |
+| `ln` | `1.937` | `1.521` | `1.812` | **`1.365`** | `3.076` | `4.003` | `3.155` |
+| `powf` | `11.859` | `5.041` | `5.496` | **`2.831`** | `7.606` | `50.047` | `7.320` |
+
+### Binary64 geometry (`Simd64`, 10M-centered coordinates) & quaternion wire quantization (`verim::quant`)
+
+| `f64` Kernel | Scalar2 | SSE2 (2×) | AVX2 (4×) | Quantization format | Pack (ns/op) | Unpack (ns/op) |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| `f64` distance (dot + sqrt) | `0.980` | `1.043` | **`0.828`** | `pack/unpack_quat_smallest_three_u32` (4 B) | **`11.372`** | **`7.601`** |
+| `f64` `slab_aabb` | `1.511` | `1.668` | **`0.849`** | `pack/unpack_quat_smallest_three_u64` (8 B) | **`10.594`** | **`7.778`** |
 
 ### `v0.3.0` GitHub Actions CI verification (`ubuntu-latest`, 4 vCPU)
 
 To keep the 7-engine table above strictly apples-to-apples on dedicated Windows 8C/16T AVX2 hardware (including native C++ PhysX, Jolt, Box3D, and Box2D builds), the primary timings stay on the Windows 8C baseline. Dedicated `v0.3.0` (`f62c703`) CI suites on `ubuntu-latest` additionally verified:
 
 - **`compare-7-engine` (Rust engines + `verim-bench`)**: Baryx 3D Tier-1 stability pass rate rose to **14 / 16** (`3D-MixedMesh-2k` and `3D-RainChurn-2k` both now **PASS** alongside all 12 prior 3D gates; Baryx 2D holds **8 / 10**), `3D-CapsuleSweep-50k` dropped to `415.7 ns` (3.76× faster than Rapier3D's `1,565.1 ns` on the same runner), and `verim-bench` confirmed `Scalar4 == Auto` bit parity (`true`).
-- **`extensions-e1-e10` (Full, 1T)**: `E1–E5` and `E7–E10` all **PASS** with **0 steady-state allocations** across `E1–E8` (`E10` `BARYXWLD` v1 reached **256.5 MiB/s** encode / **199.0 MiB/s** decode with `0` re-encode diff and `0` replay mismatches). On `E6` (cloth trampoline coupling), adding crossed double-diagonal shear edges and signed dihedral bending in `v0.3.0` eliminated penetration completely (`0.000 mm`, `0` replay mismatches, `0` allocs) while tightening center sag from `> 15.0 mm` to `12.51 mm` (flagged by the pre-v0.3.0 `sag > 15 mm` fixture threshold).
+- **`extensions-e1-e10` (Full, 1T)**: All runtime simulation extensions (`E1–E8`) sustained **0 steady-state allocations** (`E10` `BARYXWLD` v1 reached **256.5 MiB/s** encode / **199.0 MiB/s** decode with `0` re-encode diff and `0` replay mismatches; after aligning `E6` cloth bend compliance to signed dihedral SI units, the expanded 16-gate `E1–E15` + `V1` suite passes **16/16**).
 - **`soak-20k` (long-horizon stability & worker parity)**: `b1` (3,600-tick 5k pyramid: `1.04 mm` pen, `0.14 mm` tail drift), `b2` (3,600-tick 50-high stacks: `0.000 m` tail drift, `6.76 mm` pen), and `b6` (3,600-tick 10k joint grid: `3.56 mm` RMS, `8.67 mm` max) all passed physical stability (`physical_status=Pass`; 8T wall-time perf gates are calibrated for 8-core hardware rather than 4-vCPU CI VMs); `d3` (10,000-tick nested 16-slot GGPO rollback with 1,002 late corrections) and `soak_cross_extension_worker_parity_1_to_16` both **PASS** with 0-bit variance.
 
 ## Reproduce the comparison

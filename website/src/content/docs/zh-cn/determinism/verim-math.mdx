@@ -19,21 +19,31 @@ import Preview from '../../../../components/Preview.astro';
 | `pack_quat_smallest_three_u64` | 8 字节 | 保留更高的旋转精度 |
 | `pack_vec3_u16` | 6 字节 | 需收发双方预先约定各轴边界范围 |
 
-## Tier A + Tier B 性能优化（`verim-bench`）
+## Wave D1 与 Phase G 新能力
 
-空闲 CPU Release 实测（Windows x64，Intel i7-11700 8C/16T AVX2，每批 16,384 项；单机 `verim-bench` 校验本机 `Scalar4 == Auto` 位级一致，跨架构 CI 测试校验 `Scalar4 == Sse2 == Avx2 == Neon == Wasm128`）：
+- **可选 `#![no_std]` 零分配 `serde`**：启用 `features = ["serde"]` 即可将全部 22 个公开数学结构体（含 `WorldTransform2F64` 与 `WorldTransform3F64`）按定长字段元组序列化/反序列化，全程零堆分配。
+- **5 后端零 FMA `f64` SIMD（`Simd64`）**：`dispatch_simd64`、`dot3_f64` 与 `parity_digest_f64` 在 `Scalar2`、`Sse2`（2 路）、`Avx2`（4 路）、`Neon`（2 路）与 `Wasm128`（2 路）之间逐比特一致。
+- **虚拟 8 通道切片归约与安全域切片映射（`verim::simd::slice`）**：宽度无关的 `sum_f32`、`sum_sq_f32` 与 `dot_f32` 对任意长度 `0..=N` 保证 `W8 == W4 == Scalar4`（尾部非活跃通道掩码为 `-0.0`）；`sin_cos_slice`、`atan2_slice`、`exp_slice`、`ln_slice`、`powf_slice`、`sqrt_slice`、`map_f32_slice`、`map_f32_in_place` 与 `zip_map_f32_slice` 以安全域值（`1.0`）填充尾块。
+- **领域无关 `_eps` 重载与 `±qNaN` 符号逃逸防护**：面向微米级几何、强化学习观测空间或天文尺度坐标，可使用 `flush_subnormal_*_eps` 与 `normalize_or_zero_eps` / `normalize_or_identity_eps` 显式指定阈值而不改变 MKS 默认 `1e-20`；双符号 `±qNaN` 防护阻止 NaN 符号位跨指令集泄漏为分歧有限值。
+- **三平台实机跨指令集硬件一致**：已在 Windows x86-64（`Scalar4`/`Sse2`/`Avx2`）、Apple Silicon `aarch64`（`Neon`）与 `wasm32-wasip1 -C target-feature=+simd128`（`wasmtime` ARM64 JIT `Wasm128`）上实测 **0 比特偏差**：`parity_f32 = 0x3c70ddd09aecfda7`，`parity_f64 = 0xaa2e6373e1605cbe`。
 
-| 计算核（`f32`） | 优化前 → 优化后（ns/op） | 核心亮点 |
+## 性能表现（`verim-bench`，3 次中位数）
+
+空闲 CPU Release 3 次运行中位数，与 [`crates/verim/README.md`](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md#performance) 完全同步（Intel Core i7-11700 Windows x86-64 AVX2，Rust 1.100.0，Release + thin LTO，每批 16,384 项，Tier A + Tier B 优化内核）：
+
+| 计算核 | `verim`（ns/op） | 核心亮点 |
 | --- | ---: | --- |
-| `Vec3::normalize_or_zero` | `1.904 → 1.580` | 溢出与次正规数安全 |
-| `Quat` 乘法 + 旋转 `Vec3` | `4.042 → 2.627` | **比 `glam` 快 1.59×** |
-| `Quat::slerp` | `32.175 → 20.919` | 单次 `sin_cos`，零 `libm` 依赖 |
-| `Mat4` 乘法 | `8.060 → 4.275` | **提速 1.89×** |
-| `Mat4` 求逆（`inverse_or_zero`） | `16.275 → 10.773` | 距 `glam` 仅 2.7%，**比 `nalgebra` 快 3.04×** |
-| `sin_cos` | 标量 `11.119 → 6.075` / AVX2 **`0.896`** | 标量 **比 `libm` 快 2.09×** |
-| `atan2` | 标量 `1.671` / SSE2 `1.605` / AVX2 **`0.863`** | **比 `libm` 快 16.9×**，42.6 亿输入最大误差仅 2 ULP |
-| `powf` | 标量 `25.572 → 11.137` / SSE2 `4.372` / AVX2 **`2.757`** | 跨指令集宽度逐比特一致 |
-| `Quat` 打包 `u32` / `u64` | `16.05 / 14.64 → 10.17 / 9.95` | 无分支最小三元素量化 |
+| `Vec3::normalize_or_zero`（`f32`） | `1.574` | 溢出与次正规数安全（`glam 0.34.4`：`1.505`） |
+| `Quat` 乘法 + 旋转 `Vec3`（`f32`） | **`3.006`** | **比 `glam 0.34.4` 快 1.61×**（`4.837`） |
+| `Quat::slerp`（`f32`） | `23.096` | **比 `nalgebra 0.35.0` 快 1.29×**（`29.898`），零 `libm` |
+| `Mat4` 乘法（`f32`） | `4.735` | **比 `nalgebra 0.35.0` 快 1.70×**（`8.039`） |
+| `Mat4` 求逆（`inverse_or_zero`） | **`9.952`** | **比 `nalgebra 0.35.0` 快 3.63×**（`36.136`），病态自动 `f64` 回退 |
+| `sin_cos`（`f32`） | 标量 `7.114` / SSE2 `2.064` / AVX2 **`1.029`** | **12.4× 快于 `std`**（`12.750`），**15.3× 快于 `simba + libm_force`**（`15.788`） |
+| `atan2`（`f32`） | 标量 `1.838` / SSE2 `1.958` / AVX2 **`0.992`** | **16.1× 快于 `std`**（`16.019`），**19.0× 快于 `simba + libm_force`**，42.6 亿输入 ≤ 2 ULP |
+| `exp` / `ln`（`f32`） | AVX2 **`1.184`** / **`1.365`** | **2.3× 快于 `std`**，≤ 1 ULP |
+| `powf`（`f32`） | 标量 `11.859` / SSE2 `5.496` / AVX2 **`2.831`** | **2.59× 快于 `std`**（`7.320`），**17.7× 快于 `simba + libm_force`**（`50.047`） |
+| `f64` distance / `slab_aabb` | Scalar2 `0.980` / `1.511`，AVX2 ×4 **`0.828`** / **`0.849`** | 5 后端零 FMA `Simd64` |
+| `Quat` 打包 / 解包 `u32` / `u64` | `11.372 / 7.601`（`u32`），`10.594 / 7.778`（`u64`） | 无分支最小三元素量化 |
 
 ## 传输一个旋转姿态
 

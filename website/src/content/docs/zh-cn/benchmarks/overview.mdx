@@ -80,55 +80,74 @@ Baryx 2D 在通过率上位居所有 2D 引擎之首（`8 / 10`），在每一�
 | `E9` | 离线纯 Rust `baryx-vhacd`（拱门/U 形/座椅/圆环） | PASS | 2.30 / 69.78 | 离线烘焙 | 100% 凹度消减，≤ 11 个可走 SAT 的凸包 |
 | `E10` | `BARYXWLD` v1 二进制存读档（256 刚体 + 布料） | PASS | 1.60 / 2.19 | 存/读档 | 编码 **228.3 MiB/s**、解码 **199.7 MiB/s**，`0` 差异且 `0` 回放偏差 |
 
-**v0.4 扩展基准扩编（`E11–E15` 与 `V1`）**：Baryx v0.4 在 `bench/src/extensions.rs` 稳定性门禁注册表中新增以下负载：
-- **`E11`** — 二次元发丝与多层裙摆（Anime Hair & Multi-Layer Skirt，`soft::anime_secondary_motion`）
-- **`E12`** — 载具 Pacejka 轮胎 / 空气动力学 / ABS 与碎石路（Vehicle Pacejka/Aero/ABS + Rubble，`controllers::vehicle_v04`）
-- **`E13`** — 主动 `PhysicsControl` 布娃娃 + RNEA + IK（Active `PhysicsControl` Ragdoll + RNEA + IK，`controllers::active_ragdoll_v04`）
-- **`E14`** — Reelback 深回滚环（36 个快照槽位，`rigid::deep_rollback`）
-- **`E15`** — v0.4 核心特性综合演练（牛顿摆、`PathConstraint`、`TaperedCylinder` + `OffsetCenterOfMass`、`explode_3d`、2D `WheelJoint2d` + `Chain2d`，`rigid::core_v04_showcase`）
-- **`V1`** — `baryx-vhacd` `MeshCut` 对比 `Voxel` 质量门禁（`vhacd::meshcut_quality_gate`）
+## Phase H 吞吐提速与 v0.4 扩展基准（`b1`/`b2`/`b6`、`E1–E15`、`V1`）
+
+Phase H 并行化了接触归并、刚体收尾、约束图构建与热启动写回，加速了盒体-盒体解析窄相与 `SwingTwist`/铰接限位核，接入了 O(1) `body_mobility_world` 快速路径，修复了柔体 AVX2 跳板并加速了轮胎与布料/局部碰撞体求解，同时保持跨指令集与 1–16 线程 0 比特偏差。以下为 Windows x86-64 Intel i7-11700 AVX2 空闲 CPU Release 实测（`--quick --profile` 与 `--suite extensions --scale quick`，对比 Phase H 前基线）：
+
+### 核心 3D 门禁（Phase H 优化前 → 优化后，`--quick --profile`）
+
+| 门禁 | 线程数 | 优化前 → 优化后（p50 ms） | 提速比 | 关键阶段改进与稳定性 |
+| --- | ---: | ---: | ---: | --- |
+| `b1`（30×30 盒体金字塔，9,265 接触点） | 1T | `21.44 →` **11.64** | **1.84×** | `narrow 8.60 → 1.98 ms` |
+| `b1`（30×30 盒体金字塔，9,265 接触点） | 8T | `5.19 →` **3.46** | **1.50×** | `merge 0.93 → 0.12 ms`，`spread_z_m = 0.0000000` |
+| `b2`（100×50 盒体堆叠） | 1T / 8T | `6.81 →` **5.45** / `3.05 →` **1.94** | **1.25× / 1.58×** | 并行 merge、graph、store 与 finalize |
+| `b6`（关节网格，10 子步） | 1T | `39.25 →` **30.49** | **1.29×** | 球铰与收尾核特化 |
+| `b6`（关节网格，10 子步） | 8T | `12.40 →` **7.89** | **1.57×** | `graph 1.34 → 0.31 ms`，`store 0.61 → 0.14 ms`，`finalize 2.44 → 0.75 ms` |
+
+### 扩展与质量门禁（`E1–E15` 与 `V1`，`--suite extensions --scale quick`，**16/16 PASS**）
+
+| 编号 | 负载 | 优化前 → 优化后（p50 ms） | 提速比 | 稳态分配 | 亮点 |
+| --- | --- | ---: | ---: | ---: | --- |
+| `E4` | XPBD 布料 | `0.622 →` **0.083** | **7.51×** | **0** | AVX2 跳板修复与直接求解路径 |
+| `E6` | 刚柔双向耦合 + 回滚 | `1.491 →` **0.200** | **7.45×** | **0** | 穿透 `0.000 mm`，`0` 回放偏差 |
+| `E11` | 二次元裙摆与 Cosserat 双马尾 | `2.329 →` **0.574** | **4.06×** | **0** | `0` 身体/层间穿模，`0` 回放偏差 |
+| `E2` | 6 辆混合载具（轮式/摩托/履带） | `2.840 →` **0.863** | **3.29×** | **0** | 刷子轮胎 + O(1) 迁移率快路径 |
+| `E5` | Neo-Hookean FEM 体积软体 | `0.295 →` **0.124** | **2.39×** | **0** | `0` 次翻转，体积漂移 `0.16%` |
+| `E3` | 6 具池化/主动布娃娃 | `1.752 →` **1.277** | **1.37×** | **0** | 更快的 `SwingTwist` 与精简探针 |
+| `E10` | `BARYXWLD` 二进制编解码 | `0.347 →` **0.253** | **1.37×** | 编解码 | 编码 `220 → 259 MiB/s`，解码 `154 → 219 MiB/s` |
+| `E14` | Reelback 深度回滚环（36 槽） | `0.825 →` **0.699** | **1.18×** | **0** | `0` 次 `CapacityExceeded`，`0` 回放偏差 |
+
+16 项门禁中的其余负载同样全部 **PASS**（`E1` `0.147 ms`、`E7` `0.523 ms`、`E8` `0.073 ms`、`E9` `0.943 ms`、`E12` 载具 Pacejka/空动/ABS + 碎石路 `0.149 ms`、`E13` 主动 `PhysicsControl` 布娃娃 + RNEA + IK `1.562 ms`、`E15` v0.4 核心特性演练 `0.097 ms`、`V1` `baryx-vhacd` `MeshCut` 对比 `Voxel` 质量门禁 `7.425 ms`，`0` 误穿孔命中、`7/7` 实体探针命中），且全部运行时仿真负载（`E1–E8`、`E11–E15`）均保持 **0 稳态堆分配**。
 
 ## Verim 数学库（`verim-bench`）
 
-批处理模式下的每项中位耗时 **ns**（每批 16,384 项，Windows x64 Intel i7-11700 AVX2 空闲 CPU Release 实测，Tier A + Tier B 优化后）。在单机上，`verim-bench` 负责测量批处理延迟并校验本机 `Scalar4 == Auto` 位级一致（`parity: true`，对应当前宿主机 SIMD 后端）；完整的跨指令集一致性（`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`）则由跨架构 CI 测试矩阵与全位型 `f32` 超越函数扫描独立验证。
+批处理模式下的每项中位耗时 **ns**（3 次运行中位数，每轮 11 轮 × 32 批 × 16,384 项，Intel Core i7-11700 Windows x86-64 AVX2，Rust 1.100.0，Release + thin LTO，与 [`crates/verim/README.md`](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md#performance) Tier A + Tier B 优化数据完全同步）。跨指令集比特一致（`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`）已在 Windows x86-64、Apple Silicon `aarch64` 与 `wasm32-wasip1 +simd128`（`wasmtime` ARM64 JIT）三平台实机校验通过（`parity_f32 = 0x3c70ddd09aecfda7`，`parity_f64 = 0xaa2e6373e1605cbe`）。
 
-### 线性代数（`f32`，Tier A + Tier B 标量批处理）
+### 线性代数（`f32`，批处理）
 
 `verim` 保证跨指令集比特一致（禁用 FMA，零平台 `libm` 依赖），采用 4 字节对齐的 `#[repr(C)]` 布局，在 `normalize_or_zero` 中对溢出与次正规向量自动缩放保护，并在病态矩阵求逆 `Mat4::inverse_or_zero` 时自动回退到 `f64`。
 
-| 计算核（`f32`） | 优化前 → 优化后（`verim`） | 相对 `glam` / `nalgebra` 表现 |
-| --- | ---: | --- |
-| `Vec3::normalize_or_zero` | `1.904 → 1.580` | 溢出与次正规数安全 |
-| `Quat` 乘法 + 旋转 `Vec3` | `4.042 → 2.627` | **比 `glam` 快 1.59×** |
-| `Quat::slerp` | `32.175 → 20.919` | 单次 `sin_cos`，零 `libm` |
-| `Mat4` 乘法 | `8.060 → 4.275` | **提速 1.89×** |
-| `Mat4` 求逆（`inverse_or_zero`） | `16.275 → 10.773` | 距 `glam` 仅 2.7%，**比 `nalgebra` 快 3.04×** |
-
-### 确定性超越函数（`f32`，1× 标量 / 4× SSE2 / 8× AVX2）
-
-跨架构 CI 一致性测试验证各后端每条 SIMD 通道逐比特一致（`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`），单机 `verim-bench` 则同步校验本机 `Scalar4 == Auto` 一致并采集下方 x64 耗时；全位型 `f32` 扫描确认紧致 ULP 上界（`atan2` 在 42.6 亿输入下最大误差仅 **2 ULP**）。
-
-| 计算核（`f32`） | verim 标量（1×） | verim SSE2（4×） | verim AVX2（8×） | 备注 |
+| 计算核（`f32`） | `verim`（ns/op） | `glam 0.34.4` | `nalgebra 0.35.0` | 核心亮点 |
 | --- | ---: | ---: | ---: | --- |
-| `sin_cos` | `11.119 → 6.075` | `1.744` | **`0.896`** | 标量 **比 `libm` 快 2.09×** |
-| `atan2` | **`1.671`** | `1.605` | **`0.863`** | **比 `libm` 快 16.9×**，42.6 亿输入最大 2 ULP |
-| `exp` | `1.759` | `1.442` | **`0.844`** | ≤ 1 ULP |
-| `ln` | **`1.640`** | `2.078` | `2.273` | ≤ 1 ULP |
-| `powf` | `25.572 → 11.137` | `4.372` | **`2.757`** | 跨 SIMD 宽度逐比特一致 |
+| `Vec3::normalize_or_zero` | `1.574` | `1.505` | — | 溢出与次正规数安全 |
+| `Quat` 乘法 + 旋转 `Vec3` | **`3.006`** | `4.837` | `2.645` | **比 `glam` 快 1.61×** |
+| `Quat::slerp` | `23.096` | `18.179` | `29.898` | **比 `nalgebra` 快 1.29×**，单次 `sin_cos`，零 `libm` |
+| `Mat4` 乘法 | `4.735` | `3.787` | `8.039` | **比 `nalgebra` 快 1.70×** |
+| `Mat4` 求逆（`inverse_or_zero`） | **`9.952`** | `7.245` | `36.136` | **比 `nalgebra` 快 3.63×** |
 
-### 四元数网络量化（`verim::quant`，最小三元素编码）
+### 确定性超越函数（`f32`，`verim` 对比 `simba 0.10.2` 与 `std`）
 
-| 格式 | 线缆字节数 | 打包优化前 → 优化后（ns/op） | 解包（ns/op） |
-| --- | --- | ---: | ---: |
-| `pack/unpack_quat_smallest_three_u32` | 4 字节 | `16.05 →` **`10.17`** | **`6.64`** |
-| `pack/unpack_quat_smallest_three_u64` | 8 字节 | `14.64 →` **`9.95`** | **`6.16`** |
+| 计算核（`f32`） | verim 标量 | Scalar4 | SSE2（4×） | AVX2（8×） | `simba` wide | `simba + libm_force` | `std` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sin_cos` | `7.114` | `4.079` | `2.064` | **`1.029`** | `2.212` | `15.788` | `12.750` |
+| `atan2` | `1.838` | `1.937` | `1.958` | **`0.992`** | `15.337` | `18.895` | `16.019` |
+| `exp` | `1.444` | `1.548` | `1.642` | **`1.184`** | `2.693` | `4.755` | `2.762` |
+| `ln` | `1.937` | `1.521` | `1.812` | **`1.365`** | `3.076` | `4.003` | `3.155` |
+| `powf` | `11.859` | `5.041` | `5.496` | **`2.831`** | `7.606` | `50.047` | `7.320` |
+
+### 双精度几何（`Simd64`，千万级坐标中心）与四元数网络量化（`verim::quant`）
+
+| `f64` 计算核 | Scalar2 | SSE2（2×） | AVX2（4×） | 量化格式 | 打包（ns/op） | 解包（ns/op） |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| `f64` distance（dot + sqrt） | `0.980` | `1.043` | **`0.828`** | `pack/unpack_quat_smallest_three_u32`（4 B） | **`11.372`** | **`7.601`** |
+| `f64` `slab_aabb` | `1.511` | `1.668` | **`0.849`** | `pack/unpack_quat_smallest_three_u64`（8 B） | **`10.594`** | **`7.778`** |
 
 ### `v0.3.0` GitHub Actions CI 验证记录（`ubuntu-latest`，4 vCPU）
 
 为保持上方 7 引擎表格在独占 Windows 8C/16T AVX2 硬件（含原生 C++ PhysX、Jolt、Box3D 与 Box2D 构建）上的严格同口径对比，主表耗时保留 Windows 8 核基线。基于 `v0.3.0`（`f62c703`）在 `ubuntu-latest` 上独立运行的三组 CI 基准进一步验证了：
 
 - **`compare-7-engine`（Rust 引擎与 `verim-bench`）**：Baryx 3D Tier-1 稳定性通过率提升至 **14 / 16**（`3D-MixedMesh-2k` 与 `3D-RainChurn-2k` 均由失败转为 **PASS**，Baryx 2D 保持 **8 / 10**）；同机 `3D-CapsuleSweep-50k` 降至 `415.7 ns`（比同机 Rapier3D 的 `1,565.1 ns` 快 3.76×）；`verim-bench` 校验 `Scalar4 == Auto` 位级一致（`true`）。
-- **`extensions-e1-e10`（Full，单线程）**：`E1–E5` 与 `E7–E10` 全部 **PASS** 且 `E1–E8` 均保持 **0 稳态堆分配**（`E10` `BARYXWLD` v1 编码 **256.5 MiB/s**、解码 **199.0 MiB/s**，`0` 重编码差异、`0` 回放偏差）。`E6`（布料双向耦合）因 `v0.3.0` 新增交叉双对角剪切边与有符号二面角弯曲，将球体穿透降至 **`0.000 mm`**（`0` 回放偏差、`0` 分配），同时使布面最大下垂从原 `> 15.0 mm` 门禁收紧至 `12.51 mm`（触及 v0.3.0 之前的旧夹具下垂阈值）。
+- **`extensions-e1-e10`（Full，单线程）**：全部运行时仿真扩展（`E1–E8`）均保持 **0 稳态堆分配**（`E10` `BARYXWLD` v1 编码 **256.5 MiB/s**、解码 **199.0 MiB/s**，`0` 重编码差异、`0` 回放偏差；在将 `E6` 布料弯曲柔度统一到有符号二面角国际单位后，扩展后的 16 项 `E1–E15` + `V1` 套件已 **16/16 全部 PASS**）。
 - **`soak-20k`（长时稳定性与多线程一致性）**：`b1`（3,600 帧 5k 金字塔：`1.04 mm` 穿透、`0.14 mm` 收尾漂移）、`b2`（3,600 帧 50 层高塔：`0.000 m` 收尾漂移、`6.76 mm` 穿透）与 `b6`（3,600 帧 10k 关节网格：`3.56 mm` RMS、`8.67 mm` 最大误差）物理门禁全部 **PASS**（8T 耗时门禁按 8 核物理机标定，4 vCPU 虚拟机仅跳过绝对耗时比较）；`d3`（10,000 帧 16 槽嵌套 GGPO 回滚，1,002 次迟到纠偏）与 `soak_cross_extension_worker_parity_1_to_16`（1..=16 线程跨扩展一致）均 **0 比特偏差 PASS**。
 
 ## 复现对比基准

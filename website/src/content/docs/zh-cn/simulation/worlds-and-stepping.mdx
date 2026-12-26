@@ -49,7 +49,7 @@ fn advance(w: &mut World3d, body: BodyId, jobs: &dyn TaskScheduler)
 
 ## 拉取式步进与阶段耗时剖析
 
-- **协作式拉取步进（`begin_step` / `continue_step` / `cancel_step`）**：对接按帧预算调度的作业系统或协程调度器时，可调用 `world.begin_step(dt)` 并分批执行 `continue_step`（3D `WorldStep3d` 亦提供 `continue_step_batched(max_units)`）。若需中止未完成的步进，调用 `cancel_step()` 即可事务性撤销；完整执行后的结果与 `step()` 逐比特一致。
+- **统一 RAII 拉取步进（`WorldStep2d` / `WorldStep3d`）**：对接按帧预算调度的作业系统或协程调度器时，在 2D（`World2d` / `World2dF64`）与 3D（`World3d` / `World3dF64`）世界上均可调用 `let mut step = world.begin_step(dt)?;` 获取 RAII 步进守卫，使用 `step.continue_step()?` 或 `step.continue_step_batched(max_units)?` 按批次推进，最后调用 `step.finish_step()?` 原子提交。提前释放（`drop`）未完成的 `step` 守卫会自动事务性回滚世界状态；完整提交后的结果与 `step()` 逐比特一致。
 - **阶段耗时统计（`StepProfile`）**：通过 `world.set_profile_clock(Some(clock))` 注册单调纳秒时钟后，即可从 `world.step_profile()`（`StepProfile2d` / `StepProfile3d`）读取宽相、窄相、图着色与求解各阶段耗时——该统计完全独立于确定性状态与快照之外。
 
 详见 [ECS 集成指南](/baryx/zh-cn/recipes/ecs-integration/)。

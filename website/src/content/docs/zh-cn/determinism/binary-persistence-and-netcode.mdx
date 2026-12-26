@@ -9,8 +9,8 @@ description: "以规范的 BARYXWLD v1 帧格式序列化完整模拟状态，�
 
 2D 与 3D 物理世界（`World2d`、`World2dF64`、`World3d`、`World3dF64`）均可将完整的权威状态——包括刚体、碰撞形状、关节、休眠孤岛、接触热启动冲量、带代际版本号的 ID 池以及已注册扩展——序列化为单一确定性的 `BARYXWLD` v1 数据帧：
 
-- `world.encode_binary_state(&mut bytes)` 写出以魔数 `b"BARYXWLD"` 开头的规范小端序二进制帧。
-- `world.decode_binary_state(&bytes)`（处理不可信网络载荷时请使用 `decode_binary_state_with_limits(&bytes, limits)`）以事务语义恢复目标世界；若载荷损坏或超出限额，目标世界会保持原样不被破坏。
+- `world.encode_binary_state(&mut bytes)` 写出以魔数 `b"BARYXWLD"` 开头的扁平规范小端序二进制帧（含扁平 70 字节 `SolverConfig` 与扁平形状/扩展布局）。
+- `world.decode_binary_state(&bytes)`（以及 `CookedMeshBlob::load_bytes`、`CookedCompoundBlob::decode_bytes` 与 `WorldReplayer::from_bytes`）默认自动强制执行安全上限 `BinaryLimits::default()`（`32 MiB` 总字节、`65,536` 刚体/关节、`131,072` 形状、`1,048,576` 顶点/三角形、`64` 节区、`64` 扩展，通过 `BinaryBudget` 累计扣减）并以事务语义恢复目标世界；若载荷损坏或超出限额，解码器会返回 `PhysicsError::BinaryLimitExceeded { kind, limit, requested }` 并保持目标世界不被破坏。加载受信任的大型归档时，可改用 `decode_binary_state_with_limits(&bytes, limits)` 指定上限或使用 `decode_binary_state_unchecked(&bytes)` 关闭资源限额。
 - 将该数据帧解码至全新的对等节点世界后，不仅可得到 0-bit 一致的 `state_digest(DigestMode::ExactInternal)`，后续步进也保持逐比特精确同步。
 
 ## 非破坏性客户端纠偏
@@ -130,7 +130,7 @@ fn main() -> Result<(), PhysicsError> {
 
 ## `BARYXREC` v1 单文件归档、`BARYXSTR` v1 流式分段与实时调试协议
 
-- **`BARYXREC` v1 单文件归档容器（魔数 `b"BARYXREC"`）**：在统一的 `1.0` 规范 schema 下存储逐帧摘要、稀疏或全量 `BARYXWLD` 关键帧、UTF-8 注释、确定性 `RecordedCommand2d` / `RecordedCommand3d` 命令流、每帧 64 字节 `RecordingStepProfile` 耗时分解载荷以及可选确定性 `BXLZ` 块压缩；未压缩的 `BARYXREC` v1 单文件归档支持通过 `decode_recording` 零拷贝借用解码，而 `WorldReplayer3d::from_bytes` 可透明解码压缩与流式归档并完成 0-bit 随机定位跳转。
+- **`BARYXREC` v1 单文件归档容器（魔数 `b"BARYXREC"`）**：在统一的 `1.0` 规范 schema 下存储逐帧摘要、稀疏或全量 `BARYXWLD` 关键帧、UTF-8 注释、确定性 `RecordedCommand2d` / `RecordedCommand3d` 命令流、每帧 64 字节 `RecordingStepProfile` 耗时分解载荷以及可选确定性 `BXLZ` 块压缩；未压缩的 `BARYXREC` v1 单文件归档支持通过 `decode_recording` 零拷贝借用解码，而 `WorldReplayer3d::from_bytes` 在默认安全 `RecordingLimits::default()`（包含 `max_command_bytes` 与嵌套 `BinaryLimits`；受信任大型归档可改用 `from_bytes_with_limits` 或 `from_bytes_unchecked`）下透明解码压缩与流式归档并完成 0-bit 随机定位跳转。
 - **`BARYXSTR` v1 流式分段容器（魔数 `b"BARYXSTR"`）**：面向长时压测的有界内存流式格式（`ChunkedRecordingWriter` / `StreamingWorldRecorder3d` / `StreamingRecordingReader`），逐块写出带 BLAKE3 认证的数据块并在结尾附加全流摘要 EOS 尾部。`BARYXREC` v1 与 `BARYXSTR` v1 均可在浏览器端的[双端 Diff 离线回放与实时调试器](/baryx/zh-cn/showcase/replayer/)中直接加载。
 - **实时 WebSocket 调试协议（`LiveInspectorFrame` v1）**：通过 `capture_live_frame_2d` / `capture_live_frame_3d` 捕获确定性 JSON 帧，并由零外部依赖的非阻塞 `LiveInspectorServer` 经 `ws://127.0.0.1:9001` 直接推送至浏览器回放器的 **实时调试连接** 栏，实现实时 2D/3D 检视与 `StepProfile` 耗时监控。
 

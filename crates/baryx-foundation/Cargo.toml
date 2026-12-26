@@ -7,7 +7,10 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/baryx-foundation"
-description = "Deterministic math and SIMD re-exports, Bvh4, PagedCowVec, IdPool, and hashing primitives for Baryx."
+description = "Shared no_std BVH4 trees, CoW paging, generational handles, BLAKE3 digests, and binary framing for Baryx."
+readme = "README.md"
+keywords = ["physics", "bvh", "cow", "deterministic", "no-std"]
+categories = ["game-engines", "simulation", "data-structures", "no-std"]
 
 [package.metadata.docs.rs]
 all-features = true

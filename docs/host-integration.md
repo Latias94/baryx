@@ -172,7 +172,7 @@ Keep gameplay physics and visual animation responsibilities cleanly separated:
 
 ## Math Interop, Cargo Features & Thread Discipline
 
-- **Clean `glam` feature unification**: `baryx`'s optional `glam` feature pulls `glam` with `default-features = false, features = ["nostd-libm", "f64"]`, so enabling `baryx/glam` will not force `libm` across your renderer's `glam` usage. Hosts can either enable `baryx/glam` for `From`/`Into` conversions or copy fields directly at the boundary.
+- **Clean `glam` & `serde` feature unification**: `baryx`'s optional `glam` feature pulls `glam` with `default-features = false, features = ["nostd-libm", "f64"]`, so enabling `baryx/glam` will not force `libm` across your renderer's `glam` usage. Hosts can either enable `baryx/glam` for `From`/`Into` conversions or copy fields directly at the boundary. Enabling `baryx/serde` forwards `#![no_std]` zero-allocation `Serialize`/`Deserialize` across workspace math and geometry crates (`verim`, `baryx-foundation`, `baryx-core`, `baryx-geom2d`, `baryx-geom3d`, `baryx-2d`, `baryx-3d`).
 - **MSRV & `no_std`**: `verim` supports Rust `1.85+` with zero mandatory dependencies and no allocator (suitable for shared netcode or animation math crates). The full `baryx` workspace supports Rust `1.88+` under `#![no_std]` + `alloc`.
 - **Scope `DeterministicFpGuard` narrowly**: Baryx manages floating-point control flags internally with RAII guards. Do not hold `DeterministicFpGuard` open across unrelated rendering, audio, or third-party math code.
 - **Custom `TaskScheduler` invariants**: execute every logical worker index `0..n` exactly once, join all workers before returning, avoid nested blocking dispatches that starve the pool, and key every `CommandBuffer` by deterministic `(tick, phase, producer)`—never by worker completion order.
@@ -188,7 +188,7 @@ Preallocate `World3dSnapshot` slots (or `RollbackRing`), `RagdollPool3d` capacit
 - **Prefer registered controllers for automatic rollback & `BARYXWLD` sync**: `CharacterVirtual3d::register(&mut world, ext_id, settings, pos)` (and `CharacterVirtual2d::register`), `VehicleController3d::register`, `MotorcycleController3d::register`, `TrackedVehicleController3d::register`, `SoftBodyController3d::register`, and `RagdollPool3d` attach directly as world extensions so `World3dSnapshot`, `shift_origin`, and `encode_binary_state` / `decode_binary_state` (`BARYXWLD` v1) synchronize them automatically. Unregistered `CharacterVirtual3d::new(...)` handles remain supported via explicit `capture_state` / `restore_state`.
 - **Recycle evicted CoW snapshots**: pass `|old| world.recycle_snapshot(old)` to `RollbackRing::capture_slot_for_step_with` and `truncate_after_with` to return exclusive CoW pages and sleeping slabs immediately.
 - **Reconcile authoritative corrections without wiping warm-starts**: apply small server deltas through `world.reconcile_body_state(id, pose, lin_vel, ang_vel, ReconcilePolicy::default())` (`ReconcileOutcome::SoftReconciled` vs `Teleported`) and diff retained checkpoints with `snapshot.body_change_flags(&world, id)` (`BodyChangeFlags`).
-- **Sync late-joining peers with `BARYXWLD` v1**: call `world.encode_binary_state(&mut bytes)` and `peer.decode_binary_state(&bytes)` (or `decode_binary_state_with_limits` on untrusted frames) for 0-bit identical `DigestMode::ExactInternal` parity.
+- **Sync late-joining peers safely with `BARYXWLD` v1 & cooked blobs**: call `world.encode_binary_state(&mut bytes)` and `peer.decode_binary_state(&bytes)` for 0-bit identical `DigestMode::ExactInternal` parity. `decode_binary_state`, `CookedMeshBlob::load_bytes` / `from_bytes`, `CookedCompoundBlob::decode_bytes` / `from_bytes`, and `WorldReplayer::from_bytes` enforce safe-default `BinaryLimits::default()` (`32 MiB`, `65,536` bodies/joints, `131,072` shapes, `1,048,576` vertices/triangles, `64` sections, `64` extensions; cumulative `BinaryBudget`, plus `RecordingLimits::max_command_bytes` on recordings) automatically and return `PhysicsError::BinaryLimitExceeded { kind, limit, requested }` on oversized untrusted inputs. Pass explicit ceilings via `*_with_limits` or opt out of resource caps on trusted large archives via `*_unchecked`.
 
 ```rust
 use baryx::character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
@@ -283,15 +283,16 @@ fn main() -> Result<(), PhysicsError> {
 
 ## Pull-Model Stepping, Deep Rollback Pools, Secondary Motion & Live Telemetry
 
-Four v0.4 integration patterns keep complex hosts frame-budgeted, allocation-free, and observable:
+Five v0.4 integration patterns keep complex hosts frame-budgeted, allocation-free, and observable:
 
-- **Transactional pull-model stepping**: Integrate Baryx directly into fiber or work-stealing job graphs without blocking a thread on `step()`. On `World2d` / `World2dF64`, call `world.begin_step(dt)?`, drive bounded batches with `world.continue_step(max_units)?` until `StepStatus2d::Complete`, or abort cleanly at any stage via `world.cancel_step()`. On `World3d` / `World3dF64`, `let mut step = world.begin_step(dt)?;` yields a scoped `WorldStep3d` driven by `step.continue_step()` / `step.continue_step_batched(max_units)` and committed via `step.finish_step()?` (dropping `step` early rolls back bit-for-bit).
+- **Unified RAII pull-model stepping**: Integrate Baryx directly into fiber or work-stealing job graphs without blocking a thread on `step()`. Both 2D (`World2d` / `World2dF64` returning `WorldStep2d` / `WorldStep2dF64`) and 3D (`World3d` / `World3dF64` returning `WorldStep3d` / `WorldStep3dF64`) share the same RAII step guard contract: `let mut step = world.begin_step(dt)?;`, drive bounded work via `step.continue_step()?` or `step.continue_step_batched(max_units)?`, and commit atomically with `step.finish_step()?`. Dropping `step` early rolls back world state bit-for-bit.
+- **O(1) axis-locked body mobility queries**: When implementing custom constraints, vehicles, ragdolls, or soft-body coupling on top of `baryx-3d`, call `world.body_mobility_world(id)` to fetch the body's precomputed world center of mass, axis-locked inverse-mass vector, and world inverse inertia tensor `(com, inv_mass_vec3, world_inv_inertia)` in O(1) without recomputing orientation transforms.
 - **Reelback deep rollback capacity**: Preallocate hot buffers, broadphase pairs, and the dynamic CoW directory pool up front with `world.reserve_rollback_capacity(bodies, shapes, pairs, pages)?` so deep fighting-game or RTS rollback rings (`16..=64+` frames) capture and restore with zero steady-state heap allocations.
 - **Anime secondary motion teleports**: When running hair or pleated cloth in a moving character frame (`LocalSpaceConfig3d` + `set_reference_frame`), always call `controller.on_teleport(new_pose)?` on cutscene cuts, respawn warps, or dash blinks so carried sprint/spin velocities are stripped cleanly with zero particle stretch.
-- **Low-bandwidth `BARYXDLT` delta sync & `LiveInspectorServer` telemetry**: Pair `DeltaEncoder3d` / `DeltaDecoder3d` (`BARYXDLT` v1, collapsing sleeping scenes to exact 92-byte packets) for high-frequency network replication with `capture_live_frame_3d` and non-blocking `LiveInspectorServer::bind("127.0.0.1:9001")` (`accept_pending()` + `broadcast_frame(&frame)`) to inspect live desktop/server physics straight from the browser Replayer.
+- **Low-bandwidth `BARYXDLT` delta sync, `BARYXREC`/`BARYXSTR` recording & `LiveInspectorServer`**: Pair `DeltaEncoder3d` / `DeltaDecoder3d` (`BARYXDLT` v1, collapsing sleeping scenes to exact 92-byte packets) for high-frequency network replication with `BARYXREC` v1 archives (`WorldRecorder3d` with optional `BXLZ` compression, command streams, and 64-byte `RecordingStepProfile`) or `BARYXSTR` v1 bounded-RAM chunked streams (`StreamingWorldRecorder3d` / `ChunkedRecordingWriter`, decoded via `WorldReplayer3d::from_bytes` under safe-default `RecordingLimits`) and non-blocking `LiveInspectorServer::bind("127.0.0.1:9001")` (`capture_live_frame_3d` + `accept_pending()` + `broadcast_frame(&frame)`) to inspect live desktop/server physics straight from the browser Replayer.
 
 ```rust
-use baryx::d2::{StepStatus2d, World2d};
+use baryx::d2::World2d;
 use baryx::d3::*;
 use baryx::delta::{DELTA_HEADER_LEN, DeltaDecoder3d, DeltaEncoder3d, DeltaQuantConfig};
 use baryx::live_inspector::{LiveInspectorServer, capture_live_frame_3d};
@@ -300,17 +301,21 @@ use baryx::softbody::{
 };
 
 fn main() -> Result<(), PhysicsError> {
-    // 1. 2D transactional pull-stepping with clean `cancel_step()` rollback.
+    // 1. 2D transactional RAII pull-stepping (early drop rolls back bit-for-bit).
     let mut w2 = World2d::new();
     let d2_before = w2.canonical_digest(DigestMode::ExactInternal)?;
-    w2.begin_step(1.0 / 60.0)?;
-    let _ = w2.continue_step(1)?;
-    w2.cancel_step();
+    {
+        let mut step = w2.begin_step(1.0 / 60.0)?;
+        let _ = step.continue_step()?;
+    }
     assert_eq!(w2.canonical_digest(DigestMode::ExactInternal)?, d2_before);
-    w2.begin_step(1.0 / 60.0)?;
-    while w2.continue_step(4)? != StepStatus2d::Complete {}
+    {
+        let mut step = w2.begin_step(1.0 / 60.0)?;
+        while step.continue_step()? {}
+        step.finish_step()?;
+    }
 
-    // 2. 3D pull-stepping + Reelback deep rollback capacity reservation.
+    // 2. 3D RAII pull-stepping + Reelback deep rollback capacity reservation.
     let mut w3 = World3d::new();
     w3.reserve_rollback_capacity(64, 64, 128, 128)?;
     let box_id = w3.create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 2.0, 0.0)))?;
