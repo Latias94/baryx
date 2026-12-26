@@ -150,11 +150,12 @@ impl RagdollInstance3d {
         bone_mode: impl Fn(usize) -> RagdollMode,
         live_joint: impl Fn(usize) -> Option<JointId>,
         target: impl Fn(usize) -> Target,
-    ) -> Res {
+    ) -> Res<bool> {
         let hit_active = hit.is_active();
         let hit_stiff = hit.stiffness_scale();
         let hit_damp = hit.damping_scale();
         let ctrl_enabled = control.control_enabled();
+        let mut any_clamped = false;
         for index in 0..self.bodies.len() - 1 {
             let child = index + 1;
             let Some(id) = live_joint(index) else {
@@ -188,8 +189,11 @@ impl RagdollInstance3d {
                         .pose(world, parent)?
                         .q
                         .inv_mul(self.pose(world, child)?.q);
-                    sample.orientation =
-                        joint.legal_goal(joint.joint_rotation(local), sample.orientation);
+                    let legal = joint.legal_goal(joint.joint_rotation(local), sample.orientation);
+                    if legal != sample.orientation {
+                        any_clamped = true;
+                        sample.orientation = legal;
+                    }
                 }
                 motor(
                     g.limited_by(joint.drive),
@@ -210,7 +214,7 @@ impl RagdollInstance3d {
                 world.set_joint_swing_twist_motor(id, desired)?;
             }
         }
-        Ok(())
+        Ok(any_clamped)
     }
 
     fn pose<P: WorldPos3>(&self, world: &World3dCore<P>, index: usize) -> Res<BodyPose3d<P>> {
@@ -257,6 +261,7 @@ impl SlotJournal {
         for (j, &jid) in self.live_joints.iter().enumerate() {
             slot.set_live_joint(j, jid);
         }
+        slot.set_motors_dirty(true);
     }
 }
 
@@ -291,6 +296,7 @@ impl SlotJournal {
 /// once per tick. A failed [Self::step] rolls back motor edits and allows a retry.
 pub struct RagdollPool3d<P: WorldPos3 = Vec3> {
     asset: RagdollAsset3d,
+    has_wide_twist_joint: bool,
     instances: Vec<RagdollInstance3d>,
     filter: RagdollCollisionFilter,
     state: Arc<PoolState>,
@@ -378,11 +384,22 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             Ok(state)
         })?;
 
+        let has_wide_twist_joint = asset.bones().iter().skip(1).any(|bone| {
+            bone.joint.is_some_and(|j| {
+                let st = j.limits.settings();
+                matches!(
+                    baryx_3d::normalize_angular_limits(st.twist_min, st.twist_max),
+                    baryx_3d::AngularLimitRange3d::Limited(lo, hi)
+                        if hi - lo >= core::f32::consts::PI - 1.0e-4
+                )
+            })
+        });
         let slot_journals = (0..capacity)
             .map(|_| SlotJournal::new(bone_count, joint_count))
             .collect();
         Ok(Self {
             asset,
+            has_wide_twist_joint,
             instances,
             filter,
             state,
@@ -425,7 +442,10 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             .get(slot)
             .ok_or(PhysicsError::InvalidParameter)?;
         let validated = settings.validated(self.asset.bones().len())?;
-        instance.state.lock().control().set_settings(&validated)
+        let guard = instance.state.lock();
+        guard.control().set_settings(&validated)?;
+        guard.set_motors_dirty(true);
+        Ok(())
     }
 
     /// Reads the rollback-authoritative `PhysicsControlSettings3d` for `slot`.
@@ -503,14 +523,15 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             if state.bone_mode(bone_index) != RagdollMode::Kinematic && impulse != Vec3::ZERO {
                 world.apply_impulse(body, impulse)?;
             }
-            instance.sync_motors(
+            let _ = instance.sync_motors(
                 world,
                 control,
                 hit,
                 |b| state.bone_mode(b),
                 |j| state.live_joint(j),
                 |b| state.target(b),
-            )
+            )?;
+            Ok(())
         })?;
         state.set_hit_reaction(hit);
         Ok(())
@@ -598,7 +619,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
         let control = state.control();
         let target_type = body_type(mode);
         let joint_scratch = &mut self.joint_scratch;
-        world.try_core_transaction(&mut self.checkpoint, |world| {
+        let clamped = world.try_core_transaction(&mut self.checkpoint, |world| {
             for (&body, pose) in instance.bodies.iter().zip(current) {
                 if world.body_type(body) != Some(target_type) {
                     world.set_body_type(body, target_type)?;
@@ -658,6 +679,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                 state.set_live_joint(idx, jid);
             }
         }
+        state.set_motors_dirty(clamped);
         Ok(())
     }
 
@@ -703,7 +725,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
         } else {
             state.hit_reaction()
         };
-        world.try_core_transaction(&mut self.checkpoint, |world| {
+        let clamped = world.try_core_transaction(&mut self.checkpoint, |world| {
             for (index, &body) in instance.bodies.iter().enumerate() {
                 if parking {
                     world.set_body_enabled(body, false)?;
@@ -730,9 +752,10 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                     |_| mode,
                     |j| state.live_joint(j),
                     |i| state.target(i),
-                )?;
+                )
+            } else {
+                Ok(false)
             }
-            Ok(())
         })?;
         if mode != RagdollMode::Kinematic {
             state.set_sweep_tick(None);
@@ -740,6 +763,9 @@ impl<P: WorldPos3> RagdollPool3d<P> {
         state.set_mode(mode);
         if parking {
             state.set_hit_reaction(HitReactionBlend3d::default());
+            state.set_motors_dirty(false);
+        } else {
+            state.set_motors_dirty(clamped || hit.is_active());
         }
         Ok(())
     }
@@ -789,7 +815,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                 )?;
             }
         }
-        world.try_core_transaction(&mut self.checkpoint, |world| {
+        let clamped = world.try_core_transaction(&mut self.checkpoint, |world| {
             for (index, &body) in instance.bodies.iter().enumerate() {
                 if !self.asset.is_in_subtree(index, bone_index) {
                     continue;
@@ -838,6 +864,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
         if (0..bone_count).all(|b| state.bone_mode(b) == mode) {
             state.set_mode(mode);
         }
+        state.set_motors_dirty(clamped || hit.is_active());
         Ok(())
     }
 
@@ -1055,9 +1082,62 @@ impl<P: WorldPos3> RagdollPool3d<P> {
         Ok(())
     }
 
+    fn preflight_prepare(&self, world: &World3dCore<P>, dt: f32) -> Res<bool> {
+        timestep(dt)?;
+        let tick = world.step_index();
+        check(self.state.prepared_tick() != Some(tick))?;
+        let gravity = world.gravity();
+        let mut needs_world_mutation = false;
+        for instance in &self.instances {
+            for &body in instance.body_ids() {
+                world.body_type(body).ok_or(PhysicsError::InvalidHandle)?;
+            }
+            if instance.mode() == RagdollMode::Parked {
+                continue;
+            }
+            let slot = instance.state.lock();
+            if has_broken_joints(world, &self.asset, &slot) {
+                needs_world_mutation = true;
+            }
+            let hit = slot.hit_reaction();
+            let had_hit = hit.is_active();
+            if had_hit {
+                needs_world_mutation = true;
+            }
+            if (slot.motors_dirty() || had_hit || self.has_wide_twist_joint)
+                && (slot.has_any_active_drive() || had_hit)
+            {
+                needs_world_mutation = true;
+            }
+            let control = slot.control();
+            if control.control_enabled()
+                && ((control.gravity_compensation() > 0.0 && gravity != Vec3::ZERO)
+                    || control.world_control_count() > 0)
+            {
+                needs_world_mutation = true;
+            }
+        }
+        Ok(needs_world_mutation)
+    }
+
     /// Publish changed motor targets, evaluate dual-space `PhysicsControl` balance forces and
     /// gravity compensation torques, and advance hit-reaction recovery timers once before stepping.
     pub fn prepare_step(&mut self, world: &mut World3dCore<P>, dt: f32) -> Res {
+        let needs_world_mutation = self.preflight_prepare(world, dt)?;
+        let tick = world.step_index();
+        if !needs_world_mutation {
+            for instance in &self.instances {
+                if instance.mode() == RagdollMode::Parked {
+                    continue;
+                }
+                let slot = instance.state.lock();
+                if slot.sweep_tick().is_some_and(|last| last != tick) {
+                    slot.set_sweep_tick(None);
+                }
+            }
+            self.state.set_prepared_tick(Some(tick));
+            return Ok(());
+        }
         let previous = self.state.prepared_tick();
         for (instance, journal) in self.instances.iter().zip(&mut self.slot_journals) {
             journal.capture(&instance.state.lock());
@@ -1067,6 +1147,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                 world,
                 dt,
                 &self.asset,
+                self.has_wide_twist_joint,
                 &self.instances,
                 &self.state,
                 &mut self.grav_force_scratch,
@@ -1087,6 +1168,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
         world: &mut World3dCore<P>,
         dt: f32,
         asset: &RagdollAsset3d,
+        has_wide_twist_joint: bool,
         instances: &[RagdollInstance3d],
         state: &PoolState,
         grav_force_scratch: &mut [Vec3],
@@ -1111,8 +1193,10 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             let control = slot.control();
             let mut hit = slot.hit_reaction();
             let had_hit = hit.is_active();
-            if slot.has_any_active_drive() || had_hit {
-                instance.sync_motors(
+            if (slot.motors_dirty() || had_hit || has_wide_twist_joint)
+                && (slot.has_any_active_drive() || had_hit)
+            {
+                let clamped = instance.sync_motors(
                     world,
                     control,
                     hit,
@@ -1120,6 +1204,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                     |j| slot.live_joint(j),
                     |i| slot.target(i),
                 )?;
+                slot.set_motors_dirty(clamped || had_hit);
             }
             if control.control_enabled() {
                 if control.gravity_compensation() > 0.0 && gravity != Vec3::ZERO {
@@ -1161,7 +1246,48 @@ impl<P: WorldPos3> RagdollPool3d<P> {
         dt: f32,
         scheduler: &dyn TaskScheduler,
     ) -> Res {
+        let needs_world_mutation = self.preflight_prepare(world, dt)?;
         let previous = self.state.prepared_tick();
+        let tick = world.step_index();
+        if !needs_world_mutation {
+            // Steady-state fast path: `prepare` has no world mutations to roll back, and
+            // `world.step_with_scheduler` already handles its own transactionality when needed.
+            let mut cleared_any_sweep = false;
+            for (instance, journal) in self.instances.iter().zip(&mut self.slot_journals) {
+                if instance.mode() == RagdollMode::Parked {
+                    journal.sweep_tick = None;
+                    continue;
+                }
+                let slot = instance.state.lock();
+                let saved = slot.sweep_tick();
+                journal.sweep_tick = saved;
+                if saved.is_some_and(|last| last != tick) {
+                    slot.set_sweep_tick(None);
+                    cleared_any_sweep = true;
+                }
+            }
+            self.state.set_prepared_tick(Some(tick));
+            let result = world.step_with_scheduler(dt, scheduler);
+            if result.is_err() {
+                self.state.set_prepared_tick(previous);
+                if cleared_any_sweep {
+                    for (instance, journal) in self.instances.iter().zip(&self.slot_journals) {
+                        if journal.sweep_tick.is_some_and(|last| last != tick) {
+                            instance.state.lock().set_sweep_tick(journal.sweep_tick);
+                        }
+                    }
+                }
+                return result;
+            }
+            if !world.events().broken_joints.is_empty() {
+                for instance in &self.instances {
+                    if instance.mode() != RagdollMode::Parked {
+                        sync_broken_joints(world, &self.asset, instance, &instance.state.lock())?;
+                    }
+                }
+            }
+            return Ok(());
+        }
         for (instance, journal) in self.instances.iter().zip(&mut self.slot_journals) {
             journal.capture(&instance.state.lock());
         }
@@ -1170,15 +1296,18 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                 world,
                 dt,
                 &self.asset,
+                self.has_wide_twist_joint,
                 &self.instances,
                 &self.state,
                 &mut self.grav_force_scratch,
                 &mut self.grav_moment_scratch,
             )?;
             world.step_with_scheduler(dt, scheduler)?;
-            for instance in &self.instances {
-                if instance.mode() != RagdollMode::Parked {
-                    sync_broken_joints(world, &self.asset, instance, &instance.state.lock())?;
+            if !world.events().broken_joints.is_empty() {
+                for instance in &self.instances {
+                    if instance.mode() != RagdollMode::Parked {
+                        sync_broken_joints(world, &self.asset, instance, &instance.state.lock())?;
+                    }
                 }
             }
             Ok(())
@@ -1256,6 +1385,34 @@ fn cleanup_detached_limb_cut<P: WorldPos3>(
         }
     }
     Ok(())
+}
+
+fn has_broken_joints<P: WorldPos3>(
+    world: &World3dCore<P>,
+    asset: &RagdollAsset3d,
+    slot: &StateGuard<'_>,
+) -> bool {
+    let tree_joints = asset.bones().len() - 1;
+    for idx in 0..tree_joints {
+        let bone = idx + 1;
+        if slot.is_detached(bone) {
+            continue;
+        }
+        if let Some(jid) = slot.live_joint(idx)
+            && world.joint_desc(jid).is_none()
+        {
+            return true;
+        }
+    }
+    for k in 0..asset.additional_joints().len() {
+        let idx = tree_joints + k;
+        if let Some(jid) = slot.live_joint(idx)
+            && world.joint_desc(jid).is_none()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn sync_broken_joints<P: WorldPos3>(

@@ -148,6 +148,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             fingerprint,
             desc.transmission.forward_ratios.len(),
             desc.wheels.len(),
+            desc.engine.idle_rpm,
             controls,
         ));
         let mut frame = Frame::new(desc.engine.idle_rpm);
@@ -1083,11 +1084,17 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             }
         };
         frame.setup.drive_active = active as u8 as f32;
-        let result = world.try_core_transaction(&mut self.checkpoint, |world| {
-            world.commit_static_chunks()?;
-            let query = world.sync_queries()?;
+        let n = desc.wheels.len();
+
+        // Helper closure performing all read-only wheel probes, hooks, callbacks,
+        // chassis assist computation, and frame finiteness validation against a coherent
+        // `QueryView3d` without mutating `world`.
+        let probe_and_validate = |query: &World3dCore<P>,
+                                  frame: &mut Frame<P>,
+                                  contacts: &mut ContactScratch|
+         -> Result<(ChassisAssistLoads<P>, bool)> {
             let mut context = ProbeContext {
-                world: &query,
+                world: query,
                 chassis: self.chassis,
                 pose,
                 dt,
@@ -1111,15 +1118,14 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             };
             let mut wake = active;
             let mut patch_vels = [Vec2::ZERO; MAX_WHEELS];
-            for (i, (&d, probe)) in desc.wheels.iter().zip(&self.contacts.probes).enumerate() {
+            for (i, (&d, probe)) in desc.wheels.iter().zip(&contacts.probes).enumerate() {
                 context.wheel_index = i;
                 context.predict = !(tick
                     .wrapping_add(u64::from(self.chassis.index))
                     .wrapping_add(i as u64))
                 .is_multiple_of(1 + u64::from(desc.probe_skip_ticks));
                 let w = &mut frame.wheels[i];
-                let (mut c, ext, patch_v) =
-                    probe.sample(&context, d, w, &mut self.contacts.sweep)?;
+                let (mut c, ext, patch_v) = probe.sample(&context, d, w, &mut contacts.sweep)?;
                 let axis = self.drivetrain.wheel(i);
                 c.brake = axis.limit;
                 c.brake_used = axis.impulse;
@@ -1132,14 +1138,13 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                 w.world_wheel_transform = patch::mesh_pose(pose, d, w)?;
                 w.suspension_force = max_zero_f32(c.load);
             }
-            estimate_bar_loads(desc, &mut frame);
+            estimate_bar_loads(desc, frame);
             if let Drive::Motorcycle(bike, _) = drive {
                 let supported = frame.wheels[..2].iter().all(|w| w.suspension_force > 0.);
-                bike.filter(&mut frame, dt, supported);
+                bike.filter(frame, dt, supported);
             }
-            let n = desc.wheels.len();
             let mut scales = [[1.; 2]; crate::desc::MAX_WHEELS];
-            let hook_wheels = contact_samples(desc, &frame, &previous, &patch_vels);
+            let hook_wheels = contact_samples(desc, frame, &previous, &patch_vels);
             post_collide(&hook_wheels[..n], &mut scales[..n]);
             for (w, scale) in frame.wheels[..n].iter_mut().zip(scales) {
                 for (grip, k) in w.grip.iter_mut().zip(scale) {
@@ -1151,15 +1156,126 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             apply_tire_callback(
                 self.tire_force_callback.as_deref(),
                 desc,
-                &mut frame,
+                frame,
                 &previous,
                 &patch_vels[..n],
                 dt,
             )?;
-            wake |= contact_controls_changed(&frame, &previous, n);
-            wake |= apply_chassis_assists(world, self.chassis, pose, vertical, desc, mass, dt)?;
+            wake |= contact_controls_changed(frame, &previous, n);
+            let (assists, assist_wake) =
+                compute_chassis_assists(query, self.chassis, pose, vertical, desc, mass, dt)?;
+            wake |= assist_wake;
             frame.prepared_tick = Some(tick);
-            validate_frame_finiteness(&frame, n, dt)?;
+            validate_frame_finiteness(frame, n, dt)?;
+            Ok((assists, wake))
+        };
+
+        // Fast path: when queries are already published (`query_view().is_ok()`) and no due
+        // static chunks dirty the world, run all fallible probing and validation read-only
+        // before mutating `world`, avoiding a full-world `try_core_transaction` copy on
+        // steady-state `prepare_step` (and on `step` when no pre-step world writes are needed).
+        let fast_ready = if world.query_view().is_ok() {
+            world.commit_static_chunks()?;
+            world.query_view().is_ok()
+        } else {
+            false
+        };
+
+        if fast_ready {
+            let (assists, wake) = {
+                let query = world.query_view()?;
+                probe_and_validate(&query, &mut frame, &mut self.contacts)?
+            };
+            let wake_chassis = wake && world.is_body_awake(self.chassis) == Some(false);
+            let chassis_awake_after =
+                wake_chassis || world.is_body_awake(self.chassis) == Some(true);
+            let mut wake_supports = [BodyId::NULL; MAX_WHEELS];
+            let mut wake_support_count = 0usize;
+            if chassis_awake_after {
+                for (c, w) in frame.corners[..n].iter().zip(&frame.wheels[..n]) {
+                    if c.dynamic > 0.0
+                        && let Some(support) = w.contact_body
+                        && world.is_body_awake(support) == Some(false)
+                        && !wake_supports[..wake_support_count].contains(&support)
+                    {
+                        wake_supports[wake_support_count] = support;
+                        wake_support_count += 1;
+                    }
+                }
+            }
+            let write_count = assists.op_count() + usize::from(wake_chassis) + wake_support_count;
+            let apply_writes = |world: &mut World3dCore<P>| -> Result {
+                assists.apply(world, self.chassis)?;
+                if wake_chassis {
+                    world.wake_body(self.chassis)?;
+                }
+                for &support in &wake_supports[..wake_support_count] {
+                    world.wake_body(support)?;
+                }
+                Ok(())
+            };
+            if let Some(scheduler) = scheduler {
+                if write_count == 0 {
+                    // `world.step_with_scheduler` is already self-transactional whenever a custom
+                    // constraint is registered, so with zero pre-step world writes no outer
+                    // full-world copy is required.
+                    self.shared.store(&frame);
+                    let result = (|| -> Result {
+                        world.step_with_scheduler(dt, scheduler)?;
+                        frame = self.shared.load()?;
+                        let final_pose = world
+                            .body_transform(self.chassis)
+                            .ok_or(PhysicsError::InvalidHandle)?;
+                        for (&d, w) in desc.wheels.iter().zip(&mut frame.wheels) {
+                            w.world_wheel_transform = patch::mesh_pose(final_pose, d, w)?;
+                        }
+                        self.shared.store(&frame);
+                        post_step(&frame.wheels[..n]);
+                        Ok(())
+                    })();
+                    if result.is_err() {
+                        self.shared.store(&previous);
+                    }
+                    return result;
+                }
+                let result = world.try_core_transaction(&mut self.checkpoint, |world| {
+                    apply_writes(world)?;
+                    self.shared.store(&frame);
+                    world.step_with_scheduler(dt, scheduler)?;
+                    frame = self.shared.load()?;
+                    let final_pose = world
+                        .body_transform(self.chassis)
+                        .ok_or(PhysicsError::InvalidHandle)?;
+                    for (&d, w) in desc.wheels.iter().zip(&mut frame.wheels) {
+                        w.world_wheel_transform = patch::mesh_pose(final_pose, d, w)?;
+                    }
+                    self.shared.store(&frame);
+                    post_step(&frame.wheels[..n]);
+                    Ok(())
+                });
+                if result.is_err() {
+                    self.shared.store(&previous);
+                }
+                return result;
+            } else {
+                if write_count <= 1 {
+                    // Zero writes or a single atomic `baryx-3d` write needs no core checkpoint.
+                    apply_writes(world)?;
+                } else {
+                    world.try_core_transaction(&mut self.checkpoint, apply_writes)?;
+                }
+                self.shared.store(&frame);
+                return Ok(());
+            }
+        }
+
+        let result = world.try_core_transaction(&mut self.checkpoint, |world| {
+            world.commit_static_chunks()?;
+            let (assists, wake) = {
+                let query = world.sync_queries()?;
+                probe_and_validate(&query, &mut frame, &mut self.contacts)?
+            };
+            assists.apply(world, self.chassis)?;
             if wake && world.is_body_awake(self.chassis) == Some(false) {
                 world.wake_body(self.chassis)?;
             }
@@ -1395,23 +1511,60 @@ fn apply_tire_callback<P: WorldPos3>(
     Ok(())
 }
 
-fn apply_chassis_assists<P: WorldPos3>(
-    world: &mut World3dCore<P>,
+#[derive(Clone, Copy)]
+struct ChassisAssistLoads<P> {
+    drag: Vec3,
+    downforce: Option<(Vec3, P)>,
+    self_righting_torque: Vec3,
+}
+
+impl<P: WorldPos3> ChassisAssistLoads<P> {
+    const fn none() -> Self {
+        Self {
+            drag: Vec3::ZERO,
+            downforce: None,
+            self_righting_torque: Vec3::ZERO,
+        }
+    }
+
+    fn op_count(&self) -> usize {
+        usize::from(self.drag != Vec3::ZERO)
+            + usize::from(self.downforce.is_some())
+            + usize::from(self.self_righting_torque != Vec3::ZERO)
+    }
+
+    fn apply(&self, world: &mut World3dCore<P>, chassis: BodyId) -> Result {
+        if self.drag != Vec3::ZERO {
+            world.apply_force(chassis, self.drag)?;
+        }
+        if let Some((downforce, cp)) = self.downforce {
+            world.apply_force_at_point(chassis, downforce, cp)?;
+        }
+        if self.self_righting_torque != Vec3::ZERO {
+            world.apply_torque(chassis, self.self_righting_torque)?;
+        }
+        Ok(())
+    }
+}
+
+fn compute_chassis_assists<P: WorldPos3>(
+    world: &World3dCore<P>,
     chassis: BodyId,
     pose: BodyPose3d<P>,
     vertical: Vec3,
     desc: &VehicleDesc3d,
     mass: Mobility,
     dt: f32,
-) -> Result<bool> {
+) -> Result<(ChassisAssistLoads<P>, bool)> {
     let aero_on = desc.aero.is_enabled();
     let sr_on = desc.self_righting.is_enabled();
     if !aero_on && !sr_on {
-        return Ok(false);
+        return Ok((ChassisAssistLoads::none(), false));
     }
     let (lin_vel, ang_vel) = world
         .body_velocity(chassis)
         .ok_or(PhysicsError::InvalidHandle)?;
+    let mut loads = ChassisAssistLoads::none();
     let mut wake = false;
     if aero_on {
         let aero = desc.aero;
@@ -1431,7 +1584,7 @@ fn apply_chassis_assists<P: WorldPos3>(
                 let drag = -lin_vel * (coeff as f32);
                 finite(drag.length_squared().is_finite())?;
                 if drag != Vec3::ZERO {
-                    world.apply_force(chassis, drag)?;
+                    loads.drag = drag;
                 }
             }
         }
@@ -1445,7 +1598,7 @@ fn apply_chassis_assists<P: WorldPos3>(
                 let downforce = -up * mag;
                 finite(downforce.length_squared().is_finite())?;
                 let cp = pose.p.add_f32(pose.q.rotate(aero.pressure_center_local));
-                world.apply_force_at_point(chassis, downforce, cp)?;
+                loads.downforce = Some((downforce, cp));
             }
         }
     }
@@ -1475,11 +1628,25 @@ fn apply_chassis_assists<P: WorldPos3>(
             let torque = axis * torque_mag;
             finite(torque.length_squared().is_finite())?;
             if torque != Vec3::ZERO {
-                world.apply_torque(chassis, torque)?;
+                loads.self_righting_torque = torque;
                 wake = true;
             }
         }
     }
+    Ok((loads, wake))
+}
+
+fn apply_chassis_assists<P: WorldPos3>(
+    world: &mut World3dCore<P>,
+    chassis: BodyId,
+    pose: BodyPose3d<P>,
+    vertical: Vec3,
+    desc: &VehicleDesc3d,
+    mass: Mobility,
+    dt: f32,
+) -> Result<bool> {
+    let (loads, wake) = compute_chassis_assists(world, chassis, pose, vertical, desc, mass, dt)?;
+    loads.apply(world, chassis)?;
     Ok(wake)
 }
 

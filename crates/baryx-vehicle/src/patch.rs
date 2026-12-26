@@ -662,24 +662,28 @@ impl Patch {
                 let radius = f64::from(radius);
                 let long_speed = f64::from(velocity.x);
                 let longitudinal = self.tangents.xx;
-                let long = brush_impulse(
-                    f64::from(old.x) + axis.zero_slip_delta(radius, long_speed, longitudinal),
-                    longitudinal + radius * radius / f64::from(axis.inertia),
-                    self.reference_speed,
-                    budget.x,
-                    |j| {
-                        let delta = j - f64::from(old.x);
-                        let spin = axis.spin_after(delta * radius);
-                        let slip = (spin * radius - (long_speed + longitudinal * delta))
-                            / f64::from(self.reference_speed);
-                        budget.x
-                            * response(
-                                desc.tire.longitudinal,
-                                desc.tire.longitudinal_stiffness,
-                                slip as f32,
-                            )
-                    },
-                );
+                let long = if budget.x > 0.0 {
+                    brush_impulse(
+                        f64::from(old.x) + axis.zero_slip_delta(radius, long_speed, longitudinal),
+                        longitudinal + radius * radius / f64::from(axis.inertia),
+                        self.reference_speed,
+                        budget.x,
+                        |j| {
+                            let delta = j - f64::from(old.x);
+                            let spin = axis.spin_after(delta * radius);
+                            let slip = (spin * radius - (long_speed + longitudinal * delta))
+                                / f64::from(self.reference_speed);
+                            budget.x
+                                * response(
+                                    desc.tire.longitudinal,
+                                    desc.tire.longitudinal_stiffness,
+                                    slip as f32,
+                                )
+                        },
+                    )
+                } else {
+                    0.0
+                };
                 let lat_speed = f64::from(velocity.y);
                 let lateral = self.tangents.yy;
                 let lat_stop = if lateral > 0.0 {
@@ -689,15 +693,23 @@ impl Patch {
                 } else {
                     f64::INFINITY
                 };
-                let lat = brush_impulse(lat_stop, lateral, self.reference_speed, budget.y, |j| {
-                    let speed = (lat_speed + lateral * (j - f64::from(old.y))) as f32;
-                    budget.y
-                        * response(
-                            desc.tire.lateral,
-                            desc.tire.lateral_stiffness,
-                            -atan2(speed, self.reference_speed),
-                        )
-                });
+                let lat = if budget.y > 0.0 {
+                    brush_impulse(lat_stop, lateral, self.reference_speed, budget.y, |j| {
+                        let speed = (lat_speed + lateral * (j - f64::from(old.y))) as f32;
+                        if speed == 0.0 {
+                            0.0
+                        } else {
+                            budget.y
+                                * response(
+                                    desc.tire.lateral,
+                                    desc.tire.lateral_stiffness,
+                                    -atan2(speed, self.reference_speed),
+                                )
+                        }
+                    })
+                } else {
+                    0.0
+                };
                 target = ellipse(target, budget) * (1.0 - self.brush_blend)
                     + Vec2::new(long, lat) * self.brush_blend;
             }
@@ -853,15 +865,67 @@ fn brush_impulse(
     let sign = if free < 0.0 { -1.0 } else { 1.0 };
     let mut low = 0.0;
     let mut high = max_f64(0.0, min_f64(f64::from(peak), sign * zero_slip));
-    for _ in 0..52 {
-        if (high - low) * slope <= f64::from(speed) * 1.0e-7 && high - low <= high * 1.0e-7 {
+    let tol_v = f64::from(speed) * 1.0e-7;
+    if (high - low) * slope <= tol_v && high - low <= high * 1.0e-7 {
+        return sign as f32 * narrow_down_f32(low);
+    }
+    let mut w_lo = -sign * free;
+    let mut w_hi = high - sign * f64::from(demand(sign * high));
+    let mut last_side: i8 = 0;
+    // Safeguarded Illinois (Regula-Falsi) with periodic bisection converges in ~4-6
+    // evaluations on smooth tire curves and falls back to pure bisection after 24 steps
+    // to guarantee full 52-bit worst-case bracket convergence.
+    for iter in 0..76 {
+        let span = high - low;
+        let tol_rel = high * 1.0e-7;
+        if span * slope <= tol_v && span <= tol_rel {
             break;
         }
-        let mid = 0.5 * (low + high);
-        if mid <= sign * f64::from(demand(sign * mid)) {
+        let mut mid = 0.5 * (low + high);
+        let mut used_secant = false;
+        if iter < 24 && (iter & 3) != 3 && w_lo <= 0.0 && w_hi >= 0.0 {
+            let denom = w_hi - w_lo;
+            if denom > 0.0 && denom.is_finite() {
+                let frac = -w_lo / denom;
+                if frac.is_finite() {
+                    let tol = if slope > 0.0 {
+                        min_f64(tol_rel, tol_v / slope)
+                    } else {
+                        tol_rel
+                    };
+                    let min_step = min_f64(0.05 * span, max_f64(0.5 * tol, 1.0e-12 * span));
+                    let candidate = low + span * frac;
+                    let clamped = min_f64(max_f64(candidate, low + min_step), high - min_step);
+                    if clamped > low && clamped < high {
+                        mid = clamped;
+                        used_secant = true;
+                    }
+                }
+            }
+        }
+        if !(mid > low && mid < high) {
+            break;
+        }
+        let rhs = sign * f64::from(demand(sign * mid));
+        let g = mid - rhs;
+        if g == 0.0 {
             low = mid;
+            break;
+        }
+        if mid <= rhs {
+            low = mid;
+            w_lo = g;
+            if used_secant && last_side == -1 {
+                w_hi *= 0.5;
+            }
+            last_side = if used_secant { -1 } else { 0 };
         } else {
             high = mid;
+            w_hi = g;
+            if used_secant && last_side == 1 {
+                w_lo *= 0.5;
+            }
+            last_side = if used_secant { 1 } else { 0 };
         }
     }
     // Keep the narrowed impulse on the zero side of the root as well.
@@ -902,4 +966,100 @@ pub(crate) fn mesh_pose<P: WorldPos3>(
         .canonical_hemisphere();
     finite(p.to_dvec3().is_finite() && q.is_finite())?;
     Ok(BodyPose3d::new(p, q))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SlipCurve;
+    use core::cell::Cell;
+
+    fn reference_bisection(
+        zero_slip: f64,
+        slope: f64,
+        speed: f32,
+        peak: f32,
+        demand: impl Fn(f64) -> f32,
+    ) -> f32 {
+        let free = f64::from(demand(0.0));
+        let sign = if free < 0.0 { -1.0 } else { 1.0 };
+        let mut low = 0.0;
+        let mut high = max_f64(0.0, min_f64(f64::from(peak), sign * zero_slip));
+        for _ in 0..52 {
+            if (high - low) * slope <= f64::from(speed) * 1.0e-7 && high - low <= high * 1.0e-7 {
+                break;
+            }
+            let mid = 0.5 * (low + high);
+            if mid <= sign * f64::from(demand(sign * mid)) {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        sign as f32 * narrow_down_f32(low)
+    }
+
+    #[test]
+    fn illinois_brush_impulse_matches_bisection_with_fewer_evaluations() {
+        let curves = [
+            SlipCurve {
+                peak: 1.0,
+                peak_slip: 0.12,
+                sliding: 0.72,
+                slide_slip: 0.45,
+            },
+            SlipCurve {
+                peak: 1.0,
+                peak_slip: 0.10,
+                sliding: 1.0,
+                slide_slip: 0.50,
+            },
+        ];
+        let mut illinois_evals = 0u32;
+        let mut bisection_evals = 0u32;
+        let mut cases = 0u32;
+        for curve in curves {
+            for &lat_speed in &[-18.0f64, -4.5, -0.4, 0.0, 0.35, 3.2, 14.0] {
+                for &peak in &[0.0f32, 25.0, 220.0, 1800.0] {
+                    let ref_speed = 8.0f32;
+                    let lateral = 0.008f64;
+                    let zero_slip = -lat_speed / lateral;
+                    let eval = |j: f64| {
+                        let speed = (lat_speed + lateral * j) as f32;
+                        if speed == 0.0 {
+                            0.0
+                        } else {
+                            peak * response(curve, 12.0, -atan2(speed, ref_speed))
+                        }
+                    };
+                    let c_fast = Cell::new(0u32);
+                    let fast = brush_impulse(zero_slip, lateral, ref_speed, peak, |j| {
+                        c_fast.set(c_fast.get() + 1);
+                        eval(j)
+                    });
+                    let c_ref = Cell::new(0u32);
+                    let exact = reference_bisection(zero_slip, lateral, ref_speed, peak, |j| {
+                        c_ref.set(c_ref.get() + 1);
+                        eval(j)
+                    });
+                    let tol = max_f32(1.0e-5, abs_f32(exact) * 2.0e-6);
+                    assert!(
+                        abs_f32(fast - exact) <= tol,
+                        "mismatch for speed={lat_speed} peak={peak} sliding={}: fast={fast} exact={exact}",
+                        curve.sliding
+                    );
+                    if peak > 0.0 && lat_speed != 0.0 {
+                        illinois_evals += c_fast.get();
+                        bisection_evals += c_ref.get();
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        // Illinois should cut evaluations by > 60% compared to pure bisection.
+        assert!(
+            illinois_evals * 3 < bisection_evals,
+            "expected large reduction over {cases} cases: illinois={illinois_evals}, bisection={bisection_evals}"
+        );
+    }
 }

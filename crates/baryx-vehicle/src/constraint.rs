@@ -137,33 +137,11 @@ impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
         self.binding.shared.id
     }
     fn prevents_sleep(&self) -> bool {
-        let Ok(f) = self.binding.shared.load() else {
-            return true;
-        };
-        f.setup.drive_active > 0.
-            || f.shift_time > 0.
-            || f.drivetrain.engine_rpm > self.binding.desc.engine.idle_rpm + 1.
-            || f.wheels[..self.binding.desc.wheels.len()]
-                .iter()
-                .any(|w| abs_f32(w.angular_velocity) > 0.17)
+        self.binding.shared.prevents_sleep()
     }
     fn dynamic_support_bodies(&self, out: &mut Vec<BodyId>) {
         // All batches share one island and time grid, even with split terrain.
-        if let Ok(f) = self.binding.shared.load() {
-            for (c, w) in f
-                .corners
-                .iter()
-                .zip(f.wheels)
-                .take(self.binding.desc.wheels.len())
-            {
-                if c.dynamic > 0.
-                    && let Some(id) = w.contact_body
-                    && !out.contains(&id)
-                {
-                    out.push(id);
-                }
-            }
-        }
+        self.binding.shared.dynamic_support_bodies(out);
     }
     fn jacobian(&self, row: usize, body: BodyId) -> (Vec3, Vec3) {
         let zero = (Vec3::ZERO, Vec3::ZERO);

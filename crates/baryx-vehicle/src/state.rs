@@ -10,7 +10,7 @@ use core::{
 use baryx_3d::{BodyId, BodyPose3d, DVec3, PhysicsError, Quat, Vec3, WorldExtension, WorldPos3};
 use baryx_foundation::{
     hash::CanonicalHasher,
-    math::{canonicalize_zero_f64, flush_subnormal_f32},
+    math::{abs_f32, canonicalize_zero_f64, flush_subnormal_f32},
 };
 
 use crate::{
@@ -402,6 +402,14 @@ pub(crate) struct SharedState<P> {
     pub config: [u8; 32],
     controls: ControlRecord,
     gear_count: usize,
+    idle_rpm: f32,
+    // Derived lock-free summaries updated atomically on every `store_locked`
+    // (including `restore_tier1` and `shift_origin`) so `prevents_sleep()` and
+    // `dynamic_support_bodies()` avoid decoding the full wire record.
+    prevents_sleep_cache: AtomicBool,
+    support_epoch: AtomicU32,
+    support_count: AtomicU32,
+    support_bodies: [[AtomicU32; 2]; MAX_WHEELS],
     // Transient predicted suspension travel, exchanged by ordered solver blocks.
     // Each owner resets its slots on prepare_step, including after rollback.
     pub bar_travel: [AtomicU32; MAX_WHEELS],
@@ -429,12 +437,18 @@ impl<P: WorldPos3> SharedState<P> {
         config: [u8; 32],
         gear_count: usize,
         wheel_count: usize,
+        idle_rpm: f32,
         initial: Controls,
     ) -> Self {
         Self {
             id,
             config,
             gear_count,
+            idle_rpm,
+            prevents_sleep_cache: AtomicBool::new(true),
+            support_epoch: AtomicU32::new(0),
+            support_count: AtomicU32::new(0),
+            support_bodies: array::from_fn(|_| [AtomicU32::new(0), AtomicU32::new(0)]),
             controls: match initial {
                 Controls::Car => ControlRecord::Car,
                 Controls::Motorcycle(..) => ControlRecord::Motorcycle(Default::default()),
@@ -455,6 +469,41 @@ impl<P: WorldPos3> SharedState<P> {
                 .map(|_| array::from_fn(|_| AtomicU32::new(0)))
                 .collect(),
             position: PhantomData,
+        }
+    }
+
+    pub fn prevents_sleep(&self) -> bool {
+        self.prevents_sleep_cache.load(Ordering::Acquire)
+    }
+
+    pub fn dynamic_support_bodies(&self, out: &mut Vec<BodyId>) {
+        loop {
+            let before = self.support_epoch.load(Ordering::SeqCst);
+            let count = self.support_count.load(Ordering::SeqCst) as usize;
+            if count == 0 {
+                if before.is_multiple_of(2) && before == self.support_epoch.load(Ordering::SeqCst) {
+                    return;
+                }
+                core::hint::spin_loop();
+                continue;
+            }
+            let mut buf = [BodyId::NULL; MAX_WHEELS];
+            let n = count.min(MAX_WHEELS);
+            for (dst, pair) in buf[..n].iter_mut().zip(&self.support_bodies[..n]) {
+                *dst = BodyId::from_raw(
+                    pair[0].load(Ordering::SeqCst),
+                    pair[1].load(Ordering::SeqCst),
+                );
+            }
+            if before.is_multiple_of(2) && before == self.support_epoch.load(Ordering::SeqCst) {
+                for &id in &buf[..n] {
+                    if !out.contains(&id) {
+                        out.push(id);
+                    }
+                }
+                return;
+            }
+            core::hint::spin_loop();
         }
     }
 
@@ -720,6 +769,36 @@ impl<P: WorldPos3> SharedState<P> {
         {
             write(words, ext.words(wheel.aligning_torque));
         }
+        let wheel_count = self.wheels.len();
+        let prevents = frame.setup.drive_active > 0.
+            || frame.shift_time > 0.
+            || frame.drivetrain.engine_rpm > self.idle_rpm + 1.
+            || !frame.drivetrain.engine_rpm.is_finite()
+            || frame.wheels[..wheel_count]
+                .iter()
+                .any(|w| abs_f32(w.angular_velocity) > 0.17);
+        self.prevents_sleep_cache.store(prevents, Ordering::Release);
+        let mut supports = [BodyId::NULL; MAX_WHEELS];
+        let mut count = 0usize;
+        for (c, w) in frame.corners.iter().zip(&frame.wheels).take(wheel_count) {
+            if c.dynamic > 0.
+                && let Some(id) = w.contact_body
+                && !supports[..count].contains(&id)
+            {
+                supports[count] = id;
+                count += 1;
+            }
+        }
+        let prev_count = self.support_count.load(Ordering::Relaxed) as usize;
+        if count != 0 || prev_count != 0 {
+            self.support_epoch.fetch_add(1, Ordering::SeqCst);
+            self.support_count.store(count as u32, Ordering::SeqCst);
+            for (pair, id) in self.support_bodies[..count].iter().zip(&supports[..count]) {
+                pair[0].store(id.index, Ordering::SeqCst);
+                pair[1].store(id.generation, Ordering::SeqCst);
+            }
+            self.support_epoch.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     pub fn shift_origin(&self, delta: DVec3) -> Result {
@@ -936,7 +1015,7 @@ mod tests {
     use super::*;
 
     fn test_extension() -> VehicleExtension<Vec3> {
-        let shared = Arc::new(SharedState::new(7, [0xA5; 32], 5, 2, Controls::Car));
+        let shared = Arc::new(SharedState::new(7, [0xA5; 32], 5, 2, 850.0, Controls::Car));
         let frame = Frame::<Vec3>::new(850.0);
         shared.store(&frame);
         VehicleExtension(shared)
@@ -1020,5 +1099,47 @@ mod tests {
         reencoded.clear();
         ext.capture_tier1(&mut reencoded);
         assert_eq!(reencoded, valid);
+    }
+
+    #[test]
+    fn cached_sleep_and_dynamic_support_summaries_track_store_and_restore() {
+        let mut ext = test_extension();
+        assert!(!ext.0.prevents_sleep());
+        let mut out = Vec::new();
+        ext.0.dynamic_support_bodies(&mut out);
+        assert!(out.is_empty());
+
+        let mut idle_snapshot = Vec::new();
+        ext.capture_tier1(&mut idle_snapshot);
+
+        let mut frame = ext.0.load().unwrap();
+        let support_a = BodyId::from_raw(3, 1);
+        let support_b = BodyId::from_raw(7, 3);
+        frame.setup.drive_active = 1.0;
+        frame.corners[0].dynamic = 1.0;
+        frame.corners[0].alignment = 1.0;
+        frame.corners[0].reference_speed = 1.0;
+        frame.wheels[0].grounded = true;
+        frame.wheels[0].contact_body = Some(support_a);
+        frame.wheels[0].shape_id = Some(ShapeId::from_raw(1, 1));
+        frame.corners[1].dynamic = 1.0;
+        frame.corners[1].alignment = 1.0;
+        frame.corners[1].reference_speed = 1.0;
+        frame.wheels[1].grounded = true;
+        frame.wheels[1].contact_body = Some(support_b);
+        frame.wheels[1].shape_id = Some(ShapeId::from_raw(2, 1));
+        ext.0.store(&frame);
+
+        assert!(ext.0.prevents_sleep());
+        out.clear();
+        ext.0.dynamic_support_bodies(&mut out);
+        assert_eq!(out, [support_a, support_b]);
+
+        // Restoring the idle tier-1 snapshot must reset both derived atomic caches.
+        ext.restore_tier1(&idle_snapshot).unwrap();
+        assert!(!ext.0.prevents_sleep());
+        out.clear();
+        ext.0.dynamic_support_bodies(&mut out);
+        assert!(out.is_empty());
     }
 }

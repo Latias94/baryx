@@ -672,6 +672,7 @@ impl RagdollMode {
 pub(crate) struct SlotState {
     busy: AtomicBool,
     mode_epoch: AtomicU32,
+    motors_dirty: AtomicBool,
     bone_count: usize,
     words: Box<[AtomicU32]>,
     bone_modes: Box<[AtomicU32]>,
@@ -711,6 +712,7 @@ impl SlotState {
         Ok(Self {
             busy: AtomicBool::new(false),
             mode_epoch: AtomicU32::new(0),
+            motors_dirty: AtomicBool::new(true),
             bone_count,
             words,
             bone_modes,
@@ -899,6 +901,9 @@ impl SlotState {
         } else if write {
             self.control.reset_to_default();
         }
+        if let Some(guard) = &guard {
+            guard.set_motors_dirty(true);
+        }
         Ok(())
     }
 }
@@ -933,11 +938,20 @@ impl StateGuard<'_> {
         RagdollMode::from_words(words)
     }
 
+    pub(crate) fn motors_dirty(&self) -> bool {
+        self.0.motors_dirty.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_motors_dirty(&self, dirty: bool) {
+        self.0.motors_dirty.store(dirty, Ordering::Relaxed);
+    }
+
     pub(crate) fn set_bone_mode(&self, bone: usize, mode: RagdollMode) {
         let base = 4 * bone;
         for (lane, word) in mode.words().into_iter().enumerate() {
             self.0.bone_modes[base + lane].store(word, Ordering::Relaxed);
         }
+        self.0.motors_dirty.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn is_partial(&self) -> bool {
@@ -974,6 +988,7 @@ impl StateGuard<'_> {
             dst.store(word, Ordering::SeqCst);
         }
         self.0.mode_epoch.fetch_add(1, Ordering::SeqCst);
+        self.0.motors_dirty.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn sweep_tick(&self) -> Option<u64> {
@@ -1027,6 +1042,7 @@ impl StateGuard<'_> {
                 dst.store(word, Ordering::Relaxed);
             }
         }
+        self.0.motors_dirty.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn is_detached(&self, bone: usize) -> bool {
@@ -1042,6 +1058,7 @@ impl StateGuard<'_> {
 
     pub(crate) fn set_detached(&self, bone: usize, detached: bool) {
         self.0.detached[bone].store(u32::from(detached), Ordering::Release);
+        self.0.motors_dirty.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn live_joint(&self, joint_index: usize) -> Option<JointId> {
@@ -1057,6 +1074,7 @@ impl StateGuard<'_> {
         let base = 2 * joint_index;
         self.0.live_joints[base].store(id.index, Ordering::Relaxed);
         self.0.live_joints[base + 1].store(id.generation, Ordering::Relaxed);
+        self.0.motors_dirty.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn hit_reaction(&self) -> HitReactionBlend3d {
@@ -1078,6 +1096,7 @@ impl StateGuard<'_> {
         for (dst, word) in self.0.hit_reaction.iter().zip(words) {
             dst.store(word, Ordering::Relaxed);
         }
+        self.0.motors_dirty.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn control(&self) -> &ControlStorage {
