@@ -1,5 +1,276 @@
 use super::*;
 
+// Fixed awake ranges include unconstrained bodies. Within a range the global
+// graph's color order is retained, even for owners resting on several fixtures.
+const STATIC_GROUP_SIZE: usize = 64;
+#[derive(Default)]
+pub(super) struct StaticContactPlan<const W: usize> {
+    pub(super) built: bool,
+    pub(super) count: usize,
+    pub(super) groups: Vec<StaticContactGroup<W>>,
+    order: Vec<(usize, usize, usize)>,
+}
+#[derive(Default)]
+pub(super) struct StaticContactGroup<const W: usize> {
+    start: usize,
+    states: Vec<BodyState3d>,
+    budgets: Vec<Budget>,
+    free: Vec<Vec3>,
+    samples: Vec<(Vec3, Quat)>,
+    batches: Storage<W, Patches<W>>,
+    pub(super) error: Option<PhysicsError>,
+}
+impl<const W: usize> StaticContactPlan<W> {
+    pub(super) fn build(&mut self, topology: &Topology, graph: &ConstraintGraph) {
+        self.built = true;
+        self.count = 0;
+        if topology.contacts.is_empty()
+            || !topology.joints.is_empty()
+            || topology
+                .awake
+                .iter()
+                .any(|(_, slot)| slot.body_type() != BodyType::Dynamic)
+            || topology.contacts.iter().any(|p| {
+                p.sensor.is_none()
+                    && !matches!(
+                        p.slots.map(|slot| slot.body_type()),
+                        [BodyType::Dynamic, BodyType::Static]
+                            | [BodyType::Static, BodyType::Dynamic]
+                    )
+            })
+        {
+            return;
+        }
+        let count = topology.awake.len().div_ceil(STATIC_GROUP_SIZE);
+        while self.groups.len() < count {
+            self.groups.push(Default::default());
+        }
+        for (i, group) in self.groups[..count].iter_mut().enumerate() {
+            group.start = i * STATIC_GROUP_SIZE;
+            group.batches.active = 0;
+            group.batches.len = 0;
+        }
+        self.order.clear();
+        for (stage, (color, bucket)) in graph.ordered_color_stages().enumerate() {
+            if matches!(
+                color,
+                ColorStage::DynamicOverflow | ColorStage::StaticOverflow
+            ) && (!bucket.contacts.is_empty() || !bucket.mesh_contacts.is_empty())
+            {
+                return;
+            }
+            for &k in bucket
+                .contacts
+                .iter()
+                .chain(bucket.mesh_contacts.iter().map(|p| &p.0))
+            {
+                let [a, b] = topology.contacts[k as usize].slots;
+                let (ids, n) = owners(a, b);
+                if n != 1 {
+                    return;
+                }
+                let index = ids[0] as usize;
+                let g = index / STATIC_GROUP_SIZE;
+                let local = encode_dynamic_state((index % STATIC_GROUP_SIZE) as u32);
+                let encode = |slot: BodySlot| {
+                    if slot.body_type() == BodyType::Dynamic {
+                        local
+                    } else {
+                        STATIC_DUMMY_ENCODED
+                    }
+                };
+                let batches = &mut self.groups[g].batches;
+                let new = batches.len == 0
+                    || batches.items[batches.len - 1].run_idx != stage
+                    || batches.items[batches.len - 1].len == W;
+                let batch =
+                    batches.push_local(k as usize, new, encode(a), encode(b), STATIC_DUMMY_ENCODED)
+                        - 1;
+                batches.items[batch].run_idx = stage;
+                self.order.push((g, batch, batches.items[batch].len - 1));
+            }
+        }
+        if !self.order.is_empty() {
+            self.count = count;
+        }
+    }
+    pub(super) fn store<P: WorldPos3>(
+        &self,
+        s: &mut State<P>,
+        read: &mut [BodyState3d],
+        tracks: &mut Tracks,
+        events: &mut StepEvents,
+    ) -> Res {
+        for g in &self.groups[..self.count] {
+            let range = g.start..g.start + g.states.len();
+            s.sets.awake_set.states[range.clone()].copy_from_slice(&g.states);
+            if s.config.enable_sleeping {
+                for (dst, &v) in read[1..][range].iter_mut().zip(&g.free) {
+                    dst.lin_vel = v;
+                }
+            }
+            if !tracks.offsets.is_empty() {
+                let offset = tracks.offsets[g.start];
+                tracks.samples[offset..offset + g.samples.len()].copy_from_slice(&g.samples);
+            }
+        }
+        // Preserve the global order for hit events and quarantine, including slabs.
+        for &(g, b, i) in &self.order {
+            self.groups[g].batches.items[b].store_lane(i, s, events, &[])?;
+        }
+        Ok(())
+    }
+}
+impl<const W: usize> StaticContactGroup<W> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn solve<P: WorldPos3>(
+        &mut self,
+        s: &State<P>,
+        broad: &Broad,
+        prep: &Preparation<P>,
+        budget: &[Budget],
+        tracks: &Tracks,
+        combiners: hooks::MaterialCombiners,
+        level: SimdLevel,
+    ) -> Res {
+        let cfg = s.config;
+        let end = (self.start + STATIC_GROUP_SIZE).min(budget.len());
+        let range = self.start..end;
+        let sims = &s.sets.awake_set.sims[range.clone()];
+        self.states.clear();
+        self.states
+            .extend_from_slice(&s.sets.awake_set.states[range.clone()]);
+        self.budgets.clear();
+        self.budgets.extend_from_slice(&budget[range]);
+        if cfg.enable_sleeping {
+            self.free.resize(sims.len(), Vec3::ZERO);
+        }
+        let offsets = &tracks.offsets;
+        if !offsets.is_empty() {
+            // All owners are dynamic, so each substep has one CCD sample.
+            let stop = offsets.get(end).copied().unwrap_or(tracks.samples.len());
+            self.samples
+                .resize(stop - offsets[self.start], (Vec3::ZERO, Quat::IDENTITY));
+        }
+        let batches = &mut self.batches.items[..self.batches.len];
+        let mut bounce = false;
+        for b in batches.iter_mut() {
+            if broad.modified_contacts {
+                b.prepare::<P, true>(s, broad, budget, prep, combiners, false)?;
+            } else {
+                b.prepare::<P, false>(s, broad, budget, prep, combiners, false)?;
+            }
+            bounce |= b.bounce;
+        }
+        let steps = self.budgets.iter().map(|r| r.steps).max().unwrap_or(0);
+        let iters = self.budgets.iter().map(|r| r.iters).max().unwrap_or(1);
+        let states = &mut self.states;
+        for step in 0..steps {
+            let run =
+                |states: &mut [BodyState3d], batches: &mut [Batch<W, Patches<W>>], pass, iter| {
+                    dispatch_simd(
+                        level,
+                        StaticPass {
+                            states,
+                            batches,
+                            pass,
+                            step,
+                            iter,
+                            cfg,
+                        },
+                    );
+                };
+            for (i, (v, r)) in states.iter_mut().zip(&mut self.budgets).enumerate() {
+                if step < r.steps {
+                    r.integrate_velocity(&sims[i], v);
+                    if cfg.enable_sleeping && step + 1 == r.steps {
+                        self.free[i] = v.lin_vel;
+                    }
+                }
+            }
+            if cfg.enable_restitution_propagation && bounce {
+                for i in 0..cfg.restitution_iterations {
+                    run(states, batches, Pass::Propagate, i);
+                }
+            }
+            if cfg.enable_warm_starting {
+                run(states, batches, Pass::Warm, 0);
+            }
+            if step == 0 {
+                sanitize(states);
+            }
+            for i in 0..iters {
+                run(states, batches, Pass::Push, i);
+            }
+            let mut rotated = false;
+            for (i, (v, r)) in states.iter_mut().zip(&mut self.budgets).enumerate() {
+                if step < r.steps {
+                    if r.integrate_position(v) && r.rotating {
+                        rotated |= r.refresh_inertia(&sims[i], v, step + 1);
+                    }
+                    if !offsets.is_empty() {
+                        let start = offsets[self.start + i] - offsets[self.start];
+                        self.samples[start + step as usize] = (v.delta_pos, v.delta_rot);
+                    }
+                }
+            }
+            if rotated {
+                refresh_batches(&self.budgets, batches, step + 1);
+            }
+            for i in 0..iters {
+                run(states, batches, Pass::Relax, i);
+            }
+            if bounce && !cfg.enable_restitution_propagation {
+                run(states, batches, Pass::Finish, 0);
+            }
+            run(states, batches, Pass::Finish, 1);
+        }
+        sanitize(states);
+        Ok(())
+    }
+}
+struct StaticPass<'a, const W: usize> {
+    states: &'a mut [BodyState3d],
+    batches: &'a mut [Batch<W, Patches<W>>],
+    pass: Pass,
+    step: u32,
+    iter: u32,
+    cfg: SolverConfig,
+}
+impl<const W: usize> SimdDispatch for StaticPass<'_, W> {
+    type Output = ();
+    #[inline(always)]
+    fn call<S: Simd>(self, s: S) {
+        if S::LANES != W {
+            return;
+        }
+        let states = ::core::cell::Cell::from_mut(self.states).as_slice_of_cells();
+        for batch in self.batches {
+            let mut x = LocalIo {
+                states,
+                indices: batch.states.0,
+            };
+            let mut y = LocalIo {
+                states,
+                indices: batch.states.1,
+            };
+            macro_rules! contact {
+                ($mass:ty,$side:ty) => {
+                    batch.run_contact::<S, $mass, $side, _, _>(
+                        s, &mut x, &mut y, self.pass, self.step, self.iter, self.cfg,
+                    )
+                };
+            }
+            match (batch.static_a, batch.isotropic) {
+                (true, true) => contact!(IsoMass<S>, StaticSideA),
+                (true, false) => contact!(FullMass<S>, StaticSideA),
+                (false, true) => contact!(IsoMass<S>,DynSideA<S,IsoMass<S>>),
+                (false, false) => contact!(FullMass<S>,DynSideA<S,FullMass<S>>),
+            }
+        }
+    }
+}
+
 // Persistent local storage. Only local indices enter the worker loop, so the
 // global states and topology remain shared read-only until the ordered merge.
 #[derive(Default)]
@@ -8,7 +279,8 @@ pub(super) struct IslandGroupPlan<const W: usize> {
     pub(super) count: usize,
     pub(super) groups: Vec<IslandGroup<W>>,
     pub(super) order: Vec<usize>,
-    pub(super) local: Vec<(usize, usize)>,
+    pub(super) body_owner: Vec<(usize, usize)>,
+    pub(super) joint_owner: Vec<GroupLink>,
 }
 #[derive(Default)]
 pub(super) struct IslandGroup<const W: usize> {
@@ -48,12 +320,12 @@ impl<const W: usize> IslandGroupPlan<W> {
         self.order.clear();
         self.order.extend(0..sims.len());
         self.order.sort_unstable_by_key(|&i| sims[i].id.raw());
-        self.local.clear();
-        self.local.resize(sims.len(), (usize::MAX, 0));
+        self.body_owner.clear();
+        self.body_owner.resize(sims.len(), (usize::MAX, 0));
         let mut count = 0;
         let mut components = 0;
         for &i in &self.order {
-            if self.local[i].0 != usize::MAX {
+            if self.body_owner[i].0 != usize::MAX {
                 continue;
             }
             let Some(root) = islands.island_of(sims[i].id.index) else {
@@ -85,7 +357,7 @@ impl<const W: usize> IslandGroupPlan<W> {
                 };
                 if slot.set_index == SET_AWAKE {
                     let index = slot.local_index as usize;
-                    self.local[index] = (count - 1, group.global.len());
+                    self.body_owner[index] = (count - 1, group.global.len());
                     group.global.push(index);
                 }
             });
@@ -96,6 +368,16 @@ impl<const W: usize> IslandGroupPlan<W> {
         if components < 32 {
             return;
         }
+        self.joint_owner.clear();
+        self.joint_owner.resize_with(s.links.len(), || GroupLink {
+            group: usize::MAX,
+            slot: LinkWriteback {
+                batch: 0,
+                lane: 0,
+                spherical: false,
+            },
+            effects: false,
+        });
         for (stage, (color, bucket)) in graph.ordered_color_stages().enumerate() {
             if matches!(
                 color,
@@ -108,16 +390,15 @@ impl<const W: usize> IslandGroupPlan<W> {
                 let key = &topology.joints[id];
                 let [a, b] = key.slots;
                 let (ids, n) = owners(a, b);
-                let g = self.local[ids[0] as usize].0;
-                if n == 0 || g >= count || (n == 2 && g != self.local[ids[1] as usize].0) {
+                let g = self.body_owner[ids[0] as usize].0;
+                if n == 0 || g >= count || (n == 2 && g != self.body_owner[ids[1] as usize].0) {
                     return;
                 }
                 let group = &mut self.groups[g];
-                // An extra state at the end is the immutable static/tail dummy.
-                let dummy = group.global.len() as u32;
+                let dummy = STATIC_DUMMY_ENCODED;
                 let encode = |slot: BodySlot| {
                     if slot.set_index == SET_AWAKE {
-                        encode_dynamic_state(self.local[slot.local_index as usize].1 as u32)
+                        encode_dynamic_state(self.body_owner[slot.local_index as usize].1 as u32)
                     } else {
                         dummy
                     }
@@ -135,6 +416,21 @@ impl<const W: usize> IslandGroupPlan<W> {
                     group
                         .joints
                         .push_local(id, new, encode(a), encode(b), dummy)
+                };
+                let spherical = kind == Kind::Spherical;
+                let lane = if spherical {
+                    group.spherical.items[end - 1].len
+                } else {
+                    group.joints.items[end - 1].len
+                } - 1;
+                self.joint_owner[id] = GroupLink {
+                    group: g,
+                    slot: LinkWriteback {
+                        batch: end - 1,
+                        lane,
+                        spherical,
+                    },
+                    effects: false,
                 };
                 if fresh {
                     group.runs.push(Run {
@@ -174,7 +470,6 @@ impl<const W: usize> IslandGroup<W> {
             self.states.push(awake.states[i]);
             self.budgets.push(budget[i]);
         }
-        self.states.push(BodyState3d::default());
         if s.config.enable_sleeping {
             self.free.resize(self.global.len(), Vec3::ZERO);
         }
@@ -278,23 +573,19 @@ impl<const W: usize, D: Rows<W>> SimdDispatch for LocalPass<'_, W, D> {
         if S::LANES != W {
             return;
         }
-        let states = self.states;
+        let states = ::core::cell::Cell::from_mut(self.states).as_slice_of_cells();
         for batch in self.batches {
-            let get = |id| states[decode_state_index(id)];
-            let mut a = batch.states.0.map(get);
-            let mut b = batch.states.1.map(get);
+            let mut a = LocalIo {
+                states,
+                indices: batch.states.0,
+            };
+            let mut b = LocalIo {
+                states,
+                indices: batch.states.1,
+            };
             batch.run(
                 s, &mut a, &mut b, self.pass, self.step, self.iter, self.cfg, self.paths,
             );
-            for i in 0..batch.len {
-                for (id, v) in [(batch.states.0[i], a[i]), (batch.states.1[i], b[i])] {
-                    if is_dynamic_state(id) {
-                        let dst = &mut states[decode_state_index(id)];
-                        dst.lin_vel = v.lin_vel;
-                        dst.ang_vel = v.ang_vel;
-                    }
-                }
-            }
         }
     }
 }
@@ -303,6 +594,63 @@ pub(super) struct LinkWriteback {
     pub(super) batch: usize,
     pub(super) lane: usize,
     pub(super) spherical: bool,
+}
+
+pub(super) struct GroupLink {
+    pub(super) group: usize,
+    pub(super) slot: LinkWriteback,
+    pub(super) effects: bool,
+}
+impl LinkWriteback {
+    // Return whether ordered quarantine or breakage collection is needed.
+    pub(super) fn write<const W: usize>(
+        &self,
+        link: &mut Link,
+        spherical_batches: &[Batch<W, Anchors<W>>],
+        joint_batches: &[Batch<W, Joints<W>>],
+    ) -> bool {
+        let i = self.lane;
+        let (invalid, cache, peak) = if self.spherical {
+            let b = &spherical_batches[self.batch];
+            (
+                b.invalid[i],
+                Cache {
+                    linear: b.data.linear.get(i),
+                    last_h: b.h.0[i],
+                    ..Default::default()
+                },
+                b.data.peak_lane(i),
+            )
+        } else {
+            let b = &joint_batches[self.batch];
+            let joints = &b.data;
+            let j = &joints.joint[i];
+            (
+                b.invalid[i],
+                Cache {
+                    linear: if joints.kind == Kind::Joint {
+                        j.linear
+                    } else {
+                        joints.anchors.linear.get(i)
+                    },
+                    angular: j.angular,
+                    rows: j.rows,
+                    phase: j.phase,
+                    last_h: b.h.0[i],
+                },
+                joints.anchors.peak_lane(i),
+            )
+        };
+        let ok = !invalid
+            && peak.is_finite()
+            && cache.phase.is_finite()
+            && cache.linear.is_finite()
+            && cache.angular.is_finite()
+            && cache.rows.iter().all(|v| v.is_finite());
+
+        link.cache = if ok { cache } else { Cache::default() };
+        !ok || peak.enabled
+    }
 }
 
 impl<const W: usize> Pack<W> {
@@ -340,7 +688,92 @@ impl<const W: usize> Pack<W> {
     }
 }
 
+impl<const W: usize> Batch<W, Patches<W>> {
+    fn store_lane<P: WorldPos3>(
+        &self,
+        i: usize,
+        s: &mut State<P>,
+        events: &mut StepEvents,
+        written: &[Writeback],
+    ) -> Res {
+        let k = self.ids[i];
+        store_contact(&self.data, k, i, self.h.0[i], s, events, written)
+    }
+}
+
+fn store_contact<P: WorldPos3, const W: usize>(
+    data: &Patches<W>,
+    k: usize,
+    i: usize,
+    lane_h: f32,
+    s: &mut State<P>,
+    events: &mut StepEvents,
+    written: &[Writeback],
+) -> Res {
+    let mut peak = 0.;
+    let mut speed = 0.;
+    let mut valid = true;
+    if let Some(ok) = written.get(k).and_then(|slot| slot.valid) {
+        valid = ok;
+        peak = max_f32(peak, data.first.peak.0[i]);
+        if data.first.any_measure
+            && let Some(cold) = data.first.cold.as_deref()
+        {
+            speed = max_f32(speed, cold.approach.0[i]);
+        }
+    } else {
+        for (w, c) in s
+            .contacts
+            .warm_mut(k)
+            .iter_mut()
+            .zip(::core::iter::once(&data.first).chain(&data.extra[..data.extra_len]))
+        {
+            valid &= c.write_warm(i, lane_h, w);
+            peak = max_f32(peak, c.peak.0[i]);
+            if c.any_measure
+                && let Some(cold) = c.cold.as_deref()
+            {
+                speed = max_f32(speed, cold.approach.0[i]);
+            }
+        }
+    }
+    if !valid || !peak.is_finite() || !speed.is_finite() {
+        for w in s.contacts.warm_mut(k) {
+            w.lambda = [0.; 4];
+            w.slide = Vec3::ZERO;
+            w.roll = Vec3::ZERO;
+            w.spin = 0.;
+        }
+        quarantine_pair(s, s.contacts.pairs[k].bodies)?;
+        return Ok(());
+    }
+    if peak > 0.0
+        && meets_hit_event_threshold(s.config, speed)
+        && (s
+            .shape(s.contacts.pairs[k].shapes[0])?
+            .data()
+            .enable_hit_events
+            || s.shape(s.contacts.pairs[k].shapes[1])?
+                .data()
+                .enable_hit_events)
+    {
+        if !s.contacts.pairs[k].touching {
+            s.contacts.pairs[k].touching = true;
+            s.contacts.pairs[k].event(events, ContactEventKind::Begin);
+        }
+        s.contacts.pairs[k].event(
+            events,
+            ContactEventKind::Hit {
+                normal_impulse: peak,
+                approach_speed: speed,
+            },
+        );
+    }
+    Ok(())
+}
+
 pub(super) struct Pack<const W: usize> {
+    pub(super) statics: StaticContactPlan<W>,
     pub(super) islands: IslandGroupPlan<W>,
     pub(super) reverse: Vec<Writeback>,
     pub(super) reverse_links: Vec<LinkWriteback>,
@@ -360,6 +793,7 @@ impl<const W: usize> Default for Pack<W> {
     fn default() -> Self {
         Self {
             islands: Default::default(),
+            statics: Default::default(),
             planned: false,
             any_bounce: false,
             breakable_count: 0,
@@ -735,53 +1169,7 @@ impl<const W: usize> Pack<W> {
                         if slot.batch == usize::MAX {
                             continue;
                         }
-                        let i = slot.lane;
-                        let (invalid, cache, peak) = if slot.spherical {
-                            let b = &spherical_batches[slot.batch];
-                            (
-                                b.invalid[i],
-                                Cache {
-                                    linear: b.data.linear.get(i),
-                                    last_h: b.h.0[i],
-                                    ..Default::default()
-                                },
-                                b.data.peak_lane(i),
-                            )
-                        } else {
-                            let b = &joint_batches[slot.batch];
-                            let joints = &b.data;
-                            let j = joints.joint[i];
-                            (
-                                b.invalid[i],
-                                Cache {
-                                    linear: if joints.kind == Kind::Joint {
-                                        j.linear
-                                    } else {
-                                        joints.anchors.linear.get(i)
-                                    },
-                                    angular: j.angular,
-                                    rows: j.rows,
-                                    phase: j.phase,
-                                    last_h: b.h.0[i],
-                                },
-                                joints.anchors.peak_lane(i),
-                            )
-                        };
-                        let ok = !invalid
-                            && peak.is_finite()
-                            && cache.phase.is_finite()
-                            && cache.linear.is_finite()
-                            && cache.angular.is_finite()
-                            && cache.rows.iter().all(|v| v.is_finite());
-                        if !ok {
-                            link.cache = Default::default();
-                            local_serial = true;
-                        } else {
-                            link.cache = cache;
-                            if peak.enabled {
-                                local_serial = true;
-                            }
-                        }
+                        local_serial |= slot.write(link, spherical_batches, joint_batches);
                     }
                     if local_serial {
                         need_serial.store(true, ::core::sync::atomic::Ordering::Relaxed);
@@ -830,63 +1218,7 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
             for i in 0..b.len {
                 let k = b.ids[i];
                 if let View::Contact(data) = b.data.view() {
-                    let mut peak = 0.;
-                    let mut speed = 0.;
-                    let mut valid = true;
-                    if let Some(ok) = written.get(k).and_then(|slot| slot.valid) {
-                        valid = ok;
-                        peak = max_f32(peak, data.first.peak.0[i]);
-                        if data.first.any_measure
-                            && let Some(cold) = data.first.cold.as_deref()
-                        {
-                            speed = max_f32(speed, cold.approach.0[i]);
-                        }
-                    } else {
-                        let lane_h = b.h.0[i];
-                        for (w, c) in s.contacts.warm_mut(k).iter_mut().zip(
-                            ::core::iter::once(&data.first).chain(&data.extra[..data.extra_len]),
-                        ) {
-                            valid &= c.write_warm(i, lane_h, w);
-                            peak = max_f32(peak, c.peak.0[i]);
-                            if c.any_measure
-                                && let Some(cold) = c.cold.as_deref()
-                            {
-                                speed = max_f32(speed, cold.approach.0[i]);
-                            }
-                        }
-                    }
-                    if !valid || !peak.is_finite() || !speed.is_finite() {
-                        for w in s.contacts.warm_mut(k) {
-                            w.lambda = [0.; 4];
-                            w.slide = Vec3::ZERO;
-                            w.roll = Vec3::ZERO;
-                            w.spin = 0.;
-                        }
-                        quarantine_pair(s, s.contacts.pairs[k].bodies)?;
-                        continue;
-                    }
-                    if peak > 0.0
-                        && meets_hit_event_threshold(s.config, speed)
-                        && (s
-                            .shape(s.contacts.pairs[k].shapes[0])?
-                            .data()
-                            .enable_hit_events
-                            || s.shape(s.contacts.pairs[k].shapes[1])?
-                                .data()
-                                .enable_hit_events)
-                    {
-                        if !s.contacts.pairs[k].touching {
-                            s.contacts.pairs[k].touching = true;
-                            s.contacts.pairs[k].event(events, ContactEventKind::Begin);
-                        }
-                        s.contacts.pairs[k].event(
-                            events,
-                            ContactEventKind::Hit {
-                                normal_impulse: peak,
-                                approach_speed: speed,
-                            },
-                        );
-                    }
+                    store_contact(data, k, i, b.h.0[i], s, events, written)?;
                 } else {
                     let lane_h = b.h.0[i];
                     let (cache, peak) = match b.data.view() {

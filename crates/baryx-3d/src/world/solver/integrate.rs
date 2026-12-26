@@ -45,6 +45,30 @@ pub(super) struct Budget {
     pub(super) rotating: bool,
 }
 impl Budget {
+    #[inline]
+    pub(super) fn refresh_inertia<P: WorldPos3>(
+        &mut self,
+        b: &BodySim3d<P>,
+        v: &BodyState3d,
+        rot_epoch: u32,
+    ) -> bool {
+        let r = self;
+        let q = v.delta_rot * b.rotation;
+        let inv_i = if r.bits & 56 == 0 {
+            SymMat3::rotate_sym(Mat3::from_quat(q), r.local_inv_i)
+        } else {
+            b.world_inv_i(r.bits, q)
+        };
+        if inv_i != r.inv_i {
+            r.inv_i = inv_i;
+            r.angular = inv_i.mul_vec3(b.torque);
+            r.rot_epoch = rot_epoch;
+            true
+        } else {
+            false
+        }
+    }
+
     #[inline(always)]
     pub(super) fn integrate_velocity<P: WorldPos3>(
         &mut self,

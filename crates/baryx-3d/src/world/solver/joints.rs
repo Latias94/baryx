@@ -356,16 +356,74 @@ impl<const W: usize> Anchors<W> {
     pub(super) fn has_breakable(&self) -> bool {
         self.peaks.as_deref().is_some_and(|p| p.any)
     }
+    // As in Joint::prepare, bounded spherical rows need no scalar inverse.
+    // The SIMD kernel evaluates K at the current pose, including after Relax.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_spherical(
+        &mut self,
+        i: usize,
+        a: &Rigid,
+        b: &Rigid,
+        base: Vec3,
+        frame: JointFrame3d,
+        linear: Vec3,
+        d: &JointDesc3d,
+        h: f32,
+    ) -> bool {
+        let ra = a.rotation.rotate(frame.local_anchor_a);
+        let rb = b.rotation.rotate(frame.local_anchor_b);
+        let m = a.inv_mass + b.inv_mass;
+        let bounded = |r: Vec3, t: SymMat3| {
+            r.length_squared() < 1e12
+                && [t.xx, t.xy, t.xz, t.yy, t.yz, t.zz]
+                    .into_iter()
+                    .all(|x| abs_f32(x) < 1e12)
+        };
+        let regular = [m.x, m.y, m.z]
+            .into_iter()
+            .all(|x| (1e-12..1e12).contains(&x))
+            && bounded(ra, a.inv_i)
+            && bounded(rb, b.inv_i);
+        let soft = if d.hertz == 0.0 {
+            Softness::from_hertz_zeta_with_cap(60., 2., h, 0.25)
+        } else {
+            Softness::from_hertz_zeta(d.hertz, d.zeta, h)
+        };
+        if !ra.length_squared().is_finite()
+            || !rb.length_squared().is_finite()
+            || !(base + rb - ra).length_squared().is_finite()
+            || (!regular && !finite_tensor(anchor_mass(a, b, ra, rb)))
+            || !soft.mass_scale.is_finite()
+            || !soft.bias_rate.is_finite()
+            || !soft.impulse_scale.is_finite()
+        {
+            return false;
+        }
+        self.set_row(i, ra, rb, base, linear, soft, d.hertz > 0.0);
+        true
+    }
     pub(super) fn set(&mut self, i: usize, j: &Joint) {
-        self.ra.set(i, j.ra);
-        self.rb.set(i, j.rb);
-        self.base.set(i, j.base);
-        self.cur_ra.set(i, j.ra);
-        self.cur_rb.set(i, j.rb);
-        self.cur_gap.set(i, j.base + (j.rb - j.ra));
-        self.linear.set(i, j.linear);
-        let soft_arr = [j.soft.bias_rate, -j.soft.mass_scale, j.soft.impulse_scale];
-        let is_soft = j.is_soft();
+        self.set_row(i, j.ra, j.rb, j.base, j.linear, j.soft, j.is_soft());
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn set_row(
+        &mut self,
+        i: usize,
+        ra: Vec3,
+        rb: Vec3,
+        base: Vec3,
+        linear: Vec3,
+        soft: Softness,
+        is_soft: bool,
+    ) {
+        self.ra.set(i, ra);
+        self.rb.set(i, rb);
+        self.base.set(i, base);
+        self.cur_ra.set(i, ra);
+        self.cur_rb.set(i, rb);
+        self.cur_gap.set(i, base + (rb - ra));
+        self.linear.set(i, linear);
+        let soft_arr = [soft.bias_rate, -soft.mass_scale, soft.impulse_scale];
         if !self.has_soft {
             self.soft_scalar = soft_arr;
             self.all_soft = is_soft;
@@ -551,8 +609,8 @@ impl<const W: usize> Joints<W> {
         s: S,
         a: &mut DynSideA<S, FullMass<S>>,
         b: &mut ContactBody<S, FullMass<S>>,
-        x: &[BodyState3d; W],
-        y: &[BodyState3d; W],
+        x: &impl LaneIo<W>,
+        y: &impl LaneIo<W>,
         h: X<S>,
         pass: Pass,
         step: u32,
@@ -609,8 +667,8 @@ impl<const W: usize> Joints<W> {
         if self.kind != Kind::Distance && !(warm && self.kind == Kind::Fixed) {
             for i in 0..W {
                 if active[i] {
-                    qa[i] = (x[i].delta_rot * self.a[i]) * self.joint[i].frame.local_rot_a;
-                    let qb = (y[i].delta_rot * self.b[i]) * self.joint[i].frame.local_rot_b;
+                    qa[i] = (x.lane(i).delta_rot * self.a[i]) * self.joint[i].frame.local_rot_a;
+                    let qb = (y.lane(i).delta_rot * self.b[i]) * self.joint[i].frame.local_rot_b;
                     if self.kind == Kind::Hinge {
                         (hinge_axes[i], hinge_errs[i]) =
                             crate::joint::hinge_perpendicular_rows(qa[i], qb);
@@ -693,7 +751,7 @@ impl<const W: usize> Joints<W> {
                             if speeds[i].length_squared() > 1e-16 {
                                 normals[i] = speeds[i].normalize_or_zero();
                             } else if l != 0. {
-                                normals[i] = ((x[i].delta_rot * self.a[i])
+                                normals[i] = ((x.lane(i).delta_rot * self.a[i])
                                     * self.joint[i].frame.local_rot_a)
                                     .rotate(Vec3::X);
                             } else {

@@ -488,8 +488,8 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
     pub(super) fn run<S: Simd>(
         &mut self,
         s: S,
-        x: &mut [BodyState3d; W],
-        y: &mut [BodyState3d; W],
+        x: &mut impl LaneIo<W>,
+        y: &mut impl LaneIo<W>,
         pass: Pass,
         step: u32,
         iter: u32,
@@ -550,8 +550,8 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                             let reaction = reaction_impulses(
                                 &j.joint[i],
                                 j.anchors.linear.get(i),
-                                x[i].delta_rot * j.a[i],
-                                y[i].delta_rot * j.b[i],
+                                x.lane(i).delta_rot * j.a[i],
+                                y.lane(i).delta_rot * j.b[i],
                             );
                             peak.record(reaction, self.h.0[i]);
                         }
@@ -569,8 +569,8 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             };
             for i in 0..self.len {
                 if active[i] {
-                    let mut a = self.a.rigid(i, j.a[i], x[i]);
-                    let mut b = self.b.rigid(i, j.b[i], y[i]);
+                    let mut a = self.a.rigid(i, j.a[i], x.lane(i));
+                    let mut b = self.b.rigid(i, j.b[i], y.lane(i));
                     if cold {
                         j.joint[i].linear = Vec3::ZERO;
                         j.joint[i].angular = Vec3::ZERO;
@@ -598,8 +598,8 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                             );
                         }
                     }
-                    x[i] = a.state;
-                    y[i] = b.state;
+                    x.put(i, a.state);
+                    y.put(i, b.state);
                 }
             }
             return;
@@ -684,6 +684,20 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             View::Contact(p) => {
                 p.first.reset(batch.len);
                 p.extra_len = 0;
+                // Every retained extra patch owns its cold columns from birth.
+                // A mesh can promote from one to eight manifolds on any tick.
+                if p.extra.len() < 7
+                    && batch.ids[..batch.len].iter().any(|&k| {
+                        let key = &prep.topology.contacts[k];
+                        key.count > 1 || key.concave.contains(&true)
+                    })
+                {
+                    reserve(&mut p.extra, 7)?;
+                    p.extra.resize_with(7, || Patch {
+                        cold: Some(Box::default()),
+                        ..Default::default()
+                    });
+                }
             }
             View::Spherical(j) => j.reset(batch.len),
             View::Joint(j) => j.anchors.reset(batch.len),
@@ -725,20 +739,38 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             };
             batch.uniform &= batch.rate[i] == batch.rate[0];
             if kind != Kind::Contact {
-                let l = s.links[k];
-                let d = l.desc;
+                let l = &s.links[k];
+                let d = &l.desc;
                 let mut frame = d.frame;
                 frame.local_anchor_a -= ba.center;
                 frame.local_anchor_b -= bb.center;
+                let warm_scale = if l.cache.last_h > 0.0 && l.cache.last_h != rate.h {
+                    min_f32(rate.h / l.cache.last_h, 4.0)
+                } else {
+                    1.0
+                };
+                if let View::Spherical(j) = batch.data.view() {
+                    let linear = if !s.config.enable_warm_starting {
+                        Vec3::ZERO
+                    } else if warm_scale == 1.0 {
+                        l.cache.linear
+                    } else {
+                        (l.cache.linear * warm_scale).flush_subnormal()
+                    };
+                    j.isotropic =
+                        (i == 0 || j.isotropic) && isotropic(a.inv_i) && isotropic(b.inv_i);
+                    j.set_peak(i, breakage::Peak::new(d));
+                    if !j.prepare_spherical(i, &a, &b, base, frame, linear, d, rate.h) {
+                        batch.invalid[i] = true;
+                        batch.has_invalid = true;
+                        j.set(i, &Joint::default());
+                    }
+                    continue;
+                }
                 let mut joint = Joint::new(frame, d.kind);
                 joint.hertz = d.hertz;
                 joint.zeta = d.zeta;
                 if s.config.enable_warm_starting {
-                    let warm_scale = if l.cache.last_h > 0.0 && l.cache.last_h != rate.h {
-                        min_f32(rate.h / l.cache.last_h, 4.0)
-                    } else {
-                        1.0
-                    };
                     if warm_scale == 1.0 {
                         joint.linear = l.cache.linear;
                         joint.angular = l.cache.angular;
@@ -764,7 +796,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     ];
                 }
                 joint.prepare(base, &a, &b, rate.h);
-                let peak = breakage::Peak::new(&d);
+                let peak = breakage::Peak::new(d);
                 if !joint.spans.iter().all(|v| v.length_squared().is_finite())
                     || !joint.ra.length_squared().is_finite()
                     || !joint.rb.length_squared().is_finite()
@@ -787,12 +819,6 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                         j.joint[i] = joint;
                         j.a[i] = a.rotation;
                         j.b[i] = b.rotation;
-                    }
-                    View::Spherical(j) => {
-                        j.isotropic =
-                            (i == 0 || j.isotropic) && isotropic(a.inv_i) && isotropic(b.inv_i);
-                        j.set_peak(i, peak);
-                        j.set(i, &joint);
                     }
                     _ => return Err(BAD),
                 }
@@ -817,24 +843,6 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             };
             let ground = sa.body_type() != BodyType::Dynamic || sb.body_type() != BodyType::Dynamic;
             let soft = prep.soft[rate.steps as usize].ok_or(BAD)?[ground as usize];
-            // A mesh may promote from one to eight patches at the next tick.
-            // Pre-size both the retained Patch slots and their cold-column boxes
-            // so mid-run slab promotions perform zero heap allocations.
-            if (da.shape.is_concave() || db.shape.is_concave())
-                && let View::Contact(data) = batch.data.view()
-            {
-                if data.extra.len() < 7 {
-                    reserve(&mut data.extra, 7)?;
-                    while data.extra.len() < 7 {
-                        data.extra.push(Patch::default());
-                    }
-                }
-                for extra in &mut data.extra[..7] {
-                    if extra.cold.is_none() {
-                        extra.cold = Some(Box::default());
-                    }
-                }
-            }
             for (t, w) in s.contacts.warm(p).iter().enumerate() {
                 let m = broad.manifold(p.start + t);
                 let shapes = (da.shape.baked(), db.shape.baked());
@@ -859,6 +867,64 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                         flush_subnormal_f32(w.spin * warm_scale),
                     )
                 };
+                let id_a = da.local_transform.q == Quat::IDENTITY
+                    && da.local_transform.p == Vec3::ZERO
+                    && ba.center == Vec3::ZERO;
+                let id_b = db.local_transform.q == Quat::IDENTITY
+                    && db.local_transform.p == Vec3::ZERO
+                    && bb.center == Vec3::ZERO;
+                let paired = m.point_count == 4
+                    && (cap
+                        || corners
+                            && m.points
+                                .iter()
+                                .enumerate()
+                                .all(|(i, p)| p.feature_id.0 & 0xffff00ff == 0x100f0 + i as u32));
+                let rad_a = rolling_skin_radius(shapes.0);
+                let rad_b = rolling_skin_radius(shapes.1);
+                if !CUSTOM
+                    && p.count == 1
+                    && (1..=4).contains(&m.point_count)
+                    && id_a
+                    && id_b
+                    && pa.iso_inv_i >= 0.
+                    && pb.iso_inv_i >= 0.
+                    && restitution == 0.
+                    && !da.enable_hit_events
+                    && !db.enable_hit_events
+                    && da.rolling_resistance == 0.
+                    && db.rolling_resistance == 0.
+                    && w_roll == Vec3::ZERO
+                    && da.twist_resistance == 0.
+                    && db.twist_resistance == 0.
+                    && da.tangent_speed == db.tangent_speed
+                    && rad_a == 0.
+                    && rad_b == 0.
+                    && !matches!(
+                        shapes,
+                        (Shape3d::HalfSpace(_), _) | (_, Shape3d::HalfSpace(_))
+                    )
+                    && let View::Contact(data) = batch.data.view()
+                {
+                    finite(friction.is_finite())?;
+                    data.first.prepare_isotropic(
+                        i,
+                        m,
+                        &a,
+                        &b,
+                        base,
+                        pa.is_static,
+                        soft,
+                        friction,
+                        paired,
+                        &w.lambda,
+                        warm_scale,
+                        w_slide,
+                        w_spin,
+                        s.config.simd_mode,
+                    );
+                    continue;
+                }
                 let mut c = Contact {
                     normal: m.normal,
                     measure: da.enable_hit_events || db.enable_hit_events,
@@ -867,14 +933,9 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     rolling: max_f32(da.rolling_resistance, db.rolling_resistance),
                     twist: max_f32(da.twist_resistance, db.twist_resistance),
                     speed: da.tangent_speed - db.tangent_speed,
-                    rad_a: rolling_skin_radius(shapes.0),
-                    rad_b: rolling_skin_radius(shapes.1),
-                    paired: m.point_count == 4
-                        && (cap
-                            || corners
-                                && m.points.iter().enumerate().all(|(i, p)| {
-                                    p.feature_id.0 & 0xffff00ff == 0x100f0 + i as u32
-                                })),
+                    rad_a,
+                    rad_b,
+                    paired,
                     count: m.point_count as usize,
                     tangent: w_slide,
                     roll: w_roll,
@@ -888,12 +949,6 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     c.restitution = edit.restitution;
                 }
                 finite(c.friction.is_finite() && c.speed.is_finite())?;
-                let id_a = da.local_transform.q == Quat::IDENTITY
-                    && da.local_transform.p == Vec3::ZERO
-                    && ba.center == Vec3::ZERO;
-                let id_b = db.local_transform.q == Quat::IDENTITY
-                    && db.local_transform.p == Vec3::ZERO
-                    && bb.center == Vec3::ZERO;
                 let local = |d: &ShapeDesc3d, x: Vec3, center: Vec3, identity: bool| {
                     if identity {
                         x
@@ -969,7 +1024,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     } else {
                         while p.extra_len < t {
                             if p.extra.len() <= p.extra_len {
-                                p.extra.push(Patch::default());
+                                return Err(PhysicsError::CapacityExceeded);
                             }
                             // Extra manifolds may be absent even in live lanes.
                             p.extra[p.extra_len].reset(0);

@@ -43,6 +43,51 @@ impl<P: WorldPos3> Context<'_, P> {
     ) -> Res {
         let s = self.s;
         let cfg = s.config;
+        let rigid_only = !CUSTOM && !TREES;
+        #[cfg(feature = "articulation")]
+        let rigid_only = rigid_only && s.trees.is_empty();
+        if rigid_only && !cfg.enable_determinism_log && s.links.is_empty() {
+            let plan = &mut pack.statics;
+            let cached = plan.built;
+            if !cached {
+                plan.build(&self.prepared.topology, self.graph);
+            }
+            if plan.count > 0 {
+                self.profile.reused_solver_plan = cached;
+                self.profile.mark(4);
+                let groups = &mut plan.groups[..plan.count];
+                for_each_dense_chunk(
+                    groups,
+                    1,
+                    TaskKind::SolverGang,
+                    self.scheduler,
+                    |_, chunk| {
+                        for group in chunk {
+                            group.error = group
+                                .solve(
+                                    s,
+                                    self.broad,
+                                    self.prepared,
+                                    self.budget,
+                                    self.tracks,
+                                    self.combiners,
+                                    level,
+                                )
+                                .err();
+                        }
+                    },
+                )?;
+                if let Some(err) = groups.iter().find_map(|g| g.error) {
+                    return Err(err);
+                }
+                self.profile.mark(5);
+                self.read
+                    .resize(s.sets.awake_set.states.len() + 1, Default::default());
+                plan.store(s, self.read, self.tracks, self.events)?;
+                self.profile.mark(6);
+                return Ok(());
+            }
+        }
         if !CUSTOM && !TREES && self.tracks.offsets.is_empty() && !self.prepared.has_rotating {
             let plan = &mut pack.islands;
             let cached = plan.built;
@@ -87,27 +132,54 @@ impl<P: WorldPos3> Context<'_, P> {
                         states,
                     )?;
                 }
-                for g in groups.iter() {
-                    for (i, &index) in g.global.iter().enumerate() {
-                        states[index] = g.states[i];
-                        if cfg.enable_sleeping {
-                            self.read[index + 1].lin_vel = g.free[i];
+                // Destination order is dense. No worker writes another worker's
+                // state, sleep mirror or joint cache, even for interleaved islands.
+                for_each_dense_pair(
+                    states,
+                    &mut self.read[1..],
+                    128,
+                    TaskKind::SolverGang,
+                    self.scheduler,
+                    |start, dst, mirror| {
+                        for (i, (v, out)) in dst.iter_mut().zip(mirror).enumerate() {
+                            let (g, local) = plan.body_owner[start + i];
+                            *v = groups[g].states[local];
+                            if cfg.enable_sleeping {
+                                out.lin_vel = groups[g].free[local];
+                            }
                         }
+                    },
+                )?;
+                for_each_dense_pair(
+                    &mut s.links,
+                    &mut plan.joint_owner,
+                    128,
+                    TaskKind::SolverGang,
+                    self.scheduler,
+                    |_, links, owners| {
+                        for (link, owner) in links.iter_mut().zip(owners) {
+                            if let Some(g) = groups.get(owner.group) {
+                                owner.effects =
+                                    owner.slot.write(link, &g.spherical.items, &g.joints.items);
+                            }
+                        }
+                    },
+                )?;
+                if plan.joint_owner.iter().any(|owner| owner.effects) {
+                    for g in groups {
+                        let mut breakable = 0;
+                        for b in &mut g.spherical.items[..g.spherical.len] {
+                            breakable += b.breakable_lanes();
+                        }
+                        for b in &mut g.joints.items[..g.joints.len] {
+                            breakable += b.breakable_lanes();
+                        }
+                        if breakable > 0 {
+                            reserve(&mut self.events.broken_joints, breakable)?;
+                        }
+                        g.spherical.store_link_effects(s, self.events)?;
+                        g.joints.store_link_effects(s, self.events)?;
                     }
-                }
-                for g in groups {
-                    let mut breakable = 0usize;
-                    for b in &mut g.spherical.items[..g.spherical.len] {
-                        breakable += b.breakable_lanes();
-                    }
-                    for b in &mut g.joints.items[..g.joints.len] {
-                        breakable += b.breakable_lanes();
-                    }
-                    if breakable > 0 {
-                        reserve(&mut self.events.broken_joints, breakable)?;
-                    }
-                    g.spherical.store(s, self.events, &[])?;
-                    g.joints.store(s, self.events, &[])?;
                 }
                 let states = &mut s.sets.awake_set.states;
                 sanitize_parallel(states, self.scheduler, cfg.min_parallel_color_constraints)?;
@@ -514,16 +586,7 @@ impl<P: WorldPos3> Context<'_, P> {
                                     *out = *v;
                                 } else if has_anisotropic && moved_rot && r.rotating {
                                     let b = &sims[base + i];
-                                    let q = v.delta_rot * b.rotation;
-                                    let inv_i = if r.bits & 56 == 0 {
-                                        SymMat3::rotate_sym(Mat3::from_quat(q), r.local_inv_i)
-                                    } else {
-                                        b.world_inv_i(r.bits, q)
-                                    };
-                                    if inv_i != r.inv_i {
-                                        r.inv_i = inv_i;
-                                        r.angular = inv_i.mul_vec3(b.torque);
-                                        r.rot_epoch = rot_epoch;
+                                    if r.refresh_inertia(b, v, rot_epoch) {
                                         local_rotated = true;
                                     }
                                 }

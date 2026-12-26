@@ -1,6 +1,26 @@
 use super::*;
 
 impl Broad {
+    pub(in crate::world) fn sync_suppressed(&mut self, links: &[Link]) {
+        // Sleep retains a subset and body teardown swap-removes. Every insertion
+        // (including waking a slab) invalidates even if the net length is unchanged.
+        if self.link_order.len != links.len() {
+            self.link_order = Default::default();
+        }
+        if self.link_order.suppressed_dirty {
+            self.suppressed.clear();
+            self.suppressed.extend(
+                links
+                    .iter()
+                    .filter(|j| !j.desc.collide_connected)
+                    .map(|j| sorted(j.desc.body_a, j.desc.body_b)),
+            );
+            self.suppressed.sort_unstable();
+            self.link_order.len = links.len();
+            self.link_order.suppressed_dirty = false;
+        }
+    }
+
     #[inline(always)]
     pub(in crate::world) fn compact_keys(&mut self) {
         if self.dirty_keys {
@@ -327,15 +347,8 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             b.wake.clear();
             b.next.clear();
-            b.suppressed.clear();
-
             let s = &mut self.s;
-            for j in &s.links {
-                if !j.desc.collide_connected {
-                    b.suppressed.push(sorted(j.desc.body_a, j.desc.body_b));
-                }
-            }
-            b.suppressed.sort_unstable();
+            b.sync_suppressed(&s.links);
             let n = b.partition(b.candidates.len())?;
             if b.has_mesh_cache && b.mesh_cache_keys != b.candidates {
                 // Remap persistent TriMesh candidate caches by PairKey so candidate
@@ -509,7 +522,10 @@ impl<P: WorldPos3> World3dCore<P> {
             if !persistent && !s.contacts.pairs.is_sorted_by_key(|p| p.key) {
                 s.contacts.pairs.sort_unstable_by_key(|p| p.key);
             }
-            s.links.sort_unstable_by_key(|j| j.id);
+            if b.link_order.links_order_dirty {
+                s.links.sort_unstable_by_key(|j| j.id);
+                b.link_order.links_order_dirty = false;
+            }
             s.sensors.next.clear();
             s.sensors.passes.clear();
             if persistent {

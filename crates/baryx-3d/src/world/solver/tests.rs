@@ -478,3 +478,258 @@ fn spherical_kernel_and_parallel_store_preserve_cross_isa_and_thread_parity() {
         );
     }
 }
+
+#[test]
+fn isotropic_columns_match_general_prepare_bit_for_bit() {
+    fn bits(p: &Patch<4>) -> Vec<u32> {
+        let mut result = Vec::new();
+        let mut col = |c: Column<4>| result.extend(c.0.map(f32::to_bits));
+        for t in [p.normal, p.center_ra, p.center_rb, p.u] {
+            for c in t.0 {
+                col(c);
+            }
+        }
+        for c in [
+            p.tangent_u,
+            p.tangent_v,
+            p.base,
+            p.spin,
+            p.friction,
+            p.coupling[0],
+            p.coupling[1],
+            p.peak,
+            p.count,
+            p.paired,
+            p.tangent_mass_xx,
+            p.tangent_mass_xy,
+            p.tangent_mass_yy,
+            p.spin_mass,
+        ] {
+            col(c);
+        }
+        for pt in p.points {
+            for c in pt
+                .ra
+                .0
+                .into_iter()
+                .chain(pt.rb.0)
+                .chain([pt.arm, pt.mass, pt.lambda])
+            {
+                col(c);
+            }
+        }
+        if let Some(cold) = &p.cold {
+            for c in [
+                cold.balanced,
+                cold.soft_bias_rate,
+                cold.soft_mass_scale,
+                cold.soft_impulse_scale,
+            ] {
+                col(c);
+            }
+        }
+        result.extend(p.soft_scalar.map(f32::to_bits));
+        result.push(p.max_points as u32);
+        result.extend(
+            [
+                p.has_soft,
+                p.uniform_soft,
+                p.has_paired,
+                p.has_balanced,
+                p.resistance,
+                p.any_measure,
+                p.has_restitution,
+                p.has_skin_radius,
+                p.has_rolling,
+                p.has_twist,
+                p.has_speed,
+            ]
+            .map(u32::from),
+        );
+        result
+    }
+    let mut seed = 37u32;
+    let mut random = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) as f32 / 8388608. - 1.
+    };
+    let mut vector = || Vec3::new(random(), random(), random());
+    let mut direct = Patch::<4>::default();
+    let mut reference = Patch::<4>::default();
+    for round in 0..128 {
+        direct.reset(4);
+        reference.reset(4);
+        for i in 0..4 {
+            let count = 1 + (i + round) % 4;
+            let static_a = round % 2 == 0;
+            let balanced = round % 8 == 0;
+            let a = Rigid {
+                rotation: Quat::IDENTITY,
+                inv_mass: if static_a {
+                    Vec3::ZERO
+                } else {
+                    Vec3::splat(0.3)
+                },
+                inv_i: SymMat3::from_diagonal(Vec3::splat(if static_a { 0. } else { 1.7 })),
+                ..Default::default()
+            };
+            let b = Rigid {
+                rotation: if balanced {
+                    Quat::IDENTITY
+                } else {
+                    Quat::from_axis_angle(Vec3::X, vector().y)
+                },
+                inv_mass: Vec3::splat(0.75),
+                inv_i: SymMat3::from_diagonal(Vec3::splat(2.4)),
+                ..Default::default()
+            };
+            let mut m = Manifold3d {
+                point_count: count as u8,
+                normal: if balanced {
+                    Vec3::Y
+                } else {
+                    vector().normalize_or_zero()
+                },
+                ..Default::default()
+            };
+            let base = vector();
+            let soft = contact_softness(SolverConfig::default(), 1. / (60. + i as f32))
+                [usize::from(static_a)];
+            let scale = if round % 3 == 0 { 0.6 } else { 1. };
+            let paired = count == 4 && round % 3 != 1;
+            let lambda = [0.1, 0.2, 0.03, 0.5];
+            let mut c = Contact {
+                count,
+                normal: m.normal,
+                paired,
+                tangent: vector(),
+                spin: vector().x,
+                friction: 0.7,
+                ..Default::default()
+            };
+            for (k, p) in m.points_mut().iter_mut().enumerate() {
+                p.local_anchor_a = if balanced { Vec3::Y } else { vector() };
+                p.local_anchor_b = if balanced { -Vec3::Y } else { vector() };
+                c.points[k].local = [p.local_anchor_a, p.local_anchor_b];
+                c.points[k].lambda = flush_subnormal_f32(lambda[k] * scale);
+            }
+            let mode = [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto][round % 3];
+            direct.prepare_isotropic(
+                i, &m, &a, &b, base, static_a, soft, c.friction, paired, &lambda, scale, c.tangent,
+                c.spin, mode,
+            );
+            c.prepare(&a, &b, base, soft, static_a, a.inv_i.xx, b.inv_i.xx, mode);
+            reference.pack(i, &c);
+        }
+        assert_eq!(bits(&direct), bits(&reference), "round {round}");
+    }
+}
+
+#[test]
+fn static_dispatch_uses_fixed_owner_ranges_and_rejects_dynamic_pairs() {
+    let mut world = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            simd_mode: SimdMode::Scalar4,
+            enable_determinism_log: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ground = world.create_body(BodyDesc3d::static_at(-Vec3::Y)).unwrap();
+    world
+        .attach_shape(
+            ground,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(256., 1., 1.)).unwrap(),
+            )),
+        )
+        .unwrap();
+    for i in 0..65 {
+        let id = world
+            .create_body(BodyDesc3d::dynamic_at(Vec3::new(i as f32 * 2., 0.4, 0.)))
+            .unwrap();
+        world
+            .attach_shape(
+                id,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.4).unwrap())),
+            )
+            .unwrap();
+    }
+    world.step(1. / 60.).unwrap();
+    assert_eq!(world.solver.w4.statics.count, 2);
+    assert!(!world.solver.w4.planned);
+    let id = world
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(0., 1., 0.)))
+        .unwrap();
+    world
+        .attach_shape(
+            id,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.4).unwrap())),
+        )
+        .unwrap();
+    world.step(1. / 60.).unwrap();
+    assert_eq!(world.solver.w4.statics.count, 0);
+    assert!(world.solver.w4.planned);
+}
+
+#[test]
+fn link_order_and_suppression_survive_equal_length_replacement_and_restore() {
+    let mut w = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+    let fixed = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    let mut ids = Vec::new();
+    let mut joints = Vec::new();
+    for i in 0..4 {
+        let p = Vec3::X * (i as f32 * 3.);
+        let id = w.create_body(BodyDesc3d::dynamic_at(p)).unwrap();
+        w.attach_shape(
+            id,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.25).unwrap())),
+        )
+        .unwrap();
+        ids.push(id);
+        if i < 3 {
+            let frame = JointFrame3d {
+                local_anchor_a: p,
+                ..Default::default()
+            };
+            joints.push(
+                w.create_joint(JointDesc3d::spherical(fixed, id, frame))
+                    .unwrap(),
+            );
+        }
+    }
+    let check = |w: &mut World3d, expected: &[BodyId]| {
+        w.step(1. / 60.).unwrap();
+        assert!(w.broad.candidates.is_empty());
+        assert!(w.s.links.is_sorted_by_key(|j| j.id));
+        assert!(!w.broad.link_order.suppressed_dirty && !w.broad.link_order.links_order_dirty);
+        let mut pairs: Vec<_> = expected.iter().map(|&id| sorted(fixed, id)).collect();
+        pairs.sort_unstable();
+        assert_eq!(w.broad.suppressed, pairs);
+    };
+    check(&mut w, &ids[..3]);
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    w.set_joint_collide_connected(joints[1], true).unwrap();
+    check(&mut w, &[ids[0], ids[2]]);
+    w.destroy_joint(joints[0]).unwrap();
+    w.create_joint(JointDesc3d::spherical(
+        fixed,
+        ids[3],
+        JointFrame3d {
+            local_anchor_a: Vec3::X * 9.,
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    check(&mut w, &ids[2..]);
+    w.restore_snapshot(&snap).unwrap();
+    check(&mut w, &ids[..3]);
+    w.set_body_sleeping(ids[1], true).unwrap();
+    check(&mut w, &[ids[0], ids[2]]);
+    w.wake_body(ids[1]).unwrap();
+    check(&mut w, &ids[..3]);
+    w.destroy_body(ids[0]).unwrap();
+    check(&mut w, &ids[1..3]);
+}

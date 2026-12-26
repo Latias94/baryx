@@ -123,15 +123,8 @@ impl<P: WorldPos3> World3dCore<P> {
         self.s
             .links
             .retain(|l| ids.is_valid(l.id.index, l.id.generation));
-        self.broad.suppressed.clear();
-        for l in &self.s.links {
-            if !l.desc.collide_connected {
-                self.broad
-                    .suppressed
-                    .push(sorted(l.desc.body_a, l.desc.body_b));
-            }
-        }
-        self.broad.suppressed.sort_unstable();
+        self.broad.link_order = Default::default();
+        self.broad.sync_suppressed(&self.s.links);
         self.broad.relink = true;
         self.solver.invalidate_plan();
         Ok(())

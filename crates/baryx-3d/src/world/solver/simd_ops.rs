@@ -169,6 +169,75 @@ pub(super) trait StateIo<const W: usize> {
         wz: &[f32; W],
     );
 }
+// Scalar joint rows additionally need indexed access to individual poses.
+pub(super) trait LaneIo<const W: usize>: StateIo<W> {
+    fn lane(&self, i: usize) -> BodyState3d;
+    fn put(&mut self, i: usize, state: BodyState3d);
+}
+impl<const W: usize> LaneIo<W> for [BodyState3d; W] {
+    fn lane(&self, i: usize) -> BodyState3d {
+        self[i]
+    }
+    fn put(&mut self, i: usize, state: BodyState3d) {
+        self[i] = state;
+    }
+}
+
+// The two indexed views borrow the same worker-local slice. Cell lets each
+// scatter update just its dynamic lanes, without aliasing mutable references.
+pub(super) struct LocalIo<'a, const W: usize> {
+    pub(super) states: &'a [::core::cell::Cell<BodyState3d>],
+    pub(super) indices: [u32; W],
+}
+impl<const W: usize> LaneIo<W> for LocalIo<'_, W> {
+    #[inline(always)]
+    fn lane(&self, i: usize) -> BodyState3d {
+        let id = self.indices[i];
+        if is_dynamic_state(id) {
+            self.states[decode_state_index(id)].get()
+        } else {
+            BodyState3d::default()
+        }
+    }
+    #[inline(always)]
+    fn put(&mut self, i: usize, state: BodyState3d) {
+        let id = self.indices[i];
+        if is_dynamic_state(id) {
+            self.states[decode_state_index(id)].set(state);
+        }
+    }
+}
+impl<const W: usize> StateIo<W> for LocalIo<'_, W> {
+    #[inline(always)]
+    fn visit_states(&self, mut f: impl FnMut(usize, &BodyState3d)) {
+        for i in 0..W {
+            f(i, &self.lane(i));
+        }
+    }
+    #[inline(always)]
+    fn scatter_velocities(
+        &mut self,
+        active: &[bool; W],
+        all_active: bool,
+        vx: &[f32; W],
+        vy: &[f32; W],
+        vz: &[f32; W],
+        wx: &[f32; W],
+        wy: &[f32; W],
+        wz: &[f32; W],
+    ) {
+        for i in 0..W {
+            let id = self.indices[i];
+            if (all_active || active[i]) && is_dynamic_state(id) {
+                let cell = &self.states[decode_state_index(id)];
+                let mut v = cell.get();
+                v.lin_vel = Vec3::new(vx[i], vy[i], vz[i]);
+                v.ang_vel = Vec3::new(wx[i], wy[i], wz[i]);
+                cell.set(v);
+            }
+        }
+    }
+}
 impl<const W: usize> StateIo<W> for [BodyState3d; W] {
     #[inline(always)]
     fn visit_states(&self, mut f: impl FnMut(usize, &BodyState3d)) {

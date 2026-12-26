@@ -86,6 +86,8 @@ impl<P: WorldPos3> World3dCore<P> {
         let reuse =
             topology.refresh(s, self.broad.persistent_contacts)? && cacheable && !self.broad.relink;
         if !reuse {
+            self.solver.w4.statics.built = false;
+            self.solver.w8.statics.built = false;
             self.solver.w4.islands.built = false;
             self.solver.w8.islands.built = false;
             self.solver.w4.planned = false;

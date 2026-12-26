@@ -118,6 +118,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let (i, g) = Arc::make_mut(&mut self.s.ids).joint.try_alloc()?;
         let id = JointId::from_raw(i, g);
         self.broad.relink = true;
+        self.broad.link_order = Default::default();
         self.s.links.push(Link {
             id,
             desc: d,
@@ -147,6 +148,7 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Retire a joint.
     pub fn destroy_joint(&mut self, id: JointId) -> Res {
         let i = self.joint_index(id)?;
+        self.broad.link_order = Default::default();
         let j = self.s.links.swap_remove(i);
         self.unlink(j.desc.body_a, j.desc.body_b);
         Arc::make_mut(&mut self.s.ids)
@@ -164,6 +166,7 @@ impl<P: WorldPos3> World3dCore<P> {
             self.wake_body(d.body_a)?;
             self.wake_body(d.body_b)?;
             self.s.links[i].desc.collide_connected = v;
+            self.broad.link_order.suppressed_dirty = true;
             self.broad.relink = true;
             self.solver.invalidate_plan();
         }

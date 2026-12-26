@@ -100,6 +100,89 @@ pub(super) fn contact_softness(config: SolverConfig, h: f32) -> [Softness; 2] {
         Softness::from_hertz_zeta_with_cap(hz * config.static_hertz_multiplier, zeta, h, 0.25),
     ]
 }
+#[inline]
+pub(super) fn centroid(
+    n: Vec3,
+    mut ra: Vec3,
+    mut rb: Vec3,
+    sum: f32,
+    count: usize,
+) -> (Vec3, Vec3) {
+    ra = ra * (1.0 / sum);
+    rb = rb * (1.0 / sum);
+    // A clipped face translated along a plane can lose a few ulps when its
+    // local anchors are reconstructed. Remove only roundoff-scale moments.
+    if count == 4 {
+        let centered = |r: Vec3| {
+            let axial = n * n.dot(r);
+            if (r - axial).length_squared()
+                <= 64.0 * f32::EPSILON * f32::EPSILON * r.length_squared()
+            {
+                axial
+            } else {
+                r
+            }
+        };
+        ra = centered(ra);
+        rb = centered(rb);
+    }
+    (ra, rb)
+}
+#[inline]
+pub(super) fn lever_arms(
+    n: Vec3,
+    ra: Vec3,
+    rb: Vec3,
+    count: usize,
+    mode: SimdMode,
+    point: impl Fn(usize) -> (Vec3, Vec3),
+) -> [f32; 4] {
+    if count <= 1 {
+        return [0.; 4];
+    }
+    // Measure in-plane lever arm from the contact centroid using the
+    // smaller-magnitude endpoint so distant static COMs avoid cancellation.
+    let use_a = ra.length_squared() <= rb.length_squared();
+    let mut sq = [0.0f32; 4];
+    for (k, value) in sq.iter_mut().enumerate().take(count) {
+        let (x, y) = point(k);
+        let d = if use_a { x - ra } else { y - rb };
+        let planar = d - n * n.dot(d);
+        *value = planar.length_squared();
+    }
+    struct Sqrt4([f32; 4]);
+    impl Simd4Dispatch for Sqrt4 {
+        type Output = [f32; 4];
+        #[inline(always)]
+        fn call<S: Simd4>(self, s: S) -> [f32; 4] {
+            let mut out = [0.0f32; 4];
+            s.store_f32s(s.sqrt(s.load_f32s(&self.0)), &mut out);
+            out
+        }
+    }
+    dispatch_simd4(mode, Sqrt4(sq))
+}
+#[inline]
+pub(super) fn project_range(p: Vec3, m: SymMat2, n: Vec3, u: Vec3, v: Vec3) -> Vec3 {
+    let p = project(p, n);
+    if p == Vec3::ZERO {
+        return p;
+    }
+    let [a, b, d] = [m.xx, m.xy, m.yy].map(f64::from);
+    let trace = a + d;
+    if trace <= 0. {
+        return Vec3::ZERO;
+    }
+    // The equilibrated 2x2 determinant is 1 - b*b/(a*d).
+    if a * d - b * b > 32. * f32::EPSILON as f64 * a * d {
+        return p;
+    }
+    // For rank one M / tr(M) is the projector onto the free axis.
+    let x = f64::from(u.dot(p));
+    let y = f64::from(v.dot(p));
+    (u * (((a * x + b * y) / trace) as f32) + v * (((b * x + d * y) / trace) as f32))
+        .flush_subnormal()
+}
 impl Contact {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare(
@@ -186,52 +269,14 @@ impl Contact {
                 }
             }
         }
-        ra = ra * (1.0 / sum);
-        rb = rb * (1.0 / sum);
-        // A clipped face translated along a plane can lose a few ulps when its
-        // local anchors are reconstructed. Remove only roundoff-scale moments.
-        if self.count == 4 {
-            let centered = |r: Vec3| {
-                let axial = n * n.dot(r);
-                if (r - axial).length_squared()
-                    <= 64.0 * f32::EPSILON * f32::EPSILON * r.length_squared()
-                {
-                    axial
-                } else {
-                    r
-                }
-            };
-            ra = centered(ra);
-            rb = centered(rb);
-        }
+        let (ra, rb) = centroid(n, ra, rb, sum, self.count);
         self.center.ra = ra;
         self.center.rb = rb;
-        if self.count > 1 {
-            // Measure in-plane lever arm from the contact centroid using the
-            // smaller-magnitude endpoint so distant static COMs avoid cancellation.
-            let use_a = ra.length_squared() <= rb.length_squared();
-            let mut sq = [0.0f32; 4];
-            for (k, p) in self.points[..self.count].iter().enumerate() {
-                let d = if use_a { p.ra - ra } else { p.rb - rb };
-                let planar = d - n * n.dot(d);
-                sq[k] = planar.length_squared();
-            }
-            struct Sqrt4([f32; 4]);
-            impl Simd4Dispatch for Sqrt4 {
-                type Output = [f32; 4];
-                #[inline(always)]
-                fn call<S: Simd4>(self, s: S) -> [f32; 4] {
-                    let mut out = [0.0f32; 4];
-                    s.store_f32s(s.sqrt(s.load_f32s(&self.0)), &mut out);
-                    out
-                }
-            }
-            let arms = dispatch_simd4(mode, Sqrt4(sq));
-            for (k, p) in self.points[..self.count].iter_mut().enumerate() {
-                p.arm = arms[k];
-            }
-        } else if self.count == 1 {
-            self.points[0].arm = 0.0;
+        let arms = lever_arms(n, ra, rb, self.count, mode, |i| {
+            (self.points[i].ra, self.points[i].rb)
+        });
+        for (p, arm) in self.points[..self.count].iter_mut().zip(arms) {
+            p.arm = arm;
         }
         // Preserve the extrusion axis exactly for planar motion. Conveyor speed
         // uses the same world tangent when endpoints are exchanged.
@@ -255,30 +300,9 @@ impl Contact {
             }
         }
         self.refresh_plane_mass(a, b, static_a, iso_a, iso_b);
-        let project_range = |p: Vec3, m: SymMat2| {
-            let p = project(p, n);
-            if p == Vec3::ZERO {
-                return p;
-            }
-            let [a, b, d] = [m.xx, m.xy, m.yy].map(f64::from);
-            let trace = a + d;
-            if trace <= 0. {
-                return Vec3::ZERO;
-            }
-            // The equilibrated 2x2 determinant is 1 - b*b/(a*d).
-            if a * d - b * b > 32. * f32::EPSILON as f64 * a * d {
-                return p;
-            }
-            // For rank one M / tr(M) is the projector onto the free axis.
-            let x = f64::from(self.u.dot(p));
-            let y = f64::from(self.v.dot(p));
-            (self.u * (((a * x + b * y) / trace) as f32)
-                + self.v * (((b * x + d * y) / trace) as f32))
-                .flush_subnormal()
-        };
-        self.tangent = project_range(self.tangent, self.tangent_mass);
+        self.tangent = project_range(self.tangent, self.tangent_mass, n, self.u, self.v);
         if self.rolling > 0. || self.roll != Vec3::ZERO {
-            self.roll = project_range(self.roll, self.roll_mass);
+            self.roll = project_range(self.roll, self.roll_mass, n, self.u, self.v);
         }
         if self.spin_mass == 0. {
             self.spin = 0.;

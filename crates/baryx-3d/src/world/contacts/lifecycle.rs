@@ -194,7 +194,10 @@ impl<P: WorldPos3> World3dCore<P> {
                 .add(Pair { start: 0, ..p }, slab.contacts.warm(&p));
         }
         self.s.contacts.mutated = true;
-        self.s.links.extend_from_slice(&slab.joints);
+        if !slab.joints.is_empty() {
+            self.broad.link_order = Default::default();
+            self.s.links.extend_from_slice(&slab.joints);
+        }
         if Arc::strong_count(&slab) == 1 && self.pools.sleep.len() < self.pools.sleep.capacity() {
             self.pools.sleep.push(slab);
         }

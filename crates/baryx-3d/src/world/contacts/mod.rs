@@ -480,8 +480,24 @@ impl Default for FinalizeProxy {
     }
 }
 
+pub(super) struct LinkOrder {
+    pub suppressed_dirty: bool,
+    pub links_order_dirty: bool,
+    pub len: usize,
+}
+impl Default for LinkOrder {
+    fn default() -> Self {
+        Self {
+            suppressed_dirty: true,
+            links_order_dirty: true,
+            len: 0,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Broad {
+    pub link_order: LinkOrder,
     pub contact_index: ContactIndex,
     pub sleep_graph: PersistentIslandGraph,
     pub sleep_nodes: Vec<u32>,

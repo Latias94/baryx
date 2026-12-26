@@ -364,6 +364,186 @@ impl<const W: usize> Patch<W> {
             self.pack(i, &Contact::default());
         }
     }
+    #[inline]
+    fn pack_soft(&mut self, i: usize, count: usize, soft: Softness) {
+        if count > 0 {
+            let soft_arr = [soft.bias_rate, soft.mass_scale, soft.impulse_scale];
+            if !self.has_soft {
+                self.soft_scalar = soft_arr;
+                self.has_soft = true;
+            } else if self.uniform_soft && soft_arr != self.soft_scalar {
+                let cold = self.cold.get_or_insert_with(Box::default);
+                cold.soft_bias_rate = Column([self.soft_scalar[0]; W]);
+                cold.soft_mass_scale = Column([self.soft_scalar[1]; W]);
+                cold.soft_impulse_scale = Column([self.soft_scalar[2]; W]);
+                cold.soft_bias_rate.0[i] = soft_arr[0];
+                cold.soft_mass_scale.0[i] = soft_arr[1];
+                cold.soft_impulse_scale.0[i] = soft_arr[2];
+                self.uniform_soft = false;
+            } else if !self.uniform_soft {
+                let cold = self.cold.get_or_insert_with(Box::default);
+                cold.soft_bias_rate.0[i] = soft_arr[0];
+                cold.soft_mass_scale.0[i] = soft_arr[1];
+                cold.soft_impulse_scale.0[i] = soft_arr[2];
+            }
+        } else if !self.uniform_soft
+            && let Some(cold) = self.cold.as_deref_mut()
+        {
+            cold.soft_bias_rate.0[i] = 0.;
+            cold.soft_mass_scale.0[i] = 0.;
+            cold.soft_impulse_scale.0[i] = 0.;
+        }
+    }
+
+    // No material overrides, rolling, restitution, hit sampling or local frame
+    // conversion. Emit normal rows directly and keep only arms for the centroid.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_isotropic(
+        &mut self,
+        i: usize,
+        m: &Manifold3d,
+        a: &Rigid,
+        b: &Rigid,
+        base: Vec3,
+        static_a: bool,
+        soft: Softness,
+        friction: f32,
+        paired: bool,
+        lambda: &[f32; 4],
+        scale: f32,
+        slide: Vec3,
+        spin: f32,
+        mode: SimdMode,
+    ) {
+        let n = m.normal;
+        let count = m.point_count as usize;
+        let base = n.dot(base);
+        let (ia, ib) = (a.inv_i.xx, b.inv_i.xx);
+        let linear_mass = if static_a {
+            b.inv_mass
+        } else {
+            a.inv_mass + b.inv_mass
+        };
+        let linear = n.dot(product(n, linear_mass));
+        let mut arms = [(Vec3::ZERO, Vec3::ZERO); 4];
+        let (mut ra, mut rb, mut sum) = (Vec3::ZERO, Vec3::ZERO, 0.);
+        let mut previous = (Vec3::ZERO, Vec3::ZERO);
+        let rot_a = a.rotation != Quat::IDENTITY;
+        let rot_b = b.rotation != Quat::IDENTITY;
+        for (k, p) in m.points().iter().enumerate() {
+            let x = if rot_a {
+                a.rotation.rotate(p.local_anchor_a)
+            } else {
+                p.local_anchor_a
+            };
+            let y = if rot_b {
+                b.rotation.rotate(p.local_anchor_b)
+            } else {
+                p.local_anchor_b
+            };
+            arms[k] = (x, y);
+            let gap = base + n.dot(y - x);
+            let weight = if gap > 0. {
+                1. / (1. + gap * 1000.)
+            } else {
+                1.
+            };
+            sum += weight;
+            ra += x * weight;
+            rb += y * weight;
+            let u = if static_a { Vec3::ZERO } else { x.cross(n) };
+            let v = y.cross(n);
+            let response = |ua: Vec3, vb: Vec3| {
+                if static_a {
+                    linear + vb.dot(v * ib)
+                } else {
+                    linear + ua.dot(u * ia) + vb.dot(v * ib)
+                }
+            };
+            let diag = response(u, v);
+            let mass = if paired {
+                if k % 2 == 0 {
+                    previous = (u, v);
+                } else {
+                    self.coupling[k / 2].0[i] = response(previous.0, previous.1);
+                }
+                if diag > 0. && diag.is_finite() {
+                    diag
+                } else {
+                    0.
+                }
+            } else {
+                inv(diag)
+            };
+            let dst = &mut self.points[k];
+            dst.ra.set(i, x);
+            dst.rb.set(i, y);
+            dst.mass.0[i] = mass;
+            dst.lambda.0[i] = if mass == 0. {
+                0.
+            } else if scale == 1. {
+                lambda[k]
+            } else {
+                flush_subnormal_f32(lambda[k] * scale)
+            };
+        }
+        for dst in &mut self.points[count..] {
+            dst.ra.set(i, Vec3::ZERO);
+            dst.rb.set(i, Vec3::ZERO);
+            dst.mass.0[i] = 0.;
+            dst.lambda.0[i] = 0.;
+        }
+        let (ra, rb) = centroid(n, ra, rb, sum, count);
+        let lengths = lever_arms(n, ra, rb, count, mode, |k| arms[k]);
+        for (dst, arm) in self.points.iter_mut().zip(lengths) {
+            dst.arm.0[i] = arm;
+        }
+        let u = if n.z == 0. {
+            Vec3::new(n.y, -n.x, 0.)
+        } else {
+            build_orthonormal_basis(n).0
+        };
+        let v = n.cross(u).flush_subnormal();
+        let tm = plane_mass(u, v, |x| {
+            let mut t = product(x, linear_mass);
+            if !static_a {
+                t += (ra.cross(x) * ia).cross(ra);
+            }
+            t + (rb.cross(x) * ib).cross(rb)
+        });
+        let tangent = project_range(slide, tm, n, u, v);
+        let spin_mass = inv(n.dot(n * if static_a { ib } else { ia + ib }));
+        let spin = if spin_mass == 0. { 0. } else { spin };
+        self.spin_mass.0[i] = spin_mass;
+        self.spin.0[i] = spin;
+        self.resistance |= spin != 0. || (count > 1 && friction > 0.);
+        self.normal.set(i, n);
+        self.base.0[i] = base;
+        self.friction.0[i] = friction;
+        self.peak.0[i] = 0.;
+        self.count.0[i] = count as f32;
+        self.max_points = self.max_points.max(count);
+        self.u.set(i, u);
+        self.tangent_u.0[i] = flush_subnormal_f32(u.dot(tangent));
+        self.tangent_v.0[i] = flush_subnormal_f32(v.dot(tangent));
+        self.tangent_mass_xx.0[i] = tm.xx;
+        self.tangent_mass_xy.0[i] = tm.xy;
+        self.tangent_mass_yy.0[i] = tm.yy;
+        self.center_ra.set(i, ra);
+        self.center_rb.set(i, rb);
+        self.pack_soft(i, count, soft);
+        if paired {
+            self.has_paired = true;
+            self.paired.0[i] = 1.;
+            if linear > 0.
+                && (static_a || ra.cross(n) * ia == Vec3::ZERO)
+                && rb.cross(n) * ib == Vec3::ZERO
+            {
+                self.has_balanced = true;
+                self.cold.get_or_insert_with(Box::default).balanced.0[i] = 1.;
+            }
+        }
+    }
     pub(super) fn pack(&mut self, i: usize, c: &Contact) {
         self.peak.0[i] = 0.;
         self.friction.0[i] = c.friction;
@@ -425,33 +605,7 @@ impl<const W: usize> Patch<W> {
         let patch_twist = c.count > 1 && c.friction > 0.;
         self.resistance |= rolling || c.twist != 0. || c.spin != 0. || patch_twist;
         self.pack_mass(i, c);
-        if c.count > 0 {
-            let soft_arr = [c.soft.bias_rate, c.soft.mass_scale, c.soft.impulse_scale];
-            if !self.has_soft {
-                self.soft_scalar = soft_arr;
-                self.has_soft = true;
-            } else if self.uniform_soft && soft_arr != self.soft_scalar {
-                let cold = self.cold.get_or_insert_with(Box::default);
-                cold.soft_bias_rate = Column([self.soft_scalar[0]; W]);
-                cold.soft_mass_scale = Column([self.soft_scalar[1]; W]);
-                cold.soft_impulse_scale = Column([self.soft_scalar[2]; W]);
-                cold.soft_bias_rate.0[i] = soft_arr[0];
-                cold.soft_mass_scale.0[i] = soft_arr[1];
-                cold.soft_impulse_scale.0[i] = soft_arr[2];
-                self.uniform_soft = false;
-            } else if !self.uniform_soft {
-                let cold = self.cold.get_or_insert_with(Box::default);
-                cold.soft_bias_rate.0[i] = soft_arr[0];
-                cold.soft_mass_scale.0[i] = soft_arr[1];
-                cold.soft_impulse_scale.0[i] = soft_arr[2];
-            }
-        } else if !self.uniform_soft
-            && let Some(cold) = self.cold.as_deref_mut()
-        {
-            cold.soft_bias_rate.0[i] = 0.;
-            cold.soft_mass_scale.0[i] = 0.;
-            cold.soft_impulse_scale.0[i] = 0.;
-        }
+        self.pack_soft(i, c.count, c.soft);
         self.normal.set(i, c.normal);
         self.u.set(i, c.u);
         self.tangent_u.0[i] = flush_subnormal_f32(c.u.dot(c.tangent));

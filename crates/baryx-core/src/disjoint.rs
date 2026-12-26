@@ -1316,6 +1316,9 @@ pub(crate) mod resident {
                 }
                 spin_loop();
             }
+            if spins == SHORT_SPINS {
+                thread::yield_now();
+            }
             let mut guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
             self.parked.fetch_add(1, Ordering::SeqCst);
             loop {
@@ -1336,13 +1339,27 @@ pub(crate) mod resident {
     struct Stage<'a>(&'a Callback<'a>);
     struct GangShared<'a> {
         workers: usize,
+        spins: usize,
         start: &'a Signal,
         remaining: &'a Signal,
         stage: AtomicPtr<()>,
         aborted: AtomicBool,
         done: AtomicBool,
     }
-    const SPINS: usize = if cfg!(miri) { 0 } else { 4096 };
+    const SHORT_SPINS: usize = 64;
+    fn spin_budget(count: usize) -> usize {
+        if cfg!(miri) {
+            0
+        } else if count
+            > thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(usize::MAX)
+        {
+            SHORT_SPINS
+        } else {
+            4096
+        }
+    }
 
     struct Arrival<'a> {
         gang: &'a GangShared<'a>,
@@ -1360,7 +1377,7 @@ pub(crate) mod resident {
                 g.remaining.notify();
             }
             if self.owner {
-                g.remaining.wait(SPINS, |n| n != 0);
+                g.remaining.wait(g.spins, |n| n != 0);
                 g.stage.store(core::ptr::null_mut(), Ordering::Release);
             }
         }
@@ -1380,7 +1397,7 @@ pub(crate) mod resident {
         fn help(&self, worker: usize) {
             let mut seen = 0;
             loop {
-                seen = self.start.wait(SPINS, |epoch| epoch == seen);
+                seen = self.start.wait(self.spins, |epoch| epoch == seen);
                 if self.done.load(Ordering::Acquire) {
                     return;
                 }
@@ -1447,6 +1464,7 @@ pub(crate) mod resident {
     struct Shared {
         // Short dispatches signal and join only participating helpers.
         ready: [Signal; super::MAX_WORKERS],
+        spins: usize,
         gang_signals: [Signal; 2],
         booted: Signal,
         remaining: Signal,
@@ -1499,12 +1517,10 @@ pub(crate) mod resident {
             if let Some(job) = unsafe { *shared.job.get() } {
                 // Adjacent solver colors arrive in bursts. Bound spinning so an
                 // idle pool returns to sleep after the last color.
-                spins = if cfg!(miri) {
-                    0
-                } else if job.solver {
-                    4096
+                spins = if job.solver {
+                    shared.spins
                 } else {
-                    480
+                    shared.spins.min(480)
                 };
                 execute(worker, shared, job);
             }
@@ -1516,7 +1532,10 @@ pub(crate) mod resident {
     impl Pool {
         pub(crate) fn new(count: usize) -> Self {
             let count = count.clamp(1, super::MAX_WORKERS);
-            let shared = Arc::new(Shared::default());
+            let shared = Arc::new(Shared {
+                spins: spin_budget(count),
+                ..Default::default()
+            });
             // Pre-initialize all resident OS mutex/condvar boxes (e.g., macOS OnceBox)
             // before returning so steady-state solver steps never allocate on contention.
             for park in &shared.gang_signals {
@@ -1592,6 +1611,7 @@ pub(crate) mod resident {
             let [start, remaining] = &self.shared.gang_signals;
             start.value.store(0, Ordering::Relaxed);
             let gang = GangShared {
+                spins: self.shared.spins,
                 workers,
                 start,
                 remaining,
@@ -1642,12 +1662,10 @@ pub(crate) mod resident {
                 ready.notify();
             }
             let result = catch_unwind(AssertUnwindSafe(owner));
-            let wait_spins = if cfg!(miri) {
-                0
-            } else if solver {
-                4096
+            let wait_spins = if solver {
+                shared.spins
             } else {
-                480
+                shared.spins.min(480)
             };
             shared.remaining.wait(wait_spins, |v| v != 0);
             // SAFETY: Acquire of zero joins the release sequence of every helper.
