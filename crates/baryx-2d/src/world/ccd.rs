@@ -166,7 +166,6 @@ impl World2d {
             let s = &self.shapes[leaf.leaf_id as usize];
             let i = s.body_id.index as usize;
             if !s.alive
-                || s.is_sensor
                 || !self
                     .body_slots
                     .get(i)
@@ -187,7 +186,7 @@ impl World2d {
                 .query_aabb_with(swept, s.filter, self.config.simd_mode, |other| {
                     let o = &self.shapes[other as usize];
                     let j = o.body_id.index as usize;
-                    if !o.is_sensor
+                    if !(s.is_sensor && o.is_sensor)
                         && !self.ignored.contains(s.body_id, o.body_id)
                         && !self.bodies[j].awake
                         && self
@@ -248,9 +247,6 @@ impl World2d {
         let (mut kin_pad, mut dynamic_pad) = (0., 0.);
         for leaf in &self.awake_leaves_scratch {
             let s = &self.shapes[leaf.leaf_id as usize];
-            if s.is_sensor {
-                continue;
-            }
             let i = s.body_id.index as usize;
             let (st, travel) = self.motion(i);
             let pad = st.delta_pos.length()
@@ -258,9 +254,12 @@ impl World2d {
             if is_dynamic_state(self.solver_scratch.body_to_encoded[i]) {
                 dynamic_pad = max_f32(dynamic_pad, pad);
             } else if pad > 0. {
-                let area = bounds(s.aabb, self.bodies[i].world_center, st.delta_pos, travel);
-                region = Some(region.map_or(area, |r| r.union(area)));
+                // Sensor motion expands relative queries but cannot carry solids.
                 kin_pad = max_f32(kin_pad, pad);
+                if !s.is_sensor {
+                    let area = bounds(s.aabb, self.bodies[i].world_center, st.delta_pos, travel);
+                    region = Some(region.map_or(area, |r| r.union(area)));
+                }
             }
         }
         self.sweep_blocked.clear();
@@ -325,20 +324,28 @@ impl World2d {
             if self.sweep_blocked[i] || self.sweep_blocked[j] != hit.frozen_target {
                 continue;
             }
+            let enc = self.solver_scratch.body_to_encoded[i];
+            if !is_dynamic_state(enc) {
+                continue;
+            }
             let Some(hit) = self.accept_impact(hit, hooks)? else {
                 continue;
             };
             self.sweep_blocked[i] = true;
-            let slot = decode_state_index(self.solver_scratch.body_to_encoded[i]);
+            let slot = decode_state_index(enc);
             let mut st = self.solver_scratch.awake_states[slot];
             let t = hit.hit.fraction;
             self.final_solid_time[i] = min_f32(self.final_solid_time[i], t);
             let free = st.delta_pos;
             clamp_pose(&mut st, t);
             let mut target = self.motion(j).0;
-            if let Some((impulse, approach)) =
-                hit.apply(&self.bodies[i], &mut st, &self.bodies[j], &mut target)
-            {
+            if let Some((impulse, approach)) = hit.apply(
+                &self.bodies[i],
+                &mut st,
+                &self.bodies[j],
+                &mut target,
+                self.config.restitution_threshold,
+            ) {
                 self.record_ccd_contact(hit, impulse, approach);
             }
             if self
@@ -404,7 +411,7 @@ impl World2d {
                 self.follow_support(i, &mut st, hit, free, &opt)?;
             }
             self.solver_scratch.awake_states[slot] = st;
-            if bullets > 1 && t < 1. {
+            if bullets > 0 && t < 1. {
                 let mut hits = core::mem::take(&mut self.sweep_hits);
                 let old_len = hits.len();
                 let opt = SweepOptions {
@@ -780,10 +787,17 @@ impl World2d {
             let q = state.delta_rot * body.transform.q * target.local_transform.q;
             let p = body.world_center + state.delta_pos + q.rotate(arm(target, body));
             let bounds = target.shape.compute_aabb(Transform2 { p, q });
-            let mut recast = |id| {
+            let recast = |id| {
                 let moving = &self.shapes[id as usize];
                 let i = moving.body_id.index as usize;
-                if moving.is_sensor {
+                if moving.is_sensor
+                    || self.sweep_blocked[i]
+                    || !is_dynamic_state(self.solver_scratch.body_to_encoded[i])
+                    || !self
+                        .body_slots
+                        .get(i)
+                        .is_some_and(|slot| slot.flags() & body_flags::IS_BULLET != 0)
+                {
                     return;
                 }
                 let st = self.motion(i).0;
@@ -802,18 +816,6 @@ impl World2d {
                     hits.push(hit);
                 }
             };
-            self.static_bvh.query_aabb_with(
-                Aabb2::new(bounds.min - opt.pad, bounds.max + opt.pad),
-                target.filter,
-                self.config.simd_mode,
-                &mut recast,
-            );
-            self.sleeping_bvh.query_aabb_with(
-                Aabb2::new(bounds.min - opt.pad, bounds.max + opt.pad),
-                target.filter,
-                self.config.simd_mode,
-                &mut recast,
-            );
             self.awake_bvh.query_aabb_with(
                 Aabb2::new(bounds.min - opt.pad, bounds.max + opt.pad),
                 target.filter,
@@ -849,7 +851,7 @@ impl World2d {
             if !moving.alive {
                 continue;
             }
-            if moving.is_sensor && (sensor_hits.is_none() || (!opt.bullet && !opt.fast_static)) {
+            if moving.is_sensor && sensor_hits.is_none() {
                 continue;
             }
             let sweep = path.fixture(id, moving, &body);
@@ -877,7 +879,13 @@ impl World2d {
                 }
                 if moving.is_sensor ^ candidate.is_sensor {
                     if let Some(sh_out) = sensor_hits.as_deref_mut()
-                        && (opt.bullet || opt.fast_static)
+                        && (opt.bullet
+                            || opt.fast_static
+                            || (self
+                                .body_slots
+                                .get(i)
+                                .is_some_and(|slot| slot.body_type() == BodyType::Kinematic)
+                                && (st.delta_pos != Vec2::ZERO || st.signed_angle != 0.)))
                         && let Some(sh) = self.sensor_sweep_hit(idx, sweep, other, opt)
                     {
                         sh_out.push(sh);
@@ -1049,9 +1057,13 @@ impl World2d {
             elapsed += t * (1. - elapsed);
             let j = self.shapes[impact.surface.index as usize].body_id.index as usize;
             let mut target = self.motion(j).0;
-            if let Some((impulse, approach)) =
-                impact.apply(&self.bodies[i], st, &self.bodies[j], &mut target)
-            {
+            if let Some((impulse, approach)) = impact.apply(
+                &self.bodies[i],
+                st,
+                &self.bodies[j],
+                &mut target,
+                self.config.restitution_threshold,
+            ) {
                 self.record_ccd_contact(impact, impulse, approach);
             }
             if delta.dot(impact.hit.contact_normal) < 0. {
@@ -1398,6 +1410,7 @@ impl Impact {
         sa: &mut BodyState2d,
         b: &BodyData2d,
         sb: &mut BodyState2d,
+        threshold: f32,
     ) -> Option<(f32, f32)> {
         let n = self.hit.contact_normal;
         let (r, rt) = (self.arm, self.target_arm);
@@ -1416,7 +1429,12 @@ impl Impact {
         };
         let vn = speed(sa, sb).dot(n);
         if vn < 0. && mass(n) > 0. {
-            let impulse = -(1. + self.material.restitution) * vn / mass(n);
+            let e = if -vn >= threshold {
+                self.material.restitution
+            } else {
+                0.
+            };
+            let impulse = -(1. + e) * vn / mass(n);
             apply(sa, sb, n, impulse);
             let tangent = Vec2::new(n.y, -n.x);
             let limit = self.material.friction * impulse;

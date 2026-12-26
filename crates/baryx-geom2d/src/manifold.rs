@@ -1488,6 +1488,9 @@ fn apply_chain_circle_ghost_filter(
                 return Manifold2d::default();
             }
         } else if normal_local.dot(params.edge1) < -1.0e-5 {
+            if normal_local.dot(params.normal0) < 0.0 {
+                return Manifold2d::default();
+            }
             need_snap = true;
         }
     } else if t_along >= 1.0 - 1.0e-3 && has_next {
@@ -1496,6 +1499,9 @@ fn apply_chain_circle_ghost_filter(
                 return Manifold2d::default();
             }
         } else if normal_local.dot(params.edge1) > 1.0e-5 {
+            if normal_local.dot(params.normal2) < 0.0 {
+                return Manifold2d::default();
+            }
             need_snap = true;
         }
     }
@@ -1504,6 +1510,9 @@ fn apply_chain_circle_ghost_filter(
         m.normal = out_n;
         let world_b = local_to_world(tf_b, circle.center) - out_n * circle.radius;
         let snapped_sep = (world_b - world_a).dot(out_n);
+        if pt.separation > 0.0 && snapped_sep < pt.separation - 1.0e-4 {
+            return Manifold2d::default();
+        }
         if snapped_sep <= speculative {
             m.points[0] = ManifoldPoint2d {
                 local_anchor_a: pt.local_anchor_a,

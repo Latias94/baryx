@@ -113,6 +113,10 @@ pub(super) fn encode(
     for &i in &world.changed_statics {
         w.u64(u64::try_from(i).map_err(|_| PhysicsError::CapacityExceeded)?)?;
     }
+    write_len(&mut w, world.unstepped_start_asleep.len())?;
+    for &index in &world.unstepped_start_asleep {
+        w.u32(index)?;
+    }
     w.u8(positions.is_some() as u8)?;
     if let Some(values) = positions {
         write_len(&mut w, values.len())?;
@@ -213,6 +217,35 @@ pub(super) fn decode(
             return Err(PhysicsError::InvalidHandle);
         }
         world.changed_statics.push(i);
+    }
+    let pending = count(&mut r, slots, 4)?;
+    let mut seen = Vec::new();
+    if pending > 0 {
+        seen.try_reserve(slots)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        seen.resize(slots, false);
+        world
+            .unstepped_start_asleep
+            .try_reserve(pending)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+    }
+    for _ in 0..pending {
+        let index = r.u32()?;
+        let i = index as usize;
+        let b = world.bodies.get(i).ok_or(PhysicsError::BinaryMalformed)?;
+        if seen[i]
+            || b.awake
+            || b.disabled
+            || b.quarantined
+            || !world
+                .body_slots
+                .get(i)
+                .is_some_and(|slot| slot.is_alive() && slot.body_type() == BodyType::Dynamic)
+        {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        seen[i] = true;
+        world.unstepped_start_asleep.push(index);
     }
     if read_bool(&mut r)? != f64_world {
         return Err(PhysicsError::BinaryMalformed);

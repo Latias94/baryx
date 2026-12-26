@@ -93,6 +93,13 @@ impl World2d {
         if !exact {
             return Ok(());
         }
+        if !self.unstepped_start_asleep.is_empty() {
+            h.push_u64(u64::MAX - 1);
+            h.push_u64(self.unstepped_start_asleep.len() as u64);
+            for &index in &self.unstepped_start_asleep {
+                h.push_u32(index);
+            }
+        }
         if !self.changed_statics.is_empty() {
             h.push_u64(self.changed_statics.len() as u64);
             for &i in &self.changed_statics {
@@ -203,6 +210,9 @@ impl World2d {
                 if let Some(m) = sp.max_effort {
                     h.push_f32(m)?;
                 }
+            }
+            if j.spring.is_some() || (j.desc.hertz > 0. && j.desc.kind.ranged_distance().is_some())
+            {
                 h.push_f32(j.spring_impulse)?;
             }
         }

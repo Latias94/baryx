@@ -784,6 +784,7 @@ impl World2d {
             return Err(PhysicsError::InvalidHandle);
         }
         let b_idx = body_id.index as usize;
+        self.wake_static_neighbors(b_idx);
         self.unstepped_start_asleep
             .retain(|&idx| idx != body_id.index);
         self.wake_body_internal(b_idx);
@@ -941,12 +942,11 @@ impl World2d {
         body.first_shape = index;
         self.commit_fixture_mass(body_id, body);
         Arc::make_mut(&mut self.shape_revision);
-        let is_sensor = shape.is_sensor;
         self.shapes[s_idx] = shape;
-        self.finish_attach(body_id, body_type, is_sensor, 1);
+        self.finish_attach(body_id, body_type, 1);
         Ok(ShapeId::from_raw(index, generation))
     }
-    fn finish_attach(&mut self, body_id: BodyId, body_type: BodyType, is_sensor: bool, count: u32) {
+    fn finish_attach(&mut self, body_id: BodyId, body_type: BodyType, count: u32) {
         let b_idx = body_id.index as usize;
         let body = self.bodies[b_idx];
         self.bodies[b_idx].max_extent = self.compute_body_max_extent(&body);
@@ -957,7 +957,7 @@ impl World2d {
 
         if body_type == BodyType::Static {
             self.wake_joint_neighbors(body_id);
-            if !is_sensor && self.has_sleeping_dynamic_shape() {
+            if self.has_sleeping_dynamic_shape() {
                 self.changed_statics.push(b_idx);
             }
             self.static_bvh_dirty = true;
@@ -1113,11 +1113,12 @@ impl World2d {
             p: transform.p,
             q: transform.q.normalize(),
         };
-        let b = &mut self.bodies[idx];
-        let center = tf.p + tf.q.rotate(b.local_center);
+        let center = tf.p + tf.q.rotate(self.bodies[idx].local_center);
         if !center.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
+        self.wake_static_neighbors(idx);
+        let b = &mut self.bodies[idx];
         b.transform = tf;
         b.world_center = center;
         b.teleported = true;
@@ -3594,7 +3595,11 @@ fn validate_joint_kind(kind: &JointKind2d) -> Result<(), PhysicsError> {
             {
                 return Err(PhysicsError::NonFinite);
             }
-            if length < 0.0 || min_length < 0.0 || max_length < min_length {
+            if length < 0.0
+                || min_length < 0.0
+                || max_length < min_length
+                || (min_length == max_length && min_length != length)
+            {
                 return Err(PhysicsError::InvalidParameter);
             }
         }

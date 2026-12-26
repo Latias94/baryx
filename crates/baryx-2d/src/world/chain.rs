@@ -273,7 +273,7 @@ impl World2d {
         self.bodies[b_idx].first_shape = head;
         self.shape_ids = slots;
         Arc::make_mut(&mut self.shape_revision);
-        self.finish_attach(body_id, body_type, desc.is_sensor, seg_count as u32);
+        self.finish_attach(body_id, body_type, seg_count as u32);
         Ok(ChainHandle2d {
             body: body_id,
             shapes: ids,

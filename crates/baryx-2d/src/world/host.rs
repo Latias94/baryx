@@ -311,6 +311,7 @@ impl World2d {
             }
             b.max_extent = self.compute_body_max_extent(&b);
         }
+        self.wake_static_neighbors(i);
         self.wake_body_internal(i);
         self.wake_contact_neighbors(id);
         self.wake_joint_neighbors(id);
@@ -601,6 +602,7 @@ impl World2d {
             j.spring_impulse = 0.;
         }
         if limits && matches!(j.desc.kind, JointKind2d::Distance { .. }) {
+            j.spring_impulse = 0.;
             j.linear_impulse = Vec2::ZERO;
         }
         self.wake_body_internal(d.body_a.index as usize);

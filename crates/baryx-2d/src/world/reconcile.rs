@@ -168,7 +168,7 @@ impl World2d {
     }
 
     /// Checks whether a soft-reconciled sleeping dynamic body transitioned any sensor overlap,
-    /// penetrated an existing support deeper than before (beyond `linear_slop`), or struck a new
+    /// lost contact with a support, penetrated an existing support deeper than before (beyond `linear_slop`), or struck a new
     /// static/sleeping collider (`M3-P1-6`).
     fn soft_reconciled_sleeper_needs_wake(
         &self,
@@ -214,6 +214,9 @@ impl World2d {
                     .iter()
                     .map(|p| p.separation)
                     .fold(f32::INFINITY, min_f32);
+                if c.touching && new_min_sep > slop {
+                    return true;
+                }
                 if new_min_sep < -slop {
                     let old_tf_a =
                         compose_transform_2d(body_tf(sa.body_id, true), sa.local_transform);

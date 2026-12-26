@@ -98,7 +98,7 @@ pub enum JointKind2d {
         local_anchor_a: Vec2,
         /// Anchor point in body B's local frame.
         local_anchor_b: Vec2,
-        /// Rest length when `min_length == max_length`.
+        /// Spring rest length or fixed distance when `min_length == max_length`.
         length: f32,
         /// Minimum allowed distance (`>= 0.0`).
         min_length: f32,
@@ -147,7 +147,7 @@ pub enum JointKind2d {
         max_force: f32,
         /// Maximum angular torque (N*m).
         max_torque: f32,
-        /// Position error gain factor (`0.0..=1.0`, default `0.3`).
+        /// Per-frame position error gain factor (`0.0..=1.0`, default `0.3`).
         correction_factor: f32,
     },
     /// Suspension wheel joint constraining body B along body A's `local_axis_a` with a damped
@@ -676,6 +676,57 @@ impl JointDesc2d {
     }
 }
 
+impl JointKind2d {
+    pub(crate) fn clear_disabled_motors(
+        self,
+        linear: &mut Vec2,
+        angular: &mut f32,
+        motor: &mut f32,
+    ) {
+        match self {
+            Self::Revolute {
+                enable_motor,
+                max_motor_torque: cap,
+                ..
+            }
+            | Self::Prismatic {
+                enable_motor,
+                max_motor_force: cap,
+                ..
+            }
+            | Self::Wheel {
+                enable_motor,
+                max_motor_torque: cap,
+                ..
+            } if !enable_motor || cap <= 0. => *motor = 0.,
+            Self::Motor {
+                max_force,
+                max_torque,
+                ..
+            } => {
+                if max_force <= 0. {
+                    *linear = Vec2::ZERO;
+                }
+                if max_torque <= 0. {
+                    *angular = 0.;
+                }
+            }
+            _ => {}
+        }
+    }
+    pub(crate) fn ranged_distance(self) -> Option<f32> {
+        match self {
+            Self::Distance {
+                length,
+                min_length,
+                max_length,
+                ..
+            } if min_length < max_length => Some(length),
+            _ => None,
+        }
+    }
+}
+
 /// Flat Tier-1 POD persistent joint state indexed by `JointId.index`.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct JointRecord2d {
@@ -1027,6 +1078,7 @@ impl PreparedJoint2d {
         encoded_a: u32,
         encoded_b: u32,
         h: f32,
+        substeps: u32,
         warm_start_scale: f32,
     ) -> Self {
         let (loc_a, loc_b) = match record.desc.kind {
@@ -1067,13 +1119,30 @@ impl PreparedJoint2d {
         let r_a0 = body_a.transform.q.rotate(loc_a - body_a.local_center);
         let r_b0 = body_b.transform.q.rotate(loc_b - body_b.local_center);
         let base_delta_c = body_b.world_center - body_a.world_center;
-        let is_soft = record.desc.hertz > 0.0;
+        // A ranged distance has independent spring and unilateral impulses.
+        // An explicit spring overrides the descriptor's rest-length drive.
+        let distance = record.desc.kind.ranged_distance();
+        let spring = record.spring.or_else(|| {
+            distance.filter(|_| record.desc.hertz > 0.).map(|length| {
+                JointSpring2d::new(record.desc.hertz, record.desc.damping_ratio, length)
+            })
+        });
+        let is_soft = record.desc.hertz > 0.0 && distance.is_none();
+        let mut kind = record.desc.kind;
+        if let JointKind2d::Motor {
+            correction_factor, ..
+        } = &mut kind
+        {
+            // Compose the same frame gain over any number of substeps.
+            *correction_factor =
+                1. - baryx_foundation::math::powf(1. - *correction_factor, 1. / substeps as f32);
+        }
         let softness = if is_soft {
             Softness::from_hertz_zeta(record.desc.hertz, record.desc.damping_ratio, h)
         } else {
             rigid_softness(h)
         };
-        let spring_softness = match record.spring {
+        let spring_softness = match spring {
             Some(sp) if sp.hertz > 0.0 => Softness::from_hertz_zeta(sp.hertz, sp.damping_ratio, h),
             _ => Softness::RIGID,
         };
@@ -1098,7 +1167,7 @@ impl PreparedJoint2d {
         } else {
             warm_start_scale
         };
-        let spring_impulse = match record.spring {
+        let spring_impulse = match spring {
             Some(sp) if sp.hertz > 0.0 => {
                 let scaled = record.spring_impulse * warm_start_scale;
                 if let Some(max_e) = sp.max_effort {
@@ -1126,8 +1195,8 @@ impl PreparedJoint2d {
             base_q_b: body_b.transform.q,
             softness,
             is_soft,
-            kind: record.desc.kind,
-            spring: record.spring,
+            kind,
+            spring,
             spring_softness,
             wheel_spring_softness,
             linear_impulse: record.linear_impulse * warm_start_scale,
@@ -1148,6 +1217,11 @@ impl PreparedJoint2d {
     }
 
     pub fn warm_start(&mut self, sa: &mut BodyState2d, sb: &mut BodyState2d) {
+        self.kind.clear_disabled_motors(
+            &mut self.linear_impulse,
+            &mut self.angular_impulse,
+            &mut self.motor_impulse,
+        );
         let r_a = sa.delta_rot.rotate(self.r_a0);
         let r_b = sb.delta_rot.rotate(self.r_b0);
         let dc = self.base_delta_c + (sb.delta_pos - sa.delta_pos);
@@ -1293,7 +1367,6 @@ impl PreparedJoint2d {
                 enable_limit,
                 lower_translation,
                 upper_translation,
-                enable_motor,
                 spring_hertz,
                 ..
             } => {
@@ -1316,9 +1389,6 @@ impl PreparedJoint2d {
                     )
                 {
                     self.limit_impulse = 0.0;
-                }
-                if !enable_motor {
-                    self.motor_impulse = 0.0;
                 }
                 if spring_hertz <= 0.0 {
                     self.linear_impulse.y = 0.0;
@@ -1654,52 +1724,6 @@ impl PreparedJoint2d {
                     (1.0, 0.0)
                 };
 
-                // Lock rotation (branch-cut free at ±PI).
-                let inv_i_sum = i_a + i_b;
-                if inv_i_sum > 0.0 {
-                    let axial_mass = 1.0 / inv_i_sum;
-                    let cdot_ang = sb.ang_vel - sa.ang_vel;
-                    let bias = if use_soft {
-                        let c_ang = relative_angle_error(
-                            q_a,
-                            (sb.delta_rot * self.base_q_b).normalize(),
-                            reference_angle,
-                        );
-                        self.softness.mass_scale * self.softness.bias_rate * c_ang
-                    } else {
-                        0.0
-                    };
-                    let d_ang =
-                        (-axial_mass * (ms * cdot_ang + bias)) - (is * self.angular_impulse);
-                    self.angular_impulse += d_ang;
-                    sa.ang_vel -= i_a * d_ang;
-                    sb.ang_vel += i_b * d_ang;
-                }
-
-                // Lock perpendicular translation.
-                let s1 = (d + r_a).perp_dot(perp);
-                let s2 = r_b.perp_dot(perp);
-                let k_perp = (m_a + m_b) + (i_a * s1 * s1) + (i_b * s2 * s2);
-                if k_perp > 1.0e-20 {
-                    let c_perp = perp.dot(d);
-                    let cdot_perp =
-                        perp.dot(sb.lin_vel - sa.lin_vel) + (s2 * sb.ang_vel) - (s1 * sa.ang_vel);
-                    let bias = if use_soft {
-                        self.softness.mass_scale * self.softness.bias_rate * c_perp
-                    } else {
-                        0.0
-                    };
-                    let old_p = self.linear_impulse.x;
-                    let dp = (-(1.0 / k_perp) * (ms * cdot_perp + bias)) - (is * old_p);
-                    self.linear_impulse.x = old_p + dp;
-                    self.linear_impulse.y = 0.0;
-                    let p = perp * dp;
-                    sa.lin_vel -= p * m_a;
-                    sa.ang_vel -= i_a * s1 * dp;
-                    sb.lin_vel += p * m_b;
-                    sb.ang_vel += i_b * s2 * dp;
-                }
-
                 // Motor and limits along slide axis.
                 let a1 = (d + r_a).perp_dot(axis);
                 let a2 = r_b.perp_dot(axis);
@@ -1767,6 +1791,47 @@ impl PreparedJoint2d {
                         sb.lin_vel += p * m_b;
                         sb.ang_vel += i_b * a2 * dp;
                     }
+                }
+
+                // The two rows share angular degrees of freedom. Eliminate them
+                // together, after the axial drive and limits (Box2D slider).
+                let s1 = (d + r_a).perp_dot(perp);
+                let s2 = r_b.perp_dot(perp);
+                let cdot = Vec2::new(
+                    perp.dot(sb.lin_vel - sa.lin_vel) + s2 * sb.ang_vel - s1 * sa.ang_vel,
+                    sb.ang_vel - sa.ang_vel,
+                );
+                let bias = if use_soft {
+                    Vec2::new(
+                        perp.dot(d),
+                        relative_angle_error(
+                            q_a,
+                            (sb.delta_rot * self.base_q_b).normalize(),
+                            reference_angle,
+                        ),
+                    ) * self.softness.bias_rate
+                } else {
+                    Vec2::ZERO
+                };
+                // Expand the determinant to avoid cancellation on long arms.
+                let (ia, ib, x, y) = (i_a as f64, i_b as f64, s1 as f64, s2 as f64);
+                let mass = m_a as f64 + m_b as f64;
+                let k11 = mass + ia * x * x + ib * y * y;
+                let k12 = ia * x + ib * y;
+                let k22 = if ia + ib > 0. { ia + ib } else { 1. };
+                let det = mass * k22 + ia * ib * (x - y) * (x - y);
+                if det > 0. {
+                    let rhs = cdot + bias;
+                    let (u, v) = (rhs.x as f64, rhs.y as f64);
+                    let dp = -ms * ((k22 * u - k12 * v) / det) as f32 - is * self.linear_impulse.x;
+                    let da = -ms * ((k11 * v - k12 * u) / det) as f32 - is * self.angular_impulse;
+                    self.linear_impulse = Vec2::new(self.linear_impulse.x + dp, 0.);
+                    self.angular_impulse += da;
+                    let p = perp * dp;
+                    sa.lin_vel -= p * m_a;
+                    sa.ang_vel -= i_a * (s1 * dp + da);
+                    sb.lin_vel += p * m_b;
+                    sb.ang_vel += i_b * (s2 * dp + da);
                 }
             }
             JointKind2d::Motor {
@@ -2075,7 +2140,53 @@ mod tests {
         } else {
             b.world_center = Vec2::X * value;
         }
-        PreparedJoint2d::prepare(0, &record, &BodyData2d::default(), &b, 0, 1, H, 1.0)
+        PreparedJoint2d::prepare(0, &record, &BodyData2d::default(), &b, 0, 1, H, 1, 1.0)
+    }
+    #[test]
+    fn disabled_motors_discard_stale_warm_start() {
+        let [_, hinge, slider] = limits();
+        let motor = JointKind2d::Motor {
+            linear_offset: Vec2::ZERO,
+            angular_offset: 0.,
+            max_force: 0.,
+            max_torque: 0.,
+            correction_factor: 0.3,
+        };
+        for mut kind in [hinge, slider, motor] {
+            for enabled in [false, true] {
+                match &mut kind {
+                    JointKind2d::Revolute {
+                        enable_motor,
+                        max_motor_torque: cap,
+                        ..
+                    }
+                    | JointKind2d::Prismatic {
+                        enable_motor,
+                        max_motor_force: cap,
+                        ..
+                    } => {
+                        *enable_motor = enabled;
+                        *cap = if enabled { 0. } else { 3.7 };
+                    }
+                    _ => {}
+                }
+                let mut j = cached(kind, 1.5, false);
+                j.limit_impulse = 0.;
+                if kind == motor {
+                    j.linear_impulse = Vec2::splat(2.5);
+                    j.angular_impulse = 0.32;
+                } else {
+                    j.motor_impulse = 0.45;
+                }
+                let mut b = BodyState2d::default();
+                j.warm_start(&mut BodyState2d::default(), &mut b);
+                assert_eq!((b.lin_vel, b.ang_vel), (Vec2::ZERO, 0.));
+                assert_eq!(
+                    (j.linear_impulse, j.angular_impulse, j.motor_impulse),
+                    (Vec2::ZERO, 0., 0.)
+                );
+            }
+        }
     }
     #[test]
     fn inactive_or_teleported_joint_skips_stale_warm_start() {

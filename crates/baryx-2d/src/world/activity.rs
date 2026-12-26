@@ -139,6 +139,31 @@ impl World2d {
         self.excluded_joints.sort_unstable();
         self.joints_dirty = false;
     }
+    // A newly parked body may have no contact graph yet. Visit the old support
+    // footprints while the shape list and transform are still intact.
+    pub(super) fn wake_static_neighbors(&mut self, i: usize) {
+        let body = self.bodies[i];
+        if body.disabled
+            || !self
+                .body_slots
+                .get(i)
+                .is_some_and(|s| s.body_type() == BodyType::Static)
+        {
+            return;
+        }
+        let pad = Vec2::splat(max_f32(
+            self.config.speculative_distance,
+            self.config.linear_slop,
+        ));
+        let mut cursor = body.first_shape;
+        while let Some(s) = self.shapes.get(cursor as usize) {
+            cursor = s.next_body_shape;
+            let bounds = s
+                .shape
+                .compute_aabb(compose_transform_2d(body.transform, s.local_transform));
+            self.wake_sleepers_in_aabb(Aabb2::new(bounds.min - pad, bounds.max + pad));
+        }
+    }
     pub(super) fn wake_sleepers_in_aabb(&mut self, area: Aabb2) {
         if !area.min.is_finite() || !area.max.is_finite() {
             return;
@@ -197,10 +222,6 @@ impl World2d {
             let body = &self.bodies[i];
             let mut id = body.first_shape;
             while let Some(s) = self.shapes.get(id as usize) {
-                if s.is_sensor {
-                    id = s.next_body_shape;
-                    continue;
-                }
                 let mut queue = core::mem::take(&mut self.wake_queue);
                 self.sleeping_bvh.query_aabb_with(
                     s.aabb,
@@ -208,9 +229,6 @@ impl World2d {
                     self.config.simd_mode,
                     |other| {
                         let o = &self.shapes[other as usize];
-                        if o.is_sensor {
-                            return;
-                        }
                         let j = o.body_id.index as usize;
                         if self
                             .allowed_pair(ContactKey2d::new(id, other), filter)
