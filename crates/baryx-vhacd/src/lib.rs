@@ -59,6 +59,7 @@ extern crate alloc;
 mod cache;
 mod components;
 mod concavity;
+mod fracture_cache;
 mod hull;
 mod input;
 mod merge;
@@ -79,6 +80,10 @@ pub use cache::{
     COOKED_COMPOUND_MAGIC, COOKED_COMPOUND_VERSION, CookedCompoundBlob, decode_cooked_hulls,
     decode_cooked_hulls_unchecked, decode_cooked_hulls_with_budget,
     decode_cooked_hulls_with_limits, encode_cooked_hulls,
+};
+pub use fracture_cache::{
+    COOKED_FRACTURE_MAGIC, COOKED_FRACTURE_VERSION, CookedFractureBlob, CookedFractureBond,
+    CookedFractureChunk, build_fracture_blob_from_hulls,
 };
 pub use observer::{VhacdObserver, VhacdStage};
 pub use sanitize::{MeshDiagnostics, SanitizeParams, SanitizedMesh, sanitize_mesh};

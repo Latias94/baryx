@@ -163,7 +163,130 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Retire only the selected child, recomputing mass and waking its neighbors.
     pub fn remove_compound_child(&mut self, h: CompoundHandle3d, child: CompoundChildId) -> Res {
         let id = self.compound_child_shape_id(h, child)?;
-        self.transaction(|w| w.detach_shape(id))
+        self.shape_transaction(|w| w.detach_shape(id))
+    }
+
+    /// Retires the specified children atomically and appends their fixtures in
+    /// request order. Reserve output capacity ahead of time for allocation-free reuse.
+    pub fn detach_compound_children_into(
+        &mut self,
+        compound: CompoundHandle3d,
+        children: &[CompoundChildId],
+        out: &mut Vec<ShapeDesc3d>,
+    ) -> Res {
+        if children.is_empty() {
+            return Ok(());
+        }
+        if out.capacity() - out.len() < children.len() {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        let start = out.len();
+        let result = self.shape_transaction(|world| {
+            for &child in children {
+                let id = world.compound_child_shape_id(compound, child)?;
+                out.push(world.s.shape(id)?.data().clone());
+                world.detach_shape(id)?;
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            out.truncate(start);
+        }
+        result
+    }
+
+    /// Splits one child onto a new dynamic body with the parent's rigid velocity field.
+    pub fn detach_compound_child_to_body(
+        &mut self,
+        compound: CompoundHandle3d,
+        child: CompoundChildId,
+    ) -> Res<BodyId> {
+        self.detach_compound_children_with_momentum(compound, &[child])
+    }
+
+    /// Atomically moves physical children onto one new dynamic body.
+    /// The source must be enabled and use shape-derived mass if it is dynamic.
+    pub fn detach_compound_children_with_momentum(
+        &mut self,
+        compound: CompoundHandle3d,
+        children: &[CompoundChildId],
+    ) -> Res<BodyId> {
+        self.split_compound_with_spares(compound, children)
+    }
+
+    /// Moves the selected children to a single dynamic body, reusing the world's
+    /// spare ID directories and checkpoint on repeated splits and rollback.
+    /// Dynamic parents must have shape-derived mass and unlocked axes so the
+    /// remaining center of mass can inherit the full rigid velocity field.
+    pub fn split_compound_with_spares(
+        &mut self,
+        compound: CompoundHandle3d,
+        children: &[CompoundChildId],
+    ) -> Res<BodyId> {
+        check(!children.is_empty())?;
+        for (index, &child) in children.iter().enumerate() {
+            let shape = self.compound_child_shape_id(compound, child)?;
+            check(!children[..index].contains(&child) && !self.s.shape(shape)?.data().is_sensor)?;
+        }
+        self.shape_transaction(|world| {
+            world.split_physical_shapes(compound.body, children.len(), |world, index| {
+                world.compound_child_shape_id(compound, children[index])
+            })
+        })
+    }
+
+    pub(super) fn split_physical_shapes(
+        &mut self,
+        owner: BodyId,
+        count: usize,
+        mut shape_at: impl FnMut(&Self, usize) -> Res<ShapeId>,
+    ) -> Res<BodyId> {
+        let source = self.s.editable(owner)?;
+        check(source.set_index != SET_DISABLED && source.body_type() != BodyType::Kinematic)?;
+        check(
+            self.s
+                .ids
+                .overrides
+                .binary_search_by_key(&owner, |entry| entry.0)
+                .is_err(),
+        )?;
+        check(source.body_type() != BodyType::Dynamic || source.locked_axes().0 == 0)?;
+        let parent = *self.s.sim(source);
+        let velocity = self.s.state(source);
+        let mut desc = BodyDesc3d::dynamic_at(parent.position);
+        desc.rotation = parent.rotation;
+        desc.linear_damping = parent.linear_damping;
+        desc.angular_damping = parent.angular_damping;
+        desc.gravity_scale = parent.gravity_scale;
+        self.prepare_shape_edit_ids();
+        let detached = self.create_body(desc)?;
+        for index in 0..count {
+            let shape = shape_at(self, index)?;
+            let slot = self.s.shape(shape)?;
+            check(slot.owner == owner && !slot.data().is_sensor)?;
+            let desc = slot.data().clone();
+            self.detach_shape(shape)?;
+            self.attach_shape(detached, desc)?;
+        }
+        let center = self.s.sim(self.s.slot(detached)?).center;
+        let arm = parent.rotation.rotate(center - parent.center);
+        self.set_body_velocity(
+            detached,
+            velocity.lin_vel + velocity.ang_vel.cross(arm),
+            velocity.ang_vel,
+        )?;
+        if source.body_type() == BodyType::Dynamic {
+            let remaining = self.s.sim(self.s.slot(owner)?);
+            if remaining.inv_mass > 0.0 {
+                let arm = parent.rotation.rotate(remaining.center - parent.center);
+                self.set_body_velocity(
+                    owner,
+                    velocity.lin_vel + velocity.ang_vel.cross(arm),
+                    velocity.ang_vel,
+                )?;
+            }
+        }
+        Ok(detached)
     }
     /// Move a child without changing either handle.
     pub fn update_compound_child_transform(

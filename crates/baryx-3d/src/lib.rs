@@ -197,6 +197,12 @@ pub use world::{
     BuoyancySurface3dF64, ExplosionDesc3dF64, World3dF64, World3dF64CoreCheckpoint,
     World3dF64Snapshot,
 };
+pub use world::{
+    DebrisEvent3d, DebrisHandle3d, DebrisLod3d, DebrisPool3d, ExplosionDamageSample3d,
+    ExplosionReport3d, ExplosionScratch3d, FractureAsset3d, FractureBondDesc3d,
+    FractureChunkDesc3d, FractureDamageEvent3d, FractureEvent3d, FractureGraph3d,
+    FractureInstance3d, FractureState3d, FractureSystem3d,
+};
 #[cfg(doctest)]
 /// ```compile_fail
 /// use baryx_3d::BodyState3d;

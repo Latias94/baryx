@@ -24,6 +24,64 @@ pub struct ExplosionDesc3d<P = Vec3> {
 #[cfg(feature = "f64-world")]
 pub type ExplosionDesc3dF64 = ExplosionDesc3d<DVec3>;
 
+/// Summary of a radial blast.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExplosionReport3d {
+    /// Number of dynamic bodies receiving a nonzero impulse.
+    pub affected_bodies: usize,
+    /// Number of localized samples collected.
+    pub damage_samples: usize,
+}
+
+/// Per-shape blast impulse before rigid-body aggregation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExplosionDamageSample3d<P = Vec3> {
+    /// Shape owner.
+    pub body: BodyId,
+    /// Shape receiving the impulse.
+    pub shape: ShapeId,
+    /// World-space application point.
+    pub point: P,
+    /// World-space impulse.
+    pub impulse: Vec3,
+    /// Application point relative to the body origin, in body axes.
+    pub local_point: Vec3,
+    /// Impulse in body axes, including projected area and distance attenuation.
+    pub local_impulse: Vec3,
+    /// Linear attenuation multiplier, one inside the blast radius.
+    pub falloff: f32,
+    /// Distance from the blast origin.
+    pub distance: f32,
+}
+
+/// Reusable blast storage. Sample collection is opt-in.
+#[derive(Default)]
+pub struct ExplosionScratch3d<P = Vec3> {
+    candidates: Vec<(BodyId, ShapeId)>,
+    impulses: Vec<(BodyId, Vec3, Vec3)>,
+    samples: Vec<ExplosionDamageSample3d<P>>,
+    collect_damage: bool,
+}
+
+impl<P> ExplosionScratch3d<P> {
+    /// Reserves storage for a maximum number of shapes and dynamic bodies per blast.
+    pub fn reserve(&mut self, shapes: usize, bodies: usize) -> Res {
+        rollback::reserve(&mut self.candidates, shapes)?;
+        rollback::reserve(&mut self.impulses, bodies)?;
+        rollback::reserve(&mut self.samples, shapes)
+    }
+
+    /// Enables samples from eligible dynamic and static shapes.
+    pub fn set_collect_damage(&mut self, enabled: bool) {
+        self.collect_damage = enabled;
+    }
+
+    /// Returns samples from the last completed blast in body and shape ID order.
+    pub fn damage_samples(&self) -> &[ExplosionDamageSample3d<P>] {
+        &self.samples
+    }
+}
+
 impl<P> ExplosionDesc3d<P> {
     /// Constructs an explosion descriptor with [`QueryFilter3d::ALL`] and static occlusion enabled.
     #[inline]
@@ -233,6 +291,33 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Wakes every affected sleeping dynamic body and returns the number of bodies that received
     /// a non-zero impulse.
     pub fn explode(&mut self, desc: ExplosionDesc3d<P>) -> Res<usize> {
+        Ok(self
+            .explode_with_scratch(desc, &mut ExplosionScratch3d::default())?
+            .affected_bodies)
+    }
+
+    /// Applies a blast with caller-owned scratch and optional per-shape damage samples.
+    pub fn explode_with_scratch(
+        &mut self,
+        desc: ExplosionDesc3d<P>,
+        scratch: &mut ExplosionScratch3d<P>,
+    ) -> Res<ExplosionReport3d> {
+        scratch.samples.clear();
+        let result = self.explode_impl(desc, scratch);
+        if result.is_err() {
+            scratch.samples.clear();
+        }
+        result.map(|affected_bodies| ExplosionReport3d {
+            affected_bodies,
+            damage_samples: scratch.samples.len(),
+        })
+    }
+
+    fn explode_impl(
+        &mut self,
+        desc: ExplosionDesc3d<P>,
+        scratch: &mut ExplosionScratch3d<P>,
+    ) -> Res<usize> {
         finite(
             valid_pos(desc.position)
                 && desc.radius.is_finite()
@@ -243,16 +328,20 @@ impl<P: WorldPos3> World3dCore<P> {
         let extent = desc.radius + desc.falloff;
         finite(extent.is_finite())?;
         let filter = desc.filter.validated()?;
+        let mut eligible = 1 << BodyType::Dynamic as u8;
+        if scratch.collect_damage {
+            eligible |= 1 << BodyType::Static as u8;
+        }
         if extent == 0.0
             || desc.impulse_per_area == 0.0
             || filter.sensor_mode == SensorMode::Only
-            || filter.body_types & (1 << BodyType::Dynamic as u8) == 0
+            || filter.body_types & eligible == 0
         {
             return Ok(0);
         }
 
         let dyn_filter = QueryFilter3d {
-            body_types: 1 << BodyType::Dynamic as u8,
+            body_types: filter.body_types & eligible,
             sensor_mode: SensorMode::Exclude,
             ..filter
         };
@@ -261,8 +350,9 @@ impl<P: WorldPos3> World3dCore<P> {
             .conservative_world_aabb(Aabb3::new(Vec3::splat(-extent), Vec3::splat(extent)));
         finite(search_aabb.min.is_finite() && search_aabb.max.is_finite())?;
 
-        // Collect all candidate dynamic shapes in canonical (BodyId, ShapeId) order.
-        let mut candidates: Vec<(BodyId, ShapeId)> = Vec::new();
+        // Collect all eligible shapes in canonical (BodyId, ShapeId) order.
+        let candidates = &mut scratch.candidates;
+        candidates.clear();
         self.visit(search_aabb, dyn_filter, false, |sh, b| {
             if !sh.data().shape.is_empty() && !sh.data().shape.is_concave() {
                 candidates.push((b.id, sh.id));
@@ -277,7 +367,8 @@ impl<P: WorldPos3> World3dCore<P> {
         // Compute per-body impulses before mutating/waking any bodies.
         let mode = self.s.config.simd_mode;
         let blast_d = desc.position.to_dvec3();
-        let mut impulses: Vec<(BodyId, Vec3, Vec3)> = Vec::new();
+        let impulses = &mut scratch.impulses;
+        impulses.clear();
         let mut cur_body = BodyId::NULL;
         let mut cur_lin = Vec3::ZERO;
         let mut cur_ang = Vec3::ZERO;
@@ -293,9 +384,9 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         };
 
-        for (body_id, shape_id) in candidates {
+        for &(body_id, shape_id) in candidates.iter() {
             if body_id != cur_body {
-                flush_body(&mut impulses, cur_body, cur_lin, cur_ang, cur_hit);
+                flush_body(impulses, cur_body, cur_lin, cur_ang, cur_hit);
                 cur_body = body_id;
                 cur_lin = Vec3::ZERO;
                 cur_ang = Vec3::ZERO;
@@ -304,7 +395,7 @@ impl<P: WorldPos3> World3dCore<P> {
             let Ok(slot) = self.s.slot(body_id) else {
                 continue;
             };
-            if slot.body_type() != BodyType::Dynamic || slot.set_index == SET_DISABLED {
+            if slot.set_index == SET_DISABLED {
                 continue;
             }
             let Ok(sh) = self.s.shape(shape_id) else {
@@ -382,6 +473,26 @@ impl<P: WorldPos3> World3dCore<P> {
                 continue;
             }
             let j = (dir * mag).flush_subnormal();
+            if scratch.collect_damage {
+                let point = desc.position.add_f32(apply_pt);
+                finite(valid_pos(point) && j.is_finite())?;
+                scratch.samples.push(ExplosionDamageSample3d {
+                    body: body_id,
+                    shape: shape_id,
+                    point,
+                    impulse: j,
+                    local_point: b
+                        .rotation
+                        .inv_rotate(apply_pt - b.position.to_dvec3().sub_to_f32(blast_d))
+                        .flush_subnormal(),
+                    local_impulse: b.rotation.inv_rotate(j).flush_subnormal(),
+                    falloff: scale,
+                    distance: dist,
+                });
+            }
+            if slot.body_type() != BodyType::Dynamic {
+                continue;
+            }
             let com_rel = b.com_relative_to(desc.position.to_dvec3());
             let arm = apply_pt - com_rel;
             let torque = arm.cross(j).flush_subnormal();
@@ -391,11 +502,11 @@ impl<P: WorldPos3> World3dCore<P> {
             finite(cur_lin.is_finite() && cur_ang.is_finite())?;
             cur_hit = true;
         }
-        flush_body(&mut impulses, cur_body, cur_lin, cur_ang, cur_hit);
+        flush_body(impulses, cur_body, cur_lin, cur_ang, cur_hit);
 
         // Pre-validate resulting velocities against actual inverse mass & inertia AND wake
         // capacity limits for ALL affected bodies BEFORE waking or mutating ANY body.
-        for &(body_id, lin_j, ang_j) in &impulses {
+        for &(body_id, lin_j, ang_j) in impulses.iter() {
             let slot = self.s.editable(body_id)?;
             check(slot.body_type() == BodyType::Dynamic && slot.set_index != SET_DISABLED)?;
             let sim = self.s.sim(slot);
@@ -409,7 +520,7 @@ impl<P: WorldPos3> World3dCore<P> {
             let mut plan = ::core::mem::take(&mut self.pools.plan);
             plan.clear();
             let mut plan_err = Ok(());
-            for &(body_id, _, _) in &impulses {
+            for &(body_id, _, _) in impulses.iter() {
                 if let Ok(slot) = self.s.slot(body_id) {
                     if let Err(e) = plan.wake(&self.s, slot) {
                         plan_err = Err(e);
@@ -428,7 +539,7 @@ impl<P: WorldPos3> World3dCore<P> {
 
         // Apply deterministically in canonical BodyId order, waking sleeping bodies.
         let mut affected = 0usize;
-        for (body_id, lin_j, ang_j) in impulses {
+        for &(body_id, lin_j, ang_j) in impulses.iter() {
             self.load(body_id, lin_j, ang_j, None, true)?;
             affected += 1;
         }

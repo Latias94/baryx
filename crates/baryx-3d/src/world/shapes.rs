@@ -1,6 +1,32 @@
 use super::*;
 
 impl<P: WorldPos3> World3dCore<P> {
+    // A disabled or static set is edited during slot reuse. The core checkpoint
+    // copies it into reusable buffers instead of cloning its Arc on every edit.
+    pub(super) fn shape_transaction<T>(&mut self, run: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
+        let mut checkpoint = self.journal.take().unwrap_or_default();
+        let result = self.try_core_transaction(&mut checkpoint, run);
+        self.journal = Some(checkpoint);
+        result
+    }
+
+    pub(super) fn prepare_shape_edit_ids(&mut self) {
+        if Arc::get_mut(&mut self.s.ids).is_some() {
+            return;
+        }
+        let mut next = self.spare_ids[0]
+            .take()
+            .or_else(|| self.spare_ids[1].take())
+            .unwrap_or_default();
+        let ids = Arc::make_mut(&mut next);
+        ids.planes.clone_from(&self.s.ids.planes);
+        ids.overrides.clone_from(&self.s.ids.overrides);
+        self.s.ids.compounds.copy_into(&mut ids.compounds);
+        self.s.ids.body.copy_into(&mut ids.body);
+        self.s.ids.shape.copy_into(&mut ids.shape);
+        self.s.ids.joint.copy_into(&mut ids.joint);
+        self.s.ids = next;
+    }
     /// Read an instance without exposing proxy internals.
     pub fn shape(&self, id: ShapeId) -> Option<&ShapeDesc3d> {
         self.s.shape(id).ok()?.desc.as_ref()
@@ -215,6 +241,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.preflight_body(owner)?;
         self.invalidate(owner, Some(id))?;
+        self.prepare_shape_edit_ids();
         let s = self.s.slot(owner)?;
         self.proxy(id, false)?;
         let next = self.s.shape(id)?.next;

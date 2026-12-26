@@ -26,8 +26,10 @@ mod breakage;
 mod ccd;
 mod compound;
 mod contacts;
+mod fracture;
 mod planes;
 pub use compound::CompoundHandle3d;
+pub use fracture::*;
 #[cfg(feature = "articulation")]
 mod trees;
 #[cfg(feature = "articulation")]
