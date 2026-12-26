@@ -1,0 +1,565 @@
+use super::{
+    cylinder::enrich_poly_cylinder_face,
+    poly::{AXES, Core, Poly},
+    sat::{EdgeAxis, poly_sat},
+    types::area,
+    *,
+};
+use crate::{
+    BackFaceMode, Box3d, ConvexHull3d, Cylinder3d, TriMesh3d,
+    precision::{Vector64, wide},
+    world,
+};
+use crate::{Capsule3d, Sphere3d};
+use alloc::vec::Vec;
+use alloc::{sync::Arc, vec};
+use baryx_foundation::math::Quat;
+use baryx_foundation::math::{Vec3, abs_f32, max_f32};
+const I: Transform3 = Transform3 {
+    p: Vec3::ZERO,
+    q: Quat::IDENTITY,
+};
+const AUTO: SimdMode = SimdMode::Auto;
+fn at(p: Vec3) -> Transform3 {
+    Transform3 { p, ..I }
+}
+fn cube() -> Shape3d {
+    Shape3d::Box(Box3d::try_new(Vec3::splat(1.0)).unwrap())
+}
+fn hull(h: Vec3) -> Shape3d {
+    Shape3d::ConvexHull(Arc::new(ConvexHull3d::from_box(h).unwrap()))
+}
+fn assert_patch(m: Manifold3d, n: Vec3, gap: f32, count: u8) {
+    assert_eq!(m.point_count, count, "{m:?}");
+    assert!((m.normal - n).length() < 1.0e-4, "{m:?}");
+    for (i, p) in m.points().iter().enumerate() {
+        assert!(abs_f32(p.separation - gap) < 1.0e-5, "{m:?}");
+        assert!(
+            m.points()[..i].iter().all(|q| q.feature_id != p.feature_id),
+            "{m:?}"
+        )
+    }
+}
+#[test]
+fn cylinder_oblique_projection_and_tilted_support() {
+    let shape = cube();
+    let poly = Poly::new(&shape, I, AUTO).unwrap();
+    let cyl = Cylinder3d::try_new(0.5, 0.5).unwrap();
+    let n = Vec3::new(0.05, 1., 0.02).normalize_or_zero();
+    for angle in [0., core::f32::consts::FRAC_PI_2] {
+        let tb = Transform3 {
+            p: Vec3::Y * 1.49,
+            q: Quat::from_axis_angle(Vec3::Z, angle),
+        };
+        let m =
+            enrich_poly_cylinder_face(poly, 3, Vec3::Y, Manifold3d::with_normal(n), cyl, tb, 0.1);
+        assert!(m.point_count >= 2, "{m:?}");
+        for p in m.points() {
+            let q = world(tb, p.local_anchor_b);
+            assert!((p.local_anchor_a.y - 1.).abs() < 1e-5);
+            assert!((p.separation - (q.y - 1.) / n.y).abs() < 1e-5);
+        }
+    }
+    let axis = Vec3::new(0.38, 0., 0.92).normalize_or_zero();
+    let tb = Transform3 {
+        p: Vec3::Y * 1.54,
+        q: Quat::from_axis_angle(axis, 0.1),
+    };
+    let m = enrich_poly_cylinder_face(
+        poly,
+        3,
+        Vec3::Y,
+        Manifold3d::with_normal(Vec3::Y),
+        cyl,
+        tb,
+        0.1,
+    );
+    let a = tb.q.rotate(Vec3::Y);
+    let lowest = tb.p.y - 0.5 * a.y - 0.5 * Vec3::new(a.x, 0., a.z).length() - 1.;
+    assert!(
+        m.points()
+            .iter()
+            .any(|p| (p.separation - lowest).abs() < 1e-5),
+        "{m:?} {lowest}"
+    );
+}
+#[test]
+fn cylinder_pair_projects_to_true_cap_and_protects_witness() {
+    let ca = Cylinder3d::try_new(0.5, 1.).unwrap();
+    let cb = Cylinder3d::try_new(0.5, 0.5).unwrap();
+    let tb = at(Vec3::Y * 0.99);
+    let n = Vec3::new(0.06, 1., 0.).normalize_or_zero();
+    let mut base = Manifold3d::with_normal(n);
+    let q = tb.p - Vec3::Y * 0.5;
+    base.add(I, tb, q + n * 0.03, q, FeatureId3d(99), 0.1);
+    let m = enrich_cylinder_pair(ca, I, cb, tb, base, 0.1);
+    assert_eq!(m.point_count, 4);
+    assert!(m.points().contains(&base.points[0]));
+    for p in m
+        .points()
+        .iter()
+        .filter(|p| p.feature_id != FeatureId3d(99))
+    {
+        assert!((p.local_anchor_a.y - 0.5).abs() < 1e-5);
+        assert!((p.separation + 0.01 / n.y).abs() < 1e-5);
+    }
+}
+#[test]
+fn cylinder_rim_ids_follow_sources_when_deepest_changes() {
+    let shape = cube();
+    let poly = Poly::new(&shape, I, AUTO).unwrap();
+    let cyl = Cylinder3d::try_new(0.5, 0.5).unwrap();
+    let tb = at(Vec3::Y * 1.5);
+    let patch = |sign: f32| {
+        let face = Vec3::new(sign * 0.02, 1., 0.).normalize_or_zero();
+        enrich_poly_cylinder_face(
+            poly,
+            3,
+            face,
+            Manifold3d::with_normal(Vec3::Y),
+            cyl,
+            tb,
+            0.1,
+        )
+    };
+    let (a, b) = (patch(1.), patch(-1.));
+    assert_eq!((a.point_count, b.point_count), (4, 4));
+    for p in a.points() {
+        let q = b
+            .points()
+            .iter()
+            .find(|q| q.feature_id == p.feature_id)
+            .unwrap();
+        assert_eq!(p.local_anchor_b, q.local_anchor_b);
+    }
+}
+#[test]
+fn cylinder_exterior_edge_keeps_witness_normal_next_to_seam() {
+    let face = crate::trimesh::SurfaceTriangle {
+        vertices: [-Vec3::Z, -Vec3::X, Vec3::Z],
+        normal: Vec3::Y,
+        angles: [-1, -1, 0],
+        id: 0,
+        tri_idx: 0,
+    };
+    let shape = Shape3d::Cylinder(Cylinder3d::try_new(0.5, 0.5).unwrap());
+    let ta = Transform3 {
+        p: Vec3::new(-0.3, 0.51, 0.),
+        q: Quat::from_axis_angle(Vec3::Z, -0.08),
+    };
+    let raw = collide_convex_gjk_epa(&convex(&shape, AUTO).unwrap(), ta, &face.vertices, I, 0.1);
+    assert!(raw.point_count > 0 && raw.normal.x.abs() > 0.01, "{raw:?}");
+    assert!(raw.points().iter().all(|p| {
+        face.classify_contact_normal(p.local_anchor_b, -raw.normal, false)
+            == crate::trimesh::EdgeFilterResult::Keep
+    }));
+    let m = triangle_patch_with_options(
+        &shape,
+        ta,
+        face,
+        I,
+        0.1,
+        AUTO,
+        BackFaceMode::CollideWithBackFaces,
+        None,
+        0.0,
+    );
+    assert_eq!(m.normal, raw.normal);
+    assert!(
+        m.points().iter().any(|p| {
+            face.classify_contact_normal(p.local_anchor_b, -m.normal, false)
+                != crate::trimesh::EdgeFilterResult::Keep
+        }),
+        "{m:?}"
+    );
+}
+#[test]
+fn face_clipping_rotated_stacks_and_warm_start() {
+    for angle in [0.0, 0.2, core::f32::consts::FRAC_PI_4] {
+        let tb = Transform3 {
+            p: Vec3::Y * 1.875,
+            q: Quat::from_axis_angle(Vec3::Y, angle),
+        };
+        let mut m = collide_shapes_3d(&cube(), I, &cube(), tb, 0.0, AUTO);
+        assert_patch(m, Vec3::Y, -0.125, 4);
+        assert!(area(&m.points, m.normal) > 4.0, "{angle} {m:?}");
+        for (i, p) in m.points_mut().iter_mut().enumerate() {
+            p.normal_impulse = i as f32 + 1.0;
+            assert!(abs_f32(p.local_anchor_a.y - 1.0) < 1.0e-5);
+            assert!(abs_f32(p.local_anchor_b.y + 1.0) < 1.0e-5)
+        }
+        m.friction_impulse = Vec3::X;
+        m.rolling_impulse = Vec3::Z;
+        m.twist_impulse = 3.0;
+        let mut next = m;
+        next.points.reverse();
+        for p in next.points_mut() {
+            p.normal_impulse = 0.0
+        }
+        next.match_warm_start(&m);
+        assert_eq!(next.points[0].normal_impulse, 4.0);
+        assert_eq!(next.flip().friction_impulse, -Vec3::X);
+        assert_eq!(next.flip().twist_impulse, -3.0);
+        assert_eq!(next.flip().rolling_impulse, -Vec3::Z);
+        assert_eq!(next.flip().flip(), next);
+        next.point_count = 255;
+        assert_eq!(next.points().len(), 4);
+        assert_eq!(next.points_mut().len(), 4);
+    }
+}
+#[test]
+fn skew_rods_select_the_common_perpendicular_and_edge_witnesses() {
+    let h = Vec3::new(2.0, 0.15, 0.15);
+    let rod = Shape3d::Box(Box3d::try_new(h).unwrap());
+    let poly = hull(h);
+    let rot = Quat::from_axis_angle(Vec3::new(1.0, 2.0, 3.0).normalize_or_zero(), 1.1);
+    let n = Vec3::X.cross(rot.rotate(Vec3::X)).normalize_or_zero();
+    let gap = n.abs().dot(h) + rot.inv_rotate(n).abs().dot(h);
+    for a in [&rod, &poly] {
+        for b in [&rod, &poly] {
+            let mut tb = Transform3 {
+                p: n * (gap - 0.02),
+                q: rot,
+            };
+            let m = collide_shapes_3d(a, I, b, tb, 0.0, AUTO);
+            assert_patch(m, n, -0.02, 1);
+            let pt = m.points[0];
+            assert!(
+                (world(tb, pt.local_anchor_b) - pt.local_anchor_a + n * 0.02).length() < 1.0e-5
+            );
+            tb.p = n * (gap + 0.02);
+            assert_eq!(collide_shapes_3d(a, I, b, tb, 0.0, AUTO).point_count, 0)
+        }
+    }
+}
+#[test]
+fn hull_sat_is_bit_exact_across_widths() {
+    let h = hull(Vec3::splat(1.0));
+    let bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+    for i in 0..40 {
+        let tb = Transform3 {
+            p: Vec3::new(0.3, 1.92, -0.13),
+            q: Quat::from_axis_angle(
+                Vec3::new(0.1, 1.0, 0.2).normalize_or_zero(),
+                i as f32 * 0.15,
+            ),
+        };
+        let scalar = collide_shapes_3d(&h, I, &h, tb, 0.01, SimdMode::Scalar4);
+        assert!(scalar.point_count > 0);
+        for mode in [SimdMode::Wide4, AUTO] {
+            let m = collide_shapes_3d(&h, I, &h, tb, 0.01, mode);
+            assert_eq!(scalar, m);
+            assert_eq!(bits(scalar.normal), bits(m.normal));
+            for (p, q) in m.points().iter().zip(scalar.points()) {
+                assert_eq!(bits(p.point), bits(q.point));
+                assert_eq!(bits(p.local_anchor_a), bits(q.local_anchor_a));
+                assert_eq!(bits(p.local_anchor_b), bits(q.local_anchor_b));
+                assert_eq!(p.separation.to_bits(), q.separation.to_bits())
+            }
+        }
+    }
+}
+#[test]
+fn parallel_capsules_skew_crossings_and_polyhedron_features() {
+    let cap = Shape3d::Capsule(Capsule3d::try_vertical(1.0, 0.5).unwrap());
+    let side = at(Vec3::new(0.875, 0.25, 0.0));
+    assert_patch(
+        collide_shapes_3d(&cap, I, &cap, side, 0.0, AUTO),
+        Vec3::X,
+        -0.125,
+        2,
+    );
+    let skew = Shape3d::Capsule(Capsule3d::try_from_segment(-Vec3::X, Vec3::X, 0.5).unwrap());
+    assert_patch(
+        collide_shapes_3d(&cap, I, &skew, at(Vec3::Z * 0.75), 0.0, AUTO),
+        Vec3::Z,
+        -0.25,
+        1,
+    );
+    let sphere = Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap());
+    for (is_cap, s) in [(false, &sphere), (true, &cap)] {
+        assert_patch(
+            collide_shapes_3d(&sphere, I, s, side, 0.1, AUTO),
+            if is_cap {
+                Vec3::X
+            } else {
+                side.p.normalize_or_zero()
+            },
+            if is_cap {
+                -0.125
+            } else {
+                side.p.length() - 1.0
+            },
+            1,
+        )
+    }
+    for p in [cube(), hull(Vec3::splat(1.0))] {
+        assert_patch(
+            collide_shapes_3d(&p, I, &cap, at(Vec3::X * 1.375), 0.0, AUTO),
+            Vec3::X,
+            -0.125,
+            2,
+        );
+        let n = Vec3::new(1.0, 1.0, 1.0).normalize_or_zero();
+        assert_patch(
+            collide_shapes_3d(&p, I, &sphere, at(Vec3::splat(1.0) + n * 0.375), 0.0, AUTO),
+            n,
+            -0.125,
+            1,
+        );
+        let n = (Vec3::Y + Vec3::Z).normalize_or_zero();
+        let c = Shape3d::Capsule(
+            Capsule3d::try_from_segment(Vec3::new(-1.0, 0.4, -0.4), Vec3::new(1.0, -0.4, 0.4), 0.5)
+                .unwrap(),
+        );
+        assert_patch(
+            collide_shapes_3d(&p, I, &c, at(Vec3::Y + Vec3::Z + n * 0.375), 0.0, AUTO),
+            n,
+            -0.125,
+            1,
+        )
+    }
+}
+#[test]
+fn rounded_hull_corners_and_contained_ball() {
+    let core = ConvexHull3d::from_box(Vec3::splat(1.0)).unwrap();
+    let rounded = Shape3d::ConvexHull(Arc::new(
+        ConvexHull3d::try_from_points(core.vertices(), 0.25).unwrap(),
+    ));
+    let n = Vec3::splat(1.0).normalize_or_zero();
+    for gap in [0.375, 0.625] {
+        let t = at(Vec3::splat(2.0) + n * gap);
+        let m = collide_shapes_3d(&rounded, I, &rounded, t, 0.0, AUTO);
+        if gap < 0.5 {
+            assert_patch(m, n, gap - 0.5, 1)
+        } else {
+            assert_eq!(m.point_count, 0)
+        }
+    }
+    let sphere = Shape3d::Sphere(Sphere3d::try_new(0.25).unwrap());
+    assert_patch(
+        collide_shapes_3d(&cube(), I, &sphere, at(Vec3::Z * 0.75), 0.0, AUTO),
+        Vec3::Z,
+        -0.5,
+        1,
+    );
+}
+#[test]
+fn sliding_over_a_diagonal_has_no_horizontal_impulse() {
+    let v = vec![
+        Vec3::new(-5.0, 0.0, -5.0),
+        Vec3::new(-5.0, 0.0, 5.0),
+        Vec3::new(5.0, 0.0, 5.0),
+        Vec3::new(5.0, 0.0, -5.0),
+    ];
+    let mesh = Arc::new(TriMesh3d::try_new(v, vec![[0, 1, 2], [0, 2, 3]]).unwrap());
+    assert!(!mesh.is_edge_active(0, 2));
+    assert!(!mesh.is_edge_active(1, 0));
+    assert!(mesh.is_edge_active(1, 1));
+    let floor = Shape3d::TriMesh(mesh.clone());
+    let mut out = Vec::with_capacity(8);
+    let ptr = out.as_ptr();
+    for s in [
+        Shape3d::Sphere(Sphere3d::try_new(1.0).unwrap()),
+        cube(),
+        hull(Vec3::splat(1.0)),
+        Shape3d::Capsule(Capsule3d::try_from_segment(-Vec3::X, Vec3::X, 1.0).unwrap()),
+    ] {
+        for i in -25..=25 {
+            let t = at(Vec3::new(i as f32 * 0.05, 0.95, 0.0));
+            collide_shape_trimesh_3d(&s, t, &mesh, I, 0.01, AUTO, &mut out);
+            assert_eq!(out.len(), 1, "{i} {s:?} {out:?}");
+            assert_eq!(out[0].normal, -Vec3::Y);
+            assert!(abs_f32(out[0].depth() + 0.05) < 1.0e-5);
+            assert_eq!(out.as_ptr(), ptr);
+            if matches!(s, Shape3d::Sphere(_)) {
+                assert_eq!(out[0].point_count, 1);
+                assert_eq!(out[0].points[0].local_anchor_a, -Vec3::Y)
+            }
+            let m = collide_shapes_3d(&floor, I, &s, t, 0.01, AUTO);
+            assert_eq!(m.normal, Vec3::Y);
+            assert_eq!(m, out[0].flip());
+            if matches!(s, Shape3d::Box(_) | Shape3d::ConvexHull(_)) {
+                assert_eq!(m.point_count, 4);
+                assert!(area(&m.points, m.normal) > 7.99, "{i} {m:?}")
+            }
+        }
+    }
+    // Active outer corner shared with an inactive diagonal must keep its outward side normal.
+    let corner_sphere = Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap());
+    let side_hit = collide_shapes_3d(
+        &floor,
+        I,
+        &corner_sphere,
+        at(Vec3::new(-5.3, 0.0, -5.0)),
+        0.0,
+        AUTO,
+    );
+    assert_eq!(side_hit.point_count, 1);
+    assert!(side_hit.normal.x < -0.99, "{side_hit:?}");
+}
+
+#[cfg(test)]
+mod oracle_tests {
+    use super::*;
+    use alloc::sync::Arc;
+    use baryx_foundation::math::{Quat, sin_cos};
+    // Reference path constructs every edge before comparing projections.
+    fn reference_edges(a: Poly<'_>, b: Poly<'_>, mut threshold: f32) -> Option<EdgeAxis> {
+        let mut best = None;
+        let edge = |p: Poly<'_>, i: usize, n: Vec3| {
+            let v = p.tf.q.inv_rotate(n);
+            let c = [v.x, v.y, v.z];
+            p.edge(4 * i + usize::from(c[(i + 1) % 3] > 0.) + 2 * usize::from(c[(i + 2) % 3] > 0.))
+        };
+        for (i, x) in AXES.into_iter().enumerate() {
+            for (j, y) in AXES.into_iter().enumerate() {
+                let u = a.tf.q.rotate(x);
+                let v = b.tf.q.rotate(y);
+                let cross = u.cross(v);
+                let mut n = if cross.length_squared() < 1.0e-3 {
+                    wide(u).cross(wide(v)).unit()
+                } else {
+                    cross.normalize_or_zero()
+                };
+                if n == Vec3::ZERO {
+                    continue;
+                }
+                if (b.tf.p - a.tf.p).dot(n) < 0. {
+                    n = -n;
+                }
+                let ea = edge(a, i, n)?;
+                let eb = edge(b, j, -n)?;
+                let gap = (eb.line[0] - ea.line[0]).dot(n);
+                if gap > threshold {
+                    threshold = gap;
+                    best = Some(EdgeAxis {
+                        gap,
+                        n,
+                        a: ea,
+                        b: eb,
+                    });
+                }
+            }
+        }
+        best
+    }
+    #[test]
+    fn box_fast_path_preserves_sat_witness_bits() {
+        let bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        for i in 0..2048 {
+            let f = i as f32;
+            let (s, c) = sin_cos(f * 0.41);
+            let h = if i % 7 == 0 {
+                Vec3::new(256., 0.5, 256.)
+            } else {
+                Vec3::splat(0.5)
+            };
+            let angle = if i % 3 == 0 { f * 1e-8 } else { f * 0.337 };
+            let a = Poly {
+                core: Core::Box(Box3d { half_extents: h }),
+                mode: SimdMode::Auto,
+                extra_margin: 0.0,
+                tf: Transform3 {
+                    p: Vec3::ZERO,
+                    q: Quat::from_axis_angle(Vec3::Z, angle),
+                },
+            };
+            let b = Poly {
+                core: Core::Box(Box3d {
+                    half_extents: Vec3::splat(0.5),
+                }),
+                tf: Transform3 {
+                    p: Vec3::new(s, 0.999 + c * 0.1, c),
+                    q: Quat::from_axis_angle(Vec3::X, angle),
+                },
+                ..a
+            };
+            let x = polys(a, b, 0.02);
+            let y = poly_sat::<256>(a, b, 0.02, reference_edges);
+            assert_eq!(x, y);
+            assert_eq!(bits(x.normal), bits(y.normal));
+            for (p, q) in x.points().iter().zip(y.points()) {
+                assert_eq!(bits(p.local_anchor_a), bits(q.local_anchor_a));
+                assert_eq!(bits(p.local_anchor_b), bits(q.local_anchor_b));
+                assert_eq!(bits(p.point), bits(q.point));
+                assert_eq!(p.separation.to_bits(), q.separation.to_bits());
+            }
+        }
+    }
+    #[test]
+    fn local_box_clipping_preserves_witnesses_and_width_parity() {
+        let a = Shape3d::Box(Box3d::try_new(Vec3::splat(1.)).unwrap());
+        let b = Shape3d::Box(Box3d::try_new(Vec3::new(0.8, 0.5, 1.1)).unwrap());
+        for i in 0..512 {
+            let f = i as f32;
+            let (s, c) = sin_cos(f * 0.73);
+            let ta = Transform3 {
+                p: Vec3::new(-2., 3., 7.),
+                q: Quat::from_axis_angle(Vec3::X, f * 0.13),
+            };
+            let tb = Transform3 {
+                p: ta.p + ta.q.rotate(Vec3::new(c, 1.5 + 0.12 * s, s)),
+                q: ta.q
+                    * Quat::from_axis_angle(Vec3::Z, if i % 3 == 0 { 1e-6 * f } else { f * 0.21 }),
+            };
+            let oracle = collide_shapes_3d(&a, ta, &b, tb, 0.02, SimdMode::Scalar4);
+            for mode in [SimdMode::Wide4, SimdMode::Auto] {
+                let result = collide_shapes_3d(&a, ta, &b, tb, 0.02, mode);
+                assert_eq!(result, oracle);
+                for (k, p) in result.points().iter().enumerate() {
+                    let delta = world(tb, p.local_anchor_b) - world(ta, p.local_anchor_a);
+                    assert!(abs_f32(delta.dot(result.normal) - p.separation) < 1e-5);
+                    assert!(p.separation <= 0.02);
+                    assert!(
+                        result.points()[..k]
+                            .iter()
+                            .all(|q| q.feature_id != p.feature_id)
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn box_and_hull_dispatch_agree_with_full_projection_sat() {
+        let h = Vec3::new(1.25, 0.4, 0.7);
+        let box_shape = Shape3d::Box(Box3d::try_new(h).unwrap());
+        let hull = Shape3d::ConvexHull(Arc::new(ConvexHull3d::from_box(h).unwrap()));
+        let ta = Transform3::default();
+        for i in 1..=300 {
+            let f = i as f32;
+            let (s, c) = sin_cos(f * 1.715);
+            let (u, v) = sin_cos(f * 0.41);
+            let tb = Transform3 {
+                p: Vec3::new(s, u, c) * (1.3 + 0.65 * v),
+                q: Quat::from_axis_angle(Vec3::new(c, v, s).normalize_or_zero(), f * 0.337),
+            };
+            let axes = AXES.map(|a| tb.q.rotate(a));
+            let mut sep = f32::NEG_INFINITY;
+            for axis in AXES
+                .into_iter()
+                .chain(axes)
+                .chain(AXES.into_iter().flat_map(|a| axes.map(move |b| a.cross(b))))
+            {
+                if axis.length_squared() < 1.0e-12 {
+                    continue;
+                }
+                let n = axis.normalize_or_zero();
+                let gap = abs_f32(n.dot(tb.p)) - h.dot(n.abs()) - h.dot(tb.q.inv_rotate(n).abs());
+                sep = max_f32(sep, gap);
+            }
+            for (a, b) in [
+                (&box_shape, &box_shape),
+                (&box_shape, &hull),
+                (&hull, &hull),
+            ] {
+                let m = collide_shapes_3d(a, ta, b, tb, 0.0, SimdMode::Auto);
+                assert_eq!(m.point_count > 0, sep <= 0.0, "{i} {sep} {m:?}");
+                if sep < 0.0 {
+                    assert!(abs_f32(m.depth() - sep) < 2.0e-4, "{i} {sep} {m:?}");
+                    assert!(m.normal.dot(tb.p) > 0.0)
+                }
+            }
+        }
+    }
+}

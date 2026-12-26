@@ -1,0 +1,256 @@
+use crate::{
+    Box3d, ConvexHull3d, ConvexSupport3d, HullDispatchTier, Shape3d,
+    hull::{BOX_FACES, box_vertex},
+    precision::wide,
+    world,
+};
+use baryx_foundation::{
+    math::{DVec3, Transform3, Vec3, min_f32},
+    simd::SimdMode,
+};
+
+#[derive(Clone, Copy)]
+pub(super) enum Core<'a> {
+    Box(Box3d),
+    Hull(&'a ConvexHull3d),
+    Triangle([Vec3; 3], Vec3, bool),
+}
+#[derive(Clone, Copy)]
+pub(super) struct Poly<'a> {
+    pub(super) core: Core<'a>,
+    pub(super) tf: Transform3,
+    pub(super) mode: SimdMode,
+    pub(super) extra_margin: f32,
+}
+pub(super) const AXES: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
+#[derive(Clone, Copy, Default)]
+pub(super) struct Edge {
+    pub(super) line: [Vec3; 2],
+    pub(super) normals: [Vec3; 2],
+    pub(super) id: usize,
+}
+pub(super) fn box_edge_id(u: usize, v: usize) -> u8 {
+    let diff = u ^ v;
+    let axis = diff.trailing_zeros() as usize;
+    let j = (axis + 1) % 3;
+    let k = (axis + 2) % 3;
+    let lo = u & v;
+    (4 * axis + ((lo >> j) & 1) + 2 * ((lo >> k) & 1)) as u8
+}
+impl<'a> Poly<'a> {
+    pub(super) fn new(s: &'a Shape3d, tf: Transform3, mode: SimdMode) -> Option<Self> {
+        Self::new_with_extra(s, tf, mode, 0.0)
+    }
+    pub(super) fn new_with_extra(
+        s: &'a Shape3d,
+        tf: Transform3,
+        mode: SimdMode,
+        extra_margin: f32,
+    ) -> Option<Self> {
+        let core = match s {
+            Shape3d::Box(b) => Core::Box(*b),
+            Shape3d::ConvexHull(h) if h.tier() == HullDispatchTier::FastSimdSat => Core::Hull(h),
+            _ => return None,
+        };
+        Some(Self {
+            core,
+            tf,
+            mode,
+            extra_margin,
+        })
+    }
+    pub(super) fn margin(self) -> f32 {
+        let base = if let Core::Hull(h) = self.core {
+            h.radius()
+        } else {
+            0.0
+        };
+        base + self.extra_margin
+    }
+    pub(super) fn ball(self) -> (Vec3, f32) {
+        match self.core {
+            Core::Box(b) => {
+                let h = b.half_extents;
+                (self.tf.p, min_f32(h.x, min_f32(h.y, h.z)))
+            }
+            Core::Hull(h) => (world(self.tf, h.centroid()), h.inscribed_radius()),
+            Core::Triangle(v, _, _) => (world(self.tf, v[0]), 0.0),
+        }
+    }
+    pub(super) fn support(self, n: Vec3) -> Vec3 {
+        let d = self.tf.q.inv_rotate(n);
+        world(
+            self.tf,
+            match self.core {
+                Core::Box(b) => b.support(d),
+                Core::Hull(h) => h.support_vertex_simd(d, self.mode).1,
+                Core::Triangle(v, _, _) => v.support(d),
+            },
+        )
+    }
+    // Full projection for poorly conditioned cross products. Rotate the
+    // direction in binary64 so a long axis cannot amplify f32 rounding.
+    pub(super) fn support_height(self, n: DVec3) -> f64 {
+        let d = crate::precision::rotate(self.tf.q.conjugate(), n);
+        let vertices: &[Vec3] = match self.core {
+            Core::Box(b) => return wide(b.half_extents).dot(d.abs()),
+            Core::Hull(h) => h.vertices(),
+            Core::Triangle(ref v, _, _) => v,
+        };
+        vertices
+            .iter()
+            .map(|&p| wide(p).dot(d))
+            .fold(f64::NEG_INFINITY, baryx_foundation::math::max_f64)
+    }
+    pub(super) fn gap(self, other: Self, n: DVec3) -> f64 {
+        (wide(other.tf.p) - wide(self.tf.p)).dot(n)
+            - self.support_height(n)
+            - other.support_height(-n)
+    }
+    pub(super) fn face_count(self) -> usize {
+        match self.core {
+            Core::Box(_) => 6,
+            Core::Hull(h) => h.faces().len(),
+            Core::Triangle(_, _, one_sided) => {
+                if one_sided {
+                    1
+                } else {
+                    2
+                }
+            }
+        }
+    }
+    pub(super) fn normal(self, i: usize) -> Vec3 {
+        self.tf.q.rotate(match self.core {
+            Core::Box(_) => AXES[i / 2] * if i.is_multiple_of(2) { -1.0 } else { 1.0 },
+            Core::Hull(h) => h.planes()[i].normal,
+            Core::Triangle(_, n, _) => {
+                if i == 0 {
+                    n
+                } else {
+                    -n
+                }
+            }
+        })
+    }
+    pub(super) fn sides(self, i: usize) -> usize {
+        match self.core {
+            Core::Box(_) => 4,
+            Core::Hull(h) => h.faces()[i].edge_count as usize,
+            Core::Triangle(..) => 3,
+        }
+    }
+    pub(super) fn vertex(self, i: usize, j: usize) -> Vec3 {
+        world(
+            self.tf,
+            match self.core {
+                Core::Box(b) => box_vertex(b.half_extents, BOX_FACES[i][j]),
+                Core::Hull(h) => {
+                    let e = h.half_edges()[h.faces()[i].first_edge as usize + j];
+                    h.vertices()[e.origin as usize]
+                }
+                Core::Triangle(v, _, _) => v[if i == 0 { j } else { 2 - j }],
+            },
+        )
+    }
+    pub(super) fn face_edge_id(self, face: usize, j: usize) -> u8 {
+        match self.core {
+            Core::Box(_) => {
+                let u = BOX_FACES[face][j];
+                let v = BOX_FACES[face][(j + 1) % 4];
+                box_edge_id(u, v)
+            }
+            Core::Hull(h) => h.undirected_edge_id(h.faces()[face].first_edge as usize + j) & 0x7f,
+            Core::Triangle(..) => {
+                if face == 0 {
+                    j as u8
+                } else {
+                    [1, 0, 2][j]
+                }
+            }
+        }
+    }
+    pub(super) fn find_incident_face(self, ref_normal: Vec3) -> usize {
+        if let Core::Hull(h) = self.core {
+            let local_n = self.tf.q.inv_rotate(ref_normal);
+            return h.find_incident_face(local_n, self.mode);
+        }
+        let mut incident = 0;
+        let mut best_dot = self.normal(0).dot(ref_normal);
+        for j in 1..self.face_count() {
+            let d = self.normal(j).dot(ref_normal);
+            if d < best_dot {
+                best_dot = d;
+                incident = j;
+            }
+        }
+        incident
+    }
+    pub(super) fn edge_count(self) -> usize {
+        match self.core {
+            Core::Box(_) => 12,
+            Core::Hull(h) => h.half_edges().len(),
+            Core::Triangle(..) => 3,
+        }
+    }
+    pub(super) fn edge(self, i: usize) -> Option<Edge> {
+        let (line, normals) = match self.core {
+            Core::Box(b) => {
+                let axis = i / 4;
+                let j = (axis + 1) % 3;
+                let k = (axis + 2) % 3;
+                let bits = ((i & 1) << j) | (((i >> 1) & 1) << k);
+                (
+                    [
+                        box_vertex(b.half_extents, bits),
+                        box_vertex(b.half_extents, bits | (1 << axis)),
+                    ],
+                    [
+                        self.normal(2 * j + (i & 1)),
+                        self.normal(2 * k + ((i >> 1) & 1)),
+                    ],
+                )
+            }
+            Core::Hull(h) => {
+                let e = h.half_edges()[i];
+                if i > e.twin as usize {
+                    return None;
+                }
+                let twin = h.half_edges()[e.twin as usize];
+                (
+                    [
+                        h.vertices()[e.origin as usize],
+                        h.vertices()[twin.origin as usize],
+                    ],
+                    [
+                        self.normal(e.face as usize),
+                        self.normal(twin.face as usize),
+                    ],
+                )
+            }
+            Core::Triangle(v, _, _) => {
+                let n = self.normal(0);
+                ([v[i], v[(i + 1) % 3]], [n, -n])
+            }
+        };
+        Some(Edge {
+            line: line.map(|p| world(self.tf, p)),
+            normals,
+            id: i,
+        })
+    }
+    pub(super) fn edges(self) -> impl Iterator<Item = Edge> + 'a {
+        (0..self.edge_count()).filter_map(move |i| self.edge(i))
+    }
+}
+impl ConvexSupport3d for [Vec3; 3] {
+    fn support(&self, d: Vec3) -> Vec3 {
+        let mut p = self[0];
+        for &q in &self[1..] {
+            if q.dot(d) > p.dot(d) {
+                p = q
+            }
+        }
+        p
+    }
+}
