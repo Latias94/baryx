@@ -14,7 +14,6 @@ use baryx_foundation::math::{
     Mat3, abs_f32, atan2, clamp_f32, flush_subnormal_f32, max_f32, min_f32, sqrt_f32,
 };
 use baryx_geom3d::SoftBodyVertexHit3d;
-use core::f32::consts::FRAC_1_SQRT_2;
 
 /// Per-shape contact overrides negotiated by [`SoftBodyContactListener::on_validate`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1653,122 +1652,20 @@ fn mask_translation(v: Vec3, locks: LockedAxes3d) -> Vec3 {
     )
 }
 
-/// Recovers exact `(com_offset_from_origin, locked_inv_mass, locked_world_inv_i)` of any
-/// dynamic rigid body using exact quadratic/linear probes of `try_inverse_mass_at_point`.
+/// Queries exact `(com_offset_from_origin, locked_inv_mass, locked_world_inv_i)` of any
+/// rigid body in O(1) via `World3dCore::body_mobility_world`.
 fn probe_dynamic_mass_properties<P: WorldPos3>(
     world: &World3dCore<P>,
     body: BodyId,
     origin: P,
 ) -> Result<(Vec3, Vec3, SymMat3)> {
-    let probe = |r: Vec3, n: Vec3| world.try_inverse_mass_at_point(body, origin.add_f32(r), n);
-
-    let f0x = probe(Vec3::ZERO, Vec3::X)?;
-    let f0y = probe(Vec3::ZERO, Vec3::Y)?;
-    let f0z = probe(Vec3::ZERO, Vec3::Z)?;
-
-    // 6 cardinal probes: quadratic gives I_xx, I_yy, I_zz; linear gives (n x (I_inv a)) . c.
-    let fp_yz = probe(Vec3::Y, Vec3::Z)?;
-    let fm_yz = probe(-Vec3::Y, Vec3::Z)?;
-    let fp_zy = probe(Vec3::Z, Vec3::Y)?;
-    let fm_zy = probe(-Vec3::Z, Vec3::Y)?;
-
-    let fp_zx = probe(Vec3::Z, Vec3::X)?;
-    let fm_zx = probe(-Vec3::Z, Vec3::X)?;
-    let fp_xz = probe(Vec3::X, Vec3::Z)?;
-    let fm_xz = probe(-Vec3::X, Vec3::Z)?;
-
-    let fp_xy = probe(Vec3::X, Vec3::Y)?;
-    let fm_xy = probe(-Vec3::X, Vec3::Y)?;
-    let fp_yx = probe(Vec3::Y, Vec3::X)?;
-    let fm_yx = probe(-Vec3::Y, Vec3::X)?;
-
-    let i_xx = max_f32(0.0, 0.5 * (fp_yz + fm_yz - 2.0 * f0z));
-    let i_yy = max_f32(0.0, 0.5 * (fp_zx + fm_zx - 2.0 * f0x));
-    let i_zz = max_f32(0.0, 0.5 * (fp_xy + fm_xy - 2.0 * f0y));
-
-    let (i_xy, i_xz, i_yz) = if i_xx + i_yy + i_zz > 0.0 {
-        let u_xy = Vec3::new(-FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0.0);
-        let q_xy = 0.5 * (probe(u_xy, Vec3::Z)? + probe(-u_xy, Vec3::Z)? - 2.0 * f0z);
-        let u_xz = Vec3::new(FRAC_1_SQRT_2, 0.0, -FRAC_1_SQRT_2);
-        let q_xz = 0.5 * (probe(u_xz, Vec3::Y)? + probe(-u_xz, Vec3::Y)? - 2.0 * f0y);
-        let u_yz = Vec3::new(0.0, -FRAC_1_SQRT_2, FRAC_1_SQRT_2);
-        let q_yz = 0.5 * (probe(u_yz, Vec3::X)? + probe(-u_yz, Vec3::X)? - 2.0 * f0x);
-        (
-            q_xy - 0.5 * (i_xx + i_yy),
-            q_xz - 0.5 * (i_xx + i_zz),
-            q_yz - 0.5 * (i_yy + i_zz),
-        )
-    } else {
-        (0.0, 0.0, 0.0)
-    };
-
-    let inv_i = SymMat3 {
-        xx: flush_subnormal_f32(i_xx),
-        yy: flush_subnormal_f32(i_yy),
-        zz: flush_subnormal_f32(i_zz),
-        xy: flush_subnormal_f32(i_xy),
-        xz: flush_subnormal_f32(i_xz),
-        yz: flush_subnormal_f32(i_yz),
-    };
-
-    // Recover COM offset `c` via normal equations over the 6 cardinal linear terms:
-    // lin(u, n) = 0.25 * (f(-u, n) - f(+u, n)) = (n x (I_inv * (u x n))) . c
-    let mut ata = SymMat3::ZERO;
-    let mut atb = Vec3::ZERO;
-    let rows = [
-        (Vec3::X, Vec3::Z, 0.25 * (fm_yz - fp_yz)),
-        (-Vec3::X, Vec3::Y, 0.25 * (fm_zy - fp_zy)),
-        (Vec3::Y, Vec3::X, 0.25 * (fm_zx - fp_zx)),
-        (-Vec3::Y, Vec3::Z, 0.25 * (fm_xz - fp_xz)),
-        (Vec3::Z, Vec3::Y, 0.25 * (fm_xy - fp_xy)),
-        (-Vec3::Z, Vec3::X, 0.25 * (fm_yx - fp_yx)),
-    ];
-    for (a_dir, n_dir, rhs) in rows {
-        let v = n_dir.cross(inv_i.mul_vec3(a_dir));
-        ata.xx += v.x * v.x;
-        ata.yy += v.y * v.y;
-        ata.zz += v.z * v.z;
-        ata.xy += v.x * v.y;
-        ata.xz += v.x * v.z;
-        ata.yz += v.y * v.z;
-        atb += v * rhs;
-    }
-
-    let trace = ata.xx + ata.yy + ata.zz;
-    let com_offset = if trace > 1e-24 && atb.length_squared() > 1e-24 {
-        let mut reg = ata;
-        let eps = trace * 1e-12;
-        if reg.xx <= eps {
-            reg.xx = 1.0;
-            reg.xy = 0.0;
-            reg.xz = 0.0;
-            atb.x = 0.0;
-        }
-        if reg.yy <= eps {
-            reg.yy = 1.0;
-            reg.xy = 0.0;
-            reg.yz = 0.0;
-            atb.y = 0.0;
-        }
-        if reg.zz <= eps {
-            reg.zz = 1.0;
-            reg.xz = 0.0;
-            reg.yz = 0.0;
-            atb.z = 0.0;
-        }
-        reg.inverse_or_zero().mul_vec3(atb).flush_subnormal()
-    } else {
-        Vec3::ZERO
-    };
-
-    let inv_mass = if com_offset == Vec3::ZERO {
-        Vec3::new(max_f32(0.0, f0x), max_f32(0.0, f0y), max_f32(0.0, f0z))
-    } else {
-        Vec3::new(
-            max_f32(0.0, probe(com_offset, Vec3::X)?),
-            max_f32(0.0, probe(com_offset, Vec3::Y)?),
-            max_f32(0.0, probe(com_offset, Vec3::Z)?),
-        )
-    };
+    let (com, scalar_inv_mass, inv_i) = world
+        .body_mobility_world(body)
+        .ok_or(PhysicsError::InvalidHandle)?;
+    let locks = world
+        .body_locked_axes(body)
+        .ok_or(PhysicsError::InvalidHandle)?;
+    let inv_mass = mask_translation(Vec3::splat(scalar_inv_mass), locks);
+    let com_offset = com.sub_to_f32(origin).flush_subnormal();
     Ok((com_offset, inv_mass, inv_i))
 }

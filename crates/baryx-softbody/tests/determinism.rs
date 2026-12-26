@@ -119,12 +119,13 @@ fn portable_trace() {
         }
     }
     // One fixed reference shared by native and wasm32, including the rigid host.
-    // Regenerated after correcting the signed lift on the wind-loaded cloth.
+    // Regenerated after Phase H exact O(1) `body_mobility_world`, `Mat3` box-box narrowphase,
+    // and symmetric 2x2 paired Finish(1) propagation.
     assert_eq!(
         h.finalize(),
         [
-            184, 105, 66, 239, 110, 132, 140, 84, 109, 173, 158, 136, 174, 95, 76, 169, 141, 200,
-            227, 224, 0, 253, 83, 247, 204, 40, 36, 187, 147, 62, 250, 224
+            206, 22, 78, 111, 106, 245, 22, 53, 60, 133, 138, 127, 96, 161, 151, 129, 93, 170, 192,
+            158, 251, 59, 59, 253, 45, 216, 82, 213, 17, 194, 209, 34
         ]
     );
 }

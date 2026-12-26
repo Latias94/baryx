@@ -57,11 +57,16 @@ fn same_humanoid_lands_and_keeps_pivots_coincident_under_impulse() {
     let velocity = world.articulation_link_velocity(links[0]).unwrap().linear;
     assert!(velocity.length() < 0.3, "root velocity {velocity:?}");
     let head = world.articulation_link_pose(links[3]).unwrap();
+    let before_v = world.articulation_link_velocity(links[3]).unwrap();
     let world_impulse = Vec3::new(54.0, 0.0, 12.0);
     world
         .apply_articulation_link_impulse(links[3], head.p, world_impulse, Vec3::Y * 2.0)
         .unwrap();
-    assert!(world.articulation_link_velocity(links[3]).unwrap().linear.x > 1.0);
+    let after_v = world.articulation_link_velocity(links[3]).unwrap();
+    assert!(
+        after_v.linear.x - before_v.linear.x > 1.0,
+        "head impulse delta too small: before={before_v:?} after={after_v:?}"
+    );
     for _ in 0..14 {
         world.step(DT).unwrap();
         tree.read_world_poses(&world, &mut output).unwrap();

@@ -243,6 +243,7 @@ pub(super) struct Work {
     pub(super) ut: SpatialMat6,
     pub(super) inv: SpatialMat6,
     pub(super) u: Six,
+    pub(super) u_scale: f64,
     pub(super) a: Six,
     pub(super) qdd: Six,
     pub(super) passive_tau: Six,
@@ -484,17 +485,18 @@ impl Work {
             return false;
         }
         let candidates = stop_normals(joint, q);
+        let qdd_tol = 64. * f64::EPSILON * sqrt_f64(dot(self.qdd, self.qdd));
+        let u_tol = 64. * f64::EPSILON * max_f64(sqrt_f64(dot(self.u, self.u)), self.u_scale);
         for (i, axis) in candidates.into_iter().enumerate() {
             if axis == Vec3::ZERO || q.velocity.dot(axis) < 0. {
                 continue;
             }
             if self.stops[i] == Vec3::ZERO {
-                if dot(self.qdd, rates(axis)) > 0. {
+                if dot(self.qdd, rates(axis)) > qdd_tol {
                     self.stops[i] = axis;
                     return true;
                 }
-            } else if dot(self.u, rates(axis)) < -64. * f64::EPSILON * sqrt_f64(dot(self.u, self.u))
-            {
+            } else if dot(self.u, rates(axis)) < -u_tol {
                 self.stops[i] = Vec3::ZERO;
                 return true;
             }
@@ -521,6 +523,7 @@ impl Work {
         let mut rhs = self.u;
         add_scaled(&mut rhs, self.ut.mul(a), -1.);
         self.qdd = self.inv.mul(rhs);
+        self.u_scale = sqrt_f64(dot(rhs, rhs));
         // Save D qdd residual for the impulse active set (only armature
         // contributes to the joint-space diagonal in an impulse solve).
         if self.stops != [Vec3::ZERO; 3] {
@@ -879,5 +882,38 @@ mod secular_tests {
         singular.factor_3x3();
         assert!(!singular.eig_valid);
         assert_eq!(singular.update(ZERO), Err(INVALID));
+    }
+
+    #[test]
+    fn update_stops_ignores_roundoff_tangent_qdd_and_zero_reaction_noise() {
+        let joint = ArticulationJoint::Revolute {
+            axis: Vec3::X,
+            limits: Some((-0.5, 0.5)),
+            drive: None,
+        };
+        let q = JointState {
+            position: 0.5,
+            velocity: Vec3::ZERO,
+            orientation: Quat::IDENTITY,
+        };
+        // Roundoff-level positive qdd along the stop normal must not activate the stop.
+        let mut w = Work {
+            qdd: [3e-16, 0.0, -0.15, 0.0, 0.0, 0.0],
+            ..Work::default()
+        };
+        assert!(!w.update_stops(joint, q, false));
+        assert_eq!(w.stops[0], Vec3::ZERO);
+
+        // Once active, cancellation-noise residual u ~ -1e-18 against O(1e-3) rhs must not drop.
+        w.stops[0] = Vec3::X;
+        w.u = [-1.1e-18, -1.9e-18, -5.5e-17, 0.0, 0.0, 0.0];
+        w.u_scale = 1.06e-3;
+        assert!(!w.update_stops(joint, q, false));
+        assert_eq!(w.stops[0], Vec3::X);
+
+        // Genuine pulling reaction must still drop immediately.
+        w.u[0] = -1e-6;
+        assert!(w.update_stops(joint, q, false));
+        assert_eq!(w.stops[0], Vec3::ZERO);
     }
 }

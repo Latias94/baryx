@@ -117,6 +117,7 @@ impl ArticulationTree {
             let mut rhs = w.u;
             add_scaled(&mut rhs, c.ut.mul(a), -1.);
             w.qdd = c.inv.mul(rhs);
+            w.u_scale = sqrt_f64(dot(rhs, rhs));
             add_scaled(&mut a, link.st.transpose_mul(w.qdd), 1.);
             w.a = a;
             if !a.iter().all(|x| x.is_finite()) {

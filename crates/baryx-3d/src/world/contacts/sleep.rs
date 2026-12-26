@@ -385,12 +385,13 @@ impl<P: WorldPos3> World3dCore<P> {
         let c = self.s.config;
         self.broad.sleep.clear();
         let staged = self.stage_sweeps(filter, scheduler, hooks)?;
-        let has_phase_joints = self.s.links.iter().any(|l| {
-            matches!(
-                l.desc.kind,
-                JointKind3d::Gear(_) | JointKind3d::RackAndPinion(_)
-            )
-        });
+        let has_phase_joints = !self.solver.has_no_phase_joints(&self.s)
+            && self.s.links.iter().any(|l| {
+                matches!(
+                    l.desc.kind,
+                    JointKind3d::Gear(_) | JointKind3d::RackAndPinion(_)
+                )
+            });
         let can_parallel_ccd = !staged && hooks.is_none() && self.s.passage.surfaces.is_empty();
         let in_place = self.s.sensors.ids.is_empty()
             && !has_phase_joints

@@ -594,24 +594,27 @@ impl ArticulatedRagdoll3d {
                 *force = support * (m.mass / mass);
             }
         }
-        // Replace persistent weight support, including after disabling a controller.
-        let (sleeping, time) = world.save_articulation_state(self.id, &mut self.shadow)?;
+        // Replace persistent weight support in O(1) per link without dirtying ABA/AABB/queries.
         for (i, &linear) in self.support.iter().enumerate() {
-            let local = if distributed {
-                self.bone_in_link[i].transform_point(self.asset.mass_properties()[i].center)
+            let wrench = if linear == Vec3::ZERO {
+                baryx_3d::SpatialVec6 {
+                    linear: Vec3::ZERO,
+                    angular: Vec3::ZERO,
+                }
             } else {
-                self.bone_in_link[i].p
-            };
-            let arm = self.shadow.link_world_pose(i)?.q.rotate(local);
-            self.shadow.set_external_wrench(
-                i,
+                let local = if distributed {
+                    self.bone_in_link[i].transform_point(self.asset.mass_properties()[i].center)
+                } else {
+                    self.bone_in_link[i].p
+                };
+                let arm = world.articulation_link_pose(self.links[i])?.q.rotate(local);
                 baryx_3d::SpatialVec6 {
                     linear,
                     angular: arm.cross(linear),
-                },
-            )?;
+                }
+            };
+            world.set_articulation_link_external_wrench(self.links[i], wrench)?;
         }
-        world.restore_articulation_state(self.id, &self.shadow, sleeping, time)?;
         if hit_active {
             hit.advance(dt);
             guard.set_hit_reaction(hit);

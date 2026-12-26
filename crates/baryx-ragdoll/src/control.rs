@@ -521,10 +521,9 @@ impl ClosedLoopEndpoint3d {
     }
 }
 
-// Reconstructs the requested blocks of the exact 6x6 rigid-body Delassus matrix at `anchor_pos`
-// `[m⁻¹ + [r]×ᵀ I⁻¹ [r]×, -[r]× I⁻¹; I⁻¹ [r]×, I⁻¹]` from `try_inverse_mass_at_point`
-// via polarization and centered spatial differences, zero heap allocations.
-// For linear-only (spherical) loops, skips all 22 angular/cross-coupling probes (6 probes vs 28).
+// Computes the requested blocks of the exact 6x6 rigid-body Delassus matrix at `p`
+// `[m⁻¹ + [r]×ᵀ I⁻¹ [r]×, -[r]× I⁻¹; I⁻¹ [r]×, I⁻¹]` in O(1) directly from
+// `World3dCore::body_mobility_world` and `body_locked_axes`, zero heap allocations.
 fn rigid_body_spatial_response<P: WorldPos3>(
     world: &World3dCore<P>,
     body: BodyId,
@@ -532,127 +531,94 @@ fn rigid_body_spatial_response<P: WorldPos3>(
     need_lin: bool,
     need_ang: bool,
 ) -> Res<[[f64; 6]; 6]> {
-    const INV_SQRT2: f32 = core::f32::consts::FRAC_1_SQRT_2;
-    let eval =
-        |pt: P, n: Vec3| -> Res<f64> { Ok(world.try_inverse_mass_at_point(body, pt, n)? as f64) };
+    finite(p.to_dvec3().sub_to_f32(baryx_3d::DVec3::ZERO).is_finite())?;
+    let (com, scalar_inv_mass, inv_i) = world
+        .body_mobility_world(body)
+        .ok_or(PhysicsError::InvalidHandle)?;
+    let bits = world
+        .body_locked_axes(body)
+        .ok_or(PhysicsError::InvalidHandle)?
+        .0;
     let mut k = [[0.0f64; 6]; 6];
-
-    let f_x = eval(p, Vec3::X)?;
-    let f_y = eval(p, Vec3::Y)?;
-    let f_z = eval(p, Vec3::Z)?;
-    let (f_xy, f_yz) = if need_lin {
-        // Linear 3x3 block K_ll = m⁻¹ + [r]×ᵀ I⁻¹ [r]×
-        let f_xy = eval(p, Vec3::new(INV_SQRT2, INV_SQRT2, 0.0))?;
-        let f_xz = eval(p, Vec3::new(INV_SQRT2, 0.0, INV_SQRT2))?;
-        let f_yz = eval(p, Vec3::new(0.0, INV_SQRT2, INV_SQRT2))?;
-        k[0][0] = f_x;
-        k[1][1] = f_y;
-        k[2][2] = f_z;
-        let k_xy = f_xy - 0.5 * (f_x + f_y);
-        let k_xz = f_xz - 0.5 * (f_x + f_z);
-        let k_yz = f_yz - 0.5 * (f_y + f_z);
-        k[0][1] = k_xy;
-        k[1][0] = k_xy;
-        k[0][2] = k_xz;
-        k[2][0] = k_xz;
-        k[1][2] = k_yz;
-        k[2][1] = k_yz;
-        (f_xy, f_yz)
-    } else {
-        (0.0, 0.0)
-    };
-    if !need_ang {
+    if !need_lin && !need_ang {
         return Ok(k);
     }
 
-    // Centered differences around `p` recover exact world inverse inertia `K_aa = I_w⁻¹`
-    // and cross-coupling `K_la = -[r]× I_w⁻¹` (`d × n` picks the torque direction):
-    //   0.5 * (f(p+d, n) + f(p-d, n)) - f(p, n) = (d × n)ᵀ I_w⁻¹ (d × n)
-    //   0.25 * (f(p+d, n) - f(p-d, n))          = nᵀ K_la (d × n)
-    let diff_pair = |d: Vec3, n: Vec3, f0: f64| -> Res<(f64, f64)> {
-        let fp = eval(p.add_f32(d), n)?;
-        let fm = eval(p.add_f32(-d), n)?;
-        Ok((0.5 * (fp + fm) - f0, 0.25 * (fp - fm)))
-    };
+    let i_xx = inv_i.xx as f64;
+    let i_yy = inv_i.yy as f64;
+    let i_zz = inv_i.zz as f64;
+    let i_xy = inv_i.xy as f64;
+    let i_xz = inv_i.xz as f64;
+    let i_yz = inv_i.yz as f64;
 
-    // d = +Y, n = +Z -> d × n = +X  => (I_xx, K_la[2][0])
-    let (i_xx, kla_20) = diff_pair(Vec3::Y, Vec3::Z, f_z)?;
-    // d = +Z, n = +X -> d × n = +Y  => (I_yy, K_la[0][1])
-    let (i_yy, kla_01) = diff_pair(Vec3::Z, Vec3::X, f_x)?;
-    // d = +X, n = +Y -> d × n = +Z  => (I_zz, K_la[1][2])
-    let (i_zz, kla_12) = diff_pair(Vec3::X, Vec3::Y, f_y)?;
-
-    // Off-diagonal I_w⁻¹ entries:
-    // d = (X-Y)/√2, n = Z -> d × n = (-Y-X)/√2 => 0.5*(I_xx + I_yy + 2*I_xy)
-    let (s_xy, _) = diff_pair(Vec3::new(INV_SQRT2, -INV_SQRT2, 0.0), Vec3::Z, f_z)?;
-    // d = (X-Z)/√2, n = Y -> d × n = (Z+X)/√2  => 0.5*(I_xx + I_zz + 2*I_xz)
-    let (s_xz, _) = diff_pair(Vec3::new(INV_SQRT2, 0.0, -INV_SQRT2), Vec3::Y, f_y)?;
-    // d = (Y-Z)/√2, n = X -> d × n = (-Z-Y)/√2 => 0.5*(I_yy + I_zz + 2*I_yz)
-    let (s_yz, _) = diff_pair(Vec3::new(0.0, INV_SQRT2, -INV_SQRT2), Vec3::X, f_x)?;
-
-    let i_xx = if i_xx > 1e-12 { i_xx } else { 0.0 };
-    let i_yy = if i_yy > 1e-12 { i_yy } else { 0.0 };
-    let i_zz = if i_zz > 1e-12 { i_zz } else { 0.0 };
-    let i_xy = if i_xx > 0.0 && i_yy > 0.0 {
-        s_xy - 0.5 * (i_xx + i_yy)
-    } else {
-        0.0
-    };
-    let i_xz = if i_xx > 0.0 && i_zz > 0.0 {
-        s_xz - 0.5 * (i_xx + i_zz)
-    } else {
-        0.0
-    };
-    let i_yz = if i_yy > 0.0 && i_zz > 0.0 {
-        s_yz - 0.5 * (i_yy + i_zz)
-    } else {
-        0.0
-    };
-    k[3][3] = i_xx;
-    k[4][4] = i_yy;
-    k[5][5] = i_zz;
-    k[3][4] = i_xy;
-    k[4][3] = i_xy;
-    k[3][5] = i_xz;
-    k[5][3] = i_xz;
-    k[4][5] = i_yz;
-    k[5][4] = i_yz;
-
-    if !need_lin {
-        return Ok(k);
+    if need_ang {
+        k[3][3] = i_xx;
+        k[4][4] = i_yy;
+        k[5][5] = i_zz;
+        k[3][4] = i_xy;
+        k[4][3] = i_xy;
+        k[3][5] = i_xz;
+        k[5][3] = i_xz;
+        k[4][5] = i_yz;
+        k[5][4] = i_yz;
     }
 
-    // Remaining off-diagonal K_la entries:
-    // d = -Z, n = +Y -> d × n = +X  => K_la[1][0]
-    let (_, kla_10) = diff_pair(-Vec3::Z, Vec3::Y, f_y)?;
-    // d = -X, n = +Z -> d × n = +Y  => K_la[2][1]
-    let (_, kla_21) = diff_pair(-Vec3::X, Vec3::Z, f_z)?;
-    // d = -Y, n = +X -> d × n = +Z  => K_la[0][2]
-    let (_, kla_02) = diff_pair(-Vec3::Y, Vec3::X, f_x)?;
+    if need_lin {
+        let r = p.sub_to_f32(com);
+        let (rx, ry, rz) = (r.x as f64, r.y as f64, r.z as f64);
+        // K_la = -[r]× I_w⁻¹, where -[r]× = [[0, rz, -ry], [-rz, 0, rx], [ry, -rx, 0]].
+        let kla_00 = rz * i_xy - ry * i_xz;
+        let kla_01 = rz * i_yy - ry * i_yz;
+        let kla_02 = rz * i_yz - ry * i_zz;
+        let kla_10 = -rz * i_xx + rx * i_xz;
+        let kla_11 = -rz * i_xy + rx * i_yz;
+        let kla_12 = -rz * i_xz + rx * i_zz;
+        let kla_20 = ry * i_xx - rx * i_xy;
+        let kla_21 = ry * i_xy - rx * i_yy;
+        let kla_22 = ry * i_xz - rx * i_yz;
 
-    // Diagonal K_la entries from traceless identity tr(-[r]× I_w⁻¹) = 0 plus two orthogonal pairs:
-    let (_, diff_xy) = diff_pair(Vec3::Z, Vec3::new(INV_SQRT2, INV_SQRT2, 0.0), f_xy)?;
-    let (_, diff_yz) = diff_pair(Vec3::X, Vec3::new(0.0, INV_SQRT2, INV_SQRT2), f_yz)?;
-    let delta_10 = 2.0 * diff_xy + kla_10 - kla_01;
-    let delta_21 = 2.0 * diff_yz + kla_21 - kla_12;
-    let kla_11 = (delta_10 - delta_21) / 3.0;
-    let kla_00 = kla_11 - delta_10;
-    let kla_22 = kla_11 + delta_21;
+        // K_ll = diag(m⁻¹) + K_la [r]×, where [r]× = [[0, -rz, ry], [rz, 0, -rx], [-ry, rx, 0]].
+        let mx = if bits & 1 == 0 {
+            scalar_inv_mass as f64
+        } else {
+            0.0
+        };
+        let my = if bits & 2 == 0 {
+            scalar_inv_mass as f64
+        } else {
+            0.0
+        };
+        let mz = if bits & 4 == 0 {
+            scalar_inv_mass as f64
+        } else {
+            0.0
+        };
 
-    let kla = [
-        [kla_00, kla_01, kla_02],
-        [kla_10, kla_11, kla_12],
-        [kla_20, kla_21, kla_22],
-    ];
-    for r in 0..3 {
-        for c in 0..3 {
-            let val = if k[3 + c][3 + c] > 0.0 {
-                kla[r][c]
-            } else {
-                0.0
-            };
-            k[r][3 + c] = val;
-            k[3 + c][r] = val;
+        k[0][0] = mx + kla_01 * rz - kla_02 * ry;
+        k[1][1] = my - kla_10 * rz + kla_12 * rx;
+        k[2][2] = mz + kla_20 * ry - kla_21 * rx;
+        let k01 = -kla_00 * rz + kla_02 * rx;
+        let k02 = kla_00 * ry - kla_01 * rx;
+        let k12 = kla_10 * ry - kla_11 * rx;
+        k[0][1] = k01;
+        k[1][0] = k01;
+        k[0][2] = k02;
+        k[2][0] = k02;
+        k[1][2] = k12;
+        k[2][1] = k12;
+
+        if need_ang {
+            let kla = [
+                [kla_00, kla_01, kla_02],
+                [kla_10, kla_11, kla_12],
+                [kla_20, kla_21, kla_22],
+            ];
+            for row in 0..3 {
+                for col in 0..3 {
+                    k[row][3 + col] = kla[row][col];
+                    k[3 + col][row] = kla[row][col];
+                }
+            }
         }
     }
     Ok(k)
