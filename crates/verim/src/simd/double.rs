@@ -1,0 +1,214 @@
+//! Binary64 kernels share hardware witnesses with binary32.
+use super::{SimdLevel, SliceTooShort, sealed};
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon;
+mod scalar;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm;
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+mod x86;
+pub use scalar::Scalar2Token;
+
+/// Largest binary64 vector width (AVX2).
+pub const MAX_SIMD64_LANES: usize = 4;
+
+/// Sealed binary64 operations on independent lanes. Use masks produced by comparisons.
+/// The shared [SimdLevel::Scalar4] denotes [Scalar2Token] for binary64.
+pub trait Simd64: sealed::Sealed + Copy + Send + Sync + core::fmt::Debug + 'static {
+    /// Number of binary64 lanes.
+    const LANES: usize;
+    /// Backend tier shared with binary32.
+    const LEVEL: SimdLevel;
+    /// Packed binary64 values.
+    type F64s: Copy;
+    /// Packed predicates, one per lane.
+    type Mask64: Copy;
+    /// Reads one vector from the start of a slice.
+    #[inline(always)]
+    fn load(self, src: &[f64]) -> Result<Self::F64s, SliceTooShort> {
+        let mut values = [0.0; MAX_SIMD64_LANES];
+        values[..Self::LANES].copy_from_slice(src.get(..Self::LANES).ok_or(SliceTooShort)?);
+        Ok(self.from_array(values))
+    }
+
+    /// Writes one vector, leaving a short slice untouched.
+    #[inline(always)]
+    fn store(self, a: Self::F64s, dst: &mut [f64]) -> Result<(), SliceTooShort> {
+        dst.get_mut(..Self::LANES)
+            .ok_or(SliceTooShort)?
+            .copy_from_slice(&self.to_array(a)[..Self::LANES]);
+        Ok(())
+    }
+
+    /// Broadcasts a scalar.
+    fn splat(self, value: f64) -> Self::F64s;
+    /// Reads the low lanes of a maximum-width array.
+    #[allow(clippy::wrong_self_convention)]
+    fn from_array(self, values: [f64; MAX_SIMD64_LANES]) -> Self::F64s;
+    /// Returns lanes in order padded with positive zeros.
+    fn to_array(self, a: Self::F64s) -> [f64; MAX_SIMD64_LANES];
+    /// Lane-wise addition.
+    fn add(self, a: Self::F64s, b: Self::F64s) -> Self::F64s;
+    /// Lane-wise subtraction.
+    fn sub(self, a: Self::F64s, b: Self::F64s) -> Self::F64s;
+    /// Lane-wise multiplication.
+    fn mul(self, a: Self::F64s, b: Self::F64s) -> Self::F64s;
+    /// IEEE division with canonical NaN for invalid quotients.
+    fn div(self, a: Self::F64s, b: Self::F64s) -> Self::F64s;
+    /// Correctly rounded square root preserving signed zeros, canonical NaN on invalid inputs.
+    fn sqrt(self, a: Self::F64s) -> Self::F64s;
+    /// Clears each sign bit.
+    fn abs(self, a: Self::F64s) -> Self::F64s;
+    /// Flips each sign bit.
+    fn neg(self, a: Self::F64s) -> Self::F64s;
+    /// Ordered less than.
+    fn lt(self, a: Self::F64s, b: Self::F64s) -> Self::Mask64;
+    /// Ordered less than or equal.
+    fn le(self, a: Self::F64s, b: Self::F64s) -> Self::Mask64;
+    /// Ordered equality treating both zero signs as equal.
+    fn eq(self, a: Self::F64s, b: Self::F64s) -> Self::Mask64;
+    /// Selects a for true lanes and b otherwise.
+    fn select(self, m: Self::Mask64, a: Self::F64s, b: Self::F64s) -> Self::F64s;
+    /// Extracts predicate bits with lane zero least significant.
+    fn bitmask(self, m: Self::Mask64) -> u32;
+    /// Ordered greater than.
+    #[inline(always)]
+    fn gt(self, a: Self::F64s, b: Self::F64s) -> Self::Mask64 {
+        self.lt(b, a)
+    }
+
+    /// Ordered greater than or equal.
+    #[inline(always)]
+    fn ge(self, a: Self::F64s, b: Self::F64s) -> Self::Mask64 {
+        self.le(b, a)
+    }
+
+    /// True if any lane is set.
+    #[inline(always)]
+    fn any(self, m: Self::Mask64) -> bool {
+        self.bitmask(m) != 0
+    }
+
+    /// True if all lanes are set.
+    #[inline(always)]
+    fn all(self, m: Self::Mask64) -> bool {
+        self.bitmask(m) == (1 << Self::LANES) - 1
+    }
+
+    /// Activates the first count lanes, saturating at the vector width.
+    #[inline(always)]
+    fn active_lanes_mask(self, count: usize) -> Self::Mask64 {
+        self.lt(
+            self.from_array([0., 1., 2., 3.]),
+            self.splat(count.min(Self::LANES) as f64),
+        )
+    }
+
+    /// Minimum matching [crate::min_f64], choosing b on ties and unordered inputs.
+    #[inline(always)]
+    fn min(self, a: Self::F64s, b: Self::F64s) -> Self::F64s {
+        self.select(self.lt(a, b), a, b)
+    }
+
+    /// Maximum matching [crate::max_f64], choosing b on ties and unordered inputs.
+    #[inline(always)]
+    fn max(self, a: Self::F64s, b: Self::F64s) -> Self::F64s {
+        self.select(self.gt(a, b), a, b)
+    }
+
+    /// Tests for finite values including subnormals.
+    #[inline(always)]
+    fn is_finite(self, a: Self::F64s) -> Self::Mask64 {
+        self.le(self.abs(a), self.splat(f64::MAX))
+    }
+
+    /// Flips signs only in selected lanes.
+    #[inline(always)]
+    fn neg_if(self, m: Self::Mask64, a: Self::F64s) -> Self::F64s {
+        self.select(m, self.neg(a), a)
+    }
+
+    /// Rounds the product before adding c.
+    #[inline(always)]
+    fn mul_add_separate(self, a: Self::F64s, b: Self::F64s, c: Self::F64s) -> Self::F64s {
+        self.add(self.mul(a, b), c)
+    }
+
+    /// Maps magnitudes strictly below `1e-20` to positive zero.
+    #[inline(always)]
+    fn flush_subnormal(self, a: Self::F64s) -> Self::F64s {
+        self.select(self.lt(self.abs(a), self.splat(1e-20)), self.splat(0.), a)
+    }
+}
+
+#[inline(always)]
+fn canonical<S: Simd64>(s: S, value: S::F64s) -> S::F64s {
+    s.select(s.eq(value, value), value, s.splat(f64::NAN))
+}
+
+/// Computes `(ax*bx + ay*by) + az*bz` per lane on triples of coordinate registers.
+#[inline(always)]
+pub fn dot3_f64<S: Simd64>(s: S, a: [S::F64s; 3], b: [S::F64s; 3]) -> S::F64s {
+    s.add(
+        s.add(s.mul(a[0], b[0]), s.mul(a[1], b[1])),
+        s.mul(a[2], b[2]),
+    )
+}
+
+/// One binary64 batch. Mark `call` and inner helpers `#[inline(always)]` so the
+/// entire loop can execute inside the AVX2 target-feature boundary.
+pub trait Simd64Kernel {
+    /// Kernel result.
+    type Output;
+    /// Runs the stage with a hardware capability or the portable reference.
+    fn call<S: Simd64>(self, simd: S) -> Self::Output;
+}
+
+/// Dispatches a binary64 kernel once using [SimdLevel::resolve].
+/// A requested but unavailable AVX2 tier falls back to SSE2.
+///
+/// ```
+/// use verim::{parity_digest_f64, simd::{Simd64, Simd64Kernel, SimdLevel, SimdMode,
+///     dispatch_simd64, dot3_f64}};
+///
+/// struct Length;
+/// impl Simd64Kernel for Length {
+///     type Output = f64;
+///
+///     #[inline(always)]
+///     fn call<S: Simd64>(self, s: S) -> f64 {
+///         let xyz = [s.splat(3.0), s.splat(4.0), s.splat(0.0)];
+///         s.to_array(s.sqrt(dot3_f64(s, xyz, xyz)))[0]
+///     }
+/// }
+///
+/// assert_eq!(dispatch_simd64(SimdLevel::detect(), Length), 5.0);
+/// let reference = parity_digest_f64(SimdMode::Scalar4);
+/// assert_eq!(parity_digest_f64(SimdMode::Wide4), reference);
+/// assert_eq!(parity_digest_f64(SimdMode::Auto), reference);
+/// ```
+#[inline]
+pub fn dispatch_simd64<F: Simd64Kernel>(level: SimdLevel, f: F) -> F::Output {
+    match level {
+        SimdLevel::Scalar4 => f.call(Scalar2Token),
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        SimdLevel::Sse2 => f.call(super::Sse2Token),
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        SimdLevel::Avx2 => {
+            #[target_feature(enable = "avx2")]
+            unsafe fn run<F: Simd64Kernel>(s: super::Avx2Token, f: F) -> F::Output {
+                f.call(s)
+            }
+            if let Some(token) = super::Avx2Token::try_new() {
+                // SAFETY: The private AVX2 witness was obtained by feature detection above.
+                unsafe { run(token, f) }
+            } else {
+                f.call(super::Sse2Token)
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        SimdLevel::Neon => f.call(super::NeonToken),
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        SimdLevel::Wasm128 => f.call(super::Wasm128Token),
+    }
+}

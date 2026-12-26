@@ -187,3 +187,64 @@ impl Digest {
         self.f32s([q.x, q.y, q.z, q.w]);
     }
 }
+
+/// Returns the FNV-1a digest of binary64 results in input order, independent of lane count.
+/// Compare the same version across modes and targets under the deterministic FP guard.
+pub fn parity_digest_f64(mode: SimdMode) -> u64 {
+    let _guard = DeterministicFpGuard::enter();
+    crate::simd::dispatch_simd64(SimdLevel::resolve(mode), Binary64).0
+}
+
+struct Binary64;
+impl crate::simd::Simd64Kernel for Binary64 {
+    type Output = Digest;
+    #[inline(always)]
+    fn call<S: crate::simd::Simd64>(self, s: S) -> Digest {
+        let mut digest = Digest(0xcbf2_9ce4_8422_2325);
+        let inputs = [
+            0.,
+            -0.,
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            f64::from_bits(f64::MIN_POSITIVE.to_bits() - 1),
+            f64::MIN_POSITIVE,
+            -1e-20,
+            f64::from_bits(1e-20_f64.to_bits() - 1),
+            1e7 + 0.000_000_01,
+            -1e7 - 0.25,
+            1. + f64::EPSILON,
+            1. - f64::EPSILON,
+            -f64::MAX,
+            f64::MAX,
+            2.,
+            -0.375,
+        ];
+        let y = s.splat(1. - f64::EPSILON);
+        for chunk in inputs.chunks_exact(S::LANES) {
+            let x = s.from_array(core::array::from_fn(|i| {
+                chunk.get(i).copied().unwrap_or(0.)
+            }));
+            let results = [
+                s.add(x, y),
+                s.sub(x, y),
+                s.mul(x, y),
+                s.div(x, s.splat(3.)),
+                s.sqrt(s.abs(x)),
+                s.sqrt(x),
+                s.min(x, s.splat(0.)),
+                s.max(s.splat(0.), x),
+                s.neg_if(s.lt(x, y), x),
+                s.flush_subnormal(x),
+                s.mul_add_separate(x, y, s.splat(-1.)),
+                crate::simd::dot3_f64(s, [x, y, x], [y, y, s.splat(-0.5)]),
+            ]
+            .map(|v| s.to_array(v));
+            for lane in 0..S::LANES {
+                for result in &results {
+                    digest.bytes(result[lane].to_le_bytes());
+                }
+            }
+        }
+        digest
+    }
+}

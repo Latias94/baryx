@@ -40,3 +40,12 @@ fn parity_digest_matches_all_available_backends() {
     assert_eq!(parity_digest(SimdMode::Avx2), baseline);
     assert_eq!(baseline, 0xca11_2fd6_544c_c6e8);
 }
+
+#[test]
+fn binary64_digest_matches_all_available_backends() {
+    let reference = verim::parity_digest_f64(SimdMode::Scalar4);
+    assert_eq!(reference, 0x462c_30ad_3943_5842);
+    for mode in [SimdMode::Wide4, SimdMode::Auto] {
+        assert_eq!(verim::parity_digest_f64(mode), reference);
+    }
+}

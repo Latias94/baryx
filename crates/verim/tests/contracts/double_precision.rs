@@ -376,3 +376,50 @@ fn glam_roundtrips_preserve_bits_and_column_order() {
     assert_eq!(g.to_cols_array(), n.to_cols_array());
     assert_eq!(DMat4::from(g), n);
 }
+
+#[test]
+fn binary64_mixed_lanes_match_independent_scalar_expressions() {
+    use verim::simd::{Simd64, Simd64Kernel, SimdLevel, SimdMode, dispatch_simd64, dot3_f64};
+
+    struct Sweep;
+    impl Simd64Kernel for Sweep {
+        type Output = ();
+
+        #[inline(always)]
+        fn call<S: Simd64>(self, s: S) {
+            let mut samples = Samples(0x3908_5c7d_b126_9af3);
+            for _ in 0..4096 {
+                // Keep all products finite, including subnormal and underflowing ones.
+                let mut generate = || {
+                    core::array::from_fn(|_| {
+                        let bits = samples.next();
+                        f64::from_bits(
+                            (bits & 0x800f_ffff_ffff_ffff) | (((bits >> 52) % 1533) << 52),
+                        )
+                    })
+                };
+                let a = generate();
+                let b = generate();
+                let c = generate();
+                let x = s.from_array(a);
+                let y = s.from_array(b);
+                let z = s.from_array(c);
+                let dot = s.to_array(dot3_f64(s, [x, y, z], [y, z, x]));
+                let root = s.to_array(s.sqrt(s.abs(x)));
+                let mac = s.to_array(s.mul_add_separate(x, y, z));
+                let quotient = s.to_array(s.div(x, y));
+                for i in 0..S::LANES {
+                    let (u, v, w) = (a[i], b[i], c[i]);
+                    assert_eq!(dot[i].to_bits(), ((u * v + v * w) + w * u).to_bits());
+                    assert_eq!(root[i].to_bits(), verim::sqrt_f64(abs_f64(u)).to_bits());
+                    assert_eq!(mac[i].to_bits(), (u * v + w).to_bits());
+                    assert_eq!(quotient[i].to_bits(), (u / v).to_bits());
+                }
+            }
+        }
+    }
+    let _guard = verim::fp_guard::DeterministicFpGuard::enter();
+    for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+        dispatch_simd64(SimdLevel::resolve(mode), Sweep);
+    }
+}

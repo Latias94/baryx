@@ -18,12 +18,14 @@ name = "physics-compare"
 path = "src/bin/physics_compare.rs"
 
 [features]
+simba-deterministic = ["simba/libm_force"]
 default = ["parallel", "simd8"]
 parallel = ["dep:rayon", "rapier3d/parallel", "rapier2d/parallel"]
 simd8 = ["rapier3d/simd8", "rapier2d/simd8"]
 physx = ["dep:physx", "dep:physx-sys"]
 
 [dependencies]
+simba = { version = "0.10.2", default-features = false, features = ["std", "wide"] }
 baryx = { path = "../..", default-features = false, features = ["2d", "3d", "std"] }
 verim = { path = "../../crates/verim", features = ["std"] }
 glam = "0.34.4"

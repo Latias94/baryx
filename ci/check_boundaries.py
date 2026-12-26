@@ -205,11 +205,11 @@ def check_verim_dependencies(errors: list[str]) -> None:
         for kind in ("dependencies", "build-dependencies", "dev-dependencies"):
             for name, dependency in table.get(kind, {}).items():
                 if isinstance(dependency, dict):
-                    if (kind == "dependencies" and name in {"bytemuck", "glam"}
+                    if (kind == "dependencies" and name in {"bytemuck", "glam", "serde"}
                             and dependency_package(name, dependency, workspace_deps) == name
                             and dependency.get("optional") is True):
                         continue
-                errors.append(f"[DEPS] verim only allows optional bytemuck and glam ({kind}: {name})")
+                errors.append(f"[DEPS] verim only allows optional bytemuck, glam and serde ({kind}: {name})")
 
 
 def check_source_invariants(errors: list[str]) -> None:
