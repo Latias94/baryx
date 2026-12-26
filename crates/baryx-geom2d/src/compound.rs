@@ -90,6 +90,37 @@ impl MutableCompoundShape2d {
             ))
         })
     }
+    pub(crate) fn visit_bounds(
+        &self,
+        region: Aabb2,
+        mut visit: impl FnMut(u32, &CompoundChild2d) -> bool,
+    ) -> bool {
+        // Walk the complete binary tree in ascending slot order. On a miss,
+        // climb past completed right branches rather than scanning their leaves.
+        let base = self.bounds.len() / 2;
+        let mut k = 1;
+        while k < self.bounds.len() {
+            if self.bounds[k].intersects(region) {
+                if k < base {
+                    k *= 2;
+                    continue;
+                }
+                if let Some(Some(c)) = self.children.get(k - base)
+                    && visit((k - base) as u32, c)
+                {
+                    return true;
+                }
+            }
+            while k > 1 && k % 2 == 1 {
+                k /= 2
+            }
+            if k == 1 {
+                break;
+            }
+            k += 1;
+        }
+        false
+    }
     fn refit(&mut self, i: usize, a: Aabb2) {
         let mut k = self.bounds.len() / 2 + i;
         self.bounds[k] = a;

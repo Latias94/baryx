@@ -1,11 +1,11 @@
 //! Continuous convex queries and moving-body seam filtering.
 use crate::precision::{Vector64, wide};
-use crate::{FeatureId, Manifold2d, Shape2d, collide_shapes_2d, point_in_shape_2d};
+use crate::{FeatureId, Manifold2d, Shape2d, collide_shapes_2d};
 use alloc::vec::Vec;
 use baryx_foundation::{
     math::{
-        DVec2, Rot2, Transform2, Vec2, abs_f32, clamp_f32, clamp_f64, flush_subnormal_f32, max_f64,
-        min_f64, narrow_down_f32, narrow_up_f32,
+        DVec2, Rot2, Transform2, Vec2, abs_f32, flush_subnormal_f32, max_f64, min_f64,
+        narrow_down_f32, narrow_up_f32,
     },
     simd::SimdMode,
 };
@@ -121,18 +121,36 @@ pub struct PointProjection2d {
     pub normal: Vec2,
     /// Original primitive ID.
     pub subshape: u32,
+    /// Strict solid interior, excluding the boundary.
+    pub is_inside: bool,
+    /// Closest vertex (low byte zero) or edge (low byte one).
+    pub feature_id: FeatureId,
+    /// Original part ordinal, also available as the legacy field subshape.
+    pub subshape_id: u32,
 }
 impl PointProjection2d {
-    fn invalid() -> Self {
+    /// Negative inside a solid, positive outside, zero on the surface.
+    pub fn signed_distance(&self) -> f32 {
+        if self.is_inside && self.distance != 0. {
+            -self.distance
+        } else {
+            self.distance
+        }
+    }
+    pub(crate) fn invalid() -> Self {
         Self {
             point: Vec2::ZERO,
             distance: f32::INFINITY,
+            is_inside: false,
+            feature_id: FeatureId::CONSTANT,
+            subshape_id: 0,
             inside: false,
             normal: Vec2::ZERO,
             subshape: 0,
         }
     }
 }
+
 /// Velocity half-space: dot(normal, velocity) >= offset.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ConstraintPlane2d {
@@ -495,13 +513,13 @@ pub fn overlap_shape_2d(
 }
 // Each solid is a convex core dilated by a disk. The separating direction lies
 // on an edge normal or joins two vertices of the cores, including endpoints.
-struct Core {
+pub(crate) struct Core {
     v: [Vec2; 8],
     len: usize,
-    r: f32,
+    pub(crate) r: f32,
 }
 impl Core {
-    fn new(s: &Shape2d, t: Transform2) -> Self {
+    pub(crate) fn new(s: &Shape2d, t: Transform2) -> Self {
         let mut v = [Vec2::ZERO; 8];
         let (len, r) = match *s {
             Shape2d::Scaled(ref scaled) => return Self::new(scaled.shape(), t),
@@ -538,7 +556,7 @@ impl Core {
         }
         Self { v, len, r }
     }
-    fn points(&self) -> &[Vec2] {
+    pub(crate) fn points(&self) -> &[Vec2] {
         &self.v[..self.len]
     }
     fn edges(&self) -> impl Iterator<Item = (Vec2, Vec2)> + '_ {
@@ -870,109 +888,4 @@ pub fn cast_relative_2d(
     }
     last.or(separating)
 }
-/// Nearest world boundary point. Segments have no interior.
-pub fn project_point_2d(
-    shape: &Shape2d,
-    tf: Transform2,
-    point: Vec2,
-    _mode: SimdMode,
-) -> PointProjection2d {
-    if !point.is_finite() || !valid(tf) || shape.validate().is_err() {
-        return PointProjection2d::invalid();
-    }
-    let shape = shape.primitive();
-    let p = tf.q.inv_rotate(point - tf.p);
-    if let Shape2d::Capsule(c) = shape {
-        let ab = wide(c.b).sub(wide(c.a));
-        let ap = wide(p).sub(wide(c.a));
-        let t = if ab.norm2() > 0. {
-            clamp_f64(ap.dot(ab) / ab.norm2(), 0., 1.)
-        } else {
-            0.
-        };
-        let axis = wide(c.a).add(ab.scale(t));
-        let delta = wide(p).sub(axis);
-        let mut n = if t > 0. && t < 1. {
-            // Projected residuals along a long axis can swamp a zero radial
-            // vector. Use the oriented area directly, with a stable medial tie.
-            let side = ab.cross(ap);
-            let tol = 8. * f64::EPSILON * ((ab.x * ap.y).abs() + (ab.y * ap.x).abs());
-            let left = perp(ab.narrow()).normalize_or_zero();
-            if side < -tol { -left } else { left }
-        } else {
-            delta.narrow().normalize_or_zero()
-        };
-        if n == Vec2::ZERO {
-            n = perp(ab.narrow()).normalize_or_zero();
-        }
-        if n == Vec2::ZERO {
-            n = Vec2::Y;
-        }
-        let q = axis.add(wide(n).scale(c.radius as f64));
-        let point = world(tf, q.narrow());
-        let distance = wide(p).sub(q).narrow().length();
-        if !point.is_finite() || !distance.is_finite() {
-            return PointProjection2d::invalid();
-        }
-        return PointProjection2d {
-            point: point.flush_subnormal(),
-            distance: flush_subnormal_f32(distance),
-            inside: delta.norm2() <= (c.radius as f64) * (c.radius as f64),
-            normal: tf.q.rotate(n).flush_subnormal(),
-            subshape: 0,
-        };
-    }
-    let c = Core::new(shape, Transform2::default());
-    let inside = point_in_shape_2d(shape, tf, point);
-    let mut core_inside = c.len >= 3;
-    let mut best = (f32::INFINITY, Vec2::ZERO, Vec2::Y);
-    for (a, b) in c.edges() {
-        let e = b - a;
-        let n = perp(e).normalize_or_zero();
-        if n.dot(p - a) < 0. {
-            core_inside = false
-        }
-        let t = if e.length_squared() > 0. {
-            clamp_f32((p - a).dot(e) / e.length_squared(), 0., 1.)
-        } else {
-            0.
-        };
-        let q = a + e * t;
-        let d = (p - q).length_squared();
-        if d < best.0 {
-            best = (
-                d,
-                q,
-                if n == Vec2::ZERO {
-                    Vec2::Y
-                } else if c.len >= 3 {
-                    -n
-                } else {
-                    n
-                },
-            )
-        }
-    }
-    let (_, q, fallback) = best;
-    let mut n = if core_inside {
-        fallback
-    } else {
-        (p - q).normalize_or_zero()
-    };
-    if n == Vec2::ZERO {
-        n = fallback
-    }
-    let boundary = q + n * c.r;
-    let distance = (p - boundary).length();
-    let point = world(tf, boundary);
-    if !point.is_finite() || !distance.is_finite() {
-        return PointProjection2d::invalid();
-    }
-    PointProjection2d {
-        point: point.flush_subnormal(),
-        distance: flush_subnormal_f32(distance),
-        inside,
-        normal: tf.q.rotate(n).flush_subnormal(),
-        subshape: 0,
-    }
-}
+pub use crate::distance::project_point_2d;

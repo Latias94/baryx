@@ -4,6 +4,34 @@
 //! shape casts. It sits on `baryx-foundation` and supplies `baryx-2d` with [Shape2d]
 //! and [Manifold2d]. Use one-sided chain segments for connected terrain and constraint planes for sliding.
 //!
+//! ## World-free queries
+//!
+//! Use [try_project_point_2d] for checked unsigned boundary distances and
+//! [PointProjection2d::signed_distance] to distinguish the solid interior.
+//! [shape_distance_2d] instead measures separation between closed sets, so
+//! touching and penetrating pairs both return zero. [MutableCompoundShape2d]
+//! participates through its independently placed child shapes.
+//!
+//! [StaticScene2d] indexes placed shapes. [PolylineBvh2d] and [TriangleMesh2d]
+//! also support borrowed vertex buffers with their respective `from_slice`
+//! constructors. These types share [QueryCollector2d] ray policies.
+//!
+//! ```rust
+//! use baryx_foundation::{bvh::{CollisionFilter, Ray2d}, math::{Transform2, Vec2}, simd::SimdMode};
+//! use baryx_geom2d::{Circle2d, Shape2d, StaticScene2d, StaticSceneItem2d};
+//! let mut builder = StaticScene2d::builder();
+//! builder.add(StaticSceneItem2d {
+//!     shape: Shape2d::Circle(Circle2d::try_new(0.5).unwrap()),
+//!     transform: Transform2::IDENTITY,
+//!     filter: CollisionFilter::ALL,
+//!     user_data: 42,
+//! });
+//! let scene = builder.build().unwrap();
+//! let ray = Ray2d { origin: -Vec2::X, dir: Vec2::X, max_t: 2.0 };
+//! let hit = scene.raycast_closest(ray, CollisionFilter::ALL, SimdMode::Auto).unwrap();
+//! assert_eq!((hit.t, hit.user_data), (0.5, 42));
+//! ```
+//!
 //! ## Ray origins
 //!
 //! [point_in_shape_2d] includes solid boundaries. The engine uses containment to
@@ -62,3 +90,19 @@ pub use shape::{
     MassProperties2d, Segment2d, Shape2d,
 };
 pub use sweep::*;
+
+mod distance;
+pub use distance::*;
+mod outline;
+pub use outline::*;
+mod bounds;
+pub use bounds::*;
+mod terrain;
+pub use terrain::*;
+mod indexed;
+pub use indexed::*;
+mod scene;
+pub use scene::*;
+mod collector;
+pub use collector::*;
+mod spatial;
