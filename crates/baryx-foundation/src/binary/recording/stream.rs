@@ -206,14 +206,18 @@ impl ChunkedRecordingWriter {
             } else {
                 0
             };
-        self.prev_tick = check_prev;
+        let prev_bytes = self.pending_est_bytes;
         self.pending.push(frame);
-        self.pending_est_bytes = self.pending_est_bytes.saturating_add(est);
-        if self.pending.len() >= self.config.frames_per_chunk
-            || self.pending_est_bytes >= self.config.max_chunk_bytes
+        self.pending_est_bytes = prev_bytes.saturating_add(est);
+        if (self.pending.len() >= self.config.frames_per_chunk
+            || self.pending_est_bytes >= self.config.max_chunk_bytes)
+            && let Err(err) = self.flush_chunk()
         {
-            self.flush_chunk()?;
+            let _ = self.pending.pop();
+            self.pending_est_bytes = prev_bytes;
+            return Err(err);
         }
+        self.prev_tick = check_prev;
         Ok(())
     }
 

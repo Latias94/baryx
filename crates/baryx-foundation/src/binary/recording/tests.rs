@@ -3,7 +3,7 @@ use super::stream::{
     build_stream_chunk_bytes, build_stream_footer_bytes, build_stream_header_bytes,
 };
 use super::*;
-use crate::binary::{BinaryLimits, BinaryWriter, WorldKind};
+use crate::binary::{BinaryWriter, WorldKind};
 use crate::error::{BinaryLimitKind, PhysicsError};
 use alloc::{string::ToString, vec, vec::Vec};
 
@@ -327,7 +327,7 @@ fn baryxstr_cumulative_decompressed_budget_rejects_multi_chunk_bomb() {
     let tight = RecordingLimits {
         max_frames: 64,
         max_total_bytes: 10_000,
-        binary_limits: BinaryLimits::default(),
+        ..RecordingLimits::default()
     };
     assert_eq!(
         ChunkedRecordingDecoder::decode_all(&wire, tight),

@@ -52,6 +52,24 @@ impl DVec2 {
         self.x.is_finite() && self.y.is_finite()
     }
 
+    /// Returns the dot product `self.x * rhs.x + self.y * rhs.y`.
+    #[inline(always)]
+    pub fn dot(self, rhs: Self) -> f64 {
+        self.x * rhs.x + self.y * rhs.y
+    }
+
+    /// Returns the 2D scalar cross product (`self.x * rhs.y - self.y * rhs.x`).
+    #[inline(always)]
+    pub fn perp_dot(self, rhs: Self) -> f64 {
+        self.x * rhs.y - self.y * rhs.x
+    }
+
+    /// Returns the squared Euclidean length `x^2 + y^2`.
+    #[inline(always)]
+    pub fn length_squared(self) -> f64 {
+        self.dot(self)
+    }
+
     /// Returns a unit vector when `self` is finite and `x^2 + y^2 > min_len_sq`, or
     /// [`Self::ZERO`] otherwise (including when `min_len_sq` is negative or non-finite).
     ///

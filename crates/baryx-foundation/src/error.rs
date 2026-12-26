@@ -24,6 +24,10 @@ pub enum BinaryLimitKind {
     Frames,
     /// The max_commands ceiling.
     Commands,
+    /// The max_command_bytes ceiling.
+    CommandBytes,
+    /// The max_removed ceiling.
+    RemovedBodies,
     /// The max_extensions ceiling.
     Extensions,
 }
@@ -40,6 +44,8 @@ impl BinaryLimitKind {
             Self::Triangles => "max_triangles",
             Self::Frames => "max_frames",
             Self::Commands => "max_commands",
+            Self::CommandBytes => "max_command_bytes",
+            Self::RemovedBodies => "max_removed",
             Self::Extensions => "max_extensions",
         }
     }

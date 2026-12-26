@@ -11,6 +11,17 @@ use core::cmp::Reverse;
 // Execution-local cache identity only. Never serialize it or use it for simulation ordering.
 static NEXT_VERSION: AtomicU64 = AtomicU64::new(1);
 
+/// Stable child handle within a mutable compound shape.
+///
+/// Reusing a vacant slot advances its odd live generation so stale handles are rejected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct CompoundChildId {
+    /// Local slot index.
+    pub index: u32,
+    /// Odd live generation.
+    pub generation: u32,
+}
+
 /// Deterministic slot allocator reusing freed indices in strictly ascending order.
 ///
 /// Never shrinks `next_index`, eliminating cross-peer LIFO freelist drift across rollback ticks.

@@ -82,6 +82,36 @@ pub mod rollback;
 pub mod scheduler;
 pub mod solver_sets;
 
+/// How a host fluid buoyancy sample interacts with a sleeping island.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BuoyancyWakePolicy {
+    /// Leave equilibrated bodies parked until their environment changes.
+    #[default]
+    PreserveSleep,
+    /// Wake a submerged body after a change of level or current.
+    Wake,
+}
+
+/// Stable registration key for a custom/user constraint block.
+///
+/// Keys are never reused along one simulation timeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, Hash)]
+pub struct UserConstraintId(u64);
+
+impl UserConstraintId {
+    /// Constructs a registration key from its monotonic raw identifier.
+    #[inline]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the monotonic raw identifier.
+    #[inline]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
 /// Maximum number of dense slots addressable by caller-supplied indices.
 pub const MAX_DENSE_SLOTS: usize = 1 << 24;
 

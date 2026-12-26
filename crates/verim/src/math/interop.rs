@@ -272,15 +272,32 @@ impl From<(glam::DVec3, glam::Quat)> for WorldTransform3F64 {
 }
 
 impl From<Transform2> for (glam::Vec2, glam::Vec2) {
+    #[inline(always)]
     fn from(t: Transform2) -> Self {
         (t.p.into(), glam::Vec2::new(t.q.cos, t.q.sin))
     }
 }
 impl From<(glam::Vec2, glam::Vec2)> for Transform2 {
+    #[inline(always)]
     fn from((p, q): (glam::Vec2, glam::Vec2)) -> Self {
         Self {
             p: p.into(),
-            q: Rot2 { cos: q.x, sin: q.y },
+            q: Rot2::from(q),
+        }
+    }
+}
+impl From<WorldTransform2F64> for (glam::DVec2, glam::Vec2) {
+    #[inline(always)]
+    fn from(tf: WorldTransform2F64) -> Self {
+        (tf.p.into(), glam::Vec2::new(tf.q.cos, tf.q.sin))
+    }
+}
+impl From<(glam::DVec2, glam::Vec2)> for WorldTransform2F64 {
+    #[inline(always)]
+    fn from((p, q): (glam::DVec2, glam::Vec2)) -> Self {
+        Self {
+            p: p.into(),
+            q: Rot2::from(q),
         }
     }
 }
@@ -308,6 +325,20 @@ mod tests {
         let bq: Quat = gq.into();
         let back_q: glam::Quat = bq.into();
         assert_eq!(gq, back_q);
+
+        let wt2 = WorldTransform2F64 {
+            p: DVec2::new(1234.5, -6789.25),
+            q: Rot2::from_radians(0.75),
+        };
+        let raw2: (glam::DVec2, glam::Vec2) = wt2.into();
+        let back_wt2: WorldTransform2F64 = raw2.into();
+        assert_eq!(wt2.p, back_wt2.p);
+        assert!((wt2.q.cos - back_wt2.q.cos).abs() < 1e-6);
+        assert!((wt2.q.sin - back_wt2.q.sin).abs() < 1e-6);
+
+        let unnorm: Transform2 = (glam::Vec2::new(1.0, 2.0), glam::Vec2::new(3.0, 4.0)).into();
+        assert!((unnorm.q.cos - 0.6).abs() < 1e-6);
+        assert!((unnorm.q.sin - 0.8).abs() < 1e-6);
         let pose = Transform2 {
             p: Vec2::X,
             q: Rot2 { cos: 0., sin: 1. },

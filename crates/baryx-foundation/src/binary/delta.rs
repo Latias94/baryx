@@ -803,7 +803,11 @@ pub fn decode_delta_header(
     let removed_usize =
         usize::try_from(removed_count).map_err(|_| PhysicsError::CapacityExceeded)?;
     check_limit(BinaryLimitKind::Bodies, body_usize, limits.max_bodies)?;
-    check_limit(BinaryLimitKind::Bodies, removed_usize, limits.max_removed)?;
+    check_limit(
+        BinaryLimitKind::RemovedBodies,
+        removed_usize,
+        limits.max_removed,
+    )?;
 
     // Check both arrays against one payload before reserving either, even
     // when trusted callers disable all configured ceilings.

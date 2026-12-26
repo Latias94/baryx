@@ -16,9 +16,10 @@ pub use delta::{
     encode_delta_2d, encode_delta_3d, pack_rot2_u16, unpack_rot2_u16,
 };
 pub use frame::{
-    Frame, MAGIC, SCHEMA_MAJOR, SCHEMA_MINOR, append_section, decode_frame, encode_frame,
+    Frame, MAGIC, SCHEMA_MAJOR, SCHEMA_MINOR, append_section, decode_frame,
+    decode_frame_with_budget, encode_frame,
 };
-pub use limits::{BinaryLimits, check_limit};
+pub use limits::{BinaryBudget, BinaryLimits, charge_limit, check_limit};
 pub use reader::BinaryReader;
 pub use recording::{
     ChunkedRecordingDecoder, ChunkedRecordingWriter, DecodedRecording, MAX_RECORDING_DT,

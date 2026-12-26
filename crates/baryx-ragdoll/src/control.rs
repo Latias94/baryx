@@ -523,7 +523,7 @@ impl ClosedLoopEndpoint3d {
 
 // Computes the requested blocks of the exact 6x6 rigid-body Delassus matrix at `p`
 // `[m⁻¹ + [r]×ᵀ I⁻¹ [r]×, -[r]× I⁻¹; I⁻¹ [r]×, I⁻¹]` in O(1) directly from
-// `World3dCore::body_mobility_world` and `body_locked_axes`, zero heap allocations.
+// `World3dCore::body_mobility_world`, zero heap allocations.
 fn rigid_body_spatial_response<P: WorldPos3>(
     world: &World3dCore<P>,
     body: BodyId,
@@ -532,13 +532,9 @@ fn rigid_body_spatial_response<P: WorldPos3>(
     need_ang: bool,
 ) -> Res<[[f64; 6]; 6]> {
     finite(p.to_dvec3().sub_to_f32(baryx_3d::DVec3::ZERO).is_finite())?;
-    let (com, scalar_inv_mass, inv_i) = world
+    let (com, inv_mass, inv_i) = world
         .body_mobility_world(body)
         .ok_or(PhysicsError::InvalidHandle)?;
-    let bits = world
-        .body_locked_axes(body)
-        .ok_or(PhysicsError::InvalidHandle)?
-        .0;
     let mut k = [[0.0f64; 6]; 6];
     if !need_lin && !need_ang {
         return Ok(k);
@@ -578,21 +574,7 @@ fn rigid_body_spatial_response<P: WorldPos3>(
         let kla_22 = ry * i_xz - rx * i_yz;
 
         // K_ll = diag(m⁻¹) + K_la [r]×, where [r]× = [[0, -rz, ry], [rz, 0, -rx], [-ry, rx, 0]].
-        let mx = if bits & 1 == 0 {
-            scalar_inv_mass as f64
-        } else {
-            0.0
-        };
-        let my = if bits & 2 == 0 {
-            scalar_inv_mass as f64
-        } else {
-            0.0
-        };
-        let mz = if bits & 4 == 0 {
-            scalar_inv_mass as f64
-        } else {
-            0.0
-        };
+        let (mx, my, mz) = (inv_mass.x as f64, inv_mass.y as f64, inv_mass.z as f64);
 
         k[0][0] = mx + kla_01 * rz - kla_02 * ry;
         k[1][1] = my - kla_10 * rz + kla_12 * rx;

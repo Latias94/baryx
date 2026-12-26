@@ -1,7 +1,6 @@
 //! Authenticated world frame and section framing.
 use crate::{
-    binary::check_limit,
-    binary::{BinaryLimits, BinaryReader, BinaryWriter, WorldKind},
+    binary::{BinaryBudget, BinaryLimits, BinaryReader, BinaryWriter, WorldKind},
     error::{BinaryLimitKind, PhysicsError},
 };
 use alloc::vec::Vec;
@@ -59,11 +58,16 @@ pub fn decode_frame<'a>(
     expected: WorldKind,
     limits: BinaryLimits,
 ) -> Result<Frame<'a>, PhysicsError> {
-    check_limit(
-        BinaryLimitKind::TotalBytes,
-        bytes.len(),
-        limits.max_total_bytes,
-    )?;
+    let mut budget = BinaryBudget::new(limits);
+    decode_frame_with_budget(bytes, expected, &mut budget)
+}
+/// Validates a complete frame and charges total bytes and sections against `budget`.
+pub fn decode_frame_with_budget<'a>(
+    bytes: &'a [u8],
+    expected: WorldKind,
+    budget: &mut BinaryBudget,
+) -> Result<Frame<'a>, PhysicsError> {
+    budget.charge(BinaryLimitKind::TotalBytes, bytes.len())?;
     if bytes.len() < HEADER_LEN || &bytes[..8] != MAGIC {
         return Err(PhysicsError::BinaryMalformed);
     }
@@ -88,7 +92,6 @@ pub fn decode_frame<'a>(
     if hasher.finalize().as_bytes() != checksum {
         return Err(PhysicsError::BinaryChecksum);
     }
-    let mut sections = 0usize;
     let mut p = BinaryReader::new(payload);
     while p.remaining() != 0 {
         if p.remaining() < 16 {
@@ -104,10 +107,7 @@ pub fn decode_frame<'a>(
             return Err(PhysicsError::BinaryMalformed);
         }
         p.bytes(len)?;
-        sections = sections
-            .checked_add(1)
-            .ok_or(PhysicsError::CapacityExceeded)?;
-        check_limit(BinaryLimitKind::Sections, sections, limits.max_sections)?;
+        budget.charge(BinaryLimitKind::Sections, 1)?;
     }
     Ok(Frame {
         world_kind: kind,

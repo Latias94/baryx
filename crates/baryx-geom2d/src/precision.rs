@@ -16,7 +16,6 @@ pub(crate) trait Vector64: Sized {
     fn sub(self, rhs: Self) -> Self;
     fn add(self, rhs: Self) -> Self;
     fn scale(self, k: f64) -> Self;
-    fn dot(self, rhs: Self) -> f64;
     fn cross(self, rhs: Self) -> f64;
     fn norm2(self) -> f64;
     fn narrow(self) -> Vec2;
@@ -30,9 +29,6 @@ impl Vector64 for DVec2 {
     }
     fn scale(self, k: f64) -> Self {
         Self::new(self.x * k, self.y * k)
-    }
-    fn dot(self, v: Self) -> f64 {
-        self.x * v.x + self.y * v.y
     }
     fn cross(self, v: Self) -> f64 {
         self.x * v.y - self.y * v.x

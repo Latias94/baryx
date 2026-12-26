@@ -1659,13 +1659,9 @@ fn probe_dynamic_mass_properties<P: WorldPos3>(
     body: BodyId,
     origin: P,
 ) -> Result<(Vec3, Vec3, SymMat3)> {
-    let (com, scalar_inv_mass, inv_i) = world
+    let (com, inv_mass, inv_i) = world
         .body_mobility_world(body)
         .ok_or(PhysicsError::InvalidHandle)?;
-    let locks = world
-        .body_locked_axes(body)
-        .ok_or(PhysicsError::InvalidHandle)?;
-    let inv_mass = mask_translation(Vec3::splat(scalar_inv_mass), locks);
     let com_offset = com.sub_to_f32(origin).flush_subnormal();
     Ok((com_offset, inv_mass, inv_i))
 }

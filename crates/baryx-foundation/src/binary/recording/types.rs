@@ -110,6 +110,8 @@ pub struct RecordingLimits {
     pub max_frames: usize,
     /// Maximum total byte length of the archive (and of the decompressed payload).
     pub max_total_bytes: usize,
+    /// Maximum encoded command-stream bytes accepted per recorded frame.
+    pub max_command_bytes: usize,
     /// Nested limits passed to `BARYXWLD` keyframe decoding.
     pub binary_limits: BinaryLimits,
 }
@@ -119,6 +121,7 @@ impl Default for RecordingLimits {
         Self {
             max_frames: 1 << 18,
             max_total_bytes: 256 << 20,
+            max_command_bytes: super::MAX_COMMAND_BYTES_PER_FRAME,
             binary_limits: BinaryLimits::default(),
         }
     }
@@ -130,6 +133,7 @@ impl RecordingLimits {
         Self {
             max_frames: usize::MAX,
             max_total_bytes: usize::MAX,
+            max_command_bytes: usize::MAX,
             binary_limits: BinaryLimits::unbounded(),
         }
     }

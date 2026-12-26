@@ -125,9 +125,9 @@ pub(super) fn decode_frame_ref<'a>(
     let commands = if fflags & FRAME_FLAG_COMMANDS != 0 {
         let cmd_len = p.u32()? as usize;
         check_limit(
-            BinaryLimitKind::Commands,
+            BinaryLimitKind::CommandBytes,
             cmd_len,
-            MAX_COMMAND_BYTES_PER_FRAME,
+            limits.max_command_bytes,
         )?;
         check_limit(BinaryLimitKind::TotalBytes, cmd_len, limits.max_total_bytes)?;
         Some(p.bytes(cmd_len)?)

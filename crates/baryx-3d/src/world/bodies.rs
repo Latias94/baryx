@@ -741,19 +741,18 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn inverse_mass_at_point(&self, id: BodyId, p: P, n: Vec3) -> Option<f32> {
         self.try_inverse_mass_at_point(id, p, n).ok()
     }
-    /// O(1) world-space center of mass, scalar inverse mass, and world-space inverse
-    /// inertia tensor for a live body (matching [`Self::try_inverse_mass_at_point`]).
+    /// O(1) world-space center of mass, axis-locked inverse mass vector, and world-space inverse
+    /// inertia tensor for a live body (exact match with [`Self::try_inverse_mass_at_point`]).
     ///
     /// Returns `Some((world_com, inv_mass, world_inv_inertia))`, or `None` if `id` is not a
-    /// live body handle. Static, kinematic, and fully translation-locked bodies report
-    /// `inv_mass == 0.0`; `world_inv_inertia` reflects current orientation and rotational
-    /// axis locks.
-    pub fn body_mobility_world(&self, id: BodyId) -> Option<(P, f32, SymMat3)> {
+    /// live body handle. Static and kinematic bodies report `Vec3::ZERO` and `SymMat3::ZERO`;
+    /// partial or full translation axis locks are already zeroed per component in `inv_mass`,
+    /// and `world_inv_inertia` reflects current orientation and rotational axis locks.
+    pub fn body_mobility_world(&self, id: BodyId) -> Option<(P, Vec3, SymMat3)> {
         let s = self.s.slot(id).ok()?;
         let b = self.s.sim(s);
-        let bits = s.locked_axes().0;
-        let inv_mass = if bits & 7 == 7 { 0.0 } else { b.inv_mass };
-        Some((b.com(), inv_mass, b.world_inv_i(bits, b.rotation)))
+        let r = b.rigid(s.locked_axes().0);
+        Some((b.com(), r.inv_mass, r.inv_i))
     }
     /// Checked directional inverse effective mass.
     pub fn try_inverse_mass_at_point(&self, id: BodyId, p: P, n: Vec3) -> Res<f32> {

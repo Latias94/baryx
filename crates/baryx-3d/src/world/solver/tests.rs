@@ -239,7 +239,7 @@ fn body_mobility_world_matches_try_inverse_mass_at_point() {
         .unwrap();
     let (s_com, s_im, s_ii) = world.body_mobility_world(static_id).unwrap();
     assert_eq!(s_com, Vec3::new(1.0, 2.0, 3.0));
-    assert_eq!(s_im, 0.0);
+    assert_eq!(s_im, Vec3::ZERO);
     assert_eq!(s_ii, SymMat3::ZERO);
 
     let mut desc = BodyDesc3d::dynamic_at(Vec3::new(2.0, 3.0, -1.0));
@@ -252,24 +252,35 @@ fn body_mobility_world_matches_try_inverse_mass_at_point() {
     world.attach_shape(dyn_id, shape).unwrap();
 
     let (com, inv_mass, inv_i) = world.body_mobility_world(dyn_id).unwrap();
-    assert!(inv_mass > 0.0);
+    assert!(inv_mass.x > 0.0 && inv_mass.y == inv_mass.x && inv_mass.z == inv_mass.x);
     for (p, n) in [
         (com + Vec3::new(0.3, -0.4, 0.8), Vec3::X),
         (com + Vec3::new(-1.1, 0.2, 0.5), Vec3::new(1.0, 1.0, -1.0)),
     ] {
         let dir = n.normalize_or_zero();
         let t = (p - com).cross(dir);
-        let from_mobility = inv_mass + t.dot(inv_i.mul_vec3(t));
+        let from_mobility = dir.dot(Vec3::new(
+            dir.x * inv_mass.x,
+            dir.y * inv_mass.y,
+            dir.z * inv_mass.z,
+        )) + t.dot(inv_i.mul_vec3(t));
         let from_query = world.try_inverse_mass_at_point(dyn_id, p, dir).unwrap();
         assert!(abs_f32(from_mobility - from_query) < 1e-6);
     }
 
-    // Fully locked translation reports inv_mass == 0.0.
+    // Partial translation lock zeroes only the locked axis.
+    world
+        .set_body_locked_axes(dyn_id, LockedAxes3d::LOCK_LIN_Y)
+        .unwrap();
+    let (_, partial_im, _) = world.body_mobility_world(dyn_id).unwrap();
+    assert!(partial_im.x > 0.0 && partial_im.y == 0.0 && partial_im.z > 0.0);
+
+    // Fully locked translation reports inv_mass == Vec3::ZERO.
     world
         .set_body_locked_axes(dyn_id, LockedAxes3d::TRANSLATION_LOCKED)
         .unwrap();
     let (_, locked_im, _) = world.body_mobility_world(dyn_id).unwrap();
-    assert_eq!(locked_im, 0.0);
+    assert_eq!(locked_im, Vec3::ZERO);
 
     // Invalid handle returns None.
     world.destroy_body(dyn_id).unwrap();

@@ -38,18 +38,9 @@ impl Mobility {
         origin: P,
     ) -> Result<(Self, P)> {
         finite(origin.to_dvec3().sub_to_f32(DVec3::ZERO).is_finite())?;
-        let (com, scalar_inv_mass, angular) = world
+        let (com, linear, angular) = world
             .body_mobility_world(body)
             .ok_or(PhysicsError::InvalidHandle)?;
-        let bits = world
-            .body_locked_axes(body)
-            .ok_or(PhysicsError::InvalidHandle)?
-            .0;
-        let linear = Vec3::new(
-            if bits & 1 == 0 { scalar_inv_mass } else { 0. },
-            if bits & 2 == 0 { scalar_inv_mass } else { 0. },
-            if bits & 4 == 0 { scalar_inv_mass } else { 0. },
-        );
         finite(
             com.to_dvec3().sub_to_f32(DVec3::ZERO).is_finite()
                 && linear.is_finite()
