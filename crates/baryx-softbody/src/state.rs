@@ -421,6 +421,19 @@ impl<P: WorldPos3> Frame<P> {
         }
     }
 
+    pub fn initial_edge_rest(&self, a: &SoftBodyAsset3d, i: usize) -> f32 {
+        if i < self.base_edges {
+            return a.distances[i].rest_length;
+        }
+        let [u, v] = self.dyn_edges[i].map(|k| {
+            crate::tearing::base_vertex(k as usize, self.base_particles, &self.split_parent)
+        });
+        a.distances
+            .iter()
+            .find(|e| e.vertices == [u, v] || e.vertices == [v, u])
+            .map_or_else(|| (a.rest[u] - a.rest[v]).length(), |e| e.rest_length)
+    }
+
     pub fn reset_plasticity_to_asset(&mut self, a: &SoftBodyAsset3d) {
         for (dst, e) in self.plastic_edge_rest.iter_mut().zip(&a.distances) {
             *dst = e.rest_length;
@@ -429,6 +442,9 @@ impl<P: WorldPos3> Frame<P> {
             *dst = b.rest_angle;
         }
         if !self.dyn_edge_rest.is_empty() {
+            for i in self.base_edges..self.active_edges {
+                self.dyn_edge_rest[i] = self.initial_edge_rest(a, i);
+            }
             for (dst, e) in self.dyn_edge_rest[..self.base_edges]
                 .iter_mut()
                 .zip(&a.distances)
@@ -534,20 +550,21 @@ impl<P: WorldPos3> Frame<P> {
     /// (used for smooth LOD freeze-blend).
     #[inline]
     pub fn anim_target_local(&self, a: &SoftBodyAsset3d, i: usize) -> Vec3 {
-        if self.anim_targets_active && i < self.base_particles {
-            return self.anim_targets_curr[i];
-        }
-        if self.skinned_initialized
-            && !a.skinned.is_empty()
-            && let Some(k) = a.skinned.iter().position(|s| s.vertex == i)
-        {
-            return self.skinned_curr[k];
-        }
         let base_i = if i < self.base_particles {
             i
         } else {
             self.split_parent[i - self.base_particles] as usize
         };
+
+        if self.anim_targets_active {
+            return self.anim_targets_curr[base_i];
+        }
+        if self.skinned_initialized
+            && !a.skinned.is_empty()
+            && let Some(k) = a.skinned.iter().position(|s| s.vertex == base_i)
+        {
+            return self.skinned_curr[k];
+        }
         if self.local_frame_active {
             a.rest[base_i]
         } else {

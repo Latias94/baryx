@@ -24,7 +24,7 @@ pub(crate) fn rest_angle([x0, x1, x2, x3]: [Vec3; 4]) -> Result<f32> {
     let n2 = (x3 - x1).cross(x3 - x0);
     let n1_sq = n1.length_squared();
     let n2_sq = n2.length_squared();
-    require(n1_sq * n2_sq >= 1e-24)?;
+    require(n1_sq >= 1e-20 && n2_sq >= 1e-20)?;
     let y = canonicalize_zero_f32(n2.cross(n1).dot(e) / e_len);
     let x = n1.dot(n2);
     let angle = atan2(y, x);
@@ -113,7 +113,7 @@ impl SimdDispatch for Pass<'_> {
                 let zero = s.splat_f32(0.0);
                 let one = s.splat_f32(1.0);
                 let e_eps = s.splat_f32(1e-6);
-                let n_eps = s.splat_f32(1e-24);
+                let n_eps = s.splat_f32(1e-20);
                 let den_eps = s.splat_f32(1e-30);
                 let pi_v = s.splat_f32(PI);
                 let neg_pi_v = s.splat_f32(-PI);
@@ -188,11 +188,13 @@ impl SimdDispatch for Pass<'_> {
                     let (n2x, n2y, n2z) = cross3(s, x13x, x13y, x13z, x30x, x30y, x30z);
                     let n1_sq = dot3(s, n1x, n1y, n1z, n1x, n1y, n1z);
                     let n2_sq = dot3(s, n2x, n2y, n2z, n2x, n2y, n2z);
-                    let n_prod = s.mul(n1_sq, n2_sq);
 
                     let geom_ok = s.mask_and(
                         s.active_lanes_mask(group.len()),
-                        s.mask_and(s.cmp_ge(e_len, e_eps), s.cmp_ge(n_prod, n_eps)),
+                        s.mask_and(
+                            s.cmp_ge(e_len, e_eps),
+                            s.mask_and(s.cmp_ge(n1_sq, n_eps), s.cmp_ge(n2_sq, n_eps)),
+                        ),
                     );
 
                     let safe_e = s.select(geom_ok, e_len, one);

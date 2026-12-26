@@ -842,6 +842,8 @@ impl SoftBodyAsset3d {
         validate_rods(&rods, &rod_bends, self.rest.len())?;
         self.rods = rods;
         self.rod_bends = rod_bends;
+        self.hair_strands.clear();
+        self.rod_to_strand.clear();
         Ok(self)
     }
 
@@ -1019,9 +1021,19 @@ impl SoftBodyAsset3d {
             h.push_u32(m.vertex_count);
             h.push_u32(m.rod_start);
             h.push_u32(m.rod_count);
+            h.push_u32(m.bend_start);
+            h.push_u32(m.bend_count);
             m.global_pose_stiffness.hash(h)?;
             h.push_f32(m.angular_damping)?;
             h.push_f32(m.max_angular_velocity)?;
+            h.push_u32(u32::from(m.root_bend_compliance.is_some()));
+            if let Some(rc) = m.root_bend_compliance {
+                h.push_f32(rc)?;
+            }
+            h.push_f32(m.root_target_bishop.x)?;
+            h.push_f32(m.root_target_bishop.y)?;
+            h.push_f32(m.root_target_bishop.z)?;
+            h.push_f32(m.root_target_bishop.w)?;
         }
         h.push_u64(self.strand_fractions.len() as u64);
         for &sf in &self.strand_fractions {

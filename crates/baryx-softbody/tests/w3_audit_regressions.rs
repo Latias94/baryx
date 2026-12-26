@@ -1445,13 +1445,15 @@ fn g4_vertex_split_dedup_sphere_tear_lra_mass_fallback_and_debug_draw() {
         "total_mass must restore mass when unpinned"
     );
 
-    // 2. tear_edge deduplication: second call on same edge returns false, is_edge_torn is true!
+    // 2. Fan splitting preserves a live segment. Severing that segment is idempotent.
     // Pick an interior edge of cloth_grid(4,4) (edges 0..3 are pinned top row).
     let interior_edge = 10;
     assert!(ctrl.tear_edge(interior_edge).unwrap());
+    assert!(!ctrl.is_edge_torn(interior_edge));
+    assert!(ctrl.tear_edge(interior_edge).unwrap());
     assert!(
         !ctrl.tear_edge(interior_edge).unwrap(),
-        "re-tearing an already split edge must return false"
+        "re-tearing a severed edge must return false"
     );
     assert!(ctrl.is_edge_torn(interior_edge));
     let n_after_split = ctrl.particle_count();

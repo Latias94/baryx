@@ -522,8 +522,14 @@ pub(crate) fn multilayer_self_collision(
                                 let rel = x[outer] - x[inner];
                                 let sd = rel.dot(n_in);
                                 let tan_sq = (rel - n_in * sd).length_squared();
-                                let back_limit = max_f32(3.0 * d, 0.06);
-                                if tan_sq < d * d && sd < d && sd > -back_limit {
+                                let back_limit = 3.0 * d;
+                                if tan_sq < d * d
+                                    && sd < d
+                                    && sd > -back_limit
+                                    && (sd >= -d
+                                        || vertex_normals[outer] == Vec3::ZERO
+                                        || vertex_normals[outer].dot(n_in) > 0.0)
+                                {
                                     let push = d - sd;
                                     // Prefer moving outer layer outward while respecting pins.
                                     let w_out = w[outer];
@@ -648,8 +654,14 @@ pub(crate) fn multilayer_self_collision(
             // positive outward normal clearance (+n_tri)!
             let sd = delta.dot(n_tri);
             let tan_sq = (delta - n_tri * sd).length_squared();
-            let back_recovery = max_f32(4.0 * thickness, 0.08);
-            if tan_sq <= thickness * thickness && sd < thickness && sd > -back_recovery {
+            let back_recovery = 4.0 * thickness;
+            if tan_sq <= thickness * thickness
+                && sd < thickness
+                && sd > -back_recovery
+                && (sd >= -thickness
+                    || vertex_normals[v] == Vec3::ZERO
+                    || vertex_normals[v].dot(n_tri) > 0.0)
+            {
                 let push = thickness - sd;
                 let w_v = w[v];
                 let w_t = (bary[0] * bary[0] * w[a]
@@ -682,8 +694,14 @@ pub(crate) fn multilayer_self_collision(
             // triangle outward along `+n_tri`!
             let sd = delta.dot(n_tri);
             let tan_sq = (delta - n_tri * sd).length_squared();
-            let back_recovery = max_f32(4.0 * thickness, 0.08);
-            if tan_sq <= thickness * thickness && sd > -thickness && sd < back_recovery {
+            let back_recovery = 4.0 * thickness;
+            if tan_sq <= thickness * thickness
+                && sd > -thickness
+                && sd < back_recovery
+                && (sd <= thickness
+                    || vertex_normals[v] == Vec3::ZERO
+                    || vertex_normals[v].dot(n_tri) > 0.0)
+            {
                 let push = sd + thickness;
                 let w_out =
                     bary[0] * bary[0] * w[a] + bary[1] * bary[1] * w[b] + bary[2] * bary[2] * w[c];

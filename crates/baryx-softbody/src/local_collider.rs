@@ -873,85 +873,6 @@ fn decode_shape(next: &mut impl FnMut() -> u32) -> Result<LocalColliderShape3d> 
     }
 }
 
-/// Maximum distinct local-collider contacts cached per particle per substep for
-/// split-impulse velocity resolution and Coulomb friction (zero heap allocations).
-pub(crate) const MAX_LOCAL_CONTACTS_PER_PARTICLE: usize = 4;
-
-/// Cached per-particle contact recorded during local-collider position projection so
-/// post-velocity split-impulse resolution applies exact normal cancellation and Coulomb friction.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LocalColliderContact {
-    pub collider_idx: u16,
-    pub normal: Vec3,
-    pub param_t: f32,
-}
-
-impl LocalColliderContact {
-    pub const EMPTY: Self = Self {
-        collider_idx: u16::MAX,
-        normal: Vec3::ZERO,
-        param_t: 0.0,
-    };
-}
-
-/// Projects all movable particles against interpolated local proxy colliders (position pass),
-/// recording cumulative position pushout (for split-impulse velocity derivation) and active
-/// contact normals/parameters for post-velocity friction.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn project_local_colliders_positions(
-    colliders: &[LocalColliderState],
-    alpha: f32,
-    x: &mut [Vec3],
-    w: &[f32],
-    radii: &[f32],
-    margin: f32,
-    push_accum: &mut [Vec3],
-    contacts: &mut [[LocalColliderContact; MAX_LOCAL_CONTACTS_PER_PARTICLE]],
-    contact_counts: &mut [u8],
-    collider_mask: impl Fn(usize) -> u32,
-) {
-    if colliders.is_empty() {
-        return;
-    }
-    for (i, pos) in x.iter_mut().enumerate() {
-        if w[i] <= 0.0 {
-            continue;
-        }
-        let mask = collider_mask(i);
-        if mask == 0 {
-            continue;
-        }
-        let r = radii[i] + margin;
-        for (ci, c) in colliders.iter().enumerate() {
-            if (c.curr.collision_group & mask) == 0 {
-                continue;
-            }
-            let shape = LocalColliderShape3d::lerp(c.prev_shape, c.curr.shape, alpha);
-            if let Some((normal, depth, param_t)) = shape.evaluate_contact(*pos, r) {
-                let push = normal * depth;
-                *pos = (*pos + push).flush_subnormal();
-                push_accum[i] = (push_accum[i] + push).flush_subnormal();
-                let cid = ci as u16;
-                let cnt = contact_counts[i] as usize;
-                if let Some(slot) = contacts[i][..cnt]
-                    .iter_mut()
-                    .find(|entry| entry.collider_idx == cid)
-                {
-                    slot.normal = normal;
-                    slot.param_t = param_t;
-                } else if cnt < MAX_LOCAL_CONTACTS_PER_PARTICLE {
-                    contacts[i][cnt] = LocalColliderContact {
-                        collider_idx: cid,
-                        normal,
-                        param_t,
-                    };
-                    contact_counts[i] = (cnt + 1) as u8;
-                }
-            }
-        }
-    }
-}
-
 /// Pure position clearance pass against local proxy colliders (used after multilayer re-projection).
 pub(crate) fn project_local_colliders_clearance(
     colliders: &[LocalColliderState],
@@ -986,9 +907,7 @@ pub(crate) fn project_local_colliders_clearance(
     }
 }
 
-/// Split-impulse post-velocity local collider resolution: cancels incoming normal velocity and
-/// applies true Coulomb friction using contacts captured during position projection (plus any
-/// new penetration introduced after velocity derivation), incorporating carried frame velocity.
+/// Single split-impulse projection and Coulomb impulse per particle/collider pair.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_local_colliders_velocity(
     colliders: &[LocalColliderState],
@@ -999,8 +918,6 @@ pub(crate) fn resolve_local_colliders_velocity(
     w: &[f32],
     radii: &[f32],
     margin: f32,
-    contacts: &[[LocalColliderContact; MAX_LOCAL_CONTACTS_PER_PARTICLE]],
-    contact_counts: &[u8],
     collider_mask: impl Fn(usize) -> u32,
     carried_vel: impl Fn(usize, Vec3) -> Vec3,
 ) {
@@ -1033,48 +950,21 @@ pub(crate) fn resolve_local_colliders_velocity(
             continue;
         }
         let r = radii[i] + margin;
-        let cnt = contact_counts[i] as usize;
-
-        // 1. Resolve all contacts captured during Step 2 position projection (before x was projected to depth == 0).
-        for entry in &contacts[i][..cnt] {
-            let ci = entry.collider_idx as usize;
-            if ci >= colliders.len() {
-                continue;
-            }
-            let c = &colliders[ci];
-            let v_surf_local = LocalColliderShape3d::surface_velocity(
-                c.prev_shape,
-                c.curr.shape,
-                entry.param_t,
-                inv_dt,
-            );
-            let v_surf = (v_surf_local + carried_vel(i, x[i])).flush_subnormal();
-            apply_impulse(&mut vel[i], entry.normal, v_surf, c.curr.friction);
-        }
-
-        // 2. Pure position clearance + velocity impulse for any residual/new penetration
-        //    introduced by LRA/Skinned/Pin::Body/rigid contacts after Step 2.
-        for (ci, c) in colliders.iter().enumerate() {
+        for c in colliders {
             if (c.curr.collision_group & mask) == 0 {
                 continue;
             }
             let shape = LocalColliderShape3d::lerp(c.prev_shape, c.curr.shape, alpha);
             if let Some((normal, depth, param_t)) = shape.evaluate_contact(x[i], r) {
                 x[i] = (x[i] + normal * depth).flush_subnormal();
-                let cid = ci as u16;
-                let already_resolved = contacts[i][..cnt]
-                    .iter()
-                    .any(|entry| entry.collider_idx == cid);
-                if !already_resolved {
-                    let v_surf_local = LocalColliderShape3d::surface_velocity(
-                        c.prev_shape,
-                        c.curr.shape,
-                        param_t,
-                        inv_dt,
-                    );
-                    let v_surf = (v_surf_local + carried_vel(i, x[i])).flush_subnormal();
-                    apply_impulse(&mut vel[i], normal, v_surf, c.curr.friction);
-                }
+                let v_surf_local = LocalColliderShape3d::surface_velocity(
+                    c.prev_shape,
+                    c.curr.shape,
+                    param_t,
+                    inv_dt,
+                );
+                let v_surf = (v_surf_local + carried_vel(i, x[i])).flush_subnormal();
+                apply_impulse(&mut vel[i], normal, v_surf, c.curr.friction);
             }
         }
     }

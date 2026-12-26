@@ -83,7 +83,7 @@ fn flat_plate_aero_forces(
 fn v04_oracle_cosserat_cantilever_euler_bernoulli_and_bishop_continuity() {
     use baryx_3d::{BodyPose3d, Quat, Vec3, World3d};
     use baryx_softbody::{
-        HairStrandDesc3d, LocalSpaceConfig3d, SoftBodyAsset3d, SoftBodyConfig3d,
+        HairMaterial3d, HairStrandDesc3d, LocalSpaceConfig3d, SoftBodyAsset3d, SoftBodyConfig3d,
         SoftBodyController3d, StrandGradient3d,
     };
 
@@ -106,12 +106,9 @@ fn v04_oracle_cosserat_cantilever_euler_bernoulli_and_bishop_continuity() {
             .map(|k| Vec3::new(k as f32 * seg_len, 0.0, 0.0))
             .collect();
         let mut desc = HairStrandDesc3d::new(pts, 0.05);
-        desc.material.gravity_factor = StrandGradient3d::constant(0.0);
-        desc.material.bend_compliance = seg_len / (4.0 * ei);
+        desc.clamp_root_tangent = true;
+        desc.material = HairMaterial3d::cantilever(ei, seg_len);
         desc.material.stretch_compliance = STRETCH_COMP;
-        desc.material.enable_lra = false;
-        desc.material.linear_damping_scale = 4.0;
-        desc.material.angular_damping = 6.0;
         let asset = SoftBodyAsset3d::hair_strands(&[desc]).unwrap();
         let mut w = World3d::new();
         let mut ctrl = SoftBodyController3d::register(
@@ -194,10 +191,11 @@ fn v04_oracle_cosserat_cantilever_euler_bernoulli_and_bishop_continuity() {
         .map(|k| Vec3::new(0.08, -(k as f32) * seg_len, 0.0))
         .collect();
     let mut desc = HairStrandDesc3d::new(pts.clone(), 0.01);
-    desc.material.bend_compliance = 2.0e-4;
+    desc.clamp_root_tangent = true;
+    desc.material = HairMaterial3d::ribbon();
     desc.material.stretch_compliance = 1.0e-8;
-    desc.material.global_pose_stiffness = StrandGradient3d::new(0.08, 0.0, 0.0, 0.4);
-    desc.material.world_transform_influence = StrandGradient3d::new(0.1, 0.8, 0.0, 1.0);
+    desc.material.global_pose_stiffness = StrandGradient3d::new(0.04, 0.0, 0.0, 0.35);
+    desc.material.world_transform_influence = StrandGradient3d::new(0.15, 0.85, 0.0, 1.0);
     desc.material.angle_limit = Some(PI * 0.45);
     let asset = SoftBodyAsset3d::hair_strands(&[desc]).unwrap();
     let rest_len = segs as f32 * seg_len;

@@ -439,19 +439,7 @@ impl Shared {
 
     pub fn is_edge_torn(&self, i: usize) -> bool {
         let _guard = self.lock();
-        let active_e = self.active_edges.load(Ordering::Relaxed) as usize;
-        if i >= active_e {
-            return false;
-        }
-        if self.is_edge_disabled_locked(i) {
-            return true;
-        }
-        let mask = self.section_mask.load(Ordering::Relaxed);
-        if (mask & SEC_VERTEX_SPLIT) != 0 {
-            let (_, _, _, _, _, _, _, split_marks_off) = self.split_layout_locked();
-            return self.bit(split_marks_off, i);
-        }
-        false
+        self.is_edge_disabled_locked(i)
     }
 
     pub fn is_face_torn(&self, i: usize) -> bool {
@@ -468,7 +456,10 @@ impl Shared {
     }
 
     pub fn torn_edge_count(&self) -> usize {
-        self.tear_count(self.edges.clone())
+        let _guard = self.lock();
+        (0..self.active_edges.load(Ordering::Relaxed) as usize)
+            .filter(|&i| self.is_edge_disabled_locked(i))
+            .count()
     }
 
     pub fn torn_face_count(&self) -> usize {
@@ -584,19 +575,6 @@ impl Shared {
     }
 
     fn load_anim_target_locked(&self, index: usize) -> Vec3 {
-        let mask = self.section_mask.load(Ordering::Relaxed);
-        if (mask & SEC_ANIM_TARGETS) != 0 && index < self.base_particles {
-            let off = self.sec_offsets[7].load(Ordering::Relaxed) as usize;
-            return self.load_vec3(off + 1 + index * 3);
-        }
-        let flags = self.words[FLAGS_OFFSET].load(Ordering::Relaxed);
-        if (flags & FLAG_SKINNED_INIT) != 0
-            && !self.asset.skinned.is_empty()
-            && let Some(k) = self.asset.skinned.iter().position(|s| s.vertex == index)
-        {
-            let base = HEADER_WORDS + self.base_particles * PARTICLE_STRIDE + k * SKINNED_STRIDE;
-            return self.load_vec3(base);
-        }
         let base_idx = if index < self.base_particles {
             index
         } else {
@@ -605,6 +583,20 @@ impl Shared {
             self.words[split_off + 2 + spare_idx * SPARE_PARTICLE_STRIDE + 14]
                 .load(Ordering::Relaxed) as usize
         };
+
+        let mask = self.section_mask.load(Ordering::Relaxed);
+        if (mask & SEC_ANIM_TARGETS) != 0 {
+            let off = self.sec_offsets[7].load(Ordering::Relaxed) as usize;
+            return self.load_vec3(off + 1 + base_idx * 3);
+        }
+        let flags = self.words[FLAGS_OFFSET].load(Ordering::Relaxed);
+        if (flags & FLAG_SKINNED_INIT) != 0
+            && !self.asset.skinned.is_empty()
+            && let Some(k) = self.asset.skinned.iter().position(|s| s.vertex == base_idx)
+        {
+            let base = HEADER_WORDS + self.base_particles * PARTICLE_STRIDE + k * SKINNED_STRIDE;
+            return self.load_vec3(base);
+        }
         if self.local_frame_active.load(Ordering::Relaxed) {
             self.asset.rest[base_idx]
         } else {
@@ -822,6 +814,21 @@ impl Shared {
         Ok(count)
     }
 
+    fn blended_rod_locked(&self, off: usize, i: usize, local: bool) -> Quat {
+        let q = self.load_quat(off + i * 7);
+        let blend = f32::from_bits(self.lod_blend_bits.load(Ordering::Relaxed));
+        if blend >= 1.0 {
+            return q;
+        }
+        let bishop = self.asset.rods[i].bishop;
+        let rest = if local {
+            bishop
+        } else {
+            (self.load_initial_rot_locked() * bishop).normalize()
+        };
+        rest.slerp(q, blend)
+    }
+
     pub fn read_rod_rotations(&self, out: &mut [Quat]) -> Result<usize> {
         let _guard = self.lock();
         let count = self.asset.rods.len();
@@ -833,7 +840,7 @@ impl Shared {
         let local_active = self.local_frame_active.load(Ordering::Relaxed);
         let ref_q = self.load_ref_rot_locked();
         for (i, dst) in out[..count].iter_mut().enumerate() {
-            let q = self.load_quat(off + i * 7);
+            let q = self.blended_rod_locked(off, i, local_active);
             *dst = if local_active {
                 (ref_q * q).normalize()
             } else {
@@ -869,7 +876,7 @@ impl Shared {
                 require(gv < guide_n)?;
                 let gpos = self.load_blended_local_x_locked(gv);
                 let grot = if has_rods && (inf.guide_rod as usize) < self.asset.rods.len() {
-                    self.load_quat(rod_off + (inf.guide_rod as usize) * 7)
+                    self.blended_rod_locked(rod_off, inf.guide_rod as usize, local_active)
                 } else if local_active {
                     Quat::IDENTITY
                 } else {
@@ -917,8 +924,13 @@ impl Shared {
     }
 
     pub fn edge_rest_length(&self, edge_index: usize) -> Result<f32> {
-        require(edge_index < self.asset.distances.len())?;
         let _guard = self.lock();
+        require(edge_index < self.active_edges.load(Ordering::Relaxed) as usize)?;
+        if edge_index >= self.base_edges {
+            let (_, _, active, _, _, edges, _, _) = self.split_layout_locked();
+            let offset = edges + 2 * (active + edge_index - self.base_edges);
+            return Ok(f32::from_bits(self.words[offset].load(Ordering::Relaxed)));
+        }
         let mask = self.section_mask.load(Ordering::Relaxed);
         if (mask & SEC_PLASTICITY) != 0 {
             let off = self.sec_offsets[5].load(Ordering::Relaxed) as usize;

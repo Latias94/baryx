@@ -167,11 +167,6 @@ pub(crate) fn is_dyn_edge_torn<P>(f: &Frame<P>, edge_index: usize) -> bool {
     }
 }
 
-pub(crate) fn is_edge_split_or_torn<P>(f: &Frame<P>, edge_index: usize) -> bool {
-    is_dyn_edge_torn(f, edge_index)
-        || (!f.split_edge_marks.is_empty() && is_bit_set(&f.split_edge_marks, edge_index))
-}
-
 pub(crate) fn set_dyn_edge_torn<P>(f: &mut Frame<P>, edge_index: usize) {
     if edge_index < f.base_edges {
         set_bit(&mut f.torn_edges, edge_index);
@@ -239,12 +234,14 @@ pub(crate) fn split_vertex_at_edge<P>(
     scratch: &mut VertexSplitScratch,
     edge_index: usize,
 ) -> bool {
-    if edge_index >= f.active_edges || is_edge_split_or_torn(f, edge_index) {
+    if edge_index >= f.active_edges || is_dyn_edge_torn(f, edge_index) {
         return false;
     }
     let [u, v] = f.dyn_edges[edge_index].map(|i| i as usize);
     let max_particles = f.x.len();
-    if f.active_particles >= max_particles {
+    // The split mark records fan surgery, not edge removal. A later cut severs
+    // that live segment without repeatedly subdividing the same crack.
+    if f.active_particles >= max_particles || is_bit_set(&f.split_edge_marks, edge_index) {
         return mark_dyn_edge_torn_with_dependents(asset, f, edge_index);
     }
 
@@ -706,7 +703,7 @@ pub(crate) fn base_vertex(v: usize, base_n: usize, split_parent: &[u32]) -> usiz
 }
 
 /// Applies permanent edge length and dihedral bend angle plasticity after constraint projection.
-pub(crate) fn apply_plasticity<P>(
+pub(crate) fn apply_plasticity<P: baryx_3d::WorldPos3>(
     asset: &SoftBodyAsset3d,
     cfg: PlasticityConfig3d,
     f: &mut Frame<P>,
@@ -723,8 +720,8 @@ pub(crate) fn apply_plasticity<P>(
     if cfg.edge_active() && !f.plastic_edge_rest.is_empty() {
         let base_edges = asset.distances.len();
         let has_dyn = !f.dyn_edges.is_empty();
-        for i in 0..base_edges {
-            if is_bit_set(&f.torn_edges, i) {
+        for i in 0..f.active_edges {
+            if is_dyn_edge_torn(f, i) {
                 continue;
             }
             let [u, v] = if has_dyn {
@@ -732,7 +729,11 @@ pub(crate) fn apply_plasticity<P>(
             } else {
                 asset.distances[i].vertices
             };
-            let curr_rest = f.plastic_edge_rest[i];
+            let curr_rest = if has_dyn {
+                f.dyn_edge_rest[i]
+            } else {
+                f.plastic_edge_rest[i]
+            };
             if curr_rest <= 1e-12 {
                 continue;
             }
@@ -747,13 +748,16 @@ pub(crate) fn apply_plasticity<P>(
                 -cfg.yield_strain
             };
             let target = len / (1.0 + signed_yield);
-            let init_rest = asset.distances[i].rest_length;
+            let init_rest = f.initial_edge_rest(asset, i);
             let lo = init_rest * cfg.min_rest_scale;
             let hi = init_rest * cfg.max_rest_scale;
             let next = clamp_f32(curr_rest + (target - curr_rest) * blend, lo, hi);
-            f.plastic_edge_rest[i] = flush_subnormal_f32(next);
+            let next = flush_subnormal_f32(next);
+            if i < base_edges {
+                f.plastic_edge_rest[i] = next;
+            }
             if has_dyn {
-                f.dyn_edge_rest[i] = f.plastic_edge_rest[i];
+                f.dyn_edge_rest[i] = next;
             }
         }
     }

@@ -5,7 +5,7 @@
 
 use ::core::f32::consts::{PI, TAU};
 use baryx_3d::*;
-use baryx_foundation::math::{abs_f32, cos, max_f32, sin, sqrt_f32};
+use baryx_foundation::math::{abs_f32, clamp_f32, cos, max_f32, sin, sqrt_f32};
 use baryx_softbody::*;
 
 const DT: f32 = 1.0 / 60.0;
@@ -57,7 +57,8 @@ fn build_two_layer_pleated_skirt(
             let flare = 1.0 + 0.35 * v_frac;
             let y = -(r as f32) * dy;
             for c in 0..cols {
-                let theta = (c as f32 / cols as f32) * TAU;
+                // Align a front pleat with the kicking thigh instead of straddling it.
+                let theta = ((c as f32 + 0.45) / cols as f32) * TAU;
                 let pleat = if layer == 1 {
                     pleat_amp * v_frac * cos(theta * 6.0)
                 } else {
@@ -306,6 +307,8 @@ fn layer1_local_space_sprint_spin_teleport_and_velocity_caps() {
             },
         )
         .unwrap();
+        ctrl.set_reference_frame(BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY), DT)
+            .unwrap();
         // Sudden 100 m/s dash capped to 5 m/s!
         ctrl.set_reference_frame(
             BodyPose3d::new(Vec3::new(100.0 * DT, 0.0, 0.0), Quat::IDENTITY),
@@ -331,15 +334,17 @@ fn layer1_local_space_sprint_spin_teleport_and_velocity_caps() {
 
 #[test]
 fn layer2_cosserat_cantilever_euler_bernoulli_trend() {
-    // Horizontal cantilever rod clamped at root (v0 pinned -> rod 0 Bishop frame fixed!).
+    // Horizontal cantilever rod clamped at root (`clamp_root_tangent = true` -> rod 0 Bishop frame fixed!).
     // Verify tip deflection scales monotonically and closely with F * L^3 * bend_compliance.
     let measure_deflection = |segs: usize, seg_len: f32, bend_comp: f32, tip_force: f32| -> f32 {
         let mut desc = HairStrandDesc3d::new(
             make_vertical_strand(Vec3::ZERO, segs, seg_len, Vec3::X),
             0.05,
         );
+        desc.clamp_root_tangent = true;
         desc.material.gravity_factor = StrandGradient3d::constant(0.0);
         desc.material.bend_compliance = bend_comp;
+        desc.material.bend_compliance_multiplier = [1.0; 4];
         desc.material.stretch_compliance = 1e-8;
         desc.material.enable_lra = false;
         desc.material.linear_damping_scale = 4.0;
@@ -405,11 +410,12 @@ fn layer2_cosserat_ribbon_spin_crosswind_zero_flip_and_length_drift() {
         make_vertical_strand(Vec3::new(0.08, 0.0, 0.0), segs, seg_len, -Vec3::Y),
         0.01,
     );
-    desc.material.bend_compliance = 2e-4;
-    desc.material.bend_compliance_multiplier = [0.5, 2.0, 4.0, 1.0];
-    desc.material.stretch_compliance = 1e-8;
-    desc.material.global_pose_stiffness = StrandGradient3d::new(0.08, 0.0, 0.0, 0.4);
-    desc.material.world_transform_influence = StrandGradient3d::new(0.1, 0.8, 0.0, 1.0);
+    desc.material = HairMaterial3d::ribbon();
+    // Match the physical diameter to the 30 mm rendered width below.
+    desc.material.radius = StrandGradient3d::constant(0.015);
+    desc.material.stretch_compliance = 1.0e-8;
+    desc.material.global_pose_stiffness = StrandGradient3d::new(0.04, 0.0, 0.0, 0.35);
+    desc.material.world_transform_influence = StrandGradient3d::new(0.15, 0.85, 0.0, 1.0);
     desc.material.angle_limit = Some(PI * 0.45);
     let asset = SoftBodyAsset3d::hair_strands(&[desc]).unwrap();
     let rest_len: f32 = segs as f32 * seg_len;
@@ -432,6 +438,8 @@ fn layer2_cosserat_ribbon_spin_crosswind_zero_flip_and_length_drift() {
         SoftBodyConfig3d {
             substeps: 6,
             iterations: 4,
+            // Broadside flat ribbon drag coefficient.
+            aerodynamic_drag: 2.0,
             enable_rigid_coupling: false,
             local_space: LocalSpaceConfig3d {
                 linear_inertia_scale: 0.4,
@@ -450,8 +458,13 @@ fn layer2_cosserat_ribbon_spin_crosswind_zero_flip_and_length_drift() {
     let mut prev_rots = vec![Quat::IDENTITY; rod_n];
     let mut curr_rots = vec![Quat::IDENTITY; rod_n];
     let mut render_out = vec![Vec3::ZERO; binding.render_vertex_count()];
+    let mut local_pos = vec![Vec3::ZERO; asset.particle_count()];
+    let mut max_drift = 0.0;
+    let mut max_tip_angle_rad = 0.0_f32;
     ctrl.read_rod_rotations(&mut prev_rots).unwrap();
 
+    ctrl.set_reference_frame(BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY), DT)
+        .unwrap();
     let omega = 4.0 * PI; // 720 deg/s spin
     for tick in 1..=300 {
         let t = tick as f32 * DT;
@@ -477,16 +490,25 @@ fn layer2_cosserat_ribbon_spin_crosswind_zero_flip_and_length_drift() {
         }
         prev_rots.copy_from_slice(&curr_rots);
 
-        // Verify total strand length drift stays < 1%.
+        // Anti-Goodhart motion check: track actual ribbon deflection angle from rest (-Y).
+        ctrl.read_local_positions(&mut local_pos).unwrap();
+        let chord = (local_pos[segs] - local_pos[0]).normalize_or_zero();
+        let cos_a = clamp_f32((-Vec3::Y).dot(chord), -1.0, 1.0);
+        let sin_a = (-Vec3::Y).cross(chord).length();
+        let ang = baryx_foundation::math::atan2(sin_a, cos_a);
+        max_tip_angle_rad = max_f32(max_tip_angle_rad, ang);
+
+        // Verify total strand length drift stays < 0.5%.
         let pos = ctrl.particle_positions();
         let mut cur_len = 0.0_f32;
         for k in 0..segs {
             cur_len += (pos[k + 1] - pos[k]).length();
         }
         let drift = abs_f32(cur_len - rest_len) / rest_len;
+        max_drift = max_f32(max_drift, drift);
         assert!(
-            drift < 0.01,
-            "ribbon length drift {drift:.4} >= 1% at tick {tick}"
+            drift < 0.005,
+            "ribbon length drift {drift:.4} >= 0.5% at tick {tick}"
         );
 
         // Verify render strand interpolation produces finite positions following guide strand.
@@ -502,6 +524,14 @@ fn layer2_cosserat_ribbon_spin_crosswind_zero_flip_and_length_drift() {
             "ribbon width distorted at tick {tick}: {tip_w}"
         );
     }
+
+    // Must genuinely flow under 720 deg/s spin + 5 m/s crosswind (never a frozen rigid rod!).
+    let max_tip_deg = max_tip_angle_rad * (180.0 / PI);
+    eprintln!("ribbon peak {max_tip_deg:.2} deg, maximum relative length drift {max_drift:.6}");
+    assert!(
+        max_tip_deg >= 25.0,
+        "Cosserat ribbon barely deflected under spin + crosswind: {max_tip_deg:.2} deg (expected >= 25 deg)"
+    );
 }
 
 #[test]
@@ -537,47 +567,130 @@ fn layer2_gravity_preload_and_gradient_step_dependence() {
     }
 
     // 2. Gravity preload oracle: horizontal hair strand under -9.81 Y gravity.
-    //    With preload=0.0, tip sags visibly; with preload=1.0, initial sag is < 1e-3 m!
-    let run_sag = |preload: f32| -> f32 {
-        let mut desc =
-            HairStrandDesc3d::new(make_vertical_strand(Vec3::ZERO, 6, 0.08, Vec3::X), 0.02);
-        desc.material.gravity_factor = StrandGradient3d::constant(1.0);
-        desc.material.bend_compliance = 0.06;
-        desc.material.stretch_compliance = 1.0e-7;
-        desc.material.gravity_preload_factor = preload;
-        desc.material.enable_lra = false;
-        desc.initial_gravity = Vec3::new(0.0, -9.81, 0.0);
-        let asset = SoftBodyAsset3d::hair_strands(&[desc]).unwrap();
-        let mut w = World3d::new();
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            1,
-            asset,
-            BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
-            SoftBodyConfig3d {
-                substeps: 8,
-                iterations: 8,
-                damping: 6.0,
-                enable_rigid_coupling: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        for _ in 0..60 {
-            ctrl.step(&mut w, DT).unwrap();
-        }
-        abs_f32(ctrl.particle_position(6).unwrap().y)
-    };
+    //    Verify BOTH clamped-root (`clamp_root_tangent = true`) AND elastic-root (`false`):
+    //    with preload=0.0, tip sags visibly; with preload=1.0, initial sag is < 1e-3 m!
+    for clamp_root in [true, false] {
+        let run_sag = |preload: f32| -> f32 {
+            let mut desc =
+                HairStrandDesc3d::new(make_vertical_strand(Vec3::ZERO, 6, 0.08, Vec3::X), 0.02);
+            desc.clamp_root_tangent = clamp_root;
+            desc.material.gravity_factor = StrandGradient3d::constant(1.0);
+            desc.material.bend_compliance = 0.06;
+            desc.material.bend_compliance_multiplier = [1.0; 4];
+            desc.material.stretch_compliance = 1.0e-7;
+            desc.material.gravity_preload_factor = preload;
+            desc.material.enable_lra = false;
+            desc.initial_gravity = Vec3::new(0.0, -9.81, 0.0);
+            let asset = SoftBodyAsset3d::hair_strands(&[desc]).unwrap();
+            let mut w = World3d::new();
+            let mut ctrl = SoftBodyController3d::register(
+                &mut w,
+                1,
+                asset,
+                BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+                SoftBodyConfig3d {
+                    substeps: 8,
+                    iterations: 8,
+                    damping: 6.0,
+                    enable_rigid_coupling: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            for _ in 0..60 {
+                ctrl.step(&mut w, DT).unwrap();
+            }
+            abs_f32(ctrl.particle_position(6).unwrap().y)
+        };
 
-    let sag_unloaded = run_sag(0.0);
-    let sag_preloaded = run_sag(1.0);
+        let sag_unloaded = run_sag(0.0);
+        let sag_preloaded = run_sag(1.0);
+        assert!(
+            sag_unloaded > 0.015,
+            "unloaded strand (clamp_root={clamp_root}) should sag visibly: {sag_unloaded}"
+        );
+        assert!(
+            sag_preloaded < 1e-3,
+            "gravity_preload_factor=1.0 (clamp_root={clamp_root}) must yield < 1e-3 m sag: got {sag_preloaded} m (vs unloaded {sag_unloaded} m)"
+        );
+    }
+}
+
+#[test]
+fn layer2_default_hair_material_flows_smoothly_without_root_kink() {
+    // Anti-Goodhart regression test: a real VRM-scale 6-bone hair lock (seg_len = 0.05 m,
+    // mass = 0.01 kg) built with 100% DEFAULT HairMaterial3d & HairStrandDesc3d must flow
+    // smoothly in a moderate 5 m/s breeze WITHOUT:
+    //   1) freezing like steel wire (unit-mass 1e-5 compliance bug), or
+    //   2) locking Bone 0 near 0 deg while kinking Bone 1 > 60 deg (clamped-root bug).
+    let segs = 6usize;
+    let seg_len = 0.05_f32;
+    let pts = make_vertical_strand(Vec3::ZERO, segs, seg_len, -Vec3::Y);
+    let desc = HairStrandDesc3d::new(pts.clone(), 0.01);
+    assert!(!desc.clamp_root_tangent);
+    let asset = SoftBodyAsset3d::hair_strands(&[desc]).unwrap();
+
+    let mut w = World3d::new();
+    let mut ctrl = SoftBodyController3d::register(
+        &mut w,
+        1,
+        asset,
+        BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+        SoftBodyConfig3d {
+            substeps: 4,
+            iterations: 16,
+            damping: 0.5,
+            aerodynamic_drag: 2.0,
+            enable_rigid_coupling: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    ctrl.set_wind(Vec3::new(5.0, 0.0, 0.0)).unwrap();
+
+    for _ in 0..90 {
+        ctrl.step(&mut w, DT).unwrap();
+    }
+
+    // A small-deflection cantilever gives theta0 = 4 alpha0 q L^2 / 2.
+    // Check the moderate breeze against its actual cylindrical line load.
+    let line_load = 0.5 * 1.225 * 2.0 * 0.016 * 25.0;
+    let theta0 =
+        4.0 * HairMaterial3d::default().bend_compliance_at(0.0) * line_load * 0.3 * 0.3 * 0.5;
+    let edge = ctrl.particle_position(1).unwrap() - ctrl.particle_position(0).unwrap();
+    let measured = baryx_foundation::math::atan2(edge.x, -edge.y);
     assert!(
-        sag_unloaded > 0.015,
-        "unloaded strand should sag visibly: {sag_unloaded}"
+        abs_f32(measured / theta0 - 1.0) < 0.35,
+        "root {measured} expected {theta0}"
+    );
+    // Scale the gust to a 20-degree unloaded root moment using q proportional to v^2.
+    // Deflection reduces projected area, so the observed angle should be smaller.
+    ctrl.set_wind(Vec3::X * (5.0 * sqrt_f32((20.0 * PI / 180.0) / theta0)))
+        .unwrap();
+    for _ in 0..90 {
+        ctrl.step(&mut w, DT).unwrap();
+    }
+    let pos = ctrl.particle_positions();
+    let mut seg_deg = Vec::with_capacity(segs);
+    for k in 0..segs {
+        let dir = (pos[k + 1] - pos[k]).normalize_or_zero();
+        let cos_a = clamp_f32((-Vec3::Y).dot(dir), -1.0, 1.0);
+        let sin_a = (-Vec3::Y).cross(dir).length();
+        seg_deg.push(baryx_foundation::math::atan2(sin_a, cos_a) * (180.0 / PI));
+    }
+
+    assert!(
+        seg_deg[0] >= 8.0,
+        "default HairStrandDesc3d must let Bone 0 pivot smoothly (not welded rigid!): seg_deg={seg_deg:?}"
     );
     assert!(
-        sag_preloaded < 1e-3,
-        "gravity_preload_factor=1.0 must yield < 1e-3 m sag: got {sag_preloaded} m (vs unloaded {sag_unloaded} m)"
+        *seg_deg.last().unwrap() >= 25.0,
+        "default HairMaterial3d must flow visibly in the gust (not steel rebar!): seg_deg={seg_deg:?}"
+    );
+    let kink_ratio = seg_deg[1] / seg_deg[0];
+    assert!(
+        kink_ratio < 3.5,
+        "root-to-seg1 bend must be smooth without a sharp kink: seg_deg={seg_deg:?} (ratio={kink_ratio:.2})"
     );
 }
 
@@ -588,7 +701,7 @@ fn layer2_gravity_preload_and_gradient_step_dependence() {
 #[test]
 fn layer3_anime_combat_torture_two_layer_skirt_and_twintails_zero_penetration() {
     // 2-layer pleated skirt (inner lining layer 0 + outer pleated skirt layer 1).
-    let (skirt_asset, layer_verts) = build_two_layer_pleated_skirt(12, 5, 0.36, 0.16, 0.21, 0.012);
+    let (skirt_asset, layer_verts) = build_two_layer_pleated_skirt(12, 5, 0.30, 0.16, 0.193, 0.012);
     // Twin-tails attached to head at (+/-0.10, 0.55, -0.05).
     let mut left_tail = HairStrandDesc3d::new(
         make_vertical_strand(
@@ -599,9 +712,9 @@ fn layer3_anime_combat_torture_two_layer_skirt_and_twintails_zero_penetration() 
         ),
         0.01,
     );
+    left_tail.material = HairMaterial3d::silky_hair();
     left_tail.material.radius = StrandGradient3d::new(0.01, 0.008, 0.0, 1.0);
-    left_tail.material.bend_compliance = 4e-4;
-    left_tail.material.world_transform_influence = StrandGradient3d::new(0.1, 0.6, 0.0, 1.0);
+    left_tail.material.world_transform_influence = StrandGradient3d::new(0.15, 0.75, 0.0, 1.0);
     let mut right_tail = HairStrandDesc3d::new(
         make_vertical_strand(
             Vec3::new(0.10, 0.55, -0.05),
@@ -665,7 +778,7 @@ fn layer3_anime_combat_torture_two_layer_skirt_and_twintails_zero_penetration() 
         // Right thigh + shin swings forward (+Z) and upward (+Y) up to 120 deg (2*PI/3).
         let r_hip = Vec3::new(0.075, -0.02, 0.0);
         let r_dir = Vec3::new(0.0, -cos(kick_rad), sin(kick_rad));
-        let r_knee = r_hip + r_dir * 0.38;
+        let r_knee = r_hip + r_dir * 0.46;
         let right_leg = LocalCollider3d::tapered_capsule(r_hip, r_knee, 0.075, 0.055);
         // Left leg bends slightly during crouch.
         let l_hip = Vec3::new(-0.075, -0.02, 0.0);
@@ -683,6 +796,8 @@ fn layer3_anime_combat_torture_two_layer_skirt_and_twintails_zero_penetration() 
 
     let mut skirt_local = vec![Vec3::ZERO; skirt.particle_count()];
     let mut hair_local = vec![Vec3::ZERO; hair.particle_count()];
+    let mut max_hair_tip_disp = 0.0_f32;
+    let mut max_skirt_hem_disp = 0.0_f32;
 
     // 180 ticks: 0..60 = 120 deg high-kick, 60..120 = deep crouch, 120..180 = forward roll!
     for tick in 1..=180 {
@@ -731,6 +846,25 @@ fn layer3_anime_combat_torture_two_layer_skirt_and_twintails_zero_penetration() 
         skirt.read_local_positions(&mut skirt_local).unwrap();
         hair.read_local_positions(&mut hair_local).unwrap();
 
+        for &tip_idx in &[7usize, 15usize] {
+            max_hair_tip_disp = max_f32(
+                max_hair_tip_disp,
+                (hair_local[tip_idx] - hair_asset.rest_positions()[tip_idx]).length(),
+            );
+        }
+        if tick <= 30 {
+            // Only the forward-moving outer hem during the ascending kick counts.
+            let hem = 2 * layer_verts - 12;
+            for (p, rest) in skirt_local[hem..]
+                .iter()
+                .zip(&skirt_asset.rest_positions()[hem..])
+            {
+                if rest.z > 0.0 && rest.x > 0.0 {
+                    max_skirt_hem_disp = max_f32(max_skirt_hem_disp, p.z - rest.z);
+                }
+            }
+        }
+
         for (i, &p) in skirt_local.iter().enumerate() {
             if skirt_asset.inverse_masses()[i] == 0.0 {
                 continue;
@@ -777,6 +911,18 @@ fn layer3_anime_combat_torture_two_layer_skirt_and_twintails_zero_penetration() 
             );
         }
     }
+
+    // Anti-Goodhart dynamic response assertions: combat kick/crouch/roll must genuinely swing
+    // both twin-tails and outer pleated skirt hem (never frozen rigid proxies!).
+    assert!(
+        max_hair_tip_disp >= 0.08,
+        "anime twin-tails barely swayed during combat torture: max_hair_tip_disp={max_hair_tip_disp:.4} m"
+    );
+    eprintln!("ascending kick forward hem displacement {max_skirt_hem_disp:.4} m");
+    assert!(
+        max_skirt_hem_disp >= 0.05,
+        "anime pleated skirt barely flared during 120-deg high-kick: max_skirt_hem_disp={max_skirt_hem_disp:.4} m"
+    );
 
     // Also verify InsideSphere & InsideCapsule safe containment bubbles!
     let bubble_asset = SoftBodyAsset3d::cloth_grid(4, 4, 0.1, 0.02, 1e-6, 1e-3).unwrap();
