@@ -265,6 +265,9 @@ fn read_tree(r: &mut BinaryReader<'_>, remaining: &mut usize) -> Res<Articulatio
     // Validate joint coordinates AFTER restoring `soft_limits`, so soft-limited links accept
     // valid compliant overshoot while still enforcing finiteness, unit orientation, and locked axes.
     for i in 0..count {
+        // Stored axes are checked for unit length without renormalizing.
+        // verify_state below reconstructs the exact motion subspace from
+        // those same bits, including after runtime limit changes.
         let mut validated = links[i].joint;
         let mut initial = t.states[i].joint;
         if t.soft_limits[i].is_soft() {

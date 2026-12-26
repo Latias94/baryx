@@ -7,6 +7,7 @@ struct Instance<'a> {
     body: BodyId,
     link: Option<ArticulationLinkId>,
     desc: &'a ShapeDesc3d,
+    plane: Option<HalfSpace3d>,
     pose: Transform3,
     link_pose: Transform3,
     body_rot: Quat,
@@ -23,6 +24,7 @@ impl<'a> Instance<'a> {
             body: e.id.body(),
             link: Some(ArticulationLinkId(e.id, c.link)),
             desc: &c.desc,
+            plane: None,
             pose,
             link_pose,
             body_rot: Quat::IDENTITY,
@@ -45,13 +47,22 @@ impl<'a> Instance<'a> {
             p: center + sim.rotation.rotate(d.local_transform.p - sim.center),
             q: sim.rotation * d.local_transform.q,
         };
+        let plane = match planes::relative(&sim, d, origin.to_dvec3()) {
+            Some(Shape3d::HalfSpace(h)) => Some(h),
+            _ => None,
+        };
         let r = sim.rigid(slot.locked_axes().0);
         Self {
             shape: sh.id,
             body: sh.owner,
             link: None,
             desc: d,
-            pose,
+            plane,
+            pose: if plane.is_some() {
+                Transform3::IDENTITY
+            } else {
+                pose
+            },
             link_pose: Transform3::default(),
             body_rot: sim.rotation,
             end: End::Body {
@@ -142,6 +153,11 @@ impl LinkBounds {
         Ok(())
     }
 }
+enum GatherPhase {
+    Start,
+    Substep,
+    SleepingSupports,
+}
 struct Patches<'a> {
     policy: Policy<'a>,
     cfg: SolverConfig,
@@ -160,6 +176,8 @@ impl Patches<'_> {
         {
             return Ok(());
         }
+        let plane = b.plane.map(Shape3d::HalfSpace);
+        let other = plane.as_ref().unwrap_or(&b.desc.shape);
         let reversed = a.shape > b.shape;
         let [x, y] = if reversed { [b, a] } else { [a, b] };
         if !self.policy.filter.should_collide(
@@ -184,7 +202,7 @@ impl Patches<'_> {
                     if geom::overlap_shape_3d(
                         &a.desc.shape,
                         a.pose,
-                        &b.desc.shape,
+                        other,
                         b.pose,
                         self.cfg.simd_mode,
                     ) {
@@ -201,7 +219,7 @@ impl Patches<'_> {
         geom::manifold::visit_contact_patches_3d(
             &a.desc.shape,
             a.pose,
-            &b.desc.shape,
+            other,
             b.pose,
             self.cfg.speculative_distance,
             self.cfg.simd_mode,
@@ -305,8 +323,10 @@ impl<P: WorldPos3> Trees<P> {
         inactive_bvh: &DynamicBvh4_3d,
         broad: &mut LinkBounds,
         patches: &mut Patches<'_>,
-        step_zero: bool,
+        phase: GatherPhase,
     ) -> Res {
+        let step_zero = !matches!(phase, GatherPhase::Substep);
+        let check_support = matches!(phase, GatherPhase::SleepingSupports);
         let count = self.shape_ids.live_count();
         if count == 0 {
             return Ok(());
@@ -325,7 +345,7 @@ impl<P: WorldPos3> Trees<P> {
         let mut awake_trees = 0usize;
         let mut any_self_collision = false;
         for (i, e) in self.entries.iter().enumerate() {
-            if e.sleeping || e.shapes.is_empty() {
+            if e.sleeping != check_support || e.shapes.is_empty() {
                 continue;
             }
             awake_trees += 1;
@@ -534,10 +554,12 @@ impl<P: WorldPos3> Trees<P> {
         let [Some(a), Some(b)] = parts else {
             return Err(BAD);
         };
+        let pa = a.plane.map(Shape3d::HalfSpace);
+        let pb = b.plane.map(Shape3d::HalfSpace);
         Ok(geom::overlap_shape_3d(
-            &a.desc.shape,
+            pa.as_ref().unwrap_or(&a.desc.shape),
             a.pose,
-            &b.desc.shape,
+            pb.as_ref().unwrap_or(&b.desc.shape),
             b.pose,
             s.config.simd_mode,
         ))
@@ -596,7 +618,11 @@ impl<P: WorldPos3> State<P> {
             inactive_bvh,
             &mut bounds,
             &mut patches,
-            step_zero,
+            if step_zero {
+                GatherPhase::Start
+            } else {
+                GatherPhase::Substep
+            },
         );
         let pairs_emitted = patches.pairs;
         bounds.edits = edits;
@@ -604,11 +630,74 @@ impl<P: WorldPos3> State<P> {
         self.passage = passage;
         rows.sort_unstable_by_key(|r| r.cache.key);
         self.trees.rows = rows;
+        self.trees.rows_ready = step_zero && result.is_ok();
         self.trees.pairs_emitted = pairs_emitted;
         result
     }
 }
 impl<P: WorldPos3> World3dCore<P> {
+    // Revalidate only sleeping colliders against the current BVHs. This also
+    // covers filtered, moved and retired supports after snapshot restoration,
+    // without persisting dense indices or relying on last frame's impulses.
+    fn check_sleeping_supports(&mut self, policy: Policy<'_>) -> Res {
+        let s = &mut self.s;
+        if s.gravity == Vec3::ZERO
+            || !s
+                .trees
+                .entries
+                .iter()
+                .any(|e| e.sleeping && e.tree.is_floating())
+        {
+            return Ok(());
+        }
+        let mut rows = ::core::mem::take(&mut s.trees.rows);
+        rows.clear();
+        let mut bounds = s.trees.bounds.take().unwrap_or_default();
+        let mut edits = ::core::mem::take(&mut bounds.edits);
+        edits.clear();
+        let mut passage = ::core::mem::take(&mut s.passage);
+        let mut patches = Patches {
+            policy,
+            cfg: s.config,
+            rows: &mut rows,
+            passage: &mut passage,
+            pairs: 0,
+            edits: &mut edits,
+        };
+        let result = s.trees.gather(
+            s,
+            &self.awake,
+            &self.inactive,
+            &mut bounds,
+            &mut patches,
+            GatherPhase::SleepingSupports,
+        );
+        bounds.edits = edits;
+        s.trees.bounds = Some(bounds);
+        s.passage = passage;
+        for row in &rows {
+            if row.gap > s.config.linear_slop {
+                continue;
+            }
+            for (side, end) in row.ends.iter().enumerate() {
+                if let End::Link { tree, .. } = end
+                    && !matches!(row.ends[1-side],End::Link{tree:other,..} if other==*tree)
+                    && row.cache.n.dot(s.gravity) * if side == 0 { 1. } else { -1. } < 0.
+                {
+                    s.trees.entries[*tree].supported = true;
+                }
+            }
+        }
+        rows.clear();
+        s.trees.rows = rows;
+        result?;
+        for e in &mut s.trees.entries {
+            if e.sleeping && e.tree.is_floating() && !e.supported {
+                e.wake();
+            }
+        }
+        Ok(())
+    }
     // Wake sleeping articulation trees overlapped by awake rigid bodies or awake trees,
     // then sweep awake moving links against sleeping rigid bodies BEFORE rigid narrowphase.
     pub(in crate::world) fn wake_tree_swept(
@@ -627,6 +716,12 @@ impl<P: WorldPos3> World3dCore<P> {
         if !self.s.config.enable_sleeping {
             self.s.trees.wake_all();
         } else {
+            self.check_sleeping_supports(Policy {
+                filter,
+                hooks,
+                combiners: self.combiners,
+                pairs: usize::MAX,
+            })?;
             let awake_snap = self.awake.snapshot();
             // Refresh AABBs for awake trees so we can test sleeping-tree overlap accurately.
             for e in &mut self.s.trees.entries {
@@ -825,6 +920,7 @@ impl<P: WorldPos3> World3dCore<P> {
             e.shapes.iter().any(|c| c.link == link.1)
                 && self.s.passage.surfaces.iter().any(|x| x.0 == platform),
         )?;
+        self.s.trees.get_mut(link.0)?.wake();
         let requests = &mut self.s.passage.requested_links;
         if let Err(i) = requests.binary_search(&(platform, link)) {
             requests.insert(i, (platform, link));
