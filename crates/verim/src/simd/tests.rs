@@ -840,3 +840,102 @@ fn slerp_matches_random_binary64_rotations() {
         }
     }
 }
+
+struct CheckBinary64;
+impl super::Simd64Kernel for CheckBinary64 {
+    type Output = SimdLevel;
+    #[inline(always)]
+    fn call<S: super::Simd64>(self, s: S) -> SimdLevel {
+        use crate::{abs_f64, max_f64, min_f64, sqrt_f64};
+        assert_eq!(S::LANES, S::LEVEL.lanes() / 2);
+        let mut short = [7.];
+        assert!(s.load(&short).is_err());
+        assert_eq!(s.store(s.splat(2.), &mut short), Err(SliceTooShort));
+        assert_eq!(short, [7.]);
+        for n in 0..=5 {
+            let mask = s.active_lanes_mask(n);
+            assert_eq!(s.bitmask(mask), (1 << n.min(S::LANES)) - 1);
+            assert_eq!(s.all(mask), n >= S::LANES);
+            assert_eq!(s.any(mask), n != 0);
+        }
+        let a = s.splat(1. + f64::EPSILON);
+        let b = s.splat(1. - f64::EPSILON);
+        let separate = s.mul_add_separate(a, b, s.splat(-1.));
+        assert_eq!(s.to_array(separate).map(f64::to_bits), [0; 4]);
+        let values = [
+            0.,
+            -0.,
+            1.,
+            -1.,
+            1e7 + 0.125,
+            -1e7,
+            1e-20,
+            -1e-20,
+            f64::from_bits(1),
+            -f64::MIN_POSITIVE,
+            f64::MAX,
+            -f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::from_bits(0x7ff8_0000_0000_abcd),
+            f64::from_bits(0xfff0_0000_0000_0042),
+        ];
+        for row in values.chunks_exact(S::LANES) {
+            let x = s.load(row).unwrap();
+            let mut out = [9.; 5];
+            s.store(x, &mut out[1..]).unwrap();
+            assert_eq!(out[0], 9.);
+            assert!(s.to_array(x)[S::LANES..].iter().all(|v| v.to_bits() == 0));
+            for &v in &values {
+                let y = s.splat(v);
+                for (i, &u) in row.iter().enumerate() {
+                    let check = |r, expected: f64| {
+                        assert_eq!(
+                            s.to_array(r)[i].to_bits(),
+                            expected.to_bits(),
+                            "{:?} lane {i} ({u:?}, {v:?})",
+                            S::LEVEL
+                        )
+                    };
+                    let bit = |m| s.bitmask(m) & (1 << i) != 0;
+                    assert_eq!(out[i + 1].to_bits(), u.to_bits());
+                    assert_eq!(bit(s.lt(x, y)), u < v);
+                    assert_eq!(bit(s.le(x, y)), u <= v);
+                    assert_eq!(bit(s.gt(x, y)), u > v);
+                    assert_eq!(bit(s.ge(x, y)), u >= v);
+                    assert_eq!(bit(s.eq(x, y)), u == v);
+                    assert_eq!(bit(s.is_finite(x)), u.is_finite());
+                    check(s.min(x, y), min_f64(u, v));
+                    check(s.max(x, y), max_f64(u, v));
+                    check(s.neg_if(s.lt(x, y), x), if u < v { -u } else { u });
+                    check(s.abs(x), abs_f64(u));
+                    check(s.neg(x), -u);
+                    check(s.sqrt(x), sqrt_f64(u));
+                    check(
+                        s.flush_subnormal(x),
+                        if abs_f64(u) < 1e-20 { 0. } else { u },
+                    );
+                    if u.is_finite() && v.is_finite() {
+                        check(s.add(x, y), u + v);
+                        check(s.sub(x, y), u - v);
+                        check(s.mul(x, y), u * v);
+                        check(
+                            s.div(x, y),
+                            if u == 0. && v == 0. { f64::NAN } else { u / v },
+                        );
+                        check(s.mul_add_separate(x, y, x), u * v + u);
+                    }
+                }
+            }
+        }
+        S::LEVEL
+    }
+}
+
+#[test]
+fn binary64_lanes_match_scalar_bits() {
+    let _guard = DeterministicFpGuard::enter();
+    for level in core::iter::once(SimdLevel::Scalar4).chain(native_test_levels()) {
+        assert_eq!(super::dispatch_simd64(level, CheckBinary64), level);
+    }
+}

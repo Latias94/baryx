@@ -5,6 +5,7 @@
 //! semantics: zero FMA, exact IEEE `div`/`sqrt`, canonical `min`/`max`/`abs`/`neg`, software
 //! subnormal flush at `1e-20`, 7-bit mantissa index embedding, and magic-constant RNE rounding.
 
+mod double;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon;
 mod scalar;
@@ -15,6 +16,8 @@ mod x86;
 
 #[cfg(test)]
 mod tests;
+
+pub use double::{MAX_SIMD64_LANES, Scalar2Token, Simd64, Simd64Kernel, dispatch_simd64, dot3_f64};
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub use neon::NeonToken;

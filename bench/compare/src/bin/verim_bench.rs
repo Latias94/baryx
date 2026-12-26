@@ -554,6 +554,142 @@ impl SimdDispatch for &Transcendentals {
     }
 }
 
+fn simba_batch(inputs: &Transcendentals) {
+    use simba::simd::{SimdComplexField, SimdRealField, WideF32x4 as Wide};
+    let label = if cfg!(feature = "simba-deterministic") {
+        "simba wide + libm_force"
+    } else {
+        "simba wide"
+    };
+    let load = |x: &[f32]| Wide::from(<[f32; 4]>::try_from(x).unwrap());
+    measure(
+        "sin_cos",
+        label,
+        &inputs.x,
+        (0., 0.),
+        Some(&trig(&inputs.x)),
+        |src, dst| {
+            for (x, out) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                let (sin, cos) = load(x).simd_sin_cos();
+                let sins: [f32; 4] = sin.into();
+                let cosines: [f32; 4] = cos.into();
+                for i in 0..4 {
+                    out[i] = (sins[i], cosines[i]);
+                }
+            }
+        },
+    );
+    fn run(name: &str, label: &str, x: &[f32], y: Option<&[f32]>, op: impl Fn(Wide, Wide) -> Wide) {
+        measure(
+            name,
+            label,
+            x,
+            0.,
+            Some(&reference(name, x, y.unwrap_or_default())),
+            |src, dst| {
+                let rhs = y.map(black_box);
+                for (i, (a, out)) in src
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<4>().0)
+                    .enumerate()
+                {
+                    let b = rhs.map_or([0.; 4], |r| r.as_chunks::<4>().0[i]);
+                    *out = op(Wide::from(*a), Wide::from(b)).into();
+                }
+            },
+        );
+    }
+    run("atan2", label, &inputs.y, Some(&inputs.x), |y, x| {
+        y.simd_atan2(x)
+    });
+    run("exp", label, &inputs.exponent, None, |x, _| x.simd_exp());
+    run("ln", label, &inputs.base, None, |x, _| x.simd_ln());
+    run(
+        "powf",
+        label,
+        &inputs.base,
+        Some(&inputs.exponent),
+        |x, y| x.simd_powf(y),
+    );
+}
+
+feedback!(f64, |x: &f64| x.to_bits() as u32);
+struct Positions([Vec<f64>; 3]);
+impl verim::simd::Simd64Kernel for &Positions {
+    type Output = ();
+    #[inline(always)]
+    fn call<S: verim::simd::Simd64>(self, s: S) {
+        let label = if S::LEVEL == SimdLevel::Scalar4 {
+            "verim Scalar2 (2 lanes)".to_owned()
+        } else {
+            format!("verim {:?} ({} lanes)", S::LEVEL, S::LANES)
+        };
+        let origin = s.splat(1e7);
+        let half = s.splat(0.5);
+        let inv_dir = [1., 2., -4.].map(|v| s.splat(v));
+        for slab in [false, true] {
+            let name = if slab {
+                "f64 slab_aabb"
+            } else {
+                "f64 distance (dot + sqrt)"
+            };
+            measure(
+                name,
+                &label,
+                &self.0[0],
+                0.,
+                None,
+                #[inline(always)]
+                |src, out| {
+                    let axes = [src, black_box(&self.0[1]), black_box(&self.0[2])];
+                    for (i, dst) in out.chunks_exact_mut(S::LANES).enumerate() {
+                        // Keep the three loads inside the AVX2 target-feature boundary.
+                        // Array::map can outline the whole load stage on this hot path.
+                        let k = i * S::LANES;
+                        let delta = [
+                            s.sub(s.load(&axes[0][k..]).unwrap(), origin),
+                            s.sub(s.load(&axes[1][k..]).unwrap(), origin),
+                            s.sub(s.load(&axes[2][k..]).unwrap(), origin),
+                        ];
+                        let result = if slab {
+                            let mut enter = s.splat(0.);
+                            let mut exit = s.splat(f64::INFINITY);
+                            for j in 0..3 {
+                                let a = s.mul(s.sub(delta[j], half), inv_dir[j]);
+                                let b = s.mul(s.add(delta[j], half), inv_dir[j]);
+                                enter = s.max(enter, s.min(a, b));
+                                exit = s.min(exit, s.max(a, b));
+                            }
+                            s.select(s.le(enter, exit), enter, s.splat(f64::INFINITY))
+                        } else {
+                            s.sqrt(verim::simd::dot3_f64(s, delta, delta))
+                        };
+                        s.store(result, dst).unwrap();
+                    }
+                },
+            );
+        }
+    }
+}
+fn binary64(rng: &mut Rng) {
+    let positions = Positions(core::array::from_fn(|_| {
+        (0..ITEMS)
+            .map(|_| 1e7 + f64::from(rng.signed()) * 2.)
+            .collect()
+    }));
+    let wide = SimdLevel::resolve(SimdMode::Wide4);
+    let auto = SimdLevel::detect();
+    verim::simd::dispatch_simd64(SimdLevel::Scalar4, &positions);
+    if wide != SimdLevel::Scalar4 {
+        verim::simd::dispatch_simd64(wide, &positions);
+    }
+    if auto != wide {
+        verim::simd::dispatch_simd64(auto, &positions);
+    }
+}
+
 fn transcendentals(rng: &mut Rng) {
     let inputs = Transcendentals {
         x: (0..ITEMS).map(|_| rng.signed() * 32.0).collect(),
@@ -589,6 +725,10 @@ fn transcendentals(rng: &mut Rng) {
     );
     binary("powf", label, &inputs.base, &inputs.exponent, verim::powf);
 
+    if enabled("batch") {
+        dispatch_simd(SimdLevel::Scalar4, &inputs);
+        simba_batch(&inputs);
+    }
     let wide4 = SimdLevel::resolve(SimdMode::Wide4);
     let auto = SimdLevel::resolve(SimdMode::Auto);
     if enabled("batch") && wide4 != SimdLevel::Scalar4 {
@@ -721,11 +861,20 @@ fn main() -> ExitCode {
     compression(&mut rng);
     let scalar = verim::parity_digest(SimdMode::Scalar4);
     let auto = verim::parity_digest(SimdMode::Auto);
-    let equal = scalar == auto;
+    if enabled("batch") {
+        binary64(&mut rng);
+    }
+    let scalar64 = verim::parity_digest_f64(SimdMode::Scalar4);
+    let auto64 = verim::parity_digest_f64(SimdMode::Auto);
+    let equal = scalar == auto
+        && scalar64 == auto64
+        && scalar64 == verim::parity_digest_f64(SimdMode::Wide4);
     if json {
         println!("],\"parity\":{equal}}}");
     } else {
-        println!("\nVerim parity Scalar4={scalar:016x} Auto={auto:016x} equal={equal}");
+        println!(
+            "\nVerim parity Scalar4={scalar:016x} Auto={auto:016x} Scalar2={scalar64:016x} Auto64={auto64:016x} equal={equal}"
+        );
     }
     if equal {
         ExitCode::SUCCESS

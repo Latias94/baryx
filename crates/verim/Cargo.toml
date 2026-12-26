@@ -21,8 +21,10 @@ default = ["std"]
 std = []
 glam = ["dep:glam"]
 bytemuck = ["dep:bytemuck", "glam?/bytemuck"]
+serde = ["dep:serde"]
 
 [dependencies]
+serde = { workspace = true, optional = true }
 bytemuck = { workspace = true, optional = true }
 glam = { workspace = true, optional = true }
 

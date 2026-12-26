@@ -69,6 +69,7 @@ disallowed_methods = "deny"
 disallowed_types = "deny"
 
 [workspace.dependencies]
+serde = { version = "1.0", default-features = false }
 verim = { version = "0.3.0", path = "crates/verim", default-features = false }
 baryx-foundation = { version = "0.3.0", path = "crates/baryx-foundation", default-features = false }
 baryx-core = { version = "0.3.0", path = "crates/baryx-core", default-features = false }
