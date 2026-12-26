@@ -458,7 +458,11 @@ impl NarrowBlock {
             p.touching = touching;
             if let Storage::Inline1(w) = &mut p.storage {
                 let aligned = w.normal.dot(m.normal) > 0.9;
-                if !aligned || w.count != 4 || m.point_count != 4 || !same_witnesses(w, m) {
+                if !aligned
+                    || w.count != 4
+                    || m.point_count != 4
+                    || w.ids != m.points.map(|p| p.feature_id.0)
+                {
                     let mut next = Warm::default();
                     if aligned {
                         next.slide = w.slide;
@@ -2818,31 +2822,20 @@ fn aligned_faces(
     Some(m)
 }
 
-// Give exact features first choice, then match unused local witnesses on both bodies.
-fn nearby(anchors: [Vec3; 2], a: Vec3, b: Vec3) -> bool {
-    let tol = 0.005 * 0.005;
-    (anchors[0] - a).length_squared() <= tol && (anchors[1] - b).length_squared() <= tol
-}
-fn same_witnesses(old: &Warm, m: &Manifold3d) -> bool {
-    old.ids == m.points.map(|p| p.feature_id.0)
-        && m.points
-            .iter()
-            .enumerate()
-            .all(|(i, p)| nearby(old.anchors[i], p.local_anchor_a, p.local_anchor_b))
-}
+// Match persistent topological feature IDs first (Box2D v3 / Box3D contract so sliding and
+// rolling contacts keep warm-start loads past 5 mm/tick), then fall back to local witness
+// proximity only for unmatched points under an unchanged normal.
 fn transfer_loads(old: &Warm, m: &Manifold3d, new: &mut Warm) {
-    if old.count == 4 && m.point_count == 4 && same_witnesses(old, m) {
+    if old.count == 4 && m.point_count == 4 && old.ids == m.points.map(|p| p.feature_id.0) {
         new.lambda = old.lambda;
         return;
     }
     let mut used = 0u8;
     let mut matched = 0u8;
     for (i, p) in m.points().iter().enumerate() {
-        if let Some(j) = (0..old.count).find(|&j| {
-            used & (1 << j) == 0
-                && old.ids[j] == p.feature_id.0
-                && nearby(old.anchors[j], p.local_anchor_a, p.local_anchor_b)
-        }) {
+        if let Some(j) =
+            (0..old.count).find(|&j| used & (1 << j) == 0 && old.ids[j] == p.feature_id.0)
+        {
             used |= 1 << j;
             matched |= 1 << i;
             new.lambda[i] = old.lambda[j];
@@ -3247,7 +3240,7 @@ mod tests {
         }
     }
     #[test]
-    fn matching_ids_require_both_local_witnesses() {
+    fn matching_feature_ids_preserve_warm_loads_while_sliding() {
         let mut patch = Manifold3d {
             normal: Vec3::Y,
             point_count: 4,
@@ -3262,11 +3255,14 @@ mod tests {
             ..Default::default()
         };
         old.set_geometry(&patch);
-        patch.points[0].local_anchor_a += Vec3::Z * ::core::f32::consts::SQRT_2;
-        patch.points[1].local_anchor_b += Vec3::Y * 0.007;
+        // Sliding at 1.5 m/s shifts the static-ramp anchor by 25 mm/tick (> 5 mm)
+        // while keeping the topological feature IDs intact.
+        for p in &mut patch.points {
+            p.local_anchor_a += Vec3::X * 0.025;
+        }
         let mut new = Warm::default();
         transfer_loads(&old, &patch, &mut new);
-        assert_eq!(new.lambda, [0., 0., 4., 5.]);
+        assert_eq!(new.lambda, [2., 3., 4., 5.]);
     }
     #[test]
     fn box_warm_round_trip_and_unique_fallback() {
