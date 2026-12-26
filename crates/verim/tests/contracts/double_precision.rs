@@ -423,3 +423,32 @@ fn binary64_mixed_lanes_match_independent_scalar_expressions() {
         dispatch_simd64(SimdLevel::resolve(mode), Sweep);
     }
 }
+
+#[test]
+fn dot3_f64_overflow_opposite_sign_canonicalizes_nan_across_backends() {
+    use verim::simd::{Simd64, Simd64Kernel, SimdLevel, SimdMode, dispatch_simd64, dot3_f64};
+
+    struct Overflow;
+    impl Simd64Kernel for Overflow {
+        type Output = [u64; 4];
+
+        #[inline(always)]
+        fn call<S: Simd64>(self, s: S) -> [u64; 4] {
+            let a = [s.splat(f64::MAX), s.splat(-f64::MAX), s.splat(0.0)];
+            let b = [s.splat(2.0), s.splat(2.0), s.splat(1.0)];
+            let out = s.to_array(dot3_f64(s, a, b));
+            for lane in out.iter().take(S::LANES) {
+                assert!(lane.is_nan());
+                assert_eq!(lane.to_bits(), f64::NAN.to_bits());
+            }
+            out.map(f64::to_bits)
+        }
+    }
+
+    let _guard = verim::fp_guard::DeterministicFpGuard::enter();
+    let reference = dispatch_simd64(SimdLevel::resolve(SimdMode::Scalar4), Overflow);
+    for mode in [SimdMode::Wide4, SimdMode::Auto] {
+        let got = dispatch_simd64(SimdLevel::resolve(mode), Overflow);
+        assert_eq!(got[..2], reference[..2]);
+    }
+}

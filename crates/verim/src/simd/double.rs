@@ -146,13 +146,15 @@ fn canonical<S: Simd64>(s: S, value: S::F64s) -> S::F64s {
     s.select(s.eq(value, value), value, s.splat(f64::NAN))
 }
 
-/// Computes `(ax*bx + ay*by) + az*bz` per lane on triples of coordinate registers.
+/// Computes `(ax*bx + ay*by) + az*bz` per lane on triples of coordinate registers,
+/// canonicalizing NaN outputs (including opposite-sign product overflow) across ISAs.
 #[inline(always)]
 pub fn dot3_f64<S: Simd64>(s: S, a: [S::F64s; 3], b: [S::F64s; 3]) -> S::F64s {
-    s.add(
+    let result = s.add(
         s.add(s.mul(a[0], b[0]), s.mul(a[1], b[1])),
         s.mul(a[2], b[2]),
-    )
+    );
+    canonical(s, result)
 }
 
 /// One binary64 batch. Mark `call` and inner helpers `#[inline(always)]` so the
