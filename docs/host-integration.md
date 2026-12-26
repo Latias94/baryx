@@ -280,3 +280,94 @@ fn main() -> Result<(), PhysicsError> {
 - **Zero-allocation counters & step profiles**: read `world.stats()` (`WorldStats2d` / `WorldStats3d`) for live awake/sleeping bodies, islands, contacts, shapes, joints, and BVH nodes, and read `world.step_profile()` (`StepProfile2d` / `StepProfile3d`) with an optional monotonic nanosecond clock (`set_profile_clock`) for per-phase timings without mutating simulation bits.
 - **Pinpoint rollback or cross-host desyncs in one call**: when two peers diverge on `DigestMode::ExactInternal`, load both `BARYXWLD` snapshots offline and call `diff_world_state_2d(&a, &b)` / `diff_world_state_2d_f64(&a, &b)` / `diff_world_state_3d(&a, &b)` to isolate the exact first differing body, axis, velocity, shape, joint, contact, or ignored pair down to exact `a_bits` / `b_bits`.
 - **In-place runtime tuning without contact flicker**: both `World2d` and `World3d` support `set_shape_material(...)` (updating friction, restitution, resistance, and conveyor tangent speed without retiring live contacts or emitting spurious `End`/`Begin` pairs) and `set_joint_collide_connected(joint, enabled)` without tearing down the joint. Remember that dynamic bodies with zero mass (no solid fixtures or only zero-density sensors without `set_body_mass_properties`) do not accelerate under gravity.
+
+## Pull-Model Stepping, Deep Rollback Pools, Secondary Motion & Live Telemetry
+
+Four v0.4 integration patterns keep complex hosts frame-budgeted, allocation-free, and observable:
+
+- **Transactional pull-model stepping**: Integrate Baryx directly into fiber or work-stealing job graphs without blocking a thread on `step()`. On `World2d` / `World2dF64`, call `world.begin_step(dt)?`, drive bounded batches with `world.continue_step(max_units)?` until `StepStatus2d::Complete`, or abort cleanly at any stage via `world.cancel_step()`. On `World3d` / `World3dF64`, `let mut step = world.begin_step(dt)?;` yields a scoped `WorldStep3d` driven by `step.continue_step()` / `step.continue_step_batched(max_units)` and committed via `step.finish_step()?` (dropping `step` early rolls back bit-for-bit).
+- **Reelback deep rollback capacity**: Preallocate hot buffers, broadphase pairs, and the dynamic CoW directory pool up front with `world.reserve_rollback_capacity(bodies, shapes, pairs, pages)?` so deep fighting-game or RTS rollback rings (`16..=64+` frames) capture and restore with zero steady-state heap allocations.
+- **Anime secondary motion teleports**: When running hair or pleated cloth in a moving character frame (`LocalSpaceConfig3d` + `set_reference_frame`), always call `controller.on_teleport(new_pose)?` on cutscene cuts, respawn warps, or dash blinks so carried sprint/spin velocities are stripped cleanly with zero particle stretch.
+- **Low-bandwidth `BARYXDLT` delta sync & `LiveInspectorServer` telemetry**: Pair `DeltaEncoder3d` / `DeltaDecoder3d` (`BARYXDLT` v1, collapsing sleeping scenes to exact 92-byte packets) for high-frequency network replication with `capture_live_frame_3d` and non-blocking `LiveInspectorServer::bind("127.0.0.1:9001")` (`accept_pending()` + `broadcast_frame(&frame)`) to inspect live desktop/server physics straight from the browser Replayer.
+
+```rust
+use baryx::d2::{StepStatus2d, World2d};
+use baryx::d3::*;
+use baryx::delta::{DELTA_HEADER_LEN, DeltaDecoder3d, DeltaEncoder3d, DeltaQuantConfig};
+use baryx::live_inspector::{LiveInspectorServer, capture_live_frame_3d};
+use baryx::softbody::{
+    HairStrandDesc3d, LocalSpaceConfig3d, SoftBodyAsset3d, SoftBodyConfig3d, SoftBodyController3d,
+};
+
+fn main() -> Result<(), PhysicsError> {
+    // 1. 2D transactional pull-stepping with clean `cancel_step()` rollback.
+    let mut w2 = World2d::new();
+    let d2_before = w2.canonical_digest(DigestMode::ExactInternal)?;
+    w2.begin_step(1.0 / 60.0)?;
+    let _ = w2.continue_step(1)?;
+    w2.cancel_step();
+    assert_eq!(w2.canonical_digest(DigestMode::ExactInternal)?, d2_before);
+    w2.begin_step(1.0 / 60.0)?;
+    while w2.continue_step(4)? != StepStatus2d::Complete {}
+
+    // 2. 3D pull-stepping + Reelback deep rollback capacity reservation.
+    let mut w3 = World3d::new();
+    w3.reserve_rollback_capacity(64, 64, 128, 128)?;
+    let box_id = w3.create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 2.0, 0.0)))?;
+    w3.attach_shape(box_id, ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.4))?)))?;
+    {
+        let mut step = w3.begin_step(1.0 / 60.0)?;
+        while step.continue_step()? {}
+        step.finish_step()?;
+    }
+
+    // 3. `BARYXDLT` quantized delta sync + non-blocking `LiveInspectorServer` telemetry.
+    let mut enc = DeltaEncoder3d::try_new(DeltaQuantConfig::default())?;
+    let dec = DeltaDecoder3d::new();
+    let mut peer = World3d::new();
+    let mut full = Vec::new();
+    w3.encode_binary_state(&mut full)?;
+    peer.decode_binary_state(&full)?;
+    let mut wire = Vec::new();
+    enc.sync_baseline(&w3);
+    w3.set_body_sleeping(box_id, true)?;
+    w3.step(1.0 / 60.0)?;
+    let _ = enc.encode_delta(&w3, &mut wire)?;
+    let _ = dec.apply_delta(&mut peer, &wire)?;
+    w3.step(1.0 / 60.0)?;
+    let idle = enc.encode_delta(&w3, &mut wire)?;
+    assert!(idle.bodies.is_empty() && wire.len() == DELTA_HEADER_LEN);
+
+    let frame = capture_live_frame_3d(&w3, "host-demo", 1.0 / 60.0)?;
+    let mut ws = LiveInspectorServer::bind("127.0.0.1:0")
+        .map_err(|_| PhysicsError::InvalidParameter)?;
+    let _ = ws.accept_pending();
+    let _ = ws.broadcast_frame(&frame);
+
+    // 4. Secondary motion `LocalSpaceConfig3d` + `on_teleport()` reset.
+    let strand = HairStrandDesc3d::new(
+        vec![Vec3::new(0.0, 1.5, 0.0), Vec3::new(0.0, 1.3, -0.05), Vec3::new(0.0, 1.1, -0.1)],
+        0.015,
+    );
+    let mut hair = SoftBodyController3d::register(
+        &mut w3,
+        1,
+        SoftBodyAsset3d::hair_strands(&[strand])?,
+        BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+        SoftBodyConfig3d {
+            enable_rigid_coupling: false,
+            local_space: LocalSpaceConfig3d {
+                linear_inertia_scale: 0.4,
+                angular_inertia_scale: 0.4,
+                induced_wind_scale: 0.5,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )?;
+    hair.set_reference_frame(BodyPose3d::new(Vec3::new(0.2, 0.0, 0.0), Quat::IDENTITY), 1.0 / 60.0)?;
+    hair.step(&mut w3, 1.0 / 60.0)?;
+    hair.on_teleport(BodyPose3d::new(Vec3::new(50.0, 0.0, 0.0), Quat::IDENTITY))?;
+    Ok(())
+}
+```

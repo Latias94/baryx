@@ -71,6 +71,65 @@ fn main() -> Result<(), PhysicsError> {
 - **3-stage `VehicleStepHooks` & `AbsTcsEscAssist`**: Hook pre-probe, post-probe, and post-solve phases via `VehicleStepHooks` or plug in the built-in `AbsTcsEscAssist` stability/traction/anti-lock controller.
 - **Aerodynamics, self-righting, trailers & rubble resilience**: Configure `AeroSettings` for speed-squared drag and downforce, `SelfRightingSettings` for rollover recovery torque, `TrailerHitchDesc3d` + `attach_trailer_hitch` / `couple_trailer_controllers` / `trailer_yaw_angle` for articulated trailers, and `rubble_mass_ratio_threshold` so light debris under a tire never launches a heavy chassis.
 
+```rust
+use baryx::{d3::*, vehicle::*};
+use std::sync::Arc;
+
+fn main() -> Result<(), PhysicsError> {
+    let mut w = World3d::new();
+    let road = w.create_body(BodyDesc3d::static_at(-Vec3::Y * 0.5))?;
+    w.attach_shape(
+        road,
+        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::new(80., 0.5, 80.))?)),
+    )?;
+    let mut car_desc = BodyDesc3d::dynamic_at(Vec3::Y * 0.72);
+    car_desc.linear_velocity = Vec3::Z * 10.0;
+    let car = w.create_body(car_desc)?;
+    let mut chassis = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::new(0.8, 0.2, 1.5))?));
+    chassis.density = 625.0;
+    w.attach_shape(car, chassis)?;
+
+    let wheels = [(-0.8, 1.2), (0.8, 1.2), (-0.8, -1.2), (0.8, -1.2)].map(|(x, z)| {
+        let mut wheel = WheelDesc3d::new(Vec3::new(x, 0.0, z));
+        wheel.steer = z > 0.0;
+        wheel
+    });
+    let mut desc = VehicleDesc3d::new(wheels.into());
+    desc.differentials.push(DifferentialDesc {
+        left: 2,
+        right: 3,
+        kind: DifferentialKind::Open,
+        torque_share: 1.0,
+    });
+    desc.aero = AeroSettings {
+        drag_coefficient: 0.32,
+        downforce_coefficient: 0.45,
+        ..Default::default()
+    };
+    desc.rubble_mass_ratio_threshold = 12.0;
+
+    let mut vehicle = VehicleController3d::register(&mut w, 1, car, desc)?;
+    // Plug in the built-in Pacejka Magic Formula `TireForceCallback`.
+    let pacejka = PacejkaTireParams::default().with_static_floor(0.25);
+    vehicle.set_tire_force_callback(Some(Arc::new(pacejka)));
+
+    // Drive with built-in 3-stage `VehicleStepHooks` (`AbsTcsEscAssist`).
+    let mut assist = AbsTcsEscAssist::default();
+    let dt = 1.0 / 60.0;
+    for tick in 0..60 {
+        let input = if tick < 30 {
+            VehicleInput { throttle: 0.85, steer: 0.15, ..Default::default() }
+        } else {
+            VehicleInput { brake: 1.0, steer: 0.25, ..Default::default() }
+        };
+        vehicle.step_with_stage_hooks(&mut w, dt, input, &mut assist)?;
+    }
+    assert!(vehicle.wheel_state(0)?.grounded);
+    assert!(w.body_transform(car).unwrap().p.z > 5.0);
+    Ok(())
+}
+```
+
 ## Tune in order
 
 Check loaded clearance before increasing grip. A bottomed suspension transfers load to the hull. Raise damping gradually if the chassis oscillates, then test braking while turning. Combined slip can exhaust the tire budget. For multiple vehicles call `prepare_step` on each and advance the world once. Each controller's convenience `step` already advances the world.

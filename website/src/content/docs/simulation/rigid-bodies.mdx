@@ -50,3 +50,44 @@ Call `w.remove_ignored_body_pair(prop, owner)?` after separation. Pair exclusion
 - **Impact `Hit` events**: Set `shape_desc.enable_hit_events = true` and tune `SolverConfig::hit_event_speed_threshold` (default `1.0` m/s). When approach speed exceeds the threshold, `world.events().contacts` emits `ContactEventKind::Hit { normal_impulse, approach_speed }` for impact audio and damage thresholds.
 - **Target transforms**: Use `set_kinematic_target` (2D/3D) or `World2d::set_body_target_transform(body, target, dt)` to solve exact linear and angular velocities reaching a scripted pose over `dt` while preserving contact response.
 - **Dynamic CCD & restitution propagation**: Enable `SolverConfig::enable_dynamic_ccd` for fast dynamic-vs-dynamic bullet sweeps, and `SolverConfig::enable_restitution_propagation` with `restitution_iterations` for crisp multi-body Newton's-cradle momentum transfer.
+
+```rust
+use baryx::d3::*;
+
+fn main() -> Result<(), PhysicsError> {
+    let mut w = World3d::try_with_config(
+        Vec3::new(0.0, -9.81, 0.0),
+        SolverConfig {
+            hit_event_speed_threshold: 3.0,
+            ..Default::default()
+        },
+    )?;
+    let floor = w.create_body(BodyDesc3d::static_at(Vec3::new(0.0, -0.5, 0.0)))?;
+    let mut fs = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::new(8.0, 0.5, 8.0))?));
+    fs.enable_hit_events = true;
+    w.attach_shape(floor, fs)?;
+
+    // Fast drop (> 3 m/s) emits `ContactEventKind::Hit`; gentle drop stays silent.
+    let fast = w.create_body(BodyDesc3d::dynamic_at(Vec3::new(1.5, 2.0, 0.0)))?;
+    let slow = w.create_body(BodyDesc3d::dynamic_at(Vec3::new(-1.5, 0.55, 0.0)))?;
+    for id in [fast, slow] {
+        let mut s = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.4)?));
+        s.enable_hit_events = true;
+        w.attach_shape(id, s)?;
+    }
+
+    let (mut fast_hits, mut slow_hits) = (0usize, 0usize);
+    for _ in 0..60 {
+        w.step(1.0 / 60.0)?;
+        for ev in &w.events().contacts {
+            if let ContactEventKind::Hit { approach_speed, .. } = ev.kind {
+                assert!(approach_speed >= 3.0);
+                if ev.body_a == fast || ev.body_b == fast { fast_hits += 1; }
+                if ev.body_a == slow || ev.body_b == slow { slow_hits += 1; }
+            }
+        }
+    }
+    assert!(fast_hits >= 1 && slow_hits == 0);
+    Ok(())
+}
+```

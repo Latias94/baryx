@@ -50,3 +50,44 @@ fn release(w: &mut World3d, owner: BodyId) -> Result<BodyId, PhysicsError> {
 - **撞击 `Hit` 事件**：在形状上设置 `shape_desc.enable_hit_events = true` 并配置 `SolverConfig::hit_event_speed_threshold`（默认 `1.0` m/s）；当法向接近速度超过阈值时，`world.events().contacts` 会发出 `ContactEventKind::Hit { normal_impulse, approach_speed }`，适合直接驱动碰撞音效与伤害判定。
 - **目标位姿驱动**：使用 `set_kinematic_target`（2D/3D）或 `World2d::set_body_target_transform(body, target, dt)` 计算在步长 `dt` 内抵达目标位姿所需的线速度与角速度，同时保留正常的接触推力响应。
 - **动态 CCD 与弹性波传递**：开启 `SolverConfig::enable_dynamic_ccd` 可对高速动态刚体间碰撞启用连续碰撞检测；开启 `SolverConfig::enable_restitution_propagation` 并调节 `restitution_iterations` 可准确再现牛顿摆等多体弹性动量传递。
+
+```rust
+use baryx::d3::*;
+
+fn main() -> Result<(), PhysicsError> {
+    let mut w = World3d::try_with_config(
+        Vec3::new(0.0, -9.81, 0.0),
+        SolverConfig {
+            hit_event_speed_threshold: 3.0,
+            ..Default::default()
+        },
+    )?;
+    let floor = w.create_body(BodyDesc3d::static_at(Vec3::new(0.0, -0.5, 0.0)))?;
+    let mut fs = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::new(8.0, 0.5, 8.0))?));
+    fs.enable_hit_events = true;
+    w.attach_shape(floor, fs)?;
+
+    // 高空高速坠落（> 3 m/s）触发 Hit 事件，低空轻放保持静默。
+    let fast = w.create_body(BodyDesc3d::dynamic_at(Vec3::new(1.5, 2.0, 0.0)))?;
+    let slow = w.create_body(BodyDesc3d::dynamic_at(Vec3::new(-1.5, 0.55, 0.0)))?;
+    for id in [fast, slow] {
+        let mut s = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.4)?));
+        s.enable_hit_events = true;
+        w.attach_shape(id, s)?;
+    }
+
+    let (mut fast_hits, mut slow_hits) = (0usize, 0usize);
+    for _ in 0..60 {
+        w.step(1.0 / 60.0)?;
+        for ev in &w.events().contacts {
+            if let ContactEventKind::Hit { approach_speed, .. } = ev.kind {
+                assert!(approach_speed >= 3.0);
+                if ev.body_a == fast || ev.body_b == fast { fast_hits += 1; }
+                if ev.body_a == slow || ev.body_b == slow { slow_hits += 1; }
+            }
+        }
+    }
+    assert!(fast_hits >= 1 && slow_hits == 0);
+    Ok(())
+}
+```

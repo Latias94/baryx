@@ -78,4 +78,48 @@ fn main() -> Result<(), PhysicsError> {
 - **径向爆炸（`explode`）**：`World2d::explode(ExplosionDesc2d)` 与 `World3d::explode(ExplosionDesc3d)` 可按内圈满额半径 `radius` 与外圈线性衰减 `falloff` 施加确定性径向冲量，并支持开启 `occlusion: true` 由静态遮挡物阻断冲击波。可在[在线演练场](/baryx/zh-cn/showcase/playground/?scene=wheel-car-2d)的 **2D 悬挂赛车** 中点击画布实时体验 2D 爆炸冲击。
 - **2D 气动阻力与升力（`apply_wind`）**：在 `World2d` / `World2dF64` 中调用 `world.apply_wind(shape_id, WindDesc2d::new(velocity, drag, lift))` 或 `world.apply_wind_to_body(body_id, desc)`，按形状投影宽度施加气动阻力与升力并控制唤醒策略。
 
-参见 [buoyancy_and_destruction.rs](https://github.com/Latias94/baryx/blob/main/examples/buoyancy_and_destruction.rs)，了解将剥离后的浮筒生成为独立漂浮碎片的完整场景。
+```rust
+use baryx::d2;
+use baryx::d3::*;
+
+fn main() -> Result<(), PhysicsError> {
+    // 1. 带静态掩体遮挡校验的 3D 径向爆炸（ExplosionDesc3d::new 默认开启 occlusion）。
+    let mut w3 = World3d::new();
+    let exposed = w3.create_body(BodyDesc3d::dynamic_at(Vec3::new(2.0, 0.5, 0.0)))?;
+    let shielded = w3.create_body(BodyDesc3d::dynamic_at(Vec3::new(-2.0, 0.5, 0.0)))?;
+    let cover = w3.create_body(BodyDesc3d::static_at(Vec3::new(-1.0, 0.5, 0.0)))?;
+    for id in [exposed, shielded] {
+        w3.attach_shape(id, ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.35))?)))?;
+    }
+    w3.attach_shape(
+        cover,
+        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::new(0.2, 2.0, 2.0))?)),
+    )?;
+    let affected = w3.explode(ExplosionDesc3d::new(Vec3::new(0.0, 0.5, 0.0), 4.0, 2.0, 25.0))?;
+    assert_eq!(affected, 1);
+    assert!(w3.body_velocity(exposed).unwrap().0.x > 1.0);
+    assert_eq!(w3.body_velocity(shielded).unwrap().0, Vec3::ZERO);
+
+    // 2. 2D 倾斜翼板的气动阻力与抬升（apply_wind）。
+    let mut w2 = d2::World2d::new();
+    let mut desc = d2::BodyDesc2d::dynamic_at(d2::Vec2::new(0.0, 2.0));
+    desc.rotation = d2::Rot2::from_radians(-0.35);
+    desc.gravity_scale = 0.2;
+    desc.angular_damping = 4.0;
+    let plate = w2.create_body(desc)?;
+    let plate_shape = w2.attach_shape(
+        plate,
+        d2::ShapeDesc2d::new(d2::Shape2d::Box(d2::Box2d::try_new(d2::Vec2::new(0.9, 0.06))?)),
+    )?;
+    let wind = d2::WindDesc2d::new(d2::Vec2::new(14.0, 0.0), 1.2, 1.6);
+    for _ in 0..30 {
+        w2.apply_wind(plate_shape, wind)?;
+        w2.step_default(1.0 / 60.0)?;
+    }
+    let pos = w2.body_transform(plate).unwrap().p;
+    assert!(pos.x > 0.2 && pos.y > 2.1);
+    Ok(())
+}
+```
+
+参见 [buoyancy_and_destruction.rs](https://github.com/Latias94/baryx/blob/main/examples/buoyancy_and_destruction.rs) 了解将剥离后的浮筒生成为独立漂浮碎片的完整场景，以及 [wheel_car_and_wind_2d.rs](https://github.com/Latias94/baryx/blob/main/examples/wheel_car_and_wind_2d.rs) 查看 2D 风场与径向爆炸实战。
