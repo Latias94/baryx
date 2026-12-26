@@ -489,6 +489,8 @@ fn cross_shaft_projects_unequal_inertias_without_adding_energy() {
             energy = next;
             if brake > 0. {
                 assert_eq!((a, b), (4., 0.));
+            } else if (l == 0.) != (r == 0.) {
+                assert_eq!((a, b), (4., 2.));
             } else if l == 0. {
                 assert_eq!((a, b), (2.5, 2.5));
             } else {

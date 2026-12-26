@@ -174,6 +174,10 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             chassis,
             drive: drivetrain,
             tracks: tracks_mode,
+            lean_stiffness: match drive {
+                Drive::Motorcycle(bike, _) => bike.lean_stiffness,
+                _ => 0.,
+            },
         };
         let mut checkpoint = CoreCheckpoint3d::default();
         world.try_core_transaction(&mut checkpoint, |world| {
@@ -661,6 +665,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                 vertical,
                 com,
                 grip: [1.0, 1.0],
+                has_gravity_override: desc.gravity_override.is_some_and(|g| g != Vec3::ZERO),
                 min_dot: desc.min_support_dot,
                 predict: false,
                 wheel_index: 0,
@@ -696,31 +701,10 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                 w.world_wheel_transform = patch::mesh_pose(pose, d, w)?;
                 w.suspension_force = max_zero_f32(c.load);
             }
-            for bar in &desc.anti_roll_bars {
-                let (l, r) = (bar.left, bar.right);
-                if frame.wheels[l].grounded && frame.wheels[r].grounded {
-                    let delta = clamp_f32(
-                        bar.stiffness
-                            * (frame.corners[l].compression - frame.corners[r].compression),
-                        -frame.wheels[l].suspension_force,
-                        frame.wheels[r].suspension_force,
-                    );
-                    frame.wheels[l].suspension_force += delta;
-                    frame.wheels[r].suspension_force -= delta;
-                }
-            }
+            estimate_bar_loads(desc, &mut frame);
 
-            // Stage 2: post_collide (exposes live post-probe slip estimates without altering
-            // canonical frame fields unless modulated).
-            let mut hook_wheels = frame.wheels;
-            for (i, (&d, w)) in desc.wheels.iter().zip(&mut hook_wheels[..n]).enumerate() {
-                if w.grounded {
-                    let (long_slip, lat_slip) =
-                        pre_solve_slip(d, w.angular_velocity, patch_vels[i]);
-                    w.longitudinal_slip = long_slip;
-                    w.lateral_slip = lat_slip;
-                }
-            }
+            // Use pre-drive wheel speeds for slip, retaining the trial spin for ABS prediction.
+            let hook_wheels = contact_samples(desc, &frame, &previous, &patch_vels);
             grip_scales[..n].fill([1.0, 1.0]);
             brake_torque_scales[..n].fill(1.0);
             extra_brake_torques[..n].fill(0.0);
@@ -843,12 +827,8 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                     let v_lat = patch_vels[i].y;
                     let speed = max_f32(abs_f32(v_long), abs_f32(w.angular_velocity * d.radius));
                     c.reference_speed = max_f32(speed, d.tire.static_speed);
-                    let blend = clamp_f32(
-                        max_f32(speed, abs_f32(v_lat)) / d.tire.static_speed - 1.,
-                        0.,
-                        1.,
-                    );
-                    c.blend = blend * blend * (3. - 2. * blend);
+                    c.blend =
+                        patch::rolling_blend(max_f32(speed, abs_f32(v_lat)), d.tire.static_speed);
                     finite(
                         patch_vels[i].x.is_finite()
                             && patch_vels[i].y.is_finite()
@@ -858,7 +838,15 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                 }
             }
 
-            apply_tire_callback(tire_force_callback, desc, &mut frame, &patch_vels[..n], dt)?;
+            apply_tire_callback(
+                tire_force_callback,
+                desc,
+                &mut frame,
+                &previous,
+                &patch_vels[..n],
+                dt,
+            )?;
+            wake |= contact_controls_changed(&frame, &previous, n);
             wake |= apply_chassis_assists(world, self.chassis, pose, vertical, desc, mass, dt)?;
 
             frame.prepared_tick = Some(tick);
@@ -1106,6 +1094,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                 vertical,
                 com,
                 grip,
+                has_gravity_override: desc.gravity_override.is_some_and(|g| g != Vec3::ZERO),
                 min_dot: desc.min_support_dot,
                 predict: false,
                 wheel_index: 0,
@@ -1143,26 +1132,15 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                 w.world_wheel_transform = patch::mesh_pose(pose, d, w)?;
                 w.suspension_force = max_zero_f32(c.load);
             }
-            for bar in &desc.anti_roll_bars {
-                let (l, r) = (bar.left, bar.right);
-                if frame.wheels[l].grounded && frame.wheels[r].grounded {
-                    let delta = clamp_f32(
-                        bar.stiffness
-                            * (frame.corners[l].compression - frame.corners[r].compression),
-                        -frame.wheels[l].suspension_force,
-                        frame.wheels[r].suspension_force,
-                    );
-                    frame.wheels[l].suspension_force += delta;
-                    frame.wheels[r].suspension_force -= delta;
-                }
-            }
+            estimate_bar_loads(desc, &mut frame);
             if let Drive::Motorcycle(bike, _) = drive {
                 let supported = frame.wheels[..2].iter().all(|w| w.suspension_force > 0.);
                 bike.filter(&mut frame, dt, supported);
             }
             let n = desc.wheels.len();
             let mut scales = [[1.; 2]; crate::desc::MAX_WHEELS];
-            post_collide(&frame.wheels[..n], &mut scales[..n]);
+            let hook_wheels = contact_samples(desc, &frame, &previous, &patch_vels);
+            post_collide(&hook_wheels[..n], &mut scales[..n]);
             for (w, scale) in frame.wheels[..n].iter_mut().zip(scales) {
                 for (grip, k) in w.grip.iter_mut().zip(scale) {
                     require(k >= 0.)?;
@@ -1174,9 +1152,11 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                 self.tire_force_callback.as_deref(),
                 desc,
                 &mut frame,
+                &previous,
                 &patch_vels[..n],
                 dt,
             )?;
+            wake |= contact_controls_changed(&frame, &previous, n);
             wake |= apply_chassis_assists(world, self.chassis, pose, vertical, desc, mass, dt)?;
             frame.prepared_tick = Some(tick);
             validate_frame_finiteness(&frame, n, dt)?;
@@ -1257,6 +1237,45 @@ impl Wrenches {
     }
 }
 
+// Compare final brake limits and grip after hook modulation in both preparation paths.
+fn contact_controls_changed<P>(frame: &Frame<P>, previous: &Frame<P>, n: usize) -> bool {
+    (0..n).any(|i| {
+        frame.wheels[i].grounded
+            && (frame.corners[i].brake < previous.corners[i].brake
+                || frame.wheels[i].grip != previous.wheels[i].grip)
+    })
+}
+
+fn estimate_bar_loads<P>(desc: &VehicleDesc3d, frame: &mut Frame<P>) {
+    for bar in &desc.anti_roll_bars {
+        let (l, r) = (bar.left, bar.right);
+        if frame.wheels[l].grounded && frame.wheels[r].grounded {
+            let delta =
+                bar.stiffness * (frame.corners[l].compression - frame.corners[r].compression);
+            frame.wheels[l].suspension_force =
+                max_zero_f32(frame.wheels[l].suspension_force + delta);
+            frame.wheels[r].suspension_force =
+                max_zero_f32(frame.wheels[r].suspension_force - delta);
+        }
+    }
+}
+
+fn contact_samples<P: WorldPos3>(
+    desc: &VehicleDesc3d,
+    frame: &Frame<P>,
+    previous: &Frame<P>,
+    velocities: &[Vec2],
+) -> [WheelState3d<P>; MAX_WHEELS] {
+    let mut samples = frame.wheels;
+    for (i, (&d, w)) in desc.wheels.iter().zip(&mut samples).enumerate() {
+        if w.grounded {
+            (w.longitudinal_slip, w.lateral_slip) =
+                pre_solve_slip(d, previous.wheels[i].angular_velocity, velocities[i]);
+        }
+    }
+    samples
+}
+
 fn pre_solve_slip(desc: crate::WheelDesc3d, angular_velocity: f32, patch_vel: Vec2) -> (f32, f32) {
     let speed = angular_velocity * desc.radius;
     let reference = max_f32(abs_f32(patch_vel.x), desc.tire.static_speed);
@@ -1310,6 +1329,7 @@ fn apply_tire_callback<P: WorldPos3>(
     callback: Option<&dyn TireForceCallback>,
     desc: &VehicleDesc3d,
     frame: &mut Frame<P>,
+    previous: &Frame<P>,
     patch_vels: &[Vec2],
     dt: f32,
 ) -> Result {
@@ -1326,7 +1346,8 @@ fn apply_tire_callback<P: WorldPos3>(
         if !w.grounded {
             continue;
         }
-        let (long_slip, lat_slip) = pre_solve_slip(d, w.angular_velocity, patch_v);
+        let omega = previous.wheels[i].angular_velocity;
+        let (long_slip, lat_slip) = pre_solve_slip(d, omega, patch_v);
         let ls = d.tire.load_sensitivity_scale(w.suspension_force);
         let susp_imp = w.suspension_force * dt;
         let long_mu = w.grip[0] * ls;
@@ -1338,15 +1359,23 @@ fn apply_tire_callback<P: WorldPos3>(
                 && long_slip.is_finite()
                 && lat_slip.is_finite(),
         )?;
-        let out = cb.evaluate(&TireForceInput {
-            wheel_index: i,
-            suspension_impulse: susp_imp,
-            longitudinal_friction: long_mu,
-            lateral_friction: lat_mu,
-            longitudinal_slip: long_slip,
-            lateral_slip: lat_slip,
-            dt,
-        });
+        let speed = max_f32(
+            abs_f32(omega * d.radius),
+            max_f32(abs_f32(patch_v.x), abs_f32(patch_v.y)),
+        );
+        let out = cb.evaluate_with_speed(
+            &TireForceInput {
+                wheel_index: i,
+                suspension_impulse: susp_imp,
+                longitudinal_friction: long_mu,
+                lateral_friction: lat_mu,
+                longitudinal_slip: long_slip,
+                lateral_slip: lat_slip,
+                dt,
+            },
+            speed,
+            d.tire.static_speed,
+        );
         finite(
             out.max_longitudinal_impulse.is_finite()
                 && out.max_lateral_impulse.is_finite()

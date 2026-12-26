@@ -376,7 +376,13 @@ fn advance_with_modulation<P: WorldPos3>(
         // The same modulated torque weights appear on both sides of the power port.
         let inv = 1. / f64::from(engine.inertia);
         let damping = 1. + h * f64::from(engine.angular_damping);
-        let motor_eff = f64::from(motor) * drive_scale_total;
+        let torque_scale =
+            if transmission.mode == TransmissionMode::Automatic && frame.shift_time > 0. {
+                engagement
+            } else {
+                1.
+            };
+        let motor_eff = f64::from(motor) * drive_scale_total * f64::from(torque_scale);
         let free = (previous / scale + h * inv * motor_eff) / damping;
         let mut shaft = 0.;
         let mut mobility = inv / damping;

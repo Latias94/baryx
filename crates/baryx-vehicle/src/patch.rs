@@ -36,6 +36,7 @@ pub(crate) struct ProbeContext<'a, P: WorldPos3> {
     pub min_dot: f32,
     pub com: P,
     pub predict: bool,
+    pub has_gravity_override: bool,
     pub grip: [f32; 2],
     pub wheel_index: usize,
     pub chassis_mobility: Mobility,
@@ -54,11 +55,43 @@ struct Hit<P> {
     length: f32,
 }
 
+// Support of a smaller cylindrical core dilated by the shoulder radius.
+fn cylinder_support(wheel: WheelDesc3d, axle: Vec3, normal: Vec3) -> f32 {
+    let bevel = wheel.shoulder_radius;
+    (wheel.radius - bevel) * axle.cross(normal).length()
+        + (0.5 * wheel.width - bevel) * abs_f32(axle.dot(normal))
+        + bevel
+}
+
 impl Probe {
     pub fn new(wheel: WheelDesc3d) -> Result<Self> {
         Ok(Self {
             shape: wheel.shape()?,
         })
+    }
+
+    // Offset of the supporting point from the wheel center. A smaller sphere
+    // starts lower along the suspension, while a ray follows that axis all the way.
+    fn support_offset(&self, wheel: WheelDesc3d, up: Vec3, axle: Vec3, n: Vec3) -> Vec3 {
+        match &self.shape {
+            Some(Shape3d::Sphere(s)) => up * (wheel.radius - s.radius) + n * s.radius,
+            Some(Shape3d::Cylinder(c)) => {
+                let bevel = wheel.shoulder_radius;
+                let dot = axle.dot(n);
+                let radial = (n - axle * dot).normalize_or_zero();
+                if abs_f32(dot) * wheel.width <= TREAD_PLANE_TOLERANCE {
+                    // The median witness retains the full geometric support height.
+                    return n * cylinder_support(wheel, axle, n);
+                }
+                let cap = if dot > 0. {
+                    c.half_height - bevel
+                } else {
+                    bevel - c.half_height
+                };
+                radial * (c.radius - bevel) + axle * cap + n * bevel
+            }
+            _ => up * wheel.radius,
+        }
     }
 
     fn sweep<P: WorldPos3>(
@@ -151,25 +184,21 @@ impl Probe {
             let center_from_surface = mount.p.sub_to_f32(hit.witness_target);
             let support = match shape {
                 Shape3d::Sphere(sphere) => sphere.radius,
-                Shape3d::Cylinder(cylinder) => {
-                    let axle = mount.q.rotate(Vec3::X);
-                    // Sweep the enclosing cylinder, then evaluate the support
-                    // of a smaller core dilated by the shoulder radius.
-                    let bevel = wheel.shoulder_radius;
-                    (cylinder.radius - bevel) * axle.cross(normal).length()
-                        + (cylinder.half_height - bevel) * abs_f32(axle.dot(normal))
-                        + bevel
-                }
+                Shape3d::Cylinder(_) => cylinder_support(wheel, mount.q.rotate(Vec3::X), normal),
                 _ => 0.0,
             };
             let length = (center_from_surface.dot(normal) - support) / alignment;
+            if length - offset > wheel.suspension.max_length {
+                return Ok(None);
+            }
             // Coalesce nearly planar treads to their median patch.
             // A convex cylinder witness flips between cap edges at
             // zero camber. Treating that discontinuity as a point
             // force instead of a distributed patch excites body roll.
             let point = if matches!(shape, Shape3d::Cylinder(_))
                 && normal.dot(hit.surface_normal) >= 0.99999
-                && abs_f32(mount.q.rotate(Vec3::X).dot(normal)) <= 1.0e-4
+                && abs_f32(mount.q.rotate(Vec3::X).dot(normal)) * wheel.width
+                    <= TREAD_PLANE_TOLERANCE
             {
                 let center_offset = -up * length;
                 let distance = (center_from_surface + center_offset).dot(normal);
@@ -277,9 +306,9 @@ impl Probe {
         {
             let n = old.contact_normal;
             let delta = mount.p.sub_to_f32(old.contact_point);
-            let length = old.suspension_length
-                + (delta.dot(n) - desc.radius - old.suspension_length * up.dot(n)) / up.dot(n);
-            let point = mount.p.add_f32(-up * length - n * desc.radius);
+            let support = self.support_offset(desc, up, steered.rotate(Vec3::X), n);
+            let length = (delta - support).dot(n) / up.dot(n);
+            let point = mount.p.add_f32(-up * length - support);
             (length <= suspension.max_length
                 && point.sub_to_f32(old.contact_point).length() < desc.width * 0.5)
                 .then_some(Hit {
@@ -403,6 +432,7 @@ impl Probe {
                 if load > 0.
                     || v.dot(normal) < 0.
                     || world.gravity() != Vec3::ZERO
+                    || context.has_gravity_override
                     || world.is_body_awake(hit.body) == Some(true)
                 {
                     let origin = world
@@ -440,16 +470,12 @@ impl Probe {
             abs_f32(wheel.angular_velocity * desc.radius),
         );
         c.reference_speed = max_f32(speed, desc.tire.static_speed);
-        let blend = clamp_f32(
-            max_f32(speed, abs_f32(v_lat)) / desc.tire.static_speed - 1.,
-            0.,
-            1.,
-        );
-        c.blend = blend * blend * (3. - 2. * blend);
+        c.blend = rolling_blend(max_f32(speed, abs_f32(v_lat)), desc.tire.static_speed);
         if old.shape_id == wheel.shape_id
             && old.subshape_id == wheel.subshape_id
             && old.contact_body == wheel.contact_body
             && old.contact_normal.dot(normal) > 0.99
+            && old.contact_point.sub_to_f32(hit.point).length() <= 2. * desc.radius
         {
             c.warm = 1.;
         }
@@ -570,23 +596,29 @@ impl Patch {
         let free = speed - old * k;
         let damper = (if speed < 0. { c.bump } else { c.rebound }) * damping_scale;
         let d = (damper + c.stiffness * h) * h / c.alignment;
-        let load = c.load - c.stiffness * self.travel + transfer;
-        self.spring = max_zero_f32((load * h / c.alignment - d * free) / (1. + d * k));
-        // Speculate only up to the stop. Push corrects penetration, Relax removes
-        // its separating velocity without unwinding physical spring momentum.
-        let depth = (c.stop - self.travel) * c.alignment;
-        let target = if depth < 0. {
-            depth / h
-        } else if push {
-            clamp_f32(depth * h / (h * h + compliance * k), 0., limit)
+        let load = max_zero_f32(c.load - c.stiffness * self.travel) + transfer;
+        let penetration = (c.stop - self.travel) * c.alignment;
+        let spring_free = if penetration > 0. {
+            free + self.stop * k
         } else {
-            0.
+            free
         };
-        self.stop = if k > 0. {
-            max_zero_f32((target - free) / k - self.spring)
-        } else {
-            0.
-        };
+        self.spring = max_zero_f32((load * h / c.alignment - d * spring_free) / (1. + d * k));
+        if penetration <= 0. {
+            // Speculate to the travel limit without resisting earlier motion.
+            self.stop = if k > 0. {
+                max_zero_f32((penetration / h - free) / k - self.spring)
+            } else {
+                0.
+            };
+        } else if push && k > 0. {
+            // Predict depth without the stop's own reaction. Compliance is in
+            // m/N, so k*h² has the same units. The resulting impulse is elastic
+            // and must survive Relax, just like the main spring's momentum.
+            let depth = penetration - h * (free + k * self.spring);
+            let target = clamp_f32(depth * h * k / (k * h * h + compliance), 0., limit);
+            self.stop = target / k;
+        }
         if max_normal_impulse > 0.0 {
             let total = self.spring + self.stop;
             if total > max_normal_impulse {
@@ -609,7 +641,7 @@ impl Patch {
         axis: &mut WheelSpin,
         radius: f32,
         budget: Vec2,
-        custom_budget: bool,
+        surface: Option<Vec2>,
     ) -> Result<Vec2> {
         let old = self.tire;
         let mut target = Vec2::ZERO;
@@ -626,7 +658,7 @@ impl Patch {
                 self.rolling_inverse.mul_vec2(rhs)
             };
             target = old + rolling_stop;
-            if !custom_budget && self.brush_blend > 0.0 {
+            if surface.is_none() && self.brush_blend > 0.0 {
                 let radius = f64::from(radius);
                 let long_speed = f64::from(velocity.x);
                 let longitudinal = self.tangents.xx;
@@ -671,7 +703,7 @@ impl Patch {
             }
         }
         finite(target.is_finite())?;
-        let next = ellipse(target, budget);
+        let next = project_tire(target, budget, surface);
         let delta = next - old;
         axis.angular_velocity = (f64::from(axis.angular_velocity)
             - f64::from(delta.x) * f64::from(radius) / f64::from(axis.inertia))
@@ -689,10 +721,30 @@ impl Patch {
     }
 }
 
+pub(crate) fn rolling_blend(speed: f32, static_speed: f32) -> f32 {
+    let t = clamp_f32(speed / static_speed - 1., 0., 1.);
+    t * t * (3. - 2. * t)
+}
+
 pub(crate) fn budget(grip: [f32; 2], load: f32) -> Vec2 {
     Vec2::new(grip[0] * load, grip[1] * load)
 }
-pub(crate) fn ellipse(mut j: Vec2, limit: Vec2) -> Vec2 {
+pub(crate) fn project_tire(j: Vec2, bounds: Vec2, surface: Option<Vec2>) -> Vec2 {
+    if let Some(capacity) = surface {
+        // Slip curves constrain each axis separately. Only the road capacity
+        // couples them, so saturated lateral demand cannot erase drive grip.
+        ellipse(
+            Vec2::new(
+                clamp_f32(j.x, -bounds.x, bounds.x),
+                clamp_f32(j.y, -bounds.y, bounds.y),
+            ),
+            capacity,
+        )
+    } else {
+        ellipse(j, bounds)
+    }
+}
+fn ellipse(mut j: Vec2, limit: Vec2) -> Vec2 {
     if limit.x == limit.y {
         return circle(j, f64::from(limit.x));
     }

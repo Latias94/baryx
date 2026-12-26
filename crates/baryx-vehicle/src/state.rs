@@ -402,6 +402,9 @@ pub(crate) struct SharedState<P> {
     pub config: [u8; 32],
     controls: ControlRecord,
     gear_count: usize,
+    // Transient predicted suspension travel, exchanged by ordered solver blocks.
+    // Each owner resets its slots on prepare_step, including after rollback.
+    pub bar_travel: [AtomicU32; MAX_WHEELS],
     locked: AtomicBool,
     setup: [AtomicU32; 31],
     excluded: [AtomicU32; 8],
@@ -437,6 +440,7 @@ impl<P: WorldPos3> SharedState<P> {
                 Controls::Motorcycle(..) => ControlRecord::Motorcycle(Default::default()),
                 Controls::Tracked(_) => ControlRecord::Tracked(Default::default()),
             },
+            bar_travel: array::from_fn(|_| AtomicU32::new(0)),
             locked: AtomicBool::new(false),
             setup: array::from_fn(|_| AtomicU32::new(0)),
             excluded: Default::default(),

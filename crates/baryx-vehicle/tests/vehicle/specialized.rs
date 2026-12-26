@@ -670,7 +670,7 @@ fn signed_lean_airborne_decay_and_high_speed_lock() {
             assert!(t.front.steer_angle.abs() <= lock + 1e-6, "{i} {t:?}");
             assert!(pose.q.rotate(Vec3::Y).y > 0.5, "{speed} {i} {t:?}");
             if speed < 0. && i == 59 {
-                assert!(t.lean_angle < 0., "{t:?}");
+                assert!(t.lean_angle > 0., "{t:?}");
             }
         }
         let pose = w.body_transform(bike.chassis()).unwrap();

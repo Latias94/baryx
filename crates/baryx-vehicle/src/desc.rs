@@ -631,7 +631,7 @@ pub struct TransmissionSettings {
     pub reverse_ratio: f32,
     /// Multiplier applied to every engaged gear ratio.
     pub final_drive: f32,
-    /// Upshift threshold in RPM.
+    /// Upshift threshold in RPM. Automatic shifts require a threshold below redline.
     pub upshift_rpm: f32,
     /// Downshift threshold in RPM.
     pub downshift_rpm: f32,
@@ -912,7 +912,8 @@ impl VehicleDesc3d {
                 && t.forward_ratios.windows(2).all(|pair| pair[0] > pair[1])
                 && e.idle_rpm <= t.downshift_rpm
                 && t.downshift_rpm < t.upshift_rpm
-                && t.upshift_rpm <= e.redline_rpm,
+                && t.upshift_rpm <= e.redline_rpm
+                && (t.mode != TransmissionMode::Automatic || t.upshift_rpm < e.redline_rpm),
         )?;
         for ratio in t.forward_ratios.iter().copied().chain([t.reverse_ratio]) {
             positive(&[ratio * t.final_drive])?;
