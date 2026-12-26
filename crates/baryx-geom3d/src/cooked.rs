@@ -6,6 +6,8 @@
 use crate::TriMesh3d;
 use alloc::{vec, vec::Vec};
 use baryx_foundation::{
+    BinaryLimitKind,
+    binary::{BinaryLimits, check_limit},
     bvh::{CHILD_INDEX_MASK, EMPTY_SLOT},
     error::PhysicsError::{self, *},
     hash::CanonicalHasher,
@@ -48,6 +50,8 @@ fn read_vec(b: &[u8]) -> Vec3 {
 /// verify derived data before exposing any tree to traversal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CookedMeshBlob(Vec<u8>);
+/// Cooked triangle mesh in the BARYXMSH format.
+pub use CookedMeshBlob as CookedTriMeshBlob;
 impl CookedMeshBlob {
     /// Serializes the complete asset, omitting the halo entry when empty.
     pub fn cook(m: &TriMesh3d) -> Self {
@@ -147,17 +151,51 @@ impl CookedMeshBlob {
     }
     /// Validates even authenticated inputs for bad geometry and inconsistent caches.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, PhysicsError> {
-        let blob = Self(bytes);
-        blob.verify_and_load()?;
-        Ok(blob)
+        Self::from_bytes_with_limits(bytes, BinaryLimits::default())
+    }
+    /// Validates owned bytes with explicit resource ceilings.
+    pub fn from_bytes_with_limits(
+        bytes: Vec<u8>,
+        limits: BinaryLimits,
+    ) -> Result<Self, PhysicsError> {
+        Self::load_bytes_with_limits(&bytes, limits)?;
+        Ok(Self(bytes))
+    }
+    /// Validates a trusted archive without resource ceilings.
+    pub fn from_bytes_unchecked(bytes: Vec<u8>) -> Result<Self, PhysicsError> {
+        Self::from_bytes_with_limits(bytes, BinaryLimits::unbounded())
     }
     /// Checks header, lengths, directory, digest, geometry, adjacency and BLAS.
     pub fn verify_and_load(&self) -> Result<TriMesh3d, PhysicsError> {
         Self::load_bytes(&self.0)
     }
-    /// One-pass verification and reconstruction for streaming callers that only
-    /// need the mesh. The input buffer can be released as soon as this returns.
+    /// Reconstructs this mesh within explicit resource ceilings.
+    pub fn verify_and_load_with_limits(
+        &self,
+        limits: BinaryLimits,
+    ) -> Result<TriMesh3d, PhysicsError> {
+        Self::load_bytes_with_limits(&self.0, limits)
+    }
+    /// Reconstructs a trusted mesh without resource ceilings.
+    pub fn verify_and_load_unchecked(&self) -> Result<TriMesh3d, PhysicsError> {
+        Self::load_bytes_unchecked(&self.0)
+    }
+    /// Verifies and reconstructs a borrowed mesh with default limits.
     pub fn load_bytes(b: &[u8]) -> Result<TriMesh3d, PhysicsError> {
+        Self::load_bytes_with_limits(b, BinaryLimits::default())
+    }
+    /// Loads a trusted archive without resource ceilings. All wire checks remain active.
+    pub fn load_bytes_unchecked(b: &[u8]) -> Result<TriMesh3d, PhysicsError> {
+        Self::load_bytes_with_limits(b, BinaryLimits::unbounded())
+    }
+    /// Verifies and reconstructs one mesh. Halo records consume three vertices
+    /// and one triangle each. All allocations derive from checked section slices.
+    pub fn load_bytes_with_limits(
+        b: &[u8],
+        limits: BinaryLimits,
+    ) -> Result<TriMesh3d, PhysicsError> {
+        check_limit(BinaryLimitKind::TotalBytes, b.len(), limits.max_total_bytes)?;
+        check_limit(BinaryLimitKind::Shapes, 1, limits.max_shapes)?;
         if b.len() < HEADER
             || b.len() > u32::MAX as usize
             || !b.len().is_multiple_of(4)
@@ -170,6 +208,7 @@ impl CookedMeshBlob {
         if !(7..=8).contains(&count) {
             return Err(InvalidParameter);
         }
+        check_limit(BinaryLimitKind::Sections, count, limits.max_sections)?;
         let start = HEADER + 16 * count;
         let mut cursor = start + DOMAIN.len() + 1;
         if b.len() < cursor
@@ -196,6 +235,16 @@ impl CookedMeshBlob {
         }
         let [verts, faces, ids, normals, edges, _, leaves, halo] = sections;
         let n = faces.len() / 12;
+        check_limit(
+            BinaryLimitKind::Vertices,
+            verts.len() / 12 + halo.len() / 12,
+            limits.max_vertices,
+        )?;
+        check_limit(
+            BinaryLimitKind::Triangles,
+            n + halo.len() / 36,
+            limits.max_triangles,
+        )?;
         if cursor != b.len()
             || ids.len() / 4 != n
             || normals.len() / 12 != n
@@ -251,6 +300,105 @@ impl CookedMeshBlob {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mesh_limits_include_the_halo_and_precede_reconstruction() {
+        use BinaryLimitKind::*;
+        use alloc::string::ToString;
+        let m = TriMesh3d::try_new_with_ghost_halo(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Z],
+            vec![[0, 2, 1]],
+            vec![[Vec3::X, Vec3::Z, Vec3::X + Vec3::Z]],
+        )
+        .unwrap();
+        let blob = CookedTriMeshBlob::cook(&m);
+        let b = blob.to_bytes();
+        let exact = BinaryLimits {
+            max_shapes: 1,
+            max_sections: 8,
+            max_vertices: 6,
+            max_triangles: 2,
+            max_total_bytes: b.len(),
+            ..BinaryLimits::default()
+        };
+        for (kind, requested, limits) in [
+            (
+                Shapes,
+                1,
+                BinaryLimits {
+                    max_shapes: 0,
+                    ..exact
+                },
+            ),
+            (
+                Sections,
+                8,
+                BinaryLimits {
+                    max_sections: 7,
+                    ..exact
+                },
+            ),
+            (
+                Vertices,
+                6,
+                BinaryLimits {
+                    max_vertices: 5,
+                    ..exact
+                },
+            ),
+            (
+                Triangles,
+                2,
+                BinaryLimits {
+                    max_triangles: 1,
+                    ..exact
+                },
+            ),
+            (
+                TotalBytes,
+                b.len(),
+                BinaryLimits {
+                    max_total_bytes: b.len() - 1,
+                    ..exact
+                },
+            ),
+        ] {
+            let err = BinaryLimitExceeded {
+                kind,
+                limit: requested - 1,
+                requested,
+            };
+            assert_eq!(
+                CookedMeshBlob::from_bytes_with_limits(b.to_vec(), limits),
+                Err(err)
+            );
+            assert_eq!(blob.verify_and_load_with_limits(limits).unwrap_err(), err);
+        }
+        let limit = BinaryLimits::default().max_total_bytes;
+        let err = CookedMeshBlob::from_bytes(vec![0; limit + 1]).unwrap_err();
+        assert_eq!(
+            err,
+            BinaryLimitExceeded {
+                kind: TotalBytes,
+                limit,
+                requested: limit + 1
+            }
+        );
+        assert!(err.to_string().contains("max_total_bytes"));
+        assert!(err.to_string().contains("_with_limits"));
+        assert_eq!(
+            CookedMeshBlob::from_bytes_with_limits(b.to_vec(), exact).unwrap(),
+            blob
+        );
+        assert_eq!(
+            CookedMeshBlob::from_bytes_unchecked(b.to_vec()).unwrap(),
+            blob
+        );
+        assert_eq!(
+            CookedMeshBlob::cook(&blob.verify_and_load_unchecked().unwrap()),
+            blob
+        );
+        assert!(CookedMeshBlob::load_bytes_unchecked(&b[..b.len() - 4]).is_err());
+    }
     #[test]
     fn valid_digest_does_not_authorize_invalid_geometry_or_tree() {
         let mesh = TriMesh3d::try_new_with_ghost_halo(

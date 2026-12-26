@@ -2,7 +2,7 @@
 use crate::{
     Shape3d,
     hull::{BOX_FACES, box_vertex},
-    precision::{Vector64, wide},
+    precision::{Vector64, atan_tail, wide},
     valid_tf,
 };
 use baryx_foundation::{
@@ -368,18 +368,35 @@ fn submerged_local_f64(
             } else if d >= hi {
                 (total, total, full_c, full_c)
             } else {
-                let slope = (rt - rb) / (2.0 * hh);
-                let v = Slices { c: cy, s, r: rb }.profile(
-                    0.0,
-                    2.0 * hh,
-                    d + cy * hh,
-                    false,
-                    slope,
-                    area,
-                );
+                let core = c.core_frustum();
+                let (nx, ny) = core.tangent_normal();
+                let r = core.margin;
+                let bot = core.y_bot + r * ny;
+                let height = core.y_top - core.y_bot;
+                let mut v = DVec3::ZERO;
+                if height > 0. {
+                    v = Slices {
+                        c: cy,
+                        s,
+                        r: core.r_bot + r * nx,
+                    }
+                    .profile(
+                        0.,
+                        height,
+                        d - cy * bot,
+                        false,
+                        (core.r_top - core.r_bot) / height,
+                        area,
+                    );
+                    v.y += bot * v.x;
+                }
+                if r > 0. {
+                    let slices = Slices { c: cy, s, r };
+                    v += slices.rim(core.y_bot, core.r_bot, -r, r * ny, d, area);
+                    v += slices.rim(core.y_top, core.r_top, r * ny, r, d, area);
+                }
                 let wet_c = if v.x > 0.0 {
-                    DVec3::new(0.0, (v.y / v.x) - hh, 0.0)
-                        + transverse.normalize_or_zero() * (v.z / v.x)
+                    DVec3::new(0.0, v.y / v.x, 0.0) + transverse.normalize_or_zero() * (v.z / v.x)
                 } else {
                     full_c
                 };
@@ -606,16 +623,6 @@ fn sphere(center: DVec3, r: f64, n: DVec3, d: f64) -> (f64, f64, DVec3) {
     (total, v, center - n * offset)
 }
 
-// atan(t) = t - t³ tail(t²). After octant reduction |t| <= sqrt(2)-1,
-// so the first omitted term is below 2e-17. No platform trigonometry.
-fn atan_tail(t2: f64) -> f64 {
-    let mut sum = 0.;
-    for i in (1..=20).rev() {
-        sum = 1. / (2 * i + 1) as f64 - t2 * sum;
-    }
-    sum
-}
-
 // Disk x <= cut. Return area and signed first moment along the projected
 // normal. With theta = acos(|cut|/r), the smaller segment has area
 // r²(theta - sin(theta) cos(theta)) and moment -2/3 (r²-cut²)^(3/2).
@@ -697,6 +704,68 @@ struct Slices {
     r: f64,
 }
 impl Slices {
+    // Revolve an offset circular arc. Each signed generator intersects the
+    // waterline at most twice. Splitting at both pairs of roots makes even
+    // a grazing wet crescent visible to the quadrature.
+    fn rim(&self, center: f64, base: f64, lo: f64, hi: f64, d: f64, area: &mut f64) -> DVec3 {
+        let Self { c, s, r } = *self;
+        let d = d - center * c;
+        if base == 0. {
+            let mut v = self.integrate(lo, hi, d, true, area);
+            v.y += center * v.x;
+            return v;
+        }
+        let radius = |y: f64| base + sqrt_f64((r - y) * (r + y));
+        if s <= 1e-14 && lo <= d / c && d / c < hi {
+            let a = radius(d / c);
+            *area += PI * a * a;
+        }
+        let roots = |offset: f64| {
+            let span = s * sqrt_f64(clamp_f64((r - offset) * (r + offset), 0., r * r));
+            [
+                clamp_f64(c * offset - span, lo, hi),
+                clamp_f64(c * offset + span, lo, hi),
+            ]
+        };
+        let [a, b] = roots(d - s * base);
+        let [e, f] = roots(d + s * base);
+        let mut cuts = [lo, a, b, e, f, hi];
+        cuts.sort_unstable_by(f64::total_cmp);
+        let mut sum = DVec3::ZERO;
+        for span in cuts.windows(2) {
+            let (l, h) = (span[0], span[1]);
+            if h <= l {
+                continue;
+            }
+            let slice = |y: f64| {
+                let rad = radius(y);
+                let (a, m) = if s <= 1e-14 {
+                    if c * y <= d {
+                        (PI * rad * rad, 0.)
+                    } else {
+                        (0., 0.)
+                    }
+                } else {
+                    segment(rad, (d - c * y) / s)
+                };
+                DVec3::new(a, (y + center) * a, m)
+            };
+            let coarse = gauss(l, h, &slice);
+            let scale = DVec3::new(1., abs_f64(center) + r, base + r);
+            sum += refine(l, h, &slice, coarse, scale * (coarse.x * 2e-13), 10);
+            if s > 1e-14 {
+                let chord = |y: f64| {
+                    let rad = radius(y);
+                    let x = (d - c * y) / s;
+                    DVec3::X * (2. * sqrt_f64(clamp_f64(rad * rad - x * x, 0., rad * rad)) / s)
+                };
+                let coarse = gauss(l, h, &chord);
+                *area += refine(l, h, &chord, coarse, coarse * 2e-13, 10).x;
+            }
+        }
+        sum
+    }
+
     fn integrate(&self, lo: f64, hi: f64, d: f64, spherical: bool, area: &mut f64) -> DVec3 {
         self.profile(lo, hi, d, spherical, 0., area)
     }

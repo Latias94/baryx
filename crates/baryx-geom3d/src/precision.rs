@@ -84,3 +84,13 @@ pub(crate) fn closest_segment(a: DVec3, b: DVec3, p: DVec3) -> DVec3 {
     }
     a.add(ab.scale(clamp_f64(p.sub(a).dot(ab) / ab.norm2(), 0., 1.)))
 }
+
+// atan(t) = t - t³ tail(t²). After octant reduction |t| <= sqrt(2)-1,
+// so the first omitted term is below 2e-17. No platform trigonometry.
+pub(crate) fn atan_tail(t2: f64) -> f64 {
+    let mut sum = 0.;
+    for i in (1..=20).rev() {
+        sum = 1. / (2 * i + 1) as f64 - t2 * sum;
+    }
+    sum
+}

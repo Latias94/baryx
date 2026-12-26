@@ -49,3 +49,50 @@ fn binary64_digest_matches_all_available_backends() {
         assert_eq!(verim::parity_digest_f64(mode), reference);
     }
 }
+
+#[test]
+fn scale_dependent_norms_and_linear_systems() {
+    use verim::math::{Mat3, SymMat2, SymMat3, Vec2, Vec3, Vec4};
+    for s in [1e20_f32, 1e-30, 1e-20] {
+        assert_eq!(Vec2::new(s, 0.).length(), s);
+        assert_eq!(Vec3::new(0., s, 0.).length(), s);
+        assert_eq!(Vec4::new(0., 0., 0., s).length(), s);
+    }
+    let s = 1e20;
+    let b = SymMat2 {
+        xx: s,
+        yy: s,
+        xy: s * 0.5,
+    };
+    let v = Vec2::new(-2., 3.);
+    assert!((b.mul_vec2(b.inverse_or_zero().mul_vec2(v)) - v).length() < 1e-5);
+    for a in [
+        SymMat3 {
+            xy: s * 0.5,
+            ..SymMat3::from_diagonal(Vec3::splat(s))
+        },
+        SymMat3::from_diagonal(Vec3::new(2e20, 2e20, 5e19)),
+    ] {
+        let m = Mat3 {
+            x_axis: a.mul_vec3(Vec3::X),
+            y_axis: a.mul_vec3(Vec3::Y),
+            z_axis: a.mul_vec3(Vec3::Z),
+        };
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+            assert!((a.mul_vec3(a.inverse_or_zero().mul_vec3(axis)) - axis).length() < 1e-5);
+            assert!((a.mul_vec3(m.solve_or_zero(axis)) - axis).length() < 1e-5);
+        }
+    }
+}
+#[test]
+fn extreme_column_spread_keeps_the_only_nonzero_minor() {
+    use verim::math::{DMat3, DMat4};
+    let h = f64::from_bits(1623 << 52);
+    let l = 1. / h;
+    let a = DMat3::from_cols_array(&[h, 0., 0., h, 0., l, 0., 1., 1.]);
+    let b = DMat4::from_cols_array(&[h, 0., 0., 0., h, 0., l, 0., 0., 1., 1., 0., 0., 0., 0., 1.]);
+    assert_eq!(a.determinant(), -1.);
+    assert_eq!(b.determinant(), -1.);
+    assert_eq!(a.inverse_or_zero() * a, DMat3::IDENTITY);
+    assert_eq!(b.inverse_or_zero() * b, DMat4::IDENTITY);
+}

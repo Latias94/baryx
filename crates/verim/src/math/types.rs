@@ -8,6 +8,19 @@ use super::scalar::{
 };
 use super::trig::{acos, atan2, sin_cos, sin_cos_first_quadrant, slerp_sines};
 
+#[cold]
+fn scaled_length<const N: usize>(components: [f32; N]) -> f32 {
+    let scale = components.map(abs_f32).into_iter().fold(0.0, max_f32);
+    if scale == 0.0 {
+        return 0.0;
+    }
+    let sq = components.into_iter().fold(0.0, |sum, x| {
+        let y = x / scale;
+        sum + y * y
+    });
+    scale * sqrt_f32_nonneg(sq)
+}
+
 /// 2D single-precision vector (`#[repr(C)]` layout matching `glam::Vec2`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
@@ -62,7 +75,11 @@ impl Vec2 {
     /// Exact IEEE-754 Euclidean length.
     #[inline(always)]
     pub fn length(self) -> f32 {
-        sqrt_f32(self.length_squared())
+        let sq = self.length_squared();
+        if sq.is_normal() || !self.is_finite() {
+            return sqrt_f32(sq);
+        }
+        scaled_length([self.x, self.y])
     }
 
     /// Returns a unit vector or [`Self::ZERO`] when length is at or below `1e-20`.
@@ -268,7 +285,11 @@ impl Vec3 {
     /// Exact IEEE-754 Euclidean length.
     #[inline(always)]
     pub fn length(self) -> f32 {
-        sqrt_f32(self.length_squared())
+        let sq = self.length_squared();
+        if sq.is_normal() || !self.is_finite() {
+            return sqrt_f32(sq);
+        }
+        scaled_length([self.x, self.y, self.z])
     }
 
     /// Returns a unit vector or [`Self::ZERO`] when length is at or below `1e-20`.
@@ -479,7 +500,11 @@ impl Vec4 {
     /// Euclidean length.
     #[inline]
     pub fn length(self) -> f32 {
-        sqrt_f32(self.length_squared())
+        let sq = self.length_squared();
+        if sq.is_normal() || !self.is_finite() {
+            return sqrt_f32(sq);
+        }
+        scaled_length([self.x, self.y, self.z, self.w])
     }
 
     /// Returns a unit vector, or [Self::ZERO] on non-finite input or length at most `1e-20`.
@@ -1453,7 +1478,15 @@ const RELATIVE_DET_TOLERANCE: f64 = 1.0e-12;
 
 #[inline]
 fn narrow_matrix_result<const N: usize>(values: [f64; N], factor: f64) -> [f32; N] {
-    let result = values.map(|v| flush_subnormal_f32((v * factor) as f32));
+    // Inverse units can be arbitrarily small even for well-conditioned systems.
+    let result = values.map(|v| {
+        let x = (v * factor) as f32;
+        if abs_f32(x) < f32::MIN_POSITIVE {
+            0.0
+        } else {
+            x
+        }
+    });
     if result.iter().all(|v| v.is_finite()) {
         result
     } else {
