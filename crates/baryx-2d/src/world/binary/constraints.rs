@@ -390,7 +390,12 @@ fn joint_read(r: &mut BinaryReader<'_>) -> Result<JointRecord2d, PhysicsError> {
         None
     };
     let spring_impulse = r.finite_f32()?;
-    if spring.is_none() && spring_impulse != 0.0 {
+    let mut checked = (linear_impulse, angular_impulse, motor_impulse);
+    kind.clear_disabled_motors(&mut checked.0, &mut checked.1, &mut checked.2);
+    let implicit_spring = hertz > 0. && kind.ranged_distance().is_some();
+    if checked != (linear_impulse, angular_impulse, motor_impulse)
+        || (spring.is_none() && !implicit_spring && spring_impulse != 0.0)
+    {
         return Err(PhysicsError::BinaryMalformed);
     }
     Ok(JointRecord2d {

@@ -384,20 +384,6 @@ fn restore_topology(
     islands::decode(section(sections, ISLANDS, limits)?, world)?;
     validate::topology(world, origin, &positions)?;
     world.recompute_all_max_extents();
-    if world.step_index == 0 {
-        for (i, b) in world.bodies.iter().enumerate() {
-            if !b.awake
-                && !b.disabled
-                && !b.quarantined
-                && world
-                    .body_slots
-                    .get(i)
-                    .is_some_and(|s| s.is_alive() && s.body_type() == BodyType::Dynamic)
-            {
-                world.unstepped_start_asleep.push(i as u32);
-            }
-        }
-    }
     world.one_way_count = world
         .shapes
         .iter()
@@ -681,6 +667,78 @@ mod flat_v1_tests {
     use super::*;
     use crate::joint::JointSpring2d;
     use baryx_core::CoefficientCombineRule;
+
+    #[test]
+    fn pending_sleepers_are_explicit_and_checked() {
+        let mut w = World2d::new();
+        let sleeping = w
+            .create_body(BodyDesc2d {
+                start_asleep: true,
+                ..BodyDesc2d::dynamic_at(Vec2::Y * 2.3)
+            })
+            .unwrap();
+        let awake = w.create_body(BodyDesc2d::dynamic_at(Vec2::X)).unwrap();
+        let fixed = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+        let digest = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+        w.unstepped_start_asleep.clear();
+        assert_ne!(
+            digest,
+            w.canonical_digest(DigestMode::ExactInternal).unwrap()
+        );
+        for list in [
+            alloc::vec![sleeping.index, sleeping.index],
+            alloc::vec![awake.index],
+            alloc::vec![fixed.index],
+            alloc::vec![u32::MAX],
+        ] {
+            w.unstepped_start_asleep = list;
+            let mut bytes = Vec::new();
+            bodies::encode(&w, &mut bytes, None).unwrap();
+            let mut dst = World2d::new();
+            dst.body_ids = w.body_ids.clone();
+            assert_eq!(
+                bodies::decode(&bytes, &mut dst, BinaryLimits::default(), false),
+                Err(PhysicsError::BinaryMalformed)
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_motor_caches_are_invalid_on_the_wire() {
+        for case in 0..4 {
+            let mut w = World2d::new();
+            let a = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+            let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::X)).unwrap();
+            let desc = match case {
+                0 => JointDesc2d::revolute(a, b, Vec2::ZERO, Vec2::ZERO),
+                1 => JointDesc2d::prismatic(a, b, Vec2::ZERO, Vec2::ZERO, Vec2::X),
+                _ => JointDesc2d {
+                    kind: JointKind2d::Motor {
+                        linear_offset: Vec2::ZERO,
+                        angular_offset: 0.,
+                        max_force: 0.,
+                        max_torque: 0.,
+                        correction_factor: 0.4,
+                    },
+                    ..JointDesc2d::weld(a, b, Vec2::ZERO, Vec2::ZERO)
+                },
+            };
+            w.create_joint(desc).unwrap();
+            match case {
+                0 | 1 => w.joints[0].motor_impulse = 0.72,
+                2 => w.joints[0].linear_impulse.y = 0.31,
+                _ => w.joints[0].angular_impulse = 0.93,
+            }
+            let mut bytes = Vec::new();
+            constraints::encode(&w, &mut bytes).unwrap();
+            let mut dst = World2d::new();
+            dst.joint_ids = w.joint_ids.clone();
+            assert_eq!(
+                constraints::decode(&bytes, &mut dst, BinaryLimits::default()),
+                Err(PhysicsError::BinaryMalformed)
+            );
+        }
+    }
 
     fn extract_section(frame_bytes: &[u8], target_tag: u32) -> Option<&[u8]> {
         let frame = decode_frame(frame_bytes, WorldKind::World2d, BinaryLimits::default()).ok()?;

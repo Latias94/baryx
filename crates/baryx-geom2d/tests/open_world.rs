@@ -388,3 +388,55 @@ fn shared_scaled_variants_match_explicit_reflections() {
         assert!(overlap_shape_2d(&ball(), q, &s, t, MODE));
     }
 }
+
+#[test]
+fn concave_chain_circle_does_not_invent_penetration() {
+    for mirror in [false, true] {
+        for scale in [1., 1.75] {
+            let corner = V::new(1., 3.0_f32.sqrt()) * scale;
+            let end = V::X * (2. * scale);
+            let segment = Shape2d::ChainSegment(ChainSegment2d {
+                ghost1: if mirror { -end } else { corner },
+                a: V::ZERO,
+                b: end,
+                ghost2: if mirror { corner } else { end * 2. },
+            });
+            let x = if mirror { 2.51 } else { -0.51 };
+            let disk = Shape2d::Circle(Circle2d::try_new(0.5 * scale).unwrap());
+            let m = collide_shapes_2d(
+                &segment,
+                T::default(),
+                &disk,
+                at(V::new(x, 0.05) * scale),
+                0.02 * scale,
+            );
+            assert_eq!(m.point_count, 0);
+        }
+    }
+}
+#[test]
+fn translation_enters_chain_from_ghost_region() {
+    for ghost1 in [-V::X, V::Y * 2.] {
+        let segment = Shape2d::ChainSegment(ChainSegment2d {
+            ghost1,
+            a: V::ZERO,
+            b: V::X * 2.,
+            ghost2: V::X * 4.,
+        });
+        let cast = |y| {
+            cast_shape_2d(
+                &ball(),
+                at(V::new(-0.6, y)),
+                V::X * 1.6,
+                &segment,
+                T::default(),
+                1.,
+                MODE,
+            )
+        };
+        let h = cast(0.4).unwrap();
+        assert_eq!(h.status, ShapeCastStatus2d::Hit);
+        near(h.fraction, 0.375);
+        assert!(cast(-0.4).is_none());
+    }
+}

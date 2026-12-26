@@ -4,7 +4,7 @@ use crate::{FeatureId, Manifold2d, Shape2d, collide_shapes_2d};
 use alloc::vec::Vec;
 use baryx_foundation::{
     math::{
-        DVec2, Rot2, Transform2, Vec2, abs_f32, flush_subnormal_f32, max_f64, min_f64,
+        DVec2, Rot2, Transform2, Vec2, abs_f32, flush_subnormal_f32, max_f64, min_f32, min_f64,
         narrow_down_f32, narrow_up_f32,
     },
     simd::SimdMode,
@@ -803,9 +803,56 @@ pub fn cast_relative_2d(
                 gap = p.separation;
                 n = -m.normal;
                 feature = p.feature_id;
-            } else if matches!(b, Shape2d::ChainSegment(_)) {
+            } else if let Shape2d::ChainSegment(chain) = b {
+                let chain = chain.sanitized();
+                let a = world(tb, chain.a);
+                let b = world(tb, chain.b);
+                let query =
+                    ca.points().iter().fold(Vec2::ZERO, |sum, &p| sum + p) * (1. / ca.len as f32);
+                let speed = spin + d.length() as f64;
+                if speed == 0. || time >= end {
+                    return separating;
+                }
+                if q.rotate(chain.outward_normal()).dot(query - a) > 0. {
+                    // The ghost owns the endpoint. Re-clip at the first possible
+                    // Voronoi crossing, even if we never exit the rounded skin.
+                    let edge = (b - a).normalize_or_zero();
+                    let (endpoint, inward, adjacent) = if (query - a).dot(edge) <= 0. {
+                        (a, edge, q.rotate(chain.a - chain.ghost1))
+                    } else {
+                        (b, -edge, q.rotate(chain.b - chain.ghost2))
+                    };
+                    let crossing = |axis: Vec2| {
+                        let gap = ca
+                            .points()
+                            .iter()
+                            .map(|&p| (endpoint - p).dot(axis))
+                            .fold(f32::INFINITY, min_f32);
+                        if gap < 0. {
+                            return f64::INFINITY;
+                        }
+                        let rate = if spin == 0. {
+                            d.dot(axis) as f64
+                        } else {
+                            speed + (target_angle.abs() * (query - endpoint).length()) as f64
+                        };
+                        if rate <= 0. {
+                            f64::INFINITY
+                        } else {
+                            max_f64(gap as f64, EPS as f64) / rate
+                        }
+                    };
+                    let step = min_f64(crossing(inward), crossing(adjacent.normalize_or_zero()));
+                    if step.is_finite() {
+                        if time + step > end {
+                            return separating;
+                        }
+                        time += step;
+                        continue;
+                    }
+                }
                 if spin == 0. {
-                    return None;
+                    return separating;
                 }
                 rejected = true;
             }

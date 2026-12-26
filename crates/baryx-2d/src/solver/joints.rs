@@ -48,6 +48,7 @@ pub(super) struct JointStage<'a> {
     pub simd: SimdLevel,
     pub h: f32,
     pub warm_scale: f32,
+    pub substeps: u32,
 }
 
 impl JointStage<'_> {
@@ -76,6 +77,7 @@ impl JointStage<'_> {
                 encoded[a],
                 encoded[b],
                 self.h,
+                self.substeps,
                 self.warm_scale,
             )
         };
@@ -762,6 +764,7 @@ mod tests {
                 simd: SimdLevel::resolve(mode),
                 h: 1. / 240.,
                 warm_scale: 1.,
+                substeps: 1,
                 cutoff: 1,
             };
             let mut wide = scratch.clone();
@@ -788,6 +791,7 @@ mod tests {
                     serial.body_to_encoded[a],
                     serial.body_to_encoded[a + 1],
                     stage.h,
+                    stage.substeps,
                     1.,
                 ));
             }

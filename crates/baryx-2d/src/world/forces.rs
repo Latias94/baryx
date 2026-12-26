@@ -617,7 +617,7 @@ impl World2d {
                 let d = shape_q.rotate(seg.b - seg.a);
                 let area_perp = d.perp_dot(dir);
                 if area_perp > 0.0 {
-                    let normal = Vec2::new(d.y, -d.x).normalize_or_zero();
+                    let normal = shape_q.rotate(seg.outward_normal());
                     let lift_scale = normal.perp_dot(dir);
                     force = dir * (q_dyn * desc.drag * area_perp)
                         + perp_dir * (q_dyn * desc.lift * area_perp * lift_scale);
@@ -898,5 +898,25 @@ impl World2dF64 {
         desc: WindDesc2d,
     ) -> Result<(), PhysicsError> {
         self.inner.apply_wind_to_body(body_id, desc)
+    }
+}
+
+#[test]
+fn chain_lift_uses_rotated_left_normal() {
+    let chain =
+        crate::ChainSegment2d::try_new(-Vec2::X, Vec2::ZERO, Vec2::X * 1.7, Vec2::X * 3.).unwrap();
+    for angle in [0., 0.63] {
+        let q = Rot2::from_radians(angle);
+        let s = ShapeRecord2d {
+            shape: Shape2d::ChainSegment(chain),
+            local_transform: Transform2 { p: Vec2::ZERO, q },
+            ..Default::default()
+        };
+        let wind = WindDesc2d::new(q.rotate(Vec2::new(3., 4.)), 0., 0.7);
+        let (force, _, _, _) =
+            World2d::compute_shape_wind_raw(&BodyData2d::default(), &s, wind).unwrap();
+        let expected =
+            q.rotate(Vec2::new(0.8, -0.6)) * (0.5 * wind.air_density * 25. * 0.7 * 1.7 * 0.8 * 0.6);
+        assert!((force - expected).length() < 1e-4);
     }
 }
