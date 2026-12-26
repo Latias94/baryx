@@ -1,10 +1,10 @@
 //! Unsigned separation without contact clipping.
 use crate::{
-    precision::{Vector64, wide},
+    precision::{Vector64, rotate, sqrt, wide},
     *,
 };
 use baryx_foundation::{
-    math::{Aabb3, Transform3, Vec3, clamp_f64, max_f32, min_f32},
+    math::{Aabb3, DVec3, Transform3, Vec3, clamp_f64, max_f64, min_f64},
     simd::SimdMode,
 };
 /// Closest points of two closed segments.
@@ -87,6 +87,14 @@ pub struct ClosestPoints3d {
     pub distance: f32,
 }
 impl ClosestPoints3d {
+    fn checked(a: DVec3, b: DVec3, d: f64) -> Option<Self> {
+        let (point_a, point_b, distance) = (a.narrow(), b.narrow(), d as f32);
+        (point_a.is_finite() && point_b.is_finite() && distance.is_finite()).then_some(Self {
+            point_a,
+            point_b,
+            distance,
+        })
+    }
     fn flip(self) -> Self {
         Self {
             point_a: self.point_b,
@@ -188,22 +196,51 @@ fn pair(
     tb: Transform3,
 ) -> Option<ClosestPoints3d> {
     let (v, x, y) = gjk::cast_core(a, ta, b, tb)?;
-    let len = v.length();
-    let n = unit_or(-v, Vec3::X);
-    let distance = max_f32(0., len - (a.radius() + b.radius()));
-    let point_a = ta.p + (x + n * min_f32(len, a.radius()));
-    let point_b = if distance == 0. {
-        point_a
+    let norm2 = wide(v).norm2();
+    let len = sqrt(norm2);
+    let (ra, rb) = (a.radius() as f64, b.radius() as f64);
+    let sum = ra + rb;
+    let n = if len > 0. { -wide(v) / len } else { DVec3::X };
+    let point_a = wide(ta.p) + (wide(x) + n * min_f64(len, ra));
+    if norm2 <= sum * sum {
+        ClosestPoints3d::checked(point_a, point_a, 0.)
     } else {
-        ta.p + (y - n * b.radius())
-    };
-    (point_a.is_finite() && point_b.is_finite() && distance.is_finite()).then_some(
-        ClosestPoints3d {
+        ClosestPoints3d::checked(
             point_a,
-            point_b,
-            distance,
-        },
-    )
+            wide(ta.p) + (wide(y) - n * rb),
+            max_f64(0., len - sum),
+        )
+    }
+}
+// Keep the distance usable for overlap even if the common boundary is
+// beyond the representable range of a Vec3 witness.
+fn two_planes(
+    h: &HalfSpace3d,
+    ta: Transform3,
+    g: &HalfSpace3d,
+    tb: Transform3,
+) -> (DVec3, DVec3, f64) {
+    let origin = wide(ta.p);
+    let n = rotate(ta.q, wide(h.normal));
+    let r = rotate(tb.q, wide(g.normal));
+    let p = n * (h.offset as f64 / n.norm2());
+    let gap = r.dot(p - (wide(tb.p) - origin)) - g.offset as f64;
+    let dir = n.cross(r);
+    let q = if gap <= 0. {
+        p
+    } else if dir.norm2() > 0. {
+        // Move along the first plane until we reach the second.
+        p - dir.cross(n) * (gap / dir.norm2())
+    } else if n.dot(r) > 0. {
+        p - r * (gap / r.norm2())
+    } else {
+        return (
+            origin + p,
+            origin + (p - r * (gap / r.norm2())),
+            gap / sqrt(r.norm2()),
+        );
+    };
+    (origin + q, origin + q, 0.)
 }
 fn plane_pair(
     h: &HalfSpace3d,
@@ -212,51 +249,35 @@ fn plane_pair(
     tb: Transform3,
     m: SimdMode,
 ) -> Option<ClosestPoints3d> {
-    let n = ta.q.rotate(h.normal);
-    let delta = tb.p - ta.p;
     if let Shape3d::HalfSpace(g) = b {
-        let r = tb.q.rotate(g.normal);
-        let offset = g.offset + r.dot(delta);
-        let p = n * h.offset;
-        let gap = r.dot(p) - offset;
-        let dir = n.cross(r);
-        let p = if gap <= 0. {
-            p
-        } else if dir.length_squared() > 0. {
-            p - dir.cross(n) * (gap / dir.length_squared())
-        } else if n.dot(r) > 0. {
-            n * offset
-        } else {
-            return Some(ClosestPoints3d {
-                point_a: ta.p + p,
-                point_b: ta.p + p - r * gap,
-                distance: gap,
-            });
-        };
-        let p = ta.p + p;
-        return Some(ClosestPoints3d {
-            point_a: p,
-            point_b: p,
-            distance: 0.,
-        });
+        let (a, b, d) = two_planes(h, ta, g, tb);
+        return ClosestPoints3d::checked(a, b, d);
     }
-    let mut best: Option<ClosestPoints3d> = None;
+    let n = rotate(ta.q, wide(h.normal));
+    let origin = wide(ta.p);
+    let delta = wide(tb.p) - origin;
+    let mut best = None;
+    let mut limit = f64::INFINITY;
+    let length = sqrt(n.norm2());
+    let unit = n / length;
+    let direction = rotate(tb.q.conjugate(), -unit).narrow();
     parts(
         b,
         b.compute_aabb(Transform3::IDENTITY),
         f32::INFINITY,
         m,
         |part| {
-            let p = delta + tb.q.rotate(part.support(tb.q.inv_rotate(-n))) - n * part.radius();
-            let distance = max_f32(0., n.dot(p) - h.offset);
-            if best.is_none_or(|v| distance < v.distance) {
-                best = Some(ClosestPoints3d {
-                    point_a: ta.p + (p - n * distance),
-                    point_b: ta.p + p,
-                    distance,
-                })
+            let p =
+                delta + rotate(tb.q, wide(part.support(direction))) - unit * part.radius() as f64;
+            let distance = max_f64(0., (n.dot(p) - h.offset as f64) / length);
+            if distance < limit
+                && let Some(hit) =
+                    ClosestPoints3d::checked(origin + (p - unit * distance), origin + p, distance)
+            {
+                best = Some(hit);
+                limit = distance;
             }
-            if distance == 0. { -1. } else { f32::INFINITY }
+            if limit == 0. { -1. } else { f32::INFINITY }
         },
     );
     best
@@ -324,9 +345,18 @@ pub fn intersection_test_3d(
     tb: Transform3,
     mode: SimdMode,
 ) -> bool {
+    // Nonparallel half-spaces always intersect, even when their common
+    // boundary lies beyond the representable range of a Vec3 witness.
+    if let (Shape3d::HalfSpace(h), Shape3d::HalfSpace(g)) = (a.baked(), b.baked()) {
+        if !valid_tf(ta) || !valid_tf(tb) || a.validate().is_err() || b.validate().is_err() {
+            return false;
+        }
+        return two_planes(h, ta, g, tb).2 == 0.;
+    }
     solve(a, ta, b, tb, mode, true).is_some_and(|v| v.distance == 0.)
 }
 /// Finds minimum separation for solids, open triangle surfaces and occupied voxel cells.
+/// Returns `None` if no finite public witnesses can represent the result.
 pub fn shape_distance_3d(
     a: &Shape3d,
     ta: Transform3,
@@ -344,9 +374,11 @@ pub(crate) fn overlaps_triangle(
     m: SimdMode,
 ) -> bool {
     if let Shape3d::HalfSpace(h) = a.baked() {
+        let n = rotate(ta.q, wide(h.normal));
+        let delta = wide(tb.p) - wide(ta.p);
         return t
             .iter()
-            .any(|&x| h.normal.dot(local(ta, world(tb, x))) <= h.offset);
+            .any(|&x| n.dot(rotate(tb.q, wide(x)) + delta) <= h.offset as f64);
     }
     let mut hit = false;
     parts(

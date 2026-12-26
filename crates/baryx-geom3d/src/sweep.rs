@@ -3,20 +3,16 @@ use crate::precision::{Vector64, rotate, sqrt, wide};
 use crate::{
     BackFaceMode, Box3d, FeatureId3d, HeightField3d, Manifold3d, Shape3d, ShapeQueryOptions3d,
     gjk::{ConvexSupport3d, InflatedSupport, cast_core, convex},
-    local,
-    manifold::{
-        collide_shapes_3d, collide_shapes_3d_with_options, segment_point,
-        triangle_patch_with_options,
-    },
-    point_in_shape_3d,
+    manifold::{collide_shapes_3d, collide_shapes_3d_with_options, triangle_patch_with_options},
+    precision::closest_segment,
     trimesh::SurfaceTriangle,
     unit_or, valid_tf, world,
 };
 use alloc::vec::Vec;
 use baryx_foundation::{
     math::{
-        Aabb3, DVec3, Quat, Transform3, Vec3, abs_f32, abs_f64, clamp_f32, clamp_f64,
-        flush_subnormal_f32, max_f64, min_f32, min_f64, narrow_down_f32, narrow_up_f32,
+        Aabb3, DVec3, Quat, Transform3, Vec3, abs_f32, abs_f64, clamp_f64, flush_subnormal_f32,
+        max_f64, min_f64, narrow_down_f32, narrow_up_f32,
     },
     simd::SimdMode,
 };
@@ -667,6 +663,21 @@ pub fn cast_shape_about_pivot_3d(
     );
     best
 }
+// Cooked collision meshes may contain diagonal lines whose f32-rounded
+// coordinates leave a tiny residual cross product. Each minor must be
+// explainable by cancellation. A narrow but resolved edge is still valid.
+fn rounded_line([a, b, c]: [Vec3; 3]) -> bool {
+    let u = wide(b) - wide(a);
+    let v = wide(c) - wide(a);
+    let area = u.cross(v).abs();
+    let (u, v) = (u.abs(), v.abs());
+    let error = DVec3::new(
+        u.y * v.z + u.z * v.y,
+        u.z * v.x + u.x * v.z,
+        u.x * v.y + u.y * v.x,
+    ) * f32::EPSILON as f64;
+    area.max(error) == error
+}
 impl Motion<'_> {
     fn visit(&self, b: &Shape3d, mut emit: impl FnMut(ShapeCastHit3d)) {
         let mode = self.mode;
@@ -678,6 +689,9 @@ impl Motion<'_> {
         };
         let bf_mode = self.options.back_face_mode.unwrap_or(default_bf);
         let face = |f: SurfaceTriangle| {
+            if matches!(b, Shape3d::TriMesh(_)) && rounded_line(f.vertices) {
+                return;
+            }
             if let Some(hit) = self.advance(&f.vertices, None, Some(f), bf_mode) {
                 emit(hit)
             }
@@ -1010,11 +1024,14 @@ impl<'a> Motion<'a> {
                 b0.sub(a0).norm2(),
                 max_f64(c0.sub(b0).norm2(), a0.sub(c0).norm2()),
             );
-            let area2 = crate::trimesh::area_vector(f.vertices).norm2();
-            if !area2.is_finite()
-                || area2 <= 1.0e-24
-                || !max_e2.is_finite()
-                || area2 <= 1.0e-14 * max_e2 * max_e2
+            let area = crate::trimesh::area_vector(f.vertices);
+            let area2 = area.norm2();
+            if !area2.is_finite() || area2 == 0. || !max_e2.is_finite() {
+                return None;
+            }
+            // Double-sided triangle indices retain every finite nonzero area.
+            if back_face_mode == BackFaceMode::Cull
+                && (area2 <= 1.0e-24 || area2 <= 1.0e-14 * max_e2 * max_e2)
             {
                 return None;
             }
@@ -1344,96 +1361,123 @@ pub fn project_point_bounded_3d(
     max_distance: f32,
     mode: SimdMode,
 ) -> PointProjection3d {
-    if !valid_tf(tf)
-        || !point.is_finite()
-        || max_distance.is_nan()
-        || max_distance < 0.0
-        || shape.validate().is_err()
-    {
+    if max_distance.is_nan() || max_distance < 0. {
         return PointProjection3d::invalid();
     }
-    let p = local(tf, point);
-    let inside = point_in_shape_3d(shape, tf, point);
-    let rounded = |q: Vec3, r: f32, fallback: Vec3| {
-        let n = unit_or(p - q, fallback);
-        (q + n * r, n)
+    let limit = (max_distance as f64 * max_distance as f64).next_up();
+    project_precise(shape, tf, point, limit, mode)
+        .map_or_else(PointProjection3d::invalid, |(h, _)| h)
+}
+
+// Keep the squared distance through both levels of scene traversal.
+pub(crate) fn project_precise(
+    shape: &Shape3d,
+    tf: Transform3,
+    point: Vec3,
+    max_d2: f64,
+    mode: SimdMode,
+) -> Option<(PointProjection3d, f64)> {
+    if !valid_tf(tf) || !point.is_finite() || shape.validate().is_err() {
+        return None;
+    }
+    let p = rotate(tf.q.conjugate(), wide(point) - wide(tf.p));
+    let rounded = |q: DVec3, r: f32, fallback: Vec3| {
+        let delta = p - q;
+        let n = if delta.norm2() > 0. {
+            delta.normalize_or_zero()
+        } else {
+            wide(fallback)
+        };
+        (
+            q + n * r as f64,
+            n.narrow(),
+            delta.norm2() <= r as f64 * r as f64,
+        )
     };
     let mut feature_id = FeatureId3d(0);
-    let (q, n) = match shape {
-        Shape3d::Empty(_) => return PointProjection3d::invalid(),
-        Shape3d::HalfSpace(h) => (p - h.normal * (p.dot(h.normal) - h.offset), h.normal),
-        Shape3d::TaperedCapsule(c) => {
-            let (x, n, _) = c.project(p);
-            (x, n)
+    let (q, n, inside) = match shape {
+        Shape3d::Empty(_) => return None,
+        Shape3d::HalfSpace(h) => {
+            let n = wide(h.normal);
+            let gap = p.dot(n) - h.offset as f64;
+            (p - n * (gap / n.norm2()), h.normal, gap <= 0.)
         }
-        Shape3d::TaperedCylinder(c) => {
-            let (x, n, _) = c.project(p);
-            (x, n)
-        }
-        Shape3d::Sphere(s) => rounded(s.center, s.radius, Vec3::Y),
+        Shape3d::TaperedCapsule(c) => c.project_wide(p),
+        Shape3d::TaperedCylinder(c) => c.project_wide(p),
+        Shape3d::Sphere(s) => rounded(wide(s.center), s.radius, Vec3::Y),
         Shape3d::Capsule(c) => rounded(
-            segment_point(c.a, c.b, p),
+            closest_segment(wide(c.a), wide(c.b), p),
             c.radius,
             crate::perpendicular(c.b - c.a),
         ),
         Shape3d::Box(b) => {
-            let h = b.half_extents;
+            let h = wide(b.half_extents);
             let q = p.min(h).max(-h);
             let v = h - p.abs();
+            let inside = q == p;
             let axis = if v.x <= v.y && v.x <= v.z {
-                Vec3::X
+                DVec3::X
             } else if v.y <= v.z {
-                Vec3::Y
+                DVec3::Y
             } else {
-                Vec3::Z
+                DVec3::Z
             };
             let n = if axis.dot(p) < 0. { -axis } else { axis };
             let mut mask = 0;
-            for (idx, a) in [Vec3::X, Vec3::Y, Vec3::Z].into_iter().enumerate() {
+            for (idx, a) in [DVec3::X, DVec3::Y, DVec3::Z].into_iter().enumerate() {
                 if (inside && axis == a) || (!inside && v.dot(a) <= 0.) {
                     mask |= 1 << (2 * idx + usize::from(a.dot(p) > 0.));
                 }
             }
             feature_id = FeatureId3d(mask);
             if inside {
-                (p + n * axis.dot(v), n)
+                (p + n * axis.dot(v), n.narrow(), true)
             } else {
-                (q, unit_or(p - q, n))
+                (q, (p - q).unit(), false)
             }
         }
         Shape3d::Cylinder(c) => {
-            let radial = Vec3::new(p.x, 0., p.z);
-            let axis = unit_or(radial, Vec3::X);
-            let side = c.radius - radial.length();
-            let cap = c.half_height - abs_f32(p.y);
-            let up = if p.y < 0. { -Vec3::Y } else { Vec3::Y };
+            let radial = DVec3::new(p.x, 0., p.z);
+            let axis = if radial.norm2() > 0. {
+                radial.normalize_or_zero()
+            } else {
+                DVec3::X
+            };
+            let side = c.radius as f64 - radial.length();
+            let cap = c.half_height as f64 - abs_f64(p.y);
+            let inside = side >= 0. && cap >= 0.;
+            let up = if p.y < 0. { -DVec3::Y } else { DVec3::Y };
             if inside {
                 if cap <= side {
-                    (p + up * cap, up)
+                    (p + up * cap, up.narrow(), true)
                 } else {
-                    (p + axis * side, axis)
+                    (p + axis * side, axis.narrow(), true)
                 }
             } else {
-                let q = axis * min_f32(radial.length(), c.radius)
-                    + Vec3::Y * clamp_f32(p.y, -c.half_height, c.half_height);
-                (q, unit_or(p - q, axis))
+                let q = axis * min_f64(radial.length(), c.radius as f64)
+                    + DVec3::Y * clamp_f64(p.y, -c.half_height as f64, c.half_height as f64);
+                (q, (p - q).unit(), false)
             }
         }
         Shape3d::ConvexHull(h) => {
-            let mut best = (f32::NEG_INFINITY, 0, Vec3::Y);
+            let mut best = (f64::NEG_INFINITY, 0, Vec3::Y);
             for (i, plane) in h.planes().iter().enumerate() {
-                let d = plane.separation(p);
+                let d = wide(plane.normal).dot(p) - plane.offset as f64;
                 if d > best.0 {
                     best = (d, i, plane.normal)
                 }
             }
             let (d, i, n) = best;
             feature_id = FeatureId3d(i as u32);
-            if d <= 0. || crate::query::in_face(h, i, p) {
-                (p + n * (h.radius() - d), n)
+            if d <= 0. || crate::query::in_face(h, i, p.narrow()) {
+                (
+                    p + wide(n) * (h.radius() as f64 - d),
+                    n,
+                    d <= h.radius() as f64,
+                )
             } else {
                 let mut closest = p;
-                let mut dist = f32::INFINITY;
+                let mut dist = f64::INFINITY;
                 for (k, e) in h.half_edges().iter().enumerate() {
                     if k > e.twin as usize {
                         continue;
@@ -1441,7 +1485,8 @@ pub fn project_point_bounded_3d(
                     let end = h.half_edges()[e.twin as usize].origin;
                     let a = h.vertices()[e.origin as usize];
                     let b = h.vertices()[end as usize];
-                    let q = segment_point(a, b, p);
+                    let (a, b) = (wide(a), wide(b));
+                    let q = closest_segment(a, b, p);
                     let d = (q - p).length_squared();
                     if d < dist {
                         dist = d;
@@ -1459,74 +1504,71 @@ pub fn project_point_bounded_3d(
             }
         }
         Shape3d::Scaled(s) => {
-            return project_point_bounded_3d(s.shape(), tf, point, max_distance, mode);
+            return project_precise(s.shape(), tf, point, max_d2, mode);
         }
         Shape3d::OffsetCenterOfMass(o) => {
-            return project_point_bounded_3d(o.inner(), tf, point, max_distance, mode);
+            return project_precise(o.inner(), tf, point, max_d2, mode);
         }
         Shape3d::TriMesh(_) | Shape3d::HeightField(_) | Shape3d::Voxels(_) => {
-            let p_local = crate::precision::rotate(tf.q.conjugate(), wide(point).sub(wide(tf.p)));
-            let max_d2 = if max_distance.is_finite() {
-                let md = max_distance as f64;
-                (md * md).next_up()
-            } else {
-                f64::INFINITY
-            };
-            let hit = match shape {
-                Shape3d::TriMesh(m) => m.project_point_bounded(p_local, max_d2, mode),
-                Shape3d::HeightField(h) => h.project_point_bounded(p_local, max_d2, mode),
-                Shape3d::Voxels(v) => v.project_point_bounded(p_local, max_d2, mode),
+            let (best_d2, best_q, best_n, subshape) = match shape {
+                Shape3d::TriMesh(m) => m.project_point_bounded(p, max_d2, mode),
+                Shape3d::HeightField(h) => h.project_point_bounded(p, max_d2, mode),
+                Shape3d::Voxels(v) => v.project_point_bounded(p, max_d2, mode),
                 _ => None,
-            };
-            let Some((best_d2, best_q, best_n, subshape)) = hit else {
-                return PointProjection3d::invalid();
-            };
+            }?;
             let distance = crate::precision::sqrt(best_d2) as f32;
             let point = crate::precision::rotate(tf.q, best_q)
                 .add(wide(tf.p))
                 .narrow();
-            if !point.is_finite() || !distance.is_finite() || distance > max_distance {
-                return PointProjection3d::invalid();
+            if !point.is_finite() || !distance.is_finite() || best_d2 > max_d2 {
+                return None;
             }
             let triangle_index = match shape {
                 Shape3d::TriMesh(m) => m.originals.binary_search(&subshape).ok().map(|i| i as u32),
                 _ => Some(subshape),
             };
-            let is_inside = matches!(shape,Shape3d::Voxels(v) if v.contains_cell_point(p));
+            let is_inside = matches!(shape,Shape3d::Voxels(v) if v.contains_cell_point(p.narrow()));
             let best_n = if is_inside && distance > 0. {
                 -best_n
             } else {
                 best_n
             };
-            return PointProjection3d {
-                point,
-                is_inside,
-                feature_id: FeatureId3d(subshape),
-                triangle_index,
-                subshape_id: subshape,
-                normal: unit_or(tf.q.rotate(best_n), Vec3::Y),
-                distance: flush_subnormal_f32(distance),
-                inside: false,
-                subshape,
-            };
+            return Some((
+                PointProjection3d {
+                    point,
+                    is_inside,
+                    feature_id: FeatureId3d(subshape),
+                    triangle_index,
+                    subshape_id: subshape,
+                    normal: unit_or(tf.q.rotate(best_n), Vec3::Y),
+                    distance: flush_subnormal_f32(distance),
+                    inside: is_inside,
+                    subshape,
+                },
+                best_d2,
+            ));
         }
     };
-    let distance = (q - p).length();
-    let q = world(tf, q);
-    if !q.is_finite() || !distance.is_finite() || distance > max_distance {
-        return PointProjection3d::invalid();
+    let d2 = (q - p).norm2();
+    let distance = sqrt(d2) as f32;
+    let q = (wide(tf.p) + rotate(tf.q, q)).narrow();
+    if !q.is_finite() || !distance.is_finite() || d2 > max_d2 {
+        return None;
     }
-    PointProjection3d {
-        point: q.flush_subnormal(),
-        normal: unit_or(tf.q.rotate(n), Vec3::Y),
-        distance: flush_subnormal_f32(distance),
-        inside,
-        is_inside: inside,
-        feature_id,
-        triangle_index: None,
-        subshape_id: 0,
-        subshape: 0,
-    }
+    Some((
+        PointProjection3d {
+            point: q.flush_subnormal(),
+            normal: unit_or(tf.q.rotate(n), Vec3::Y),
+            distance: flush_subnormal_f32(distance),
+            inside,
+            is_inside: inside,
+            feature_id,
+            triangle_index: None,
+            subshape_id: 0,
+            subshape: 0,
+        },
+        d2,
+    ))
 }
 
 /// Visit each primitive in a relative compound sweep. Translation is the
@@ -2415,15 +2457,7 @@ pub(crate) fn cast_index(
         baryx_foundation::bvh::CollisionFilter::ALL,
         mode,
         |id| {
-            let f = index.face(id);
-            if let Some(hit) = motion.advance(&f.vertices, None, Some(f), BackFaceMode::DoubleSided)
-                && hit.status == ShapeCastStatus::Hit
-                && best
-                    .as_ref()
-                    .is_none_or(|b| cmp_cast_hit_3d(&hit, b).is_lt())
-            {
-                best = Some(hit);
-            }
+            motion.test_face(index.face(id), BackFaceMode::DoubleSided, &mut best);
         },
     );
     best

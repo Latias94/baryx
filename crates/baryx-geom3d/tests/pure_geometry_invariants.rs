@@ -683,3 +683,420 @@ fn reflected_solids_and_cloud_degeneracies() {
     assert!(bounding_sphere_3d(&[]).is_none());
     assert!(oriented_bounding_box_3d(&[V::splat(f32::NAN)]).is_none());
 }
+
+fn scene_item(g: impl Into<StaticGeometry3d>, t: T) -> StaticSceneItem3d {
+    StaticSceneItem3d::new(g, t, F::ALL, 0)
+}
+fn plane(n: V, d: f32) -> Shape3d {
+    Shape3d::HalfSpace(HalfSpace3d::try_new(n, d).unwrap())
+}
+fn index(v: [V; 3]) -> Arc<TriangleBvh3d> {
+    Arc::new(TriangleBvh3d::from_slice(&v, &[[0, 1, 2]]).unwrap())
+}
+
+#[test]
+fn solid_collectors_keep_sub_ulp_times_and_inclusive_limits() {
+    struct Limited(Vec<QueryHit3d>);
+    impl QueryCollector3d for Limited {
+        fn max_t(&self) -> f64 {
+            49_999.999_5
+        }
+        fn add_hit(&mut self, h: QueryHit3d) -> bool {
+            self.0.push(h);
+            true
+        }
+    }
+    let scene = StaticScene3d::try_new(vec![
+        scene_item(plane(V::Z, 0.), I),
+        scene_item(plane(V::Z, 0.0007), I),
+    ])
+    .unwrap();
+    let ray = Ray3d {
+        origin: V::Z * 50_000.,
+        dir: -V::Z,
+        max_t: 50_000.,
+    };
+    for mode in MODES {
+        let mut hits = vec![];
+        scene.raycast_all(ray, F::ALL, TWO, mode, &mut hits);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].t, hits[1].t);
+        assert_eq!(hits[0].precise_t, 50_000. - 0.0007_f32 as f64);
+        assert_eq!(hits[1].precise_t, 50_000.);
+        assert_eq!(hits[0].item_index, 1);
+        assert_eq!(scene.raycast_closest(ray, F::ALL, TWO, mode), Some(hits[0]));
+        let mut limited = Limited(vec![]);
+        scene.raycast_with_collector(ray, F::ALL, TWO, mode, &mut limited);
+        assert_eq!(limited.0, [hits[0]]);
+    }
+}
+#[test]
+fn reverse_coincident_hits_sort_on_finish_and_drop() {
+    let mesh = TriangleBvh3d::try_new(vec![V::ZERO, V::X, V::Y], vec![[0, 1, 2]; 4096]).unwrap();
+    let ray = Ray3d {
+        origin: V::new(0.25, 0.25, 1.),
+        dir: -V::Z,
+        max_t: 2.,
+    };
+    let mut hits = vec![];
+    mesh.raycast_all(ray, TWO, M::Auto, &mut hits);
+    assert_eq!(hits.len(), 4096);
+    assert!(
+        hits.iter()
+            .enumerate()
+            .all(|(i, h)| h.subshape_id == i as u32)
+    );
+    let mut out = vec![];
+    for explicit in [false, true] {
+        {
+            let mut c = AllHitsCollector3d::new(&mut out);
+            for &h in hits.iter().rev() {
+                assert!(c.add_hit(h));
+            }
+            if explicit {
+                c.finish();
+            }
+        }
+        assert_eq!(out, hits);
+    }
+}
+#[test]
+fn grazing_face_uses_the_unnormalized_area() {
+    let mesh = index([V::ZERO, V::X, V::new(0., 100_000., 100_001.)]);
+    let ray = Ray3d {
+        origin: V::new(0.25, 124_999., 125_000.25),
+        dir: V::new(0., -99_999., -100_000.),
+        max_t: 2.,
+    };
+    for mode in MODES {
+        for back in [TWO, BackFaceMode::Cull] {
+            let h = mesh.raycast_closest(ray, back, mode).unwrap();
+            assert!(!h.back_face);
+            assert!((h.precise_t - 1.).abs() < 1e-5, "{h:?}");
+        }
+    }
+}
+#[test]
+fn indexed_and_cooked_sweep_agree_on_initial_overlap() {
+    let v = [
+        V::new(-2., -2., 0.),
+        V::new(2., -2., 0.),
+        V::new(0., 2., 0.),
+    ];
+    let cooked = Shape3d::TriMesh(
+        TriMesh3d::try_new(v.to_vec(), vec![[0, 1, 2]])
+            .unwrap()
+            .into(),
+    );
+    let scenes = [scene_item(cooked, I), scene_item(index(v), I)]
+        .map(|item| StaticScene3d::try_new(vec![item]).unwrap());
+    for mode in MODES {
+        let [a, b] = scenes.each_ref().map(|s| {
+            s.cast_shape(&ball(0.5), at(V::Z * 0.25), -V::Z, 1., F::ALL, mode)
+                .unwrap()
+        });
+        assert_eq!(a.status, ShapeCastStatus::InitialOverlap);
+        assert_eq!(a, b);
+    }
+}
+#[test]
+fn positive_area_sliver_is_sweepable() {
+    for (vertices, origin) in [
+        ([V::ZERO, V::X, V::Y * 1e-8], V::new(0.25, 2.5e-9, 1.)),
+        (
+            [V::ZERO, V::X + V::Y, V::new(2., 2_f32.next_up(), 0.)],
+            V::new(0.75, 0.75_f32.next_up(), 1.),
+        ),
+    ] {
+        let mesh = index(vertices);
+        let ray = Ray3d {
+            origin,
+            dir: -V::Z,
+            max_t: 1.,
+        };
+        let s = StaticScene3d::try_new(vec![scene_item(mesh, I)]).unwrap();
+        for mode in MODES {
+            assert!(s.raycast_any(ray, F::ALL, TWO, mode));
+            let h = s
+                .cast_shape(&ball(0.25), at(ray.origin), ray.dir, 1., F::ALL, mode)
+                .unwrap();
+            assert_eq!(h.status, ShapeCastStatus::Hit);
+            near(h.fraction, 0.75, 1e-5);
+        }
+    }
+}
+#[test]
+fn scene_projection_orders_instances_by_squared_distance() {
+    let v = [V::ZERO, V::X, V::Y];
+    let p = V::new(0.25, 0.25, 50_000.);
+    let dz = V::Z * 0.0007;
+    let soup = StaticScene3d::try_new(vec![
+        scene_item(index(v), I),
+        scene_item(index(v.map(|x| x + dz)), I),
+    ])
+    .unwrap();
+    let cooked = Shape3d::TriMesh(
+        TriMesh3d::try_new(v.to_vec(), vec![[0, 1, 2]])
+            .unwrap()
+            .into(),
+    );
+    for mode in MODES {
+        assert_eq!(soup.project_point(p, F::ALL, mode).unwrap().item_index, 1);
+        for shape in [cooked.clone(), plane(V::Z, 0.), ball(1.), cube(1.)] {
+            let scene = StaticScene3d::try_new(vec![
+                scene_item(shape.clone(), I),
+                scene_item(shape, at(dz)),
+            ])
+            .unwrap();
+            assert_eq!(scene.project_point(p, F::ALL, mode).unwrap().item_index, 1);
+        }
+    }
+}
+#[test]
+fn tiny_off_center_balls_keep_their_bounds_and_boundary() {
+    let c = V::X * 50_000.;
+    let r = 0.005;
+    let tf = at(-c);
+    let sphere = Shape3d::Sphere(Sphere3d {
+        center: c,
+        radius: r,
+    });
+    let capsule = Shape3d::Capsule(Capsule3d::try_from_segment(c - V::Y, c + V::Y, r).unwrap());
+    let taper =
+        Shape3d::TaperedCapsule(TaperedCapsule3d::try_new(c - V::Y, c + V::Y, r, r).unwrap());
+    for s in [sphere, capsule, taper] {
+        let b = s.compute_aabb(I);
+        assert!(b.min.x as f64 <= 50_000. - r as f64 && b.max.x as f64 >= 50_000. + r as f64);
+        let b = s.compute_aabb(tf);
+        assert!(b.min.x <= -r && b.max.x >= r);
+        let scene = StaticScene3d::try_new(vec![scene_item(s.clone(), tf)]).unwrap();
+        let ray = Ray3d {
+            origin: V::new(0.0045, 0., 1.),
+            dir: -V::Z,
+            max_t: 2.,
+        };
+        let p = V::X * 0.0055;
+        assert!(!point_in_shape_3d(&s, tf, p));
+        for mode in MODES {
+            assert!(scene.raycast_any(ray, F::ALL, TWO, mode));
+            assert!(intersection_test_3d(
+                &s,
+                tf,
+                &ball(r),
+                at(V::X * 0.009),
+                mode
+            ));
+            let h = try_project_point_3d(&s, tf, p, mode).unwrap();
+            assert!(!h.inside && !h.is_inside);
+            near(h.signed_distance(), 0.0005, 1e-8);
+            near(h.point.x, r, 1e-8);
+        }
+    }
+}
+#[test]
+fn plane_queries_use_relative_coordinates() {
+    let t = at(V::X * 1000.);
+    let s = StaticScene3d::try_new(vec![scene_item(plane(V::X + V::Y, 0.), t)]).unwrap();
+    let q = at(V::X * 50_000.);
+    let mesh = index([V::ZERO, V::Y, V::Z].map(|v| v + V::X * 0.001));
+    let triangles = StaticScene3d::try_new(vec![scene_item(mesh, q)]).unwrap();
+    for mode in MODES {
+        let mut ids = vec![];
+        s.overlap_aabb(Aabb3::new(t.p, t.p), F::ALL, mode, &mut ids);
+        assert_eq!(ids, [0]);
+        triangles.overlap_shape(&plane(V::X, 0.), q, F::ALL, mode, &mut ids);
+        assert!(ids.is_empty());
+    }
+}
+#[test]
+fn large_radius_gap_and_nearly_opposite_plane_witnesses() {
+    let s = ball(10_000.);
+    let t = at(V::new(20_000., 6., 0.));
+    let a = plane(V::X, 0.);
+    let b = plane(V::new(-1., 1e-16, 0.), -1e7);
+    for mode in MODES {
+        assert!(!intersection_test_3d(&s, I, &s, t, mode));
+        near(
+            shape_distance_3d(&s, I, &s, t, mode).unwrap().distance,
+            0.0009,
+            1e-8,
+        );
+        let h = shape_distance_3d(&a, I, &b, I, mode).unwrap();
+        assert_eq!(h.distance, 0.);
+        assert_eq!(h.point_a, h.point_b);
+        assert!(h.point_a.is_finite() && h.point_a.y < -9.99e22);
+        let beyond = plane(V::new(-1., 1e-16, 0.), -1e30);
+        assert!(shape_distance_3d(&a, I, &beyond, I, mode).is_none());
+        assert!(intersection_test_3d(&a, I, &beyond, I, mode));
+    }
+}
+#[test]
+fn voxel_projection_agrees_on_containment() {
+    let cells = Shape3d::Voxels(
+        VoxelGrid3d::try_from_coords(V::ONE, &[[0; 3]])
+            .unwrap()
+            .into(),
+    );
+    for mode in MODES {
+        let h = try_project_point_3d(&cells, I, V::splat(0.5), mode).unwrap();
+        assert!(h.inside && h.is_inside);
+        assert_eq!(h.signed_distance(), -0.5);
+    }
+}
+#[test]
+fn thin_hull_slice_at_fifty_kilometers() {
+    let vertices = ConvexHull3d::from_box(V::ONE)
+        .unwrap()
+        .vertices()
+        .iter()
+        .map(|&v| v + V::X * 50_000.)
+        .collect::<Vec<_>>();
+    let h = ConvexHull3d::try_from_points(&vertices, 0.).unwrap();
+    let p = Plane3 {
+        normal: V::X,
+        offset: 50_001. - 1. / 64.,
+    };
+    for halves in [
+        split_convex_by_plane_3d(&h, p),
+        try_split_convex_by_plane_3d(&h, p).unwrap(),
+    ] {
+        let (a, b) = (halves.0.unwrap(), halves.1.unwrap());
+        assert_eq!(a.unit_mass().mass, 4. / 64.);
+        assert_eq!(a.unit_mass().mass + b.unit_mass().mass, 8.);
+        assert!(a.vertices().iter().all(|v| v.x >= p.offset));
+        assert!(
+            a.planes()
+                .iter()
+                .any(|f| f.normal == -V::X && f.offset == -p.offset)
+        );
+    }
+    assert!(try_split_convex_by_plane_3d(&h, Plane3::default()).is_err());
+    let too_thin = Plane3 {
+        offset: 50_001_f32.next_down(),
+        ..p
+    };
+    assert!(try_split_convex_by_plane_3d(&h, too_thin).is_err());
+    let (a, b) = split_convex_by_plane_3d(&h, too_thin);
+    assert!(a.is_none() && b.is_some());
+}
+#[test]
+fn square_tube_caps_preserve_the_hole_and_winding() {
+    let mut vertices = vec![];
+    let mut indices = vec![];
+    for z in [-1., 1.] {
+        for r in [2., 1.] {
+            for (x, y) in [(-r, -r), (r, -r), (r, r), (-r, r)] {
+                vertices.push(V::new(x, y, z));
+            }
+        }
+    }
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        for [a, b, c, d] in [
+            [i, j, j + 8, i + 8],
+            [j + 4, i + 4, i + 12, j + 12],
+            [j, i, i + 4, j + 4],
+            [i + 8, j + 8, j + 12, i + 12],
+        ] {
+            indices.extend([[a, b, c], [a, c, d]]);
+        }
+    }
+    let (pos, neg) = split_mesh_by_plane_3d(
+        &vertices,
+        &indices,
+        Plane3 {
+            normal: V::Z,
+            offset: 0.,
+        },
+        true,
+    );
+    for (m, sign) in [(pos, -1.), (neg, 1.)] {
+        near(volume(&m) as f32, 12., 1e-5);
+        let mut area = 0.;
+        for t in m.indices {
+            let [a, b, c] = t.map(|i| m.vertices[i as usize]);
+            if a.z == 0. && b.z == 0. && c.z == 0. {
+                let twice = (b - a).cross(c - a).z * sign;
+                assert!(twice > 0.);
+                area += twice * 0.5;
+                assert!(!clipped(
+                    [a, b, c],
+                    Aabb3::new(-V::splat(0.99), V::splat(0.99))
+                ));
+            }
+        }
+        assert_eq!(area, 12.);
+    }
+}
+#[test]
+fn rounded_cube_exports_offset_faces_strips_and_spherical_corners() {
+    let core = ConvexHull3d::from_box(V::ONE).unwrap();
+    let shape = Shape3d::ConvexHull(
+        ConvexHull3d::try_from_points(core.vertices(), 0.25)
+            .unwrap()
+            .into(),
+    );
+    let mut last = 0;
+    for cap_rings in [1, 2, 4] {
+        let cfg = TessellationConfig3d {
+            cap_rings,
+            ..Default::default()
+        };
+        let mesh = triangulate_shape_3d(&shape, I, cfg);
+        assert!(volume(&mesh) > 8.);
+        assert!(mesh.indices.len() > last);
+        last = mesh.indices.len();
+        for &p in &mesh.vertices {
+            near((p.abs() - V::ONE).max(V::ZERO).length(), 0.25, 1e-6);
+            near(project_point_3d(&shape, I, p, M::Auto).distance, 0., 1e-6);
+        }
+        for t in mesh.indices {
+            let [a, b, c] = t.map(|i| mesh.vertices[i as usize]);
+            assert!((b - a).cross(c - a).dot(a) > 0.);
+        }
+        let mut v = vec![];
+        let mut i = vec![];
+        get_triangles_in_aabb_3d(
+            &shape,
+            I,
+            Aabb3::new(V::new(1.2, -0.5, -0.5), V::new(1.3, 0.5, 0.5)),
+            cfg,
+            &mut v,
+            &mut i,
+        );
+        assert_eq!(i.len(), 2);
+        assert!(v.iter().all(|p| p.x == 1.25));
+    }
+}
+#[test]
+fn reflected_scaled_mesh_discards_faces_collapsed_by_translation() {
+    let mesh = triangulate_scaled_shape_3d(
+        &cube(1.),
+        V::new(-0.001, 1., 1.),
+        at(V::X * 50_000.),
+        Default::default(),
+    );
+    assert_eq!(mesh.vertices.len(), 4);
+    assert_eq!(mesh.indices.len(), 4);
+    for t in mesh.indices {
+        let [a, b, c] = t.map(|i| mesh.vertices[i as usize]);
+        assert!((b - a).cross(c - a).length_squared() > 0.);
+    }
+}
+#[test]
+fn large_collinear_and_planar_clouds_use_only_boundary_directions() {
+    let line: Vec<_> = (0..100_000).map(|i| V::X * i as f32).collect();
+    let b = oriented_bounding_box_3d(&line).unwrap();
+    assert_eq!(b.half_extents, V::X * 49_999.5);
+    assert!(line.iter().all(|&p| b.contains(p)));
+    let mut points = vec![V::ZERO];
+    for i in -100..=100 {
+        for j in -50..=50 {
+            points.push(V::new((i - j) as f32, (i + j) as f32, 0.));
+        }
+    }
+    let b = oriented_bounding_box_3d(&points).unwrap();
+    assert!(points.iter().all(|&p| b.contains(p)));
+    let e = b.half_extents;
+    near(e.x * e.y + e.y * e.z + e.z * e.x, 10_000., 0.01);
+}

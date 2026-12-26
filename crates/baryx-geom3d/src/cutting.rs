@@ -35,8 +35,27 @@ pub fn split_convex_by_plane_3d(
     h: &ConvexHull3d,
     p: Plane3,
 ) -> (Option<ConvexHull3d>, Option<ConvexHull3d>) {
+    let (plus, minus) = split_halves(h, p);
+    (plus.unwrap_or_default(), minus.unwrap_or_default())
+}
+/// Splits the core, propagating invalid planes and hull cooking failures.
+/// A side without any volume is absent when the plane misses or touches the hull.
+pub fn try_split_convex_by_plane_3d(
+    h: &ConvexHull3d,
+    p: Plane3,
+) -> Result<(Option<ConvexHull3d>, Option<ConvexHull3d>), PhysicsError> {
+    let (plus, minus) = split_halves(h, p);
+    Ok((plus?, minus?))
+}
+type CookedHalf = Result<Option<ConvexHull3d>, PhysicsError>;
+fn split_halves(h: &ConvexHull3d, p: Plane3) -> (CookedHalf, CookedHalf) {
     if !valid(p) {
-        return (None, None);
+        let error = if p.normal.is_finite() && p.offset.is_finite() {
+            PhysicsError::InvalidParameter
+        } else {
+            PhysicsError::NonFinite
+        };
+        return (Err(error), Err(error));
     }
     let mut plus = Vec::new();
     let mut minus = Vec::new();
@@ -50,10 +69,10 @@ pub fn split_convex_by_plane_3d(
         }
     }
     if plus.len() == h.vertices().len() {
-        return (Some(h.clone()), None);
+        return (Ok(Some(h.clone())), Ok(None));
     }
     if minus.len() == h.vertices().len() {
-        return (None, Some(h.clone()));
+        return (Ok(None), Ok(Some(h.clone())));
     }
     // Rehulling the retained vertices and unique edge intersections constructs the cap.
     for (i, e) in h.half_edges().iter().enumerate() {
@@ -68,11 +87,11 @@ pub fn split_convex_by_plane_3d(
             minus.push(v);
         }
     }
-    let build = |v: &[Vec3]| ConvexHull3d::try_from_points(v, h.radius()).ok();
+    let build = |v: &[Vec3]| ConvexHull3d::try_from_points(v, h.radius()).map(Some);
     (build(&plus), build(&minus))
 }
 /// Clips each triangle, returning positive and negative meshes. Invalid faces are skipped.
-/// Coplanar faces go to the positive side. Optional caps triangulate closed simple cut loops.
+/// Coplanar faces go to the positive side. Optional caps use even-odd fill on closed cut loops.
 pub fn split_mesh_by_plane_3d(
     vertices: &[Vec3],
     indices: &[[u32; 3]],
@@ -142,6 +161,7 @@ pub fn split_mesh_by_plane_3d(
             }
         }
     }
+    let mut loops = Vec::new();
     let mut edges: Vec<_> = lines.into_values().collect();
     while let Some((start, mut end)) = edges.pop() {
         let mut path = alloc::vec![start];
@@ -153,22 +173,147 @@ pub fn split_mesh_by_plane_3d(
             let (x, y) = edges.swap_remove(i);
             end = if x == end { y } else { x };
         }
-        if end == start {
-            cap(path, wide(p.normal), &mut a, &mut b);
+        if end == start && path.len() >= 3 {
+            loops.push(path);
         }
+    }
+    if !loops.is_empty() {
+        cap_loops(loops, wide(p.normal), &mut a, &mut b);
     }
     (pos, neg)
 }
-fn cap(mut path: Vec<Vec3>, normal: DVec3, pos: &mut Writer<'_>, neg: &mut Writer<'_>) {
-    let orient = |a, b, c| (wide(b) - wide(a)).cross(wide(c) - wide(a)).dot(normal);
-    if path
-        .windows(2)
-        .map(|w| orient(path[0], w[0], w[1]))
-        .sum::<f64>()
-        < 0.
-    {
-        path.reverse();
+
+// Retain the original position for bit-identical seams with the clipped mesh.
+#[derive(Clone, Copy, PartialEq)]
+struct Corner {
+    v: Vec3,
+    x: f64,
+    y: f64,
+}
+fn orient(a: Corner, b: Corner, c: Corner) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+fn sides(ring: &[Corner]) -> impl Iterator<Item = (Corner, Corner)> + '_ {
+    ring.iter()
+        .copied()
+        .zip(ring.iter().copied().cycle().skip(1))
+}
+fn contains(ring: &[Corner], p: Corner) -> bool {
+    sides(ring).fold(false, |inside, (a, b)| {
+        inside ^ ((a.y > p.y) != (b.y > p.y) && (orient(a, b, p) > 0.) == (b.y > a.y))
+    })
+}
+fn cap_loops(loops: Vec<Vec<Vec3>>, normal: DVec3, pos: &mut Writer<'_>, neg: &mut Writer<'_>) {
+    let origin = wide(loops[0][0]);
+    let z = normal.normalize_or_zero();
+    let y = z.cross(wide(perpendicular(z.narrow()))).normalize_or_zero();
+    let x = y.cross(z);
+    let mut rings: Vec<Vec<_>> = loops
+        .into_iter()
+        .map(|path| {
+            path.into_iter()
+                .map(|v| {
+                    let d = wide(v) - origin;
+                    Corner {
+                        v,
+                        x: d.dot(x),
+                        y: d.dot(y),
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let depth: Vec<_> = rings
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            rings
+                .iter()
+                .enumerate()
+                .filter(|(j, other)| i != *j && contains(other, r[0]))
+                .count()
+        })
+        .collect();
+    for (ring, &level) in rings.iter_mut().zip(&depth) {
+        let area = sides(ring).map(|(a, b)| orient(ring[0], a, b)).sum::<f64>();
+        if (area < 0.) == level.is_multiple_of(2) {
+            ring.reverse();
+        }
+        // Put the rightmost vertex first so each hole can bridge to the right.
+        if let Some((i, _)) = ring
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)))
+        {
+            ring.rotate_left(i);
+        }
     }
+    for (outer, &level) in rings.iter().zip(&depth) {
+        if !level.is_multiple_of(2) {
+            continue;
+        }
+        let mut holes: Vec<_> = rings
+            .iter()
+            .zip(&depth)
+            .filter_map(|(r, &d)| (d == level + 1 && contains(outer, r[0])).then_some(r.as_slice()))
+            .collect();
+        holes.sort_by(|a, b| b[0].x.total_cmp(&a[0].x));
+        let mut path = outer.clone();
+        let mut complete = true;
+        for (i, hole) in holes.iter().enumerate() {
+            let Some(j) = bridge(&path, &holes[i..]) else {
+                complete = false;
+                break;
+            };
+            // Traverse the bridge in both directions. The two copies of each
+            // endpoint refer to one mesh vertex when the writer deduplicates.
+            let anchor = path[j];
+            path.splice(j + 1..j + 1, hole.iter().copied().chain([hole[0], anchor]));
+        }
+        if complete {
+            cap(path, pos, neg);
+        }
+    }
+}
+fn bridge(path: &[Corner], holes: &[&[Corner]]) -> Option<usize> {
+    let a = holes[0][0];
+    let visible = |b: Corner| {
+        if b.x < a.x || a == b {
+            return false;
+        }
+        let mid = Corner {
+            x: (a.x + b.x) * 0.5,
+            y: (a.y + b.y) * 0.5,
+            ..a
+        };
+        if !contains(path, mid) || holes.iter().any(|r| contains(r, mid)) {
+            return false;
+        }
+        // Reject any crossing or intermediate vertex, including collinear overlap.
+        let blocked = |(c, d)| {
+            let u = orient(a, b, c);
+            let v = orient(a, b, d);
+            if u == 0.
+                && c != a
+                && c != b
+                && (c.x - a.x) * (c.x - b.x) + (c.y - a.y) * (c.y - b.y) <= 0.
+            {
+                return true;
+            }
+            u * v < 0. && orient(c, d, a) * orient(c, d, b) < 0.
+        };
+        !sides(path).any(blocked) && !holes.iter().any(|r| sides(r).any(blocked))
+    };
+    path.iter()
+        .enumerate()
+        .filter(|&(_, b)| visible(*b))
+        .min_by(|(_, b), (_, c)| {
+            let dist = |p: Corner| (p.x - a.x) * (p.x - a.x) + (p.y - a.y) * (p.y - a.y);
+            dist(**b).total_cmp(&dist(**c))
+        })
+        .map(|(i, _)| i)
+}
+fn cap(mut path: Vec<Corner>, pos: &mut Writer<'_>, neg: &mut Writer<'_>) {
     while path.len() >= 3 {
         let n = path.len();
         let ear = (0..n).find(|&i| {
@@ -187,8 +332,8 @@ fn cap(mut path: Vec<Vec3>, normal: DVec3, pos: &mut Writer<'_>, neg: &mut Write
             break;
         };
         let (a, b, c) = (path[(i + n - 1) % n], path[i], path[(i + 1) % n]);
-        neg.push([a, b, c]);
-        pos.push([c, b, a]);
+        neg.push([a.v, b.v, c.v]);
+        pos.push([c.v, b.v, a.v]);
         path.remove(i);
     }
 }
@@ -301,6 +446,36 @@ impl Obb3d {
             .all(|(&n, r)| (p - self.center).dot(n).abs() <= r)
     }
 }
+// Andrew's monotone chain. Only boundary edges can support a minimum-area rectangle.
+fn planar_hull(points: &[Vec3], x: DVec3, y: DVec3) -> Vec<DVec3> {
+    let mut projected: Vec<_> = points
+        .iter()
+        .map(|&v| {
+            let p = wide(v) - wide(points[0]);
+            (p.dot(x), p.dot(y))
+        })
+        .collect();
+    projected.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    projected.dedup();
+    let mut chain: Vec<(f64, f64)> = Vec::new();
+    for _ in 0..2 {
+        let start = chain.len();
+        for &p in &projected {
+            while chain.len() >= start + 2 {
+                let a = chain[chain.len() - 2];
+                let b = chain[chain.len() - 1];
+                if (b.0 - a.0) * (p.1 - a.1) > (b.1 - a.1) * (p.0 - a.0) {
+                    break;
+                }
+                chain.pop();
+            }
+            chain.push(p);
+        }
+        chain.pop();
+        projected.reverse();
+    }
+    chain.into_iter().map(|(u, v)| x * u + y * v).collect()
+}
 /// Selects a tight hull-face frame and recomputes extents about the rounded center.
 pub fn oriented_bounding_box_3d(points: &[Vec3]) -> Option<Obb3d> {
     if points.is_empty() || points.iter().any(|p| !p.is_finite()) {
@@ -335,34 +510,36 @@ pub fn oriented_bounding_box_3d(points: &[Vec3]) -> Option<Obb3d> {
         }
     };
     test(Vec3::X, Vec3::Z);
-    if let Ok(h) = ConvexHull3d::try_from_points(points, 0.) {
+    // Detect a line before sorting the point cloud. Keep the original direction
+    // for the cross products so normalization cannot turn a line into a plane.
+    let farthest = |axis: Option<DVec3>| {
+        let mut best = DVec3::ZERO;
+        for &p in points {
+            let v = wide(p) - wide(points[0]);
+            let v = axis.map_or(v, |a| a.cross(v));
+            if v.norm2() > best.norm2() {
+                best = v;
+            }
+        }
+        best
+    };
+    let line = farthest(None);
+    let normal = farthest(Some(line));
+    if normal.norm2() == 0. {
+        let x = line.unit();
+        test(x, perpendicular(x));
+    } else if let Ok(h) = ConvexHull3d::try_from_points(points, 0.) {
         for edge in h.half_edges() {
             let a = h.vertices()[edge.origin as usize];
             let b = h.vertices()[h.half_edges()[edge.twin as usize].origin as usize];
             test(b - a, h.planes()[edge.face as usize].normal)
         }
     } else {
-        let mut x = Vec3::X;
-        let mut d = 0.;
-        for v in points {
-            let u = wide(*v) - wide(points[0]);
-            if u.norm2() > d {
-                d = u.norm2();
-                x = u.unit();
-            }
-        }
-        let mut z = perpendicular(x);
-        d = 0.;
-        for v in points {
-            let u = wide(x).cross(wide(*v) - wide(points[0]));
-            if u.norm2() > d {
-                d = u.norm2();
-                z = u.unit();
-            }
-        }
-        test(x, z);
-        for &v in points {
-            test(v - points[0], z)
+        let x = line.normalize_or_zero();
+        let y = normal.normalize_or_zero().cross(x);
+        let ring = planar_hull(points, x, y);
+        for (i, &a) in ring.iter().enumerate() {
+            test((ring[(i + 1) % ring.len()] - a).unit(), normal.unit());
         }
     }
     let (axes, center) = best?;

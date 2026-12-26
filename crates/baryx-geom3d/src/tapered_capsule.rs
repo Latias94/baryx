@@ -5,7 +5,7 @@ use crate::{
 };
 use baryx_foundation::{
     error::PhysicsError,
-    math::{SymMat3, Vec3, clamp_f64, sqrt_f64},
+    math::{DVec3, SymMat3, Vec3, clamp_f64, sqrt_f64},
 };
 use core::f64::consts::PI;
 
@@ -78,12 +78,16 @@ impl TaperedCapsule3d {
     // Minimize distance to the linearly interpolated ball. At an interior
     // optimum the outward normal has fixed axial component -dr / length.
     pub(crate) fn project(self, p: Vec3) -> (Vec3, Vec3, bool) {
+        let (q, n, inside) = self.project_wide(wide(p));
+        (q.narrow(), n, inside)
+    }
+    pub(crate) fn project_wide(self, p: DVec3) -> (DVec3, Vec3, bool) {
         let a = wide(self.a);
         let v = wide(self.b) - a;
         let l = v.length();
         let dr = self.radius_b as f64 - self.radius_a as f64;
         let u = v.normalize_or_zero();
-        let w = wide(p) - a;
+        let w = p - a;
         let y = u.dot(w);
         let t = if l <= dr.abs() {
             if dr > 0. { 1. } else { 0. }
@@ -96,24 +100,25 @@ impl TaperedCapsule3d {
         };
         let r = self.radius_a as f64 + dr * t;
         let delta = w - v * t;
-        let n = if l <= dr.abs() && delta.norm2() == 0. {
-            Vec3::Y
-        } else if l > dr.abs() && t > 0. && t < 1. {
+        let n = if delta.norm2() > 0. && (t == 0. || t == 1.) {
+            delta.normalize_or_zero()
+        } else if l <= dr.abs() {
+            DVec3::Y
+        } else if t > 0. && t < 1. {
             let k = dr / l;
-            crate::unit_or((w - u * y).narrow(), perpendicular(u.narrow()))
-                * sqrt_f64(1. - k * k) as f32
-                - u.narrow() * k as f32
+            let radial = w - u * y;
+            let axis = if radial.norm2() > 0. {
+                radial.normalize_or_zero()
+            } else {
+                wide(perpendicular(u.narrow()))
+            };
+            axis * sqrt_f64(1. - k * k) - u * k
+        } else if t == 0. {
+            -u
         } else {
-            crate::unit_or(
-                delta.narrow(),
-                if t == 0. { -u.narrow() } else { u.narrow() },
-            )
+            u
         };
-        (
-            (a + v * t + wide(n) * r).narrow(),
-            n,
-            delta.norm2() <= r * r,
-        )
+        (a + v * t + n * r, n.narrow(), delta.norm2() <= r * r)
     }
     pub(crate) fn moments(self) -> [f64; 4] {
         let l = (wide(self.b) - wide(self.a)).length();

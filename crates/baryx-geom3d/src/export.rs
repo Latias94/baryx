@@ -177,7 +177,13 @@ pub fn triangulate_scaled_shape_3d(
             face.swap(1, 2);
         }
     }
-    mesh
+    // World-space rounding may weld distinct local vertices after scaling.
+    let mut out = TriangulatedMesh3d::default();
+    let mut writer = Writer::new(&mut out.vertices, &mut out.indices);
+    for face in mesh.indices {
+        writer.push(face.map(|i| mesh.vertices[i as usize]));
+    }
+    out
 }
 /// Appends a complete shape with indices based at the existing vertex count.
 pub fn append_triangulated_shape_3d(
@@ -237,6 +243,63 @@ pub fn get_compound_triangles_in_aabb_3d(
             get_triangles_in_aabb_3d(&child.shape, tf * child.local_transform, region, cfg, v, i)
         },
     );
+}
+// Exact endpoints keep the same seam vertices on faces, strips and caps.
+fn arc(a: Vec3, b: Vec3, i: u32, n: u32) -> Vec3 {
+    if i == 0 {
+        return a;
+    }
+    if i == n {
+        return b;
+    }
+    let tangent = a.cross(b).cross(a);
+    let angle = atan2(a.cross(b).length(), a.dot(b));
+    let (s, c) = sin_cos(angle * i as f32 / n as f32);
+    unit_or(a * c + unit_or(tangent, perpendicular(a)) * s, a)
+}
+fn rounded_hull(h: &ConvexHull3d, steps: u32, emit: &mut impl FnMut([Vec3; 3])) {
+    let mut centers = alloc::vec![Vec3::ZERO;h.vertices().len()];
+    for e in h.half_edges() {
+        centers[e.origin as usize] += h.planes()[e.face as usize].normal;
+    }
+    for n in &mut centers {
+        *n = unit_or(*n, Vec3::Y);
+    }
+    let r = h.radius();
+    for (i, e) in h.half_edges().iter().enumerate() {
+        if i >= e.twin as usize {
+            continue;
+        }
+        let twin = h.half_edges()[e.twin as usize];
+        let [u, v] = [e.origin, twin.origin].map(|i| i as usize);
+        let [a, b] = [u, v].map(|j| h.vertices()[j]);
+        let [na, nb] = [e.face, twin.face].map(|j| h.planes()[j as usize].normal);
+        let mut prev = na;
+        for k in 1..=steps {
+            let next = arc(na, nb, k, steps);
+            let [a0, b0] = [a, b].map(|p| p + prev * r);
+            let [a1, b1] = [a, b].map(|p| p + next * r);
+            emit([b0, a0, a1]);
+            emit([b0, a1, b1]);
+            // Each end contributes one sector to the cyclic vertex patch.
+            // Reverse the arc at the first end to oppose the strip winding.
+            for (j, left, right) in [(u, next, prev), (v, prev, next)] {
+                let center = centers[j];
+                let p = h.vertices()[j];
+                let mut x = p + center * r;
+                let mut y = x;
+                for row in 1..=steps {
+                    let [l, h] = [left, right].map(|n| p + arc(center, n, row, steps) * r);
+                    emit([x, l, h]);
+                    if row > 1 {
+                        emit([x, h, y]);
+                    }
+                    (x, y) = (l, h);
+                }
+            }
+            prev = next;
+        }
+    }
 }
 fn emit_shape(
     shape: &Shape3d,
@@ -339,13 +402,19 @@ fn emit_shape(
         }
         Shape3d::ConvexHull(h) => {
             for i in 0..h.faces().len() {
-                let mut pts = h.face_vertex_indices(i).map(|j| h.vertices()[j as usize]);
+                let offset = h.planes()[i].normal * h.radius();
+                let mut pts = h
+                    .face_vertex_indices(i)
+                    .map(|j| h.vertices()[j as usize] + offset);
                 if let (Some(a), Some(mut b)) = (pts.next(), pts.next()) {
                     for c in pts {
                         emit([a, b, c]);
                         b = c;
                     }
                 }
+            }
+            if h.radius() > 0. {
+                rounded_hull(h, cfg.cap_rings.clamp(1, 128), &mut emit);
             }
         }
         Shape3d::Sphere(s) => round(s.center, s.center, s.radius, s.radius, None),

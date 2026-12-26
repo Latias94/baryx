@@ -214,7 +214,9 @@ impl StaticScene3d {
         mode: SimdMode,
         out: &mut Vec<QueryHit3d>,
     ) {
-        self.raycast_with_collector(ray, filter, back, mode, &mut AllHitsCollector3d::new(out))
+        let mut c = AllHitsCollector3d::new(out);
+        self.raycast_with_collector(ray, filter, back, mode, &mut c);
+        c.finish();
     }
     /// Writes sorted indices of overlapping instance bounds.
     pub fn overlap_aabb(
@@ -236,14 +238,8 @@ impl StaticScene3d {
                 && let StaticGeometry3d::Shape(s) = &a.geometry
                 && let Shape3d::HalfSpace(h) = s.baked()
             {
-                let n = a.transform.q.rotate(h.normal);
-                if visible(
-                    b,
-                    Plane3 {
-                        normal: n,
-                        offset: h.offset + n.dot(a.transform.p),
-                    },
-                ) {
+                let n = precision::rotate(a.transform.q, wide(h.normal));
+                if visible(b, n, a.transform.p, h.offset) {
                     out.push(id)
                 }
             }
@@ -383,21 +379,13 @@ impl StaticScene3d {
                 return;
             }
             let h = match &a.geometry {
-                StaticGeometry3d::Shape(s) => Some(project_point_bounded_3d(
-                    s,
-                    a.transform,
-                    p,
-                    precision::sqrt(*l) as f32,
-                    mode,
-                )),
+                StaticGeometry3d::Shape(s) => sweep::project_precise(s, a.transform, p, *l, mode),
                 StaticGeometry3d::Triangles(m) => m.project_at(a.transform, p, *l, mode),
             };
-            if let Some(hit) = h
-                && hit.distance.is_finite()
-                && best.is_none_or(|old| (hit.distance, id) < (old.distance, old.item_index))
+            if let Some((hit, d2)) = h
+                && best.is_none_or(|old| (d2, id) < (*l, old.item_index))
             {
-                let d = hit.distance.next_up() as f64;
-                *l = d * d;
+                *l = d2;
                 best = Some(SceneHit3d {
                     hit,
                     item_index: id,
@@ -439,7 +427,11 @@ impl StaticScene3d {
                 return;
             };
             for (i, id) in n.child_id.iter().copied().enumerate() {
-                if id == EMPTY_SLOT || !planes.iter().all(|&p| visible(picking::lane(n, i), p)) {
+                if id == EMPTY_SLOT
+                    || !planes.iter().all(|&p| {
+                        visible(picking::lane(n, i), wide(p.normal), Vec3::ZERO, p.offset)
+                    })
+                {
                     continue;
                 }
                 let idx = (id & CHILD_INDEX_MASK) as usize;
@@ -463,12 +455,11 @@ impl StaticScene3d {
         out.sort_unstable();
     }
 }
-fn visible(b: Aabb3, p: Plane3) -> bool {
-    let n = p.normal;
+fn visible(b: Aabb3, n: baryx_foundation::math::DVec3, origin: Vec3, offset: f32) -> bool {
     let v = Vec3::new(
         if n.x >= 0. { b.min.x } else { b.max.x },
         if n.y >= 0. { b.min.y } else { b.max.y },
         if n.z >= 0. { b.min.z } else { b.max.z },
     );
-    wide(n).dot(wide(v)) <= p.offset as f64
+    n.dot(wide(v) - wide(origin)) <= offset as f64
 }
