@@ -246,7 +246,9 @@ assert!(pose.dot(received).abs() > 0.99999);
 ## Performance
 
 Median **nanoseconds per item** on an Intel Core i7-11700 running Windows x86-64,
-using Rust 1.100.0, release mode and thin LTO. Each round processes 32 batches
+using Rust 1.100.0, release mode and thin LTO (post-Tier A + Tier B optimized kernels,
+matching root `README.md` and `benchmarks/overview.mdx` with 3-platform verified digests
+`0x3c70ddd09aecfda7` / `0xaa2e6373e1605cbe`). Each round processes 32 batches
 of 16,384 items. The harness discards three warm-up rounds and reports the median
 of 11 timed rounds. Each cell below is the median of three such runs. Inputs are seeded and shared across implementations. Lower is faster.
 

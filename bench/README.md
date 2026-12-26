@@ -5,14 +5,17 @@ determinism verification suites (isolated from the root `Cargo.lock`).
 
 ## Cross-Engine Comparisons
 
-[Compare](compare/README.md) is a separate workspace for Verim vs. glam and nalgebra, and
-Baryx vs. Rapier with optional PhysX. The native harness adds Jolt, Box3D, and Box2D v3 using
-the same physics fixtures and stability gates. These shorter comparisons do not replace B1–B12.
+[Compare](compare/README.md) is a separate workspace for Verim vs. glam, nalgebra, and simba
+(including `--features simba-deterministic` for `libm_force` deterministic transcendentals and
+5-backend `f64` SIMD geometry timings), and Baryx vs. Rapier with optional PhysX. The native
+harness adds Jolt, Box3D, and Box2D v3 using the same physics fixtures and stability gates. These
+shorter comparisons do not replace B1–B12.
 
 From the repository root, set `CARGO_TARGET_DIR` to a scratch directory outside the checkout:
 
 ```powershell
 cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin verim-bench
+cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin verim-bench --features simba-deterministic -- --mode batch
 cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin physics-compare -- --engine all
 $nativeBuild = Join-Path $env:CARGO_TARGET_DIR native
 cmake -S bench/compare-native -B "$nativeBuild"

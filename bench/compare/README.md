@@ -164,12 +164,17 @@ show a dash. The excluded-results table preserves reasons, including setup failu
 ```powershell
 & "$rust/verim-bench" --quick
 & "$rust/verim-bench" --mode dependency --json > "$env:RESULTS/math.json"
+cargo run --locked --release --manifest-path $manifest --bin verim-bench --features simba-deterministic -- --mode batch
 ```
 
 The default runs all modes. `--mode batch|dependency|cold-single|all` selects one or all.
 
-- **batch** measures throughput over 16,384 contiguous items, including matrices. Explicit
-  SIMD implementations appear only here. Wide powf maps the scalar function per lane.
+- **batch** measures throughput over 16,384 contiguous items, including matrices, `simba` wide
+  transcendentals (`WideF32x4`, plus `libm_force` deterministic mode when built separately with
+  `--features simba-deterministic` so Cargo feature unification does not alter default runs), and
+  5-backend `f64` SIMD geometry (`f64 distance` dot+sqrt and `f64 slab_aabb` over 10M-centered
+  coordinates across `Scalar2`, `SSE2 ×2`, and `AVX2 ×4`). Explicit SIMD implementations appear
+  only here. Wide powf maps the scalar function per lane.
 - **dependency** feeds output bits into the next input index. This serialized measurement
   includes the dependent load, index mixing and compiler barrier.
 - **cold-single** perturbs 32 MiB of cache lines outside the timer before each isolated call.
@@ -179,8 +184,8 @@ Each median uses 11 rounds after 3 warm-ups, with 32 batches per throughput roun
 3 rounds after one warm-up and one batch per round. Separate glam normalize and normalize_or_zero
 rows identify the matching Verim contract. For sin_cos, atan2, exp, ln and powf the maximum ULP
 is computed outside timing over the common input corpus against platform f64 results rounded
-to f32. Both sin_cos components count. The JSON object contains `results` and a Scalar4/Auto
-`parity` check. Math JSON is separate from the physics report.
+to f32. Both sin_cos components count. The JSON object contains `results` and Scalar4/Auto
+`parity` checks (for both `f32` and `f64` corpora). Math JSON is separate from the physics report.
 
 ## Verification
 

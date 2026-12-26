@@ -32,7 +32,7 @@ import Preview from '../../../../components/Preview.astro';
 
 - **烘焙前拓扑清洗（`sanitize_mesh`）**：调用 `sanitize_mesh(&verts, &tris, &SanitizeParams::default())` 自动焊接重复顶点、剔除退化细长三角面，并输出 `MeshDiagnostics` 诊断统计。
 - **单调进度回报与协作式取消（`VhacdObserver`）**：使用 `decompose_mesh_with_observer` / `decompose_trimesh_with_observer` 监听 `VhacdStage` 各阶段单调进度；回调返回 `false` 即可干净取消长耗时烘焙并返回 `Ok(None)`。
-- **BLAKE3 认证二进制缓存（`CookedCompoundBlob`）**：通过 `CookedCompoundBlob::encode(&output)` 将烘焙结果持久化为 `BARYXVHC` v1 二进制块，运行时调用 `blob.decode()` 毫秒级载入。
+- **BLAKE3 认证二进制缓存（`CookedCompoundBlob`）**：通过 `CookedCompoundBlob::encode(&output)` 将烘焙结果持久化为 `BARYXVHC` v1 二进制块，运行时调用 `blob.decode()`、`CookedCompoundBlob::decode_bytes` 或 `CookedCompoundBlob::from_bytes` 毫秒级载入。默认解码入口会自动强制执行安全上限 `BinaryLimits::default()`（超限不可信载荷返回 `PhysicsError::BinaryLimitExceeded`）；加载受信任的大型资产时，可通过 `decode_with_limits` / `decode_bytes_with_limits` / `from_bytes_with_limits` 自定义预算，或使用 `decode_unchecked` / `decode_bytes_unchecked` / `from_bytes_unchecked` 关闭资源上限。
 
 ```rust
 use baryx::d3::*;

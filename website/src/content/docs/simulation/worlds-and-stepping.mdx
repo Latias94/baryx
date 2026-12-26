@@ -49,7 +49,7 @@ Avoid feeding a render stall into one huge step. Cap catch-up work and coordinat
 
 ## Pull-model stepping & per-stage profiling
 
-- **Cooperative pull-step (`begin_step` / `continue_step` / `cancel_step`)**: When integrating with a frame-budgeted job system or custom async executor, call `world.begin_step(dt)` and drive execution incrementally via `continue_step` (or `continue_step_batched(max_units)` on `WorldStep3d`). Call `cancel_step()` to abort an unfinished session cleanly and restore transactional world state; completed pull steps are bit-identical to `step()`.
+- **Unified RAII pull-step (`WorldStep2d` / `WorldStep3d`)**: When integrating with a frame-budgeted job system or custom async executor, call `let mut step = world.begin_step(dt)?;` on either 2D (`World2d` / `World2dF64`) or 3D (`World3d` / `World3dF64`) worlds, advance work incrementally via `step.continue_step()?` or `step.continue_step_batched(max_units)?`, and commit atomically with `step.finish_step()?`. Dropping an unfinished `step` guard rolls back transactional world state automatically; completed pull steps are bit-identical to `step()`.
 - **Per-phase `StepProfile`**: Register a monotonic nanosecond clock via `world.set_profile_clock(Some(clock))` and inspect `world.step_profile()` (`StepProfile2d` / `StepProfile3d`) for broadphase, narrowphase, graph coloring, and solve timings—excluded from deterministic state and snapshots.
 
 See the [ECS recipe](/baryx/recipes/ecs-integration/).

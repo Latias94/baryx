@@ -9,8 +9,19 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 ### Changed
 
 - **Linear algebra & quantization hot paths**: Added internal non-negative `sqrt` fast paths (`sqrt_f32_nonneg`) with cold fallback paths for `Vec2`/`Vec3`/`Vec4::normalize_or_zero` and `Quat::normalized_blend`, rewrote `Mat4::mul_mat4` and `Mat4::inverse_or_zero` around in-register 4-lane swizzles (`Simd4Ext`) with deferred NaN canonicalization and zero intermediate scalar spills, replaced scalar `sin_cos` and `Quat::slerp` interior trig with single-lane paths, and replaced dynamic component indexing in `pack_quat_smallest_three_u32`/`u64` and `unpack_quat_smallest_three_u32`/`u64` with explicit registerized 4-arm matches.
-- **Single-division `atan2` & Estrin `powf`**: Replaced the 3-division `atan2_simd` / `atan2` path with a single-division first-octant fold (`min(|y|, |x|) / max(|y|, |x|)` + balanced degree-17 Estrin Remez polynomial, `<= 2 ULP` across all octants, bit-exact across `Scalar4`, `Sse2`, `Avx2`, `Neon`, and `Wasm128`); fixed `powf_simd` to evaluate only `S::LANES` lanes on 4-lane backends, added a positive-normal fast branch to scalar `powf`, and switched `powf` binary64 polynomials to Estrin evaluation.
+- **Single-division `atan2` & Estrin `powf`**: Replaced the 3-division `atan2_simd` / `atan2` path with a single-division first-octant fold (`min(|y|, |x|) / max(|y|, |x|)` + balanced degree-17 Estrin Remez polynomial, `<= 2 ULP` across 4.26B inputs, bit-exact across `Scalar4`, `Sse2`, `Avx2`, `Neon`, and `Wasm128`); fixed `powf_simd` to evaluate only `S::LANES` lanes on 4-lane backends, added a positive-normal fast branch to scalar `powf`, and switched `powf` binary64 polynomials to Estrin evaluation.
 - **Independent release metadata**: Decoupled `crates/verim/Cargo.toml` from `version.workspace = true` and added standalone `verim-vX.Y.Z` release support.
+
+### Added
+
+- **Optional `#![no_std]` zero-allocation `serde`**: Added fixed-size tuple `Serialize`/`Deserialize` support behind the `serde` feature across all 22 public math structs (including `WorldTransform2F64` and `WorldTransform3F64`) with zero heap allocations.
+- **5-backend zero-FMA `f64` SIMD**: Added `Simd64`, `Simd64Kernel`, `dispatch_simd64`, `dot3_f64`, and `parity_digest_f64` across `Scalar2`, `Sse2`, `Avx2` (4-wide), `Neon`, and `Wasm128`.
+- **Virtual 8-lane slice reducers & safe-domain slice maps**: Added width-invariant `sum_f32`, `sum_sq_f32`, and `dot_f32` (matching `W8 == W4 == Scalar4` for every length `0..=N`) alongside `sin_cos_slice`, `atan2_slice`, `exp_slice`, `ln_slice`, `powf_slice`, `sqrt_slice`, `map_f32_slice`, `map_f32_in_place`, and `zip_map_f32_slice`.
+- **Domain-agnostic `_eps` overloads, `DVec2` helpers & 3-platform real hardware parity**: Added explicit-threshold `flush_subnormal_*_eps` and `normalize_or_zero_eps` / `normalize_or_identity_eps` entry points, `DVec2` algebraic helpers, dual-sign `±qNaN` sign-escape guards, and verified bit-exact parity across Windows x86-64 (`Scalar4`/`Sse2`/`Avx2`), Apple Silicon `aarch64` (`Neon`), and `wasm32-wasip1 +simd128` (`Wasm128` on `wasmtime` ARM64 JIT: `parity_f32 = 0x3c70ddd09aecfda7`, `parity_f64 = 0xaa2e6373e1605cbe`).
+
+### Fixed
+
+- **Double-precision overflow NaN & `±qNaN` sign-escape canonicalization**: Canonicalized `dot3_f64` overflow NaNs and guarded transcendental/quantization paths so negative-sign `qNaN` payloads cannot escape into diverging finite values across ISAs.
 
 ## [0.3.0]
 
@@ -38,3 +49,8 @@ Initial standalone release of `verim` (`#![no_std]`, zero mandatory dependencies
 - **Deterministic scalar & vector math**: Added `Vec2`/`Vec3`/`Vec4`, `DVec2`/`DVec3`, `Rot2`, `Quat`, `Mat2`/`Mat3`/`Mat4`/`SymMat2`/`SymMat3`, `Transform2`/`Transform3`, `Aabb2`/`Aabb3`, overflow-safe normalization, single-`sin_cos` `Quat::slerp`, and 4-lane `Mat4` multiply/inverse with automatic `f64` ill-conditioned fallback.
 - **5-backend bit-exact `Simd` abstraction**: Added `Scalar4`, `Sse2`, `Avx2` (8-wide), `Neon`, and `Wasm128` backends with zero FMA, exact IEEE `div`/`sqrt`, canonical `min`/`max`, software subnormal flush at `1e-20`, transcendental kernels (`sin_cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `exp2`, `ln`, `log2`, `powf`), `DeterministicFpGuard`, and `parity_digest`.
 - **Network quantization**: Added smallest-three quaternion packing (`pack_quat_smallest_three_u32` / `u64`), bounded uniform grids (`quantize_u16`, `quantize_u32`, `quantize_unit_i16`), and `pack_vec3_u16`.
+
+[Unreleased]: https://github.com/Latias94/baryx/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Latias94/baryx/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/Latias94/baryx/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/Latias94/baryx/releases/tag/v0.1.0

@@ -56,16 +56,16 @@ When verifying unsafe SIMD or parallel primitives, run
   `restore_snapshot()`, and `cast_ray()` allocation-free in steady state. Prototype new solver or
   joint math in `tools/solver-lab` against analytical oracles and `Joint Grid` before porting to
   wide SIMD.
-- **Isolated external workspaces & read-only references.** Keep `bench/`, `tools/solver-lab/`, and
-  `website/wasm-demo/` out of the root `Cargo.lock`, and keep `repo-ref/` strictly read-only and
-  untracked.
+- **Isolated external workspaces & read-only references.** Keep `bench/`, `bench/compare/`, `fuzz/`,
+  `tools/solver-lab/`, `tools/record-gifs/`, and `website/wasm-demo/` out of the root `Cargo.lock`,
+  and keep `repo-ref/` strictly read-only and untracked.
 
 ## Architecture Map
 
 | Read for | Source |
 | --- | --- |
 | Enduring subsystem boundaries, 13-crate DAG, and dataflow | [ARCHITECTURE.md](ARCHITECTURE.md) |
-| Accepted architectural contracts (ADR-0001 through ADR-0018) | [docs/adr/README.md](docs/adr/README.md) |
+| Accepted architectural contracts (ADR-0001 through ADR-0020) | [docs/adr/README.md](docs/adr/README.md) |
 | Stability-gated throughput, extension, rollback, and determinism gates | [bench/README.md](bench/README.md) |
 | Crate purity, `unsafe` confinement, and doc checks | [ci/check_boundaries.py](ci/check_boundaries.py) |
 | Determinism clippy bans and supply-chain dependency policy | [clippy.toml](clippy.toml), [deny.toml](deny.toml) |

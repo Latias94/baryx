@@ -32,7 +32,7 @@ Leaving `enforce_fast_sat_tier: true` guarantees every cooked hull routes throug
 
 - **Pre-cook sanitization (`sanitize_mesh`)**: Call `sanitize_mesh(&verts, &tris, &SanitizeParams::default())` to weld duplicate vertices, drop degenerate slivers, and inspect `MeshDiagnostics` before decomposition.
 - **Progress & cooperative cancellation (`VhacdObserver`)**: Call `decompose_mesh_with_observer` / `decompose_trimesh_with_observer` to receive monotonic progress across `VhacdStage` phases and return `false` to cancel long bakes cleanly (`Ok(None)`).
-- **Authenticated binary cache (`CookedCompoundBlob`)**: Persist cooked hulls with `CookedCompoundBlob::encode(&output)` (`BARYXVHC` v1 BLAKE3-authenticated framing) and reload instantaneously at runtime via `blob.decode()`.
+- **Authenticated binary cache (`CookedCompoundBlob`)**: Persist cooked hulls with `CookedCompoundBlob::encode(&output)` (`BARYXVHC` v1 BLAKE3-authenticated framing) and reload instantaneously at runtime via `blob.decode()`, `CookedCompoundBlob::decode_bytes`, or `CookedCompoundBlob::from_bytes`. Default decode entry points enforce safe-default `BinaryLimits::default()` automatically (returning `PhysicsError::BinaryLimitExceeded` on oversized untrusted archives); pass explicit ceilings via `decode_with_limits` / `decode_bytes_with_limits` / `from_bytes_with_limits`, or opt out of resource caps on trusted large assets via `decode_unchecked` / `decode_bytes_unchecked` / `from_bytes_unchecked`.
 
 ```rust
 use baryx::d3::*;

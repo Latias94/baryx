@@ -8,6 +8,9 @@ repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/baryx-core"
 description = "Dimension-agnostic orchestration, SolverSets, 32-color ConstraintGraph, scheduler, and CoW rollback core for Baryx."
+readme = "README.md"
+keywords = ["physics", "scheduler", "rollback", "deterministic", "no-std"]
+categories = ["game-engines", "simulation", "concurrency", "no-std"]
 
 [package.metadata.docs.rs]
 all-features = true

@@ -19,21 +19,31 @@ Use Verim independently for allocation-free deterministic math and compact netwo
 | `pack_quat_smallest_three_u64` | 8 bytes | More retained precision |
 | `pack_vec3_u16` | 6 bytes | Requires agreed bounds per axis |
 
-## Tier A + Tier B performance (`verim-bench`)
+## Wave D1 & Phase G capabilities
 
-Verified idle-CPU release measurements (Windows x64, Intel i7-11700 8C/16T AVX2, 16,384 items/batch; single-host `verim-bench` checks local `Scalar4 == Auto` bit parity, while cross-ISA CI tests verify `Scalar4 == Sse2 == Avx2 == Neon == Wasm128`):
+- **Optional `#![no_std]` zero-allocation `serde`**: Enabling `features = ["serde"]` serializes all 22 public math structs (including `WorldTransform2F64` and `WorldTransform3F64`) as fixed-size field tuples with zero heap allocations.
+- **5-backend zero-FMA `f64` SIMD (`Simd64`)**: `dispatch_simd64`, `dot3_f64`, and `parity_digest_f64` run bit-identically across `Scalar2`, `Sse2` (2-lane), `Avx2` (4-lane), `Neon` (2-lane), and `Wasm128` (2-lane).
+- **Virtual 8-lane slice reducers & safe-domain slice maps (`verim::simd::slice`)**: Width-invariant `sum_f32`, `sum_sq_f32`, and `dot_f32` guarantee `W8 == W4 == Scalar4` for every length `0..=N` (with `-0.0` inactive tail masking), while `sin_cos_slice`, `atan2_slice`, `exp_slice`, `ln_slice`, `powf_slice`, `sqrt_slice`, `map_f32_slice`, `map_f32_in_place`, and `zip_map_f32_slice` pad partial tails with safe-domain values (`1.0`).
+- **Domain-agnostic `_eps` overloads & `±qNaN` sign-escape guards**: Use `flush_subnormal_*_eps` and `normalize_or_zero_eps` / `normalize_or_identity_eps` for micro-scale geometry, RL observations, or astronomical coordinates without altering MKS `1e-20` defaults; dual-sign `±qNaN` guards prevent NaN sign bits from escaping into diverging finite values across ISAs.
+- **Real 3-platform cross-ISA hardware parity**: Verified **0-bit identical** across Windows x86-64 (`Scalar4`/`Sse2`/`Avx2`), Apple Silicon `aarch64` (`Neon`), and `wasm32-wasip1 -C target-feature=+simd128` (`Wasm128` via `wasmtime` ARM64 JIT): `parity_f32 = 0x3c70ddd09aecfda7`, `parity_f64 = 0xaa2e6373e1605cbe`.
 
-| Kernel (`f32`) | Before → After (ns/op) | Highlights |
+## Performance (`verim-bench`, 3-run medians)
+
+Verified idle-CPU release 3-run medians matching [`crates/verim/README.md`](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md#performance) (Intel Core i7-11700 Windows x86-64 AVX2, Rust 1.100.0, release + thin LTO, 16,384 items/batch, post-Tier A + Tier B kernels):
+
+| Kernel | `verim` (ns/op) | Highlights |
 | --- | ---: | --- |
-| `Vec3::normalize_or_zero` | `1.904 → 1.580` | Overflow- and subnormal-safe |
-| `Quat` mul + rotate `Vec3` | `4.042 → 2.627` | **1.59× faster than `glam`** |
-| `Quat::slerp` | `32.175 → 20.919` | Single `sin_cos`, zero `libm` |
-| `Mat4` multiply | `8.060 → 4.275` | **1.89× speedup** |
-| `Mat4` inverse (`inverse_or_zero`) | `16.275 → 10.773` | Within 2.7% of `glam`, **3.04× faster than `nalgebra`** |
-| `sin_cos` | scalar `11.119 → 6.075` / AVX2 **`0.896`** | **2.09× faster than `libm`** (scalar) |
-| `atan2` | scalar `1.671` / SSE2 `1.605` / AVX2 **`0.863`** | **16.9× faster than `libm`**, max 2 ULP over 4.26B inputs |
-| `powf` | scalar `25.572 → 11.137` / SSE2 `4.372` / AVX2 **`2.757`** | Bit-identical lanes across ISA widths |
-| `Quat` pack `u32` / `u64` | `16.05 / 14.64 → 10.17 / 9.95` | Branchless smallest-three quantization |
+| `Vec3::normalize_or_zero` (`f32`) | `1.574` | Overflow- and subnormal-safe (`glam 0.34.4`: `1.505`) |
+| `Quat` mul + rotate `Vec3` (`f32`) | **`3.006`** | **1.61× faster than `glam 0.34.4`** (`4.837`) |
+| `Quat::slerp` (`f32`) | `23.096` | **1.29× faster than `nalgebra 0.35.0`** (`29.898`), zero `libm` |
+| `Mat4` multiply (`f32`) | `4.735` | **1.70× faster than `nalgebra 0.35.0`** (`8.039`) |
+| `Mat4` inverse (`inverse_or_zero`) | **`9.952`** | **3.63× faster than `nalgebra 0.35.0`** (`36.136`), automatic `f64` fallback |
+| `sin_cos` (`f32`) | scalar `7.114` / SSE2 `2.064` / AVX2 **`1.029`** | **12.4× vs `std`** (`12.750`), **15.3× vs `simba + libm_force`** (`15.788`) |
+| `atan2` (`f32`) | scalar `1.838` / SSE2 `1.958` / AVX2 **`0.992`** | **16.1× vs `std`** (`16.019`), **19.0× vs `simba + libm_force`**, ≤ 2 ULP over 4.26B inputs |
+| `exp` / `ln` (`f32`) | AVX2 **`1.184`** / **`1.365`** | **2.3× vs `std`**, ≤ 1 ULP |
+| `powf` (`f32`) | scalar `11.859` / SSE2 `5.496` / AVX2 **`2.831`** | **2.59× vs `std`** (`7.320`), **17.7× vs `simba + libm_force`** (`50.047`) |
+| `f64` distance / `slab_aabb` | Scalar2 `0.980` / `1.511`, AVX2 ×4 **`0.828`** / **`0.849`** | 5-backend zero-FMA `Simd64` |
+| `Quat` pack / unpack `u32` / `u64` | `11.372 / 7.601` (`u32`), `10.594 / 7.778` (`u64`) | Branchless smallest-three quantization |
 
 ## Send an orientation
 

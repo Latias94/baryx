@@ -51,7 +51,7 @@ For 2D use `World2dSnapshot`, `try_restore_snapshot` and `canonical_digest`. Rew
 
 ## CoW recycling, deep ring budgets, reconciliation, and binary sync
 
-- **Deep rollback directory budgets**: `reserve_rollback_capacity` computes directory-root capacity automatically via `dir_budget(pages)` and configures pages independently via `CowPagePool::try_reserve_pages_only` followed by `try_reserve_directories`—eliminating directory-root exhaustion and fallback heap allocations on deep multi-page GGPO rollback rings.
+- **Deep rollback directory budgets**: `reserve_rollback_capacity` scales the CoW directory-root pool dynamically from the requested page capacity (reserving pages via `CowPagePool::try_reserve_pages_only` and directory roots via `try_reserve_directories`), eliminating directory-root exhaustion and fallback heap allocations on deep multi-page GGPO rollback rings.
 - **Recycle evicted snapshots**: pass `|old| world.recycle_snapshot(old)` to `RollbackRing::capture_slot_for_step_with` and `truncate_after_with` so exclusive CoW pages and sleeping slabs return immediately without heap churn.
 - **Soft client reconciliation**: use `world.reconcile_body_state(id, pose, v, w, ReconcilePolicy::default())` and `snapshot.body_change_flags(&world, id)` to apply small authoritative corrections without clearing contact warm-starts.
 - **Late-join, delta sync & save/load**: serialize complete world and extension state with `encode_binary_state` / `decode_binary_state` (`BARYXWLD` v1), stream compact body deltas via `BARYXDLT`, and capture offline/live diagnostics with `BARYXREC`.
