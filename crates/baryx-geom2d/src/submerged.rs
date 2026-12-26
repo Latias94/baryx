@@ -36,6 +36,8 @@ pub struct SubmergedArea2d {
     pub total_area: f64,
     /// Area inside the fluid.
     pub submerged_area: f64,
+    /// Length of the waterline chord in metres.
+    pub waterline_width: f64,
     /// Wet area divided by full area.
     pub submerged_fraction: f32,
     /// Centroid of the wet area, or the whole solid when dry.
@@ -108,10 +110,12 @@ impl Moment {
 pub(crate) struct Areas {
     full: Moment,
     wet: Moment,
+    width: f64,
     margin: bool,
 }
 impl Areas {
     pub(crate) fn merge(&mut self, rhs: Self) {
+        self.width += rhs.width;
         self.full.add(rhs.full);
         self.wet.add(rhs.wet);
         self.margin |= rhs.margin;
@@ -135,6 +139,7 @@ impl Areas {
         Ok(SubmergedArea2d {
             total_area,
             submerged_area,
+            waterline_width: self.width,
             submerged_fraction: if total_area > 0. {
                 (submerged_area / total_area) as f32
             } else {
@@ -158,9 +163,17 @@ fn polygon(points: &[DVec2], n: DVec2, h: f64) -> Areas {
     let mut clipped = [DVec2::ZERO; 2 * crate::shape::MAX_POLYGON_VERTICES_2D];
     let mut k = 0;
     let mut a = points[points.len() - 1];
+    let mut width = 0.;
+    let mut dry = false;
     let mut da = a.dot(n) - h;
     for &b in points {
         let db = b.dot(n) - h;
+        dry |= db > 0.;
+        // Signed crossings pair up even for nearly collinear notches.
+        if (da < 0.) != (db < 0.) {
+            let cut = a.add(b.sub(a).scale(da / (da - db)));
+            width += if da < 0. { n.cross(cut) } else { -n.cross(cut) };
+        }
         if (da < 0. && db > 0.) || (da > 0. && db < 0.) {
             clipped[k] = a.add(b.sub(a).scale(da / (da - db)));
             k += 1;
@@ -173,6 +186,7 @@ fn polygon(points: &[DVec2], n: DVec2, h: f64) -> Areas {
         da = db;
     }
     Areas {
+        width: if dry { width.abs() } else { 0. },
         full: integrate(points),
         wet: integrate(&clipped[..k]),
         margin: false,
@@ -281,6 +295,21 @@ fn disk(center: DVec2, r: f64, axis: Option<DVec2>, n: DVec2, h: f64) -> Areas {
         .translated(center)
     };
     Areas {
+        width: if d.abs() < 1. {
+            let half = sqrt_f64((1. - d) * (1. + d));
+            // Clip to the outward half of the capsule end.
+            r * axis.map_or(2. * half, |u| {
+                let slope = u.dot(perp(n)).abs();
+                let offset = d * n.dot(u);
+                if slope == 0. {
+                    if offset >= 0. { 2. * half } else { 0. }
+                } else {
+                    half + clamp_f64(offset / slope, -half, half)
+                }
+            })
+        } else {
+            0.
+        },
         full: place(full),
         wet: place(wet),
         margin: false,
@@ -313,7 +342,17 @@ pub(crate) fn measure(
     };
     let mut sum = match shape.primitive() {
         Shape2d::Circle(c) => disk(wide(c.center), c.radius as f64, None, n, h),
-        Shape2d::Box(b) => poly(b.to_polygon()),
+        Shape2d::Box(b) => {
+            let mut a = poly(b.to_polygon());
+            // Enforce the exact reflection symmetries of the clipped box.
+            if n.x == 0. {
+                a.wet.m.x = 0.;
+            }
+            if n.y == 0. {
+                a.wet.m.y = 0.;
+            }
+            a
+        }
         Shape2d::Polygon(p) => poly(*p),
         Shape2d::Capsule(c) => {
             let (a, b, r) = (wide(c.a), wide(c.b), c.radius as f64);

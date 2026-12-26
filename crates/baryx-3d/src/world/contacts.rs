@@ -317,6 +317,18 @@ impl Contacts {
         };
         &a[..p.count as usize]
     }
+    pub(super) fn reset_body_impulses(&mut self, owner: BodyId) {
+        for i in 0..self.pairs.len() {
+            if self.pairs[i].bodies.contains(&owner) {
+                for w in self.warm_mut(i) {
+                    w.lambda.fill(0.);
+                    w.slide = Vec3::ZERO;
+                    w.roll = Vec3::ZERO;
+                    w.spin = 0.;
+                }
+            }
+        }
+    }
     pub fn warm_mut(&mut self, i: usize) -> &mut [Warm] {
         let p = &mut self.pairs[i];
         let a: &mut [Warm] = match &mut p.storage {

@@ -806,10 +806,10 @@ impl<P: WorldPos3> World3dCore<P> {
                 include(sh.data())?;
             }
         }
-        finite(self.shifted_velocity(s, center).is_finite())?;
         if m == 0. {
             return Ok((center, 0., inertia));
         }
+        finite(self.shifted_velocity(s, center).is_finite())?;
         let inv = 1. / m;
         finite(center.is_finite() && finite_tensor(inertia) && inv.is_finite())?;
         let sim = self.s.sim(s);
@@ -849,16 +849,30 @@ impl<P: WorldPos3> World3dCore<P> {
         }
     }
     fn commit_mass(&mut self, s: BodySlot, mass: (Vec3, f32, SymMat3)) {
-        if s.body_type() == BodyType::Dynamic
-            && s.set_index == SET_AWAKE
-            && self.s.sim(s).center != mass.0
-        {
-            self.s.sets.awake_set.states[s.local_index as usize].lin_vel =
-                self.shifted_velocity(s, mass.0);
+        let old = self.s.sim(s);
+        let changed =
+            s.body_type() == BodyType::Dynamic && (old.center, old.inv_mass, old.inertia) != mass;
+        let empty = changed && mass.1 == 0.;
+        if changed && s.set_index == SET_AWAKE {
+            if empty {
+                let state = &mut self.s.sets.awake_set.states[s.local_index as usize];
+                state.lin_vel = Vec3::ZERO;
+                state.ang_vel = Vec3::ZERO;
+            } else if old.center != mass.0 {
+                self.s.sets.awake_set.states[s.local_index as usize].lin_vel =
+                    self.shifted_velocity(s, mass.0);
+            }
         }
         let b = self.s.sim_mut(s);
+        if empty {
+            b.force = Vec3::ZERO;
+            b.torque = Vec3::ZERO;
+        }
         (b.center, b.inv_mass, b.inertia) = mass;
         let id = b.id;
+        if changed {
+            self.s.contacts.reset_body_impulses(id);
+        }
         self.reset_links(id);
     }
     fn validate_bounds(&self, b: &BodySim3d<P>, d: &ShapeDesc3d) -> Res<Aabb3> {
@@ -958,7 +972,12 @@ impl<P: WorldPos3> World3dCore<P> {
             let slab = self.s.sets.sleeping_set_mut(s.set_index).ok_or(BAD)?;
             let body = &mut slab.bodies[s.local_index as usize];
             body.head = Some(id);
+            let changed = (body.center, body.inv_mass, body.inertia) != mass;
             (body.center, body.inv_mass, body.inertia) = mass;
+            if changed {
+                slab.contacts.reset_body_impulses(owner);
+                self.reset_links(owner);
+            }
         } else {
             self.s.sim_mut(s).head = Some(id);
         }

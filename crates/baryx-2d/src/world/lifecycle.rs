@@ -225,7 +225,7 @@ impl World2d {
         }
         Arc::make_mut(&mut self.shape_revision);
         body.max_extent = self.compute_body_max_extent(&body);
-        self.bodies[bi] = body;
+        self.commit_fixture_mass(owner, body);
         let affected_aabb = if self.shapes[i].alive {
             old_aabb.union(self.shapes[i].aabb)
         } else {

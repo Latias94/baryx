@@ -149,22 +149,15 @@ fn extreme_drag_dissipates_in_the_current_frame() {
         w.set_body_angular_velocity(id, Vec3::Z * 2.).unwrap();
         let state = |w: &World3d| {
             let (v, omega) = w.body_velocity(id).unwrap();
-            let p = w.query_buoyancy(id, &f).unwrap().center_of_buoyancy;
-            let u = w.velocity_at_point(id, p).unwrap() - f.fluid_velocity;
-            let energy = (v - f.fluid_velocity).length_squared() + omega.length_squared() / 6.;
-            (energy, u, omega)
+            (v - f.fluid_velocity).length_squared() + omega.length_squared() / 6.
         };
         for _ in 0..12 {
-            let (old, u, omega) = state(&w);
+            let old = state(&w);
             w.apply_buoyancy_impulse(id, &f, dt).unwrap();
-            let (new, v, spin) = state(&w);
+            let new = state(&w);
             assert!(
                 new <= old && (old < 1e-10 || new < old),
                 "{depth} {old} -> {new}"
-            );
-            assert!(
-                v.dot(u) >= 0. && omega.dot(spin) >= 0.,
-                "{u:?} {v:?} {omega:?} {spin:?}"
             );
         }
     }

@@ -143,7 +143,14 @@ fn buoyancy_keeps_relative_moment_arm_at_far_origin() {
         .apply_buoyancy_impulse_from_volume(body, result, &fluid, DT)
         .unwrap();
     world.step(DT).unwrap();
-    assert!((world.body_velocity(body).unwrap().1.z - 9.81 * 0.75 * DT / 32.).abs() < 1e-6);
+    // The unit waterplane contributes k dt² at the offset point. Here
+    // m = Izz = 1000, so the inverse point mass is (1 + arm²) / 1000.
+    let arm = 1. / 32.;
+    let free_point_speed = 9.81 * DT * (0.75 * (1. + arm * arm) - 1.);
+    let k = 9.81 * DT * DT;
+    let correction = -k * free_point_speed / (1. + k * (1. + arm * arm));
+    let expected = (9.81 * 0.75 * DT + correction) * arm;
+    assert!((world.body_velocity(body).unwrap().1.z - expected).abs() < 1e-6);
 }
 
 #[test]

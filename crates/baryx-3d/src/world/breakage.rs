@@ -4,8 +4,11 @@ use super::*;
 #[derive(Default, Clone, Copy)]
 pub(super) struct Peak {
     pub enabled: bool,
-    force: f32,
-    torque: f32,
+    force: f64,
+    torque: f64,
+    force_impulse: f64,
+    torque_impulse: f64,
+    h: f32,
 }
 impl Peak {
     pub fn new(d: &JointDesc3d) -> Self {
@@ -14,15 +17,41 @@ impl Peak {
             ..Self::default()
         }
     }
-    pub fn record(&mut self, (linear, angular): (f32, f32), h: f32) {
-        let force = flush_subnormal_f32(linear / h);
-        let torque = flush_subnormal_f32(angular / h);
-        if !force.is_finite() || !torque.is_finite() {
-            self.force = f32::INFINITY;
+    pub fn record(&mut self, (linear, angular): (f64, f64), h: f32) {
+        self.h = h;
+        if !linear.is_finite() || !angular.is_finite() {
+            self.force = f64::INFINITY;
             return;
         }
-        self.force = max_f32(self.force, force);
-        self.torque = max_f32(self.torque, torque);
+        let force = linear / f64::from(h);
+        let torque = angular / f64::from(h);
+        if force > self.force {
+            self.force = force;
+            self.force_impulse = linear;
+        }
+        if torque > self.torque {
+            self.torque = torque;
+            self.torque_impulse = angular;
+        }
+    }
+    // A saturated actuator clamps in f32 impulse units. Its rounded ceiling
+    // is admissible even if division by the lane step rounds upwards.
+    fn exceeds(self, value: f64, impulse: f64, limit: f32) -> bool {
+        let rounded = limit * self.h;
+        let exact = f64::from(limit) * f64::from(self.h);
+        value > f64::from(limit)
+            && impulse
+                > if rounded.is_finite() {
+                    baryx_foundation::math::max_f64(exact, f64::from(rounded))
+                } else {
+                    exact
+                }
+    }
+    fn exceeds_force(self, limit: f32) -> bool {
+        self.exceeds(self.force, self.force_impulse, limit)
+    }
+    fn exceeds_torque(self, limit: f32) -> bool {
+        self.exceeds(self.torque, self.torque_impulse, limit)
     }
     pub fn is_finite(self) -> bool {
         self.force.is_finite() && self.torque.is_finite()
@@ -32,15 +61,15 @@ impl Peak {
             return;
         }
         let d = link.desc;
-        if d.break_force.is_some_and(|f| self.force > f)
-            || d.break_torque.is_some_and(|t| self.torque > t)
+        if d.break_force.is_some_and(|f| self.exceeds_force(f))
+            || d.break_torque.is_some_and(|t| self.exceeds_torque(t))
         {
             events.broken_joints.push(JointBrokenEvent {
                 joint_id: link.id,
                 body_a: d.body_a,
                 body_b: d.body_b,
-                force: self.force,
-                torque: self.torque,
+                force: min_f64(self.force, f64::from(f32::MAX)) as f32,
+                torque: min_f64(self.torque, f64::from(f32::MAX)) as f32,
             });
         }
     }

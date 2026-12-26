@@ -142,7 +142,7 @@ impl World2d {
             }
             self.shapes.truncate(slots.high_water_mark());
             self.shape_ids = slots;
-            self.bodies[body.index as usize] = next;
+            self.commit_fixture_mass(body, next);
             Arc::make_mut(&mut self.shape_revision);
             self.finish_attach(body, kind, false, count as u32);
         }

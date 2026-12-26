@@ -9,6 +9,8 @@ const PIN_GRAIN: usize = 128;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct PinStorage {
+    extra_iterations: usize,
+    overflow_iterations: [usize; 2],
     batches: Vec<Pins>,
     reverse: Vec<usize>,
 }
@@ -16,6 +18,7 @@ use baryx_core::scheduler::TaskKind;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct JointColor {
+    iteration: usize,
     pins: core::ops::Range<usize>,
     scalar: Vec<PreparedJoint2d>,
 }
@@ -219,6 +222,7 @@ impl JointStage<'_> {
         pass: Pass,
     ) -> Result<(), PhysicsError> {
         let color = &mut scratch.joint_colors[c];
+        let record_peak = pass.final_iteration(&mut color.iteration, scratch.pins.extra_iterations);
         if !color.pins.is_empty() {
             let soft = rigid_softness(self.h);
             run_verified_color_stage_with_grain(
@@ -231,15 +235,30 @@ impl JointStage<'_> {
                 self.cutoff,
                 PIN_GRAIN,
                 |slice| match pass {
-                    Pass::Warm => {
-                        dispatch_simd(self.simd, PinKernel::<true, false> { slice, soft })
-                    }
-                    Pass::Push => {
-                        dispatch_simd(self.simd, PinKernel::<false, true> { slice, soft })
-                    }
-                    Pass::Relax => {
-                        dispatch_simd(self.simd, PinKernel::<false, false> { slice, soft })
-                    }
+                    Pass::Warm => dispatch_simd(
+                        self.simd,
+                        PinKernel::<true, false> {
+                            slice,
+                            soft,
+                            record_peak,
+                        },
+                    ),
+                    Pass::Push => dispatch_simd(
+                        self.simd,
+                        PinKernel::<false, true> {
+                            slice,
+                            soft,
+                            record_peak,
+                        },
+                    ),
+                    Pass::Relax => dispatch_simd(
+                        self.simd,
+                        PinKernel::<false, false> {
+                            slice,
+                            soft,
+                            record_peak,
+                        },
+                    ),
                 },
             )?;
         }
@@ -255,7 +274,7 @@ impl JointStage<'_> {
                 self.cutoff,
                 |mut slice| {
                     slice.for_each_batch(|joint, a, b| {
-                        pass.apply(joint, &mut a[0], &mut b[0], self.h)
+                        pass.apply(joint, &mut a[0], &mut b[0], self.h, record_peak)
                     });
                 },
             )?;
@@ -263,6 +282,10 @@ impl JointStage<'_> {
         Ok(())
     }
     pub(super) fn overflow(self, scratch: &mut ScratchSolver2d, pass: Pass) {
+        let record_peak = pass.final_iteration(
+            &mut scratch.pins.overflow_iterations[0],
+            scratch.pins.extra_iterations,
+        );
         for joint in &mut scratch.overflow_joints {
             let mut a = read_scalar_state(
                 joint.encoded_a,
@@ -274,12 +297,16 @@ impl JointStage<'_> {
                 &scratch.awake_states,
                 &scratch.readonly_states,
             );
-            pass.apply(joint, &mut a, &mut b, self.h);
+            pass.apply(joint, &mut a, &mut b, self.h, record_peak);
             write_scalar_state(joint.encoded_a, a, &mut scratch.awake_states);
             write_scalar_state(joint.encoded_b, b, &mut scratch.awake_states);
         }
     }
     pub(super) fn overflow_filtered(self, scratch: &mut ScratchSolver2d, pass: Pass, ground: bool) {
+        let record_peak = pass.final_iteration(
+            &mut scratch.pins.overflow_iterations[ground as usize],
+            scratch.pins.extra_iterations,
+        );
         for joint in &mut scratch.overflow_joints {
             let is_ground =
                 !is_dynamic_state(joint.encoded_a) || !is_dynamic_state(joint.encoded_b);
@@ -296,7 +323,7 @@ impl JointStage<'_> {
                 &scratch.awake_states,
                 &scratch.readonly_states,
             );
-            pass.apply(joint, &mut a, &mut b, self.h);
+            pass.apply(joint, &mut a, &mut b, self.h, record_peak);
             write_scalar_state(joint.encoded_a, a, &mut scratch.awake_states);
             write_scalar_state(joint.encoded_b, b, &mut scratch.awake_states);
         }
@@ -304,13 +331,30 @@ impl JointStage<'_> {
 }
 
 impl Pass {
-    fn apply(self, joint: &mut PreparedJoint2d, a: &mut BodyState2d, b: &mut BodyState2d, h: f32) {
+    // Each color and each overflow partition is visited exactly once per
+    // iteration. Push and Relax both run 1 + extra iterations per substep.
+    fn final_iteration(self, iteration: &mut usize, extra: usize) -> bool {
+        if matches!(self, Self::Warm) {
+            return false;
+        }
+        let last = *iteration == extra;
+        *iteration = if last { 0 } else { *iteration + 1 };
+        last
+    }
+    fn apply(
+        self,
+        joint: &mut PreparedJoint2d,
+        a: &mut BodyState2d,
+        b: &mut BodyState2d,
+        h: f32,
+        record_peak: bool,
+    ) {
         match self {
             Self::Warm => joint.warm_start(a, b),
             Self::Push => joint.solve(a, b, h, true),
             Self::Relax => joint.solve(a, b, h, false),
         }
-        if joint.peak.enabled && !matches!(self, Self::Warm) {
+        if joint.peak.enabled && record_peak {
             let has_spring = joint.spring.is_some_and(|sp| sp.hertz > 0.0);
             let drive = if has_spring {
                 joint.motor_impulse + joint.limit_impulse + joint.spring_impulse
@@ -347,6 +391,13 @@ impl Pass {
 }
 
 impl ScratchSolver2d {
+    pub(crate) fn reset_reaction_iterations(&mut self, extra: usize) {
+        self.pins.extra_iterations = extra;
+        self.pins.overflow_iterations = [0; 2];
+        for color in &mut self.joint_colors {
+            color.iteration = 0;
+        }
+    }
     pub(crate) fn visit_reactions(&self, mut f: impl FnMut(u32, ReactionPeak)) {
         for pin in &self.pins.batches {
             if pin.track {
@@ -489,6 +540,7 @@ impl Pins {
 }
 
 struct PinKernel<'a, const WARM: bool, const PUSH: bool> {
+    record_peak: bool,
     slice: DisjointColorSlice<'a, BodyState2d, Pins, WIDE>,
     soft: Softness,
 }
@@ -623,7 +675,7 @@ impl<const WARM: bool, const PUSH: bool> SimdDispatch for PinKernel<'_, WARM, PU
                     s.store_f32s(s.add(z, s.mul(ib, tb)), &mut b.w[off..]);
                     off += S::LANES;
                 }
-                if !WARM && pin.track {
+                if self.record_peak && pin.track {
                     for i in 0..pin.len {
                         if pin.peak[i].enabled {
                             pin.peak[i].record(Vec2::new(pin.px[i], pin.py[i]), 0., pin.h);
