@@ -17,7 +17,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
     }
 
     /// Tries a registered shape at the same foot height allowing up to `max_penetration_depth`
-    /// overlap and optional `dt` for predicted moving-platform velocity refresh (`P1-7`).
+    /// overlap and optional `dt` for predicted moving-platform velocity refresh.
     pub fn set_shape_with_tolerance(
         &mut self,
         id: CharacterShapeId,

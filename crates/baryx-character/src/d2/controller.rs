@@ -366,7 +366,7 @@ macro_rules! controller2d_core {
                 }
             }
 
-            /// Checked builder installing one-way rules before world registration (`P2-3a`).
+            /// Checked builder installing one-way rules before world registration.
             /// Returns `Err(PhysicsError::InvalidParameter)` if called on an already registered controller.
             pub fn try_with_one_way_surfaces(mut self, surfaces: OneWaySurfaces2d) -> Result<Self> {
                 if self.shared.is_some() {
@@ -379,7 +379,7 @@ macro_rules! controller2d_core {
             }
 
             /// Installs one-way fixture rules on a controller. If already registered in a world,
-            /// synchronizes the shared rollback table atomically when within capacity (`P2-3a`);
+            /// synchronizes the shared rollback table atomically when within capacity;
             /// prefer [`Self::register_with_one_way_surfaces`] or [`Self::try_with_one_way_surfaces`].
             pub fn with_one_way_surfaces(mut self, surfaces: OneWaySurfaces2d) -> Self {
                 let digest = surfaces.digest();

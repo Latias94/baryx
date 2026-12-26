@@ -86,7 +86,7 @@ character_settings!(
     }),
     true,
     /// Whether a platformer (`up != ZERO`) tilts its shape to match rotating platforms.
-    /// Defaults to `false` so 2D platformer capsules stay upright on seesaws (`P1-5`).
+    /// Defaults to `false` so 2D platformer capsules stay upright on seesaws.
     /// Top-down mode (`up == ZERO`) always follows platform rotation.
     follow_platform_rotation: bool = false
 );

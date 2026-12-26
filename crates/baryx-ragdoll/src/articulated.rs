@@ -490,10 +490,10 @@ impl ArticulatedRagdoll3d {
                 g.damping = flush_subnormal_f32(g.damping * hit_damp);
             }
             let gains = g.limited_by(joint.drive);
-            let is_revolute = twist_limits(joint.limits).is_some()
-                && joint.limits.settings().normal_half_cone_angle == 0.;
-            let (target_pos, target_orientation) = if is_revolute {
-                let (lo, hi) = twist_limits(joint.limits).unwrap();
+            let (target_pos, target_orientation) = if let Some((lo, hi)) =
+                twist_limits(joint.limits)
+                    .filter(|_| joint.limits.settings().normal_half_cone_angle == 0.)
+            {
                 (
                     Vec3::X * clamp_angle(target.orientation.twist_angle(Vec3::X), lo, hi),
                     None,

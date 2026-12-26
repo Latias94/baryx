@@ -1,8 +1,8 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
 use baryx_3d::{
-    BodyId, BodyPose3d, BodyType, CoreCheckpoint3d, InlineScheduler, LockedAxes3d, PhysicsError,
-    QueryFilter3d, ShapeCastScratch3d, Snapshot, TaskScheduler, Vec3, World3dCore, WorldPos3,
+    BodyId, BodyPose3d, BodyType, CoreCheckpoint3d, InlineScheduler, PhysicsError, QueryFilter3d,
+    ShapeCastScratch3d, Snapshot, TaskScheduler, Vec3, World3dCore, WorldPos3,
 };
 use baryx_foundation::{
     fp_guard::DeterministicFpGuard,
@@ -122,7 +122,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
         let pose = world
             .body_transform(chassis)
             .ok_or(PhysicsError::InvalidHandle)?;
-        check_mobility(world, chassis, pose.p)?;
+        let _ = check_mobility(world, chassis, pose.p)?;
         let (controls, drivetrain, tracks_mode, fingerprint) = match drive {
             Drive::Car(_) => (
                 Controls::Car,
@@ -321,7 +321,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                 require(wheels[d.left].angular_velocity == wheels[d.right].angular_velocity)?;
             }
         }
-        check_mobility(world, self.chassis, pose.p)?;
+        let _ = check_mobility(world, self.chassis, pose.p)?;
         let old = world
             .body_transform(self.chassis)
             .ok_or(PhysicsError::InvalidHandle)?;
@@ -544,7 +544,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
         let pose = world
             .body_transform(self.chassis)
             .ok_or(PhysicsError::InvalidHandle)?;
-        check_mobility(world, self.chassis, pose.p)?;
+        let (mass, com) = check_mobility(world, self.chassis, pose.p)?;
         let (lin_vel, ang_vel) = world
             .body_velocity(self.chassis)
             .ok_or(PhysicsError::InvalidHandle)?;
@@ -594,7 +594,6 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
         input.validate(&self.desc.transmission)?;
 
         let desc = &self.desc;
-        let (mass, com) = Mobility::sample(world, self.chassis, pose.p)?;
         let gravity = world.gravity()
             * world
                 .body_gravity_scale(self.chassis)
@@ -1019,10 +1018,9 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
         let pose = world
             .body_transform(self.chassis)
             .ok_or(PhysicsError::InvalidHandle)?;
-        check_mobility(world, self.chassis, pose.p)?;
+        let (mass, com) = check_mobility(world, self.chassis, pose.p)?;
 
         let desc = &self.desc;
-        let (mass, com) = Mobility::sample(world, self.chassis, pose.p)?;
         let gravity = world.gravity()
             * world
                 .body_gravity_scale(self.chassis)
@@ -1650,33 +1648,23 @@ fn apply_chassis_assists<P: WorldPos3>(
     Ok(wake)
 }
 
-fn check_mobility<P: WorldPos3>(world: &World3dCore<P>, chassis: BodyId, position: P) -> Result {
+fn check_mobility<P: WorldPos3>(
+    world: &World3dCore<P>,
+    chassis: BodyId,
+    position: P,
+) -> Result<(Mobility, P)> {
     require(
         world.body_type(chassis) == Some(BodyType::Dynamic)
             && world.is_body_enabled(chassis) == Some(true),
     )?;
-    let locks = world
-        .body_locked_axes(chassis)
-        .ok_or(PhysicsError::InvalidHandle)?;
-    for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
-        if world.try_inverse_mass_at_point(chassis, position, axis)? > 0.0 {
-            return Ok(());
-        }
-    }
-    // At the COM only translation contributes. Test a lever arm about each
-    // unlocked rotation axis as well, including for a translation-locked hull.
-    for (lock, arm, direction) in [
-        (LockedAxes3d::LOCK_ANG_X, Vec3::Y, Vec3::Z),
-        (LockedAxes3d::LOCK_ANG_Y, Vec3::Z, Vec3::X),
-        (LockedAxes3d::LOCK_ANG_Z, Vec3::X, Vec3::Y),
-    ] {
-        if locks.0 & lock.0 == 0
-            && world.try_inverse_mass_at_point(chassis, position.add_f32(arm), direction)? > 0.0
-        {
-            return Ok(());
-        }
-    }
-    Err(PhysicsError::InvalidParameter)
+    let (mass, com) = Mobility::sample(world, chassis, position)?;
+    require(
+        mass.linear != Vec3::ZERO
+            || mass.angular.xx > 0.0
+            || mass.angular.yy > 0.0
+            || mass.angular.zz > 0.0,
+    )?;
+    Ok((mass, com))
 }
 
 // Keep the public tick and rollback contracts identical for both specializations.

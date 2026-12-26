@@ -348,7 +348,10 @@ impl Probe {
         let force_point = desc
             .force_point
             .map_or(hit.point, |p| pose.p.add_f32(pose.q.rotate(p)));
-        let inverse = world.try_inverse_mass_at_point(context.chassis, force_point, up)?;
+        let inverse =
+            context
+                .chassis_mobility
+                .inverse_mass_at_point(context.com, force_point, up)?;
         let rates = suspension
             .spring
             .at_mass(if inverse > 0. { 1. / inverse } else { 1. })?;
