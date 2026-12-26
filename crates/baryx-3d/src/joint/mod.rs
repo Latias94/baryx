@@ -28,6 +28,19 @@ pub use types::{
     SwingTwistJoint3d, normalize_angular_limits,
 };
 
+/// Precomputed per-tick SwingTwist cone half-sines and motor softness/CFM coefficients.
+#[derive(Clone, Copy, Default)]
+pub(super) struct SwingTwistCache {
+    pub(super) a_el: f32,
+    pub(super) b_el: f32,
+    pub(super) twist_soft: Softness,
+    pub(super) twist_cfm: f32,
+    pub(super) swing_soft: Softness,
+    pub(super) swing_cfm: f32,
+    pub(super) h: f32,
+    pub(super) valid: bool,
+}
+
 /// Persistent warm-start impulses and tick-local Jacobians for one joint.
 #[derive(Clone, Copy)]
 pub(crate) struct Joint {
@@ -53,6 +66,13 @@ pub(crate) struct Joint {
     // Pulley COM offsets from fixed supports. Rack uses slot A for the
     // previous substep translation when integrating travel along its rail.
     pub(crate) spans: [Vec3; 2],
+    // Cached 3x3 anchor inverse effective mass inputs so repeated iterations in
+    // the same substep phase (and across Relax -> next Push) skip redundant 3x3 inversions.
+    cached_arms: [Vec3; 2],
+    cached_lin_mass: Vec3,
+    cached_inv_i: [SymMat3; 2],
+    cached_mass_valid: bool,
+    pub(super) st_cache: SwingTwistCache,
 }
 
 #[derive(Clone, Copy)]

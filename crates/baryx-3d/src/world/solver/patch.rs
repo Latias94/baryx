@@ -14,6 +14,10 @@ impl<const W: usize> Column<W> {
     pub(super) fn read<S: Simd>(&self, s: S) -> X<S> {
         X(s, s.load_f32s(&self.0))
     }
+    #[inline(always)]
+    pub(super) fn store<S: Simd>(&mut self, s: S, v: X<S>) {
+        s.store_f32s(v.1, &mut self.0);
+    }
 }
 #[derive(Clone, Copy, Default)]
 pub(super) struct Triplet<const W: usize>(pub(super) [Column<W>; 3]);
@@ -29,6 +33,12 @@ impl<const W: usize> Triplet<W> {
     #[inline(always)]
     pub(super) fn read<S: Simd>(&self, s: S) -> V<S> {
         V(self.0[0].read(s), self.0[1].read(s), self.0[2].read(s))
+    }
+    #[inline(always)]
+    pub(super) fn store<S: Simd>(&mut self, s: S, v: V<S>) {
+        self.0[0].store(s, v.0);
+        self.0[1].store(s, v.1);
+        self.0[2].store(s, v.2);
     }
 }
 #[derive(Clone, Copy, Default)]

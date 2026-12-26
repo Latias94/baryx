@@ -485,6 +485,7 @@ impl<P: WorldPos3> World3dCore<P> {
         self.preflight_body(id)?;
         self.preflight_swap(s)?;
         self.invalidate(id, None)?;
+        self.solver.invalidate_plan();
         let mut s = self.s.slot(id)?;
         let mut b = *self.s.sim(s);
         b.target = None;
@@ -542,6 +543,7 @@ impl<P: WorldPos3> World3dCore<P> {
         self.wake_body(id)?;
         self.wake_dependents(id)?;
         self.reset_links(id);
+        self.solver.invalidate_plan();
         self.slot_mut(id.index)?.set_locked_axes(locks);
         let s = self.s.slot(id)?;
         if s.set_index == SET_AWAKE {
@@ -588,8 +590,11 @@ impl<P: WorldPos3> World3dCore<P> {
         b.position = p;
         b.rotation = q;
         b.target = None;
-        let travel = b.com().sub_to_f32(sim.com());
-        adjust_phases(&mut self.s.links, id, sim.rotation, q, travel);
+        let com_after = b.com();
+        if !self.solver.has_no_phase_joints(&self.s) {
+            let travel = com_after.sub_to_f32(sim.com());
+            adjust_phases(&mut self.s.links, id, sim.rotation, q, travel);
+        }
         if s.set_index == SET_AWAKE {
             self.note_move(&sim, false, false, teleported);
         }
@@ -735,6 +740,20 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Effective inverse mass along a direction at a point.
     pub fn inverse_mass_at_point(&self, id: BodyId, p: P, n: Vec3) -> Option<f32> {
         self.try_inverse_mass_at_point(id, p, n).ok()
+    }
+    /// O(1) world-space center of mass, scalar inverse mass, and world-space inverse
+    /// inertia tensor for a live body (matching [`Self::try_inverse_mass_at_point`]).
+    ///
+    /// Returns `Some((world_com, inv_mass, world_inv_inertia))`, or `None` if `id` is not a
+    /// live body handle. Static, kinematic, and fully translation-locked bodies report
+    /// `inv_mass == 0.0`; `world_inv_inertia` reflects current orientation and rotational
+    /// axis locks.
+    pub fn body_mobility_world(&self, id: BodyId) -> Option<(P, f32, SymMat3)> {
+        let s = self.s.slot(id).ok()?;
+        let b = self.s.sim(s);
+        let bits = s.locked_axes().0;
+        let inv_mass = if bits & 7 == 7 { 0.0 } else { b.inv_mass };
+        Some((b.com(), inv_mass, b.world_inv_i(bits, b.rotation)))
     }
     /// Checked directional inverse effective mass.
     pub fn try_inverse_mass_at_point(&self, id: BodyId, p: P, n: Vec3) -> Res<f32> {

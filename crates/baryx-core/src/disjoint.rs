@@ -446,6 +446,105 @@ impl DisjointVerifier {
     }
 }
 
+/// Scoped, verified-disjoint access to `W` body states for one side (`A` or `B`) of a batch.
+///
+/// Created exclusively inside [`DisjointColorSlice::for_each_batch_io`] and
+/// [`DisjointColorSlice::for_each_batch_b_only_io`] after `DisjointVerifier` has proven that
+/// every dynamic index across all pairs in the color is strictly unique and in bounds.
+/// Deliberately non-`Copy` and non-`Clone` so Rust's borrow rules prevent overlapping reads
+/// and writes on the same side.
+pub struct BatchStates<'a, T: Copy, const W: usize> {
+    states: &'a DisjointBodyStates<'a, T>,
+    indices: &'a [u32; W],
+}
+
+impl<T: Copy, const W: usize> BatchStates<'_, T, W> {
+    /// Visits each lane `0..W` in place without copying untouched fields onto the stack.
+    #[inline(always)]
+    pub fn visit(&self, mut f: impl FnMut(usize, &T)) {
+        for lane in 0..W {
+            let encoded = self.indices[lane];
+            let idx = decode_state_index(encoded);
+            if is_dynamic_state(encoded) {
+                debug_assert!(
+                    idx < self.states.dynamic.len(),
+                    "dynamic state index out of bounds"
+                );
+                // SAFETY: `VerifiedColorPairs` guarantees bounds and that no concurrent worker
+                // accesses this dynamic slot; `&self` prevents overlapping mutable scatter on
+                // this same `BatchStates`.
+                let slot = unsafe { &*self.states.dynamic.get_unchecked(idx).get() };
+                f(lane, slot);
+            } else {
+                debug_assert!(
+                    idx < self.states.readonly.len(),
+                    "readonly state index out of bounds"
+                );
+                // SAFETY: `VerifiedColorPairs` guarantees `idx < self.states.readonly.len()`.
+                let slot = unsafe { self.states.readonly.get_unchecked(idx) };
+                f(lane, slot);
+            }
+        }
+    }
+
+    /// Reads one lane by value.
+    #[inline(always)]
+    pub fn get(&self, lane: usize) -> T {
+        debug_assert!(lane < W);
+        // SAFETY: `VerifiedColorPairs` guarantees bounds and exclusive access to dynamic slots.
+        unsafe { self.states.read(self.indices[lane]) }
+    }
+
+    /// Updates active dynamic lanes in place, skipping inactive, static, kinematic, and padding
+    /// lanes without overwriting untouched fields or allocating a dummy stack buffer.
+    #[inline(always)]
+    pub fn scatter_with(&mut self, active: &[bool; W], mut f: impl FnMut(usize, &mut T)) {
+        debug_assert_disjoint_batch(self.indices);
+        for (lane, &is_active) in active.iter().enumerate() {
+            if !is_active {
+                continue;
+            }
+            let encoded = self.indices[lane];
+            if is_dynamic_state(encoded) {
+                let idx = decode_state_index(encoded);
+                debug_assert!(
+                    idx < self.states.dynamic.len(),
+                    "dynamic state index out of bounds"
+                );
+                // SAFETY: `VerifiedColorPairs` guarantees `idx < self.states.dynamic.len()`,
+                // pairwise distinctness across both sides of the batch, and disjointness across
+                // all concurrent workers. The transient `&mut T` lives only for this iteration
+                // and never aliases any other reference.
+                let slot = unsafe { &mut *self.states.dynamic.get_unchecked(idx).get() };
+                f(lane, slot);
+            }
+        }
+    }
+
+    /// Updates every dynamic lane in `0..W` in place (for uniform full-active batches).
+    /// Non-dynamic / padding lanes (encoded with clear dynamic bit) are skipped automatically.
+    #[inline(always)]
+    pub fn scatter_all_with(&mut self, mut f: impl FnMut(usize, &mut T)) {
+        debug_assert_disjoint_batch(self.indices);
+        for lane in 0..W {
+            let encoded = self.indices[lane];
+            if is_dynamic_state(encoded) {
+                let idx = decode_state_index(encoded);
+                debug_assert!(
+                    idx < self.states.dynamic.len(),
+                    "dynamic state index out of bounds"
+                );
+                // SAFETY: `VerifiedColorPairs` guarantees `idx < self.states.dynamic.len()`,
+                // pairwise distinctness across both sides of the batch, and disjointness across
+                // all concurrent workers. The transient `&mut T` lives only for this iteration
+                // and never aliases any other reference.
+                let slot = unsafe { &mut *self.states.dynamic.get_unchecked(idx).get() };
+                f(lane, slot);
+            }
+        }
+    }
+}
+
 /// Worker-owned slice of a verified graph color allowing `#![forbid(unsafe_code)]` crates
 /// (`baryx-2d`, `baryx-3d`) to run whole-stage wide-SIMD kernels safely over disjoint states
 /// and mutable constraint batches.
@@ -461,6 +560,49 @@ impl<'a, T: Copy + Default, B, const W: usize> DisjointColorSlice<'a, T, B, W> {
     #[inline(always)]
     pub fn batch_range(&self) -> (usize, usize) {
         (self.batch_start, self.batch_start + self.batches.len())
+    }
+
+    /// Iterates over every batch owned by this worker, providing scoped in-place read/update
+    /// views ([`BatchStates`]) for both endpoints so callers can gather only required fields
+    /// and scatter back only mutated fields (e.g. velocities) without rewriting untouched state.
+    #[inline(always)]
+    pub fn for_each_batch_io<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&mut B, BatchStates<'_, T, W>, BatchStates<'_, T, W>),
+    {
+        for (local_i, batch) in self.batches.iter_mut().enumerate() {
+            let (idx_a, idx_b) = &self.pairs[self.batch_start + local_i];
+            f(
+                batch,
+                BatchStates {
+                    states: self.states,
+                    indices: idx_a,
+                },
+                BatchStates {
+                    states: self.states,
+                    indices: idx_b,
+                },
+            );
+        }
+    }
+
+    /// B-only variant of [`Self::for_each_batch_io`] when all A endpoints are known static
+    /// read-only lanes.
+    #[inline(always)]
+    pub fn for_each_batch_b_only_io<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&mut B, BatchStates<'_, T, W>),
+    {
+        for (local_i, batch) in self.batches.iter_mut().enumerate() {
+            let (_idx_a, idx_b) = &self.pairs[self.batch_start + local_i];
+            f(
+                batch,
+                BatchStates {
+                    states: self.states,
+                    indices: idx_b,
+                },
+            );
+        }
     }
 
     /// Iterates over every batch owned by this worker, safely gathering `[T; W]` for both bodies,
@@ -2211,6 +2353,170 @@ mod tests {
                 assert_eq!(result.is_err(), !panic_on_owner);
                 assert!(!matches!(result, Ok(Ok(()))));
             }
+        }
+    }
+
+    #[test]
+    fn batch_io_updates_only_selected_fields_and_preserves_untouched_tail() {
+        #[derive(Clone, Copy, Debug, Default, PartialEq)]
+        struct SplitState {
+            vel: [f32; 2],
+            pose_sentinel: u64,
+        }
+        let mut dynamic: Vec<SplitState> = (0..12)
+            .map(|i| SplitState {
+                vel: [i as f32, -(i as f32)],
+                pose_sentinel: 0xDEAD_BEEF_0000_0000 | (i as u64),
+            })
+            .collect();
+        let readonly = [
+            SplitState {
+                vel: [0.0, 0.0],
+                pose_sentinel: 0xAAAA,
+            },
+            SplitState {
+                vel: [100.0, 200.0],
+                pose_sentinel: 0xBBBB,
+            },
+        ];
+        // Mix dynamic-dynamic, kinematic-dynamic, and static-dummy padding lanes.
+        let pairs: [([u32; 4], [u32; 4]); 2] = [
+            (
+                [
+                    encode_dynamic_state(0),
+                    encode_dynamic_state(2),
+                    encode_readonly_state(1),
+                    STATIC_DUMMY_ENCODED,
+                ],
+                [
+                    encode_dynamic_state(1),
+                    encode_dynamic_state(3),
+                    encode_dynamic_state(4),
+                    STATIC_DUMMY_ENCODED,
+                ],
+            ),
+            (
+                [
+                    encode_dynamic_state(5),
+                    encode_dynamic_state(7),
+                    encode_dynamic_state(9),
+                    encode_dynamic_state(11),
+                ],
+                [
+                    encode_dynamic_state(6),
+                    encode_dynamic_state(8),
+                    encode_dynamic_state(10),
+                    encode_readonly_state(1),
+                ],
+            ),
+        ];
+        let mut verifier = DisjointVerifier::default();
+        let proof = verifier
+            .verify_into_batch_view(dynamic.len(), readonly.len(), &pairs)
+            .unwrap();
+        let mut batches = [([true, false, true, false], 10.0f32), ([true; 4], 20.0f32)];
+        run_verified_color_stage_with_grain(
+            &mut dynamic,
+            &readonly,
+            &proof,
+            &mut batches,
+            8,
+            &crate::scheduler::InlineScheduler,
+            1,
+            4,
+            |mut slice| {
+                slice.for_each_batch_io(|(active, delta), mut a, mut b| {
+                    let mut va = [[0.0f32; 2]; 4];
+                    let mut vb = [[0.0f32; 2]; 4];
+                    a.visit(|i, st| va[i] = st.vel);
+                    b.visit(|i, st| vb[i] = st.vel);
+                    let all = active.iter().all(|&x| x);
+                    if all {
+                        a.scatter_all_with(|i, st| st.vel[0] = va[i][0] + *delta);
+                        b.scatter_all_with(|i, st| st.vel[1] = vb[i][1] - *delta);
+                    } else {
+                        a.scatter_with(active, |i, st| st.vel[0] = va[i][0] + *delta);
+                        b.scatter_with(active, |i, st| st.vel[1] = vb[i][1] - *delta);
+                    }
+                });
+            },
+        )
+        .unwrap();
+        // Verify untouched pose_sentinel on every dynamic slot.
+        for (i, st) in dynamic.iter().enumerate() {
+            assert_eq!(st.pose_sentinel, 0xDEAD_BEEF_0000_0000 | (i as u64));
+        }
+        // Batch 0: lane 0 active (dyn 0, dyn 1), lane 1 inactive (dyn 2, dyn 3 untouched),
+        // lane 2 active (readonly 1, dyn 4), lane 3 inactive dummy.
+        assert_eq!(dynamic[0].vel, [10.0, 0.0]);
+        assert_eq!(dynamic[1].vel, [1.0, -11.0]);
+        assert_eq!(dynamic[2].vel, [2.0, -2.0]);
+        assert_eq!(dynamic[3].vel, [3.0, -3.0]);
+        assert_eq!(dynamic[4].vel, [4.0, -14.0]);
+        // Batch 1: all active, delta = 20.0.
+        assert_eq!(dynamic[5].vel, [25.0, -5.0]);
+        assert_eq!(dynamic[6].vel, [6.0, -26.0]);
+        assert_eq!(dynamic[11].vel, [31.0, -11.0]);
+
+        // Also test B-only path under multi-threaded resident pool when std is enabled.
+        let pairs_b: [([u32; 4], [u32; 4]); 2] = [
+            (
+                [STATIC_DUMMY_ENCODED; 4],
+                [
+                    encode_dynamic_state(0),
+                    encode_dynamic_state(1),
+                    encode_dynamic_state(2),
+                    encode_dynamic_state(3),
+                ],
+            ),
+            (
+                [STATIC_DUMMY_ENCODED; 4],
+                [
+                    encode_dynamic_state(4),
+                    encode_dynamic_state(5),
+                    STATIC_DUMMY_ENCODED,
+                    STATIC_DUMMY_ENCODED,
+                ],
+            ),
+        ];
+        let mut read_mut = vec![SplitState::default(); dynamic.len() + 1];
+        let proof_b = verifier
+            .verify_into_batch_view(dynamic.len(), read_mut.len(), &pairs_b)
+            .unwrap();
+        let mut budgets = vec![(); dynamic.len()];
+        let mut s0 = [1.0f32, 2.0f32];
+        #[cfg(feature = "std")]
+        let sched = crate::scheduler::ResidentThreadPool::new(2);
+        #[cfg(not(feature = "std"))]
+        let sched = crate::scheduler::InlineScheduler;
+        run_solver_gang(
+            GangSlices {
+                states: &mut dynamic,
+                read: &mut read_mut,
+                budgets: &mut budgets,
+                s0: &mut s0,
+                s1: &mut [(); 0],
+                s2: &mut [(); 0],
+                extra: &mut (),
+            },
+            &sched,
+            |gang| {
+                gang.for_each_color_s0(0..2, &proof_b, 6, 1, 4, |mut slice| {
+                    slice.for_each_batch_b_only_io(|delta, mut b| {
+                        let mut v0 = [0.0f32; 4];
+                        b.visit(|i, st| v0[i] = st.vel[0]);
+                        b.scatter_all_with(|i, st| st.vel[0] = v0[i] + *delta);
+                    });
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(dynamic[0].vel[0], 11.0);
+        assert_eq!(dynamic[2].vel[0], 3.0);
+        assert_eq!(dynamic[4].vel[0], 6.0);
+        assert_eq!(dynamic[5].vel[0], 27.0);
+        for (i, st) in dynamic.iter().enumerate() {
+            assert_eq!(st.pose_sentinel, 0xDEAD_BEEF_0000_0000 | (i as u64));
         }
     }
 }

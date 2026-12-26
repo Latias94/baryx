@@ -363,6 +363,30 @@ impl Row {
     }
 }
 impl<P: WorldPos3> World3dCore<P> {
+    /// Sets a persistent world-space external wrench (moment and force about the moving link
+    /// origin) on an articulation link in O(1) time without invalidating the ABA cache,
+    /// recomputing AABBs, or dirtying spatial queries.
+    ///
+    /// Wakes a sleeping tree if the wrench changes or is non-zero.
+    pub fn set_articulation_link_external_wrench(
+        &mut self,
+        link: ArticulationLinkId,
+        wrench: SpatialVec6,
+    ) -> Res {
+        let e = self.s.trees.get_mut(link.0)?;
+        let prev = e
+            .tree
+            .links
+            .get(link.1)
+            .ok_or(PhysicsError::InvalidHandle)?
+            .wrench;
+        e.tree.set_external_wrench(link.1, wrench)?;
+        let next = e.tree.links[link.1].wrench;
+        if next != prev || next.linear != Vec3::ZERO || next.angular != Vec3::ZERO {
+            e.wake();
+        }
+        Ok(())
+    }
     pub(in crate::world) fn preflight_trees(&mut self, dt: f32) -> Res {
         self.s.trees.late.clear();
         let cfg = self.s.config;

@@ -15,6 +15,7 @@ impl Joint {
         s: Softness,
     ) {
         let warm = matches!(phase, Phase::Warm);
+        let cache_ok = self.st_cache.valid && self.st_cache.h == h;
         let relative = qa.inv_mul(if qa.dot(qb) < 0. { -qb } else { qb });
         let (q_swing, q_twist) = decompose_swing_twist_x(relative);
         let twist_to_world = qa * q_swing;
@@ -37,7 +38,11 @@ impl Joint {
                 } else {
                     let den = axis_x.dot(angular_k.mul_vec3(axis_x));
                     if den > 1e-20 && den.is_finite() {
-                        let (sm, cfm) = m.twist.coefficients(h);
+                        let (sm, cfm) = if cache_ok {
+                            (self.st_cache.twist_soft, self.st_cache.twist_cfm)
+                        } else {
+                            m.twist.coefficients(h)
+                        };
                         let old = self.angular.x;
                         let w_err = (b.state.ang_vel - a.state.ang_vel) - w_target;
                         let v = axis_x.dot(w_err);
@@ -65,7 +70,11 @@ impl Joint {
                 } else {
                     let ky = angular_k.mul_vec3(axis_y);
                     let kz = angular_k.mul_vec3(axis_z);
-                    let (sm, cfm) = m.swing.coefficients(h);
+                    let (sm, cfm) = if cache_ok {
+                        (self.st_cache.swing_soft, self.st_cache.swing_cfm)
+                    } else {
+                        m.swing.coefficients(h)
+                    };
                     let mass = crate::mass::solve_spd2(SymMat2 {
                         xx: axis_y.dot(ky) + cfm,
                         xy: axis_z.dot(ky),
@@ -153,8 +162,11 @@ impl Joint {
             self.rows[1] = 0.0;
         } else {
             self.rows[1] = 0.0;
-            let a_el = sin(ay_max * 0.5);
-            let b_el = sin(az_max * 0.5);
+            let (a_el, b_el) = if cache_ok {
+                (self.st_cache.a_el, self.st_cache.b_el)
+            } else {
+                (sin(ay_max * 0.5), sin(az_max * 0.5))
+            };
             let px = q_swing.y;
             let py = q_swing.z;
             let nx = px / a_el;
@@ -164,7 +176,7 @@ impl Joint {
                 let (cx, cy) = ellipse_closest_point(a_el, b_el, px, py);
                 let cw = sqrt_f32(max_f32(0.0, 1.0 - cx * cx - cy * cy));
                 let q_clamped = Quat::from_xyzw(0.0, cx, cy, cw).normalize();
-                let cur_x = twist_to_world.rotate(Vec3::X);
+                let cur_x = axis_x;
                 let des_x = (qa * q_clamped).rotate(Vec3::X);
                 let cross = des_x.cross(cur_x);
                 let sin_err = cross.length();

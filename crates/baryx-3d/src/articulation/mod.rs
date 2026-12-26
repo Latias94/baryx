@@ -363,10 +363,11 @@ impl ArticulationTree {
     }
     /// Sets a persistent world-space force and moment about the moving link origin.
     pub fn set_external_wrench(&mut self, link: usize, wrench: SpatialVec6) -> Checked<()> {
-        Arc::make_mut(&mut self.links)
-            .get_mut(link)
-            .ok_or(PhysicsError::InvalidHandle)?
-            .wrench = wrench.checked()?;
+        let cur = self.links.get(link).ok_or(PhysicsError::InvalidHandle)?;
+        let checked = wrench.checked()?;
+        if cur.wrench != checked {
+            Arc::make_mut(&mut self.links)[link].wrench = checked;
+        }
         Ok(())
     }
 }

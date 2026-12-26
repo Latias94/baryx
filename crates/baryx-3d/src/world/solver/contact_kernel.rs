@@ -106,6 +106,13 @@ pub(super) struct Sweep<S: Simd> {
     pub(super) si: X<S>,
     pub(super) limit: X<S>,
 }
+pub(super) struct SweepRow<S: Simd> {
+    pub(super) diag: X<S>,
+    pub(super) rhs: X<S>,
+    pub(super) ra: V<S>,
+    pub(super) rb: V<S>,
+    pub(super) gap: X<S>,
+}
 impl<S: Simd> Sweep<S> {
     #[inline(always)]
     pub(super) fn update_push(
@@ -177,7 +184,7 @@ impl<S: Simd> Sweep<S> {
         old: X<S>,
         other: X<S>,
         relax: bool,
-    ) -> (X<S>, X<S>, V<S>, V<S>) {
+    ) -> SweepRow<S> {
         let s = self.h.0;
         let z = X::splat(s, 0.);
         let (x, y) = p.arms(s);
@@ -203,7 +210,13 @@ impl<S: Simd> Sweep<S> {
             let k_scale = inv_mass.when(inv_mass.gt(z), diag * X::splat(s, 0.25));
             (diag + z.when(spec, k_scale * ratio)).when(active_row, z)
         };
-        (diag_eff, rhs.when(active_row, z), x, y)
+        SweepRow {
+            diag: diag_eff,
+            rhs: rhs.when(active_row, z),
+            ra: x,
+            rb: y,
+            gap: d,
+        }
     }
 }
 #[inline(always)]
@@ -306,6 +319,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
     h: X<S>,
     cfg: SolverConfig,
     active: &[bool; W],
+    all_active: bool,
     pose: bool,
 ) {
     let z = X::splat(s, 0.);
@@ -514,11 +528,6 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
             db,
             base,
         };
-        let paired = if c.has_paired {
-            c.paired.read(s).gt(z)
-        } else {
-            z.gt(one)
-        };
         // A symmetric four-point support must not acquire a torque from
         // the order of its corners in this final projection.
         let mut balanced = z.gt(one);
@@ -539,28 +548,75 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
             }
             let k = a.normal_inv_mass(b, n);
             let hit = s.mask_and(balanced, s.mask_and(z.gt(speed), k.gt(z)));
-            let dp = (-speed / k.when(hit, one)).when(hit, z);
-            a.impulse_pair_masked(b, ra, rb, n * dp, hit);
-        }
-        for k in 0..count {
-            let (x, y) = c.points[k].arms(s);
-            let d = gap.at(x, y);
-            let v_rel = n.dot(a.rel_vel(b, x, y));
-            let live = c.count.read(s).gt(X::splat(s, k as f32));
-            let raw = c.points[k].mass.read(s);
-            let m = if c.has_paired {
-                let inv_diag = (one / raw.when(raw.gt(z), one)).when(raw.gt(z), z);
-                inv_diag.when(paired, raw)
-            } else {
-                raw
-            };
-            let hit = s.mask_and(
-                s.mask_and(live, s.mask_not(balanced)),
-                s.mask_and(s.mask_not(d.gt(z)), s.mask_and(z.gt(v_rel), m.gt(z))),
-            );
             if s.any_true(hit) {
-                let dp = (-(m * v_rel)).max(z).when(hit, z).flush();
-                a.impulse_pair_masked(b, x, y, n * dp, hit);
+                let dp = (-speed / k.when(hit, one)).when(hit, z);
+                a.impulse_pair_masked(b, ra, rb, n * dp, hit);
+            }
+        }
+        let all_balanced =
+            c.has_balanced && !s.any_true(s.mask_and(c.count.read(s).gt(z), s.mask_not(balanced)));
+        if !all_balanced {
+            let paired = if c.has_paired {
+                c.paired.read(s).gt(z)
+            } else {
+                z.gt(one)
+            };
+            if c.has_paired {
+                let block = s.mask_and(paired, s.mask_not(balanced));
+                if s.any_true(block) {
+                    for k in [0, 2] {
+                        let (x0, y0) = c.points[k].arms(s);
+                        let (x1, y1) = c.points[k + 1].arms(s);
+                        let d0 = gap.at(x0, y0);
+                        let d1 = gap.at(x1, y1);
+                        let v0 = n.dot(a.rel_vel(b, x0, y0));
+                        let v1 = n.dot(a.rel_vel(b, x1, y1));
+                        let diag0 = c.points[k].mass.read(s);
+                        let diag1 = c.points[k + 1].mass.read(s);
+                        let act0 = s.mask_and(block, s.mask_and(s.mask_not(d0.gt(z)), diag0.gt(z)));
+                        let act1 = s.mask_and(block, s.mask_and(s.mask_not(d1.gt(z)), diag1.gt(z)));
+                        let hit = s.mask_or(s.mask_and(act0, z.gt(v0)), s.mask_and(act1, z.gt(v1)));
+                        if s.any_true(hit) {
+                            let cross = c.coupling[k / 2].read(s).when(s.mask_and(act0, act1), z);
+                            let [l0, l1] = normal_block(
+                                s,
+                                diag0.when(act0, z),
+                                cross,
+                                diag1.when(act1, z),
+                                (-v0).when(act0, z),
+                                (-v1).when(act1, z),
+                            );
+                            let u = l0.when(block, z);
+                            let v = l1.when(block, z);
+                            a.impulse_block(b, n * (u + v), x0 * u + x1 * v, y0 * u + y1 * v, n);
+                        }
+                    }
+                }
+            }
+            let point_mask = if c.has_paired {
+                s.mask_and(
+                    c.count.read(s).gt(z),
+                    s.mask_and(s.mask_not(paired), s.mask_not(balanced)),
+                )
+            } else {
+                s.mask_and(c.count.read(s).gt(z), s.mask_not(balanced))
+            };
+            if !c.has_paired || s.any_true(point_mask) {
+                for k in 0..count {
+                    let (x, y) = c.points[k].arms(s);
+                    let d = gap.at(x, y);
+                    let v_rel = n.dot(a.rel_vel(b, x, y));
+                    let live = s.mask_and(point_mask, c.count.read(s).gt(X::splat(s, k as f32)));
+                    let m = c.points[k].mass.read(s);
+                    let hit = s.mask_and(
+                        live,
+                        s.mask_and(s.mask_not(d.gt(z)), s.mask_and(z.gt(v_rel), m.gt(z))),
+                    );
+                    if s.any_true(hit) {
+                        let dp = (-(m * v_rel)).max(z).when(hit, z).flush();
+                        a.impulse_pair_masked(b, x, y, n * dp, hit);
+                    }
+                }
             }
         }
         // Clear propagated-bounce-only friction warm cache after Relax so velocities retain the
@@ -729,7 +785,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
         let (x, y) = c.points[0].arms(s);
         speed = n.dot(a.rel_vel(b, x, y));
         d = gap.at(x, y);
-        for (k, &l) in lambda.iter().enumerate().take(count) {
+        for (k, &l) in lambda.iter().enumerate().take(count).skip(1) {
             let (x, y) = c.points[k].arms(s);
             let v = n.dot(a.rel_vel(b, x, y));
             uniform = s.mask_and(uniform, s.mask_and(v.eq(speed), gap.at(x, y).eq(d)));
@@ -804,7 +860,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
                 for k in [0, 2] {
                     let cross = c.coupling[k / 2].read(s);
                     // Both rows see the same pre-impulse velocities.
-                    let (xx, r, x0, y0) = sweep.row(
+                    let row0 = sweep.row(
                         &c.points[k],
                         &gap,
                         a,
@@ -818,7 +874,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
                         lambda[k + 1],
                         relax,
                     );
-                    let (yy, t, x1, y1) = sweep.row(
+                    let row1 = sweep.row(
                         &c.points[k + 1],
                         &gap,
                         a,
@@ -832,25 +888,30 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
                         lambda[k],
                         relax,
                     );
-                    let [mut l0, mut l1] = normal_block(s, xx, cross, yy, r, t);
+                    let [mut l0, mut l1] =
+                        normal_block(s, row0.diag, cross, row1.diag, row0.rhs, row1.rhs);
                     if relax {
                         let tol = X::splat(s, 1e-4);
-                        let d0 = gap.at(x0, y0);
-                        let d1 = gap.at(x1, y1);
                         let engaged0 = s.mask_or(
-                            s.mask_not(d0.gt(z)),
-                            s.mask_and(lambda[k].gt(z), s.mask_not(d0.gt(tol))),
+                            s.mask_not(row0.gap.gt(z)),
+                            s.mask_and(lambda[k].gt(z), s.mask_not(row0.gap.gt(tol))),
                         );
                         let engaged1 = s.mask_or(
-                            s.mask_not(d1.gt(z)),
-                            s.mask_and(lambda[k + 1].gt(z), s.mask_not(d1.gt(tol))),
+                            s.mask_not(row1.gap.gt(z)),
+                            s.mask_and(lambda[k + 1].gt(z), s.mask_not(row1.gap.gt(tol))),
                         );
                         l0 = l0.when(engaged0, l0.min(lambda[k]));
                         l1 = l1.when(engaged1, l1.min(lambda[k + 1]));
                     }
                     let u = (l0 - lambda[k]).when(block, z);
                     let v = (l1 - lambda[k + 1]).when(block, z);
-                    a.impulse_block(b, n * (u + v), x0 * u + x1 * v, y0 * u + y1 * v, n);
+                    a.impulse_block(
+                        b,
+                        n * (u + v),
+                        row0.ra * u + row1.ra * v,
+                        row0.rb * u + row1.rb * v,
+                        n,
+                    );
                     lambda[k] = l0.when(block, lambda[k]);
                     lambda[k + 1] = l1.when(block, lambda[k + 1]);
                 }
@@ -885,10 +946,6 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
     for l in lambda {
         load = load + l;
     }
-    let values = lambda.map(
-        #[inline(always)]
-        |l| l.lanes::<W>(),
-    );
     // Only witnesses that reached the surface at the integrated pose
     // contribute to Hit or restitution. Keep the warm cache independent.
     let mut compression = z;
@@ -905,22 +962,44 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
             );
             compression = compression + z.when(separated, *l);
             let inc = cold.incoming[k].read(s);
-            let eligible = z.when(separated, inc).lanes::<W>();
-            for (i, &live) in active.iter().enumerate() {
-                if live {
-                    cold.incoming[k].0[i] = eligible[i];
+            let next_inc = z.when(separated, inc);
+            if all_active {
+                cold.incoming[k].store(s, next_inc);
+            } else {
+                let eligible = next_inc.lanes::<W>();
+                for (i, &live) in active.iter().enumerate() {
+                    if live {
+                        cold.incoming[k].0[i] = eligible[i];
+                    }
                 }
             }
         }
     }
-    let loads = compression.lanes::<W>();
-    for i in 0..W {
-        if active[i] {
-            for (k, v) in values.iter().enumerate() {
-                c.points[k].lambda.0[i] = v[i];
-            }
-            if relax {
-                c.peak.0[i] = max_f32(c.peak.0[i], loads[i]);
+    if all_active {
+        for (k, &l) in lambda.iter().enumerate().take(count) {
+            c.points[k].lambda.store(s, l);
+        }
+        if relax && c.any_measure {
+            c.peak.store(s, c.peak.read(s).max(compression));
+        }
+    } else {
+        let values = lambda.map(
+            #[inline(always)]
+            |l| l.lanes::<W>(),
+        );
+        let loads = if relax && c.any_measure {
+            compression.lanes::<W>()
+        } else {
+            [0.0; W]
+        };
+        for i in 0..W {
+            if active[i] {
+                for (k, v) in values.iter().enumerate().take(count) {
+                    c.points[k].lambda.0[i] = v[i];
+                }
+                if relax && c.any_measure {
+                    c.peak.0[i] = max_f32(c.peak.0[i], loads[i]);
+                }
             }
         }
     }
@@ -949,12 +1028,17 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
             let v = n.cross(u).flush();
             let dt = (u * (nx - tx) + v * (ny - ty)).flush();
             a.impulse_pair_masked(b, ra, rb, dt, t_changed);
-            let nx_l = nx.lanes::<W>();
-            let ny_l = ny.lanes::<W>();
-            for i in 0..W {
-                if active[i] {
-                    c.tangent_u.0[i] = nx_l[i];
-                    c.tangent_v.0[i] = ny_l[i];
+            if all_active {
+                c.tangent_u.store(s, nx);
+                c.tangent_v.store(s, ny);
+            } else {
+                let nx_l = nx.lanes::<W>();
+                let ny_l = ny.lanes::<W>();
+                for i in 0..W {
+                    if active[i] {
+                        c.tangent_u.0[i] = nx_l[i];
+                        c.tangent_v.0[i] = ny_l[i];
+                    }
                 }
             }
         }
@@ -980,10 +1064,14 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
             let tw_changed = s.mask_not(twist.eq(spin));
             if s.any_true(tw_changed) {
                 a.impulse_torque_masked(b, n * (twist - spin), tw_changed);
-                let tw_l = twist.lanes::<W>();
-                for i in 0..W {
-                    if active[i] {
-                        c.spin.0[i] = tw_l[i];
+                if all_active {
+                    c.spin.store(s, twist);
+                } else {
+                    let tw_l = twist.lanes::<W>();
+                    for i in 0..W {
+                        if active[i] {
+                            c.spin.0[i] = tw_l[i];
+                        }
                     }
                 }
             }
@@ -1000,10 +1088,14 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
         let roll_cap = friction_limit(load, cold.rolling.read(s));
         let (r, _) = plane_retract(u, v, roll, roll_cap, false);
         a.impulse_torque(b, r - roll);
-        let r = r.lanes::<W>();
-        for i in 0..W {
-            if active[i] {
-                cold.roll.set(i, r[i]);
+        if all_active {
+            cold.roll.store(s, r);
+        } else {
+            let r = r.lanes::<W>();
+            for i in 0..W {
+                if active[i] {
+                    cold.roll.set(i, r[i]);
+                }
             }
         }
         return;
@@ -1027,13 +1119,18 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
     let (nx, ny, remaining, _) = plane_clamp_uv(trial_x, trial_y, slide_cap, c.resistance);
     let dt = (u * (nx - tx) + v * (ny - ty)).flush();
     a.impulse_pair(b, ra, rb, dt);
-    let nx_l = nx.lanes::<W>();
-    let ny_l = ny.lanes::<W>();
     if !c.resistance {
-        for i in 0..W {
-            if active[i] {
-                c.tangent_u.0[i] = nx_l[i];
-                c.tangent_v.0[i] = ny_l[i];
+        if all_active {
+            c.tangent_u.store(s, nx);
+            c.tangent_v.store(s, ny);
+        } else {
+            let nx_l = nx.lanes::<W>();
+            let ny_l = ny.lanes::<W>();
+            for i in 0..W {
+                if active[i] {
+                    c.tangent_u.0[i] = nx_l[i];
+                    c.tangent_v.0[i] = ny_l[i];
+                }
             }
         }
         return;
@@ -1062,13 +1159,21 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
     let trial = spin - c.spin_mass.read(s) * n.dot(rel_w);
     let twist = trial.min(cap).max(-cap).flush();
     a.impulse_torque(b, n * (twist - spin));
-    let twist_l = twist.lanes::<W>();
     if !c.has_rolling {
-        for i in 0..W {
-            if active[i] {
-                c.tangent_u.0[i] = nx_l[i];
-                c.tangent_v.0[i] = ny_l[i];
-                c.spin.0[i] = twist_l[i];
+        if all_active {
+            c.tangent_u.store(s, nx);
+            c.tangent_v.store(s, ny);
+            c.spin.store(s, twist);
+        } else {
+            let nx_l = nx.lanes::<W>();
+            let ny_l = ny.lanes::<W>();
+            let twist_l = twist.lanes::<W>();
+            for i in 0..W {
+                if active[i] {
+                    c.tangent_u.0[i] = nx_l[i];
+                    c.tangent_v.0[i] = ny_l[i];
+                    c.spin.0[i] = twist_l[i];
+                }
             }
         }
         return;
@@ -1092,13 +1197,23 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
         false,
     );
     a.impulse_torque(b, r - roll);
-    let r = r.lanes::<W>();
-    for i in 0..W {
-        if active[i] {
-            c.tangent_u.0[i] = nx_l[i];
-            c.tangent_v.0[i] = ny_l[i];
-            c.spin.0[i] = twist_l[i];
-            cold.roll.set(i, r[i]);
+    if all_active {
+        c.tangent_u.store(s, nx);
+        c.tangent_v.store(s, ny);
+        c.spin.store(s, twist);
+        cold.roll.store(s, r);
+    } else {
+        let nx_l = nx.lanes::<W>();
+        let ny_l = ny.lanes::<W>();
+        let twist_l = twist.lanes::<W>();
+        let r = r.lanes::<W>();
+        for i in 0..W {
+            if active[i] {
+                c.tangent_u.0[i] = nx_l[i];
+                c.tangent_v.0[i] = ny_l[i];
+                c.spin.0[i] = twist_l[i];
+                cold.roll.set(i, r[i]);
+            }
         }
     }
 }

@@ -12,6 +12,10 @@ pub(super) struct LimitRow {
     pub(super) hi: f64,
     pub(super) lambda: Six,
     pub(super) k: [[f64; 3]; 3],
+    pub(super) eig: [f64; 3],
+    pub(super) inv_eig: [f64; 3],
+    pub(super) q: [[f64; 3]; 3],
+    pub(super) eig_valid: bool,
 }
 impl LimitRow {
     pub(super) fn scalar(axis: Six, lo: f64, hi: f64) -> Self {
@@ -31,6 +35,100 @@ impl LimitRow {
             ..Self::default()
         }
     }
+    pub(super) fn factor_3x3(&mut self) {
+        self.eig_valid = false;
+        let mut a = self.k;
+        for (i, row) in a.iter_mut().enumerate() {
+            row[i] += self.compliance;
+        }
+        // Symmetrize off-diagonals and validate finite positive diagonal entries.
+        for i in 0..3 {
+            if !a[i][i].is_finite() || a[i][i] <= 0.0 {
+                return;
+            }
+            for j in (i + 1)..3 {
+                if !a[i][j].is_finite() || !a[j][i].is_finite() {
+                    return;
+                }
+                let sym = 0.5 * (a[i][j] + a[j][i]);
+                a[i][j] = sym;
+                a[j][i] = sym;
+            }
+        }
+        // Check equilibrated positive-definiteness (matching SpatialMat6::inverse(3)).
+        let s0 = 1.0 / sqrt_f64(a[0][0]);
+        let s1 = 1.0 / sqrt_f64(a[1][1]);
+        let s2 = 1.0 / sqrt_f64(a[2][2]);
+        let e01 = a[0][1] * s0 * s1;
+        let e02 = a[0][2] * s0 * s2;
+        let e12 = a[1][2] * s1 * s2;
+        let min_tol = 64.0 * f64::EPSILON;
+        if 1.0 - e01 * e01 <= min_tol || 1.0 - e02 * e02 <= min_tol || 1.0 - e12 * e12 <= min_tol {
+            return;
+        }
+        let eq_det = 1.0 + 2.0 * e01 * e02 * e12 - e01 * e01 - e02 * e02 - e12 * e12;
+        if !eq_det.is_finite() || eq_det <= min_tol {
+            return;
+        }
+        // 3x3 symmetric Jacobi eigendecomposition: A = Q * diag(eig) * Q^T.
+        let mut q = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        const PAIRS: [(usize, usize); 3] = [(0, 1), (0, 2), (1, 2)];
+        for _ in 0..16 {
+            let mut rotated = false;
+            for (p, r) in PAIRS {
+                let apr = a[p][r];
+                let scale = sqrt_f64(abs_f64(a[p][p] * a[r][r]));
+                if abs_f64(apr) <= 1e-15 * scale {
+                    continue;
+                }
+                rotated = true;
+                let tau = (a[r][r] - a[p][p]) / (2.0 * apr);
+                let t = if abs_f64(tau) > 1e100 {
+                    0.5 / tau
+                } else if tau >= 0.0 {
+                    1.0 / (tau + sqrt_f64(1.0 + tau * tau))
+                } else {
+                    -1.0 / (-tau + sqrt_f64(1.0 + tau * tau))
+                };
+                let c = 1.0 / sqrt_f64(1.0 + t * t);
+                let s = t * c;
+                let app = a[p][p];
+                let arr = a[r][r];
+                a[p][p] = app - t * apr;
+                a[r][r] = arr + t * apr;
+                a[p][r] = 0.0;
+                a[r][p] = 0.0;
+                let k = 3 - p - r;
+                let apk = a[p][k];
+                let ark = a[r][k];
+                a[p][k] = c * apk - s * ark;
+                a[k][p] = a[p][k];
+                a[r][k] = s * apk + c * ark;
+                a[k][r] = a[r][k];
+                for row in &mut q {
+                    let qp = row[p];
+                    let qr = row[r];
+                    row[p] = c * qp - s * qr;
+                    row[r] = s * qp + c * qr;
+                }
+            }
+            if !rotated {
+                break;
+            }
+        }
+        let eig = [a[0][0], a[1][1], a[2][2]];
+        if !eig.iter().all(|&v| v.is_finite() && v > 0.0) {
+            return;
+        }
+        let inv_eig = [1.0 / eig[0], 1.0 / eig[1], 1.0 / eig[2]];
+        if !inv_eig.iter().all(|&v| v.is_finite()) {
+            return;
+        }
+        self.eig = eig;
+        self.inv_eig = inv_eig;
+        self.q = q;
+        self.eig_valid = true;
+    }
     pub(super) fn update(&mut self, velocity: Six) -> Checked<(Six, f64)> {
         if self.axis != ZERO {
             let k = self.k[0][0] + self.compliance;
@@ -44,46 +142,96 @@ impl LimitRow {
             self.lambda[0] = new;
             return Ok((self.axis.map(|x| x * delta), abs_f64(delta) * k));
         }
-        // The constrained minimizer solves (K + mu I) lambda = b. The
-        // norm decreases monotonically in mu, even for a tilted inertia.
-        let mut k = SpatialMat6::default();
+        if !self.eig_valid {
+            return Err(INVALID);
+        }
+        // The constrained minimizer solves (K + (compliance + mu) I) lambda = b.
+        // In the eigenbasis of M = K + compliance I = Q diag(eig) Q^T, y_i = c_i / (eig_i + mu).
+        let lam = [self.lambda[0], self.lambda[1], self.lambda[2]];
+        let mut rhs = [0.0; 3];
         for i in 0..3 {
-            k.0[i][..3].copy_from_slice(&self.k[i]);
+            let k_lam = self.k[i][0] * lam[0] + self.k[i][1] * lam[1] + self.k[i][2] * lam[2];
+            rhs[i] = k_lam + self.target[i] - velocity[i];
         }
-        let mut rhs = k.mul(self.lambda);
-        add_scaled(&mut rhs, self.target, 1.);
-        add_scaled(&mut rhs, velocity, -1.);
-        for (i, row) in k.0.iter_mut().enumerate().take(3) {
-            row[i] += self.compliance;
-        }
-        let solve = |shift: f64| -> Checked<Six> {
-            let mut d = k;
-            for (i, row) in d.0.iter_mut().enumerate().take(3) {
-                row[i] += shift;
-            }
-            Ok(d.inverse(3)?.mul(rhs))
-        };
+        let q = &self.q;
+        let c_eig = [
+            q[0][0] * rhs[0] + q[1][0] * rhs[1] + q[2][0] * rhs[2],
+            q[0][1] * rhs[0] + q[1][1] * rhs[1] + q[2][1] * rhs[2],
+            q[0][2] * rhs[0] + q[1][2] * rhs[1] + q[2][2] * rhs[2],
+        ];
+        let mut y = [
+            c_eig[0] * self.inv_eig[0],
+            c_eig[1] * self.inv_eig[1],
+            c_eig[2] * self.inv_eig[2],
+        ];
         let cap = self.hi;
-        let mut next = solve(0.)?;
-        if dot(next, next) > cap * cap {
-            let mut lo = 0.;
-            let mut hi = sqrt_f64(dot(rhs, rhs)) / cap;
-            for _ in 0..48 {
-                let mid = (lo + hi) * 0.5;
-                let x = solve(mid)?;
-                if dot(x, x) > cap * cap {
-                    lo = mid;
-                } else {
-                    hi = mid;
+        let norm_sq = y[0] * y[0] + y[1] * y[1] + y[2] * y[2];
+        if norm_sq > cap * cap {
+            if cap <= 0.0 {
+                y = [0.0; 3];
+            } else {
+                // Solve phi(mu) = 1 / ||y(mu)|| - 1 / cap = 0 (strictly increasing, concave
+                // on [0, inf)) via safeguarded More-Sorensen Newton iterations.
+                let r_c = sqrt_f64(c_eig[0] * c_eig[0] + c_eig[1] * c_eig[1] + c_eig[2] * c_eig[2]);
+                let l_min = min_f64(self.eig[0], min_f64(self.eig[1], self.eig[2]));
+                let l_max = max_f64(self.eig[0], max_f64(self.eig[1], self.eig[2]));
+                let mut lo = max_f64(0.0, r_c / cap - l_max);
+                let mut hi = max_f64(lo, r_c / cap - l_min);
+                let mut mu = lo;
+                for _ in 0..24 {
+                    let mut s2 = 0.0;
+                    let mut s3 = 0.0;
+                    for i in 0..3 {
+                        let d = self.eig[i] + mu;
+                        let yi = c_eig[i] / d;
+                        y[i] = yi;
+                        let yi2 = yi * yi;
+                        s2 += yi2;
+                        s3 += yi2 / d;
+                    }
+                    let r = sqrt_f64(s2);
+                    if abs_f64(r - cap) <= 1e-14 * cap || hi - lo <= 1e-15 * max_f64(1.0, hi) {
+                        break;
+                    }
+                    if r > cap {
+                        lo = mu;
+                    } else {
+                        hi = mu;
+                    }
+                    let step = if s3 > 0.0 {
+                        (s2 / s3) * ((r - cap) / cap)
+                    } else {
+                        0.0
+                    };
+                    let cand = mu + step;
+                    mu = if cand > lo && cand < hi {
+                        cand
+                    } else {
+                        0.5 * (lo + hi)
+                    };
+                }
+                for i in 0..3 {
+                    y[i] = c_eig[i] / (self.eig[i] + mu);
                 }
             }
-            next = solve(hi)?;
         }
-        let mut delta = next;
-        add_scaled(&mut delta, self.lambda, -1.);
-        self.lambda = next;
-        let change = k.mul(delta);
-        Ok((delta, sqrt_f64(dot(change, change))))
+        let next3 = [
+            q[0][0] * y[0] + q[0][1] * y[1] + q[0][2] * y[2],
+            q[1][0] * y[0] + q[1][1] * y[1] + q[1][2] * y[2],
+            q[2][0] * y[0] + q[2][1] * y[1] + q[2][2] * y[2],
+        ];
+        let delta3 = [next3[0] - lam[0], next3[1] - lam[1], next3[2] - lam[2]];
+        self.lambda = [next3[0], next3[1], next3[2], 0.0, 0.0, 0.0];
+        let mut change_sq = 0.0;
+        for i in 0..3 {
+            let ci = self.k[i][0] * delta3[0]
+                + self.k[i][1] * delta3[1]
+                + self.k[i][2] * delta3[2]
+                + self.compliance * delta3[i];
+            change_sq += ci * ci;
+        }
+        let delta = [delta3[0], delta3[1], delta3[2], 0.0, 0.0, 0.0];
+        Ok((delta, sqrt_f64(change_sq)))
     }
 }
 
@@ -540,6 +688,7 @@ impl ArticulationTree {
                         }
                         self.limit_rows[idx].k[j] = col;
                     }
+                    self.limit_rows[idx].factor_3x3();
                 }
             }
         }
@@ -635,5 +784,100 @@ impl ArticulationTree {
             self.next[i].refresh_velocity(l, parent)?;
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod secular_tests {
+    use super::*;
+
+    #[test]
+    fn eigen_secular_matches_direct_inverse_bisection_on_tilted_spd_matrices() {
+        // Anisotropic tilted 3x3 SPD matrices across varied condition numbers and caps.
+        let cases = [
+            (
+                [[2.5, 0.7, -0.4], [0.7, 1.3, 0.5], [-0.4, 0.5, 3.8]],
+                0.0,
+                [4.2, -3.1, 2.7],
+                0.8,
+            ),
+            (
+                [[10.0, 2.5, -1.5], [2.5, 0.9, 0.3], [-1.5, 0.3, 4.0]],
+                0.05,
+                [-12.0, 5.0, 9.0],
+                1.5,
+            ),
+            (
+                [[1.0, 0.0, 0.0], [0.0, 1e-6, 0.0], [0.0, 0.0, 1.0]],
+                0.0,
+                [0.2, 0.01, -0.3],
+                10.0,
+            ),
+        ];
+        for (k, compliance, target3, cap) in cases {
+            let mut row = LimitRow::bounded(1, 3, cap);
+            row.k = k;
+            row.compliance = compliance;
+            row.target = [target3[0], target3[1], target3[2], 0.0, 0.0, 0.0];
+            row.factor_3x3();
+            assert!(row.eig_valid);
+            let vel = [0.5, -0.2, 0.1, 0.0, 0.0, 0.0];
+            let (delta, err) = row.update(vel).unwrap();
+
+            // Reference: direct SpatialMat6::inverse(3) + 60-step bisection.
+            let mut km = SpatialMat6::default();
+            for i in 0..3 {
+                km.0[i][..3].copy_from_slice(&k[i]);
+                km.0[i][i] += compliance;
+            }
+            let rhs = [
+                target3[0] - vel[0],
+                target3[1] - vel[1],
+                target3[2] - vel[2],
+                0.0,
+                0.0,
+                0.0,
+            ];
+            let solve_ref = |shift: f64| -> Six {
+                let mut d = km;
+                for (i, r) in d.0.iter_mut().enumerate().take(3) {
+                    r[i] += shift;
+                }
+                d.inverse(3).unwrap().mul(rhs)
+            };
+            let mut expected = solve_ref(0.0);
+            if dot(expected, expected) > cap * cap {
+                let mut lo = 0.0;
+                let mut hi = sqrt_f64(dot(rhs, rhs)) / cap;
+                for _ in 0..60 {
+                    let mid = 0.5 * (lo + hi);
+                    let x = solve_ref(mid);
+                    if dot(x, x) > cap * cap {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                expected = solve_ref(hi);
+            }
+            for i in 0..3 {
+                assert!(
+                    abs_f64(delta[i] - expected[i]) < 1e-11,
+                    "lane {i} mismatch: got {} expected {}",
+                    delta[i],
+                    expected[i]
+                );
+            }
+            let ref_change = km.mul(expected);
+            let ref_err = sqrt_f64(dot(ref_change, ref_change));
+            assert!(abs_f64(err - ref_err) < 1e-10);
+        }
+
+        // Singular / rank-deficient 3x3 matrix must be rejected cleanly.
+        let mut singular = LimitRow::bounded(1, 3, 1.0);
+        singular.k = [[1.0, 1.0, 0.0], [1.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        singular.factor_3x3();
+        assert!(!singular.eig_valid);
+        assert_eq!(singular.update(ZERO), Err(INVALID));
     }
 }

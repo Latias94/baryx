@@ -111,6 +111,7 @@ impl Contact {
         static_a: bool,
         iso_a: f32,
         iso_b: f32,
+        mode: SimdMode,
     ) {
         let n = self.normal;
         self.base = n.dot(base);
@@ -209,10 +210,25 @@ impl Contact {
             // Measure in-plane lever arm from the contact centroid using the
             // smaller-magnitude endpoint so distant static COMs avoid cancellation.
             let use_a = ra.length_squared() <= rb.length_squared();
-            for p in &mut self.points[..self.count] {
+            let mut sq = [0.0f32; 4];
+            for (k, p) in self.points[..self.count].iter().enumerate() {
                 let d = if use_a { p.ra - ra } else { p.rb - rb };
                 let planar = d - n * n.dot(d);
-                p.arm = sqrt_f32(planar.length_squared());
+                sq[k] = planar.length_squared();
+            }
+            struct Sqrt4([f32; 4]);
+            impl Simd4Dispatch for Sqrt4 {
+                type Output = [f32; 4];
+                #[inline(always)]
+                fn call<S: Simd4>(self, s: S) -> [f32; 4] {
+                    let mut out = [0.0f32; 4];
+                    s.store_f32s(s.sqrt(s.load_f32s(&self.0)), &mut out);
+                    out
+                }
+            }
+            let arms = dispatch_simd4(mode, Sqrt4(sq));
+            for (k, p) in self.points[..self.count].iter_mut().enumerate() {
+                p.arm = arms[k];
             }
         } else if self.count == 1 {
             self.points[0].arm = 0.0;

@@ -20,6 +20,11 @@ impl Joint {
             phase: 0.,
             previous: [Quat::IDENTITY; 2],
             spans: [Vec3::ZERO; 2],
+            cached_arms: [Vec3::ZERO; 2],
+            cached_lin_mass: Vec3::ZERO,
+            cached_inv_i: [SymMat3::ZERO; 2],
+            cached_mass_valid: false,
+            st_cache: SwingTwistCache::default(),
         }
     }
     pub(crate) fn is_soft(&self) -> bool {
@@ -48,12 +53,39 @@ impl Joint {
             || !bounded(self.rb, b.inv_i)
         {
             self.mass = anchor_mass(a, b, self.ra, self.rb);
+            self.cached_arms = [self.ra, self.rb];
+            self.cached_lin_mass = linear;
+            self.cached_inv_i = [a.inv_i, b.inv_i];
+            self.cached_mass_valid = true;
+        } else {
+            self.cached_mass_valid = false;
         }
         if matches!(
             self.kind,
             JointKind3d::Fixed | JointKind3d::Prismatic(..) | JointKind3d::Motor(..)
         ) {
             self.angular_mass = crate::mass::solve_spd3(a.inv_i + b.inv_i);
+        }
+        if let JointKind3d::SwingTwist(st) = self.kind {
+            let (twist_soft, twist_cfm, swing_soft, swing_cfm) = if let Some(m) = st.motor {
+                let (ts, tc) = m.twist.coefficients(h);
+                let (ss, sc) = m.swing.coefficients(h);
+                (ts, tc, ss, sc)
+            } else {
+                (Softness::RIGID, 0.0, Softness::RIGID, 0.0)
+            };
+            self.st_cache = SwingTwistCache {
+                a_el: sin(st.plane_half_cone_angle * 0.5),
+                b_el: sin(st.normal_half_cone_angle * 0.5),
+                twist_soft,
+                twist_cfm,
+                swing_soft,
+                swing_cfm,
+                h,
+                valid: true,
+            };
+        } else {
+            self.st_cache.valid = false;
         }
         self.soft = if self.hertz == 0.0 {
             if matches!(
@@ -93,7 +125,7 @@ impl Joint {
                 joint.linear
             } else {
                 let v = b.velocity_at(rb) - a.velocity_at(ra);
-                let mass = anchor_mass(a, b, ra, rb);
+                let mass = joint.cached_anchor_mass(a, b, ra, rb);
                 let dp = if matches!(phase, Phase::Relax) && !joint.is_soft() {
                     mass.mul_vec3(-v)
                 } else {
@@ -119,6 +151,26 @@ impl Joint {
             solve_linear_anchor(self, a, b);
         }
         self.solve_remaining(a, b, ra, rb, h, phase);
+    }
+    #[inline(always)]
+    fn cached_anchor_mass(&mut self, a: &Rigid, b: &Rigid, ra: Vec3, rb: Vec3) -> SymMat3 {
+        let lin = a.inv_mass + b.inv_mass;
+        if self.cached_mass_valid
+            && self.cached_arms[0] == ra
+            && self.cached_arms[1] == rb
+            && self.cached_lin_mass == lin
+            && self.cached_inv_i[0] == a.inv_i
+            && self.cached_inv_i[1] == b.inv_i
+        {
+            return self.mass;
+        }
+        let m = anchor_mass(a, b, ra, rb);
+        self.mass = m;
+        self.cached_arms = [ra, rb];
+        self.cached_lin_mass = lin;
+        self.cached_inv_i = [a.inv_i, b.inv_i];
+        self.cached_mass_valid = true;
+        m
     }
     // Dynamic increments are bounded. Driven shafts can turn many times per substep.
     pub(crate) fn advance_phase(&mut self, a: &Rigid, b: &Rigid, h: f32) {
@@ -423,7 +475,7 @@ impl Joint {
             let mut p = self.linear;
             let mut l = self.angular;
             if !warm {
-                let mass = anchor_mass(a, b, ra, rb);
+                let mass = self.cached_anchor_mass(a, b, ra, rb);
                 self.linear = bounded(
                     p + mass.mul_vec3(qa.rotate(v) - (b.velocity_at(rb) - a.velocity_at(ra))),
                     f * h,

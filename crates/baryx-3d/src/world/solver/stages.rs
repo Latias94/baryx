@@ -96,11 +96,21 @@ impl<P: WorldPos3> Context<'_, P> {
                     }
                 }
                 for g in groups {
+                    let mut breakable = 0usize;
+                    for b in &mut g.spherical.items[..g.spherical.len] {
+                        breakable += b.breakable_lanes();
+                    }
+                    for b in &mut g.joints.items[..g.joints.len] {
+                        breakable += b.breakable_lanes();
+                    }
+                    if breakable > 0 {
+                        reserve(&mut self.events.broken_joints, breakable)?;
+                    }
                     g.spherical.store(s, self.events, &[])?;
                     g.joints.store(s, self.events, &[])?;
                 }
                 let states = &mut s.sets.awake_set.states;
-                sanitize(states);
+                sanitize_parallel(states, self.scheduler, cfg.min_parallel_color_constraints)?;
                 if cfg.enable_determinism_log {
                     log_state(
                         #[cfg(feature = "articulation")]
@@ -125,6 +135,9 @@ impl<P: WorldPos3> Context<'_, P> {
             self.prepared,
             self.combiners,
         )?;
+        if pack.breakable_count > 0 {
+            reserve(&mut self.events.broken_joints, pack.breakable_count)?;
+        }
         let awake = &mut s.sets.awake_set;
         let read = self.read;
         read.resize(awake.states.len() + 1, Default::default());
@@ -200,11 +213,103 @@ impl<P: WorldPos3> Context<'_, P> {
                                 if let Some(proof) = proof {
                                     let grain = if r.kind == Kind::Spherical { 128 } else { 32 };
                                     match r.kind {
-                                        Kind::Contact => {
-                                            if Pass::$pass == Pass::Finish
-                                                || Pass::$pass == Pass::Propagate
-                                            {
-                                                gang.for_each_color_s0(
+                                        Kind::Contact => match (r.all_static_a, r.all_isotropic) {
+                                            (true, true) => gang.for_each_color_s0(
+                                                r.first..r.end,
+                                                &proof,
+                                                r.count,
+                                                cfg.min_parallel_color_constraints,
+                                                grain,
+                                                |view| {
+                                                    dispatch_simd(
+                                                        level,
+                                                        ContactKernel::<
+                                                            W,
+                                                            { Pass::$pass as u8 },
+                                                            true,
+                                                            true,
+                                                        > {
+                                                            view,
+                                                            step: $step,
+                                                            iter: $iter,
+                                                            cfg,
+                                                        },
+                                                    )
+                                                },
+                                            )?,
+                                            (true, false) => gang.for_each_color_s0(
+                                                r.first..r.end,
+                                                &proof,
+                                                r.count,
+                                                cfg.min_parallel_color_constraints,
+                                                grain,
+                                                |view| {
+                                                    dispatch_simd(
+                                                        level,
+                                                        ContactKernel::<
+                                                            W,
+                                                            { Pass::$pass as u8 },
+                                                            true,
+                                                            false,
+                                                        > {
+                                                            view,
+                                                            step: $step,
+                                                            iter: $iter,
+                                                            cfg,
+                                                        },
+                                                    )
+                                                },
+                                            )?,
+                                            (false, true) => gang.for_each_color_s0(
+                                                r.first..r.end,
+                                                &proof,
+                                                r.count,
+                                                cfg.min_parallel_color_constraints,
+                                                grain,
+                                                |view| {
+                                                    dispatch_simd(
+                                                        level,
+                                                        ContactKernel::<
+                                                            W,
+                                                            { Pass::$pass as u8 },
+                                                            false,
+                                                            true,
+                                                        > {
+                                                            view,
+                                                            step: $step,
+                                                            iter: $iter,
+                                                            cfg,
+                                                        },
+                                                    )
+                                                },
+                                            )?,
+                                            (false, false) => gang.for_each_color_s0(
+                                                r.first..r.end,
+                                                &proof,
+                                                r.count,
+                                                cfg.min_parallel_color_constraints,
+                                                grain,
+                                                |view| {
+                                                    dispatch_simd(
+                                                        level,
+                                                        ContactKernel::<
+                                                            W,
+                                                            { Pass::$pass as u8 },
+                                                            false,
+                                                            false,
+                                                        > {
+                                                            view,
+                                                            step: $step,
+                                                            iter: $iter,
+                                                            cfg,
+                                                        },
+                                                    )
+                                                },
+                                            )?,
+                                        },
+                                        Kind::Spherical => {
+                                            match (r.all_static_a, r.all_isotropic) {
+                                                (true, true) => gang.for_each_color_s1(
                                                     r.first..r.end,
                                                     &proof,
                                                     r.count,
@@ -213,7 +318,76 @@ impl<P: WorldPos3> Context<'_, P> {
                                                     |view| {
                                                         dispatch_simd(
                                                             level,
-                                                            ContactKernel::<
+                                                            SphericalKernel::<
+                                                                W,
+                                                                { Pass::$pass as u8 },
+                                                                true,
+                                                                true,
+                                                            > {
+                                                                view,
+                                                                step: $step,
+                                                                iter: $iter,
+                                                                cfg,
+                                                            },
+                                                        )
+                                                    },
+                                                )?,
+                                                (true, false) => gang.for_each_color_s1(
+                                                    r.first..r.end,
+                                                    &proof,
+                                                    r.count,
+                                                    cfg.min_parallel_color_constraints,
+                                                    grain,
+                                                    |view| {
+                                                        dispatch_simd(
+                                                            level,
+                                                            SphericalKernel::<
+                                                                W,
+                                                                { Pass::$pass as u8 },
+                                                                true,
+                                                                false,
+                                                            > {
+                                                                view,
+                                                                step: $step,
+                                                                iter: $iter,
+                                                                cfg,
+                                                            },
+                                                        )
+                                                    },
+                                                )?,
+                                                (false, true) => gang.for_each_color_s1(
+                                                    r.first..r.end,
+                                                    &proof,
+                                                    r.count,
+                                                    cfg.min_parallel_color_constraints,
+                                                    grain,
+                                                    |view| {
+                                                        dispatch_simd(
+                                                            level,
+                                                            SphericalKernel::<
+                                                                W,
+                                                                { Pass::$pass as u8 },
+                                                                false,
+                                                                true,
+                                                            > {
+                                                                view,
+                                                                step: $step,
+                                                                iter: $iter,
+                                                                cfg,
+                                                            },
+                                                        )
+                                                    },
+                                                )?,
+                                                (false, false) => gang.for_each_color_s1(
+                                                    r.first..r.end,
+                                                    &proof,
+                                                    r.count,
+                                                    cfg.min_parallel_color_constraints,
+                                                    grain,
+                                                    |view| {
+                                                        dispatch_simd(
+                                                            level,
+                                                            SphericalKernel::<
                                                                 W,
                                                                 { Pass::$pass as u8 },
                                                                 false,
@@ -226,123 +400,9 @@ impl<P: WorldPos3> Context<'_, P> {
                                                             },
                                                         )
                                                     },
-                                                )?
-                                            } else {
-                                                match (r.all_static_a, r.all_isotropic) {
-                                                    (true, true) => gang.for_each_color_s0(
-                                                        r.first..r.end,
-                                                        &proof,
-                                                        r.count,
-                                                        cfg.min_parallel_color_constraints,
-                                                        grain,
-                                                        |view| {
-                                                            dispatch_simd(
-                                                                level,
-                                                                ContactKernel::<
-                                                                    W,
-                                                                    { Pass::$pass as u8 },
-                                                                    true,
-                                                                    true,
-                                                                > {
-                                                                    view,
-                                                                    step: $step,
-                                                                    iter: $iter,
-                                                                    cfg,
-                                                                },
-                                                            )
-                                                        },
-                                                    )?,
-                                                    (true, false) => gang.for_each_color_s0(
-                                                        r.first..r.end,
-                                                        &proof,
-                                                        r.count,
-                                                        cfg.min_parallel_color_constraints,
-                                                        grain,
-                                                        |view| {
-                                                            dispatch_simd(
-                                                                level,
-                                                                ContactKernel::<
-                                                                    W,
-                                                                    { Pass::$pass as u8 },
-                                                                    true,
-                                                                    false,
-                                                                > {
-                                                                    view,
-                                                                    step: $step,
-                                                                    iter: $iter,
-                                                                    cfg,
-                                                                },
-                                                            )
-                                                        },
-                                                    )?,
-                                                    (false, true) => gang.for_each_color_s0(
-                                                        r.first..r.end,
-                                                        &proof,
-                                                        r.count,
-                                                        cfg.min_parallel_color_constraints,
-                                                        grain,
-                                                        |view| {
-                                                            dispatch_simd(
-                                                                level,
-                                                                ContactKernel::<
-                                                                    W,
-                                                                    { Pass::$pass as u8 },
-                                                                    false,
-                                                                    true,
-                                                                > {
-                                                                    view,
-                                                                    step: $step,
-                                                                    iter: $iter,
-                                                                    cfg,
-                                                                },
-                                                            )
-                                                        },
-                                                    )?,
-                                                    (false, false) => gang.for_each_color_s0(
-                                                        r.first..r.end,
-                                                        &proof,
-                                                        r.count,
-                                                        cfg.min_parallel_color_constraints,
-                                                        grain,
-                                                        |view| {
-                                                            dispatch_simd(
-                                                                level,
-                                                                ContactKernel::<
-                                                                    W,
-                                                                    { Pass::$pass as u8 },
-                                                                    false,
-                                                                    false,
-                                                                > {
-                                                                    view,
-                                                                    step: $step,
-                                                                    iter: $iter,
-                                                                    cfg,
-                                                                },
-                                                            )
-                                                        },
-                                                    )?,
-                                                }
+                                                )?,
                                             }
                                         }
-                                        Kind::Spherical => gang.for_each_color_s1(
-                                            r.first..r.end,
-                                            &proof,
-                                            r.count,
-                                            cfg.min_parallel_color_constraints,
-                                            grain,
-                                            |view| {
-                                                dispatch_simd(
-                                                    level,
-                                                    Kernel::<W, Anchors<W>, { Pass::$pass as u8 }> {
-                                                        view,
-                                                        step: $step,
-                                                        iter: $iter,
-                                                        cfg,
-                                                        paths,
-                                                    },
-                                                )
-                                            },
-                                        )?,
                                         _ => gang.for_each_color_s2(
                                             r.first..r.end,
                                             &proof,
@@ -423,9 +483,9 @@ impl<P: WorldPos3> Context<'_, P> {
                             dispatch_pass!(Warm, step, 0);
                         }
                         if step == 0 {
-                            gang.serial(|states, _, _, _, _, _, (log, _)| {
-                                sanitize(states);
-                                if cfg.enable_determinism_log {
+                            gang.for_each_dense_tri(256, |_, states, _, _| sanitize(states))?;
+                            if cfg.enable_determinism_log {
+                                gang.serial(|states, _, _, _, _, _, (log, _)| {
                                     log_state(
                                         #[cfg(feature = "articulation")]
                                         None::<&trees::Trees<P>>,
@@ -433,10 +493,9 @@ impl<P: WorldPos3> Context<'_, P> {
                                         epoch,
                                         DeterminismStage::PostWarmStart,
                                         states,
-                                    )?;
-                                }
-                                Ok(())
-                            })?;
+                                    )
+                                })?;
+                            }
                         }
                         for i in 0..iters {
                             dispatch_pass!(Push, step, i);
@@ -533,7 +592,11 @@ impl<P: WorldPos3> Context<'_, P> {
             self.profile.mark(5);
             pack.store(s, self.events, self.scheduler)?;
             let awake = &mut s.sets.awake_set;
-            sanitize(&mut awake.states);
+            sanitize_parallel(
+                &mut awake.states,
+                self.scheduler,
+                cfg.min_parallel_color_constraints,
+            )?;
             if cfg.enable_determinism_log {
                 if steps == 0 {
                     log_state(
@@ -750,7 +813,11 @@ impl<P: WorldPos3> Context<'_, P> {
                 )?;
             }
             if step == 0 {
-                sanitize(&mut awake.states);
+                sanitize_parallel(
+                    &mut awake.states,
+                    self.scheduler,
+                    cfg.min_parallel_color_constraints,
+                )?;
             }
             if step == 0 && cfg.enable_determinism_log {
                 log_state(
@@ -909,7 +976,11 @@ impl<P: WorldPos3> Context<'_, P> {
         self.profile.mark(5);
         pack.store(s, self.events, self.scheduler)?;
         let awake = &mut s.sets.awake_set;
-        sanitize(&mut awake.states);
+        sanitize_parallel(
+            &mut awake.states,
+            self.scheduler,
+            cfg.min_parallel_color_constraints,
+        )?;
         if cfg.enable_determinism_log {
             if steps == 0 {
                 log_state(

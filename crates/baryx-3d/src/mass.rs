@@ -42,16 +42,18 @@ pub(crate) fn solve_spd2(k: SymMat2) -> SymMat2 {
             yy: inverse(d),
         };
     }
-    let [u, v] = [a, d].map(diagonal);
-    let (x, y, z) = (a * u * u, b * u * v, d * v * v);
-    let det = x * z - y * y;
-    let t = x + z;
-    let [xx, xy, yy] = if det > TOL * t * t {
-        [z * u * u / det, -y * u * v / det, x * v * v / det]
+    // For finite f32 entries, a*d and det = a*d - b*b never overflow or underflow in f64.
+    // Equilibrated det = 1 - b^2/(a*d) > 4*TOL is algebraically identical to det > 4*TOL*a*d.
+    let ad = a * d;
+    let det = ad - b * b;
+    let [xx, xy, yy] = if a > 0. && d > 0. && det > (4.0 * TOL) * ad {
+        let inv = 1. / det;
+        [d * inv, -b * inv, a * inv]
     } else {
         // Congruence changes the minimum-norm metric on an oblique nullspace.
         // Reproject in the original coordinates: K+ = K / tr(K)^2.
-        let inv = reciprocal((a + d) * (a + d), a + d > 0.);
+        let tr = a + d;
+        let inv = reciprocal(tr * tr, tr > 0.);
         [a * inv, b * inv, d * inv]
     }
     .map(narrow);

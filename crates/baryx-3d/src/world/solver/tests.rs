@@ -230,3 +230,240 @@ mod refresh_tests {
         }
     }
 }
+
+#[test]
+fn body_mobility_world_matches_try_inverse_mass_at_point() {
+    let mut world = World3d::new();
+    let static_id = world
+        .create_body(BodyDesc3d::static_at(Vec3::new(1.0, 2.0, 3.0)))
+        .unwrap();
+    let (s_com, s_im, s_ii) = world.body_mobility_world(static_id).unwrap();
+    assert_eq!(s_com, Vec3::new(1.0, 2.0, 3.0));
+    assert_eq!(s_im, 0.0);
+    assert_eq!(s_ii, SymMat3::ZERO);
+
+    let mut desc = BodyDesc3d::dynamic_at(Vec3::new(2.0, 3.0, -1.0));
+    desc.rotation = Quat::from_axis_angle(Vec3::new(1.0, 2.0, 3.0).normalize_or_zero(), 0.7);
+    let dyn_id = world.create_body(desc).unwrap();
+    let mut shape = ShapeDesc3d::new(Shape3d::Box(
+        Box3d::try_new(Vec3::new(0.5, 1.0, 2.0)).unwrap(),
+    ));
+    shape.local_transform.p = Vec3::new(0.25, -0.5, 0.75);
+    world.attach_shape(dyn_id, shape).unwrap();
+
+    let (com, inv_mass, inv_i) = world.body_mobility_world(dyn_id).unwrap();
+    assert!(inv_mass > 0.0);
+    for (p, n) in [
+        (com + Vec3::new(0.3, -0.4, 0.8), Vec3::X),
+        (com + Vec3::new(-1.1, 0.2, 0.5), Vec3::new(1.0, 1.0, -1.0)),
+    ] {
+        let dir = n.normalize_or_zero();
+        let t = (p - com).cross(dir);
+        let from_mobility = inv_mass + t.dot(inv_i.mul_vec3(t));
+        let from_query = world.try_inverse_mass_at_point(dyn_id, p, dir).unwrap();
+        assert!(abs_f32(from_mobility - from_query) < 1e-6);
+    }
+
+    // Fully locked translation reports inv_mass == 0.0.
+    world
+        .set_body_locked_axes(dyn_id, LockedAxes3d::TRANSLATION_LOCKED)
+        .unwrap();
+    let (_, locked_im, _) = world.body_mobility_world(dyn_id).unwrap();
+    assert_eq!(locked_im, 0.0);
+
+    // Invalid handle returns None.
+    world.destroy_body(dyn_id).unwrap();
+    assert!(world.body_mobility_world(dyn_id).is_none());
+}
+
+#[cfg(feature = "articulation")]
+#[test]
+fn set_articulation_link_external_wrench_is_o1_wakes_and_preserves_query_epoch() {
+    use crate::articulation::{
+        ArticulationJoint, ArticulationTree, Base, JointState, LinkBody, SpatialVec6,
+    };
+
+    let mut world = World3d::new();
+    world.set_gravity(Vec3::ZERO).unwrap();
+    let mut tree = ArticulationTree::new(
+        Base::Floating(LinkBody::from_diagonal(2.0, Vec3::ZERO, Vec3::splat(0.5))),
+        Transform3::IDENTITY,
+    )
+    .unwrap();
+    let child_idx = tree
+        .add_link(
+            0,
+            Transform3 {
+                p: Vec3::X,
+                q: Quat::IDENTITY,
+            },
+            LinkBody::from_diagonal(1.0, Vec3::ZERO, Vec3::splat(0.25)),
+            ArticulationJoint::Revolute {
+                axis: Vec3::Z,
+                limits: None,
+                drive: None,
+            },
+            JointState::default(),
+        )
+        .unwrap();
+    let art_id = world.create_articulation(tree).unwrap();
+    let root = world.articulation_link(art_id, 0).unwrap();
+    let child = world.articulation_link(art_id, child_idx).unwrap();
+    world
+        .attach_articulation_shape(
+            root,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+
+    // Let the zero-gravity tree fall asleep.
+    for _ in 0..120 {
+        world.step(1.0 / 60.0).unwrap();
+    }
+    assert_eq!(world.is_articulation_sleeping(art_id), Some(true));
+
+    // Reject non-finite wrench without waking or dirtying queries.
+    let epoch_before = world.epoch;
+    let dirty_before = world.dirty;
+    assert_eq!(
+        world.set_articulation_link_external_wrench(
+            child,
+            SpatialVec6 {
+                linear: Vec3::new(f32::NAN, 0.0, 0.0),
+                angular: Vec3::ZERO,
+            },
+        ),
+        Err(PhysicsError::NonFinite)
+    );
+    assert_eq!(world.is_articulation_sleeping(art_id), Some(true));
+    assert_eq!(world.epoch, epoch_before);
+    assert_eq!(world.dirty, dirty_before);
+
+    // Valid wrench wakes tree without bumping query epoch or marking dirty.
+    world
+        .set_articulation_link_external_wrench(
+            child,
+            SpatialVec6 {
+                linear: Vec3::new(0.0, 12.0, 0.0),
+                angular: Vec3::new(0.0, 0.0, 3.0),
+            },
+        )
+        .unwrap();
+    assert_eq!(world.is_articulation_sleeping(art_id), Some(false));
+    assert_eq!(world.epoch, epoch_before);
+    assert_eq!(world.dirty, dirty_before);
+
+    world.step(1.0 / 60.0).unwrap();
+    let vel = world.articulation_link_velocity(child).unwrap();
+    assert!(vel.linear.y > 0.01 && vel.angular.z > 0.01);
+}
+
+#[test]
+fn spherical_kernel_and_parallel_store_preserve_cross_isa_and_thread_parity() {
+    let build = |mode: SimdMode| {
+        let mut world = World3d::try_with_config(
+            -Vec3::Y * 9.81,
+            SolverConfig {
+                enable_sleeping: false,
+                simd_mode: mode,
+                min_parallel_color_constraints: 16,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let anchor = world
+            .create_body(BodyDesc3d::static_at(Vec3::new(0.0, 10.0, 0.0)))
+            .unwrap();
+        let mut prev_row = Vec::new();
+        for x in 0..10 {
+            let mut row = Vec::new();
+            for z in 0..10 {
+                let p = Vec3::new(x as f32 * 0.5, 10.0 - z as f32 * 0.5, 0.0);
+                let mut d = BodyDesc3d::dynamic_at(p);
+                d.linear_velocity = Vec3::new(0.1 * x as f32, 0.0, 0.2 * z as f32);
+                let id = world.create_body(d).unwrap();
+                world
+                    .attach_shape(
+                        id,
+                        ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.15).unwrap())),
+                    )
+                    .unwrap();
+                if z == 0 {
+                    world
+                        .create_joint(JointDesc3d::spherical(
+                            anchor,
+                            id,
+                            JointFrame3d {
+                                local_anchor_a: Vec3::new(x as f32 * 0.5, 0.0, 0.0),
+                                local_anchor_b: Vec3::ZERO,
+                                ..Default::default()
+                            },
+                        ))
+                        .unwrap();
+                } else {
+                    let up = row[z - 1];
+                    world
+                        .create_joint(JointDesc3d::spherical(
+                            up,
+                            id,
+                            JointFrame3d {
+                                local_anchor_a: Vec3::new(0.0, -0.25, 0.0),
+                                local_anchor_b: Vec3::new(0.0, 0.25, 0.0),
+                                ..Default::default()
+                            },
+                        ))
+                        .unwrap();
+                }
+                if x > 0 {
+                    let left = prev_row[z];
+                    let mut j = JointDesc3d::spherical(
+                        left,
+                        id,
+                        JointFrame3d {
+                            local_anchor_a: Vec3::new(0.25, 0.0, 0.0),
+                            local_anchor_b: Vec3::new(-0.25, 0.0, 0.0),
+                            ..Default::default()
+                        },
+                    );
+                    if (x + z) % 7 == 0 {
+                        j.hertz = 12.0;
+                        j.zeta = 0.7;
+                    }
+                    world.create_joint(j).unwrap();
+                }
+                row.push(id);
+            }
+            prev_row = row;
+        }
+        world
+    };
+    let mut scalar = build(SimdMode::Scalar4);
+    for _ in 0..8 {
+        scalar.step(1.0 / 60.0).unwrap();
+    }
+    let expected = scalar.state_digest(DigestMode::ExactInternal).unwrap();
+    for mode in [SimdMode::Wide4, SimdMode::Auto] {
+        let mut w = build(mode);
+        for _ in 0..8 {
+            w.step(1.0 / 60.0).unwrap();
+        }
+        assert_eq!(
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+            expected,
+            "SIMD mode {mode:?} diverged from Scalar4"
+        );
+    }
+    #[cfg(feature = "std")]
+    {
+        let pool = baryx_core::scheduler::ResidentThreadPool::new(4);
+        let mut w = build(SimdMode::Auto);
+        for _ in 0..8 {
+            w.step_with_scheduler(1.0 / 60.0, &pool).unwrap();
+        }
+        assert_eq!(
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+            expected,
+            "4-worker parallel spherical solve/store diverged from 1-worker Scalar4"
+        );
+    }
+}

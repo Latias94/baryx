@@ -30,7 +30,7 @@ use pack::*;
 use patch::*;
 use simd_ops::*;
 use stages::Context;
-use step::{log_state, quarantine_pair, sanitize};
+use step::{log_state, quarantine_pair, sanitize, sanitize_parallel};
 
 // Exact, ordered inputs to greedy coloring. Full generational handles and
 // slots distinguish even a swap-remove followed by reuse of the same index.
@@ -57,9 +57,17 @@ struct Topology {
     valid: bool,
     body_epoch: u64,
     shape_epoch: u64,
+    joint_epoch: u64,
+    awake_body_count: usize,
     awake: Vec<(BodyId, BodySlot)>,
     contacts: Vec<ContactKey>,
     joints: Vec<JointKey>,
+    breakable_count: usize,
+    extra_budget_joints: Vec<(BodyId, BodyId, u32, u32)>,
+    extra_budget_bodies: Vec<(BodyId, u32, u32)>,
+    unique_islands: Vec<u32>,
+    islands_cached: bool,
+    pub(in crate::world) has_phase_joints: bool,
 }
 // Update in place, avoiding a second copy of the previous frame. A partial
 // update on error is never eligible for reuse.
@@ -87,11 +95,13 @@ impl Topology {
         for (i, b) in awake.iter().enumerate() {
             same &= match_entry(&mut self.awake, i, (b.id, s.slot(b.id)?));
         }
+        let prev_body_epoch = self.body_epoch;
         let body_epoch = s.ids.body.epoch();
         let shape_epoch = s.ids.shape.epoch();
+        let joint_epoch = s.ids.joint.epoch();
         let skip_contacts = same
             && persistent_contacts
-            && self.body_epoch == body_epoch
+            && prev_body_epoch == body_epoch
             && self.shape_epoch == shape_epoch;
         if !skip_contacts {
             for (i, p) in s.contacts.pairs.iter().enumerate() {
@@ -114,23 +124,34 @@ impl Topology {
                     },
                 );
             }
-            self.body_epoch = body_epoch;
             self.shape_epoch = shape_epoch;
         }
-        for (i, l) in s.links.iter().enumerate() {
-            let d = l.desc;
-            same &= match_entry(
-                &mut self.joints,
-                i,
-                JointKey {
-                    id: l.id,
-                    bodies: [d.body_a, d.body_b],
-                    slots: [s.slot(d.body_a)?, s.slot(d.body_b)?],
-                    kind: Kind::joint(d.kind),
-                    collide_connected: d.collide_connected,
-                },
-            );
+        let skip_joints = same
+            && prev_body_epoch == body_epoch
+            && self.joint_epoch == joint_epoch
+            && self.awake_body_count == awake.len();
+        if !skip_joints {
+            let mut has_phase = false;
+            for (i, l) in s.links.iter().enumerate() {
+                let d = l.desc;
+                has_phase |= matches!(d.kind, JointKind3d::Gear(_) | JointKind3d::RackAndPinion(_));
+                same &= match_entry(
+                    &mut self.joints,
+                    i,
+                    JointKey {
+                        id: l.id,
+                        bodies: [d.body_a, d.body_b],
+                        slots: [s.slot(d.body_a)?, s.slot(d.body_b)?],
+                        kind: Kind::joint(d.kind),
+                        collide_connected: d.collide_connected,
+                    },
+                );
+            }
+            self.has_phase_joints = has_phase;
+            self.joint_epoch = joint_epoch;
+            self.awake_body_count = awake.len();
         }
+        self.body_epoch = body_epoch;
         Ok(same)
     }
 }
@@ -327,10 +348,22 @@ impl<P> Scratch<P> {
     }
     pub(super) fn invalidate_plan(&mut self) {
         self.prepared.topology.valid = false;
+        self.prepared.topology.islands_cached = false;
         self.w4.planned = false;
         self.w8.planned = false;
         self.w4.verified.invalidate();
         self.w8.verified.invalidate();
+    }
+    #[inline]
+    pub(in crate::world) fn has_no_phase_joints(&self, s: &State<P>) -> bool
+    where
+        P: WorldPos3,
+    {
+        let t = &self.prepared.topology;
+        t.valid
+            && !t.has_phase_joints
+            && t.joint_epoch == s.ids.joint.epoch()
+            && t.joints.len() == s.links.len()
     }
     pub fn path(&self, i: usize) -> &[(Vec3, Quat)] {
         if let Some(&start) = self.tracks.offsets.get(i) {

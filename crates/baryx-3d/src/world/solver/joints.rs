@@ -1,48 +1,60 @@
 use super::*;
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn inv_k_fallback<const W: usize>(
+    fb: [f32; W],
+    k_raw: [[f32; W]; 6],
+    linear: [Vec3; W],
+    arm_a: [Vec3; W],
+    arm_b: [Vec3; W],
+    tensor_a: [SymMat3; W],
+    tensor_b: [SymMat3; W],
+    out: &mut [[f32; W]; 6],
+) {
+    for i in 0..W {
+        if fb[i] > 0.0 {
+            let m = crate::mass::anchor_inverse(
+                linear[i],
+                [arm_a[i], arm_b[i]],
+                [tensor_a[i], tensor_b[i]],
+            )
+            .unwrap_or_else(|| {
+                crate::mass::solve_spd3(SymMat3 {
+                    xx: k_raw[0][i],
+                    xy: k_raw[1][i],
+                    xz: k_raw[2][i],
+                    yy: k_raw[3][i],
+                    yz: k_raw[4][i],
+                    zz: k_raw[5][i],
+                })
+            });
+            out[0][i] = m.xx;
+            out[1][i] = m.xy;
+            out[2][i] = m.xz;
+            out[3][i] = m.yy;
+            out[4][i] = m.yz;
+            out[5][i] = m.zz;
+        }
+    }
+}
+
 #[cfg_attr(not(debug_assertions), inline(always))]
-pub(super) fn solve_anchor_simd<S: Simd, const W: usize>(
-    a: &Body<S>,
-    b: &Body<S>,
+fn compute_inv_k<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
+    s: S,
+    a: &A,
+    b: &ContactBody<S, C>,
     ra: V<S>,
     rb: V<S>,
-    rhs: V<S>,
     active: &[bool; W],
-    isotropic: bool,
-) -> V<S> {
-    let s = rhs.0.0;
+    all_active: bool,
+) -> [X<S>; 6] {
     let z = X::splat(s, 0.);
     let one = X::splat(s, 1.);
-    let lin = a.mass + b.mass;
-    let ax = V(z, ra.2, -ra.1);
-    let ay = V(-ra.2, z, ra.0);
-    let az = V(ra.1, -ra.0, z);
-    let bx = V(z, rb.2, -rb.1);
-    let by = V(-rb.2, z, rb.0);
-    let bz = V(rb.1, -rb.0, z);
-    // Scale before taking dot products, exactly as in the tensor path.
-    let [ia_ax, ia_ay, ia_az, ib_bx, ib_by, ib_bz] = if isotropic {
-        let ia = a.inertia.0.0;
-        let ib = b.inertia.0.0;
-        [ax * ia, ay * ia, az * ia, bx * ib, by * ib, bz * ib]
-    } else {
-        [
-            a.inertia.mul(ax),
-            a.inertia.mul(ay),
-            a.inertia.mul(az),
-            b.inertia.mul(bx),
-            b.inertia.mul(by),
-            b.inertia.mul(bz),
-        ]
-    };
-    let kxx = lin.0 + ax.dot(ia_ax) + bx.dot(ib_bx);
-    let kxy = ax.dot(ia_ay) + bx.dot(ib_by);
-    let kxz = ax.dot(ia_az) + bx.dot(ib_bz);
-    let kyy = lin.1 + ay.dot(ia_ay) + by.dot(ib_by);
-    let kyz = ay.dot(ia_az) + by.dot(ib_bz);
-    let kzz = lin.2 + az.dot(ia_az) + bz.dot(ib_bz);
+    let (lin, entries) = a.anchor_k(b, ra, rb);
+    let [kxx, _kxy, _kxz, kyy, _kyz, kzz] = entries;
     let scale = kxx.max(kyy.max(kzz));
-    let entries = [kxx, kxy, kxz, kyy, kyz, kzz];
     let pos = entries
         .iter()
         .fold(scale.gt(z), |ok, k| s.mask_and(ok, s.is_finite(k.1)));
@@ -69,106 +81,136 @@ pub(super) fn solve_anchor_simd<S: Simd, const W: usize>(
     let scaled_inverse = inv_s / det.when(full, one);
     let full = s.mask_and(full, s.is_finite(scaled_inverse.1));
     let inv_det = scaled_inverse.when(full, z);
-    let out = V(
-        (cxx * rhs.0 + cxy * rhs.1 + cxz * rhs.2) * inv_det,
-        (cxy * rhs.0 + cyy * rhs.1 + cyz * rhs.2) * inv_det,
-        (cxz * rhs.0 + cyz * rhs.1 + czz * rhs.2) * inv_det,
-    );
-    let act = X::load::<W>(s, |i| if active[i] { 1. } else { 0. }).gt(z);
-    let need_fallback = s.mask_and(act, s.mask_not(full));
-    if !s.any_true(need_fallback) {
-        return out;
-    }
-    let fb = X::splat(s, 1.).when(need_fallback, z).lanes::<W>();
-    let [lxx, lxy, lxz, lyy, lyz, lzz] = [
-        kxx.lanes::<W>(),
-        kxy.lanes::<W>(),
-        kxz.lanes::<W>(),
-        kyy.lanes::<W>(),
-        kyz.lanes::<W>(),
-        kzz.lanes::<W>(),
+    let inv_cols = [
+        cxx * inv_det,
+        cxy * inv_det,
+        cxz * inv_det,
+        cyy * inv_det,
+        cyz * inv_det,
+        czz * inv_det,
     ];
-    let linear = lin.lanes::<W>();
-    let [arm_a, arm_b] = [ra, rb].map(V::lanes::<W>);
-    let [tensor_a, tensor_b] = [a.inertia, b.inertia].map(|m| {
-        let [x, y, z] = [m.0, m.1, m.2].map(V::lanes::<W>);
-        from_fn::<_, W, _>(|i| SymMat3 {
-            xx: x[i].x,
-            xy: x[i].y,
-            xz: x[i].z,
-            yy: y[i].y,
-            yz: y[i].z,
-            zz: z[i].z,
-        })
-    });
-    let rhs_l = rhs.lanes::<W>();
-    let mut res = out.lanes::<W>();
-    for i in 0..W {
-        if fb[i] > 0. {
-            let m = crate::mass::anchor_inverse(
-                linear[i],
-                [arm_a[i], arm_b[i]],
-                [tensor_a[i], tensor_b[i]],
-            )
-            .unwrap_or_else(|| {
-                crate::mass::solve_spd3(SymMat3 {
-                    xx: lxx[i],
-                    xy: lxy[i],
-                    xz: lxz[i],
-                    yy: lyy[i],
-                    yz: lyz[i],
-                    zz: lzz[i],
-                })
-            });
-            res[i] = m.mul_vec3(rhs_l[i]);
-        }
+    let full = inv_cols
+        .iter()
+        .fold(full, |ok, m| s.mask_and(ok, s.is_finite(m.1)));
+    let need_fallback = if all_active {
+        s.mask_not(full)
+    } else {
+        let act = X::load::<W>(s, |i| if active[i] { 1. } else { 0. }).gt(z);
+        s.mask_and(act, s.mask_not(full))
+    };
+    if !s.any_true(need_fallback) {
+        return inv_cols;
     }
-    V::load::<W>(s, |i| res[i])
+    let fb = one.when(need_fallback, z).lanes::<W>();
+    let k_raw = entries.map(X::lanes::<W>);
+    let mut out = inv_cols.map(X::lanes::<W>);
+    inv_k_fallback::<W>(
+        fb,
+        k_raw,
+        lin.lanes::<W>(),
+        ra.lanes::<W>(),
+        rb.lanes::<W>(),
+        a.tensors_a::<W>(),
+        b.m.tensors::<W>(),
+        &mut out,
+    );
+    out.map(|col| X(s, s.load_f32s(&col)))
 }
+
 #[cfg_attr(not(debug_assertions), inline(always))]
-pub(super) fn spherical<S: Simd, const W: usize>(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spherical_kernel<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
     s: S,
     j: &mut Anchors<W>,
-    a: &mut Body<S>,
-    b: &mut Body<S>,
+    a: &mut A,
+    b: &mut ContactBody<S, C>,
     pass: Pass,
+    step: u32,
     active: &[bool; W],
+    all_active: bool,
 ) {
-    let ra = a.rotate(j.ra.read(s), false);
-    let rb = b.rotate(j.rb.read(s), false);
-    let old = j.linear.read(s);
-    let p = if pass == Pass::Warm {
-        old
+    let pose_id = step + u32::from(pass == Pass::Relax);
+    if pass == Pass::Warm {
+        debug_assert_eq!(j.pose_epoch, pose_id);
+        let ra = j.cur_ra.read(s);
+        let rb = j.cur_rb.read(s);
+        let old = j.linear.read(s);
+        a.impulse_pair(b, ra, rb, old);
+        return;
+    }
+    let (ra, rb, inv_k) = if j.pose_epoch != pose_id {
+        let ra = a.rotate_fwd(j.ra.read(s));
+        let rb = b.rotate(j.rb.read(s), false);
+        let gap = j.base.read(s) + a.sub_p(b.p) + (rb - ra);
+        j.cur_ra.store(s, ra);
+        j.cur_rb.store(s, rb);
+        j.cur_gap.store(s, gap);
+        j.pose_epoch = pose_id;
+        let inv_k = compute_inv_k::<S, C, A, W>(s, a, b, ra, rb, active, all_active);
+        for (dst, col) in j.inv_k.iter_mut().zip(inv_k) {
+            dst.store(s, col);
+        }
+        j.k_epoch = pose_id;
+        (ra, rb, inv_k)
     } else {
-        let v = b.vel(rb) - a.vel(ra);
-        let d = if pass == Pass::Relax && !j.has_soft_relax {
-            solve_anchor_simd::<S, W>(a, b, ra, rb, v * X::splat(s, -1.), active, j.isotropic)
+        let ra = j.cur_ra.read(s);
+        let rb = j.cur_rb.read(s);
+        let inv_k = if j.k_epoch != pose_id {
+            let inv_k = compute_inv_k::<S, C, A, W>(s, a, b, ra, rb, active, all_active);
+            for (dst, col) in j.inv_k.iter_mut().zip(inv_k) {
+                dst.store(s, col);
+            }
+            j.k_epoch = pose_id;
+            inv_k
         } else {
-            let z = X::splat(s, 0.);
-            let neg_one = X::splat(s, -1.);
-            let (rate, scale, decay) = if pass == Pass::Relax {
-                let soft = j.soft_relax.read(s).gt(z);
-                (
-                    j.rate.read(s).when(soft, z),
-                    j.scale.read(s).when(soft, neg_one),
-                    j.decay.read(s).when(soft, z),
-                )
-            } else {
-                (j.rate.read(s), j.scale.read(s), j.decay.read(s))
-            };
-            let gap = j.base.read(s) + (b.p - a.p) + (rb - ra);
-            solve_anchor_simd::<S, W>(a, b, ra, rb, v + gap * rate, active, j.isotropic) * scale
-                - old * decay
+            j.inv_k.each_ref().map(|c| c.read(s))
         };
-        let l = (old + d).flush().lanes::<W>();
+        (ra, rb, inv_k)
+    };
+    let old = j.linear.read(s);
+    let v = a.rel_vel(b, ra, rb);
+    let m_inv = M(
+        V(inv_k[0], inv_k[1], inv_k[2]),
+        V(inv_k[1], inv_k[3], inv_k[4]),
+        V(inv_k[2], inv_k[4], inv_k[5]),
+    );
+    let d = if pass == Pass::Relax && !j.has_soft_relax {
+        m_inv.mul(v * X::splat(s, -1.))
+    } else if j.uniform_soft {
+        let rate = X::splat(s, j.soft_scalar[0]);
+        let scale = X::splat(s, j.soft_scalar[1]);
+        let decay = X::splat(s, j.soft_scalar[2]);
+        let gap = j.cur_gap.read(s);
+        m_inv.mul(v + gap * rate) * scale - old * decay
+    } else {
+        let z = X::splat(s, 0.);
+        let neg_one = X::splat(s, -1.);
+        let cols = j.soft_cols.as_deref().expect("non-uniform soft cols");
+        let (rate, scale, decay) = if pass == Pass::Relax {
+            let soft = cols.soft_relax.read(s).gt(z);
+            (
+                cols.rate.read(s).when(soft, z),
+                cols.scale.read(s).when(soft, neg_one),
+                cols.decay.read(s).when(soft, z),
+            )
+        } else {
+            (cols.rate.read(s), cols.scale.read(s), cols.decay.read(s))
+        };
+        let gap = j.cur_gap.read(s);
+        m_inv.mul(v + gap * rate) * scale - old * decay
+    };
+    let next = (old + d).flush();
+    if all_active {
+        j.linear.store(s, next);
+    } else {
+        let l = next.lanes::<W>();
         for i in 0..W {
             if active[i] {
                 j.linear.set(i, l[i]);
             }
         }
-        d
-    };
-    impulse(a, b, ra, rb, p);
+    }
+    a.impulse_pair(b, ra, rb, d);
 }
 
 // Keep the ordinary, unbreakable path free of per-lane reaction work.
@@ -205,41 +247,153 @@ pub(super) fn reaction_impulses(j: &Joint, linear: Vec3, qa: Quat, qb: Quat) -> 
     };
     (recover(f, fs), recover(t, ts))
 }
-impl<const W: usize> Peaks<W> {
-    pub(super) fn set(&mut self, i: usize, peak: breakage::Peak) {
-        self.any = peak.enabled || (i != 0 && self.any);
-        self.lanes[i] = peak;
-    }
-}
-// The high-volume spherical path stores tick-start lever arms, bias,
-// impulse columns and optional reaction peaks. Rotated lever arms and
-// the instantaneous 3x3 effective mass are formed per substep.
 #[derive(Default)]
-pub(super) struct Anchors<const W: usize> {
-    pub(super) peaks: Peaks<W>,
-    pub(super) isotropic: bool,
-    pub(super) has_soft_relax: bool,
-    pub(super) ra: Triplet<W>,
-    pub(super) rb: Triplet<W>,
-    pub(super) base: Triplet<W>,
-    pub(super) linear: Triplet<W>,
+pub(super) struct AnchorSoftCols<const W: usize> {
     pub(super) rate: Column<W>,
     pub(super) scale: Column<W>,
     pub(super) decay: Column<W>,
     pub(super) soft_relax: Column<W>,
 }
+
+// The high-volume spherical path caches rotated lever arms, gap, and 3x3
+// inverse effective mass across Relax(step) -> Warm(step+1) -> Push(step+1).
+// Optional breakage peaks and mixed-softness columns live out-of-line so hot
+// batches stay compact in L2/L3.
+pub(super) struct Anchors<const W: usize> {
+    pub(super) cur_ra: Triplet<W>,
+    pub(super) cur_rb: Triplet<W>,
+    pub(super) linear: Triplet<W>,
+    pub(super) inv_k: [Column<W>; 6],
+    pub(super) cur_gap: Triplet<W>,
+    pub(super) soft_scalar: [f32; 3],
+    pub(super) pose_epoch: u32,
+    pub(super) k_epoch: u32,
+    pub(super) isotropic: bool,
+    pub(super) has_soft: bool,
+    pub(super) uniform_soft: bool,
+    pub(super) all_soft: bool,
+    pub(super) has_soft_relax: bool,
+    pub(super) ra: Triplet<W>,
+    pub(super) rb: Triplet<W>,
+    pub(super) base: Triplet<W>,
+    pub(super) soft_cols: Option<Box<AnchorSoftCols<W>>>,
+    pub(super) peaks: Option<Box<Peaks<W>>>,
+}
+impl<const W: usize> Default for Anchors<W> {
+    fn default() -> Self {
+        Self {
+            cur_ra: Triplet::default(),
+            cur_rb: Triplet::default(),
+            linear: Triplet::default(),
+            inv_k: [Column::default(); 6],
+            cur_gap: Triplet::default(),
+            soft_scalar: [0.0; 3],
+            pose_epoch: 0,
+            k_epoch: u32::MAX,
+            isotropic: false,
+            has_soft: false,
+            uniform_soft: true,
+            all_soft: false,
+            has_soft_relax: false,
+            ra: Triplet::default(),
+            rb: Triplet::default(),
+            base: Triplet::default(),
+            soft_cols: None,
+            peaks: None,
+        }
+    }
+}
 impl<const W: usize> Anchors<W> {
+    pub(super) fn reset(&mut self, len: usize) {
+        self.pose_epoch = 0;
+        self.k_epoch = u32::MAX;
+        self.has_soft = false;
+        self.uniform_soft = true;
+        self.all_soft = false;
+        self.has_soft_relax = false;
+        self.soft_scalar = [0.0; 3];
+        if let Some(peaks) = self.peaks.as_deref_mut() {
+            peaks.any = false;
+        }
+        if let Some(cols) = self.soft_cols.as_deref_mut() {
+            for i in len..W {
+                cols.rate.0[i] = 0.0;
+                cols.scale.0[i] = 0.0;
+                cols.decay.0[i] = 0.0;
+                cols.soft_relax.0[i] = 0.0;
+            }
+        }
+        for i in len..W {
+            self.ra.set(i, Vec3::ZERO);
+            self.rb.set(i, Vec3::ZERO);
+            self.base.set(i, Vec3::ZERO);
+            self.cur_ra.set(i, Vec3::ZERO);
+            self.cur_rb.set(i, Vec3::ZERO);
+            self.cur_gap.set(i, Vec3::ZERO);
+            self.linear.set(i, Vec3::ZERO);
+        }
+    }
+    #[inline(always)]
+    pub(super) fn set_peak(&mut self, i: usize, peak: breakage::Peak) {
+        if peak.enabled {
+            let peaks = self.peaks.get_or_insert_with(Box::default);
+            if !peaks.any {
+                peaks.lanes = [breakage::Peak::default(); W];
+            }
+            peaks.any = true;
+            peaks.lanes[i] = peak;
+        } else if let Some(peaks) = self.peaks.as_deref_mut() {
+            peaks.lanes[i] = peak;
+        }
+    }
+    #[inline(always)]
+    pub(super) fn peak_lane(&self, i: usize) -> breakage::Peak {
+        self.peaks
+            .as_deref()
+            .map_or(breakage::Peak::default(), |p| p.lanes[i])
+    }
+    #[inline(always)]
+    pub(super) fn has_breakable(&self) -> bool {
+        self.peaks.as_deref().is_some_and(|p| p.any)
+    }
     pub(super) fn set(&mut self, i: usize, j: &Joint) {
         self.ra.set(i, j.ra);
         self.rb.set(i, j.rb);
         self.base.set(i, j.base);
+        self.cur_ra.set(i, j.ra);
+        self.cur_rb.set(i, j.rb);
+        self.cur_gap.set(i, j.base + (j.rb - j.ra));
         self.linear.set(i, j.linear);
-        self.rate.0[i] = j.soft.bias_rate;
-        self.scale.0[i] = -j.soft.mass_scale;
-        self.decay.0[i] = j.soft.impulse_scale;
-        let soft = j.is_soft();
-        self.soft_relax.0[i] = if soft { 1.0 } else { 0.0 };
-        self.has_soft_relax = (i != 0 && self.has_soft_relax) || soft;
+        let soft_arr = [j.soft.bias_rate, -j.soft.mass_scale, j.soft.impulse_scale];
+        let is_soft = j.is_soft();
+        if !self.has_soft {
+            self.soft_scalar = soft_arr;
+            self.all_soft = is_soft;
+            self.has_soft_relax = is_soft;
+            self.has_soft = true;
+        } else {
+            self.has_soft_relax |= is_soft;
+            if self.uniform_soft && (soft_arr != self.soft_scalar || is_soft != self.all_soft) {
+                let prev_soft = if self.all_soft { 1.0 } else { 0.0 };
+                let cols = self.soft_cols.get_or_insert_with(Box::default);
+                cols.rate = Column([self.soft_scalar[0]; W]);
+                cols.scale = Column([self.soft_scalar[1]; W]);
+                cols.decay = Column([self.soft_scalar[2]; W]);
+                cols.soft_relax = Column([prev_soft; W]);
+                cols.rate.0[i] = soft_arr[0];
+                cols.scale.0[i] = soft_arr[1];
+                cols.decay.0[i] = soft_arr[2];
+                cols.soft_relax.0[i] = if is_soft { 1.0 } else { 0.0 };
+                self.uniform_soft = false;
+                self.all_soft = false;
+            } else if !self.uniform_soft {
+                let cols = self.soft_cols.get_or_insert_with(Box::default);
+                cols.rate.0[i] = soft_arr[0];
+                cols.scale.0[i] = soft_arr[1];
+                cols.decay.0[i] = soft_arr[2];
+                cols.soft_relax.0[i] = if is_soft { 1.0 } else { 0.0 };
+            }
+        }
     }
 }
 #[derive(Default)]
@@ -395,41 +549,59 @@ impl<const W: usize> Joints<W> {
     pub(super) fn solve_wide<S: Simd>(
         &mut self,
         s: S,
-        a: &mut Body<S>,
-        b: &mut Body<S>,
+        a: &mut DynSideA<S, FullMass<S>>,
+        b: &mut ContactBody<S, FullMass<S>>,
         x: &[BodyState3d; W],
         y: &[BodyState3d; W],
         h: X<S>,
         pass: Pass,
+        step: u32,
         active: &[bool; W],
+        all_active: bool,
     ) {
         let z = X::splat(s, 0.);
         let one = X::splat(s, 1.);
         let warm = pass == Pass::Warm;
-        let (rate, scale, decay) = if pass == Pass::Relax {
-            if self.anchors.has_soft_relax {
-                let soft = self.anchors.soft_relax.read(s).gt(z);
+        let (rate, scale, decay) = if pass == Pass::Relax && !self.anchors.has_soft_relax {
+            (z, -one, z)
+        } else if self.anchors.uniform_soft {
+            (
+                X::splat(s, self.anchors.soft_scalar[0]),
+                X::splat(s, self.anchors.soft_scalar[1]),
+                X::splat(s, self.anchors.soft_scalar[2]),
+            )
+        } else {
+            let cols = self
+                .anchors
+                .soft_cols
+                .as_deref()
+                .expect("non-uniform soft cols");
+            if pass == Pass::Relax {
+                let soft = cols.soft_relax.read(s).gt(z);
                 (
-                    self.anchors.rate.read(s).when(soft, z),
-                    self.anchors.scale.read(s).when(soft, -one),
-                    self.anchors.decay.read(s).when(soft, z),
+                    cols.rate.read(s).when(soft, z),
+                    cols.scale.read(s).when(soft, -one),
+                    cols.decay.read(s).when(soft, z),
                 )
             } else {
-                (z, -one, z)
+                (cols.rate.read(s), cols.scale.read(s), cols.decay.read(s))
             }
-        } else {
-            (
-                self.anchors.rate.read(s),
-                self.anchors.scale.read(s),
-                self.anchors.decay.read(s),
-            )
         };
         if matches!(self.kind, Kind::Hinge | Kind::Fixed) {
-            spherical(s, &mut self.anchors, a, b, pass, active);
+            spherical_kernel::<S, FullMass<S>, DynSideA<S, FullMass<S>>, W>(
+                s,
+                &mut self.anchors,
+                a,
+                b,
+                pass,
+                step,
+                active,
+                all_active,
+            );
         }
-        let mut ra = a.rotate(self.anchors.ra.read(s), false);
+        let mut ra = a.0.rotate(self.anchors.ra.read(s), false);
         let rb = b.rotate(self.anchors.rb.read(s), false);
-        let gap = self.anchors.base.read(s) + (b.p - a.p) + (rb - ra);
+        let gap = self.anchors.base.read(s) + (b.p - a.0.p) + (rb - ra);
         let mut qa = [Quat::IDENTITY; W];
         let mut err = [Vec3::ZERO; W];
         let mut hinge_axes = [[Vec3::ZERO; 2]; W];
@@ -460,7 +632,7 @@ impl<const W: usize> Joints<W> {
                     V::load::<W>(s, |i| Vec3::new(k(i).xz, k(i).yz, k(i).zz)),
                 );
                 let residual = from_fn::<_, W, _>(|i| qa[i].rotate(err[i]));
-                let dp = mass.mul(b.w - a.w + V::load::<W>(s, |i| residual[i]) * rate) * scale
+                let dp = mass.mul(b.w - a.0.w + V::load::<W>(s, |i| residual[i]) * rate) * scale
                     - old * decay;
                 let next = (old + dp).flush().lanes::<W>();
                 for i in 0..W {
@@ -470,8 +642,7 @@ impl<const W: usize> Joints<W> {
                 }
                 dp
             };
-            a.w = a.w - a.inertia.mul(p);
-            b.w = b.w + b.inertia.mul(p);
+            a.impulse_torque(b, p);
             if self.kind == Kind::Fixed {
                 return;
             }
@@ -490,9 +661,9 @@ impl<const W: usize> Joints<W> {
             };
             let old = X::load::<W>(s, |i| self.joint[i].rows[index]);
             let relative = if angular {
-                b.w - a.w
+                b.w - a.0.w
             } else {
-                b.vel(rb) - a.vel(ra)
+                b.vel(rb) - a.0.vel(ra)
             };
             let mut lo = X::splat(s, -f32::MAX);
             let mut hi = X::splat(s, f32::MAX);
@@ -579,15 +750,15 @@ impl<const W: usize> Joints<W> {
             } else {
                 let k = if angular {
                     M(
-                        a.inertia.0 + b.inertia.0,
-                        a.inertia.1 + b.inertia.1,
-                        a.inertia.2 + b.inertia.2,
+                        a.0.m.inertia.0 + b.m.inertia.0,
+                        a.0.m.inertia.1 + b.m.inertia.1,
+                        a.0.m.inertia.2 + b.m.inertia.2,
                     )
                     .mul(n)
                 } else {
-                    n.had(a.mass + b.mass)
-                        + a.inertia.mul(ra.cross(n)).cross(ra)
-                        + b.inertia.mul(rb.cross(n)).cross(rb)
+                    n.had(a.0.m.mass + b.m.mass)
+                        + a.0.m.inertia.mul(ra.cross(n)).cross(ra)
+                        + b.m.inertia.mul(rb.cross(n)).cross(rb)
                 };
                 let den = n.dot(k);
                 let valid = s.mask_and(enabled, den.gt(z));
@@ -610,10 +781,9 @@ impl<const W: usize> Joints<W> {
             }
             let p = n * p;
             if angular {
-                a.w = a.w - a.inertia.mul(p);
-                b.w = b.w + b.inertia.mul(p);
+                a.impulse_torque(b, p);
             } else {
-                impulse(a, b, ra, rb, p);
+                a.impulse_pair(b, ra, rb, p);
             }
         }
     }

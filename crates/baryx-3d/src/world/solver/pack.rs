@@ -298,10 +298,19 @@ impl<const W: usize, D: Rows<W>> SimdDispatch for LocalPass<'_, W, D> {
         }
     }
 }
+#[derive(Clone, Copy)]
+pub(super) struct LinkWriteback {
+    pub(super) batch: usize,
+    pub(super) lane: usize,
+    pub(super) spherical: bool,
+}
+
 impl<const W: usize> Pack<W> {
     pub(super) fn reserve(&mut self, pairs: usize) -> Res {
         reserve(&mut self.reverse, pairs)?;
+        reserve(&mut self.reverse_links, pairs)?;
         reserve(&mut self.runs, 33 * 6)?;
+        reserve(&mut self.run_bad, 33 * 6)?;
         let contact_slots = (pairs.div_ceil(W) + 33).min(512);
         reserve(&mut self.contacts.items, contact_slots)?;
         while self.contacts.items.len() < contact_slots {
@@ -334,8 +343,11 @@ impl<const W: usize> Pack<W> {
 pub(super) struct Pack<const W: usize> {
     pub(super) islands: IslandGroupPlan<W>,
     pub(super) reverse: Vec<Writeback>,
+    pub(super) reverse_links: Vec<LinkWriteback>,
+    pub(super) run_bad: Vec<::core::sync::atomic::AtomicU8>,
     pub(super) planned: bool,
     pub(super) any_bounce: bool,
+    pub(super) breakable_count: usize,
     pub(super) contacts: Storage<W, Patches<W>>,
     pub(super) spherical: Storage<W, Anchors<W>>,
     pub(super) joints: Storage<W, Joints<W>>,
@@ -350,7 +362,10 @@ impl<const W: usize> Default for Pack<W> {
             islands: Default::default(),
             planned: false,
             any_bounce: false,
+            breakable_count: 0,
             reverse: Vec::new(),
+            reverse_links: Vec::new(),
+            run_bad: Vec::new(),
             contacts: Default::default(),
             spherical: Default::default(),
             joints: Default::default(),
@@ -420,6 +435,14 @@ impl<const W: usize> Pack<W> {
                             all_isotropic: false,
                         });
                     }
+                    let run_idx = self.runs.len() - 1;
+                    if new {
+                        match kind {
+                            Kind::Contact => self.contacts.items[end - 1].run_idx = run_idx,
+                            Kind::Spherical => self.spherical.items[end - 1].run_idx = run_idx,
+                            _ => self.joints.items[end - 1].run_idx = run_idx,
+                        }
+                    }
                     let run = self.runs.last_mut().ok_or(BAD)?;
                     run.count += 1;
                     run.end = end;
@@ -453,14 +476,56 @@ impl<const W: usize> Pack<W> {
                     };
                 }
             }
+            self.reverse_links.clear();
+            self.reverse_links.resize(
+                s.links.len(),
+                LinkWriteback {
+                    batch: usize::MAX,
+                    lane: 0,
+                    spherical: false,
+                },
+            );
+            for (batch, b) in self.spherical.items[..self.spherical.len]
+                .iter()
+                .enumerate()
+            {
+                for (lane, &k) in b.ids[..b.len].iter().enumerate() {
+                    debug_assert_eq!(self.reverse_links[k].batch, usize::MAX);
+                    self.reverse_links[k] = LinkWriteback {
+                        batch,
+                        lane,
+                        spherical: true,
+                    };
+                }
+            }
+            for (batch, b) in self.joints.items[..self.joints.len].iter().enumerate() {
+                for (lane, &k) in b.ids[..b.len].iter().enumerate() {
+                    debug_assert_eq!(self.reverse_links[k].batch, usize::MAX);
+                    self.reverse_links[k] = LinkWriteback {
+                        batch,
+                        lane,
+                        spherical: false,
+                    };
+                }
+            }
+            while self.run_bad.len() < self.runs.len() {
+                self.run_bad.push(::core::sync::atomic::AtomicU8::new(0));
+            }
+            self.run_bad.truncate(self.runs.len());
             self.verified.rebuild(|indices| {
                 indices.clear();
                 indices.resize(total_indices, ([0; W], [0; W]));
                 Ok(())
             })?;
         }
+        for flag in &mut self.run_bad {
+            *flag.get_mut() = 0;
+        }
+        let any_bounce = ::core::sync::atomic::AtomicBool::new(false);
+        let breakable_total = ::core::sync::atomic::AtomicUsize::new(0);
+        let run_bad = &self.run_bad;
         macro_rules! fill {
-            ($storage:ident) => {{
+            ($storage:ident, $track_runs:expr, $track_bounce:expr, $track_break:expr) => {{
                 let batches = &mut self.$storage.items[..self.$storage.len];
                 let prepare = if !broad.modified_contacts {
                     Batch::<W, _>::prepare::<P, false>
@@ -474,34 +539,78 @@ impl<const W: usize> Pack<W> {
                 } else {
                     64 / W
                 };
+                let any_err = ::core::sync::atomic::AtomicBool::new(false);
                 for_each_dense_chunk(
                     batches,
                     chunk,
                     TaskKind::SolverGang,
                     scheduler,
                     |_, batches| {
+                        let mut local_err = false;
+                        let mut local_bounce = false;
+                        let mut local_break = 0usize;
+                        let mut cur_run = usize::MAX;
+                        let mut cur_bad = 0u8;
                         for batch in batches {
                             batch.error =
                                 prepare(batch, s, broad, budget, prep, combiners, rebuild).err();
+                            local_err |= batch.error.is_some();
+                            if $track_bounce {
+                                local_bounce |= batch.bounce;
+                            }
+                            if $track_runs {
+                                let bad = (!batch.static_a as u8) | ((!batch.isotropic as u8) << 1);
+                                if batch.run_idx == cur_run {
+                                    cur_bad |= bad;
+                                } else {
+                                    if cur_bad != 0 {
+                                        run_bad[cur_run].fetch_or(
+                                            cur_bad,
+                                            ::core::sync::atomic::Ordering::Relaxed,
+                                        );
+                                    }
+                                    cur_run = batch.run_idx;
+                                    cur_bad = bad;
+                                }
+                            }
+                            if $track_break {
+                                local_break += batch.breakable_lanes();
+                            }
+                        }
+                        if $track_runs && cur_bad != 0 {
+                            run_bad[cur_run]
+                                .fetch_or(cur_bad, ::core::sync::atomic::Ordering::Relaxed);
+                        }
+                        if $track_bounce && local_bounce {
+                            any_bounce.store(true, ::core::sync::atomic::Ordering::Relaxed);
+                        }
+                        if $track_break && local_break != 0 {
+                            breakable_total
+                                .fetch_add(local_break, ::core::sync::atomic::Ordering::Relaxed);
+                        }
+                        if local_err {
+                            any_err.store(true, ::core::sync::atomic::Ordering::Relaxed);
                         }
                     },
                 )?;
-                if let Some(err) = batches.iter().find_map(|b| b.error) {
+                if any_err.load(::core::sync::atomic::Ordering::Relaxed)
+                    && let Some(err) = batches.iter().find_map(|b| b.error)
+                {
                     return Err(err);
                 }
             }};
         }
-        fill!(contacts);
-        fill!(spherical);
-        fill!(joints);
-        self.any_bounce = self.contacts.items[..self.contacts.len]
-            .iter()
-            .any(|b| b.bounce);
-        for r in &mut self.runs {
-            if r.kind == Kind::Contact {
-                let slice = &self.contacts.items[r.first..r.end];
-                r.all_static_a = !slice.is_empty() && slice.iter().all(|b| b.static_a);
-                r.all_isotropic = !slice.is_empty() && slice.iter().all(|b| b.isotropic);
+        fill!(contacts, true, true, false);
+        fill!(spherical, true, false, true);
+        fill!(joints, false, false, true);
+        self.any_bounce = any_bounce.load(::core::sync::atomic::Ordering::Relaxed);
+        self.breakable_count = breakable_total.load(::core::sync::atomic::Ordering::Relaxed);
+        for (ri, r) in self.runs.iter_mut().enumerate() {
+            if r.kind == Kind::Contact || r.kind == Kind::Spherical {
+                let bad = *self.run_bad[ri].get_mut();
+                let non_empty = r.end > r.first;
+                r.all_static_a = non_empty && (bad & 1) == 0;
+                r.all_isotropic = non_empty && (bad & 2) == 0;
             }
         }
         if rebuild {
@@ -606,8 +715,108 @@ impl<const W: usize> Pack<W> {
             self.contacts
                 .store(s, events, if parallel { &self.reverse } else { &[] })?;
         }
+        let parallel_links = scheduler.worker_count() > 1
+            && (self.spherical.active + self.joints.active)
+                >= s.config.min_parallel_color_constraints.max(65)
+            && self.reverse_links.len() == s.links.len();
+        if parallel_links {
+            let spherical_batches = &self.spherical.items[..self.spherical.len];
+            let joint_batches = &self.joints.items[..self.joints.len];
+            let need_serial = ::core::sync::atomic::AtomicBool::new(false);
+            for_each_dense_pair(
+                &mut s.links,
+                &mut self.reverse_links,
+                128,
+                TaskKind::SolverGang,
+                scheduler,
+                |_, links, map| {
+                    let mut local_serial = false;
+                    for (link, slot) in links.iter_mut().zip(map) {
+                        if slot.batch == usize::MAX {
+                            continue;
+                        }
+                        let i = slot.lane;
+                        let (invalid, cache, peak) = if slot.spherical {
+                            let b = &spherical_batches[slot.batch];
+                            (
+                                b.invalid[i],
+                                Cache {
+                                    linear: b.data.linear.get(i),
+                                    last_h: b.h.0[i],
+                                    ..Default::default()
+                                },
+                                b.data.peak_lane(i),
+                            )
+                        } else {
+                            let b = &joint_batches[slot.batch];
+                            let joints = &b.data;
+                            let j = joints.joint[i];
+                            (
+                                b.invalid[i],
+                                Cache {
+                                    linear: if joints.kind == Kind::Joint {
+                                        j.linear
+                                    } else {
+                                        joints.anchors.linear.get(i)
+                                    },
+                                    angular: j.angular,
+                                    rows: j.rows,
+                                    phase: j.phase,
+                                    last_h: b.h.0[i],
+                                },
+                                joints.anchors.peak_lane(i),
+                            )
+                        };
+                        let ok = !invalid
+                            && peak.is_finite()
+                            && cache.phase.is_finite()
+                            && cache.linear.is_finite()
+                            && cache.angular.is_finite()
+                            && cache.rows.iter().all(|v| v.is_finite());
+                        if !ok {
+                            link.cache = Default::default();
+                            local_serial = true;
+                        } else {
+                            link.cache = cache;
+                            if peak.enabled {
+                                local_serial = true;
+                            }
+                        }
+                    }
+                    if local_serial {
+                        need_serial.store(true, ::core::sync::atomic::Ordering::Relaxed);
+                    }
+                },
+            )?;
+            if need_serial.load(::core::sync::atomic::Ordering::Relaxed) {
+                self.spherical.store_link_effects(s, events)?;
+                self.joints.store_link_effects(s, events)?;
+            }
+            return Ok(());
+        }
         self.spherical.store(s, events, &[])?;
         self.joints.store(s, events, &[])
+    }
+}
+impl<const W: usize, D: Rows<W>> Batch<W, D> {
+    pub(super) fn breakable_lanes(&mut self) -> usize {
+        match self.data.view() {
+            View::Spherical(j) => j.peaks.as_deref().map_or(0, |p| {
+                if p.any {
+                    p.lanes[..self.len].iter().filter(|x| x.enabled).count()
+                } else {
+                    0
+                }
+            }),
+            View::Joint(j) => j.anchors.peaks.as_deref().map_or(0, |p| {
+                if p.any {
+                    p.lanes[..self.len].iter().filter(|x| x.enabled).count()
+                } else {
+                    0
+                }
+            }),
+            View::Contact(_) => 0,
+        }
     }
 }
 impl<const W: usize, D: Rows<W>> Storage<W, D> {
@@ -687,7 +896,7 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
                                 last_h: lane_h,
                                 ..Default::default()
                             },
-                            j.peaks.lanes[i],
+                            j.peak_lane(i),
                         ),
                         View::Joint(joints) => {
                             let j = joints.joint[i];
@@ -703,7 +912,7 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
                                     phase: j.phase,
                                     last_h: lane_h,
                                 },
-                                joints.anchors.peaks.lanes[i],
+                                joints.anchors.peak_lane(i),
                             )
                         }
                         _ => return Err(BAD),
@@ -722,6 +931,63 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
                         s.links[k].cache = cache;
                         peak.collect(&s.links[k], events);
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn store_link_effects<P: WorldPos3>(
+        &mut self,
+        s: &mut State<P>,
+        events: &mut StepEvents,
+    ) -> Res {
+        for b in &mut self.items[..self.len] {
+            let has_break = match b.data.view() {
+                View::Spherical(j) => j.has_breakable(),
+                View::Joint(j) => j.anchors.has_breakable(),
+                View::Contact(_) => false,
+            };
+            for i in 0..b.len {
+                let k = b.ids[i];
+                let (cache, peak) = match b.data.view() {
+                    View::Spherical(j) => (
+                        Cache {
+                            linear: j.linear.get(i),
+                            last_h: b.h.0[i],
+                            ..Default::default()
+                        },
+                        j.peak_lane(i),
+                    ),
+                    View::Joint(joints) => {
+                        let j = joints.joint[i];
+                        (
+                            Cache {
+                                linear: if joints.kind == Kind::Joint {
+                                    j.linear
+                                } else {
+                                    joints.anchors.linear.get(i)
+                                },
+                                angular: j.angular,
+                                rows: j.rows,
+                                phase: j.phase,
+                                last_h: b.h.0[i],
+                            },
+                            joints.anchors.peak_lane(i),
+                        )
+                    }
+                    _ => return Err(BAD),
+                };
+                let ok = !b.invalid[i]
+                    && peak.is_finite()
+                    && cache.phase.is_finite()
+                    && cache.linear.is_finite()
+                    && cache.angular.is_finite()
+                    && cache.rows.iter().all(|v| v.is_finite());
+                if !ok {
+                    let d = s.links[k].desc;
+                    quarantine_pair(s, [d.body_a, d.body_b])?;
+                } else if has_break && peak.enabled {
+                    peak.collect(&s.links[k], events);
                 }
             }
         }
