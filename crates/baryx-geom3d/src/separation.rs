@@ -1,6 +1,6 @@
 //! Unsigned separation without contact clipping.
 use crate::{
-    precision::{Vector64, rotate, sqrt, wide},
+    precision::{narrow, rotate, sqrt, wide},
     *,
 };
 use baryx_foundation::{
@@ -40,14 +40,14 @@ pub fn segment_distance_3d(a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3) -> SegmentDis
     }
     let mut best = f64::INFINITY;
     let mut test = |s: f64, t: f64| {
-        let p = a + u.scale(s);
-        let q = b + v.scale(t);
-        let d = (p - q).norm2();
+        let p = a + (u * s);
+        let q = b + (v * t);
+        let d = (p - q).length_squared();
         if d < best {
             best = d;
             result = SegmentDistance3d {
-                point_a: p.narrow(),
-                point_b: q.narrow(),
+                point_a: narrow(p),
+                point_b: narrow(q),
                 s: s as f32,
                 t: t as f32,
                 distance_sq: d as f32,
@@ -62,11 +62,11 @@ pub fn segment_distance_3d(a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3) -> SegmentDis
         }
     };
     for k in [0., 1.] {
-        test(k, fraction((u.scale(k) - w).dot(v), v.norm2()));
-        test(fraction((w + v.scale(k)).dot(u), u.norm2()), k);
+        test(k, fraction(((u * k) - w).dot(v), v.length_squared()));
+        test(fraction((w + (v * k)).dot(u), u.length_squared()), k);
     }
     let n = u.cross(v);
-    let d = n.norm2();
+    let d = n.length_squared();
     if d > 0. {
         let s = w.cross(v).dot(n) / d;
         let t = w.cross(u).dot(n) / d;
@@ -88,7 +88,7 @@ pub struct ClosestPoints3d {
 }
 impl ClosestPoints3d {
     fn checked(a: DVec3, b: DVec3, d: f64) -> Option<Self> {
-        let (point_a, point_b, distance) = (a.narrow(), b.narrow(), d as f32);
+        let (point_a, point_b, distance) = (narrow(a), narrow(b), d as f32);
         (point_a.is_finite() && point_b.is_finite() && distance.is_finite()).then_some(Self {
             point_a,
             point_b,
@@ -173,7 +173,7 @@ fn parts(
                 let gap = (area.min - cell.max)
                     .max(cell.min - area.max)
                     .max(Vec3::ZERO);
-                if wide(gap).norm2() <= bound {
+                if wide(gap).length_squared() <= bound {
                     bound = shrink(f(&Cell(cell)));
                 }
                 bound < 0.
@@ -196,7 +196,7 @@ fn pair(
     tb: Transform3,
 ) -> Option<ClosestPoints3d> {
     let (v, x, y) = gjk::cast_core(a, ta, b, tb)?;
-    let norm2 = wide(v).norm2();
+    let norm2 = wide(v).length_squared();
     let len = sqrt(norm2);
     let (ra, rb) = (a.radius() as f64, b.radius() as f64);
     let sum = ra + rb;
@@ -223,21 +223,21 @@ fn two_planes(
     let origin = wide(ta.p);
     let n = rotate(ta.q, wide(h.normal));
     let r = rotate(tb.q, wide(g.normal));
-    let p = n * (h.offset as f64 / n.norm2());
+    let p = n * (h.offset as f64 / n.length_squared());
     let gap = r.dot(p - (wide(tb.p) - origin)) - g.offset as f64;
     let dir = n.cross(r);
     let q = if gap <= 0. {
         p
-    } else if dir.norm2() > 0. {
+    } else if dir.length_squared() > 0. {
         // Move along the first plane until we reach the second.
-        p - dir.cross(n) * (gap / dir.norm2())
+        p - dir.cross(n) * (gap / dir.length_squared())
     } else if n.dot(r) > 0. {
-        p - r * (gap / r.norm2())
+        p - r * (gap / r.length_squared())
     } else {
         return (
             origin + p,
-            origin + (p - r * (gap / r.norm2())),
-            gap / sqrt(r.norm2()),
+            origin + (p - r * (gap / r.length_squared())),
+            gap / sqrt(r.length_squared()),
         );
     };
     (origin + q, origin + q, 0.)
@@ -258,9 +258,9 @@ fn plane_pair(
     let delta = wide(tb.p) - origin;
     let mut best = None;
     let mut limit = f64::INFINITY;
-    let length = sqrt(n.norm2());
+    let length = sqrt(n.length_squared());
     let unit = n / length;
-    let direction = rotate(tb.q.conjugate(), -unit).narrow();
+    let direction = narrow(rotate(tb.q.conjugate(), -unit));
     parts(
         b,
         b.compute_aabb(Transform3::IDENTITY),

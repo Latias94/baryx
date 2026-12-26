@@ -28,9 +28,7 @@ pub fn solve_tgs_row(row: &mut ConstraintRow, velocity: f32, use_bias: bool) -> 
     next - old
 }
 
-/// Stable registration key. Keys are never reused along one timeline.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UserConstraintId(u64);
+pub use baryx_core::UserConstraintId;
 /// Extension of the dimension-neutral seven-stage contract with world-space Jacobians.
 /// Clone must independently preserve all mutable simulation state. Implement clone_from
 /// with reusable storage for heap-backed state. The permanent body list returned by `bodies()`
@@ -250,7 +248,7 @@ impl Custom {
         h.push_u64(self.next);
         h.push_u64(self.blocks.len() as u64);
         for b in &self.blocks {
-            h.push_u64(b.id.0);
+            h.push_u64(b.id.raw());
             h.push_u32(b.ordinal);
             h.push_u64(b.object.bodies().len() as u64);
             for id in b.object.bodies() {
@@ -484,7 +482,7 @@ impl Custom {
                 continue;
             }
             self.order
-                .push((b.owners.len() == 1, b.ordinal, b.id.0, index));
+                .push((b.owners.len() == 1, b.ordinal, b.id.raw(), index));
         }
         self.order.sort_unstable();
         for &(_, _, _, index) in &self.order {
@@ -808,8 +806,11 @@ impl<P: WorldPos3> World3dCore<P> {
             res?;
         }
 
-        let id = UserConstraintId(self.s.custom.next);
-        let next = id.0.checked_add(1).ok_or(PhysicsError::CapacityExceeded)?;
+        let id = UserConstraintId::from_raw(self.s.custom.next);
+        let next = id
+            .raw()
+            .checked_add(1)
+            .ok_or(PhysicsError::CapacityExceeded)?;
         for &id in bodies {
             self.wake_body(id)?;
         }

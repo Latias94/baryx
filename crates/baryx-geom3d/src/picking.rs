@@ -1,6 +1,6 @@
 //! Shared ray collectors and a triangle index without collision cooking.
 use crate::{
-    precision::{Vector64, rotate, wide},
+    precision::{narrow, rotate, wide},
     trimesh::{SurfaceTriangle, triangle_normal},
     *,
 };
@@ -213,7 +213,7 @@ impl RayQuery {
                 .rotate(if back_face { -f.normal } else { f.normal }),
             Vec3::Y,
         );
-        let point = (wide(self.ray.origin) + wide(self.ray.dir).scale(t)).narrow();
+        let point = narrow(wide(self.ray.origin) + (wide(self.ray.dir) * t));
         c.add_hit(QueryHit3d {
             hit: ShapeRayHit3d {
                 t: t as f32,
@@ -246,7 +246,7 @@ impl<F: FnMut(u32, &mut dyn QueryCollector3d) -> bool> Simd4Dispatch for Walk<'_
         let q = self.q;
         let limit = q.ray.max_t as f64;
         // Reject lanes outside the segment envelope before the precise f64 slab test.
-        let end = q.origin + q.dir.scale(limit);
+        let end = q.origin + (q.dir * limit);
         let span = |p: f64, e: f64| {
             let pad = (p.abs() + e.abs()) * 8. * f64::EPSILON;
             ((min_f64(p, e) - pad) as f32, (max_f64(p, e) + pad) as f32)
@@ -328,7 +328,7 @@ impl TriangleBvh3d {
                 return Err(PhysicsError::InvalidParameter);
             }
             let t = ids.map(|id| vertices[id as usize]);
-            if trimesh::area_vector(t).norm2() == 0. {
+            if trimesh::area_vector(t).length_squared() == 0. {
                 continue;
             }
             let k = originals.len();
@@ -469,7 +469,7 @@ impl TriangleBvh3d {
             |id, l| heightfield::project_triangle_into(p, self.face(id), l, &mut best),
         );
         let (v, n, id) = best?;
-        let point = (rotate(tf.q, v) + wide(tf.p)).narrow();
+        let point = narrow(rotate(tf.q, v) + wide(tf.p));
         let distance = precision::sqrt(limit) as f32;
         (point.is_finite() && distance.is_finite()).then_some((
             PointProjection3d {

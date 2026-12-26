@@ -2,7 +2,7 @@
 use crate::{
     ConvexHull3d, RayCastOptions3d, Shape3d, local,
     manifold::segment_point,
-    precision::{Vector64, closest_segment, rotate, sqrt, wide},
+    precision::{closest_segment, narrow, rotate, sqrt, unit, wide},
     unit_or, valid_tf,
 };
 use baryx_foundation::{
@@ -42,7 +42,7 @@ pub fn point_in_shape_3d(shape: &Shape3d, tf: Transform3, point: Vec3) -> bool {
         Shape3d::TaperedCapsule(c) => c.project_wide(precise()).2,
         Shape3d::TaperedCylinder(c) => c.contains_local(p),
         Shape3d::Sphere(s) => {
-            (precise() - wide(s.center)).norm2() <= s.radius as f64 * s.radius as f64
+            (precise() - wide(s.center)).length_squared() <= s.radius as f64 * s.radius as f64
         }
         Shape3d::Box(b) => {
             let d = p.abs() - b.half_extents;
@@ -50,7 +50,7 @@ pub fn point_in_shape_3d(shape: &Shape3d, tf: Transform3, point: Vec3) -> bool {
         }
         Shape3d::Capsule(c) => {
             let p = precise();
-            (p - closest_segment(wide(c.a), wide(c.b), p)).norm2()
+            (p - closest_segment(wide(c.a), wide(c.b), p)).length_squared()
                 <= c.radius as f64 * c.radius as f64
         }
         Shape3d::Cylinder(c) => {
@@ -164,7 +164,7 @@ pub(crate) fn raycast_shape_3d_precise(
     // Preserve the original parameterization. Rounding a unit direction
     // before projection can move a distant ray by more than the shape radius.
     let inv_rotate = |v| crate::precision::rotate(tf.q.conjugate(), v);
-    let o = inv_rotate(wide(ray.origin).sub(wide(tf.p)));
+    let o = inv_rotate(wide(ray.origin) - wide(tf.p));
     let d = inv_rotate(wide(ray.dir));
     let mut triangle_index = None;
     let mut back_face = false;
@@ -181,7 +181,7 @@ pub(crate) fn raycast_shape_3d_precise(
             Shape3d::HalfSpace(h) => slabs(o, d, [(h.normal, h.offset)])?,
             Shape3d::TaperedCapsule(c) => taper(o, d, *c)?,
             Shape3d::TaperedCylinder(c) => c.raycast_local(o, d)?,
-            Shape3d::Sphere(s) => sphere(o.sub(wide(s.center)), d, s.radius)?,
+            Shape3d::Sphere(s) => sphere(o - wide(s.center), d, s.radius)?,
             Shape3d::Box(b) => {
                 let h = b.half_extents;
                 slabs(
@@ -235,7 +235,7 @@ pub(crate) fn raycast_shape_3d_precise(
         ShapeRayHit3d {
             t: t as f32 + 0.0,
             normal: unit_or(tf.q.rotate(n), -dir),
-            point: wide(ray.origin).add(wide(ray.dir).scale(t)).narrow(),
+            point: narrow(wide(ray.origin) + (wide(ray.dir) * t)),
             subshape_id: match (shape, triangle_index) {
                 (Shape3d::TriMesh(m), Some(i)) => m.original_subshape_id(i)?,
                 _ => 0,
@@ -253,7 +253,7 @@ fn cylinder_hit(o: DVec3, d: DVec3, c: crate::Cylinder3d) -> Hit {
     if d.y != 0.0 {
         let sign = if d.y < 0.0 { 1.0 } else { -1.0 };
         let t = (sign * h - o.y) / d.y;
-        let p = o.add(d.scale(t));
+        let p = o + (d * t);
         if t >= 0.0 && p.x * p.x + p.z * p.z <= r as f64 * r as f64 {
             keep(&mut best, Some((t, Vec3::Y * sign as f32)))
         }
@@ -271,7 +271,7 @@ fn hull_hit(o: DVec3, d: DVec3, h: &ConvexHull3d) -> Hit {
             let denom = normal.dot(d);
             if denom < 0.0 {
                 let t = (h.radius() as f64 + p.offset as f64 - normal.dot(o)) / denom;
-                if t >= 0.0 && in_face(h, i, o.add(d.scale(t)).narrow()) {
+                if t >= 0.0 && in_face(h, i, narrow(o + (d * t))) {
                     keep(&mut best, Some((t, p.normal)))
                 }
             }
@@ -311,7 +311,7 @@ fn convex_exit_hit(shape: &Shape3d, o: DVec3, d: DVec3, max_t: f64) -> Hit {
             t_far = min_f64(t_far, (lo - ox) / dx);
         }
     }
-    let d_len = sqrt(d.norm2());
+    let d_len = sqrt(d.length_squared());
     if !t_far.is_finite() || d_len <= 0.0 {
         return None;
     }
@@ -321,16 +321,16 @@ fn convex_exit_hit(shape: &Shape3d, o: DVec3, d: DVec3, max_t: f64) -> Hit {
         max_t,
         baryx_foundation::math::max_f64(0.0, t_far) + margin_t,
     );
-    let end_local = o.add(d.scale(start_t));
+    let end_local = o + (d * start_t);
     // If the clamped end point is still strictly inside the solid, the ray never exits within max_t.
-    if point_in_shape_3d(shape, Transform3::IDENTITY, end_local.narrow()) {
+    if point_in_shape_3d(shape, Transform3::IDENTITY, narrow(end_local)) {
         return None;
     }
-    let inv_d = d.scale(-1.0);
+    let inv_d = d * (-1.0);
     let (inv_t, normal) = match shape {
         Shape3d::TaperedCapsule(c) => taper(end_local, inv_d, *c)?,
         Shape3d::TaperedCylinder(c) => c.raycast_local(end_local, inv_d)?,
-        Shape3d::Sphere(s) => sphere(end_local.sub(wide(s.center)), inv_d, s.radius)?,
+        Shape3d::Sphere(s) => sphere(end_local - wide(s.center), inv_d, s.radius)?,
         Shape3d::Box(b) => {
             let h = b.half_extents;
             slabs(
@@ -366,7 +366,7 @@ fn keep(best: &mut Hit, candidate: Hit) {
 fn slabs(o: DVec3, d: DVec3, planes: impl IntoIterator<Item = (Vec3, f32)>) -> Hit {
     let mut near = 0.0;
     let mut far = f64::MAX;
-    let mut normal = -d.unit();
+    let mut normal = -unit(d);
     for (n, offset) in planes {
         let speed = wide(n).dot(d);
         let gap = offset as f64 - wide(n).dot(o);
@@ -389,18 +389,18 @@ fn slabs(o: DVec3, d: DVec3, planes: impl IntoIterator<Item = (Vec3, f32)>) -> H
 }
 // Project first to avoid subtracting the two large squared lengths in the discriminant.
 fn sphere(o: DVec3, d: DVec3, r: f32) -> Hit {
-    let speed2 = d.norm2();
+    let speed2 = d.length_squared();
     if speed2 == 0.0 {
         return None;
     }
     let t = -o.dot(d) / speed2;
-    let perp = o.add(d.scale(t));
-    let chord2 = r as f64 * r as f64 - perp.norm2();
+    let perp = o + (d * t);
+    let chord2 = r as f64 * r as f64 - perp.length_squared();
     if chord2 < 0.0 {
         return None;
     }
     let dt = sqrt(chord2 / speed2);
-    (t >= dt).then(|| (t - dt, perp.sub(d.scale(dt)).unit()))
+    (t >= dt).then(|| (t - dt, unit(perp - (d * dt))))
 }
 fn taper(o: DVec3, d: DVec3, c: crate::TaperedCapsule3d) -> Hit {
     if c.radius_a == c.radius_b {
@@ -425,9 +425,9 @@ fn taper(o: DVec3, d: DVec3, c: crate::TaperedCapsule3d) -> Hit {
     // Intersect s² |x|² = (ra+k*y)², clipping to the tangent rings.
     let r = ra + k * y;
     let dr = k * dy;
-    let a = s2 * dx.norm2() - dr * dr;
+    let a = s2 * dx.length_squared() - dr * dr;
     let b = s2 * x.dot(dx) - r * dr;
-    let z = s2 * x.norm2() - r * r;
+    let z = s2 * x.length_squared() - r * r;
     let disc = b * b - a * z;
     if disc >= 0. {
         let q = if b < 0. {
@@ -442,7 +442,7 @@ fn taper(o: DVec3, d: DVec3, c: crate::TaperedCapsule3d) -> Hit {
             let h = y + t * dy;
             if t.is_finite() && h >= -k * ra && h <= l - k * rb {
                 let n = (x + dx * t) * s2 - u * (k * (ra + k * h));
-                keep(&mut best, Some((t, n.unit())))
+                keep(&mut best, Some((t, unit(n))))
             }
         }
     }
@@ -450,18 +450,21 @@ fn taper(o: DVec3, d: DVec3, c: crate::TaperedCapsule3d) -> Hit {
 }
 fn barrel(o: DVec3, d: DVec3, axis: DVec3, lo: f64, hi: f64, r: f32) -> Hit {
     // An unnormalized axis keeps the capsule end tests in squared-length units.
-    let radial = |v: DVec3| v.sub(axis.scale(v.dot(axis) / axis.norm2()));
+    let radial = |v: DVec3| v - (axis * (v.dot(axis) / axis.length_squared()));
     let (t, n) = sphere(radial(o), radial(d), r)?;
-    let height = axis.dot(o.add(d.scale(t)));
+    let height = axis.dot(o + (d * t));
     (height >= lo && height <= hi).then_some((t, n))
 }
 fn capsule(o: DVec3, d: DVec3, a: Vec3, b: Vec3, r: f32) -> Hit {
     let [a, b] = [a, b].map(wide);
-    let mut best = sphere(o.sub(a), d, r);
-    keep(&mut best, sphere(o.sub(b), d, r));
+    let mut best = sphere(o - a, d, r);
+    keep(&mut best, sphere(o - b, d, r));
     if a != b {
-        let axis = b.sub(a);
-        keep(&mut best, barrel(o.sub(a), d, axis, 0.0, axis.norm2(), r));
+        let axis = b - a;
+        keep(
+            &mut best,
+            barrel(o - a, d, axis, 0.0, axis.length_squared(), r),
+        );
     }
     best
 }

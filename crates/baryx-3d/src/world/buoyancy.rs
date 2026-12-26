@@ -104,15 +104,7 @@ fn scaled_impulse(v: Vec3, scale: f64) -> Res<Vec3> {
     Ok(j)
 }
 
-/// How a host fluid sample interacts with a parked island.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BuoyancyWakePolicy {
-    /// Leave equilibrated bodies parked until their environment changes.
-    #[default]
-    PreserveSleep,
-    /// Wake a submerged body after a change of level or current.
-    Wake,
-}
+pub use baryx_core::BuoyancyWakePolicy;
 
 // Solve (I + D J M^-1 J^T) impulse = -D velocity in point/spin coordinates.
 // Locked rows of M^-1 vanish. No matrix inverse or heap scratch is needed.

@@ -1,7 +1,7 @@
 //! Incremental convex hull cooking, closed half-edge topology and SIMD support queries.
 use crate::{
     Box3d, HullDispatchTier, MIN_SHAPE_THICKNESS_3D, MassProperties3d, classify_hull_tier,
-    precision::{Vector64, wide},
+    precision::{narrow, wide},
 };
 use PhysicsError::{CapacityExceeded, DegenerateShape, NonFinite};
 use alloc::{collections::BTreeMap, vec, vec::Vec};
@@ -196,16 +196,16 @@ impl ConvexHull3d {
             for i in 0..n {
                 let a = wide(vertices[poly[i]]);
                 let b = wide(vertices[poly[(i + 1) % n]]);
-                area = area.add(a.sub(origin).cross(b.sub(origin)));
+                area += (a - origin).cross(b - origin);
             }
-            let area_len = crate::precision::sqrt(area.norm2());
+            let area_len = crate::precision::sqrt(area.length_squared());
             if !area_len.is_finite() || area_len <= 0.0 {
                 return Err(DegenerateShape);
             }
             let inv_area = 1.0 / area_len;
-            let face_n = area.scale(inv_area);
+            let face_n = area * inv_area;
             for &idx in &poly {
-                let d = (face_n.dot(origin.sub(wide(vertices[idx])))) as f32;
+                let d = (face_n.dot(origin - wide(vertices[idx]))) as f32;
                 if !d.is_finite() || abs_f32(d) > plane_tol {
                     return Err(DegenerateShape);
                 }
@@ -214,10 +214,10 @@ impl ConvexHull3d {
                 let prev = wide(vertices[poly[(i + n - 1) % n]]);
                 let curr = wide(vertices[poly[i]]);
                 let next = wide(vertices[poly[(i + 1) % n]]);
-                let e1 = curr.sub(prev);
-                let e2 = next.sub(curr);
+                let e1 = curr - prev;
+                let e2 = next - curr;
                 let corner = e1.cross(e2).dot(face_n);
-                let edge_scale = crate::precision::sqrt(e1.norm2() * e2.norm2());
+                let edge_scale = crate::precision::sqrt(e1.length_squared() * e2.length_squared());
                 if !corner.is_finite() || corner < -f64::from(plane_tol) * edge_scale {
                     return Err(DegenerateShape);
                 }
@@ -327,11 +327,7 @@ impl ConvexHull3d {
             for (i, &a) in poly.iter().enumerate() {
                 let j = (i + 1) % n;
                 let b = poly[j];
-                area = area.add(
-                    wide(vertices[a])
-                        .sub(wide(origin))
-                        .cross(wide(vertices[b]).sub(wide(origin))),
-                );
+                area += (wide(vertices[a]) - wide(origin)).cross(wide(vertices[b]) - wide(origin));
                 let he_idx = half_edges.len();
                 if directed.insert((a, b), he_idx).is_some() {
                     return Err(DegenerateShape);
@@ -346,15 +342,15 @@ impl ConvexHull3d {
                     face: face as u16,
                 });
             }
-            let inv_area = 1.0 / crate::precision::sqrt(area.norm2());
-            let normal = area.scale(inv_area).narrow();
+            let inv_area = 1.0 / crate::precision::sqrt(area.length_squared());
+            let normal = narrow(area * inv_area);
             if normal == Vec3::ZERO || !normal.is_finite() {
                 return Err(DegenerateShape);
             }
             let mut width = 0.0;
             for &p in &vertices {
                 // Test against the unrounded plane, including its defining vertices.
-                let d = (area.dot(wide(origin).sub(wide(p))) * inv_area) as f32;
+                let d = (area.dot(wide(origin) - wide(p)) * inv_area) as f32;
                 if d < -plane_tol {
                     return Err(DegenerateShape);
                 }

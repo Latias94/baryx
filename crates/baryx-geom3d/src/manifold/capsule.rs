@@ -5,36 +5,36 @@ use super::{
 };
 use crate::{
     Shape3d, local, perpendicular,
-    precision::{Vector64, wide},
+    precision::{narrow, unit, wide},
     unit_or, world,
 };
 use baryx_foundation::math::{DVec3, Transform3, Vec3, abs_f32, clamp_f64, max_f32, min_f32};
 
 pub(crate) fn segment_point(a: Vec3, b: Vec3, p: Vec3) -> Vec3 {
-    project(wide(p), wide(a), wide(b).sub(wide(a))).narrow()
+    narrow(project(wide(p), wide(a), wide(b) - wide(a)))
 }
 fn project(x: DVec3, origin: DVec3, dir: DVec3) -> DVec3 {
-    let d = dir.norm2();
+    let d = dir.length_squared();
     if d == 0.0 {
         origin
     } else {
-        origin.add(dir.scale(clamp_f64(x.sub(origin).dot(dir) / d, 0.0, 1.0)))
+        origin + (dir * (clamp_f64((x - origin).dot(dir) / d, 0.0, 1.0)))
     }
 }
 pub(super) fn closest_segments(a: [Vec3; 2], b: [Vec3; 2]) -> (Vec3, Vec3) {
     let [p, q] = a.map(wide);
     let [r, s] = b.map(wide);
-    let u = q.sub(p);
-    let v = s.sub(r);
+    let u = q - p;
+    let v = s - r;
     let n = u.cross(v);
-    let det = n.norm2();
+    let det = n.length_squared();
     // Tiny crossing angles can still produce a well-defined interior minimum.
     if det > 0.0 {
-        let delta = r.sub(p);
+        let delta = r - p;
         let x = delta.cross(v).dot(n) / det;
         let y = delta.cross(u).dot(n) / det;
         if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
-            return (p.add(u.scale(x)).narrow(), r.add(v.scale(y)).narrow());
+            return (narrow(p + (u * x)), narrow(r + (v * y)));
         }
     }
     let mut best = (p, project(p, r, v));
@@ -43,11 +43,11 @@ pub(super) fn closest_segments(a: [Vec3; 2], b: [Vec3; 2]) -> (Vec3, Vec3) {
         (project(r, p, u), r),
         (project(s, p, u), s),
     ] {
-        if x.sub(y).norm2() < best.0.sub(best.1).norm2() {
+        if (x - y).length_squared() < (best.0 - best.1).length_squared() {
             best = (x, y);
         }
     }
-    (best.0.narrow(), best.1.narrow())
+    (narrow(best.0), narrow(best.1))
 }
 #[derive(Clone, Copy)]
 pub(super) struct Sweep {
@@ -134,9 +134,9 @@ pub(super) fn clip_line(a: Poly<'_>, face: FaceAxis, [p, q]: [Vec3; 2]) -> Optio
     for i in 0..count {
         let v = wide(a.vertex(f, i));
         let v_next = wide(a.vertex(f, (i + 1) % count));
-        let side = v_next.sub(v).cross(nw);
-        let x = side.dot(pw.sub(v));
-        let y = side.dot(qw.sub(v));
+        let side = (v_next - v).cross(nw);
+        let x = side.dot(pw - v);
+        let y = side.dot(qw - v);
         if x > 0.0 && y > 0.0 {
             return None;
         }
@@ -149,8 +149,8 @@ pub(super) fn clip_line(a: Poly<'_>, face: FaceAxis, [p, q]: [Vec3; 2]) -> Optio
             return None;
         }
     }
-    let d = qw.sub(pw);
-    Some([pw.add(d.scale(lo)).narrow(), pw.add(d.scale(hi)).narrow()])
+    let d = qw - pw;
+    Some([narrow(pw + (d * lo)), narrow(pw + (d * hi))])
 }
 fn box_sphere(a: Poly<'_>, h: Vec3, b: Sweep, limit: f32) -> Manifold3d {
     let p = local(a.tf, b.line[0]);
@@ -231,10 +231,7 @@ pub(super) fn poly_sweep(a: Poly<'_>, b: Sweep, limit: f32) -> Manifold3d {
             }
             // Intersect the hull's Gauss arc with the segment's great circle.
             let n = if x == -y {
-                let axis = wide(edge.line[1])
-                    .sub(wide(edge.line[0]))
-                    .cross(wide(u))
-                    .unit();
+                let axis = unit((wide(edge.line[1]) - wide(edge.line[0])).cross(wide(u)));
                 if on_arc(edge, axis) { axis } else { -axis }
             } else {
                 (x + (y - x) * (s / (s - t))).normalize_or_zero()
@@ -242,7 +239,7 @@ pub(super) fn poly_sweep(a: Poly<'_>, b: Sweep, limit: f32) -> Manifold3d {
             if n == Vec3::ZERO {
                 continue;
             }
-            let gap = wide(p).sub(wide(edge.line[0])).dot(wide(n)) as f32;
+            let gap = (wide(p) - wide(edge.line[0])).dot(wide(n)) as f32;
             if gap > max_gap {
                 return Manifold3d::default();
             }
@@ -260,7 +257,7 @@ pub(super) fn poly_sweep(a: Poly<'_>, b: Sweep, limit: f32) -> Manifold3d {
         let mut m = Manifold3d::with_normal(n);
         let v = a.vertex(face.index, 0);
         for (j, z) in points.into_iter().enumerate() {
-            let gap = wide(n).dot(wide(z).sub(wide(v))) as f32;
+            let gap = wide(n).dot(wide(z) - wide(v)) as f32;
             m.add(
                 a.tf,
                 b.tf,

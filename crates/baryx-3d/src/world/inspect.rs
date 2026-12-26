@@ -95,8 +95,9 @@ const PALETTE: [u32; 16] = [
     0x64b5f6ff, 0xffb74dff, 0x9575cdff, 0x4dd0e1ff, 0xe57373ff, 0xdce775ff, 0x7986cbff, 0xa1887fff,
 ];
 
-const DYNAMIC_COLOR_MASK: u32 = (1u32 << 24) - 1;
-const STATIC_COLOR_MASK: u32 = 0x7F00_0000;
+const DYNAMIC_COLOR_MASK: u32 = (1u32 << baryx_core::disjoint::DYNAMIC_COLOR_COUNT) - 1;
+const STATIC_COLOR_MASK: u32 =
+    ((1u32 << baryx_core::disjoint::OVERFLOW_COLOR_INDEX) - 1) & !DYNAMIC_COLOR_MASK;
 
 /// Zero-allocation stack-backed greedy 32-color assigner mirroring `ConstraintGraph`.
 struct LocalGraphColorer {
@@ -115,7 +116,7 @@ impl LocalGraphColorer {
                 let ib = (b as usize) & 255;
                 let free = !(self.masks[ia] | self.masks[ib]) & DYNAMIC_COLOR_MASK;
                 if free == 0 {
-                    31
+                    baryx_core::disjoint::OVERFLOW_COLOR_INDEX
                 } else {
                     let bit = free & free.wrapping_neg();
                     self.masks[ia] |= bit;
@@ -127,14 +128,14 @@ impl LocalGraphColorer {
                 let ia = (a as usize) & 255;
                 let free = !self.masks[ia] & STATIC_COLOR_MASK;
                 if free == 0 {
-                    31
+                    baryx_core::disjoint::OVERFLOW_COLOR_INDEX
                 } else {
                     let color = 31 - free.leading_zeros();
                     self.masks[ia] |= 1u32 << color;
                     color as usize
                 }
             }
-            _ => 31,
+            _ => baryx_core::disjoint::OVERFLOW_COLOR_INDEX,
         }
     }
 }

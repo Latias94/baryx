@@ -57,17 +57,18 @@ pub(super) fn encode_stream<P: WorldPos3>(
 }
 pub(super) fn decode_stream<P: WorldPos3>(
     r: &mut BinaryReader<'_>,
-    l: BinaryLimits,
+    budget: &mut BinaryBudget,
     s: &mut State<P>,
     table: &[Shape3d],
 ) -> Res {
-    let qn = r.limited_records(BinaryLimitKind::Shapes, l.max_shapes, 25)?;
+    let l = budget.limits();
+    let qn = r.budget_records(budget, BinaryLimitKind::Shapes, 25)?;
     let mut queue = vec_reserve(qn)?;
     for _ in 0..qn {
         let order = (r.u64()?, r.u64()?, r.u64()?);
         let blob = if flag(r)? {
             let o = d3r(r)?;
-            let shape = read_ref(r, l, table)?;
+            let shape = read_ref(r, budget, table)?;
             Some(StaticChunkBlob3d::binary_new(o, shape)?)
         } else {
             None
@@ -82,12 +83,19 @@ pub(super) fn decode_stream<P: WorldPos3>(
     let revision = r.u64()?;
     let cn = r.limited_records(BinaryLimitKind::Bodies, l.max_bodies, 57)?;
     let mut entries = vec_reserve(cn)?;
+    let mut chunk_leaves = 0usize;
     for _ in 0..cn {
         let id = StaticChunkId(r.u32()?, r.u32()?);
         let b = body(r)?;
         let o = d3r(r)?;
         check(P::from_dvec3(o).to_dvec3() == o)?;
-        let ln = r.limited_records(BinaryLimitKind::Shapes, l.max_shapes, 44)?;
+        let ln = cumulative_records(
+            r,
+            &mut chunk_leaves,
+            l.max_shapes,
+            BinaryLimitKind::Shapes,
+            44,
+        )?;
         let mut leaves = vec_reserve(ln)?;
         for _ in 0..ln {
             leaves.push(Bvh4Leaf3d {
@@ -121,7 +129,7 @@ pub(super) fn decode_stream<P: WorldPos3>(
             let k = r.u64()?;
             let rev = r.u64()?;
             let so = d3r(r)?;
-            let sh = read_ref(r, l, table)?;
+            let sh = read_ref(r, budget, table)?;
             Some((k, rev, StaticChunkBlob3d::binary_new(so, sh)?))
         } else {
             None

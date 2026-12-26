@@ -4,11 +4,7 @@ use super::{
     sat::FaceAxis,
     types::{CYLINDER_TILT_ALIGN_TAN_SQ, FeatureId3d, Manifold3d},
 };
-use crate::{
-    Cylinder3d, perpendicular,
-    precision::{Vector64, wide},
-    unit_or, world,
-};
+use crate::{Cylinder3d, perpendicular, precision::wide, unit_or, world};
 use baryx_foundation::math::{Transform3, Vec3, abs_f32};
 
 #[derive(Default, Clone, Copy)]
@@ -257,8 +253,7 @@ pub(super) fn enrich_poly_cylinder_face(
                 let margin = a.margin();
                 let mut out = Manifold3d::with_normal(n);
                 for (j, q) in seg.into_iter().enumerate() {
-                    let dist = ((wide(face_n).dot(wide(q).sub(wide(face_origin)))
-                        - f64::from(margin))
+                    let dist = ((wide(face_n).dot(wide(q) - wide(face_origin)) - f64::from(margin))
                         / f64::from(denom)) as f32;
                     if dist <= limit {
                         let point_a = q - n * dist;

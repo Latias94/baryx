@@ -4,7 +4,7 @@ use crate::{
     gjk::collide_convex_gjk_epa,
     manifold::segment_point,
     perpendicular,
-    precision::{Vector64, rotate, sqrt, wide},
+    precision::{narrow, rotate, sqrt, unit, wide},
     query::{hull_edges, in_face},
     trimesh::SurfaceTriangle,
     unit_or, valid_tf,
@@ -100,7 +100,7 @@ impl SoftBodyTriAccumulator {
             return;
         }
         let (q, feature) = closest_point_on_triangle_f64(p, a, b, c);
-        let d2 = p.sub(q).norm2();
+        let d2 = (p - q).length_squared();
         if d2 > self.best_d2 {
             return;
         }
@@ -155,15 +155,15 @@ impl SoftBodyTriAccumulator {
         let r = f64::from(self.vertex_radius);
         let t_thick = f64::from(self.triangle_thickness);
         let n_tri = wide(tri.face_normal);
-        let delta = p.sub(tri.q);
+        let delta = p - tri.q;
         let dist = sqrt(tri.d2);
-        let signed_plane_dist = p.sub(tri.a).dot(n_tri);
+        let signed_plane_dist = (p - tri.a).dot(n_tri);
 
         if signed_plane_dist >= 0.0 {
             let pen = r - dist;
             if pen > 0.0 && pen.is_finite() {
                 let raw = if dist > 1.0e-12 {
-                    delta.unit()
+                    unit(delta)
                 } else {
                     tri.face_normal
                 };
@@ -216,7 +216,7 @@ impl SoftBodyTriAccumulator {
         let pen = r - dist;
         if pen > 0.0 && pen.is_finite() {
             let raw = if dist > 1.0e-12 {
-                delta.unit()
+                unit(delta)
             } else {
                 -tri.face_normal
             };
@@ -242,16 +242,16 @@ pub(crate) fn closest_point_on_triangle_f64(
     b: DVec3,
     c: DVec3,
 ) -> (DVec3, TriFeature) {
-    let ab = b.sub(a);
-    let ac = c.sub(a);
-    let ap = p.sub(a);
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
     let d1 = ab.dot(ap);
     let d2 = ac.dot(ap);
     if d1 <= 0.0 && d2 <= 0.0 {
         return (a, TriFeature::Vertex(0));
     }
 
-    let bp = p.sub(b);
+    let bp = p - b;
     let d3 = ab.dot(bp);
     let d4 = ac.dot(bp);
     if d3 >= 0.0 && d4 <= d3 {
@@ -262,10 +262,10 @@ pub(crate) fn closest_point_on_triangle_f64(
     if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
         let denom = d1 - d3;
         let v = if denom != 0.0 { d1 / denom } else { 0.0 };
-        return (a.add(ab.scale(v)), TriFeature::Edge(0));
+        return ((a + (ab * v)), TriFeature::Edge(0));
     }
 
-    let cp = p.sub(c);
+    let cp = p - c;
     let d5 = ab.dot(cp);
     let d6 = ac.dot(cp);
     if d6 >= 0.0 && d5 <= d6 {
@@ -276,7 +276,7 @@ pub(crate) fn closest_point_on_triangle_f64(
     if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
         let denom = d2 - d6;
         let w = if denom != 0.0 { d2 / denom } else { 0.0 };
-        return (a.add(ac.scale(w)), TriFeature::Edge(2));
+        return ((a + (ac * w)), TriFeature::Edge(2));
     }
 
     let va = d3 * d6 - d5 * d4;
@@ -284,7 +284,7 @@ pub(crate) fn closest_point_on_triangle_f64(
         let num = d4 - d3;
         let denom = num + (d5 - d6);
         let w = if denom != 0.0 { num / denom } else { 0.0 };
-        return (b.add(c.sub(b).scale(w)), TriFeature::Edge(1));
+        return ((b + ((c - b) * w)), TriFeature::Edge(1));
     }
 
     let sum = va + vb + vc;
@@ -292,16 +292,16 @@ pub(crate) fn closest_point_on_triangle_f64(
         let inv = 1.0 / sum;
         let v = vb * inv;
         let w = vc * inv;
-        return (a.add(ab.scale(v)).add(ac.scale(w)), TriFeature::Face);
+        return (((a + (ab * v)) + (ac * w)), TriFeature::Face);
     }
 
     // Degenerate zero-area fallback: closest of the three boundary edges.
     let mut best_q = crate::precision::closest_segment(a, b, p);
-    let mut best_d2 = p.sub(best_q).norm2();
+    let mut best_d2 = (p - best_q).length_squared();
     let mut best_feat = TriFeature::Edge(0);
     for (edge_idx, (u, v)) in [(1usize, (b, c)), (2usize, (c, a))] {
         let q = crate::precision::closest_segment(u, v, p);
-        let d2 = p.sub(q).norm2();
+        let d2 = (p - q).length_squared();
         if d2 < best_d2 {
             best_d2 = d2;
             best_q = q;
@@ -447,11 +447,8 @@ impl Shape3d {
         {
             return None;
         }
-        let p_local_f64 = rotate(
-            shape_tf.q.conjugate(),
-            wide(world_point).sub(wide(shape_tf.p)),
-        );
-        let p_local = p_local_f64.narrow();
+        let p_local_f64 = rotate(shape_tf.q.conjugate(), wide(world_point) - wide(shape_tf.p));
+        let p_local = narrow(p_local_f64);
         if !p_local.is_finite() {
             return None;
         }

@@ -35,6 +35,61 @@
 //! # Ok(()) }
 //! ```
 //!
+//! ## Pull-model stepping & v0.4 capabilities
+//!
+//! - **Pull-model step execution**: [World3dCore::begin_step] / [WorldStep3d] drive the fixed
+//!   tick stage-by-stage with bit-exact parity to [World3dCore::step] and transactional rollback
+//!   on drop or error.
+//! - **Joints & paths**: 12 joint families including [SwingTwistJoint3d], [PathConstraint3d]
+//!   over cubic Hermite splines ([PathConstraintPathHermite3d]), and custom [UserConstraint3d]
+//!   blocks.
+//! - **Terrain, explosions & hydrostatics**: localized CoW [World3dCore::modify_heightfield_samples]
+//!   and [World3dCore::modify_voxel_cells], occluded radial [ExplosionDesc3d] blasts,
+//!   [BuoyancySurface3d] / [submerged_volume_3d], and in-place [World3dCore::set_shape_tangent_speed].
+//! - **Articulations (`articulation` feature)**: Featherstone ABA with soft limits, RNEA
+//!   [ArticulationTree::compute_inverse_dynamics], and DLS [ArticulationTree::solve_ik_target].
+//! - **Bounded binary state & telemetry**: cumulative [BinaryLimits] decoding, [WorldStats3d],
+//!   and [ReconcilePolicy] rollback diagnostics.
+//!
+//! ```rust
+//! use baryx_3d::{
+//!     BodyDesc3d, DigestMode, PhysicsError, Shape3d, ShapeDesc3d, Sphere3d, Vec3, World3d,
+//!     World3dSnapshot,
+//! };
+//! # fn main() -> Result<(), PhysicsError> {
+//! let mut pull = World3d::new();
+//! let ball = pull.create_body(BodyDesc3d::dynamic_at(Vec3::Y * 2.0))?;
+//! pull.attach_shape(ball, ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5)?)))?;
+//! let mut snap = World3dSnapshot::default();
+//! pull.capture_snapshot(&mut snap);
+//! let mut direct = World3d::new();
+//! direct.restore_snapshot(&snap)?;
+//!
+//! direct.step(1.0 / 60.0)?;
+//! let mut step = pull.begin_step(1.0 / 60.0)?;
+//! while step.continue_step()? {}
+//! step.finish_step()?;
+//! assert_eq!(
+//!     pull.state_digest(DigestMode::ExactInternal)?,
+//!     direct.state_digest(DigestMode::ExactInternal)?,
+//! );
+//! # Ok(()) }
+//! ```
+//!
+//! ```rust
+//! use baryx_3d::{BodyDesc3d, Box3d, ExplosionDesc3d, PhysicsError, Shape3d, ShapeDesc3d, Vec3, World3d};
+//! # fn main() -> Result<(), PhysicsError> {
+//! const BLAST: ExplosionDesc3d = ExplosionDesc3d::new(Vec3::ZERO, 3.0, 2.0, 12.0);
+//! let mut world = World3d::new();
+//! let crate_body = world.create_body(BodyDesc3d::dynamic_at(Vec3::new(1.5, 0.5, 0.0)))?;
+//! world.attach_shape(crate_body, ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5))?)))?;
+//! world.sync_queries()?;
+//! let affected = world.explode(BLAST)?;
+//! assert_eq!(affected, 1);
+//! assert!(world.body_velocity(crate_body).unwrap().0.x > 0.0);
+//! # Ok(()) }
+//! ```
+//!
 //! To record checkpoints, set [SolverConfig::enable_determinism_log]
 //! to `true` at runtime. Determinism is always on.
 //!
@@ -47,6 +102,7 @@
 //! | `f64-world` | Add double-precision position types alongside the f32 API. |
 //! | `glam` | Provide component conversions at the math boundary. |
 //! | `bytemuck` | Implement `Pod` and `Zeroable` for supported plain data types. |
+//! | `serde` | Enable `no_std` zero-allocation `Serialize`/`Deserialize` on math types. |
 //!
 //! [Guide](https://frankorz.com/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
 
@@ -76,6 +132,7 @@ pub use baryx_core::{
     solver_sets::{BodyType, LockedAxes3d, SolverConfig},
 };
 pub use foundation::{
+    binary::BinaryLimits,
     bvh::{CollisionFilter, Ray3d, StaticChunkBvh4_3d},
     error::{BinaryLimitKind, PhysicsError},
     id::{BodyId, JointId, ShapeId},
@@ -94,9 +151,10 @@ pub use articulation::{
     Drive, IkResult3d, IkSettings3d, IkTarget3d, JointState, LinkBody, SpatialVec6,
 };
 pub use geom::{
-    BackFaceMode, ConstraintPlane3d, CookedMeshBlob, FeatureId3d, HeightField3d,
+    BackFaceMode, ConstraintPlane3d, CookedMeshBlob, FeatureId3d, FluidPlane3d, HeightField3d,
     InternalEdgeRemovingCollector3d, RayCastOptions3d, ScaledHeightField3d, ScaledShape3d,
-    ShapeCastHit3d, ShapeCastStatus, ShapeQueryOptions3d, solve_planes_3d,
+    ShapeCastHit3d, ShapeCastStatus, ShapeQueryOptions3d, SubmergedVolume3d, solve_planes_3d,
+    submerged_volume_3d, submerged_volume_relative_3d,
 };
 #[cfg(feature = "articulation")]
 pub use world::{
@@ -107,7 +165,9 @@ mod joint;
 mod mass;
 mod path;
 mod world;
-pub use baryx_foundation::math::{Aabb3, DVec3, Quat, SymMat3, Transform3, Vec3};
+pub use baryx_foundation::math::{
+    Aabb3, DVec3, Quat, SymMat3, Transform3, Vec3, WorldTransform3F64,
+};
 pub use body::{BodyDesc3d, ShapeDesc3d, WorldPos3};
 pub use joint::{
     AngularLimitRange3d, AngularMotor3d, AngularMotorSpring3d, GearJoint3d, JointAxis3d,

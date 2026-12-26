@@ -7,7 +7,7 @@ use crate::TriMesh3d;
 use alloc::{vec, vec::Vec};
 use baryx_foundation::{
     BinaryLimitKind,
-    binary::{BinaryLimits, check_limit},
+    binary::{BinaryBudget, BinaryLimits},
     bvh::{CHILD_INDEX_MASK, EMPTY_SLOT},
     error::PhysicsError::{self, *},
     hash::CanonicalHasher,
@@ -190,32 +190,81 @@ impl CookedMeshBlob {
     }
     /// Verifies and reconstructs one mesh. Halo records consume three vertices
     /// and one triangle each. All allocations derive from checked section slices.
+    ///
+    /// # Errors
+    /// - [`PhysicsError::BinaryLimitExceeded`] if byte, shape, section, vertex, or triangle limits
+    ///   are exceeded.
+    /// - [`PhysicsError::BinarySchema`] if the magic header (`BARYXMSH`) or schema version is
+    ///   unsupported.
+    /// - [`PhysicsError::BinaryChecksum`] if the BLAKE3 payload digest does not match.
+    /// - [`PhysicsError::BinaryMalformed`] if the buffer is truncated, unaligned, has invalid
+    ///   directory offsets/tags/lengths, or fails deterministic re-cook verification.
+    /// - [`PhysicsError::NonFinite`] or [`PhysicsError::DegenerateShape`] for invalid geometry.
     pub fn load_bytes_with_limits(
         b: &[u8],
         limits: BinaryLimits,
     ) -> Result<TriMesh3d, PhysicsError> {
-        check_limit(BinaryLimitKind::TotalBytes, b.len(), limits.max_total_bytes)?;
-        check_limit(BinaryLimitKind::Shapes, 1, limits.max_shapes)?;
-        if b.len() < HEADER
-            || b.len() > u32::MAX as usize
-            || !b.len().is_multiple_of(4)
-            || &b[..8] != MAGIC
-            || b[8..16] != VERSION
-        {
-            return Err(InvalidParameter);
+        let mut budget = BinaryBudget::new(limits);
+        Self::load_bytes_with_budget(b, &mut budget)
+    }
+    /// Verifies and reconstructs one standalone mesh while charging `TotalBytes`, `Shapes(1)`,
+    /// `Sections`, `Vertices`, and `Triangles` cumulatively against `budget`.
+    ///
+    /// # Errors
+    /// See [`Self::load_bytes_with_limits`].
+    pub fn load_bytes_with_budget(
+        b: &[u8],
+        budget: &mut BinaryBudget,
+    ) -> Result<TriMesh3d, PhysicsError> {
+        Self::load_bytes_inner(b, budget, false)
+    }
+    /// Verifies and reconstructs one mesh embedded inside an already-budgeted container frame
+    /// (such as `BARYXWLD`), charging `Vertices` and `Triangles` cumulatively against `budget`
+    /// without double-counting the outer frame's `TotalBytes`, `Sections`, or `Shapes`.
+    ///
+    /// # Errors
+    /// See [`Self::load_bytes_with_limits`].
+    pub fn load_embedded_bytes_with_budget(
+        b: &[u8],
+        budget: &mut BinaryBudget,
+    ) -> Result<TriMesh3d, PhysicsError> {
+        Self::load_bytes_inner(b, budget, true)
+    }
+    fn load_bytes_inner(
+        b: &[u8],
+        budget: &mut BinaryBudget,
+        embedded: bool,
+    ) -> Result<TriMesh3d, PhysicsError> {
+        if !embedded {
+            budget.charge(BinaryLimitKind::TotalBytes, b.len())?;
+            budget.charge(BinaryLimitKind::Shapes, 1)?;
+        }
+        if b.len() < 8 {
+            return Err(BinaryMalformed);
+        }
+        if &b[..8] != MAGIC {
+            return Err(BinarySchema);
+        }
+        if b.len() < 16 {
+            return Err(BinaryMalformed);
+        }
+        if b[8..16] != VERSION {
+            return Err(BinarySchema);
+        }
+        if b.len() < HEADER || b.len() > u32::MAX as usize || !b.len().is_multiple_of(4) {
+            return Err(BinaryMalformed);
         }
         let count = word(&b[48..]) as usize;
         if !(7..=8).contains(&count) {
-            return Err(InvalidParameter);
+            return Err(BinaryMalformed);
         }
-        check_limit(BinaryLimitKind::Sections, count, limits.max_sections)?;
+        if !embedded {
+            budget.charge(BinaryLimitKind::Sections, count)?;
+        }
         let start = HEADER + 16 * count;
         let mut cursor = start + DOMAIN.len() + 1;
-        if b.len() < cursor
-            || &b[start..cursor] != b"BARYXMSH.v1\0"
-            || digest(&b[start..]) != b[16..48]
-        {
-            return Err(InvalidParameter);
+        if b.len() < cursor || &b[start..cursor] != b"BARYXMSH.v1\0" {
+            return Err(BinaryMalformed);
         }
         let mut sections: [&[u8]; 8] = [&[]; 8];
         for (i, d) in b[HEADER..start].as_chunks::<16>().0.iter().enumerate() {
@@ -227,32 +276,30 @@ impl CookedMeshBlob {
                 || len == 0
                 || !len.is_multiple_of([12, 12, 4, 12, 3, 128, 44, 36][i])
             {
-                return Err(InvalidParameter);
+                return Err(BinaryMalformed);
             }
-            let end = offset.checked_add(len).ok_or(InvalidParameter)?;
-            sections[i] = b.get(offset..end).ok_or(InvalidParameter)?;
-            cursor = end.checked_next_multiple_of(4).ok_or(InvalidParameter)?;
+            let end = offset.checked_add(len).ok_or(BinaryMalformed)?;
+            sections[i] = b.get(offset..end).ok_or(BinaryMalformed)?;
+            cursor = end.checked_next_multiple_of(4).ok_or(BinaryMalformed)?;
         }
         let [verts, faces, ids, normals, edges, _, leaves, halo] = sections;
         let n = faces.len() / 12;
-        check_limit(
-            BinaryLimitKind::Vertices,
-            verts.len() / 12 + halo.len() / 12,
-            limits.max_vertices,
-        )?;
-        check_limit(
-            BinaryLimitKind::Triangles,
-            n + halo.len() / 36,
-            limits.max_triangles,
-        )?;
         if cursor != b.len()
             || ids.len() / 4 != n
             || normals.len() / 12 != n
             || edges.len() / 3 != n
             || leaves.len() / 44 != n
         {
-            return Err(InvalidParameter);
+            return Err(BinaryMalformed);
         }
+        if digest(&b[start..]) != b[16..48] {
+            return Err(BinaryChecksum);
+        }
+        budget.charge(
+            BinaryLimitKind::Vertices,
+            verts.len() / 12 + halo.len() / 12,
+        )?;
+        budget.charge(BinaryLimitKind::Triangles, n + halo.len() / 36)?;
         if normals
             .as_chunks::<12>()
             .0
@@ -265,7 +312,7 @@ impl CookedMeshBlob {
         if originals.windows(2).any(|p| p[0] >= p[1])
             || originals.iter().any(|&i| i >= CHILD_INDEX_MASK)
         {
-            return Err(InvalidParameter);
+            return Err(BinaryMalformed);
         }
         let vertices = verts
             .as_chunks::<12>()
@@ -291,7 +338,7 @@ impl CookedMeshBlob {
         }
         mesh.originals = originals;
         if Self::cook(&mesh).to_bytes() != b {
-            return Err(InvalidParameter);
+            return Err(BinaryMalformed);
         }
         Ok(mesh)
     }
@@ -412,11 +459,11 @@ mod tests {
         for (section, bits, error) in [
             (0, f32::NAN.to_bits(), NonFinite),
             (1, u32::MAX, DegenerateShape),
-            (2, u32::MAX, InvalidParameter),
+            (2, u32::MAX, BinaryMalformed),
             (3, f32::INFINITY.to_bits(), NonFinite),
-            (4, 0x12345678, InvalidParameter),
-            (5, u32::MAX, InvalidParameter),
-            (6, f32::NAN.to_bits(), InvalidParameter),
+            (4, 0x12345678, BinaryMalformed),
+            (5, u32::MAX, BinaryMalformed),
+            (6, f32::NAN.to_bits(), BinaryMalformed),
             (7, f32::NEG_INFINITY.to_bits(), NonFinite),
         ] {
             let mut bad = bytes.clone();
@@ -433,8 +480,100 @@ mod tests {
         for offset in [48, 56, 60, 64, 72, 76] {
             let mut bad = bytes.clone();
             bad[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-            assert_eq!(CookedMeshBlob::from_bytes(bad), Err(InvalidParameter));
+            assert_eq!(CookedMeshBlob::from_bytes(bad), Err(BinaryMalformed));
         }
+
+        // Schema, checksum, and truncation error classification (P1-3).
+        assert_eq!(
+            CookedMeshBlob::load_bytes(&bytes[..4]).unwrap_err(),
+            BinaryMalformed
+        );
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(
+            CookedMeshBlob::load_bytes(&bad_magic).unwrap_err(),
+            BinarySchema
+        );
+
+        let mut bad_version = bytes.clone();
+        bad_version[8] = 99;
+        assert_eq!(
+            CookedMeshBlob::load_bytes(&bad_version).unwrap_err(),
+            BinarySchema
+        );
+
+        let mut bad_checksum = bytes.clone();
+        bad_checksum[20] ^= 0x01;
+        assert_eq!(
+            CookedMeshBlob::load_bytes(&bad_checksum).unwrap_err(),
+            BinaryChecksum
+        );
+        assert_eq!(
+            CookedMeshBlob::load_bytes(&bytes[..bytes.len() - 4]).unwrap_err(),
+            BinaryMalformed
+        );
+    }
+
+    #[test]
+    fn cumulative_budget_enforces_multi_blob_limits_and_embedded_mode() {
+        use BinaryLimitKind::*;
+        let m = TriMesh3d::try_new_with_ghost_halo(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Z],
+            vec![[0, 2, 1]],
+            vec![[Vec3::X, Vec3::Z, Vec3::X + Vec3::Z]],
+        )
+        .unwrap();
+        let blob = CookedMeshBlob::cook(&m);
+        let b = blob.to_bytes();
+
+        // Standalone cumulative budget charges TotalBytes, Shapes, Sections, Vertices, Triangles.
+        let mut exact_two = BinaryBudget::new(BinaryLimits {
+            max_total_bytes: b.len() * 2,
+            max_shapes: 2,
+            max_sections: 16,
+            max_vertices: 12,
+            max_triangles: 4,
+            ..BinaryLimits::default()
+        });
+        CookedMeshBlob::load_bytes_with_budget(b, &mut exact_two).unwrap();
+        CookedMeshBlob::load_bytes_with_budget(b, &mut exact_two).unwrap();
+        assert_eq!(exact_two.used(TotalBytes), b.len() * 2);
+        assert_eq!(exact_two.used(Shapes), 2);
+        assert_eq!(exact_two.used(Sections), 16);
+        assert_eq!(exact_two.used(Vertices), 12);
+        assert_eq!(exact_two.used(Triangles), 4);
+
+        // A third mesh is rejected by the cumulative budget on TotalBytes.
+        assert_eq!(
+            CookedMeshBlob::load_bytes_with_budget(b, &mut exact_two).unwrap_err(),
+            BinaryLimitExceeded {
+                kind: TotalBytes,
+                limit: b.len() * 2,
+                requested: b.len() * 3,
+            }
+        );
+
+        // Embedded mode charges only Vertices & Triangles cumulatively without double-counting
+        // outer frame TotalBytes / Shapes / Sections.
+        let mut emb = BinaryBudget::new(BinaryLimits {
+            max_total_bytes: 0,
+            max_shapes: 0,
+            max_sections: 0,
+            max_vertices: 11,
+            max_triangles: 10,
+            ..BinaryLimits::default()
+        });
+        CookedMeshBlob::load_embedded_bytes_with_budget(b, &mut emb).unwrap();
+        assert_eq!(emb.used(Vertices), 6);
+        assert_eq!(emb.used(Triangles), 2);
+        assert_eq!(
+            CookedMeshBlob::load_embedded_bytes_with_budget(b, &mut emb).unwrap_err(),
+            BinaryLimitExceeded {
+                kind: Vertices,
+                limit: 11,
+                requested: 12,
+            }
+        );
     }
     #[test]
     fn multi_node_blas_and_absent_halo_roundtrip() {

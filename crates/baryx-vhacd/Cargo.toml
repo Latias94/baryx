@@ -7,7 +7,10 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/baryx-vhacd"
-description = "Deterministic pure-Rust offline convex decomposition (VHACD) for Baryx 3D geometry."
+readme = "README.md"
+description = "Deterministic pure-Rust offline convex decomposition (VHACD & CoACD-style MeshCut), mesh sanitization, and BLAKE3-authenticated compound caching for Baryx 3D."
+keywords = ["physics", "vhacd", "convex-decomposition", "collision", "no-std"]
+categories = ["game-engines", "simulation", "algorithms", "no-std"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -18,6 +21,18 @@ default = ["std"]
 std = [
     "baryx-foundation/std",
     "baryx-geom3d/std",
+]
+glam = [
+    "baryx-foundation/glam",
+    "baryx-geom3d/glam",
+]
+bytemuck = [
+    "baryx-foundation/bytemuck",
+    "baryx-geom3d/bytemuck",
+]
+serde = [
+    "baryx-foundation/serde",
+    "baryx-geom3d/serde",
 ]
 
 [dependencies]

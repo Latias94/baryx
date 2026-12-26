@@ -1,7 +1,7 @@
 use super::types::PointProjection3d;
 use crate::{
     FeatureId3d, Shape3d,
-    precision::{Vector64, closest_segment, rotate, sqrt, wide},
+    precision::{closest_segment, narrow, rotate, sqrt, unit, wide},
     unit_or, valid_tf,
 };
 use baryx_foundation::{
@@ -69,15 +69,15 @@ pub(crate) fn project_precise(
     let p = rotate(tf.q.conjugate(), wide(point) - wide(tf.p));
     let rounded = |q: DVec3, r: f32, fallback: Vec3| {
         let delta = p - q;
-        let n = if delta.norm2() > 0. {
+        let n = if delta.length_squared() > 0. {
             delta.normalize_or_zero()
         } else {
             wide(fallback)
         };
         (
             q + n * r as f64,
-            n.narrow(),
-            delta.norm2() <= r as f64 * r as f64,
+            narrow(n),
+            delta.length_squared() <= r as f64 * r as f64,
         )
     };
     let mut feature_id = FeatureId3d(0);
@@ -86,7 +86,7 @@ pub(crate) fn project_precise(
         Shape3d::HalfSpace(h) => {
             let n = wide(h.normal);
             let gap = p.dot(n) - h.offset as f64;
-            (p - n * (gap / n.norm2()), h.normal, gap <= 0.)
+            (p - n * (gap / n.length_squared()), h.normal, gap <= 0.)
         }
         Shape3d::TaperedCapsule(c) => c.project_wide(p),
         Shape3d::TaperedCylinder(c) => c.project_wide(p),
@@ -117,14 +117,14 @@ pub(crate) fn project_precise(
             }
             feature_id = FeatureId3d(mask);
             if inside {
-                (p + n * axis.dot(v), n.narrow(), true)
+                (p + n * axis.dot(v), narrow(n), true)
             } else {
-                (q, (p - q).unit(), false)
+                (q, unit(p - q), false)
             }
         }
         Shape3d::Cylinder(c) => {
             let radial = DVec3::new(p.x, 0., p.z);
-            let axis = if radial.norm2() > 0. {
+            let axis = if radial.length_squared() > 0. {
                 radial.normalize_or_zero()
             } else {
                 DVec3::X
@@ -135,14 +135,14 @@ pub(crate) fn project_precise(
             let up = if p.y < 0. { -DVec3::Y } else { DVec3::Y };
             if inside {
                 if cap <= side {
-                    (p + up * cap, up.narrow(), true)
+                    (p + up * cap, narrow(up), true)
                 } else {
-                    (p + axis * side, axis.narrow(), true)
+                    (p + axis * side, narrow(axis), true)
                 }
             } else {
                 let q = axis * min_f64(radial.length(), c.radius as f64)
                     + DVec3::Y * clamp_f64(p.y, -c.half_height as f64, c.half_height as f64);
-                (q, (p - q).unit(), false)
+                (q, unit(p - q), false)
             }
         }
         Shape3d::ConvexHull(h) => {
@@ -155,7 +155,7 @@ pub(crate) fn project_precise(
             }
             let (d, i, n) = best;
             feature_id = FeatureId3d(i as u32);
-            if d <= 0. || crate::query::in_face(h, i, p.narrow()) {
+            if d <= 0. || crate::query::in_face(h, i, narrow(p)) {
                 (
                     p + wide(n) * (h.radius() as f64 - d),
                     n,
@@ -203,9 +203,7 @@ pub(crate) fn project_precise(
                 _ => None,
             }?;
             let distance = crate::precision::sqrt(best_d2) as f32;
-            let point = crate::precision::rotate(tf.q, best_q)
-                .add(wide(tf.p))
-                .narrow();
+            let point = narrow(crate::precision::rotate(tf.q, best_q) + wide(tf.p));
             if !point.is_finite() || !distance.is_finite() || best_d2 > max_d2 {
                 return None;
             }
@@ -213,7 +211,7 @@ pub(crate) fn project_precise(
                 Shape3d::TriMesh(m) => m.originals.binary_search(&subshape).ok().map(|i| i as u32),
                 _ => Some(subshape),
             };
-            let is_inside = matches!(shape,Shape3d::Voxels(v) if v.contains_cell_point(p.narrow()));
+            let is_inside = matches!(shape,Shape3d::Voxels(v) if v.contains_cell_point(narrow(p)));
             let best_n = if is_inside && distance > 0. {
                 -best_n
             } else {
@@ -235,9 +233,9 @@ pub(crate) fn project_precise(
             ));
         }
     };
-    let d2 = (q - p).norm2();
+    let d2 = (q - p).length_squared();
     let distance = sqrt(d2) as f32;
-    let q = (wide(tf.p) + rotate(tf.q, q)).narrow();
+    let q = narrow(wide(tf.p) + rotate(tf.q, q));
     if !q.is_finite() || !distance.is_finite() || d2 > max_d2 {
         return None;
     }

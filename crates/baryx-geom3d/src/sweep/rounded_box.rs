@@ -1,7 +1,7 @@
 use super::types::{ShapeCastHit3d, ShapeCastStatus};
 use crate::{
     Box3d, FeatureId3d, Shape3d,
-    precision::{Vector64, rotate, sqrt, wide},
+    precision::{narrow, rotate, sqrt, unit, wide},
     valid_tf,
 };
 use baryx_foundation::math::{
@@ -85,7 +85,7 @@ impl LinearRoundedBoxSweep3d {
                     rotate(start.q, wide(s.center))
                 };
                 (
-                    start_p.add(offset),
+                    (start_p + offset),
                     DVec3::ZERO,
                     false,
                     f64::from(s.radius) + extra,
@@ -94,8 +94,8 @@ impl LinearRoundedBoxSweep3d {
                 )
             }
             Shape3d::Capsule(c) => {
-                let mid = wide(c.a).add(wide(c.b)).scale(0.5);
-                let half = wide(c.b).sub(wide(c.a)).scale(0.5);
+                let mid = (wide(c.a) + wide(c.b)) * 0.5;
+                let half = (wide(c.b) - wide(c.a)) * 0.5;
                 let offset = if mid == DVec3::ZERO {
                     DVec3::ZERO
                 } else if identity_q {
@@ -105,7 +105,7 @@ impl LinearRoundedBoxSweep3d {
                 };
                 let r = f64::from(c.radius) + extra;
                 if half == DVec3::ZERO {
-                    (start_p.add(offset), DVec3::ZERO, false, r, None, None)
+                    ((start_p + offset), DVec3::ZERO, false, r, None, None)
                 } else {
                     let local_ax = aligned_axis(half);
                     let world_ax = if identity_q {
@@ -113,7 +113,7 @@ impl LinearRoundedBoxSweep3d {
                     } else {
                         aligned_axis(rotate(start.q, half))
                     };
-                    (start_p.add(offset), half, true, r, local_ax, world_ax)
+                    ((start_p + offset), half, true, r, local_ax, world_ax)
                 }
             }
             _ => return None,
@@ -151,7 +151,7 @@ impl LinearRoundedBoxSweep3d {
             return Some(None);
         }
         let identity_q = target_q == Quat::IDENTITY;
-        let rel = self.start_center.sub(target_position);
+        let rel = self.start_center - target_position;
         let (p0, v, capsule_axis, axial) = if identity_q {
             let cap_ax = if self.is_capsule {
                 Some(self.world_capsule_axis?)
@@ -723,31 +723,31 @@ fn build_rounded_box_hit(
     let w_query_local = if gap == 0.0 {
         w_target_local
     } else {
-        w_target_local.add(n_local_vec.scale(gap))
+        w_target_local + (n_local_vec * gap)
     };
 
     let (n_world, precise_target, precise_query) = if identity_q {
         (
-            n_local_vec.narrow(),
-            target_position.add(w_target_local),
+            narrow(n_local_vec),
+            (target_position + w_target_local),
             if gap == 0.0 {
-                target_position.add(w_target_local)
+                target_position + w_target_local
             } else {
-                target_position.add(w_query_local)
+                target_position + w_query_local
             },
         )
     } else {
-        let wt = target_position.add(rotate(target_q, w_target_local));
+        let wt = target_position + (rotate(target_q, w_target_local));
         let wq = if gap == 0.0 {
             wt
         } else {
-            target_position.add(rotate(target_q, w_query_local))
+            target_position + (rotate(target_q, w_query_local))
         };
-        (rotate(target_q, n_local_vec).unit(), wt, wq)
+        (unit(rotate(target_q, n_local_vec)), wt, wq)
     };
 
-    let witness_query = precise_query.narrow();
-    let witness_target = precise_target.narrow();
+    let witness_query = narrow(precise_query);
+    let witness_target = narrow(precise_target);
     let sep = flush_subnormal_f32(gap as f32);
     if !witness_query.is_finite()
         || !witness_target.is_finite()

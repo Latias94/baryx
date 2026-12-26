@@ -737,7 +737,10 @@ impl<P: WorldPos3> World3dCore<P> {
         finite(v.is_finite())?;
         Ok(v)
     }
-    /// Effective inverse mass along a direction at a point.
+    /// Effective inverse mass (`kg⁻¹`) along direction `n` at world point `p` (`m`), returning
+    /// `None` on invalid handles, zero direction, or non-finite inputs.
+    ///
+    /// See [`Self::try_inverse_mass_at_point`] for the checked error-reporting variant.
     pub fn inverse_mass_at_point(&self, id: BodyId, p: P, n: Vec3) -> Option<f32> {
         self.try_inverse_mass_at_point(id, p, n).ok()
     }
@@ -754,7 +757,17 @@ impl<P: WorldPos3> World3dCore<P> {
         let r = b.rigid(s.locked_axes().0);
         Some((b.com(), r.inv_mass, r.inv_i))
     }
-    /// Checked directional inverse effective mass.
+    /// Checked directional inverse effective mass (`kg⁻¹`) at world point `p` (`m`) along
+    /// direction `n` (automatically normalized).
+    ///
+    /// Computes `nᵀ M⁻¹ n + (r × n)ᵀ I⁻¹ (r × n)` in world coordinates respecting translational
+    /// and rotational axis locks. Static and kinematic bodies return `0.0`.
+    ///
+    /// # Errors
+    /// - [`PhysicsError::NonFinite`] if `p`, `n`, or the computed inverse mass is `NaN` or
+    ///   infinite.
+    /// - [`PhysicsError::InvalidParameter`] if `n` normalizes to zero.
+    /// - [`PhysicsError::InvalidHandle`] if `id` is not a live body handle.
     pub fn try_inverse_mass_at_point(&self, id: BodyId, p: P, n: Vec3) -> Res<f32> {
         finite(valid_pos(p) && n.is_finite())?;
         let n = n.normalize_or_zero();

@@ -500,8 +500,16 @@ impl ArticulationTree {
     /// Exact Recursive Newton-Euler Algorithm (RNEA) inverse dynamics in internal `f64` precision.
     ///
     /// Computes `out_tau = M(q) * qdd + C(q, qdot) * qdot + g(q)` (including joint rotor `armature`
-    /// on the diagonal of `M(q)`). `out_tau` must have length [`Self::dof_count`]. Zero heap
-    /// allocations in steady state.
+    /// on the diagonal of `M(q)`), with `gravity` in `m/s²`, generalized accelerations `qdd` in
+    /// `rad/s²` (revolute/spherical) or `m/s²` (prismatic), and output generalized efforts
+    /// `out_tau` in `N·m` (revolute/spherical) or `N` (prismatic). `out_tau` must have length
+    /// [`Self::dof_count`]. Zero heap allocations in steady state.
+    ///
+    /// # Errors
+    /// - [`PhysicsError::InvalidParameter`] if `out_tau.len() != self.dof_count()` or
+    ///   `qdd` is `Some(acc)` with `acc.len() != self.dof_count()`.
+    /// - [`PhysicsError::NonFinite`] if `gravity`, any entry of `qdd`, or any computed generalized
+    ///   effort is `NaN` or infinite.
     pub fn compute_inverse_dynamics(
         &mut self,
         gravity: Vec3,
@@ -511,10 +519,16 @@ impl ArticulationTree {
         self.rnea_solve(gravity, qdd, true, out_tau)
     }
 
-    /// Computes the generalized gravitational torque/force vector `g(q)` needed to hold the
-    /// current configuration stationary against `gravity` (`qdot = 0`, `qdd = 0`).
+    /// Computes the generalized gravitational torque/force vector `g(q)` (`N·m` for rotary DOFs,
+    /// `N` for prismatic DOFs) needed to hold the current configuration stationary against
+    /// `gravity` (`m/s²`, with `qdot = 0`, `qdd = 0`).
     ///
     /// `out_tau` must have length [`Self::dof_count`]. Zero heap allocations in steady state.
+    ///
+    /// # Errors
+    /// - [`PhysicsError::InvalidParameter`] if `out_tau.len() != self.dof_count()`.
+    /// - [`PhysicsError::NonFinite`] if `gravity` or any computed generalized effort is `NaN` or
+    ///   infinite.
     pub fn compute_generalized_gravity_force(
         &mut self,
         gravity: Vec3,
@@ -523,10 +537,15 @@ impl ArticulationTree {
         self.rnea_solve(gravity, None, false, out_tau)
     }
 
-    /// Computes the generalized Coriolis and centrifugal velocity-product vector `C(q, qdot) * qdot`
-    /// at the current configuration and velocities (`gravity = 0`, `qdd = 0`).
+    /// Computes the generalized Coriolis and centrifugal velocity-product vector
+    /// `C(q, qdot) * qdot` (`N·m` for rotary DOFs, `N` for prismatic DOFs) at the current
+    /// configuration and velocities (`gravity = 0`, `qdd = 0`).
     ///
     /// `out_tau` must have length [`Self::dof_count`]. Zero heap allocations in steady state.
+    ///
+    /// # Errors
+    /// - [`PhysicsError::InvalidParameter`] if `out_tau.len() != self.dof_count()`.
+    /// - [`PhysicsError::NonFinite`] if any computed generalized effort is `NaN` or infinite.
     pub fn compute_coriolis_and_centrifugal_force(&mut self, out_tau: &mut [f32]) -> Checked<()> {
         self.rnea_solve(Vec3::ZERO, None, true, out_tau)
     }

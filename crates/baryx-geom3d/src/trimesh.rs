@@ -1,6 +1,6 @@
 //! Indexed triangle surfaces with baked active edges and a local-space BVH4.
 use crate::BackFaceMode;
-use crate::precision::{Vector64, sqrt, wide};
+use crate::precision::{sqrt, unit, wide};
 use alloc::{sync::Arc, vec, vec::Vec};
 mod qbvh;
 mod ray;
@@ -82,7 +82,7 @@ impl TriMesh3d {
                 return false;
             }
             for (p, q) in [(a, b), (b, c), (c, a)] {
-                let d2 = wide(q).sub(wide(p)).norm2();
+                let d2 = (wide(q) - wide(p)).length_squared();
                 if d2 > 0.0 {
                     min_edge_sq = min_f64(min_edge_sq, d2);
                 }
@@ -138,7 +138,7 @@ impl TriMesh3d {
                 if pj.x - pi.x > weld_tol {
                     break;
                 }
-                if canon[vj] == u32::MAX && pj.sub(pi).norm2() <= weld_tol_sq {
+                if canon[vj] == u32::MAX && (pj - pi).length_squared() <= weld_tol_sq {
                     canon[vj] = cid;
                 }
                 j += 1;
@@ -166,7 +166,7 @@ impl TriMesh3d {
                 .iter()
                 .copied()
                 .take_while(|&i| f64::from(vertices[i as usize].x) - p.x <= weld_tol)
-                .find(|&i| (wide(vertices[i as usize]) - p).norm2() <= weld_tol_sq)
+                .find(|&i| (wide(vertices[i as usize]) - p).length_squared() <= weld_tol_sq)
                 .map(|i| canon[i as usize])
         };
         if !ghosts.is_empty() {
@@ -299,7 +299,7 @@ impl TriMesh3d {
     }
 }
 pub(crate) fn triangle_normal(points: [Vec3; 3]) -> Vec3 {
-    area_vector(points).unit()
+    unit(area_vector(points))
 }
 pub(crate) fn area_vector(points: [Vec3; 3]) -> DVec3 {
     // Minimize the product of the incident lengths (largest sine). A coordinate
@@ -309,9 +309,9 @@ pub(crate) fn area_vector(points: [Vec3; 3]) -> DVec3 {
     let mut key = [u32::MAX; 3];
     let mut normal = DVec3::ZERO;
     for (i, p) in points.into_iter().enumerate() {
-        let a = v[(i + 1) % 3].sub(v[i]);
-        let b = v[(i + 2) % 3].sub(v[i]);
-        let cost = a.norm2() * b.norm2();
+        let a = v[(i + 1) % 3] - v[i];
+        let b = v[(i + 2) % 3] - v[i];
+        let cost = a.length_squared() * b.length_squared();
         let bits = [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
         if (cost, bits) < (best, key) {
             best = cost;
@@ -352,8 +352,8 @@ impl SurfaceTriangle {
         let [a, b, c] = self.vertices.map(wide);
         let n = wide(self.normal);
         let p = wide(p);
-        let area = b.sub(a).cross(c.sub(a)).dot(n);
-        [(b, c), (c, a), (a, b)].map(|(x, y)| y.sub(x).cross(p.sub(x)).dot(n) / area)
+        let area = (b - a).cross(c - a).dot(n);
+        [(b, c), (c, a), (a, b)].map(|(x, y)| (y - x).cross(p - x).dot(n) / area)
     }
     pub(crate) fn contains_projection(&self, p: Vec3) -> bool {
         self.barycentric(p).iter().all(|&w| w >= -1.0e-6)

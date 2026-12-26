@@ -1,9 +1,5 @@
 //! Indexed, outward-wound surface extraction and exact tile selection.
-use crate::{
-    precision::{Vector64, wide},
-    trimesh::SurfaceTriangle,
-    *,
-};
+use crate::{precision::wide, trimesh::SurfaceTriangle, *};
 use alloc::{collections::BTreeMap, vec::Vec};
 use baryx_foundation::{
     bvh::CollisionFilter,
@@ -61,7 +57,7 @@ pub(crate) fn intersects(t: [Vec3; 3], b: Aabb3) -> bool {
     if !bounds(t).intersects(b) {
         return false;
     }
-    let c = (wide(b.min) + wide(b.max)).scale(0.5);
+    let c = (wide(b.min) + wide(b.max)) * 0.5;
     let h = wide(b.max) - c;
     let p = t.map(|v| wide(v) - c);
     let e = [p[1] - p[0], p[2] - p[1], p[0] - p[2]];
@@ -96,7 +92,7 @@ impl<'a> Writer<'a> {
     pub(crate) fn push(&mut self, t: [Vec3; 3]) {
         if self.v.len() > u32::MAX as usize - 3
             || !t.iter().all(|v| v.is_finite())
-            || trimesh::area_vector(t).norm2() == 0.
+            || trimesh::area_vector(t).length_squared() == 0.
         {
             return;
         }

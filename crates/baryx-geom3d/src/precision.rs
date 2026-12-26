@@ -7,37 +7,16 @@ pub(crate) fn wide(v: Vec3) -> DVec3 {
     DVec3::new(v.x as f64, v.y as f64, v.z as f64)
 }
 
-pub(crate) trait Vector64: Sized {
-    fn sub(self, rhs: Self) -> Self;
-    fn add(self, rhs: Self) -> Self;
-    fn scale(self, k: f64) -> Self;
-    fn norm2(self) -> f64;
-    fn narrow(self) -> Vec3;
-    fn unit(self) -> Vec3;
+pub(crate) fn narrow(v: DVec3) -> Vec3 {
+    v.sub_to_f32(DVec3::ZERO).flush_subnormal()
 }
-impl Vector64 for DVec3 {
-    fn sub(self, v: Self) -> Self {
-        Self::new(self.x - v.x, self.y - v.y, self.z - v.z)
-    }
-    fn add(self, v: Self) -> Self {
-        Self::new(self.x + v.x, self.y + v.y, self.z + v.z)
-    }
-    fn scale(self, k: f64) -> Self {
-        Self::new(self.x * k, self.y * k, self.z * k)
-    }
-    fn norm2(self) -> f64 {
-        self.dot(self)
-    }
-    fn narrow(self) -> Vec3 {
-        self.sub_to_f32(Self::ZERO).flush_subnormal()
-    }
-    fn unit(self) -> Vec3 {
-        let len = sqrt(self.norm2());
-        if len > 0.0 {
-            self.scale(1.0 / len).narrow()
-        } else {
-            Vec3::ZERO
-        }
+
+pub(crate) fn unit(v: DVec3) -> Vec3 {
+    let len = sqrt(v.length_squared());
+    if len > 0.0 {
+        narrow(v * (1.0 / len))
+    } else {
+        Vec3::ZERO
     }
 }
 
@@ -65,8 +44,8 @@ pub(crate) fn sqrt(x: f64) -> f64 {
 
 pub(crate) fn rotate(q: Quat, v: DVec3) -> DVec3 {
     let axis = wide(Vec3::new(q.x, q.y, q.z));
-    let t = axis.cross(v).scale(2.);
-    v.add(t.scale(q.w as f64)).add(axis.cross(t))
+    let t = axis.cross(v) * 2.;
+    v + t * (q.w as f64) + axis.cross(t)
 }
 
 pub(crate) fn outward(lo: DVec3, hi: DVec3) -> Aabb3 {
@@ -85,11 +64,11 @@ pub(crate) fn outward(lo: DVec3, hi: DVec3) -> Aabb3 {
 }
 
 pub(crate) fn closest_segment(a: DVec3, b: DVec3, p: DVec3) -> DVec3 {
-    let ab = b.sub(a);
-    if ab.norm2() == 0. {
+    let ab = b - a;
+    if ab.length_squared() == 0. {
         return a;
     }
-    a.add(ab.scale(clamp_f64(p.sub(a).dot(ab) / ab.norm2(), 0., 1.)))
+    a + ab * clamp_f64((p - a).dot(ab) / ab.length_squared(), 0., 1.)
 }
 
 // atan(t) = t - t³ tail(t²). After octant reduction |t| <= sqrt(2)-1,

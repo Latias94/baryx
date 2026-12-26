@@ -1,7 +1,7 @@
 //! Plane cuts and deterministic enclosing volumes.
 use crate::{
     export::{Writer, key},
-    precision::{Vector64, sqrt, wide},
+    precision::{narrow, sqrt, unit, wide},
     *,
 };
 use alloc::{collections::BTreeMap, vec::Vec};
@@ -27,7 +27,7 @@ fn cut(p: Plane3, a: Vec3, b: Vec3) -> Vec3 {
     let (a, b) = if key(a) < key(b) { (a, b) } else { (b, a) };
     let x = distance(p, a);
     let y = distance(p, b);
-    (wide(a) + (wide(b) - wide(a)).scale(x / (x - y))).narrow()
+    narrow(wide(a) + ((wide(b) - wide(a)) * (x / (x - y))))
 }
 /// Splits the polyhedral core, retaining the collision margin. Positive half first.
 /// Empty halves and pieces below the hull cooker's thickness limit are absent.
@@ -111,7 +111,7 @@ pub fn split_mesh_by_plane_3d(
             continue;
         }
         let t = ids.map(|i| vertices[i as usize]);
-        if !t.iter().all(|v| v.is_finite()) || trimesh::area_vector(t).norm2() == 0. {
+        if !t.iter().all(|v| v.is_finite()) || trimesh::area_vector(t).length_squared() == 0. {
             continue;
         }
         let d = t.map(|v| distance(p, v));
@@ -206,7 +206,7 @@ fn contains(ring: &[Corner], p: Corner) -> bool {
 fn cap_loops(loops: Vec<Vec<Vec3>>, normal: DVec3, pos: &mut Writer<'_>, neg: &mut Writer<'_>) {
     let origin = wide(loops[0][0]);
     let z = normal.normalize_or_zero();
-    let y = z.cross(wide(perpendicular(z.narrow()))).normalize_or_zero();
+    let y = z.cross(wide(perpendicular(narrow(z)))).normalize_or_zero();
     let x = y.cross(z);
     let mut rings: Vec<Vec<_>> = loops
         .into_iter()
@@ -370,20 +370,20 @@ pub fn bounding_sphere_3d(points: &[Vec3]) -> Option<Sphere3d> {
         Vec3::new(1., 1., -1.),
     ] {
         let (a, b) = extrema(points, axis);
-        let d = (wide(a) - wide(b)).norm2();
+        let d = (wide(a) - wide(b)).length_squared();
         if d > diameter {
             pair = (a, b);
             diameter = d;
         }
     }
-    let mut c = (wide(pair.0) + wide(pair.1)).scale(0.5);
+    let mut c = (wide(pair.0) + wide(pair.1)) * 0.5;
     let mut r = 0.5 * sqrt(diameter);
     for &v in points {
         let d = wide(v) - c;
-        let len = sqrt(d.norm2());
+        let len = sqrt(d.length_squared());
         if len > r {
             r = (r + len) * 0.5;
-            c += d.scale(1. - r / len);
+            c += d * (1. - r / len);
         }
     }
     let mut best = c;
@@ -392,7 +392,7 @@ pub fn bounding_sphere_3d(points: &[Vec3]) -> Option<Sphere3d> {
         let mut far = c;
         let mut rr = 0.;
         for &v in points {
-            let d = (wide(v) - c).norm2();
+            let d = (wide(v) - c).length_squared();
             if d > rr {
                 rr = d;
                 far = wide(v);
@@ -402,12 +402,12 @@ pub fn bounding_sphere_3d(points: &[Vec3]) -> Option<Sphere3d> {
             radius = rr;
             best = c;
         }
-        c = c + (far - c).scale(1. / (i + 2) as f64);
+        c = c + ((far - c) * (1. / (i + 2) as f64));
     }
-    let center = best.narrow();
+    let center = narrow(best);
     let mut radius = 0.;
     for &p in points {
-        let d = (wide(p) - wide(center)).norm2();
+        let d = (wide(p) - wide(center)).length_squared();
         radius = max_f32(radius, narrow_up_f32(sqrt(d)));
         if (p - center).length().is_finite() {
             radius = max_f32(radius, (p - center).length())
@@ -484,11 +484,11 @@ pub fn oriented_bounding_box_3d(points: &[Vec3]) -> Option<Obb3d> {
     let mut score = (f64::INFINITY, f64::INFINITY);
     let mut best = None;
     let mut test = |x: Vec3, z: Vec3| {
-        let y = wide(z).cross(wide(x)).unit();
+        let y = unit(wide(z).cross(wide(x)));
         if y == Vec3::ZERO {
             return;
         }
-        let axes = [wide(y).cross(wide(z)).unit(), y, z];
+        let axes = [unit(wide(y).cross(wide(z))), y, z];
         let mut center = wide(points[0]);
         let mut extent = [0.; 3];
         for (i, n) in axes.iter().copied().enumerate() {
@@ -499,14 +499,14 @@ pub fn oriented_bounding_box_3d(points: &[Vec3]) -> Option<Obb3d> {
                 lo = min_f64(lo, d);
                 hi = max_f64(hi, d);
             }
-            center += wide(n).scale((lo + hi) * 0.5);
+            center += wide(n) * ((lo + hi) * 0.5);
             extent[i] = hi - lo;
         }
         let [a, b, c] = extent;
         let cost = (a * b * c, a * b + b * c + c * a);
         if cost < score {
             score = cost;
-            best = Some((axes, center.narrow()));
+            best = Some((axes, narrow(center)));
         }
     };
     test(Vec3::X, Vec3::Z);
@@ -517,7 +517,7 @@ pub fn oriented_bounding_box_3d(points: &[Vec3]) -> Option<Obb3d> {
         for &p in points {
             let v = wide(p) - wide(points[0]);
             let v = axis.map_or(v, |a| a.cross(v));
-            if v.norm2() > best.norm2() {
+            if v.length_squared() > best.length_squared() {
                 best = v;
             }
         }
@@ -525,8 +525,8 @@ pub fn oriented_bounding_box_3d(points: &[Vec3]) -> Option<Obb3d> {
     };
     let line = farthest(None);
     let normal = farthest(Some(line));
-    if normal.norm2() == 0. {
-        let x = line.unit();
+    if normal.length_squared() == 0. {
+        let x = unit(line);
         test(x, perpendicular(x));
     } else if let Ok(h) = ConvexHull3d::try_from_points(points, 0.) {
         for edge in h.half_edges() {
@@ -539,7 +539,7 @@ pub fn oriented_bounding_box_3d(points: &[Vec3]) -> Option<Obb3d> {
         let y = normal.normalize_or_zero().cross(x);
         let ring = planar_hull(points, x, y);
         for (i, &a) in ring.iter().enumerate() {
-            test((ring[(i + 1) % ring.len()] - a).unit(), normal.unit());
+            test(unit(ring[(i + 1) % ring.len()] - a), unit(normal));
         }
     }
     let (axes, center) = best?;

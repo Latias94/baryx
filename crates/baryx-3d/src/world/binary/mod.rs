@@ -2,10 +2,9 @@
 use super::*;
 use alloc::{sync::Arc, vec::Vec};
 use baryx_foundation::{
-    binary::check_limit,
     binary::{
-        BinaryLimits, BinaryReader, BinaryWriter, WorldKind, append_section, decode_frame,
-        encode_frame,
+        BinaryBudget, BinaryLimits, BinaryReader, BinaryWriter, WorldKind, append_section,
+        charge_limit, check_limit, decode_frame_with_budget, encode_frame,
     },
     error::{BinaryLimitKind, PhysicsError},
     fp_guard::DeterministicFpGuard,
@@ -67,6 +66,22 @@ pub(super) fn pool(w: &mut BinaryWriter<'_>, p: &IdPool) -> Result<(), PhysicsEr
     }
     Ok(())
 }
+pub(super) fn cumulative_records(
+    r: &mut BinaryReader<'_>,
+    used: &mut usize,
+    limit: usize,
+    kind: BinaryLimitKind,
+    width: usize,
+) -> Res<usize> {
+    let wire = r.u64()?;
+    let n = usize::try_from(wire).unwrap_or(usize::MAX);
+    charge_limit(used, n, limit, kind)?;
+    let n = usize::try_from(wire).map_err(|_| PhysicsError::CapacityExceeded)?;
+    if n > r.remaining() / width {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    Ok(n)
+}
 pub(super) fn pool_read(
     r: &mut BinaryReader<'_>,
     kind: BinaryLimitKind,
@@ -74,6 +89,28 @@ pub(super) fn pool_read(
 ) -> Result<IdPool, PhysicsError> {
     let epoch = r.u64()?;
     let n = r.limited_records(kind, limit, 4)?;
+    pool_read_body(r, epoch, n)
+}
+pub(super) fn pool_read_budget(
+    r: &mut BinaryReader<'_>,
+    budget: &mut BinaryBudget,
+    kind: BinaryLimitKind,
+) -> Result<IdPool, PhysicsError> {
+    let epoch = r.u64()?;
+    let n = r.budget_records(budget, kind, 4)?;
+    pool_read_body(r, epoch, n)
+}
+pub(super) fn pool_read_cumulative(
+    r: &mut BinaryReader<'_>,
+    used: &mut usize,
+    limit: usize,
+    kind: BinaryLimitKind,
+) -> Result<IdPool, PhysicsError> {
+    let epoch = r.u64()?;
+    let n = cumulative_records(r, used, limit, kind, 4)?;
+    pool_read_body(r, epoch, n)
+}
+fn pool_read_body(r: &mut BinaryReader<'_>, epoch: u64, n: usize) -> Result<IdPool, PhysicsError> {
     let mut g = vec_reserve(n)?;
     for _ in 0..n {
         g.push(r.u32()?);
@@ -262,9 +299,10 @@ fn encode_state3<P: WorldPos3>(
 }
 fn decode_state3<P: WorldPos3>(
     r: &mut BinaryReader<'_>,
-    l: BinaryLimits,
+    budget: &mut BinaryBudget,
     table: &[Shape3d],
 ) -> Result<State<P>, PhysicsError> {
+    let l = budget.limits();
     let tick = r.u64()?;
     let gravity = v3r(r)?;
     let n = count(r, 4096)?;
@@ -277,9 +315,9 @@ fn decode_state3<P: WorldPos3>(
     config.min_parallel_color_constraints =
         usize::try_from(high | config.min_parallel_color_constraints as u64)
             .map_err(|_| PhysicsError::CapacityExceeded)?;
-    let body_ids = pool_read(r, BinaryLimitKind::Bodies, l.max_bodies)?;
-    let shape_ids = pool_read(r, BinaryLimitKind::Shapes, l.max_shapes)?;
-    let joint_ids = pool_read(r, BinaryLimitKind::Joints, l.max_joints)?;
+    let body_ids = pool_read_budget(r, budget, BinaryLimitKind::Bodies)?;
+    let shape_ids = pool_read_budget(r, budget, BinaryLimitKind::Shapes)?;
+    let joint_ids = pool_read_budget(r, budget, BinaryLimitKind::Joints)?;
     let chunk_ids = pool_read(r, BinaryLimitKind::Bodies, l.max_bodies)?;
     let nb = r.limited_records(BinaryLimitKind::Bodies, l.max_bodies, 16)?;
     let mut slots = PagedCowVec::new();
@@ -307,7 +345,7 @@ fn decode_state3<P: WorldPos3>(
         let owner = body(r)?;
         let next = if flag(r)? { Some(shape_id(r)?) } else { None };
         let desc = if flag(r)? {
-            Some(decode_desc(r, l, table)?)
+            Some(decode_desc(r, budget, table)?)
         } else {
             None
         };
@@ -326,9 +364,12 @@ fn decode_state3<P: WorldPos3>(
             proxy_owner: po,
         };
     }
-    let (static_set, disabled_set, awake_set, sleeping) = decode_sets(r, l)?;
-    let links = decode_links(r, l)?;
-    let contacts = decode_contacts(r, l)?;
+    let mut decoded_joints = 0usize;
+    let mut decoded_contacts = 0usize;
+    let (static_set, disabled_set, awake_set, sleeping) =
+        decode_sets(r, budget, &mut decoded_joints, &mut decoded_contacts)?;
+    let links = decode_links(r, budget, &mut decoded_joints)?;
+    let contacts = decode_contacts(r, budget, &mut decoded_contacts)?;
     let pending = decode_pending(r, l)?;
     let mut sensors = sensors::SensorTable::default();
     for i in 0..ns {
@@ -378,7 +419,7 @@ fn decode_state3<P: WorldPos3>(
     }
     check(overrides.windows(2).all(|p| p[0].0 < p[1].0))?;
     let pending_moves = outputs::read_moves(r, l)?;
-    let paths = Arc::new(decode_paths(r, l)?);
+    let paths = Arc::new(decode_paths(r, budget)?);
     let mut sets = Sets::default();
     sets.awake_set = awake_set;
     sets.replace_sleeping_directory(sleeping);
@@ -521,15 +562,18 @@ fn encode_paths(w: &mut BinaryWriter<'_>, paths: &crate::path::PathRegistry) -> 
     Ok(())
 }
 
-fn decode_paths(r: &mut BinaryReader<'_>, l: BinaryLimits) -> Res<crate::path::PathRegistry> {
-    let ids = pool_read(r, BinaryLimitKind::Joints, l.max_joints)?;
+fn decode_paths(
+    r: &mut BinaryReader<'_>,
+    budget: &mut BinaryBudget,
+) -> Res<crate::path::PathRegistry> {
+    let l = budget.limits();
+    let ids = pool_read_budget(r, budget, BinaryLimitKind::Joints)?;
     let n = r.limited_records(BinaryLimitKind::Joints, l.max_joints, 1)?;
     if n != ids.high_water_mark() {
         return Err(PhysicsError::BinaryMalformed);
     }
     let mut entries = vec_reserve(n)?;
     let mut live = 0usize;
-    let mut total_path_points = 0usize;
     for i in 0..n {
         let present = flag(r)?;
         let generation = ids.generation_of(i as u32).unwrap_or(0);
@@ -537,11 +581,10 @@ fn decode_paths(r: &mut BinaryReader<'_>, l: BinaryLimits) -> Res<crate::path::P
         if present {
             live += 1;
             let is_loop = flag(r)?;
-            let pt_count = records(r, 65_536, 36)?;
-            total_path_points = total_path_points
-                .checked_add(pt_count)
-                .ok_or(PhysicsError::CapacityExceeded)?;
-            check_limit(BinaryLimitKind::Vertices, total_path_points, l.max_vertices)?;
+            let pt_count = r.budget_records(budget, BinaryLimitKind::Vertices, 36)?;
+            if pt_count > 65_536 {
+                return Err(PhysicsError::CapacityExceeded);
+            }
             let mut pts = vec_reserve(pt_count)?;
             for _ in 0..pt_count {
                 pts.push(PathHermitePoint3d::new(v3r(r)?, v3r(r)?, v3r(r)?));
@@ -609,15 +652,24 @@ impl<P: WorldPos3 + BinaryKind> World3dCore<P> {
         append_section(&mut payload, EXTENSIONS, 1, &extensions::encode(self)?)?;
         encode_frame(out, P::KIND, caps, &payload)
     }
-    /// Atomically install a complete world under default defensive limits.
+    /// Atomically install a complete world under default defensive [`BinaryLimits`].
+    ///
+    /// # Errors
+    /// See [`Self::decode_binary_state_with_registry_and_limits`].
     pub fn decode_binary_state(&mut self, bytes: &[u8]) -> Res {
         self.decode_binary_state_with_limits(bytes, BinaryLimits::default())
     }
     /// Decodes trusted world data without resource ceilings. Wire and registry checks still apply.
+    ///
+    /// # Errors
+    /// See [`Self::decode_binary_state_with_registry_and_limits`].
     pub fn decode_binary_state_unchecked(&mut self, bytes: &[u8]) -> Res {
         self.decode_binary_state_with_limits(bytes, BinaryLimits::unbounded())
     }
-    /// Decode without application constraints under explicit defensive limits.
+    /// Decode without application constraints under explicit defensive [`BinaryLimits`].
+    ///
+    /// # Errors
+    /// See [`Self::decode_binary_state_with_registry_and_limits`].
     pub fn decode_binary_state_with_limits(&mut self, bytes: &[u8], limits: BinaryLimits) -> Res {
         self.decode_binary_state_with_registry_and_limits(
             bytes,
@@ -625,7 +677,11 @@ impl<P: WorldPos3 + BinaryKind> World3dCore<P> {
             limits,
         )
     }
-    /// Reconstruct application constraints from an independent receiver registry.
+    /// Reconstruct application constraints from an independent receiver registry under default
+    /// defensive [`BinaryLimits`].
+    ///
+    /// # Errors
+    /// See [`Self::decode_binary_state_with_registry_and_limits`].
     pub fn decode_binary_state_with_registry(
         &mut self,
         bytes: &[u8],
@@ -634,6 +690,9 @@ impl<P: WorldPos3 + BinaryKind> World3dCore<P> {
         self.decode_binary_state_with_registry_and_limits(bytes, registry, BinaryLimits::default())
     }
     /// Decodes trusted world data without resource ceilings. Wire and registry checks still apply.
+    ///
+    /// # Errors
+    /// See [`Self::decode_binary_state_with_registry_and_limits`].
     pub fn decode_binary_state_with_registry_unchecked(
         &mut self,
         bytes: &[u8],
@@ -646,6 +705,18 @@ impl<P: WorldPos3 + BinaryKind> World3dCore<P> {
         )
     }
     /// Stage and verify the full frame, including registered Tier-1 extensions, before publication.
+    ///
+    /// # Errors
+    /// - [`PhysicsError::BinaryLimitExceeded`] if cumulative byte, section, body, shape, joint,
+    ///   vertex, triangle, or extension limits are exceeded.
+    /// - [`PhysicsError::BinarySchema`] if the frame version or world precision marker does not
+    ///   match this world type.
+    /// - [`PhysicsError::BinaryChecksum`] if the BLAKE3 frame digest does not match.
+    /// - [`PhysicsError::BinaryCapabilityMissing`] if required extensions, articulations, or
+    ///   custom constraint codecs are not registered on the receiver.
+    /// - [`PhysicsError::BinaryMalformed`], [`PhysicsError::NonFinite`],
+    ///   [`PhysicsError::InvalidParameter`], [`PhysicsError::DegenerateShape`], or
+    ///   [`PhysicsError::CapacityExceeded`] if the payload fails structural or physical validation.
     pub fn decode_binary_state_with_registry_and_limits(
         &mut self,
         bytes: &[u8],
@@ -653,7 +724,8 @@ impl<P: WorldPos3 + BinaryKind> World3dCore<P> {
         limits: BinaryLimits,
     ) -> Res {
         let _guard = DeterministicFpGuard::enter();
-        let frame = decode_frame(bytes, P::KIND, limits)?;
+        let mut budget = BinaryBudget::new(limits);
+        let frame = decode_frame_with_budget(bytes, P::KIND, &mut budget)?;
         let caps = frame.required_capabilities;
         let supported =
             capability::EXTENSIONS | capability::STREAMING_CHUNKS | capability::CUSTOM_CONSTRAINTS;
@@ -663,17 +735,17 @@ impl<P: WorldPos3 + BinaryKind> World3dCore<P> {
             return Err(PhysicsError::BinaryCapabilityMissing);
         }
         let (meta, state, ext, out, assets) = sections(frame.payload)?;
-        let table = read_table(assets, limits)?;
-        let (digest, budget) = decode_meta(&mut BinaryReader::new(meta))?;
+        let table = read_table(assets, &mut budget)?;
+        let (digest, rollback_budget) = decode_meta(&mut BinaryReader::new(meta))?;
         let r = &mut BinaryReader::new(state);
-        let mut s = decode_state3::<P>(r, limits, &table)?;
-        decode_stream(r, limits, &mut s, &table)?;
+        let mut s = decode_state3::<P>(r, &mut budget, &table)?;
+        decode_stream(r, &mut budget, &mut s, &table)?;
         #[cfg(feature = "articulation")]
         if caps & capability::ARTICULATION != 0 {
-            trees::Trees::decode(r, limits, &mut s, &table)?;
+            trees::Trees::decode(r, &mut budget, &mut s, &table)?;
         }
-        bindings::decode(r, limits, &mut s)?;
-        s.custom = custom::Custom::decode(r, limits, registry, &s)?;
+        bindings::decode(r, &mut budget, &mut s)?;
+        s.custom = custom::Custom::decode(r, &mut budget, registry, &s)?;
         if r.remaining() != 0 || caps != capabilities(&s, BinaryReader::new(ext).u32()? != 0) {
             return Err(PhysicsError::BinaryMalformed);
         }
@@ -683,7 +755,7 @@ impl<P: WorldPos3 + BinaryKind> World3dCore<P> {
             combiners: self.combiners,
             ..Self::new()
         };
-        validate::restore(&mut staged, budget, limits)?;
+        validate::restore(&mut staged, rollback_budget, limits)?;
         for e in &staged.s.sensors.prev {
             let sensor = staged.s.shape(e.sensor_shape)?;
             check(
@@ -721,7 +793,8 @@ mod flat_v1_binary_tests {
         let mut empty_encoded = Vec::new();
         encode_paths(&mut BinaryWriter::new(&mut empty_encoded), &empty.s.paths).unwrap();
         let mut er = BinaryReader::new(&empty_encoded);
-        let decoded_empty = decode_paths(&mut er, BinaryLimits::default()).unwrap();
+        let mut empty_budget = BinaryBudget::new(BinaryLimits::default());
+        let decoded_empty = decode_paths(&mut er, &mut empty_budget).unwrap();
         assert!(decoded_empty.is_empty());
         assert_eq!(er.remaining(), 0);
 
@@ -738,7 +811,11 @@ mod flat_v1_binary_tests {
             ..BinaryLimits::default()
         };
         assert_eq!(
-            decode_paths(&mut BinaryReader::new(&encoded), low_joints).err(),
+            decode_paths(
+                &mut BinaryReader::new(&encoded),
+                &mut BinaryBudget::new(low_joints),
+            )
+            .err(),
             Some(PhysicsError::BinaryLimitExceeded {
                 kind: baryx_foundation::BinaryLimitKind::Joints,
                 limit: 1,
@@ -753,7 +830,11 @@ mod flat_v1_binary_tests {
             ..BinaryLimits::default()
         };
         assert_eq!(
-            decode_paths(&mut BinaryReader::new(&encoded), low_verts).err(),
+            decode_paths(
+                &mut BinaryReader::new(&encoded),
+                &mut BinaryBudget::new(low_verts),
+            )
+            .err(),
             Some(PhysicsError::BinaryLimitExceeded {
                 kind: baryx_foundation::BinaryLimitKind::Vertices,
                 limit: 5,
@@ -785,7 +866,11 @@ mod flat_v1_binary_tests {
             bw.u8(0).unwrap();
         }
         assert_eq!(
-            decode_paths(&mut BinaryReader::new(&padded), BinaryLimits::default()).err(),
+            decode_paths(
+                &mut BinaryReader::new(&padded),
+                &mut BinaryBudget::new(BinaryLimits::default()),
+            )
+            .err(),
             Some(PhysicsError::BinaryMalformed)
         );
 
@@ -805,7 +890,11 @@ mod flat_v1_binary_tests {
             v3w(&mut bw, Vec3::Y).unwrap();
         }
         assert_eq!(
-            decode_paths(&mut BinaryReader::new(&single_pt), BinaryLimits::default()).err(),
+            decode_paths(
+                &mut BinaryReader::new(&single_pt),
+                &mut BinaryBudget::new(BinaryLimits::default()),
+            )
+            .err(),
             Some(PhysicsError::InvalidParameter)
         );
 
@@ -820,7 +909,11 @@ mod flat_v1_binary_tests {
             bw.u8(0).unwrap(); // absent despite odd generation
         }
         assert!(
-            decode_paths(&mut BinaryReader::new(&bad_parity), BinaryLimits::default()).is_err()
+            decode_paths(
+                &mut BinaryReader::new(&bad_parity),
+                &mut BinaryBudget::new(BinaryLimits::default()),
+            )
+            .is_err()
         );
     }
 
@@ -870,7 +963,7 @@ mod flat_v1_binary_tests {
         assert_eq!(
             decode_desc(
                 &mut BinaryReader::new(&bad_fric),
-                BinaryLimits::default(),
+                &mut BinaryBudget::new(BinaryLimits::default()),
                 &[]
             )
             .err(),
@@ -881,11 +974,136 @@ mod flat_v1_binary_tests {
         assert_eq!(
             decode_desc(
                 &mut BinaryReader::new(&bad_rest),
-                BinaryLimits::default(),
+                &mut BinaryBudget::new(BinaryLimits::default()),
                 &[]
             )
             .err(),
             Some(PhysicsError::BinaryMalformed)
+        );
+    }
+
+    #[test]
+    fn decode_sets_and_stream_enforce_cumulative_slab_and_chunk_leaf_limits() {
+        // 1. Multiple sleeping slabs cannot amplify past `max_bodies` or `max_joints`.
+        let mut w = World3d::new();
+        let floor = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        w.attach_shape(
+            floor,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(100.0, 0.5, 100.0)).unwrap(),
+            )),
+        )
+        .unwrap();
+        for i in 0..3 {
+            let b = w
+                .create_body(BodyDesc3d::dynamic_at(Vec3::new(i as f32 * 10.0, 1.0, 0.0)))
+                .unwrap();
+            w.attach_shape(
+                b,
+                ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+            )
+            .unwrap();
+        }
+        for _ in 0..240 {
+            w.step(1.0 / 60.0).unwrap();
+        }
+        assert!(
+            w.s.sets
+                .sleeping_directory()
+                .iter()
+                .filter(|x| x.is_some())
+                .count()
+                >= 3
+        );
+        let mut sets_bytes = Vec::new();
+        encode_sets(&mut BinaryWriter::new(&mut sets_bytes), &w.s).unwrap();
+        // 1 static floor + 3 sleeping bodies in separate slabs = 4 cumulative bodies.
+        let mut dj = 0usize;
+        let mut dc = 0usize;
+        let mut b_ok = BinaryBudget::new(BinaryLimits {
+            max_bodies: 4,
+            ..BinaryLimits::default()
+        });
+        assert!(
+            decode_sets::<Vec3>(
+                &mut BinaryReader::new(&sets_bytes),
+                &mut b_ok,
+                &mut dj,
+                &mut dc
+            )
+            .is_ok()
+        );
+
+        let mut dj2 = 0usize;
+        let mut dc2 = 0usize;
+        let mut b_low = BinaryBudget::new(BinaryLimits {
+            max_bodies: 3,
+            ..BinaryLimits::default()
+        });
+        assert_eq!(
+            decode_sets::<Vec3>(
+                &mut BinaryReader::new(&sets_bytes),
+                &mut b_low,
+                &mut dj2,
+                &mut dc2
+            )
+            .err(),
+            Some(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Bodies,
+                limit: 3,
+                requested: 4,
+            })
+        );
+
+        // 2. Hostile multi-chunk stream where 2 chunks each declare 3 leaves (6 total)
+        //    must reject at `max_shapes = 5` BEFORE allocating.
+        let mut stream_bytes = Vec::new();
+        {
+            let mut bw = BinaryWriter::new(&mut stream_bytes);
+            bw.u64(0).unwrap(); // queue len = 0
+            bw.u8(0).unwrap(); // watermark = None
+            bw.u64(0).unwrap(); // revision = 0
+            bw.u64(2).unwrap(); // 2 chunks
+            for chunk_i in 0..2u32 {
+                bw.u32(chunk_i).unwrap();
+                bw.u32(1).unwrap();
+                bw.u64(BodyId::from_raw(chunk_i, 1).raw()).unwrap();
+                d3w(&mut bw, DVec3::ZERO).unwrap();
+                bw.u64(3).unwrap(); // 3 leaves in this chunk
+                for li in 0..3u32 {
+                    bw.u32(li).unwrap();
+                    bw.u64(u64::from(li)).unwrap();
+                    v3w(&mut bw, Vec3::ZERO).unwrap();
+                    v3w(&mut bw, Vec3::ONE).unwrap();
+                    bw.u32(u32::MAX).unwrap();
+                    bw.u32(u32::MAX).unwrap();
+                }
+                bw.u64(3).unwrap(); // mapped leaves = 3
+                for li in 0..3u32 {
+                    bw.u32(li).unwrap();
+                    bw.u64(ShapeId::from_raw(chunk_i * 3 + li, 1).raw())
+                        .unwrap();
+                }
+                bw.u8(0).unwrap(); // stream = None
+            }
+        }
+        let mut target = World3d::new();
+        let mut b_stream = BinaryBudget::new(BinaryLimits {
+            max_shapes: 5,
+            ..BinaryLimits::default()
+        });
+        assert_eq!(
+            decode_stream(
+                &mut BinaryReader::new(&stream_bytes),
+                &mut b_stream,
+                &mut target.s,
+                &[]
+            ),
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Shapes,
+                limit: 5,
+                requested: 6,
+            })
         );
     }
 }

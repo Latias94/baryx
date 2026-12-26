@@ -6,7 +6,7 @@ use super::{
 use crate::{
     Box3d,
     hull::{BOX_FACES, box_vertex},
-    precision::{Vector64, sqrt, wide},
+    precision::{sqrt, unit, wide},
     unit_or, world,
 };
 use baryx_foundation::{
@@ -230,7 +230,7 @@ pub(super) fn box_axes(a: Poly<'_>, b: Poly<'_>, mut highest: f32) -> Option<Edg
         for (j, w) in axes.into_iter().enumerate() {
             let cross = u.cross(w);
             let mut n = if cross.length_squared() < 1.0e-3 {
-                wide(u).cross(wide(w)).unit()
+                unit(wide(u).cross(wide(w)))
             } else {
                 cross.normalize_or_zero()
             };
@@ -317,7 +317,7 @@ impl<const CAP: usize> SimdDispatch for EdgeQuery<'_, CAP> {
                     let cross = u.cross(v);
                     let uv2 = u.length_squared() * v.length_squared();
                     let mut n = if cross.length_squared() < 1.0e-3 * uv2 {
-                        wide(u).cross(wide(v)).unit()
+                        unit(wide(u).cross(wide(v)))
                     } else {
                         cross.normalize_or_zero()
                     };
@@ -640,11 +640,11 @@ pub(super) fn collide_boxes_3d(
                 }
                 let axis = crate::precision::rotate(ta.q, wide(AXES[i]))
                     .cross(crate::precision::rotate(tb.q, wide(AXES[j])));
-                let norm = sqrt(axis.norm2());
+                let norm = sqrt(axis.length_squared());
                 if norm == 0.0 {
                     continue;
                 }
-                let n = axis.scale(1.0 / norm);
+                let n = axis * (1.0 / norm);
                 let gap = wide(delta).dot(n).abs() - pa.support_height(n) - pb.support_height(n);
                 if gap > f64::from(limit) {
                     return Manifold3d::default();
@@ -686,9 +686,7 @@ pub(super) fn collide_boxes_3d(
         }
     }
     if let Some((i, j)) = edge {
-        let mut n = wide(ta.q.rotate(AXES[i]))
-            .cross(wide(tb.q.rotate(AXES[j])))
-            .unit();
+        let mut n = unit(wide(ta.q.rotate(AXES[i])).cross(wide(tb.q.rotate(AXES[j]))));
         if n == Vec3::ZERO {
             return Manifold3d::default();
         }
@@ -820,7 +818,7 @@ pub(super) fn poly_sat<'a, const N: usize>(
             let u = wide(ea.line[1]) - wide(ea.line[0]);
             for eb in b.edges() {
                 let axis = u.cross(wide(eb.line[1]) - wide(eb.line[0]));
-                let bound = f64::from(max_gap) * sqrt(axis.norm2());
+                let bound = f64::from(max_gap) * sqrt(axis.length_squared());
                 if a.gap(b, axis) > bound || a.gap(b, -axis) > bound {
                     return Manifold3d::default();
                 }

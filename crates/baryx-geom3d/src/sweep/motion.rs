@@ -6,7 +6,7 @@ use crate::{
     BackFaceMode, FeatureId3d, Shape3d, ShapeQueryOptions3d,
     gjk::{ConvexSupport3d, InflatedSupport, cast_core, convex},
     manifold::{collide_shapes_3d_with_options, triangle_patch_with_options},
-    precision::{Vector64, rotate, wide},
+    precision::{narrow, rotate, wide},
     trimesh::SurfaceTriangle,
     unit_or, valid_tf, world,
 };
@@ -188,10 +188,8 @@ impl<'a> Motion<'a> {
             return Aabb3::new(-r, r);
         }
         let q = self.target.q.conjugate();
-        let start = wide(self.start.p)
-            .sub(self.target_position)
-            .sub(wide(self.arm));
-        let end = start.add(wide(self.d).scale(self.end as f64));
+        let start = (wide(self.start.p) - self.target_position) - wide(self.arm);
+        let end = start + (wide(self.d) * (self.end as f64));
         let extra = Vec3::splat(self.options.extra_convex_radius);
         let bounds = if self.angular == Vec3::ZERO {
             let b = self.shape.compute_aabb(Transform3 {
@@ -210,8 +208,8 @@ impl<'a> Motion<'a> {
             let pad = EPS as f64 + 16. * f32::EPSILON as f64 * scale;
             let e = DVec3::new(pad, pad, pad);
             swept = swept.union(crate::precision::outward(
-                center.add(wide(bounds.min)).sub(e),
-                center.add(wide(bounds.max)).add(e),
+                (center + wide(bounds.min)) - e,
+                (center + wide(bounds.max)) + e,
             ));
         }
         swept
@@ -304,7 +302,7 @@ impl<'a> Motion<'a> {
                 gap = 0.;
             }
             let y = x - wide(n) * gap;
-            if !x.narrow().is_finite() || !y.narrow().is_finite() {
+            if !narrow(x).is_finite() || !narrow(y).is_finite() {
                 return None;
             }
             let status = if gap > 0. && (t == 0. || gap > EPS as f64) {
@@ -326,8 +324,8 @@ impl<'a> Motion<'a> {
                 fraction: flush_subnormal_f32(narrow_down_f32(t)),
                 precise_fraction: t,
                 precise_witnesses: [x, y],
-                witness_query: x.narrow(),
-                witness_target: y.narrow(),
+                witness_query: narrow(x),
+                witness_target: narrow(y),
                 contact_normal: n,
                 surface_normal: n,
                 separation: flush_subnormal_f32(gap as f32),
@@ -361,7 +359,7 @@ impl<'a> Motion<'a> {
             }
             // Use the same geometric validity criterion for both windings.
             // Back-face culling is a directional test, independent of area.
-            let area2 = crate::trimesh::area_vector(f.vertices).norm2();
+            let area2 = crate::trimesh::area_vector(f.vertices).length_squared();
             if !area2.is_finite() || area2 == 0. {
                 return None;
             }
@@ -387,12 +385,12 @@ impl<'a> Motion<'a> {
             );
         let motion = wide(self.d);
         let start = wide(self.start.p);
-        let offset = self.target_position.sub(start);
+        let offset = self.target_position - start;
         let end = self.end as f64;
         let mut time = 0.0_f64;
         let mut last = None;
         for _ in 0..self.iterations {
-            let mut shift = motion.scale(time);
+            let mut shift = motion * time;
             let mut arm = self.arm;
             let mut qa = Transform3 {
                 p: Vec3::ZERO,
@@ -405,22 +403,21 @@ impl<'a> Motion<'a> {
                 );
                 qa.q = (dq * qa.q).normalize();
                 arm = dq.rotate(self.arm);
-                shift = shift.add(wide(arm).sub(wide(self.arm)));
+                shift += wide(arm) - wide(self.arm);
             }
-            let mut relative = offset.sub(shift);
+            let mut relative = offset - shift;
             let mut target_q = self.target.q;
             if target_angle > 0. && time > 0. {
                 let dq = Quat::from_axis_angle(
                     self.target_angular.normalize_or_zero(),
                     (target_angle as f64 * time) as f32,
                 );
-                relative =
-                    relative.add(wide(dq.rotate(self.target_arm)).sub(wide(self.target_arm)));
+                relative += wide(dq.rotate(self.target_arm)) - wide(self.target_arm);
                 target_q = (dq * target_q).normalize();
             }
-            let origin = start.add(shift);
+            let origin = start + shift;
             let tb = Transform3 {
-                p: relative.narrow(),
+                p: narrow(relative),
                 q: target_q,
             };
             // Keep the moving origins separate from the rotated support points.
@@ -428,10 +425,10 @@ impl<'a> Motion<'a> {
                 let axis = wide(n);
                 let near = wide(qa.q.rotate(a.support(qa.q.inv_rotate(-n))));
                 let far = wide(tb.q.rotate(b.support(tb.q.inv_rotate(n))));
-                let len = (1. + axis.norm2()) * 0.5;
-                let lower = near.sub(far).sub(relative).dot(axis)
+                let len = (1. + axis.length_squared()) * 0.5;
+                let lower = ((near - far) - relative).dot(axis)
                     - (a.radius() as f64 + b.radius() as f64) * len;
-                (lower, near.narrow(), far.add(relative).narrow())
+                (lower, narrow(near), narrow(far + relative))
             };
             let (delta, core_a, core_b) = cast_core(&a, qa, b, tb)?;
             let mut gap = delta.length() - a.radius() - b.radius();
@@ -612,9 +609,9 @@ impl<'a> Motion<'a> {
                 translation: (angle == 0. && target_angle == 0.).then_some(self.d),
                 fraction: flush_subnormal_f32(narrow_down_f32(time)),
                 precise_fraction: time,
-                precise_witnesses: [origin.add(wide(x)), origin.add(wide(y))],
-                witness_query: origin.add(wide(x)).narrow(),
-                witness_target: origin.add(wide(y)).narrow(),
+                precise_witnesses: [(origin + wide(x)), (origin + wide(y))],
+                witness_query: narrow(origin + wide(x)),
+                witness_target: narrow(origin + wide(y)),
                 contact_normal: n.flush_subnormal(),
                 surface_normal: surface.flush_subnormal(),
                 separation: flush_subnormal_f32(gap),
@@ -638,7 +635,7 @@ impl<'a> Motion<'a> {
             if unresolved || lower <= 0. {
                 break;
             }
-            let speed = spin * (1. + wide(n).norm2()) * 0.5 - motion.dot(wide(n));
+            let speed = spin * (1. + wide(n).length_squared()) * 0.5 - motion.dot(wide(n));
             if speed <= 0. || time >= end || lower > (end - time) * speed + EPS as f64 {
                 return None;
             }

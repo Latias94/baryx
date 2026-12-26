@@ -363,11 +363,18 @@ impl Row {
     }
 }
 impl<P: WorldPos3> World3dCore<P> {
-    /// Sets a persistent world-space external wrench (moment and force about the moving link
-    /// origin) on an articulation link in O(1) time without invalidating the ABA cache,
-    /// recomputing AABBs, or dirtying spatial queries.
+    /// Sets a persistent world-space external wrench (`wrench.angular` torque in `N·m` and
+    /// `wrench.linear` force in `N`, about the moving link origin) on an articulation link in
+    /// O(1) time without invalidating the ABA cache, recomputing AABBs, or dirtying spatial
+    /// queries.
     ///
     /// Wakes a sleeping tree if the wrench changes or is non-zero.
+    ///
+    /// # Errors
+    /// - [`PhysicsError::InvalidHandle`] if `link` does not name a live articulation tree and link
+    ///   index.
+    /// - [`PhysicsError::NonFinite`] if any component of `wrench.linear` or `wrench.angular` is
+    ///   `NaN` or infinite.
     pub fn set_articulation_link_external_wrench(
         &mut self,
         link: ArticulationLinkId,

@@ -6,7 +6,7 @@ use crate::articulation::{
 };
 use crate::world::binary::*;
 use alloc::collections::BTreeSet;
-use foundation::binary::{BinaryLimits, BinaryReader, BinaryWriter};
+use foundation::binary::{BinaryBudget, BinaryReader, BinaryWriter};
 fn matrix(r: &mut BinaryReader<'_>) -> Res<SpatialMat6> {
     let mut m = SpatialMat6::default();
     for x in m.0.iter_mut().flatten() {
@@ -102,10 +102,9 @@ fn write_tree(w: &mut BinaryWriter<'_>, t: &ArticulationTree) -> Res {
     }
     Ok(())
 }
-fn read_tree(r: &mut BinaryReader<'_>, remaining: &mut usize) -> Res<ArticulationTree> {
-    let count = count(r, *remaining)?;
-    check(count > 0 && count <= r.remaining() / 864)?;
-    *remaining -= count;
+fn read_tree(r: &mut BinaryReader<'_>, budget: &mut BinaryBudget) -> Res<ArticulationTree> {
+    let count = r.budget_records(budget, BinaryLimitKind::Bodies, 864)?;
+    check(count > 0)?;
     let mut t = ArticulationTree::new(Base::Fixed, Transform3::default())?;
     t.max_mass = r.finite_f64()?;
     t.min_mass_moment = r.finite_f64()?;
@@ -362,10 +361,11 @@ impl<P: WorldPos3> Trees<P> {
     }
     pub(in crate::world) fn decode(
         r: &mut BinaryReader<'_>,
-        l: BinaryLimits,
+        budget: &mut BinaryBudget,
         s: &mut State<P>,
         table: &[Shape3d],
     ) -> Res {
+        let l = budget.limits();
         let mut t = Self {
             ids: pool_read(r, BinaryLimitKind::Bodies, l.max_bodies)?,
             shape_ids: pool_read(r, BinaryLimitKind::Shapes, l.max_shapes)?,
@@ -373,7 +373,6 @@ impl<P: WorldPos3> Trees<P> {
         };
         let n = r.limited_records(BinaryLimitKind::Bodies, l.max_bodies, 864)?;
         check(n == t.ids.live_count())?;
-        let mut remaining = l.max_bodies;
         let mut seen = BTreeSet::new();
         for _ in 0..n {
             let id = ArticulationId(r.u32()?, r.u32()?);
@@ -382,14 +381,14 @@ impl<P: WorldPos3> Trees<P> {
             let sleep_time = r.finite_f32()?;
             check(sleep_time >= 0.)?;
             let sleeping = flag(r)?;
-            let tree = read_tree(r, &mut remaining)?;
-            let shape_count = r.limited_records(BinaryLimitKind::Shapes, l.max_shapes, 92)?;
+            let tree = read_tree(r, budget)?;
+            let shape_count = r.budget_records(budget, BinaryLimitKind::Shapes, 92)?;
             let mut shapes = Vec::new();
             for _ in 0..shape_count {
                 let id = shape_id(r)?;
                 let link = usize::try_from(r.u64()?).map_err(|_| BAD)?;
                 check(t.has_collider(id) && seen.insert(id) && link < tree.link_count())?;
-                let desc = decode_desc(r, l, table)?;
+                let desc = decode_desc(r, budget, table)?;
                 validate_shape(&mut desc.clone(), BodyType::Dynamic)?;
                 check(!desc.is_sensor)?;
                 shapes.push(Collider { id, link, desc });
@@ -499,13 +498,19 @@ mod flat_v1_tree_binary_tests {
 
     #[test]
     fn write_and_read_tree_flat_v1_roundtrip_and_defensive_validation() {
+        let test_budget = || {
+            BinaryBudget::new(foundation::binary::BinaryLimits {
+                max_bodies: 64,
+                ..foundation::binary::BinaryLimits::default()
+            })
+        };
         // Default tree round-trips cleanly with exact buffer consumption.
         let base_tree = single_revolute_tree(Some((-1.0, 1.0)));
         let mut base_bytes = Vec::new();
         write_tree(&mut BinaryWriter::new(&mut base_bytes), &base_tree).unwrap();
         let mut r = BinaryReader::new(&base_bytes);
-        let mut rem = 64usize;
-        let decoded = read_tree(&mut r, &mut rem).unwrap();
+        let mut b = test_budget();
+        let decoded = read_tree(&mut r, &mut b).unwrap();
         assert_eq!(r.remaining(), 0);
         assert_eq!(decoded.gravity_compensation, 0.0);
         assert_eq!(decoded.soft_limits[1], ArticulationSoftLimit::HARD);
@@ -518,8 +523,8 @@ mod flat_v1_tree_binary_tests {
             bad.gravity_compensation = bad_gc;
             let mut buf = Vec::new();
             write_tree(&mut BinaryWriter::new(&mut buf), &bad).unwrap();
-            let mut rem = 64usize;
-            assert!(read_tree(&mut BinaryReader::new(&buf), &mut rem).is_err());
+            let mut b = test_budget();
+            assert!(read_tree(&mut BinaryReader::new(&buf), &mut b).is_err());
         }
 
         // Invalid soft limit (stiffness == 0 with damping > 0) must be rejected.
@@ -528,8 +533,8 @@ mod flat_v1_tree_binary_tests {
             bad.soft_limits[1] = ArticulationSoftLimit::new(0.0, 1.0);
             let mut buf = Vec::new();
             write_tree(&mut BinaryWriter::new(&mut buf), &bad).unwrap();
-            let mut rem = 64usize;
-            assert!(read_tree(&mut BinaryReader::new(&buf), &mut rem).is_err());
+            let mut b = test_budget();
+            assert!(read_tree(&mut BinaryReader::new(&buf), &mut b).is_err());
         }
 
         // Non-zero unused feedforward component on 1-DOF revolute joint must be rejected.
@@ -538,8 +543,8 @@ mod flat_v1_tree_binary_tests {
             bad.feedforward_tau[1] = Vec3::new(1.0, 0.5, 0.0);
             let mut buf = Vec::new();
             write_tree(&mut BinaryWriter::new(&mut buf), &bad).unwrap();
-            let mut rem = 64usize;
-            assert!(read_tree(&mut BinaryReader::new(&buf), &mut rem).is_err());
+            let mut b = test_budget();
+            assert!(read_tree(&mut BinaryReader::new(&buf), &mut b).is_err());
         }
 
         // Soft limit or feedforward torque on a Fixed child joint must be rejected.
@@ -548,15 +553,15 @@ mod flat_v1_tree_binary_tests {
             bad_soft_fixed.soft_limits[1] = ArticulationSoftLimit::new(10.0, 1.0);
             let mut buf = Vec::new();
             write_tree(&mut BinaryWriter::new(&mut buf), &bad_soft_fixed).unwrap();
-            let mut rem = 64usize;
-            assert!(read_tree(&mut BinaryReader::new(&buf), &mut rem).is_err());
+            let mut b = test_budget();
+            assert!(read_tree(&mut BinaryReader::new(&buf), &mut b).is_err());
 
             let mut bad_ff_fixed = single_fixed_child_tree();
             bad_ff_fixed.feedforward_tau[1] = Vec3::X;
             let mut buf2 = Vec::new();
             write_tree(&mut BinaryWriter::new(&mut buf2), &bad_ff_fixed).unwrap();
-            let mut rem2 = 64usize;
-            assert!(read_tree(&mut BinaryReader::new(&buf2), &mut rem2).is_err());
+            let mut b2 = test_budget();
+            assert!(read_tree(&mut BinaryReader::new(&buf2), &mut b2).is_err());
         }
 
         // Spurious soft_twist_branch on a non-spherical joint must be rejected.
@@ -567,8 +572,8 @@ mod flat_v1_tree_binary_tests {
             bad.soft_twist_branch[1] = Some(0.0);
             let mut buf = Vec::new();
             write_tree(&mut BinaryWriter::new(&mut buf), &bad).unwrap();
-            let mut rem = 64usize;
-            assert!(read_tree(&mut BinaryReader::new(&buf), &mut rem).is_err());
+            let mut b = test_budget();
+            assert!(read_tree(&mut BinaryReader::new(&buf), &mut b).is_err());
         }
     }
 
@@ -581,8 +586,11 @@ mod flat_v1_tree_binary_tests {
         tree.states[1].joint.position = 0.25;
         let mut buf = Vec::new();
         write_tree(&mut BinaryWriter::new(&mut buf), &tree).unwrap();
-        let mut rem = 64usize;
-        assert!(read_tree(&mut BinaryReader::new(&buf), &mut rem).is_err());
+        let mut b = BinaryBudget::new(foundation::binary::BinaryLimits {
+            max_bodies: 64,
+            ..foundation::binary::BinaryLimits::default()
+        });
+        assert!(read_tree(&mut BinaryReader::new(&buf), &mut b).is_err());
     }
 
     #[test]

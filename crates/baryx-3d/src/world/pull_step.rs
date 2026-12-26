@@ -414,16 +414,30 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
 
-    /// Starts a pull-model fixed tick using [`InlineScheduler`] and [`AllowAllContactFilter`].
+    /// Starts a pull-model fixed tick (`dt` in `s`, `1e-8..=1e3`) using [`InlineScheduler`] and
+    /// [`AllowAllContactFilter`].
     ///
     /// Produces a bit-identical simulation state to [`Self::step`] with zero steady-state heap
-    /// allocations.
+    /// allocations. Dropping or aborting the returned [`WorldStep3d`] rolls the world back
+    /// atomically to its pre-step state.
+    ///
+    /// # Errors
+    /// - [`PhysicsError::NonFinite`] if `dt` is `NaN` or infinite.
+    /// - [`PhysicsError::InvalidParameter`] if `dt` is outside `1e-8..=1e3` seconds.
+    /// - [`PhysicsError::CapacityExceeded`] if preparing step staging exceeds reserved rollback
+    ///   capacity.
     pub fn begin_step(&mut self, dt: f32) -> Res<WorldStep3d<'_, P>> {
         self.begin_step_with_options(dt, &InlineScheduler, &AllowAllContactFilter, None)
     }
 
-    /// Starts a pull-model fixed tick with an explicit host scheduler, parallel pair filter, and
-    /// optional ordered physics hooks.
+    /// Starts a pull-model fixed tick (`dt` in `s`, `1e-8..=1e3`) with an explicit host scheduler,
+    /// parallel pair filter, and optional ordered physics hooks.
+    ///
+    /// # Errors
+    /// - [`PhysicsError::NonFinite`] if `dt` is `NaN` or infinite.
+    /// - [`PhysicsError::InvalidParameter`] if `dt` is outside `1e-8..=1e3` seconds.
+    /// - [`PhysicsError::CapacityExceeded`] if preparing step staging exceeds reserved rollback
+    ///   capacity.
     pub fn begin_step_with_options<'a>(
         &'a mut self,
         dt: f32,

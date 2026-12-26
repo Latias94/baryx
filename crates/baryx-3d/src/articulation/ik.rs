@@ -3,10 +3,20 @@ use super::*;
 impl ArticulationTree {
     /// Deterministic Damped Least-Squares (Levenberg-Marquardt) multibody IK solver.
     ///
-    /// Computes joint coordinate deltas pulling `target.local_point` on `target.link` toward
-    /// `target.target_position` (and optionally `target.target_orientation`) while respecting
-    /// all joint limits. If `out_deltas` is `Some`, it must have length [`Self::dof_count`] and
-    /// receives the net generalized displacement per DOF. Zero heap allocations in steady state.
+    /// Computes joint coordinate deltas (`rad` for revolute/spherical DOFs, `m` for prismatic
+    /// DOFs) pulling `target.local_point` (`m` in link-local space) on `target.link` toward
+    /// `target.target_position` (`m` in tree-root space, and optionally
+    /// `target.target_orientation`) while respecting all joint limits. If `out_deltas` is `Some`,
+    /// it must have length [`Self::dof_count`] and receives the net generalized displacement per
+    /// DOF. Zero heap allocations in steady state.
+    ///
+    /// # Errors
+    /// - [`PhysicsError::InvalidParameter`] if `target.link >= self.link_count()`, if
+    ///   `target.target_orientation` is not a unit quaternion, if `settings` has invalid damping,
+    ///   tolerance, step clamp, or iteration bounds, or if `out_deltas` length does not equal
+    ///   [`Self::dof_count`].
+    /// - [`PhysicsError::NonFinite`] if any target vector, weight, setting, or intermediate solve
+    ///   result is `NaN` or infinite.
     pub fn solve_ik_target(
         &mut self,
         target: IkTarget3d,
