@@ -409,32 +409,39 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         if !self.s.chunks.entries.is_empty() {
             let b = &mut self.broad;
-            let mut query = |p: &DynamicProxy3d| {
+            // Reuse the moved shape list, including proxies that moved outside
+            // the changed regions. Overlapping old/new bounds query each proxy once.
+            if b.chunks_changed {
+                b.moved.clear();
+                b.moved
+                    .extend(self.awake.committed().leaves().iter().map(|p| p.leaf_id));
+            } else if !b.chunk_dirty_bounds.is_empty() {
+                for &area in &b.chunk_dirty_bounds {
+                    self.awake.committed().query_aabb_with(
+                        chunk_search(area, self.s.config.speculative_distance),
+                        CollisionFilter::ALL,
+                        mode,
+                        |id| b.moved.push(id),
+                    );
+                }
+                b.moved.sort_unstable();
+                b.moved.dedup();
+            }
+            for &i in &b.moved {
+                let id = self.proxies_by_shape[i as usize].ok_or(BAD)?;
+                let p = self.awake.proxy(id).ok_or(BAD)?;
+                b.chunk_awake_queries = b.chunk_awake_queries.wrapping_add(1);
                 self.s.chunks.visit(
                     chunk_search(p.fat_aabb, self.s.config.speculative_distance),
                     p.filter,
                     mode,
-                    |i| b.found.push((p.leaf_id, i)),
-                )
-            };
-            if b.chunks_changed {
-                let mut i = 0;
-                while let Some(id) = self.awake.active_proxy(i) {
-                    if let Some(p) = self.awake.proxy(id) {
-                        query(p)
-                    }
-                    i += 1;
-                }
-                b.chunks_changed = false;
-            } else {
-                for &id in self.awake.moved_proxies() {
-                    if let Some(p) = self.awake.proxy(id) {
-                        query(p)
-                    }
-                }
+                    |j| b.found.push((i, j)),
+                );
             }
             self.ingest()?;
         }
+        self.broad.chunks_changed = false;
+        self.broad.chunk_dirty_bounds.clear();
         self.dirty = false;
         self.epoch = self.epoch.wrapping_add(1);
         Ok(())

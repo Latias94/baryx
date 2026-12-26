@@ -21,6 +21,8 @@ pub use explosion::*;
 pub use pull_step::*;
 mod commands;
 pub use commands::*;
+mod cell_stream;
+pub use cell_stream::*;
 mod binary;
 mod breakage;
 mod ccd;

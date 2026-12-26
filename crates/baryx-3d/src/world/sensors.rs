@@ -82,47 +82,70 @@ impl<P: WorldPos3> State<P> {
             return Ok(());
         }
         let n = out.len();
-        for slab in self.sets.sleeping_directory().iter().flatten() {
-            for b in &slab.bodies {
-                let mut cursor = b.head;
-                while let Some(id) = cursor {
-                    let sh = self.shape(id)?;
-                    cursor = sh.next;
-                    let d = sh.data();
-                    if d.shape.is_empty() {
-                        continue;
+        for &id in &self.sensors.ids {
+            let sensor = self.shape(id)?;
+            let owner = self.slot(sensor.owner)?;
+            let sleeping = owner.set_index >= FIRST_SLEEPING_SET;
+            if !sleeping && owner.set_index != SET_STATIC {
+                continue;
+            }
+            let d = sensor.data();
+            if d.shape.is_empty() {
+                continue;
+            }
+            if matches!(d.shape.baked(), Shape3d::HalfSpace(_)) {
+                // Infinite sensors have no finite query box. Visit only live
+                // inactive leaves, never the sleeping island directory.
+                let sim = self.sim(owner);
+                for leaf in tree.leaves() {
+                    let shape = self.by_index(leaf.leaf_id);
+                    if leaf.filter.matches(d.filter)
+                        && self.slot(shape.owner)?.set_index >= FIRST_SLEEPING_SET
+                        && planes::intersects(sim, d, self.bounds(shape), 0.)
+                    {
+                        out.push(PairKey::new(shape.id.index, id.index));
                     }
-                    let a = self.bounds(sh);
-                    let mut add = |i| {
-                        let other = self.by_index(i);
-                        if other.owner != b.id
-                            && d.filter.matches(other.data().filter)
-                            && (other.data().is_sensor || d.is_sensor)
-                            && self.bounds(other).intersects(a)
-                            && (id < other.id
-                                || self
-                                    .slot(other.owner)
-                                    .is_ok_and(|s| s.set_index == SET_STATIC))
-                        {
-                            out.push(PairKey::new(id.index, i));
-                        }
-                    };
-                    tree.query_aabb_with(a, d.filter, self.config.simd_mode, &mut add);
-                    self.chunks.visit(
-                        chunk_search(a, self.config.speculative_distance),
-                        d.filter,
-                        self.config.simd_mode,
-                        &mut add,
-                    );
-                    for &plane in &self.ids.planes {
-                        let p = self.shape(plane)?;
-                        if (p.data().is_sensor || d.is_sensor)
-                            && d.filter.matches(p.data().filter)
-                            && planes::intersects(self.sim(self.slot(p.owner)?), p.data(), a, 0.)
-                        {
-                            out.push(PairKey::new(id.index, plane.index));
-                        }
-                    }
+                }
+                continue;
+            }
+            let a = self.bounds(sensor);
+            let mut add = |i| {
+                let other = self.by_index(i);
+                if other.owner == sensor.owner || !d.filter.matches(other.data().filter) {
+                    return;
+                }
+                let other_sleeping = self
+                    .slot(other.owner)
+                    .is_ok_and(|s| s.set_index >= FIRST_SLEEPING_SET);
+                // Awake pairs are handled by publication. Static/static pairs
+                // are ineligible, and two sleeping sensors emit one key.
+                if (!sleeping && !other_sleeping)
+                    || (sleeping && other_sleeping && other.data().is_sensor && id > other.id)
+                {
+                    return;
+                }
+                if self.bounds(other).intersects(a) {
+                    out.push(PairKey::new(id.index, i));
+                }
+            };
+            tree.query_aabb_with(a, d.filter, self.config.simd_mode, &mut add);
+            if !sleeping {
+                continue;
+            }
+            self.chunks.visit(
+                chunk_search(a, self.config.speculative_distance),
+                d.filter,
+                self.config.simd_mode,
+                &mut add,
+            );
+            for &plane in &self.ids.planes {
+                let p = self.shape(plane)?;
+                if p.owner != sensor.owner
+                    && !p.data().is_sensor
+                    && d.filter.matches(p.data().filter)
+                    && planes::intersects(self.sim(self.slot(p.owner)?), p.data(), a, 0.)
+                {
+                    out.push(PairKey::new(id.index, plane.index));
                 }
             }
         }

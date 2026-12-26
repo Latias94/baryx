@@ -179,9 +179,20 @@ impl<P: WorldPos3> World3dCore<P> {
         self.commit_due(false)
     }
     pub(in crate::world) fn commit_due(&mut self, journaled: bool) -> Res {
-        let n = self.s.queue.partition_point(|op| op.tick() <= self.s.tick);
+        self.commit_due_count(journaled, usize::MAX).map(|_| ())
+    }
+    pub(in crate::world) fn commit_due_count(
+        &mut self,
+        journaled: bool,
+        limit: usize,
+    ) -> Res<usize> {
+        let n = self
+            .s
+            .queue
+            .partition_point(|op| op.tick() <= self.s.tick)
+            .min(limit);
         if n == 0 {
-            return Ok(());
+            return Ok(0);
         }
         let last = self.s.queue[n - 1].order;
         if self.s.queue[..n]
@@ -193,6 +204,9 @@ impl<P: WorldPos3> World3dCore<P> {
                     let op = w.s.queue[i].clone();
                     w.apply_chunk(&op)?;
                 }
+                // No traversal observes intermediate entry indices during the batch.
+                Arc::make_mut(&mut w.s.chunks).rebuild();
+                w.broad.tlas_rebuilds = w.broad.tlas_rebuilds.wrapping_add(1);
                 w.refresh_halos()
             };
             if journaled {
@@ -203,7 +217,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.s.watermark = Some(last);
         self.s.queue.drain(..n);
-        Ok(())
+        Ok(n)
     }
     fn apply_chunk(&mut self, op: &Operation) -> Res {
         let (_, key, rev) = op.order;
@@ -223,6 +237,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let chunks = Arc::make_mut(&mut self.s.chunks);
         let (i, g) = chunks.ids.try_alloc()?;
         let id = StaticChunkId(i, g);
+        let bounds = blas.world_bounds_f32();
         chunks.entries.push(Chunk {
             id,
             body,
@@ -230,8 +245,7 @@ impl<P: WorldPos3> World3dCore<P> {
             leaves: alloc::vec![(0, shape)],
             stream: Some((key, rev, blob.clone())),
         });
-        chunks.rebuild();
-        self.broad.chunks_changed = true;
+        self.broad.chunk_dirty_bounds.push(bounds);
         self.dirty = true;
         Ok(())
     }

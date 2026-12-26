@@ -41,6 +41,16 @@ pub(super) fn chunk_search(area: Aabb3, distance: f32) -> Aabb3 {
     )
 }
 impl Chunks {
+    pub(in crate::world) fn capacity_bytes(&self) -> usize {
+        self.entries.capacity() * ::core::mem::size_of::<Chunk>()
+            + self
+                .entries
+                .iter()
+                .map(|c| c.leaves.capacity() * ::core::mem::size_of::<(u32, ShapeId)>())
+                .sum::<usize>()
+            + ::core::mem::size_of_val(self.tree.nodes())
+            + ::core::mem::size_of_val(self.tree.leaves())
+    }
     pub(super) fn rebuild(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.rebuild_index();
@@ -303,6 +313,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let c = Arc::make_mut(&mut self.s.chunks);
         let (i, g) = c.ids.try_alloc()?;
         let id = StaticChunkId(i, g);
+        self.broad.chunk_dirty_bounds.push(blas.world_bounds_f32());
         c.entries.push(Chunk {
             stream: None,
             id,
@@ -311,7 +322,6 @@ impl<P: WorldPos3> World3dCore<P> {
             leaves,
         });
         c.rebuild();
-        self.broad.chunks_changed = true;
         self.dirty = true;
         Ok(id)
     }
@@ -326,10 +336,13 @@ impl<P: WorldPos3> World3dCore<P> {
         {
             self.transaction(|w| {
                 w.remove_chunk(id)?;
+                Arc::make_mut(&mut w.s.chunks).rebuild();
                 w.refresh_halos()
             })
         } else {
-            self.remove_chunk(id)
+            self.remove_chunk(id)?;
+            Arc::make_mut(&mut self.s.chunks).rebuild();
+            Ok(())
         }
     }
     fn remove_chunk(&mut self, id: StaticChunkId) -> Res {
@@ -340,14 +353,14 @@ impl<P: WorldPos3> World3dCore<P> {
             .iter()
             .position(|v| v.id == id)
             .ok_or(BAD)?;
+        let bounds = self.s.chunks.entries[k].blas.world_bounds_f32();
         let body = self.s.chunks.entries[k].body;
         self.teardown(body)?;
+        self.broad.chunk_dirty_bounds.push(bounds);
         let c = Arc::make_mut(&mut self.s.chunks);
         c.entries.remove(k);
         c.ids.free(id.0, id.1);
         self.dirty = true;
-        self.broad.chunks_changed = true;
-        c.rebuild();
         Ok(())
     }
     /// Explicit same-tick spatial publication.

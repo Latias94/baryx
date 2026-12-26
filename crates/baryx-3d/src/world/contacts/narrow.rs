@@ -284,7 +284,7 @@ impl NarrowBlock {
             if sensor.is_none()
                 && sa.body_type() == BodyType::Dynamic
                 && sc.body_type() == BodyType::Dynamic
-                && cold.leaf_count() != 0
+                && (cold.leaf_count() != 0 || !s.chunks.entries.is_empty())
             {
                 for m in &mut self.manifolds[start..] {
                     let mut n = 0;
@@ -303,7 +303,7 @@ impl NarrowBlock {
                                 Aabb3::new(x.min(y), x.max(y)),
                                 ba.position.to_dvec3(),
                             );
-                            cold.query_aabb_with(area, da.filter, mode, |j| {
+                            let mut test_wall = |j: u32| {
                                 let sh = s.by_index(j);
                                 let d = sh.data();
                                 if !blocked
@@ -320,7 +320,9 @@ impl NarrowBlock {
                                     )
                                     .is_some_and(|h| h.t > 0. && h.t < 1.);
                                 }
-                            });
+                            };
+                            cold.query_aabb_with(area, da.filter, mode, &mut test_wall);
+                            s.chunks.visit(area, da.filter, mode, &mut test_wall);
                         }
                         if !blocked {
                             m.points[n] = p;

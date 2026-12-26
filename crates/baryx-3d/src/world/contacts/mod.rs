@@ -537,7 +537,11 @@ pub(super) struct Broad {
     pub hook_cache: hooks::HookCache,
     pub modified_contacts: bool,
     pub overrides: Vec<Vec<SolverContact3d>>,
+    // Global invalidation (restore, decode or origin shift) takes precedence over local edits.
     pub chunks_changed: bool,
+    pub chunk_awake_queries: u64,
+    pub chunk_dirty_bounds: Vec<Aabb3>,
+    pub tlas_rebuilds: u64,
     pub persistent_contacts: bool,
     contacts_mutated: bool,
 }
