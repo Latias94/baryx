@@ -1448,4 +1448,98 @@ mod delta_audit_regressions {
         let f3_full = enc3.encode_delta(&w3, &mut wire).unwrap();
         assert_eq!(f3_full.bodies.len(), 1);
     }
+
+    #[test]
+    fn delta_3d_apply_with_reusable_checkpoint_preserves_atomicity_across_ticks() {
+        let dt = 1.0 / 60.0;
+        let mut server = d3::World3d::new();
+        let mut client = d3::World3d::new();
+        for w in [&mut server, &mut client] {
+            let b = w
+                .create_body(d3::BodyDesc3d::dynamic_at(d3::Vec3::new(0.0, 2.0, 0.0)))
+                .unwrap();
+            w.attach_shape(
+                b,
+                d3::ShapeDesc3d::new(d3::Shape3d::Sphere(d3::Sphere3d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+        }
+        let mut enc = DeltaEncoder3d::new();
+        let dec = DeltaDecoder3d::new();
+        let mut checkpoint = d3::World3dCoreCheckpoint::default();
+        enc.sync_baseline(&server);
+
+        let mut wire = Vec::new();
+        for _ in 0..10 {
+            server.step(dt).unwrap();
+            enc.encode_delta(&server, &mut wire).unwrap();
+            let applied = dec
+                .apply_delta_with_checkpoint(&mut client, &wire, &mut checkpoint)
+                .unwrap();
+            assert_eq!(applied.bodies.len(), 1);
+        }
+
+        // Reuse the same checkpoint on a failing delta referencing an invalid handle:
+        // client must remain bit-for-bit untouched.
+        let before = client
+            .state_digest(baryx::core::rollback::DigestMode::ExactInternal)
+            .unwrap();
+        let mut bad_wire = Vec::new();
+        baryx::delta::encode_delta_3d(
+            &baryx::delta::DeltaFrame3d {
+                world_kind: baryx::foundation::binary::WorldKind::World3d,
+                quant: DeltaQuantConfig::default(),
+                base_tick: 10,
+                target_tick: 11,
+                bodies: vec![baryx::delta::BodyDelta3d {
+                    body_id: d3::BodyId::from_raw(777, 1),
+                    position: Some(baryx::delta::DeltaPosition3d::Absolute([0, 0, 0])),
+                    rotation: None,
+                    linear_velocity: None,
+                    angular_velocity: None,
+                    flags: baryx::delta::BodyDeltaFlags::default(),
+                }],
+                removed_bodies: vec![],
+            },
+            &mut bad_wire,
+        )
+        .unwrap();
+        assert_eq!(
+            dec.apply_delta_with_checkpoint(&mut client, &bad_wire, &mut checkpoint),
+            Err(PhysicsError::InvalidHandle)
+        );
+        assert_eq!(
+            client
+                .state_digest(baryx::core::rollback::DigestMode::ExactInternal)
+                .unwrap(),
+            before
+        );
+
+        #[cfg(feature = "f64-world")]
+        {
+            let mut s64 = d3::World3dF64::new();
+            let mut c64 = d3::World3dF64::new();
+            let origin = d3::DVec3::new(50_000.0, 2.0, -50_000.0);
+            for w in [&mut s64, &mut c64] {
+                let b = w.create_body(d3::BodyDesc3d::dynamic_at(origin)).unwrap();
+                w.attach_shape(
+                    b,
+                    d3::ShapeDesc3d::new(d3::Shape3d::Sphere(d3::Sphere3d::try_new(0.5).unwrap())),
+                )
+                .unwrap();
+            }
+            let mut enc64 = baryx::delta::DeltaEncoder3dF64::new();
+            let dec64 = baryx::delta::DeltaDecoder3dF64::new();
+            let mut cp64 = d3::World3dF64CoreCheckpoint::default();
+            enc64.sync_baseline(&s64);
+            for _ in 0..5 {
+                s64.step(dt).unwrap();
+                enc64.encode_delta(&s64, &mut wire).unwrap();
+                let applied = dec64
+                    .apply_delta_with_checkpoint(&mut c64, &wire, &mut cp64)
+                    .unwrap();
+                assert_eq!(applied.bodies.len(), 1);
+            }
+        }
+    }
 }

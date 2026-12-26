@@ -66,8 +66,12 @@ impl World2d {
             density: desc.density,
             friction: desc.friction,
             restitution: desc.restitution,
-            friction_combine_rule: baryx_core::CoefficientCombineRule::DEFAULT_FRICTION,
-            restitution_combine_rule: baryx_core::CoefficientCombineRule::DEFAULT_RESTITUTION,
+            friction_combine_rule: desc
+                .friction_combine_rule
+                .unwrap_or(baryx_core::CoefficientCombineRule::DEFAULT_FRICTION),
+            restitution_combine_rule: desc
+                .restitution_combine_rule
+                .unwrap_or(baryx_core::CoefficientCombineRule::DEFAULT_RESTITUTION),
             rolling_resistance: desc.rolling_resistance,
             tangent_speed: desc.tangent_speed,
             filter: desc.filter,

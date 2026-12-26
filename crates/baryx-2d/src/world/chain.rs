@@ -232,6 +232,8 @@ impl World2d {
                 density: 0.0,
                 friction: mat.friction,
                 restitution: mat.restitution,
+                friction_combine_rule: Some(mat.friction_combine_rule),
+                restitution_combine_rule: Some(mat.restitution_combine_rule),
                 rolling_resistance: mat.rolling_resistance,
                 tangent_speed: mat.tangent_speed,
                 filter: desc.filter,
@@ -239,9 +241,7 @@ impl World2d {
                 enable_hit_events: desc.enable_hit_events,
                 user_data: mat.user_data,
             };
-            let (mut rec, _) = self.prepare_shape(body_id, sdesc)?;
-            rec.friction_combine_rule = mat.friction_combine_rule;
-            rec.restitution_combine_rule = mat.restitution_combine_rule;
+            let (rec, _) = self.prepare_shape(body_id, sdesc)?;
             prepared.push(rec);
         }
 

@@ -868,6 +868,11 @@ pub(crate) enum Stage {
     Store,
 }
 impl World2d {
+    /// Returns the number of currently active registered world extensions.
+    #[inline]
+    pub fn extension_count(&self) -> usize {
+        self.extensions.slots.iter().filter(|s| s.active).count()
+    }
     /// Read an active extension or constraint by its stable ID and concrete type.
     pub fn extension<T: WorldExtension + 'static>(&self, id: u32) -> Option<&T> {
         self.extensions
@@ -1017,6 +1022,11 @@ impl World2d {
 }
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
+    /// Returns the number of currently active registered world extensions.
+    #[inline]
+    pub fn extension_count(&self) -> usize {
+        self.inner.extension_count()
+    }
     /// Register a versioned extension.
     pub fn register_extension<T: WorldExtension + Clone + Send + Sync + 'static>(
         &mut self,

@@ -14,11 +14,11 @@ use alloc::{
     vec::Vec,
 };
 #[cfg(any(feature = "2d", feature = "3d"))]
-use baryx_core::rollback::DigestMode;
+use baryx_core::{CoefficientCombineRule, rollback::DigestMode};
 #[cfg(any(feature = "2d", feature = "3d"))]
-use baryx_foundation::binary::{BinaryReader, BinaryWriter, WorldKind};
+use baryx_foundation::binary::{BinaryLimits, BinaryReader, BinaryWriter, WorldKind, check_limit};
 #[cfg(any(feature = "2d", feature = "3d"))]
-use baryx_foundation::error::PhysicsError;
+use baryx_foundation::error::{BinaryLimitKind, PhysicsError};
 
 pub use baryx_foundation::binary::compress::{COMPRESS_MAGIC, compress_block, decompress_block};
 pub use baryx_foundation::binary::recording::{
@@ -120,6 +120,39 @@ fn body_type_from_u8(v: u8) -> Result<baryx_core::solver_sets::BodyType, Physics
     }
 }
 
+#[cfg(feature = "3d")]
+fn combine_rule_to_u8(r: CoefficientCombineRule) -> u8 {
+    r as u8
+}
+
+#[cfg(feature = "3d")]
+fn combine_rule_from_u8(v: u8) -> Result<CoefficientCombineRule, PhysicsError> {
+    CoefficientCombineRule::from_u8(v).ok_or(PhysicsError::BinaryMalformed)
+}
+
+#[cfg(feature = "2d")]
+fn write_opt_combine_rule(
+    w: &mut BinaryWriter<'_>,
+    rule: Option<CoefficientCombineRule>,
+) -> Result<(), PhysicsError> {
+    match rule {
+        None => w.u8(0),
+        Some(r) => w.u8((r as u8) + 1),
+    }
+}
+
+#[cfg(feature = "2d")]
+fn read_opt_combine_rule(
+    r: &mut BinaryReader<'_>,
+) -> Result<Option<CoefficientCombineRule>, PhysicsError> {
+    match r.u8()? {
+        0 => Ok(None),
+        tag => CoefficientCombineRule::from_u8(tag - 1)
+            .map(Some)
+            .ok_or(PhysicsError::BinaryMalformed),
+    }
+}
+
 #[cfg(any(feature = "2d", feature = "3d"))]
 fn write_bool(w: &mut BinaryWriter<'_>, b: bool) -> Result<(), PhysicsError> {
     w.u8(u8::from(b))
@@ -184,6 +217,249 @@ fn read_joint_id(r: &mut BinaryReader<'_>) -> Result<baryx_foundation::id::Joint
     let index = r.u32()?;
     let generation = r.u32()?;
     Ok(baryx_foundation::id::JointId::from_raw(index, generation))
+}
+
+#[cfg(any(feature = "2d", feature = "3d"))]
+fn check_command_bytes_limit(bytes: &[u8]) -> Result<(), PhysicsError> {
+    check_limit(
+        BinaryLimitKind::CommandBytes,
+        bytes.len(),
+        MAX_COMMAND_BYTES_PER_FRAME,
+    )
+}
+
+#[cfg(any(feature = "2d", feature = "3d"))]
+#[derive(Clone, Debug)]
+struct RecorderCore {
+    archive: RecordingArchive,
+    keyframe_interval: u64,
+    capture_profiles: bool,
+    compress: bool,
+}
+
+#[cfg(any(feature = "2d", feature = "3d"))]
+impl RecorderCore {
+    fn try_new(world_kind: WorldKind, fixed_dt: f32, label: &str) -> Result<Self, PhysicsError> {
+        validate_recorder_params(fixed_dt, label)?;
+        Ok(Self {
+            archive: RecordingArchive {
+                world_kind,
+                fixed_dt,
+                label: label.to_string(),
+                frames: Vec::new(),
+            },
+            keyframe_interval: 1,
+            capture_profiles: false,
+            compress: false,
+        })
+    }
+
+    fn set_keyframe_interval(&mut self, interval: u64) {
+        self.keyframe_interval = interval.max(1);
+    }
+
+    fn set_profile_capture(&mut self, enabled: bool) {
+        self.capture_profiles = enabled;
+    }
+
+    fn set_compression(&mut self, enabled: bool) {
+        self.compress = enabled;
+    }
+
+    fn fixed_dt(&self) -> f32 {
+        self.archive.fixed_dt
+    }
+
+    fn should_embed_keyframe(&self) -> bool {
+        self.archive.frames.is_empty()
+            || (self.archive.frames.len() as u64).is_multiple_of(self.keyframe_interval)
+    }
+
+    fn check_next_tick(&self, tick: u64) -> Result<(), PhysicsError> {
+        if self
+            .archive
+            .frames
+            .last()
+            .is_some_and(|prev| tick <= prev.tick)
+        {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_frame_prevalidated(
+        &mut self,
+        tick: u64,
+        commands: Option<Vec<u8>>,
+        note: Option<String>,
+        embed_keyframe: bool,
+        digest_fn: impl FnOnce() -> Result<[u8; 32], PhysicsError>,
+        encode_state_fn: impl FnOnce(&mut Vec<u8>) -> Result<(), PhysicsError>,
+        profile_fn: impl FnOnce() -> RecordingStepProfile,
+    ) -> Result<(), PhysicsError> {
+        self.check_next_tick(tick)?;
+        let digest = digest_fn()?;
+        let world_state = if embed_keyframe {
+            let mut bytes = Vec::new();
+            encode_state_fn(&mut bytes)?;
+            Some(bytes)
+        } else {
+            None
+        };
+        let profile = self.capture_profiles.then(profile_fn);
+        self.archive.frames.push(RecordingFrame {
+            tick,
+            digest,
+            world_state,
+            note,
+            commands,
+            profile,
+        });
+        Ok(())
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
+        encode_recording_with_options(
+            &self.archive,
+            RecordingEncodeOptions {
+                compress: self.compress,
+            },
+            out,
+        )
+    }
+
+    fn encode_with_options(
+        &self,
+        options: RecordingEncodeOptions,
+        out: &mut Vec<u8>,
+    ) -> Result<(), PhysicsError> {
+        encode_recording_with_options(&self.archive, options, out)
+    }
+
+    fn to_bytes(&self) -> Result<Vec<u8>, PhysicsError> {
+        let mut out = Vec::new();
+        self.encode(&mut out)?;
+        Ok(out)
+    }
+
+    fn to_chunked_bytes(&self, config: StreamChunkConfig) -> Result<Vec<u8>, PhysicsError> {
+        let mut w = ChunkedRecordingWriter::try_new(
+            self.archive.world_kind,
+            self.archive.fixed_dt,
+            &self.archive.label,
+            config,
+        )?;
+        for f in &self.archive.frames {
+            w.push_frame(f.clone())?;
+        }
+        w.finish()
+    }
+
+    fn archive(&self) -> &RecordingArchive {
+        &self.archive
+    }
+
+    fn frame_count(&self) -> usize {
+        self.archive.frames.len()
+    }
+
+    fn clear(&mut self) {
+        self.archive.frames.clear();
+    }
+}
+
+#[cfg(all(feature = "std", any(feature = "2d", feature = "3d")))]
+struct StreamingRecorderCore<W: std::io::Write> {
+    writer: StreamingRecordingWriter<W>,
+    fixed_dt: f32,
+    keyframe_interval: u64,
+    capture_profiles: bool,
+    frames_written: u64,
+    last_tick: Option<u64>,
+}
+
+#[cfg(all(feature = "std", any(feature = "2d", feature = "3d")))]
+impl<W: std::io::Write> StreamingRecorderCore<W> {
+    fn try_new(
+        writer: W,
+        world_kind: WorldKind,
+        fixed_dt: f32,
+        label: &str,
+        config: StreamChunkConfig,
+    ) -> Result<Self, StreamingRecordingError> {
+        let writer =
+            StreamingRecordingWriter::try_new(writer, world_kind, fixed_dt, label, config)?;
+        Ok(Self {
+            writer,
+            fixed_dt,
+            keyframe_interval: 1,
+            capture_profiles: false,
+            frames_written: 0,
+            last_tick: None,
+        })
+    }
+
+    fn set_keyframe_interval(&mut self, interval: u64) {
+        self.keyframe_interval = interval.max(1);
+    }
+
+    fn set_profile_capture(&mut self, enabled: bool) {
+        self.capture_profiles = enabled;
+    }
+
+    fn fixed_dt(&self) -> f32 {
+        self.fixed_dt
+    }
+
+    fn ensure_writable(&self) -> Result<(), StreamingRecordingError> {
+        self.writer.ensure_writable()
+    }
+
+    fn check_next_tick(&self, tick: u64) -> Result<(), StreamingRecordingError> {
+        if self.last_tick.is_some_and(|prev| tick <= prev) {
+            return Err(PhysicsError::InvalidParameter.into());
+        }
+        Ok(())
+    }
+
+    fn write_frame_prevalidated(
+        &mut self,
+        tick: u64,
+        commands: Option<Vec<u8>>,
+        note: Option<String>,
+        digest_fn: impl FnOnce() -> Result<[u8; 32], PhysicsError>,
+        encode_state_fn: impl FnOnce(&mut Vec<u8>) -> Result<(), PhysicsError>,
+        profile_fn: impl FnOnce() -> RecordingStepProfile,
+    ) -> Result<(), StreamingRecordingError> {
+        self.check_next_tick(tick)?;
+        let embed_kf =
+            self.frames_written == 0 || self.frames_written.is_multiple_of(self.keyframe_interval);
+        let digest = digest_fn()?;
+        let world_state = if embed_kf {
+            let mut bytes = Vec::new();
+            encode_state_fn(&mut bytes)?;
+            Some(bytes)
+        } else {
+            None
+        };
+        let profile = self.capture_profiles.then(profile_fn);
+        self.writer.write_frame(RecordingFrame {
+            tick,
+            digest,
+            world_state,
+            note,
+            commands,
+            profile,
+        })?;
+        self.frames_written += 1;
+        self.last_tick = Some(tick);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<W, StreamingRecordingError> {
+        self.writer.finish()
+    }
 }
 
 #[cfg(any(feature = "2d", feature = "3d"))]
@@ -258,26 +534,157 @@ impl<'a> ReplayerStorage<'a> {
     }
 }
 
+#[cfg(any(feature = "2d", feature = "3d"))]
+#[allow(clippy::too_many_arguments)]
+fn replay_to_frame<W>(
+    storage: &ReplayerStorage<'_>,
+    limits: RecordingLimits,
+    index: usize,
+    world: &mut W,
+    try_tx: impl FnOnce(
+        &mut W,
+        &mut dyn FnMut(&mut W) -> Result<u64, PhysicsError>,
+    ) -> Result<u64, PhysicsError>,
+    mut decode_keyframe: impl FnMut(&mut W, &[u8], BinaryLimits) -> Result<(), PhysicsError>,
+    mut step_index: impl FnMut(&W) -> u64,
+    mut digest: impl FnMut(&W) -> Result<[u8; 32], PhysicsError>,
+    mut apply_cmd_bytes: impl FnMut(&mut W, &[u8]) -> Result<(), PhysicsError>,
+    mut stepper: impl FnMut(&mut W, u64, f32) -> Result<(), PhysicsError>,
+) -> Result<u64, PhysicsError> {
+    let target = storage.frame(index).ok_or(PhysicsError::InvalidParameter)?;
+    let kf_idx = storage
+        .nearest_keyframe_at_or_before(index)
+        .ok_or(PhysicsError::BinaryMalformed)?;
+    let kf = storage.frame(kf_idx).ok_or(PhysicsError::BinaryMalformed)?;
+    let total_steps = target
+        .tick
+        .checked_sub(kf.tick)
+        .ok_or(PhysicsError::BinaryMalformed)?;
+    if total_steps > limits.max_frames as u64 {
+        return Err(PhysicsError::BinaryLimitExceeded {
+            kind: BinaryLimitKind::Frames,
+            limit: limits.max_frames,
+            requested: usize::try_from(total_steps).unwrap_or(usize::MAX),
+        });
+    }
+    let blob = kf.world_state.ok_or(PhysicsError::BinaryMalformed)?;
+    let dt = storage.header().fixed_dt;
+
+    let mut run = |world: &mut W| -> Result<u64, PhysicsError> {
+        decode_keyframe(world, blob, limits.binary_limits)?;
+        if step_index(world) != kf.tick {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        if digest(world)? != kf.digest {
+            return Err(PhysicsError::BinaryChecksum);
+        }
+        let mut cur_tick = kf.tick;
+        for fi in (kf_idx + 1)..=index {
+            let frame = storage.frame(fi).ok_or(PhysicsError::BinaryMalformed)?;
+            if frame.tick <= cur_tick || frame.tick > target.tick {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            for gap_tick in (cur_tick + 1)..frame.tick {
+                stepper(world, gap_tick, dt)?;
+            }
+            if let Some(cmd_bytes) = frame.commands {
+                apply_cmd_bytes(world, cmd_bytes)?;
+            }
+            stepper(world, frame.tick, dt)?;
+            cur_tick = frame.tick;
+        }
+        if step_index(world) != target.tick {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        if digest(world)? != target.digest {
+            return Err(PhysicsError::BinaryChecksum);
+        }
+        Ok(target.tick)
+    };
+    try_tx(world, &mut run)
+}
+
+#[cfg(any(feature = "2d", feature = "3d"))]
+#[allow(clippy::type_complexity)]
+fn diff_archives_with_restore<D>(
+    view_a: &RecordingArchiveRef<'_>,
+    view_b: &RecordingArchiveRef<'_>,
+    mut restore_and_diff: impl FnMut(usize) -> Result<Option<D>, PhysicsError>,
+) -> Option<(
+    RecordingDivergence,
+    Option<D>,
+    Option<PhysicsError>,
+    Option<String>,
+    Option<String>,
+)> {
+    let divergence = find_first_divergence(view_a, view_b)?;
+    let (state_diff, diff_error, note_a, note_b) = match divergence {
+        RecordingDivergence::DigestMismatch { frame_index, .. }
+        | RecordingDivergence::TickMismatch { frame_index, .. } => {
+            let fa = view_a.frames.get(frame_index).copied();
+            let fb = view_b.frames.get(frame_index).copied();
+            let (diff, err) = if view_a.nearest_keyframe_at_or_before(frame_index).is_some()
+                && view_b.nearest_keyframe_at_or_before(frame_index).is_some()
+            {
+                match restore_and_diff(frame_index) {
+                    Ok(diff) => (diff, None),
+                    Err(e) => (None, Some(e)),
+                }
+            } else {
+                (None, None)
+            };
+            (
+                diff,
+                err,
+                fa.and_then(|f| f.note.map(str::to_string)),
+                fb.and_then(|f| f.note.map(str::to_string)),
+            )
+        }
+        _ => (None, None, None, None),
+    };
+    Some((divergence, state_diff, diff_error, note_a, note_b))
+}
+
 /// 2D offline recording, command-stream replay, and dual-peer diffing helpers.
 #[cfg(feature = "2d")]
 mod d2;
 #[cfg(all(feature = "2d", feature = "std"))]
 pub use d2::StreamingWorldRecorder2d;
+#[cfg(all(feature = "2d", feature = "std", feature = "f64-world"))]
+pub use d2::StreamingWorldRecorder2dF64;
 #[cfg(feature = "2d")]
 pub use d2::{
     RecordedCommand2d, RecordingDiffReport2d, WorldRecorder2d, WorldReplayer2d, apply_commands_2d,
     apply_commands_2d_with_custom, capture_step_profile_2d, decode_commands_2d, diff_recordings_2d,
-    diff_recordings_2d_with_limits, diff_recordings_2d_with_worlds, encode_commands_2d,
+    diff_recordings_2d_with_limits, diff_recordings_2d_with_registry,
+    diff_recordings_2d_with_worlds, diff_recordings_2d_with_worlds_and_registry,
+    encode_commands_2d,
+};
+#[cfg(all(feature = "2d", feature = "f64-world"))]
+pub use d2::{
+    RecordingDiffReport2dF64, WorldRecorder2dF64, WorldReplayer2dF64, diff_recordings_2d_f64,
+    diff_recordings_2d_f64_with_limits, diff_recordings_2d_f64_with_registry,
+    diff_recordings_2d_f64_with_worlds, diff_recordings_2d_f64_with_worlds_and_registry,
 };
 
 /// 3D offline recording, command-stream replay, and dual-peer diffing helpers.
 #[cfg(feature = "3d")]
 mod d3;
-#[cfg(all(feature = "3d", feature = "std"))]
-pub use d3::StreamingWorldRecorder3d;
+#[cfg(all(feature = "3d", feature = "std", feature = "f64-world"))]
+pub use d3::StreamingWorldRecorder3dF64;
 #[cfg(feature = "3d")]
 pub use d3::{
-    RecordedCommand3d, RecordingDiffReport3d, WorldRecorder3d, WorldReplayer3d, apply_commands_3d,
-    apply_commands_3d_with_custom, capture_step_profile_3d, decode_commands_3d, diff_recordings_3d,
+    RecordedCommand3d, RecordingDiffReport3d, WorldRecorder3d, WorldRecorder3dCore,
+    WorldReplayer3d, WorldReplayer3dCore, apply_commands_3d, apply_commands_3d_with_custom,
+    capture_step_profile_3d, decode_commands_3d, diff_recordings_3d,
     diff_recordings_3d_with_limits, diff_recordings_3d_with_worlds, encode_commands_3d,
 };
+#[cfg(all(feature = "3d", feature = "f64-world"))]
+pub use d3::{
+    RecordedCommand3dF64, RecordingDiffReport3dF64, WorldRecorder3dF64, WorldReplayer3dF64,
+    apply_commands_3d_f64, apply_commands_3d_f64_with_custom, decode_commands_3d_f64,
+    diff_recordings_3d_f64, diff_recordings_3d_f64_with_limits, diff_recordings_3d_f64_with_worlds,
+    encode_commands_3d_f64,
+};
+#[cfg(all(feature = "3d", feature = "std"))]
+pub use d3::{StreamingWorldRecorder3d, StreamingWorldRecorder3dCore};

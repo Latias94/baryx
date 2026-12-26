@@ -100,6 +100,12 @@ mod d2_delta {
 
     impl DeltaEncoder2d {
         /// Creates a new 2D delta encoder with the validated quantization configuration.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`PhysicsError::InvalidParameter`] if `quant.position_frac_bits` or
+        /// `quant.velocity_frac_bits` exceeds [`MAX_POSITION_FRAC_BITS`] /
+        /// [`MAX_VELOCITY_FRAC_BITS`].
         pub fn try_new(quant: DeltaQuantConfig) -> Result<Self, PhysicsError> {
             let mut quant = quant.validate()?;
             quant.quat_precision = QuatPrecision::Bits32;
@@ -166,6 +172,13 @@ mod d2_delta {
         /// Builds a [`DeltaFrame2d`] relative to the tracked baseline and encodes it into `out`.
         ///
         /// Updates the internal baseline atomically only after encoding succeeds.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`PhysicsError::InvalidParameter`] if `world.step_index()` moved backwards
+        /// relative to the tracked baseline, [`PhysicsError::NonFinite`] or
+        /// [`PhysicsError::CapacityExceeded`] if any pose or velocity exceeds quantization bounds,
+        /// or propagates [`encode_delta_2d`] wire errors.
         pub fn encode_delta(
             &mut self,
             world: &World2d,
@@ -374,6 +387,14 @@ mod d2_delta {
         ///
         /// If validation, BLAKE3 authentication, or any mutation fails, `world` is rolled back
         /// bit-for-bit to its prior snapshot.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`PhysicsError::BinarySchema`] if the packet is not a `World2d` delta,
+        /// [`PhysicsError::BinaryChecksum`] / [`PhysicsError::BinaryMalformed`] /
+        /// [`PhysicsError::BinaryLimitExceeded`] on invalid wire data, or
+        /// [`PhysicsError::InvalidHandle`] / [`PhysicsError::NonFinite`] /
+        /// [`PhysicsError::InvalidParameter`] if any body mutation fails.
         pub fn apply_delta(
             &self,
             world: &mut World2d,
@@ -464,6 +485,11 @@ mod d2_delta {
     #[cfg(feature = "f64-world")]
     impl DeltaEncoder2dF64 {
         /// Creates a new `f64` 2D delta encoder with the validated quantization config.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`PhysicsError::InvalidParameter`] if `quant` exceeds supported fractional-bit
+        /// bounds.
         pub fn try_new(quant: DeltaQuantConfig) -> Result<Self, PhysicsError> {
             let mut quant = quant.validate()?;
             quant.quat_precision = QuatPrecision::Bits32;
@@ -530,6 +556,12 @@ mod d2_delta {
         }
 
         /// Encodes incremental `BARYXDLT` v1 delta bytes from `world`.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`PhysicsError::InvalidParameter`] if `world.step_index()` moved backwards,
+        /// [`PhysicsError::NonFinite`] or [`PhysicsError::CapacityExceeded`] on out-of-range
+        /// quantization inputs, or propagates [`encode_delta_2d`] wire errors.
         pub fn encode_delta(
             &mut self,
             world: &baryx_2d::World2dF64,
@@ -735,6 +767,12 @@ mod d2_delta {
         }
 
         /// Authenticates, decodes, and atomically applies `bytes` to a [`baryx_2d::World2dF64`].
+        ///
+        /// # Errors
+        ///
+        /// Returns [`PhysicsError::BinarySchema`] if the packet is not a `World2dF64` delta,
+        /// decode / checksum / limit errors on corrupt wire data, or body mutation errors while
+        /// rolling `world` back bit-for-bit on failure.
         pub fn apply_delta(
             &self,
             world: &mut baryx_2d::World2dF64,
@@ -820,9 +858,12 @@ mod d3_delta {
     use super::shared::{checked_quantize_dyadic_f32_canonical, f32_bits_eq, quant_f32_canon};
     use super::*;
     use alloc::{collections::BTreeMap, vec::Vec};
-    use baryx_3d::{BodyId, BodyPose3d, BodyType, DVec3, Vec3, World3d};
+    use baryx_3d::{
+        BodyId, BodyPose3d, BodyType, CoreCheckpoint3d, DVec3, Vec3, World3dCore, WorldPos3,
+    };
     use baryx_foundation::binary::WorldKind;
     use baryx_foundation::error::PhysicsError;
+    use core::marker::PhantomData;
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     struct Baseline3d {
@@ -832,6 +873,55 @@ mod d3_delta {
         ang_vel: Vec3,
         awake: bool,
         pose_only: bool,
+    }
+
+    #[inline]
+    const fn is_f64_pos3<P: WorldPos3>() -> bool {
+        core::mem::size_of::<P>() == core::mem::size_of::<DVec3>()
+    }
+
+    #[inline]
+    const fn world_kind_3d<P: WorldPos3>() -> WorldKind {
+        if is_f64_pos3::<P>() {
+            WorldKind::World3dF64
+        } else {
+            WorldKind::World3d
+        }
+    }
+
+    #[inline]
+    fn resolve_pos3_for_baseline<P: WorldPos3>(
+        dp: DeltaPosition3d,
+        base_d: DVec3,
+        frac_bits: u8,
+    ) -> Result<DVec3, PhysicsError> {
+        if is_f64_pos3::<P>() {
+            dp.resolve_dvec3(base_d, frac_bits)
+        } else {
+            let rv = dp.resolve_vec3(
+                Vec3::new(base_d.x as f32, base_d.y as f32, base_d.z as f32),
+                frac_bits,
+            )?;
+            Ok(DVec3::new(
+                f64::from(rv.x),
+                f64::from(rv.y),
+                f64::from(rv.z),
+            ))
+        }
+    }
+
+    #[inline]
+    fn resolve_pos3_for_world<P: WorldPos3>(
+        dp: DeltaPosition3d,
+        cur: P,
+        frac_bits: u8,
+    ) -> Result<P, PhysicsError> {
+        if is_f64_pos3::<P>() {
+            Ok(P::from_dvec3(dp.resolve_dvec3(cur.to_dvec3(), frac_bits)?))
+        } else {
+            let rv = dp.resolve_vec3(cur.sub_to_f32(P::default()), frac_bits)?;
+            Ok(P::from_dvec3(rv.to_dvec3()))
+        }
     }
 
     #[inline]
@@ -857,17 +947,31 @@ mod d3_delta {
         f32_bits_eq(a.x, b.x) && f32_bits_eq(a.y, b.y) && f32_bits_eq(a.z, b.z)
     }
 
-    /// Stateful incremental `BARYXDLT` v1 encoder for [`World3d`].
+    /// Stateful incremental `BARYXDLT` v1 encoder for [`World3dCore<P>`].
     #[derive(Clone, Debug)]
-    pub struct DeltaEncoder3d {
+    pub struct DeltaEncoder3dCore<P: WorldPos3> {
         quant: DeltaQuantConfig,
         initialized: bool,
         last_tick: u64,
         baseline: BTreeMap<BodyId, Baseline3d>,
+        _pos: PhantomData<P>,
     }
 
-    impl DeltaEncoder3d {
+    /// Single-precision (`Vec3`) 3D delta encoder for [`baryx_3d::World3d`].
+    pub type DeltaEncoder3d = DeltaEncoder3dCore<Vec3>;
+
+    /// Hybrid double-precision (`DVec3`) 3D delta encoder for [`baryx_3d::World3dF64`].
+    #[cfg(feature = "f64-world")]
+    pub type DeltaEncoder3dF64 = DeltaEncoder3dCore<DVec3>;
+
+    impl<P: WorldPos3> DeltaEncoder3dCore<P> {
         /// Creates a new 3D delta encoder with validated quantization settings.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`PhysicsError::InvalidParameter`] if `quant.position_frac_bits` or
+        /// `quant.velocity_frac_bits` exceeds [`MAX_POSITION_FRAC_BITS`] /
+        /// [`MAX_VELOCITY_FRAC_BITS`].
         pub fn try_new(quant: DeltaQuantConfig) -> Result<Self, PhysicsError> {
             let quant = quant.validate()?;
             Ok(Self {
@@ -875,6 +979,7 @@ mod d3_delta {
                 initialized: false,
                 last_tick: 0,
                 baseline: BTreeMap::new(),
+                _pos: PhantomData,
             })
         }
 
@@ -885,6 +990,7 @@ mod d3_delta {
                 initialized: false,
                 last_tick: 0,
                 baseline: BTreeMap::new(),
+                _pos: PhantomData,
             }
         }
 
@@ -901,7 +1007,7 @@ mod d3_delta {
         }
 
         /// Captures `world`'s live body poses as the baseline without emitting a frame.
-        pub fn sync_baseline(&mut self, world: &World3d) {
+        pub fn sync_baseline(&mut self, world: &World3dCore<P>) {
             self.baseline.clear();
             world.visit_bodies(|id, pose| {
                 if world.is_body_mounted(id) == Some(true) {
@@ -923,11 +1029,7 @@ mod d3_delta {
                     self.baseline.insert(
                         id,
                         Baseline3d {
-                            pos: DVec3::new(
-                                f64::from(pose.p.x),
-                                f64::from(pose.p.y),
-                                f64::from(pose.p.z),
-                            ),
+                            pos: pose.p.to_dvec3(),
                             rot,
                             lin_vel,
                             ang_vel,
@@ -941,10 +1043,20 @@ mod d3_delta {
             self.initialized = true;
         }
 
-        /// Encodes incremental `BARYXDLT` v1 delta bytes from `world` relative to the tracked baseline.
+        /// Encodes incremental `BARYXDLT` v1 delta bytes from `world` relative to the tracked
+        /// baseline.
+        ///
+        /// Updates the internal baseline atomically only after encoding succeeds.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`PhysicsError::InvalidParameter`] if `world.step_index()` moved backwards
+        /// relative to the tracked baseline, [`PhysicsError::NonFinite`] or
+        /// [`PhysicsError::CapacityExceeded`] if any pose, rotation, or velocity exceeds
+        /// quantization bounds, or propagates [`encode_delta_3d`] wire errors.
         pub fn encode_delta(
             &mut self,
-            world: &World3d,
+            world: &World3dCore<P>,
             out: &mut Vec<u8>,
         ) -> Result<DeltaFrame3d, PhysicsError> {
             let target_tick = world.step_index();
@@ -962,7 +1074,7 @@ mod d3_delta {
                 moved_flags.insert(m.body_id, (m.went_to_sleep, m.woke_up, m.teleported));
             }
 
-            let mut live: BTreeMap<BodyId, BodyPose3d<Vec3>> = BTreeMap::new();
+            let mut live: BTreeMap<BodyId, BodyPose3d<P>> = BTreeMap::new();
             world.visit_bodies(|id, pose| {
                 if world.is_body_mounted(id) == Some(true) {
                     return;
@@ -984,11 +1096,7 @@ mod d3_delta {
             }
 
             for (&id, &pose) in &live {
-                let pos_d = DVec3::new(
-                    f64::from(pose.p.x),
-                    f64::from(pose.p.y),
-                    f64::from(pose.p.z),
-                );
+                let pos_d = pose.p.to_dvec3();
                 let packed_rot = DeltaRotation3d::from_quat(pose.q, self.quant.quat_precision)?;
                 let (lin_vel, ang_vel) =
                     world.body_velocity(id).unwrap_or((Vec3::ZERO, Vec3::ZERO));
@@ -1014,8 +1122,11 @@ mod d3_delta {
                     None => {
                         let qpos =
                             DeltaPosition3d::absolute_dvec3(pos_d, self.quant.position_frac_bits)?;
-                        let resolved =
-                            qpos.resolve_vec3(Vec3::ZERO, self.quant.position_frac_bits)?;
+                        let resolved = resolve_pos3_for_baseline::<P>(
+                            qpos,
+                            DVec3::ZERO,
+                            self.quant.position_frac_bits,
+                        )?;
                         let went_to_sleep = is_dynamic && !awake;
                         let woke_up = is_dynamic && awake && moved_wake;
                         bodies.push(BodyDelta3d {
@@ -1033,11 +1144,7 @@ mod d3_delta {
                         next_baseline.insert(
                             id,
                             Baseline3d {
-                                pos: DVec3::new(
-                                    f64::from(resolved.x),
-                                    f64::from(resolved.y),
-                                    f64::from(resolved.z),
-                                ),
+                                pos: resolved,
                                 rot: packed_rot,
                                 lin_vel: q_lin,
                                 ang_vel: q_ang,
@@ -1067,15 +1174,11 @@ mod d3_delta {
                         let changed = pos_changed || rot_changed || lin_changed || ang_changed;
                         if changed || sleep_event || woke_up || teleported {
                             let resolved_pos = if pos_changed {
-                                let rv = pos_delta.resolve_vec3(
-                                    Vec3::new(
-                                        prev.pos.x as f32,
-                                        prev.pos.y as f32,
-                                        prev.pos.z as f32,
-                                    ),
+                                resolve_pos3_for_baseline::<P>(
+                                    pos_delta,
+                                    prev.pos,
                                     self.quant.position_frac_bits,
-                                )?;
-                                DVec3::new(f64::from(rv.x), f64::from(rv.y), f64::from(rv.z))
+                                )?
                             } else {
                                 prev.pos
                             };
@@ -1117,7 +1220,7 @@ mod d3_delta {
             }
 
             let frame = DeltaFrame3d {
-                world_kind: WorldKind::World3d,
+                world_kind: world_kind_3d::<P>(),
                 quant: self.quant,
                 base_tick,
                 target_tick,
@@ -1132,26 +1235,34 @@ mod d3_delta {
         }
     }
 
-    impl Default for DeltaEncoder3d {
+    impl<P: WorldPos3> Default for DeltaEncoder3dCore<P> {
         fn default() -> Self {
             Self::new()
         }
     }
 
-    /// Atomic `BARYXDLT` v1 decoder and applicator for [`World3d`].
+    /// Atomic `BARYXDLT` v1 decoder and applicator for [`World3dCore<P>`].
     #[derive(Clone, Copy, Debug)]
-    pub struct DeltaDecoder3d {
+    pub struct DeltaDecoder3dCore<P: WorldPos3> {
         limits: DeltaLimits,
         missing_policy: MissingBodyPolicy,
+        _pos: PhantomData<P>,
     }
 
-    impl Default for DeltaDecoder3d {
+    /// Single-precision (`Vec3`) 3D delta decoder for [`baryx_3d::World3d`].
+    pub type DeltaDecoder3d = DeltaDecoder3dCore<Vec3>;
+
+    /// Hybrid double-precision (`DVec3`) 3D delta decoder for [`baryx_3d::World3dF64`].
+    #[cfg(feature = "f64-world")]
+    pub type DeltaDecoder3dF64 = DeltaDecoder3dCore<DVec3>;
+
+    impl<P: WorldPos3> Default for DeltaDecoder3dCore<P> {
         fn default() -> Self {
             Self::new()
         }
     }
 
-    impl DeltaDecoder3d {
+    impl<P: WorldPos3> DeltaDecoder3dCore<P> {
         /// Creates a 3D delta decoder with default [`DeltaLimits`] and [`MissingBodyPolicy::Strict`].
         pub const fn new() -> Self {
             Self {
@@ -1161,6 +1272,7 @@ mod d3_delta {
                     max_total_bytes: 16 << 20,
                 },
                 missing_policy: MissingBodyPolicy::Strict,
+                _pos: PhantomData,
             }
         }
 
@@ -1179,22 +1291,48 @@ mod d3_delta {
         /// Authenticates and decodes `bytes`, then atomically applies all pose, velocity,
         /// lifecycle, and removal updates to `world`.
         ///
-        /// If validation, BLAKE3 authentication, or any mutation fails, `world` is rolled back
-        /// bit-for-bit to its prior snapshot.
+        /// Allocates a transient [`CoreCheckpoint3d`] when the delta carries body updates or
+        /// removals. For zero-allocation steady-state rollback reuse across ticks, prefer
+        /// [`Self::apply_delta_with_checkpoint`].
+        ///
+        /// # Errors
+        ///
+        /// Returns [`PhysicsError::BinarySchema`] if the packet world kind does not match `P`,
+        /// [`PhysicsError::BinaryChecksum`] / [`PhysicsError::BinaryMalformed`] /
+        /// [`PhysicsError::BinaryLimitExceeded`] on invalid wire data, or
+        /// [`PhysicsError::InvalidHandle`] / [`PhysicsError::NonFinite`] /
+        /// [`PhysicsError::InvalidParameter`] if any body mutation fails (rolling `world` back
+        /// bit-for-bit on error).
         pub fn apply_delta(
             &self,
-            world: &mut World3d,
+            world: &mut World3dCore<P>,
             bytes: &[u8],
         ) -> Result<DeltaFrame3d, PhysicsError> {
+            let mut checkpoint = CoreCheckpoint3d::default();
+            self.apply_delta_with_checkpoint(world, bytes, &mut checkpoint)
+        }
+
+        /// Like [`Self::apply_delta`], reusing a caller-owned [`CoreCheckpoint3d`] undo buffer
+        /// across ticks so steady-state atomic transactions avoid repeated checkpoint allocations.
+        ///
+        /// # Errors
+        ///
+        /// Same as [`Self::apply_delta`].
+        pub fn apply_delta_with_checkpoint(
+            &self,
+            world: &mut World3dCore<P>,
+            bytes: &[u8],
+            checkpoint: &mut CoreCheckpoint3d<P>,
+        ) -> Result<DeltaFrame3d, PhysicsError> {
             let frame = decode_delta_3d(bytes, self.limits)?;
-            if frame.world_kind != WorldKind::World3d {
+            if frame.world_kind != world_kind_3d::<P>() {
                 return Err(PhysicsError::BinarySchema);
             }
             if frame.bodies.is_empty() && frame.removed_bodies.is_empty() {
                 return Ok(frame);
             }
 
-            world.try_core_transaction(&mut Default::default(), |world| {
+            world.try_core_transaction(checkpoint, |world| {
                 for &id in &frame.removed_bodies {
                     if world.body_transform(id).is_some() {
                         world.destroy_body(id)?;
@@ -1213,9 +1351,11 @@ mod d3_delta {
                     };
                     if b.position.is_some() || b.rotation.is_some() || b.flags.teleported {
                         let new_p = match b.position {
-                            Some(dp) => {
-                                dp.resolve_vec3(cur_tf.p, frame.quant.position_frac_bits)?
-                            }
+                            Some(dp) => resolve_pos3_for_world(
+                                dp,
+                                cur_tf.p,
+                                frame.quant.position_frac_bits,
+                            )?,
                             None => cur_tf.p,
                         };
                         let new_q = b.rotation.map_or(cur_tf.q, DeltaRotation3d::to_quat);
@@ -1254,383 +1394,9 @@ mod d3_delta {
             Ok(frame)
         }
     }
-
-    /// Hybrid `f64` 3D delta encoder (`World3dF64`).
-    #[cfg(feature = "f64-world")]
-    #[derive(Clone, Debug)]
-    pub struct DeltaEncoder3dF64 {
-        quant: DeltaQuantConfig,
-        initialized: bool,
-        last_tick: u64,
-        baseline: BTreeMap<BodyId, Baseline3d>,
-    }
-
-    #[cfg(feature = "f64-world")]
-    impl DeltaEncoder3dF64 {
-        /// Creates a new hybrid `f64` 3D delta encoder with validated quantization settings.
-        pub fn try_new(quant: DeltaQuantConfig) -> Result<Self, PhysicsError> {
-            let quant = quant.validate()?;
-            Ok(Self {
-                quant,
-                initialized: false,
-                last_tick: 0,
-                baseline: BTreeMap::new(),
-            })
-        }
-
-        /// Creates a new hybrid `f64` 3D delta encoder with default quantization.
-        pub fn new() -> Self {
-            Self {
-                quant: DeltaQuantConfig::default(),
-                initialized: false,
-                last_tick: 0,
-                baseline: BTreeMap::new(),
-            }
-        }
-
-        /// Active quantization configuration.
-        pub fn quant(&self) -> DeltaQuantConfig {
-            self.quant
-        }
-
-        /// Clears tracked baseline state.
-        pub fn reset(&mut self) {
-            self.initialized = false;
-            self.last_tick = 0;
-            self.baseline.clear();
-        }
-
-        /// Captures `world`'s authoritative `DVec3` body poses as baseline without emitting a frame.
-        pub fn sync_baseline(&mut self, world: &baryx_3d::World3dF64) {
-            self.baseline.clear();
-            world.visit_bodies(|id, pose| {
-                if world.is_body_mounted(id) == Some(true) {
-                    return;
-                }
-                let pose_only = world.body_type(id) == Some(BodyType::Static)
-                    || world.is_body_enabled(id) != Some(true);
-                let (lin_vel, ang_vel) = if pose_only {
-                    (Vec3::ZERO, Vec3::ZERO)
-                } else {
-                    let (lv, av) = world.body_velocity(id).unwrap_or((Vec3::ZERO, Vec3::ZERO));
-                    (
-                        quant_vec3(lv, self.quant.velocity_frac_bits),
-                        quant_vec3(av, self.quant.velocity_frac_bits),
-                    )
-                };
-                let awake = world.is_body_awake(id).unwrap_or(false);
-                if let Ok(rot) = DeltaRotation3d::from_quat(pose.q, self.quant.quat_precision) {
-                    self.baseline.insert(
-                        id,
-                        Baseline3d {
-                            pos: pose.p,
-                            rot,
-                            lin_vel,
-                            ang_vel,
-                            awake,
-                            pose_only,
-                        },
-                    );
-                }
-            });
-            self.last_tick = world.step_index();
-            self.initialized = true;
-        }
-
-        /// Encodes incremental `BARYXDLT` v1 delta bytes from `world`.
-        pub fn encode_delta(
-            &mut self,
-            world: &baryx_3d::World3dF64,
-            out: &mut Vec<u8>,
-        ) -> Result<DeltaFrame3d, PhysicsError> {
-            let target_tick = world.step_index();
-            if self.initialized && target_tick < self.last_tick {
-                return Err(PhysicsError::InvalidParameter);
-            }
-            let base_tick = if self.initialized {
-                self.last_tick
-            } else {
-                target_tick
-            };
-
-            let mut moved_flags: BTreeMap<BodyId, (bool, bool, bool)> = BTreeMap::new();
-            for m in world.moved_bodies() {
-                moved_flags.insert(m.body_id, (m.went_to_sleep, m.woke_up, m.teleported));
-            }
-
-            let mut live: BTreeMap<BodyId, BodyPose3d<DVec3>> = BTreeMap::new();
-            world.visit_bodies(|id, pose| {
-                if world.is_body_mounted(id) == Some(true) {
-                    return;
-                }
-                live.insert(id, pose);
-            });
-
-            let mut removed_bodies = Vec::new();
-            for &id in self.baseline.keys() {
-                if !live.contains_key(&id) {
-                    removed_bodies.push(id);
-                }
-            }
-
-            let mut bodies = Vec::new();
-            let mut next_baseline = self.baseline.clone();
-            for &id in &removed_bodies {
-                next_baseline.remove(&id);
-            }
-
-            for (&id, &pose) in &live {
-                let packed_rot = DeltaRotation3d::from_quat(pose.q, self.quant.quat_precision)?;
-                let (lin_vel, ang_vel) =
-                    world.body_velocity(id).unwrap_or((Vec3::ZERO, Vec3::ZERO));
-                let awake = world.is_body_awake(id).unwrap_or(false);
-                let body_type = world.body_type(id);
-                let pose_only =
-                    body_type == Some(BodyType::Static) || world.is_body_enabled(id) != Some(true);
-                let is_dynamic = body_type == Some(BodyType::Dynamic) && !pose_only;
-                let (q_lin, q_ang) = if pose_only {
-                    (Vec3::ZERO, Vec3::ZERO)
-                } else {
-                    (
-                        checked_quant_vec3(lin_vel, self.quant.velocity_frac_bits)?,
-                        checked_quant_vec3(ang_vel, self.quant.velocity_frac_bits)?,
-                    )
-                };
-                let (moved_sleep, moved_wake, teleported) = moved_flags
-                    .get(&id)
-                    .copied()
-                    .unwrap_or((false, false, false));
-
-                match self.baseline.get(&id).copied() {
-                    None => {
-                        let qpos =
-                            DeltaPosition3d::absolute_dvec3(pose.p, self.quant.position_frac_bits)?;
-                        let resolved =
-                            qpos.resolve_dvec3(DVec3::ZERO, self.quant.position_frac_bits)?;
-                        let went_to_sleep = is_dynamic && !awake;
-                        let woke_up = is_dynamic && awake && moved_wake;
-                        bodies.push(BodyDelta3d {
-                            body_id: id,
-                            position: Some(qpos),
-                            rotation: Some(packed_rot),
-                            linear_velocity: (!pose_only).then_some(q_lin),
-                            angular_velocity: (!pose_only).then_some(q_ang),
-                            flags: BodyDeltaFlags {
-                                went_to_sleep,
-                                woke_up,
-                                teleported,
-                            },
-                        });
-                        next_baseline.insert(
-                            id,
-                            Baseline3d {
-                                pos: resolved,
-                                rot: packed_rot,
-                                lin_vel: q_lin,
-                                ang_vel: q_ang,
-                                awake,
-                                pose_only,
-                            },
-                        );
-                    }
-                    Some(prev) => {
-                        let woke_up = is_dynamic && awake && (moved_wake || !prev.awake);
-                        let pos_delta = DeltaPosition3d::relative_dvec3(
-                            prev.pos,
-                            pose.p,
-                            self.quant.position_frac_bits,
-                        )?;
-                        let pos_changed =
-                            !matches!(pos_delta, DeltaPosition3d::Relative([0, 0, 0]));
-                        let rot_changed = packed_rot != prev.rot;
-                        // Disabled bodies have no velocity buffer. Synchronize both components
-                        // on reactivation, even when they match the last enabled sample.
-                        let lin_changed =
-                            !pose_only && (prev.pose_only || !vec3_bits_eq(q_lin, prev.lin_vel));
-                        let ang_changed =
-                            !pose_only && (prev.pose_only || !vec3_bits_eq(q_ang, prev.ang_vel));
-                        let went_to_sleep = is_dynamic && !awake;
-                        let sleep_event = went_to_sleep && (prev.awake || moved_sleep);
-                        let changed = pos_changed || rot_changed || lin_changed || ang_changed;
-                        if changed || sleep_event || woke_up || teleported {
-                            let resolved_pos = if pos_changed {
-                                pos_delta.resolve_dvec3(prev.pos, self.quant.position_frac_bits)?
-                            } else {
-                                prev.pos
-                            };
-                            bodies.push(BodyDelta3d {
-                                body_id: id,
-                                position: pos_changed.then_some(pos_delta),
-                                rotation: rot_changed.then_some(packed_rot),
-                                linear_velocity: lin_changed.then_some(q_lin),
-                                angular_velocity: ang_changed.then_some(q_ang),
-                                flags: BodyDeltaFlags {
-                                    went_to_sleep,
-                                    woke_up,
-                                    teleported,
-                                },
-                            });
-                            next_baseline.insert(
-                                id,
-                                Baseline3d {
-                                    pos: resolved_pos,
-                                    rot: if rot_changed { packed_rot } else { prev.rot },
-                                    lin_vel: if lin_changed { q_lin } else { prev.lin_vel },
-                                    ang_vel: if ang_changed { q_ang } else { prev.ang_vel },
-                                    awake,
-                                    pose_only,
-                                },
-                            );
-                        } else if pose_only && !prev.pose_only {
-                            next_baseline.insert(
-                                id,
-                                Baseline3d {
-                                    pose_only,
-                                    awake,
-                                    ..prev
-                                },
-                            );
-                        }
-                    }
-                }
-            }
-
-            let frame = DeltaFrame3d {
-                world_kind: WorldKind::World3dF64,
-                quant: self.quant,
-                base_tick,
-                target_tick,
-                bodies,
-                removed_bodies,
-            };
-            encode_delta_3d(&frame, out)?;
-            self.baseline = next_baseline;
-            self.last_tick = target_tick;
-            self.initialized = true;
-            Ok(frame)
-        }
-    }
-
-    #[cfg(feature = "f64-world")]
-    impl Default for DeltaEncoder3dF64 {
-        fn default() -> Self {
-            Self::new()
-        }
-    }
-
-    /// Atomic `BARYXDLT` v1 decoder and applicator for [`baryx_3d::World3dF64`].
-    #[cfg(feature = "f64-world")]
-    #[derive(Clone, Copy, Debug)]
-    pub struct DeltaDecoder3dF64 {
-        limits: DeltaLimits,
-        missing_policy: MissingBodyPolicy,
-    }
-
-    #[cfg(feature = "f64-world")]
-    impl Default for DeltaDecoder3dF64 {
-        fn default() -> Self {
-            Self::new()
-        }
-    }
-
-    #[cfg(feature = "f64-world")]
-    impl DeltaDecoder3dF64 {
-        /// Creates a hybrid `f64` 3D delta decoder with default limits and strict handle checks.
-        pub const fn new() -> Self {
-            Self {
-                limits: DeltaLimits {
-                    max_bodies: 1 << 20,
-                    max_removed: 1 << 20,
-                    max_total_bytes: 16 << 20,
-                },
-                missing_policy: MissingBodyPolicy::Strict,
-            }
-        }
-
-        /// Configures explicit defensive decode limits.
-        pub const fn with_limits(mut self, limits: DeltaLimits) -> Self {
-            self.limits = limits;
-            self
-        }
-
-        /// Configures unknown-handle policy.
-        pub const fn with_missing_body_policy(mut self, policy: MissingBodyPolicy) -> Self {
-            self.missing_policy = policy;
-            self
-        }
-
-        /// Authenticates, decodes, and atomically applies `bytes` to a [`baryx_3d::World3dF64`].
-        pub fn apply_delta(
-            &self,
-            world: &mut baryx_3d::World3dF64,
-            bytes: &[u8],
-        ) -> Result<DeltaFrame3d, PhysicsError> {
-            let frame = decode_delta_3d(bytes, self.limits)?;
-            if frame.world_kind != WorldKind::World3dF64 {
-                return Err(PhysicsError::BinarySchema);
-            }
-            if frame.bodies.is_empty() && frame.removed_bodies.is_empty() {
-                return Ok(frame);
-            }
-
-            world.try_core_transaction(&mut Default::default(), |world| {
-                for &id in &frame.removed_bodies {
-                    if world.body_transform(id).is_some() {
-                        world.destroy_body(id)?;
-                    } else if self.missing_policy == MissingBodyPolicy::Strict {
-                        return Err(PhysicsError::InvalidHandle);
-                    }
-                }
-                for b in &frame.bodies {
-                    let Some(cur_tf) = world.body_transform(b.body_id) else {
-                        if self.missing_policy == MissingBodyPolicy::Strict {
-                            return Err(PhysicsError::InvalidHandle);
-                        }
-                        continue;
-                    };
-                    if b.position.is_some() || b.rotation.is_some() || b.flags.teleported {
-                        let new_p = match b.position {
-                            Some(dp) => {
-                                dp.resolve_dvec3(cur_tf.p, frame.quant.position_frac_bits)?
-                            }
-                            None => cur_tf.p,
-                        };
-                        let new_q = b.rotation.map_or(cur_tf.q, DeltaRotation3d::to_quat);
-                        world.sync_body_transform(b.body_id, new_p, new_q, b.flags.teleported)?;
-                    }
-                    if (b.linear_velocity.is_some() || b.angular_velocity.is_some())
-                        && world.body_type(b.body_id) != Some(BodyType::Static)
-                    {
-                        let (cur_lin, cur_ang) = world
-                            .body_velocity(b.body_id)
-                            .unwrap_or((Vec3::ZERO, Vec3::ZERO));
-                        world.set_body_velocity(
-                            b.body_id,
-                            b.linear_velocity.unwrap_or(cur_lin),
-                            b.angular_velocity.unwrap_or(cur_ang),
-                        )?;
-                    }
-                }
-                for b in &frame.bodies {
-                    if world.body_transform(b.body_id).is_none() {
-                        continue;
-                    }
-                    if b.flags.woke_up {
-                        world.wake_body(b.body_id)?;
-                    } else if b.flags.went_to_sleep
-                        && world.body_type(b.body_id) == Some(BodyType::Dynamic)
-                    {
-                        world.set_body_sleeping(b.body_id, true)?;
-                    }
-                }
-                Ok(())
-            })?;
-            Ok(frame)
-        }
-    }
 }
 
 #[cfg(feature = "3d")]
-pub use d3_delta::{DeltaDecoder3d, DeltaEncoder3d};
+pub use d3_delta::{DeltaDecoder3d, DeltaDecoder3dCore, DeltaEncoder3d, DeltaEncoder3dCore};
 #[cfg(all(feature = "3d", feature = "f64-world"))]
 pub use d3_delta::{DeltaDecoder3dF64, DeltaEncoder3dF64};

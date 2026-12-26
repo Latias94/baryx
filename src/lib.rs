@@ -1,7 +1,10 @@
 //! Deterministic 2D and 3D rigid bodies, rollback and gameplay controllers.
 //!
 //! Use this facade for one set of imports across dimensions. It always exposes [crate::core],
-//! [foundation] and [math]. Select `d2` or `d3` with Cargo features, or depend directly
+//! [foundation], [math], [delta] (`BARYXDLT` quantized incremental snapshots), [recording]
+//! (`BARYXREC` / `BARYXSTR` offline & streaming recording, command replay, and 1-ULP dual-peer
+//! diffing), and [live_inspector] (JSON v1 wire protocol and `std`-gated zero-dependency RFC 6455
+//! WebSocket broadcaster). Select `d2` or `d3` with Cargo features, or depend directly
 //! on `baryx-2d` or `baryx-3d` to ship a single engine. All libraries are `no_std`.
 //! Physics needs an allocator. The underlying `verim` math crate works without one.
 //!
@@ -32,6 +35,76 @@
 //! )?;
 //! world.step(1.0 / 60.0)?;
 //! assert_eq!(world.moved_bodies()[0].body_id, id);
+//! # Ok(()) }
+//! # #[cfg(not(feature = "3d"))]
+//! # fn main() {}
+//! ```
+//!
+//! ### Incremental delta snapshots (`baryx::delta`)
+//!
+//! ```rust
+//! # #[cfg(feature = "3d")]
+//! # fn main() -> Result<(), baryx::d3::PhysicsError> {
+//! use baryx::d3::prelude::*;
+//! use baryx::delta::{DeltaDecoder3d, DeltaEncoder3d};
+//! let mut server = World3d::new();
+//! let mut client = World3d::new();
+//! for w in [&mut server, &mut client] {
+//!     let b = w.create_body(BodyDesc3d::dynamic_at(Vec3::Y))?;
+//!     w.attach_shape(b, ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5)?)))?;
+//! }
+//! let mut enc = DeltaEncoder3d::new();
+//! let dec = DeltaDecoder3d::new();
+//! let mut checkpoint = World3dCoreCheckpoint::default();
+//! enc.sync_baseline(&server);
+//! server.step(1.0 / 60.0)?;
+//! let mut packet = Vec::new();
+//! enc.encode_delta(&server, &mut packet)?;
+//! let frame = dec.apply_delta_with_checkpoint(&mut client, &packet, &mut checkpoint)?;
+//! assert_eq!(frame.bodies.len(), 1);
+//! # Ok(()) }
+//! # #[cfg(not(feature = "3d"))]
+//! # fn main() {}
+//! ```
+//!
+//! ### Offline recording and 1-ULP diffing (`baryx::recording`)
+//!
+//! ```rust
+//! # #[cfg(feature = "3d")]
+//! # fn main() -> Result<(), baryx::d3::PhysicsError> {
+//! use baryx::d3::prelude::*;
+//! use baryx::recording::{WorldRecorder3d, WorldReplayer3d, diff_recordings_3d};
+//! let dt = 1.0 / 60.0;
+//! let mut world = World3d::new();
+//! let b = world.create_body(BodyDesc3d::dynamic_at(Vec3::Y))?;
+//! world.attach_shape(b, ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5)?)))?;
+//! let mut rec = WorldRecorder3d::try_new(dt, "demo")?;
+//! rec.record_frame(&world, Some("t0"))?;
+//! world.step(dt)?;
+//! rec.record_frame(&world, None)?;
+//! let bytes = rec.to_bytes()?;
+//! assert!(diff_recordings_3d(&bytes, &bytes)?.is_none());
+//! let replayer = WorldReplayer3d::from_bytes(&bytes)?;
+//! let mut restored = World3d::new();
+//! assert_eq!(replayer.restore_frame(1, &mut restored)?, 1);
+//! # Ok(()) }
+//! # #[cfg(not(feature = "3d"))]
+//! # fn main() {}
+//! ```
+//!
+//! ### Live Inspector JSON capture (`baryx::live_inspector`)
+//!
+//! ```rust
+//! # #[cfg(feature = "3d")]
+//! # fn main() -> Result<(), baryx::d3::PhysicsError> {
+//! use baryx::d3::prelude::*;
+//! use baryx::live_inspector::capture_live_frame_3d;
+//! let mut world = World3d::new();
+//! let b = world.create_body(BodyDesc3d::dynamic_at(Vec3::Y))?;
+//! world.attach_shape(b, ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5)?)))?;
+//! let frame = capture_live_frame_3d(&world, "live", 1.0 / 60.0)?;
+//! assert_eq!(frame.bodies.len(), 1);
+//! assert!(frame.to_json().contains("\"label\":\"live\""));
 //! # Ok(()) }
 //! # #[cfg(not(feature = "3d"))]
 //! # fn main() {}
@@ -114,7 +187,7 @@ pub use baryx_3d as d3;
 #[cfg(feature = "character")]
 pub use baryx_character as character;
 
-/// Optional composable 3D wheeled vehicle suspension and tire extension.
+/// Optional composable 3D wheeled, motorcycle, and tracked vehicle suspension and tire extension.
 #[cfg(feature = "vehicle")]
 pub use baryx_vehicle as vehicle;
 
@@ -160,6 +233,11 @@ mod wave4b_reexport_tests {
                     &crate::d2::World2dF64,
                     &crate::d2::World2dF64,
                 ) -> Option<crate::d2::WorldStateDiff2d> = crate::d2::diff_world_state_2d_f64;
+                let _ = ::core::any::type_name::<crate::recording::WorldRecorder2dF64>();
+                let _ = ::core::any::type_name::<crate::recording::WorldReplayer2dF64<'_>>();
+                let _ = crate::recording::diff_recordings_2d_f64 as fn(&[u8], &[u8]) -> _;
+                let _ = crate::live_inspector::capture_live_frame_2d_f64
+                    as fn(&crate::d2::World2dF64, crate::math::DVec2, &str, f32) -> _;
             }
         }
         #[cfg(feature = "3d")]
@@ -172,6 +250,18 @@ mod wave4b_reexport_tests {
                 &crate::d3::World3d,
                 &crate::d3::World3d,
             ) -> Option<crate::d3::WorldStateDiff3d> = crate::d3::diff_world_state_3d;
+            let _ = ::core::any::type_name::<crate::delta::DeltaEncoder3dCore<crate::d3::Vec3>>();
+            let _ = ::core::any::type_name::<crate::delta::DeltaDecoder3dCore<crate::d3::Vec3>>();
+            let _ = crate::live_inspector::capture_live_frame_3d_relative::<crate::d3::Vec3>
+                as fn(&crate::d3::World3d, crate::math::DVec3, &str, f32) -> _;
+            #[cfg(feature = "f64-world")]
+            {
+                let _ = ::core::any::type_name::<crate::recording::WorldRecorder3dF64>();
+                let _ = ::core::any::type_name::<crate::recording::WorldReplayer3dF64<'_>>();
+                let _ = crate::recording::diff_recordings_3d_f64 as fn(&[u8], &[u8]) -> _;
+                let _ = crate::live_inspector::capture_live_frame_3d_f64
+                    as fn(&crate::d3::World3dF64, crate::math::DVec3, &str, f32) -> _;
+            }
         }
     }
 }

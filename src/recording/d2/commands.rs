@@ -1,7 +1,7 @@
 use super::super::{
     MAX_COMMAND_BYTES_PER_FRAME, MAX_COMMANDS_PER_FRAME, MAX_CUSTOM_COMMAND_BYTES,
-    MAX_SHAPES_PER_CREATE, read_body_id, read_bool, read_joint_id, read_opt_f32, write_body_id,
-    write_bool, write_joint_id, write_opt_f32,
+    MAX_SHAPES_PER_CREATE, check_command_bytes_limit, read_body_id, read_bool, read_joint_id,
+    read_opt_f32, write_body_id, write_bool, write_joint_id, write_opt_f32,
 };
 use super::wire::{
     read_body_desc_2d, read_joint_desc_2d, read_rot2, read_shape_desc_2d, read_tf2, read_vec2,
@@ -143,6 +143,12 @@ pub enum RecordedCommand2d {
 }
 
 /// Encodes a slice of 2D replay commands into a canonical binary payload.
+///
+/// # Errors
+///
+/// Returns [`PhysicsError::CapacityExceeded`] if the command count, shape count, custom payload
+/// size, or encoded byte length exceeds per-frame limits, or [`PhysicsError::NonFinite`] /
+/// [`PhysicsError::InvalidParameter`] if any descriptor contains invalid values.
 pub fn encode_commands_2d(
     commands: &[RecordedCommand2d],
     out: &mut Vec<u8>,
@@ -280,7 +286,15 @@ pub fn encode_commands_2d(
 }
 
 /// Validates and decodes a canonical binary 2D command payload.
+///
+/// # Errors
+///
+/// Returns [`PhysicsError::BinaryLimitExceeded`] if `bytes.len() > MAX_COMMAND_BYTES_PER_FRAME`,
+/// [`PhysicsError::BinarySchema`] on unsupported command schema version,
+/// [`PhysicsError::CapacityExceeded`] on excessive command/shape/payload counts, or
+/// [`PhysicsError::BinaryMalformed`] / [`PhysicsError::NonFinite`] on corrupt wire data.
 pub fn decode_commands_2d(bytes: &[u8]) -> Result<Vec<RecordedCommand2d>, PhysicsError> {
+    check_command_bytes_limit(bytes)?;
     let mut r = BinaryReader::new(bytes);
     if r.bytes(4)? != CMD2D_MAGIC {
         return Err(PhysicsError::BinaryMalformed);
@@ -395,6 +409,11 @@ pub fn decode_commands_2d(bytes: &[u8]) -> Result<Vec<RecordedCommand2d>, Physic
 }
 
 /// Deterministically applies a slice of [`RecordedCommand2d`] to `world`.
+///
+/// # Errors
+///
+/// Returns the first world mutation error encountered and atomically rolls `world` back to its
+/// prior snapshot.
 pub fn apply_commands_2d(
     world: &mut World2d,
     commands: &[RecordedCommand2d],
@@ -407,6 +426,11 @@ pub fn apply_commands_2d(
 ///
 /// Atomic: if any command or shape attachment fails, `world` is rolled back bit-for-bit
 /// to its snapshot prior to the batch.
+///
+/// # Errors
+///
+/// Returns the first error raised by any world mutation or `custom_handler`, leaving `world`
+/// rolled back bit-for-bit to its pre-batch snapshot.
 pub fn apply_commands_2d_with_custom<F>(
     world: &mut World2d,
     commands: &[RecordedCommand2d],

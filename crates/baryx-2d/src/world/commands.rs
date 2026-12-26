@@ -4,6 +4,7 @@ use super::*;
 /// A single ordered 2D ECS update. Positions use the world's native precision.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
+#[allow(clippy::large_enum_variant)]
 pub enum BodyWrite2d<P = Vec2> {
     /// Teleport body origin.
     Pose(P, Rot2),

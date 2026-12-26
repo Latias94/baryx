@@ -2,8 +2,8 @@
 //! RFC 6455 WebSocket broadcaster.
 //!
 //! Matches the wire schema shared with the Baryx Website Replayer (`v: 1`), enabling live browser
-//! visualization of desktop `World2d` and `World3d` simulations without adding external crates or
-//! blocking the physics thread.
+//! visualization of desktop `World2d`, `World2dF64`, `World3d`, and `World3dF64` simulations
+//! without adding external crates or blocking the physics thread.
 
 use alloc::{string::String, vec::Vec};
 use core::fmt::Write as _;
@@ -48,17 +48,17 @@ pub struct LiveInspectorBody {
     pub kind: u8,
     /// Whether this body is currently awake.
     pub awake: bool,
-    /// World position `[x, y, z]` (for 2D: `[x, y, 0.0]`).
+    /// World (or origin-relative) position `[x, y, z]` in `m` (for 2D: `[x, y, 0.0]`).
     pub pos: [f32; 3],
     /// Unit orientation quaternion `[qx, qy, qz, qw]` (for 2D: `[0.0, 0.0, sin(a/2), cos(a/2)]`).
     pub rot: [f32; 4],
-    /// Linear velocity `[vx, vy, vz]` (for 2D: `[vx, vy, 0.0]`).
+    /// Linear velocity `[vx, vy, vz]` in `m/s` (for 2D: `[vx, vy, 0.0]`).
     pub vel: [f32; 3],
-    /// Local bounding half-extents `[hx, hy, hz]` (for 2D: `[hx, hy, 0.1]`).
+    /// Local bounding half-extents `[hx, hy, hz]` in `m` (for 2D: `[hx, hy, 0.1]`).
     pub half_extents: [f32; 3],
-    /// World-space union shape AABB center `[cx, cy, cz]` (for 2D: `[cx, cy, 0.0]`).
+    /// World (or origin-relative) union shape AABB center `[cx, cy, cz]` in `m` (for 2D: `[cx, cy, 0.0]`).
     pub center: [f32; 3],
-    /// World-space body center of mass `[mx, my, mz]` (for 2D: `[mx, my, 0.0]`).
+    /// World (or origin-relative) body center of mass `[mx, my, mz]` in `m` (for 2D: `[mx, my, 0.0]`).
     pub com: [f32; 3],
 }
 
@@ -75,7 +75,7 @@ pub struct LiveInspectorFrame {
     pub digest: [u8; 32],
     /// Session or world label.
     pub label: String,
-    /// Fixed timestep in seconds.
+    /// Fixed timestep in seconds (`s`).
     pub fixed_dt: f32,
     /// Step timing breakdown in microseconds.
     pub profile: LiveInspectorProfile,
@@ -87,6 +87,9 @@ pub struct LiveInspectorFrame {
 
 impl LiveInspectorFrame {
     /// Serializes this frame into a canonical, deterministic JSON string without external crates.
+    ///
+    /// Any non-finite `f32` value (`NaN` or `±Inf`) or negative zero (`-0.0`) is clamped to `0`
+    /// so the output is guaranteed valid RFC 8259 JSON.
     pub fn to_json(&self) -> String {
         let mut out = String::with_capacity(256 + self.bodies.len().saturating_mul(220));
         self.write_json(&mut out);
@@ -94,6 +97,9 @@ impl LiveInspectorFrame {
     }
 
     /// Appends the canonical JSON representation of this frame to `out`.
+    ///
+    /// Non-finite `f32` values (`NaN`, `+Inf`, `-Inf`) and `-0.0` are normalized to `0` so emitted
+    /// numbers always conform to RFC 8259 JSON.
     pub fn write_json(&self, out: &mut String) {
         out.push_str("{\"v\":");
         let _ = write!(out, "{}", self.v);
@@ -218,6 +224,14 @@ fn write_json_string(out: &mut String, text: &str) {
 }
 
 /// Captures a [`LiveInspectorFrame`] from a 2D [`baryx_2d::World2d`].
+///
+/// Body positions, shape centers, and centers of mass are reported in meters (`m`) and linear
+/// velocities in meters per second (`m/s`).
+///
+/// # Errors
+///
+/// Propagates [`baryx_foundation::error::PhysicsError`] if computing the canonical world digest
+/// fails.
 #[cfg(feature = "2d")]
 pub fn capture_live_frame_2d(
     world: &baryx_2d::World2d,
@@ -225,45 +239,16 @@ pub fn capture_live_frame_2d(
     fixed_dt: f32,
 ) -> Result<LiveInspectorFrame, baryx_foundation::error::PhysicsError> {
     use alloc::collections::BTreeMap;
-    use baryx_2d::{DebugDraw2d, DebugDrawFlags};
     use baryx_core::rollback::DigestMode;
     use baryx_core::solver_sets::BodyType;
     use baryx_foundation::id::BodyId;
     use baryx_foundation::math::{Aabb2, Vec2, atan2, max_f32, sin_cos};
-
-    struct ComSink2d {
-        coms: Vec<[f32; 3]>,
-        line_count: usize,
-    }
-    impl DebugDraw2d for ComSink2d {
-        fn line(&mut self, a: Vec2, b: Vec2, _color: u32) {
-            if self.line_count.is_multiple_of(2) {
-                let cx = ((f64::from(a.x) + f64::from(b.x)) * 0.5) as f32;
-                let cy = ((f64::from(a.y) + f64::from(b.y)) * 0.5) as f32;
-                self.coms.push([cx, cy, 0.0]);
-            }
-            self.line_count += 1;
-        }
-        fn point(&mut self, _p: Vec2, _size: f32, _color: u32) {}
-    }
 
     let digest = world.canonical_digest(DigestMode::ExactInternal)?;
     let prof = world.step_profile();
     let stats = world.stats();
     let total_ns = prof.nanos.iter().copied().fold(0u64, u64::saturating_add);
     let broadphase_ns = prof.nanos[0].saturating_add(prof.nanos[6]);
-
-    let mut com_sink = ComSink2d {
-        coms: Vec::with_capacity(stats.body_count),
-        line_count: 0,
-    };
-    world.debug_draw(
-        DebugDrawFlags {
-            center_of_mass: true,
-            ..Default::default()
-        },
-        &mut com_sink,
-    );
 
     // Compute local-space shape AABB union per body so half_extents remain rotation-invariant
     // and world-space union center matches offset shapes accurately.
@@ -285,7 +270,6 @@ pub fn capture_live_frame_2d(
     });
 
     let mut bodies = Vec::with_capacity(stats.body_count);
-    let mut body_idx = 0usize;
     world.visit_bodies(|id, tf| {
         let kind = match world.body_type(id).unwrap_or(BodyType::Static) {
             BodyType::Static => 0u8,
@@ -311,12 +295,9 @@ pub fn capture_live_frame_2d(
             }
             None => ([0.25, 0.25, 0.1], [tf.p.x, tf.p.y, 0.0]),
         };
-        let com = com_sink
-            .coms
-            .get(body_idx)
-            .copied()
-            .unwrap_or([tf.p.x, tf.p.y, 0.0]);
-        body_idx += 1;
+        let com_v = world
+            .body_mobility_world(id)
+            .map_or(tf.p, |(com, _, _)| com);
         bodies.push(LiveInspectorBody {
             id: id.raw(),
             kind,
@@ -326,7 +307,7 @@ pub fn capture_live_frame_2d(
             vel: [lin.x, lin.y, 0.0],
             half_extents,
             center,
-            com,
+            com: [com_v.x, com_v.y, 0.0],
         });
     });
     bodies.sort_unstable_by_key(|b| b.id);
@@ -355,32 +336,154 @@ pub fn capture_live_frame_2d(
     })
 }
 
-/// Captures a [`LiveInspectorFrame`] from a 3D [`baryx_3d::World3d`].
-#[cfg(feature = "3d")]
-pub fn capture_live_frame_3d(
-    world: &baryx_3d::World3d,
+/// Captures a [`LiveInspectorFrame`] from a hybrid double-precision [`baryx_2d::World2dF64`]
+/// projected relative to `origin` (`m`) in `f64` before narrowing to `f32` for JSON transport.
+///
+/// Body positions, shape centers, and centers of mass are reported relative to `origin` in meters
+/// (`m`), and linear velocities in meters per second (`m/s`).
+///
+/// # Errors
+///
+/// Returns [`baryx_foundation::error::PhysicsError::NonFinite`] if `origin` is non-finite, or
+/// propagates digest computation errors.
+#[cfg(all(feature = "2d", feature = "f64-world"))]
+pub fn capture_live_frame_2d_f64(
+    world: &baryx_2d::World2dF64,
+    origin: baryx_foundation::math::DVec2,
     label: &str,
     fixed_dt: f32,
 ) -> Result<LiveInspectorFrame, baryx_foundation::error::PhysicsError> {
     use alloc::collections::BTreeMap;
-    use baryx_3d::{DebugDraw3d, DebugDrawFlags, Shape3d};
     use baryx_core::rollback::DigestMode;
     use baryx_core::solver_sets::BodyType;
+    use baryx_foundation::error::PhysicsError;
+    use baryx_foundation::id::BodyId;
+    use baryx_foundation::math::{Aabb2, Vec2, atan2, max_f32, sin_cos};
+
+    if !origin.is_finite() {
+        return Err(PhysicsError::NonFinite);
+    }
+
+    let digest = world.canonical_digest(DigestMode::ExactInternal)?;
+    let prof = world.step_profile();
+    let stats = world.stats();
+    let total_ns = prof.nanos.iter().copied().fold(0u64, u64::saturating_add);
+    let broadphase_ns = prof.nanos[0].saturating_add(prof.nanos[6]);
+
+    let mut local_bounds: BTreeMap<BodyId, Aabb2> = BTreeMap::new();
+    world.inner().visit_shapes(|_, owner, desc| {
+        let aabb = desc.shape.compute_aabb(desc.local_transform);
+        if aabb.min.x.is_finite()
+            && aabb.min.y.is_finite()
+            && aabb.max.x.is_finite()
+            && aabb.max.y.is_finite()
+            && aabb.max.x >= aabb.min.x
+            && aabb.max.y >= aabb.min.y
+        {
+            local_bounds
+                .entry(owner)
+                .and_modify(|acc| *acc = acc.union(aabb))
+                .or_insert(aabb);
+        }
+    });
+
+    let mut bodies = Vec::with_capacity(stats.body_count);
+    world.visit_bodies_f64(|id, tf| {
+        let kind = match world.inner().body_type(id).unwrap_or(BodyType::Static) {
+            BodyType::Static => 0u8,
+            BodyType::Kinematic => 1u8,
+            BodyType::Dynamic => 2u8,
+        };
+        let awake = world.inner().is_body_awake(id).unwrap_or(false);
+        let (lin, _) = world.inner().body_velocity(id).unwrap_or((Vec2::ZERO, 0.0));
+        let half_a = atan2(tf.q.sin, tf.q.cos) * 0.5;
+        let (sz, cw) = sin_cos(half_a);
+        let rel_p = tf.p.sub_to_f32(origin);
+        let (half_extents, center) = match local_bounds.get(&id) {
+            Some(b) => {
+                let local_mid = (b.min + b.max) * 0.5;
+                let world_mid = tf.p.offset(tf.q.rotate(local_mid));
+                let rel_mid = world_mid.sub_to_f32(origin);
+                (
+                    [
+                        max_f32((b.max.x - b.min.x) * 0.5, 0.02),
+                        max_f32((b.max.y - b.min.y) * 0.5, 0.02),
+                        0.1,
+                    ],
+                    [rel_mid.x, rel_mid.y, 0.0],
+                )
+            }
+            None => ([0.25, 0.25, 0.1], [rel_p.x, rel_p.y, 0.0]),
+        };
+        let com_w = world
+            .body_mobility_world(id)
+            .map_or(tf.p, |(com, _, _)| com);
+        let rel_com = com_w.sub_to_f32(origin);
+        bodies.push(LiveInspectorBody {
+            id: id.raw(),
+            kind,
+            awake,
+            pos: [rel_p.x, rel_p.y, 0.0],
+            rot: [0.0, 0.0, sz, cw],
+            vel: [lin.x, lin.y, 0.0],
+            half_extents,
+            center,
+            com: [rel_com.x, rel_com.y, 0.0],
+        });
+    });
+    bodies.sort_unstable_by_key(|b| b.id);
+
+    Ok(LiveInspectorFrame {
+        v: LIVE_INSPECTOR_PROTOCOL_VERSION,
+        dim: 2,
+        tick: world.step_index(),
+        digest,
+        label: String::from(label),
+        fixed_dt,
+        profile: LiveInspectorProfile {
+            broadphase_us: broadphase_ns / 1_000,
+            narrowphase_us: prof.nanos[1] / 1_000,
+            solver_us: prof.nanos[4] / 1_000,
+            total_us: total_ns / 1_000,
+        },
+        stats: LiveInspectorStats {
+            bodies: stats.body_count.min(u32::MAX as usize) as u32,
+            awake: stats.awake_dynamic_body_count.min(u32::MAX as usize) as u32,
+            sleeping: stats.sleeping_dynamic_body_count.min(u32::MAX as usize) as u32,
+            contacts: stats.contact_point_count.min(u32::MAX as usize) as u32,
+            joints: stats.joint_count.min(u32::MAX as usize) as u32,
+        },
+        bodies,
+    })
+}
+
+/// Captures a [`LiveInspectorFrame`] from a 3D [`baryx_3d::World3dCore<P>`] projected relative to
+/// `origin` (`m`) in `f64` before narrowing to `f32` for JSON transport.
+///
+/// Body positions, shape centers, and centers of mass are reported relative to `origin` in meters
+/// (`m`), and linear velocities in meters per second (`m/s`).
+///
+/// # Errors
+///
+/// Returns [`baryx_foundation::error::PhysicsError::NonFinite`] if `origin` is non-finite, or
+/// propagates digest computation errors.
+#[cfg(feature = "3d")]
+pub fn capture_live_frame_3d_relative<P: baryx_3d::WorldPos3>(
+    world: &baryx_3d::World3dCore<P>,
+    origin: baryx_foundation::math::DVec3,
+    label: &str,
+    fixed_dt: f32,
+) -> Result<LiveInspectorFrame, baryx_foundation::error::PhysicsError> {
+    use alloc::collections::BTreeMap;
+    use baryx_3d::Shape3d;
+    use baryx_core::rollback::DigestMode;
+    use baryx_core::solver_sets::BodyType;
+    use baryx_foundation::error::PhysicsError;
     use baryx_foundation::id::BodyId;
     use baryx_foundation::math::{Aabb3, Vec3, max_f32};
 
-    struct ComSink3d {
-        coms: Vec<[f32; 3]>,
-        line_count: usize,
-    }
-    impl DebugDraw3d for ComSink3d {
-        fn line(&mut self, a: Vec3, _b: Vec3, _color: u32) {
-            if self.line_count.is_multiple_of(3) {
-                self.coms.push([a.x, a.y, a.z]);
-            }
-            self.line_count += 1;
-        }
-        fn point(&mut self, _p: Vec3, _size: f32, _color: u32) {}
+    if !origin.is_finite() {
+        return Err(PhysicsError::NonFinite);
     }
 
     let digest = world.state_digest(DigestMode::ExactInternal)?;
@@ -388,18 +491,6 @@ pub fn capture_live_frame_3d(
     let stats = world.stats();
     let total_ns = prof.nanos.iter().copied().fold(0u64, u64::saturating_add);
     let broadphase_ns = prof.nanos[0].saturating_add(prof.nanos[8]);
-
-    let mut com_sink = ComSink3d {
-        coms: Vec::with_capacity(stats.body_count),
-        line_count: 0,
-    };
-    world.debug_draw(
-        DebugDrawFlags {
-            center_of_mass: true,
-            ..Default::default()
-        },
-        &mut com_sink,
-    );
 
     let mut local_bounds: BTreeMap<BodyId, Aabb3> = BTreeMap::new();
     let mut has_halfspace: BTreeMap<BodyId, bool> = BTreeMap::new();
@@ -427,7 +518,6 @@ pub fn capture_live_frame_3d(
     });
 
     let mut bodies = Vec::with_capacity(stats.body_count);
-    let mut body_idx = 0usize;
     world.visit_bodies(|id, pose| {
         let kind = match world.body_type(id).unwrap_or(BodyType::Static) {
             BodyType::Static => 0u8,
@@ -436,40 +526,40 @@ pub fn capture_live_frame_3d(
         };
         let awake = world.is_body_awake(id).unwrap_or(false);
         let (lin, _) = world.body_velocity(id).unwrap_or((Vec3::ZERO, Vec3::ZERO));
+        let pos_d = pose.p.to_dvec3();
+        let rel_p = pos_d.sub_to_f32(origin);
         let (half_extents, center) = match local_bounds.get(&id) {
             Some(b) => {
                 let local_mid = (b.min + b.max) * 0.5;
-                let world_mid = pose.p + pose.q.rotate(local_mid);
+                let rel_mid = pos_d.offset(pose.q.rotate(local_mid)).sub_to_f32(origin);
                 (
                     [
                         max_f32((b.max.x - b.min.x) * 0.5, 0.02),
                         max_f32((b.max.y - b.min.y) * 0.5, 0.02),
                         max_f32((b.max.z - b.min.z) * 0.5, 0.02),
                     ],
-                    [world_mid.x, world_mid.y, world_mid.z],
+                    [rel_mid.x, rel_mid.y, rel_mid.z],
                 )
             }
             None if has_halfspace.contains_key(&id) => {
-                ([20.0, 0.1, 20.0], [pose.p.x, pose.p.y, pose.p.z])
+                ([20.0, 0.1, 20.0], [rel_p.x, rel_p.y, rel_p.z])
             }
-            None => ([0.25, 0.25, 0.25], [pose.p.x, pose.p.y, pose.p.z]),
+            None => ([0.25, 0.25, 0.25], [rel_p.x, rel_p.y, rel_p.z]),
         };
-        let com = com_sink
-            .coms
-            .get(body_idx)
-            .copied()
-            .unwrap_or([pose.p.x, pose.p.y, pose.p.z]);
-        body_idx += 1;
+        let com_d = world
+            .body_mobility_world(id)
+            .map_or(pos_d, |(com, _, _)| com.to_dvec3());
+        let rel_com = com_d.sub_to_f32(origin);
         bodies.push(LiveInspectorBody {
             id: id.raw(),
             kind,
             awake,
-            pos: [pose.p.x, pose.p.y, pose.p.z],
+            pos: [rel_p.x, rel_p.y, rel_p.z],
             rot: [pose.q.x, pose.q.y, pose.q.z, pose.q.w],
             vel: [lin.x, lin.y, lin.z],
             half_extents,
             center,
-            com,
+            com: [rel_com.x, rel_com.y, rel_com.z],
         });
     });
     bodies.sort_unstable_by_key(|b| b.id);
@@ -498,6 +588,41 @@ pub fn capture_live_frame_3d(
     })
 }
 
+/// Captures a [`LiveInspectorFrame`] from a 3D [`baryx_3d::World3d`].
+///
+/// Body positions, shape centers, and centers of mass are reported in meters (`m`) and linear
+/// velocities in meters per second (`m/s`).
+///
+/// # Errors
+///
+/// Propagates [`baryx_foundation::error::PhysicsError`] if computing the canonical world digest
+/// fails.
+#[cfg(feature = "3d")]
+pub fn capture_live_frame_3d(
+    world: &baryx_3d::World3d,
+    label: &str,
+    fixed_dt: f32,
+) -> Result<LiveInspectorFrame, baryx_foundation::error::PhysicsError> {
+    capture_live_frame_3d_relative(world, baryx_foundation::math::DVec3::ZERO, label, fixed_dt)
+}
+
+/// Captures a [`LiveInspectorFrame`] from a hybrid double-precision [`baryx_3d::World3dF64`]
+/// projected relative to `origin` (`m`).
+///
+/// # Errors
+///
+/// Returns [`baryx_foundation::error::PhysicsError::NonFinite`] if `origin` is non-finite, or
+/// propagates digest computation errors.
+#[cfg(all(feature = "3d", feature = "f64-world"))]
+pub fn capture_live_frame_3d_f64(
+    world: &baryx_3d::World3dF64,
+    origin: baryx_foundation::math::DVec3,
+    label: &str,
+    fixed_dt: f32,
+) -> Result<LiveInspectorFrame, baryx_foundation::error::PhysicsError> {
+    capture_live_frame_3d_relative(world, origin, label, fixed_dt)
+}
+
 /// Zero-dependency, `#![forbid(unsafe_code)]`, non-blocking RFC 6455 WebSocket broadcaster.
 #[cfg(feature = "std")]
 mod ws_server {
@@ -512,6 +637,7 @@ mod ws_server {
     const MAX_READ_BUF_BYTES: usize = 16_384;
     const MAX_POLL_READ_BYTES: usize = 65_536;
     const MAX_OUTBOUND_QUEUE_BYTES: usize = 2 << 20;
+    const MIN_OUTBOUND_QUEUE_BYTES: usize = 512;
     const DEFAULT_MAX_CLIENTS: usize = 16;
     const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
     const CLOSING_TIMEOUT: Duration = Duration::from_secs(2);
@@ -655,10 +781,11 @@ mod ws_server {
         read_buf: Vec<u8>,
         write_buf: Vec<u8>,
         write_pos: usize,
+        max_outbound_bytes: usize,
     }
 
     impl ClientConn {
-        fn new(stream: TcpStream) -> Self {
+        fn new(stream: TcpStream, max_outbound_bytes: usize) -> Self {
             Self {
                 stream,
                 state: ClientState::Handshaking,
@@ -667,6 +794,7 @@ mod ws_server {
                 read_buf: Vec::new(),
                 write_buf: Vec::new(),
                 write_pos: 0,
+                max_outbound_bytes,
             }
         }
 
@@ -693,7 +821,7 @@ mod ws_server {
 
         fn enqueue(&mut self, data: &[u8]) -> bool {
             let pending = self.write_buf.len().saturating_sub(self.write_pos);
-            if pending.saturating_add(data.len()) > MAX_OUTBOUND_QUEUE_BYTES {
+            if pending.saturating_add(data.len()) > self.max_outbound_bytes {
                 return false;
             }
             if self.write_pos > 0 && self.write_pos == self.write_buf.len() {
@@ -722,6 +850,44 @@ mod ws_server {
                 self.write_pos = 0;
             }
             true
+        }
+
+        fn poll_lifecycle(&mut self) -> bool {
+            match self.state {
+                ClientState::Handshaking => {
+                    if self.connected_at.elapsed() >= HANDSHAKE_TIMEOUT {
+                        return false;
+                    }
+                    if !self.poll_read() || !self.flush_nonblocking() {
+                        return false;
+                    }
+                    if self.state == ClientState::Closing {
+                        return self.has_pending_write();
+                    }
+                    true
+                }
+                ClientState::Open => {
+                    if !self.poll_read() || !self.flush_nonblocking() {
+                        return false;
+                    }
+                    if self.state == ClientState::Closing {
+                        return self.has_pending_write();
+                    }
+                    true
+                }
+                ClientState::Closing => {
+                    if self
+                        .closing_since
+                        .is_some_and(|t| t.elapsed() >= CLOSING_TIMEOUT)
+                    {
+                        return false;
+                    }
+                    if !self.flush_nonblocking() {
+                        return false;
+                    }
+                    self.has_pending_write()
+                }
+            }
         }
 
         fn poll_read(&mut self) -> bool {
@@ -984,10 +1150,15 @@ mod ws_server {
         listener: TcpListener,
         clients: Vec<ClientConn>,
         max_clients: usize,
+        max_outbound_bytes: usize,
     }
 
     impl LiveInspectorServer {
         /// Binds a non-blocking TCP listener at `addr` (use `"127.0.0.1:0"` for an ephemeral port).
+        ///
+        /// # Errors
+        ///
+        /// Propagates [`std::io::Error`] if binding the socket or enabling non-blocking mode fails.
         pub fn bind(addr: impl ToSocketAddrs) -> io::Result<Self> {
             let listener = TcpListener::bind(addr)?;
             listener.set_nonblocking(true)?;
@@ -995,6 +1166,7 @@ mod ws_server {
                 listener,
                 clients: Vec::new(),
                 max_clients: DEFAULT_MAX_CLIENTS,
+                max_outbound_bytes: MAX_OUTBOUND_QUEUE_BYTES,
             })
         }
 
@@ -1004,7 +1176,26 @@ mod ws_server {
             self
         }
 
+        /// Caps the per-client outbound write queue in bytes (default `2 MiB`, floored safely at
+        /// `512` bytes so RFC 6455 upgrade responses and control frames always fit).
+        ///
+        /// Slow or stalled clients whose queued outbound bytes would exceed this cap are
+        /// disconnected immediately to keep physics stepping bounded.
+        pub fn with_max_outbound_bytes(mut self, max_bytes: usize) -> Self {
+            self.max_outbound_bytes = max_bytes.max(MIN_OUTBOUND_QUEUE_BYTES);
+            self
+        }
+
+        /// Configured per-client outbound queue ceiling in bytes.
+        pub fn max_outbound_bytes(&self) -> usize {
+            self.max_outbound_bytes
+        }
+
         /// Returns the bound local socket address.
+        ///
+        /// # Errors
+        ///
+        /// Propagates [`std::io::Error`] if querying the bound listener address fails.
         pub fn local_addr(&self) -> io::Result<SocketAddr> {
             self.listener.local_addr()
         }
@@ -1025,12 +1216,20 @@ mod ws_server {
                 .count()
         }
 
-        /// Accepts any queued TCP connections, drives non-blocking RFC 6455 handshakes, responds
-        /// to Ping/Close control frames, flushes queued writes, and prunes dead clients.
+        /// Prunes timed-out/dead/closing clients, accepts bounded queued TCP connections, drives
+        /// non-blocking RFC 6455 handshakes, responds to Ping/Close control frames, and flushes
+        /// queued writes.
         ///
         /// Returns the current number of open WebSocket clients.
         pub fn accept_pending(&mut self) -> usize {
-            loop {
+            // 1. Prune timed-out Slowloris handshakes, dead sockets, and finished Closing clients
+            //    BEFORE enforcing `self.max_clients` so freed slots are immediately reusable.
+            self.clients.retain_mut(ClientConn::poll_lifecycle);
+
+            // 2. Cap accept() iterations per poll so connection floods cannot stall physics.
+            let prev_len = self.clients.len();
+            let max_accepts = self.max_clients.saturating_mul(2).max(16);
+            for _ in 0..max_accepts {
                 match self.listener.accept() {
                     Ok((stream, _)) => {
                         if self.clients.len() >= self.max_clients {
@@ -1039,7 +1238,8 @@ mod ws_server {
                         }
                         if stream.set_nonblocking(true).is_ok() {
                             let _ = stream.set_nodelay(true);
-                            self.clients.push(ClientConn::new(stream));
+                            self.clients
+                                .push(ClientConn::new(stream, self.max_outbound_bytes));
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -1048,40 +1248,18 @@ mod ws_server {
                 }
             }
 
-            self.clients.retain_mut(|c| match c.state {
-                ClientState::Handshaking => {
-                    if c.connected_at.elapsed() >= HANDSHAKE_TIMEOUT {
-                        return false;
+            // 3. Immediately poll newly accepted sockets so ready HTTP upgrades complete on the
+            //    same tick without re-polling pre-existing clients.
+            if self.clients.len() > prev_len {
+                let mut i = prev_len;
+                while i < self.clients.len() {
+                    if self.clients[i].poll_lifecycle() {
+                        i += 1;
+                    } else {
+                        self.clients.swap_remove(i);
                     }
-                    if !c.poll_read() || !c.flush_nonblocking() {
-                        return false;
-                    }
-                    if c.state == ClientState::Closing {
-                        return c.has_pending_write();
-                    }
-                    true
                 }
-                ClientState::Open => {
-                    if !c.poll_read() || !c.flush_nonblocking() {
-                        return false;
-                    }
-                    if c.state == ClientState::Closing {
-                        return c.has_pending_write();
-                    }
-                    true
-                }
-                ClientState::Closing => {
-                    if c.closing_since
-                        .is_some_and(|t| t.elapsed() >= CLOSING_TIMEOUT)
-                    {
-                        return false;
-                    }
-                    if !c.flush_nonblocking() {
-                        return false;
-                    }
-                    c.has_pending_write()
-                }
-            });
+            }
 
             self.client_count()
         }
@@ -1089,10 +1267,10 @@ mod ws_server {
         /// Serializes `frame` to canonical JSON and broadcasts it as an RFC 6455 text frame to
         /// all open WebSocket clients without blocking.
         ///
-        /// Returns the number of clients that accepted the frame.
+        /// Polls pending connections first and returns `0` immediately before serializing JSON
+        /// whenever no open browser client is connected.
         pub fn broadcast_frame(&mut self, frame: &LiveInspectorFrame) -> usize {
-            let json = frame.to_json();
-            self.broadcast_text(&json)
+            self.broadcast_lazy(|| frame.to_json())
         }
 
         /// Broadcasts an arbitrary UTF-8 text payload as an RFC 6455 text frame to all open clients.
@@ -1101,6 +1279,19 @@ mod ws_server {
             if self.client_count() == 0 {
                 return 0;
             }
+            self.broadcast_text_ready(text)
+        }
+
+        pub(super) fn broadcast_lazy(&mut self, build_text: impl FnOnce() -> String) -> usize {
+            self.accept_pending();
+            if self.client_count() == 0 {
+                return 0;
+            }
+            let text = build_text();
+            self.broadcast_text_ready(&text)
+        }
+
+        fn broadcast_text_ready(&mut self, text: &str) -> usize {
             let mut wire = Vec::with_capacity(text.len() + 10);
             encode_ws_frame(0x1, text.as_bytes(), &mut wire);
 
@@ -1136,6 +1327,8 @@ pub use ws_server::{LiveInspectorServer, compute_websocket_accept, encode_ws_fra
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "std")]
+    use alloc::format;
 
     #[test]
     fn json_string_escaping_and_canonical_numbers() {
@@ -1219,5 +1412,272 @@ mod tests {
         server.accept_pending();
         assert_eq!(server.pending_count(), 0);
         assert_eq!(server.client_count(), 0);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn prune_before_cap_frees_timed_out_slot_for_incoming_client_on_same_poll() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::time::Duration;
+
+        let mut server = LiveInspectorServer::bind("127.0.0.1:0")
+            .unwrap()
+            .with_max_clients(1);
+        let addr = server.local_addr().unwrap();
+
+        // Fill the single slot with a stalled Slowloris connection.
+        let mut stalled = TcpStream::connect(addr).unwrap();
+        stalled.write_all(b"GET /inspector HTTP/1.1\r\n").unwrap();
+        stalled.flush().unwrap();
+        for _ in 0..200 {
+            server.accept_pending();
+            if server.pending_count() == 1 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(server.pending_count(), 1);
+
+        // Expire the stalled slot and immediately queue a valid client BEFORE polling.
+        server.backdate_handshakes_for_test(Duration::from_secs(6));
+        let mut fresh = TcpStream::connect(addr).unwrap();
+        fresh
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let req = format!(
+            "GET /inspector HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        fresh.write_all(req.as_bytes()).unwrap();
+        fresh.flush().unwrap();
+
+        // Wait briefly for loopback delivery, then a single accept_pending must prune the expired
+        // Slowloris slot BEFORE checking max_clients so `fresh` is accepted immediately!
+        for _ in 0..200 {
+            if server.accept_pending() == 1 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(server.client_count(), 1);
+        assert_eq!(server.pending_count(), 0);
+
+        let mut resp = Vec::new();
+        let mut b = [0u8; 1];
+        while !resp.ends_with(b"\r\n\r\n") {
+            fresh.read_exact(&mut b).unwrap();
+            resp.push(b[0]);
+        }
+        assert!(
+            core::str::from_utf8(&resp)
+                .unwrap()
+                .starts_with("HTTP/1.1 101 Switching Protocols\r\n")
+        );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn broadcast_zero_client_fast_path_skips_json_serialization() {
+        use std::io::Write;
+        use std::net::TcpStream;
+
+        let mut server = LiveInspectorServer::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+
+        // 0 clients connected: builder closure must NOT be invoked.
+        let mut serialized = false;
+        assert_eq!(
+            server.broadcast_lazy(|| {
+                serialized = true;
+                String::from("{}")
+            }),
+            0
+        );
+        assert!(!serialized);
+
+        // Even with a pending (non-open) handshake client, builder closure must NOT be invoked.
+        let mut pending = TcpStream::connect(addr).unwrap();
+        pending.write_all(b"GET /inspector HTTP/1.1\r\n").unwrap();
+        pending.flush().unwrap();
+        for _ in 0..200 {
+            server.accept_pending();
+            if server.pending_count() == 1 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(server.pending_count(), 1);
+        assert_eq!(server.client_count(), 0);
+
+        assert_eq!(
+            server.broadcast_lazy(|| {
+                serialized = true;
+                String::from("{}")
+            }),
+            0
+        );
+        assert!(!serialized);
+
+        // Complete the handshake -> now the closure IS invoked and delivered.
+        let rest = format!(
+            "Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        pending.write_all(rest.as_bytes()).unwrap();
+        pending.flush().unwrap();
+        for _ in 0..200 {
+            if server.accept_pending() == 1 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(server.client_count(), 1);
+
+        let delivered = server.broadcast_lazy(|| {
+            serialized = true;
+            String::from("{\"ok\":true}")
+        });
+        assert_eq!(delivered, 1);
+        assert!(serialized);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn with_max_outbound_bytes_floors_safely_and_evicts_oversized_broadcast() {
+        use std::io::Write;
+        use std::net::TcpStream;
+
+        let mut server = LiveInspectorServer::bind("127.0.0.1:0")
+            .unwrap()
+            .with_max_outbound_bytes(1);
+        // Safely floored so HTTP 101 upgrade response always fits.
+        assert_eq!(server.max_outbound_bytes(), 512);
+
+        let addr = server.local_addr().unwrap();
+        let mut cli = TcpStream::connect(addr).unwrap();
+        let req = format!(
+            "GET /inspector HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        cli.write_all(req.as_bytes()).unwrap();
+        cli.flush().unwrap();
+        for _ in 0..200 {
+            if server.accept_pending() == 1 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(server.client_count(), 1);
+
+        // Broadcast a payload exceeding the 512-byte outbound cap -> client is dropped cleanly.
+        let big = "x".repeat(600);
+        assert_eq!(server.broadcast_text(&big), 0);
+        assert_eq!(server.client_count(), 0);
+    }
+
+    #[cfg(all(feature = "2d", feature = "f64-world"))]
+    #[test]
+    fn capture_live_frame_2d_f64_preserves_precision_relative_to_large_origin() {
+        use baryx_2d::{BodyDesc2d, Box2d, Rot2, Shape2d, ShapeDesc2d, World2dF64};
+        use baryx_foundation::error::PhysicsError;
+        use baryx_foundation::math::{DVec2, Vec2, abs_f32};
+
+        let origin = DVec2::new(10_000_000.0, -25_000_000.0);
+        let mut world = World2dF64::new();
+        let mut bdesc = BodyDesc2d::dynamic_at(Vec2::ZERO);
+        bdesc.rotation = Rot2::from_radians(core::f32::consts::FRAC_PI_2);
+        let id = world
+            .create_body_f64(origin + DVec2::new(2.0, 1.0), bdesc)
+            .unwrap();
+        let mut sdesc =
+            ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(0.5, 0.25)).unwrap()));
+        sdesc.local_transform.p = Vec2::new(1.0, 0.0);
+        world.attach_shape(id, sdesc).unwrap();
+        world
+            .set_body_mass_properties(id, 2.0, Vec2::new(0.0, 2.0), 1.0)
+            .unwrap();
+
+        assert_eq!(
+            capture_live_frame_2d_f64(&world, DVec2::new(f64::NAN, 0.0), "bad", 1.0 / 60.0),
+            Err(PhysicsError::NonFinite)
+        );
+
+        let frame = capture_live_frame_2d_f64(&world, origin, "f64-2d", 1.0 / 60.0).unwrap();
+        assert_eq!(frame.dim, 2);
+        assert_eq!(frame.bodies.len(), 1);
+        let b = frame.bodies[0];
+        assert!(abs_f32(b.pos[0] - 2.0) < 1e-4);
+        assert!(abs_f32(b.pos[1] - 1.0) < 1e-4);
+        // Local (1, 0) rotated +90 deg = (0, 1) -> relative center (2, 2, 0).
+        assert!(abs_f32(b.center[0] - 2.0) < 1e-4);
+        assert!(abs_f32(b.center[1] - 2.0) < 1e-4);
+        // Local COM (0, 2) rotated +90 deg = (-2, 0) -> relative com (0, 1, 0).
+        assert!(abs_f32(b.com[0] - 0.0) < 1e-4);
+        assert!(abs_f32(b.com[1] - 1.0) < 1e-4);
+    }
+
+    #[cfg(all(feature = "3d", feature = "f64-world"))]
+    #[test]
+    fn capture_live_frame_3d_f64_preserves_precision_relative_to_large_origin() {
+        use alloc::sync::Arc;
+        use baryx_3d::{
+            BodyDesc3d, Box3d, OffsetCenterOfMassShape3d, Shape3d, ShapeDesc3d, World3dF64,
+        };
+        use baryx_foundation::error::PhysicsError;
+        use baryx_foundation::math::{DVec3, Quat, Vec3, abs_f32};
+
+        let origin = DVec3::new(10_000_000.0, -5_000_000.0, 25_000_000.0);
+        let mut world = World3dF64::new();
+        let mut bdesc = BodyDesc3d::dynamic_at(origin + DVec3::new(3.0, 4.0, 5.0));
+        bdesc.rotation = Quat::from_axis_angle(Vec3::Y, core::f32::consts::FRAC_PI_2);
+        let id = world.create_body(bdesc).unwrap();
+        let ocom = Shape3d::OffsetCenterOfMass(Arc::new(
+            OffsetCenterOfMassShape3d::try_new(
+                Arc::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+                Vec3::new(0.0, -0.5, 0.0),
+            )
+            .unwrap(),
+        ));
+        let mut sdesc = ShapeDesc3d::new(ocom);
+        sdesc.local_transform.p = Vec3::new(1.0, 0.0, 0.0);
+        world.attach_shape(id, sdesc).unwrap();
+
+        assert_eq!(
+            capture_live_frame_3d_f64(
+                &world,
+                DVec3::new(f64::INFINITY, 0.0, 0.0),
+                "bad",
+                1.0 / 60.0
+            ),
+            Err(PhysicsError::NonFinite)
+        );
+
+        let frame = capture_live_frame_3d_f64(&world, origin, "f64-3d", 1.0 / 60.0).unwrap();
+        assert_eq!(frame.dim, 3);
+        assert_eq!(frame.bodies.len(), 1);
+        let b = frame.bodies[0];
+        assert!(abs_f32(b.pos[0] - 3.0) < 1e-4);
+        assert!(abs_f32(b.pos[1] - 4.0) < 1e-4);
+        assert!(abs_f32(b.pos[2] - 5.0) < 1e-4);
+        // Local (1, 0, 0) rotated +90 deg around Y = (0, 0, -1) -> relative center (3, 4, 4).
+        assert!(abs_f32(b.center[0] - 3.0) < 1e-4);
+        assert!(abs_f32(b.center[1] - 4.0) < 1e-4);
+        assert!(abs_f32(b.center[2] - 4.0) < 1e-4);
+        // True COM includes OffsetCenterOfMass (-0.5 on Y) -> (3, 3.5, 4).
+        assert!(abs_f32(b.com[0] - 3.0) < 1e-4);
+        assert!(abs_f32(b.com[1] - 3.5) < 1e-4);
+        assert!(abs_f32(b.com[2] - 4.0) < 1e-4);
     }
 }

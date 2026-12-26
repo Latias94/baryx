@@ -69,6 +69,8 @@ impl World2d {
             density: s.density,
             friction: s.friction,
             restitution: s.restitution,
+            friction_combine_rule: Some(s.friction_combine_rule),
+            restitution_combine_rule: Some(s.restitution_combine_rule),
             rolling_resistance: s.rolling_resistance,
             tangent_speed: s.tangent_speed,
             filter: s.filter,

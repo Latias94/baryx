@@ -115,18 +115,38 @@ vehicle = ["dep:baryx-vehicle", "3d"]
 ragdoll = ["dep:baryx-ragdoll", "3d"]
 softbody = ["dep:baryx-softbody", "3d"]
 vhacd = ["dep:baryx-vhacd"]
-glam = ["baryx-foundation/glam", "baryx-core/glam", "baryx-2d?/glam", "baryx-3d?/glam"]
+glam = [
+    "baryx-foundation/glam",
+    "baryx-core/glam",
+    "baryx-2d?/glam",
+    "baryx-3d?/glam",
+    "baryx-vhacd?/glam",
+    "baryx-character?/glam",
+    "baryx-vehicle?/glam",
+    "baryx-ragdoll?/glam",
+    "baryx-softbody?/glam",
+]
 bytemuck = [
     "baryx-foundation/bytemuck",
     "baryx-core/bytemuck",
     "baryx-2d?/bytemuck",
     "baryx-3d?/bytemuck",
+    "baryx-vhacd?/bytemuck",
+    "baryx-character?/bytemuck",
+    "baryx-vehicle?/bytemuck",
+    "baryx-ragdoll?/bytemuck",
+    "baryx-softbody?/bytemuck",
 ]
 serde = [
     "baryx-foundation/serde",
     "baryx-core/serde",
     "baryx-2d?/serde",
     "baryx-3d?/serde",
+    "baryx-vhacd?/serde",
+    "baryx-character?/serde",
+    "baryx-vehicle?/serde",
+    "baryx-ragdoll?/serde",
+    "baryx-softbody?/serde",
 ]
 
 [dependencies]

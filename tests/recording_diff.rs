@@ -1786,3 +1786,653 @@ mod audit_regression_3d_tests {
         );
     }
 }
+
+// ============================================================================
+// Track I4B Integration Closure Tests:
+// - ShapeDesc2d combine rules + RecordedCommand2d wire round-trip
+// - Standalone MAX_COMMAND_BYTES_PER_FRAME upfront enforcement
+// - Real extension_count in capture_step_profile_2d / capture_step_profile_3d
+// - CustomConstraintRegistry2d recording, restore, stepper & diff
+// - f64-world 2D & 3D offline/streaming recording, commands, seek & 1-ULP diff
+// ============================================================================
+
+#[cfg(any(feature = "2d", feature = "3d"))]
+mod i4b_closure_tests {
+    use super::*;
+    use baryx::core::extension::WorldExtension;
+    use baryx::core::rollback::DigestMode;
+    use baryx::foundation::BinaryLimitKind;
+    use baryx::recording::MAX_COMMAND_BYTES_PER_FRAME;
+
+    #[derive(Clone, Debug, Default)]
+    struct CounterExt {
+        id: u32,
+        ticks: u32,
+    }
+
+    impl WorldExtension for CounterExt {
+        fn extension_id(&self) -> u32 {
+            self.id
+        }
+        fn schema_version(&self) -> u32 {
+            1
+        }
+        fn capture_tier1(&self, dst: &mut Vec<u8>) {
+            dst.extend_from_slice(&self.ticks.to_le_bytes());
+        }
+        fn restore_tier1(&mut self, src: &[u8]) -> Result<(), PhysicsError> {
+            let bytes: [u8; 4] = src.try_into().map_err(|_| PhysicsError::BinaryMalformed)?;
+            self.ticks = u32::from_le_bytes(bytes);
+            Ok(())
+        }
+        fn encode_deterministic(&self, h: &mut baryx::foundation::hash::CanonicalHasher) {
+            h.push_u32(self.ticks);
+        }
+    }
+
+    #[test]
+    fn standalone_command_decoders_enforce_max_command_bytes_upfront() {
+        let oversized = vec![0u8; MAX_COMMAND_BYTES_PER_FRAME + 1];
+        let expected = PhysicsError::BinaryLimitExceeded {
+            kind: BinaryLimitKind::CommandBytes,
+            limit: MAX_COMMAND_BYTES_PER_FRAME,
+            requested: MAX_COMMAND_BYTES_PER_FRAME + 1,
+        };
+        #[cfg(feature = "2d")]
+        assert_eq!(
+            baryx::recording::decode_commands_2d(&oversized).unwrap_err(),
+            expected
+        );
+        #[cfg(feature = "3d")]
+        assert_eq!(
+            baryx::recording::decode_commands_3d(&oversized).unwrap_err(),
+            expected
+        );
+        #[cfg(all(feature = "3d", feature = "f64-world"))]
+        assert_eq!(
+            baryx::recording::decode_commands_3d_f64(&oversized).unwrap_err(),
+            expected
+        );
+    }
+
+    #[cfg(feature = "2d")]
+    #[test]
+    fn shape_desc_2d_combine_rules_wire_and_extension_count_in_profile() {
+        use baryx::core::CoefficientCombineRule;
+        use baryx::d2::prelude as d2;
+        use baryx::recording::{
+            RecordedCommand2d, apply_commands_2d, capture_step_profile_2d, decode_commands_2d,
+            encode_commands_2d,
+        };
+
+        let mut world = d2::World2d::new();
+        assert_eq!(world.extension_count(), 0);
+        assert_eq!(capture_step_profile_2d(&world).extension_count, 0);
+
+        world
+            .register_extension(CounterExt { id: 77, ticks: 1 })
+            .unwrap();
+        assert_eq!(world.extension_count(), 1);
+        assert_eq!(capture_step_profile_2d(&world).extension_count, 1);
+
+        // Attach & replace shape with explicit combine rules.
+        let mut sdesc =
+            d2::ShapeDesc2d::new(d2::Shape2d::Circle(d2::Circle2d::try_new(0.5).unwrap()));
+        assert_eq!(sdesc.friction_combine_rule, None);
+        assert_eq!(sdesc.restitution_combine_rule, None);
+        sdesc.friction_combine_rule = Some(CoefficientCombineRule::Min);
+        sdesc.restitution_combine_rule = Some(CoefficientCombineRule::Multiply);
+
+        let cmd = RecordedCommand2d::CreateBody {
+            desc: d2::BodyDesc2d::dynamic_at(d2::Vec2::new(1.0, 2.0)),
+            shapes: vec![sdesc.clone()],
+        };
+        let mut wire = Vec::new();
+        encode_commands_2d(core::slice::from_ref(&cmd), &mut wire).unwrap();
+        let decoded = decode_commands_2d(&wire).unwrap();
+        assert_eq!(decoded, vec![cmd]);
+
+        apply_commands_2d(&mut world, &decoded).unwrap();
+        let mut sid = None;
+        world.visit_shapes(|id, _, desc| {
+            assert_eq!(
+                desc.friction_combine_rule,
+                Some(CoefficientCombineRule::Min)
+            );
+            assert_eq!(
+                desc.restitution_combine_rule,
+                Some(CoefficientCombineRule::Multiply)
+            );
+            sid = Some(id);
+        });
+        let sid = sid.unwrap();
+        assert_eq!(
+            world.shape_combine_rules(sid),
+            Some((
+                CoefficientCombineRule::Min,
+                CoefficientCombineRule::Multiply
+            ))
+        );
+
+        let mut replacement = d2::ShapeDesc2d::new(d2::Shape2d::Box(
+            d2::Box2d::try_new(d2::Vec2::splat(0.4)).unwrap(),
+        ));
+        replacement.friction_combine_rule = Some(CoefficientCombineRule::Max);
+        replacement.restitution_combine_rule = Some(CoefficientCombineRule::Average);
+        world.replace_shape(sid, replacement).unwrap();
+        assert_eq!(
+            world.shape_combine_rules(sid),
+            Some((CoefficientCombineRule::Max, CoefficientCombineRule::Average))
+        );
+
+        world.unregister_extension(77).unwrap();
+        assert_eq!(world.extension_count(), 0);
+        assert_eq!(capture_step_profile_2d(&world).extension_count, 0);
+    }
+
+    #[cfg(feature = "3d")]
+    #[test]
+    fn capture_step_profile_3d_reports_real_extension_count() {
+        use baryx::d3::prelude as d3;
+        use baryx::recording::capture_step_profile_3d;
+
+        let mut world = d3::World3d::new();
+        assert_eq!(world.extension_count(), 0);
+        assert_eq!(capture_step_profile_3d(&world).extension_count, 0);
+
+        world
+            .register_extension(Box::new(CounterExt { id: 88, ticks: 2 }))
+            .unwrap();
+        assert_eq!(world.extension_count(), 1);
+        assert_eq!(capture_step_profile_3d(&world).extension_count, 1);
+    }
+
+    #[cfg(feature = "2d")]
+    #[test]
+    fn custom_constraint_registry_2d_record_restore_stepper_and_diff() {
+        use baryx::core::extension::{ConstraintRow, ConstraintStageContext, UserConstraint};
+        use baryx::d2::prelude as d2;
+        use baryx::d2::{
+            CustomConstraint2d, CustomConstraintRegistry2d, DecodedConstraint2d,
+            UserConstraintCodec2d, solve_tgs_row,
+        };
+        use baryx::foundation::hash::CanonicalHasher;
+        use baryx::recording::{
+            RecordingDivergence, WorldRecorder2d, WorldReplayer2d, diff_recordings_2d_with_registry,
+        };
+        use core::any::Any;
+
+        #[derive(Clone, Debug)]
+        struct DragConstraint2d {
+            bodies: [d2::BodyId; 1],
+            max_impulse: f32,
+        }
+
+        impl UserConstraint for DragConstraint2d {
+            fn bodies(&self) -> &[d2::BodyId] {
+                &self.bodies
+            }
+            fn prepare_substep(&mut self, ctx: &mut ConstraintStageContext<'_>) {
+                let impulse = ctx.rows()[0].impulse;
+                ctx.rows_mut()[0] = ConstraintRow {
+                    effective_mass: 1.0,
+                    bias: 0.0,
+                    softness: Default::default(),
+                    min_impulse: -self.max_impulse,
+                    max_impulse: self.max_impulse,
+                    impulse,
+                };
+            }
+            fn solve_rows(&mut self, _ctx: &mut ConstraintStageContext<'_>) {}
+        }
+
+        impl CustomConstraint2d for DragConstraint2d {
+            fn sequential_rows(&self) -> bool {
+                true
+            }
+            fn solve_row(
+                &mut self,
+                row: usize,
+                velocity: f32,
+                ctx: &mut ConstraintStageContext<'_>,
+            ) {
+                let use_bias = ctx.use_bias;
+                let _ = solve_tgs_row(&mut ctx.rows_mut()[row], velocity, use_bias);
+            }
+            fn jacobian(&self, _row: usize, _body: d2::BodyId) -> (d2::Vec2, f32) {
+                (d2::Vec2::X, 0.0)
+            }
+            fn encode_deterministic(&self, h: &mut CanonicalHasher) -> Result<(), PhysicsError> {
+                h.push_f32(self.max_impulse)
+            }
+        }
+
+        struct DragCodec2d;
+        impl UserConstraintCodec2d for DragCodec2d {
+            fn codec_id(&self) -> u32 {
+                0x4452_4147
+            }
+            fn schema_version(&self) -> u32 {
+                1
+            }
+            fn validate_payload(&self, bytes: &[u8]) -> Result<(), PhysicsError> {
+                if bytes.len() != 4 {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                let v = f32::from_le_bytes(bytes.try_into().unwrap());
+                if !v.is_finite() || v < 0.0 {
+                    return Err(PhysicsError::InvalidParameter);
+                }
+                Ok(())
+            }
+            fn encode_payload(
+                &self,
+                object: &dyn Any,
+                out: &mut Vec<u8>,
+            ) -> Result<bool, PhysicsError> {
+                let Some(c) = object.downcast_ref::<DragConstraint2d>() else {
+                    return Ok(false);
+                };
+                out.extend_from_slice(&c.max_impulse.to_le_bytes());
+                Ok(true)
+            }
+            fn decode_payload(
+                &self,
+                bodies: &[d2::BodyId],
+                bytes: &[u8],
+            ) -> Result<DecodedConstraint2d, PhysicsError> {
+                self.validate_payload(bytes)?;
+                if bodies.len() != 1 {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                let max_impulse = f32::from_le_bytes(bytes.try_into().unwrap());
+                Ok(DecodedConstraint2d::new(DragConstraint2d {
+                    bodies: [bodies[0]],
+                    max_impulse,
+                }))
+            }
+        }
+
+        let dt = 1.0 / 60.0;
+        let mut reg = CustomConstraintRegistry2d::new();
+        reg.register(DragCodec2d).unwrap();
+
+        let make_world = |drag: f32| {
+            let mut w =
+                d2::World2d::try_with_config(d2::Vec2::ZERO, d2::SolverConfig::default()).unwrap();
+            let b = w
+                .create_body(d2::BodyDesc2d::dynamic_at(d2::Vec2::ZERO))
+                .unwrap();
+            w.attach_shape(
+                b,
+                d2::ShapeDesc2d::new(d2::Shape2d::Circle(d2::Circle2d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+            w.set_body_velocity(b, d2::Vec2::new(4.0, 0.0), 0.0)
+                .unwrap();
+            w.register_custom_constraint(DragConstraint2d {
+                bodies: [b],
+                max_impulse: drag,
+            })
+            .unwrap();
+            (w, b)
+        };
+
+        let (mut wa, ba) = make_world(0.25);
+        let (mut wb, bb) = make_world(0.25);
+        let mut rec_a = WorldRecorder2d::try_new(dt, "cust-2d-a")
+            .unwrap()
+            .with_keyframe_interval(5);
+        let mut rec_b = WorldRecorder2d::try_new(dt, "cust-2d-b")
+            .unwrap()
+            .with_keyframe_interval(5);
+        rec_a
+            .record_frame_with_registry(&wa, &reg, Some("t0"))
+            .unwrap();
+        rec_b
+            .record_frame_with_registry(&wb, &reg, Some("t0"))
+            .unwrap();
+
+        for tick in 1..=6u64 {
+            wa.step_default(dt).unwrap();
+            wb.step_default(dt).unwrap();
+            if tick == 5 {
+                let mut v = wb.body_velocity(bb).unwrap().0;
+                v.x = f32::from_bits(v.x.to_bits() + 1);
+                wb.set_body_velocity(bb, v, 0.0).unwrap();
+            }
+            rec_a.record_frame_with_registry(&wa, &reg, None).unwrap();
+            rec_b
+                .record_frame_with_registry(&wb, &reg, (tick == 5).then_some("perturbed"))
+                .unwrap();
+        }
+
+        let bytes_a = rec_a.to_bytes().unwrap();
+        let bytes_b = rec_b.to_bytes().unwrap();
+
+        let replayer = WorldReplayer2d::from_bytes(&bytes_a).unwrap();
+        let mut dst = d2::World2d::new();
+        // Empty registry must reject the custom-constraint keyframe cleanly.
+        assert_eq!(
+            replayer.restore_frame(6, &mut dst),
+            Err(PhysicsError::BinaryCapabilityMissing)
+        );
+        // With registry, sparse restore to non-keyframe 6 succeeds bit-for-bit.
+        assert_eq!(
+            replayer
+                .restore_frame_with_registry(6, &mut dst, &reg)
+                .unwrap(),
+            6
+        );
+        assert_eq!(
+            dst.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            replayer.frame(6).unwrap().digest
+        );
+        // With registry + custom stepper, seeking to non-keyframe 4 also succeeds.
+        let mut stepped = 0u32;
+        assert_eq!(
+            replayer
+                .restore_frame_with_registry_and_stepper(4, &mut dst, &reg, |w, _tick, step_dt| {
+                    stepped += 1;
+                    w.step_default(step_dt)
+                })
+                .unwrap(),
+            4
+        );
+        assert_eq!(stepped, 4);
+
+        // Dual-peer diff with registry decodes keyframe 5 and pinpoints the exact 1-ULP velocity diff.
+        let report =
+            diff_recordings_2d_with_registry(&bytes_a, &bytes_b, &reg, RecordingLimits::default())
+                .unwrap()
+                .expect("expected 2D custom-constraint divergence");
+        assert_eq!(report.diff_error, None);
+        assert!(matches!(
+            report.divergence,
+            RecordingDivergence::DigestMismatch {
+                frame_index: 5,
+                tick: 5,
+                ..
+            }
+        ));
+        assert_eq!(report.note_b.as_deref(), Some("perturbed"));
+        match report.state_diff {
+            Some(d2::WorldStateDiff2d::BodyField {
+                id,
+                field,
+                a_bits,
+                b_bits,
+            }) => {
+                assert_eq!(id, ba);
+                assert_eq!(field, "linear_velocity.x");
+                assert_eq!(ulp_distance_f32(a_bits as u32, b_bits as u32), Some(1));
+            }
+            other => panic!("expected linear_velocity.x BodyField, got {other:?}"),
+        }
+    }
+
+    #[cfg(all(feature = "2d", feature = "f64-world"))]
+    #[test]
+    fn f64_world_2d_offline_streaming_seek_and_1_ulp_diff() {
+        use baryx::d2::prelude as d2;
+        use baryx::recording::{
+            RecordingDivergence, StreamChunkConfig, StreamingWorldRecorder2dF64,
+            WorldRecorder2dF64, WorldReplayer2dF64, diff_recordings_2d_f64,
+        };
+
+        let dt = 1.0 / 60.0;
+        let origin = d2::DVec2::new(10_000_000.0, -5_000_000.0);
+        let build = || {
+            let mut w = d2::World2dF64::try_with_origin(
+                origin,
+                d2::Vec2::new(0.0, -9.81),
+                d2::SolverConfig::default(),
+            )
+            .unwrap();
+            let b = w
+                .create_body_f64(origin + d2::DVec2::new(1.5, 4.0), d2::BodyDesc2d::default())
+                .unwrap();
+            w.attach_shape(
+                b,
+                d2::ShapeDesc2d::new(d2::Shape2d::Circle(d2::Circle2d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+            (w, b)
+        };
+
+        let (mut wa, ba) = build();
+        let (mut wb, bb) = build();
+
+        let mut rec_a = WorldRecorder2dF64::try_new(dt, "f64-2d-a")
+            .unwrap()
+            .with_keyframe_interval(5)
+            .with_profile_capture(true);
+        let mut rec_b = WorldRecorder2dF64::try_new(dt, "f64-2d-b").unwrap();
+        let mut stream_a = StreamingWorldRecorder2dF64::try_new(
+            Vec::new(),
+            dt,
+            "f64-2d-stream",
+            StreamChunkConfig {
+                frames_per_chunk: 4,
+                max_chunk_bytes: 1 << 20,
+                compress: true,
+            },
+        )
+        .unwrap()
+        .with_keyframe_interval(5);
+
+        rec_a.record_frame(&wa, Some("t0")).unwrap();
+        rec_b.record_frame(&wb, Some("t0")).unwrap();
+        stream_a.record_frame(&wa, Some("t0")).unwrap();
+
+        for tick in 1..=8u64 {
+            rec_a.step_and_record(&mut wa, None).unwrap();
+            stream_a.record_frame(&wa, None).unwrap();
+
+            wb.step_default(dt).unwrap();
+            if tick == 6 {
+                let mut tf = wb.body_transform_f64(bb).unwrap();
+                tf.p.x = f64::from_bits(tf.p.x.to_bits() + 1);
+                wb.set_body_transform_f64(bb, tf).unwrap();
+            }
+            rec_b
+                .record_frame(&wb, (tick == 6).then_some("+1 ULP f64 x"))
+                .unwrap();
+        }
+
+        let bytes_a = rec_a.to_bytes().unwrap();
+        let bytes_b = rec_b.to_bytes().unwrap();
+        let stream_bytes = stream_a.finish().unwrap();
+
+        // Cross-kind safety: f32 2D replayer rejects World2dF64 stream.
+        assert_eq!(
+            baryx::recording::WorldReplayer2d::from_bytes(&bytes_a).unwrap_err(),
+            PhysicsError::BinarySchema
+        );
+
+        // Both archive and BARYXSTR streaming recordings seek bit-for-bit.
+        for blob in [&bytes_a, &stream_bytes] {
+            let rep = WorldReplayer2dF64::from_bytes(blob).unwrap();
+            let mut dst = d2::World2dF64::new();
+            assert_eq!(rep.restore_frame(8, &mut dst).unwrap(), 8);
+            assert_eq!(
+                dst.canonical_digest(DigestMode::ExactInternal).unwrap(),
+                rep.frame(8).unwrap().digest
+            );
+            assert_eq!(dst.origin(), origin);
+        }
+
+        // Identical streams match cleanly.
+        assert_eq!(diff_recordings_2d_f64(&bytes_a, &bytes_a).unwrap(), None);
+
+        // Perturbed stream pinpoints exact tick 6 + 1-ULP f64 position.x diff.
+        let report = diff_recordings_2d_f64(&bytes_a, &bytes_b)
+            .unwrap()
+            .expect("expected f64 2D divergence");
+        assert_eq!(report.diff_error, None);
+        assert!(matches!(
+            report.divergence,
+            RecordingDivergence::DigestMismatch {
+                frame_index: 6,
+                tick: 6,
+                ..
+            }
+        ));
+        assert_eq!(report.note_b.as_deref(), Some("+1 ULP f64 x"));
+        match report.state_diff {
+            Some(d2::WorldStateDiff2d::BodyField {
+                id,
+                field,
+                a_bits,
+                b_bits,
+            }) => {
+                assert_eq!(id, ba);
+                assert_eq!(field, "world_position.x");
+                assert_eq!(ulp_distance_f64(a_bits, b_bits), Some(1));
+            }
+            other => panic!("expected f64 world_position.x BodyField, got {other:?}"),
+        }
+    }
+
+    #[cfg(all(feature = "3d", feature = "f64-world"))]
+    #[test]
+    fn f64_world_3d_commands_streaming_seek_and_1_ulp_diff() {
+        use baryx::d3::prelude as d3;
+        use baryx::recording::{
+            RecordedCommand3dF64, RecordingDivergence, StreamChunkConfig,
+            StreamingWorldRecorder3dF64, WorldRecorder3dF64, WorldReplayer3dF64,
+            decode_commands_3d_f64, diff_recordings_3d_f64, encode_commands_3d_f64,
+        };
+
+        let dt = 1.0 / 60.0;
+        let origin = d3::DVec3::new(20_000_000.0, 5_000.0, -15_000_000.0);
+        let build = || {
+            let mut w = d3::World3dF64::new();
+            let b = w
+                .create_body(d3::BodyDesc3d::dynamic_at(
+                    origin + d3::DVec3::new(0.0, 3.0, 0.0),
+                ))
+                .unwrap();
+            w.attach_shape(
+                b,
+                d3::ShapeDesc3d::new(d3::Shape3d::Sphere(d3::Sphere3d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+            (w, b)
+        };
+
+        let (mut wa, ba) = build();
+        let (mut wb, bb) = build();
+
+        let mut rec_a = WorldRecorder3dF64::try_new(dt, "f64-3d-a")
+            .unwrap()
+            .with_keyframe_interval(10)
+            .with_profile_capture(true);
+        let mut rec_b = WorldRecorder3dF64::try_new(dt, "f64-3d-b").unwrap();
+        let mut stream_a = StreamingWorldRecorder3dF64::try_new(
+            Vec::new(),
+            dt,
+            "f64-3d-stream",
+            StreamChunkConfig {
+                frames_per_chunk: 4,
+                max_chunk_bytes: 1 << 20,
+                compress: true,
+            },
+        )
+        .unwrap()
+        .with_keyframe_interval(10);
+
+        rec_a.record_frame(&wa, Some("t0")).unwrap();
+        rec_b.record_frame(&wb, Some("t0")).unwrap();
+        stream_a.record_frame(&wa, &[], Some("t0")).unwrap();
+
+        let impulse_cmd = RecordedCommand3dF64::ApplyImpulseAtPoint {
+            body_id: ba,
+            impulse: d3::Vec3::new(1.5, 0.25, -0.5),
+            point: origin + d3::DVec3::new(0.1, 3.1, -0.1),
+        };
+        let mut cmd_wire = Vec::new();
+        encode_commands_3d_f64(core::slice::from_ref(&impulse_cmd), &mut cmd_wire).unwrap();
+        assert_eq!(decode_commands_3d_f64(&cmd_wire).unwrap().len(), 1);
+        // Cross-precision command wire must not decode as f32 BC3D.
+        assert_eq!(
+            baryx::recording::decode_commands_3d(&cmd_wire).unwrap_err(),
+            PhysicsError::BinaryMalformed
+        );
+
+        for tick in 1..=7u64 {
+            let cmds: &[RecordedCommand3dF64] = if tick == 2 {
+                core::slice::from_ref(&impulse_cmd)
+            } else {
+                &[]
+            };
+            rec_a.step_and_record(&mut wa, cmds, None).unwrap();
+            stream_a.record_frame(&wa, cmds, None).unwrap();
+
+            if tick == 2 {
+                baryx::recording::apply_commands_3d_f64(&mut wb, cmds).unwrap();
+            }
+            wb.step(dt).unwrap();
+            if tick == 5 {
+                let pose = wb.body_transform(bb).unwrap();
+                let perturbed_p =
+                    d3::DVec3::new(f64::from_bits(pose.p.x.to_bits() + 1), pose.p.y, pose.p.z);
+                wb.set_body_transform(bb, perturbed_p, pose.q).unwrap();
+            }
+            rec_b
+                .record_frame(&wb, (tick == 5).then_some("+1 ULP f64 3d x"))
+                .unwrap();
+        }
+
+        let bytes_a = rec_a.to_bytes().unwrap();
+        let bytes_b = rec_b.to_bytes().unwrap();
+        let stream_bytes = stream_a.finish().unwrap();
+
+        // Cross-kind safety: f32 3D replayer rejects World3dF64 stream.
+        assert_eq!(
+            baryx::recording::WorldReplayer3d::from_bytes(&bytes_a).unwrap_err(),
+            PhysicsError::BinarySchema
+        );
+
+        for blob in [&bytes_a, &stream_bytes] {
+            let rep = WorldReplayer3dF64::from_bytes(blob).unwrap();
+            let mut dst = d3::World3dF64::new();
+            // Sparse seek replays tick-2 ApplyImpulseAtPoint f64 command bit-for-bit!
+            assert_eq!(rep.restore_frame(7, &mut dst).unwrap(), 7);
+            assert_eq!(
+                dst.state_digest(DigestMode::ExactInternal).unwrap(),
+                rep.frame(7).unwrap().digest
+            );
+        }
+
+        assert_eq!(diff_recordings_3d_f64(&bytes_a, &bytes_a).unwrap(), None);
+
+        let report = diff_recordings_3d_f64(&bytes_a, &bytes_b)
+            .unwrap()
+            .expect("expected f64 3D divergence");
+        assert_eq!(report.diff_error, None);
+        assert!(matches!(
+            report.divergence,
+            RecordingDivergence::DigestMismatch {
+                frame_index: 5,
+                tick: 5,
+                ..
+            }
+        ));
+        assert_eq!(report.note_b.as_deref(), Some("+1 ULP f64 3d x"));
+        match report.state_diff {
+            Some(d3::WorldStateDiff3d::BodyPosition {
+                id,
+                field,
+                a_bits,
+                b_bits,
+                ..
+            }) => {
+                assert_eq!(id, ba);
+                assert_eq!(field, "position.x");
+                assert_eq!(ulp_distance_f64(a_bits, b_bits), Some(1));
+            }
+            other => panic!("expected f64 3D position.x BodyPosition, got {other:?}"),
+        }
+    }
+}

@@ -1,27 +1,43 @@
 use super::super::{
     MAX_COMMAND_BYTES_PER_FRAME, MAX_COMMANDS_PER_FRAME, MAX_CUSTOM_COMMAND_BYTES,
-    MAX_SHAPES_PER_CREATE, read_body_id, read_bool, read_joint_id, write_body_id, write_bool,
-    write_joint_id,
+    MAX_SHAPES_PER_CREATE, check_command_bytes_limit, read_body_id, read_bool, read_joint_id,
+    write_body_id, write_bool, write_joint_id,
 };
 use super::wire::{
-    read_body_desc_3d, read_joint_desc_3d, read_quat, read_shape_desc_3d, read_vec3,
-    write_body_desc_3d, write_joint_desc_3d, write_quat, write_shape_desc_3d, write_vec3,
+    is_f64_pos3, read_body_desc_3d, read_joint_desc_3d, read_pos3, read_quat, read_shape_desc_3d,
+    read_vec3, write_body_desc_3d, write_joint_desc_3d, write_pos3, write_quat,
+    write_shape_desc_3d, write_vec3,
 };
 use alloc::vec::Vec;
-use baryx_3d::{BodyDesc3d, BodyId, JointDesc3d, JointId, Quat, ShapeDesc3d, Vec3, World3d};
+use baryx_3d::{
+    BodyDesc3d, BodyId, JointDesc3d, JointId, Quat, ShapeDesc3d, Vec3, World3d, World3dCore,
+    WorldPos3,
+};
+#[cfg(feature = "f64-world")]
+use baryx_3d::{DVec3, World3dF64};
 use baryx_foundation::binary::{BinaryReader, BinaryWriter};
 use baryx_foundation::error::PhysicsError;
 
 const CMD3D_MAGIC: &[u8; 4] = b"BC3D";
+const CMD3D_F64_MAGIC: &[u8; 4] = b"BD3D";
 const CMD3D_VERSION: u8 = 1;
+
+#[inline]
+const fn cmd3d_magic<P: WorldPos3>() -> &'static [u8; 4] {
+    if is_f64_pos3::<P>() {
+        CMD3D_F64_MAGIC
+    } else {
+        CMD3D_MAGIC
+    }
+}
 
 /// Deterministic 3D host mutation command recorded per simulation tick in `BARYXREC` v1.
 #[derive(Clone, Debug)]
-pub enum RecordedCommand3d {
+pub enum RecordedCommand3d<P = Vec3> {
     /// Create a 3D rigid body and attach zero or more shapes in deterministic order.
     CreateBody {
         /// Body descriptor.
-        desc: BodyDesc3d,
+        desc: BodyDesc3d<P>,
         /// Attached shape descriptors (primitives and convex hulls).
         shapes: Vec<ShapeDesc3d>,
     },
@@ -42,7 +58,7 @@ pub enum RecordedCommand3d {
         /// Target body handle.
         body_id: BodyId,
         /// New world position.
-        position: Vec3,
+        position: P,
         /// New world orientation.
         rotation: Quat,
     },
@@ -51,7 +67,7 @@ pub enum RecordedCommand3d {
         /// Target kinematic body handle.
         body_id: BodyId,
         /// Target world position.
-        position: Vec3,
+        position: P,
         /// Target world orientation.
         rotation: Quat,
     },
@@ -90,7 +106,7 @@ pub enum RecordedCommand3d {
         /// Force vector in Newtons.
         force: Vec3,
         /// Application point in world coordinates.
-        point: Vec3,
+        point: P,
     },
     /// Apply a center-of-mass linear impulse.
     ApplyImpulse {
@@ -106,7 +122,7 @@ pub enum RecordedCommand3d {
         /// Linear impulse in N·s.
         impulse: Vec3,
         /// Application point in world coordinates.
-        point: Vec3,
+        point: P,
     },
     /// Add a world-frame torque for one tick.
     ApplyTorque {
@@ -141,9 +157,12 @@ pub enum RecordedCommand3d {
     },
 }
 
-/// Encodes a slice of 3D replay commands into a canonical binary payload.
-pub fn encode_commands_3d(
-    commands: &[RecordedCommand3d],
+/// Hybrid double-precision (`DVec3`) 3D recorded command alias.
+#[cfg(feature = "f64-world")]
+pub type RecordedCommand3dF64 = RecordedCommand3d<DVec3>;
+
+pub(super) fn encode_commands_3d_core<P: WorldPos3>(
+    commands: &[RecordedCommand3d<P>],
     out: &mut Vec<u8>,
 ) -> Result<(), PhysicsError> {
     if commands.len() > MAX_COMMANDS_PER_FRAME {
@@ -152,7 +171,7 @@ pub fn encode_commands_3d(
     let mut buf = Vec::new();
     {
         let mut w = BinaryWriter::new(&mut buf);
-        w.bytes(CMD3D_MAGIC)?;
+        w.bytes(cmd3d_magic::<P>())?;
         w.u8(CMD3D_VERSION)?;
         w.u32(commands.len() as u32)?;
         for cmd in commands {
@@ -184,7 +203,7 @@ pub fn encode_commands_3d(
                 } => {
                     w.u8(3)?;
                     write_body_id(&mut w, *body_id)?;
-                    write_vec3(&mut w, *position)?;
+                    write_pos3(&mut w, *position)?;
                     write_quat(&mut w, *rotation)?;
                 }
                 RecordedCommand3d::SetKinematicTarget {
@@ -194,7 +213,7 @@ pub fn encode_commands_3d(
                 } => {
                     w.u8(4)?;
                     write_body_id(&mut w, *body_id)?;
-                    write_vec3(&mut w, *position)?;
+                    write_pos3(&mut w, *position)?;
                     write_quat(&mut w, *rotation)?;
                 }
                 RecordedCommand3d::SetVelocity {
@@ -229,7 +248,7 @@ pub fn encode_commands_3d(
                     w.u8(9)?;
                     write_body_id(&mut w, *body_id)?;
                     write_vec3(&mut w, *force)?;
-                    write_vec3(&mut w, *point)?;
+                    write_pos3(&mut w, *point)?;
                 }
                 RecordedCommand3d::ApplyImpulse { body_id, impulse } => {
                     w.u8(10)?;
@@ -244,7 +263,7 @@ pub fn encode_commands_3d(
                     w.u8(11)?;
                     write_body_id(&mut w, *body_id)?;
                     write_vec3(&mut w, *impulse)?;
-                    write_vec3(&mut w, *point)?;
+                    write_pos3(&mut w, *point)?;
                 }
                 RecordedCommand3d::ApplyTorque { body_id, torque } => {
                     w.u8(12)?;
@@ -283,10 +302,12 @@ pub fn encode_commands_3d(
     Ok(())
 }
 
-/// Validates and decodes a canonical binary 3D command payload.
-pub fn decode_commands_3d(bytes: &[u8]) -> Result<Vec<RecordedCommand3d>, PhysicsError> {
+pub(super) fn decode_commands_3d_core<P: WorldPos3>(
+    bytes: &[u8],
+) -> Result<Vec<RecordedCommand3d<P>>, PhysicsError> {
+    check_command_bytes_limit(bytes)?;
     let mut r = BinaryReader::new(bytes);
-    if r.bytes(4)? != CMD3D_MAGIC {
+    if r.bytes(4)? != cmd3d_magic::<P>() {
         return Err(PhysicsError::BinaryMalformed);
     }
     if r.u8()? != CMD3D_VERSION {
@@ -328,12 +349,12 @@ pub fn decode_commands_3d(bytes: &[u8]) -> Result<Vec<RecordedCommand3d>, Physic
             },
             3 => RecordedCommand3d::SetTransform {
                 body_id: read_body_id(&mut r)?,
-                position: read_vec3(&mut r)?,
+                position: read_pos3(&mut r)?,
                 rotation: read_quat(&mut r)?,
             },
             4 => RecordedCommand3d::SetKinematicTarget {
                 body_id: read_body_id(&mut r)?,
-                position: read_vec3(&mut r)?,
+                position: read_pos3(&mut r)?,
                 rotation: read_quat(&mut r)?,
             },
             5 => RecordedCommand3d::SetVelocity {
@@ -355,7 +376,7 @@ pub fn decode_commands_3d(bytes: &[u8]) -> Result<Vec<RecordedCommand3d>, Physic
             9 => RecordedCommand3d::ApplyForceAtPoint {
                 body_id: read_body_id(&mut r)?,
                 force: read_vec3(&mut r)?,
-                point: read_vec3(&mut r)?,
+                point: read_pos3(&mut r)?,
             },
             10 => RecordedCommand3d::ApplyImpulse {
                 body_id: read_body_id(&mut r)?,
@@ -364,7 +385,7 @@ pub fn decode_commands_3d(bytes: &[u8]) -> Result<Vec<RecordedCommand3d>, Physic
             11 => RecordedCommand3d::ApplyImpulseAtPoint {
                 body_id: read_body_id(&mut r)?,
                 impulse: read_vec3(&mut r)?,
-                point: read_vec3(&mut r)?,
+                point: read_pos3(&mut r)?,
             },
             12 => RecordedCommand3d::ApplyTorque {
                 body_id: read_body_id(&mut r)?,
@@ -399,7 +420,38 @@ pub fn decode_commands_3d(bytes: &[u8]) -> Result<Vec<RecordedCommand3d>, Physic
     Ok(cmds)
 }
 
+/// Encodes a slice of `f32` 3D replay commands into a canonical binary payload.
+///
+/// # Errors
+///
+/// Returns [`PhysicsError::CapacityExceeded`] if counts, payload size, or encoded length exceed
+/// per-frame limits, or [`PhysicsError::NonFinite`] / [`PhysicsError::InvalidParameter`] on
+/// invalid descriptors.
+pub fn encode_commands_3d(
+    commands: &[RecordedCommand3d],
+    out: &mut Vec<u8>,
+) -> Result<(), PhysicsError> {
+    encode_commands_3d_core(commands, out)
+}
+
+/// Validates and decodes a canonical binary `f32` 3D command payload.
+///
+/// # Errors
+///
+/// Returns [`PhysicsError::BinaryLimitExceeded`] if `bytes.len() > MAX_COMMAND_BYTES_PER_FRAME`,
+/// [`PhysicsError::BinarySchema`] on unsupported schema version,
+/// [`PhysicsError::CapacityExceeded`] on excessive counts, or [`PhysicsError::BinaryMalformed`] /
+/// [`PhysicsError::NonFinite`] on corrupt wire data.
+pub fn decode_commands_3d(bytes: &[u8]) -> Result<Vec<RecordedCommand3d>, PhysicsError> {
+    decode_commands_3d_core(bytes)
+}
+
 /// Deterministically applies a slice of [`RecordedCommand3d`] to `world`.
+///
+/// # Errors
+///
+/// Returns the first world mutation error encountered and atomically rolls `world` back to its
+/// prior snapshot.
 pub fn apply_commands_3d(
     world: &mut World3d,
     commands: &[RecordedCommand3d],
@@ -412,6 +464,11 @@ pub fn apply_commands_3d(
 ///
 /// Atomic: if any command or shape attachment fails, `world` is rolled back bit-for-bit
 /// to its snapshot prior to the batch.
+///
+/// # Errors
+///
+/// Returns the first error raised by any world mutation or `custom_handler`, leaving `world`
+/// restored to its pre-batch snapshot.
 pub fn apply_commands_3d_with_custom<F>(
     world: &mut World3d,
     commands: &[RecordedCommand3d],
@@ -420,17 +477,82 @@ pub fn apply_commands_3d_with_custom<F>(
 where
     F: FnMut(&mut World3d, u32, &[u8]) -> Result<(), PhysicsError>,
 {
+    apply_commands_3d_core_with_custom(world, commands, custom_handler)
+}
+
+/// Encodes a slice of hybrid `f64` 3D replay commands into a canonical binary payload.
+///
+/// # Errors
+///
+/// Same as [`encode_commands_3d`].
+#[cfg(feature = "f64-world")]
+pub fn encode_commands_3d_f64(
+    commands: &[RecordedCommand3dF64],
+    out: &mut Vec<u8>,
+) -> Result<(), PhysicsError> {
+    encode_commands_3d_core(commands, out)
+}
+
+/// Validates and decodes a canonical binary `f64` 3D command payload.
+///
+/// # Errors
+///
+/// Same as [`decode_commands_3d`].
+#[cfg(feature = "f64-world")]
+pub fn decode_commands_3d_f64(bytes: &[u8]) -> Result<Vec<RecordedCommand3dF64>, PhysicsError> {
+    decode_commands_3d_core(bytes)
+}
+
+/// Deterministically applies a slice of [`RecordedCommand3dF64`] to `world`.
+///
+/// # Errors
+///
+/// Same as [`apply_commands_3d`].
+#[cfg(feature = "f64-world")]
+pub fn apply_commands_3d_f64(
+    world: &mut World3dF64,
+    commands: &[RecordedCommand3dF64],
+) -> Result<(), PhysicsError> {
+    apply_commands_3d_f64_with_custom(world, commands, |_, _, _| Ok(()))
+}
+
+/// Deterministically applies [`RecordedCommand3dF64`] to `world`, forwarding
+/// [`RecordedCommand3d::Custom`] payloads to `custom_handler`.
+///
+/// # Errors
+///
+/// Same as [`apply_commands_3d_with_custom`].
+#[cfg(feature = "f64-world")]
+pub fn apply_commands_3d_f64_with_custom<F>(
+    world: &mut World3dF64,
+    commands: &[RecordedCommand3dF64],
+    custom_handler: F,
+) -> Result<(), PhysicsError>
+where
+    F: FnMut(&mut World3dF64, u32, &[u8]) -> Result<(), PhysicsError>,
+{
+    apply_commands_3d_core_with_custom(world, commands, custom_handler)
+}
+
+fn apply_commands_3d_core_with_custom<P: WorldPos3, F>(
+    world: &mut World3dCore<P>,
+    commands: &[RecordedCommand3d<P>],
+    custom_handler: F,
+) -> Result<(), PhysicsError>
+where
+    F: FnMut(&mut World3dCore<P>, u32, &[u8]) -> Result<(), PhysicsError>,
+{
     if commands.is_empty() {
         return Ok(());
     }
-    world.try_sync_transaction(|world| run_commands_3d(world, commands, custom_handler))
+    world.try_sync_transaction(|world| run_commands_3d_core(world, commands, custom_handler))
 }
 
 // The caller owns the transaction for the whole batch, recording step or seek.
-pub(super) fn run_commands_3d(
-    world: &mut World3d,
-    commands: &[RecordedCommand3d],
-    mut custom_handler: impl FnMut(&mut World3d, u32, &[u8]) -> Result<(), PhysicsError>,
+pub(super) fn run_commands_3d_core<P: WorldPos3>(
+    world: &mut World3dCore<P>,
+    commands: &[RecordedCommand3d<P>],
+    mut custom_handler: impl FnMut(&mut World3dCore<P>, u32, &[u8]) -> Result<(), PhysicsError>,
 ) -> Result<(), PhysicsError> {
     for cmd in commands {
         match cmd {

@@ -1,20 +1,25 @@
 use super::super::{
-    body_type_from_u8, body_type_to_u8, read_body_id, read_bool, read_opt_f32, write_body_id,
-    write_bool, write_opt_f32,
+    body_type_from_u8, body_type_to_u8, combine_rule_from_u8, combine_rule_to_u8, read_body_id,
+    read_bool, read_opt_f32, write_body_id, write_bool, write_opt_f32,
 };
 use alloc::{sync::Arc, vec::Vec};
 use baryx_3d::{
-    AngularMotor3d, AngularMotorSpring3d, BodyDesc3d, Box3d, Capsule3d, CoefficientCombineRule,
-    CollisionFilter, ConvexHull3d, Cylinder3d, DVec3, EmptyShape3d, GearJoint3d, HalfSpace3d,
-    JointAxis3d, JointDesc3d, JointDrive3d, JointFrame3d, JointKind3d, LockedAxes3d,
-    OffsetCenterOfMassShape3d, PathConstraint3d, PathId, PathMotor3d, PathRotationMode3d,
-    PulleyJoint3d, Quat, RackAndPinionJoint3d, ScaledShape3d, Shape3d, ShapeDesc3d, Sphere3d,
-    SwingTwistJoint3d, TaperedCapsule3d, TaperedCylinder3d, Transform3, Vec3,
+    AngularMotor3d, AngularMotorSpring3d, BodyDesc3d, Box3d, Capsule3d, CollisionFilter,
+    ConvexHull3d, Cylinder3d, DVec3, EmptyShape3d, GearJoint3d, HalfSpace3d, JointAxis3d,
+    JointDesc3d, JointDrive3d, JointFrame3d, JointKind3d, LockedAxes3d, OffsetCenterOfMassShape3d,
+    PathConstraint3d, PathId, PathMotor3d, PathRotationMode3d, PulleyJoint3d, Quat,
+    RackAndPinionJoint3d, ScaledShape3d, Shape3d, ShapeDesc3d, Sphere3d, SwingTwistJoint3d,
+    TaperedCapsule3d, TaperedCylinder3d, Transform3, Vec3, WorldPos3,
 };
 use baryx_foundation::binary::{BinaryReader, BinaryWriter};
 use baryx_foundation::error::PhysicsError;
 
 const MAX_HULL_POINTS: usize = 2048;
+
+#[inline]
+pub(super) const fn is_f64_pos3<P: WorldPos3>() -> bool {
+    core::mem::size_of::<P>() == core::mem::size_of::<DVec3>()
+}
 
 pub(super) fn write_vec3(w: &mut BinaryWriter<'_>, v: Vec3) -> Result<(), PhysicsError> {
     w.finite_f32(v.x)?;
@@ -38,6 +43,22 @@ fn read_dvec3(r: &mut BinaryReader<'_>) -> Result<DVec3, PhysicsError> {
         r.finite_f64()?,
         r.finite_f64()?,
     ))
+}
+
+pub(super) fn write_pos3<P: WorldPos3>(w: &mut BinaryWriter<'_>, p: P) -> Result<(), PhysicsError> {
+    if is_f64_pos3::<P>() {
+        write_dvec3(w, p.to_dvec3())
+    } else {
+        write_vec3(w, p.sub_to_f32(P::default()))
+    }
+}
+
+pub(super) fn read_pos3<P: WorldPos3>(r: &mut BinaryReader<'_>) -> Result<P, PhysicsError> {
+    if is_f64_pos3::<P>() {
+        Ok(P::from_dvec3(read_dvec3(r)?))
+    } else {
+        Ok(P::from_dvec3(read_vec3(r)?.to_dvec3()))
+    }
 }
 
 pub(super) fn write_quat(w: &mut BinaryWriter<'_>, q: Quat) -> Result<(), PhysicsError> {
@@ -68,30 +89,15 @@ fn read_tf3(r: &mut BinaryReader<'_>) -> Result<Transform3, PhysicsError> {
     })
 }
 
-fn combine_rule_to_u8(r: CoefficientCombineRule) -> u8 {
-    r as u8
-}
-
-fn combine_rule_from_u8(v: u8) -> Result<CoefficientCombineRule, PhysicsError> {
-    match v {
-        0 => Ok(CoefficientCombineRule::Average),
-        1 => Ok(CoefficientCombineRule::Min),
-        2 => Ok(CoefficientCombineRule::Multiply),
-        3 => Ok(CoefficientCombineRule::Max),
-        4 => Ok(CoefficientCombineRule::GeometricMean),
-        _ => Err(PhysicsError::BinaryMalformed),
-    }
-}
-
-pub(super) fn write_body_desc_3d(
+pub(super) fn write_body_desc_3d<P: WorldPos3>(
     w: &mut BinaryWriter<'_>,
-    d: &BodyDesc3d,
+    d: &BodyDesc3d<P>,
 ) -> Result<(), PhysicsError> {
     w.u8(d.locked_axes.0)?;
     w.u32(d.extra_substeps)?;
     w.u32(d.extra_solver_iterations)?;
     w.u8(body_type_to_u8(d.body_type))?;
-    write_vec3(w, d.position)?;
+    write_pos3(w, d.position)?;
     write_quat(w, d.rotation)?;
     write_vec3(w, d.linear_velocity)?;
     write_vec3(w, d.angular_velocity)?;
@@ -105,13 +111,15 @@ pub(super) fn write_body_desc_3d(
     w.u64(d.user_data)
 }
 
-pub(super) fn read_body_desc_3d(r: &mut BinaryReader<'_>) -> Result<BodyDesc3d, PhysicsError> {
-    let mut d = BodyDesc3d::default();
+pub(super) fn read_body_desc_3d<P: WorldPos3>(
+    r: &mut BinaryReader<'_>,
+) -> Result<BodyDesc3d<P>, PhysicsError> {
+    let mut d = BodyDesc3d::<P>::default();
     d.locked_axes = LockedAxes3d(r.u8()?);
     d.extra_substeps = r.u32()?;
     d.extra_solver_iterations = r.u32()?;
     d.body_type = body_type_from_u8(r.u8()?)?;
-    d.position = read_vec3(r)?;
+    d.position = read_pos3(r)?;
     d.rotation = read_quat(r)?;
     d.linear_velocity = read_vec3(r)?;
     d.angular_velocity = read_vec3(r)?;

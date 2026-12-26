@@ -105,6 +105,12 @@ pub struct ShapeDesc2d {
     pub friction: f32,
     /// Restitution (bounciness in `[0.0, 1.0]`, default `0.0`).
     pub restitution: f32,
+    /// Optional per-shape friction combine rule (`None` defaults to
+    /// [`CoefficientCombineRule::DEFAULT_FRICTION`], i.e. `GeometricMean`).
+    pub friction_combine_rule: Option<CoefficientCombineRule>,
+    /// Optional per-shape restitution combine rule (`None` defaults to
+    /// [`CoefficientCombineRule::DEFAULT_RESTITUTION`], i.e. `Max`).
+    pub restitution_combine_rule: Option<CoefficientCombineRule>,
     /// Rolling resistance coefficient (`>= 0.0`, default `0.0`).
     pub rolling_resistance: f32,
     /// Conveyor surface tangent speed (m/s, default `0.0`).
@@ -130,6 +136,8 @@ impl ShapeDesc2d {
             density: 1.0,
             friction: 0.6,
             restitution: 0.0,
+            friction_combine_rule: None,
+            restitution_combine_rule: None,
             rolling_resistance: 0.0,
             tangent_speed: 0.0,
             filter: CollisionFilter::ALL,

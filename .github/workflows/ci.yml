@@ -88,6 +88,14 @@ jobs:
       - name: Run documentation tests
         run: cargo test --locked --workspace --doc --all-features
 
+      - name: Check root baryx narrow feature combinations
+        run: |
+          cargo check --locked -p baryx --no-default-features
+          cargo check --locked -p baryx
+          cargo check --locked -p baryx --no-default-features --features 2d
+          cargo check --locked -p baryx --no-default-features --features 3d
+          cargo check --locked -p baryx --no-default-features --features "character,2d"
+
       - name: Check auxiliary workspaces
         run: |
           cargo nextest run --locked --manifest-path tools/solver-lab/Cargo.toml --config-file .config/nextest.toml --profile ci

@@ -17,17 +17,15 @@ const OUTPUTS: u32 = u32::from_le_bytes(*b"OUTP");
 const SHAPETABLE: u32 = u32::from_le_bytes(*b"SHAP");
 const STATE: u32 = u32::from_le_bytes(*b"STAT");
 const EXTENSIONS: u32 = 0x5458_4545;
-trait BinaryKind {
-    const KIND: WorldKind;
+#[inline]
+const fn world_kind<P: WorldPos3>() -> WorldKind {
+    if P::DOUBLE {
+        WorldKind::World3dF64
+    } else {
+        WorldKind::World3d
+    }
 }
 type BinarySleepDirectory<P> = Arc<Vec<Option<Arc<SleepingIslandSlab3d<P>>>>>;
-impl BinaryKind for Vec3 {
-    const KIND: WorldKind = WorldKind::World3d;
-}
-#[cfg(feature = "f64-world")]
-impl BinaryKind for DVec3 {
-    const KIND: WorldKind = WorldKind::World3dF64;
-}
 
 pub(super) fn flag(r: &mut BinaryReader<'_>) -> Res<bool> {
     match r.u8()? {
@@ -617,8 +615,7 @@ fn capabilities<P: WorldPos3>(s: &State<P>, extensions: bool) -> u32 {
     }
     flags
 }
-#[allow(private_bounds)]
-impl<P: WorldPos3 + BinaryKind> World3dCore<P> {
+impl<P: WorldPos3> World3dCore<P> {
     /// Encode BARYXWLD v1. SIMD dispatch is local to each peer and encoded as Auto.
     pub fn encode_binary_state(&self, out: &mut Vec<u8>) -> Res {
         self.encode_binary_state_with_registry(out, &CustomConstraintRegistry3d::new())
@@ -650,7 +647,7 @@ impl<P: WorldPos3 + BinaryKind> World3dCore<P> {
         append_section(&mut payload, SHAPETABLE, 1, &table.bytes()?)?;
         append_section(&mut payload, OUTPUTS, 1, &outputs::encode(self)?)?;
         append_section(&mut payload, EXTENSIONS, 1, &extensions::encode(self)?)?;
-        encode_frame(out, P::KIND, caps, &payload)
+        encode_frame(out, world_kind::<P>(), caps, &payload)
     }
     /// Atomically install a complete world under default defensive [`BinaryLimits`].
     ///
@@ -725,7 +722,7 @@ impl<P: WorldPos3 + BinaryKind> World3dCore<P> {
     ) -> Res {
         let _guard = DeterministicFpGuard::enter();
         let mut budget = BinaryBudget::new(limits);
-        let frame = decode_frame_with_budget(bytes, P::KIND, &mut budget)?;
+        let frame = decode_frame_with_budget(bytes, world_kind::<P>(), &mut budget)?;
         let caps = frame.required_capabilities;
         let supported =
             capability::EXTENSIONS | capability::STREAMING_CHUNKS | capability::CUSTOM_CONSTRAINTS;

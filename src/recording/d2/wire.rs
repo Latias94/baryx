@@ -1,6 +1,6 @@
 use super::super::{
-    body_type_from_u8, body_type_to_u8, read_body_id, read_bool, read_opt_f32, write_body_id,
-    write_bool, write_opt_f32,
+    body_type_from_u8, body_type_to_u8, read_body_id, read_bool, read_opt_combine_rule,
+    read_opt_f32, write_body_id, write_bool, write_opt_combine_rule, write_opt_f32,
 };
 use alloc::sync::Arc;
 use baryx_2d::{
@@ -205,6 +205,8 @@ pub(super) fn write_shape_desc_2d(
     w.finite_f32(d.density)?;
     w.finite_f32(d.friction)?;
     w.finite_f32(d.restitution)?;
+    write_opt_combine_rule(w, d.friction_combine_rule)?;
+    write_opt_combine_rule(w, d.restitution_combine_rule)?;
     w.finite_f32(d.rolling_resistance)?;
     w.finite_f32(d.tangent_speed)?;
     w.u32(d.filter.memberships)?;
@@ -221,6 +223,8 @@ pub(super) fn read_shape_desc_2d(r: &mut BinaryReader<'_>) -> Result<ShapeDesc2d
     let density = r.finite_f32()?;
     let friction = r.finite_f32()?;
     let restitution = r.finite_f32()?;
+    let friction_combine_rule = read_opt_combine_rule(r)?;
+    let restitution_combine_rule = read_opt_combine_rule(r)?;
     let rolling_resistance = r.finite_f32()?;
     let tangent_speed = r.finite_f32()?;
     let memberships = r.u32()?;
@@ -235,6 +239,8 @@ pub(super) fn read_shape_desc_2d(r: &mut BinaryReader<'_>) -> Result<ShapeDesc2d
         density,
         friction,
         restitution,
+        friction_combine_rule,
+        restitution_combine_rule,
         rolling_resistance,
         tangent_speed,
         filter: CollisionFilter {

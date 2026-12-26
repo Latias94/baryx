@@ -143,6 +143,11 @@ impl<P> Pools<P> {
     }
 }
 impl<P: WorldPos3> World3dCore<P> {
+    /// Returns the number of currently registered world extensions.
+    #[inline]
+    pub fn extension_count(&self) -> usize {
+        self.extensions.len()
+    }
     /// Install a uniquely identified, versioned extension in canonical ID order.
     pub fn register_extension(&mut self, e: Box<dyn WorldExtension + Send + Sync>) -> Res {
         if self
