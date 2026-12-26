@@ -381,7 +381,7 @@ fn layer2_multibody_ik_and_closed_loop_attachment_oracle() {
             IkTarget3d::position(
                 left_hand,
                 Vec3::ZERO,
-                lh_pose.p + Vec3::new(0.05, 0.1, 0.15),
+                bind_poses(&asset, origin)[left_hand].p + Vec3::new(0.05, 0.1, 0.15),
             ),
             IkSettings3d::default(),
             &mut ik_local,
@@ -1022,6 +1022,9 @@ fn layer4_dual_space_physics_control_hit_reaction_partial_and_detach() {
             .unwrap();
         for _ in 0..6 {
             pool.step(&mut world, DT).unwrap();
+            if !world.broken_joints().is_empty() {
+                assert_eq!(pool.is_limb_detached(slot, 5), Some(true));
+            }
         }
         assert_eq!(
             pool.is_limb_detached(slot, 5),

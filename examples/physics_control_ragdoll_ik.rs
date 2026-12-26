@@ -103,10 +103,16 @@ fn main() -> Result<(), PhysicsError> {
     baton_shape.density = 120.0;
     world.attach_shape(baton, baton_shape)?;
 
+    let grip_in_link = Vec3::new(0.0, -0.10, 0.0);
+    let grip_in_bone = asset.bones()[5]
+        .joint
+        .ok_or(PhysicsError::InvalidParameter)?
+        .child_frame
+        .transform_point(grip_in_link);
     let left_grip = ClosedLoopJoint3d::spherical(
         ClosedLoopEndpoint3d::ArticulationLink {
             link: art.link_ids()[5],
-            local_anchor: Vec3::new(0.0, -0.10, 0.0),
+            local_anchor: grip_in_link,
             local_rot: Quat::IDENTITY,
         },
         ClosedLoopEndpoint3d::RigidBody {
@@ -177,7 +183,7 @@ fn main() -> Result<(), PhysicsError> {
         let reach = Vec3::new(-0.26, 1.08 + 0.08 * sin(phase), 0.30 + 0.05 * cos(phase));
         let res = art.solve_ik(
             &world,
-            IkTarget3d::position(5, Vec3::new(0.0, -0.10, 0.0), reach),
+            IkTarget3d::position(5, grip_in_bone, reach),
             IkSettings3d {
                 max_iterations: 16,
                 ..Default::default()

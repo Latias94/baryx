@@ -675,6 +675,8 @@ pub(crate) struct SlotState {
     bone_count: usize,
     words: Box<[AtomicU32]>,
     bone_modes: Box<[AtomicU32]>,
+    sweep_tick: [AtomicU32; 3],
+    sweep_velocities: Box<[[AtomicU32; 6]]>,
     detached: Box<[AtomicU32]>,
     live_joints: Box<[AtomicU32]>,
     joint_count: usize,
@@ -712,6 +714,8 @@ impl SlotState {
             bone_count,
             words,
             bone_modes,
+            sweep_tick: Default::default(),
+            sweep_velocities: (0..bone_count).map(|_| Default::default()).collect(),
             detached,
             live_joints,
             joint_count: joints.len(),
@@ -809,10 +813,12 @@ impl SlotState {
         seen_joint_indices: &mut Vec<u32>,
     ) -> Res {
         let guard = write.then(|| self.lock());
+        let mut has_kinematic = false;
         for bone in 0..self.bone_count {
             let mode_words = take_words(bytes)?;
             let parsed = RagdollMode::from_words(mode_words);
             check(parsed.validated()?.words() == mode_words)?;
+            has_kinematic |= parsed == RagdollMode::Kinematic;
             if slot_mode == RagdollMode::Parked {
                 check(parsed == RagdollMode::Parked)?;
             } else {
@@ -867,8 +873,28 @@ impl SlotState {
             guard.set_hit_reaction(hit);
         }
         let control_mode = take_u32(bytes)?;
-        check(control_mode <= 1)?;
-        if control_mode == 1 {
+        // Bit 0 is the original control payload. Bit 1 adds an optional sweep,
+        // so frames written before velocity caching still decode unchanged.
+        check(control_mode <= 3)?;
+        if control_mode & 2 != 0 {
+            check(has_kinematic)?;
+            let [lo, hi] = take_array::<2>(bytes)?;
+            if let Some(g) = &guard {
+                g.set_sweep_tick(Some(u64::from(lo) | (u64::from(hi) << 32)));
+            }
+            for velocity in &self.sweep_velocities {
+                let words = take_array::<6>(bytes)?;
+                finite(words.iter().all(|&w| f32::from_bits(w).is_finite()))?;
+                if write {
+                    for (dst, word) in velocity.iter().zip(words) {
+                        dst.store(word, Ordering::Relaxed);
+                    }
+                }
+            }
+        } else if let Some(g) = &guard {
+            g.set_sweep_tick(None);
+        }
+        if control_mode & 1 != 0 {
             self.control.decode(bytes, write, true, is_f64)?;
         } else if write {
             self.control.reset_to_default();
@@ -948,6 +974,41 @@ impl StateGuard<'_> {
             dst.store(word, Ordering::SeqCst);
         }
         self.0.mode_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn sweep_tick(&self) -> Option<u64> {
+        let [valid, lo, hi] = self
+            .0
+            .sweep_tick
+            .each_ref()
+            .map(|v| v.load(Ordering::Relaxed));
+        (valid != 0).then_some(u64::from(lo) | (u64::from(hi) << 32))
+    }
+
+    pub(crate) fn set_sweep_tick(&self, tick: Option<u64>) {
+        for (dst, word) in self.0.sweep_tick.iter().zip(tick_words(tick)) {
+            dst.store(word, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn set_sweep(&self, i: usize, (v, w): (Vec3, Vec3)) {
+        for (dst, f) in self.0.sweep_velocities[i]
+            .iter()
+            .zip([v.x, v.y, v.z, w.x, w.y, w.z])
+        {
+            dst.store(f.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn sweep(&self, i: usize, tick: u64) -> Option<(Vec3, Vec3)> {
+        let driven = self.sweep_tick()?;
+        if tick.wrapping_sub(driven) > 1 {
+            return None;
+        }
+        let [x, y, z, a, b, c] = self.0.sweep_velocities[i]
+            .each_ref()
+            .map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+        Some((Vec3::new(x, y, z), Vec3::new(a, b, c)))
     }
 
     pub(crate) fn set_mode(&self, mode: RagdollMode) {
@@ -1039,11 +1100,18 @@ impl StateGuard<'_> {
         for word in &self.0.hit_reaction {
             write(word.load(Ordering::Relaxed));
         }
-        if self.0.control.has_control_payload() {
-            write(1);
+        let payload = self.0.control.has_control_payload();
+        let sweep = self.sweep_tick();
+        write(u32::from(payload) | (u32::from(sweep.is_some()) << 1));
+        if let Some(tick) = sweep {
+            write(tick as u32);
+            write((tick >> 32) as u32);
+            for word in self.0.sweep_velocities.iter().flatten() {
+                write(word.load(Ordering::Relaxed));
+            }
+        }
+        if payload {
             self.0.control.visit(write);
-        } else {
-            write(0);
         }
     }
 }

@@ -20,9 +20,9 @@ use crate::math::{Res, check, finite, rotation, rotvec, timestep};
 pub struct WorldSpaceControl3d {
     /// Bone index controlled in world space (typically `0` for pelvis or `2` for chest).
     pub bone_index: usize,
-    /// Per-axis world linear spring stiffness in N/m (`>= 0.0`).
+    /// Per-axis target-frame linear spring stiffness in N/m (`>= 0.0`).
     pub linear_stiffness: Vec3,
-    /// Per-axis world linear viscous damping in N s/m (`>= 0.0`).
+    /// Per-axis target-frame linear viscous damping in N s/m (`>= 0.0`).
     pub linear_damping: Vec3,
     /// Maximum world-space linear force in N (`0.0` disables linear force).
     pub max_force: f32,
@@ -53,7 +53,7 @@ impl WorldSpaceControl3d {
             angular_stiffness: 900.0,
             angular_damping: 70.0,
             max_torque: 1200.0,
-            gravity_support: 0.0,
+            gravity_support: 1.0,
         }
     }
 
@@ -91,45 +91,95 @@ impl WorldSpaceControl3d {
         Ok(self)
     }
 
-    /// Evaluates clamped `(world_force, world_torque)` driving `(current_pos, current_rot)`
-    /// toward `(target_pos, target_rot)` with optional gravity support.
+    /// Solve at the bone origin. Project both the errors and the full spatial
+    /// inverse mass into the target frame, retaining translation/rotation coupling.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn evaluate<P: WorldPos3>(
+    pub(crate) fn solve<P: WorldPos3>(
         self,
-        current_pose: BodyPose3d<P>,
-        current_lin_vel: Vec3,
-        current_ang_vel: Vec3,
-        target_pose: BodyPose3d<P>,
-        target_lin_vel: Vec3,
-        target_ang_vel: Vec3,
-        gravity: Vec3,
+        world: &mut World3dCore<P>,
+        endpoint: ClosedLoopEndpoint3d,
+        target: BodyPose3d<P>,
+        target_v: Vec3,
+        target_w: Vec3,
         total_mass: f32,
-        relax_scale: f32,
-    ) -> (Vec3, Vec3) {
-        let pos_err = target_pose.p.sub_to_f32(current_pose.p);
-        let vel_err = target_lin_vel - current_lin_vel;
-        let damp_scale = max_f32(0.25, relax_scale);
-        let mut force = Vec3::new(
-            pos_err.x * self.linear_stiffness.x * relax_scale
-                + vel_err.x * self.linear_damping.x * damp_scale,
-            pos_err.y * self.linear_stiffness.y * relax_scale
-                + vel_err.y * self.linear_damping.y * damp_scale,
-            pos_err.z * self.linear_stiffness.z * relax_scale
-                + vel_err.z * self.linear_damping.z * damp_scale,
-        );
-        if self.gravity_support > 0.0 {
-            force -= gravity * (total_mass * self.gravity_support);
+        relax: f32,
+        dt: f32,
+    ) -> Res<Vec3> {
+        let (pose, v, w, dynamic) = endpoint.world_state(world)?;
+        let support = -world.gravity() * (total_mass * self.gravity_support * dt);
+        let err = [
+            target.p.sub_to_f32(pose.p),
+            rotvec(target.q * pose.q.conjugate()),
+        ];
+        let speed = [target_v - v, target_w - w];
+        if err == [Vec3::ZERO; 2] && speed == [Vec3::ZERO; 2] && support == Vec3::ZERO {
+            return Ok(Vec3::ZERO);
         }
-        force = clamp_vec3_len(force, self.max_force);
-
-        let rot_err = rotvec(target_pose.q * current_pose.q.conjugate());
-        let ang_err = target_ang_vel - current_ang_vel;
-        let torque = clamp_vec3_len(
-            rot_err * (self.angular_stiffness * relax_scale)
-                + ang_err * (self.angular_damping * damp_scale),
-            self.max_torque,
-        );
-        (force.flush_subnormal(), torque.flush_subnormal())
+        let response = endpoint.spatial_response(world, pose.p, dynamic)?;
+        let basis = [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| target.q.rotate(axis));
+        let k = [
+            self.linear_stiffness.x,
+            self.linear_stiffness.y,
+            self.linear_stiffness.z,
+            self.angular_stiffness,
+            self.angular_stiffness,
+            self.angular_stiffness,
+        ];
+        let c = [
+            self.linear_damping.x,
+            self.linear_damping.y,
+            self.linear_damping.z,
+            self.angular_damping,
+            self.angular_damping,
+            self.angular_damping,
+        ];
+        let limits = [self.max_force, self.max_torque];
+        let h = dt as f64;
+        let mut a = [[0.0; 6]; 6];
+        let mut rhs = [0.0; 6];
+        let mut enabled = [false; 6];
+        for i in 0..6 {
+            let block = i / 3;
+            let axis = basis[i % 3];
+            let stiffness = k[i] as f64 * relax as f64;
+            let s = c[i] as f64 * max_f32(0.25, relax) as f64 + h * stiffness;
+            if limits[block] == 0.0 || s == 0.0 {
+                // Eliminate disabled rows, including their off-diagonal terms.
+                a[i][i] = 1.0;
+                continue;
+            }
+            enabled[i] = true;
+            rhs[i] = axis.dot(speed[block]) as f64 + stiffness / s * axis.dot(err[block]) as f64;
+            for j in 0..=i {
+                if !enabled[j] {
+                    continue;
+                }
+                let other = basis[j % 3];
+                let mut value = 0.0;
+                for (u, x) in [axis.x, axis.y, axis.z].into_iter().enumerate() {
+                    for (v, y) in [other.x, other.y, other.z].into_iter().enumerate() {
+                        value += x as f64 * response[3 * block + u][3 * (j / 3) + v] * y as f64;
+                    }
+                }
+                a[i][j] = value;
+                a[j][i] = value;
+            }
+            a[i][i] += 1.0 / (h * s);
+        }
+        let p = solve_spd(a, rhs).ok_or(PhysicsError::InvalidParameter)?;
+        let impulse = |i: usize| {
+            target
+                .q
+                .rotate(Vec3::new(p[i] as f32, p[i + 1] as f32, p[i + 2] as f32))
+        };
+        // Reserve the weight budget first. Apply this part as a sustained load
+        // over the same substeps as gravity, avoiding a split-impulse drift.
+        let support = clamp_vec3_len(support, self.max_force * dt);
+        let lin =
+            (clamp_vec3_len(impulse(0) + support, self.max_force * dt) - support).flush_subnormal();
+        let ang = clamp_vec3_len(impulse(3), self.max_torque * dt).flush_subnormal();
+        endpoint.apply_impulse(world, pose.p, lin, ang, dynamic)?;
+        Ok((support * (1.0 / dt)).flush_subnormal())
     }
 }
 

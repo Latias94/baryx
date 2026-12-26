@@ -375,6 +375,18 @@ pub struct BodyPose3d<P = Vec3> {
     pub q: Quat,
 }
 impl<P: WorldPos3> World3dCore<P> {
+    /// Retire a registered extension and its owner validator together. Existing
+    /// snapshots require the same extension topology to be restored.
+    pub fn unregister_extension(&mut self, id: u32) -> Res {
+        let index = self
+            .extensions
+            .binary_search_by_key(&id, |e| e.extension_id())
+            .map_err(|_| PhysicsError::InvalidHandle)?;
+        self.extensions.remove(index);
+        self.owner_checks.remove(index);
+        Ok(())
+    }
+
     /// Empty world with Earth gravity along negative Y.
     pub fn new() -> Self {
         Self::default()

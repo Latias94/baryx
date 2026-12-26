@@ -179,6 +179,7 @@ pub(super) struct Trees<P> {
     graph: ConstraintGraph,
     bounds: Option<Box<contact::LinkBounds>>,
     targets: Vec<[f64; 6]>,
+    previous_drives: Vec<Option<Drive>>,
     pub steps: u32,
     pub h: f32,
     pub pairs_emitted: usize,
@@ -471,9 +472,20 @@ impl<P: WorldPos3> World3dCore<P> {
         id: ArticulationId,
         targets: impl IntoIterator<Item = Res<Option<Drive>>>,
     ) -> Res {
-        let e = self.s.trees.get_mut(id)?;
+        let trees = &mut self.s.trees;
+        let index = trees.index(id)?;
+        let e = &mut trees.entries[index];
+        let previous = &mut trees.previous_drives;
+        previous.clear();
+        previous.extend(e.tree.links[1..].iter().map(|link| link.joint.drive()));
         e.tree.set_targets(targets)?;
-        e.wake();
+        if previous
+            .iter()
+            .copied()
+            .ne(e.tree.links[1..].iter().map(|link| link.joint.drive()))
+        {
+            e.wake();
+        }
         Ok(())
     }
 
