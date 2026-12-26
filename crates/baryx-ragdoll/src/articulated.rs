@@ -8,7 +8,7 @@ use baryx_3d::{
 use baryx_foundation::hash::CanonicalHasher;
 use baryx_foundation::math::{Mat3, SymMat3, abs_f32, flush_subnormal_f32};
 
-use crate::control::{HitReactionBlend3d, PhysicsControlSettings3d};
+use crate::control::{ClosedLoopEndpoint3d, HitReactionBlend3d, PhysicsControlSettings3d};
 use crate::math::{
     Res, check, clamp_angle, compose, finite, read_poses, rotation, timestep, transform,
     validate_position,
@@ -30,6 +30,7 @@ pub struct ArticulatedRagdoll3d {
     shadow: ArticulationTree,
     rollback_tree: ArticulationTree,
     tau_scratch: Vec<f32>,
+    support: Vec<Vec3>,
     state: Arc<ArticulatedControlState>,
 }
 
@@ -192,8 +193,10 @@ impl ArticulatedRagdoll3d {
                 }))?;
                 Ok((id, links))
             })?;
+        let support = vec![Vec3::ZERO; bones.len()];
         Ok(Self {
             asset,
+            support,
             id,
             links,
             bone_in_link,
@@ -283,12 +286,15 @@ impl ArticulatedRagdoll3d {
                 .q
                 .rotate(self.asset.mass_properties()[bone_index].center),
         );
-        world.apply_articulation_link_impulse(
-            self.links[bone_index],
-            com_world,
-            impulse.flush_subnormal(),
-            Vec3::ZERO,
-        )?;
+        let impulse = impulse.flush_subnormal();
+        if impulse != Vec3::ZERO {
+            world.apply_articulation_link_impulse(
+                self.links[bone_index],
+                com_world,
+                impulse,
+                Vec3::ZERO,
+            )?;
+        }
         self.state.lock().set_hit_reaction(hit);
         Ok(())
     }
@@ -326,19 +332,47 @@ impl ArticulatedRagdoll3d {
         self.shadow.dof_count()
     }
 
+    /// The target point is local to the bone, and the desired world orientation
+    /// is that of the bone. For large worlds see [Self::solve_ik_relative_to].
     /// Solves Damped Least-Squares multibody IK on the articulated skeleton and writes the
     /// resulting parent-local bone poses into `out_local_poses` (ready for [`Self::set_active_target`]).
     pub fn solve_ik<P: WorldPos3>(
         &mut self,
         world: &World3dCore<P>,
+        target: IkTarget3d,
+        settings: IkSettings3d,
+        out_local_poses: &mut [Transform3],
+    ) -> Res<IkResult3d> {
+        self.solve_ik_relative_to(world, P::default(), target, settings, out_local_poses)
+    }
+
+    /// As [Self::solve_ik], with target position and output root translation
+    /// relative to a precise world origin. The point and orientation refer to
+    /// the bone frame, independent of how the inboard pivot was authored.
+    pub fn solve_ik_relative_to<P: WorldPos3>(
+        &mut self,
+        world: &World3dCore<P>,
+        origin: P,
         mut target: IkTarget3d,
         mut settings: IkSettings3d,
         out_local_poses: &mut [Transform3],
     ) -> Res<IkResult3d> {
         check(out_local_poses.len() == self.links.len())?;
+        validate_position(origin)?;
+        let bone = *self
+            .bone_in_link
+            .get(target.link)
+            .ok_or(PhysicsError::InvalidParameter)?;
         let base_origin = self.sync_shadow(world)?;
-        // Express target position in the shadow tree's local frame (origin at current root position).
-        target.target_position -= base_origin.sub_to_f32(P::default());
+        target.local_point = bone.transform_point(target.local_point);
+        target.target_orientation = target
+            .target_orientation
+            .map(rotation)
+            .transpose()?
+            .map(|q| (q * bone.q.conjugate()).normalize());
+        target.target_position = origin
+            .add_f32(target.target_position)
+            .sub_to_f32(base_origin);
         settings.apply_to_tree = true;
         let result = self.shadow.solve_ik_target(target, settings, None)?;
         let bones = self.asset.bones();
@@ -350,7 +384,7 @@ impl ArticulatedRagdoll3d {
                 *dst = parent_world.inv_mul(bone_world);
             } else {
                 *dst = Transform3 {
-                    p: bone_world.p + base_origin.sub_to_f32(P::default()),
+                    p: base_origin.add_f32(bone_world.p).sub_to_f32(origin),
                     q: bone_world.q,
                 };
             }
@@ -412,6 +446,14 @@ impl ArticulatedRagdoll3d {
 
         let gravity = world.gravity();
         let native_gc = world.articulation_gravity_compensation(self.id)?;
+        let residual = |asset: &RagdollAsset3d, i: usize, bone_scale: f32| {
+            let relaxation = if hit_active && asset.is_in_subtree(i, hit.bone_index) {
+                hit_stiff
+            } else {
+                1.0
+            };
+            base_gc * bone_scale * relaxation - native_gc
+        };
         let need_rnea = gravity != Vec3::ZERO
             && (1..self.links.len()).any(|i| {
                 let bone_scale = if ctrl_enabled {
@@ -419,7 +461,7 @@ impl ArticulatedRagdoll3d {
                 } else {
                     0.0
                 };
-                let eff_scale = base_gc * bone_scale - native_gc;
+                let eff_scale = residual(&self.asset, i, bone_scale);
                 abs_f32(eff_scale) > 1e-6
             });
         drop(guard);
@@ -483,7 +525,7 @@ impl ArticulatedRagdoll3d {
                 } else {
                     0.0
                 };
-                let eff_scale = base_gc * bone_scale - native_gc;
+                let eff_scale = residual(&self.asset, i, bone_scale);
                 if abs_f32(eff_scale) > 1e-6 {
                     let (off, n) = self.shadow.link_dof_range(i)?;
                     match n {
@@ -507,19 +549,19 @@ impl ArticulatedRagdoll3d {
             }
         }
 
+        self.support.fill(Vec3::ZERO);
         if ctrl_enabled && control.world_control_count() > 0 {
             let total_mass: f32 = self.asset.mass_properties().iter().map(|m| m.mass).sum();
             let wc_count = control.world_control_count();
             for wc_idx in 0..wc_count {
                 let ctrl = control.world_control(wc_idx);
                 let idx = ctrl.bone_index;
-                let bone_pose = self.pose(world, idx)?;
-                let link_pose = world.articulation_link_pose(self.links[idx])?;
-                let link_vel = world.articulation_link_velocity(self.links[idx])?;
-                // Evaluate PD damping velocity at the bone origin (`v_link + w_link x r_bone`)
-                // so it is work-conjugate to bone-origin position error.
-                let r_bone = bone_pose.p.sub_to_f32(link_pose.p);
-                let lin_vel = link_vel.linear + link_vel.angular.cross(r_bone);
+                let bone = self.bone_in_link[idx];
+                let endpoint = ClosedLoopEndpoint3d::ArticulationLink {
+                    link: self.links[idx],
+                    local_anchor: bone.p,
+                    local_rot: bone.q,
+                };
                 let (target_d, target_lin, target_ang) = control.world_target(idx);
                 let target_pose = BodyPose3d::new(P::from_dvec3(target_d.p), target_d.q);
                 let relax_scale = if hit_active && self.asset.is_in_subtree(idx, hit.bone_index) {
@@ -527,29 +569,49 @@ impl ArticulatedRagdoll3d {
                 } else {
                     1.0
                 };
-                let (force, torque) = ctrl.evaluate(
-                    bone_pose,
-                    lin_vel,
-                    link_vel.angular,
+                self.support[idx] += ctrl.solve(
+                    world,
+                    endpoint,
                     target_pose,
                     target_lin,
                     target_ang,
-                    gravity,
                     total_mass,
                     relax_scale,
-                );
-                let lin_imp = (force * dt).flush_subnormal();
-                let ang_imp = (torque * dt).flush_subnormal();
-                if lin_imp != Vec3::ZERO || ang_imp != Vec3::ZERO {
-                    world.apply_articulation_link_impulse(
-                        self.links[idx],
-                        bone_pose.p,
-                        lin_imp,
-                        ang_imp,
-                    )?;
-                }
+                    dt,
+                )?;
             }
         }
+        // With no joint drives or compensation, support each free segment at
+        // its COM, as for a fully dynamic pool. Feedback stays at the anchor.
+        let distributed = base_gc == 0.0
+            && (base_gains.max_torque == 0.0
+                || (base_gains.stiffness == 0.0 && base_gains.damping == 0.0));
+        if distributed && control.world_control_count() > 0 {
+            let masses = self.asset.mass_properties();
+            let mass: f32 = masses.iter().map(|m| m.mass).sum();
+            let support = self.support.iter().fold(Vec3::ZERO, |f, &v| f + v);
+            for (force, m) in self.support.iter_mut().zip(masses) {
+                *force = support * (m.mass / mass);
+            }
+        }
+        // Replace persistent weight support, including after disabling a controller.
+        let (sleeping, time) = world.save_articulation_state(self.id, &mut self.shadow)?;
+        for (i, &linear) in self.support.iter().enumerate() {
+            let local = if distributed {
+                self.bone_in_link[i].transform_point(self.asset.mass_properties()[i].center)
+            } else {
+                self.bone_in_link[i].p
+            };
+            let arm = self.shadow.link_world_pose(i)?.q.rotate(local);
+            self.shadow.set_external_wrench(
+                i,
+                baryx_3d::SpatialVec6 {
+                    linear,
+                    angular: arm.cross(linear),
+                },
+            )?;
+        }
+        world.restore_articulation_state(self.id, &self.shadow, sleeping, time)?;
         if hit_active {
             hit.advance(dt);
             guard.set_hit_reaction(hit);
@@ -719,7 +781,8 @@ impl ArticulatedRagdoll3d {
 
     /// Retires this tree and its colliders. Do not call while replaying its topology.
     pub fn destroy<P: WorldPos3>(self, world: &mut World3dCore<P>) -> Res {
-        world.destroy_articulation(self.id)
+        world.destroy_articulation(self.id)?;
+        world.unregister_extension(articulated_extension_id(self.id))
     }
 
     fn sync_shadow<P: WorldPos3>(&mut self, world: &World3dCore<P>) -> Res<P> {
