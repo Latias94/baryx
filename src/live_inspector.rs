@@ -1385,26 +1385,107 @@ mod tests {
     }
 
     #[cfg(feature = "std")]
+    fn connect_nonblocking(addr: std::net::SocketAddr) -> std::net::TcpStream {
+        let s = std::net::TcpStream::connect(addr).unwrap();
+        s.set_nodelay(true).unwrap();
+        s.set_nonblocking(true).unwrap();
+        s
+    }
+
+    #[cfg(feature = "std")]
+    fn poll_until(
+        server: &mut LiveInspectorServer,
+        desc: &str,
+        mut pred: impl FnMut(&LiveInspectorServer) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            server.accept_pending();
+            if pred(server) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for server condition: {desc} (clients={}, pending={})",
+                server.client_count(),
+                server.pending_count()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(feature = "std")]
+    fn write_all_polling(
+        server: &mut LiveInspectorServer,
+        stream: &mut std::net::TcpStream,
+        mut data: &[u8],
+    ) {
+        use std::io::Write;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !data.is_empty() {
+            server.accept_pending();
+            match stream.write(data) {
+                Ok(0) => panic!("unexpected zero-byte write"),
+                Ok(n) => data = &data[n..],
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::Interrupted =>
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out writing test bytes"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(e) => panic!("unexpected write error: {e:?}"),
+            }
+        }
+    }
+
+    #[cfg(feature = "std")]
+    fn read_http_headers_polling(
+        server: &mut LiveInspectorServer,
+        stream: &mut std::net::TcpStream,
+    ) -> String {
+        use std::io::Read;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut resp = Vec::new();
+        let mut b = [0u8; 1];
+        while !resp.ends_with(b"\r\n\r\n") {
+            server.accept_pending();
+            match stream.read(&mut b) {
+                Ok(0) => panic!("unexpected EOF reading HTTP response"),
+                Ok(_) => {
+                    resp.push(b[0]);
+                    assert!(resp.len() < 2048);
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::Interrupted =>
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out reading HTTP response headers"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(e) => panic!("unexpected read error: {e:?}"),
+            }
+        }
+        String::from_utf8(resp).unwrap()
+    }
+
+    #[cfg(feature = "std")]
     #[test]
     fn slowloris_handshake_timeout_evicts_stalled_client() {
-        use std::io::Write;
-        use std::net::TcpStream;
         use std::time::Duration;
 
         let mut server = LiveInspectorServer::bind("127.0.0.1:0").unwrap();
         let addr = server.local_addr().unwrap();
-        let mut stalled = TcpStream::connect(addr).unwrap();
-        stalled.write_all(b"GET /inspector HTTP/1.1\r\n").unwrap();
-        stalled.flush().unwrap();
+        let mut stalled = connect_nonblocking(addr);
+        write_all_polling(&mut server, &mut stalled, b"GET /inspector HTTP/1.1\r\n");
 
-        for _ in 0..200 {
-            server.accept_pending();
-            if server.pending_count() == 1 {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        assert_eq!(server.pending_count(), 1);
+        poll_until(&mut server, "slowloris pending", |s| s.pending_count() == 1);
         assert_eq!(server.client_count(), 0);
 
         // Backdate handshake timestamp past the 5-second Slowloris cutoff -> evicted cleanly.
@@ -1417,8 +1498,6 @@ mod tests {
     #[cfg(feature = "std")]
     #[test]
     fn prune_before_cap_frees_timed_out_slot_for_incoming_client_on_same_poll() {
-        use std::io::{Read, Write};
-        use std::net::TcpStream;
         use std::time::Duration;
 
         let mut server = LiveInspectorServer::bind("127.0.0.1:0")
@@ -1427,24 +1506,15 @@ mod tests {
         let addr = server.local_addr().unwrap();
 
         // Fill the single slot with a stalled Slowloris connection.
-        let mut stalled = TcpStream::connect(addr).unwrap();
-        stalled.write_all(b"GET /inspector HTTP/1.1\r\n").unwrap();
-        stalled.flush().unwrap();
-        for _ in 0..200 {
-            server.accept_pending();
-            if server.pending_count() == 1 {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        assert_eq!(server.pending_count(), 1);
+        let mut stalled = connect_nonblocking(addr);
+        write_all_polling(&mut server, &mut stalled, b"GET /inspector HTTP/1.1\r\n");
+        poll_until(&mut server, "stalled slot filled", |s| {
+            s.pending_count() == 1
+        });
 
         // Expire the stalled slot and immediately queue a valid client BEFORE polling.
         server.backdate_handshakes_for_test(Duration::from_secs(6));
-        let mut fresh = TcpStream::connect(addr).unwrap();
-        fresh
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
+        let mut fresh = connect_nonblocking(addr);
         let req = format!(
             "GET /inspector HTTP/1.1\r\n\
              Host: {addr}\r\n\
@@ -1453,39 +1523,19 @@ mod tests {
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
              Sec-WebSocket-Version: 13\r\n\r\n"
         );
-        fresh.write_all(req.as_bytes()).unwrap();
-        fresh.flush().unwrap();
-
-        // Wait briefly for loopback delivery, then a single accept_pending must prune the expired
-        // Slowloris slot BEFORE checking max_clients so `fresh` is accepted immediately!
-        for _ in 0..200 {
-            if server.accept_pending() == 1 {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        assert_eq!(server.client_count(), 1);
+        write_all_polling(&mut server, &mut fresh, req.as_bytes());
+        poll_until(&mut server, "fresh client promoted", |s| {
+            s.client_count() == 1
+        });
         assert_eq!(server.pending_count(), 0);
 
-        let mut resp = Vec::new();
-        let mut b = [0u8; 1];
-        while !resp.ends_with(b"\r\n\r\n") {
-            fresh.read_exact(&mut b).unwrap();
-            resp.push(b[0]);
-        }
-        assert!(
-            core::str::from_utf8(&resp)
-                .unwrap()
-                .starts_with("HTTP/1.1 101 Switching Protocols\r\n")
-        );
+        let resp = read_http_headers_polling(&mut server, &mut fresh);
+        assert!(resp.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
     }
 
     #[cfg(feature = "std")]
     #[test]
     fn broadcast_zero_client_fast_path_skips_json_serialization() {
-        use std::io::Write;
-        use std::net::TcpStream;
-
         let mut server = LiveInspectorServer::bind("127.0.0.1:0").unwrap();
         let addr = server.local_addr().unwrap();
 
@@ -1501,17 +1551,9 @@ mod tests {
         assert!(!serialized);
 
         // Even with a pending (non-open) handshake client, builder closure must NOT be invoked.
-        let mut pending = TcpStream::connect(addr).unwrap();
-        pending.write_all(b"GET /inspector HTTP/1.1\r\n").unwrap();
-        pending.flush().unwrap();
-        for _ in 0..200 {
-            server.accept_pending();
-            if server.pending_count() == 1 {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        assert_eq!(server.pending_count(), 1);
+        let mut pending = connect_nonblocking(addr);
+        write_all_polling(&mut server, &mut pending, b"GET /inspector HTTP/1.1\r\n");
+        poll_until(&mut server, "pending handshake", |s| s.pending_count() == 1);
         assert_eq!(server.client_count(), 0);
 
         assert_eq!(
@@ -1531,15 +1573,8 @@ mod tests {
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
              Sec-WebSocket-Version: 13\r\n\r\n"
         );
-        pending.write_all(rest.as_bytes()).unwrap();
-        pending.flush().unwrap();
-        for _ in 0..200 {
-            if server.accept_pending() == 1 {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        assert_eq!(server.client_count(), 1);
+        write_all_polling(&mut server, &mut pending, rest.as_bytes());
+        poll_until(&mut server, "pending upgraded", |s| s.client_count() == 1);
 
         let delivered = server.broadcast_lazy(|| {
             serialized = true;
@@ -1552,9 +1587,6 @@ mod tests {
     #[cfg(feature = "std")]
     #[test]
     fn with_max_outbound_bytes_floors_safely_and_evicts_oversized_broadcast() {
-        use std::io::Write;
-        use std::net::TcpStream;
-
         let mut server = LiveInspectorServer::bind("127.0.0.1:0")
             .unwrap()
             .with_max_outbound_bytes(1);
@@ -1562,7 +1594,7 @@ mod tests {
         assert_eq!(server.max_outbound_bytes(), 512);
 
         let addr = server.local_addr().unwrap();
-        let mut cli = TcpStream::connect(addr).unwrap();
+        let mut cli = connect_nonblocking(addr);
         let req = format!(
             "GET /inspector HTTP/1.1\r\n\
              Host: {addr}\r\n\
@@ -1571,15 +1603,10 @@ mod tests {
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
              Sec-WebSocket-Version: 13\r\n\r\n"
         );
-        cli.write_all(req.as_bytes()).unwrap();
-        cli.flush().unwrap();
-        for _ in 0..200 {
-            if server.accept_pending() == 1 {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        assert_eq!(server.client_count(), 1);
+        write_all_polling(&mut server, &mut cli, req.as_bytes());
+        poll_until(&mut server, "outbound cap client open", |s| {
+            s.client_count() == 1
+        });
 
         // Broadcast a payload exceeding the 512-byte outbound cap -> client is dropped cleanly.
         let big = "x".repeat(600);

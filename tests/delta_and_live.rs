@@ -768,9 +768,128 @@ mod live_inspector_tests {
         }
     }
 
-    fn read_ws_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+    fn connect_test_client(addr: std::net::SocketAddr) -> TcpStream {
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        stream
+    }
+
+    fn poll_server_until(
+        server: &mut LiveInspectorServer,
+        desc: &str,
+        mut pred: impl FnMut(&LiveInspectorServer) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            server.accept_pending();
+            if pred(server) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for server condition: {desc} (clients={}, pending={})",
+                server.client_count(),
+                server.pending_count()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn write_all_polling(
+        server: &mut LiveInspectorServer,
+        stream: &mut TcpStream,
+        mut data: &[u8],
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !data.is_empty() {
+            server.accept_pending();
+            match stream.write(data) {
+                Ok(0) => panic!("unexpected zero-byte write to LiveInspectorServer"),
+                Ok(n) => data = &data[n..],
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::Interrupted =>
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out writing client bytes to LiveInspectorServer"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("unexpected client write error: {e:?}"),
+            }
+        }
+    }
+
+    fn read_exact_polling(
+        server: &mut LiveInspectorServer,
+        stream: &mut TcpStream,
+        mut buf: &mut [u8],
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !buf.is_empty() {
+            server.accept_pending();
+            match stream.read(buf) {
+                Ok(0) => panic!("unexpected EOF while reading from LiveInspectorServer"),
+                Ok(n) => buf = &mut buf[n..],
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::Interrupted =>
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out reading server bytes from LiveInspectorServer"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("unexpected client read error: {e:?}"),
+            }
+        }
+    }
+
+    fn read_some_polling(
+        server: &mut LiveInspectorServer,
+        stream: &mut TcpStream,
+        buf: &mut [u8],
+    ) -> usize {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            server.accept_pending();
+            match stream.read(buf) {
+                Ok(n) => return n,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::Interrupted =>
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for response bytes from LiveInspectorServer"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("unexpected client read error: {e:?}"),
+            }
+        }
+    }
+
+    fn read_http_headers_polling(
+        server: &mut LiveInspectorServer,
+        stream: &mut TcpStream,
+    ) -> String {
+        let mut resp_bytes = Vec::new();
+        let mut byte = [0u8; 1];
+        while !resp_bytes.ends_with(b"\r\n\r\n") {
+            read_exact_polling(server, stream, &mut byte);
+            resp_bytes.push(byte[0]);
+            assert!(resp_bytes.len() < 2048);
+        }
+        String::from_utf8(resp_bytes).unwrap()
+    }
+
+    fn read_ws_frame(server: &mut LiveInspectorServer, stream: &mut TcpStream) -> (u8, Vec<u8>) {
         let mut hdr = [0u8; 2];
-        stream.read_exact(&mut hdr).unwrap();
+        read_exact_polling(server, stream, &mut hdr);
         assert_ne!(hdr[0] & 0x80, 0, "expected FIN=1 server frame");
         assert_eq!(hdr[1] & 0x80, 0, "server frames must be unmasked");
         let opcode = hdr[0] & 0x0F;
@@ -778,22 +897,27 @@ mod live_inspector_tests {
             n @ 0..=125 => n as usize,
             126 => {
                 let mut ext = [0u8; 2];
-                stream.read_exact(&mut ext).unwrap();
+                read_exact_polling(server, stream, &mut ext);
                 u16::from_be_bytes(ext) as usize
             }
             127 => {
                 let mut ext = [0u8; 8];
-                stream.read_exact(&mut ext).unwrap();
+                read_exact_polling(server, stream, &mut ext);
                 u64::from_be_bytes(ext) as usize
             }
             _ => unreachable!(),
         };
         let mut payload = vec![0u8; len];
-        stream.read_exact(&mut payload).unwrap();
+        read_exact_polling(server, stream, &mut payload);
         (opcode, payload)
     }
 
-    fn write_masked_client_ws_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) {
+    fn write_masked_client_ws_frame(
+        server: &mut LiveInspectorServer,
+        stream: &mut TcpStream,
+        opcode: u8,
+        payload: &[u8],
+    ) {
         assert!(payload.len() <= 125);
         let mask = [0x37u8, 0xFA, 0x21, 0x3D];
         let mut frame = Vec::with_capacity(6 + payload.len());
@@ -803,8 +927,7 @@ mod live_inspector_tests {
         for (i, &b) in payload.iter().enumerate() {
             frame.push(b ^ mask[i & 3]);
         }
-        stream.write_all(&frame).unwrap();
-        stream.flush().unwrap();
+        write_all_polling(server, stream, &frame);
     }
 
     #[test]
@@ -891,10 +1014,7 @@ mod live_inspector_tests {
         let mut server = LiveInspectorServer::bind("127.0.0.1:0").unwrap();
         let addr = server.local_addr().unwrap();
 
-        let mut client = TcpStream::connect(addr).unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
+        let mut client = connect_test_client(addr);
         let client_key = "dGhlIHNhbXBsZSBub25jZQ==";
         let req = format!(
             "GET /inspector HTTP/1.1\r\n\
@@ -904,27 +1024,13 @@ mod live_inspector_tests {
              Sec-WebSocket-Key: {client_key}\r\n\
              Sec-WebSocket-Version: 13\r\n\r\n"
         );
-        client.write_all(req.as_bytes()).unwrap();
-        client.flush().unwrap();
-
-        // Poll server non-blockingly until handshake completes (no sleep needed; yield briefly).
-        for _ in 0..200 {
-            if server.accept_pending() == 1 {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        assert_eq!(server.client_count(), 1);
+        write_all_polling(&mut server, &mut client, req.as_bytes());
+        poll_server_until(&mut server, "client handshake open", |s| {
+            s.client_count() == 1
+        });
 
         // Read HTTP 101 response up to \r\n\r\n.
-        let mut resp_bytes = Vec::new();
-        let mut byte = [0u8; 1];
-        while !resp_bytes.ends_with(b"\r\n\r\n") {
-            client.read_exact(&mut byte).unwrap();
-            resp_bytes.push(byte[0]);
-            assert!(resp_bytes.len() < 2048);
-        }
-        let resp_str = String::from_utf8(resp_bytes).unwrap();
+        let resp_str = read_http_headers_polling(&mut server, &mut client);
         assert!(resp_str.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
         let expected_accept = compute_websocket_accept(client_key);
         assert_eq!(expected_accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
@@ -932,40 +1038,33 @@ mod live_inspector_tests {
 
         // Broadcast 2D & 3D frames and verify exact byte-for-byte JSON delivery.
         assert_eq!(server.broadcast_frame(&frame_2d), 1);
-        let (op2, payload2) = read_ws_frame(&mut client);
+        let (op2, payload2) = read_ws_frame(&mut server, &mut client);
         assert_eq!(op2, 0x1);
         assert_eq!(String::from_utf8(payload2).unwrap(), json_2d);
 
         assert_eq!(server.broadcast_frame(&frame_3d), 1);
-        let (op3, payload3) = read_ws_frame(&mut client);
+        let (op3, payload3) = read_ws_frame(&mut server, &mut client);
         assert_eq!(op3, 0x1);
         assert_eq!(String::from_utf8(payload3).unwrap(), json_3d);
 
         // Send masked Ping -> verify server Pong reply.
-        write_masked_client_ws_frame(&mut client, 0x9, b"baryx-ping");
-        for _ in 0..200 {
-            server.accept_pending();
-            std::thread::yield_now();
-        }
-        let (pong_op, pong_payload) = read_ws_frame(&mut client);
+        write_masked_client_ws_frame(&mut server, &mut client, 0x9, b"baryx-ping");
+        let (pong_op, pong_payload) = read_ws_frame(&mut server, &mut client);
         assert_eq!(pong_op, 0xA);
         assert_eq!(pong_payload, b"baryx-ping");
 
         // Send masked Close -> verify server Close reply and client removal.
-        write_masked_client_ws_frame(&mut client, 0x8, &1000u16.to_be_bytes());
-        for _ in 0..200 {
-            if server.accept_pending() == 0 {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        let (close_op, close_payload) = read_ws_frame(&mut client);
+        write_masked_client_ws_frame(&mut server, &mut client, 0x8, &1000u16.to_be_bytes());
+        let (close_op, close_payload) = read_ws_frame(&mut server, &mut client);
         assert_eq!(close_op, 0x8);
         assert_eq!(close_payload, 1000u16.to_be_bytes());
-        assert_eq!(server.client_count(), 0);
+        poll_server_until(&mut server, "client close cleanup", |s| {
+            s.client_count() == 0
+        });
     }
 
     fn write_masked_client_ws_frame_raw(
+        server: &mut LiveInspectorServer,
         stream: &mut TcpStream,
         b0: u8,
         payload: &[u8],
@@ -984,8 +1083,7 @@ mod live_inspector_tests {
         for (i, &b) in payload.iter().enumerate() {
             frame.push(b ^ mask[i & 3]);
         }
-        stream.write_all(&frame).unwrap();
-        stream.flush().unwrap();
+        write_all_polling(server, stream, &frame);
     }
 
     fn handshake_client(
@@ -995,10 +1093,7 @@ mod live_inspector_tests {
         piggyback: &[u8],
     ) -> (TcpStream, String) {
         let addr = server.local_addr().unwrap();
-        let mut client = TcpStream::connect(addr).unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
+        let mut client = connect_test_client(addr);
         let req = format!(
             "GET /inspector HTTP/1.1\r\n\
              Host: {addr}\r\n\
@@ -1010,23 +1105,10 @@ mod live_inspector_tests {
         );
         let mut buf = req.into_bytes();
         buf.extend_from_slice(piggyback);
-        client.write_all(&buf).unwrap();
-        client.flush().unwrap();
-
-        for _ in 0..300 {
-            if server.accept_pending() >= 1 {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        let mut resp = Vec::new();
-        let mut b = [0u8; 1];
-        while !resp.ends_with(b"\r\n\r\n") {
-            client.read_exact(&mut b).unwrap();
-            resp.push(b[0]);
-            assert!(resp.len() < 2048);
-        }
-        (client, String::from_utf8(resp).unwrap())
+        write_all_polling(server, &mut client, &buf);
+        poll_server_until(server, "handshake open", |s| s.client_count() >= 1);
+        let resp = read_http_headers_polling(server, &mut client);
+        (client, resp)
     }
 
     #[test]
@@ -1108,38 +1190,28 @@ mod live_inspector_tests {
         let (mut c1, resp1) = handshake_client(&mut server, "h2c, websocket", &padding_hdr, &piggy);
         assert!(resp1.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
         assert_eq!(server.client_count(), 1);
-        let (op, pl) = read_ws_frame(&mut c1);
+        let (op, pl) = read_ws_frame(&mut server, &mut c1);
         assert_eq!(op, 0xA);
         assert_eq!(pl, b"pigg");
 
         // 2. Burst of 10 x 2 KiB masked client text frames drains cleanly without disconnecting!
         let payload_2k = vec![b'B'; 2048];
         for _ in 0..10 {
-            write_masked_client_ws_frame_raw(&mut c1, 0x81, &payload_2k, false);
+            write_masked_client_ws_frame_raw(&mut server, &mut c1, 0x81, &payload_2k, false);
         }
-        write_masked_client_ws_frame(&mut c1, 0x9, b"still-ok");
-        for _ in 0..300 {
-            server.accept_pending();
-            std::thread::yield_now();
-        }
+        write_masked_client_ws_frame(&mut server, &mut c1, 0x9, b"still-ok");
+        let (op_ok, pl_ok) = read_ws_frame(&mut server, &mut c1);
         assert_eq!(server.client_count(), 1);
-        let (op_ok, pl_ok) = read_ws_frame(&mut c1);
         assert_eq!(op_ok, 0xA);
         assert_eq!(pl_ok, b"still-ok");
         drop(c1);
-        for _ in 0..100 {
-            if server.accept_pending() == 0 {
-                break;
-            }
-            std::thread::yield_now();
-        }
+        poll_server_until(&mut server, "c1 disconnect cleanup", |s| {
+            s.client_count() == 0
+        });
 
         // 3. HTTP/1.0 upgrade request is rejected with 400 Bad Request.
         let addr = server.local_addr().unwrap();
-        let mut c_http10 = TcpStream::connect(addr).unwrap();
-        c_http10
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
+        let mut c_http10 = connect_test_client(addr);
         let bad_req = format!(
             "GET /inspector HTTP/1.0\r\n\
              Host: {addr}\r\n\
@@ -1148,20 +1220,17 @@ mod live_inspector_tests {
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
              Sec-WebSocket-Version: 13\r\n\r\n"
         );
-        c_http10.write_all(bad_req.as_bytes()).unwrap();
-        c_http10.flush().unwrap();
-        for _ in 0..200 {
-            server.accept_pending();
-            std::thread::yield_now();
-        }
+        write_all_polling(&mut server, &mut c_http10, bad_req.as_bytes());
         let mut resp400 = [0u8; 64];
-        let n = c_http10.read(&mut resp400).unwrap();
+        let n = read_some_polling(&mut server, &mut c_http10, &mut resp400);
         assert!(
             core::str::from_utf8(&resp400[..n])
                 .unwrap()
                 .contains("400 Bad Request")
         );
-        assert_eq!(server.client_count(), 0);
+        poll_server_until(&mut server, "http/1.0 rejection cleanup", |s| {
+            s.client_count() == 0 && s.pending_count() == 0
+        });
 
         // 4. Protocol violations send 1002 Close frame before closing:
         //    (a) RSV1 set, (b) fragmented Ping FIN=0, (c) Ping len=126 (>125), (d) 1-byte Close.
@@ -1174,21 +1243,15 @@ mod live_inspector_tests {
         for (name, b0, payload, ext) in cases {
             let (mut cli, resp) = handshake_client(&mut server, "websocket", "", &[]);
             assert!(resp.starts_with("HTTP/1.1 101"), "case {name}");
-            write_masked_client_ws_frame_raw(&mut cli, *b0, payload, *ext);
-            for _ in 0..300 {
-                if server.accept_pending() == 0 {
-                    break;
-                }
-                std::thread::yield_now();
-            }
-            let (close_op, close_pl) = read_ws_frame(&mut cli);
+            write_masked_client_ws_frame_raw(&mut server, &mut cli, *b0, payload, *ext);
+            let (close_op, close_pl) = read_ws_frame(&mut server, &mut cli);
             assert_eq!(close_op, 0x8, "case {name} must receive Close frame");
             assert_eq!(
                 close_pl,
                 1002u16.to_be_bytes(),
                 "case {name} must receive 1002 protocol error"
             );
-            assert_eq!(server.client_count(), 0, "case {name}");
+            poll_server_until(&mut server, name, |s| s.client_count() == 0);
         }
 
         // 5. Oversized single frame whose total wire length exceeds MAX_READ_BUF_BYTES (16,384)
@@ -1201,18 +1264,13 @@ mod live_inspector_tests {
         hdr_big.push(0x80 | 126);
         hdr_big.extend_from_slice(&16_380u16.to_be_bytes());
         hdr_big.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-        cli_big.write_all(&hdr_big).unwrap();
-        cli_big.flush().unwrap();
-        for _ in 0..300 {
-            if server.accept_pending() == 0 {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        let (big_op, big_pl) = read_ws_frame(&mut cli_big);
+        write_all_polling(&mut server, &mut cli_big, &hdr_big);
+        let (big_op, big_pl) = read_ws_frame(&mut server, &mut cli_big);
         assert_eq!(big_op, 0x8);
         assert_eq!(big_pl, 1009u16.to_be_bytes());
-        assert_eq!(server.client_count(), 0);
+        poll_server_until(&mut server, "oversized frame 1009 cleanup", |s| {
+            s.client_count() == 0
+        });
     }
 }
 
