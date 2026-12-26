@@ -19,7 +19,9 @@ const GROUND_AVG_MIN_COS: f32 = 0.087_155_74; // cos(85 deg)
 const PRIO_DYNAMIC: u8 = 0;
 const PRIO_KINEMATIC: u8 = 1;
 const PRIO_STATIC: u8 = 2;
-const PENETRATION_PUSH_FACTOR: f32 = 0.2;
+// Tuning fractions are calibrated at 60 Hz, independent of sweep count.
+const REFERENCE_HZ: f32 = 60.;
+const PENETRATION_PUSH_RATE: f32 = 0.2 * REFERENCE_HZ;
 
 pub(crate) type ContactKey = (bool, u64, u64, u64, u32);
 
@@ -181,6 +183,9 @@ pub(crate) trait SceneVelocity<V: Vector, P: Position<V>> {
     fn body_motion_state(&self, _body: BodyId, _dt: Option<f32>) -> Option<(P, V, V::Angular)> {
         None
     }
+    fn adjusted_origin(&self, _body: BodyId, origin: P) -> P {
+        origin
+    }
     fn point_velocity_from_body(_origin: P, _point: P, linear: V, _angular: V::Angular) -> V {
         linear
     }
@@ -264,6 +269,9 @@ pub(crate) trait Scene<V: Vector, P: Position<V>>: SceneVelocity<V, P> {
             Self::Rotation::IDENTITY,
             Self::Rotation::IDENTITY,
         )
+    }
+    fn directional_extent(&self, _direction: V) -> f32 {
+        self.shape_radius()
     }
     fn shape_horiz_extent(&self, _up: V) -> f32 {
         self.shape_radius()
@@ -385,7 +393,7 @@ impl<V: Vector> Constraints<V> {
         // before `V::solve` can blow up on a near-parallel wedge intersection (P0-2).
         for i in 0..self.entries.len() {
             for j in (i + 1)..self.entries.len() {
-                if self.entries[i].normal.dot(self.entries[j].normal) < -0.99
+                if self.entries[i].normal.dot(self.entries[j].normal) < -0.95
                     && self.entries[i].offset + self.entries[j].offset > 1e-4
                 {
                     return self.solve_infeasible_fallback(wish);
@@ -393,6 +401,12 @@ impl<V: Vector> Constraints<V> {
             }
         }
         let exact = V::solve(&self.planes, wish);
+        // Near a cone apex the exact solution can round to a tiny infeasible vector.
+        if exact.length_squared() <= 1e-12 * wish.length_squared()
+            && self.entries.iter().all(|p| p.offset <= 0.)
+        {
+            return V::ZERO;
+        }
         if exact.finite() && self.is_feasible(exact, wish) {
             return exact.clean();
         }
@@ -409,13 +423,13 @@ impl<V: Vector> Constraints<V> {
             }
         }
         let bound = max_f32(wish_len, max_offset) * 8.0 + 16.0;
-        if velocity.length() > bound {
+        let speed = velocity.length();
+        if speed > bound {
             return false;
         }
-        self.entries.iter().all(|c| {
-            let scale = 1.0 + c.offset.abs() + wish_len;
-            c.normal.dot(velocity) >= c.offset - 1e-4 * scale
-        })
+        self.entries
+            .iter()
+            .all(|c| c.normal.dot(velocity) >= c.offset - 1e-5 * speed)
     }
 
     fn solve_infeasible_fallback(&self, wish: V) -> V {
@@ -436,7 +450,7 @@ impl<V: Vector> Constraints<V> {
         for i in 0..count {
             for j in (i + 1)..count {
                 if local[i].priority == local[j].priority
-                    && local[i].normal.dot(local[j].normal) < -0.99
+                    && local[i].normal.dot(local[j].normal) < -0.95
                 {
                     let sum = local[i].offset + local[j].offset;
                     if sum > 0. {
@@ -458,7 +472,22 @@ impl<V: Vector> Constraints<V> {
             local[j] = item;
         }
         let mut v = wish;
+        // Opposing planes converge arbitrarily slowly along the wedge bisector.
+        // Remove only inward travel, preserving the free tangent of a crushed corridor.
+        for (i, a) in local[..count].iter().enumerate() {
+            for b in &local[i + 1..count] {
+                if a.normal.dot(b.normal) < -0.95 {
+                    let sum = a.normal + b.normal;
+                    if sum.length_squared() < 1e-8 {
+                        continue;
+                    }
+                    let axis = sum.unit();
+                    v = v - axis * min_f32(v.dot(axis), 0.);
+                }
+            }
+        }
         for _ in 0..16 {
+            let last_v = v;
             let mut changed = false;
             for c in &local[..count] {
                 let deficit = c.offset - c.normal.dot(v);
@@ -466,6 +495,9 @@ impl<V: Vector> Constraints<V> {
                     v = (v + c.normal * deficit).clean();
                     changed = true;
                 }
+            }
+            if v.dot(last_v) < 0. {
+                return V::ZERO;
             }
             if !changed {
                 break;
@@ -498,7 +530,8 @@ pub(crate) struct Scratch<V: Vector, P> {
     knocked_bodies: Vec<BodyId>,
     ignored_contacts: Vec<ContactKey>,
     constraints: Constraints<V>,
-    steep_constraints: Constraints<V>,
+    steep_constraints: Vec<Steep<V>>,
+    uphill: Constraints<V>,
     vgroove_constraints: Constraints<V>,
     impacts: Vec<Impact<V, P>>,
     push_candidates: Vec<(f32, Push<V, P>)>,
@@ -517,7 +550,8 @@ impl<V: Vector, P> Default for Scratch<V, P> {
             knocked_bodies: Vec::new(),
             ignored_contacts: Vec::new(),
             constraints: Constraints::default(),
-            steep_constraints: Constraints::default(),
+            steep_constraints: Vec::new(),
+            uphill: Constraints::default(),
             vgroove_constraints: Constraints::default(),
             impacts: Vec::new(),
             push_candidates: Vec::new(),
@@ -589,6 +623,11 @@ fn adjusted_contact_velocity_view<V: Vector, P: Position<V>, S: SceneVelocity<V,
     finite(lin.finite() && V::angular_is_finite(ang))?;
     let delta_ang = V::angular_sub(ang, raw_ang);
     let angular_adjusted = !V::angular_is_zero(delta_ang);
+    let body_origin = if angular_adjusted && !V::angular_is_zero(ang) {
+        body_origin.map(|p| scene.adjusted_origin(contact.body, p))
+    } else {
+        body_origin
+    };
     let delta_lin = (lin - raw_lin).clean();
     let was_adjusted = angular_adjusted || lin != raw_lin;
     let point_velocity = if !was_adjusted {
@@ -1184,7 +1223,7 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
     scratch: &mut Scratch<V, P>,
 ) -> Result<Runtime<V, P>> {
     finite(dt.is_finite() && gravity.finite() && (gravity * dt).finite())?;
-    check(dt > 0.)?;
+    check((1e-8..=1e3).contains(&dt))?;
     scratch.impacts.clear();
     scratch.pushes.clear();
     scratch.ignored_contacts.clear();
@@ -1198,7 +1237,28 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
         let base_vel = scene
             .predicted_contact_velocity(contact, dt)?
             .unwrap_or(contact.velocity);
-        adjusted_contact_velocity(scene, listener, contact, base_vel, Some(dt))?.point_velocity
+        let adj = adjusted_contact_velocity(scene, listener, contact, base_vel, Some(dt))?;
+        if contact.peer.is_none()
+            && let Some(motion) = scene.step_motion(contact.body, dt)?
+        {
+            let chord = if adj.angular_adjusted
+                && let Some(origin) = adj.body_origin
+            {
+                S::step_motion_from_velocities(
+                    origin,
+                    adj.adjusted_linear,
+                    adj.adjusted_angular,
+                    dt,
+                )
+                .displacement(state.position, 1.)
+                    * (1. / dt)
+            } else {
+                motion.displacement(state.position, 1.) * (1. / dt) + adj.delta_linear
+            };
+            (chord + scene.conveyor_velocity(contact)).clean()
+        } else {
+            adj.point_velocity
+        }
     } else {
         V::ZERO
     };
@@ -1210,7 +1270,7 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
 
     // Sweep-validated penetration recovery decoupled from predictive_contact_distance (P0-2, P1-2).
     let (recovered_pos, recover_exceeded) =
-        recover(cfg, state.position, scene, listener, scratch, active)?;
+        recover(cfg, state.position, dt, scene, listener, scratch, active)?;
     state.position = recovered_pos;
     let mut max_hits_exceeded = recover_exceeded;
 
@@ -1336,7 +1396,11 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
         V::ZERO
     };
     let wish = if let Some(contact) = support {
-        on_slope(state.velocity, cfg.up, contact.surface_normal) + carry_velocity
+        (if cfg.steep(contact.surface_normal) {
+            state.velocity.lateral(cfg.up)
+        } else {
+            on_slope(state.velocity, cfg.up, contact.surface_normal)
+        }) + carry_velocity
     } else {
         state.velocity + gravity * dt + inherited
     }
@@ -1402,17 +1466,19 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
     );
 
     // Stick to floor when grounded initially and not actively jumping upward (P1-6).
-    let upward_intent = (initial.velocity.dot(cfg.up) > DEPART_DEADBAND)
-        || (start_jumping && (state.velocity - carry_velocity).dot(cfg.up) > DEPART_DEADBAND);
+    let upward_intent = (initial.velocity + carry_velocity).dot(cfg.up) > DEPART_DEADBAND;
+
     if assists.stick_to_floor
         && grounded
-        && !upward_intent
+        && !start_jumping
         && state.ground != GroundState::OnGround
         && let Some((snapped, contact)) = floor(
             cfg,
             state.position,
             state.velocity,
+            upward_intent,
             state.departed,
+            support,
             scene,
             listener,
             carrier,
@@ -1437,22 +1503,24 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
         let achieved_vec =
             (state.position.difference(initial.position) - carry_velocity * dt).lateral(cfg.up);
         let achieved_along = achieved_vec.dot(heading);
-        let blocked_riser = scratch.impacts.iter().any(|impact| {
-            let hit = impact.hit;
+        let blocks_heading = |hit: Hit<V, P>| {
             !hit.contact.is_sensor
                 && hit.contact.can_push_character
                 && (cfg.steep(hit.contact.surface_normal)
                     || hit.contact.normal.dot(hit.contact.surface_normal) < 0.99999)
                 && hit.normal().dot(heading) < -1e-4
-        });
-        if blocked_riser && achieved_along + cfg.tolerance < wanted_len {
+        };
+        if scratch
+            .impacts
+            .iter()
+            .any(|impact| blocks_heading(impact.hit))
+            && achieved_along + cfg.tolerance < wanted_len
+        {
             let remaining_vec = (wanted - achieved_vec).lateral(cfg.up);
             let remaining_len = remaining_vec.length();
-            // Apply min_step_forward floor for high-FPS ticks (240 Hz) without exceeding
-            // max(wanted_len, min_step_forward) total travel on normal 60 Hz ticks.
-            let target_total = max_f32(wanted_len, cfg.min_step_forward);
-            let max_extra = max_f32(target_total - max_f32(achieved_along, 0.), 0.);
-            let step_len = min_f32(max_f32(remaining_len, max_extra), max_extra);
+            // The forward probe may look farther, but a successful step cannot
+            // consume more than this tick's unspent horizontal motion.
+            let max_extra = max_f32(wanted_len - max_f32(achieved_along, 0.), 0.);
             let step_dir = if remaining_len > 1e-6 {
                 remaining_vec.unit()
             } else {
@@ -1461,7 +1529,7 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
             // Steer forward direction toward opposing steep riser normal without exceeding max_extra.
             let forward = steer_stair_forward(
                 cfg,
-                step_dir * step_len,
+                step_dir * max_extra,
                 heading,
                 max_extra,
                 &scratch.impacts,
@@ -1479,6 +1547,17 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
                 scratch,
             )? && (raised.difference(initial.position) - carry_velocity * dt).dot(heading)
                 > achieved_along + cfg.tolerance * 0.5
+                && support.is_none_or(|floor| {
+                    (raised.difference(initial.position) - carry_velocity * dt)
+                        .dot(floor.surface_normal)
+                        > cfg.tolerance
+                })
+                && scratch.impacts.iter().any(|impact| {
+                    // Advancing along a wall is not progress through the riser.
+                    let n = impact.hit.normal().lateral(cfg.up);
+                    blocks_heading(impact.hit)
+                        && n.dot(raised.difference(pre_stair)) < -cfg.tolerance * 0.5
+                })
             {
                 state.position = raised;
                 state.velocity = wish;
@@ -1487,7 +1566,11 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
                 let vel =
                     adjusted_contact_velocity(scene, listener, hit.contact, base_vel, Some(dt))?
                         .point_velocity;
-                hit.contact.velocity = vel;
+                hit.contact.velocity = carrier
+                    .filter(|carry| {
+                        hit.contact.peer.is_none() && carry.surface.body == hit.contact.body
+                    })
+                    .map_or(vel, |carry| carry.total_velocity);
                 hit.contact.had_collision = true;
                 set_ground(cfg, &mut state, hit.contact);
                 active.record(hit.contact);
@@ -1593,13 +1676,15 @@ fn on_slope<V: Vector>(velocity: V, up: V, slope: V) -> V {
 fn recover<V: Vector, P: Position<V>, S: Scene<V, P>>(
     cfg: Tuning<V>,
     mut position: P,
+    dt: f32,
     scene: &mut S,
     listener: &mut impl CharacterContactListener<V, P>,
     scratch: &mut Scratch<V, P>,
     active: &mut ActiveContacts<V, P>,
 ) -> Result<(P, bool)> {
     // Decouple recovery cap from predictive_contact_distance (P1-2).
-    let mut budget = cfg.recovery_budget(scene.shape_radius());
+    let recovery = recovery_fraction(cfg.recovery, dt);
+    let mut budget = cfg.recovery_budget(scene.shape_radius()) * min_f32(1., dt * REFERENCE_HZ);
     let mut exceeded = false;
     if budget <= 0. {
         return Ok((position, false));
@@ -1615,11 +1700,11 @@ fn recover<V: Vector, P: Position<V>, S: Scene<V, P>>(
                 continue;
             }
             let penetration = -hit.contact.separation - cfg.tolerance;
-            if penetration > 0. && budget > 0. {
+            if hit.contact.separation <= cfg.tolerance {
                 let prio = contact_priority(scene, hit.contact);
                 scratch.constraints.add(
                     hit.normal(),
-                    min_f32(penetration * cfg.recovery, budget),
+                    min_f32(max_f32(penetration, 0.) * recovery, budget),
                     prio,
                     cfg.constraints,
                     None,
@@ -1648,7 +1733,7 @@ fn recover<V: Vector, P: Position<V>, S: Scene<V, P>>(
             0.,
             None,
             None,
-            |_| true,
+            |h| !constrained_overlap(h, &scratch.reduced, cfg.tolerance),
         )? {
             let safe = safe_fraction_refined(
                 cfg,
@@ -1672,7 +1757,7 @@ fn recover<V: Vector, P: Position<V>, S: Scene<V, P>>(
         }
         position = corrected;
         budget -= actual;
-        if budget <= 0. {
+        if budget <= 0. || recovery < 1. {
             break;
         }
     }
@@ -1742,6 +1827,11 @@ fn classify_ground<V: Vector, P: Position<V>, S: Scene<V, P>>(
     for i in 0..scratch.hits.len() {
         let hit = ledge_normal(cfg, scratch.hits[i], advanced_prev);
         let mut contact = hit.contact;
+        if let Some(carry) =
+            carrier.filter(|c| contact.peer.is_none() && contact.body == c.surface.body)
+        {
+            contact.velocity = carry.total_velocity;
+        }
         if !hit.confirmed() || contact.is_sensor || !contact.can_push_character {
             continue;
         }
@@ -1845,14 +1935,16 @@ fn classify_ground<V: Vector, P: Position<V>, S: Scene<V, P>>(
                 .vgroove_constraints
                 .solve((avg_vel - cfg.up).clean());
             let rel_slide = (probe - avg_vel).clean();
+
             rel_slide.dot(cfg.up) >= -1e-3 && rel_slide.length_squared() <= 1e-4
         } else {
             false
         };
         if promoted {
+            contact.surface_normal = cfg.up;
             if upward_count > 1 {
                 let avg_n = upward_normal_sum.unit();
-                if avg_n != V::ZERO && avg_n.dot(cfg.up) > 1e-3 {
+                if avg_n != V::ZERO && !cfg.steep(avg_n) {
                     contact.surface_normal = avg_n;
                 }
                 contact.velocity = (upward_vel_sum * (1.0 / upward_count as f32)).clean();
@@ -1948,42 +2040,85 @@ fn point_velocity<V: Vector, P: Position<V>>(
     point_velocity_view(scene, contact, dt)
 }
 
-/// Two-stage steep-slope cancellation (P0-4): cancels uphill lateral motion using `contact_normal`
-/// across ALL active steep contacts BEFORE Stage 2 slope projection, preserving downward slide.
-fn apply_two_stage_steep_cancel<V: Vector>(
-    cfg: Tuning<V>,
-    wish: V,
-    steep_constraints: &Constraints<V>,
-) -> V {
-    if cfg.up == V::ZERO || steep_constraints.planes.is_empty() {
-        return wish;
-    }
-    let wish_up = cfg.up * wish.dot(cfg.up);
-    let wish_lat = wish.lateral(cfg.up);
-    let solved_lat = steep_constraints.solve(wish_lat);
-    (solved_lat + wish_up).clean()
+#[derive(Clone, Copy)]
+struct Steep<V> {
+    normal: V,
+    horizontal: V,
+    carry: V,
+    priority: u8,
 }
 
 fn record_steep_constraint<V: Vector, P: Copy>(
     cfg: Tuning<V>,
-    steep_constraints: &mut Constraints<V>,
+    slopes: &mut Vec<Steep<V>>,
     hit: Hit<V, P>,
     carry: V,
-    wish: V,
     priority: u8,
 ) {
-    if cfg.up == V::ZERO {
-        return;
-    }
     let normal = hit.normal();
-    let surface = hit.contact.surface_normal;
-    if cfg.steep(surface) && normal.dot(cfg.up) > 1e-3 && (wish - carry).dot(surface) <= 0. {
-        // Use `contact_normal` (not `surface_normal`) to prevent corner/bevel snags (P0-4).
-        let horiz = normal.lateral(cfg.up).unit();
-        if horiz != V::ZERO {
-            steep_constraints.add(horiz, horiz.dot(carry), priority, cfg.constraints, None);
+    if cfg.steep(hit.contact.surface_normal) && normal.dot(cfg.up) > 1e-3 {
+        let horizontal = normal.lateral(cfg.up).unit();
+        if horizontal != V::ZERO {
+            slopes.push(Steep {
+                normal,
+                horizontal,
+                carry,
+                priority,
+            });
         }
     }
+}
+
+// A wall can redirect an initially separating wish back onto a steep face. Add
+// its horizontal plane to the same projection and repeat until no plane activates.
+fn solve_slide<V: Vector>(
+    constraints: &mut Constraints<V>,
+    uphill: &mut Constraints<V>,
+    slopes: &[Steep<V>],
+    wish: V,
+    limit: usize,
+) -> V {
+    if slopes.is_empty() {
+        return constraints.solve(wish);
+    }
+    // Cancel uphill input before projection so it cannot cancel gravity on a cliff.
+    uphill.clear();
+    for slope in slopes {
+        if (wish - slope.carry).dot(slope.normal) <= 0. {
+            uphill.add(
+                slope.horizontal,
+                slope.horizontal.dot(slope.carry),
+                slope.priority,
+                limit,
+                None,
+            );
+        }
+    }
+    let target = uphill.solve(wish);
+    let mut v = target;
+    for _ in 0..=slopes.len() {
+        let mut changed = false;
+        for slope in slopes {
+            let relative = v - slope.carry;
+            if (wish - slope.carry).dot(slope.normal) <= 0.
+                || (relative.dot(slope.normal) <= 1e-4 && relative.dot(slope.horizontal) < -1e-5)
+            {
+                changed |= constraints.add(
+                    slope.horizontal,
+                    slope.horizontal.dot(slope.carry),
+                    slope.priority,
+                    limit,
+                    None,
+                );
+            }
+        }
+        let next = constraints.solve(target);
+        if !changed && next == v {
+            break;
+        }
+        v = next;
+    }
+    v
 }
 
 struct KnockbackCandidate<V> {
@@ -2236,12 +2371,24 @@ fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
                     &mut scratch.steep_constraints,
                     hit,
                     effective_carry,
-                    wish,
                     prio,
                 );
-                scratch
-                    .constraints
-                    .add(normal, plane_offset, prio, cfg.constraints, Some(wish));
+                let recovery_speed = if outer > 0 && hit.contact.separation < -cfg.tolerance {
+                    let depth = -hit.contact.separation - cfg.tolerance;
+                    min_f32(
+                        depth * recovery_fraction(cfg.recovery, remaining) / remaining,
+                        2.,
+                    )
+                } else {
+                    0.
+                };
+                scratch.constraints.add(
+                    normal,
+                    plane_offset + recovery_speed,
+                    prio,
+                    cfg.constraints,
+                    Some(wish),
+                );
             }
         }
         // Keep the immediate previous sweep blocker so float rounding just outside band() cannot ping-pong.
@@ -2266,7 +2413,6 @@ fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
                 &mut scratch.steep_constraints,
                 blocker,
                 effective_carry,
-                wish,
                 prio,
             );
             scratch
@@ -2276,12 +2422,18 @@ fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
 
         // Notify contact listener on active touching contacts that constrain initial velocity (P0-10).
         // Honor listener-overridden velocity directly on the first inner iteration so wall-run and
-        // steep-slope overrides are never wiped out by a second `apply_two_stage_steep_cancel` pass.
+        // steep-slope overrides survive the first projection.
         let mut listener_override: Option<V> = None;
         if !scratch.constraints.planes.is_empty() {
             let pre_solve = wish;
-            let stage1 = apply_two_stage_steep_cancel(cfg, wish, &scratch.steep_constraints);
-            let mut solved_touching = scratch.constraints.solve(stage1);
+            let mut solved_touching = solve_slide(
+                &mut scratch.constraints,
+                &mut scratch.uphill,
+                &scratch.steep_constraints,
+                wish,
+                cfg.constraints,
+            );
+
             let mut overridden = false;
             for &hit in &scratch.reduced {
                 if !hit.confirmed()
@@ -2320,29 +2472,37 @@ fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
             let mut velocity = if let Some(ov) = listener_override.take() {
                 ov
             } else {
-                let stage1_wish =
-                    apply_two_stage_steep_cancel(cfg, wish, &scratch.steep_constraints);
-                let mut v = scratch.constraints.solve(stage1_wish);
+                let mut v = solve_slide(
+                    &mut scratch.constraints,
+                    &mut scratch.uphill,
+                    &scratch.steep_constraints,
+                    wish,
+                    cfg.constraints,
+                );
+
                 // When walking on a walkable ramp/curb (`travel.support.is_some()`, not jumping),
                 // if a vertical wall blocks lateral motion, clamp the synthetic `on_slope` upward
                 // velocity back onto the support plane so running into a wall on a ramp never rockets
                 // the character straight up the wall into mid-air (P0-5).
                 if let Some(sup) = travel.support
                     && cfg.up != V::ZERO
-                    && !cfg.steep(sup.surface_normal)
                 {
                     let sup_carry = match carrier_for(sup.body, sup.peer.is_some()) {
                         Some(c) => c.total_velocity,
                         None => sup.velocity,
                     };
-                    let wish_rel_up = (stage1_wish - sup_carry).dot(cfg.up);
+                    let wish_rel_up = (wish - sup_carry).dot(cfg.up);
                     let rel = (v - sup_carry).clean();
                     if wish_rel_up > 1e-4
                         && rel.dot(sup.surface_normal) > 1e-4
                         && rel.dot(cfg.up) > 1e-4
                     {
-                        let grounded_vel =
-                            (on_slope(rel, cfg.up, sup.surface_normal) + sup_carry).clean();
+                        let grounded_vel = (if cfg.steep(sup.surface_normal) {
+                            rel.lateral(cfg.up)
+                        } else {
+                            on_slope(rel, cfg.up, sup.surface_normal)
+                        } + sup_carry)
+                            .clean();
                         v = scratch.constraints.solve(grounded_vel);
                     }
                 }
@@ -2364,10 +2524,11 @@ fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
                 travel.support,
                 Some(travel.dt),
                 |hit| {
-                    hit.contact.peer.is_some()
-                        || travel
-                            .carrier
-                            .is_none_or(|carry| carry.surface.body != hit.contact.body)
+                    !constrained_overlap(hit, &scratch.reduced, cfg.band())
+                        && (hit.contact.peer.is_some()
+                            || travel
+                                .carrier
+                                .is_none_or(|carry| carry.surface.body != hit.contact.body))
                 },
             )?;
             let mut first = ordinary.map(|hit| (hit, displacement, false));
@@ -2393,7 +2554,11 @@ fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
                     0.,
                     travel.support,
                     Some(travel.dt),
-                    |hit| hit.contact.peer.is_none() && hit.contact.body == carry.surface.body,
+                    |hit| {
+                        hit.contact.peer.is_none()
+                            && hit.contact.body == carry.surface.body
+                            && !constrained_overlap(hit, &scratch.reduced, cfg.band())
+                    },
                 )? && first.is_none_or(|(old, _, _)| {
                     hit.fraction
                         .total_cmp(&old.fraction)
@@ -2477,7 +2642,6 @@ fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
                 &mut scratch.steep_constraints,
                 hit,
                 effective_carry,
-                wish,
                 prio,
             );
             let added = scratch.constraints.add(
@@ -2487,10 +2651,14 @@ fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
                 cfg.constraints,
                 Some(velocity),
             );
-            let solved_next = {
-                let s1 = apply_two_stage_steep_cancel(cfg, wish, &scratch.steep_constraints);
-                scratch.constraints.solve(s1)
-            };
+            let solved_next = solve_slide(
+                &mut scratch.constraints,
+                &mut scratch.uphill,
+                &scratch.steep_constraints,
+                wish,
+                cfg.constraints,
+            );
+
             let mut adjusted = solved_next;
             listener.on_contact_solve(&hit.contact, velocity, &mut adjusted);
             finite(adjusted.finite())?;
@@ -2509,6 +2677,15 @@ fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
             if moved_dist > cfg.tolerance * 0.05 {
                 last_blocker = Some((hit, carry, prio));
                 break;
+            }
+            if !added
+                && inner_budget > 0
+                && normal.dot(velocity) >= plane_offset - 1e-5 * velocity.length()
+            {
+                // A duplicate grazing hit can become tangent after projection. Let the
+                // next sweep validate that motion against the other fixtures.
+                inner_budget -= 1;
+                continue;
             }
             if inner_budget == 0 || !added {
                 // Re-project tangentially using the moderated `plane_offset` instead of raw
@@ -2543,7 +2720,28 @@ fn record_impact<V: Vector, P: Copy>(impacts: &mut Vec<Impact<V, P>>, hit: Hit<V
 fn landing<V: Vector, P: Copy>(cfg: Tuning<V>, hit: Hit<V, P>, relative: V) -> bool {
     walkable(cfg, hit) && relative.dot(cfg.up) < 0. && relative.dot(hit.normal()) < 0.
 }
+fn recovery_fraction(speed: f32, dt: f32) -> f32 {
+    if speed == 0. || speed == 1. || dt == 1. / REFERENCE_HZ {
+        speed
+    } else {
+        1. - baryx_foundation::math::powf(1. - speed, dt * REFERENCE_HZ)
+    }
+}
 
+fn constrained_overlap<V: Vector, P: Copy>(
+    hit: Hit<V, P>,
+    contacts: &[Hit<V, P>],
+    band: f32,
+) -> bool {
+    hit.status == CastStatus::InitialOverlap
+        && hit.fraction == 0.
+        && contacts.iter().any(|c| {
+            c.key() == hit.key()
+                && c.contact.can_push_character
+                && c.contact.separation <= band
+                && c.normal().dot(hit.normal()) > 0.9999
+        })
+}
 #[allow(clippy::too_many_arguments)]
 fn blocking<V: Vector, P: Position<V>, S: Scene<V, P>>(
     scene: &mut S,
@@ -2647,14 +2845,14 @@ fn sweep_down<V: Vector, P: Position<V>, S: Scene<V, P>>(
     dt: Option<f32>,
     scene: &mut S,
     listener: &mut impl CharacterContactListener<V, P>,
-    ignored: &[ContactKey],
+    stair: bool,
 ) -> Result<Option<(P, Hit<V, P>)>> {
     let rotation = scene.rotation();
     let mut cast_pair = |extra: f32| -> Result<Option<(Hit<V, P>, bool)>> {
         let ordinary = blocking(
             scene,
             listener,
-            ignored,
+            &[],
             start,
             rotation,
             down,
@@ -2672,7 +2870,7 @@ fn sweep_down<V: Vector, P: Position<V>, S: Scene<V, P>>(
             if let Some(rel_hit) = blocking(
                 scene,
                 listener,
-                ignored,
+                &[],
                 carry.motion.rewind(start, 1.),
                 inv.compose(rotation),
                 inv.apply(down),
@@ -2692,6 +2890,8 @@ fn sweep_down<V: Vector, P: Position<V>, S: Scene<V, P>>(
         }
         Ok(best)
     };
+    // Stair trials keep the inflated lip hit for the subsequent tread probe.
+    // At short time steps the bare shape may still miss the lip entirely.
     // Prefer inflated down-sweep (`extra_convex_radius = padding`, P1-6) on genuine walkable
     // flat/sloped faces so landing on slopes keeps full normal padding clearance; fall back to
     // uninflated + lowered when already within padding or when lateral padding inflation grazes
@@ -2701,8 +2901,8 @@ fn sweep_down<V: Vector, P: Position<V>, S: Scene<V, P>>(
         && hit.confirmed()
         && hit.status == CastStatus::Hit
         && hit.fraction > 0.
-        && walkable(cfg, hit)
-        && hit.contact.normal.dot(hit.contact.surface_normal) >= 0.9999
+        && ((walkable(cfg, hit) && hit.contact.normal.dot(hit.contact.surface_normal) >= 0.9999)
+            || (stair && hit.contact.normal.dot(cfg.up) > 1e-3))
     {
         if carried && let Some(carry) = carrier {
             hit.contact = carry.motion.advance_contact(hit.contact, 1.);
@@ -2769,7 +2969,10 @@ fn ledge_normal<V: Vector, P: Position<V>>(
 ) -> Hit<V, P> {
     if hit.confirmed()
         && cfg.steep(hit.contact.surface_normal)
-        && let Some(face) = previous.filter(|&face| same_ledge(cfg, face, hit.contact))
+        // A rounded edge has a changing normal as the capsule passes over it.
+        // A flat steep face in a promoted groove must keep its blocking plane.
+        && let Some(face) = previous.filter(|&face|same_ledge(cfg,face,hit.contact))
+        && (hit.contact.normal.dot(hit.contact.surface_normal)<0.99999 || hit.contact.normal.dot(face.normal)<0.99999)
     {
         hit.contact.surface_normal = face.surface_normal;
     }
@@ -2781,7 +2984,9 @@ fn floor<V: Vector, P: Position<V>, S: Scene<V, P>>(
     cfg: Tuning<V>,
     position: P,
     velocity: V,
+    upward_intent: bool,
     departed: Option<Surface>,
+    support: Option<CharacterContact<V, P>>,
     scene: &mut S,
     listener: &mut impl CharacterContactListener<V, P>,
     carrier: Option<Carrier<V, P, S::Rotation>>,
@@ -2790,11 +2995,12 @@ fn floor<V: Vector, P: Position<V>, S: Scene<V, P>>(
     if cfg.up == V::ZERO || cfg.snap == V::ZERO {
         return Ok(None);
     }
-    let Some((snapped, mut hit)) =
-        sweep_down(cfg, position, cfg.snap, carrier, dt, scene, listener, &[])?
+    let Some((mut snapped, mut hit)) =
+        sweep_down(cfg, position, cfg.snap, carrier, dt, scene, listener, false)?
     else {
         return Ok(None);
     };
+    hit = ledge_normal(cfg, hit, support);
     if !walkable(cfg, hit) {
         return Ok(None);
     }
@@ -2810,6 +3016,21 @@ fn floor<V: Vector, P: Position<V>, S: Scene<V, P>>(
     hit.contact.velocity =
         adjusted_contact_velocity(scene, listener, hit.contact, base_vel, dt)?.point_velocity;
     hit.contact.had_collision = true;
+    if let Some(carry) =
+        carrier.filter(|c| hit.contact.peer.is_none() && hit.contact.body == c.surface.body)
+    {
+        hit.contact.velocity = carry.total_velocity;
+    } else if let Some(dt) = dt
+        && hit.contact.peer.is_none()
+        && scene.body_type(hit.contact.body) == Some(BodyType::Kinematic)
+        && let Some(motion) = scene.step_motion(hit.contact.body, dt)?
+    {
+        let descent = motion.displacement(snapped, 1.).dot(cfg.up);
+        if descent < 0. {
+            snapped = snapped.shifted(cfg.up * descent);
+            hit.contact = motion.advance_contact(hit.contact, 1.);
+        }
+    }
 
     let relative = velocity - hit.contact.velocity;
     finite(relative.finite())?;
@@ -2818,7 +3039,7 @@ fn floor<V: Vector, P: Position<V>, S: Scene<V, P>>(
     let jumped_off_this = departed
         .is_some_and(|s| hit.contact.peer.is_none() && s.body == hit.contact.body)
         && relative.dot(cfg.up) > DEPART_DEADBAND;
-    let upward_jump = velocity.dot(cfg.up) > DEPART_DEADBAND
+    let upward_jump = upward_intent
         && relative.dot(cfg.up) > DEPART_DEADBAND
         && relative.dot(hit.normal()) > DEPART_DEADBAND;
     Ok(
@@ -2842,7 +3063,9 @@ pub(crate) fn stick_to_floor<V: Vector, P: Position<V>, S: Scene<V, P>>(
         cfg,
         state.position,
         velocity,
+        velocity.dot(cfg.up) > DEPART_DEADBAND,
         state.departed,
+        state.support,
         scene,
         listener,
         None,
@@ -3033,7 +3256,7 @@ fn stairs_impl<V: Vector, P: Position<V>, S: Scene<V, P>>(
     // 3. Sweep down onto the stair tread.
     let down = -lift + cfg.step_extra;
     let Some((position, mut hit)) =
-        sweep_down(cfg, moved, down, carrier, dt, scene, listener, &[])?
+        sweep_down(cfg, moved, down, carrier, dt, scene, listener, true)?
     else {
         return Ok(None);
     };
@@ -3063,7 +3286,7 @@ fn stairs_impl<V: Vector, P: Position<V>, S: Scene<V, P>>(
             return Ok(None);
         }
         let Some((probe_position, face)) =
-            sweep_down(cfg, probe_moved, down, carrier, dt, scene, listener, &[])?
+            sweep_down(cfg, probe_moved, down, carrier, dt, scene, listener, true)?
         else {
             return Ok(None);
         };
@@ -3092,7 +3315,7 @@ fn stairs_impl<V: Vector, P: Position<V>, S: Scene<V, P>>(
 pub(crate) fn swap_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
     cfg: Tuning<V>,
     mut candidate: Runtime<V, P>,
-    active: &mut ActiveContacts<V, P>,
+    active: Option<&mut ActiveContacts<V, P>>,
     max_penetration_depth: f32,
     dt: Option<f32>,
     scene: &mut S,
@@ -3128,8 +3351,8 @@ pub(crate) fn swap_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
             .support
             .filter(|_| candidate.ground == GroundState::OnGround);
         let velocity = candidate.velocity + candidate.carry();
+        let was_grounded = old_ground.is_some();
         candidate.detach();
-        let was_grounded = candidate.ground == GroundState::OnGround;
         let initial_jumping = candidate.velocity.dot(cfg.up) > DEPART_DEADBAND;
         classify_ground(
             cfg,
@@ -3150,8 +3373,11 @@ pub(crate) fn swap_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
         }
         finite(candidate.velocity.finite() && (candidate.velocity + candidate.carry()).finite())?;
         temp_active.canonicalize();
-        active.entries.clear();
-        active.entries.extend_from_slice(&temp_active.entries);
+        let Some(active) = active else {
+            return Ok(None);
+        };
+        core::mem::swap(active, &mut temp_active);
+
         Ok(Some(candidate))
     })();
     scratch.temp_active = temp_active;
@@ -3169,9 +3395,7 @@ fn prepare_pushes<V: Vector, P: Position<V>>(
     scratch: &mut Scratch<V, P>,
 ) {
     scratch.pushes.clear();
-    if cfg.max_strength <= 0. {
-        return;
-    }
+
     let budget = min_f64(cfg.max_strength as f64 * dt as f64, f32::MAX as f64) as f32;
     let gravity_len = gravity.length();
     let g_dir = if gravity_len > 0. {
@@ -3188,18 +3412,14 @@ fn prepare_pushes<V: Vector, P: Position<V>>(
         && gravity_len > 0.
         && scene.body_type(support.body) == Some(BodyType::Dynamic)
     {
-        // Skip redundant downward impulse when the support body is already stationary at rest
-        // underneath a stationary character so awake dynamic crates resting on static floors can
-        // accumulate sleep_time and go to sleep (P0-3 + P0-8).
-        let body_still = scene
-            .contact_velocity(support)
-            .is_some_and(|v| v.length() <= 1e-3);
+        // Only sleeping supports may omit a stationary load.
+
         let settled_at_rest = previous_support.is_some_and(|prev| {
             prev.peer.is_none()
                 && prev.body == support.body
                 && prev.position.difference(support.position).length() <= cfg.tolerance
         }) && state.velocity.length() <= 1e-3
-            && (scene.is_body_awake(support.body) == Some(false) || body_still);
+            && scene.is_body_awake(support.body) == Some(false);
         let normal_dot_g = support.surface_normal.dot(g_dir);
         if !settled_at_rest && normal_dot_g < 0. {
             let mass = 1.0 / cfg.inverse_mass;
@@ -3245,10 +3465,20 @@ fn prepare_pushes<V: Vector, P: Position<V>>(
             if inverse_mass <= 0. {
                 continue;
             }
-            let other = scene.contact_velocity(contact).unwrap_or(V::ZERO);
+            // Both sides of the closing speed must refer to the same point.
+            // The rider follows a chord, not the instantaneous velocity of the foot.
+            let other = if state.ground == GroundState::OnGround
+                && state
+                    .support
+                    .is_some_and(|s| s.peer.is_none() && s.body == contact.body)
+            {
+                state.carry()
+            } else {
+                scene.contact_velocity(contact).unwrap_or(V::ZERO)
+            };
             let pen = max_f32(-contact.separation - cfg.tolerance, 0.);
             let pen_speed = if pen > 0. {
-                min_f32(pen * PENETRATION_PUSH_FACTOR / dt, 2.0)
+                min_f32(pen * PENETRATION_PUSH_RATE, 2.)
             } else {
                 0.
             };
@@ -3258,9 +3488,7 @@ fn prepare_pushes<V: Vector, P: Position<V>>(
                 continue;
             }
             let mut impulse_vec = (-normal * impulse_mag).clean();
-            // Cancel downward gravity component on lateral pushes when gravitational weight
-            // is applied separately so downward force is never double-counted (P0-8).
-            if g_dir != V::ZERO && weight_push.is_some_and(|w| w.body == contact.body) {
+            if g_dir != V::ZERO {
                 let down_comp = impulse_vec.dot(g_dir);
                 if down_comp > 0. {
                     impulse_vec = (impulse_vec - g_dir * down_comp).clean();
@@ -3510,6 +3738,7 @@ fn apply_dynamic_knockback<V: Vector, P: Position<V>, S: Scene<V, P>>(
 /// `max_offset`, sorted ascending by distance (with canonical coordinate tie-breaking).
 pub(crate) fn generate_clearance_offsets<V: Vector, P: Copy>(
     cfg: Tuning<V>,
+    rotation: impl Rotation<V>,
     max_offset: f32,
     blocking_hits: &[Hit<V, P>],
     out: &mut [V; 64],
@@ -3579,7 +3808,8 @@ pub(crate) fn generate_clearance_offsets<V: Vector, P: Copy>(
     }
 
     // 2. Canonical orthonormal lateral ring lattice + upward vertical offsets.
-    let (t1, t2) = V::ortho_basis(cfg.up);
+    let (a, b) = V::ortho_basis(rotation.inverse().apply(cfg.up));
+    let (t1, t2) = (rotation.apply(a), rotation.apply(b));
     let diag = core::f32::consts::FRAC_1_SQRT_2;
     let mut dirs = [V::ZERO; 10];
     let mut dir_count = 0usize;
@@ -3857,7 +4087,7 @@ pub(crate) fn probe_ledge<V: Vector, P: Position<V>, S: Scene<V, P>>(
 
     // 3. Re-probe downward support AT the final horizontal `stand_inset` (plus back-foot
     // coverage) to reject narrow knife ledges and obtain exact uphill/downhill surface height.
-    let horiz_extent = scene.shape_horiz_extent(up);
+    let horiz_extent = scene.directional_extent(into_wall);
     let stand_inset = max_f32(settings.top_inset, horiz_extent + cfg.padding);
     let stand_world_horiz = (wall_from_start_horiz + into_wall * stand_inset).clean();
     let max_slope_tan = sqrt_f32(max_f32(1.0 - ledge_slope_cos * ledge_slope_cos, 0.0))

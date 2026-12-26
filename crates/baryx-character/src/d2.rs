@@ -1857,7 +1857,7 @@ macro_rules! controller2d {
                 };
                 let filter = QueryFilter2d {
                     body_types: 1 << (BodyType::Kinematic as u8),
-                    sensor_mode: SensorMode::Include,
+                    sensor_mode: SensorMode::Exclude,
                     ..QueryFilter2d::ALL
                 };
                 let probe_shape = &self.profiles[self.state.profile.0 as usize].shape;
@@ -1939,7 +1939,7 @@ macro_rules! controller2d {
                 Ok(())
             }
 
-            /// Refreshes the cached support velocity matching `step()`'s predicted kinematic arc chord
+            /// Refreshes the cached support velocity matching `step()`'s carrier chord at the character origin
             /// plus conveyor tangent speed (`P1-3`).
             pub fn update_ground_velocity_for_step(
                 &mut self,
@@ -1947,8 +1947,9 @@ macro_rules! controller2d {
                 dt: f32,
             ) -> Result {
                 finite(dt.is_finite())?;
-                check(dt > 0.)?;
+                check((1e-8..=1e3).contains(&dt))?;
                 self.sync_from_shared();
+                let position = self.state.position;
                 motion::refresh_velocity(&mut self.state, |contact| {
                     if contact.peer.is_some() {
                         return Ok(Some(contact.velocity));
@@ -1964,13 +1965,19 @@ macro_rules! controller2d {
                                 .ok_or(PhysicsError::InvalidHandle)?;
                             let end = query.predicted_step_pose(contact.body, dt)?;
                             let motion = StepMotion::new(start.p, end.p, start.q, end.q);
-                            let chord = motion.displacement(contact.position, 1.) * (1. / dt);
+                            let chord = motion.displacement(position, 1.) * (1. / dt);
                             Ok(Some((chord + conv).flush_subnormal()))
                         }
                         Some(BodyType::Dynamic) => {
-                            let base = query
-                                .velocity_at_point(contact.body, contact.position)
-                                .ok_or(PhysicsError::NonFinite)?;
+                            let view = $vel_view { query, peers: &[] };
+                            let base = if let Some(motion) = view.dynamic_motion(contact.body, dt) {
+                                motion.displacement(position, 1.) * (1. / dt)
+                            } else {
+                                query
+                                    .velocity_at_point(contact.body, position)
+                                    .ok_or(PhysicsError::NonFinite)?
+                            };
+
                             Ok(Some((base + conv).flush_subnormal()))
                         }
                         Some(BodyType::Static) => Ok(Some(conv.flush_subnormal())),
@@ -2096,6 +2103,8 @@ macro_rules! controller2d {
                 listener: &mut impl CharacterContactListener<Vec2, $point>,
                 commands: &mut impl CharacterCommands2d<$point>,
             ) -> Result {
+                finite(dt.is_finite() && gravity.is_finite())?;
+                check((1e-8..=1e3).contains(&dt))?;
                 self.validate_proxy(query)?;
                 validate_peers_2d(peers)?;
                 self.sync_from_shared();
@@ -2141,7 +2150,18 @@ macro_rules! controller2d {
                 displacement: Vec2,
                 query: &QueryView2d<'_, $world>,
             ) -> Result<bool> {
+                self.walk_stairs_with(displacement, query, &[], &mut DefaultContactListener)
+            }
+            /// Applies the same peer filtering and contact listener as an extended update.
+            pub fn walk_stairs_with(
+                &mut self,
+                displacement: Vec2,
+                query: &QueryView2d<'_, $world>,
+                peers: &[CharacterPeer2d<'_, $point>],
+                listener: &mut impl CharacterContactListener<Vec2, $point>,
+            ) -> Result<bool> {
                 self.validate_proxy(query)?;
+                validate_peers_2d(peers)?;
                 finite(displacement.length_squared().is_finite())?;
                 self.sync_from_shared();
                 let cfg = self.state.tuning(self.static_cfg);
@@ -2156,15 +2176,15 @@ macro_rules! controller2d {
                     self.rotation,
                     cfg,
                     passages,
-                    &[]
+                    peers
                 );
-                let mut listener = DefaultContactListener;
+
                 let Some((position, contact)) = motion::stairs(
                     cfg,
                     self.state.position,
                     displacement,
                     &mut scene,
-                    &mut listener,
+                    listener,
                     &mut self.scratch,
                 )?
                 else {
@@ -2178,7 +2198,7 @@ macro_rules! controller2d {
                     &mut self.active_contacts,
                     contact,
                     &scene,
-                    &mut listener,
+                    listener,
                 )?;
                 self.state = state;
                 self.publish_shared();
@@ -2187,7 +2207,17 @@ macro_rules! controller2d {
 
             /// Tries a downward support sweep. Does nothing in top-down mode or during a jump.
             pub fn stick_to_floor(&mut self, query: &QueryView2d<'_, $world>) -> Result<bool> {
+                self.stick_to_floor_with(query, &[], &mut DefaultContactListener)
+            }
+            /// Applies the same peer filtering and contact listener as an extended update.
+            pub fn stick_to_floor_with(
+                &mut self,
+                query: &QueryView2d<'_, $world>,
+                peers: &[CharacterPeer2d<'_, $point>],
+                listener: &mut impl CharacterContactListener<Vec2, $point>,
+            ) -> Result<bool> {
                 self.validate_proxy(query)?;
+                validate_peers_2d(peers)?;
                 self.sync_from_shared();
                 let cfg = self.state.tuning(self.static_cfg);
                 let mut scene = bind_scene!(
@@ -2198,15 +2228,15 @@ macro_rules! controller2d {
                     self.rotation,
                     cfg,
                     passages,
-                    &[]
+                    peers
                 );
-                let mut listener = DefaultContactListener;
+
                 let snapped = motion::stick_to_floor(
                     cfg,
                     &mut self.state,
                     &mut self.active_contacts,
                     &mut scene,
-                    &mut listener,
+                    listener,
                 )?;
                 if snapped {
                     self.publish_shared();
@@ -2232,10 +2262,30 @@ macro_rules! controller2d {
                 dt: Option<f32>,
                 query: &QueryView2d<'_, $world>,
             ) -> Result<bool> {
+                self.set_shape_with_listener(
+                    id,
+                    max_penetration_depth,
+                    dt,
+                    query,
+                    &[],
+                    &mut DefaultContactListener,
+                )
+            }
+            /// Applies the same peer filtering and contact listener as an extended update.
+            pub fn set_shape_with_listener(
+                &mut self,
+                id: CharacterShapeId,
+                max_penetration_depth: f32,
+                dt: Option<f32>,
+                query: &QueryView2d<'_, $world>,
+                peers: &[CharacterPeer2d<'_, $point>],
+                listener: &mut impl CharacterContactListener<Vec2, $point>,
+            ) -> Result<bool> {
                 self.validate_proxy(query)?;
+                validate_peers_2d(peers)?;
                 if let Some(dt) = dt {
                     finite(dt.is_finite())?;
-                    check(dt > 0.)?;
+                    check((1e-8..=1e3).contains(&dt))?;
                 }
                 self.sync_from_shared();
                 let cfg = self.state.tuning(self.static_cfg);
@@ -2253,22 +2303,22 @@ macro_rules! controller2d {
                     self.state.position.shifted(cfg.up * change)
                 };
                 let mut scene =
-                    bind_scene!(self, $scene, query, id, self.rotation, cfg, passages, &[]);
+                    bind_scene!(self, $scene, query, id, self.rotation, cfg, passages, peers);
                 let candidate = Runtime {
                     position,
                     profile: id,
                     proxy_shape_dirty: self.state.proxy_shape_dirty || id != self.state.profile,
                     ..self.state
                 };
-                let mut listener = DefaultContactListener;
+
                 let Some(state) = motion::swap_shape(
                     cfg,
                     candidate,
-                    &mut self.active_contacts,
+                    Some(&mut self.active_contacts),
                     max_penetration_depth,
                     dt,
                     &mut scene,
-                    &mut listener,
+                    listener,
                     &mut self.scratch,
                 )?
                 else {
@@ -2372,7 +2422,7 @@ macro_rules! controller2d {
                     let centered_fit = motion::swap_shape(
                         cfg,
                         centered_candidate,
-                        &mut self.active_contacts,
+                        centered_reachable.then_some(&mut self.active_contacts),
                         max_penetration_depth,
                         None,
                         &mut scene,
@@ -2391,6 +2441,7 @@ macro_rules! controller2d {
                 let mut offsets = [Vec2::ZERO; 64];
                 let count = motion::generate_clearance_offsets(
                     cfg,
+                    self.rotation,
                     max_offset,
                     &self.scratch.reduced,
                     &mut offsets,
@@ -2432,7 +2483,7 @@ macro_rules! controller2d {
                     if let Some(state) = motion::swap_shape(
                         cfg,
                         candidate,
-                        &mut self.active_contacts,
+                        Some(&mut self.active_contacts),
                         max_penetration_depth,
                         None,
                         &mut target_scene,
@@ -2646,7 +2697,7 @@ macro_rules! controller2d {
                 let Some(state) = motion::swap_shape(
                     cfg,
                     self.state,
-                    &mut self.active_contacts,
+                    Some(&mut self.active_contacts),
                     max_penetration_depth,
                     None,
                     &mut scene,
@@ -2964,6 +3015,17 @@ macro_rules! controller2d {
         }
 
         impl $vel_view<'_> {
+            fn dynamic_motion(
+                &self,
+                body: BodyId,
+                dt: f32,
+            ) -> Option<StepMotion<Vec2, $point, Rot2>> {
+                let (origin, lin, ang) = self.body_motion_state(body, None)?;
+                if ang == 0. {
+                    return None;
+                }
+                Some($scene::step_motion_from_velocities(origin, lin, ang, dt))
+            }
             fn peer_by_id(&self, id: u64) -> Option<&CharacterPeer2d<'_, $point>> {
                 let idx = self.peers.binary_search_by_key(&id, |p| p.id).ok()?;
                 self.peers.get(idx)
@@ -3039,9 +3101,44 @@ macro_rules! controller2d {
                     }
                     BodyType::Dynamic => self.query.body_velocity(body)?,
                 };
-                Some((tf.p, lin, ang))
+                let mut origin = tf.p;
+                if self.query.body_type(body) == Some(BodyType::Dynamic) && ang.abs() > 1e-8 {
+                    // At the body origin v - v_com = omega x (origin - com). The component
+                    // parallel to omega cancels in both the chord and the point velocity.
+                    let dv = self.query.velocity_at_point(body, tf.p)? - lin;
+                    origin = tf.p.shifted(Vec2::new(-dv.y, dv.x) * (1. / ang));
+                }
+                Some((origin, lin, ang))
             }
 
+            fn adjusted_origin(&self, body: BodyId, origin: $point) -> $point {
+                // A listener can supply a different rotation axis, including on a stationary
+                // body. The public query view exposes inverse effective mass, whose sum over
+                // orthogonal directions is a quadratic centered on the world COM. Recover
+                // its minimum from symmetric samples only when the angular hook changes it.
+                if self.query.body_type(body) != Some(BodyType::Dynamic) {
+                    return origin;
+                }
+                let estimate = (|| {
+                    let component = |axis: Vec2, normal: Vec2| -> Option<f32> {
+                        let m = |delta| {
+                            self.query
+                                .inverse_mass_at_point(body, origin.shifted(delta), normal)
+                        };
+                        let plus = m(axis)?;
+                        let minus = m(-axis)?;
+                        let curvature = plus + minus - 2. * m(Vec2::ZERO)?;
+                        (curvature > 0.).then(|| 0.5 * (minus - plus) / curvature)
+                    };
+                    Some(Vec2::new(
+                        component(Vec2::X, Vec2::Y)?,
+                        component(Vec2::Y, Vec2::X)?,
+                    ))
+                })();
+                estimate
+                    .filter(|delta| delta.is_finite())
+                    .map_or(origin, |delta| origin.shifted(delta))
+            }
             fn point_velocity_from_body(
                 origin: $point,
                 point: $point,
@@ -3078,6 +3175,9 @@ macro_rules! controller2d {
                 self.vel_view().body_motion_state(body, dt)
             }
 
+            fn adjusted_origin(&self, body: BodyId, origin: $point) -> $point {
+                self.vel_view().adjusted_origin(body, origin)
+            }
             fn point_velocity_from_body(
                 origin: $point,
                 point: $point,
@@ -3416,12 +3516,15 @@ macro_rules! controller2d {
                 body: BodyId,
                 dt: f32,
             ) -> Result<Option<StepMotion<Vec2, $point, Rot2>>> {
-                // Restrict predicted_step_pose carrier tracking strictly to Kinematic supports (P0-3).
-                if self.query.is_body_enabled(body) != Some(true)
-                    || self.query.body_type(body) != Some(BodyType::Kinematic)
-                {
+                if self.query.is_body_enabled(body) != Some(true) {
                     return Ok(None);
                 }
+                match self.query.body_type(body) {
+                    Some(BodyType::Dynamic) => return Ok(self.vel_view().dynamic_motion(body, dt)),
+                    Some(BodyType::Kinematic) => {}
+                    _ => return Ok(None),
+                }
+
                 let start = self
                     .query
                     .body_transform(body)
@@ -3450,7 +3553,8 @@ macro_rules! controller2d {
                             p: shape_pos,
                             q: self.rotation,
                         },
-                        Vec2::ZERO,
+                        rotation.rotate(self.rotation.rotate(cfg.shape_offset))
+                            - self.rotation.rotate(cfg.shape_offset),
                         angle,
                         self.solid_filter,
                         |hit| {
@@ -3567,6 +3671,30 @@ macro_rules! controller2d {
                 StepMotion::new(origin, end_p, Rot2::IDENTITY, end_q)
             }
 
+            fn directional_extent(&self, dir: Vec2) -> f32 {
+                let d = self.rotation.inv_rotate(dir).unit();
+                match self.shape.primitive() {
+                    Shape2d::Circle(c) => c.radius,
+                    Shape2d::Box(b) => {
+                        abs_f32(d.x) * b.half_extents.x + abs_f32(d.y) * b.half_extents.y
+                    }
+                    Shape2d::Capsule(c) => abs_f32((c.b - c.a).dot(d)) * 0.5 + c.radius,
+                    Shape2d::Polygon(poly) => {
+                        let support = |n: Vec2| {
+                            poly.vertices()
+                                .iter()
+                                .map(|p| p.dot(n))
+                                .fold(f32::MIN, baryx_foundation::math::max_f32)
+                        };
+                        (support(d) + support(-d)) * 0.5 + poly.radius
+                    }
+                    _ => {
+                        -(bottom(self.shape, self.rotation, dir)
+                            + bottom(self.shape, self.rotation, -dir))
+                            * 0.5
+                    }
+                }
+            }
             fn shape_horiz_extent(&self, up: Vec2) -> f32 {
                 horiz_extent_2d(self.shape, self.rotation, up)
             }

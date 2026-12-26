@@ -2003,9 +2003,10 @@ mod d3_parity {
             abs_f32(abs_f32(total_angle) - 9.0) < 0.05,
             "composed turntable total angle mismatch: {total_angle}"
         );
-        // Jump inherits exact total tangential velocity 3.0 x r.
+        // Jump inherits the composed finite rotation chord at the rider origin.
         let p_jump = rider.position();
-        let expected_v = Vec3::new(0.0, 3.0, 0.0).cross(Vec3::new(p_jump.x, 0.0, p_jump.z));
+        let expected_v =
+            (Quat::from_axis_angle(Vec3::Y, 3. * DT).rotate(p_jump) - p_jump) * (1. / DT);
         world.sync_queries().unwrap();
         cmds.clear(500);
         rider
@@ -2025,7 +2026,7 @@ mod d3_parity {
         let jv = rider.linear_velocity();
         let err = Vec3::new(jv.x - expected_v.x, 0.0, jv.z - expected_v.z).length();
         assert!(
-            err < 0.15,
+            err < 0.002,
             "composed turntable jump velocity mismatch: got={jv:?}, expected={expected_v:?}"
         );
     }

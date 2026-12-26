@@ -174,9 +174,8 @@ fn target_driven_platform_carries_translation_rotation_and_point_velocity() {
         let rotation = Rot2::from_radians((16 - (tick % 32 - 16_i32).abs()) as f32 * 0.02);
         world.set_kinematic_target(body, target, rotation).unwrap();
         let query = world.query_view().unwrap();
-        let expected_velocity = query
-            .try_predicted_velocity_at_point(body, player.ground_position(), DT)
-            .unwrap();
+        let expected_velocity = (target + rotation.rotate(local) - player.position()) * (1. / DT);
+
         player.update(DT, G, &query, &mut commands).unwrap();
         assert_eq!(player.ground_body(), Some(body));
         near(player.position(), target + rotation.rotate(local), 0.001);

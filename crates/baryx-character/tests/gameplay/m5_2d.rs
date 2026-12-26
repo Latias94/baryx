@@ -281,10 +281,22 @@ fn p0_3_standing_on_awake_dynamic_crate_zero_jitter_and_sleeps_2d() {
         max_y - min_y < 0.025,
         "2D dynamic crate jitter: min_y={min_y}, max_y={max_y}"
     );
-    assert!(
-        slept,
-        "2D dynamic crate under stationary character never slept"
-    );
+    // ImpulseAtPoint wakes the receiving body. Allow sleep once the load is removed,
+    // then ensure a stationary rider does not wake the sleeping support.
+    for _ in 0..180 {
+        if slept {
+            break;
+        }
+        world.step(DT, &InlineScheduler).unwrap();
+        slept = world.is_body_awake(crate_body) == Some(false);
+    }
+    assert!(slept, "crate never slept after unloading");
+    world.sync_queries();
+    commands.clear();
+    step_char(&mut player, &world, DT, Vec2::ZERO, &mut commands);
+    commands.apply(&mut world).unwrap();
+    assert_eq!(player.ground_body(), Some(crate_body));
+    assert_eq!(world.is_body_awake(crate_body), Some(false));
 }
 
 // ---------------------------------------------------------------------------
