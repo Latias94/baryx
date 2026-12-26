@@ -383,3 +383,65 @@ impl MutableCompoundShape3d {
         })
     }
 }
+
+/// Compound geometry backed by the editable descriptor's refittable binary BVH.
+pub type CompoundShape3d = MutableCompoundShape3d;
+impl MutableCompoundShape3d {
+    pub(crate) fn visit_bounds<T>(
+        &self,
+        k: usize,
+        state: &mut T,
+        accept: &impl Fn(&T, Aabb3) -> bool,
+        visit: &mut impl FnMut(&mut T, u32, &CompoundChild3d),
+    ) {
+        let Some(&b) = self.bounds.get(k) else { return };
+        if !b.intersects(b) || !accept(state, b) {
+            return;
+        }
+        let base = self.bounds.len() / 2;
+        if k < base {
+            self.visit_bounds(2 * k, state, accept, visit);
+            self.visit_bounds(2 * k + 1, state, accept, visit)
+        } else if let Some(Some(child)) = self.children.get(k - base) {
+            visit(state, (k - base) as u32, child)
+        }
+    }
+}
+/// Projects onto the nearest child boundary. Equal distances prefer the lowest live slot.
+pub fn project_point_compound_3d(
+    c: &CompoundShape3d,
+    tf: Transform3,
+    p: Vec3,
+    mode: baryx_foundation::simd::SimdMode,
+) -> Option<crate::PointProjection3d> {
+    if !valid_tf(tf) || !p.is_finite() {
+        return None;
+    }
+    let p = crate::local(tf, p);
+    let mut best: Option<crate::PointProjection3d> = None;
+    c.visit_bounds(
+        1,
+        &mut best,
+        &|best, b| {
+            best.is_none_or(|h| (p.min(b.max).max(b.min) - p).length() <= h.distance.next_up())
+        },
+        &mut |best, id, child| {
+            let mut h = crate::project_point_bounded_3d(
+                &child.shape,
+                child.local_transform,
+                p,
+                best.map_or(f32::INFINITY, |h| h.distance),
+                mode,
+            );
+            if h.distance.is_finite() && best.is_none_or(|b| h.distance < b.distance) {
+                h.subshape_id = id;
+                h.subshape = id;
+                *best = Some(h);
+            }
+        },
+    );
+    let mut h = best?;
+    h.point = tf.transform_point(h.point);
+    h.normal = tf.q.rotate(h.normal);
+    Some(h)
+}

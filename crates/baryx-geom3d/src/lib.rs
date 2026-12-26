@@ -4,6 +4,29 @@
 //! shape casts. It sits on `baryx-foundation` and supplies `baryx-3d` with [Shape3d]
 //! and [Manifold3d]. Cook meshes once and share them across queries. Open triangles have no solid interior.
 //!
+//! ## Standalone geometry
+//!
+//! - [try_project_point_3d] returns an optional boundary witness. [project_point_3d]
+//!   retains its infinite-distance miss sentinel for existing simulation queries.
+//! - [shape_distance_3d] and [intersection_test_3d] treat voxels as occupied cells.
+//!   [TriMesh3d] and [HeightField3d] represent open, two-sided surfaces.
+//! - [TriangleBvh3d] skips adjacency cooking for picking. Stable original triangle
+//!   ordinals are available through [ShapeRayHit3d::subshape_id].
+//! - [StaticScene3d] shares picking meshes and collision shapes across instances.
+//! - [get_triangles_in_aabb_3d] selects complete intersecting triangles for tile baking.
+//!   [split_mesh_by_plane_3d] creates new cut vertices and optionally caps closed loops.
+//!
+//! ```rust
+//! use baryx_foundation::{bvh::Ray3d, math::Vec3, simd::SimdMode};
+//! use baryx_geom3d::{BackFaceMode, TriangleBvh3d};
+//! let mesh = TriangleBvh3d::from_f32_arrays(
+//!     &[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]], &[[0, 0, 0], [0, 1, 2]],
+//! ).unwrap();
+//! let ray = Ray3d { origin: Vec3::new(0.2, 0.3, 4.), dir: -Vec3::Z, max_t: 5. };
+//! let hit = mesh.raycast_closest(ray, BackFaceMode::Cull, SimdMode::Auto).unwrap();
+//! assert_eq!((hit.precise_t, hit.subshape_id), (4., 1));
+//! ```
+//!
 //! ## Ray origins
 //!
 //! [point_in_shape_3d] includes solid boundaries. The engine uses containment to
@@ -39,6 +62,16 @@
 
 extern crate alloc;
 
+mod export;
+pub use export::*;
+mod picking;
+pub use picking::*;
+mod scene;
+pub use scene::*;
+mod separation;
+pub use separation::*;
+mod cutting;
+pub use cutting::*;
 mod compound;
 pub use compound::*;
 mod half_space;
