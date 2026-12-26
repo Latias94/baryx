@@ -8,10 +8,10 @@ use alloc::vec::Vec;
 use super::node::{
     ALL_FILTERS_OPEN_BIT, Bvh4Node3d, CHILD_INDEX_MASK, CollisionFilter, EMPTY_SLOT, IS_LEAF_BIT,
 };
-use super::slab::{PreparedRay3d, padded_limit};
+use super::slab::{PreparedSweep3d, padded_limit};
 use crate::math::{
-    Aabb3, DVec3, Vec3, abs_f32, abs_f64, canonicalize_zero_f32, canonicalize_zero_f64, max_f32,
-    max_f64, min_f32, min_f64, narrow_down_f32, narrow_up_f32,
+    Aabb3, DVec3, Vec3, canonicalize_zero_f32, canonicalize_zero_f64, max_f32, max_f64, min_f32,
+    min_f64, narrow_down_f32, narrow_up_f32,
 };
 use crate::simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4};
 
@@ -744,12 +744,11 @@ impl StaticChunkBvh4_3d {
         let mut t_enter = 0.0_f64;
         let mut t_exit = max_t;
         for axis in 0..3 {
-            if abs_f64(dir_arr[axis]) > 1.0e-20 {
-                let inv = 1.0 / dir_arr[axis];
-                let t0 = (bmin[axis] - orig_arr[axis]) * inv;
-                let t1 = (bmax[axis] - orig_arr[axis]) * inv;
-                let lo = min_f64(t0, t1);
-                let hi = max_f64(t0, t1);
+            if dir_arr[axis] != 0.0 {
+                let t0 = (bmin[axis] - orig_arr[axis]) / dir_arr[axis];
+                let t1 = (bmax[axis] - orig_arr[axis]) / dir_arr[axis];
+                let lo = min_f64(t0, t1).next_down();
+                let hi = max_f64(t0, t1).next_up();
                 t_enter = max_f64(t_enter, lo);
                 t_exit = min_f64(t_exit, hi);
             } else if orig_arr[axis] < bmin[axis] || orig_arr[axis] > bmax[axis] {
@@ -871,264 +870,34 @@ impl<F: FnMut(u32)> Simd4Dispatch for AabbQuery3d<'_, F> {
 }
 
 #[inline(always)]
-pub(super) fn ray_node_prepared<S: Simd4>(
+pub(super) fn sweep_node_prepared<S: Simd4>(
     s: S,
     node: &Bvh4Node3d,
-    ray: PreparedRay3d<S>,
+    ray: PreparedSweep3d<S>,
     q_filters: S::U32s,
     best_t_pad: S::F32s,
 ) -> (u32, S::F32s) {
-    let constants = (ray.pad, ray.inf);
     let (t_enter, t_exit, vx) = ray.x.slab(
         s,
         s.load_f32s(&node.min_x),
         s.load_f32s(&node.max_x),
         (ray.zero_f, best_t_pad),
-        constants,
     );
     let (t_enter, t_exit, vy) = ray.y.slab(
         s,
         s.load_f32s(&node.min_y),
         s.load_f32s(&node.max_y),
         (t_enter, t_exit),
-        constants,
     );
     let (t_enter, t_exit, vz) = ray.z.slab(
         s,
         s.load_f32s(&node.min_z),
         s.load_f32s(&node.max_z),
         (t_enter, t_exit),
-        constants,
     );
 
     let mem = s.load_u32s(&node.memberships);
     let mem_ok = s.mask_not(s.cmp_eq_u32(s.bit_and_u32(mem, q_filters), ray.zero_u));
-    let hit = s.mask_and(
-        s.mask_and(s.mask_and(vx, vy), vz),
-        s.mask_and(s.cmp_le(t_enter, t_exit), mem_ok),
-    );
-
-    (s.bitmask(hit), t_enter)
-}
-
-const SWEEP_EXIT_PADDING: f32 = 4.0 * f32::EPSILON;
-
-#[derive(Copy, Clone)]
-struct PreparedSweepAxis<S: Simd4> {
-    q_lo: f32,
-    q_hi: f32,
-    dir: f32,
-    vq_lo: S::F32s,
-    vq_hi: S::F32s,
-    inv: S::F32s,
-    parallel: bool,
-    positive: bool,
-    safe_finite: bool,
-}
-
-impl<S: Simd4> PreparedSweepAxis<S> {
-    #[inline(always)]
-    fn new(s: S, q_lo: f32, q_hi: f32, dir: f32, root_min: f32, root_max: f32) -> Self {
-        let parallel = abs_f32(dir) <= 1.0e-20;
-        let positive = dir >= 0.0;
-        let inv = if parallel { 0.0 } else { 1.0 / dir };
-        let safe_finite = root_min <= root_max
-            && inv.is_finite()
-            && (root_min - q_hi).is_finite()
-            && (root_max - q_hi).is_finite()
-            && (root_min - q_lo).is_finite()
-            && (root_max - q_lo).is_finite()
-            && ((root_min - q_hi) * inv).is_finite()
-            && ((root_max - q_lo) * inv).is_finite()
-            && ((root_max - q_hi) * inv).is_finite()
-            && ((root_min - q_lo) * inv).is_finite();
-        Self {
-            q_lo,
-            q_hi,
-            dir,
-            vq_lo: s.splat_f32(q_lo),
-            vq_hi: s.splat_f32(q_hi),
-            inv: s.splat_f32(inv),
-            parallel,
-            positive,
-            safe_finite,
-        }
-    }
-
-    #[inline(always)]
-    fn slab(
-        self,
-        s: S,
-        bmin: S::F32s,
-        bmax: S::F32s,
-        interval: (S::F32s, S::F32s),
-        constants: (S::F32s, S::F32s),
-    ) -> (S::F32s, S::F32s, S::Mask) {
-        let (t_enter, t_exit) = interval;
-        let (pad, inf) = constants;
-        if self.parallel {
-            let inside = s.mask_and(s.cmp_le(bmin, self.vq_hi), s.cmp_ge(bmax, self.vq_lo));
-            return (t_enter, t_exit, inside);
-        }
-
-        let valid = s.cmp_le(bmin, bmax);
-        let (delta_near, delta_far) = if self.positive {
-            (s.sub(bmin, self.vq_hi), s.sub(bmax, self.vq_lo))
-        } else {
-            (s.sub(bmax, self.vq_lo), s.sub(bmin, self.vq_hi))
-        };
-        let t_near = s.mul(delta_near, self.inv);
-        let t_far = s.mul(delta_far, self.inv);
-        let hi_adj = s.add(t_far, s.mul(s.abs(t_far), pad));
-
-        if self.safe_finite {
-            return (s.max(t_enter, t_near), s.min(t_exit, hi_adj), valid);
-        }
-
-        let finite = s.mask_and(
-            s.mask_and(
-                s.cmp_lt(s.abs(delta_near), inf),
-                s.cmp_lt(s.abs(delta_far), inf),
-            ),
-            s.mask_and(s.cmp_lt(s.abs(t_near), inf), s.cmp_lt(s.abs(t_far), inf)),
-        );
-        let overflow = s.bitmask(s.mask_and(valid, s.mask_not(finite)));
-        if overflow == 0 {
-            return (s.max(t_enter, t_near), s.min(t_exit, hi_adj), valid);
-        }
-
-        let mut mins = [0.0; 4];
-        let mut maxs = [0.0; 4];
-        let mut entries = [0.0; 4];
-        let mut exits = [0.0; 4];
-        s.store_f32s(bmin, &mut mins);
-        s.store_f32s(bmax, &mut maxs);
-        s.store_f32s(t_near, &mut entries);
-        s.store_f32s(hi_adj, &mut exits);
-        repair_overflowing_sweep_slabs(
-            self.q_lo,
-            self.q_hi,
-            self.dir,
-            overflow,
-            &mins,
-            &maxs,
-            &mut entries,
-            &mut exits,
-        );
-        (
-            s.max(t_enter, s.load_f32s(&entries)),
-            s.min(t_exit, s.load_f32s(&exits)),
-            valid,
-        )
-    }
-}
-
-#[cold]
-#[allow(clippy::too_many_arguments)]
-fn repair_overflowing_sweep_slabs(
-    q_lo: f32,
-    q_hi: f32,
-    dir: f32,
-    mut mask: u32,
-    mins: &[f32; 4],
-    maxs: &[f32; 4],
-    entries: &mut [f32; 4],
-    exits: &mut [f32; 4],
-) {
-    let dir = f64::from(dir);
-    let (near, far, q_near, q_far) = if dir > 0.0 {
-        (mins, maxs, f64::from(q_hi), f64::from(q_lo))
-    } else {
-        (maxs, mins, f64::from(q_lo), f64::from(q_hi))
-    };
-    while mask != 0 {
-        let lane = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        entries[lane] = narrow_down_f32((f64::from(near[lane]) - q_near) / dir);
-        exits[lane] = narrow_up_f32((f64::from(far[lane]) - q_far) / dir);
-    }
-}
-
-#[derive(Copy, Clone)]
-struct PreparedSweep3d<S: Simd4> {
-    x: PreparedSweepAxis<S>,
-    y: PreparedSweepAxis<S>,
-    z: PreparedSweepAxis<S>,
-    zero_u: S::U32s,
-    zero_f: S::F32s,
-    pad: S::F32s,
-    inf: S::F32s,
-}
-
-impl<S: Simd4> PreparedSweep3d<S> {
-    #[inline(always)]
-    fn new(s: S, bounds: Aabb3, dir: Vec3, root_bounds: Aabb3) -> Self {
-        Self {
-            x: PreparedSweepAxis::new(
-                s,
-                bounds.min.x,
-                bounds.max.x,
-                dir.x,
-                root_bounds.min.x,
-                root_bounds.max.x,
-            ),
-            y: PreparedSweepAxis::new(
-                s,
-                bounds.min.y,
-                bounds.max.y,
-                dir.y,
-                root_bounds.min.y,
-                root_bounds.max.y,
-            ),
-            z: PreparedSweepAxis::new(
-                s,
-                bounds.min.z,
-                bounds.max.z,
-                dir.z,
-                root_bounds.min.z,
-                root_bounds.max.z,
-            ),
-            zero_u: s.splat_u32(0),
-            zero_f: s.splat_f32(0.0),
-            pad: s.splat_f32(SWEEP_EXIT_PADDING),
-            inf: s.splat_f32(f32::INFINITY),
-        }
-    }
-}
-
-#[inline(always)]
-fn sweep_node_prepared<S: Simd4>(
-    s: S,
-    node: &Bvh4Node3d,
-    sweep: PreparedSweep3d<S>,
-    q_filters: S::U32s,
-    best_t_pad: S::F32s,
-) -> (u32, S::F32s) {
-    let constants = (sweep.pad, sweep.inf);
-    let (t_enter, t_exit, vx) = sweep.x.slab(
-        s,
-        s.load_f32s(&node.min_x),
-        s.load_f32s(&node.max_x),
-        (sweep.zero_f, best_t_pad),
-        constants,
-    );
-    let (t_enter, t_exit, vy) = sweep.y.slab(
-        s,
-        s.load_f32s(&node.min_y),
-        s.load_f32s(&node.max_y),
-        (t_enter, t_exit),
-        constants,
-    );
-    let (t_enter, t_exit, vz) = sweep.z.slab(
-        s,
-        s.load_f32s(&node.min_z),
-        s.load_f32s(&node.max_z),
-        (t_enter, t_exit),
-        constants,
-    );
-
-    let mem = s.load_u32s(&node.memberships);
-    let mem_ok = s.mask_not(s.cmp_eq_u32(s.bit_and_u32(mem, q_filters), sweep.zero_u));
     let hit = s.mask_and(
         s.mask_and(s.mask_and(vx, vy), vz),
         s.mask_and(s.cmp_le(t_enter, t_exit), mem_ok),
@@ -1158,9 +927,9 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
         let zero_u = s.splat_u32(0);
         let check_node_filters = self.filter.memberships != u32::MAX;
         let dir = self.dir;
-        let px = abs_f32(dir.x) <= 1.0e-20;
-        let py = abs_f32(dir.y) <= 1.0e-20;
-        let pz = abs_f32(dir.z) <= 1.0e-20;
+        let px = dir.x == 0.0;
+        let py = dir.y == 0.0;
+        let pz = dir.z == 0.0;
         let parallel_axes = px as u8 + py as u8 + pz as u8;
 
         // Stationary or zero-length sweep: pure 6-compare overlap traversal.
@@ -1501,7 +1270,7 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
         }
 
         // General 3D Minkowski-inflated 4-wide SIMD slab sweep.
-        let prepared = PreparedSweep3d::new(s, self.bounds, dir, self.root_bounds);
+        let prepared = PreparedSweep3d::new(s, self.bounds, dir, self.root_bounds, self.max_t);
         let mut limit = padded_limit(self.max_t);
         let mut limit_v = s.splat_f32(limit);
         let mut stack = [(0u32, 0.0f32); 96];
@@ -1608,7 +1377,7 @@ where
     #[inline(always)]
     fn call<S: Simd4>(self, s: S) -> Self::Output {
         let q_filters = s.splat_u32(self.filter.filters);
-        let prepared = PreparedSweep3d::new(s, self.bounds, self.dir, self.root_bounds);
+        let prepared = PreparedSweep3d::new(s, self.bounds, self.dir, self.root_bounds, self.max_t);
         let mut best: Option<RayHit3d> = None;
         let mut best_t = self.max_t;
         let mut best_t_pad = padded_limit(best_t);
@@ -1726,7 +1495,13 @@ where
     #[inline(always)]
     fn call<S: Simd4>(self, s: S) -> Self::Output {
         let q_filters = s.splat_u32(self.filter.filters);
-        let prepared = PreparedRay3d::new(s, self.ray.origin, self.ray.dir, self.tree.root_bounds);
+        let prepared = PreparedSweep3d::new(
+            s,
+            Aabb3::new(self.ray.origin, self.ray.origin),
+            self.ray.dir,
+            self.tree.root_bounds,
+            self.ray.max_t,
+        );
         let mut best: Option<RayHit3d> = None;
         let mut best_t = self.ray.max_t;
         let mut best_t_pad = padded_limit(best_t);
@@ -1746,7 +1521,7 @@ where
             }
 
             let node = &self.tree.nodes[node_idx];
-            let (mask, t_enter) = ray_node_prepared(s, node, prepared, q_filters, best_t_pad_v);
+            let (mask, t_enter) = sweep_node_prepared(s, node, prepared, q_filters, best_t_pad_v);
             if mask == 0 {
                 continue;
             }
@@ -2138,6 +1913,48 @@ mod tests {
     }
 
     #[test]
+    fn tiny_nonzero_direction_crosses_slab() {
+        let bounds = Aabb3::new(Vec3::new(0.5, -1.0, -1.0), Vec3::new(1.5, 1.0, 1.0));
+        let tree = Bvh4Tree3d::build_sah(alloc::vec![Bvh4Leaf3d {
+            bounds,
+            filter: CollisionFilter::ALL,
+            leaf_id: 17,
+            tie_key: 0
+        }]);
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+            let ray = Ray3d {
+                origin: Vec3::ZERO,
+                dir: Vec3::new(1.0e-20, -0.0, 0.0),
+                max_t: 1.0e20,
+            };
+            let hit = tree
+                .cast_ray(ray, CollisionFilter::ALL, mode, |_, t, _| Some(t))
+                .unwrap();
+            assert_eq!(hit.leaf_id, 17);
+            assert!(hit.t > 0.0 && hit.t <= ray.max_t);
+            let point = Aabb3::new(ray.origin, ray.origin);
+            let sweep = tree
+                .cast_aabb_sweep(
+                    point,
+                    ray.dir,
+                    ray.max_t,
+                    CollisionFilter::ALL,
+                    mode,
+                    |_, t, _| Some(t),
+                )
+                .unwrap();
+            assert_eq!(hit, sweep);
+            let stationary = Ray3d {
+                dir: Vec3::ZERO,
+                ..ray
+            };
+            assert!(
+                tree.cast_ray(stationary, CollisionFilter::ALL, mode, |_, t, _| Some(t))
+                    .is_none()
+            );
+        }
+    }
+    #[test]
     fn bvh3d_rays_narrow_overflowing_slab_entries_conservatively() {
         let lo = 2.0e38;
         let hi = 3.0e38;
@@ -2244,7 +2061,11 @@ mod tests {
             )
             .expect("expected 50 km far ray hit");
         assert_eq!(hit.leaf_id, 1, "nearer 2.000 m leaf must beat 2.001 m leaf");
-        assert!(abs_f64(hit.t - 50_002.0) < 1.0e-4, "t={}", hit.t);
+        assert!(
+            crate::math::abs_f64(hit.t - 50_002.0) < 1.0e-4,
+            "t={}",
+            hit.t
+        );
     }
 
     fn brute_force_sweep_entry(bounds: Aabb3, dir: Vec3, max_t: f32, leaf: Aabb3) -> Option<f64> {
@@ -2257,7 +2078,7 @@ mod tests {
         ] {
             let lo = f64::from(b_lo) - f64::from(q_hi);
             let hi = f64::from(b_hi) - f64::from(q_lo);
-            if abs_f32(d) <= 1.0e-20 {
+            if d == 0.0 {
                 if lo > 0.0 || hi < 0.0 {
                     return None;
                 }
@@ -2393,7 +2214,10 @@ mod tests {
                 match (hit_w, oracle) {
                     (None, None) => {}
                     (Some(h), Some((ot, _, _))) => {
-                        assert!(abs_f64(f64::from(h.t) - ot) <= 1.0e-5, "{h:?} vs {ot}");
+                        assert!(
+                            crate::math::abs_f64(f64::from(h.t) - ot) <= 1.0e-5,
+                            "{h:?} vs {ot}"
+                        );
                     }
                     other => panic!("hit/miss mismatch on case {case_idx}: {other:?}"),
                 }

@@ -595,7 +595,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         for e in &self.events.quarantined {
             h.push_u64(e.body_id.raw());
-            h.push_u32(e.reason as u32);
+            h.push_u32(e.reason.category_code());
         }
         Ok(h.finalize())
     }

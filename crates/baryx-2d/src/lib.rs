@@ -121,7 +121,7 @@ pub use baryx_core::{
 };
 pub use foundation::{
     bvh::{CollisionFilter, Ray2d},
-    error::PhysicsError,
+    error::{BinaryLimitKind, PhysicsError},
     id::{BodyId, JointId, ShapeId},
     math::{Aabb2, DVec2, Rot2, Transform2, Vec2, WorldTransform2F64},
     simd::SimdMode,

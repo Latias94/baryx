@@ -16,8 +16,9 @@
 //!   lower bounds are verified before any `Vec::try_reserve`.
 
 use crate::{
+    binary::check_limit,
     binary::{BinaryReader, BinaryWriter, WorldKind},
-    error::PhysicsError,
+    error::{BinaryLimitKind, PhysicsError},
     id::BodyId,
     math::{DVec2, DVec3, Quat, Rot2, Vec2, Vec3, atan2},
     quant::{
@@ -133,11 +134,21 @@ impl Default for DeltaLimits {
 }
 
 impl DeltaLimits {
-    /// Validates defensive limits before parsing.
-    pub fn validate(self) -> Result<Self, PhysicsError> {
-        if self.max_total_bytes < DELTA_HEADER_LEN {
-            return Err(PhysicsError::InvalidParameter);
+    /// Removes resource ceilings for trusted frames. Wire checks still apply.
+    pub const fn unbounded() -> Self {
+        Self {
+            max_bodies: usize::MAX,
+            max_removed: usize::MAX,
+            max_total_bytes: usize::MAX,
         }
+    }
+    /// Checks that the byte budget can accommodate a delta header.
+    pub fn validate(self) -> Result<Self, PhysicsError> {
+        check_limit(
+            BinaryLimitKind::TotalBytes,
+            DELTA_HEADER_LEN,
+            self.max_total_bytes,
+        )?;
         Ok(self)
     }
 }
@@ -738,10 +749,11 @@ pub fn decode_delta_header(
     bytes: &[u8],
     limits: DeltaLimits,
 ) -> Result<(DeltaHeader, &[u8]), PhysicsError> {
-    let limits = limits.validate()?;
-    if bytes.len() > limits.max_total_bytes {
-        return Err(PhysicsError::CapacityExceeded);
-    }
+    check_limit(
+        BinaryLimitKind::TotalBytes,
+        bytes.len(),
+        limits.max_total_bytes,
+    )?;
     if bytes.len() < DELTA_HEADER_LEN || &bytes[..8] != DELTA_MAGIC {
         return Err(PhysicsError::BinaryMalformed);
     }
@@ -790,20 +802,14 @@ pub fn decode_delta_header(
     let body_usize = usize::try_from(body_count).map_err(|_| PhysicsError::CapacityExceeded)?;
     let removed_usize =
         usize::try_from(removed_count).map_err(|_| PhysicsError::CapacityExceeded)?;
-    if body_usize > limits.max_bodies || removed_usize > limits.max_removed {
-        return Err(PhysicsError::CapacityExceeded);
-    }
+    check_limit(BinaryLimitKind::Bodies, body_usize, limits.max_bodies)?;
+    check_limit(BinaryLimitKind::Bodies, removed_usize, limits.max_removed)?;
 
-    let min_body_bytes = body_usize
-        .checked_mul(MIN_BODY_ENTRY_BYTES)
-        .ok_or(PhysicsError::CapacityExceeded)?;
-    let min_removed_bytes = removed_usize
-        .checked_mul(REMOVED_BODY_BYTES)
-        .ok_or(PhysicsError::CapacityExceeded)?;
-    let min_payload = min_body_bytes
-        .checked_add(min_removed_bytes)
-        .ok_or(PhysicsError::CapacityExceeded)?;
-    if payload.len() < min_payload {
+    // Check both arrays against one payload before reserving either, even
+    // when trusted callers disable all configured ceilings.
+    if body_usize > payload.len() / MIN_BODY_ENTRY_BYTES
+        || removed_usize > (payload.len() - body_usize * MIN_BODY_ENTRY_BYTES) / REMOVED_BODY_BYTES
+    {
         return Err(PhysicsError::BinaryMalformed);
     }
 
@@ -1470,7 +1476,11 @@ mod tests {
                     ..DeltaLimits::default()
                 }
             ),
-            Err(PhysicsError::CapacityExceeded)
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Bodies,
+                limit: 0,
+                requested: frame.bodies.len()
+            })
         );
         assert_eq!(
             decode_delta_3d(
@@ -1480,7 +1490,11 @@ mod tests {
                     ..DeltaLimits::default()
                 }
             ),
-            Err(PhysicsError::CapacityExceeded)
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::TotalBytes,
+                limit: bytes.len() - 1,
+                requested: bytes.len()
+            })
         );
 
         // Unsorted or overlapping body/removed lists are rejected at encode time.

@@ -152,7 +152,7 @@ fn decode_geometry(
         })),
         4 => {
             let rad = f32r(r)?;
-            let n = records(r, l.max_vertices, 12)?;
+            let n = r.limited_records(BinaryLimitKind::Vertices, l.max_vertices, 12)?;
             let mut p = vec_reserve(n)?;
             for _ in 0..n {
                 p.push(v3r(r)?);
@@ -183,12 +183,12 @@ fn decode_geometry(
             if !allow_signed && scale != scale.abs() {
                 return Err(PhysicsError::InvalidParameter);
             }
-            let ns = records(r, l.max_vertices, 4)?;
+            let ns = r.limited_records(BinaryLimitKind::Vertices, l.max_vertices, 4)?;
             let mut h = vec_reserve(ns)?;
             for _ in 0..ns {
                 h.push(f32r(r)?);
             }
-            let nc = records(r, l.max_triangles, 4)?;
+            let nc = r.limited_records(BinaryLimitKind::Triangles, l.max_triangles, 4)?;
             let hole_bytes = nc.div_ceil(8);
             let mut holes = vec_reserve(hole_bytes)?;
             holes.resize(hole_bytes, 0u8);
@@ -225,11 +225,11 @@ fn decode_geometry(
             if !allow_signed && size != size.abs() {
                 return Err(PhysicsError::InvalidParameter);
             }
-            let nb = count(r, l.max_vertices)?;
+            let nb = r.limited_records(BinaryLimitKind::Vertices, l.max_vertices, 1)?;
             let raw_bits = r.bytes(nb)?;
             let mut bits = vec_reserve(raw_bits.len())?;
             bits.extend_from_slice(raw_bits);
-            let nc = records(r, l.max_vertices, 2)?;
+            let nc = r.limited_records(BinaryLimitKind::Vertices, l.max_vertices, 2)?;
             let expected = d
                 .into_iter()
                 .try_fold(1usize, |a, x| a.checked_mul(x as usize))
@@ -364,9 +364,12 @@ fn mesh_limits(bytes: &[u8], l: BinaryLimits) -> Res {
             5 => l.max_triangles.saturating_mul(2),
             _ => l.max_triangles,
         };
-        if len / width > max {
-            return Err(PhysicsError::CapacityExceeded);
-        }
+        let kind = if i == 0 {
+            BinaryLimitKind::Vertices
+        } else {
+            BinaryLimitKind::Triangles
+        };
+        check_limit(kind, len / width, max)?;
     }
     Ok(())
 }
@@ -408,7 +411,7 @@ impl ShapeTable {
 }
 pub(super) fn read_table(data: &[u8], l: BinaryLimits) -> Res<Vec<Shape3d>> {
     let r = &mut BinaryReader::new(data);
-    let n = records(r, l.max_shapes, 16)?;
+    let n = r.limited_records(BinaryLimitKind::Shapes, l.max_shapes, 16)?;
     let mut table = vec_reserve(n)?;
     for _ in 0..n {
         let shape = decode_shape(r, l)?;

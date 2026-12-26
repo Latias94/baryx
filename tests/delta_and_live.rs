@@ -419,7 +419,11 @@ mod delta_2d_tests {
         .unwrap();
         assert_eq!(
             tight.apply_delta(&mut client, &bogus_bytes),
-            Err(PhysicsError::CapacityExceeded)
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: baryx::foundation::BinaryLimitKind::TotalBytes,
+                limit: DELTA_HEADER_LEN,
+                requested: bogus_bytes.len()
+            })
         );
         assert_eq!(
             decoder.apply_delta(&mut client, &bogus_bytes),

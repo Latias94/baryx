@@ -12,11 +12,12 @@
 //! field-level diagnosis.
 
 use crate::{
+    binary::check_limit,
     binary::{
         BinaryLimits, BinaryReader, BinaryWriter, WorldKind,
-        compress::{compress_block, decompress_block},
+        compress::{compress_block, decoded_len, decompress_block},
     },
-    error::PhysicsError,
+    error::{BinaryLimitKind, PhysicsError},
 };
 use alloc::{string::String, vec::Vec};
 
@@ -189,16 +190,22 @@ impl Default for RecordingLimits {
 }
 
 impl RecordingLimits {
-    /// Validates the limits themselves prior to decoding.
-    pub fn validate(self) -> Result<Self, PhysicsError> {
-        let binary_limits = self.binary_limits.validate()?;
-        if self.max_frames == 0 || self.max_total_bytes < HEADER_LEN {
-            return Err(PhysicsError::InvalidParameter);
+    /// Removes resource ceilings for trusted recordings and their keyframes.
+    pub const fn unbounded() -> Self {
+        Self {
+            max_frames: usize::MAX,
+            max_total_bytes: usize::MAX,
+            binary_limits: BinaryLimits::unbounded(),
         }
-        Ok(Self {
-            binary_limits,
-            ..self
-        })
+    }
+    /// Checks that the byte budget can accommodate an archive header.
+    pub fn validate(self) -> Result<Self, PhysicsError> {
+        check_limit(
+            BinaryLimitKind::TotalBytes,
+            HEADER_LEN,
+            self.max_total_bytes,
+        )?;
+        Ok(self)
     }
 }
 
@@ -575,9 +582,11 @@ fn decode_frame_ref<'a>(
     }
     let world_state = if fflags & FRAME_FLAG_WORLD_STATE != 0 {
         let state_len = usize::try_from(p.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-        if state_len > limits.binary_limits.max_total_bytes {
-            return Err(PhysicsError::CapacityExceeded);
-        }
+        check_limit(
+            BinaryLimitKind::TotalBytes,
+            state_len,
+            limits.binary_limits.max_total_bytes,
+        )?;
         Some(p.bytes(state_len)?)
     } else {
         None
@@ -593,9 +602,12 @@ fn decode_frame_ref<'a>(
     };
     let commands = if fflags & FRAME_FLAG_COMMANDS != 0 {
         let cmd_len = p.u32()? as usize;
-        if cmd_len > MAX_COMMAND_BYTES_PER_FRAME || cmd_len > limits.max_total_bytes {
-            return Err(PhysicsError::CapacityExceeded);
-        }
+        check_limit(
+            BinaryLimitKind::Commands,
+            cmd_len,
+            MAX_COMMAND_BYTES_PER_FRAME,
+        )?;
+        check_limit(BinaryLimitKind::TotalBytes, cmd_len, limits.max_total_bytes)?;
         Some(p.bytes(cmd_len)?)
     } else {
         None
@@ -713,9 +725,11 @@ fn validate_recording_header(
     bytes: &[u8],
     limits: RecordingLimits,
 ) -> Result<(RecordingHeader, &[u8]), PhysicsError> {
-    if bytes.len() > limits.max_total_bytes {
-        return Err(PhysicsError::CapacityExceeded);
-    }
+    check_limit(
+        BinaryLimitKind::TotalBytes,
+        bytes.len(),
+        limits.max_total_bytes,
+    )?;
     if bytes.len() < HEADER_LEN || &bytes[..8] != RECORDING_MAGIC {
         return Err(PhysicsError::BinaryMalformed);
     }
@@ -741,9 +755,7 @@ fn validate_recording_header(
     let frame_count_u64 = r.u64()?;
     let frame_count =
         usize::try_from(frame_count_u64).map_err(|_| PhysicsError::CapacityExceeded)?;
-    if frame_count > limits.max_frames {
-        return Err(PhysicsError::CapacityExceeded);
-    }
+    check_limit(BinaryLimitKind::Frames, frame_count, limits.max_frames)?;
     let payload_len = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
     let checksum = r.bytes(32)?;
     if payload_len != bytes.len().saturating_sub(HEADER_LEN) {
@@ -830,12 +842,25 @@ pub fn decode_recording<'a>(
     bytes: &'a [u8],
     limits: RecordingLimits,
 ) -> Result<RecordingArchiveRef<'a>, PhysicsError> {
-    let limits = limits.validate()?;
     let (header, payload) = validate_recording_header(bytes, limits)?;
     if (header.flags & RECORDING_FLAG_COMPRESSED) != 0 {
         return Err(PhysicsError::BinaryCapabilityMissing);
     }
     parse_uncompressed_payload(header, payload, limits)
+}
+
+// Charge the full logical stream, including previous chunks, before allocation.
+fn decompress_recording(
+    input: &[u8],
+    used: usize,
+    limit: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), PhysicsError> {
+    let requested = used
+        .checked_add(decoded_len(input)?)
+        .ok_or(PhysicsError::CapacityExceeded)?;
+    check_limit(BinaryLimitKind::TotalBytes, requested, limit)?;
+    decompress_block(input, limit.saturating_sub(used), out)
 }
 
 /// Validates and decodes any `BARYXREC` v1 (uncompressed or `BXLZ`-compressed) or
@@ -844,14 +869,13 @@ pub fn decode_recording_owned(
     bytes: &[u8],
     limits: RecordingLimits,
 ) -> Result<DecodedRecording, PhysicsError> {
-    let limits = limits.validate()?;
     if bytes.len() >= 8 && &bytes[..8] == STREAM_RECORDING_MAGIC {
         return ChunkedRecordingDecoder::decode_all(bytes, limits);
     }
     let (header, payload) = validate_recording_header(bytes, limits)?;
     if (header.flags & RECORDING_FLAG_COMPRESSED) != 0 {
         let mut decompressed = Vec::new();
-        decompress_block(payload, limits.max_total_bytes, &mut decompressed)?;
+        decompress_recording(payload, 0, limits.max_total_bytes, &mut decompressed)?;
         let borrowed = parse_uncompressed_payload(header, &decompressed, limits)?;
         Ok(borrowed.to_owned())
     } else {
@@ -1132,10 +1156,11 @@ pub struct ChunkedRecordingDecoder<'a> {
 impl<'a> ChunkedRecordingDecoder<'a> {
     /// Validates the stream header and initializes a lazy chunk-by-chunk decoder over `bytes`.
     pub fn new(bytes: &'a [u8], limits: RecordingLimits) -> Result<Self, PhysicsError> {
-        let limits = limits.validate()?;
-        if bytes.len() > limits.max_total_bytes {
-            return Err(PhysicsError::CapacityExceeded);
-        }
+        check_limit(
+            BinaryLimitKind::TotalBytes,
+            bytes.len(),
+            limits.max_total_bytes,
+        )?;
         let mut r = BinaryReader::new(bytes);
         if r.bytes(8)? != STREAM_RECORDING_MAGIC {
             return Err(PhysicsError::BinaryMalformed);
@@ -1298,14 +1323,14 @@ impl<'a> ChunkedRecordingDecoder<'a> {
                     .frames_read
                     .checked_add(frame_count)
                     .ok_or(PhysicsError::CapacityExceeded)?;
-                if new_total > self.limits.max_frames {
-                    return Err(PhysicsError::CapacityExceeded);
-                }
+                check_limit(BinaryLimitKind::Frames, new_total, self.limits.max_frames)?;
                 let wire_len =
                     usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-                if wire_len > self.limits.max_total_bytes {
-                    return Err(PhysicsError::CapacityExceeded);
-                }
+                check_limit(
+                    BinaryLimitKind::TotalBytes,
+                    wire_len,
+                    self.limits.max_total_bytes,
+                )?;
                 let checksum = r.bytes(32)?;
                 let wire_payload = r.bytes(wire_len)?;
 
@@ -1318,27 +1343,27 @@ impl<'a> ChunkedRecordingDecoder<'a> {
                     return Err(PhysicsError::BinaryChecksum);
                 }
 
-                let remaining_logical = self
-                    .limits
-                    .max_total_bytes
-                    .saturating_sub(self.logical_bytes_read);
                 let mut decompressed = Vec::new();
                 let raw_slice: &[u8] = if (chunk_flags & RECORDING_FLAG_COMPRESSED) != 0 {
-                    decompress_block(wire_payload, remaining_logical, &mut decompressed)?;
+                    decompress_recording(
+                        wire_payload,
+                        self.logical_bytes_read,
+                        self.limits.max_total_bytes,
+                        &mut decompressed,
+                    )?;
                     &decompressed
                 } else {
-                    if wire_payload.len() > remaining_logical {
-                        return Err(PhysicsError::CapacityExceeded);
-                    }
                     wire_payload
                 };
                 let next_logical = self
                     .logical_bytes_read
                     .checked_add(raw_slice.len())
                     .ok_or(PhysicsError::CapacityExceeded)?;
-                if next_logical > self.limits.max_total_bytes {
-                    return Err(PhysicsError::CapacityExceeded);
-                }
+                check_limit(
+                    BinaryLimitKind::TotalBytes,
+                    next_logical,
+                    self.limits.max_total_bytes,
+                )?;
 
                 if frame_count > raw_slice.len() / 41 {
                     return Err(PhysicsError::BinaryMalformed);
@@ -1566,9 +1591,7 @@ mod std_streaming {
         let next = bytes_read
             .checked_add(buf.len())
             .ok_or(PhysicsError::CapacityExceeded)?;
-        if next > max_total_bytes {
-            return Err(PhysicsError::CapacityExceeded.into());
-        }
+        check_limit(BinaryLimitKind::TotalBytes, next, max_total_bytes)?;
         match reader.read_exact(buf) {
             Ok(()) => {
                 *bytes_read = next;
@@ -1590,9 +1613,7 @@ mod std_streaming {
         let final_total = bytes_read
             .checked_add(wire_len)
             .ok_or(PhysicsError::CapacityExceeded)?;
-        if final_total > max_total_bytes {
-            return Err(PhysicsError::CapacityExceeded.into());
-        }
+        check_limit(BinaryLimitKind::TotalBytes, final_total, max_total_bytes)?;
         let mut out = Vec::new();
         if wire_len == 0 {
             return Ok(out);
@@ -1647,7 +1668,6 @@ mod std_streaming {
             mut reader: R,
             limits: RecordingLimits,
         ) -> Result<Self, StreamingRecordingError> {
-            let limits = limits.validate()?;
             let mut bytes_read = 0usize;
             let mut prefix = [0u8; STREAM_HEADER_PREFIX_LEN];
             read_exact_checked(
@@ -1680,6 +1700,11 @@ mod std_streaming {
                 return Err(PhysicsError::BinaryMalformed.into());
             }
 
+            check_limit(
+                BinaryLimitKind::TotalBytes,
+                bytes_read.saturating_add(label_len),
+                limits.max_total_bytes,
+            )?;
             let mut label_bytes = Vec::new();
             label_bytes
                 .try_reserve_exact(label_len)
@@ -1883,14 +1908,14 @@ mod std_streaming {
                         .frames_read
                         .checked_add(frame_count)
                         .ok_or(PhysicsError::CapacityExceeded)?;
-                    if new_total > self.limits.max_frames {
-                        return Err(PhysicsError::CapacityExceeded.into());
-                    }
+                    check_limit(BinaryLimitKind::Frames, new_total, self.limits.max_frames)?;
                     let wire_len =
                         usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-                    if wire_len > self.limits.max_total_bytes {
-                        return Err(PhysicsError::CapacityExceeded.into());
-                    }
+                    check_limit(
+                        BinaryLimitKind::TotalBytes,
+                        wire_len,
+                        self.limits.max_total_bytes,
+                    )?;
 
                     let mut checksum = [0u8; 32];
                     read_exact_checked(
@@ -1918,27 +1943,27 @@ mod std_streaming {
                         return Err(PhysicsError::BinaryChecksum.into());
                     }
 
-                    let remaining_logical = self
-                        .limits
-                        .max_total_bytes
-                        .saturating_sub(self.logical_bytes_read);
                     let mut decompressed = Vec::new();
                     let raw_slice: &[u8] = if (chunk_flags & RECORDING_FLAG_COMPRESSED) != 0 {
-                        decompress_block(&wire_payload, remaining_logical, &mut decompressed)?;
+                        decompress_recording(
+                            &wire_payload,
+                            self.logical_bytes_read,
+                            self.limits.max_total_bytes,
+                            &mut decompressed,
+                        )?;
                         &decompressed
                     } else {
-                        if wire_payload.len() > remaining_logical {
-                            return Err(PhysicsError::CapacityExceeded.into());
-                        }
                         &wire_payload
                     };
                     let next_logical = self
                         .logical_bytes_read
                         .checked_add(raw_slice.len())
                         .ok_or(PhysicsError::CapacityExceeded)?;
-                    if next_logical > self.limits.max_total_bytes {
-                        return Err(PhysicsError::CapacityExceeded.into());
-                    }
+                    check_limit(
+                        BinaryLimitKind::TotalBytes,
+                        next_logical,
+                        self.limits.max_total_bytes,
+                    )?;
 
                     if frame_count > raw_slice.len() / 41 {
                         return Err(PhysicsError::BinaryMalformed.into());
@@ -2318,7 +2343,11 @@ mod tests {
         };
         assert_eq!(
             ChunkedRecordingDecoder::decode_all(&wire, tight),
-            Err(PhysicsError::CapacityExceeded)
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::TotalBytes,
+                limit: 10_000,
+                requested: 3 * (41 + 8 + 4096)
+            })
         );
 
         #[cfg(feature = "std")]
@@ -2328,7 +2357,11 @@ mod tests {
             assert!(matches!(
                 res,
                 Err(StreamingRecordingError::Physics(
-                    PhysicsError::CapacityExceeded
+                    PhysicsError::BinaryLimitExceeded {
+                        kind: BinaryLimitKind::TotalBytes,
+                        limit: 10_000,
+                        requested: 12_435
+                    }
                 ))
             ));
         }

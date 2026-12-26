@@ -19,12 +19,10 @@ pub(super) fn commit<P: WorldPos3>(
     digest: [u8; 32],
     limits: BinaryLimits,
 ) -> Res {
-    let n = BinaryReader::new(ext).u32()? as usize;
-    check(n <= limits.max_sections && n <= ext.len() / 16)?;
-    if n != world.extensions.len() {
+    let records = baryx_core::binary::decode_extensions_with_limits(ext, limits)?;
+    if records.len() != world.extensions.len() {
         return Err(PhysicsError::BinaryCapabilityMissing);
     }
-    let records = baryx_core::binary::decode_extensions(ext)?;
     if world
         .extensions
         .iter()

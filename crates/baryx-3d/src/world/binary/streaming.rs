@@ -61,7 +61,7 @@ pub(super) fn decode_stream<P: WorldPos3>(
     s: &mut State<P>,
     table: &[Shape3d],
 ) -> Res {
-    let qn = records(r, l.max_shapes, 25)?;
+    let qn = r.limited_records(BinaryLimitKind::Shapes, l.max_shapes, 25)?;
     let mut queue = vec_reserve(qn)?;
     for _ in 0..qn {
         let order = (r.u64()?, r.u64()?, r.u64()?);
@@ -80,14 +80,14 @@ pub(super) fn decode_stream<P: WorldPos3>(
         None
     };
     let revision = r.u64()?;
-    let cn = records(r, l.max_bodies, 57)?;
+    let cn = r.limited_records(BinaryLimitKind::Bodies, l.max_bodies, 57)?;
     let mut entries = vec_reserve(cn)?;
     for _ in 0..cn {
         let id = StaticChunkId(r.u32()?, r.u32()?);
         let b = body(r)?;
         let o = d3r(r)?;
         check(P::from_dvec3(o).to_dvec3() == o)?;
-        let ln = records(r, l.max_shapes, 44)?;
+        let ln = r.limited_records(BinaryLimitKind::Shapes, l.max_shapes, 44)?;
         let mut leaves = vec_reserve(ln)?;
         for _ in 0..ln {
             leaves.push(Bvh4Leaf3d {
@@ -111,7 +111,7 @@ pub(super) fn decode_stream<P: WorldPos3>(
                     && area.max.is_finite(),
             )?;
         }
-        let leaf_n = records(r, l.max_shapes, 12)?;
+        let leaf_n = r.limited_records(BinaryLimitKind::Shapes, l.max_shapes, 12)?;
         check(ln == leaf_n)?;
         let mut mapped = vec_reserve(leaf_n)?;
         for _ in 0..leaf_n {

@@ -9,9 +9,25 @@ use baryx_foundation::{
 
 /// Encodes every simulation-affecting [`SolverConfig`] field in the canonical flat 70-byte v1 order.
 pub fn encode_solver_config(out: &mut Vec<u8>, c: SolverConfig) -> Result<(), PhysicsError> {
+    let min_parallel = u32::try_from(c.min_parallel_color_constraints)
+        .map_err(|_| PhysicsError::CapacityExceeded)?;
+    encode_config(out, c, min_parallel)
+}
+
+/// Writes the low word for BARYXWLD and returns the high word to persist separately.
+#[doc(hidden)]
+pub fn encode_world_solver_config(out: &mut Vec<u8>, c: SolverConfig) -> Result<u32, PhysicsError> {
+    let cutoff = c.min_parallel_color_constraints as u64;
+    encode_config(out, c, cutoff as u32)?;
+    Ok((cutoff >> 32) as u32)
+}
+
+fn encode_config(
+    out: &mut Vec<u8>,
+    c: SolverConfig,
+    min_parallel: u32,
+) -> Result<(), PhysicsError> {
     let mut w = BinaryWriter::new(out);
-    // World encoders persist the upper 32 bits of this usize in META.
-    let min_parallel = c.min_parallel_color_constraints as u32;
     for x in [
         c.substeps,
         c.extra_substeps,
@@ -127,6 +143,28 @@ pub fn decode_solver_config(bytes: &[u8]) -> Result<SolverConfig, PhysicsError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn standalone_config_rejects_high_word_before_writing() {
+        let config = SolverConfig {
+            min_parallel_color_constraints: (1usize << 32) + 3,
+            ..SolverConfig::default()
+        };
+        let mut out = Vec::new();
+        assert_eq!(
+            encode_solver_config(&mut out, config),
+            Err(PhysicsError::CapacityExceeded)
+        );
+        assert!(out.is_empty());
+        assert_eq!(encode_world_solver_config(&mut out, config), Ok(1));
+        assert_eq!(
+            decode_solver_config(&out)
+                .unwrap()
+                .min_parallel_color_constraints,
+            3
+        );
+    }
 
     #[test]
     fn solver_config_flat_70_byte_v1_roundtrip() {

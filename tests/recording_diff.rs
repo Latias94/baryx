@@ -1346,7 +1346,11 @@ mod audit_regression_2d_tests {
         let before = w.canonical_digest(DigestMode::ExactInternal).unwrap();
         assert_eq!(
             replayer.restore_frame(1, &mut w),
-            Err(PhysicsError::CapacityExceeded)
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: baryx::foundation::BinaryLimitKind::Frames,
+                limit: RecordingLimits::default().max_frames,
+                requested: usize::MAX
+            })
         );
         assert_eq!(
             w.canonical_digest(DigestMode::ExactInternal).unwrap(),
@@ -1578,7 +1582,11 @@ mod audit_regression_3d_tests {
         let before = w.state_digest(DigestMode::ExactInternal).unwrap();
         assert_eq!(
             replayer.restore_frame(1, &mut w),
-            Err(PhysicsError::CapacityExceeded)
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: baryx::foundation::BinaryLimitKind::Frames,
+                limit: RecordingLimits::default().max_frames,
+                requested: usize::MAX
+            })
         );
         assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
     }

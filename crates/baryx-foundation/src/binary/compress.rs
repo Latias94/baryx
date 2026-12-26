@@ -186,6 +186,16 @@ pub fn compress_block(input: &[u8], out: &mut Vec<u8>) -> Result<(), PhysicsErro
     Ok(())
 }
 
+pub(super) fn decoded_len(input: &[u8]) -> Result<usize, PhysicsError> {
+    if input.len() < HEADER_LEN || &input[..4] != COMPRESS_MAGIC {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    let expected_u64 = u64::from_le_bytes([
+        input[4], input[5], input[6], input[7], input[8], input[9], input[10], input[11],
+    ]);
+    usize::try_from(expected_u64).map_err(|_| PhysicsError::CapacityExceeded)
+}
+
 /// Validates and decompresses a `BXLZ` block into `out`, enforcing `max_output_bytes`.
 ///
 /// Rejects truncated streams, invalid back-reference offsets, length overflows, zip-bomb
@@ -196,13 +206,7 @@ pub fn decompress_block(
     max_output_bytes: usize,
     out: &mut Vec<u8>,
 ) -> Result<(), PhysicsError> {
-    if input.len() < HEADER_LEN || &input[..4] != COMPRESS_MAGIC {
-        return Err(PhysicsError::BinaryMalformed);
-    }
-    let expected_u64 = u64::from_le_bytes([
-        input[4], input[5], input[6], input[7], input[8], input[9], input[10], input[11],
-    ]);
-    let expected_len = usize::try_from(expected_u64).map_err(|_| PhysicsError::CapacityExceeded)?;
+    let expected_len = decoded_len(input)?;
     if expected_len > max_output_bytes {
         return Err(PhysicsError::CapacityExceeded);
     }

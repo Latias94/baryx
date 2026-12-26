@@ -1093,7 +1093,11 @@ fn f3_path_persisted_zero_ulp_roundtrip_and_binary_limits() {
                 ..BinaryLimits::default()
             }
         ),
-        Err(PhysicsError::CapacityExceeded)
+        Err(PhysicsError::BinaryLimitExceeded {
+            kind: baryx_foundation::BinaryLimitKind::Joints,
+            limit: 1,
+            requested: 2
+        })
     );
     let mut dst_low_verts = World3d::new();
     assert_eq!(
@@ -1104,7 +1108,11 @@ fn f3_path_persisted_zero_ulp_roundtrip_and_binary_limits() {
                 ..BinaryLimits::default()
             }
         ),
-        Err(PhysicsError::CapacityExceeded)
+        Err(PhysicsError::BinaryLimitExceeded {
+            kind: baryx_foundation::BinaryLimitKind::Vertices,
+            limit: 5,
+            requested: 6
+        })
     );
 }
 

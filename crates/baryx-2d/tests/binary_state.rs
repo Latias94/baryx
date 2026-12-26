@@ -146,7 +146,11 @@ fn malformed_frames_are_rejected_without_mutation() {
                 ..BinaryLimits::default()
             }
         ),
-        Err(PhysicsError::InvalidParameter)
+        Err(PhysicsError::BinaryLimitExceeded {
+            kind: baryx_foundation::BinaryLimitKind::TotalBytes,
+            limit: 56,
+            requested: bytes.len()
+        })
     );
 
     let mut wrong_kind = Vec::new();
@@ -585,33 +589,60 @@ fn nonempty_failures_are_atomic() {
     let mut bad = bytes.clone();
     bad[58] ^= 1;
     reject!(w, w.decode_binary_state(&bad), BinaryChecksum);
-    for limits in [
-        BinaryLimits {
-            max_bodies: 1,
-            ..Default::default()
-        },
-        BinaryLimits {
-            max_shapes: 1,
-            ..Default::default()
-        },
-        BinaryLimits {
-            max_joints: 1,
-            ..Default::default()
-        },
-        BinaryLimits {
-            max_vertices: 2,
-            ..Default::default()
-        },
-        BinaryLimits {
-            max_sections: 6,
-            ..Default::default()
-        },
+    use baryx_foundation::BinaryLimitKind;
+    for (kind, limit, limits) in [
+        (
+            BinaryLimitKind::Bodies,
+            1,
+            BinaryLimits {
+                max_bodies: 1,
+                ..Default::default()
+            },
+        ),
+        (
+            BinaryLimitKind::Shapes,
+            1,
+            BinaryLimits {
+                max_shapes: 1,
+                ..Default::default()
+            },
+        ),
+        (
+            BinaryLimitKind::Joints,
+            1,
+            BinaryLimits {
+                max_joints: 1,
+                ..Default::default()
+            },
+        ),
+        (
+            BinaryLimitKind::Vertices,
+            2,
+            BinaryLimits {
+                max_vertices: 2,
+                ..Default::default()
+            },
+        ),
+        (
+            BinaryLimitKind::Sections,
+            6,
+            BinaryLimits {
+                max_sections: 6,
+                ..Default::default()
+            },
+        ),
     ] {
-        reject!(
-            w,
-            w.decode_binary_state_with_limits(&bytes, limits),
-            CapacityExceeded
+        let before = bytes!(w);
+        let digest = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+        assert!(
+            matches!(w.decode_binary_state_with_limits(&bytes, limits), Err(PhysicsError::BinaryLimitExceeded { kind: k, limit: l, requested }) if k == kind && l == limit && requested > l),
+            "{kind:?}"
         );
+        assert_eq!(
+            digest,
+            w.canonical_digest(DigestMode::ExactInternal).unwrap()
+        );
+        assert_eq!(bytes!(w), before);
     }
     macro_rules! check {
         ($tag:expr,$edit:expr,$err:expr) => {{
@@ -641,7 +672,15 @@ fn nonempty_failures_are_atomic() {
             InvalidHandle
         );
     }
-    check!(b"BODY", |s| s[..8].fill(255), CapacityExceeded);
+    check!(
+        b"BODY",
+        |s| s[..8].fill(255),
+        BinaryLimitExceeded {
+            kind: BinaryLimitKind::Bodies,
+            limit: BinaryLimits::default().max_bodies,
+            requested: usize::MAX
+        }
+    );
     check!(b"BODY", |s| s[16] |= 3, InvalidHandle);
     check!(
         b"BODY",

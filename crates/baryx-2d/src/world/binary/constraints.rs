@@ -467,7 +467,7 @@ pub(super) fn decode(
     limits: BinaryLimits,
 ) -> Result<(), PhysicsError> {
     let mut r = BinaryReader::new(bytes);
-    let joints = count(&mut r, limits.max_joints, 60)?;
+    let joints = r.limited_records(BinaryLimitKind::Joints, limits.max_joints, 60)?;
     if joints != world.joint_ids.high_water_mark() {
         return Err(PhysicsError::BinaryMalformed);
     }

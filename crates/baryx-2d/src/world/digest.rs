@@ -316,7 +316,7 @@ pub(super) fn hash_events(h: &mut CanonicalHasher, events: &StepEvents) {
     h.push_u64(events.quarantined.len() as u64);
     for e in &events.quarantined {
         h.push_u64(e.body_id.raw());
-        h.push_u32(e.reason as u32);
+        h.push_u32(e.reason.category_code());
     }
 }
 

@@ -236,14 +236,10 @@ impl Extensions {
             r.remaining()
         };
         let raw = r.bytes(len)?;
-        let n = BinaryReader::new(raw).u32()? as usize;
-        if n > raw.len() / 16 {
-            return Err(PhysicsError::BinaryMalformed);
-        }
-        if n != self.slots.len() {
+        let records = baryx_core::binary::decode_extensions_with_limits(raw, limits)?;
+        if records.len() != self.slots.len() {
             return Err(PhysicsError::BinaryCapabilityMissing);
         }
-        let records = baryx_core::binary::decode_extensions(raw)?;
         // This registry is an independent clone. Restore inactive payloads too,
         // without invoking a removal callback while validating a save.
         self.wake_requests.clear();

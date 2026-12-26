@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use super::node::{
     ALL_FILTERS_OPEN_BIT, Bvh4Node2d, CHILD_INDEX_MASK, CollisionFilter, EMPTY_SLOT, IS_LEAF_BIT,
 };
-use super::slab::{padded_limit, ray_axis_slab};
+use super::slab::{PreparedAxis, padded_limit};
 use crate::math::{Aabb2, DVec2, Vec2, canonicalize_zero_f32};
 use crate::simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4};
 
@@ -687,6 +687,22 @@ where
         let zero_f = s.splat_f32(0.0);
 
         let mut best: Option<RayHit2d> = None;
+        let root = self.tree.root_bounds;
+        let o = self.ray.origin;
+        let x = PreparedAxis::new(
+            s,
+            (o.x, o.x),
+            self.ray.dir.x,
+            (root.min.x, root.max.x),
+            self.ray.max_t,
+        );
+        let y = PreparedAxis::new(
+            s,
+            (o.y, o.y),
+            self.ray.dir.y,
+            (root.min.y, root.max.y),
+            self.ray.max_t,
+        );
         let mut best_t = self.ray.max_t;
         let mut best_t_pad = padded_limit(crate::math::min_f32(best_t, self.limit));
         let mut stack = [(0usize, 0.0f32); TRAVERSAL_STACK_CAP];
@@ -700,22 +716,18 @@ where
                 continue;
             }
             let node = &self.tree.nodes[node_idx];
-            let (tx_min, tx_max, vx) = ray_axis_slab(
+            let (enter, exit, vx) = x.slab(
                 s,
-                self.ray.origin.x,
-                self.ray.dir.x,
                 s.load_f32s(&node.min_x),
                 s.load_f32s(&node.max_x),
+                (zero_f, s.splat_f32(best_t_pad)),
             );
-            let (ty_min, ty_max, vy) = ray_axis_slab(
+            let (t_enter, t_exit, vy) = y.slab(
                 s,
-                self.ray.origin.y,
-                self.ray.dir.y,
                 s.load_f32s(&node.min_y),
                 s.load_f32s(&node.max_y),
+                (enter, exit),
             );
-            let t_enter = s.max(s.max(tx_min, ty_min), zero_f);
-            let t_exit = s.min(s.min(tx_max, ty_max), s.splat_f32(best_t_pad));
             let mem_ok = s.mask_not(s.cmp_eq_u32(
                 s.bit_and_u32(s.load_u32s(&node.memberships), q_filters),
                 zero_u,
@@ -1003,6 +1015,37 @@ mod tests {
     use super::*;
     use alloc::collections::BTreeSet;
 
+    #[test]
+    fn tiny_nonzero_direction_crosses_slab() {
+        let bounds = Aabb2::new(Vec2::new(0.5, -1.0), Vec2::new(1.5, 1.0));
+        let tree = Bvh4Tree2d::build_sah(alloc::vec![Bvh4Leaf2d {
+            bounds,
+            filter: CollisionFilter::ALL,
+            leaf_id: 17,
+            tie_key: 0
+        }]);
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+            let ray = Ray2d {
+                origin: Vec2::ZERO,
+                dir: Vec2::new(1.0e-20, -0.0),
+                max_t: 1.0e20,
+            };
+            let hit = tree
+                .cast_ray(ray, CollisionFilter::ALL, mode, |_, t, _| Some(t))
+                .unwrap();
+            assert_eq!(hit.leaf_id, 17);
+            assert!(hit.t > 0.0 && hit.t <= ray.max_t);
+
+            let stationary = Ray2d {
+                dir: Vec2::ZERO,
+                ..ray
+            };
+            assert!(
+                tree.cast_ray(stationary, CollisionFilter::ALL, mode, |_, t, _| Some(t))
+                    .is_none()
+            );
+        }
+    }
     #[test]
     fn bvh2d_rays_handle_overflowing_slab_displacements() {
         let largest = f32::MAX;

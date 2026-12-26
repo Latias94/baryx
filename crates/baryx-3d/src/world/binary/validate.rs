@@ -345,14 +345,15 @@ pub(super) fn restore<P: WorldPos3>(
                         .saturating_add(s.max(1).saturating_mul(128)),
                 ),
             );
+        check_limit(BinaryLimitKind::Bodies, b, limits.max_bodies)?;
+        check_limit(BinaryLimitKind::Shapes, s, limits.max_shapes)?;
+        check_limit(
+            BinaryLimitKind::TotalBytes,
+            est_bytes,
+            limits.max_total_bytes,
+        )?;
         check(
-            b <= limits.max_bodies
-                && s <= limits.max_shapes
-                && b <= w.s.slots.len()
-                && s <= w.s.shapes.len()
-                && p <= max_pairs
-                && pages <= max_pages
-                && est_bytes <= limits.max_total_bytes,
+            b <= w.s.slots.len() && s <= w.s.shapes.len() && p <= max_pairs && pages <= max_pages,
         )?;
         w.reserve_rollback_capacity(b, s, p, pages)?;
     }
