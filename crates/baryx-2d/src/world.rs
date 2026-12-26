@@ -320,6 +320,17 @@ pub struct World2d {
     profile: StepProfile2d,
 }
 
+struct SyncPublication {
+    events: StepEvents,
+    moves: Vec<BodyMoveRecord2d>,
+    log: DeterminismLog,
+    profile: StepProfile2d,
+    epoch: u64,
+    kind: QueryEpoch2d,
+    friction: Option<Combiner2d>,
+    restitution: Option<Combiner2d>,
+}
+
 /// Per-step observations excluded from snapshots and deterministic state.
 #[derive(Default, Clone, Debug)]
 pub struct StepProfile2d {
@@ -1101,6 +1112,16 @@ impl World2d {
         body_id: BodyId,
         transform: Transform2,
     ) -> Result<(), PhysicsError> {
+        self.sync_body_transform(body_id, transform, true)
+    }
+
+    /// Apply an authoritative pose, preserving contact history on ordinary motion.
+    pub fn sync_body_transform(
+        &mut self,
+        body_id: BodyId,
+        transform: Transform2,
+        teleported: bool,
+    ) -> Result<(), PhysicsError> {
         self.reject_if_stepping()?;
         if !self.body_ids.is_valid(body_id.index, body_id.generation) {
             return Err(PhysicsError::InvalidHandle);
@@ -1111,7 +1132,12 @@ impl World2d {
         let idx = body_id.index as usize;
         let tf = Transform2 {
             p: transform.p,
-            q: transform.q.normalize(),
+            // A position-only update or teleport notification must leave rotation bits intact.
+            q: if transform.q == self.bodies[idx].transform.q {
+                self.bodies[idx].transform.q
+            } else {
+                transform.q.normalize()
+            },
         };
         let center = tf.p + tf.q.rotate(self.bodies[idx].local_center);
         if !center.is_finite() {
@@ -1121,7 +1147,7 @@ impl World2d {
         let b = &mut self.bodies[idx];
         b.transform = tf;
         b.world_center = center;
-        b.teleported = true;
+        b.teleported |= teleported;
         let disabled = b.disabled;
         self.cancel_target(body_id);
         if !disabled {
@@ -2005,6 +2031,54 @@ impl World2d {
         dst.pending_lifecycle_events.sort_canonical();
 
         self.islands.copy_into(&mut dst.islands);
+    }
+
+    /// Run a fallible synchronization batch, including steps or keyframe restores.
+    /// On error restore the prior publication as well as the simulation and extensions.
+    /// A failed rollback takes precedence over the original error.
+    pub fn try_sync_transaction<T, E: From<PhysicsError>>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.reject_if_stepping()?;
+        let mut before = World2dSnapshot::default();
+        self.capture_snapshot(&mut before);
+        let publication = self.sync_publication();
+        let result = run(self);
+        if result.is_err() {
+            self.restore_snapshot(&before)?;
+            self.restore_publication(publication, &before);
+        }
+        result
+    }
+
+    fn sync_publication(&self) -> SyncPublication {
+        SyncPublication {
+            events: self.events.clone(),
+            moves: self.moved_bodies.clone(),
+            log: self.last_log.clone(),
+            profile: self.profile.clone(),
+            epoch: self.epoch,
+            kind: self.epoch_kind,
+            friction: self.friction_combiner.clone(),
+            restitution: self.restitution_combiner.clone(),
+        }
+    }
+
+    fn restore_publication(&mut self, saved: SyncPublication, before: &World2dSnapshot) {
+        self.events = saved.events;
+        self.moved_bodies = saved.moves;
+        self.last_log = saved.log;
+        self.profile = saved.profile;
+        self.epoch = saved.epoch;
+        self.epoch_kind = saved.kind;
+        self.friction_combiner = saved.friction;
+        self.restitution_combiner = saved.restitution;
+        (
+            self.static_bvh_dirty,
+            self.sleeping_bvh_dirty,
+            self.awake_bvh_dirty,
+        ) = before.bvh_dirty;
     }
 
     /// Restores the world state bit-for-bit from `snapshot` (**0 steady-state allocations**).
@@ -4038,6 +4112,16 @@ impl World2dF64 {
         body_id: BodyId,
         transform: WorldTransform2F64,
     ) -> Result<(), PhysicsError> {
+        self.sync_body_transform_f64(body_id, transform, true)
+    }
+
+    /// Apply an authoritative pose, preserving contact history on ordinary motion.
+    pub fn sync_body_transform_f64(
+        &mut self,
+        body_id: BodyId,
+        transform: WorldTransform2F64,
+        teleported: bool,
+    ) -> Result<(), PhysicsError> {
         self.inner.reject_if_stepping()?;
         if !transform.p.is_finite() || !transform.q.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -4046,7 +4130,8 @@ impl World2dF64 {
             p: transform.p.sub_to_f32(self.origin),
             q: transform.q,
         };
-        self.inner.set_body_transform(body_id, local_tf)?;
+        self.inner
+            .sync_body_transform(body_id, local_tf, teleported)?;
         let idx = body_id.index as usize;
         if self.world_positions.len() <= idx {
             self.world_positions.resize(idx + 1, DVec2::ZERO);
@@ -4322,6 +4407,27 @@ impl World2dF64 {
             }
         }
         self.inner.capture_snapshot(&mut dst.inner);
+    }
+
+    /// Run a fallible synchronization batch, including steps or keyframe restores.
+    /// On error restore the prior publication as well as the simulation and extensions.
+    /// A failed rollback takes precedence over the original error.
+    pub fn try_sync_transaction<T, E: From<PhysicsError>>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.inner.reject_if_stepping()?;
+        let mut before = World2dF64Snapshot::default();
+        self.capture_snapshot(&mut before);
+        let moves = self.moves.clone();
+        let publication = self.inner.sync_publication();
+        let result = run(self);
+        if result.is_err() {
+            self.restore_snapshot(&before)?;
+            self.inner.restore_publication(publication, &before.inner);
+            self.moves = moves;
+        }
+        result
     }
 
     /// Restores this `World2dF64` bit-for-bit from `snapshot`.

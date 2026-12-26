@@ -308,6 +308,43 @@ impl<P: WorldPos3> World3dCore<P> {
             e.capture_tier1(&mut x.bytes);
         }
     }
+    /// Run a fallible synchronization batch that may step or replace the world.
+    /// Includes registered extension state and the previous query and step publication.
+    /// Registration schemas must remain fixed. A rollback error takes precedence.
+    pub fn try_sync_transaction<T, E: From<PhysicsError>>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut before = Snapshot::default();
+        self.capture_snapshot(&mut before);
+        let publication = (
+            self.events.clone(),
+            self.moves.clone(),
+            self.log.clone(),
+            self.profile.clone(),
+        );
+        let queries = (
+            self.epoch,
+            self.epoch_kind,
+            self.dirty,
+            self.broad.candidates.clone(),
+        );
+        let combiners = self.combiners;
+        let result = run(self);
+        if result.is_err() {
+            self.restore_snapshot(&before)?;
+            (self.events, self.moves, self.log, self.profile) = publication;
+            (
+                self.epoch,
+                self.epoch_kind,
+                self.dirty,
+                self.broad.candidates,
+            ) = queries;
+            self.combiners = combiners;
+        }
+        result
+    }
+
     /// Restore shared cold roots and active constraints. Refit unchanged proxy layouts in place.
     pub fn restore_snapshot(&mut self, snap: &Snapshot<P>) -> Res {
         if !snap.valid

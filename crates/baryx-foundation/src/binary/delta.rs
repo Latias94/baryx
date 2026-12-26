@@ -179,7 +179,7 @@ pub struct DeltaHeader {
 /// Lifecycle transition flags carried alongside a body delta.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct BodyDeltaFlags {
-    /// The body entered a sleeping island between `base_tick` and `target_tick`.
+    /// Park the body after applying this update, even if it was asleep at both sample ticks.
     pub went_to_sleep: bool,
     /// The body woke from a sleeping island between `base_tick` and `target_tick`.
     pub woke_up: bool,
