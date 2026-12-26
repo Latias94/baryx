@@ -43,7 +43,11 @@ fn malformed_frames_are_rejected_without_mutation() {
                 ..BinaryLimits::default()
             }
         ),
-        Err(PhysicsError::InvalidParameter)
+        Err(PhysicsError::BinaryLimitExceeded {
+            kind: baryx_foundation::BinaryLimitKind::TotalBytes,
+            limit: 56,
+            requested: bytes.len()
+        })
     );
     let mut wrong_kind = Vec::new();
     world.encode_binary_state(&mut wrong_kind).unwrap();
@@ -704,40 +708,68 @@ fn malformed_nonempty_and_missing_capabilities_are_atomic() {
         );
         assert_eq!(ray_before, ray(&receiver));
     }
-    for limits in [
-        BinaryLimits {
-            max_total_bytes: bytes.len() - 1,
-            ..Default::default()
-        },
-        BinaryLimits {
-            max_bodies: 1,
-            ..Default::default()
-        },
-        BinaryLimits {
-            max_shapes: 1,
-            ..Default::default()
-        },
-        BinaryLimits {
-            max_joints: 1,
-            ..Default::default()
-        },
-        BinaryLimits {
-            max_triangles: 1,
-            ..Default::default()
-        },
-        BinaryLimits {
-            max_vertices: 1,
-            ..Default::default()
-        },
-        BinaryLimits {
-            max_sections: 1,
-            ..Default::default()
-        },
+    use baryx_foundation::BinaryLimitKind;
+    for (kind, limit, limits) in [
+        (
+            BinaryLimitKind::TotalBytes,
+            bytes.len() - 1,
+            BinaryLimits {
+                max_total_bytes: bytes.len() - 1,
+                ..Default::default()
+            },
+        ),
+        (
+            BinaryLimitKind::Bodies,
+            1,
+            BinaryLimits {
+                max_bodies: 1,
+                ..Default::default()
+            },
+        ),
+        (
+            BinaryLimitKind::Shapes,
+            1,
+            BinaryLimits {
+                max_shapes: 1,
+                ..Default::default()
+            },
+        ),
+        (
+            BinaryLimitKind::Joints,
+            1,
+            BinaryLimits {
+                max_joints: 1,
+                ..Default::default()
+            },
+        ),
+        (
+            BinaryLimitKind::Triangles,
+            1,
+            BinaryLimits {
+                max_triangles: 1,
+                ..Default::default()
+            },
+        ),
+        (
+            BinaryLimitKind::Vertices,
+            1,
+            BinaryLimits {
+                max_vertices: 1,
+                ..Default::default()
+            },
+        ),
+        (
+            BinaryLimitKind::Sections,
+            1,
+            BinaryLimits {
+                max_sections: 1,
+                ..Default::default()
+            },
+        ),
     ] {
         assert!(
-            receiver
-                .decode_binary_state_with_limits(&bytes, limits)
-                .is_err()
+            matches!(receiver.decode_binary_state_with_limits(&bytes, limits), Err(PhysicsError::BinaryLimitExceeded { kind: k, limit: l, requested }) if k == kind && l == limit && requested > l),
+            "{kind:?}"
         );
         assert_eq!(
             before,

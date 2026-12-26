@@ -33,6 +33,14 @@ pub trait TaskScheduler: Send + Sync {
     /// Parallelism hint clamped by the engine to `1..=MAX_WORKERS`.
     fn worker_count(&self) -> usize;
 
+    /// Supplies a concrete pool for exclusive solver dispatch. Logical worker
+    /// indices from host schedulers never grant access to a resident gang.
+    #[cfg(feature = "std")]
+    #[doc(hidden)]
+    fn resident_pool(&self) -> Option<&ResidentThreadPool> {
+        None
+    }
+
     /// Executes `count` logical worker indices (`0..count`) in a fork-join scope.
     fn scope_workers(&self, kind: TaskKind, count: usize, f: &(dyn Fn(usize) + Send + Sync));
 
@@ -164,7 +172,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Persistent native gang. Nested and concurrent calls can always drain inline.
 #[cfg(feature = "std")]
-pub struct ResidentThreadPool(crate::disjoint::resident::Pool);
+pub struct ResidentThreadPool(pub(crate) crate::disjoint::resident::Pool);
 #[cfg(feature = "std")]
 impl ResidentThreadPool {
     /// Runs worker zero on the caller and spawns up to MAX_WORKERS - 1 helpers.
@@ -175,6 +183,9 @@ impl ResidentThreadPool {
 }
 #[cfg(feature = "std")]
 impl TaskScheduler for ResidentThreadPool {
+    fn resident_pool(&self) -> Option<&ResidentThreadPool> {
+        Some(self)
+    }
     fn worker_count(&self) -> usize {
         self.0.count()
     }
@@ -697,6 +708,36 @@ mod tests {
         assert!(session.drain(&InlineScheduler, |_, stage, _| assert_eq!(stage, 2)));
         assert_eq!(session.stage_sync(2).unwrap().progress(), (3, 3, 3));
     }
+    #[cfg(feature = "std")]
+    #[test]
+    fn recursive_resident_solver_never_waits_on_outer_workers() {
+        use crate::disjoint::{GangSlices, run_solver_gang};
+        let pool = ResidentThreadPool::new(2);
+        for kind in [TaskKind::Sensors, TaskKind::SolverGang] {
+            pool.scope_workers(kind, 2, &|i| {
+                if i != 0 {
+                    return;
+                }
+                let mut states = [0u32; 4];
+                run_solver_gang(
+                    GangSlices {
+                        states: &mut states,
+                        read: &mut [0; 5],
+                        budgets: &mut [(); 4],
+                        s0: &mut [(); 0],
+                        s1: &mut [(); 0],
+                        s2: &mut [(); 0],
+                        extra: &mut (),
+                    },
+                    &pool,
+                    |gang| gang.for_each_dense_tri(1, |_, s, _, _| s.fill(1)),
+                )
+                .unwrap();
+                assert_eq!(states, [1; 4]);
+            });
+        }
+    }
+
     #[cfg(feature = "std")]
     #[test]
     fn resident_workers_reuse_threads_and_match_inline() {

@@ -3,6 +3,48 @@
 use core::fmt;
 use verim::simd::SliceTooShort;
 
+/// Resource constrained by a binary decode budget.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BinaryLimitKind {
+    /// The max_total_bytes ceiling.
+    TotalBytes,
+    /// The max_sections ceiling.
+    Sections,
+    /// The max_bodies ceiling.
+    Bodies,
+    /// The max_shapes ceiling.
+    Shapes,
+    /// The max_joints ceiling.
+    Joints,
+    /// The max_vertices ceiling.
+    Vertices,
+    /// The max_triangles ceiling.
+    Triangles,
+    /// The max_frames ceiling.
+    Frames,
+    /// The max_commands ceiling.
+    Commands,
+    /// The max_extensions ceiling.
+    Extensions,
+}
+impl BinaryLimitKind {
+    /// The name of the corresponding limit in diagnostic messages.
+    pub const fn field_name(self) -> &'static str {
+        match self {
+            Self::TotalBytes => "max_total_bytes",
+            Self::Sections => "max_sections",
+            Self::Bodies => "max_bodies",
+            Self::Shapes => "max_shapes",
+            Self::Joints => "max_joints",
+            Self::Vertices => "max_vertices",
+            Self::Triangles => "max_triangles",
+            Self::Frames => "max_frames",
+            Self::Commands => "max_commands",
+            Self::Extensions => "max_extensions",
+        }
+    }
+}
+
 /// Typed errors returned by Baryx validation, mutation, and deterministic digest APIs.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum PhysicsError {
@@ -20,6 +62,15 @@ pub enum PhysicsError {
     CapacityExceeded,
     /// Two entities supplied identical caller-defined canonical digest order keys.
     DuplicateOrderKey,
+    /// An input exceeds a defensive decoding budget.
+    BinaryLimitExceeded {
+        /// Resource that exceeded its limit.
+        kind: BinaryLimitKind,
+        /// Effective maximum accepted by the decoder.
+        limit: usize,
+        /// Amount requested by the input.
+        requested: usize,
+    },
     /// A binary state frame is truncated, malformed, or contains an invalid tag.
     BinaryMalformed,
     /// A binary state frame failed its authenticated BLAKE3 checksum.
@@ -28,6 +79,26 @@ pub enum PhysicsError {
     BinarySchema,
     /// A required binary capability or registered extension is unavailable.
     BinaryCapabilityMissing,
+}
+
+impl PhysicsError {
+    /// Stable category tag for event ordering and deterministic state digests.
+    pub const fn category_code(self) -> u32 {
+        match self {
+            Self::NonFinite => 0,
+            Self::InvalidHandle => 1,
+            Self::InvalidParameter => 2,
+            Self::DegenerateShape => 3,
+            Self::ConcaveDynamicBody => 4,
+            Self::CapacityExceeded => 5,
+            Self::DuplicateOrderKey => 6,
+            Self::BinaryMalformed => 7,
+            Self::BinaryChecksum => 8,
+            Self::BinarySchema => 9,
+            Self::BinaryCapabilityMissing => 10,
+            Self::BinaryLimitExceeded { .. } => 11,
+        }
+    }
 }
 
 impl fmt::Display for PhysicsError {
@@ -44,6 +115,17 @@ impl fmt::Display for PhysicsError {
             Self::DuplicateOrderKey => {
                 f.write_str("duplicate entity order key in canonical digest")
             }
+            Self::BinaryLimitExceeded {
+                kind,
+                limit,
+                requested,
+            } => write!(
+                f,
+                "binary decode limit exceeded ({}: requested {} > limit {}); pass a larger limit via *_with_limits(...) or use *_unchecked(...) for trusted inputs",
+                kind.field_name(),
+                requested,
+                limit
+            ),
             Self::BinaryMalformed => f.write_str("malformed binary world state"),
             Self::BinaryChecksum => f.write_str("binary world state checksum mismatch"),
             Self::BinarySchema => f.write_str("unsupported binary world state schema"),

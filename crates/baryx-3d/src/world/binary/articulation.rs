@@ -364,11 +364,11 @@ impl<P: WorldPos3> Trees<P> {
         table: &[Shape3d],
     ) -> Res {
         let mut t = Self {
-            ids: pool_read(r, l.max_bodies)?,
-            shape_ids: pool_read(r, l.max_shapes)?,
+            ids: pool_read(r, BinaryLimitKind::Bodies, l.max_bodies)?,
+            shape_ids: pool_read(r, BinaryLimitKind::Shapes, l.max_shapes)?,
             ..Self::default()
         };
-        let n = records(r, l.max_bodies, 864)?;
+        let n = r.limited_records(BinaryLimitKind::Bodies, l.max_bodies, 864)?;
         check(n == t.ids.live_count())?;
         let mut remaining = l.max_bodies;
         let mut seen = BTreeSet::new();
@@ -380,7 +380,7 @@ impl<P: WorldPos3> Trees<P> {
             check(sleep_time >= 0.)?;
             let sleeping = flag(r)?;
             let tree = read_tree(r, &mut remaining)?;
-            let shape_count = records(r, l.max_shapes, 92)?;
+            let shape_count = r.limited_records(BinaryLimitKind::Shapes, l.max_shapes, 92)?;
             let mut shapes = Vec::new();
             for _ in 0..shape_count {
                 let id = shape_id(r)?;

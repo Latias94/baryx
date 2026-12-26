@@ -58,14 +58,14 @@ pub(super) fn decode<P: WorldPos3>(
         last = Some(pair);
         s.ignored.set(pair.0, pair.1, true);
     }
-    let plane_count = records(r, l.max_shapes, 8)?;
+    let plane_count = r.limited_records(BinaryLimitKind::Shapes, l.max_shapes, 8)?;
     let mut planes = vec_reserve(plane_count)?;
     for _ in 0..plane_count {
         planes.push(shape_id(r)?);
     }
     let mut bindings = compound::Bindings::default();
     let mut bound = alloc::collections::BTreeSet::new();
-    for _ in 0..records(r, l.max_shapes, 28)? {
+    for _ in 0..r.limited_records(BinaryLimitKind::Shapes, l.max_shapes, 28)? {
         let handle = CompoundHandle3d {
             body: body(r)?,
             ordinal: r.u32()?,
@@ -77,7 +77,7 @@ pub(super) fn decode<P: WorldPos3>(
             .filter(|x| x.handle.body == handle.body)
             .map_or(0, |x| x.handle.ordinal.saturating_add(1));
         check(handle.ordinal == ordinal && bindings.0.last().is_none_or(|x| x.handle < handle))?;
-        let ids = pool_read(r, l.max_shapes)?;
+        let ids = pool_read(r, BinaryLimitKind::Shapes, l.max_shapes)?;
         let mut shapes = vec_reserve(ids.high_water_mark())?;
         for &g in ids.generations() {
             let id = shape_id(r)?;
@@ -101,7 +101,7 @@ pub(super) fn decode<P: WorldPos3>(
     ids.planes = planes;
     ids.compounds = bindings;
     let mut p = ::core::mem::take(&mut s.passage);
-    for _ in 0..records(r, l.max_shapes, 28)? {
+    for _ in 0..r.limited_records(BinaryLimitKind::Shapes, l.max_shapes, 28)? {
         let (a, b, n) = (shape_id(r)?, body(r)?, v3r(r)?);
         let sh = s.shape(a)?;
         let owner_slot = s.slot(b)?;

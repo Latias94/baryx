@@ -813,7 +813,11 @@ impl Custom2d {
         world: &World2d,
     ) -> Result<Self, PhysicsError> {
         let next = r.u64()?;
-        let n = binary::count(r, limits.max_joints, 60)?;
+        let n = r.limited_records(
+            baryx_foundation::BinaryLimitKind::Joints,
+            limits.max_joints,
+            60,
+        )?;
         let mut blocks = Vec::new();
         blocks
             .try_reserve(n)
@@ -834,7 +838,11 @@ impl Custom2d {
             {
                 return Err(PhysicsError::BinaryMalformed);
             }
-            let body_count = binary::count(r, limits.max_bodies, 8)?;
+            let body_count = r.limited_records(
+                baryx_foundation::BinaryLimitKind::Bodies,
+                limits.max_bodies,
+                8,
+            )?;
             let mut ids = Vec::new();
             ids.try_reserve(body_count)
                 .map_err(|_| PhysicsError::CapacityExceeded)?;
@@ -854,7 +862,11 @@ impl Custom2d {
             if !dynamic {
                 return Err(PhysicsError::InvalidParameter);
             }
-            let support_count = binary::count(r, limits.max_bodies, 8)?;
+            let support_count = r.limited_records(
+                baryx_foundation::BinaryLimitKind::Bodies,
+                limits.max_bodies,
+                8,
+            )?;
             let mut supports = Vec::new();
             supports
                 .try_reserve(support_count)

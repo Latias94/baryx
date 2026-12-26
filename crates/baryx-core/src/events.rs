@@ -361,7 +361,7 @@ impl StepEvents {
         });
         self.broken_joints.sort_unstable_by_key(|e| e.joint_id);
         self.quarantined
-            .sort_unstable_by_key(|e| (e.body_id.raw(), e.reason as u8));
+            .sort_unstable_by_key(|e| (e.body_id.raw(), e.reason.category_code()));
     }
 }
 

@@ -18,7 +18,7 @@ pub use delta::{
 pub use frame::{
     Frame, MAGIC, SCHEMA_MAJOR, SCHEMA_MINOR, append_section, decode_frame, encode_frame,
 };
-pub use limits::BinaryLimits;
+pub use limits::{BinaryLimits, check_limit};
 pub use reader::BinaryReader;
 pub use recording::{
     ChunkedRecordingDecoder, ChunkedRecordingWriter, DecodedRecording, MAX_RECORDING_DT,

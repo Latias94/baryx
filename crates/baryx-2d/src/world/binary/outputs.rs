@@ -186,7 +186,7 @@ pub(super) fn decode(
     #[cfg(feature = "f64-world")]
     if _f64_world {
         let mut hybrid = Hybrid::default();
-        for _ in 0..count(&mut r, limits.max_bodies, 16)? {
+        for _ in 0..r.limited_records(BinaryLimitKind::Bodies, limits.max_bodies, 16)? {
             hybrid.previous.push(read_dvec2(&mut r)?);
         }
         if count(&mut r, world.moved_bodies.len(), 32)? != world.moved_bodies.len() {

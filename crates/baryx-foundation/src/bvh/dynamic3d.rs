@@ -5,10 +5,10 @@ use super::{
     CollisionFilter, EMPTY_SLOT, IS_LEAF_BIT, Ray3d, RayHit3d, tree3d::Bvh4Tree3d as SahTree,
 };
 use super::{RayHit3dF64, tree3d::StaticChunkBvh4_3d as SahChunk};
-use crate::math::{DVec3, abs_f64, canonicalize_zero_f64, max_f64, min_f64};
+use crate::math::{DVec3, canonicalize_zero_f64, max_f64, min_f64};
 use crate::{
     error::PhysicsError,
-    math::{Aabb3, Vec3, abs_f32, canonicalize_zero_f32, max_f32, min_f32},
+    math::{Aabb3, Vec3, canonicalize_zero_f32, max_f32, min_f32},
     simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4},
 };
 use alloc::{sync::Arc, vec::Vec};
@@ -134,16 +134,15 @@ impl StaticChunkBvh4_3d {
             (rel.z, dir.z, b.min.z, b.max.z),
         ] {
             let (lo, hi) = (lo as f64 - pad, hi as f64 + pad);
-            if abs_f64(d as f64) <= 1.0e-20 {
+            if d == 0.0 {
                 if o < lo || o > hi {
                     return None;
                 }
                 continue;
             }
-            let inv = 1. / d as f64;
-            let (a, z) = ((lo - o) * inv, (hi - o) * inv);
-            enter = max_f64(enter, min_f64(a, z));
-            exit = min_f64(exit, max_f64(a, z));
+            let (a, z) = ((lo - o) / d as f64, (hi - o) / d as f64);
+            enter = max_f64(enter, min_f64(a, z).next_down());
+            exit = min_f64(exit, max_f64(a, z).next_up());
             if enter > exit {
                 return None;
             }
@@ -352,25 +351,29 @@ fn ray_entry(ray: Ray3d, b: Aabb3, limit: f32) -> Option<f32> {
         (ray.origin.y, ray.dir.y, b.min.y, b.max.y),
         (ray.origin.z, ray.dir.z, b.min.z, b.max.z),
     ] {
-        if abs_f32(d) <= 1.0e-20 {
+        if d == 0.0 {
             if o < lo || o > hi {
                 return None;
             }
             continue;
         }
-        let slab_t = |plane: f32| {
-            let delta = plane - o;
-            if delta.is_finite() {
-                delta * (1.0 / d)
-            } else {
-                ((plane as f64 - o as f64) / d as f64) as f32
-            }
+        let inv = 1.0 / d;
+        let (a, b) = ((lo - o) * inv, (hi - o) * inv);
+        let (near, far) = if crate::math::abs_f32(d) <= 1.0e-20
+            || ray.max_t >= 1.0e20
+            || !a.is_finite()
+            || !b.is_finite()
+        {
+            super::slab::wide_interval((o, o), d, lo, hi)
+        } else {
+            let far = max_f32(a, b);
+            (
+                min_f32(a, b),
+                far + crate::math::abs_f32(far) * (4.0 * f32::EPSILON),
+            )
         };
-        let a = slab_t(lo);
-        let z = slab_t(hi);
-        let far = max_f32(a, z);
-        entry = max_f32(entry, min_f32(a, z));
-        exit = min_f32(exit, far + abs_f32(far) * (4.0 * f32::EPSILON));
+        entry = max_f32(entry, near);
+        exit = min_f32(exit, far);
         if entry > exit {
             return None;
         }
@@ -389,14 +392,14 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestRay<'_, F> {
     type Output = ();
     #[inline(always)]
     fn call<S: Simd4>(mut self, s: S) {
-        use super::slab::{PreparedRay3d, padded_limit};
+        use super::slab::{PreparedSweep3d, padded_limit};
         let filters = s.splat_u32(self.filter.filters);
         let zero_u = s.splat_u32(0);
         let orig = self.ray.origin;
         let dir = self.ray.dir;
-        let px = abs_f32(dir.x) <= 1.0e-20;
-        let py = abs_f32(dir.y) <= 1.0e-20;
-        let pz = abs_f32(dir.z) <= 1.0e-20;
+        let px = dir.x == 0.0;
+        let py = dir.y == 0.0;
+        let pz = dir.z == 0.0;
 
         // Fast path for axis-aligned rays (e.g. vertical ground probes): 6 SIMD compares per node,
         // zero divisions/multiplies, dynamic active-axis bound tightening, and direct leaf eval.
@@ -559,7 +562,13 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestRay<'_, F> {
             }
         }
 
-        let prepared = PreparedRay3d::new(s, orig, dir, self.tree.bounds);
+        let prepared = PreparedSweep3d::new(
+            s,
+            Aabb3::new(orig, orig),
+            dir,
+            self.tree.bounds,
+            self.ray.max_t,
+        );
         let mut limit = padded_limit(self.ray.max_t);
         let mut limit_v = s.splat_f32(limit);
         // Bounded SAH depth (<= 12) needs at most 3 pending siblings per level.
@@ -582,7 +591,7 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestRay<'_, F> {
             } else {
                 let node = &self.tree.nodes[i];
                 let (mut mask, t) =
-                    super::tree3d::ray_node_prepared(s, node, prepared, filters, limit_v);
+                    super::tree3d::sweep_node_prepared(s, node, prepared, filters, limit_v);
                 if mask != 0 {
                     // Single-hit fast path: avoid store_f32s, sorting, and stack traffic.
                     if mask & (mask - 1) == 0 {
@@ -2161,6 +2170,48 @@ mod tests {
             assert!(
                 !visited.contains(&200) && !visited.contains(&300),
                 "deep layers must be pruned after top hit: {visited:?}"
+            );
+        }
+    }
+    #[test]
+    fn tiny_nonzero_direction_crosses_slab() {
+        let bounds = Aabb3::new(Vec3::new(0.5, -1.0, -1.0), Vec3::new(1.5, 1.0, 1.0));
+        let mut dynamic = DynamicBvh4_3d::default();
+        dynamic
+            .insert_proxy(bounds, Vec3::ZERO, CollisionFilter::ALL, 17, 0)
+            .unwrap();
+        dynamic.commit_sparse_updates();
+        let tree = &dynamic.front;
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+            let ray = Ray3d {
+                origin: Vec3::ZERO,
+                dir: Vec3::new(1.0e-20, -0.0, 0.0),
+                max_t: 1.0e20,
+            };
+            let hit = tree
+                .cast_ray(ray, CollisionFilter::ALL, mode, |_, t, _| Some(t))
+                .unwrap();
+            assert_eq!(hit.leaf_id, 17);
+            assert!(hit.t > 0.0 && hit.t <= ray.max_t);
+            let point = Aabb3::new(ray.origin, ray.origin);
+            let sweep = tree
+                .cast_aabb_sweep(
+                    point,
+                    ray.dir,
+                    ray.max_t,
+                    CollisionFilter::ALL,
+                    mode,
+                    |_, t, _| Some(t),
+                )
+                .unwrap();
+            assert_eq!(hit, sweep);
+            let stationary = Ray3d {
+                dir: Vec3::ZERO,
+                ..ray
+            };
+            assert!(
+                tree.cast_ray(stationary, CollisionFilter::ALL, mode, |_, t, _| Some(t))
+                    .is_none()
             );
         }
     }

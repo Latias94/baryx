@@ -121,7 +121,7 @@ fn decode_set<P: WorldPos3>(
     r: &mut BinaryReader<'_>,
     l: BinaryLimits,
 ) -> Result<DenseBodySet<BodySim3d<P>>, PhysicsError> {
-    let n = records(r, l.max_bodies, 138)?;
+    let n = r.limited_records(BinaryLimitKind::Bodies, l.max_bodies, 138)?;
     let mut out = DenseBodySet::default();
     out.body_indices
         .try_reserve(n)
@@ -147,7 +147,7 @@ pub(super) fn decode_sets<P: WorldPos3>(
 ) -> Res<DecodedSets<P>> {
     let st = decode_set(r, l)?;
     let dis = decode_set(r, l)?;
-    let n = records(r, l.max_bodies, 138)?;
+    let n = r.limited_records(BinaryLimitKind::Bodies, l.max_bodies, 138)?;
     let mut awake = AwakeBodySet::default();
     awake
         .body_indices
@@ -166,20 +166,20 @@ pub(super) fn decode_sets<P: WorldPos3>(
         awake.sims.push(decode_body_sim(r)?);
         awake.states.push(decode_body_state(r)?);
     }
-    let n = count(r, l.max_bodies)?;
+    let n = r.limited_records(BinaryLimitKind::Bodies, l.max_bodies, 1)?;
     let mut dir = vec_reserve(n)?;
     for _ in 0..n {
         if !flag(r)? {
             dir.push(None);
             continue;
         }
-        let nb = records(r, l.max_bodies, 138)?;
+        let nb = r.limited_records(BinaryLimitKind::Bodies, l.max_bodies, 138)?;
         let mut b = vec_reserve(nb)?;
         for _ in 0..nb {
             b.push(decode_body_sim(r)?);
         }
         let c = decode_contacts(r, l)?;
-        let nj = records(r, l.max_joints, 155)?;
+        let nj = r.limited_records(BinaryLimitKind::Joints, l.max_joints, 155)?;
         let mut j = vec_reserve(nj)?;
         for _ in 0..nj {
             j.push(decode_link(r)?);

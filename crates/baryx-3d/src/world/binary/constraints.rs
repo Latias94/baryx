@@ -519,7 +519,7 @@ pub(super) fn decode_links(
     r: &mut BinaryReader<'_>,
     l: BinaryLimits,
 ) -> Result<Vec<Link>, PhysicsError> {
-    let n = records(r, l.max_joints, 155)?;
+    let n = r.limited_records(BinaryLimitKind::Joints, l.max_joints, 155)?;
     let mut a = vec_reserve(n)?;
     for _ in 0..n {
         a.push(decode_link(r)?);

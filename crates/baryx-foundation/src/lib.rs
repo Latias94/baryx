@@ -52,6 +52,7 @@ pub mod binary;
 pub mod bvh;
 pub mod cow;
 pub mod error;
+pub use error::{BinaryLimitKind, PhysicsError};
 pub mod hash;
 pub mod id;
 

@@ -2372,7 +2372,7 @@ fn oom_bomb_and_capacity_exhaustion_matrix() {
         );
     }
 
-    // c) Section-count bomb (> default max_sections = 256).
+    // c) Section-count bomb (> default max_sections = 64).
     {
         let mut many = Vec::new();
         for _ in 0..300 {
@@ -2384,7 +2384,11 @@ fn oom_bomb_and_capacity_exhaustion_matrix() {
             &mut w2,
             &bad2,
             default_limits,
-            Some(PhysicsError::CapacityExceeded),
+            Some(PhysicsError::BinaryLimitExceeded {
+                kind: baryx::foundation::BinaryLimitKind::Sections,
+                limit: 64,
+                requested: 65,
+            }),
             "2d-section-count-bomb-300",
         );
         let mut bad3 = Vec::new();
@@ -2393,7 +2397,11 @@ fn oom_bomb_and_capacity_exhaustion_matrix() {
             &mut w3,
             &bad3,
             default_limits,
-            Some(PhysicsError::CapacityExceeded),
+            Some(PhysicsError::BinaryLimitExceeded {
+                kind: baryx::foundation::BinaryLimitKind::Sections,
+                limit: 64,
+                requested: 65,
+            }),
             "3d-section-count-bomb-300",
         );
     }

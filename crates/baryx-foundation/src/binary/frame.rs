@@ -1,7 +1,8 @@
 //! Authenticated world frame and section framing.
 use crate::{
+    binary::check_limit,
     binary::{BinaryLimits, BinaryReader, BinaryWriter, WorldKind},
-    error::PhysicsError,
+    error::{BinaryLimitKind, PhysicsError},
 };
 use alloc::vec::Vec;
 /// Fixed wire magic.
@@ -58,8 +59,12 @@ pub fn decode_frame<'a>(
     expected: WorldKind,
     limits: BinaryLimits,
 ) -> Result<Frame<'a>, PhysicsError> {
-    let limits = limits.validate()?;
-    if bytes.len() > limits.max_total_bytes || bytes.len() < HEADER_LEN || &bytes[..8] != MAGIC {
+    check_limit(
+        BinaryLimitKind::TotalBytes,
+        bytes.len(),
+        limits.max_total_bytes,
+    )?;
+    if bytes.len() < HEADER_LEN || &bytes[..8] != MAGIC {
         return Err(PhysicsError::BinaryMalformed);
     }
     let mut r = BinaryReader::new(bytes);
@@ -102,9 +107,7 @@ pub fn decode_frame<'a>(
         sections = sections
             .checked_add(1)
             .ok_or(PhysicsError::CapacityExceeded)?;
-        if sections > limits.max_sections {
-            return Err(PhysicsError::CapacityExceeded);
-        }
+        check_limit(BinaryLimitKind::Sections, sections, limits.max_sections)?;
     }
     Ok(Frame {
         world_kind: kind,
@@ -125,4 +128,45 @@ pub fn append_section(
     w.u16(0)?;
     w.u64(payload.len() as u64)?;
     w.bytes(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_ceilings_and_trusted_frames_keep_structural_checks() {
+        let mut payload = Vec::new();
+        append_section(&mut payload, 1, 1, &[]).unwrap();
+        let mut bytes = Vec::new();
+        let kind = WorldKind::World2d;
+        encode_frame(&mut bytes, kind, 0, &payload).unwrap();
+        let mut limits = BinaryLimits {
+            max_sections: 0,
+            ..BinaryLimits::default()
+        };
+        assert_eq!(
+            decode_frame(&bytes, kind, limits).err(),
+            Some(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Sections,
+                limit: 0,
+                requested: 1
+            })
+        );
+        limits.max_total_bytes = 0;
+        assert_eq!(
+            decode_frame(&bytes, kind, limits).err(),
+            Some(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::TotalBytes,
+                limit: 0,
+                requested: bytes.len()
+            })
+        );
+        assert!(decode_frame(&bytes, kind, BinaryLimits::unbounded()).is_ok());
+        bytes.pop();
+        assert_eq!(
+            decode_frame(&bytes, kind, BinaryLimits::unbounded()).err(),
+            Some(PhysicsError::BinaryMalformed)
+        );
+    }
 }

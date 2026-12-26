@@ -3,11 +3,12 @@
 use super::*;
 use alloc::vec::Vec;
 use baryx_foundation::{
+    binary::check_limit,
     binary::{
         BinaryLimits, BinaryReader, BinaryWriter, WorldKind, append_section, capability,
         decode_frame, encode_frame,
     },
-    error::PhysicsError,
+    error::{BinaryLimitKind, PhysicsError},
     math::{DVec2, Rot2, Transform2, Vec2},
     simd::SimdMode,
 };
@@ -117,13 +118,24 @@ fn pool(w: &mut BinaryWriter<'_>, p: &baryx_foundation::id::IdPool) -> Result<()
     }
     Ok(())
 }
-fn pool_read(r: &mut BinaryReader<'_>, limit: usize) -> Result<IdPool, PhysicsError> {
-    let (epoch, generations) = pool_data(r, limit)?;
+fn pool_read(
+    r: &mut BinaryReader<'_>,
+    kind: BinaryLimitKind,
+    limit: usize,
+) -> Result<IdPool, PhysicsError> {
+    let (epoch, generations) = pool_data(r, kind, limit)?;
     IdPool::from_binary(epoch, &generations)
 }
-fn pool_data(r: &mut BinaryReader<'_>, limit: usize) -> Result<(u64, Vec<u32>), PhysicsError> {
+fn pool_data(
+    r: &mut BinaryReader<'_>,
+    kind: BinaryLimitKind,
+    limit: usize,
+) -> Result<(u64, Vec<u32>), PhysicsError> {
     let epoch = r.u64()?;
-    let count = count(r, limit.min(baryx_core::MAX_DENSE_SLOTS), 4)?;
+    let count = r.limited_records(kind, limit, 4)?;
+    if count > baryx_core::MAX_DENSE_SLOTS {
+        return Err(PhysicsError::CapacityExceeded);
+    }
     let mut generations = Vec::new();
     generations
         .try_reserve(count)
@@ -156,7 +168,7 @@ fn encode_meta(
     write_vec2(&mut mw, w.gravity)?;
     let mut config = Vec::new();
     // SIMD selection belongs to the host. Preserve the high cutoff bits separately.
-    baryx_core::binary::encode_solver_config(
+    let high = baryx_core::binary::encode_world_solver_config(
         &mut config,
         SolverConfig {
             simd_mode: SimdMode::Auto,
@@ -175,7 +187,7 @@ fn encode_meta(
     if let Some(o) = origin {
         write_dvec2(&mut mw, o)?;
     }
-    mw.u32(((w.config.min_parallel_color_constraints as u64) >> 32) as u32)?;
+    mw.u32(high)?;
     if w.prev_substep_h > 0.0 {
         mw.finite_f32(w.prev_substep_h)?;
     }
@@ -255,12 +267,12 @@ fn decode_into(
     if raw != canonical {
         return Err(PhysicsError::BinaryMalformed);
     }
-    let body_count = read_len(&mut r, limits.max_bodies)?;
-    let shape_count = read_len(&mut r, limits.max_shapes)?;
-    let joint_count = read_len(&mut r, limits.max_joints)?;
-    let body_ids = pool_read(&mut r, limits.max_bodies)?;
-    let shape_ids = pool_read(&mut r, limits.max_shapes)?;
-    let joint_ids = pool_read(&mut r, limits.max_joints)?;
+    let body_count = r.limited_len(BinaryLimitKind::Bodies, limits.max_bodies)?;
+    let shape_count = r.limited_len(BinaryLimitKind::Shapes, limits.max_shapes)?;
+    let joint_count = r.limited_len(BinaryLimitKind::Joints, limits.max_joints)?;
+    let body_ids = pool_read(&mut r, BinaryLimitKind::Bodies, limits.max_bodies)?;
+    let shape_ids = pool_read(&mut r, BinaryLimitKind::Shapes, limits.max_shapes)?;
+    let joint_ids = pool_read(&mut r, BinaryLimitKind::Joints, limits.max_joints)?;
     let has_origin = read_bool(&mut r)?;
     let origin = if has_origin {
         Some(read_dvec2(&mut r)?)
@@ -514,6 +526,10 @@ impl World2d {
     pub fn decode_binary_state(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
         self.decode_binary_state_with_limits(bytes, BinaryLimits::default())
     }
+    /// Decodes trusted world data without resource ceilings. Wire and registry checks still apply.
+    pub fn decode_binary_state_unchecked(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
+        self.decode_binary_state_with_limits(bytes, BinaryLimits::unbounded())
+    }
     /// Decodes a state frame transactionally.
     pub fn decode_binary_state_with_limits(
         &mut self,
@@ -535,6 +551,18 @@ impl World2d {
     ) -> Result<(), PhysicsError> {
         self.decode_binary_state_with_registry_and_limits(bytes, registry, BinaryLimits::default())
     }
+    /// Decodes trusted world data without resource ceilings. Wire and registry checks still apply.
+    pub fn decode_binary_state_with_registry_unchecked(
+        &mut self,
+        bytes: &[u8],
+        registry: &CustomConstraintRegistry2d,
+    ) -> Result<(), PhysicsError> {
+        self.decode_binary_state_with_registry_and_limits(
+            bytes,
+            registry,
+            BinaryLimits::unbounded(),
+        )
+    }
     /// Decodes a state frame transactionally using `registry` for [`CustomConstraint2d`] codecs
     /// and explicit defensive `limits`.
     pub fn decode_binary_state_with_registry_and_limits(
@@ -544,7 +572,6 @@ impl World2d {
         limits: BinaryLimits,
     ) -> Result<(), PhysicsError> {
         self.reject_if_stepping()?;
-        let limits = limits.validate()?;
         let staged = decode_into(self, bytes, limits, WorldKind::World2d, registry)?;
         if staged.world.canonical_digest(DigestMode::ExactInternal)? != staged.digest {
             return Err(PhysicsError::BinaryMalformed);
@@ -582,6 +609,10 @@ impl World2dF64 {
     pub fn decode_binary_state(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
         self.decode_binary_state_with_limits(bytes, BinaryLimits::default())
     }
+    /// Decodes trusted world data without resource ceilings. Wire and registry checks still apply.
+    pub fn decode_binary_state_unchecked(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
+        self.decode_binary_state_with_limits(bytes, BinaryLimits::unbounded())
+    }
     /// Decodes a state frame transactionally.
     pub fn decode_binary_state_with_limits(
         &mut self,
@@ -603,6 +634,18 @@ impl World2dF64 {
     ) -> Result<(), PhysicsError> {
         self.decode_binary_state_with_registry_and_limits(bytes, registry, BinaryLimits::default())
     }
+    /// Decodes trusted world data without resource ceilings. Wire and registry checks still apply.
+    pub fn decode_binary_state_with_registry_unchecked(
+        &mut self,
+        bytes: &[u8],
+        registry: &CustomConstraintRegistry2d,
+    ) -> Result<(), PhysicsError> {
+        self.decode_binary_state_with_registry_and_limits(
+            bytes,
+            registry,
+            BinaryLimits::unbounded(),
+        )
+    }
     /// Decodes a state frame transactionally using `registry` for [`CustomConstraint2d`] codecs
     /// and explicit defensive `limits`.
     pub fn decode_binary_state_with_registry_and_limits(
@@ -612,7 +655,6 @@ impl World2dF64 {
         limits: BinaryLimits,
     ) -> Result<(), PhysicsError> {
         self.inner.reject_if_stepping()?;
-        let limits = limits.validate()?;
         let decoded = decode_into(&self.inner, bytes, limits, WorldKind::World2dF64, registry)?;
         let staged = Self {
             inner: decoded.world,

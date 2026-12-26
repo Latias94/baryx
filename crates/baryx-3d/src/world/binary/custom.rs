@@ -1,6 +1,6 @@
 //! Solver rows and registration order are independent of application state.
 use super::*;
-use crate::world::binary::{body, count, records, vec_reserve};
+use crate::world::binary::{body, count, vec_reserve};
 use alloc::vec;
 use foundation::binary::{BinaryLimits, BinaryReader, BinaryWriter};
 impl Custom {
@@ -58,7 +58,7 @@ impl Custom {
         s: &State<P>,
     ) -> Res<Self> {
         let next = r.u64()?;
-        let n = records(r, limits.max_joints, 84)?;
+        let n = r.limited_records(BinaryLimitKind::Joints, limits.max_joints, 84)?;
         let mut blocks = vec_reserve(n)?;
         for _ in 0..n {
             let key = (r.u32()?, r.u32()?);
@@ -70,7 +70,7 @@ impl Custom {
             let id = UserConstraintId(r.u64()?);
             let ordinal = r.u32()?;
             check(id.0 < next && blocks.last().is_none_or(|b: &Block| b.id.0 < id.0))?;
-            let n = records(r, limits.max_bodies, 8)?;
+            let n = r.limited_records(BinaryLimitKind::Bodies, limits.max_bodies, 8)?;
             let mut ids = vec_reserve(n)?;
             let mut dynamic = false;
             let mut seen = alloc::collections::BTreeSet::new();

@@ -24,7 +24,7 @@ pub(super) fn read_moves<P: WorldPos3>(
     r: &mut BinaryReader<'_>,
     l: BinaryLimits,
 ) -> Res<Vec<BodyMoveRecord3d<P>>> {
-    let move_n = records(r, l.max_bodies, 99)?;
+    let move_n = r.limited_records(BinaryLimitKind::Bodies, l.max_bodies, 99)?;
     let mut pending_moves = vec_reserve(move_n)?;
     for _ in 0..move_n {
         let id = body(r)?;
@@ -149,7 +149,7 @@ pub(super) fn decode<P: WorldPos3>(
         };
         world.events.sensors.push(e);
     }
-    for _ in 0..records(&mut r, limits.max_joints, 32)? {
+    for _ in 0..r.limited_records(BinaryLimitKind::Joints, limits.max_joints, 32)? {
         world.events.broken_joints.push(JointBrokenEvent {
             joint_id: joint_id(&mut r)?,
             body_a: body(&mut r)?,
@@ -158,7 +158,7 @@ pub(super) fn decode<P: WorldPos3>(
             torque: r.finite_f32()?,
         });
     }
-    for _ in 0..records(&mut r, limits.max_bodies, 8)? {
+    for _ in 0..r.limited_records(BinaryLimitKind::Bodies, limits.max_bodies, 8)? {
         let body_id = body(&mut r)?;
 
         world.events.quarantined.push(QuarantineEvent {

@@ -11,31 +11,37 @@ pub(super) fn padded_limit(t: f32) -> f32 {
     t + t * EXIT_PADDING
 }
 
-/// Precomputed per-ray slab invariants hoisted outside the BVH traversal loop.
+/// Treat a ray as a point sweep so all traversal paths share the same
+/// parallel test, overflow handling and outward rounding.
 #[derive(Copy, Clone)]
-pub(super) struct PreparedRayAxis<S: Simd4> {
-    orig: f32,
+pub(super) struct PreparedAxis<S: Simd4> {
+    query: (f32, f32),
     dir: f32,
-    vo: S::F32s,
+    lo: S::F32s,
+    hi: S::F32s,
     inv: S::F32s,
-    parallel: bool,
-    safe_finite: bool,
+    wide: bool,
 }
 
-impl<S: Simd4> PreparedRayAxis<S> {
+impl<S: Simd4> PreparedAxis<S> {
     #[inline(always)]
-    fn new(s: S, orig: f32, dir: f32, root_min: f32, root_max: f32) -> Self {
-        let parallel = abs_f32(dir) <= 1.0e-20;
-        let inv = if parallel { 0.0 } else { 1.0 / dir };
-        let safe_finite =
-            root_min <= root_max && (root_min - orig).is_finite() && (root_max - orig).is_finite();
+    pub(super) fn new(s: S, query: (f32, f32), dir: f32, root: (f32, f32), max_t: f32) -> Self {
+        let (lo, hi) = query;
+        let inv = if dir == 0.0 { 0.0 } else { 1.0 / dir };
+        // The root extrema bound every child displacement, including the
+        // Minkowski expansion. Avoid even forming 0 * infinity in SIMD.
+        let wide = abs_f32(dir) <= 1.0e-20
+            || max_t >= 1.0e20
+            || !inv.is_finite()
+            || !((root.0 - hi) * inv).is_finite()
+            || !((root.1 - lo) * inv).is_finite();
         Self {
-            orig,
+            query,
             dir,
-            vo: s.splat_f32(orig),
+            lo: s.splat_f32(lo),
+            hi: s.splat_f32(hi),
             inv: s.splat_f32(inv),
-            parallel,
-            safe_finite,
+            wide,
         }
     }
 
@@ -43,159 +49,86 @@ impl<S: Simd4> PreparedRayAxis<S> {
     pub(super) fn slab(
         self,
         s: S,
-        bmin: S::F32s,
-        bmax: S::F32s,
+        min: S::F32s,
+        max: S::F32s,
         interval: (S::F32s, S::F32s),
-        constants: (S::F32s, S::F32s),
     ) -> (S::F32s, S::F32s, S::Mask) {
-        let (t_enter, t_exit) = interval;
-        let (pad, inf) = constants;
-        if self.parallel {
-            let inside = s.mask_and(s.cmp_le(bmin, self.vo), s.cmp_le(self.vo, bmax));
-            return (t_enter, t_exit, inside);
+        let (enter, exit) = interval;
+        if self.dir == 0.0 {
+            return (
+                enter,
+                exit,
+                s.mask_and(s.cmp_le(min, self.hi), s.cmp_le(self.lo, max)),
+            );
         }
+        let valid = s.cmp_le(min, max);
+        let (near, far) = if self.wide {
+            self.wide_slab(s, min, max, s.bitmask(valid))
+        } else {
+            let a = s.mul(s.sub(min, self.hi), self.inv);
+            let b = s.mul(s.sub(max, self.lo), self.inv);
+            let (near, far) = if self.dir > 0.0 { (a, b) } else { (b, a) };
+            (
+                near,
+                s.add(far, s.mul(s.abs(far), s.splat_f32(EXIT_PADDING))),
+            )
+        };
+        (s.max(enter, near), s.min(exit, far), valid)
+    }
 
-        let valid = s.cmp_le(bmin, bmax);
-        let delta_min = s.sub(bmin, self.vo);
-        let delta_max = s.sub(bmax, self.vo);
-        let t0 = s.mul(delta_min, self.inv);
-        let t1 = s.mul(delta_max, self.inv);
-        let tmin = s.min(t0, t1);
-        let tmax = s.max(t0, t1);
-        let hi_adj = s.add(tmax, s.mul(s.abs(tmax), pad));
-
-        if self.safe_finite {
-            return (s.max(t_enter, tmin), s.min(t_exit, hi_adj), valid);
-        }
-
-        let finite = s.mask_and(
-            s.cmp_lt(s.abs(delta_min), inf),
-            s.cmp_lt(s.abs(delta_max), inf),
-        );
-        let overflow = s.bitmask(s.mask_and(valid, s.mask_not(finite)));
-        if overflow == 0 {
-            return (s.max(t_enter, tmin), s.min(t_exit, hi_adj), valid);
-        }
-
+    #[cold]
+    fn wide_slab(self, s: S, min: S::F32s, max: S::F32s, mut mask: u32) -> (S::F32s, S::F32s) {
         let mut mins = [0.0; 4];
         let mut maxs = [0.0; 4];
-        let mut entries = [0.0; 4];
-        let mut exits = [0.0; 4];
-        s.store_f32s(bmin, &mut mins);
-        s.store_f32s(bmax, &mut maxs);
-        s.store_f32s(tmin, &mut entries);
-        s.store_f32s(hi_adj, &mut exits);
-        repair_overflowing_slabs(
-            self.orig,
-            self.dir,
-            overflow,
-            &mins,
-            &maxs,
-            &mut entries,
-            &mut exits,
-        );
-        (
-            s.max(t_enter, s.load_f32s(&entries)),
-            s.min(t_exit, s.load_f32s(&exits)),
-            valid,
-        )
+        s.store_f32s(min, &mut mins);
+        s.store_f32s(max, &mut maxs);
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            (mins[i], maxs[i]) = wide_interval(self.query, self.dir, mins[i], maxs[i]);
+        }
+        (s.load_f32s(&mins), s.load_f32s(&maxs))
     }
 }
 
-/// Precomputed 3D ray slab state for zero-division BVH4 traversal.
-#[derive(Copy, Clone)]
-pub(super) struct PreparedRay3d<S: Simd4> {
-    pub(super) x: PreparedRayAxis<S>,
-    pub(super) y: PreparedRayAxis<S>,
-    pub(super) z: PreparedRayAxis<S>,
-    pub(super) zero_u: S::U32s,
-    pub(super) zero_f: S::F32s,
-    pub(super) pad: S::F32s,
-    pub(super) inf: S::F32s,
+pub(super) fn wide_interval((lo, hi): (f32, f32), dir: f32, min: f32, max: f32) -> (f32, f32) {
+    let a = (f64::from(min) - f64::from(hi)) / f64::from(dir);
+    let b = (f64::from(max) - f64::from(lo)) / f64::from(dir);
+    let (near, far) = if dir > 0.0 { (a, b) } else { (b, a) };
+    (narrow_down_f32(near), narrow_up_f32(far))
 }
 
-impl<S: Simd4> PreparedRay3d<S> {
+#[derive(Copy, Clone)]
+pub(super) struct PreparedSweep3d<S: Simd4> {
+    pub(super) x: PreparedAxis<S>,
+    pub(super) y: PreparedAxis<S>,
+    pub(super) z: PreparedAxis<S>,
+    pub(super) zero_u: S::U32s,
+    pub(super) zero_f: S::F32s,
+}
+impl<S: Simd4> PreparedSweep3d<S> {
     #[inline(always)]
-    pub(super) fn new(s: S, origin: Vec3, dir: Vec3, root_bounds: Aabb3) -> Self {
+    pub(super) fn new(s: S, q: Aabb3, d: Vec3, root: Aabb3, max_t: f32) -> Self {
         Self {
-            x: PreparedRayAxis::new(s, origin.x, dir.x, root_bounds.min.x, root_bounds.max.x),
-            y: PreparedRayAxis::new(s, origin.y, dir.y, root_bounds.min.y, root_bounds.max.y),
-            z: PreparedRayAxis::new(s, origin.z, dir.z, root_bounds.min.z, root_bounds.max.z),
+            x: PreparedAxis::new(s, (q.min.x, q.max.x), d.x, (root.min.x, root.max.x), max_t),
+            y: PreparedAxis::new(s, (q.min.y, q.max.y), d.y, (root.min.y, root.max.y), max_t),
+            z: PreparedAxis::new(s, (q.min.z, q.max.z), d.z, (root.min.z, root.max.z), max_t),
             zero_u: s.splat_u32(0),
             zero_f: s.splat_f32(0.0),
-            pad: s.splat_f32(EXIT_PADDING),
-            inf: s.splat_f32(f32::INFINITY),
         }
     }
 }
 
-#[inline(always)]
-pub(super) fn ray_axis_slab<S: Simd4>(
-    s: S,
-    orig: f32,
-    dir: f32,
-    bmin: S::F32s,
-    bmax: S::F32s,
-) -> (S::F32s, S::F32s, S::Mask) {
-    let vo = s.splat_f32(orig);
-    let inf = s.splat_f32(f32::INFINITY);
-    if abs_f32(dir) <= 1.0e-20 {
-        let inside = s.mask_and(s.cmp_le(bmin, vo), s.cmp_le(vo, bmax));
-        return (s.splat_f32(f32::NEG_INFINITY), inf, inside);
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let valid = s.cmp_le(bmin, bmax);
-    let delta_min = s.sub(bmin, vo);
-    let delta_max = s.sub(bmax, vo);
-    let inv = s.splat_f32(1.0 / dir);
-    let t0 = s.mul(delta_min, inv);
-    let t1 = s.mul(delta_max, inv);
-    let tmin = s.min(t0, t1);
-    let tmax = s.max(t0, t1);
-    let hi_adj = s.add(tmax, s.mul(s.abs(tmax), s.splat_f32(EXIT_PADDING)));
-
-    let finite = s.mask_and(
-        s.cmp_lt(s.abs(delta_min), inf),
-        s.cmp_lt(s.abs(delta_max), inf),
-    );
-    let overflow = s.bitmask(s.mask_and(valid, s.mask_not(finite)));
-    if overflow == 0 {
-        return (tmin, hi_adj, valid);
-    }
-
-    let mut mins = [0.0; 4];
-    let mut maxs = [0.0; 4];
-    let mut entries = [0.0; 4];
-    let mut exits = [0.0; 4];
-    s.store_f32s(bmin, &mut mins);
-    s.store_f32s(bmax, &mut maxs);
-    s.store_f32s(tmin, &mut entries);
-    s.store_f32s(hi_adj, &mut exits);
-    repair_overflowing_slabs(orig, dir, overflow, &mins, &maxs, &mut entries, &mut exits);
-    (s.load_f32s(&entries), s.load_f32s(&exits), valid)
-}
-
-#[cold]
-fn repair_overflowing_slabs(
-    orig: f32,
-    dir: f32,
-    mut mask: u32,
-    mins: &[f32; 4],
-    maxs: &[f32; 4],
-    entries: &mut [f32; 4],
-    exits: &mut [f32; 4],
-) {
-    let orig = f64::from(orig);
-    let dir = f64::from(dir);
-    let (near, far) = if dir > 0.0 {
-        (mins, maxs)
-    } else {
-        (maxs, mins)
-    };
-    while mask != 0 {
-        let lane = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        entries[lane] = narrow_down_f32((f64::from(near[lane]) - orig) / dir);
-        exits[lane] = narrow_up_f32((f64::from(far[lane]) - orig) / dir);
+    #[test]
+    fn overflowing_reciprocal_still_bounds_entry_in_both_directions() {
+        let dir = f32::from_bits(1);
+        for (d, lo, hi) in [(dir, dir, 2.0 * dir), (-dir, -2.0 * dir, -dir)] {
+            let (entry, exit) = wide_interval((0.0, 0.0), d, lo, hi);
+            assert_eq!((entry, exit), (1.0, 2.0));
+        }
     }
 }

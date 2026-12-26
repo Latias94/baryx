@@ -130,7 +130,7 @@ pub(super) fn decode(
     f64_world: bool,
 ) -> Result<Vec<DVec2>, PhysicsError> {
     let mut r = BinaryReader::new(bytes);
-    let slots = count(&mut r, limits.max_bodies, 16)?;
+    let slots = r.limited_records(BinaryLimitKind::Bodies, limits.max_bodies, 16)?;
     if slots != world.body_ids.high_water_mark() {
         return Err(PhysicsError::BinaryMalformed);
     }
@@ -142,7 +142,7 @@ pub(super) fn decode(
             shape_count: r.u32()?,
         });
     }
-    let users = read_len(&mut r, limits.max_bodies)?;
+    let users = r.limited_records(BinaryLimitKind::Bodies, limits.max_bodies, 8)?;
     if users != slots {
         return Err(PhysicsError::BinaryMalformed);
     }
@@ -218,7 +218,7 @@ pub(super) fn decode(
         return Err(PhysicsError::BinaryMalformed);
     }
     let positions = if f64_world {
-        let n = read_len(&mut r, limits.max_bodies)?;
+        let n = r.limited_records(BinaryLimitKind::Bodies, limits.max_bodies, 16)?;
         if n != slots {
             return Err(PhysicsError::BinaryMalformed);
         }

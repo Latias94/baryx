@@ -77,7 +77,7 @@ pub use baryx_core::{
 };
 pub use foundation::{
     bvh::{CollisionFilter, Ray3d, StaticChunkBvh4_3d},
-    error::PhysicsError,
+    error::{BinaryLimitKind, PhysicsError},
     id::{BodyId, JointId, ShapeId},
     simd::SimdMode,
 };

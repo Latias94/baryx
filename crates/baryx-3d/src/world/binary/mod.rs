@@ -2,11 +2,12 @@
 use super::*;
 use alloc::{sync::Arc, vec::Vec};
 use baryx_foundation::{
+    binary::check_limit,
     binary::{
         BinaryLimits, BinaryReader, BinaryWriter, WorldKind, append_section, decode_frame,
         encode_frame,
     },
-    error::PhysicsError,
+    error::{BinaryLimitKind, PhysicsError},
     fp_guard::DeterministicFpGuard,
     math::{DVec3, SymMat3},
 };
@@ -66,9 +67,13 @@ pub(super) fn pool(w: &mut BinaryWriter<'_>, p: &IdPool) -> Result<(), PhysicsEr
     }
     Ok(())
 }
-pub(super) fn pool_read(r: &mut BinaryReader<'_>, limit: usize) -> Result<IdPool, PhysicsError> {
+pub(super) fn pool_read(
+    r: &mut BinaryReader<'_>,
+    kind: BinaryLimitKind,
+    limit: usize,
+) -> Result<IdPool, PhysicsError> {
     let epoch = r.u64()?;
-    let n = records(r, limit, 4)?;
+    let n = r.limited_records(kind, limit, 4)?;
     let mut g = vec_reserve(n)?;
     for _ in 0..n {
         g.push(r.u32()?);
@@ -188,7 +193,7 @@ fn encode_state3<P: WorldPos3>(
     w.u64(s.tick)?;
     v3w(w, s.gravity)?;
     let mut c = Vec::new();
-    baryx_core::binary::encode_solver_config(
+    let high = baryx_core::binary::encode_world_solver_config(
         &mut c,
         SolverConfig {
             simd_mode: SimdMode::Auto,
@@ -198,7 +203,7 @@ fn encode_state3<P: WorldPos3>(
     w.u64(c.len() as u64)?;
     w.bytes(&c)?;
     // The shared v1 config stores the low word of this usize.
-    w.u32(((s.config.min_parallel_color_constraints as u64) >> 32) as u32)?;
+    w.u32(high)?;
     pool(w, &s.ids.body)?;
     pool(w, &s.ids.shape)?;
     pool(w, &s.ids.joint)?;
@@ -272,11 +277,11 @@ fn decode_state3<P: WorldPos3>(
     config.min_parallel_color_constraints =
         usize::try_from(high | config.min_parallel_color_constraints as u64)
             .map_err(|_| PhysicsError::CapacityExceeded)?;
-    let body_ids = pool_read(r, l.max_bodies)?;
-    let shape_ids = pool_read(r, l.max_shapes)?;
-    let joint_ids = pool_read(r, l.max_joints)?;
-    let chunk_ids = pool_read(r, l.max_bodies)?;
-    let nb = records(r, l.max_bodies, 16)?;
+    let body_ids = pool_read(r, BinaryLimitKind::Bodies, l.max_bodies)?;
+    let shape_ids = pool_read(r, BinaryLimitKind::Shapes, l.max_shapes)?;
+    let joint_ids = pool_read(r, BinaryLimitKind::Joints, l.max_joints)?;
+    let chunk_ids = pool_read(r, BinaryLimitKind::Bodies, l.max_bodies)?;
+    let nb = r.limited_records(BinaryLimitKind::Bodies, l.max_bodies, 16)?;
     let mut slots = PagedCowVec::new();
     slots.try_resize_default(nb)?;
     for i in 0..nb {
@@ -288,13 +293,13 @@ fn decode_state3<P: WorldPos3>(
         };
         *slots.get_mut(i).ok_or(PhysicsError::BinaryMalformed)? = x;
     }
-    let nu = records(r, l.max_bodies, 8)?;
+    let nu = r.limited_records(BinaryLimitKind::Bodies, l.max_bodies, 8)?;
     let mut users = PagedCowVec::new();
     users.try_resize_default(nu)?;
     for i in 0..nu {
         *users.get_mut(i).ok_or(PhysicsError::BinaryMalformed)? = r.u64()?;
     }
-    let ns = records(r, l.max_shapes, 19)?;
+    let ns = r.limited_records(BinaryLimitKind::Shapes, l.max_shapes, 19)?;
     let mut shapes = PagedCowVec::new();
     shapes.try_resize_default(ns)?;
     for i in 0..ns {
@@ -356,7 +361,7 @@ fn decode_state3<P: WorldPos3>(
         }
     }
     continuous.sort_unstable();
-    let n = records(r, l.max_bodies, 48)?;
+    let n = r.limited_records(BinaryLimitKind::Bodies, l.max_bodies, 48)?;
     let mut overrides = vec_reserve(n)?;
     for _ in 0..n {
         let id = body(r)?;
@@ -517,8 +522,8 @@ fn encode_paths(w: &mut BinaryWriter<'_>, paths: &crate::path::PathRegistry) -> 
 }
 
 fn decode_paths(r: &mut BinaryReader<'_>, l: BinaryLimits) -> Res<crate::path::PathRegistry> {
-    let ids = pool_read(r, l.max_joints)?;
-    let n = records(r, l.max_joints, 1)?;
+    let ids = pool_read(r, BinaryLimitKind::Joints, l.max_joints)?;
+    let n = r.limited_records(BinaryLimitKind::Joints, l.max_joints, 1)?;
     if n != ids.high_water_mark() {
         return Err(PhysicsError::BinaryMalformed);
     }
@@ -532,13 +537,11 @@ fn decode_paths(r: &mut BinaryReader<'_>, l: BinaryLimits) -> Res<crate::path::P
         if present {
             live += 1;
             let is_loop = flag(r)?;
-            let pt_count = records(r, l.max_vertices.min(65_536), 36)?;
+            let pt_count = records(r, 65_536, 36)?;
             total_path_points = total_path_points
                 .checked_add(pt_count)
                 .ok_or(PhysicsError::CapacityExceeded)?;
-            if total_path_points > l.max_vertices {
-                return Err(PhysicsError::CapacityExceeded);
-            }
+            check_limit(BinaryLimitKind::Vertices, total_path_points, l.max_vertices)?;
             let mut pts = vec_reserve(pt_count)?;
             for _ in 0..pt_count {
                 pts.push(PathHermitePoint3d::new(v3r(r)?, v3r(r)?, v3r(r)?));
@@ -610,6 +613,10 @@ impl<P: WorldPos3 + BinaryKind> World3dCore<P> {
     pub fn decode_binary_state(&mut self, bytes: &[u8]) -> Res {
         self.decode_binary_state_with_limits(bytes, BinaryLimits::default())
     }
+    /// Decodes trusted world data without resource ceilings. Wire and registry checks still apply.
+    pub fn decode_binary_state_unchecked(&mut self, bytes: &[u8]) -> Res {
+        self.decode_binary_state_with_limits(bytes, BinaryLimits::unbounded())
+    }
     /// Decode without application constraints under explicit defensive limits.
     pub fn decode_binary_state_with_limits(&mut self, bytes: &[u8], limits: BinaryLimits) -> Res {
         self.decode_binary_state_with_registry_and_limits(
@@ -625,6 +632,18 @@ impl<P: WorldPos3 + BinaryKind> World3dCore<P> {
         registry: &CustomConstraintRegistry3d,
     ) -> Res {
         self.decode_binary_state_with_registry_and_limits(bytes, registry, BinaryLimits::default())
+    }
+    /// Decodes trusted world data without resource ceilings. Wire and registry checks still apply.
+    pub fn decode_binary_state_with_registry_unchecked(
+        &mut self,
+        bytes: &[u8],
+        registry: &CustomConstraintRegistry3d,
+    ) -> Res {
+        self.decode_binary_state_with_registry_and_limits(
+            bytes,
+            registry,
+            BinaryLimits::unbounded(),
+        )
     }
     /// Stage and verify the full frame, including registered Tier-1 extensions, before publication.
     pub fn decode_binary_state_with_registry_and_limits(
@@ -643,7 +662,6 @@ impl<P: WorldPos3 + BinaryKind> World3dCore<P> {
         if caps & !supported != 0 {
             return Err(PhysicsError::BinaryCapabilityMissing);
         }
-        check(limits.max_sections >= 5)?;
         let (meta, state, ext, out, assets) = sections(frame.payload)?;
         let table = read_table(assets, limits)?;
         let (digest, budget) = decode_meta(&mut BinaryReader::new(meta))?;
@@ -721,7 +739,11 @@ mod flat_v1_binary_tests {
         };
         assert_eq!(
             decode_paths(&mut BinaryReader::new(&encoded), low_joints).err(),
-            Some(PhysicsError::CapacityExceeded)
+            Some(PhysicsError::BinaryLimitExceeded {
+                kind: baryx_foundation::BinaryLimitKind::Joints,
+                limit: 1,
+                requested: 2
+            })
         );
 
         // 2. Cumulative total_path_points = 6 > max_vertices = 5 must reject even though each
@@ -732,7 +754,11 @@ mod flat_v1_binary_tests {
         };
         assert_eq!(
             decode_paths(&mut BinaryReader::new(&encoded), low_verts).err(),
-            Some(PhysicsError::CapacityExceeded)
+            Some(PhysicsError::BinaryLimitExceeded {
+                kind: baryx_foundation::BinaryLimitKind::Vertices,
+                limit: 5,
+                requested: 6
+            })
         );
 
         // 3. Trailing `None` entry (`n == ids.high_water_mark() + 1`) must be rejected.

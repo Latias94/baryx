@@ -1689,6 +1689,11 @@ mod d2_rec {
             Self::from_bytes_with_limits(bytes, RecordingLimits::default())
         }
 
+        /// Opens a trusted recording without resource ceilings. Wire validation still applies.
+        pub fn from_bytes_unchecked(bytes: &'a [u8]) -> Result<Self, PhysicsError> {
+            Self::from_bytes_with_limits(bytes, RecordingLimits::unbounded())
+        }
+
         /// Validates and opens a 2D recording under explicit defensive limits.
         pub fn from_bytes_with_limits(
             bytes: &'a [u8],
@@ -1816,7 +1821,11 @@ mod d2_rec {
                 .checked_sub(kf.tick)
                 .ok_or(PhysicsError::BinaryMalformed)?;
             if total_steps > self.limits.max_frames as u64 {
-                return Err(PhysicsError::CapacityExceeded);
+                return Err(PhysicsError::BinaryLimitExceeded {
+                    kind: baryx_foundation::BinaryLimitKind::Frames,
+                    limit: self.limits.max_frames,
+                    requested: usize::try_from(total_steps).unwrap_or(usize::MAX),
+                });
             }
             let blob = kf.world_state.ok_or(PhysicsError::BinaryMalformed)?;
             let dt = self.header().fixed_dt;
@@ -3613,6 +3622,11 @@ mod d3_rec {
             Self::from_bytes_with_limits(bytes, RecordingLimits::default())
         }
 
+        /// Opens a trusted recording without resource ceilings. Wire validation still applies.
+        pub fn from_bytes_unchecked(bytes: &'a [u8]) -> Result<Self, PhysicsError> {
+            Self::from_bytes_with_limits(bytes, RecordingLimits::unbounded())
+        }
+
         /// Validates and opens a 3D recording under explicit defensive limits.
         pub fn from_bytes_with_limits(
             bytes: &'a [u8],
@@ -3767,7 +3781,11 @@ mod d3_rec {
                 .checked_sub(kf.tick)
                 .ok_or(PhysicsError::BinaryMalformed)?;
             if total_steps > self.limits.max_frames as u64 {
-                return Err(PhysicsError::CapacityExceeded);
+                return Err(PhysicsError::BinaryLimitExceeded {
+                    kind: baryx_foundation::BinaryLimitKind::Frames,
+                    limit: self.limits.max_frames,
+                    requested: usize::try_from(total_steps).unwrap_or(usize::MAX),
+                });
             }
             let blob = kf.world_state.ok_or(PhysicsError::BinaryMalformed)?;
             let dt = self.header().fixed_dt;

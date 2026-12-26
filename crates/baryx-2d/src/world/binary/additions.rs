@@ -91,7 +91,7 @@ pub(super) fn decode(
         {
             return Err(InvalidHandle);
         }
-        let (epoch, gens) = pool_data(&mut r, budget)?;
+        let (epoch, gens) = pool_data(&mut r, BinaryLimitKind::Shapes, budget)?;
         budget -= gens.len();
         let ids = baryx_foundation::id::IdPool::from_binary(epoch, &gens)?;
         let mut shapes = Vec::new();
@@ -182,10 +182,16 @@ mod tests {
             w.u32(0).unwrap();
             w.u64(0).unwrap();
             w.u64(slots).unwrap();
-            assert_eq!(
-                decode(&bytes, &mut world, limits),
-                Err(PhysicsError::CapacityExceeded)
-            );
+            let error = if bindings > 2 {
+                PhysicsError::CapacityExceeded
+            } else {
+                PhysicsError::BinaryLimitExceeded {
+                    kind: BinaryLimitKind::Shapes,
+                    limit: 64,
+                    requested: slots as usize,
+                }
+            };
+            assert_eq!(decode(&bytes, &mut world, limits), Err(error));
         }
     }
 
@@ -248,7 +254,11 @@ mod tests {
         w.u64(0).unwrap();
         assert_eq!(
             decode(&bytes, &mut world, limits),
-            Err(PhysicsError::CapacityExceeded)
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Shapes,
+                limit: 31,
+                requested: 33
+            })
         );
     }
 }
