@@ -154,6 +154,12 @@ pub trait Simd64: sealed::Sealed + Copy + Send + Sync + core::fmt::Debug + 'stat
     }
 }
 
+#[cold]
+#[inline(never)]
+pub(super) fn canonical_nan_f64() -> f64 {
+    core::hint::black_box(f64::from_bits(0x7FF8_0000_0000_0000))
+}
+
 #[inline(always)]
 fn canonical<S: Simd64>(s: S, value: S::F64s) -> S::F64s {
     s.select(s.eq(value, value), value, s.splat(f64::NAN))

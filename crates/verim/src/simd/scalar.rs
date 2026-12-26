@@ -26,70 +26,71 @@ pub struct Mask4Scalar(pub [u32; 4]);
 
 #[inline(always)]
 pub(crate) fn sqrt_f32_portable(x: f32) -> f32 {
-    if x < 0.0 || x.is_nan() {
-        return f32::NAN;
-    }
-    #[cfg(feature = "std")]
-    {
-        x.sqrt()
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        // IEEE-754 exact single-precision square root in pure `#![no_std]` Rust using
-        // bit-exact integer digit-by-digit extraction over the 24-bit significand + rounding bit.
-        let bits = x.to_bits();
-        if bits == 0 || bits == 0x8000_0000 {
-            return x;
+    if x >= 0.0 {
+        #[cfg(feature = "std")]
+        {
+            x.sqrt()
         }
-        let exp = (bits >> 23) & 0xFF;
-        if exp == 0xFF {
-            return x; // Positive infinity.
-        }
-        let (mut m, mut e): (u64, i32) = if exp == 0 {
-            // Subnormal: normalize leading 1 to bit 23.
-            let frac = bits & 0x007F_FFFF;
-            let shift = frac.leading_zeros() - 8;
-            ((frac << shift) as u64, 1 - 127 - (shift as i32))
-        } else {
-            (
-                ((bits & 0x007F_FFFF) | 0x0080_0000) as u64,
-                (exp as i32) - 127,
-            )
-        };
-        if (e & 1) != 0 {
-            m <<= 1;
-            e -= 1;
-        }
-        // Shift radicand so integer sqrt produces 26 bits (1 implicit + 23 mantissa + 1 round + 1 guard).
-        let rad = m << 27;
-        let mut q: u64 = 0;
-        let mut rem: u64 = 0;
-        let mut bit: i32 = 25;
-        while bit >= 0 {
-            let pair = (rad >> (2 * bit)) & 3;
-            rem = (rem << 2) | pair;
-            let cand = (q << 2) | 1;
-            q <<= 1;
-            if rem >= cand {
-                rem -= cand;
-                q |= 1;
+        #[cfg(not(feature = "std"))]
+        {
+            // IEEE-754 exact single-precision square root in pure `#![no_std]` Rust using
+            // bit-exact integer digit-by-digit extraction over the 24-bit significand + rounding bit.
+            let bits = x.to_bits();
+            if bits == 0 || bits == 0x8000_0000 {
+                return x;
             }
-            bit -= 1;
+            let exp = (bits >> 23) & 0xFF;
+            if exp == 0xFF {
+                return x; // Positive infinity.
+            }
+            let (mut m, mut e): (u64, i32) = if exp == 0 {
+                // Subnormal: normalize leading 1 to bit 23.
+                let frac = bits & 0x007F_FFFF;
+                let shift = frac.leading_zeros() - 8;
+                ((frac << shift) as u64, 1 - 127 - (shift as i32))
+            } else {
+                (
+                    ((bits & 0x007F_FFFF) | 0x0080_0000) as u64,
+                    (exp as i32) - 127,
+                )
+            };
+            if (e & 1) != 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            // Shift radicand so integer sqrt produces 26 bits (1 implicit + 23 mantissa + 1 round + 1 guard).
+            let rad = m << 27;
+            let mut q: u64 = 0;
+            let mut rem: u64 = 0;
+            let mut bit: i32 = 25;
+            while bit >= 0 {
+                let pair = (rad >> (2 * bit)) & 3;
+                rem = (rem << 2) | pair;
+                let cand = (q << 2) | 1;
+                q <<= 1;
+                if rem >= cand {
+                    rem -= cand;
+                    q |= 1;
+                }
+                bit -= 1;
+            }
+            // Sticky bit in LSB for exact round-to-nearest-even.
+            let sticky = u64::from(rem != 0);
+            let round_bit = (q >> 1) & 1;
+            let guard_or_sticky = (q & 1) | sticky;
+            let mut sig = (q >> 2) as u32;
+            if round_bit != 0 && (guard_or_sticky != 0 || (sig & 1) != 0) {
+                sig += 1;
+            }
+            let out_exp = ((e >> 1) + 127) as u32;
+            if sig >= 0x0100_0000 {
+                f32::from_bits(((out_exp + 1) << 23) | ((sig >> 1) & 0x007F_FFFF))
+            } else {
+                f32::from_bits((out_exp << 23) | (sig & 0x007F_FFFF))
+            }
         }
-        // Sticky bit in LSB for exact round-to-nearest-even.
-        let sticky = u64::from(rem != 0);
-        let round_bit = (q >> 1) & 1;
-        let guard_or_sticky = (q & 1) | sticky;
-        let mut sig = (q >> 2) as u32;
-        if round_bit != 0 && (guard_or_sticky != 0 || (sig & 1) != 0) {
-            sig += 1;
-        }
-        let out_exp = ((e >> 1) + 127) as u32;
-        if sig >= 0x0100_0000 {
-            f32::from_bits(((out_exp + 1) << 23) | ((sig >> 1) & 0x007F_FFFF))
-        } else {
-            f32::from_bits((out_exp << 23) | (sig & 0x007F_FFFF))
-        }
+    } else {
+        super::canonical_nan_f32()
     }
 }
 

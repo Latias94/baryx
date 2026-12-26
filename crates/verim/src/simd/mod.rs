@@ -591,18 +591,25 @@ pub(crate) fn sqrt_f32_nonneg(x: f32) -> f32 {
     }
 }
 
+/// Returns the canonical quiet binary32 NaN (`0x7FC0_0000`) through an opaque cold boundary so
+/// LLVM cannot fold `if x >= 0.0 { sqrt(x) } else { canonical_nan_f32() }` back into a bare
+/// hardware `sqrtss`/`sqrtps` instruction (which emits target-specific `-qNaN` `0xFFC0_0000` or
+/// propagates input NaN payloads on x86_64).
+#[cold]
+#[inline(never)]
+pub(crate) fn canonical_nan_f32() -> f32 {
+    core::hint::black_box(f32::from_bits(0x7FC0_0000))
+}
+
 /// Single-lane IEEE-754 exact `f32` square root using a single hardware instruction when
 /// available in `#![no_std]` and falling back to a single-lane portable loop otherwise (ADR-0014).
 #[inline(always)]
 pub(crate) fn sqrt_f32_fast(x: f32) -> f32 {
-    const QNAN_BITS: u32 = 0x7FC0_0000;
-    let valid = x >= 0.0;
-    // Feed a non-negative argument so hardware `sqrt` never generates target-specific NaN bits
-    // (e.g. x86 `0xffc0_0000`) and LLVM cannot fold the branch back into raw `sqrtss`.
-    let safe_x = if valid { x } else { 0.0 };
-    let r = sqrt_f32_nonneg(safe_x);
-    let mask = 0_u32.wrapping_sub(u32::from(valid));
-    f32::from_bits((r.to_bits() & mask) | (QNAN_BITS & !mask))
+    if x >= 0.0 {
+        sqrt_f32_nonneg(x)
+    } else {
+        canonical_nan_f32()
+    }
 }
 
 /// Dispatches a fixed 4-wide kernel onto the best 4-wide backend (`Sse2`/`Neon`/`Wasm128`/`Scalar4`).
