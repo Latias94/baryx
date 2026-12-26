@@ -1,0 +1,666 @@
+use super::*;
+
+impl ArticulationTree {
+    // Backward factorization and forward substitution are identical for
+    // accelerations and impulsive velocity changes. Only the RHS differs.
+    pub(super) fn solve(&mut self) -> Checked<()> {
+        Self::solve_at(&self.links, &self.states, &mut self.work)
+    }
+    pub(super) fn solve_at(links: &[Link], states: &[State], work: &mut [Work]) -> Checked<()> {
+        for i in (0..links.len()).rev() {
+            let link = &links[i];
+            let (parents, children) = work.split_at_mut(i);
+            let w = &mut children[0];
+            w.factor(link)?;
+            if i > 0 {
+                w.propagate(link.n, &states[i].x, &mut parents[link.parent]);
+            }
+        }
+        for (i, link) in links.iter().enumerate() {
+            let a = if i == 0 {
+                ZERO
+            } else {
+                states[i].x.mul(work[link.parent].a)
+            };
+            work[i].recover(link, a)?;
+        }
+        Ok(())
+    }
+
+    // Factorize base-state ABA (permanent locks and armature included) once per pose.
+    pub(super) fn build_ab_cache_for(
+        links: &[Link],
+        states: &[State],
+        cache: &mut [CachedAbLink],
+    ) -> Checked<()> {
+        for (c, l) in cache.iter_mut().zip(links) {
+            c.ia = l.inertia;
+        }
+        for i in (0..links.len()).rev() {
+            let link = &links[i];
+            let (parents, children) = cache.split_at_mut(i);
+            let c = &mut children[0];
+            let mut d = SpatialMat6::default();
+            let armature = link.armature as f64;
+            for r in 0..link.n {
+                let s = link.st.0[r];
+                c.ut.0[r] = c.ia.mul(s);
+                for j in 0..link.n {
+                    d.0[r][j] = dot(c.ut.0[r], link.st.0[j]);
+                }
+                d.0[r][r] += armature;
+            }
+            c.inv = d.inverse(link.n)?;
+            restrict(&mut c.inv, link.n, locks(link.joint, states[i].joint));
+            let mut reduced = c.ia;
+            for r in 0..link.n {
+                let column = c.ut.transpose_mul(c.inv.0[r]);
+                c.u_inv[r] = column;
+                if i > 0 {
+                    for (row, w) in reduced.0.iter_mut().zip(column) {
+                        add_scaled(row, c.ut.0[r], -w);
+                    }
+                }
+            }
+            if i > 0 {
+                parents[link.parent].ia.accumulate(&states[i].x, &reduced);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn ensure_ab_cache(&mut self) -> Checked<()> {
+        if !self.ab_cache_valid {
+            Self::build_ab_cache_for(&self.links, &self.states, &mut self.ab_cache)?;
+            self.ab_cache_valid = true;
+        }
+        Ok(())
+    }
+
+    // Vector-only backward RHS propagation + forward recovery using cached ABA factors.
+    // Bit-identical to `solve_at` when c == ZERO and no stops are active.
+    pub(super) fn solve_rhs_cached(
+        links: &[Link],
+        states: &[State],
+        cache: &[CachedAbLink],
+        work: &mut [Work],
+    ) -> Checked<()> {
+        for i in (0..links.len()).rev() {
+            let link = &links[i];
+            let c = &cache[i];
+            let (parents, children) = work.split_at_mut(i);
+            let w = &mut children[0];
+            let mut pa = w.p;
+            for r in 0..link.n {
+                let u = w.passive_tau[r] - dot(link.st.0[r], w.p);
+                w.u[r] = u;
+                if i > 0 {
+                    add_scaled(&mut pa, c.u_inv[r], u);
+                }
+            }
+            if i > 0 {
+                add_scaled(
+                    &mut parents[link.parent].p,
+                    states[i].x.transpose_mul(pa),
+                    1.,
+                );
+            }
+        }
+        for (i, link) in links.iter().enumerate() {
+            let c = &cache[i];
+            let mut a = if i == 0 {
+                ZERO
+            } else {
+                states[i].x.mul(work[link.parent].a)
+            };
+            let w = &mut work[i];
+            let mut rhs = w.u;
+            add_scaled(&mut rhs, c.ut.mul(a), -1.);
+            w.qdd = c.inv.mul(rhs);
+            add_scaled(&mut a, link.st.transpose_mul(w.qdd), 1.);
+            w.a = a;
+            if !a.iter().all(|x| x.is_finite()) {
+                return Err(PhysicsError::NonFinite);
+            }
+        }
+        Ok(())
+    }
+
+    // Pass 1 uses the kinematics cached on insertion or the preceding commit.
+    // Also collect the target momentum about the old root, including external loads.
+    pub(super) fn prepare(&mut self, h: f32, gravity: Vec3, midpoint: bool) -> Checked<Six> {
+        let mut momentum = ZERO;
+        let use_grav_comp = self.gravity_compensation > 0. && gravity != Vec3::ZERO;
+        if use_grav_comp {
+            for (i, (&link, &s)) in self.links.iter().zip(&self.states).enumerate() {
+                let g = SpatialVec6 {
+                    angular: Vec3::ZERO,
+                    linear: s.world.q.conjugate().rotate(gravity),
+                };
+                self.rnea_f[i] = link.inertia.mul(g.wide()).map(|x| -x);
+            }
+            for i in (1..self.links.len()).rev() {
+                let parent = self.links[i].parent;
+                let f_child = self.rnea_f[i];
+                add_scaled(
+                    &mut self.rnea_f[parent],
+                    self.states[i].x.transpose_mul(f_child),
+                    1.,
+                );
+            }
+        }
+        let g_scale = self.gravity_compensation as f64;
+        for (i, (&link, &s)) in self.links.iter().zip(&self.states).enumerate() {
+            let mut w = Work {
+                ia: link.inertia,
+                ..Work::default()
+            };
+            let inv = s.world.q.conjugate();
+            let g = SpatialVec6 {
+                angular: Vec3::ZERO,
+                linear: inv.rotate(gravity),
+            };
+            let mut load = link.inertia.mul(g.wide());
+            add_scaled(&mut load, link.wrench.rotate(inv).wide(), 1.);
+            let mut mv = link.inertia.mul(s.v.wide());
+            w.p = cross_force_6(s.v.wide(), mv);
+            add_scaled(&mut w.p, load, -1.);
+            if i > 0 {
+                w.c = cross_motion_6(s.v.wide(), s.joint_motion(&link)?.wide());
+            }
+            if !midpoint && self.links[0].n == 6 {
+                add_scaled(&mut mv, load, h as f64);
+                let x = about(s.world, self.states[0].world.p);
+                add_scaled(&mut momentum, x.transpose_mul(mv), 1.);
+            }
+            w.stops = locks(link.joint, s.joint);
+            w.passive(&link, s.joint, h);
+            if i > 0 {
+                if use_grav_comp {
+                    for r in 0..link.n {
+                        w.passive_tau[r] += g_scale * dot(link.st.0[r], self.rnea_f[i]);
+                    }
+                }
+                let ff = self.feedforward_tau[i];
+                if ff != Vec3::ZERO {
+                    let ff_arr = [ff.x as f64, ff.y as f64, ff.z as f64];
+                    for (r, &val) in ff_arr.iter().enumerate().take(link.n.min(3)) {
+                        w.passive_tau[r] += val;
+                    }
+                }
+            }
+            self.work[i] = w;
+        }
+        Ok(momentum)
+    }
+    // Estimate the fast transverse mode of a loaded, anchored chain.
+    // Tension T ≈ M g, radius of gyration r = sqrt(I/m), ω² ≈ T/(m r).
+    // Use (h ω)^4 to avoid a square root. This conservative scale estimate
+    // is a heuristic, not a stability guarantee for arbitrary forcing.
+    pub(crate) fn subdivisions(&self, h: f32, gravity: Vec3) -> Checked<usize> {
+        let load = h as f64 * h as f64 * self.max_mass;
+        let mut ratio = if self.is_floating() {
+            0.
+        } else {
+            load * load * finite(gravity.length_squared())? as f64 / self.min_mass_moment
+        };
+        // Bound angular travel, scaled by inertia conditioning. A heavy
+        // distal load can have a fast mode even without gravity.
+        let mut angular = 0.;
+        for (l, s) in self.links.iter().zip(&self.states) {
+            if s.v.angular == Vec3::ZERO
+                || !(l.n == 6 || matches!(l.joint, Spherical { .. } | Revolute { .. }))
+            {
+                continue;
+            }
+            let speed2 = finite(s.v.angular.length_squared())? as f64;
+            let inertia = link_min_inertia_at_com(l)? + l.armature as f64;
+            let peak = (0..3).fold(0., |v, j| max_f64(v, l.inertia.0[j][j]));
+            let mass = l.inertia.0[3][3];
+            let condition = max_f64(peak / inertia, self.max_mass / mass);
+            angular = max_f64(
+                angular,
+                speed2 * h as f64 * h as f64 * min_f64(condition, 1024.),
+            );
+        }
+        ratio = max_f64(ratio, min_f64(65536., angular * angular * 16.));
+        let mut count = 1;
+        while ratio > 1. {
+            if count == 16 {
+                return Err(INVALID);
+            }
+            ratio *= 1. / 16.;
+            count *= 2;
+        }
+        Ok(count)
+    }
+    // Free velocity products are evaluated at the coupled midpoint. A hard
+    // stop is still resolved at either end of the interval.
+    pub(super) fn free_motion(&self, gravity: Vec3) -> bool {
+        gravity == Vec3::ZERO
+            && !self.has_external_wrench()
+            && self.links.iter().enumerate().all(|(i, l)| {
+                l.joint.drive().is_none_or(|d| d.max_force == 0.)
+                    && self.feedforward_tau[i] == Vec3::ZERO
+                    && !self.soft_limits[i].is_soft()
+                    && l.damping == 0.
+                    && l.friction == 0.
+            })
+    }
+    /// Advances one positive substep under world gravity. Free motion uses
+    /// midpoint ABA with energy-controlled bisection. A failed solve leaves
+    /// the committed tree unchanged.
+    pub fn substep(&mut self, h: f32, gravity: Vec3) -> Checked<()> {
+        let h = finite(h)?;
+        if h <= 0. {
+            return Err(INVALID);
+        }
+        let gravity = vector(gravity)?;
+        let count = self.subdivisions(h, gravity)?;
+        self.advance_interval(h, gravity, count)
+    }
+    pub(crate) fn advance_interval(
+        &mut self,
+        h: f32,
+        gravity: Vec3,
+        mut count: usize,
+    ) -> Checked<()> {
+        let guard =
+            self.free_motion(gravity) && self.states.iter().any(|s| s.v.angular != Vec3::ZERO);
+        let energy = if guard {
+            self.total_mechanical_energy(Vec3::ZERO)?
+        } else {
+            0.
+        };
+        self.checkpoint.copy_from_slice(&self.states);
+        self.checkpoint_soft_twist_branch
+            .copy_from_slice(&self.soft_twist_branch);
+        loop {
+            let dt = h / count as f32;
+            let result = (|| {
+                for _ in 0..count {
+                    let target = self.begin_contacts(dt, gravity)?;
+                    self.finish(dt, target)?;
+                    if guard && self.total_mechanical_energy(Vec3::ZERO)? > energy * (1. + 2e-5) {
+                        return Err(INVALID);
+                    }
+                }
+                Ok(())
+            })();
+            if result.is_ok() {
+                return Ok(());
+            }
+            self.states.copy_from_slice(&self.checkpoint);
+            self.soft_twist_branch
+                .copy_from_slice(&self.checkpoint_soft_twist_branch);
+            self.ab_cache_valid = false;
+            if !guard || count >= 256 {
+                return result;
+            }
+            count *= 2;
+        }
+    }
+    // The world inserts contact impulses between velocity and pose integration.
+    pub(crate) fn begin_contacts(&mut self, h: f32, gravity: Vec3) -> Checked<Six> {
+        let target = self.prepare(h, gravity, false)?;
+        self.solve()?;
+        self.rnea_a.fill(ZERO);
+        let midpoint = self.free_motion(gravity)
+            && !self.at_unilateral_stop()
+            && self.states.iter().any(|s| s.v.angular != Vec3::ZERO);
+        if midpoint {
+            // Fixed point for q_mid=q0+h/2 v_mid, v_mid=v0+h/2 a_mid.
+            for _ in 0..10 {
+                self.integrate(h * 0.5, true)?;
+                for (dst, w) in self.rnea_f.iter_mut().zip(&self.work) {
+                    *dst = w.qdd;
+                }
+                core::mem::swap(&mut self.states, &mut self.next);
+                let solved = self.prepare(h, gravity, true).and_then(|_| self.solve());
+                core::mem::swap(&mut self.states, &mut self.next);
+                solved?;
+                if self.rnea_f.iter().zip(&self.work).all(|(old, w)| {
+                    old.iter()
+                        .zip(w.qdd)
+                        .all(|(a, b)| abs_f64(*a - b) * (h as f64) < 1e-7)
+                }) {
+                    break;
+                }
+            }
+            for (dst, w) in self.rnea_a.iter_mut().zip(&self.work) {
+                *dst = w.qdd.map(|x| -0.5 * h as f64 * x);
+            }
+        }
+        if self.is_floating() {
+            // ABA differentiates body components. Contacts use a frozen
+            // basis, so add the transport term before exposing velocities.
+            let v = if midpoint {
+                self.next[0].v
+            } else {
+                self.states[0].v
+            };
+            let transport = cross_vec3_f64(
+                [v.angular.x as f64, v.angular.y as f64, v.angular.z as f64],
+                [v.linear.x as f64, v.linear.y as f64, v.linear.z as f64],
+            );
+            for (component, x) in self.work[0].qdd[3..].iter_mut().zip(transport) {
+                *component += x;
+            }
+        }
+        self.integrate(h, false)?;
+        self.ab_cache_valid = self.resolve_limits(h, false)?;
+        // The force scratch is now available for accumulated unilateral
+        // reactions until the end of this contact substep.
+        self.rnea_f.fill(ZERO);
+        core::mem::swap(&mut self.states, &mut self.next);
+        Ok(target)
+    }
+    pub(crate) fn integrate_poses(&mut self, h: f32, target: Six) -> Checked<()> {
+        if !self.limit_rows.is_empty() {
+            self.next.copy_from_slice(&self.states);
+            self.resolve_limits(h, true)?;
+            core::mem::swap(&mut self.states, &mut self.next);
+        }
+        self.finish(h, target)
+    }
+    pub(super) fn finish(&mut self, h: f32, target: Six) -> Checked<()> {
+        for w in &mut self.work {
+            w.qdd = ZERO;
+        }
+        self.integrate(h, true)?;
+        let cache_ready = self.resolve_limits(0., false)?;
+        if self.links[0].n == 6 {
+            self.translate_com(target, h)?;
+            self.balance(target)?;
+        }
+        core::mem::swap(&mut self.states, &mut self.next);
+        core::mem::swap(
+            &mut self.soft_twist_branch,
+            &mut self.next_soft_twist_branch,
+        );
+        // `translate_com` shifts world origins uniformly (preserving relative `x`)
+        // and `balance` only adjusts velocities, so the cache built on `self.next`
+        // remains valid for `self.states` during `Pass::Relax` and `Pass::Finish`.
+        self.ab_cache_valid = cache_ready;
+        Ok(())
+    }
+
+    pub(super) fn integrate(&mut self, scale: f32, advance: bool) -> Checked<()> {
+        self.next.copy_from_slice(&self.states);
+        if advance {
+            self.next_soft_twist_branch
+                .copy_from_slice(&self.soft_twist_branch);
+        }
+        let root = &mut self.next[0];
+        if self.links[0].n == 6 {
+            let mut v = root.v.wide();
+            add_scaled(&mut v, self.work[0].qdd, scale as f64);
+            root.v = narrow(v)?;
+            if advance {
+                // ABA gives the time derivative of body-frame components.
+                let delta = exp((root.v.angular + narrow(self.rnea_a[0])?.angular) * scale)?;
+                root.world.q = rotation(root.world.q * delta)?;
+                // Translation follows total linear momentum after updating all joint poses.
+            }
+        }
+        for (i, link) in self.links.iter().enumerate().skip(1) {
+            let parent = self.next[link.parent];
+            let s = &mut self.next[i];
+            let dv = narrow(self.work[i].qdd)?.angular;
+            s.joint.velocity = vector(s.joint.velocity + dv * scale)?;
+            if advance {
+                let soft = self.soft_limits[i].is_soft();
+                let rate = s.joint.velocity;
+                s.joint.velocity = vector(rate + narrow(self.rnea_a[i])?.angular)?;
+                link.joint.advance(&mut s.joint, scale, soft)?;
+                s.joint.velocity = rate;
+                if soft
+                    && let Spherical {
+                        twist_limit: Some((lo, hi)),
+                        ..
+                    } = link.joint
+                    && lo < hi
+                {
+                    if safe_twist_axis(s.joint.orientation).is_some() {
+                        let (_, raw) = swing_twist_parts(s.joint.orientation);
+                        let next_ang = match self.soft_twist_branch[i] {
+                            Some(prev) => unwrap_twist_f64(prev as f64, raw as f64) as f32,
+                            None => raw,
+                        };
+                        self.next_soft_twist_branch[i] = Some(finite(next_ang)?);
+                    } else {
+                        self.next_soft_twist_branch[i] = None;
+                    }
+                }
+                s.refresh(link, parent)?;
+            } else {
+                s.refresh_velocity(link, parent.v)?;
+            }
+        }
+        Ok(())
+    }
+    // Both sets of poses are relative to the old root translation.
+    pub(super) fn translate_com(&mut self, momentum: Six, h: f32) -> Checked<()> {
+        let mut delta = [momentum[3], momentum[4], momentum[5]].map(|p| p * h as f64);
+        let mut mass = 0.;
+        for ((old, new), link) in self.states.iter().zip(&self.next).zip(self.links.iter()) {
+            let m = link.inertia.0[3][3];
+            let d = (old.world.p - new.world.p)
+                + (old.world.q.rotate(link.com) - new.world.q.rotate(link.com));
+            for (x, v) in delta.iter_mut().zip([d.x, d.y, d.z]) {
+                *x += m * v as f64;
+            }
+            mass += m;
+        }
+        let [x, y, z] = delta.map(|x| (x / mass) as f32);
+        for s in &mut self.next {
+            s.world.p = vector(s.world.p + Vec3::new(x, y, z))?;
+        }
+        Ok(())
+    }
+    // After a finite configuration change even exact instantaneous qdd
+    // incurs O(h²) momentum error. Solve one locked-body 6x6 system for
+    // a rigid velocity correction, preserving every relative joint rate.
+    pub(super) fn balance(&mut self, target: Six) -> Checked<()> {
+        let origin = self.next[0].world.p;
+        let shift = about(
+            Transform3 {
+                p: self.states[0].world.p,
+                q: Quat::IDENTITY,
+            },
+            origin,
+        );
+        let mut residual = shift.transpose_mul(target);
+        let mut locked = SpatialMat6::default();
+        for (s, link) in self.next.iter().zip(self.links.iter()) {
+            let x = about(s.world, origin);
+            locked.accumulate(&x, &link.inertia);
+            add_scaled(
+                &mut residual,
+                x.transpose_mul(link.inertia.mul(s.v.wide())),
+                -1.,
+            );
+        }
+        let correction = locked.inverse(6)?.mul(residual);
+        let mut v = self.next[0].v.wide();
+        add_scaled(
+            &mut v,
+            about(self.next[0].world, origin).mul(correction),
+            1.,
+        );
+        self.next[0].v = narrow(v)?;
+        for (i, link) in self.links.iter().enumerate().skip(1) {
+            let parent = self.next[link.parent].v;
+            self.next[i].refresh_velocity(link, parent)?;
+        }
+        Ok(())
+    }
+
+    /// Exact Recursive Newton-Euler Algorithm (RNEA) inverse dynamics in internal `f64` precision.
+    ///
+    /// Computes `out_tau = M(q) * qdd + C(q, qdot) * qdot + g(q)` (including joint rotor `armature`
+    /// on the diagonal of `M(q)`). `out_tau` must have length [`Self::dof_count`]. Zero heap
+    /// allocations in steady state.
+    pub fn compute_inverse_dynamics(
+        &mut self,
+        gravity: Vec3,
+        qdd: Option<&[f32]>,
+        out_tau: &mut [f32],
+    ) -> Checked<()> {
+        self.rnea_solve(gravity, qdd, true, out_tau)
+    }
+
+    /// Computes the generalized gravitational torque/force vector `g(q)` needed to hold the
+    /// current configuration stationary against `gravity` (`qdot = 0`, `qdd = 0`).
+    ///
+    /// `out_tau` must have length [`Self::dof_count`]. Zero heap allocations in steady state.
+    pub fn compute_generalized_gravity_force(
+        &mut self,
+        gravity: Vec3,
+        out_tau: &mut [f32],
+    ) -> Checked<()> {
+        self.rnea_solve(gravity, None, false, out_tau)
+    }
+
+    /// Computes the generalized Coriolis and centrifugal velocity-product vector `C(q, qdot) * qdot`
+    /// at the current configuration and velocities (`gravity = 0`, `qdd = 0`).
+    ///
+    /// `out_tau` must have length [`Self::dof_count`]. Zero heap allocations in steady state.
+    pub fn compute_coriolis_and_centrifugal_force(&mut self, out_tau: &mut [f32]) -> Checked<()> {
+        self.rnea_solve(Vec3::ZERO, None, true, out_tau)
+    }
+
+    pub(super) fn rnea_solve(
+        &mut self,
+        gravity: Vec3,
+        qdd: Option<&[f32]>,
+        include_velocity: bool,
+        out_tau: &mut [f32],
+    ) -> Checked<()> {
+        let gravity = vector(gravity)?;
+        let total_dofs = self.dof_count();
+        if out_tau.len() != total_dofs {
+            return Err(INVALID);
+        }
+        if let Some(acc) = qdd {
+            if acc.len() != total_dofs {
+                return Err(INVALID);
+            }
+            for &x in acc {
+                finite(x)?;
+            }
+        }
+        let mut dof_offset = 0usize;
+        for (i, (&link, &s)) in self.links.iter().zip(&self.states).enumerate() {
+            let mut qdd_i = ZERO;
+            if let Some(acc) = qdd {
+                for r in 0..link.n {
+                    qdd_i[r] = acc[dof_offset + r] as f64;
+                }
+            }
+            let mut a_i = if i == 0 {
+                if link.n == 6 { qdd_i } else { ZERO }
+            } else {
+                let mut a = s.x.mul(self.rnea_a[link.parent]);
+                add_scaled(&mut a, link.st.transpose_mul(qdd_i), 1.);
+                if include_velocity {
+                    let v_i = s.v.wide();
+                    let vj = s.joint_motion(&link)?.wide();
+                    add_scaled(&mut a, cross_motion_6(v_i, vj), 1.);
+                }
+                a
+            };
+            if !a_i.iter().all(|x| x.is_finite()) {
+                return Err(PhysicsError::NonFinite);
+            }
+            self.rnea_a[i] = a_i;
+
+            let mut f_i = link.inertia.mul(a_i);
+            if include_velocity {
+                let v_i = s.v.wide();
+                let iv = link.inertia.mul(v_i);
+                add_scaled(&mut f_i, cross_force_6(v_i, iv), 1.);
+            }
+            if gravity != Vec3::ZERO {
+                let g_local = SpatialVec6 {
+                    angular: Vec3::ZERO,
+                    linear: s.world.q.conjugate().rotate(gravity),
+                };
+                add_scaled(&mut f_i, link.inertia.mul(g_local.wide()), -1.);
+            }
+            if !f_i.iter().all(|x| x.is_finite()) {
+                return Err(PhysicsError::NonFinite);
+            }
+            self.rnea_f[i] = f_i;
+            a_i = ZERO;
+            let _ = a_i;
+            dof_offset += link.n;
+        }
+        for i in (0..self.links.len()).rev() {
+            let link = &self.links[i];
+            dof_offset -= link.n;
+            let f_i = self.rnea_f[i];
+            for r in 0..link.n {
+                let mut tau = dot(link.st.0[r], f_i);
+                if i > 0
+                    && let Some(acc) = qdd
+                {
+                    tau += link.armature as f64 * acc[dof_offset + r] as f64;
+                }
+                out_tau[dof_offset + r] = finite(tau as f32)?;
+            }
+            if i > 0 {
+                add_scaled(
+                    &mut self.rnea_f[link.parent],
+                    self.states[i].x.transpose_mul(f_i),
+                    1.,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Total mechanical energy (kinetic + gravitational potential) of the tree in Joules (`f64`).
+    pub fn total_mechanical_energy(&self, gravity: Vec3) -> Checked<f64> {
+        let gravity = vector(gravity)?;
+        let g64 = [gravity.x as f64, gravity.y as f64, gravity.z as f64];
+        let mut energy = 0.0f64;
+        for (i, (link, s)) in self.links.iter().zip(&self.states).enumerate() {
+            let m = link.inertia.0[3][3];
+            if m == 0. {
+                continue;
+            }
+            let v = s.v.wide();
+            energy += 0.5 * dot(v, link.inertia.mul(v));
+            if i > 0 && link.armature > 0. {
+                let qd = s.joint.velocity;
+                let qd_sq = (qd.x as f64) * (qd.x as f64)
+                    + (qd.y as f64) * (qd.y as f64)
+                    + (qd.z as f64) * (qd.z as f64);
+                energy += 0.5 * link.armature as f64 * qd_sq;
+            }
+            let com_w = s.world.transform_point(link.com);
+            let h_dot = com_w.x as f64 * g64[0] + com_w.y as f64 * g64[1] + com_w.z as f64 * g64[2];
+            energy -= m * h_dot;
+        }
+        if !energy.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        Ok(energy)
+    }
+
+    /// Total spatial momentum `(angular about origin, linear)` of the tree in world coordinates.
+    pub fn total_spatial_momentum(&self, origin: Vec3) -> Checked<SpatialVec6> {
+        let origin = vector(origin)?;
+        let mut total = ZERO;
+        for (link, s) in self.links.iter().zip(&self.states) {
+            if link.inertia.0[3][3] == 0. {
+                continue;
+            }
+            let mv = link.inertia.mul(s.v.wide());
+            let x = about(s.world, origin);
+            add_scaled(&mut total, x.transpose_mul(mv), 1.);
+        }
+        narrow(total)
+    }
+}

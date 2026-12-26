@@ -1,0 +1,61 @@
+use super::*;
+#[test]
+fn corotating_rail_has_zero_impulse() {
+    let mut axes = [JointAxis3d::Free; 6];
+    axes[1] = JointAxis3d::Locked;
+    for kind in [
+        JointKind3d::Prismatic(None, None),
+        JointKind3d::Generic6Dof(axes),
+    ] {
+        let mut a = Rigid {
+            inv_mass: Vec3::splat(1.),
+            inv_i: SymMat3::from_diagonal(Vec3::splat(1.)),
+            ..Default::default()
+        };
+        a.state.ang_vel = Vec3::Z;
+        let mut b = a;
+        b.state.lin_vel = Vec3::Y;
+        let mut j = Joint::new(Default::default(), kind);
+        j.prepare(Vec3::X, &a, &b, 0.01);
+        j.solve(&mut a, &mut b, 0.01, Phase::Push, &PathRegistry::default());
+        assert_eq!(j.rows, [0.; 7]);
+        assert_eq!(b.state.lin_vel, Vec3::Y);
+    }
+}
+#[test]
+fn angular_jacobians_match_finite_differences() {
+    let q = Quat::from_axis_angle(Vec3::Y, PI * 0.5) * Quat::from_axis_angle(Vec3::X, PI * 0.5);
+    let r = angular_error(Quat::IDENTITY, q);
+    for e in [Vec3::X, Vec3::Y, Vec3::Z] {
+        for n in [Vec3::X, Vec3::Y, Vec3::Z] {
+            let h = 0.001;
+            let p = Quat::from_axis_angle(n, h) * q;
+            let m = Quat::from_axis_angle(n, -h) * q;
+            let diff = (angular_error(Quat::IDENTITY, p) - angular_error(Quat::IDENTITY, m)).dot(e)
+                / (2. * h);
+            assert!(abs_f32(diff - log_gradient(r, e).dot(n)) < 0.001);
+            let diff = wrap(p.twist_angle(e) - m.twist_angle(e)) / (2. * h);
+            assert!(abs_f32(diff - twist_gradient(q, e).dot(n)) < 0.001);
+        }
+    }
+    assert_eq!(bounded(Vec3::X * 1e20, 3.), Vec3::X * 3.);
+}
+#[test]
+fn opposite_limit_drops_cached_impulse() {
+    for sign in [-1., 1.] {
+        let mut j = Joint::new(
+            Default::default(),
+            JointKind3d::Prismatic(Some((-1., 1.)), None),
+        );
+        let mut a = Rigid::default();
+        let mut b = Rigid {
+            inv_mass: Vec3::splat(1.),
+            ..Default::default()
+        };
+        j.rows[0] = sign;
+        j.prepare(Vec3::X * (sign * 2.), &a, &b, 0.01);
+        j.solve(&mut a, &mut b, 0.01, Phase::Warm, &PathRegistry::default());
+        assert_eq!(j.rows[0], 0.);
+        assert_eq!(b.state.lin_vel, Vec3::ZERO);
+    }
+}

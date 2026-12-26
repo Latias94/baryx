@@ -1,0 +1,644 @@
+use super::*;
+
+impl<P: WorldPos3> World3dCore<P> {
+    /// Read an instance without exposing proxy internals.
+    pub fn shape(&self, id: ShapeId) -> Option<&ShapeDesc3d> {
+        self.s.shape(id).ok()?.desc.as_ref()
+    }
+
+    pub(super) fn shape_mut(&mut self, id: ShapeId) -> Res<&mut ShapeSlot3d> {
+        pooled(
+            &mut self.s.shapes,
+            id.index as usize,
+            &mut self.pools.cow.shape,
+            self.limits.is_some(),
+        )
+    }
+
+    pub(super) fn proxy(&mut self, id: ShapeId, insert: bool) -> Res {
+        self.set_proxy(id, |state, shape| insert.then(|| state.bounds(shape)))
+    }
+    pub(super) fn set_proxy(
+        &mut self,
+        id: ShapeId,
+        bounds: impl FnOnce(&State<P>, &ShapeSlot3d) -> Option<Aabb3>,
+    ) -> Res {
+        let sh = self.s.shape(id)?;
+        let slot = self.s.slot(sh.owner)?;
+        let awake = slot.set_index == SET_AWAKE;
+        let filter = sh.data().filter;
+        let p = self.proxies_by_shape[id.index as usize];
+        let old_owner = sh.proxy_owner;
+        let plane = matches!(sh.data().shape.baked(), Shape3d::HalfSpace(_));
+        let empty = sh.data().shape.is_empty();
+        let bounds = bounds(&self.s, sh);
+        let register = plane && bounds.is_some() && slot.set_index == SET_STATIC;
+        let bounds = bounds.filter(|_| !plane && !empty);
+        let disabled = slot.set_index == SET_DISABLED;
+        // Private pages record inactive proxy edits for rollback, even if ownership stays fixed.
+        let owner = if bounds.is_none() || disabled {
+            ProxyOwner::Disabled
+        } else if awake {
+            ProxyOwner::Awake
+        } else {
+            ProxyOwner::Inactive
+        };
+        if owner != old_owner || owner == ProxyOwner::Inactive {
+            self.shape_mut(id)?;
+        }
+        if !awake {
+            self.broad.cold_changed = true;
+        }
+        let tree = if awake {
+            &mut self.awake
+        } else {
+            &mut self.inactive
+        };
+        // An escaped proxy is already queued for rediscovery. A contained
+        // edit must requeue it too because invalidation retired its pair edges.
+        let keep = if let Some(p) = p {
+            if let Some(bounds) = bounds
+                && tree.proxy(p).is_some_and(|old| old.filter == filter)
+            {
+                if !tree.try_update_proxy(p, bounds, Vec3::ZERO)? {
+                    tree.mark_proxy_moved(p)?;
+                }
+                true
+            } else {
+                tree.remove_proxy(p);
+                false
+            }
+        } else {
+            false
+        };
+        let new = if keep {
+            p
+        } else if let Some(bounds) = bounds
+            && !disabled
+        {
+            Some(tree.insert_proxy(bounds, Vec3::ZERO, filter, id.index, id.raw())?)
+        } else {
+            None
+        };
+        self.proxies_by_shape[id.index as usize] = new;
+        self.s.register_plane(id, register);
+        if owner != old_owner || owner == ProxyOwner::Inactive {
+            self.shape_mut(id)?.proxy_owner = owner;
+        }
+        self.dirty = true;
+        Ok(())
+    }
+    pub(super) fn proxies(&mut self, slot: BodySlot, insert: bool) -> Res {
+        let mut next = self.s.sim(slot).head;
+        while let Some(id) = next {
+            next = self.s.shape(id)?.next;
+            self.proxy(id, insert)?;
+        }
+        Ok(())
+    }
+    pub(super) fn refresh_all(&mut self) -> Res {
+        if self.limits.is_some() {
+            for i in 0..self.s.shapes.len() {
+                let sh = self.s.by_index(i as u32);
+                if !sh.id.is_null() && sh.proxy_owner == ProxyOwner::Inactive {
+                    self.shape_mut(sh.id)?;
+                }
+            }
+        }
+        self.cold_scans += 1;
+        for i in 0..self.s.shapes.len() {
+            let id = self.s.by_index(i as u32).id;
+            if !id.is_null() && self.s.slot(self.s.by_index(i as u32).owner)?.flags() & MOUNTED == 0
+            {
+                self.proxy(id, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Attach an independently filtered shape.
+    pub fn attach_shape(&mut self, owner: BodyId, d: ShapeDesc3d) -> Res<ShapeId> {
+        self.attach_instance(owner, d, true)
+    }
+    pub(super) fn attach_instance(
+        &mut self,
+        owner: BodyId,
+        mut d: ShapeDesc3d,
+        standalone: bool,
+    ) -> Res<ShapeId> {
+        let s = self.s.editable(owner)?;
+        validate_shape(&mut d, s.body_type())?;
+        if self
+            .limits
+            .is_some_and(|v| self.s.ids.shape.live_count() >= v.1)
+        {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        let bounds = self.validate_bounds(self.s.sim(s), &d)?;
+        let mass = self.proposed_mass(s, s.body_type(), None, Some(&d))?;
+        if standalone && s.set_index == SET_STATIC {
+            self.plan_static_shape(*self.s.sim(s), &d)?;
+            // Building an initial scene must preserve explicitly parked bodies
+            // regardless of whether the floor or the stack was inserted first.
+            if self.s.tick == 0
+                && !matches!(d.shape.baked(), Shape3d::HalfSpace(_))
+                && !d.shape.is_empty()
+            {
+                self.broad
+                    .static_wakes
+                    .retain(|id| self.s.slot(*id).is_ok_and(|s| self.s.sim(s).sleep > 0.));
+            }
+        }
+        self.preflight_attach(owner)?;
+        if standalone && s.set_index == SET_STATIC {
+            self.commit_wakes()?;
+        }
+        let parked = s.set_index >= FIRST_SLEEPING_SET && self.s.sim(s).sleep == 0.;
+        if !parked {
+            self.wake_body(owner)?;
+        }
+        if standalone && !parked && s.set_index != SET_STATIC {
+            self.wake_dependents(owner)?;
+        }
+        let s = self.s.slot(owner)?;
+        if self.s.ids.shape.next_slot() >= baryx_core::MAX_DENSE_SLOTS {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        let (i, g) = Arc::make_mut(&mut self.s.ids).shape.try_alloc()?;
+        let id = ShapeId::from_raw(i, g);
+        if i as usize >= self.s.shapes.len() {
+            self.s.shapes.push(Default::default());
+        }
+        if self.proxies_by_shape.len() <= i as usize {
+            self.proxies_by_shape.resize(i as usize + 1, None);
+        }
+        self.clear_mass_override(owner);
+        self.s.sensors.register(id, d.is_sensor);
+        let next = self.s.sim(s).head;
+        *self.shape_mut(id)? = ShapeSlot3d {
+            sqrt_friction: sqrt_f32(d.friction),
+            desc: Some(d),
+            id,
+            owner,
+            next,
+            proxy_owner: ProxyOwner::Disabled,
+        };
+        if parked {
+            let slab = self.s.sets.sleeping_set_mut(s.set_index).ok_or(BAD)?;
+            let body = &mut slab.bodies[s.local_index as usize];
+            body.head = Some(id);
+            let changed = (body.center, body.inv_mass, body.inertia) != mass;
+            (body.center, body.inv_mass, body.inertia) = mass;
+            if changed {
+                slab.contacts.reset_body_impulses(owner);
+                self.reset_links(owner);
+            }
+        } else {
+            self.s.sim_mut(s).head = Some(id);
+        }
+        self.slot_mut(owner.index)?.shape_count += 1;
+        if standalone {
+            if !parked {
+                self.commit_mass(s, mass);
+            }
+            self.set_proxy(id, |_, _| Some(bounds))?;
+        }
+        Ok(id)
+    }
+    /// Remove a shape and enqueue its final lifecycle transitions.
+    pub fn detach_shape(&mut self, id: ShapeId) -> Res {
+        let owner = self.s.shape(id)?.owner;
+        let s = self.s.editable(owner)?;
+        let mass = self.proposed_mass(s, s.body_type(), Some(id), None)?;
+        if s.set_index == SET_STATIC {
+            self.broad.static_wakes.clear();
+        }
+        self.preflight_body(owner)?;
+        self.invalidate(owner, Some(id))?;
+        let s = self.s.slot(owner)?;
+        self.proxy(id, false)?;
+        let next = self.s.shape(id)?.next;
+        let mut cursor = self.s.sim(s).head;
+        if cursor == Some(id) {
+            self.s.sim_mut(s).head = next;
+        } else {
+            while let Some(i) = cursor {
+                cursor = self.s.shape(i)?.next;
+                if cursor == Some(id) {
+                    self.shape_mut(i)?.next = next;
+                    break;
+                }
+            }
+        }
+        self.s.passage.detach(id, owner);
+        Arc::make_mut(&mut self.s.ids).compounds.detach(owner, id);
+        self.clear_mass_override(owner);
+        self.s.sensors.register(id, false);
+        *self.shape_mut(id)? = Default::default();
+        Arc::make_mut(&mut self.s.ids)
+            .shape
+            .free(id.index, id.generation);
+        self.slot_mut(owner.index)?.shape_count -= 1;
+        self.commit_mass(s, mass);
+        Ok(())
+    }
+    pub(super) fn edit(&mut self, id: ShapeId, f: impl FnOnce(&mut ShapeDesc3d)) -> Res {
+        let sh = self.s.shape(id)?;
+        let owner = sh.owner;
+        let mut d = sh.data().clone();
+        f(&mut d);
+        let s = self.s.editable(owner)?;
+        validate_shape(&mut d, s.body_type())?;
+        self.validate_bounds(self.s.sim(s), &d)?;
+        let mass = self.proposed_mass(s, s.body_type(), Some(id), Some(&d))?;
+        if s.set_index == SET_STATIC {
+            self.plan_static_shape(*self.s.sim(s), &d)?;
+        }
+        self.preflight_body(owner)?;
+        self.invalidate(owner, Some(id))?;
+        self.clear_mass_override(owner);
+        self.s.sensors.register(id, d.is_sensor);
+        let slot = self.shape_mut(id)?;
+        slot.sqrt_friction = sqrt_f32(d.friction);
+        slot.desc = Some(d);
+        self.commit_mass(self.s.slot(owner)?, mass);
+        self.proxy(id, true)
+    }
+    /// Replace geometry while preserving the handle.
+    pub fn replace_shape(&mut self, id: ShapeId, shape: Shape3d) -> Res {
+        check(
+            !matches!(shape.baked(), Shape3d::HalfSpace(_) | Shape3d::Empty(_))
+                || !self
+                    .s
+                    .ids
+                    .compounds
+                    .0
+                    .iter()
+                    .any(|b| b.shapes.iter().flatten().any(|&x| x == id)),
+        )?;
+        self.edit(id, |d| d.shape = shape)?;
+        self.s.passage.detach(id, self.s.shape(id)?.owner);
+        Ok(())
+    }
+    /// Update local pose.
+    pub fn set_shape_local_transform(&mut self, id: ShapeId, t: Transform3) -> Res {
+        self.edit(id, |d| d.local_transform = t)
+    }
+    /// Update layer masks.
+    pub fn set_shape_filter(&mut self, id: ShapeId, f: CollisionFilter) -> Res {
+        self.edit(id, |d| d.filter = f)
+    }
+    /// Toggle sensor response.
+    pub fn set_shape_sensor(&mut self, id: ShapeId, v: bool) -> Res {
+        check(!v || !self.s.passage.surfaces.iter().any(|s| s.0 == id))?;
+        self.edit(id, |d| d.is_sensor = v)
+    }
+    /// Update friction, restitution and resistance lengths.
+    pub fn set_shape_material(
+        &mut self,
+        id: ShapeId,
+        friction: f32,
+        restitution: f32,
+        twist: f32,
+        rolling: f32,
+    ) -> Res {
+        let shape = self.s.shape(id)?;
+        let owner = shape.owner;
+        let mut d = shape.data().clone();
+        d.friction = friction;
+        d.restitution = restitution;
+        d.twist_resistance = twist;
+        d.rolling_resistance = rolling;
+        validate_shape(&mut d, self.s.editable(owner)?.body_type())?;
+        self.preflight_body(owner)?;
+        self.plan_dependents(owner)?;
+        self.wake_body(owner)?;
+        self.wake_dependents(owner)?;
+        let sh = self.shape_mut(id)?;
+        sh.sqrt_friction = sqrt_f32(friction);
+        sh.desc = Some(d);
+        self.solver.invalidate_plan();
+        Ok(())
+    }
+    /// Set volumetric density and recompute inertia.
+    pub fn set_shape_density(&mut self, id: ShapeId, v: f32) -> Res {
+        self.edit(id, |d| d.density = v)
+    }
+    /// Update a shape's friction and restitution combine rules and wake dependent bodies.
+    pub fn set_shape_combine_rules(
+        &mut self,
+        id: ShapeId,
+        friction: CoefficientCombineRule,
+        restitution: CoefficientCombineRule,
+    ) -> Res {
+        let shape = self.s.shape(id)?;
+        let owner = shape.owner;
+        self.s.editable(owner)?;
+        let mut d = shape.data().clone();
+        d.friction_combine_rule = friction;
+        d.restitution_combine_rule = restitution;
+        self.preflight_body(owner)?;
+        self.plan_dependents(owner)?;
+        self.wake_body(owner)?;
+        self.wake_dependents(owner)?;
+        self.shape_mut(id)?.desc = Some(d);
+        self.solver.invalidate_plan();
+        Ok(())
+    }
+    /// Returns a shape's `(friction_combine_rule, restitution_combine_rule)`.
+    pub fn shape_combine_rules(
+        &self,
+        id: ShapeId,
+    ) -> Option<(CoefficientCombineRule, CoefficientCombineRule)> {
+        let d = self.shape(id)?;
+        Some((d.friction_combine_rule, d.restitution_combine_rule))
+    }
+    pub(super) fn wake_for_material_change(&mut self) -> Res {
+        self.wake_all()?;
+        for body in &mut self.s.sets.awake_set.sims {
+            body.sleep = 0.;
+        }
+        #[cfg(feature = "articulation")]
+        self.s.trees.wake_all();
+        self.solver.invalidate_plan();
+        Ok(())
+    }
+    /// Install or clear a world-level custom friction combiner callback.
+    ///
+    /// Returns false without changing the rule if waking fails.
+    /// Takes precedence over per-shape [`CoefficientCombineRule`] and runs before
+    /// [`PhysicsHooks3d::modify_solver_contacts`]. Wakes sleeping islands and articulation trees.
+    pub fn set_friction_combiner(&mut self, combiner: Option<MaterialCombiner3d>) -> bool {
+        self.try_set_friction_combiner(combiner).is_ok()
+    }
+    /// Install the friction rule only after all required islands can wake.
+    pub fn try_set_friction_combiner(&mut self, combiner: Option<MaterialCombiner3d>) -> Res {
+        self.wake_for_material_change()?;
+        self.combiners.friction = combiner;
+        Ok(())
+    }
+    /// Returns the active world-level custom friction combiner, if any.
+    pub fn friction_combiner(&self) -> Option<MaterialCombiner3d> {
+        self.combiners.friction
+    }
+    /// Install or clear a world-level custom restitution combiner callback.
+    ///
+    /// Returns false without changing the rule if waking fails.
+    /// Takes precedence over per-shape [`CoefficientCombineRule`] and runs before
+    /// [`PhysicsHooks3d::modify_solver_contacts`]. Wakes sleeping islands and articulation trees.
+    pub fn set_restitution_combiner(&mut self, combiner: Option<MaterialCombiner3d>) -> bool {
+        self.try_set_restitution_combiner(combiner).is_ok()
+    }
+    /// Install the restitution rule only after all required islands can wake.
+    pub fn try_set_restitution_combiner(&mut self, combiner: Option<MaterialCombiner3d>) -> Res {
+        self.wake_for_material_change()?;
+        self.combiners.restitution = combiner;
+        Ok(())
+    }
+    /// Returns the active world-level custom restitution combiner, if any.
+    pub fn restitution_combiner(&self) -> Option<MaterialCombiner3d> {
+        self.combiners.restitution
+    }
+
+    /// Locally modifies a rectangular window of [`HeightField3d`] (or `Scaled(HeightField3d)`)
+    /// sample heights in place (copy-on-write for rollback snapshots), refits affected BVH4
+    /// bounds, refreshes broadphase proxies, and wakes sleeping dynamic bodies overlapping the
+    /// modified region.
+    pub fn modify_heightfield_samples(
+        &mut self,
+        shape_id: ShapeId,
+        start_row: u32,
+        start_col: u32,
+        rows: u32,
+        cols: u32,
+        heights: &[f32],
+    ) -> Res {
+        let sh = self.s.shape(shape_id)?;
+        let owner = sh.owner;
+        let slot = self.s.editable(owner)?;
+        let sim = *self.s.sim(slot);
+        let filter = sh.data().filter;
+        let local_tf = sh.data().local_transform;
+        let hf = match &sh.data().shape {
+            Shape3d::HeightField(hf) => hf,
+            Shape3d::Scaled(sc) => match sc.shape() {
+                Shape3d::HeightField(hf) => hf,
+                _ => return Err(PhysicsError::InvalidParameter),
+            },
+            _ => return Err(PhysicsError::InvalidParameter),
+        };
+        let Some((local_dirty, new_local_bounds)) =
+            hf.preflight_modify_samples(start_row, start_col, rows, cols, heights)?
+        else {
+            return Ok(());
+        };
+        self.commit_terrain_hot_update(
+            shape_id,
+            owner,
+            slot,
+            sim,
+            filter,
+            local_tf,
+            &[local_dirty],
+            new_local_bounds,
+            |desc| match &mut desc.shape {
+                Shape3d::HeightField(hf_arc) => {
+                    Arc::make_mut(hf_arc)
+                        .try_modify_samples(start_row, start_col, rows, cols, heights)?;
+                    Ok(())
+                }
+                Shape3d::Scaled(sc_arc) => {
+                    Arc::make_mut(sc_arc).try_modify_heightfield_samples(
+                        start_row, start_col, rows, cols, heights,
+                    )?;
+                    Ok(())
+                }
+                _ => Err(PhysicsError::InvalidParameter),
+            },
+        )
+    }
+    /// Locally modifies solid/empty occupancy of [`VoxelGrid3d`] (or `Scaled(VoxelGrid3d)`) cells
+    /// in place (copy-on-write for rollback snapshots), refits affected BVH4 blocks, refreshes
+    /// broadphase proxies, and wakes sleeping dynamic bodies overlapping each modified cluster.
+    pub fn modify_voxel_cells(&mut self, shape_id: ShapeId, edits: &[([u32; 3], bool)]) -> Res {
+        let sh = self.s.shape(shape_id)?;
+        let owner = sh.owner;
+        let slot = self.s.editable(owner)?;
+        let sim = *self.s.sim(slot);
+        let filter = sh.data().filter;
+        let local_tf = sh.data().local_transform;
+        let vg = match &sh.data().shape {
+            Shape3d::Voxels(vg) => vg,
+            Shape3d::Scaled(sc) => match sc.shape() {
+                Shape3d::Voxels(vg) => vg,
+                _ => return Err(PhysicsError::InvalidParameter),
+            },
+            _ => return Err(PhysicsError::InvalidParameter),
+        };
+        let Some((dirty_regions, new_local_bounds)) = vg.preflight_modify_cells(edits)? else {
+            return Ok(());
+        };
+        self.commit_terrain_hot_update(
+            shape_id,
+            owner,
+            slot,
+            sim,
+            filter,
+            local_tf,
+            &dirty_regions,
+            new_local_bounds,
+            |desc| match &mut desc.shape {
+                Shape3d::Voxels(vg_arc) => {
+                    Arc::make_mut(vg_arc).try_modify_cells(edits)?;
+                    Ok(())
+                }
+                Shape3d::Scaled(sc_arc) => {
+                    Arc::make_mut(sc_arc).try_modify_voxel_cells(edits)?;
+                    Ok(())
+                }
+                _ => Err(PhysicsError::InvalidParameter),
+            },
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn commit_terrain_hot_update(
+        &mut self,
+        shape_id: ShapeId,
+        owner: BodyId,
+        slot: BodySlot,
+        sim: BodySim3d<P>,
+        filter: CollisionFilter,
+        local_tf: Transform3,
+        dirty_regions: &[Aabb3],
+        new_local_bounds: Aabb3,
+        mutate: impl FnOnce(&mut ShapeDesc3d) -> Res,
+    ) -> Res {
+        let tf = Transform3 {
+            p: sim.rotation.rotate(local_tf.p),
+            q: sim.rotation * local_tf.q,
+        };
+        let transform_aabb = |local: Aabb3| -> Aabb3 {
+            let mut out = Aabb3::EMPTY;
+            for x in [local.min.x, local.max.x] {
+                for y in [local.min.y, local.max.y] {
+                    for z in [local.min.z, local.max.z] {
+                        let pt = tf.transform_point(Vec3::new(x, y, z));
+                        out = out.union(Aabb3::new(pt, pt));
+                    }
+                }
+            }
+            out
+        };
+        // Validate proposed world bounds BEFORE mutating any terrain state.
+        let proposed_rel = transform_aabb(new_local_bounds);
+        let pad_proxy = Vec3::splat(self.s.config.speculative_distance * 0.5);
+        let proposed_world = sim.position.conservative_world_aabb(Aabb3::new(
+            proposed_rel.min - pad_proxy,
+            proposed_rel.max + pad_proxy,
+        ));
+        finite(proposed_world.min.is_finite() && proposed_world.max.is_finite())?;
+        if !proposed_world.intersects(proposed_world) {
+            return Err(PhysicsError::DegenerateShape);
+        }
+
+        self.broad.static_wakes.clear();
+        if slot.set_index != SET_DISABLED {
+            let pad = Vec3::splat(max_f32(self.s.config.speculative_distance, 0.05));
+            let has_sleeping = !self.s.sets.sleeping_directory().is_empty();
+            if has_sleeping && self.broad.cold_changed {
+                self.inactive.flush_sparse_bounds();
+            }
+            for &local_dirty in dirty_regions {
+                if !local_dirty.intersects(local_dirty) {
+                    continue;
+                }
+                let rel = transform_aabb(local_dirty);
+                let rel_padded = Aabb3::new(rel.min - pad, rel.max + pad);
+                let world_box = sim.position.conservative_world_aabb(rel_padded);
+                finite(world_box.min.is_finite() && world_box.max.is_finite())?;
+                if has_sleeping {
+                    self.inactive.snapshot().query_aabb_with(
+                        world_box,
+                        filter,
+                        self.s.config.simd_mode,
+                        |i| {
+                            let other = self.s.by_index(i);
+                            if let Ok(other_slot) = self.s.slot(other.owner)
+                                && other_slot.set_index >= FIRST_SLEEPING_SET
+                                && filter.matches(other.data().filter)
+                                && self.s.bounds(other).intersects(world_box)
+                            {
+                                // Re-verify exact overlap in shared local origin (`sim.position`)
+                                // for `World3dF64` far-origin wake parity.
+                                let other_sim = self.s.sim(other_slot);
+                                let other_rel = other.data().shape.compute_aabb(pose(
+                                    other_sim,
+                                    sim.position,
+                                    other.data(),
+                                ));
+                                if other_rel.intersects(rel_padded) {
+                                    self.broad.static_wakes.push(other.owner);
+                                }
+                            }
+                        },
+                    );
+                }
+            }
+            self.plan_wakes()?;
+        }
+        self.preflight_body(owner)?;
+        if slot.set_index != SET_STATIC && slot.set_index != SET_DISABLED {
+            self.preflight_wake(owner)?;
+        }
+        // Mutate terrain directly in place (true CoW; avoids cloning ShapeDesc3d beforehand).
+        mutate(self.shape_mut(shape_id)?.desc.as_mut().ok_or(BAD)?)?;
+        if slot.set_index != SET_DISABLED {
+            if slot.set_index != SET_STATIC {
+                self.wake_body(owner)?;
+            }
+            self.commit_wakes()?;
+            self.retire_contacts(owner, Some(shape_id));
+            self.solver.invalidate_plan();
+            self.proxy(shape_id, true)?;
+            self.publish()?;
+            self.epoch = self.epoch.wrapping_add(1);
+            self.epoch_kind = QueryEpoch3d::Synced;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn validate_shape(d: &mut ShapeDesc3d, ty: BodyType) -> Res {
+    d.shape.validate()?;
+    check(ty == BodyType::Static || !matches!(d.shape.baked(), Shape3d::HalfSpace(_)))?;
+    if ty == BodyType::Dynamic && d.shape.is_concave() {
+        return Err(PhysicsError::ConcaveDynamicBody);
+    }
+    d.local_transform.q = rotation(d.local_transform.q)?;
+    finite(
+        d.local_transform.p.is_finite()
+            && [
+                d.density,
+                d.restitution,
+                d.friction,
+                d.rolling_resistance,
+                d.twist_resistance,
+                d.tangent_speed,
+            ]
+            .iter()
+            .all(|x| x.is_finite()),
+    )?;
+    check(
+        (d.density > 0.0 || (d.is_sensor && d.density == 0.))
+            && (0.0..=1.0).contains(&d.restitution)
+            && d.friction >= 0.0
+            && d.rolling_resistance >= 0.0
+            && d.twist_resistance >= 0.0,
+    )?;
+    if ty == BodyType::Dynamic && !d.is_sensor {
+        let m = d.shape.compute_mass_properties(d.density);
+        finite(finite_tensor(m.inertia) && m.mass.is_finite() && m.center.is_finite())?;
+        check(m.mass > 0.0 && (1.0 / m.mass).is_finite())?;
+    }
+    Ok(())
+}

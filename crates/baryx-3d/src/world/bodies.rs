@@ -1,0 +1,824 @@
+use super::*;
+
+impl<P: WorldPos3> World3dCore<P> {
+    /// Current pose of a live body.
+    pub fn body_transform(&self, id: BodyId) -> Option<BodyPose3d<P>> {
+        let b = self.s.sim(self.s.slot(id).ok()?);
+        Some(BodyPose3d {
+            p: b.position,
+            q: b.rotation,
+        })
+    }
+    /// Linear and angular velocity.
+    pub fn body_velocity(&self, id: BodyId) -> Option<(Vec3, Vec3)> {
+        let v = self.s.state(self.s.slot(id).ok()?);
+        Some((v.lin_vel, v.ang_vel))
+    }
+    /// Whether a body belongs to a host-managed static chunk.
+    pub fn is_body_mounted(&self, id: BodyId) -> Option<bool> {
+        Some(self.s.slot(id).ok()?.flags() & MOUNTED != 0)
+    }
+    /// Host metadata.
+    pub fn body_user_data(&self, id: BodyId) -> Option<u64> {
+        self.s.slot(id).ok()?;
+        self.s.users.get(id.index as usize).copied()
+    }
+    /// Membership of the awake set.
+    pub fn is_body_awake(&self, id: BodyId) -> Option<bool> {
+        Some(self.s.slot(id).ok()?.set_index == SET_AWAKE)
+    }
+
+    pub(super) fn slot_mut(&mut self, i: u32) -> Res<&mut BodySlot> {
+        pooled(
+            &mut self.s.slots,
+            i as usize,
+            &mut self.pools.cow.body,
+            self.limits.is_some(),
+        )
+    }
+
+    // Split every required shared page before editing topology. A failed split
+    // can leave an identical private page, but never a partially edited record.
+    pub(super) fn preflight_body(&mut self, id: BodyId) -> Res {
+        if self.limits.is_none() {
+            return Ok(());
+        }
+        let s = self.s.slot(id)?;
+        let mut cursor = self.s.sim(s).head;
+        self.slot_mut(id.index)?;
+        while let Some(sh) = cursor {
+            cursor = self.shape_mut(sh)?.next;
+        }
+        Ok(())
+    }
+    pub(super) fn preflight_swap(&mut self, s: BodySlot) -> Res {
+        if self.limits.is_none() {
+            return Ok(());
+        }
+        let last = match s.set_index {
+            SET_STATIC => self.s.cold.static_set.sims.last(),
+            SET_DISABLED => self.s.cold.disabled_set.sims.last(),
+            SET_AWAKE => self.s.sets.awake_set.sims.last(),
+            _ => None,
+        };
+        if let Some(b) = last {
+            self.slot_mut(b.id.index)?;
+        }
+        Ok(())
+    }
+    pub(super) fn preflight_creates(&mut self, count: usize) -> Res {
+        if self.limits.is_none() || count == 0 {
+            return Ok(());
+        }
+        for i in next_indices(&self.s.ids.body).take(count) {
+            pooled(&mut self.s.slots, i, &mut self.pools.cow.body, true)?;
+            pooled(&mut self.s.users, i, &mut self.pools.cow.user, true)?;
+        }
+        Ok(())
+    }
+    pub(super) fn preflight_attach(&mut self, id: BodyId) -> Res {
+        if self.limits.is_none() {
+            return Ok(());
+        }
+        self.slot_mut(id.index)?;
+        let i = next_indices(&self.s.ids.shape).next().ok_or(BAD)?;
+        pooled(&mut self.s.shapes, i, &mut self.pools.cow.shape, true)?;
+        Ok(())
+    }
+    pub(super) fn put(&mut self, mut s: BodySlot, b: BodySim3d<P>, state: BodyState3d) -> Res {
+        let i = b.id.index;
+        s.local_index = match s.set_index {
+            SET_STATIC => Arc::make_mut(&mut self.s.cold).static_set.push(i, b),
+            SET_DISABLED => Arc::make_mut(&mut self.s.cold).disabled_set.push(i, b),
+            _ => {
+                // Moving kinematic endpoints share the component time grid,
+                // but remain read-only during impulse scatter.
+                self.broad.relink = true;
+                self.islands.try_add_body(i, true)?;
+                if s.body_type() == BodyType::Kinematic || s.flags() & body_flags::IS_BULLET != 0 {
+                    let index = self.s.continuous.partition_point(|&id| id < b.id);
+                    self.s.continuous.insert(index, b.id);
+                }
+                self.s.sets.awake_set.push(i, b, state)
+            }
+        };
+        *self.slot_mut(i)? = s;
+        Ok(())
+    }
+    pub(super) fn take(&mut self, s: BodySlot) -> Res {
+        let i = s.local_index;
+        let swap = match s.set_index {
+            SET_STATIC => Arc::make_mut(&mut self.s.cold).static_set.swap_remove(i),
+            SET_DISABLED => Arc::make_mut(&mut self.s.cold).disabled_set.swap_remove(i),
+            _ => {
+                let id = self.s.sim(s).id;
+                self.islands.remove_body(id.index);
+                if let Ok(k) = self.s.continuous.binary_search(&id) {
+                    self.s.continuous.remove(k);
+                }
+                self.s.sets.awake_set.swap_remove(i)
+            }
+        };
+        if let Some((id, k)) = swap {
+            self.slot_mut(id)?.local_index = k;
+        }
+        Ok(())
+    }
+    /// Allocate a generational body handle.
+    pub fn create_body(&mut self, d: BodyDesc3d<P>) -> Res<BodyId> {
+        let rotation = validate_body(&d)?;
+        if self.limits.is_some_and(|v| self.body_count() >= v.0) {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        self.preflight_creates(1)?;
+        if self.s.ids.body.next_slot() >= baryx_core::MAX_DENSE_SLOTS {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        let (i, g) = Arc::make_mut(&mut self.s.ids).body.try_alloc()?;
+        let id = BodyId::from_raw(i, g);
+        let k = i as usize;
+        if k >= self.s.slots.len() {
+            self.s.slots.push(Default::default());
+            self.s.users.push(0);
+        }
+        *pooled(
+            &mut self.s.users,
+            k,
+            &mut self.pools.cow.user,
+            self.limits.is_some(),
+        )? = d.user_data;
+        let mut slot = BodySlot::default();
+        slot.set_body_type(d.body_type);
+        slot.set_alive(true);
+        slot.set_flags(
+            (u32::from(d.enable_sleep) * body_flags::ENABLE_SLEEP)
+                | (u32::from(d.is_bullet) * body_flags::IS_BULLET),
+        );
+        let bits = d.locked_axes.0 | if d.fixed_rotation { 56 } else { 0 };
+        slot.set_locked_axes(LockedAxes3d(bits));
+        slot.set_index = if d.body_type == BodyType::Static {
+            SET_STATIC
+        } else {
+            SET_AWAKE
+        };
+        self.put(
+            slot,
+            BodySim3d {
+                id,
+                position: d.position,
+                rotation,
+                gravity_scale: d.gravity_scale,
+                linear_damping: flush_subnormal_f32(d.linear_damping),
+                angular_damping: flush_subnormal_f32(d.angular_damping),
+                steps: d.extra_substeps,
+                iters: d.extra_solver_iterations,
+                ..Default::default()
+            },
+            BodyState3d {
+                lin_vel: mask(d.linear_velocity, bits),
+                ang_vel: mask(d.angular_velocity, bits >> 3),
+                ..Default::default()
+            },
+        )?;
+        if d.start_asleep {
+            self.freeze_single(id)?;
+        }
+        Ok(id)
+    }
+
+    // Evaluate the proposed list in its final traversal order, without publishing
+    // handles or changing the old mass, cached contacts or proxy tree.
+    pub(super) fn proposed_mass(
+        &self,
+        s: BodySlot,
+        ty: BodyType,
+        replace: Option<ShapeId>,
+        new: Option<&ShapeDesc3d>,
+    ) -> Res<(Vec3, f32, SymMat3)> {
+        if ty != BodyType::Dynamic {
+            return Ok((Vec3::ZERO, 0., SymMat3::ZERO));
+        }
+        let mut m = 0.;
+        let mut center = Vec3::ZERO;
+        let mut inertia = SymMat3::ZERO;
+        let mut include = |d: &ShapeDesc3d| -> Res {
+            if d.shape.is_concave() {
+                return Err(PhysicsError::ConcaveDynamicBody);
+            }
+            if d.is_sensor && d.density == 0. {
+                return Ok(());
+            }
+            let props = d.shape.compute_mass_properties(d.density);
+            finite(
+                props.mass.is_finite() && finite_tensor(props.inertia) && props.center.is_finite(),
+            )?;
+            check(props.mass > 0. && props.inv_mass.is_finite())?;
+
+            if d.is_sensor {
+                return Ok(());
+            }
+            let q = d.local_transform.q;
+            let c = d.local_transform.p + q.rotate(props.center);
+            let total = m + props.mass;
+            finite(total.is_finite())?;
+            let delta = c - center;
+            let ratio = props.mass / total;
+            inertia = inertia + SymMat3::rotate_sym(Mat3::from_quat(q), props.inertia);
+            if m > 0. {
+                inertia = inertia + parallel(delta, m * ratio);
+            }
+            center += delta * ratio;
+            m = total;
+            Ok(())
+        };
+        if replace.is_none()
+            && let Some(d) = new
+        {
+            include(d)?;
+        }
+        let mut cursor = self.s.sim(s).head;
+        while let Some(id) = cursor {
+            let sh = self.s.shape(id)?;
+            cursor = sh.next;
+            if replace == Some(id) {
+                if let Some(d) = new {
+                    include(d)?;
+                }
+            } else {
+                include(sh.data())?;
+            }
+        }
+        if m == 0. {
+            return Ok((center, 0., inertia));
+        }
+        finite(self.shifted_velocity(s, center).is_finite())?;
+        let inv = 1. / m;
+        finite(center.is_finite() && finite_tensor(inertia) && inv.is_finite())?;
+        let sim = self.s.sim(s);
+        finite(valid_pos(sim.position.add_f32(sim.rotation.rotate(center))))?;
+        let inverse = inertia.inverse_or_zero();
+        finite(finite_tensor(inverse))?;
+        check(
+            inv > 0.
+                && [inertia, inverse]
+                    .into_iter()
+                    .all(|i| i.xx > 0. && i.yy > 0. && i.zz > 0.),
+        )?;
+        Ok((center, inv, inertia))
+    }
+    pub(super) fn reset_links(&mut self, id: BodyId) {
+        for l in &mut self.s.links {
+            if l.desc.body_a == id || l.desc.body_b == id {
+                // Editing mass or fixtures only invalidates warm impulses.
+                l.cache = Cache {
+                    phase: l.cache.phase,
+                    ..Default::default()
+                };
+            }
+        }
+    }
+    pub(super) fn shifted_velocity(&self, s: BodySlot, center: Vec3) -> Vec3 {
+        let b = self.s.sim(s);
+        let v = self.s.state(s);
+        mask(
+            v.lin_vel + v.ang_vel.cross(b.rotation.rotate(center - b.center)),
+            s.locked_axes().0,
+        )
+    }
+    pub(super) fn clear_mass_override(&mut self, id: BodyId) {
+        if let Ok(i) = self.s.ids.overrides.binary_search_by_key(&id, |x| x.0) {
+            Arc::make_mut(&mut self.s.ids).overrides.remove(i);
+        }
+    }
+    pub(super) fn commit_mass(&mut self, s: BodySlot, mass: (Vec3, f32, SymMat3)) {
+        let old = self.s.sim(s);
+        let changed =
+            s.body_type() == BodyType::Dynamic && (old.center, old.inv_mass, old.inertia) != mass;
+        let empty = changed && mass.1 == 0.;
+        if changed && s.set_index == SET_AWAKE {
+            if empty {
+                let state = &mut self.s.sets.awake_set.states[s.local_index as usize];
+                state.lin_vel = Vec3::ZERO;
+                state.ang_vel = Vec3::ZERO;
+            } else if old.center != mass.0 {
+                self.s.sets.awake_set.states[s.local_index as usize].lin_vel =
+                    self.shifted_velocity(s, mass.0);
+            }
+        }
+        let b = self.s.sim_mut(s);
+        if empty {
+            b.force = Vec3::ZERO;
+            b.torque = Vec3::ZERO;
+        }
+        (b.center, b.inv_mass, b.inertia) = mass;
+        let id = b.id;
+        if changed {
+            self.s.contacts.reset_body_impulses(id);
+        }
+        self.reset_links(id);
+    }
+    pub(super) fn validate_bounds(&self, b: &BodySim3d<P>, d: &ShapeDesc3d) -> Res<Aabb3> {
+        if matches!(d.shape.baked(), Shape3d::HalfSpace(_)) || d.shape.is_empty() {
+            return Ok(Aabb3::EMPTY);
+        }
+        let bounds = proxy_bounds(b, d, self.s.config.speculative_distance);
+        finite(bounds.min.is_finite() && bounds.max.is_finite())?;
+        if !bounds.intersects(bounds) {
+            return Err(PhysicsError::DegenerateShape);
+        }
+        Ok(bounds)
+    }
+    pub(super) fn validate_pose(&self, b: &BodySim3d<P>, p: P, q: Quat) -> Res {
+        let next = BodySim3d {
+            position: p,
+            rotation: q,
+            ..*b
+        };
+        finite(valid_pos(next.com()))?;
+        let mut cursor = b.head;
+        while let Some(i) = cursor {
+            let sh = self.s.shape(i)?;
+            self.validate_bounds(&next, sh.data())?;
+            cursor = sh.next;
+        }
+        Ok(())
+    }
+
+    /// Retire a body, its joints, and every attached instance.
+    pub fn destroy_body(&mut self, id: BodyId) -> Res {
+        self.teardown_with_slot(id, self.s.editable(id)?)
+    }
+    // Also used by chunk unmount. Gather the complete write set before
+    // changing ownership, waking supports or retiring a single handle.
+    pub(super) fn teardown(&mut self, id: BodyId) -> Res {
+        self.teardown_with_slot(id, self.s.slot(id)?)
+    }
+    pub(super) fn teardown_with_slot(&mut self, id: BodyId, slot: BodySlot) -> Res {
+        self.solver.invalidate_plan();
+        if slot.set_index == SET_STATIC {
+            self.collect_static_body(*self.s.sim(slot))?;
+        } else {
+            self.broad.static_wakes.clear();
+        }
+        if let Some(keys) = self.broad.supports.get(id.index as usize) {
+            self.broad.static_wakes.extend_from_slice(keys);
+        }
+        self.broad.static_wakes.sort_unstable();
+        self.broad.static_wakes.dedup();
+        if self.limits.is_some() {
+            let mut plan = ::core::mem::take(&mut self.pools.plan);
+            plan.clear();
+            plan.body(&self.s, self.s.sim(slot))?;
+            plan.wake(&self.s, slot)?;
+            for &key in &self.broad.static_wakes {
+                plan.wake(&self.s, self.s.slot(key)?)?;
+            }
+            let tail = match slot.set_index {
+                SET_STATIC => self.s.cold.static_set.sims.last(),
+                SET_DISABLED => self.s.cold.disabled_set.sims.last(),
+                SET_AWAKE => self.s.sets.awake_set.sims.last(),
+                // Waking appends the entire island, including the swap tail.
+                _ => None,
+            };
+            if let Some(b) = tail {
+                plan.slot(b.id);
+            }
+            let result = plan.check(self);
+            self.pools.plan = plan;
+            result?;
+        }
+        if slot.flags() & MOUNTED != 0 {
+            self.slot_mut(id.index)?.set_flags(slot.flags() & !MOUNTED);
+        }
+        self.commit_wakes()?;
+        let slot = if slot.set_index >= FIRST_SLEEPING_SET {
+            self.wake_body(id)?;
+            self.s.slot(id)?
+        } else {
+            slot
+        };
+        self.retire_contacts(id, None);
+        // No intermediate compound mass needs to be invertible during teardown.
+        let mut cursor = self.s.sim(slot).head;
+        let awake = slot.set_index == SET_AWAKE;
+        while let Some(sh) = cursor {
+            cursor = self.s.shape(sh)?.next;
+            if let Some(proxy) = self.proxies_by_shape[sh.index as usize].take() {
+                let tree = if awake {
+                    &mut self.awake
+                } else {
+                    &mut self.inactive
+                };
+                tree.remove_proxy(proxy);
+            }
+            self.dirty = true;
+            self.broad.cold_changed |= !awake;
+            self.s.register_plane(sh, false);
+            self.s.sensors.register(sh, false);
+            self.s.passage.detach(sh, id);
+            *self.shape_mut(sh)? = Default::default();
+            Arc::make_mut(&mut self.s.ids)
+                .shape
+                .free(sh.index, sh.generation);
+        }
+        for i in (0..self.s.links.len()).rev() {
+            let j = self.s.links[i];
+            if j.desc.body_a == id || j.desc.body_b == id {
+                self.s.links.swap_remove(i);
+                self.unlink(j.desc.body_a, j.desc.body_b);
+                Arc::make_mut(&mut self.s.ids)
+                    .joint
+                    .free(j.id.index, j.id.generation);
+            }
+        }
+        if let Ok(i) = self
+            .s
+            .pending_moves
+            .binary_search_by_key(&id, |m| m.body_id)
+        {
+            self.s.pending_moves.remove(i);
+        }
+        self.s.ignored.retire(id);
+        Arc::make_mut(&mut self.s.ids)
+            .overrides
+            .retain(|x| x.0 != id);
+        Arc::make_mut(&mut self.s.ids).compounds.retire(id);
+        self.s.custom.remove_body(id, &mut self.islands);
+        self.s.passage.remove_body(id);
+        self.take(slot)?;
+        *self.slot_mut(id.index)? = Default::default();
+        Arc::make_mut(&mut self.s.ids)
+            .body
+            .free(id.index, id.generation);
+        Ok(())
+    }
+    pub(super) fn migrate(&mut self, id: BodyId, ty: BodyType, enabled: bool) -> Res {
+        let s = self.s.editable(id)?;
+        let b = self.s.sim(s);
+        self.validate_pose(b, b.position, b.rotation)?;
+        if ty != BodyType::Static && s.body_type() == BodyType::Static {
+            let mut cursor = b.head;
+            while let Some(id) = cursor {
+                let sh = self.s.shape(id)?;
+                check(!matches!(sh.data().shape.baked(), Shape3d::HalfSpace(_)))?;
+                cursor = sh.next;
+            }
+        }
+        let mass = if ty == s.body_type() {
+            None
+        } else {
+            let calculated = self.proposed_mass(s, ty, None, None)?;
+            Some(if ty == BodyType::Dynamic {
+                self.s
+                    .ids
+                    .overrides
+                    .iter()
+                    .find(|x| x.0 == id)
+                    .map_or(calculated, |x| x.1)
+            } else {
+                calculated
+            })
+        };
+        if enabled && ty == BodyType::Static {
+            self.plan_static_body(*b)?;
+        }
+        self.preflight_body(id)?;
+        self.preflight_swap(s)?;
+        self.invalidate(id, None)?;
+        let mut s = self.s.slot(id)?;
+        let mut b = *self.s.sim(s);
+        b.target = None;
+        if !enabled || ty != BodyType::Dynamic {
+            b.clear_forces();
+        }
+        let st = self.s.state(s);
+        self.proxies(s, false)?;
+        self.broad.relink |= self.s.custom.participant_changed(id, &mut self.islands);
+        self.take(s)?;
+        s.set_index = if !enabled {
+            SET_DISABLED
+        } else if ty == BodyType::Static {
+            SET_STATIC
+        } else {
+            SET_AWAKE
+        };
+        s.set_body_type(ty);
+        self.put(s, b, st)?;
+        let s = self.s.slot(id)?;
+        if let Some(mass) = mass {
+            self.commit_mass(s, mass);
+        }
+        if s.set_index == SET_STATIC {
+            self.commit_wakes()?;
+        }
+        self.proxies(s, true)
+    }
+    /// Change mobility, preserving the enabled flag.
+    pub fn set_body_type(&mut self, id: BodyId, ty: BodyType) -> Res {
+        let s = self.s.slot(id)?;
+        if s.body_type() == ty {
+            return Ok(());
+        }
+        check(ty != BodyType::Dynamic || !self.s.passage.surfaces.iter().any(|x| x.1 == id))?;
+        self.migrate(id, ty, s.set_index != SET_DISABLED)
+    }
+    /// Park or reactivate a body.
+    pub fn set_body_enabled(&mut self, id: BodyId, v: bool) -> Res {
+        let s = self.s.slot(id)?;
+        if v == (s.set_index != SET_DISABLED) {
+            return Ok(());
+        }
+        self.migrate(id, s.body_type(), v)
+    }
+    /// Set the six world-space velocity locks.
+    pub fn set_body_locked_axes(&mut self, id: BodyId, locks: LockedAxes3d) -> Res {
+        check(locks.0 < 64)?;
+        if self.s.editable(id)?.locked_axes() == locks {
+            return Ok(());
+        }
+        if self.limits.is_some() {
+            self.slot_mut(id.index)?;
+        }
+        self.wake_body(id)?;
+        self.wake_dependents(id)?;
+        self.reset_links(id);
+        self.slot_mut(id.index)?.set_locked_axes(locks);
+        let s = self.s.slot(id)?;
+        if s.set_index == SET_AWAKE {
+            self.s.sim_mut(s).target = None;
+            let v = &mut self.s.sets.awake_set.states[s.local_index as usize];
+            v.lin_vel = mask(v.lin_vel, locks.0);
+            v.ang_vel = mask(v.ang_vel, locks.0 >> 3);
+        }
+        Ok(())
+    }
+    /// Teleport an origin and clear its previous contact cache.
+    pub fn set_body_transform(&mut self, id: BodyId, p: P, q: Quat) -> Res {
+        self.sync_body_transform(id, p, q, true)
+    }
+    /// Apply an authoritative pose. Ordinary motion retains contact history and
+    /// records a move without generating a teleport notification.
+    pub fn sync_body_transform(&mut self, id: BodyId, p: P, q: Quat, teleported: bool) -> Res {
+        finite(valid_pos(p))?;
+        let old = self.s.editable(id)?;
+        let sim = *self.s.sim(old);
+        // A position-only update or teleport notification must leave rotation bits intact.
+        let q = if q == sim.rotation {
+            sim.rotation
+        } else {
+            rotation(q)?
+        };
+        self.validate_pose(&sim, p, q)?;
+        if old.set_index == SET_STATIC {
+            self.plan_static_body(BodySim3d {
+                position: p,
+                rotation: q,
+                ..sim
+            })?;
+            self.preflight_body(id)?;
+        }
+        if teleported {
+            self.invalidate(id, None)?;
+        } else {
+            self.wake_body(id)?;
+            self.wake_dependents(id)?;
+        }
+        let s = self.s.slot(id)?;
+        let b = self.s.sim_mut(s);
+        b.position = p;
+        b.rotation = q;
+        b.target = None;
+        let travel = b.com().sub_to_f32(sim.com());
+        adjust_phases(&mut self.s.links, id, sim.rotation, q, travel);
+        if s.set_index == SET_AWAKE {
+            self.note_move(&sim, false, false, teleported);
+        }
+        if s.set_index == SET_STATIC {
+            self.commit_wakes()?;
+        }
+        self.proxies(s, true)
+    }
+    pub(super) fn movable(&mut self, id: BodyId) -> Res<BodySlot> {
+        self.wake_body(id)?;
+        let s = self.s.slot(id)?;
+        if s.set_index != SET_AWAKE {
+            return Err(BAD);
+        }
+        Ok(s)
+    }
+    /// Set velocity at the centre of mass.
+    pub fn set_body_linear_velocity(&mut self, id: BodyId, v: Vec3) -> Res {
+        finite(v.is_finite())?;
+        let s = self.movable(id)?;
+        self.s.sets.awake_set.states[s.local_index as usize].lin_vel = mask(v, s.locked_axes().0);
+        Ok(())
+    }
+    /// Set world angular velocity.
+    pub fn set_body_angular_velocity(&mut self, id: BodyId, v: Vec3) -> Res {
+        finite(v.is_finite())?;
+        let s = self.movable(id)?;
+        self.s.sets.awake_set.states[s.local_index as usize].ang_vel =
+            mask(v, s.locked_axes().0 >> 3);
+        Ok(())
+    }
+    /// Set the end pose of the next kinematic step.
+    pub fn set_kinematic_target(&mut self, id: BodyId, p: P, q: Quat) -> Res {
+        let s = self.s.slot(id)?;
+        check(s.body_type() == BodyType::Kinematic && s.set_index == SET_AWAKE)?;
+        let target = self.locked_target(self.s.sim(s), s.locked_axes().0, p, q)?;
+        self.s.sim_mut(s).target = Some(target);
+        Ok(())
+    }
+    pub(super) fn locked_target(
+        &self,
+        b: &BodySim3d<P>,
+        bits: u8,
+        p: P,
+        q: Quat,
+    ) -> Res<(P, Quat)> {
+        finite(valid_pos(p))?;
+        let q = rotation(q)?;
+        let p = b.position.locked_translation(p, bits);
+        let q = if bits & 56 == 0 {
+            q
+        } else {
+            let a = mask(
+                b.rotation
+                    .rotate(crate::joint::angular_error(b.rotation, q)),
+                bits >> 3,
+            );
+            if a.length_squared() > 1e-20 {
+                rotation(Quat::from_axis_angle(a.normalize_or_zero(), a.length()) * b.rotation)?
+            } else {
+                b.rotation
+            }
+        };
+        finite(valid_pos(p) && p.sub_to_f32(b.position).is_finite())?;
+        self.validate_pose(b, p, q)?;
+        Ok((p, q))
+    }
+    /// Discard pending force and torque without waking a sleeping body.
+    pub fn clear_body_forces(&mut self, id: BodyId) -> Res {
+        let slot = self.s.editable(id)?;
+        if slot.set_index == SET_AWAKE {
+            self.s.sim_mut(slot).clear_forces();
+        }
+        Ok(())
+    }
+    pub(super) fn load(
+        &mut self,
+        id: BodyId,
+        v: Vec3,
+        t: Vec3,
+        point: Option<P>,
+        instant: bool,
+    ) -> Res {
+        finite(v.is_finite() && t.is_finite() && point.is_none_or(valid_pos))?;
+        let s = self.s.slot(id)?;
+        check(s.body_type() == BodyType::Dynamic)?;
+        let torque = point.map_or(t, |p| p.sub_to_f32(self.s.sim(s).com()).cross(v));
+        finite(torque.is_finite())?;
+        let s = self.movable(id)?;
+        let b = self.s.sim_mut(s);
+        if instant {
+            let r = b.rigid(s.locked_axes().0);
+            let st = &mut self.s.sets.awake_set.states[s.local_index as usize];
+            let l = st.lin_vel + product(v, r.inv_mass);
+            let a = st.ang_vel + r.inv_i.mul_vec3(torque);
+            finite(l.is_finite() && a.is_finite())?;
+            st.lin_vel = l.flush_subnormal();
+            st.ang_vel = a.flush_subnormal();
+        } else {
+            finite((b.force + v).is_finite() && (b.torque + torque).is_finite())?;
+            b.force += v;
+            b.torque += torque;
+        }
+        Ok(())
+    }
+    /// Apply force in world coordinates.
+    pub fn apply_force(&mut self, id: BodyId, v: Vec3) -> Res {
+        self.load(id, v, Vec3::ZERO, None, false)
+    }
+    /// Apply force at point in world coordinates.
+    pub fn apply_force_at_point(&mut self, id: BodyId, v: Vec3, p: P) -> Res {
+        self.load(id, v, Vec3::ZERO, Some(p), false)
+    }
+    /// Apply torque in world coordinates.
+    pub fn apply_torque(&mut self, id: BodyId, v: Vec3) -> Res {
+        self.load(id, Vec3::ZERO, v, None, false)
+    }
+    /// Apply impulse in world coordinates.
+    pub fn apply_impulse(&mut self, id: BodyId, v: Vec3) -> Res {
+        self.load(id, v, Vec3::ZERO, None, true)
+    }
+    /// Apply impulse at point in world coordinates.
+    pub fn apply_impulse_at_point(&mut self, id: BodyId, v: Vec3, p: P) -> Res {
+        self.load(id, v, Vec3::ZERO, Some(p), true)
+    }
+    /// Apply angular impulse in world coordinates.
+    pub fn apply_angular_impulse(&mut self, id: BodyId, v: Vec3) -> Res {
+        self.load(id, Vec3::ZERO, v, None, true)
+    }
+    /// World velocity at a point.
+    pub fn velocity_at_point(&self, id: BodyId, p: P) -> Option<Vec3> {
+        self.try_velocity_at_point(id, p).ok()
+    }
+    /// Checked variant distinguishing bad handles and invalid points.
+    pub fn try_velocity_at_point(&self, id: BodyId, p: P) -> Res<Vec3> {
+        finite(valid_pos(p))?;
+        let s = self.s.slot(id)?;
+        let st = self.s.state(s);
+        let v = st.lin_vel + st.ang_vel.cross(p.sub_to_f32(self.s.sim(s).com()));
+        finite(v.is_finite())?;
+        Ok(v)
+    }
+    /// Effective inverse mass along a direction at a point.
+    pub fn inverse_mass_at_point(&self, id: BodyId, p: P, n: Vec3) -> Option<f32> {
+        self.try_inverse_mass_at_point(id, p, n).ok()
+    }
+    /// Checked directional inverse effective mass.
+    pub fn try_inverse_mass_at_point(&self, id: BodyId, p: P, n: Vec3) -> Res<f32> {
+        finite(valid_pos(p) && n.is_finite())?;
+        let n = n.normalize_or_zero();
+        check(n != Vec3::ZERO)?;
+        let s = self.s.slot(id)?;
+        let b = self.s.sim(s);
+        let r = b.rigid(s.locked_axes().0);
+        let t = p.sub_to_f32(b.com()).cross(n);
+        let x = n.dot(product(n, r.inv_mass)) + t.dot(r.inv_i.mul_vec3(t));
+        finite(x.is_finite())?;
+        Ok(x)
+    }
+}
+
+pub(super) fn valid_pos<P: WorldPos3>(p: P) -> bool {
+    p.to_dvec3().sub_to_f32(DVec3::ZERO).is_finite()
+}
+fn parallel(v: Vec3, m: f32) -> SymMat3 {
+    let Vec3 { x, y, z } = v;
+    SymMat3 {
+        xx: m * (y * y + z * z),
+        yy: m * (x * x + z * z),
+        zz: m * (x * x + y * y),
+        xy: -m * x * y,
+        xz: -m * x * z,
+        yz: -m * y * z,
+    }
+}
+
+pub(super) fn validate_body<P: WorldPos3>(d: &BodyDesc3d<P>) -> Res<Quat> {
+    finite(
+        valid_pos(d.position)
+            && d.linear_velocity.is_finite()
+            && d.angular_velocity.is_finite()
+            && d.linear_damping.is_finite()
+            && d.angular_damping.is_finite()
+            && d.gravity_scale.is_finite(),
+    )?;
+    check(
+        d.linear_damping >= 0.0
+            && d.angular_damping >= 0.0
+            && d.locked_axes.0 < 64
+            && d.extra_substeps <= 64
+            && d.extra_solver_iterations <= 64,
+    )?;
+    check(!d.start_asleep || (d.enable_sleep && d.body_type == BodyType::Dynamic))?;
+    rotation(d.rotation)
+}
+
+pub(super) fn valid_inertia(i: SymMat3) -> bool {
+    let inv = i.inverse_or_zero();
+    i.is_positive_definite_f64() && inv.xx > 0. && inv.yy > 0. && inv.zz > 0. && finite_tensor(inv)
+}
+pub(super) fn finite_tensor(i: SymMat3) -> bool {
+    [i.xx, i.xy, i.xz, i.yy, i.yz, i.zz]
+        .iter()
+        .all(|v| v.is_finite())
+}
+
+pub(super) fn next_indices(ids: &IdPool) -> impl Iterator<Item = usize> + '_ {
+    let start = if ids.live_count() == ids.high_water_mark() {
+        ids.high_water_mark()
+    } else {
+        0
+    };
+    ids.generations()
+        .iter()
+        .enumerate()
+        .skip(start)
+        .filter_map(|(i, &g)| (g != 0 && g & 1 == 0).then_some(i))
+        .chain(ids.high_water_mark()..)
+}
+pub(super) fn pooled<'a, T: Clone + Default, const N: usize>(
+    v: &'a mut PagedCowVec<T, N>,
+    i: usize,
+    pool: &mut CowPagePool<T, N>,
+    hard: bool,
+) -> Res<&'a mut T> {
+    if hard {
+        v.try_get_mut_pooled(i, pool)?
+            .ok_or(PhysicsError::CapacityExceeded)
+    } else {
+        v.get_mut_pooled(i, pool).ok_or(BAD)
+    }
+}
