@@ -1,5 +1,5 @@
 use super::types::{ShapeCastHit3d, ShapeCastStatus, cmp_cast_hit_3d};
-use crate::precision::{Vector64, sqrt, wide};
+use crate::precision::{narrow, sqrt, wide};
 use alloc::vec::Vec;
 use baryx_foundation::math::{DVec3, Vec3, abs_f32, max_f64, narrow_down_f32, narrow_up_f32};
 
@@ -44,7 +44,7 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
         if scale <= 0.0 {
             return;
         }
-        let item = (n.scale(1.0 / scale), offset as f64 / scale);
+        let item = ((n * (1.0 / scale)), offset as f64 / scale);
         if heap_buf.is_empty() && stack_len < stack_buf.len() {
             stack_buf[stack_len] = item;
             stack_len += 1;
@@ -91,7 +91,7 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
                     if deficit > 32.0 * f64::EPSILON * magnitude {
                         return;
                     }
-                    v = v.add(n.scale(deficit / n.norm2()));
+                    v += n * (deficit / n.length_squared());
                     repaired = true;
                 }
             }
@@ -106,7 +106,7 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
                 return;
             }
         }
-        let d = v.sub(input).norm2();
+        let d = (v - input).length_squared();
         if d < cost {
             best = v;
             cost = d;
@@ -115,26 +115,20 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
     for (i, &(n, h)) in all.iter().enumerate() {
         // Build the tangent component directly to avoid cancellation near rest.
         let tangent = n.cross(input.cross(n));
-        consider(tangent.add(n.scale(h)).scale(1.0 / n.norm2()));
+        consider((tangent + (n * h)) * (1.0 / n.length_squared()));
         for (j, &(m, k)) in all[..i].iter().enumerate() {
             let line = n.cross(m);
-            let denom = line.norm2();
+            let denom = line.length_squared();
             if denom == 0.0 {
                 continue;
             }
             // The intersection line's point nearest zero, plus the free velocity along it.
-            let rhs = m.cross(line).scale(h).add(line.cross(n).scale(k));
-            consider(rhs.add(line.scale(line.dot(input))).scale(1.0 / denom));
+            let rhs = (m.cross(line) * h) + (line.cross(n) * k);
+            consider((rhs + (line * line.dot(input))) * (1.0 / denom));
             for &(l, r) in &all[..j] {
                 let det = line.dot(l);
                 if det != 0.0 {
-                    consider(
-                        m.cross(l)
-                            .scale(h)
-                            .add(l.cross(n).scale(k))
-                            .add(line.scale(r))
-                            .scale(1.0 / det),
-                    );
+                    consider((((m.cross(l) * h) + (l.cross(n) * k)) + (line * r)) * (1.0 / det));
                 }
             }
         }
@@ -150,7 +144,7 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
             && v.z.abs() <= cap.z
             && all.iter().all(|&(n, o)| n.dot(wide(v)) >= o)
     };
-    let rounded = best.narrow().min(cap).max(-cap).flush_subnormal();
+    let rounded = narrow(best).min(cap).max(-cap).flush_subnormal();
     if feasible(rounded) {
         return rounded;
     }
@@ -162,7 +156,7 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
             for y in ends(center.y) {
                 for z in ends(center.z) {
                     let v = Vec3::new(x, y, z).flush_subnormal();
-                    let diff = wide(v).sub(best).norm2();
+                    let diff = (wide(v) - best).length_squared();
                     if diff < error && feasible(v) {
                         best_v = Some(v);
                         error = diff;
@@ -185,12 +179,12 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
         let mut push = DVec3::ZERO;
         for &(n, o) in all {
             if n.dot(probe) < o + step * ulp {
-                push = push.add(n.scale(1.0 / sqrt(n.norm2())));
+                push += n * (1.0 / sqrt(n.length_squared()));
             }
         }
-        let plen = sqrt(push.norm2());
+        let plen = sqrt(push.length_squared());
         if plen > 0.0 {
-            probe = best.add(push.scale(step * ulp / plen));
+            probe = best + (push * (step * ulp / plen));
             if let Some(v) = search_cell(probe) {
                 return v;
             }

@@ -180,6 +180,15 @@ impl<P: WorldPos3> World3dCore<P> {
         self.s.bytes()
     }
     /// Reserve hot and CoW buffers and bound live bodies, shapes and broadphase pairs.
+    ///
+    /// Keeps subsequent `step()`, `capture_snapshot()`, `restore_snapshot()`, and `cast_ray()`
+    /// calls allocation-free in steady state as long as live counts stay within `(bodies, shapes,
+    /// pairs)` and CoW dirty page churn stays within `pages`.
+    ///
+    /// # Errors
+    /// - [`PhysicsError::InvalidParameter`] if `bodies`, `shapes`, or `pairs` is smaller than the
+    ///   current live count, if any exceeds [`baryx_core::MAX_DENSE_SLOTS`], or if `pages > 8192`.
+    /// - [`PhysicsError::CapacityExceeded`] if backing storage reservation fails.
     pub fn reserve_rollback_capacity(
         &mut self,
         bodies: usize,

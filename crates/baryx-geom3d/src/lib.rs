@@ -15,6 +15,12 @@
 //! - [StaticScene3d] shares picking meshes and collision shapes across instances.
 //! - [get_triangles_in_aabb_3d] selects complete intersecting triangles for tile baking.
 //!   [split_mesh_by_plane_3d] creates new cut vertices and optionally caps closed loops.
+//! - [TaperedCylinder3d], [OffsetCenterOfMassShape3d], and [EmptyShape3d] extend convex
+//!   and mass-property modeling alongside [FluidPlane3d] / [submerged_volume_3d] hydrostatics.
+//! - [HeightField3d::try_modify_samples] and [VoxelGrid3d::try_modify_cells] support local
+//!   in-place terrain edits with localized BVH4 refits.
+//! - [CookedMeshBlob] authenticates `BARYXMSH` v1 meshes with BLAKE3 and enforces cumulative
+//!   resource ceilings via [CookedMeshBlob::load_bytes_with_budget].
 //!
 //! ```rust
 //! use baryx_foundation::{bvh::Ray3d, math::Vec3, simd::SimdMode};

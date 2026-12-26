@@ -127,13 +127,13 @@ pub(super) fn encode_shape(w: &mut BinaryWriter<'_>, s: &Shape3d) -> Result<(), 
 }
 pub(super) fn decode_shape(
     r: &mut BinaryReader<'_>,
-    l: BinaryLimits,
+    budget: &mut BinaryBudget,
 ) -> Result<Shape3d, PhysicsError> {
-    decode_geometry(r, l, true, true)
+    decode_geometry(r, budget, true, true)
 }
 fn decode_geometry(
     r: &mut BinaryReader<'_>,
-    l: BinaryLimits,
+    budget: &mut BinaryBudget,
     allow_scaled: bool,
     allow_offset_com: bool,
 ) -> Res<Shape3d> {
@@ -160,28 +160,44 @@ fn decode_geometry(
         })),
         4 => {
             let rad = f32r(r)?;
-            let n = r.limited_records(BinaryLimitKind::Vertices, l.max_vertices, 12)?;
+            let n = r.budget_records(budget, BinaryLimitKind::Vertices, 12)?;
             let mut p = vec_reserve(n)?;
             for _ in 0..n {
                 p.push(v3r(r)?);
             }
-            let mut list = || -> Res<Vec<u16>> {
-                let count = records(r, n.saturating_mul(6), 2)?;
-                let mut values = vec_reserve(count)?;
-                for _ in 0..count {
-                    values.push(r.u16()?);
-                }
-                Ok(values)
-            };
+            let idx_count = records(r, n.saturating_mul(6), 2)?;
+            let mut indices = vec_reserve(idx_count)?;
+            for _ in 0..idx_count {
+                indices.push(r.u16()?);
+            }
+            let f_count = records(r, n.saturating_mul(6), 2)?;
+            let tri_count = idx_count
+                .checked_sub(
+                    f_count
+                        .checked_mul(2)
+                        .ok_or(PhysicsError::CapacityExceeded)?,
+                )
+                .ok_or(PhysicsError::BinaryMalformed)?
+                .max(f_count);
+            budget.charge(BinaryLimitKind::Triangles, tri_count)?;
+            let mut counts = vec_reserve(f_count)?;
+            for _ in 0..f_count {
+                counts.push(r.u16()?);
+            }
             Ok(Shape3d::ConvexHull(Arc::new(
-                ConvexHull3d::from_verified_topology(&p, &list()?, &list()?, rad)?,
+                ConvexHull3d::from_verified_topology(&p, &indices, &counts, rad)?,
             )))
         }
         5 => {
             let mode = back_face_mode(r)?;
-            let len = count(r, l.max_total_bytes)?;
+            let len = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
+            check_limit(
+                BinaryLimitKind::TotalBytes,
+                len,
+                budget.limits().max_total_bytes,
+            )?;
             let bytes = r.bytes(len)?;
-            let mesh = CookedMeshBlob::load_bytes_with_limits(bytes, l)?;
+            let mesh = CookedMeshBlob::load_embedded_bytes_with_budget(bytes, budget)?;
             Ok(Shape3d::TriMesh(Arc::new(mesh.with_back_face_mode(mode))))
         }
         6 => {
@@ -189,12 +205,12 @@ fn decode_geometry(
             let rows = r.u32()?;
             let cols = r.u32()?;
             let scale = v3r(r)?;
-            let ns = r.limited_records(BinaryLimitKind::Vertices, l.max_vertices, 4)?;
+            let ns = r.budget_records(budget, BinaryLimitKind::Vertices, 4)?;
             let mut h = vec_reserve(ns)?;
             for _ in 0..ns {
                 h.push(f32r(r)?);
             }
-            let nc = r.limited_records(BinaryLimitKind::Triangles, l.max_triangles, 4)?;
+            let nc = r.budget_records(budget, BinaryLimitKind::Triangles, 4)?;
             let hole_bytes = nc.div_ceil(8);
             let mut holes = vec_reserve(hole_bytes)?;
             holes.resize(hole_bytes, 0u8);
@@ -220,7 +236,7 @@ fn decode_geometry(
         }
         7 if allow_scaled => {
             let scale = v3r(r)?;
-            let baked = decode_geometry(r, l, false, allow_offset_com)?;
+            let baked = decode_geometry(r, budget, false, allow_offset_com)?;
             Ok(Shape3d::Scaled(Arc::new(ScaledShape3d::from_baked(
                 baked, scale,
             )?)))
@@ -229,15 +245,28 @@ fn decode_geometry(
             let mode = back_face_mode(r)?;
             let d = [r.u32()?, r.u32()?, r.u32()?];
             let size = v3r(r)?;
-            let nb = r.limited_records(BinaryLimitKind::Vertices, l.max_vertices, 1)?;
-            let raw_bits = r.bytes(nb)?;
-            let mut bits = vec_reserve(raw_bits.len())?;
-            bits.extend_from_slice(raw_bits);
-            let nc = r.limited_records(BinaryLimitKind::Vertices, l.max_vertices, 2)?;
             let expected = d
                 .into_iter()
                 .try_fold(1usize, |a, x| a.checked_mul(x as usize))
                 .ok_or(PhysicsError::CapacityExceeded)?;
+            let expected_bits = expected.div_ceil(8);
+            let nb_u64 = r.u64()?;
+            let nb_check = usize::try_from(nb_u64).unwrap_or(usize::MAX);
+            check_limit(
+                BinaryLimitKind::Vertices,
+                budget
+                    .used(BinaryLimitKind::Vertices)
+                    .saturating_add(nb_check),
+                budget.limits().max_vertices,
+            )?;
+            let nb = usize::try_from(nb_u64).map_err(|_| PhysicsError::CapacityExceeded)?;
+            if nb != expected_bits || nb > r.remaining() {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            let raw_bits = r.bytes(nb)?;
+            let mut bits = vec_reserve(raw_bits.len())?;
+            bits.extend_from_slice(raw_bits);
+            let nc = r.budget_records(budget, BinaryLimitKind::Vertices, 2)?;
             if nc != expected {
                 return Err(PhysicsError::BinaryMalformed);
             }
@@ -270,7 +299,7 @@ fn decode_geometry(
         )?)),
         12 if allow_offset_com => {
             let offset = v3r(r)?;
-            let inner = decode_geometry(r, l, allow_scaled, false)?;
+            let inner = decode_geometry(r, budget, allow_scaled, false)?;
             Ok(Shape3d::OffsetCenterOfMass(Arc::new(
                 OffsetCenterOfMassShape3d::try_new(Arc::new(inner), offset)?,
             )))
@@ -306,7 +335,7 @@ pub(in crate::world) fn encode_desc(
 }
 pub(in crate::world) fn decode_desc(
     r: &mut BinaryReader<'_>,
-    l: BinaryLimits,
+    budget: &mut BinaryBudget,
     table: &[Shape3d],
 ) -> Result<ShapeDesc3d, PhysicsError> {
     let local_transform = tfr(r)?;
@@ -327,7 +356,7 @@ pub(in crate::world) fn decode_desc(
     let is_sensor = flag(r)?;
     let enable_hit_events = flag(r)?;
     let user_data = r.u64()?;
-    let shape = read_ref(r, l, table)?;
+    let shape = read_ref(r, budget, table)?;
     let d = ShapeDesc3d {
         shape,
         local_transform,
@@ -391,12 +420,12 @@ impl ShapeTable {
         Ok(out)
     }
 }
-pub(super) fn read_table(data: &[u8], l: BinaryLimits) -> Res<Vec<Shape3d>> {
+pub(super) fn read_table(data: &[u8], budget: &mut BinaryBudget) -> Res<Vec<Shape3d>> {
     let r = &mut BinaryReader::new(data);
-    let n = r.limited_records(BinaryLimitKind::Shapes, l.max_shapes, 16)?;
+    let n = r.limited_records(BinaryLimitKind::Shapes, budget.limits().max_shapes, 16)?;
     let mut table = vec_reserve(n)?;
     for _ in 0..n {
-        let shape = decode_shape(r, l)?;
+        let shape = decode_shape(r, budget)?;
         shape.validate()?;
         table.push(shape);
     }
@@ -405,11 +434,11 @@ pub(super) fn read_table(data: &[u8], l: BinaryLimits) -> Res<Vec<Shape3d>> {
 }
 pub(super) fn read_ref(
     r: &mut BinaryReader<'_>,
-    l: BinaryLimits,
+    budget: &mut BinaryBudget,
     table: &[Shape3d],
 ) -> Res<Shape3d> {
     match r.u32()? {
-        u32::MAX => decode_shape(r, l),
+        u32::MAX => decode_shape(r, budget),
         i => table.get(i as usize).cloned().ok_or(BAD),
     }
 }

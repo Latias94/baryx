@@ -1,7 +1,7 @@
 //! Editable local geometry. World instances retain an independent shape per child.
 use crate::{
     ConvexHull3d, FluidPlane3d, MassProperties3d, Shape3d, SubmergedVolume3d,
-    precision::{Vector64, wide},
+    precision::{narrow, wide},
     submerged::submerged_relative_f64,
     valid_tf,
 };
@@ -13,14 +13,7 @@ use baryx_foundation::{
     math::{Aabb3, DVec3, Mat3, Quat, SymMat3, Transform3, Vec3, clamp_f64},
 };
 
-/// Stable within a compound. Reusing a vacant slot advances its generation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct CompoundChildId {
-    /// Local slot index.
-    pub index: u32,
-    /// Odd live generation.
-    pub generation: u32,
-}
+pub use baryx_foundation::id::CompoundChildId;
 /// Physical child descriptor, expressed in the compound frame.
 #[derive(Clone, Debug)]
 pub struct CompoundChild3d {
@@ -296,7 +289,7 @@ impl MutableCompoundShape3d {
         }
         let rel =
             self.submerged_volume_relative(wide(tf.p), tf.q, wide(plane_point), plane_normal)?;
-        let cob = (wide(tf.p) + wide(rel.center_of_buoyancy)).narrow();
+        let cob = narrow(wide(tf.p) + wide(rel.center_of_buoyancy));
         if !cob.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -369,7 +362,7 @@ impl MutableCompoundShape3d {
         } else {
             dry_moment / total_volume
         };
-        let center_of_buoyancy = rel_cob.narrow();
+        let center_of_buoyancy = narrow(rel_cob);
         if !center_of_buoyancy.is_finite() || !total_volume.is_finite() || !clamped_wet.is_finite()
         {
             return Err(PhysicsError::NonFinite);
@@ -423,7 +416,9 @@ pub fn project_point_compound_3d(
         1,
         &mut best,
         &|best, b| {
-            best.is_none_or(|(_, d2)| (wide(p.min(b.max).max(b.min)) - wide(p)).norm2() <= d2)
+            best.is_none_or(|(_, d2)| {
+                (wide(p.min(b.max).max(b.min)) - wide(p)).length_squared() <= d2
+            })
         },
         &mut |best, id, child| {
             if let Some((mut h, d2)) = crate::sweep::project_precise(

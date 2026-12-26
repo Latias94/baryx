@@ -51,8 +51,39 @@ share the same transform. Use `Shape3d::ConvexHull(hull.into())` for queries.
 Additional pipeline APIs:
 
 - `decompose_mesh_with_observer` / `decompose_trimesh_with_observer`: monotonic `[0.0, 1.0]` progress across `VhacdStage` and cooperative cancellation (`Ok(None)` when `VhacdObserver::on_progress` returns `false`).
-- `CookedCompoundBlob` / `encode_cooked_hulls` / `decode_cooked_hulls`: versioned `BARYXVHC` v1 little-endian binary cache with trailing 32-byte BLAKE3 integrity checksum and zero-panic bounded fallible decoding.
+- `CookedCompoundBlob` / `encode_cooked_hulls` / `decode_cooked_hulls`: versioned `BARYXVHC` v1 little-endian binary cache with trailing 32-byte BLAKE3 integrity checksum, safe-default `BinaryLimits` (`decode_with_limits` / `from_bytes_with_limits` / `decode_bytes_with_limits` / `decode_cooked_hulls_with_budget`, plus `*_unchecked` for trusted assets), and zero-panic bounded fallible decoding.
 - `sanitize_mesh`: deterministic `O(N log N)` spatial-grid vertex welding, degenerate/duplicate triangle removal, and boundary/non-manifold/T-junction diagnostics (`MeshDiagnostics`).
+
+## Direct mesh cutting (`DecomposeMode::MeshCut`)
+
+Set `VhacdParams { mode: DecomposeMode::MeshCut, ..Default::default() }` for CoACD-style direct
+3D surface decomposition without voxel staircase artifacts:
+
+- **When to choose `MeshCut` vs `Voxel`**: prefer `MeshCut` for thin architectural shells, sharp
+  hard-surface cutouts, doorways, or meshes where preserving original surface planes matters;
+  prefer `Voxel` (the default) for heavily non-manifold/self-intersecting game art or when
+  `FillMode::RaycastParity` repair of pinholes is needed.
+- **Deterministic MCTS lookahead**: evaluates candidate cutting planes with boundary-preserving
+  two-sided Hausdorff / `Rv` concavity (`hausdorff_threshold`) and bounded deterministic
+  SplitMix64 MCTS lookahead (`mcts_iterations`, `mcts_max_depth`), producing bit-identical hulls
+  across platforms.
+- **Output metadata**: `MeshCut` skips grid rasterization (`voxel_count = 0`,
+  `grid_dims = [0, 0, 0]`, `voxel_size = 0.0`) and reports worst-part normalized concavity in
+  `total_concavity`, while still enforcing `max_convex_hulls`, `max_vertices_per_hull`, and
+  `enforce_fast_sat_tier`.
+
+## Safe-default `BinaryLimits` on `CookedCompoundBlob`
+
+All untrusted `CookedCompoundBlob` decode entry points (`decode`, `decode_bytes`, `from_bytes`,
+`decode_cooked_hulls`) apply `BinaryLimits::default()` via cumulative `BinaryBudget` charging
+across `TotalBytes`, `Shapes` (hulls), `Vertices`, and triangulated polygon `Triangles` **before**
+allocating per-hull buffers:
+
+- Use `decode_with_limits` / `from_bytes_with_limits` / `decode_bytes_with_limits` (or
+  `decode_cooked_hulls_with_budget` across multiple archives) to customize ceilings.
+- Use `decode_unchecked` / `from_bytes_unchecked` / `decode_bytes_unchecked` only for trusted
+  local assets (wire structure, BLAKE3 checksum, and topology validation remain active).
+- Overruns return `PhysicsError::BinaryLimitExceeded { kind, limit, requested }`.
 
 Fast SAT requires at most 128 vertices, 128 faces and 128 undirected edges.
 With `enforce_fast_sat_tier: true` (the default), every cooked hull is simplified
@@ -96,5 +127,18 @@ counts above 64 are pre-clustered spatially rather than failing.
 - `NonFinite` covers NaN or infinite coordinates and parameters.
 - `InvalidParameter` covers out-of-range settings and invalid indices.
 - `CapacityExceeded` covers input vertex/triangle and grid budget overruns.
+- `BinaryLimitExceeded` covers `CookedCompoundBlob` resource limit overruns (`max_total_bytes`,
+  `max_shapes`, `max_vertices`, `max_triangles`).
+- `BinarySchema` / `BinaryChecksum` / `BinaryMalformed` cover invalid `BARYXVHC` headers,
+  tampered BLAKE3 digests, and truncated or inconsistent binary payloads.
 - `DegenerateShape` covers empty input, meshes where zero valid triangles
   survive, flat solid bounds, and meshes that cannot form any cookable volume.
+
+## Cargo features
+
+| Feature | Effect |
+| --- | --- |
+| `std` (default) | Enable native runtime SIMD detection and standard library support. |
+| `glam` | Provide component conversions at the math boundary. |
+| `bytemuck` | Implement `Pod` and `Zeroable` for supported plain data types. |
+| `serde` | Enable `no_std` zero-allocation `Serialize`/`Deserialize` on math types. |

@@ -1,7 +1,7 @@
 //! Convex hull of two balls and its analytic moments of revolution.
 use crate::{
     Capsule3d, ConvexSupport3d, MassProperties3d, Shape3d, Sphere3d, perpendicular,
-    precision::{Vector64, wide},
+    precision::{narrow, unit, wide},
 };
 use baryx_foundation::{
     error::PhysicsError,
@@ -69,7 +69,7 @@ impl TaperedCapsule3d {
             return Some(Shape3d::Capsule(Capsule3d { a, b, radius: ra }));
         }
         let dr = rb as f64 - ra as f64;
-        if (wide(b) - wide(a)).norm2() <= dr * dr {
+        if (wide(b) - wide(a)).length_squared() <= dr * dr {
             let (center, radius) = if ra > rb { (a, ra) } else { (b, rb) };
             return Some(Shape3d::Sphere(Sphere3d { center, radius }));
         }
@@ -79,7 +79,7 @@ impl TaperedCapsule3d {
     // optimum the outward normal has fixed axial component -dr / length.
     pub(crate) fn project(self, p: Vec3) -> (Vec3, Vec3, bool) {
         let (q, n, inside) = self.project_wide(wide(p));
-        (q.narrow(), n, inside)
+        (narrow(q), n, inside)
     }
     pub(crate) fn project_wide(self, p: DVec3) -> (DVec3, Vec3, bool) {
         let a = wide(self.a);
@@ -100,17 +100,17 @@ impl TaperedCapsule3d {
         };
         let r = self.radius_a as f64 + dr * t;
         let delta = w - v * t;
-        let n = if delta.norm2() > 0. && (t == 0. || t == 1.) {
+        let n = if delta.length_squared() > 0. && (t == 0. || t == 1.) {
             delta.normalize_or_zero()
         } else if l <= dr.abs() {
             DVec3::Y
         } else if t > 0. && t < 1. {
             let k = dr / l;
             let radial = w - u * y;
-            let axis = if radial.norm2() > 0. {
+            let axis = if radial.length_squared() > 0. {
                 radial.normalize_or_zero()
             } else {
-                wide(perpendicular(u.narrow()))
+                wide(perpendicular(narrow(u)))
             };
             axis * sqrt_f64(1. - k * k) - u * k
         } else if t == 0. {
@@ -118,7 +118,11 @@ impl TaperedCapsule3d {
         } else {
             u
         };
-        (a + v * t + n * r, n.narrow(), delta.norm2() <= r * r)
+        (
+            a + v * t + n * r,
+            narrow(n),
+            delta.length_squared() <= r * r,
+        )
     }
     pub(crate) fn moments(self) -> [f64; 4] {
         let l = (wide(self.b) - wide(self.a)).length();
@@ -164,7 +168,7 @@ impl TaperedCapsule3d {
         let diag = |x: f64| (cross * (1. - x * x) + rho * polar * x * x) as f32;
         MassProperties3d::new(
             (v * rho) as f32,
-            center.narrow(),
+            narrow(center),
             SymMat3 {
                 xx: diag(u.x),
                 yy: diag(u.y),
@@ -189,7 +193,7 @@ impl TaperedCapsule3d {
         if r == margin {
             center
         } else {
-            center + d.unit() * (r - margin)
+            center + unit(d) * (r - margin)
         }
     }
 }

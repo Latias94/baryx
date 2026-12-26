@@ -4,7 +4,7 @@ use crate::VhacdOutput;
 use alloc::vec::Vec;
 use baryx_foundation::{
     BinaryLimitKind,
-    binary::{BinaryLimits, BinaryReader, BinaryWriter, check_limit},
+    binary::{BinaryBudget, BinaryLimits, BinaryReader, BinaryWriter},
     error::PhysicsError::{
         self, BinaryChecksum, BinaryMalformed, BinarySchema, CapacityExceeded, DegenerateShape,
         NonFinite,
@@ -259,11 +259,20 @@ pub fn decode_cooked_hulls_with_limits(
     bytes: &[u8],
     limits: BinaryLimits,
 ) -> Result<VhacdOutput, PhysicsError> {
-    check_limit(
-        BinaryLimitKind::TotalBytes,
-        bytes.len(),
-        limits.max_total_bytes,
-    )?;
+    let mut budget = BinaryBudget::new(limits);
+    decode_cooked_hulls_with_budget(bytes, &mut budget)
+}
+
+/// Validates and decodes `BARYXVHC` v1 bytes while charging `TotalBytes`, `Shapes`,
+/// `Vertices`, and `Triangles` cumulatively against `budget`.
+///
+/// # Errors
+/// See [`decode_cooked_hulls`].
+pub fn decode_cooked_hulls_with_budget(
+    bytes: &[u8],
+    budget: &mut BinaryBudget,
+) -> Result<VhacdOutput, PhysicsError> {
+    budget.charge(BinaryLimitKind::TotalBytes, bytes.len())?;
     if bytes.len() < 8 {
         return Err(BinaryMalformed);
     }
@@ -304,7 +313,7 @@ pub fn decode_cooked_hulls_with_limits(
     if hull_count == 0 {
         return Err(BinaryMalformed);
     }
-    check_limit(BinaryLimitKind::Shapes, hull_count, limits.max_shapes)?;
+    budget.charge(BinaryLimitKind::Shapes, hull_count)?;
     // A tetrahedron is the smallest legal record. Reject impossible counts
     // even for trusted callers before allocating the outer vector.
     const MIN_RECORD: usize = 16 + 4 * 12 + 4 * 2 + 12 * 2;
@@ -327,8 +336,6 @@ pub fn decode_cooked_hulls_with_limits(
         .try_reserve(hull_count)
         .map_err(|_| CapacityExceeded)?;
 
-    let mut vertices_used = 0usize;
-    let mut triangles_used = 0usize;
     for _ in 0..hull_count {
         if r.remaining() < 16 {
             return Err(BinaryMalformed);
@@ -341,25 +348,13 @@ pub fn decode_cooked_hulls_with_limits(
         let f_count = r.u32()? as usize;
         let idx_count = r.u32()? as usize;
 
-        vertices_used = vertices_used.checked_add(v_count).ok_or(CapacityExceeded)?;
-        check_limit(
-            BinaryLimitKind::Vertices,
-            vertices_used,
-            limits.max_vertices,
-        )?;
+        budget.charge(BinaryLimitKind::Vertices, v_count)?;
         // Each polygon with k vertices triangulates to k-2 triangles.
         // The topology verifier independently checks each loop and the sum.
         let triangles = idx_count
             .checked_sub(f_count.checked_mul(2).ok_or(CapacityExceeded)?)
             .ok_or(BinaryMalformed)?;
-        triangles_used = triangles_used
-            .checked_add(triangles)
-            .ok_or(CapacityExceeded)?;
-        check_limit(
-            BinaryLimitKind::Triangles,
-            triangles_used,
-            limits.max_triangles,
-        )?;
+        budget.charge(BinaryLimitKind::Triangles, triangles)?;
         if [v_count, f_count, idx_count]
             .into_iter()
             .any(|n| n > u16::MAX as usize)

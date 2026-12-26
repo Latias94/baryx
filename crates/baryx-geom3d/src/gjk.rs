@@ -2,7 +2,7 @@
 use crate::{
     Box3d, Capsule3d, ConvexHull3d, CustomConvexShape3d, Cylinder3d, FeatureId3d, Manifold3d,
     Shape3d, Sphere3d, perpendicular,
-    precision::{Vector64, wide},
+    precision::{narrow, unit, wide},
     unit_or, valid_tf,
 };
 use baryx_foundation::{
@@ -186,10 +186,10 @@ impl Pair<'_> {
         let mut exhausted = true;
         for _ in 0..40 {
             let v = wide(closest.p);
-            let d2 = v.norm2();
+            let d2 = v.length_squared();
             let scale2 = simplex.v[..simplex.n]
                 .iter()
-                .map(|s| wide(s.p).norm2())
+                .map(|s| wide(s.p).length_squared())
                 .fold(0.0, max_f64);
             let tol2 = (32.0 * f64::EPSILON) * (32.0 * f64::EPSILON) * scale2;
             if d2 <= tol2 || simplex.n == 4 {
@@ -219,7 +219,7 @@ impl Pair<'_> {
             simplex.v[simplex.n] = next;
             simplex.n += 1;
             let next_closest = simplex.reduce();
-            let next_d2 = wide(next_closest.p).norm2();
+            let next_d2 = wide(next_closest.p).length_squared();
             if next_closest.p == Vec3::ZERO || simplex.n == 4 {
                 closest = next_closest;
                 closest.p = Vec3::ZERO;
@@ -238,10 +238,10 @@ impl Pair<'_> {
             closest = next_closest;
         }
         if exhausted {
-            let d2 = wide(closest.p).norm2();
+            let d2 = wide(closest.p).length_squared();
             let scale2 = simplex.v[..simplex.n]
                 .iter()
-                .map(|s| wide(s.p).norm2())
+                .map(|s| wide(s.p).length_squared())
                 .fold(0.0, max_f64);
             let tol2 = (32.0 * f64::EPSILON) * (32.0 * f64::EPSILON) * scale2;
             if d2 <= tol2 || last_lower <= tol2 {
@@ -258,12 +258,12 @@ struct Simplex {
 }
 fn tetra_weights(p: [Vec3; 4]) -> Option<[f64; 4]> {
     let [a, b, c, d] = p.map(wide);
-    let (u, v, w) = (b.sub(a), c.sub(a), d.sub(a));
+    let (u, v, w) = ((b - a), (c - a), (d - a));
     let det = u.dot(v.cross(w));
     // Normalize by the individual edge lengths. A long axis alone says
     // nothing about coplanarity. Compute each signed sub-volume directly.
     let eps = 32.0 * f64::EPSILON;
-    if det * det <= eps * eps * u.norm2() * v.norm2() * w.norm2() {
+    if det * det <= eps * eps * u.length_squared() * v.length_squared() * w.length_squared() {
         return None;
     }
     let cd = c.cross(d);
@@ -294,7 +294,7 @@ impl Simplex {
     // region and give the same interpolation weights for both surface witnesses.
     fn reduce(&mut self) -> Vertex {
         let mut best = self.v[0];
-        let mut best_d2 = wide(best.p).norm2();
+        let mut best_d2 = wide(best.p).length_squared();
         let mut kept = *self;
         kept.n = 1;
         for mask in 1..(1 << self.n) {
@@ -307,25 +307,25 @@ impl Simplex {
             }
             let p = sub.v.map(|v| v.p);
             let [a, b, c, _] = p.map(wide);
-            let u = b.sub(a);
-            let v = c.sub(a);
+            let u = b - a;
+            let v = c - a;
             let (p, weights) = match sub.n {
                 1 => (a, [1.0, 0.0, 0.0, 0.0]),
                 2 => {
-                    let t = -a.dot(u) / u.norm2();
+                    let t = -a.dot(u) / u.length_squared();
                     // Project perpendicular to the line directly: summing nearly
                     // cancelling endpoints can leave a spurious axial component.
                     (
-                        u.cross(a.cross(u)).scale(1.0 / u.norm2()),
+                        (u.cross(a.cross(u)) * (1.0 / u.length_squared())),
                         [1.0 - t, t, 0.0, 0.0],
                     )
                 }
                 3 => {
                     let n = u.cross(v);
-                    let d = n.norm2();
+                    let d = n.length_squared();
                     let x = v.cross(a).dot(n) / d;
                     let y = a.cross(u).dot(n) / d;
-                    (n.scale(n.dot(a) / d), [1.0 - x - y, x, y, 0.0])
+                    ((n * (n.dot(a) / d)), [1.0 - x - y, x, y, 0.0])
                 }
                 _ => {
                     let Some(w) = tetra_weights(p) else { continue };
@@ -340,14 +340,14 @@ impl Simplex {
                     .iter()
                     .zip(weights)
                     .take(sub.n)
-                    .fold(DVec3::ZERO, |sum, (s, w)| sum.add(wide(field(s)).scale(w)))
+                    .fold(DVec3::ZERO, |sum, (s, w)| sum + (wide(field(s)) * w))
             };
-            if p.norm2() < best_d2 {
-                best_d2 = p.norm2();
+            if p.length_squared() < best_d2 {
+                best_d2 = p.length_squared();
                 best = Vertex {
-                    p: p.narrow(),
-                    a: interpolate(|s| s.a).narrow(),
-                    b: interpolate(|s| s.b).narrow(),
+                    p: narrow(p),
+                    a: narrow(interpolate(|s| s.a)),
+                    b: narrow(interpolate(|s| s.b)),
                 };
                 kept = sub
             }
@@ -411,11 +411,11 @@ struct Face {
 impl Face {
     fn build(v: &[Vertex], mut ids: [usize; 3], inside: Vec3) -> Option<Self> {
         let [a, b, c] = ids.map(|i| v[i].p);
-        let mut n = wide(b).sub(wide(a)).cross(wide(c).sub(wide(a))).unit();
+        let mut n = unit((wide(b) - wide(a)).cross(wide(c) - wide(a)));
         if n == Vec3::ZERO {
             return None;
         }
-        if wide(n).dot(wide(inside).sub(wide(a))) > 0.0 {
+        if wide(n).dot(wide(inside) - wide(a)) > 0.0 {
             n = -n;
             ids.swap(0, 1);
         }
@@ -508,22 +508,26 @@ fn affine_normal(pair: &Pair<'_>) -> Option<Vec3> {
     let mut line = DVec3::ZERO;
     for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
         let d = chord(axis)?;
-        if d.norm2() > line.norm2() {
+        if d.length_squared() > line.length_squared() {
             line = d;
         }
     }
     if line == DVec3::ZERO {
         return Some(Vec3::X);
     }
-    let u = perpendicular(line.unit());
-    let v = line.cross(wide(u)).unit();
+    let u = perpendicular(unit(line));
+    let v = unit(line.cross(wide(u)));
     let a = line.cross(chord(u)?);
     let b = line.cross(chord(v)?);
-    let normal = if a.norm2() > b.norm2() { a } else { b };
+    let normal = if a.length_squared() > b.length_squared() {
+        a
+    } else {
+        b
+    };
     Some(if normal == DVec3::ZERO {
         u
     } else {
-        normal.unit()
+        unit(normal)
     })
 }
 // For lower-dimensional cores or an ill-conditioned seed, bound penetration
@@ -541,7 +545,7 @@ fn support_depth(pair: &Pair<'_>, mut s: Simplex) -> Option<(Vec3, Vertex)> {
     };
     if coplanar(pair.sample(plane)?) && coplanar(pair.sample(-plane)?) {
         let contact = s.reduce();
-        let mid = (wide(contact.a) + wide(contact.b)).scale(0.5).narrow();
+        let mid = narrow((wide(contact.a) + wide(contact.b)) * 0.5);
         return Some((
             plane,
             Vertex {
@@ -580,13 +584,13 @@ fn support_depth(pair: &Pair<'_>, mut s: Simplex) -> Option<(Vec3, Vertex)> {
     // Project an interior overlap point from the GJK simplex onto both support planes
     // so the returned witnesses are collinear along `n` (zero phantom transverse torque).
     let overlap = s.reduce();
-    let mid = wide(overlap.a).add(wide(overlap.b)).scale(0.5);
+    let mid = (wide(overlap.a) + wide(overlap.b)) * 0.5;
     let wn = wide(n);
-    let perp = mid.sub(wn.scale(mid.dot(wn)));
+    let perp = mid - (wn * mid.dot(wn));
     let ha = wn.dot(wide(raw.a));
     let hb = wn.dot(wide(raw.b));
-    let wa = perp.add(wn.scale(ha)).narrow();
-    let wb = perp.add(wn.scale(hb)).narrow();
+    let wa = narrow(perp + (wn * ha));
+    let wb = narrow(perp + (wn * hb));
     Some((
         n,
         Vertex {

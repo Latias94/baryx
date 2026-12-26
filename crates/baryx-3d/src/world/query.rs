@@ -110,7 +110,7 @@ impl Chunks {
 /// [Self::exclude_bodies] returns [PhysicsError::CapacityExceeded] for more
 /// than four additional bodies. Queries reject unknown `body_types` bits with
 /// [PhysicsError::InvalidParameter]. Each valid bit is `1 << (body_type as u8)`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueryFilter3d {
     /// Bilateral layer masks.
     pub collision: CollisionFilter,

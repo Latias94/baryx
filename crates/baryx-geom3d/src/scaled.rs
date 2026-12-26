@@ -1,5 +1,5 @@
 //! Immutable local diagonal scaling. Baryx owns reflection and winding reversal.
-use crate::precision::{Vector64, sqrt};
+use crate::precision::{narrow, sqrt};
 use crate::{
     Box3d, Capsule3d, Cylinder3d, HalfSpace3d, HeightField3d, Manifold3d, MassProperties3d,
     Shape3d, ShapeCastHit3d, ShapeRayHit3d, Sphere3d, TriMesh3d, cast_shape_3d,
@@ -88,12 +88,12 @@ impl ScaledShape3d {
                     h.normal.y as f64 / scale.y as f64,
                     h.normal.z as f64 / scale.z as f64,
                 );
-                let len = sqrt(inv_t.norm2());
+                let len = sqrt(inv_t.length_squared());
                 if !len.is_finite() || len <= 0.0 {
                     return Err(DegenerateShape);
                 }
                 let offset = (h.offset as f64 / len) as f32;
-                let normal = inv_t.scale(1.0 / len).narrow();
+                let normal = narrow(inv_t * (1.0 / len));
                 Shape3d::HalfSpace(HalfSpace3d::try_new(normal, offset)?)
             }
             Shape3d::TaperedCapsule(c) if uniform(scale) => {

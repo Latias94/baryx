@@ -35,6 +35,17 @@
 //! assert_eq!(out.hulls.len(), roundtrip.hulls.len());
 //! # Ok::<(), baryx_foundation::error::PhysicsError>(())
 //! ```
+//!
+//! ## Cargo features
+//!
+//! | Feature | Effect |
+//! | --- | --- |
+//! | `std` (default) | Enable native runtime SIMD detection and standard library support. |
+//! | `glam` | Provide component conversions at the math boundary. |
+//! | `bytemuck` | Implement `Pod` and `Zeroable` for supported plain data types. |
+//! | `serde` | Enable `no_std` zero-allocation `Serialize`/`Deserialize` on math types. |
+//!
+//! [Guide](https://frankorz.com/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
 
 #![no_std]
 #![cfg_attr(docsrs, feature(doc_cfg))]
@@ -63,9 +74,11 @@ use alloc::vec::Vec;
 use baryx_foundation::{error::PhysicsError, math::Vec3};
 use baryx_geom3d::{ConvexHull3d, TriMesh3d};
 
+pub use baryx_foundation::binary::{BinaryBudget, BinaryLimits};
 pub use cache::{
     COOKED_COMPOUND_MAGIC, COOKED_COMPOUND_VERSION, CookedCompoundBlob, decode_cooked_hulls,
-    decode_cooked_hulls_unchecked, decode_cooked_hulls_with_limits, encode_cooked_hulls,
+    decode_cooked_hulls_unchecked, decode_cooked_hulls_with_budget,
+    decode_cooked_hulls_with_limits, encode_cooked_hulls,
 };
 pub use observer::{VhacdObserver, VhacdStage};
 pub use sanitize::{MeshDiagnostics, SanitizeParams, SanitizedMesh, sanitize_mesh};

@@ -3,7 +3,7 @@ use super::*;
 use ::core::f32::consts::PI;
 
 /// Radial explosion parameters for [`World3dCore::explode`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExplosionDesc3d<P = Vec3> {
     /// World-space explosion center.
     pub position: P,
@@ -24,10 +24,10 @@ pub struct ExplosionDesc3d<P = Vec3> {
 #[cfg(feature = "f64-world")]
 pub type ExplosionDesc3dF64 = ExplosionDesc3d<DVec3>;
 
-impl<P: WorldPos3> ExplosionDesc3d<P> {
+impl<P> ExplosionDesc3d<P> {
     /// Constructs an explosion descriptor with [`QueryFilter3d::ALL`] and static occlusion enabled.
     #[inline]
-    pub fn new(position: P, radius: f32, falloff: f32, impulse_per_area: f32) -> Self {
+    pub const fn new(position: P, radius: f32, falloff: f32, impulse_per_area: f32) -> Self {
         Self {
             position,
             radius,

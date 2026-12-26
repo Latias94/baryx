@@ -21,7 +21,7 @@ use motion::Motion;
 
 use crate::{
     BackFaceMode, HeightField3d, Manifold3d, Shape3d, ShapeQueryOptions3d,
-    manifold::collide_shapes_3d, precision::Vector64,
+    manifold::collide_shapes_3d, precision::narrow,
 };
 use baryx_foundation::{
     math::{DVec3, Quat, Transform3, Vec3},
@@ -382,7 +382,7 @@ pub fn visit_wide_cast_hits_3d_with_options(
         d,
         angular,
         Transform3 {
-            p: target.narrow(),
+            p: narrow(target),
             q,
         },
         1.,

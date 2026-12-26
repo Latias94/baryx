@@ -1,5 +1,5 @@
 //! Infinite geometry excluded from finite bounds trees.
-use crate::precision::{Vector64, wide};
+use crate::precision::{unit, wide};
 use baryx_foundation::{
     error::PhysicsError,
     math::{Vec3, abs_f32, flush_subnormal_f32},
@@ -19,7 +19,7 @@ impl HalfSpace3d {
             return Err(PhysicsError::NonFinite);
         }
         let plane = Self {
-            normal: wide(normal).unit(),
+            normal: unit(wide(normal)),
             offset: flush_subnormal_f32(offset),
         };
         plane.validate()?;

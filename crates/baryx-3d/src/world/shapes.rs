@@ -320,6 +320,29 @@ impl<P: WorldPos3> World3dCore<P> {
         self.solver.invalidate_plan();
         Ok(())
     }
+    /// Update a shape's conveyor tangent speed (`m/s`) in place without detaching or resetting
+    /// warm-start caches, and wake dependent bodies.
+    ///
+    /// # Errors
+    /// - [`PhysicsError::InvalidHandle`] if `id` is not a live shape handle.
+    /// - [`PhysicsError::NonFinite`] if `tangent_speed` is `NaN` or infinite, or the owning body
+    ///   is quarantined.
+    /// - [`PhysicsError::CapacityExceeded`] if waking dependent sleeping islands exceeds reserved
+    ///   rollback capacity.
+    pub fn set_shape_tangent_speed(&mut self, id: ShapeId, tangent_speed: f32) -> Res {
+        let shape = self.s.shape(id)?;
+        let owner = shape.owner;
+        let mut d = shape.data().clone();
+        d.tangent_speed = tangent_speed;
+        validate_shape(&mut d, self.s.editable(owner)?.body_type())?;
+        self.preflight_body(owner)?;
+        self.plan_dependents(owner)?;
+        self.wake_body(owner)?;
+        self.wake_dependents(owner)?;
+        self.shape_mut(id)?.desc = Some(d);
+        self.solver.invalidate_plan();
+        Ok(())
+    }
     /// Set volumetric density and recompute inertia.
     pub fn set_shape_density(&mut self, id: ShapeId, v: f32) -> Res {
         self.edit(id, |d| d.density = v)
@@ -401,9 +424,20 @@ impl<P: WorldPos3> World3dCore<P> {
     }
 
     /// Locally modifies a rectangular window of [`HeightField3d`] (or `Scaled(HeightField3d)`)
-    /// sample heights in place (copy-on-write for rollback snapshots), refits affected BVH4
-    /// bounds, refreshes broadphase proxies, and wakes sleeping dynamic bodies overlapping the
-    /// modified region.
+    /// sample heights (`m` in local unscaled height units) in place (copy-on-write for rollback
+    /// snapshots), refits affected BVH4 bounds, refreshes broadphase proxies, and wakes sleeping
+    /// dynamic bodies overlapping the modified region.
+    ///
+    /// # Errors
+    /// - [`PhysicsError::InvalidHandle`] if `shape_id` is not a live shape handle or its owner
+    ///   body is not editable.
+    /// - [`PhysicsError::InvalidParameter`] if `shape_id` does not reference a heightfield (or
+    ///   scaled heightfield), if `(start_row, start_col, rows, cols)` is out of bounds, or if
+    ///   `heights.len() != (rows * cols) as usize`.
+    /// - [`PhysicsError::NonFinite`] if any sample height is `NaN` or infinite, if transformed
+    ///   bounds overflow, or if the owning body is quarantined.
+    /// - [`PhysicsError::CapacityExceeded`] if waking overlapping sleeping islands or updating
+    ///   broadphase proxies exceeds reserved rollback capacity.
     pub fn modify_heightfield_samples(
         &mut self,
         shape_id: ShapeId,
@@ -460,6 +494,16 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Locally modifies solid/empty occupancy of [`VoxelGrid3d`] (or `Scaled(VoxelGrid3d)`) cells
     /// in place (copy-on-write for rollback snapshots), refits affected BVH4 blocks, refreshes
     /// broadphase proxies, and wakes sleeping dynamic bodies overlapping each modified cluster.
+    ///
+    /// # Errors
+    /// - [`PhysicsError::InvalidHandle`] if `shape_id` is not a live shape handle or its owner
+    ///   body is not editable.
+    /// - [`PhysicsError::InvalidParameter`] if `shape_id` does not reference a voxel grid (or
+    ///   scaled voxel grid), or if any `[x, y, z]` coordinate in `edits` is out of bounds.
+    /// - [`PhysicsError::NonFinite`] if transformed bounds overflow or the owning body is
+    ///   quarantined.
+    /// - [`PhysicsError::CapacityExceeded`] if waking overlapping sleeping islands or updating
+    ///   broadphase proxies exceeds reserved rollback capacity.
     pub fn modify_voxel_cells(&mut self, shape_id: ShapeId, edits: &[([u32; 3], bool)]) -> Res {
         let sh = self.s.shape(shape_id)?;
         let owner = sh.owner;

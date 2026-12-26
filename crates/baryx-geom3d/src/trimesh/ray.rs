@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     BackFaceMode,
-    precision::{Vector64, rotate, wide},
+    precision::{rotate, wide},
     unit_or, valid_tf,
 };
 use baryx_foundation::{
@@ -65,9 +65,9 @@ impl TriMesh3d {
         }
         let inv = tf.q.conjugate();
         let (o, d) = if tf.q == Transform3::IDENTITY.q {
-            (origin.sub(wide(tf.p)), wide(dir))
+            ((origin - wide(tf.p)), wide(dir))
         } else {
-            (rotate(inv, origin.sub(wide(tf.p))), rotate(inv, wide(dir)))
+            (rotate(inv, origin - wide(tf.p)), rotate(inv, wide(dir)))
         };
         let (t, n, i, back) = self.closest_local_with_mode(o, d, limit, back_face_mode, mode)?;
         Some((
@@ -137,7 +137,7 @@ impl Cast<'_> {
         let j = (k + 2) % 3;
         let d = [self.dir.x, self.dir.y, self.dir.z];
         let [a, b, c] = vertices.map(|v| {
-            let v = wide(v).sub(self.origin);
+            let v = wide(v) - self.origin;
             let p = [v.x, v.y, v.z];
             [p[i] * d[k] - p[k] * d[i], p[j] * d[k] - p[k] * d[j], p[k]]
         });

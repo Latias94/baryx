@@ -1,11 +1,20 @@
 use super::*;
 
 impl<P: WorldPos3> World3dCore<P> {
-    /// Register an immutable cubic Hermite spline path for use with [`PathConstraint3d`].
+    /// Register an immutable cubic Hermite spline path (control points in `m`) for use with
+    /// [`PathConstraint3d`].
+    ///
+    /// # Errors
+    /// - [`PhysicsError::CapacityExceeded`] if the path ID pool or backing registry cannot grow.
     pub fn register_path(&mut self, path: Arc<PathConstraintPathHermite3d>) -> Res<PathId> {
         Arc::make_mut(&mut self.s.paths).register(path)
     }
     /// Unregister a spline path that is no longer referenced by any live joint.
+    ///
+    /// # Errors
+    /// - [`PhysicsError::InvalidHandle`] if `id` is not a currently registered path handle.
+    /// - [`PhysicsError::InvalidParameter`] if any live awake or sleeping [`JointKind3d::Path`]
+    ///   joint still references `id`.
     pub fn unregister_path(&mut self, id: PathId) -> Res {
         if self.s.paths.get(id).is_none() {
             return Err(BAD);
@@ -32,8 +41,19 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn path(&self, id: PathId) -> Option<&Arc<PathConstraintPathHermite3d>> {
         self.s.paths.get(id)
     }
-    /// Update the along-path motor on a live [`JointKind3d::Path`] joint without resetting its
-    /// perpendicular rail warm starts or current path fraction.
+    /// Update the along-path motor (`target_speed` in `m/s`, `max_force` in `N`, `frequency` in
+    /// `Hz`) on a live [`JointKind3d::Path`] joint without resetting its perpendicular rail warm
+    /// starts or current path fraction.
+    ///
+    /// # Errors
+    /// - [`PhysicsError::InvalidHandle`] if `id` is not a live joint handle or its path handle is
+    ///   missing.
+    /// - [`PhysicsError::InvalidParameter`] if `id` is not a [`JointKind3d::Path`] joint or the
+    ///   new motor parameters (such as negative `max_force`, non-positive `frequency`, or
+    ///   out-of-range `target_fraction`) fail validation against the registered path.
+    /// - [`PhysicsError::NonFinite`] if any motor parameter is `NaN` or infinite.
+    /// - [`PhysicsError::CapacityExceeded`] if waking either connected sleeping island exceeds
+    ///   reserved rollback capacity.
     pub fn set_path_motor(&mut self, id: JointId, motor: Option<PathMotor3d>) -> Res {
         let mut d = *self.joint_desc(id).ok_or(BAD)?;
         let JointKind3d::Path(pc) = &mut d.kind else {

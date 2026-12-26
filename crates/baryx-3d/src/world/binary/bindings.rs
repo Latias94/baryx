@@ -46,9 +46,10 @@ pub(super) fn encode<P: WorldPos3>(w: &mut BinaryWriter<'_>, s: &State<P>) -> Re
 }
 pub(super) fn decode<P: WorldPos3>(
     r: &mut BinaryReader<'_>,
-    l: BinaryLimits,
+    budget: &mut BinaryBudget,
     s: &mut State<P>,
 ) -> Res {
+    let l = budget.limits();
     let mut last = None;
     for _ in 0..records(r, l.max_bodies.saturating_mul(l.max_bodies), 16)? {
         let pair = (body(r)?, body(r)?);
@@ -65,6 +66,7 @@ pub(super) fn decode<P: WorldPos3>(
     }
     let mut bindings = compound::Bindings::default();
     let mut bound = alloc::collections::BTreeSet::new();
+    let mut compound_slots = 0usize;
     for _ in 0..r.limited_records(BinaryLimitKind::Shapes, l.max_shapes, 28)? {
         let handle = CompoundHandle3d {
             body: body(r)?,
@@ -77,7 +79,12 @@ pub(super) fn decode<P: WorldPos3>(
             .filter(|x| x.handle.body == handle.body)
             .map_or(0, |x| x.handle.ordinal.saturating_add(1));
         check(handle.ordinal == ordinal && bindings.0.last().is_none_or(|x| x.handle < handle))?;
-        let ids = pool_read(r, BinaryLimitKind::Shapes, l.max_shapes)?;
+        let ids = pool_read_cumulative(
+            r,
+            &mut compound_slots,
+            l.max_shapes,
+            BinaryLimitKind::Shapes,
+        )?;
         let mut shapes = vec_reserve(ids.high_water_mark())?;
         for &g in ids.generations() {
             let id = shape_id(r)?;

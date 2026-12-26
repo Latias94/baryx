@@ -1106,3 +1106,595 @@ fn usize_max_min_parallel_color_constraints_round_trips() {
     b.encode_binary_state(&mut again).unwrap();
     assert_eq!(saved, again);
 }
+
+#[test]
+fn cumulative_budget_blocks_shape_geometry_amplification() {
+    use baryx_foundation::BinaryLimitKind;
+
+    // 1. N small distinct ConvexHulls (each 8 verts, 12 triangulated quad faces).
+    {
+        let mut w = World3d::new();
+        let host = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        for i in 0..6 {
+            let half = Vec3::new(0.5 + i as f32 * 0.05, 0.5, 0.5);
+            let hull = Arc::new(ConvexHull3d::from_box(half).unwrap());
+            w.attach_shape(host, ShapeDesc3d::new(Shape3d::ConvexHull(hull)))
+                .unwrap();
+        }
+        let mut bytes = Vec::new();
+        w.encode_binary_state(&mut bytes).unwrap();
+
+        let exact = BinaryLimits {
+            max_vertices: 48,
+            max_triangles: 72,
+            ..BinaryLimits::default()
+        };
+        World3d::new()
+            .decode_binary_state_with_limits(&bytes, exact)
+            .unwrap();
+        assert_eq!(
+            World3d::new().decode_binary_state_with_limits(
+                &bytes,
+                BinaryLimits {
+                    max_vertices: 47,
+                    ..exact
+                }
+            ),
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Vertices,
+                limit: 47,
+                requested: 48,
+            })
+        );
+        assert_eq!(
+            World3d::new().decode_binary_state_with_limits(
+                &bytes,
+                BinaryLimits {
+                    max_triangles: 71,
+                    ..exact
+                }
+            ),
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Triangles,
+                limit: 71,
+                requested: 72,
+            })
+        );
+    }
+
+    // 2. 10 distinct small TriMeshes (each 4 verts, 2 tris -> 40 verts, 20 tris).
+    //    Also confirms >= 9 TriMeshes decode cleanly under default `max_sections = 64`.
+    {
+        let mut w = World3d::new();
+        let host = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        for i in 0..10 {
+            let x = i as f32 * 2.0;
+            let mesh = Arc::new(
+                TriMesh3d::try_new(
+                    vec![
+                        Vec3::new(x, 0.0, 0.0),
+                        Vec3::new(x + 1.0, 0.0, 0.0),
+                        Vec3::new(x + 1.0, 0.0, 1.0),
+                        Vec3::new(x, 0.0, 1.0),
+                    ],
+                    vec![[0, 2, 1], [0, 3, 2]],
+                )
+                .unwrap(),
+            );
+            w.attach_shape(host, ShapeDesc3d::new(Shape3d::TriMesh(mesh)))
+                .unwrap();
+        }
+        let mut bytes = Vec::new();
+        w.encode_binary_state(&mut bytes).unwrap();
+
+        World3d::new().decode_binary_state(&bytes).unwrap();
+        let exact = BinaryLimits {
+            max_vertices: 40,
+            max_triangles: 20,
+            ..BinaryLimits::default()
+        };
+        World3d::new()
+            .decode_binary_state_with_limits(&bytes, exact)
+            .unwrap();
+        assert_eq!(
+            World3d::new().decode_binary_state_with_limits(
+                &bytes,
+                BinaryLimits {
+                    max_vertices: 39,
+                    ..exact
+                }
+            ),
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Vertices,
+                limit: 39,
+                requested: 40,
+            })
+        );
+        assert_eq!(
+            World3d::new().decode_binary_state_with_limits(
+                &bytes,
+                BinaryLimits {
+                    max_triangles: 19,
+                    ..exact
+                }
+            ),
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Triangles,
+                limit: 19,
+                requested: 20,
+            })
+        );
+    }
+
+    // 3. 6 distinct small HeightFields (each 3x3 -> 9 samples, 4 cells -> 54 verts, 24 tris).
+    {
+        let mut w = World3d::new();
+        let host = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        for i in 0..6 {
+            let hf = Arc::new(
+                HeightField3d::try_new(3, 3, Vec3::splat(1.0), vec![i as f32 * 0.1; 9], None, None)
+                    .unwrap(),
+            );
+            w.attach_shape(host, ShapeDesc3d::new(Shape3d::HeightField(hf)))
+                .unwrap();
+        }
+        let mut bytes = Vec::new();
+        w.encode_binary_state(&mut bytes).unwrap();
+
+        let exact = BinaryLimits {
+            max_vertices: 54,
+            max_triangles: 24,
+            ..BinaryLimits::default()
+        };
+        World3d::new()
+            .decode_binary_state_with_limits(&bytes, exact)
+            .unwrap();
+        assert_eq!(
+            World3d::new().decode_binary_state_with_limits(
+                &bytes,
+                BinaryLimits {
+                    max_vertices: 53,
+                    ..exact
+                }
+            ),
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Vertices,
+                limit: 53,
+                requested: 54,
+            })
+        );
+        assert_eq!(
+            World3d::new().decode_binary_state_with_limits(
+                &bytes,
+                BinaryLimits {
+                    max_triangles: 23,
+                    ..exact
+                }
+            ),
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Triangles,
+                limit: 23,
+                requested: 24,
+            })
+        );
+    }
+
+    // 4. 6 distinct small VoxelGrids (each 2x2x2 -> 8 cells -> 48 verts cumulative).
+    {
+        let mut w = World3d::new();
+        let host = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        for i in 0..6 {
+            let vg = Arc::new(
+                VoxelGrid3d::try_new([2, 2, 2], Vec3::splat(1.0), vec![1u8 << (i % 7)], None)
+                    .unwrap(),
+            );
+            w.attach_shape(host, ShapeDesc3d::new(Shape3d::Voxels(vg)))
+                .unwrap();
+        }
+        let mut bytes = Vec::new();
+        w.encode_binary_state(&mut bytes).unwrap();
+
+        let exact = BinaryLimits {
+            max_vertices: 48,
+            ..BinaryLimits::default()
+        };
+        World3d::new()
+            .decode_binary_state_with_limits(&bytes, exact)
+            .unwrap();
+        assert_eq!(
+            World3d::new().decode_binary_state_with_limits(
+                &bytes,
+                BinaryLimits {
+                    max_vertices: 47,
+                    ..exact
+                }
+            ),
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Vertices,
+                limit: 47,
+                requested: 48,
+            })
+        );
+    }
+
+    // 5. Cross-feature cumulative Vertices across shapes + registered spline paths.
+    {
+        let mut w = World3d::new();
+        let host = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        let mesh = Arc::new(
+            TriMesh3d::try_new(
+                vec![Vec3::ZERO, Vec3::X, Vec3::new(1.0, 0.0, 1.0), Vec3::Z],
+                vec![[0, 2, 1], [0, 3, 2]],
+            )
+            .unwrap(),
+        );
+        w.attach_shape(host, ShapeDesc3d::new(Shape3d::TriMesh(mesh)))
+            .unwrap();
+        let path = Arc::new(
+            PathConstraintPathHermite3d::try_new(
+                vec![
+                    PathHermitePoint3d::new(Vec3::ZERO, Vec3::X, Vec3::Y),
+                    PathHermitePoint3d::new(Vec3::X, Vec3::X, Vec3::Y),
+                    PathHermitePoint3d::new(Vec3::X * 2.0, Vec3::X, Vec3::Y),
+                ],
+                false,
+            )
+            .unwrap(),
+        );
+        w.register_path(path.clone()).unwrap();
+        w.register_path(path).unwrap();
+        let mut bytes = Vec::new();
+        w.encode_binary_state(&mut bytes).unwrap();
+
+        // 4 mesh vertices + 2 * 3 path points = 10 cumulative vertices.
+        World3d::new()
+            .decode_binary_state_with_limits(
+                &bytes,
+                BinaryLimits {
+                    max_vertices: 10,
+                    ..BinaryLimits::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            World3d::new().decode_binary_state_with_limits(
+                &bytes,
+                BinaryLimits {
+                    max_vertices: 9,
+                    ..BinaryLimits::default()
+                },
+            ),
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Vertices,
+                limit: 9,
+                requested: 10,
+            })
+        );
+    }
+}
+
+#[test]
+fn cumulative_budget_blocks_compounds_chunks_and_articulations() {
+    use baryx_foundation::BinaryLimitKind;
+
+    // 1. Multiple compound bindings with retired child slots: 4 bodies * 3 child slots = 12
+    //    cumulative compound child slots, while `s.ids.shape` only has 4 live shapes!
+    {
+        let mut w = World3d::new();
+        for i in 0..4 {
+            let mut c = MutableCompoundShape3d::new();
+            let c0 = c.add_child(ball(), Transform3::IDENTITY, 1.0).unwrap();
+            let c1 = c
+                .add_child(
+                    cube(),
+                    Transform3 {
+                        p: Vec3::X * 2.0,
+                        q: Quat::IDENTITY,
+                    },
+                    1.0,
+                )
+                .unwrap();
+            let _c2 = c
+                .add_child(
+                    cube(),
+                    Transform3 {
+                        p: Vec3::X * 4.0,
+                        q: Quat::IDENTITY,
+                    },
+                    1.0,
+                )
+                .unwrap();
+            // Retire two slots so the compound pool has high-water mark 3 with only 1 live shape.
+            c.remove_child(c0).unwrap();
+            c.remove_child(c1).unwrap();
+            let host = w
+                .create_body(BodyDesc3d::static_at(Vec3::new(0.0, 0.0, i as f32 * 5.0)))
+                .unwrap();
+            w.attach_mutable_compound(host, &c).unwrap();
+        }
+        let mut bytes = Vec::new();
+        w.encode_binary_state(&mut bytes).unwrap();
+
+        World3d::new()
+            .decode_binary_state_with_limits(
+                &bytes,
+                BinaryLimits {
+                    max_shapes: 12,
+                    ..BinaryLimits::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            World3d::new().decode_binary_state_with_limits(
+                &bytes,
+                BinaryLimits {
+                    max_shapes: 11,
+                    ..BinaryLimits::default()
+                },
+            ),
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Shapes,
+                limit: 11,
+                requested: 12,
+            })
+        );
+    }
+
+    // 2. Multiple static chunks + queued chunk operations cumulatively charged against `max_shapes`.
+    {
+        let mut w = World3d::new();
+        let mesh = Arc::new(
+            TriMesh3d::try_new(vec![Vec3::ZERO, Vec3::X, Vec3::Z], vec![[0, 2, 1]]).unwrap(),
+        );
+        for i in 0..4u64 {
+            let blob =
+                prepare_static_chunk_mesh(mesh.clone(), DVec3::new(i as f64 * 10.0, 0.0, 0.0))
+                    .unwrap();
+            w.queue_static_chunk_mount(0, i + 1, 1, blob).unwrap();
+        }
+        w.commit_static_chunks().unwrap();
+        // Queue 3 additional pending mounts (4 live mounted shapes + 3 queued = 7 cumulative).
+        for i in 4..7u64 {
+            let blob =
+                prepare_static_chunk_mesh(mesh.clone(), DVec3::new(i as f64 * 10.0, 0.0, 0.0))
+                    .unwrap();
+            w.queue_static_chunk_mount(10, i + 1, 1, blob).unwrap();
+        }
+        let mut bytes = Vec::new();
+        w.encode_binary_state(&mut bytes).unwrap();
+
+        World3d::new()
+            .decode_binary_state_with_limits(
+                &bytes,
+                BinaryLimits {
+                    max_shapes: 7,
+                    ..BinaryLimits::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            World3d::new().decode_binary_state_with_limits(
+                &bytes,
+                BinaryLimits {
+                    max_shapes: 6,
+                    ..BinaryLimits::default()
+                },
+            ),
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Shapes,
+                limit: 6,
+                requested: 7,
+            })
+        );
+    }
+
+    // 3. Multiple articulation trees + rigid bodies share cumulative `max_bodies` & `max_shapes`,
+    //    returning `BinaryLimitExceeded` (NOT `CapacityExceeded`).
+    #[cfg(feature = "articulation")]
+    {
+        let mut w = World3d::new();
+        for i in 0..2 {
+            let b = w
+                .create_body(BodyDesc3d::static_at(Vec3::new(i as f32 * 5.0, -5.0, 0.0)))
+                .unwrap();
+            w.attach_shape(b, ShapeDesc3d::new(cube())).unwrap();
+        }
+        for i in 0..3 {
+            let mut tree = ArticulationTree::new(
+                Base::Fixed,
+                Transform3 {
+                    p: Vec3::new(i as f32 * 5.0, 2.0, 0.0),
+                    q: Quat::IDENTITY,
+                },
+            )
+            .unwrap();
+            let body = LinkBody::from_diagonal(1.0, Vec3::new(0.0, -0.5, 0.0), Vec3::splat(0.1));
+            let l1 = tree
+                .add_link(
+                    0,
+                    Transform3::IDENTITY,
+                    body,
+                    ArticulationJoint::Revolute {
+                        axis: Vec3::Z,
+                        limits: Some((-1.0, 1.0)),
+                        drive: None,
+                    },
+                    JointState::default(),
+                )
+                .unwrap();
+            tree.add_link(
+                l1,
+                Transform3 {
+                    p: Vec3::new(0.0, -1.0, 0.0),
+                    q: Quat::IDENTITY,
+                },
+                body,
+                ArticulationJoint::Revolute {
+                    axis: Vec3::Z,
+                    limits: Some((-1.0, 1.0)),
+                    drive: None,
+                },
+                JointState::default(),
+            )
+            .unwrap();
+            let aid = w.create_articulation(tree).unwrap();
+            for link_idx in 1..=2 {
+                let link = w.articulation_link(aid, link_idx).unwrap();
+                w.attach_articulation_shape(link, ShapeDesc3d::new(ball()))
+                    .unwrap();
+            }
+        }
+        let mut bytes = Vec::new();
+        w.encode_binary_state(&mut bytes).unwrap();
+
+        // 2 rigid bodies + 3 trees * 3 links = 11 Bodies; 2 rigid shapes + 3 * 2 colliders = 8 Shapes.
+        let exact = BinaryLimits {
+            max_bodies: 11,
+            max_shapes: 8,
+            ..BinaryLimits::default()
+        };
+        World3d::new()
+            .decode_binary_state_with_limits(&bytes, exact)
+            .unwrap();
+        assert_eq!(
+            World3d::new().decode_binary_state_with_limits(
+                &bytes,
+                BinaryLimits {
+                    max_bodies: 10,
+                    ..exact
+                },
+            ),
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Bodies,
+                limit: 10,
+                requested: 11,
+            })
+        );
+        assert_eq!(
+            World3d::new().decode_binary_state_with_limits(
+                &bytes,
+                BinaryLimits {
+                    max_shapes: 7,
+                    ..exact
+                },
+            ),
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Shapes,
+                limit: 7,
+                requested: 8,
+            })
+        );
+    }
+}
+
+#[test]
+fn v04_symmetry_conveyor_explosion_hit_threshold_and_reexports() {
+    // 1. `ExplosionDesc3d::new` is `const fn` and `PartialEq` is derived.
+    const BLAST: ExplosionDesc3d = ExplosionDesc3d::new(Vec3::ZERO, 2.0, 4.0, 10.0);
+    assert_eq!(BLAST, ExplosionDesc3d::new(Vec3::ZERO, 2.0, 4.0, 10.0));
+    assert_ne!(BLAST, ExplosionDesc3d::new(Vec3::X, 2.0, 4.0, 10.0));
+
+    // 2. `World3dCore::set_shape_tangent_speed` updates conveyor speed in place and wakes sleepers.
+    let mut w = World3d::new();
+    let floor = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    let belt = w
+        .attach_shape(
+            floor,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(10.0, 0.5, 10.0)).unwrap(),
+            )),
+        )
+        .unwrap();
+    let crate_body = w
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 1.0, 0.0)))
+        .unwrap();
+    w.attach_shape(crate_body, ShapeDesc3d::new(cube()))
+        .unwrap();
+    for _ in 0..180 {
+        w.step(DT).unwrap();
+    }
+    assert_eq!(w.is_body_awake(crate_body), Some(false));
+    assert_eq!(
+        w.set_shape_tangent_speed(belt, f32::NAN),
+        Err(PhysicsError::NonFinite)
+    );
+    assert_eq!(
+        w.set_shape_tangent_speed(ShapeId::NULL, 2.0),
+        Err(PhysicsError::InvalidHandle)
+    );
+    w.set_shape_tangent_speed(belt, 3.0).unwrap();
+    assert_eq!(w.shape(belt).unwrap().tangent_speed, 3.0);
+    assert_eq!(w.is_body_awake(crate_body), Some(true));
+    let x0 = w.body_transform(crate_body).unwrap().p;
+    for _ in 0..30 {
+        w.step(DT).unwrap();
+    }
+    let x1 = w.body_transform(crate_body).unwrap().p;
+    assert!(
+        (x1 - x0).length() > 0.25,
+        "conveyor update must accelerate crate in place"
+    );
+
+    // 3. `ContactEventKind::Hit` fallback fires at exact `speed == restitution_threshold`.
+    let mut hit_world = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            hit_event_speed_threshold: 0.0,
+            restitution_threshold: 2.0,
+            ..SolverConfig::default()
+        },
+    )
+    .unwrap();
+    let wall = hit_world
+        .create_body(BodyDesc3d::static_at(Vec3::ZERO))
+        .unwrap();
+    let mut wall_desc = ShapeDesc3d::new(Shape3d::Box(
+        Box3d::try_new(Vec3::new(5.0, 0.5, 5.0)).unwrap(),
+    ));
+    wall_desc.enable_hit_events = true;
+    hit_world.attach_shape(wall, wall_desc).unwrap();
+    let mut mover_desc = BodyDesc3d::dynamic_at(Vec3::new(0.0, 1.01, 0.0));
+    mover_desc.linear_velocity = Vec3::new(0.0, -2.0, 0.0);
+    let mover = hit_world.create_body(mover_desc).unwrap();
+    let mut mover_shape = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+    mover_shape.enable_hit_events = true;
+    hit_world.attach_shape(mover, mover_shape).unwrap();
+    hit_world.step(DT).unwrap();
+    assert!(
+        hit_world
+            .events()
+            .contacts
+            .iter()
+            .any(|e| matches!(e.kind, ContactEventKind::Hit { .. })),
+        "fallback Hit threshold must be inclusive (`speed >= restitution_threshold`)"
+    );
+
+    // 4. Unified re-exports in crate root & `prelude`.
+    {
+        use baryx_3d::prelude::{
+            BinaryLimits as PLimits, BuoyancyWakePolicy as PWake, CompoundChildId as PChildId,
+            FluidPlane3d as PFluidPlane, SubmergedVolume3d as PSubVol,
+            UserConstraintId as PUserCid, WorldTransform3F64 as PWorldTf64,
+            submerged_volume_3d as p_sub_vol, submerged_volume_relative_3d as p_sub_vol_rel,
+        };
+        let _: PLimits = BinaryLimits::default();
+        let _: PWorldTf64 = WorldTransform3F64::IDENTITY;
+        let _: PWake = baryx_core::BuoyancyWakePolicy::PreserveSleep;
+        let _: PUserCid = baryx_core::UserConstraintId::from_raw(7);
+        let _: PChildId = baryx_foundation::id::CompoundChildId {
+            index: 0,
+            generation: 1,
+        };
+        let plane = PFluidPlane::try_new(DVec3::ZERO, Vec3::Y).unwrap();
+        let vol: PSubVol = p_sub_vol(&ball(), Transform3::IDENTITY, Vec3::ZERO, Vec3::Y).unwrap();
+        let rel = p_sub_vol_rel(
+            &ball(),
+            DVec3::ZERO,
+            Transform3::IDENTITY,
+            plane.point,
+            plane.normal,
+        )
+        .unwrap();
+        assert!(vol.submerged_volume > 0.0 && rel.submerged_volume > 0.0);
+    }
+}

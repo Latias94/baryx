@@ -52,7 +52,7 @@ pub(in crate::world) fn meets_hit_event_threshold(cfg: SolverConfig, speed: f32)
     if cfg.hit_event_speed_threshold > 0.0 {
         speed >= cfg.hit_event_speed_threshold
     } else {
-        speed > cfg.restitution_threshold
+        speed >= cfg.restitution_threshold
     }
 }
 

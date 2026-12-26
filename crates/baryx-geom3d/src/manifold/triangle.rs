@@ -13,7 +13,7 @@ use crate::{
     gjk::{InflatedSupport, collide_convex_gjk_epa, convex},
     hull::{BOX_FACES, box_vertex},
     local,
-    precision::{Vector64, sqrt, wide},
+    precision::{narrow, sqrt, wide},
     trimesh::{EdgeFilterResult, SurfaceTriangle},
     unit_or, world,
 };
@@ -93,7 +93,7 @@ impl MeshBox {
             for (i, &v) in f.vertices.iter().enumerate() {
                 let w = f.vertices[(i + 1) % 3];
                 if (w - v).length_squared() <= 4. * width2
-                    || wide(v).sub(wide(origin)).dot(wide(normal)).abs() > 1.0e-5
+                    || (wide(v) - wide(origin)).dot(wide(normal)).abs() > 1.0e-5
                 {
                     return None;
                 }
@@ -193,7 +193,7 @@ impl MeshBox {
                 let len2 = n.length_squared();
                 if len2 <= 1e-12 * length {
                     let cross = wide(axis).cross(wide(p[(j + 1) % 3]) - wide(start));
-                    let bound = f64::from(limit + a.margin()) * sqrt(cross.norm2());
+                    let bound = f64::from(limit + a.margin()) * sqrt(cross.length_squared());
                     if a.gap(b, cross) > bound || a.gap(b, -cross) > bound {
                         return empty;
                     }
@@ -223,7 +223,7 @@ impl MeshBox {
                         if axis64.dot(wide(outward)) > 0. {
                             axis64 = -axis64;
                         }
-                        let len64 = crate::precision::sqrt(axis64.norm2());
+                        let len64 = crate::precision::sqrt(axis64.length_squared());
                         if len64.is_finite() && len64 > 0. {
                             let inv64 = 1. / len64;
                             let u64 = axis64.dot(wide(self.axes[(i + 1) % 3]));
@@ -426,7 +426,7 @@ fn clip_triangle_to_box_f64(tri: [DVec3; 3], half: f64) -> ([Vec3; 10], usize) {
                     let denom = prev_d - cur_d;
                     if denom != 0.0 && out_len < 10 {
                         let t = clamp_f64(prev_d / denom, 0.0, 1.0);
-                        let inter = set_coord(prev.add(cur.sub(prev).scale(t)), sign * half);
+                        let inter = set_coord(prev + ((cur - prev) * t), sign * half);
                         bufs[dst][out_len] = inter;
                         out_len += 1;
                     }
@@ -444,7 +444,7 @@ fn clip_triangle_to_box_f64(tri: [DVec3; 3], half: f64) -> ([Vec3; 10], usize) {
     }
     let mut out = [Vec3::ZERO; 10];
     for i in 0..count {
-        out[i] = bufs[src][i].narrow();
+        out[i] = narrow(bufs[src][i]);
     }
     (out, count)
 }
@@ -509,11 +509,7 @@ pub(super) fn prepared_triangle_patch(
         let r_a = local_bounds.min.abs().max(local_bounds.max.abs()).length() + extra;
         let half = 4.0 * f64::from(r_a) + f64::from(limit) + 0.05;
         let clip_trigger = baryx_foundation::math::max_f64(half * 2.0, 8.0 + f64::from(limit));
-        let v_rel = v.map(|p| {
-            crate::precision::rotate(tb.q, wide(p))
-                .add(wide(tb.p))
-                .sub(wide(ta.p))
-        });
+        let v_rel = v.map(|p| (crate::precision::rotate(tb.q, wide(p)) + wide(tb.p)) - wide(ta.p));
         let needs_clip = v_rel.iter().any(|p| {
             p.x.abs() > clip_trigger || p.y.abs() > clip_trigger || p.z.abs() > clip_trigger
         });
@@ -525,9 +521,9 @@ pub(super) fn prepared_triangle_patch(
             clipped_tri = Some(ClippedTriangleSupport { verts, count });
             let mut center = DVec3::ZERO;
             for &p in &verts[..count] {
-                center = center.add(wide(p));
+                center += wide(p);
             }
-            let center_v = center.scale(1.0 / count as f64).narrow();
+            let center_v = narrow(center * (1.0 / count as f64));
             for p in &mut verts[..count] {
                 *p -= center_v;
             }
@@ -546,9 +542,9 @@ pub(super) fn prepared_triangle_patch(
             let tb_p = wide(tb.p);
             let cv = wide(center_v);
             for pt in cm.points_mut() {
-                let wb_rel = cv.add(wide(pt.local_anchor_b));
+                let wb_rel = cv + wide(pt.local_anchor_b);
                 pt.local_anchor_b =
-                    crate::precision::rotate(inv_tb_q, ta_p.add(wb_rel).sub(tb_p)).narrow();
+                    narrow(crate::precision::rotate(inv_tb_q, (ta_p + wb_rel) - tb_p));
                 pt.point += ta.p;
             }
             cm

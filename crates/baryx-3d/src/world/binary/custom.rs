@@ -2,7 +2,7 @@
 use super::*;
 use crate::world::binary::{body, count, vec_reserve};
 use alloc::vec;
-use foundation::binary::{BinaryLimits, BinaryReader, BinaryWriter};
+use foundation::binary::{BinaryBudget, BinaryReader, BinaryWriter, check_limit};
 impl Custom {
     pub(in crate::world) fn encode(
         &self,
@@ -25,7 +25,7 @@ impl Custom {
             codec.validate_payload(&payload)?;
             w.u32(codec.codec_id())?;
             w.u32(codec.schema_version())?;
-            w.u64(b.id.0)?;
+            w.u64(b.id.raw())?;
             w.u32(b.ordinal)?;
             w.u64(b.object.bodies().len() as u64)?;
             for id in b.object.bodies() {
@@ -53,12 +53,13 @@ impl Custom {
     }
     pub(in crate::world) fn decode<P: WorldPos3>(
         r: &mut BinaryReader<'_>,
-        limits: BinaryLimits,
+        budget: &mut BinaryBudget,
         reg: &CustomConstraintRegistry3d,
         s: &State<P>,
     ) -> Res<Self> {
+        let limits = budget.limits();
         let next = r.u64()?;
-        let n = r.limited_records(BinaryLimitKind::Joints, limits.max_joints, 84)?;
+        let n = r.budget_records(budget, BinaryLimitKind::Joints, 84)?;
         let mut blocks = vec_reserve(n)?;
         for _ in 0..n {
             let key = (r.u32()?, r.u32()?);
@@ -67,9 +68,9 @@ impl Custom {
                 .iter()
                 .find(|x| (x.codec_id(), x.schema_version()) == key)
                 .ok_or(PhysicsError::BinaryCapabilityMissing)?;
-            let id = UserConstraintId(r.u64()?);
+            let id = UserConstraintId::from_raw(r.u64()?);
             let ordinal = r.u32()?;
-            check(id.0 < next && blocks.last().is_none_or(|b: &Block| b.id.0 < id.0))?;
+            check(id.raw() < next && blocks.last().is_none_or(|b: &Block| b.id.raw() < id.raw()))?;
             let n = r.limited_records(BinaryLimitKind::Bodies, limits.max_bodies, 8)?;
             let mut ids = vec_reserve(n)?;
             let mut dynamic = false;
@@ -96,7 +97,8 @@ impl Custom {
                 row.softness.impulse_scale = r.finite_f32()?;
             }
             validate(&rows[..nr])?;
-            let len = count(r, limits.max_total_bytes)?;
+            let len = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
+            check_limit(BinaryLimitKind::TotalBytes, len, limits.max_total_bytes)?;
             let bytes = r.bytes(len)?;
             codec.validate_payload(bytes)?;
             let object = codec.decode_payload(&ids, bytes)?.0;

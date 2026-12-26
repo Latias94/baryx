@@ -322,10 +322,7 @@ impl StaticScene3d {
         if !export::valid_box(b) {
             return None;
         }
-        let swept = b.union(Aabb3::from_f64_offset(
-            b,
-            crate::precision::Vector64::scale(wide(d), max_fraction as f64),
-        ));
+        let swept = b.union(Aabb3::from_f64_offset(b, wide(d) * (max_fraction as f64)));
         let mut best: Option<SceneHit3d<ShapeCastHit3d>> = None;
         let mut visit = |id: u32| {
             let a = &self.items[id as usize];

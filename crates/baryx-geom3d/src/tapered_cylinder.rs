@@ -1,7 +1,7 @@
 //! Right circular frustum (tapered cylinder / cone) along local Y and its exact analytic geometry.
 use crate::{
     ConvexSupport3d, Cylinder3d, MIN_SHAPE_THICKNESS_3D, MassProperties3d, Shape3d,
-    precision::{Vector64, sqrt, wide},
+    precision::{narrow, sqrt, unit, wide},
 };
 use baryx_foundation::{
     error::PhysicsError,
@@ -186,13 +186,13 @@ impl CoreFrustum {
         // Degenerate single-point core (inscribed sphere limit).
         if height <= 1.0e-12 && rt <= 1.0e-12 && rb <= 1.0e-12 {
             let c = DVec3::new(0.0, 0.5 * (yt + yb), 0.0);
-            let delta = p.sub(c);
-            let n = if delta.norm2() > 0.0 {
-                delta.scale(1.0 / sqrt(delta.norm2()))
+            let delta = p - c;
+            let n = if delta.length_squared() > 0.0 {
+                delta * (1.0 / sqrt(delta.length_squared()))
             } else {
                 DVec3::new(0.0, 1.0, 0.0)
             };
-            return (c, n, delta.norm2() == 0.0);
+            return (c, n, delta.length_squared() == 0.0);
         }
         // Degenerate thin horizontal disk core (y_top == y_bot, r > 0).
         if height <= 1.0e-12 {
@@ -200,10 +200,10 @@ impl CoreFrustum {
             let yc = 0.5 * (yt + yb);
             let qr = clamp_f64(rho, 0.0, r_max);
             let q = DVec3::new(rx * qr, yc, rz * qr);
-            let delta = p.sub(q);
-            let inside = delta.norm2() == 0.0;
-            let n = if delta.norm2() > 0.0 {
-                delta.scale(1.0 / sqrt(delta.norm2()))
+            let delta = p - q;
+            let inside = delta.length_squared() == 0.0;
+            let n = if delta.length_squared() > 0.0 {
+                delta * (1.0 / sqrt(delta.length_squared()))
             } else if p.y >= yc {
                 DVec3::new(0.0, 1.0, 0.0)
             } else {
@@ -261,9 +261,9 @@ impl CoreFrustum {
             (bot_r, yb, DVec3::new(0.0, -1.0, 0.0))
         };
         let q = DVec3::new(rx * qr, qy, rz * qr);
-        let delta = p.sub(q);
-        let n = if delta.norm2() > 0.0 {
-            delta.scale(1.0 / sqrt(delta.norm2()))
+        let delta = p - q;
+        let n = if delta.length_squared() > 0.0 {
+            delta * (1.0 / sqrt(delta.length_squared()))
         } else {
             fallback_n
         };
@@ -293,7 +293,7 @@ impl CoreFrustum {
         if d.y < 0.0 && rt > 0.0 {
             let t = (yt - o.y) / d.y;
             if t >= 0.0 {
-                let p = o.add(d.scale(t));
+                let p = o + (d * t);
                 if p.x * p.x + p.z * p.z <= rt * rt {
                     keep(Some((t, Vec3::Y)));
                 }
@@ -301,7 +301,7 @@ impl CoreFrustum {
         } else if d.y > 0.0 && rb > 0.0 {
             let t = (yb - o.y) / d.y;
             if t >= 0.0 {
-                let p = o.add(d.scale(t));
+                let p = o + (d * t);
                 if p.x * p.x + p.z * p.z <= rb * rb {
                     keep(Some((t, -Vec3::Y)));
                 }
@@ -310,22 +310,22 @@ impl CoreFrustum {
 
         // Explicit cone apex tests when top_radius == 0 or bottom_radius == 0 so axial rays
         // cannot miss due to catastrophic discriminant cancellation at b^2 - a*c == 0.
-        let d_len2 = d.norm2();
+        let d_len2 = d.length_squared();
         if d_len2 > 0.0 {
             if rt == 0.0 && d.y <= 0.0 {
                 let apex = DVec3::new(0.0, yt, 0.0);
-                let rel = apex.sub(o);
+                let rel = apex - o;
                 let t_ap = rel.dot(d) / d_len2;
                 if t_ap >= 0.0 {
-                    let miss2 = o.add(d.scale(t_ap)).sub(apex).norm2();
-                    if miss2 <= 1.0e-18 * max_f64(1.0, rel.norm2()) {
+                    let miss2 = ((o + (d * t_ap)) - apex).length_squared();
+                    if miss2 <= 1.0e-18 * max_f64(1.0, rel.length_squared()) {
                         let n = if d.x * d.x + d.z * d.z <= 1.0e-18 * d_len2 {
                             Vec3::Y
                         } else {
                             let radial_in = DVec3::new(-d.x, 0.0, -d.z);
                             let side_slope = rb / height;
-                            let r_len = sqrt_f64(radial_in.norm2());
-                            DVec3::new(radial_in.x, side_slope * r_len, radial_in.z).unit()
+                            let r_len = sqrt_f64(radial_in.length_squared());
+                            unit(DVec3::new(radial_in.x, side_slope * r_len, radial_in.z))
                         };
                         keep(Some((t_ap, n)));
                     }
@@ -333,18 +333,18 @@ impl CoreFrustum {
             }
             if rb == 0.0 && d.y >= 0.0 {
                 let apex = DVec3::new(0.0, yb, 0.0);
-                let rel = apex.sub(o);
+                let rel = apex - o;
                 let t_ap = rel.dot(d) / d_len2;
                 if t_ap >= 0.0 {
-                    let miss2 = o.add(d.scale(t_ap)).sub(apex).norm2();
-                    if miss2 <= 1.0e-18 * max_f64(1.0, rel.norm2()) {
+                    let miss2 = ((o + (d * t_ap)) - apex).length_squared();
+                    if miss2 <= 1.0e-18 * max_f64(1.0, rel.length_squared()) {
                         let n = if d.x * d.x + d.z * d.z <= 1.0e-18 * d_len2 {
                             -Vec3::Y
                         } else {
                             let radial_in = DVec3::new(-d.x, 0.0, -d.z);
                             let side_slope = rt / height;
-                            let r_len = sqrt_f64(radial_in.norm2());
-                            DVec3::new(radial_in.x, -side_slope * r_len, radial_in.z).unit()
+                            let r_len = sqrt_f64(radial_in.length_squared());
+                            unit(DVec3::new(radial_in.x, -side_slope * r_len, radial_in.z))
                         };
                         keep(Some((t_ap, n)));
                     }
@@ -368,7 +368,7 @@ impl CoreFrustum {
             if !t.is_finite() || t < 0.0 {
                 return;
             }
-            let p = o.add(d.scale(t));
+            let p = o + (d * t);
             if p.y < yb - y_eps || p.y > yt + y_eps {
                 return;
             }
@@ -383,7 +383,7 @@ impl CoreFrustum {
                 DVec3::new(1.0, 0.0, 0.0)
             };
             if n_d.dot(d) <= 0.0 {
-                keep(Some((t, n_d.unit())));
+                keep(Some((t, unit(n_d))));
             }
         };
 
@@ -631,28 +631,28 @@ impl TaperedCylinder3d {
         let core = self.core_frustum();
         let pd = wide(p);
         let (q, _, inside_core) = core.project_f64(pd);
-        inside_core || pd.sub(q).norm2() <= core.margin * core.margin
+        inside_core || (pd - q).length_squared() <= core.margin * core.margin
     }
 
     /// Closest boundary point, outward unit normal, and containment flag in local space,
     /// honoring Minkowski `convex_radius` dilation.
     pub(crate) fn project(&self, p: Vec3) -> (Vec3, Vec3, bool) {
         let (q, n, inside) = self.project_wide(wide(p));
-        (q.narrow(), n, inside)
+        (narrow(q), n, inside)
     }
     pub(crate) fn project_wide(&self, p: DVec3) -> (DVec3, Vec3, bool) {
         let core = self.core_frustum();
         let (q, n_core, inside) = core.project_f64(p);
         let delta = if inside { q - p } else { p - q };
-        let d2 = delta.norm2();
+        let d2 = delta.length_squared();
         let n = if d2 > 0. {
-            delta.scale(1. / sqrt(d2))
+            delta * (1. / sqrt(d2))
         } else {
             n_core
         };
         (
             q + n * core.margin,
-            n.unit(),
+            unit(n),
             inside || d2 <= core.margin * core.margin,
         )
     }
@@ -664,7 +664,7 @@ impl TaperedCylinder3d {
         if core.margin <= 0.0 {
             return core.raycast_sharp(o, d);
         }
-        let d_len2 = d.norm2();
+        let d_len2 = d.length_squared();
         if d_len2 <= 0.0 || !d_len2.is_finite() {
             return None;
         }
@@ -704,18 +704,14 @@ impl TaperedCylinder3d {
 
         // Convex 1-Lipschitz distance function g(t) = dist(o + t*d, core) - r.
         let eval = |t: f64| -> (f64, DVec3) {
-            let p = o.add(d.scale(t));
+            let p = o + (d * t);
             let (q, n, inside) = core.project_f64(p);
             if inside {
                 (-r, n)
             } else {
-                let delta = p.sub(q);
-                let dist = sqrt(delta.norm2());
-                let out_n = if dist > 0.0 {
-                    delta.scale(1.0 / dist)
-                } else {
-                    n
-                };
+                let delta = p - q;
+                let dist = sqrt(delta.length_squared());
+                let out_n = if dist > 0.0 { delta * (1.0 / dist) } else { n };
                 (dist - r, out_n)
             }
         };
@@ -727,7 +723,7 @@ impl TaperedCylinder3d {
             let (sd, n) = eval(t);
             if sd <= tol {
                 if n.dot(d) <= 1.0e-9 * d_len {
-                    return Some((t, n.unit()));
+                    return Some((t, unit(n)));
                 }
                 return None;
             }
@@ -778,13 +774,13 @@ impl TaperedCylinder3d {
         }
         let hit_t = 0.5 * (lo_t + hi_t);
         let (_, n) = eval(hit_t);
-        Some((hit_t, n.unit()))
+        Some((hit_t, unit(n)))
     }
 
     /// Outward side normal for a given horizontal unit direction `(nx, 0, nz)`.
     pub(crate) fn side_normal_from_xz(&self, xz: Vec3) -> Vec3 {
         let tan_alpha = (self.bottom_radius - self.top_radius) / (2.0 * self.half_height);
-        wide(Vec3::new(xz.x, tan_alpha, xz.z)).unit()
+        unit(wide(Vec3::new(xz.x, tan_alpha, xz.z)))
     }
 }
 

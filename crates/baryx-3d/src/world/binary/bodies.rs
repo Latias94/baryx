@@ -119,9 +119,10 @@ pub(super) fn encode_sets<P: WorldPos3>(
 }
 fn decode_set<P: WorldPos3>(
     r: &mut BinaryReader<'_>,
-    l: BinaryLimits,
+    used_bodies: &mut usize,
+    limit: usize,
 ) -> Result<DenseBodySet<BodySim3d<P>>, PhysicsError> {
-    let n = r.limited_records(BinaryLimitKind::Bodies, l.max_bodies, 138)?;
+    let n = cumulative_records(r, used_bodies, limit, BinaryLimitKind::Bodies, 138)?;
     let mut out = DenseBodySet::default();
     out.body_indices
         .try_reserve(n)
@@ -143,11 +144,21 @@ type DecodedSets<P> = (
 );
 pub(super) fn decode_sets<P: WorldPos3>(
     r: &mut BinaryReader<'_>,
-    l: BinaryLimits,
+    budget: &mut BinaryBudget,
+    decoded_joints: &mut usize,
+    decoded_contacts: &mut usize,
 ) -> Res<DecodedSets<P>> {
-    let st = decode_set(r, l)?;
-    let dis = decode_set(r, l)?;
-    let n = r.limited_records(BinaryLimitKind::Bodies, l.max_bodies, 138)?;
+    let l = budget.limits();
+    let mut set_bodies = 0usize;
+    let st = decode_set(r, &mut set_bodies, l.max_bodies)?;
+    let dis = decode_set(r, &mut set_bodies, l.max_bodies)?;
+    let n = cumulative_records(
+        r,
+        &mut set_bodies,
+        l.max_bodies,
+        BinaryLimitKind::Bodies,
+        138,
+    )?;
     let mut awake = AwakeBodySet::default();
     awake
         .body_indices
@@ -173,13 +184,25 @@ pub(super) fn decode_sets<P: WorldPos3>(
             dir.push(None);
             continue;
         }
-        let nb = r.limited_records(BinaryLimitKind::Bodies, l.max_bodies, 138)?;
+        let nb = cumulative_records(
+            r,
+            &mut set_bodies,
+            l.max_bodies,
+            BinaryLimitKind::Bodies,
+            138,
+        )?;
         let mut b = vec_reserve(nb)?;
         for _ in 0..nb {
             b.push(decode_body_sim(r)?);
         }
-        let c = decode_contacts(r, l)?;
-        let nj = r.limited_records(BinaryLimitKind::Joints, l.max_joints, 155)?;
+        let c = decode_contacts(r, budget, decoded_contacts)?;
+        let nj = cumulative_records(
+            r,
+            decoded_joints,
+            l.max_joints,
+            BinaryLimitKind::Joints,
+            155,
+        )?;
         let mut j = vec_reserve(nj)?;
         for _ in 0..nj {
             j.push(decode_link(r)?);

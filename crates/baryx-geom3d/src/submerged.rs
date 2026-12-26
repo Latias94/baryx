@@ -2,7 +2,7 @@
 use crate::{
     Shape3d,
     hull::{BOX_FACES, box_vertex},
-    precision::{Vector64, atan_tail, wide},
+    precision::{atan_tail, narrow, wide},
     valid_tf,
 };
 use baryx_foundation::{
@@ -96,7 +96,7 @@ pub fn submerged_volume_and_waterplane_3d(
         &mut waterplane_area,
     )?;
     let q = DQuat::from_f32(tf.q).normalize_or_identity();
-    let center_of_buoyancy = (wide(tf.p) + q * local_cob).narrow();
+    let center_of_buoyancy = narrow(wide(tf.p) + q * local_cob);
     if !center_of_buoyancy.is_finite() || !total.is_finite() || !wet.is_finite() || total <= 0. {
         return Err(PhysicsError::NonFinite);
     }
@@ -156,7 +156,7 @@ pub fn submerged_volume_and_waterplane_relative_3d(
         plane_normal,
         &mut waterplane_area,
     )?;
-    let center_of_buoyancy = rel_cob.narrow();
+    let center_of_buoyancy = narrow(rel_cob);
     if !center_of_buoyancy.is_finite() || !total.is_finite() || !wet.is_finite() || total <= 0. {
         return Err(PhysicsError::NonFinite);
     }

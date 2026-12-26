@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     BackFaceMode, Box3d, ConvexHull3d, Cylinder3d, TriMesh3d,
-    precision::{Vector64, wide},
+    precision::{unit, wide},
     world,
 };
 use crate::{Capsule3d, Sphere3d};
@@ -418,7 +418,7 @@ mod oracle_tests {
                 let v = b.tf.q.rotate(y);
                 let cross = u.cross(v);
                 let mut n = if cross.length_squared() < 1.0e-3 {
-                    wide(u).cross(wide(v)).unit()
+                    unit(wide(u).cross(wide(v)))
                 } else {
                     cross.normalize_or_zero()
                 };

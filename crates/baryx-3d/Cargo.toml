@@ -7,7 +7,10 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/baryx-3d"
+readme = "README.md"
 description = "3D rigid-body physics engine built on Baryx core, TGS Soft wide SIMD, and Two-Tier CoW rollback."
+keywords = ["physics", "3d", "gamedev", "deterministic", "simd"]
+categories = ["game-engines", "simulation", "wasm", "no-std"]
 
 [package.metadata.docs.rs]
 all-features = true

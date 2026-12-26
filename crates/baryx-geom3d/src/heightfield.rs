@@ -3,7 +3,7 @@ use crate::{
     BackFaceMode, MIN_SHAPE_THICKNESS_3D, Manifold3d, RayCastOptions3d, Shape3d, ShapeRayHit3d,
     local,
     manifold::triangle_patch_with_options,
-    precision::{Vector64, closest_segment, outward, rotate, wide},
+    precision::{closest_segment, narrow, outward, rotate, unit, wide},
     relative_pair,
     trimesh::{SurfaceTriangle, dihedral, triangle_normal},
     unit_or, valid_tf,
@@ -1040,19 +1040,19 @@ pub(crate) fn project_triangle_into(
     let edges = [(a, b), (b, c), (c, a)];
     let n = crate::trimesh::area_vector(f.vertices);
     let mut test = |q: DVec3| {
-        let delta = p.sub(q);
-        let d = delta.norm2();
+        let delta = p - q;
+        let d = delta.length_squared();
         if d <= *best_d2 && best.is_none_or(|(_, _, old_id)| (d, f.id) < (*best_d2, old_id)) {
             *best_d2 = d;
-            *best = Some((q, if d == 0.0 { f.normal } else { delta.unit() }, f.id));
+            *best = Some((q, if d == 0.0 { f.normal } else { unit(delta) }, f.id));
         }
     };
-    if n.norm2() > 0.0
+    if n.length_squared() > 0.0
         && edges
             .iter()
-            .all(|&(u, v)| v.sub(u).cross(p.sub(u)).dot(n) >= 0.0)
+            .all(|&(u, v)| (v - u).cross(p - u).dot(n) >= 0.0)
     {
-        test(p.sub(n.scale(p.sub(a).dot(n) / n.norm2())));
+        test(p - (n * ((p - a).dot(n) / n.length_squared())));
     } else {
         for (u, v) in edges {
             test(closest_segment(u, v, p));
@@ -1142,7 +1142,7 @@ impl TerrainRay {
         let j = (k + 2) % 3;
         let d = [self.dir.x, self.dir.y, self.dir.z];
         let [a, b, c] = vertices.map(|v| {
-            let v = wide(v).sub(self.origin);
+            let v = wide(v) - self.origin;
             let p = [v.x, v.y, v.z];
             [p[i] * d[k] - p[k] * d[i], p[j] * d[k] - p[k] * d[j], p[k]]
         });
@@ -1285,7 +1285,7 @@ fn raycast_grid_3d(
     Some(ShapeRayHit3d {
         t: min_f32(time as f32, max_t) + 0.,
         normal: n,
-        point: wide(ray.origin).add(wide(ray.dir).scale(time)).narrow(),
+        point: narrow(wide(ray.origin) + (wide(ray.dir) * time)),
         subshape_id: id,
         triangle_index: Some(id),
         back_face,
@@ -1447,7 +1447,7 @@ fn visit_ray(
         return;
     }
     let inv = tf.q.conjugate();
-    let origin = rotate(inv, o.sub(wide(tf.p)));
+    let origin = rotate(inv, o - wide(tf.p));
     let dir = rotate(inv, wide(d));
     let mag = [dir.x.abs(), dir.y.abs(), dir.z.abs()];
     let axis = if mag[0] >= mag[1] && mag[0] >= mag[2] {
@@ -1476,7 +1476,7 @@ fn visit_ray(
         emit(time, unit_or(tf.q.rotate(n), Vec3::Y), id, back);
     };
     let traversal = || TerrainRay {
-        dir: dir.scale(1. / scale),
+        dir: (dir * (1. / scale)),
         limit: (limit * scale).next_up(),
         ..local
     };

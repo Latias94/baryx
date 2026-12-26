@@ -430,9 +430,13 @@ pub(super) fn encode_contacts(w: &mut BinaryWriter<'_>, c: &Contacts) -> Result<
 }
 pub(super) fn decode_contacts(
     r: &mut BinaryReader<'_>,
-    l: BinaryLimits,
+    budget: &mut BinaryBudget,
+    decoded_contacts: &mut usize,
 ) -> Result<Contacts, PhysicsError> {
-    let n = records(r, l.max_shapes.saturating_mul(l.max_shapes), 42)?;
+    let l = budget.limits();
+    let max_pairs = l.max_shapes.saturating_mul(l.max_shapes);
+    let n = records(r, max_pairs.saturating_sub(*decoded_contacts), 42)?;
+    *decoded_contacts = decoded_contacts.saturating_add(n);
     let mut out = Contacts::default();
     for _ in 0..n {
         let shapes = [shape_id(r)?, shape_id(r)?];
@@ -517,9 +521,16 @@ pub(super) fn encode_links(w: &mut BinaryWriter<'_>, a: &[Link]) -> Result<(), P
 }
 pub(super) fn decode_links(
     r: &mut BinaryReader<'_>,
-    l: BinaryLimits,
+    budget: &mut BinaryBudget,
+    decoded_joints: &mut usize,
 ) -> Result<Vec<Link>, PhysicsError> {
-    let n = r.limited_records(BinaryLimitKind::Joints, l.max_joints, 155)?;
+    let n = cumulative_records(
+        r,
+        decoded_joints,
+        budget.limits().max_joints,
+        BinaryLimitKind::Joints,
+        155,
+    )?;
     let mut a = vec_reserve(n)?;
     for _ in 0..n {
         a.push(decode_link(r)?);
