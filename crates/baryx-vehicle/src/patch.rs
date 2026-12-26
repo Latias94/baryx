@@ -381,7 +381,7 @@ impl Probe {
                 ground_friction: road_friction,
                 ground_body: hit.body,
                 ground_shape: hit.shape_id,
-                ground_material_id: id as u16,
+                ground_material_id: u16::try_from(id).unwrap_or(u16::MAX),
                 subshape_id: hit.subshape_id,
             };
             let (comb_long, comb_lat) = combiner.combine(&contact);
