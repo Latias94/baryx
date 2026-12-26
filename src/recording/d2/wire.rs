@@ -1,0 +1,496 @@
+use super::super::{
+    body_type_from_u8, body_type_to_u8, read_body_id, read_bool, read_opt_f32, write_body_id,
+    write_bool, write_opt_f32,
+};
+use alloc::sync::Arc;
+use baryx_2d::{
+    BodyDesc2d, Box2d, BreakableJointDesc2d, Capsule2d, ChainSegment2d, Circle2d, CollisionFilter,
+    ConvexPolygon2d, JointDesc2d, JointKind2d, Rot2, ScaledShape2d, Segment2d, Shape2d,
+    ShapeDesc2d, Transform2, Vec2,
+};
+use baryx_foundation::binary::{BinaryReader, BinaryWriter};
+use baryx_foundation::error::PhysicsError;
+
+pub(super) fn write_vec2(w: &mut BinaryWriter<'_>, v: Vec2) -> Result<(), PhysicsError> {
+    w.finite_f32(v.x)?;
+    w.finite_f32(v.y)
+}
+
+pub(super) fn read_vec2(r: &mut BinaryReader<'_>) -> Result<Vec2, PhysicsError> {
+    Ok(Vec2::new(r.finite_f32()?, r.finite_f32()?))
+}
+
+pub(super) fn write_rot2(w: &mut BinaryWriter<'_>, q: Rot2) -> Result<(), PhysicsError> {
+    w.finite_f32(q.cos)?;
+    w.finite_f32(q.sin)
+}
+
+pub(super) fn read_rot2(r: &mut BinaryReader<'_>) -> Result<Rot2, PhysicsError> {
+    Ok(Rot2 {
+        cos: r.finite_f32()?,
+        sin: r.finite_f32()?,
+    })
+}
+
+pub(super) fn write_tf2(w: &mut BinaryWriter<'_>, tf: Transform2) -> Result<(), PhysicsError> {
+    write_vec2(w, tf.p)?;
+    write_rot2(w, tf.q)
+}
+
+pub(super) fn read_tf2(r: &mut BinaryReader<'_>) -> Result<Transform2, PhysicsError> {
+    Ok(Transform2 {
+        p: read_vec2(r)?,
+        q: read_rot2(r)?,
+    })
+}
+
+pub(super) fn write_body_desc_2d(
+    w: &mut BinaryWriter<'_>,
+    d: &BodyDesc2d,
+) -> Result<(), PhysicsError> {
+    w.u8(body_type_to_u8(d.body_type))?;
+    write_vec2(w, d.position)?;
+    write_rot2(w, d.rotation)?;
+    write_vec2(w, d.linear_velocity)?;
+    w.finite_f32(d.angular_velocity)?;
+    w.finite_f32(d.linear_damping)?;
+    w.finite_f32(d.angular_damping)?;
+    w.finite_f32(d.gravity_scale)?;
+    write_bool(w, d.enable_sleep)?;
+    write_bool(w, d.start_asleep)?;
+    write_bool(w, d.fixed_rotation)?;
+    write_bool(w, d.is_bullet)?;
+    w.u64(d.user_data)
+}
+
+pub(super) fn read_body_desc_2d(r: &mut BinaryReader<'_>) -> Result<BodyDesc2d, PhysicsError> {
+    Ok(BodyDesc2d {
+        body_type: body_type_from_u8(r.u8()?)?,
+        position: read_vec2(r)?,
+        rotation: read_rot2(r)?,
+        linear_velocity: read_vec2(r)?,
+        angular_velocity: r.finite_f32()?,
+        linear_damping: r.finite_f32()?,
+        angular_damping: r.finite_f32()?,
+        gravity_scale: r.finite_f32()?,
+        enable_sleep: read_bool(r)?,
+        start_asleep: read_bool(r)?,
+        fixed_rotation: read_bool(r)?,
+        is_bullet: read_bool(r)?,
+        user_data: r.u64()?,
+    })
+}
+
+fn write_shape_2d(w: &mut BinaryWriter<'_>, s: &Shape2d) -> Result<(), PhysicsError> {
+    match s {
+        Shape2d::Circle(c) => {
+            w.u8(0)?;
+            write_vec2(w, c.center)?;
+            w.finite_f32(c.radius)
+        }
+        Shape2d::Box(b) => {
+            w.u8(1)?;
+            write_vec2(w, b.half_extents)
+        }
+        Shape2d::Capsule(c) => {
+            w.u8(2)?;
+            write_vec2(w, c.a)?;
+            write_vec2(w, c.b)?;
+            w.finite_f32(c.radius)
+        }
+        Shape2d::Segment(seg) => {
+            w.u8(3)?;
+            write_vec2(w, seg.a)?;
+            write_vec2(w, seg.b)
+        }
+        Shape2d::ChainSegment(ch) => {
+            w.u8(4)?;
+            write_vec2(w, ch.ghost1)?;
+            write_vec2(w, ch.a)?;
+            write_vec2(w, ch.b)?;
+            write_vec2(w, ch.ghost2)
+        }
+        Shape2d::Polygon(poly) => {
+            w.u8(5)?;
+            w.u8(poly.count)?;
+            w.finite_f32(poly.radius)?;
+            for &v in &poly.vertices {
+                write_vec2(w, v)?;
+            }
+            for &n in &poly.normals {
+                write_vec2(w, n)?;
+            }
+            Ok(())
+        }
+        Shape2d::Scaled(sc) => {
+            w.u8(6)?;
+            write_vec2(w, sc.scale())?;
+            write_shape_2d(w, sc.shape())
+        }
+    }
+}
+
+fn read_shape_2d(r: &mut BinaryReader<'_>) -> Result<Shape2d, PhysicsError> {
+    read_shape_2d_inner(r, true)
+}
+
+fn read_shape_2d_inner(
+    r: &mut BinaryReader<'_>,
+    allow_scaled: bool,
+) -> Result<Shape2d, PhysicsError> {
+    let shape = match r.u8()? {
+        0 => {
+            let center = read_vec2(r)?;
+            let radius = r.finite_f32()?;
+            Shape2d::Circle(Circle2d::try_new_at(center, radius)?)
+        }
+        1 => Shape2d::Box(Box2d::try_new(read_vec2(r)?)?),
+        2 => {
+            let a = read_vec2(r)?;
+            let b = read_vec2(r)?;
+            let radius = r.finite_f32()?;
+            Shape2d::Capsule(Capsule2d::try_from_segment(a, b, radius)?)
+        }
+        3 => {
+            let a = read_vec2(r)?;
+            let b = read_vec2(r)?;
+            Shape2d::Segment(Segment2d::try_new(a, b)?)
+        }
+        4 => {
+            let g1 = read_vec2(r)?;
+            let a = read_vec2(r)?;
+            let b = read_vec2(r)?;
+            let g2 = read_vec2(r)?;
+            Shape2d::ChainSegment(ChainSegment2d::try_new(g1, a, b, g2)?)
+        }
+        5 => {
+            let count = r.u8()?;
+            if !(3..=8).contains(&count) {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            let radius = r.finite_f32()?;
+            let mut vertices = [Vec2::ZERO; 8];
+            let mut normals = [Vec2::ZERO; 8];
+            for p in &mut vertices {
+                *p = read_vec2(r)?;
+            }
+            for n in &mut normals {
+                *n = read_vec2(r)?;
+            }
+            Shape2d::Polygon(ConvexPolygon2d {
+                count,
+                vertices,
+                normals,
+                radius,
+            })
+        }
+        6 if allow_scaled => {
+            let scale = read_vec2(r)?;
+            let baked = read_shape_2d_inner(r, false)?;
+            Shape2d::Scaled(Arc::new(ScaledShape2d::from_baked(baked, scale)?))
+        }
+        _ => return Err(PhysicsError::BinaryMalformed),
+    };
+    shape.validate()?;
+    Ok(shape)
+}
+
+pub(super) fn write_shape_desc_2d(
+    w: &mut BinaryWriter<'_>,
+    d: &ShapeDesc2d,
+) -> Result<(), PhysicsError> {
+    write_shape_2d(w, &d.shape)?;
+    w.u16(d.material)?;
+    write_tf2(w, d.local_transform)?;
+    w.finite_f32(d.density)?;
+    w.finite_f32(d.friction)?;
+    w.finite_f32(d.restitution)?;
+    w.finite_f32(d.rolling_resistance)?;
+    w.finite_f32(d.tangent_speed)?;
+    w.u32(d.filter.memberships)?;
+    w.u32(d.filter.filters)?;
+    write_bool(w, d.is_sensor)?;
+    write_bool(w, d.enable_hit_events)?;
+    w.u64(d.user_data)
+}
+
+pub(super) fn read_shape_desc_2d(r: &mut BinaryReader<'_>) -> Result<ShapeDesc2d, PhysicsError> {
+    let shape = read_shape_2d(r)?;
+    let material = r.u16()?;
+    let local_transform = read_tf2(r)?;
+    let density = r.finite_f32()?;
+    let friction = r.finite_f32()?;
+    let restitution = r.finite_f32()?;
+    let rolling_resistance = r.finite_f32()?;
+    let tangent_speed = r.finite_f32()?;
+    let memberships = r.u32()?;
+    let filters = r.u32()?;
+    let is_sensor = read_bool(r)?;
+    let enable_hit_events = read_bool(r)?;
+    let user_data = r.u64()?;
+    Ok(ShapeDesc2d {
+        shape,
+        material,
+        local_transform,
+        density,
+        friction,
+        restitution,
+        rolling_resistance,
+        tangent_speed,
+        filter: CollisionFilter {
+            memberships,
+            filters,
+        },
+        is_sensor,
+        enable_hit_events,
+        user_data,
+    })
+}
+
+pub(super) fn write_joint_desc_2d(
+    w: &mut BinaryWriter<'_>,
+    d: &BreakableJointDesc2d,
+) -> Result<(), PhysicsError> {
+    write_body_id(w, d.joint.body_a)?;
+    write_body_id(w, d.joint.body_b)?;
+    match d.joint.kind {
+        JointKind2d::Revolute {
+            local_anchor_a,
+            local_anchor_b,
+            reference_angle,
+            enable_limit,
+            lower_angle,
+            upper_angle,
+            enable_motor,
+            motor_speed,
+            max_motor_torque,
+        } => {
+            w.u8(0)?;
+            write_vec2(w, local_anchor_a)?;
+            write_vec2(w, local_anchor_b)?;
+            w.finite_f32(reference_angle)?;
+            write_bool(w, enable_limit)?;
+            w.finite_f32(lower_angle)?;
+            w.finite_f32(upper_angle)?;
+            write_bool(w, enable_motor)?;
+            w.finite_f32(motor_speed)?;
+            w.finite_f32(max_motor_torque)?;
+        }
+        JointKind2d::Distance {
+            local_anchor_a,
+            local_anchor_b,
+            length,
+            min_length,
+            max_length,
+        } => {
+            w.u8(1)?;
+            write_vec2(w, local_anchor_a)?;
+            write_vec2(w, local_anchor_b)?;
+            w.finite_f32(length)?;
+            w.finite_f32(min_length)?;
+            w.finite_f32(max_length)?;
+        }
+        JointKind2d::Weld {
+            local_anchor_a,
+            local_anchor_b,
+            reference_angle,
+        } => {
+            w.u8(2)?;
+            write_vec2(w, local_anchor_a)?;
+            write_vec2(w, local_anchor_b)?;
+            w.finite_f32(reference_angle)?;
+        }
+        JointKind2d::Prismatic {
+            local_anchor_a,
+            local_anchor_b,
+            local_axis_a,
+            reference_angle,
+            enable_limit,
+            lower_translation,
+            upper_translation,
+            enable_motor,
+            motor_speed,
+            max_motor_force,
+        } => {
+            w.u8(3)?;
+            write_vec2(w, local_anchor_a)?;
+            write_vec2(w, local_anchor_b)?;
+            write_vec2(w, local_axis_a)?;
+            w.finite_f32(reference_angle)?;
+            write_bool(w, enable_limit)?;
+            w.finite_f32(lower_translation)?;
+            w.finite_f32(upper_translation)?;
+            write_bool(w, enable_motor)?;
+            w.finite_f32(motor_speed)?;
+            w.finite_f32(max_motor_force)?;
+        }
+        JointKind2d::Motor {
+            linear_offset,
+            angular_offset,
+            max_force,
+            max_torque,
+            correction_factor,
+        } => {
+            w.u8(4)?;
+            write_vec2(w, linear_offset)?;
+            w.finite_f32(angular_offset)?;
+            w.finite_f32(max_force)?;
+            w.finite_f32(max_torque)?;
+            w.finite_f32(correction_factor)?;
+        }
+        JointKind2d::Wheel {
+            local_anchor_a,
+            local_anchor_b,
+            local_axis_a,
+            enable_limit,
+            lower_translation,
+            upper_translation,
+            enable_motor,
+            motor_speed,
+            max_motor_torque,
+            spring_hertz,
+            spring_damping_ratio,
+        } => {
+            w.u8(5)?;
+            write_vec2(w, local_anchor_a)?;
+            write_vec2(w, local_anchor_b)?;
+            write_vec2(w, local_axis_a)?;
+            write_bool(w, enable_limit)?;
+            w.finite_f32(lower_translation)?;
+            w.finite_f32(upper_translation)?;
+            write_bool(w, enable_motor)?;
+            w.finite_f32(motor_speed)?;
+            w.finite_f32(max_motor_torque)?;
+            w.finite_f32(spring_hertz)?;
+            w.finite_f32(spring_damping_ratio)?;
+        }
+        JointKind2d::Filter => w.u8(6)?,
+        JointKind2d::Mover {
+            target_linear_velocity,
+            max_force,
+        } => {
+            w.u8(7)?;
+            write_vec2(w, target_linear_velocity)?;
+            write_vec2(w, max_force)?;
+        }
+        JointKind2d::Pogo {
+            local_anchor_a,
+            local_anchor_b,
+            local_axis_a,
+            rest_length,
+            spring_hertz,
+            spring_damping_ratio,
+        } => {
+            w.u8(8)?;
+            write_vec2(w, local_anchor_a)?;
+            write_vec2(w, local_anchor_b)?;
+            write_vec2(w, local_axis_a)?;
+            w.finite_f32(rest_length)?;
+            w.finite_f32(spring_hertz)?;
+            w.finite_f32(spring_damping_ratio)?;
+        }
+    }
+    w.finite_f32(d.joint.hertz)?;
+    w.finite_f32(d.joint.damping_ratio)?;
+    write_bool(w, d.joint.collide_connected)?;
+    w.u64(d.joint.user_data)?;
+    write_opt_f32(w, d.break_force)?;
+    write_opt_f32(w, d.break_torque)
+}
+
+pub(super) fn read_joint_desc_2d(
+    r: &mut BinaryReader<'_>,
+) -> Result<BreakableJointDesc2d, PhysicsError> {
+    let body_a = read_body_id(r)?;
+    let body_b = read_body_id(r)?;
+    let kind = match r.u8()? {
+        0 => JointKind2d::Revolute {
+            local_anchor_a: read_vec2(r)?,
+            local_anchor_b: read_vec2(r)?,
+            reference_angle: r.finite_f32()?,
+            enable_limit: read_bool(r)?,
+            lower_angle: r.finite_f32()?,
+            upper_angle: r.finite_f32()?,
+            enable_motor: read_bool(r)?,
+            motor_speed: r.finite_f32()?,
+            max_motor_torque: r.finite_f32()?,
+        },
+        1 => JointKind2d::Distance {
+            local_anchor_a: read_vec2(r)?,
+            local_anchor_b: read_vec2(r)?,
+            length: r.finite_f32()?,
+            min_length: r.finite_f32()?,
+            max_length: r.finite_f32()?,
+        },
+        2 => JointKind2d::Weld {
+            local_anchor_a: read_vec2(r)?,
+            local_anchor_b: read_vec2(r)?,
+            reference_angle: r.finite_f32()?,
+        },
+        3 => JointKind2d::Prismatic {
+            local_anchor_a: read_vec2(r)?,
+            local_anchor_b: read_vec2(r)?,
+            local_axis_a: read_vec2(r)?,
+            reference_angle: r.finite_f32()?,
+            enable_limit: read_bool(r)?,
+            lower_translation: r.finite_f32()?,
+            upper_translation: r.finite_f32()?,
+            enable_motor: read_bool(r)?,
+            motor_speed: r.finite_f32()?,
+            max_motor_force: r.finite_f32()?,
+        },
+        4 => JointKind2d::Motor {
+            linear_offset: read_vec2(r)?,
+            angular_offset: r.finite_f32()?,
+            max_force: r.finite_f32()?,
+            max_torque: r.finite_f32()?,
+            correction_factor: r.finite_f32()?,
+        },
+        5 => JointKind2d::Wheel {
+            local_anchor_a: read_vec2(r)?,
+            local_anchor_b: read_vec2(r)?,
+            local_axis_a: read_vec2(r)?,
+            enable_limit: read_bool(r)?,
+            lower_translation: r.finite_f32()?,
+            upper_translation: r.finite_f32()?,
+            enable_motor: read_bool(r)?,
+            motor_speed: r.finite_f32()?,
+            max_motor_torque: r.finite_f32()?,
+            spring_hertz: r.finite_f32()?,
+            spring_damping_ratio: r.finite_f32()?,
+        },
+        6 => JointKind2d::Filter,
+        7 => JointKind2d::Mover {
+            target_linear_velocity: read_vec2(r)?,
+            max_force: read_vec2(r)?,
+        },
+        8 => JointKind2d::Pogo {
+            local_anchor_a: read_vec2(r)?,
+            local_anchor_b: read_vec2(r)?,
+            local_axis_a: read_vec2(r)?,
+            rest_length: r.finite_f32()?,
+            spring_hertz: r.finite_f32()?,
+            spring_damping_ratio: r.finite_f32()?,
+        },
+        _ => return Err(PhysicsError::BinaryMalformed),
+    };
+    let hertz = r.finite_f32()?;
+    let damping_ratio = r.finite_f32()?;
+    let collide_connected = read_bool(r)?;
+    let user_data = r.u64()?;
+    let break_force = read_opt_f32(r)?;
+    let break_torque = read_opt_f32(r)?;
+    Ok(BreakableJointDesc2d {
+        joint: JointDesc2d {
+            body_a,
+            body_b,
+            kind,
+            hertz,
+            damping_ratio,
+            collide_connected,
+            user_data,
+        },
+        break_force,
+        break_torque,
+    })
+}

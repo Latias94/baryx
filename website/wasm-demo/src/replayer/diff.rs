@@ -1,0 +1,520 @@
+use baryx::recording::{ulp_distance_f32, ulp_distance_f64};
+use baryx_2d::{
+    BodyId as BodyId2d, Shape2d, ShapeDesc2d, ShapeId as ShapeId2d, World2d, WorldStateDiff2d,
+};
+use baryx_3d::{
+    BodyId as BodyId3d, Shape3d, ShapeDesc3d, ShapeId as ShapeId3d, World3d, WorldStateDiff3d,
+};
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+
+pub(super) fn canonical_f32_bits(v: f32) -> u32 {
+    (if v == 0.0 { 0.0 } else { v }).to_bits()
+}
+
+fn body_shapes_differ_3d(wa: &World3d, wb: &World3d, owner: BodyId3d) -> bool {
+    let mut sa: Vec<(ShapeId3d, ShapeDesc3d)> = Vec::new();
+    let mut sb: Vec<(ShapeId3d, ShapeDesc3d)> = Vec::new();
+    wa.visit_shapes(|id, b, desc| {
+        if b == owner {
+            sa.push((id, desc.clone()));
+        }
+    });
+    wb.visit_shapes(|id, b, desc| {
+        if b == owner {
+            sb.push((id, desc.clone()));
+        }
+    });
+    if sa.len() != sb.len() {
+        return true;
+    }
+    sa.sort_unstable_by_key(|(id, _)| id.raw());
+    sb.sort_unstable_by_key(|(id, _)| id.raw());
+    sa.iter().zip(&sb).any(|((ia, da), (ib, db))| {
+        ia != ib
+            || da.local_transform != db.local_transform
+            || da.friction.to_bits() != db.friction.to_bits()
+            || da.restitution.to_bits() != db.restitution.to_bits()
+            || da.density.to_bits() != db.density.to_bits()
+            || da.is_sensor != db.is_sensor
+            || da.filter != db.filter
+            || shape3d_geom_differs(&da.shape, &db.shape)
+    })
+}
+
+fn shape3d_geom_differs(a: &Shape3d, b: &Shape3d) -> bool {
+    match (a, b) {
+        (Shape3d::Sphere(x), Shape3d::Sphere(y)) => {
+            x.center != y.center || x.radius.to_bits() != y.radius.to_bits()
+        }
+        (Shape3d::Box(x), Shape3d::Box(y)) => x.half_extents != y.half_extents,
+        (Shape3d::Capsule(x), Shape3d::Capsule(y)) => {
+            x.a != y.a || x.b != y.b || x.radius.to_bits() != y.radius.to_bits()
+        }
+        (Shape3d::Cylinder(x), Shape3d::Cylinder(y)) => {
+            x.half_height.to_bits() != y.half_height.to_bits()
+                || x.radius.to_bits() != y.radius.to_bits()
+        }
+        _ => {
+            a.compute_aabb(baryx_3d::Transform3::IDENTITY)
+                != b.compute_aabb(baryx_3d::Transform3::IDENTITY)
+        }
+    }
+}
+
+fn body_shapes_differ_2d(wa: &World2d, wb: &World2d, owner: BodyId2d) -> bool {
+    let mut sa: Vec<(ShapeId2d, ShapeDesc2d)> = Vec::new();
+    let mut sb: Vec<(ShapeId2d, ShapeDesc2d)> = Vec::new();
+    wa.visit_shapes(|id, b, desc| {
+        if b == owner {
+            sa.push((id, desc.clone()));
+        }
+    });
+    wb.visit_shapes(|id, b, desc| {
+        if b == owner {
+            sb.push((id, desc.clone()));
+        }
+    });
+    if sa.len() != sb.len() {
+        return true;
+    }
+    sa.sort_unstable_by_key(|(id, _)| id.raw());
+    sb.sort_unstable_by_key(|(id, _)| id.raw());
+    sa.iter().zip(&sb).any(|((ia, da), (ib, db))| {
+        ia != ib
+            || da.local_transform != db.local_transform
+            || da.friction.to_bits() != db.friction.to_bits()
+            || da.restitution.to_bits() != db.restitution.to_bits()
+            || da.density.to_bits() != db.density.to_bits()
+            || da.is_sensor != db.is_sensor
+            || da.filter != db.filter
+            || shape2d_geom_differs(&da.shape, &db.shape)
+    })
+}
+
+fn shape2d_geom_differs(a: &Shape2d, b: &Shape2d) -> bool {
+    match (a, b) {
+        (Shape2d::Circle(x), Shape2d::Circle(y)) => {
+            x.center != y.center || x.radius.to_bits() != y.radius.to_bits()
+        }
+        (Shape2d::Box(x), Shape2d::Box(y)) => x.half_extents != y.half_extents,
+        (Shape2d::Capsule(x), Shape2d::Capsule(y)) => {
+            x.a != y.a || x.b != y.b || x.radius.to_bits() != y.radius.to_bits()
+        }
+        (Shape2d::Segment(x), Shape2d::Segment(y)) => x.a != y.a || x.b != y.b,
+        (Shape2d::Polygon(x), Shape2d::Polygon(y)) => {
+            x.count != y.count
+                || x.radius.to_bits() != y.radius.to_bits()
+                || x.vertices[..x.count as usize] != y.vertices[..y.count as usize]
+        }
+        _ => {
+            a.compute_aabb(baryx_2d::Transform2::IDENTITY)
+                != b.compute_aabb(baryx_2d::Transform2::IDENTITY)
+        }
+    }
+}
+
+pub(super) fn body_diverges_3d(wa: &World3d, wb: &World3d, id: BodyId3d) -> (bool, f32) {
+    match (wa.body_transform(id), wb.body_transform(id)) {
+        (Some(pa), Some(pb)) => {
+            let dp = (pb.p - pa.p).length();
+            let pos_diff = pa.p.x.to_bits() != pb.p.x.to_bits()
+                || pa.p.y.to_bits() != pb.p.y.to_bits()
+                || pa.p.z.to_bits() != pb.p.z.to_bits();
+            let rot_diff = pa.q.x.to_bits() != pb.q.x.to_bits()
+                || pa.q.y.to_bits() != pb.q.y.to_bits()
+                || pa.q.z.to_bits() != pb.q.z.to_bits()
+                || pa.q.w.to_bits() != pb.q.w.to_bits();
+            let vel_diff = wa.body_velocity(id) != wb.body_velocity(id);
+            let shape_diff = body_shapes_differ_3d(wa, wb, id);
+            (pos_diff || rot_diff || vel_diff || shape_diff, dp)
+        }
+        _ => (true, 0.0),
+    }
+}
+
+pub(super) fn body_diverges_2d(wa: &World2d, wb: &World2d, id: BodyId2d) -> (bool, f32) {
+    match (wa.body_transform(id), wb.body_transform(id)) {
+        (Some(pa), Some(pb)) => {
+            let dp = (pb.p - pa.p).length();
+            let pos_diff =
+                pa.p.x.to_bits() != pb.p.x.to_bits() || pa.p.y.to_bits() != pb.p.y.to_bits();
+            let rot_diff = pa.q.cos.to_bits() != pb.q.cos.to_bits()
+                || pa.q.sin.to_bits() != pb.q.sin.to_bits();
+            let vel_diff = wa.body_velocity(id) != wb.body_velocity(id);
+            let shape_diff = body_shapes_differ_2d(wa, wb, id);
+            (pos_diff || rot_diff || vel_diff || shape_diff, dp)
+        }
+        _ => (true, 0.0),
+    }
+}
+
+pub(super) fn count_divergent_bodies_3d(wa: &World3d, wb: &World3d) -> (u32, f32) {
+    let mut ids = BTreeSet::new();
+    wa.visit_bodies(|id, _| {
+        ids.insert(id.raw());
+    });
+    wb.visit_bodies(|id, _| {
+        ids.insert(id.raw());
+    });
+    let mut count = 0u32;
+    let mut max_dp = 0.0_f32;
+    for raw in ids {
+        let id = BodyId3d::from_raw((raw >> 32) as u32, raw as u32);
+        let (div, dp) = body_diverges_3d(wa, wb, id);
+        if div {
+            count += 1;
+            if dp.is_finite() {
+                max_dp = verim::math::max_f32(max_dp, dp);
+            }
+        }
+    }
+    (count, max_dp)
+}
+
+pub(super) fn count_divergent_bodies_2d(wa: &World2d, wb: &World2d) -> (u32, f32) {
+    let mut ids = BTreeSet::new();
+    wa.visit_bodies(|id, _| {
+        ids.insert(id.raw());
+    });
+    wb.visit_bodies(|id, _| {
+        ids.insert(id.raw());
+    });
+    let mut count = 0u32;
+    let mut max_dp = 0.0_f32;
+    for raw in ids {
+        let id = BodyId2d::from_raw((raw >> 32) as u32, raw as u32);
+        let (div, dp) = body_diverges_2d(wa, wb, id);
+        if div {
+            count += 1;
+            if dp.is_finite() {
+                max_dp = verim::math::max_f32(max_dp, dp);
+            }
+        }
+    }
+    (count, max_dp)
+}
+
+#[derive(Clone, Copy)]
+enum FieldValueKind {
+    F32,
+    F64,
+    U64,
+    Int,
+}
+
+fn classify_diff_field(field: &str) -> FieldValueKind {
+    match field {
+        "origin.x" | "origin.y" | "origin.z" => FieldValueKind::F64,
+        "user_data" | "body_a" | "body_b" | "body_id" | "owner" | "collider.id"
+        | "compound.body" | "compound.shape" | "shape.geometry" | "island_root" => {
+            FieldValueKind::U64
+        }
+        "awake"
+        | "sleeping"
+        | "disabled"
+        | "quarantined"
+        | "body_type"
+        | "flags"
+        | "locked_axes"
+        | "set_index"
+        | "shape_count"
+        | "link_count"
+        | "point_count"
+        | "manifold_count"
+        | "polygon.count"
+        | "point.feature_id"
+        | "touching"
+        | "is_sensor"
+        | "enable_hit_events"
+        | "enable_limit"
+        | "enable_motor"
+        | "collide_connected"
+        | "kind"
+        | "shape.kind"
+        | "filter.memberships"
+        | "filter.filters"
+        | "cache.phase"
+        | "cache.rows"
+        | "collider.link"
+        | "compound.epoch"
+        | "compound.generation"
+        | "compound.ordinal"
+        | "compound.slots"
+        | "compounds.len"
+        | "generic6dof.axis"
+        | "pulley.allow_slack"
+        | "swing_twist.has_motor"
+        | "material"
+        | "articulation" => FieldValueKind::Int,
+        _ => FieldValueKind::F32,
+    }
+}
+
+fn format_typed_bits(
+    field: &str,
+    a_bits: u64,
+    b_bits: u64,
+    a_bits_s: &mut String,
+    b_bits_s: &mut String,
+    ulp_s: &mut String,
+) {
+    match classify_diff_field(field) {
+        FieldValueKind::F64 => {
+            let _ = write!(a_bits_s, "0x{a_bits:016x}");
+            let _ = write!(b_bits_s, "0x{b_bits:016x}");
+            if let Some(u) = ulp_distance_f64(a_bits, b_bits) {
+                *ulp_s = u.to_string();
+            }
+        }
+        FieldValueKind::U64 => {
+            let _ = write!(a_bits_s, "0x{a_bits:016x}");
+            let _ = write!(b_bits_s, "0x{b_bits:016x}");
+        }
+        FieldValueKind::Int => {
+            if a_bits > u32::MAX as u64 || b_bits > u32::MAX as u64 {
+                let _ = write!(a_bits_s, "0x{a_bits:016x}");
+                let _ = write!(b_bits_s, "0x{b_bits:016x}");
+            } else {
+                let _ = write!(a_bits_s, "{a_bits}");
+                let _ = write!(b_bits_s, "{b_bits}");
+            }
+        }
+        FieldValueKind::F32 => {
+            // Safety guard: never truncate a 64-bit value if upper 32 bits are nonzero.
+            if a_bits > u32::MAX as u64 || b_bits > u32::MAX as u64 {
+                let _ = write!(a_bits_s, "0x{a_bits:016x}");
+                let _ = write!(b_bits_s, "0x{b_bits:016x}");
+            } else {
+                let a32 = a_bits as u32;
+                let b32 = b_bits as u32;
+                let _ = write!(a_bits_s, "0x{a32:08x}");
+                let _ = write!(b_bits_s, "0x{b32:08x}");
+                if let Some(u) = ulp_distance_f32(a32, b32) {
+                    *ulp_s = u.to_string();
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn format_diff_3d(
+    d: WorldStateDiff3d,
+    primary_body: &mut Option<u64>,
+    kind: &mut &'static str,
+    target: &mut String,
+    field: &mut String,
+    a_bits_s: &mut String,
+    b_bits_s: &mut String,
+    ulp_s: &mut String,
+) {
+    match d {
+        WorldStateDiff3d::StepIndex { a, b } => {
+            *kind = "StepIndex";
+            target.push_str("World");
+            field.push_str("step_index");
+            let _ = write!(a_bits_s, "{a}");
+            let _ = write!(b_bits_s, "{b}");
+        }
+        WorldStateDiff3d::GlobalField {
+            field: f,
+            a_bits,
+            b_bits,
+        } => {
+            *kind = "GlobalField";
+            target.push_str("World");
+            field.push_str(f);
+            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+        }
+        WorldStateDiff3d::BodyPosition {
+            id,
+            field: f,
+            a_bits,
+            b_bits,
+            ..
+        } => {
+            *primary_body = Some(id.raw());
+            *kind = "BodyPosition";
+            let _ = write!(target, "Body({}:{})", id.index, id.generation);
+            field.push_str(f);
+            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+        }
+        WorldStateDiff3d::BodyField {
+            id,
+            field: f,
+            a_bits,
+            b_bits,
+        } => {
+            *primary_body = Some(id.raw());
+            *kind = "BodyField";
+            let _ = write!(target, "Body({}:{})", id.index, id.generation);
+            field.push_str(f);
+            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+        }
+        WorldStateDiff3d::ShapeField {
+            id,
+            field: f,
+            a_bits,
+            b_bits,
+        } => {
+            *kind = "ShapeField";
+            let _ = write!(target, "Shape({}:{})", id.index, id.generation);
+            field.push_str(f);
+            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+        }
+        WorldStateDiff3d::JointField {
+            id,
+            field: f,
+            a_bits,
+            b_bits,
+        } => {
+            *kind = "JointField";
+            let _ = write!(target, "Joint({}:{})", id.index, id.generation);
+            field.push_str(f);
+            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+        }
+        WorldStateDiff3d::ContactField {
+            shapes,
+            field: f,
+            a_bits,
+            b_bits,
+        } => {
+            *kind = "ContactField";
+            let _ = write!(
+                target,
+                "Contact({}:{}, {}:{})",
+                shapes[0].index, shapes[0].generation, shapes[1].index, shapes[1].generation
+            );
+            field.push_str(f);
+            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+        }
+        WorldStateDiff3d::BodyCount { a, b } => {
+            *kind = "BodyCount";
+            target.push_str("World");
+            field.push_str("body_count");
+            let _ = write!(a_bits_s, "{a}");
+            let _ = write!(b_bits_s, "{b}");
+        }
+        other => {
+            *kind = "WorldDiff";
+            let _ = write!(target, "{other:?}");
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn format_diff_2d(
+    d: WorldStateDiff2d,
+    primary_body: &mut Option<u64>,
+    kind: &mut &'static str,
+    target: &mut String,
+    field: &mut String,
+    a_bits_s: &mut String,
+    b_bits_s: &mut String,
+    ulp_s: &mut String,
+) {
+    match d {
+        WorldStateDiff2d::StepIndex { a, b } => {
+            *kind = "StepIndex";
+            target.push_str("World");
+            field.push_str("step_index");
+            let _ = write!(a_bits_s, "{a}");
+            let _ = write!(b_bits_s, "{b}");
+        }
+        WorldStateDiff2d::GlobalField {
+            field: f,
+            a_bits,
+            b_bits,
+        } => {
+            *kind = "GlobalField";
+            target.push_str("World");
+            field.push_str(f);
+            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+        }
+        WorldStateDiff2d::BodyField {
+            id,
+            field: f,
+            a_bits,
+            b_bits,
+        } => {
+            *primary_body = Some(id.raw());
+            *kind = "BodyField";
+            let _ = write!(target, "Body({}:{})", id.index, id.generation);
+            field.push_str(f);
+            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+        }
+        WorldStateDiff2d::ShapeField {
+            id,
+            field: f,
+            a_bits,
+            b_bits,
+        } => {
+            *kind = "ShapeField";
+            let _ = write!(target, "Shape({}:{})", id.index, id.generation);
+            field.push_str(f);
+            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+        }
+        WorldStateDiff2d::JointField {
+            id,
+            field: f,
+            a_bits,
+            b_bits,
+        } => {
+            *kind = "JointField";
+            let _ = write!(target, "Joint({}:{})", id.index, id.generation);
+            field.push_str(f);
+            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+        }
+        WorldStateDiff2d::ContactField {
+            shapes,
+            field: f,
+            a_bits,
+            b_bits,
+        } => {
+            *kind = "ContactField";
+            let _ = write!(
+                target,
+                "Contact({}:{}, {}:{})",
+                shapes[0].index, shapes[0].generation, shapes[1].index, shapes[1].generation
+            );
+            field.push_str(f);
+            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+        }
+        WorldStateDiff2d::BodyCount { a, b } => {
+            *kind = "BodyCount";
+            target.push_str("World");
+            field.push_str("body_count");
+            let _ = write!(a_bits_s, "{a}");
+            let _ = write!(b_bits_s, "{b}");
+        }
+        other => {
+            *kind = "WorldDiff";
+            let _ = write!(target, "{other:?}");
+        }
+    }
+}
+
+pub(super) fn hex32(bytes: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(64);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+pub(super) fn escape_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
