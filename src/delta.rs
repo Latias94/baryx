@@ -6,6 +6,10 @@
 //! newly discovered) plus removed `BodyId`s and sleep/wake/teleport lifecycle flags. Sleeping or
 //! motionless scenes emit a minimal 92-byte header-only packet. Decoders authenticate BLAKE3 and
 //! limits before mutating the target world and roll back atomically on any apply error.
+//! Every update for a sleeping dynamic body reasserts sleep after the writes, including
+//! motion sampled across a wake/sleep cycle whose events have already expired.
+//! Hosts mirror enable/disable transitions separately. Disabled 3D bodies participate in pose
+//! updates only. Mounted static chunks are host-owned and excluded even from removal tracking.
 
 pub use baryx_foundation::binary::delta::{
     BodyDelta2d, BodyDelta3d, BodyDeltaFlags, DELTA_HEADER_LEN, DELTA_MAGIC, DELTA_SCHEMA_MAJOR,
@@ -50,7 +54,7 @@ mod d2_delta {
     use super::shared::{checked_quantize_dyadic_f32_canonical, f32_bits_eq, quant_f32_canon};
     use super::*;
     use alloc::{collections::BTreeMap, vec::Vec};
-    use baryx_2d::{BodyId, BodyType, Transform2, Vec2, World2d, World2dSnapshot};
+    use baryx_2d::{BodyId, BodyType, Transform2, Vec2, World2d};
     use baryx_foundation::binary::WorldKind;
     use baryx_foundation::error::PhysicsError;
     use baryx_foundation::math::DVec2;
@@ -207,7 +211,8 @@ mod d2_delta {
                 let awake = world.is_body_awake(id).unwrap_or(false);
                 let body_type = world.body_type(id);
                 let is_static = body_type == Some(BodyType::Static);
-                let is_dynamic = body_type == Some(BodyType::Dynamic);
+                let is_dynamic =
+                    body_type == Some(BodyType::Dynamic) && world.is_body_enabled(id) == Some(true);
                 let (q_lin, q_ang) = if is_static {
                     (Vec2::ZERO, 0.0)
                 } else {
@@ -254,7 +259,6 @@ mod d2_delta {
                         );
                     }
                     Some(prev) => {
-                        let went_to_sleep = is_dynamic && !awake && (moved_sleep || prev.awake);
                         let woke_up = is_dynamic && awake && !prev.awake;
                         let pos_delta = DeltaPosition2d::relative_dvec2(
                             prev.pos,
@@ -265,10 +269,10 @@ mod d2_delta {
                         let rot_changed = rot_bits != prev.rot_bits;
                         let lin_changed = !is_static && !vec2_bits_eq(q_lin, prev.lin_vel);
                         let ang_changed = !is_static && !f32_bits_eq(q_ang, prev.ang_vel);
-                        let flag_changed = went_to_sleep || woke_up || teleported;
-
-                        if pos_changed || rot_changed || lin_changed || ang_changed || flag_changed
-                        {
+                        let went_to_sleep = is_dynamic && !awake;
+                        let sleep_event = went_to_sleep && (prev.awake || moved_sleep);
+                        let changed = pos_changed || rot_changed || lin_changed || ang_changed;
+                        if changed || sleep_event || woke_up || teleported {
                             let resolved_pos = if pos_changed {
                                 let rv = pos_delta.resolve_vec2(
                                     Vec2::new(prev.pos.x as f32, prev.pos.y as f32),
@@ -383,10 +387,7 @@ mod d2_delta {
                 return Ok(frame);
             }
 
-            let mut backup = World2dSnapshot::default();
-            world.capture_snapshot(&mut backup);
-
-            let outcome = (|| -> Result<(), PhysicsError> {
+            world.try_sync_transaction(|world| -> Result<(), PhysicsError> {
                 for &id in &frame.removed_bodies {
                     if world.body_transform(id).is_some() {
                         world.destroy_body(id)?;
@@ -403,7 +404,7 @@ mod d2_delta {
                         }
                         continue;
                     };
-                    if b.position.is_some() || b.rotation.is_some() {
+                    if b.position.is_some() || b.rotation.is_some() || b.flags.teleported {
                         let new_p = match b.position {
                             Some(dp) => {
                                 dp.resolve_vec2(cur_tf.p, frame.quant.position_frac_bits)?
@@ -411,7 +412,11 @@ mod d2_delta {
                             None => cur_tf.p,
                         };
                         let new_q = b.rotation.unwrap_or(cur_tf.q);
-                        world.set_body_transform(b.body_id, Transform2 { p: new_p, q: new_q })?;
+                        world.sync_body_transform(
+                            b.body_id,
+                            Transform2 { p: new_p, q: new_q },
+                            b.flags.teleported,
+                        )?;
                     }
                     if (b.linear_velocity.is_some() || b.angular_velocity.is_some())
                         && world.body_type(b.body_id) != Some(BodyType::Static)
@@ -436,17 +441,12 @@ mod d2_delta {
                     } else if b.flags.went_to_sleep
                         && world.body_type(b.body_id) == Some(BodyType::Dynamic)
                     {
-                        let _ = world.set_body_sleeping(b.body_id, true);
+                        world.set_body_sleeping(b.body_id, true)?;
                     }
                 }
 
                 Ok(())
-            })();
-
-            if let Err(err) = outcome {
-                let _ = world.restore_snapshot(&backup);
-                return Err(err);
-            }
+            })?;
             Ok(frame)
         }
     }
@@ -577,7 +577,8 @@ mod d2_delta {
                 let awake = world.inner().is_body_awake(id).unwrap_or(false);
                 let body_type = world.inner().body_type(id);
                 let is_static = body_type == Some(BodyType::Static);
-                let is_dynamic = body_type == Some(BodyType::Dynamic);
+                let is_dynamic =
+                    body_type == Some(BodyType::Dynamic) && world.is_body_enabled(id) == Some(true);
                 let (q_lin, q_ang) = if is_static {
                     (Vec2::ZERO, 0.0)
                 } else {
@@ -623,7 +624,6 @@ mod d2_delta {
                         );
                     }
                     Some(prev) => {
-                        let went_to_sleep = is_dynamic && !awake && (moved_sleep || prev.awake);
                         let woke_up = is_dynamic && awake && !prev.awake;
                         let pos_delta = DeltaPosition2d::relative_dvec2(
                             prev.pos,
@@ -634,10 +634,10 @@ mod d2_delta {
                         let rot_changed = rot_bits != prev.rot_bits;
                         let lin_changed = !is_static && !vec2_bits_eq(q_lin, prev.lin_vel);
                         let ang_changed = !is_static && !f32_bits_eq(q_ang, prev.ang_vel);
-                        let flag_changed = went_to_sleep || woke_up || teleported;
-
-                        if pos_changed || rot_changed || lin_changed || ang_changed || flag_changed
-                        {
+                        let went_to_sleep = is_dynamic && !awake;
+                        let sleep_event = went_to_sleep && (prev.awake || moved_sleep);
+                        let changed = pos_changed || rot_changed || lin_changed || ang_changed;
+                        if changed || sleep_event || woke_up || teleported {
                             let resolved_pos = if pos_changed {
                                 pos_delta.resolve_dvec2(prev.pos, self.quant.position_frac_bits)?
                             } else {
@@ -748,10 +748,7 @@ mod d2_delta {
                 return Ok(frame);
             }
 
-            let mut backup = baryx_2d::World2dF64Snapshot::default();
-            world.capture_snapshot(&mut backup);
-
-            let outcome = (|| -> Result<(), PhysicsError> {
+            world.try_sync_transaction(|world| -> Result<(), PhysicsError> {
                 for &id in &frame.removed_bodies {
                     if world.body_transform_f64(id).is_some() {
                         world.destroy_body(id)?;
@@ -766,7 +763,7 @@ mod d2_delta {
                         }
                         continue;
                     };
-                    if b.position.is_some() || b.rotation.is_some() {
+                    if b.position.is_some() || b.rotation.is_some() || b.flags.teleported {
                         let new_p = match b.position {
                             Some(dp) => {
                                 dp.resolve_dvec2(cur_tf.p, frame.quant.position_frac_bits)?
@@ -774,9 +771,10 @@ mod d2_delta {
                             None => cur_tf.p,
                         };
                         let new_q = b.rotation.unwrap_or(cur_tf.q);
-                        world.set_body_transform_f64(
+                        world.sync_body_transform_f64(
                             b.body_id,
                             baryx_2d::WorldTransform2F64 { p: new_p, q: new_q },
+                            b.flags.teleported,
                         )?;
                     }
                     if (b.linear_velocity.is_some() || b.angular_velocity.is_some())
@@ -802,16 +800,11 @@ mod d2_delta {
                     } else if b.flags.went_to_sleep
                         && world.inner().body_type(b.body_id) == Some(BodyType::Dynamic)
                     {
-                        let _ = world.set_body_sleeping(b.body_id, true);
+                        world.set_body_sleeping(b.body_id, true)?;
                     }
                 }
                 Ok(())
-            })();
-
-            if let Err(err) = outcome {
-                let _ = world.restore_snapshot(&backup);
-                return Err(err);
-            }
+            })?;
             Ok(frame)
         }
     }
@@ -827,7 +820,7 @@ mod d3_delta {
     use super::shared::{checked_quantize_dyadic_f32_canonical, f32_bits_eq, quant_f32_canon};
     use super::*;
     use alloc::{collections::BTreeMap, vec::Vec};
-    use baryx_3d::{BodyId, BodyPose3d, BodyType, DVec3, Vec3, World3d, World3dSnapshot};
+    use baryx_3d::{BodyId, BodyPose3d, BodyType, DVec3, Vec3, World3d};
     use baryx_foundation::binary::WorldKind;
     use baryx_foundation::error::PhysicsError;
 
@@ -838,6 +831,7 @@ mod d3_delta {
         lin_vel: Vec3,
         ang_vel: Vec3,
         awake: bool,
+        pose_only: bool,
     }
 
     #[inline]
@@ -910,8 +904,12 @@ mod d3_delta {
         pub fn sync_baseline(&mut self, world: &World3d) {
             self.baseline.clear();
             world.visit_bodies(|id, pose| {
-                let is_static = world.body_type(id) == Some(BodyType::Static);
-                let (lin_vel, ang_vel) = if is_static {
+                if world.is_body_mounted(id) == Some(true) {
+                    return;
+                }
+                let pose_only = world.body_type(id) == Some(BodyType::Static)
+                    || world.is_body_enabled(id) != Some(true);
+                let (lin_vel, ang_vel) = if pose_only {
                     (Vec3::ZERO, Vec3::ZERO)
                 } else {
                     let (lv, av) = world.body_velocity(id).unwrap_or((Vec3::ZERO, Vec3::ZERO));
@@ -934,6 +932,7 @@ mod d3_delta {
                             lin_vel,
                             ang_vel,
                             awake,
+                            pose_only,
                         },
                     );
                 }
@@ -965,6 +964,9 @@ mod d3_delta {
 
             let mut live: BTreeMap<BodyId, BodyPose3d<Vec3>> = BTreeMap::new();
             world.visit_bodies(|id, pose| {
+                if world.is_body_mounted(id) == Some(true) {
+                    return;
+                }
                 live.insert(id, pose);
             });
 
@@ -992,9 +994,10 @@ mod d3_delta {
                     world.body_velocity(id).unwrap_or((Vec3::ZERO, Vec3::ZERO));
                 let awake = world.is_body_awake(id).unwrap_or(false);
                 let body_type = world.body_type(id);
-                let is_static = body_type == Some(BodyType::Static);
-                let is_dynamic = body_type == Some(BodyType::Dynamic);
-                let (q_lin, q_ang) = if is_static {
+                let pose_only =
+                    body_type == Some(BodyType::Static) || world.is_body_enabled(id) != Some(true);
+                let is_dynamic = body_type == Some(BodyType::Dynamic) && !pose_only;
+                let (q_lin, q_ang) = if pose_only {
                     (Vec3::ZERO, Vec3::ZERO)
                 } else {
                     (
@@ -1019,8 +1022,8 @@ mod d3_delta {
                             body_id: id,
                             position: Some(qpos),
                             rotation: Some(packed_rot),
-                            linear_velocity: (!is_static).then_some(q_lin),
-                            angular_velocity: (!is_static).then_some(q_ang),
+                            linear_velocity: (!pose_only).then_some(q_lin),
+                            angular_velocity: (!pose_only).then_some(q_ang),
                             flags: BodyDeltaFlags {
                                 went_to_sleep,
                                 woke_up,
@@ -1039,11 +1042,11 @@ mod d3_delta {
                                 lin_vel: q_lin,
                                 ang_vel: q_ang,
                                 awake,
+                                pose_only,
                             },
                         );
                     }
                     Some(prev) => {
-                        let went_to_sleep = is_dynamic && !awake && (moved_sleep || prev.awake);
                         let woke_up = is_dynamic && awake && (moved_wake || !prev.awake);
                         let pos_delta = DeltaPosition3d::relative_dvec3(
                             prev.pos,
@@ -1053,12 +1056,16 @@ mod d3_delta {
                         let pos_changed =
                             !matches!(pos_delta, DeltaPosition3d::Relative([0, 0, 0]));
                         let rot_changed = packed_rot != prev.rot;
-                        let lin_changed = !is_static && !vec3_bits_eq(q_lin, prev.lin_vel);
-                        let ang_changed = !is_static && !vec3_bits_eq(q_ang, prev.ang_vel);
-                        let flag_changed = went_to_sleep || woke_up || teleported;
-
-                        if pos_changed || rot_changed || lin_changed || ang_changed || flag_changed
-                        {
+                        // Disabled bodies have no velocity buffer. Synchronize both components
+                        // on reactivation, even when they match the last enabled sample.
+                        let lin_changed =
+                            !pose_only && (prev.pose_only || !vec3_bits_eq(q_lin, prev.lin_vel));
+                        let ang_changed =
+                            !pose_only && (prev.pose_only || !vec3_bits_eq(q_ang, prev.ang_vel));
+                        let went_to_sleep = is_dynamic && !awake;
+                        let sleep_event = went_to_sleep && (prev.awake || moved_sleep);
+                        let changed = pos_changed || rot_changed || lin_changed || ang_changed;
+                        if changed || sleep_event || woke_up || teleported {
                             let resolved_pos = if pos_changed {
                                 let rv = pos_delta.resolve_vec3(
                                     Vec3::new(
@@ -1092,6 +1099,16 @@ mod d3_delta {
                                     lin_vel: if lin_changed { q_lin } else { prev.lin_vel },
                                     ang_vel: if ang_changed { q_ang } else { prev.ang_vel },
                                     awake,
+                                    pose_only,
+                                },
+                            );
+                        } else if pose_only && !prev.pose_only {
+                            next_baseline.insert(
+                                id,
+                                Baseline3d {
+                                    pose_only,
+                                    awake,
+                                    ..prev
                                 },
                             );
                         }
@@ -1177,10 +1194,7 @@ mod d3_delta {
                 return Ok(frame);
             }
 
-            let mut backup = World3dSnapshot::default();
-            world.capture_snapshot(&mut backup);
-
-            let outcome = (|| -> Result<(), PhysicsError> {
+            world.try_core_transaction(&mut Default::default(), |world| {
                 for &id in &frame.removed_bodies {
                     if world.body_transform(id).is_some() {
                         world.destroy_body(id)?;
@@ -1197,7 +1211,7 @@ mod d3_delta {
                         }
                         continue;
                     };
-                    if b.position.is_some() || b.rotation.is_some() {
+                    if b.position.is_some() || b.rotation.is_some() || b.flags.teleported {
                         let new_p = match b.position {
                             Some(dp) => {
                                 dp.resolve_vec3(cur_tf.p, frame.quant.position_frac_bits)?
@@ -1205,7 +1219,7 @@ mod d3_delta {
                             None => cur_tf.p,
                         };
                         let new_q = b.rotation.map_or(cur_tf.q, DeltaRotation3d::to_quat);
-                        world.set_body_transform(b.body_id, new_p, new_q)?;
+                        world.sync_body_transform(b.body_id, new_p, new_q, b.flags.teleported)?;
                     }
                     if (b.linear_velocity.is_some() || b.angular_velocity.is_some())
                         && world.body_type(b.body_id) != Some(BodyType::Static)
@@ -1231,17 +1245,12 @@ mod d3_delta {
                     } else if b.flags.went_to_sleep
                         && world.body_type(b.body_id) == Some(BodyType::Dynamic)
                     {
-                        let _ = world.set_body_sleeping(b.body_id, true);
+                        world.set_body_sleeping(b.body_id, true)?;
                     }
                 }
 
                 Ok(())
-            })();
-
-            if let Err(err) = outcome {
-                let _ = world.restore_snapshot(&backup);
-                return Err(err);
-            }
+            })?;
             Ok(frame)
         }
     }
@@ -1295,8 +1304,12 @@ mod d3_delta {
         pub fn sync_baseline(&mut self, world: &baryx_3d::World3dF64) {
             self.baseline.clear();
             world.visit_bodies(|id, pose| {
-                let is_static = world.body_type(id) == Some(BodyType::Static);
-                let (lin_vel, ang_vel) = if is_static {
+                if world.is_body_mounted(id) == Some(true) {
+                    return;
+                }
+                let pose_only = world.body_type(id) == Some(BodyType::Static)
+                    || world.is_body_enabled(id) != Some(true);
+                let (lin_vel, ang_vel) = if pose_only {
                     (Vec3::ZERO, Vec3::ZERO)
                 } else {
                     let (lv, av) = world.body_velocity(id).unwrap_or((Vec3::ZERO, Vec3::ZERO));
@@ -1315,6 +1328,7 @@ mod d3_delta {
                             lin_vel,
                             ang_vel,
                             awake,
+                            pose_only,
                         },
                     );
                 }
@@ -1346,6 +1360,9 @@ mod d3_delta {
 
             let mut live: BTreeMap<BodyId, BodyPose3d<DVec3>> = BTreeMap::new();
             world.visit_bodies(|id, pose| {
+                if world.is_body_mounted(id) == Some(true) {
+                    return;
+                }
                 live.insert(id, pose);
             });
 
@@ -1368,9 +1385,10 @@ mod d3_delta {
                     world.body_velocity(id).unwrap_or((Vec3::ZERO, Vec3::ZERO));
                 let awake = world.is_body_awake(id).unwrap_or(false);
                 let body_type = world.body_type(id);
-                let is_static = body_type == Some(BodyType::Static);
-                let is_dynamic = body_type == Some(BodyType::Dynamic);
-                let (q_lin, q_ang) = if is_static {
+                let pose_only =
+                    body_type == Some(BodyType::Static) || world.is_body_enabled(id) != Some(true);
+                let is_dynamic = body_type == Some(BodyType::Dynamic) && !pose_only;
+                let (q_lin, q_ang) = if pose_only {
                     (Vec3::ZERO, Vec3::ZERO)
                 } else {
                     (
@@ -1395,8 +1413,8 @@ mod d3_delta {
                             body_id: id,
                             position: Some(qpos),
                             rotation: Some(packed_rot),
-                            linear_velocity: (!is_static).then_some(q_lin),
-                            angular_velocity: (!is_static).then_some(q_ang),
+                            linear_velocity: (!pose_only).then_some(q_lin),
+                            angular_velocity: (!pose_only).then_some(q_ang),
                             flags: BodyDeltaFlags {
                                 went_to_sleep,
                                 woke_up,
@@ -1411,11 +1429,11 @@ mod d3_delta {
                                 lin_vel: q_lin,
                                 ang_vel: q_ang,
                                 awake,
+                                pose_only,
                             },
                         );
                     }
                     Some(prev) => {
-                        let went_to_sleep = is_dynamic && !awake && (moved_sleep || prev.awake);
                         let woke_up = is_dynamic && awake && (moved_wake || !prev.awake);
                         let pos_delta = DeltaPosition3d::relative_dvec3(
                             prev.pos,
@@ -1425,12 +1443,16 @@ mod d3_delta {
                         let pos_changed =
                             !matches!(pos_delta, DeltaPosition3d::Relative([0, 0, 0]));
                         let rot_changed = packed_rot != prev.rot;
-                        let lin_changed = !is_static && !vec3_bits_eq(q_lin, prev.lin_vel);
-                        let ang_changed = !is_static && !vec3_bits_eq(q_ang, prev.ang_vel);
-                        let flag_changed = went_to_sleep || woke_up || teleported;
-
-                        if pos_changed || rot_changed || lin_changed || ang_changed || flag_changed
-                        {
+                        // Disabled bodies have no velocity buffer. Synchronize both components
+                        // on reactivation, even when they match the last enabled sample.
+                        let lin_changed =
+                            !pose_only && (prev.pose_only || !vec3_bits_eq(q_lin, prev.lin_vel));
+                        let ang_changed =
+                            !pose_only && (prev.pose_only || !vec3_bits_eq(q_ang, prev.ang_vel));
+                        let went_to_sleep = is_dynamic && !awake;
+                        let sleep_event = went_to_sleep && (prev.awake || moved_sleep);
+                        let changed = pos_changed || rot_changed || lin_changed || ang_changed;
+                        if changed || sleep_event || woke_up || teleported {
                             let resolved_pos = if pos_changed {
                                 pos_delta.resolve_dvec3(prev.pos, self.quant.position_frac_bits)?
                             } else {
@@ -1456,6 +1478,16 @@ mod d3_delta {
                                     lin_vel: if lin_changed { q_lin } else { prev.lin_vel },
                                     ang_vel: if ang_changed { q_ang } else { prev.ang_vel },
                                     awake,
+                                    pose_only,
+                                },
+                            );
+                        } else if pose_only && !prev.pose_only {
+                            next_baseline.insert(
+                                id,
+                                Baseline3d {
+                                    pose_only,
+                                    awake,
+                                    ..prev
                                 },
                             );
                         }
@@ -1541,10 +1573,7 @@ mod d3_delta {
                 return Ok(frame);
             }
 
-            let mut backup = baryx_3d::World3dF64Snapshot::default();
-            world.capture_snapshot(&mut backup);
-
-            let outcome = (|| -> Result<(), PhysicsError> {
+            world.try_core_transaction(&mut Default::default(), |world| {
                 for &id in &frame.removed_bodies {
                     if world.body_transform(id).is_some() {
                         world.destroy_body(id)?;
@@ -1559,7 +1588,7 @@ mod d3_delta {
                         }
                         continue;
                     };
-                    if b.position.is_some() || b.rotation.is_some() {
+                    if b.position.is_some() || b.rotation.is_some() || b.flags.teleported {
                         let new_p = match b.position {
                             Some(dp) => {
                                 dp.resolve_dvec3(cur_tf.p, frame.quant.position_frac_bits)?
@@ -1567,7 +1596,7 @@ mod d3_delta {
                             None => cur_tf.p,
                         };
                         let new_q = b.rotation.map_or(cur_tf.q, DeltaRotation3d::to_quat);
-                        world.set_body_transform(b.body_id, new_p, new_q)?;
+                        world.sync_body_transform(b.body_id, new_p, new_q, b.flags.teleported)?;
                     }
                     if (b.linear_velocity.is_some() || b.angular_velocity.is_some())
                         && world.body_type(b.body_id) != Some(BodyType::Static)
@@ -1591,16 +1620,11 @@ mod d3_delta {
                     } else if b.flags.went_to_sleep
                         && world.body_type(b.body_id) == Some(BodyType::Dynamic)
                     {
-                        let _ = world.set_body_sleeping(b.body_id, true);
+                        world.set_body_sleeping(b.body_id, true)?;
                     }
                 }
                 Ok(())
-            })();
-
-            if let Err(err) = outcome {
-                let _ = world.restore_snapshot(&backup);
-                return Err(err);
-            }
+            })?;
             Ok(frame)
         }
     }

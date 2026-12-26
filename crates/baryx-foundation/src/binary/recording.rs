@@ -54,7 +54,8 @@ const STREAM_READ_CHUNK_BYTES: usize = 64 << 10;
 
 const MAX_LABEL_BYTES: usize = 256;
 const MAX_NOTE_BYTES: usize = 1024;
-const MAX_COMMAND_BYTES_PER_FRAME: usize = 4 << 20;
+/// Maximum encoded command stream size per frame, including command headers.
+pub const MAX_COMMAND_BYTES_PER_FRAME: usize = 4 << 20;
 /// Fixed wire byte length of an embedded [`RecordingStepProfile`] record.
 pub const RECORDING_STEP_PROFILE_BYTES: usize = 64;
 
@@ -1469,6 +1470,8 @@ mod std_streaming {
     }
 
     /// Bounded-RAM streaming writer emitting BLAKE3-authenticated `BARYXSTR` v1 chunks into any [`Write`].
+    /// A failed chunk write may have emitted a prefix. Discard the stream after an I/O error.
+    /// Subsequent writes, flushes and finish will fail without touching the sink.
     pub struct StreamingRecordingWriter<W: Write> {
         writer: W,
         config: StreamChunkConfig,
@@ -1478,7 +1481,7 @@ mod std_streaming {
         chunk_index: u32,
         total_frames: u64,
         chain_hasher: blake3::Hasher,
-        finished: bool,
+        poisoned: bool,
     }
 
     impl<W: Write> StreamingRecordingWriter<W> {
@@ -1505,8 +1508,18 @@ mod std_streaming {
                 chunk_index: 0,
                 total_frames: 0,
                 chain_hasher,
-                finished: false,
+                poisoned: false,
             })
+        }
+
+        /// Reject further work after a possibly partial chunk write.
+        pub fn ensure_writable(&self) -> Result<(), StreamingRecordingError> {
+            if self.poisoned {
+                return Err(
+                    io::Error::other("discard the recording after a failed chunk write").into(),
+                );
+            }
+            Ok(())
         }
 
         /// Appends one frame, sealing and writing a chunk whenever the chunk budget is reached.
@@ -1514,9 +1527,7 @@ mod std_streaming {
             &mut self,
             frame: RecordingFrame,
         ) -> Result<(), StreamingRecordingError> {
-            if self.finished {
-                return Err(PhysicsError::InvalidParameter.into());
-            }
+            self.ensure_writable()?;
             let mut check_prev = self.prev_tick;
             validate_frame_for_encode(&frame, &mut check_prev)?;
             let est = 41
@@ -1528,37 +1539,43 @@ mod std_streaming {
                 } else {
                     0
                 };
-            self.prev_tick = check_prev;
+            let previous_estimate = self.pending_est_bytes;
             self.pending.push(frame);
             self.pending_est_bytes = self.pending_est_bytes.saturating_add(est);
-            if self.pending.len() >= self.config.frames_per_chunk
-                || self.pending_est_bytes >= self.config.max_chunk_bytes
-            {
-                self.flush_chunk()?;
+            let full = self.pending.len() >= self.config.frames_per_chunk
+                || self.pending_est_bytes >= self.config.max_chunk_bytes;
+            if full && let Err(error) = self.flush_chunk() {
+                self.pending.pop();
+                self.pending_est_bytes = previous_estimate;
+                return Err(error);
             }
+            self.prev_tick = check_prev;
             Ok(())
         }
 
         /// Seals and writes any buffered frames as an authenticated chunk immediately.
         pub fn flush_chunk(&mut self) -> Result<(), StreamingRecordingError> {
-            if self.finished {
-                return Err(PhysicsError::InvalidParameter.into());
-            }
+            self.ensure_writable()?;
             if self.pending.is_empty() {
                 return Ok(());
             }
             let (chunk_bytes, chunk_checksum) =
                 build_stream_chunk_bytes(self.chunk_index, &self.pending, self.config.compress)?;
-            self.writer.write_all(&chunk_bytes)?;
-            self.chain_hasher.update(&chunk_checksum);
-            self.chunk_index = self
+            let next_index = self
                 .chunk_index
                 .checked_add(1)
                 .ok_or(PhysicsError::CapacityExceeded)?;
-            self.total_frames = self
+            let next_total = self
                 .total_frames
                 .checked_add(self.pending.len() as u64)
                 .ok_or(PhysicsError::CapacityExceeded)?;
+            if let Err(error) = self.writer.write_all(&chunk_bytes) {
+                self.poisoned = true;
+                return Err(error.into());
+            }
+            self.chain_hasher.update(&chunk_checksum);
+            self.chunk_index = next_index;
+            self.total_frames = next_total;
             self.pending.clear();
             self.pending_est_bytes = 0;
             Ok(())
@@ -1572,7 +1589,6 @@ mod std_streaming {
                 build_stream_footer_bytes(self.chunk_index, self.total_frames, self.chain_hasher);
             self.writer.write_all(&footer)?;
             self.writer.flush()?;
-            self.finished = true;
             Ok(self.writer)
         }
 

@@ -22,8 +22,8 @@ use baryx_foundation::error::PhysicsError;
 
 pub use baryx_foundation::binary::compress::{COMPRESS_MAGIC, compress_block, decompress_block};
 pub use baryx_foundation::binary::recording::{
-    ChunkedRecordingDecoder, ChunkedRecordingWriter, DecodedRecording, MAX_RECORDING_DT,
-    MIN_RECORDING_DT, RECORDING_FLAG_COMPRESSED, RECORDING_FLAG_HAS_COMMANDS,
+    ChunkedRecordingDecoder, ChunkedRecordingWriter, DecodedRecording, MAX_COMMAND_BYTES_PER_FRAME,
+    MAX_RECORDING_DT, MIN_RECORDING_DT, RECORDING_FLAG_COMPRESSED, RECORDING_FLAG_HAS_COMMANDS,
     RECORDING_FLAG_HAS_PROFILES, RECORDING_MAGIC, RECORDING_SCHEMA_MAJOR, RECORDING_SCHEMA_MINOR,
     RECORDING_STEP_PROFILE_BYTES, RecordingArchive, RecordingArchiveRef, RecordingDivergence,
     RecordingEncodeOptions, RecordingFrame, RecordingFrameRef, RecordingHeader, RecordingLimits,
@@ -266,8 +266,8 @@ mod d2_rec {
     use baryx_2d::{
         BodyDesc2d, BodyId, Box2d, BreakableJointDesc2d, Capsule2d, ChainSegment2d, Circle2d,
         CollisionFilter, ConvexPolygon2d, JointDesc2d, JointId, JointKind2d, Rot2, ScaledShape2d,
-        Segment2d, Shape2d, ShapeDesc2d, Transform2, Vec2, World2d, World2dSnapshot,
-        WorldStateDiff2d, diff_world_state_2d,
+        Segment2d, Shape2d, ShapeDesc2d, Transform2, Vec2, World2d, WorldStateDiff2d,
+        diff_world_state_2d,
     };
     use baryx_core::scheduler::InlineScheduler;
     use baryx_foundation::math::{abs_f32, max_f32};
@@ -1003,6 +1003,9 @@ mod d2_rec {
                         w.bytes(payload)?;
                     }
                 }
+                if w.len() > MAX_COMMAND_BYTES_PER_FRAME {
+                    return Err(PhysicsError::CapacityExceeded);
+                }
             }
         }
         *out = buf;
@@ -1140,7 +1143,7 @@ mod d2_rec {
     pub fn apply_commands_2d_with_custom<F>(
         world: &mut World2d,
         commands: &[RecordedCommand2d],
-        mut custom_handler: F,
+        custom_handler: F,
     ) -> Result<(), PhysicsError>
     where
         F: FnMut(&mut World2d, u32, &[u8]) -> Result<(), PhysicsError>,
@@ -1148,89 +1151,90 @@ mod d2_rec {
         if commands.is_empty() {
             return Ok(());
         }
-        let mut backup = World2dSnapshot::default();
-        world.capture_snapshot(&mut backup);
-        let outcome = (|| -> Result<(), PhysicsError> {
-            for cmd in commands {
-                match cmd {
-                    RecordedCommand2d::CreateBody { desc, shapes } => {
-                        let id = world.create_body(*desc)?;
-                        for shape in shapes {
-                            world.attach_shape(id, shape.clone())?;
-                        }
-                    }
-                    RecordedCommand2d::AttachShape { body_id, shape } => {
-                        world.attach_shape(*body_id, shape.clone())?;
-                    }
-                    RecordedCommand2d::DestroyBody { body_id } => {
-                        world.destroy_body(*body_id)?;
-                    }
-                    RecordedCommand2d::SetTransform { body_id, transform } => {
-                        world.set_body_transform(*body_id, *transform)?;
-                    }
-                    RecordedCommand2d::SetKinematicTarget {
-                        body_id,
-                        position,
-                        rotation,
-                    } => {
-                        world.set_kinematic_target(*body_id, *position, *rotation)?;
-                    }
-                    RecordedCommand2d::SetVelocity {
-                        body_id,
-                        linear,
-                        angular,
-                    } => {
-                        world.set_body_velocity(*body_id, *linear, *angular)?;
-                    }
-                    RecordedCommand2d::SetSleeping { body_id, sleeping } => {
-                        world.set_body_sleeping(*body_id, *sleeping)?;
-                    }
-                    RecordedCommand2d::WakeBody { body_id } => {
-                        world.wake_body(*body_id)?;
-                    }
-                    RecordedCommand2d::ApplyForce { body_id, force } => {
-                        world.apply_force(*body_id, *force)?;
-                    }
-                    RecordedCommand2d::ApplyImpulse { body_id, impulse } => {
-                        world.apply_impulse(*body_id, *impulse)?;
-                    }
-                    RecordedCommand2d::ApplyImpulseAtPoint {
-                        body_id,
-                        impulse,
-                        point,
-                    } => {
-                        world.apply_impulse_at_point(*body_id, *impulse, *point)?;
-                    }
-                    RecordedCommand2d::ApplyTorque { body_id, torque } => {
-                        world.apply_torque(*body_id, *torque)?;
-                    }
-                    RecordedCommand2d::ApplyAngularImpulse { body_id, impulse } => {
-                        world.apply_angular_impulse(*body_id, *impulse)?;
-                    }
-                    RecordedCommand2d::CreateJoint { desc } => {
-                        let _ = world.create_joint(*desc)?;
-                    }
-                    RecordedCommand2d::DestroyJoint { joint_id } => {
-                        world.destroy_joint(*joint_id)?;
-                    }
-                    RecordedCommand2d::SetJointBreakLimits {
-                        joint_id,
-                        force,
-                        torque,
-                    } => {
-                        world.set_joint_break_limits(*joint_id, *force, *torque)?;
-                    }
-                    RecordedCommand2d::Custom { tag, payload } => {
-                        custom_handler(world, *tag, payload)?;
+        world.try_sync_transaction(|world| run_commands_2d(world, commands, custom_handler))
+    }
+
+    // The caller owns the transaction for the whole batch, recording step or seek.
+    fn run_commands_2d(
+        world: &mut World2d,
+        commands: &[RecordedCommand2d],
+        mut custom_handler: impl FnMut(&mut World2d, u32, &[u8]) -> Result<(), PhysicsError>,
+    ) -> Result<(), PhysicsError> {
+        for cmd in commands {
+            match cmd {
+                RecordedCommand2d::CreateBody { desc, shapes } => {
+                    let id = world.create_body(*desc)?;
+                    for shape in shapes {
+                        world.attach_shape(id, shape.clone())?;
                     }
                 }
+                RecordedCommand2d::AttachShape { body_id, shape } => {
+                    world.attach_shape(*body_id, shape.clone())?;
+                }
+                RecordedCommand2d::DestroyBody { body_id } => {
+                    world.destroy_body(*body_id)?;
+                }
+                RecordedCommand2d::SetTransform { body_id, transform } => {
+                    world.set_body_transform(*body_id, *transform)?;
+                }
+                RecordedCommand2d::SetKinematicTarget {
+                    body_id,
+                    position,
+                    rotation,
+                } => {
+                    world.set_kinematic_target(*body_id, *position, *rotation)?;
+                }
+                RecordedCommand2d::SetVelocity {
+                    body_id,
+                    linear,
+                    angular,
+                } => {
+                    world.set_body_velocity(*body_id, *linear, *angular)?;
+                }
+                RecordedCommand2d::SetSleeping { body_id, sleeping } => {
+                    world.set_body_sleeping(*body_id, *sleeping)?;
+                }
+                RecordedCommand2d::WakeBody { body_id } => {
+                    world.wake_body(*body_id)?;
+                }
+                RecordedCommand2d::ApplyForce { body_id, force } => {
+                    world.apply_force(*body_id, *force)?;
+                }
+                RecordedCommand2d::ApplyImpulse { body_id, impulse } => {
+                    world.apply_impulse(*body_id, *impulse)?;
+                }
+                RecordedCommand2d::ApplyImpulseAtPoint {
+                    body_id,
+                    impulse,
+                    point,
+                } => {
+                    world.apply_impulse_at_point(*body_id, *impulse, *point)?;
+                }
+                RecordedCommand2d::ApplyTorque { body_id, torque } => {
+                    world.apply_torque(*body_id, *torque)?;
+                }
+                RecordedCommand2d::ApplyAngularImpulse { body_id, impulse } => {
+                    world.apply_angular_impulse(*body_id, *impulse)?;
+                }
+                RecordedCommand2d::CreateJoint { desc } => {
+                    let _ = world.create_joint(*desc)?;
+                }
+                RecordedCommand2d::DestroyJoint { joint_id } => {
+                    world.destroy_joint(*joint_id)?;
+                }
+                RecordedCommand2d::SetJointBreakLimits {
+                    joint_id,
+                    force,
+                    torque,
+                } => {
+                    world.set_joint_break_limits(*joint_id, *force, *torque)?;
+                }
+                RecordedCommand2d::Custom { tag, payload } => {
+                    custom_handler(world, *tag, payload)?;
+                }
             }
-            Ok(())
-        })();
-        if outcome.is_err() {
-            let _ = world.restore_snapshot(&backup);
         }
-        outcome
+        Ok(())
     }
 
     /// Captures a [`RecordingStepProfile`] from `world.step_profile()`, `world.stats()`, and
@@ -1397,19 +1401,13 @@ mod d2_rec {
                 return Err(PhysicsError::InvalidParameter);
             }
 
-            let mut backup = World2dSnapshot::default();
-            world.capture_snapshot(&mut backup);
-            let outcome = (|| -> Result<(), PhysicsError> {
-                apply_commands_2d_with_custom(world, commands, custom_handler)?;
+            world.try_sync_transaction(|world| {
+                run_commands_2d(world, commands, custom_handler)?;
                 world.step(self.archive.fixed_dt, &InlineScheduler)?;
                 let embed_keyframe = self.archive.frames.is_empty()
                     || (self.archive.frames.len() as u64).is_multiple_of(self.keyframe_interval);
                 self.record_inner_prevalidated(world, encoded_cmds, note_owned, embed_keyframe)
-            })();
-            if outcome.is_err() {
-                let _ = world.restore_snapshot(&backup);
-            }
-            outcome
+            })
         }
 
         /// Appends the current `World2d` tick and unconditionally embeds a `BARYXWLD` keyframe.
@@ -1528,6 +1526,7 @@ mod d2_rec {
     }
 
     /// Bounded-RAM `std::io::Write` streaming 2D recorder emitting `BARYXSTR` v1 chunks.
+    /// Discard this recorder and the partial stream after an I/O error.
     #[cfg(feature = "std")]
     pub struct StreamingWorldRecorder2d<W: std::io::Write> {
         writer: StreamingRecordingWriter<W>,
@@ -1583,6 +1582,7 @@ mod d2_rec {
             commands: &[RecordedCommand2d],
             note: Option<&str>,
         ) -> Result<(), StreamingRecordingError> {
+            self.writer.ensure_writable()?;
             let note = validate_note(note)?;
             let encoded_cmds = if commands.is_empty() {
                 None
@@ -1641,6 +1641,7 @@ mod d2_rec {
             commands: &[RecordedCommand2d],
             note: Option<&str>,
         ) -> Result<(), StreamingRecordingError> {
+            self.writer.ensure_writable()?;
             let note_owned = validate_note(note)?;
             let encoded_cmds = if commands.is_empty() {
                 None
@@ -1657,17 +1658,11 @@ mod d2_rec {
                 return Err(PhysicsError::InvalidParameter.into());
             }
 
-            let mut backup = World2dSnapshot::default();
-            world.capture_snapshot(&mut backup);
-            let outcome = (|| -> Result<(), StreamingRecordingError> {
-                apply_commands_2d(world, commands)?;
+            world.try_sync_transaction(|world| {
+                run_commands_2d(world, commands, |_, _, _| Ok(()))?;
                 world.step(self.fixed_dt, &InlineScheduler)?;
                 self.record_frame_prevalidated(world, encoded_cmds, note_owned)
-            })();
-            if outcome.is_err() {
-                let _ = world.restore_snapshot(&backup);
-            }
-            outcome
+            })
         }
 
         /// Finishes the stream, writes the authenticated EOS footer, and returns the writer.
@@ -1774,18 +1769,15 @@ mod d2_rec {
         where
             H: FnMut(&mut World2d, u32, &[u8]) -> Result<(), PhysicsError>,
         {
-            self.restore_inner(
-                index,
-                world,
-                true,
-                &mut custom_handler,
-                |w, _next_tick, dt| w.step(dt, &InlineScheduler),
-            )
+            self.restore_inner(index, world, &mut custom_handler, |w, _next_tick, dt| {
+                w.step(dt, &InlineScheduler)
+            })
         }
 
         /// Like [`Self::restore_frame`], delegating each intermediate tick between the nearest
         /// preceding keyframe and `index` to `stepper(world, target_step_tick, fixed_dt)` so
         /// callers can replay custom external inputs or extension controllers.
+        /// Standard commands run before the callback. Custom payloads are ignored.
         pub fn restore_frame_with_stepper<F>(
             &self,
             index: usize,
@@ -1795,14 +1787,13 @@ mod d2_rec {
         where
             F: FnMut(&mut World2d, u64, f32) -> Result<(), PhysicsError>,
         {
-            self.restore_inner(index, world, false, &mut |_, _, _| Ok(()), stepper)
+            self.restore_inner(index, world, &mut |_, _, _| Ok(()), stepper)
         }
 
         fn restore_inner<H, F>(
             &self,
             index: usize,
             world: &mut World2d,
-            replay_recorded_commands: bool,
             custom_handler: &mut H,
             mut stepper: F,
         ) -> Result<u64, PhysicsError>
@@ -1830,10 +1821,7 @@ mod d2_rec {
             let blob = kf.world_state.ok_or(PhysicsError::BinaryMalformed)?;
             let dt = self.header().fixed_dt;
 
-            let mut backup = World2dSnapshot::default();
-            world.capture_snapshot(&mut backup);
-
-            let outcome = (|| -> Result<u64, PhysicsError> {
+            world.try_sync_transaction(|world| {
                 world.decode_binary_state_with_limits(blob, self.limits.binary_limits)?;
                 if world.step_index() != kf.tick {
                     return Err(PhysicsError::BinaryMalformed);
@@ -1851,9 +1839,9 @@ mod d2_rec {
                     for gap_tick in (cur_tick + 1)..frame.tick {
                         stepper(world, gap_tick, dt)?;
                     }
-                    if replay_recorded_commands && let Some(cmd_bytes) = frame.commands {
+                    if let Some(cmd_bytes) = frame.commands {
                         let cmds = decode_commands_2d(cmd_bytes)?;
-                        apply_commands_2d_with_custom(world, &cmds, &mut *custom_handler)?;
+                        run_commands_2d(world, &cmds, &mut *custom_handler)?;
                     }
                     stepper(world, frame.tick, dt)?;
                     cur_tick = frame.tick;
@@ -1865,12 +1853,7 @@ mod d2_rec {
                     return Err(PhysicsError::BinaryChecksum);
                 }
                 Ok(target.tick)
-            })();
-
-            if outcome.is_err() {
-                let _ = world.restore_snapshot(&backup);
-            }
-            outcome
+            })
         }
     }
 
@@ -1982,8 +1965,8 @@ mod d3_rec {
         JointDrive3d, JointFrame3d, JointId, JointKind3d, LockedAxes3d, OffsetCenterOfMassShape3d,
         PathConstraint3d, PathId, PathMotor3d, PathRotationMode3d, PulleyJoint3d, Quat,
         RackAndPinionJoint3d, ScaledShape3d, Shape3d, ShapeDesc3d, Sphere3d, SwingTwistJoint3d,
-        TaperedCapsule3d, TaperedCylinder3d, Transform3, Vec3, World3d, World3dSnapshot,
-        WorldStateDiff3d, diff_world_state_3d,
+        TaperedCapsule3d, TaperedCylinder3d, Transform3, Vec3, World3d, WorldStateDiff3d,
+        diff_world_state_3d,
     };
     use baryx_core::scheduler::InlineScheduler;
     use baryx_foundation::math::{abs_f32, max_f32};
@@ -2355,7 +2338,12 @@ mod d3_rec {
             6 => {
                 let n = read_vec3(r)?;
                 let off = r.finite_f32()?;
-                Shape3d::HalfSpace(HalfSpace3d::try_new(n, off)?)
+                let plane = HalfSpace3d {
+                    normal: n,
+                    offset: off,
+                };
+                plane.validate()?;
+                Shape3d::HalfSpace(plane)
             }
             7 => Shape3d::Empty(EmptyShape3d::try_new(read_vec3(r)?)?),
             8 => {
@@ -2910,6 +2898,9 @@ mod d3_rec {
                         w.bytes(payload)?;
                     }
                 }
+                if w.len() > MAX_COMMAND_BYTES_PER_FRAME {
+                    return Err(PhysicsError::CapacityExceeded);
+                }
             }
         }
         *out = buf;
@@ -3048,7 +3039,7 @@ mod d3_rec {
     pub fn apply_commands_3d_with_custom<F>(
         world: &mut World3d,
         commands: &[RecordedCommand3d],
-        mut custom_handler: F,
+        custom_handler: F,
     ) -> Result<(), PhysicsError>
     where
         F: FnMut(&mut World3d, u32, &[u8]) -> Result<(), PhysicsError>,
@@ -3056,93 +3047,94 @@ mod d3_rec {
         if commands.is_empty() {
             return Ok(());
         }
-        let mut backup = World3dSnapshot::default();
-        world.capture_snapshot(&mut backup);
-        let outcome = (|| -> Result<(), PhysicsError> {
-            for cmd in commands {
-                match cmd {
-                    RecordedCommand3d::CreateBody { desc, shapes } => {
-                        let id = world.create_body(*desc)?;
-                        for shape in shapes {
-                            world.attach_shape(id, shape.clone())?;
-                        }
-                    }
-                    RecordedCommand3d::AttachShape { body_id, shape } => {
-                        world.attach_shape(*body_id, shape.clone())?;
-                    }
-                    RecordedCommand3d::DestroyBody { body_id } => {
-                        world.destroy_body(*body_id)?;
-                    }
-                    RecordedCommand3d::SetTransform {
-                        body_id,
-                        position,
-                        rotation,
-                    } => {
-                        world.set_body_transform(*body_id, *position, *rotation)?;
-                    }
-                    RecordedCommand3d::SetKinematicTarget {
-                        body_id,
-                        position,
-                        rotation,
-                    } => {
-                        world.set_kinematic_target(*body_id, *position, *rotation)?;
-                    }
-                    RecordedCommand3d::SetVelocity {
-                        body_id,
-                        linear,
-                        angular,
-                    } => {
-                        world.set_body_velocity(*body_id, *linear, *angular)?;
-                    }
-                    RecordedCommand3d::SetSleeping { body_id, sleeping } => {
-                        world.set_body_sleeping(*body_id, *sleeping)?;
-                    }
-                    RecordedCommand3d::WakeBody { body_id } => {
-                        world.wake_body(*body_id)?;
-                    }
-                    RecordedCommand3d::ApplyForce { body_id, force } => {
-                        world.apply_force(*body_id, *force)?;
-                    }
-                    RecordedCommand3d::ApplyForceAtPoint {
-                        body_id,
-                        force,
-                        point,
-                    } => {
-                        world.apply_force_at_point(*body_id, *force, *point)?;
-                    }
-                    RecordedCommand3d::ApplyImpulse { body_id, impulse } => {
-                        world.apply_impulse(*body_id, *impulse)?;
-                    }
-                    RecordedCommand3d::ApplyImpulseAtPoint {
-                        body_id,
-                        impulse,
-                        point,
-                    } => {
-                        world.apply_impulse_at_point(*body_id, *impulse, *point)?;
-                    }
-                    RecordedCommand3d::ApplyTorque { body_id, torque } => {
-                        world.apply_torque(*body_id, *torque)?;
-                    }
-                    RecordedCommand3d::ApplyAngularImpulse { body_id, impulse } => {
-                        world.apply_angular_impulse(*body_id, *impulse)?;
-                    }
-                    RecordedCommand3d::CreateJoint { desc } => {
-                        let _ = world.create_joint(*desc)?;
-                    }
-                    RecordedCommand3d::DestroyJoint { joint_id } => {
-                        world.destroy_joint(*joint_id)?;
-                    }
-                    RecordedCommand3d::Custom { tag, payload } => {
-                        custom_handler(world, *tag, payload)?;
+        world.try_sync_transaction(|world| run_commands_3d(world, commands, custom_handler))
+    }
+
+    // The caller owns the transaction for the whole batch, recording step or seek.
+    fn run_commands_3d(
+        world: &mut World3d,
+        commands: &[RecordedCommand3d],
+        mut custom_handler: impl FnMut(&mut World3d, u32, &[u8]) -> Result<(), PhysicsError>,
+    ) -> Result<(), PhysicsError> {
+        for cmd in commands {
+            match cmd {
+                RecordedCommand3d::CreateBody { desc, shapes } => {
+                    let id = world.create_body(*desc)?;
+                    for shape in shapes {
+                        world.attach_shape(id, shape.clone())?;
                     }
                 }
+                RecordedCommand3d::AttachShape { body_id, shape } => {
+                    world.attach_shape(*body_id, shape.clone())?;
+                }
+                RecordedCommand3d::DestroyBody { body_id } => {
+                    world.destroy_body(*body_id)?;
+                }
+                RecordedCommand3d::SetTransform {
+                    body_id,
+                    position,
+                    rotation,
+                } => {
+                    world.set_body_transform(*body_id, *position, *rotation)?;
+                }
+                RecordedCommand3d::SetKinematicTarget {
+                    body_id,
+                    position,
+                    rotation,
+                } => {
+                    world.set_kinematic_target(*body_id, *position, *rotation)?;
+                }
+                RecordedCommand3d::SetVelocity {
+                    body_id,
+                    linear,
+                    angular,
+                } => {
+                    world.set_body_velocity(*body_id, *linear, *angular)?;
+                }
+                RecordedCommand3d::SetSleeping { body_id, sleeping } => {
+                    world.set_body_sleeping(*body_id, *sleeping)?;
+                }
+                RecordedCommand3d::WakeBody { body_id } => {
+                    world.wake_body(*body_id)?;
+                }
+                RecordedCommand3d::ApplyForce { body_id, force } => {
+                    world.apply_force(*body_id, *force)?;
+                }
+                RecordedCommand3d::ApplyForceAtPoint {
+                    body_id,
+                    force,
+                    point,
+                } => {
+                    world.apply_force_at_point(*body_id, *force, *point)?;
+                }
+                RecordedCommand3d::ApplyImpulse { body_id, impulse } => {
+                    world.apply_impulse(*body_id, *impulse)?;
+                }
+                RecordedCommand3d::ApplyImpulseAtPoint {
+                    body_id,
+                    impulse,
+                    point,
+                } => {
+                    world.apply_impulse_at_point(*body_id, *impulse, *point)?;
+                }
+                RecordedCommand3d::ApplyTorque { body_id, torque } => {
+                    world.apply_torque(*body_id, *torque)?;
+                }
+                RecordedCommand3d::ApplyAngularImpulse { body_id, impulse } => {
+                    world.apply_angular_impulse(*body_id, *impulse)?;
+                }
+                RecordedCommand3d::CreateJoint { desc } => {
+                    let _ = world.create_joint(*desc)?;
+                }
+                RecordedCommand3d::DestroyJoint { joint_id } => {
+                    world.destroy_joint(*joint_id)?;
+                }
+                RecordedCommand3d::Custom { tag, payload } => {
+                    custom_handler(world, *tag, payload)?;
+                }
             }
-            Ok(())
-        })();
-        if outcome.is_err() {
-            let _ = world.restore_snapshot(&backup);
         }
-        outcome
+        Ok(())
     }
 
     /// Captures a [`RecordingStepProfile`] from `world.step_profile()`, `world.stats()`, and
@@ -3310,10 +3302,8 @@ mod d3_rec {
                 return Err(PhysicsError::InvalidParameter);
             }
 
-            let mut backup = World3dSnapshot::default();
-            world.capture_snapshot(&mut backup);
-            let outcome = (|| -> Result<(), PhysicsError> {
-                apply_commands_3d_with_custom(world, commands, custom_handler)?;
+            world.try_sync_transaction(|world| {
+                run_commands_3d(world, commands, custom_handler)?;
                 world.step_with_scheduler(self.archive.fixed_dt, &InlineScheduler)?;
                 let embed_keyframe = self.archive.frames.is_empty()
                     || (self.archive.frames.len() as u64).is_multiple_of(self.keyframe_interval);
@@ -3324,11 +3314,7 @@ mod d3_rec {
                     note_owned,
                     embed_keyframe,
                 )
-            })();
-            if outcome.is_err() {
-                let _ = world.restore_snapshot(&backup);
-            }
-            outcome
+            })
         }
 
         /// Appends the current `World3d` tick using an explicit custom-constraint registry.
@@ -3461,6 +3447,7 @@ mod d3_rec {
     }
 
     /// Bounded-RAM `std::io::Write` streaming 3D recorder emitting `BARYXSTR` v1 chunks.
+    /// Discard this recorder and the partial stream after an I/O error.
     #[cfg(feature = "std")]
     pub struct StreamingWorldRecorder3d<W: std::io::Write> {
         writer: StreamingRecordingWriter<W>,
@@ -3516,6 +3503,7 @@ mod d3_rec {
             commands: &[RecordedCommand3d],
             note: Option<&str>,
         ) -> Result<(), StreamingRecordingError> {
+            self.writer.ensure_writable()?;
             let note = validate_note(note)?;
             let encoded_cmds = if commands.is_empty() {
                 None
@@ -3574,6 +3562,7 @@ mod d3_rec {
             commands: &[RecordedCommand3d],
             note: Option<&str>,
         ) -> Result<(), StreamingRecordingError> {
+            self.writer.ensure_writable()?;
             let note_owned = validate_note(note)?;
             let encoded_cmds = if commands.is_empty() {
                 None
@@ -3590,17 +3579,11 @@ mod d3_rec {
                 return Err(PhysicsError::InvalidParameter.into());
             }
 
-            let mut backup = World3dSnapshot::default();
-            world.capture_snapshot(&mut backup);
-            let outcome = (|| -> Result<(), StreamingRecordingError> {
-                apply_commands_3d(world, commands)?;
+            world.try_sync_transaction(|world| {
+                run_commands_3d(world, commands, |_, _, _| Ok(()))?;
                 world.step_with_scheduler(self.fixed_dt, &InlineScheduler)?;
                 self.record_frame_prevalidated(world, encoded_cmds, note_owned)
-            })();
-            if outcome.is_err() {
-                let _ = world.restore_snapshot(&backup);
-            }
-            outcome
+            })
         }
 
         /// Finishes the stream, writes the authenticated EOS footer, and returns the writer.
@@ -3711,7 +3694,6 @@ mod d3_rec {
                 index,
                 world,
                 &CustomConstraintRegistry3d::new(),
-                true,
                 &mut custom_handler,
                 |w, _next_tick, dt| w.step_with_scheduler(dt, &InlineScheduler),
             )
@@ -3729,7 +3711,6 @@ mod d3_rec {
                 index,
                 world,
                 registry,
-                true,
                 &mut |_, _, _| Ok(()),
                 |w, _next_tick, dt| w.step_with_scheduler(dt, &InlineScheduler),
             )
@@ -3737,6 +3718,7 @@ mod d3_rec {
 
         /// Like [`Self::restore_frame_with_registry`], delegating each intermediate tick between
         /// the nearest preceding keyframe and `index` to `stepper(world, target_step_tick, fixed_dt)`.
+        /// Standard commands run before the callback. Custom payloads are ignored.
         pub fn restore_frame_with_registry_and_stepper<F>(
             &self,
             index: usize,
@@ -3747,14 +3729,7 @@ mod d3_rec {
         where
             F: FnMut(&mut World3d, u64, f32) -> Result<(), PhysicsError>,
         {
-            self.restore_inner(
-                index,
-                world,
-                registry,
-                false,
-                &mut |_, _, _| Ok(()),
-                stepper,
-            )
+            self.restore_inner(index, world, registry, &mut |_, _, _| Ok(()), stepper)
         }
 
         fn restore_inner<H, F>(
@@ -3762,7 +3737,6 @@ mod d3_rec {
             index: usize,
             world: &mut World3d,
             registry: &CustomConstraintRegistry3d,
-            replay_recorded_commands: bool,
             custom_handler: &mut H,
             mut stepper: F,
         ) -> Result<u64, PhysicsError>
@@ -3790,10 +3764,7 @@ mod d3_rec {
             let blob = kf.world_state.ok_or(PhysicsError::BinaryMalformed)?;
             let dt = self.header().fixed_dt;
 
-            let mut backup = World3dSnapshot::default();
-            world.capture_snapshot(&mut backup);
-
-            let outcome = (|| -> Result<u64, PhysicsError> {
+            world.try_sync_transaction(|world| {
                 world.decode_binary_state_with_registry_and_limits(
                     blob,
                     registry,
@@ -3814,9 +3785,9 @@ mod d3_rec {
                     for gap_tick in (cur_tick + 1)..frame.tick {
                         stepper(world, gap_tick, dt)?;
                     }
-                    if replay_recorded_commands && let Some(cmd_bytes) = frame.commands {
+                    if let Some(cmd_bytes) = frame.commands {
                         let cmds = decode_commands_3d(cmd_bytes)?;
-                        apply_commands_3d_with_custom(world, &cmds, &mut *custom_handler)?;
+                        run_commands_3d(world, &cmds, &mut *custom_handler)?;
                     }
                     stepper(world, frame.tick, dt)?;
                     cur_tick = frame.tick;
@@ -3828,12 +3799,7 @@ mod d3_rec {
                     return Err(PhysicsError::BinaryChecksum);
                 }
                 Ok(target.tick)
-            })();
-
-            if outcome.is_err() {
-                let _ = world.restore_snapshot(&backup);
-            }
-            outcome
+            })
         }
     }
 

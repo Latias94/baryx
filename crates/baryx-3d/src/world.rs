@@ -499,6 +499,10 @@ impl<P: WorldPos3> World3dCore<P> {
         let v = self.s.state(self.s.slot(id).ok()?);
         Some((v.lin_vel, v.ang_vel))
     }
+    /// Whether a body belongs to a host-managed static chunk.
+    pub fn is_body_mounted(&self, id: BodyId) -> Option<bool> {
+        Some(self.s.slot(id).ok()?.flags() & MOUNTED != 0)
+    }
     /// Host metadata.
     pub fn body_user_data(&self, id: BodyId) -> Option<u64> {
         self.s.slot(id).ok()?;
@@ -1703,10 +1707,20 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Teleport an origin and clear its previous contact cache.
     pub fn set_body_transform(&mut self, id: BodyId, p: P, q: Quat) -> Res {
+        self.sync_body_transform(id, p, q, true)
+    }
+    /// Apply an authoritative pose. Ordinary motion retains contact history and
+    /// records a move without generating a teleport notification.
+    pub fn sync_body_transform(&mut self, id: BodyId, p: P, q: Quat, teleported: bool) -> Res {
         finite(valid_pos(p))?;
-        let q = rotation(q)?;
         let old = self.s.editable(id)?;
         let sim = *self.s.sim(old);
+        // A position-only update or teleport notification must leave rotation bits intact.
+        let q = if q == sim.rotation {
+            sim.rotation
+        } else {
+            rotation(q)?
+        };
         self.validate_pose(&sim, p, q)?;
         if old.set_index == SET_STATIC {
             self.plan_static_body(BodySim3d {
@@ -1716,7 +1730,12 @@ impl<P: WorldPos3> World3dCore<P> {
             })?;
             self.preflight_body(id)?;
         }
-        self.invalidate(id, None)?;
+        if teleported {
+            self.invalidate(id, None)?;
+        } else {
+            self.wake_body(id)?;
+            self.wake_dependents(id)?;
+        }
         let s = self.s.slot(id)?;
         let b = self.s.sim_mut(s);
         b.position = p;
@@ -1725,7 +1744,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let travel = b.com().sub_to_f32(sim.com());
         adjust_phases(&mut self.s.links, id, sim.rotation, q, travel);
         if s.set_index == SET_AWAKE {
-            self.note_move(&sim, false, false, true);
+            self.note_move(&sim, false, false, teleported);
         }
         if s.set_index == SET_STATIC {
             self.commit_wakes()?;
