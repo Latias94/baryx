@@ -61,8 +61,76 @@ fn main() -> Result<(), PhysicsError> {
 
 ## Balance, RNEA/IK articulations, dual-space control & partial ragdoll
 
-- **Reduced-coordinate RNEA, IK & soft limits (`articulation`)**: `ArticulationTree` supports Recursive Newton-Euler (`compute_inverse_dynamics`) feedforward torques, per-joint `gravity_compensation`, damped least-squares multibody IK (`solve_ik_target` with `IkTarget3d` / `IkSettings3d` / `IkResult3d`), and compliant `ArticulationSoftLimit` bounds alongside `ArticulatedRagdoll3d`.
-- **Constraint priorities & bind-pose separation**: Call `asset.calculate_constraint_priorities(base_priority)` so root-to-leaf constraints solve stably in heavy impacts, and `asset.disable_parent_child_collisions_with_separation(margin)` to prune self-colliding neighbor bones cleanly.
+- **Reduced-coordinate RNEA, IK & soft limits (`articulation`)**: `ArticulationTree` supports Recursive Newton-Euler (`compute_inverse_dynamics` / `compute_generalized_gravity_force`) feedforward torques, per-joint `gravity_compensation`, damped least-squares multibody IK (`solve_ik_target` with `IkTarget3d` / `IkSettings3d` / `IkResult3d`), and compliant `ArticulationSoftLimit` bounds alongside `ArticulatedRagdoll3d`.
+- **Constraint priorities & bind-pose separation**: Call `asset.calculate_constraint_priorities(base_priority)` so root-to-leaf constraints solve stably in heavy impacts, and `asset.disable_parent_child_collisions_with_separation(None, margin)` to prune self-colliding neighbor bones cleanly.
 - **Dual-space control, closed loops & limb detachment**: Use `PhysicsControlSettings3d` (`BoneControl3d`, `WorldSpaceControl3d`, `HitReactionBlend3d`) to blend parent-space joint drives with world-space balance targets, `ClosedLoopJoint3d` + `attach_closed_loop_joint` for two-handed weapons or shackles, `pool.set_subtree_mode(world, slot, bone, mode)` for partial ragdolls (e.g. floppy arm while walking), and `pool.detach_limb(world, slot, bone)` for runtime dismemberment.
+
+```rust
+use baryx::{d3::*, ragdoll::*};
+
+fn main() -> Result<(), PhysicsError> {
+    let mut world = World3d::new();
+    let asset = RagdollAsset3d::humanoid_preset()?
+        .calculate_constraint_priorities(1)?
+        .disable_parent_child_collisions_with_separation(None, 0.01)?;
+    assert!(asset.constraint_priorities()[0] > asset.constraint_priorities()[5]);
+
+    // Articulated ragdoll with world-space pelvis balance + native RNEA gravity compensation.
+    let spawn = BodyPose3d::new(Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY);
+    let mut pelvis = WorldSpaceControl3d::upright_pelvis();
+    pelvis.gravity_support = 0.85;
+    let ctrl = PhysicsControlSettings3d {
+        enabled: true,
+        gravity_compensation: 1.0,
+        world_controls: vec![pelvis],
+        bone_controls: vec![BoneControl3d::default(); asset.bones().len()],
+    };
+    let mut art = ArticulatedRagdoll3d::spawn_with_control(
+        &mut world,
+        asset.clone(),
+        spawn,
+        false,
+        &[],
+        &[],
+        ctrl,
+    )?;
+    art.set_world_control_target(0, spawn, Vec3::ZERO, Vec3::ZERO)?;
+
+    let mut local_targets: Vec<Transform3> = asset.bones().iter().map(|b| b.bind_pose).collect();
+    let gains = RagdollDrive3d { stiffness: 1200.0, damping: 65.0, max_torque: 240.0 };
+    for _ in 0..30 {
+        art.step_control(&mut world, &local_targets, gains, 1.0 / 120.0)?;
+    }
+
+    // Standalone `ArticulationTree` RNEA gravity compensation + DLS multibody IK reach.
+    let mut arm = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY)?;
+    let link = LinkBody::from_diagonal(1.5, Vec3::new(0.0, 0.25, 0.0), Vec3::new(0.03, 0.01, 0.03));
+    arm.add_link(
+        0,
+        Transform3::IDENTITY,
+        link,
+        ArticulationJoint::Spherical { swing_limit: Some(2.4), twist_limit: None, drive: None },
+        JointState::default(),
+    )?;
+    arm.add_link(
+        1,
+        Transform3 { p: Vec3::new(0.0, 0.5, 0.0), q: Quat::IDENTITY },
+        link,
+        ArticulationJoint::Revolute { axis: Vec3::Z, limits: Some((-2.2, 2.2)), drive: None },
+        JointState::default(),
+    )?;
+    arm.set_gravity_compensation(1.0)?;
+    let ik = arm.solve_ik_target(
+        IkTarget3d::position(2, Vec3::new(0.0, 0.5, 0.0), Vec3::new(0.4, 0.6, 0.2)),
+        IkSettings3d::default(),
+        None,
+    )?;
+    assert!(ik.position_error < 0.02);
+    let _ = &mut local_targets;
+    Ok(())
+}
+```
+
+See [physics_control_ragdoll_ik.rs](https://github.com/Latias94/baryx/blob/main/examples/physics_control_ragdoll_ik.rs) for the complete dual-space control, IK reach, `ClosedLoopJoint3d` two-handed hold, partial ragdoll, and `detach_limb` scene.
 
 Create articulation trees before snapshots and use [unified queries](/baryx/simulation/scene-queries/) to pick links.

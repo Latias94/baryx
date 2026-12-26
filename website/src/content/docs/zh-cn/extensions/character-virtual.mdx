@@ -65,6 +65,93 @@ fn main() -> Result<(), PhysicsError> {
 - **击退控制与增强内部边剔除**：通过 `KnockbackSettings` 精细调节受击退与动量传递行为；结合 `enhanced_internal_edge_removal` 进一步抑制凹三角网格与地块接缝处的幽灵边卡顿。
 - **姿态切换、攀爬边缘探测与游泳浮力**：2D 与 3D 均提供带净空校验的 `try_switch_shape_with_offset`（站立/蹲伏/匍匐切换）、`probe_ledge`（`LedgeProbeSettings` → `Option<LedgeHit>` 攀爬边缘检测），以及 `sample_swimming_state` / `apply_buoyancy`（`SwimmingSettings`、`SwimmingState` 水面浮力与阻力）。
 
+```rust
+use baryx::character::{
+    CharacterContact, CharacterContactListener, CharacterVirtual3d, KnockbackSettings,
+    LedgeProbeSettings, SwimmingSettings, UpdateSettings,
+};
+use baryx::d3::*;
+
+struct ConveyorListener {
+    belt: BodyId,
+}
+
+impl CharacterContactListener<Vec3> for ConveyorListener {
+    fn on_adjust_body_velocity(
+        &mut self,
+        contact: &CharacterContact<Vec3>,
+        linear_velocity: &mut Vec3,
+        _angular_velocity: &mut Vec3,
+    ) {
+        if contact.body == self.belt {
+            *linear_velocity += Vec3::new(2.5, 0.0, 0.0);
+        }
+    }
+}
+
+fn main() -> Result<(), PhysicsError> {
+    let mut world = World3d::new();
+    let belt = world.create_body(BodyDesc3d::static_at(Vec3::new(0.0, -0.25, 0.0)))?;
+    world.attach_shape(
+        belt,
+        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::new(8.0, 0.25, 2.0))?)),
+    )?;
+    let ledge = world.create_body(BodyDesc3d::static_at(Vec3::new(2.5, 0.6, 0.0)))?;
+    world.attach_shape(
+        ledge,
+        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::new(0.5, 0.6, 2.0))?)),
+    )?;
+
+    let mut actor = CharacterVirtual3d::new(Default::default(), Vec3::new(0.0, 0.8, 0.0))?;
+    actor.set_knockback_settings(KnockbackSettings {
+        enable_dynamic_knockback: true,
+        mass_ratio_scale: 1.0,
+        max_knockback_speed: 12.0,
+        min_impact_speed: 0.5,
+    })?;
+
+    let mut listener = ConveyorListener { belt };
+    let mut writes = CommandBuffer3d::new(0, 0, 1);
+    let dt = 1.0 / 60.0;
+    for tick in 0..15 {
+        writes.clear(tick);
+        world.sync_queries()?;
+        actor.set_relative_velocity(Vec3::ZERO)?;
+        actor.extended_update_with(
+            dt,
+            -Vec3::Y * 9.81,
+            UpdateSettings::default(),
+            &world.query_view()?,
+            &[],
+            &mut listener,
+            &mut writes,
+        )?;
+        world.apply_batch_ordered(std::slice::from_mut(&mut writes))?;
+        world.step(dt)?;
+    }
+    assert!(actor.position().x > 0.2, "传送带应带动角色沿 +X 移动");
+
+    // 面向 1.2 m 平台执行四阶段攀爬边缘探测。
+    actor.set_position(Vec3::new(1.35, 0.8, 0.0))?;
+    world.sync_queries()?;
+    let hit = actor
+        .probe_ledge(Vec3::X, LedgeProbeSettings::default(), &world.query_view()?)?
+        .expect("应检测到可攀爬平台边缘");
+    assert!(hit.clearance_ok && (hit.ledge_point.y - 1.2).abs() < 0.05);
+
+    // 游泳浸没状态采样与阿基米德浮力积分。
+    let water = BuoyancySurface3d::try_new(Vec3::new(0.0, 1.35, 0.0), Vec3::Y, 1000.0)?;
+    let swim_cfg = SwimmingSettings::default();
+    let sample = actor.sample_swimming_state(&water, swim_cfg)?;
+    assert!(sample.is_swimming);
+    let after = actor.apply_buoyancy(dt, -Vec3::Y * 9.81, &water, swim_cfg)?;
+    assert!(after.submerged_fraction >= swim_cfg.swim_submersion_threshold);
+    Ok(())
+}
+```
+
+完整的多台阶攀爬、陡坡、网格接缝与移动平台示例参见 [character_virtual.rs](https://github.com/Latias94/baryx/blob/main/examples/character_virtual.rs)。
+
 ## 支撑状态诊断
 
 结合 `ground_state()` 与 `ground_normal()` 排查支撑状态。一次有效的登阶抬升仍需上方净空与可站立的落脚面；盲目增大抬升高度可能导致控制器爬上预期之外的障碍物。遇到“幽灵边（ghost edges）”卡顿问题时，请先核查共享三角形索引以及分块边界处的高度一致性，再考虑增大 `character_padding`。

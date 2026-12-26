@@ -7,20 +7,25 @@ const base = zh ? '/baryx/zh-cn/' : '/baryx/';
 const examples = [
   ['hello_2d', '2D pyramid & tumbler', 'Inspect sleeping stacks, contact events, and 2D motion records.', '2D 金字塔与旋转滚筒', '观察休眠堆叠、接触事件以及 2D 运动状态记录。', '', 'getting-started/quickstart-2d', 'tumbler-2d', 'tumbler'],
   ['joints_and_terrain_2d', '2D terrain, bridge & character', 'Combine ChainSegment2d hills, a 2D revolute bridge, motor, CharacterVirtual2d, and shift_origin.', '2D 地形、吊桥与角色控制', '结合 ChainSegment2d 丘陵、2D 铰链吊桥、电机驱动、CharacterVirtual2d 与 shift_origin 原点平移。', 'character', 'getting-started/quickstart-2d', '', ''],
+  ['wheel_car_and_wind_2d', '2D suspension car, wind & blasts', 'Drive a JointKind2d::Wheel car with JointSpring2d over ChainDesc2d hills alongside decompose_polygon_2d, apply_wind, ContactEventKind::Hit, and explode.', '2D 悬挂赛车、风场与爆炸', '驱动带 JointKind2d::Wheel 与 JointSpring2d 的 2D 悬挂赛车穿越 ChainDesc2d 丘陵，同时演示凹多边形分解、气动风场、撞击事件与径向爆炸。', '', 'simulation/joints', '', 'wheel-car-2d'],
   ['hello_3d', '3D pyramid', 'Follow a 3D box stack through fixed ticks and incremental moves.', '3D 金字塔堆叠', '按固定时间步长推进 3D 方块堆叠，并追踪增量位移更新。', '', 'getting-started/quickstart-3d', 'pyramid-3d', 'pyramid'],
   ['joints_3d', 'Joints, hinges & motors', 'Combine a revolute bridge, a powered rotor, and a limited prismatic piston.', '3D 关节、铰链与电机', '组合铰链吊桥、动力转子与带限位的滑动活塞。', '', 'simulation/joints', 'joints-bridge', 'joints'],
   ['breakable_and_mechanical_joints', 'Breakable & mechanical joints', 'Combine native Gear, RackAndPinion, Pulley, SwingTwist, and a breakable bridge emitting JointBrokenEvent.', '可断裂与机械传动关节', '组合原生 Gear、RackAndPinion、Pulley、SwingTwist 关节，以及可触发 JointBrokenEvent 的断裂吊桥。', '', 'simulation/joints', 'breakable-bridge', '10'],
   ['buoyancy_and_destruction', 'Buoyancy & destructible raft', 'Float a MutableCompoundShape3d pontoon raft on BuoyancySurface3d and detach a damaged sub-part mid-run.', '流体浮力与可拆解木筏', '让 MutableCompoundShape3d 浮筏在 BuoyancySurface3d 水面漂浮，并在运行中动态分离受损部件。', '', 'simulation/buoyancy-and-destruction', 'buoyancy-raft', '9'],
   ['voxel_and_vhacd', 'Voxel terrain & VHACD arch', 'Cook a concave arch into FastSimdSat hulls with baryx-vhacd and roll shapes through it over VoxelGrid3d.', '体素地形与 VHACD 拱门', '使用 baryx-vhacd 将凹面拱门烘焙为 FastSimdSat 凸包，并在 VoxelGrid3d 体素地形上滚动穿行。', 'vhacd', 'extensions/vhacd', 'voxel-vhacd', '11'],
   ['softbody_cloth_and_volume', 'XPBD cloth & volume cube', 'Simulate wind-driven cloth with geodesic LRA alongside a bouncing tetrahedral soft-body cube.', 'XPBD 软体布料与弹性体积块', '同时模拟受风力与测地线 LRA 约束的布料，以及弹跳的四面体软体立方体。', 'softbody', 'extensions/softbody', 'softbody-cloth', '8'],
+  ['anime_hair_and_skirt', 'Anime hair, skirt & local space', 'Sprint, spin, and teleport a 2-layer anisotropic skirt with Cosserat rod hair, tapered-capsule proxies, vortex wind, LOD, proxy skinning, and 0-bit rollback.', '二次元头发、裙摆与局部空间', '演示冲刺、旋转与瞬移下的双层各向异性裙摆、Cosserat 发丝、锥形胶囊代理、涡旋风场、LOD、代理蒙皮与 0-bit 回滚。', 'softbody', 'extensions/softbody', '', 'anime-cloth'],
   ['custom_constraints', 'Custom mechanical constraints', 'Build a gear ratio, Atwood pulley, and rack-and-pinion with UserConstraint3d and exact rollback.', '自定义机械约束', '基于 UserConstraint3d 实现齿轮比、阿特伍德滑轮与齿条传动，并保持精确回滚。', '', 'simulation/joints', '', ''],
   ['scene_queries', 'Scene queries & sensors', 'Run rays, inside-solid fallback projection, convex sweeps, and sensor overlaps.', '场景查询与传感器', '演示射线检测、实体内部回退投影、凸体扫掠与传感器重叠查询。', '', 'simulation/scene-queries', '', ''],
   ['character_virtual', 'Character traversal', 'Navigate stairs, slopes, mesh seams, and a moving support.', '虚拟角色移动控制', '处理台阶攀爬、斜坡行走、网格接缝过渡与移动平台跟随。', 'character', 'extensions/character-virtual', 'character-stairs', 'character'],
   ['vehicle_3d', 'Suspension and steering', 'Drive four virtual wheels over uneven bumps with Ackermann steering.', '3D 载具悬挂与转向', '驱动四轮虚拟悬挂穿越起伏路面，并结合阿克曼转向几何。', 'vehicle', 'extensions/vehicle', 'vehicle-3d', 'vehicle'],
   ['motorcycle_and_tracked', 'Motorcycle & tracked vehicle', 'Lean a MotorcycleController3d into a turn while a TrackedVehicleController3d climbs a ramp and pivot-turns.', '摩托车压弯与履带车爬坡', '演示 MotorcycleController3d 过弯倾角控制，以及 TrackedVehicleController3d 爬坡与原地转向。', 'vehicle', 'extensions/vehicle', '', ''],
   ['ragdoll_active', 'Active pose & articulation', 'Compare passive falls with motor drives and reduced-coordinate trees.', '主动布娃娃与约化坐标关节树', '对比被动跌落、电机姿态驱动以及约化坐标关节树的仿真表现。', 'ragdoll,articulation', 'extensions/ragdoll', 'ragdoll-active', 'ragdoll'],
+  ['physics_control_ragdoll_ik', 'PhysicsControl, IK & limb detach', 'Drive ArticulatedRagdoll3d with dual-space balance, RNEA gravity compensation, multibody IK, ClosedLoopJoint3d grips, partial ragdoll, and detach_limb.', '双空间物理控制、IK 与断肢', '演示 ArticulatedRagdoll3d 双空间平衡、RNEA 重力补偿、多体 IK、ClosedLoopJoint3d 双手持握、局部布娃娃与运行时断肢。', 'ragdoll,articulation', 'extensions/ragdoll', '', ''],
   ['rollback_netcode', 'Rollback & replay', 'Correct a divergent prediction and verify 0-bit exact BLAKE3 replay.', '确定性回滚与重放', '修正发散的客户端预测，并验证 0 比特误差的 BLAKE3 摘要重放。', '', 'determinism/rollback-snapshots', 'rollback-replay', 'rollback'],
   ['binary_persistence_and_reconcile', 'Binary sync & netcode reconcile', 'Round-trip BARYXWLD v1 state for late-join peers, soft-reconcile drift, and replay cleanly via RollbackRing.', '二进制同步与网络对账', '为中途加入节点序列化 BARYXWLD v1 全量状态，执行平滑漂移对账并经 RollbackRing 干净重放。', '', 'determinism/binary-persistence-and-netcode', '', ''],
+  ['delta_netcode_and_live_inspector', 'Delta netcode, streams & live JSON', 'Combine BARYXREC v1 + BXLZ command replay, BARYXSTR v1 chunked streams, BARYXDLT v1 92-byte sleep deltas, and LiveInspectorServer.', '增量网络同步、流式录制与实时调试', '整合 BARYXREC v1 + BXLZ 命令流回放、BARYXSTR v1 分块流、BARYXDLT v1 92 字节休眠增量包与 LiveInspectorServer。', '', 'determinism/binary-persistence-and-netcode', '', ''],
+  ['offline_recording_diff', 'Offline recording & 1-ULP diff', 'Record two peers into BARYXREC v1 archives and pinpoint a 1-ULP desync down to the exact body field.', '离线录制与 1-ULP 双端差异定位', '将双端仿真录制成 BARYXREC v1 归档，离线定位精确至单个刚体字段的 1-ULP 失步根因。', '', 'determinism/binary-persistence-and-netcode', '', 'replayer'],
   ['large_world_f64', 'Large world at 50 km', 'Stream terrain chunks and compare f64 positions far from zero.', '50 公里大世界 f64 仿真', '流式加载远距离地形分块，并对比远离原点时的 f64 高精度坐标稳定性。', 'f64-world', 'determinism/large-worlds', 'large-world-f64', ''],
   ['ecs_custom_scheduler', 'Host ECS & scheduler', 'Dispatch custom workers, submit ordered commands, and update moved entities.', '宿主 ECS 与自定义调度器', '接入外部工作线程池、按确定性顺序提交指令并同步已移动实体。', '', 'recipes/ecs-integration', '', ''],
   ['debug_and_diagnostics', 'Debug draw, stats & 1-ULP diff', 'Inspect DebugColorMode palettes, frustum culling, extension overlays, WorldStats, StepProfile2d, and 1-ULP diff_world_state_3d.', '调试绘制、统计与 1-ULP 差异', '查看 DebugColorMode 配色、视锥剔除、扩展叠加层、WorldStats、StepProfile2d 与 1-ULP 级 diff_world_state_3d。', 'character', 'recipes/debug-draw', '', ''],
@@ -37,7 +42,15 @@ const repo = 'https://github.com/Latias94/baryx/blob/main/';
     const present = existsSync(resolve('..', path));
     const hasGif = Boolean(gif) && existsSync(resolve('public/gifs', gif + '.gif'));
     const guideHref = `${base}${guide}/`;
-    const playHref = play ? `${base}showcase/playground/?scene=${play}` : '';
+    const isReplayer = play === 'replayer';
+    const playHref = isReplayer
+      ? `${base}showcase/replayer/`
+      : play
+        ? `${base}showcase/playground/?scene=${play}`
+        : '';
+    const playLabel = isReplayer
+      ? (zh ? '打开回放器 ↗' : 'Replayer ↗')
+      : (zh ? '在线体验 ↗' : 'Play live ↗');
     const command = 'cargo run --locked ' + (math ? '-p verim ' : '') + '--example ' + name + (features ? ' --features ' + features : '');
     const index = String(i + 1).padStart(2, '0');
     const category = math ? (zh ? '数学' : 'Math') : (zh ? '物理' : 'Physics');
@@ -52,7 +65,7 @@ const repo = 'https://github.com/Latias94/baryx/blob/main/';
       <p>{summary}</p>
       <code>{command}</code>
       <div class="card-links">
-        {playHref && <a class="play-link" href={playHref}>{zh ? '在线体验 ↗' : 'Play live ↗'}</a>}
+        {playHref && <a class="play-link" href={playHref}>{playLabel}</a>}
         <a href={guideHref}>{zh ? '教程' : 'Tutorial'}</a>
         {present && <a href={repo + path}>{zh ? '源码 ↗' : 'Source ↗'}</a>}
       </div>

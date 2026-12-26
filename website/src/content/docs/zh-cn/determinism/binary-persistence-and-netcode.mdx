@@ -85,45 +85,100 @@ fn main() -> Result<(), PhysicsError> {
 
 ## 量化网络增量同步（`BARYXDLT`）
 
-在带宽受限的高频权威状态同步场景下，`baryx::foundation::binary::delta` 提供经 BLAKE3 认证的 `BARYXDLT` 增量帧格式（`encode_delta_2d` / `decode_delta_2d` 与 `encode_delta_3d` / `decode_delta_3d`），支持 `DeltaQuantConfig`、`BodyDeltaFlags`、二进定点绝对/相对位置编码（`DeltaPosition2d` / `DeltaPosition3d`）、`pack_rot2_u16` 以及 `QuatPrecision::{Bits32, Bits64}` 最小三元素四元数量化（`DeltaRotation3d`），并由 `DeltaLimits` 强制约束解码上限：
+在带宽受限的高频权威状态同步场景下，`baryx::delta` 将经 BLAKE3 认证的 `BARYXDLT` v1 帧格式直接接入 `World2d`、`World3d`、`World2dF64` 与 `World3dF64`，通过 `DeltaEncoder3d` / `DeltaDecoder3d`（以及 `DeltaEncoder2d` / `DeltaDecoder2d`）跟踪每刚体基线、按 `DeltaQuantConfig` 输出二进定点相对位移（`DeltaPosition3d`）与最小三元素四元数（`DeltaRotation3d`），并在静止或休眠场景下将网络包压缩为精确的 **92 字节** 纯帧头（`DELTA_HEADER_LEN`）：
 
 ```rust
-use baryx::foundation::binary::delta::*;
-use baryx::foundation::binary::WorldKind;
-use baryx::foundation::id::BodyId;
-use baryx::foundation::math::{Quat, Vec3};
+use baryx::d3::*;
+use baryx::delta::{DELTA_HEADER_LEN, DeltaDecoder3d, DeltaEncoder3d, DeltaQuantConfig};
 
-fn main() -> Result<(), baryx::d3::PhysicsError> {
-    let cfg = DeltaQuantConfig::default();
-    let frame = DeltaFrame3d {
-        world_kind: WorldKind::World3d,
-        quant: cfg,
-        base_tick: 10,
-        target_tick: 11,
-        bodies: vec![BodyDelta3d {
-            body_id: BodyId::from_raw(0, 1),
-            position: Some(DeltaPosition3d::absolute_vec3(
-                Vec3::new(1.25, 2.0, -0.5),
-                cfg.position_frac_bits,
-            )?),
-            rotation: Some(DeltaRotation3d::from_quat(Quat::IDENTITY, cfg.quat_precision)?),
-            linear_velocity: None,
-            angular_velocity: None,
-            flags: BodyDeltaFlags { woke_up: true, ..Default::default() },
-        }],
-        removed_bodies: Vec::new(),
-    };
+fn main() -> Result<(), PhysicsError> {
+    let mut server = World3d::new();
+    let ball = server.create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 2.0, 0.0)))?;
+    server.attach_shape(ball, ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.4)?)))?;
+
+    let mut client = World3d::new();
+    let mut full = Vec::new();
+    server.encode_binary_state(&mut full)?;
+    client.decode_binary_state(&full)?;
+
+    let mut encoder = DeltaEncoder3d::try_new(DeltaQuantConfig::default())?;
+    let decoder = DeltaDecoder3d::new();
+    encoder.sync_baseline(&server);
+
+    // 推进服务端并持续向客户端推送量化运动增量帧。
     let mut wire = Vec::new();
-    encode_delta_3d(&frame, &mut wire)?;
-    let decoded = decode_delta_3d(&wire, DeltaLimits::default())?;
-    assert_eq!(decoded.target_tick, 11);
-    assert_eq!(decoded.bodies.len(), 1);
+    for _ in 0..10 {
+        server.step(1.0 / 60.0)?;
+        encoder.encode_delta(&server, &mut wire)?;
+        decoder.apply_delta(&mut client, &wire)?;
+    }
+    let err = (server.body_transform(ball).unwrap().p - client.body_transform(ball).unwrap().p).length();
+    assert!(err < 1.0e-3);
+
+    // 使刚体进入休眠并同步休眠事件，确认后续静默增量帧精确收缩为 92 字节。
+    server.set_body_sleeping(ball, true)?;
+    server.step(1.0 / 60.0)?;
+    encoder.encode_delta(&server, &mut wire)?;
+    decoder.apply_delta(&mut client, &wire)?;
+
+    server.step(1.0 / 60.0)?;
+    let idle = encoder.encode_delta(&server, &mut wire)?;
+    assert!(idle.bodies.is_empty() && wire.len() == DELTA_HEADER_LEN && DELTA_HEADER_LEN == 92);
     Ok(())
 }
 ```
 
 ## `BARYXREC` v1 单文件归档、`BARYXSTR` v1 流式分段与实时调试协议
 
-- **`BARYXREC` v1 单文件归档容器（魔数 `b"BARYXREC"`）**：在统一的 `1.0` 规范 schema 下存储逐帧摘要、可选 `BARYXWLD` 关键帧、UTF-8 注释、可选确定性命令流、每帧 64 字节 `RecordingStepProfile` 耗时分解载荷以及可选确定性 `BXLZ` 块压缩；未压缩的 `BARYXREC` v1 单文件归档支持通过 `decode_recording` 零拷贝借用解码。
-- **`BARYXSTR` v1 流式分段容器（魔数 `b"BARYXSTR"`）**：面向长时压测的有界内存流式格式（`ChunkedRecordingWriter` / `StreamingRecordingWriter`），逐块写出带 BLAKE3 认证的数据块并在结尾附加全流摘要 EOS 尾部。读端通过 `decode_recording_owned` 统一解码 `BARYXREC` v1（含压缩）与 `BARYXSTR` v1，并可在浏览器端的[双端 Diff 离线回放与实时调试器](/baryx/zh-cn/showcase/replayer/)中直接加载。
-- **实时 WebSocket 调试协议（`LiveInspectorFrame` v1）**：游戏服务端可通过 `ws://127.0.0.1:9001` 推送结构化 JSON 帧（包含 `v: 1`、`dim`、`tick`、`digest`、`label`、`fixed_dt`、`profile`、`stats`、`bodies`），直接接入浏览器回放器的 **实时调试连接** 栏，实现零编辑器依赖的实时 2D/3D 画面与 `StepProfile` 耗时监控。
+- **`BARYXREC` v1 单文件归档容器（魔数 `b"BARYXREC"`）**：在统一的 `1.0` 规范 schema 下存储逐帧摘要、稀疏或全量 `BARYXWLD` 关键帧、UTF-8 注释、确定性 `RecordedCommand2d` / `RecordedCommand3d` 命令流、每帧 64 字节 `RecordingStepProfile` 耗时分解载荷以及可选确定性 `BXLZ` 块压缩；未压缩的 `BARYXREC` v1 单文件归档支持通过 `decode_recording` 零拷贝借用解码，而 `WorldReplayer3d::from_bytes` 可透明解码压缩与流式归档并完成 0-bit 随机定位跳转。
+- **`BARYXSTR` v1 流式分段容器（魔数 `b"BARYXSTR"`）**：面向长时压测的有界内存流式格式（`ChunkedRecordingWriter` / `StreamingWorldRecorder3d` / `StreamingRecordingReader`），逐块写出带 BLAKE3 认证的数据块并在结尾附加全流摘要 EOS 尾部。`BARYXREC` v1 与 `BARYXSTR` v1 均可在浏览器端的[双端 Diff 离线回放与实时调试器](/baryx/zh-cn/showcase/replayer/)中直接加载。
+- **实时 WebSocket 调试协议（`LiveInspectorFrame` v1）**：通过 `capture_live_frame_2d` / `capture_live_frame_3d` 捕获确定性 JSON 帧，并由零外部依赖的非阻塞 `LiveInspectorServer` 经 `ws://127.0.0.1:9001` 直接推送至浏览器回放器的 **实时调试连接** 栏，实现实时 2D/3D 检视与 `StepProfile` 耗时监控。
+
+```rust
+use baryx::d3::*;
+use baryx::live_inspector::{LIVE_INSPECTOR_PROTOCOL_VERSION, capture_live_frame_3d};
+use baryx::recording::{RecordedCommand3d, WorldRecorder3d, WorldReplayer3d};
+
+fn main() -> Result<(), PhysicsError> {
+    let dt = 1.0 / 60.0;
+    let mut world = World3d::new();
+    let crate_id = world.create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 1.5, 0.0)))?;
+    world.attach_shape(crate_id, ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.4))?)))?;
+
+    // 稀疏关键帧 BARYXREC v1：开启 BXLZ 压缩、命令流与逐帧耗时剖析。
+    let mut rec = WorldRecorder3d::try_new(dt, "session-a")?
+        .with_keyframe_interval(10)
+        .with_profile_capture(true)
+        .with_compression(true);
+    rec.record_keyframe(&world, Some("spawn"))?;
+
+    let mut expected_tick_15 = [0u8; 32];
+    for tick in 1..=20u64 {
+        let cmds = if tick == 12 {
+            vec![RecordedCommand3d::ApplyImpulse { body_id: crate_id, impulse: Vec3::new(2.0, 0.5, 0.0) }]
+        } else {
+            Vec::new()
+        };
+        rec.step_and_record(&mut world, &cmds, None)?;
+        if tick == 15 {
+            expected_tick_15 = world.state_digest(DigestMode::ExactInternal)?;
+        }
+    }
+
+    let bytes = rec.to_bytes()?;
+    let replayer = WorldReplayer3d::from_bytes(&bytes)?;
+    let idx = replayer.find_tick(15).expect("应包含第 15 帧");
+    assert!(replayer.frame(idx).unwrap().profile.is_some());
+    let mut seek = World3d::new();
+    replayer.restore_frame(idx, &mut seek)?;
+    assert_eq!(seek.state_digest(DigestMode::ExactInternal)?, expected_tick_15);
+
+    // 捕获确定性 Live Inspector JSON v1 载荷。
+    let live = capture_live_frame_3d(&world, "session-a", dt)?;
+    assert_eq!(live.v, LIVE_INSPECTOR_PROTOCOL_VERSION);
+    assert!(live.to_json().contains("\"bodies\":["));
+    Ok(())
+}
+```
+
+完整的 `BARYXREC` + `BXLZ` + `BARYXSTR` + `BARYXDLT` + `LiveInspectorServer` 链路参见 [delta_netcode_and_live_inspector.rs](https://github.com/Latias94/baryx/blob/main/examples/delta_netcode_and_live_inspector.rs)；双端 1-ULP 失步定位示例参见 [offline_recording_diff.rs](https://github.com/Latias94/baryx/blob/main/examples/offline_recording_diff.rs)。

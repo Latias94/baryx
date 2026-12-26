@@ -85,45 +85,100 @@ See [binary_persistence_and_reconcile.rs](https://github.com/Latias94/baryx/blob
 
 ## Quantized network delta sync (`BARYXDLT`)
 
-For high-frequency authoritative snapshots over constrained bandwidth, `baryx::foundation::binary::delta` defines the BLAKE3-authenticated `BARYXDLT` frame format (`encode_delta_2d` / `decode_delta_2d` and `encode_delta_3d` / `decode_delta_3d`) with `DeltaQuantConfig`, `BodyDeltaFlags`, dyadic fixed-point absolute/relative positions (`DeltaPosition2d` / `DeltaPosition3d`), `pack_rot2_u16`, and `QuatPrecision::{Bits32, Bits64}` smallest-three orientations (`DeltaRotation3d`), all bounded by `DeltaLimits`.
+For high-frequency authoritative snapshots over constrained bandwidth, `baryx::delta` wires the BLAKE3-authenticated `BARYXDLT` v1 wire format directly to `World2d`, `World3d`, `World2dF64`, and `World3dF64` via `DeltaEncoder3d` / `DeltaDecoder3d` (and `DeltaEncoder2d` / `DeltaDecoder2d`). Encoders track per-body baselines with `DeltaQuantConfig`, emit dyadic fixed-point relative positions (`DeltaPosition3d`) and smallest-three orientations (`DeltaRotation3d`), and collapse motionless or sleeping scenes to an exact **92-byte** header-only packet (`DELTA_HEADER_LEN`).
 
 ```rust
-use baryx::foundation::binary::delta::*;
-use baryx::foundation::binary::WorldKind;
-use baryx::foundation::id::BodyId;
-use baryx::foundation::math::{Quat, Vec3};
+use baryx::d3::*;
+use baryx::delta::{DELTA_HEADER_LEN, DeltaDecoder3d, DeltaEncoder3d, DeltaQuantConfig};
 
-fn main() -> Result<(), baryx::d3::PhysicsError> {
-    let cfg = DeltaQuantConfig::default();
-    let frame = DeltaFrame3d {
-        world_kind: WorldKind::World3d,
-        quant: cfg,
-        base_tick: 10,
-        target_tick: 11,
-        bodies: vec![BodyDelta3d {
-            body_id: BodyId::from_raw(0, 1),
-            position: Some(DeltaPosition3d::absolute_vec3(
-                Vec3::new(1.25, 2.0, -0.5),
-                cfg.position_frac_bits,
-            )?),
-            rotation: Some(DeltaRotation3d::from_quat(Quat::IDENTITY, cfg.quat_precision)?),
-            linear_velocity: None,
-            angular_velocity: None,
-            flags: BodyDeltaFlags { woke_up: true, ..Default::default() },
-        }],
-        removed_bodies: Vec::new(),
-    };
+fn main() -> Result<(), PhysicsError> {
+    let mut server = World3d::new();
+    let ball = server.create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 2.0, 0.0)))?;
+    server.attach_shape(ball, ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.4)?)))?;
+
+    let mut client = World3d::new();
+    let mut full = Vec::new();
+    server.encode_binary_state(&mut full)?;
+    client.decode_binary_state(&full)?;
+
+    let mut encoder = DeltaEncoder3d::try_new(DeltaQuantConfig::default())?;
+    let decoder = DeltaDecoder3d::new();
+    encoder.sync_baseline(&server);
+
+    // Step server and stream quantized motion deltas to the client peer.
     let mut wire = Vec::new();
-    encode_delta_3d(&frame, &mut wire)?;
-    let decoded = decode_delta_3d(&wire, DeltaLimits::default())?;
-    assert_eq!(decoded.target_tick, 11);
-    assert_eq!(decoded.bodies.len(), 1);
+    for _ in 0..10 {
+        server.step(1.0 / 60.0)?;
+        encoder.encode_delta(&server, &mut wire)?;
+        decoder.apply_delta(&mut client, &wire)?;
+    }
+    let err = (server.body_transform(ball).unwrap().p - client.body_transform(ball).unwrap().p).length();
+    assert!(err < 1.0e-3);
+
+    // Put the body to sleep, replicate the transition, then confirm idle packets are 92 bytes.
+    server.set_body_sleeping(ball, true)?;
+    server.step(1.0 / 60.0)?;
+    encoder.encode_delta(&server, &mut wire)?;
+    decoder.apply_delta(&mut client, &wire)?;
+
+    server.step(1.0 / 60.0)?;
+    let idle = encoder.encode_delta(&server, &mut wire)?;
+    assert!(idle.bodies.is_empty() && wire.len() == DELTA_HEADER_LEN && DELTA_HEADER_LEN == 92);
     Ok(())
 }
 ```
 
 ## `BARYXREC` v1 archives, `BARYXSTR` v1 streams & Live Inspector
 
-- **`BARYXREC` v1 single-archive container (`b"BARYXREC"`)**: Stores per-tick digests, optional `BARYXWLD` keyframes, UTF-8 notes, optional recorded command streams, per-frame 64-byte `RecordingStepProfile` timing payloads, and optional deterministic `BXLZ` block compression under one canonical `1.0` schema. Uncompressed single-archive `BARYXREC` v1 recordings support zero-copy borrowed decoding via `decode_recording`.
-- **`BARYXSTR` v1 streaming chunked container (`b"BARYXSTR"`)**: Bounded-RAM incremental streaming format (`ChunkedRecordingWriter` / `StreamingRecordingWriter`) that emits independently BLAKE3-authenticated chunks plus a final stream-digest EOS footer for long playtest captures. Both `BARYXREC` v1 (compressed or uncompressed) and `BARYXSTR` v1 are unified on read by `decode_recording_owned` and load directly in the browser [Dual-Peer Diff Replayer](/baryx/showcase/replayer/).
-- **Live WebSocket Inspector (`LiveInspectorFrame` v1)**: Host servers can stream JSON frames (`v: 1`, `dim`, `tick`, `digest`, `label`, `fixed_dt`, `profile`, `stats`, `bodies`) over `ws://127.0.0.1:9001` directly into the browser Replayer's **Live Inspector** bar for real-time 2D/3D inspection and `StepProfile` telemetry without compiling an editor UI into the game server.
+- **`BARYXREC` v1 single-archive container (`b"BARYXREC"`)**: Stores per-tick digests, sparse or dense `BARYXWLD` keyframes, UTF-8 notes, deterministic `RecordedCommand2d` / `RecordedCommand3d` streams, per-frame 64-byte `RecordingStepProfile` timing payloads, and optional deterministic `BXLZ` block compression under one canonical `1.0` schema. Uncompressed single-archive `BARYXREC` v1 recordings support zero-copy borrowed decoding via `decode_recording`, while `WorldReplayer3d::from_bytes` handles compressed and chunked streams transparently for 0-bit random seeking.
+- **`BARYXSTR` v1 streaming chunked container (`b"BARYXSTR"`)**: Bounded-RAM incremental streaming format (`ChunkedRecordingWriter` / `StreamingWorldRecorder3d` / `StreamingRecordingReader`) that emits independently BLAKE3-authenticated chunks plus a final stream-digest EOS footer for long playtest captures. Both `BARYXREC` v1 and `BARYXSTR` v1 load directly in the browser [Dual-Peer Diff Replayer](/baryx/showcase/replayer/).
+- **Live WebSocket Inspector (`LiveInspectorFrame` v1)**: Capture deterministic JSON frames (`capture_live_frame_2d` / `capture_live_frame_3d`) and stream them with the zero-dependency non-blocking `LiveInspectorServer` over `ws://127.0.0.1:9001` directly into the browser Replayer's **Live Inspector** bar for real-time 2D/3D inspection and `StepProfile` telemetry.
+
+```rust
+use baryx::d3::*;
+use baryx::live_inspector::{LIVE_INSPECTOR_PROTOCOL_VERSION, capture_live_frame_3d};
+use baryx::recording::{RecordedCommand3d, WorldRecorder3d, WorldReplayer3d};
+
+fn main() -> Result<(), PhysicsError> {
+    let dt = 1.0 / 60.0;
+    let mut world = World3d::new();
+    let crate_id = world.create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 1.5, 0.0)))?;
+    world.attach_shape(crate_id, ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.4))?)))?;
+
+    // Sparse-keyframe BARYXREC v1 with BXLZ compression, commands & step profiles.
+    let mut rec = WorldRecorder3d::try_new(dt, "session-a")?
+        .with_keyframe_interval(10)
+        .with_profile_capture(true)
+        .with_compression(true);
+    rec.record_keyframe(&world, Some("spawn"))?;
+
+    let mut expected_tick_15 = [0u8; 32];
+    for tick in 1..=20u64 {
+        let cmds = if tick == 12 {
+            vec![RecordedCommand3d::ApplyImpulse { body_id: crate_id, impulse: Vec3::new(2.0, 0.5, 0.0) }]
+        } else {
+            Vec::new()
+        };
+        rec.step_and_record(&mut world, &cmds, None)?;
+        if tick == 15 {
+            expected_tick_15 = world.state_digest(DigestMode::ExactInternal)?;
+        }
+    }
+
+    let bytes = rec.to_bytes()?;
+    let replayer = WorldReplayer3d::from_bytes(&bytes)?;
+    let idx = replayer.find_tick(15).expect("tick 15 recorded");
+    assert!(replayer.frame(idx).unwrap().profile.is_some());
+    let mut seek = World3d::new();
+    replayer.restore_frame(idx, &mut seek)?;
+    assert_eq!(seek.state_digest(DigestMode::ExactInternal)?, expected_tick_15);
+
+    // Deterministic Live Inspector JSON v1 payload.
+    let live = capture_live_frame_3d(&world, "session-a", dt)?;
+    assert_eq!(live.v, LIVE_INSPECTOR_PROTOCOL_VERSION);
+    assert!(live.to_json().contains("\"bodies\":["));
+    Ok(())
+}
+```
+
+See [delta_netcode_and_live_inspector.rs](https://github.com/Latias94/baryx/blob/main/examples/delta_netcode_and_live_inspector.rs) for the full `BARYXREC` + `BXLZ` + `BARYXSTR` + `BARYXDLT` + `LiveInspectorServer` pipeline, and [offline_recording_diff.rs](https://github.com/Latias94/baryx/blob/main/examples/offline_recording_diff.rs) for dual-peer 1-ULP desync isolation.

@@ -34,6 +34,56 @@ import Preview from '../../../../components/Preview.astro';
 - **单调进度回报与协作式取消（`VhacdObserver`）**：使用 `decompose_mesh_with_observer` / `decompose_trimesh_with_observer` 监听 `VhacdStage` 各阶段单调进度；回调返回 `false` 即可干净取消长耗时烘焙并返回 `Ok(None)`。
 - **BLAKE3 认证二进制缓存（`CookedCompoundBlob`）**：通过 `CookedCompoundBlob::encode(&output)` 将烘焙结果持久化为 `BARYXVHC` v1 二进制块，运行时调用 `blob.decode()` 毫秒级载入。
 
+```rust
+use baryx::d3::*;
+use baryx::vhacd::{
+    CookedCompoundBlob, DecomposeMode, SanitizeParams, VhacdObserver, VhacdParams, VhacdStage,
+    decompose_mesh_with_observer, sanitize_mesh,
+};
+
+struct ProgressLog {
+    stages_seen: usize,
+    last_fraction: f32,
+}
+
+impl VhacdObserver for ProgressLog {
+    fn on_progress(&mut self, fraction: f32, _stage: VhacdStage) -> bool {
+        assert!(fraction >= self.last_fraction);
+        self.last_fraction = fraction;
+        self.stages_seen += 1;
+        true
+    }
+}
+
+fn main() -> Result<(), PhysicsError> {
+    // 含重复顶点与退化细长三角形的原始四面体输入。
+    let verts = [
+        Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z, Vec3::ZERO,
+    ];
+    let tris = [
+        [0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 2, 3], [0, 4, 1],
+    ];
+    let (clean_v, clean_t, diag) = sanitize_mesh(&verts, &tris, &SanitizeParams::default())?;
+    assert_eq!(diag.output_triangles, 4);
+
+    let params = VhacdParams {
+        mode: DecomposeMode::MeshCut,
+        max_convex_hulls: 8,
+        hausdorff_threshold: 0.05,
+        ..Default::default()
+    };
+    let mut observer = ProgressLog { stages_seen: 0, last_fraction: 0.0 };
+    let output = decompose_mesh_with_observer(&clean_v, &clean_t, &params, &mut observer)?
+        .expect("烘焙应顺利完成");
+    assert!(observer.stages_seen >= 1 && !output.hulls.is_empty());
+
+    let blob = CookedCompoundBlob::encode(&output)?;
+    let decoded = blob.decode()?;
+    assert_eq!(decoded.hulls.len(), output.hulls.len());
+    Ok(())
+}
+```
+
 ## 将凹拱门烘焙为动态复合体
 
 ```rust

@@ -71,6 +71,65 @@ fn main() -> Result<(), PhysicsError> {
 - **三阶段 `VehicleStepHooks` 与 `AbsTcsEscAssist`**：借助 `VehicleStepHooks` 介入探测前、探测后与求解后阶段，或直接启用内置的 `AbsTcsEscAssist`（防抱死/牵引力控制/车身稳定辅助）。
 - **空气动力学、翻车自回正、拖车铰接与碎石容错**：配置 `AeroSettings` 获得气动阻力与高速下压力，配置 `SelfRightingSettings` 提供翻车回正力矩，使用 `TrailerHitchDesc3d`、`attach_trailer_hitch`、`couple_trailer_controllers` 与 `trailer_yaw_angle` 搭建多节铰接拖车，并通过 `rubble_mass_ratio_threshold` 避免车轮碾过轻质碎石时意外弹飞重型底盘。
 
+```rust
+use baryx::{d3::*, vehicle::*};
+use std::sync::Arc;
+
+fn main() -> Result<(), PhysicsError> {
+    let mut w = World3d::new();
+    let road = w.create_body(BodyDesc3d::static_at(-Vec3::Y * 0.5))?;
+    w.attach_shape(
+        road,
+        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::new(80., 0.5, 80.))?)),
+    )?;
+    let mut car_desc = BodyDesc3d::dynamic_at(Vec3::Y * 0.72);
+    car_desc.linear_velocity = Vec3::Z * 10.0;
+    let car = w.create_body(car_desc)?;
+    let mut chassis = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::new(0.8, 0.2, 1.5))?));
+    chassis.density = 625.0;
+    w.attach_shape(car, chassis)?;
+
+    let wheels = [(-0.8, 1.2), (0.8, 1.2), (-0.8, -1.2), (0.8, -1.2)].map(|(x, z)| {
+        let mut wheel = WheelDesc3d::new(Vec3::new(x, 0.0, z));
+        wheel.steer = z > 0.0;
+        wheel
+    });
+    let mut desc = VehicleDesc3d::new(wheels.into());
+    desc.differentials.push(DifferentialDesc {
+        left: 2,
+        right: 3,
+        kind: DifferentialKind::Open,
+        torque_share: 1.0,
+    });
+    desc.aero = AeroSettings {
+        drag_coefficient: 0.32,
+        downforce_coefficient: 0.45,
+        ..Default::default()
+    };
+    desc.rubble_mass_ratio_threshold = 12.0;
+
+    let mut vehicle = VehicleController3d::register(&mut w, 1, car, desc)?;
+    // 挂载内置 Pacejka 魔术公式轮胎力回调（TireForceCallback）。
+    let pacejka = PacejkaTireParams::default().with_static_floor(0.25);
+    vehicle.set_tire_force_callback(Some(Arc::new(pacejka)));
+
+    // 启用三阶段 VehicleStepHooks（内置 ABS/TCS/ESC 电控辅助）。
+    let mut assist = AbsTcsEscAssist::default();
+    let dt = 1.0 / 60.0;
+    for tick in 0..60 {
+        let input = if tick < 30 {
+            VehicleInput { throttle: 0.85, steer: 0.15, ..Default::default() }
+        } else {
+            VehicleInput { brake: 1.0, steer: 0.25, ..Default::default() }
+        };
+        vehicle.step_with_stage_hooks(&mut w, dt, input, &mut assist)?;
+    }
+    assert!(vehicle.wheel_state(0)?.grounded);
+    assert!(w.body_transform(car).unwrap().p.z > 5.0);
+    Ok(())
+}
+```
+
 ## 调校顺序
 
 在提高轮胎抓地力之前，先检查满载状态下的离地间隙。悬架触底会将载荷直接冲击到底盘碰撞体上。若底盘持续振荡，可逐步增大阻尼，随后测试制动叠加转向时的表现——复合滑移可能会耗尽轮胎的摩擦圆预算。场景中存在多辆载具时，请先依次对每辆载具调用 `prepare_step`，再统一推进一次物理世界；单个控制器的便捷方法 `step` 内部已包含推进世界的调用。

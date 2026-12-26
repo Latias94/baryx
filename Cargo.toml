@@ -216,6 +216,22 @@ required-features = ["2d", "3d", "character"]
 name = "offline_recording_diff"
 required-features = ["3d"]
 
+[[example]]
+name = "anime_hair_and_skirt"
+required-features = ["3d", "softbody"]
+
+[[example]]
+name = "wheel_car_and_wind_2d"
+required-features = ["2d"]
+
+[[example]]
+name = "physics_control_ragdoll_ik"
+required-features = ["3d", "ragdoll", "articulation"]
+
+[[example]]
+name = "delta_netcode_and_live_inspector"
+required-features = ["3d"]
+
 [profile.dev.package."*"]
 opt-level = 2
 

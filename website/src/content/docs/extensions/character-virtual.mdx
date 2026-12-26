@@ -65,6 +65,93 @@ fn main() -> Result<(), PhysicsError> {
 - **Knockback & enhanced seam removal**: Configure `KnockbackSettings` for deterministic recoil/knockback transfer against moving bodies, and inspect/enable `enhanced_internal_edge_removal` to suppress ghost-edge snags across concave mesh and tile seams.
 - **Stance switching, ledge probing & swimming**: Call `try_switch_shape_with_offset` for headroom-checked crouch/stand/prone transitions, `probe_ledge` (`LedgeProbeSettings` -> `Option<LedgeHit>`) for mantle/climb detection, and `sample_swimming_state` / `apply_buoyancy` (`SwimmingSettings`, `SwimmingState`) for smooth water entry, treading, and drag in both 2D and 3D.
 
+```rust
+use baryx::character::{
+    CharacterContact, CharacterContactListener, CharacterVirtual3d, KnockbackSettings,
+    LedgeProbeSettings, SwimmingSettings, UpdateSettings,
+};
+use baryx::d3::*;
+
+struct ConveyorListener {
+    belt: BodyId,
+}
+
+impl CharacterContactListener<Vec3> for ConveyorListener {
+    fn on_adjust_body_velocity(
+        &mut self,
+        contact: &CharacterContact<Vec3>,
+        linear_velocity: &mut Vec3,
+        _angular_velocity: &mut Vec3,
+    ) {
+        if contact.body == self.belt {
+            *linear_velocity += Vec3::new(2.5, 0.0, 0.0);
+        }
+    }
+}
+
+fn main() -> Result<(), PhysicsError> {
+    let mut world = World3d::new();
+    let belt = world.create_body(BodyDesc3d::static_at(Vec3::new(0.0, -0.25, 0.0)))?;
+    world.attach_shape(
+        belt,
+        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::new(8.0, 0.25, 2.0))?)),
+    )?;
+    let ledge = world.create_body(BodyDesc3d::static_at(Vec3::new(2.5, 0.6, 0.0)))?;
+    world.attach_shape(
+        ledge,
+        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::new(0.5, 0.6, 2.0))?)),
+    )?;
+
+    let mut actor = CharacterVirtual3d::new(Default::default(), Vec3::new(0.0, 0.8, 0.0))?;
+    actor.set_knockback_settings(KnockbackSettings {
+        enable_dynamic_knockback: true,
+        mass_ratio_scale: 1.0,
+        max_knockback_speed: 12.0,
+        min_impact_speed: 0.5,
+    })?;
+
+    let mut listener = ConveyorListener { belt };
+    let mut writes = CommandBuffer3d::new(0, 0, 1);
+    let dt = 1.0 / 60.0;
+    for tick in 0..15 {
+        writes.clear(tick);
+        world.sync_queries()?;
+        actor.set_relative_velocity(Vec3::ZERO)?;
+        actor.extended_update_with(
+            dt,
+            -Vec3::Y * 9.81,
+            UpdateSettings::default(),
+            &world.query_view()?,
+            &[],
+            &mut listener,
+            &mut writes,
+        )?;
+        world.apply_batch_ordered(std::slice::from_mut(&mut writes))?;
+        world.step(dt)?;
+    }
+    assert!(actor.position().x > 0.2, "conveyor belt should carry character");
+
+    // 4-stage climbable ledge probe in front of the 1.2 m platform.
+    actor.set_position(Vec3::new(1.35, 0.8, 0.0))?;
+    world.sync_queries()?;
+    let hit = actor
+        .probe_ledge(Vec3::X, LedgeProbeSettings::default(), &world.query_view()?)?
+        .expect("walkable ledge detected");
+    assert!(hit.clearance_ok && (hit.ledge_point.y - 1.2).abs() < 0.05);
+
+    // Swimming submersion query and Archimedes buoyancy integration.
+    let water = BuoyancySurface3d::try_new(Vec3::new(0.0, 1.35, 0.0), Vec3::Y, 1000.0)?;
+    let swim_cfg = SwimmingSettings::default();
+    let sample = actor.sample_swimming_state(&water, swim_cfg)?;
+    assert!(sample.is_swimming);
+    let after = actor.apply_buoyancy(dt, -Vec3::Y * 9.81, &water, swim_cfg)?;
+    assert!(after.submerged_fraction >= swim_cfg.swim_submersion_threshold);
+    Ok(())
+}
+```
+
+See [character_virtual.rs](https://github.com/Latias94/baryx/blob/main/examples/character_virtual.rs) for stairs, steep slopes, mesh seams, and moving-support traversal.
+
 ## Diagnose support
 
 Compare `ground_state()` with `ground_normal()`. A valid rise still needs headroom and a walkable landing. Increasing the lift can let the controller climb unintended obstacles. For ghost edges, verify shared triangle indices and matching heights across chunks before increasing padding.

@@ -280,3 +280,94 @@ fn main() -> Result<(), PhysicsError> {
 - **零分配统计计数与分阶段耗时剖析**：读取 `world.stats()`（`WorldStats2d` / `WorldStats3d`）实时查看活跃/休眠刚体、孤岛、接触点、形状、关节与 BVH 节点数量；配合可选的单调纳秒时钟（`set_profile_clock`）读取 `world.step_profile()`（`StepProfile2d` / `StepProfile3d`），在不改动任何仿真比特的前提下获取各阶段耗时。
 - **单次调用精准定位回滚或跨主机失步**：当两个节点在 `DigestMode::ExactInternal` 上出现分歧时，离线加载两份 `BARYXWLD` 快照并调用 `diff_world_state_2d(&a, &b)` / `diff_world_state_2d_f64(&a, &b)` / `diff_world_state_3d(&a, &b)`，即可精确定位首个出现差异的刚体、坐标轴、速度、形状、关节、接触点或忽略配对，直至精确的 `a_bits` / `b_bits`。
 - **运行时原地调参且无接触闪烁**：`World2d` 与 `World3d` 均支持 `set_shape_material(...)`（原地更新摩擦系数、弹性恢复系数、阻尼阻力与传送带切向速度，不会淘汰活跃接触点，也不会触发多余的 `End`/`Begin` 事件对）以及无需拆建关节的 `set_joint_collide_connected(joint, enabled)`。注意：零质量的动态刚体（未挂载实体形状，或仅挂载零密度传感器且未调用 `set_body_mass_properties`）不会在重力下产生加速度。
+
+## 事务式拉取步进、深度回滚池、次级运动瞬移与实时遥测
+
+以下 4 项 v0.4 宿主集成模式可帮助大型引擎控制单帧预算、维持稳态零分配并接入实时观测：
+
+- **事务式拉取模型步进（Pull-model stepping）**：无需阻塞线程调用 `step()`，可将物理计算直接编排进纤程或任务窃取（work-stealing）调度图。在 `World2d` / `World2dF64` 上调用 `world.begin_step(dt)?`，以 `world.continue_step(max_units)?` 按预算分批推进直至返回 `StepStatus2d::Complete`，或随时调用 `world.cancel_step()` 干净中止；在 `World3d` / `World3dF64` 上，`let mut step = world.begin_step(dt)?;` 返回作用域守卫 `WorldStep3d`，通过 `step.continue_step()` / `step.continue_step_batched(max_units)` 推进并由 `step.finish_step()?` 原子提交（提前 `drop(step)` 即逐比特回滚）。
+- **Reelback 深度回滚容量预留**：在场景加载期调用 `world.reserve_rollback_capacity(bodies, shapes, pairs, pages)?` 预先保留热缓冲区、宽相候选对与动态 CoW 目录池，使 16–64+ 帧的深度格斗/RTS 回滚环在稳态下保持零堆分配。
+- **二次元次级运动瞬移重置**：当头发或裙摆运行在角色局部参考系（`LocalSpaceConfig3d` + `set_reference_frame`）中时，凡遇过场切镜、传送重生或瞬移闪现，务必调用 `controller.on_teleport(new_pose)?` 剥离残留的冲刺与旋转携带速度，防止粒子拉丝爆飞。
+- **低带宽 `BARYXDLT` 增量同步与 `LiveInspectorServer` 实时遥测**：结合 `DeltaEncoder3d` / `DeltaDecoder3d`（`BARYXDLT` v1，休眠场景自动收敛为精确 92 字节帧头）执行高频状态复制，并配合 `capture_live_frame_3d` 与非阻塞 `LiveInspectorServer::bind("127.0.0.1:9001")`（`accept_pending()` + `broadcast_frame(&frame)`）将桌面端或服务端实时画面直接投射至浏览器回放器。
+
+```rust
+use baryx::d2::{StepStatus2d, World2d};
+use baryx::d3::*;
+use baryx::delta::{DELTA_HEADER_LEN, DeltaDecoder3d, DeltaEncoder3d, DeltaQuantConfig};
+use baryx::live_inspector::{LiveInspectorServer, capture_live_frame_3d};
+use baryx::softbody::{
+    HairStrandDesc3d, LocalSpaceConfig3d, SoftBodyAsset3d, SoftBodyConfig3d, SoftBodyController3d,
+};
+
+fn main() -> Result<(), PhysicsError> {
+    // 1. 2D 事务式拉取步进与 cancel_step() 干净回滚。
+    let mut w2 = World2d::new();
+    let d2_before = w2.canonical_digest(DigestMode::ExactInternal)?;
+    w2.begin_step(1.0 / 60.0)?;
+    let _ = w2.continue_step(1)?;
+    w2.cancel_step();
+    assert_eq!(w2.canonical_digest(DigestMode::ExactInternal)?, d2_before);
+    w2.begin_step(1.0 / 60.0)?;
+    while w2.continue_step(4)? != StepStatus2d::Complete {}
+
+    // 2. 3D 拉取步进 + Reelback 深度回滚容量预留。
+    let mut w3 = World3d::new();
+    w3.reserve_rollback_capacity(64, 64, 128, 128)?;
+    let box_id = w3.create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 2.0, 0.0)))?;
+    w3.attach_shape(box_id, ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.4))?)))?;
+    {
+        let mut step = w3.begin_step(1.0 / 60.0)?;
+        while step.continue_step()? {}
+        step.finish_step()?;
+    }
+
+    // 3. BARYXDLT 量化增量同步 + 非阻塞 LiveInspectorServer 实时遥测。
+    let mut enc = DeltaEncoder3d::try_new(DeltaQuantConfig::default())?;
+    let dec = DeltaDecoder3d::new();
+    let mut peer = World3d::new();
+    let mut full = Vec::new();
+    w3.encode_binary_state(&mut full)?;
+    peer.decode_binary_state(&full)?;
+    let mut wire = Vec::new();
+    enc.sync_baseline(&w3);
+    w3.set_body_sleeping(box_id, true)?;
+    w3.step(1.0 / 60.0)?;
+    let _ = enc.encode_delta(&w3, &mut wire)?;
+    let _ = dec.apply_delta(&mut peer, &wire)?;
+    w3.step(1.0 / 60.0)?;
+    let idle = enc.encode_delta(&w3, &mut wire)?;
+    assert!(idle.bodies.is_empty() && wire.len() == DELTA_HEADER_LEN);
+
+    let frame = capture_live_frame_3d(&w3, "host-demo", 1.0 / 60.0)?;
+    let mut ws = LiveInspectorServer::bind("127.0.0.1:0")
+        .map_err(|_| PhysicsError::InvalidParameter)?;
+    let _ = ws.accept_pending();
+    let _ = ws.broadcast_frame(&frame);
+
+    // 4. 次级运动 LocalSpaceConfig3d 与 on_teleport() 瞬移重置。
+    let strand = HairStrandDesc3d::new(
+        vec![Vec3::new(0.0, 1.5, 0.0), Vec3::new(0.0, 1.3, -0.05), Vec3::new(0.0, 1.1, -0.1)],
+        0.015,
+    );
+    let mut hair = SoftBodyController3d::register(
+        &mut w3,
+        1,
+        SoftBodyAsset3d::hair_strands(&[strand])?,
+        BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+        SoftBodyConfig3d {
+            enable_rigid_coupling: false,
+            local_space: LocalSpaceConfig3d {
+                linear_inertia_scale: 0.4,
+                angular_inertia_scale: 0.4,
+                induced_wind_scale: 0.5,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )?;
+    hair.set_reference_frame(BodyPose3d::new(Vec3::new(0.2, 0.0, 0.0), Quat::IDENTITY), 1.0 / 60.0)?;
+    hair.step(&mut w3, 1.0 / 60.0)?;
+    hair.on_teleport(BodyPose3d::new(Vec3::new(50.0, 0.0, 0.0), Quat::IDENTITY))?;
+    Ok(())
+}
+```

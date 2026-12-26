@@ -61,4 +61,75 @@ A high frequency cannot compensate for poor anchor placement. The soft solve cap
 
 - **3D mechanical & spline constraints**: `baryx-3d` includes built-in mechanical couplings (`JointDesc3d::gear`, `JointDesc3d::rack_and_pinion`, `JointDesc3d::pulley`), native elliptical cone-and-twist joints (`JointDesc3d::swing_twist` / `swing_twist_from_axes` with `SwingTwistJoint3d`), and closed or open Hermite rail constraints via `PathConstraintPathHermite3d`, `world.register_path(path)`, and `JointKind3d::Path` (`PathConstraint3d`, `PathRotationMode3d`, `PathMotor3d`).
 - **2D suspension, springs & custom constraints**: `baryx-2d` provides `JointKind2d::Wheel` (sprung suspension + motor drive; try **2D Suspension Car** in the [Playground](/baryx/showcase/playground/?scene=wheel-car-2d)), `Filter`, `Mover`, and `Pogo` joints, unified `JointSpring2d` (`set_joint_spring`), `BreakableJointDesc2d`, and custom solver rows via `CustomConstraint2d` (`world.register_custom_constraint` + `CustomConstraintRegistry2d`).
-- **Breakable joints**: Attach fracture thresholds in 2D or 3D via `.with_break_force(newtons)` and `.with_break_torque(newton_meters)` and inspect snapped joints after stepping via `world.broken_joints()` (`JointBrokenEvent`). See [breakable_and_mechanical_joints.rs](https://github.com/Latias94/baryx/blob/main/examples/breakable_and_mechanical_joints.rs) for a complete runnable scene.
+- **Breakable joints**: Attach fracture thresholds in 2D or 3D via `.with_break_force(newtons)` and `.with_break_torque(newton_meters)` and inspect snapped joints after stepping via `world.broken_joints()` (`JointBrokenEvent`). See [breakable_and_mechanical_joints.rs](https://github.com/Latias94/baryx/blob/main/examples/breakable_and_mechanical_joints.rs) and [wheel_car_and_wind_2d.rs](https://github.com/Latias94/baryx/blob/main/examples/wheel_car_and_wind_2d.rs) for complete runnable scenes.
+
+```rust
+use baryx::d2;
+use baryx::d3::*;
+use std::sync::Arc;
+
+fn main() -> Result<(), PhysicsError> {
+    // 1. 2D sprung suspension wheel (`JointKind2d::Wheel`).
+    let mut w2 = d2::World2d::new();
+    let ground = w2.create_body(d2::BodyDesc2d::static_at(d2::Vec2::new(0.0, -0.5)))?;
+    w2.attach_shape(
+        ground,
+        d2::ShapeDesc2d::new(d2::Shape2d::Box(d2::Box2d::try_new(d2::Vec2::new(12.0, 0.5))?)),
+    )?;
+    let chassis = w2.create_body(d2::BodyDesc2d::dynamic_at(d2::Vec2::new(0.0, 0.9)))?;
+    w2.attach_shape(
+        chassis,
+        d2::ShapeDesc2d::new(d2::Shape2d::Box(d2::Box2d::try_new(d2::Vec2::new(0.9, 0.25))?)),
+    )?;
+    let wheel = w2.create_body(d2::BodyDesc2d::dynamic_at(d2::Vec2::new(-0.6, 0.4)))?;
+    w2.attach_shape(
+        wheel,
+        d2::ShapeDesc2d::new(d2::Shape2d::Circle(d2::Circle2d::try_new(0.32)?)),
+    )?;
+    let mut wheel_joint = d2::JointDesc2d::wheel(
+        chassis,
+        wheel,
+        d2::Vec2::new(-0.6, -0.35),
+        d2::Vec2::ZERO,
+        d2::Vec2::new(0.0, 1.0),
+    );
+    if let d2::JointKind2d::Wheel { enable_motor, motor_speed, max_motor_torque, .. } =
+        &mut wheel_joint.kind
+    {
+        *enable_motor = true;
+        *motor_speed = -12.0;
+        *max_motor_torque = 30.0;
+    }
+    w2.create_joint(wheel_joint)?;
+    for _ in 0..30 {
+        w2.step_default(1.0 / 60.0)?;
+    }
+    assert!(w2.body_transform(chassis).unwrap().p.x > 0.2);
+
+    // 2. 3D cubic Hermite spline rail (`PathConstraintPathHermite3d` + `JointKind3d::Path`).
+    let mut w3 = World3d::new();
+    let rail_anchor = w3.create_body(BodyDesc3d::static_at(Vec3::ZERO))?;
+    let cart = w3.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO))?;
+    w3.attach_shape(
+        cart,
+        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.25))?)),
+    )?;
+    let spline = Arc::new(PathConstraintPathHermite3d::try_new(
+        vec![
+            PathHermitePoint3d::new(Vec3::new(0.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 0.0), Vec3::Y),
+            PathHermitePoint3d::new(Vec3::new(4.0, 1.0, 0.0), Vec3::new(3.0, 0.0, 0.0), Vec3::Y),
+        ],
+        false,
+    )?);
+    let path_id = w3.register_path(spline)?;
+    let mut path_cfg = PathConstraint3d::new(path_id);
+    path_cfg.rotation_mode = PathRotationMode3d::Tangent;
+    path_cfg.motor = Some(PathMotor3d::Velocity { target_speed: 3.0, max_force: 250.0 });
+    w3.create_joint(JointDesc3d::path(rail_anchor, cart, JointFrame3d::default(), path_cfg))?;
+    for _ in 0..30 {
+        w3.step(1.0 / 60.0)?;
+    }
+    assert!(w3.body_transform(cart).unwrap().p.x > 0.5);
+    Ok(())
+}
+```
