@@ -83,12 +83,23 @@ pub struct TireForceOutput {
 /// Custom per-wheel tire force model callback (Pacejka Magic Formula, drift curves, or arcade models).
 ///
 /// When registered on a vehicle controller via `set_tire_force_callback`, the returned
-/// `(max_longitudinal_impulse, max_lateral_impulse)` bounds directly define the anisotropic Coulomb
-/// friction ellipse in the solver (bypassing the built-in cubic brush curve), and `aligning_torque`
+/// impulse bounds constrain the axes independently before projection onto the surface
+/// friction ellipse (bypassing the built-in cubic brush curve), and `aligning_torque`
 /// is published to [`WheelState3d::aligning_torque`].
 pub trait TireForceCallback: Send + Sync {
     /// Evaluates tire impulse bounds and aligning torque for one grounded wheel.
     fn evaluate(&self, input: &TireForceInput) -> TireForceOutput;
+
+    /// Evaluates with the largest tread or patch speed and the static threshold in m/s.
+    /// Existing callbacks can ignore speed and use only the normalized slips.
+    fn evaluate_with_speed(
+        &self,
+        input: &TireForceInput,
+        _speed: f32,
+        _static_speed: f32,
+    ) -> TireForceOutput {
+        self.evaluate(input)
+    }
 }
 
 impl<F> TireForceCallback for F
@@ -152,6 +163,8 @@ impl PacejkaCurve {
     }
 }
 
+/// In the controller, grip transitions from static to rolling between one and two
+/// times the tire static speed. Direct evaluation without speed uses the rolling curve.
 /// Built-in deterministic Pacejka Magic Formula tire model implementing [`TireForceCallback`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PacejkaTireParams {
@@ -212,12 +225,29 @@ impl PacejkaTireParams {
 
 impl TireForceCallback for PacejkaTireParams {
     fn evaluate(&self, input: &TireForceInput) -> TireForceOutput {
+        self.evaluate_blended(input, 1.)
+    }
+
+    fn evaluate_with_speed(
+        &self,
+        input: &TireForceInput,
+        speed: f32,
+        static_speed: f32,
+    ) -> TireForceOutput {
+        self.evaluate_blended(input, crate::patch::rolling_blend(speed, static_speed))
+    }
+}
+
+impl PacejkaTireParams {
+    fn evaluate_blended(&self, input: &TireForceInput, blend: f32) -> TireForceOutput {
         let long_coeff = max_f32(
             self.static_floor,
             abs_f32(self.longitudinal.evaluate(input.longitudinal_slip)),
         );
         let lat_signed = self.lateral.evaluate(input.lateral_slip);
         let lat_coeff = max_f32(self.static_floor, abs_f32(lat_signed));
+        let long_coeff = (1. - blend) + blend * long_coeff;
+        let lat_coeff = (1. - blend) + blend * lat_coeff;
         let max_long = flush_subnormal_f32(
             input.suspension_impulse * input.longitudinal_friction * long_coeff,
         );

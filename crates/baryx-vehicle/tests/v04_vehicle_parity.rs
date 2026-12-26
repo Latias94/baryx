@@ -819,7 +819,23 @@ fn iso_pacejka_magic_formula_analytical_and_closed_loop_tire_callback() {
         wheel.tire.friction = 1.0;
         let mut desc = VehicleDesc3d::new(vec![wheel]);
         desc.wheels[0].suspension.rest_length = 0.30;
+        let velocity = body.linear_velocity;
         let mut car = spawn_car(&mut w, 11, body, desc);
+        // Isolate the lateral curve. A stopped wheel at 15 m/s also demands
+        // longitudinal grip and saturates the combined surface ellipse.
+        let pose = w.body_transform(car.chassis()).unwrap();
+        car.reconcile_state(
+            &mut w,
+            pose,
+            velocity,
+            Vec3::ZERO,
+            &[WheelCorrection3d {
+                angular_velocity: velocity.z / wheel.radius,
+                ..Default::default()
+            }],
+            Default::default(),
+        )
+        .unwrap();
         car.set_friction_combiner(Some(Arc::new(|_: &WheelSurfaceContact| (1.0, 1.0))));
         car.set_tire_force_callback(Some(Arc::new(params)));
         car.step(&mut w, DT, VehicleInput::default()).unwrap();

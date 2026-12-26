@@ -297,7 +297,16 @@ fn bump_crossing(initial_length: f32, initial_speed: f32, enters: bool) {
             / (TEST_MASS + h * damper + h * h * spring);
         let bound = min_f32(min_length - length, 0.) / h;
         stopped |= velocity < bound;
-        expected_speed = baryx_foundation::math::max_f32(velocity, bound);
+        // Below the limit the compliant stop and spring act in parallel.
+        expected_speed = if length < min_length && length + h * velocity < min_length {
+            (TEST_MASS * expected_speed
+                + h * (spring * (rest_length - length) + bump * (min_length - length)))
+                / (TEST_MASS + h * damper + h * h * (spring + bump))
+        } else if length < min_length {
+            velocity
+        } else {
+            baryx_foundation::math::max_f32(velocity, bound)
+        };
         length += expected_speed * h;
     }
     assert_eq!(stopped, enters);
@@ -352,13 +361,17 @@ fn anti_roll_transfers_load_between_extended_suspensions_and_respects_the_floor(
         near(left.suspension_length, 0.45, 1.0e-6);
         near(right.suspension_length, 0.50, 1.0e-6);
         let right_base = max_zero_f32(preload - STIFFNESS * 0.10);
-        let transfer = min_f32(right_base, 1000.0);
+        let transfer = 1000.0;
         near(
             left.suspension_force,
             preload - STIFFNESS * 0.05 + transfer,
             0.005,
         );
-        near(right.suspension_force, right_base - transfer, 0.005);
+        near(
+            right.suspension_force,
+            max_zero_f32(right_base - transfer),
+            0.005,
+        );
     }
 }
 

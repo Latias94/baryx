@@ -3,8 +3,8 @@
 
 use baryx::d3::prelude::*;
 use baryx::vehicle::{
-    MotorcycleController3d, MotorcycleDesc3d, MotorcycleInput3d, TrackedVehicleController3d,
-    TrackedVehicleDesc3d, TrackedVehicleInput3d,
+    MotorcycleController3d, MotorcycleDesc3d, MotorcycleInput3d, SpringSettings,
+    TrackedVehicleController3d, TrackedVehicleDesc3d, TrackedVehicleInput3d,
 };
 
 const DT: f32 = 1.0 / 60.0;
@@ -33,8 +33,16 @@ fn main() -> Result<(), PhysicsError> {
     let mut bike_hull = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(bike_half)?));
     bike_hull.density = 210.0 / (8.0 * bike_half.x * bike_half.y * bike_half.z);
     world.attach_shape(bike_body, bike_hull)?;
-    let mut bike =
-        MotorcycleController3d::register(&mut world, 1, bike_body, MotorcycleDesc3d::default())?;
+    let mut bike_desc = MotorcycleDesc3d::default();
+    // Equal static axle loads give about 8 cm of sag at 1.75 Hz.
+    for wheel in [&mut bike_desc.front, &mut bike_desc.rear] {
+        wheel.suspension.spring = SpringSettings::Frequency {
+            frequency_hz: 1.75,
+            damping_ratio: 0.7,
+            sprung_mass: 105.0,
+        };
+    }
+    let mut bike = MotorcycleController3d::register(&mut world, 1, bike_body, bike_desc)?;
 
     // 2. Skid-steered tracked vehicle on the right lane (x = +14 m).
     let tank_body = world.create_body(BodyDesc3d::dynamic_at(Vec3::new(14.0, 0.92, -2.5)))?;

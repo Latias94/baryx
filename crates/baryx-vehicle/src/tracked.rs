@@ -22,7 +22,8 @@ pub struct TrackedVehicleDesc3d {
     pub reduction: f32,
     /// Longitudinal grouser grip multiplier.
     pub longitudinal_grip: f32,
-    /// Couple belt velocities through the steering cross-shaft.
+    /// Couple belt velocities through the steering cross-shaft. A single unpowered
+    /// track coasts independently when steering.
     pub synchronize: bool,
     /// Number of roadwheels on each track, from 2 through 16.
     pub roadwheels_per_side: usize,
@@ -140,7 +141,10 @@ impl TrackedVehicleDesc3d {
         dt: f32,
     ) -> Result {
         frame.controls = Controls::Tracked(input);
-        let ratios = if !self.synchronize || input.left_brake != input.right_brake {
+        let ratios = if !self.synchronize
+            || input.left_brake != input.right_brake
+            || (input.left_drive == 0.) != (input.right_drive == 0.)
+        {
             [0., 0.]
         } else if input.left_drive == 0. && input.right_drive == 0. {
             [1., 1.]

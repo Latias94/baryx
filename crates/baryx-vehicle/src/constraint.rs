@@ -5,7 +5,7 @@ use crate::{
     desc::MAX_WHEELS,
     drivetrain::Drivetrain,
     mobility::Motion,
-    patch::{Patch, budget, ellipse},
+    patch::{Patch, budget, project_tire},
     require,
     state::{Controls, CornerExt, Frame, SharedState},
 };
@@ -38,6 +38,7 @@ pub(crate) struct Binding<P> {
     pub desc: Arc<VehicleDesc3d>,
     pub drive: Drivetrain,
     pub tracks: bool,
+    pub lean_stiffness: f32,
 }
 impl<P: WorldPos3 + 'static> Binding<P> {
     pub fn install(&self, w: &mut World3dCore<P>) -> Result {
@@ -233,7 +234,15 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
         self.work.drive = self.binding.drive;
         self.work
             .import_spin(self.binding.tracks, self.binding.desc.wheels.len());
-        for i in self.first..self.end {
+        // A cross-block bar needs both endpoint mobilities, even before its
+        // partner's first sweep. Only the owner integrates and exports travel.
+        let local = self.first..self.end;
+        let indices = if self.binding.desc.anti_roll_bars.is_empty() {
+            local.clone()
+        } else {
+            0..self.binding.desc.wheels.len()
+        };
+        for i in indices {
             let f = &self.work.frame;
             let c = f.corners[i];
             let w = f.wheels[i];
@@ -249,6 +258,12 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
                 r,
                 self.work.drive.wheel(i).inertia,
             );
+            if !local.contains(&i) {
+                continue;
+            }
+            if self.split() && !self.binding.desc.anti_roll_bars.is_empty() {
+                self.binding.shared.bar_travel[i].store(0, Ordering::Relaxed);
+            }
             self.work.support[i] = (self.first..i)
                 .find(|&j| f.wheels[j].contact_body == w.contact_body)
                 .unwrap_or(i);
@@ -283,7 +298,12 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
             } else {
                 budget(w.grip, row[0].impulse)
             };
-            row[3].impulse = ellipse(Vec2::new(0., row[3].impulse), warm_budget).y;
+            row[3].impulse = project_tire(
+                Vec2::new(0., row[3].impulse),
+                warm_budget,
+                surface_budget(ext, w.grip, d.tire, row[0].impulse, h),
+            )
+            .y;
             p.spring = 0.;
             p.stop = 0.;
             p.tire = Vec2::ZERO;
@@ -358,7 +378,11 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
                 } else {
                     budget(w.grip, w.suspension_force)
                 };
-                let j = ellipse(Vec2::new(p.total.x / dt, p.total.z / dt), force_budget);
+                let j = project_tire(
+                    Vec2::new(p.total.x / dt, p.total.z / dt),
+                    force_budget,
+                    surface_budget(ext, w.grip, d.tire, w.suspension_force, 1.),
+                );
                 w.longitudinal_force = j.x;
                 w.lateral_force = j.y;
                 w.aligning_torque = if ext.custom_tire_active > 0.0 {
@@ -482,23 +506,26 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
         for sweep in 0..sweeps {
             for bar in &desc.anti_roll_bars {
                 let (l, r) = (bar.left, bar.right);
-                let a = f.corners[l];
-                let b = f.corners[r];
+                let local = self.first..self.end;
+                if !local.contains(&l) && !local.contains(&r) {
+                    continue;
+                }
                 if !f.wheels[l].grounded || !f.wheels[r].grounded {
                     continue;
                 }
                 let diff = |i: usize| {
                     let p = work.patches[i];
                     let c = f.corners[i];
-                    c.compression - p.travel - h * p.normal_speed / c.alignment
+                    let travel = if local.contains(&i) {
+                        p.travel + h * p.normal_speed / c.alignment
+                    } else {
+                        f32::from_bits(self.binding.shared.bar_travel[i].load(Ordering::Relaxed))
+                    };
+                    c.compression - travel
                 };
                 let inverse = work.patches[l].normal_inverse + work.patches[r].normal_inverse;
                 let rate = bar.stiffness / (1. + bar.stiffness * h * h * inverse);
-                let t = clamp_f32(
-                    rate * (diff(l) - diff(r)),
-                    -max_zero_f32(a.load),
-                    max_zero_f32(b.load),
-                );
+                let t = rate * (diff(l) - diff(r));
                 transfer[l] = t;
                 transfer[r] = -t;
             }
@@ -534,7 +561,7 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                     }
                     let ground_inv = normal.dot(c.ground.translate(normal));
                     if ground_inv > 0.0 {
-                        let rubble_cap = (1.0 / ground_inv) * (12.0 * (h / setup.dt));
+                        let rubble_cap = (1.0 / ground_inv) * (720.0 * h);
                         if rubble_cap.is_finite() && rubble_cap > 0.0 {
                             max_normal = if max_normal > 0.0 {
                                 min_f32(max_normal, rubble_cap)
@@ -573,9 +600,9 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                     } else {
                         0.
                     };
+                let damping = setup.lean_damping + h * self.binding.lean_stiffness;
                 let j = clamp_f32(
-                    (setup.lean_spring - setup.lean_damping * rate) * h
-                        / (1. + setup.lean_damping * h * mobility),
+                    (setup.lean_spring - damping * rate) * h / (1. + damping * h * mobility),
                     -limit,
                     limit,
                 );
@@ -638,13 +665,13 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                 );
                 let p = &mut work.patches[i];
                 let d = desc.wheels[i];
-                let (wheel_budget, custom_budget) = if ext.custom_tire_active > 0.0 {
-                    (custom_substep_budget(ext, p.normal(), h, setup.dt), true)
+                let wheel_budget = if ext.custom_tire_active > 0.0 {
+                    custom_substep_budget(ext, p.normal(), h, setup.dt)
                 } else if d.tire.load_sensitivity > 0.0 {
                     let ls = d.tire.load_sensitivity_scale(p.normal() / h);
-                    (budget([w.grip[0] * ls, w.grip[1] * ls], p.normal()), false)
+                    budget([w.grip[0] * ls, w.grip[1] * ls], p.normal())
                 } else {
-                    (budget(w.grip, p.normal()), false)
+                    budget(w.grip, p.normal())
                 };
                 let change = p.solve_tire(
                     velocity,
@@ -652,7 +679,7 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                     work.drive.wheel_mut(i),
                     if tracks { 1. } else { d.radius },
                     wheel_budget,
-                    custom_budget,
+                    surface_budget(ext, w.grip, d.tire, p.normal(), h),
                 )?;
                 let j = c.forward * change.x + c.right * change.y;
                 chassis.add(mass, c.arm, j);
@@ -675,6 +702,10 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                 work.velocity[k * STRIDE + 3] + v.dot(c.right),
             );
             p.normal_speed = work.velocity[k * STRIDE] + v.dot(f.wheels[i].contact_normal);
+            if split && !desc.anti_roll_bars.is_empty() {
+                let predicted = p.travel + h * p.normal_speed / c.alignment;
+                self.binding.shared.bar_travel[i].store(predicted.to_bits(), Ordering::Relaxed);
+            }
             for (row, j) in rows[k * STRIDE..]
                 .iter_mut()
                 .zip([p.spring, p.stop, p.tire.x, p.tire.y])
@@ -688,6 +719,19 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
         }
         Ok(())
     }
+}
+
+fn surface_budget(
+    ext: CornerExt,
+    grip: [f32; 2],
+    tire: crate::TireSettings,
+    load: f32,
+    h: f32,
+) -> Option<Vec2> {
+    (ext.custom_tire_active > 0.).then(|| {
+        let ls = tire.load_sensitivity_scale(load / h);
+        budget([grip[0] * ls, grip[1] * ls], load)
+    })
 }
 
 fn custom_substep_budget(ext: CornerExt, normal_impulse: f32, h: f32, dt: f32) -> Vec2 {

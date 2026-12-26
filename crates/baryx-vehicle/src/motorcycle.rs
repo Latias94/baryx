@@ -204,7 +204,7 @@ impl MotorcycleDesc3d {
         // atan2 avoids dividing by gravity, wheelbase or the steering cosine.
         lean.target = if gl > 0.0 {
             clamp_f32(
-                atan2(speed * abs_f32(speed) * sin, gl * cos),
+                atan2(v2 * sin, gl * cos),
                 -self.max_lean_angle,
                 self.max_lean_angle,
             )
@@ -222,11 +222,8 @@ impl MotorcycleDesc3d {
         if resultant.dot(vertical) > 0. {
             let horizontal = vertical.cross(forward).normalize_or_zero();
             let measured = atan2(resultant.dot(horizontal), resultant.dot(vertical));
-            let signed = if speed < 0. { -measured } else { measured };
             lean.target = clamp_f32(
-                0.2 * lean.target
-                    + 0.25 * signed
-                    + 0.55 * atan2(abs_f32(speed) * omega.dot(vertical), g),
+                0.2 * lean.target + 0.25 * measured + 0.55 * atan2(speed * omega.dot(vertical), g),
                 -self.max_lean_angle,
                 self.max_lean_angle,
             );
@@ -267,7 +264,7 @@ impl MotorcycleDesc3d {
                 0.
             };
         frame.setup.lean_spring = self.lean_stiffness * (lean.angle - filtered);
-        frame.setup.lean_damping = self.lean_damping + dt * self.lean_stiffness;
+        frame.setup.lean_damping = self.lean_damping;
         finite(frame.setup.lean_spring.is_finite() && frame.setup.lean_damping.is_finite())
     }
     pub(crate) fn filter<P>(&self, frame: &mut Frame<P>, dt: f32, supported: bool) {

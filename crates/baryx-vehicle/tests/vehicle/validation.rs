@@ -185,7 +185,7 @@ fn neutral_full_throttle_keeps_extreme_rpm_finite_in_rollback_state() {
         },
     ];
     desc.transmission.downshift_rpm = idle;
-    desc.transmission.upshift_rpm = f32::MAX;
+    desc.transmission.upshift_rpm = f32::MAX.next_down();
     let mut body = BodyDesc3d::dynamic_at(Vec3::Y * 8.0);
     body.gravity_scale = 0.0;
     let mut vehicle = car(&mut w, body, desc);
