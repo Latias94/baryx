@@ -1,0 +1,517 @@
+//! 2D step finalization, motion commit, contact/sensor event transitions, and stage digests.
+
+use super::*;
+
+impl World2d {
+    /// Commit solver motion, then resolve sleep and contact transitions.
+    pub(super) fn finalize_step(
+        &mut self,
+        tick: u64,
+        dt: f32,
+        filter: &dyn PureParallelContactFilter,
+        hooks: Option<&dyn PhysicsHooks2d>,
+        mut positions: Option<WorldPositions<'_>>,
+    ) -> Result<(), PhysicsError> {
+        let lin_thresh = self.config.sleep_linear_threshold;
+        let ang_thresh = self.config.sleep_angular_threshold;
+        let inv_dt = 1.0 / dt;
+        let resting = |b: &BodyData2d, delta_pos: Vec2, delta_rot: Rot2| {
+            let max_vel = b.lin_vel.length() + abs_f32(b.ang_vel) * b.max_extent;
+            let rot_chord =
+                baryx_foundation::math::sqrt_f32(max_f32(0.0, 2.0 * (1.0 - delta_rot.cos)));
+            let max_delta = delta_pos.length() + rot_chord * b.max_extent;
+            let sleep_vel = max_f32(max_vel, 0.5 * inv_dt * max_delta);
+            sleep_vel <= lin_thresh && abs_f32(b.ang_vel) <= ang_thresh
+        };
+
+        self.resolve_sweeps(dt, filter, hooks)?;
+        if let Some(world) = &mut positions {
+            world.previous.resize(world.positions.len(), DVec2::ZERO);
+            for &i in self.active.iter().chain(&self.changed_statics) {
+                world.previous[i] = world.positions[i];
+            }
+        }
+        if self.config.enable_sleeping {
+            self.classify_sleep();
+        }
+        let mut any_eligible = false;
+        // 1. Write back awake dynamic transforms and velocities,
+        // clear forces, check output quarantine, and update rest timers.
+        for slot_i in 0..self.solver_scratch.dynamic_awake_bodies.len() {
+            let body_idx = self.solver_scratch.dynamic_awake_bodies[slot_i];
+            let idx = body_idx as usize;
+            let st = self.solver_scratch.awake_states[slot_i];
+            let slot = self.body_slots.get(idx).copied().unwrap_or_default();
+
+            let delta_pos = st.delta_pos;
+            let delta_rot = st.delta_rot;
+            let next_v = st.lin_vel.flush_subnormal();
+            let next_w = flush_subnormal_f32(st.ang_vel);
+            let b = &mut self.bodies[idx];
+            b.prev_transform = b.transform;
+            if !next_v.is_finite()
+                || !next_w.is_finite()
+                || !commit_motion(
+                    b,
+                    delta_pos,
+                    delta_rot,
+                    positions
+                        .as_mut()
+                        .map(|world| (&mut world.positions[idx], world.origin)),
+                )
+            {
+                b.lin_vel = Vec2::ZERO;
+                b.ang_vel = 0.0;
+                b.force = Vec2::ZERO;
+                b.torque = 0.0;
+                b.awake = false;
+                b.quarantined = true;
+                if let Some(gen_val) = self.body_ids.generation_of(body_idx) {
+                    self.events.quarantined.push(QuarantineEvent {
+                        body_id: BodyId::from_raw(body_idx, gen_val),
+                        reason: PhysicsError::NonFinite,
+                    });
+                }
+                continue;
+            }
+
+            b.lin_vel = next_v;
+            b.ang_vel = next_w;
+            b.force = Vec2::ZERO;
+            b.torque = 0.0;
+
+            // CCD can wake a body after the discrete islands were built.
+            let allow_sleep = self.config.enable_sleeping
+                && self.dense[idx] != u32::MAX
+                && (slot.flags() & body_flags::ENABLE_SLEEP) != 0;
+            if allow_sleep && resting(b, delta_pos, delta_rot) && {
+                let flags = self.sleep_flags[self.islands.island_root(self.dense[idx]) as usize];
+                !flags.driven
+                    && (flags.supported
+                        || self.gravity == Vec2::ZERO
+                        || b.gravity_scale == 0.
+                        || b.inv_mass == 0.)
+            } {
+                b.sleep_time = min_f32(b.sleep_time + dt, f32::MAX);
+                if b.sleep_time >= self.config.sleep_time_threshold {
+                    // All eligibility bits were reset before the solve. Registering
+                    // a member updates its flags without resetting its parent.
+                    self.islands
+                        .try_register_dynamic(self.dense[idx], true, true)?;
+                    any_eligible = true;
+                }
+            } else {
+                b.sleep_time = 0.0;
+            }
+        }
+
+        // Advance kinematic transforms using the solver's exact substep trajectory (`readonly_states`)
+        // and check finiteness / emit MovedBodies on movement or stationary teleport.
+        let moving = if self.solver_scratch.readonly_states.len() > 1 {
+            self.active.as_slice()
+        } else {
+            &[]
+        };
+        for &idx in moving.iter().chain(&self.changed_statics) {
+            let Some(slot) = self.body_slots.get(idx).copied() else {
+                continue;
+            };
+            if !slot.is_alive() || self.bodies[idx].quarantined {
+                continue;
+            }
+            if slot.body_type() != BodyType::Dynamic || !self.bodies[idx].awake {
+                self.bodies[idx].prev_transform = self.bodies[idx].transform;
+            }
+            if slot.body_type() == BodyType::Static {
+                if self.bodies[idx].teleported {
+                    let b = &mut self.bodies[idx];
+                    if let Some(gen_val) = self.body_ids.generation_of(idx as u32) {
+                        self.moved_bodies.push(BodyMoveRecord2d {
+                            body_id: BodyId::from_raw(idx as u32, gen_val),
+                            user_data: self.body_user_data.get(idx).copied().unwrap_or_default(),
+                            prev_transform: b.prev_transform,
+                            transform: b.transform,
+                            linear_velocity: Vec2::ZERO,
+                            angular_velocity: 0.0,
+                            fell_asleep: false,
+                            teleported: true,
+                        });
+                    }
+                    b.teleported = false;
+                }
+                continue;
+            }
+            if slot.body_type() != BodyType::Kinematic {
+                continue;
+            }
+            let enc = self.solver_scratch.body_to_encoded[idx];
+            let ro = if !is_dynamic_state(enc) {
+                self.solver_scratch.readonly_states[decode_state_index(enc)]
+            } else {
+                BodyState2d::default()
+            };
+            let b = &mut self.bodies[idx];
+            if let Some(target) = prediction::target_for(&self.targets, idx) {
+                b.transform = target.local;
+                b.world_center = target.local.p;
+                b.lin_vel = Vec2::ZERO;
+                b.ang_vel = 0.;
+                if let Some(world) = positions.as_mut() {
+                    world.positions[idx] = target.world;
+                }
+            } else if !commit_motion(
+                b,
+                ro.delta_pos,
+                ro.delta_rot,
+                positions
+                    .as_mut()
+                    .map(|world| (&mut world.positions[idx], world.origin)),
+            ) {
+                b.lin_vel = Vec2::ZERO;
+                b.ang_vel = 0.0;
+                b.awake = false;
+                b.quarantined = true;
+                b.teleported = false;
+                if let Some(gen_val) = self.body_ids.generation_of(idx as u32) {
+                    self.events.quarantined.push(QuarantineEvent {
+                        body_id: BodyId::from_raw(idx as u32, gen_val),
+                        reason: PhysicsError::NonFinite,
+                    });
+                }
+                continue;
+            }
+            if b.transform != b.prev_transform
+                || b.teleported
+                || positions
+                    .as_ref()
+                    .is_some_and(|world| world.positions[idx] != world.previous[idx])
+            {
+                if let Some(gen_val) = self.body_ids.generation_of(idx as u32) {
+                    self.moved_bodies.push(BodyMoveRecord2d {
+                        body_id: BodyId::from_raw(idx as u32, gen_val),
+                        user_data: self.body_user_data.get(idx).copied().unwrap_or_default(),
+                        prev_transform: b.prev_transform,
+                        transform: b.transform,
+                        linear_velocity: b.lin_vel,
+                        angular_velocity: b.ang_vel,
+                        fell_asleep: false,
+                        teleported: b.teleported,
+                    });
+                }
+                b.teleported = false;
+            }
+        }
+
+        // A non-finite solve may have contaminated the constraint caches as well as
+        // its output velocities. Retire affected contacts before sleep and events.
+        if !self.events.quarantined.is_empty() {
+            self.joint_topology_len = None;
+            let isolated = |id: BodyId| self.bodies[id.index as usize].quarantined;
+            self.contacts
+                .retain(|c| !isolated(c.body_a) && !isolated(c.body_b));
+            for (ji, joint) in self.joints.iter_mut().enumerate() {
+                if joint.alive && (isolated(joint.desc.body_a) || isolated(joint.desc.body_b)) {
+                    if self.undo.recording {
+                        self.undo.joints.push((ji, *joint));
+                    }
+                    joint.linear_impulse = Vec2::ZERO;
+                    joint.angular_impulse = 0.0;
+                    joint.motor_impulse = 0.0;
+                    joint.limit_impulse = 0.0;
+                    joint.spring_impulse = 0.0;
+                }
+            }
+        }
+        self.record_stage_digest(tick, DeterminismStage::PostIntegration, positions.as_ref());
+
+        // The solve can promote speculative contacts. Joints and extension
+        // dependencies are fixed for this trial, so only add new dynamic edges.
+        let mut merged = false;
+        for c in &mut self.contacts {
+            if !c.touching && !c.is_sensor && c.total_normal_impulse > 0.0 {
+                c.touching = true;
+                if self.config.enable_sleeping {
+                    let a = self.dense[c.body_a.index as usize];
+                    let b = self.dense[c.body_b.index as usize];
+                    let ra = self.islands.island_root(a);
+                    let rb = self.islands.island_root(b);
+                    if ra != u32::MAX && rb != u32::MAX && ra != rb {
+                        self.islands.union_dynamic(a, b);
+                        merged = true;
+                    }
+                }
+            }
+        }
+        if self.config.enable_sleeping && !self.events.quarantined.is_empty() {
+            // Removing a quarantined member can split a component.
+            self.connect_active(true)?;
+        } else if merged || any_eligible {
+            self.finalize_islands(any_eligible, merged);
+        }
+
+        // 3. Emit `MovedBodies` (skipping quarantined bodies) and apply sleep transitions.
+        for &body_idx in &self.solver_scratch.dynamic_awake_bodies {
+            let idx = body_idx as usize;
+            if self.bodies[idx].quarantined {
+                continue;
+            }
+            let b = &mut self.bodies[idx];
+            let fell_asleep = self.config.enable_sleeping
+                && self.dense[idx] != u32::MAX
+                && !self.islands.is_island_awake(self.dense[idx]);
+            if fell_asleep {
+                b.awake = false;
+                b.lin_vel = Vec2::ZERO;
+                b.ang_vel = 0.0;
+                b.sleep_time = 0.0;
+            }
+            if let Some(gen_val) = self.body_ids.generation_of(body_idx) {
+                self.moved_bodies.push(BodyMoveRecord2d {
+                    body_id: BodyId::from_raw(body_idx, gen_val),
+                    user_data: self.body_user_data.get(idx).copied().unwrap_or_default(),
+                    prev_transform: b.prev_transform,
+                    transform: b.transform,
+                    linear_velocity: b.lin_vel,
+                    angular_velocity: b.ang_vel,
+                    fell_asleep,
+                    teleported: b.teleported,
+                });
+            }
+            b.teleported = false;
+            if fell_asleep {
+                let root = b.island_root as usize;
+                b.sleep_next = body_idx;
+                if root != idx {
+                    let next = self.bodies[root].sleep_next;
+                    self.bodies[root].sleep_next = body_idx;
+                    self.bodies[idx].sleep_next = next;
+                }
+                self.sleeping_bvh_dirty = true;
+                self.joints_dirty = true;
+            }
+        }
+        self.moved_bodies.sort_unstable_by_key(|r| r.body_id.raw());
+
+        self.emit_step_events();
+        self.changed_statics.clear();
+        for &i in &self.active {
+            self.dense[i] = u32::MAX;
+            self.solver_scratch.body_to_encoded[i] = STATIC_DUMMY_ENCODED;
+        }
+        if self.sleeping_bvh_dirty || !self.events.quarantined.is_empty() {
+            self.active.retain(|&i| self.bodies[i].awake);
+        }
+        if self.sleeping_bvh_dirty && self.active.is_empty() && self.sleeping_bvh.leaf_count() == 0
+        {
+            // A whole-world sleep can reuse the old awake tree's allocation.
+            core::mem::swap(&mut self.sleeping_bvh, &mut self.awake_bvh);
+        }
+        if self.sleeping_bvh_dirty || self.sleeping_bvh.leaf_count() != 0 {
+            self.park_contacts();
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_step_events(&mut self) {
+        // The scratch table holds the previous sorted frame after the narrowphase swap.
+        // Walk both tables once, after promotion and quarantine are final.
+        let mut previous = self.next_contacts.iter().peekable();
+        for c in &self.contacts {
+            while let Some(dropped) = previous.next_if(|old| old.key < c.key) {
+                if dropped.touching {
+                    emit_transition(&mut self.events, dropped, false);
+                }
+            }
+            let _ = previous.next_if(|old| old.key == c.key);
+            if c.touching != c.was_touching {
+                emit_transition(&mut self.events, c, c.touching);
+            }
+            if c.is_sensor {
+                continue;
+            }
+            let hit_threshold = if self.config.hit_event_speed_threshold > 0.0 {
+                self.config.hit_event_speed_threshold
+            } else {
+                self.config.restitution_threshold
+            };
+            if c.enable_hit_events
+                && c.max_approach_speed >= hit_threshold
+                && c.total_normal_impulse > 0.0
+            {
+                self.events.contacts.push(ContactEvent {
+                    shape_a: c.shape_a,
+                    shape_b: c.shape_b,
+                    body_a: c.body_a,
+                    body_b: c.body_b,
+                    kind: ContactEventKind::Hit {
+                        normal_impulse: c.total_normal_impulse,
+                        approach_speed: c.max_approach_speed,
+                    },
+                });
+            }
+        }
+        for dropped in previous {
+            if dropped.touching {
+                emit_transition(&mut self.events, dropped, false);
+            }
+        }
+        self.events
+            .finalize_with_pending(&mut self.pending_lifecycle_events);
+    }
+
+    pub(super) fn record_stage_digest(
+        &mut self,
+        step_num: u64,
+        stage: DeterminismStage,
+        positions: Option<&WorldPositions<'_>>,
+    ) {
+        if !self.config.enable_determinism_log {
+            return;
+        }
+        let mut h = CanonicalHasher::new("baryx.stage2d.v1");
+        h.push_u64(step_num);
+        match stage {
+            DeterminismStage::BroadPhasePairs => {
+                h.push_u32(self.candidate_pairs.len() as u32);
+                for &(a, b) in &self.candidate_pairs {
+                    h.push_u32(a);
+                    h.push_u32(b);
+                }
+            }
+            DeterminismStage::NarrowPhaseManifolds => {
+                h.push_u32(self.contacts.len() as u32);
+                for c in &self.contacts {
+                    h.push_u32(c.key.shape_a);
+                    h.push_u32(c.key.shape_b);
+                    h.push_u32(c.manifold.point_count as u32);
+                    let _ = h.push_vec2(c.manifold.normal);
+                    for pt in c.manifold.points() {
+                        h.push_u32(u32::from(pt.feature_id.0));
+                        let _ = h.push_vec2(pt.local_anchor_a);
+                        let _ = h.push_vec2(pt.local_anchor_b);
+                        let _ = h.push_f32(pt.separation);
+                    }
+                }
+            }
+            DeterminismStage::IslandsAndColoring => {
+                h.push_u32(self.islands.islands().len() as u32);
+                for isl in self.islands.islands() {
+                    h.push_u32(isl.root_body);
+                    h.push_u32(isl.body_count);
+                    h.push_u32(u32::from(isl.awake));
+                }
+                for &m in self.graph.body_color_masks() {
+                    h.push_u32(m);
+                }
+            }
+            // Recorded inside the solver before the first bias pass.
+            DeterminismStage::PostWarmStart => return,
+            DeterminismStage::PostIntegration => {
+                for (idx, b) in self.bodies.iter().enumerate() {
+                    if self.body_slots.get(idx).is_some_and(|slot| slot.is_alive()) {
+                        h.push_u32(idx as u32);
+                        if let Some(world) = positions {
+                            let _ = h.push_dvec2(world.positions[idx]);
+                        }
+                        let _ = h.push_vec2(b.transform.p);
+                        let _ = h.push_rot2(b.transform.q);
+                        let _ = h.push_vec2(b.lin_vel);
+                        let _ = h.push_f32(b.ang_vel);
+                    }
+                }
+            }
+            DeterminismStage::PostSleepAndEvents => {
+                if let Some(world) = positions {
+                    let _ = h.push_dvec2(world.origin);
+                }
+                let _ = self.hash_state(
+                    &mut h,
+                    DigestMode::ExactInternal,
+                    positions.map(|world| &*world.positions),
+                );
+                digest::hash_events(&mut h, &self.events);
+            }
+        }
+        self.last_log.record(step_num, stage, h.finalize());
+    }
+}
+
+// Compute the body-origin displacement before adding it to a potentially large f32 position.
+pub(super) fn commit_motion(
+    b: &mut BodyData2d,
+    delta: Vec2,
+    rotation: Rot2,
+    world_position: Option<(&mut DVec2, DVec2)>,
+) -> bool {
+    let old_q = b.transform.q;
+    let q = if rotation.cos != 1.0 || rotation.sin != 0.0 {
+        (rotation * old_q).normalize()
+    } else {
+        old_q
+    };
+    let arm = q.rotate(b.local_center);
+    let (p, center, update) = if let Some((position, origin)) = world_position {
+        let displacement = delta + (old_q.rotate(b.local_center) - arm);
+        let next = position.offset(displacement);
+        let p = next.sub_to_f32(origin);
+        let center = p + arm;
+        (p, center, Some((position, next)))
+    } else {
+        let center = b.world_center + delta;
+        (center - arm, center, None)
+    };
+    if !p.is_finite() || !center.is_finite() || !q.is_finite() {
+        return false;
+    }
+    if let Some((position, next)) = update {
+        *position = next;
+    }
+    b.transform = Transform2 {
+        p: Vec2::new(canonicalize_zero_f32(p.x), canonicalize_zero_f32(p.y)),
+        q,
+    };
+    b.world_center = center;
+    true
+}
+
+pub(super) fn emit_pending_end(pending: &mut PendingEndEvents, c: &ContactRecord2d) {
+    if c.is_sensor {
+        let (sens_s, vis_s, sens_b, vis_b) = if c.sensor_is_b {
+            (c.shape_b, c.shape_a, c.body_b, c.body_a)
+        } else {
+            (c.shape_a, c.shape_b, c.body_a, c.body_b)
+        };
+        pending.push_sensor_exit(sens_s, vis_s, sens_b, vis_b);
+    } else {
+        pending.push_contact_end(c.shape_a, c.shape_b, c.body_a, c.body_b);
+    }
+}
+
+fn emit_transition(events: &mut StepEvents, c: &ContactRecord2d, entered: bool) {
+    if c.is_sensor {
+        let (sens_s, vis_s, sens_b, vis_b) = if c.sensor_is_b {
+            (c.shape_b, c.shape_a, c.body_b, c.body_a)
+        } else {
+            (c.shape_a, c.shape_b, c.body_a, c.body_b)
+        };
+        events.sensors.push(SensorEvent {
+            sensor_shape: sens_s,
+            visitor_shape: vis_s,
+            sensor_body: sens_b,
+            visitor_body: vis_b,
+            entered,
+        });
+    } else {
+        events.contacts.push(ContactEvent {
+            shape_a: c.shape_a,
+            shape_b: c.shape_b,
+            body_a: c.body_a,
+            body_b: c.body_b,
+            kind: if entered {
+                ContactEventKind::Begin
+            } else {
+                ContactEventKind::End
+            },
+        });
+    }
+}

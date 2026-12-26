@@ -1,0 +1,506 @@
+//! 2D body creation, destruction, kinematic/dynamic state updates, waking, and origin rebasing.
+
+use super::*;
+
+impl World2d {
+    /// Creates a rigid body, validating all finite transform and velocity fields.
+    pub fn create_body(&mut self, desc: BodyDesc2d) -> Result<BodyId, PhysicsError> {
+        self.reject_if_stepping()?;
+        if !desc.position.is_finite()
+            || !desc.rotation.is_finite()
+            || !desc.linear_velocity.is_finite()
+            || !desc.angular_velocity.is_finite()
+            || !desc.linear_damping.is_finite()
+            || !desc.angular_damping.is_finite()
+            || !desc.gravity_scale.is_finite()
+        {
+            return Err(PhysicsError::NonFinite);
+        }
+        if (desc.start_asleep && (desc.body_type != BodyType::Dynamic || !desc.enable_sleep))
+            || desc.linear_damping < 0.0
+            || desc.angular_damping < 0.0
+        {
+            return Err(PhysicsError::InvalidParameter);
+        }
+
+        if self.body_ids.next_slot() >= baryx_core::MAX_DENSE_SLOTS {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        let len = self.body_ids.next_slot() + 1;
+        self.body_slots.try_resize_default(len)?;
+        self.body_user_data.try_resize_default(len)?;
+        let (index, generation) = self.body_ids.try_alloc()?;
+        let idx = index as usize;
+        if self.bodies.len() <= idx {
+            self.removals.invalidate();
+            self.bodies.resize(idx + 1, BodyData2d::default());
+        }
+
+        let mut flags = 0u32;
+        if desc.enable_sleep {
+            flags |= body_flags::ENABLE_SLEEP;
+        }
+        if desc.fixed_rotation {
+            flags |= body_flags::FIXED_ROTATION;
+        }
+        if desc.is_bullet {
+            flags |= body_flags::IS_BULLET;
+        }
+
+        if let Some(slot) = self.body_slots.get_mut(idx) {
+            *slot = BodySlot::default();
+            slot.set_body_type(desc.body_type);
+            slot.set_flags(flags);
+            slot.set_alive(true);
+        }
+        if let Some(data) = self.body_user_data.get_mut(idx) {
+            *data = desc.user_data;
+        }
+
+        let rot = desc.rotation.normalize();
+        let tf = Transform2 {
+            p: desc.position,
+            q: rot,
+        };
+        let is_dyn = desc.body_type == BodyType::Dynamic;
+        self.bodies[idx] = BodyData2d {
+            transform: tf,
+            prev_transform: tf,
+            lin_vel: if desc.body_type == BodyType::Static {
+                Vec2::ZERO
+            } else {
+                desc.linear_velocity.flush_subnormal()
+            },
+            ang_vel: if desc.body_type == BodyType::Static || desc.fixed_rotation {
+                0.0
+            } else {
+                flush_subnormal_f32(desc.angular_velocity)
+            },
+            world_center: desc.position,
+            mass: if is_dyn { 1.0 } else { 0.0 },
+            inv_mass: if is_dyn { 1.0 } else { 0.0 },
+            inertia: if is_dyn && !desc.fixed_rotation {
+                1.0
+            } else {
+                0.0
+            },
+            inv_inertia: if is_dyn && !desc.fixed_rotation {
+                1.0
+            } else {
+                0.0
+            },
+            linear_damping: flush_subnormal_f32(desc.linear_damping),
+            angular_damping: flush_subnormal_f32(desc.angular_damping),
+            gravity_scale: flush_subnormal_f32(desc.gravity_scale),
+            awake: desc.body_type != BodyType::Static,
+            ..BodyData2d::default()
+        };
+
+        if desc.start_asleep {
+            let b = &mut self.bodies[idx];
+            b.awake = false;
+            b.lin_vel = Vec2::ZERO;
+            b.ang_vel = 0.;
+            b.sleep_next = index;
+            b.island_root = index;
+            self.unstepped_start_asleep.push(index);
+            self.sleeping_bvh_dirty = true;
+        } else if desc.body_type != BodyType::Static {
+            if self.active.last().is_some_and(|&last| last > idx) {
+                self.awake_bvh_dirty = true;
+            }
+            self.push_active(idx);
+        }
+        Ok(BodyId::from_raw(index, generation))
+    }
+
+    /// Destroys a body together with its attached shapes and connected joints.
+    /// Active contact ends and sensor exits are delivered by the next step, with their
+    /// original handles even if the slots have since been reused.
+    pub fn destroy_body(&mut self, body_id: BodyId) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
+        if !self.body_ids.is_valid(body_id.index, body_id.generation) {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        let b_idx = body_id.index as usize;
+        self.wake_static_neighbors(b_idx);
+        self.unstepped_start_asleep
+            .retain(|&idx| idx != body_id.index);
+        self.wake_body_internal(b_idx);
+        self.remove_body_edges(b_idx);
+        self.joints_dirty = true;
+        let was_static = self
+            .body_slots
+            .get(b_idx)
+            .is_some_and(|s| s.body_type() == BodyType::Static);
+
+        if was_static {
+            self.changed_statics.retain(|&i| i != b_idx);
+        }
+        self.passages.retain(|p| {
+            p.body != body_id && self.shapes[p.surface.index as usize].body_id != body_id
+        });
+        self.latches.retain(|l| {
+            self.shapes[l.a.index as usize].body_id != body_id
+                && self.shapes[l.b.index as usize].body_id != body_id
+        });
+        self.ignored.retire(body_id);
+        if !self.compounds.0.is_empty() {
+            Arc::make_mut(&mut self.compounds).retire(body_id);
+        }
+        self.extensions.destroy(body_id);
+        self.custom.remove_body(body_id);
+        self.cancel_target(body_id);
+        Arc::make_mut(&mut self.shape_revision);
+        // Detach owned shapes in O(k) via intrusive per-body shape list.
+        let mut s_cursor = self.bodies[b_idx].first_shape;
+        while s_cursor != u32::MAX {
+            let s_idx = s_cursor as usize;
+            let next = self.shapes[s_idx].next_body_shape;
+            if self.shapes[s_idx].alive {
+                self.one_way_count -= usize::from(self.shapes[s_idx].one_way.is_some());
+                self.shapes[s_idx] = ShapeRecord2d::default();
+                if let Some(gen_val) = self.shape_ids.generation_of(s_cursor) {
+                    self.shape_ids.free(s_cursor, gen_val);
+                }
+            }
+            s_cursor = next;
+        }
+        if let Some(slot) = self.body_slots.get_mut(b_idx) {
+            slot.set_alive(false);
+            slot.shape_count = 0;
+        }
+        self.bodies[b_idx] = BodyData2d::default();
+        self.body_ids.free(body_id.index, body_id.generation);
+        if was_static {
+            self.static_bvh_dirty = true;
+        } else {
+            self.awake_bvh_dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Reads the current world transform of `body_id`.
+    #[inline]
+    pub fn body_transform(&self, body_id: BodyId) -> Option<Transform2> {
+        if !self.body_ids.is_valid(body_id.index, body_id.generation) {
+            return None;
+        }
+        Some(self.bodies[body_id.index as usize].transform)
+    }
+
+    /// Reads `(linear_velocity, angular_velocity)` of `body_id`.
+    #[inline]
+    pub fn body_velocity(&self, body_id: BodyId) -> Option<(Vec2, f32)> {
+        if !self.body_ids.is_valid(body_id.index, body_id.generation) {
+            return None;
+        }
+        let b = &self.bodies[body_id.index as usize];
+        Some((b.lin_vel, b.ang_vel))
+    }
+
+    /// Returns `true` if `body_id` is currently awake.
+    #[inline]
+    pub fn is_body_awake(&self, body_id: BodyId) -> Option<bool> {
+        if !self.body_ids.is_valid(body_id.index, body_id.generation) {
+            return None;
+        }
+        Some(self.bodies[body_id.index as usize].awake)
+    }
+
+    /// Teleports `body_id` to `transform` and wakes it.
+    pub fn set_body_transform(
+        &mut self,
+        body_id: BodyId,
+        transform: Transform2,
+    ) -> Result<(), PhysicsError> {
+        self.sync_body_transform(body_id, transform, true)
+    }
+
+    /// Apply an authoritative pose, preserving contact history on ordinary motion.
+    pub fn sync_body_transform(
+        &mut self,
+        body_id: BodyId,
+        transform: Transform2,
+        teleported: bool,
+    ) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
+        if !self.body_ids.is_valid(body_id.index, body_id.generation) {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        if !transform.p.is_finite() || !transform.q.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let idx = body_id.index as usize;
+        let tf = Transform2 {
+            p: transform.p,
+            // A position-only update or teleport notification must leave rotation bits intact.
+            q: if transform.q == self.bodies[idx].transform.q {
+                self.bodies[idx].transform.q
+            } else {
+                transform.q.normalize()
+            },
+        };
+        let center = tf.p + tf.q.rotate(self.bodies[idx].local_center);
+        if !center.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        self.wake_static_neighbors(idx);
+        let b = &mut self.bodies[idx];
+        b.transform = tf;
+        b.world_center = center;
+        b.teleported |= teleported;
+        let disabled = b.disabled;
+        self.cancel_target(body_id);
+        if !disabled {
+            self.wake_body_internal(idx);
+            self.wake_contact_neighbors(body_id);
+            if self
+                .body_slots
+                .get(idx)
+                .is_some_and(|s| s.body_type() == BodyType::Static)
+            {
+                self.changed_statics.push(idx);
+                self.static_bvh_dirty = true;
+            } else {
+                self.awake_bvh_dirty = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets linear and angular velocities of a dynamic or kinematic body.
+    pub fn set_body_velocity(
+        &mut self,
+        body_id: BodyId,
+        linear: Vec2,
+        angular: f32,
+    ) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
+        if !self.body_ids.is_valid(body_id.index, body_id.generation) {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        if !linear.is_finite() || !angular.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let idx = body_id.index as usize;
+        let slot = self.body_slots.get(idx).copied().unwrap_or_default();
+        if slot.body_type() == BodyType::Static {
+            return Ok(());
+        }
+        let b = &mut self.bodies[idx];
+        b.lin_vel = linear.flush_subnormal();
+        b.ang_vel = if (slot.flags() & body_flags::FIXED_ROTATION) != 0 {
+            0.0
+        } else {
+            flush_subnormal_f32(angular)
+        };
+        if b.lin_vel != Vec2::ZERO || b.ang_vel != 0.0 {
+            self.wake_body_internal(idx);
+        }
+        Ok(())
+    }
+
+    /// Applies a continuous force (Newtons) to `body_id`'s center of mass for the next step.
+    pub fn apply_force(&mut self, body_id: BodyId, force: Vec2) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
+        if !self.body_ids.is_valid(body_id.index, body_id.generation) {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        if !force.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let idx = body_id.index as usize;
+        if self
+            .body_slots
+            .get(idx)
+            .is_some_and(|s| s.body_type() == BodyType::Dynamic)
+        {
+            if self.bodies[idx].quarantined {
+                return Err(PhysicsError::NonFinite);
+            }
+            let next = self.bodies[idx].force + force;
+            if !next.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            self.bodies[idx].force = next.flush_subnormal();
+            self.wake_body_internal(idx);
+        }
+        Ok(())
+    }
+
+    /// Applies an instantaneous linear impulse (N*s) at `body_id`'s center of mass.
+    pub fn apply_impulse(&mut self, body_id: BodyId, impulse: Vec2) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
+        if !self.body_ids.is_valid(body_id.index, body_id.generation) {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        if !impulse.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let idx = body_id.index as usize;
+        if self
+            .body_slots
+            .get(idx)
+            .is_some_and(|s| s.body_type() == BodyType::Dynamic)
+        {
+            if self.bodies[idx].quarantined {
+                return Err(PhysicsError::NonFinite);
+            }
+            let inv_m = self.bodies[idx].inv_mass;
+            let next = self.bodies[idx].lin_vel + impulse * inv_m;
+            if !next.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            self.bodies[idx].lin_vel = next.flush_subnormal();
+            self.wake_body_internal(idx);
+        }
+        Ok(())
+    }
+
+    // Validate all local publications before invoking a fallible extension or changing poses.
+    pub(super) fn rebase_publications(
+        &mut self,
+        delta: Vec2,
+        moved: impl Fn(usize, &BodyMoveRecord2d) -> (Vec2, Vec2),
+    ) -> Result<(), PhysicsError> {
+        if self
+            .contacts
+            .iter()
+            .chain(&self.sleeping_contacts)
+            .any(|c| {
+                c.manifold
+                    .points()
+                    .iter()
+                    .any(|p| !(p.point - delta).is_finite())
+            })
+            || self.moved_bodies.iter().enumerate().any(|(i, m)| {
+                let (prev, next) = moved(i, m);
+                !prev.is_finite() || !next.is_finite()
+            })
+        {
+            return Err(PhysicsError::NonFinite);
+        }
+        self.extensions.shift(delta)?;
+        for c in self.contacts.iter_mut().chain(&mut self.sleeping_contacts) {
+            for p in c.manifold.points_mut() {
+                p.point -= delta;
+            }
+        }
+        for (i, m) in self.moved_bodies.iter_mut().enumerate() {
+            (m.prev_transform.p, m.transform.p) = moved(i, m);
+        }
+        Ok(())
+    }
+
+    /// Shifts all body transforms by `-delta` for seamless floating-origin rebasing.
+    pub fn shift_origin(&mut self, delta: Vec2) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
+        if !delta.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        // Pre-validate finiteness so an extreme shift never leaves half-shifted NaN/Inf state.
+        if self.targets.iter().any(|t| {
+            let p = t.local.p - delta;
+            !p.is_finite()
+                || !(p - (self.bodies[t.id.index as usize].transform.p - delta)).is_finite()
+        }) {
+            return Err(PhysicsError::NonFinite);
+        }
+        for idx in 0..self.bodies.len() {
+            if self.body_slots.get(idx).is_some_and(|s| s.is_alive())
+                && !self.bodies[idx].quarantined
+            {
+                let b = &self.bodies[idx];
+                if !(b.transform.p - delta).is_finite()
+                    || !(b.prev_transform.p - delta).is_finite()
+                    || !(b.world_center - delta).is_finite()
+                {
+                    return Err(PhysicsError::NonFinite);
+                }
+            }
+        }
+        self.rebase_publications(delta, |_, m| {
+            (m.prev_transform.p - delta, m.transform.p - delta)
+        })?;
+        for idx in 0..self.bodies.len() {
+            if self.body_slots.get(idx).is_some_and(|s| s.is_alive())
+                && !self.bodies[idx].quarantined
+            {
+                let b = &mut self.bodies[idx];
+                b.transform.p -= delta;
+                b.prev_transform.p -= delta;
+                b.world_center -= delta;
+            }
+        }
+        for t in &mut self.targets {
+            t.local.p -= delta;
+            t.world = DVec2::ZERO.offset(t.local.p);
+            t.displacement = t.local.p - self.bodies[t.id.index as usize].transform.p;
+        }
+        self.static_bvh_dirty = true;
+        self.sleeping_bvh_dirty = true;
+        self.awake_bvh_dirty = true;
+        Ok(())
+    }
+
+    pub(super) fn has_sleeping_dynamic_shape(&self) -> bool {
+        if !self.sleeping_bvh_dirty {
+            return self.sleeping_bvh.leaf_count() > 0;
+        }
+        self.bodies.iter().enumerate().any(|(i, b)| {
+            !b.awake
+                && !b.disabled
+                && !b.quarantined
+                && b.first_shape != u32::MAX
+                && self
+                    .body_slots
+                    .get(i)
+                    .is_some_and(|s| s.is_alive() && s.body_type() == BodyType::Dynamic)
+        })
+    }
+
+    pub(super) fn wake_sleepers(&mut self, gravity_only: bool) {
+        for idx in 0..self.bodies.len() {
+            let b = &self.bodies[idx];
+            if (!gravity_only && !b.awake) || (gravity_only && b.gravity_scale != 0.0) {
+                self.wake_body_internal(idx);
+            }
+        }
+    }
+
+    pub(super) fn wake_body_internal(&mut self, idx: usize) {
+        if let Some(slot) = self.body_slots.get(idx)
+            && slot.is_alive()
+            && slot.body_type() != BodyType::Static
+            && !self.bodies[idx].quarantined
+            && !self.bodies[idx].disabled
+        {
+            if !self.bodies[idx].awake {
+                // A circular list lets any member wake its entire parked component.
+                let mut member = idx;
+                loop {
+                    let body = &mut self.bodies[member];
+                    if self.undo.recording {
+                        self.undo.bodies.push((member, *body));
+                    }
+                    body.awake = true;
+                    body.sleep_time = 0.;
+                    let next = core::mem::replace(&mut body.sleep_next, u32::MAX);
+                    if !self.unstepped_start_asleep.is_empty() {
+                        self.unstepped_start_asleep.retain(|&u| u != member as u32);
+                    }
+                    self.push_active(member);
+                    member = next as usize;
+                    if member == idx {
+                        break;
+                    }
+                }
+                self.sleeping_bvh_dirty = true;
+                self.awake_bvh_dirty = true;
+                self.joints_dirty = true;
+            }
+            self.bodies[idx].sleep_time = 0.0;
+        }
+    }
+}
