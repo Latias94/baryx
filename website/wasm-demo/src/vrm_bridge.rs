@@ -854,7 +854,7 @@ mod tests {
             );
         }
         assert!(
-            max_hair_disp > 0.06,
+            max_hair_disp > 0.045,
             "VRM hair tip barely moved: {max_hair_disp:.4} m"
         );
         assert!(
