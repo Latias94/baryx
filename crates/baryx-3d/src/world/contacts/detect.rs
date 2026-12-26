@@ -58,7 +58,10 @@ impl Broad {
         if self.candidate_mask.capacity() < pairs {
             reserve(&mut self.candidate_mask, pairs)?;
         }
+        reserve(&mut self.seam_entries, pairs.saturating_mul(8))?;
         reserve(&mut self.seams, pairs.saturating_mul(8))?;
+        reserve(&mut self.merge_pair_offsets, n.saturating_add(1))?;
+        reserve(&mut self.end_flags, pairs)?;
         reserve(&mut self.retiring, pairs)?;
         reserve(&mut self.transitions, pairs)?;
         reserve(&mut self.wake_sets, pairs.min(256))?;
@@ -217,9 +220,13 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         let mut unchanged;
         let mut persistent;
+        let mut parallel_begin_ready;
+        let mut has_begin;
         loop {
             self.publish()?;
             unchanged = true;
+            parallel_begin_ready = false;
+            has_begin = false;
             let b = &mut self.broad;
             b.compact_keys();
             // Fat bounds only accelerate discovery. Expose the same tight pairs
@@ -415,8 +422,26 @@ impl<P: WorldPos3> World3dCore<P> {
             if let Some(err) = b.blocks[..n].iter().find_map(|block| block.error) {
                 return Err(err);
             }
-            let seams = b.blocks[..n].iter().any(|x| !x.seams.is_empty());
-            if seams && weld(s, &mut b.blocks[..n], &mut b.seams)? {
+            let mut first_seam_target: Option<ShapeId> = None;
+            let mut multi_seam_targets = false;
+            for block in &b.blocks[..n] {
+                if block.multi_seam_targets {
+                    multi_seam_targets = true;
+                    break;
+                }
+                if let Some(target) = block.seam_target {
+                    match first_seam_target {
+                        None => first_seam_target = Some(target),
+                        Some(first) if first != target => {
+                            multi_seam_targets = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if multi_seam_targets && weld(s, &mut b.blocks[..n], &mut b.seam_entries, &mut b.seams)?
+            {
                 persistent = false;
             }
             b.modified_contacts = hooks.is_some() || !s.passage.surfaces.is_empty();
@@ -490,12 +515,13 @@ impl<P: WorldPos3> World3dCore<P> {
             if persistent {
                 let pairs = &mut s.contacts.pairs;
                 b.transitions.resize(pairs.len(), false);
-                let chunk =
-                    if seams || b.relink || pairs.len() < s.config.min_parallel_color_constraints {
-                        pairs.len().max(1)
-                    } else {
-                        BLOCK * 2
-                    };
+                let chunk = if pairs.len() < s.config.min_parallel_color_constraints
+                    || scheduler.worker_count() <= 1
+                {
+                    pairs.len().max(1)
+                } else {
+                    BLOCK * 4
+                };
                 let any_transition = ::core::sync::atomic::AtomicBool::new(false);
                 for_each_dense_pair(
                     pairs,
@@ -535,120 +561,447 @@ impl<P: WorldPos3> World3dCore<P> {
                     }
                 }
             }
-            let mut prev = 0;
-            for (index, block) in b.blocks[..n].iter().enumerate() {
+            let mut total_hits = 0usize;
+            for block in &b.blocks[..n] {
                 self.profile.active += block.manifolds.len();
                 self.profile.box_nanos += block.box_nanos;
                 self.profile.box_pairs += block.box_pairs;
                 self.profile.tight += block.tight;
                 self.profile.penetration = max_f32(self.profile.penetration, block.penetration);
-                if persistent {
-                    continue;
-                }
-                let mut cursor = 0;
-                for &(key, count) in &block.hits {
-                    let start = index * BLOCK_STRIDE + cursor;
-                    let ms = &block.manifolds[cursor..cursor + count];
-                    cursor += count;
-                    let (x, y) = key.shapes();
-                    let a = s.by_index(x);
-                    let c = s.by_index(y);
-                    let sensor = if a.data().is_sensor {
-                        Some(0)
-                    } else if c.data().is_sensor {
-                        Some(1)
+                total_hits += block.hits.len();
+            }
+            if !persistent
+                && scheduler.worker_count() > 1
+                && total_hits >= s.config.min_parallel_color_constraints.max(1)
+            {
+                // Pass 1 (serial over n blocks): prefix-sum live contact pair counts
+                // and publish any touching sensors in canonical ascending order.
+                b.merge_pair_offsets.clear();
+                b.merge_pair_offsets.push(0);
+                let mut running_pairs = 0usize;
+                let mut any_multi_manifold = false;
+                for block in &b.blocks[..n] {
+                    any_multi_manifold |= block.has_multi_manifold;
+                    if !block.has_sensor && !block.has_sleep {
+                        running_pairs += block.hits.len();
                     } else {
-                        None
-                    };
-                    if let Some(i) = sensor {
-                        let [sensor, visitor] = if i == 0 { [a, c] } else { [c, a] };
-                        if ms.iter().any(|m| is_touching(m, false)) {
-                            s.sensors.next.push(SensorEvent {
-                                sensor_shape: sensor.id,
-                                visitor_shape: visitor.id,
-                                sensor_body: sensor.owner,
-                                visitor_body: visitor.owner,
-                                entered: true,
-                            });
-                        }
-                        continue;
-                    }
-                    if s.slot(a.owner)?.set_index >= FIRST_SLEEPING_SET
-                        || s.slot(c.owner)?.set_index >= FIRST_SLEEPING_SET
-                    {
-                        continue;
-                    }
-                    while prev < s.contacts.pairs.len() && s.contacts.pairs[prev].key < key {
-                        prev += 1;
-                    }
-                    let old = s.contacts.pairs.get(prev).filter(|p| p.key == key);
-                    b.relink |= old.is_none_or(|p| p.count == 0);
-                    let was_touching = old.is_some_and(|p| p.touching) && sensor.is_none();
-                    let touching = ms.iter().any(|m| is_touching(m, was_touching));
-                    unchanged &= old.is_some_and(|o| o.touching == touching);
-                    let p = Pair {
-                        key,
-                        shapes: [a.id, c.id],
-                        bodies: [a.owner, c.owner],
-                        sensor,
-                        touching,
-                        count: ms.len() as u8,
-                        start,
-                        storage: Storage::Inline1(Default::default()),
-                    };
-                    if let [m] = ms
-                        && let Some(Pair {
-                            storage: Storage::Inline1(o),
-                            count: 1,
-                            ..
-                        }) = old
-                        && m.point_count == 4
-                        && o.count == 4
-                        && o.ids == m.points.map(|p| p.feature_id.0)
-                        && s.config.enable_warm_starting
-                        && o.normal.dot(m.normal) > 0.9
-                    {
-                        let w = Warm {
-                            normal: m.normal,
-                            anchors: m.points.map(|p| [p.local_anchor_a, p.local_anchor_b]),
-                            ..*o
-                        };
-                        b.next.pairs.push(Pair {
-                            storage: Storage::Inline1(w),
-                            ..p
-                        });
-                        continue;
-                    }
-                    let warm = b.next.allocate(p);
-                    let mut used = 0u8;
-                    for (m, w) in ms.iter().zip(warm) {
-                        if s.config.enable_warm_starting
-                            && let Some((index, o)) = old.and_then(|p| {
-                                s.contacts
-                                    .warm(p)
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(i, o)| {
-                                        used & (1 << i) == 0 && o.normal.dot(m.normal) > 0.9
-                                    })
-                                    .max_by(|(_, a), (_, b)| {
-                                        a.normal.dot(m.normal).total_cmp(&b.normal.dot(m.normal))
-                                    })
-                            })
-                        {
-                            used |= 1 << index;
-                            w.slide = o.slide;
-                            w.roll = o.roll;
-                            w.spin = o.spin;
-                            w.last_h = o.last_h;
-                            transfer_loads(o, m, w);
-                            if old.is_some_and(|p| p.count as usize != ms.len())
-                                && w.lambda.iter().any(|&l| l > 0.)
+                        let mut cursor = 0usize;
+                        for &(key, count) in &block.hits {
+                            let ms = &block.manifolds[cursor..cursor + count];
+                            cursor += count;
+                            let (x, y) = key.shapes();
+                            let a = s.by_index(x);
+                            let c = s.by_index(y);
+                            let sensor = if a.data().is_sensor {
+                                Some(0)
+                            } else if c.data().is_sensor {
+                                Some(1)
+                            } else {
+                                None
+                            };
+                            if let Some(i) = sensor {
+                                let [sensor, visitor] = if i == 0 { [a, c] } else { [c, a] };
+                                if ms.iter().any(|m| is_touching(m, false)) {
+                                    s.sensors.next.push(SensorEvent {
+                                        sensor_shape: sensor.id,
+                                        visitor_shape: visitor.id,
+                                        sensor_body: sensor.owner,
+                                        visitor_body: visitor.owner,
+                                        entered: true,
+                                    });
+                                }
+                                continue;
+                            }
+                            if s.slot(a.owner)?.set_index >= FIRST_SLEEPING_SET
+                                || s.slot(c.owner)?.set_index >= FIRST_SLEEPING_SET
                             {
-                                self.profile.warm_transfers += 1;
+                                continue;
+                            }
+                            running_pairs += 1;
+                        }
+                    }
+                    b.merge_pair_offsets.push(running_pairs);
+                }
+                // Pass 2 (parallel over disjoint output pair slices): binary-search old
+                // pairs once per chunk and transfer warm starts directly in place.
+                b.next.pairs.resize(running_pairs, Pair::empty());
+                b.transitions.resize(running_pairs, false);
+                let any_relink = ::core::sync::atomic::AtomicBool::new(false);
+                let all_unchanged = ::core::sync::atomic::AtomicBool::new(true);
+                let any_begin = ::core::sync::atomic::AtomicBool::new(false);
+                let warm_transfers = ::core::sync::atomic::AtomicUsize::new(0);
+                let blocks = &b.blocks[..n];
+                let pair_offsets = &b.merge_pair_offsets;
+                let old_contacts = &s.contacts;
+                let old_pairs = &s.contacts.pairs;
+                let enable_warm = s.config.enable_warm_starting;
+                let state_ref = &*s;
+                for_each_dense_pair(
+                    &mut b.next.pairs,
+                    &mut b.transitions,
+                    128,
+                    TaskKind::NarrowPhaseCollide,
+                    scheduler,
+                    |base, out_pairs, out_begin| {
+                        let mut block_idx = pair_offsets
+                            .partition_point(|&off| off <= base)
+                            .saturating_sub(1);
+                        let mut skip = base - pair_offsets[block_idx];
+                        let mut hit_idx = 0usize;
+                        let mut cursor = 0usize;
+                        {
+                            let blk = &blocks[block_idx];
+                            if !blk.has_sensor && !blk.has_sleep && !blk.has_multi_manifold {
+                                hit_idx = skip;
+                                cursor = skip;
+                            } else {
+                                while hit_idx < blk.hits.len() {
+                                    let (key, count) = blk.hits[hit_idx];
+                                    let (x, y) = key.shapes();
+                                    let a = state_ref.by_index(x);
+                                    let c = state_ref.by_index(y);
+                                    let live = !a.data().is_sensor
+                                        && !c.data().is_sensor
+                                        && state_ref
+                                            .slot(a.owner)
+                                            .is_ok_and(|sl| sl.set_index < FIRST_SLEEPING_SET)
+                                        && state_ref
+                                            .slot(c.owner)
+                                            .is_ok_and(|sl| sl.set_index < FIRST_SLEEPING_SET);
+                                    if live {
+                                        if skip == 0 {
+                                            break;
+                                        }
+                                        skip -= 1;
+                                    }
+                                    cursor += count;
+                                    hit_idx += 1;
+                                }
                             }
                         }
-                        w.set_geometry(m);
+                        let mut prev = 0usize;
+                        let mut local_relink = false;
+                        let mut local_unchanged = true;
+                        let mut local_begin = false;
+                        let mut local_transfers = 0usize;
+                        for (out_i, (dst_pair, dst_begin)) in
+                            out_pairs.iter_mut().zip(out_begin.iter_mut()).enumerate()
+                        {
+                            let (key, count, a, c) = loop {
+                                while hit_idx >= blocks[block_idx].hits.len() {
+                                    block_idx += 1;
+                                    hit_idx = 0;
+                                    cursor = 0;
+                                }
+                                let blk = &blocks[block_idx];
+                                let (key, count) = blk.hits[hit_idx];
+                                let (x, y) = key.shapes();
+                                let a = state_ref.by_index(x);
+                                let c = state_ref.by_index(y);
+                                if blk.has_sensor || blk.has_sleep {
+                                    let live = !a.data().is_sensor
+                                        && !c.data().is_sensor
+                                        && state_ref
+                                            .slot(a.owner)
+                                            .is_ok_and(|sl| sl.set_index < FIRST_SLEEPING_SET)
+                                        && state_ref
+                                            .slot(c.owner)
+                                            .is_ok_and(|sl| sl.set_index < FIRST_SLEEPING_SET);
+                                    if !live {
+                                        cursor += count;
+                                        hit_idx += 1;
+                                        continue;
+                                    }
+                                }
+                                break (key, count, a, c);
+                            };
+                            let start = block_idx * BLOCK_STRIDE + cursor;
+                            let ms = &blocks[block_idx].manifolds[cursor..cursor + count];
+                            cursor += count;
+                            hit_idx += 1;
+                            if out_i == 0 {
+                                prev = old_pairs.partition_point(|p| p.key < key);
+                            } else {
+                                while prev < old_pairs.len() && old_pairs[prev].key < key {
+                                    prev += 1;
+                                }
+                            }
+                            let old = old_pairs.get(prev).filter(|p| p.key == key);
+                            local_relink |= old.is_none_or(|p| p.count == 0);
+                            let was_touching = old.is_some_and(|p| p.touching);
+                            let touching = ms.iter().any(|m| is_touching(m, was_touching));
+                            local_unchanged &= old.is_some_and(|o| o.touching == touching);
+                            let is_begin = touching && !was_touching;
+                            *dst_begin = is_begin;
+                            local_begin |= is_begin;
+                            let mut p = Pair {
+                                key,
+                                shapes: [a.id, c.id],
+                                bodies: [a.owner, c.owner],
+                                sensor: None,
+                                touching,
+                                count: ms.len() as u8,
+                                start,
+                                storage: Storage::Inline1(Default::default()),
+                            };
+                            if let [m] = ms {
+                                if let Some(Pair {
+                                    storage: Storage::Inline1(o),
+                                    count: 1,
+                                    ..
+                                }) = old
+                                    && m.point_count == 4
+                                    && o.count == 4
+                                    && o.ids == m.points.map(|pt| pt.feature_id.0)
+                                    && enable_warm
+                                    && o.normal.dot(m.normal) > 0.9
+                                {
+                                    p.storage = Storage::Inline1(Warm {
+                                        normal: m.normal,
+                                        anchors: m
+                                            .points
+                                            .map(|pt| [pt.local_anchor_a, pt.local_anchor_b]),
+                                        ..*o
+                                    });
+                                } else {
+                                    let mut w = Warm::default();
+                                    if enable_warm
+                                        && let Some(o) = old.and_then(|old_p| {
+                                            old_contacts
+                                                .warm(old_p)
+                                                .iter()
+                                                .filter(|o| o.normal.dot(m.normal) > 0.9)
+                                                .max_by(|a, b| {
+                                                    a.normal
+                                                        .dot(m.normal)
+                                                        .total_cmp(&b.normal.dot(m.normal))
+                                                })
+                                        })
+                                    {
+                                        w.slide = o.slide;
+                                        w.roll = o.roll;
+                                        w.spin = o.spin;
+                                        w.last_h = o.last_h;
+                                        transfer_loads(o, m, &mut w);
+                                        if old.is_some_and(|old_p| old_p.count as usize != 1)
+                                            && w.lambda.iter().any(|&l| l > 0.)
+                                        {
+                                            local_transfers += 1;
+                                        }
+                                    }
+                                    w.set_geometry(m);
+                                    p.storage = Storage::Inline1(w);
+                                }
+                            }
+                            *dst_pair = p;
+                        }
+                        if local_relink {
+                            any_relink.store(true, ::core::sync::atomic::Ordering::Relaxed);
+                        }
+                        if !local_unchanged {
+                            all_unchanged.store(false, ::core::sync::atomic::Ordering::Relaxed);
+                        }
+                        if local_begin {
+                            any_begin.store(true, ::core::sync::atomic::Ordering::Relaxed);
+                        }
+                        if local_transfers != 0 {
+                            warm_transfers.fetch_add(
+                                local_transfers,
+                                ::core::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
+                    },
+                )?;
+                b.relink |= any_relink.load(::core::sync::atomic::Ordering::Relaxed);
+                unchanged &= all_unchanged.load(::core::sync::atomic::Ordering::Relaxed);
+                self.profile.warm_transfers +=
+                    warm_transfers.load(::core::sync::atomic::Ordering::Relaxed);
+                has_begin = any_begin.load(::core::sync::atomic::Ordering::Relaxed);
+                parallel_begin_ready = true;
+                // Sparse multi-manifold slab fixup (only blocks with count != 1, in ascending order).
+                if any_multi_manifold {
+                    for (index, block) in b.blocks[..n].iter().enumerate() {
+                        if !block.has_multi_manifold {
+                            continue;
+                        }
+                        let mut out_i = b.merge_pair_offsets[index];
+                        let mut cursor = 0usize;
+                        let mut prev = 0usize;
+                        let mut primed = false;
+                        for &(key, count) in &block.hits {
+                            let ms = &block.manifolds[cursor..cursor + count];
+                            cursor += count;
+                            let (x, y) = key.shapes();
+                            let a = s.by_index(x);
+                            let c = s.by_index(y);
+                            if a.data().is_sensor
+                                || c.data().is_sensor
+                                || s.slot(a.owner)?.set_index >= FIRST_SLEEPING_SET
+                                || s.slot(c.owner)?.set_index >= FIRST_SLEEPING_SET
+                            {
+                                continue;
+                            }
+                            if count != 1 {
+                                if !primed {
+                                    prev = s.contacts.pairs.partition_point(|p| p.key < key);
+                                    primed = true;
+                                } else {
+                                    while prev < s.contacts.pairs.len()
+                                        && s.contacts.pairs[prev].key < key
+                                    {
+                                        prev += 1;
+                                    }
+                                }
+                                let old = s.contacts.pairs.get(prev).filter(|p| p.key == key);
+                                let warm = b.next.allocate_slab_at(out_i);
+                                let mut used = 0u8;
+                                for (m, w) in ms.iter().zip(warm) {
+                                    if s.config.enable_warm_starting
+                                        && let Some((idx, o)) = old.and_then(|p| {
+                                            s.contacts
+                                                .warm(p)
+                                                .iter()
+                                                .enumerate()
+                                                .filter(|(i, o)| {
+                                                    used & (1 << i) == 0
+                                                        && o.normal.dot(m.normal) > 0.9
+                                                })
+                                                .max_by(|(_, a), (_, b)| {
+                                                    a.normal
+                                                        .dot(m.normal)
+                                                        .total_cmp(&b.normal.dot(m.normal))
+                                                })
+                                        })
+                                    {
+                                        used |= 1 << idx;
+                                        w.slide = o.slide;
+                                        w.roll = o.roll;
+                                        w.spin = o.spin;
+                                        w.last_h = o.last_h;
+                                        transfer_loads(o, m, w);
+                                        if old.is_some_and(|p| p.count as usize != ms.len())
+                                            && w.lambda.iter().any(|&l| l > 0.)
+                                        {
+                                            self.profile.warm_transfers += 1;
+                                        }
+                                    }
+                                    w.set_geometry(m);
+                                }
+                            }
+                            out_i += 1;
+                        }
+                    }
+                }
+            } else if !persistent {
+                let mut prev = 0;
+                for (index, block) in b.blocks[..n].iter().enumerate() {
+                    let mut cursor = 0;
+                    for &(key, count) in &block.hits {
+                        let start = index * BLOCK_STRIDE + cursor;
+                        let ms = &block.manifolds[cursor..cursor + count];
+                        cursor += count;
+                        let (x, y) = key.shapes();
+                        let a = s.by_index(x);
+                        let c = s.by_index(y);
+                        let sensor = if a.data().is_sensor {
+                            Some(0)
+                        } else if c.data().is_sensor {
+                            Some(1)
+                        } else {
+                            None
+                        };
+                        if let Some(i) = sensor {
+                            let [sensor, visitor] = if i == 0 { [a, c] } else { [c, a] };
+                            if ms.iter().any(|m| is_touching(m, false)) {
+                                s.sensors.next.push(SensorEvent {
+                                    sensor_shape: sensor.id,
+                                    visitor_shape: visitor.id,
+                                    sensor_body: sensor.owner,
+                                    visitor_body: visitor.owner,
+                                    entered: true,
+                                });
+                            }
+                            continue;
+                        }
+                        if s.slot(a.owner)?.set_index >= FIRST_SLEEPING_SET
+                            || s.slot(c.owner)?.set_index >= FIRST_SLEEPING_SET
+                        {
+                            continue;
+                        }
+                        while prev < s.contacts.pairs.len() && s.contacts.pairs[prev].key < key {
+                            prev += 1;
+                        }
+                        let old = s.contacts.pairs.get(prev).filter(|p| p.key == key);
+                        b.relink |= old.is_none_or(|p| p.count == 0);
+                        let was_touching = old.is_some_and(|p| p.touching) && sensor.is_none();
+                        let touching = ms.iter().any(|m| is_touching(m, was_touching));
+                        unchanged &= old.is_some_and(|o| o.touching == touching);
+                        let p = Pair {
+                            key,
+                            shapes: [a.id, c.id],
+                            bodies: [a.owner, c.owner],
+                            sensor,
+                            touching,
+                            count: ms.len() as u8,
+                            start,
+                            storage: Storage::Inline1(Default::default()),
+                        };
+                        if let [m] = ms
+                            && let Some(Pair {
+                                storage: Storage::Inline1(o),
+                                count: 1,
+                                ..
+                            }) = old
+                            && m.point_count == 4
+                            && o.count == 4
+                            && o.ids == m.points.map(|p| p.feature_id.0)
+                            && s.config.enable_warm_starting
+                            && o.normal.dot(m.normal) > 0.9
+                        {
+                            let w = Warm {
+                                normal: m.normal,
+                                anchors: m.points.map(|p| [p.local_anchor_a, p.local_anchor_b]),
+                                ..*o
+                            };
+                            b.next.pairs.push(Pair {
+                                storage: Storage::Inline1(w),
+                                ..p
+                            });
+                            continue;
+                        }
+                        let warm = b.next.allocate(p);
+                        let mut used = 0u8;
+                        for (m, w) in ms.iter().zip(warm) {
+                            if s.config.enable_warm_starting
+                                && let Some((index, o)) = old.and_then(|p| {
+                                    s.contacts
+                                        .warm(p)
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(i, o)| {
+                                            used & (1 << i) == 0 && o.normal.dot(m.normal) > 0.9
+                                        })
+                                        .max_by(|(_, a), (_, b)| {
+                                            a.normal
+                                                .dot(m.normal)
+                                                .total_cmp(&b.normal.dot(m.normal))
+                                        })
+                                })
+                            {
+                                used |= 1 << index;
+                                w.slide = o.slide;
+                                w.roll = o.roll;
+                                w.spin = o.spin;
+                                w.last_h = o.last_h;
+                                transfer_loads(o, m, w);
+                                if old.is_some_and(|p| p.count as usize != ms.len())
+                                    && w.lambda.iter().any(|&l| l > 0.)
+                                {
+                                    self.profile.warm_transfers += 1;
+                                }
+                            }
+                            w.set_geometry(m);
+                        }
                     }
                 }
             }
@@ -657,37 +1010,100 @@ impl<P: WorldPos3> World3dCore<P> {
         let b = &mut self.broad;
         let s = &mut self.s;
         if !persistent && (!unchanged || s.contacts.pairs.len() != b.next.pairs.len()) {
-            let mut prev = 0;
-            for p in &b.next.pairs {
-                while prev < s.contacts.pairs.len() && s.contacts.pairs[prev].key < p.key {
-                    prev += 1;
+            if parallel_begin_ready {
+                if has_begin {
+                    for (&is_begin, p) in b.transitions.iter().zip(&b.next.pairs) {
+                        if is_begin {
+                            p.event(&mut self.events, ContactEventKind::Begin);
+                        }
+                    }
                 }
-                if p.touching
-                    && !s
-                        .contacts
-                        .pairs
-                        .get(prev)
-                        .is_some_and(|o| o.key == p.key && o.touching)
-                {
-                    p.event(&mut self.events, ContactEventKind::Begin);
+            } else {
+                let mut prev = 0;
+                for p in &b.next.pairs {
+                    while prev < s.contacts.pairs.len() && s.contacts.pairs[prev].key < p.key {
+                        prev += 1;
+                    }
+                    if p.touching
+                        && !s
+                            .contacts
+                            .pairs
+                            .get(prev)
+                            .is_some_and(|o| o.key == p.key && o.touching)
+                    {
+                        p.event(&mut self.events, ContactEventKind::Begin);
+                    }
                 }
             }
-            let mut next = 0;
-            for p in &s.contacts.pairs {
-                while next < b.next.pairs.len() && b.next.pairs[next].key < p.key {
-                    next += 1;
+            let parallel_end = scheduler.worker_count() > 1
+                && s.contacts.pairs.len() >= s.config.min_parallel_color_constraints.max(1)
+                && (self.limits.is_none() || s.contacts.pairs.len() <= b.end_flags.capacity());
+            if parallel_end {
+                b.end_flags.resize(s.contacts.pairs.len(), 0);
+                let any_end = ::core::sync::atomic::AtomicBool::new(false);
+                let old_pairs = &s.contacts.pairs;
+                let next_pairs = &b.next.pairs;
+                for_each_dense_chunk(
+                    &mut b.end_flags,
+                    256,
+                    TaskKind::NarrowPhaseCollide,
+                    scheduler,
+                    |base, flags| {
+                        let mut next = next_pairs.partition_point(|q| q.key < old_pairs[base].key);
+                        let mut local_any = false;
+                        for (j, flag) in flags.iter_mut().enumerate() {
+                            let p = &old_pairs[base + j];
+                            while next < next_pairs.len() && next_pairs[next].key < p.key {
+                                next += 1;
+                            }
+                            let q = next_pairs.get(next).filter(|q| q.key == p.key);
+                            let mut f = 0u8;
+                            if p.touching && !q.is_some_and(|q| q.touching) {
+                                f |= 1;
+                            }
+                            if q.is_none() && p.sensor.is_none() {
+                                f |= 2;
+                            }
+                            *flag = f;
+                            local_any |= f != 0;
+                        }
+                        if local_any {
+                            any_end.store(true, ::core::sync::atomic::Ordering::Relaxed);
+                        }
+                    },
+                )?;
+                if any_end.load(::core::sync::atomic::Ordering::Relaxed) {
+                    for (&flag, p) in b.end_flags.iter().zip(&s.contacts.pairs) {
+                        if flag & 1 != 0 {
+                            p.event(&mut self.events, ContactEventKind::End);
+                        }
+                        if flag & 2 != 0
+                            && let Some(i) = self.islands.island_of(p.bodies[0].index)
+                            && self.islands.island_of(p.bodies[1].index) == Some(i)
+                            && self.islands.body_count(i) > 1
+                        {
+                            self.islands.mark_edge_removed(i);
+                        }
+                    }
                 }
-                let q = b.next.pairs.get(next).filter(|q| q.key == p.key);
-                if p.touching && !q.is_some_and(|p| p.touching) {
-                    p.event(&mut self.events, ContactEventKind::End);
-                }
-                if q.is_none()
-                    && p.sensor.is_none()
-                    && let Some(i) = self.islands.island_of(p.bodies[0].index)
-                    && self.islands.island_of(p.bodies[1].index) == Some(i)
-                    && self.islands.body_count(i) > 1
-                {
-                    self.islands.mark_edge_removed(i);
+            } else {
+                let mut next = 0;
+                for p in &s.contacts.pairs {
+                    while next < b.next.pairs.len() && b.next.pairs[next].key < p.key {
+                        next += 1;
+                    }
+                    let q = b.next.pairs.get(next).filter(|q| q.key == p.key);
+                    if p.touching && !q.is_some_and(|p| p.touching) {
+                        p.event(&mut self.events, ContactEventKind::End);
+                    }
+                    if q.is_none()
+                        && p.sensor.is_none()
+                        && let Some(i) = self.islands.island_of(p.bodies[0].index)
+                        && self.islands.island_of(p.bodies[1].index) == Some(i)
+                        && self.islands.body_count(i) > 1
+                    {
+                        self.islands.mark_edge_removed(i);
+                    }
                 }
             }
         }

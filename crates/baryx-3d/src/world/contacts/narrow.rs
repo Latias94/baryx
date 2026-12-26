@@ -9,6 +9,11 @@ pub(super) const BLOCK_STRIDE: usize = BLOCK * 8;
 pub(super) struct NarrowBlock {
     pub(super) persistent: bool,
     pub(super) has_mesh: bool,
+    pub(super) has_sensor: bool,
+    pub(super) has_sleep: bool,
+    pub(super) has_multi_manifold: bool,
+    pub(super) seam_target: Option<ShapeId>,
+    pub(super) multi_seam_targets: bool,
     pub(super) seams: Vec<(ShapeId, ShapeId, usize, bool)>,
     pub(super) manifolds: Vec<Manifold3d>,
     pub(super) mesh: Vec<Manifold3d>,
@@ -20,6 +25,21 @@ pub(super) struct NarrowBlock {
     pub(super) box_pairs: usize,
     pub(super) penetration: f32,
     pub(super) error: Option<PhysicsError>,
+}
+
+#[inline(always)]
+fn sort4_points(pts: &mut [geom::ManifoldPoint3d; 4]) {
+    #[inline(always)]
+    fn cmp_swap(pts: &mut [geom::ManifoldPoint3d; 4], i: usize, j: usize) {
+        if pts[i].feature_id > pts[j].feature_id {
+            pts.swap(i, j);
+        }
+    }
+    cmp_swap(pts, 0, 2);
+    cmp_swap(pts, 1, 3);
+    cmp_swap(pts, 0, 1);
+    cmp_swap(pts, 2, 3);
+    cmp_swap(pts, 1, 2);
 }
 pub(super) fn is_touching(m: &Manifold3d, persisted: bool) -> bool {
     let limit = if persisted { 1e-5 } else { 0. };
@@ -86,6 +106,11 @@ impl NarrowBlock {
     ) -> Res {
         self.hits.clear();
         self.seams.clear();
+        self.has_sensor = false;
+        self.has_sleep = false;
+        self.has_multi_manifold = false;
+        self.seam_target = None;
+        self.multi_seam_targets = false;
         self.tight = 0;
         self.box_nanos = 0;
         self.box_pairs = 0;
@@ -234,7 +259,7 @@ impl NarrowBlock {
                             self.box_pairs += 1;
                         }
                         if result.point_count == 4 && boxes {
-                            result.points.sort_unstable_by_key(|p| p.feature_id);
+                            sort4_points(&mut result.points);
                         }
                         result
                     });
@@ -323,7 +348,15 @@ impl NarrowBlock {
                         self.penetration = max_f32(self.penetration, -p.separation);
                     }
                 }
-                if sensor.is_none() {
+                if sensor.is_some() {
+                    self.has_sensor = true;
+                } else {
+                    if sa.set_index >= FIRST_SLEEPING_SET || sc.set_index >= FIRST_SLEEPING_SET {
+                        self.has_sleep = true;
+                    }
+                    if count != 1 {
+                        self.has_multi_manifold = true;
+                    }
                     for (target, query, slot, flip) in [(a, c, sa, true), (c, a, sc, false)] {
                         if slot.body_type() != BodyType::Dynamic
                             && matches!(
@@ -334,6 +367,13 @@ impl NarrowBlock {
                                     | Shape3d::Box(_)
                             )
                         {
+                            match self.seam_target {
+                                None => self.seam_target = Some(target.id),
+                                Some(first) if first != target.id => {
+                                    self.multi_seam_targets = true;
+                                }
+                                _ => {}
+                            }
                             for index in start..start + count {
                                 self.seams.push((query.id, target.id, index, flip));
                             }
@@ -355,17 +395,16 @@ pub(super) fn general_contact(
     limit: f32,
     mode: SimdMode,
 ) -> Manifold3d {
-    let m = geom::collide_shapes_3d(a, ta, b, tb, limit, mode);
-    // For coplanar co-rotated boxes, clipping can round a boundary witness
-    // away in one reference frame. Check the opposite face before rejecting it.
-    if m.point_count == 0
-        && ta.q == tb.q
-        && ta.q != Quat::IDENTITY
-        && matches!((a, b), (Shape3d::Box(_), Shape3d::Box(_)))
-    {
-        return geom::collide_shapes_3d(b, tb, a, ta, limit, mode).flip();
+    if let (Shape3d::Box(x), Shape3d::Box(y)) = (a, b) {
+        let m = geom::manifold::collide_boxes_3d_direct(*x, ta, *y, tb, limit);
+        // For coplanar co-rotated boxes, clipping can round a boundary witness
+        // away in one reference frame. Check the opposite face before rejecting it.
+        if m.point_count == 0 && ta.q == tb.q && ta.q != Quat::IDENTITY {
+            return geom::manifold::collide_boxes_3d_direct(*y, tb, *x, ta, limit).flip();
+        }
+        return m;
     }
-    m
+    geom::collide_shapes_3d(a, ta, b, tb, limit, mode)
 }
 
 // Boxes extruded along a common Z axis reduce to planar SAT and a Z interval.
@@ -696,8 +735,9 @@ pub(super) fn transfer_loads(old: &Warm, m: &Manifold3d, new: &mut Warm) {
     }
 }
 
+pub(super) type SeamEntry = (ShapeId, ShapeId, u32, u32, bool);
+
 pub(super) struct Seam {
-    pub(super) mover: ShapeId,
     pub(super) target: ShapeId,
     pub(super) block: usize,
     pub(super) index: usize,
@@ -705,28 +745,52 @@ pub(super) struct Seam {
     pub(super) hit: ShapeCastHit3d,
     pub(super) material: u16,
     pub(super) layer: CollisionFilter,
-    pub(super) radius: f32,
 }
 // Gather in the moving body's frame across all parallel blocks. A rim may
 // only be suppressed by a different compatible instance at the same plane.
+// Two-stage compact pass: group by mover, skip single-target movers in O(1),
+// and hoist mover AABB/radius computation once per multi-target mover.
 pub(super) fn weld<P: WorldPos3>(
     s: &State<P>,
     blocks: &mut [NarrowBlock],
+    entries: &mut Vec<SeamEntry>,
     items: &mut Vec<Seam>,
 ) -> Res<bool> {
-    items.clear();
+    entries.clear();
     for (block, b) in blocks.iter().enumerate() {
         for &(mover, target, index, flip) in &b.seams {
-            let query = s.shape(mover)?;
-            let a = query.data();
+            entries.push((mover, target, block as u32, index as u32, flip));
+        }
+    }
+    entries.sort_unstable_by_key(|&(mover, _, block, index, _)| (mover, block, index));
+    let mut changed = false;
+    for group in entries.chunk_by(|a, b| a.0 == b.0) {
+        let first_target = group[0].1;
+        if group.iter().all(|e| e.1 == first_target) {
+            continue;
+        }
+        let mover = group[0].0;
+        let query = s.shape(mover)?;
+        let a = query.data();
+        let body = s.sim(s.slot(query.owner)?);
+        let ta = pose(body, body.position, a);
+        let radius = match a.shape.baked() {
+            Shape3d::Sphere(ball) => ball.radius,
+            _ => {
+                let bounds = a.shape.compute_aabb(ta);
+                (bounds.max - bounds.min).length() * 0.5
+            }
+        };
+        items.clear();
+        for &(_, target, block_u32, index_u32, flip) in group {
+            let block = block_u32 as usize;
+            let index = index_u32 as usize;
             let sh = s.shape(target)?;
             let d = sh.data();
-            let body = s.sim(s.slot(query.owner)?);
-            let ta = pose(body, body.position, a);
             let tb = pose(s.sim(s.slot(sh.owner)?), body.position, d);
-            let m = b.manifolds[index];
+            let m = blocks[block].manifolds[index];
             let m = if flip { m.flip() } else { m };
-            for point in 0..m.point_count as usize {
+            for point in (0..m.point_count as usize).rev() {
                 let Some(mut hit) = ShapeCastHit3d::from_manifold(&m, point, ta, tb, 0) else {
                     continue;
                 };
@@ -792,39 +856,28 @@ pub(super) fn weld<P: WorldPos3>(
                     _ => continue,
                 };
                 hit.surface_normal = tb.q.rotate(if n.dot(local) < 0. { -n } else { n });
-                let radius = match a.shape.baked() {
-                    Shape3d::Sphere(ball) => ball.radius,
-                    _ => {
-                        let bounds = a.shape.compute_aabb(ta);
-                        (bounds.max - bounds.min).length() * 0.5
-                    }
-                };
                 items.push(Seam {
-                    mover,
                     target,
                     block,
                     index,
                     hit,
                     material,
                     layer: d.filter,
-                    radius,
                     point,
                 });
             }
         }
-    }
-    items.sort_unstable_by_key(|x| (x.mover, x.block, x.index, ::core::cmp::Reverse(x.point)));
-    let mut changed = false;
-    for group in items.chunk_by(|a, b| a.mover == b.mover) {
-        for e in group {
+        // `group` is sorted by `(block, index)` and points were pushed in reverse
+        // index order, so `items` is already ordered by `(block, index, Reverse(point))`.
+        for e in items.iter() {
             if e.hit.contact_normal.dot(e.hit.surface_normal) < 0.99999
-                && group.iter().any(|f| {
+                && items.iter().any(|f| {
                     f.target != e.target
                         && f.hit.contact_normal.dot(f.hit.surface_normal) >= 0.99999
                         && InternalEdgeRemovingCollector3d::hides(
                             f.hit,
                             e.hit,
-                            e.radius,
+                            radius,
                             f.material == e.material && f.layer == e.layer,
                         )
                 })

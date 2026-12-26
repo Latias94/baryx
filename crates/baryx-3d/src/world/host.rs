@@ -52,7 +52,21 @@ pub struct BodyMoveRecord3d<P = Vec3> {
     pub teleported: bool,
 }
 impl<P: WorldPos3> BodyMoveRecord3d<P> {
-    fn initial(b: &BodySim3d<P>) -> Self {
+    pub(super) fn empty() -> Self {
+        let pose = BodyPose3d::new(P::default(), Quat::IDENTITY);
+        Self {
+            body_id: BodyId::NULL,
+            user_data: 0,
+            prev_pose: pose,
+            pose,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            went_to_sleep: false,
+            woke_up: false,
+            teleported: false,
+        }
+    }
+    pub(super) fn initial(b: &BodySim3d<P>) -> Self {
         let pose = BodyPose3d::new(b.position, b.rotation);
         Self {
             body_id: b.id,
@@ -91,6 +105,14 @@ impl<P: WorldPos3> World3dCore<P> {
         m.teleported |= teleport;
     }
     pub(super) fn stage_moves(&mut self) {
+        if self.s.pending_moves.is_empty() {
+            // Defer population to `finalize` (immediately following) so large awake sets
+            // can fill `self.staging` in parallel with `scheduler` before poses are updated.
+            self.staging.clear();
+            self.broad.deferred_stage_moves = true;
+            return;
+        }
+        self.broad.deferred_stage_moves = false;
         self.staging.clone_from(&self.s.pending_moves);
         for b in &self.s.sets.awake_set.sims {
             if self

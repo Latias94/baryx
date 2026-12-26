@@ -1042,6 +1042,16 @@ pub struct DynamicBvh4_3d {
     back: Option<Arc<Bvh4Tree3d>>,
     back_dirty: Vec<usize>,
 }
+#[inline(always)]
+fn contains_aabb(outer: Aabb3, inner: Aabb3) -> bool {
+    inner.min.x >= outer.min.x
+        && inner.min.y >= outer.min.y
+        && inner.min.z >= outer.min.z
+        && inner.max.x <= outer.max.x
+        && inner.max.y <= outer.max.y
+        && inner.max.z <= outer.max.z
+}
+
 fn fatten(tight: Aabb3, d: Vec3, margin: f32) -> Aabb3 {
     let pad = Vec3::splat(margin);
     let fat = Aabb3::new(
@@ -1238,6 +1248,28 @@ impl DynamicBvh4_3d {
         true
     }
 
+    /// Reports whether `id` exists and its current fat bounds already enclose `tight`.
+    #[inline]
+    pub fn proxy_contains(&self, id: DynamicProxyId, tight: Aabb3) -> bool {
+        self.proxy(id)
+            .is_some_and(|p| contains_aabb(p.fat_aabb, tight))
+    }
+
+    /// Updates `tight_aabb` in place when `id` is live and `fat_aabb` already encloses `tight`.
+    /// Returns `true` if updated without escaping, or `false` if a full `try_update_proxy` is needed.
+    #[inline]
+    pub fn try_update_proxy_tight_contained(&mut self, id: DynamicProxyId, tight: Aabb3) -> bool {
+        let Some(p) = self.proxies.get_mut(id.0 as usize).and_then(Option::as_mut) else {
+            return false;
+        };
+        if contains_aabb(p.fat_aabb, tight) {
+            p.tight_aabb = tight;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Reports escape (true) or containment (false). Errors leave the proxy and queue intact.
     pub fn try_update_proxy(
         &mut self,
@@ -1256,11 +1288,11 @@ impl DynamicBvh4_3d {
         if !tight.intersects(tight) {
             return Err(PhysicsError::DegenerateShape);
         }
-        let fat = fatten(tight, displacement, self.margin);
-        if p.fat_aabb.union(tight) == p.fat_aabb {
+        if contains_aabb(p.fat_aabb, tight) {
             p.tight_aabb = tight;
             return Ok(false);
         }
+        let fat = fatten(tight, displacement, self.margin);
         p.tight_aabb = tight;
         p.fat_aabb = fat;
         if !p.moved {
@@ -2214,5 +2246,23 @@ mod tests {
                     .is_none()
             );
         }
+    }
+    #[test]
+    fn proxy_contains_and_contained_tight_update() {
+        let mut tree = DynamicBvh4_3d::new(0.25);
+        let b0 = Aabb3::new(Vec3::ZERO, Vec3::ONE);
+        let id = tree
+            .insert_proxy(b0, Vec3::ZERO, CollisionFilter::ALL, 3, 3)
+            .unwrap();
+        tree.commit_updates(1.0);
+        let inside = Aabb3::new(Vec3::splat(0.1), Vec3::splat(1.1));
+        assert!(tree.proxy_contains(id, inside));
+        assert!(tree.try_update_proxy_tight_contained(id, inside));
+        assert_eq!(tree.proxy(id).unwrap().tight_aabb, inside);
+        let escaped = Aabb3::new(Vec3::splat(0.5), Vec3::splat(1.5));
+        assert!(!tree.proxy_contains(id, escaped));
+        assert!(!tree.try_update_proxy_tight_contained(id, escaped));
+        assert_eq!(tree.try_update_proxy(id, escaped, Vec3::ZERO), Ok(true));
+        assert_eq!(tree.proxy(id).unwrap().tight_aabb, escaped);
     }
 }

@@ -31,11 +31,34 @@ use poly::Poly;
 use sat::{collide_boxes_3d, polys};
 
 use crate::{
-    Shape3d, ShapeQueryOptions3d,
+    Box3d, Shape3d, ShapeQueryOptions3d,
     gjk::{InflatedSupport, collide_convex_gjk_epa, convex},
     valid_tf,
 };
-use baryx_foundation::{math::Transform3, simd::SimdMode};
+use baryx_foundation::{
+    math::{Transform3, Vec3},
+    simd::SimdMode,
+};
+
+/// Direct analytic OBB contact query for pre-validated boxes and transforms.
+///
+/// Skips redundant shape/transform validation and skips post-translation when
+/// `tf_a.p == Vec3::ZERO`.
+pub fn collide_boxes_3d_direct(
+    a: Box3d,
+    tf_a: Transform3,
+    b: Box3d,
+    tf_b: Transform3,
+    speculative_distance: f32,
+) -> Manifold3d {
+    let origin = tf_a.p;
+    if origin == Vec3::ZERO {
+        collide_boxes_3d(a, tf_a, b, tf_b, speculative_distance)
+    } else {
+        let (ta, tb) = crate::relative_pair(tf_a, tf_b);
+        collide_boxes_3d(a, ta, b, tb, speculative_distance).translated(origin)
+    }
+}
 
 /// Returns the contact patch from A toward B, retaining speculative gaps up to the limit.
 /// For a mesh pair this returns the deepest patch. Use [collide_shape_trimesh_3d] for all patches.

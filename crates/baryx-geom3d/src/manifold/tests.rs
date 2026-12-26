@@ -562,4 +562,51 @@ mod oracle_tests {
             }
         }
     }
+    #[test]
+    fn box_direct_entry_and_near_parallel_skip_agree_with_full_sat() {
+        let a = Box3d::try_new(Vec3::new(0.5, 0.5, 0.5)).unwrap();
+        let floor = Box3d::try_new(Vec3::new(50.0, 0.5, 50.0)).unwrap();
+        let rod = Box3d::try_new(Vec3::new(25.0, 0.01, 0.01)).unwrap();
+        let sa = Shape3d::Box(a);
+        let sfloor = Shape3d::Box(floor);
+        let srod = Shape3d::Box(rod);
+        for angle in [0.0_f32, 1e-4, 0.004, 0.015, core::f32::consts::FRAC_PI_4] {
+            let ta = Transform3 {
+                p: Vec3::new(17.5, 0.999, -12.25),
+                q: Quat::from_axis_angle(Vec3::Y, angle) * Quat::from_axis_angle(Vec3::X, 0.002),
+            };
+            let direct = collide_boxes_3d_direct(a, ta, floor, Transform3::IDENTITY, 0.02);
+            let general = collide_shapes_3d(&sa, ta, &sfloor, Transform3::IDENTITY, 0.02, AUTO);
+            assert_eq!(direct, general);
+            assert_eq!(direct.point_count, 4);
+        }
+        for angle in [0.0005_f32, 0.002, 0.004, 0.01] {
+            let tb = Transform3 {
+                p: Vec3::new(0.0, 0.04, -0.04),
+                q: Quat::from_axis_angle(Vec3::new(0.0, -1.0, 1.0).normalize_or_zero(), angle),
+            };
+            let direct = collide_boxes_3d_direct(rod, Transform3::IDENTITY, rod, tb, 0.002);
+            let general = collide_shapes_3d(&srod, Transform3::IDENTITY, &srod, tb, 0.002, AUTO);
+            assert_eq!(direct, general);
+            assert_eq!(direct.point_count, 0, "angle={angle} {direct:?}");
+        }
+        for x in [
+            0.0_f64,
+            f64::from_bits(1),
+            1.0e-310,
+            1.0e-20,
+            2.0,
+            1.0e100,
+            1.0e300,
+        ] {
+            let s = crate::precision::sqrt(x);
+            assert!(s.is_finite());
+            if x > 0.0 {
+                let rel = ((s * s - x) / x).abs();
+                assert!(rel < 1.0e-14, "x={x:e} s={s:e} rel={rel:e}");
+            } else {
+                assert_eq!(s, 0.0);
+            }
+        }
+    }
 }

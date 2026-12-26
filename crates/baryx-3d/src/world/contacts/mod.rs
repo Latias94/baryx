@@ -53,6 +53,18 @@ pub(super) struct Pair {
     storage: Storage,
 }
 impl Pair {
+    pub(super) fn empty() -> Self {
+        Self {
+            key: PairKey::new(0, 0),
+            shapes: [ShapeId::NULL; 2],
+            bodies: [BodyId::NULL; 2],
+            sensor: None,
+            touching: false,
+            count: 0,
+            start: 0,
+            storage: Storage::Inline1(Warm::default()),
+        }
+    }
     fn is_live(&self) -> bool {
         !self.shapes[0].is_null()
     }
@@ -372,6 +384,25 @@ impl Contacts {
         self.pairs.push(p);
         self.warm_mut(i)
     }
+    pub(super) fn allocate_slab_at(&mut self, i: usize) -> &mut [Warm] {
+        let count = self.pairs[i].count;
+        self.pairs[i].storage = match count {
+            0 | 1 => Storage::Inline1(Warm::default()),
+            2 => {
+                self.two.push(Default::default());
+                Storage::Slab2(self.two.len() - 1)
+            }
+            3 | 4 => {
+                self.four.push(Default::default());
+                Storage::Slab4(self.four.len() - 1)
+            }
+            _ => {
+                self.eight.push(Default::default());
+                Storage::Slab8(self.eight.len() - 1)
+            }
+        };
+        self.warm_mut(i)
+    }
 }
 
 // Reverse edges into the active cache. Retiring a pair leaves its position
@@ -431,6 +462,24 @@ pub(super) struct Finalized<P> {
     quarantined: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct FinalizeProxy {
+    pub(super) proxy: DynamicProxyId,
+    pub(super) bounds: Aabb3,
+    pub(super) movement: Vec3,
+    pub(super) flags: u8,
+}
+impl Default for FinalizeProxy {
+    fn default() -> Self {
+        Self {
+            proxy: DynamicProxyId(0),
+            bounds: Aabb3::EMPTY,
+            movement: Vec3::ZERO,
+            flags: 0,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Broad {
     pub contact_index: ContactIndex,
@@ -438,6 +487,7 @@ pub(super) struct Broad {
     pub sleep_nodes: Vec<u32>,
     retiring: Vec<usize>,
     pub ccd: CcdScratch,
+    seam_entries: Vec<SeamEntry>,
     seams: Vec<Seam>,
     pub table: PersistentPairTable,
     pub keys: Vec<PairKey>,
@@ -450,6 +500,10 @@ pub(super) struct Broad {
     mesh_cache_keys: Vec<PairKey>,
     mesh_cache_scratch: Vec<(PairKey, [ShapeId; 2], geom::trimesh::MeshCandidateCache3d)>,
     offsets: Vec<usize>,
+    merge_pair_offsets: Vec<usize>,
+    end_flags: Vec<u8>,
+    finalize_proxy: Vec<FinalizeProxy>,
+    pub deferred_stage_moves: bool,
     pub next: Contacts,
     transitions: Vec<bool>,
     pub wake: Vec<BodyId>,

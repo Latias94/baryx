@@ -49,7 +49,14 @@ pub(crate) fn sqrt(x: f64) -> f64 {
     }
     let exp = ((x.to_bits() >> 52) as i32 - 1023) >> 1;
     let scale = f64::from_bits(((exp + 1023) as u64) << 52);
-    let mut y = scale * sqrt_f32((x / scale / scale) as f32) as f64;
+    let scaled = if exp >= -511 {
+        let inv_scale2 = f64::from_bits(((-2 * exp + 1023) as u64) << 52);
+        x * inv_scale2
+    } else {
+        let inv_scale = f64::from_bits(((-exp + 1023) as u64) << 52);
+        (x * inv_scale) * inv_scale
+    };
+    let mut y = scale * sqrt_f32(scaled as f32) as f64;
     for _ in 0..2 {
         y = (y + x / y) * 0.5;
     }

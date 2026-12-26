@@ -10,7 +10,7 @@ use crate::{
     unit_or, world,
 };
 use baryx_foundation::{
-    math::{Transform3, Vec3, abs_f32, max_f32, min_f32},
+    math::{Mat3, Quat, Transform3, Vec3, abs_f32, max_f32, min_f32},
     simd::{Simd, SimdDispatch, SimdLevel, SimdMode, dispatch_simd},
 };
 
@@ -368,17 +368,33 @@ fn box_face(
     a: Box3d,
     ta: Transform3,
     b: Box3d,
-    tb: Transform3,
     face: usize,
     limit: f32,
+    t_ab: Vec3,
+    r_ab: Mat3,
 ) -> Option<(Manifold3d, usize)> {
     let k = face / 2;
     let i = (k + 1) % 3;
     let j = (k + 2) % 3;
     let sign = if face & 1 == 0 { -1. } else { 1. };
     let h = coords(a.half_extents);
-    let n = ta.q.rotate(AXES[k] * sign);
-    let d = coords(tb.q.inv_rotate(n));
+    let ta_mat = if ta.q == Quat::IDENTITY {
+        Mat3::IDENTITY
+    } else {
+        Mat3::from_quat(ta.q)
+    };
+    let ta_cols = [ta_mat.x_axis, ta_mat.y_axis, ta_mat.z_axis];
+    let n = ta_cols[k] * sign;
+    let r_cols = [
+        coords(r_ab.x_axis),
+        coords(r_ab.y_axis),
+        coords(r_ab.z_axis),
+    ];
+    let d = [
+        sign * r_cols[0][k],
+        sign * r_cols[1][k],
+        sign * r_cols[2][k],
+    ];
     let mut l = 0;
     for m in 1..3 {
         if abs_f32(d[m]) > abs_f32(d[l]) {
@@ -386,12 +402,11 @@ fn box_face(
         }
     }
     let incident = 2 * l + usize::from(d[l] < 0.);
-    let mut src = [Clip2d::default(); 8];
-    let mut dst = src;
-    let delta = tb.p - ta.p;
+    let mut bufs = [[Clip2d::default(); 8]; 2];
+    let mut src = 0usize;
     for (m, &id) in BOX_FACES[incident].iter().enumerate() {
-        let p = coords(ta.q.inv_rotate(delta + tb.q.rotate(box_vertex(b.half_extents, id))));
-        src[m] = Clip2d {
+        let p = coords(t_ab + r_ab.mul_vec3(box_vertex(b.half_extents, id)));
+        bufs[0][m] = Clip2d {
             uv: [p[i], p[j]],
             depth: p[k] * sign - h[k],
             planes: (1 << m) | (1 << ((m + 3) % 4)),
@@ -406,17 +421,19 @@ fn box_face(
         if count == 0 {
             return None;
         }
-        let mut prev = src[count - 1];
+        let dst = src ^ 1;
+        let mut prev = bufs[src][count - 1];
         let mut x = slope * prev.uv[axis] - bound;
         let mut len = 0;
-        for &cur in &src[..count] {
+        for m in 0..count {
+            let cur = bufs[src][m];
             let y = slope * cur.uv[axis] - bound;
             if (x < 0. && y > 0.) || (x > 0. && y < 0.) {
                 let t = x / (x - y);
                 let mix = |u: f32, v: f32| u + (v - u) * t;
                 let mut uv = [mix(prev.uv[0], cur.uv[0]), mix(prev.uv[1], cur.uv[1])];
                 uv[axis] = slope * bound;
-                *dst.get_mut(len)? = Clip2d {
+                *bufs[dst].get_mut(len)? = Clip2d {
                     uv,
                     depth: mix(prev.depth, cur.depth),
                     planes: (prev.planes & cur.planes) | (16 << side),
@@ -424,17 +441,18 @@ fn box_face(
                 len += 1;
             }
             if y <= 0. {
-                *dst.get_mut(len)? = cur;
+                *bufs[dst].get_mut(len)? = cur;
                 len += 1;
             }
             prev = cur;
             x = y;
         }
-        core::mem::swap(&mut src, &mut dst);
+        src = dst;
         count = len;
     }
+    let r_ab_t = r_ab.transpose();
     let mut out = Manifold3d::with_normal(n);
-    for p in &src[..count] {
+    for p in &bufs[src][..count] {
         if p.depth > limit {
             continue;
         }
@@ -443,8 +461,10 @@ fn box_face(
         r[j] = p.uv[1];
         r[k] = sign * h[k];
         let local_a = Vec3::new(r[0], r[1], r[2]);
-        let offset = ta.q.rotate(local_a);
-        let local_b = tb.q.inv_rotate((offset - delta) + n * p.depth);
+        let mut b_in_a = r;
+        b_in_a[k] = sign * (h[k] + p.depth);
+        let local_b = r_ab_t.mul_vec3(Vec3::new(b_in_a[0], b_in_a[1], b_in_a[2]) - t_ab);
+        let offset = ta_mat.mul_vec3(local_a);
         let point = ta.p + (offset + n * (p.depth * 0.5));
         if !local_b.is_finite() || !point.is_finite() || !p.depth.is_finite() {
             return None;
@@ -499,10 +519,23 @@ pub(super) fn collide_boxes_3d(
     let ha = coords(a.half_extents);
     let hb = coords(b.half_extents);
     let delta = tb.p - ta.p;
-    let t = coords(ta.q.inv_rotate(delta));
-    let r = AXES.map(|v| coords(ta.q.inv_rotate(tb.q.rotate(v))));
+    let t_vec = if ta.q == Quat::IDENTITY {
+        delta
+    } else {
+        ta.q.inv_rotate(delta)
+    };
+    let t = coords(t_vec);
+    let r_mat = if ta.q == tb.q {
+        Mat3::IDENTITY
+    } else {
+        Mat3::from_quat(ta.q.conjugate() * tb.q)
+    };
+    let r = [
+        coords(r_mat.x_axis),
+        coords(r_mat.y_axis),
+        coords(r_mat.z_axis),
+    ];
     let ar = r.map(|col| col.map(abs_f32));
-    let padded = ar.map(|col| col.map(|x| x + 1e-6));
     let mut best = f32::NEG_INFINITY;
     let mut face = 0;
     for i in 0..3 {
@@ -515,8 +548,10 @@ pub(super) fn collide_boxes_3d(
             face = 2 * i + usize::from(t[i] > 0.);
         }
     }
+    let mut d_b = [0.0_f32; 3];
     for j in 0..3 {
         let d = t[0] * r[j][0] + t[1] * r[j][1] + t[2] * r[j][2];
+        d_b[j] = d;
         let gap = abs_f32(d) - hb[j] - (ha[0] * ar[j][0] + ha[1] * ar[j][1] + ha[2] * ar[j][2]);
         if gap > limit {
             return Manifold3d::default();
@@ -540,21 +575,69 @@ pub(super) fn collide_boxes_3d(
     };
     let mut edge = None;
     let mut highest = min_f32(best + 1e-5, limit);
+    let q_norm_sq = |q: Quat| q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    let unit_quats =
+        abs_f32(q_norm_sq(ta.q) - 1.0) <= 1e-5 && abs_f32(q_norm_sq(tb.q) - 1.0) <= 1e-5;
+    let t_abs = [abs_f32(t[0]), abs_f32(t[1]), abs_f32(t[2])];
+    let t_hb_base = t_abs[0] + t_abs[1] + t_abs[2] + hb[0] + hb[1] + hb[2] + 1.0;
+    let limit_sq = limit * limit;
     for i in 0..3 {
         let u = (i + 1) % 3;
         let v = (i + 2) % 3;
+        let slack = 2.0e-5 * (t_hb_base + ha[u] + ha[v]);
+        let ha_min_uv = min_f32(ha[u], ha[v]);
+        let t_uv_sq = t[u] * t[u] + t[v] * t[v];
         for j in 0..3 {
             let s = (j + 1) % 3;
             let l = (j + 2) % 3;
             let len2 = r[j][u] * r[j][u] + r[j][v] * r[j][v];
-            let len = baryx_foundation::math::sqrt_f32(len2);
-            let dist = abs_f32(t[v] * r[j][u] - t[u] * r[j][v]);
-            let radius = |m: &[[f32; 3]; 3]| {
-                ha[u] * m[j][v] + ha[v] * m[j][u] + hb[s] * m[l][i] + hb[l] * m[s][i]
-            };
             // Near parallel edges amplify basis roundoff. Reproject those
             // candidate axes in f64 before rejecting or ranking.
             let gap = if len2 < 1e-3 {
+                // When len2 <= PARALLEL_EDGE_SIN_SQ, the f64 path can only return
+                // Empty if gap > limit (otherwise it always skips contact ranking).
+                // For PARALLEL_EDGE_SIN_SQ < len2 < 1e-3, it only affects the result
+                // if gap > highest (since highest <= limit).
+                // Prove gap(n) <= cap for all unit n perpendicular to A's axis i
+                // via two complementary lower bounds on support_B(n):
+                //  1. Inscribed-circle bound (handles arbitrary rotations around axis i),
+                //  2. Axis-dominant reverse-triangle bound (handles high-aspect slabs/floors).
+                if unit_quats {
+                    let cap = if len2 <= PARALLEL_EDGE_SIN_SQ {
+                        limit
+                    } else {
+                        highest
+                    };
+                    let rad = ha_min_uv + min_f32(hb[s], hb[l]) * 0.9994 + cap - slack;
+                    if rad >= 0.0 && t_uv_sq <= rad * rad {
+                        continue;
+                    }
+                    let mut bu = 0.0_f32;
+                    let mut bv = 0.0_f32;
+                    for m in [s, l] {
+                        let a_m = ar[m][u];
+                        let b_m = ar[m][v];
+                        if a_m > b_m {
+                            bu += hb[m] * a_m;
+                            bv -= hb[m] * b_m;
+                        } else if b_m > a_m {
+                            bu -= hb[m] * a_m;
+                            bv += hb[m] * b_m;
+                        }
+                    }
+                    let gu_raw = t_abs[u] - ha[u] - bu + slack;
+                    let gv_raw = t_abs[v] - ha[v] - bv + slack;
+                    let proven = if cap >= 0.0 {
+                        let gu = max_f32(0.0, gu_raw);
+                        let gv = max_f32(0.0, gv_raw);
+                        gu * gu + gv * gv <= cap * cap
+                    } else {
+                        gu_raw <= cap && gv_raw <= cap
+                    };
+                    if proven {
+                        continue;
+                    }
+                }
                 let axis = crate::precision::rotate(ta.q, wide(AXES[i]))
                     .cross(crate::precision::rotate(tb.q, wide(AXES[j])));
                 let norm = sqrt(axis.norm2());
@@ -572,10 +655,26 @@ pub(super) fn collide_boxes_3d(
                 }
                 gap as f32
             } else {
-                if dist - radius(&padded) > limit * len {
-                    return Manifold3d::default();
+                let dist = abs_f32(t[v] * r[j][u] - t[u] * r[j][v]);
+                let raw_ar = dist
+                    - (ha[u] * ar[j][v] + ha[v] * ar[j][u] + hb[s] * ar[l][i] + hb[l] * ar[s][i]);
+                // Defer sqrt_f32 and division unless raw_ar can exceed limit * len or beat highest.
+                if raw_ar <= 0.0 {
+                    if highest >= 0.0 || raw_ar * raw_ar > highest * highest * len2 * (1.0 + 1.0e-5)
+                    {
+                        continue;
+                    }
+                } else {
+                    let raw_sq = raw_ar * raw_ar;
+                    if raw_sq > limit_sq * len2 * (1.0 + 1.0e-5) {
+                        return Manifold3d::default();
+                    }
+                    if highest > 0.0 && raw_sq < highest * highest * len2 * (1.0 - 1.0e-5) {
+                        continue;
+                    }
                 }
-                (dist - radius(&ar)) / len
+                let len = baryx_foundation::math::sqrt_f32(len2);
+                raw_ar / len
             };
             if gap > limit {
                 return Manifold3d::default();
@@ -613,9 +712,17 @@ pub(super) fn collide_boxes_3d(
         }
     }
     let patch = if face < 6 {
-        box_face(a, ta, b, tb, face, limit)
+        box_face(a, ta, b, face, limit, t_vec, r_mat)
     } else {
-        box_face(b, tb, a, ta, face - 6, limit)
+        box_face(
+            b,
+            tb,
+            a,
+            face - 6,
+            limit,
+            Vec3::new(-d_b[0], -d_b[1], -d_b[2]),
+            r_mat.transpose(),
+        )
     };
     // Degenerate clips and speculative corner distances retain the full
     // segment oracle instead of manufacturing a face contact.
