@@ -1,7 +1,6 @@
 use crate::{
-    LocalColliderShape3d, LocalSpaceConfig3d, PlasticityConfig3d, Result, SoftBodyAsset3d,
-    SoftBodyConfig3d, TearMode, WindZone3d, asset::MAX_PARTICLES, finite,
-    local_collider::LocalColliderState, require,
+    LocalColliderShape3d, LocalSpaceConfig3d, Result, SoftBodyAsset3d, SoftBodyConfig3d, TearMode,
+    WindZone3d, asset::MAX_PARTICLES, finite, local_collider::LocalColliderState, require,
 };
 use alloc::{vec, vec::Vec};
 use baryx_3d::{BodyId, BodyPose3d, PhysicsError, Quat, Vec3, WorldPos3};
@@ -700,11 +699,5 @@ impl<P: WorldPos3> Frame<P> {
             }
         }
         Ok(())
-    }
-
-    /// Unused helper retained so plasticity config validation stays accessible.
-    #[allow(dead_code)]
-    pub(crate) fn plasticity_check(cfg: PlasticityConfig3d) -> Result {
-        cfg.validate()
     }
 }

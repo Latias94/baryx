@@ -5,7 +5,7 @@ use alloc::{vec, vec::Vec};
 use baryx_3d::{DVec3, Vec3, WorldPos3};
 use baryx_foundation::{
     hash::CanonicalHasher,
-    math::{clamp_f32, clamp_f64, flush_subnormal_f32, max_f32, min_f32, sqrt_f32, sqrt_f64},
+    math::{clamp_f64, flush_subnormal_f32, max_f32, sqrt_f32, sqrt_f64},
 };
 
 /// Optional per-vertex simulation attribute arrays attached to [`SoftBodyAsset3d`].
@@ -816,11 +816,4 @@ pub(crate) fn multilayer_self_collision(
             }
         }
     }
-}
-
-/// Evaluates `min_f32` helper for cloth layer clearance clamping when needed.
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn clamp_unit(v: f32) -> f32 {
-    min_f32(1.0, max_f32(0.0, clamp_f32(v, 0.0, 1.0)))
 }

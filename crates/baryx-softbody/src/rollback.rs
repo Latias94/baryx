@@ -1,6 +1,5 @@
 use crate::{
-    LocalCollider3d, LocalSpaceConfig3d, Result, SoftBodyAsset3d, SoftBodyLod3d, SoftBodyRayHit3d,
-    WindZone3d,
+    LocalSpaceConfig3d, Result, SoftBodyAsset3d, SoftBodyLod3d, SoftBodyRayHit3d, WindZone3d,
     asset::TearAdjacency,
     finite,
     hair::RenderStrandBinding3d,
@@ -1893,19 +1892,6 @@ impl<P: WorldPos3> Frame<P> {
 
         require(rd.remaining == 0)?;
         Ok(())
-    }
-}
-
-/// Helper to read local colliders slice cleanly for controller getter.
-#[allow(dead_code)]
-pub(crate) fn copy_local_colliders(
-    src: &[LocalColliderState],
-    count: usize,
-    out: &mut Vec<LocalCollider3d>,
-) {
-    out.clear();
-    for c in &src[..count] {
-        out.push(c.curr);
     }
 }
 

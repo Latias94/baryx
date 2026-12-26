@@ -26,15 +26,34 @@ pub enum MissingBodyPolicy {
     IgnoreMissing,
 }
 
+#[cfg(any(feature = "2d", feature = "3d"))]
+mod shared {
+    pub(super) use baryx_foundation::binary::delta::checked_quantize_dyadic_f32_canonical;
+    use baryx_foundation::quant::{dequantize_dyadic_i64, quantize_dyadic_i64};
+
+    #[inline]
+    pub(super) fn quant_f32_canon(v: f32, frac_bits: u8) -> f32 {
+        let q = quantize_dyadic_i64(f64::from(v), u32::from(frac_bits));
+        let dq = dequantize_dyadic_i64(q, u32::from(frac_bits)) as f32;
+        if dq == 0.0 { 0.0 } else { dq }
+    }
+
+    #[inline]
+    pub(super) fn f32_bits_eq(a: f32, b: f32) -> bool {
+        let canon = |x: f32| (if x == 0.0 { 0.0 } else { x }).to_bits();
+        canon(a) == canon(b)
+    }
+}
+
 #[cfg(feature = "2d")]
 mod d2_delta {
+    use super::shared::{checked_quantize_dyadic_f32_canonical, f32_bits_eq, quant_f32_canon};
     use super::*;
     use alloc::{collections::BTreeMap, vec::Vec};
     use baryx_2d::{BodyId, BodyType, Transform2, Vec2, World2d, World2dSnapshot};
     use baryx_foundation::binary::WorldKind;
     use baryx_foundation::error::PhysicsError;
     use baryx_foundation::math::DVec2;
-    use baryx_foundation::quant::{dequantize_dyadic_i64, quantize_dyadic_i64};
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     struct Baseline2d {
@@ -46,13 +65,6 @@ mod d2_delta {
     }
 
     #[inline]
-    fn quant_f32_canon(v: f32, frac_bits: u8) -> f32 {
-        let q = quantize_dyadic_i64(f64::from(v), u32::from(frac_bits));
-        let dq = dequantize_dyadic_i64(q, u32::from(frac_bits)) as f32;
-        if dq == 0.0 { 0.0 } else { dq }
-    }
-
-    #[inline]
     fn quant_vec2(v: Vec2, frac_bits: u8) -> Vec2 {
         Vec2::new(
             quant_f32_canon(v.x, frac_bits),
@@ -61,41 +73,16 @@ mod d2_delta {
     }
 
     #[inline]
-    fn checked_quant_f32_canon(v: f32, frac_bits: u8) -> Result<f32, PhysicsError> {
-        let vf = f64::from(v);
-        if !vf.is_finite() {
-            return Err(PhysicsError::NonFinite);
-        }
-        const LIMIT: f64 = 9_223_372_036_854_775_808.0; // 2^63
-        let fb = u32::from(frac_bits);
-        let scale = f64::from_bits(u64::from(1023 + fb) << 52);
-        let scaled = vf * scale;
-        if !scaled.is_finite() || scaled >= LIMIT || scaled < -LIMIT {
-            return Err(PhysicsError::CapacityExceeded);
-        }
-        let q = quantize_dyadic_i64(vf, fb);
-        let dq = dequantize_dyadic_i64(q, fb) as f32;
-        Ok(if dq == 0.0 { 0.0 } else { dq })
-    }
-
-    #[inline]
     fn checked_quant_vec2(v: Vec2, frac_bits: u8) -> Result<Vec2, PhysicsError> {
         Ok(Vec2::new(
-            checked_quant_f32_canon(v.x, frac_bits)?,
-            checked_quant_f32_canon(v.y, frac_bits)?,
+            checked_quantize_dyadic_f32_canonical(v.x, frac_bits)?,
+            checked_quantize_dyadic_f32_canonical(v.y, frac_bits)?,
         ))
     }
 
     #[inline]
     fn vec2_bits_eq(a: Vec2, b: Vec2) -> bool {
-        let canon = |x: f32| (if x == 0.0 { 0.0 } else { x }).to_bits();
-        canon(a.x) == canon(b.x) && canon(a.y) == canon(b.y)
-    }
-
-    #[inline]
-    fn f32_bits_eq(a: f32, b: f32) -> bool {
-        let canon = |x: f32| (if x == 0.0 { 0.0 } else { x }).to_bits();
-        canon(a) == canon(b)
+        f32_bits_eq(a.x, b.x) && f32_bits_eq(a.y, b.y)
     }
 
     /// Stateful incremental `BARYXDLT` v1 encoder for [`World2d`].
@@ -226,7 +213,10 @@ mod d2_delta {
                 } else {
                     (
                         checked_quant_vec2(lin_vel, self.quant.velocity_frac_bits)?,
-                        checked_quant_f32_canon(ang_vel, self.quant.velocity_frac_bits)?,
+                        checked_quantize_dyadic_f32_canonical(
+                            ang_vel,
+                            self.quant.velocity_frac_bits,
+                        )?,
                     )
                 };
                 let (moved_sleep, teleported) =
@@ -593,7 +583,10 @@ mod d2_delta {
                 } else {
                     (
                         checked_quant_vec2(lin_vel, self.quant.velocity_frac_bits)?,
-                        checked_quant_f32_canon(ang_vel, self.quant.velocity_frac_bits)?,
+                        checked_quantize_dyadic_f32_canonical(
+                            ang_vel,
+                            self.quant.velocity_frac_bits,
+                        )?,
                     )
                 };
                 let (moved_sleep, teleported) =
@@ -831,12 +824,12 @@ pub use d2_delta::{DeltaDecoder2dF64, DeltaEncoder2dF64};
 
 #[cfg(feature = "3d")]
 mod d3_delta {
+    use super::shared::{checked_quantize_dyadic_f32_canonical, f32_bits_eq, quant_f32_canon};
     use super::*;
     use alloc::{collections::BTreeMap, vec::Vec};
     use baryx_3d::{BodyId, BodyPose3d, BodyType, DVec3, Vec3, World3d, World3dSnapshot};
     use baryx_foundation::binary::WorldKind;
     use baryx_foundation::error::PhysicsError;
-    use baryx_foundation::quant::{dequantize_dyadic_i64, quantize_dyadic_i64};
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     struct Baseline3d {
@@ -845,13 +838,6 @@ mod d3_delta {
         lin_vel: Vec3,
         ang_vel: Vec3,
         awake: bool,
-    }
-
-    #[inline]
-    fn quant_f32_canon(v: f32, frac_bits: u8) -> f32 {
-        let q = quantize_dyadic_i64(f64::from(v), u32::from(frac_bits));
-        let dq = dequantize_dyadic_i64(q, u32::from(frac_bits)) as f32;
-        if dq == 0.0 { 0.0 } else { dq }
     }
 
     #[inline]
@@ -864,36 +850,17 @@ mod d3_delta {
     }
 
     #[inline]
-    fn checked_quant_f32_canon(v: f32, frac_bits: u8) -> Result<f32, PhysicsError> {
-        let vf = f64::from(v);
-        if !vf.is_finite() {
-            return Err(PhysicsError::NonFinite);
-        }
-        const LIMIT: f64 = 9_223_372_036_854_775_808.0; // 2^63
-        let fb = u32::from(frac_bits);
-        let scale = f64::from_bits(u64::from(1023 + fb) << 52);
-        let scaled = vf * scale;
-        if !scaled.is_finite() || scaled >= LIMIT || scaled < -LIMIT {
-            return Err(PhysicsError::CapacityExceeded);
-        }
-        let q = quantize_dyadic_i64(vf, fb);
-        let dq = dequantize_dyadic_i64(q, fb) as f32;
-        Ok(if dq == 0.0 { 0.0 } else { dq })
-    }
-
-    #[inline]
     fn checked_quant_vec3(v: Vec3, frac_bits: u8) -> Result<Vec3, PhysicsError> {
         Ok(Vec3::new(
-            checked_quant_f32_canon(v.x, frac_bits)?,
-            checked_quant_f32_canon(v.y, frac_bits)?,
-            checked_quant_f32_canon(v.z, frac_bits)?,
+            checked_quantize_dyadic_f32_canonical(v.x, frac_bits)?,
+            checked_quantize_dyadic_f32_canonical(v.y, frac_bits)?,
+            checked_quantize_dyadic_f32_canonical(v.z, frac_bits)?,
         ))
     }
 
     #[inline]
     fn vec3_bits_eq(a: Vec3, b: Vec3) -> bool {
-        let canon = |x: f32| (if x == 0.0 { 0.0 } else { x }).to_bits();
-        canon(a.x) == canon(b.x) && canon(a.y) == canon(b.y) && canon(a.z) == canon(b.z)
+        f32_bits_eq(a.x, b.x) && f32_bits_eq(a.y, b.y) && f32_bits_eq(a.z, b.z)
     }
 
     /// Stateful incremental `BARYXDLT` v1 encoder for [`World3d`].

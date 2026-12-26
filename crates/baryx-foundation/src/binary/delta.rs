@@ -176,6 +176,9 @@ pub struct BodyDeltaFlags {
     pub teleported: bool,
 }
 
+/// Exclusive upper magnitude bound (`2^63`) for signed 64-bit dyadic lattice quantization.
+const DYADIC_I64_LIMIT: f64 = 9_223_372_036_854_775_808.0;
+
 /// Checked dyadic quantization verifying the scaled finite value fits strictly within
 /// `i64::MIN..=i64::MAX` (`[-2^63, 2^63)`) before invoking [`quantize_dyadic_i64`].
 ///
@@ -183,21 +186,36 @@ pub struct BodyDeltaFlags {
 /// when `frac_bits > MAX_POSITION_FRAC_BITS`, and [`PhysicsError::CapacityExceeded`] when the
 /// scaled finite value exceeds the signed 64-bit dyadic lattice range instead of saturating.
 #[inline]
-fn checked_quantize_dyadic_i64(value: f64, frac_bits: u8) -> Result<i64, PhysicsError> {
+pub fn checked_quantize_dyadic_i64(value: f64, frac_bits: u8) -> Result<i64, PhysicsError> {
     if !value.is_finite() {
         return Err(PhysicsError::NonFinite);
     }
     if frac_bits > MAX_POSITION_FRAC_BITS {
         return Err(PhysicsError::InvalidParameter);
     }
-    const LIMIT: f64 = 9_223_372_036_854_775_808.0; // 2^63
     let fb = u32::from(frac_bits);
     let scale = f64::from_bits(u64::from(1023 + fb) << 52);
     let scaled = value * scale;
-    if !scaled.is_finite() || scaled >= LIMIT || scaled < -LIMIT {
+    if !scaled.is_finite() || scaled >= DYADIC_I64_LIMIT || scaled < -DYADIC_I64_LIMIT {
         return Err(PhysicsError::CapacityExceeded);
     }
     Ok(quantize_dyadic_i64(value, fb))
+}
+
+/// Checked dyadic quantization of a finite `f32` onto the signed 64-bit lattice, returning the
+/// canonical dequantized `f32` value (`-0.0` canonicalized to `+0.0`).
+///
+/// Returns [`PhysicsError::NonFinite`] for `NaN`/infinities, [`PhysicsError::InvalidParameter`]
+/// when `frac_bits > MAX_POSITION_FRAC_BITS`, and [`PhysicsError::CapacityExceeded`] when the
+/// scaled finite value exceeds `i64::MIN..=i64::MAX`.
+#[inline]
+pub fn checked_quantize_dyadic_f32_canonical(
+    value: f32,
+    frac_bits: u8,
+) -> Result<f32, PhysicsError> {
+    let q = checked_quantize_dyadic_i64(f64::from(value), frac_bits)?;
+    let dq = dequantize_dyadic_i64(q, u32::from(frac_bits)) as f32;
+    Ok(if dq == 0.0 { 0.0 } else { dq })
 }
 
 /// Quantized 2D dyadic position payload (either absolute or relative to a baseline lattice point).

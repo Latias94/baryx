@@ -1531,7 +1531,7 @@ fn write_scalar_state(encoded: u32, val: BodyState2d, awake: &mut [BodyState2d])
 }
 
 /// Prepared scalar state shared across substeps of one 2D solver tick (used by both
-/// `solve_2d_step` and pull-model `begin_step`/`continue_step` for 0-bit parity).
+/// `step` and pull-model `begin_step`/`continue_step` for 0-bit parity).
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct PreparedStep2d {
     pub step_index: u64,
@@ -2708,72 +2708,6 @@ pub(crate) fn finish_2d_step(
         pj.store_into(&mut joints[pj.joint_index as usize]);
     }
     Ok(prep.post_warm_digest)
-}
-
-/// Runs the complete 2D TGS Soft substep solver over awake bodies, contacts, and joints.
-///
-/// Returns the BLAKE3 digest captured immediately after substep 0's warm-start stage for
-/// `DeterminismStage::PostWarmStart`.
-#[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn solve_2d_step(
-    step_index: u64,
-    dt: f32,
-    prev_substep_h: f32,
-    gravity: Vec2,
-    config: &SolverConfig,
-    bodies: &mut [BodyData2d],
-    shapes: &[ShapeRecord2d],
-    contacts: &mut [ContactRecord2d],
-    joints: &mut [JointRecord2d],
-    graph: &ConstraintGraph,
-    scratch: &mut ScratchSolver2d,
-    pairs_by_color: &mut ColorPairs,
-    extensions: &mut crate::world::extension::Extensions,
-    custom: &mut crate::world::custom::Custom2d,
-    scheduler: &dyn TaskScheduler,
-) -> Result<[u8; 32], PhysicsError> {
-    let mut prep = prepare_2d_step(
-        step_index,
-        dt,
-        prev_substep_h,
-        gravity,
-        config,
-        bodies,
-        shapes,
-        contacts,
-        joints,
-        graph,
-        scratch,
-        pairs_by_color,
-        extensions,
-        scheduler,
-    )?;
-    let substeps = prep.substeps;
-    solve_2d_substep_range(
-        &mut prep,
-        0..substeps,
-        config,
-        bodies,
-        graph,
-        scratch,
-        pairs_by_color,
-        extensions,
-        custom,
-        scheduler,
-    )?;
-    finish_2d_step(
-        &prep,
-        config,
-        bodies,
-        contacts,
-        joints,
-        graph,
-        scratch,
-        pairs_by_color,
-        extensions,
-        custom,
-        scheduler,
-    )
 }
 
 fn warm_start_overflow_2d(

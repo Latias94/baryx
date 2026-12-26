@@ -1058,8 +1058,8 @@ fn body_shapes_differ_3d(wa: &World3d, wb: &World3d, owner: BodyId3d) -> bool {
     if sa.len() != sb.len() {
         return true;
     }
-    sa.sort_by_key(|(id, _)| id.raw());
-    sb.sort_by_key(|(id, _)| id.raw());
+    sa.sort_unstable_by_key(|(id, _)| id.raw());
+    sb.sort_unstable_by_key(|(id, _)| id.raw());
     sa.iter().zip(&sb).any(|((ia, da), (ib, db))| {
         ia != ib
             || da.local_transform != db.local_transform
@@ -1108,8 +1108,8 @@ fn body_shapes_differ_2d(wa: &World2d, wb: &World2d, owner: BodyId2d) -> bool {
     if sa.len() != sb.len() {
         return true;
     }
-    sa.sort_by_key(|(id, _)| id.raw());
-    sb.sort_by_key(|(id, _)| id.raw());
+    sa.sort_unstable_by_key(|(id, _)| id.raw());
+    sb.sort_unstable_by_key(|(id, _)| id.raw());
     sa.iter().zip(&sb).any(|((ia, da), (ib, db))| {
         ia != ib
             || da.local_transform != db.local_transform
