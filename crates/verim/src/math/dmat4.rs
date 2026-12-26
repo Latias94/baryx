@@ -247,6 +247,9 @@ impl DMat4 {
             return f64::NAN;
         }
         let b = self.balanced();
+        if b.wide {
+            return b.wide_det();
+        }
         let [x, y, z, w] = b.columns.map(DVec4::from_array);
         b.determinant(x.dot(cofactors(y, z, w)))
     }
@@ -258,6 +261,10 @@ impl DMat4 {
             return Self::ZERO;
         }
         let b = self.balanced();
+        if b.wide {
+            let [x, y, z, w] = b.wide_inverse().map(DVec4::from_array);
+            return Self::from_cols(x, y, z, w);
+        }
         let [x, y, z, w] = b.columns.map(DVec4::from_array);
         let c = cofactors(y, z, w);
         let det = x.dot(c);

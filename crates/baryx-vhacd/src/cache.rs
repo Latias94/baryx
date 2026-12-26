@@ -3,7 +3,8 @@
 use crate::VhacdOutput;
 use alloc::vec::Vec;
 use baryx_foundation::{
-    binary::{BinaryReader, BinaryWriter},
+    BinaryLimitKind,
+    binary::{BinaryLimits, BinaryReader, BinaryWriter, check_limit},
     error::PhysicsError::{
         self, BinaryChecksum, BinaryMalformed, BinarySchema, CapacityExceeded, DegenerateShape,
         NonFinite,
@@ -73,14 +74,46 @@ impl CookedCompoundBlob {
         decode_cooked_hulls(&self.0)
     }
 
+    /// Revalidates the archive with caller-provided ceilings.
+    pub fn decode_with_limits(&self, limits: BinaryLimits) -> Result<VhacdOutput, PhysicsError> {
+        decode_cooked_hulls_with_limits(&self.0, limits)
+    }
+    /// Revalidates a trusted archive without resource ceilings.
+    pub fn decode_unchecked(&self) -> Result<VhacdOutput, PhysicsError> {
+        decode_cooked_hulls_unchecked(&self.0)
+    }
+
     /// Validates and decodes an arbitrary untrusted byte slice without panicking.
     pub fn decode_bytes(bytes: &[u8]) -> Result<VhacdOutput, PhysicsError> {
         decode_cooked_hulls(bytes)
     }
 
+    /// Decodes a borrowed archive with explicit ceilings.
+    pub fn decode_bytes_with_limits(
+        bytes: &[u8],
+        limits: BinaryLimits,
+    ) -> Result<VhacdOutput, PhysicsError> {
+        decode_cooked_hulls_with_limits(bytes, limits)
+    }
+    /// Decodes a trusted archive without resource ceilings, retaining wire checks.
+    pub fn decode_bytes_unchecked(bytes: &[u8]) -> Result<VhacdOutput, PhysicsError> {
+        decode_cooked_hulls_unchecked(bytes)
+    }
+
     /// Validates an owned byte buffer and wraps it as an authenticated [`CookedCompoundBlob`].
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, PhysicsError> {
-        decode_cooked_hulls(&bytes)?;
+        Self::from_bytes_with_limits(bytes, BinaryLimits::default())
+    }
+    /// Validates owned bytes from a trusted archive without resource ceilings.
+    pub fn from_bytes_unchecked(bytes: Vec<u8>) -> Result<Self, PhysicsError> {
+        Self::from_bytes_with_limits(bytes, BinaryLimits::unbounded())
+    }
+    /// Validates owned bytes with explicit ceilings.
+    pub fn from_bytes_with_limits(
+        bytes: Vec<u8>,
+        limits: BinaryLimits,
+    ) -> Result<Self, PhysicsError> {
+        decode_cooked_hulls_with_limits(&bytes, limits)?;
         Ok(Self(bytes))
     }
 
@@ -208,12 +241,29 @@ pub fn encode_cooked_hulls(output: &VhacdOutput) -> Result<Vec<u8>, PhysicsError
 /// - [`PhysicsError::BinarySchema`] for bad magic, unsupported version, or unknown flags.
 /// - [`PhysicsError::BinaryMalformed`] for truncated frames, mismatched lengths, or trailing garbage.
 /// - [`PhysicsError::BinaryChecksum`] if the trailing BLAKE3 checksum does not match.
-/// - [`PhysicsError::CapacityExceeded`] if frame size or hull/topology counts exceed hard budgets.
+/// - [`PhysicsError::BinaryLimitExceeded`] if a resource budget is exceeded.
+/// - [`PhysicsError::CapacityExceeded`] if topology or allocation sizes cannot be represented.
 /// - [`PhysicsError::NonFinite`] or [`PhysicsError::DegenerateShape`] for corrupted hull geometry.
 pub fn decode_cooked_hulls(bytes: &[u8]) -> Result<VhacdOutput, PhysicsError> {
-    if bytes.len() > MAX_BLOB_BYTES {
-        return Err(CapacityExceeded);
-    }
+    decode_cooked_hulls_with_limits(bytes, BinaryLimits::default())
+}
+
+/// Decodes trusted archives without resource ceilings. Topology and wire checks still apply.
+pub fn decode_cooked_hulls_unchecked(bytes: &[u8]) -> Result<VhacdOutput, PhysicsError> {
+    decode_cooked_hulls_with_limits(bytes, BinaryLimits::unbounded())
+}
+
+/// Counts hulls as shapes and charges vertices and triangulated polygon faces
+/// cumulatively across all records, including the last partial budget.
+pub fn decode_cooked_hulls_with_limits(
+    bytes: &[u8],
+    limits: BinaryLimits,
+) -> Result<VhacdOutput, PhysicsError> {
+    check_limit(
+        BinaryLimitKind::TotalBytes,
+        bytes.len(),
+        limits.max_total_bytes,
+    )?;
     if bytes.len() < 8 {
         return Err(BinaryMalformed);
     }
@@ -254,8 +304,12 @@ pub fn decode_cooked_hulls(bytes: &[u8]) -> Result<VhacdOutput, PhysicsError> {
     if hull_count == 0 {
         return Err(BinaryMalformed);
     }
-    if hull_count > MAX_COOKED_HULLS {
-        return Err(CapacityExceeded);
+    check_limit(BinaryLimitKind::Shapes, hull_count, limits.max_shapes)?;
+    // A tetrahedron is the smallest legal record. Reject impossible counts
+    // even for trusted callers before allocating the outer vector.
+    const MIN_RECORD: usize = 16 + 4 * 12 + 4 * 2 + 12 * 2;
+    if hull_count > payload_len / MIN_RECORD {
+        return Err(BinaryMalformed);
     }
     let voxel_count_u64 = r.u64()?;
     let voxel_count = usize::try_from(voxel_count_u64).map_err(|_| CapacityExceeded)?;
@@ -273,6 +327,8 @@ pub fn decode_cooked_hulls(bytes: &[u8]) -> Result<VhacdOutput, PhysicsError> {
         .try_reserve(hull_count)
         .map_err(|_| CapacityExceeded)?;
 
+    let mut vertices_used = 0usize;
+    let mut triangles_used = 0usize;
     for _ in 0..hull_count {
         if r.remaining() < 16 {
             return Err(BinaryMalformed);
@@ -285,13 +341,32 @@ pub fn decode_cooked_hulls(bytes: &[u8]) -> Result<VhacdOutput, PhysicsError> {
         let f_count = r.u32()? as usize;
         let idx_count = r.u32()? as usize;
 
-        if v_count > MAX_HULL_VERTICES
-            || f_count > MAX_HULL_FACES
-            || idx_count > MAX_HULL_FACE_INDICES
+        vertices_used = vertices_used.checked_add(v_count).ok_or(CapacityExceeded)?;
+        check_limit(
+            BinaryLimitKind::Vertices,
+            vertices_used,
+            limits.max_vertices,
+        )?;
+        // Each polygon with k vertices triangulates to k-2 triangles.
+        // The topology verifier independently checks each loop and the sum.
+        let triangles = idx_count
+            .checked_sub(f_count.checked_mul(2).ok_or(CapacityExceeded)?)
+            .ok_or(BinaryMalformed)?;
+        triangles_used = triangles_used
+            .checked_add(triangles)
+            .ok_or(CapacityExceeded)?;
+        check_limit(
+            BinaryLimitKind::Triangles,
+            triangles_used,
+            limits.max_triangles,
+        )?;
+        if [v_count, f_count, idx_count]
+            .into_iter()
+            .any(|n| n > u16::MAX as usize)
         {
             return Err(CapacityExceeded);
         }
-        if v_count < 4 || f_count < 4 || idx_count < 12 {
+        if v_count < 4 || f_count < 4 || idx_count < 3 * f_count {
             return Err(DegenerateShape);
         }
 
@@ -360,7 +435,7 @@ pub fn decode_cooked_hulls(bytes: &[u8]) -> Result<VhacdOutput, PhysicsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
+    use alloc::{string::ToString, vec};
 
     fn resign(buf: &mut [u8]) {
         let end = buf.len() - CHECKSUM_LEN;
@@ -368,6 +443,108 @@ mod tests {
         buf[end..].copy_from_slice(&sum);
     }
 
+    #[test]
+    fn aggregate_cooked_limits_and_trusted_roundtrips() {
+        use BinaryLimitKind::*;
+        let output = VhacdOutput {
+            hulls: vec![ConvexHull3d::from_box(Vec3::splat(0.375)).unwrap(); 2],
+            voxel_count: 64,
+            grid_dims: [4; 3],
+            voxel_size: 0.25,
+            total_volume: 0.84375,
+            total_concavity: 0.,
+        };
+        let blob = CookedCompoundBlob::encode(&output).unwrap();
+        let bytes = blob.as_bytes();
+        let exact = BinaryLimits {
+            max_total_bytes: bytes.len(),
+            max_shapes: 2,
+            max_vertices: 16,
+            max_triangles: 24,
+            ..BinaryLimits::default()
+        };
+        for (kind, requested, limits) in [
+            (
+                TotalBytes,
+                bytes.len(),
+                BinaryLimits {
+                    max_total_bytes: bytes.len() - 1,
+                    ..exact
+                },
+            ),
+            (
+                Shapes,
+                2,
+                BinaryLimits {
+                    max_shapes: 1,
+                    ..exact
+                },
+            ),
+            (
+                Vertices,
+                16,
+                BinaryLimits {
+                    max_vertices: 15,
+                    ..exact
+                },
+            ),
+            (
+                Triangles,
+                24,
+                BinaryLimits {
+                    max_triangles: 23,
+                    ..exact
+                },
+            ),
+        ] {
+            let err = PhysicsError::BinaryLimitExceeded {
+                kind,
+                requested,
+                limit: requested - 1,
+            };
+            assert_eq!(blob.decode_with_limits(limits).unwrap_err(), err);
+            assert_eq!(
+                CookedCompoundBlob::from_bytes_with_limits(bytes.to_vec(), limits),
+                Err(err)
+            );
+            assert_eq!(
+                CookedCompoundBlob::decode_bytes_with_limits(bytes, limits).unwrap_err(),
+                err
+            );
+        }
+        let limit = BinaryLimits::default().max_total_bytes;
+        assert_eq!(
+            CookedCompoundBlob::decode_bytes(&vec![0; limit + 1]).unwrap_err(),
+            PhysicsError::BinaryLimitExceeded {
+                kind: TotalBytes,
+                limit,
+                requested: limit + 1
+            }
+        );
+        assert_eq!(
+            CookedCompoundBlob::from_bytes_with_limits(bytes.to_vec(), exact).unwrap(),
+            blob
+        );
+        assert_eq!(
+            CookedCompoundBlob::from_bytes_unchecked(bytes.to_vec()).unwrap(),
+            blob
+        );
+        for result in [
+            blob.decode_unchecked(),
+            CookedCompoundBlob::decode_bytes_unchecked(bytes),
+            decode_cooked_hulls_with_limits(bytes, exact),
+            decode_cooked_hulls_unchecked(bytes),
+        ] {
+            assert_eq!(encode_cooked_hulls(&result.unwrap()).unwrap(), bytes);
+        }
+        let mut short = bytes.to_vec();
+        short[HEADER_LEN + 4..HEADER_LEN + 8].copy_from_slice(&4095u32.to_le_bytes());
+        resign(&mut short);
+        assert_eq!(
+            decode_cooked_hulls_unchecked(&short).unwrap_err(),
+            BinaryMalformed
+        );
+    }
     #[test]
     fn signed_oom_bomb_and_corrupted_geometry_rejected_safely() {
         let hull = ConvexHull3d::from_box(Vec3::splat(0.5)).unwrap();
@@ -381,22 +558,45 @@ mod tests {
         };
         let valid = encode_cooked_hulls(&output).unwrap();
 
-        // 1. Valid-checksum hull_count OOM bomb -> CapacityExceeded.
+        // 1. Valid-checksum hull_count OOM bomb exceeds the default resource budget.
         let mut oom_hulls = valid.clone();
         oom_hulls[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
         resign(&mut oom_hulls);
         assert_eq!(
             decode_cooked_hulls(&oom_hulls).unwrap_err(),
-            CapacityExceeded
+            PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Shapes,
+                limit: BinaryLimits::default().max_shapes,
+                requested: u32::MAX as usize
+            }
         );
 
-        // 2. Valid-checksum vertex_count OOM bomb -> CapacityExceeded.
+        // 2. Valid-checksum vertex_count OOM bomb exceeds the default resource budget.
         let mut oom_verts = valid.clone();
         oom_verts[HEADER_LEN + 4..HEADER_LEN + 8].copy_from_slice(&u32::MAX.to_le_bytes());
         resign(&mut oom_verts);
         assert_eq!(
             decode_cooked_hulls(&oom_verts).unwrap_err(),
+            PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Vertices,
+                limit: BinaryLimits::default().max_vertices,
+                requested: u32::MAX as usize
+            }
+        );
+
+        assert_eq!(
+            decode_cooked_hulls_unchecked(&oom_hulls).unwrap_err(),
+            BinaryMalformed
+        );
+        assert_eq!(
+            decode_cooked_hulls_unchecked(&oom_verts).unwrap_err(),
             CapacityExceeded
+        );
+        let error = decode_cooked_hulls(&oom_verts).unwrap_err().to_string();
+        assert!(
+            error.contains("max_vertices")
+                && error.contains("_with_limits")
+                && error.contains("_unchecked")
         );
 
         // 3. Valid-checksum NaN vertex -> NonFinite.

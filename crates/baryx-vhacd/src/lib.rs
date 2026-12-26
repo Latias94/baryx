@@ -65,7 +65,7 @@ use baryx_geom3d::{ConvexHull3d, TriMesh3d};
 
 pub use cache::{
     COOKED_COMPOUND_MAGIC, COOKED_COMPOUND_VERSION, CookedCompoundBlob, decode_cooked_hulls,
-    encode_cooked_hulls,
+    decode_cooked_hulls_unchecked, decode_cooked_hulls_with_limits, encode_cooked_hulls,
 };
 pub use observer::{VhacdObserver, VhacdStage};
 pub use sanitize::{MeshDiagnostics, SanitizeParams, SanitizedMesh, sanitize_mesh};

@@ -53,7 +53,8 @@ fn xz_radius_scale(s: Vec3) -> f32 {
 /// Bakes an exact transformed solid or surface once. Face construction from scaled
 /// vertices implements the normalized inverse-transpose normal transform. Spheres,
 /// capsules and rounded hulls require uniform absolute scale (within `1e-8` squared
-/// relative tolerance). Cylinders require matching X and Z magnitudes. Nested scaled
+/// relative tolerance). Rounded frusta require exactly equal magnitudes.
+/// Sharp cylinders and frusta require matching X and Z magnitudes. Nested scaled
 /// shapes and half-spaces compose cleanly. No ellipsoid approximation is used.
 #[derive(Clone, Debug)]
 pub struct ScaledShape3d {
@@ -121,19 +122,20 @@ impl ScaledShape3d {
                 let r_xz = xz_radius_scale(s);
                 Shape3d::Cylinder(Cylinder3d::try_new(c.half_height * s.y, c.radius * r_xz)?)
             }
-            Shape3d::TaperedCylinder(c) if uniform_xz(scale) => {
+            Shape3d::TaperedCylinder(c)
+                if uniform_xz(scale) && (c.convex_radius == 0.0 || (s.x == s.y && s.y == s.z)) =>
+            {
                 let r_xz = xz_radius_scale(s);
                 let (top_r, bot_r) = if scale.y < 0.0 {
                     (c.bottom_radius * r_xz, c.top_radius * r_xz)
                 } else {
                     (c.top_radius * r_xz, c.bottom_radius * r_xz)
                 };
-                let cr_scale = baryx_foundation::math::min_f32(s.y, r_xz);
                 Shape3d::TaperedCylinder(crate::TaperedCylinder3d::try_new(
                     c.half_height * s.y,
                     top_r,
                     bot_r,
-                    c.convex_radius * cr_scale,
+                    c.convex_radius * s.y,
                 )?)
             }
             Shape3d::OffsetCenterOfMass(o) => {

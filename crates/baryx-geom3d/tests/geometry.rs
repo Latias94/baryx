@@ -8,6 +8,9 @@ use baryx_foundation::{
 use baryx_geom3d::*;
 use std::sync::Arc;
 
+#[path = "geometry/scale_regressions.rs"]
+mod scale_regressions;
+
 const MODES: &[SimdMode] = &[
     SimdMode::Scalar4,
     SimdMode::Wide4,

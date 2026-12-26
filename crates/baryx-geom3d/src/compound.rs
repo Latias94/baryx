@@ -418,29 +418,29 @@ pub fn project_point_compound_3d(
         return None;
     }
     let p = crate::local(tf, p);
-    let mut best: Option<crate::PointProjection3d> = None;
+    let mut best: Option<(crate::PointProjection3d, f64)> = None;
     c.visit_bounds(
         1,
         &mut best,
         &|best, b| {
-            best.is_none_or(|h| (p.min(b.max).max(b.min) - p).length() <= h.distance.next_up())
+            best.is_none_or(|(_, d2)| (wide(p.min(b.max).max(b.min)) - wide(p)).norm2() <= d2)
         },
         &mut |best, id, child| {
-            let mut h = crate::project_point_bounded_3d(
+            if let Some((mut h, d2)) = crate::sweep::project_precise(
                 &child.shape,
                 child.local_transform,
                 p,
-                best.map_or(f32::INFINITY, |h| h.distance),
+                best.map_or(f64::INFINITY, |(_, d2)| d2),
                 mode,
-            );
-            if h.distance.is_finite() && best.is_none_or(|b| h.distance < b.distance) {
+            ) && best.is_none_or(|(old, distance)| (d2, id) < (distance, old.subshape_id))
+            {
                 h.subshape_id = id;
                 h.subshape = id;
-                *best = Some(h);
+                *best = Some((h, d2));
             }
         },
     );
-    let mut h = best?;
+    let (mut h, _) = best?;
     h.point = tf.transform_point(h.point);
     h.normal = tf.q.rotate(h.normal);
     Some(h)

@@ -140,6 +140,9 @@ impl DMat3 {
             return f64::NAN;
         }
         let b = self.balanced();
+        if b.wide {
+            return b.wide_det();
+        }
         let [x, y, z] = b.columns.map(DVec3::from_array);
         b.determinant(x.dot(y.cross(z)))
     }
@@ -151,6 +154,10 @@ impl DMat3 {
             return Self::ZERO;
         }
         let b = self.balanced();
+        if b.wide {
+            let [x, y, z] = b.wide_inverse().map(DVec3::from_array);
+            return Self::from_cols(x, y, z);
+        }
         let [x, y, z] = b.columns.map(DVec3::from_array);
         let yz = y.cross(z);
         let det = x.dot(yz);

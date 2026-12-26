@@ -498,14 +498,63 @@ fn seed(pair: &Pair<'_>, s: Simplex) -> Option<[Vertex; 4]> {
     }
     best
 }
+// A line simplex through the origin need not span the core. Recover the
+// affine hull from independent support chords, including directions normal
+// to the longest chord. A planar core has zero width along the resulting
+// normal. A segment has zero width along any perpendicular.
+fn affine_normal(pair: &Pair<'_>) -> Option<Vec3> {
+    let chord =
+        |n: Vec3| -> Option<DVec3> { Some(wide(pair.sample(n)?.p) - wide(pair.sample(-n)?.p)) };
+    let mut line = DVec3::ZERO;
+    for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+        let d = chord(axis)?;
+        if d.norm2() > line.norm2() {
+            line = d;
+        }
+    }
+    if line == DVec3::ZERO {
+        return Some(Vec3::X);
+    }
+    let u = perpendicular(line.unit());
+    let v = line.cross(wide(u)).unit();
+    let a = line.cross(chord(u)?);
+    let b = line.cross(chord(v)?);
+    let normal = if a.norm2() > b.norm2() { a } else { b };
+    Some(if normal == DVec3::ZERO {
+        u
+    } else {
+        normal.unit()
+    })
+}
 // For lower-dimensional cores or an ill-conditioned seed, bound penetration
 // by the shallowest sampled support plane. Reject separated cores (`d < 0`)
 // and construct collinear midpoint witnesses on the overlap slab.
 fn support_depth(pair: &Pair<'_>, mut s: Simplex) -> Option<(Vec3, Vertex)> {
     let [line, normal, side] = s.basis();
+    // A rounded direction may select either endpoint on a tied plane. Test
+    // both sides against the projection roundoff before interpreting signs.
+    let plane = affine_normal(pair)?;
+    let coplanar = |v: Vertex| {
+        let n = wide(plane);
+        let p = wide(v.p);
+        n.dot(p).abs() <= 8.0 * f64::from(f32::EPSILON) * n.abs().dot(p.abs())
+    };
+    if coplanar(pair.sample(plane)?) && coplanar(pair.sample(-plane)?) {
+        let contact = s.reduce();
+        let mid = (wide(contact.a) + wide(contact.b)).scale(0.5).narrow();
+        return Some((
+            plane,
+            Vertex {
+                p: Vec3::ZERO,
+                a: mid,
+                b: mid,
+            },
+        ));
+    }
     let mut best = None;
     let mut depth = f32::INFINITY;
     for axis in [
+        plane,
         unit_or(pair.tb.p - pair.ta.p, Vec3::X),
         normal,
         side,

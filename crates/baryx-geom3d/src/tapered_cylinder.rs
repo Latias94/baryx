@@ -23,7 +23,96 @@ pub(crate) struct CoreFrustum {
     pub(crate) margin: f64,
 }
 
+// Integrals of radius^2, y*radius^2, y^2*radius^2 and radius^4 over y.
+// Multiplying by pi gives volume and the moments needed for both inertias.
+#[derive(Default)]
+struct DiskMoments {
+    area: f64,
+    first: f64,
+    second: f64,
+    fourth: f64,
+}
+impl DiskMoments {
+    fn line(&mut self, y: f64, h: f64, a: f64, b: f64) {
+        let (aa, ab, bb) = (a * a, a * b, b * b);
+        let area = h * (aa + ab + bb) / 3.;
+        let first = h * h * (aa + 2. * ab + 3. * bb) / 12.;
+        self.area += area;
+        self.first += y * area + first;
+        self.second += y * y * area + 2. * y * first + h * h * h * (aa + 3. * ab + 6. * bb) / 30.;
+        self.fourth += h * (aa * aa + aa * ab + aa * bb + ab * bb + bb * bb) / 5.;
+    }
+    // Radius a + r*sqrt(1-z^2), y = center + r*z. The only non-polynomial
+    // primitives needed are integrals of z^k sqrt(1-z^2) for k = 0,1,2.
+    fn arc(&mut self, center: f64, a: f64, r: f64, lo: f64, hi: f64) {
+        let primitive = |z: f64| {
+            let q = sqrt_f64(max_f64(0., 1. - z * z));
+            // Half-angle reduction keeps the atan series within tan(pi/8).
+            let angle = if a == 0. {
+                0.
+            } else {
+                let t = z / (1. + q);
+                let u = t / (1. + sqrt_f64(1. + t * t));
+                4. * (u - u * u * u * crate::precision::atan_tail(u * u))
+            };
+            let i0 = (angle + z * q) * 0.5;
+            let i1 = -q * q * q / 3.;
+            let i2 = (angle - z * q * (1. - 2. * z * z)) / 8.;
+            let z2 = z * z;
+            let z3 = z * z2;
+            let z5 = z2 * z3;
+            let (aa, ar, rr) = (a * a, a * r, r * r);
+            let area = aa * z + 2. * ar * i0 + rr * (z - z3 / 3.);
+            let first = aa * z2 / 2. + 2. * ar * i1 + rr * (z2 / 2. - z2 * z2 / 4.);
+            let second = aa * z3 / 3. + 2. * ar * i2 + rr * (z3 / 3. - z5 / 5.);
+            let fourth = aa * aa * z
+                + 4. * aa * ar * i0
+                + 6. * aa * rr * (z - z3 / 3.)
+                + 4. * ar * rr * (i0 - i2)
+                + rr * rr * (z - 2. * z3 / 3. + z5 / 5.);
+            [area, first, second, fourth]
+        };
+        let [a0, b0, c0, d0] = primitive(lo);
+        let [a1, b1, c1, d1] = primitive(hi);
+        let area = r * (a1 - a0);
+        let first = r * r * (b1 - b0);
+        self.area += area;
+        self.first += center * area + first;
+        self.second += center * center * area + 2. * center * first + r * r * r * (c1 - c0);
+        self.fourth += r * (d1 - d0);
+    }
+}
 impl CoreFrustum {
+    // Unit outward normal at the line/arc tangencies in (radius, y).
+    pub(crate) fn tangent_normal(self) -> (f64, f64) {
+        let h = max_f64(0., self.y_top - self.y_bot);
+        let d = self.r_bot - self.r_top;
+        let len = sqrt_f64(h * h + d * d);
+        if len == 0. {
+            (1., 0.)
+        } else {
+            (h / len, d / len)
+        }
+    }
+    fn moments(self) -> DiskMoments {
+        let mut m = DiskMoments::default();
+        let r = self.margin;
+        if r == 0.0 {
+            m.line(self.y_bot, self.y_top - self.y_bot, self.r_bot, self.r_top);
+            return m;
+        }
+        let (nx, ny) = self.tangent_normal();
+        m.arc(self.y_bot, self.r_bot, r, -1., ny);
+        m.arc(self.y_top, self.r_top, r, ny, 1.);
+        m.line(
+            self.y_bot + r * ny,
+            max_f64(0., self.y_top - self.y_bot),
+            self.r_bot + r * nx,
+            self.r_top + r * nx,
+        );
+        m
+    }
+
     /// Exact local support point of the shrunken core frustum.
     fn support_point(&self, dir: Vec3) -> Vec3 {
         let dx = f64::from(dir.x);
@@ -465,38 +554,37 @@ impl TaperedCylinder3d {
         }
     }
 
-    /// Exact analytic volume `V = (1/3) * pi * (2 * half_height) * (r_b^2 + r_b * r_t + r_t^2)`.
-    #[inline]
+    /// Volume of the solid including its circular fillets.
     pub fn volume(&self) -> f64 {
-        let h = f64::from(self.half_height);
-        let rt = f64::from(self.top_radius);
-        let rb = f64::from(self.bottom_radius);
-        (PI / 3.0) * (2.0 * h) * (rb * rb + rb * rt + rt * rt)
+        PI * self.core_frustum().moments().area
     }
 
-    /// Exact center-of-mass Y offset in local coordinates (`y in [-half_height, +half_height]`).
-    ///
-    /// Equals `0.0` for a cylinder, `-half_height / 2` for an upright cone (`top_radius == 0`),
-    /// and `+half_height / 2` for an inverted cone (`bottom_radius == 0`).
-    #[inline]
+    /// Axial center of mass of the complete solid in local coordinates.
     pub fn center_of_mass_y(&self) -> f64 {
-        let h = f64::from(self.half_height);
-        let rt = f64::from(self.top_radius);
-        let rb = f64::from(self.bottom_radius);
-        let denom = rb * rb + rb * rt + rt * rt;
-        if denom <= 0.0 {
-            0.0
-        } else {
-            0.5 * h * (rt * rt - rb * rb) / denom
-        }
+        let m = self.core_frustum().moments();
+        if m.area > 0. { m.first / m.area } else { 0. }
     }
 
-    /// Cross-section radius at local coordinate `y in [-half_height, +half_height]`.
-    #[inline]
+    /// Radius of the actual revolved profile, including the rounded rims.
     pub fn radius_at_y(&self, y: f64) -> f64 {
-        let h = f64::from(self.half_height);
-        let u = clamp_f64((y + h) / (2.0 * h), 0.0, 1.0);
-        f64::from(self.bottom_radius) * (1.0 - u) + f64::from(self.top_radius) * u
+        let core = self.core_frustum();
+        let (nx, ny) = core.tangent_normal();
+        let r = core.margin;
+        let local = y - r * ny;
+        if local <= core.y_bot || local >= core.y_top {
+            let (center, a) = if local <= core.y_bot {
+                (core.y_bot, core.r_bot)
+            } else {
+                (core.y_top, core.r_top)
+            };
+            let h = y - center;
+            if abs_f64(h) > r {
+                return 0.;
+            }
+            return a + sqrt_f64(max_f64(0., (r - h) * (r + h)));
+        }
+        let u = (local - core.y_bot) / (core.y_top - core.y_bot);
+        core.r_bot * (1. - u) + core.r_top * u + r * nx
     }
 
     /// Exact analytic support point on the outer surface (shrunken core + spherical
@@ -514,33 +602,12 @@ impl TaperedCylinder3d {
 
     /// Exact analytic mass, center of mass, and principal inertia tensor about the COM.
     pub(crate) fn mass(&self, density: f32) -> MassProperties3d {
-        let rho = f64::from(density);
-        let h = f64::from(self.half_height);
-        let rt = f64::from(self.top_radius);
-        let rb = f64::from(self.bottom_radius);
-        let vol = self.volume();
-        let mass = vol * rho;
-        let y_cm = self.center_of_mass_y();
-        let t = h - y_cm;
-        let b = -h - y_cm;
-        let t2 = t * t;
-        let b2 = b * b;
-        let rb2 = rb * rb;
-        let rt2 = rt * rt;
-        let rb3 = rb2 * rb;
-        let rt3 = rt2 * rt;
-        let rb4 = rb2 * rb2;
-        let rt4 = rt2 * rt2;
-
-        let height = 2.0 * h;
-        let i_yy = (PI / 10.0) * rho * height * (rb4 + rt * rb3 + rt2 * rb2 + rt3 * rb + rt4);
-        let i_xx_delta = (PI / 30.0)
-            * rho
-            * height
-            * ((6.0 * b2 + 3.0 * b * t + t2) * rb2
-                + (3.0 * b2 + 4.0 * b * t + 3.0 * t2) * rb * rt
-                + (b2 + 3.0 * b * t + 6.0 * t2) * rt2);
-        let i_xx = i_xx_delta + 0.5 * i_yy;
+        let m = self.core_frustum().moments();
+        let factor = PI * f64::from(density);
+        let mass = factor * m.area;
+        let y_cm = m.first / m.area;
+        let i_yy = factor * m.fourth * 0.5;
+        let i_xx = factor * (m.second - y_cm * m.first) + 0.5 * i_yy;
         MassProperties3d::new(
             mass as f32,
             Vec3::new(0.0, flush_subnormal_f32(y_cm as f32), 0.0),
@@ -755,7 +822,7 @@ mod tests {
         let h = 1.5_f32;
         let rt = 0.4_f32;
         let rb = 1.2_f32;
-        let tc = TaperedCylinder3d::try_new(h, rt, rb, 0.05).unwrap();
+        let tc = TaperedCylinder3d::try_sharp(h, rt, rb).unwrap();
         let expected_v = (PI / 3.0)
             * (2.0 * h as f64)
             * (rb as f64 * rb as f64 + rb as f64 * rt as f64 + rt as f64 * rt as f64);

@@ -775,36 +775,56 @@ fn c1_shapecast_initial_overlap_away_and_degenerate_triangles() {
         "Jolt #886 skinny triangle cast must not report a phantom hit"
     );
 
-    // Truly collinear f32-rounded line triangle directly in the sweep path must be skipped cleanly.
-    let degen_and_valid = Shape3d::TriMesh(Arc::new(
-        TriMesh3d::try_new(
-            vec![
-                // Collinear line in f32 (only non-zero cross due to 1-ULP f32 rounding noise).
+    // Decimal coordinates round to a sliver with nonzero area. Use exact
+    // binary fractions for the separate zero-area construction case.
+    for (triangle, expected_hit) in [
+        (
+            [
                 Vec3::new(0.1, 0.2, 0.3),
                 Vec3::new(1.1, 1.2, 1.3),
                 Vec3::new(2.1, 2.2, 2.3),
-                // Valid faraway anchor triangle so TriMesh3d::try_new succeeds even if line is kept.
-                Vec3::new(100.0, 0.0, 0.0),
-                Vec3::new(101.0, 0.0, 0.0),
-                Vec3::new(100.0, 0.0, 1.0),
             ],
-            vec![[0, 1, 2], [3, 4, 5]],
-        )
-        .unwrap(),
-    ));
-    assert!(
-        cast_shape_3d(
-            &ball,
-            at(Vec3::new(1.1, 2.0, 1.3)),
-            Vec3::new(0.0, -2.0, 0.0),
-            &degen_and_valid,
-            Transform3::IDENTITY,
-            1.0,
-            SimdMode::Scalar4,
-        )
-        .is_none(),
-        "degenerate collinear line triangle must be skipped without NaN or bogus hit"
-    );
+            true,
+        ),
+        (
+            [
+                Vec3::new(0.125, 0.25, 0.375),
+                Vec3::new(1.125, 1.25, 1.375),
+                Vec3::new(2.125, 2.25, 2.375),
+            ],
+            false,
+        ),
+    ] {
+        let degen_and_valid = Shape3d::TriMesh(Arc::new(
+            TriMesh3d::try_new(
+                vec![
+                    triangle[0],
+                    triangle[1],
+                    triangle[2],
+                    // Valid faraway anchor triangle so TriMesh3d::try_new succeeds even if line is kept.
+                    Vec3::new(100.0, 0.0, 0.0),
+                    Vec3::new(101.0, 0.0, 0.0),
+                    Vec3::new(100.0, 0.0, 1.0),
+                ],
+                vec![[0, 1, 2], [3, 4, 5]],
+            )
+            .unwrap(),
+        ));
+        assert!(
+            cast_shape_3d(
+                &ball,
+                at(Vec3::new(1.1, 2.0, 1.3)),
+                Vec3::new(0.0, -2.0, 0.0),
+                &degen_and_valid,
+                Transform3::IDENTITY,
+                1.0,
+                SimdMode::Scalar4,
+            )
+            .is_some()
+                == expected_hit,
+            "construction and sweep must agree on {triangle:?}"
+        );
+    }
 
     // Jolt #2190: Perpendicular edge hit on IgnoreBackFaces triangle must NOT be wrongly culled.
     let one_sided = Shape3d::TriMesh(Arc::new(

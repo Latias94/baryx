@@ -156,12 +156,18 @@ impl TriMesh3d {
         }
         let mut edge_angles = vec![[0; 3]; indices.len()];
         let mut halo = alloc::collections::BTreeMap::new();
-        let key = |v: Vec3| {
-            [
-                (v.x + 0.0).to_bits(),
-                (v.y + 0.0).to_bits(),
-                (v.z + 0.0).to_bits(),
-            ]
+        // Search in the real weld order. Ghosts never move a representative
+        // or join two otherwise independent real clusters.
+        let weld = |v: Vec3| {
+            let p = wide(v);
+            let start =
+                order.partition_point(|&i| p.x - f64::from(vertices[i as usize].x) > weld_tol);
+            order[start..]
+                .iter()
+                .copied()
+                .take_while(|&i| f64::from(vertices[i as usize].x) - p.x <= weld_tol)
+                .find(|&i| (wide(vertices[i as usize]) - p).norm2() <= weld_tol_sq)
+                .map(|i| canon[i as usize])
         };
         if !ghosts.is_empty() {
             for &points in &ghosts {
@@ -171,10 +177,11 @@ impl TriMesh3d {
                 }
                 let j = normals.len();
                 normals.push(normal);
+                let ids = points.map(weld);
                 for e in 0..3 {
-                    halo.entry((key(points[(e + 1) % 3]), key(points[e])))
-                        .or_insert_with(Vec::new)
-                        .push(j);
+                    if let (Some(u), Some(v)) = (ids[(e + 1) % 3], ids[e]) {
+                        halo.entry((u, v)).or_insert_with(Vec::new).push(j);
+                    }
                 }
             }
         }
@@ -188,7 +195,7 @@ impl TriMesh3d {
                 let local = group
                     .iter()
                     .filter_map(|&(_, j, _, other, _, _)| (forward != other).then_some(j));
-                let neighbors = halo.get(&(key(vertices[u as usize]), key(vertices[v as usize])));
+                let neighbors = halo.get(&(canon[u as usize], canon[v as usize]));
                 for j in local.chain(neighbors.into_iter().flatten().copied()) {
                     let cos = clamp_f32(normals[i].dot(normals[j]), -1.0, 1.0);
                     if cos <= nearest {

@@ -652,10 +652,9 @@ pub fn cast_shape_about_pivot_3d(
         end,
         mode,
         |hit| {
-            if hit.status == ShapeCastStatus::Hit
-                && best
-                    .as_ref()
-                    .is_none_or(|old| cmp_cast_hit_3d(&hit, old).is_lt())
+            if best
+                .as_ref()
+                .is_none_or(|old| cmp_cast_hit_3d(&hit, old).is_lt())
             {
                 best = Some(hit)
             }
@@ -663,20 +662,16 @@ pub fn cast_shape_about_pivot_3d(
     );
     best
 }
-// Cooked collision meshes may contain diagonal lines whose f32-rounded
-// coordinates leave a tiny residual cross product. Each minor must be
-// explainable by cancellation. A narrow but resolved edge is still valid.
-fn rounded_line([a, b, c]: [Vec3; 3]) -> bool {
-    let u = wide(b) - wide(a);
-    let v = wide(c) - wide(a);
-    let area = u.cross(v).abs();
-    let (u, v) = (u.abs(), v.abs());
-    let error = DVec3::new(
-        u.y * v.z + u.z * v.y,
-        u.z * v.x + u.x * v.z,
-        u.x * v.y + u.y * v.x,
-    ) * f32::EPSILON as f64;
-    area.max(error) == error
+// A sphere sweeps only its center. The cross product includes the exact
+// perpendicular lever arm without dividing by a possibly tiny angular speed.
+fn angular_speed(shape: &Shape3d, pose: Transform3, omega: Vec3, arm: Vec3, radius: f32) -> f64 {
+    if let Shape3d::Sphere(s) = shape.baked() {
+        wide(omega)
+            .cross(wide(arm) + rotate(pose.q, wide(s.center)))
+            .length()
+    } else {
+        wide(omega).length() * f64::from(radius)
+    }
 }
 impl Motion<'_> {
     fn visit(&self, b: &Shape3d, mut emit: impl FnMut(ShapeCastHit3d)) {
@@ -689,9 +684,6 @@ impl Motion<'_> {
         };
         let bf_mode = self.options.back_face_mode.unwrap_or(default_bf);
         let face = |f: SurfaceTriangle| {
-            if matches!(b, Shape3d::TriMesh(_)) && rounded_line(f.vertices) {
-                return;
-            }
             if let Some(hit) = self.advance(&f.vertices, None, Some(f), bf_mode) {
                 emit(hit)
             }
@@ -921,17 +913,33 @@ impl<'a> Motion<'a> {
             inner: convex(self.shape, self.mode)?,
             extra: self.options.extra_convex_radius,
         };
-        let n = unit_or(self.target.q.rotate(h.normal), Vec3::Y);
+        let initial_n = unit_or(self.target.q.rotate(h.normal), Vec3::Y);
         let angle = self.angular.length();
+        let target_angle = self.target_angular.length();
         let motion = wide(self.d);
-        // Only spin transverse to the normal can change support height.
-        let radius = if matches!(self.shape,Shape3d::Sphere(s) if s.center==Vec3::ZERO) {
-            self.arm.length()
+        // In the target pivot frame the arm and plane normal co-rotate, so
+        // their dot product is invariant even when the plane origin moves.
+        let pivot = self.target_position - wide(self.target_arm);
+        let offset = f64::from(h.offset) + wide(self.target_arm).dot(wide(initial_n));
+        let spin = angular_speed(self.shape, self.start, self.angular, self.arm, self.radius);
+        let speed = if target_angle == 0.0 {
+            let transverse = wide(self.angular).cross(wide(initial_n)).length();
+            let projected = if angle > 0.0 {
+                spin * transverse / wide(self.angular).length()
+            } else {
+                0.0
+            };
+            projected - motion.dot(wide(initial_n))
         } else {
-            self.radius
+            // Bound the normal derivative against every possible query point.
+            let start = wide(self.start.p) - wide(self.arm) - pivot;
+            let reach = max_f64(
+                start.length(),
+                (start + motion * f64::from(self.end)).length(),
+            ) + f64::from(self.radius);
+            spin + motion.length()
+                + wide(self.target_angular).cross(wide(initial_n)).length() * reach
         };
-        let spin = self.angular.cross(n).length() as f64 * radius as f64;
-        let speed = spin - motion.dot(wide(n));
         let mut t = 0.;
         let mut last = None;
         for _ in 0..self.iterations {
@@ -940,19 +948,29 @@ impl<'a> Motion<'a> {
             } else {
                 Quat::from_axis_angle(self.angular.normalize_or_zero(), (angle as f64 * t) as f32)
             };
+            let n = if target_angle > 0.0 && t > 0.0 {
+                let rot = Quat::from_axis_angle(
+                    self.target_angular.normalize_or_zero(),
+                    (f64::from(target_angle) * t) as f32,
+                );
+                unit_or(rot.rotate(initial_n), initial_n)
+            } else {
+                initial_n
+            };
             let q = dq * self.start.q;
             let arm = dq.rotate(self.arm);
             let v = q.rotate(shape.support(q.inv_rotate(-n))) - n * shape.radius();
             let mut x = wide(self.start.p) + motion * t + wide(arm - self.arm) + wide(v);
-            let mut gap = (x - self.target_position).dot(wide(n)) - h.offset as f64;
-            if spin == 0. && gap > 0. {
+            let mut gap = (x - pivot).dot(wide(n)) - offset;
+            if target_angle == 0. && (spin == 0. || self.angular.cross(n) == Vec3::ZERO) && gap > 0.
+            {
                 if speed <= 0. || gap > speed * self.end as f64 {
                     return None;
                 }
                 // Match the conservative one-ulp rounding used by convex and axial casts.
                 let time = gap / speed;
                 t = max_f64(time.next_down(), 0.);
-                if angle > 0. {
+                if spin > 0. {
                     // Parallel-axis spin preserves height but moves the witness.
                     let rotation = Quat::from_axis_angle(
                         self.angular.normalize_or_zero(),
@@ -971,13 +989,13 @@ impl<'a> Motion<'a> {
                 ShapeCastStatus::IterationCap
             } else if t == 0. && gap < 0. {
                 ShapeCastStatus::InitialOverlap
-            } else if angle == 0. && self.d == Vec3::ZERO {
+            } else if angle == 0. && target_angle == 0. && self.d == Vec3::ZERO {
                 ShapeCastStatus::ZeroMotion
             // A rotating support can switch to another point on a tied face
             // before the selected witness moves away. Keep the cast
             // conservative whenever angular motion is present. The plane
             // advancement above supplies the finite closing bound.
-            } else if t == 0. && angle == 0. && n.dot(self.d) > 0. {
+            } else if t == 0. && angle == 0. && target_angle == 0. && n.dot(self.d) > 0. {
                 ShapeCastStatus::Separating
             } else {
                 ShapeCastStatus::Hit
@@ -991,7 +1009,7 @@ impl<'a> Motion<'a> {
                 contact_normal: n,
                 surface_normal: n,
                 separation: flush_subnormal_f32(gap as f32),
-                translation: (angle == 0.).then_some(self.d),
+                translation: (angle == 0. && target_angle == 0.).then_some(self.d),
                 target_id: 0,
                 subshape: 0,
                 feature: FeatureId3d::new(11, 0, 0, false),
@@ -1019,20 +1037,10 @@ impl<'a> Motion<'a> {
             if !f.normal.is_finite() || f.normal == Vec3::ZERO {
                 return None;
             }
-            let [a0, b0, c0] = f.vertices.map(wide);
-            let max_e2 = max_f64(
-                b0.sub(a0).norm2(),
-                max_f64(c0.sub(b0).norm2(), a0.sub(c0).norm2()),
-            );
-            let area = crate::trimesh::area_vector(f.vertices);
-            let area2 = area.norm2();
-            if !area2.is_finite() || area2 == 0. || !max_e2.is_finite() {
-                return None;
-            }
-            // Double-sided triangle indices retain every finite nonzero area.
-            if back_face_mode == BackFaceMode::Cull
-                && (area2 <= 1.0e-24 || area2 <= 1.0e-14 * max_e2 * max_e2)
-            {
+            // Use the same geometric validity criterion for both windings.
+            // Back-face culling is a directional test, independent of area.
+            let area2 = crate::trimesh::area_vector(f.vertices).norm2();
+            if !area2.is_finite() || area2 == 0. {
                 return None;
             }
         }
@@ -1042,20 +1050,19 @@ impl<'a> Motion<'a> {
         };
         let angle = self.angular.length();
         let target_angle = self.target_angular.length();
-        // A centered sphere only sweeps its pivot arm. Keep the full spatial
-        // radius for the mesh query bounds, including the sphere itself.
-        let angular_radius = |shape: &Shape3d, radius: f32, arm: Vec3| {
-            if matches!(shape.baked(), Shape3d::Sphere(s) if s.center == Vec3::ZERO) {
-                arm.length()
-            } else {
-                radius
-            }
-        };
-        let radius = angular_radius(self.shape, self.radius, self.arm);
-        let target_radius = solid.map_or(self.target_radius, |shape| {
-            angular_radius(shape, self.target_radius, self.target_arm)
-        });
-        let spin = angle as f64 * radius as f64 + target_angle as f64 * target_radius as f64;
+        let spin = angular_speed(self.shape, self.start, self.angular, self.arm, self.radius)
+            + solid.map_or(
+                f64::from(target_angle) * f64::from(self.target_radius),
+                |shape| {
+                    angular_speed(
+                        shape,
+                        self.target,
+                        self.target_angular,
+                        self.target_arm,
+                        self.target_radius,
+                    )
+                },
+            );
         let motion = wide(self.d);
         let start = wide(self.start.p);
         let offset = self.target_position.sub(start);
@@ -1280,7 +1287,7 @@ impl<'a> Motion<'a> {
             };
             let hit = ShapeCastHit3d {
                 target_id: 0,
-                translation: (angle == 0.).then_some(self.d),
+                translation: (angle == 0. && target_angle == 0.).then_some(self.d),
                 fraction: flush_subnormal_f32(narrow_down_f32(time)),
                 precise_fraction: time,
                 precise_witnesses: [origin.add(wide(x)), origin.add(wide(y))],
@@ -1606,7 +1613,10 @@ pub fn visit_pivot_hits_3d(
             return;
         }
         if matches!(b, Shape3d::HalfSpace(_)) {
-            if target_angular.length().is_finite() && motion.radius.is_finite() {
+            if target_arm.is_finite()
+                && target_angular.length().is_finite()
+                && motion.radius.is_finite()
+            {
                 motion.visit(b, emit);
             }
             return;
@@ -1705,8 +1715,8 @@ pub struct LinearRoundedBoxSweep3d {
     radius: f64,
     radius2: f64,
     world_axial: Option<usize>,
-    local_capsule_axis: Option<(usize, f64, bool)>,
-    world_capsule_axis: Option<(usize, f64, bool)>,
+    local_capsule_axis: Option<(usize, f64, bool, f64)>,
+    world_capsule_axis: Option<(usize, f64, bool, f64)>,
 }
 
 impl LinearRoundedBoxSweep3d {
@@ -1861,6 +1871,25 @@ impl LinearRoundedBoxSweep3d {
             f64::from(cube.half_extents.y),
             f64::from(cube.half_extents.z),
         ];
+        // Every point on the segment lies within residual of its axial
+        // projection. Only reject outside that expanded swept envelope.
+        if let Some((k, hh, _, residual)) = capsule_axis
+            && residual > 0.0
+        {
+            let end = p0 + v * max_fraction;
+            let extent = self.radius + residual;
+            for (i, (a, b)) in [(p0.x, end.x), (p0.y, end.y), (p0.z, end.z)]
+                .into_iter()
+                .enumerate()
+            {
+                let half = h[i] + extent + if i == k { hh } else { 0.0 };
+                if (a > half && b > half) || (a < -half && b < -half) {
+                    return Some(None);
+                }
+            }
+            return None;
+        }
+        let capsule_axis = capsule_axis.map(|(k, hh, pos, _)| (k, hh, pos));
         let mut he = h;
         if let Some((k, hh, _)) = capsule_axis {
             he[k] += hh;
@@ -2242,16 +2271,16 @@ fn single_nonzero_axis(v: DVec3) -> Option<usize> {
 }
 
 #[inline(always)]
-fn aligned_axis(u: DVec3) -> Option<(usize, f64, bool)> {
+fn aligned_axis(u: DVec3) -> Option<(usize, f64, bool, f64)> {
     let ax = abs_f64(u.x);
     let ay = abs_f64(u.y);
     let az = abs_f64(u.z);
     if ay == 0.0 && az == 0.0 {
-        (ax > 0.0).then_some((0, ax, u.x >= 0.0))
+        (ax > 0.0).then_some((0, ax, u.x >= 0.0, 0.0))
     } else if ax == 0.0 && az == 0.0 {
-        (ay > 0.0).then_some((1, ay, u.y >= 0.0))
+        (ay > 0.0).then_some((1, ay, u.y >= 0.0, 0.0))
     } else if ax == 0.0 && ay == 0.0 {
-        (az > 0.0).then_some((2, az, u.z >= 0.0))
+        (az > 0.0).then_some((2, az, u.z >= 0.0, 0.0))
     } else {
         let (k, main, off2) = if ax >= ay && ax >= az {
             (0, ax, ay * ay + az * az)
@@ -2262,7 +2291,7 @@ fn aligned_axis(u: DVec3) -> Option<(usize, f64, bool)> {
         };
         let sign = [u.x, u.y, u.z][k] >= 0.0;
         let tol = 4.0 * f64::from(f32::EPSILON);
-        (main > 0.0 && off2 <= tol * tol * main * main).then_some((k, main, sign))
+        (main > 0.0 && off2 <= tol * tol * main * main).then_some((k, main, sign, sqrt(off2)))
     }
 }
 
