@@ -86,7 +86,10 @@ impl<P: WorldPos3> World3dCore<P> {
         // A snapshot may still own the pre-break directory. Reuse the
         // previous detached pools, including their generation and heap storage.
         if Arc::strong_count(&self.s.ids) > 1 {
-            let mut next = self.spare_ids.take().unwrap_or_default();
+            let mut next = self.spare_ids[0]
+                .take()
+                .or_else(|| self.spare_ids[1].take())
+                .unwrap_or_default();
             let ids = Arc::make_mut(&mut next);
             // A recovered world can fracture before it has recycled a matching directory.
             ids.overrides.clone_from(&self.s.ids.overrides);

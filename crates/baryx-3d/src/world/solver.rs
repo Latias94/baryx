@@ -2829,6 +2829,22 @@ pub(super) fn target_velocity<P: WorldPos3>(
 }
 
 impl<P: WorldPos3> World3dCore<P> {
+    pub(super) fn kinematic_spin_may_exceed_parts(&self, dt: f32) -> bool {
+        let h = dt / self.s.config.substeps.max(1) as f32;
+        for &id in &self.s.continuous {
+            let Ok(slot) = self.s.slot(id) else {
+                continue;
+            };
+            if slot.body_type() != BodyType::Kinematic || self.s.sim(slot).target.is_some() {
+                continue;
+            }
+            if rotation_parts(self.s.state(slot).ang_vel.length() * h).is_err() {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn preflight_trajectories(&self, dt: f32) -> Res {
         // Detection may merge islands. Reject tracks that cannot fit even
         // with the maximum permitted extra budget, before publishing pairs.

@@ -524,7 +524,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         // Recycle a detached ID directory for repeated restore/break cycles.
         if Arc::strong_count(&self.s.ids) == 1 {
-            self.spare_ids = Some(self.s.ids.clone());
+            stash_spare_ids(&mut self.spare_ids, self.s.ids.clone());
         }
         snap.s.copy_to(&mut self.s, &mut self.pools);
         self.broad.contact_index.reset();
@@ -845,10 +845,19 @@ pub(super) fn reserve<T>(v: &mut Vec<T>, n: usize) -> Res {
         .map_err(|_| PhysicsError::CapacityExceeded)
 }
 mod joint;
-fn recycle_ids(ids: &mut Arc<Ids>, empty: &Arc<Ids>, spare: &mut Option<Arc<Ids>>) {
+fn stash_spare_ids(spare: &mut [Option<Arc<Ids>>; 2], ids: Arc<Ids>) {
+    if spare[0].is_none() {
+        spare[0] = Some(ids);
+    } else if spare[1].is_none() {
+        spare[1] = Some(ids);
+    } else {
+        spare[0] = Some(ids);
+    }
+}
+fn recycle_ids(ids: &mut Arc<Ids>, empty: &Arc<Ids>, spare: &mut [Option<Arc<Ids>>; 2]) {
     let old = ::core::mem::replace(ids, empty.clone());
     if Arc::strong_count(&old) == 1 {
-        *spare = Some(old);
+        stash_spare_ids(spare, old);
     }
 }
 

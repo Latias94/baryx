@@ -316,6 +316,23 @@ impl<P: WorldPos3> Drop for WorldStep3d<'_, P> {
 }
 
 impl<P: WorldPos3> World3dCore<P> {
+    pub(super) fn needs_step_journal(&self, dt: f32, hooks: Option<&dyn PhysicsHooks3d>) -> bool {
+        let journaled = hooks.is_some()
+            || self.combiners.friction.is_some()
+            || self.combiners.restitution.is_some()
+            || !self.s.custom.is_empty()
+            || self.limits.is_some()
+            || self
+                .s
+                .queue
+                .first()
+                .is_some_and(|op| op.tick() <= self.s.tick)
+            || self.kinematic_spin_may_exceed_parts(dt);
+        #[cfg(feature = "articulation")]
+        let journaled = journaled || !self.s.trees.is_empty();
+        journaled
+    }
+
     pub(super) fn prepare_step_stages(&mut self, dt: f32) -> Res {
         if self
             .s

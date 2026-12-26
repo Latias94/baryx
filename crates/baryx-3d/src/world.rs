@@ -325,7 +325,9 @@ pub struct World3dCore<P: WorldPos3> {
     dirty: bool,
     epoch: u64,
     epoch_kind: QueryEpoch3d,
-    spare_ids: Option<Arc<Ids>>,
+    spare_ids: [Option<Arc<Ids>>; 2],
+    spare_events: StepEvents,
+    spare_log: DeterminismLog,
     limits: Option<(usize, usize, usize)>,
     pages: usize,
 }
@@ -366,7 +368,9 @@ impl<P: WorldPos3> Default for World3dCore<P> {
             dirty: false,
             epoch: 0,
             epoch_kind: QueryEpoch3d::Committed,
-            spare_ids: None,
+            spare_ids: [None, None],
+            spare_events: Default::default(),
+            spare_log: Default::default(),
             limits: None,
             pages: 0,
         }
@@ -2015,7 +2019,20 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res {
         finite(dt.is_finite())?;
         check((1e-8..=1e3).contains(&dt))?;
-        self.transaction(|w| w.step_inner(dt, scheduler, filter, hooks))
+        if self.needs_step_journal(dt, hooks) {
+            self.transaction(|w| w.step_inner(dt, scheduler, filter, hooks))
+        } else {
+            self.swap_outputs();
+            let result = self.step_inner(dt, scheduler, filter, hooks);
+            if result.is_err() {
+                self.swap_outputs();
+            }
+            result
+        }
+    }
+    fn swap_outputs(&mut self) {
+        ::core::mem::swap(&mut self.events, &mut self.spare_events);
+        ::core::mem::swap(&mut self.log, &mut self.spare_log);
     }
     fn step_inner(
         &mut self,
