@@ -176,10 +176,15 @@ assert_eq!(reference, parity_digest(SimdMode::Wide4));
 assert_eq!(reference, parity_digest(SimdMode::Auto));
 ```
 
-The measured binary32 corpus digest is `0x3c70ddd09aecfda7`. Parity compares the bits from `verim`
-backends across native x86-64, AArch64 NEON, and WebAssembly SIMD128 (`wasmtime`). Other libraries
-may round differently. The parity digest uses FNV-1a and is separate from a physics world's BLAKE3
-state digest.
+The measured binary32 corpus digest is `0x3c70ddd09aecfda7` (and binary64 `0xaa2e6373e1605cbe`),
+verified **0-bit identical** across real hardware and JIT targets:
+
+- **x86-64 Windows** (`Scalar4`, `Sse2` ×4, `Avx2` ×8): `0x3c70ddd09aecfda7` / `0xaa2e6373e1605cbe`
+- **AArch64 Apple Silicon** (`Scalar4`, `Neon` ×4): `0x3c70ddd09aecfda7` / `0xaa2e6373e1605cbe`
+- **WebAssembly SIMD128** (`wasm32-wasip1 -C target-feature=+simd128` via `wasmtime` ARM64 JIT): `0x3c70ddd09aecfda7` / `0xaa2e6373e1605cbe`
+
+Other libraries may round differently. The parity digest uses FNV-1a and is separate from a physics
+world's BLAKE3 state digest.
 
 ### Binary64 batches
 

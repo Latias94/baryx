@@ -184,6 +184,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          EXPECTED_F32="0x3c70ddd09aecfda7"
+          EXPECTED_F64="0xaa2e6373e1605cbe"
+
           native_out="$(cargo run --locked -p verim --example verim_simd_parity)"
           echo "=== Native (${{ matrix.os }}) ==="
           echo "$native_out"
@@ -200,16 +203,15 @@ jobs:
           wasm_f32="$(printf '%s\n' "$wasm_out" | awk -F= '/^parity_f32=/{print $2}')"
           wasm_f64="$(printf '%s\n' "$wasm_out" | awk -F= '/^parity_f64=/{print $2}')"
 
-          test -n "$native_f32" && test -n "$native_f64"
-          if [ "$native_f32" != "$wasm_f32" ]; then
-            echo "ERROR: parity_f32 mismatch: native=$native_f32 vs wasm128=$wasm_f32" >&2
+          if [ "$native_f32" != "$EXPECTED_F32" ] || [ "$wasm_f32" != "$EXPECTED_F32" ]; then
+            echo "ERROR: parity_f32 mismatch: expected=$EXPECTED_F32 native=$native_f32 wasm128=$wasm_f32" >&2
             exit 1
           fi
-          if [ "$native_f64" != "$wasm_f64" ]; then
-            echo "ERROR: parity_f64 mismatch: native=$native_f64 vs wasm128=$wasm_f64" >&2
+          if [ "$native_f64" != "$EXPECTED_F64" ] || [ "$wasm_f64" != "$EXPECTED_F64" ]; then
+            echo "ERROR: parity_f64 mismatch: expected=$EXPECTED_F64 native=$native_f64 wasm128=$wasm_f64" >&2
             exit 1
           fi
-          echo "OK: native == Wasm128 (f32=$native_f32, f64=$native_f64)"
+          echo "OK: native == Wasm128 == reference (f32=$native_f32, f64=$native_f64)"
 
   msrv:
     name: MSRV (verim 1.85, workspace 1.88)
