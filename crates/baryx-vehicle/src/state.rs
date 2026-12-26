@@ -33,6 +33,16 @@ pub struct WheelState3d<P = Vec3> {
     pub shape_id: Option<ShapeId>,
     /// Child, triangle or terrain cell identifier.
     pub subshape_id: u32,
+    /// Surface key, retained on the lift-off tick.
+    pub material_id: u32,
+    /// Effect selector, retained on the lift-off tick.
+    pub effect_id: u32,
+    /// Prior tick contact for rollback-safe feedback.
+    pub was_grounded: bool,
+    /// Prior tick bump stop state.
+    pub was_bottomed: bool,
+    /// Prior tick slip threshold state.
+    pub was_slipping: bool,
     /// Combined tire and road friction before directional multipliers.
     pub friction: f32,
     /// Peak longitudinal and lateral grip per unit load.
@@ -75,6 +85,11 @@ impl<P: WorldPos3> Default for WheelState3d<P> {
             contact_body: None,
             shape_id: None,
             subshape_id: 0,
+            material_id: 0,
+            effect_id: 0,
+            was_grounded: false,
+            was_bottomed: false,
+            was_slipping: false,
             friction: 0.,
             grip: [0.; 2],
             suspension_length: 0.0,
@@ -390,7 +405,7 @@ impl<P: WorldPos3> Frame<P> {
 }
 
 const HEADER_WORDS: usize = 6;
-const WHEEL_WORDS: usize = 38;
+const WHEEL_WORDS: usize = 41;
 const EXT_WHEEL_WORDS: usize = 7;
 
 // The world owns its extension and exposes no mutable downcast. Both sides
@@ -726,6 +741,11 @@ impl<P: WorldPos3> SharedState<P> {
                     shape.index,
                     shape.generation,
                     wheel.subshape_id,
+                    wheel.material_id,
+                    wheel.effect_id,
+                    wheel.was_grounded as u32
+                        | (wheel.was_bottomed as u32) << 1
+                        | (wheel.was_slipping as u32) << 2,
                     bits(wheel.friction),
                     bits(wheel.grip[0]),
                     bits(wheel.grip[1]),
@@ -827,7 +847,7 @@ pub(crate) struct VehicleExtension<P>(pub Arc<SharedState<P>>);
 
 impl<P: WorldPos3> WorldExtension for VehicleExtension<P> {
     fn schema_version(&self) -> u32 {
-        1
+        2
     }
     fn extension_id(&self) -> u32 {
         self.0.id
@@ -966,9 +986,19 @@ impl<I: Iterator<Item = u32>> Reader<I> {
         require(body.is_null() || body.generation % 2 == 1)?;
         let contact_body = (!body.is_null()).then_some(body);
         let shape = ShapeId::from_raw(self.word()?, self.word()?);
+        let subshape_id = self.word()?;
+        let material_id = self.word()?;
+        let effect_id = self.word()?;
+        let flags = self.word()?;
+        require(flags <= 7)?;
         let wheel = WheelState3d {
             shape_id: (!shape.is_null()).then_some(shape),
-            subshape_id: self.word()?,
+            subshape_id,
+            material_id,
+            effect_id,
+            was_grounded: flags & 1 != 0,
+            was_bottomed: flags & 2 != 0,
+            was_slipping: flags & 4 != 0,
             friction: self.scalar()?,
             grip: [self.scalar()?, self.scalar()?],
             grounded: contact_body.is_some(),
@@ -1022,7 +1052,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_tier1_flat_v1_layout_and_invalid_field_rejection() {
+    fn restore_tier1_flat_v2_layout_and_invalid_field_rejection() {
         let mut ext = test_extension();
         let mut base = Vec::new();
         ext.capture_tier1(&mut base);
@@ -1030,7 +1060,7 @@ mod tests {
         assert_eq!(base.len(), ext.0.config.len() + ext.0.byte_len());
         let ext_start = base.len() - ext_len;
 
-        // 1. Canonical flat v1 payload with default all-zero ext_wheels round-trips identically.
+        // 1. Canonical flat v2 payload with default all-zero ext_wheels round-trips identically.
         ext.restore_tier1(&base).unwrap();
         let mut reencoded = Vec::new();
         ext.capture_tier1(&mut reencoded);

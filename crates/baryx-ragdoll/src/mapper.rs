@@ -9,8 +9,8 @@ use baryx_3d::{PhysicsError, Transform3};
 /// Unmapped render bones retain their animation. Mapping either way reuses caller storage.
 #[derive(Clone, Debug)]
 pub struct SkeletonMapper {
-    render_count: usize,
-    bindings: Vec<(usize, Transform3)>,
+    pub(crate) render_count: usize,
+    pub(crate) bindings: Vec<(usize, Transform3)>,
 }
 impl SkeletonMapper {
     /// Supply one distinct render index per physics bone, both bind poses in the same space.

@@ -101,6 +101,12 @@ mod debug;
 mod drive;
 mod filter;
 mod mapper;
+mod pose_blend;
+mod recovery;
+pub use pose_blend::*;
+pub use recovery::*;
+/// Three-dimensional bind-pose mapper.
+pub type SkeletonMapper3d = SkeletonMapper;
 mod math;
 pub use mapper::SkeletonMapper;
 mod pool;

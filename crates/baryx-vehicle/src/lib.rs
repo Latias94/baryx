@@ -115,6 +115,12 @@
 
 extern crate alloc;
 
+mod air_control;
+mod feedback;
+mod surface;
+pub use air_control::*;
+pub use feedback::*;
+pub use surface::*;
 mod callbacks;
 mod constraint;
 mod controller;

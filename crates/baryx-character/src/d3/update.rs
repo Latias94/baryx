@@ -307,12 +307,35 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         self.validate_proxy(query)?;
         validate_peers_3d(peers)?;
         self.sync_from_shared();
-        let cfg = self.state.tuning(self.static_cfg);
-        let shape = &self.profiles[self.state.profile.0 as usize].shape;
+        let (state, rotation) = self.solve_motion(
+            (self.state, self.rotation),
+            dt,
+            gravity,
+            settings,
+            query,
+            peers,
+            listener,
+        )?;
+        self.commit_motion(state, rotation, query, commands)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn solve_motion(
+        &mut self,
+        (state, rotation): (Runtime<Vec3, P>, Quat),
+        dt: f32,
+        gravity: Vec3,
+        settings: CharacterUpdateSettings3d,
+        query: &QueryView3d<'_, P>,
+        peers: &[CharacterPeer3d<'_, P>],
+        listener: &mut impl CharacterContactListener<Vec3, P>,
+    ) -> Result<(Runtime<Vec3, P>, Quat)> {
+        let cfg = state.tuning(self.static_cfg);
+        let shape = &self.profiles[state.profile.0 as usize].shape;
         let mut scene = self.query_scratch.bind(
             query,
             shape,
-            self.rotation,
+            rotation,
             cfg.shape_offset,
             self.filter,
             self.back_face_mode,
@@ -323,7 +346,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         );
         let state = motion::step(
             cfg,
-            self.state,
+            state,
             &mut self.active_contacts,
             dt,
             gravity,
@@ -333,6 +356,16 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             &mut self.scratch,
         )?;
         let rotation = scene.rotation;
+        Ok((state, rotation))
+    }
+
+    pub(super) fn commit_motion(
+        &mut self,
+        state: Runtime<Vec3, P>,
+        rotation: Quat,
+        query: &QueryView3d<'_, P>,
+        commands: &mut CommandBuffer3d<P>,
+    ) -> Result {
         for push in &self.scratch.pushes {
             commands.push(
                 push.body,

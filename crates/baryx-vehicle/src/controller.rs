@@ -670,6 +670,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                 predict: false,
                 wheel_index: 0,
                 chassis_mobility: mass,
+                surfaces: desc.surface_table.as_deref(),
                 rubble_mass_ratio_threshold: desc.rubble_mass_ratio_threshold,
                 friction_combiner,
                 filter: QueryFilter3d {
@@ -847,7 +848,17 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                 dt,
             )?;
             wake |= contact_controls_changed(&frame, &previous, n);
-            wake |= apply_chassis_assists(world, self.chassis, pose, vertical, desc, mass, dt)?;
+            let (loads, assist_wake) = compute_chassis_assists(
+                world,
+                self.chassis,
+                pose,
+                vertical,
+                desc,
+                &mut frame,
+                input,
+            )?;
+            loads.apply(world, self.chassis)?;
+            wake |= assist_wake;
 
             frame.prepared_tick = Some(tick);
             validate_frame_finiteness(&frame, n, dt)?;
@@ -1104,6 +1115,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                 predict: false,
                 wheel_index: 0,
                 chassis_mobility: mass,
+                surfaces: desc.surface_table.as_deref(),
                 rubble_mass_ratio_threshold: desc.rubble_mass_ratio_threshold,
                 friction_combiner: self.friction_combiner.as_deref(),
                 filter: QueryFilter3d {
@@ -1160,8 +1172,18 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                 dt,
             )?;
             wake |= contact_controls_changed(frame, &previous, n);
-            let (assists, assist_wake) =
-                compute_chassis_assists(query, self.chassis, pose, vertical, desc, mass, dt)?;
+            let (assists, assist_wake) = compute_chassis_assists(
+                query,
+                self.chassis,
+                pose,
+                vertical,
+                desc,
+                frame,
+                match drive {
+                    Drive::Car(input) => input,
+                    _ => VehicleInput::default(),
+                },
+            )?;
             wake |= assist_wake;
             frame.prepared_tick = Some(tick);
             validate_frame_finiteness(frame, n, dt)?;
@@ -1551,12 +1573,18 @@ fn compute_chassis_assists<P: WorldPos3>(
     pose: BodyPose3d<P>,
     vertical: Vec3,
     desc: &VehicleDesc3d,
-    mass: Mobility,
-    dt: f32,
+    frame: &mut Frame<P>,
+    input: VehicleInput,
 ) -> Result<(ChassisAssistLoads<P>, bool)> {
+    let mass = frame.setup.chassis;
+    let dt = frame.setup.dt;
+    let air = desc.air_control.enabled
+        && !frame.wheels[..desc.wheels.len()]
+            .iter()
+            .any(|w| w.grounded && w.suspension_force > 0.);
     let aero_on = desc.aero.is_enabled();
     let sr_on = desc.self_righting.is_enabled();
-    if !aero_on && !sr_on {
+    if !aero_on && !sr_on && !air && desc.surface_table.is_none() {
         return Ok((ChassisAssistLoads::none(), false));
     }
     let (lin_vel, ang_vel) = world
@@ -1631,21 +1659,14 @@ fn compute_chassis_assists<P: WorldPos3>(
             }
         }
     }
+    loads.drag = crate::surface::resistance(desc, frame, lin_vel, vertical, loads.drag)?;
+    if air {
+        let torque = desc.air_control.torque(input, pose.q, mass, ang_vel, dt)?;
+        wake |= torque != Vec3::ZERO;
+        loads.self_righting_torque += torque;
+        finite(loads.self_righting_torque.is_finite())?;
+    }
     Ok((loads, wake))
-}
-
-fn apply_chassis_assists<P: WorldPos3>(
-    world: &mut World3dCore<P>,
-    chassis: BodyId,
-    pose: BodyPose3d<P>,
-    vertical: Vec3,
-    desc: &VehicleDesc3d,
-    mass: Mobility,
-    dt: f32,
-) -> Result<bool> {
-    let (loads, wake) = compute_chassis_assists(world, chassis, pose, vertical, desc, mass, dt)?;
-    loads.apply(world, chassis)?;
-    Ok(wake)
 }
 
 fn check_mobility<P: WorldPos3>(

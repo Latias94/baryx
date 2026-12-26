@@ -1,0 +1,136 @@
+use crate::{Result, VehicleDesc3d, finite, require, state::Frame};
+use alloc::vec::Vec;
+use baryx_foundation::{
+    hash::CanonicalHasher,
+    math::{Vec3, max_f32, min_f64},
+};
+
+/// Tire and feedback response for a terrain cell or a shape's low 32 user-data bits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VehicleSurface3d {
+    /// Lookup key.
+    pub material_id: u32,
+    /// Multiplier on forward grip.
+    pub longitudinal_grip: f32,
+    /// Multiplier on side grip.
+    pub lateral_grip: f32,
+    /// Rolling force divided by normal load.
+    pub rolling_resistance: f32,
+    /// Per-wheel tangential drag in N s/m.
+    pub viscous_drag: f32,
+    /// Additional suspension extension in meters.
+    pub sinkage: f32,
+    /// Application effect selector.
+    pub effect_id: u32,
+}
+impl Default for VehicleSurface3d {
+    fn default() -> Self {
+        Self {
+            material_id: 0,
+            longitudinal_grip: 1.,
+            lateral_grip: 1.,
+            rolling_resistance: 0.,
+            viscous_drag: 0.,
+            sinkage: 0.,
+            effect_id: 0,
+        }
+    }
+}
+impl VehicleSurface3d {
+    fn coefficients(self) -> [f32; 5] {
+        [
+            self.longitudinal_grip,
+            self.lateral_grip,
+            self.rolling_resistance,
+            self.viscous_drag,
+            self.sinkage,
+        ]
+    }
+}
+/// Immutable sorted table. Share via the descriptor's Arc across controllers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VehicleSurfaceTable3d {
+    entries: Vec<VehicleSurface3d>,
+    fallback: VehicleSurface3d,
+}
+impl VehicleSurfaceTable3d {
+    /// Validate once, rejecting duplicate material IDs and negative coefficients.
+    pub fn new(mut entries: Vec<VehicleSurface3d>, fallback: VehicleSurface3d) -> Result<Self> {
+        for s in entries.iter().chain([&fallback]) {
+            let c = s.coefficients();
+            finite(c.into_iter().all(f32::is_finite))?;
+            require(c.into_iter().all(|x| x >= 0.))?;
+        }
+        entries.sort_unstable_by_key(|s| s.material_id);
+        require(
+            entries
+                .windows(2)
+                .all(|w| w[0].material_id != w[1].material_id),
+        )?;
+        Ok(Self { entries, fallback })
+    }
+    /// Resolve an unknown material to the fallback coefficients and effect.
+    pub fn lookup(&self, id: u32) -> VehicleSurface3d {
+        self.entries
+            .binary_search_by_key(&id, |s| s.material_id)
+            .map_or(self.fallback, |i| self.entries[i])
+    }
+    pub(crate) fn fingerprint(&self, h: &mut CanonicalHasher) -> Result {
+        h.push_u64(self.entries.len() as u64);
+        for s in self.entries.iter().chain([&self.fallback]) {
+            h.push_u32(s.material_id);
+            h.push_u32(s.effect_id);
+            for c in s.coefficients() {
+                h.push_f32(c)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Combine all loaded wheels before clamping the chassis impulse. The same
+/// fraction of rolling speed is removed from wheel spin and chassis motion.
+pub(crate) fn resistance<P>(
+    desc: &VehicleDesc3d,
+    frame: &mut Frame<P>,
+    velocity: Vec3,
+    vertical: Vec3,
+    aero: Vec3,
+) -> Result<Vec3> {
+    let Some(table) = &desc.surface_table else {
+        return Ok(aero);
+    };
+    let mass = frame.setup.chassis.linear;
+    let inv = f64::from(max_f32(mass.x, max_f32(mass.y, mass.z)));
+    let dt = f64::from(frame.setup.dt);
+    let tangent = velocity - vertical * velocity.dot(vertical);
+    let speed = f64::from(tangent.length());
+    let mut force = 0.;
+    for (d, w) in desc.wheels.iter().zip(&mut frame.wheels) {
+        if !w.grounded || w.suspension_force <= 0. {
+            continue;
+        }
+        let s = table.lookup(w.material_id);
+        let rolling = f64::from(w.suspension_force) * f64::from(s.rolling_resistance);
+        let drag = f64::from(s.viscous_drag);
+        force += rolling + speed * drag;
+        let omega = f64::from(w.angular_velocity.abs());
+        if omega > 0. && (rolling > 0. || drag > 0.) {
+            let radius = f64::from(d.radius);
+            let decel = (rolling + omega * radius * drag) * radius * dt / f64::from(d.inertia);
+            w.angular_velocity *= (1. - min_f64(1., decel / omega)) as f32;
+        }
+    }
+    if speed == 0. || force == 0. || inv == 0. {
+        return Ok(aero);
+    }
+    // Aero already consumes part of the stopping impulse.
+    let available = 1. / (inv * dt) - f64::from(aero.length()) / f64::from(velocity.length());
+    if available <= 0. {
+        return Ok(aero);
+    }
+    let k = min_f64(force / speed, available * 0.999999);
+    let drag = aero - tangent * (k as f32);
+    finite(drag.length_squared().is_finite())?;
+    Ok(drag)
+}

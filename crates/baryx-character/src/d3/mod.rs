@@ -3,7 +3,11 @@
 mod actions;
 mod controller;
 mod geometry;
+mod peer_batch;
+mod root_motion;
 mod scene;
+pub use peer_batch::*;
+pub use root_motion::*;
 mod shared;
 mod update;
 

@@ -680,6 +680,12 @@ impl Default for SteeringSettings {
 /// Inputs for one fixed vehicle tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct VehicleInput {
+    /// Airborne local X command, saturated to [-1,1].
+    pub air_pitch: f32,
+    /// Airborne local Z command, saturated to [-1,1].
+    pub air_roll: f32,
+    /// Airborne local Y command, saturated to [-1,1].
+    pub air_yaw: f32,
     /// Throttle in [0, 1], or [-1, 1] with automatic reverse and no gear selection.
     pub throttle: f32,
     /// Service brake pedal in [0, 1].
@@ -697,9 +703,17 @@ pub struct VehicleInput {
 impl VehicleInput {
     pub(crate) fn validate(self, transmission: &TransmissionSettings) -> Result {
         finite(
-            [self.throttle, self.brake, self.handbrake, self.steer]
-                .into_iter()
-                .all(f32::is_finite),
+            [
+                self.throttle,
+                self.brake,
+                self.handbrake,
+                self.steer,
+                self.air_pitch,
+                self.air_roll,
+                self.air_yaw,
+            ]
+            .into_iter()
+            .all(f32::is_finite),
         )?;
         require(
             (self.throttle >= 0. || (transmission.auto_reverse && self.gear.is_none()))
@@ -721,6 +735,10 @@ impl VehicleInput {
 /// Configuration for one chassis. Descriptor order is the contact solve order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VehicleDesc3d {
+    /// Shared immutable terrain responses. None retains the original tire model.
+    pub surface_table: Option<alloc::sync::Arc<crate::VehicleSurfaceTable3d>>,
+    /// Optional airborne control, disabled by default.
+    pub air_control: crate::AirControl3d,
     /// Maximum torque bias between carriers.
     pub center_bias_ratio: f32,
     /// Minimum cosine against gravity up.
@@ -780,6 +798,8 @@ impl VehicleDesc3d {
             probe_filter: CollisionFilter::ALL,
             aero: AeroSettings::default(),
             self_righting: SelfRightingSettings::default(),
+            surface_table: None,
+            air_control: Default::default(),
             rubble_mass_ratio_threshold: 0.0,
             min_solver_substeps: 0,
             max_wheel_impulse: None,
@@ -861,6 +881,7 @@ impl VehicleDesc3d {
         finite(total_share.is_finite())?;
         self.aero.validate()?;
         self.self_righting.validate()?;
+        self.air_control.validate()?;
         nonnegative(&[self.rubble_mass_ratio_threshold])?;
         require(self.min_solver_substeps <= 64)?;
         if let Some(limit) = self.max_wheel_impulse {
@@ -945,6 +966,14 @@ impl VehicleDesc3d {
     pub(crate) fn fingerprint(&self, chassis: BodyId) -> Result<[u8; 32]> {
         let mut h = CanonicalHasher::new("baryx.vehicle.config.v1");
         h.push_u64(chassis.raw());
+        h.push_u32(self.air_control.enabled.into());
+        for x in self.air_control.values() {
+            h.push_f32(x)?;
+        }
+        h.push_u32(self.surface_table.is_some().into());
+        if let Some(table) = &self.surface_table {
+            table.fingerprint(&mut h)?;
+        }
         h.push_u32(self.probe_skip_ticks.into());
         h.push_u32(self.gravity_override.is_some().into());
         h.push_vec3(self.gravity_override.unwrap_or_default())?;

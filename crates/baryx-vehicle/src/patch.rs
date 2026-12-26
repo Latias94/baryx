@@ -41,6 +41,7 @@ pub(crate) struct ProbeContext<'a, P: WorldPos3> {
     pub wheel_index: usize,
     pub chassis_mobility: Mobility,
     pub rubble_mass_ratio_threshold: f32,
+    pub surfaces: Option<&'a crate::VehicleSurfaceTable3d>,
     pub friction_combiner: Option<&'a dyn FrictionCombiner>,
 }
 
@@ -284,6 +285,11 @@ impl Probe {
         let old = *wheel;
         let suspension = desc.suspension;
         *wheel = WheelState3d {
+            was_grounded: old.grounded,
+            was_slipping: crate::feedback::slipping(&old),
+            was_bottomed: crate::feedback::bottomed(&old, desc),
+            material_id: if old.grounded { old.material_id } else { 0 },
+            effect_id: if old.grounded { old.effect_id } else { 0 },
             suspension_length: suspension.max_length,
             angular_velocity: old.angular_velocity,
             spin_angle: old.spin_angle,
@@ -343,7 +349,14 @@ impl Probe {
         }
         let right = normal.cross(forward).normalize_or_zero();
         require(forward != Vec3::ZERO && right != Vec3::ZERO)?;
-        let compression = suspension.rest_length - hit.length;
+        let id = shape_material(world, hit.shape_id, hit.subshape_id);
+        let surface = context.surfaces.map(|s| s.lookup(id)).unwrap_or_default();
+        let length = hit.length + surface.sinkage;
+        finite(length.is_finite())?;
+        if length > suspension.max_length {
+            return Ok((Corner::default(), CornerExt::default(), Vec2::ZERO));
+        }
+        let compression = suspension.rest_length - length;
         require(compression <= MAX_COMPRESSION)?;
         let force_point = desc
             .force_point
@@ -368,7 +381,7 @@ impl Probe {
                 ground_friction: road_friction,
                 ground_body: hit.body,
                 ground_shape: hit.shape_id,
-                ground_material_id: shape_material(world, hit.shape_id, hit.subshape_id),
+                ground_material_id: id as u16,
                 subshape_id: hit.subshape_id,
             };
             let (comb_long, comb_lat) = combiner.combine(&contact);
@@ -410,9 +423,14 @@ impl Probe {
         wheel.shape_id = Some(hit.shape_id);
         wheel.subshape_id = hit.subshape_id;
         wheel.friction = wheel_friction;
-        wheel.grip = grip;
-        wheel.suspension_length =
-            clamp_f32(hit.length, suspension.min_length, suspension.max_length);
+        wheel.material_id = id;
+        wheel.effect_id = surface.effect_id;
+        wheel.grip = [
+            grip[0] * surface.longitudinal_grip,
+            grip[1] * surface.lateral_grip,
+        ];
+        finite(wheel.grip.iter().all(|g| g.is_finite()))?;
+        wheel.suspension_length = clamp_f32(length, suspension.min_length, suspension.max_length);
         wheel.compression = max_zero_f32(compression);
         let mut c = Corner {
             arm: force_point.sub_to_f32(context.com),
@@ -424,7 +442,7 @@ impl Probe {
             stiffness: rates.stiffness,
             bump: rates.bump,
             rebound: rates.rebound,
-            stop: suspension.min_length - hit.length,
+            stop: suspension.min_length - length,
             ..Default::default()
         };
         let mut ext = CornerExt::default();
@@ -485,18 +503,22 @@ impl Probe {
         Ok((c, ext, Vec2::new(v_long, v_lat)))
     }
 }
-fn shape_material<P: WorldPos3>(world: &World3dCore<P>, id: ShapeId, subshape: u32) -> u16 {
+pub(crate) fn shape_material<P: WorldPos3>(
+    world: &World3dCore<P>,
+    id: ShapeId,
+    subshape: u32,
+) -> u32 {
     let Some(desc) = world.shape(id) else {
         return 0;
     };
     match desc.shape.baked() {
         Shape3d::Voxels(grid) => grid
             .decode_subshape_id(subshape)
-            .map_or(0, |(x, y, z, _, _)| grid.cell_material(x, y, z)),
+            .map_or(0, |(x, y, z, _, _)| u32::from(grid.cell_material(x, y, z))),
         Shape3d::HeightField(grid) => grid
             .decode_subshape_id(subshape)
-            .map_or(0, |(x, z, _)| grid.cell_material(x, z)),
-        _ => 0,
+            .map_or(0, |(x, z, _)| u32::from(grid.cell_material(x, z))),
+        _ => desc.user_data as u32,
     }
 }
 fn combined<P: WorldPos3>(world: &World3dCore<P>, id: ShapeId, tire: f32) -> Result<f32> {
