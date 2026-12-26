@@ -209,6 +209,7 @@ pub fn fuzz_baryxrec_decode(data: &[u8]) {
     let limits = RecordingLimits {
         max_frames: 4096,
         max_total_bytes: 2 << 20,
+        max_command_bytes: 256 << 10,
         binary_limits: BinaryLimits {
             max_total_bytes: 1 << 20,
             ..BinaryLimits::default()

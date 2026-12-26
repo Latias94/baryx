@@ -1387,6 +1387,7 @@ mod d3_parity {
         };
 
         let baseline = run_scenario(SimdMode::Scalar4, 1, true);
+        #[allow(unused_mut)]
         let mut modes = vec![SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto];
         #[cfg(target_arch = "x86_64")]
         modes.push(SimdMode::Avx2);

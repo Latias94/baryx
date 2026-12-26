@@ -62,6 +62,7 @@ jobs:
             .
             tools/solver-lab
             bench
+            fuzz
 
       - name: Check boundaries and publication plan
         run: |
@@ -100,6 +101,7 @@ jobs:
         run: |
           cargo nextest run --locked --manifest-path tools/solver-lab/Cargo.toml --config-file .config/nextest.toml --profile ci
           cargo check --locked --manifest-path bench/Cargo.toml --all-targets --all-features
+          cargo check --locked --manifest-path fuzz/Cargo.toml --all-targets
           cargo test --locked --manifest-path website/wasm-demo/Cargo.toml --lib
 
   wasm:
@@ -185,41 +187,58 @@ jobs:
         with:
           tool: wasmtime
 
-      - name: Test verim natively
-        run: cargo test --locked -p verim --all-features
+      - name: Test verim natively (debug and release)
+        run: |
+          cargo test --locked -p verim --all-features
+          cargo test --locked --release -p verim --all-features
 
-      - name: Verify native vs Wasm128 bit-exact parity digests
+      - name: Verify native vs Wasm128 bit-exact parity digests (debug and release)
         shell: bash
         run: |
           set -euo pipefail
           EXPECTED_F32="0x3c70ddd09aecfda7"
           EXPECTED_F64="0xaa2e6373e1605cbe"
 
-          native_out="$(cargo run --locked -p verim --example verim_simd_parity)"
-          echo "=== Native (${{ matrix.os }}) ==="
-          echo "$native_out"
-          native_f32="$(printf '%s\n' "$native_out" | awk -F= '/^parity_f32=/{print $2}')"
-          native_f64="$(printf '%s\n' "$native_out" | awk -F= '/^parity_f64=/{print $2}')"
+          verify_profile() {
+            local label="$1"
+            shift
 
-          wasm_out="$(
-            RUSTFLAGS="-C target-feature=+simd128" \
-            CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime \
-            cargo run --locked --target wasm32-wasip1 -p verim --example verim_simd_parity
-          )"
-          echo "=== Wasm128 via wasmtime (${{ matrix.os }}) ==="
-          echo "$wasm_out"
-          wasm_f32="$(printf '%s\n' "$wasm_out" | awk -F= '/^parity_f32=/{print $2}')"
-          wasm_f64="$(printf '%s\n' "$wasm_out" | awk -F= '/^parity_f64=/{print $2}')"
+            local native_out native_f32 native_f64 wasm_out wasm_f32 wasm_f64
+            native_out="$(cargo run --locked "$@" -p verim --example verim_simd_parity)"
+            echo "=== Native (${{ matrix.os }}, ${label}) ==="
+            echo "$native_out"
+            native_f32="$(printf '%s\n' "$native_out" | awk -F= '/^parity_f32=/{print $2}')"
+            native_f64="$(printf '%s\n' "$native_out" | awk -F= '/^parity_f64=/{print $2}')"
 
-          if [ "$native_f32" != "$EXPECTED_F32" ] || [ "$wasm_f32" != "$EXPECTED_F32" ]; then
-            echo "ERROR: parity_f32 mismatch: expected=$EXPECTED_F32 native=$native_f32 wasm128=$wasm_f32" >&2
-            exit 1
-          fi
-          if [ "$native_f64" != "$EXPECTED_F64" ] || [ "$wasm_f64" != "$EXPECTED_F64" ]; then
-            echo "ERROR: parity_f64 mismatch: expected=$EXPECTED_F64 native=$native_f64 wasm128=$wasm_f64" >&2
-            exit 1
-          fi
-          echo "OK: native == Wasm128 == reference (f32=$native_f32, f64=$native_f64)"
+            wasm_out="$(
+              RUSTFLAGS="-C target-feature=+simd128" \
+              CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime \
+              cargo run --locked "$@" --target wasm32-wasip1 -p verim --example verim_simd_parity
+            )"
+            echo "=== Wasm128 via wasmtime (${{ matrix.os }}, ${label}) ==="
+            echo "$wasm_out"
+            wasm_f32="$(printf '%s\n' "$wasm_out" | awk -F= '/^parity_f32=/{print $2}')"
+            wasm_f64="$(printf '%s\n' "$wasm_out" | awk -F= '/^parity_f64=/{print $2}')"
+
+            if [ "$native_f32" != "$EXPECTED_F32" ] || [ "$wasm_f32" != "$EXPECTED_F32" ]; then
+              echo "ERROR (${label}): parity_f32 mismatch: expected=$EXPECTED_F32 native=$native_f32 wasm128=$wasm_f32" >&2
+              exit 1
+            fi
+            if [ "$native_f64" != "$EXPECTED_F64" ] || [ "$wasm_f64" != "$EXPECTED_F64" ]; then
+              echo "ERROR (${label}): parity_f64 mismatch: expected=$EXPECTED_F64 native=$native_f64 wasm128=$wasm_f64" >&2
+              exit 1
+            fi
+            echo "OK (${label}): native == Wasm128 == reference (f32=$native_f32, f64=$native_f64)"
+          }
+
+          verify_profile debug
+          verify_profile release --release
+
+      - name: Test verim release contracts on Wasm128 via wasmtime
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
+        run: cargo test --locked --release --target wasm32-wasip1 -p verim --test contracts
 
   msrv:
     name: MSRV (verim 1.85, workspace 1.88)

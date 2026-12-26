@@ -33,6 +33,52 @@ struct Baryx<W> {
     shapes: Vec<(ShapeId, u32)>,
     scratch: Vec<ShapeId>,
     scheduler: Box<dyn TaskScheduler>,
+    profile_enabled: bool,
+    step_idx: u64,
+}
+fn profile_clock() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos() as u64
+}
+trait ProfileHook {
+    fn enable_profile(&mut self) {}
+    fn log_profile(&self, _step: u64) {}
+}
+impl ProfileHook for World2d {}
+impl ProfileHook for World3d {
+    fn enable_profile(&mut self) {
+        self.set_profile_clock(Some(profile_clock));
+    }
+    fn log_profile(&self, step: u64) {
+        let p = self.step_profile();
+        let total_ns: u64 = p.nanos.iter().sum();
+        if total_ns >= 30_000_000 || step == 60 || step == 100 || step == 179 {
+            eprintln!(
+                "[BARYX_PROFILE step={step} total_ms={:.3} cand={} tight={} active={} splits={} links={} ovf={} reused={}] publish={:.3} narrow={:.3} merge={:.3} graph={:.3} prep={:.3} solve={:.3} store={:.3} fin={:.3} repub={:.3} ev={:.3}",
+                total_ns as f64 / 1e6,
+                p.candidates,
+                p.tight,
+                p.active,
+                p.splits,
+                p.links,
+                p.overflow,
+                p.reused_solver_plan,
+                p.nanos[0] as f64 / 1e6,
+                p.nanos[1] as f64 / 1e6,
+                p.nanos[2] as f64 / 1e6,
+                p.nanos[3] as f64 / 1e6,
+                p.nanos[4] as f64 / 1e6,
+                p.nanos[5] as f64 / 1e6,
+                p.nanos[6] as f64 / 1e6,
+                p.nanos[7] as f64 / 1e6,
+                p.nanos[8] as f64 / 1e6,
+                p.nanos[9] as f64 / 1e6,
+            );
+        }
+    }
 }
 fn vec3([x, y, z]: [f32; 3]) -> Vec3 {
     Vec3::new(x, y, z)
@@ -101,12 +147,19 @@ macro_rules! dimension {
                     enable_sleeping: f.sleeping > 0,
                     ..Default::default()
                 };
+                let profile_enabled = std::env::var_os("BARYX_PROFILE").is_some();
+                let mut world = <$world>::try_with_config($vec([0., f.gravity, 0.]), config)?;
+                if profile_enabled {
+                    world.enable_profile();
+                }
                 let mut this = Self {
-                    world: <$world>::try_with_config($vec([0., f.gravity, 0.]), config)?,
+                    world,
                     ids: Vec::with_capacity(f.body_count as usize),
                     shapes: Vec::new(),
                     scratch: Vec::with_capacity(4096),
                     scheduler,
+                    profile_enabled,
+                    step_idx: 0,
                 };
                 for d in f.bodies() {
                     let id = this.add(d)?;
@@ -158,6 +211,10 @@ macro_rules! dimension {
         impl Engine for Baryx<$world> {
             fn step(&mut self, dt: f32) -> Result {
                 self.world.$step(dt, self.scheduler.as_ref())?;
+                self.step_idx += 1;
+                if self.profile_enabled {
+                    self.world.log_profile(self.step_idx);
+                }
                 if !self.world.events().quarantined.is_empty() {
                     return Err("body quarantined".into());
                 }
