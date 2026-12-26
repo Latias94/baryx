@@ -361,9 +361,8 @@ impl<P: WorldPos3> Solver<P> {
                 if let Pin::Fixed(p) = f.pins[i] {
                     f.x[i] = p;
                     f.velocity[i] = Vec3::ZERO;
-                } else if has_weight_map {
-                    let gs = a.weight_map.as_ref().unwrap().gravity_scale
-                        [base_vertex(i, base_n, &f.split_parent)];
+                } else if let Some(wm) = a.weight_map.as_ref() {
+                    let gs = wm.gravity_scale[base_vertex(i, base_n, &f.split_parent)];
                     f.velocity[i] += g_accel_sub * (gs * h);
                 } else {
                     f.velocity[i] += g_accel_sub * h;
@@ -389,9 +388,9 @@ impl<P: WorldPos3> Solver<P> {
                     if !f.local_frame_active && !has_weight_map && !has_wind_zones && !f.split_dirty
                     {
                         // Unweighted world-space face path.
-                        apply_face_aerodynamics_v03(a, c, f, &self.weights, h);
+                        apply_face_aerodynamics_world_fast(a, c, f, &self.weights, h);
                     } else {
-                        apply_face_aerodynamics_v04(a, c, f, &self.weights, &air, h);
+                        apply_face_aerodynamics_general(a, c, f, &self.weights, &air, h);
                     }
                 }
                 if c.pressure > 0.0 {
@@ -404,9 +403,9 @@ impl<P: WorldPos3> Solver<P> {
                 && (f.wind != Vec3::ZERO || has_wind_zones || f.local_frame_active)
             {
                 if !f.local_frame_active && !has_weight_map && !has_wind_zones {
-                    apply_particle_wind_v03(f, &self.weights, c, h);
+                    apply_particle_wind_world_fast(f, &self.weights, c, h);
                 } else {
-                    apply_particle_wind_v04(a, f, &self.weights, c, &air, h);
+                    apply_particle_wind_general(a, f, &self.weights, c, &air, h);
                 }
             }
 
@@ -425,20 +424,19 @@ impl<P: WorldPos3> Solver<P> {
             }
 
             // Implicit unconditional velocity damping + position prediction + rod orientation integration.
-            if !has_weight_map {
-                let damp = 1.0 / (1.0 + c.damping * h);
+            if let Some(wm) = a.weight_map.as_ref() {
                 for i in 0..active_n {
                     if !matches!(f.pins[i], Pin::Fixed(_)) {
+                        let bi = base_vertex(i, base_n, &f.split_parent);
+                        let damp = 1.0 / (1.0 + c.damping * wm.damping[bi] * h);
                         f.velocity[i] = (f.velocity[i] * damp).flush_subnormal();
                         f.x[i] += f.velocity[i] * h;
                     }
                 }
             } else {
-                let wm = a.weight_map.as_ref().unwrap();
+                let damp = 1.0 / (1.0 + c.damping * h);
                 for i in 0..active_n {
                     if !matches!(f.pins[i], Pin::Fixed(_)) {
-                        let bi = base_vertex(i, base_n, &f.split_parent);
-                        let damp = 1.0 / (1.0 + c.damping * wm.damping[bi] * h);
                         f.velocity[i] = (f.velocity[i] * damp).flush_subnormal();
                         f.x[i] += f.velocity[i] * h;
                     }
@@ -1263,8 +1261,8 @@ fn apply_anim_drive_damping<P>(
     }
 }
 
-/// World-space face aerodynamics without local drivers.
-fn apply_face_aerodynamics_v03<P>(
+/// World-space face aerodynamics fast path without local drivers or weight maps.
+fn apply_face_aerodynamics_world_fast<P>(
     a: &SoftBodyAsset3d,
     c: SoftBodyConfig3d,
     f: &mut Frame<P>,
@@ -1409,9 +1407,9 @@ fn apply_rod_drag<P>(
     }
 }
 
-/// v0.4 per-face aerodynamics supporting local reference frames, wind zones, induced wind,
+/// General per-face aerodynamics supporting local reference frames, wind zones, induced wind,
 /// per-vertex drag/lift weight maps, and split-vertex faces.
-fn apply_face_aerodynamics_v04<P: WorldPos3>(
+fn apply_face_aerodynamics_general<P: WorldPos3>(
     a: &SoftBodyAsset3d,
     c: SoftBodyConfig3d,
     f: &mut Frame<P>,
@@ -1509,8 +1507,8 @@ fn apply_face_aerodynamics_v04<P: WorldPos3>(
     }
 }
 
-/// Passive particle wind drag fallback for faceless 1D chains / point clouds (exact v0.3).
-fn apply_particle_wind_v03<P>(f: &mut Frame<P>, w: &[f32], c: SoftBodyConfig3d, h: f32) {
+/// World-space particle wind drag fast path for faceless 1D chains and point clouds.
+fn apply_particle_wind_world_fast<P>(f: &mut Frame<P>, w: &[f32], c: SoftBodyConfig3d, h: f32) {
     let k = max_f32(0.0, c.aerodynamic_drag * c.air_density * 0.1);
     if k <= 0.0 {
         return;
@@ -1528,8 +1526,9 @@ fn apply_particle_wind_v03<P>(f: &mut Frame<P>, w: &[f32], c: SoftBodyConfig3d, 
     }
 }
 
-/// Passive particle wind drag for unstructured point clouds with wind zones & weight map.
-fn apply_particle_wind_v04<P: WorldPos3>(
+/// General particle wind drag for unstructured point clouds with local frames, wind zones,
+/// and per-vertex weight maps.
+fn apply_particle_wind_general<P: WorldPos3>(
     a: &SoftBodyAsset3d,
     f: &mut Frame<P>,
     w: &[f32],
@@ -1713,7 +1712,7 @@ mod tests {
         assert!(mark_edge_torn(&a, &mut torn, 0));
         for (asset, f) in [(&a, &mut torn), (&reference, &mut expected)] {
             f.wind = Vec3::ONE;
-            apply_face_aerodynamics_v03(asset, c, f, &asset.weights, 0.01);
+            apply_face_aerodynamics_world_fast(asset, c, f, &asset.weights, 0.01);
         }
         assert_eq!(torn.velocity, expected.velocity);
         assert!(torn.velocity.iter().any(|&v| v != Vec3::ZERO));

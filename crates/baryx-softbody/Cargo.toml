@@ -7,7 +7,10 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/baryx-softbody"
-description = "Deterministic pure-Rust XPBD cloth and volumetric soft-body extension with two-way rigid coupling for Baryx."
+description = "Deterministic XPBD cloth, Cosserat hair, and Neo-Hookean tetrahedral soft-body physics with local-space framing, tearing, and two-way rigid coupling."
+readme = "README.md"
+keywords = ["physics", "gamedev", "cloth", "softbody", "no-std"]
+categories = ["game-engines", "simulation", "no-std"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -22,6 +25,24 @@ std = [
     "baryx-3d/std",
 ]
 f64-world = ["baryx-3d/f64-world"]
+glam = [
+    "baryx-foundation/glam",
+    "baryx-core/glam",
+    "baryx-geom3d/glam",
+    "baryx-3d/glam",
+]
+bytemuck = [
+    "baryx-foundation/bytemuck",
+    "baryx-core/bytemuck",
+    "baryx-geom3d/bytemuck",
+    "baryx-3d/bytemuck",
+]
+serde = [
+    "baryx-foundation/serde",
+    "baryx-core/serde",
+    "baryx-geom3d/serde",
+    "baryx-3d/serde",
+]
 
 [dependencies]
 baryx-foundation = { workspace = true }

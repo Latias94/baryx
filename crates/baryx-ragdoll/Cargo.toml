@@ -7,7 +7,10 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/baryx-ragdoll"
-description = "Composable deterministic 3D multi-body ragdoll, active pose drive, and articulation bridge built on Baryx public seams."
+description = "Deterministic 3D pooled and articulated ragdolls with dual-space PhysicsControl, hit reactions, limb detachment, and closed-loop joints."
+readme = "README.md"
+keywords = ["physics", "gamedev", "ragdoll", "deterministic", "no-std"]
+categories = ["game-engines", "simulation", "no-std"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -23,6 +26,24 @@ std = [
 ]
 f64-world = ["baryx-3d/f64-world"]
 articulation = ["baryx-3d/articulation"]
+glam = [
+    "baryx-foundation/glam",
+    "baryx-core/glam",
+    "baryx-geom3d/glam",
+    "baryx-3d/glam",
+]
+bytemuck = [
+    "baryx-foundation/bytemuck",
+    "baryx-core/bytemuck",
+    "baryx-geom3d/bytemuck",
+    "baryx-3d/bytemuck",
+]
+serde = [
+    "baryx-foundation/serde",
+    "baryx-core/serde",
+    "baryx-geom3d/serde",
+    "baryx-3d/serde",
+]
 
 [dependencies]
 baryx-foundation = { workspace = true }

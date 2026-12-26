@@ -557,7 +557,7 @@ pub(crate) fn refresh_velocity<V: Vector, P: Position<V>>(
     Ok(())
 }
 
-/// Refreshes active contacts and ground support without moving the character (`P1-7`).
+/// Refreshes active contacts and ground support without moving the character.
 pub(crate) fn refresh_contacts<V: Vector, P: Position<V>, S: Scene<V, P>>(
     cfg: Tuning<V>,
     state: &mut Runtime<V, P>,

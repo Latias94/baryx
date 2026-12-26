@@ -1,39 +1,77 @@
-//! Pool, animate and simulate jointed characters in a `baryx-3d` world.
+//! Pool, animate, and simulate jointed characters in a `baryx-3d` world.
 //!
-//! Use this extension for animation handoffs, passive falls or active pose tracking.
-//! [RagdollAsset3d] stores a parent-first hierarchy. Parking a pooled instance retains
-//! its bodies and handles. Reuse pose buffers for steady-state readback. The world
-//! snapshot captures occupancy, drive mode and cached targets for deterministic replay.
+//! Use this extension for animation handoffs, passive falls, dual-space `PhysicsControl`
+//! active ragdolls, localized hit reactions, partial limb simulation, limb detachment, and
+//! closed-loop attachments. [`RagdollAsset3d`] stores a parent-first hierarchy with optional
+//! mass stabilization ([`RagdollAsset3d::stabilized`]), topological constraint priorities
+//! ([`RagdollAsset3d::calculate_constraint_priorities`]), and separation-based overlap
+//! filtering ([`RagdollAsset3d::disable_parent_child_collisions_with_separation`]).
 //!
-//! ## Choosing a drive
+//! ## Choosing a backend and drive
 //!
-//! [RagdollMode::ActiveDrive] tracks joint-relative rotations. Supply host balance forces
-//! for an upright pelvis. The `articulation` feature also exposes `ArticulatedRagdoll3d`
-//! with a floating base and reduced-coordinate links. For `f64-world` skinning, subtract
-//! the render origin before narrowing translations.
+//! - [`RagdollPool3d`] manages preallocated maximal-coordinate rigid ragdolls with
+//!   [`RagdollMode::ActiveDrive`], dual-space [`PhysicsControlSettings3d`]
+//!   ([`WorldSpaceControl3d`] + per-bone [`BoneControl3d`]), [`HitReactionBlend3d`]
+//!   relaxation, runtime [`RagdollPool3d::set_subtree_mode`], and
+//!   [`RagdollPool3d::detach_limb`].
+//! - Enabling the `articulation` feature adds `ArticulatedRagdoll3d` with Featherstone
+//!   reduced coordinates, RNEA gravity compensation, damped least-squares IK, and
+//!   closed-loop support via [`ClosedLoopJoint3d`] (`ClosedLoopEndpoint3d::ArticulationLink`
+//!   or [`ClosedLoopEndpoint3d::RigidBody`]).
+//! - For `f64-world` skinning, subtract a nearby render origin before narrowing translations.
 //!
-//! ## Fixed tick
+//! ## Fixed tick and rollback
 //!
-//! Preallocate and register a [RagdollPool3d] before taking rollback snapshots. Use
-//! [RagdollPool3d::step] to publish active targets and advance the world. With multiple
-//! pools call [RagdollPool3d::prepare_step] on each, then step once. The world owns
-//! swing-twist limits and collision exclusions, including during passive simulation.
+//! Preallocate and register a [`RagdollPool3d`] before taking rollback snapshots (extension
+//! schema version `1`). Call [`RagdollPool3d::step`] to publish active targets and advance
+//! the world, or [`RagdollPool3d::prepare_step`] on each active pool followed by one host
+//! world step.
 //!
 //! ```rust
 //! use baryx_3d::{BodyPose3d, PhysicsError, Quat, Vec3, World3d};
-//! use baryx_ragdoll::{RagdollAsset3d, RagdollMode, RagdollPool3d};
+//! use baryx_ragdoll::{
+//!     PhysicsControlSettings3d, RagdollAsset3d, RagdollMode, RagdollPool3d, WorldSpaceControl3d,
+//! };
 //! # fn main() -> Result<(), PhysicsError> {
 //! let mut world = World3d::new();
-//! let asset = RagdollAsset3d::humanoid_preset()?;
+//! let asset = RagdollAsset3d::humanoid_preset()?
+//!     .calculate_constraint_priorities(1)?
+//!     .disable_parent_child_collisions_with_separation(None, 0.01)?;
 //! let origin = BodyPose3d::new(Vec3::Y * 2.0, Quat::IDENTITY);
 //! let mut animation = vec![origin; asset.bones().len()];
 //! asset.write_bind_poses(origin, &mut animation)?;
 //! let mut pool = RagdollPool3d::new(&mut world, asset, 2, origin)?;
-//! let slot = pool.spawn(&mut world, RagdollMode::Dynamic, &animation, &animation, 1.0 / 60.0)?;
+//! let mode = RagdollMode::ActiveDrive { stiffness: 120.0, damping: 12.0, max_torque: 150.0 };
+//! let slot = pool.spawn(&mut world, mode, &animation, &animation, 1.0 / 60.0)?;
+//! pool.set_physics_control(
+//!     slot,
+//!     PhysicsControlSettings3d {
+//!         enabled: true,
+//!         gravity_compensation: 1.0,
+//!         world_controls: vec![WorldSpaceControl3d::upright_pelvis()],
+//!         bone_controls: Vec::new(),
+//!     },
+//! )?;
+//! pool.set_world_control_poses(slot, &animation)?;
+//! pool.apply_hit_reaction(&mut world, slot, 2, Vec3::Z * 4.0, 0.7, 0.25)?;
 //! pool.step(&mut world, 1.0 / 60.0)?;
+//! pool.set_subtree_mode(&mut world, slot, 3, RagdollMode::Dynamic)?;
+//! pool.detach_limb(&mut world, slot, 3)?;
 //! pool.park(&mut world, slot)?;
 //! # Ok(()) }
 //! ```
+//!
+//! ## Errors
+//!
+//! Fallible asset builders, pool mutations, control setters, and step methods return
+//! `baryx_3d::PhysicsError`:
+//!
+//! - `PhysicsError::NonFinite` on `NaN` or infinite poses, impulses, gains, or timesteps.
+//! - `PhysicsError::InvalidParameter` on invalid bone hierarchies, mismatched slice lengths,
+//!   out-of-range control parameters, duplicate same-tick preparations, or incompatible
+//!   snapshot payloads.
+//! - `PhysicsError::InvalidHandle` on out-of-range pool slots or invalid world body/link
+//!   handles.
 //!
 //! ## Cargo features
 //!
@@ -41,7 +79,10 @@
 //! | --- | --- |
 //! | `std` (default) | Enable native runtime SIMD detection and standard library support. |
 //! | `f64-world` | Add double-precision position types alongside the f32 API. |
-//! | `articulation` | Enable reduced-coordinate trees in the selected 3D crates. |
+//! | `articulation` | Enable reduced-coordinate `ArticulatedRagdoll3d` and articulation closed loops. |
+//! | `glam` | Forward `glam` math conversions through `baryx-3d` and foundation crates. |
+//! | `bytemuck` | Forward `bytemuck` `Pod`/`Zeroable` derives on core math types. |
+//! | `serde` | Forward `serde` serialization derives on core math and snapshot types. |
 //!
 //! [Guide](https://frankorz.com/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
 

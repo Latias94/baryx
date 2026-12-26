@@ -135,7 +135,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
     }
 
     /// Refreshes the cached support velocity matching `step()`'s exact carrier chord at the character origin
-    /// (for target-driven or rotating platforms) plus conveyor tangent speed (`P1-3`).
+    /// (for target-driven or rotating platforms) plus conveyor tangent speed.
     pub fn update_ground_velocity_for_step(
         &mut self,
         query: &QueryView3d<'_, P>,
@@ -182,7 +182,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         Ok(())
     }
 
-    /// Re-queries active contacts and ground support at the current pose without moving (`P1-7`).
+    /// Re-queries active contacts and ground support at the current pose without moving.
     /// Call immediately after `set_position` or a teleporting `reconcile_state` to re-ground before `update`.
     pub fn refresh_contacts(&mut self, query: &QueryView3d<'_, P>) -> Result {
         self.refresh_contacts_with(query, &[], &mut DefaultContactListener)

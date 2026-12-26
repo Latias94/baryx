@@ -1,12 +1,13 @@
 # baryx-softbody
 
-Deterministic XPBD cloth and tetrahedral solids for a Baryx 3D world. The crate uses
-`no_std` with `alloc` and forbids unsafe code. The default `std` feature forwards host
-support for native schedulers. Use `default-features = false` for a portable build.
+Deterministic XPBD cloth, Cosserat hair, and volumetric soft bodies for a `baryx-3d`
+world. The crate uses `#![no_std]` with `alloc` and `#![forbid(unsafe_code)]`. The
+default `std` feature forwards native scheduler support; use `default-features = false`
+for portable builds.
 
 ## Register and step
 
-~~~rust
+```rust
 use baryx_3d::{BodyPose3d, PhysicsError, Quat, Vec3, World3d, World3dSnapshot};
 use baryx_softbody::{SoftBodyAsset3d, SoftBodyController3d};
 
@@ -15,6 +16,7 @@ fn main() -> Result<(), PhysicsError> {
     let cloth = SoftBodyAsset3d::cloth_grid(13, 9, 0.1, 0.025, 1e-6, 0.002)?;
     let pose = BodyPose3d::new(Vec3::Y, Quat::IDENTITY);
     let mut sheet = SoftBodyController3d::register(&mut world, 7, cloth, pose, Default::default())?;
+    // Wind is a world-space air velocity (m/s) used by aerodynamic drag and lift.
     sheet.set_wind(Vec3::Z * 2.0)?;
     let mut saved = World3dSnapshot::default();
     world.capture_snapshot(&mut saved);
@@ -25,80 +27,159 @@ fn main() -> Result<(), PhysicsError> {
     assert_eq!(sheet.state_digest(), digest);
     Ok(())
 }
-~~~
+```
 
-Keep each controller with the registering world. Choose a unique stable extension ID
-and register every extension before capturing the first frame. `step` and
-`step_with_scheduler` advance the host once. If the solve or the host step returns an
-error, the core transaction and the controller's backup restore both simulations.
+## Local-space hair, proxy colliders, wind zones, and LOD
 
-For multiple extensions, call `prepare_step(&mut world, dt, &scheduler)` on each in
-a stable order, then `world.step_with_scheduler(dt, &scheduler)` once. Each preparation
-commits its own reactions. A duplicate preparation for the same tick fails. Capture a
-world snapshot before the first preparation if the entire group must roll back together.
+```rust
+use baryx_3d::{BodyPose3d, PhysicsError, Quat, Vec3, World3d};
+use baryx_softbody::{
+    HairMaterial3d, HairStrandDesc3d, LocalCollider3d, LocalSpaceConfig3d, SoftBodyAsset3d,
+    SoftBodyConfig3d, SoftBodyController3d, WindZone3d,
+};
 
-## Geometry and units
+fn main() -> Result<(), PhysicsError> {
+    let mut world = World3d::new();
+    let mut strand = HairStrandDesc3d::new(
+        vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, -0.1, 0.0),
+            Vec3::new(0.0, -0.2, 0.0),
+            Vec3::new(0.0, -0.3, 0.0),
+        ],
+        0.01,
+    );
+    strand.material = HairMaterial3d::cantilever(2.0e-4, 0.1);
+    let asset = SoftBodyAsset3d::hair_strands(&[strand])?;
+    let cfg = SoftBodyConfig3d {
+        local_space: LocalSpaceConfig3d {
+            linear_inertia_scale: 0.4,
+            angular_inertia_scale: 0.5,
+            induced_wind_scale: 0.25,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let head = BodyPose3d::new(Vec3::new(0.0, 1.6, 0.0), Quat::IDENTITY);
+    let mut hair = SoftBodyController3d::register(&mut world, 11, asset, head, cfg)?;
+    hair.set_reference_frame(head, 1.0 / 60.0)?;
+    hair.set_local_colliders(&[LocalCollider3d::sphere(Vec3::new(0.0, -0.15, 0.08), 0.1)])?;
+    hair.set_wind_zones(&[WindZone3d::Directional {
+        velocity: Vec3::new(1.5, 0.0, 0.0),
+    }])?;
+    hair.set_lod_state(1.0, 1)?;
+    hair.step(&mut world, 1.0 / 60.0)?;
+    assert_eq!(hair.lod_state().step_interval, 1);
+    Ok(())
+}
+```
 
-- `cloth_grid(nx, ny, spacing, mass, stretch, bend)` counts **particles**. Row zero is
-  pinned. Columns follow +X and rows follow −Y. The linear index is `y * nx + x`.
-  Triangles share a consistent diagonal. Each interior edge has a four-vertex hinge.
-- `tetrahedral_box(nx, ny, nz, cell_size, mass, stretch, volume)` counts **cells**.
-  There are six positive tetrahedra per cell. X varies fastest, then Y and Z.
-- Both builders start at local zero, take metres and kilograms per particle, and use
-  a collision radius of 40% of the spacing. Zero compliance makes a hard row.
-- `try_new` accepts parallel vectors of local rest positions, inverse masses, radii and
-  three indexed row lists. Supply distinct indices within each row, positive rest
-  lengths for edges and positive signed volumes for tets. A hinge's first two vertices
-  define its edge. Its constraint measures the length of the sum of the two altitude
-  vectors weighted by the opposite rest height divided by the sum of the heights.
-  Zero is the flat rest value. At least one particle must have positive inverse mass.
-- `set_particle_pin` places a vertex at a world position. `attach_particle_to_body`
-  takes a body-local anchor. Move the vertex near that anchor before attaching it.
-  `clear_particle_pin` releases either kind. Vertices created with zero inverse mass
-  use the first mobile particle's mass when released or attached to a body.
-- Cache `asset().distance_constraints()` for wireframe indices. Read
-  `particle_positions()` and `particle_velocities()` in asset order. These calls refresh
-  reusable controller storage, including immediately after a restore. `world_aabb()`
-  includes the radii and collision margin.
+Keep each controller paired with the registering world. Choose a unique stable extension
+ID and register every extension before capturing the first snapshot. `step` and
+`step_with_scheduler` advance the host once; if either the soft solve or the host step
+returns an error, the core transaction and controller backup roll both simulations back.
 
-## Integration and limits
+For multiple extensions, call `prepare_step(&mut world, dt, &scheduler)` on each in a
+stable order, then `world.step_with_scheduler(dt, &scheduler)` once. Duplicate
+preparation for the same tick fails. Capture a world snapshot before the first
+preparation if the entire group must roll back together.
 
-Each tick defaults to four substeps and two iterations. Damping is an inverse-second
-rate. Wind adds a persistent acceleration after gravity scaling. Each XPBD row uses
-compliance divided by the squared substep duration. Multipliers accumulate across
-iterations and reset at the start of each substep. Hinge weights come from rest geometry.
-The volume Jacobian uses signed cofactors. Inverted elements receive an orientation
-correction and completely collapsed elements use the rest shape to seed recovery.
-Conflicting fixed pins can make a constraint unsatisfiable.
+## Geometry, materials, and v0.4 capabilities
 
-Rigid coupling uses one published scene and predicts motion during each soft substep.
-Free particles query the nearest surface on up to five distinct nonsensor bodies.
-Fixed pins do not collide. Body pins use the attachment constraint in place of a surface
-query. Point impulses include the angular response and run in body and particle order.
-The host integrates once after these reactions. Rigid joints, contacts and other host
-loads can change the final anchor position. Particle contacts are discrete, so keep
-motion per substep small relative to collider thickness. The optional self-collision
-pass separates every sphere pair in index order, including neighbors, in quadratic time.
-There is no inter-sheet particle pass or triangle CCD.
+- **Isotropic & anisotropic cloth**: `cloth_grid` and `cloth_grid_with_options` count
+  **particles** (row zero pinned, columns along `+X`, rows along `-Y`, index `y * nx + x`).
+  `SoftBodyAsset3d::cloth_anisotropic` assigns independent warp, weft, shear, and
+  directional dihedral bending compliances. Attach per-vertex mass/gravity/damping/drag/lift
+  and backstop attributes with `VertexWeightMap3d` (`with_vertex_weight_map`), and deform
+  high-resolution render meshes from low-resolution proxy cloth with `ClothProxySkinning3d`
+  and `evaluate_render_positions`.
+- **Cosserat hair & render strands**: Build guide strands with `HairStrandDesc3d`,
+  `HairMaterial3d`, `AngleLimit3d` (`with_angle_limits`), and `SoftBodyAsset3d::hair_strands`
+  (or `with_cosserat_rods`). Enable the fixed-size deterministic 3D Eulerian clumping grid
+  via `HairGridConfig3d`, and skin dense visual strands from guide rods via
+  `RenderStrandBinding3d::bind` and `interpolate_render_strands`.
+- **Local-space framing & character proxies**: Configure `LocalSpaceConfig3d` and call
+  `set_reference_frame` / `on_teleport` to simulate garments and hair in a character's
+  moving frame with scaled linear/angular inertia, velocity clamping, and induced wind.
+  Bypass world BVH queries with preallocated `LocalCollider3d` proxies (`Sphere`, `Capsule`,
+  `TaperedCapsule`, `Plane`, `InsideSphere`, `InsideCapsule`; default capacity
+  `DEFAULT_MAX_LOCAL_COLLIDERS`).
+- **Wind zones & aerodynamics**: `set_wind` sets a world-space **wind velocity (m/s)**
+  for per-face aerodynamic drag/lift, cylinder rod drag, and point-cloud drag. Layer up to
+  `max_wind_zones` (default `DEFAULT_MAX_WIND_ZONES`) deterministic `WindZone3d` fields
+  (`Directional`, `Radial`, `Vortex`, `Turbulence`) via `set_wind_zones`.
+- **Volumetric solids & Neo-Hookean FEM**: `tetrahedral_box(nx, ny, nz, ...)` counts
+  **cells** (six positive tetrahedra per cell) for XPBD volume preservation, and
+  `NeoHookeanTet3d` (`with_neo_hookean_tets`, `min_neo_hookean_det_f`) adds coupled
+  hydrostatic/deviatoric Neo-Hookean FEM elements from Lamé or Young's/Poisson parameters.
+- **Tearing, plasticity, and LOD**: Choose `TearMode::Bitset` (fast mask disable) or
+  `TearMode::VertexSplit` (`with_max_split_vertices` spare vertex pool for physical seam
+  separation) with `tear_edge`, `tear_in_sphere`, or automatic `max_edge_strain` failure.
+  Configure permanent edge/bend yield with `PlasticityConfig3d` (`reset_plasticity`) and
+  smooth animation blending / tick decimation with `SoftBodyLod3d` (`set_lod_state`).
+- **Pins & readback**: `set_particle_pin`, `attach_particle_to_body`, and
+  `clear_particle_pin` mutate runtime attachments; `particle_positions`, `read_positions`,
+  `read_local_positions`, `read_rod_rotations`, `world_aabb`, and `cast_ray` read live
+  state without steady-state heap allocation.
 
-## Reproducibility and storage
+## Integration, contacts, and self-collision
 
-The immutable asset owns the greedy color batches. The distance kernel uses the host
-SIMD mode, masked tails and worker-local vector registers. Workers stage independent
-corrections in preallocated atomic words. Each color commits in stable row order.
-Hinge and volume rows run in fixed color order. `InlineScheduler` and a warmed
-`ResidentThreadPool` can reuse all simulation storage. Reserve host rollback capacity
-and warm each snapshot slot before measuring. Schedulers that spawn threads per call
-may allocate on their own.
+Each tick defaults to four substeps and two constraint iterations. Damping is an
+inverse-second rate. `set_wind` supplies an ambient **wind velocity in m/s** relative to
+particle motion for aerodynamic drag and lift (not a constant acceleration). XPBD rows
+scale compliance by the inverse squared substep duration and reset Lagrange multipliers
+each substep.
 
-The extension fingerprints the rest data, solver configuration and world precision.
-Its fixed-size payload includes the prepared tick, wind, local current and previous
-positions, velocities, pins, multipliers and last contact sample per particle. A shared
-translation represents the world origin of all these local coordinates. The host's
-`shift_origin` changes this translation once. With `f64-world`, use
-`SoftBodyController3dF64` for double-precision translation and local f32 constraint math.
+Rigid coupling queries one published scene, predicts body motion across soft substeps,
+and builds conservative per-body swept bounds (`|Δp| + R |Δθ|`) alongside substep-swept
+`LocalCollider3d` proxies and triangle back-face recovery (`triangle_thickness`). Free
+particles resolve up to `max_rigid_contacts_per_particle` (1..=5) nonsensor bodies using
+split-impulse reactions; body pins use explicit attachment constraints. Point impulses
+include angular response and commit in deterministic body and particle order.
+
+Optional self-collision (`enable_self_collision`) uses a deterministic, preallocated
+`SpatialHashGrid` for sphere separation while excluding 1-ring topological neighbors
+(rather than quadratic all-pairs scans). Multilayer cloth assets—or any asset with
+`enable_surface_self_collision` enabled—additionally run vertex-vs-triangle surface
+self-collision separation.
+
+## Reproducibility, section-framed storage, and errors
+
+The immutable asset owns greedy color batches. The distance kernel uses the host SIMD
+mode with masked tails and worker-local vector staging, committing each color in stable
+row order. `InlineScheduler` and a warmed `ResidentThreadPool` reuse all simulation
+storage with zero steady-state heap allocations.
+
+The rollback extension fingerprints the rest geometry, solver configuration, and world
+precision. Its Tier-1 binary state is **section-framed** via a canonical section bitmask:
+a fixed base record (header, base particles, skinned targets) followed only by active
+optional sections (tears, local space, Cosserat rods, local colliders, wind zones, LOD,
+plasticity, vertex-split topology, animation targets, and frame metadata). Full worst-case
+capacity is reserved upfront so section transitions never reallocate. Host `shift_origin`
+updates the shared origin, local reference frame, and wind zones atomically. With
+`f64-world`, use `SoftBodyController3dF64`.
+
+### Errors
+
+Fallible builders, runtime setters, raycasts, and step methods return `PhysicsError`:
+
+- `PhysicsError::NonFinite` on `NaN` or infinite positions, velocities, rotations, wind,
+  or material parameters.
+- `PhysicsError::InvalidParameter` on out-of-range counts, negative compliance/friction,
+  degenerate geometry, duplicate same-tick `prepare_step`, or forged/mismatched snapshot
+  payloads.
+- `PhysicsError::InvalidHandle` when attaching particles to an invalid or removed rigid
+  body, or referencing an unknown extension state.
+
+## Cargo features
+
+| Feature | Effect |
+| --- | --- |
+| `std` (default) | Enable native runtime SIMD detection and standard library support. |
+| `f64-world` | Add `SoftBodyController3dF64` with double-precision world translations. |
+| `glam` | Forward `glam` math conversions through `baryx-3d` and foundation crates. |
+| `bytemuck` | Forward `bytemuck` `Pod`/`Zeroable` derives on core math types. |
+| `serde` | Forward `serde` serialization derives on core math and snapshot types. |
 
 Run `cargo nextest run --locked -p baryx-softbody --all-features` for analytical,
-contact, rollback, allocation and scheduler tests. The portable trace has one fixed
-BLAKE3 reference for the rigid and soft states across targets. Build the wasm32 test
-with `-C target-feature=+simd128` to exercise Wasm128.
+contact, hair, cloth, tearing, rollback, allocation, and scheduler tests.

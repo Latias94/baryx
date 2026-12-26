@@ -1,32 +1,38 @@
-//! Wheeled, two-wheeled and tracked vehicles with suspension and combined tire grip.
+//! Wheeled, two-wheeled, and tracked vehicles with suspension, combined tire grip, and
+//! deterministic stability hooks.
 //!
-//! [MotorcycleController3d] drives the rear wheel and balances roll on loaded tires.
-//! [TrackedVehicleController3d] drives two independent banks of suspended roadwheels.
-//! All three controllers share the same probe, contact, rollback and rebasing machinery.
+//! [`VehicleController3d`] simulates multi-axle wheeled vehicles with differentials and
+//! anti-roll bars, [`MotorcycleController3d`] drives the rear wheel with roll balancing,
+//! and [`TrackedVehicleController3d`] drives two independent banks of suspended roadwheels.
+//! All three share the same probe, contact, rollback, and origin-rebasing machinery.
 //!
-//! Add this extension to a `baryx-3d` host for deterministic wheel loads and drivetrain
-//! telemetry. Choose a ray, sphere or cylinder probe in [WheelProbeMode]. The host owns
-//! the chassis, terrain and world clock. For a large scene, keep the chassis near the
-//! local origin or enable `f64-world` for double-precision wheel positions.
+//! ## Custom tires, hooks, and chassis assists
+//!
+//! - Customize surface friction with [`FrictionCombiner`] and replace the built-in cubic
+//!   brush tire curve with [`TireForceCallback`] or the deterministic [`PacejkaTireParams`]
+//!   Magic Formula.
+//! - Intercept pre-step, post-collide, and post-step stages with [`VehicleStepHooks`], or
+//!   use the built-in [`AbsTcsEscAssist`] stability controller.
+//! - Configure [`AeroSettings`], [`SelfRightingSettings`],
+//!   [`VehicleDesc3d::rubble_mass_ratio_threshold`], and articulated trailers via
+//!   [`TrailerHitchDesc3d`] / [`attach_trailer_hitch`].
 //!
 //! ## Fixed tick
 //!
-//! Vehicles use +Z forward, +Y up and +X to the right in chassis-local space.
-//! Wheels are virtual and should have no corresponding collision shapes. Place
-//! the chassis collider so it clears the ground at the loaded ride height.
-//!
-//! Register the controller before taking rollback snapshots. Use
-//! [VehicleController3d::prepare_step] before the world's fixed tick to compose
-//! several controllers or use custom world step options. For a single vehicle,
-//! [VehicleController3d::step] runs both phases. Reapply the same tick inputs
-//! when replaying a snapshot.
-//!
-//! The controller reuses its query, solve and core checkpoint storage on
-//! steady ticks, including the hit buffer for densely tessellated terrain.
+//! Vehicles use `+Z` forward, `+Y` up, and `+X` right in chassis-local space. Wheels are
+//! virtual and should have no corresponding collision shapes. Register every controller
+//! before taking rollback snapshots. Use [`VehicleController3d::prepare_step`] before the
+//! world's fixed tick to compose several controllers, or [`VehicleController3d::step`] /
+//! [`VehicleController3d::step_with_stage_hooks`] for a single vehicle. Reapply the same tick
+//! inputs when replaying a snapshot.
 //!
 //! ```rust
+//! use std::sync::Arc;
 //! use baryx_3d::{BodyDesc3d, Box3d, PhysicsError, Shape3d, ShapeDesc3d, Vec3, World3d};
-//! use baryx_vehicle::{VehicleController3d, VehicleDesc3d, VehicleInput, WheelDesc3d};
+//! use baryx_vehicle::{
+//!     AbsTcsEscAssist, AeroSettings, PacejkaTireParams, VehicleController3d, VehicleDesc3d,
+//!     VehicleInput, WheelDesc3d,
+//! };
 //! # fn main() -> Result<(), PhysicsError> {
 //! let mut world = World3d::new();
 //! let chassis = world.create_body(BodyDesc3d::dynamic_at(Vec3::Y))?;
@@ -35,9 +41,18 @@
 //! world.attach_shape(chassis, hull)?;
 //! let wheels = [(-0.8, 1.2), (0.8, 1.2), (-0.8, -1.2), (0.8, -1.2)]
 //!     .map(|(x, z)| WheelDesc3d::new(Vec3::new(x, 0.0, z)));
-//! let desc = VehicleDesc3d::new(wheels.into());
+//! let mut desc = VehicleDesc3d::new(wheels.into());
+//! desc.aero = AeroSettings {
+//!     drag_coefficient: 0.35,
+//!     downforce_coefficient: 0.25,
+//!     frontal_area: 2.0,
+//!     ..Default::default()
+//! };
+//! desc.rubble_mass_ratio_threshold = 4.0;
 //! let mut vehicle = VehicleController3d::register(&mut world, 1, chassis, desc)?;
-//! vehicle.step(&mut world, 1.0 / 60.0, VehicleInput::default())?;
+//! vehicle.set_tire_force_callback(Some(Arc::new(PacejkaTireParams::default())));
+//! let mut assist = AbsTcsEscAssist::default();
+//! vehicle.step_with_stage_hooks(&mut world, 1.0 / 60.0, VehicleInput::default(), &mut assist)?;
 //! let pose = vehicle.wheel_state(0)?.world_wheel_transform;
 //! assert!(pose.p.y < 1.0);
 //! # Ok(())
@@ -68,12 +83,26 @@
 //! }
 //! ```
 //!
+//! ## Errors
+//!
+//! Fallible registration, input, reconciliation, and stepping methods return
+//! `baryx_3d::PhysicsError`:
+//!
+//! - `PhysicsError::NonFinite` on `NaN` or infinite descriptor values, inputs, hook outputs,
+//!   or timesteps.
+//! - `PhysicsError::InvalidParameter` on immobile/disabled chassis bodies, invalid wheel or
+//!   drivetrain parameters, duplicate same-tick preparation, or incompatible snapshot data.
+//! - `PhysicsError::InvalidHandle` on missing chassis, ground, or trailer body handles.
+//!
 //! ## Cargo features
 //!
 //! | Feature | Effect |
 //! | --- | --- |
 //! | `std` (default) | Enable native runtime SIMD detection and standard library support. |
 //! | `f64-world` | Add double-precision position types alongside the f32 API. |
+//! | `glam` | Forward `glam` math conversions through `baryx-3d` and foundation crates. |
+//! | `bytemuck` | Forward `bytemuck` `Pod`/`Zeroable` derives on core math types. |
+//! | `serde` | Forward `serde` serialization derives on core math and snapshot types. |
 //!
 //! [Guide](https://frankorz.com/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
 

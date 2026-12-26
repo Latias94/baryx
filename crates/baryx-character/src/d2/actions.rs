@@ -36,7 +36,7 @@ macro_rules! controller2d_actions {
                 self.set_shape_with_tolerance(id, self.static_cfg.tolerance, None, query)
             }
 
-            /// Tries a registered shape allowing up to `max_penetration_depth` overlap and optional `dt` (`P1-7`).
+            /// Tries a registered shape allowing up to `max_penetration_depth` overlap and optional `dt`.
             pub fn set_shape_with_tolerance(
                 &mut self,
                 id: CharacterShapeId,

@@ -7,7 +7,10 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/baryx-vehicle"
-description = "Composable deterministic 3D wheeled vehicle suspension, anti-roll, and tire physics built on Baryx public seams."
+description = "Deterministic 3D wheeled, motorcycle, and tracked vehicle physics with suspension, Pacejka tires, assists, trailers, and rollback."
+readme = "README.md"
+keywords = ["physics", "gamedev", "vehicle", "deterministic", "no-std"]
+categories = ["game-engines", "simulation", "no-std"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -22,6 +25,24 @@ std = [
     "baryx-3d/std",
 ]
 f64-world = ["baryx-3d/f64-world"]
+glam = [
+    "baryx-foundation/glam",
+    "baryx-core/glam",
+    "baryx-geom3d/glam",
+    "baryx-3d/glam",
+]
+bytemuck = [
+    "baryx-foundation/bytemuck",
+    "baryx-core/bytemuck",
+    "baryx-geom3d/bytemuck",
+    "baryx-3d/bytemuck",
+]
+serde = [
+    "baryx-foundation/serde",
+    "baryx-core/serde",
+    "baryx-geom3d/serde",
+    "baryx-3d/serde",
+]
 
 [dependencies]
 baryx-foundation = { workspace = true }

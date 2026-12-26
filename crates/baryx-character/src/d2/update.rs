@@ -114,7 +114,7 @@ macro_rules! controller2d_update {
             }
 
             /// Queues the current inner-body pose (`Pose`) and any pending shape change (`SetShape`)
-            /// into either [`CharacterCommandBuffer2d`](super::CharacterCommandBuffer2d) or [`CommandBuffer2d`](baryx_2d::CommandBuffer2d) (`P0-7`).
+            /// into either [`CharacterCommandBuffer2d`](super::CharacterCommandBuffer2d) or [`CommandBuffer2d`](baryx_2d::CommandBuffer2d).
             pub fn sync_inner_body(
                 &mut self,
                 query: &QueryView2d<'_, $world>,
@@ -147,7 +147,7 @@ macro_rules! controller2d_update {
             }
 
             /// Refreshes the cached support velocity matching `step()`'s carrier chord at the character origin
-            /// plus conveyor tangent speed (`P1-3`).
+            /// plus conveyor tangent speed.
             pub fn update_ground_velocity_for_step(
                 &mut self,
                 query: &QueryView2d<'_, $world>,
@@ -195,7 +195,7 @@ macro_rules! controller2d_update {
                 Ok(())
             }
 
-            /// Re-queries active contacts and ground support at the current pose without moving (`P1-7`).
+            /// Re-queries active contacts and ground support at the current pose without moving.
             pub fn refresh_contacts(&mut self, query: &QueryView2d<'_, $world>) -> Result {
                 self.refresh_contacts_with(query, &[], &mut DefaultContactListener)
             }

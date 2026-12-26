@@ -45,11 +45,11 @@ pub use hair::{
     RenderStrandBinding3d, RenderVertexInfluence3d, RodBendTwist3d, RodStretchShear3d,
     StrandGradient3d,
 };
-pub use local_collider::{LocalCollider3d, LocalColliderShape3d};
+pub use local_collider::{DEFAULT_MAX_LOCAL_COLLIDERS, LocalCollider3d, LocalColliderShape3d};
 pub use local_space::LocalSpaceConfig3d;
 pub use skinning::{ClothProxySkinning3d, ClothRenderBinding3d, VertexWeightMap3d};
 pub use tearing::{PlasticityConfig3d, SoftBodyLod3d, TearMode};
-pub use wind::WindZone3d;
+pub use wind::{DEFAULT_MAX_WIND_ZONES, WindZone3d};
 
 #[cfg(feature = "f64-world")]
 /// Controller with double-precision world translations and local f32 constraints.
