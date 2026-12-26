@@ -21,32 +21,19 @@ impl RollbackSnapshot for World2dF64Snapshot {
 /// enabled strictly by `feature = "f64-world"` (ADR-0002).
 ///
 /// Stores authoritative `DVec2` world positions per body so arbitrary repeated
-/// [`Self::shift_origin`] rebasing (`0 -> 1e8 -> 0`) is 100% lossless.
-#[derive(Debug)]
+/// [`Self::shift_origin`] / [`Self::set_origin`] floating-origin rebasing (`0 -> 1e8 -> 0`) is
+/// 100% lossless without shifting authoritative world coordinates.
+///
+/// Implements `Deref<Target = World2d>` for read-only local-space queries and inspection helpers
+/// while shadowing spatial accessors (`body_transform`, `body_mobility_world`, `query_view`,
+/// `debug_draw_relative_to`, `query_buoyancy`, etc.) with authoritative `f64` variants.
+#[derive(Clone, Debug)]
 pub struct World2dF64 {
     pub(super) origin: DVec2,
     pub(super) world_positions: Vec<DVec2>,
     pub(super) previous: Vec<DVec2>,
     pub(super) moves: Vec<BodyMoveRecord2d<WorldTransform2F64>>,
     pub(super) inner: World2d,
-}
-
-impl Clone for World2dF64 {
-    fn clone(&self) -> Self {
-        let mut world_positions = self.world_positions.clone();
-        if self.inner.pull_step.is_active() {
-            for &(i, v) in self.inner.undo.positions.iter().rev() {
-                world_positions[i] = v;
-            }
-        }
-        Self {
-            origin: self.origin,
-            world_positions,
-            previous: self.previous.clone(),
-            moves: self.moves.clone(),
-            inner: self.inner.clone(),
-        }
-    }
 }
 
 impl Default for World2dF64 {
@@ -119,7 +106,6 @@ impl World2dF64 {
         world_pos: DVec2,
         mut desc: BodyDesc2d,
     ) -> Result<BodyId, PhysicsError> {
-        self.inner.reject_if_stepping()?;
         if !world_pos.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -297,7 +283,6 @@ impl World2dF64 {
         transform: WorldTransform2F64,
         teleported: bool,
     ) -> Result<(), PhysicsError> {
-        self.inner.reject_if_stepping()?;
         if !transform.p.is_finite() || !transform.q.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -327,17 +312,147 @@ impl World2dF64 {
         Some(WorldTransform2F64 { p, q: local.q })
     }
 
-    /// Advances the floating origin by a relative displacement. Local positions
-    /// move by the opposite delta. Absolute world positions remain unchanged.
-    /// Use [Self::set_origin] for an absolute destination.
+    /// O(1) authoritative `f64` world-space center of mass, inverse mass vector, and inverse
+    /// rotational inertia for a live body.
+    ///
+    /// Returns `Some((world_com, inv_mass_xy, inv_inertia))`, or `None` if `id` is not a live
+    /// body handle. Static, kinematic, disabled, and quarantined bodies report zero mobility.
+    #[inline]
+    pub fn body_mobility_world(&self, id: BodyId) -> Option<(DVec2, Vec2, f32)> {
+        if !self.inner.body_ids.is_valid(id.index, id.generation) {
+            return None;
+        }
+        let idx = id.index as usize;
+        let b = &self.inner.bodies[idx];
+        let p = self
+            .world_positions
+            .get(idx)
+            .copied()
+            .unwrap_or_else(|| self.origin.offset(b.transform.p));
+        let world_com = p.offset(b.transform.q.rotate(b.local_center));
+        if b.disabled || b.quarantined {
+            return Some((world_com, Vec2::ZERO, 0.0));
+        }
+        Some((world_com, Vec2::splat(b.inv_mass), b.inv_inertia))
+    }
+
+    /// Visit live handles and authoritative `f64` poses, including disabled and sleeping bodies.
+    pub fn visit_bodies_f64(&self, mut f: impl FnMut(BodyId, WorldTransform2F64)) {
+        for (i, b) in self.inner.bodies.iter().enumerate() {
+            if self.inner.body_slots.get(i).is_some_and(|s| s.is_alive())
+                && let Some(g) = self.inner.body_ids.generation_of(i as u32)
+            {
+                let p = self
+                    .world_positions
+                    .get(i)
+                    .copied()
+                    .unwrap_or_else(|| self.origin.offset(b.transform.p));
+                f(
+                    BodyId::from_raw(i as u32, g),
+                    WorldTransform2F64 {
+                        p,
+                        q: b.transform.q,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Suppress contacts and sweeps for two distinct bodies until removal or destruction.
+    #[inline]
+    pub fn ignore_body_pair(&mut self, a: BodyId, b: BodyId) -> Result<(), PhysicsError> {
+        self.inner.ignore_body_pair(a, b)
+    }
+
+    /// Allow the pair again, subject to other filters and joint exclusions.
+    #[inline]
+    pub fn remove_ignored_body_pair(&mut self, a: BodyId, b: BodyId) -> Result<(), PhysicsError> {
+        self.inner.remove_ignored_body_pair(a, b)
+    }
+
+    /// Allow or prevent automatic sleep on `id`, waking its island.
+    #[inline]
+    pub fn set_body_can_sleep(&mut self, id: BodyId, enabled: bool) -> Result<(), PhysicsError> {
+        self.inner.set_body_can_sleep(id, enabled)
+    }
+
+    /// Toggle continuous bullet sweeps on `id`.
+    #[inline]
+    pub fn set_body_bullet(&mut self, id: BodyId, enabled: bool) -> Result<(), PhysicsError> {
+        self.inner.set_body_bullet(id, enabled)
+    }
+
+    /// Set nonnegative linear and angular damping rates in inverse seconds.
+    #[inline]
+    pub fn set_body_damping(
+        &mut self,
+        id: BodyId,
+        linear: f32,
+        angular: f32,
+    ) -> Result<(), PhysicsError> {
+        self.inner.set_body_damping(id, linear, angular)
+    }
+
+    /// Set a finite multiplier for world gravity on `id`.
+    #[inline]
+    pub fn set_body_gravity_scale(&mut self, id: BodyId, scale: f32) -> Result<(), PhysicsError> {
+        self.inner.set_body_gravity_scale(id, scale)
+    }
+
+    /// Override mass, local center, and central inertia until the next fixture mass rebuild.
+    #[inline]
+    pub fn set_body_mass_properties(
+        &mut self,
+        id: BodyId,
+        mass: f32,
+        center: Vec2,
+        inertia: f32,
+    ) -> Result<(), PhysicsError> {
+        self.inner
+            .set_body_mass_properties(id, mass, center, inertia)
+    }
+
+    /// Change mobility class and rebuild mass from fixtures on entry to dynamic mode.
+    #[inline]
+    pub fn set_body_type(&mut self, id: BodyId, ty: BodyType) -> Result<(), PhysicsError> {
+        self.inner.set_body_type(id, ty)
+    }
+
+    /// Remove or restore a body in simulation and queries without changing its handles.
+    #[inline]
+    pub fn set_body_enabled(&mut self, id: BodyId, enabled: bool) -> Result<(), PhysicsError> {
+        self.inner.set_body_enabled(id, enabled)
+    }
+
+    /// Advances the local solver floating origin by `delta` (`origin <- origin + delta`).
+    ///
+    /// Unlike [`World2d::shift_origin`]—which translates every body's world coordinates by
+    /// `-delta` and invokes [`WorldExtension::on_shift_origin_2d`]—`World2dF64::shift_origin`
+    /// only rebases the internal `f32` solver frame around the new origin. Authoritative `f64`
+    /// world positions remain unchanged, and registered [`WorldExtension`]s are **not** notified
+    /// via `on_shift_origin_2d`. Use [`Self::set_origin`] for an absolute destination.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PhysicsError::NonFinite`] if `delta`, `origin + delta`, or any rebased local
+    /// coordinate overflows `f32`.
     pub fn shift_origin(&mut self, delta: DVec2) -> Result<(), PhysicsError> {
         self.set_origin(self.origin + delta)
     }
 
-    /// Rebase to an absolute origin, rebuilding local coordinates from the
-    /// authoritative double-precision positions without accumulating drift.
+    /// Rebases the internal `f32` local solver frame to an absolute floating origin `new_origin`,
+    /// rebuilding local coordinates directly from authoritative `f64` world positions without
+    /// accumulating drift and synchronizing query BVHs.
+    ///
+    /// Authoritative `f64` world positions do not change, so registered [`WorldExtension`]s are
+    /// **not** notified via [`WorldExtension::on_shift_origin_2d`]. (Contrast with
+    /// [`World2d::shift_origin`], which translates the world frame itself.)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PhysicsError::NonFinite`] if `new_origin`, the origin delta, or any rebased
+    /// local body, contact, or move coordinate overflows `f32`.
     pub fn set_origin(&mut self, new_origin: DVec2) -> Result<(), PhysicsError> {
-        self.inner.reject_if_stepping()?;
         if !new_origin.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -368,7 +483,7 @@ impl World2dF64 {
         {
             return Err(PhysicsError::NonFinite);
         }
-        self.inner.rebase_publications(delta, |i, m| {
+        self.inner.rebase_publications(delta, false, |i, m| {
             if let Some(record) = self.moves.get(i) {
                 (
                     record.prev_transform.p.sub_to_f32(new_origin),
@@ -409,21 +524,15 @@ impl World2dF64 {
     }
 
     /// Raycast relative to each authoritative fixture position using conservative `f64`-slab
-    /// BVH traversal with dynamic `limit` tightening (`M4-P0-5`, `M4-P1-7`).
+    /// BVH traversal with dynamic `limit` tightening and `f64` maximum distance.
     pub fn cast_ray_f64(
         &self,
         world_origin: DVec2,
         dir: Vec2,
-        max_t: f32,
+        max_t: f64,
         filter: impl Into<QueryFilter2d>,
     ) -> Option<WorldRayHit2dF64> {
-        self.cast_ray_f64_impl::<true>(
-            world_origin,
-            dir,
-            f64::from(max_t),
-            filter.into(),
-            |_, _| true,
-        )
+        self.cast_ray_f64_impl::<true>(world_origin, dir, max_t, filter.into(), |_, _| true)
     }
 
     /// Raycast relative to each authoritative fixture position with a read-only predicate
@@ -571,16 +680,10 @@ impl World2dF64 {
     }
 
     /// Captures a rollback snapshot of this `World2dF64` in-place.
-    /// While a pull-model step is in progress, captures the exact committed pre-step state.
     pub fn capture_snapshot(&self, dst: &mut World2dF64Snapshot) {
         dst.origin = self.origin;
         dst.world_positions.clear();
         dst.world_positions.extend_from_slice(&self.world_positions);
-        if self.inner.pull_step.is_active() {
-            for &(i, v) in self.inner.undo.positions.iter().rev() {
-                dst.world_positions[i] = v;
-            }
-        }
         self.inner.capture_snapshot(&mut dst.inner);
     }
 
@@ -591,7 +694,6 @@ impl World2dF64 {
         &mut self,
         run: impl FnOnce(&mut Self) -> Result<T, E>,
     ) -> Result<T, E> {
-        self.inner.reject_if_stepping()?;
         let mut before = World2dF64Snapshot::default();
         self.capture_snapshot(&mut before);
         let moves = self.moves.clone();
@@ -625,6 +727,13 @@ impl World2dF64 {
         self.world_positions
             .extend_from_slice(&snapshot.world_positions);
         Ok(())
+    }
+
+    /// Advances the hybrid-precision 2D world by `dt` on the calling thread and updates
+    /// authoritative `DVec2` positions.
+    #[inline]
+    pub fn step_default(&mut self, dt: f32) -> Result<(), PhysicsError> {
+        self.step(dt, &baryx_core::scheduler::InlineScheduler)
     }
 
     /// Advances the hybrid-precision 2D world by `dt` and updates authoritative `DVec2` positions.

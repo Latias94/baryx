@@ -1,4 +1,4 @@
-//! Fixed-tick 2D rigid bodies, contacts and scene queries.
+//! Fixed-tick 2D rigid bodies, joints, contacts, scene queries, and pull-model stepping.
 //!
 //! Depend on this crate for a 2D-only game. It joins `baryx-core` scheduling and rollback
 //! with `baryx-geom2d` collision geometry. Import [prelude] for the world and descriptors.
@@ -7,12 +7,18 @@
 //!
 //! - Use identical fixed inputs for bit-exact replay across supported SIMD backends and
 //!   worker counts. Reuse scratch and snapshot slots for allocation-free steady-state
-//!   stepping, capture, restore and ray casts after warm-up.
+//!   stepping, pull-stepping ([WorldStep2d]), capture, restore, and ray casts after warm-up.
 //! - Synchronize queries after editing topology. A ray starting inside a solid or on its
 //!   boundary returns `t = 0` with `started_inside` set. Read `moved_bodies()` and
 //!   `events()` after each step to update the host incrementally.
-//! - [World2d] always uses f32. `f64-world` adds `World2dF64` for precise positions.
-//!   Both worlds shift by a relative delta. Use `World2dF64::set_origin` for an absolute origin.
+//! - [World2d] always uses `f32`; `World2d::shift_origin` translates the world frame and notifies
+//!   registered extensions. `f64-world` adds `World2dF64`, where `shift_origin` / `set_origin`
+//!   rebase only the internal local solver frame while leaving authoritative `f64` world
+//!   positions unchanged.
+//! - Supports ghost-vertex terrain chains ([ChainDesc2d]), radial explosions ([ExplosionDesc2d]),
+//!   aerodynamic wind ([WindDesc2d]), fluid buoyancy ([BuoyancySurface2d]), unified joint springs
+//!   ([JointSpring2d]), custom constraints ([CustomConstraint2d]), transactional `BARYXWLD` binary
+//!   state frames ([BinaryLimits]), and RAII pull-model stepping ([WorldStep2d]).
 //!
 //! ## First steps
 //!
@@ -30,6 +36,27 @@
 //! # Ok(()) }
 //! ```
 //!
+//! ## Pull-model stepping & ghost chains
+//!
+//! ```rust
+//! use baryx_2d::prelude::*;
+//! # fn main() -> Result<(), PhysicsError> {
+//! let mut world = World2d::new();
+//! let ground = world.create_body(BodyDesc2d::static_at(Vec2::ZERO))?;
+//! world.attach_chain(
+//!     ground,
+//!     &ChainDesc2d::open([Vec2::new(-5.0, 0.0), Vec2::ZERO, Vec2::new(5.0, 0.0)]),
+//! )?;
+//! let ball = world.create_body(BodyDesc2d::dynamic_at(Vec2::Y))?;
+//! world.attach_shape(ball, ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.4)?)))?;
+//!
+//! let mut step = world.begin_step(1.0 / 60.0)?;
+//! while step.continue_step_batched(2)? {}
+//! step.finish_step()?;
+//! assert!(world.body_transform(ball).unwrap().p.y < 1.0);
+//! # Ok(()) }
+//! ```
+//!
 //! To record checkpoints, set [SolverConfig::enable_determinism_log]
 //! to `true` at runtime. Determinism is always on.
 //!
@@ -41,6 +68,7 @@
 //! | `f64-world` | Add double-precision position types alongside the f32 API. |
 //! | `glam` | Provide component conversions at the math boundary. |
 //! | `bytemuck` | Implement `Pod` and `Zeroable` for supported plain data types. |
+//! | `serde` | Enable `no_std` zero-allocation `Serialize`/`Deserialize` on math types. |
 //!
 //! [Guide](https://frankorz.com/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
 
@@ -120,13 +148,16 @@ pub use baryx_core::{
     solver_sets::{BodyType, SolverConfig},
 };
 pub use foundation::{
+    binary::BinaryLimits,
     bvh::{CollisionFilter, Ray2d},
     error::{BinaryLimitKind, PhysicsError},
     id::{BodyId, JointId, ShapeId},
     math::{Aabb2, DVec2, Rot2, Transform2, Vec2, WorldTransform2F64},
     simd::SimdMode,
 };
-pub use geom::{Box2d, Capsule2d, ChainSegment2d, Circle2d, ConvexPolygon2d, Segment2d, Shape2d};
+pub use geom::{
+    Box2d, Capsule2d, ChainSegment2d, Circle2d, ConvexPolygon2d, FeatureId, Segment2d, Shape2d,
+};
 
 #[cfg(test)]
 mod reexport_tests {

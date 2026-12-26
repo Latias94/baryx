@@ -8,6 +8,9 @@ repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/baryx-geom2d"
 description = "Stateless 2D collision geometry, SAT/GJK, ChainSegment ghost cones, and StaticScene2d for Baryx."
+readme = "README.md"
+keywords = ["physics", "geometry", "2d", "collision", "no-std"]
+categories = ["game-engines", "mathematics", "simulation", "no-std"]
 
 [package.metadata.docs.rs]
 all-features = true

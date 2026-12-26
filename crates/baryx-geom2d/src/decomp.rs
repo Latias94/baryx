@@ -11,7 +11,7 @@ use baryx_foundation::math::{
     DVec2, Vec2, abs_f64, canonicalize_zero_f32, max_f64, min_f64, sqrt_f64,
 };
 
-use crate::precision::{Vector64, wide};
+use crate::precision::wide;
 use crate::shape::{ConvexPolygon2d, MAX_POLYGON_VERTICES_2D};
 
 /// Decomposes a simple (convex or concave) 2D polygon into validated CCW [`ConvexPolygon2d`]
@@ -109,12 +109,12 @@ fn cmp_vec2_lex(a: Vec2, b: Vec2) -> core::cmp::Ordering {
 
 #[inline]
 fn cross3(a: DVec2, b: DVec2, c: DVec2) -> f64 {
-    b.sub(a).cross(c.sub(a))
+    (b - a).perp_dot(c - a)
 }
 
 #[inline]
 fn dist_sq_64(a: DVec2, b: DVec2) -> f64 {
-    b.sub(a).norm2()
+    (b - a).length_squared()
 }
 
 fn rotate_to_lex_min(pts: &mut [Vec2]) {
@@ -134,9 +134,9 @@ fn signed_area2_f64(pts: &[Vec2]) -> f64 {
     let ref_p = wide(pts[0]);
     let mut area2 = 0.0f64;
     for i in 1..(pts.len() - 1) {
-        let e1 = wide(pts[i]).sub(ref_p);
-        let e2 = wide(pts[i + 1]).sub(ref_p);
-        area2 += e1.cross(e2);
+        let e1 = wide(pts[i]) - ref_p;
+        let e2 = wide(pts[i + 1]) - ref_p;
+        area2 += e1.perp_dot(e2);
     }
     area2
 }
@@ -239,21 +239,21 @@ fn canonicalize_simple_polygon(vertices: &[Vec2]) -> Result<Vec<Vec2>, PhysicsEr
             let prev = wide(pts[(i + cur_len - 1) % cur_len]);
             let cur = wide(pts[i]);
             let next = wide(pts[(i + 1) % cur_len]);
-            let e1 = cur.sub(prev);
-            let e2 = next.sub(cur);
-            let len1_sq = e1.norm2();
-            let len2_sq = e2.norm2();
+            let e1 = cur - prev;
+            let e2 = next - cur;
+            let len1_sq = e1.length_squared();
+            let len2_sq = e2.length_squared();
             if len1_sq <= DUPLICATE_TOL_SQ || len2_sq <= DUPLICATE_TOL_SQ {
                 return Err(PhysicsError::DegenerateShape);
             }
-            let cross = e1.cross(e2);
+            let cross = e1.perp_dot(e2);
             let scale = sqrt_f64(len1_sq * len2_sq);
             if abs_f64(cross) <= COLLINEAR_SIN_TOL * scale {
                 if e1.dot(e2) <= 0.0 {
                     // 180-degree fold-back spike: self-overlapping boundary.
                     return Err(PhysicsError::DegenerateShape);
                 }
-                let chord_len = sqrt_f64(next.sub(prev).norm2());
+                let chord_len = sqrt_f64((next - prev).length_squared());
                 let perp_dist = if chord_len > 0.0 {
                     abs_f64(cross) / chord_len
                 } else {
@@ -302,14 +302,14 @@ fn validate_ring_simplicity(
         let prev = pts64[(i + n - 1) % n];
         let cur = pts64[i];
         let next = pts64[(i + 1) % n];
-        let e1 = cur.sub(prev);
-        let e2 = next.sub(cur);
-        let len1_sq = e1.norm2();
-        let len2_sq = e2.norm2();
+        let e1 = cur - prev;
+        let e2 = next - cur;
+        let len1_sq = e1.length_squared();
+        let len2_sq = e2.length_squared();
         if len1_sq <= duplicate_tol_sq || len2_sq <= duplicate_tol_sq {
             return Err(PhysicsError::DegenerateShape);
         }
-        let cross = e1.cross(e2);
+        let cross = e1.perp_dot(e2);
         let scale = sqrt_f64(len1_sq * len2_sq);
         if abs_f64(cross) <= collinear_sin_tol * scale && e1.dot(e2) <= 0.0 {
             return Err(PhysicsError::DegenerateShape);
@@ -522,11 +522,11 @@ fn try_merge_rings(
         let p_prev = pts[raw[(i + m - 1) % m]];
         let p_cur = pts[raw[i]];
         let p_next = pts[raw[(i + 1) % m]];
-        let e1 = p_cur.sub(p_prev);
-        let e2 = p_next.sub(p_cur);
-        let scale = sqrt_f64(e1.norm2() * e2.norm2());
-        let cross = e1.cross(e2);
-        let chord_len = sqrt_f64(p_next.sub(p_prev).norm2());
+        let e1 = p_cur - p_prev;
+        let e2 = p_next - p_cur;
+        let scale = sqrt_f64(e1.length_squared() * e2.length_squared());
+        let cross = e1.perp_dot(e2);
+        let chord_len = sqrt_f64((p_next - p_prev).length_squared());
         let perp_dist = if chord_len > 0.0 {
             abs_f64(cross) / chord_len
         } else {

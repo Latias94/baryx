@@ -86,7 +86,6 @@ impl World2d {
         body_id: BodyId,
         desc: ShapeDesc2d,
     ) -> Result<ShapeId, PhysicsError> {
-        self.reject_if_stepping()?;
         let (shape, body_type) = self.prepare_shape(body_id, desc)?;
         let b_idx = body_id.index as usize;
         let mut body = self.bodies[b_idx];
@@ -129,7 +128,7 @@ impl World2d {
         } else if self.unstepped_start_asleep.contains(&body_id.index) {
             self.sleeping_bvh_dirty = true;
         } else {
-            // Auto-slept or manually-slept dynamic body gained a fixture: wake it (`M3-P0-6`).
+            // Auto-slept or manually-slept dynamic body gained a fixture: wake it.
             self.wake_body_internal(b_idx);
             self.awake_bvh_dirty = true;
         }

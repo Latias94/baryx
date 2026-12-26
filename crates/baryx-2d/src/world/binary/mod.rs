@@ -3,10 +3,9 @@
 use super::*;
 use alloc::vec::Vec;
 use baryx_foundation::{
-    binary::check_limit,
     binary::{
-        BinaryLimits, BinaryReader, BinaryWriter, WorldKind, append_section, capability,
-        decode_frame, encode_frame,
+        BinaryBudget, BinaryLimits, BinaryReader, BinaryWriter, WorldKind, append_section,
+        capability, decode_frame_with_budget, encode_frame,
     },
     error::{BinaryLimitKind, PhysicsError},
     math::{DVec2, Rot2, Transform2, Vec2},
@@ -120,10 +119,12 @@ fn pool(w: &mut BinaryWriter<'_>, p: &baryx_foundation::id::IdPool) -> Result<()
 }
 fn pool_read(
     r: &mut BinaryReader<'_>,
+    budget: &mut BinaryBudget,
     kind: BinaryLimitKind,
-    limit: usize,
 ) -> Result<IdPool, PhysicsError> {
-    let (epoch, generations) = pool_data(r, kind, limit)?;
+    let epoch = r.u64()?;
+    let count = r.budget_records(budget, kind, 4)?;
+    let generations = read_pool_generations(r, epoch, count)?;
     IdPool::from_binary(epoch, &generations)
 }
 fn pool_data(
@@ -133,6 +134,14 @@ fn pool_data(
 ) -> Result<(u64, Vec<u32>), PhysicsError> {
     let epoch = r.u64()?;
     let count = r.limited_records(kind, limit, 4)?;
+    let generations = read_pool_generations(r, epoch, count)?;
+    Ok((epoch, generations))
+}
+fn read_pool_generations(
+    r: &mut BinaryReader<'_>,
+    epoch: u64,
+    count: usize,
+) -> Result<Vec<u32>, PhysicsError> {
     if count > baryx_core::MAX_DENSE_SLOTS {
         return Err(PhysicsError::CapacityExceeded);
     }
@@ -153,7 +162,7 @@ fn pool_data(
     if epoch != expected {
         return Err(PhysicsError::InvalidHandle);
     }
-    Ok((epoch, generations))
+    Ok(generations)
 }
 fn encode_meta(
     w: &World2d,
@@ -196,23 +205,23 @@ fn encode_meta(
 fn section<'a>(
     r: &mut BinaryReader<'a>,
     tag: u32,
-    limits: BinaryLimits,
+    budget: &BinaryBudget,
 ) -> Result<&'a [u8], PhysicsError> {
     if r.u32()? != tag || r.u16()? != 1 || r.u16()? != 0 {
         return Err(PhysicsError::BinaryMalformed);
     }
-    let len = read_len(r, limits.max_total_bytes)?;
+    let len = read_len(r, budget.limits().max_total_bytes)?;
     r.bytes(len)
 }
 fn any_section<'a>(
     r: &mut BinaryReader<'a>,
-    limits: BinaryLimits,
+    budget: &BinaryBudget,
 ) -> Result<(u32, &'a [u8]), PhysicsError> {
     let tag = r.u32()?;
     if r.u16()? != 1 || r.u16()? != 0 {
         return Err(PhysicsError::BinaryMalformed);
     }
-    let len = read_len(r, limits.max_total_bytes)?;
+    let len = read_len(r, budget.limits().max_total_bytes)?;
     Ok((tag, r.bytes(len)?))
 }
 
@@ -236,7 +245,8 @@ fn decode_into(
     registry: &CustomConstraintRegistry2d,
 ) -> Result<Staged, PhysicsError> {
     let _guard = DeterministicFpGuard::enter();
-    let frame = decode_frame(bytes, expected, limits)?;
+    let mut budget = BinaryBudget::new(limits);
+    let frame = decode_frame_with_budget(bytes, expected, &mut budget)?;
     let known_caps = capability::EXTENSIONS | capability::CUSTOM_CONSTRAINTS;
     if (frame.required_capabilities & !known_caps) != 0 {
         return Err(PhysicsError::BinaryCapabilityMissing);
@@ -251,7 +261,7 @@ fn decode_into(
         return Err(PhysicsError::BinaryCapabilityMissing);
     }
     let mut sections = BinaryReader::new(frame.payload);
-    let mut r = BinaryReader::new(section(&mut sections, META, limits)?);
+    let mut r = BinaryReader::new(section(&mut sections, META, &budget)?);
     let f64_world = expected == WorldKind::World2dF64;
     let digest: [u8; 32] = r
         .bytes(32)?
@@ -270,9 +280,9 @@ fn decode_into(
     let body_count = r.limited_len(BinaryLimitKind::Bodies, limits.max_bodies)?;
     let shape_count = r.limited_len(BinaryLimitKind::Shapes, limits.max_shapes)?;
     let joint_count = r.limited_len(BinaryLimitKind::Joints, limits.max_joints)?;
-    let body_ids = pool_read(&mut r, BinaryLimitKind::Bodies, limits.max_bodies)?;
-    let shape_ids = pool_read(&mut r, BinaryLimitKind::Shapes, limits.max_shapes)?;
-    let joint_ids = pool_read(&mut r, BinaryLimitKind::Joints, limits.max_joints)?;
+    let body_ids = pool_read(&mut r, &mut budget, BinaryLimitKind::Bodies)?;
+    let shape_ids = pool_read(&mut r, &mut budget, BinaryLimitKind::Shapes)?;
+    let joint_ids = pool_read(&mut r, &mut budget, BinaryLimitKind::Joints)?;
     let has_origin = read_bool(&mut r)?;
     let origin = if has_origin {
         Some(read_dvec2(&mut r)?)
@@ -325,23 +335,23 @@ fn decode_into(
         }
         (Vec::new(), outputs::Hybrid::default())
     } else {
-        restore_topology(&mut world, &mut sections, limits, origin)?
+        restore_topology(&mut world, &mut sections, &mut budget, origin)?
     };
-    let ext = section(&mut sections, EXTENSIONS, limits)?;
+    let ext = section(&mut sections, EXTENSIONS, &budget)?;
     if !legacy && sections.remaining() != 0 {
-        let (tag, body) = any_section(&mut sections, limits)?;
+        let (tag, body) = any_section(&mut sections, &budget)?;
         if tag == additions::TAG {
-            additions::decode(body, &mut world, limits)?;
+            additions::decode(body, &mut world, &budget)?;
             if sections.remaining() != 0 {
                 decode_custom(
-                    section(&mut sections, CUSTOM, limits)?,
+                    section(&mut sections, CUSTOM, &budget)?,
                     &mut world,
-                    limits,
+                    &mut budget,
                     registry,
                 )?;
             }
         } else if tag == CUSTOM {
-            decode_custom(body, &mut world, limits, registry)?;
+            decode_custom(body, &mut world, &mut budget, registry)?;
         } else {
             return Err(PhysicsError::BinaryMalformed);
         }
@@ -352,7 +362,7 @@ fn decode_into(
     world.restitution_combiner = receiver.restitution_combiner.clone();
     world
         .extensions
-        .restore_binary(ext, &world.body_ids, limits)?;
+        .restore_binary(ext, &world.body_ids, &mut budget)?;
     if frame.required_capabilities != capabilities(&world.extensions, &world.custom) {
         return Err(PhysicsError::BinaryCapabilityMissing);
     }
@@ -374,14 +384,14 @@ fn decode_into(
 fn restore_topology(
     world: &mut World2d,
     sections: &mut BinaryReader<'_>,
-    limits: BinaryLimits,
+    budget: &mut BinaryBudget,
     origin: Option<DVec2>,
 ) -> Result<(Vec<DVec2>, outputs::Hybrid), PhysicsError> {
     let f64_world = origin.is_some();
-    let positions = bodies::decode(section(sections, BODIES, limits)?, world, limits, f64_world)?;
-    shapes::decode(section(sections, SHAPES, limits)?, world, limits)?;
-    constraints::decode(section(sections, CONSTRAINTS, limits)?, world, limits)?;
-    islands::decode(section(sections, ISLANDS, limits)?, world)?;
+    let positions = bodies::decode(section(sections, BODIES, budget)?, world, budget, f64_world)?;
+    shapes::decode(section(sections, SHAPES, budget)?, world, budget)?;
+    constraints::decode(section(sections, CONSTRAINTS, budget)?, world, budget)?;
+    islands::decode(section(sections, ISLANDS, budget)?, world)?;
     validate::topology(world, origin, &positions)?;
     world.recompute_all_max_extents();
     world.one_way_count = world
@@ -398,21 +408,21 @@ fn restore_topology(
         world.awake_bvh_dirty = true;
     }
     let hybrid = outputs::decode(
-        section(sections, OUTPUTS, limits)?,
+        section(sections, OUTPUTS, budget)?,
         world,
         f64_world,
-        limits,
+        budget,
     )?;
     Ok((positions, hybrid))
 }
 fn decode_custom(
     bytes: &[u8],
     world: &mut World2d,
-    limits: BinaryLimits,
+    budget: &mut BinaryBudget,
     registry: &CustomConstraintRegistry2d,
 ) -> Result<(), PhysicsError> {
     let mut r = BinaryReader::new(bytes);
-    world.custom = custom::Custom2d::decode_binary(&mut r, limits, registry, world)?;
+    world.custom = custom::Custom2d::decode_binary(&mut r, budget, registry, world)?;
     if !world.custom.has_state() {
         return Err(PhysicsError::BinaryMalformed);
     }
@@ -497,7 +507,6 @@ impl World2d {
         out: &mut Vec<u8>,
         registry: &CustomConstraintRegistry2d,
     ) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         encode_all(
             self,
             out,
@@ -557,7 +566,6 @@ impl World2d {
         registry: &CustomConstraintRegistry2d,
         limits: BinaryLimits,
     ) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         let staged = decode_into(self, bytes, limits, WorldKind::World2d, registry)?;
         if staged.world.canonical_digest(DigestMode::ExactInternal)? != staged.digest {
             return Err(PhysicsError::BinaryMalformed);
@@ -581,7 +589,6 @@ impl World2dF64 {
         out: &mut Vec<u8>,
         registry: &CustomConstraintRegistry2d,
     ) -> Result<(), PhysicsError> {
-        self.inner.reject_if_stepping()?;
         encode_all(
             &self.inner,
             out,
@@ -640,7 +647,6 @@ impl World2dF64 {
         registry: &CustomConstraintRegistry2d,
         limits: BinaryLimits,
     ) -> Result<(), PhysicsError> {
-        self.inner.reject_if_stepping()?;
         let decoded = decode_into(&self.inner, bytes, limits, WorldKind::World2dF64, registry)?;
         let staged = Self {
             inner: decoded.world,
@@ -697,7 +703,12 @@ mod flat_v1_tests {
             let mut dst = World2d::new();
             dst.body_ids = w.body_ids.clone();
             assert_eq!(
-                bodies::decode(&bytes, &mut dst, BinaryLimits::default(), false),
+                bodies::decode(
+                    &bytes,
+                    &mut dst,
+                    &BinaryBudget::new(BinaryLimits::default()),
+                    false
+                ),
                 Err(PhysicsError::BinaryMalformed)
             );
         }
@@ -734,17 +745,22 @@ mod flat_v1_tests {
             let mut dst = World2d::new();
             dst.joint_ids = w.joint_ids.clone();
             assert_eq!(
-                constraints::decode(&bytes, &mut dst, BinaryLimits::default()),
+                constraints::decode(
+                    &bytes,
+                    &mut dst,
+                    &BinaryBudget::new(BinaryLimits::default())
+                ),
                 Err(PhysicsError::BinaryMalformed)
             );
         }
     }
 
     fn extract_section(frame_bytes: &[u8], target_tag: u32) -> Option<&[u8]> {
-        let frame = decode_frame(frame_bytes, WorldKind::World2d, BinaryLimits::default()).ok()?;
+        let mut budget = BinaryBudget::new(BinaryLimits::default());
+        let frame = decode_frame_with_budget(frame_bytes, WorldKind::World2d, &mut budget).ok()?;
         let mut r = BinaryReader::new(frame.payload);
         while r.remaining() > 0 {
-            let (tag, body) = any_section(&mut r, BinaryLimits::default()).ok()?;
+            let (tag, body) = any_section(&mut r, &budget).ok()?;
             if tag == target_tag {
                 return Some(body);
             }
@@ -848,7 +864,11 @@ mod flat_v1_tests {
         let mut dst = World2d::new();
         dst.shape_ids = w.shape_ids.clone();
         assert_eq!(
-            shapes::decode(&bad_fric, &mut dst, BinaryLimits::default()),
+            shapes::decode(
+                &bad_fric,
+                &mut dst,
+                &mut BinaryBudget::new(BinaryLimits::default()),
+            ),
             Err(PhysicsError::BinaryMalformed)
         );
 
@@ -857,7 +877,11 @@ mod flat_v1_tests {
         let mut dst2 = World2d::new();
         dst2.shape_ids = w.shape_ids.clone();
         assert_eq!(
-            shapes::decode(&bad_rest, &mut dst2, BinaryLimits::default()),
+            shapes::decode(
+                &bad_rest,
+                &mut dst2,
+                &mut BinaryBudget::new(BinaryLimits::default()),
+            ),
             Err(PhysicsError::BinaryMalformed)
         );
     }
@@ -881,7 +905,11 @@ mod flat_v1_tests {
         let mut dst = World2d::new();
         dst.joint_ids = w.joint_ids.clone();
         assert_eq!(
-            constraints::decode(&bad_impulse, &mut dst, BinaryLimits::default()),
+            constraints::decode(
+                &bad_impulse,
+                &mut dst,
+                &BinaryBudget::new(BinaryLimits::default()),
+            ),
             Err(PhysicsError::BinaryMalformed)
         );
 
@@ -900,7 +928,11 @@ mod flat_v1_tests {
         let mut dst_weld = World2d::new();
         dst_weld.joint_ids = w_weld.joint_ids.clone();
         assert_eq!(
-            constraints::decode(&weld_encoded, &mut dst_weld, BinaryLimits::default()),
+            constraints::decode(
+                &weld_encoded,
+                &mut dst_weld,
+                &BinaryBudget::new(BinaryLimits::default()),
+            ),
             Err(PhysicsError::InvalidParameter)
         );
 
@@ -919,7 +951,11 @@ mod flat_v1_tests {
         let mut dst_dist = World2d::new();
         dst_dist.joint_ids = w_dist.joint_ids.clone();
         assert_eq!(
-            constraints::decode(&dist_encoded, &mut dst_dist, BinaryLimits::default()),
+            constraints::decode(
+                &dist_encoded,
+                &mut dst_dist,
+                &BinaryBudget::new(BinaryLimits::default()),
+            ),
             Err(PhysicsError::InvalidParameter)
         );
     }
@@ -929,8 +965,9 @@ mod flat_v1_tests {
         let w = World2d::new();
         let mut frame_bytes = Vec::new();
         w.encode_binary_state(&mut frame_bytes).unwrap();
+        let mut budget = BinaryBudget::new(BinaryLimits::default());
         let frame =
-            decode_frame(&frame_bytes, WorldKind::World2d, BinaryLimits::default()).unwrap();
+            decode_frame_with_budget(&frame_bytes, WorldKind::World2d, &mut budget).unwrap();
 
         // Empty CUST section (`next = 0, blocks = 0`) is non-canonical and must be rejected.
         let mut empty_cust_body = Vec::new();

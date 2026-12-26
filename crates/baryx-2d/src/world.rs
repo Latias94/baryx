@@ -41,7 +41,9 @@ pub use host::JointDrive2d;
 mod prediction;
 use prediction::KinematicTarget;
 mod pull_step;
-pub use pull_step::{StepProgress2d, StepStatus2d};
+pub use pull_step::{WorldStep2d, WorldStepExecutor2d};
+#[cfg(feature = "f64-world")]
+pub use pull_step::{WorldStep2dF64, WorldStepExecutor2dF64};
 mod query;
 mod reconcile;
 pub use baryx_core::{BodyChangeFlags, ReconcileOutcome, ReconcilePolicy};
@@ -181,7 +183,7 @@ pub struct World2d {
     custom: custom::Custom2d,
     friction_combiner: Option<Combiner2d>,
     restitution_combiner: Option<Combiner2d>,
-    pull_step: pull_step::PullStepState2d,
+    step_session: baryx_core::scheduler::StepSession,
     step_index: u64,
     prev_substep_h: f32,
     gravity: Vec2,
@@ -322,13 +324,13 @@ impl StepProfile2d {
 
 impl Clone for World2d {
     fn clone(&self) -> Self {
-        let mut cloned = Self {
+        Self {
             empty_roots: self.empty_roots.clone(),
             extensions: self.extensions.clone(),
             custom: self.custom.clone(),
             friction_combiner: self.friction_combiner.clone(),
             restitution_combiner: self.restitution_combiner.clone(),
-            pull_step: pull_step::PullStepState2d::default(),
+            step_session: baryx_core::scheduler::StepSession::default(),
             step_index: self.step_index,
             prev_substep_h: self.prev_substep_h,
             gravity: self.gravity,
@@ -397,11 +399,7 @@ impl Clone for World2d {
             events: self.events.clone(),
             last_log: self.last_log.clone(),
             profile: self.profile.clone(),
-        };
-        if self.pull_step.is_active() {
-            cloned.abort_trial_attempt(None, true);
         }
-        cloned
     }
 }
 
@@ -455,7 +453,7 @@ impl World2d {
             custom: custom::Custom2d::default(),
             friction_combiner: None,
             restitution_combiner: None,
-            pull_step: pull_step::PullStepState2d::default(),
+            step_session: baryx_core::scheduler::StepSession::default(),
             epoch: 0,
             epoch_kind: QueryEpoch2d::Committed,
             one_way_count: 0,
@@ -505,20 +503,10 @@ impl World2d {
         Ok(Self::from_validated(gravity, config))
     }
 
-    #[inline]
-    pub(super) fn reject_if_stepping(&self) -> Result<(), PhysicsError> {
-        if self.pull_step.is_active() {
-            Err(PhysicsError::InvalidParameter)
-        } else {
-            Ok(())
-        }
-    }
-
     /// Replaces the configuration only after validating all numeric fields.
     /// Returns [`PhysicsError::NonFinite`] for NaN or infinity and
     /// [`PhysicsError::InvalidParameter`] for finite values outside their allowed ranges.
     pub fn set_config(&mut self, config: SolverConfig) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         config.validate()?;
         if self.config.speculative_distance != config.speculative_distance
             || self.config.linear_slop != config.linear_slop
@@ -536,11 +524,7 @@ impl World2d {
 
     /// Rebuilds any dirty query BVHs immediately so spatial queries reflect
     /// freshly spawned, destroyed, or teleported shapes prior to calling [`Self::step`].
-    /// No-op while a pull-model step is in progress.
     pub fn sync_queries(&mut self) {
-        if self.pull_step.is_active() {
-            return;
-        }
         self.rebuild_broadphase();
         self.epoch_kind = QueryEpoch2d::Synced;
     }
@@ -565,7 +549,6 @@ impl World2d {
 
     /// Updates world gravity vector (rejects non-finite inputs).
     pub fn set_gravity(&mut self, gravity: Vec2) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         if !gravity.is_finite() {
             return Err(PhysicsError::NonFinite);
         }

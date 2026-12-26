@@ -5,7 +5,6 @@ use super::*;
 impl World2d {
     /// Creates a rigid body, validating all finite transform and velocity fields.
     pub fn create_body(&mut self, desc: BodyDesc2d) -> Result<BodyId, PhysicsError> {
-        self.reject_if_stepping()?;
         if !desc.position.is_finite()
             || !desc.rotation.is_finite()
             || !desc.linear_velocity.is_finite()
@@ -118,7 +117,6 @@ impl World2d {
     /// Active contact ends and sensor exits are delivered by the next step, with their
     /// original handles even if the slots have since been reused.
     pub fn destroy_body(&mut self, body_id: BodyId) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         if !self.body_ids.is_valid(body_id.index, body_id.generation) {
             return Err(PhysicsError::InvalidHandle);
         }
@@ -208,6 +206,23 @@ impl World2d {
         Some(self.bodies[body_id.index as usize].awake)
     }
 
+    /// O(1) world-space center of mass, inverse mass vector, and inverse rotational inertia for
+    /// a live body.
+    ///
+    /// Returns `Some((world_com, inv_mass_xy, inv_inertia))`, or `None` if `id` is not a live
+    /// body handle. Static, kinematic, disabled, and quarantined bodies report zero mobility.
+    #[inline]
+    pub fn body_mobility_world(&self, id: BodyId) -> Option<(Vec2, Vec2, f32)> {
+        if !self.body_ids.is_valid(id.index, id.generation) {
+            return None;
+        }
+        let b = &self.bodies[id.index as usize];
+        if b.disabled || b.quarantined {
+            return Some((b.world_center, Vec2::ZERO, 0.0));
+        }
+        Some((b.world_center, Vec2::splat(b.inv_mass), b.inv_inertia))
+    }
+
     /// Teleports `body_id` to `transform` and wakes it.
     pub fn set_body_transform(
         &mut self,
@@ -224,7 +239,6 @@ impl World2d {
         transform: Transform2,
         teleported: bool,
     ) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         if !self.body_ids.is_valid(body_id.index, body_id.generation) {
             return Err(PhysicsError::InvalidHandle);
         }
@@ -276,7 +290,6 @@ impl World2d {
         linear: Vec2,
         angular: f32,
     ) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         if !self.body_ids.is_valid(body_id.index, body_id.generation) {
             return Err(PhysicsError::InvalidHandle);
         }
@@ -303,7 +316,6 @@ impl World2d {
 
     /// Applies a continuous force (Newtons) to `body_id`'s center of mass for the next step.
     pub fn apply_force(&mut self, body_id: BodyId, force: Vec2) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         if !self.body_ids.is_valid(body_id.index, body_id.generation) {
             return Err(PhysicsError::InvalidHandle);
         }
@@ -331,7 +343,6 @@ impl World2d {
 
     /// Applies an instantaneous linear impulse (N*s) at `body_id`'s center of mass.
     pub fn apply_impulse(&mut self, body_id: BodyId, impulse: Vec2) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         if !self.body_ids.is_valid(body_id.index, body_id.generation) {
             return Err(PhysicsError::InvalidHandle);
         }
@@ -362,6 +373,7 @@ impl World2d {
     pub(super) fn rebase_publications(
         &mut self,
         delta: Vec2,
+        shift_extensions: bool,
         moved: impl Fn(usize, &BodyMoveRecord2d) -> (Vec2, Vec2),
     ) -> Result<(), PhysicsError> {
         if self
@@ -381,7 +393,9 @@ impl World2d {
         {
             return Err(PhysicsError::NonFinite);
         }
-        self.extensions.shift(delta)?;
+        if shift_extensions {
+            self.extensions.shift(delta)?;
+        }
         for c in self.contacts.iter_mut().chain(&mut self.sleeping_contacts) {
             for p in c.manifold.points_mut() {
                 p.point -= delta;
@@ -393,9 +407,14 @@ impl World2d {
         Ok(())
     }
 
-    /// Shifts all body transforms by `-delta` for seamless floating-origin rebasing.
+    /// Shifts all body transforms by `-delta`, notifies registered extensions via
+    /// [`WorldExtension::on_shift_origin_2d`], and synchronizes query BVHs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PhysicsError::NonFinite`] if `delta` or any shifted body, target, contact, or
+    /// move coordinate overflows `f32`, or propagates any extension callback error atomically.
     pub fn shift_origin(&mut self, delta: Vec2) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         if !delta.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -420,7 +439,7 @@ impl World2d {
                 }
             }
         }
-        self.rebase_publications(delta, |_, m| {
+        self.rebase_publications(delta, true, |_, m| {
             (m.prev_transform.p - delta, m.transform.p - delta)
         })?;
         for idx in 0..self.bodies.len() {
@@ -441,6 +460,7 @@ impl World2d {
         self.static_bvh_dirty = true;
         self.sleeping_bvh_dirty = true;
         self.awake_bvh_dirty = true;
+        self.sync_queries();
         Ok(())
     }
 

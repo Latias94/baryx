@@ -469,8 +469,9 @@ pub(super) fn encode(world: &World2d, out: &mut Vec<u8>) -> Result<(), PhysicsEr
 pub(super) fn decode(
     bytes: &[u8],
     world: &mut World2d,
-    limits: BinaryLimits,
+    budget: &BinaryBudget,
 ) -> Result<(), PhysicsError> {
+    let limits = budget.limits();
     let mut r = BinaryReader::new(bytes);
     let joints = r.limited_records(BinaryLimitKind::Joints, limits.max_joints, 60)?;
     if joints != world.joint_ids.high_water_mark() {

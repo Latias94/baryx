@@ -1,20 +1,23 @@
 //! Deterministic 2D collision geometry and queries without a simulation world.
 //!
-//! Choose this crate for offline geometry checks, narrowphase contacts or standalone
-//! shape casts. It sits on `baryx-foundation` and supplies `baryx-2d` with [Shape2d]
-//! and [Manifold2d]. Use one-sided chain segments for connected terrain and constraint planes for sliding.
+//! Choose this crate for offline geometry checks, narrowphase contacts, concave polygon
+//! decomposition, ghost-connected chains, buoyancy clipping, or standalone shape casts. It sits
+//! on `baryx-foundation` and supplies `baryx-2d` with [Shape2d] and [Manifold2d].
 //!
-//! ## World-free queries
+//! ## World-free queries & geometry builders
 //!
-//! Use [try_project_point_2d] for checked unsigned boundary distances and
-//! [PointProjection2d::signed_distance] to distinguish the solid interior.
-//! [shape_distance_2d] instead measures separation between closed sets, so
-//! touching and penetrating pairs both return zero. [MutableCompoundShape2d]
-//! participates through its independently placed child shapes.
-//!
-//! [StaticScene2d] indexes placed shapes. [PolylineBvh2d] and [TriangleMesh2d]
-//! also support borrowed vertex buffers with their respective `from_slice`
-//! constructors. These types share [QueryCollector2d] ray policies.
+//! - Use [try_project_point_2d] for checked unsigned boundary distances and
+//!   [PointProjection2d::signed_distance] to distinguish the solid interior.
+//!   [shape_distance_2d] instead measures separation between closed sets, so touching and
+//!   penetrating pairs both return zero. [MutableCompoundShape2d] participates through its
+//!   independently placed child shapes (keyed by [CompoundChildId]).
+//! - Use [decompose_polygon_2d] / [decompose_polygon_2d_with_radius] to deterministically split
+//!   simple concave polygons into validated CCW [ConvexPolygon2d] pieces invariant to winding
+//!   and cyclic start vertex, [build_chain_segments_2d] for smooth ghost-vertex terrain chains,
+//!   and [submerged_area_2d] / [submerged_area_relative_2d] for exact fluid displacement.
+//! - [StaticScene2d] indexes placed shapes. [PolylineBvh2d] and [TriangleMesh2d] also support
+//!   borrowed vertex buffers with their respective `from_slice` constructors. These types share
+//!   [QueryCollector2d] ray policies.
 //!
 //! ```rust
 //! use baryx_foundation::{bvh::{CollisionFilter, Ray2d}, math::{Transform2, Vec2}, simd::SimdMode};
@@ -30,6 +33,24 @@
 //! let ray = Ray2d { origin: -Vec2::X, dir: Vec2::X, max_t: 2.0 };
 //! let hit = scene.raycast_closest(ray, CollisionFilter::ALL, SimdMode::Auto).unwrap();
 //! assert_eq!((hit.t, hit.user_data), (0.5, 42));
+//! ```
+//!
+//! ## Concave decomposition & ghost chains
+//!
+//! ```rust
+//! use baryx_foundation::{error::PhysicsError, math::Vec2};
+//! use baryx_geom2d::{build_chain_segments_2d, decompose_polygon_2d};
+//! # fn main() -> Result<(), PhysicsError> {
+//! let l_shape = [
+//!     Vec2::new(0.0, 0.0), Vec2::new(2.0, 0.0), Vec2::new(2.0, 1.0),
+//!     Vec2::new(1.0, 1.0), Vec2::new(1.0, 2.0), Vec2::new(0.0, 2.0),
+//! ];
+//! let convex_parts = decompose_polygon_2d(&l_shape)?;
+//! assert_eq!(convex_parts.len(), 2);
+//!
+//! let chain = build_chain_segments_2d(&[Vec2::ZERO, Vec2::X, Vec2::new(2.0, 0.5)], false, None, None)?;
+//! assert_eq!(chain.len(), 2);
+//! # Ok(()) }
 //! ```
 //!
 //! ## Ray origins

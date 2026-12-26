@@ -1,7 +1,7 @@
 //! Analytic displaced areas and first moments in the solid's local frame.
 use crate::{
     Shape2d,
-    precision::{Vector64, wide},
+    precision::{narrow, wide},
 };
 use baryx_foundation::{
     error::PhysicsError,
@@ -23,7 +23,7 @@ impl<P: Copy + Into<DVec2>> FluidLine2d<P> {
         if !point.into().is_finite() || !normal.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
-        if abs_f64(wide(normal).norm2() - 1.) > 1e-6 {
+        if abs_f64(wide(normal).length_squared() - 1.) > 1e-6 {
             return Err(PhysicsError::InvalidParameter);
         }
         Ok(Self { point, normal })
@@ -73,7 +73,7 @@ pub fn submerged_area_relative_2d(
     .finish()
 }
 pub(crate) fn valid_tf(tf: Transform2) -> bool {
-    tf.p.is_finite() && abs_f64(wide(Vec2::new(tf.q.cos, tf.q.sin)).norm2() - 1.) <= 1e-5
+    tf.p.is_finite() && abs_f64(wide(Vec2::new(tf.q.cos, tf.q.sin)).length_squared() - 1.) <= 1e-5
 }
 #[derive(Default, Clone, Copy)]
 struct Moment {
@@ -83,25 +83,25 @@ struct Moment {
 impl Moment {
     fn add(&mut self, rhs: Self) {
         self.area += rhs.area;
-        self.m = self.m.add(rhs.m);
+        self.m += rhs.m;
     }
     fn translated(self, p: DVec2) -> Self {
         Self {
-            m: self.m.add(p.scale(self.area)),
+            m: self.m + p * self.area,
             ..self
         }
     }
     fn signed_triangle(a: DVec2, b: DVec2, c: DVec2) -> Self {
-        let area = b.sub(a).cross(c.sub(a)) * 0.5;
+        let area = (b - a).perp_dot(c - a) * 0.5;
         Self {
             area,
-            m: a.add(b).add(c).scale(area / 3.),
+            m: (a + b + c) * (area / 3.),
         }
     }
     fn unsigned(mut self) -> Self {
         if self.area < 0. {
             self.area = -self.area;
-            self.m = self.m.scale(-1.);
+            self.m = self.m * -1.;
         }
         self
     }
@@ -129,7 +129,7 @@ impl Areas {
             self.full
         };
         let center = if part.area > 0. {
-            part.m.scale(1. / part.area).narrow()
+            narrow(part.m * (1. / part.area))
         } else {
             Vec2::ZERO
         };
@@ -171,11 +171,15 @@ fn polygon(points: &[DVec2], n: DVec2, h: f64) -> Areas {
         dry |= db > 0.;
         // Signed crossings pair up even for nearly collinear notches.
         if (da < 0.) != (db < 0.) {
-            let cut = a.add(b.sub(a).scale(da / (da - db)));
-            width += if da < 0. { n.cross(cut) } else { -n.cross(cut) };
+            let cut = a + (b - a) * (da / (da - db));
+            width += if da < 0. {
+                n.perp_dot(cut)
+            } else {
+                -n.perp_dot(cut)
+            };
         }
         if (da < 0. && db > 0.) || (da > 0. && db < 0.) {
-            clipped[k] = a.add(b.sub(a).scale(da / (da - db)));
+            clipped[k] = a + (b - a) * (da / (da - db));
             k += 1;
         }
         if db <= 0. {
@@ -196,7 +200,7 @@ fn perp(a: DVec2) -> DVec2 {
     DVec2::new(-a.y, a.x)
 }
 fn unit(a: DVec2) -> DVec2 {
-    a.scale(1. / sqrt_f64(a.norm2()))
+    a * (1. / sqrt_f64(a.length_squared()))
 }
 // First-quadrant angle. Two half-angle reductions bound the alternating
 // series argument by tan(pi/16), retaining f64 precision at tangencies.
@@ -224,7 +228,7 @@ fn segment(dir: DVec2, s: f64, c: f64) -> Moment {
     };
     Moment {
         area,
-        m: dir.scale(2. / 3. * s * s * s),
+        m: dir * (2. / 3. * s * s * s),
     }
 }
 fn minor(dir: DVec2, c: f64, axis: Option<DVec2>) -> Moment {
@@ -237,9 +241,9 @@ fn minor(dir: DVec2, c: f64, axis: Option<DVec2>) -> Moment {
     };
     // Intersect with the outward half-disk of a capsule end. When the
     // diameter splits the chord, one triangle and a smaller segment remain.
-    let mid = dir.scale(c);
-    let side = perp(dir).scale(s);
-    let (a, b) = (mid.add(side), mid.sub(side));
+    let mid = dir * c;
+    let side = perp(dir) * s;
+    let (a, b) = (mid + side, mid - side);
     let (da, db) = (a.dot(u), b.dot(u));
     if da == 0. && db == 0. {
         return if dir.dot(u) > 0. {
@@ -254,17 +258,17 @@ fn minor(dir: DVec2, c: f64, axis: Option<DVec2>) -> Moment {
     if da >= 0. && db >= 0. {
         return segment(dir, s, c);
     }
-    let cut = a.add(b.sub(a).scale(da / (da - db)));
+    let cut = a + (b - a) * (da / (da - db));
     let end = if da > 0. { a } else { b };
     let mut rim = perp(u);
     if rim.dot(dir) < 0. {
-        rim = rim.scale(-1.);
+        rim = rim * -1.;
     }
-    let bisector = end.add(rim);
+    let bisector = end + rim;
     let mut part = segment(
         unit(bisector),
-        0.5 * sqrt_f64(end.sub(rim).norm2()),
-        0.5 * sqrt_f64(bisector.norm2()),
+        0.5 * sqrt_f64((end - rim).length_squared()),
+        0.5 * sqrt_f64(bisector.length_squared()),
     );
     part.add(Moment::signed_triangle(cut, end, rim).unsigned());
     part
@@ -279,18 +283,18 @@ fn disk(center: DVec2, r: f64, axis: Option<DVec2>, n: DVec2, h: f64) -> Areas {
     );
     let d = (h - center.dot(n)) / r;
     let wet = if d <= 0. {
-        minor(n.scale(-1.), -d, axis)
+        minor(n * -1., -d, axis)
     } else {
         let dry = minor(n, d, axis);
         Moment {
             area: full.area - dry.area,
-            m: full.m.sub(dry.m),
+            m: full.m - dry.m,
         }
     };
     let place = |p: Moment| {
         Moment {
             area: p.area * r * r,
-            m: p.m.scale(r * r * r),
+            m: p.m * (r * r * r),
         }
         .translated(center)
     };
@@ -330,8 +334,8 @@ pub(crate) fn measure(
     }
     let q = unit(wide(Vec2::new(tf.q.cos, tf.q.sin)));
     let normal = unit(wide(line.normal));
-    let n = unit(DVec2::new(q.dot(normal), q.cross(normal)));
-    let h = line.point.sub(origin).sub(wide(tf.p)).dot(normal);
+    let n = unit(DVec2::new(q.dot(normal), q.perp_dot(normal)));
+    let h = (line.point - origin - wide(tf.p)).dot(normal);
     if h.is_nan() {
         return Err(PhysicsError::NonFinite);
     }
@@ -359,10 +363,10 @@ pub(crate) fn measure(
             if a == b {
                 disk(a, r, None, n, h)
             } else {
-                let u = unit(b.sub(a));
-                let v = perp(u).scale(r);
-                let mut strip = polygon(&[a.add(v), a.sub(v), b.sub(v), b.add(v)], n, h);
-                strip.merge(disk(a, r, Some(u.scale(-1.)), n, h));
+                let u = unit(b - a);
+                let v = perp(u) * r;
+                let mut strip = polygon(&[a + v, a - v, b - v, b + v], n, h);
+                strip.merge(disk(a, r, Some(u * -1.), n, h));
                 strip.merge(disk(b, r, Some(u), n, h));
                 strip
             }
@@ -370,10 +374,7 @@ pub(crate) fn measure(
         _ => return Err(PhysicsError::InvalidParameter),
     };
     for p in [&mut sum.full, &mut sum.wet] {
-        p.m = q
-            .scale(p.m.x)
-            .add(perp(q).scale(p.m.y))
-            .add(wide(tf.p).scale(p.area));
+        p.m = q * p.m.x + perp(q) * p.m.y + wide(tf.p) * p.area;
     }
     Ok(sum)
 }

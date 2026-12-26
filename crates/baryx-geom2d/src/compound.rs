@@ -1,7 +1,7 @@
 //! Editable local geometry. World instances retain an independent shape per child.
 use crate::{
     FluidLine2d, MassProperties2d, Shape2d, SubmergedArea2d,
-    precision::{Vector64, wide},
+    precision::wide,
     submerged::{Areas, measure, valid_tf},
 };
 use alloc::vec::Vec;
@@ -12,14 +12,7 @@ use baryx_foundation::{
     math::{Aabb2, DVec2, Rot2, Transform2, Vec2},
 };
 
-/// Stable within a compound. Reusing a vacant slot advances its generation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct CompoundChildId {
-    /// Local slot index.
-    pub index: u32,
-    /// Odd live generation.
-    pub generation: u32,
-}
+pub use baryx_foundation::id::CompoundChildId;
 /// Physical child descriptor, expressed in the compound frame.
 #[derive(Clone, Debug)]
 pub struct CompoundChild2d {
@@ -116,7 +109,7 @@ impl MutableCompoundShape2d {
         let extent = root.min.abs().max(root.max.abs());
         let size = f64::from(extent.x) + f64::from(extent.y);
         let translation = f64::from(t.p.x.abs()) + f64::from(t.p.y.abs());
-        let scale_error = (wide(Vec2::new(t.q.cos, t.q.sin)).norm2() - 1.).abs();
+        let scale_error = (wide(Vec2::new(t.q.cos, t.q.sin)).length_squared() - 1.).abs();
         // The composed origin and rotation each round in f32. A non-unit
         // rotation also scales core coordinates but not the disk radius.
         8. * f64::from(f32::EPSILON) * (self.nodes[1].max_offset + size + translation)
@@ -301,7 +294,7 @@ impl MutableCompoundShape2d {
                 return MassProperties2d::default();
             }
             mass += f64::from(p.mass);
-            moment = moment.add(c.scale(f64::from(p.mass)));
+            moment += c * f64::from(p.mass);
         }
         if mass == 0. {
             return MassProperties2d::default();
@@ -309,7 +302,8 @@ impl MutableCompoundShape2d {
         let center = Vec2::new((moment.x / mass) as f32, (moment.y / mass) as f32);
         let mut inertia = 0.0;
         for (p, c) in parts {
-            inertia += f64::from(p.inertia) + f64::from(p.mass) * c.sub(wide(center)).norm2();
+            inertia +=
+                f64::from(p.inertia) + f64::from(p.mass) * (c - wide(center)).length_squared();
         }
         let (mass, inertia) = (mass as f32, inertia as f32);
         if mass <= 0.

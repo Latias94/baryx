@@ -13,7 +13,6 @@ impl World2d {
         self.ignored.contains(a, b)
     }
     fn edit_pair(&mut self, a: BodyId, b: BodyId, value: bool) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         if a == b {
             return Err(PhysicsError::InvalidParameter);
         }
@@ -80,7 +79,6 @@ impl World2d {
     }
     /// Apply a world impulse and its angular moment about the current mass center.
     pub fn apply_impulse_at_point(&mut self, id: BodyId, impulse: Vec2, world_point: Vec2) -> Res {
-        self.reject_if_stepping()?;
         let i = self.dynamic_index(id)?;
         let b = self.bodies[i];
         let r = world_point - b.world_center;
@@ -93,7 +91,6 @@ impl World2d {
     }
     /// Apply a continuous scalar torque (N*m) for the next step.
     pub fn apply_torque(&mut self, id: BodyId, torque: f32) -> Res {
-        self.reject_if_stepping()?;
         if !torque.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -108,7 +105,6 @@ impl World2d {
     }
     /// Apply an instantaneous angular impulse (N*m*s).
     pub fn apply_angular_impulse(&mut self, id: BodyId, impulse: f32) -> Res {
-        self.reject_if_stepping()?;
         if !impulse.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -124,7 +120,6 @@ impl World2d {
     }
     /// Wake a live body (and its sleeping island, if any).
     pub fn wake_body(&mut self, id: BodyId) -> Res {
-        self.reject_if_stepping()?;
         let i = self.body_index(id)?;
         self.wake_body_internal(i);
         Ok(())
@@ -132,14 +127,12 @@ impl World2d {
     /// Wake every sleeping body currently touching or jointed to `id`
     /// (for example, after dynamically changing a filter or hook predicate).
     pub fn wake_touching(&mut self, id: BodyId) -> Res {
-        self.reject_if_stepping()?;
         let _ = self.body_index(id)?;
         self.wake_contact_neighbors(id);
         self.wake_joint_neighbors(id);
         Ok(())
     }
     fn change_flag(&mut self, id: BodyId, flag: u32, enabled: bool) -> Res {
-        self.reject_if_stepping()?;
         let i = self.dynamic_index(id)?;
         let slot = self
             .body_slots
@@ -163,7 +156,6 @@ impl World2d {
     }
     /// Set nonnegative linear and angular damping rates in inverse seconds.
     pub fn set_body_damping(&mut self, id: BodyId, linear: f32, angular: f32) -> Res {
-        self.reject_if_stepping()?;
         let i = self.dynamic_index(id)?;
         if !linear.is_finite() || !angular.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -178,7 +170,6 @@ impl World2d {
     }
     /// Set a finite multiplier for world gravity.
     pub fn set_body_gravity_scale(&mut self, id: BodyId, scale: f32) -> Res {
-        self.reject_if_stepping()?;
         let i = self.dynamic_index(id)?;
         if !scale.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -216,7 +207,6 @@ impl World2d {
         center: Vec2,
         inertia: f32,
     ) -> Res {
-        self.reject_if_stepping()?;
         let i = self.dynamic_index(id)?;
         if !center.is_finite() || !mass.is_finite() || !inertia.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -254,7 +244,6 @@ impl World2d {
         Ok(())
     }
     fn update_membership(&mut self, id: BodyId, ty: BodyType, enabled: bool) -> Res {
-        self.reject_if_stepping()?;
         let i = self.body_index(id)?;
         let old = self
             .body_slots
@@ -430,7 +419,6 @@ impl World2d {
 
     /// Park the connected dynamic component, or wake its circular sleep list.
     pub fn set_body_sleeping(&mut self, id: BodyId, sleeping: bool) -> Res {
-        self.reject_if_stepping()?;
         let i = self.dynamic_index(id)?;
         if self.bodies[i].disabled {
             return Err(PhysicsError::InvalidParameter);
@@ -572,7 +560,6 @@ impl World2d {
         motor: bool,
         limits: bool,
     ) -> Res {
-        self.reject_if_stepping()?;
         let old = self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
         if !d.hertz.is_finite() || !d.damping_ratio.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -620,7 +607,6 @@ impl World2d {
         rolling_resistance: f32,
         tangent_speed: f32,
     ) -> Res {
-        self.reject_if_stepping()?;
         if !self.shape_ids.is_valid(id.index, id.generation) {
             return Err(PhysicsError::InvalidHandle);
         }
@@ -733,7 +719,6 @@ impl World2d {
         friction_rule: baryx_core::CoefficientCombineRule,
         restitution_rule: baryx_core::CoefficientCombineRule,
     ) -> Res {
-        self.reject_if_stepping()?;
         if !self.shape_ids.is_valid(id.index, id.generation) {
             return Err(PhysicsError::InvalidHandle);
         }
@@ -785,11 +770,8 @@ impl World2d {
     /// `(friction_a, material_a, friction_b, material_b) -> combined_friction`.
     ///
     /// When installed, it overrides per-shape friction combine rules; outputs are sanitized to
-    /// finite non-negative values. No-op while a pull-model step is in progress.
+    /// finite non-negative values.
     pub fn set_friction_combiner(&mut self, combiner: Option<MaterialCombinerFn>) {
-        if self.pull_step.is_active() {
-            return;
-        }
         self.friction_combiner = combiner.map(Combiner2d);
         self.refresh_all_contacts_material();
         self.wake_sleepers(false);
@@ -800,11 +782,8 @@ impl World2d {
     /// `(restitution_a, material_a, restitution_b, material_b) -> combined_restitution`.
     ///
     /// When installed, it overrides per-shape restitution combine rules; outputs are clamped to
-    /// `[0.0, 1.0]`. No-op while a pull-model step is in progress.
+    /// `[0.0, 1.0]`.
     pub fn set_restitution_combiner(&mut self, combiner: Option<MaterialCombinerFn>) {
-        if self.pull_step.is_active() {
-            return;
-        }
         self.restitution_combiner = combiner.map(Combiner2d);
         self.refresh_all_contacts_material();
         self.wake_sleepers(false);
@@ -812,7 +791,6 @@ impl World2d {
     }
     /// Toggle endpoint collision suppression on a live joint without destroying or recreating it.
     pub fn set_joint_collide_connected(&mut self, id: JointId, collide_connected: bool) -> Res {
-        self.reject_if_stepping()?;
         let old = *self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
         if matches!(old.kind, JointKind2d::Filter) && collide_connected {
             return Err(PhysicsError::InvalidParameter);
@@ -864,7 +842,6 @@ impl World2d {
         id: JointId,
         spring: Option<crate::joint::JointSpring2d>,
     ) -> Res {
-        self.reject_if_stepping()?;
         let old = *self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
         let is_distance = match old.kind {
             JointKind2d::Revolute { .. } | JointKind2d::Prismatic { .. } => false,
@@ -897,7 +874,6 @@ impl World2d {
     /// Updates the target angle (rad), translation (m), or length (m) of an active
     /// [`crate::joint::JointSpring2d`] on `id`, preserving its warm-start impulse.
     pub fn set_joint_spring_target(&mut self, id: JointId, target: f32) -> Res {
-        self.reject_if_stepping()?;
         let old = *self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
         let is_distance = matches!(old.kind, JointKind2d::Distance { .. });
         let mut sp = self.joints[id.index as usize]
@@ -913,7 +889,6 @@ impl World2d {
 
     /// Updates the optional maximum force/torque cap of an active [`crate::joint::JointSpring2d`].
     pub fn set_joint_spring_limits(&mut self, id: JointId, max_effort: Option<f32>) -> Res {
-        self.reject_if_stepping()?;
         let old = *self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
         let is_distance = matches!(old.kind, JointKind2d::Distance { .. });
         let mut sp = self.joints[id.index as usize]

@@ -4,7 +4,7 @@ use crate::{
     QueryCollector2d, QueryHit2d, ShapeRayHit2d, TessellationConfig2d,
     distance::project_core,
     outline::{emit, local_box},
-    precision::{Vector64, wide},
+    precision::{narrow, wide},
     spatial::{Index, slab, valid_box},
     sweep::valid,
 };
@@ -17,7 +17,7 @@ use baryx_foundation::{
 };
 
 fn turn(a: Vec2, b: Vec2, p: Vec2) -> f64 {
-    wide(b).sub(wide(a)).cross(wide(p).sub(wide(a)))
+    (wide(b) - wide(a)).perp_dot(wide(p) - wide(a))
 }
 fn triangle(v: [Vec2; 3], p: Vec2) -> bool {
     let [a, b, c] = v;
@@ -25,22 +25,22 @@ fn triangle(v: [Vec2; 3], p: Vec2) -> bool {
     s.iter().all(|&x| x >= 0.) || s.iter().all(|&x| x <= 0.)
 }
 pub(crate) fn ray_edge(ray: Ray2d, a: Vec2, b: Vec2) -> Option<ShapeRayHit2d> {
-    let e = wide(b).sub(wide(a));
+    let e = wide(b) - wide(a);
     let d = wide(ray.dir);
-    let w = wide(a).sub(wide(ray.origin));
-    let det = d.cross(e);
+    let w = wide(a) - wide(ray.origin);
+    let det = d.perp_dot(e);
     if det == 0. {
         return None;
     }
-    let t = w.cross(e) / det;
-    let u = w.cross(d) / det;
+    let t = w.perp_dot(e) / det;
+    let u = w.perp_dot(d) / det;
     if !(0. ..=ray.max_t as f64).contains(&t) || !(0. ..=1.).contains(&u) {
         return None;
     }
     let normal = Vec2::new(-e.y as f32, e.x as f32).normalize_or_zero();
     Some(ShapeRayHit2d {
         t: t as f32 + 0.,
-        point: wide(ray.origin).add(d.scale(t)).narrow(),
+        point: narrow(wide(ray.origin) + d * t),
         normal: (if det > 0. { normal } else { -normal }).flush_subnormal(),
     })
 }
@@ -148,7 +148,7 @@ macro_rules! indexed_api {
                         .tree
                         .query_aabb_with(r, CollisionFilter::ALL, mode, |id| {
                             let v = self.data.points(id);
-                            let edge_hit = |a, b| slab(r, a, wide(b).sub(wide(a)), 1.).is_some();
+                            let edge_hit = |a, b| slab(r, a, wide(b) - wide(a), 1.).is_some();
                             let hit = match v.as_slice() {
                                 &[a, b] => edge_hit(a, b),
                                 &[a, b, c] => {

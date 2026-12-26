@@ -44,8 +44,9 @@ pub(super) fn encode(world: &World2d, out: &mut Vec<u8>) -> Result<(), PhysicsEr
 pub(super) fn decode(
     bytes: &[u8],
     world: &mut World2d,
-    limits: BinaryLimits,
+    budget: &BinaryBudget,
 ) -> Result<(), PhysicsError> {
+    let limits = budget.limits();
     let mut r = BinaryReader::new(bytes);
     let n = count(&mut r, world.joint_ids.live_count(), 12)?;
     let mut prev = None;
@@ -191,7 +192,10 @@ mod tests {
                     requested: slots as usize,
                 }
             };
-            assert_eq!(decode(&bytes, &mut world, limits), Err(error));
+            assert_eq!(
+                decode(&bytes, &mut world, &BinaryBudget::new(limits)),
+                Err(error)
+            );
         }
     }
 
@@ -221,7 +225,11 @@ mod tests {
             }
             w.u64(0).unwrap();
             assert_eq!(
-                decode(&bytes, &mut world, BinaryLimits::default()),
+                decode(
+                    &bytes,
+                    &mut world,
+                    &BinaryBudget::new(BinaryLimits::default())
+                ),
                 Err(InvalidHandle)
             );
         }
@@ -253,7 +261,7 @@ mod tests {
         }
         w.u64(0).unwrap();
         assert_eq!(
-            decode(&bytes, &mut world, limits),
+            decode(&bytes, &mut world, &BinaryBudget::new(limits)),
             Err(PhysicsError::BinaryLimitExceeded {
                 kind: BinaryLimitKind::Shapes,
                 limit: 31,

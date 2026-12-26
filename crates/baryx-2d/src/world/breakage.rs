@@ -10,7 +10,6 @@ impl World2d {
         force: Option<f32>,
         torque: Option<f32>,
     ) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         let mut d = *self
             .breakable_joint_desc(id)
             .ok_or(PhysicsError::InvalidHandle)?;

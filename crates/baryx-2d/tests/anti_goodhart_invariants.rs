@@ -341,8 +341,9 @@ fn breakage_wake_updates_sleep_profile_and_queries() {
         w.create_joint(JointDesc2d::revolute(a, b, Vec2::ZERO, Vec2::ZERO).with_break_force(1.))
             .unwrap();
         if pull {
-            w.begin_step(1. / 60.).unwrap();
-            assert!((0..8).any(|_| w.continue_step(128).unwrap() == StepStatus2d::Complete));
+            let mut step = w.begin_step(1. / 60.).unwrap();
+            assert!((0..8).any(|_| !step.continue_step_batched(128).unwrap()));
+            step.finish_step().unwrap();
         } else {
             w.step_default(1. / 60.).unwrap();
         }

@@ -1,7 +1,7 @@
 //! Euclidean queries on convex cores dilated by disks.
 use crate::{
     FeatureId, MutableCompoundShape2d, PointProjection2d, Shape2d,
-    precision::{Vector64, outward, wide},
+    precision::{narrow, outward, wide},
     sweep::{Core, valid},
 };
 use baryx_foundation::{
@@ -57,7 +57,7 @@ impl ShapeParts2d for MutableCompoundShape2d {
         let pad = self.pose_padding(t);
         let corner = |x, y| {
             let (x, y) = (f64::from(x), f64::from(y));
-            wide(t.p).add(DVec2::new(c * x - s * y, s * x + c * y))
+            wide(t.p) + DVec2::new(c * x - s * y, s * x + c * y)
         };
         let mut bounds = Aabb2::EMPTY;
         for x in [b.min.x, b.max.x] {
@@ -137,7 +137,7 @@ impl<S: ShapeParts2d> ProjectPoint2d for S {
                 if let Some(h) = project_relative(
                     c.points(),
                     c.r,
-                    wide(p).sub(origin),
+                    wide(p) - origin,
                     id,
                     origin,
                     wide(tf.q.rotate(Vec2::Y)),
@@ -179,13 +179,13 @@ pub fn distance_to_point_2d(s: &impl ProjectPoint2d, t: Transform2, p: Vec2) -> 
 }
 
 fn foot(p: DVec2, a: DVec2, b: DVec2) -> (DVec2, f64) {
-    let e = b.sub(a);
-    let t = if e.norm2() == 0. {
+    let e = b - a;
+    let t = if e.length_squared() == 0. {
         0.
     } else {
-        clamp_f64(p.sub(a).dot(e) / e.norm2(), 0., 1.)
+        clamp_f64((p - a).dot(e) / e.length_squared(), 0., 1.)
     };
-    (a.add(e.scale(t)), t)
+    (a + e * t, t)
 }
 fn edges<V: Copy + Into<DVec2>>(v: &[V]) -> impl Iterator<Item = (DVec2, DVec2)> + '_ {
     v.iter()
@@ -213,24 +213,24 @@ fn project_relative<V: Copy + Into<DVec2>>(
     let mut feature = FeatureId::CONSTANT;
     let mut face_normal = false;
     for (i, (a, b)) in edges(v).enumerate() {
-        let e = b.sub(a);
-        let side = e.cross(p.sub(a));
+        let e = b - a;
+        let side = e.perp_dot(p - a);
         interior &= side >= 0.;
         let (f, t) = foot(p, a, b);
         let on_face = t > 0. && t < 1.;
         // Use the area rather than subtracting two nearly equal coordinates.
         let d = if on_face {
-            side * side / e.norm2()
+            side * side / e.length_squared()
         } else {
-            p.sub(f).norm2()
+            (p - f).length_squared()
         };
         if d < best {
             q = f;
             face_normal = on_face;
             best = d;
-            if e.norm2() > 0. {
+            if e.length_squared() > 0. {
                 fallback = DVec2::new(-e.y, e.x)
-                    .scale((if v.len() > 2 { -1. } else { 1. }) / sqrt_f64(e.norm2()));
+                    * ((if v.len() > 2 { -1. } else { 1. }) / sqrt_f64(e.length_squared()));
                 feature = if t == 0. || t == 1. {
                     FeatureId::new(((i + t as usize) % v.len()) as u8, 0, false)
                 } else {
@@ -238,10 +238,10 @@ fn project_relative<V: Copy + Into<DVec2>>(
                 };
                 if v.len() == 2 && t > 0. && t < 1. {
                     // Use area for medial ties on long capsule axes.
-                    let ap = p.sub(a);
+                    let ap = p - a;
                     let tol = 8. * f64::EPSILON * ((e.x * ap.y).abs() + (e.y * ap.x).abs());
                     if side < -tol {
-                        fallback = fallback.scale(-1.)
+                        fallback = fallback * -1.
                     }
                     if side.abs() <= tol {
                         best = 0.
@@ -254,14 +254,14 @@ fn project_relative<V: Copy + Into<DVec2>>(
     let n = if face_normal || interior || d == 0. {
         fallback
     } else {
-        p.sub(q).scale(1. / d)
+        (p - q) * (1. / d)
     };
     let signed = if interior { -d - r } else { d - r };
-    let point = origin.add(q).add(n.scale(r)).narrow();
+    let point = narrow(origin + q + n * r);
     let distance = flush_subnormal_f32(signed.abs() as f32);
     (point.is_finite() && distance.is_finite()).then_some(PointProjection2d {
         point,
-        normal: n.narrow(),
+        normal: narrow(n),
         distance,
         inside: interior || (r > 0. && signed <= 0.),
         is_inside: signed < 0.,
@@ -293,26 +293,26 @@ struct Pair {
 }
 impl Pair {
     fn sq(&self) -> f64 {
-        self.a.sub(self.b).norm2()
+        (self.a - self.b).length_squared()
     }
 }
 fn segments(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> Pair {
-    let u = b.sub(a);
-    let v = d.sub(c);
-    let w = c.sub(a);
-    let det = u.cross(v);
+    let u = b - a;
+    let v = d - c;
+    let w = c - a;
+    let det = u.perp_dot(v);
     if det != 0. {
-        let s = w.cross(v) / det;
-        let t = w.cross(u) / det;
+        let s = w.perp_dot(v) / det;
+        let t = w.perp_dot(u) / det;
         if (0. ..=1.).contains(&s) && (0. ..=1.).contains(&t) {
-            let x = a.add(u.scale(s));
+            let x = a + u * s;
             return Pair { a: x, b: x, s, t };
         }
     } else {
         // A shared endpoint is exact even when reconstructing a projection
         // from its fraction would leave a tiny residual (e.g. 49 * (1/49)).
         let axis = if u == DVec2::ZERO { v } else { u };
-        if axis != DVec2::ZERO && w.cross(axis) == 0. {
+        if axis != DVec2::ZERO && w.perp_dot(axis) == 0. {
             let coord = |p: DVec2| {
                 if axis.x.abs() >= axis.y.abs() {
                     p.x
@@ -372,8 +372,8 @@ pub fn segment_distance_2d(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2) -> SegmentDis
     }
     let h = segments(wide(a0), wide(a1), wide(b0), wide(b1));
     SegmentDistance2d {
-        point_a: h.a.narrow(),
-        point_b: h.b.narrow(),
+        point_a: narrow(h.a),
+        point_b: narrow(h.b),
         s: h.s as f32,
         t: h.t as f32,
         distance_sq: h.sq() as f32,
@@ -403,14 +403,14 @@ impl PlacedCore {
         use baryx_foundation::math::{max_f64, min_f64};
         let core = Core::new(shape, Transform2::IDENTITY);
         let mut v = [DVec2::ZERO; crate::shape::MAX_POLYGON_VERTICES_2D];
-        let offset = wide(t.p).sub(origin);
+        let offset = wide(t.p) - origin;
         let (c, s) = (f64::from(t.q.cos), f64::from(t.q.sin));
         let r = f64::from(core.r);
         let mut min = DVec2::new(f64::INFINITY, f64::INFINITY);
         let mut max = DVec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
         for (dst, &p) in v.iter_mut().zip(core.points()) {
             let p = wide(p);
-            *dst = offset.add(DVec2::new(c * p.x - s * p.y, s * p.x + c * p.y));
+            *dst = offset + DVec2::new(c * p.x - s * p.y, s * p.x + c * p.y);
             min = DVec2::new(min_f64(min.x, dst.x - r), min_f64(min.y, dst.y - r));
             max = DVec2::new(max_f64(max.x, dst.x + r), max_f64(max.y, dst.y + r));
         }
@@ -426,7 +426,7 @@ impl PlacedCore {
         &self.v[..self.count]
     }
     fn bounds(&self, origin: DVec2) -> Aabb2 {
-        outward(origin.add(self.min), origin.add(self.max), 0., 0.)
+        outward(origin + self.min, origin + self.max, 0., 0.)
     }
 }
 /// Bounds for validated query geometry. Round only after placing the core and skin.
@@ -434,7 +434,7 @@ pub(crate) fn query_bounds(shape: &Shape2d, t: Transform2) -> Aabb2 {
     PlacedCore::new(shape, t, DVec2::ZERO).bounds(DVec2::ZERO)
 }
 fn contains(v: &[DVec2], p: DVec2) -> bool {
-    v.len() >= 3 && edges(v).all(|(a, b)| b.sub(a).cross(p.sub(a)) >= 0.)
+    v.len() >= 3 && edges(v).all(|(a, b)| (b - a).perp_dot(p - a) >= 0.)
 }
 fn pair(a: &PlacedCore, b: &PlacedCore, origin: DVec2, boolean: bool) -> Option<ClosestPoints2d> {
     if boolean && (a.min.x > b.max.x || b.min.x > a.max.x || a.min.y > b.max.y || b.min.y > a.max.y)
@@ -445,7 +445,7 @@ fn pair(a: &PlacedCore, b: &PlacedCore, origin: DVec2, boolean: bool) -> Option<
     let bv = b.points();
     let r = a.r + b.r;
     let common = |p: DVec2| {
-        let x = origin.add(p).narrow();
+        let x = narrow(origin + p);
         x.is_finite().then_some(ClosestPoints2d {
             point_a: x,
             point_b: x,
@@ -468,7 +468,7 @@ fn pair(a: &PlacedCore, b: &PlacedCore, origin: DVec2, boolean: bool) -> Option<
                 return common(if r == 0. || boolean {
                     h.a
                 } else {
-                    h.a.add(h.b.sub(h.a).scale(a.r / r))
+                    h.a + (h.b - h.a) * (a.r / r)
                 });
             }
             if d < sq {
@@ -482,9 +482,9 @@ fn pair(a: &PlacedCore, b: &PlacedCore, origin: DVec2, boolean: bool) -> Option<
     }
     let h = best?;
     let d = sqrt_f64(sq);
-    let n = h.b.sub(h.a).scale(1. / d);
-    let point_a = origin.add(h.a).add(n.scale(a.r)).narrow();
-    let point_b = origin.add(h.b).sub(n.scale(b.r)).narrow();
+    let n = (h.b - h.a) * (1. / d);
+    let point_a = narrow(origin + h.a + n * a.r);
+    let point_b = narrow(origin + h.b - n * b.r);
     let distance = (d - r) as f32;
     (point_a.is_finite() && point_b.is_finite() && distance.is_finite()).then_some(
         ClosestPoints2d {

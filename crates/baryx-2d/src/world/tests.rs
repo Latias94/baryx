@@ -767,7 +767,7 @@ fn m4_p0_5_world2d_f64_raycast_visits_sublinear_leaves_and_matches_bruteforce() 
     );
 
     let closest = w
-        .cast_ray_f64(ray_origin, dir, max_t as f32, QueryFilter2d::ALL)
+        .cast_ray_f64(ray_origin, dir, max_t, QueryFilter2d::ALL)
         .unwrap();
     assert_eq!(closest.shape_id, pred_hit.shape_id);
     assert!((closest.t - pred_hit.t).abs() < 1.0e-9);

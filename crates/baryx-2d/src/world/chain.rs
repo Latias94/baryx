@@ -197,7 +197,6 @@ impl World2d {
         body_id: BodyId,
         desc: &ChainDesc2d,
     ) -> Result<ChainHandle2d, PhysicsError> {
-        self.reject_if_stepping()?;
         let body_type = self.body_type(body_id).ok_or(PhysicsError::InvalidHandle)?;
         if self.bodies[body_id.index as usize].quarantined {
             return Err(PhysicsError::NonFinite);
@@ -312,7 +311,6 @@ impl World2d {
         segment_index: usize,
         material: ChainMaterial2d,
     ) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         material.validate()?;
         self.validate_chain_owner(chain.body)?;
         let id = chain
@@ -340,7 +338,6 @@ impl World2d {
         chain: &ChainHandle2d,
         material: ChainMaterial2d,
     ) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         material.validate()?;
         self.validate_chain_owner(chain.body)?;
         for &id in &chain.shapes {
@@ -354,7 +351,6 @@ impl World2d {
 
     /// Detaches all segments belonging to `chain` from its owning body.
     pub fn detach_chain(&mut self, chain: &ChainHandle2d) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         self.validate_chain_owner(chain.body)?;
         for &id in &chain.shapes {
             self.validate_chain_segment_handle(chain.body, id)?;

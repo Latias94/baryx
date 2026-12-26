@@ -75,7 +75,6 @@ impl World2d {
         target_rot: Rot2,
         dt: f32,
     ) -> Res<()> {
-        self.reject_if_stepping()?;
         let i = id.index as usize;
         let slot = *self.body_slots.get(i).ok_or(PhysicsError::InvalidHandle)?;
         if slot.body_type() != BodyType::Kinematic
@@ -162,7 +161,6 @@ impl World2d {
         world: DVec2,
         displacement: Vec2,
     ) -> Res<()> {
-        self.reject_if_stepping()?;
         let i = id.index as usize;
         let slot = self.body_slots.get(i).ok_or(PhysicsError::InvalidHandle)?;
         if slot.body_type() != BodyType::Kinematic

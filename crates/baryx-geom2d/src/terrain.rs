@@ -5,7 +5,7 @@ use crate::{
     distance::project_core,
     indexed::ray_edge,
     outline::{emit, local_bounds, local_box},
-    precision::{Vector64, wide},
+    precision::wide,
     spatial::valid_box,
     sweep::valid,
 };
@@ -69,7 +69,7 @@ pub fn compute_chains_2d(
     for (i, &p) in points.iter().enumerate() {
         let mut id = i;
         near(p, p, &mut |j| {
-            if j < id && ids[j] == j && wide(p).sub(wide(points[j])).norm2() <= sq {
+            if j < id && ids[j] == j && (wide(p) - wide(points[j])).length_squared() <= sq {
                 id = j
             }
         });
@@ -93,9 +93,7 @@ pub fn compute_chains_2d(
         let vertex = |i: usize| wide(points[face[i % n]]);
         let mut sign = 0.;
         for i in 0..n {
-            let cross = vertex(i + 1)
-                .sub(vertex(i))
-                .cross(vertex(i + 2).sub(vertex(i + 1)));
+            let cross = (vertex(i + 1) - vertex(i)).perp_dot(vertex(i + 2) - vertex(i + 1));
             if cross * sign < 0. {
                 return Err(PhysicsError::InvalidParameter);
             }
@@ -119,7 +117,7 @@ pub fn compute_chains_2d(
             let b = face[(i + 1) % n];
             let x = points[a];
             let y = points[b];
-            let e = wide(y).sub(wide(x));
+            let e = wide(y) - wide(x);
             split.clear();
             split.push((0., a));
             split.push((1., b));
@@ -127,13 +125,13 @@ pub fn compute_chains_2d(
                 if ids[j] != j || j == a || j == b {
                     return;
                 }
-                let d = wide(points[j]).sub(wide(x));
-                let t = d.dot(e) / e.norm2();
-                let area = e.cross(d);
+                let d = wide(points[j]) - wide(x);
+                let t = d.dot(e) / e.length_squared();
+                let area = e.perp_dot(d);
                 if member[j] == ring_id && area != 0. {
                     return;
                 }
-                if t > 0. && t < 1. && area * area <= sq * e.norm2() {
+                if t > 0. && t < 1. && area * area <= sq * e.length_squared() {
                     split.push((t, j))
                 }
             });
@@ -184,9 +182,9 @@ pub fn compute_chains_2d(
                 let a = wide(ring[(i + n - 1) % n]);
                 let b = wide(ring[i]);
                 let c = wide(ring[(i + 1) % n]);
-                let u = b.sub(a);
-                let v = c.sub(b);
-                (u.cross(v) != 0. || u.dot(v) <= 0.).then_some(ring[i])
+                let u = b - a;
+                let v = c - b;
+                (u.perp_dot(v) != 0. || u.dot(v) <= 0.).then_some(ring[i])
             })
             .collect();
         let segments = build_chain_segments_2d(&vertices, true, None, None)?;
@@ -294,7 +292,7 @@ impl HeightField2d {
         let p = Vec2::new(x, 0.);
         let i = self.columns(Aabb2::new(p, p)).next()?;
         let a = wide(self.vertex(i));
-        let d = wide(self.vertex(i + 1)).sub(a);
+        let d = wide(self.vertex(i + 1)) - a;
         Some((a.y + d.y * ((x as f64 - a.x) / d.x)) as f32)
     }
     /// First front-facing hit, with original column index.
@@ -308,12 +306,12 @@ impl HeightField2d {
             return None;
         }
         let start = wide(r.origin);
-        let end = start.add(wide(r.dir).scale(r.max_t.into()));
+        let end = start + wide(r.dir) * f64::from(r.max_t);
         let mut best: Option<QueryHit2d> = None;
         for i in self.columns(local_bounds(t, [start, end])) {
             let a = t.transform_point(self.vertex(i));
             let b = t.transform_point(self.vertex(i + 1));
-            if wide(b).sub(wide(a)).cross(wide(r.dir)) < 0.
+            if (wide(b) - wide(a)).perp_dot(wide(r.dir)) < 0.
                 && let Some(h) = ray_edge(r, a, b)
                 && best.is_none_or(|v| h.t < v.t)
             {

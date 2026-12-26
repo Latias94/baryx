@@ -236,12 +236,34 @@ impl World2d {
         flags: DebugDrawFlags,
         sink: &mut dyn DebugDraw2d,
     ) {
+        self.debug_draw_relative_to_in_bounds(Vec2::ZERO, bounds, flags, sink);
+    }
+
+    /// Emit selected debug layers relative to `origin`, subtracting `origin` from world coordinates.
+    pub fn debug_draw_relative_to(
+        &self,
+        origin: Vec2,
+        flags: DebugDrawFlags,
+        sink: &mut dyn DebugDraw2d,
+    ) {
+        self.debug_draw_relative_to_in_bounds(origin, None, flags, sink);
+    }
+
+    /// Emit selected debug layers relative to `origin`, optionally culling geometry outside
+    /// `bounds` (specified in the `origin`-relative frame).
+    pub fn debug_draw_relative_to_in_bounds(
+        &self,
+        origin: Vec2,
+        bounds: Option<Aabb2>,
+        flags: DebugDrawFlags,
+        sink: &mut dyn DebugDraw2d,
+    ) {
         self.debug_draw_core(
             bounds,
             flags,
             sink,
-            |i| self.bodies[i].transform.p,
-            Vec2::ZERO,
+            |i| self.bodies[i].transform.p - origin,
+            origin,
         );
     }
 

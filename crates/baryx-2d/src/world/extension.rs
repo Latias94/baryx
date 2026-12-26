@@ -226,9 +226,10 @@ impl Extensions {
         &mut self,
         bytes: &[u8],
         ids: &IdPool,
-        limits: baryx_foundation::binary::BinaryLimits,
+        budget: &mut baryx_foundation::binary::BinaryBudget,
     ) -> Result<(), PhysicsError> {
         use baryx_foundation::binary::BinaryReader;
+        let limits = budget.limits();
         let mut r = BinaryReader::new(bytes);
         let len = if self.has_blocks() {
             binary::read_len(&mut r, limits.max_total_bytes)?
@@ -237,6 +238,10 @@ impl Extensions {
         };
         let raw = r.bytes(len)?;
         let records = baryx_core::binary::decode_extensions_with_limits(raw, limits)?;
+        budget.charge(
+            baryx_foundation::error::BinaryLimitKind::Extensions,
+            records.len(),
+        )?;
         if records.len() != self.slots.len() {
             return Err(PhysicsError::BinaryCapabilityMissing);
         }
@@ -488,16 +493,6 @@ impl Extensions {
                 core::mem::swap(&mut s.live, &mut s.staging);
                 s.rows = backup[i].rows;
                 s.owners.clone_from(&backup[i].owners);
-            }
-        }
-    }
-    pub(super) fn rehydrate_staging(&mut self, backup: &[Payload]) {
-        for &i in &self.blocks {
-            let s = &mut self.slots[i];
-            if s.active
-                && let Some(p) = backup.get(i)
-            {
-                let _ = s.staging.state_mut().restore_tier1(&p.bytes);
             }
         }
     }
@@ -889,9 +884,37 @@ impl World2d {
         &mut self,
         value: T,
     ) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         self.extensions
             .insert(Box::new(Plain(value)), Schema::default())
+    }
+    /// Retire a registered extension by its stable ID. Existing snapshots require the same
+    /// extension topology to be restored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PhysicsError::InvalidHandle`] if no extension with `id` is registered.
+    pub fn unregister_extension(&mut self, id: u32) -> Result<(), PhysicsError> {
+        let pos = self
+            .extensions
+            .slots
+            .iter()
+            .position(|s| s.schema.id == id)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        let mut slot = self.extensions.slots.remove(pos);
+        self.extensions.blocks.retain(|&i| i != pos);
+        for i in &mut self.extensions.blocks {
+            if *i > pos {
+                *i -= 1;
+            }
+        }
+        if slot.active && slot.schema.count > 0 {
+            for &b in &slot.schema.bodies {
+                self.wake_queue.push(b.index as usize);
+            }
+            slot.remove();
+            self.flush_wakes();
+        }
+        Ok(())
     }
     /// Register lifecycle callbacks only. No impulses are applied without Jacobians.
     pub fn register_user_constraint<
@@ -957,7 +980,6 @@ impl World2d {
         terms: &[Jacobian2d],
         solved: bool,
     ) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         validate_terms(terms, &bodies, rows, solved)?;
         if bodies
             .iter()
@@ -979,7 +1001,6 @@ impl World2d {
     }
     /// Deactivate a block. Its slot remains reserved for rollback into earlier ticks.
     pub fn remove_user_constraint(&mut self, id: u32) -> Result<(), PhysicsError> {
-        self.reject_if_stepping()?;
         let slot = self
             .extensions
             .slots
@@ -1002,6 +1023,15 @@ impl World2dF64 {
         v: T,
     ) -> Result<(), PhysicsError> {
         self.inner.register_extension(v)
+    }
+    /// Retire a registered extension by its stable ID. Existing snapshots require the same
+    /// extension topology to be restored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PhysicsError::InvalidHandle`] if no extension with `id` is registered.
+    pub fn unregister_extension(&mut self, id: u32) -> Result<(), PhysicsError> {
+        self.inner.unregister_extension(id)
     }
     /// Register a rollback-aware scalar row block.
     pub fn register_user_constraint<

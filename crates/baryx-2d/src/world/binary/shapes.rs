@@ -54,8 +54,7 @@ fn shape_write(w: &mut BinaryWriter<'_>, s: &Shape2d) -> Result<(), PhysicsError
 }
 fn shape_read(
     r: &mut BinaryReader<'_>,
-    vertices: &mut usize,
-    limit: usize,
+    budget: &mut BinaryBudget,
     allow_scaled: bool,
 ) -> Result<Shape2d, PhysicsError> {
     let tag = r.u8()?;
@@ -84,8 +83,7 @@ fn shape_read(
         }),
         5 => {
             let count = r.u8()?;
-            *vertices = vertices.saturating_add(count as usize);
-            check_limit(BinaryLimitKind::Vertices, *vertices, limit)?;
+            budget.charge(BinaryLimitKind::Vertices, count as usize)?;
             let radius = r.finite_f32()?;
             let mut vertices = [Vec2::ZERO; 8];
             let mut normals = [Vec2::ZERO; 8];
@@ -104,7 +102,7 @@ fn shape_read(
         }
         6 if allow_scaled => {
             let scale = read_vec2(r)?;
-            let baked = shape_read(r, vertices, limit, false)?;
+            let baked = shape_read(r, budget, false)?;
             Shape2d::Scaled(Arc::new(ScaledShape2d::from_baked(baked, scale)?))
         }
         _ => return Err(PhysicsError::BinaryMalformed),
@@ -143,13 +141,12 @@ fn record_write(w: &mut BinaryWriter<'_>, s: &ShapeRecord2d) -> Result<(), Physi
 }
 fn record_read(
     r: &mut BinaryReader<'_>,
-    vertices: &mut usize,
-    limit: usize,
+    budget: &mut BinaryBudget,
 ) -> Result<ShapeRecord2d, PhysicsError> {
     let alive = read_bool(r)?;
     let body_id = body_handle(r.u64()?);
     let next_body_shape = r.u32()?;
-    let shape = shape_read(r, vertices, limit, true)?;
+    let shape = shape_read(r, budget, true)?;
     let material = r.u16()?;
     let one_way = if read_bool(r)? {
         Some(OneWaySurface2d {
@@ -209,11 +206,10 @@ pub(super) fn encode(world: &World2d, out: &mut Vec<u8>) -> Result<(), PhysicsEr
 pub(super) fn decode(
     bytes: &[u8],
     world: &mut World2d,
-    limits: BinaryLimits,
+    budget: &mut BinaryBudget,
 ) -> Result<(), PhysicsError> {
     let mut r = BinaryReader::new(bytes);
-    let mut vertices = 0;
-    let n = r.limited_records(BinaryLimitKind::Shapes, limits.max_shapes, 81)?;
+    let n = r.limited_records(BinaryLimitKind::Shapes, budget.limits().max_shapes, 81)?;
     if n != world.shape_ids.high_water_mark() {
         return Err(PhysicsError::BinaryMalformed);
     }
@@ -222,9 +218,7 @@ pub(super) fn decode(
         .try_reserve(n)
         .map_err(|_| PhysicsError::CapacityExceeded)?;
     for _ in 0..n {
-        world
-            .shapes
-            .push(record_read(&mut r, &mut vertices, limits.max_vertices)?);
+        world.shapes.push(record_read(&mut r, budget)?);
     }
     finish(&r)
 }
