@@ -1,7 +1,7 @@
 //! Near-first traversal for live collector limits and nearest-boundary pruning.
 use crate::{
     PointProjection2d, QueryCollector2d, QueryHit2d,
-    precision::{Vector64, wide},
+    precision::{Vector64, outward, wide},
 };
 use alloc::vec::Vec;
 use baryx_foundation::{
@@ -178,8 +178,7 @@ impl Query {
     fn region(self, limit: f32) -> Aabb2 {
         let (lo, hi) = match self {
             Self::Point(p) => {
-                let d = Vec2::splat(limit);
-                return Aabb2::new(p - d, p + d);
+                return outward(wide(p), wide(p), limit.into(), limit.into());
             }
             Self::Ray(r) => {
                 let o = wide(r.origin);

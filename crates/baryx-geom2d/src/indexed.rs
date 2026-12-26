@@ -214,7 +214,7 @@ macro_rules! indexed_api {
                 if !valid(t) {
                     return;
                 }
-                let mut visit = |i| self.for_edges(i, |_, a, b| emit(t, r, a, b, out));
+                let mut visit = |i| self.for_edges(i, |_, _, a, b| emit(t, r, a, b, out));
                 if let Some(b) = r {
                     self.data.index.tree.query_aabb_with(
                         local_box(t, b),
@@ -237,9 +237,9 @@ impl<V: AsRef<[Vec2]>> PolylineBvh2d<V> {
     fn finish(data: Indexed<2, V>) -> Result<Self, PhysicsError> {
         Ok(Self { data })
     }
-    fn for_edges(&self, i: u32, mut f: impl FnMut(usize, Vec2, Vec2)) {
+    fn for_edges(&self, i: u32, mut f: impl FnMut(usize, [usize; 2], Vec2, Vec2)) {
         let [a, b] = self.data.points(i);
-        f(0, a, b)
+        f(0, [0, 1], a, b)
     }
     fn cast(&self, i: u32, r: Ray2d) -> Option<ShapeRayHit2d> {
         let [a, b] = self.data.points(i);
@@ -275,14 +275,14 @@ impl<V: AsRef<[Vec2]>> TriangleMesh2d<V> {
         }
         Ok(Self { data, boundary })
     }
-    fn for_edges(&self, i: u32, mut f: impl FnMut(usize, Vec2, Vec2)) {
+    fn for_edges(&self, i: u32, mut f: impl FnMut(usize, [usize; 2], Vec2, Vec2)) {
         let v = self.data.points(i);
         let ccw = turn(v[0], v[1], v[2]) > 0.;
         for k in 0..3 {
             if self.boundary[i as usize] & (1 << k) != 0 {
-                let a = v[k];
-                let b = v[(k + 1) % 3];
-                if ccw { f(k, a, b) } else { f(k, b, a) }
+                let next = (k + 1) % 3;
+                let [a, b] = if ccw { [k, next] } else { [next, k] };
+                f(k, [a, b], v[a], v[b]);
             }
         }
     }
@@ -321,11 +321,17 @@ impl<V: AsRef<[Vec2]>> TriangleMesh2d<V> {
             .index
             .nearest(p, CollisionFilter::ALL, m, |i| {
                 let mut best: Option<PointProjection2d> = None;
-                self.for_edges(i, |k, a, b| {
+                self.for_edges(i, |k, [start, end], a, b| {
                     if let Some(mut h) = project_core(&[a, b], 0., p, i)
                         && best.is_none_or(|b| h.distance < b.distance)
                     {
-                        h.feature_id = FeatureId::new(k as u8, 1, false);
+                        h.feature_id = if h.feature_id == FeatureId::new(0, 0, false) {
+                            FeatureId::new(start as u8, 0, false)
+                        } else if h.feature_id == FeatureId::new(1, 0, false) {
+                            FeatureId::new(end as u8, 0, false)
+                        } else {
+                            FeatureId::new(k as u8, 1, false)
+                        };
                         h.inside = inside;
                         h.is_inside = inside && h.distance > 0.;
                         if inside {

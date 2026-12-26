@@ -1,8 +1,9 @@
 //! Static queries without bodies or solver state.
 use crate::{
     AllHitsCollector2d, AnyHitCollector2d, ClosestHitCollector2d, PointProjection2d,
-    QueryCollector2d, QueryHit2d, Shape2d, ShapeCastHit2d, cast_shape_2d, intersection_test_2d,
-    raycast_shape_2d,
+    QueryCollector2d, QueryHit2d, Shape2d, ShapeCastHit2d, cast_shape_2d,
+    distance::query_bounds,
+    intersection_test_2d, raycast_shape_2d,
     spatial::{Index, valid_box},
     sweep::valid,
     try_project_point_2d,
@@ -77,7 +78,7 @@ impl StaticScene2d {
                 return Err(PhysicsError::InvalidParameter);
             }
             leaves.push(Bvh4Leaf2d {
-                bounds: item.shape.compute_aabb(item.transform),
+                bounds: query_bounds(&item.shape, item.transform),
                 leaf_id: i as u32,
                 tie_key: i as u64,
                 filter: item.filter,
@@ -185,7 +186,7 @@ impl StaticScene2d {
         if !valid(t) || s.validate().is_err() {
             return;
         }
-        self.overlap_aabb(s.compute_aabb(t), filter, mode, out);
+        self.overlap_aabb(query_bounds(s, t), filter, mode, out);
         out.retain(|&i| {
             let a = &self.items[i as usize];
             intersection_test_2d(s, t, &a.shape, a.transform)
@@ -203,9 +204,8 @@ impl StaticScene2d {
         if !valid(t) || s.validate().is_err() || !d.is_finite() {
             return None;
         }
-        let region = s
-            .compute_aabb(t)
-            .union(s.compute_aabb(Transform2 { p: t.p + d, ..t }));
+        let start = query_bounds(s, t);
+        let region = start.union(Aabb2::from_f64_offset(start, d.into()));
         let mut best: Option<SceneHit2d<ShapeCastHit2d>> = None;
         self.index.tree.query_aabb_with(region, filter, mode, |i| {
             let a = &self.items[i as usize];
