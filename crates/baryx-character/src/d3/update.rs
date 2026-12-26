@@ -1,0 +1,453 @@
+use super::geometry::{conveyor_velocity_3d, validate_peers_3d};
+use super::scene::VelView3d;
+use super::{CharacterPeer3d, CharacterUpdateSettings3d, CharacterVirtual3d};
+use crate::{
+    motion::{self, StepMotion},
+    state::*,
+};
+use baryx_3d::{
+    BodyId, BodyType, BodyWrite3d, CommandBuffer3d, PhysicsError, Quat, QueryFilter3d, QueryView3d,
+    ShapeId, Vec3, WorldPos3,
+};
+use baryx_core::SensorMode;
+
+impl<P: WorldPos3> CharacterVirtual3d<P> {
+    pub(super) fn validate_proxy(&self, query: &QueryView3d<'_, P>) -> Result {
+        if let Some(body) = self.proxy {
+            let kind = query.body_type(body).ok_or(PhysicsError::InvalidHandle)?;
+            check(kind == BodyType::Kinematic && query.is_body_enabled(body) == Some(true))?;
+        }
+        if let Some(shape) = self.proxy_shape
+            && query.shape(shape).is_none()
+        {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        Ok(())
+    }
+
+    pub(super) fn proxy_pose_for(state: Runtime<Vec3, P>, rotation: Quat) -> (P, Quat) {
+        let pos = if state.params.shape_offset == Vec3::ZERO {
+            state.position
+        } else {
+            state
+                .position
+                .shifted(rotation.rotate(state.params.shape_offset))
+        };
+        (pos, rotation)
+    }
+
+    pub(super) fn emit_proxy_sync(
+        &mut self,
+        query: &QueryView3d<'_, P>,
+        commands: &mut CommandBuffer3d<P>,
+        sync_shape: bool,
+    ) -> Result {
+        let Some(proxy) = self.proxy else {
+            return Ok(());
+        };
+        let (pos, rot) = Self::proxy_pose_for(self.state, self.rotation);
+        // Always emit Pose (not Target!) so teleports never blast dynamic bodies and
+        // max_strength == 0 is never bypassed by infinite-mass kinematic velocity (P0-7).
+        commands.push(proxy, BodyWrite3d::Pose(pos, rot));
+        if sync_shape && self.state.proxy_shape_dirty {
+            let target_shape_id = if let Some(sid) = self.proxy_shape {
+                Some(sid)
+            } else {
+                // Probe whether the proxy currently has an attached primary fixture without failing
+                // when callers use a fixture-less proxy body.
+                self.probe_proxy_shape(query, proxy)?
+            };
+            if let Some(sid) = target_shape_id {
+                let shape = self.profiles[self.state.profile.0 as usize].shape.clone();
+                commands.push(
+                    proxy,
+                    BodyWrite3d::SetShape {
+                        shape_id: Some(sid),
+                        shape,
+                    },
+                );
+            }
+            self.state.proxy_shape_dirty = false;
+            self.publish_shared();
+        }
+        Ok(())
+    }
+
+    pub(super) fn probe_proxy_shape(
+        &mut self,
+        query: &QueryView3d<'_, P>,
+        proxy: BodyId,
+    ) -> Result<Option<ShapeId>> {
+        let Some(tf) = query.body_transform(proxy) else {
+            return Ok(None);
+        };
+        let filter = QueryFilter3d {
+            body_types: 1 << (BodyType::Kinematic as u8),
+            sensor_mode: SensorMode::Exclude,
+            ..QueryFilter3d::ALL
+        };
+        let probe_shape = &self.profiles[self.state.profile.0 as usize].shape;
+        query.collide_shape_with_collector(
+            probe_shape,
+            tf,
+            0.01,
+            filter,
+            &mut self.query_scratch.collector,
+            &mut self.query_scratch.hits,
+        )?;
+        Ok(self
+            .query_scratch
+            .hits
+            .iter()
+            .find(|hit| hit.body == proxy)
+            .map(|hit| hit.shape))
+    }
+
+    /// Queues the current pose (`BodyWrite3d::Pose`) and any pending shape change (`BodyWrite3d::SetShape`)
+    /// after manual stairs, floor snap, teleport, or shape changes. Without an inner body this is a no-op.
+    pub fn sync_inner_body(
+        &mut self,
+        query: &QueryView3d<'_, P>,
+        commands: &mut CommandBuffer3d<P>,
+    ) -> Result {
+        self.validate_proxy(query)?;
+        self.sync_from_shared();
+        self.emit_proxy_sync(query, commands, true)
+    }
+
+    /// Refreshes the cached support velocity using the platform's instantaneous velocity plus conveyor tangent speed.
+    pub fn update_ground_velocity(&mut self, query: &QueryView3d<'_, P>) -> Result {
+        self.sync_from_shared();
+        motion::refresh_velocity(&mut self.state, |contact| {
+            if contact.peer.is_some() {
+                return Ok(Some(contact.velocity));
+            }
+            if query.is_body_enabled(contact.body) == Some(true) {
+                let base = query.try_velocity_at_point(contact.body, contact.position)?;
+                let conv = conveyor_velocity_3d(query, contact);
+                Ok(Some((base + conv).flush_subnormal()))
+            } else {
+                Ok(None)
+            }
+        })?;
+        self.publish_shared();
+        Ok(())
+    }
+
+    /// Refreshes the cached support velocity matching `step()`'s exact carrier chord at the character origin
+    /// (for target-driven or rotating platforms) plus conveyor tangent speed (`P1-3`).
+    pub fn update_ground_velocity_for_step(
+        &mut self,
+        query: &QueryView3d<'_, P>,
+        dt: f32,
+    ) -> Result {
+        finite(dt.is_finite())?;
+        check((1e-8..=1e3).contains(&dt))?;
+        self.sync_from_shared();
+        let position = self.state.position;
+        motion::refresh_velocity(&mut self.state, |contact| {
+            if contact.peer.is_some() {
+                return Ok(Some(contact.velocity));
+            }
+            if query.is_body_enabled(contact.body) != Some(true) {
+                return Ok(None);
+            }
+            let conv = conveyor_velocity_3d(query, contact);
+            match query.body_type(contact.body) {
+                Some(BodyType::Kinematic) => {
+                    let start = query
+                        .body_transform(contact.body)
+                        .ok_or(PhysicsError::InvalidHandle)?;
+                    let end = query.predicted_step_pose(contact.body, dt)?;
+                    let motion = StepMotion::new(start.p, end.p, start.q, end.q);
+                    let chord = motion.displacement(position, 1.) * (1. / dt);
+                    Ok(Some((chord + conv).flush_subnormal()))
+                }
+                Some(BodyType::Dynamic) => {
+                    let view = VelView3d { query, peers: &[] };
+                    let base = if let Some(motion) = view.dynamic_motion(contact.body, dt) {
+                        motion.displacement(position, 1.) * (1. / dt)
+                    } else {
+                        query
+                            .velocity_at_point(contact.body, position)
+                            .ok_or(PhysicsError::NonFinite)?
+                    };
+                    Ok(Some((base + conv).flush_subnormal()))
+                }
+                Some(BodyType::Static) => Ok(Some(conv.flush_subnormal())),
+                None => Ok(None),
+            }
+        })?;
+        self.publish_shared();
+        Ok(())
+    }
+
+    /// Re-queries active contacts and ground support at the current pose without moving (`P1-7`).
+    /// Call immediately after `set_position` or a teleporting `reconcile_state` to re-ground before `update`.
+    pub fn refresh_contacts(&mut self, query: &QueryView3d<'_, P>) -> Result {
+        self.refresh_contacts_with(query, &[], &mut DefaultContactListener)
+    }
+
+    /// Re-queries active contacts and ground support with optional peer characters and contact listener.
+    pub fn refresh_contacts_with(
+        &mut self,
+        query: &QueryView3d<'_, P>,
+        peers: &[CharacterPeer3d<'_, P>],
+        listener: &mut impl CharacterContactListener<Vec3, P>,
+    ) -> Result {
+        self.validate_proxy(query)?;
+        validate_peers_3d(peers)?;
+        self.sync_from_shared();
+        let cfg = self.state.tuning(self.static_cfg);
+        let shape = &self.profiles[self.state.profile.0 as usize].shape;
+        let mut scene = self.query_scratch.bind(
+            query,
+            shape,
+            self.rotation,
+            cfg.shape_offset,
+            self.filter,
+            self.back_face_mode,
+            cfg.enhanced_internal_edge_removal,
+            self.proxy,
+            peers,
+            self.peer_id,
+        );
+        motion::refresh_contacts(
+            cfg,
+            &mut self.state,
+            &mut self.active_contacts,
+            &mut scene,
+            listener,
+            &mut self.scratch,
+        )?;
+        self.publish_shared();
+        Ok(())
+    }
+
+    /// Runs recovery, swept sliding, ground selection and pushing without stair or floor assists.
+    pub fn update(
+        &mut self,
+        dt: f32,
+        gravity: Vec3,
+        query: &QueryView3d<'_, P>,
+        commands: &mut CommandBuffer3d<P>,
+    ) -> Result {
+        self.extended_update(
+            dt,
+            gravity,
+            UpdateSettings {
+                walk_stairs: false,
+                stick_to_floor: false,
+            },
+            query,
+            commands,
+        )
+    }
+
+    /// Runs recovery, sliding and pushing with optional peer characters and a contact listener.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with(
+        &mut self,
+        dt: f32,
+        gravity: Vec3,
+        query: &QueryView3d<'_, P>,
+        peers: &[CharacterPeer3d<'_, P>],
+        listener: &mut impl CharacterContactListener<Vec3, P>,
+        commands: &mut CommandBuffer3d<P>,
+    ) -> Result {
+        self.extended_update_with(
+            dt,
+            gravity,
+            UpdateSettings {
+                walk_stairs: false,
+                stick_to_floor: false,
+            },
+            query,
+            peers,
+            listener,
+            commands,
+        )
+    }
+
+    /// Runs one fixed-duration motion tick and appends ordered `ImpulseAtPoint` pushes and proxy `Pose`.
+    /// Pass a finite positive duration and external gravity for airborne and steep-slope motion.
+    pub fn extended_update(
+        &mut self,
+        dt: f32,
+        gravity: Vec3,
+        settings: CharacterUpdateSettings3d,
+        query: &QueryView3d<'_, P>,
+        commands: &mut CommandBuffer3d<P>,
+    ) -> Result {
+        self.extended_update_with(
+            dt,
+            gravity,
+            settings,
+            query,
+            &[],
+            &mut DefaultContactListener,
+            commands,
+        )
+    }
+
+    /// Runs one fixed-duration motion tick with character-vs-character peers and a contact listener.
+    #[allow(clippy::too_many_arguments)]
+    pub fn extended_update_with(
+        &mut self,
+        dt: f32,
+        gravity: Vec3,
+        settings: CharacterUpdateSettings3d,
+        query: &QueryView3d<'_, P>,
+        peers: &[CharacterPeer3d<'_, P>],
+        listener: &mut impl CharacterContactListener<Vec3, P>,
+        commands: &mut CommandBuffer3d<P>,
+    ) -> Result {
+        finite(dt.is_finite() && gravity.is_finite())?;
+        check((1e-8..=1e3).contains(&dt))?;
+        self.validate_proxy(query)?;
+        validate_peers_3d(peers)?;
+        self.sync_from_shared();
+        let cfg = self.state.tuning(self.static_cfg);
+        let shape = &self.profiles[self.state.profile.0 as usize].shape;
+        let mut scene = self.query_scratch.bind(
+            query,
+            shape,
+            self.rotation,
+            cfg.shape_offset,
+            self.filter,
+            self.back_face_mode,
+            cfg.enhanced_internal_edge_removal,
+            self.proxy,
+            peers,
+            self.peer_id,
+        );
+        let state = motion::step(
+            cfg,
+            self.state,
+            &mut self.active_contacts,
+            dt,
+            gravity,
+            settings,
+            &mut scene,
+            listener,
+            &mut self.scratch,
+        )?;
+        let rotation = scene.rotation;
+        for push in &self.scratch.pushes {
+            commands.push(
+                push.body,
+                BodyWrite3d::ImpulseAtPoint {
+                    impulse: push.impulse,
+                    point: push.point,
+                },
+            );
+        }
+        self.rotation = rotation;
+        self.state = state;
+        self.emit_proxy_sync(query, commands, true)?;
+        self.publish_shared();
+        Ok(())
+    }
+
+    /// Tries a swept stair transition from the current pose. Returns false if blocked or climb gain is zero.
+    /// After success, call [Self::sync_inner_body] if using a proxy.
+    pub fn walk_stairs(&mut self, displacement: Vec3, query: &QueryView3d<'_, P>) -> Result<bool> {
+        self.walk_stairs_with(displacement, query, &[], &mut DefaultContactListener)
+    }
+    /// Applies the same peer filtering and contact listener as an extended update.
+    pub fn walk_stairs_with(
+        &mut self,
+        displacement: Vec3,
+        query: &QueryView3d<'_, P>,
+        peers: &[CharacterPeer3d<'_, P>],
+        listener: &mut impl CharacterContactListener<Vec3, P>,
+    ) -> Result<bool> {
+        self.validate_proxy(query)?;
+        validate_peers_3d(peers)?;
+        finite(displacement.length_squared().is_finite())?;
+        self.sync_from_shared();
+        let cfg = self.state.tuning(self.static_cfg);
+        if !motion::stair_preconditions(cfg, self.state, displacement) {
+            return Ok(false);
+        }
+        let mut scene = self.query_scratch.bind(
+            query,
+            &self.profiles[self.state.profile.0 as usize].shape,
+            self.rotation,
+            cfg.shape_offset,
+            self.filter,
+            self.back_face_mode,
+            cfg.enhanced_internal_edge_removal,
+            self.proxy,
+            peers,
+            self.peer_id,
+        );
+
+        let Some((position, contact)) = motion::stairs(
+            cfg,
+            self.state.position,
+            displacement,
+            &mut scene,
+            listener,
+            &mut self.scratch,
+        )?
+        else {
+            return Ok(false);
+        };
+        let mut state = self.state;
+        state.position = position;
+        motion::install_ground(
+            cfg,
+            &mut state,
+            &mut self.active_contacts,
+            contact,
+            &scene,
+            listener,
+        )?;
+        self.state = state;
+        self.publish_shared();
+        Ok(true)
+    }
+
+    /// Tries a downward support sweep, preserving world-space velocity and active jumps.
+    /// After success, call [Self::sync_inner_body] if using a proxy.
+    pub fn stick_to_floor(&mut self, query: &QueryView3d<'_, P>) -> Result<bool> {
+        self.stick_to_floor_with(query, &[], &mut DefaultContactListener)
+    }
+    /// Applies the same peer filtering and contact listener as an extended update.
+    pub fn stick_to_floor_with(
+        &mut self,
+        query: &QueryView3d<'_, P>,
+        peers: &[CharacterPeer3d<'_, P>],
+        listener: &mut impl CharacterContactListener<Vec3, P>,
+    ) -> Result<bool> {
+        self.validate_proxy(query)?;
+        validate_peers_3d(peers)?;
+        self.sync_from_shared();
+        let cfg = self.state.tuning(self.static_cfg);
+        let mut scene = self.query_scratch.bind(
+            query,
+            &self.profiles[self.state.profile.0 as usize].shape,
+            self.rotation,
+            cfg.shape_offset,
+            self.filter,
+            self.back_face_mode,
+            cfg.enhanced_internal_edge_removal,
+            self.proxy,
+            peers,
+            self.peer_id,
+        );
+
+        let snapped = motion::stick_to_floor(
+            cfg,
+            &mut self.state,
+            &mut self.active_contacts,
+            &mut scene,
+            listener,
+        )?;
+        if snapped {
+            self.publish_shared();
+        }
+        Ok(snapped)
+    }
+}
