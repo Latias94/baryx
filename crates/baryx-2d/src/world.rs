@@ -939,7 +939,7 @@ impl World2d {
             self.shapes.resize(s_idx + 1, ShapeRecord2d::default());
         }
         body.first_shape = index;
-        self.bodies[b_idx] = body;
+        self.commit_fixture_mass(body_id, body);
         Arc::make_mut(&mut self.shape_revision);
         let is_sensor = shape.is_sensor;
         self.shapes[s_idx] = shape;
@@ -1047,8 +1047,23 @@ impl World2d {
         self.joints_dirty = true;
         self.joints[j_idx].alive = false;
         self.joint_ids.free(joint_id.index, joint_id.generation);
+        // Both push and pull stepping retire broken links after sleep publication.
+        // Waking one endpoint can move its entire component into the awake BVH.
+        let before = self.active.len();
         self.wake_body_internal(ba);
         self.wake_body_internal(bb);
+        if self.active.len() > before
+            && self
+                .events
+                .broken_joints
+                .binary_search_by_key(&joint_id, |e| e.joint_id)
+                .is_ok()
+        {
+            self.profile.sleeping_bodies = self
+                .profile
+                .sleeping_bodies
+                .saturating_sub(self.active.len() - before);
+        }
         Ok(())
     }
 
@@ -2348,6 +2363,35 @@ impl World2d {
         }
     }
 
+    // A cached impulse belongs to the previous inverse mass matrix. Keep
+    // witnesses and lifecycle flags on every unaffected fixture pair.
+    fn commit_fixture_mass(&mut self, owner: BodyId, next: BodyData2d) {
+        let old = core::mem::replace(&mut self.bodies[owner.index as usize], next);
+        if (old.mass, old.inertia, old.local_center) == (next.mass, next.inertia, next.local_center)
+        {
+            return;
+        }
+        for j in &mut self.joints {
+            if j.alive && (j.desc.body_a == owner || j.desc.body_b == owner) {
+                *j = JointRecord2d {
+                    alive: true,
+                    desc: j.desc,
+                    spring: j.spring,
+                    ..Default::default()
+                };
+            }
+        }
+        for c in self.contacts.iter_mut().chain(&mut self.sleeping_contacts) {
+            if c.body_a == owner || c.body_b == owner {
+                for p in c.manifold.points_mut() {
+                    p.normal_impulse = 0.;
+                    p.tangent_impulse = 0.;
+                }
+                c.manifold.rolling_impulse = 0.;
+            }
+        }
+    }
+
     /// Stage the new head and both mass passes before allocating a handle or mutating the world.
     fn recompute_body_mass(
         &self,
@@ -2385,11 +2429,10 @@ impl World2d {
                 })
                 .any(|s| s.alive && !s.is_sensor)
             {
-                let shift = b.transform.q.rotate(-b.local_center);
-                b.lin_vel += Vec2::new(-b.ang_vel * shift.y, b.ang_vel * shift.x);
-                if !b.lin_vel.is_finite() {
-                    return Err(PhysicsError::NonFinite);
-                }
+                b.lin_vel = Vec2::ZERO;
+                b.ang_vel = 0.;
+                b.force = Vec2::ZERO;
+                b.torque = 0.;
                 b.local_center = Vec2::ZERO;
                 b.world_center = b.transform.p;
                 b.mass = 0.;
@@ -2859,6 +2902,7 @@ impl World2d {
 
     fn build_constraint_graph_and_states(&mut self, reuse: bool) -> Result<(), PhysicsError> {
         let scratch = &mut self.solver_scratch;
+        scratch.reset_reaction_iterations(self.config.extra_solver_iterations as usize);
         scratch.reuse_joint_graph = reuse;
         scratch.need_sweep = self.one_way_count != 0;
         scratch.dynamic_awake_bodies.clear();

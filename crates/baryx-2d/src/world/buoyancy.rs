@@ -33,6 +33,7 @@ pub struct BuoyancySurface2d<P = Vec2> {
     /// World-space current in m/s.
     pub fluid_velocity: Vec2,
     /// Nonnegative dimensionless coefficient for drag at the buoyancy center.
+    /// Also scales the normal dynamic pressure on newly immersed fluid at entry.
     pub linear_drag: f32,
     /// Nonnegative dimensionless coefficient for spin damping.
     pub angular_drag: f32,
@@ -92,6 +93,8 @@ pub struct BuoyancyResult2d<P = Vec2> {
     pub total_area: f64,
     /// Sum of displaced areas in m².
     pub submerged_area: f64,
+    /// Sum of free-surface cuts across solid fixtures, in m.
+    pub waterline_width: f64,
     /// Displaced fraction, zero for an empty body.
     pub submerged_fraction: f32,
     /// World centroid of displaced fluid, or body COM when dry.
@@ -125,24 +128,29 @@ fn dot(a: DVec2, b: DVec2) -> f64 {
     a.x * b.x + a.y * b.y
 }
 
-// Eliminate the two translational rows of backward Euler exactly. With
-// u = perp(arm), point drag is -L(v' + u w') and spin drag is -A w'.
-// The Schur complement for w' is I + A + L/(1 + L/m) |u|².
+// Eliminate the point rows in the normal/tangent eigenbasis, then
+// solve the remaining scalar Schur complement for the final spin.
 fn coupled_drag(
     b: &BodyData2d,
     arm: Vec2,
     flow: Vec2,
     linear: f64,
     angular: f64,
+    normal: Vec2,
+    normal_drag: f64,
 ) -> Res<(Vec2, f32, Vec2, f32)> {
     finite(linear.is_finite() && angular.is_finite())?;
     let u = DVec2::new(-f64::from(arm.y), arm.x as f64);
     let v = DVec2::from(b.lin_vel) - DVec2::from(flow);
     let w = b.ang_vel as f64;
-    let k = linear / (1. + linear * b.inv_mass as f64);
+    let response = |x: f64| x / (1. + x * b.inv_mass as f64);
+    let kt = response(linear);
+    let kn = response(linear + normal_drag);
+    let n = DVec2::from(normal);
+    let damp = |x| x * kt + n * ((kn - kt) * dot(n, x));
     let ii = b.inv_inertia as f64;
-    let spin = (w - ii * k * dot(u, v)) / (1. + ii * (angular + k * dot(u, u)));
-    let drag = (v + u * spin) * (-k);
+    let spin = (w - ii * dot(u, damp(v))) / (1. + ii * (angular + dot(u, damp(u))));
+    let drag = damp(v + u * spin) * -1.;
     let torque = -angular * spin;
     finite(drag.is_finite() && torque.is_finite())?;
     // Validate the actual rounded state. Near cancellation an ulp of point
@@ -195,6 +203,7 @@ impl World2d {
                 surface.surface_point.into(),
                 surface.surface_normal,
             )?;
+            result.waterline_width += part.waterline_width;
             result.total_area += part.total_area;
             result.submerged_area += part.submerged_area;
             moment += DVec2::from(part.center_of_buoyancy) * part.submerged_area;
@@ -227,6 +236,7 @@ impl World2d {
             dt.is_finite()
                 && quadratic_drag.is_finite()
                 && result.total_area.is_finite()
+                && result.waterline_width.is_finite()
                 && result.submerged_area.is_finite()
                 && result.relative_center_of_buoyancy.is_finite()
                 && valid_pos(result.center_of_buoyancy)
@@ -235,6 +245,7 @@ impl World2d {
         check(
             dt > 0.
                 && quadratic_drag >= 0.
+                && result.waterline_width >= 0.
                 && (0.0..=result.total_area).contains(&result.submerged_area)
                 && (0.0..=1.).contains(&result.submerged_fraction),
         )?;
@@ -262,8 +273,8 @@ impl World2d {
                 * (-displaced * surface.buoyancy_scale as f64 * b.gravity_scale as f64),
         );
         result.buoyancy_impulse = (force * dt).flush_subnormal();
-        let total_force = (b.force + force).flush_subnormal();
-        let total_torque = flush_subnormal_f32(b.torque + arm.perp_dot(force));
+        let mut total_force = (b.force + force).flush_subnormal();
+        let mut total_torque = flush_subnormal_f32(b.torque + arm.perp_dot(force));
         finite(
             arm.is_finite()
                 && total_force.is_finite()
@@ -272,27 +283,56 @@ impl World2d {
         )?;
         let mass_dt = displaced * dt as f64;
         let mut linear = mass_dt * surface.linear_drag as f64;
+        let point = b.lin_vel - surface.fluid_velocity + Vec2::new(-arm.y, arm.x) * b.ang_vel;
+        let normal = surface.surface_normal;
+        // The pressure derivative contributes k_h dt² to the normal
+        // impulse row. Entering water also accelerates newly displaced
+        // fluid (dynamic pressure on the cut, only on entry).
+        let entry = max_f32(-point.dot(normal), 0.);
+        let g = self.gravity.dot(normal).abs() * b.gravity_scale.abs() * surface.buoyancy_scale;
+        let normal_drag = result.waterline_width
+            * f64::from(surface.fluid_density)
+            * f64::from(dt)
+            * (f64::from(g) * f64::from(dt)
+                + 0.5 * f64::from(surface.linear_drag) * f64::from(entry));
         if quadratic_drag > 0. {
-            let v = b.lin_vel - surface.fluid_velocity + Vec2::new(-arm.y, arm.x) * b.ang_vel;
-            let mut width_speed = 0.;
-            for s in self.solid_fixtures(i) {
-                let bounds = s.shape.compute_aabb(Transform2::IDENTITY);
-                let size = bounds.max - bounds.min;
-                let local = (b.transform.q * s.local_transform.q).inv_rotate(v);
-                width_speed += abs_f32(local.x) as f64 * size.y as f64
-                    + abs_f32(local.y) as f64 * size.x as f64;
-            }
+            let bounds = self.solid_fixtures(i).fold(Aabb2::EMPTY, |a, s| {
+                a.union(s.shape.compute_aabb(s.local_transform))
+            });
+            let size = bounds.max - bounds.min;
+            let local = b.transform.q.inv_rotate(point);
+            let width_speed =
+                abs_f32(local.x) as f64 * size.y as f64 + abs_f32(local.y) as f64 * size.x as f64;
             linear += 0.5 * mass_dt * quadratic_drag as f64 * width_speed / result.total_area;
         }
         let angular = mass_dt * b.inv_mass as f64 * surface.angular_drag as f64 * b.inertia as f64;
         let (mut v, mut w) = (b.lin_vel, b.ang_vel);
-        if linear != 0. || angular != 0. {
-            (
-                result.linear_drag_impulse,
-                result.angular_drag_impulse,
-                v,
-                w,
-            ) = coupled_drag(b, arm, surface.fluid_velocity, linear, angular)?;
+        if linear != 0. || angular != 0. || normal_drag != 0. {
+            let mut predicted = *b;
+            if force != Vec2::ZERO {
+                predicted.lin_vel += (force * b.inv_mass + self.gravity * b.gravity_scale) * dt;
+                predicted.ang_vel += arm.perp_dot(force) * b.inv_inertia * dt;
+            }
+            let (j, t, next_v, next_w) = coupled_drag(
+                &predicted,
+                arm,
+                surface.fluid_velocity,
+                linear,
+                angular,
+                normal,
+                normal_drag,
+            )?;
+            result.linear_drag_impulse = j;
+            result.angular_drag_impulse = t;
+            if force == Vec2::ZERO {
+                (v, w) = (next_v, next_w);
+            } else {
+                // Integrate the correction alongside its driving force. Applying
+                // it upfront would change the substep displacement at turnaround.
+                total_force += j * (1. / dt);
+                total_torque += (arm.perp_dot(j) + t) / dt;
+                finite(total_force.is_finite() && total_torque.is_finite())?;
+            }
         }
         result.applied = force != Vec2::ZERO
             || result.linear_drag_impulse != Vec2::ZERO
@@ -302,8 +342,8 @@ impl World2d {
                 self.wake_body_internal(i);
             }
             let b = &mut self.bodies[i];
-            b.force = total_force;
-            b.torque = total_torque;
+            b.force = total_force.flush_subnormal();
+            b.torque = flush_subnormal_f32(total_torque);
             b.lin_vel = v;
             b.ang_vel = w;
         }
@@ -350,8 +390,8 @@ impl World2d {
             0.,
         )
     }
-    /// Queue hydrostatic force for all substeps and apply implicit point and spin
-    /// drag immediately. Nonnegative quadratic drag uses projected fixture widths.
+    /// Integrate hydrostatic force and coupled drag together. Pure drag is immediate.
+    /// Quadratic drag uses the projected width of the local bounding box.
     pub fn apply_buoyancy_with_options(
         &mut self,
         body: BodyId,
@@ -410,8 +450,8 @@ impl World2dF64 {
             0.,
         )
     }
-    /// Queue hydrostatic force for all substeps and apply implicit point and spin
-    /// drag immediately. Nonnegative quadratic drag uses projected fixture widths.
+    /// Integrate hydrostatic force and coupled drag together. Pure drag is immediate.
+    /// Quadratic drag uses the projected width of the local bounding box.
     pub fn apply_buoyancy_with_options(
         &mut self,
         body: BodyId,

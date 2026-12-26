@@ -66,6 +66,16 @@ pub fn submerged_volume_3d(
     plane_point: Vec3,
     plane_normal: Vec3,
 ) -> Result<SubmergedVolume3d, PhysicsError> {
+    Ok(submerged_volume_and_waterplane_3d(shape, tf, plane_point, plane_normal)?.0)
+}
+
+/// Return the displacement and the area of its free-surface cap in m².
+pub fn submerged_volume_and_waterplane_3d(
+    shape: &Shape3d,
+    tf: Transform3,
+    plane_point: Vec3,
+    plane_normal: Vec3,
+) -> Result<(SubmergedVolume3d, f64), PhysicsError> {
     let plane = FluidPlane3d::try_new(plane_point, plane_normal)?;
     if !tf.p.is_finite() || !tf.q.is_finite() {
         return Err(PhysicsError::NonFinite);
@@ -73,6 +83,7 @@ pub fn submerged_volume_3d(
     if !valid_tf(tf) {
         return Err(PhysicsError::InvalidParameter);
     }
+    let mut waterplane_area = 0.;
     let (total, wet, local_cob, _full_center, exact) = submerged_local_f64(
         shape,
         wide(tf.p),
@@ -82,6 +93,7 @@ pub fn submerged_volume_3d(
         },
         wide(plane.point),
         plane.normal,
+        &mut waterplane_area,
     )?;
     let q = DQuat::from_f32(tf.q).normalize_or_identity();
     let center_of_buoyancy = (wide(tf.p) + q * local_cob).narrow();
@@ -89,13 +101,16 @@ pub fn submerged_volume_3d(
         return Err(PhysicsError::NonFinite);
     }
     let submerged_volume = clamp_f64(wet, 0., total);
-    Ok(SubmergedVolume3d {
-        total_volume: total,
-        submerged_volume,
-        submerged_fraction: (submerged_volume / total) as f32,
-        center_of_buoyancy,
-        exact,
-    })
+    Ok((
+        SubmergedVolume3d {
+            total_volume: total,
+            submerged_volume,
+            submerged_fraction: (submerged_volume / total) as f32,
+            center_of_buoyancy,
+            exact,
+        },
+        waterplane_area,
+    ))
 }
 
 /// Clips a solid at world pose `(origin + rel_tf.p, rel_tf.q)` against an `f64` fluid plane and
@@ -113,20 +128,49 @@ pub fn submerged_volume_relative_3d(
     plane_point: DVec3,
     plane_normal: Vec3,
 ) -> Result<SubmergedVolume3d, PhysicsError> {
-    let (total, wet, rel_cob, _full_rel, exact) =
-        submerged_relative_f64(shape, origin, rel_tf, plane_point, plane_normal)?;
+    Ok(submerged_volume_and_waterplane_relative_3d(
+        shape,
+        origin,
+        rel_tf,
+        plane_point,
+        plane_normal,
+    )?
+    .0)
+}
+
+/// Like [submerged_volume_relative_3d], returning the waterplane area in m²
+/// alongside displacement. Dry and fully immersed solids have zero cut area.
+pub fn submerged_volume_and_waterplane_relative_3d(
+    shape: &Shape3d,
+    origin: DVec3,
+    rel_tf: Transform3,
+    plane_point: DVec3,
+    plane_normal: Vec3,
+) -> Result<(SubmergedVolume3d, f64), PhysicsError> {
+    let mut waterplane_area = 0.;
+    let (total, wet, rel_cob, _full_rel, exact) = measure_relative(
+        shape,
+        origin,
+        rel_tf,
+        plane_point,
+        plane_normal,
+        &mut waterplane_area,
+    )?;
     let center_of_buoyancy = rel_cob.narrow();
     if !center_of_buoyancy.is_finite() || !total.is_finite() || !wet.is_finite() || total <= 0. {
         return Err(PhysicsError::NonFinite);
     }
     let submerged_volume = clamp_f64(wet, 0., total);
-    Ok(SubmergedVolume3d {
-        total_volume: total,
-        submerged_volume,
-        submerged_fraction: (submerged_volume / total) as f32,
-        center_of_buoyancy,
-        exact,
-    })
+    Ok((
+        SubmergedVolume3d {
+            total_volume: total,
+            submerged_volume,
+            submerged_fraction: (submerged_volume / total) as f32,
+            center_of_buoyancy,
+            exact,
+        },
+        waterplane_area,
+    ))
 }
 
 /// Internal `f64` relative submerged-volume kernel returning
@@ -138,6 +182,17 @@ pub(crate) fn submerged_relative_f64(
     plane_point: DVec3,
     plane_normal: Vec3,
 ) -> Result<(f64, f64, DVec3, DVec3, bool), PhysicsError> {
+    measure_relative(shape, origin, rel_tf, plane_point, plane_normal, &mut 0.)
+}
+
+fn measure_relative(
+    shape: &Shape3d,
+    origin: DVec3,
+    rel_tf: Transform3,
+    plane_point: DVec3,
+    plane_normal: Vec3,
+    area: &mut f64,
+) -> Result<(f64, f64, DVec3, DVec3, bool), PhysicsError> {
     let plane = FluidPlane3d::try_new(plane_point, plane_normal)?;
     if !origin.is_finite() || !rel_tf.p.is_finite() || !rel_tf.q.is_finite() {
         return Err(PhysicsError::NonFinite);
@@ -146,7 +201,7 @@ pub(crate) fn submerged_relative_f64(
         return Err(PhysicsError::InvalidParameter);
     }
     let (total, wet, local_cob, local_full, exact) =
-        submerged_local_f64(shape, origin, rel_tf, plane.point, plane.normal)?;
+        submerged_local_f64(shape, origin, rel_tf, plane.point, plane.normal, area)?;
     let q = DQuat::from_f32(rel_tf.q).normalize_or_identity();
     let p = wide(rel_tf.p);
     let rel_cob = p + q * local_cob;
@@ -177,6 +232,7 @@ fn submerged_local_f64(
     rel_tf: Transform3,
     plane_point: DVec3,
     plane_normal: Vec3,
+    area: &mut f64,
 ) -> Result<(f64, f64, DVec3, DVec3, bool), PhysicsError> {
     let shape = shape.baked();
     shape.validate()?;
@@ -208,7 +264,19 @@ fn submerged_local_f64(
                 for face in BOX_FACES {
                     poly.face(face.into_iter().map(|i| vertices[i]));
                 }
-                let (t, w, c) = poly.finish();
+                *area = poly.area.abs();
+                let (t, w, mut c) = poly.finish();
+                // Preserve reflection symmetry. A residual transverse moment
+                // would seed rotation on an exactly level floating box.
+                if n.x == 0. {
+                    c.x = 0.;
+                }
+                if n.y == 0. {
+                    c.y = 0.;
+                }
+                if n.z == 0. {
+                    c.z = 0.;
+                }
                 (t, w, c, DVec3::ZERO)
             }
         }
@@ -224,6 +292,7 @@ fn submerged_local_f64(
                 }));
             }
             let full_c = poly.full.center();
+            *area = poly.area.abs();
             let (t, w, c) = poly.finish();
             (t, w, c, full_c)
         }
@@ -237,13 +306,21 @@ fn submerged_local_f64(
             } else if d >= proj + r {
                 (total, total, center, center)
             } else {
+                *area = PI * (r - (d - proj)) * (r + (d - proj));
                 let (t, w, c) = sphere(center, r, n, d);
                 (t, w, c, center)
             }
         }
         Shape3d::TaperedCapsule(c) => {
             if let Some(simple) = c.simple() {
-                return submerged_local_f64(&simple, origin, rel_tf, plane_point, plane_normal);
+                return submerged_local_f64(
+                    &simple,
+                    origin,
+                    rel_tf,
+                    plane_point,
+                    plane_normal,
+                    area,
+                );
             }
             let a = wide(c.a);
             let b = wide(c.b);
@@ -257,7 +334,7 @@ fn submerged_local_f64(
             } else if d >= hi {
                 (total, total, full_c, full_c)
             } else {
-                let (t, w, wet_c) = tapered(*c, n, d);
+                let (t, w, wet_c) = tapered(*c, n, d, area);
                 (t, w, wet_c, full_c)
             }
         }
@@ -271,7 +348,7 @@ fn submerged_local_f64(
             } else if d >= bound {
                 (total, total, DVec3::ZERO, DVec3::ZERO)
             } else {
-                let (t, w, wet_c) = revolution(DVec3::ZERO, DVec3::Y, hh, r, false, n, d);
+                let (t, w, wet_c) = revolution(DVec3::ZERO, DVec3::Y, hh, r, false, n, d, area);
                 (t, w, wet_c, DVec3::ZERO)
             }
         }
@@ -292,8 +369,14 @@ fn submerged_local_f64(
                 (total, total, full_c, full_c)
             } else {
                 let slope = (rt - rb) / (2.0 * hh);
-                let v =
-                    Slices { c: cy, s, r: rb }.profile(0.0, 2.0 * hh, d + cy * hh, false, slope);
+                let v = Slices { c: cy, s, r: rb }.profile(
+                    0.0,
+                    2.0 * hh,
+                    d + cy * hh,
+                    false,
+                    slope,
+                    area,
+                );
                 let wet_c = if v.x > 0.0 {
                     DVec3::new(0.0, (v.y / v.x) - hh, 0.0)
                         + transverse.normalize_or_zero() * (v.z / v.x)
@@ -317,10 +400,12 @@ fn submerged_local_f64(
             } else if d >= proj + bound {
                 (total, total, center, center)
             } else if a == b {
+                *area = PI * (r - (d - proj)) * (r + (d - proj));
                 let (t, w, wet_c) = sphere(a, r, n, d);
                 (t, w, wet_c, center)
             } else {
-                let (t, w, wet_c) = revolution(center, axis.normalize_or_zero(), hh, r, true, n, d);
+                let (t, w, wet_c) =
+                    revolution(center, axis.normalize_or_zero(), hh, r, true, n, d, area);
                 (t, w, wet_c, center)
             }
         }
@@ -398,6 +483,7 @@ struct Polyhedron {
     d: f64,
     full: Integral,
     wet: Integral,
+    area: f64,
     cap: Option<DVec3>,
     partial: bool,
     immersed: bool,
@@ -430,6 +516,7 @@ impl Polyhedron {
                 apex,
                 ..Default::default()
             },
+            area: 0.,
             cap: None,
             partial: lo < d && d < hi,
             immersed: d >= hi,
@@ -487,6 +574,7 @@ impl Polyhedron {
         {
             let pole = *self.cap.get_or_insert(u);
             if pole != u && pole != v {
+                self.area += 0.5 * (u - pole).cross(v - pole).dot(self.n);
                 self.wet.triangle(pole, u, v);
             }
         }
@@ -609,10 +697,18 @@ struct Slices {
     r: f64,
 }
 impl Slices {
-    fn integrate(&self, lo: f64, hi: f64, d: f64, spherical: bool) -> DVec3 {
-        self.profile(lo, hi, d, spherical, 0.)
+    fn integrate(&self, lo: f64, hi: f64, d: f64, spherical: bool, area: &mut f64) -> DVec3 {
+        self.profile(lo, hi, d, spherical, 0., area)
     }
-    fn profile(&self, lo: f64, hi: f64, d: f64, spherical: bool, slope: f64) -> DVec3 {
+    fn profile(
+        &self,
+        lo: f64,
+        hi: f64,
+        d: f64,
+        spherical: bool,
+        slope: f64,
+        area: &mut f64,
+    ) -> DVec3 {
         let Self { c, s, r } = *self;
         let (a, b) = if spherical {
             let span = s * sqrt_f64(clamp_f64((r - d) * (r + d), 0., r * r));
@@ -640,6 +736,13 @@ impl Slices {
                 x * x
             }
         };
+        // Half-open axial spans share a seam exactly once.
+        if s <= 1e-14 {
+            let y = d / c;
+            if lo <= y && y < hi {
+                *area += PI * radius2(y);
+            }
+        }
         let mut sum = DVec3::ZERO;
         for (l, h) in [(lo, a), (a, b), (b, hi)] {
             if h <= l {
@@ -653,6 +756,18 @@ impl Slices {
                 let v = |y| DVec3::new(1., y, 0.) * radius2(y);
                 sum += (v(l) + v(mid) * 4. + v(h)) * (PI * (h - l) / 6.);
             } else if distance > -bound {
+                if s > 1e-14 {
+                    // The waterplane element is the exact chord times dy/s.
+                    // gauss already smooths the square-root endpoints.
+                    let chord = |y: f64| {
+                        let x = (d - c * y) / s;
+                        let half =
+                            sqrt_f64(baryx_foundation::math::max_f64(radius2(y) - x * x, 0.));
+                        DVec3::X * (2. * half / s)
+                    };
+                    let coarse = gauss(l, h, &chord);
+                    *area += refine(l, h, &chord, coarse, coarse * 2e-13, 10).x;
+                }
                 let slice = |y| {
                     let (area, moment) = segment(sqrt_f64(radius2(y)), (d - c * y) / s);
                     DVec3::new(area, y * area, moment)
@@ -671,7 +786,7 @@ impl Slices {
 }
 
 // Split at both cap tangencies before clipping the exact disk profiles.
-fn tapered(t: crate::TaperedCapsule3d, n: DVec3, d: f64) -> (f64, f64, DVec3) {
+fn tapered(t: crate::TaperedCapsule3d, n: DVec3, d: f64, area: &mut f64) -> (f64, f64, DVec3) {
     let a = wide(t.a);
     let ab = wide(t.b) - a;
     let l = ab.length();
@@ -691,15 +806,22 @@ fn tapered(t: crate::TaperedCapsule3d, n: DVec3, d: f64) -> (f64, f64, DVec3) {
     }
     let k = (rb - ra) / l;
     let cos = sqrt_f64((1. - k) * (1. + k));
-    let mut sum = Slices { c, s, r: ra }.integrate(-ra, -ra * k, d, true);
+    let mut sum = Slices { c, s, r: ra }.integrate(-ra, -ra * k, d, true, area);
     for (base, mut v) in [
         (
             -ra * k,
-            Slices { c, s, r: ra * cos }.profile(0., l * cos * cos, d + c * ra * k, false, k / cos),
+            Slices { c, s, r: ra * cos }.profile(
+                0.,
+                l * cos * cos,
+                d + c * ra * k,
+                false,
+                k / cos,
+                area,
+            ),
         ),
         (
             l,
-            Slices { c, s, r: rb }.integrate(-rb * k, rb, d - c * l, true),
+            Slices { c, s, r: rb }.integrate(-rb * k, rb, d - c * l, true, area),
         ),
     ] {
         v.y += base * v.x;
@@ -714,6 +836,7 @@ fn tapered(t: crate::TaperedCapsule3d, n: DVec3, d: f64) -> (f64, f64, DVec3) {
         a + (u * sum.y + transverse.normalize_or_zero() * sum.z) / sum.x,
     )
 }
+#[allow(clippy::too_many_arguments)]
 fn revolution(
     center: DVec3,
     mut axis: DVec3,
@@ -722,6 +845,7 @@ fn revolution(
     rounded: bool,
     n: DVec3,
     d: f64,
+    area: &mut f64,
 ) -> (f64, f64, DVec3) {
     let d = d - n.dot(center);
     if axis.dot(n) < 0. {
@@ -741,6 +865,8 @@ fn revolution(
     // Below the lower equator the entire wet region is a spherical cap.
     // Avoid quadrature on a vanishingly thin band near tangency.
     if rounded && d + c * half <= -s * r {
+        let z = d + c * half;
+        *area = PI * (r - z) * (r + z);
         let (_, volume, offset) = sphere(DVec3::ZERO, r, n, d + c * half);
         return (total, volume, center - axis * half + offset);
     }
@@ -748,17 +874,20 @@ fn revolution(
     // Measure barrel coordinates from the nearer end. An almost axial cut
     // through that end can be much thinner than one ulp of the half-height.
     // Central symmetry preserves the first moment under complementary cuts.
-    let mut integral = slices.integrate(0., 2. * half, c * half - abs_f64(d), false);
+    let mut integral = slices.integrate(0., 2. * half, c * half - abs_f64(d), false, area);
     integral.y -= half * integral.x;
     if d > 0. {
         integral.x = 2. * PI * r * r * half - integral.x;
     }
     if rounded {
         for (base, lo, hi) in [(-half, -r, 0.), (half, 0., r)] {
-            let mut cap = slices.integrate(lo, hi, d - c * base, true);
+            let mut cap = slices.integrate(lo, hi, d - c * base, true, area);
             cap.y += base * cap.x;
             integral += cap;
         }
+    }
+    if rounded && s <= 1e-14 && abs_f64(d) == c * half {
+        *area = PI * r * r;
     }
     if integral.x <= 0. {
         return (total, 0., center);

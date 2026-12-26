@@ -15,6 +15,7 @@ pub struct BuoyancySurface3d<P = Vec3> {
     /// World-space current in m/s.
     pub fluid_velocity: Vec3,
     /// Nonnegative dimensionless coefficient for drag at the buoyancy center.
+    /// Also scales the normal dynamic pressure on newly immersed fluid at entry.
     pub linear_drag: f32,
     /// Nonnegative dimensionless coefficient for spin damping.
     pub angular_drag: f32,
@@ -77,6 +78,8 @@ pub struct BuoyancyResult3d<P = Vec3> {
     pub total_volume: f64,
     /// Sum of displaced volumes in m³.
     pub submerged_volume: f64,
+    /// Sum of free-surface cuts across solid fixtures, in m².
+    pub waterplane_area: f64,
     /// Displaced fraction, zero for an empty body.
     pub submerged_fraction: f32,
     /// World centroid of displaced fluid, or body COM when dry.
@@ -120,11 +123,13 @@ fn coupled_drag(
     inertia: SymMat3,
     linear: f64,
     angular: f64,
+    waterline: (Vec3, f64),
 ) -> Res<(Vec3, Vec3)> {
     let mut rows = [[0f64; 7]; 6];
     let scaled = |u: Vec3, w: Vec3| {
         let t = inertia.mul_vec3(w).to_dvec3() * angular;
-        let j = u.to_dvec3() * linear;
+        let n = waterline.0.to_dvec3();
+        let j = u.to_dvec3() * linear + n * (waterline.1 * n.dot(u.to_dvec3()));
         [j.x, j.y, j.z, t.x, t.y, t.z]
     };
     for (col, axis) in [Vec3::X, Vec3::Y, Vec3::Z]
@@ -183,8 +188,7 @@ fn coupled_drag(
 
 // Use the actual locked world-space inverse mass and inertia. For a common
 // scale t the change in kinetic energy in the fluid frame is
-// -t * work + t² * response / 2. Stop at the minimum, or sooner if either
-// velocity would cross zero along its original direction.
+// -t * work + t² * response / 2. Only the combined kinetic energy must decrease.
 fn drag_scale(rigid: &Rigid, arm: Vec3, v: Vec3, spin: Vec3, j: Vec3, torque: Vec3) -> Res<f64> {
     let angular = arm.cross(j) + torque;
     let dw = rigid.inv_i.mul_vec3(angular);
@@ -197,13 +201,7 @@ fn drag_scale(rigid: &Rigid, arm: Vec3, v: Vec3, spin: Vec3, j: Vec3, torque: Ve
     if work <= 0. || response <= 0. {
         return Ok(0.);
     }
-    let mut limit = work / response;
-    for (u, delta) in [(v, point), (spin, dw)] {
-        let closing = -dot(u, delta);
-        if closing > 0. {
-            limit = min_f64(limit, dot(u, u) / closing);
-        }
-    }
+    let limit = work / response;
     Ok(min_f64(1., limit * (1. - 8. * f32::EPSILON as f64)))
 }
 
@@ -212,13 +210,11 @@ fn drag_scale(rigid: &Rigid, arm: Vec3, v: Vec3, spin: Vec3, j: Vec3, torque: Ve
 fn passive(
     before: &Rigid,
     after: &Rigid,
-    arm: Vec3,
     flow: Vec3,
     inv_mass: f32,
     inertia: SymMat3,
     drag: Vec3,
 ) -> bool {
-    let point = |r: &Rigid| (r.velocity_at(arm) - flow).to_dvec3();
     let linear = |r: &Rigid| r.state.lin_vel.to_dvec3() - flow.to_dvec3();
     let (v, next_v) = (linear(before), linear(after));
     let (w, next_w) = (
@@ -237,7 +233,7 @@ fn passive(
         if before.inv_mass.z == 0. { flow.z } else { 0. },
     );
     let work = locked.to_dvec3().dot(drag.to_dvec3());
-    twice_delta <= 2. * work && point(before).dot(point(after)) >= 0. && w.dot(next_w) >= 0.
+    twice_delta <= 2. * work
 }
 
 impl<P: WorldPos3> World3dCore<P> {
@@ -255,6 +251,7 @@ impl<P: WorldPos3> World3dCore<P> {
         // can have large components even when the body is millimetres away.
         let mut result = BuoyancyResult3d {
             center_of_buoyancy: b.com(),
+            relative_center_of_buoyancy: b.rotation.rotate(b.center),
             ..Default::default()
         };
         let mut moment = DVec3::ZERO;
@@ -269,16 +266,18 @@ impl<P: WorldPos3> World3dCore<P> {
             if matches!(desc.shape.baked(), Shape3d::HalfSpace(_)) {
                 continue;
             }
-            let part = geom::submerged_volume_relative_3d(
-                &desc.shape,
-                b.position.to_dvec3(),
-                Transform3 {
-                    p: b.rotation.rotate(desc.local_transform.p),
-                    q: b.rotation * desc.local_transform.q,
-                },
-                surface.surface_point.to_dvec3(),
-                surface.surface_normal,
-            )?;
+            let (part, waterplane_area) =
+                geom::submerged::submerged_volume_and_waterplane_relative_3d(
+                    &desc.shape,
+                    b.position.to_dvec3(),
+                    Transform3 {
+                        p: b.rotation.rotate(desc.local_transform.p),
+                        q: b.rotation * desc.local_transform.q,
+                    },
+                    surface.surface_point.to_dvec3(),
+                    surface.surface_normal,
+                )?;
+            result.waterplane_area += waterplane_area;
             result.total_volume += part.total_volume;
             result.submerged_volume += part.submerged_volume;
             moment += part.center_of_buoyancy.to_dvec3() * part.submerged_volume;
@@ -311,8 +310,9 @@ impl<P: WorldPos3> World3dCore<P> {
             0.,
         )
     }
-    /// Submit continuous hydrostatic loads and implicit drag. A positive dimensionless
-    /// quadratic drag coefficient uses the projected area of each local bounding box.
+    /// Submit continuous hydrostatic loads and implicit drag together. Pure drag
+    /// is applied immediately. A positive dimensionless
+    /// quadratic drag coefficient uses the projected area of the aggregate local bounding box.
     pub fn apply_buoyancy_with_options(
         &mut self,
         body: BodyId,
@@ -327,11 +327,14 @@ impl<P: WorldPos3> World3dCore<P> {
             dt.is_finite()
                 && quadratic_drag.is_finite()
                 && result.relative_center_of_buoyancy.is_finite()
+                && result.waterplane_area.is_finite()
                 && result.submerged_volume.is_finite()
                 && result.total_volume.is_finite(),
         )?;
         check(
-            quadratic_drag >= 0. && (0.0..=result.total_volume).contains(&result.submerged_volume),
+            quadratic_drag >= 0.
+                && result.waterplane_area >= 0.
+                && (0.0..=result.total_volume).contains(&result.submerged_volume),
         )?;
         result.applied = false;
         result.linear_drag_impulse = Vec3::ZERO;
@@ -363,29 +366,58 @@ impl<P: WorldPos3> World3dCore<P> {
         )?;
         let moment = arm.cross(force);
         result.buoyancy_impulse = scaled_impulse(force, dt as f64)?;
+        let point = rigid.velocity_at(arm) - surface.fluid_velocity;
+        let normal = surface.surface_normal;
+        // The pressure derivative contributes k_h dt² to the normal
+        // impulse row. Entering water also accelerates newly displaced
+        // fluid (dynamic pressure on the cut, only on entry).
+        let entry = max_f32(-point.dot(normal), 0.);
+        let g = self.gravity().dot(normal).abs() * b.gravity_scale.abs() * surface.buoyancy_scale;
+        let normal_drag = result.waterplane_area
+            * f64::from(surface.fluid_density)
+            * f64::from(dt)
+            * (f64::from(g) * f64::from(dt)
+                + 0.5 * f64::from(surface.linear_drag) * f64::from(entry));
+        let original = rigid;
         if b.inv_mass > 0.
-            && (surface.linear_drag > 0. || surface.angular_drag > 0. || quadratic_drag > 0.)
+            && (surface.linear_drag > 0.
+                || surface.angular_drag > 0.
+                || quadratic_drag > 0.
+                || normal_drag > 0.)
         {
+            if force != Vec3::ZERO {
+                // Combine accelerations before rounding the velocity update so
+                // a neutrally buoyant body retains its exact zero velocity.
+                rigid.state.lin_vel += mask(
+                    (force * b.inv_mass + self.gravity() * b.gravity_scale) * dt,
+                    slot.locked_axes().0,
+                );
+                rigid.state.ang_vel += rigid.inv_i.mul_vec3(moment) * dt;
+            }
             let v = rigid.velocity_at(arm) - surface.fluid_velocity;
             let spin = rigid.state.ang_vel;
             let inertia = SymMat3::rotate_sym(Mat3::from_quat(b.rotation), b.inertia);
             let mut linear = mass_dt * surface.linear_drag as f64;
             if quadratic_drag > 0. {
                 let mut cursor = b.head;
-                let mut area_speed = 0.;
+                let mut bounds = Aabb3::EMPTY;
                 while let Some(id) = cursor {
                     let sh = self.s.shape(id)?;
                     cursor = sh.next;
                     let d = sh.data();
-                    if d.is_sensor || d.shape.is_concave() || d.shape.is_empty() {
+                    if d.is_sensor
+                        || d.shape.is_concave()
+                        || d.shape.is_empty()
+                        || matches!(d.shape.baked(), Shape3d::HalfSpace(_))
+                    {
                         continue;
                     }
-                    let bounds = d.shape.compute_aabb(Transform3::IDENTITY);
-                    let size = bounds.max - bounds.min;
-                    let u = (b.rotation * d.local_transform.q).inv_rotate(v).abs();
-                    area_speed +=
-                        u.dot(Vec3::new(size.y * size.z, size.z * size.x, size.x * size.y));
+                    bounds = bounds.union(d.shape.compute_aabb(d.local_transform));
                 }
+                let size = bounds.max - bounds.min;
+                let u = b.rotation.inv_rotate(point).abs();
+                let area_speed =
+                    u.dot(Vec3::new(size.y * size.z, size.z * size.x, size.x * size.y));
                 linear += 0.5
                     * surface.fluid_density as f64
                     * dt as f64
@@ -394,20 +426,15 @@ impl<P: WorldPos3> World3dCore<P> {
                     * result.submerged_volume
                     / result.total_volume;
             }
-            let (j, mut torque) = coupled_drag(
+            let (j, torque) = coupled_drag(
                 &rigid,
                 arm,
                 v,
                 inertia,
                 linear,
                 mass_dt * b.inv_mass as f64 * surface.angular_drag as f64,
+                (normal, normal_drag),
             )?;
-            // At a spin reversal the no-overshoot constraint becomes active.
-            // Cancel the point impulse's torque and keep damping translation.
-            let next_spin = spin + rigid.inv_i.mul_vec3(arm.cross(j) + torque);
-            if spin.dot(next_spin) < 0. {
-                torque = -arm.cross(j);
-            }
             let mut scale = drag_scale(&rigid, arm, v, spin, j, torque)?;
             // Preflight in submission order. Back off on rounding overshoot,
             // leaving drag zero if neither candidate is passive.
@@ -422,7 +449,6 @@ impl<P: WorldPos3> World3dCore<P> {
                 if passive(
                     &rigid,
                     &trial,
-                    arm,
                     surface.fluid_velocity,
                     b.inv_mass,
                     inertia,
@@ -436,8 +462,15 @@ impl<P: WorldPos3> World3dCore<P> {
                 scale *= 0.5;
             }
         }
-        let total_force = b.force + force;
-        let total_torque = b.torque + moment;
+        let mut total_force = b.force + force;
+        let mut total_torque = b.torque + moment;
+        if force != Vec3::ZERO {
+            // Distribute the correction across the same substeps as the load.
+            rigid = original;
+            total_force += result.linear_drag_impulse * (1. / dt);
+            total_torque +=
+                (arm.cross(result.linear_drag_impulse) + result.angular_drag_impulse) * (1. / dt);
+        }
         finite(
             total_force.is_finite()
                 && total_torque.is_finite()
@@ -453,8 +486,8 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             let slot = self.s.slot(body)?;
             let sim = self.s.sim_mut(slot);
-            sim.force = total_force;
-            sim.torque = total_torque;
+            sim.force = total_force.flush_subnormal();
+            sim.torque = total_torque.flush_subnormal();
             rigid.state.lin_vel = rigid.state.lin_vel.flush_subnormal();
             rigid.state.ang_vel = rigid.state.ang_vel.flush_subnormal();
             self.s.sets.awake_set.states[slot.local_index as usize] = rigid.state;

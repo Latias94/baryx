@@ -2996,6 +2996,27 @@ impl<const W: usize> Default for Peaks<W> {
         }
     }
 }
+// Reaction is homogeneous in the impulse columns. Rescale by an exact
+// power of two if a finite vector overflowed the f32 squared norm.
+fn reaction_impulses(j: &Joint, linear: Vec3, qa: Quat, qb: Quat) -> (f64, f64) {
+    let (f, t) = j.reaction(linear, qa, qb);
+    if f.is_finite() && t.is_finite() {
+        return (f.into(), t.into());
+    }
+    let scale = f32::from_bits((127 - 72) << 23);
+    let mut scaled = *j;
+    scaled.angular = j.angular * scale;
+    scaled.rows = scaled.rows.map(|x| x * scale);
+    let (fs, ts) = scaled.reaction(linear * scale, qa, qb);
+    let recover = |v: f32, small: f32| {
+        if v.is_finite() {
+            f64::from(v)
+        } else {
+            f64::from(small) / f64::from(scale)
+        }
+    };
+    (recover(f, fs), recover(t, ts))
+}
 impl<const W: usize> Peaks<W> {
     fn set(&mut self, i: usize, peak: breakage::Peak) {
         self.any = peak.enabled || (i != 0 && self.any);
@@ -4262,7 +4283,8 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     for i in 0..self.len {
                         let peak = &mut j.anchors.peaks.lanes[i];
                         if peak.enabled && active[i] && (final_push(i) || final_relax(i)) {
-                            let reaction = j.joint[i].reaction(
+                            let reaction = reaction_impulses(
+                                &j.joint[i],
                                 j.anchors.linear.get(i),
                                 x[i].delta_rot * j.a[i],
                                 y[i].delta_rot * j.b[i],
@@ -4299,7 +4321,12 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                         let peak = &mut j.anchors.peaks.lanes[i];
                         if peak.enabled {
                             peak.record(
-                                joint.reaction(joint.linear, a.orientation(), b.orientation()),
+                                reaction_impulses(
+                                    joint,
+                                    joint.linear,
+                                    a.orientation(),
+                                    b.orientation(),
+                                ),
                                 self.h.0[i],
                             );
                         }
@@ -4337,7 +4364,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 for (i, &live) in active.iter().take(self.len).enumerate() {
                     let peak = &mut j.peaks.lanes[i];
                     if peak.enabled && live && (final_push(i) || final_relax(i)) {
-                        peak.record((j.linear.get(i).length(), 0.), self.h.0[i]);
+                        peak.record((j.linear.get(i).to_dvec3().length(), 0.), self.h.0[i]);
                     }
                 }
             }
