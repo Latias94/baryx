@@ -81,7 +81,7 @@ impl QueryCollector3d for AnyHitCollector3d {
         false
     }
 }
-/// Maintains sorted hits in reusable caller storage.
+/// Appends to reusable storage and orders hits on finish or drop.
 pub struct AllHitsCollector3d<'a> {
     out: &'a mut Vec<QueryHit3d>,
 }
@@ -91,11 +91,21 @@ impl<'a> AllHitsCollector3d<'a> {
         out.clear();
         Self { out }
     }
+    /// Finalizes ordering and releases the output borrow immediately.
+    pub fn finish(self) {
+        drop(self);
+    }
+}
+impl Drop for AllHitsCollector3d<'_> {
+    fn drop(&mut self) {
+        if !self.out.is_sorted_by(|a, b| cmp(a, b).is_le()) {
+            self.out.sort_unstable_by(cmp);
+        }
+    }
 }
 impl QueryCollector3d for AllHitsCollector3d<'_> {
     fn add_hit(&mut self, h: QueryHit3d) -> bool {
-        let i = self.out.partition_point(|x| cmp(x, &h).is_le());
-        self.out.insert(i, h);
+        self.out.push(h);
         true
     }
 }
@@ -185,7 +195,7 @@ impl RayQuery {
         )
     }
     fn triangle(self, f: SurfaceTriangle, c: &mut dyn QueryCollector3d) -> bool {
-        let back_face = wide(f.normal).dot(self.dir) > 0.;
+        let back_face = trimesh::area_vector(f.vertices).dot(self.dir) > 0.;
         if back_face && self.back == BackFaceMode::Cull {
             return true;
         }
@@ -429,11 +439,14 @@ impl TriangleBvh3d {
         mode: SimdMode,
         out: &mut Vec<QueryHit3d>,
     ) {
-        self.raycast_with_collector(ray, back, mode, &mut AllHitsCollector3d::new(out))
+        let mut c = AllHitsCollector3d::new(out);
+        self.raycast_with_collector(ray, back, mode, &mut c);
+        c.finish();
     }
     /// Nearest point in local space. Triangle soups have no interior.
     pub fn project_point(&self, p: Vec3, mode: SimdMode) -> Option<PointProjection3d> {
         self.project_at(Transform3::IDENTITY, p, f64::INFINITY, mode)
+            .map(|(h, _)| h)
     }
     pub(crate) fn project_at(
         &self,
@@ -441,7 +454,7 @@ impl TriangleBvh3d {
         p: Vec3,
         mut limit: f64,
         mode: SimdMode,
-    ) -> Option<PointProjection3d> {
+    ) -> Option<(PointProjection3d, f64)> {
         if !p.is_finite() {
             return None;
         }
@@ -458,17 +471,20 @@ impl TriangleBvh3d {
         let (v, n, id) = best?;
         let point = (rotate(tf.q, v) + wide(tf.p)).narrow();
         let distance = precision::sqrt(limit) as f32;
-        (point.is_finite() && distance.is_finite()).then_some(PointProjection3d {
-            point,
-            normal: tf.q.rotate(n),
-            distance,
-            inside: false,
-            is_inside: false,
-            feature_id: FeatureId3d(id),
-            triangle_index: self.originals.binary_search(&id).ok().map(|k| k as u32),
-            subshape: id,
-            subshape_id: id,
-        })
+        (point.is_finite() && distance.is_finite()).then_some((
+            PointProjection3d {
+                point,
+                normal: tf.q.rotate(n),
+                distance,
+                inside: false,
+                is_inside: false,
+                feature_id: FeatureId3d(id),
+                triangle_index: self.originals.binary_search(&id).ok().map(|k| k as u32),
+                subshape: id,
+                subshape_id: id,
+            },
+            limit,
+        ))
     }
     /// Replaces output with sorted original ordinals of triangles intersecting the local box.
     pub fn query_aabb(&self, b: Aabb3, mode: SimdMode, out: &mut Vec<u32>) {
@@ -559,11 +575,16 @@ pub(crate) fn collect_shape(shape: &Shape3d, q: RayQuery, c: &mut dyn QueryColle
             )
         }
         _ => {
-            if let Some(hit) = raycast_shape_3d(shape, q.tf, q.ray, q.mode)
-                && hit.t as f64 <= c.max_t()
+            if let Some((hit, precise_t)) = query::raycast_shape_3d_precise(
+                shape,
+                q.tf,
+                q.ray,
+                RayCastOptions3d::default(),
+                q.mode,
+            ) && precise_t <= c.max_t()
             {
                 return c.add_hit(QueryHit3d {
-                    precise_t: hit.t as f64,
+                    precise_t,
                     hit,
                     item_index: q.item_index,
                     user_data: q.user_data,

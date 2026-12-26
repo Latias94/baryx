@@ -7,7 +7,7 @@ use crate::{
 use alloc::sync::Arc;
 use baryx_foundation::error::PhysicsError;
 use baryx_foundation::math::Vec3;
-use baryx_foundation::math::{Aabb3, SymMat3, Transform3, max_f32, sqrt_f32};
+use baryx_foundation::math::{Aabb3, DVec3, SymMat3, Transform3, max_f32, max_f64};
 use core::f32::consts::PI;
 
 /// Maximum vertex count for fast 8-bit Zero-EPA SIMD SAT hulls (`V/F/E <= 128`, ADR-0006).
@@ -415,75 +415,57 @@ impl Shape3d {
         if self.validate().is_err() || !valid_tf(tf) {
             return Aabb3::EMPTY;
         }
-        let around = |p: Vec3, e: Vec3| Aabb3::new(p - e, p + e);
-        let ext = |h: Vec3| {
-            tf.q.rotate(Vec3::X).abs() * h.x
-                + tf.q.rotate(Vec3::Y).abs() * h.y
-                + tf.q.rotate(Vec3::Z).abs() * h.z
-        };
         let q = tf.q;
-        let mut bounds = match self {
-            Self::HalfSpace(_) | Self::Empty(_) => return Aabb3::EMPTY,
-            Self::OffsetCenterOfMass(o) => return o.inner().compute_aabb(tf),
-            Self::TaperedCylinder(c) => c.rotated_bounds(q),
-            Self::TaperedCapsule(c) => around(q.rotate(c.a), Vec3::splat(c.radius_a))
-                .union(around(q.rotate(c.b), Vec3::splat(c.radius_b))),
-            Self::Sphere(s) => around(q.rotate(s.center), Vec3::splat(s.radius)),
-            Self::Box(b) => around(Vec3::ZERO, ext(b.half_extents)),
-            Self::Capsule(c) => {
-                let a = q.rotate(c.a);
-                let b = q.rotate(c.b);
-                let r = Vec3::splat(c.radius);
-                Aabb3::new(a.min(b) - r, a.max(b) + r)
+        let around = |center: DVec3, mut e: DVec3| {
+            // Also cover vertices evaluated with f32 quaternion products.
+            if q.x != 0. || q.y != 0. || q.z != 0. {
+                let scale = center.abs() + e;
+                e += DVec3::splat(
+                    12. * f32::EPSILON as f64 * max_f64(scale.x, max_f64(scale.y, scale.z)),
+                );
             }
-            Self::Cylinder(c) => {
-                let [x, y, z] = [Vec3::X, Vec3::Y, Vec3::Z].map(|v| q.rotate(v).abs());
-                let e =
-                    |a: f32, b: f32, d: f32| c.half_height * b + c.radius * sqrt_f32(a * a + d * d);
-                around(
-                    Vec3::ZERO,
-                    Vec3::new(e(x.x, y.x, z.x), e(x.y, y.y, z.y), e(x.z, y.z, z.z)),
-                )
-            }
-            Self::ConvexHull(h) => {
-                let mut bounds = Aabb3::EMPTY;
-                for &v in h.vertices() {
-                    bounds = bounds.union(around(q.rotate(v), Vec3::splat(h.radius())))
-                }
-                bounds
-            }
-            Self::HeightField(h) => return h.world_aabb(tf),
-            Self::Voxels(v) => return v.world_aabb(tf),
-            Self::Scaled(s) => return s.world_aabb(tf),
-            Self::TriMesh(m) => {
-                let b = m.bvh().root_bounds();
-                if q.x == 0. && q.y == 0. && q.z == 0. {
-                    b
-                } else {
-                    // Avoid reconstructing endpoints via a rounded center and half extent.
-                    let mut bounds = Aabb3::EMPTY;
-                    for x in [b.min.x, b.max.x] {
-                        for y in [b.min.y, b.max.y] {
-                            for z in [b.min.z, b.max.z] {
-                                let p = rotate(q, wide(Vec3::new(x, y, z)));
-                                bounds = bounds.union(outward(p, p));
-                            }
-                        }
-                    }
-                    bounds
-                }
-            }
+            let p = center + wide(tf.p);
+            outward(p - e, p + e)
         };
-        // Rotating an individual vertex rounds differently from summing rotated
-        // basis vectors. Budget the two cross products and extent accumulation
-        // at the shape's scale, including axes with near-total cancellation.
-        if q.x != 0.0 || q.y != 0.0 || q.z != 0.0 {
-            let e = bounds.min.abs().max(bounds.max.abs());
-            let pad = Vec3::splat(12.0 * f32::EPSILON * max_f32(e.x, max_f32(e.y, e.z)));
-            bounds.min -= pad;
-            bounds.max += pad;
+        let ball = |p, r: f32| around(rotate(q, wide(p)), DVec3::splat(r as f64));
+        let basis = || [DVec3::X, DVec3::Y, DVec3::Z].map(|v| rotate(q, v));
+        let disk = |y: f64, r: f64, margin: f64| {
+            let [x, axis, z] = basis();
+            let extent = |a: f64, b: f64| crate::precision::sqrt(a * a + b * b) * r + margin;
+            around(
+                axis * y,
+                DVec3::new(extent(x.x, z.x), extent(x.y, z.y), extent(x.z, z.z)),
+            )
+        };
+        match self {
+            Self::HalfSpace(_) | Self::Empty(_) => Aabb3::EMPTY,
+            Self::OffsetCenterOfMass(o) => o.inner().compute_aabb(tf),
+            Self::TaperedCylinder(c) => {
+                let f = c.core_frustum();
+                disk(f.y_bot, f.r_bot, f.margin).union(disk(f.y_top, f.r_top, f.margin))
+            }
+            Self::TaperedCapsule(c) => ball(c.a, c.radius_a).union(ball(c.b, c.radius_b)),
+            Self::Sphere(s) => ball(s.center, s.radius),
+            Self::Box(b) => {
+                let [x, y, z] = basis().map(DVec3::abs);
+                let h = wide(b.half_extents);
+                around(DVec3::ZERO, x * h.x + y * h.y + z * h.z)
+            }
+            Self::Capsule(c) => ball(c.a, c.radius).union(ball(c.b, c.radius)),
+            Self::Cylinder(c) => {
+                let h = c.half_height as f64;
+                let r = c.radius as f64;
+                disk(-h, r, 0.).union(disk(h, r, 0.))
+            }
+            Self::ConvexHull(h) => h
+                .vertices()
+                .iter()
+                .fold(Aabb3::EMPTY, |b, &v| b.union(ball(v, h.radius()))),
+            Self::HeightField(h) => h.world_aabb(tf),
+            Self::Voxels(v) => v.world_aabb(tf),
+            Self::Scaled(s) => s.world_aabb(tf),
+            Self::TriMesh(m) => crate::heightfield::grid_world_aabb(m.bvh().root_bounds(), tf),
         }
-        Aabb3::from_f64_offset(bounds, wide(tf.p))
     }
     /// Checked solid mass and inverse tensor. Rejects unrepresentable results.
     pub fn try_mass_properties(&self, density: f32) -> Result<MassProperties3d, PhysicsError> {

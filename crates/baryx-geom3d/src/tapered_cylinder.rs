@@ -2,13 +2,12 @@
 use crate::{
     ConvexSupport3d, Cylinder3d, MIN_SHAPE_THICKNESS_3D, MassProperties3d, Shape3d,
     precision::{Vector64, sqrt, wide},
-    unit_or,
 };
 use baryx_foundation::{
     error::PhysicsError,
     math::{
-        Aabb3, DVec3, Quat, SymMat3, Vec3, abs_f64, clamp_f64, flush_subnormal_f32, max_f32,
-        max_f64, min_f32, min_f64, sqrt_f32, sqrt_f64,
+        DVec3, SymMat3, Vec3, abs_f64, clamp_f64, flush_subnormal_f32, max_f32, max_f64, min_f32,
+        min_f64, sqrt_f64,
     },
 };
 use core::f64::consts::PI;
@@ -513,28 +512,6 @@ impl TaperedCylinder3d {
         }
     }
 
-    /// Tight rotated local bounds (before adding translation `tf.p`), accounting for Minkowski
-    /// `convex_radius` rounding.
-    pub(crate) fn rotated_bounds(&self, q: Quat) -> Aabb3 {
-        let core = self.core_frustum();
-        let [ex, ey, ez] = [Vec3::X, Vec3::Y, Vec3::Z].map(|v| q.rotate(v));
-        let top_c = ey * (core.y_top as f32);
-        let bot_c = ey * (core.y_bot as f32);
-        let disk_ext = Vec3::new(
-            sqrt_f32(ex.x * ex.x + ez.x * ez.x),
-            sqrt_f32(ex.y * ex.y + ez.y * ez.y),
-            sqrt_f32(ex.z * ex.z + ez.z * ez.z),
-        );
-        let et = disk_ext * (core.r_top as f32);
-        let eb = disk_ext * (core.r_bot as f32);
-        let mut b = Aabb3::new(top_c - et, top_c + et).union(Aabb3::new(bot_c - eb, bot_c + eb));
-        if self.convex_radius > 0.0 {
-            let pad = Vec3::splat(self.convex_radius);
-            b = Aabb3::new(b.min - pad, b.max + pad);
-        }
-        b
-    }
-
     /// Exact analytic mass, center of mass, and principal inertia tensor about the COM.
     pub(crate) fn mass(&self, density: f32) -> MassProperties3d {
         let rho = f64::from(density);
@@ -593,34 +570,24 @@ impl TaperedCylinder3d {
     /// Closest boundary point, outward unit normal, and containment flag in local space,
     /// honoring Minkowski `convex_radius` dilation.
     pub(crate) fn project(&self, p: Vec3) -> (Vec3, Vec3, bool) {
+        let (q, n, inside) = self.project_wide(wide(p));
+        (q.narrow(), n, inside)
+    }
+    pub(crate) fn project_wide(&self, p: DVec3) -> (DVec3, Vec3, bool) {
         let core = self.core_frustum();
-        let pd = wide(p);
-        let (q_core, n_core, inside_core) = core.project_f64(pd);
-        if core.margin <= 0.0 {
-            let q = q_core.narrow().flush_subnormal();
-            let n = unit_or(if inside_core { q - p } else { p - q }, n_core.unit());
-            return (q, n, inside_core);
-        }
-        if inside_core {
-            let q = q_core
-                .add(n_core.scale(core.margin))
-                .narrow()
-                .flush_subnormal();
-            return (q, n_core.unit(), true);
-        }
-        let delta = pd.sub(q_core);
+        let (q, n_core, inside) = core.project_f64(p);
+        let delta = if inside { q - p } else { p - q };
         let d2 = delta.norm2();
-        let n_d = if d2 > 0.0 {
-            delta.scale(1.0 / sqrt(d2))
+        let n = if d2 > 0. {
+            delta.scale(1. / sqrt(d2))
         } else {
             n_core
         };
-        let q = q_core
-            .add(n_d.scale(core.margin))
-            .narrow()
-            .flush_subnormal();
-        let inside = d2 <= core.margin * core.margin;
-        (q, n_d.unit(), inside)
+        (
+            q + n * core.margin,
+            n.unit(),
+            inside || d2 <= core.margin * core.margin,
+        )
     }
 
     /// Exact local-space ray intersection for a ray starting outside the frustum, honoring
@@ -779,7 +746,7 @@ mod tests {
     use alloc::sync::Arc;
     use baryx_foundation::{
         bvh::Ray3d,
-        math::{Transform3, abs_f32},
+        math::{Aabb3, Quat, Transform3, abs_f32},
         simd::SimdMode,
     };
 

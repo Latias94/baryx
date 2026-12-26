@@ -93,13 +93,23 @@ impl ConvexHull3d {
         if v.len() < 4 {
             return Err(DegenerateShape);
         }
-        let mut polygons = quick_hull(&v)?;
+        match Self::cook_sorted(&v, radius, 1.0e-6) {
+            // Intersections rounded to f32 may leave nearly planar facets that
+            // cannot close at the finer tolerance. Retry up to the absolute
+            // planarity tolerance used by assemble, keeping all width checks.
+            Err(DegenerateShape) => Self::cook_sorted(&v, radius, 2.0e-5),
+            result => result,
+        }
+    }
+
+    fn cook_sorted(v: &[Vec3], radius: f32, tolerance: f32) -> Result<Self, PhysicsError> {
+        let mut polygons = quick_hull(v, tolerance)?;
         let mut remap = vec![usize::MAX; v.len()];
         for &i in polygons.iter().flatten() {
             remap[i] = 0
         }
         let mut vertices = Vec::new();
-        for (i, p) in v.into_iter().enumerate() {
+        for (i, &p) in v.iter().enumerate() {
             if remap[i] == 0 {
                 remap[i] = vertices.len();
                 vertices.push(p)
@@ -355,7 +365,7 @@ impl ConvexHull3d {
             }
             planes.push(Plane3 {
                 normal,
-                offset: normal.dot(origin),
+                offset: wide(normal).dot(wide(origin)) as f32,
             });
             faces.push(HullFace {
                 first_edge: first as u16,
@@ -713,16 +723,18 @@ impl Triangle {
         }
     }
 }
-fn quick_hull(v: &[Vec3]) -> Result<Vec<Vec<usize>>, PhysicsError> {
+fn quick_hull(v: &[Vec3], tolerance: f32) -> Result<Vec<Vec<usize>>, PhysicsError> {
     let mut vmin = v[0];
     let mut vmax = v[0];
     for &p in &v[1..] {
         vmin = vmin.min(p);
         vmax = vmax.max(p);
     }
-    let abs_max = vmin.abs().max(vmax.abs());
-    let max_extent = abs_max.x + abs_max.y + abs_max.z;
-    let eps = max_f32(1.0e-6, 4.0 * f32::EPSILON * max_extent);
+    // Every determinant below is relative to a triangle vertex. Measure
+    // tolerance in the same local frame, keeping the original vertex bits.
+    let extent = (wide(vmax) - wide(vmin)) * 0.5;
+    let max_extent = (extent.x + extent.y + extent.z) as f32;
+    let eps = max_f32(tolerance, 4.0 * f32::EPSILON * max_extent);
     let farthest = |score: &dyn Fn(Vec3) -> f32| {
         let mut best = (0, 0.0);
         for (i, &p) in v.iter().enumerate() {

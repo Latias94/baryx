@@ -2,7 +2,7 @@
 use crate::{
     ConvexHull3d, RayCastOptions3d, Shape3d, local,
     manifold::segment_point,
-    precision::{Vector64, sqrt, wide},
+    precision::{Vector64, closest_segment, rotate, sqrt, wide},
     unit_or, valid_tf,
 };
 use baryx_foundation::{
@@ -32,21 +32,26 @@ pub fn point_in_shape_3d(shape: &Shape3d, tf: Transform3, point: Vec3) -> bool {
     if !point.is_finite() || !valid_tf(tf) || shape.validate().is_err() {
         return false;
     }
+    let precise = || rotate(tf.q.conjugate(), wide(point) - wide(tf.p));
     let p = local(tf, point);
     match shape {
         Shape3d::HalfSpace(h) => {
-            let n = unit_or(tf.q.rotate(h.normal), Vec3::Y);
-            (wide(point) - wide(tf.p)).dot(wide(n)) <= h.offset as f64
+            let n = rotate(tf.q, wide(h.normal));
+            (wide(point) - wide(tf.p)).dot(n) <= h.offset as f64
         }
-        Shape3d::TaperedCapsule(c) => c.project(p).2,
+        Shape3d::TaperedCapsule(c) => c.project_wide(precise()).2,
         Shape3d::TaperedCylinder(c) => c.contains_local(p),
-        Shape3d::Sphere(s) => (p - s.center).length_squared() <= s.radius * s.radius,
+        Shape3d::Sphere(s) => {
+            (precise() - wide(s.center)).norm2() <= s.radius as f64 * s.radius as f64
+        }
         Shape3d::Box(b) => {
             let d = p.abs() - b.half_extents;
             d.x <= 0.0 && d.y <= 0.0 && d.z <= 0.0
         }
         Shape3d::Capsule(c) => {
-            (p - segment_point(c.a, c.b, p)).length_squared() <= c.radius * c.radius
+            let p = precise();
+            (p - closest_segment(wide(c.a), wide(c.b), p)).norm2()
+                <= c.radius as f64 * c.radius as f64
         }
         Shape3d::Cylinder(c) => {
             abs_f32(p.y) <= c.half_height && p.x * p.x + p.z * p.z <= c.radius * c.radius
@@ -118,6 +123,15 @@ pub fn raycast_shape_3d_with_options(
     options: RayCastOptions3d,
     simd_mode: SimdMode,
 ) -> Option<ShapeRayHit3d> {
+    raycast_shape_3d_precise(shape, tf, ray, options, simd_mode).map(|(hit, _)| hit)
+}
+pub(crate) fn raycast_shape_3d_precise(
+    shape: &Shape3d,
+    tf: Transform3,
+    ray: Ray3d,
+    options: RayCastOptions3d,
+    simd_mode: SimdMode,
+) -> Option<(ShapeRayHit3d, f64)> {
     if !ray.origin.is_finite()
         || !ray.dir.is_finite()
         || !ray.max_t.is_finite()
@@ -132,14 +146,17 @@ pub fn raycast_shape_3d_with_options(
     let scale = max_f32(abs.x, max_f32(abs.y, abs.z));
     if scale == 0.0 {
         return (options.treat_convex_as_solid && point_in_shape_3d(shape, tf, ray.origin))
-            .then_some(ShapeRayHit3d {
-                point: ray.origin,
-                t: 0.0,
-                normal: Vec3::Y,
-                triangle_index: None,
-                subshape_id: 0,
-                back_face: false,
-            });
+            .then_some((
+                ShapeRayHit3d {
+                    point: ray.origin,
+                    t: 0.0,
+                    normal: Vec3::Y,
+                    triangle_index: None,
+                    subshape_id: 0,
+                    back_face: false,
+                },
+                0.,
+            ));
     }
     let scaled = Vec3::new(ray.dir.x / scale, ray.dir.y / scale, ray.dir.z / scale);
     let len = scaled.length();
@@ -184,16 +201,18 @@ pub fn raycast_shape_3d_with_options(
             Shape3d::Cylinder(c) => cylinder_hit(o, d, *c)?,
             Shape3d::ConvexHull(h) => hull_hit(o, d, h)?,
             Shape3d::Scaled(s) => {
-                return raycast_shape_3d_with_options(s.shape(), tf, ray, options, simd_mode);
+                return raycast_shape_3d_precise(s.shape(), tf, ray, options, simd_mode);
             }
             Shape3d::OffsetCenterOfMass(ocm) => {
-                return raycast_shape_3d_with_options(ocm.inner(), tf, ray, options, simd_mode);
+                return raycast_shape_3d_precise(ocm.inner(), tf, ray, options, simd_mode);
             }
             Shape3d::HeightField(h) => {
-                return crate::raycast_heightfield_3d_with_options(h, tf, ray, ray.max_t, options);
+                return crate::raycast_heightfield_3d_with_options(h, tf, ray, ray.max_t, options)
+                    .map(|h| (h, h.t as f64));
             }
             Shape3d::Voxels(v) => {
-                return crate::raycast_voxels_3d_with_options(v, tf, ray, ray.max_t, options);
+                return crate::raycast_voxels_3d_with_options(v, tf, ray, ray.max_t, options)
+                    .map(|h| (h, h.t as f64));
             }
             Shape3d::TriMesh(m) => {
                 let (t, n, i, back) = m.closest_local_with_mode(
@@ -212,17 +231,20 @@ pub fn raycast_shape_3d_with_options(
     if !t.is_finite() || t < 0.0 || t > ray.max_t as f64 {
         return None;
     }
-    Some(ShapeRayHit3d {
-        t: t as f32 + 0.0,
-        normal: unit_or(tf.q.rotate(n), -dir),
-        point: wide(ray.origin).add(wide(ray.dir).scale(t)).narrow(),
-        subshape_id: match (shape, triangle_index) {
-            (Shape3d::TriMesh(m), Some(i)) => m.original_subshape_id(i)?,
-            _ => 0,
+    Some((
+        ShapeRayHit3d {
+            t: t as f32 + 0.0,
+            normal: unit_or(tf.q.rotate(n), -dir),
+            point: wide(ray.origin).add(wide(ray.dir).scale(t)).narrow(),
+            subshape_id: match (shape, triangle_index) {
+                (Shape3d::TriMesh(m), Some(i)) => m.original_subshape_id(i)?,
+                _ => 0,
+            },
+            triangle_index,
+            back_face,
         },
-        triangle_index,
-        back_face,
-    })
+        t + 0.,
+    ))
 }
 fn cylinder_hit(o: DVec3, d: DVec3, c: crate::Cylinder3d) -> Hit {
     let h = c.half_height as f64;
