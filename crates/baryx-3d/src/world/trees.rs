@@ -70,26 +70,23 @@ impl<P: WorldPos3> Entry<P> {
         self.sleep_time = 0.;
     }
     fn refresh_aabb(&mut self, pad: f32) -> Res {
-        if self.shapes.is_empty() {
-            self.cached_aabb = Aabb3::EMPTY;
-            return Ok(());
-        }
+        self.cached_aabb = Self::bounds(&self.tree, &self.shapes, self.origin, pad)?;
+        Ok(())
+    }
+    fn bounds(tree: &ArticulationTree, shapes: &[Collider], origin: P, pad: f32) -> Res<Aabb3> {
         let expand = Vec3::splat(pad);
         let mut total = Aabb3::EMPTY;
-        for c in self.shapes.iter() {
+        for c in shapes {
             if c.desc.shape.is_empty() {
                 continue;
             }
-            let pose = self.tree.link_world_pose(c.link)? * c.desc.local_transform;
+            let pose = tree.link_world_pose(c.link)? * c.desc.local_transform;
             let b = c.desc.shape.compute_aabb(pose);
-            let bounds = self
-                .origin
-                .conservative_world_aabb(Aabb3::new(b.min - expand, b.max + expand));
+            let bounds = origin.conservative_world_aabb(Aabb3::new(b.min - expand, b.max + expand));
             finite(bounds.min.is_finite() && bounds.max.is_finite())?;
             total = total.union(bounds);
         }
-        self.cached_aabb = total;
-        Ok(())
+        Ok(total)
     }
 }
 impl<P: Copy> Clone for Entry<P> {
@@ -166,6 +163,16 @@ struct Row {
     spin: f32,
     hit: Option<([BodyId; 2], f32)>,
 }
+#[derive(Clone, Copy)]
+enum TreeStep {
+    Independent(Vec3),
+    Coupled([f64; 6]),
+}
+struct LinkSweep {
+    start: DVec3,
+    rotation: Quat,
+    bounds: Aabb3,
+}
 #[derive(Default)]
 pub(super) struct Trees<P> {
     ids: IdPool,
@@ -174,19 +181,106 @@ pub(super) struct Trees<P> {
     spare: Vec<Entry<P>>,
     empty: EmptyTopology,
     cache: Vec<Impulse>,
+    sweeps: Vec<LinkSweep>,
+    dt: f32,
+    clocks: Vec<u32>,
+    components: baryx_core::island::IslandTracker,
+    rows_ready: bool,
     rows: Vec<Row>,
     order: Vec<(usize, usize)>,
     graph: ConstraintGraph,
     bounds: Option<Box<contact::LinkBounds>>,
-    targets: Vec<[f64; 6]>,
+    targets: Vec<TreeStep>,
     previous_drives: Vec<Option<Drive>>,
     pub steps: u32,
-    pub h: f32,
     pub pairs_emitted: usize,
     pub any_bounced: bool,
-    late: Vec<(BodyId, BodyState3d)>,
+    late: Vec<(BodyId, BodyState3d, u32)>,
 }
 impl<P: WorldPos3> Trees<P> {
+    fn clear_step(&mut self) {
+        self.rows.clear();
+        self.order.clear();
+        self.targets.clear();
+        self.late.clear();
+        self.steps = 0;
+        self.pairs_emitted = 0;
+        self.any_bounced = false;
+        self.sweeps.clear();
+        self.clocks.clear();
+        self.rows_ready = false;
+    }
+    // Record collider frames before the first push. All samples contribute to
+    // the broad phase, including motion around an offset link pivot.
+    fn sample_sweeps(&mut self, first: bool) -> Res {
+        if first {
+            self.sweeps.clear();
+            rollback::reserve(&mut self.sweeps, self.shape_ids.live_count())?;
+        }
+        let mut index = 0;
+        for e in &self.entries {
+            for c in e.shapes.iter() {
+                if c.desc.shape.is_empty() {
+                    continue;
+                }
+                let frame = e.tree.link_world_pose(c.link)?;
+                let local = c.desc.local_transform;
+                let pose = frame * local;
+                let pivot = e.origin.to_dvec3().offset(frame.p);
+                let b = c.desc.shape.compute_aabb(local);
+                let radius = b.min.abs().max(b.max.abs()).length();
+                let extent = Vec3::splat(radius);
+                let bounds = Aabb3::from_f64_offset(Aabb3::new(-extent, extent), pivot);
+                if first {
+                    self.sweeps.push(LinkSweep {
+                        start: pivot.offset(frame.q.rotate(local.p)),
+                        rotation: pose.q,
+                        bounds,
+                    });
+                } else {
+                    let sweep = self.sweeps.get_mut(index).ok_or(BAD)?;
+                    sweep.bounds = sweep.bounds.union(bounds);
+                }
+                index += 1;
+            }
+        }
+        Ok(())
+    }
+    #[allow(dead_code)] // Consumed by the moving-target CCD pass after integration.
+    pub(super) fn ccd_link_sweeps(
+        &self,
+        area: Aabb3,
+        origin: DVec3,
+        mut visit: impl FnMut(ArticulationLinkId, ShapeId, &ShapeDesc3d, Transform3, Transform3) -> Res,
+    ) -> Res {
+        let mut samples = self.sweeps.iter();
+        for e in &self.entries {
+            for c in e.shapes.iter() {
+                if c.desc.shape.is_empty() {
+                    continue;
+                }
+                let sample = samples.next().ok_or(BAD)?;
+                if !sample.bounds.intersects(area) {
+                    continue;
+                }
+                let frame = e.tree.link_world_pose(c.link)?;
+                let local = c.desc.local_transform;
+                let start = Transform3 {
+                    p: sample.start.sub_to_f32(origin),
+                    q: sample.rotation,
+                };
+                let end = Transform3 {
+                    p: host::subtract(e.origin.to_dvec3(), origin)
+                        .offset(frame.p)
+                        .offset(frame.q.rotate(local.p))
+                        .sub_to_f32(DVec3::ZERO),
+                    q: frame.q * local.q,
+                };
+                visit(ArticulationLinkId(e.id, c.link), c.id, &c.desc, start, end)?;
+            }
+        }
+        Ok(())
+    }
     pub(super) fn ccd_links(
         &self,
         area: Aabb3,
@@ -293,7 +387,7 @@ impl<P: WorldPos3> Trees<P> {
                 .sum::<usize>()
     }
     pub fn copy_to(&self, d: &mut Self) {
-        d.late.clear();
+        d.clear_step();
         self.ids.copy_into(&mut d.ids);
         self.shape_ids.copy_into(&mut d.shape_ids);
         while d.entries.len() > self.entries.len() {
@@ -368,7 +462,7 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn create_articulation(&mut self, tree: ArticulationTree) -> Res<ArticulationId> {
         self.create_articulation_at(tree, P::default())
     }
-    /// Insert a tree relative to a high-precision, immutable frame origin.
+    /// Insert a tree relative to a high-precision frame origin.
     pub fn create_articulation_at(
         &mut self,
         tree: ArticulationTree,
@@ -382,6 +476,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let (i, g) = t.ids.try_alloc()?;
         let id = ArticulationId(i, g);
         let pos = t.entries.partition_point(|x| x.id < id);
+        t.clear_step();
         t.entries.insert(
             pos,
             Entry {
@@ -403,6 +498,7 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn destroy_articulation(&mut self, id: ArticulationId) -> Res {
         let t = &mut self.s.trees;
         let i = t.index(id)?;
+        t.clear_step();
         let entry = t.entries.remove(i);
         for c in entry.shapes.iter() {
             t.shape_ids.free(c.id.index, !c.id.generation);
@@ -434,8 +530,9 @@ impl<P: WorldPos3> World3dCore<P> {
         let pad = self.s.config.speculative_distance;
         let trees = &mut self.s.trees;
         let i = trees.index(id.0)?;
+        trees.entries[i].tree.link_world_pose(id.1)?;
+        trees.clear_step();
         let e = &mut trees.entries[i];
-        e.tree.link_world_pose(id.1)?;
         let (slot, generation) = trees.shape_ids.try_alloc()?;
         Arc::make_mut(&mut e.shapes).push(Collider {
             id: ShapeId::from_raw(slot, !generation),
@@ -783,6 +880,7 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<(bool, f32)> {
         let e = self.s.trees.get(id)?;
         out.copy_state_uniquely_from(&e.tree);
+        out.saved_origin = Some(e.origin.to_dvec3());
         Ok((e.sleeping, e.sleep_time))
     }
     /// Restore a live articulation tree's state and sleep metadata from a matching snapshot buffer.
@@ -798,10 +896,18 @@ impl<P: WorldPos3> World3dCore<P> {
         let pad = self.s.config.speculative_distance;
         let e = self.s.trees.get_mut(id)?;
         check(e.tree.link_count() == src.link_count())?;
+        let origin = src.saved_origin.map_or(e.origin, P::from_dvec3);
+        finite(valid_pos(origin))?;
+        let bounds = Entry::bounds(src, &e.shapes, origin, pad)?;
         e.tree.copy_state_uniquely_from(src);
+        e.tree.saved_origin = None;
+        e.origin = origin;
+        e.cached_aabb = bounds;
         e.sleeping = sleeping;
         e.sleep_time = sleep_time;
-        e.refresh_aabb(pad)
+        self.s.trees.clear_step();
+        self.invalidate_link_queries();
+        Ok(())
     }
 }
 

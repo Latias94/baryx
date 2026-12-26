@@ -661,6 +661,20 @@ fn swing_twist_parts(q: Quat) -> (Vec3, f32) {
     let twist = 2. * atan2(q_twist.x, q_twist.w);
     (swing, twist)
 }
+fn validate_stored_axis(axis: Vec3) -> Checked<()> {
+    if abs_f32(vector(axis)?.length_squared() - 1.) > 8. * f32::EPSILON {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+// Equivalent half-turn quaternions can have either sign after canonicalization.
+fn bounded_twist(raw: f32, range: Option<(f32, f32)>) -> f32 {
+    match range {
+        Some((_, hi)) if hi == PI && raw < -PI + 1e-6 => PI,
+        Some((lo, _)) if lo == -PI && raw > PI - 1e-6 => -PI,
+        _ => raw,
+    }
+}
 fn bounds(range: &mut Option<(f32, f32)>) -> Checked<()> {
     if let Some((lo, hi)) = range {
         *lo = finite(*lo)?;
@@ -701,7 +715,7 @@ impl ArticulationJoint {
             }
             Revolute { axis, limits, .. } | Prismatic { axis, limits, .. } => {
                 bounds(limits)?;
-                *axis = vector(*axis)?.normalize_or_zero().flush_subnormal();
+                validate_stored_axis(*axis)?;
                 if *axis == Vec3::ZERO
                     || state.orientation != Quat::IDENTITY
                     || state.velocity.y != 0.
@@ -773,7 +787,7 @@ impl ArticulationJoint {
             }
             Revolute { axis, limits, .. } | Prismatic { axis, limits, .. } => {
                 bounds(limits)?;
-                *axis = vector(*axis)?.normalize_or_zero().flush_subnormal();
+                validate_stored_axis(*axis)?;
                 if *axis == Vec3::ZERO
                     || state.orientation != Quat::IDENTITY
                     || state.velocity.y != 0.
@@ -818,7 +832,7 @@ impl ArticulationJoint {
                 if lock_swing || lock_twist {
                     Spherical {
                         swing_limit: lock_swing.then_some(0.),
-                        twist_limit: lock_twist.then_some(twist_limit.unwrap()),
+                        twist_limit: twist_limit.filter(|&(lo, hi)| lo == hi),
                         drive: None,
                     }
                     .limit_ball_pose(state, None, true)?;
@@ -853,6 +867,7 @@ impl ArticulationJoint {
         let q = state.orientation;
         let (swing, mut twist) = swing_twist_parts(q);
         let tilt = swing.length();
+        twist = bounded_twist(twist, twist_limit);
         if let Some(start) = previous {
             twist = unwrap_twist_f64(start as f64, twist as f64) as f32;
         }
@@ -896,7 +911,7 @@ impl ArticulationJoint {
                 ..
             } => {
                 let previous = safe_twist_axis(state.orientation)
-                    .map(|_| swing_twist_parts(state.orientation).1);
+                    .map(|_| bounded_twist(swing_twist_parts(state.orientation).1, twist_limit));
                 state.orientation = rotation(state.orientation * exp(state.velocity * h)?)?;
                 if !soft {
                     // Clamp orientation only; coupled ABA PGS in resolve_limits projects velocities.
@@ -1082,29 +1097,91 @@ struct CachedAbLink {
     u_inv: [Six; 6],
 }
 
-#[derive(Clone, Copy)]
-enum LimitRowKind {
-    // Scalar unilateral or bilateral stop on joint axis (`axis` is unit in child frame; Vec3::X for 1-DOF).
-    ScalarStop {
-        axis: Vec3,
-        lo: f64,
-        hi: f64,
-        k: f64,
-        lambda: f64,
-        hard_stop: bool,
-    },
-    // Isotropic 3D Coulomb joint friction ball on a spherical joint (`|lambda| <= cap`).
-    SphericalFriction {
-        cap: f64,
-        k: [f64; 3],
-        lambda: [f64; 3],
-    },
-}
-
-#[derive(Clone, Copy)]
+// A scalar row uses the first component in constraint space. A spherical
+// drive or friction row uses the full three-dimensional Delassus block.
+#[derive(Clone, Copy, Default)]
 struct LimitRow {
     link: usize,
-    kind: LimitRowKind,
+    axis: Six,
+    target: Six,
+    compliance: f64,
+    lo: f64,
+    hi: f64,
+    lambda: Six,
+    k: [[f64; 3]; 3],
+}
+impl LimitRow {
+    fn scalar(axis: Six, lo: f64, hi: f64) -> Self {
+        Self {
+            axis,
+            lo,
+            hi,
+            ..Self::default()
+        }
+    }
+    fn bounded(link: usize, n: usize, cap: f64) -> Self {
+        Self {
+            link,
+            axis: if n == 1 { rates(Vec3::X) } else { ZERO },
+            lo: -cap,
+            hi: cap,
+            ..Self::default()
+        }
+    }
+    fn update(&mut self, velocity: Six) -> Checked<(Six, f64)> {
+        if self.axis != ZERO {
+            let k = self.k[0][0] + self.compliance;
+            if k <= 0. || !k.is_finite() {
+                return Err(INVALID);
+            }
+            let error =
+                self.target[0] - dot(velocity, self.axis) - self.compliance * self.lambda[0];
+            let new = min_f64(self.hi, max_f64(self.lo, self.lambda[0] + error / k));
+            let delta = new - self.lambda[0];
+            self.lambda[0] = new;
+            return Ok((self.axis.map(|x| x * delta), abs_f64(delta) * k));
+        }
+        // The constrained minimizer solves (K + mu I) lambda = b. The
+        // norm decreases monotonically in mu, even for a tilted inertia.
+        let mut k = SpatialMat6::default();
+        for i in 0..3 {
+            k.0[i][..3].copy_from_slice(&self.k[i]);
+        }
+        let mut rhs = k.mul(self.lambda);
+        add_scaled(&mut rhs, self.target, 1.);
+        add_scaled(&mut rhs, velocity, -1.);
+        for (i, row) in k.0.iter_mut().enumerate().take(3) {
+            row[i] += self.compliance;
+        }
+        let solve = |shift: f64| -> Checked<Six> {
+            let mut d = k;
+            for (i, row) in d.0.iter_mut().enumerate().take(3) {
+                row[i] += shift;
+            }
+            Ok(d.inverse(3)?.mul(rhs))
+        };
+        let cap = self.hi;
+        let mut next = solve(0.)?;
+        if dot(next, next) > cap * cap {
+            let mut lo = 0.;
+            let mut hi = sqrt_f64(dot(rhs, rhs)) / cap;
+            for _ in 0..48 {
+                let mid = (lo + hi) * 0.5;
+                let x = solve(mid)?;
+                if dot(x, x) > cap * cap {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            next = solve(hi)?;
+        }
+        let mut delta = next;
+        add_scaled(&mut delta, self.lambda, -1.);
+        self.lambda = next;
+        let change = k.mul(delta);
+        Ok((delta, sqrt_f64(dot(change, change))))
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1118,14 +1195,90 @@ struct Work {
     a: Six,
     qdd: Six,
     passive_tau: Six,
-    motor_tau: Six,
     passive_gamma: f64,
-    motor_gamma: f64,
-    soft_gamma: [[f64; 3]; 3],
     stops: [Vec3; 3],
 }
+fn rates(axis: Vec3) -> Six {
+    [axis.x as f64, axis.y as f64, axis.z as f64, 0., 0., 0.]
+}
+fn stop_normals(joint: ArticulationJoint, q: JointState) -> [Vec3; 3] {
+    let mut candidates = [Vec3::ZERO; 3];
+    let (range, pos, axis) = match joint {
+        Fixed => return candidates,
+        Revolute { limits, .. } | Prismatic { limits, .. } => (limits, q.position, Vec3::X),
+        Spherical {
+            swing_limit,
+            twist_limit,
+            ..
+        } => {
+            let (swing, raw) = swing_twist_parts(q.orientation);
+            if swing_limit.is_some_and(|lim| lim > 0. && swing.length() >= lim - 1e-6) {
+                candidates[1] = q.orientation.inv_rotate(swing.normalize_or_zero());
+            }
+            (
+                twist_limit,
+                bounded_twist(raw, twist_limit),
+                safe_twist_axis(q.orientation).unwrap_or(Vec3::ZERO),
+            )
+        }
+    };
+    if let Some((lo, hi)) = range
+        && lo < hi
+    {
+        if pos <= lo + 1e-6 {
+            candidates[0] = -axis;
+        } else if pos >= hi - 1e-6 {
+            candidates[0] = axis;
+        }
+    }
+    candidates
+}
+fn locks(joint: ArticulationJoint, q: JointState) -> [Vec3; 3] {
+    let mut axes = [Vec3::ZERO; 3];
+    match joint {
+        Revolute { limits, .. } | Prismatic { limits, .. }
+            if limits.is_some_and(|(a, b)| a == b) =>
+        {
+            axes[0] = Vec3::X
+        }
+        Spherical {
+            swing_limit,
+            twist_limit,
+            ..
+        } => {
+            if swing_limit == Some(0.) {
+                axes[1] = Vec3::Y;
+                axes[2] = Vec3::Z;
+            }
+            if twist_limit.is_some_and(|(a, b)| a == b) {
+                axes[0] = safe_twist_axis(q.orientation).unwrap_or(Vec3::ZERO);
+            }
+        }
+        _ => {}
+    }
+    axes
+}
+fn restrict(inv: &mut SpatialMat6, n: usize, axes: [Vec3; 3]) {
+    for axis in axes {
+        if axis == Vec3::ZERO {
+            continue;
+        }
+        if n == 1 {
+            *inv = SpatialMat6::default();
+            break;
+        }
+        let dir = rates(axis);
+        let col = inv.mul(dir);
+        let k = dot(dir, col);
+        if k > 0. {
+            for (row, x) in inv.0.iter_mut().zip(col) {
+                add_scaled(row, col, -x / k);
+            }
+        }
+    }
+}
 impl Work {
-    // tau(q+h v',v') = passive_tau + motor_tau - (passive_gamma + motor_gamma) qdd.
+    // Implicit armature and viscous damping in the free ABA solve.
     fn passive(&mut self, link: &Link, q: JointState, h: f32) {
         self.passive_gamma = link.armature as f64;
         if link.damping > 0. && h > 0. {
@@ -1143,133 +1296,79 @@ impl Work {
         h: f32,
         soft: ArticulationSoftLimit,
         soft_twist_branch: Option<f32>,
-    ) {
-        if !soft.is_soft() || h <= 0. {
-            return;
-        }
+    ) -> [Option<LimitRow>; 3] {
+        let mut rows = [None; 3];
         let k = soft.stiffness as f64;
-        let c = soft.damping as f64;
-        let h64 = h as f64;
-        let hk_c = h64 * k + c;
-        let gamma = h64 * hk_c;
+        let h = h as f64;
+        let damp = h * k + soft.damping as f64;
+        let mut push = |i: usize, axis: Six, gap: f64| {
+            // Outward speed is bounded by free travel up to impact. Inside
+            // the stop, backward Euler gives lambda = h(k gap - damp v').
+            let mut row = LimitRow::scalar(axis, -f64::INFINITY, 0.);
+            row.compliance = 1. / (h * damp);
+            let spring = k * min_f64(0., gap);
+            add_scaled(&mut self.passive_tau, axis, spring);
+            row.target[0] = max_f64(0., gap) / h + spring / damp;
+            rows[i] = Some(row);
+        };
         match joint {
-            Fixed => (),
-            Revolute { limits, .. } | Prismatic { limits, .. } => {
-                let Some((lo, hi)) = limits else {
-                    return;
-                };
-                if lo == hi {
-                    return;
-                }
-                let pos = q.position as f64;
-                let v = q.velocity.x as f64;
-                let q_pred = pos + h64 * v;
-                let lo64 = lo as f64;
-                let hi64 = hi as f64;
-                if pos < lo64 || q_pred < lo64 {
-                    let tau = k * (lo64 - pos) - hk_c * v;
-                    if tau > 0. {
-                        self.passive_tau[0] += tau;
-                        self.soft_gamma[0][0] += gamma;
-                    }
-                }
-                if pos > hi64 || q_pred > hi64 {
-                    let tau = -k * (pos - hi64) - hk_c * v;
-                    if tau < 0. {
-                        self.passive_tau[0] += tau;
-                        self.soft_gamma[0][0] += gamma;
-                    }
-                }
+            Revolute {
+                limits: Some((lo, hi)),
+                ..
+            }
+            | Prismatic {
+                limits: Some((lo, hi)),
+                ..
+            } if lo < hi => {
+                push(0, rates(-Vec3::X), q.position as f64 - lo as f64);
+                push(1, rates(Vec3::X), hi as f64 - q.position as f64);
             }
             Spherical {
                 swing_limit,
                 twist_limit,
                 ..
             } => {
-                let (swing, raw_twist) = swing_twist_parts(q.orientation);
-                if let Some(limit) = swing_limit
-                    && limit > 0.
-                    && limit < PI - 1e-5
-                {
-                    let limit64 = limit as f64;
-                    let tilt = swing.length() as f64;
-                    let outward = if tilt > 1e-7 {
-                        q.orientation.inv_rotate(swing.normalize_or_zero())
-                    } else if let Ok(step_q) = exp(q.velocity * h)
-                        && let Ok(q_pred) = rotation(q.orientation * step_q)
-                    {
-                        let (swing_pred, _) = swing_twist_parts(q_pred);
-                        if swing_pred.length() > limit {
-                            q.orientation.inv_rotate(swing_pred.normalize_or_zero())
-                        } else {
-                            Vec3::ZERO
-                        }
-                    } else {
-                        Vec3::ZERO
-                    };
-                    if outward != Vec3::ZERO {
-                        let v_out = q.velocity.dot(outward) as f64;
-                        let tilt_pred = tilt + h64 * v_out;
-                        if tilt > limit64 || tilt_pred > limit64 {
-                            let mag = k * (tilt - limit64) + hk_c * v_out;
-                            if mag > 0. {
-                                let n = [outward.x as f64, outward.y as f64, outward.z as f64];
-                                for i in 0..3 {
-                                    self.passive_tau[i] -= n[i] * mag;
-                                    for j in 0..3 {
-                                        self.soft_gamma[i][j] += gamma * n[i] * n[j];
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                let (swing, raw) = swing_twist_parts(q.orientation);
                 if let Some((lo, hi)) = twist_limit
                     && lo < hi
-                    && let Some(grad) = safe_twist_gradient(q.orientation)
+                    && let Some([x, y, z]) = safe_twist_gradient(q.orientation)
                 {
-                    let twist = soft_twist_branch.unwrap_or(raw_twist) as f64;
-                    let v_tw = grad[0] * q.velocity.x as f64
-                        + grad[1] * q.velocity.y as f64
-                        + grad[2] * q.velocity.z as f64;
-                    let twist_pred = twist + h64 * v_tw;
-                    let lo64 = lo as f64;
-                    let hi64 = hi as f64;
-                    let mut signed_mag = 0.0f64;
-                    if twist < lo64 || twist_pred < lo64 {
-                        let m = k * (lo64 - twist) - hk_c * v_tw;
-                        if m > 0. {
-                            signed_mag = m;
-                        }
-                    }
-                    if twist > hi64 || twist_pred > hi64 {
-                        let m = k * (twist - hi64) + hk_c * v_tw;
-                        if m > 0. {
-                            signed_mag = -m;
-                        }
-                    }
-                    if signed_mag != 0. {
-                        for i in 0..3 {
-                            self.passive_tau[i] += grad[i] * signed_mag;
-                            for j in 0..3 {
-                                self.soft_gamma[i][j] += gamma * grad[i] * grad[j];
-                            }
-                        }
+                    let twist = soft_twist_branch.unwrap_or(raw) as f64;
+                    push(0, [-x, -y, -z, 0., 0., 0.], twist - lo as f64);
+                    push(1, [x, y, z, 0., 0., 0.], hi as f64 - twist);
+                }
+                if let Some(limit) = swing_limit
+                    && limit > 0.
+                {
+                    let axis = if swing.length() > 1e-7 {
+                        q.orientation.inv_rotate(swing.normalize_or_zero())
+                    } else {
+                        Vec3::new(0., q.velocity.y, q.velocity.z).normalize_or_zero()
+                    };
+                    if axis != Vec3::ZERO {
+                        push(2, rates(axis), limit as f64 - swing.length() as f64);
                     }
                 }
             }
+            _ => {}
         }
+        rows
     }
     fn motor(
-        &mut self,
-        joint: ArticulationJoint,
+        link: &Link,
+        index: usize,
         q: JointState,
         h: f32,
         soft_twist_branch: Option<f32>,
-    ) -> Checked<()> {
+    ) -> Checked<Option<LimitRow>> {
+        let joint = link.joint;
         let Some(d) = joint.drive() else {
-            return Ok(());
+            return Ok(None);
         };
+        let damp = d.damping as f64 + h as f64 * d.stiffness as f64;
+        if d.max_force == 0. || damp == 0. {
+            return Ok(None);
+        }
         let (error, target) = if let Spherical { twist_limit, .. } = joint {
             let goal = match d.target_orientation {
                 Some(ori) => ori,
@@ -1280,7 +1379,8 @@ impl Work {
                 && let Some(axis) = safe_twist_axis(q.orientation)
             {
                 let from = soft_twist_branch.unwrap_or_else(|| swing_twist_parts(q.orientation).1);
-                let (_, to) = swing_twist_parts(goal);
+                let from = bounded_twist(from, twist_limit);
+                let to = bounded_twist(swing_twist_parts(goal).1, twist_limit);
                 let delta = clamp_f32(to, lo, hi) - from;
                 // Follow the admissible interval across a wide cone. Compare
                 // swings at equal twist, then add the unwrapped child-X turn.
@@ -1297,109 +1397,53 @@ impl Work {
                 Vec3::X * d.target_vel.x,
             )
         };
-        for (i, axis) in AXES.into_iter().enumerate() {
-            let rate = q.velocity.dot(axis) as f64;
-            self.motor_tau[i] = (error.dot(axis) as f64 - rate * h as f64) * d.stiffness as f64
-                + (target.dot(axis) as f64 - rate) * d.damping as f64;
-        }
-        self.motor_gamma = h as f64 * (d.damping as f64 + h as f64 * d.stiffness as f64);
-        Ok(())
+        let mut row = LimitRow::bounded(index, link.n, h as f64 * d.max_force as f64);
+        row.compliance = 1. / (h as f64 * damp);
+        add_scaled(&mut row.target, rates(error), d.stiffness as f64 / damp);
+        add_scaled(&mut row.target, rates(target), d.damping as f64 / damp);
+        Ok(Some(row))
     }
     fn factor(&mut self, link: &Link) -> Checked<()> {
         let mut d = SpatialMat6::default();
-        let gamma = self.passive_gamma + self.motor_gamma;
+        let gamma = self.passive_gamma;
         for i in 0..link.n {
             let s = link.st.0[i];
             self.ut.0[i] = self.ia.mul(s);
-            self.u[i] = (self.passive_tau[i] + self.motor_tau[i]) - dot(s, self.p);
+            self.u[i] = self.passive_tau[i] - dot(s, self.p);
             for j in 0..link.n {
                 d.0[i][j] = dot(self.ut.0[i], link.st.0[j]);
             }
             d.0[i][i] += gamma;
         }
-        if link.n <= 3 {
-            for i in 0..link.n {
-                for j in 0..link.n {
-                    d.0[i][j] += self.soft_gamma[i][j];
-                }
-            }
-        }
         self.inv = d.inverse(link.n)?;
         // Restrict D^-1 to the tangent space of the active stops before
         // propagating child inertia. Swing and twist need not be principal axes.
-        for axis in self.stops {
-            if axis == Vec3::ZERO {
-                continue;
-            }
-            if link.n == 1 {
-                self.inv = SpatialMat6::default();
-                break;
-            }
-            let n = SpatialVec6 {
-                angular: axis,
-                linear: Vec3::ZERO,
-            }
-            .wide();
-            let col = self.inv.mul(n);
-            let k = dot(n, col);
-            if k > 0. {
-                for (row, x) in self.inv.0.iter_mut().zip(col) {
-                    add_scaled(row, col, -x / k);
-                }
-            }
-        }
+        restrict(&mut self.inv, link.n, self.stops);
         Ok(())
     }
-    // Each newly blocked direction requires another coupled ABA solve.
-    fn activate_stops(
-        &mut self,
-        joint: ArticulationJoint,
-        q: JointState,
-        soft: bool,
-    ) -> Checked<bool> {
-        let old = self.stops;
-        let (range, position, axis) = match joint {
-            Fixed => return Ok(false),
-            Revolute { limits, .. } | Prismatic { limits, .. } => (limits, q.position, Vec3::X),
-            Spherical {
-                swing_limit,
-                twist_limit,
-                ..
-            } => {
-                let (swing, twist) = swing_twist_parts(q.orientation);
-                if let Some(limit) = swing_limit {
-                    if limit == 0. {
-                        self.stops[1] = Vec3::Y;
-                        self.stops[2] = Vec3::Z;
-                    } else if !soft && limit < PI - 1e-5 {
-                        let outward = q.orientation.inv_rotate(swing.normalize_or_zero());
-                        if swing.length() >= limit - 1e-6
-                            && q.velocity.dot(outward) >= 0.
-                            && narrow(self.qdd)?.angular.dot(outward) > 0.
-                        {
-                            self.stops[1] = outward;
-                        }
-                    }
-                }
-                if let Some(t_axis) = safe_twist_axis(q.orientation) {
-                    (twist_limit, twist, t_axis)
-                } else {
-                    (None, 0., Vec3::X)
-                }
+    // Outward normals. A negative multiplier indicates a stop pulling the
+    // joint toward the boundary, which violates complementarity.
+    fn update_stops(&mut self, joint: ArticulationJoint, q: JointState, soft: bool) -> bool {
+        if soft {
+            return false;
+        }
+        let candidates = stop_normals(joint, q);
+        for (i, axis) in candidates.into_iter().enumerate() {
+            if axis == Vec3::ZERO || q.velocity.dot(axis) < 0. {
+                continue;
             }
-        };
-        if let Some((lo, hi)) = range {
-            let v = q.velocity.dot(axis);
-            let dv = narrow(self.qdd)?.angular.dot(axis);
-            if lo == hi
-                || (!soft
-                    && ((position <= lo && v <= 0. && dv < 0.)
-                        || (position >= hi && v >= 0. && dv > 0.)))
+            if self.stops[i] == Vec3::ZERO {
+                if dot(self.qdd, rates(axis)) > 0. {
+                    self.stops[i] = axis;
+                    return true;
+                }
+            } else if dot(self.u, rates(axis)) < -64. * f64::EPSILON * sqrt_f64(dot(self.u, self.u))
             {
-                self.stops[0] = axis;
+                self.stops[i] = Vec3::ZERO;
+                return true;
             }
         }
-        Ok(old != self.stops)
+        false
     }
     fn propagate(&self, n: usize, x: &SpatialMat6, parent: &mut Work) {
         // Ia = IA - U D^-1 Uᵀ, pa = pA + Ia c + U D^-1 u.
@@ -1421,6 +1465,17 @@ impl Work {
         let mut rhs = self.u;
         add_scaled(&mut rhs, self.ut.mul(a), -1.);
         self.qdd = self.inv.mul(rhs);
+        // Save D qdd residual for the impulse active set (only armature
+        // contributes to the joint-space diagonal in an impulse solve).
+        if self.stops != [Vec3::ZERO; 3] {
+            self.u = rhs;
+            add_scaled(
+                &mut self.u,
+                self.ut.mul(link.st.transpose_mul(self.qdd)),
+                -1.,
+            );
+            add_scaled(&mut self.u, self.qdd, -self.passive_gamma);
+        }
         add_scaled(&mut a, link.st.transpose_mul(self.qdd), 1.);
         self.a = a;
         if !a.iter().all(|x| x.is_finite()) {
@@ -1438,6 +1493,8 @@ pub(crate) struct EmptyLinks(Arc<Vec<Link>>);
 /// Dense, parent-before-child tree. State and scratch capacity grow only on insertion.
 /// Mutations build a candidate state and commit only after successful validation.
 pub struct ArticulationTree {
+    // Only populated on reusable single-tree world snapshot buffers.
+    pub(crate) saved_origin: Option<DVec3>,
     pub(crate) links: Arc<Vec<Link>>,
     pub(crate) states: Vec<State>,
     next: Vec<State>,
@@ -1475,7 +1532,7 @@ impl ArticulationTree {
         self.ab_cache.resize_with(n, CachedAbLink::default);
         self.ab_cache_valid = false;
         self.limit_rows.clear();
-        self.limit_rows.reserve(n * 4);
+        self.limit_rows.reserve(n.saturating_sub(1) * 5);
         self.targets.resize(n.saturating_sub(1), None);
         if self.soft_limits.len() != n {
             self.soft_limits.resize(n, ArticulationSoftLimit::HARD);
@@ -1522,6 +1579,7 @@ impl ArticulationTree {
         };
         let root_dofs = root.n;
         Ok(Self {
+            saved_origin: None,
             links: Arc::new(vec![root]),
             states: vec![state],
             next: vec![state],
@@ -1584,6 +1642,9 @@ impl ArticulationTree {
         {
             return Err(INVALID);
         }
+        if let Revolute { axis, .. } | Prismatic { axis, .. } = &mut joint {
+            *axis = vector(*axis)?.normalize_or_zero().flush_subnormal();
+        }
         joint.validate(&mut initial)?;
         let (inertia, min_i) = body.matrix_and_min_inertia()?;
         let mut link = Link {
@@ -1611,7 +1672,8 @@ impl ArticulationTree {
         self.work.push(Work::default());
         self.ab_cache.push(CachedAbLink::default());
         self.ab_cache_valid = false;
-        self.limit_rows.reserve(4);
+        self.limit_rows.clear();
+        self.limit_rows.reserve(i * 5);
         self.targets.push(None);
         self.checkpoint.push(state);
         self.soft_limits.push(ArticulationSoftLimit::HARD);
@@ -1786,7 +1848,7 @@ impl ArticulationTree {
         Ok(())
     }
 
-    // Factorize base-state ABA (no active stops, armature included) once per pose.
+    // Factorize base-state ABA (permanent locks and armature included) once per pose.
     fn build_ab_cache_for(
         links: &[Link],
         states: &[State],
@@ -1810,6 +1872,7 @@ impl ArticulationTree {
                 d.0[r][r] += armature;
             }
             c.inv = d.inverse(link.n)?;
+            restrict(&mut c.inv, link.n, locks(link.joint, states[i].joint));
             let mut reduced = c.ia;
             for r in 0..link.n {
                 let column = c.ut.transpose_mul(c.inv.0[r]);
@@ -1850,7 +1913,7 @@ impl ArticulationTree {
             let w = &mut children[0];
             let mut pa = w.p;
             for r in 0..link.n {
-                let u = (w.passive_tau[r] + w.motor_tau[r]) - dot(link.st.0[r], w.p);
+                let u = w.passive_tau[r] - dot(link.st.0[r], w.p);
                 w.u[r] = u;
                 if i > 0 {
                     add_scaled(&mut pa, c.u_inv[r], u);
@@ -1886,7 +1949,7 @@ impl ArticulationTree {
 
     // Pass 1 uses the kinematics cached on insertion or the preceding commit.
     // Also collect the target momentum about the old root, including external loads.
-    fn prepare(&mut self, h: f32, gravity: Vec3, project: bool) -> Checked<Six> {
+    fn prepare(&mut self, h: f32, gravity: Vec3, midpoint: bool) -> Checked<Six> {
         let mut momentum = ZERO;
         let use_grav_comp = self.gravity_compensation > 0. && gravity != Vec3::ZERO;
         if use_grav_comp {
@@ -1921,16 +1984,17 @@ impl ArticulationTree {
             let mut load = link.inertia.mul(g.wide());
             add_scaled(&mut load, link.wrench.rotate(inv).wide(), 1.);
             let mut mv = link.inertia.mul(s.v.wide());
-            w.p = s.v.cross_force(narrow(mv)?)?.wide();
+            w.p = cross_force_6(s.v.wide(), mv);
             add_scaled(&mut w.p, load, -1.);
             if i > 0 {
-                w.c = s.v.cross_motion(s.joint_motion(&link)?)?.wide();
+                w.c = cross_motion_6(s.v.wide(), s.joint_motion(&link)?.wide());
             }
-            if self.links[0].n == 6 {
+            if !midpoint && self.links[0].n == 6 {
                 add_scaled(&mut mv, load, h as f64);
                 let x = about(s.world, self.states[0].world.p);
                 add_scaled(&mut momentum, x.transpose_mul(mv), 1.);
             }
+            w.stops = locks(link.joint, s.joint);
             w.passive(&link, s.joint, h);
             if i > 0 {
                 if use_grav_comp {
@@ -1945,59 +2009,42 @@ impl ArticulationTree {
                         w.passive_tau[r] += val;
                     }
                 }
-                let soft = self.soft_limits[i];
-                if soft.is_soft() {
-                    w.soft_limit(link.joint, s.joint, h, soft, self.soft_twist_branch[i]);
-                }
-            }
-            if project {
-                w.motor_tau = self.work[i].motor_tau;
-                w.motor_gamma = self.work[i].motor_gamma;
-            } else {
-                w.motor(link.joint, s.joint, h, self.soft_twist_branch[i])?;
             }
             self.work[i] = w;
         }
         Ok(momentum)
-    }
-    // Grow the active set monotonically. A spherical motor has a single
-    // magnitude cap, so all three lanes enter the active set together.
-    // Passive damping and armature remain untouched when a motor saturates.
-    fn project_drives(&mut self) -> bool {
-        let mut changed = false;
-        for (link, w) in self.links.iter().zip(&mut self.work) {
-            let Some(d) = link.joint.drive() else {
-                continue;
-            };
-            if w.motor_gamma == 0. {
-                continue;
-            }
-            let mut effort = w.motor_tau;
-            add_scaled(&mut effort, w.qdd, -w.motor_gamma);
-            let cap = d.max_force as f64;
-            if dot(effort, effort) > cap * cap {
-                // Scale before the portable square root, even for a one-newton cap.
-                let peak = effort.iter().fold(0., |a, x| max_f64(a, abs_f64(*x)));
-                let unit = effort.map(|x| x / peak);
-                let norm = sqrt_f32(dot(unit, unit) as f32) as f64;
-                w.motor_tau = unit.map(|x| x * cap / norm);
-                w.motor_gamma = 0.;
-                changed = true;
-            }
-        }
-        changed
     }
     // Estimate the fast transverse mode of a loaded, anchored chain.
     // Tension T ≈ M g, radius of gyration r = sqrt(I/m), ω² ≈ T/(m r).
     // Use (h ω)^4 to avoid a square root. This conservative scale estimate
     // is a heuristic, not a stability guarantee for arbitrary forcing.
     pub(crate) fn subdivisions(&self, h: f32, gravity: Vec3) -> Checked<usize> {
-        if self.links[0].n == 6 {
-            return Ok(1);
-        }
         let load = h as f64 * h as f64 * self.max_mass;
-        let mut ratio =
-            load * load * finite(gravity.length_squared())? as f64 / self.min_mass_moment;
+        let mut ratio = if self.is_floating() {
+            0.
+        } else {
+            load * load * finite(gravity.length_squared())? as f64 / self.min_mass_moment
+        };
+        // Bound angular travel, scaled by inertia conditioning. A heavy
+        // distal load can have a fast mode even without gravity.
+        let mut angular = 0.;
+        for (l, s) in self.links.iter().zip(&self.states) {
+            if s.v.angular == Vec3::ZERO
+                || !(l.n == 6 || matches!(l.joint, Spherical { .. } | Revolute { .. }))
+            {
+                continue;
+            }
+            let speed2 = finite(s.v.angular.length_squared())? as f64;
+            let inertia = link_min_inertia_at_com(l)? + l.armature as f64;
+            let peak = (0..3).fold(0., |v, j| max_f64(v, l.inertia.0[j][j]));
+            let mass = l.inertia.0[3][3];
+            let condition = max_f64(peak / inertia, self.max_mass / mass);
+            angular = max_f64(
+                angular,
+                speed2 * h as f64 * h as f64 * min_f64(condition, 1024.),
+            );
+        }
+        ratio = max_f64(ratio, min_f64(65536., angular * angular * 16.));
         let mut count = 1;
         while ratio > 1. {
             if count == 16 {
@@ -2008,9 +2055,22 @@ impl ArticulationTree {
         }
         Ok(count)
     }
-    /// Advances one positive semi-implicit substep under world gravity.
-    /// Heavy anchored systems can split it into up to 16 equal increments.
-    /// Returns an error without changing state if a smaller step is required.
+    // Free velocity products are evaluated at the coupled midpoint. A hard
+    // stop is still resolved at either end of the interval.
+    fn free_motion(&self, gravity: Vec3) -> bool {
+        gravity == Vec3::ZERO
+            && !self.has_external_wrench()
+            && self.links.iter().enumerate().all(|(i, l)| {
+                l.joint.drive().is_none_or(|d| d.max_force == 0.)
+                    && self.feedforward_tau[i] == Vec3::ZERO
+                    && !self.soft_limits[i].is_soft()
+                    && l.damping == 0.
+                    && l.friction == 0.
+            })
+    }
+    /// Advances one positive substep under world gravity. Free motion uses
+    /// midpoint ABA with energy-controlled bisection. A failed solve leaves
+    /// the committed tree unchanged.
     pub fn substep(&mut self, h: f32, gravity: Vec3) -> Checked<()> {
         let h = finite(h)?;
         if h <= 0. {
@@ -2018,61 +2078,118 @@ impl ArticulationTree {
         }
         let gravity = vector(gravity)?;
         let count = self.subdivisions(h, gravity)?;
-        if count == 1 {
-            return self.advance(h, gravity);
-        }
+        self.advance_interval(h, gravity, count)
+    }
+    pub(crate) fn advance_interval(
+        &mut self,
+        h: f32,
+        gravity: Vec3,
+        mut count: usize,
+    ) -> Checked<()> {
+        let guard =
+            self.free_motion(gravity) && self.states.iter().any(|s| s.v.angular != Vec3::ZERO);
+        let energy = if guard {
+            self.total_mechanical_energy(Vec3::ZERO)?
+        } else {
+            0.
+        };
         self.checkpoint.copy_from_slice(&self.states);
         self.checkpoint_soft_twist_branch
             .copy_from_slice(&self.soft_twist_branch);
-        for _ in 0..count {
-            if let Err(e) = self.advance(h / count as f32, gravity) {
-                core::mem::swap(&mut self.states, &mut self.checkpoint);
-                core::mem::swap(
-                    &mut self.soft_twist_branch,
-                    &mut self.checkpoint_soft_twist_branch,
-                );
-                self.ab_cache_valid = false;
-                return Err(e);
+        loop {
+            let dt = h / count as f32;
+            let result = (|| {
+                for _ in 0..count {
+                    let target = self.begin_contacts(dt, gravity)?;
+                    self.finish(dt, target)?;
+                    if guard && self.total_mechanical_energy(Vec3::ZERO)? > energy * (1. + 2e-5) {
+                        return Err(INVALID);
+                    }
+                }
+                Ok(())
+            })();
+            if result.is_ok() {
+                return Ok(());
             }
-        }
-        Ok(())
-    }
-    fn advance(&mut self, h: f32, gravity: Vec3) -> Checked<()> {
-        let target = self.accelerate(h, gravity)?;
-        self.finish(h, target)
-    }
-    fn accelerate(&mut self, h: f32, gravity: Vec3) -> Checked<Six> {
-        let target = self.prepare(h, gravity, false)?;
-        self.solve()?;
-        // Each retry freezes at least one more motor.
-        for _ in 1..self.links.len() {
-            if !self.project_drives() {
-                break;
+            self.states.copy_from_slice(&self.checkpoint);
+            self.soft_twist_branch
+                .copy_from_slice(&self.checkpoint_soft_twist_branch);
+            self.ab_cache_valid = false;
+            if !guard || count >= 256 {
+                return result;
             }
-            self.prepare(h, gravity, true)?;
-            self.solve()?;
+            count *= 2;
         }
-        Ok(target)
     }
     // The world inserts contact impulses between velocity and pose integration.
-    // Its transaction protects the intermediate state if either phase fails.
     pub(crate) fn begin_contacts(&mut self, h: f32, gravity: Vec3) -> Checked<Six> {
-        let target = self.accelerate(h, gravity)?;
+        let target = self.prepare(h, gravity, false)?;
+        self.solve()?;
+        self.rnea_a.fill(ZERO);
+        let midpoint = self.free_motion(gravity)
+            && !self.at_unilateral_stop()
+            && self.states.iter().any(|s| s.v.angular != Vec3::ZERO);
+        if midpoint {
+            // Fixed point for q_mid=q0+h/2 v_mid, v_mid=v0+h/2 a_mid.
+            for _ in 0..10 {
+                self.integrate(h * 0.5, true)?;
+                for (dst, w) in self.rnea_f.iter_mut().zip(&self.work) {
+                    *dst = w.qdd;
+                }
+                core::mem::swap(&mut self.states, &mut self.next);
+                let solved = self.prepare(h, gravity, true).and_then(|_| self.solve());
+                core::mem::swap(&mut self.states, &mut self.next);
+                solved?;
+                if self.rnea_f.iter().zip(&self.work).all(|(old, w)| {
+                    old.iter()
+                        .zip(w.qdd)
+                        .all(|(a, b)| abs_f64(*a - b) * (h as f64) < 1e-7)
+                }) {
+                    break;
+                }
+            }
+            for (dst, w) in self.rnea_a.iter_mut().zip(&self.work) {
+                *dst = w.qdd.map(|x| -0.5 * h as f64 * x);
+            }
+        }
+        if self.is_floating() {
+            // ABA differentiates body components. Contacts use a frozen
+            // basis, so add the transport term before exposing velocities.
+            let v = if midpoint {
+                self.next[0].v
+            } else {
+                self.states[0].v
+            };
+            let transport = cross_vec3_f64(
+                [v.angular.x as f64, v.angular.y as f64, v.angular.z as f64],
+                [v.linear.x as f64, v.linear.y as f64, v.linear.z as f64],
+            );
+            for (component, x) in self.work[0].qdd[3..].iter_mut().zip(transport) {
+                *component += x;
+            }
+        }
         self.integrate(h, false)?;
+        self.ab_cache_valid = self.resolve_limits(h, false)?;
+        // The force scratch is now available for accumulated unilateral
+        // reactions until the end of this contact substep.
+        self.rnea_f.fill(ZERO);
         core::mem::swap(&mut self.states, &mut self.next);
         Ok(target)
     }
-    // Integrates poses, refreshes FK, resolves coupled joint limits + dry friction,
-    // and balances floating-base momentum at the rigid Integrate boundary (BEFORE Pass::Relax).
     pub(crate) fn integrate_poses(&mut self, h: f32, target: Six) -> Checked<()> {
-        for w in &mut self.work {
-            w.qdd = ZERO;
+        if !self.limit_rows.is_empty() {
+            self.next.copy_from_slice(&self.states);
+            self.resolve_limits(h, true)?;
+            core::mem::swap(&mut self.states, &mut self.next);
         }
         self.finish(h, target)
     }
     fn finish(&mut self, h: f32, target: Six) -> Checked<()> {
+        for w in &mut self.work {
+            w.qdd = ZERO;
+        }
         self.integrate(h, true)?;
-        let cache_ready = self.resolve_limits(h)?;
+        let cache_ready = self.resolve_limits(0., false)?;
         if self.links[0].n == 6 {
             self.translate_com(target, h)?;
             self.balance(target)?;
@@ -2088,414 +2205,146 @@ impl ArticulationTree {
         self.ab_cache_valid = cache_ready;
         Ok(())
     }
-    // Coupled PGS solver over active unilateral/bilateral joint limits (Revolute,
-    // Prismatic, and Spherical swing/twist) and dry joint friction using cached ABA.
-    // Maintains signed bounded accumulated impulses so over-constrained stops can
-    // release cleanly (e.g. two-slider `(1, -4) -> (-1, 0)`), and conserves floating-base
-    // momentum via exact ABA coupling. Returns true if `self.ab_cache` was populated for `self.next`.
-    fn resolve_limits(&mut self, h: f32) -> Checked<bool> {
+    // Generate constraints on the free velocity, including all external
+    // loads. Retain accumulated impulses across the world's push phase.
+    fn build_rows(&mut self, h: f32) -> Checked<()> {
         self.limit_rows.clear();
-        let h64 = h as f64;
         for (i, link) in self.links.iter().enumerate().skip(1) {
             let q = self.next[i].joint;
-            let soft = self.soft_limits[i].is_soft();
-            let mut locked_all = false;
-            match link.joint {
-                Fixed => continue,
-                Revolute { limits, .. } | Prismatic { limits, .. } => {
-                    if let Some((lo, hi)) = limits {
-                        if lo == hi {
-                            locked_all = true;
-                            self.limit_rows.push(LimitRow {
-                                link: i,
-                                kind: LimitRowKind::ScalarStop {
-                                    axis: Vec3::X,
-                                    lo: -f64::INFINITY,
-                                    hi: f64::INFINITY,
-                                    k: 0.,
-                                    lambda: 0.,
-                                    hard_stop: true,
-                                },
-                            });
-                        } else if !soft {
-                            if q.position <= lo + 1e-6 {
-                                self.limit_rows.push(LimitRow {
-                                    link: i,
-                                    kind: LimitRowKind::ScalarStop {
-                                        axis: Vec3::X,
-                                        lo: 0.,
-                                        hi: f64::INFINITY,
-                                        k: 0.,
-                                        lambda: 0.,
-                                        hard_stop: true,
-                                    },
-                                });
-                            }
-                            if q.position >= hi - 1e-6 {
-                                self.limit_rows.push(LimitRow {
-                                    link: i,
-                                    kind: LimitRowKind::ScalarStop {
-                                        axis: Vec3::X,
-                                        lo: -f64::INFINITY,
-                                        hi: 0.,
-                                        k: 0.,
-                                        lambda: 0.,
-                                        hard_stop: true,
-                                    },
-                                });
-                            }
-                        }
-                    }
-                    if !locked_all && link.friction > 0. && h64 > 0. {
-                        let cap = link.friction as f64 * h64;
-                        self.limit_rows.push(LimitRow {
-                            link: i,
-                            kind: LimitRowKind::ScalarStop {
-                                axis: Vec3::X,
-                                lo: -cap,
-                                hi: cap,
-                                k: 0.,
-                                lambda: 0.,
-                                hard_stop: false,
-                            },
-                        });
-                    }
+            let locked = locks(link.joint, q);
+            if link.n == 0 || locked.iter().filter(|&&x| x != Vec3::ZERO).count() == link.n {
+                continue;
+            }
+            let rows = &mut self.limit_rows;
+            let soft = self.soft_limits[i];
+            if h > 0. {
+                if let Some(row) = Work::motor(link, i, q, h, self.soft_twist_branch[i])? {
+                    rows.push(row);
                 }
-                Spherical {
-                    swing_limit,
-                    twist_limit,
-                    ..
-                } => {
-                    let (swing, twist) = swing_twist_parts(q.orientation);
-                    let mut swing_locked = false;
-                    if let Some(limit) = swing_limit {
-                        if limit == 0. {
-                            swing_locked = true;
-                            for axis in [Vec3::Y, Vec3::Z] {
-                                self.limit_rows.push(LimitRow {
-                                    link: i,
-                                    kind: LimitRowKind::ScalarStop {
-                                        axis,
-                                        lo: -f64::INFINITY,
-                                        hi: f64::INFINITY,
-                                        k: 0.,
-                                        lambda: 0.,
-                                        hard_stop: true,
-                                    },
-                                });
-                            }
-                        } else if !soft && limit < PI - 1e-5 {
-                            let tilt = swing.length();
-                            if tilt >= limit - 1e-5 {
-                                let outward = q.orientation.inv_rotate(swing.normalize_or_zero());
-                                if outward != Vec3::ZERO {
-                                    self.limit_rows.push(LimitRow {
-                                        link: i,
-                                        kind: LimitRowKind::ScalarStop {
-                                            axis: outward,
-                                            lo: -f64::INFINITY,
-                                            hi: 0.,
-                                            k: 0.,
-                                            lambda: 0.,
-                                            hard_stop: true,
-                                        },
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    let mut twist_locked = false;
-                    if let Some((lo, hi)) = twist_limit
-                        && let Some(axis) = safe_twist_axis(q.orientation)
+                if link.friction > 0. {
+                    rows.push(LimitRow::bounded(
+                        i,
+                        link.n,
+                        h as f64 * link.friction as f64,
+                    ));
+                }
+                if soft.is_soft() {
+                    for mut row in Work::default()
+                        .soft_limit(link.joint, q, h, soft, self.soft_twist_branch[i])
+                        .into_iter()
+                        .flatten()
                     {
-                        if lo == hi {
-                            twist_locked = true;
-                            self.limit_rows.push(LimitRow {
-                                link: i,
-                                kind: LimitRowKind::ScalarStop {
-                                    axis,
-                                    lo: -f64::INFINITY,
-                                    hi: f64::INFINITY,
-                                    k: 0.,
-                                    lambda: 0.,
-                                    hard_stop: true,
-                                },
-                            });
-                        } else if !soft {
-                            if twist <= lo + 1e-5 {
-                                self.limit_rows.push(LimitRow {
-                                    link: i,
-                                    kind: LimitRowKind::ScalarStop {
-                                        axis,
-                                        lo: 0.,
-                                        hi: f64::INFINITY,
-                                        k: 0.,
-                                        lambda: 0.,
-                                        hard_stop: true,
-                                    },
-                                });
-                            }
-                            if twist >= hi - 1e-5 {
-                                self.limit_rows.push(LimitRow {
-                                    link: i,
-                                    kind: LimitRowKind::ScalarStop {
-                                        axis,
-                                        lo: -f64::INFINITY,
-                                        hi: 0.,
-                                        k: 0.,
-                                        lambda: 0.,
-                                        hard_stop: true,
-                                    },
-                                });
-                            }
-                        }
-                    }
-                    if !(swing_locked && twist_locked) && link.friction > 0. && h64 > 0. {
-                        self.limit_rows.push(LimitRow {
-                            link: i,
-                            kind: LimitRowKind::SphericalFriction {
-                                cap: link.friction as f64 * h64,
-                                k: [0.; 3],
-                                lambda: [0.; 3],
-                            },
-                        });
+                        row.link = i;
+                        rows.push(row);
                     }
                 }
             }
+            if soft.is_soft() {
+                continue;
+            }
+            for axis in stop_normals(link.joint, q) {
+                if axis != Vec3::ZERO {
+                    let mut row = LimitRow::scalar(rates(axis), -f64::INFINITY, 0.);
+                    row.link = i;
+                    rows.push(row);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn row_response(&mut self, link: usize, impulse: Six) -> Checked<()> {
+        for w in &mut self.work {
+            w.p = ZERO;
+            w.passive_tau = ZERO;
+        }
+        self.work[link].passive_tau = impulse;
+        Self::solve_rhs_cached(&self.links, &self.next, &self.ab_cache, &mut self.work)
+    }
+    fn resolve_limits(&mut self, h: f32, resume: bool) -> Checked<bool> {
+        // Reproject moving twist locks onto their new tangent before FK.
+        for (i, l) in self.links.iter().enumerate().skip(1) {
+            let q = &mut self.next[i].joint;
+            for axis in locks(l.joint, *q) {
+                if axis != Vec3::ZERO {
+                    q.velocity = vector(q.velocity - axis * q.velocity.dot(axis))?;
+                }
+            }
+            let parent = self.next[l.parent].v;
+            self.next[i].refresh_velocity(l, parent)?;
+        }
+        if !resume {
+            self.build_rows(h)?;
         }
         if self.limit_rows.is_empty() {
             return Ok(false);
         }
-        Self::build_ab_cache_for(&self.links, &self.next, &mut self.ab_cache)?;
-        // Precompute diagonal effective inverse mass for every candidate row via cached ABA.
-        for row_idx in 0..self.limit_rows.len() {
-            let link = self.limit_rows[row_idx].link;
-            match self.limit_rows[row_idx].kind {
-                LimitRowKind::ScalarStop { axis, .. } => {
-                    for w in &mut self.work {
-                        w.p = ZERO;
-                        w.passive_tau = ZERO;
-                        w.motor_tau = ZERO;
-                    }
-                    self.work[link].motor_tau[0] = axis.x as f64;
-                    self.work[link].motor_tau[1] = axis.y as f64;
-                    self.work[link].motor_tau[2] = axis.z as f64;
-                    Self::solve_rhs_cached(
-                        &self.links,
-                        &self.next,
-                        &self.ab_cache,
-                        &mut self.work,
-                    )?;
-                    let qdd = self.work[link].qdd;
-                    let k =
-                        qdd[0] * axis.x as f64 + qdd[1] * axis.y as f64 + qdd[2] * axis.z as f64;
-                    if k <= 0. || !k.is_finite() {
-                        return Err(INVALID);
-                    }
-                    if let LimitRowKind::ScalarStop { k: dst, .. } =
-                        &mut self.limit_rows[row_idx].kind
-                    {
-                        *dst = k;
-                    }
-                }
-                LimitRowKind::SphericalFriction { .. } => {
-                    let mut ks = [0.; 3];
-                    for (a, axis) in AXES.into_iter().enumerate() {
-                        for w in &mut self.work {
-                            w.p = ZERO;
-                            w.passive_tau = ZERO;
-                            w.motor_tau = ZERO;
-                        }
-                        self.work[link].motor_tau[a] = 1.;
-                        Self::solve_rhs_cached(
-                            &self.links,
-                            &self.next,
-                            &self.ab_cache,
-                            &mut self.work,
-                        )?;
-                        let k = self.work[link].qdd[a];
-                        let _ = axis;
-                        if k <= 0. || !k.is_finite() {
-                            return Err(INVALID);
-                        }
-                        ks[a] = k;
-                    }
-                    if let LimitRowKind::SphericalFriction { k: dst, .. } =
-                        &mut self.limit_rows[row_idx].kind
-                    {
-                        *dst = ks;
-                    }
-                }
-            }
-        }
-        // Keep generalized velocities in f64 during PGS using `work[i].c` as scratch
-        // (zero extra allocations; `c` is unused during cached impulse solves).
-        self.work[0].c = self.next[0].v.wide();
-        for i in 1..self.links.len() {
-            let v = self.next[i].joint.velocity;
-            self.work[i].c = [v.x as f64, v.y as f64, v.z as f64, 0., 0., 0.];
-        }
-        let max_iters = (self.limit_rows.len() * 6).clamp(24, 256);
-        let mut any_changed = false;
-        for _ in 0..max_iters {
-            let mut max_delta = 0.0f64;
-            for row_idx in 0..self.limit_rows.len() {
-                let link = self.limit_rows[row_idx].link;
-                match self.limit_rows[row_idx].kind {
-                    LimitRowKind::ScalarStop {
-                        axis,
-                        lo,
-                        hi,
-                        k,
-                        lambda,
-                        ..
-                    } => {
-                        let vel = self.work[link].c;
-                        let v = vel[0] * axis.x as f64
-                            + vel[1] * axis.y as f64
-                            + vel[2] * axis.z as f64;
-                        let next_lambda = min_f64(max_f64(lambda - v / k, lo), hi);
-                        let delta = next_lambda - lambda;
-                        if abs_f64(delta) <= 1e-15 {
-                            continue;
-                        }
-                        max_delta = max_f64(max_delta, abs_f64(delta));
-                        any_changed = true;
-                        if let LimitRowKind::ScalarStop { lambda: dst, .. } =
-                            &mut self.limit_rows[row_idx].kind
-                        {
-                            *dst = next_lambda;
-                        }
-                        for w in &mut self.work {
-                            w.p = ZERO;
-                            w.passive_tau = ZERO;
-                            w.motor_tau = ZERO;
-                        }
-                        self.work[link].motor_tau[0] = axis.x as f64 * delta;
-                        self.work[link].motor_tau[1] = axis.y as f64 * delta;
-                        self.work[link].motor_tau[2] = axis.z as f64 * delta;
-                        Self::solve_rhs_cached(
-                            &self.links,
-                            &self.next,
-                            &self.ab_cache,
-                            &mut self.work,
-                        )?;
-                        let root_dq = self.work[0].qdd;
-                        add_scaled(&mut self.work[0].c, root_dq, 1.);
-                        for j in 1..self.links.len() {
-                            let dq = self.work[j].qdd;
-                            self.work[j].c[0] += dq[0];
-                            self.work[j].c[1] += dq[1];
-                            self.work[j].c[2] += dq[2];
-                        }
-                    }
-                    LimitRowKind::SphericalFriction { cap, k, lambda } => {
-                        let vel = self.work[link].c;
-                        let mut cand = [
-                            lambda[0] - vel[0] / k[0],
-                            lambda[1] - vel[1] / k[1],
-                            lambda[2] - vel[2] / k[2],
-                        ];
-                        let n2 = cand[0] * cand[0] + cand[1] * cand[1] + cand[2] * cand[2];
-                        if n2 > cap * cap {
-                            let peak = max_f64(
-                                abs_f64(cand[0]),
-                                max_f64(abs_f64(cand[1]), abs_f64(cand[2])),
-                            );
-                            if peak > 0. {
-                                let u = [cand[0] / peak, cand[1] / peak, cand[2] / peak];
-                                let norm =
-                                    sqrt_f32((u[0] * u[0] + u[1] * u[1] + u[2] * u[2]) as f32)
-                                        as f64;
-                                let s = cap / norm;
-                                cand = [u[0] * s, u[1] * s, u[2] * s];
+        if !resume {
+            Self::build_ab_cache_for(&self.links, &self.next, &mut self.ab_cache)?;
+            for idx in 0..self.limit_rows.len() {
+                let row = self.limit_rows[idx];
+                if row.axis != ZERO {
+                    self.row_response(row.link, row.axis)?;
+                    self.limit_rows[idx].k[0][0] = dot(row.axis, self.work[row.link].qdd);
+                } else {
+                    for (j, axis) in AXES.into_iter().enumerate() {
+                        self.row_response(row.link, rates(axis))?;
+                        let mut col = self.work[row.link].qdd;
+                        // Complete the null space of locked directions. The
+                        // added block never acts on a feasible friction rate.
+                        if row.compliance == 0. {
+                            for n in locks(self.links[row.link].joint, self.next[row.link].joint) {
+                                add_scaled(&mut col, rates(n), axis.dot(n) as f64);
                             }
                         }
-                        let delta = [
-                            cand[0] - lambda[0],
-                            cand[1] - lambda[1],
-                            cand[2] - lambda[2],
-                        ];
-                        let dmax = max_f64(
-                            abs_f64(delta[0]),
-                            max_f64(abs_f64(delta[1]), abs_f64(delta[2])),
-                        );
-                        if dmax <= 1e-15 {
-                            continue;
-                        }
-                        max_delta = max_f64(max_delta, dmax);
-                        any_changed = true;
-                        if let LimitRowKind::SphericalFriction { lambda: dst, .. } =
-                            &mut self.limit_rows[row_idx].kind
-                        {
-                            *dst = cand;
-                        }
-                        for w in &mut self.work {
-                            w.p = ZERO;
-                            w.passive_tau = ZERO;
-                            w.motor_tau = ZERO;
-                        }
-                        self.work[link].motor_tau[0] = delta[0];
-                        self.work[link].motor_tau[1] = delta[1];
-                        self.work[link].motor_tau[2] = delta[2];
-                        Self::solve_rhs_cached(
-                            &self.links,
-                            &self.next,
-                            &self.ab_cache,
-                            &mut self.work,
-                        )?;
-                        let root_dq = self.work[0].qdd;
-                        add_scaled(&mut self.work[0].c, root_dq, 1.);
-                        for j in 1..self.links.len() {
-                            let dq = self.work[j].qdd;
-                            self.work[j].c[0] += dq[0];
-                            self.work[j].c[1] += dq[1];
-                            self.work[j].c[2] += dq[2];
-                        }
+                        self.limit_rows[idx].k[j].copy_from_slice(&col[..3]);
                     }
                 }
             }
-            if max_delta <= 1e-12 {
+        }
+        self.work[0].c = self.next[0].v.wide();
+        for i in 1..self.links.len() {
+            self.work[i].c = rates(self.next[i].joint.velocity);
+        }
+        let mut converged = false;
+        for _ in 0..256 {
+            let mut residual = 0.;
+            for idx in 0..self.limit_rows.len() {
+                let row = &mut self.limit_rows[idx];
+                let link = row.link;
+                let (delta, error) = row.update(self.work[link].c)?;
+                residual = max_f64(residual, error);
+                if delta == ZERO {
+                    continue;
+                }
+                self.row_response(link, delta)?;
+                for w in &mut self.work {
+                    add_scaled(&mut w.c, w.qdd, 1.);
+                }
+            }
+            if residual <= 1e-9 {
+                converged = true;
                 break;
             }
         }
-        if any_changed {
-            self.next[0].v = narrow(self.work[0].c)?;
-            for i in 1..self.links.len() {
-                let c = self.work[i].c;
-                self.next[i].joint.velocity =
-                    vector(Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32))?;
-            }
-            // Snap sub-1e-5 residuals along actively holding hard stops to exact 0.0.
-            for row in &self.limit_rows {
-                if let LimitRowKind::ScalarStop {
-                    axis,
-                    lambda,
-                    hard_stop: true,
-                    lo,
-                    hi,
-                    ..
-                } = row.kind
-                    && (lambda != 0. || (!lo.is_finite() && !hi.is_finite()))
-                {
-                    if self.links[row.link].n == 1 {
-                        if abs_f32(self.next[row.link].joint.velocity.x) < 1e-5 {
-                            self.next[row.link].joint.velocity.x = 0.;
-                        }
-                    } else {
-                        let v_along = self.next[row.link].joint.velocity.dot(axis);
-                        if abs_f32(v_along) < 1e-5 {
-                            self.next[row.link].joint.velocity =
-                                (self.next[row.link].joint.velocity - axis * v_along)
-                                    .flush_subnormal();
-                        }
-                    }
+        if !converged {
+            return Err(INVALID);
+        }
+        self.next[0].v = narrow(self.work[0].c)?;
+        for i in 1..self.links.len() {
+            self.next[i].joint.velocity = narrow(self.work[i].c)?.angular;
+        }
+        for row in &self.limit_rows {
+            if row.compliance == 0. && row.axis != ZERO && row.lambda[0] != 0. {
+                let axis = narrow(row.axis)?.angular;
+                let v = &mut self.next[row.link].joint.velocity;
+                if abs_f32(v.dot(axis)) < 1e-6 {
+                    *v = vector(*v - axis * v.dot(axis))?;
                 }
             }
-            for (i, link) in self.links.iter().enumerate().skip(1) {
-                let parent = self.next[link.parent].v;
-                self.next[i].refresh_velocity(link, parent)?;
-            }
+        }
+        for (i, l) in self.links.iter().enumerate().skip(1) {
+            let parent = self.next[l.parent].v;
+            self.next[i].refresh_velocity(l, parent)?;
         }
         Ok(true)
     }
@@ -2601,6 +2450,15 @@ impl ArticulationTree {
         }
         true
     }
+    fn at_unilateral_stop(&self) -> bool {
+        self.links
+            .iter()
+            .zip(&self.states)
+            .enumerate()
+            .any(|(i, (l, s))| {
+                !self.soft_limits[i].is_soft() && stop_normals(l.joint, s.joint) != [Vec3::ZERO; 3]
+            })
+    }
     pub(crate) fn has_external_wrench(&self) -> bool {
         self.links
             .iter()
@@ -2622,7 +2480,7 @@ impl ArticulationTree {
             root.v = narrow(v)?;
             if advance {
                 // ABA gives the time derivative of body-frame components.
-                let delta = exp(root.v.angular * scale)?;
+                let delta = exp((root.v.angular + narrow(self.rnea_a[0])?.angular) * scale)?;
                 root.world.q = rotation(root.world.q * delta)?;
                 // Translation follows total linear momentum after updating all joint poses.
             }
@@ -2634,7 +2492,10 @@ impl ArticulationTree {
             s.joint.velocity = vector(s.joint.velocity + dv * scale)?;
             if advance {
                 let soft = self.soft_limits[i].is_soft();
+                let rate = s.joint.velocity;
+                s.joint.velocity = vector(rate + narrow(self.rnea_a[i])?.angular)?;
                 link.joint.advance(&mut s.joint, scale, soft)?;
+                s.joint.velocity = rate;
                 if soft
                     && let Spherical {
                         twist_limit: Some((lo, hi)),
@@ -2716,156 +2577,150 @@ impl ArticulationTree {
         }
         Ok(())
     }
-    fn impulse(&mut self, link: usize, p: Vec3, linear: Vec3, angular: Vec3) -> Checked<()> {
-        let world = self.get(link)?.world;
-        let linear = vector(linear)?;
-        let wrench = SpatialVec6 {
-            linear,
-            angular: vector(angular)? + (vector(p)? - world.p).cross(linear),
-        };
-        let local = wrench.rotate(world.q.conjugate()).checked()?;
-        let neg_local = local.wide().map(|x| -x);
-        // Fast path: vector-only solve on the substep-cached base ABA factorization.
-        self.ensure_ab_cache()?;
-        for w in &mut self.work {
-            w.p = ZERO;
-            w.passive_tau = ZERO;
-            w.motor_tau = ZERO;
-            w.stops = [Vec3::ZERO; 3];
-        }
-        self.work[link].p = neg_local;
-        Self::solve_rhs_cached(&self.links, &self.states, &self.ab_cache, &mut self.work)?;
-        let mut changed = false;
-        for (i, ((l, s), w)) in self
-            .links
-            .iter()
-            .zip(&self.states)
-            .zip(&mut self.work)
-            .enumerate()
-        {
-            changed |= w.activate_stops(l.joint, s.joint, self.soft_limits[i].is_soft())?;
-        }
-        if !changed {
-            return Ok(());
-        }
-        // Active stop path: fall back to full constrained ABA factorization with stops.
-        loop {
-            for (w, l) in self.work.iter_mut().zip(self.links.iter()) {
-                *w = Work {
-                    ia: l.inertia,
-                    passive_gamma: l.armature as f64,
-                    stops: w.stops,
-                    ..Work::default()
-                };
-            }
-            self.work[link].p = neg_local;
-            self.solve()?;
-            let mut more = false;
-            for (i, ((l, s), w)) in self
-                .links
-                .iter()
-                .zip(&self.states)
-                .zip(&mut self.work)
-                .enumerate()
-            {
-                more |= w.activate_stops(l.joint, s.joint, self.soft_limits[i].is_soft())?;
-            }
-            if !more {
-                return Ok(());
-            }
-        }
-    }
-    fn paired_impulse(
+    // Assemble J^T p first, independently of the mass factorization. The
+    // same guarded projection drives both response queries and application.
+    fn project_wrench(
         &mut self,
-        link_a: usize,
-        p_a: Vec3,
-        link_b: usize,
-        p_b: Vec3,
+        first: (usize, Vec3),
+        second: Option<(usize, Vec3)>,
         linear: Vec3,
         angular: Vec3,
     ) -> Checked<()> {
-        if link_a == link_b {
+        if second.is_some_and(|(i, _)| i == first.0) {
             return Err(INVALID);
         }
-        let world_a = self.get(link_a)?.world;
-        let world_b = self.get(link_b)?.world;
-        let linear = vector(linear)?;
-        let angular = vector(angular)?;
-        let wrench_a = SpatialVec6 {
-            linear,
-            angular: angular + (vector(p_a)? - world_a.p).cross(linear),
-        };
-        let wrench_b = SpatialVec6 {
-            linear: -linear,
-            angular: -angular + (vector(p_b)? - world_b.p).cross(-linear),
-        };
-        let neg_a = wrench_a
-            .rotate(world_a.q.conjugate())
-            .checked()?
-            .wide()
-            .map(|x| -x);
-        let neg_b = wrench_b
-            .rotate(world_b.q.conjugate())
-            .checked()?
-            .wide()
-            .map(|x| -x);
-        self.ensure_ab_cache()?;
+        let wide = |v: Vec3| DVec3::new(v.x as f64, v.y as f64, v.z as f64);
+        let force = wide(vector(linear)?);
+        let torque = wide(vector(angular)?);
         for w in &mut self.work {
             w.p = ZERO;
             w.passive_tau = ZERO;
-            w.motor_tau = ZERO;
-            w.stops = [Vec3::ZERO; 3];
         }
-        self.work[link_a].p = neg_a;
-        self.work[link_b].p = neg_b;
-        Self::solve_rhs_cached(&self.links, &self.states, &self.ab_cache, &mut self.work)?;
-        let mut changed = false;
-        for (i, ((l, s), w)) in self
-            .links
-            .iter()
-            .zip(&self.states)
-            .zip(&mut self.work)
-            .enumerate()
+        for ((i, p), sign) in [(Some(first), 1.), (second, -1.)]
+            .into_iter()
+            .filter_map(|(x, k)| x.map(|v| (v, k)))
         {
-            changed |= w.activate_stops(l.joint, s.joint, self.soft_limits[i].is_soft())?;
+            let frame = self.get(i)?.world;
+            let arm = wide(vector(p)?) - wide(frame.p);
+            let rotation = DQuat::from_f32(frame.q).normalize_or_identity();
+            let m = rotation.inv_rotate_vec3(torque + arm.cross(force)) * sign;
+            let f = rotation.inv_rotate_vec3(force) * sign;
+            self.work[i].p = [m.x, m.y, m.z, f.x, f.y, f.z];
         }
-        if !changed {
-            return Ok(());
+        for i in (0..self.links.len()).rev() {
+            let l = &self.links[i];
+            let s = self.states[i];
+            let p = self.work[i].p;
+            let mut tau = l.st.mul(p);
+            // Bound rotation cancellation separately for torques and forces.
+            for (r, x) in tau.iter_mut().enumerate().take(l.n) {
+                let j = if r >= 3 || matches!(l.joint, Prismatic { .. }) {
+                    3
+                } else {
+                    0
+                };
+                let scale = p[j] * p[j] + p[j + 1] * p[j + 1] + p[j + 2] * p[j + 2];
+                if *x * *x <= (64. * f32::EPSILON as f64 * f32::EPSILON as f64) * scale {
+                    *x = 0.;
+                }
+            }
+            self.work[i].passive_tau = tau;
+            self.work[i].p = ZERO;
+            self.work[i].stops = locks(l.joint, s.joint);
+            if i > 0 {
+                add_scaled(&mut self.work[l.parent].p, s.x.transpose_mul(p), 1.);
+            }
         }
-        loop {
+        Ok(())
+    }
+    fn solve_impulse(&mut self) -> Checked<()> {
+        self.ensure_ab_cache()?;
+        Self::solve_rhs_cached(&self.links, &self.states, &self.ab_cache, &mut self.work)?;
+        for _ in 0..=self.links.len() * 6 {
+            let changed = self.work.iter_mut().enumerate().any(|(i, w)| {
+                w.update_stops(
+                    self.links[i].joint,
+                    self.states[i].joint,
+                    self.soft_limits[i].is_soft(),
+                )
+            });
+            if !changed {
+                return Ok(());
+            }
             for (w, l) in self.work.iter_mut().zip(self.links.iter()) {
                 *w = Work {
                     ia: l.inertia,
                     passive_gamma: l.armature as f64,
+                    passive_tau: w.passive_tau,
                     stops: w.stops,
                     ..Work::default()
                 };
             }
-            self.work[link_a].p = neg_a;
-            self.work[link_b].p = neg_b;
             self.solve()?;
-            let mut more = false;
-            for (i, ((l, s), w)) in self
-                .links
-                .iter()
-                .zip(&self.states)
-                .zip(&mut self.work)
-                .enumerate()
-            {
-                more |= w.activate_stops(l.joint, s.joint, self.soft_limits[i].is_soft())?;
+        }
+        Err(INVALID)
+    }
+    fn response(
+        &mut self,
+        first: (usize, Vec3),
+        second: Option<(usize, Vec3)>,
+        linear: Vec3,
+        angular: Vec3,
+    ) -> Checked<f32> {
+        self.project_wrench(first, second, linear, angular)?;
+        self.solve_impulse()?;
+        let k = self
+            .work
+            .iter()
+            .fold(0., |sum, w| sum + dot(w.passive_tau, w.qdd));
+        finite(max_f64(k, 0.) as f32)
+    }
+    // Apply contact deltas against the accumulated stop reaction. A negative
+    // delta first unloads that reaction before it can accelerate the joint.
+    // Store the reaction in joint space so paired and single contacts share it.
+    pub(crate) fn apply_contact_impulse(
+        &mut self,
+        first: (usize, Vec3),
+        second: Option<(usize, Vec3)>,
+        linear: Vec3,
+        angular: Vec3,
+    ) -> Checked<()> {
+        self.project_wrench(first, second, linear, angular)?;
+        for (i, (w, previous)) in self.work.iter_mut().zip(&self.rnea_f).enumerate() {
+            if *previous == ZERO {
+                continue;
             }
-            if !more {
-                return Ok(());
+            for axis in stop_normals(self.links[i].joint, self.states[i].joint) {
+                if axis != Vec3::ZERO && axis.dot(self.states[i].joint.velocity) >= 0. {
+                    let n = rates(axis);
+                    add_scaled(
+                        &mut w.passive_tau,
+                        n,
+                        max_f64(0., dot(n, *previous)) / dot(n, n),
+                    );
+                }
             }
         }
+        self.solve_impulse()?;
+        for (i, (w, previous)) in self.work.iter().zip(&mut self.rnea_f).enumerate() {
+            *previous = ZERO;
+            if w.stops == [Vec3::ZERO; 3] {
+                continue;
+            }
+            let locked = locks(self.links[i].joint, self.states[i].joint);
+            for (axis, lock) in w.stops.into_iter().zip(locked) {
+                if axis != Vec3::ZERO && lock == Vec3::ZERO {
+                    let n = rates(axis);
+                    add_scaled(previous, n, max_f64(0., dot(n, w.u)) / dot(n, n));
+                }
+            }
+        }
+        self.integrate(1., false)?;
+        core::mem::swap(&mut self.states, &mut self.next);
+        Ok(())
     }
     pub(crate) fn angular_response(&mut self, link: usize, axis: Vec3) -> Checked<f32> {
-        self.impulse(link, Vec3::ZERO, Vec3::ZERO, axis)?;
-        let angular = self.states[link]
-            .world
-            .q
-            .rotate(narrow(self.work[link].a)?.angular);
-        finite(angular.dot(axis))
+        self.response((link, Vec3::ZERO), None, Vec3::ZERO, axis)
     }
     /// Directional inverse effective mass nᵀ J M⁻¹ Jᵀ n. Mutates scratch only.
     /// This instantaneous response excludes drives and gravity and respects active joint stops.
@@ -2879,9 +2734,7 @@ impl ArticulationTree {
         if abs_f32(n.length_squared() - 1.) > 1e-5 {
             return Err(INVALID);
         }
-        self.impulse(link, world_point, n, Vec3::ZERO)?;
-        let dv = self.states[link].point_velocity(world_point, narrow(self.work[link].a)?)?;
-        Ok(max_zero_f32(finite(dv.dot(n))?))
+        self.response((link, world_point), None, n, Vec3::ZERO)
     }
     /// Applies a world point impulse and an additional pure angular impulse.
     /// Updates the base and every coupled joint rate without advancing time.
@@ -2892,7 +2745,8 @@ impl ArticulationTree {
         linear_impulse: Vec3,
         angular_impulse: Vec3,
     ) -> Checked<()> {
-        self.impulse(link, world_point, linear_impulse, angular_impulse)?;
+        self.project_wrench((link, world_point), None, linear_impulse, angular_impulse)?;
+        self.solve_impulse()?;
         self.integrate(1., false)?;
         core::mem::swap(&mut self.states, &mut self.next);
         Ok(())
@@ -2911,10 +2765,7 @@ impl ArticulationTree {
         if abs_f32(n.length_squared() - 1.) > 1e-5 {
             return Err(INVALID);
         }
-        self.paired_impulse(link_a, p_a, link_b, p_b, n, Vec3::ZERO)?;
-        let dv_a = self.states[link_a].point_velocity(p_a, narrow(self.work[link_a].a)?)?;
-        let dv_b = self.states[link_b].point_velocity(p_b, narrow(self.work[link_b].a)?)?;
-        Ok(max_zero_f32(finite((dv_a - dv_b).dot(n))?))
+        self.response((link_a, p_a), Some((link_b, p_b)), n, Vec3::ZERO)
     }
     pub(crate) fn paired_angular_response(
         &mut self,
@@ -2922,16 +2773,12 @@ impl ArticulationTree {
         link_b: usize,
         axis: Vec3,
     ) -> Checked<f32> {
-        self.paired_impulse(link_a, Vec3::ZERO, link_b, Vec3::ZERO, Vec3::ZERO, axis)?;
-        let w_a = self.states[link_a]
-            .world
-            .q
-            .rotate(narrow(self.work[link_a].a)?.angular);
-        let w_b = self.states[link_b]
-            .world
-            .q
-            .rotate(narrow(self.work[link_b].a)?.angular);
-        Ok(max_zero_f32(finite((w_a - w_b).dot(axis))?))
+        self.response(
+            (link_a, Vec3::ZERO),
+            Some((link_b, Vec3::ZERO)),
+            Vec3::ZERO,
+            axis,
+        )
     }
     /// Applies equal-and-opposite internal impulses (`+linear_a, +angular_a` at `p_a` on `link_a`
     /// and `-linear_a, -angular_a` at `p_b` on `link_b`) in one coupled ABA pass.
@@ -2944,7 +2791,8 @@ impl ArticulationTree {
         linear_a: Vec3,
         angular_a: Vec3,
     ) -> Checked<()> {
-        self.paired_impulse(link_a, p_a, link_b, p_b, linear_a, angular_a)?;
+        self.project_wrench((link_a, p_a), Some((link_b, p_b)), linear_a, angular_a)?;
+        self.solve_impulse()?;
         self.integrate(1., false)?;
         core::mem::swap(&mut self.states, &mut self.next);
         Ok(())
@@ -2957,64 +2805,7 @@ impl ArticulationTree {
         link: usize,
         world_point: Vec3,
     ) -> Checked<[[f64; 6]; 6]> {
-        let world = self.get(link)?.world;
-        let point = vector(world_point)?;
-        let arm = vector(point - world.p)?;
-        let inv_q = world.q.conjugate();
-        self.ensure_ab_cache()?;
-        let mut out = [[0.0f64; 6]; 6];
-        for col in 0..6 {
-            let (linear, angular) = if col < 3 {
-                (AXES[col], Vec3::ZERO)
-            } else {
-                (Vec3::ZERO, AXES[col - 3])
-            };
-            let wrench = SpatialVec6 {
-                linear,
-                angular: angular + arm.cross(linear),
-            };
-            let neg_local = wrench.rotate(inv_q).checked()?.wide().map(|x| -x);
-            for w in &mut self.work {
-                w.p = ZERO;
-                w.passive_tau = ZERO;
-                w.motor_tau = ZERO;
-            }
-            self.work[link].p = neg_local;
-            Self::solve_rhs_cached(&self.links, &self.states, &self.ab_cache, &mut self.work)?;
-            let acc_local = self.work[link].a;
-            let acc_w = SpatialVec6 {
-                angular: Vec3::new(
-                    acc_local[0] as f32,
-                    acc_local[1] as f32,
-                    acc_local[2] as f32,
-                ),
-                linear: Vec3::new(
-                    acc_local[3] as f32,
-                    acc_local[4] as f32,
-                    acc_local[5] as f32,
-                ),
-            }
-            .rotate(world.q);
-            let dv = vector(acc_w.linear + acc_w.angular.cross(arm))?;
-            let dw = vector(acc_w.angular)?;
-            out[0][col] = dv.x as f64;
-            out[1][col] = dv.y as f64;
-            out[2][col] = dv.z as f64;
-            out[3][col] = dw.x as f64;
-            out[4][col] = dw.y as f64;
-            out[5][col] = dw.z as f64;
-        }
-        for i in 0..6 {
-            for j in (i + 1)..6 {
-                let sym = 0.5 * (out[i][j] + out[j][i]);
-                out[i][j] = sym;
-                out[j][i] = sym;
-            }
-            if out[i][i] < 0.0 {
-                out[i][i] = 0.0;
-            }
-        }
-        Ok(out)
+        self.spatial_response((link, world_point), None)
     }
     /// Exact 6x6 paired inverse effective mass/inertia matrix `(J_a - J_b) M⁻¹ (J_a - J_b)ᵀ`
     /// between `link_a` at `p_a` and `link_b` at `p_b` in linear-first world coordinates.
@@ -3025,72 +2816,33 @@ impl ArticulationTree {
         link_b: usize,
         p_b: Vec3,
     ) -> Checked<[[f64; 6]; 6]> {
-        if link_a == link_b {
-            return Err(INVALID);
-        }
-        let world_a = self.get(link_a)?.world;
-        let world_b = self.get(link_b)?.world;
-        let arm_a = vector(vector(p_a)? - world_a.p)?;
-        let arm_b = vector(vector(p_b)? - world_b.p)?;
-        let inv_qa = world_a.q.conjugate();
-        let inv_qb = world_b.q.conjugate();
+        self.spatial_response((link_a, p_a), Some((link_b, p_b)))
+    }
+    // The backward pass transforms each wrench column to the block diagonal
+    // ABA basis. Accumulate its Gram matrix directly, without rounding a
+    // world-space response or solving unrelated rows independently.
+    fn spatial_response(
+        &mut self,
+        a: (usize, Vec3),
+        b: Option<(usize, Vec3)>,
+    ) -> Checked<[Six; 6]> {
         self.ensure_ab_cache()?;
-        let mut out = [[0.0f64; 6]; 6];
+        let mut out = [ZERO; 6];
         for col in 0..6 {
-            let (linear, angular) = if col < 3 {
+            let (f, m) = if col < 3 {
                 (AXES[col], Vec3::ZERO)
             } else {
                 (Vec3::ZERO, AXES[col - 3])
             };
-            let wrench_a = SpatialVec6 {
-                linear,
-                angular: angular + arm_a.cross(linear),
-            };
-            let wrench_b = SpatialVec6 {
-                linear: -linear,
-                angular: -angular + arm_b.cross(-linear),
-            };
-            let neg_a = wrench_a.rotate(inv_qa).checked()?.wide().map(|x| -x);
-            let neg_b = wrench_b.rotate(inv_qb).checked()?.wide().map(|x| -x);
-            for w in &mut self.work {
-                w.p = ZERO;
-                w.passive_tau = ZERO;
-                w.motor_tau = ZERO;
-            }
-            self.work[link_a].p = neg_a;
-            self.work[link_b].p = neg_b;
+            self.project_wrench(a, b, f, m)?;
             Self::solve_rhs_cached(&self.links, &self.states, &self.ab_cache, &mut self.work)?;
-            let read_resp = |idx: usize, w_pose: Transform3, arm: Vec3| -> Checked<(Vec3, Vec3)> {
-                let a = self.work[idx].a;
-                let aw = SpatialVec6 {
-                    angular: Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32),
-                    linear: Vec3::new(a[3] as f32, a[4] as f32, a[5] as f32),
+            for (w, cache) in self.work.iter_mut().zip(&self.ab_cache) {
+                w.ia.0[col] = w.u;
+                let x = cache.inv.mul(w.u);
+                for row in 0..=col {
+                    out[col][row] += dot(w.ia.0[row], x);
+                    out[row][col] = out[col][row];
                 }
-                .rotate(w_pose.q);
-                Ok((
-                    vector(aw.linear + aw.angular.cross(arm))?,
-                    vector(aw.angular)?,
-                ))
-            };
-            let (dv_a, dw_a) = read_resp(link_a, world_a, arm_a)?;
-            let (dv_b, dw_b) = read_resp(link_b, world_b, arm_b)?;
-            let dv = dv_a - dv_b;
-            let dw = dw_a - dw_b;
-            out[0][col] = dv.x as f64;
-            out[1][col] = dv.y as f64;
-            out[2][col] = dv.z as f64;
-            out[3][col] = dw.x as f64;
-            out[4][col] = dw.y as f64;
-            out[5][col] = dw.z as f64;
-        }
-        for i in 0..6 {
-            for j in (i + 1)..6 {
-                let sym = 0.5 * (out[i][j] + out[j][i]);
-                out[i][j] = sym;
-                out[j][i] = sym;
-            }
-            if out[i][i] < 0.0 {
-                out[i][i] = 0.0;
             }
         }
         Ok(out)
@@ -3110,6 +2862,7 @@ impl Clone for ArticulationTree {
         let n = self.states.len();
         let dofs = self.dof_count();
         Self {
+            saved_origin: self.saved_origin,
             links: self.links.clone(),
             states: self.states.clone(),
             next: vec![State::default(); n],
@@ -3117,7 +2870,7 @@ impl Clone for ArticulationTree {
             work: vec![Work::default(); n],
             ab_cache: vec![CachedAbLink::default(); n],
             ab_cache_valid: false,
-            limit_rows: Vec::with_capacity(n * 4),
+            limit_rows: Vec::with_capacity(n.saturating_sub(1) * 5),
             targets: vec![None; n - 1],
             soft_limits: self.soft_limits.clone(),
             gravity_compensation: self.gravity_compensation,
@@ -3138,6 +2891,7 @@ impl Clone for ArticulationTree {
     }
     fn clone_from(&mut self, src: &Self) {
         self.links.clone_from(&src.links);
+        self.saved_origin = src.saved_origin;
         self.states.clone_from(&src.states);
         let n = self.states.len();
         self.next.resize(n, State::default());
@@ -3146,6 +2900,7 @@ impl Clone for ArticulationTree {
         self.ab_cache.resize(n, CachedAbLink::default());
         self.ab_cache_valid = false;
         self.limit_rows.clear();
+        self.limit_rows.reserve(n.saturating_sub(1) * 5);
         self.targets.resize(n - 1, None);
         self.soft_limits.clone_from(&src.soft_limits);
         self.gravity_compensation = src.gravity_compensation;
@@ -3173,6 +2928,7 @@ impl ArticulationTree {
         } else {
             self.links = Arc::new((*src.links).clone());
         }
+        self.saved_origin = src.saved_origin;
         self.states.clone_from(&src.states);
         let n = self.states.len();
         self.next.resize(n, State::default());
@@ -3181,6 +2937,7 @@ impl ArticulationTree {
         self.ab_cache.resize(n, CachedAbLink::default());
         self.ab_cache_valid = false;
         self.limit_rows.clear();
+        self.limit_rows.reserve(n.saturating_sub(1) * 5);
         self.targets.resize(n.saturating_sub(1), None);
         self.soft_limits.clone_from(&src.soft_limits);
         self.gravity_compensation = src.gravity_compensation;
@@ -3269,6 +3026,7 @@ impl ArticulationTree {
         }
         let mut link = self.links[i];
         link.joint = joint;
+        link.configure_motion();
         self.next.copy_from_slice(&self.states);
         self.next[i].joint = state;
         for j in i..self.links.len() {

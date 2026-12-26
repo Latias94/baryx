@@ -1,5 +1,6 @@
 //! Link queries return generational link handles and preserve rigid query types.
 use super::*;
+type LinkRayHit<P> = (UnifiedRayHit3d<P>, Option<u32>, u32);
 impl<P: WorldPos3> World3dCore<P> {
     fn visit_links(
         &self,
@@ -20,15 +21,28 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<Option<(ArticulationLinkId, geom::ShapeRayHit3d)>> {
         finite(ray.origin.is_finite() && ray.dir.is_finite() && ray.max_t.is_finite())?;
         check(ray.dir != Vec3::ZERO && ray.max_t >= 0.)?;
-        let mut best: Option<(ArticulationLinkId, geom::ShapeRayHit3d)> = None;
-        self.visit_links(P::default(), filter, |id, shape, t| {
-            if let Some(hit) = geom::raycast_shape_3d(shape, t, ray, self.s.config.simd_mode)
-                && best.is_none_or(|(_, old)| hit.t < old.t)
-            {
-                best = Some((id, hit));
-            }
-        })?;
-        Ok(best)
+        let hit = self.ray_links(
+            ray.origin.to_dvec3(),
+            ray.dir,
+            ray.max_t as f64,
+            filter.into(),
+        )?;
+        Ok(
+            hit.and_then(|(hit, triangle_index, subshape_id)| match hit.target {
+                QueryTarget3d::ArticulationLink(id) => Some((
+                    id,
+                    geom::ShapeRayHit3d {
+                        t: hit.t as f32,
+                        point: hit.point.to_dvec3().sub_to_f32(DVec3::ZERO),
+                        normal: hit.normal,
+                        back_face: hit.back_face,
+                        triangle_index,
+                        subshape_id,
+                    },
+                )),
+                _ => None,
+            }),
+        )
     }
     /// Sweep a convex shape against links. Witnesses are relative to the cast origin.
     pub fn cast_shape_articulation(
@@ -47,13 +61,25 @@ impl<P: WorldPos3> World3dCore<P> {
             q: rotation(start.q)?,
         };
         let mut best: Option<(ArticulationLinkId, ShapeCastHit3d)> = None;
-        self.visit_links(start.p, filter, |id, b, t| {
-            if let Some(hit) =
-                geom::cast_shape_3d(shape, a, delta, b, t, 1., self.s.config.simd_mode)
-                && best.is_none_or(|(_, old)| hit.precise_fraction < old.precise_fraction)
-            {
-                best = Some((id, hit));
-            }
+        finite(valid_pos(start.p))?;
+        self.filtered_links(start.p.to_dvec3(), filter.into(), |id, c, t, relative| {
+            geom::visit_wide_cast_hits_3d(
+                shape,
+                a,
+                delta,
+                Vec3::ZERO,
+                &c.desc.shape,
+                relative,
+                t.q,
+                self.s.config.simd_mode,
+                |hit| {
+                    if best.is_none_or(|(old_id, old)| {
+                        (hit.precise_fraction, id) < (old.precise_fraction, old_id)
+                    }) {
+                        best = Some((id, hit));
+                    }
+                },
+            );
         })?;
         Ok(best)
     }
@@ -204,13 +230,33 @@ impl<P: WorldPos3> World3dCore<P> {
             );
             CastControl3d::Clip(h.t)
         })?;
+        if let Some((hit, _, _)) = self.ray_links(origin, dir, best.map_or(max_t, |h| h.t), f)? {
+            record_unified(&mut best, hit);
+        }
+        Ok(best)
+    }
+    fn ray_links(
+        &self,
+        origin: DVec3,
+        dir: Vec3,
+        max_t: f64,
+        f: QueryFilter3d,
+    ) -> Res<Option<LinkRayHit<P>>> {
+        let mut best: Option<LinkRayHit<P>> = None;
+        let record = |best: &mut Option<LinkRayHit<P>>, h: UnifiedRayHit3d<P>, triangle, sub| {
+            if best.is_none_or(|(old, _, _)| {
+                (h.t, h.target, h.shape_id) < (old.t, old.target, old.shape_id)
+            }) {
+                *best = Some((h, triangle, sub));
+            }
+        };
         let ray_opts = RayCastOptions3d {
             back_face_mode: f.back_face_mode,
             treat_convex_as_solid: f.treat_convex_as_solid,
         };
         let fallback_normal = -query::dir_unit(dir);
         self.filtered_links(origin, f, |id, c, tf, relative| {
-            let cur_limit = best.map_or(max_t, |old| old.t);
+            let cur_limit = best.map_or(max_t, |(old, _, _)| old.t);
             let target = QueryTarget3d::ArticulationLink(id);
             let local = Transform3 {
                 p: Vec3::ZERO,
@@ -258,7 +304,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         false,
                     )
                 };
-                record_unified(
+                record(
                     &mut best,
                     UnifiedRayHit3d {
                         target,
@@ -270,6 +316,8 @@ impl<P: WorldPos3> World3dCore<P> {
                         shape_id: c.id,
                         user_data: c.desc.user_data,
                     },
+                    None,
+                    0,
                 );
                 return;
             }
@@ -310,7 +358,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     return;
                 }
                 let d = along(t);
-                record_unified(
+                record(
                     &mut best,
                     UnifiedRayHit3d {
                         target,
@@ -328,6 +376,8 @@ impl<P: WorldPos3> World3dCore<P> {
                         shape_id: c.id,
                         user_data: c.desc.user_data,
                     },
+                    h.triangle_index,
+                    h.subshape_id,
                 );
             }
         })?;
