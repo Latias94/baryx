@@ -20,6 +20,7 @@ std = ["baryx-foundation/std", "baryx-core/std", "baryx-geom3d/std"]
 f64-world = []
 glam = ["baryx-foundation/glam", "baryx-core/glam", "baryx-geom3d/glam"]
 bytemuck = ["baryx-foundation/bytemuck", "baryx-core/bytemuck", "baryx-geom3d/bytemuck"]
+serde = ["baryx-foundation/serde", "baryx-core/serde", "baryx-geom3d/serde"]
 
 [dependencies]
 baryx-foundation = { workspace = true }

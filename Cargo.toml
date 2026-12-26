@@ -122,6 +122,12 @@ bytemuck = [
     "baryx-2d?/bytemuck",
     "baryx-3d?/bytemuck",
 ]
+serde = [
+    "baryx-foundation/serde",
+    "baryx-core/serde",
+    "baryx-2d?/serde",
+    "baryx-3d?/serde",
+]
 
 [dependencies]
 baryx-foundation = { workspace = true }

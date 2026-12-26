@@ -18,6 +18,7 @@ default = ["std"]
 std = ["verim/std"]
 glam = ["verim/glam"]
 bytemuck = ["verim/bytemuck"]
+serde = ["verim/serde"]
 
 [dependencies]
 blake3 = { workspace = true }

@@ -75,6 +75,7 @@
 //! | `vhacd` | Include deterministic pure-Rust offline convex decomposition (`baryx-vhacd`). |
 //! | `glam` | Provide component conversions at the math boundary. |
 //! | `bytemuck` | Implement `Pod` and `Zeroable` for supported plain data types. |
+//! | `serde` | Enable `no_std` zero-allocation `Serialize`/`Deserialize` on `verim` math types. |
 //!
 //! [Guide](https://frankorz.com/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
 

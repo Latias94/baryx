@@ -18,6 +18,7 @@ default = ["std"]
 std = ["baryx-foundation/std"]
 glam = ["baryx-foundation/glam"]
 bytemuck = ["baryx-foundation/bytemuck"]
+serde = ["baryx-foundation/serde"]
 
 [dependencies]
 baryx-foundation = { workspace = true }
