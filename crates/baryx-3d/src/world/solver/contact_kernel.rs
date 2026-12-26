@@ -1105,7 +1105,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
     let base_rel = a.rel_vel(b, ra, rb);
     let rel = if c.has_speed {
         if let Some(cold) = c.cold.as_deref() {
-            base_rel - u * cold.speed.read(s)
+            base_rel - u * cold.speed.read(s) - v * cold.speed_v.read(s)
         } else {
             base_rel
         }

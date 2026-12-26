@@ -152,6 +152,10 @@ pub fn visit_cached_trimesh_3d_with_scratch(
 }
 pub(super) trait Surface {
     fn mesh(&self) -> Option<&TriMesh3d>;
+    fn material(&self, id: u32) -> u16;
+    fn subshape(&self, id: u32) -> u32 {
+        id
+    }
     fn default_back_face_mode(&self) -> BackFaceMode;
     fn visit_faces(
         &self,
@@ -163,6 +167,9 @@ pub(super) trait Surface {
 impl Surface for TriMesh3d {
     fn mesh(&self) -> Option<&TriMesh3d> {
         Some(self)
+    }
+    fn material(&self, id: u32) -> u16 {
+        self.triangle_material(id)
     }
     fn default_back_face_mode(&self) -> BackFaceMode {
         self.back_face_mode()
@@ -177,6 +184,25 @@ impl Surface for TriMesh3d {
     }
 }
 impl Surface for Shape3d {
+    fn subshape(&self, id: u32) -> u32 {
+        match self {
+            Self::HeightField(_) => id / 2,
+            Self::Voxels(_) => id / 12,
+            _ => id,
+        }
+    }
+    fn material(&self, id: u32) -> u16 {
+        match self {
+            Shape3d::TriMesh(mesh) => mesh.triangle_material(id),
+            Shape3d::HeightField(grid) => grid
+                .decode_subshape_id(id)
+                .map_or(0, |(x, z, _)| grid.cell_material(x, z)),
+            Shape3d::Voxels(grid) => grid
+                .decode_subshape_id(id)
+                .map_or(0, |(x, y, z, _, _)| grid.cell_material(x, y, z)),
+            _ => 0,
+        }
+    }
     fn mesh(&self) -> Option<&TriMesh3d> {
         if let Shape3d::TriMesh(m) = self {
             Some(m)
@@ -317,7 +343,7 @@ pub fn visit_oriented_patches_3d_with_options(
         .unwrap_or_else(|| b.default_back_face_mode());
     let mesh_ref = b.mesh();
     b.visit_faces(Aabb3::new(bounds.min - pad, bounds.max + pad), mode, |f| {
-        let m = prepared_triangle_patch(
+        let mut m = prepared_triangle_patch(
             a,
             ta,
             f,
@@ -331,6 +357,10 @@ pub fn visit_oriented_patches_3d_with_options(
             mesh_ref,
         );
         if m.point_count > 0 {
+            m.subshape_materials[1] = b.material(f.id);
+            for p in m.points_mut() {
+                p.subshape_b = b.subshape(f.id);
+            }
             let n = tb.q.rotate(f.normal);
             emit(
                 f.id,
@@ -347,6 +377,7 @@ pub fn visit_oriented_patches_3d_with_options(
 struct ContactCluster {
     normal: Vec3,
     min_sep: f32,
+    material: u16,
     points: [ManifoldPoint3d; 32],
     count: u8,
 }
@@ -355,6 +386,7 @@ impl Default for ContactCluster {
         Self {
             normal: Vec3::ZERO,
             min_sep: f32::MAX,
+            material: 0,
             points: [ManifoldPoint3d::default(); 32],
             count: 0,
         }
@@ -364,6 +396,7 @@ impl ContactCluster {
     fn reset(&mut self, m: Manifold3d) {
         self.normal = m.normal;
         self.min_sep = m.depth();
+        self.material = m.subshape_materials[1];
         self.count = m.point_count;
         self.points[..self.count as usize].copy_from_slice(m.points());
     }
@@ -383,6 +416,7 @@ impl ContactCluster {
             return Manifold3d::default();
         }
         let mut m = Manifold3d::with_normal(self.normal);
+        m.subshape_materials[1] = self.material;
         if single_point {
             let mut best = 0usize;
             for i in 1..c {
@@ -493,12 +527,14 @@ pub(super) fn visit_clustered_with_options(
         if m.point_count == 0 {
             return;
         }
+        m.subshape_materials[1] = mesh.material(id);
         for p in m.points_mut() {
+            p.subshape_b = mesh.subshape(id);
             p.feature_id.0 ^= id.wrapping_mul(0x9e37_79b9) & 0x7fff_ffff
         }
         if let Some(old) = clusters[..len]
             .iter_mut()
-            .find(|c| c.normal.dot(m.normal) > 0.996)
+            .find(|c| c.material == m.subshape_materials[1] && c.normal.dot(m.normal) > 0.996)
         {
             for &point in m.points() {
                 old.push_point(point);
@@ -547,7 +583,14 @@ pub(super) fn visit_clustered_with_options(
             count += 1;
         });
         if let Some(group) = faces.get(..count) {
-            if let Some(patch) = b.welded_face(group, query, at, bt, limit, one_sided) {
+            // Welded corner IDs persist while sliding, but a material boundary
+            // needs independent friction constraints on each side.
+            if let Some(mut patch) = b.welded_face(group, query, at, bt, limit, one_sided)
+                && patch.points().iter().all(|p| {
+                    mesh.material(p.subshape_b) == mesh.material(patch.points[0].subshape_b)
+                })
+            {
+                patch.subshape_materials[1] = mesh.material(patch.points[0].subshape_b);
                 clusters[0].reset(patch);
                 len = 1;
             } else {

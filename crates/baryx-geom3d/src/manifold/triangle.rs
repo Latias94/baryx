@@ -106,7 +106,7 @@ impl MeshBox {
         for (j, (&a, &gap)) in verts.iter().zip(&gaps).enumerate() {
             let b = a + n * gap;
             let projected = b - tb.p;
-            let _owner = faces.iter().find(|f| {
+            let owner = faces.iter().find(|f| {
                 let [u, v, w] = f.vertices;
                 (v - u).cross(projected - u).dot(normal) >= -1.0e-5
                     && (w - v).cross(projected - v).dot(normal) >= -1.0e-5
@@ -115,7 +115,11 @@ impl MeshBox {
             // Do not XOR owning triangle ID: welded flat-plane slides keep persistent corner IDs.
             let mut key = FeatureId3d::new(1, 255, j as u8, true);
             key.0 |= (incident as u32) << 17;
+            let index = patch.point_count as usize;
             patch.add(ta, tb, a, b, key, limit);
+            if index < patch.point_count as usize {
+                patch.points[index].subshape_b = owner.id;
+            }
         }
         (patch.point_count == 4).then_some(patch)
     }

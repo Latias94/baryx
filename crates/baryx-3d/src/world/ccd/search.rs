@@ -375,33 +375,55 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                             (u, rb)
                         };
                         let time = t0 + (t1 - t0) * advance;
-                        let material = if let Some((h, cache)) =
-                            effects.as_mut().and_then(|e| e.hooks.as_mut())
-                        {
-                            let contact = match SolverContact3d::new(
-                                a,
-                                c,
-                                if a.id == id { -hit.normal } else { hit.normal },
-                                hit.separation,
-                                self.combiners,
-                            ) {
-                                Ok(c) => c,
-                                Err(e) => {
-                                    error = Some(e);
-                                    return;
-                                }
+                        let first = a.id == id;
+                        let side = usize::from(first);
+                        let mut ids = [0; 2];
+                        let primitive = hit.subshape;
+                        let (index, material_id) = match dc.shape.baked() {
+                            Shape3d::TriMesh(mesh) => {
+                                (primitive, mesh.triangle_material(primitive))
+                            }
+                            Shape3d::HeightField(g) => (
+                                primitive / 2,
+                                g.decode_subshape_id(primitive)
+                                    .map_or(0, |(x, z, _)| g.cell_material(x, z)),
+                            ),
+                            Shape3d::Voxels(g) => (
+                                primitive / 12,
+                                g.decode_subshape_id(primitive)
+                                    .map_or(0, |(x, y, z, _, _)| g.cell_material(x, y, z)),
+                            ),
+                            _ => (0, 0),
+                        };
+                        ids[side] = material_id;
+                        let mut material = match SolverContact3d::with_materials(
+                            a,
+                            c,
+                            if first { -hit.normal } else { hit.normal },
+                            hit.separation,
+                            self.combiners,
+                            ids.map(|id| self.s.material(id)),
+                        ) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                error = Some(e);
+                                return;
+                            }
+                        };
+                        material.subshape_materials = ids;
+                        material.subshapes[0][side] = index;
+                        if let Some((h, cache)) = effects.as_mut().and_then(|e| e.hooks.as_mut()) {
+                            // Keep aggregate mesh patches distinct from triangle zero.
+                            let patch = if dc.shape.is_concave() {
+                                8 + primitive as usize
+                            } else {
+                                0
                             };
-                            let contact = match cache.apply(
+                            material = match cache.apply(
                                 *h,
-                                contact,
-                                // An aggregate discrete mesh patch and triangle zero
-                                // need distinct decisions when only one is disabled.
-                                if dc.shape.is_concave() {
-                                    8 + hit.subshape as usize
-                                } else {
-                                    0
-                                },
-                                self.s.passage.get(contact.shapes),
+                                material,
+                                patch,
+                                self.s.passage.get(material.shapes),
                             ) {
                                 Ok(edit) => edit,
                                 Err(e) => {
@@ -409,24 +431,20 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                     return;
                                 }
                             };
-                            if !contact.enabled {
+                            if !material.solves() {
+                                if !hit.capped
+                                    && !hit.initial_overlap
+                                    && let Some(event) = material.sensor_event()
+                                {
+                                    cache.swept_sensors.push((toi, event));
+                                }
                                 return;
                             }
-                            contact
+                        }
+                        let scale = if first {
+                            material.mass_scale
                         } else {
-                            match SolverContact3d::new(
-                                a,
-                                c,
-                                hit.normal,
-                                hit.separation,
-                                self.combiners,
-                            ) {
-                                Ok(c) => c,
-                                Err(e) => {
-                                    error = Some(e);
-                                    return;
-                                }
-                            }
+                            material.mass_scale.reversed()
                         };
                         let key = (id, sh.id, hit.subshape);
                         if time < fraction
@@ -481,8 +499,14 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 // High-speed normal slams (excess > budget) commit at the
                                 // common impact TOI and transfer impulse velocity cleanly.
                                 let n = hit.normal;
-                                let ma = mask(n * b.inv_mass, slot.locked_axes().0);
-                                let mb = mask(n * self.s.sim(s).inv_mass, s.locked_axes().0);
+                                let ma = mask(
+                                    n * (b.inv_mass * scale.inv_mass[0]),
+                                    slot.locked_axes().0,
+                                );
+                                let mb = mask(
+                                    n * (self.s.sim(s).inv_mass * scale.inv_mass[1]),
+                                    s.locked_axes().0,
+                                );
                                 let mass = n.dot(ma + mb);
                                 let free = d - motion.0;
                                 let other = target.delta_pos - target_motion.0;
@@ -509,6 +533,16 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 target_carry,
                                 target_lever,
                                 lever: r,
+                                scale,
+                                surface_velocity: {
+                                    let field = material.surface_motion;
+                                    let velocity = field.velocity(
+                                        b.com_relative_to(field.reference_offset.to_dvec3())
+                                            + motion.0
+                                            + r,
+                                    );
+                                    if first { velocity } else { -velocity }
+                                },
                                 bounce: material.restitution,
                                 friction: material.friction,
                                 tangent_speed: if a.id == id {
@@ -700,6 +734,15 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                         } else {
                                             desc.tangent_speed - da.tangent_speed
                                         },
+                                        rolling_resistance: 0.,
+                                        twist_resistance: 0.,
+                                        subshapes: [[0; 2]; 4],
+                                        surface_motion: SurfaceMotion3d::default(),
+                                        mass_scale: ContactMassScale3d::default(),
+                                        disabled_points: 0,
+                                        point_count: 1,
+                                        subshape_materials: [0; 2],
+                                        mode: ContactResponseMode::Solve,
                                     };
                                     if let Some((hook, cache)) =
                                         effects.as_mut().and_then(|x| x.hooks.as_mut())
@@ -711,7 +754,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                     } else {
                                         flush_subnormal_f32(-edit.tangent_velocity)
                                     };
-                                    if edit.enabled {
+                                    if edit.solves() {
                                         fraction = time;
                                         let motion = (
                                             prev.0 + (p - prev.0) * h.fraction,
@@ -734,6 +777,12 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                             target_lever: Vec3::ZERO,
                                             bounce: edit.restitution,
                                             friction: edit.friction,
+                                            scale: if rigid_first {
+                                                edit.mass_scale
+                                            } else {
+                                                edit.mass_scale.reversed()
+                                            },
+                                            surface_velocity: Vec3::ZERO,
                                             tangent_speed: hit_tangent_speed,
                                         });
                                     }
@@ -861,11 +910,12 @@ impl SweepHit {
             return Ok(None);
         }
         let response = |b: &BodySim3d<P>, slot: BodySlot, rotation: Quat, lever: Vec3, n: Vec3| {
-            let rigid = BodySim3d {
+            let mut rigid = BodySim3d {
                 rotation: rotation * b.rotation,
                 ..*b
             }
             .rigid(slot.locked_axes().0);
+            self.scale.apply(&mut rigid, usize::from(b.id != a.owner));
             let linear = product(rigid.inv_mass, n);
             let torque = lever.cross(n);
             let angular = rigid.inv_i.mul_vec3(torque);
@@ -902,7 +952,7 @@ impl SweepHit {
             let slip = v.lin_vel + v.ang_vel.cross(self.lever)
                 - t.lin_vel
                 - t.ang_vel.cross(self.target_lever);
-            let slip = slip + solver::conveyor_axis(n) * self.tangent_speed;
+            let slip = slip + solver::conveyor_axis(n) * self.tangent_speed + self.surface_velocity;
             let tangent = (slip - n * n.dot(slip)).normalize_or_zero();
             let (la, wa, ka) = response(b, slot, self.motion.1, self.lever, tangent);
             let (lb, wb, kb) = if other.is_some() {

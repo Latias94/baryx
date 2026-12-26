@@ -1,8 +1,10 @@
-//! Little-endian mesh interchange. V1 has a 52-byte header and a directory of
+//! Little-endian mesh interchange. Both versions have a 52-byte header and a directory of
 //! (tag, byte offset, byte length, alignment) u32 tuples. All offsets are absolute.
 //! Payload starts with the literal BARYXMSH.v1 and a NUL, followed by 4-byte aligned
 //! sections in tag order. BLAKE3 covers the entire payload including zero padding.
 //! Empty BVH lanes encode zero bounds and EMPTY_SLOT. All filters are open.
+//! V2 optionally appends MATI with one little-endian u16 per original input triangle.
+//! Cooking without material IDs retains the byte-exact V1 representation.
 use crate::TriMesh3d;
 use alloc::{vec, vec::Vec};
 use baryx_foundation::{
@@ -18,8 +20,9 @@ const DOMAIN: &str = "BARYXMSH.v1";
 const MAGIC: &[u8; 8] = b"BARYXMSH";
 // Schema 1, little endian, 4-byte alignment, cook parameters 1.
 const VERSION: [u8; 8] = [1, 0, 0, 0, 0, 4, 1, 0];
-const TAGS: [[u8; 4]; 8] = [
-    *b"VERT", *b"TRIS", *b"ORIG", *b"NORM", *b"EDGE", *b"NODE", *b"LEAF", *b"HALO",
+const VERSION_MATERIALS: [u8; 8] = [2, 0, 0, 0, 0, 4, 1, 0];
+const TAGS: [[u8; 4]; 9] = [
+    *b"VERT", *b"TRIS", *b"ORIG", *b"NORM", *b"EDGE", *b"NODE", *b"LEAF", *b"HALO", *b"MATI",
 ];
 fn word(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
@@ -55,15 +58,30 @@ pub use CookedMeshBlob as CookedTriMeshBlob;
 impl CookedMeshBlob {
     /// Serializes the complete asset, omitting the halo entry when empty.
     pub fn cook(m: &TriMesh3d) -> Self {
-        let count = if m.ghosts.is_empty() { 7 } else { 8 };
+        let has_halo = !m.ghosts.is_empty();
+        let materials = m.triangle_materials();
+        let count = 7 + usize::from(has_halo) + usize::from(!materials.is_empty());
         let start = HEADER + 16 * count;
         let mut b = vec![0; start];
         b[..8].copy_from_slice(MAGIC);
-        b[8..16].copy_from_slice(&VERSION);
+        b[8..16].copy_from_slice(if materials.is_empty() {
+            &VERSION
+        } else {
+            &VERSION_MATERIALS
+        });
         b[48..52].copy_from_slice(&(count as u32).to_le_bytes());
         b.extend(DOMAIN.as_bytes());
         b.push(0);
-        for (i, tag) in TAGS.iter().take(count).enumerate() {
+        for (entry, (i, tag)) in TAGS
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| match i {
+                7 => has_halo,
+                8 => !materials.is_empty(),
+                _ => true,
+            })
+            .enumerate()
+        {
             let offset = b.len();
             match i {
                 0 => {
@@ -121,14 +139,19 @@ impl CookedMeshBlob {
                         push(&mut b, l.filter.filters)
                     }
                 }
-                _ => {
+                7 => {
                     for &p in m.ghosts.iter().flatten() {
                         point(&mut b, p)
                     }
                 }
+                _ => {
+                    for material in materials {
+                        b.extend(material.to_le_bytes());
+                    }
+                }
             }
             let len = b.len() - offset;
-            let d = HEADER + i * 16;
+            let d = HEADER + entry * 16;
             b[d..d + 4].copy_from_slice(tag);
             for (dst, v) in b[d + 4..d + 16].as_chunks_mut::<4>().0.iter_mut().zip([
                 offset as u32,
@@ -248,14 +271,15 @@ impl CookedMeshBlob {
         if b.len() < 16 {
             return Err(BinaryMalformed);
         }
-        if b[8..16] != VERSION {
+        let v2 = b[8..16] == VERSION_MATERIALS;
+        if !v2 && b[8..16] != VERSION {
             return Err(BinarySchema);
         }
         if b.len() < HEADER || b.len() > u32::MAX as usize || !b.len().is_multiple_of(4) {
             return Err(BinaryMalformed);
         }
         let count = word(&b[48..]) as usize;
-        if !(7..=8).contains(&count) {
+        if !(7..=9).contains(&count) {
             return Err(BinaryMalformed);
         }
         if !embedded {
@@ -266,15 +290,24 @@ impl CookedMeshBlob {
         if b.len() < cursor || &b[start..cursor] != b"BARYXMSH.v1\0" {
             return Err(BinaryMalformed);
         }
-        let mut sections: [&[u8]; 8] = [&[]; 8];
-        for (i, d) in b[HEADER..start].as_chunks::<16>().0.iter().enumerate() {
+        let has_materials = v2 && &b[start - 16..start - 12] == b"MATI";
+        if !(7..=8).contains(&(count - usize::from(has_materials))) {
+            return Err(BinaryMalformed);
+        }
+        let mut sections: [&[u8]; 9] = [&[]; 9];
+        for (entry, d) in b[HEADER..start].as_chunks::<16>().0.iter().enumerate() {
+            let i = if has_materials && entry + 1 == count {
+                8
+            } else {
+                entry
+            };
             let offset = word(&d[4..]) as usize;
             let len = word(&d[8..]) as usize;
             if d[..4] != TAGS[i]
                 || offset != cursor
                 || word(&d[12..]) != 4
                 || len == 0
-                || !len.is_multiple_of([12, 12, 4, 12, 3, 128, 44, 36][i])
+                || !len.is_multiple_of([12, 12, 4, 12, 3, 128, 44, 36, 2][i])
             {
                 return Err(BinaryMalformed);
             }
@@ -282,7 +315,17 @@ impl CookedMeshBlob {
             sections[i] = b.get(offset..end).ok_or(BinaryMalformed)?;
             cursor = end.checked_next_multiple_of(4).ok_or(BinaryMalformed)?;
         }
-        let [verts, faces, ids, normals, edges, _, leaves, halo] = sections;
+        let [
+            verts,
+            faces,
+            ids,
+            normals,
+            edges,
+            _,
+            leaves,
+            halo,
+            materials,
+        ] = sections;
         let n = faces.len() / 12;
         if cursor != b.len()
             || ids.len() / 4 != n
@@ -299,7 +342,22 @@ impl CookedMeshBlob {
             BinaryLimitKind::Vertices,
             verts.len() / 12 + halo.len() / 12,
         )?;
-        budget.charge(BinaryLimitKind::Triangles, n + halo.len() / 36)?;
+        let last_original = word(&ids[ids.len() - 4..]);
+        if last_original >= CHILD_INDEX_MASK {
+            return Err(BinaryMalformed);
+        }
+        let original_count = if has_materials {
+            materials.len() / 2
+        } else {
+            last_original as usize + 1
+        };
+        if original_count < n || original_count > CHILD_INDEX_MASK as usize {
+            return Err(BinaryMalformed);
+        }
+        budget.charge(
+            BinaryLimitKind::Triangles,
+            if has_materials { original_count } else { n } + halo.len() / 36,
+        )?;
         if normals
             .as_chunks::<12>()
             .0
@@ -310,7 +368,7 @@ impl CookedMeshBlob {
         }
         let originals: Vec<_> = ids.as_chunks::<4>().0.iter().map(|v| word(v)).collect();
         if originals.windows(2).any(|p| p[0] >= p[1])
-            || originals.iter().any(|&i| i >= CHILD_INDEX_MASK)
+            || originals.iter().any(|&i| i as usize >= original_count)
         {
             return Err(BinaryMalformed);
         }
@@ -337,7 +395,23 @@ impl CookedMeshBlob {
             return Err(DegenerateShape);
         }
         mesh.originals = originals;
-        if Self::cook(&mesh).to_bytes() != b {
+        mesh.original_count = original_count;
+        if has_materials {
+            mesh = mesh.with_triangle_materials(
+                materials
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u16::from_le_bytes)
+                    .collect(),
+            )?;
+        }
+        let mut canonical = Self::cook(&mesh);
+        if v2 && !has_materials {
+            canonical.0[8..16].copy_from_slice(&VERSION_MATERIALS);
+        }
+        if canonical.to_bytes() != b {
             return Err(BinaryMalformed);
         }
         Ok(mesh)

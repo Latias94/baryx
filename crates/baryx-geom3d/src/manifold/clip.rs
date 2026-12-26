@@ -313,6 +313,8 @@ pub(super) fn clip_supporting_faces(
         let sep = (wb - wa).dot(n);
         if sep <= limit && sep.is_finite() && wa.is_finite() && wb.is_finite() && cand_count < 36 {
             cands[cand_count] = ManifoldPoint3d {
+                subshape_a: 0,
+                subshape_b: 0,
                 local_anchor_a: local(ta, wa),
                 local_anchor_b: local(tb, wb),
                 point: wa + (wb - wa) * 0.5,

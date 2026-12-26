@@ -35,6 +35,7 @@ impl<P: WorldPos3> Snapshot<P> {
             && Arc::ptr_eq(&a.ids, &b.ids)
             && Arc::ptr_eq(&a.cold, &b.cold)
             && Arc::ptr_eq(&a.chunks, &b.chunks)
+            && Arc::ptr_eq(&a.materials, &b.materials)
             && Arc::ptr_eq(&a.paths, &b.paths)
             && Arc::ptr_eq(a.sets.sleeping_directory(), b.sets.sleeping_directory())
             && a.slots.shares_directory_with(&b.slots)
@@ -84,6 +85,7 @@ impl<P: WorldPos3> State<P> {
         self.passage.copy_to(&mut d.passage);
         d.chunks.clone_from(&self.chunks);
         d.paths.clone_from(&self.paths);
+        d.materials.clone_from(&self.materials);
         ::core::mem::replace(&mut d.slots, self.slots.clone()).recycle_into(&mut pools.cow.body);
         ::core::mem::replace(&mut d.users, self.users.clone()).recycle_into(&mut pools.cow.user);
         ::core::mem::replace(&mut d.shapes, self.shapes.clone()).recycle_into(&mut pools.cow.shape);
@@ -677,6 +679,24 @@ impl<P: WorldPos3> World3dCore<P> {
         h.push_u64(s.tick);
         h.push_u32(exact as u32);
         if exact {
+            if !s.materials.is_empty() {
+                h.push_u32(u32::from_le_bytes(*b"MATL"));
+                h.push_u64(s.materials.iter().flatten().count() as u64);
+                for (id, material) in s
+                    .materials
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(id, entry)| entry.map(|material| (id, material)))
+                {
+                    h.push_u32(id as u32);
+                    for coefficient in material.coefficients() {
+                        h.push_f32(coefficient)?;
+                    }
+                    h.push_u32(material.friction_rule as u32);
+                    h.push_u32(material.restitution_rule as u32);
+                    h.push_u64(material.user_data);
+                }
+            }
             let c = s.config;
             h.push_vec3(s.gravity)?;
             for v in [
@@ -923,6 +943,7 @@ impl<P: WorldPos3> State<P> {
         self.ignored.clone_from(&empty.ignored);
         self.chunks.clone_from(&empty.chunks);
         self.paths.clone_from(&empty.paths);
+        self.materials.clone_from(&empty.materials);
     }
 }
 

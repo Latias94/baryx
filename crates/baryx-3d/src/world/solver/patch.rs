@@ -63,6 +63,9 @@ pub(super) struct PatchCold<const W: usize> {
     pub(super) restitution: Column<W>,
     pub(super) measure: Column<W>,
     pub(super) speed: Column<W>,
+    pub(super) speed_v: Column<W>,
+    pub(super) mass_scale: [Column<W>; 2],
+    pub(super) inertia_scale: [Column<W>; 2],
     pub(super) twist: Column<W>,
     pub(super) rolling: Column<W>,
     pub(super) roll_mass_xx: Column<W>,
@@ -110,11 +113,54 @@ pub(super) struct Patch<const W: usize> {
     pub(super) has_rolling: bool,
     pub(super) has_twist: bool,
     pub(super) has_speed: bool,
+    pub(super) scaled: bool,
+    pub(super) disabled: [u8; MAX_SIMD_LANES],
     // Cold columns kept out-of-line so hot contact batches stay compact in L2/L3.
     // Lazily allocated once and retained across ticks for zero steady-state allocs.
     pub(super) cold: Option<Box<PatchCold<W>>>,
 }
 impl<const W: usize> Patch<W> {
+    // Both prepare paths use the same packed basis and weighted contact centre.
+    pub(super) fn apply_edit<P: WorldPos3>(
+        &mut self,
+        i: usize,
+        edit: &SolverContact3d,
+        body: &BodySim3d<P>,
+        second: bool,
+    ) -> Res {
+        let scale = edit.mass_scale;
+        if scale != ContactMassScale3d::default() {
+            let cold = self.cold.get_or_insert_with(Box::default);
+            if !self.scaled {
+                cold.mass_scale = [Column([1.; W]); 2];
+                cold.inertia_scale = cold.mass_scale;
+                self.scaled = true;
+            }
+            for side in 0..2 {
+                cold.mass_scale[side].0[i] = scale.inv_mass[side];
+                cold.inertia_scale[side].0[i] = scale.inv_inertia[side];
+            }
+        }
+        self.disabled[i] = edit.disabled_points;
+        let field = edit.surface_motion;
+        if field != SurfaceMotion3d::default() {
+            let arm = if second {
+                self.center_rb.get(i)
+            } else {
+                self.center_ra.get(i)
+            };
+            let velocity =
+                field.velocity(body.com_relative_to(field.reference_offset.to_dvec3()) + arm);
+            let u = self.u.get(i);
+            let v = self.normal.get(i).cross(u).flush_subnormal();
+            let cold = self.cold.get_or_insert_with(Box::default);
+            cold.speed.0[i] = flush_subnormal_f32(edit.tangent_velocity + u.dot(velocity));
+            cold.speed_v.0[i] = flush_subnormal_f32(v.dot(velocity));
+            finite(cold.speed.0[i].is_finite() && cold.speed_v.0[i].is_finite())?;
+            self.has_speed = true;
+        }
+        Ok(())
+    }
     // Refresh only mass columns directly in place without materializing a temporary Contact.
     pub(super) fn refresh_mass(
         &mut self,
@@ -128,6 +174,18 @@ impl<const W: usize> Patch<W> {
         if count == 0 {
             return;
         }
+        let (mut a, mut b) = (*a, *b);
+        if self.scaled
+            && let Some(cold) = self.cold.as_deref()
+        {
+            let scale = ContactMassScale3d {
+                inv_mass: cold.mass_scale.map(|col| col.0[i]),
+                inv_inertia: cold.inertia_scale.map(|col| col.0[i]),
+            };
+            scale.apply(&mut a, 0);
+            scale.apply(&mut b, 1);
+        }
+        let (a, b) = (&a, &b);
         let n = self.normal.get(i);
         let u = self.u.get(i);
         let v = n.cross(u).flush_subnormal();
@@ -325,6 +383,7 @@ impl<const W: usize> Patch<W> {
             }
             if self.has_speed {
                 cold.speed = Default::default();
+                cold.speed_v = Default::default();
             }
             if self.has_twist {
                 cold.twist = Default::default();
@@ -358,6 +417,8 @@ impl<const W: usize> Patch<W> {
         self.has_rolling = false;
         self.has_twist = false;
         self.has_speed = false;
+        self.scaled = false;
+        self.disabled.fill(0);
         // pack writes every hot column, including unused points. Only inactive
         // lanes lack a new contact. Clear them before any wide predicate.
         for i in len..W {
@@ -395,7 +456,7 @@ impl<const W: usize> Patch<W> {
         }
     }
 
-    // No material overrides, rolling, restitution, hit sampling or local frame
+    // No rolling, restitution, hit sampling, point masking or local frame
     // conversion. Emit normal rows directly and keep only arms for the centroid.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_isotropic(
@@ -668,7 +729,21 @@ impl<const W: usize> PointColumns<W> {
 
 impl<const W: usize> Patch<W> {
     pub(super) fn write_warm(&self, i: usize, h: f32, w: &mut Warm) -> bool {
-        w.lambda = from_fn(|k| self.points[k].lambda.0[i]);
+        let mask = self.disabled[i];
+        if mask != 0 {
+            // Geometry and the warm cache keep the original feature ordering.
+            let mut src = 0;
+            w.lambda = from_fn(|k| {
+                if mask & (1 << k) != 0 {
+                    return 0.;
+                }
+                let value = self.points[src].lambda.0[i];
+                src += 1;
+                value
+            });
+        } else {
+            w.lambda = from_fn(|k| self.points[k].lambda.0[i]);
+        }
         let u = self.u.get(i);
         let v = self.normal.get(i).cross(u).flush_subnormal();
         w.slide = (u * self.tangent_u.0[i] + v * self.tangent_v.0[i]).flush_subnormal();

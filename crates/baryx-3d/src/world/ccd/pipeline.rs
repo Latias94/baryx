@@ -8,6 +8,49 @@ impl<P: WorldPos3> World3dCore<P> {
         filter: &dyn PureParallelContactFilter,
         staged: bool,
     ) -> Res {
+        // A hook can turn either endpoint into the canonical sensor. Ignore
+        // provisional casts beyond a solid stop and leave endpoint overlaps
+        // to the discrete table. publish_passes orders and deduplicates hits.
+        for &(time, e) in &self.broad.hook_cache.swept_sensors {
+            if self
+                .s
+                .sensors
+                .prev
+                .binary_search_by_key(&sensors::key(&e), sensors::key)
+                .is_ok()
+            {
+                continue;
+            }
+            let endpoint = |id| -> Res<_> {
+                let slot = self.s.slot(id)?;
+                if slot.set_index == SET_AWAKE {
+                    let index = slot.local_index as usize;
+                    Ok((
+                        &self.finalized[index].as_ref().ok_or(BAD)?.sim,
+                        self.broad.ccd.solid_time[index],
+                    ))
+                } else {
+                    Ok((self.s.sim(slot), 1.))
+                }
+            };
+            let (a, ta) = endpoint(e.sensor_body)?;
+            let (b, tb) = endpoint(e.visitor_body)?;
+            if time >= min_f32(ta, tb) {
+                continue;
+            }
+            let da = self.s.shape(e.sensor_shape)?.data();
+            let db = self.s.shape(e.visitor_shape)?.data();
+            let origin = instance(a, da);
+            if !geom::overlap_shape_3d(
+                &da.shape,
+                relative_instance(a, da, origin),
+                &db.shape,
+                relative_instance(b, db, origin),
+                self.s.config.simd_mode,
+            ) {
+                self.s.sensors.passes.push((time, e));
+            }
+        }
         if self.s.sensors.ids.is_empty() {
             return Ok(());
         }
@@ -500,6 +543,8 @@ impl<P: WorldPos3> World3dCore<P> {
                         bounce: hit.bounce,
                         friction: hit.friction,
                         tangent_speed: -hit.tangent_speed,
+                        surface_velocity: -hit.surface_velocity,
+                        scale: hit.scale.reversed(),
                     };
                     if let Some(stop) =
                         self.search_ordered(&tb, &tv, filter, hooks, Some(&target_push))?
@@ -708,16 +753,24 @@ impl<P: WorldPos3> World3dCore<P> {
                     .fold(0., max_f32);
                 let excess = depth - penetration_budget(da, db, self.s.config.linear_slop);
                 let n = patch.normal;
-                let mass = n.dot(product(ma + mb, n));
+                let (mut ma, mut mb) = (ma, mb);
+                let mut mass = n.dot(product(ma + mb, n));
                 if excess > 0. && mass > 0. {
                     if let Some(h) = hooks {
                         let contact = SolverContact3d::new(a, b, n, -depth, self.combiners)?;
-                        if !self
-                            .broad
-                            .hook_cache
-                            .apply(h, contact, 0, self.s.passage.get(contact.shapes))?
-                            .enabled
-                        {
+                        let edit = self.broad.hook_cache.apply(
+                            h,
+                            contact,
+                            0,
+                            self.s.passage.get(contact.shapes),
+                        )?;
+                        if !edit.solves() {
+                            continue;
+                        }
+                        ma = ma * edit.mass_scale.inv_mass[0];
+                        mb = mb * edit.mass_scale.inv_mass[1];
+                        mass = n.dot(product(ma + mb, n));
+                        if mass <= 0. {
                             continue;
                         }
                     }
@@ -848,7 +901,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                     0,
                                     self.s.passage.get(edit.shapes),
                                 ) {
-                                    Ok(e) if !e.enabled => return,
+                                    Ok(e) if !e.solves() => return,
                                     Err(e) => {
                                         error = Some(e);
                                         return;
@@ -892,15 +945,16 @@ impl<P: WorldPos3> World3dCore<P> {
             let p = b.com().add_f32(v.delta_pos + hit.lever);
             let (velocity, other_mass) = self.s.trees.ccd_response(link, p, n)?;
             let speed = (v.lin_vel + v.ang_vel.cross(hit.lever) - velocity).dot(n);
-            let rigid = BodySim3d {
+            let mut rigid = BodySim3d {
                 rotation: v.delta_rot * b.rotation,
                 ..*b
             }
             .rigid(self.s.slot(b.id)?.locked_axes().0);
+            hit.scale.apply(&mut rigid, 0);
             let linear = product(rigid.inv_mass, n);
             let axis = hit.lever.cross(n);
             let angular = rigid.inv_i.mul_vec3(axis);
-            let mass = other_mass + linear.dot(n) + angular.dot(axis);
+            let mass = other_mass * hit.scale.inv_mass[1] + linear.dot(n) + angular.dot(axis);
             if speed > 0. && mass > 0. {
                 let bounce = if speed > self.s.config.restitution_threshold {
                     hit.bounce
@@ -908,7 +962,12 @@ impl<P: WorldPos3> World3dCore<P> {
                     0.
                 };
                 let impulse = (1. + bounce) * speed / mass;
-                self.apply_articulation_link_impulse(link, p, n * impulse, Vec3::ZERO)?;
+                self.apply_articulation_link_impulse(
+                    link,
+                    p,
+                    n * (impulse * hit.scale.inv_mass[1]),
+                    Vec3::ZERO,
+                )?;
                 v.lin_vel -= linear * impulse;
                 v.ang_vel -= angular * impulse;
             }

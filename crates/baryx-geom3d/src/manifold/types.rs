@@ -32,6 +32,10 @@ impl FeatureId3d {
 /// One contact with a surface witness on each body.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ManifoldPoint3d {
+    /// Original triangle, grid cell or compound child index on A. Zero for simple shapes.
+    pub subshape_a: u32,
+    /// Original triangle, grid cell or compound child index on B. Zero for simple shapes.
+    pub subshape_b: u32,
     /// Surface witness in A's frame.
     pub local_anchor_a: Vec3,
     /// Surface witness in B's frame.
@@ -52,6 +56,8 @@ pub struct Manifold3d {
     pub normal: Vec3,
     /// Active prefix length.
     pub point_count: u8,
+    /// Material IDs on the contacted sub-shapes in manifold order.
+    pub subshape_materials: [u16; 2],
     /// Fixed-capacity contact storage.
     pub points: [ManifoldPoint3d; 4],
     /// World-space tangential impulse.
@@ -94,11 +100,13 @@ impl Manifold3d {
     }
     /// Exchanges shape order and reverses all oriented patch quantities.
     pub fn flip(mut self) -> Self {
+        self.subshape_materials.swap(0, 1);
         self.normal = (-self.normal).flush_subnormal();
         self.friction_impulse = -self.friction_impulse;
         self.twist_impulse = -self.twist_impulse;
         self.rolling_impulse = -self.rolling_impulse;
         for p in self.points_mut() {
+            core::mem::swap(&mut p.subshape_a, &mut p.subshape_b);
             core::mem::swap(&mut p.local_anchor_a, &mut p.local_anchor_b);
             if ((p.feature_id.0 >> 16) & 0xff) == 2 {
                 // Symmetric canonical edge-pair key: swap owner bits and re-sort.
@@ -138,6 +146,8 @@ impl Manifold3d {
             return;
         }
         self.insert(ManifoldPoint3d {
+            subshape_a: 0,
+            subshape_b: 0,
             local_anchor_a: local(ta, a),
             local_anchor_b: local(tb, b),
             point: a + (b - a) * 0.5,

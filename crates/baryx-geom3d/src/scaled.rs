@@ -171,7 +171,7 @@ impl ScaledShape3d {
                 if baked.indices().len() != m.indices().len() {
                     return Err(DegenerateShape);
                 }
-                baked.originals.clone_from(&m.originals);
+                baked.copy_face_metadata(&m);
                 baked = baked.with_back_face_mode(m.back_face_mode());
                 Shape3d::TriMesh(Arc::new(baked))
             }

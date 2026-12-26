@@ -153,6 +153,18 @@ pub(in crate::world) fn hash_shape(h: &mut CanonicalHasher, shape: &Shape3d) -> 
             for i in v.indices().iter().flatten() {
                 h.push_u32(*i);
             }
+            if !v.triangle_materials().is_empty() {
+                h.push_u32(u32::from_le_bytes(*b"MATI"));
+                h.push_u64(v.triangle_materials().len() as u64);
+                // Dropped degenerate triangles can change the mapping without
+                // changing the compact geometry or the material array.
+                for index in 0..v.indices().len() {
+                    h.push_u32(v.original_subshape_id(index as u32).ok_or(BAD)?);
+                }
+                for &material in v.triangle_materials() {
+                    h.push_u32(u32::from(material));
+                }
+            }
         }
     }
     Ok(())

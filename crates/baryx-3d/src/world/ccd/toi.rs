@@ -43,6 +43,8 @@ pub(super) struct SweepHit {
     pub(super) bounce: f32,
     pub(super) friction: f32,
     pub(super) tangent_speed: f32,
+    pub(super) surface_velocity: Vec3,
+    pub(super) scale: ContactMassScale3d,
     pub(super) target_version: u32,
     #[cfg(feature = "articulation")]
     pub(super) link: Option<ArticulationLinkId>,

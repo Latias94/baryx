@@ -42,6 +42,8 @@ pub(super) fn plane_patch(
             let b_pt = x - n * gap;
             if b_pt.is_finite() {
                 let pt = ManifoldPoint3d {
+                    subshape_a: 0,
+                    subshape_b: 0,
                     local_anchor_a: local(ta, x),
                     local_anchor_b: local(tb, b_pt),
                     point: x + (b_pt - x) * 0.5,

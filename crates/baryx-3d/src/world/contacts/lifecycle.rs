@@ -589,7 +589,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                         },
                                         self.s.passage.get(edit.shapes),
                                     ) {
-                                        Ok(e) if e.enabled => {}
+                                        Ok(e) if e.solves() => {}
                                         Ok(_) => return,
                                         Err(e) => {
                                             error = Some(e);

@@ -347,6 +347,31 @@ impl NarrowBlock {
                 return Err(PhysicsError::CapacityExceeded);
             }
             if count > 0 {
+                if !s.ids.compounds.0.is_empty() {
+                    for (side, sh) in [a, c].into_iter().enumerate() {
+                        if sh.data().shape.is_concave() {
+                            continue;
+                        }
+                        if let Some(child) = s
+                            .ids
+                            .compounds
+                            .0
+                            .iter()
+                            .filter(|b| b.handle.body == sh.owner)
+                            .find_map(|b| b.shapes.iter().position(|id| *id == Some(sh.id)))
+                        {
+                            for m in &mut self.manifolds[start..] {
+                                for p in m.points_mut() {
+                                    if side == 0 {
+                                        p.subshape_a = child as u32;
+                                    } else {
+                                        p.subshape_b = child as u32;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 for m in &self.manifolds[start..] {
                     for p in m.points() {
                         self.penetration = max_f32(self.penetration, -p.separation);
@@ -625,6 +650,32 @@ pub(super) fn flat_grid(
             )
         };
         let a = Vec3::new(center.x + corner.x, bounds.min.y, center.z + corner.z);
+        let (index, material) = match surface {
+            Shape3d::HeightField(grid) => {
+                let x = ((a.x / grid.scale().x) as u32).min(grid.cols() - 2);
+                let z = ((a.z / grid.scale().z) as u32).min(grid.rows() - 2);
+                (z * (grid.cols() - 1) + x, grid.cell_material(x, z))
+            }
+            Shape3d::Voxels(grid) => {
+                let [nx, ny, nz] = grid.dims();
+                let size = grid.voxel_size();
+                let x = ((a.x / size.x) as u32).min(nx - 1);
+                let y = ((a.y / size.y) as u32).min(ny - 1);
+                let z = ((a.z / size.z) as u32).min(nz - 1);
+                ((z * ny + y) * nx + x, grid.cell_material(x, y, z))
+            }
+            _ => return None,
+        };
+        if first {
+            p.subshape_a = index;
+        } else {
+            p.subshape_b = index;
+        }
+        let id = &mut m.subshape_materials[usize::from(!first)];
+        if i != 0 && *id != material {
+            return None;
+        }
+        *id = material;
         let b = corner - n * h.y;
         (p.local_anchor_a, p.local_anchor_b) = if first { (a, b) } else { (b, a) };
         p.point = t.p + b - n * (0.5 * gap);
@@ -821,7 +872,7 @@ pub(super) fn weld<P: WorldPos3>(
                         let Some((_, k)) = best else {
                             continue;
                         };
-                        (mesh.normals()[k], 0)
+                        (mesh.normals()[k], m.subshape_materials[1])
                     }
                     Shape3d::Voxels(grid) => {
                         let Some(surface) = grid.surface_at(m.points[point].local_anchor_b, local)

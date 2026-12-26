@@ -150,6 +150,7 @@ enum End {
 struct Row {
     cache: Impulse,
     ends: [End; 2],
+    scale: ContactMassScale3d,
     gap: f32,
     target: f32,
     incoming: f32,
@@ -336,6 +337,12 @@ impl<P: WorldPos3> Trees<P> {
         let c = &self.entries[entry_index].shapes[shape_index];
         (c.id, c.link, &c.desc)
     }
+    pub(super) fn collider_body(&self, shape: ShapeId) -> Option<BodyId> {
+        self.entries
+            .iter()
+            .find(|e| e.shapes.iter().any(|c| c.id == shape))
+            .map(|e| e.id.body())
+    }
     pub fn any_awake(&self) -> bool {
         self.entries.iter().any(|e| !e.sleeping)
     }
@@ -479,6 +486,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let i = t.index(id)?;
         t.clear_step();
         let entry = t.entries.remove(i);
+        self.s.sensors.retire(id.body(), None, &mut self.s.pending);
         for c in entry.shapes.iter() {
             t.shape_ids.free(c.id.index, !c.id.generation);
             t.cache.retain(|x| !x.key.0.contains(&c.id));

@@ -77,7 +77,7 @@ impl<'a> Instance<'a> {
             },
         }
     }
-    fn at(self, p: Vec3) -> End {
+    fn at(self, p: Vec3, scale: ContactMassScale3d, side: usize) -> End {
         let mut end = self.end;
         match &mut end {
             End::Link {
@@ -86,7 +86,23 @@ impl<'a> Instance<'a> {
                 *point += p;
                 *local_point = self.link_pose.q.inv_rotate(*point - self.link_pose.p);
             }
-            End::Body { arm, local_arm, .. } => {
+            End::Body {
+                arm,
+                local_arm,
+                mass,
+                inertia,
+                ..
+            } => {
+                if scale != ContactMassScale3d::default() {
+                    let mut rigid = Rigid {
+                        inv_mass: *mass,
+                        inv_i: *inertia,
+                        ..Default::default()
+                    };
+                    scale.apply(&mut rigid, side);
+                    *mass = rigid.inv_mass;
+                    *inertia = rigid.inv_i;
+                }
                 *arm += p;
                 *local_arm = self.body_rot.inv_rotate(*arm);
             }
@@ -165,6 +181,8 @@ struct Patches<'a> {
     passage: &'a mut Passage,
     pairs: usize,
     edits: &'a mut HookCache,
+    materials: &'a [Option<PhysicsMaterial3d>],
+    origin: DVec3,
 }
 impl Patches<'_> {
     fn pair(&mut self, a: Instance<'_>, b: Instance<'_>, area: Aabb3) -> Res {
@@ -245,13 +263,20 @@ impl Patches<'_> {
             .points()
             .iter()
             .fold(f32::INFINITY, |v, p| min_f32(v, p.separation));
-        let (friction, restitution) = hooks::combine_material_coeffs_ordered(
-            a.shape,
-            a.desc,
-            sqrt_f32(a.desc.friction),
-            b.shape,
-            b.desc,
-            sqrt_f32(b.desc.friction),
+        let effective = |slot: Instance<'_>, id: u16| {
+            self.materials
+                .get(usize::from(id))
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| PhysicsMaterial3d::shape(slot.desc))
+        };
+        let ma = effective(a, m.subshape_materials[0]);
+        let mb = effective(b, m.subshape_materials[1]);
+        let (friction, restitution) = hooks::combine_material_coeffs(
+            ma,
+            sqrt_f32(ma.friction),
+            mb,
+            sqrt_f32(mb.friction),
             self.policy.combiners,
         )?;
         let mut edit = SolverContact3d {
@@ -265,6 +290,15 @@ impl Patches<'_> {
             friction,
             restitution,
             tangent_velocity: a.desc.tangent_speed - b.desc.tangent_speed,
+            rolling_resistance: max_f32(ma.rolling_resistance, mb.rolling_resistance),
+            twist_resistance: max_f32(ma.twist_resistance, mb.twist_resistance),
+            subshapes: m.points.map(|p| [p.subshape_a, p.subshape_b]),
+            surface_motion: SurfaceMotion3d::default(),
+            mass_scale: ContactMassScale3d::default(),
+            disabled_points: 0,
+            point_count: m.point_count,
+            subshape_materials: m.subshape_materials,
+            mode: ContactResponseMode::Solve,
         };
         if let Some(h) = self.policy.hooks {
             edit = self.edits.apply_link(h, edit, sub as usize)?;
@@ -272,14 +306,26 @@ impl Patches<'_> {
         } else {
             edit.validate()?;
         }
-        if !edit.enabled {
+        if !edit.solves() {
             return Ok(());
         }
         let conveyor = build_orthonormal_basis(m.normal).0 * edit.tangent_velocity;
         self.rows
             .try_reserve(m.points().len())
             .map_err(|_| PhysicsError::CapacityExceeded)?;
-        for p in m.points() {
+        for (index, p) in m.points().iter().enumerate() {
+            if edit.disabled_points & (1 << index) != 0 {
+                continue;
+            }
+            let field = edit.surface_motion;
+            let conveyor = if field == SurfaceMotion3d::default() {
+                conveyor
+            } else {
+                conveyor
+                    + field.velocity(
+                        self.origin.sub_to_f32(field.reference_offset.to_dvec3()) + p.point,
+                    )
+            };
             self.rows.push(Row {
                 cache: Impulse {
                     key: Key(shapes, sub, p.feature_id),
@@ -289,7 +335,11 @@ impl Patches<'_> {
                     angular: Vec3::ZERO,
                     last_h: 0.,
                 },
-                ends: [a.at(p.point), b.at(p.point)],
+                ends: [
+                    a.at(p.point, edit.mass_scale, 0),
+                    b.at(p.point, edit.mass_scale, 1),
+                ],
+                scale: edit.mass_scale,
                 gap: p.separation,
                 target: 0.,
                 incoming: 0.,
@@ -299,8 +349,8 @@ impl Patches<'_> {
                 friction: edit.friction,
                 bounce: edit.restitution,
                 conveyor,
-                roll: max_f32(a.desc.rolling_resistance, b.desc.rolling_resistance),
-                spin: max_f32(a.desc.twist_resistance, b.desc.twist_resistance),
+                roll: edit.rolling_resistance,
+                spin: edit.twist_resistance,
                 hit: (a.desc.enable_hit_events || b.desc.enable_hit_events).then_some((bodies, 0.)),
             });
         }
@@ -522,9 +572,17 @@ impl<P: WorldPos3> Trees<P> {
                 }
             };
             let area = a.desc.shape.compute_aabb(a.pose);
+            patches.origin = e.origin.to_dvec3();
             patches.pair(a, b, Aabb3::new(area.min - pad, area.max + pad))?;
         }
         Ok(())
+    }
+    pub(in crate::world) fn append_hook_sensors(&self, out: &mut Vec<SensorEvent>) {
+        if self.rows_ready
+            && let Some(bounds) = self.bounds.as_deref()
+        {
+            bounds.edits.link_overlaps(out);
+        }
     }
     pub(in crate::world) fn pair_overlaps(&self, s: &State<P>, ids: [ShapeId; 2]) -> Res<bool> {
         let mut parts = [None; 2];
@@ -611,6 +669,8 @@ impl<P: WorldPos3> State<P> {
             passage: &mut passage,
             pairs: 0,
             edits: &mut edits,
+            materials: &self.materials,
+            origin: DVec3::ZERO,
         };
         let result = self.trees.gather(
             self,
@@ -659,6 +719,8 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut patches = Patches {
             policy,
             cfg: s.config,
+            materials: &s.materials,
+            origin: DVec3::ZERO,
             rows: &mut rows,
             passage: &mut passage,
             pairs: 0,
@@ -889,13 +951,22 @@ impl<P: WorldPos3> World3dCore<P> {
                             } else {
                                 other.data().tangent_speed - c.desc.tangent_speed
                             },
+                            rolling_resistance: 0.,
+                            twist_resistance: 0.,
+                            subshapes: [[0; 2]; 4],
+                            surface_motion: SurfaceMotion3d::default(),
+                            mass_scale: ContactMassScale3d::default(),
+                            disabled_points: 0,
+                            point_count: 1,
+                            subshape_materials: [0; 2],
+                            mode: ContactResponseMode::Solve,
                         };
                         h.modify_solver_contacts(&mut edit);
                         if let Err(err) = edit.validate() {
                             error = Some(err);
                             return;
                         }
-                        if !edit.enabled {
+                        if !edit.solves() {
                             return;
                         }
                     }

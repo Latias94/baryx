@@ -122,6 +122,17 @@ impl Row {
     fn relative<P: WorldPos3>(&self, v: &mut Velocities<'_, P>, angular: bool) -> Res<Vec3> {
         Ok(v.velocity(self.ends[0], angular)? - v.velocity(self.ends[1], angular)?)
     }
+    // Link responses are already reduced to a point or angular constraint.
+    // Rigid endpoints carry their scaled tensor and linear mass directly.
+    fn link_scale(&self, side: usize, angular: bool) -> f32 {
+        if matches!(self.ends[side], End::Body { .. }) {
+            1.
+        } else if angular {
+            self.scale.inv_inertia[side]
+        } else {
+            self.scale.inv_mass[side]
+        }
+    }
     fn inverse<P: WorldPos3>(&self, v: &mut Velocities<'_, P>, n: Vec3, angular: bool) -> Res<f32> {
         if let [
             End::Link {
@@ -140,13 +151,21 @@ impl Row {
             && ta == tb
         {
             let t = &mut v.entries[ta].tree;
-            return if angular {
+            let response = if angular {
                 t.paired_angular_response(la, lb, n)
             } else {
                 t.paired_impulse_response(la, pa, lb, pb, n)
-            };
+            }?;
+            return Ok(response * self.paired_scale(angular));
         }
-        Ok(v.inverse(self.ends[0], n, angular)? + v.inverse(self.ends[1], -n, angular)?)
+        Ok(
+            v.inverse(self.ends[0], n, angular)? * self.link_scale(0, angular)
+                + v.inverse(self.ends[1], -n, angular)? * self.link_scale(1, angular),
+        )
+    }
+    // Self-collision has a single internal impulse and must preserve momentum.
+    fn paired_scale(&self, angular: bool) -> f32 {
+        self.link_scale(0, angular) * 0.5 + self.link_scale(1, angular) * 0.5
     }
     fn apply<P: WorldPos3>(&self, v: &mut Velocities<'_, P>, p: Vec3, t: Vec3) -> Res {
         if p == Vec3::ZERO && t == Vec3::ZERO {
@@ -170,12 +189,23 @@ impl Row {
         {
             // Self-collision is internal to tree `ta`: equal-and-opposite impulses
             // at the same contact point preserve total tree momentum automatically.
-            return v.entries[ta]
-                .tree
-                .apply_contact_impulse((la, pa), Some((lb, pb)), p, t);
+            return v.entries[ta].tree.apply_contact_impulse(
+                (la, pa),
+                Some((lb, pb)),
+                p * self.paired_scale(false),
+                t * self.paired_scale(true),
+            );
         }
-        v.apply(self.ends[0], p, t)?;
-        v.apply(self.ends[1], -p, -t)
+        v.apply(
+            self.ends[0],
+            p * self.link_scale(0, false),
+            t * self.link_scale(0, true),
+        )?;
+        v.apply(
+            self.ends[1],
+            -p * self.link_scale(1, false),
+            -t * self.link_scale(1, true),
+        )
     }
     fn warm<P: WorldPos3>(&mut self, v: &mut Velocities<'_, P>, cfg: SolverConfig, h: f32) -> Res {
         let n = self.cache.n;

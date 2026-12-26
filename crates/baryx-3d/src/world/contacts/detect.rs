@@ -329,6 +329,28 @@ impl<P: WorldPos3> World3dCore<P> {
                     limit,
                 )?;
             }
+            // Hook sensors have no permanent sensor proxy. Recheck parked
+            // overlaps until separation or a change in hook policy.
+            if hooks.is_some() && !self.s.sets.sleeping_directory().is_empty() {
+                for e in &self.s.sensors.prev {
+                    #[cfg(feature = "articulation")]
+                    if e.sensor_shape.generation & 1 == 0 || e.visitor_shape.generation & 1 == 0 {
+                        continue;
+                    }
+                    if self.s.slot(e.sensor_body)?.set_index != SET_AWAKE
+                        && self.s.slot(e.visitor_body)?.set_index != SET_AWAKE
+                        && !self.s.shape(e.sensor_shape)?.data().is_sensor
+                    {
+                        b.candidates
+                            .push(PairKey::new(e.sensor_shape.index, e.visitor_shape.index));
+                    }
+                }
+                b.candidates.sort_unstable();
+                b.candidates.dedup();
+                if b.candidates.len() > limit {
+                    return Err(PhysicsError::CapacityExceeded);
+                }
+            }
             if !self.s.ids.planes.is_empty() {
                 for body in &self.s.sets.awake_set.sims {
                     self.s.plane_pairs(body, &mut b.candidates, limit)?;
@@ -457,7 +479,13 @@ impl<P: WorldPos3> World3dCore<P> {
             {
                 persistent = false;
             }
-            b.modified_contacts = hooks.is_some() || !s.passage.surfaces.is_empty();
+            s.sensors.next.clear();
+            #[cfg(feature = "articulation")]
+            if hooks.is_some() && s.trees.any_awake() {
+                s.trees.append_hook_sensors(&mut s.sensors.next);
+            }
+            b.modified_contacts =
+                hooks.is_some() || !s.passage.surfaces.is_empty() || !s.materials.is_empty();
             if b.modified_contacts {
                 persistent = false;
                 if n > b.overrides.len() {
@@ -526,7 +554,6 @@ impl<P: WorldPos3> World3dCore<P> {
                 s.links.sort_unstable_by_key(|j| j.id);
                 b.link_order.links_order_dirty = false;
             }
-            s.sensors.next.clear();
             s.sensors.passes.clear();
             if persistent {
                 let pairs = &mut s.contacts.pairs;

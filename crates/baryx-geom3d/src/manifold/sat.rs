@@ -470,6 +470,8 @@ fn box_face(
             return None;
         }
         out.insert(ManifoldPoint3d {
+            subshape_a: 0,
+            subshape_b: 0,
             local_anchor_a: local_a,
             local_anchor_b: local_b,
             point,

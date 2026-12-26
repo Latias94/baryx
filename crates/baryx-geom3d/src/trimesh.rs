@@ -23,6 +23,8 @@ pub struct TriMesh3d {
     back_face_mode: BackFaceMode,
     pub(crate) originals: Vec<u32>,
     pub(crate) ghosts: Vec<[Vec3; 3]>,
+    material_ids: Arc<[u16]>,
+    pub(crate) original_count: usize,
 }
 impl TriMesh3d {
     /// Validates all references, drops zero-area faces and bakes sorted edge adjacency.
@@ -68,6 +70,7 @@ impl TriMesh3d {
         {
             return Err(PhysicsError::DegenerateShape);
         }
+        let original_count = indices.len();
         let mut normals = Vec::new();
         let mut leaves = Vec::new();
         let mut originals = Vec::new();
@@ -226,6 +229,8 @@ impl TriMesh3d {
             bvh,
             accel,
             back_face_mode: BackFaceMode::CollideWithBackFaces,
+            material_ids: Arc::from([]),
+            original_count,
         })
     }
     /// Returns a shallow clone sharing cooked buffers with a different back-face policy.
@@ -242,11 +247,35 @@ impl TriMesh3d {
     pub fn original_subshape_id(&self, compacted_tri: u32) -> Option<u32> {
         self.originals.get(compacted_tri as usize).copied()
     }
+    /// Sets one material ID for each original input triangle.
+    pub fn with_triangle_materials(mut self, materials: Vec<u16>) -> Result<Self, PhysicsError> {
+        if materials.len() != self.original_count {
+            return Err(PhysicsError::DegenerateShape);
+        }
+        self.material_ids = Arc::from(materials);
+        Ok(self)
+    }
+    /// Returns the material for an original input triangle, or zero when absent.
+    pub fn triangle_material(&self, original_tri_id: u32) -> u16 {
+        self.material_ids
+            .get(original_tri_id as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+    /// Material IDs in original input order, or an empty slice when absent.
+    pub fn triangle_materials(&self) -> &[u16] {
+        &self.material_ids
+    }
+    pub(crate) fn copy_face_metadata(&mut self, source: &Self) {
+        self.originals.clone_from(&source.originals);
+        self.original_count = source.original_count;
+        self.material_ids.clone_from(&source.material_ids);
+    }
     /// Rebuild edge codes for the currently resident subset of a streamed halo.
     pub fn with_active_halo(&self, ghosts: Vec<[Vec3; 3]>) -> Result<Self, PhysicsError> {
         let mut mesh =
             Self::try_new_with_ghost_halo(self.vertices.clone(), self.indices.clone(), ghosts)?;
-        mesh.originals.clone_from(&self.originals);
+        mesh.copy_face_metadata(self);
         mesh.back_face_mode = self.back_face_mode;
         Ok(mesh)
     }

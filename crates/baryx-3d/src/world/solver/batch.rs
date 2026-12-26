@@ -234,6 +234,18 @@ pub(super) fn solve_contact_patches<
     let mut b = ContactBody::<S, C>::gather(s, body_b, y, pose);
     let h = h_col.read(s);
     for c in ::core::iter::once(&mut p.first).chain(&mut p.extra[..p.extra_len]) {
+        // Patches of the same pair can have independent response scales.
+        if c.scaled
+            && let Some(cols) = c.cold.as_deref()
+        {
+            a.scale_mass(
+                C::read(s, body_a),
+                cols.mass_scale[0].read(s),
+                cols.inertia_scale[0].read(s),
+            );
+            b.m = C::read(s, body_b)
+                .scaled(cols.mass_scale[1].read(s), cols.inertia_scale[1].read(s));
+        }
         if cold {
             if c.any_measure && step > 0 {
                 let n = c.normal.read(s);
@@ -312,6 +324,11 @@ pub(super) fn solve_contact_patches<
                 a = A::gather(s, body_a, x, pose);
                 b = ContactBody::<S, C>::gather(s, body_b, y, pose);
             }
+        }
+        if c.scaled && p.extra_len != 0 {
+            let one = X::splat(s, 1.);
+            a.scale_mass(C::read(s, body_a), one, one);
+            b.m = C::read(s, body_b);
         }
     }
     a.scatter(x, active, all_active);
@@ -845,6 +862,48 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             let soft = prep.soft[rate.steps as usize].ok_or(BAD)?[ground as usize];
             for (t, w) in s.contacts.warm(p).iter().enumerate() {
                 let m = broad.manifold(p.start + t);
+                let edit = CUSTOM.then(|| broad.modified(p.start + t));
+                let (mut a, mut b) = (a, b);
+                let (mut iso_a, mut iso_b) = (pa.iso_inv_i, pb.iso_inv_i);
+                let mut disabled = 0;
+                let (mut friction, mut restitution, mut speed) =
+                    (friction, restitution, da.tangent_speed - db.tangent_speed);
+                let (mut rolling, mut twist) = (
+                    max_f32(da.rolling_resistance, db.rolling_resistance),
+                    max_f32(da.twist_resistance, db.twist_resistance),
+                );
+                if let Some(edit) = edit {
+                    friction = edit.friction;
+                    restitution = edit.restitution;
+                    speed = edit.tangent_velocity;
+                    rolling = edit.rolling_resistance;
+                    twist = edit.twist_resistance;
+                    disabled = edit.disabled_points;
+                    let scale = edit.mass_scale;
+                    if scale != ContactMassScale3d::default() {
+                        scale.apply(&mut a, 0);
+                        scale.apply(&mut b, 1);
+                        finite(
+                            a.inv_mass.is_finite()
+                                && b.inv_mass.is_finite()
+                                && finite_tensor(a.inv_i)
+                                && finite_tensor(b.inv_i),
+                        )?;
+                        if iso_a >= 0. {
+                            iso_a = a.inv_i.xx;
+                        }
+                        if iso_b >= 0. {
+                            iso_b = b.inv_i.xx;
+                        }
+                    }
+                }
+                let second = matches!(da.shape.baked(), Shape3d::HalfSpace(_));
+                let apply_edit = |patch: &mut Patch<W>| -> Res {
+                    if let Some(edit) = edit {
+                        patch.apply_edit(i, edit, if second { bb } else { ba }, second)?;
+                    }
+                    Ok(())
+                };
                 let shapes = (da.shape.baked(), db.shape.baked());
                 let cap = matches!(
                     shapes,
@@ -882,7 +941,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                                 .all(|(i, p)| p.feature_id.0 & 0xffff00ff == 0x100f0 + i as u32));
                 let rad_a = rolling_skin_radius(shapes.0);
                 let rad_b = rolling_skin_radius(shapes.1);
-                if !CUSTOM
+                if disabled == 0
                     && p.count == 1
                     && (1..=4).contains(&m.point_count)
                     && id_a
@@ -892,12 +951,10 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     && restitution == 0.
                     && !da.enable_hit_events
                     && !db.enable_hit_events
-                    && da.rolling_resistance == 0.
-                    && db.rolling_resistance == 0.
+                    && rolling == 0.
                     && w_roll == Vec3::ZERO
-                    && da.twist_resistance == 0.
-                    && db.twist_resistance == 0.
-                    && da.tangent_speed == db.tangent_speed
+                    && twist == 0.
+                    && speed == 0.
                     && rad_a == 0.
                     && rad_b == 0.
                     && !matches!(
@@ -923,6 +980,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                         w_spin,
                         s.config.simd_mode,
                     );
+                    apply_edit(&mut data.first)?;
                     continue;
                 }
                 let mut c = Contact {
@@ -930,24 +988,17 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     measure: da.enable_hit_events || db.enable_hit_events,
                     friction,
                     restitution,
-                    rolling: max_f32(da.rolling_resistance, db.rolling_resistance),
-                    twist: max_f32(da.twist_resistance, db.twist_resistance),
-                    speed: da.tangent_speed - db.tangent_speed,
+                    rolling,
+                    twist,
+                    speed,
                     rad_a,
                     rad_b,
-                    paired,
-                    count: m.point_count as usize,
+                    paired: paired && disabled == 0,
                     tangent: w_slide,
                     roll: w_roll,
                     spin: w_spin,
                     ..Default::default()
                 };
-                if CUSTOM {
-                    let edit = broad.modified(p.start + t);
-                    c.friction = edit.friction;
-                    c.speed = edit.tangent_velocity;
-                    c.restitution = edit.restitution;
-                }
                 finite(c.friction.is_finite() && c.speed.is_finite())?;
                 let local = |d: &ShapeDesc3d, x: Vec3, center: Vec3, identity: bool| {
                     if identity {
@@ -956,15 +1007,20 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                         d.local_transform.p + d.local_transform.q.rotate(x) - center
                     }
                 };
-                for (l, v) in m.points().iter().enumerate() {
+                for (index, v) in m.points().iter().enumerate() {
+                    if disabled & (1 << index) != 0 {
+                        continue;
+                    }
+                    let l = c.count;
+                    c.count += 1;
                     c.points[l].local = [
                         local(da, v.local_anchor_a, ba.center, id_a),
                         local(db, v.local_anchor_b, bb.center, id_b),
                     ];
                     c.points[l].lambda = if warm_scale == 1.0 {
-                        w.lambda[l]
+                        w.lambda[index]
                     } else {
-                        flush_subnormal_f32(w.lambda[l] * warm_scale)
+                        flush_subnormal_f32(w.lambda[index] * warm_scale)
                     };
                 }
                 // Static planes have zero response. Measure the finite COM
@@ -991,8 +1047,8 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     base,
                     soft,
                     pa.is_static,
-                    pa.iso_inv_i,
-                    pb.iso_inv_i,
+                    iso_a,
+                    iso_b,
                     s.config.simd_mode,
                 );
                 if c.measure || c.restitution > 0.0 {
@@ -1021,6 +1077,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 if let View::Contact(p) = batch.data.view() {
                     if t == 0 {
                         p.first.pack(i, &c);
+                        apply_edit(&mut p.first)?;
                     } else {
                         while p.extra_len < t {
                             if p.extra.len() <= p.extra_len {
@@ -1031,6 +1088,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                             p.extra_len += 1;
                         }
                         p.extra[t - 1].pack(i, &c);
+                        apply_edit(&mut p.extra[t - 1])?;
                     }
                 }
             }

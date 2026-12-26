@@ -42,6 +42,8 @@ mod diff;
 pub use diff::*;
 mod hooks;
 pub use hooks::*;
+mod materials;
+pub use materials::*;
 mod inspect;
 pub use inspect::*;
 mod host;
@@ -191,6 +193,7 @@ struct State<P> {
     continuous: Vec<BodyId>,
     custom: custom::Custom,
     passage: hooks::Passage,
+    materials: Arc<Vec<Option<PhysicsMaterial3d>>>,
     chunks: Arc<Chunks>,
     paths: Arc<crate::path::PathRegistry>,
     queue: Vec<query::streaming::Operation>,

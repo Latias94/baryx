@@ -447,6 +447,7 @@ fn decode_state3<P: WorldPos3>(
         continuous,
         custom: Default::default(),
         passage: Default::default(),
+        materials: Arc::new(Vec::new()),
         chunks: Arc::new(Chunks {
             revision: 0,
             ids: chunk_ids,
@@ -641,6 +642,22 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         bindings::encode(w, &self.s)?;
         self.s.custom.encode(w, registry)?;
+        // Optional suffix leaves every material-free world byte-identical.
+        if !self.s.materials.is_empty() {
+            w.u32(u32::from_le_bytes(*b"MATL"))?;
+            w.u64(self.s.materials.iter().flatten().count() as u64)?;
+            for (id, m) in self.s.materials.iter().enumerate() {
+                if let Some(m) = m {
+                    w.u16(id as u16)?;
+                    for v in m.coefficients() {
+                        f32w(w, v)?;
+                    }
+                    w.u8(m.friction_rule as u8)?;
+                    w.u8(m.restitution_rule as u8)?;
+                    w.u64(m.user_data)?;
+                }
+            }
+        }
         let mut payload = Vec::new();
         append_section(&mut payload, META, 1, &meta)?;
         append_section(&mut payload, STATE, 2, &state)?;
@@ -743,6 +760,37 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         bindings::decode(r, &mut budget, &mut s)?;
         s.custom = custom::Custom::decode(r, &mut budget, registry, &s)?;
+        if r.remaining() != 0 {
+            if r.u32()? != u32::from_le_bytes(*b"MATL") {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            let count = records(r, usize::from(u16::MAX), 28)?;
+            if count == 0 {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            let mut previous = 0;
+            for _ in 0..count {
+                let id = r.u16()?;
+                if id <= previous {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                previous = id;
+                s.register_material(
+                    id,
+                    PhysicsMaterial3d {
+                        friction: f32r(r)?,
+                        restitution: f32r(r)?,
+                        rolling_resistance: f32r(r)?,
+                        twist_resistance: f32r(r)?,
+                        friction_rule: CoefficientCombineRule::from_u8(r.u8()?)
+                            .ok_or(PhysicsError::BinaryMalformed)?,
+                        restitution_rule: CoefficientCombineRule::from_u8(r.u8()?)
+                            .ok_or(PhysicsError::BinaryMalformed)?,
+                        user_data: r.u64()?,
+                    },
+                )?;
+            }
+        }
         if r.remaining() != 0 || caps != capabilities(&s, BinaryReader::new(ext).u32()? != 0) {
             return Err(PhysicsError::BinaryMalformed);
         }
@@ -753,13 +801,22 @@ impl<P: WorldPos3> World3dCore<P> {
             ..Self::new()
         };
         validate::restore(&mut staged, rollback_budget, limits)?;
+        let endpoint = |id: ShapeId| -> Res<(BodyId, bool)> {
+            #[cfg(feature = "articulation")]
+            if id.generation & 1 == 0 {
+                return Ok((staged.s.trees.collider_body(id).ok_or(BAD)?, false));
+            }
+            let shape = staged.s.shape(id)?;
+            Ok((shape.owner, shape.data().is_sensor))
+        };
         for e in &staged.s.sensors.prev {
-            let sensor = staged.s.shape(e.sensor_shape)?;
+            let (a, sensor) = endpoint(e.sensor_shape)?;
+            let (b, visitor) = endpoint(e.visitor_shape)?;
             check(
-                sensor.owner == e.sensor_body
-                    && sensor.data().is_sensor
-                    && staged.s.shape(e.visitor_shape)?.owner == e.visitor_body
-                    && e.sensor_body != e.visitor_body,
+                a == e.sensor_body
+                    && b == e.visitor_body
+                    && (sensor || (!visitor && e.sensor_shape < e.visitor_shape))
+                    && (a != b || a.generation & 1 == 0),
             )?;
         }
         outputs::decode(out, &mut staged, limits)?;

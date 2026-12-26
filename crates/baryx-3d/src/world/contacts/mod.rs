@@ -555,6 +555,8 @@ pub(super) fn sorted(a: BodyId, b: BodyId) -> (BodyId, BodyId) {
 pub struct ContactImpulse3d {
     /// Unit normal from the lower handle to the higher one.
     pub normal: Vec3,
+    /// Normal impulses in the original manifold slots. Disabled and unused slots are zero.
+    pub point_loads: [f32; 4],
     /// Total compressive impulse.
     pub load: f32,
     /// Coulomb-limited tangential impulse.
@@ -578,6 +580,7 @@ impl<P: WorldPos3> World3dCore<P> {
         Some(ContactImpulse3d {
             normal: w.normal,
             load: w.lambda.iter().sum(),
+            point_loads: w.lambda,
             friction: w.slide,
             rolling: w.roll,
             twist: w.spin,

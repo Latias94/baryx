@@ -21,6 +21,7 @@ pub(super) fn combine_material_coeffs_ordered(
     sqrt_fb: f32,
     combiners: MaterialCombiners,
 ) -> Res<(f32, f32)> {
+    let (a, b) = (PhysicsMaterial3d::shape(a), PhysicsMaterial3d::shape(b));
     if id_a <= id_b {
         combine_material_coeffs(a, sqrt_fa, b, sqrt_fb, combiners)
     } else {
@@ -28,10 +29,10 @@ pub(super) fn combine_material_coeffs_ordered(
     }
 }
 
-fn combine_material_coeffs(
-    a: &ShapeDesc3d,
+pub(super) fn combine_material_coeffs(
+    a: PhysicsMaterial3d,
     sqrt_fa: f32,
-    b: &ShapeDesc3d,
+    b: PhysicsMaterial3d,
     sqrt_fb: f32,
     combiners: MaterialCombiners,
 ) -> Res<(f32, f32)> {
@@ -40,17 +41,14 @@ fn combine_material_coeffs(
         finite(v.is_finite())?;
         check(v >= 0.0)?;
         v
-    } else if a.friction_combine_rule == CoefficientCombineRule::DEFAULT_FRICTION
-        && b.friction_combine_rule == CoefficientCombineRule::DEFAULT_FRICTION
+    } else if a.friction_rule == CoefficientCombineRule::DEFAULT_FRICTION
+        && b.friction_rule == CoefficientCombineRule::DEFAULT_FRICTION
     {
         let prod = sqrt_fa * sqrt_fb;
         if prod.is_finite() { prod } else { f32::MAX }
     } else {
-        let raw = CoefficientCombineRule::resolve_friction(
-            a.friction_combine_rule,
-            b.friction_combine_rule,
-        )
-        .combine(a.friction, b.friction);
+        let raw = CoefficientCombineRule::resolve_friction(a.friction_rule, b.friction_rule)
+            .combine(a.friction, b.friction);
         if raw.is_finite() {
             raw
         } else if raw.is_sign_positive() {
@@ -65,20 +63,96 @@ fn combine_material_coeffs(
         finite(v.is_finite())?;
         check((0.0..=1.0).contains(&v))?;
         v
-    } else if a.restitution_combine_rule == CoefficientCombineRule::DEFAULT_RESTITUTION
-        && b.restitution_combine_rule == CoefficientCombineRule::DEFAULT_RESTITUTION
+    } else if a.restitution_rule == CoefficientCombineRule::DEFAULT_RESTITUTION
+        && b.restitution_rule == CoefficientCombineRule::DEFAULT_RESTITUTION
     {
         max_f32(a.restitution, b.restitution)
     } else {
-        CoefficientCombineRule::resolve_restitution(
-            a.restitution_combine_rule,
-            b.restitution_combine_rule,
-        )
-        .combine(a.restitution, b.restitution)
+        CoefficientCombineRule::resolve_restitution(a.restitution_rule, b.restitution_rule)
+            .combine(a.restitution, b.restitution)
     };
     Ok((friction, restitution))
 }
 
+/// Linear and angular velocity of a contact surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SurfaceMotion3d {
+    /// Linear velocity in world space.
+    pub linear: Vec3,
+    /// Angular velocity in world space.
+    pub angular: Vec3,
+    /// World-space origin for the angular term, evaluated at the contact centre.
+    pub reference_offset: Vec3,
+}
+impl SurfaceMotion3d {
+    pub(super) fn velocity(self, offset: Vec3) -> Vec3 {
+        if self.angular == Vec3::ZERO {
+            self.linear
+        } else {
+            self.linear + self.angular.cross(offset)
+        }
+    }
+}
+/// Per-side inverse mass and inertia multipliers for one contact.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContactMassScale3d {
+    /// Inverse mass multipliers in canonical shape order.
+    pub inv_mass: [f32; 2],
+    /// Inverse inertia multipliers in canonical shape order.
+    pub inv_inertia: [f32; 2],
+}
+impl Default for ContactMassScale3d {
+    fn default() -> Self {
+        Self {
+            inv_mass: [1.0; 2],
+            inv_inertia: [1.0; 2],
+        }
+    }
+}
+impl ContactMassScale3d {
+    /// Constructs independent linear and angular response scales for A and B.
+    pub const fn new(
+        inv_mass_scale_a: f32,
+        inv_mass_scale_b: f32,
+        inv_inertia_scale_a: f32,
+        inv_inertia_scale_b: f32,
+    ) -> Self {
+        Self {
+            inv_mass: [inv_mass_scale_a, inv_mass_scale_b],
+            inv_inertia: [inv_inertia_scale_a, inv_inertia_scale_b],
+        }
+    }
+    pub(super) fn reversed(self) -> Self {
+        let [a, b] = self.inv_mass;
+        let [x, y] = self.inv_inertia;
+        Self {
+            inv_mass: [b, a],
+            inv_inertia: [y, x],
+        }
+    }
+    pub(super) fn apply(self, r: &mut Rigid, side: usize) {
+        r.inv_mass = r.inv_mass * self.inv_mass[side];
+        let k = self.inv_inertia[side];
+        let t = &mut r.inv_i;
+        t.xx *= k;
+        t.yy *= k;
+        t.zz *= k;
+        t.xy *= k;
+        t.xz *= k;
+        t.yz *= k;
+    }
+}
+/// Response applied after contact modification.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ContactResponseMode {
+    /// Resolve the contact with solver impulses.
+    #[default]
+    Solve,
+    /// Report overlap transitions without solver impulses.
+    Sensor,
+    /// Suppress the contact.
+    Ignore,
+}
 /// Solver material overrides for one contact patch. Geometry is read-only to the solver.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
@@ -106,8 +180,40 @@ pub struct SolverContact3d {
     pub tangent_velocity: f32,
     /// Disable this patch for the current solve.
     pub enabled: bool,
+    /// Effective rolling resistance length.
+    pub rolling_resistance: f32,
+    /// Effective twist resistance length.
+    pub twist_resistance: f32,
+    /// Sub-shape indices in canonical shape order, indexed by manifold point.
+    pub subshapes: [[u32; 2]; 4],
+    /// Target velocity of B relative to A, added to the legacy first-tangent speed.
+    pub surface_motion: SurfaceMotion3d,
+    /// Per-side inverse mass and inertia scaling. Each pair is ordered [A, B].
+    pub mass_scale: ContactMassScale3d,
+    /// Bit i disables point i. Only the low point_count bits are used.
+    pub disabled_points: u8,
+    /// Original number of points before masking, at most four.
+    pub point_count: u8,
+    /// Material IDs associated with the two sub-shapes.
+    pub subshape_materials: [u16; 2],
+    /// Requested contact response.
+    pub mode: ContactResponseMode,
 }
 impl SolverContact3d {
+    pub(super) fn sensor_event(&self) -> Option<SensorEvent> {
+        (self.enabled && self.mode == ContactResponseMode::Sensor).then_some(SensorEvent {
+            sensor_shape: self.shapes[0],
+            visitor_shape: self.shapes[1],
+            sensor_body: self.bodies[0],
+            visitor_body: self.bodies[1],
+            entered: true,
+        })
+    }
+    pub(super) fn solves(&self) -> bool {
+        self.enabled
+            && self.mode == ContactResponseMode::Solve
+            && (!self.disabled_points & ((1u8 << self.point_count.min(4)) - 1)) != 0
+    }
     /// Stable identity across disabled manifolds and rollback.
     pub fn contact_id(&self) -> [ShapeId; 2] {
         self.shapes
@@ -119,16 +225,28 @@ impl SolverContact3d {
         separation: f32,
         combiners: MaterialCombiners,
     ) -> Res<Self> {
+        Self::with_materials(a, b, normal, separation, combiners, [None; 2])
+    }
+    pub(super) fn with_materials(
+        a: &ShapeSlot3d,
+        b: &ShapeSlot3d,
+        normal: Vec3,
+        separation: f32,
+        combiners: MaterialCombiners,
+        materials: [Option<PhysicsMaterial3d>; 2],
+    ) -> Res<Self> {
         let (x, y) = (a.data(), b.data());
-        let (friction, restitution) = combine_material_coeffs_ordered(
-            a.id,
-            x,
-            a.sqrt_friction,
-            b.id,
-            y,
-            b.sqrt_friction,
-            combiners,
-        )?;
+        let effective = |slot: &ShapeSlot3d, m: Option<PhysicsMaterial3d>| match m {
+            Some(m) => (m, sqrt_f32(m.friction)),
+            None => (PhysicsMaterial3d::shape(slot.data()), slot.sqrt_friction),
+        };
+        let (ma, fa) = effective(a, materials[0]);
+        let (mb, fb) = effective(b, materials[1]);
+        let (friction, restitution) = if a.id <= b.id {
+            combine_material_coeffs(ma, fa, mb, fb, combiners)?
+        } else {
+            combine_material_coeffs(mb, fb, ma, fa, combiners)?
+        };
         Ok(Self {
             latch_state: 0,
             shapes: [a.id, b.id],
@@ -141,15 +259,42 @@ impl SolverContact3d {
             restitution,
             tangent_velocity: x.tangent_speed - y.tangent_speed,
             enabled: true,
+            rolling_resistance: max_f32(ma.rolling_resistance, mb.rolling_resistance),
+            twist_resistance: max_f32(ma.twist_resistance, mb.twist_resistance),
+            subshapes: [[0; 2]; 4],
+            surface_motion: SurfaceMotion3d::default(),
+            mass_scale: ContactMassScale3d::default(),
+            disabled_points: 0,
+            point_count: 1,
+            subshape_materials: [0; 2],
+            mode: ContactResponseMode::Solve,
         })
     }
     pub(super) fn validate(&self) -> Res {
+        let mut scales = self
+            .mass_scale
+            .inv_mass
+            .into_iter()
+            .chain(self.mass_scale.inv_inertia);
         finite(
             self.friction.is_finite()
                 && self.restitution.is_finite()
-                && self.tangent_velocity.is_finite(),
+                && self.tangent_velocity.is_finite()
+                && self.rolling_resistance.is_finite()
+                && self.twist_resistance.is_finite()
+                && self.surface_motion.linear.is_finite()
+                && self.surface_motion.angular.is_finite()
+                && self.surface_motion.reference_offset.is_finite()
+                && scales.clone().all(f32::is_finite),
         )?;
-        check(self.friction >= 0. && (0.0..=1.).contains(&self.restitution))
+        check(
+            scales.all(|scale| scale >= 0.)
+                && self.rolling_resistance >= 0.
+                && self.twist_resistance >= 0.
+                && self.friction >= 0.
+                && (0.0..=1.).contains(&self.restitution)
+                && self.point_count <= 4,
+        )
     }
 }
 /// Tier-two callbacks run serially in canonical pair and patch order before packing.
@@ -412,9 +557,19 @@ impl<P: WorldPos3> World3dCore<P> {
 }
 #[derive(Default)]
 pub(super) struct HookCache {
+    pub(super) swept_sensors: Vec<(f32, SensorEvent)>,
     edits: Vec<(([ShapeId; 2], usize), SolverContact3d)>,
 }
 impl HookCache {
+    #[cfg(feature = "articulation")]
+    pub(super) fn link_overlaps(&self, out: &mut Vec<SensorEvent>) {
+        out.extend(
+            self.edits
+                .iter()
+                .filter(|(_, edit)| edit.separation <= 0.)
+                .filter_map(|(_, edit)| edit.sensor_event()),
+        );
+    }
     #[cfg(feature = "articulation")]
     pub fn apply_link(
         &mut self,
@@ -431,6 +586,7 @@ impl HookCache {
     }
     pub fn clear(&mut self) {
         self.edits.clear();
+        self.swept_sensors.clear();
     }
     pub fn commit(&self, passage: &mut Passage) {
         for (_, edit) in &self.edits {
@@ -456,7 +612,9 @@ impl HookCache {
                 edit.latch_state = value;
                 let original = edit;
                 h.modify_solver_contacts(&mut edit);
-                edit.validate()?;
+                if !edit.enabled && edit.mode == ContactResponseMode::Solve {
+                    edit.mode = ContactResponseMode::Ignore;
+                }
                 #[cfg(feature = "articulation")]
                 {
                     edit.articulation_links = original.articulation_links;
@@ -465,6 +623,11 @@ impl HookCache {
                 edit.bodies = original.bodies;
                 edit.normal = original.normal;
                 edit.separation = original.separation;
+                edit.point_count = original.point_count;
+                edit.subshape_materials = original.subshape_materials;
+                edit.subshapes = original.subshapes;
+                edit.validate()?;
+                edit.disabled_points &= (1 << edit.point_count) - 1;
                 self.edits.insert(i, (key, edit));
                 Ok(edit)
             }
@@ -488,6 +651,7 @@ pub(super) fn modify<P: WorldPos3>(
         let (key, count) = hits[i];
         let (x, y) = key.shapes();
         let (a, b) = (s.by_index(x), s.by_index(y));
+        let mut overlap = None;
         let sensor = a.data().is_sensor || b.data().is_sensor;
         let mut latch = None;
         if !sensor {
@@ -522,7 +686,17 @@ pub(super) fn modify<P: WorldPos3>(
                 .points()
                 .iter()
                 .fold(f32::INFINITY, |x, p| min_f32(x, p.separation));
-            let mut edit = SolverContact3d::new(a, b, patch.normal, gap, combiners)?;
+            let mut edit = SolverContact3d::with_materials(
+                a,
+                b,
+                patch.normal,
+                gap,
+                combiners,
+                patch.subshape_materials.map(|id| s.material(id)),
+            )?;
+            edit.point_count = patch.point_count;
+            edit.subshape_materials = patch.subshape_materials;
+            edit.subshapes = patch.points.map(|p| [p.subshape_a, p.subshape_b]);
             if !sensor && let Some(h) = hooks {
                 edit = cache.apply(
                     h,
@@ -532,13 +706,19 @@ pub(super) fn modify<P: WorldPos3>(
                 )?;
                 update = Some(edit.latch_state);
             }
-            if edit.enabled {
+            if edit.solves() {
                 patches[write] = patch;
                 overrides.push(edit);
                 write += 1;
+            } else if gap <= 0.
+                && let Some(event) = edit.sensor_event()
+            {
+                overlap = Some(event);
             }
         }
-
+        if let Some(event) = overlap {
+            s.sensors.next.push(event);
+        }
         if let Some((id, body, child)) = latch
             && s.overlaps(id, child)?
         {
