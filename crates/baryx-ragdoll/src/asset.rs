@@ -377,7 +377,7 @@ impl RagdollAsset3d {
         let mut asset = (*self.0).clone();
         asset.priorities = compute_constraint_priorities(&asset.bones, base_priority)?;
         let mut order: Vec<usize> = (1..asset.bones.len()).collect();
-        order.sort_by(|&a, &b| {
+        order.sort_unstable_by(|&a, &b| {
             asset.priorities[b]
                 .cmp(&asset.priorities[a])
                 .then_with(|| asset.depths[a].cmp(&asset.depths[b]))
@@ -629,7 +629,7 @@ fn compute_additional_creation_order(
 ) -> Vec<usize> {
     let mut order: Vec<usize> = (0..additional.len()).collect();
     if prioritized {
-        order.sort_by(|&a, &b| {
+        order.sort_unstable_by(|&a, &b| {
             let ja = additional[a];
             let jb = additional[b];
             let pa = priorities[ja.bone_a].min(priorities[ja.bone_b]);

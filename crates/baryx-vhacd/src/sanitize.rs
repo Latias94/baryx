@@ -106,11 +106,11 @@ fn canonical_vec3(v: Vec3) -> Vec3 {
 
 #[inline]
 fn floor_to_i64(x: f64) -> i64 {
-    const LIMIT: f64 = 4.5e15;
+    const MAX_SAFE_INT_COORD: f64 = 4.5e15;
     if !x.is_finite() {
         return 0;
     }
-    let clamped = clamp_f64(x, -LIMIT, LIMIT);
+    let clamped = clamp_f64(x, -MAX_SAFE_INT_COORD, MAX_SAFE_INT_COORD);
     let i = clamped as i64;
     if (i as f64) > clamped { i - 1 } else { i }
 }
