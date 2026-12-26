@@ -541,6 +541,7 @@ impl<P: WorldPos3> World3dCore<P> {
             stash_spare_ids(&mut self.spare_ids, self.s.ids.clone());
         }
         snap.s.copy_to(&mut self.s, &mut self.pools);
+        self.awake_sleep_eligible_count = None;
         self.broad.contact_index.reset();
         if reindex {
             self.cold_scans += 1;

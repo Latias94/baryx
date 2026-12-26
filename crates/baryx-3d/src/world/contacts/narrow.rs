@@ -17,6 +17,7 @@ pub(super) struct NarrowBlock {
     pub(super) seams: Vec<(ShapeId, ShapeId, usize, bool)>,
     pub(super) manifolds: Vec<Manifold3d>,
     pub(super) mesh: Vec<Manifold3d>,
+    pub(super) mesh_scratch: geom::manifold::MeshContactScratch3d,
     // Slots follow the canonical block keys, regardless of worker assignment.
     pub(super) triangle_cache: Vec<Option<([ShapeId; 2], geom::trimesh::MeshCandidateCache3d)>>,
     pub(super) hits: Vec<(PairKey, usize)>,
@@ -217,7 +218,7 @@ impl NarrowBlock {
                         *saved = ids;
                         *cache = Default::default();
                     }
-                    geom::manifold::visit_cached_trimesh_3d(
+                    geom::manifold::visit_cached_trimesh_3d_with_scratch(
                         other,
                         query,
                         mesh,
@@ -225,6 +226,7 @@ impl NarrowBlock {
                         limit,
                         mode,
                         cache,
+                        &mut self.mesh_scratch,
                         |m| self.manifolds.push(if flip { m.flip() } else { m }),
                     );
                 }

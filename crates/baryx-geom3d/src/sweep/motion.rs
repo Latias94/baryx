@@ -181,6 +181,16 @@ impl<'a> Motion<'a> {
             options,
         })
     }
+    fn rotation_at(&self, angle: f32, t: f64) -> (Quat, Vec3) {
+        if angle == 0. || t == 0. {
+            return (self.start.q, self.arm);
+        }
+        let dq = Quat::from_axis_angle(
+            self.angular.normalize_or_zero(),
+            (f64::from(angle) * t) as f32,
+        );
+        ((dq * self.start.q).normalize(), dq.rotate(self.arm))
+    }
     pub(super) fn bounds(&self) -> Aabb3 {
         if self.target_angular != Vec3::ZERO {
             // A rotating target can expose any of its faces to this path.
@@ -190,22 +200,45 @@ impl<'a> Motion<'a> {
         let q = self.target.q.conjugate();
         let start = (wide(self.start.p) - self.target_position) - wide(self.arm);
         let end = start + (wide(self.d) * (self.end as f64));
-        let extra = Vec3::splat(self.options.extra_convex_radius);
-        let bounds = if self.angular == Vec3::ZERO {
-            let b = self.shape.compute_aabb(Transform3 {
-                p: Vec3::ZERO,
-                q: q * self.start.q,
-            });
-            Aabb3::new(b.min - extra, b.max + extra)
+        let angle = self.angular.length();
+        let phi = f64::from(angle) * f64::from(self.end);
+        let radius = f64::from(self.radius);
+        // Each material point follows a sinusoid plus linear pivot motion.
+        // Its second derivative in unit time is bounded by phi^2 R, so the
+        // chord error is at most phi^2 R / 8. For a short arc the circular
+        // segment also fits within R of its chord. Pivot casts already include
+        // the arm length in self.radius, and we rotate it at both endpoints.
+        let rotating = self.angular != Vec3::ZERO;
+        let spherical = rotating && phi >= core::f64::consts::PI;
+        let sagitta = if rotating && !spherical {
+            min_f64(radius, phi * phi * 0.125 * radius + f64::from(EPS))
         } else {
-            let e = Vec3::splat(self.radius);
-            Aabb3::new(-e, e)
+            0.
+        };
+        let endpoint = |rotation, arm| {
+            if spherical {
+                let e = Vec3::splat(self.radius);
+                return Aabb3::new(-e, e);
+            }
+            let b = self.shape.compute_aabb(Transform3 {
+                p: q.rotate(arm),
+                q: q * rotation,
+            });
+            let extra = Vec3::splat(self.options.extra_convex_radius);
+            Aabb3::new(b.min - extra, b.max + extra)
+        };
+        let first = endpoint(self.start.q, self.arm);
+        let last = if rotating && !spherical {
+            let (rotation, arm) = self.rotation_at(angle, f64::from(self.end));
+            endpoint(rotation, arm)
+        } else {
+            first
         };
         let mut swept = Aabb3::EMPTY;
-        for v in [start, end] {
-            let center = crate::precision::rotate(q, v);
+        for (v, bounds) in [(start, first), (end, last)] {
+            let center = rotate(q, v);
             let scale = v.x.abs() + v.y.abs() + v.z.abs() + self.radius as f64;
-            let pad = EPS as f64 + 16. * f32::EPSILON as f64 * scale;
+            let pad = sagitta + EPS as f64 + 16. * f32::EPSILON as f64 * scale;
             let e = DVec3::new(pad, pad, pad);
             swept = swept.union(crate::precision::outward(
                 (center + wide(bounds.min)) - e,
@@ -389,22 +422,19 @@ impl<'a> Motion<'a> {
         let end = self.end as f64;
         let mut time = 0.0_f64;
         let mut last = None;
+        // Preserve the last-safe-pose contract of axial box-on-box casts.
+        // A spin about the translation axis can change the tied face witnesses
+        // without changing their height. Keep the original step budget for
+        // these casts, while still rejecting provably separated intervals.
+        let axial_boxes = matches!(self.shape, Shape3d::Box(_))
+            && matches!(solid, Some(Shape3d::Box(_)))
+            && self.d != Vec3::ZERO
+            && wide(self.angular).cross(motion) == DVec3::ZERO;
+        let mut endpoint = None;
         for _ in 0..self.iterations {
-            let mut shift = motion * time;
-            let mut arm = self.arm;
-            let mut qa = Transform3 {
-                p: Vec3::ZERO,
-                ..self.start
-            };
-            if angle > 0. && time > 0. {
-                let dq = Quat::from_axis_angle(
-                    self.angular.normalize_or_zero(),
-                    (angle as f64 * time) as f32,
-                );
-                qa.q = (dq * qa.q).normalize();
-                arm = dq.rotate(self.arm);
-                shift += wide(arm) - wide(self.arm);
-            }
+            let (q, arm) = self.rotation_at(angle, time);
+            let qa = Transform3 { p: Vec3::ZERO, q };
+            let shift = motion * time + (wide(arm) - wide(self.arm));
             let mut relative = offset - shift;
             let mut target_q = self.target.q;
             if target_angle > 0. && time > 0. {
@@ -421,15 +451,16 @@ impl<'a> Motion<'a> {
                 q: target_q,
             };
             // Keep the moving origins separate from the rotated support points.
-            let plane = |n: Vec3| {
+            let support_plane = |n: Vec3, q: Quat, relative: DVec3| {
                 let axis = wide(n);
-                let near = wide(qa.q.rotate(a.support(qa.q.inv_rotate(-n))));
+                let near = wide(q.rotate(a.support(q.inv_rotate(-n))));
                 let far = wide(tb.q.rotate(b.support(tb.q.inv_rotate(n))));
                 let len = (1. + axis.length_squared()) * 0.5;
                 let lower = ((near - far) - relative).dot(axis)
                     - (a.radius() as f64 + b.radius() as f64) * len;
                 (lower, narrow(near), narrow(far + relative))
             };
+            let plane = |n| support_plane(n, qa.q, relative);
             let (delta, core_a, core_b) = cast_core(&a, qa, b, tb)?;
             let mut gap = delta.length() - a.radius() - b.radius();
             if !gap.is_finite() {
@@ -632,10 +663,40 @@ impl<'a> Motion<'a> {
             }
             last = Some(hit);
             let lower = plane(n).0;
-            if unresolved || lower <= 0. {
+            if lower <= 0. {
                 break;
             }
-            let speed = spin * (1. + wide(n).length_squared()) * 0.5 - motion.dot(wide(n));
+            let axis = wide(n);
+            let projected = if target_angle == 0. && angle > 0. {
+                let omega = wide(self.angular);
+                let transverse = omega.cross(axis).length() / omega.length();
+                // Fix n for the whole interval. Both endpoint support minima
+                // bound every point, even if the minimizing support switches.
+                let (q_end, relative_end) = *endpoint.get_or_insert_with(|| {
+                    let (q, arm) = self.rotation_at(angle, end);
+                    let shift = motion * end + (wide(arm) - wide(self.arm));
+                    (q, offset - shift)
+                });
+                let lower_end = support_plane(n, q_end, relative_end).0;
+                let phi = f64::from(angle) * (end - time);
+                let radius = f64::from(self.radius) + f64::from(self.arm.length());
+                let sagitta = phi * phi * 0.125 * radius * min_f64(transverse, 1.)
+                    + 16. * f64::from(f32::EPSILON) * (radius + 1.);
+                if min_f64(lower, lower_end) - sagitta > f64::from(EPS) {
+                    return None;
+                }
+                if axial_boxes {
+                    spin * (1. + axis.length_squared()) * 0.5
+                } else {
+                    spin * transverse
+                }
+            } else {
+                spin * (1. + axis.length_squared()) * 0.5
+            };
+            if unresolved {
+                break;
+            }
+            let speed = projected - motion.dot(axis);
             if speed <= 0. || time >= end || lower > (end - time) * speed + EPS as f64 {
                 return None;
             }
@@ -646,5 +707,63 @@ impl<'a> Motion<'a> {
             time = next;
         }
         last
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Box3d, Sphere3d};
+
+    #[test]
+    fn short_arc_separation_is_certified_in_one_iteration() {
+        let shape = Shape3d::Box(Box3d::try_new(Vec3::new(0.18, 0.65, 0.18)).unwrap());
+        let ground = Shape3d::Box(Box3d::try_new(Vec3::new(2., 0.1, 2.)).unwrap());
+        let cast = Motion::new(
+            &shape,
+            Transform3 {
+                p: Vec3::Y * 0.754,
+                ..Transform3::IDENTITY
+            },
+            Vec3::ZERO,
+            Vec3::Z * 0.01,
+            Transform3::IDENTITY,
+            1.,
+            1,
+            SimdMode::Scalar4,
+        )
+        .unwrap();
+        let bounds = cast.bounds();
+        assert!(bounds.min.y > 0.1 && bounds.max.x < 0.19);
+        cast.visit(&ground, |hit| panic!("separated arc returned {hit:?}"));
+    }
+
+    #[test]
+    fn eccentric_arc_keeps_interior_hits_with_clear_endpoints() {
+        let shape = Shape3d::Sphere(Sphere3d::try_new(0.1).unwrap());
+        let arm = Quat::from_axis_angle(Vec3::Z, -0.6).rotate(-Vec3::Y);
+        let mut cast = Motion::new(
+            &shape,
+            Transform3 {
+                p: Vec3::Y * 1.04 + arm,
+                ..Transform3::IDENTITY
+            },
+            Vec3::ZERO,
+            Vec3::Z * 1.2,
+            Transform3::IDENTITY,
+            1.,
+            128,
+            SimdMode::Scalar4,
+        )
+        .unwrap();
+        cast.arm = arm;
+        cast.radius += arm.length();
+        assert!(cast.bounds().min.y <= -0.06);
+        let ground = Shape3d::Box(Box3d::try_new(Vec3::new(2., 0.01, 2.)).unwrap());
+        let mut result = None;
+        cast.visit(&ground, |hit| result = Some(hit));
+        let hit = result.unwrap();
+        assert_eq!(hit.status, ShapeCastStatus::Hit);
+        assert!(hit.fraction > 0. && hit.fraction < 0.5);
     }
 }

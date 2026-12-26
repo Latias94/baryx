@@ -15,9 +15,9 @@ mod tests;
 
 pub(crate) use capsule::segment_point;
 pub use mesh::{
-    collide_shape_trimesh_3d, collide_surface_3d, collide_surface_3d_with_options,
-    visit_cached_trimesh_3d, visit_contact_patches_3d, visit_oriented_patches_3d,
-    visit_oriented_patches_3d_with_options,
+    MeshContactScratch3d, collide_shape_trimesh_3d, collide_surface_3d,
+    collide_surface_3d_with_options, visit_cached_trimesh_3d, visit_cached_trimesh_3d_with_scratch,
+    visit_contact_patches_3d, visit_oriented_patches_3d, visit_oriented_patches_3d_with_options,
 };
 pub(crate) use triangle::triangle_patch_with_options;
 pub use types::{FeatureId3d, Manifold3d, ManifoldPoint3d};
@@ -142,11 +142,22 @@ pub fn collide_shapes_3d_with_options(
     }
     if b.is_concave() {
         let mut result = Manifold3d::default();
-        visit_clustered_with_options(a, ta, b, tb, limit, mode, options, None, |m| {
-            if m.depth() < result.depth() {
-                result = m
-            }
-        });
+        visit_clustered_with_options(
+            a,
+            ta,
+            b,
+            tb,
+            limit,
+            mode,
+            options,
+            None,
+            &mut MeshContactScratch3d::default(),
+            |m| {
+                if m.depth() < result.depth() {
+                    result = m
+                }
+            },
+        );
         return result;
     }
     if a.is_concave() {

@@ -99,6 +99,11 @@ impl<P: WorldPos3> World3dCore<P> {
                     let index = self.s.continuous.partition_point(|&id| id < b.id);
                     self.s.continuous.insert(index, b.id);
                 }
+                if Self::sleep_eligible(s)
+                    && let Some(count) = &mut self.awake_sleep_eligible_count
+                {
+                    *count += 1;
+                }
                 self.s.sets.awake_set.push(i, b, state)
             }
         };
@@ -115,6 +120,11 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.islands.remove_body(id.index);
                 if let Ok(k) = self.s.continuous.binary_search(&id) {
                     self.s.continuous.remove(k);
+                }
+                if Self::sleep_eligible(s)
+                    && let Some(count) = &mut self.awake_sleep_eligible_count
+                {
+                    *count -= 1;
                 }
                 self.s.sets.awake_set.swap_remove(i)
             }

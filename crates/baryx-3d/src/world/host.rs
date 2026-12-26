@@ -189,11 +189,22 @@ impl<P: WorldPos3> World3dCore<P> {
         self.dynamic_slot(id)?;
         self.preflight_body(id)?;
         let s = self.movable(id)?;
-        self.slot_mut(id.index)?.set_flags(if enabled {
+        let slot = self.slot_mut(id.index)?;
+        slot.set_flags(if enabled {
             s.flags() | flag
         } else {
             s.flags() & !flag
         });
+        let after = Self::sleep_eligible(*slot);
+        if after != Self::sleep_eligible(s)
+            && let Some(count) = &mut self.awake_sleep_eligible_count
+        {
+            if after {
+                *count += 1;
+            } else {
+                *count -= 1;
+            }
+        }
         Ok(())
     }
     /// Toggle automatic sleep and wake the connected island.

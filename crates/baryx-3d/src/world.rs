@@ -320,6 +320,8 @@ pub struct World3dCore<P: WorldPos3> {
     awake: DynamicBvh4_3d,
     inactive: DynamicBvh4_3d,
     broad: Broad,
+    // Derived from awake slots. A decoded world starts with an unbuilt count.
+    awake_sleep_eligible_count: Option<usize>,
     finalized: Vec<Option<Finalized<P>>>,
     islands: PersistentIslandGraph,
     events: StepEvents,
@@ -363,6 +365,7 @@ impl<P: WorldPos3> Default for World3dCore<P> {
             awake: DynamicBvh4_3d::new(0.04),
             inactive: Default::default(),
             broad: Default::default(),
+            awake_sleep_eligible_count: None,
             finalized: Vec::new(),
             islands: Default::default(),
             events: Default::default(),

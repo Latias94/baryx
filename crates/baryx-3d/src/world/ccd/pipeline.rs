@@ -271,6 +271,65 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
 
+    // The ordinary CCD stage cleared moving targets and initialized solid_time.
+    // Keep the tick-start scene immutable until all searches and responses finish.
+    pub(in crate::world) fn stage_static_sweeps(
+        &mut self,
+        filter: &dyn PureParallelContactFilter,
+        scheduler: &dyn TaskScheduler,
+        dt: f32,
+    ) -> Res {
+        debug_assert!(self.s.continuous.is_empty());
+        debug_assert!(self.s.passage.surfaces.is_empty());
+        let scratch = &mut self.broad.ccd;
+        let scene = SweepScene {
+            s: &self.s,
+            solver: &self.solver,
+            inactive: self.inactive.committed(),
+            awake: self.awake.committed(),
+            moving: &scratch.moving,
+            versions: &[],
+            cutoffs: &[],
+            finals: &[],
+            suppressed: &self.broad.suppressed,
+            filter,
+            combiners: self.combiners,
+        };
+        let awake = &self.s.sets.awake_set;
+        let len = awake.sims.len();
+        scratch.states.resize(len, BodyState3d::default());
+        scratch.static_impacts.resize(len, Ok([None; 2]));
+        for_each_dense_indexed(
+            &mut scratch.states,
+            &mut scratch.solid_time,
+            &mut scratch.static_impacts,
+            TaskKind::FinalizeBodies,
+            scheduler,
+            |base, states, times, results| {
+                for (k, ((v, time), result)) in
+                    states.iter_mut().zip(times).zip(results).enumerate()
+                {
+                    let i = base + k;
+                    *v = awake.states[i];
+                    *result = scene.sweep_static(&awake.sims[i], v, time, dt);
+                }
+            },
+        )?;
+        // Publish the first and optional sliding impact together in awake order.
+        for result in &scratch.static_impacts {
+            for impact in (*result)?.into_iter().flatten() {
+                self.s.contacts.impact(
+                    &mut self.broad.contact_index,
+                    self.s.slots.len(),
+                    impact,
+                    &mut self.events,
+                );
+            }
+        }
+        ::core::mem::swap(&mut self.s.sets.awake_set.states, &mut scratch.states);
+        Ok(())
+    }
+
     pub(in crate::world) fn stage_sweeps(
         &mut self,
         filter: &dyn PureParallelContactFilter,

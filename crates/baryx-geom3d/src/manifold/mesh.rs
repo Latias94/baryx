@@ -35,6 +35,7 @@ pub fn collide_shape_trimesh_3d(
         simd_mode,
         ShapeQueryOptions3d::default(),
         None,
+        &mut MeshContactScratch3d::default(),
         |m| out.push(m),
     )
 }
@@ -86,6 +87,7 @@ pub fn collide_surface_3d_with_options(
         mode,
         options,
         None,
+        &mut MeshContactScratch3d::default(),
         |m| out.push(m),
     );
 }
@@ -102,6 +104,39 @@ pub fn visit_cached_trimesh_3d(
     cache: &mut MeshCandidateCache3d,
     emit: impl FnMut(Manifold3d),
 ) {
+    visit_cached_trimesh_3d_with_scratch(
+        a,
+        ta,
+        mesh,
+        tb,
+        limit,
+        mode,
+        cache,
+        &mut MeshContactScratch3d::default(),
+        emit,
+    );
+}
+
+/// Reusable contact reduction buffers. Only the current visit's prefixes are live.
+#[derive(Default)]
+pub struct MeshContactScratch3d {
+    clusters: [ContactCluster; 8],
+    faces: [SurfaceTriangle; 12],
+}
+
+/// Visit cached mesh patches using caller-owned reduction and welding buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn visit_cached_trimesh_3d_with_scratch(
+    a: &Shape3d,
+    ta: Transform3,
+    mesh: &TriMesh3d,
+    tb: Transform3,
+    limit: f32,
+    mode: SimdMode,
+    cache: &mut MeshCandidateCache3d,
+    scratch: &mut MeshContactScratch3d,
+    emit: impl FnMut(Manifold3d),
+) {
     visit_clustered_with_options(
         a.baked(),
         ta,
@@ -111,6 +146,7 @@ pub fn visit_cached_trimesh_3d(
         mode,
         ShapeQueryOptions3d::default(),
         Some(cache),
+        scratch,
         emit,
     );
 }
@@ -325,23 +361,17 @@ impl Default for ContactCluster {
     }
 }
 impl ContactCluster {
-    fn from_manifold(m: Manifold3d) -> Self {
-        let mut c = Self {
-            normal: m.normal,
-            min_sep: m.depth(),
-            points: [ManifoldPoint3d::default(); 32],
-            count: 0,
-        };
-        for &p in m.points() {
-            c.push_point(p);
-        }
-        c
+    fn reset(&mut self, m: Manifold3d) {
+        self.normal = m.normal;
+        self.min_sep = m.depth();
+        self.count = m.point_count;
+        self.points[..self.count as usize].copy_from_slice(m.points());
     }
     fn push_point(&mut self, p: ManifoldPoint3d) {
         self.min_sep = min_f32(self.min_sep, p.separation);
         let c = self.count as usize;
         if c == self.points.len() {
-            let kept = reduce_cluster_points(&mut self.points, c, self.normal);
+            let kept = reduce_cluster_points(&mut self.points[..c], c, self.normal);
             self.count = kept as u8;
         }
         self.points[self.count as usize] = p;
@@ -368,7 +398,7 @@ impl ContactCluster {
             m.points[0] = self.points[best];
             return m;
         }
-        let kept = reduce_cluster_points(&mut self.points, c, self.normal);
+        let kept = reduce_cluster_points(&mut self.points[..c], c, self.normal);
         m.point_count = kept as u8;
         m.points[..kept].copy_from_slice(&self.points[..kept]);
         m
@@ -385,6 +415,7 @@ pub(super) fn visit_clustered_with_options(
     mode: SimdMode,
     options: ShapeQueryOptions3d,
     cache: Option<&mut MeshCandidateCache3d>,
+    scratch: &mut MeshContactScratch3d,
     mut visit: impl FnMut(Manifold3d),
 ) {
     let extra = options.extra_convex_radius;
@@ -409,7 +440,7 @@ pub(super) fn visit_clustered_with_options(
     };
     let bounds = a.compute_aabb(relative);
     let pad = Vec3::splat(limit + extra);
-    let mut clusters = [ContactCluster::default(); 8];
+    let MeshContactScratch3d { clusters, faces } = scratch;
     let mut len = 0usize;
     let query = Aabb3::new(bounds.min - pad, bounds.max + pad);
     let triangles = mesh.mesh();
@@ -473,12 +504,12 @@ pub(super) fn visit_clustered_with_options(
                 old.push_point(point);
             }
         } else if len < 8 {
-            clusters[len] = ContactCluster::from_manifold(m);
+            clusters[len].reset(m);
             len += 1;
         } else {
             let sector = octant(m.normal);
             let mut counts = [0; 8];
-            for c in &clusters {
+            for c in clusters.iter() {
                 counts[octant(c.normal) as usize] += 1;
             }
             let mut replace = None;
@@ -493,21 +524,21 @@ pub(super) fn visit_clustered_with_options(
             if let Some(j) = replace
                 && (counts[sector as usize] == 0 || m.depth() < shallow)
             {
-                clusters[j] = ContactCluster::from_manifold(m);
+                clusters[j].reset(m);
             }
         }
     };
     if let (Some(mesh), Some(b)) = (triangles, &prepared) {
         // Buffer a small neighborhood for welding. Overflow streams the
         // entire original sequence through SAT, including the saved prefix.
-        let mut faces = [SurfaceTriangle::default(); 12];
+
         let mut count = 0;
         mesh.visit_packets(query, mode, true, cache, |face| {
             if count < faces.len() {
                 faces[count] = face;
             } else {
                 if count == faces.len() {
-                    for &f in &faces {
+                    for &f in faces.iter() {
                         collect(f);
                     }
                 }
@@ -517,7 +548,7 @@ pub(super) fn visit_clustered_with_options(
         });
         if let Some(group) = faces.get(..count) {
             if let Some(patch) = b.welded_face(group, query, at, bt, limit, one_sided) {
-                clusters[0] = ContactCluster::from_manifold(patch);
+                clusters[0].reset(patch);
                 len = 1;
             } else {
                 for &f in group {
@@ -543,5 +574,65 @@ pub(super) fn visit_clustered_with_options(
             }
         }
         visit(m.translated(origin))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mesh_scratch_ignores_poisoned_tails() {
+        let mesh = TriMesh3d::try_new(
+            alloc::vec![-Vec3::X - Vec3::Z, Vec3::Z, Vec3::X - Vec3::Z],
+            alloc::vec![[0, 1, 2]],
+        )
+        .unwrap();
+        let mut scratch = MeshContactScratch3d::default();
+        let mut cache = MeshCandidateCache3d::default();
+        for shape in [
+            Shape3d::Box(crate::Box3d::try_new(Vec3::splat(0.35)).unwrap()),
+            Shape3d::Sphere(crate::Sphere3d::try_new(0.35).unwrap()),
+        ] {
+            let pose = Transform3 {
+                p: Vec3::Y * 0.32,
+                ..Transform3::IDENTITY
+            };
+            let visit = |scratch: &mut MeshContactScratch3d, cache: &mut MeshCandidateCache3d| {
+                let mut out = Vec::new();
+                visit_cached_trimesh_3d_with_scratch(
+                    &shape,
+                    pose,
+                    &mesh,
+                    Transform3::IDENTITY,
+                    0.01,
+                    SimdMode::Scalar4,
+                    cache,
+                    scratch,
+                    |m| out.push(m),
+                );
+                out
+            };
+            let expected = visit(&mut MeshContactScratch3d::default(), &mut cache);
+            assert!(!expected.is_empty());
+            let poison = Vec3::splat(f32::NAN);
+            for c in &mut scratch.clusters {
+                c.count = 32;
+                c.normal = poison;
+                c.min_sep = f32::NEG_INFINITY;
+                for p in &mut c.points {
+                    p.point = poison;
+                    p.normal_impulse = 42.;
+                    p.separation = f32::NAN;
+                }
+            }
+            for f in &mut scratch.faces {
+                f.vertices = [poison; 3];
+                f.normal = poison;
+                f.id = u32::MAX;
+            }
+            assert_eq!(visit(&mut scratch, &mut cache), expected);
+            assert!(scratch.clusters[0].points[31].separation.is_nan());
+        }
     }
 }

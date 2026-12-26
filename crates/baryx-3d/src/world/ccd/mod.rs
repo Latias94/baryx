@@ -34,6 +34,8 @@ pub(super) struct CcdScratch {
     moving: MovingShapes,
     states: Vec<BodyState3d>,
     hits: Vec<Res<Option<SweepHit>>>,
+    // Same dense indices as the finalize proxies. A tangent recast can add a second impact.
+    static_impacts: Vec<Res<[Option<CcdImpact>; 2]>>,
     order: BinaryHeap<Reverse<SweepOrder>>,
     clamped: Vec<bool>,
     solid_time: Vec<f32>,
@@ -152,6 +154,7 @@ impl CcdScratch {
     pub(super) fn reserve(&mut self, bodies: usize, shapes: usize) -> Res {
         reserve(&mut self.states, bodies)?;
         reserve(&mut self.hits, bodies)?;
+        reserve(&mut self.static_impacts, bodies)?;
         reserve(&mut self.clamped, bodies)?;
         reserve(&mut self.solid_time, bodies)?;
         reserve(&mut self.versions, bodies)?;

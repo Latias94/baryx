@@ -1,6 +1,40 @@
 use super::*;
 
 impl<P: WorldPos3> SweepScene<'_, P> {
+    pub(super) fn sweep_static(
+        &self,
+        b: &BodySim3d<P>,
+        v: &mut BodyState3d,
+        cutoff: &mut f32,
+        dt: f32,
+    ) -> Res<[Option<CcdImpact>; 2]> {
+        let mut impacts = [None; 2];
+        let slot = self.s.slot(b.id)?;
+        debug_assert_eq!(slot.flags() & body_flags::IS_BULLET, 0);
+        let Some(head) = b.head else {
+            return Ok(impacts);
+        };
+        let sh = self.s.shape(head)?;
+        if sh.next.is_none()
+            && !World3dCore::needs_sweep(b, v, slot, sh.data(), self.solver, self.s.config, dt)
+        {
+            return Ok(impacts);
+        }
+        let Some(hit) = self.search(b, v, slot, None, None)? else {
+            return Ok(impacts);
+        };
+        *cutoff = hit.time;
+        impacts[0] = hit.resolve(self.s, b, v, None)?;
+        if hit.carry != Vec3::ZERO && hit.time < 1. {
+            if let Some(stop) = self.search(b, v, slot, None, Some(&hit))? {
+                impacts[1] = stop.resolve(self.s, b, v, None)?;
+            } else {
+                v.delta_pos += hit.carry;
+            }
+        }
+        Ok(impacts)
+    }
+
     pub(super) fn search(
         &self,
         b: &BodySim3d<P>,
