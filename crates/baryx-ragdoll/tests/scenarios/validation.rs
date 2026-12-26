@@ -154,8 +154,11 @@ fn rotated_inertia_and_inverse_must_both_survive_world_flush() {
             PhysicsError::InvalidParameter,
         ),
         (
+            // Wave E3 preserves valid normal inverse inertias down to `f32::MIN_POSITIVE`;
+            // `density = 5e22` keeps `mass = 4e32` and `I ≈ 2.67e38` finite while
+            // yielding `1/I ≈ 3.75e-39 < f32::MIN_POSITIVE`, which flushes to 0.
             Shape3d::Box(Box3d::try_new(Vec3::splat(1000.0)).unwrap()),
-            1e10,
+            5e22,
             PhysicsError::InvalidParameter,
         ),
     ] {

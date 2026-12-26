@@ -1740,11 +1740,16 @@ impl<S: Simd> Sweep<S> {
     fn update_relax(&self, v: X<S>, d: X<S>, m: X<S>, old: X<S>) -> X<S> {
         let s = self.h.0;
         let z = X::splat(s, 0.);
-        // A separated witness can unload an existing impulse, but cannot
-        // gain a new compressive load by predicting the next step.
-        let separated = d.gt(X::splat(s, 1e-6));
-        let next = (old - m * (v + (d / self.h).when(separated, z))).max(z);
-        next.min(old).when(separated, next).when(m.gt(z), z).flush()
+        // A touching witness (`d <= 0`) or one engaged in Push that stopped within
+        // f32 integration roundoff (`old > 0 && d <= 1e-4`) resolves remaining
+        // closing speed cleanly without bias. A genuinely separated airborne witness
+        // may unload stale load but never gains new compressive impulse mid-air.
+        let engaged = s.mask_or(
+            s.mask_not(d.gt(z)),
+            s.mask_and(old.gt(z), s.mask_not(d.gt(X::splat(s, 1e-4)))),
+        );
+        let next = (old - m * (v + (d / self.h).when(s.mask_not(engaged), z))).max(z);
+        next.when(engaged, next.min(old)).when(m.gt(z), z).flush()
     }
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
@@ -1770,7 +1775,11 @@ impl<S: Simd> Sweep<S> {
         let d = gap.at(x, y);
         let spec = d.gt(z);
         let bias = if relax {
-            z
+            let engaged = s.mask_or(
+                s.mask_not(spec),
+                s.mask_and(old.gt(z), s.mask_not(d.gt(X::splat(s, 1e-4)))),
+            );
+            (d / self.h).when(s.mask_not(engaged), z)
         } else {
             (d / self.h).when(spec, (d * self.rate).max(self.limit))
         };
@@ -2413,9 +2422,19 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
                     );
                     let [mut l0, mut l1] = normal_block(s, xx, cross, yy, r, t);
                     if relax {
-                        let tol = X::splat(s, 1e-6);
-                        l0 = l0.min(lambda[k]).when(gap.at(x0, y0).gt(tol), l0);
-                        l1 = l1.min(lambda[k + 1]).when(gap.at(x1, y1).gt(tol), l1);
+                        let tol = X::splat(s, 1e-4);
+                        let d0 = gap.at(x0, y0);
+                        let d1 = gap.at(x1, y1);
+                        let engaged0 = s.mask_or(
+                            s.mask_not(d0.gt(z)),
+                            s.mask_and(lambda[k].gt(z), s.mask_not(d0.gt(tol))),
+                        );
+                        let engaged1 = s.mask_or(
+                            s.mask_not(d1.gt(z)),
+                            s.mask_and(lambda[k + 1].gt(z), s.mask_not(d1.gt(tol))),
+                        );
+                        l0 = l0.when(engaged0, l0.min(lambda[k]));
+                        l1 = l1.when(engaged1, l1.min(lambda[k + 1]));
                     }
                     let u = (l0 - lambda[k]).when(block, z);
                     let v = (l1 - lambda[k + 1]).when(block, z);
@@ -2467,7 +2486,11 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
     {
         for (k, l) in lambda.iter().enumerate().take(count) {
             let (x, y) = c.points[k].arms(s);
-            let separated = gap.at(x, y).gt(X::splat(s, 1e-6));
+            let d = gap.at(x, y);
+            let separated = s.mask_or(
+                d.gt(X::splat(s, 1e-4)),
+                s.mask_and(d.gt(z), s.mask_not(l.gt(z))),
+            );
             compression = compression + z.when(separated, *l);
             let inc = cold.incoming[k].read(s);
             let eligible = z.when(separated, inc).lanes::<W>();

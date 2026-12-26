@@ -1490,6 +1490,30 @@ impl Work {
 #[derive(Default)]
 pub(crate) struct EmptyLinks(Arc<Vec<Link>>);
 
+#[derive(Default)]
+struct LimitSolverScratch {
+    active_links: Vec<usize>,
+    col_base: Vec<usize>,
+    link_slot: Vec<usize>,
+    basis: Vec<[f64; 3]>,
+    acc_tau: Vec<[f64; 3]>,
+}
+
+impl LimitSolverScratch {
+    fn reserve_for(&mut self, links: &[Link]) {
+        let n = links.len();
+        let active_cap = n.saturating_sub(1);
+        let dofs: usize = links.iter().skip(1).map(|l| l.n).sum();
+        self.active_links.clear();
+        self.active_links.reserve(active_cap);
+        self.col_base.resize(n, usize::MAX);
+        self.link_slot.resize(n, usize::MAX);
+        self.basis.clear();
+        self.basis.reserve(dofs.saturating_mul(active_cap));
+        self.acc_tau.resize(n, [0.0; 3]);
+    }
+}
+
 /// Dense, parent-before-child tree. State and scratch capacity grow only on insertion.
 /// Mutations build a candidate state and commit only after successful validation.
 pub struct ArticulationTree {
@@ -1502,6 +1526,7 @@ pub struct ArticulationTree {
     ab_cache: Vec<CachedAbLink>,
     ab_cache_valid: bool,
     limit_rows: Vec<LimitRow>,
+    limit_scratch: LimitSolverScratch,
     targets: Vec<Option<Drive>>,
     checkpoint: Vec<State>,
     pub(crate) soft_limits: Vec<ArticulationSoftLimit>,
@@ -1533,6 +1558,7 @@ impl ArticulationTree {
         self.ab_cache_valid = false;
         self.limit_rows.clear();
         self.limit_rows.reserve(n.saturating_sub(1) * 5);
+        self.limit_scratch.reserve_for(&self.links);
         self.targets.resize(n.saturating_sub(1), None);
         if self.soft_limits.len() != n {
             self.soft_limits.resize(n, ArticulationSoftLimit::HARD);
@@ -1587,6 +1613,7 @@ impl ArticulationTree {
             ab_cache: vec![CachedAbLink::default()],
             ab_cache_valid: false,
             limit_rows: Vec::new(),
+            limit_scratch: LimitSolverScratch::default(),
             targets: Vec::new(),
             checkpoint: vec![state],
             soft_limits: vec![ArticulationSoftLimit::HARD],
@@ -1674,6 +1701,7 @@ impl ArticulationTree {
         self.ab_cache_valid = false;
         self.limit_rows.clear();
         self.limit_rows.reserve(i * 5);
+        self.limit_scratch.reserve_for(&self.links);
         self.targets.push(None);
         self.checkpoint.push(state);
         self.soft_limits.push(ArticulationSoftLimit::HARD);
@@ -2280,23 +2308,76 @@ impl ArticulationTree {
         }
         if !resume {
             Self::build_ab_cache_for(&self.links, &self.next, &mut self.ab_cache)?;
+            let n = self.links.len();
+            self.limit_scratch.active_links.clear();
+            self.limit_scratch.col_base.resize(n, usize::MAX);
+            self.limit_scratch.col_base.fill(usize::MAX);
+            self.limit_scratch.link_slot.resize(n, usize::MAX);
+            self.limit_scratch.link_slot.fill(usize::MAX);
+            for row in &self.limit_rows {
+                if self.limit_scratch.link_slot[row.link] == usize::MAX {
+                    let slot = self.limit_scratch.active_links.len();
+                    self.limit_scratch.link_slot[row.link] = slot;
+                    self.limit_scratch.active_links.push(row.link);
+                }
+            }
+            let mut total_cols = 0usize;
+            for &link in &self.limit_scratch.active_links {
+                self.limit_scratch.col_base[link] = total_cols;
+                total_cols += self.links[link].n;
+            }
+            let active_count = self.limit_scratch.active_links.len();
+            self.limit_scratch
+                .basis
+                .resize(total_cols * active_count, [0.0; 3]);
+            for a_idx in 0..active_count {
+                let link = self.limit_scratch.active_links[a_idx];
+                let base = self.limit_scratch.col_base[link];
+                let dof = self.links[link].n;
+                for (j, &axis) in AXES.iter().enumerate().take(dof) {
+                    self.row_response(link, rates(axis))?;
+                    let col_start = (base + j) * active_count;
+                    for (other_slot, &other_link) in
+                        self.limit_scratch.active_links.iter().enumerate()
+                    {
+                        let q = self.work[other_link].qdd;
+                        self.limit_scratch.basis[col_start + other_slot] = [q[0], q[1], q[2]];
+                    }
+                }
+            }
             for idx in 0..self.limit_rows.len() {
                 let row = self.limit_rows[idx];
+                let link = row.link;
+                let base = self.limit_scratch.col_base[link];
+                let slot = self.limit_scratch.link_slot[link];
+                let dof = self.links[link].n;
                 if row.axis != ZERO {
-                    self.row_response(row.link, row.axis)?;
-                    self.limit_rows[idx].k[0][0] = dot(row.axis, self.work[row.link].qdd);
+                    let mut resp = [0.0; 3];
+                    for j in 0..dof {
+                        let aj = row.axis[j];
+                        if aj != 0.0 {
+                            let q = self.limit_scratch.basis[(base + j) * active_count + slot];
+                            resp[0] += q[0] * aj;
+                            resp[1] += q[1] * aj;
+                            resp[2] += q[2] * aj;
+                        }
+                    }
+                    self.limit_rows[idx].k[0][0] =
+                        row.axis[0] * resp[0] + row.axis[1] * resp[1] + row.axis[2] * resp[2];
                 } else {
                     for (j, axis) in AXES.into_iter().enumerate() {
-                        self.row_response(row.link, rates(axis))?;
-                        let mut col = self.work[row.link].qdd;
+                        let mut col = self.limit_scratch.basis[(base + j) * active_count + slot];
                         // Complete the null space of locked directions. The
                         // added block never acts on a feasible friction rate.
                         if row.compliance == 0. {
-                            for n in locks(self.links[row.link].joint, self.next[row.link].joint) {
-                                add_scaled(&mut col, rates(n), axis.dot(n) as f64);
+                            for n_axis in locks(self.links[link].joint, self.next[link].joint) {
+                                let d = axis.dot(n_axis) as f64;
+                                col[0] += n_axis.x as f64 * d;
+                                col[1] += n_axis.y as f64 * d;
+                                col[2] += n_axis.z as f64 * d;
                             }
                         }
-                        self.limit_rows[idx].k[j].copy_from_slice(&col[..3]);
+                        self.limit_rows[idx].k[j] = col;
                     }
                 }
             }
@@ -2305,7 +2386,13 @@ impl ArticulationTree {
         for i in 1..self.links.len() {
             self.work[i].c = rates(self.next[i].joint.velocity);
         }
+        self.limit_scratch
+            .acc_tau
+            .resize(self.links.len(), [0.0; 3]);
+        self.limit_scratch.acc_tau.fill([0.0; 3]);
+        let active_count = self.limit_scratch.active_links.len();
         let mut converged = false;
+        let mut any_impulse = false;
         for _ in 0..256 {
             let mut residual = 0.;
             for idx in 0..self.limit_rows.len() {
@@ -2316,9 +2403,29 @@ impl ArticulationTree {
                 if delta == ZERO {
                     continue;
                 }
-                self.row_response(link, delta)?;
-                for w in &mut self.work {
-                    add_scaled(&mut w.c, w.qdd, 1.);
+                any_impulse = true;
+                let acc = &mut self.limit_scratch.acc_tau[link];
+                acc[0] += delta[0];
+                acc[1] += delta[1];
+                acc[2] += delta[2];
+                let base = self.limit_scratch.col_base[link];
+                let dof = self.links[link].n;
+                for j in 0..dof {
+                    let dj = delta[j];
+                    if dj == 0.0 {
+                        continue;
+                    }
+                    let col = &self.limit_scratch.basis
+                        [(base + j) * active_count..(base + j + 1) * active_count];
+                    for (other_slot, &other_link) in
+                        self.limit_scratch.active_links.iter().enumerate()
+                    {
+                        let q = col[other_slot];
+                        let c = &mut self.work[other_link].c;
+                        c[0] += q[0] * dj;
+                        c[1] += q[1] * dj;
+                        c[2] += q[2] * dj;
+                    }
                 }
             }
             if residual <= 1e-9 {
@@ -2328,6 +2435,26 @@ impl ArticulationTree {
         }
         if !converged {
             return Err(INVALID);
+        }
+        if any_impulse {
+            for (i, w) in self.work.iter_mut().enumerate() {
+                w.p = ZERO;
+                w.passive_tau = if i > 0 {
+                    let t = self.limit_scratch.acc_tau[i];
+                    [t[0], t[1], t[2], 0., 0., 0.]
+                } else {
+                    ZERO
+                };
+            }
+            Self::solve_rhs_cached(&self.links, &self.next, &self.ab_cache, &mut self.work)?;
+            let qdd0 = self.work[0].qdd;
+            self.work[0].c = self.next[0].v.wide();
+            add_scaled(&mut self.work[0].c, qdd0, 1.);
+            for i in 1..self.links.len() {
+                let qdd = self.work[i].qdd;
+                self.work[i].c = rates(self.next[i].joint.velocity);
+                add_scaled(&mut self.work[i].c, qdd, 1.);
+            }
         }
         self.next[0].v = narrow(self.work[0].c)?;
         for i in 1..self.links.len() {
@@ -2871,6 +2998,11 @@ impl Clone for ArticulationTree {
             ab_cache: vec![CachedAbLink::default(); n],
             ab_cache_valid: false,
             limit_rows: Vec::with_capacity(n.saturating_sub(1) * 5),
+            limit_scratch: {
+                let mut scratch = LimitSolverScratch::default();
+                scratch.reserve_for(&self.links);
+                scratch
+            },
             targets: vec![None; n - 1],
             soft_limits: self.soft_limits.clone(),
             gravity_compensation: self.gravity_compensation,
@@ -2901,6 +3033,7 @@ impl Clone for ArticulationTree {
         self.ab_cache_valid = false;
         self.limit_rows.clear();
         self.limit_rows.reserve(n.saturating_sub(1) * 5);
+        self.limit_scratch.reserve_for(&self.links);
         self.targets.resize(n - 1, None);
         self.soft_limits.clone_from(&src.soft_limits);
         self.gravity_compensation = src.gravity_compensation;
@@ -2938,6 +3071,7 @@ impl ArticulationTree {
         self.ab_cache_valid = false;
         self.limit_rows.clear();
         self.limit_rows.reserve(n.saturating_sub(1) * 5);
+        self.limit_scratch.reserve_for(&self.links);
         self.targets.resize(n.saturating_sub(1), None);
         self.soft_limits.clone_from(&src.soft_limits);
         self.gravity_compensation = src.gravity_compensation;
