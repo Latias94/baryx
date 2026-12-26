@@ -49,13 +49,28 @@ impl CompoundChild2d {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Default)]
+struct Node {
+    bounds: Aabb2,
+    // An off-center core can cancel its child's translation in the local
+    // bounds. Keep its magnitude for rounding errors in pose composition.
+    max_offset: f64,
+}
+impl Node {
+    fn union(self, other: Self) -> Self {
+        Self {
+            bounds: self.bounds.union(other.bounds),
+            max_offset: baryx_foundation::math::max_f64(self.max_offset, other.max_offset),
+        }
+    }
+}
 /// Editable finite compound with a complete binary AABB hierarchy keyed by slot.
 /// Leaf edits refit only the ancestor path, except when doubling capacity.
 #[derive(Clone, Debug, Default)]
 pub struct MutableCompoundShape2d {
     ids: IdPool,
     children: Vec<Option<CompoundChild2d>>,
-    bounds: Vec<Aabb2>,
+    nodes: Vec<Node>,
     allow_surfaces: bool,
 }
 impl MutableCompoundShape2d {
@@ -90,6 +105,23 @@ impl MutableCompoundShape2d {
             ))
         })
     }
+    pub(crate) fn root_bounds(&self) -> Aabb2 {
+        self.nodes.get(1).map_or(Aabb2::EMPTY, |node| node.bounds)
+    }
+    pub(crate) fn pose_padding(&self, t: Transform2) -> f64 {
+        if t == Transform2::IDENTITY || self.child_count() == 0 {
+            return 0.;
+        }
+        let root = self.root_bounds();
+        let extent = root.min.abs().max(root.max.abs());
+        let size = f64::from(extent.x) + f64::from(extent.y);
+        let translation = f64::from(t.p.x.abs()) + f64::from(t.p.y.abs());
+        let scale_error = (wide(Vec2::new(t.q.cos, t.q.sin)).norm2() - 1.).abs();
+        // The composed origin and rotation each round in f32. A non-unit
+        // rotation also scales core coordinates but not the disk radius.
+        8. * f64::from(f32::EPSILON) * (self.nodes[1].max_offset + size + translation)
+            + scale_error * size
+    }
     pub(crate) fn visit_bounds(
         &self,
         region: Aabb2,
@@ -97,10 +129,10 @@ impl MutableCompoundShape2d {
     ) -> bool {
         // Walk the complete binary tree in ascending slot order. On a miss,
         // climb past completed right branches rather than scanning their leaves.
-        let base = self.bounds.len() / 2;
+        let base = self.nodes.len() / 2;
         let mut k = 1;
-        while k < self.bounds.len() {
-            if self.bounds[k].intersects(region) {
+        while k < self.nodes.len() {
+            if self.nodes[k].bounds.intersects(region) {
                 if k < base {
                     k *= 2;
                     continue;
@@ -121,23 +153,26 @@ impl MutableCompoundShape2d {
         }
         false
     }
-    fn refit(&mut self, i: usize, a: Aabb2) {
-        let mut k = self.bounds.len() / 2 + i;
-        self.bounds[k] = a;
+    fn refit(&mut self, i: usize, a: Node) {
+        let mut k = self.nodes.len() / 2 + i;
+        self.nodes[k] = a;
         while k > 1 {
             k /= 2;
-            self.bounds[k] = self.bounds[2 * k].union(self.bounds[2 * k + 1]);
+            self.nodes[k] = self.nodes[2 * k].union(self.nodes[2 * k + 1]);
         }
     }
-    fn bounds_for(shape: &Shape2d, t: Transform2) -> Result<Aabb2, PhysicsError> {
+    fn bounds_for(shape: &Shape2d, t: Transform2) -> Result<Node, PhysicsError> {
         if !valid_tf(t) {
             return Err(PhysicsError::InvalidParameter);
         }
-        let a = shape.compute_aabb(t);
+        let a = crate::distance::query_bounds(shape, t);
         if !a.min.is_finite() || !a.max.is_finite() || !a.intersects(a) {
             return Err(PhysicsError::NonFinite);
         }
-        Ok(a)
+        Ok(Node {
+            bounds: a,
+            max_offset: f64::from(t.p.x.abs()) + f64::from(t.p.y.abs()),
+        })
     }
     /// Adds a child with the default material and filter.
     pub fn add_child(
@@ -176,19 +211,19 @@ impl MutableCompoundShape2d {
         }
         let a = Self::bounds_for(&c.shape, c.local_transform)?;
         let i = self.ids.next_slot();
-        let old = self.bounds.len() / 2;
+        let old = self.nodes.len() / 2;
         if i >= old {
             let size = old
                 .max(1)
                 .checked_mul(if old == 0 { 2 } else { 4 })
                 .ok_or(PhysicsError::CapacityExceeded)?;
-            self.bounds
-                .try_reserve(size - self.bounds.len())
+            self.nodes
+                .try_reserve(size - self.nodes.len())
                 .map_err(|_| PhysicsError::CapacityExceeded)?;
-            self.bounds.resize(size, Aabb2::EMPTY);
-            self.bounds.copy_within(old..old * 2, size / 2);
+            self.nodes.resize(size, Node::default());
+            self.nodes.copy_within(old..old * 2, size / 2);
             for k in (1..size / 2).rev() {
-                self.bounds[k] = self.bounds[2 * k].union(self.bounds[2 * k + 1]);
+                self.nodes[k] = self.nodes[2 * k].union(self.nodes[2 * k + 1]);
             }
         }
         self.children
@@ -207,7 +242,7 @@ impl MutableCompoundShape2d {
         if !self.ids.free(id.index, id.generation) {
             return Err(PhysicsError::InvalidHandle);
         }
-        self.refit(id.index as usize, Aabb2::EMPTY);
+        self.refit(id.index as usize, Node::default());
         self.children[id.index as usize]
             .take()
             .ok_or(PhysicsError::InvalidHandle)
@@ -235,7 +270,7 @@ impl MutableCompoundShape2d {
             return Aabb2::EMPTY;
         }
         if tf.q == baryx_foundation::math::Rot2::IDENTITY {
-            return Aabb2::from_f64_offset(self.bounds[1], tf.p.into());
+            return Aabb2::from_f64_offset(self.root_bounds(), tf.p.into());
         }
         self.children().fold(Aabb2::EMPTY, |a, (_, c)| {
             a.union(c.shape.compute_aabb(Transform2 {

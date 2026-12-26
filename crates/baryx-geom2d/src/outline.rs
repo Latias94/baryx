@@ -1,12 +1,12 @@
 //! Deterministic local arc tessellation and world-space clipping.
 use crate::{
     ShapeParts2d,
-    precision::{Vector64, wide},
+    precision::{Vector64, outward, wide},
     spatial::{slab, valid_box},
     sweep::{Core, valid},
 };
 use alloc::vec::Vec;
-use baryx_foundation::math::{Aabb2, Rot2, Transform2, Vec2, atan2};
+use baryx_foundation::math::{Aabb2, DVec2, Rot2, Transform2, Vec2, atan2};
 use core::f32::consts::TAU;
 
 /// Controls discretization of circular surfaces.
@@ -88,16 +88,34 @@ pub(crate) fn emit(
     }
 }
 pub(crate) fn local_box(t: Transform2, r: Aabb2) -> Aabb2 {
-    [
-        r.min,
-        r.max,
-        Vec2::new(r.min.x, r.max.y),
-        Vec2::new(r.max.x, r.min.y),
-    ]
-    .into_iter()
-    .fold(Aabb2::EMPTY, |b, v| {
-        let q = t.q.inv_rotate(v - t.p);
-        b.union(Aabb2::new(q, q))
+    local_bounds(
+        t,
+        [
+            r.min,
+            r.max,
+            Vec2::new(r.min.x, r.max.y),
+            Vec2::new(r.max.x, r.min.y),
+        ]
+        .map(wide),
+    )
+}
+
+// Invert the actual rotation matrix, including its small deviation from unit
+// length. Allow for rounding in the forward f32 multiply/add and translation:
+// one world ULP can be many local ULPs after subtracting a large translation.
+pub(crate) fn local_bounds(t: Transform2, points: impl IntoIterator<Item = DVec2>) -> Aabb2 {
+    let (c, s) = (f64::from(t.q.cos), f64::from(t.q.sin));
+    let inv = 1. / (c * c + s * s);
+    points.into_iter().fold(Aabb2::EMPTY, |b, p| {
+        let d = p.sub(wide(t.p));
+        let x = (c * d.x + s * d.y) * inv;
+        let y = (c * d.y - s * d.x) * inv;
+        let eps = f64::from(f32::EPSILON);
+        let rotation = 2. * eps * (d.x.abs() + d.y.abs());
+        let dx = rotation + eps * (c.abs() * p.x.abs() + s.abs() * p.y.abs());
+        let dy = rotation + eps * (s.abs() * p.x.abs() + c.abs() * p.y.abs());
+        let q = DVec2::new(x, y);
+        b.union(outward(q, q, dx, dy))
     })
 }
 impl<S: ShapeParts2d> Outline2d for S {

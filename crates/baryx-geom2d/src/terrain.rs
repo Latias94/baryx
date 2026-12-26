@@ -4,7 +4,7 @@ use crate::{
     TessellationConfig2d, build_chain_segments_2d, collide_shape_2d,
     distance::project_core,
     indexed::ray_edge,
-    outline::{emit, local_box},
+    outline::{emit, local_bounds, local_box},
     precision::{Vector64, wide},
     spatial::valid_box,
     sweep::valid,
@@ -78,7 +78,8 @@ pub fn compute_chains_2d(
     let mut start = 0;
     let mut edges = BTreeSet::new();
     let mut split = Vec::new();
-    for &ring in polygons {
+    let mut member = alloc::vec![usize::MAX; points.len()];
+    for (ring_id, &ring) in polygons.iter().enumerate() {
         let mut face = ids[start..start + ring.len()].to_vec();
         start += ring.len();
         face.dedup();
@@ -108,6 +109,11 @@ pub fn compute_chains_2d(
         if sign > 0. {
             face.reverse()
         }
+        // Mark welded representatives, which may originate in an earlier tile.
+        for &id in &face {
+            member[id] = ring_id;
+        }
+        let mut perimeter = BTreeSet::new();
         for i in 0..n {
             let a = face[i];
             let b = face[(i + 1) % n];
@@ -124,6 +130,9 @@ pub fn compute_chains_2d(
                 let d = wide(points[j]).sub(wide(x));
                 let t = d.dot(e) / e.norm2();
                 let area = e.cross(d);
+                if member[j] == ring_id && area != 0. {
+                    return;
+                }
                 if t > 0. && t < 1. && area * area <= sq * e.norm2() {
                     split.push((t, j))
                 }
@@ -132,11 +141,22 @@ pub fn compute_chains_2d(
             for w in split.windows(2) {
                 let u = w[0].1;
                 let v = w[1].1;
-                if !edges.remove(&(v, u)) && !edges.insert((u, v)) {
+                if !perimeter.remove(&(v, u)) && !perimeter.insert((u, v)) {
                     return Err(PhysicsError::InvalidParameter);
                 }
             }
         }
+        if perimeter.is_empty() {
+            return Err(PhysicsError::DegenerateShape);
+        }
+        for (u, v) in perimeter {
+            if !edges.remove(&(v, u)) && !edges.insert((u, v)) {
+                return Err(PhysicsError::InvalidParameter);
+            }
+        }
+    }
+    if !polygons.is_empty() && edges.is_empty() {
+        return Err(PhysicsError::DegenerateShape);
     }
     let mut loops = Vec::new();
     while let Some((first, mut cur)) = edges.pop_first() {
@@ -287,13 +307,13 @@ impl HeightField2d {
         {
             return None;
         }
-        let x = t.q.inv_rotate(r.origin - t.p);
-        let y = x + t.q.inv_rotate(r.dir) * r.max_t;
+        let start = wide(r.origin);
+        let end = start.add(wide(r.dir).scale(r.max_t.into()));
         let mut best: Option<QueryHit2d> = None;
-        for i in self.columns(Aabb2::new(x.min(y), x.max(y))) {
+        for i in self.columns(local_bounds(t, [start, end])) {
             let a = t.transform_point(self.vertex(i));
             let b = t.transform_point(self.vertex(i + 1));
-            if (b - a).perp_dot(r.dir) < 0.
+            if wide(b).sub(wide(a)).cross(wide(r.dir)) < 0.
                 && let Some(h) = ray_edge(r, a, b)
                 && best.is_none_or(|v| h.t < v.t)
             {

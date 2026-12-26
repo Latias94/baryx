@@ -15,6 +15,7 @@ mod spatial;
 mod terrain;
 const MODES: [M; 3] = [M::Scalar4, M::Wide4, M::Auto];
 const ID: T = T::IDENTITY;
+
 fn at(p: V) -> T {
     T { p, ..ID }
 }
@@ -56,6 +57,239 @@ fn area(p: &[V]) -> f32 {
 }
 fn tile(x: f32, y: f32, s: f32) -> [V; 4] {
     [V::ZERO, V::X, V::splat(1.), V::Y].map(|v| (V::new(x, y) + v) * s)
+}
+
+#[test]
+fn sparse_compounds_prune_pairs_and_follow_refits() {
+    use core::cell::Cell;
+    struct Counted<'a>(&'a MutableCompoundShape2d, Cell<usize>);
+    impl ShapeParts2d for Counted<'_> {
+        fn parts_bounds(&self, t: T) -> Option<Aabb2> {
+            self.0.parts_bounds(t)
+        }
+        fn visit_parts(&self, t: T, mut f: impl FnMut(u32, &Shape2d, T) -> bool) -> bool {
+            self.0.visit_parts(t, |i, s, t| {
+                self.1.set(self.1.get() + 1);
+                f(i, s, t)
+            })
+        }
+        fn visit_region(
+            &self,
+            t: T,
+            b: Aabb2,
+            mut f: impl FnMut(u32, &Shape2d, T) -> bool,
+        ) -> bool {
+            self.0.visit_region(t, b, |i, s, t| {
+                self.1.set(self.1.get() + 1);
+                f(i, s, t)
+            })
+        }
+    }
+    const N: usize = 128;
+    let mut a = MutableCompoundShape2d::new();
+    let mut b = MutableCompoundShape2d::new();
+    for i in 0..N {
+        let t = at(V::X * (4 * i) as f32);
+        a.add_child(disk(0.5), t, 1.).unwrap();
+        b.add_child(disk(0.5), t, 1.).unwrap();
+    }
+    // A removed outlier must no longer inflate the hierarchy's rounding pad.
+    let outlier = b.add_child(disk(0.5), at(V::X * 1e12), 1.).unwrap();
+    b.remove_child(outlier).unwrap();
+    for delta in [V::X * 2., V::Y * 1024., V::X * 1024.] {
+        let t = at(delta);
+        let counted = Counted(&b, Cell::new(0));
+        assert!(!intersection_test_2d(&a, ID, &counted, t));
+        assert_eq!(counted.1.get(), 0);
+        let h = closest_points_2d(&a, ID, &counted, t).unwrap();
+        let gap = if delta.x == 1024. {
+            1024. - 4. * (N - 1) as f32
+        } else {
+            delta.length()
+        };
+        assert_eq!(h.distance, gap - 1.);
+        assert!(counted.1.get() <= 4 * N, "{} leaf visits", counted.1.get());
+        assert_eq!(closest_points_2d(&a, ID, &b, t), Some(h));
+    }
+    let last = b.children().last().unwrap().0;
+    b.replace_child_transform(last, at(-V::X * 2.)).unwrap();
+    assert!(intersection_test_2d(&a, ID, &b, at(V::X * 2.)));
+    assert_eq!(shape_distance_2d(&a, ID, &b, at(V::X * 2.)), Some(0.));
+}
+
+#[test]
+fn pruned_compound_witnesses_match_slot_order_exhaustive_search() {
+    struct Exhaustive<'a>(&'a MutableCompoundShape2d);
+    impl ShapeParts2d for Exhaustive<'_> {
+        fn visit_parts(&self, t: T, f: impl FnMut(u32, &Shape2d, T) -> bool) -> bool {
+            self.0.visit_parts(t, f)
+        }
+    }
+    let mut a = MutableCompoundShape2d::new();
+    let mut b = MutableCompoundShape2d::new();
+    for i in 0..16 {
+        let pos = V::new((i % 4) as f32, (i / 4) as f32) * 3.;
+        a.add_child(rect(0.55, 0.3), at(pos), 1.).unwrap();
+        b.add_child(disk(0.375), at(pos), 1.).unwrap();
+    }
+    for t in [
+        ID,
+        frame(),
+        T {
+            p: V::new(50_000., -10.),
+            ..frame()
+        },
+    ] {
+        for offset in [V::X * 0.5, V::X * 1.5, V::Y * 22., V::new(13., 17.)] {
+            let u = T {
+                p: t.transform_point(offset),
+                ..t
+            };
+            let expected = closest_points_2d(&Exhaustive(&a), t, &Exhaustive(&b), u).unwrap();
+            assert_eq!(closest_points_2d(&a, t, &b, u), Some(expected));
+            assert_eq!(intersection_test_2d(&a, t, &b, u), expected.distance == 0.);
+        }
+    }
+}
+
+#[test]
+fn scene_preserves_sub_ulp_contacts_at_large_translations() {
+    let t = at(V::X * 50_000.);
+    let scene = StaticScene2d::try_new(vec![item(disk(0.1265), t, 42)]).unwrap();
+    let ray = Ray2d {
+        origin: V::X * 50_001.,
+        dir: -V::X,
+        max_t: 0.874,
+    };
+    for m in MODES {
+        let h = scene.raycast_closest(ray, F::ALL, m).unwrap();
+        near(h.t, 0.8735);
+        assert_eq!(scene.raycast_any(ray, F::ALL, m), Some(h));
+        let mut all = vec![];
+        scene.raycast_all(ray, F::ALL, m, &mut all);
+        assert_eq!(all, [h]);
+        let mut batch = vec![];
+        scene.raycast_batch(&[ray], F::ALL, m, &mut batch);
+        assert_eq!(batch, [Some(h)]);
+        let mut ids = vec![];
+        scene.overlap_shape(&disk(0.0065), at(V::X * 50_000.133), F::ALL, m, &mut ids);
+        assert_eq!(ids, [0]);
+        let hit = scene
+            .cast_shape(&disk(0.005), at(ray.origin), -V::X * 0.869, F::ALL, m)
+            .unwrap();
+        near(hit.hit.fraction, 0.8685 / 0.869);
+    }
+}
+
+#[test]
+fn collinear_overlap_uses_an_exact_shared_endpoint() {
+    for axis in [V::X, V::Y] {
+        let [a, b, c, d] = [V::ZERO, axis * 49., axis, axis * 2.];
+        let h = segment_distance_2d(a, b, c, d);
+        assert_eq!((h.point_a, h.point_b, h.distance_sq), (c, c, 0.));
+        assert_eq!((h.s, h.t), (1. / 49., 0.));
+        let point = segment_distance_2d(c, c, b, a);
+        assert_eq!((point.s, point.t, point.distance_sq), (0., 48. / 49., 0.));
+        let segment = |x, y| Shape2d::Segment(Segment2d::try_new(x, y).unwrap());
+        let (long, short) = (segment(a, b), segment(c, d));
+        for (x, y) in [(&long, &short), (&short, &long)] {
+            assert!(intersection_test_2d(x, ID, y, ID));
+            assert_eq!(shape_distance_2d(x, ID, y, ID), Some(0.));
+        }
+        assert!(segment_distance_2d(a, b, -axis, -axis).distance_sq > 0.);
+    }
+}
+
+#[test]
+fn projection_cancels_the_local_center_before_narrowing() {
+    let center = V::X * 50_000.;
+    let circle = Shape2d::Circle(Circle2d::try_new_at(center, 0.005).unwrap());
+    for m in MODES {
+        let h = project_point_2d(&circle, at(-center), V::X * 0.0055, m);
+        assert!(!h.inside && !h.is_inside);
+        assert!((h.signed_distance() - 0.0005).abs() < 1e-9);
+        assert_eq!(h.point, V::X * 0.005);
+        assert_eq!(h.normal, V::X);
+    }
+}
+
+#[test]
+fn inverse_query_bounds_retain_rounded_world_boundary() {
+    let line = PolylineBvh2d::from_arrays(&[[0., 0.1], [1., 0.1]], &[[0, 1]]).unwrap();
+    let b = Aabb2::new(V::new(0., 1.1), V::new(1., 1.2));
+    let mut out = vec![];
+    get_segments_in_aabb_2d(&line, at(V::Y), b, Default::default(), &mut out);
+    assert_eq!(out, [[b.min, V::new(1., 1.1)]]);
+    out.clear();
+    let above = Aabb2::new(V::new(0., 1.1_f32.next_up()), b.max);
+    get_segments_in_aabb_2d(&line, at(V::Y), above, Default::default(), &mut out);
+    assert!(out.is_empty());
+}
+
+#[test]
+fn triangle_projection_preserves_vertex_slots_in_both_windings() {
+    let vertices = [V::ZERO, V::X * 2., V::Y * 2.];
+    for face in [[0, 1, 2], [0, 2, 1]] {
+        let mesh = TriangleMesh2d::try_new(&vertices, &[face]).unwrap();
+        for m in MODES {
+            for (slot, i) in face.into_iter().enumerate() {
+                let p = [-V::ONE, V::new(3., -1.), V::new(-1., 3.)][i as usize];
+                let h = mesh.project_point(p, m).unwrap();
+                assert_eq!(h.feature_id, FeatureId::new(slot as u8, 0, false));
+                assert_eq!(h.point, vertices[i as usize]);
+            }
+            assert_eq!(
+                mesh.project_point(V::splat(1.5), m).unwrap().feature_id,
+                FeatureId::new(1, 1, false)
+            );
+        }
+    }
+}
+
+#[test]
+fn thin_triangle_cannot_split_its_own_opposite_edge() {
+    let tri = [V::ZERO, V::X * 2., V::new(1., 0.01)];
+    let loops = compute_chains_2d(&[&tri], 0.02).unwrap();
+    assert_eq!(loops.len(), 1);
+    assert_eq!(loops[0].segments.len(), 3);
+    near(area(&loops[0].vertices), -0.01);
+    assert!(matches!(
+        compute_chains_2d(&[&tri], 1.1),
+        Err(baryx_foundation::error::PhysicsError::DegenerateShape)
+    ));
+}
+
+#[test]
+fn heightfield_includes_the_last_ray_parameter() {
+    let h = HeightField2d::try_new([0., 0.], 1., V::new(0.4, 0.)).unwrap();
+    let ray = Ray2d {
+        origin: V::new(-1., 7.),
+        dir: V::new(0.2, -1.),
+        max_t: 7.,
+    };
+    assert_eq!(h.raycast(ID, ray).unwrap().t, 7.);
+}
+
+#[test]
+fn heightfield_keeps_nearly_parallel_front_faces() {
+    let h = HeightField2d::try_new([0., 5000.], 5001., V::ZERO).unwrap();
+    let ray = Ray2d {
+        origin: V::splat(0.5),
+        dir: V::new(5000., 4999.),
+        max_t: 1.,
+    };
+    assert_eq!(h.raycast(ID, ray).unwrap().t, 0.5);
+    assert!(
+        h.raycast(
+            ID,
+            Ray2d {
+                origin: ray.origin + ray.dir,
+                dir: -ray.dir,
+                ..ray
+            }
+        )
+        .is_none()
+    );
 }
 
 #[test]
