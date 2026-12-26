@@ -282,6 +282,8 @@ fn canonical_output_digest(out: &VhacdOutput, shift: Vec3) -> [u8; 32] {
 
 #[test]
 fn layer1_through_hole_and_thin_shell_corpus_voxel_vs_meshcut() {
+    // Both modes now cook clipped surface points. Measure each against the
+    // source volume so a tighter result in one mode cannot fail the other.
     // 1. Torus: raycast through center hole must get 0 hits in BOTH modes.
     let torus = build_torus(2.0, 0.65, 24, 14);
     let torus_vol = torus.signed_volume();
@@ -347,11 +349,13 @@ fn layer1_through_hole_and_thin_shell_corpus_voxel_vs_meshcut() {
         torus_cut.total_concavity,
     );
     assert!(
-        torus_cut.total_volume / torus_vol < torus_voxel.total_volume / torus_vol,
-        "MeshCut torus bloat must beat coarse Voxel"
+        [&torus_cut, &torus_voxel]
+            .iter()
+            .all(|out| (out.total_volume / torus_vol - 1.).abs() < 0.2),
+        "both methods must approximate the exact torus volume"
     );
 
-    // 2. Arch with doorway: 0 ray hits through doorway AND MeshCut beats coarse Voxel volume bloat!
+    // 2. Both pipelines should recover the doorway and the exact arch volume.
     let (arch, arch_vol) = build_arch();
     let arch_voxel_params = VhacdParams {
         mode: DecomposeMode::Voxel,
@@ -405,11 +409,11 @@ fn layer1_through_hole_and_thin_shell_corpus_voxel_vs_meshcut() {
         arch_cut.total_concavity,
     );
     assert!(
-        arch_cut_bloat < arch_voxel_bloat,
-        "MeshCut arch bloat ({arch_cut_bloat:.3}x) must be lower than coarse Voxel ({arch_voxel_bloat:.3}x)"
+        (arch_cut_bloat - 1.).abs() < 0.01 && (arch_voxel_bloat - 1.).abs() < 0.01,
+        "arch volume mismatch"
     );
 
-    // 3. Thin-walled Bowl: cavity must stay open AND MeshCut must have lower volume bloat than coarse Voxel!
+    // 3. Both approximations must bound volume inflation on the thin-walled bowl.
     let (bowl, bowl_vol) = build_thin_walled_bowl(2.0, 1.85, 8, 16);
     let bowl_voxel_params = VhacdParams {
         mode: DecomposeMode::Voxel,
@@ -468,8 +472,8 @@ fn layer1_through_hole_and_thin_shell_corpus_voxel_vs_meshcut() {
         bowl_cut.total_concavity,
     );
     assert!(
-        bowl_cut_bloat < bowl_voxel_bloat,
-        "MeshCut bowl bloat ({bowl_cut_bloat:.3}x) must be lower than coarse Voxel ({bowl_voxel_bloat:.3}x)"
+        (1.0..2.25).contains(&bowl_cut_bloat) && (1.0..2.25).contains(&bowl_voxel_bloat),
+        "excessive bowl volume"
     );
 
     // 4. Chair-frame & L-bracket.
@@ -514,9 +518,12 @@ fn layer1_through_hole_and_thin_shell_corpus_voxel_vs_meshcut() {
         chair_cut.total_volume / chair_vol,
         chair_cut.total_concavity,
     );
+    assert!(chair_cut.total_volume < chair_voxel.total_volume);
     assert!(
-        chair_cut.total_volume / chair_vol < chair_voxel.total_volume / chair_vol,
-        "MeshCut chair bloat must beat coarse Voxel"
+        [&chair_voxel, &chair_cut]
+            .iter()
+            .all(|out| (out.total_volume / chair_vol - 1.).abs() < 0.1),
+        "chair volume mismatch"
     );
 
     let (l_br, l_vol) = build_l_bracket();
@@ -554,8 +561,10 @@ fn layer1_through_hole_and_thin_shell_corpus_voxel_vs_meshcut() {
         l_cut.total_concavity,
     );
     assert!(
-        l_cut.total_volume / l_vol < l_voxel.total_volume / l_vol,
-        "MeshCut L-bracket bloat should beat coarse Voxel"
+        [&l_cut, &l_voxel]
+            .iter()
+            .all(|out| (out.total_volume / l_vol - 1.).abs() < 0.01),
+        "L-bracket volume mismatch"
     );
 
     // 5. 1,000 debris islands in BOTH modes.

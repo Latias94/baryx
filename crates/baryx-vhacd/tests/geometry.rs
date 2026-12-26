@@ -390,7 +390,14 @@ fn shrink_wrap_recovers_source_box_and_ignores_unused_vertices() {
         shrink_wrap: true,
         ..Default::default()
     });
-    assert!(unwrapped.total_volume > 42.0);
+    // Both paths should recover exact source faces even on a non-integral grid.
+    assert_eq!(unwrapped.total_volume, 42.0);
+    assert!(
+        unwrapped.hulls[0]
+            .vertices()
+            .iter()
+            .all(|p| m.vertices.contains(p))
+    );
     assert_eq!(wrapped.total_volume, 42.0);
     assert!(
         wrapped.hulls[0]

@@ -342,7 +342,7 @@ fn points_scale(points: &[DVec3]) -> f64 {
         hi = hi.max(p);
     }
     let span = hi - lo;
-    max_f64(span.x, max_f64(span.y, span.z))
+    max_f64(1.0e-15, max_f64(span.x, max_f64(span.y, span.z)))
 }
 
 #[derive(Clone)]
@@ -447,7 +447,7 @@ fn clip_polyhedron(
     offset: f64,
     scale: f64,
 ) -> Option<Polyhedron> {
-    let eps = 1.0e-9 * max_f64(scale, 1.0);
+    let eps = 1.0e-9 * scale;
     let dists: Vec<f64> = poly.verts.iter().map(|&v| normal.dot(v) - offset).collect();
     let any_out = dists.iter().any(|&d| d > eps);
     let any_in = dists.iter().any(|&d| d < -eps);
@@ -565,7 +565,7 @@ fn clip_polyhedron(
         return None;
     }
     // Reject grazing clips creating collapsed edges that break f32 hull assembly.
-    let min_edge_sq = (1.0e-5 * max_f64(scale, 1.0)) * (1.0e-5 * max_f64(scale, 1.0));
+    let min_edge_sq = (1.0e-5 * scale) * (1.0e-5 * scale);
     for face in &new_faces {
         let m = face.len();
         for idx in 0..m {
@@ -620,9 +620,10 @@ struct F64Face {
 
 impl F64Face {
     fn new([i, j, k]: [usize; 3], points: &[DVec3]) -> Option<Self> {
-        let normal = (points[j] - points[i]).cross(points[k] - points[i]);
-        let n2 = normal.length_squared();
-        if n2 <= 0.0 {
+        let normal = (points[j] - points[i])
+            .cross(points[k] - points[i])
+            .normalize_or_zero();
+        if normal.length_squared() == 0.0 {
             return None;
         }
         let offset = normal.dot(points[i]);
@@ -635,21 +636,20 @@ impl F64Face {
                 eye = idx;
             }
         }
-        let score = if gap <= 0.0 { 0.0 } else { gap * gap / n2 };
         Some(Self {
             tri: [i, j, k],
             normal,
             offset,
             eye,
-            score,
+            score: gap,
         })
     }
 }
 
 // Deterministic farthest-vertex Quickhull subset in f64 (used as seed for conservative push).
-fn select_farthest_vertices(points: &[DVec3], limit: usize) -> Option<Vec<DVec3>> {
-    if points.len() <= limit {
-        return Some(points.to_vec());
+fn select_farthest_vertices(points: &[DVec3], limit: usize, eps: f64) -> Option<Vec<DVec3>> {
+    if points.len() < 4 || limit < 4 {
+        return None;
     }
     let a = 0usize;
     let b =
@@ -677,33 +677,40 @@ fn select_farthest_vertices(points: &[DVec3], limit: usize) -> Option<Vec<DVec3>
     for i in [a, b, c, d] {
         used[i] = true;
     }
+
     for _ in 4..limit {
-        let Some(best) = faces.iter().max_by_key(|f| (f.score.to_bits(), f.eye)) else {
+        let Some(best) = faces
+            .iter()
+            .filter(|f| f.score > eps && !used[f.eye])
+            .max_by_key(|f| (f.score.to_bits(), f.eye))
+        else {
             break;
         };
-        if best.score == 0.0 || used[best.eye] {
-            break;
-        }
         let eye = best.eye;
         used[eye] = true;
+        let visible = |face: &F64Face| face.normal.dot(points[eye]) - face.offset > eps;
         let mut horizon = BTreeMap::new();
-        faces.retain(|face| {
-            if face.normal.dot(points[eye]) <= face.offset {
-                return true;
-            }
+        for face in faces.iter().filter(|f| visible(f)) {
             let [i, j, k] = face.tri;
             for (u, v) in [(i, j), (j, k), (k, i)] {
                 if horizon.remove(&(v, u)).is_none() {
                     horizon.insert((u, v), ());
                 }
             }
-            false
-        });
-        for ((u, v), ()) in horizon {
-            if let Some(f) = F64Face::new([u, v, eye], points) {
-                faces.push(f);
-            }
         }
+        // Commit only after the entire horizon can be capped without a flat face.
+        if horizon.len() < 3 {
+            continue;
+        }
+        let Some(cap) = horizon
+            .into_keys()
+            .map(|(u, v)| F64Face::new([u, v, eye], points))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        faces.retain(|face| !visible(face));
+        faces.extend(cap);
     }
 
     let mut ids: Vec<usize> = faces.iter().flat_map(|f| f.tri).collect();
@@ -778,7 +785,7 @@ fn outer_halfspace_hull(
     radius: f32,
 ) -> Option<ConvexHull3d> {
     let scale = points_scale(extreme_pts);
-    let pad = 2.0e-5 * max_f64(scale, 1.0);
+    let pad = 2.0e-5 * scale;
     let max_v = if enforce_fast_sat {
         max_vertices.min(MAX_FAST_HULL_VERTICES)
     } else {
@@ -806,7 +813,7 @@ fn outer_halfspace_hull(
     let mut history: Vec<Vec<DVec3>> = Vec::with_capacity(64);
     history.push(poly.verts.clone());
 
-    let tol_excess = 1.0e-5 * max_f64(scale, 1.0);
+    let tol_excess = 1.0e-5 * scale;
     for _ in 0..96 {
         let mut ranked: Vec<(f64, usize)> = Vec::new();
         for (idx, &(n, d)) in planes.iter().enumerate() {
@@ -845,7 +852,7 @@ fn outer_halfspace_hull(
         }
     }
 
-    let contain_tol = 5.0e-4 * max_f64(scale, 1.0) as f32;
+    let contain_tol = 5.0e-4 * scale as f32;
     for verts in history.into_iter().rev() {
         let pts_f32: Vec<Vec3> = verts.into_iter().map(dvec3_to_vec3).collect();
         if let Ok(hull) = ConvexHull3d::try_from_points(&pts_f32, radius)
@@ -918,7 +925,7 @@ fn push_seed_conservatively(
     scale: f64,
     radius: f32,
 ) -> Option<ConvexHull3d> {
-    let contain_tol = 5.0e-4 * max_f64(scale, 1.0) as f32;
+    let contain_tol = 5.0e-4 * scale as f32;
     let seed_f32: Vec<Vec3> = seed_pts.iter().copied().map(dvec3_to_vec3).collect();
     let mut cur = ConvexHull3d::try_from_points(&seed_f32, radius).ok()?;
     if !meets_limits(&cur, max_vertices, enforce_fast_sat) {
@@ -937,7 +944,7 @@ fn push_seed_conservatively(
             let plane = cur.planes()[face_idx];
             let n = DVec3::from(plane.normal);
             let h_inner = plane.offset as f64 - n.dot(c);
-            if h_inner <= 1.0e-9 * max_f64(scale, 1.0) {
+            if h_inner <= 1.0e-9 * scale {
                 valid = false;
                 break;
             }
@@ -987,7 +994,7 @@ fn push_seed_conservatively(
     for plane in cur.planes() {
         let n = DVec3::from(plane.normal);
         let h_inner = plane.offset as f64 - n.dot(c);
-        if h_inner <= 1.0e-9 * max_f64(scale, 1.0) {
+        if h_inner <= 1.0e-9 * scale {
             return None;
         }
         let mut h_need = h_inner;
@@ -1040,7 +1047,7 @@ fn outer_pushed_hull(
     loop {
         let mut best: Option<ConvexHull3d> = None;
         let fps = select_well_spaced_vertices(extreme_pts, cap);
-        let qh = select_farthest_vertices(extreme_pts, cap);
+        let qh = select_farthest_vertices(extreme_pts, cap, 1.0e-7 * scale);
         for seed in [fps, qh].into_iter().flatten() {
             if let Some(cand) = push_seed_conservatively(
                 &seed,
@@ -1099,6 +1106,20 @@ pub(crate) fn simplify_outer_hull(
         return Ok(hull.clone());
     }
 
+    // A rotated planar face can pick up f32 noise at its interior cut points.
+    // Retry with its supporting vertices before falling back to outer expansion.
+    {
+        let tol = 1.0e-5 * points_scale(&sorted);
+        if let Some(seed) = select_farthest_vertices(&sorted, max_vertices.min(sorted.len()), tol) {
+            let vertices: Vec<_> = seed.into_iter().map(dvec3_to_vec3).collect();
+            if let Ok(hull) = ConvexHull3d::try_from_points(&vertices, radius)
+                && meets_limits(&hull, max_vertices, enforce_fast_sat)
+                && contains_all(&hull, &raw_f32, tol as f32)
+            {
+                return Ok(hull);
+            }
+        }
+    }
     // By convexity, maxima of linear functionals over `sorted` occur at the vertices of
     // its convex hull; use them when available to keep simplification fast on dense clouds.
     let extreme_pts: Vec<DVec3> = match &full_hull {
