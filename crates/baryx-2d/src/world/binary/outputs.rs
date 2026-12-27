@@ -73,7 +73,7 @@ pub(super) fn encode(
         write_vec2(&mut w, m.linear_velocity)?;
         w.finite_f32(m.angular_velocity)?;
         w.u8(m.fell_asleep as u8)?;
-        w.u8(m.teleported as u8)?;
+        w.u8((m.teleported as u8) | ((m.woke_up as u8) << 1))?;
     }
     #[cfg(feature = "f64-world")]
     if let Some(h) = hybrid {
@@ -173,16 +173,26 @@ pub(super) fn decode(
     for _ in 0..count(&mut r, world.bodies.len(), 62)? {
         let body_id = body_handle(r.u64()?);
         validate::historical(&world.body_ids, body_id.index, body_id.generation)?;
+        let user_data = r.u64()?;
+        let prev_transform = read_transform(&mut r)?;
+        let transform = read_transform(&mut r)?;
+        let linear_velocity = read_vec2(&mut r)?;
+        let angular_velocity = r.finite_f32()?;
+        let fell_asleep = read_bool(&mut r)?;
+        let flags = r.u8()?;
+        if flags & !0x03 != 0 {
+            return Err(PhysicsError::BinaryMalformed);
+        }
         world.moved_bodies.push(BodyMoveRecord2d {
             body_id,
-            user_data: r.u64()?,
-            prev_transform: read_transform(&mut r)?,
-            transform: read_transform(&mut r)?,
-            linear_velocity: read_vec2(&mut r)?,
-            angular_velocity: r.finite_f32()?,
-            fell_asleep: read_bool(&mut r)?,
-            teleported: read_bool(&mut r)?,
-            woke_up: false,
+            user_data,
+            prev_transform,
+            transform,
+            linear_velocity,
+            angular_velocity,
+            fell_asleep,
+            teleported: (flags & 0x01) != 0,
+            woke_up: (flags & 0x02) != 0,
         });
     }
     #[cfg(feature = "f64-world")]

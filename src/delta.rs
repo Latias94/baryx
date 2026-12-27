@@ -272,7 +272,7 @@ mod d2_delta {
                         let entry = BodyDelta2d {
                             body_id: id,
                             position: Some(qpos),
-                            rotation: Some(tf.q),
+                            rotation: Some(unpack_rot2_u16(rot_bits)),
                             linear_velocity: (!pose_only).then_some(q_lin),
                             angular_velocity: (!pose_only).then_some(q_ang),
                             flags: BodyDeltaFlags {
@@ -323,7 +323,7 @@ mod d2_delta {
                             bodies.push(BodyDelta2d {
                                 body_id: id,
                                 position: pos_changed.then_some(pos_delta),
-                                rotation: rot_changed.then_some(tf.q),
+                                rotation: rot_changed.then_some(unpack_rot2_u16(rot_bits)),
                                 linear_velocity: lin_changed.then_some(q_lin),
                                 angular_velocity: ang_changed.then_some(q_ang),
                                 flags: BodyDeltaFlags {
@@ -721,7 +721,7 @@ mod d2_delta {
                         bodies.push(BodyDelta2d {
                             body_id: id,
                             position: Some(qpos),
-                            rotation: Some(tf.q),
+                            rotation: Some(unpack_rot2_u16(rot_bits)),
                             linear_velocity: (!pose_only).then_some(q_lin),
                             angular_velocity: (!pose_only).then_some(q_ang),
                             flags: BodyDeltaFlags {
@@ -767,7 +767,7 @@ mod d2_delta {
                             bodies.push(BodyDelta2d {
                                 body_id: id,
                                 position: pos_changed.then_some(pos_delta),
-                                rotation: rot_changed.then_some(tf.q),
+                                rotation: rot_changed.then_some(unpack_rot2_u16(rot_bits)),
                                 linear_velocity: lin_changed.then_some(q_lin),
                                 angular_velocity: ang_changed.then_some(q_ang),
                                 flags: BodyDeltaFlags {

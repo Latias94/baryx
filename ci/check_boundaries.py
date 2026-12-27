@@ -120,9 +120,64 @@ def rel(path: pathlib.Path) -> str:
     return path.relative_to(ROOT).as_posix()
 
 
+_RUST_TOKEN_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*"
+    r'|(?<![A-Za-z0-9_])(?:b|c)?r(#*)"[\s\S]*?"\1'
+    r'|(?<![A-Za-z0-9_])(?:b|c)?"(?:\\[\s\S]|[^"\\])*"'
+    r"|(?<![A-Za-z0-9_])b'(?:\\.|[^'\\])*'"
+    r"|'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]+\}|.)|[^'\\\n])'",
+)
+
+
+def sanitize_rust(src: str) -> str:
+    """Single-pass C-speed Rust lexical sanitizer.
+
+    Blanks `//` line comments, nested `/* ... */` block comments, normal/byte/C
+    string literals, raw string literals (`r#"..."#`, `br#"..."#`), and char/byte
+    literals (`'{'`, `b'{'`) while preserving newlines and Rust lifetimes (`'a`).
+    """
+    out: list[str] = []
+    pos = 0
+    n = len(src)
+    while pos < n:
+        m = _RUST_TOKEN_RE.search(src, pos)
+        if not m:
+            out.append(src[pos:])
+            break
+        start, end = m.span()
+        if start > pos:
+            out.append(src[pos:start])
+        tok = m.group(0)
+        if tok == "/*":
+            depth = 1
+            i = end
+            while i < n and depth > 0:
+                nxt_open = src.find("/*", i)
+                nxt_close = src.find("*/", i)
+                if nxt_close < 0:
+                    i = n
+                    break
+                if nxt_open >= 0 and nxt_open < nxt_close:
+                    depth += 1
+                    i = nxt_open + 2
+                else:
+                    depth -= 1
+                    i = nxt_close + 2
+            seg = src[start:i]
+            out.append("".join("\n" if ch == "\n" else " " for ch in seg))
+            pos = i
+        else:
+            if "\n" in tok:
+                out.append("".join("\n" if ch == "\n" else " " for ch in tok))
+            else:
+                out.append(" " * (end - start))
+            pos = end
+    return "".join(out)
+
+
 def strip_comments(src: str) -> str:
-    src = re.sub(r"/\*.*?\*/", "", src, flags=re.DOTALL)
-    return re.sub(r"//[^\n]*", "", src)
+    return sanitize_rust(src)
 
 
 def dependency_package(name: str, dependency: str | dict, workspace_deps: dict) -> str:
@@ -302,58 +357,274 @@ def check_docs_and_privacy(errors: list[str], warnings: list[str]) -> None:
             errors.append(f"[PRIVACY] host-specific path or private IP leaked in {rel(path)}")
 
 
-def extract_impl_pub_fns(paths: list[pathlib.Path], type_patterns: list[str]) -> set[str]:
-    """Extract inherent `pub [const] fn` names from impl blocks matching `type_patterns`."""
-    fns: set[str] = set()
+def _find_matching(code: str, open_idx: int, open_ch: str, close_ch: str) -> int:
+    """Return index of matching closing delimiter for `open_idx`, or `len(code)`."""
+    depth = 1
+    i = open_idx + 1
+    n = len(code)
+    while i < n and depth > 0:
+        c = code[i]
+        if c == open_ch:
+            depth += 1
+        elif c == close_ch:
+            depth -= 1
+        i += 1
+    return i - 1 if depth == 0 else n
+
+
+def _is_cfg_test_attr(attr_text: str) -> bool:
+    """Return True if an attribute like `#[cfg(test)]` or `#[cfg(all(test, ...))]` gates on `test`."""
+    compact = re.sub(r"\s+", "", attr_text)
+    if not compact.startswith("#[cfg("):
+        return False
+    return bool(re.search(r"(?:^|[(,])test(?:[,)]|$)", compact[6:]))
+
+
+def _strip_cfg_test_items(code: str) -> str:
+    """Blank out any Rust item preceded by a `#[cfg(...test...)]` outer attribute."""
+    chars = list(code)
+    n = len(chars)
+    i = 0
+    while i < n:
+        if chars[i] == "#" and i + 1 < n and chars[i + 1] == "[":
+            end_attr = _find_matching(code, i + 1, "[", "]")
+            if end_attr >= n:
+                break
+            attr_text = code[i : end_attr + 1]
+            if _is_cfg_test_attr(attr_text):
+                # Advance past any sibling attributes before the gated item.
+                j = end_attr + 1
+                while j < n:
+                    while j < n and code[j].isspace():
+                        j += 1
+                    if j + 1 < n and code[j] == "#" and code[j + 1] == "[":
+                        j = _find_matching(code, j + 1, "[", "]") + 1
+                    else:
+                        break
+                # Skip the gated item (up to its `;` or balanced `{...}`).
+                k = j
+                while k < n:
+                    if code[k] == "{":
+                        k = _find_matching(code, k, "{", "}") + 1
+                        break
+                    if code[k] == ";":
+                        k += 1
+                        break
+                    if code[k] == "(":
+                        k = _find_matching(code, k, "(", ")") + 1
+                        continue
+                    k += 1
+                for p in range(i, min(k, n)):
+                    if chars[p] != "\n":
+                        chars[p] = " "
+                i = k
+                continue
+            i = end_attr + 1
+            continue
+        i += 1
+    return "".join(chars)
+
+
+def _is_trait_impl_header(header: str) -> bool:
+    """Return True if an `impl ...` header (before `{`) is a trait impl (`impl ... for Type`).
+
+    Ignores `for<'a>` HRTBs inside `where` clauses or generic bounds.
+    """
+    # Strip any `where ...` clause first.
+    where_m = re.search(r"\bwhere\b", header)
+    head = header[: where_m.start()] if where_m else header
+    # Remove balanced `<...>` and `(...)` segments so `for<'a>` inside bounds cannot match.
+    cleaned: list[str] = []
+    angle = 0
+    paren = 0
+    i = 0
+    while i < len(head):
+        c = head[i]
+        if c == "<":
+            angle += 1
+        elif c == ">" and angle > 0:
+            angle -= 1
+        elif c == "(":
+            paren += 1
+        elif c == ")" and paren > 0:
+            paren -= 1
+        elif angle == 0 and paren == 0:
+            cleaned.append(c)
+        i += 1
+    return bool(re.search(r"\bfor\b", "".join(cleaned)))
+
+
+def _count_fn_params(params: str) -> int:
+    """Count top-level parameters in a Rust `fn` parameter list (excluding `self`)."""
+    s = params.strip()
+    if not s:
+        return 0
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    for c in s:
+        if c in "([{<":
+            depth += 1
+            cur.append(c)
+        elif c in ")]}>":
+            depth = max(0, depth - 1)
+            cur.append(c)
+        elif c == "," and depth == 0:
+            part = "".join(cur).strip()
+            if part:
+                parts.append(part)
+            cur = []
+        else:
+            cur.append(c)
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    count = 0
+    for p in parts:
+        # Exclude receiver (`self`, `&self`, `&mut self`, `mut self`, `self: Box<Self>`, etc.)
+        if re.match(r"^(?:&\s*(?:'[a-zA-Z0-9_]+\s+)?(?:mut\s+)?|mut\s+)?self(?:\s*:.*)?$", p):
+            continue
+        count += 1
+    return count
+
+
+def _extract_pub_fns_from_body(body: str) -> dict[str, set[int]]:
+    """Extract top-level `pub ... fn <name>(...) -> arity` inside an impl/macro body."""
+    fns: dict[str, set[int]] = {}
+    fn_re = re.compile(
+        r"\bpub(?!\s*\()\s+(?:(?:const|async|unsafe)\s+)*(?:extern\s+)?fn\s+([a-zA-Z0-9_]+)\b"
+    )
+    bdepth = 0
+    j = 0
+    n = len(body)
+    while j < n:
+        c = body[j]
+        if c == "{":
+            bdepth += 1
+            j += 1
+        elif c == "}":
+            bdepth = max(0, bdepth - 1)
+            j += 1
+        elif bdepth == 0:
+            if c == "#" and j + 1 < n and body[j + 1] == "[":
+                j = _find_matching(body, j + 1, "[", "]") + 1
+                continue
+            fm = fn_re.match(body, j)
+            if fm:
+                name = fm.group(1)
+                k = fm.end()
+                while k < n and body[k].isspace():
+                    k += 1
+                if k < n and body[k] == "<":
+                    k = _find_matching(body, k, "<", ">") + 1
+                while k < n and body[k].isspace():
+                    k += 1
+                if k < n and body[k] == "(":
+                    close_p = _find_matching(body, k, "(", ")")
+                    arity = _count_fn_params(body[k + 1 : close_p])
+                    fns.setdefault(name, set()).add(arity)
+                    j = close_p + 1
+                    continue
+                j = fm.end()
+            else:
+                j += 1
+        else:
+            j += 1
+    return fns
+
+
+def extract_impl_pub_fns(
+    paths: list[pathlib.Path],
+    type_patterns: list[str],
+    extra_macro_sources: list[tuple[pathlib.Path, str]] | None = None,
+) -> dict[str, set[int]]:
+    """Extract inherent `pub ... fn` names and non-self arities from impl blocks matching `type_patterns`."""
+    fns: dict[str, set[int]] = {}
     compiled = [re.compile(pat) for pat in type_patterns]
-    fn_re = re.compile(r"\bpub\s+(?:const\s+)?fn\s+([a-zA-Z0-9_]+)\b")
+    impl_kw_re = re.compile(r"\bimpl\b")
+
     for path in paths:
         if not path.is_file():
             continue
-        code = strip_comments(path.read_text(encoding="utf-8"))
-        idx = 0
+        code = _strip_cfg_test_items(sanitize_rust(path.read_text(encoding="utf-8")))
         n = len(code)
+        idx = 0
         while idx < n:
-            m = re.search(r"\bimpl\b[^{;]*\{", code[idx:])
+            m = impl_kw_re.search(code, idx)
             if not m:
                 break
-            header = m.group(0)
-            block_start = idx + m.end()
-            depth = 1
-            i = block_start
-            while i < n and depth > 0:
-                ch = code[i]
-                if ch == "{":
-                    depth += 1
-                elif ch == "}":
-                    depth -= 1
-                i += 1
-            body = code[block_start : i - 1]
-            idx = i
-            if re.search(r"\bfor\b", header):
+            kw_pos = m.start()
+            # Verify `impl` is an item-level block, not `impl Trait` in a type position
+            # (e.g. `fn f(x: impl Trait)` or `-> impl Trait` or `Option<impl Trait>`).
+            p = kw_pos - 1
+            while p >= 0 and code[p].isspace():
+                p -= 1
+            if p >= 0:
+                prev_ch = code[p]
+                if prev_ch not in ";{}]":
+                    # Allow `unsafe impl ...`
+                    if not (p >= 5 and code[p - 5 : p + 1] == "unsafe" and (p == 5 or not (code[p - 6].isalnum() or code[p - 6] == "_"))):
+                        idx = m.end()
+                        continue
+            # Find the `{` opening this impl block (ignoring `;` or mismatched delimiters).
+            k = m.end()
+            angle = 0
+            paren = 0
+            brace_pos = -1
+            while k < n:
+                ch = code[k]
+                if ch == "<":
+                    angle += 1
+                elif ch == ">" and angle > 0:
+                    angle -= 1
+                elif ch == "(":
+                    paren += 1
+                elif ch == ")" and paren > 0:
+                    paren -= 1
+                elif ch == ";" and angle == 0 and paren == 0:
+                    break
+                elif ch == "{" and angle == 0 and paren == 0:
+                    brace_pos = k
+                    break
+                k += 1
+            if brace_pos < 0:
+                idx = k + 1
+                continue
+            header = code[kw_pos:brace_pos]
+            close_brace = _find_matching(code, brace_pos, "{", "}")
+            body = code[brace_pos + 1 : close_brace]
+            idx = close_brace + 1
+            if _is_trait_impl_header(header):
                 continue
             if not any(pat.search(header) for pat in compiled):
                 continue
-            bdepth = 0
-            j = 0
-            mbody = len(body)
-            while j < mbody:
-                c = body[j]
-                if c == "{":
-                    bdepth += 1
-                    j += 1
-                elif c == "}":
-                    bdepth -= 1
-                    j += 1
-                elif bdepth == 0:
-                    fm = fn_re.match(body, j)
-                    if fm:
-                        fns.add(fm.group(1))
-                        j = fm.end()
-                    else:
-                        j += 1
-                else:
-                    j += 1
+            for name, arities in _extract_pub_fns_from_body(body).items():
+                fns.setdefault(name, set()).update(arities)
+
+    # Optionally scan named macro_rules! bodies (e.g. `controller_accessors!` in api.rs)
+    # when both dimensions invoke the macro inside their `impl` blocks.
+    if extra_macro_sources:
+        for macro_path, macro_name in extra_macro_sources:
+            if not macro_path.is_file():
+                continue
+            code = _strip_cfg_test_items(sanitize_rust(macro_path.read_text(encoding="utf-8")))
+            mm = re.search(rf"\bmacro_rules!\s+{re.escape(macro_name)}\s*\{{", code)
+            if not mm:
+                continue
+            m_open = mm.end() - 1
+            m_close = _find_matching(code, m_open, "{", "}")
+            m_body = code[m_open + 1 : m_close]
+            # Find `=> { ... }` arm bodies inside the macro definition.
+            arm_idx = 0
+            while arm_idx < len(m_body):
+                am = re.search(r"=>\s*\{", m_body[arm_idx:])
+                if not am:
+                    break
+                a_open = arm_idx + am.end() - 1
+                a_close = _find_matching(m_body, a_open, "{", "}")
+                for name, arities in _extract_pub_fns_from_body(m_body[a_open + 1 : a_close]).items():
+                    fns.setdefault(name, set()).update(arities)
+                arm_idx = a_close + 1
     return fns
 
 
@@ -364,23 +635,40 @@ def check_2d_3d_symmetry(errors: list[str]) -> None:
         return
     allow = parse_toml(allowlist_path)
 
+    # Verify both 2D and 3D CharacterVirtual controllers invoke `controller_accessors!`.
+    for rel_ctrl in (
+        "crates/baryx-character/src/d2/controller.rs",
+        "crates/baryx-character/src/d3/controller.rs",
+    ):
+        ctrl_text = sanitize_rust((ROOT / rel_ctrl).read_text(encoding="utf-8"))
+        if "controller_accessors!" not in ctrl_text:
+            errors.append(f"[SYMMETRY] {rel_ctrl} no longer invokes `controller_accessors!`")
+
+    char_api_macros = [(ROOT / "crates" / "baryx-character" / "src" / "api.rs", "controller_accessors")]
+
     families: list[
         tuple[
             str,
             tuple[str, str],
             list[pathlib.Path],
             list[str],
+            list[tuple[pathlib.Path, str]],
             list[pathlib.Path],
             list[str],
+            list[tuple[pathlib.Path, str]],
+            bool,
         ]
     ] = [
         (
             "world",
             ("only_2d", "only_3d"),
             list((ROOT / "crates" / "baryx-2d" / "src").rglob("*.rs")),
-            [r"\bWorld2d\b"],
+            [r"\bWorld2d\b", r"\$world\b"],
+            [],
             list((ROOT / "crates" / "baryx-3d" / "src").rglob("*.rs")),
             [r"\bWorld3dCore\b", r"\bWorld3d\b"],
+            [],
+            False,  # 2D & 3D intentionally differ in arity on a few signatures (e.g. step(dt, sched) vs step(dt))
         ),
         (
             "character_virtual",
@@ -388,83 +676,144 @@ def check_2d_3d_symmetry(errors: list[str]) -> None:
             list((ROOT / "crates" / "baryx-character" / "src" / "d2").rglob("*.rs"))
             + [ROOT / "crates" / "baryx-character" / "src" / "lib.rs"],
             [r"\bCharacterVirtual2d\b", r"\$controller\b"],
+            char_api_macros,
             list((ROOT / "crates" / "baryx-character" / "src" / "d3").rglob("*.rs"))
             + [ROOT / "crates" / "baryx-character" / "src" / "lib.rs"],
             [r"\bCharacterVirtual3d\b", r"\$controller\b"],
+            char_api_macros,
+            True,
         ),
         (
             "delta_encoder",
             ("only_2d", "only_3d"),
             [ROOT / "src" / "delta.rs"],
             [r"\bDeltaEncoder2d\b"],
+            [],
             [ROOT / "src" / "delta.rs"],
             [r"\bDeltaEncoder3dCore\b"],
+            [],
+            True,
         ),
         (
             "delta_decoder",
             ("only_2d", "only_3d"),
             [ROOT / "src" / "delta.rs"],
             [r"\bDeltaDecoder2d\b"],
+            [],
             [ROOT / "src" / "delta.rs"],
             [r"\bDeltaDecoder3dCore\b"],
+            [],
+            True,
         ),
         (
             "world_recorder",
             ("only_2d", "only_3d"),
             list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
             [r"\bWorldRecorder2d\b"],
+            [],
             list((ROOT / "src" / "recording" / "d3").rglob("*.rs")),
             [r"\bWorldRecorder3dCore\b", r"\bWorldRecorder3d\b"],
+            [],
+            True,
+        ),
+        (
+            "streaming_world_recorder",
+            ("only_2d", "only_3d"),
+            list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
+            [r"\bStreamingWorldRecorder2d\b"],
+            [],
+            list((ROOT / "src" / "recording" / "d3").rglob("*.rs")),
+            [r"\bStreamingWorldRecorder3dCore\b", r"\bStreamingWorldRecorder3d\b"],
+            [],
+            True,
         ),
         (
             "world_replayer",
             ("only_2d", "only_3d"),
             list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
             [r"\bWorldReplayer2d\b"],
+            [],
             list((ROOT / "src" / "recording" / "d3").rglob("*.rs")),
             [r"\bWorldReplayer3dCore\b", r"\bWorldReplayer3d\b"],
+            [],
+            True,
         ),
         (
             "delta_encoder_2d_f64",
             ("only_f32", "only_f64"),
             [ROOT / "src" / "delta.rs"],
             [r"\bDeltaEncoder2d\b"],
+            [],
             [ROOT / "src" / "delta.rs"],
             [r"\bDeltaEncoder2dF64\b"],
+            [],
+            True,
         ),
         (
             "delta_decoder_2d_f64",
             ("only_f32", "only_f64"),
             [ROOT / "src" / "delta.rs"],
             [r"\bDeltaDecoder2d\b"],
+            [],
             [ROOT / "src" / "delta.rs"],
             [r"\bDeltaDecoder2dF64\b"],
+            [],
+            True,
         ),
         (
             "world_recorder_2d_f64",
             ("only_f32", "only_f64"),
             list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
             [r"\bWorldRecorder2d\b"],
+            [],
             list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
             [r"\bWorldRecorder2dF64\b"],
+            [],
+            True,
+        ),
+        (
+            "streaming_world_recorder_2d_f64",
+            ("only_f32", "only_f64"),
+            list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
+            [r"\bStreamingWorldRecorder2d\b"],
+            [],
+            list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
+            [r"\bStreamingWorldRecorder2dF64\b"],
+            [],
+            True,
         ),
         (
             "world_replayer_2d_f64",
             ("only_f32", "only_f64"),
             list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
             [r"\bWorldReplayer2d\b"],
+            [],
             list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
             [r"\bWorldReplayer2dF64\b"],
+            [],
+            True,
         ),
     ]
 
-    for family, (key_a, key_b), paths_a, pats_a, paths_b, pats_b in families:
+    for (
+        family,
+        (key_a, key_b),
+        paths_a,
+        pats_a,
+        macros_a,
+        paths_b,
+        pats_b,
+        macros_b,
+        check_arity,
+    ) in families:
         cfg = allow.get(family)
         if not isinstance(cfg, dict):
             errors.append(f"[SYMMETRY] missing `[{family}]` section in ci/symmetry_allowlist.toml")
             continue
-        fns_a = extract_impl_pub_fns(paths_a, pats_a)
-        fns_b = extract_impl_pub_fns(paths_b, pats_b)
+        map_a = extract_impl_pub_fns(paths_a, pats_a, macros_a)
+        map_b = extract_impl_pub_fns(paths_b, pats_b, macros_b)
+        fns_a = set(map_a)
+        fns_b = set(map_b)
         if not fns_a or not fns_b:
             errors.append(
                 f"[SYMMETRY] extractor found empty method set for `{family}` (A={len(fns_a)}, B={len(fns_b)})"
@@ -501,6 +850,23 @@ def check_2d_3d_symmetry(errors: list[str]) -> None:
                 f"[SYMMETRY] `{family}.{key_b}` has stale allowlist entry/entries: {stale_b} "
                 f"(remove from ci/symmetry_allowlist.toml)"
             )
+
+        if check_arity:
+            arity_allow = set(cfg.get("arity_exceptions", []))
+            mismatched_arities: list[str] = []
+            for name in sorted(fns_a & fns_b):
+                if map_a[name] != map_b[name]:
+                    mismatched_arities.append(name)
+                    if name not in arity_allow:
+                        errors.append(
+                            f"[SYMMETRY] `{family}` shared pub fn `{name}` arity mismatch: "
+                            f"A={sorted(map_a[name])} vs B={sorted(map_b[name])}"
+                        )
+            stale_arity = sorted(arity_allow - set(mismatched_arities))
+            if stale_arity:
+                errors.append(
+                    f"[SYMMETRY] `{family}.arity_exceptions` has stale entry/entries: {stale_arity}"
+                )
 
 
 def main() -> int:

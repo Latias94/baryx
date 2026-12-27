@@ -559,7 +559,7 @@ impl<'a> WorldReplayer2d<'a> {
             return Err(PhysicsError::BinarySchema);
         }
         Ok(Self {
-            storage: ReplayerStorage::Owned(decoded),
+            storage: ReplayerStorage::from_decoded(decoded, limits)?,
             limits,
         })
     }
@@ -962,17 +962,18 @@ impl WorldRecorder2dF64 {
         )
     }
 
-    /// Advances the world without commands and records the resulting frame atomically.
+    /// Applies `commands`, steps `world` by `fixed_dt`, and records the resulting frame atomically.
     ///
     /// # Errors
     ///
-    /// Returns validation, step or recording errors and rolls back on failure.
+    /// Returns validation, command-apply, step or recording errors and rolls back on failure.
     pub fn step_and_record(
         &mut self,
         world: &mut World2dF64,
+        commands: &[RecordedCommand2dF64],
         note: Option<&str>,
     ) -> Result<(), PhysicsError> {
-        self.step_and_record_with_custom(world, &[], note, |_, _, _| Ok(()))
+        self.step_and_record_with_custom(world, commands, note, |_, _, _| Ok(()))
     }
 
     /// Applies the pre-step commands, steps and records, forwarding [`RecordedCommand2dF64::Custom`] commands to
@@ -1170,44 +1171,57 @@ impl<W: std::io::Write> StreamingWorldRecorder2dF64<W> {
         self
     }
 
-    /// Records the current [`World2dF64`] state into the stream.
+    /// Records the current [`World2dF64`] state and optional pre-step commands into the stream.
     ///
     /// # Errors
     ///
-    /// Returns [`StreamingRecordingError`] on validation, encoding, or underlying I/O failure.
+    /// Returns [`StreamingRecordingError`] on validation, command encoding, keyframe encoding, or
+    /// underlying I/O failure.
     pub fn record_frame(
         &mut self,
         world: &World2dF64,
+        commands: &[RecordedCommand2dF64],
         note: Option<&str>,
     ) -> Result<(), StreamingRecordingError> {
-        self.record_frame_with_registry(world, &CustomConstraintRegistry2d::new(), note)
+        self.record_frame_with_registry(world, &CustomConstraintRegistry2d::new(), commands, note)
     }
 
-    /// Records the current [`World2dF64`] state using an explicit [`CustomConstraintRegistry2d`].
+    /// Records the current [`World2dF64`] state using an explicit [`CustomConstraintRegistry2d`]
+    /// and optional pre-step commands into the stream.
     ///
     /// # Errors
     ///
-    /// Returns [`StreamingRecordingError`] on validation, encoding, or underlying I/O failure.
+    /// Returns [`StreamingRecordingError`] on validation, command encoding, keyframe encoding, or
+    /// underlying I/O failure.
     pub fn record_frame_with_registry(
         &mut self,
         world: &World2dF64,
         registry: &CustomConstraintRegistry2d,
+        commands: &[RecordedCommand2dF64],
         note: Option<&str>,
     ) -> Result<(), StreamingRecordingError> {
         self.core.ensure_writable()?;
         let note = validate_note(note)?;
-        self.record_frame_prevalidated(world, registry, note)
+        let encoded_cmds = if commands.is_empty() {
+            None
+        } else {
+            let mut buf = Vec::new();
+            encode_commands_2d_f64(commands, &mut buf)?;
+            Some(buf)
+        };
+        self.record_frame_prevalidated(world, registry, encoded_cmds, note)
     }
 
     fn record_frame_prevalidated(
         &mut self,
         world: &World2dF64,
         registry: &CustomConstraintRegistry2d,
+        encoded_cmds: Option<Vec<u8>>,
         note: Option<String>,
     ) -> Result<(), StreamingRecordingError> {
         self.core.write_frame_prevalidated(
             world.step_index(),
-            None,
+            encoded_cmds,
             note,
             || world.canonical_digest(DigestMode::ExactInternal),
             |bytes| world.encode_binary_state_with_registry(bytes, registry),
@@ -1215,19 +1229,27 @@ impl<W: std::io::Write> StreamingWorldRecorder2dF64<W> {
         )
     }
 
-    /// Steps `world` by `fixed_dt` and streams the resulting frame atomically.
+    /// Applies `commands`, steps `world` by `fixed_dt`, and streams the resulting frame atomically.
     ///
     /// # Errors
     ///
-    /// Returns [`StreamingRecordingError`] on validation, stepping, encoding, or I/O errors while
-    /// rolling `world` back atomically.
+    /// Returns [`StreamingRecordingError`] on validation, command, stepping, encoding, or I/O
+    /// errors while rolling `world` back atomically.
     pub fn step_and_record(
         &mut self,
         world: &mut World2dF64,
+        commands: &[RecordedCommand2dF64],
         note: Option<&str>,
     ) -> Result<(), StreamingRecordingError> {
         self.core.ensure_writable()?;
         let note_owned = validate_note(note)?;
+        let encoded_cmds = if commands.is_empty() {
+            None
+        } else {
+            let mut buf = Vec::new();
+            encode_commands_2d_f64(commands, &mut buf)?;
+            Some(buf)
+        };
         let expected_tick = world
             .step_index()
             .checked_add(1)
@@ -1237,8 +1259,9 @@ impl<W: std::io::Write> StreamingWorldRecorder2dF64<W> {
         let registry = CustomConstraintRegistry2d::new();
 
         world.try_sync_transaction(|world| {
+            run_commands_2d_f64(world, commands, |_, _, _| Ok(()))?;
             world.step(dt, &InlineScheduler)?;
-            self.record_frame_prevalidated(world, &registry, note_owned)
+            self.record_frame_prevalidated(world, &registry, encoded_cmds, note_owned)
         })
     }
 
@@ -1313,7 +1336,7 @@ impl<'a> WorldReplayer2dF64<'a> {
             return Err(PhysicsError::BinarySchema);
         }
         Ok(Self {
-            storage: ReplayerStorage::Owned(decoded),
+            storage: ReplayerStorage::from_decoded(decoded, limits)?,
             limits,
         })
     }

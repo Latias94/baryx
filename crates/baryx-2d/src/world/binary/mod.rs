@@ -47,6 +47,113 @@ const ISLANDS: u32 = u32::from_le_bytes(*b"ISLS");
 const OUTPUTS: u32 = u32::from_le_bytes(*b"OUTP");
 const EXTENSIONS: u32 = u32::from_le_bytes(*b"EEXT");
 const CUSTOM: u32 = u32::from_le_bytes(*b"CUST");
+const SUBSTEP_H: u32 = u32::from_le_bytes(*b"HST2");
+
+#[inline]
+fn canon_substep_h(h: f32) -> f32 {
+    if h == 0.0 { 0.0 } else { h }
+}
+
+fn encode_substep_h(world: &World2d, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
+    let default_bits = canon_substep_h(world.prev_substep_h).to_bits();
+    let active: Vec<(u32, f32)> = world
+        .contacts
+        .iter()
+        .filter(|c| !c.retired)
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let h = canon_substep_h(c.last_h);
+            (h > 0.0 && h.to_bits() != default_bits).then_some((i as u32, h))
+        })
+        .collect();
+    let sleeping: Vec<(u32, f32)> = world
+        .sleeping_contacts
+        .iter()
+        .filter(|c| !c.retired)
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let h = canon_substep_h(c.last_h);
+            (h > 0.0 && h.to_bits() != default_bits).then_some((i as u32, h))
+        })
+        .collect();
+    let joints: Vec<(u32, f32)> = world
+        .joints
+        .iter()
+        .enumerate()
+        .filter_map(|(i, j)| {
+            if !j.alive {
+                return None;
+            }
+            let h = canon_substep_h(j.last_h);
+            (h > 0.0 && h.to_bits() != default_bits).then_some((i as u32, h))
+        })
+        .collect();
+    if active.is_empty() && sleeping.is_empty() && joints.is_empty() {
+        return Ok(());
+    }
+    let mut bytes = Vec::new();
+    let mut w = BinaryWriter::new(&mut bytes);
+    for list in [&active, &sleeping, &joints] {
+        write_len(&mut w, list.len())?;
+        for &(idx, h) in list {
+            w.u32(idx)?;
+            w.finite_f32(h)?;
+        }
+    }
+    append_section(out, SUBSTEP_H, 1, &bytes)
+}
+
+fn decode_substep_h(bytes: &[u8], world: &mut World2d) -> Result<(), PhysicsError> {
+    let default_bits = canon_substep_h(world.prev_substep_h).to_bits();
+    let mut r = BinaryReader::new(bytes);
+    let mut total = 0usize;
+
+    let read_list =
+        |r: &mut BinaryReader<'_>, max: usize| -> Result<Vec<(u32, f32)>, PhysicsError> {
+            let n = count(r, max, 8)?;
+            let mut out = Vec::new();
+            out.try_reserve_exact(n)
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
+            let mut prev: Option<u32> = None;
+            for _ in 0..n {
+                let idx = r.u32()?;
+                let h = canon_substep_h(r.finite_f32()?);
+                if prev.is_some_and(|p| idx <= p)
+                    || idx as usize >= max
+                    || h <= 0.0
+                    || h.to_bits() == default_bits
+                {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                prev = Some(idx);
+                out.push((idx, h));
+            }
+            Ok(out)
+        };
+
+    let active = read_list(&mut r, world.contacts.len())?;
+    let sleeping = read_list(&mut r, world.sleeping_contacts.len())?;
+    let joints = read_list(&mut r, world.joints.len())?;
+    finish(&r)?;
+    total += active.len() + sleeping.len() + joints.len();
+    if total == 0 {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    for (idx, h) in active {
+        world.contacts[idx as usize].last_h = h;
+    }
+    for (idx, h) in sleeping {
+        world.sleeping_contacts[idx as usize].last_h = h;
+    }
+    for (idx, h) in joints {
+        let j = &mut world.joints[idx as usize];
+        if !j.alive {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        j.last_h = h;
+    }
+    Ok(())
+}
 
 fn write_len(w: &mut BinaryWriter<'_>, len: usize) -> Result<(), PhysicsError> {
     w.u64(u64::try_from(len).map_err(|_| PhysicsError::CapacityExceeded)?)
@@ -338,26 +445,7 @@ fn decode_into(
         restore_topology(&mut world, &mut sections, &mut budget, origin)?
     };
     let ext = section(&mut sections, EXTENSIONS, &budget)?;
-    if !legacy && sections.remaining() != 0 {
-        let (tag, body) = any_section(&mut sections, &budget)?;
-        if tag == additions::TAG {
-            additions::decode(body, &mut world, &budget)?;
-            if sections.remaining() != 0 {
-                decode_custom(
-                    section(&mut sections, CUSTOM, &budget)?,
-                    &mut world,
-                    &mut budget,
-                    registry,
-                )?;
-            }
-        } else if tag == CUSTOM {
-            decode_custom(body, &mut world, &mut budget, registry)?;
-        } else {
-            return Err(PhysicsError::BinaryMalformed);
-        }
-    }
-    finish(&sections)?;
-    // V1 carries one world-wide duration only. Snapshots preserve per-row history.
+    // V1 carries one world-wide duration by default; optional HST2 overrides per-row durations.
     for c in world
         .contacts
         .iter_mut()
@@ -368,6 +456,25 @@ fn decode_into(
     for j in &mut world.joints {
         j.last_h = world.prev_substep_h;
     }
+    if !legacy && sections.remaining() != 0 {
+        let mut stage = 0u8; // 0 = before JCP2, 1 = after JCP2, 2 = after CUST, 3 = after HST2
+        while sections.remaining() != 0 {
+            let (tag, body) = any_section(&mut sections, &budget)?;
+            if tag == additions::TAG && stage < 1 {
+                additions::decode(body, &mut world, &budget)?;
+                stage = 1;
+            } else if tag == CUSTOM && stage < 2 {
+                decode_custom(body, &mut world, &mut budget, registry)?;
+                stage = 2;
+            } else if tag == SUBSTEP_H && stage < 3 {
+                decode_substep_h(body, &mut world)?;
+                stage = 3;
+            } else {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+        }
+    }
+    finish(&sections)?;
     world.extensions = receiver.extensions.clone();
     world.friction_combiner = receiver.friction_combiner.clone();
     world.restitution_combiner = receiver.restitution_combiner.clone();
@@ -493,6 +600,7 @@ fn encode_all(
             .encode_binary(&mut BinaryWriter::new(&mut section), registry)?;
         append_section(&mut payload, CUSTOM, 1, &section)?;
     }
+    encode_substep_h(w, &mut payload)?;
     encode_frame(
         out,
         if origin.is_some() {

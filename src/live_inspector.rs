@@ -361,7 +361,8 @@ pub fn capture_live_frame_2d(
 }
 
 /// Capture 2D telemetry relative to a double-precision origin. An unavailable
-/// canonical digest is represented by all zeroes in this infallible view.
+/// canonical digest is represented by all zeroes in this infallible view, and a
+/// non-finite `origin` falls back to `DVec2::ZERO`.
 #[cfg(feature = "2d")]
 pub fn capture_live_frame_2d_relative(
     world: &baryx_2d::World2d,
@@ -369,6 +370,11 @@ pub fn capture_live_frame_2d_relative(
     label: &str,
     fixed_dt: f32,
 ) -> LiveInspectorFrame {
+    let origin = if origin.is_finite() {
+        origin
+    } else {
+        baryx_foundation::math::DVec2::ZERO
+    };
     let digest = world
         .canonical_digest(baryx_core::rollback::DigestMode::ExactInternal)
         .unwrap_or_default();
@@ -989,6 +995,7 @@ mod ws_server {
         write_buf: Vec<u8>,
         write_pos: usize,
         max_outbound_bytes: usize,
+        in_fragment: bool,
     }
 
     impl ClientConn {
@@ -1002,6 +1009,7 @@ mod ws_server {
                 write_buf: Vec::new(),
                 write_pos: 0,
                 max_outbound_bytes,
+                in_fragment: false,
             }
         }
 
@@ -1228,6 +1236,10 @@ mod ws_server {
                             self.read_buf[offset + 7],
                         ]);
                         offset += 8;
+                        // RFC 6455 §5.2: the most significant bit of a 64-bit length MUST be 0.
+                        if (len >> 63) != 0 {
+                            return self.close_with_code(1002);
+                        }
                         let Ok(len) = usize::try_from(len) else {
                             return self.close_with_code(1009);
                         };
@@ -1261,18 +1273,25 @@ mod ws_server {
                 self.read_buf.drain(..frame_end);
 
                 match opcode {
-                    // Close
+                    // Close (RFC 6455 §5.5.1 & §7.4.1)
                     0x8 => {
                         if payload.len() == 1 {
                             return self.close_with_code(1002);
                         }
-                        let mut reply = Vec::new();
-                        let code = if payload.len() >= 2 {
-                            &payload[..2]
+                        let reply_code: u16 = if payload.len() >= 2 {
+                            let code = u16::from_be_bytes([payload[0], payload[1]]);
+                            if !matches!(code, 1000..=1003 | 1007..=1011 | 3000..=4999) {
+                                return self.close_with_code(1002);
+                            }
+                            if core::str::from_utf8(&payload[2..]).is_err() {
+                                return self.close_with_code(1007);
+                            }
+                            code
                         } else {
-                            &1000u16.to_be_bytes()[..]
+                            1000
                         };
-                        encode_ws_frame(0x8, code, &mut reply);
+                        let mut reply = Vec::new();
+                        encode_ws_frame(0x8, &reply_code.to_be_bytes(), &mut reply);
                         let _ = self.enqueue(&reply);
                         let _ = self.flush_nonblocking();
                         self.enter_closing();
@@ -1286,8 +1305,22 @@ mod ws_server {
                             return false;
                         }
                     }
-                    // Pong / Text / Binary / Continuation: ignore client payloads safely.
-                    0x0 | 0x1 | 0x2 | 0xA => {}
+                    // Continuation (RFC 6455 §5.4): only valid inside an open fragmented message.
+                    0x0 => {
+                        if !self.in_fragment {
+                            return self.close_with_code(1002);
+                        }
+                        self.in_fragment = !fin;
+                    }
+                    // Data frames (Text / Binary): forbidden while a fragmented message is open.
+                    0x1 | 0x2 => {
+                        if self.in_fragment {
+                            return self.close_with_code(1002);
+                        }
+                        self.in_fragment = !fin;
+                    }
+                    // Pong: ignore safely.
+                    0xA => {}
                     _ => return self.close_with_code(1002),
                 }
             }

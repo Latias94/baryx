@@ -579,7 +579,7 @@ impl<'a, P: WorldPos3> WorldReplayer3dCore<'a, P> {
             return Err(PhysicsError::BinarySchema);
         }
         Ok(Self {
-            storage: ReplayerStorage::Owned(decoded),
+            storage: ReplayerStorage::from_decoded(decoded, limits)?,
             limits,
             _pos: PhantomData,
         })

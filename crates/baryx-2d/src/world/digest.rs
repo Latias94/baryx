@@ -165,6 +165,12 @@ impl World2d {
             h.push_u32(p.pending.into());
             h.push_u64(p.trigger.map_or(0, |s| s.raw()));
         }
+        let default_h_bits = (if self.prev_substep_h == 0.0 {
+            0.0
+        } else {
+            self.prev_substep_h
+        })
+        .to_bits();
         for (contacts, parked) in [(&self.contacts, false), (&self.sleeping_contacts, true)] {
             let live = contacts.iter().filter(|c| !c.retired);
             let count = if self.removals.retired {
@@ -176,6 +182,11 @@ impl World2d {
                 h.push_u64(count as u64);
                 for c in live {
                     hash_contact(h, c)?;
+                    let ch = if c.last_h == 0.0 { 0.0 } else { c.last_h };
+                    if ch > 0.0 && ch.to_bits() != default_h_bits {
+                        h.push_u32(u32::from_le_bytes(*b"LH2C"));
+                        h.push_f32(ch)?;
+                    }
                 }
             }
         }
@@ -214,6 +225,11 @@ impl World2d {
             if j.spring.is_some() || (j.desc.hertz > 0. && j.desc.kind.ranged_distance().is_some())
             {
                 h.push_f32(j.spring_impulse)?;
+            }
+            let jh = if j.last_h == 0.0 { 0.0 } else { j.last_h };
+            if jh > 0.0 && jh.to_bits() != default_h_bits {
+                h.push_u32(u32::from_le_bytes(*b"LH2J"));
+                h.push_f32(jh)?;
             }
         }
         if self.custom.has_state() {

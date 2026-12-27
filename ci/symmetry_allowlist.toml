@@ -21,10 +21,11 @@ only_2d = [
     # 2D pull-step hooks & default step convenience alias
     "begin_step_with_hooks",
     "step_default",
-    # 2D legacy/convenience aliases and predicates
+    # 2D legacy/convenience aliases, predicates & distance-bounded point projection
     "canonical_digest",
     "cast_ray_with_predicate",
     "extension",
+    "project_point_within",
     "set_body_target_transform",
     # 2D custom constraint & breakable/spring joint APIs (3D uses user_constraint / set_joint_break_thresholds)
     "breakable_joint_desc",
@@ -136,7 +137,7 @@ only_3d = [
     "register_material",
     "remove_material",
     "split_compound_with_spares",
-    # 3D extended scene queries, collectors, nonlinear sweeps & query view
+    # 3D extended scene queries, collectors & scratch sweeps
     "cast_ray_all_targets",
     "cast_ray_f64",
     "cast_ray_f64_all_targets",
@@ -144,35 +145,20 @@ only_3d = [
     "cast_ray_f64_with_control",
     "cast_ray_with_collector",
     "cast_ray_with_control",
-    "cast_shape",
     "cast_shape_all_targets",
-    "cast_shape_nonlinear",
-    "cast_shape_nonlinear_with_collector",
-    "cast_shape_nonlinear_with_options",
     "cast_shape_nonlinear_with_scratch",
-    "cast_shape_with_collector",
-    "cast_shape_with_options",
     "cast_shape_with_scratch",
-    "collide_shape",
-    "collide_shape_with_collector",
-    "collide_shape_with_options",
-    "overlap_shape",
-    "project_point",
-    "query_view",
-    # 3D point-velocity / inverse-mass / combiner / digest / user-constraint naming
-    "inverse_mass_at_point",
+    # 3D point-velocity / combiner / digest / user-constraint naming
     "register_extension_with_owner_check",
     "state_digest",
     "step_with_scheduler",
     "try_free_velocity_at_point",
     "try_inverse_mass_at_point",
-    "try_predicted_velocity_at_point",
     "try_set_friction_combiner",
     "try_set_restitution_combiner",
     "try_velocity_at_point",
     "user_constraint",
     "user_constraint_mut",
-    "velocity_at_point",
     "visit_relative_contacts",
 ]
 
@@ -202,6 +188,11 @@ only_3d = []
 only_2d = []
 only_3d = []
 
+[streaming_world_recorder]
+# StreamingWorldRecorder2d vs StreamingWorldRecorder3dCore (100% symmetric)
+only_2d = []
+only_3d = []
+
 [world_replayer]
 # WorldReplayer2d vs WorldReplayer3dCore (100% symmetric)
 only_2d = []
@@ -220,6 +211,11 @@ only_f64 = []
 
 [world_recorder_2d_f64]
 # WorldRecorder2d vs WorldRecorder2dF64 (100% symmetric)
+only_f32 = []
+only_f64 = []
+
+[streaming_world_recorder_2d_f64]
+# StreamingWorldRecorder2d vs StreamingWorldRecorder2dF64 (100% symmetric)
 only_f32 = []
 only_f64 = []
 

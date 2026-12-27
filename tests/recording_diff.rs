@@ -2223,11 +2223,11 @@ mod i4b_closure_tests {
 
         rec_a.record_frame(&wa, Some("t0")).unwrap();
         rec_b.record_frame(&wb, Some("t0")).unwrap();
-        stream_a.record_frame(&wa, Some("t0")).unwrap();
+        stream_a.record_frame(&wa, &[], Some("t0")).unwrap();
 
         for tick in 1..=8u64 {
-            rec_a.step_and_record(&mut wa, None).unwrap();
-            stream_a.record_frame(&wa, None).unwrap();
+            rec_a.step_and_record(&mut wa, &[], None).unwrap();
+            stream_a.record_frame(&wa, &[], None).unwrap();
 
             wb.step_default(dt).unwrap();
             if tick == 6 {

@@ -53,12 +53,9 @@ fn parity_zero_rotation_rejected_atomically_across_all_worlds() {
     let mut w2 = World2d::new();
     let mut d2 = BodyDesc2d::dynamic_at(Vec2::new(1.0, 2.0));
     d2.rotation = zero_rot2;
-    assert!(matches!(
-        w2.create_body(d2),
-        Err(PhysicsError::InvalidParameter | PhysicsError::NonFinite)
-    ));
+    assert_eq!(w2.create_body(d2), Err(PhysicsError::InvalidParameter));
     let b2 = w2.create_body(BodyDesc2d::dynamic_at(Vec2::Y)).unwrap();
-    assert!(matches!(
+    assert_eq!(
         w2.set_body_transform(
             b2,
             Transform2 {
@@ -66,25 +63,25 @@ fn parity_zero_rotation_rejected_atomically_across_all_worlds() {
                 q: zero_rot2
             }
         ),
-        Err(PhysicsError::InvalidParameter | PhysicsError::NonFinite)
-    ));
+        Err(PhysicsError::InvalidParameter)
+    );
     assert_eq!(w2.body_transform(b2).unwrap().p, Vec2::Y);
 
     // World2dF64
     let mut w2f = World2dF64::new();
     let mut d2f = BodyDesc2d::dynamic_at(Vec2::ZERO);
     d2f.rotation = zero_rot2;
-    assert!(matches!(
+    assert_eq!(
         w2f.create_body_f64(DVec2::new(10_000.0, 2.0), d2f),
-        Err(PhysicsError::InvalidParameter | PhysicsError::NonFinite)
-    ));
+        Err(PhysicsError::InvalidParameter)
+    );
     let b2f = w2f
         .create_body_f64(
             DVec2::new(10_000.0, 1.0),
             BodyDesc2d::dynamic_at(Vec2::ZERO),
         )
         .unwrap();
-    assert!(matches!(
+    assert_eq!(
         w2f.set_body_transform(
             b2f,
             WorldTransform2F64 {
@@ -92,8 +89,8 @@ fn parity_zero_rotation_rejected_atomically_across_all_worlds() {
                 q: zero_rot2,
             }
         ),
-        Err(PhysicsError::InvalidParameter | PhysicsError::NonFinite)
-    ));
+        Err(PhysicsError::InvalidParameter)
+    );
     assert_eq!(
         w2f.body_transform_f64(b2f).unwrap().p,
         DVec2::new(10_000.0, 1.0)
@@ -103,34 +100,28 @@ fn parity_zero_rotation_rejected_atomically_across_all_worlds() {
     let mut w3 = World3d::new();
     let mut d3 = BodyDesc3d::dynamic_at(Vec3::Y);
     d3.rotation = zero_quat;
-    assert!(matches!(
-        w3.create_body(d3),
-        Err(PhysicsError::InvalidParameter | PhysicsError::NonFinite)
-    ));
+    assert_eq!(w3.create_body(d3), Err(PhysicsError::InvalidParameter));
     let b3 = w3.create_body(BodyDesc3d::dynamic_at(Vec3::Y)).unwrap();
-    assert!(matches!(
+    assert_eq!(
         w3.set_body_transform(b3, Vec3::X, zero_quat),
-        Err(PhysicsError::InvalidParameter | PhysicsError::NonFinite)
-    ));
+        Err(PhysicsError::InvalidParameter)
+    );
     assert_eq!(w3.body_transform(b3).unwrap().p, Vec3::Y);
 
     // World3dF64
     let mut w3f = World3dF64::new();
     let mut d3f = BodyDesc3d::<DVec3>::dynamic_at(DVec3::new(10_000.0, 2.0, 0.0));
     d3f.rotation = zero_quat;
-    assert!(matches!(
-        w3f.create_body(d3f),
-        Err(PhysicsError::InvalidParameter | PhysicsError::NonFinite)
-    ));
+    assert_eq!(w3f.create_body(d3f), Err(PhysicsError::InvalidParameter));
     let b3f = w3f
         .create_body(BodyDesc3d::<DVec3>::dynamic_at(DVec3::new(
             10_000.0, 1.0, 0.0,
         )))
         .unwrap();
-    assert!(matches!(
+    assert_eq!(
         w3f.set_body_transform(b3f, DVec3::new(10_005.0, 1.0, 0.0), zero_quat),
-        Err(PhysicsError::InvalidParameter | PhysicsError::NonFinite)
-    ));
+        Err(PhysicsError::InvalidParameter)
+    );
     assert_eq!(
         w3f.body_transform(b3f).unwrap().p,
         DVec3::new(10_000.0, 1.0, 0.0)
@@ -380,7 +371,7 @@ fn parity_reconcile_sleeping_body_respects_policy_across_all_worlds() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn parity_zero_direction_ray_returns_none_cleanly() {
+fn parity_zero_direction_ray_handled_cleanly() {
     let mut w2 = World2d::new();
     let b2 = w2.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
     w2.attach_shape(
@@ -409,7 +400,7 @@ fn parity_zero_direction_ray_returns_none_cleanly() {
     )
     .unwrap();
     w3.sync_queries().unwrap();
-    assert!(matches!(
+    assert_eq!(
         w3.cast_ray(
             Ray3d {
                 origin: Vec3::ZERO,
@@ -417,9 +408,10 @@ fn parity_zero_direction_ray_returns_none_cleanly() {
                 max_t: 10.0,
             },
             QueryFilter3d::ALL
-        ),
-        Ok(None) | Err(PhysicsError::InvalidParameter)
-    ));
+        )
+        .unwrap_err(),
+        PhysicsError::InvalidParameter
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -721,7 +713,7 @@ fn parity_recording_replayer_restore_with_stepper_across_all_four_worlds() {
             w.step(DT).unwrap();
             rec.record_frame(&w, None).unwrap();
         }
-        let expected = w.state_digest(DigestMode3d::ExactInternal);
+        let expected = w.state_digest(DigestMode3d::ExactInternal).unwrap();
         let bytes = rec.to_bytes().unwrap();
         let rep = WorldReplayer3d::from_bytes(&bytes).unwrap();
         let mut replay = World3d::new();
@@ -732,7 +724,10 @@ fn parity_recording_replayer_restore_with_stepper_across_all_four_worlds() {
         })
         .unwrap();
         assert_eq!(stepped, 5);
-        assert_eq!(replay.state_digest(DigestMode3d::ExactInternal), expected);
+        assert_eq!(
+            replay.state_digest(DigestMode3d::ExactInternal).unwrap(),
+            expected
+        );
     }
 
     // 3D f64
@@ -756,7 +751,7 @@ fn parity_recording_replayer_restore_with_stepper_across_all_four_worlds() {
             w.step(DT).unwrap();
             rec.record_frame(&w, None).unwrap();
         }
-        let expected = w.state_digest(DigestMode3d::ExactInternal);
+        let expected = w.state_digest(DigestMode3d::ExactInternal).unwrap();
         let bytes = rec.to_bytes().unwrap();
         let rep = WorldReplayer3dF64::from_bytes(&bytes).unwrap();
         let mut replay = World3dF64::new();
@@ -767,7 +762,10 @@ fn parity_recording_replayer_restore_with_stepper_across_all_four_worlds() {
         })
         .unwrap();
         assert_eq!(stepped, 5);
-        assert_eq!(replay.state_digest(DigestMode3d::ExactInternal), expected);
+        assert_eq!(
+            replay.state_digest(DigestMode3d::ExactInternal).unwrap(),
+            expected
+        );
     }
 }
 
@@ -814,4 +812,181 @@ fn parity_character_virtual_snapshot_and_free_fall_2d_and_3d() {
     assert!(c3.position().y < 5.0);
     c3.restore_state(&snap3).unwrap();
     assert_eq!(c3.position(), Vec3::new(0.0, 5.0, 0.0));
+}
+
+// ---------------------------------------------------------------------------
+// 8. Wave 5D audit regressions: 2D binary last_h & woke_up, quantized rot,
+//    StreamingWorldRecorder2dF64 commands, from_decoded limits, NaN origin
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wave5d_2d_binary_preserves_per_contact_last_h_and_woke_up_flag() {
+    use baryx::d2::{Box2d, SolverConfig};
+
+    let mut cfg = SolverConfig::default();
+    cfg.enable_sleeping = true;
+    let mut w = World2d::try_with_config(Vec2::new(0.0, -9.81), cfg).unwrap();
+
+    // Static floor.
+    let floor = w
+        .create_body(BodyDesc2d::static_at(Vec2::new(0.0, -0.5)))
+        .unwrap();
+    w.attach_shape(
+        floor,
+        ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(20.0, 0.5)).unwrap())),
+    )
+    .unwrap();
+
+    // Body A settles and sleeps at dt1 = 1/60 (its sleeping contact keeps last_h = h1).
+    let a = w
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(-3.0, 0.5)))
+        .unwrap();
+    w.attach_shape(
+        a,
+        ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap())),
+    )
+    .unwrap();
+    for _ in 0..180 {
+        w.step(1.0 / 60.0, &InlineScheduler2d).unwrap();
+    }
+    assert_eq!(w.is_body_awake(a), Some(false));
+
+    // Spawn awake body B and step at dt2 = 1/30 so world.prev_substep_h != A's parked contact last_h.
+    let b = w
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(3.0, 4.0)))
+        .unwrap();
+    w.attach_shape(
+        b,
+        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.4).unwrap())),
+    )
+    .unwrap();
+    w.step(1.0 / 30.0, &InlineScheduler2d).unwrap();
+    assert_eq!(w.is_body_awake(a), Some(false));
+
+    let mut blob = Vec::new();
+    w.encode_binary_state(&mut blob).unwrap();
+    let mut restored = World2d::new();
+    restored.decode_binary_state(&blob).unwrap();
+    assert_eq!(
+        restored
+            .canonical_digest(DigestMode2d::ExactInternal)
+            .unwrap(),
+        w.canonical_digest(DigestMode2d::ExactInternal).unwrap()
+    );
+
+    // Wake A on both worlds and step at dt2: bit-identical warm-start scaling must hold.
+    w.wake_body(a).unwrap();
+    restored.wake_body(a).unwrap();
+    w.step(1.0 / 30.0, &InlineScheduler2d).unwrap();
+    restored.step(1.0 / 30.0, &InlineScheduler2d).unwrap();
+    assert_eq!(
+        restored
+            .canonical_digest(DigestMode2d::ExactInternal)
+            .unwrap(),
+        w.canonical_digest(DigestMode2d::ExactInternal).unwrap()
+    );
+
+    // Verify woke_up flag on moved_bodies survives binary round-trip too.
+    assert!(w.moved_bodies().iter().any(|m| m.body_id == a && m.woke_up));
+    blob.clear();
+    w.encode_binary_state(&mut blob).unwrap();
+    let mut restored_wake = World2d::new();
+    restored_wake.decode_binary_state(&blob).unwrap();
+    assert!(
+        restored_wake
+            .moved_bodies()
+            .iter()
+            .any(|m| m.body_id == a && m.woke_up),
+        "BodyMoveRecord2d::woke_up must survive BARYXWLD round-trip"
+    );
+}
+
+#[test]
+fn wave5d_delta_2d_frame_matches_wire_rotation_and_streaming_f64_commands_and_limits() {
+    use baryx::delta::{DeltaLimits, decode_delta_2d};
+    use baryx::live_inspector::capture_live_frame_2d_relative;
+    use baryx::recording::{
+        RecordedCommand2dF64, RecordingLimits, StreamChunkConfig, StreamingWorldRecorder2dF64,
+        decode_recording_owned,
+    };
+
+    // C-P2-2: DeltaEncoder2d returned frame matches decoded wire frame bit-identically on off-grid Rot2.
+    let mut w2 = World2d::new();
+    let mut desc = BodyDesc2d::dynamic_at(Vec2::new(1.25, 2.5));
+    desc.rotation = Rot2::from_radians(1.0);
+    let b2 = w2.create_body(desc).unwrap();
+    w2.attach_shape(
+        b2,
+        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.4).unwrap())),
+    )
+    .unwrap();
+    let mut enc = DeltaEncoder2d::new();
+    let mut wire = Vec::new();
+    let frame = enc.encode_delta(&w2, &mut wire).unwrap();
+    let decoded = decode_delta_2d(&wire, DeltaLimits::default()).unwrap();
+    assert_eq!(frame, decoded);
+
+    // C-P2-3: capture_live_frame_2d_relative guards non-finite origin cleanly.
+    let live = capture_live_frame_2d_relative(&w2, DVec2::new(f64::NAN, 0.0), "nan-origin", DT);
+    assert!(
+        live.bodies
+            .iter()
+            .all(|b| b.pos.iter().all(|x| x.is_finite()))
+    );
+
+    // C-P1-4 & C-P2-1: StreamingWorldRecorder2dF64 records commands & from_decoded enforces limits.
+    let mut wf = World2dF64::new();
+    let bf = wf
+        .create_body_f64(
+            DVec2::new(10_000.0, 2.0),
+            BodyDesc2d::dynamic_at(Vec2::ZERO),
+        )
+        .unwrap();
+    wf.attach_shape(
+        bf,
+        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+    )
+    .unwrap();
+    let mut stream = StreamingWorldRecorder2dF64::try_new(
+        Vec::new(),
+        DT,
+        "f64-cmds",
+        StreamChunkConfig::default(),
+    )
+    .unwrap()
+    .with_keyframe_interval(10);
+    stream.record_frame(&wf, &[], None).unwrap();
+    let cmds = [RecordedCommand2dF64::ApplyImpulse {
+        body_id: bf,
+        impulse: Vec2::new(3.0, 0.0),
+    }];
+    stream.step_and_record(&mut wf, &cmds, None).unwrap();
+    let stream_bytes = stream.finish().unwrap();
+    let expected = wf.canonical_digest(DigestMode2d::ExactInternal).unwrap();
+
+    let rep = WorldReplayer2dF64::from_bytes(&stream_bytes).unwrap();
+    let mut replay = World2dF64::new();
+    rep.restore_frame(rep.frame_count() - 1, &mut replay)
+        .unwrap();
+    assert_eq!(
+        replay
+            .canonical_digest(DigestMode2d::ExactInternal)
+            .unwrap(),
+        expected
+    );
+
+    // from_decoded must reject frames exceeding max_frames and command bytes exceeding max_command_bytes.
+    let decoded_rec = decode_recording_owned(&stream_bytes, RecordingLimits::unbounded()).unwrap();
+    let mut tiny_frames = RecordingLimits::default();
+    tiny_frames.max_frames = 1;
+    assert!(matches!(
+        WorldReplayer2dF64::from_decoded(decoded_rec.clone(), tiny_frames),
+        Err(PhysicsError::BinaryLimitExceeded { .. })
+    ));
+    let mut tiny_cmds = RecordingLimits::default();
+    tiny_cmds.max_command_bytes = 2;
+    assert!(matches!(
+        WorldReplayer2dF64::from_decoded(decoded_rec, tiny_cmds),
+        Err(PhysicsError::BinaryLimitExceeded { .. })
+    ));
 }

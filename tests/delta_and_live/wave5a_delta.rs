@@ -9,7 +9,7 @@ mod two {
 
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     #[global_allocator]
-    static COUNTER: baryx::core::disjoint::CountingSystem =
+    pub(super) static COUNTER: baryx::core::disjoint::CountingSystem =
         baryx::core::disjoint::CountingSystem::new();
 
     macro_rules! check_deltas {
@@ -450,5 +450,66 @@ mod three {
         assert_eq!(dst.is_body_awake(a), Some(true));
         assert_eq!(dst.is_body_awake(b), Some(true));
         assert_eq!(dst.is_body_enabled(c), Some(false));
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[test]
+    fn delta_3d_apply_delta_with_checkpoint_into_reuses_buffers_zero_alloc() {
+        if std::env::var_os("NEXTEST").is_none()
+            && std::env::var_os("BARYX_DELTA_ALLOC_CHILD").is_none()
+        {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("BARYX_DELTA_ALLOC_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let mut src = World3d::new();
+        let mut dst = World3d::new();
+        let id = src.create_body(BodyDesc3d::dynamic_at(Vec3::Y)).unwrap();
+        assert_eq!(
+            dst.create_body(BodyDesc3d::dynamic_at(Vec3::Y)).unwrap(),
+            id
+        );
+        for w in [&mut src, &mut dst] {
+            w.attach_shape(
+                id,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+        }
+        let mut enc = DeltaEncoder3d::new();
+        let dec = DeltaDecoder3d::new();
+        let mut cp = CoreCheckpoint3d::<Vec3>::default();
+        let mut bytes = Vec::new();
+        src.set_body_velocity(id, Vec3::X, Vec3::Y).unwrap();
+        enc.encode_delta(&src, &mut bytes).unwrap();
+        let mut empty = Vec::new();
+        enc.encode_delta(&src, &mut empty).unwrap();
+        let mut frame = dec
+            .apply_delta_with_checkpoint(&mut dst, &bytes, &mut cp)
+            .unwrap();
+        for _ in 0..4 {
+            dec.apply_delta_with_checkpoint_into(&mut dst, &bytes, &mut cp, &mut frame)
+                .unwrap();
+        }
+        // Corrupt checksum once, verify retry recovers without leaking or reallocating.
+        bytes[DELTA_HEADER_LEN] ^= 1;
+        assert_eq!(
+            dec.apply_delta_with_checkpoint_into(&mut dst, &bytes, &mut cp, &mut frame),
+            Err(PhysicsError::BinaryChecksum)
+        );
+        bytes[DELTA_HEADER_LEN] ^= 1;
+
+        let before = super::two::COUNTER.counts();
+        for _ in 0..16 {
+            dec.apply_delta_with_checkpoint_into(&mut dst, &empty, &mut cp, &mut frame)
+                .unwrap();
+            dec.apply_delta_with_checkpoint_into(&mut dst, &bytes, &mut cp, &mut frame)
+                .unwrap();
+        }
+        assert_eq!(super::two::COUNTER.counts(), before);
     }
 }

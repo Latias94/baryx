@@ -484,6 +484,47 @@ impl<'a> ReplayerStorage<'a> {
         }
     }
 
+    fn from_decoded(
+        decoded: DecodedRecording,
+        limits: RecordingLimits,
+    ) -> Result<Self, PhysicsError> {
+        let limits = limits.validate()?;
+        let dt = decoded.header.fixed_dt;
+        if !dt.is_finite()
+            || !(MIN_RECORDING_DT..=MAX_RECORDING_DT).contains(&dt)
+            || decoded.archive.world_kind != decoded.header.world_kind
+            || decoded.archive.fixed_dt.to_bits() != dt.to_bits()
+            || decoded.archive.label.len() > 256
+        {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        let frame_count = decoded.archive.frames.len();
+        if frame_count > limits.max_frames {
+            return Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Frames,
+                limit: limits.max_frames,
+                requested: frame_count,
+            });
+        }
+        let mut prev_tick: Option<u64> = None;
+        for f in &decoded.archive.frames {
+            if prev_tick.is_some_and(|p| f.tick <= p) {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            prev_tick = Some(f.tick);
+            if let Some(cmds) = &f.commands {
+                if cmds.len() > limits.max_command_bytes {
+                    return Err(PhysicsError::BinaryLimitExceeded {
+                        kind: BinaryLimitKind::CommandBytes,
+                        limit: limits.max_command_bytes,
+                        requested: cmds.len(),
+                    });
+                }
+            }
+        }
+        Ok(Self::Owned(decoded))
+    }
+
     fn header(&self) -> RecordingHeader {
         match self {
             Self::Borrowed(a) => a.header,
@@ -588,6 +629,13 @@ fn replay_to_frame<W>(
                 stepper(world, gap_tick, dt)?;
             }
             if let Some(cmd_bytes) = frame.commands {
+                if cmd_bytes.len() > limits.max_command_bytes {
+                    return Err(PhysicsError::BinaryLimitExceeded {
+                        kind: BinaryLimitKind::CommandBytes,
+                        limit: limits.max_command_bytes,
+                        requested: cmd_bytes.len(),
+                    });
+                }
                 apply_cmd_bytes(world, cmd_bytes)?;
             }
             stepper(world, frame.tick, dt)?;
