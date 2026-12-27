@@ -226,8 +226,12 @@ pub struct DebugDrawFlags {
     pub velocities: bool,
     /// Joint angular arcs, prismatic rails, and swing-twist limit cones.
     pub joint_limits: bool,
-    /// Contact normal impulse arrows scaled proportionally to solved impulse.
+    /// Contact normal and friction impulse arrows scaled by solved impulse.
     pub contact_impulses: bool,
+    /// Bounds of mounted static streaming chunks.
+    pub streaming_chunks: bool,
+    /// Surface velocity arrows from the latest contact edits.
+    pub surface_motion: bool,
     /// Color constraints by deterministic solver graph color instead of fixed layer colors.
     pub graph_colors: bool,
     /// Reduced-coordinate articulation link frames, parent-child bones, and joint axes.
@@ -249,6 +253,8 @@ impl DebugDrawFlags {
         velocities: true,
         joint_limits: true,
         contact_impulses: true,
+        streaming_chunks: true,
+        surface_motion: true,
         graph_colors: true,
         articulations: true,
     };

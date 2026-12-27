@@ -88,8 +88,8 @@ pub enum PhysicsError {
 }
 
 impl PhysicsError {
-    /// Stable category tag for event ordering and deterministic state digests.
-    pub const fn category_code(self) -> u32 {
+    /// Stable numeric FFI category for event ordering and deterministic state digests.
+    pub const fn category_code(&self) -> u32 {
         match self {
             Self::NonFinite => 0,
             Self::InvalidHandle => 1,

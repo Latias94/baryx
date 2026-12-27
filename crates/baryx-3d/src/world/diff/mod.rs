@@ -635,6 +635,50 @@ pub fn diff_world_state_3d<P: WorldPos3>(
         }
     }
 
+    if let Some(d) = check_global(
+        "compounds.len",
+        a.s.ids.compounds.0.len() as u64,
+        b.s.ids.compounds.0.len() as u64,
+    ) {
+        return Some(d);
+    }
+    for (x, y) in a.s.ids.compounds.0.iter().zip(&b.s.ids.compounds.0) {
+        for (field, l, r) in [
+            ("compound.body", x.handle.body.raw(), y.handle.body.raw()),
+            (
+                "compound.ordinal",
+                x.handle.ordinal as u64,
+                y.handle.ordinal as u64,
+            ),
+            ("compound.epoch", x.ids.epoch(), y.ids.epoch()),
+            (
+                "compound.slots",
+                x.shapes.len() as u64,
+                y.shapes.len() as u64,
+            ),
+        ] {
+            if let Some(d) = check_global(field, l, r) {
+                return Some(d);
+            }
+        }
+        for (i, (l, r)) in x.shapes.iter().zip(&y.shapes).enumerate() {
+            if let Some(d) = check_global(
+                "compound.generation",
+                x.ids.generations()[i] as u64,
+                y.ids.generations()[i] as u64,
+            )
+            .or_else(|| {
+                check_global(
+                    "compound.shape",
+                    l.map_or(0, |s| s.raw()),
+                    r.map_or(0, |s| s.raw()),
+                )
+            }) {
+                return Some(d);
+            }
+        }
+    }
+
     // Joints (awake + sleeping, indexed canonically by slot)
     let joint_count = |w: &World3dCore<P>| {
         w.s.links.len()

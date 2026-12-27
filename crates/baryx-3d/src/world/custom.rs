@@ -834,6 +834,28 @@ impl<P: WorldPos3> World3dCore<P> {
         self.broad.relink = true;
         Ok(id)
     }
+    /// Borrow a registered constraint by concrete type.
+    pub fn user_constraint<T: 'static>(&self, id: UserConstraintId) -> Option<&T> {
+        self.s
+            .custom
+            .blocks
+            .iter()
+            .find(|block| block.id == id)?
+            .object
+            .as_any()
+            .downcast_ref()
+    }
+    /// Edit constraint parameters while preserving its endpoints and row count.
+    pub fn user_constraint_mut<T: 'static>(&mut self, id: UserConstraintId) -> Option<&mut T> {
+        self.s
+            .custom
+            .blocks
+            .iter_mut()
+            .find(|block| block.id == id)?
+            .object
+            .any()
+            .downcast_mut()
+    }
     /// Release the block and retire its island edges.
     pub fn remove_user_constraint(&mut self, id: UserConstraintId) -> Res {
         let i = self
@@ -843,7 +865,25 @@ impl<P: WorldPos3> World3dCore<P> {
             .iter()
             .position(|b| b.id == id)
             .ok_or(BAD)?;
+        let block = &self.s.custom.blocks[i];
+        self.broad.clear_wakes();
+        self.broad.static_wakes.extend(
+            block
+                .object
+                .bodies()
+                .iter()
+                .chain(&block.supports)
+                .copied()
+                .filter(|&body| {
+                    self.s
+                        .slot(body)
+                        .is_ok_and(|slot| slot.set_index >= FIRST_SLEEPING_SET)
+                }),
+        );
+        self.wake_collected()?;
         self.s.custom.retire(i, &mut self.islands);
+        self.broad.relink = true;
+        self.solver.invalidate_plan();
         Ok(())
     }
 }

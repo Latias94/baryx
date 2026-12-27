@@ -180,7 +180,7 @@ impl<P: WorldPos3> World3dCore<P> {
         finite(scale.is_finite())?;
         self.dynamic_slot(id)?;
         let s = self.movable(id)?;
-        self.s.sim_mut(s).gravity_scale = scale;
+        self.s.sim_mut(s).gravity_scale = flush_subnormal_f32(scale);
         Ok(())
     }
     fn change_flag(&mut self, id: BodyId, flag: u32, enabled: bool) -> Res {
@@ -450,6 +450,10 @@ impl<P: WorldPos3> World3dCore<P> {
         let i = self.joint_index(id)?;
         let j = &mut self.s.links[i];
         j.desc = d;
+        if prev.collide_connected != d.collide_connected {
+            self.broad.link_order.suppressed_dirty = true;
+            self.broad.relink = true;
+        }
         if let Some(k) = row {
             j.cache.rows[k] = 0.;
         } else {

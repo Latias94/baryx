@@ -257,15 +257,28 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Visit cached patches with local witnesses transformed to current world coordinates.
     pub fn visit_contact_manifolds(&self, f: impl FnMut(ShapeId, ShapeId, &Manifold3d)) {
-        self.visit_relative_contacts(P::default(), f);
+        self.visit_relative_contacts(DVec3::ZERO, f);
     }
-    fn visit_relative_contacts(&self, o: P, mut f: impl FnMut(ShapeId, ShapeId, &Manifold3d)) {
-        self.visit_relative_contacts_with_bodies(o, |sa, sb, _, _, m| f(sa, sb, m));
+    /// Visit mounted chunks, including their double-precision world origins.
+    pub fn visit_static_chunks(&self, mut visit: impl FnMut(StaticChunkId, &StaticChunkBvh4_3d)) {
+        for chunk in &self.s.chunks.entries {
+            visit(chunk.id, &chunk.blas);
+        }
+    }
+    /// Visit contact witnesses relative to a double-precision camera origin.
+    pub fn visit_relative_contacts(
+        &self,
+        origin: DVec3,
+        mut visit: impl FnMut(ShapeId, ShapeId, &Manifold3d),
+    ) {
+        self.visit_relative_contacts_with_bodies(origin, |pair, _, manifold| {
+            visit(pair.shapes[0], pair.shapes[1], manifold)
+        });
     }
     fn visit_relative_contacts_with_bodies(
         &self,
-        o: P,
-        mut f: impl FnMut(ShapeId, ShapeId, BodyId, BodyId, &Manifold3d),
+        origin: DVec3,
+        mut f: impl FnMut(&Pair, usize, &Manifold3d),
     ) {
         for c in ::core::iter::once(&self.s.contacts).chain(
             self.s
@@ -278,12 +291,16 @@ impl<P: WorldPos3> World3dCore<P> {
             for pair in c.live_pairs() {
                 let frame = |id| {
                     let sh = self.s.shape(id).ok()?;
-                    Some(pose(self.s.sim(self.s.slot(sh.owner).ok()?), o, sh.data()))
+                    Some(query::relative_instance(
+                        self.s.sim(self.s.slot(sh.owner).ok()?),
+                        sh.data(),
+                        origin,
+                    ))
                 };
                 let [Some(a), Some(b)] = pair.shapes.map(frame) else {
                     continue;
                 };
-                for w in c.warm(pair) {
+                for (patch, w) in c.warm(pair).iter().enumerate() {
                     let mut m = Manifold3d {
                         normal: w.normal,
                         point_count: w.count as u8,
@@ -301,13 +318,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         p.normal_impulse = w.lambda[i];
                         p.feature_id = FeatureId3d(w.ids[i]);
                     }
-                    f(
-                        pair.shapes[0],
-                        pair.shapes[1],
-                        pair.bodies[0],
-                        pair.bodies[1],
-                        &m,
-                    );
+                    f(pair, patch, &m);
                 }
             }
         }
@@ -438,6 +449,17 @@ impl<P: WorldPos3> World3dCore<P> {
             });
         }
 
+        if flags.streaming_chunks {
+            self.visit_static_chunks(|_, chunk| {
+                let bounds = Aabb3::from_f64_offset(
+                    chunk.tree.root_bounds(),
+                    chunk.origin - origin.to_dvec3(),
+                );
+                if aabb_in_bounds_3d(clip, bounds) {
+                    draw_bounds_3d(bounds, 0x00bcd4ff, sink);
+                }
+            });
+        }
         let mut colorer = LocalGraphColorer::new();
         let dyn_body = |id: BodyId| -> Option<u32> {
             let slot = self.s.slot(id).ok()?;
@@ -445,8 +467,10 @@ impl<P: WorldPos3> World3dCore<P> {
                 .then_some(id.index)
         };
 
-        if flags.contacts || flags.contact_impulses {
-            self.visit_relative_contacts_with_bodies(origin, |_, _, ba, bb, m| {
+        if flags.contacts || flags.contact_impulses || flags.surface_motion {
+            let camera = origin.to_dvec3();
+            self.visit_relative_contacts_with_bodies(camera, |pair, patch, m| {
+                let [ba, bb] = pair.bodies;
                 let color = if flags.graph_colors {
                     let c = colorer.assign(dyn_body(ba), dyn_body(bb));
                     PALETTE[c % PALETTE.len()]
@@ -465,6 +489,33 @@ impl<P: WorldPos3> World3dCore<P> {
                         let len = clamp_f32(p.normal_impulse * 0.1, 0.05, 2.0);
                         draw_arrow_3d(p.point, p.point + m.normal * len, CONTACT_IMPULSE, sink);
                     }
+                }
+                if m.point_count == 0 || !(flags.contact_impulses || flags.surface_motion) {
+                    return;
+                }
+                let center = m
+                    .points()
+                    .iter()
+                    .fold(Vec3::ZERO, |sum, point| sum + point.point)
+                    * (1.0 / f32::from(m.point_count));
+                let mut arrow = |vector: Vec3, color| {
+                    let end = center + vector;
+                    if vector.length_squared() > 1.0e-12
+                        && end.is_finite()
+                        && seg_in_bounds_3d(clip, center, end)
+                    {
+                        draw_arrow_3d(center, end, color, sink);
+                    }
+                };
+                if flags.contact_impulses {
+                    arrow(m.friction_impulse * 0.1, 0xffca28ff);
+                }
+                if flags.surface_motion
+                    && !self.broad.relink
+                    && let Some(edit) = self.broad.hook_cache.solved_edit(pair.shapes, patch)
+                    && let Ok((velocity, _)) = edit.surface_at(camera, center)
+                {
+                    arrow(velocity * 0.25, 0x26c6daff);
                 }
             });
         }

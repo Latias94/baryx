@@ -1,5 +1,6 @@
 //! Incremental fat bounds with immutable Mode-A publication (ADR-0005).
 #![warn(missing_docs)]
+use super::tree3d::TRAVERSAL_STACK_CAP;
 use super::{
     ALL_FILTERS_OPEN_BIT, Bvh4BuildScratch3d, Bvh4Leaf3d, Bvh4Node3d, CHILD_INDEX_MASK,
     CollisionFilter, EMPTY_SLOT, IS_LEAF_BIT, Ray3d, RayHit3d, tree3d::Bvh4Tree3d as SahTree,
@@ -332,6 +333,7 @@ impl RefitTree {
     fn cast(
         &self,
         ray: Ray3d,
+        bound: f32,
         filter: CollisionFilter,
         mut eval: impl FnMut(&Bvh4Leaf3d, f32, f32) -> Option<f32>,
     ) -> Option<RayHit3d> {
@@ -345,7 +347,7 @@ impl RefitTree {
         }
         let mut best: Option<RayHit3d> = None;
         let mut limit = ray.max_t;
-        let mut stack = [0usize; 128];
+        let mut stack = [0usize; TRAVERSAL_STACK_CAP];
         let mut sp = 1;
         while sp != 0 {
             sp -= 1;
@@ -358,7 +360,7 @@ impl RefitTree {
                 {
                     continue;
                 }
-                let Some(entry) = ray_entry(ray, bounds(node, slot), limit) else {
+                let Some(entry) = ray_entry(ray, bounds(node, slot), min_f32(limit, bound)) else {
                     continue;
                 };
                 let index = (child & CHILD_INDEX_MASK) as usize;
@@ -387,7 +389,7 @@ impl RefitTree {
                 }
             }
         }
-        best
+        best.filter(|hit| hit.t <= bound)
     }
 }
 fn ray_entry(ray: Ray3d, b: Aabb3, limit: f32) -> Option<f32> {
@@ -492,7 +494,7 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestRay<'_, F> {
                 }
             }
             let positive = d_axis >= 0.0;
-            let mut stack = [(0u32, 0.0f32); 64];
+            let mut stack = [(0u32, 0.0f32); TRAVERSAL_STACK_CAP];
             let mut sp = 0usize;
             let mut cur_id = 0u32;
             loop {
@@ -619,7 +621,7 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestRay<'_, F> {
         let mut limit = padded_limit(self.ray.max_t);
         let mut limit_v = s.splat_f32(limit);
         // Bounded SAH depth (<= 12) needs at most 3 pending siblings per level.
-        let mut stack = [(0u32, 0.0f32); 64];
+        let mut stack = [(0u32, 0.0f32); TRAVERSAL_STACK_CAP];
         let mut sp = 0usize;
         let mut cur_id = 0u32;
         loop {
@@ -719,7 +721,7 @@ impl<F: FnMut(u32)> Simd4Dispatch for Overlap<'_, F> {
     #[inline(always)]
     fn call<S: Simd4>(mut self, s: S) {
         // Same bounded depth as the SAH builder. Refit never changes connectivity.
-        let mut stack = [0usize; 128];
+        let mut stack = [0usize; TRAVERSAL_STACK_CAP];
         let mut sp = 1;
         let q = self.area;
         while sp != 0 {
@@ -904,9 +906,23 @@ impl Bvh4Tree3d {
         mode: SimdMode,
         eval: impl FnMut(&Bvh4Leaf3d, f32, f32) -> Option<f32>,
     ) -> Option<RayHit3d> {
+        self.cast_ray_bounded(ray, ray.max_t, filter, mode, eval)
+    }
+    /// Bound traversal by a previous hit while refining against the original ray.
+    pub fn cast_ray_bounded(
+        &self,
+        ray: Ray3d,
+        limit: f32,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        eval: impl FnMut(&Bvh4Leaf3d, f32, f32) -> Option<f32>,
+    ) -> Option<RayHit3d> {
+        if !limit.is_finite() || limit < 0.0 {
+            return None;
+        }
         match &self.storage {
-            Storage::Static(t) => t.tree.cast_ray(ray, filter, mode, eval),
-            Storage::Dynamic(t) => t.cast(ray, filter, eval),
+            Storage::Static(t) => t.tree.cast_ray_bounded(ray, limit, filter, mode, eval),
+            Storage::Dynamic(t) => t.cast(ray, limit, filter, eval),
         }
     }
     /// Finds the nearest refined Minkowski-inflated AABB sweep hit with deterministic tie breaking.

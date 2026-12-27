@@ -21,6 +21,14 @@ pub struct CollisionFilter {
     pub filters: u32,
 }
 
+const _: () = {
+    use ::core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<CollisionFilter>() == 8);
+    assert!(align_of::<CollisionFilter>() == 4);
+    assert!(offset_of!(CollisionFilter, memberships) == 0);
+    assert!(offset_of!(CollisionFilter, filters) == 4);
+};
+
 impl Default for CollisionFilter {
     #[inline(always)]
     fn default() -> Self {

@@ -177,7 +177,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 id,
                 position: d.position,
                 rotation,
-                gravity_scale: d.gravity_scale,
+                gravity_scale: flush_subnormal_f32(d.gravity_scale),
                 linear_damping: flush_subnormal_f32(d.linear_damping),
                 angular_damping: flush_subnormal_f32(d.angular_damping),
                 steps: d.extra_substeps,
@@ -352,6 +352,58 @@ impl<P: WorldPos3> World3dCore<P> {
             cursor = sh.next;
         }
         Ok(())
+    }
+
+    pub(super) fn wake_collected(&mut self) -> Res {
+        self.broad.static_wakes.sort_unstable();
+        self.broad.static_wakes.dedup();
+        if self.limits.is_some() {
+            let mut plan = ::core::mem::take(&mut self.pools.plan);
+            plan.clear();
+            let result = (|| {
+                for &body in &self.broad.static_wakes {
+                    plan.wake(&self.s, self.s.slot(body)?)?;
+                }
+                plan.check(self)
+            })();
+            self.pools.plan = plan;
+            result?;
+        }
+        self.commit_wakes()
+    }
+
+    /// Wake bodies overlapping the footprint and contact or joint neighbors of a body.
+    pub fn wake_touching(&mut self, id: BodyId) -> Res {
+        let slot = self.s.slot(id)?;
+        self.collect_static_body(*self.s.sim(slot))?;
+        if let Some(supports) = self.broad.supports.get(id.index as usize) {
+            self.broad.static_wakes.extend_from_slice(supports);
+        }
+        let neighbors = ::core::iter::once((&self.s.contacts, &self.s.links)).chain(
+            self.s
+                .sets
+                .sleeping_directory()
+                .iter()
+                .flatten()
+                .map(|slab| (&slab.contacts, &slab.joints)),
+        );
+        for (contacts, joints) in neighbors {
+            let pairs = contacts
+                .live_pairs()
+                .filter(|pair| pair.touching)
+                .map(|pair| pair.bodies);
+            let links = joints
+                .iter()
+                .map(|joint| [joint.desc.body_a, joint.desc.body_b]);
+            for [first, second] in pairs.chain(links) {
+                if first == id {
+                    self.broad.static_wakes.push(second);
+                } else if second == id {
+                    self.broad.static_wakes.push(first);
+                }
+            }
+        }
+        self.wake_collected()
     }
 
     /// Retire a body, its joints, and every attached instance.

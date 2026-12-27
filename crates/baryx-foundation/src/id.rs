@@ -15,12 +15,21 @@ static NEXT_VERSION: AtomicU64 = AtomicU64::new(1);
 ///
 /// Reusing a vacant slot advances its odd live generation so stale handles are rejected.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[repr(C)]
 pub struct CompoundChildId {
     /// Local slot index.
     pub index: u32,
     /// Odd live generation.
     pub generation: u32,
 }
+
+const _: () = {
+    use ::core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<CompoundChildId>() == 8);
+    assert!(align_of::<CompoundChildId>() == 4);
+    assert!(offset_of!(CompoundChildId, index) == 0);
+    assert!(offset_of!(CompoundChildId, generation) == 4);
+};
 
 /// Deterministic slot allocator reusing freed indices in strictly ascending order.
 ///
@@ -214,6 +223,13 @@ macro_rules! define_handle {
             pub generation: u32,
         }
 
+        const _: () = {
+            use core::mem::{align_of, offset_of, size_of};
+            assert!(size_of::<$name>() == 8);
+            assert!(align_of::<$name>() == 4);
+            assert!(offset_of!($name, index) == 0);
+            assert!(offset_of!($name, generation) == 4);
+        };
         impl $name {
             /// Null sentinel handle (`generation == 0`).
             pub const NULL: Self = Self {

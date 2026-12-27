@@ -62,8 +62,39 @@ pub struct LiveInspectorBody {
     pub com: [f32; 3],
 }
 
+/// A solved contact witness in the camera-relative frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveInspectorContact {
+    /// Witness position in meters.
+    pub point: [f32; 3],
+    /// Unit normal in canonical shape order.
+    pub normal: [f32; 3],
+    /// Compressive impulse in newton seconds.
+    pub normal_impulse: f32,
+}
+
+/// Camera-relative bounds of one mounted static chunk.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveInspectorChunk {
+    /// Lower corner in meters.
+    pub min: [f32; 3],
+    /// Upper corner in meters.
+    pub max: [f32; 3],
+}
+
+/// Camera-relative debug overlay segment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveInspectorLine {
+    /// Start point in meters.
+    pub a: [f32; 3],
+    /// End point in meters.
+    pub b: [f32; 3],
+    /// Packed RGBA color with alpha in the low byte.
+    pub color: u32,
+}
+
 /// Self-contained JSON-serializable Live Inspector frame (`v: 1`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LiveInspectorFrame {
     /// Wire schema version (always [`LIVE_INSPECTOR_PROTOCOL_VERSION`]).
     pub v: u32,
@@ -83,9 +114,42 @@ pub struct LiveInspectorFrame {
     pub stats: LiveInspectorStats,
     /// Sorted live bodies (ascending by `id`).
     pub bodies: Vec<LiveInspectorBody>,
+    /// Contact witnesses, omitted from JSON when empty.
+    pub contacts: Vec<LiveInspectorContact>,
+    /// Mounted static chunk bounds, omitted from JSON when empty.
+    pub chunks: Vec<LiveInspectorChunk>,
+    /// Host or fracture overlays, omitted from JSON when empty.
+    pub lines: Vec<LiveInspectorLine>,
+}
+
+#[cfg(feature = "3d")]
+fn xyz(value: baryx_foundation::math::Vec3) -> [f32; 3] {
+    [value.x, value.y, value.z]
+}
+
+#[cfg(feature = "3d")]
+impl baryx_3d::DebugDraw3d for LiveInspectorFrame {
+    fn line(&mut self, a: baryx_3d::Vec3, b: baryx_3d::Vec3, color: u32) {
+        self.lines.push(LiveInspectorLine {
+            a: xyz(a),
+            b: xyz(b),
+            color,
+        });
+    }
+    fn point(&mut self, _: baryx_3d::Vec3, _: f32, _: u32) {}
 }
 
 impl LiveInspectorFrame {
+    /// Append fracture bonds using the same camera origin as frame capture.
+    #[cfg(feature = "3d")]
+    pub fn push_fracture_stress<P: baryx_3d::WorldPos3>(
+        &mut self,
+        world: &baryx_3d::World3dCore<P>,
+        origin: baryx_foundation::math::DVec3,
+        fracture: &baryx_3d::FractureSystem3d,
+    ) {
+        fracture.debug_draw(world, origin, self);
+    }
     /// Serializes this frame into a canonical, deterministic JSON string without external crates.
     ///
     /// Any non-finite `f32` value (`NaN` or `±Inf`) or negative zero (`-0.0`) is clamped to `0`
@@ -182,8 +246,56 @@ impl LiveInspectorFrame {
             write_json_f32(out, b.com[2]);
             out.push_str("]}");
         }
-        out.push_str("]}");
+        out.push(']');
+        write_overlay(out, "contacts", &self.contacts, |out, contact| {
+            out.push_str("{\"point\":");
+            write_xyz(out, contact.point);
+            out.push_str(",\"normal\":");
+            write_xyz(out, contact.normal);
+            out.push_str(",\"normal_impulse\":");
+            write_json_f32(out, contact.normal_impulse);
+            out.push('}');
+        });
+        write_overlay(out, "chunks", &self.chunks, |out, chunk| {
+            out.push_str("{\"min\":");
+            write_xyz(out, chunk.min);
+            out.push_str(",\"max\":");
+            write_xyz(out, chunk.max);
+            out.push('}');
+        });
+        write_overlay(out, "lines", &self.lines, |out, line| {
+            out.push_str("{\"a\":");
+            write_xyz(out, line.a);
+            out.push_str(",\"b\":");
+            write_xyz(out, line.b);
+            let _ = write!(out, ",\"color\":{}}}", line.color);
+        });
+        out.push('}');
     }
+}
+
+fn write_overlay<T>(out: &mut String, name: &str, items: &[T], emit: impl Fn(&mut String, &T)) {
+    if items.is_empty() {
+        return;
+    }
+    let _ = write!(out, ",\"{name}\":[");
+    for (index, item) in items.iter().enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        emit(out, item);
+    }
+    out.push(']');
+}
+
+fn write_xyz(out: &mut String, [x, y, z]: [f32; 3]) {
+    out.push('[');
+    write_json_f32(out, x);
+    out.push(',');
+    write_json_f32(out, y);
+    out.push(',');
+    write_json_f32(out, z);
+    out.push(']');
 }
 
 fn write_hex_lower(out: &mut String, bytes: &[u8]) {
@@ -238,13 +350,44 @@ pub fn capture_live_frame_2d(
     label: &str,
     fixed_dt: f32,
 ) -> Result<LiveInspectorFrame, baryx_foundation::error::PhysicsError> {
+    let digest = world.canonical_digest(baryx_core::rollback::DigestMode::ExactInternal)?;
+    Ok(frame_2d_relative(
+        world,
+        baryx_foundation::math::DVec2::ZERO,
+        label,
+        fixed_dt,
+        digest,
+    ))
+}
+
+/// Capture 2D telemetry relative to a double-precision origin. An unavailable
+/// canonical digest is represented by all zeroes in this infallible view.
+#[cfg(feature = "2d")]
+pub fn capture_live_frame_2d_relative(
+    world: &baryx_2d::World2d,
+    origin: baryx_foundation::math::DVec2,
+    label: &str,
+    fixed_dt: f32,
+) -> LiveInspectorFrame {
+    let digest = world
+        .canonical_digest(baryx_core::rollback::DigestMode::ExactInternal)
+        .unwrap_or_default();
+    frame_2d_relative(world, origin, label, fixed_dt, digest)
+}
+
+#[cfg(feature = "2d")]
+fn frame_2d_relative(
+    world: &baryx_2d::World2d,
+    origin: baryx_foundation::math::DVec2,
+    label: &str,
+    fixed_dt: f32,
+    digest: [u8; 32],
+) -> LiveInspectorFrame {
     use alloc::collections::BTreeMap;
-    use baryx_core::rollback::DigestMode;
     use baryx_core::solver_sets::BodyType;
     use baryx_foundation::id::BodyId;
-    use baryx_foundation::math::{Aabb2, Vec2, atan2, max_f32, sin_cos};
+    use baryx_foundation::math::{Aabb2, DVec2, Vec2, atan2, max_f32, sin_cos};
 
-    let digest = world.canonical_digest(DigestMode::ExactInternal)?;
     let prof = world.step_profile();
     let stats = world.stats();
     let total_ns = prof.nanos.iter().copied().fold(0u64, u64::saturating_add);
@@ -278,12 +421,14 @@ pub fn capture_live_frame_2d(
         };
         let awake = world.is_body_awake(id).unwrap_or(false);
         let (lin, _) = world.body_velocity(id).unwrap_or((Vec2::ZERO, 0.0));
+        let position = DVec2::from(tf.p);
+        let relative = position.sub_to_f32(origin);
         let half_a = atan2(tf.q.sin, tf.q.cos) * 0.5;
         let (sz, cw) = sin_cos(half_a);
         let (half_extents, center) = match local_bounds.get(&id) {
             Some(b) => {
                 let local_mid = (b.min + b.max) * 0.5;
-                let world_mid = tf.p + tf.q.rotate(local_mid);
+                let world_mid = position.offset(tf.q.rotate(local_mid)).sub_to_f32(origin);
                 (
                     [
                         max_f32((b.max.x - b.min.x) * 0.5, 0.02),
@@ -293,16 +438,19 @@ pub fn capture_live_frame_2d(
                     [world_mid.x, world_mid.y, 0.0],
                 )
             }
-            None => ([0.25, 0.25, 0.1], [tf.p.x, tf.p.y, 0.0]),
+            None => ([0.25, 0.25, 0.1], [relative.x, relative.y, 0.0]),
         };
-        let com_v = world
-            .body_mobility_world(id)
-            .map_or(tf.p, |(com, _, _)| com);
+        let com_v = DVec2::from(
+            world
+                .body_mobility_world(id)
+                .map_or(tf.p, |(com, _, _)| com),
+        )
+        .sub_to_f32(origin);
         bodies.push(LiveInspectorBody {
             id: id.raw(),
             kind,
             awake,
-            pos: [tf.p.x, tf.p.y, 0.0],
+            pos: [relative.x, relative.y, 0.0],
             rot: [0.0, 0.0, sz, cw],
             vel: [lin.x, lin.y, 0.0],
             half_extents,
@@ -312,7 +460,7 @@ pub fn capture_live_frame_2d(
     });
     bodies.sort_unstable_by_key(|b| b.id);
 
-    Ok(LiveInspectorFrame {
+    LiveInspectorFrame {
         v: LIVE_INSPECTOR_PROTOCOL_VERSION,
         dim: 2,
         tick: world.step_index(),
@@ -333,7 +481,8 @@ pub fn capture_live_frame_2d(
             joints: stats.joint_count.min(u32::MAX as usize) as u32,
         },
         bodies,
-    })
+        ..Default::default()
+    }
 }
 
 /// Captures a [`LiveInspectorFrame`] from a hybrid double-precision [`baryx_2d::World2dF64`]
@@ -454,6 +603,7 @@ pub fn capture_live_frame_2d_f64(
             joints: stats.joint_count.min(u32::MAX as usize) as u32,
         },
         bodies,
+        ..Default::default()
     })
 }
 
@@ -474,12 +624,41 @@ pub fn capture_live_frame_3d_relative<P: baryx_3d::WorldPos3>(
     label: &str,
     fixed_dt: f32,
 ) -> Result<LiveInspectorFrame, baryx_foundation::error::PhysicsError> {
-    use alloc::collections::BTreeMap;
+    let mut frame = LiveInspectorFrame::default();
+    capture_live_frame_3d_into(
+        world,
+        origin,
+        label,
+        fixed_dt,
+        &mut LiveInspectorScratch::default(),
+        &mut frame,
+    )?;
+    Ok(frame)
+}
+
+/// Reusable per-body bounds and half-space flags for 3D frame capture.
+#[cfg(feature = "3d")]
+#[derive(Default)]
+pub struct LiveInspectorScratch {
+    bounds: Vec<(Option<baryx_foundation::math::Aabb3>, bool)>,
+}
+
+/// Capture a fresh frame, clearing prior overlays and reusing all warmed buffers.
+/// Returns a validation or digest error before modifying the output.
+#[cfg(feature = "3d")]
+pub fn capture_live_frame_3d_into<P: baryx_3d::WorldPos3>(
+    world: &baryx_3d::World3dCore<P>,
+    origin: baryx_foundation::math::DVec3,
+    label: &str,
+    fixed_dt: f32,
+    scratch: &mut LiveInspectorScratch,
+    out_frame: &mut LiveInspectorFrame,
+) -> Result<(), baryx_foundation::error::PhysicsError> {
     use baryx_3d::Shape3d;
     use baryx_core::rollback::DigestMode;
     use baryx_core::solver_sets::BodyType;
     use baryx_foundation::error::PhysicsError;
-    use baryx_foundation::id::BodyId;
+
     use baryx_foundation::math::{Aabb3, Vec3, max_f32};
 
     if !origin.is_finite() {
@@ -492,11 +671,15 @@ pub fn capture_live_frame_3d_relative<P: baryx_3d::WorldPos3>(
     let total_ns = prof.nanos.iter().copied().fold(0u64, u64::saturating_add);
     let broadphase_ns = prof.nanos[0].saturating_add(prof.nanos[8]);
 
-    let mut local_bounds: BTreeMap<BodyId, Aabb3> = BTreeMap::new();
-    let mut has_halfspace: BTreeMap<BodyId, bool> = BTreeMap::new();
+    scratch.bounds.clear();
     world.visit_shapes(|_, owner, desc| {
+        let index = owner.index as usize;
+        if index >= scratch.bounds.len() {
+            scratch.bounds.resize(index + 1, (None, false));
+        }
+        let (bounds, halfspace) = &mut scratch.bounds[index];
         if matches!(desc.shape.baked(), Shape3d::HalfSpace(_)) {
-            has_halfspace.insert(owner, true);
+            *halfspace = true;
             return;
         }
         let aabb = desc.shape.compute_aabb(desc.local_transform);
@@ -510,14 +693,13 @@ pub fn capture_live_frame_3d_relative<P: baryx_3d::WorldPos3>(
             && aabb.max.y >= aabb.min.y
             && aabb.max.z >= aabb.min.z
         {
-            local_bounds
-                .entry(owner)
-                .and_modify(|acc| *acc = acc.union(aabb))
-                .or_insert(aabb);
+            *bounds = Some(bounds.map_or(aabb, |previous| previous.union(aabb)));
         }
     });
 
-    let mut bodies = Vec::with_capacity(stats.body_count);
+    let bodies = &mut out_frame.bodies;
+    bodies.clear();
+    bodies.reserve(stats.body_count);
     world.visit_bodies(|id, pose| {
         let kind = match world.body_type(id).unwrap_or(BodyType::Static) {
             BodyType::Static => 0u8,
@@ -528,8 +710,13 @@ pub fn capture_live_frame_3d_relative<P: baryx_3d::WorldPos3>(
         let (lin, _) = world.body_velocity(id).unwrap_or((Vec3::ZERO, Vec3::ZERO));
         let pos_d = pose.p.to_dvec3();
         let rel_p = pos_d.sub_to_f32(origin);
-        let (half_extents, center) = match local_bounds.get(&id) {
-            Some(b) => {
+        let (half_extents, center) = match scratch
+            .bounds
+            .get(id.index as usize)
+            .copied()
+            .unwrap_or_default()
+        {
+            (Some(b), _) => {
                 let local_mid = (b.min + b.max) * 0.5;
                 let rel_mid = pos_d.offset(pose.q.rotate(local_mid)).sub_to_f32(origin);
                 (
@@ -541,10 +728,8 @@ pub fn capture_live_frame_3d_relative<P: baryx_3d::WorldPos3>(
                     [rel_mid.x, rel_mid.y, rel_mid.z],
                 )
             }
-            None if has_halfspace.contains_key(&id) => {
-                ([20.0, 0.1, 20.0], [rel_p.x, rel_p.y, rel_p.z])
-            }
-            None => ([0.25, 0.25, 0.25], [rel_p.x, rel_p.y, rel_p.z]),
+            (None, true) => ([20.0, 0.1, 20.0], [rel_p.x, rel_p.y, rel_p.z]),
+            (None, false) => ([0.25, 0.25, 0.25], [rel_p.x, rel_p.y, rel_p.z]),
         };
         let com_d = world
             .body_mobility_world(id)
@@ -564,28 +749,50 @@ pub fn capture_live_frame_3d_relative<P: baryx_3d::WorldPos3>(
     });
     bodies.sort_unstable_by_key(|b| b.id);
 
-    Ok(LiveInspectorFrame {
-        v: LIVE_INSPECTOR_PROTOCOL_VERSION,
-        dim: 3,
-        tick: world.step_index(),
-        digest,
-        label: String::from(label),
-        fixed_dt,
-        profile: LiveInspectorProfile {
-            broadphase_us: broadphase_ns / 1_000,
-            narrowphase_us: prof.nanos[1] / 1_000,
-            solver_us: prof.nanos[5] / 1_000,
-            total_us: total_ns / 1_000,
-        },
-        stats: LiveInspectorStats {
-            bodies: stats.body_count.min(u32::MAX as usize) as u32,
-            awake: stats.awake_dynamic_body_count.min(u32::MAX as usize) as u32,
-            sleeping: stats.sleeping_dynamic_body_count.min(u32::MAX as usize) as u32,
-            contacts: stats.contact_point_count.min(u32::MAX as usize) as u32,
-            joints: stats.joint_count.min(u32::MAX as usize) as u32,
-        },
-        bodies,
-    })
+    let contacts = &mut out_frame.contacts;
+    contacts.clear();
+    contacts.reserve(stats.contact_point_count);
+    world.visit_relative_contacts(origin, |_, _, manifold| {
+        for point in manifold.points() {
+            contacts.push(LiveInspectorContact {
+                point: xyz(point.point),
+                normal: xyz(manifold.normal),
+                normal_impulse: point.normal_impulse,
+            });
+        }
+    });
+    let chunks = &mut out_frame.chunks;
+    chunks.clear();
+    chunks.reserve(stats.static_chunk_count);
+    world.visit_static_chunks(|_, chunk| {
+        let bounds = Aabb3::from_f64_offset(chunk.tree.root_bounds(), chunk.origin - origin);
+        chunks.push(LiveInspectorChunk {
+            min: xyz(bounds.min),
+            max: xyz(bounds.max),
+        });
+    });
+    out_frame.lines.clear();
+    out_frame.label.clear();
+    out_frame.label.push_str(label);
+    out_frame.v = LIVE_INSPECTOR_PROTOCOL_VERSION;
+    out_frame.dim = 3;
+    out_frame.tick = world.step_index();
+    out_frame.digest = digest;
+    out_frame.fixed_dt = fixed_dt;
+    out_frame.profile = LiveInspectorProfile {
+        broadphase_us: broadphase_ns / 1_000,
+        narrowphase_us: prof.nanos[1] / 1_000,
+        solver_us: prof.nanos[5] / 1_000,
+        total_us: total_ns / 1_000,
+    };
+    out_frame.stats = LiveInspectorStats {
+        bodies: stats.body_count.min(u32::MAX as usize) as u32,
+        awake: stats.awake_dynamic_body_count.min(u32::MAX as usize) as u32,
+        sleeping: stats.sleeping_dynamic_body_count.min(u32::MAX as usize) as u32,
+        contacts: stats.contact_point_count.min(u32::MAX as usize) as u32,
+        joints: stats.joint_count.min(u32::MAX as usize) as u32,
+    };
+    Ok(())
 }
 
 /// Captures a [`LiveInspectorFrame`] from a 3D [`baryx_3d::World3d`].
@@ -1330,6 +1537,125 @@ mod tests {
     #[cfg(feature = "std")]
     use alloc::format;
 
+    #[cfg(all(feature = "std", feature = "3d"))]
+    #[global_allocator]
+    static COUNTER: baryx_core::disjoint::CountingSystem =
+        baryx_core::disjoint::CountingSystem::new();
+
+    #[cfg(feature = "2d")]
+    #[test]
+    fn relative_capture_subtracts_camera_before_narrowing() {
+        use baryx_2d::{BodyDesc2d, Box2d, Shape2d, ShapeDesc2d, World2d};
+        use baryx_foundation::math::{DVec2, Vec2};
+        let mut world = World2d::new();
+        let body = world
+            .create_body(BodyDesc2d::static_at(Vec2::new(1.0e8, 4.)))
+            .unwrap();
+        let mut shape = ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap()));
+        shape.local_transform.p = Vec2::X * 0.5;
+        world.attach_shape(body, shape).unwrap();
+        let frame =
+            capture_live_frame_2d_relative(&world, DVec2::new(1.0e8 + 0.25, 2.), "relative", 0.01);
+        assert_eq!(frame.bodies[0].pos, [-0.25, 2., 0.]);
+        assert_eq!(frame.bodies[0].center, [0.25, 2., 0.]);
+        assert_eq!(
+            capture_live_frame_2d(&world, "zero", 0.01).unwrap(),
+            capture_live_frame_2d_relative(&world, DVec2::ZERO, "zero", 0.01)
+        );
+    }
+
+    #[cfg(all(feature = "std", feature = "3d"))]
+    #[test]
+    fn warmed_capture_reuses_buffers_and_emits_overlays() {
+        use baryx_3d::*;
+        use baryx_foundation::bvh::{Bvh4Leaf3d, StaticChunkBvh4_3d};
+        use baryx_foundation::math::{Aabb3, DVec3};
+        if std::env::var_os("NEXTEST").is_none()
+            && std::env::var_os("BARYX_ISOLATED_ALLOC_CHECK").is_none()
+        {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env("BARYX_ISOLATED_ALLOC_CHECK", "1")
+                .args([
+                    "--exact",
+                    "live_inspector::tests::warmed_capture_reuses_buffers_and_emits_overlays",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let mut world = World3d::new();
+        let origin = DVec3::new(10., 0., 0.);
+        let leaf = Bvh4Leaf3d {
+            bounds: Aabb3::new(Vec3::splat(-1.), Vec3::splat(1.)),
+            leaf_id: 1,
+            tie_key: 1,
+            filter: CollisionFilter::ALL,
+        };
+        world
+            .mount_static_chunk(StaticChunkBvh4_3d::prepare(origin, alloc::vec![leaf]))
+            .unwrap();
+        let ball = || ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+        let body = world
+            .create_body(BodyDesc3d::dynamic_at(Vec3::new(10., 1.49, 0.)))
+            .unwrap();
+        world.attach_shape(body, ball()).unwrap();
+        let parent = world
+            .create_body(BodyDesc3d::static_at(Vec3::X * 14.))
+            .unwrap();
+        let chunks = [0., 1.].map(|offset| {
+            let mut shape = ball();
+            shape.local_transform.p = Vec3::X * offset;
+            FractureChunkDesc3d {
+                shape,
+                anchored: true,
+            }
+        });
+        let bond = FractureBondDesc3d {
+            a: 0,
+            b: 1,
+            centroid: Vec3::X * 0.5,
+            normal: Vec3::X,
+            area: 1.,
+            strength: 2.,
+            impulse_threshold: 0.,
+        };
+        let asset = FractureAsset3d::new(chunks.to_vec(), alloc::vec![bond]).unwrap();
+        let fracture = FractureSystem3d::attach(&mut world, parent, asset.into()).unwrap();
+        world.step(0.01).unwrap();
+        let mut frame = LiveInspectorFrame::default();
+        let mut scratch = LiveInspectorScratch::default();
+        let mut capture = |frame: &mut LiveInspectorFrame| {
+            capture_live_frame_3d_into(&world, origin, "scene", 0.01, &mut scratch, frame).unwrap();
+            frame.push_fracture_stress(&world, origin, &fracture);
+        };
+        capture(&mut frame);
+        let before = COUNTER.counts();
+        for _ in 0..16 {
+            capture(&mut frame);
+        }
+        assert_eq!(COUNTER.counts(), before);
+        assert_eq!(frame.chunks.len(), 1);
+        assert_eq!(frame.chunks[0].min, [-1.; 3]);
+        assert_eq!(frame.lines.len(), 1);
+        assert_eq!(frame.lines[0].a, [4., 0., 0.]);
+        assert!(
+            frame
+                .contacts
+                .iter()
+                .any(|contact| contact.normal_impulse > 0. && contact.point[0] == 0.)
+        );
+        let json = frame.to_json();
+        for key in [
+            "\"contacts\":[{",
+            "\"chunks\":[{",
+            "\"lines\":[{",
+            "\"normal_impulse\":",
+        ] {
+            assert!(json.contains(key));
+        }
+    }
+
     #[test]
     fn json_string_escaping_and_canonical_numbers() {
         let frame = LiveInspectorFrame {
@@ -1363,6 +1689,7 @@ mod tests {
                 center: [0.25, 1.5, 0.0],
                 com: [-0.0, 1.25, 0.0],
             }],
+            ..Default::default()
         };
         let json = frame.to_json();
         assert!(json.contains("\"v\":1,\"dim\":3,\"tick\":42"));

@@ -76,6 +76,7 @@ pub(super) fn combine_material_coeffs(
 
 /// Linear and angular velocity of a contact surface.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
 pub struct SurfaceMotion3d {
     /// Linear velocity in world space.
     pub linear: Vec3,
@@ -84,14 +85,32 @@ pub struct SurfaceMotion3d {
     /// World-space origin for the angular term, evaluated at the contact centre.
     pub reference_offset: Vec3,
 }
+
+const _: () = {
+    use ::core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<SurfaceMotion3d>() == 36);
+    assert!(align_of::<SurfaceMotion3d>() == 4);
+    assert!(offset_of!(SurfaceMotion3d, linear) == 0);
+    assert!(offset_of!(SurfaceMotion3d, angular) == 12);
+    assert!(offset_of!(SurfaceMotion3d, reference_offset) == 24);
+};
 /// Per-side inverse mass and inertia multipliers for one contact.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
 pub struct ContactMassScale3d {
     /// Inverse mass multipliers in canonical shape order.
     pub inv_mass: [f32; 2],
     /// Inverse inertia multipliers in canonical shape order.
     pub inv_inertia: [f32; 2],
 }
+
+const _: () = {
+    use ::core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<ContactMassScale3d>() == 16);
+    assert!(align_of::<ContactMassScale3d>() == 4);
+    assert!(offset_of!(ContactMassScale3d, inv_mass) == 0);
+    assert!(offset_of!(ContactMassScale3d, inv_inertia) == 8);
+};
 impl Default for ContactMassScale3d {
     fn default() -> Self {
         Self {
@@ -487,6 +506,17 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         let n = surface.map(|s| s.normal.normalize_or_zero());
         check(n.is_none_or(|n| n.is_finite() && n != Vec3::ZERO))?;
+        if self
+            .s
+            .passage
+            .surfaces
+            .iter()
+            .find(|entry| entry.0 == id)
+            .map(|entry| entry.2)
+            == n
+        {
+            return Ok(());
+        }
         let slot = self.s.slot(b)?;
         self.broad.clear_wakes();
         if slot.set_index != SET_DISABLED {
@@ -588,6 +618,20 @@ pub(super) struct HookCache {
     edits: Vec<(([ShapeId; 2], usize), SolverContact3d)>,
 }
 impl HookCache {
+    pub(super) fn solved_edit(
+        &self,
+        shapes: [ShapeId; 2],
+        patch: usize,
+    ) -> Option<&SolverContact3d> {
+        let start = self.edits.partition_point(|entry| entry.0.0 < shapes);
+        self.edits[start..]
+            .iter()
+            .take_while(|entry| entry.0.0 == shapes)
+            .map(|(_, edit)| edit)
+            .filter(|edit| edit.solves())
+            .nth(patch)
+    }
+
     #[cfg(feature = "articulation")]
     pub(super) fn link_overlaps(&self, out: &mut Vec<SensorEvent>) {
         out.extend(

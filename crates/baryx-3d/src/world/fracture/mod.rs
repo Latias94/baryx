@@ -80,6 +80,29 @@ pub struct FractureSystem3d {
 pub type FractureInstance3d = FractureSystem3d;
 
 impl FractureSystem3d {
+    /// Draw bonds from green through yellow to red as their strength is depleted.
+    pub fn debug_draw<P: WorldPos3>(
+        &self,
+        world: &World3dCore<P>,
+        origin: DVec3,
+        draw: &mut impl DebugDraw3d,
+    ) {
+        let endpoint = |index: u32| {
+            let shape = world.s.shape(self.shapes[index as usize]).ok()?;
+            let body = world.s.sim(world.s.slot(shape.owner).ok()?);
+            Some(query::instance(body, shape.data()).sub_to_f32(origin))
+        };
+        for (bond, &health) in self.asset.bonds.iter().zip(&self.state.bond_health) {
+            let (Some(start), Some(end)) = (endpoint(bond.a), endpoint(bond.b)) else {
+                continue;
+            };
+            let damage = clamp_f32(1.0 - health / bond.strength, 0.0, 1.0);
+            let red = (min_f32(damage * 2.0, 1.0) * 255.0) as u32;
+            let green = (min_f32((1.0 - damage) * 2.0, 1.0) * 255.0) as u32;
+            draw.line(start, end, (red << 24) | (green << 16) | 0xff);
+        }
+    }
+
     /// Atomically attaches the chunks to an enabled rigid body.
     pub fn attach<P: WorldPos3>(
         world: &mut World3dCore<P>,

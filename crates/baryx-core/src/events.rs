@@ -50,6 +50,7 @@ pub struct ContactEvent {
 
 /// Deterministic sensor enter/exit event emitted after stepping.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(C)]
 pub struct SensorEvent {
     /// Sensor shape handle.
     pub sensor_shape: ShapeId,
@@ -63,9 +64,21 @@ pub struct SensorEvent {
     pub entered: bool,
 }
 
+const _: () = {
+    use ::core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<SensorEvent>() == 36);
+    assert!(align_of::<SensorEvent>() == 4);
+    assert!(offset_of!(SensorEvent, sensor_shape) == 0);
+    assert!(offset_of!(SensorEvent, visitor_shape) == 8);
+    assert!(offset_of!(SensorEvent, sensor_body) == 16);
+    assert!(offset_of!(SensorEvent, visitor_body) == 24);
+    assert!(offset_of!(SensorEvent, entered) == 32);
+};
+
 /// A joint whose peak reaction exceeded a threshold. Endpoint order follows
 /// the descriptor. Force and torque peaks may come from different substeps.
 #[derive(Copy, Clone, Debug, PartialEq)]
+#[repr(C)]
 pub struct JointBrokenEvent {
     /// Handle before retirement.
     pub joint_id: JointId,
@@ -78,6 +91,17 @@ pub struct JointBrokenEvent {
     /// Largest endpoint reaction torque in newton metres, excluding lever arms.
     pub torque: f32,
 }
+
+const _: () = {
+    use ::core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<JointBrokenEvent>() == 32);
+    assert!(align_of::<JointBrokenEvent>() == 4);
+    assert!(offset_of!(JointBrokenEvent, joint_id) == 0);
+    assert!(offset_of!(JointBrokenEvent, body_a) == 8);
+    assert!(offset_of!(JointBrokenEvent, body_b) == 16);
+    assert!(offset_of!(JointBrokenEvent, force) == 24);
+    assert!(offset_of!(JointBrokenEvent, torque) == 28);
+};
 
 /// Event emitted when the NaN/Inf firewall isolates an invalid body state.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

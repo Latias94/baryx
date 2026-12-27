@@ -161,7 +161,9 @@ impl<P: WorldPos3> World3dCore<P> {
             return Err(PhysicsError::CapacityExceeded);
         }
         let bounds = self.validate_bounds(self.s.sim(s), &d)?;
-        let mass = self.proposed_mass(s, s.body_type(), None, Some(&d))?;
+        let mass = (!d.is_sensor)
+            .then(|| self.proposed_mass(s, s.body_type(), None, Some(&d)))
+            .transpose()?;
         if standalone && s.set_index == SET_STATIC {
             self.plan_static_shape(*self.s.sim(s), &d)?;
             // Building an initial scene must preserve explicitly parked bodies
@@ -198,7 +200,9 @@ impl<P: WorldPos3> World3dCore<P> {
         if self.proxies_by_shape.len() <= i as usize {
             self.proxies_by_shape.resize(i as usize + 1, None);
         }
-        self.clear_mass_override(owner);
+        if mass.is_some() {
+            self.clear_mass_override(owner);
+        }
         self.s.sensors.register(id, d.is_sensor);
         let next = self.s.sim(s).head;
         *self.shape_mut(id)? = ShapeSlot3d {
@@ -213,9 +217,10 @@ impl<P: WorldPos3> World3dCore<P> {
             let slab = self.s.sets.sleeping_set_mut(s.set_index).ok_or(BAD)?;
             let body = &mut slab.bodies[s.local_index as usize];
             body.head = Some(id);
-            let changed = (body.center, body.inv_mass, body.inertia) != mass;
-            (body.center, body.inv_mass, body.inertia) = mass;
-            if changed {
+            if let Some(mass) = mass
+                && (body.center, body.inv_mass, body.inertia) != mass
+            {
+                (body.center, body.inv_mass, body.inertia) = mass;
                 slab.contacts.reset_body_impulses(owner);
                 self.reset_links(owner);
             }
@@ -224,7 +229,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.slot_mut(owner.index)?.shape_count += 1;
         if standalone {
-            if !parked {
+            if !parked && let Some(mass) = mass {
                 self.commit_mass(s, mass);
             }
             self.set_proxy(id, |_, _| Some(bounds))?;
@@ -235,12 +240,14 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn detach_shape(&mut self, id: ShapeId) -> Res {
         let owner = self.s.shape(id)?.owner;
         let s = self.s.editable(owner)?;
-        let mass = self.proposed_mass(s, s.body_type(), Some(id), None)?;
+        let mass = (!self.s.shape(id)?.data().is_sensor)
+            .then(|| self.proposed_mass(s, s.body_type(), Some(id), None))
+            .transpose()?;
         if s.set_index == SET_STATIC {
             self.broad.clear_wakes();
         }
         self.preflight_body(owner)?;
-        self.invalidate(owner, Some(id))?;
+        self.invalidate_shape(owner, id, mass.is_some())?;
         self.prepare_shape_edit_ids();
         let s = self.s.slot(owner)?;
         self.proxy(id, false)?;
@@ -259,17 +266,41 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.s.passage.detach(id, owner);
         Arc::make_mut(&mut self.s.ids).compounds.detach(owner, id);
-        self.clear_mass_override(owner);
         self.s.sensors.register(id, false);
         *self.shape_mut(id)? = Default::default();
         Arc::make_mut(&mut self.s.ids)
             .shape
             .free(id.index, id.generation);
         self.slot_mut(owner.index)?.shape_count -= 1;
-        self.commit_mass(s, mass);
+        if let Some(mass) = mass {
+            self.clear_mass_override(owner);
+            self.commit_mass(s, mass);
+        }
+        Ok(())
+    }
+    fn invalidate_shape(&mut self, owner: BodyId, id: ShapeId, mass_edit: bool) -> Res {
+        if mass_edit {
+            return self.invalidate(owner, Some(id));
+        }
+        if self.s.slot(owner)?.set_index == SET_STATIC {
+            self.collect_shape_wakes(owner, id)?;
+            self.wake_collected()?;
+        } else {
+            self.wake_body(owner)?;
+            self.wake_dependents(owner)?;
+        }
+        self.retire_contacts(owner, Some(id));
         Ok(())
     }
     pub(super) fn edit(&mut self, id: ShapeId, f: impl FnOnce(&mut ShapeDesc3d)) -> Res {
+        self.edit_shape(id, true, f)
+    }
+    fn edit_shape(
+        &mut self,
+        id: ShapeId,
+        mass_edit: bool,
+        f: impl FnOnce(&mut ShapeDesc3d),
+    ) -> Res {
         let sh = self.s.shape(id)?;
         let owner = sh.owner;
         let mut d = sh.data().clone();
@@ -277,18 +308,22 @@ impl<P: WorldPos3> World3dCore<P> {
         let s = self.s.editable(owner)?;
         validate_shape(&mut d, s.body_type())?;
         self.validate_bounds(self.s.sim(s), &d)?;
-        let mass = self.proposed_mass(s, s.body_type(), Some(id), Some(&d))?;
+        let mass = (mass_edit && !(sh.data().is_sensor && d.is_sensor))
+            .then(|| self.proposed_mass(s, s.body_type(), Some(id), Some(&d)))
+            .transpose()?;
         if s.set_index == SET_STATIC {
             self.plan_static_shape(*self.s.sim(s), &d)?;
         }
         self.preflight_body(owner)?;
-        self.invalidate(owner, Some(id))?;
-        self.clear_mass_override(owner);
+        self.invalidate_shape(owner, id, mass.is_some())?;
         self.s.sensors.register(id, d.is_sensor);
         let slot = self.shape_mut(id)?;
         slot.sqrt_friction = sqrt_f32(d.friction);
         slot.desc = Some(d);
-        self.commit_mass(self.s.slot(owner)?, mass);
+        if let Some(mass) = mass {
+            self.clear_mass_override(owner);
+            self.commit_mass(self.s.slot(owner)?, mass);
+        }
         self.proxy(id, true)
     }
     /// Replace geometry while preserving the handle.
@@ -313,7 +348,7 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Update layer masks.
     pub fn set_shape_filter(&mut self, id: ShapeId, f: CollisionFilter) -> Res {
-        self.edit(id, |d| d.filter = f)
+        self.edit_shape(id, false, |d| d.filter = f)
     }
     /// Toggle sensor response.
     pub fn set_shape_sensor(&mut self, id: ShapeId, v: bool) -> Res {

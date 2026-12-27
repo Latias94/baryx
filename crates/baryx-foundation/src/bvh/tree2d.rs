@@ -9,7 +9,9 @@ use super::node::{
     ALL_FILTERS_OPEN_BIT, Bvh4Node2d, CHILD_INDEX_MASK, CollisionFilter, EMPTY_SLOT, IS_LEAF_BIT,
 };
 use super::slab::{PreparedAxis, padded_limit};
-use crate::math::{Aabb2, DVec2, Vec2, canonicalize_zero_f32};
+use crate::math::{
+    Aabb2, DVec2, Vec2, canonicalize_zero_f32, canonicalize_zero_f64, max_f64, min_f64,
+};
 use crate::simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4};
 
 const SAH_BINS: usize = 8;
@@ -31,6 +33,7 @@ pub struct Bvh4Leaf2d {
 
 /// 2D ray for `Bvh4` slab traversal.
 #[derive(Copy, Clone, Debug, PartialEq)]
+#[repr(C)]
 pub struct Ray2d {
     /// Ray origin.
     pub origin: Vec2,
@@ -39,6 +42,15 @@ pub struct Ray2d {
     /// Maximum ray parameter `t` (`>= 0.0`).
     pub max_t: f32,
 }
+
+const _: () = {
+    use ::core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<Ray2d>() == 20);
+    assert!(align_of::<Ray2d>() == 4);
+    assert!(offset_of!(Ray2d, origin) == 0);
+    assert!(offset_of!(Ray2d, dir) == 8);
+    assert!(offset_of!(Ray2d, max_t) == 16);
+};
 
 /// Deterministic nearest AABB hit returned by [`Bvh4Tree2d::cast_ray`].
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -215,6 +227,19 @@ impl Bvh4Tree2d {
         self.query_aabb_with(aabb, filter, mode, |id| out.push(id));
     }
 
+    /// Number of internal nodes.
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+    /// Union of the leaf collision masks.
+    pub fn root_filter(&self) -> CollisionFilter {
+        self.root_filter
+    }
+    /// Leaf records in tree order.
+    pub fn leaves(&self) -> &[Bvh4Leaf2d] {
+        &self.leaves
+    }
+
     /// 4-wide SIMD 2D raycast with inline bilateral pruning and single-pass tie-breaking.
     pub fn cast_ray<F>(
         &self,
@@ -257,6 +282,7 @@ impl Bvh4Tree2d {
         dispatch_simd4(
             mode,
             RayQuery2d {
+                upper: ray.origin,
                 tree: self,
                 ray,
                 limit,
@@ -264,6 +290,60 @@ impl Bvh4Tree2d {
                 leaf_eval: &mut leaf_eval,
             },
         )
+    }
+
+    /// Sweep a box along `dir` and refine each candidate against the current best hit.
+    pub fn cast_aabb_sweep(
+        &self,
+        bounds: Aabb2,
+        dir: Vec2,
+        max_t: f32,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        mut leaf_eval: impl FnMut(&Bvh4Leaf2d, f32, f32) -> Option<f32>,
+    ) -> Option<RayHit2d> {
+        if self.nodes.is_empty()
+            || !bounds.min.is_finite()
+            || !bounds.max.is_finite()
+            || bounds.min.x > bounds.max.x
+            || bounds.min.y > bounds.max.y
+            || !dir.is_finite()
+            || !max_t.is_finite()
+            || max_t < 0.
+            || !self.root_filter.matches(filter)
+        {
+            return None;
+        }
+        dispatch_simd4(
+            mode,
+            RayQuery2d {
+                tree: self,
+                ray: Ray2d {
+                    origin: bounds.min,
+                    dir,
+                    max_t,
+                },
+                upper: bounds.max,
+                limit: max_t,
+                filter,
+                leaf_eval: &mut leaf_eval,
+            },
+        )
+    }
+
+    /// Visit sweep candidates and prune using the closest distance returned by the visitor.
+    pub fn visit_aabb_sweep_closest(
+        &self,
+        bounds: Aabb2,
+        dir: Vec2,
+        max_t: f32,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        mut refine: impl FnMut(u32) -> Option<f32>,
+    ) {
+        self.cast_aabb_sweep(bounds, dir, max_t, filter, mode, |leaf, _, _| {
+            refine(leaf.leaf_id)
+        });
     }
 
     /// Zero-duplicate self-overlap BVTT across unordered child pairs `(0 <= i < j < 4)`.
@@ -583,7 +663,132 @@ pub struct StaticChunkBvh4_2d {
     pub tree: Arc<Bvh4Tree2d>,
 }
 
+/// Nearest chunk hit measured from the original double-precision ray origin.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct RayHit2dF64 {
+    /// Global ray parameter.
+    pub t: f64,
+    /// Winning leaf identifier.
+    pub leaf_id: u32,
+    /// Deterministic tie-breaking key.
+    pub tie_key: u64,
+}
+
 impl StaticChunkBvh4_2d {
+    /// Share a prebuilt local hierarchy at a finite world origin.
+    pub fn try_from_tree(origin: DVec2, tree: Arc<Bvh4Tree2d>) -> Result<Self, PhysicsError> {
+        if !origin.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        Ok(Self { origin, tree })
+    }
+    /// Executes an `f64`-origin raycast by subtracting `self.origin` in `f64` before `f32` BLAS
+    /// traversal (for near-chunk rays; use [`Self::cast_ray_f64_rebased`] for far rays >1 km).
+    pub fn cast_ray_f64<F>(
+        &self,
+        world_origin: DVec2,
+        dir: Vec2,
+        max_t: f32,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        leaf_eval: F,
+    ) -> Option<RayHit2d>
+    where
+        F: FnMut(&Bvh4Leaf2d, f32, f32) -> Option<f32>,
+    {
+        if !self.origin.is_finite() {
+            return None;
+        }
+        let local_ray = Ray2d {
+            origin: world_origin.sub_to_f32(self.origin),
+            dir,
+            max_t,
+        };
+        self.tree.cast_ray(local_ray, filter, mode, leaf_eval)
+    }
+
+    /// Executes an `f64` raycast that clips to the chunk's `f64` entry interval `t_enter`, rebases
+    /// the local ray origin near the chunk for sub-millimeter `f32` SIMD BLAS traversal, and
+    /// reconstructs `t_global = t_enter + t_local` in `f64` (ADR-0011).
+    ///
+    /// `leaf_eval` receives `(leaf, rebased_local_origin, local_entry_t, local_best_t)` and
+    /// returns the exact local hit distance relative to `rebased_local_origin`.
+    pub fn cast_ray_f64_rebased<F>(
+        &self,
+        world_origin: DVec2,
+        dir: Vec2,
+        max_t: f64,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        mut leaf_eval: F,
+    ) -> Option<RayHit2dF64>
+    where
+        F: FnMut(&Bvh4Leaf2d, Vec2, f32, f32) -> Option<f32>,
+    {
+        if !world_origin.is_finite()
+            || !self.origin.is_finite()
+            || !dir.is_finite()
+            || !max_t.is_finite()
+            || max_t < 0.0
+            || self.tree.leaves.is_empty()
+        {
+            return None;
+        }
+        let rel = DVec2::new(
+            world_origin.x - self.origin.x,
+            world_origin.y - self.origin.y,
+        );
+        let d64 = DVec2::new(dir.x as f64, dir.y as f64);
+        let rb = self.tree.root_bounds();
+        // Pad the chunk root slightly in f64 so grazing entries never miss before rebasing.
+        let pad = 1.0e-3_f64;
+        let bmin = [(rb.min.x as f64) - pad, (rb.min.y as f64) - pad];
+        let bmax = [(rb.max.x as f64) + pad, (rb.max.y as f64) + pad];
+        let orig_arr = [rel.x, rel.y];
+        let dir_arr = [d64.x, d64.y];
+
+        let mut t_enter = 0.0_f64;
+        let mut t_exit = max_t;
+        for axis in 0..2 {
+            if dir_arr[axis] != 0.0 {
+                let t0 = (bmin[axis] - orig_arr[axis]) / dir_arr[axis];
+                let t1 = (bmax[axis] - orig_arr[axis]) / dir_arr[axis];
+                let lo = min_f64(t0, t1).next_down();
+                let hi = max_f64(t0, t1).next_up();
+                t_enter = max_f64(t_enter, lo);
+                t_exit = min_f64(t_exit, hi);
+            } else if orig_arr[axis] < bmin[axis] || orig_arr[axis] > bmax[axis] {
+                return None;
+            }
+            if t_enter > t_exit {
+                return None;
+            }
+        }
+
+        let rebased_f64 = DVec2::new(rel.x + (d64.x * t_enter), rel.y + (d64.y * t_enter));
+        let rebased_origin = Vec2::new(rebased_f64.x as f32, rebased_f64.y as f32);
+        let local_max_t = min_f64(max_t - t_enter, (t_exit - t_enter) + pad) as f32;
+        if !rebased_origin.is_finite() || !local_max_t.is_finite() || local_max_t < 0.0 {
+            return None;
+        }
+        let local_ray = Ray2d {
+            origin: rebased_origin,
+            dir,
+            max_t: local_max_t,
+        };
+        let hit = self
+            .tree
+            .cast_ray(local_ray, filter, mode, |leaf, entry_t, best_t| {
+                leaf_eval(leaf, rebased_origin, entry_t, best_t)
+            })?;
+        let t_global = canonicalize_zero_f64(t_enter + (hit.t as f64));
+        (t_global <= max_t).then_some(RayHit2dF64 {
+            t: t_global,
+            leaf_id: hit.leaf_id,
+            tie_key: hit.tie_key,
+        })
+    }
+
     /// Prepares an immutable 2D chunk BLAS off-thread.
     pub fn prepare(origin: DVec2, local_leaves: Vec<Bvh4Leaf2d>) -> Self {
         Self {
@@ -668,6 +873,7 @@ impl<F: FnMut(u32)> Simd4Dispatch for AabbQuery2d<'_, F> {
 struct RayQuery2d<'a, F> {
     tree: &'a Bvh4Tree2d,
     ray: Ray2d,
+    upper: Vec2,
     limit: f32,
     filter: CollisionFilter,
     leaf_eval: &'a mut F,
@@ -691,14 +897,14 @@ where
         let o = self.ray.origin;
         let x = PreparedAxis::new(
             s,
-            (o.x, o.x),
+            (o.x, self.upper.x),
             self.ray.dir.x,
             (root.min.x, root.max.x),
             self.ray.max_t,
         );
         let y = PreparedAxis::new(
             s,
-            (o.y, o.y),
+            (o.y, self.upper.y),
             self.ray.dir.y,
             (root.min.y, root.max.y),
             self.ray.max_t,
@@ -1013,6 +1219,61 @@ fn sah_partition_2d(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunk_rebase_and_box_sweep_preserve_local_precision() {
+        let origin = DVec2::new(1.0e12, 45.0);
+        let mode = SimdMode::Scalar4;
+        let filter = CollisionFilter::ALL;
+        let chunk = StaticChunkBvh4_2d::prepare(
+            origin,
+            alloc::vec![Bvh4Leaf2d {
+                bounds: Aabb2::new(Vec2::new(0.25, -1.), Vec2::new(1., 1.)),
+                leaf_id: 7,
+                tie_key: 1,
+                filter,
+            }],
+        );
+        let tree = &chunk.tree;
+        assert_eq!(tree.root_filter(), filter);
+        assert_eq!(tree.node_count(), 1);
+        assert_eq!(tree.leaves()[0].leaf_id, 7);
+        let hit = chunk
+            .cast_ray_f64_rebased(
+                DVec2::new(0., 45.),
+                Vec2::X,
+                2.0e12,
+                filter,
+                mode,
+                |leaf, local, _, _| Some(leaf.bounds.min.x - local.x),
+            )
+            .unwrap();
+        assert_eq!(hit.t, origin.x + 0.25);
+        let mut near = StaticChunkBvh4_2d::try_from_tree(origin, tree.clone()).unwrap();
+        assert_eq!(
+            near.cast_ray_f64(origin, Vec2::X, 1., filter, mode, |_, entry, _| Some(entry))
+                .unwrap()
+                .t,
+            0.25
+        );
+        near.origin.x = f64::NAN;
+        assert!(
+            near.cast_ray_f64_rebased(origin, Vec2::X, 1., filter, mode, |_, _, _, _| Some(0.))
+                .is_none()
+        );
+        assert!(StaticChunkBvh4_2d::try_from_tree(near.origin, tree.clone()).is_err());
+        let bounds = Aabb2::new(Vec2::new(-3., -0.5), Vec2::new(-1., 0.5));
+        let sweep = tree
+            .cast_aabb_sweep(bounds, Vec2::X, 2., filter, mode, |_, entry, _| Some(entry))
+            .unwrap();
+        assert_eq!((sweep.t, sweep.leaf_id), (1.25, 7));
+        let mut seen = None;
+        tree.visit_aabb_sweep_closest(bounds, Vec2::X, 2., filter, mode, |id| {
+            seen = Some(id);
+            Some(1.25)
+        });
+        assert_eq!(seen, Some(7));
+    }
     use alloc::collections::BTreeSet;
 
     #[test]

@@ -18,6 +18,48 @@ impl<P: WorldPos3> World3dCore<P> {
             rotation,
             ..old
         };
+        let set = self.s.slot(old.id)?.set_index;
+        let slab = self.s.sets.sleeping_directory()[(set - FIRST_SLEEPING_SET) as usize]
+            .as_ref()
+            .ok_or(BAD)?;
+        let slop = self.s.config.linear_slop;
+        for pair in slab
+            .contacts
+            .live_pairs()
+            .chain(self.s.contacts.live_pairs())
+        {
+            if !pair.bodies.contains(&old.id) || pair.sensor.is_some() {
+                continue;
+            }
+            let first = self.s.shape(pair.shapes[0])?;
+            let second = self.s.shape(pair.shapes[1])?;
+            let bodies = [
+                self.s.sim(self.s.slot(first.owner)?),
+                self.s.sim(self.s.slot(second.owner)?),
+            ];
+            let separation = |candidate: &BodySim3d<P>| {
+                let [left, right] =
+                    bodies.map(|body| if body.id == old.id { candidate } else { body });
+                geom::collide_shapes_3d(
+                    &first.data().shape,
+                    pose(left, position, first.data()),
+                    &second.data().shape,
+                    pose(right, position, second.data()),
+                    slop,
+                    self.s.config.simd_mode,
+                )
+                .points()
+                .iter()
+                .map(|point| point.separation)
+                .fold(f32::INFINITY, min_f32)
+            };
+            let after = separation(&next);
+            if (pair.touching && after > slop)
+                || (after < -slop && after < separation(&old) - 1.0e-4)
+            {
+                return Ok(true);
+            }
+        }
         let mut cursor = old.head;
         while let Some(id) = cursor {
             let sh = self.s.shape(id)?;
@@ -26,7 +68,7 @@ impl<P: WorldPos3> World3dCore<P> {
             if a.shape.is_empty() {
                 continue;
             }
-            let area = proxy_bounds(&next, a, 0.);
+            let area = proxy_bounds(&next, a, 0.).union(proxy_bounds(&old, a, 0.));
             let mut found = false;
             let mut test = |i| {
                 let other = self.s.by_index(i);
@@ -58,7 +100,11 @@ impl<P: WorldPos3> World3dCore<P> {
                         self.s.config.simd_mode,
                     )
                 };
-                found = overlaps(&next) && !overlaps(&old);
+                found = if a.is_sensor || d.is_sensor {
+                    overlaps(&next) != overlaps(&old)
+                } else {
+                    overlaps(&next) && !overlaps(&old)
+                };
             };
             self.inactive.committed().query_aabb_with(
                 area,
@@ -69,9 +115,22 @@ impl<P: WorldPos3> World3dCore<P> {
             for plane in &self.s.ids.planes {
                 test(plane.index);
             }
-            for sensor in &self.s.sensors.ids {
-                if self.s.slot(self.s.shape(*sensor)?.owner)?.set_index == SET_AWAKE {
-                    test(sensor.index);
+            if a.is_sensor {
+                for body in &self.s.sets.awake_set.sims {
+                    let mut shape = body.head;
+                    while let Some(visitor) = shape {
+                        let other = self.s.shape(visitor)?;
+                        shape = other.next;
+                        if !other.data().shape.is_empty() && area.intersects(self.s.bounds(other)) {
+                            test(visitor.index);
+                        }
+                    }
+                }
+            } else {
+                for sensor in &self.s.sensors.ids {
+                    if self.s.slot(self.s.shape(*sensor)?.owner)?.set_index == SET_AWAKE {
+                        test(sensor.index);
+                    }
                 }
             }
             self.s

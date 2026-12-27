@@ -17,7 +17,7 @@ use crate::simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4};
 
 const SAH_BINS: usize = 8;
 const MAX_SAH_DEPTH: usize = 12;
-const TRAVERSAL_STACK_CAP: usize = 128;
+pub(super) const TRAVERSAL_STACK_CAP: usize = 128;
 
 /// Input leaf descriptor for [`crate::bvh::Bvh4Tree3d::build_sah`].
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -34,6 +34,7 @@ pub struct Bvh4Leaf3d {
 
 /// 3D ray for `Bvh4` slab traversal.
 #[derive(Copy, Clone, Debug, PartialEq)]
+#[repr(C)]
 pub struct Ray3d {
     /// Ray origin.
     pub origin: Vec3,
@@ -42,6 +43,15 @@ pub struct Ray3d {
     /// Maximum ray parameter `t` (`>= 0.0`).
     pub max_t: f32,
 }
+
+const _: () = {
+    use ::core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<Ray3d>() == 28);
+    assert!(align_of::<Ray3d>() == 4);
+    assert!(offset_of!(Ray3d, origin) == 0);
+    assert!(offset_of!(Ray3d, dir) == 12);
+    assert!(offset_of!(Ray3d, max_t) == 24);
+};
 
 /// Deterministic nearest AABB hit returned by [`crate::bvh::Bvh4Tree3d::cast_ray`].
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -255,12 +265,29 @@ impl Bvh4Tree3d {
         ray: Ray3d,
         filter: CollisionFilter,
         mode: SimdMode,
+        leaf_eval: F,
+    ) -> Option<RayHit3d>
+    where
+        F: FnMut(&Bvh4Leaf3d, f32, f32) -> Option<f32>,
+    {
+        self.cast_ray_bounded(ray, ray.max_t, filter, mode, leaf_eval)
+    }
+
+    /// Prune against a prior best distance while preserving the ray's refinement interval.
+    pub fn cast_ray_bounded<F>(
+        &self,
+        ray: Ray3d,
+        limit: f32,
+        filter: CollisionFilter,
+        mode: SimdMode,
         mut leaf_eval: F,
     ) -> Option<RayHit3d>
     where
         F: FnMut(&Bvh4Leaf3d, f32, f32) -> Option<f32>,
     {
         if self.nodes.is_empty()
+            || !limit.is_finite()
+            || limit < 0.0
             || !ray.origin.is_finite()
             || !ray.dir.is_finite()
             || !ray.max_t.is_finite()
@@ -272,6 +299,7 @@ impl Bvh4Tree3d {
         dispatch_simd4(
             mode,
             RayQuery3d {
+                limit,
                 tree: self,
                 ray,
                 filter,
@@ -685,6 +713,9 @@ impl StaticChunkBvh4_3d {
     where
         F: FnMut(&Bvh4Leaf3d, f32, f32) -> Option<f32>,
     {
+        if !self.origin.is_finite() {
+            return None;
+        }
         let local_ray = Ray3d {
             origin: world_origin.sub_to_f32(self.origin),
             dir,
@@ -712,6 +743,7 @@ impl StaticChunkBvh4_3d {
         F: FnMut(&Bvh4Leaf3d, Vec3, f32, f32) -> Option<f32>,
     {
         if !world_origin.is_finite()
+            || !self.origin.is_finite()
             || !dir.is_finite()
             || !max_t.is_finite()
             || max_t < 0.0
@@ -1092,7 +1124,7 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
             if !root_hit {
                 return;
             }
-            let mut stack = [(0u32, 0.0f32); 96];
+            let mut stack = [(0u32, 0.0f32); TRAVERSAL_STACK_CAP];
             let mut sp = 0usize;
             let mut cur_id = 0u32;
             loop {
@@ -1273,7 +1305,7 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
         let prepared = PreparedSweep3d::new(s, self.bounds, dir, self.root_bounds, self.max_t);
         let mut limit = padded_limit(self.max_t);
         let mut limit_v = s.splat_f32(limit);
-        let mut stack = [(0u32, 0.0f32); 96];
+        let mut stack = [(0u32, 0.0f32); TRAVERSAL_STACK_CAP];
         let mut sp = 0usize;
         let mut cur_id = 0u32;
         loop {
@@ -1383,7 +1415,7 @@ where
         let mut best_t_pad = padded_limit(best_t);
         let mut best_t_pad_v = s.splat_f32(best_t_pad);
 
-        let mut stack = [(0usize, 0.0f32); 96];
+        let mut stack = [(0usize, 0.0f32); TRAVERSAL_STACK_CAP];
         let mut sp = 1usize;
         stack[0] = (0, 0.0);
 
@@ -1482,6 +1514,7 @@ where
 struct RayQuery3d<'a, F> {
     tree: &'a Bvh4Tree3d,
     ray: Ray3d,
+    limit: f32,
     filter: CollisionFilter,
     leaf_eval: &'a mut F,
 }
@@ -1504,10 +1537,10 @@ where
         );
         let mut best: Option<RayHit3d> = None;
         let mut best_t = self.ray.max_t;
-        let mut best_t_pad = padded_limit(best_t);
+        let mut best_t_pad = padded_limit(crate::math::min_f32(best_t, self.limit));
         let mut best_t_pad_v = s.splat_f32(best_t_pad);
 
-        let mut stack = [(0usize, 0.0f32); 64];
+        let mut stack = [(0usize, 0.0f32); TRAVERSAL_STACK_CAP];
         let mut sp = 1usize;
         stack[0] = (0, 0.0);
 
@@ -1568,7 +1601,7 @@ where
                         if is_better {
                             let canon_t = canonicalize_zero_f32(hit_t);
                             best_t = canon_t;
-                            best_t_pad = padded_limit(canon_t);
+                            best_t_pad = padded_limit(crate::math::min_f32(canon_t, self.limit));
                             best_t_pad_v = s.splat_f32(best_t_pad);
                             best = Some(RayHit3d {
                                 t: canon_t,
@@ -1603,7 +1636,7 @@ where
                 }
             }
         }
-        best
+        best.filter(|hit| hit.t <= self.limit)
     }
 }
 
@@ -1828,6 +1861,80 @@ fn sah_partition_3d(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_four_way_stack_and_bounded_publications() {
+        use crate::bvh::{Bvh4Tree3d as Published, DynamicBvh4_3d};
+        assert_eq!(TRAVERSAL_STACK_CAP, 128);
+        let mode = SimdMode::Scalar4;
+        let filter = CollisionFilter::ALL;
+        let bounds = Aabb3::new(Vec3::splat(-1.), Vec3::splat(1.));
+        let leaf = Bvh4Leaf3d {
+            bounds,
+            filter,
+            leaf_id: 5,
+            tie_key: 1,
+        };
+        let ray = Ray3d {
+            origin: Vec3::X * -3.,
+            dir: Vec3::X,
+            max_t: 10.,
+        };
+        let mut tree = Bvh4Tree3d::build_sah(alloc::vec![leaf; 4]);
+        let terminal = tree.nodes[0];
+        let mut parent = 0;
+        for _ in 0..36 {
+            for slot in 0..4 {
+                tree.nodes[parent].child_id[slot] = tree.nodes.len() as u32 | ALL_FILTERS_OPEN_BIT;
+                tree.nodes.push(terminal);
+                tree.node_filters.push([u32::MAX; 4]);
+            }
+            parent = tree.nodes.len() - 1;
+        }
+        let mut count = 0;
+        tree.cast_ray(ray, filter, mode, |_, _, _| {
+            count += 1;
+            None
+        });
+        assert_eq!(count, (36 * 3 + 1) * 4);
+        let mut visits = 0;
+        tree.cast_aabb_sweep(bounds, Vec3::X, 1., filter, mode, |_, _, _| {
+            visits += 1;
+            None
+        });
+        assert_eq!(visits, count);
+        let mut closest = 0;
+        tree.visit_aabb_sweep_closest(bounds, Vec3::X, 1., filter, mode, |_| {
+            closest += 1;
+            None
+        });
+        assert_eq!(closest, count);
+        let mut dynamic = DynamicBvh4_3d::new(0.);
+        dynamic
+            .insert_proxy(bounds, Vec3::ZERO, filter, 5, 1)
+            .unwrap();
+        dynamic.commit_updates(0.);
+        let sah = Published::build_sah(alloc::vec![leaf]);
+        for published in [&sah, dynamic.committed()] {
+            assert!(
+                published
+                    .cast_ray_bounded(ray, 1., filter, mode, |_, _, _| Some(2.))
+                    .is_none()
+            );
+            let hit = published
+                .cast_ray_bounded(ray, 2., filter, mode, |_, _, best| {
+                    assert_eq!(best, 10.);
+                    Some(2.)
+                })
+                .unwrap();
+            assert_eq!(hit.leaf_id, 5);
+            assert!(
+                published
+                    .cast_ray_bounded(ray, 2., filter, mode, |_, _, _| Some(2.5))
+                    .is_none()
+            );
+        }
+    }
     use alloc::collections::BTreeSet;
     use alloc::vec;
 

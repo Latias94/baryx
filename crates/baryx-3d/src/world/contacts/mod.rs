@@ -554,6 +554,7 @@ pub(super) fn sorted(a: BodyId, b: BodyId) -> (BodyId, BodyId) {
 /// World-space cached patch impulses, in canonical shape order.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
+#[repr(C)]
 pub struct ContactImpulse3d {
     /// Unit normal from the lower handle to the higher one.
     pub normal: Vec3,
@@ -568,6 +569,18 @@ pub struct ContactImpulse3d {
     /// Twist torque impulse about the contact normal.
     pub twist: f32,
 }
+
+const _: () = {
+    use ::core::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<ContactImpulse3d>() == 60);
+    assert!(align_of::<ContactImpulse3d>() == 4);
+    assert!(offset_of!(ContactImpulse3d, normal) == 0);
+    assert!(offset_of!(ContactImpulse3d, point_loads) == 12);
+    assert!(offset_of!(ContactImpulse3d, load) == 28);
+    assert!(offset_of!(ContactImpulse3d, friction) == 32);
+    assert!(offset_of!(ContactImpulse3d, rolling) == 44);
+    assert!(offset_of!(ContactImpulse3d, twist) == 56);
+};
 impl<P: WorldPos3> World3dCore<P> {
     /// Inspect one active contact patch without mutating the solver cache.
     pub fn contact_impulse(
