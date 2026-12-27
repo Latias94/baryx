@@ -470,60 +470,7 @@ impl LocalColliderShape3d {
                         None
                     };
                 }
-                let inv_len = 1.0 / len;
-                let u = ab * inv_len;
-                let sin_a = dr * inv_len;
-                let cos_a = sqrt_f32(max_f32(1e-12, 1.0 - sin_a * sin_a));
-                let ap = p - a;
-                let z = ap.dot(u);
-                let radial = ap - u * z;
-                let rho = radial.length();
-                // Exact analytical minimizer of |p - (a + t*ab)| - (r_a + t*(r_b - r_a)) on [0, 1].
-                let t = clamp_f32((z - rho * (sin_a / cos_a)) * inv_len, 0.0, 1.0);
-                let center = a + ab * t;
-                let r_t = radius_a + (radius_b - radius_a) * t;
-                let d = p - center;
-                let dist = d.length();
-                let signed_dist = if t > 0.0 && t < 1.0 {
-                    // On the conical frustum, true perpendicular distance to the hull surface is
-                    // (rho * cos_a + (z - t*len) * sin_a) - r_t == dist * cos_a? Let's verify!
-                    // Actually dist = |p - (a + t*ab)| = rho / cos_a, while perpendicular distance
-                    // from p to the tangent cone is (rho * cos_a + z * sin_a - radius_a * ...):
-                    // Note: (p - a) . n_cone = z * sin_a + rho * cos_a; distance to cone surface
-                    // is (p - a) . n_cone - radius_a!
-                    (z * sin_a + rho * cos_a) - radius_a
-                } else {
-                    dist - r_t
-                };
-                let pen = particle_radius - signed_dist;
-                if pen > 0.0 {
-                    let normal = if t > 0.0 && t < 1.0 {
-                        let r_hat = if rho > 1e-12 {
-                            radial * (1.0 / rho)
-                        } else {
-                            build_orthonormal_basis(u).0
-                        };
-                        (r_hat * cos_a + u * sin_a).normalize_or_zero()
-                    } else if dist > 1e-12 {
-                        d * (1.0 / dist)
-                    } else if t <= 0.0 {
-                        // Degenerate center of endpoint `a` cap: outward axial direction `-u`
-                        // guarantees exact single-shot projection to `signed_distance >= 0`.
-                        -u
-                    } else {
-                        // Degenerate center of endpoint `b` cap: outward axial direction `+u`
-                        // guarantees exact single-shot projection to `signed_distance >= 0`.
-                        u
-                    };
-                    let n = if normal == Vec3::ZERO {
-                        Vec3::Y
-                    } else {
-                        normal
-                    };
-                    Some((n, pen, t))
-                } else {
-                    None
-                }
+                Taper::new(a, b, radius_a, radius_b, len).contact(p, particle_radius)
             }
             Self::Plane { normal, offset } => {
                 let sd = p.dot(normal) - offset;
@@ -611,20 +558,7 @@ impl LocalColliderShape3d {
                         };
                         return (p - c).length() - r;
                     }
-                    let inv_len = 1.0 / len;
-                    let u = ab * inv_len;
-                    let sin_a = dr * inv_len;
-                    let cos_a = sqrt_f32(max_f32(1e-12, 1.0 - sin_a * sin_a));
-                    let ap = p - a;
-                    let z = ap.dot(u);
-                    let rho = (ap - u * z).length();
-                    let t = clamp_f32((z - rho * (sin_a / cos_a)) * inv_len, 0.0, 1.0);
-                    if t > 0.0 && t < 1.0 {
-                        (z * sin_a + rho * cos_a) - radius_a
-                    } else {
-                        let r_t = radius_a + (radius_b - radius_a) * t;
-                        (p - (a + ab * t)).length() - r_t
-                    }
+                    Taper::new(a, b, radius_a, radius_b, len).sample(p).1
                 }
                 Self::Plane { normal, offset } => p.dot(normal) - offset,
                 Self::InsideSphere { center, radius } => radius - (p - center).length(),
@@ -874,6 +808,99 @@ fn decode_shape(next: &mut impl FnMut() -> u32) -> Result<LocalColliderShape3d> 
     }
 }
 
+// Compute each cap's axial coordinate at its own endpoint. Near a tiny cap,
+// rounding the frustum parameter to 1 must not change the selected feature.
+#[derive(Clone, Copy)]
+struct Taper {
+    a: Vec3,
+    b: Vec3,
+    radius_a: f32,
+    radius_b: f32,
+    inv_len: f32,
+    u: Vec3,
+    sin_a: f32,
+    cos_a: f32,
+    tan_a: f32,
+}
+
+impl Taper {
+    fn new(a: Vec3, b: Vec3, radius_a: f32, radius_b: f32, len: f32) -> Self {
+        let inv_len = 1.0 / len;
+        let u = (b - a) * inv_len;
+        let sin_a = (radius_a - radius_b) * inv_len;
+        let cos_a = sqrt_f32(max_f32(1e-12, 1.0 - sin_a * sin_a));
+        Self {
+            a,
+            b,
+            radius_a,
+            radius_b,
+            inv_len,
+            u,
+            sin_a,
+            cos_a,
+            tan_a: sin_a / cos_a,
+        }
+    }
+
+    fn sample(self, p: Vec3) -> (Vec3, f32, f32) {
+        let Self {
+            a,
+            b,
+            radius_a,
+            radius_b,
+            inv_len,
+            u,
+            sin_a,
+            cos_a,
+            tan_a,
+        } = self;
+        let za = (p - a).dot(u);
+        let zb = (p - b).dot(u);
+        let near_a = abs_f32(za) <= abs_f32(zb);
+        let radial = if near_a {
+            p - a - u * za
+        } else {
+            p - b - u * zb
+        };
+        let rho = radial.length();
+        let boundary = rho * tan_a;
+        if za <= boundary || zb >= boundary {
+            let (d, r, axis, t) = if za <= boundary {
+                (p - a, radius_a, -u, 0.0)
+            } else {
+                (p - b, radius_b, u, 1.0)
+            };
+            let dist = d.length();
+            return (
+                if dist > 1e-12 { d * (1.0 / dist) } else { axis },
+                dist - r,
+                t,
+            );
+        }
+        let r_hat = if rho > 1e-12 {
+            radial * (1.0 / rho)
+        } else {
+            build_orthonormal_basis(u).0
+        };
+        let normal = (r_hat * cos_a + u * sin_a).normalize_or_zero();
+        let (z, r) = if near_a {
+            (za, radius_a)
+        } else {
+            (zb, radius_b)
+        };
+        (
+            normal,
+            z * sin_a + rho * cos_a - r,
+            clamp_f32((za - boundary) * inv_len, 0.0, 1.0),
+        )
+    }
+
+    fn contact(self, p: Vec3, radius: f32) -> Option<(Vec3, f32, f32)> {
+        let (normal, sd, t) = self.sample(p);
+        (sd < radius).then_some((normal, radius - sd, t))
+    }
+}
+
 #[derive(Clone, Copy)]
 enum PreparedGeom {
     Sphere {
@@ -889,15 +916,7 @@ enum PreparedGeom {
         aabb_max: Vec3,
     },
     TaperedCapsule {
-        a: Vec3,
-        ab: Vec3,
-        radius_a: f32,
-        radius_b: f32,
-        inv_len: f32,
-        u: Vec3,
-        sin_a: f32,
-        cos_a: f32,
-        tan_a: f32,
+        taper: Taper,
         aabb_min: Vec3,
         aabb_max: Vec3,
     },
@@ -973,23 +992,10 @@ impl PreparedLocalCollider {
                         param,
                     }
                 } else {
-                    let inv_len = 1.0 / len;
-                    let u = ab * inv_len;
-                    let sin_a = dr * inv_len;
-                    let cos_a = sqrt_f32(max_f32(1e-12, 1.0 - sin_a * sin_a));
-                    let tan_a = sin_a / cos_a;
                     let pa_r = Vec3::splat(radius_a + 1e-5);
                     let pb_r = Vec3::splat(radius_b + 1e-5);
                     PreparedGeom::TaperedCapsule {
-                        a,
-                        ab,
-                        radius_a,
-                        radius_b,
-                        inv_len,
-                        u,
-                        sin_a,
-                        cos_a,
-                        tan_a,
+                        taper: Taper::new(a, b, radius_a, radius_b, len),
                         aabb_min: (a - pa_r).min(b - pb_r),
                         aabb_max: (a + pa_r).max(b + pb_r),
                     }
@@ -1108,15 +1114,7 @@ impl PreparedLocalCollider {
                 }
             }
             PreparedGeom::TaperedCapsule {
-                a,
-                ab,
-                radius_a,
-                radius_b,
-                inv_len,
-                u,
-                sin_a,
-                cos_a,
-                tan_a,
+                taper,
                 aabb_min,
                 aabb_max,
             } => {
@@ -1129,45 +1127,7 @@ impl PreparedLocalCollider {
                 {
                     return None;
                 }
-                let ap = p - a;
-                let z = ap.dot(u);
-                let radial = ap - u * z;
-                let rho = radial.length();
-                let t = clamp_f32((z - rho * tan_a) * inv_len, 0.0, 1.0);
-                let center = a + ab * t;
-                let r_t = radius_a + (radius_b - radius_a) * t;
-                let d = p - center;
-                let dist = d.length();
-                let signed_dist = if t > 0.0 && t < 1.0 {
-                    (z * sin_a + rho * cos_a) - radius_a
-                } else {
-                    dist - r_t
-                };
-                let pen = particle_radius - signed_dist;
-                if pen > 0.0 {
-                    let normal = if t > 0.0 && t < 1.0 {
-                        let r_hat = if rho > 1e-12 {
-                            radial * (1.0 / rho)
-                        } else {
-                            build_orthonormal_basis(u).0
-                        };
-                        (r_hat * cos_a + u * sin_a).normalize_or_zero()
-                    } else if dist > 1e-12 {
-                        d * (1.0 / dist)
-                    } else if t <= 0.0 {
-                        -u
-                    } else {
-                        u
-                    };
-                    let n = if normal == Vec3::ZERO {
-                        Vec3::Y
-                    } else {
-                        normal
-                    };
-                    Some((n, pen, t))
-                } else {
-                    None
-                }
+                taper.contact(p, particle_radius)
             }
             PreparedGeom::Plane { normal, offset } => {
                 let sd = p.dot(normal) - offset;
@@ -1313,18 +1273,23 @@ pub(crate) fn resolve_local_colliders_velocity(
             continue;
         }
         let r = radii[i] + margin;
+        let predicted = x[i];
+        let mut hits = 0;
         for c in colliders {
             if (c.collision_group & mask) == 0 {
                 continue;
             }
             let discrete = c.evaluate_contact(x[i], r);
-            let swept = c.sweep.and_then(|s| s.contact(previous[i], x[i], r));
+            let swept = c.sweep.and_then(|s| s.contact(previous[i], predicted, r));
             // Keep the exact end-pose normal for shallow contacts on the entry side.
             let hit = match (discrete, swept) {
                 (Some(d), Some(s)) if d.0.dot(s.0) > 0.0 => Some(d),
-                _ => swept.or(discrete),
+                _ => swept
+                    .map(|(n, d, t)| (n, max_f32(0.0, d - (x[i] - predicted).dot(n)), t))
+                    .or(discrete),
             };
             if let Some((normal, depth, param_t)) = hit {
+                hits += 1;
                 x[i] = (x[i] + normal * depth).flush_subnormal();
                 let v_surf_local = LocalColliderShape3d::surface_velocity(
                     c.prev_shape,
@@ -1334,6 +1299,15 @@ pub(crate) fn resolve_local_colliders_velocity(
                 );
                 let v_surf = (v_surf_local + carried_vel(i, x[i])).flush_subnormal();
                 apply_impulse(&mut vel[i], normal, v_surf, c.friction);
+            }
+        }
+        if hits > 1 {
+            for c in colliders {
+                if c.collision_group & mask != 0
+                    && let Some((n, d, _)) = c.evaluate_contact(x[i], r)
+                {
+                    x[i] = (x[i] + n * d).flush_subnormal();
+                }
             }
         }
     }

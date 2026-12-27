@@ -206,19 +206,19 @@ impl Shared {
             .store(f.local_collider_count as u32, Ordering::Relaxed);
         self.local_frame_active
             .store(f.local_frame_active, Ordering::Relaxed);
-        self.ref_rot_bits[0].store(f.ref_rot.x.to_bits(), Ordering::Relaxed);
-        self.ref_rot_bits[1].store(f.ref_rot.y.to_bits(), Ordering::Relaxed);
-        self.ref_rot_bits[2].store(f.ref_rot.z.to_bits(), Ordering::Relaxed);
-        self.ref_rot_bits[3].store(f.ref_rot.w.to_bits(), Ordering::Relaxed);
-        self.initial_rot_bits[0].store(f.initial_rot.x.to_bits(), Ordering::Relaxed);
-        self.initial_rot_bits[1].store(f.initial_rot.y.to_bits(), Ordering::Relaxed);
-        self.initial_rot_bits[2].store(f.initial_rot.z.to_bits(), Ordering::Relaxed);
-        self.initial_rot_bits[3].store(f.initial_rot.w.to_bits(), Ordering::Relaxed);
-        self.recenter_offset_bits[0].store(f.recenter_offset.x.to_bits(), Ordering::Relaxed);
-        self.recenter_offset_bits[1].store(f.recenter_offset.y.to_bits(), Ordering::Relaxed);
-        self.recenter_offset_bits[2].store(f.recenter_offset.z.to_bits(), Ordering::Relaxed);
-        self.lod_blend_bits
-            .store(f.lod_blend.to_bits(), Ordering::Relaxed);
+        for (dst, bits) in self.ref_rot_bits.iter().zip(xyzw(f.ref_rot)) {
+            dst.store(bits, Ordering::Relaxed);
+        }
+        for (dst, bits) in self.initial_rot_bits.iter().zip(xyzw(f.initial_rot)) {
+            dst.store(bits, Ordering::Relaxed);
+        }
+        for (dst, bits) in self.recenter_offset_bits.iter().zip(xyz(f.recenter_offset)) {
+            dst.store(bits, Ordering::Relaxed);
+        }
+        self.lod_blend_bits.store(
+            flush_subnormal_f32(f.lod_blend).to_bits(),
+            Ordering::Relaxed,
+        );
         self.lod_interval
             .store(f.lod_step_interval, Ordering::Relaxed);
         for (dst, &off) in self.sec_offsets.iter().zip(&offsets) {
@@ -319,10 +319,9 @@ impl Shared {
 
         self.local_frame_active
             .store(f.local_frame_active, Ordering::Relaxed);
-        self.ref_rot_bits[0].store(f.ref_rot.x.to_bits(), Ordering::Relaxed);
-        self.ref_rot_bits[1].store(f.ref_rot.y.to_bits(), Ordering::Relaxed);
-        self.ref_rot_bits[2].store(f.ref_rot.z.to_bits(), Ordering::Relaxed);
-        self.ref_rot_bits[3].store(f.ref_rot.w.to_bits(), Ordering::Relaxed);
+        for (dst, bits) in self.ref_rot_bits.iter().zip(xyzw(f.ref_rot)) {
+            dst.store(bits, Ordering::Relaxed);
+        }
     }
 
     /// Directly patches a single local proxy collider entry (20 words) + wake flags.
@@ -877,6 +876,18 @@ impl Shared {
             bishop
         } else {
             (self.load_initial_rot_locked() * bishop).normalize()
+        };
+        let rest = if self.section_mask.load(Ordering::Relaxed) & SEC_ANIM_TARGETS != 0 {
+            let [a, b] = self.asset.rods[i].vertices;
+            let tangent = (self.load_anim_target_locked(b) - self.load_anim_target_locked(a))
+                .normalize_or_zero();
+            if tangent == Vec3::ZERO {
+                rest
+            } else {
+                crate::hair::parallel_transport_bishop(rest, tangent)
+            }
+        } else {
+            rest
         };
         rest.slerp(q, blend)
     }

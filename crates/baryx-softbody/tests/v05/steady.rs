@@ -107,6 +107,7 @@ pub fn palette_sweep_and_readback() {
     .unwrap();
     let mut scratch = RenderReadbackScratch3d::new(&c).unwrap();
     let mut out = [RenderVertex3d::default()];
+    let mut snapshot = binding.capture_snapshot();
     let mut matrix = [SkinMatrix3d::default()];
     let mut tick = |sign: f32| {
         c.set_particle_pin(0, Vec3::ZERO).unwrap();
@@ -116,6 +117,8 @@ pub fn palette_sweep_and_readback() {
             ..id
         }];
         binding.update_bone_transforms(&poses, DT).unwrap();
+        binding.capture_snapshot_into(&mut snapshot);
+        binding.restore_snapshot(&snapshot).unwrap();
         c.apply_skeleton_binding(&binding).unwrap();
         c.step(&mut w, DT).unwrap();
         write_bone_skin_matrices(&poses, &[id], &mut matrix).unwrap();

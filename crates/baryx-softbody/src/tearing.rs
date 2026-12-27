@@ -249,7 +249,7 @@ pub(crate) fn split_vertex_at_edge<P>(
     // lower vertex index on tie.
     let candidates = order_split_candidates(f, u, v);
     for (s, other) in candidates {
-        if s == usize::MAX || f.dyn_inv_mass[s] <= 0.0 || !matches!(f.pins[s], Pin::Free) {
+        if s == usize::MAX || !matches!(f.pins[s], Pin::Free) {
             continue;
         }
         let n_crack = (f.x[other] - f.x[s]).normalize_or_zero();
@@ -262,7 +262,7 @@ pub(crate) fn split_vertex_at_edge<P>(
                 f.split_dirty = true;
                 return true;
             }
-        } else if try_split_edge_fan(f, s, other, edge_index) {
+        } else if try_split_edge_fan(asset, f, s, other, edge_index) {
             f.split_dirty = true;
             return true;
         }
@@ -500,7 +500,7 @@ fn try_split_triangle_fan<P>(
     } else {
         clamp_f32(count0 as f32 / (count0 + count1) as f32, 0.1, 0.9)
     };
-    let Some((inv_m0, inv_m1)) = preflight_mass_split(f.dyn_inv_mass[s], frac0) else {
+    let Some((inv_m0, inv_m1)) = preflight_mass_split(f.effective_inv_mass(asset, s), frac0) else {
         return false;
     };
 
@@ -632,7 +632,13 @@ fn try_split_triangle_fan<P>(
     true
 }
 
-fn try_split_edge_fan<P>(f: &mut Frame<P>, s: usize, other: usize, edge_index: usize) -> bool {
+fn try_split_edge_fan<P>(
+    asset: &SoftBodyAsset3d,
+    f: &mut Frame<P>,
+    s: usize,
+    other: usize,
+    edge_index: usize,
+) -> bool {
     if f.active_particles >= f.x.len() {
         return false;
     }
@@ -658,7 +664,7 @@ fn try_split_edge_fan<P>(f: &mut Frame<P>, s: usize, other: usize, edge_index: u
     if c0 == 0 || c1 == 0 {
         return false;
     }
-    let Some((inv_m0, inv_m1)) = preflight_mass_split(f.dyn_inv_mass[s], 0.5) else {
+    let Some((inv_m0, inv_m1)) = preflight_mass_split(f.effective_inv_mass(asset, s), 0.5) else {
         return false;
     };
 

@@ -176,10 +176,31 @@ pub(crate) struct Frame<P> {
     pub split_edge_marks: Vec<u32>,
 
     // 8. Full-mesh animation targets (for AnimDrive & LOD blend without explicit skinned rows)
+    pub skeleton_bound: bool,
     pub anim_targets_active: bool,
     pub anim_targets_has_prev: bool,
     pub anim_targets_curr: Vec<Vec3>,
     pub anim_targets_prev: Vec<Vec3>,
+}
+
+impl<P> Frame<P> {
+    /// Asset pins have zero baked weight. Once released, they inherit the
+    /// default inverse mass until fan surgery assigns an explicit share.
+    pub fn effective_inv_mass(&self, asset: &SoftBodyAsset3d, i: usize) -> f32 {
+        if matches!(self.pins[i], Pin::Fixed(_)) {
+            return 0.0;
+        }
+        let raw = if self.split_dirty {
+            self.dyn_inv_mass[i]
+        } else {
+            asset.weights[i]
+        };
+        if raw == 0.0 {
+            asset.default_inv_mass
+        } else {
+            raw
+        }
+    }
 }
 
 impl<P: WorldPos3> Frame<P> {
@@ -320,7 +341,7 @@ impl<P: WorldPos3> Frame<P> {
             base_edges,
             initial_rot: q,
             recenter_offset: Vec3::ZERO,
-            default_local_space: c.local_space,
+            default_local_space: c.local_space.flushed(),
             max_local_colliders: c.max_local_colliders,
             max_wind_zones: c.max_wind_zones,
             split_capacity,
@@ -329,7 +350,7 @@ impl<P: WorldPos3> Frame<P> {
             skinned_prev,
             skinned_normals,
             local_frame_active: false,
-            local_space: c.local_space,
+            local_space: c.local_space.flushed(),
             ref_pos: pose.p,
             ref_rot: q,
             prev_ref_pos: pose.p,
@@ -369,6 +390,7 @@ impl<P: WorldPos3> Frame<P> {
             dyn_extra_torn_edges,
             dyn_bends,
             split_edge_marks,
+            skeleton_bound: false,
             anim_targets_active: false,
             anim_targets_has_prev: false,
             anim_targets_curr,
@@ -413,6 +435,7 @@ impl<P: WorldPos3> Frame<P> {
         self.reset_plasticity_to_asset(a);
         self.reset_vertex_split_to_asset(a);
 
+        self.skeleton_bound = false;
         self.anim_targets_active = false;
         self.anim_targets_has_prev = false;
         for i in 0..self.base_particles {

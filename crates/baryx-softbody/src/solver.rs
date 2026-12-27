@@ -3,8 +3,8 @@ use crate::{
     constraints::{bending, distance, neo_hookean, volume},
     coupling::{CollidingShapeCache, SoftBodyContactListener, SoftBodyManifold3d},
     hair::{
-        HairGridScratch, apply_hair_global_pose, derive_rod_angular_velocities, integrate_rods,
-        rod_world_influence, solve_angle_limits, solve_cosserat_rods,
+        HairGridScratch, HairPose, apply_hair_global_pose, derive_rod_angular_velocities,
+        integrate_rods, rod_world_influence, solve_angle_limits, solve_cosserat_rods,
     },
     local_collider::{
         PreparedLocalCollider, prepare_local_colliders, project_local_colliders_clearance,
@@ -38,7 +38,8 @@ pub(crate) struct Solver<P: WorldPos3> {
     lra_queue: Vec<usize>,
     lra_component: Vec<u32>,
     weights: Vec<f32>,
-    aero_velocity: Vec<Vec3>,
+    rod_scratch: Vec<Vec3>,
+    nh_recovery: Vec<Vec3>,
     previous: Vec<Vec3>,
     prev_rod_rot: Vec<Quat>,
     lambda: [Vec<f32>; 3],
@@ -71,7 +72,7 @@ impl<P: WorldPos3> Solver<P> {
         let mut self_grid = SpatialHashGrid::empty();
         let mut vertex_normals = Vec::new();
         let mut face_cache = Vec::new();
-        if c.enable_self_collision {
+        if c.enable_self_collision || c.enable_surface_self_collision {
             self_grid = SpatialHashGrid::try_new(max_n)?;
             let needs_surface = c.enable_surface_self_collision
                 || a.weight_map.as_ref().is_some_and(|wm| wm.has_multilayer());
@@ -120,7 +121,22 @@ impl<P: WorldPos3> Solver<P> {
             lra_queue: Vec::with_capacity(lra_n),
             lra_component: vec![0; lra_n],
             weights: vec![0.0; max_n],
-            aero_velocity: vec![Vec3::ZERO; if a.rods.is_empty() { 0 } else { max_n }],
+            nh_recovery: vec![
+                Vec3::ZERO;
+                if a.neo_hookean_tets.is_empty() {
+                    0
+                } else {
+                    max_n
+                }
+            ],
+            rod_scratch: vec![
+                Vec3::ZERO;
+                if a.rods.is_empty() && a.angle_limits.is_empty() {
+                    0
+                } else {
+                    max_n
+                }
+            ],
             previous: vec![Vec3::ZERO; max_n],
             prev_rod_rot: vec![Quat::IDENTITY; a.rods.len()],
             lambda: [
@@ -176,6 +192,11 @@ impl<P: WorldPos3> Solver<P> {
         scheduler: &dyn TaskScheduler,
         mut listener: Option<&mut (dyn SoftBodyContactListener + '_)>,
     ) -> Result {
+        let rest_rotation = if f.local_frame_active {
+            Quat::IDENTITY
+        } else {
+            f.initial_rot
+        };
         // --- Distance LOD: frozen (`blend == 0.0`) or skipped step cadence ---
         if f.lod_blend <= 0.0 {
             self.manifold.clear();
@@ -184,12 +205,12 @@ impl<P: WorldPos3> Solver<P> {
                 f.x[i] = f.anim_target_local(a, i);
                 f.velocity[i] = Vec3::ZERO;
             }
+            let pose = HairPose {
+                rotation: rest_rotation,
+                targets: f.anim_targets_active.then_some(&f.anim_targets_curr),
+            };
             for r in 0..f.rod_rotations.len() {
-                f.rod_rotations[r] = if f.local_frame_active {
-                    a.rods[r].bishop
-                } else {
-                    (f.initial_rot * a.rods[r].bishop).normalize()
-                };
+                f.rod_rotations[r] = pose.bishop(&a.rods[r], a.rods[r].bishop);
                 f.rod_ang_vel[r] = Vec3::ZERO;
             }
             f.lod_tick_accum = 0;
@@ -270,9 +291,9 @@ impl<P: WorldPos3> Solver<P> {
 
         let base_n = f.base_particles;
         let has_weight_map = a.weight_map.is_some();
-        let has_multilayer_or_surface_self = c.enable_self_collision
-            && (c.enable_surface_self_collision
-                || a.weight_map.as_ref().is_some_and(|wm| wm.has_multilayer()));
+        let multilayer = (c.enable_self_collision || c.enable_surface_self_collision)
+            && a.weight_map.as_ref().is_some_and(|wm| wm.has_multilayer());
+        let has_multilayer_or_surface_self = c.enable_surface_self_collision || multilayer;
         let has_wind_zones = f.wind_zone_count > 0;
         let has_local_colliders = f.local_collider_count > 0;
 
@@ -361,7 +382,13 @@ impl<P: WorldPos3> Solver<P> {
             //    ideal-gas pressure, and 3D hair clumping grid.
             for i in 0..active_n {
                 if let Pin::Fixed(p) = f.pins[i] {
-                    f.x[i] = p;
+                    f.x[i] = if f.skeleton_bound && i < base_n && a.weights[i] == 0.0 {
+                        f.anim_targets_prev[i]
+                            .lerp(f.anim_targets_curr[i], sub_alpha)
+                            .flush_subnormal()
+                    } else {
+                        p
+                    };
                     f.velocity[i] = Vec3::ZERO;
                 } else if let Some(wm) = a.weight_map.as_ref() {
                     let bi = base_vertex(i, base_n, &f.split_parent);
@@ -405,7 +432,7 @@ impl<P: WorldPos3> Solver<P> {
                 }
             }
             if !a.rods.is_empty() {
-                apply_rod_drag(a, c, f, &self.weights, &air, &mut self.aero_velocity, h);
+                apply_rod_drag(a, c, f, &self.weights, &air, &mut self.rod_scratch, h);
             } else if a.faces.is_empty()
                 && (f.wind != Vec3::ZERO || has_wind_zones || f.local_frame_active)
             {
@@ -430,6 +457,15 @@ impl<P: WorldPos3> Solver<P> {
                 );
             }
 
+            for strand in &a.hair_strands {
+                if strand.linear_damping_rate > 0.0 {
+                    let factor = baryx_foundation::math::exp(-strand.linear_damping_rate * h);
+                    let start = strand.vertex_start as usize;
+                    for v in &mut f.velocity[start..start + strand.vertex_count as usize] {
+                        *v = *v * factor;
+                    }
+                }
+            }
             // Implicit unconditional velocity damping + position prediction + rod orientation integration.
             if let Some(wm) = a.weight_map.as_ref() {
                 for i in 0..active_n {
@@ -458,6 +494,7 @@ impl<P: WorldPos3> Solver<P> {
             for l in &mut self.lambda {
                 l.fill(0.0);
             }
+            self.nh_recovery.fill(Vec3::ZERO);
             self.lambda_nh.fill([0.0; 2]);
             self.lambda_angle.fill(0.0);
             self.lambda_rod_ss.fill(Vec3::ZERO);
@@ -478,6 +515,22 @@ impl<P: WorldPos3> Solver<P> {
                 apply_anim_drive_positions(a, f, &self.weights, anim_alpha, skin_alpha, h);
             }
 
+            // Rod drag is complete. Reuse its scratch for one interpolated
+            // palette shared by every root, global pose and cone iteration.
+            let targets = if f.anim_targets_active && !self.rod_scratch.is_empty() {
+                for (i, p) in self.rod_scratch[..base_n].iter_mut().enumerate() {
+                    *p = f.anim_targets_prev[i]
+                        .lerp(f.anim_targets_curr[i], anim_alpha)
+                        .flush_subnormal();
+                }
+                Some(&self.rod_scratch[..base_n])
+            } else {
+                None
+            };
+            let pose = HairPose {
+                rotation: rest_rotation,
+                targets,
+            };
             for iter in 0..c.iterations {
                 if !a.distances.is_empty() {
                     distance::Pass {
@@ -554,6 +607,7 @@ impl<P: WorldPos3> Solver<P> {
                 }
                 if !a.neo_hookean_tets.is_empty() {
                     neo_hookean::Pass {
+                        recovery: &mut self.nh_recovery,
                         level,
                         asset: a,
                         x: &mut f.x[..active_n],
@@ -571,8 +625,7 @@ impl<P: WorldPos3> Solver<P> {
                         &mut f.rod_rotations,
                         &mut f.x[..active_n],
                         &self.weights[..active_n],
-                        f.initial_rot,
-                        f.local_frame_active,
+                        pose,
                         h,
                     );
                 }
@@ -585,8 +638,7 @@ impl<P: WorldPos3> Solver<P> {
                         &mut self.lambda_rod_ss,
                         &mut self.lambda_rod_bt,
                         &mut self.lambda_rod_root_bt,
-                        f.initial_rot,
-                        f.local_frame_active,
+                        pose,
                         hh,
                     );
                 }
@@ -605,8 +657,7 @@ impl<P: WorldPos3> Solver<P> {
                         Some(&mut self.lambda_angle),
                         &mut f.x[..active_n],
                         &self.weights[..active_n],
-                        f.initial_rot,
-                        f.local_frame_active,
+                        pose,
                         hh,
                         |_, _| None,
                     );
@@ -631,7 +682,10 @@ impl<P: WorldPos3> Solver<P> {
                 if matches!(f.pins[i], Pin::Fixed(_)) {
                     f.velocity[i] = Vec3::ZERO;
                 } else {
-                    let raw_dx = f.x[i] - self.previous[i];
+                    let mut raw_dx = f.x[i] - self.previous[i];
+                    if !self.nh_recovery.is_empty() {
+                        raw_dx -= self.nh_recovery[i];
+                    }
                     f.velocity[i] = (raw_dx * inv_h).flush_subnormal();
                 }
             }
@@ -709,32 +763,35 @@ impl<P: WorldPos3> Solver<P> {
                 } else {
                     self.face_cache.as_slice()
                 };
-                multilayer_self_collision(
-                    a,
-                    &mut f.x,
-                    &self.weights,
-                    radii,
-                    active_n,
-                    f.split_dirty,
-                    &f.dyn_edges,
-                    f.active_edges,
-                    f.base_edges,
-                    faces_slice,
-                    &f.torn_edges,
-                    &f.dyn_extra_torn_edges,
-                    &f.torn_faces,
-                    &f.split_parent,
-                    &mut self.self_grid,
-                    &mut self.vertex_normals,
-                    &mut self.surface_tree,
-                );
+                // A correction of the middle layer can invalidate a previously visited pair.
+                let passes = if multilayer { 2 } else { 1 };
+                for _ in 0..passes {
+                    multilayer_self_collision(
+                        a,
+                        &mut f.x,
+                        &self.weights,
+                        radii,
+                        active_n,
+                        f.split_dirty,
+                        &f.dyn_edges,
+                        f.active_edges,
+                        f.base_edges,
+                        faces_slice,
+                        &f.torn_edges,
+                        &f.dyn_extra_torn_edges,
+                        &f.torn_faces,
+                        &f.split_parent,
+                        &mut self.self_grid,
+                        &mut self.vertex_normals,
+                        &mut self.surface_tree,
+                    );
+                }
             }
             // Reconcile hard cones after split position corrections. Conflicting
             // limits yield to final body clearance without another friction impulse.
             let repair_cones = !a.angle_limits.is_empty()
-                && (has_local_colliders
-                    || has_multilayer_or_surface_self
-                    || !self.manifold.contacts.is_empty());
+                && (has_local_colliders || has_multilayer_or_surface_self)
+                && self.manifold.contacts.iter().all(|hit| hit.is_sensor);
             if repair_cones {
                 let radii = if f.split_dirty {
                     &f.dyn_radii
@@ -746,8 +803,7 @@ impl<P: WorldPos3> Solver<P> {
                     None,
                     &mut f.x[..active_n],
                     &self.weights[..active_n],
-                    f.initial_rot,
-                    f.local_frame_active,
+                    pose,
                     hh,
                     |i, p| {
                         if !has_local_colliders {
@@ -757,10 +813,11 @@ impl<P: WorldPos3> Solver<P> {
                         self.prepared_local_colliders
                             .iter()
                             .filter(|col| col.collision_group & mask != 0)
-                            .find_map(|col| {
+                            .filter_map(|col| {
                                 col.evaluate_contact(p, radii[i] + c.collision_margin)
                                     .map(|(n, d, _)| (n, d))
                             })
+                            .max_by(|a, b| a.1.total_cmp(&b.1))
                     },
                 );
             }
@@ -962,22 +1019,9 @@ impl<P: WorldPos3> Solver<P> {
 
     fn sync_weights(&mut self, a: &SoftBodyAsset3d, f: &Frame<P>) {
         let active_n = f.active_particles;
-        if f.split_dirty {
-            for i in 0..active_n {
-                self.weights[i] = match f.pins[i] {
-                    Pin::Fixed(_) => 0.0,
-                    _ if f.dyn_inv_mass[i] == 0.0 => a.default_inv_mass,
-                    _ => f.dyn_inv_mass[i],
-                };
-            }
-        } else {
-            for i in 0..active_n {
-                self.weights[i] = match f.pins[i] {
-                    Pin::Fixed(_) => 0.0,
-                    _ if a.weights[i] == 0.0 => a.default_inv_mass,
-                    _ => a.weights[i],
-                };
-            }
+        self.weights[active_n..].fill(0.0);
+        for (i, weight) in self.weights[..active_n].iter_mut().enumerate() {
+            *weight = f.effective_inv_mass(a, i);
         }
     }
 
@@ -1034,13 +1078,13 @@ impl<P: WorldPos3> Solver<P> {
     }
 }
 
-fn commit_local_collider_prevs<P>(f: &mut Frame<P>) {
+pub(crate) fn commit_local_collider_prevs<P>(f: &mut Frame<P>) {
     for c in &mut f.local_colliders[..f.local_collider_count] {
         c.prev_shape = c.curr.shape;
     }
 }
 
-fn commit_skinned_prevs<P>(f: &mut Frame<P>) {
+pub(crate) fn commit_skinned_prevs<P>(f: &mut Frame<P>) {
     if f.skinned_initialized {
         f.skinned_prev.copy_from_slice(&f.skinned_curr);
         f.skinned_has_prev = false;
@@ -1542,7 +1586,7 @@ fn apply_particle_wind_world_fast<P>(f: &mut Frame<P>, w: &[f32], c: SoftBodyCon
     if k <= 0.0 {
         return;
     }
-    for i in 0..f.x.len() {
+    for i in 0..f.active_particles {
         if w[i] <= 0.0 {
             continue;
         }

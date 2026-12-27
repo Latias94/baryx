@@ -1031,6 +1031,16 @@ impl SoftBodyAsset3d {
                 }
             }
         }
+        if self
+            .hair_strands
+            .iter()
+            .any(|m| m.linear_damping_rate != 0.0)
+        {
+            h.push_u64(u64::MAX - 1);
+            for m in &self.hair_strands {
+                h.push_f32(m.linear_damping_rate)?;
+            }
+        }
         h.push_u64(self.hair_strands.len() as u64);
         for m in &self.hair_strands {
             h.push_u32(m.vertex_start);

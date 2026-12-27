@@ -41,6 +41,16 @@ impl Default for LocalSpaceConfig3d {
 }
 
 impl LocalSpaceConfig3d {
+    pub(crate) fn flushed(self) -> Self {
+        Self {
+            linear_inertia_scale: flush_subnormal_f32(self.linear_inertia_scale),
+            angular_inertia_scale: flush_subnormal_f32(self.angular_inertia_scale),
+            max_frame_linear_velocity: flush_subnormal_f32(self.max_frame_linear_velocity),
+            max_frame_angular_velocity: flush_subnormal_f32(self.max_frame_angular_velocity),
+            induced_wind_scale: flush_subnormal_f32(self.induced_wind_scale),
+        }
+    }
+
     /// Validates all parameters for finiteness and valid bounds.
     pub(crate) fn validate(self) -> Result {
         finite(

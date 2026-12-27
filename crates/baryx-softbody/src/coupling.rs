@@ -137,6 +137,7 @@ struct CachedBody<P> {
     inv_mass: Vec3,
     start_inv_i: SymMat3,
     cur_inv_i_w: SymMat3,
+    face_pullback_w: Vec3,
     accum_lin_impulse: Vec3,
     accum_ang_impulse: Vec3,
     has_impulse: bool,
@@ -166,7 +167,9 @@ impl<P: WorldPos3> CachedBody<P> {
         self.lin_vel_w = v_init + self.gravity_accel * t;
         self.ang_vel_w = w_init;
         // Matches World3d's symplectic Euler integration over substeps of size h.
-        self.cur_com_w = self.start_com + v_init * t + self.gravity_accel * (0.5 * t * (t + h));
+        self.cur_com_w = self.start_com - self.face_pullback_w
+            + v_init * t
+            + self.gravity_accel * (0.5 * t * (t + h));
         self.cur_rot_w = self.start_rot.integrate_angular_velocity(w_init, t);
         self.cur_pos_w = self.cur_com_w - self.cur_rot_w.rotate(self.local_com);
         let dq = self.cur_rot_w * self.start_rot.conjugate();
@@ -402,8 +405,14 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
         // 2. Compute predicted world AABB of the soft body for the full tick.
         //    When local_frame_active, cover BOTH start-of-tick world positions, rotated/mid-step
         //    positions, and inertia/gravity-shifted end-of-tick positions.
-        let g_eff = world.gravity() * c.gravity_scale;
-        let g_disp = g_eff * (0.5 * dt * dt);
+        let gravity = world.gravity();
+        let displacement = |i| {
+            let bi = crate::tearing::base_vertex(i, f.base_particles, &f.split_parent);
+            let g = a.hair_gravity.get(bi).copied().flatten().unwrap_or(gravity);
+            let scale = a.weight_map.as_ref().map_or(1.0, |wm| wm.gravity_scale[bi]);
+            // Symplectic Euler can advance by the full g * dt^2 in a single substep.
+            g * (c.gravity_scale * scale * dt * dt)
+        };
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
         let radii = if f.split_dirty {
@@ -418,14 +427,19 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 let p1 = if matches!(f.pins[i], Pin::Fixed(_)) {
                     p0
                 } else {
-                    p0 + f.velocity[i] * dt + g_disp
+                    p0 + f.velocity[i] * dt + displacement(i)
                 };
                 lo = lo.min(p0 - pad).min(p1 - pad);
                 hi = hi.max(p0 + pad).max(p1 + pad);
             }
-            if f.skinned_initialized {
-                let pad = Vec3::splat(a.max_radius + c.collision_margin);
-                for &sp in &f.skinned_curr {
+            if f.skinned_initialized || f.anim_targets_active {
+                let pad = Vec3::splat(a.max_radius + c.collision_margin + c.triangle_thickness);
+                let targets = if f.anim_targets_active {
+                    &f.anim_targets_curr
+                } else {
+                    &f.skinned_curr
+                };
+                for &sp in targets {
                     lo = lo.min(sp - pad);
                     hi = hi.max(sp + pad);
                 }
@@ -449,15 +463,25 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 if !matches!(f.pins[i], Pin::Fixed(_)) {
                     let v_prev = q0.rotate(f.velocity[i]);
                     let v_curr = q1.rotate(f.velocity[i]);
-                    let p_prev_pred = p_prev + v_prev * dt + g_disp;
-                    let p_curr_pred = p_curr + v_curr * dt + g_disp;
+                    let p_prev_pred = p_prev + v_prev * dt + displacement(i);
+                    let p_curr_pred = p_curr + v_curr * dt + displacement(i);
                     lo = lo.min(p_prev_pred - pad).min(p_curr_pred - pad);
                     hi = hi.max(p_prev_pred + pad).max(p_curr_pred + pad);
                 }
             }
-            if f.skinned_initialized {
-                let pad = Vec3::splat(a.max_radius + c.collision_margin);
-                for (&sp_prev, &sp_curr) in f.skinned_prev.iter().zip(&f.skinned_curr) {
+            if f.skinned_initialized || f.anim_targets_active {
+                let (prev, curr) = if f.anim_targets_active {
+                    (&f.anim_targets_prev, &f.anim_targets_curr)
+                } else {
+                    (&f.skinned_prev, &f.skinned_curr)
+                };
+                for (&sp_prev, &sp_curr) in prev.iter().zip(curr) {
+                    let pad = Vec3::splat(
+                        a.max_radius
+                            + c.collision_margin
+                            + c.triangle_thickness
+                            + max_f32(sp_prev.length(), sp_curr.length()) * arc_factor,
+                    );
                     let w0 = prev_off + q0.rotate(sp_prev);
                     let w1 = q1.rotate(sp_curr);
                     lo = lo.min(w0 - pad).min(w1 - pad);
@@ -756,6 +780,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             inv_mass: Vec3::ZERO,
             start_inv_i: SymMat3::ZERO,
             cur_inv_i_w: SymMat3::ZERO,
+            face_pullback_w: Vec3::ZERO,
             accum_lin_impulse: Vec3::ZERO,
             accum_ang_impulse: Vec3::ZERO,
             has_impulse: false,
@@ -1205,7 +1230,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             let cs_inv_mass_scale_rigid = cs.inv_mass_scale_rigid;
             let (s0, s1) = {
                 let rb = &self.bodies[cs_body_idx];
-                if rb.body_type == BodyType::Static || !rb.was_awake {
+                if rb.body_type == BodyType::Static || !(rb.was_awake || rb.has_impulse) {
                     continue;
                 }
                 let local_pt = cs_local_tf.transform_point(local_center);
@@ -1422,6 +1447,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                         let shift_sim = n_hit * (push_scale * w_rb_n);
                         rb.cur_com -= shift_sim;
                         rb.cur_pos = rb.cur_com - rb.cur_rot.rotate(rb.local_com);
+                        rb.face_pullback_w += ref_q.rotate(shift_sim);
                         rb.cur_com_w -= ref_q.rotate(shift_sim);
                         rb.cur_pos_w = rb.cur_com_w - rb.cur_rot_w.rotate(rb.local_com);
                         rb.accum_lin_impulse += j_rb_w;
@@ -1438,6 +1464,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                         rb.lin_vel_w = rb.lin_vel;
                         rb.ang_vel_w = rb.ang_vel;
                         // Pull predicted center back to the impact surface for subsequent substeps.
+                        rb.face_pullback_w += n_hit * (push_scale * w_rb_n);
                         rb.cur_com -= n_hit * (push_scale * w_rb_n);
                         rb.cur_pos = rb.cur_com - rb.cur_rot.rotate(rb.local_com);
                         rb.cur_com_w = rb.cur_com;

@@ -9,7 +9,7 @@ use crate::{
     require,
     rollback::{Extension, Shared},
     solver::Solver,
-    state::{Frame, Pin, effective_split_capacity, is_bit_set, mark_edge_torn},
+    state::{Frame, Pin, effective_split_capacity, flush_quat, is_bit_set, mark_edge_torn},
     tearing::{base_vertex, is_dyn_edge_torn, split_vertex_at_edge},
     wind::DEFAULT_MAX_WIND_ZONES,
 };
@@ -18,7 +18,11 @@ use baryx_3d::{
     Aabb3, BodyId, BodyPose3d, CollisionFilter, CoreCheckpoint3d, DVec3, InlineScheduler, Quat,
     TaskScheduler, Transform3, Vec3, World3dCore, WorldPos3,
 };
-use baryx_foundation::{fp_guard::DeterministicFpGuard, hash::CanonicalHasher, math::clamp_f32};
+use baryx_foundation::{
+    fp_guard::DeterministicFpGuard,
+    hash::CanonicalHasher,
+    math::{clamp_f32, flush_subnormal_f32},
+};
 
 /// Index convention for skin targets and normals. Legacy methods prefer rows on ties.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,6 +343,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
 
     /// Updates local-space inertia scaling and velocity caps at runtime (rollback-tracked).
     pub fn set_local_space_config(&mut self, config: LocalSpaceConfig3d) -> Result {
+        let config = config.flushed();
         config.validate()?;
         self.sync_frame()?;
         self.frame.local_space = config;
@@ -416,6 +421,8 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     /// initial pose before streaming motion samples to include the first moving interval.
     pub fn set_reference_frame(&mut self, transform: BodyPose3d<P>, dt: f32) -> Result {
         let _fp = DeterministicFpGuard::enter();
+        let dt = flush_subnormal_f32(dt);
+        let transform = BodyPose3d::new(transform.p.add_f32(Vec3::ZERO), flush_quat(transform.q));
         finite(
             transform.p.to_dvec3().is_finite()
                 && transform.q.is_finite()
@@ -423,7 +430,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
                 && dt.is_finite(),
         )?;
         require(transform.q.dot(transform.q) > 1e-12 && dt > 0.0)?;
-        let q = transform.q.normalize();
+        let q = flush_quat(transform.q.normalize());
         let epoch = self.sync_frame()?;
         let was_local = self.frame.local_frame_active;
         self.cached_gen = None;
@@ -463,13 +470,14 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     /// cleanly with zero residual velocity spike or constraint stretch.
     pub fn on_teleport(&mut self, transform: BodyPose3d<P>) -> Result {
         let _fp = DeterministicFpGuard::enter();
+        let transform = BodyPose3d::new(transform.p.add_f32(Vec3::ZERO), flush_quat(transform.q));
         finite(
             transform.p.to_dvec3().is_finite()
                 && transform.q.is_finite()
                 && transform.q.dot(transform.q).is_finite(),
         )?;
         require(transform.q.dot(transform.q) > 1e-12)?;
-        let q = transform.q.normalize();
+        let q = flush_quat(transform.q.normalize());
         let epoch = self.sync_frame()?;
         self.cached_gen = None;
 
@@ -522,6 +530,8 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         self.frame.prev_ref_rot = q;
         self.frame.lod_tick_accum = 0;
         self.frame.lod_dt_accum = 0.0;
+        crate::solver::commit_local_collider_prevs(&mut self.frame);
+        crate::solver::commit_skinned_prevs(&mut self.frame);
         self.frame.ref_step_dt = 0.0;
         self.frame.ref_lin_vel = Vec3::ZERO;
         self.frame.ref_ang_vel = Vec3::ZERO;
@@ -677,6 +687,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     /// Sets distance-based LOD blend (`0.0 = animation-only frozen`, `1.0 = full simulation`)
     /// and simulation step cadence (`step_interval >= 1`).
     pub fn set_lod_state(&mut self, blend: f32, step_interval: u32) -> Result {
+        let blend = flush_subnormal_f32(blend);
         let lod = SoftBodyLod3d {
             blend,
             step_interval,
@@ -958,6 +969,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     /// Sets a persistent world-space wind velocity in metres per second (used for per-face
     /// aerodynamic drag and lift). Wakes the soft body if the wind vector changes.
     pub fn set_wind(&mut self, wind_velocity: Vec3) -> Result {
+        let wind_velocity = wind_velocity.flush_subnormal();
         finite(wind_velocity.is_finite())?;
         self.sync_frame()?;
         if self.frame.wind != wind_velocity {
@@ -973,16 +985,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         finite(impulse.is_finite())?;
         let epoch = self.sync_frame()?;
         require(i < self.frame.active_particles)?;
-        let raw_w = if self.frame.split_dirty {
-            self.frame.dyn_inv_mass[i]
-        } else {
-            self.asset.weights[i]
-        };
-        let w = match self.frame.pins[i] {
-            Pin::Fixed(_) => 0.0,
-            _ if raw_w == 0.0 => self.asset.default_inv_mass,
-            _ => raw_w,
-        };
+        let w = self.frame.effective_inv_mass(&self.asset, i);
         if w > 0.0 && impulse != Vec3::ZERO {
             let imp_local = if self.frame.local_frame_active {
                 self.frame.ref_rot.inv_rotate(impulse)
@@ -1046,6 +1049,8 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     }
 
     /// Publishes an asset-space bone palette in this controller's current frame.
+    /// Authored fixed vertices follow the interpolated skin targets. Released
+    /// vertices, body attachments and fixed pins on movable vertices retain their modes.
     /// Collider history is preserved across successive matching bindings.
     pub fn apply_skeleton_binding(&mut self, binding: &crate::SkeletonBinding3d) -> Result {
         require(
@@ -1069,10 +1074,12 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
             };
             *dst = self.frame.origin.add_f32(offset);
         }
-        let result = self.set_skinned_targets_with_layout(
+        let result = self.apply_skinned_targets_atomic(
             &points[..n],
-            None,
-            SkinTargetLayout3d::VertexOrder,
+            &[],
+            true,
+            Some(SkinTargetLayout3d::VertexOrder),
+            true,
         );
         self.positions = points;
         result?;
@@ -1086,7 +1093,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     /// Atomically validates ALL incoming targets and normals before mutating live state, and keeps
     /// skinned-row and full-mesh animation target buffers synchronized across mixed calls.
     pub fn set_skinned_targets(&mut self, targets: &[P], normals: &[Vec3]) -> Result {
-        self.apply_skinned_targets_atomic(targets, normals, true, None)
+        self.apply_skinned_targets_atomic(targets, normals, true, None, false)
     }
 
     /// Sets world-space targets and optional normals in the same explicit layout.
@@ -1099,7 +1106,13 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         if let Some(values) = normals {
             require(values.len() == targets.len())?;
         }
-        self.apply_skinned_targets_atomic(targets, normals.unwrap_or_default(), true, Some(layout))
+        self.apply_skinned_targets_atomic(
+            targets,
+            normals.unwrap_or_default(),
+            true,
+            Some(layout),
+            false,
+        )
     }
 
     /// Updates animated world-space skinned targets and outward normals for linear `prev -> curr`
@@ -1111,7 +1124,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     /// `targets` supplies all mesh vertices.
     pub fn update_skinned_targets(&mut self, targets: &[P], normals: &[Vec3]) -> Result {
         require(!self.asset.skinned.is_empty())?;
-        self.apply_skinned_targets_atomic(targets, normals, false, None)
+        self.apply_skinned_targets_atomic(targets, normals, false, None, false)
     }
 
     fn apply_skinned_targets_atomic(
@@ -1120,6 +1133,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         normals: &[Vec3],
         populate_full_anim: bool,
         layout: Option<SkinTargetLayout3d>,
+        skeleton_bound: bool,
     ) -> Result {
         let skin_n = self.asset.skinned.len();
         let part_n = self.asset.particle_count();
@@ -1232,6 +1246,10 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
 
         // Keep full-mesh animation target buffer synchronized with skinned rows.
         if full && (populate_full_anim || self.frame.anim_targets_active) {
+            if populate_full_anim {
+                moved |= self.frame.skeleton_bound != skeleton_bound;
+                self.frame.skeleton_bound = skeleton_bound;
+            }
             let was_init = self.frame.anim_targets_active;
             if !was_init {
                 moved = true;
@@ -1284,6 +1302,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     /// Sets a global multiplier (`>= 0.0`, default `1.0`) applied to every
     /// [`crate::SkinnedConstraint3d::max_distance`]. Setting `0.0` hard-skins all constrained vertices.
     pub fn set_skinned_max_distance_multiplier(&mut self, scale: f32) -> Result {
+        let scale = flush_subnormal_f32(scale);
         finite(scale.is_finite())?;
         require(scale >= 0.0)?;
         self.sync_frame()?;

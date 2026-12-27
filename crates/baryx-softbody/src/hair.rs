@@ -162,6 +162,8 @@ pub struct HairMaterial3d {
     pub inertia_multiplier: f32,
     /// Linear damping multiplier for strand vertices (`>= 0.0`, default `1.0`).
     pub linear_damping_scale: f32,
+    /// Additional continuous linear drag in inverse seconds, independent of controller damping.
+    pub linear_damping_rate: f32,
     /// Rod angular velocity damping in inverse seconds (`>= 0.0`, default `2.0`).
     pub angular_damping: f32,
     /// Maximum rod angular speed in radians per second (`> 0.0`, default `50.0`).
@@ -177,6 +179,7 @@ pub struct HairMaterial3d {
 impl Default for HairMaterial3d {
     fn default() -> Self {
         Self {
+            linear_damping_rate: 0.0,
             gravity_override: None,
             gravity_factor: StrandGradient3d::new(0.25, 1.0, 0.0, 1.0),
             bend_compliance: 0.06,
@@ -201,6 +204,7 @@ impl HairMaterial3d {
     /// Preset for long flowing anime / character hair locks (`~0.01 kg/vertex`).
     pub const fn silky_hair() -> Self {
         Self {
+            linear_damping_rate: 0.0,
             gravity_override: None,
             gravity_factor: StrandGradient3d::new(0.35, 1.0, 0.0, 1.0),
             bend_compliance: 0.18,
@@ -223,6 +227,7 @@ impl HairMaterial3d {
     /// Preset for short forehead bangs that bounce lightly while preserving modeled silhouette.
     pub const fn anime_bangs() -> Self {
         Self {
+            linear_damping_rate: 0.0,
             gravity_override: None,
             gravity_factor: StrandGradient3d::new(0.20, 0.75, 0.0, 1.0),
             bend_compliance: 0.08,
@@ -245,6 +250,7 @@ impl HairMaterial3d {
     /// Preset for flowing silk ribbons and twin-tails with continuous twist framing.
     pub const fn ribbon() -> Self {
         Self {
+            linear_damping_rate: 0.0,
             gravity_override: None,
             gravity_factor: StrandGradient3d::new(0.30, 1.0, 0.0, 1.0),
             bend_compliance: 0.12,
@@ -268,6 +274,7 @@ impl HairMaterial3d {
     /// Euler-Bernoulli elastic beam of flexural rigidity `ei` (`N * m^2`).
     pub fn cantilever(ei: f32, seg_len: f32) -> Self {
         Self {
+            linear_damping_rate: 0.0,
             gravity_override: None,
             gravity_factor: StrandGradient3d::constant(0.0),
             bend_compliance: seg_len / (4.0 * ei),
@@ -311,6 +318,7 @@ impl HairMaterial3d {
                 && self.stretch_compliance.is_finite()
                 && self.gravity_preload_factor.is_finite()
                 && self.inertia_multiplier.is_finite()
+                && self.linear_damping_rate.is_finite()
                 && self.linear_damping_scale.is_finite()
                 && self.angular_damping.is_finite()
                 && self.max_angular_velocity.is_finite()
@@ -330,6 +338,7 @@ impl HairMaterial3d {
                 && (0.0..=1.0).contains(&self.world_transform_influence.min)
                 && (0.0..=1.0).contains(&self.world_transform_influence.max)
                 && self.inertia_multiplier > 0.0
+                && self.linear_damping_rate >= 0.0
                 && self.linear_damping_scale >= 0.0
                 && self.angular_damping >= 0.0
                 && self.max_angular_velocity > 0.0
@@ -571,6 +580,7 @@ pub(crate) struct HairStrandMeta {
     pub bend_start: u32,
     pub bend_count: u32,
     pub global_pose_stiffness: StrandGradient3d,
+    pub linear_damping_rate: f32,
     pub angular_damping: f32,
     pub max_angular_velocity: f32,
     /// Optional Cosserat root bend-twist compliance anchoring `rods[rod_start]` to
@@ -1314,6 +1324,7 @@ pub(crate) fn build_hair_strands_asset(strands: &[HairStrandDesc3d]) -> Result<S
             bend_start: b_start as u32,
             bend_count: segs.saturating_sub(1) as u32,
             global_pose_stiffness: desc.material.global_pose_stiffness,
+            linear_damping_rate: desc.material.linear_damping_rate,
             angular_damping: desc.material.angular_damping,
             max_angular_velocity: desc.material.max_angular_velocity,
             root_bend_compliance: elastic_root
@@ -1516,6 +1527,35 @@ fn solve_root_bend_twist(
     rod_rot[r0] = if next1.dot(q1) < 0.0 { -next1 } else { next1 };
 }
 
+/// Substep targets already expressed in simulation coordinates.
+#[derive(Clone, Copy)]
+pub(crate) struct HairPose<'a> {
+    pub rotation: Quat,
+    pub targets: Option<&'a [Vec3]>,
+}
+
+impl HairPose<'_> {
+    pub fn point(self, i: usize) -> Option<Vec3> {
+        self.targets.map(|targets| targets[i])
+    }
+
+    fn axis(self, a: usize, b: usize) -> Option<Vec3> {
+        let dir = (self.point(b)? - self.point(a)?).normalize_or_zero();
+        (dir != Vec3::ZERO).then_some(dir)
+    }
+
+    pub fn bishop(self, rod: &RodStretchShear3d, target: Quat) -> Quat {
+        let rest = (self.rotation * target).normalize();
+        let [a, b] = rod.vertices;
+        let Some(axis) = self.axis(a, b) else {
+            return rest;
+        };
+        // Transport the modeled tangent, preserving any authored preload offset.
+        let base = (self.rotation * rod.bishop).normalize();
+        (parallel_transport_bishop(base, axis) * base.conjugate() * rest).normalize()
+    }
+}
+
 /// Solves Cosserat rod stretch-shear and bend-twist XPBD constraints deterministically.
 ///
 /// For structured [`SoftBodyAsset3d::hair_strands`], uses true Pedersen SIGGRAPH 2022 per-strand
@@ -1531,8 +1571,7 @@ pub(crate) fn solve_cosserat_rods(
     lambda_ss: &mut [Vec3],
     lambda_bt: &mut [Vec3],
     lambda_root_bt: &mut [Vec3],
-    initial_rot: Quat,
-    local_frame_active: bool,
+    pose: HairPose<'_>,
     hh: f32,
 ) {
     let rods = &asset.rods;
@@ -1552,14 +1591,13 @@ pub(crate) fn solve_cosserat_rods(
             if rod_count == 0 || r_start + rod_count > rods.len() {
                 continue;
             }
+            if pose.targets.is_some() && rods[r_start].inv_mass == 0.0 {
+                rod_rot[r_start] = pose.bishop(&rods[r_start], rods[r_start].bishop);
+            }
             if let Some(root_comp) = meta.root_bend_compliance
                 && w[rods[r_start].vertices[0]] == 0.0
             {
-                let q_parent = if local_frame_active {
-                    meta.root_target_bishop
-                } else {
-                    (initial_rot * meta.root_target_bishop).normalize()
-                };
+                let q_parent = pose.bishop(&rods[r_start], meta.root_target_bishop);
                 solve_root_bend_twist(
                     s_idx,
                     r_start,
@@ -1621,8 +1659,7 @@ pub(crate) fn solve_angle_limits(
     mut lambda: Option<&mut [f32]>,
     x: &mut [Vec3],
     w: &[f32],
-    initial_rot: Quat,
-    local_frame_active: bool,
+    pose: HairPose<'_>,
     hh: f32,
     contact: impl Fn(usize, Vec3) -> Option<(Vec3, f32)>,
 ) {
@@ -1631,118 +1668,124 @@ pub(crate) fn solve_angle_limits(
     }
     // A root-to-tip chain must carry a pivot correction to its next endpoint.
     // Otherwise each hard cone correction stretches the following segment.
-    let mut carry: Option<(usize, Vec3)> = None;
-    // Omitting multipliers requests a hard-only split position pass.
-    for (index, lim) in limits.iter().enumerate() {
-        let mut hard = 0.0;
-        let l = if let Some(values) = lambda.as_deref_mut() {
-            &mut values[index]
-        } else {
-            if lim.compliance > 0.0 {
-                carry = None;
+    for _ in 0..2 {
+        let mut pivot_moved = false;
+        let mut carry: Option<(usize, Vec3)> = None;
+        // Omitting multipliers requests a hard-only split position pass.
+        for (index, lim) in limits.iter().enumerate() {
+            let mut hard = 0.0;
+            let l = if let Some(values) = lambda.as_deref_mut() {
+                &mut values[index]
+            } else {
+                if lim.compliance > 0.0 {
+                    carry = None;
+                    continue;
+                }
+                &mut hard
+            };
+            let inherited = carry.take();
+            let wc = w[lim.child];
+            if wc <= 0.0 {
                 continue;
             }
-            &mut hard
-        };
-        let inherited = carry.take();
-        let wc = w[lim.child];
-        if wc <= 0.0 {
-            continue;
-        }
-        let old = x[lim.child];
-        if let Some((pivot, offset)) = inherited
-            && pivot == lim.vertex
-        {
-            x[lim.child] = (old + offset).flush_subnormal();
-            carry = Some((lim.child, offset));
-        }
-        let rest_axis = if local_frame_active {
-            lim.rest_axis
-        } else {
-            initial_rot.rotate(lim.rest_axis).normalize_or_zero()
-        };
-        let rest_parent_axis = if local_frame_active {
-            lim.rest_parent_axis
-        } else {
-            initial_rot.rotate(lim.rest_parent_axis).normalize_or_zero()
-        };
-        let ref_axis = if lim.parent == lim.vertex {
-            rest_axis
-        } else {
-            let cur_parent = (x[lim.vertex] - x[lim.parent]).normalize_or_zero();
-            if cur_parent == Vec3::ZERO {
+            let old = x[lim.child];
+            if let Some((pivot, offset)) = inherited
+                && pivot == lim.vertex
+            {
+                x[lim.child] = (old + offset).flush_subnormal();
+                carry = Some((lim.child, offset));
+            }
+            let rest_axis = pose
+                .axis(lim.vertex, lim.child)
+                .unwrap_or_else(|| pose.rotation.rotate(lim.rest_axis).normalize_or_zero());
+            let rest_parent_axis = pose.axis(lim.parent, lim.vertex).unwrap_or_else(|| {
+                pose.rotation
+                    .rotate(lim.rest_parent_axis)
+                    .normalize_or_zero()
+            });
+            let ref_axis = if lim.parent == lim.vertex {
                 rest_axis
             } else {
-                // Rotate rest_axis by minimal rotation from rest_parent_axis to cur_parent.
-                let cross = rest_parent_axis.cross(cur_parent);
-                let sin_a = cross.length();
-                let cos_a = clamp_f32(rest_parent_axis.dot(cur_parent), -1.0, 1.0);
-                if sin_a > 1e-6 {
-                    let q = Quat::from_axis_angle(cross * (1.0 / sin_a), atan2(sin_a, cos_a));
-                    q.rotate(rest_axis).normalize_or_zero()
-                } else if cos_a < 0.0 {
-                    let axis = build_orthonormal_basis(lim.rest_parent_axis).0;
-                    let axis = if local_frame_active {
-                        axis
-                    } else {
-                        initial_rot.rotate(axis)
-                    };
-                    axis * (2.0 * axis.dot(rest_axis)) - rest_axis
-                } else {
+                let cur_parent = (x[lim.vertex] - x[lim.parent]).normalize_or_zero();
+                if cur_parent == Vec3::ZERO {
                     rest_axis
+                } else {
+                    // Rotate rest_axis by minimal rotation from rest_parent_axis to cur_parent.
+                    let cross = rest_parent_axis.cross(cur_parent);
+                    let sin_a = cross.length();
+                    let cos_a = clamp_f32(rest_parent_axis.dot(cur_parent), -1.0, 1.0);
+                    if sin_a > 1e-6 {
+                        let q = Quat::from_axis_angle(cross * (1.0 / sin_a), atan2(sin_a, cos_a));
+                        q.rotate(rest_axis).normalize_or_zero()
+                    } else if cos_a < 0.0 {
+                        let axis = build_orthonormal_basis(rest_parent_axis).0;
+                        axis * (2.0 * axis.dot(rest_axis)) - rest_axis
+                    } else {
+                        rest_axis
+                    }
+                }
+            };
+            if ref_axis == Vec3::ZERO {
+                continue;
+            }
+            let edge = x[lim.child] - x[lim.vertex];
+            let len = edge.length();
+            if len <= 1e-8 {
+                continue;
+            }
+            let dir = edge * (1.0 / len);
+            let cross = ref_axis.cross(dir);
+            let sin_t = cross.length();
+            let cos_t = clamp_f32(ref_axis.dot(dir), -1.0, 1.0);
+            let theta = atan2(sin_t, cos_t);
+            let excess = theta - lim.max_angle;
+            let w_ang = wc / (len * len);
+            let alpha = lim.compliance / max_f32(hh, 1e-20);
+            let next = max_f32(0.0, *l + (excess - alpha * *l) / (w_ang + alpha));
+            let angle = (next - *l) * w_ang;
+            *l = next;
+            if angle == 0.0 {
+                continue;
+            }
+            let rot_axis = if sin_t > 1e-6 {
+                cross * (1.0 / sin_t)
+            } else {
+                build_orthonormal_basis(ref_axis).0
+            };
+            let q = Quat::from_axis_angle(rot_axis, -angle);
+            let new_dir = q.rotate(dir).normalize_or_zero();
+            x[lim.child] = (x[lim.vertex] + new_dir * len).flush_subnormal();
+            // Split an incompatible contact correction between the two adjoining
+            // segments. Moving the pivot rotates the parent axis towards the
+            // cleared child rather than forcing the child back into the proxy.
+            if let Some((normal, depth)) = contact(lim.child, x[lim.child])
+                && lim.vertex != lim.parent
+                && w[lim.vertex] > 0.0
+            {
+                let parent_dir = (x[lim.vertex] - x[lim.parent]).normalize_or_zero();
+                let lateral = normal - parent_dir * parent_dir.dot(normal);
+                // For equal adjacent lengths L, a transverse pivot shift s adds
+                // s/L upstream and removes 2s/L here. Equating the two residuals
+                // gives s = depth/3. Keep that conservative split for uneven rods.
+                let lateral = if lateral.length_squared() < 1e-12 {
+                    build_orthonormal_basis(parent_dir).0
+                } else {
+                    lateral
+                };
+                let arm = x[lim.vertex] - x[lim.parent];
+                let pivot = x[lim.parent]
+                    + (arm + lateral * (depth / 3.0)).normalize_or_zero() * arm.length();
+                if contact(lim.vertex, pivot).is_none() {
+                    pivot_moved |= pivot != x[lim.vertex];
+                    x[lim.vertex] = pivot.flush_subnormal();
                 }
             }
-        };
-        if ref_axis == Vec3::ZERO {
-            continue;
+            // Carry only the cone rotation. Final clearance moves this child independently.
+            carry = Some((lim.child, x[lim.child] - old));
         }
-        let edge = x[lim.child] - x[lim.vertex];
-        let len = edge.length();
-        if len <= 1e-8 {
-            continue;
+        if !pivot_moved {
+            break;
         }
-        let dir = edge * (1.0 / len);
-        let cross = ref_axis.cross(dir);
-        let sin_t = cross.length();
-        let cos_t = clamp_f32(ref_axis.dot(dir), -1.0, 1.0);
-        let theta = atan2(sin_t, cos_t);
-        let excess = theta - lim.max_angle;
-        let w_ang = wc / (len * len);
-        let alpha = lim.compliance / max_f32(hh, 1e-20);
-        let next = max_f32(0.0, *l + (excess - alpha * *l) / (w_ang + alpha));
-        let angle = (next - *l) * w_ang;
-        *l = next;
-        if angle == 0.0 {
-            continue;
-        }
-        let rot_axis = if sin_t > 1e-6 {
-            cross * (1.0 / sin_t)
-        } else {
-            build_orthonormal_basis(ref_axis).0
-        };
-        let q = Quat::from_axis_angle(rot_axis, -angle);
-        let new_dir = q.rotate(dir).normalize_or_zero();
-        x[lim.child] = (x[lim.vertex] + new_dir * len).flush_subnormal();
-        // Split an incompatible contact correction between the two adjoining
-        // segments. Moving the pivot rotates the parent axis towards the
-        // cleared child rather than forcing the child back into the proxy.
-        if let Some((normal, depth)) = contact(lim.child, x[lim.child])
-            && lim.vertex != lim.parent
-            && w[lim.vertex] > 0.0
-        {
-            let parent_dir = (x[lim.vertex] - x[lim.parent]).normalize_or_zero();
-            let lateral = normal - parent_dir * parent_dir.dot(normal);
-            // For equal adjacent lengths L, a transverse pivot shift s adds
-            // s/L upstream and removes 2s/L here. Equating the two residuals
-            // gives s = depth/3. Keep that conservative split for uneven rods.
-            let shift = lateral * (depth / 3.0);
-            let pivot = x[lim.vertex] + shift;
-            if contact(lim.vertex, pivot).is_none() {
-                x[lim.vertex] = pivot.flush_subnormal();
-            }
-        }
-        // Carry only the cone rotation. Final clearance moves this child independently.
-        carry = Some((lim.child, x[lim.child] - old));
     }
 }
 
@@ -1752,8 +1795,7 @@ pub(crate) fn apply_hair_global_pose(
     rotations: &mut [Quat],
     x: &mut [Vec3],
     w: &[f32],
-    initial_rot: Quat,
-    local_frame_active: bool,
+    pose: HairPose<'_>,
     h: f32,
 ) {
     if asset.hair_strands.is_empty() {
@@ -1766,11 +1808,11 @@ pub(crate) fn apply_hair_global_pose(
         }
         let start = meta.vertex_start as usize;
         let end = start + meta.vertex_count as usize;
-        let root_offset = if local_frame_active {
-            x[start] - asset.rest[start]
-        } else {
-            x[start] - initial_rot.rotate(asset.rest[start])
+        let goal = |i: usize| {
+            pose.point(i)
+                .unwrap_or_else(|| pose.rotation.rotate(asset.rest[i]))
         };
+        let root_offset = x[start] - goal(start);
         for i in (start + 1)..end {
             if w[i] <= 0.0 {
                 continue;
@@ -1782,19 +1824,11 @@ pub(crate) fn apply_hair_global_pose(
             if k <= 0.0 {
                 continue;
             }
-            let rest_p = if local_frame_active {
-                asset.rest[i] + root_offset
-            } else {
-                initial_rot.rotate(asset.rest[i]) + root_offset
-            };
+            let rest_p = goal(i) + root_offset;
             x[i] = x[i].lerp(rest_p, k).flush_subnormal();
             let r = meta.rod_start as usize + i - start - 1;
             let bishop = asset.rods[r].bishop;
-            let target = if local_frame_active {
-                bishop
-            } else {
-                (initial_rot * bishop).normalize()
-            };
+            let target = pose.bishop(&asset.rods[r], bishop);
             rotations[r] = rotations[r].slerp(target, k);
         }
     }
@@ -1816,7 +1850,7 @@ pub(crate) fn integrate_rods(
             continue;
         }
         let ang_damp = strand_angular_damping(asset, r_idx);
-        let damp = 1.0 / (1.0 + ang_damp * h);
+        let damp = baryx_foundation::math::exp(-ang_damp * h);
         rod_ang_vel[r_idx] = (rod_ang_vel[r_idx] * damp).flush_subnormal();
         let q_old = rod_rot[r_idx];
         let q_new = q_old.integrate_angular_velocity(rod_ang_vel[r_idx], h);

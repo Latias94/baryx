@@ -39,12 +39,10 @@ pub fn write_bone_skin_matrices(
     let _fp = DeterministicFpGuard::enter();
     require(poses.len() == inv_bind.len() && out.len() >= poses.len())?;
     for (&p, &b) in poses.iter().zip(inv_bind) {
-        validate_pose(p)?;
-        validate_pose(b)?;
-        validate_pose(p * b)?;
+        validate_pose(validate_pose(p)? * validate_pose(b)?)?;
     }
     for ((&p, &b), dst) in poses.iter().zip(inv_bind).zip(out) {
-        let m = p * b;
+        let m = validate_pose(validate_pose(p)? * validate_pose(b)?)?;
         let [x, y, z] = [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| m.q.rotate(axis).flush_subnormal());
         let t = m.p.flush_subnormal();
         dst.rows = [
@@ -175,8 +173,10 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
                 let det = du * sv - dv * su;
                 finite(det.is_finite())?;
                 if abs_f32(det) > 1e-20 && basis.n != Vec3::ZERO {
-                    basis.t = (e * sv - f * dv) * (1.0 / det);
-                    basis.b = (f * du - e * su) * (1.0 / det);
+                    let area2 = basis.n.length();
+                    let weight = if det < 0.0 { -area2 } else { area2 };
+                    basis.t = (e * sv - f * dv).normalize_or_zero() * weight;
+                    basis.b = (f * du - e * su).normalize_or_zero() * weight;
                 }
             }
             finite(basis.n.is_finite() && basis.t.is_finite() && basis.b.is_finite())?;

@@ -350,7 +350,7 @@ impl<P: WorldPos3> Frame<P> {
 
         if (section_mask & SEC_ANIM_TARGETS) != 0 {
             offsets[7] = out.pos;
-            out.push(self.anim_targets_has_prev as u32);
+            out.push(self.anim_targets_has_prev as u32 | ((self.skeleton_bound as u32) << 1));
             for &p in &self.anim_targets_curr {
                 out.push_slice(xyz(p));
             }
@@ -603,9 +603,10 @@ impl<P: WorldPos3> Frame<P> {
             let need = 1 + self.base_particles * 6;
             require(rd.remaining >= need)?;
             let hp = rd.next_u32();
-            require(hp <= 1)?;
+            require(hp <= 3)?;
             self.anim_targets_active = true;
-            self.anim_targets_has_prev = hp == 1;
+            self.anim_targets_has_prev = hp & 1 != 0;
+            self.skeleton_bound = hp & 2 != 0;
             for dst in &mut self.anim_targets_curr {
                 *dst = rd.next_vec3();
             }

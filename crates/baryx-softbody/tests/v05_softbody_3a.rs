@@ -191,7 +191,7 @@ fn vrm_reference_drag_and_independent_gravity() {
         collider_mask: 17,
     };
     let m = params.to_hair_material(DT).unwrap();
-    assert!((1. / (1. + m.angular_damping * DT) - 0.8).abs() < 1e-6);
+    assert!((baryx_foundation::math::exp(-m.angular_damping * DT) - 0.8).abs() < 1e-6);
     assert_eq!(m.radius.sample(1.), 0.015);
     assert_eq!(m.collider_mask, 17);
     assert!(params.to_hair_material(0.).is_err());

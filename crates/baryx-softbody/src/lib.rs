@@ -56,7 +56,8 @@ pub use render_output::{
     RenderReadbackScratch3d, RenderVertex3d, RenderWrite3d, SkinMatrix3d, write_bone_skin_matrices,
 };
 pub use skeleton_binding::{
-    BoneProxyBinding3d, SkeletonBinding3d, SkinInfluence3d, VrmSpringBoneParams3d,
+    BoneProxyBinding3d, SkeletonBinding3d, SkeletonBindingState3d, SkinInfluence3d,
+    VrmSpringBoneParams3d,
 };
 pub use skinning::{ClothProxySkinning3d, ClothRenderBinding3d, VertexWeightMap3d};
 pub use tearing::{PlasticityConfig3d, SoftBodyLod3d, TearMode};

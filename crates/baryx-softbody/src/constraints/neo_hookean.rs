@@ -199,6 +199,7 @@ fn dmul_mat3(a: [DVec3; 3], b: [DVec3; 3]) -> [DVec3; 3] {
 
 /// Coupled hydrostatic and deviatoric XPBD block. The two gradients are parallel at
 /// rest, so retain compliance and perform the Schur solve in double precision.
+/// Returns true for a split position recovery, which must not launch the tet.
 pub(crate) fn solve_neo_hookean_tet(
     p: &mut [Vec3; 4],
     rest: [Vec3; 4],
@@ -206,9 +207,9 @@ pub(crate) fn solve_neo_hookean_tet(
     tet: NeoHookeanTet3d,
     hh: f32,
     lambda: &mut [f64; 2],
-) {
+) -> bool {
     if w[0] + w[1] + w[2] + w[3] <= 0.0 || hh <= 1e-30 {
-        return;
+        return false;
     }
 
     let inv_dm = [
@@ -234,23 +235,29 @@ pub(crate) fn solve_neo_hookean_tet(
 
     let (mut f, mut j, mut cof) = build_f_cof(p.map(DVec3::from));
 
-    // Invertible polar anti-inversion guard: if collapsed near/below zero volume and cofactor
-    // degenerates, pull smoothly along nearest proper rotation before implicit projection.
-    let cof_norm_sq = ddot(cof[0], cof[0]) + ddot(cof[1], cof[1]) + ddot(cof[2], cof[2]);
-    if j <= 0.0 && cof_norm_sq < 1e-12 {
-        volume::corotated_recover_public(p, rest, w);
-        (f, j, cof) = build_f_cof(p.map(DVec3::from));
-    }
-
     let mu = f64::from(tet.mu);
     let lam = f64::from(tet.lambda);
+    // Below this isotropic stretch the shrink term dominates pressure even
+    // for positive J. Recover on the proper rotation branch without applying
+    // the deviatoric contraction or retaining its multipliers.
+    let critical = mu / (lam + 2.0 * mu);
+    let collapsed = |f: [DVec3; 3], j: f64, cof: [DVec3; 3]| {
+        let norm_sq = |v: [DVec3; 3]| ddot(v[0], v[0]) + ddot(v[1], v[1]) + ddot(v[2], v[2]);
+        norm_sq(cof) < 1e-12
+            || (j < critical * critical * critical && norm_sq(f) < 3.0 * critical * critical)
+    };
+    if collapsed(f, j, cof) {
+        volume::corotated_recover_public(p, rest, w);
+        *lambda = [0.0; 2];
+        return true;
+    }
     let v0_hh = f64::from(tet.rest_volume) * f64::from(hh);
     let beta_mu = mu * v0_hh;
     let lam_snh = lam + mu;
     let alpha = 1.0 + mu / lam_snh;
     let beta_lam = lam_snh * v0_hh;
     if !(beta_mu.is_finite() && beta_lam.is_finite() && beta_mu > 0.0 && beta_lam > 0.0) {
-        return;
+        return false;
     }
 
     // Positive shear curvature preconditions the local nonlinear solve. Without it
@@ -285,8 +292,10 @@ pub(crate) fn solve_neo_hookean_tet(
     if !(det_m3.is_finite() && det_m3 > 1e-300) {
         if j <= 0.0 {
             volume::corotated_recover_public(p, rest, w);
+            *lambda = [0.0; 2];
+            return true;
         }
-        return;
+        return false;
     }
     let inv_det = 1.0 / det_m3;
     let m3_inv = [
@@ -336,8 +345,10 @@ pub(crate) fn solve_neo_hookean_tet(
     // The outer colored sweep alone exchanges corrections with neighboring tets.
     for inner in 0..24 {
         let cd = sqrt_f64(ddot(f[0], f[0]) + ddot(f[1], f[1]) + ddot(f[2], f[2]));
-        if cd <= 1e-20 {
-            return;
+        if cd <= 1e-20 || (inner > 0 && collapsed(f, j, cof)) {
+            volume::corotated_recover_public(p, rest, w);
+            *lambda = [0.0; 2];
+            return true;
         }
         let gh = g.map(|v| dmul_mat3_vec(cof, v));
         let gd = g.map(|v| dmul_mat3_vec(f, v) * (1.0 / cd));
@@ -364,7 +375,7 @@ pub(crate) fn solve_neo_hookean_tet(
         let rd = -cd - alpha_d * lambda_d - dot(gd, z);
         let det = ah * ad - b * b;
         if !det.is_finite() || det <= 0.0 {
-            return;
+            return false;
         }
         let dh = (ad * rh - b * rd) / det;
         let dd = (ah * rd - b * rh) / det;
@@ -379,7 +390,7 @@ pub(crate) fn solve_neo_hookean_tet(
             state = build_f_cof(trial);
         }
         if !state.1.is_finite() || (j > 0.0 && state.1 <= 0.0) {
-            return;
+            return false;
         }
         x = trial;
         (f, j, cof) = state;
@@ -395,11 +406,13 @@ pub(crate) fn solve_neo_hookean_tet(
             p[i] = Vec3::new(x[i].x as f32, x[i].y as f32, x[i].z as f32);
         }
     }
+    false
 }
 
 #[derive(Default)]
 pub(crate) struct Output {
     pos: [AtomicU32; 12],
+    recovered: AtomicU32,
     // Keep f64 multipliers exact on targets without 64-bit atomics.
     dual: [[AtomicU32; 2]; 2],
 }
@@ -414,6 +427,7 @@ pub(crate) struct Pass<'a> {
     pub level: SimdLevel,
     pub asset: &'a SoftBodyAsset3d,
     pub x: &'a mut [Vec3],
+    pub recovery: &'a mut [Vec3],
     pub weights: &'a [f32],
     pub hh: f32,
     pub lambda: &'a mut [[f64; 2]],
@@ -422,24 +436,27 @@ pub(crate) struct Pass<'a> {
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn run_serial_color<S: Simd>(
     s: S,
     ids: &[usize],
     asset: &SoftBodyAsset3d,
     x: &mut [Vec3],
+    recovery: &mut [Vec3],
     weights: &[f32],
     hh: f32,
     lambda: &mut [[f64; 2]],
 ) {
     for group in ids.chunks(S::LANES) {
         let mut coords = [[0.0; 8]; 12];
+        let mut recovered = [false; 8];
         for (lane, &id) in group.iter().enumerate() {
             let tet = asset.neo_hookean_tets[id];
             let mut p = tet.vertices.map(|i| x[i]);
             let rest = tet.vertices.map(|i| asset.rest[i]);
             let w = tet.vertices.map(|i| weights[i]);
             let mut dual = lambda[id];
-            solve_neo_hookean_tet(&mut p, rest, w, tet, hh, &mut dual);
+            recovered[lane] = solve_neo_hookean_tet(&mut p, rest, w, tet, hh, &mut dual);
             lambda[id] = dual;
             for (k, pt) in p.into_iter().enumerate() {
                 coords[k * 3][lane] = pt.x;
@@ -455,11 +472,15 @@ fn run_serial_color<S: Simd>(
             for (k, &vi) in verts.iter().enumerate() {
                 if weights[vi] > 0.0 {
                     let base = k * 3;
-                    x[vi] = Vec3::new(
+                    let next = Vec3::new(
                         coords[base][lane],
                         coords[base + 1][lane],
                         coords[base + 2][lane],
                     );
+                    if recovered[lane] {
+                        recovery[vi] += next - x[vi];
+                    }
+                    x[vi] = next;
                 }
             }
         }
@@ -469,6 +490,7 @@ fn run_serial_color<S: Simd>(
 struct SerialPass<'a> {
     asset: &'a SoftBodyAsset3d,
     x: &'a mut [Vec3],
+    recovery: &'a mut [Vec3],
     weights: &'a [f32],
     hh: f32,
     lambda: &'a mut [[f64; 2]],
@@ -488,6 +510,7 @@ impl SimdDispatch for SerialPass<'_> {
                 ids,
                 self.asset,
                 self.x,
+                self.recovery,
                 self.weights,
                 self.hh,
                 self.lambda,
@@ -500,6 +523,7 @@ struct SerialColor<'a> {
     ids: &'a [usize],
     asset: &'a SoftBodyAsset3d,
     x: &'a mut [Vec3],
+    recovery: &'a mut [Vec3],
     weights: &'a [f32],
     hh: f32,
     lambda: &'a mut [[f64; 2]],
@@ -515,6 +539,7 @@ impl SimdDispatch for SerialColor<'_> {
             self.ids,
             self.asset,
             self.x,
+            self.recovery,
             self.weights,
             self.hh,
             self.lambda,
@@ -557,7 +582,8 @@ impl SimdDispatch for ParallelColor<'_> {
                 let rest = tet.vertices.map(|i| self.asset.rest[i]);
                 let w = tet.vertices.map(|i| self.weights[i]);
                 let mut dual = self.lambda[id];
-                solve_neo_hookean_tet(&mut p, rest, w, tet, self.hh, &mut dual);
+                let recovered = solve_neo_hookean_tet(&mut p, rest, w, tet, self.hh, &mut dual);
+                self.out[slot].recovered.store(recovered as u32, Relaxed);
                 for (dst, v) in self.out[slot].dual.iter().zip(dual) {
                     dst[0].store(v.to_bits() as u32, Relaxed);
                     dst[1].store((v.to_bits() >> 32) as u32, Relaxed);
@@ -587,6 +613,7 @@ impl Pass<'_> {
                 SerialPass {
                     asset: self.asset,
                     x: self.x,
+                    recovery: self.recovery,
                     weights: self.weights,
                     hh: self.hh,
                     lambda: self.lambda,
@@ -606,6 +633,7 @@ impl Pass<'_> {
                         ids,
                         asset: self.asset,
                         x: self.x,
+                        recovery: self.recovery,
                         weights: self.weights,
                         hh: self.hh,
                         lambda: self.lambda,
@@ -643,11 +671,15 @@ impl Pass<'_> {
                 for (k, &vi) in verts.iter().enumerate() {
                     if self.weights[vi] > 0.0 {
                         let base = k * 3;
-                        self.x[vi] = Vec3::new(
+                        let next = Vec3::new(
                             f32::from_bits(out.pos[base].load(Relaxed)),
                             f32::from_bits(out.pos[base + 1].load(Relaxed)),
                             f32::from_bits(out.pos[base + 2].load(Relaxed)),
                         );
+                        if out.recovered.load(Relaxed) != 0 {
+                            self.recovery[vi] += next - self.x[vi];
+                        }
+                        self.x[vi] = next;
                     }
                 }
             }
