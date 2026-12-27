@@ -327,8 +327,11 @@ impl World2dF64 {
         if !world_point.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
-        let local_pt = world_point.sub_to_f32(self.origin);
-        self.inner.apply_impulse_at_point(id, impulse, local_pt)
+        let i = self.inner.dynamic_index(id)?;
+        let b = &self.inner.bodies[i];
+        let arm =
+            world_point.sub_to_f32(self.world_positions[i]) - b.transform.q.rotate(b.local_center);
+        self.inner.apply_impulse_with_arm(id, impulse, arm)
     }
     /// Apply a continuous scalar torque for the next step.
     pub fn apply_torque(&mut self, id: BodyId, torque: f32) -> Result<(), PhysicsError> {

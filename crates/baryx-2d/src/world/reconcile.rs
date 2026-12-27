@@ -147,19 +147,22 @@ impl World2d {
             b.world_center = center;
             if b.awake {
                 self.awake_bvh_dirty = true;
-            } else {
-                self.sleeping_bvh_dirty = true;
             }
         }
         if b.awake {
             b.lin_vel = v;
             b.ang_vel = w;
         }
-        if moved
-            && !self.bodies[i].awake
-            && self.soft_reconciled_sleeper_needs_wake(id, i, old_transform)
-        {
-            self.wake_body_internal(i);
+        if moved && !b.awake {
+            if b.non_colliding_joint_count > 0 {
+                self.refresh_joints();
+            }
+            // Only this body's leaves are stale, and the overlap test excludes them.
+            let needs_wake = self.soft_reconciled_sleeper_needs_wake(id, i, old_transform);
+            self.sleeping_bvh_dirty = true;
+            if needs_wake {
+                self.wake_body_internal(i);
+            }
         }
         Ok(ReconcileOutcome::SoftReconciled)
     }
@@ -262,6 +265,18 @@ impl World2d {
                 }
                 let ob = &self.bodies[oj];
                 if ob.disabled || ob.quarantined || ob.awake {
+                    return false;
+                }
+                if body.non_colliding_joint_count > 0
+                    && ob.non_colliding_joint_count > 0
+                    && self
+                        .excluded_joints
+                        .binary_search(&(
+                            id.index.min(o.body_id.index),
+                            id.index.max(o.body_id.index),
+                        ))
+                        .is_ok()
+                {
                     return false;
                 }
                 let key = ContactKey2d::new(s_id, other);

@@ -7,6 +7,27 @@ use baryx_foundation::math::Rot2;
 use baryx_foundation::math::{abs_f32, sqrt_f32};
 
 #[test]
+fn collapsed_world_segment_uses_circle_normal_inside_polygon() {
+    let poly = Shape2d::Polygon(
+        Box2d::try_new(Vec2::splat(1_000_001.))
+            .unwrap()
+            .to_polygon(),
+    );
+    let cap = Shape2d::Capsule(Capsule2d::try_vertical(0.01, 0.25).unwrap());
+    let circle = Shape2d::Circle(Circle2d::try_new(0.25).unwrap());
+    let tf = Transform2 {
+        p: Vec2::Y * 1_000_000.,
+        ..Default::default()
+    };
+    let expected = collide_shapes_2d(&poly, Transform2::default(), &circle, tf, 0.);
+    let actual = collide_shapes_2d(&poly, Transform2::default(), &cap, tf, 0.);
+    assert_eq!(actual.normal.length_squared(), 1.);
+    assert_eq!(actual.point_count, 1);
+    assert_eq!(actual.normal, expected.normal);
+    assert_eq!(actual.points[0].separation, expected.points[0].separation);
+}
+
+#[test]
 fn stacked_boxes_produce_two_point_manifold_with_upward_normal() {
     let floor = Shape2d::Box(Box2d::try_new(Vec2::new(10.0, 0.5)).unwrap());
     let cube = Shape2d::Box(Box2d::try_new(Vec2::new(0.5, 0.5)).unwrap());

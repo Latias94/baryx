@@ -404,8 +404,14 @@ pub(super) fn collide_polygon_capsule(
     tf_b: Transform2,
     speculative: f32,
 ) -> Manifold2d {
-    let seg_local_raw = cap.b - cap.a;
-    if seg_local_raw.length_squared() <= 1.0e-10 {
+    let w0 = local_to_world(tf_b, cap.a);
+    let w1 = local_to_world(tf_b, cap.b);
+    let l0 = world_to_local(tf_a, w0);
+    let l1 = world_to_local(tf_a, w1);
+
+    // A valid local segment can collapse when translated to large coordinates.
+    let seg_e = l1 - l0;
+    if (cap.b - cap.a).length_squared() <= 1.0e-10 || seg_e.length_squared() <= 1.0e-10 {
         return collide_polygon_circle(
             poly,
             tf_a,
@@ -417,11 +423,6 @@ pub(super) fn collide_polygon_capsule(
             speculative,
         );
     }
-
-    let w0 = local_to_world(tf_b, cap.a);
-    let w1 = local_to_world(tf_b, cap.b);
-    let l0 = world_to_local(tf_a, w0);
-    let l1 = world_to_local(tf_a, w1);
 
     let sum_r = poly.radius + cap.radius;
     let max_sep = sum_r + speculative;
@@ -445,7 +446,6 @@ pub(super) fn collide_polygon_capsule(
     }
 
     // 2. SAT across segment B's two perpendicular normals (pointing B -> A).
-    let seg_e = l1 - l0;
     let seg_n_unit = Vec2::new(-seg_e.y, seg_e.x).normalize_or_zero();
     let mut best_seg_sep = f32::NEG_INFINITY;
     let mut best_seg_n_local = seg_n_unit;

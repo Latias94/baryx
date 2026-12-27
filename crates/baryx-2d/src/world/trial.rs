@@ -44,6 +44,7 @@ pub(super) struct StepTrial {
     pub events: StepEvents,
     pub pending: PendingEndEvents,
     pub moved: Vec<BodyMoveRecord2d>,
+    pub previous: Vec<DVec2>,
     pub log: DeterminismLog,
 }
 
@@ -78,7 +79,7 @@ impl StepTrial {
 }
 
 impl World2d {
-    pub(super) fn begin_trial_capture(&mut self) {
+    pub(super) fn begin_trial_capture(&mut self, previous: &[DVec2]) {
         let mut t = core::mem::take(&mut self.trial);
         t.publication = TrialPublication {
             step_index: self.step_index,
@@ -89,6 +90,8 @@ impl World2d {
             awake_bvh_dirty: self.awake_bvh_dirty,
             sleeping_bvh_dirty: self.sleeping_bvh_dirty,
         };
+        t.previous.clear();
+        t.previous.extend_from_slice(previous);
         t.active.clone_from(&self.active);
         t.unstepped_start_asleep
             .clone_from(&self.unstepped_start_asleep);
@@ -158,14 +161,16 @@ impl World2d {
 
     pub(super) fn abort_trial_attempt(
         &mut self,
-        positions: Option<&mut [DVec2]>,
+        positions: Option<WorldPositions<'_>>,
         restore_outputs: bool,
-    ) {
+    ) -> Result<(), PhysicsError> {
         let was_recording = core::mem::replace(&mut self.undo.recording, false);
         let mut t = core::mem::take(&mut self.trial);
-        if was_recording && self.extensions.has_blocks() {
-            self.extensions.abort_trial(&t.payloads);
-        }
+        let rollback = if was_recording && self.extensions.has_blocks() {
+            self.extensions.abort_trial(&t.payloads)
+        } else {
+            Ok(())
+        };
         if t.custom.needs_sync(&self.custom) {
             t.custom.copy_to(&mut self.custom);
         }
@@ -182,9 +187,10 @@ impl World2d {
         self.latches.clone_from(&t.latches);
         t.islands.copy_into(&mut self.islands);
         self.pending_lifecycle_events.copy_from(&t.pending);
-        if let Some(positions) = positions {
+        if let Some(world) = positions {
+            world.previous.clone_from(&t.previous);
             for &(i, v) in self.undo.positions.iter().rev() {
-                positions[i] = v;
+                world.positions[i] = v;
             }
         }
         for &(i, v) in self.undo.bodies.iter().rev() {
@@ -213,6 +219,7 @@ impl World2d {
             t.swap_outputs(self);
         }
         self.trial = t;
+        rollback
     }
 
     pub(super) fn step_trial(
@@ -223,7 +230,7 @@ impl World2d {
         hooks: Option<&dyn PhysicsHooks2d>,
         mut positions: Option<WorldPositions<'_>>,
     ) -> Result<(), PhysicsError> {
-        self.begin_trial_capture();
+        self.begin_trial_capture(positions.as_ref().map_or(&[], |p| p.previous.as_slice()));
         loop {
             if let Err(e) = self.begin_trial_attempt() {
                 self.restore_trial_outputs();
@@ -244,7 +251,14 @@ impl World2d {
                 break Ok(());
             }
             let is_err = result.is_err();
-            self.abort_trial_attempt(positions.as_mut().map(|p| &mut *p.positions), is_err);
+            if let Err(err) =
+                self.abort_trial_attempt(positions.as_mut().map(WorldPositions::borrow), is_err)
+            {
+                if !is_err {
+                    self.restore_trial_outputs();
+                }
+                break Err(err);
+            }
             if is_err {
                 break result;
             }

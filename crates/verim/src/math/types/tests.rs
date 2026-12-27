@@ -4,6 +4,13 @@ use super::super::scalar::{abs_f32, max_f32, min_f32};
 use super::*;
 
 #[test]
+fn large_finite_aabb3_center_does_not_overflow() {
+    let big = f32::MAX;
+    let bounds = Aabb3::new(Vec3::new(big, -big, -big), Vec3::new(big, -big, big));
+    assert_eq!(bounds.center(), Vec3::new(big, -big, 0.));
+}
+
+#[test]
 fn singular_before_scaling_stays_singular() {
     let block = SymMat2 {
         xx: 9.0,

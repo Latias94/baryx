@@ -332,14 +332,16 @@ impl<'a> PullStepCore<'a> {
         &mut self,
         world: &mut World2d,
         session: &mut StepSession,
-        positions: Option<&mut [DVec2]>,
+        positions: Option<WorldPositions<'_>>,
     ) -> Result<(), PhysicsError> {
         let _fp_guard = DeterministicFpGuard::enter();
         self.retry_requested = false;
         // Roll back the failed/woken trial attempt and restart the 5-stage plan so
         // pull-stepping produces 0-bit parity with `World2d::step` on wake & quarantine retries.
-        world.abort_trial_attempt(positions, false);
-        if let Err(e) = world.begin_trial_attempt() {
+        if let Err(e) = world
+            .abort_trial_attempt(positions, false)
+            .and_then(|()| world.begin_trial_attempt())
+        {
             world.restore_trial_outputs();
             self.already_aborted = true;
             self.failed = Some(e);
@@ -354,34 +356,39 @@ impl<'a> PullStepCore<'a> {
         Ok(())
     }
 
-    fn rollback_if_needed(&mut self, world: &mut World2d, positions: Option<&mut [DVec2]>) {
+    fn rollback_if_needed(
+        &mut self,
+        world: &mut World2d,
+        positions: Option<WorldPositions<'_>>,
+    ) -> Result<(), PhysicsError> {
         if self.committed {
-            return;
+            return Ok(());
         }
         self.committed = true;
         if !self.already_aborted {
             let _fp_guard = DeterministicFpGuard::enter();
-            world.abort_trial_attempt(positions, true);
             self.already_aborted = true;
+            world.abort_trial_attempt(positions, true)?;
         }
+        Ok(())
     }
 
     fn finish_commit(
         &mut self,
         world: &mut World2d,
-        mut positions: Option<WorldPositions<'_>>,
+        positions: Option<WorldPositions<'_>>,
     ) -> Result<(), PhysicsError> {
         let _fp_guard = DeterministicFpGuard::enter();
         if let Some(err) = self.failed {
-            self.rollback_if_needed(world, positions.as_mut().map(|p| &mut *p.positions));
+            self.rollback_if_needed(world, positions)?;
+            return Err(err);
+        }
+        if let Err(err) = world.commit_breakage() {
+            self.failed = Some(err);
+            self.rollback_if_needed(world, positions)?;
             return Err(err);
         }
         world.undo.recording = false;
-        if let Err(err) = world.commit_breakage() {
-            self.failed = Some(err);
-            self.rollback_if_needed(world, positions.as_mut().map(|p| &mut *p.positions));
-            return Err(err);
-        }
         world.targets.clear();
         world.record_stage_digest(
             world.step_index,
@@ -534,10 +541,11 @@ impl<'a> WorldStep2d<'a> {
         })();
         let result = match drain {
             Ok(()) => self.exec.core.finish_commit(self.exec.world, None),
-            Err(err) => {
-                self.exec.core.rollback_if_needed(self.exec.world, None);
-                Err(err)
-            }
+            Err(err) => self
+                .exec
+                .core
+                .rollback_if_needed(self.exec.world, None)
+                .and(Err(err)),
         };
         if let Some(session) = self.session.take() {
             self.exec.world.step_session = session;
@@ -549,7 +557,7 @@ impl<'a> WorldStep2d<'a> {
 impl Drop for WorldStep2d<'_> {
     fn drop(&mut self) {
         if !self.exec.core.committed {
-            self.exec.core.rollback_if_needed(self.exec.world, None);
+            let _ = self.exec.core.rollback_if_needed(self.exec.world, None);
         }
         if let Some(session) = self.session.take() {
             self.exec.world.step_session = session;
@@ -558,7 +566,11 @@ impl Drop for WorldStep2d<'_> {
 }
 
 impl World2d {
-    fn prepare_pull_step(&mut self, dt: f32) -> Result<(u64, u32), PhysicsError> {
+    fn prepare_pull_step(
+        &mut self,
+        dt: f32,
+        previous: &[DVec2],
+    ) -> Result<(u64, u32), PhysicsError> {
         if !dt.is_finite() || !self.gravity.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -569,7 +581,7 @@ impl World2d {
         let _fp_guard = DeterministicFpGuard::enter();
 
         self.compact_contacts();
-        self.begin_trial_capture();
+        self.begin_trial_capture(previous);
         if let Err(e) = self.begin_trial_attempt() {
             self.restore_trial_outputs();
             return Err(e);
@@ -614,7 +626,7 @@ impl World2d {
         filter: &'a dyn PureParallelContactFilter,
         hooks: Option<&'a dyn PhysicsHooks2d>,
     ) -> Result<WorldStep2d<'a>, PhysicsError> {
-        let (tick, total_substeps) = self.prepare_pull_step(dt)?;
+        let (tick, total_substeps) = self.prepare_pull_step(dt, &[])?;
         let plan = build_pull_plan(total_substeps);
         let mut session = core::mem::take(&mut self.step_session);
         session.begin_step(tick, &plan);
@@ -639,24 +651,14 @@ pub struct WorldStepExecutor2dF64<'a> {
 impl WorldStepExecutor2dF64<'_> {
     /// Executes every unit in a claimed [`StepBatch`] in ascending order.
     pub fn execute_batch(&mut self, batch: StepBatch<'_>) -> Result<(), PhysicsError> {
-        let positions = Some(WorldPositions {
-            origin: self.world.origin,
-            positions: &mut self.world.world_positions,
-            previous: &mut self.world.previous,
-        });
-        self.core
-            .execute_batch(&mut self.world.inner, positions, batch)
+        let (world, positions) = self.world.pull_parts();
+        self.core.execute_batch(world, Some(positions), batch)
     }
 
     /// Executes a single claimed [`StepWork`] unit.
     pub fn execute_work(&mut self, work: StepWork<'_>) -> Result<(), PhysicsError> {
-        let positions = Some(WorldPositions {
-            origin: self.world.origin,
-            positions: &mut self.world.world_positions,
-            previous: &mut self.world.previous,
-        });
-        self.core
-            .execute_work(&mut self.world.inner, positions, work)
+        let (world, positions) = self.world.pull_parts();
+        self.core.execute_work(world, Some(positions), work)
     }
 }
 
@@ -728,11 +730,10 @@ impl<'a> WorldStep2dF64<'a> {
         }
         if self.exec.core.retry_requested {
             let session = self.session.as_mut().expect("active step session");
-            self.exec.core.restart_for_retry(
-                &mut self.exec.world.inner,
-                session,
-                Some(&mut self.exec.world.world_positions),
-            )?;
+            let (world, positions) = self.exec.world.pull_parts();
+            self.exec
+                .core
+                .restart_for_retry(world, session, Some(positions))?;
         }
         let outcome = {
             let session = self.session.as_ref().expect("active step session");
@@ -751,11 +752,10 @@ impl<'a> WorldStep2dF64<'a> {
         }?;
         if outcome && self.exec.core.retry_requested {
             let session = self.session.as_mut().expect("active step session");
-            self.exec.core.restart_for_retry(
-                &mut self.exec.world.inner,
-                session,
-                Some(&mut self.exec.world.world_positions),
-            )?;
+            let (world, positions) = self.exec.world.pull_parts();
+            self.exec
+                .core
+                .restart_for_retry(world, session, Some(positions))?;
         }
         Ok(outcome)
     }
@@ -771,29 +771,20 @@ impl<'a> WorldStep2dF64<'a> {
             }
             Ok(())
         })();
+        let (world, positions) = self.exec.world.pull_parts();
         let result = match drain {
             Ok(()) => {
-                let positions = Some(WorldPositions {
-                    origin: self.exec.world.origin,
-                    positions: &mut self.exec.world.world_positions,
-                    previous: &mut self.exec.world.previous,
-                });
-                let res = self
-                    .exec
-                    .core
-                    .finish_commit(&mut self.exec.world.inner, positions);
+                let res = self.exec.core.finish_commit(world, Some(positions));
                 if res.is_ok() {
                     self.exec.world.publish_moves_f64();
                 }
                 res
             }
-            Err(err) => {
-                self.exec.core.rollback_if_needed(
-                    &mut self.exec.world.inner,
-                    Some(&mut self.exec.world.world_positions),
-                );
-                Err(err)
-            }
+            Err(err) => self
+                .exec
+                .core
+                .rollback_if_needed(world, Some(positions))
+                .and(Err(err)),
         };
         if let Some(session) = self.session.take() {
             self.exec.world.inner.step_session = session;
@@ -806,10 +797,8 @@ impl<'a> WorldStep2dF64<'a> {
 impl Drop for WorldStep2dF64<'_> {
     fn drop(&mut self) {
         if !self.exec.core.committed {
-            self.exec.core.rollback_if_needed(
-                &mut self.exec.world.inner,
-                Some(&mut self.exec.world.world_positions),
-            );
+            let (world, positions) = self.exec.world.pull_parts();
+            let _ = self.exec.core.rollback_if_needed(world, Some(positions));
         }
         if let Some(session) = self.session.take() {
             self.exec.world.inner.step_session = session;
@@ -819,6 +808,17 @@ impl Drop for WorldStep2dF64<'_> {
 
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
+    fn pull_parts(&mut self) -> (&mut World2d, WorldPositions<'_>) {
+        (
+            &mut self.inner,
+            WorldPositions {
+                origin: self.origin,
+                positions: &mut self.world_positions,
+                previous: &mut self.previous,
+            },
+        )
+    }
+
     /// Starts a pull-model fixed tick on this hybrid `f64` world using [`InlineScheduler`] and
     /// [`AllowAllContactFilter`].
     ///
@@ -846,7 +846,7 @@ impl World2dF64 {
         filter: &'a dyn PureParallelContactFilter,
         hooks: Option<&'a dyn PhysicsHooks2d>,
     ) -> Result<WorldStep2dF64<'a>, PhysicsError> {
-        let (tick, total_substeps) = self.inner.prepare_pull_step(dt)?;
+        let (tick, total_substeps) = self.inner.prepare_pull_step(dt, &self.previous)?;
         let plan = build_pull_plan(total_substeps);
         let mut session = core::mem::take(&mut self.inner.step_session);
         session.begin_step(tick, &plan);

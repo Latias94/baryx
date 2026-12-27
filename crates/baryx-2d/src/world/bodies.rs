@@ -12,6 +12,12 @@ pub(super) fn validate_rot2(q: Rot2) -> Result<Rot2, PhysicsError> {
     Ok(q.normalize())
 }
 impl World2d {
+    pub(super) fn mark_static_changed(&mut self, idx: usize) {
+        if !self.changed_statics.contains(&idx) {
+            self.changed_statics.push(idx);
+        }
+    }
+
     pub(super) fn validate_body_pose(
         &self,
         idx: usize,
@@ -345,7 +351,7 @@ impl World2d {
                 .get(idx)
                 .is_some_and(|s| s.body_type() == BodyType::Static)
             {
-                self.changed_statics.push(idx);
+                self.mark_static_changed(idx);
                 self.static_bvh_dirty = true;
             } else {
                 self.awake_bvh_dirty = true;

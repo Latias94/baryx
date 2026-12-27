@@ -712,12 +712,14 @@ impl World2dF64 {
         let mut before = World2dF64Snapshot::default();
         self.capture_snapshot(&mut before);
         let moves = self.moves.clone();
+        let previous = self.previous.clone();
         let publication = self.inner.sync_publication();
         let result = run(self);
         if result.is_err() {
             self.restore_snapshot(&before)?;
             self.inner.restore_publication(publication, &before.inner);
             self.moves = moves;
+            self.previous = previous;
         }
         result
     }

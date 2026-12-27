@@ -135,7 +135,7 @@ impl Aabb3 {
     /// Center point `(min + max) * 0.5`.
     #[inline(always)]
     pub fn center(self) -> Vec3 {
-        (self.min + self.max) * 0.5
+        self.min * 0.5 + self.max * 0.5
     }
 
     /// Conservative `f32` AABB enclosing `local` translated by `origin: DVec3`.

@@ -36,7 +36,7 @@ impl World2d {
             .then_some(id.index as usize)
             .ok_or(PhysicsError::InvalidHandle)
     }
-    fn dynamic_index(&self, id: BodyId) -> Res<usize> {
+    pub(super) fn dynamic_index(&self, id: BodyId) -> Res<usize> {
         let i = self.body_index(id)?;
         if self.bodies[i].quarantined
             || self
@@ -82,8 +82,10 @@ impl World2d {
     /// Apply a world impulse and its angular moment about the current mass center.
     pub fn apply_impulse_at_point(&mut self, id: BodyId, impulse: Vec2, world_point: Vec2) -> Res {
         let i = self.dynamic_index(id)?;
-        let b = self.bodies[i];
-        let r = world_point - b.world_center;
+        self.apply_impulse_with_arm(id, impulse, world_point - self.bodies[i].world_center)
+    }
+    pub(super) fn apply_impulse_with_arm(&mut self, id: BodyId, impulse: Vec2, r: Vec2) -> Res {
+        let b = self.bodies[id.index as usize];
         let w = b.ang_vel + (r.x * impulse.y - r.y * impulse.x) * b.inv_inertia;
         let v = b.lin_vel + impulse * b.inv_mass;
         if !v.is_finite() || !w.is_finite() {
@@ -342,7 +344,7 @@ impl World2d {
             b.lin_vel = Vec2::ZERO;
             b.ang_vel = 0.;
             if enabled {
-                self.changed_statics.push(i);
+                self.mark_static_changed(i);
             }
         }
         self.bodies[i] = b;
@@ -372,6 +374,38 @@ impl World2d {
             .body_type();
         self.update_membership(id, ty, enabled)
     }
+    fn teleported_manifold(
+        c: &ContactRecord2d,
+        bodies: &[BodyData2d],
+        shapes: &[ShapeRecord2d],
+        linear_slop: f32,
+    ) -> Option<baryx_geom2d::Manifold2d> {
+        let sa = &shapes[c.shape_a.index as usize];
+        let sb = &shapes[c.shape_b.index as usize];
+        if !sa.alive || !sb.alive {
+            return None;
+        }
+        let tf_a = compose_transform_2d(
+            bodies[c.body_a.index as usize].transform,
+            sa.local_transform,
+        );
+        let tf_b = compose_transform_2d(
+            bodies[c.body_b.index as usize].transform,
+            sb.local_transform,
+        );
+        let slop = if c.is_sensor { 0.0 } else { linear_slop };
+        let mut m = boxes::collide(&sa.shape, tf_a, &sb.shape, tf_b, slop);
+        if m.point_count == 0 {
+            return None;
+        }
+        for pt in m.points_mut() {
+            pt.local_anchor_a =
+                sa.local_transform.p + sa.local_transform.q.rotate(pt.local_anchor_a);
+            pt.local_anchor_b =
+                sb.local_transform.p + sb.local_transform.q.rotate(pt.local_anchor_b);
+        }
+        Some(m)
+    }
     fn reconcile_teleported_contacts(
         &mut self,
         mut predicate: impl FnMut(&ContactRecord2d, &[BodyData2d]) -> bool,
@@ -385,38 +419,13 @@ impl World2d {
             if c.retired || !predicate(c, bodies) {
                 return true;
             }
-            let sa = &shapes[c.shape_a.index as usize];
-            let sb = &shapes[c.shape_b.index as usize];
-            if !sa.alive || !sb.alive {
+            let Some(m) = Self::teleported_manifold(c, bodies, shapes, linear_slop) else {
                 if c.touching {
                     emit_pending_end(pending, c);
                 }
                 any_retired = true;
                 return false;
-            }
-            let tf_a = compose_transform_2d(
-                bodies[c.body_a.index as usize].transform,
-                sa.local_transform,
-            );
-            let tf_b = compose_transform_2d(
-                bodies[c.body_b.index as usize].transform,
-                sb.local_transform,
-            );
-            let slop = if c.is_sensor { 0.0 } else { linear_slop };
-            let mut m = boxes::collide(&sa.shape, tf_a, &sb.shape, tf_b, slop);
-            if m.point_count == 0 {
-                if c.touching {
-                    emit_pending_end(pending, c);
-                }
-                any_retired = true;
-                return false;
-            }
-            for pt in m.points_mut() {
-                pt.local_anchor_a =
-                    sa.local_transform.p + sa.local_transform.q.rotate(pt.local_anchor_a);
-                pt.local_anchor_b =
-                    sb.local_transform.p + sb.local_transform.q.rotate(pt.local_anchor_b);
-            }
+            };
             c.manifold = m;
             true
         });
@@ -436,18 +445,21 @@ impl World2d {
             self.wake_body_internal(i);
             return Ok(());
         }
+        if self
+            .body_slots
+            .get(i)
+            .is_none_or(|s| s.flags() & body_flags::ENABLE_SLEEP == 0)
+        {
+            return Err(PhysicsError::InvalidParameter);
+        }
         if !self.bodies[i].awake {
             return Ok(());
         }
-        self.resume_contacts();
-        // Retire or refresh any stale contact on `id` invalidated by a preceding
-        // `set_body_transform` BEFORE building islands so teleported bodies never drag
-        // former neighbors to sleep or strand touching contacts in `sleeping_contacts` (`LC-09`).
-        self.reconcile_teleported_contacts(|c, bodies| {
+        let teleported = |c: &ContactRecord2d, bodies: &[BodyData2d]| {
             (c.body_a == id || c.body_b == id)
                 && (bodies[c.body_a.index as usize].teleported
                     || bodies[c.body_b.index as usize].teleported)
-        });
+        };
         // Build from live edges as joints may have changed since the last solver pass.
         // Use body indices here so no stale dense solver indices can enter a manual edit.
         let mut graph = IslandTracker::new();
@@ -466,7 +478,17 @@ impl World2d {
         for j in self.joints.iter().filter(|j| j.alive) {
             graph.union_dynamic(j.desc.body_a.index, j.desc.body_b.index);
         }
-        for c in self.contacts.iter().filter(|c| c.touching && !c.is_sensor) {
+        // Preview the live edges without migrating contacts or publishing End events.
+        for c in self.contacts.iter().chain(&self.sleeping_contacts) {
+            if c.retired || !c.touching || c.is_sensor {
+                continue;
+            }
+            if teleported(c, &self.bodies)
+                && Self::teleported_manifold(c, &self.bodies, &self.shapes, self.config.linear_slop)
+                    .is_none()
+            {
+                continue;
+            }
             graph.union_dynamic(c.body_a.index, c.body_b.index);
         }
         if self.extensions.has_blocks() || !self.custom.is_empty() {
@@ -490,6 +512,8 @@ impl World2d {
         if root == u32::MAX || graph.is_island_awake(id.index) {
             return Err(PhysicsError::InvalidParameter);
         }
+        self.resume_contacts();
+        self.reconcile_teleported_contacts(teleported);
         let mut next = root;
         for &k in &self.active {
             if graph.island_root(k as u32) != root {

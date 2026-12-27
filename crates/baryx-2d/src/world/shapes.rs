@@ -123,7 +123,7 @@ impl World2d {
         if body_type == BodyType::Static {
             self.wake_joint_neighbors(body_id);
             if self.has_sleeping_dynamic_shape() {
-                self.changed_statics.push(b_idx);
+                self.mark_static_changed(b_idx);
             }
             self.static_bvh_dirty = true;
         } else if body.awake {
@@ -206,17 +206,15 @@ impl World2d {
             core::iter::successors(Some(head), |s| self.shapes.get(s.next_body_shape as usize))
                 .filter(|s| s.alive && !s.is_sensor && s.density > 0.0)
                 .map(|s| {
-                    let mp = s.shape.compute_mass_properties(s.density);
+                    let mp = s.shape.try_mass_properties(s.density)?;
                     let center = s.local_transform.p + s.local_transform.q.rotate(mp.center);
-                    (mp, center)
+                    Ok::<_, PhysicsError>((mp, center))
                 });
         let (mut total, mut x, mut y) = (0.0, 0.0, 0.0);
-        for (mp, c) in parts.clone() {
-            if !mp.mass.is_finite() || !mp.inertia.is_finite() || !c.is_finite() {
+        for part in parts.clone() {
+            let (mp, c) = part?;
+            if !c.is_finite() {
                 return Err(PhysicsError::NonFinite);
-            }
-            if mp.mass <= 0.0 || mp.inertia <= 0.0 {
-                return Err(PhysicsError::InvalidParameter);
             }
             let mass = f64::from(mp.mass);
             total += mass;
@@ -251,7 +249,8 @@ impl World2d {
         let old_local_center = b.local_center;
         b.local_center = Vec2::new((x / total) as f32, (y / total) as f32);
         let mut inertia = 0.0;
-        for (mp, c) in parts {
+        for part in parts {
+            let (mp, c) = part?;
             let dx = f64::from(c.x) - f64::from(b.local_center.x);
             let dy = f64::from(c.y) - f64::from(b.local_center.y);
             inertia += f64::from(mp.inertia) + f64::from(mp.mass) * (dx * dx + dy * dy);

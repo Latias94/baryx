@@ -524,15 +524,21 @@ impl Extensions {
         }
         Ok(())
     }
-    pub(super) fn abort_trial(&mut self, backup: &[Payload]) {
+    pub(super) fn abort_trial(&mut self, backup: &[Payload]) -> Result<(), PhysicsError> {
+        let mut result = Ok(());
         for &i in &self.blocks {
             let s = &mut self.slots[i];
             if s.active {
                 core::mem::swap(&mut s.live, &mut s.staging);
+                // Clones can share host state, so swapping alone cannot undo callbacks.
+                if let Err(err) = s.live.state_mut().restore_tier1(&backup[i].bytes) {
+                    result = Err(err);
+                }
                 s.rows = backup[i].rows;
                 s.owners.clone_from(&backup[i].owners);
             }
         }
+        result
     }
     pub(crate) fn clear_impulses(&mut self) {
         for &i in &self.blocks {
