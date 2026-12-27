@@ -71,17 +71,17 @@ pub struct Bvh4BuildScratch2d {
     right_buf: Vec<u32>,
 }
 
-/// Compact DFS-ordered 2D 4-wide `Bvh4` tree with inline bilateral 32-bit filters.
+/// Compact 2D 4-wide `Bvh4` tree with inline bilateral 32-bit filters.
 #[derive(Clone, Debug, Default)]
 pub struct Bvh4Tree2d {
-    nodes: Vec<Bvh4Node2d>,
-    leaves: Vec<Bvh4Leaf2d>,
-    root_bounds: Aabb2,
-    root_filter: CollisionFilter,
+    pub(super) nodes: Vec<Bvh4Node2d>,
+    pub(super) leaves: Vec<Bvh4Leaf2d>,
+    pub(super) root_bounds: Aabb2,
+    pub(super) root_filter: CollisionFilter,
 }
 
 impl Bvh4Tree2d {
-    /// Published nodes in depth-first order, with up to four child bounds per node.
+    /// Published nodes (depth-first after a full build), with up to four child bounds per node.
     pub fn nodes(&self) -> &[Bvh4Node2d] {
         &self.nodes
     }
