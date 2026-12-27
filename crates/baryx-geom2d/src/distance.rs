@@ -241,7 +241,7 @@ fn project_relative<V: Copy + Into<DVec2>>(
                     let ap = p - a;
                     let tol = 8. * f64::EPSILON * ((e.x * ap.y).abs() + (e.y * ap.x).abs());
                     if side < -tol {
-                        fallback = fallback * -1.
+                        fallback *= -1.
                     }
                     if side.abs() <= tol {
                         best = 0.

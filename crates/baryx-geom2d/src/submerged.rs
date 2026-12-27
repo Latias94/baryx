@@ -122,7 +122,7 @@ impl Moment {
     fn unsigned(mut self) -> Self {
         if self.area < 0. {
             self.area = -self.area;
-            self.m = self.m * -1.;
+            self.m *= -1.;
         }
         self
     }
@@ -283,7 +283,7 @@ fn minor(dir: DVec2, c: f64, axis: Option<DVec2>) -> Moment {
     let end = if da > 0. { a } else { b };
     let mut rim = perp(u);
     if rim.dot(dir) < 0. {
-        rim = rim * -1.;
+        rim *= -1.;
     }
     let bisector = end + rim;
     let mut part = segment(
