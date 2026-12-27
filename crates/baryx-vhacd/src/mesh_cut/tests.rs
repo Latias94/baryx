@@ -2,7 +2,7 @@ use super::{
     clip::{bridge_hole, clip_and_split_indexed, ear_clip_indexed, poly_signed_area},
     eval::{ConcavityScratch, F64Hull, closed_manifold_volume_indexed, compute_pair_concavity},
     mesh::{
-        IndexedMesh, cbrt_f64, dedup_exact_dvec3_points, expand_bits_8, extract_indexed_components,
+        IndexedMesh, cbrt_f64, dedup_exact_dvec3_points, extract_indexed_components,
         merge_two_indexed, tri_area_sq,
     },
     planes::MeshPart,
@@ -85,14 +85,6 @@ fn assert_watertight_manifold(mesh: &IndexedMesh) {
             w[1]
         );
     }
-}
-
-#[test]
-fn morton_expand_bits_8_is_exact_for_all_bits() {
-    for bit in 0..8 {
-        assert_eq!(expand_bits_8(1u32 << bit), 1u32 << (3 * bit));
-    }
-    assert_eq!(expand_bits_8(0xFF), 0x0024_9249);
 }
 
 #[test]
@@ -370,10 +362,18 @@ fn finding12_pair_concavity_reuses_scratch_buffers() {
         tris: cube_a.tris.clone(),
         is_cap: cube_a.is_cap.clone(),
     };
-    let pa = MeshPart::build(cube_a, 0, 4.0, 24, 64, false).expect("part a");
-    let pb = MeshPart::build(cube_b, 0, 4.0, 24, 64, false).expect("part b");
-
     let mut scratch = ConcavityScratch::default();
+    let evaluation = PartEvaluation {
+        sample_budget: 24,
+        hull_vert_cap: 64,
+        compute_rv: false,
+    };
+    let pa = MeshPart::build(cube_a, 0, 4.0, evaluation, false, &mut scratch)
+        .ok()
+        .expect("part a");
+    let pb = MeshPart::build(cube_b, 0, 4.0, evaluation, false, &mut scratch)
+        .ok()
+        .expect("part b");
     scratch.combined_pts.extend_from_slice(&pa.hull_verts);
     scratch.combined_pts.extend_from_slice(&pb.hull_verts);
     scratch.combined_pts.sort_unstable_by(compare_dvec3);

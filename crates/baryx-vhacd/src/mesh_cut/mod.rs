@@ -10,31 +10,28 @@ mod search;
 #[cfg(test)]
 mod tests;
 
+use eval::ConcavityScratch;
 use mesh::{
     IndexedMesh, aabb_dist_sq_dvec3, canonical_dvec3, dedup_exact_dvec3_points,
     extract_indexed_components, merge_two_indexed, precluster_mesh_morton, sort_tri_ids,
 };
-use planes::{MeshPart, build_parts_retaining_all};
+use planes::{MeshPart, PartEvaluation, build_parts_retaining_all};
 use search::{eval_split_parts, mcts_select_cut, merge_mesh_parts};
 
 use crate::{
     VhacdOutput, VhacdParams, VhacdStage,
     hull::{compare_dvec3, hull_volume, simplify_outer_hull},
-    input::compare_vec3,
+    input::canonical_triangles,
     observer::ProgressTracker,
+    split::split_limit,
 };
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use baryx_foundation::{
-    error::PhysicsError::{self, CapacityExceeded, DegenerateShape, InvalidParameter, NonFinite},
+    error::PhysicsError::{self, DegenerateShape},
     math::{DVec3, Vec3, flush_subnormal_f32, max_f64},
 };
 use baryx_geom3d::ConvexHull3d;
 
-const MAX_INPUT_VERTICES: usize = 1 << 20;
-const MAX_INPUT_TRIANGLES: usize = 1 << 20;
-const EXACT_SAMPLE_BUDGET: usize = 96;
-const FAST_SAMPLE_BUDGET: usize = 24;
-const NEIGHBOR_K: usize = 12;
 const CUT_EPS: f64 = 1.0e-6;
 
 #[derive(Clone, Copy)]
@@ -191,44 +188,7 @@ pub(crate) fn decompose(
         return Ok(None);
     }
 
-    if vertices.is_empty() || indices.is_empty() {
-        return Err(DegenerateShape);
-    }
-    if vertices.len() > MAX_INPUT_VERTICES || indices.len() > MAX_INPUT_TRIANGLES {
-        return Err(CapacityExceeded);
-    }
-    if vertices.iter().any(|v| !v.is_finite()) {
-        return Err(NonFinite);
-    }
-    let clean_verts: Vec<Vec3> = vertices.iter().map(|v| v.flush_subnormal()).collect();
-
-    let mut raw_tris: Vec<[Vec3; 3]> = Vec::with_capacity(indices.len());
-    for &ids in indices {
-        for i in ids {
-            if i as usize >= clean_verts.len() {
-                return Err(InvalidParameter);
-            }
-        }
-        let mut tri = ids.map(|i| clean_verts[i as usize]);
-        tri.sort_unstable_by(compare_vec3);
-        let [a, b, c] = tri.map(DVec3::from);
-        if (b - a).cross(c - a).length_squared() > 0.0 {
-            raw_tris.push(tri);
-        }
-    }
-    if raw_tris.is_empty() {
-        return Err(DegenerateShape);
-    }
-    raw_tris.sort_unstable_by(|a, b| {
-        compare_vec3(&a[0], &b[0])
-            .then_with(|| compare_vec3(&a[1], &b[1]))
-            .then_with(|| compare_vec3(&a[2], &b[2]))
-    });
-    raw_tris.dedup_by(|a, b| {
-        compare_vec3(&a[0], &b[0]).is_eq()
-            && compare_vec3(&a[1], &b[1]).is_eq()
-            && compare_vec3(&a[2], &b[2]).is_eq()
-    });
+    let raw_tris = canonical_triangles(vertices, indices)?;
 
     // Center coordinates around AABB midpoint for exact translation invariance.
     let mut world_lo = DVec3::splat(f64::MAX);
@@ -319,13 +279,13 @@ pub(crate) fn decompose(
             params.max_recursion_depth
         }
     };
+    let mut scratch = ConcavityScratch::default();
     let mut parts = build_parts_retaining_all(
         comps,
         depth_at,
         global_diag,
-        EXACT_SAMPLE_BUDGET,
-        192,
-        true,
+        PartEvaluation::EXACT,
+        &mut scratch,
         true,
     )
     .ok_or(DegenerateShape)?;
@@ -345,15 +305,7 @@ pub(crate) fn decompose(
 
     // Recursive CoACD-style MCTS Mesh Cutting
     if params.max_convex_hulls > 1 && params.max_recursion_depth > 0 {
-        let split_limit = if parts.len() > params.max_convex_hulls {
-            (3 * parts.len())
-                .min(96)
-                .max(parts.len() + params.max_convex_hulls)
-                .max(2 * params.max_convex_hulls)
-                .min(256)
-        } else {
-            (2 * params.max_convex_hulls).min(256)
-        };
+        let split_limit = split_limit(parts.len(), params.max_convex_hulls);
 
         let mut split_step = 0usize;
         while parts.len() < split_limit {
@@ -378,7 +330,7 @@ pub(crate) fn decompose(
                 break;
             };
 
-            let cut = mcts_select_cut(&parts[i], ctx, params, split_step, tracker);
+            let cut = mcts_select_cut(&parts[i], ctx, params, split_step, tracker, &mut scratch);
             if tracker.is_cancelled() {
                 return Ok(None);
             }
@@ -386,7 +338,7 @@ pub(crate) fn decompose(
 
             if let Some(plane) = cut
                 && let Some(children) =
-                    eval_split_parts(&parts[i], plane, ctx, EXACT_SAMPLE_BUDGET, 192, true)
+                    eval_split_parts(&parts[i], plane, ctx, PartEvaluation::EXACT, &mut scratch)
             {
                 let mut iter = children.into_iter();
                 if let Some(first) = iter.next() {
@@ -444,15 +396,15 @@ pub(crate) fn decompose(
         for f in iter {
             combined_mesh = merge_two_indexed(&combined_mesh, &f.mesh);
         }
-        let combined = MeshPart::build_with_aabb_fallback(
+        let combined = MeshPart::build(
             combined_mesh,
             0,
             global_diag,
-            EXACT_SAMPLE_BUDGET,
-            192,
+            PartEvaluation::EXACT,
             true,
+            &mut scratch,
         )
-        .ok_or(DegenerateShape)?;
+        .map_err(|_| DegenerateShape)?;
         let hull = cook_mesh_part(&combined, restore, params)?;
         survived.push((combined, hull));
     } else if !failed.is_empty() {
@@ -468,14 +420,16 @@ pub(crate) fn decompose(
             let mut absorbed = false;
             for (_, idx) in order {
                 let combined_mesh = merge_two_indexed(&survived[idx].0.mesh, &sliver.mesh);
-                if let Some(merged) = MeshPart::build_with_aabb_fallback(
+                if let Some(merged) = MeshPart::build(
                     combined_mesh,
                     survived[idx].0.depth,
                     global_diag,
-                    EXACT_SAMPLE_BUDGET,
-                    192,
+                    PartEvaluation::EXACT,
                     true,
-                ) && let Ok(hull) = cook_mesh_part(&merged, restore, params)
+                    &mut scratch,
+                )
+                .ok()
+                    && let Ok(hull) = cook_mesh_part(&merged, restore, params)
                 {
                     survived[idx] = (merged, hull);
                     absorbed = true;
@@ -496,15 +450,15 @@ pub(crate) fn decompose(
             for sliver in unabsorbed {
                 combined_mesh = merge_two_indexed(&combined_mesh, &sliver.mesh);
             }
-            let combined = MeshPart::build_with_aabb_fallback(
+            let combined = MeshPart::build(
                 combined_mesh,
                 0,
                 global_diag,
-                EXACT_SAMPLE_BUDGET,
-                192,
+                PartEvaluation::EXACT,
                 true,
+                &mut scratch,
             )
-            .ok_or(DegenerateShape)?;
+            .map_err(|_| DegenerateShape)?;
             let hull = cook_mesh_part(&combined, restore, params)?;
             survived = vec![(combined, hull)];
         }

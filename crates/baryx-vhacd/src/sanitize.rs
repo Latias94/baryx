@@ -1,5 +1,6 @@
 //! Deterministic mesh topology sanitizer and geometric diagnostics (`#![no_std]`).
 
+use crate::bvh::PointBvh;
 use crate::input::compare_vec3;
 use alloc::{
     collections::{BTreeMap, BTreeSet},
@@ -8,7 +9,7 @@ use alloc::{
 };
 use baryx_foundation::{
     error::PhysicsError::{self, CapacityExceeded, InvalidParameter, NonFinite},
-    math::{DVec3, Vec3, canonicalize_zero_f32, clamp_f64, max_f64, sqrt_f64},
+    math::{DVec3, Vec3, canonicalize_zero_f32, clamp_f64, max_f64},
 };
 
 const MAX_INPUT_VERTICES: usize = 1 << 20;
@@ -253,165 +254,6 @@ fn weld_vertices(vertices: &[Vec3], tol: f32) -> (Vec<Vec3>, Vec<u32>, usize) {
     (out_verts, remap, welded)
 }
 
-struct PointBvhNode {
-    lo: DVec3,
-    hi: DVec3,
-    left: u32,
-    right: u32,
-    start: u32,
-    count: u32,
-}
-
-struct PointBvh {
-    items: Vec<(DVec3, u32)>,
-    nodes: Vec<PointBvhNode>,
-}
-
-impl PointBvh {
-    fn build(verts: &[Vec3]) -> Self {
-        let items: Vec<(DVec3, u32)> = verts
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| (DVec3::from(v), i as u32))
-            .collect();
-        let mut bvh = Self {
-            items,
-            nodes: Vec::new(),
-        };
-        if !bvh.items.is_empty() {
-            let count = bvh.items.len();
-            bvh.nodes.reserve(count * 2);
-            bvh.build_node(0, count);
-        }
-        bvh
-    }
-
-    fn build_node(&mut self, start: usize, end: usize) -> u32 {
-        let mut lo = DVec3::splat(f64::MAX);
-        let mut hi = DVec3::splat(f64::MIN);
-        for &(p, _) in &self.items[start..end] {
-            lo = lo.min(p);
-            hi = hi.max(p);
-        }
-        let node_idx = self.nodes.len() as u32;
-        let count = end - start;
-        if count <= 8 {
-            self.nodes.push(PointBvhNode {
-                lo,
-                hi,
-                left: 0,
-                right: 0,
-                start: start as u32,
-                count: count as u32,
-            });
-            return node_idx;
-        }
-        let span = (hi - lo).to_array();
-        let axis = if span[0] >= span[1] && span[0] >= span[2] {
-            0
-        } else if span[1] >= span[2] {
-            1
-        } else {
-            2
-        };
-        let mid = start + count / 2;
-        self.items[start..end].sort_unstable_by(|a, b| {
-            a.0.to_array()[axis]
-                .total_cmp(&b.0.to_array()[axis])
-                .then(a.1.cmp(&b.1))
-        });
-        self.nodes.push(PointBvhNode {
-            lo,
-            hi,
-            left: 0,
-            right: 0,
-            start: start as u32,
-            count: 0,
-        });
-        let left = self.build_node(start, mid);
-        let right = self.build_node(mid, end);
-        self.nodes[node_idx as usize].left = left;
-        self.nodes[node_idx as usize].right = right;
-        node_idx
-    }
-
-    fn count_t_junctions_on_edge(
-        &self,
-        u: u32,
-        v: u32,
-        a: DVec3,
-        b: DVec3,
-        tol: f64,
-        stack: &mut Vec<u32>,
-    ) -> usize {
-        if self.nodes.is_empty() {
-            return 0;
-        }
-        let ab = b - a;
-        let len_sq = ab.length_squared();
-        if len_sq <= 0.0 || !len_sq.is_finite() {
-            return 0;
-        }
-        let len = sqrt_f64(len_sq);
-        let tol_sq = tol * tol;
-        // Require the vertex to stay strictly inside the open edge (more than tol away from endpoints).
-        if len <= 2.0 * tol {
-            return 0;
-        }
-        let pad = DVec3::splat(tol);
-        let q_lo = a.min(b) - pad;
-        let q_hi = a.max(b) + pad;
-
-        stack.clear();
-        stack.push(0u32);
-        let mut found = 0usize;
-        while let Some(idx) = stack.pop() {
-            let node = &self.nodes[idx as usize];
-            if node.hi.x < q_lo.x
-                || node.lo.x > q_hi.x
-                || node.hi.y < q_lo.y
-                || node.lo.y > q_hi.y
-                || node.hi.z < q_lo.z
-                || node.lo.z > q_hi.z
-            {
-                continue;
-            }
-            if node.count > 0 {
-                let s = node.start as usize;
-                let e = s + node.count as usize;
-                for &(p, wid) in &self.items[s..e] {
-                    if wid == u || wid == v {
-                        continue;
-                    }
-                    let ap = p - a;
-                    let dot = ap.dot(ab);
-                    if dot <= 0.0 || dot >= len_sq {
-                        continue;
-                    }
-                    if ap.length_squared() <= tol_sq || (p - b).length_squared() <= tol_sq {
-                        continue;
-                    }
-                    if tol == 0.0 {
-                        if ap.cross(ab).length_squared() == 0.0 {
-                            found += 1;
-                        }
-                    } else {
-                        let t = dot / len_sq;
-                        let proj = a + ab * t;
-                        if (p - proj).length_squared() <= tol_sq {
-                            found += 1;
-                        }
-                    }
-                }
-            } else {
-                stack.push(node.right);
-                stack.push(node.left);
-            }
-        }
-        found
-    }
-}
-
 /// Sanitized mesh vertices, compacted triangle indices, and topology diagnostics.
 pub type SanitizedMesh = (Vec<Vec3>, Vec<[u32; 3]>, MeshDiagnostics);
 
@@ -529,7 +371,7 @@ pub fn sanitize_mesh(
     // Detect T-junctions using a deterministic vertex BVH (including exact collinear
     // open-interval vertices when `t_junction_tolerance == 0.0`).
     if !edge_uses.is_empty() && out_verts.len() >= 3 {
-        let bvh = PointBvh::build(&out_verts);
+        let bvh = PointBvh::from_vertices(&out_verts);
         let tol = params.t_junction_tolerance as f64;
         let mut stack = Vec::with_capacity(32);
         let mut t_count = 0usize;

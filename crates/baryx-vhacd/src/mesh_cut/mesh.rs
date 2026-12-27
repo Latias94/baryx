@@ -1,4 +1,4 @@
-use crate::hull::compare_dvec3;
+use crate::{components::morton3, hull::compare_dvec3};
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use baryx_foundation::math::{DVec3, canonicalize_zero_f64, clamp_f64};
 
@@ -226,6 +226,14 @@ impl CompactScratch {
 }
 
 impl IndexedMesh {
+    pub(super) fn triangle(&self, ids: [u32; 3]) -> [DVec3; 3] {
+        ids.map(|i| self.verts[i as usize])
+    }
+
+    pub(super) fn triangles(&self) -> impl ExactSizeIterator<Item = [DVec3; 3]> + Clone + '_ {
+        self.tris.iter().map(|&ids| self.triangle(ids))
+    }
+
     pub(super) fn empty() -> Self {
         Self {
             verts: Vec::new(),
@@ -335,18 +343,6 @@ pub(super) fn extract_indexed_components(
         compare_dvec3(&a.min_vertex(), &b.min_vertex()).then(a.tris.len().cmp(&b.tris.len()))
     });
     comps
-}
-
-pub(super) fn expand_bits_8(v: u32) -> u32 {
-    let mut x = v & 0xFF;
-    x = (x | (x << 8)) & 0x0000_F00F;
-    x = (x | (x << 4)) & 0x030C_30C3;
-    x = (x | (x << 2)) & 0x0924_9249;
-    x
-}
-
-fn morton3(cx: u32, cy: u32, cz: u32) -> u32 {
-    expand_bits_8(cx) | (expand_bits_8(cy) << 1) | (expand_bits_8(cz) << 2)
 }
 
 /// Merges two `IndexedMesh` instances with exact coordinate deduplication and cancels

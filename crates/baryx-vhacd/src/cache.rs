@@ -160,9 +160,22 @@ pub fn encode_cooked_hulls(output: &VhacdOutput) -> Result<Vec<u8>, PhysicsError
         return Err(PhysicsError::InvalidParameter);
     }
 
-    let mut payload = Vec::new();
+    let mut out = Vec::new();
     {
-        let mut pw = BinaryWriter::new(&mut payload);
+        let mut w = BinaryWriter::new(&mut out);
+        w.bytes(COOKED_COMPOUND_MAGIC)?;
+        w.u32(COOKED_COMPOUND_VERSION)?;
+        w.u32(0)?; // flags
+        w.u32(output.hulls.len() as u32)?;
+        w.u64(output.voxel_count as u64)?;
+        w.u32(output.grid_dims[0])?;
+        w.u32(output.grid_dims[1])?;
+        w.u32(output.grid_dims[2])?;
+        w.finite_f32(output.voxel_size)?;
+        w.finite_f64(output.total_volume)?;
+        w.finite_f64(output.total_concavity)?;
+        w.u32(0)?; // payload length, patched below
+        debug_assert_eq!(w.len(), HEADER_LEN);
         for hull in &output.hulls {
             let radius = hull.radius();
             if !radius.is_finite() {
@@ -182,51 +195,35 @@ pub fn encode_cooked_hulls(output: &VhacdOutput) -> Result<Vec<u8>, PhysicsError
             {
                 return Err(CapacityExceeded);
             }
-            pw.finite_f32(radius)?;
-            pw.u32(verts.len() as u32)?;
-            pw.u32(face_counts.len() as u32)?;
-            pw.u32(face_indices.len() as u32)?;
+            w.finite_f32(radius)?;
+            w.u32(verts.len() as u32)?;
+            w.u32(face_counts.len() as u32)?;
+            w.u32(face_indices.len() as u32)?;
             for &v in verts {
-                pw.finite_f32(v.x)?;
-                pw.finite_f32(v.y)?;
-                pw.finite_f32(v.z)?;
+                w.finite_f32(v.x)?;
+                w.finite_f32(v.y)?;
+                w.finite_f32(v.z)?;
             }
             for &count in &face_counts {
-                pw.u16(count)?;
+                w.u16(count)?;
             }
             for &idx in &face_indices {
-                pw.u16(idx)?;
+                w.u16(idx)?;
             }
         }
     }
 
-    let total_len = HEADER_LEN
-        .checked_add(payload.len())
-        .and_then(|n| n.checked_add(CHECKSUM_LEN))
+    let payload_len = out.len() - HEADER_LEN;
+    let total_len = out
+        .len()
+        .checked_add(CHECKSUM_LEN)
         .ok_or(CapacityExceeded)?;
-    if total_len > MAX_BLOB_BYTES || payload.len() > u32::MAX as usize {
+    if total_len > MAX_BLOB_BYTES || payload_len > u32::MAX as usize {
         return Err(CapacityExceeded);
     }
-
-    let mut out = Vec::new();
-    out.try_reserve(total_len).map_err(|_| CapacityExceeded)?;
-    {
-        let mut w = BinaryWriter::new(&mut out);
-        w.bytes(COOKED_COMPOUND_MAGIC)?;
-        w.u32(COOKED_COMPOUND_VERSION)?;
-        w.u32(0)?; // flags
-        w.u32(output.hulls.len() as u32)?;
-        w.u64(output.voxel_count as u64)?;
-        w.u32(output.grid_dims[0])?;
-        w.u32(output.grid_dims[1])?;
-        w.u32(output.grid_dims[2])?;
-        w.finite_f32(output.voxel_size)?;
-        w.finite_f64(output.total_volume)?;
-        w.finite_f64(output.total_concavity)?;
-        w.u32(payload.len() as u32)?;
-        debug_assert_eq!(w.len(), HEADER_LEN);
-        w.bytes(&payload)?;
-    }
+    out[HEADER_LEN - 4..HEADER_LEN].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    out.try_reserve(CHECKSUM_LEN)
+        .map_err(|_| CapacityExceeded)?;
 
     let checksum = compute_checksum(&out);
     out.extend_from_slice(&checksum);

@@ -81,6 +81,47 @@ fn box_measure(span: DVec3) -> (usize, f64) {
     (dim, prod)
 }
 
+/// Validates and canonicalizes input for both decomposition pipelines.
+pub(crate) fn canonical_triangles(
+    vertices: &[Vec3],
+    indices: &[[u32; 3]],
+) -> Result<Vec<[Vec3; 3]>, PhysicsError> {
+    if vertices.is_empty() || indices.is_empty() {
+        return Err(DegenerateShape);
+    }
+    if vertices.len() > 1 << 20 || indices.len() > 1 << 20 {
+        return Err(CapacityExceeded);
+    }
+    if vertices.iter().any(|p| !p.is_finite()) {
+        return Err(NonFinite);
+    }
+    let vertices: Vec<_> = vertices.iter().map(|v| v.flush_subnormal()).collect();
+
+    // Validate every index first; gracefully skip zero-area sliver triangles.
+    let mut valid_tris = Vec::with_capacity(indices.len());
+    for &ids in indices {
+        for i in ids {
+            if i as usize >= vertices.len() {
+                return Err(InvalidParameter);
+            }
+        }
+        let mut triangle = ids.map(|i| vertices[i as usize]);
+        triangle.sort_unstable_by(compare_vec3);
+        let [a, b, c] = triangle.map(DVec3::from);
+        if (b - a).cross(c - a).length_squared() > 0.0 {
+            valid_tris.push(triangle);
+        }
+    }
+    if valid_tris.is_empty() {
+        return Err(DegenerateShape);
+    }
+    // Canonical triangle order + deduplication makes PCA, voxelization, RaycastParity,
+    // and clipping strictly invariant to permutation, winding, and duplicate/double-sided exports.
+    valid_tris.sort_unstable_by(compare_tri);
+    valid_tris.dedup_by(|a, b| compare_tri(a, b).is_eq());
+    Ok(valid_tris)
+}
+
 impl Mesh {
     pub fn new(
         vertices: &[Vec3],
@@ -88,39 +129,7 @@ impl Mesh {
         params: &VhacdParams,
     ) -> Result<Self, PhysicsError> {
         params.validate()?;
-        if vertices.is_empty() || indices.is_empty() {
-            return Err(DegenerateShape);
-        }
-        if vertices.len() > 1 << 20 || indices.len() > 1 << 20 {
-            return Err(CapacityExceeded);
-        }
-        if vertices.iter().any(|p| !p.is_finite()) {
-            return Err(NonFinite);
-        }
-        let vertices: Vec<_> = vertices.iter().map(|v| v.flush_subnormal()).collect();
-
-        // Validate every index first; gracefully skip zero-area sliver triangles.
-        let mut valid_tris = Vec::with_capacity(indices.len());
-        for &ids in indices {
-            for i in ids {
-                if i as usize >= vertices.len() {
-                    return Err(InvalidParameter);
-                }
-            }
-            let mut triangle = ids.map(|i| vertices[i as usize]);
-            triangle.sort_unstable_by(compare_vec3);
-            let [a, b, c] = triangle.map(DVec3::from);
-            if (b - a).cross(c - a).length_squared() > 0.0 {
-                valid_tris.push(triangle);
-            }
-        }
-        if valid_tris.is_empty() {
-            return Err(DegenerateShape);
-        }
-        // Canonical triangle order + deduplication makes PCA, voxelization, RaycastParity,
-        // and clipping strictly invariant to permutation, winding, and duplicate/double-sided exports.
-        valid_tris.sort_unstable_by(compare_tri);
-        valid_tris.dedup_by(|a, b| compare_tri(a, b).is_eq());
+        let valid_tris = canonical_triangles(vertices, indices)?;
 
         let (world_lo, world_hi) = bounds_in_frame(&valid_tris, DMat3::IDENTITY);
         let world_span = world_hi - world_lo;
@@ -131,7 +140,7 @@ impl Mesh {
 
         // Evaluate PCA/OBB principal frame; adopt it when it tightens the bounding box
         // or reveals lower-dimensional planarity of an obliquely oriented mesh.
-        let pca_axes = pca::from_triangles(&valid_tris);
+        let pca_axes = pca::from_triangles(valid_tris.iter().map(|tri| tri.map(DVec3::from)));
         let pca_rot = pca_axes.rotation();
         let (pca_lo, pca_hi) = bounds_in_frame(&valid_tris, pca_rot.transpose());
         let pca_span = pca_hi - pca_lo;

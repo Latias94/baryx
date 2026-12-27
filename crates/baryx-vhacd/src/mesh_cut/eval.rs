@@ -2,8 +2,12 @@ use super::{
     mesh::{IndexedMesh, canonical_dvec3, cbrt_f64},
     planes::MeshPart,
 };
-use crate::hull::compare_dvec3;
-use alloc::{collections::BTreeMap, vec, vec::Vec};
+use crate::{
+    bvh::TriBvh,
+    hull::compare_dvec3,
+    quickhull::{self, HullPolicy},
+};
+use alloc::{vec, vec::Vec};
 use baryx_foundation::math::{DVec3, abs_f64, clamp_f64, max_f64, min_f64, sqrt_f64};
 use core::f64::consts::PI;
 
@@ -16,70 +20,9 @@ pub(super) struct F64Hull {
     pub(super) volume: f64,
 }
 
-struct QhFace {
-    tri: [usize; 3],
-    normal: DVec3,
-    offset: f64,
-    outside: Vec<usize>,
-    eye: usize,
-    score: f64,
-}
-
-impl QhFace {
-    fn new(
-        mut tri: [usize; 3],
-        interior: DVec3,
-        pts: &[DVec3],
-        candidates: &[usize],
-        eps: f64,
-    ) -> Option<Self> {
-        let mut normal = (pts[tri[1]] - pts[tri[0]]).cross(pts[tri[2]] - pts[tri[0]]);
-        let len2 = normal.length_squared();
-        if len2 <= 0.0 || !len2.is_finite() {
-            return None;
-        }
-        if normal.dot(interior - pts[tri[0]]) > 0.0 {
-            tri.swap(1, 2);
-            normal = -normal;
-        }
-        let inv_len = 1.0 / sqrt_f64(len2);
-        normal *= inv_len;
-        let offset = normal.dot(pts[tri[0]]);
-
-        let mut outside = Vec::new();
-        let mut eye = tri[0];
-        let mut best_d = eps;
-        for &idx in candidates {
-            if idx == tri[0] || idx == tri[1] || idx == tri[2] {
-                continue;
-            }
-            let d = normal.dot(pts[idx]) - offset;
-            if d > eps {
-                outside.push(idx);
-                if d > best_d || (d == best_d && idx > eye) {
-                    best_d = d;
-                    eye = idx;
-                }
-            }
-        }
-        let score = if outside.is_empty() { 0.0 } else { best_d };
-        Some(Self {
-            tri,
-            normal,
-            offset,
-            outside,
-            eye,
-            score,
-        })
-    }
-}
-
 impl F64Hull {
     /// Builds a deterministic f64 convex hull from canonically sorted unique `pts`.
     pub(super) fn from_unique_sorted(pts: &[DVec3], max_verts: usize) -> Option<Self> {
-        if pts.len() < 4 {
-            return None;
-        }
         let mut lo = DVec3::splat(f64::MAX);
         let mut hi = DVec3::splat(f64::MIN);
         for &p in pts {
@@ -91,118 +34,9 @@ impl F64Hull {
         if scale <= 0.0 || !scale.is_finite() {
             return None;
         }
-        let eps = 1.0e-7 * scale;
-
-        let a = 0usize;
-        let b =
-            (0..pts.len()).max_by_key(|&i| ((pts[i] - pts[a]).length_squared().to_bits(), i))?;
-        let ab = pts[b] - pts[a];
-        if ab.length_squared() <= eps * eps {
-            return None;
-        }
-        let c = (0..pts.len())
-            .max_by_key(|&i| (ab.cross(pts[i] - pts[a]).length_squared().to_bits(), i))?;
-        let n_abc = ab.cross(pts[c] - pts[a]);
-        let n_abc_len = n_abc.length();
-        if n_abc_len <= eps * eps {
-            return None;
-        }
-        let n_unit = n_abc / n_abc_len;
-        let d =
-            (0..pts.len()).max_by_key(|&i| (abs_f64(n_unit.dot(pts[i] - pts[a])).to_bits(), i))?;
-        if abs_f64(n_unit.dot(pts[d] - pts[a])) <= eps {
-            return None;
-        }
-
-        let interior = (pts[a] + pts[b] + pts[c] + pts[d]) * 0.25;
-        let all_ids: Vec<usize> = (0..pts.len()).collect();
-        let mut faces: Vec<QhFace> = Vec::with_capacity(64);
-        for tri in [[a, b, c], [a, d, b], [a, c, d], [b, d, c]] {
-            faces.push(QhFace::new(tri, interior, pts, &all_ids, eps)?);
-        }
-
-        let mut used = vec![false; pts.len()];
-        for i in [a, b, c, d] {
-            used[i] = true;
-        }
-
-        let iter_cap = max_verts.min(pts.len()).saturating_sub(4);
-        let mut orphans = Vec::new();
-
-        for _ in 0..iter_cap {
-            let Some((best_idx, _)) = faces
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| f.score > 0.0 && !used[f.eye])
-                .max_by_key(|(_, f)| (f.score.to_bits(), f.eye))
-            else {
-                break;
-            };
-            let eye = faces[best_idx].eye;
-            let p_eye = pts[eye];
-            used[eye] = true;
-
-            let mut visible = vec![false; faces.len()];
-            let mut horizon: BTreeMap<(usize, usize), ()> = BTreeMap::new();
-            for (fi, face) in faces.iter().enumerate() {
-                // Match `QhFace::new` subtraction order to avoid 1-ULP visibility mismatches.
-                if face.normal.dot(p_eye) - face.offset > eps {
-                    visible[fi] = true;
-                    let [i, j, k] = face.tri;
-                    for (u, v) in [(i, j), (j, k), (k, i)] {
-                        if horizon.remove(&(v, u)).is_none() {
-                            horizon.insert((u, v), ());
-                        }
-                    }
-                }
-            }
-
-            if horizon.len() < 3 {
-                // Preserve intact closed `faces` instead of dropping visible faces.
-                continue;
-            }
-            orphans.clear();
-            for (fi, face) in faces.iter().enumerate() {
-                if visible[fi] {
-                    orphans.extend(face.outside.iter().copied().filter(|&id| !used[id]));
-                }
-            }
-            orphans.sort_unstable();
-            orphans.dedup();
-
-            let mut new_faces = Vec::with_capacity(horizon.len());
-            let mut all_valid = true;
-            for ((u, v), ()) in horizon {
-                if let Some(nf) = QhFace::new([u, v, eye], interior, pts, &orphans, eps) {
-                    new_faces.push(nf);
-                } else {
-                    all_valid = false;
-                    break;
-                }
-            }
-            if !all_valid {
-                // Preserve intact closed `faces` if any horizon cap face is degenerate.
-                continue;
-            }
-
-            let mut surviving = Vec::with_capacity(faces.len() + new_faces.len());
-            for (fi, face) in faces.into_iter().enumerate() {
-                if !visible[fi] {
-                    surviving.push(face);
-                }
-            }
-            surviving.extend(new_faces);
-            faces = surviving;
-        }
-
-        if faces.len() < 4 {
-            return None;
-        }
-
-        let mut vert_ids: Vec<usize> = faces.iter().flat_map(|f| f.tri).collect();
-        vert_ids.sort_unstable();
-        vert_ids.dedup();
-        let verts: Vec<DVec3> = vert_ids.into_iter().map(|i| pts[i]).collect();
+        let hull = quickhull::build(pts, max_verts, 1.0e-7 * scale, HullPolicy::MeshCut)?;
+        let verts = hull.vertices(pts);
+        let quickhull::Hull { faces, interior } = hull;
 
         let mut planes = Vec::with_capacity(faces.len());
         let mut hull_faces = Vec::with_capacity(faces.len());
@@ -281,162 +115,6 @@ impl F64Hull {
     }
 }
 
-// --- Exact Triangle BVH for Reverse Hausdorff Distance ---
-
-use crate::concavity::closest_point_on_triangle;
-
-#[inline]
-fn box_dist_sq(p: DVec3, lo: DVec3, hi: DVec3) -> f64 {
-    let q = p.clamp(lo, hi);
-    (p - q).length_squared()
-}
-
-struct TriBvhNode {
-    lo: DVec3,
-    hi: DVec3,
-    left: u32,
-    right: u32,
-    start: u32,
-    count: u32,
-}
-
-pub(super) struct TriBvh {
-    tris: Vec<[DVec3; 3]>,
-    nodes: Vec<TriBvhNode>,
-}
-
-impl TriBvh {
-    pub(super) fn build(mesh: &IndexedMesh) -> Self {
-        let tris: Vec<[DVec3; 3]> = mesh
-            .tris
-            .iter()
-            .map(|&[a, b, c]| {
-                [
-                    mesh.verts[a as usize],
-                    mesh.verts[b as usize],
-                    mesh.verts[c as usize],
-                ]
-            })
-            .collect();
-        let mut bvh = Self {
-            tris,
-            nodes: Vec::new(),
-        };
-        if !bvh.tris.is_empty() {
-            let count = bvh.tris.len();
-            bvh.nodes.reserve(count * 2);
-            bvh.build_node(0, count);
-        }
-        bvh
-    }
-
-    fn build_node(&mut self, start: usize, end: usize) -> u32 {
-        let mut lo = DVec3::splat(f64::MAX);
-        let mut hi = DVec3::splat(f64::MIN);
-        let mut cent_lo = DVec3::splat(f64::MAX);
-        let mut cent_hi = DVec3::splat(f64::MIN);
-        for tri in &self.tris[start..end] {
-            for &v in tri {
-                lo = lo.min(v);
-                hi = hi.max(v);
-            }
-            let c = (tri[0] + tri[1] + tri[2]) / 3.0;
-            cent_lo = cent_lo.min(c);
-            cent_hi = cent_hi.max(c);
-        }
-        let node_idx = self.nodes.len() as u32;
-        let count = end - start;
-        if count <= 8 {
-            self.nodes.push(TriBvhNode {
-                lo,
-                hi,
-                left: 0,
-                right: 0,
-                start: start as u32,
-                count: count as u32,
-            });
-            return node_idx;
-        }
-        let span = (cent_hi - cent_lo).to_array();
-        let axis = if span[0] >= span[1] && span[0] >= span[2] {
-            0
-        } else if span[1] >= span[2] {
-            1
-        } else {
-            2
-        };
-        let mid = start + count / 2;
-        self.tris[start..end].sort_unstable_by(|a, b| {
-            let ca = (a[0].to_array()[axis] + a[1].to_array()[axis] + a[2].to_array()[axis]) / 3.0;
-            let cb = (b[0].to_array()[axis] + b[1].to_array()[axis] + b[2].to_array()[axis]) / 3.0;
-            ca.total_cmp(&cb)
-                .then_with(|| compare_dvec3(&a[0], &b[0]))
-                .then_with(|| compare_dvec3(&a[1], &b[1]))
-                .then_with(|| compare_dvec3(&a[2], &b[2]))
-        });
-        self.nodes.push(TriBvhNode {
-            lo,
-            hi,
-            left: 0,
-            right: 0,
-            start: start as u32,
-            count: 0,
-        });
-        let left = self.build_node(start, mid);
-        let right = self.build_node(mid, end);
-        self.nodes[node_idx as usize].left = left;
-        self.nodes[node_idx as usize].right = right;
-        node_idx
-    }
-
-    pub(super) fn dist_sq(&self, p: DVec3, stack: &mut Vec<u32>) -> f64 {
-        if self.nodes.is_empty() {
-            return 0.0;
-        }
-        let mut best_d2 = f64::MAX;
-        stack.clear();
-        stack.push(0u32);
-        while let Some(idx) = stack.pop() {
-            let node = &self.nodes[idx as usize];
-            if box_dist_sq(p, node.lo, node.hi) >= best_d2 {
-                continue;
-            }
-            if node.count > 0 {
-                let s = node.start as usize;
-                let e = s + node.count as usize;
-                for &tri in &self.tris[s..e] {
-                    let q = closest_point_on_triangle(p, tri);
-                    let d2 = (q - p).length_squared();
-                    if d2 < best_d2 {
-                        best_d2 = d2;
-                    }
-                }
-            } else {
-                let l = &self.nodes[node.left as usize];
-                let r = &self.nodes[node.right as usize];
-                let dl = box_dist_sq(p, l.lo, l.hi);
-                let dr = box_dist_sq(p, r.lo, r.hi);
-                if dl <= dr {
-                    if dr < best_d2 {
-                        stack.push(node.right);
-                    }
-                    if dl < best_d2 {
-                        stack.push(node.left);
-                    }
-                } else {
-                    if dl < best_d2 {
-                        stack.push(node.left);
-                    }
-                    if dr < best_d2 {
-                        stack.push(node.right);
-                    }
-                }
-            }
-        }
-        best_d2
-    }
-}
-
 // --- Deterministic Stratified Sampling & Winding-Invariant Manifold Volume ---
 
 #[derive(Default)]
@@ -502,47 +180,40 @@ fn sample_tris_stratified_into(
     }
 }
 
-pub(super) fn sample_tris_stratified(tris: &[[DVec3; 3]], budget: usize) -> Vec<DVec3> {
-    let mut areas = Vec::new();
-    let mut samples = Vec::new();
-    sample_tris_stratified_into(tris, budget, &mut areas, &mut samples);
-    samples
-}
-
-pub(super) fn sample_indexed_stratified(mesh: &IndexedMesh, budget: usize) -> Vec<DVec3> {
+fn sample_indexed_stratified_into(
+    mesh: &IndexedMesh,
+    budget: usize,
+    areas: &mut Vec<f64>,
+    samples: &mut Vec<DVec3>,
+) {
+    areas.clear();
+    samples.clear();
     if mesh.tris.is_empty() || budget == 0 {
-        return Vec::new();
+        return;
     }
-    let mut areas = Vec::with_capacity(mesh.tris.len());
+    areas.reserve(mesh.tris.len());
     let mut total_area = 0.0;
-    for &[ia, ib, ic] in &mesh.tris {
-        let a = mesh.verts[ia as usize];
-        let b = mesh.verts[ib as usize];
-        let c = mesh.verts[ic as usize];
-        let area = 0.5 * (b - a).cross(c - a).length();
-        total_area += area;
+    for [a, b, c] in mesh.triangles() {
+        total_area += 0.5 * (b - a).cross(c - a).length();
         areas.push(total_area);
     }
     if total_area <= 0.0 || !total_area.is_finite() {
-        return Vec::new();
+        return;
     }
-    let mut samples = Vec::with_capacity(budget);
+    samples.reserve(budget);
     let step = total_area / budget as f64;
-    let mut ti = 0usize;
+    let mut ti = 0;
     for k in 0..budget {
         let target = (k as f64 + 0.5) * step;
         while ti + 1 < areas.len() && areas[ti] < target {
             ti += 1;
         }
-        let [ia, ib, ic] = mesh.tris[ti];
-        samples.push(
-            (mesh.verts[ia as usize] + mesh.verts[ib as usize] + mesh.verts[ic as usize]) / 3.0,
-        );
+        let [a, b, c] = mesh.triangle(mesh.tris[ti]);
+        samples.push((a + b + c) / 3.0);
     }
-    samples
 }
 
-/// Fast `O(T log T)` winding-invariant enclosed volume of a closed orientable 2-manifold `IndexedMesh`.
+/// Fast winding-invariant enclosed volume of a closed orientable 2-manifold.
 pub(super) fn closed_manifold_volume_indexed(mesh: &IndexedMesh) -> Option<f64> {
     let t_count = mesh.tris.len();
     if t_count < 4 {
@@ -653,6 +324,7 @@ pub(super) fn compute_part_concavity(
     global_diag: f64,
     sample_budget: usize,
     compute_rv: bool,
+    scratch: &mut ConcavityScratch,
 ) -> f64 {
     if global_diag <= 0.0 || mesh.tris.is_empty() {
         return 0.0;
@@ -676,8 +348,13 @@ pub(super) fn compute_part_concavity(
             max_fwd = min_depth;
         }
     }
-    let surf_samples = sample_indexed_stratified(mesh, sample_budget);
-    for &p in &surf_samples {
+    sample_indexed_stratified_into(
+        mesh,
+        sample_budget,
+        &mut scratch.areas,
+        &mut scratch.samples,
+    );
+    for &p in &scratch.samples {
         let mut min_depth = f64::MAX;
         for &(n, d) in &hull.planes {
             let depth = d - n.dot(p);
@@ -691,11 +368,15 @@ pub(super) fn compute_part_concavity(
     }
 
     // 2. Reverse Hausdorff: d(∂CH -> surface) via cached TriBvh closest-point queries.
-    let hull_samples = sample_tris_stratified(&hull.faces, sample_budget);
-    let mut stack = Vec::with_capacity(32);
+    sample_tris_stratified_into(
+        &hull.faces,
+        sample_budget,
+        &mut scratch.areas,
+        &mut scratch.samples,
+    );
     let mut max_rev_sq = 0.0;
-    for &q in &hull_samples {
-        let d2 = bvh.dist_sq(q, &mut stack);
+    for &q in &scratch.samples {
+        let d2 = bvh.dist_sq(q, &mut scratch.bvh_stack);
         if d2 > max_rev_sq && d2 < f64::MAX * 0.5 {
             max_rev_sq = d2;
         }

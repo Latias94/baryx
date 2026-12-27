@@ -1,10 +1,14 @@
 //! Exact integer grid predicates for concavity scoring, plus deterministic `f64`
 //! conservative outer hull simplification enforcing vertex and `FastSimdSat` budgets.
-use crate::{pca, voxelize::Cell};
+use crate::{
+    pca,
+    quickhull::{self, HullPolicy},
+    voxelize::Cell,
+};
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use baryx_foundation::{
     error::PhysicsError,
-    math::{DMat3, DVec3, Vec3, abs_f32, abs_f64, flush_subnormal_f32, max_f64, min_f64},
+    math::{DMat3, DVec3, Vec3, abs_f32, flush_subnormal_f32, max_f64, min_f64},
 };
 use baryx_geom3d::{
     ConvexHull3d, HullDispatchTier, MAX_FAST_HULL_EDGES, MAX_FAST_HULL_FACES,
@@ -393,7 +397,8 @@ impl Polyhedron {
     }
 
     fn from_outer_tetrahedron(points: &[DVec3], pad: f64) -> Option<Self> {
-        let [a, b, c, d] = farthest_simplex(points)?;
+        let [a, b, c, d] =
+            quickhull::farthest_simplex(points, 0.0, HullPolicy::Voxel)?.map(|i| points[i]);
         let mut normals = [DVec3::ZERO; 4];
         for (idx, [i, j, k, opp]) in [[a, b, c, d], [a, d, b, c], [a, c, d, b], [b, d, c, a]]
             .into_iter()
@@ -582,141 +587,9 @@ fn clip_polyhedron(
     })
 }
 
-fn farthest_simplex(points: &[DVec3]) -> Option<[DVec3; 4]> {
-    if points.len() < 4 {
-        return None;
-    }
-    let a = points[0];
-    let b = *points
-        .iter()
-        .max_by_key(|&&p| (p - a).length_squared().to_bits())?;
-    let ab = b - a;
-    if ab.length_squared() <= 0.0 {
-        return None;
-    }
-    let c = *points
-        .iter()
-        .max_by_key(|&&p| ab.cross(p - a).length_squared().to_bits())?;
-    let n = ab.cross(c - a);
-    if n.length_squared() <= 0.0 {
-        return None;
-    }
-    let d = *points
-        .iter()
-        .max_by_key(|&&p| abs_f64(n.dot(p - a)).to_bits())?;
-    if abs_f64(n.dot(d - a)) <= 0.0 {
-        return None;
-    }
-    Some([a, b, c, d])
-}
-
-struct F64Face {
-    tri: [usize; 3],
-    normal: DVec3,
-    offset: f64,
-    eye: usize,
-    score: f64,
-}
-
-impl F64Face {
-    fn new([i, j, k]: [usize; 3], points: &[DVec3]) -> Option<Self> {
-        let normal = (points[j] - points[i])
-            .cross(points[k] - points[i])
-            .normalize_or_zero();
-        if normal.length_squared() == 0.0 {
-            return None;
-        }
-        let offset = normal.dot(points[i]);
-        let mut eye = i;
-        let mut gap = 0.0;
-        for (idx, &p) in points.iter().enumerate() {
-            let d = normal.dot(p) - offset;
-            if d > gap {
-                gap = d;
-                eye = idx;
-            }
-        }
-        Some(Self {
-            tri: [i, j, k],
-            normal,
-            offset,
-            eye,
-            score: gap,
-        })
-    }
-}
-
-// Deterministic farthest-vertex Quickhull subset in f64 (used as seed for conservative push).
+// Farthest-vertex subset used as a seed for conservative outward expansion.
 fn select_farthest_vertices(points: &[DVec3], limit: usize, eps: f64) -> Option<Vec<DVec3>> {
-    if points.len() < 4 || limit < 4 {
-        return None;
-    }
-    let a = 0usize;
-    let b =
-        (0..points.len()).max_by_key(|&i| (points[i] - points[a]).length_squared().to_bits())?;
-    let ab = points[b] - points[a];
-    let c = (0..points.len())
-        .max_by_key(|&i| ab.cross(points[i] - points[a]).length_squared().to_bits())?;
-    let n = ab.cross(points[c] - points[a]);
-    let d = (0..points.len()).max_by_key(|&i| abs_f64(n.dot(points[i] - points[a])).to_bits())?;
-
-    let mut faces = Vec::new();
-    for [i, j, k, opp] in [[a, b, c, d], [a, d, b, c], [a, c, d, b], [b, d, c, a]] {
-        let mut tri = [i, j, k];
-        if (points[j] - points[i])
-            .cross(points[k] - points[i])
-            .dot(points[opp] - points[i])
-            > 0.0
-        {
-            tri.swap(0, 1);
-        }
-        faces.push(F64Face::new(tri, points)?);
-    }
-
-    let mut used = vec![false; points.len()];
-    for i in [a, b, c, d] {
-        used[i] = true;
-    }
-
-    for _ in 4..limit {
-        let Some(best) = faces
-            .iter()
-            .filter(|f| f.score > eps && !used[f.eye])
-            .max_by_key(|f| (f.score.to_bits(), f.eye))
-        else {
-            break;
-        };
-        let eye = best.eye;
-        used[eye] = true;
-        let visible = |face: &F64Face| face.normal.dot(points[eye]) - face.offset > eps;
-        let mut horizon = BTreeMap::new();
-        for face in faces.iter().filter(|f| visible(f)) {
-            let [i, j, k] = face.tri;
-            for (u, v) in [(i, j), (j, k), (k, i)] {
-                if horizon.remove(&(v, u)).is_none() {
-                    horizon.insert((u, v), ());
-                }
-            }
-        }
-        // Commit only after the entire horizon can be capped without a flat face.
-        if horizon.len() < 3 {
-            continue;
-        }
-        let Some(cap) = horizon
-            .into_keys()
-            .map(|(u, v)| F64Face::new([u, v, eye], points))
-            .collect::<Option<Vec<_>>>()
-        else {
-            continue;
-        };
-        faces.retain(|face| !visible(face));
-        faces.extend(cap);
-    }
-
-    let mut ids: Vec<usize> = faces.iter().flat_map(|f| f.tri).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    Some(ids.into_iter().map(|i| points[i]).collect())
+    Some(quickhull::build(points, limit, eps, HullPolicy::Voxel)?.vertices(points))
 }
 
 fn candidate_planes(

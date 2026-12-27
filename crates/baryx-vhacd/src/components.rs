@@ -11,7 +11,6 @@ pub(crate) fn label(
 ) -> (Vec<Vec<Cell>>, Vec<u32>) {
     let mut islands = Vec::new();
     let mut cell_to_island = vec![u32::MAX; grid.len()];
-    let mut queue = Vec::new();
 
     for i in 0..grid.len() {
         if grid[i] != 1 {
@@ -19,14 +18,13 @@ pub(crate) fn label(
         }
         let id = islands.len() as u32;
         grid[i] = 0;
-        queue.clear();
-        queue.push(coords(i, dims));
+        let mut queue = vec![coords(i, dims)];
         flood(&mut grid, dims, &mut queue, 1, 0, diagonal);
         for &c in &queue {
             cell_to_island[index(c, dims)] = id;
         }
         queue.sort_unstable();
-        islands.push(queue.clone());
+        islands.push(queue);
     }
     (islands, cell_to_island)
 }
@@ -39,7 +37,7 @@ fn expand_bits_8(v: u32) -> u32 {
     x
 }
 
-fn morton3(cx: u32, cy: u32, cz: u32) -> u32 {
+pub(crate) fn morton3(cx: u32, cy: u32, cz: u32) -> u32 {
     expand_bits_8(cx) | (expand_bits_8(cy) << 1) | (expand_bits_8(cz) << 2)
 }
 
@@ -80,7 +78,7 @@ pub(crate) fn cluster_excess<T>(
     }
     // Stable ties retain the canonical component order. Compare to the first
     // excess island, ignoring roundoff in otherwise identical mesh extents.
-    items.sort_by_cached_key(|item| core::cmp::Reverse(size(item).to_bits()));
+    items.sort_by(|a, b| size(b).total_cmp(&size(a)));
     let cutoff = size(&items[target]) * (1.0 + 1.0e-5);
     let keep = items
         .iter()
@@ -132,4 +130,32 @@ pub(crate) fn precluster_morton(
         out_tris.push(group_tris);
     }
     (out_cells, out_tris)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cluster_excess_sorts_signed_sizes_in_descending_total_order() {
+        let mut sizes = vec![-2.0_f64, -0.0, -1.0, 0.0, 2.0];
+        sizes.resize(65, -3.0);
+        let (sorted, _) = cluster_excess(sizes, 2, |&size| size, |tail, _| tail);
+        assert_eq!(
+            sorted[..5]
+                .iter()
+                .map(|size| size.to_bits())
+                .collect::<Vec<_>>(),
+            [2.0_f64, 0.0, -0.0, -1.0, -2.0].map(f64::to_bits)
+        );
+        assert!(sorted[5..].iter().all(|&size| size == -3.0));
+    }
+
+    #[test]
+    fn morton_expand_bits_8_is_exact_for_all_bits() {
+        for bit in 0..8 {
+            assert_eq!(expand_bits_8(1u32 << bit), 1u32 << (3 * bit));
+        }
+        assert_eq!(expand_bits_8(0xFF), 0x0024_9249);
+    }
 }

@@ -1,12 +1,11 @@
 use crate::{
     VhacdParams, VhacdStage,
     concavity::{Part, aabb_dist_sq, union_aabb},
+    neighbors::candidate_pairs,
     observer::ProgressTracker,
 };
 use alloc::{collections::BTreeMap, vec::Vec};
 use baryx_foundation::math::DVec3;
-
-const NEIGHBOR_K: usize = 12;
 
 fn merge_slabs(a: &Part, b: &Part, mesh_scale: f64) -> Vec<(DVec3, f64)> {
     let mut kept = Vec::new();
@@ -35,50 +34,6 @@ fn merge_slabs(a: &Part, b: &Part, mesh_scale: f64) -> Vec<(DVec3, f64)> {
     kept
 }
 
-fn candidate_pairs(parts: &[Part], active: usize) -> Vec<(usize, usize)> {
-    let mut pairs = Vec::new();
-    if active <= 16 {
-        for (i, a) in parts.iter().enumerate() {
-            if a.cells.is_empty() {
-                continue;
-            }
-            for (j, b) in parts.iter().enumerate().skip(i + 1) {
-                if !b.cells.is_empty() {
-                    pairs.push((i, j));
-                }
-            }
-        }
-        return pairs;
-    }
-
-    // For larger part counts, bound merge candidates to spatially neighboring parts
-    // (touching/overlapping AABBs plus the K closest AABBs per part) to avoid O(N^2) stalls.
-    let mut dists = Vec::with_capacity(active);
-    for (i, a) in parts.iter().enumerate() {
-        if a.cells.is_empty() {
-            continue;
-        }
-        dists.clear();
-        for (j, b) in parts.iter().enumerate() {
-            if i == j || b.cells.is_empty() {
-                continue;
-            }
-            dists.push((aabb_dist_sq(a.aabb, b.aabb), j));
-        }
-        dists.sort_unstable();
-        for (rank, &(d2, j)) in dists.iter().enumerate() {
-            if rank >= NEIGHBOR_K && d2 > 0 {
-                break;
-            }
-            let pair = if i < j { (i, j) } else { (j, i) };
-            pairs.push(pair);
-        }
-    }
-    pairs.sort_unstable();
-    pairs.dedup();
-    pairs
-}
-
 fn merge_loop(
     parts: &mut Vec<Part>,
     target_hulls: usize,
@@ -105,7 +60,15 @@ fn merge_loop(
         if !tracker.report_sub(prog_range.0, prog_range.1, done, expected, stage) {
             return false;
         }
-        let pairs = candidate_pairs(parts, active);
+        let pairs = candidate_pairs(
+            parts
+                .iter()
+                .enumerate()
+                .filter(|(_, part)| !part.cells.is_empty())
+                .map(|(i, part)| (i, part.aabb)),
+            active,
+            aabb_dist_sq,
+        );
         if pairs.is_empty() {
             break;
         }
