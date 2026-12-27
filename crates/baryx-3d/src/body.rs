@@ -27,6 +27,12 @@ pub struct BodyDesc3d<P = Vec3> {
     pub angular_damping: f32,
     /// Multiplier applied to world gravity (`1.0` default).
     pub gravity_scale: f32,
+    /// Include torque-free gyroscopic motion of dynamic bodies (default: true).
+    pub apply_gyroscopic_force: bool,
+    /// Additional linear speed cap in metres per second.
+    pub max_linear_velocity: f32,
+    /// Additional angular speed cap in radians per second.
+    pub max_angular_velocity: f32,
     /// Allow island sleeping when resting (`true` default).
     pub enable_sleep: bool,
     /// Create a sleeping dynamic body with zero velocity. Requires sleep permission.
@@ -53,6 +59,9 @@ impl<P: Default> Default for BodyDesc3d<P> {
             linear_damping: 0.0,
             angular_damping: 0.0,
             gravity_scale: 1.0,
+            apply_gyroscopic_force: true,
+            max_linear_velocity: f32::MAX,
+            max_angular_velocity: f32::MAX,
             enable_sleep: true,
             start_asleep: false,
             fixed_rotation: false,
@@ -327,6 +336,29 @@ pub(crate) struct BodySim3d<P> {
     pub sleep: f32,
     pub steps: u32,
     pub iters: u32,
+    pub motion: MotionLimits,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MotionLimits {
+    pub gyro: bool,
+    pub linear: f32,
+    pub angular: f32,
+}
+impl Default for MotionLimits {
+    fn default() -> Self {
+        Self {
+            gyro: true,
+            linear: f32::MAX,
+            angular: f32::MAX,
+        }
+    }
+}
+impl MotionLimits {
+    pub(crate) fn clamp(self, state: &mut BodyState3d) {
+        state.lin_vel = clamp_vec3_speed(state.lin_vel, self.linear);
+        state.ang_vel = clamp_vec3_speed(state.ang_vel, self.angular);
+    }
 }
 impl<P: WorldPos3> BodySim3d<P> {
     pub(crate) fn clear_forces(&mut self) {
@@ -459,6 +491,35 @@ pub(crate) fn anchor_mass(a: &Rigid, b: &Rigid, ra: Vec3, rb: Vec3) -> SymMat3 {
     crate::mass::solve_spd3(k)
 }
 
+pub(crate) const MAX_LINEAR_SPEED_3D: f32 = 400.0;
+pub(crate) const MAX_BULLET_LINEAR_SPEED_3D: f32 = 5000.0;
+pub(crate) const QUARANTINE_VELOCITY_LIMIT: f32 = 1e15;
+
+#[inline(always)]
+pub(crate) fn clamp_vec3_speed(v: Vec3, max_speed: f32) -> Vec3 {
+    if !v.is_finite() {
+        return v;
+    }
+    let m = max_f32(abs_f32(v.x), max_f32(abs_f32(v.y), abs_f32(v.z)));
+    // Leave extreme velocities above QUARANTINE_VELOCITY_LIMIT untouched so the
+    // quarantine firewall catches numerical overflow bombs, while rescaling via
+    // infinity-norm so clamping never overflows intermediate squares.
+    if m <= max_speed * 0.577_350_26 || m > QUARANTINE_VELOCITY_LIMIT {
+        return v;
+    }
+    let inv_m = 1.0 / m;
+    let sx = v.x * inv_m;
+    let sy = v.y * inv_m;
+    let sz = v.z * inv_m;
+    let norm = sqrt_f32(sx * sx + sy * sy + sz * sz);
+    if m * norm > max_speed {
+        let scale = max_speed / norm;
+        Vec3::new(sx * scale, sy * scale, sz * scale).flush_subnormal()
+    } else {
+        v
+    }
+}
+
 pub(crate) fn gyro(i: SymMat3, w0: Vec3, h: f32) -> Vec3 {
     let t = 0.5;
     let trace = i.xx + i.yy + i.zz;
@@ -521,4 +582,59 @@ pub(crate) fn gyro(i: SymMat3, w0: Vec3, h: f32) -> Vec3 {
         }
     }
     w.flush_subnormal()
+}
+
+// Solve the midpoint equation in the two free world directions. The locked
+// direction contributes a reaction torque but has no angular displacement.
+pub(crate) fn gyro_locked(i: SymMat3, locks: u8, w0: Vec3, h: f32) -> Vec3 {
+    let [a, b] = match locks {
+        1 => [Vec3::Y, Vec3::Z],
+        2 => [Vec3::X, Vec3::Z],
+        4 => [Vec3::X, Vec3::Y],
+        _ => return w0,
+    };
+    let ia = i.mul_vec3(a);
+    let ib = i.mul_vec3(b);
+    let trace = a.dot(ia) + b.dot(ib);
+    if !trace.is_finite() || trace <= 0. {
+        return w0;
+    }
+    let ia = ia * (1. / trace);
+    let ib = ib * (1. / trace);
+    let momentum = |w: Vec3| ia * a.dot(w) + ib * b.dot(w);
+    let l0 = momentum(w0);
+    let e0 = w0.dot(l0);
+    if !e0.is_finite() || e0 <= 0. {
+        return w0;
+    }
+    let mut w = w0;
+    for _ in 0..6 {
+        let u = (w0 + w) * 0.5;
+        let l = momentum(u);
+        let r = momentum(w - w0) + u.cross(l) * h;
+        let (rx, ry) = (a.dot(r), b.dot(r));
+        if rx * rx + ry * ry <= 1e-12 * l0.length_squared() {
+            break;
+        }
+        let ja = ia + (a.cross(l) + u.cross(ia)) * (0.5 * h);
+        let jb = ib + (b.cross(l) + u.cross(ib)) * (0.5 * h);
+        let (xx, xy, yx, yy) = (a.dot(ja), a.dot(jb), b.dot(ja), b.dot(jb));
+        let det = xx * yy - xy * yx;
+        if !det.is_finite() || det == 0. {
+            return w0;
+        }
+        w -= a * ((yy * rx - xy * ry) / det) + b * ((xx * ry - yx * rx) / det);
+    }
+    let e1 = w.dot(momentum(w));
+    if !e1.is_finite() || e1 <= 0. {
+        return w0;
+    }
+    if abs_f32(e1 - e0) > 4. * f32::EPSILON * e0 {
+        w = w * sqrt_f32(e0 / e1);
+    }
+    if w.is_finite() {
+        w.flush_subnormal()
+    } else {
+        w0
+    }
 }

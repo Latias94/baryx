@@ -876,6 +876,7 @@ fn store_contact<P: WorldPos3, const W: usize>(
     if !valid || !peak.is_finite() || !speed.is_finite() {
         for w in s.contacts.warm_mut(k) {
             w.lambda = [0.; 4];
+            w.reported = [0.; 4];
             w.slide = Vec3::ZERO;
             w.roll = Vec3::ZERO;
             w.spin = 0.;

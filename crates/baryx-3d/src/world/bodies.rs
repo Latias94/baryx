@@ -94,7 +94,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 // Moving kinematic endpoints share the component time grid,
                 // but remain read-only during impulse scatter.
                 self.broad.relink = true;
-                self.islands.try_add_body(i, true)?;
+                if s.body_type() == BodyType::Dynamic {
+                    self.islands.try_add_body(i, true)?;
+                }
                 if s.body_type() == BodyType::Kinematic || s.flags() & body_flags::IS_BULLET != 0 {
                     let index = self.s.continuous.partition_point(|&id| id < b.id);
                     self.s.continuous.insert(index, b.id);
@@ -178,6 +180,11 @@ impl<P: WorldPos3> World3dCore<P> {
                 position: d.position,
                 rotation,
                 gravity_scale: flush_subnormal_f32(d.gravity_scale),
+                motion: MotionLimits {
+                    gyro: d.apply_gyroscopic_force,
+                    linear: flush_subnormal_f32(d.max_linear_velocity),
+                    angular: flush_subnormal_f32(d.max_angular_velocity),
+                },
                 linear_damping: flush_subnormal_f32(d.linear_damping),
                 angular_damping: flush_subnormal_f32(d.angular_damping),
                 steps: d.extra_substeps,
@@ -354,30 +361,12 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
 
-    pub(super) fn wake_collected(&mut self) -> Res {
-        self.broad.static_wakes.sort_unstable();
-        self.broad.static_wakes.dedup();
-        if self.limits.is_some() {
-            let mut plan = ::core::mem::take(&mut self.pools.plan);
-            plan.clear();
-            let result = (|| {
-                for &body in &self.broad.static_wakes {
-                    plan.wake(&self.s, self.s.slot(body)?)?;
-                }
-                plan.check(self)
-            })();
-            self.pools.plan = plan;
-            result?;
-        }
-        self.commit_wakes()
-    }
-
     /// Wake bodies overlapping the footprint and contact or joint neighbors of a body.
     pub fn wake_touching(&mut self, id: BodyId) -> Res {
         let slot = self.s.slot(id)?;
         self.collect_static_body(*self.s.sim(slot))?;
         if let Some(supports) = self.broad.supports.get(id.index as usize) {
-            self.broad.static_wakes.extend_from_slice(supports);
+            self.broad.wakes.bodies.extend_from_slice(supports);
         }
         let neighbors = ::core::iter::once((&self.s.contacts, &self.s.links)).chain(
             self.s
@@ -397,13 +386,14 @@ impl<P: WorldPos3> World3dCore<P> {
                 .map(|joint| [joint.desc.body_a, joint.desc.body_b]);
             for [first, second] in pairs.chain(links) {
                 if first == id {
-                    self.broad.static_wakes.push(second);
+                    self.broad.wakes.bodies.push(second);
                 } else if second == id {
-                    self.broad.static_wakes.push(first);
+                    self.broad.wakes.bodies.push(first);
                 }
             }
         }
-        self.wake_collected()
+        self.preflight_wakes()?;
+        self.commit_wakes()
     }
 
     /// Retire a body, its joints, and every attached instance.
@@ -420,19 +410,19 @@ impl<P: WorldPos3> World3dCore<P> {
         if slot.set_index == SET_STATIC {
             self.collect_static_body(*self.s.sim(slot))?;
         } else {
-            self.broad.clear_wakes();
+            self.broad.wakes.clear();
         }
         if let Some(keys) = self.broad.supports.get(id.index as usize) {
-            self.broad.static_wakes.extend_from_slice(keys);
+            self.broad.wakes.bodies.extend_from_slice(keys);
         }
-        self.broad.static_wakes.sort_unstable();
-        self.broad.static_wakes.dedup();
+        self.broad.wakes.bodies.sort_unstable();
+        self.broad.wakes.bodies.dedup();
         if self.limits.is_some() {
             let mut plan = ::core::mem::take(&mut self.pools.plan);
             plan.clear();
             plan.body(&self.s, self.s.sim(slot))?;
             plan.wake(&self.s, slot)?;
-            for &key in &self.broad.static_wakes {
+            for &key in &self.broad.wakes.bodies {
                 plan.wake(&self.s, self.s.slot(key)?)?;
             }
             let tail = match slot.set_index {
@@ -547,6 +537,9 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.preflight_body(id)?;
         self.preflight_swap(s)?;
+        if static_change {
+            self.commit_wakes()?;
+        }
         self.invalidate(id, None)?;
         self.solver.invalidate_plan();
         let mut s = self.s.slot(id)?;
@@ -571,9 +564,6 @@ impl<P: WorldPos3> World3dCore<P> {
         let s = self.s.slot(id)?;
         if let Some(mass) = mass {
             self.commit_mass(s, mass);
-        }
-        if static_change {
-            self.commit_wakes()?;
         }
         self.proxies(s, true)
     }
@@ -641,13 +631,17 @@ impl<P: WorldPos3> World3dCore<P> {
                 rotation: q,
                 ..sim
             })?;
-            self.plan_wakes()?;
+            self.preflight_wakes()?;
             self.preflight_body(id)?;
+            if !teleported {
+                self.collect_body_and_dependents(id);
+            }
+            self.preflight_wakes()?;
+            self.commit_wakes()?;
         }
         if teleported {
             self.invalidate(id, None)?;
-        } else {
-            self.wake_body(id)?;
+        } else if old.set_index != SET_STATIC {
             self.wake_dependents(id)?;
         }
         let s = self.s.slot(id)?;
@@ -662,9 +656,6 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         if s.set_index == SET_AWAKE {
             self.note_move(&sim, false, false, teleported);
-        }
-        if s.set_index == SET_STATIC {
-            self.commit_wakes()?;
         }
         self.proxies(s, true)
     }
@@ -869,10 +860,14 @@ pub(super) fn validate_body<P: WorldPos3>(d: &BodyDesc3d<P>) -> Res<Quat> {
             && d.angular_velocity.is_finite()
             && d.linear_damping.is_finite()
             && d.angular_damping.is_finite()
-            && d.gravity_scale.is_finite(),
+            && d.gravity_scale.is_finite()
+            && d.max_linear_velocity.is_finite()
+            && d.max_angular_velocity.is_finite(),
     )?;
     check(
-        d.linear_damping >= 0.0
+        d.max_linear_velocity >= 0.
+            && d.max_angular_velocity >= 0.
+            && d.linear_damping >= 0.0
             && d.angular_damping >= 0.0
             && d.locked_axes.0 < 64
             && d.extra_substeps <= 64

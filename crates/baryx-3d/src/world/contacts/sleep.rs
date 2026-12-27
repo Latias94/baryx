@@ -30,6 +30,9 @@ pub(super) fn finish_body<P: WorldPos3>(
         sim.position = p;
         sim.rotation = q;
         v.finish_velocities(slot.locked_axes().0);
+        if slot.body_type() == BodyType::Dynamic {
+            b.motion.clamp(&mut v);
+        }
     } else {
         quarantined = true;
         sim.target = None;
@@ -132,31 +135,6 @@ impl<P: WorldPos3> World3dCore<P> {
         count != 0
     }
 
-    // Prescribed endpoints synchronize integration budgets but never join
-    // independent stacks for sleeping. Reuse the graph's node storage.
-    pub(in crate::world) fn sleep_components(&mut self) -> Res {
-        let g = &mut self.broad.sleep_graph;
-        for i in self.broad.sleep_nodes.drain(..) {
-            g.remove_body(i);
-        }
-        for b in &self.s.sets.awake_set.sims {
-            if self.s.slot(b.id)?.body_type() == BodyType::Dynamic {
-                let root = g.try_add_body(b.id.index, true)?;
-                g.set_state(root, true, f32::MAX, 0, 0);
-                self.broad.sleep_nodes.push(b.id.index);
-            }
-        }
-        for p in self.s.contacts.live_pairs().filter(|p| p.sensor.is_none()) {
-            g.link_bodies(p.bodies[0].index, p.bodies[1].index);
-        }
-        for j in &self.s.links {
-            g.link_bodies(j.desc.body_a.index, j.desc.body_b.index);
-        }
-        for (a, b) in self.s.custom.edges(&self.s) {
-            g.link_bodies(a, b);
-        }
-        Ok(())
-    }
     pub(in crate::world) fn finalize(
         &mut self,
         dt: f32,
@@ -422,7 +400,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
             if sleeping {
-                self.sleep_components()?;
+                let _ = self.refresh_islands()?;
             }
             let has_proxy_work = any_proxy_work.load(::core::sync::atomic::Ordering::Relaxed);
             let has_quarantined = any_quarantined.load(::core::sync::atomic::Ordering::Relaxed);
@@ -471,16 +449,10 @@ impl<P: WorldPos3> World3dCore<P> {
             if sleeping {
                 for i in 0..len {
                     let sim = self.s.sets.awake_set.sims[i];
-                    if let Some(root) = self.broad.sleep_graph.island_of(sim.id.index) {
-                        let (_, time, steps, iters) =
-                            self.broad.sleep_graph.state(root).ok_or(BAD)?;
-                        self.broad.sleep_graph.set_state(
-                            root,
-                            true,
-                            min_f32(time, sim.sleep),
-                            steps,
-                            iters,
-                        );
+                    if let Some(root) = self.islands.island_of(sim.id.index) {
+                        let (_, time, steps, iters) = self.islands.state(root).ok_or(BAD)?;
+                        self.islands
+                            .set_state(root, true, min_f32(time, sim.sleep), steps, iters);
                         if sim.sleep > 0.0 && sim.sleep >= c.sleep_time_threshold {
                             self.broad.sleep.push(root);
                         }
@@ -638,7 +610,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
             if sleeping {
-                self.sleep_components()?;
+                let _ = self.refresh_islands()?;
             }
             // Publish in awake index order. Mark dirty before any fallible proxy write.
             let mut dirty = self.dirty;
@@ -679,15 +651,10 @@ impl<P: WorldPos3> World3dCore<P> {
                         reason: PhysicsError::NonFinite,
                     });
                 }
-                if sleeping && let Some(root) = self.broad.sleep_graph.island_of(sim.id.index) {
-                    let (_, time, steps, iters) = self.broad.sleep_graph.state(root).ok_or(BAD)?;
-                    self.broad.sleep_graph.set_state(
-                        root,
-                        true,
-                        min_f32(time, sim.sleep),
-                        steps,
-                        iters,
-                    );
+                if sleeping && let Some(root) = self.islands.island_of(sim.id.index) {
+                    let (_, time, steps, iters) = self.islands.state(root).ok_or(BAD)?;
+                    self.islands
+                        .set_state(root, true, min_f32(time, sim.sleep), steps, iters);
                     if sim.sleep > 0.0 && sim.sleep >= c.sleep_time_threshold {
                         self.broad.sleep.push(root);
                     }
@@ -697,11 +664,6 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         if sleeping {
             self.finish_sleep(c)?;
-        }
-        if self.broad.contact_index.used_by_edits {
-            self.broad
-                .contact_index
-                .update(&self.s.contacts.pairs, self.s.slots.len());
         }
         Ok(())
     }
@@ -728,10 +690,10 @@ impl<P: WorldPos3> World3dCore<P> {
                     }
                     let sim = self.s.sim_mut(slot);
                     sim.sleep = 0.;
-                    if let Some(id) = self.broad.sleep_graph.island_of(sim.id.index)
-                        && let Some((_, _, x, y)) = self.broad.sleep_graph.state(id)
+                    if let Some(id) = self.islands.island_of(sim.id.index)
+                        && let Some((_, _, x, y)) = self.islands.state(id)
                     {
-                        self.broad.sleep_graph.set_state(id, true, 0., x, y);
+                        self.islands.set_state(id, true, 0., x, y);
                     }
                 }
             }
@@ -742,16 +704,16 @@ impl<P: WorldPos3> World3dCore<P> {
                 .iter()
                 .flat_map(|e| [e.body_a, e.body_b]),
         ) {
-            if let Some(id) = self.broad.sleep_graph.island_of(body.index)
-                && let Some((_, _, x, y)) = self.broad.sleep_graph.state(id)
+            if let Some(id) = self.islands.island_of(body.index)
+                && let Some((_, _, x, y)) = self.islands.state(id)
             {
-                self.broad.sleep_graph.set_state(id, true, 0., x, y);
+                self.islands.set_state(id, true, 0., x, y);
             }
         }
         self.broad.sleep.sort_unstable();
         self.broad.sleep.dedup();
 
-        let islands = &self.broad.sleep_graph;
+        let islands = &self.islands;
         self.broad.sleep.retain(|&root| {
             islands
                 .state(root)
@@ -761,7 +723,7 @@ impl<P: WorldPos3> World3dCore<P> {
             // Only newly parked islands generate a transition. A soft pose
             // correction can also stage a body that was already asleep.
             for record in &mut self.staging {
-                if let Some(root) = self.broad.sleep_graph.island_of(record.body_id.index)
+                if let Some(root) = self.islands.island_of(record.body_id.index)
                     && self.broad.sleep.binary_search(&root).is_ok()
                 {
                     record.went_to_sleep = true;
@@ -806,7 +768,7 @@ impl<P: WorldPos3> World3dCore<P> {
     // assign sleeping set IDs in order of the lowest member handle.
     pub(in crate::world) fn freeze_ready(&mut self) -> Res {
         self.solver.invalidate_plan();
-        let graph = &self.broad.sleep_graph;
+        let graph = &self.islands;
         let members = &mut self.broad.members;
         members.clear();
         members.resize(self.s.sets.awake_set.sims.len(), NULL_INDEX);

@@ -17,7 +17,7 @@ mod swing_twist;
 mod tests;
 mod types;
 
-pub use desc::JointDesc3d;
+pub use desc::{BreakableJointDesc3d, JointDesc3d, JointOptions3d, LimitSpring3d};
 use math::*;
 pub(crate) use math::{
     angular_error, decompose_swing_twist_x, ellipse_closest_point, hinge_perpendicular_rows,
@@ -51,6 +51,8 @@ pub(crate) struct Joint {
     /// Damping ratio.
     pub zeta: f32,
     pub(crate) soft: Softness,
+    pub(crate) limit_spring: Option<LimitSpring3d>,
+    limit_softness: Option<Softness>,
     pub(crate) ra: Vec3,
     pub(crate) rb: Vec3,
     pub(crate) base: Vec3,

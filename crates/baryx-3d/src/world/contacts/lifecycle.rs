@@ -1,10 +1,10 @@
 use super::*;
 
-impl Broad {
-    pub(in crate::world) fn clear_wakes(&mut self) {
-        self.static_wakes.clear();
+impl WakeQueue {
+    pub(in crate::world) fn clear(&mut self) {
+        self.bodies.clear();
         #[cfg(feature = "articulation")]
-        self.tree_wakes.clear();
+        self.trees.clear();
     }
 }
 
@@ -65,26 +65,26 @@ impl<P: WorldPos3> World3dCore<P> {
         b: BodySim3d<P>,
         shape: &ShapeDesc3d,
     ) -> Res {
-        self.broad.clear_wakes();
+        self.broad.wakes.clear();
         if matches!(shape.shape.baked(), Shape3d::HalfSpace(_)) {
-            self.collect_plane_wakes(b, shape);
-            return self.plan_wakes();
+            self.collect_plane(b, shape);
+            return self.preflight_wakes();
         }
         if shape.shape.is_empty() {
             return Ok(());
         }
-        self.collect_overlaps(
+        self.collect_aabb(
             proxy_bounds(&b, shape, self.s.config.speculative_distance),
             shape.filter,
         );
-        self.plan_wakes()
+        self.preflight_wakes()
     }
     pub(in crate::world) fn plan_static_body(&mut self, b: BodySim3d<P>) -> Res {
         self.collect_static_body(b)?;
-        self.plan_wakes()
+        self.preflight_wakes()
     }
     pub(in crate::world) fn collect_static_body(&mut self, b: BodySim3d<P>) -> Res {
-        self.broad.clear_wakes();
+        self.broad.wakes.clear();
         self.append_static_body(b)
     }
     pub(in crate::world) fn append_static_body(&mut self, b: BodySim3d<P>) -> Res {
@@ -97,26 +97,27 @@ impl<P: WorldPos3> World3dCore<P> {
                 continue;
             }
             if matches!(sh.data().shape.baked(), Shape3d::HalfSpace(_)) {
-                self.collect_plane_wakes(b, &sh.data().clone());
+                self.collect_plane(b, &sh.data().clone());
                 continue;
             }
             if sh.data().shape.is_empty() {
                 continue;
             }
-            self.collect_overlaps(
+            self.collect_aabb(
                 proxy_bounds(&b, sh.data(), self.s.config.speculative_distance),
                 sh.data().filter,
             );
         }
         Ok(())
     }
-    pub(in crate::world) fn collect_overlaps(&mut self, area: Aabb3, filter: CollisionFilter) {
+    pub(in crate::world) fn collect_aabb(&mut self, area: Aabb3, filter: CollisionFilter) {
         #[cfg(feature = "articulation")]
-        self.s
-            .trees
-            .collect_wakes(&mut self.broad.tree_wakes, filter, |bounds| {
-                area.intersects(bounds)
-            });
+        self.s.trees.collect_wakes(
+            &mut self.broad.wakes.trees,
+            filter,
+            self.s.config.speculative_distance,
+            |bounds| area.intersects(bounds),
+        );
         if self.s.sets.sleeping_directory().is_empty() {
             return;
         }
@@ -132,25 +133,34 @@ impl<P: WorldPos3> World3dCore<P> {
                     && filter.matches(sh.data().filter)
                     && self.s.bounds(sh).intersects(area)
                 {
-                    self.broad.static_wakes.push(sh.owner);
+                    self.broad.wakes.bodies.push(sh.owner);
                 }
             });
     }
-    pub(in crate::world) fn plan_wakes(&mut self) -> Res {
-        self.broad.static_wakes.sort_unstable();
-        self.broad.static_wakes.dedup();
-        for i in 0..self.broad.static_wakes.len() {
-            self.preflight_wake(self.broad.static_wakes[i])?;
+    pub(in crate::world) fn preflight_wakes(&mut self) -> Res {
+        self.broad.wakes.bodies.sort_unstable();
+        self.broad.wakes.bodies.dedup();
+        if self.limits.is_none() || self.broad.wakes.bodies.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let mut plan = ::core::mem::take(&mut self.pools.plan);
+        plan.clear();
+        let result = (|| {
+            for &body in &self.broad.wakes.bodies {
+                plan.wake(&self.s, self.s.slot(body)?)?;
+            }
+            plan.check(self)
+        })();
+        self.pools.plan = plan;
+        result
     }
     pub(in crate::world) fn commit_wakes(&mut self) -> Res {
-        for i in 0..self.broad.static_wakes.len() {
-            self.wake_body(self.broad.static_wakes[i])?;
+        for i in 0..self.broad.wakes.bodies.len() {
+            self.wake_body(self.broad.wakes.bodies[i])?;
         }
         #[cfg(feature = "articulation")]
-        self.s.trees.commit_wakes(&self.broad.tree_wakes);
-        self.broad.clear_wakes();
+        self.s.trees.commit_wakes(&self.broad.wakes.trees);
+        self.broad.wakes.clear();
         Ok(())
     }
     pub(in crate::world) fn preflight_wake(&mut self, id: BodyId) -> Res {
@@ -171,19 +181,26 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     pub(in crate::world) fn wake_all(&mut self) -> Res {
         self.cold_scans += 1;
-        if self.limits.is_some() {
-            for i in 0..self.s.sets.sleeping_directory().len() {
-                if let Some(s) = &self.s.sets.sleeping_directory()[i] {
-                    self.preflight_wake(s.bodies[0].id)?;
-                }
-            }
+        self.broad.wakes.clear();
+        self.broad.wakes.bodies.extend(
+            self.s
+                .sets
+                .sleeping_directory()
+                .iter()
+                .flatten()
+                .map(|s| s.bodies[0].id),
+        );
+        #[cfg(feature = "articulation")]
+        self.s.trees.collect_all_wakes(&mut self.broad.wakes.trees);
+        self.preflight_wakes()?;
+        self.commit_wakes()
+    }
+
+    pub(in crate::world) fn collect_body_and_dependents(&mut self, id: BodyId) {
+        self.broad.wakes.bodies.push(id);
+        if let Some(dependents) = self.broad.supports.get(id.index as usize) {
+            self.broad.wakes.bodies.extend_from_slice(dependents);
         }
-        for i in 0..self.s.sets.sleeping_directory().len() {
-            if let Some(s) = &self.s.sets.sleeping_directory()[i] {
-                self.wake_body(s.bodies[0].id)?;
-            }
-        }
-        Ok(())
     }
     /// Restore every member and cached constraint in the sleeping component.
     pub fn wake_body(&mut self, id: BodyId) -> Res {
@@ -259,17 +276,10 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
     pub(in crate::world) fn wake_dependents(&mut self, id: BodyId) -> Res {
-        self.plan_dependents(id)?;
-        while let Some(other) = self
-            .broad
-            .supports
-            .get(id.index as usize)
-            .and_then(|list| list.first())
-            .copied()
-        {
-            self.wake_body(other)?;
-        }
-        Ok(())
+        self.broad.wakes.clear();
+        self.collect_body_and_dependents(id);
+        self.preflight_wakes()?;
+        self.commit_wakes()
     }
     pub(in crate::world) fn collect_shape_wakes(&mut self, id: BodyId, shape: ShapeId) -> Res {
         let slot = self.s.slot(id)?;
@@ -277,9 +287,9 @@ impl<P: WorldPos3> World3dCore<P> {
         // the old footprint with any proposed footprint before waking.
         let old = self.s.shape(shape)?;
         if matches!(old.data().shape.baked(), Shape3d::HalfSpace(_)) {
-            self.collect_plane_wakes(*self.s.sim(slot), &old.data().clone())
+            self.collect_plane(*self.s.sim(slot), &old.data().clone())
         } else {
-            self.collect_overlaps(self.s.bounds(old), old.data().filter);
+            self.collect_aabb(self.s.bounds(old), old.data().filter);
         }
         for event in &self.s.sensors.prev {
             if event.sensor_shape == shape || event.visitor_shape == shape {
@@ -289,7 +299,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         .slot(other)
                         .is_ok_and(|slot| slot.set_index >= FIRST_SLEEPING_SET)
                     {
-                        self.broad.static_wakes.push(other);
+                        self.broad.wakes.bodies.push(other);
                     }
                 }
             }
@@ -307,7 +317,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     .iter()
                     .any(|p| p.shapes.contains(&shape))
                 {
-                    self.broad.static_wakes.push(other);
+                    self.broad.wakes.bodies.push(other);
                 }
             }
         }
@@ -319,11 +329,13 @@ impl<P: WorldPos3> World3dCore<P> {
             && slot.set_index == SET_STATIC
         {
             self.collect_shape_wakes(id, shape)?;
-            self.plan_wakes()?;
+            self.preflight_wakes()?;
             self.commit_wakes()?;
         } else {
-            self.wake_body(id)?;
-            self.wake_dependents(id)?;
+            self.broad.wakes.clear();
+            self.collect_body_and_dependents(id);
+            self.preflight_wakes()?;
+            self.commit_wakes()?;
         }
         self.reset_links(id);
         self.retire_contacts(id, shape);
@@ -339,7 +351,6 @@ impl<P: WorldPos3> World3dCore<P> {
             return;
         }
         let pairs = &mut s.contacts.pairs;
-        b.contact_index.used_by_edits = true;
         b.contact_index.update(pairs, s.slots.len());
         b.retiring.extend(
             b.contact_index
@@ -488,7 +499,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if !has_sleepers {
             return Ok(());
         }
-        self.broad.clear_wakes();
+        self.broad.wakes.clear();
         let mode = self.s.config.simd_mode;
         for index in 0..self.s.continuous.len() {
             let body = self.s.continuous[index];
@@ -510,7 +521,7 @@ impl<P: WorldPos3> World3dCore<P> {
             if slot.body_type() == BodyType::Kinematic
                 && let Some(ids) = self.broad.supports.get(body.index as usize)
             {
-                self.broad.static_wakes.extend_from_slice(ids);
+                self.broad.wakes.bodies.extend_from_slice(ids);
             }
             let mut cursor = b.head;
             while let Some(id) = cursor {
@@ -524,7 +535,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 // A receding lift has no incoming TOI. Parked bodies may also
                 // have no cached support edge, so include the starting footprint.
                 if slot.body_type() == BodyType::Kinematic {
-                    self.collect_overlaps(bounds, a.filter);
+                    self.collect_aabb(bounds, a.filter);
                 }
                 let sh = self.s.shape(id)?;
                 let a = sh.data();
@@ -635,7 +646,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                         }
                                     }
                                 }
-                                self.broad.static_wakes.push(other.owner);
+                                self.broad.wakes.bodies.push(other.owner);
                             },
                         );
                     });
@@ -644,7 +655,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
         }
-        self.plan_wakes()?;
+        self.preflight_wakes()?;
         self.commit_wakes()
     }
 }

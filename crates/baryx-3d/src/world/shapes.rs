@@ -173,7 +173,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 && !d.shape.is_empty()
             {
                 self.broad
-                    .static_wakes
+                    .wakes
+                    .bodies
                     .retain(|id| self.s.slot(*id).is_ok_and(|s| self.s.sim(s).sleep > 0.));
             }
         }
@@ -244,7 +245,7 @@ impl<P: WorldPos3> World3dCore<P> {
             .then(|| self.proposed_mass(s, s.body_type(), Some(id), None))
             .transpose()?;
         if s.set_index == SET_STATIC {
-            self.broad.clear_wakes();
+            self.broad.wakes.clear();
         }
         self.preflight_body(owner)?;
         self.invalidate_shape(owner, id, mass.is_some())?;
@@ -284,7 +285,8 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         if self.s.slot(owner)?.set_index == SET_STATIC {
             self.collect_shape_wakes(owner, id)?;
-            self.wake_collected()?;
+            self.preflight_wakes()?;
+            self.commit_wakes()?;
         } else {
             self.wake_body(owner)?;
             self.wake_dependents(owner)?;
@@ -452,8 +454,6 @@ impl<P: WorldPos3> World3dCore<P> {
         for body in &mut self.s.sets.awake_set.sims {
             body.sleep = 0.;
         }
-        #[cfg(feature = "articulation")]
-        self.s.trees.wake_all();
         self.solver.invalidate_plan();
         Ok(())
     }
@@ -656,7 +656,7 @@ impl<P: WorldPos3> World3dCore<P> {
             return Err(PhysicsError::DegenerateShape);
         }
 
-        self.broad.clear_wakes();
+        self.broad.wakes.clear();
         if slot.set_index != SET_DISABLED {
             let pad = Vec3::splat(max_f32(self.s.config.speculative_distance, 0.05));
             let has_sleeping = !self.s.sets.sleeping_directory().is_empty();
@@ -671,6 +671,13 @@ impl<P: WorldPos3> World3dCore<P> {
                 let rel_padded = Aabb3::new(rel.min - pad, rel.max + pad);
                 let world_box = sim.position.conservative_world_aabb(rel_padded);
                 finite(world_box.min.is_finite() && world_box.max.is_finite())?;
+                #[cfg(feature = "articulation")]
+                self.s.trees.collect_wakes(
+                    &mut self.broad.wakes.trees,
+                    filter,
+                    self.s.config.speculative_distance,
+                    |bounds| bounds.intersects(world_box),
+                );
                 if has_sleeping {
                     self.inactive.snapshot().query_aabb_with(
                         world_box,
@@ -692,14 +699,14 @@ impl<P: WorldPos3> World3dCore<P> {
                                     other.data(),
                                 ));
                                 if other_rel.intersects(rel_padded) {
-                                    self.broad.static_wakes.push(other.owner);
+                                    self.broad.wakes.bodies.push(other.owner);
                                 }
                             }
                         },
                     );
                 }
             }
-            self.plan_wakes()?;
+            self.preflight_wakes()?;
         }
         self.preflight_body(owner)?;
         if slot.set_index != SET_STATIC && slot.set_index != SET_DISABLED {

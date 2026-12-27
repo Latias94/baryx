@@ -1,5 +1,33 @@
 use super::*;
 
+/// Compliance for unilateral joint stops.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LimitSpring3d {
+    /// Stop frequency in hertz.
+    pub hertz: f32,
+    /// Nonnegative damping ratio.
+    pub damping_ratio: f32,
+}
+impl LimitSpring3d {
+    /// Creates a spring acting when a joint crosses its lower or upper limit.
+    pub const fn new(hertz: f32, damping_ratio: f32) -> Self {
+        Self {
+            hertz,
+            damping_ratio,
+        }
+    }
+
+    pub(crate) fn validate(self) -> Result<(), PhysicsError> {
+        finite(self.hertz.is_finite() && self.damping_ratio.is_finite())?;
+        check(self.hertz > 0. && self.damping_ratio >= 0.)
+    }
+}
+
+/// Configurable 3D joint descriptor, including unilateral stops and break thresholds.
+pub type JointOptions3d = JointDesc3d;
+/// 3D joint descriptor with optional force, torque, and impulse break thresholds.
+pub type BreakableJointDesc3d = JointDesc3d;
+
 /// Describes how two bodies may move relative to one another.
 ///
 /// Each [JointFrame3d] anchor is local to its body. The frame's X axis is the
@@ -44,6 +72,10 @@ pub struct JointDesc3d {
     pub break_force: Option<f32>,
     /// Break when the peak angular reaction strictly exceeds this positive torque (N m).
     pub break_torque: Option<f32>,
+    /// Break when the peak linear or angular reaction impulse exceeds this threshold.
+    pub break_impulse: Option<f32>,
+    /// Compliance of unilateral limits, independent of structural joint softness.
+    pub limit_spring: Option<LimitSpring3d>,
     /// Positive frequencies configure a compliant user spring (retained in both Push and Relax).
     /// Zero selects the structural rigid constraint preset (60 Hz, damping ratio 2, quarter-cycle
     /// cap in Push and rigid velocity projection in Relax).
@@ -70,6 +102,8 @@ impl JointDesc3d {
             collide_connected: false,
             break_force: None,
             break_torque: None,
+            break_impulse: None,
+            limit_spring: None,
             extra_substeps: 0,
             extra_solver_iterations: 0,
             user_data: 0,
@@ -88,6 +122,16 @@ impl JointDesc3d {
     /// Set a positive angular failure threshold in newton metres.
     pub fn with_break_torque(mut self, torque: f32) -> Self {
         self.break_torque = Some(torque);
+        self
+    }
+    /// Set a positive reaction impulse threshold.
+    pub fn with_break_impulse(mut self, impulse: f32) -> Self {
+        self.break_impulse = Some(impulse);
+        self
+    }
+    /// Set the compliance of unilateral limit stops.
+    pub fn with_limit_spring(mut self, spring: LimitSpring3d) -> Self {
+        self.limit_spring = Some(spring);
         self
     }
     /// Couple shaft velocities so that omega_a + ratio * omega_b = 0.
@@ -242,13 +286,19 @@ impl JointDesc3d {
         Self::new(body_a, body_b, frame, JointKind3d::SwingTwist(settings))
     }
     pub(crate) fn breakable(&self) -> bool {
-        self.break_force.is_some() || self.break_torque.is_some()
+        self.break_force.is_some() || self.break_torque.is_some() || self.break_impulse.is_some()
     }
     pub(crate) fn validate(&mut self) -> Result<(), PhysicsError> {
         if self.body_a == self.body_b {
             return Err(PhysicsError::InvalidHandle);
         }
-        for threshold in [self.break_force, self.break_torque].into_iter().flatten() {
+        if let Some(spring) = self.limit_spring {
+            spring.validate()?;
+        }
+        for threshold in [self.break_force, self.break_torque, self.break_impulse]
+            .into_iter()
+            .flatten()
+        {
             finite(threshold.is_finite())?;
             check(threshold > 0.)?;
         }

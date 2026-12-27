@@ -193,6 +193,33 @@ impl<P: WorldPos3> World3dCore<P> {
         check(s.body_type() == BodyType::Dynamic && s.set_index != SET_DISABLED)?;
         Ok(s)
     }
+    /// Whether the body uses torque-free gyroscopic motion.
+    pub fn body_apply_gyroscopic_force(&self, id: BodyId) -> Option<bool> {
+        Some(self.s.sim(self.s.slot(id).ok()?).motion.gyro)
+    }
+    /// Enables or disables torque-free gyroscopic motion of a dynamic body.
+    pub fn set_body_apply_gyroscopic_force(&mut self, id: BodyId, enabled: bool) -> Res {
+        self.dynamic_slot(id)?;
+        let slot = self.movable(id)?;
+        self.s.sim_mut(slot).motion.gyro = enabled;
+        Ok(())
+    }
+    /// Additional linear and angular speed limits of a body.
+    pub fn body_velocity_limits(&self, id: BodyId) -> Option<(f32, f32)> {
+        let limits = self.s.sim(self.s.slot(id).ok()?).motion;
+        Some((limits.linear, limits.angular))
+    }
+    /// Sets finite, nonnegative linear and angular speed caps on a dynamic body.
+    pub fn set_body_velocity_limits(&mut self, id: BodyId, linear: f32, angular: f32) -> Res {
+        finite(linear.is_finite() && angular.is_finite())?;
+        check(linear >= 0. && angular >= 0.)?;
+        self.dynamic_slot(id)?;
+        let slot = self.movable(id)?;
+        let limits = &mut self.s.sim_mut(slot).motion;
+        limits.linear = flush_subnormal_f32(linear);
+        limits.angular = flush_subnormal_f32(angular);
+        Ok(())
+    }
     /// Set nonnegative Pade damping rates in inverse seconds.
     pub fn set_body_damping(&mut self, id: BodyId, linear: f32, angular: f32) -> Res {
         finite(linear.is_finite() && angular.is_finite())?;
@@ -289,17 +316,17 @@ impl<P: WorldPos3> World3dCore<P> {
         if slot.set_index >= FIRST_SLEEPING_SET {
             return Ok(());
         }
-        self.sleep_components()?;
-        let b = &mut self.broad;
-        let root = b.sleep_graph.island_of(id.index).ok_or(BAD)?;
-        b.members.clear();
-        b.sleep_graph.visit_bodies(root, |i| b.members.push(i));
+        let _ = self.refresh_islands()?;
+        let root = self.islands.island_of(id.index).ok_or(BAD)?;
+        self.broad.members.clear();
+        self.islands
+            .visit_bodies(root, |i| self.broad.members.push(i));
         check(
             !self
                 .s
                 .custom
                 .sleep_preventing_bodies()
-                .any(|b| self.broad.sleep_graph.island_of(b.index) == Some(root)),
+                .any(|b| self.islands.island_of(b.index) == Some(root)),
         )?;
         for k in 0..self.broad.members.len() {
             let i = self.broad.members[k];

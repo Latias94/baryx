@@ -10,7 +10,6 @@ const Z: Vec3 = Vec3::Z;
 fn config() -> SolverConfig {
     SolverConfig {
         substeps: 1,
-        contact_hertz: 0.,
         ..Default::default()
     }
 }
@@ -191,7 +190,19 @@ fn c1_p1_2_gravity_is_not_impact() {
     let (b, _) = add(&mut w, BodyDesc3d::dynamic_at(Y * 0.375), d);
     w.step(DT).unwrap();
     near(vel(&w, b).y, 0., 1e-5);
-    near(pos(&w, b).y, 0.375, 1e-5);
+    // Only the compliant share of gravity travels before the relaxation pass.
+    let cfg = w.config();
+    let soft = core::solver_sets::Softness::from_hertz_zeta_with_cap(
+        cfg.contact_hertz * cfg.static_hertz_multiplier,
+        cfg.contact_damping_ratio,
+        DT,
+        0.25,
+    );
+    near(
+        pos(&w, b).y,
+        0.375 - 12. * DT * DT * soft.impulse_scale,
+        1e-5,
+    );
 }
 #[test]
 fn c1_p1_3_pulley_pivot() {
@@ -399,8 +410,11 @@ fn c1_p2_1_restricted_gyro() {
         w.set_body_locked_axes(b, LockedAxes3d::LOCK_ANG_Z).unwrap();
         w.set_body_angular_velocity(b, X * 10.).unwrap();
         w.step(dt).unwrap();
-        near(spin(&w, b).y, 25. * dt, 1e-4);
-        assert_eq!(spin(&w, b).z, 0.);
+        let w1 = spin(&w, b);
+        let mid = (w1 + X * 10.) * 0.5;
+        near(w1.y, 0.25 * mid.x * mid.x * dt, 1e-5);
+        near(w1.x - 10., -0.25 * mid.x * mid.y * dt, 1e-5);
+        assert_eq!(w1.z, 0.);
     }
 }
 #[test]

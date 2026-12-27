@@ -117,3 +117,34 @@ fn box_warm_round_trip_and_unique_fallback() {
         }
     }
 }
+
+#[test]
+fn editing_a_body_does_not_rebuild_the_contact_index_on_future_ticks() {
+    let mut w = crate::World3d::new();
+    w.set_gravity(Vec3::ZERO).unwrap();
+    let shape = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+    for desc in [
+        BodyDesc3d::static_at(Vec3::ZERO),
+        BodyDesc3d::dynamic_at(Vec3::Y),
+    ] {
+        let body = w.create_body(desc).unwrap();
+        w.attach_shape(body, shape.clone()).unwrap();
+    }
+    let edited = w.create_body(BodyDesc3d::dynamic_at(Vec3::X * 8.)).unwrap();
+    w.attach_shape(edited, shape).unwrap();
+    w.step(0.01).unwrap();
+    assert!(w.s.contacts.len() > 0);
+    w.set_body_transform(edited, Vec3::X * 9., Quat::IDENTITY)
+        .unwrap();
+    assert!(w.broad.contact_index.valid);
+    for _ in 0..5 {
+        // A stable contact set can keep a valid index. Force the invalidation
+        // that compaction would perform and detect even a transient heads.fill.
+        w.broad.contact_index.reset();
+        w.broad.contact_index.heads[edited.index as usize] = 42;
+        w.step(0.01).unwrap();
+        assert_eq!(w.broad.contact_index.heads[edited.index as usize], 42);
+        assert!(w.s.contacts.len() > 0);
+        assert!(!w.broad.contact_index.valid);
+    }
+}

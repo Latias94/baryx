@@ -78,6 +78,14 @@ impl ArticulationTree {
         }
         Ok(())
     }
+    pub(crate) fn clear_wrenches(&mut self) {
+        if self.has_external_wrench() {
+            for link in Arc::make_mut(&mut self.links) {
+                link.wrench = SpatialVec6::default();
+            }
+        }
+        self.feedforward_tau.fill(Vec3::ZERO);
+    }
     pub(crate) fn zero_velocities(&mut self) {
         for s in &mut self.states {
             s.v = SpatialVec6::default();

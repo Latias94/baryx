@@ -84,7 +84,7 @@ impl Broad {
         reserve(&mut self.end_flags, pairs)?;
         reserve(&mut self.retiring, pairs)?;
         reserve(&mut self.transitions, pairs)?;
-        reserve(&mut self.wake_sets, pairs.min(256))?;
+        reserve(&mut self.wakes.sets, pairs.min(256))?;
         reserve(&mut self.mesh_cache_keys, pairs)?;
         reserve(&mut self.mesh_cache_scratch, pairs)?;
         Ok(n)
@@ -103,18 +103,18 @@ impl<P: WorldPos3> World3dCore<P> {
     fn preflight_detection(&mut self, filter: &dyn PureParallelContactFilter, limit: usize) -> Res {
         let s = &self.s;
         let b = &mut self.broad;
-        b.wake_sets.clear();
-        b.wake_pairs.clear();
-        for &id in &b.wake {
-            b.wake_sets.push(s.slot(id)?.set_index);
+        b.wakes.sets.clear();
+        b.wakes.pairs.clear();
+        for &id in &b.wakes.bodies {
+            b.wakes.sets.push(s.slot(id)?.set_index);
         }
-        b.wake_sets.sort_unstable();
-        b.wake_sets.dedup();
+        b.wakes.sets.sort_unstable();
+        b.wakes.sets.dedup();
         let tree = self.inactive.snapshot();
         let mode = s.config.simd_mode;
         let mut index = 0;
-        while index < b.wake_sets.len() {
-            let set = b.wake_sets[index];
+        while index < b.wakes.sets.len() {
+            let set = b.wakes.sets[index];
             index += 1;
             let slab = s.sets.sleeping_directory()[(set - FIRST_SLEEPING_SET) as usize]
                 .as_ref()
@@ -123,7 +123,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 if !s.ids.planes.is_empty() {
                     s.plane_pairs(
                         body,
-                        &mut b.wake_pairs,
+                        &mut b.wakes.pairs,
                         limit.saturating_sub(b.candidates.len()),
                     )?;
                 }
@@ -136,7 +136,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     }
                     let area = s.bounds(sh);
                     let mask = sh.data().filter;
-                    let start = b.wake_pairs.len();
+                    let start = b.wakes.pairs.len();
                     let mut visit = |i| {
                         let other = s.by_index(i);
                         if other.owner != body.id
@@ -144,8 +144,8 @@ impl<P: WorldPos3> World3dCore<P> {
                             && area.intersects(s.bounds(other))
                         {
                             let key = PairKey::new(id.index, i);
-                            if !b.wake_pairs.contains(&key) {
-                                b.wake_pairs.push(key);
+                            if !b.wakes.pairs.contains(&key) {
+                                b.wakes.pairs.push(key);
                             }
                         }
                     };
@@ -156,10 +156,10 @@ impl<P: WorldPos3> World3dCore<P> {
                         mode,
                         visit,
                     );
-                    if b.candidates.len() + b.wake_pairs.len() > limit {
+                    if b.candidates.len() + b.wakes.pairs.len() > limit {
                         return Err(PhysicsError::CapacityExceeded);
                     }
-                    for key in &b.wake_pairs[start..] {
+                    for key in &b.wakes.pairs[start..] {
                         b.preview.collide(
                             s,
                             ::core::slice::from_ref(key),
@@ -174,8 +174,8 @@ impl<P: WorldPos3> World3dCore<P> {
                         let (x, y) = key.shapes();
                         let owner = s.by_index(if x == id.index { y } else { x }).owner;
                         let other = s.slot(owner)?.set_index;
-                        if other >= FIRST_SLEEPING_SET && !b.wake_sets.contains(&other) {
-                            b.wake_sets.push(other);
+                        if other >= FIRST_SLEEPING_SET && !b.wakes.sets.contains(&other) {
+                            b.wakes.sets.push(other);
                         }
                     }
                 }
@@ -183,7 +183,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         let mut plan = ::core::mem::take(&mut self.pools.plan);
         plan.clear();
-        for &set in &b.wake_sets {
+        for &set in &b.wakes.sets {
             let slab = s.sets.sleeping_directory()[(set - FIRST_SLEEPING_SET) as usize]
                 .as_ref()
                 .ok_or(BAD)?;
@@ -200,6 +200,10 @@ impl<P: WorldPos3> World3dCore<P> {
         filter: &dyn PureParallelContactFilter,
         hooks: Option<&dyn PhysicsHooks3d>,
     ) -> Res {
+        #[cfg(feature = "articulation")]
+        if !self.s.trees.is_empty() {
+            self.preflight_trees(dt, true)?;
+        }
         self.broad.hook_cache.clear();
         let compacted = self.s.contacts.compact();
         if compacted {
@@ -366,7 +370,7 @@ impl<P: WorldPos3> World3dCore<P> {
             {
                 return Err(PhysicsError::CapacityExceeded);
             }
-            b.wake.clear();
+            b.wakes.bodies.clear();
             b.next.clear();
             let s = &mut self.s;
             b.sync_suppressed(&s.links);
@@ -524,21 +528,22 @@ impl<P: WorldPos3> World3dCore<P> {
                         for i in [x, y] {
                             let id = s.by_index(i).owner;
                             if s.slot(id)?.set_index >= FIRST_SLEEPING_SET {
-                                b.wake.push(id);
+                                b.wakes.bodies.push(id);
                             }
                         }
                     }
                 }
-                if !b.wake.is_empty() {
+                if !b.wakes.bodies.is_empty() {
                     self.profile.mark(2);
-                    b.wake.sort_unstable_by_key(|id| ::core::cmp::Reverse(*id));
-                    b.wake.dedup();
+                    b.wakes
+                        .bodies
+                        .sort_unstable_by_key(|id| ::core::cmp::Reverse(*id));
+                    b.wakes.bodies.dedup();
                     if self.limits.is_some() {
                         self.preflight_detection(filter, limit)?;
                     }
-                    while let Some(id) = self.broad.wake.pop() {
-                        self.wake_body(id)?;
-                    }
+                    self.broad.wakes.bodies.reverse();
+                    self.commit_wakes()?;
                     self.close_support_wakes()?;
                     continue;
                 }

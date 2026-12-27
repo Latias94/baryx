@@ -187,23 +187,15 @@ impl<P: WorldPos3> World3dCore<P> {
         reserve(&mut b.moved, shapes)?;
         reserve(&mut b.members, bodies)?;
         reserve(&mut b.sleep, bodies)?;
-        reserve(&mut b.sleep_nodes, bodies)?;
-        if b.sleep_nodes.is_empty() && bodies > 0 {
-            for i in 0..bodies as u32 {
-                b.sleep_graph.try_add_body(i, true)?;
-            }
-            for i in 0..bodies as u32 {
-                b.sleep_graph.remove_body(i);
-            }
-        }
         b.ccd.reserve(bodies, shapes)?;
         self.solver
             .reserve(bodies, pairs, self.s.config.simd_mode)?;
         self.solver
             .reserve_groups(bodies, pairs, self.s.config.simd_mode)?;
         reserve(&mut self.pools.freezing, bodies)?;
-        reserve(&mut b.wake, bodies)?;
-        reserve(&mut b.static_wakes, bodies)?;
+        reserve(&mut b.wakes.bodies, bodies)?;
+        #[cfg(feature = "articulation")]
+        reserve(&mut b.wakes.trees, self.s.trees.len())?;
         b.partition(pairs)?;
         b.next.reserve(pairs)?;
         self.s.contacts.reserve(pairs)?;
@@ -512,7 +504,9 @@ impl<P: WorldPos3> World3dCore<P> {
         self.broad.cold_changed = cold_changed;
         for i in 0..self.s.sets.awake_set.sims.len() {
             let b = self.s.sets.awake_set.sims[i];
-            self.islands.try_add_body(b.id.index, true)?;
+            if self.s.slot(b.id)?.body_type() == BodyType::Dynamic {
+                self.islands.try_add_body(b.id.index, true)?;
+            }
             let mut next = b.head;
             while let Some(id) = next {
                 let sh = self.s.shape(id)?;
@@ -722,6 +716,12 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
                 h.push_u32(b.steps);
                 h.push_u32(b.iters);
+                if b.motion != MotionLimits::default() {
+                    h.push_u32(u32::MAX);
+                    h.push_u32(u32::from(b.motion.gyro));
+                    h.push_f32(b.motion.linear)?;
+                    h.push_f32(b.motion.angular)?;
+                }
                 h.push_u32(b.target.is_some() as u32);
                 if let Some((p, q)) = b.target {
                     p.encode_canonical(&mut h)?;
@@ -849,6 +849,12 @@ fn constraints(h: &mut CanonicalHasher, contacts: &Contacts, links: &[Link]) -> 
             }
             for v in w.lambda {
                 h.push_f32(v)?;
+            }
+            if w.has_bounce_report() {
+                h.push_u32(u32::MAX);
+                for v in w.reported {
+                    h.push_f32(v)?;
+                }
             }
             h.push_f32(w.last_h)?;
         }

@@ -9,6 +9,8 @@ impl Joint {
             hertz: 0.0,
             zeta: 1.0,
             soft: Softness::RIGID,
+            limit_spring: None,
+            limit_softness: None,
             ra: Vec3::ZERO,
             rb: Vec3::ZERO,
             base: Vec3::ZERO,
@@ -87,6 +89,9 @@ impl Joint {
         } else {
             self.st_cache.valid = false;
         }
+        self.limit_softness = self
+            .limit_spring
+            .map(|s| Softness::from_hertz_zeta(s.hertz, s.damping_ratio, h));
         self.soft = if self.hertz == 0.0 {
             if matches!(
                 self.kind,
@@ -679,6 +684,7 @@ impl Joint {
                 };
                 let speed = n.dot(relative);
                 let mut speculative = false;
+                let mut unilateral = false;
                 let (error, lo, hi, target) = match axis {
                     JointAxis3d::Free => return,
                     JointAxis3d::Locked => (x, -f32::MAX, f32::MAX, 0.0),
@@ -698,11 +704,22 @@ impl Joint {
                                 0.0,
                             )
                         } else {
+                            unilateral = true;
                             let (lower, upper) = limit_gaps(x, min, max, angular);
                             let (lower, upper) = (lower * scale, upper * scale);
                             if lower >= 0. && upper <= 0. {
                                 if warm {
                                     *cache = 0.;
+                                    return;
+                                }
+                                if self.limit_softness.is_some() {
+                                    // Discharge an impulse already applied this substep.
+                                    let old = core::mem::take(cache);
+                                    if angular {
+                                        torque(a, b, n * -old);
+                                    } else {
+                                        apply(a, b, ra, rb, n * -old);
+                                    }
                                     return;
                                 }
                                 speculative = true;
@@ -742,6 +759,8 @@ impl Joint {
                     }
                     let c = if speculative || matches!(axis, JointAxis3d::Motorized(_)) {
                         Softness::RIGID
+                    } else if unilateral {
+                        self.limit_softness.unwrap_or(s)
                     } else {
                         s
                     };

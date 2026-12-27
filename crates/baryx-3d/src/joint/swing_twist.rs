@@ -102,6 +102,8 @@ impl Joint {
             self.angular = Vec3::ZERO;
         }
 
+        let limit = self.limit_softness.unwrap_or(s);
+        let compliant = self.limit_softness.is_some();
         // 2. Elliptical swing cone limit (stored in self.rows[0..2]).
         let ay_max = st.plane_half_cone_angle;
         let az_max = st.normal_half_cone_angle;
@@ -133,7 +135,8 @@ impl Joint {
                     &mut self.rows[1],
                     h,
                     warm,
-                    s,
+                    limit,
+                    compliant,
                 );
             }
         } else if z_locked {
@@ -154,7 +157,8 @@ impl Joint {
                     &mut self.rows[0],
                     h,
                     warm,
-                    s,
+                    limit,
+                    compliant,
                 );
             }
         } else if y_free && z_free {
@@ -198,8 +202,8 @@ impl Joint {
                         if den > 1e-20 && den.is_finite() {
                             let old = self.rows[0];
                             let v = axis.dot(b.state.ang_vel - a.state.ang_vel);
-                            let dp = -s.mass_scale * (v + s.bias_rate * err) / den
-                                - s.impulse_scale * old;
+                            let dp = -limit.mass_scale * (v + limit.bias_rate * err) / den
+                                - limit.impulse_scale * old;
                             let next = flush_subnormal_f32(min_f32(old + dp, 0.0));
                             self.rows[0] = next;
                             torque(a, b, axis * (next - old));
@@ -208,7 +212,7 @@ impl Joint {
                 }
             } else if warm {
                 self.rows[0] = 0.0;
-            } else if f > 1e-12 {
+            } else if f > 1e-12 && !compliant {
                 let gradient = Vec3::new(0.0, px / (a_el * a_el), py / (b_el * b_el));
                 let axis = twist_to_world.rotate(gradient).normalize_or_zero();
                 if axis != Vec3::ZERO {
@@ -280,7 +284,8 @@ impl Joint {
                     &mut self.rows[2],
                     h,
                     warm,
-                    s,
+                    limit,
+                    compliant,
                 );
             }
         }

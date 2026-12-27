@@ -391,7 +391,8 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
         let mut hit_count = z;
         let mut max_speed = z;
         let mut any_hit = z.gt(one);
-        for k in 0..count {
+        let mut hit_points = [z.gt(one); 4];
+        for (k, hit_point) in hit_points.iter_mut().enumerate().take(count) {
             let live = c.count.read(s).gt(X::splat(s, k as f32));
             let (x, y) = c.points[k].arms(s);
             let vn = n.dot(a.rel_vel(b, x, y));
@@ -405,6 +406,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
                     s.mask_and(impact.gt(thresh), s.mask_not((g + vn * h).gt(z))),
                 ),
             );
+            *hit_point = closing;
             any_hit = s.mask_or(any_hit, closing);
             let w = one.when(closing, z);
             sum_ra = sum_ra + x * w;
@@ -429,6 +431,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
         }
         let dp = (avg_speed / k_eff.when(valid, one)).when(valid, z).flush();
         a.impulse_pair_masked(b, avg_ra, avg_rb, n * dp, valid);
+        let shares = hit_points.map(|hit| (dp * inv_n).when(hit, z).lanes::<W>());
         let dp_l = dp.lanes::<W>();
         let arm_l = avg_arm.lanes::<W>();
         let spd_l = max_speed.lanes::<W>();
@@ -441,6 +444,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
                 continue;
             }
             let total_prop = flush_subnormal_f32(cold_mut.propagate_lambda.0[i] + dp_l[i]);
+            cold_mut.bounced[i] = true;
             cold_mut.propagate_lambda.0[i] = total_prop;
             cold_mut.propagate_twist_load.0[i] =
                 flush_subnormal_f32(cold_mut.propagate_twist_load.0[i] + dp_l[i] * arm_l[i]);
@@ -448,7 +452,8 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
             if c.any_measure {
                 cold_mut.approach.0[i] = max_f32(cold_mut.approach.0[i], spd_l[i]);
             }
-            for k in 0..count {
+            for (k, share) in shares.iter().enumerate().take(count) {
+                c.points[k].extra_load.0[i] += share[i];
                 cold_mut.incoming[k].0[i] = 0.0;
                 c.points[k].lambda.0[i] = 0.0;
             }
@@ -486,9 +491,11 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
                 return;
             }
             let e = one + cold.restitution.read(s);
-            let bounced = a.finish_impulse(b, n, sum, ta, tb, e, any_eligible);
+            let (bounced, delta) = a.finish_impulse(b, n, sum, ta, tb, e, any_eligible);
             if s.any_true(bounced) {
                 let bounced_l = one.when(bounced, z).lanes::<W>();
+                let multipliers = (one + delta).lanes::<W>();
+                let loads = (sum + sum * delta).lanes::<W>();
                 let Some(cold) = c.cold.as_deref_mut() else {
                     return;
                 };
@@ -496,10 +503,13 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
                     if !active[i] || bounced_l[i] == 0.0 {
                         continue;
                     }
+                    cold.bounced[i] = true;
+                    c.peak.0[i] = max_f32(c.peak.0[i], loads[i]);
                     let mut remaining_load = 0.0;
                     for k in 0..count {
                         if cold.incoming[k].0[i] > cfg.restitution_threshold {
                             cold.incoming[k].0[i] = 0.0;
+                            c.points[k].extra_load.0[i] += c.points[k].lambda.0[i] * multipliers[i];
                             c.points[k].lambda.0[i] = 0.0;
                         } else {
                             remaining_load += c.points[k].lambda.0[i];
@@ -519,6 +529,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
         }
         // Pass 1 (iter == 1): pure inelastic non-penetration propagation so resting
         // lower contacts pushed down by an upper rebound never end the substep with v_n < 0.
+        let mut projected = [z; 4];
         let (da, db, translation) = if pose {
             (a.rotate_inv(n), A::rotate_b(b, n), n.dot(a.sub_p(b.p)))
         } else {
@@ -562,6 +573,10 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
             if s.any_true(hit) {
                 let dp = (-speed / k.when(hit, one)).when(hit, z);
                 a.impulse_pair_masked(b, ra, rb, n * dp, hit);
+                let share = dp / c.count.read(s).max(one);
+                for (k, load) in projected.iter_mut().take(count).enumerate() {
+                    *load = share.when(c.count.read(s).gt(X::splat(s, k as f32)), z);
+                }
             }
         }
         let all_balanced =
@@ -600,6 +615,8 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
                             let u = l0.when(block, z);
                             let v = l1.when(block, z);
                             a.impulse_block(b, n * (u + v), x0 * u + x1 * v, y0 * u + y1 * v, n);
+                            projected[k] = projected[k] + u;
+                            projected[k + 1] = projected[k + 1] + v;
                         }
                     }
                 }
@@ -613,7 +630,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
                 s.mask_and(c.count.read(s).gt(z), s.mask_not(balanced))
             };
             if !c.has_paired || s.any_true(point_mask) {
-                for k in 0..count {
+                for (k, projection) in projected.iter_mut().enumerate().take(count) {
                     let (x, y) = c.points[k].arms(s);
                     let d = gap.at(x, y);
                     let v_rel = n.dot(a.rel_vel(b, x, y));
@@ -626,8 +643,23 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
                     if s.any_true(hit) {
                         let dp = (-(m * v_rel)).max(z).when(hit, z).flush();
                         a.impulse_pair_masked(b, x, y, n * dp, hit);
+                        *projection = *projection + dp;
                     }
                 }
+            }
+        }
+        if projected.iter().any(|p| s.any_true(p.gt(z))) {
+            let projected = projected.map(|p| p.lanes::<W>());
+            for (i, &enabled) in active.iter().enumerate() {
+                if !enabled {
+                    continue;
+                }
+                let mut load = 0.;
+                for (point, projection) in c.points.iter_mut().zip(&projected).take(count) {
+                    point.extra_load.0[i] += projection[i];
+                    load += point.lambda.0[i] + point.extra_load.0[i];
+                }
+                c.peak.0[i] = max_f32(c.peak.0[i], load);
             }
         }
         // Clear propagated-bounce-only friction warm cache after Relax so velocities retain the

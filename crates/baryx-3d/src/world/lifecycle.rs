@@ -19,6 +19,7 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Validate and apply solver settings.
     pub fn set_config(&mut self, c: SolverConfig) -> Res {
         c.validate()?;
+        check(c.contact_hertz > 0.)?;
         if self.limits.is_some() && self.s.config.speculative_distance != c.speculative_distance {
             for i in 0..self.s.ids.shape.high_water_mark() {
                 let sh = self.s.by_index(i as u32);
@@ -49,8 +50,6 @@ impl<P: WorldPos3> World3dCore<P> {
             for body in &mut self.s.sets.awake_set.sims {
                 body.sleep = 0.;
             }
-            #[cfg(feature = "articulation")]
-            self.s.trees.wake_all();
             self.s.gravity = v;
         }
         Ok(())

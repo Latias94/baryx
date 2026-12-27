@@ -115,6 +115,10 @@ impl<P: WorldPos3 + 'static> Clone for VehicleConstraint<P> {
     }
 }
 impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
+    fn quarantine_on_solver_error(&self) -> bool {
+        true
+    }
+
     fn row_count(&self) -> usize {
         self.base() + BODY_ROWS
     }

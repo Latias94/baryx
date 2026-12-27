@@ -36,10 +36,15 @@ impl<'a> Instance<'a> {
             },
         })
     }
-    fn body<P: WorldPos3>(s: &'a State<P>, sh: &'a ShapeSlot3d, slot: BodySlot, origin: P) -> Self {
+    fn body<P: WorldPos3>(
+        s: &RigidBodies<'a, P>,
+        sh: &'a ShapeSlot3d,
+        slot: BodySlot,
+        state: BodyState3d,
+        origin: P,
+    ) -> Self {
         let mut sim = *s.sim(slot);
         let base_rot = sim.rotation;
-        let state = s.trees.body_state(s, slot, sh.owner);
         let center = sim.com().sub_to_f32(origin) + state.delta_pos;
         sim.rotation = state.delta_rot * sim.rotation;
         let d = sh.data();
@@ -352,18 +357,75 @@ impl Patches<'_> {
         Ok(())
     }
 }
-impl<P: WorldPos3> Trees<P> {
-    fn body_state(&self, s: &State<P>, slot: BodySlot, id: BodyId) -> BodyState3d {
-        if slot.set_index >= FIRST_SLEEPING_SET
-            && let Some(item) = self.late.iter().find(|x| x.0 == id)
-        {
-            return item.1;
+pub(in crate::world) struct RigidBodies<'a, P> {
+    pub config: SolverConfig,
+    pub ids: &'a Ids,
+    pub slots: &'a PagedCowVec<BodySlot, 256>,
+    pub shapes: &'a PagedCowVec<ShapeSlot3d, 256>,
+    pub sims: &'a [BodySim3d<P>],
+    pub sleeping: &'a SleepingDirectory<SleepingIslandSlab3d<P>>,
+    pub cold: &'a Sets<P>,
+    pub chunks: &'a Chunks,
+    pub materials: &'a [(u16, PhysicsMaterial3d)],
+}
+impl<'a, P: WorldPos3> RigidBodies<'a, P> {
+    fn from_state(s: &'a State<P>) -> Self {
+        Self {
+            config: s.config,
+            ids: &s.ids,
+            slots: &s.slots,
+            shapes: &s.shapes,
+            sims: &s.sets.awake_set.sims,
+            sleeping: s.sets.sleeping_directory(),
+            cold: &s.cold,
+            chunks: &s.chunks,
+            materials: &s.materials,
         }
-        s.state(slot)
     }
+    fn slot(&self, id: BodyId) -> Res<BodySlot> {
+        if !self.ids.body.is_valid(id.index, id.generation) {
+            return Err(BAD);
+        }
+        self.slots.get(id.index as usize).copied().ok_or(BAD)
+    }
+    fn shape(&self, id: ShapeId) -> Res<&'a ShapeSlot3d> {
+        self.shapes
+            .get(id.index as usize)
+            .filter(|s| s.id == id && !id.is_null())
+            .ok_or(BAD)
+    }
+    fn sim(&self, slot: BodySlot) -> &'a BodySim3d<P> {
+        let i = slot.local_index as usize;
+        match slot.set_index {
+            SET_AWAKE => &self.sims[i],
+            SET_STATIC => &self.cold.static_set.sims[i],
+            SET_DISABLED => &self.cold.disabled_set.sims[i],
+            k => {
+                &self.sleeping[(k - FIRST_SLEEPING_SET) as usize]
+                    .as_ref()
+                    .expect("live island")
+                    .bodies[i]
+            }
+        }
+    }
+}
+impl<P: WorldPos3> Trees<P> {
+    fn body_state(&self, awake_states: &[BodyState3d], slot: BodySlot, id: BodyId) -> BodyState3d {
+        match slot.set_index {
+            SET_AWAKE => awake_states[slot.local_index as usize],
+            FIRST_SLEEPING_SET.. => self
+                .late
+                .iter()
+                .find(|x| x.0 == id)
+                .map_or_else(BodyState3d::default, |x| x.1),
+            _ => BodyState3d::default(),
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
     fn gather(
         &self,
-        s: &State<P>,
+        s: &RigidBodies<'_, P>,
+        awake_states: &[BodyState3d],
         awake_bvh: &DynamicBvh4_3d,
         inactive_bvh: &DynamicBvh4_3d,
         broad: &mut LinkBounds,
@@ -390,7 +452,7 @@ impl<P: WorldPos3> Trees<P> {
         let mut awake_trees = 0usize;
         let mut any_self_collision = false;
         for (i, e) in self.entries.iter().enumerate() {
-            if e.sleeping != check_support || e.shapes.is_empty() {
+            if e.quarantined || e.sleeping != check_support || e.shapes.is_empty() {
                 continue;
             }
             awake_trees += 1;
@@ -418,9 +480,8 @@ impl<P: WorldPos3> Trees<P> {
         if active_leaves == 0 {
             return Ok(());
         }
-        let need_link_bvh = awake_trees > 1
-            || any_self_collision
-            || (!step_zero && !s.sets.awake_set.sims.is_empty());
+        let need_link_bvh =
+            awake_trees > 1 || any_self_collision || (!step_zero && !s.sims.is_empty());
         if need_link_bvh {
             broad
                 .bvh
@@ -452,7 +513,7 @@ impl<P: WorldPos3> Trees<P> {
                 if cap_err.is_some() {
                     return;
                 }
-                let sh = s.by_index(sh_idx);
+                let sh = s.shapes.get(sh_idx as usize).expect("live proxy");
                 if sh.id.is_null() || sh.data().is_sensor || !leaf.filter.matches(sh.data().filter)
                 {
                     return;
@@ -492,7 +553,7 @@ impl<P: WorldPos3> Trees<P> {
         // Mid-tick (step > 0): awake rigid bodies have solver deltas relative to tick-start BVH.
         // Visit only the awake rigid set (never static/sleeping bodies) against the link BVH.
         if !step_zero {
-            for b in &s.sets.awake_set.sims {
+            for b in s.sims {
                 let slot = s.slot(b.id)?;
                 if slot.set_index == SET_DISABLED {
                     continue;
@@ -508,7 +569,14 @@ impl<P: WorldPos3> Trees<P> {
                         continue;
                     }
                     let origin = s.sim(slot).position;
-                    let pose = Instance::body(s, sh, slot, origin).pose;
+                    let pose = Instance::body(
+                        s,
+                        sh,
+                        slot,
+                        self.body_state(awake_states, slot, sh.owner),
+                        origin,
+                    )
+                    .pose;
                     let bounds = origin.conservative_world_aabb(sh.data().shape.compute_aabb(pose));
                     broad.collect(
                         &self.entries,
@@ -563,7 +631,16 @@ impl<P: WorldPos3> Trees<P> {
                 }
                 Other::Body(id) => {
                     let sh = s.shape(id)?;
-                    Instance::body(s, sh, s.slot(sh.owner)?, e.origin)
+                    {
+                        let slot = s.slot(sh.owner)?;
+                        Instance::body(
+                            s,
+                            sh,
+                            slot,
+                            self.body_state(awake_states, slot, sh.owner),
+                            e.origin,
+                        )
+                    }
                 }
             };
             let area = a.desc.shape.compute_aabb(a.pose);
@@ -578,6 +655,14 @@ impl<P: WorldPos3> Trees<P> {
         }
     }
     pub(in crate::world) fn pair_overlaps(&self, s: &State<P>, ids: [ShapeId; 2]) -> Res<bool> {
+        self.pair_overlaps_with(&RigidBodies::from_state(s), &s.sets.awake_set.states, ids)
+    }
+    fn pair_overlaps_with(
+        &self,
+        s: &RigidBodies<'_, P>,
+        awake_states: &[BodyState3d],
+        ids: [ShapeId; 2],
+    ) -> Res<bool> {
         let mut parts = [None; 2];
         let origin = self
             .entries
@@ -592,7 +677,13 @@ impl<P: WorldPos3> Trees<P> {
                 if slot.set_index == SET_DISABLED {
                     return Ok(false);
                 }
-                *part = Some(Instance::body(s, sh, slot, origin));
+                *part = Some(Instance::body(
+                    s,
+                    sh,
+                    slot,
+                    self.body_state(awake_states, slot, sh.owner),
+                    origin,
+                ));
             } else {
                 for (i, e) in self.entries.iter().enumerate() {
                     if let Some(c) = e.shapes.iter().find(|c| c.id == id) {
@@ -618,26 +709,14 @@ impl<P: WorldPos3> Trees<P> {
 }
 impl<P: WorldPos3> State<P> {
     pub(in crate::world) fn refresh_link_passage(&mut self) -> Res {
-        for i in (0..self.passage.links.len()).rev() {
-            let (platform, id) = self.passage.links[i];
-            let e = self.trees.get(id.0)?;
-            let mut overlap = false;
-            for c in e.shapes.iter().filter(|c| c.link == id.1) {
-                if self.trees.pair_overlaps(self, [platform, c.id])? {
-                    overlap = true;
-                    break;
-                }
-            }
-            if !overlap {
-                self.passage.links.remove(i);
-            }
-        }
-        while let Some(key) = self.passage.requested_links.pop() {
-            if let Err(i) = self.passage.links.binary_search(&key) {
-                self.passage.links.insert(i, key);
-            }
-        }
-        Ok(())
+        let mut passage = ::core::mem::take(&mut self.passage);
+        let result = self.trees.refresh_link_passage(
+            &RigidBodies::from_state(self),
+            &self.sets.awake_set.states,
+            &mut passage,
+        );
+        self.passage = passage;
+        result
     }
     pub(in crate::world) fn tree_rows_with_bvh(
         &mut self,
@@ -646,23 +725,84 @@ impl<P: WorldPos3> State<P> {
         policy: Policy<'_>,
         step_zero: bool,
     ) -> Res {
-        let mut rows = ::core::mem::take(&mut self.trees.rows);
+        let rigid = RigidBodies {
+            config: self.config,
+            ids: &self.ids,
+            slots: &self.slots,
+            shapes: &self.shapes,
+            sims: &self.sets.awake_set.sims,
+            sleeping: self.sets.sleeping_directory(),
+            cold: &self.cold,
+            chunks: &self.chunks,
+            materials: &self.materials,
+        };
+        self.trees.tree_rows_with_bvh(
+            &rigid,
+            &self.sets.awake_set.states,
+            &mut self.passage,
+            awake_bvh,
+            inactive_bvh,
+            policy,
+            step_zero,
+        )
+    }
+}
+impl<P: WorldPos3> Trees<P> {
+    pub(in crate::world) fn refresh_link_passage(
+        &self,
+        rigid: &RigidBodies<'_, P>,
+        awake_states: &[BodyState3d],
+        passage: &mut hooks::Passage,
+    ) -> Res {
+        for i in (0..passage.links.len()).rev() {
+            let (platform, id) = passage.links[i];
+            let e = self.get(id.0)?;
+            let mut overlap = false;
+            for c in e.shapes.iter().filter(|c| c.link == id.1) {
+                if self.pair_overlaps_with(rigid, awake_states, [platform, c.id])? {
+                    overlap = true;
+                    break;
+                }
+            }
+            if !overlap {
+                passage.links.remove(i);
+            }
+        }
+        while let Some(key) = passage.requested_links.pop() {
+            if let Err(i) = passage.links.binary_search(&key) {
+                passage.links.insert(i, key);
+            }
+        }
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::world) fn tree_rows_with_bvh(
+        &mut self,
+        rigid: &RigidBodies<'_, P>,
+        awake_states: &[BodyState3d],
+        passage: &mut hooks::Passage,
+        awake_bvh: &DynamicBvh4_3d,
+        inactive_bvh: &DynamicBvh4_3d,
+        policy: Policy<'_>,
+        step_zero: bool,
+    ) -> Res {
+        let mut rows = ::core::mem::take(&mut self.rows);
         rows.clear();
-        let mut passage = ::core::mem::take(&mut self.passage);
-        let mut bounds = self.trees.bounds.take().unwrap_or_default();
+        let mut bounds = self.bounds.take().unwrap_or_default();
         let mut edits = ::core::mem::take(&mut bounds.edits);
         let mut patches = Patches {
             policy,
-            cfg: self.config,
+            cfg: rigid.config,
             rows: &mut rows,
-            passage: &mut passage,
+            passage,
             pairs: 0,
             edits: &mut edits,
-            materials: &self.materials,
+            materials: rigid.materials,
             origin: DVec3::ZERO,
         };
-        let result = self.trees.gather(
-            self,
+        let result = self.gather(
+            rigid,
+            awake_states,
             awake_bvh,
             inactive_bvh,
             &mut bounds,
@@ -675,12 +815,11 @@ impl<P: WorldPos3> State<P> {
         );
         let pairs_emitted = patches.pairs;
         bounds.edits = edits;
-        self.trees.bounds = Some(bounds);
-        self.passage = passage;
+        self.bounds = Some(bounds);
         rows.sort_unstable_by_key(|r| r.cache.key);
-        self.trees.rows = rows;
-        self.trees.rows_ready = step_zero && result.is_ok();
-        self.trees.pairs_emitted = pairs_emitted;
+        self.rows = rows;
+        self.rows_ready = step_zero && result.is_ok();
+        self.pairs_emitted = pairs_emitted;
         result
     }
 }
@@ -712,7 +851,8 @@ impl<P: WorldPos3> World3dCore<P> {
             edits: &mut edits,
         };
         let result = s.trees.gather(
-            s,
+            &RigidBodies::from_state(s),
+            &s.sets.awake_set.states,
             &self.awake,
             &self.inactive,
             &mut bounds,
@@ -765,7 +905,7 @@ impl<P: WorldPos3> World3dCore<P> {
         // 1. Wake any sleeping tree if sleeping is disabled, external wrench exists,
         //    or an awake rigid body / awake tree overlaps its cached AABB.
         if !self.s.config.enable_sleeping {
-            self.s.trees.wake_all();
+            self.wake_all()?;
         } else {
             self.check_sleeping_supports(Policy {
                 filter,
@@ -773,11 +913,19 @@ impl<P: WorldPos3> World3dCore<P> {
                 combiners: self.combiners,
                 pairs: usize::MAX,
             })?;
+            self.broad.wakes.clear();
             let awake_snap = self.awake.snapshot();
             // Refresh AABBs for awake trees so we can test sleeping-tree overlap accurately.
             for e in &mut self.s.trees.entries {
-                if !e.sleeping {
-                    e.refresh_aabb(pad)?;
+                if !e.sleeping
+                    && !e.quarantined
+                    && let Err(error) = e.refresh_aabb(pad)
+                {
+                    if !coupling::numerical_tree_error(error) {
+                        return Err(error);
+                    }
+                    e.tree.checkpoint_step();
+                    e.quarantine(&mut self.events);
                 }
             }
             for i in 0..self.s.trees.entries.len() {
@@ -785,52 +933,92 @@ impl<P: WorldPos3> World3dCore<P> {
                     continue;
                 }
                 if self.s.trees.entries[i].tree.has_external_wrench() {
-                    self.s.trees.entries[i].wake();
+                    self.broad.wakes.trees.push(i);
                     continue;
                 }
                 let aabb = self.s.trees.entries[i].cached_aabb;
                 if !aabb.intersects(aabb) {
                     continue;
                 }
+                let sleeper = &self.s.trees.entries[i];
                 let mut touched = false;
-                awake_snap.query_aabb_with(aabb, CollisionFilter::ALL, mode, |sh_idx| {
-                    if touched {
-                        return;
+                for collider in sleeper.shapes.iter() {
+                    if collider.desc.is_sensor || collider.desc.shape.is_empty() {
+                        continue;
                     }
-                    let sh = self.s.by_index(sh_idx);
-                    if !sh.id.is_null() && !sh.data().is_sensor {
-                        touched = true;
-                    }
-                });
-                if !touched {
-                    for (j, other) in self.s.trees.entries.iter().enumerate() {
-                        if i != j && !other.sleeping && aabb.intersects(other.cached_aabb) {
-                            touched = true;
-                            break;
+                    let area = sleeper.collider_bounds(collider, pad)?;
+                    let accepts = |shape: ShapeId, body: BodyId, desc: &ShapeDesc3d| {
+                        if desc.is_sensor || !collider.desc.filter.matches(desc.filter) {
+                            return false;
                         }
+                        let a = (collider.id, sleeper.id.body(), collider.desc.user_data);
+                        let b = (shape, body, desc.user_data);
+                        let (a, b) = if a.0 < b.0 { (a, b) } else { (b, a) };
+                        filter.should_collide(a.0, a.1, a.2, b.0, b.1, b.2)
+                    };
+                    awake_snap.query_aabb_with(area, collider.desc.filter, mode, |sh_idx| {
+                        if !touched {
+                            let sh = self.s.by_index(sh_idx);
+                            touched = !sh.id.is_null()
+                                && self.s.bounds(sh).intersects(area)
+                                && accepts(sh.id, sh.owner, sh.data());
+                        }
+                    });
+                    touched = touched
+                        || self.s.trees.entries.iter().any(|other| {
+                            !other.sleeping
+                                && !other.quarantined
+                                && area.intersects(other.cached_aabb)
+                                && other.shapes.iter().any(|c| {
+                                    accepts(c.id, other.id.body(), &c.desc)
+                                        && other
+                                            .collider_bounds(c, pad)
+                                            .is_ok_and(|b| area.intersects(b))
+                                })
+                        });
+                    if touched {
+                        break;
                     }
                 }
                 if touched {
-                    self.s.trees.entries[i].wake();
+                    self.broad.wakes.trees.push(i);
                 }
             }
+            self.commit_wakes()?;
         }
         // 2. Sweep moving awake tree links against sleeping rigid bodies BEFORE rigid narrowphase.
         if !self.s.config.enable_dynamic_ccd || self.s.sets.sleeping_directory().is_empty() {
             return Ok(());
         }
-        self.broad.clear_wakes();
+        self.broad.wakes.clear();
         let inactive_snap = self.inactive.snapshot();
         let mut error: Option<PhysicsError> = None;
         let expand = Vec3::splat(pad);
-        for e in &self.s.trees.entries {
-            if e.sleeping || e.shapes.is_empty() {
+        for index in 0..self.s.trees.entries.len() {
+            let e = &self.s.trees.entries[index];
+            if e.sleeping || e.quarantined || e.shapes.is_empty() {
                 continue;
             }
             for c in e.shapes.iter() {
-                let v = e.tree.link_velocity(c.link)?;
-                let d = v.linear * dt;
-                let spin = v.angular * dt;
+                if c.desc.is_sensor || c.desc.shape.is_empty() {
+                    continue;
+                }
+                let motion = e.tree.link_velocity(c.link).and_then(|v| {
+                    let d = v.linear * dt;
+                    let spin = v.angular * dt;
+                    finite(d.is_finite() && spin.is_finite())?;
+                    Ok((d, spin))
+                });
+                let (d, spin) = match motion {
+                    Ok(motion) => motion,
+                    Err(error) if coupling::numerical_tree_error(error) => {
+                        let entry = &mut self.s.trees.entries[index];
+                        entry.tree.checkpoint_step();
+                        entry.quarantine(&mut self.events);
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                };
                 if d == Vec3::ZERO && spin == Vec3::ZERO {
                     continue;
                 }
@@ -960,14 +1148,14 @@ impl<P: WorldPos3> World3dCore<P> {
                             return;
                         }
                     }
-                    self.broad.static_wakes.push(other.owner);
+                    self.broad.wakes.bodies.push(other.owner);
                 });
                 if let Some(err) = error {
                     return Err(err);
                 }
             }
         }
-        self.plan_wakes()?;
+        self.preflight_wakes()?;
         self.commit_wakes()
     }
     /// Ignore this platform until the last collider of the link separates.

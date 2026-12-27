@@ -810,6 +810,10 @@ impl CableConstraint {
     }
 }
 impl UserConstraint3d for CableConstraint {
+    fn quarantine_on_solver_error(&self) -> bool {
+        true
+    }
+
     fn dynamic_support_bodies(&self, out: &mut Vec<BodyId>) {
         if !self.winch.broken {
             for guide in self.frame.active() {

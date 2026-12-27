@@ -239,7 +239,7 @@ fn liftoff_retracts_friction_before_integrating_the_pose() {
             "{warm} {v:?} {omega:?} {angle}"
         );
         let patch = w.contact_impulse(ground, sh, 0).unwrap();
-        assert_eq!((patch.load, patch.twist), (0., 0.));
+        assert_eq!((patch.load, patch.twist), (10., 0.));
         assert!(w.events().contacts.iter().any(
             |e| matches!(e.kind, ContactEventKind::Hit { approach_speed, .. } if approach_speed > 4.99)
         ));

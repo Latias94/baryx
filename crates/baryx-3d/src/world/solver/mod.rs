@@ -17,10 +17,11 @@ mod step;
 mod tests;
 
 pub(super) use contact::{conveyor_axis, meets_hit_event_threshold};
-#[cfg(feature = "articulation")]
-pub(super) use integrate::integrate_rotation;
 pub(super) use integrate::target_velocity;
+#[cfg(feature = "articulation")]
+pub(super) use integrate::{Budget, integrate_rotation};
 pub(super) use simd_ops::Pass;
+pub(super) use step::kinematic_index;
 
 use batch::Stage;
 use batch::*;
@@ -68,6 +69,7 @@ struct Topology {
     extra_budget_joints: Vec<(BodyId, BodyId, u32, u32)>,
     extra_budget_bodies: Vec<(BodyId, u32, u32)>,
     unique_islands: Vec<u32>,
+    kinematic_budgets: Vec<(u32, u32)>,
     islands_cached: bool,
     pub(in crate::world) has_phase_joints: bool,
 }

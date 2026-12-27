@@ -17,12 +17,20 @@ pub(super) struct Warm {
     pub anchors: [[Vec3; 2]; 4],
     pub count: usize,
     pub lambda: [f32; 4],
+    pub reported: [f32; 4],
+    pub bounced: bool,
     pub slide: Vec3,
     pub roll: Vec3,
     pub spin: f32,
     pub last_h: f32,
 }
 impl Warm {
+    // Ordinary projection impulses are transient output. Only a bounce clears
+    // the supporting warm load and needs an independent wire record.
+    pub(super) fn has_bounce_report(&self) -> bool {
+        self.bounced && self.lambda != self.reported
+    }
+
     // Populate only live witnesses. The rest of a fresh cache stays zero
     // even if geometry used the tail as scratch during clipping.
     fn set_geometry(&mut self, m: &Manifold3d) {
@@ -228,7 +236,7 @@ impl Contacts {
     pub(super) fn len(&self) -> usize {
         self.pairs.len() - self.retired
     }
-    pub(super) fn live_pairs(&self) -> impl Iterator<Item = &Pair> {
+    pub(super) fn live_pairs(&self) -> impl Iterator<Item = &Pair> + Clone {
         self.pairs.iter().filter(|p| p.is_live())
     }
     fn compact(&mut self) -> bool {
@@ -344,6 +352,8 @@ impl Contacts {
             if self.pairs[i].bodies.contains(&owner) {
                 for w in self.warm_mut(i) {
                     w.lambda.fill(0.);
+                    w.reported.fill(0.);
+                    w.bounced = false;
                     w.slide = Vec3::ZERO;
                     w.roll = Vec3::ZERO;
                     w.spin = 0.;
@@ -412,7 +422,6 @@ pub(super) struct ContactIndex {
     heads: Vec<usize>,
     previous: Vec<[usize; 2]>,
     valid: bool,
-    used_by_edits: bool,
 }
 impl ContactIndex {
     pub(super) fn reset(&mut self) {
@@ -496,11 +505,18 @@ impl Default for LinkOrder {
 }
 
 #[derive(Default)]
+pub(super) struct WakeQueue {
+    pub bodies: Vec<BodyId>,
+    sets: Vec<u32>,
+    pairs: Vec<PairKey>,
+    #[cfg(feature = "articulation")]
+    pub trees: Vec<usize>,
+}
+
+#[derive(Default)]
 pub(super) struct Broad {
     pub link_order: LinkOrder,
     pub contact_index: ContactIndex,
-    pub sleep_graph: PersistentIslandGraph,
-    pub sleep_nodes: Vec<u32>,
     retiring: Vec<usize>,
     pub ccd: CcdScratch,
     seam_entries: Vec<SeamEntry>,
@@ -522,13 +538,8 @@ pub(super) struct Broad {
     pub deferred_stage_moves: bool,
     pub next: Contacts,
     transitions: Vec<bool>,
-    pub wake: Vec<BodyId>,
-    wake_sets: Vec<u32>,
-    wake_pairs: Vec<PairKey>,
+    pub wakes: WakeQueue,
     preview: NarrowBlock,
-    pub static_wakes: Vec<BodyId>,
-    #[cfg(feature = "articulation")]
-    pub tree_wakes: Vec<usize>,
     pub supports: Vec<Vec<BodyId>>,
     pub members: Vec<u32>,
     pub sleep: Vec<u32>,
@@ -594,8 +605,8 @@ impl<P: WorldPos3> World3dCore<P> {
         let w = c.warm(p).get(patch)?;
         Some(ContactImpulse3d {
             normal: w.normal,
-            load: w.lambda.iter().sum(),
-            point_loads: w.lambda,
+            load: w.reported.iter().sum(),
+            point_loads: w.reported,
             friction: w.slide,
             rolling: w.roll,
             twist: w.spin,

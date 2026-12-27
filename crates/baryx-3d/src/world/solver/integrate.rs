@@ -1,38 +1,9 @@
 use super::*;
 
-pub(super) const MAX_LINEAR_SPEED_3D: f32 = 400.0;
-pub(super) const MAX_BULLET_LINEAR_SPEED_3D: f32 = 5000.0;
-pub(super) const QUARANTINE_VELOCITY_LIMIT: f32 = 1e15;
-
-#[inline(always)]
-pub(super) fn clamp_vec3_speed(v: Vec3, max_speed: f32) -> Vec3 {
-    if !v.is_finite() {
-        return v;
-    }
-    let m = max_f32(abs_f32(v.x), max_f32(abs_f32(v.y), abs_f32(v.z)));
-    // Leave extreme velocities above QUARANTINE_VELOCITY_LIMIT untouched so the
-    // quarantine firewall catches numerical overflow bombs, while rescaling via
-    // infinity-norm so clamping never overflows intermediate squares.
-    if m <= max_speed * 0.577_350_26 || m > QUARANTINE_VELOCITY_LIMIT {
-        return v;
-    }
-    let inv_m = 1.0 / m;
-    let sx = v.x * inv_m;
-    let sy = v.y * inv_m;
-    let sz = v.z * inv_m;
-    let norm = sqrt_f32(sx * sx + sy * sy + sz * sz);
-    if m * norm > max_speed {
-        let scale = max_speed / norm;
-        Vec3::new(sx * scale, sy * scale, sz * scale).flush_subnormal()
-    } else {
-        v
-    }
-}
-
 #[derive(Clone, Copy, Default)]
-pub(super) struct Budget {
+pub(in crate::world) struct Budget {
     pub(super) h: f32,
-    pub(super) steps: u32,
+    pub(in crate::world) steps: u32,
     pub(super) iters: u32,
     pub(super) linear: Vec3,
     pub(super) angular: Vec3,
@@ -42,6 +13,7 @@ pub(super) struct Budget {
     pub(super) bits: u8,
     pub(super) kinematic: bool,
     pub(super) bullet: bool,
+    pub(super) motion: MotionLimits,
     pub(super) rotating: bool,
 }
 impl Budget {
@@ -89,25 +61,29 @@ impl Budget {
         w = clamp_vec3_speed(w, cap);
         let w_max = max_f32(abs_f32(w.x), max_f32(abs_f32(w.y), abs_f32(w.z)));
         let m = b.inertia;
-        if w != Vec3::ZERO
+        if b.motion.gyro
+            && w != Vec3::ZERO
             && w_max <= QUARANTINE_VELOCITY_LIMIT
-            && self.bits & 56 != 56
+            && (self.bits >> 3).count_ones() < 2
             && m.xx > 0.
             && m.yy > 0.
             && m.zz > 0.
             && (m.xx != m.yy || m.yy != m.zz || m.xy != 0. || m.xz != 0. || m.yz != 0.)
         {
             let q = v.delta_rot * b.rotation;
-            let w0 = q.inv_rotate(w);
             if self.bits & 56 == 0 {
-                w = q.rotate(gyro(m, w0, h));
+                w = q.rotate(gyro(m, q.inv_rotate(w), h));
             } else {
-                // Project the gyroscopic torque through the restricted world inertia.
-                let momentum = q.rotate(m.mul_vec3(w0));
-                w += b.world_inv_i(self.bits, q).mul_vec3(momentum.cross(w)) * h;
+                w = gyro_locked(
+                    SymMat3::rotate_sym(Mat3::from_quat(q), m),
+                    self.bits >> 3,
+                    w,
+                    h,
+                );
             }
         }
         v.ang_vel = w.flush_subnormal();
+        self.motion.clamp(v);
     }
 
     #[inline(always)]
@@ -119,8 +95,8 @@ impl Budget {
             } else {
                 MAX_LINEAR_SPEED_3D
             };
-            v.lin_vel = clamp_vec3_speed(v.lin_vel, lin_cap);
-            v.ang_vel = clamp_vec3_speed(v.ang_vel, max_rot / self.h);
+            v.lin_vel = clamp_vec3_speed(v.lin_vel, min_f32(lin_cap, self.motion.linear));
+            v.ang_vel = clamp_vec3_speed(v.ang_vel, min_f32(max_rot / self.h, self.motion.angular));
         }
         v.delta_pos += v.lin_vel * self.h;
         integrate_rotation(v, self.h, self.kinematic)
@@ -221,6 +197,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut r = Budget {
             bits,
             h,
+            motion: b.motion,
             linear: self.s.gravity * (if b.inv_mass > 0. { b.gravity_scale } else { 0. })
                 + product(b.force, rigid.inv_mass),
             angular: rigid.inv_i.mul_vec3(b.torque),
@@ -249,6 +226,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let steps = cfg.substeps + cfg.extra_substeps.max(b.steps);
         let mut r = Budget {
             h: dt / steps as f32,
+            motion: b.motion,
             linear: self.s.gravity * (if b.inv_mass > 0. { b.gravity_scale } else { 0. })
                 + Vec3::ZERO,
             bits: slot.locked_axes().0,

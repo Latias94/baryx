@@ -63,6 +63,7 @@ fn decode_body_sim<P: WorldPos3>(r: &mut BinaryReader<'_>) -> Result<BodySim3d<P
         sleep: f32r(r)?,
         steps: r.u32()?,
         iters: r.u32()?,
+        motion: MotionLimits::default(),
     })
 }
 fn encode_body_state(w: &mut BinaryWriter<'_>, s: &BodyState3d) -> Result<(), PhysicsError> {

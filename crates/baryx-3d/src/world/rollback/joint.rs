@@ -22,10 +22,16 @@ pub(super) fn hash_joint_links(h: &mut CanonicalHasher, links: &[Link]) -> Res {
         use JointKind3d::*;
         // An extension tag outside the kind range leaves legacy byte streams
         // unchanged when neither threshold is set.
-        if d.breakable() {
+        if d.break_force.is_some() || d.break_torque.is_some() {
             h.push_u32(u32::MAX);
             h.push_f32(d.break_force.unwrap_or(0.))?;
             h.push_f32(d.break_torque.unwrap_or(0.))?;
+        }
+        if d.break_impulse.is_some() || d.limit_spring.is_some() {
+            h.push_u32(u32::MAX - 1);
+            h.push_f32(d.break_impulse.unwrap_or(0.))?;
+            h.push_f32(d.limit_spring.map_or(0., |s| s.hertz))?;
+            h.push_f32(d.limit_spring.map_or(0., |s| s.damping_ratio))?;
         }
         match d.kind {
             Gear(g) => {

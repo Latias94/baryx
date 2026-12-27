@@ -161,26 +161,6 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
             128 / W
         }
     }
-    pub(super) fn refresh_mass(
-        &mut self,
-        budget: &[Budget],
-        rot_epoch: u32,
-        level: SimdLevel,
-        scheduler: &dyn TaskScheduler,
-        minimum: usize,
-    ) -> Res {
-        if self.len == 0 {
-            return Ok(());
-        }
-        let chunk = self.mass_chunk(minimum);
-        for_each_dense_chunk(
-            &mut self.items[..self.len],
-            chunk,
-            TaskKind::SolverGang,
-            scheduler,
-            |_, batches| refresh_batches(level, budget, batches, rot_epoch),
-        )
-    }
     pub(super) fn push_local(&mut self, id: usize, new: bool, a: u32, b: u32, dummy: u32) -> usize {
         let end = self.push(id, new);
         let batch = &mut self.items[end - 1];
@@ -853,6 +833,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 let mut joint = Joint::new(frame, d.kind);
                 joint.hertz = d.hertz;
                 joint.zeta = d.zeta;
+                joint.limit_spring = d.limit_spring;
                 if s.config.enable_warm_starting {
                     if warm_scale == 1.0 {
                         joint.linear = l.cache.linear;
@@ -935,7 +916,24 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 )?
             };
             let ground = sa.body_type() != BodyType::Dynamic || sb.body_type() != BodyType::Dynamic;
-            let soft = prep.soft[rate.steps as usize].ok_or(BAD)?[ground as usize];
+            let softness = prep.soft[rate.steps as usize].ok_or(BAD)?;
+            let light = max_f32(ba.inv_mass, bb.inv_mass);
+            let heavy = min_f32(ba.inv_mass, bb.inv_mass);
+            // Approach the ground-contact compliance when the heavy endpoint
+            // barely responds. Both endpoints still receive the same impulse.
+            let soft =
+                if !ground && heavy > 0. && heavy < light * 0.01 && s.config.contact_hertz < 60. {
+                    let k = (1. - heavy / (light * 0.01)) * (1. - s.config.contact_hertz / 60.);
+                    let [d, g] = softness;
+                    Softness {
+                        bias_rate: d.bias_rate + k * max_f32(0., g.bias_rate - d.bias_rate),
+                        mass_scale: d.mass_scale + k * max_f32(0., g.mass_scale - d.mass_scale),
+                        impulse_scale: d.impulse_scale
+                            + k * min_f32(0., g.impulse_scale - d.impulse_scale),
+                    }
+                } else {
+                    softness[ground as usize]
+                };
             let shapes = (da.shape.baked(), db.shape.baked());
             let cap = matches!(
                 shapes,

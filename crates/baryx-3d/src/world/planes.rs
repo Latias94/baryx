@@ -101,13 +101,14 @@ impl<P: WorldPos3> State<P> {
     }
 }
 impl<P: WorldPos3> World3dCore<P> {
-    pub(super) fn collect_plane_wakes(&mut self, body: BodySim3d<P>, desc: &ShapeDesc3d) {
+    pub(super) fn collect_plane(&mut self, body: BodySim3d<P>, desc: &ShapeDesc3d) {
         #[cfg(feature = "articulation")]
-        self.s
-            .trees
-            .collect_wakes(&mut self.broad.tree_wakes, desc.filter, |area| {
-                intersects(&body, desc, area, self.s.config.speculative_distance * 0.5)
-            });
+        self.s.trees.collect_wakes(
+            &mut self.broad.wakes.trees,
+            desc.filter,
+            self.s.config.speculative_distance,
+            |area| intersects(&body, desc, area, self.s.config.speculative_distance * 0.5),
+        );
         for slab in self.s.sets.sleeping_directory().iter().flatten() {
             for b in &slab.bodies {
                 let mut cursor = b.head;
@@ -125,7 +126,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             self.s.config.speculative_distance * 0.5,
                         )
                     {
-                        self.broad.static_wakes.push(b.id);
+                        self.broad.wakes.bodies.push(b.id);
                         break;
                     }
                 }

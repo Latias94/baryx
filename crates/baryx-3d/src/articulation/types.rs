@@ -326,6 +326,8 @@ pub(super) struct LimitSolverScratch {
     pub(super) link_slot: Vec<usize>,
     pub(super) basis: Vec<[f64; 3]>,
     pub(super) acc_tau: Vec<[f64; 3]>,
+    pub(super) best_tau: Vec<[f64; 3]>,
+    pub(super) best_lambda: Vec<Six>,
 }
 
 impl LimitSolverScratch {
@@ -337,6 +339,8 @@ impl LimitSolverScratch {
             self.col_base.clear();
             self.link_slot.clear();
             self.acc_tau.clear();
+            self.best_tau.clear();
+            self.best_lambda.clear();
             return;
         }
         let active_cap = n - 1;
@@ -346,5 +350,8 @@ impl LimitSolverScratch {
         self.link_slot.resize(n, usize::MAX);
         self.basis.reserve(dofs.saturating_mul(active_cap));
         self.acc_tau.resize(n, [0.0; 3]);
+        self.best_tau.resize(n, [0.0; 3]);
+        self.best_lambda.clear();
+        self.best_lambda.reserve(active_cap * 5);
     }
 }

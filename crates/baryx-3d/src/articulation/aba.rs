@@ -1,4 +1,15 @@
 use super::*;
+use crate::body::{MAX_LINEAR_SPEED_3D, QUARANTINE_VELOCITY_LIMIT, clamp_vec3_speed};
+
+const MAX_SUBDIVISIONS: usize = 16;
+
+// The shared clamp leaves overflow-scale inputs for the quarantine path.
+fn bounded_speed(v: Vec3, cap: f32) -> Checked<Vec3> {
+    if max_f32(abs_f32(v.x), max_f32(abs_f32(v.y), abs_f32(v.z))) > QUARANTINE_VELOCITY_LIMIT {
+        return Err(PhysicsError::NonFinite);
+    }
+    vector(clamp_vec3_speed(v, cap))
+}
 
 impl ArticulationTree {
     // Backward factorization and forward substitution are identical for
@@ -226,10 +237,7 @@ impl ArticulationTree {
         }
         ratio = max_f64(ratio, min_f64(65536., angular * angular * 16.));
         let mut count = 1;
-        while ratio > 1. {
-            if count == 16 {
-                return Err(INVALID);
-            }
+        while ratio > 1. && count < MAX_SUBDIVISIONS {
             ratio *= 1. / 16.;
             count *= 2;
         }
@@ -273,33 +281,58 @@ impl ArticulationTree {
         } else {
             0.
         };
-        self.checkpoint.copy_from_slice(&self.states);
-        self.checkpoint_soft_twist_branch
-            .copy_from_slice(&self.soft_twist_branch);
+        self.checkpoint_step();
         loop {
             let dt = h / count as f32;
             let result = (|| {
                 for _ in 0..count {
                     let target = self.begin_contacts(dt, gravity)?;
                     self.finish(dt, target)?;
-                    if guard && self.total_mechanical_energy(Vec3::ZERO)? > energy * (1. + 2e-5) {
-                        return Err(INVALID);
+                    if guard {
+                        let next = self.total_mechanical_energy(Vec3::ZERO)?;
+                        if next > energy * (1. + 2e-5) {
+                            if count < MAX_SUBDIVISIONS {
+                                return Ok(false);
+                            }
+                            self.scale_velocities(sqrt_f64(energy / next) as f32)?;
+                        }
                     }
                 }
-                Ok(())
+                Ok(true)
             })();
-            if result.is_ok() {
+            if matches!(result, Ok(true)) {
                 return Ok(());
             }
-            self.states.copy_from_slice(&self.checkpoint);
-            self.soft_twist_branch
-                .copy_from_slice(&self.checkpoint_soft_twist_branch);
-            self.ab_cache_valid = false;
-            if !guard || count >= 256 {
-                return result;
+            self.restore_step_checkpoint();
+            if result.is_err() {
+                return result.map(|_| ());
             }
             count *= 2;
         }
+    }
+
+    pub(crate) fn checkpoint_step(&mut self) {
+        self.checkpoint.copy_from_slice(&self.states);
+        self.checkpoint_soft_twist_branch
+            .copy_from_slice(&self.soft_twist_branch);
+    }
+
+    pub(crate) fn restore_step_checkpoint(&mut self) {
+        self.states.copy_from_slice(&self.checkpoint);
+        self.soft_twist_branch
+            .copy_from_slice(&self.checkpoint_soft_twist_branch);
+        self.ab_cache_valid = false;
+    }
+
+    fn scale_velocities(&mut self, scale: f32) -> Checked<()> {
+        self.states[0].v.angular = self.states[0].v.angular * scale;
+        self.states[0].v.linear = self.states[0].v.linear * scale;
+        for (i, link) in self.links.iter().enumerate().skip(1) {
+            let parent = self.states[link.parent].v;
+            self.states[i].joint.velocity = self.states[i].joint.velocity * scale;
+            self.states[i].refresh_velocity(link, parent)?;
+        }
+        Ok(())
     }
     // The world inserts contact impulses between velocity and pose integration.
     pub(crate) fn begin_contacts(&mut self, h: f32, gravity: Vec3) -> Checked<Six> {
@@ -372,7 +405,7 @@ impl ArticulationTree {
         let cache_ready = self.resolve_limits(0., false)?;
         if self.links[0].n == 6 {
             self.translate_com(target, h)?;
-            self.balance(target)?;
+            self.balance(target, h)?;
         }
         core::mem::swap(&mut self.states, &mut self.next);
         core::mem::swap(
@@ -393,13 +426,19 @@ impl ArticulationTree {
                 .copy_from_slice(&self.soft_twist_branch);
         }
         let root = &mut self.next[0];
+        let angular_cap = core::f32::consts::FRAC_PI_2 / scale;
         if self.links[0].n == 6 {
             let mut v = root.v.wide();
             add_scaled(&mut v, self.work[0].qdd, scale as f64);
             root.v = narrow(v)?;
             if advance {
+                root.v.linear = bounded_speed(root.v.linear, MAX_LINEAR_SPEED_3D)?;
+                root.v.angular = bounded_speed(root.v.angular, angular_cap)?;
                 // ABA gives the time derivative of body-frame components.
-                let delta = exp((root.v.angular + narrow(self.rnea_a[0])?.angular) * scale)?;
+                let delta = exp(clamp_vec3_speed(
+                    root.v.angular + narrow(self.rnea_a[0])?.angular,
+                    angular_cap,
+                ) * scale)?;
                 root.world.q = rotation(root.world.q * delta)?;
                 // Translation follows total linear momentum after updating all joint poses.
             }
@@ -409,10 +448,17 @@ impl ArticulationTree {
             let s = &mut self.next[i];
             let dv = narrow(self.work[i].qdd)?.angular;
             s.joint.velocity = vector(s.joint.velocity + dv * scale)?;
+            let cap = if matches!(link.joint, Prismatic { .. }) {
+                MAX_LINEAR_SPEED_3D
+            } else {
+                angular_cap
+            };
             if advance {
+                s.joint.velocity = bounded_speed(s.joint.velocity, cap)?;
                 let soft = self.soft_limits[i].is_soft();
                 let rate = s.joint.velocity;
-                s.joint.velocity = vector(rate + narrow(self.rnea_a[i])?.angular)?;
+                s.joint.velocity =
+                    clamp_vec3_speed(vector(rate + narrow(self.rnea_a[i])?.angular)?, cap);
                 link.joint.advance(&mut s.joint, scale, soft)?;
                 s.joint.velocity = rate;
                 if soft
@@ -454,15 +500,16 @@ impl ArticulationTree {
             mass += m;
         }
         let [x, y, z] = delta.map(|x| (x / mass) as f32);
+        let translation = bounded_speed(Vec3::new(x, y, z), MAX_LINEAR_SPEED_3D * h)?;
         for s in &mut self.next {
-            s.world.p = vector(s.world.p + Vec3::new(x, y, z))?;
+            s.world.p = vector(s.world.p + translation)?;
         }
         Ok(())
     }
     // After a finite configuration change even exact instantaneous qdd
     // incurs O(h²) momentum error. Solve one locked-body 6x6 system for
     // a rigid velocity correction, preserving every relative joint rate.
-    pub(super) fn balance(&mut self, target: Six) -> Checked<()> {
+    pub(super) fn balance(&mut self, target: Six, h: f32) -> Checked<()> {
         let origin = self.next[0].world.p;
         let shift = about(
             Transform3 {
@@ -489,7 +536,11 @@ impl ArticulationTree {
             about(self.next[0].world, origin).mul(correction),
             1.,
         );
-        self.next[0].v = narrow(v)?;
+        // The momentum correction can reintroduce the pre-clamp speed.
+        let mut corrected = narrow(v)?;
+        corrected.linear = bounded_speed(corrected.linear, MAX_LINEAR_SPEED_3D)?;
+        corrected.angular = bounded_speed(corrected.angular, core::f32::consts::FRAC_PI_2 / h)?;
+        self.next[0].v = corrected;
         for (i, link) in self.links.iter().enumerate().skip(1) {
             let parent = self.next[link.parent].v;
             self.next[i].refresh_velocity(link, parent)?;

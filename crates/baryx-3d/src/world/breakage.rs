@@ -9,6 +9,7 @@ pub(super) struct Peak {
     force_impulse: f64,
     torque_impulse: f64,
     h: f32,
+    impulse: f64,
 }
 impl Peak {
     pub fn new(d: &JointDesc3d) -> Self {
@@ -23,6 +24,7 @@ impl Peak {
             self.force = f64::INFINITY;
             return;
         }
+        self.impulse = max_f64(self.impulse, max_f64(linear, angular));
         let force = linear / f64::from(h);
         let torque = angular / f64::from(h);
         if force > self.force {
@@ -63,6 +65,7 @@ impl Peak {
         let d = link.desc;
         if d.break_force.is_some_and(|f| self.exceeds_force(f))
             || d.break_torque.is_some_and(|t| self.exceeds_torque(t))
+            || d.break_impulse.is_some_and(|p| self.impulse > f64::from(p))
         {
             events.broken_joints.push(JointBrokenEvent {
                 joint_id: link.id,

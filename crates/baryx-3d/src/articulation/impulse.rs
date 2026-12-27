@@ -60,7 +60,7 @@ impl ArticulationTree {
     pub(super) fn solve_impulse(&mut self) -> Checked<()> {
         self.ensure_ab_cache()?;
         Self::solve_rhs_cached(&self.links, &self.states, &self.ab_cache, &mut self.work)?;
-        for _ in 0..=self.links.len() * 6 {
+        for _ in 0..(self.links.len() * 2).min(32) {
             let changed = self.work.iter_mut().enumerate().any(|(i, w)| {
                 w.update_stops(
                     self.links[i].joint,
@@ -71,18 +71,35 @@ impl ArticulationTree {
             if !changed {
                 return Ok(());
             }
-            for (w, l) in self.work.iter_mut().zip(self.links.iter()) {
-                *w = Work {
-                    ia: l.inertia,
-                    passive_gamma: l.armature as f64,
-                    passive_tau: w.passive_tau,
-                    stops: w.stops,
-                    ..Work::default()
-                };
-            }
-            self.solve()?;
+            self.solve_with_stops()?;
         }
-        Err(INVALID)
+        for (i, (w, l)) in self.work.iter_mut().zip(self.links.iter()).enumerate() {
+            if !self.soft_limits[i].is_soft() {
+                for (stop, candidate) in w
+                    .stops
+                    .iter_mut()
+                    .zip(stop_normals(l.joint, self.states[i].joint))
+                {
+                    if candidate != Vec3::ZERO {
+                        *stop = candidate;
+                    }
+                }
+            }
+        }
+        self.solve_with_stops()
+    }
+
+    fn solve_with_stops(&mut self) -> Checked<()> {
+        for (w, l) in self.work.iter_mut().zip(self.links.iter()) {
+            *w = Work {
+                ia: l.inertia,
+                passive_gamma: l.armature as f64,
+                passive_tau: w.passive_tau,
+                stops: w.stops,
+                ..Work::default()
+            };
+        }
+        self.solve()
     }
     pub(super) fn response(
         &mut self,

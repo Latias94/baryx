@@ -116,7 +116,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             sim.position = *p;
                             sim.rotation = rotation(*q)?;
                             self.append_static_body(sim)?;
-                            for &key in &self.broad.static_wakes {
+                            for &key in &self.broad.wakes.bodies {
                                 plan.wake(&self.s, self.s.slot(key)?)?;
                             }
                         }
@@ -136,16 +136,16 @@ impl<P: WorldPos3> World3dCore<P> {
                             };
                             let mut d = self.s.shape(sid)?.data().clone();
                             d.shape = shape.clone();
-                            self.broad.clear_wakes();
+                            self.broad.wakes.clear();
                             if matches!(d.shape.baked(), Shape3d::HalfSpace(_)) {
-                                self.collect_plane_wakes(sim, &d);
+                                self.collect_plane(sim, &d);
                             } else if !d.shape.is_empty() {
-                                self.collect_overlaps(
+                                self.collect_aabb(
                                     proxy_bounds(&sim, &d, self.s.config.speculative_distance),
                                     d.filter,
                                 );
                             }
-                            for &key in &self.broad.static_wakes {
+                            for &key in &self.broad.wakes.bodies {
                                 plan.wake(&self.s, self.s.slot(key)?)?;
                             }
                         }

@@ -404,6 +404,7 @@ impl<P: WorldPos3> Trees<P> {
                 sleeping,
                 cached_aabb: Aabb3::EMPTY,
                 supported: false,
+                quarantined: false,
                 steps: 0,
                 h: 0.,
             };

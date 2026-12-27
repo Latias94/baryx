@@ -48,6 +48,7 @@ pub(super) struct PointColumns<const W: usize> {
     pub(super) arm: Column<W>,
     pub(super) mass: Column<W>,
     pub(super) lambda: Column<W>,
+    pub(super) extra_load: Column<W>,
 }
 #[derive(Default)]
 pub(super) struct PatchCold<const W: usize> {
@@ -57,6 +58,7 @@ pub(super) struct PatchCold<const W: usize> {
     pub(super) soft_impulse_scale: Column<W>,
     pub(super) incoming: [Column<W>; 4],
     pub(super) force_delta: [Column<W>; 4],
+    pub(super) bounced: [bool; MAX_SIMD_LANES],
     pub(super) propagate_lambda: Column<W>,
     pub(super) propagate_twist_load: Column<W>,
     pub(super) approach: Column<W>,
@@ -341,6 +343,7 @@ impl<const W: usize> Patch<W> {
             }
             if self.has_restitution {
                 cold.restitution = Default::default();
+                cold.bounced.fill(false);
             }
             if self.has_speed {
                 cold.speed = Default::default();
@@ -381,6 +384,9 @@ impl<const W: usize> Patch<W> {
         self.has_speed = false;
         self.scaled = false;
         self.disabled.fill(0);
+        for p in &mut self.points {
+            p.extra_load = Default::default();
+        }
         // pack writes every hot column, including unused points. Only inactive
         // lanes lack a new contact. Clear them before any wide predicate.
         for i in len..W {
@@ -691,20 +697,20 @@ impl<const W: usize> PointColumns<W> {
 
 impl<const W: usize> Patch<W> {
     pub(super) fn write_warm(&self, i: usize, h: f32, w: &mut Warm) -> bool {
+        w.bounced = self.has_restitution && self.cold.as_ref().is_some_and(|cold| cold.bounced[i]);
         let mask = self.disabled[i];
-        if mask != 0 {
-            // Geometry and the warm cache keep the original feature ordering.
-            let mut src = 0;
-            w.lambda = from_fn(|k| {
-                if mask & (1 << k) != 0 {
-                    return 0.;
-                }
-                let value = self.points[src].lambda.0[i];
-                src += 1;
-                value
-            });
-        } else {
-            w.lambda = from_fn(|k| self.points[k].lambda.0[i]);
+        let mut src = 0;
+        for k in 0..4 {
+            // Geometry keeps the original ordering even when a hook disables points.
+            if mask & (1 << k) != 0 || src >= self.count.0[i] as usize {
+                w.lambda[k] = 0.;
+                w.reported[k] = 0.;
+                continue;
+            }
+            let point = &self.points[src];
+            w.lambda[k] = point.lambda.0[i];
+            w.reported[k] = flush_subnormal_f32(w.lambda[k] + point.extra_load.0[i]);
+            src += 1;
         }
         let u = self.u.get(i);
         let v = self.normal.get(i).cross(u).flush_subnormal();
@@ -716,7 +722,7 @@ impl<const W: usize> Patch<W> {
             Vec3::ZERO
         };
         w.last_h = h;
-        w.lambda.iter().all(|v| v.is_finite())
+        w.lambda.iter().chain(&w.reported).all(|v| v.is_finite())
             && w.slide.is_finite()
             && w.roll.is_finite()
             && w.spin.is_finite()

@@ -518,7 +518,7 @@ impl<P: WorldPos3> World3dCore<P> {
             return Ok(());
         }
         let slot = self.s.slot(b)?;
-        self.broad.clear_wakes();
+        self.broad.wakes.clear();
         if slot.set_index != SET_DISABLED {
             self.collect_shape_wakes(b, id)?;
         }
@@ -526,7 +526,7 @@ impl<P: WorldPos3> World3dCore<P> {
             let mut plan = ::core::mem::take(&mut self.pools.plan);
             plan.clear();
             plan.body(&self.s, self.s.sim(slot))?;
-            for &other in &self.broad.static_wakes {
+            for &other in &self.broad.wakes.bodies {
                 plan.wake(&self.s, self.s.slot(other)?)?;
             }
             if slot.set_index != SET_STATIC
@@ -541,7 +541,7 @@ impl<P: WorldPos3> World3dCore<P> {
             result?;
         }
         self.preflight_body(b)?;
-        self.plan_wakes()?;
+        self.preflight_wakes()?;
         self.commit_wakes()?;
         if slot.set_index == SET_STATIC {
             self.reset_links(b);

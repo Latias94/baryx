@@ -250,6 +250,7 @@ pub(super) fn solve_angular_limit(
     h: f32,
     warm: bool,
     s: Softness,
+    compliant: bool,
 ) {
     let (lower, upper) = limit_gaps(angle, lo_angle, hi_angle, true);
     let speed = axis.dot(b.state.ang_vel - a.state.ang_vel);
@@ -257,6 +258,10 @@ pub(super) fn solve_angular_limit(
     let (error, lo, hi, target) = if lower >= 0.0 && upper <= 0.0 {
         if warm {
             *cache = 0.0;
+            return;
+        }
+        if compliant {
+            torque(a, b, axis * -core::mem::take(cache));
             return;
         }
         speculative = true;

@@ -308,6 +308,7 @@ fn decode_state3<P: WorldPos3>(
     let mut canonical = Vec::new();
     baryx_core::binary::encode_solver_config(&mut canonical, config)?;
     check(config_bytes == canonical && config.simd_mode == SimdMode::Auto)?;
+    check(config.contact_hertz > 0.)?;
     let high = u64::from(r.u32()?) << 32;
     config.min_parallel_color_constraints =
         usize::try_from(high | config.min_parallel_color_constraints as u64)
@@ -464,7 +465,7 @@ fn decode_state3<P: WorldPos3>(
         trees: Default::default(),
     })
 }
-type Sections<'a> = (&'a [u8], &'a [u8], &'a [u8], &'a [u8]);
+type Sections<'a> = (&'a [u8], &'a [u8], &'a [u8], &'a [u8], Option<&'a [u8]>);
 fn section<'a>(
     r: &mut BinaryReader<'a>,
     expected_tag: u32,
@@ -482,10 +483,13 @@ fn sections(payload: &[u8]) -> Res<Sections<'_>> {
     let s = section(&mut r, STATE, 2)?;
     let t = section(&mut r, SHAPETABLE, 1)?;
     let o = section(&mut r, OUTPUTS, 1)?;
+    let options = (r.remaining() != 0)
+        .then(|| section(&mut r, solver_options::TAG, 1))
+        .transpose()?;
     if r.remaining() != 0 {
         return Err(PhysicsError::BinaryMalformed);
     }
-    Ok((m, s, o, t))
+    Ok((m, s, o, t, options))
 }
 fn encode_meta<P: WorldPos3>(w: &World3dCore<P>, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
     let mut x = BinaryWriter::new(out);
@@ -537,6 +541,7 @@ mod streaming;
 use streaming::*;
 
 mod bindings;
+mod solver_options;
 mod validate;
 use foundation::binary::capability;
 
@@ -655,6 +660,7 @@ impl<P: WorldPos3> World3dCore<P> {
         append_section(&mut payload, STATE, 2, &state)?;
         append_section(&mut payload, SHAPETABLE, 1, &table.bytes()?)?;
         append_section(&mut payload, OUTPUTS, 1, &outputs::encode(self)?)?;
+        solver_options::encode(&self.s, &mut payload)?;
         encode_frame(out, world_kind::<P>(), caps, &payload)
     }
     /// Atomically install a complete world under default defensive [`BinaryLimits`].
@@ -742,7 +748,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if caps & !supported != 0 {
             return Err(PhysicsError::BinaryCapabilityMissing);
         }
-        let (meta, state, out, assets) = sections(frame.payload)?;
+        let (meta, state, out, assets, options) = sections(frame.payload)?;
         let table = read_table(assets, &mut budget)?;
         let (digest, rollback_budget) = decode_meta(&mut BinaryReader::new(meta))?;
         let r = &mut BinaryReader::new(state);
@@ -791,6 +797,9 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         if r.remaining() != 0 || caps != capabilities(&s) {
             return Err(PhysicsError::BinaryMalformed);
+        }
+        if let Some(bytes) = options {
+            solver_options::decode(bytes, &mut s)?;
         }
         s.config.simd_mode = self.s.config.simd_mode;
         let mut staged = Self {

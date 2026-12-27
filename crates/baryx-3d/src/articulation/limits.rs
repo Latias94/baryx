@@ -1,5 +1,7 @@
 use super::*;
 
+const MAX_LIMIT_ITERS: usize = 256;
+
 // A scalar row uses the first component in constraint space. A spherical
 // drive or friction row uses the full three-dimensional Delassus block.
 #[derive(Clone, Copy, Default)]
@@ -132,8 +134,11 @@ impl LimitRow {
     pub(super) fn update(&mut self, velocity: Six) -> Checked<(Six, f64)> {
         if self.axis != ZERO {
             let k = self.k[0][0] + self.compliance;
-            if k <= 0. || !k.is_finite() {
-                return Err(INVALID);
+            if !k.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            if k <= 0. {
+                return Ok((ZERO, 0.));
             }
             let error =
                 self.target[0] - dot(velocity, self.axis) - self.compliance * self.lambda[0];
@@ -143,7 +148,7 @@ impl LimitRow {
             return Ok((self.axis.map(|x| x * delta), abs_f64(delta) * k));
         }
         if !self.eig_valid {
-            return Err(INVALID);
+            return Ok((ZERO, 0.));
         }
         // The constrained minimizer solves (K + (compliance + mu) I) lambda = b.
         // In the eigenbasis of M = K + compliance I = Q diag(eig) Q^T, y_i = c_i / (eig_i + mu).
@@ -713,15 +718,27 @@ impl ArticulationTree {
             .resize(self.links.len(), [0.0; 3]);
         self.limit_scratch.acc_tau.fill([0.0; 3]);
         let active_count = self.limit_scratch.active_links.len();
-        let mut converged = false;
         let mut any_impulse = false;
-        for _ in 0..256 {
+        let mut best_error = f64::INFINITY;
+        for iter in 0..MAX_LIMIT_ITERS {
             let mut residual = 0.;
             for idx in 0..self.limit_rows.len() {
                 let row = &mut self.limit_rows[idx];
                 let link = row.link;
-                let (delta, error) = row.update(self.work[link].c)?;
-                residual = max_f64(residual, error);
+                let velocity = self.work[link].c;
+                let scale = if row.axis != ZERO {
+                    max_f64(abs_f64(row.target[0]), abs_f64(dot(velocity, row.axis)))
+                } else {
+                    sqrt_f64(max_f64(
+                        dot(row.target, row.target),
+                        dot(velocity, velocity),
+                    ))
+                };
+                let (delta, error) = row.update(velocity)?;
+                if !error.is_finite() || !delta.iter().all(|x| x.is_finite()) {
+                    return Err(PhysicsError::NonFinite);
+                }
+                residual = max_f64(residual, error / max_f64(1., scale));
                 if delta == ZERO {
                     continue;
                 }
@@ -751,12 +768,32 @@ impl ArticulationTree {
                 }
             }
             if residual <= 1e-9 {
-                converged = true;
                 break;
             }
-        }
-        if !converged {
-            return Err(INVALID);
+            // Each sweep projects its accumulated impulses onto the row bounds.
+            // Keep the feasible sweep with the smallest relative update if capped.
+            if residual < best_error {
+                best_error = residual;
+                self.limit_scratch
+                    .best_tau
+                    .copy_from_slice(&self.limit_scratch.acc_tau);
+                self.limit_scratch.best_lambda.clear();
+                self.limit_scratch
+                    .best_lambda
+                    .extend(self.limit_rows.iter().map(|row| row.lambda));
+            }
+            if iter + 1 == MAX_LIMIT_ITERS {
+                self.limit_scratch
+                    .acc_tau
+                    .copy_from_slice(&self.limit_scratch.best_tau);
+                for (row, &lambda) in self
+                    .limit_rows
+                    .iter_mut()
+                    .zip(&self.limit_scratch.best_lambda)
+                {
+                    row.lambda = lambda;
+                }
+            }
         }
         if any_impulse {
             for (i, w) in self.work.iter_mut().enumerate() {
@@ -890,7 +927,7 @@ mod secular_tests {
         singular.k = [[1.0, 1.0, 0.0], [1.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         singular.factor_3x3();
         assert!(!singular.eig_valid);
-        assert_eq!(singular.update(ZERO), Err(INVALID));
+        assert_eq!(singular.update(ZERO), Ok((ZERO, 0.)));
     }
 
     #[test]

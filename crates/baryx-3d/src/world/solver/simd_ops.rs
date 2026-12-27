@@ -676,7 +676,7 @@ pub(super) trait SideA<S: Simd, C: ContactMass<S>> {
         tb: V<S>,
         e: X<S>,
         incoming_gt: S::Mask,
-    ) -> S::Mask;
+    ) -> (S::Mask, X<S>);
 }
 pub(super) struct StaticSideA;
 impl<S: Simd, C: ContactMass<S>> SideA<S, C> for StaticSideA {
@@ -789,7 +789,7 @@ impl<S: Simd, C: ContactMass<S>> SideA<S, C> for StaticSideA {
         tb: V<S>,
         e: X<S>,
         incoming_gt: S::Mask,
-    ) -> S::Mask {
+    ) -> (S::Mask, X<S>) {
         let s = sum.0;
         let z = X::splat(s, 0.);
         let one = X::splat(s, 1.);
@@ -804,7 +804,7 @@ impl<S: Simd, C: ContactMass<S>> SideA<S, C> for StaticSideA {
         let p = n * (delta * sum);
         b.v = b.v + b.m.had(p);
         b.w = b.w + wb * delta;
-        delta.gt(z)
+        (delta.gt(z), delta)
     }
 }
 pub(super) struct DynSideA<S: Simd, C: ContactMass<S>, const FIXED_B: bool = false>(
@@ -961,7 +961,7 @@ impl<S: Simd, C: ContactMass<S>, const FIXED_B: bool> SideA<S, C> for DynSideA<S
         tb: V<S>,
         e: X<S>,
         incoming_gt: S::Mask,
-    ) -> S::Mask {
+    ) -> (S::Mask, X<S>) {
         let s = sum.0;
         let z = X::splat(s, 0.);
         let one = X::splat(s, 1.);
@@ -988,7 +988,7 @@ impl<S: Simd, C: ContactMass<S>, const FIXED_B: bool> SideA<S, C> for DynSideA<S
         if !FIXED_B {
             b.w = b.w + wb * delta;
         }
-        delta.gt(z)
+        (delta.gt(z), delta)
     }
 }
 #[derive(Clone, Copy, PartialEq)]

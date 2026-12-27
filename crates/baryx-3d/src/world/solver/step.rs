@@ -62,7 +62,92 @@ pub(super) fn log_state(
     log.record(t, stage, h.finalize());
     Ok(())
 }
+pub(in crate::world) fn kinematic_index(
+    slots: &PagedCowVec<BodySlot, 256>,
+    index: u32,
+) -> Option<usize> {
+    let slot = slots.get(index as usize)?;
+    (slot.body_type() == BodyType::Kinematic && slot.set_index == SET_AWAKE)
+        .then_some(slot.local_index as usize)
+}
+
+fn sync_kinematic_budgets<P: WorldPos3>(
+    s: &State<P>,
+    contacts: &[ContactKey],
+    joints: &[JointKey],
+    kinematics: &mut [(u32, u32)],
+    g: &mut PersistentIslandGraph,
+) -> bool {
+    let mut changed = false;
+    let edges = contacts
+        .iter()
+        .filter(|p| p.sensor.is_none())
+        .map(|p| p.bodies)
+        .chain(joints.iter().map(|j| j.bodies))
+        .chain(s.custom.kinematic_edges(s));
+    for bodies in edges {
+        let indices = bodies.map(|id| kinematic_index(&s.slots, id.index));
+        if indices == [None, None] {
+            continue;
+        }
+        let roots = bodies.map(|id| g.island_of(id.index));
+        let mut budget = (s.config.extra_substeps, s.config.extra_solver_iterations);
+        for (i, root) in indices.into_iter().zip(roots) {
+            if let Some((x, y)) = i
+                .map(|i| kinematics[i])
+                .or_else(|| root.and_then(|r| g.state(r)).map(|(_, _, x, y)| (x, y)))
+            {
+                budget = (budget.0.max(x), budget.1.max(y));
+            }
+        }
+        for (i, root) in indices.into_iter().zip(roots) {
+            if let Some(i) = i {
+                if kinematics[i] != budget {
+                    kinematics[i] = budget;
+                    changed = true;
+                }
+            } else if let Some(root) = root
+                && let Some((awake, time, x, y)) = g.state(root)
+                && (x, y) != budget
+            {
+                g.set_state(root, awake, time, budget.0, budget.1);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 impl<P: WorldPos3> World3dCore<P> {
+    pub(in crate::world) fn refresh_islands(&mut self) -> Res<bool> {
+        let mut split = false;
+        while self.islands.next_split().is_some() {
+            split = true;
+            self.islands.split_one_island([]);
+            self.broad.relink = true;
+            self.profile.splits += 1;
+        }
+        let relinked = ::core::mem::take(&mut self.broad.relink) || split;
+        if relinked {
+            self.solver.invalidate_plan();
+            for p in self.s.contacts.live_pairs().filter(|p| p.sensor.is_none()) {
+                self.profile.links += 1;
+                self.islands
+                    .link_bodies(p.bodies[0].index, p.bodies[1].index);
+            }
+            for link in &self.s.links {
+                self.profile.links += 1;
+                self.islands
+                    .link_bodies(link.desc.body_a.index, link.desc.body_b.index);
+            }
+            for (a, b) in self.s.custom.edges(&self.s) {
+                self.profile.links += 1;
+                self.islands.link_bodies(a, b);
+            }
+        }
+        Ok(relinked)
+    }
+
     pub(in crate::world) fn solve(
         &mut self,
         dt: f32,
@@ -71,8 +156,9 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res {
         #[cfg(feature = "articulation")]
         if !self.s.trees.is_empty() {
-            self.preflight_trees(dt)?;
+            self.preflight_trees(dt, false)?;
         }
+        let relinked = self.refresh_islands()?;
         let s = &mut self.s;
         let cfg = s.config;
         let g = &mut self.islands;
@@ -83,8 +169,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let cacheable = s.custom.is_empty();
         #[cfg(feature = "articulation")]
         let cacheable = cacheable && !s.trees.any_awake();
-        let reuse =
-            topology.refresh(s, self.broad.persistent_contacts)? && cacheable && !self.broad.relink;
+        let reuse = topology.refresh(s, self.broad.persistent_contacts)? && cacheable && !relinked;
         if !reuse {
             self.solver.w4.statics.built = false;
             self.solver.w8.statics.built = false;
@@ -96,38 +181,8 @@ impl<P: WorldPos3> World3dCore<P> {
             self.solver.w8.verified.invalidate();
             graph.clear_for_awake_set(s.sets.awake_set.sims.len());
         }
-        let edges = || {
-            s.contacts
-                .pairs
-                .iter()
-                .filter(|p| p.sensor.is_none())
-                .map(|p| (p.bodies[0].index, p.bodies[1].index))
-                .chain(
-                    s.links
-                        .iter()
-                        .map(|l| (l.desc.body_a.index, l.desc.body_b.index)),
-                )
-                .chain(s.custom.edges(s))
-        };
-        self.profile.splits = 0;
-        while g.next_split().is_some() {
-            g.split_one_island([]);
-            self.broad.relink = true;
-            self.profile.splits += 1;
-        }
-        // Expand every dirty component first. Replay the surviving edges once
-        // for the whole batch, including newly created or woken endpoints.
-        self.profile.links = 0;
-        let relinked = ::core::mem::take(&mut self.broad.relink);
-        if relinked {
-            for (a, b) in edges() {
-                self.profile.links += 1;
-                g.link_bodies(a, b);
-            }
-        }
         let awake_len = s.sets.awake_set.sims.len();
-        let islands_stable =
-            reuse && self.profile.splits == 0 && !relinked && topology.islands_cached;
+        let islands_stable = reuse && !relinked && topology.islands_cached;
         let single_island = if awake_len > 0 {
             g.island_of(s.sets.awake_set.sims[0].id.index)
                 .filter(|&id| g.body_count(id) as usize == awake_len)
@@ -267,16 +322,51 @@ impl<P: WorldPos3> World3dCore<P> {
             topology.breakable_count = breakable;
             reserve(&mut self.events.broken_joints, breakable)?;
         }
+        let base_budget = (cfg.extra_substeps, cfg.extra_solver_iterations);
+        let kinematics = &mut topology.kinematic_budgets;
+        kinematics.clear();
+        if topology
+            .awake
+            .iter()
+            .any(|(_, slot)| slot.body_type() == BodyType::Kinematic)
+        {
+            kinematics.resize(awake_len, base_budget);
+            for &(id, steps, iters) in &topology.extra_budget_bodies {
+                if let Some(i) = kinematic_index(&s.slots, id.index) {
+                    kinematics[i] = (base_budget.0.max(steps), base_budget.1.max(iters));
+                }
+            }
+            for &(a, b, steps, iters) in &topology.extra_budget_joints {
+                for id in [a, b] {
+                    if let Some(i) = kinematic_index(&s.slots, id.index) {
+                        kinematics[i] = (kinematics[i].0.max(steps), kinematics[i].1.max(iters));
+                    }
+                }
+            }
+        }
+        loop {
+            #[cfg(feature = "articulation")]
+            if s.trees.any_awake() {
+                s.trees.sync_connected_budgets(cfg, g, &s.slots, kinematics);
+            }
+            let uniform = kinematics.is_empty()
+                || (topology.unique_islands.iter().all(|&root| {
+                    g.state(root)
+                        .is_some_and(|(_, _, x, y)| (x, y) == base_budget)
+                }) && kinematics.iter().all(|&budget| budget == base_budget));
+            if uniform
+                || !sync_kinematic_budgets(s, &topology.contacts, &topology.joints, kinematics, g)
+            {
+                break;
+            }
+        }
         if !s.custom.is_empty() {
             let mut blocks = ::core::mem::take(&mut s.custom);
-            let result = blocks.prepare(s, graph, g, dt);
+            let result = blocks.prepare(s, graph, g, &topology.kinematic_budgets, dt);
             s.custom = blocks;
             result?;
         }
-        #[cfg(feature = "articulation")]
-        if s.trees.any_awake() {
-            s.trees.sync_connected_budgets(cfg, g);
-        }
+        let kinematics = &topology.kinematic_budgets;
         if !reuse {
             graph.sort_mesh_contacts();
         }
@@ -290,17 +380,22 @@ impl<P: WorldPos3> World3dCore<P> {
             labels.resize(awake.len(), NULL_INDEX);
             h.push_u64(awake.len() as u64);
             for (i, b) in awake.iter().enumerate() {
-                let root = g.island_of(b.id.index).ok_or(BAD)?;
-                if labels[i] == NULL_INDEX {
-                    let mut first = NULL_INDEX;
-                    g.visit_bodies(root, |k| first = first.min(k));
-                    g.visit_bodies(root, |k| {
-                        if let Some(slot) = s.slots.get(k as usize) {
-                            labels[slot.local_index as usize] = first;
-                        }
-                    });
-                }
-                let (_, _, steps, iters) = g.state(root).ok_or(BAD)?;
+                let (steps, iters) = if let Some(root) = g.island_of(b.id.index) {
+                    if labels[i] == NULL_INDEX {
+                        let mut first = NULL_INDEX;
+                        g.visit_bodies(root, |k| first = first.min(k));
+                        g.visit_bodies(root, |k| {
+                            if let Some(slot) = s.slots.get(k as usize) {
+                                labels[slot.local_index as usize] = first;
+                            }
+                        });
+                    }
+                    let (_, _, steps, iters) = g.state(root).ok_or(BAD)?;
+                    (steps, iters)
+                } else {
+                    labels[i] = b.id.index;
+                    kinematics[i]
+                };
                 h.push_u64(b.id.raw());
                 h.push_u32(labels[i]);
                 h.push_u32(steps + cfg.substeps);
@@ -336,6 +431,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let awake_len = s.sets.awake_set.sims.len();
         self.solver.budget.resize(awake_len, Budget::default());
         let prep = &mut self.solver.prepared;
+        let kinematics = &prep.topology.kinematic_budgets;
         prep.bodies.resize(awake_len, SlimBody::default());
         prep.has_rotating = false;
         prep.soft.fill(None);
@@ -354,6 +450,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let uniform_budget = if let Some(only_id) = single_island {
             islands.state(only_id).map(|(_, _, x, y)| (x, y))
         } else if cacheable
+            && kinematics.is_empty()
             && prep.topology.extra_budget_bodies.is_empty()
             && prep.topology.extra_budget_joints.is_empty()
         {
@@ -387,15 +484,19 @@ impl<P: WorldPos3> World3dCore<P> {
                         let slot = awake_slots[i].1;
                         let bits = slot.locked_axes().0;
                         let kinematic = slot.body_type() == BodyType::Kinematic;
-                        let (x, y) = uniform_budget.unwrap_or_else(|| {
-                            islands
-                                .island_of(b.id.index)
-                                .and_then(|id| islands.state(id))
-                                .map_or(
-                                    (cfg.extra_substeps, cfg.extra_solver_iterations),
-                                    |(_, _, x, y)| (x, y),
-                                )
-                        });
+                        let (x, y) = if kinematic {
+                            kinematics[i]
+                        } else {
+                            uniform_budget.unwrap_or_else(|| {
+                                islands
+                                    .island_of(b.id.index)
+                                    .and_then(|id| islands.state(id))
+                                    .map_or(
+                                        (cfg.extra_substeps, cfg.extra_solver_iterations),
+                                        |(_, _, x, y)| (x, y),
+                                    )
+                            })
+                        };
                         let steps = x + cfg.substeps;
                         local_max = local_max.max(steps);
                         local_uniform &= steps == expected_steps;
@@ -444,6 +545,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             local_inv_i,
                             rot_epoch: 0,
                             bits,
+                            motion: b.motion,
                             kinematic,
                             bullet: slot.flags() & body_flags::IS_BULLET != 0,
                             rotating,
@@ -501,15 +603,19 @@ impl<P: WorldPos3> World3dCore<P> {
                 let slot = awake_slots[i].1;
                 let bits = slot.locked_axes().0;
                 let kinematic = slot.body_type() == BodyType::Kinematic;
-                let (x, y) = uniform_budget.unwrap_or_else(|| {
-                    islands
-                        .island_of(b.id.index)
-                        .and_then(|id| islands.state(id))
-                        .map_or(
-                            (cfg.extra_substeps, cfg.extra_solver_iterations),
-                            |(_, _, x, y)| (x, y),
-                        )
-                });
+                let (x, y) = if kinematic {
+                    kinematics[i]
+                } else {
+                    uniform_budget.unwrap_or_else(|| {
+                        islands
+                            .island_of(b.id.index)
+                            .and_then(|id| islands.state(id))
+                            .map_or(
+                                (cfg.extra_substeps, cfg.extra_solver_iterations),
+                                |(_, _, x, y)| (x, y),
+                            )
+                    })
+                };
                 let steps = x + cfg.substeps;
                 let encoded = if kinematic {
                     slot.local_index + 1
@@ -558,6 +664,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     local_inv_i,
                     rot_epoch: 0,
                     bits,
+                    motion: b.motion,
                     kinematic,
                     bullet: slot.flags() & body_flags::IS_BULLET != 0,
                     rotating,
@@ -664,7 +771,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if !self.s.trees.is_empty() {
             self.s
                 .trees
-                .finish_tick(dt, self.s.config, self.s.gravity)?;
+                .finish_tick(dt, self.s.config, self.s.gravity, &mut self.events)?;
             self.commit_tree_wakes()?;
         }
         Ok(())

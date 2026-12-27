@@ -312,7 +312,7 @@ fn slow_link_passage_survives_center_crossing_and_rewind() {
     w.step(0.01).unwrap();
 }
 #[test]
-fn subdivision_failure_is_atomic_across_bodies_and_trees() {
+fn subdivision_budget_clamps_without_aborting_bodies_or_trees() {
     let mut w = world(-Vec3::Y * 9.81);
     add(&mut w, BodyDesc3d::dynamic_at(Vec3::X * 10.), ball());
     floating(&mut w, Vec3::ZERO, Vec3::Y, ball());
@@ -328,9 +328,10 @@ fn subdivision_failure_is_atomic_across_bodies_and_trees() {
     .unwrap();
     w.create_articulation(tree).unwrap();
     let h = digest(&w);
-    assert_eq!(w.step(DT), Err(PhysicsError::InvalidParameter));
-    assert_eq!(digest(&w), h);
-    assert_eq!(w.step_index(), 0);
+    w.step(DT).unwrap();
+    assert_ne!(digest(&w), h);
+    assert_eq!(w.step_index(), 1);
+    assert!(w.events().quarantined.is_empty());
 }
 #[test]
 fn mid_step_failure_rolls_back_earlier_substeps() {

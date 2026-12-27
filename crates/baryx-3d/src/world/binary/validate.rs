@@ -310,7 +310,9 @@ pub(super) fn restore<P: WorldPos3>(
     Arc::make_mut(&mut w.s.chunks).rebuild_index();
     w.proxies_by_shape.resize(w.s.shapes.len(), None);
     for &i in &w.s.sets.awake_set.body_indices {
-        w.islands.try_add_body(i, true)?;
+        if w.s.slots.get(i as usize).ok_or(BAD)?.body_type() == BodyType::Dynamic {
+            w.islands.try_add_body(i, true)?;
+        }
     }
     let sleeping = w.s.sets.sleeping_directory().clone();
     for slab in sleeping.iter().flatten() {

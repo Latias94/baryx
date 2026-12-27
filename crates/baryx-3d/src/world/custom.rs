@@ -44,6 +44,14 @@ pub trait UserConstraint3d: UserConstraint + Send + Sync {
     fn block_order(&self) -> u32 {
         0
     }
+    /// Selects local quarantine for invalid row values or scatter impulses.
+    ///
+    /// The default propagates callback errors through a step transaction.
+    /// With local quarantine, invalid rows are cleared and the dynamic endpoints
+    /// are quarantined. The rest of the world completes the step.
+    fn quarantine_on_solver_error(&self) -> bool {
+        false
+    }
     /// Whether this constraint keeps its participating islands awake.
     /// Defaults to `true` for conservative backwards compatibility; override to `false`
     /// when a constraint (such as a parked vehicle) allows its chassis and supports to sleep.
@@ -380,6 +388,25 @@ impl Custom {
                 .map(|(a, b)| (a.index, b.index))
         })
     }
+    pub fn kinematic_edges<'a, P: WorldPos3>(
+        &'a self,
+        s: &'a State<P>,
+    ) -> impl Iterator<Item = [BodyId; 2]> + 'a {
+        self.blocks.iter().flat_map(move |block| {
+            let members = block.object.bodies();
+            let enabled = members
+                .iter()
+                .all(|&id| s.slot(id).is_ok_and(|slot| slot.set_index != SET_DISABLED));
+            let active = members
+                .iter()
+                .chain(&block.supports)
+                .copied()
+                .filter(move |&id| {
+                    enabled && s.slot(id).is_ok_and(|slot| slot.set_index == SET_AWAKE)
+                });
+            active.clone().zip(active.skip(1)).map(|(a, b)| [a, b])
+        })
+    }
     pub fn sleep_preventing_bodies(&self) -> impl Iterator<Item = BodyId> + '_ {
         self.blocks
             .iter()
@@ -435,11 +462,17 @@ impl Custom {
     pub fn is_empty(&self) -> bool {
         self.blocks.is_empty()
     }
+    pub fn requires_step_journal(&self) -> bool {
+        self.blocks
+            .iter()
+            .any(|block| !block.object.quarantine_on_solver_error())
+    }
     pub fn prepare<P: WorldPos3>(
         &mut self,
-        s: &State<P>,
+        s: &mut State<P>,
         graph: &mut ConstraintGraph,
         g: &PersistentIslandGraph,
+        kinematics: &[(u32, u32)],
         dt: f32,
     ) -> Res {
         self.order.clear();
@@ -477,6 +510,10 @@ impl Custom {
                         steps = steps.max(x);
                         iters = iters.max(y);
                     }
+                }
+                if let Some(i) = solver::kinematic_index(&s.slots, body.index) {
+                    steps = steps.max(kinematics[i].0);
+                    iters = iters.max(kinematics[i].1);
                 }
                 b.ends.push(Endpoint {
                     body,
@@ -544,7 +581,10 @@ impl Custom {
                 )
                 .with_live_supports(&b.live),
             );
-            validate(&b.candidate[..b.count])?;
+            if let Err(error) = validate(&b.candidate[..b.count]) {
+                b.handle_solver_error(error, &mut s.sets.awake_set.states)?;
+                continue;
+            }
             b.rows[..b.count].copy_from_slice(&b.candidate[..b.count]);
         }
         Ok(())
@@ -582,53 +622,11 @@ impl Custom {
             let count = b.count;
             b.candidate.resize(count, ConstraintRow::default());
             b.candidate[..count].copy_from_slice(&b.rows[..count]);
-            let apply_bias = matches!(phase, Stage::Push);
-            match phase {
-                Stage::Warm => {
-                    b.object.prepare_substep(
-                        &mut ConstraintStageContext::new(
-                            tick,
-                            step,
-                            b.h,
-                            b.ordinal,
-                            apply_bias,
-                            &mut b.candidate[..count],
-                        )
-                        .with_live_supports(&b.live),
-                    );
-                    validate(&b.candidate[..count])?;
-                    if !warm {
-                        b.rows[..count].copy_from_slice(&b.candidate[..count]);
-                        b.clear();
-                        continue;
-                    }
-                    b.object.warm_start(
-                        &mut ConstraintStageContext::new(
-                            tick,
-                            step,
-                            b.h,
-                            b.ordinal,
-                            apply_bias,
-                            &mut b.candidate[..count],
-                        )
-                        .with_live_supports(&b.live),
-                    );
-                    validate(&b.candidate[..count])?;
-                    for i in 0..count {
-                        let imp = b.candidate[i].impulse;
-                        b.scatter(i, imp)?;
-                    }
-                }
-                Stage::Push | Stage::Relax if b.object.sequential_rows() => {
-                    b.before.resize(count, 0.);
-                    for i in 0..count {
-                        let velocity = b.velocity(i)?;
-                        for j in 0..count {
-                            b.before[j] = b.candidate[j].impulse;
-                        }
-                        b.object.solve_row(
-                            i,
-                            velocity,
+            let result = (|| {
+                let apply_bias = matches!(phase, Stage::Push);
+                match phase {
+                    Stage::Warm => {
+                        b.object.prepare_substep(
                             &mut ConstraintStageContext::new(
                                 tick,
                                 step,
@@ -640,45 +638,101 @@ impl Custom {
                             .with_live_supports(&b.live),
                         );
                         validate(&b.candidate[..count])?;
-                        check((0..count).all(|j| j == i || b.candidate[j].impulse == b.before[j]))?;
-                        let delta = b.candidate[i].impulse - b.before[i];
-                        b.scatter(i, delta)?;
+                        if !warm {
+                            b.rows[..count].copy_from_slice(&b.candidate[..count]);
+                            b.clear();
+                            return Ok(false);
+                        }
+                        b.object.warm_start(
+                            &mut ConstraintStageContext::new(
+                                tick,
+                                step,
+                                b.h,
+                                b.ordinal,
+                                apply_bias,
+                                &mut b.candidate[..count],
+                            )
+                            .with_live_supports(&b.live),
+                        );
+                        validate(&b.candidate[..count])?;
+                        for i in 0..count {
+                            let imp = b.candidate[i].impulse;
+                            b.scatter(i, imp)?;
+                        }
+                    }
+                    Stage::Push | Stage::Relax if b.object.sequential_rows() => {
+                        b.before.resize(count, 0.);
+                        for i in 0..count {
+                            let velocity = b.velocity(i)?;
+                            for j in 0..count {
+                                b.before[j] = b.candidate[j].impulse;
+                            }
+                            b.object.solve_row(
+                                i,
+                                velocity,
+                                &mut ConstraintStageContext::new(
+                                    tick,
+                                    step,
+                                    b.h,
+                                    b.ordinal,
+                                    apply_bias,
+                                    &mut b.candidate[..count],
+                                )
+                                .with_live_supports(&b.live),
+                            );
+                            validate(&b.candidate[..count])?;
+                            check(
+                                (0..count).all(|j| j == i || b.candidate[j].impulse == b.before[j]),
+                            )?;
+                            let delta = b.candidate[i].impulse - b.before[i];
+                            b.scatter(i, delta)?;
+                        }
+                    }
+                    Stage::Push | Stage::Relax => {
+                        for i in 0..count {
+                            let v = b.velocity(i)?;
+                            b.object.row_velocity(i, v);
+                        }
+                        b.object.solve_rows(
+                            &mut ConstraintStageContext::new(
+                                tick,
+                                step,
+                                b.h,
+                                b.ordinal,
+                                apply_bias,
+                                &mut b.candidate[..count],
+                            )
+                            .with_live_supports(&b.live),
+                        );
+                        validate(&b.candidate[..count])?;
+                        for i in 0..count {
+                            let delta = b.candidate[i].impulse - b.rows[i].impulse;
+                            b.scatter(i, delta)?;
+                        }
+                    }
+                    Stage::Store => {
+                        b.object.store_impulses(
+                            &ConstraintStageContext::new(
+                                tick,
+                                step,
+                                b.h,
+                                b.ordinal,
+                                apply_bias,
+                                &mut b.candidate[..count],
+                            )
+                            .with_live_supports(&b.live),
+                        );
+                        validate(&b.candidate[..count])?;
+                        return Ok(false);
                     }
                 }
-                Stage::Push | Stage::Relax => {
-                    for i in 0..count {
-                        let v = b.velocity(i)?;
-                        b.object.row_velocity(i, v);
-                    }
-                    b.object.solve_rows(
-                        &mut ConstraintStageContext::new(
-                            tick,
-                            step,
-                            b.h,
-                            b.ordinal,
-                            apply_bias,
-                            &mut b.candidate[..count],
-                        )
-                        .with_live_supports(&b.live),
-                    );
-                    validate(&b.candidate[..count])?;
-                    for i in 0..count {
-                        let delta = b.candidate[i].impulse - b.rows[i].impulse;
-                        b.scatter(i, delta)?;
-                    }
-                }
-                Stage::Store => {
-                    b.object.store_impulses(
-                        &ConstraintStageContext::new(
-                            tick,
-                            step,
-                            b.h,
-                            b.ordinal,
-                            apply_bias,
-                            &mut b.candidate[..count],
-                        )
-                        .with_live_supports(&b.live),
-                    );
+                Ok(true)
+            })();
+            match result {
+                Ok(true) => (),
+                Ok(false) => continue,
+                Err(error) => {
+                    b.handle_solver_error(error, states)?;
                     continue;
                 }
             }
@@ -746,6 +800,22 @@ impl Block {
             }
         })
     }
+    fn handle_solver_error(&mut self, error: PhysicsError, states: &mut [BodyState3d]) -> Res {
+        if !self.object.quarantine_on_solver_error() {
+            return Err(error);
+        }
+        self.rows.fill(ConstraintRow::default());
+        self.candidate.fill(ConstraintRow::default());
+        for end in &self.ends {
+            if end.slot.body_type() == BodyType::Dynamic && end.slot.set_index == SET_AWAKE {
+                states[end.slot.local_index as usize] = BodyState3d {
+                    flags: 1,
+                    ..Default::default()
+                };
+            }
+        }
+        Ok(())
+    }
     fn clear(&mut self) {
         for row in &mut self.rows {
             row.impulse = 0.;
@@ -807,7 +877,7 @@ impl<P: WorldPos3> World3dCore<P> {
             return Ok(());
         }
         loop {
-            self.broad.clear_wakes();
+            self.broad.wakes.clear();
             for b in &self.s.custom.blocks {
                 let members = b.object.bodies().iter().chain(&b.supports).copied();
                 if members.clone().any(|id| {
@@ -815,17 +885,17 @@ impl<P: WorldPos3> World3dCore<P> {
                         s.body_type() == BodyType::Dynamic && s.set_index == SET_AWAKE
                     })
                 }) {
-                    self.broad.static_wakes.extend(members.filter(|&id| {
+                    self.broad.wakes.bodies.extend(members.filter(|&id| {
                         self.s
                             .slot(id)
                             .is_ok_and(|s| s.set_index >= FIRST_SLEEPING_SET)
                     }));
                 }
             }
-            if self.broad.static_wakes.is_empty() {
+            if self.broad.wakes.bodies.is_empty() {
                 break;
             }
-            self.plan_wakes()?;
+            self.preflight_wakes()?;
             self.commit_wakes()?;
             self.broad.relink = true;
         }
@@ -868,25 +938,17 @@ impl<P: WorldPos3> World3dCore<P> {
         {
             dependencies(&object, &self.s, &mut owners)?;
         }
-        if self.limits.is_some() {
-            let mut plan = ::core::mem::take(&mut self.pools.plan);
-            plan.clear();
-            for &id in bodies {
-                plan.wake(&self.s, self.s.slot(id)?)?;
-            }
-            let res = plan.check(self);
-            self.pools.plan = plan;
-            res?;
-        }
-
         let id = self.s.custom.owner.bind(self.s.custom.next);
         let next = id
             .raw()
             .checked_add(1)
             .ok_or(PhysicsError::CapacityExceeded)?;
+        self.broad.wakes.clear();
         for &id in bodies {
-            self.wake_body(id)?;
+            self.collect_body_and_dependents(id);
         }
+        self.preflight_wakes()?;
+        self.commit_wakes()?;
         self.s.custom.next = next;
         if let Some(i) = spare {
             let mut block = self.s.custom.spare.swap_remove(i);
@@ -991,8 +1053,8 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     fn wake_constraint(&mut self, i: usize) -> Res {
         let block = &self.s.custom.blocks[i];
-        self.broad.clear_wakes();
-        self.broad.static_wakes.extend(
+        self.broad.wakes.clear();
+        self.broad.wakes.bodies.extend(
             block
                 .object
                 .bodies()
@@ -1005,6 +1067,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         .is_ok_and(|slot| slot.set_index >= FIRST_SLEEPING_SET)
                 }),
         );
-        self.wake_collected()
+        self.preflight_wakes()?;
+        self.commit_wakes()
     }
 }
