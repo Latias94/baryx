@@ -8,9 +8,13 @@ pub(super) fn encode(world: &World2d, out: &mut Vec<u8>) -> Result<(), PhysicsEr
         .joints
         .iter()
         .enumerate()
-        .filter(|(_, j)| j.alive && j.desc.breakable());
+        .filter(|(_, j)| j.alive && j.desc.descriptor.breakable());
     let n = limits.clone().count();
-    if n == 0 && world.compounds.0.is_empty() && world.broken_joints().is_empty() {
+    let options = world.joints.iter().enumerate().filter(|(_, j)| {
+        j.alive && (j.desc.limit_spring.is_some() || j.desc.break_impulse.is_some())
+    });
+    let extra = options.clone().count();
+    if n == 0 && extra == 0 && world.compounds.0.is_empty() && world.broken_joints().is_empty() {
         return Ok(());
     }
     let mut bytes = Vec::new();
@@ -39,6 +43,19 @@ pub(super) fn encode(world: &World2d, out: &mut Vec<u8>) -> Result<(), PhysicsEr
         w.finite_f32(e.force)?;
         w.finite_f32(e.torque)?;
     }
+    // Optional, strictly slot-ordered suffix. Unconfigured worlds keep their bytes.
+    if extra != 0 {
+        write_len(&mut w, extra)?;
+        for (i, j) in options {
+            w.u32(i as u32)?;
+            w.u32(j.desc.break_impulse.unwrap_or(0.).to_bits())?;
+            w.u8(j.desc.limit_spring.is_some() as u8)?;
+            if let Some(sp) = j.desc.limit_spring {
+                w.finite_f32(sp.hertz)?;
+                w.finite_f32(sp.damping_ratio)?;
+            }
+        }
+    }
     append_section(out, TAG, 1, &bytes)
 }
 pub(super) fn decode(
@@ -61,12 +78,15 @@ pub(super) fn decode(
             .get_mut(i as usize)
             .filter(|j| j.alive)
             .ok_or(InvalidHandle)?;
-        for target in [&mut j.desc.break_force, &mut j.desc.break_torque] {
+        for target in [
+            &mut j.desc.descriptor.break_force,
+            &mut j.desc.descriptor.break_torque,
+        ] {
             let bits = r.u32()?;
             *target = (bits != 0).then(|| f32::from_bits(bits));
         }
         j.desc.validate_limits()?;
-        if !j.desc.breakable() {
+        if !j.desc.descriptor.breakable() {
             return Err(BinaryMalformed);
         }
     }
@@ -120,7 +140,7 @@ pub(super) fn decode(
         });
     }
     let events = count(&mut r, world.joints.len(), 32)?;
-    if n == 0 && bindings == 0 && events == 0 {
+    if n == 0 && bindings == 0 && events == 0 && r.remaining() == 0 {
         return Err(BinaryMalformed);
     }
     for _ in 0..events {
@@ -155,6 +175,34 @@ pub(super) fn decode(
             force,
             torque,
         });
+    }
+    if r.remaining() != 0 {
+        let extra = count(&mut r, world.joint_ids.live_count(), 9)?;
+        if extra == 0 {
+            return Err(BinaryMalformed);
+        }
+        let mut prev = None;
+        for _ in 0..extra {
+            let index = r.u32()?;
+            if prev.is_some_and(|p| p >= index) {
+                return Err(BinaryMalformed);
+            }
+            prev = Some(index);
+            let j = world
+                .joints
+                .get_mut(index as usize)
+                .filter(|j| j.alive)
+                .ok_or(InvalidHandle)?;
+            let bits = r.u32()?;
+            j.desc.break_impulse = (bits != 0).then(|| f32::from_bits(bits));
+            if read_bool(&mut r)? {
+                j.desc.limit_spring =
+                    Some(crate::LimitSpring2d::new(r.finite_f32()?, r.finite_f32()?));
+            } else if bits == 0 {
+                return Err(BinaryMalformed);
+            }
+            j.desc.validate_limits()?;
+        }
     }
     finish(&r)
 }

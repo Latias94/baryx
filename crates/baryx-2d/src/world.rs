@@ -48,6 +48,7 @@ mod query;
 mod reconcile;
 pub use baryx_core::{BodyChangeFlags, ReconcileOutcome, ReconcilePolicy};
 mod trial;
+mod welding;
 pub use extension::*;
 use hooks::Passage;
 pub use hooks::*;
@@ -223,6 +224,9 @@ pub struct World2d {
     islands: IslandTracker,
     sleep_flags: Vec<SleepFlags>,
     sweep_hits: Vec<ccd::Impact>,
+    sweep_bvh: bvh::DynamicBvh4_2d,
+    recasts: ccd::RecastScratch,
+    wind_shapes: Vec<ShapeId>,
     sweep_followups: Vec<ccd::Impact>,
     sweep_blocked: Vec<bool>,
     sweep_sensor_hits: Vec<ccd::SensorSweepHit>,
@@ -365,6 +369,9 @@ impl Clone for World2d {
             islands: self.islands.clone(),
             sleep_flags: self.sleep_flags.clone(),
             sweep_hits: self.sweep_hits.clone(),
+            sweep_bvh: self.sweep_bvh.clone(),
+            recasts: self.recasts.clone(),
+            wind_shapes: self.wind_shapes.clone(),
             sweep_followups: self.sweep_followups.clone(),
             sweep_blocked: self.sweep_blocked.clone(),
             sweep_sensor_hits: self.sweep_sensor_hits.clone(),
@@ -461,6 +468,9 @@ impl World2d {
             one_way_count: 0,
             sleep_flags: Vec::new(),
             sweep_hits: Vec::new(),
+            sweep_bvh: Default::default(),
+            recasts: Default::default(),
+            wind_shapes: Vec::new(),
             sweep_followups: Vec::new(),
             sweep_blocked: Vec::new(),
             sweep_sensor_hits: Vec::new(),

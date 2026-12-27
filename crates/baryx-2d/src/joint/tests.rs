@@ -62,7 +62,7 @@ fn cached(kind: JointKind2d, value: f32, teleported: bool) -> PreparedJoint2d {
     } else {
         b.world_center = Vec2::X * value;
     }
-    PreparedJoint2d::prepare(0, &record, &BodyData2d::default(), &b, 0, 1, H, 1, 1.0)
+    PreparedJoint2d::prepare(0, &record, &BodyData2d::default(), &b, 0, 1, H, 1.0)
 }
 #[test]
 fn disabled_motors_discard_stale_warm_start() {

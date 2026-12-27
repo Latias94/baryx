@@ -329,7 +329,7 @@ impl World2d {
             || result.linear_drag_impulse != Vec2::ZERO
             || result.angular_drag_impulse != 0.;
         if result.applied {
-            if !b.awake {
+            if wake == BuoyancyWakePolicy::Wake {
                 self.wake_body_internal(i);
             }
             let b = &mut self.bodies[i];

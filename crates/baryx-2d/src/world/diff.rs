@@ -941,6 +941,30 @@ fn diff_joint_record_2d(
                 f32_bits(db.break_torque.unwrap_or(0.)),
             )
         })
+        .or_else(|| {
+            check_bits_joint(
+                id,
+                "break_impulse",
+                f32_bits(da.break_impulse.unwrap_or(0.)),
+                f32_bits(db.break_impulse.unwrap_or(0.)),
+            )
+        })
+        .or_else(|| {
+            check_bits_joint(
+                id,
+                "limit_hertz",
+                f32_bits(da.limit_spring.map_or(0., |s| s.hertz)),
+                f32_bits(db.limit_spring.map_or(0., |s| s.hertz)),
+            )
+        })
+        .or_else(|| {
+            check_bits_joint(
+                id,
+                "limit_damping_ratio",
+                f32_bits(da.limit_spring.map_or(0., |s| s.damping_ratio)),
+                f32_bits(db.limit_spring.map_or(0., |s| s.damping_ratio)),
+            )
+        })
         .or_else(|| check_bits_joint(id, "hertz", f32_bits(da.hertz), f32_bits(db.hertz)))
         .or_else(|| {
             check_bits_joint(

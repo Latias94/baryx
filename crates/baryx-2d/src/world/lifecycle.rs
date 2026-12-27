@@ -128,7 +128,7 @@ impl World2d {
                 }
                 c.retired = true;
                 self.removals.retired = true;
-                (c.body_a, c.body_b, live)
+                (c.body_a, c.body_b, live && !c.is_sensor)
             };
             let second = b.index as usize == i;
             edge = self.removals.next[edge][usize::from(second)];
@@ -191,14 +191,16 @@ impl World2d {
         &mut self,
         id: ShapeId,
         old_aabb: Aabb2,
-        pure_sensor_edit: bool,
+        keep_mass: bool,
     ) -> Result<(), PhysicsError> {
         let i = id.index as usize;
         let owner = self.shapes[i].body_id;
         let bi = owner.index as usize;
         let mut body = self.bodies[bi];
         let kind = self.body_type(owner).ok_or(PhysicsError::InvalidHandle)?;
-        if kind == BodyType::Dynamic && !pure_sensor_edit {
+        // A collision-mask edit preserves mass even on a solid support.
+        let pure_sensor_edit = keep_mass && (!self.shapes[i].alive || self.shapes[i].is_sensor);
+        if kind == BodyType::Dynamic && !keep_mass {
             self.recompute_body_mass(
                 &mut body,
                 &self.shapes[self.bodies[bi].first_shape as usize],
@@ -245,14 +247,16 @@ impl World2d {
         });
         self.latches.retain(|l| l.a != id && l.b != id);
         self.prune_passages(true);
-        if kind == BodyType::Static {
-            self.wake_shape_contact_neighbors(id);
-        } else {
-            self.wake_body_internal(bi);
-            self.wake_contact_neighbors(owner);
-            self.wake_joint_neighbors(owner);
+        if !pure_sensor_edit {
+            if kind == BodyType::Static {
+                self.wake_shape_contact_neighbors(id);
+            } else {
+                self.wake_body_internal(bi);
+                self.wake_contact_neighbors(owner);
+                self.wake_joint_neighbors(owner);
+            }
+            self.wake_sleepers_in_aabb(wake_area);
         }
-        self.wake_sleepers_in_aabb(wake_area);
         self.resume_contacts();
         for list in [&mut self.contacts, &mut self.sleeping_contacts] {
             list.retain(|c| {
@@ -268,6 +272,8 @@ impl World2d {
         self.pending_lifecycle_events.sort_canonical();
         if kind == BodyType::Static {
             self.static_bvh_dirty = true
+        } else if !body.awake && pure_sensor_edit {
+            self.sleeping_bvh_dirty = true;
         } else {
             self.awake_bvh_dirty = true
         }

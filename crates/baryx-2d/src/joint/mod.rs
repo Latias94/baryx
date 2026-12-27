@@ -7,7 +7,9 @@ mod solve;
 #[cfg(test)]
 mod tests;
 
-pub use desc::{BreakableJointDesc2d, JointDesc2d, JointKind2d, JointSpring2d};
+pub use desc::{
+    BreakableJointDesc2d, JointDesc2d, JointKind2d, JointOptions2d, JointSpring2d, LimitSpring2d,
+};
 
 use baryx_core::solver_sets::Softness;
 use baryx_foundation::id::BodyId;
@@ -24,7 +26,7 @@ pub(crate) struct JointRecord2d {
     /// Whether this joint slot is alive.
     pub alive: bool,
     /// Joint definition.
-    pub desc: BreakableJointDesc2d,
+    pub desc: JointOptions2d,
     /// Optional unified spring overlay (for `Revolute`, `Prismatic`, or `Distance`).
     pub spring: Option<JointSpring2d>,
     /// Cached linear warm-start impulse.
@@ -66,7 +68,7 @@ pub(crate) struct ReactionPeak {
     pub h: f32,
 }
 impl ReactionPeak {
-    pub fn new(desc: &BreakableJointDesc2d) -> Self {
+    pub fn new(desc: &JointOptions2d) -> Self {
         Self {
             enabled: desc.breakable(),
             ..Self::default()
@@ -148,6 +150,7 @@ pub(crate) struct PreparedJoint2d {
     pub kind: JointKind2d,
     pub spring: Option<JointSpring2d>,
     pub spring_softness: Softness,
+    pub limit_softness: Option<Softness>,
     pub wheel_spring_softness: Softness,
     pub linear_impulse: Vec2,
     pub angular_impulse: f32,
@@ -295,34 +298,55 @@ pub(crate) fn anchor_impulse_f64(
     (Vec2::new(x as f32, y as f32), torque(ra), torque(rb))
 }
 
+// A compliant stop acts only on its own side of the range. Hard stops
+// retain speculative braking for motion that would cross the bound.
+#[derive(Clone, Copy)]
+struct LimitResponse {
+    soft: Softness,
+    spring: bool,
+    biased: bool,
+}
+impl PreparedJoint2d {
+    fn limit_response(&self, use_bias: bool) -> LimitResponse {
+        LimitResponse {
+            soft: self.limit_softness.unwrap_or(self.softness),
+            spring: self.limit_softness.is_some(),
+            biased: use_bias || self.is_soft || self.limit_softness.is_some(),
+        }
+    }
+}
+impl LimitResponse {
+    fn unilateral(self, momentum: f32, mass: f32, gap: f32, h: f32) -> f32 {
+        let impulse = if self.spring && gap > 0. {
+            0.
+        } else if !self.spring && gap >= 0. {
+            momentum - mass * (gap / h)
+        } else if self.biased {
+            self.soft.mass_scale * (momentum - mass * (self.soft.bias_rate * gap))
+        } else {
+            momentum
+        };
+        max_f32(impulse, 0.)
+    }
+}
+
 // Project both unilateral rows from the same free momentum. Only one can
 // be positive, so their signed difference is a lossless warm-start cache.
-#[allow(clippy::too_many_arguments)]
 fn solve_limit(
     cache: &mut f32,
     speed: f32,
     mass: f32,
     lower_gap: f32,
     upper_gap: Option<f32>,
-    soft: Softness,
+    response: LimitResponse,
     h: f32,
-    use_bias: bool,
 ) -> f32 {
     let old = *cache;
     let free = old - mass * speed;
-    let row = |momentum: f32, gap: f32| {
-        let impulse = if gap >= 0.0 {
-            momentum - mass * (gap / h)
-        } else if use_bias {
-            soft.mass_scale * (momentum - mass * (soft.bias_rate * gap))
-        } else {
-            momentum
-        };
-        max_f32(impulse, 0.0)
-    };
+    let soft = response.soft;
     *cache = if let Some(upper) = upper_gap {
-        row(free, lower_gap) - row(-free, upper)
-    } else if use_bias {
+        response.unilateral(free, mass, lower_gap, h) - response.unilateral(-free, mass, upper, h)
+    } else if response.biased {
         old - mass * (soft.mass_scale * speed + soft.mass_scale * soft.bias_rate * lower_gap)
             - soft.impulse_scale * old
     } else {
@@ -331,27 +355,18 @@ fn solve_limit(
     *cache - old
 }
 
-// Upper-only unilateral row used by zero-lower-bound slack distance ropes (`min_length == 0`).
-#[allow(clippy::too_many_arguments)]
+// A slack rope has no lower stop at zero length.
 fn solve_upper_limit(
     cache: &mut f32,
     speed: f32,
     mass: f32,
     upper_gap: f32,
-    soft: Softness,
+    response: LimitResponse,
     h: f32,
-    use_bias: bool,
 ) -> f32 {
     let old = *cache;
     let free = old - mass * speed;
-    let upper = if upper_gap >= 0.0 {
-        (-free) - mass * (upper_gap / h)
-    } else if use_bias {
-        soft.mass_scale * ((-free) - mass * (soft.bias_rate * upper_gap))
-    } else {
-        -free
-    };
-    *cache = -max_f32(upper, 0.0);
+    *cache = -response.unilateral(-free, mass, upper_gap, h);
     *cache - old
 }
 

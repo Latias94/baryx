@@ -226,13 +226,16 @@ impl Offset for DVec2 {
     }
 }
 impl Frame<'_> {
-    fn ready(&self) -> Res<()> {
-        if self.world.sleeping_bvh_dirty
-            || self.world.awake_bvh_dirty
-            || self.world.static_bvh_dirty
-        {
-            return Err(PhysicsError::InvalidParameter);
-        }
+    fn dirty(&self) -> bool {
+        self.world.sleeping_bvh_dirty || self.world.awake_bvh_dirty || self.world.static_bvh_dirty
+    }
+    fn live_indices(&self) -> impl Iterator<Item = u32> + '_ {
+        let w = self.world;
+        w.shapes.iter().enumerate().filter_map(|(index, s)| {
+            (s.alive && !w.bodies[s.body_id.index as usize].quarantined).then_some(index as u32)
+        })
+    }
+    fn validate_origin(&self) -> Res<()> {
         if !self.local.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -269,7 +272,7 @@ impl Frame<'_> {
         filter: QueryFilter2d,
         mut f: impl FnMut(ShapeId, &ShapeRecord2d, Transform2),
     ) -> Res<()> {
-        self.ready()?;
+        self.validate_origin()?;
         if filter.body_types & !7 != 0 {
             return Err(PhysicsError::InvalidParameter);
         }
@@ -288,7 +291,8 @@ impl Frame<'_> {
         };
         // Published leaves already exclude disabled bodies and test both
         // collision masks. Avoid chasing body metadata for unrestricted queries.
-        let unrestricted = filter.body_types == 7
+        let unrestricted = !self.dirty()
+            && filter.body_types == 7
             && filter.sensor_mode == SensorMode::Include
             && filter.exclude_body.is_none()
             && filter.exclude_shape.is_none()
@@ -311,6 +315,10 @@ impl Frame<'_> {
                 );
             }
         };
+        if self.dirty() {
+            self.live_indices().for_each(test);
+            return Ok(());
+        }
         for tree in [&w.static_bvh, &w.sleeping_bvh, &w.awake_bvh] {
             tree.query_aabb_with(area, filter.collision, w.config.simd_mode, &mut test)
         }
@@ -682,7 +690,9 @@ macro_rules! queries {
             /// Obtain a guard after step, restore or sync_queries. Dirty trees are rejected.
             pub fn query_view(&self) -> Res<QueryView2d<'_, Self>> {
                 let frame = self.frame(<$point>::ZERO);
-                frame.ready()?;
+                if frame.dirty() {
+                    return Err(PhysicsError::InvalidParameter);
+                }
                 Ok(QueryView2d {
                     world: self,
                     epoch: frame.world.epoch,
@@ -1160,12 +1170,13 @@ macro_rules! queries {
                 filter: QueryFilter2d,
             ) -> Res<Option<WorldPointProjection2d<$point>>> {
                 let frame = self.frame(p);
-                frame.ready()?;
+                frame.validate_origin()?;
                 if filter.body_types & !7 != 0 || max_distance.is_nan() || max_distance < 0.0 {
                     return Err(PhysicsError::InvalidParameter);
                 }
                 let w = frame.world;
-                let unrestricted = filter.body_types == 7
+                let unrestricted = !frame.dirty()
+                    && filter.body_types == 7
                     && filter.sensor_mode == SensorMode::Include
                     && filter.exclude_body.is_none()
                     && filter.exclude_shape.is_none()
@@ -1183,54 +1194,60 @@ macro_rules! queries {
                 } else {
                     f64::INFINITY
                 };
-                for tree in [&w.static_bvh, &w.sleeping_bvh, &w.awake_bvh] {
-                    best_d2 = tree.project_point_best_first(
-                        query_local,
-                        rel_pad,
-                        best_d2,
-                        filter.collision,
-                        |leaf, _| {
-                            let index = leaf.leaf_id;
-                            let s = &w.shapes[index as usize];
-                            if !unrestricted && !filter.accepts(w, index, s) {
-                                return None;
-                            }
-                            let generation = w.shape_ids.generation_of(index)?;
-                            let id = ShapeId::from_raw(index, generation);
-                            let bi = s.body_id.index as usize;
-                            let tf = compose_transform_2d(
-                                Transform2 {
-                                    p: frame.position(bi),
-                                    q: w.bodies[bi].transform.q,
-                                },
-                                s.local_transform,
-                            );
-                            let h = project_point_2d(&s.shape, tf, Vec2::ZERO, w.config.simd_mode);
-                            if h.distance.is_finite()
-                                && h.distance <= max_distance
-                                && best.is_none_or(|old| {
-                                    h.distance
-                                        .total_cmp(&old.distance)
-                                        .then(id.raw().cmp(&old.shape.raw()))
-                                        .is_lt()
-                                })
-                            {
-                                best = Some(WorldPointProjection2d {
-                                    body: s.body_id,
-                                    shape: id,
-                                    subshape: h.subshape,
-                                    material: s.material,
-                                    point: p.shifted(h.point),
-                                    normal: h.normal,
-                                    inside: h.inside,
-                                    distance: h.distance,
-                                });
-                                let d = f64::from(h.distance);
-                                return Some(d * d);
-                            }
-                            None
+                let mut project = |index: u32| {
+                    let s = &w.shapes[index as usize];
+                    if !unrestricted && !filter.accepts(w, index, s) {
+                        return None;
+                    }
+                    let generation = w.shape_ids.generation_of(index)?;
+                    let id = ShapeId::from_raw(index, generation);
+                    let bi = s.body_id.index as usize;
+                    let tf = compose_transform_2d(
+                        Transform2 {
+                            p: frame.position(bi),
+                            q: w.bodies[bi].transform.q,
                         },
+                        s.local_transform,
                     );
+                    let h = project_point_2d(&s.shape, tf, Vec2::ZERO, w.config.simd_mode);
+                    if h.distance.is_finite()
+                        && h.distance <= max_distance
+                        && best.is_none_or(|old| {
+                            h.distance
+                                .total_cmp(&old.distance)
+                                .then(id.raw().cmp(&old.shape.raw()))
+                                .is_lt()
+                        })
+                    {
+                        best = Some(WorldPointProjection2d {
+                            body: s.body_id,
+                            shape: id,
+                            subshape: h.subshape,
+                            material: s.material,
+                            point: p.shifted(h.point),
+                            normal: h.normal,
+                            inside: h.inside,
+                            distance: h.distance,
+                        });
+                        let d = f64::from(h.distance);
+                        return Some(d * d);
+                    }
+                    None
+                };
+                if frame.dirty() {
+                    for index in frame.live_indices() {
+                        project(index);
+                    }
+                } else {
+                    for tree in [&w.static_bvh, &w.sleeping_bvh, &w.awake_bvh] {
+                        best_d2 = tree.project_point_best_first(
+                            query_local,
+                            rel_pad,
+                            best_d2,
+                            filter.collision,
+                            |leaf, _| project(leaf.leaf_id),
+                        );
+                    }
                 }
                 Ok(best)
             }

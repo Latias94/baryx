@@ -28,10 +28,26 @@ pub(super) fn append_shapes(
     }
 }
 
+// Static trigger pairs stay in the live table even if the visitor is parked.
+fn live_contact(
+    c: &ContactRecord2d,
+    bodies: &[BodyData2d],
+    slots: &PagedCowVec<BodySlot, 256>,
+) -> bool {
+    bodies[c.body_a.index as usize].awake
+        || bodies[c.body_b.index as usize].awake
+        || (c.is_sensor
+            && [c.body_a, c.body_b].iter().any(|id| {
+                slots
+                    .get(id.index as usize)
+                    .is_some_and(|s| s.body_type() == BodyType::Static)
+            }))
+}
+
 impl World2d {
     pub(super) fn wake_contact_neighbors(&mut self, id: BodyId) {
         for c in self.contacts.iter().chain(&self.sleeping_contacts) {
-            if c.retired {
+            if c.retired || c.is_sensor {
                 continue;
             }
             if c.body_a == id {
@@ -53,7 +69,7 @@ impl World2d {
     }
     pub(super) fn wake_shape_contact_neighbors(&mut self, shape_id: ShapeId) {
         for c in self.contacts.iter().chain(&self.sleeping_contacts) {
-            if c.retired {
+            if c.retired || c.is_sensor {
                 continue;
             }
             if c.shape_a == shape_id {
@@ -84,9 +100,7 @@ impl World2d {
         self.undo.save_parked(&self.sleeping_contacts);
         let len = self.contacts.len();
         self.sleeping_contacts.retain(|c| {
-            if self.bodies[c.body_a.index as usize].awake
-                || self.bodies[c.body_b.index as usize].awake
-            {
+            if live_contact(c, &self.bodies, &self.body_slots) {
                 self.contacts.push(*c);
                 false
             } else {
@@ -101,9 +115,7 @@ impl World2d {
         self.compact_contacts();
         let len = self.sleeping_contacts.len();
         self.contacts.retain(|c| {
-            if self.bodies[c.body_a.index as usize].awake
-                || self.bodies[c.body_b.index as usize].awake
-            {
+            if live_contact(c, &self.bodies, &self.body_slots) {
                 true
             } else {
                 self.undo.save_parked(&self.sleeping_contacts);
@@ -153,7 +165,7 @@ impl World2d {
     pub(super) fn wake_shape_footprint(&mut self, shape_id: u32) {
         let shape = &self.shapes[shape_id as usize];
         let body = &self.bodies[shape.body_id.index as usize];
-        if body.disabled {
+        if body.disabled || shape.is_sensor {
             return;
         }
         let tf = compose_transform_2d(body.transform, shape.local_transform);
@@ -179,7 +191,10 @@ impl World2d {
                 CollisionFilter::ALL,
                 self.config.simd_mode,
                 |other| {
-                    queue.push(self.shapes[other as usize].body_id.index as usize);
+                    let other = &self.shapes[other as usize];
+                    if !other.is_sensor {
+                        queue.push(other.body_id.index as usize);
+                    }
                 },
             );
             self.wake_queue = queue;
@@ -197,7 +212,7 @@ impl World2d {
                 }
                 let mut sid = b.first_shape;
                 while let Some(s) = self.shapes.get(sid as usize) {
-                    if s.alive {
+                    if s.alive && !s.is_sensor {
                         let tf = compose_transform_2d(b.transform, s.local_transform);
                         if s.shape.compute_aabb(tf).intersects(area) {
                             self.wake_queue.push(bi);
@@ -231,9 +246,11 @@ impl World2d {
                     |other| {
                         let o = &self.shapes[other as usize];
                         let j = o.body_id.index as usize;
-                        if self
-                            .allowed_pair(ContactKey2d::new(id, other), filter)
-                            .is_some()
+                        if !s.is_sensor
+                            && !o.is_sensor
+                            && self
+                                .allowed_pair(ContactKey2d::new(id, other), filter)
+                                .is_some()
                             && collide_shapes_2d(
                                 &s.shape,
                                 compose_transform_2d(body.transform, s.local_transform),
@@ -343,6 +360,34 @@ impl World2d {
                 .query_cross_pairs(&self.sleeping_bvh, &mut self.pair_cache);
             self.awake_bvh
                 .query_cross_pairs(&self.static_bvh, &mut self.pair_cache);
+            // Track static/sleeping sensor pairs in the live stream for exit
+            // detection without resuming any parked solid contacts.
+            if self.sleeping_bvh.leaf_count() != 0 && self.static_bvh.leaf_count() != 0 {
+                for (id, s) in self.shapes.iter().enumerate() {
+                    if !s.alive || !s.is_sensor {
+                        continue;
+                    }
+                    let i = s.body_id.index as usize;
+                    let body = &self.bodies[i];
+                    if body.disabled || body.quarantined || body.awake {
+                        continue;
+                    }
+                    let tree = if self
+                        .body_slots
+                        .get(i)
+                        .is_some_and(|v| v.body_type() == BodyType::Static)
+                    {
+                        &self.sleeping_bvh
+                    } else {
+                        &self.static_bvh
+                    };
+                    tree.query_aabb_with(s.aabb, s.filter, self.config.simd_mode, |other| {
+                        if !self.shapes[other as usize].is_sensor {
+                            self.pair_cache.push((id as u32, other));
+                        }
+                    });
+                }
+            }
             for pair in &mut self.pair_cache {
                 if pair.0 > pair.1 {
                     core::mem::swap(&mut pair.0, &mut pair.1);

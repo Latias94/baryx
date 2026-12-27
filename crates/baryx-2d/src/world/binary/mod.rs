@@ -336,8 +336,6 @@ struct Staged {
     world: World2d,
     digest: [u8; 32],
     #[cfg(feature = "f64-world")]
-    legacy: bool,
-    #[cfg(feature = "f64-world")]
     origin: Option<DVec2>,
     #[cfg(feature = "f64-world")]
     positions: Vec<DVec2>,
@@ -396,18 +394,15 @@ fn decode_into(
     } else {
         None
     };
-    // The original empty-world encoder wrote just META and EEXT. It ended
-    // META directly after the origin and hashed the inner world in both modes.
-    let legacy = r.remaining() == 0;
-    if !legacy && config.simd_mode != SimdMode::Auto {
+    if config.simd_mode != SimdMode::Auto {
         return Err(PhysicsError::BinaryMalformed);
     }
     config.simd_mode = receiver.config.simd_mode;
-    let high = if legacy { 0 } else { u64::from(r.u32()?) };
+    let high = u64::from(r.u32()?);
     config.min_parallel_color_constraints =
         usize::try_from((high << 32) | config.min_parallel_color_constraints as u64)
             .map_err(|_| PhysicsError::CapacityExceeded)?;
-    let prev_substep_h = if !legacy && r.remaining() == 4 {
+    let prev_substep_h = if r.remaining() == 4 {
         let h = r.finite_f32()?;
         if h <= 0.0 {
             return Err(PhysicsError::BinaryMalformed);
@@ -432,18 +427,7 @@ fn decode_into(
     world.body_ids = body_ids;
     world.shape_ids = shape_ids;
     world.joint_ids = joint_ids;
-    let (positions, hybrid) = if legacy {
-        if world.body_ids.high_water_mark() != 0
-            || world.shape_ids.high_water_mark() != 0
-            || world.joint_ids.high_water_mark() != 0
-            || receiver.extensions.has_blocks()
-        {
-            return Err(PhysicsError::BinaryMalformed);
-        }
-        (Vec::new(), outputs::Hybrid::default())
-    } else {
-        restore_topology(&mut world, &mut sections, &mut budget, origin)?
-    };
+    let (positions, hybrid) = restore_topology(&mut world, &mut sections, &mut budget, origin)?;
     let ext = section(&mut sections, EXTENSIONS, &budget)?;
     // V1 carries one world-wide duration by default; optional HST2 overrides per-row durations.
     for c in world
@@ -456,22 +440,20 @@ fn decode_into(
     for j in &mut world.joints {
         j.last_h = world.prev_substep_h;
     }
-    if !legacy && sections.remaining() != 0 {
-        let mut stage = 0u8; // 0 = before JCP2, 1 = after JCP2, 2 = after CUST, 3 = after HST2
-        while sections.remaining() != 0 {
-            let (tag, body) = any_section(&mut sections, &budget)?;
-            if tag == additions::TAG && stage < 1 {
-                additions::decode(body, &mut world, &budget)?;
-                stage = 1;
-            } else if tag == CUSTOM && stage < 2 {
-                decode_custom(body, &mut world, &mut budget, registry)?;
-                stage = 2;
-            } else if tag == SUBSTEP_H && stage < 3 {
-                decode_substep_h(body, &mut world)?;
-                stage = 3;
-            } else {
-                return Err(PhysicsError::BinaryMalformed);
-            }
+    let mut stage = 0u8; // 0 = before JCP2, 1 = after JCP2, 2 = after CUST, 3 = after HST2
+    while sections.remaining() != 0 {
+        let (tag, body) = any_section(&mut sections, &budget)?;
+        if tag == additions::TAG && stage < 1 {
+            additions::decode(body, &mut world, &budget)?;
+            stage = 1;
+        } else if tag == CUSTOM && stage < 2 {
+            decode_custom(body, &mut world, &mut budget, registry)?;
+            stage = 2;
+        } else if tag == SUBSTEP_H && stage < 3 {
+            decode_substep_h(body, &mut world)?;
+            stage = 3;
+        } else {
+            return Err(PhysicsError::BinaryMalformed);
         }
     }
     finish(&sections)?;
@@ -489,8 +471,6 @@ fn decode_into(
     Ok(Staged {
         world,
         digest,
-        #[cfg(feature = "f64-world")]
-        legacy,
         #[cfg(feature = "f64-world")]
         origin,
         #[cfg(feature = "f64-world")]
@@ -786,12 +766,7 @@ impl World2dF64 {
             previous: decoded.hybrid.previous,
             moves: decoded.hybrid.moves,
         };
-        let digest = if decoded.legacy {
-            staged.inner.canonical_digest(DigestMode::ExactInternal)
-        } else {
-            staged.canonical_digest(DigestMode::ExactInternal)
-        };
-        match digest {
+        match staged.canonical_digest(DigestMode::ExactInternal) {
             Ok(d) if d == decoded.digest => (),
             result => {
                 return Err(staged

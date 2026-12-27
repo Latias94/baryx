@@ -852,7 +852,7 @@ impl World2d {
             return Err(PhysicsError::NonFinite);
         }
         if force != Vec2::ZERO || torque != 0.0 {
-            if !b.awake {
+            if desc.wake {
                 self.wake_body_internal(b_idx);
             }
             self.bodies[b_idx].force = next_force;
@@ -889,7 +889,8 @@ impl World2d {
         if !b.awake && !desc.wake {
             return Ok(());
         }
-        let mut shapes: Vec<ShapeId> = Vec::new();
+        let shapes = &mut self.wind_shapes;
+        shapes.clear();
         let mut cursor = b.first_shape;
         while let Some(s) = self.shapes.get(cursor as usize) {
             if s.alive
@@ -942,7 +943,7 @@ impl World2d {
             return Err(PhysicsError::NonFinite);
         }
         if total_force != Vec2::ZERO || total_torque != 0.0 {
-            if !b.awake {
+            if desc.wake {
                 self.wake_body_internal(b_idx);
             }
             self.bodies[b_idx].force = next_force;

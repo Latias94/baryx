@@ -120,7 +120,21 @@ impl World2d {
             slot.shape_count += count;
         }
 
-        if body_type == BodyType::Static {
+        let mut cursor = body.first_shape;
+        let sensors_only = (0..count).all(|_| {
+            let s = &self.shapes[cursor as usize];
+            cursor = s.next_body_shape;
+            s.is_sensor
+        });
+        if sensors_only {
+            if body_type == BodyType::Static {
+                self.static_bvh_dirty = true;
+            } else if body.awake {
+                self.awake_bvh_dirty = true;
+            } else {
+                self.sleeping_bvh_dirty = true;
+            }
+        } else if body_type == BodyType::Static {
             self.wake_joint_neighbors(body_id);
             if self.has_sleeping_dynamic_shape() {
                 self.mark_static_changed(b_idx);

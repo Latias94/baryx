@@ -60,6 +60,7 @@ impl PreparedJoint2d {
         let r_b = sb.delta_rot.rotate(self.r_b0);
         let dc = self.base_delta_c + (sb.delta_pos - sa.delta_pos);
 
+        let limit_response = self.limit_response(use_bias);
         match self.kind {
             JointKind2d::Revolute {
                 reference_angle,
@@ -132,9 +133,8 @@ impl PreparedJoint2d {
                         axial_mass,
                         gap,
                         upper,
-                        self.softness,
+                        limit_response,
                         h,
-                        use_bias || self.is_soft,
                     );
                     sa.ang_vel -= i_a * impulse;
                     sb.ang_vel += i_b * impulse;
@@ -220,9 +220,8 @@ impl PreparedJoint2d {
                         cdot,
                         eff_mass,
                         max_length - cur_len,
-                        self.softness,
+                        limit_response,
                         h,
-                        use_bias || self.is_soft,
                     )
                 } else {
                     let (gap, upper) = if min_length >= max_length {
@@ -236,9 +235,8 @@ impl PreparedJoint2d {
                         eff_mass,
                         gap,
                         upper,
-                        self.softness,
+                        limit_response,
                         h,
-                        use_bias || self.is_soft,
                     )
                 };
                 let p = axis * applied;
@@ -359,9 +357,8 @@ impl PreparedJoint2d {
                             axis_mass,
                             trans - lower_translation,
                             upper,
-                            self.softness,
+                            limit_response,
                             h,
-                            use_soft,
                         );
                         let p = axis * dp;
                         sa.lin_vel -= p * m_a;
@@ -538,9 +535,8 @@ impl PreparedJoint2d {
                             axis_mass,
                             translation - lower_translation,
                             upper,
-                            self.softness,
+                            limit_response,
                             h,
-                            use_bias || self.is_soft,
                         );
                         let p = axis * dp;
                         sa.lin_vel -= p * m_a;

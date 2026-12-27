@@ -912,7 +912,7 @@ fn worker_counts_preserve_bytes_after_restore() {
 }
 
 #[test]
-fn original_empty_two_section_frames_remain_readable() {
+fn reject_obsolete_two_section_frames_transactionally() {
     use baryx_foundation::binary::{BinaryWriter, append_section};
     let plain = World2d::new();
     let mut meta = Vec::new();
@@ -945,15 +945,20 @@ fn original_empty_two_section_frames_remain_readable() {
     };
     let mut w = World2d::new();
     w.create_body(BodyDesc2d::dynamic_at(Vec2::Y)).unwrap();
-    w.decode_binary_state(&legacy(WorldKind::World2d, false))
-        .unwrap();
-    assert_eq!(bytes!(w), bytes!(plain));
+    let before = bytes!(w);
+    assert!(
+        w.decode_binary_state(&legacy(WorldKind::World2d, false))
+            .is_err()
+    );
+    assert_eq!(bytes!(w), before);
     #[cfg(feature = "f64-world")]
     {
         let mut h = World2dF64::new();
-        h.decode_binary_state(&legacy(WorldKind::World2dF64, true))
-            .unwrap();
-        assert_eq!(h.origin(), DVec2::new(50_000., 0.));
+        assert!(
+            h.decode_binary_state(&legacy(WorldKind::World2dF64, true))
+                .is_err()
+        );
+        assert_eq!(h.origin(), DVec2::ZERO);
     }
 }
 

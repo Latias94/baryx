@@ -143,7 +143,7 @@ pub enum JointKind2d {
         max_force: f32,
         /// Maximum angular torque (N*m).
         max_torque: f32,
-        /// Per-frame position error gain factor (`0.0..=1.0`, default `0.3`).
+        /// Position error gain per 1/60 second (`0.0..=1.0`, default `0.3`).
         correction_factor: f32,
     },
     /// Suspension wheel joint constraining body B along body A's `local_axis_a` with a damped
@@ -221,6 +221,115 @@ pub struct JointDesc2d {
     pub user_data: u64,
 }
 
+/// Compliance applied only to the active joint stop, independent of the drive spring.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LimitSpring2d {
+    /// Positive stop frequency in Hz.
+    pub hertz: f32,
+    /// Nonnegative damping ratio.
+    pub damping_ratio: f32,
+}
+impl LimitSpring2d {
+    /// Create a stop spring. Parameters are validated at joint creation.
+    pub const fn new(hertz: f32, damping_ratio: f32) -> Self {
+        Self {
+            hertz,
+            damping_ratio,
+        }
+    }
+}
+
+/// Additional joint settings. Both older descriptor types convert with no options set.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JointOptions2d {
+    /// Geometry, drive, and reaction limits.
+    pub descriptor: BreakableJointDesc2d,
+    /// Independent compliance for revolute, prismatic or distance limits.
+    pub limit_spring: Option<LimitSpring2d>,
+    /// Maximum linear reaction impulse per substep, in N s.
+    pub break_impulse: Option<f32>,
+}
+impl From<BreakableJointDesc2d> for JointOptions2d {
+    fn from(descriptor: BreakableJointDesc2d) -> Self {
+        Self {
+            descriptor,
+            limit_spring: None,
+            break_impulse: None,
+        }
+    }
+}
+impl From<JointDesc2d> for JointOptions2d {
+    fn from(d: JointDesc2d) -> Self {
+        BreakableJointDesc2d::from(d).into()
+    }
+}
+impl core::ops::Deref for JointOptions2d {
+    type Target = BreakableJointDesc2d;
+    fn deref(&self) -> &Self::Target {
+        &self.descriptor
+    }
+}
+impl core::ops::DerefMut for JointOptions2d {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.descriptor
+    }
+}
+impl JointOptions2d {
+    /// Set independent stop compliance.
+    pub fn with_limit_spring(mut self, spring: LimitSpring2d) -> Self {
+        self.limit_spring = Some(spring);
+        self
+    }
+    /// Set the peak linear impulse limit in N s.
+    pub fn with_break_impulse(mut self, impulse: f32) -> Self {
+        self.break_impulse = Some(impulse);
+        self
+    }
+    /// Set the force limit in newtons.
+    pub fn with_break_force(mut self, force: f32) -> Self {
+        self.break_force = Some(force);
+        self
+    }
+    /// Set the torque limit in newton metres.
+    pub fn with_break_torque(mut self, torque: f32) -> Self {
+        self.break_torque = Some(torque);
+        self
+    }
+    /// Whether any reaction threshold is configured.
+    pub fn breakable(&self) -> bool {
+        self.break_impulse.is_some() || self.descriptor.breakable()
+    }
+    pub(crate) fn validate_limits(&self) -> Result<(), baryx_foundation::error::PhysicsError> {
+        use baryx_foundation::error::PhysicsError;
+        self.descriptor.validate_limits()?;
+        if let Some(x) = self.break_impulse {
+            if !x.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            if x <= 0. {
+                return Err(PhysicsError::InvalidParameter);
+            }
+        }
+        if let Some(sp) = self.limit_spring {
+            if !sp.hertz.is_finite() || !sp.damping_ratio.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            if sp.hertz <= 0.
+                || sp.damping_ratio < 0.
+                || !matches!(
+                    self.kind,
+                    JointKind2d::Revolute { .. }
+                        | JointKind2d::Prismatic { .. }
+                        | JointKind2d::Distance { .. }
+                )
+            {
+                return Err(PhysicsError::InvalidParameter);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A [JointDesc2d] with optional reaction limits. Kept separate so existing
 /// exhaustive descriptor literals remain valid. Both forms can be passed to create_joint.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -253,6 +362,14 @@ impl From<JointDesc2d> for BreakableJointDesc2d {
     }
 }
 impl BreakableJointDesc2d {
+    /// Attach independent limit compliance, preserving the drive.
+    pub fn with_limit_spring(self, spring: LimitSpring2d) -> JointOptions2d {
+        JointOptions2d::from(self).with_limit_spring(spring)
+    }
+    /// Set a linear impulse threshold in N s.
+    pub fn with_break_impulse(self, impulse: f32) -> JointOptions2d {
+        JointOptions2d::from(self).with_break_impulse(impulse)
+    }
     /// Whether either threshold is configured.
     pub fn breakable(&self) -> bool {
         self.break_force.is_some() || self.break_torque.is_some()
@@ -281,6 +398,14 @@ impl BreakableJointDesc2d {
     }
 }
 impl JointDesc2d {
+    /// Attach independent limit compliance, preserving the drive.
+    pub fn with_limit_spring(self, spring: LimitSpring2d) -> JointOptions2d {
+        JointOptions2d::from(self).with_limit_spring(spring)
+    }
+    /// Set a linear impulse threshold in N s.
+    pub fn with_break_impulse(self, impulse: f32) -> JointOptions2d {
+        JointOptions2d::from(self).with_break_impulse(impulse)
+    }
     /// Associates opaque host metadata with this joint.
     pub const fn with_user_data(mut self, data: u64) -> Self {
         self.user_data = data;
@@ -645,12 +770,13 @@ impl JointDesc2d {
                 enable_motor,
                 motor_speed,
                 max_motor_torque,
+                spring_hertz,
                 ..
             } => {
                 let d = (pb + qb.rotate(local_anchor_b)) - (pa + qa.rotate(local_anchor_a));
                 let axis = qa.rotate(local_axis_a).normalize_or_zero();
                 let perp = Vec2::new(-axis.y, axis.x);
-                if abs_f32(perp.dot(d)) > tol {
+                if abs_f32(perp.dot(d)) > tol || (spring_hertz > 0. && abs_f32(axis.dot(d)) > tol) {
                     return true;
                 }
                 if enable_motor && motor_speed != 0.0 && max_motor_torque > 0.0 {
@@ -677,16 +803,11 @@ impl JointDesc2d {
                 local_anchor_b,
                 local_axis_a,
                 rest_length,
-                spring_hertz,
                 ..
             } => {
-                if spring_hertz == 0.0 {
-                    let d = (pb + qb.rotate(local_anchor_b)) - (pa + qa.rotate(local_anchor_a));
-                    let axis = qa.rotate(local_axis_a).normalize_or_zero();
-                    abs_f32(axis.dot(d) - rest_length) > tol
-                } else {
-                    false
-                }
+                let d = (pb + qb.rotate(local_anchor_b)) - (pa + qa.rotate(local_anchor_a));
+                let axis = qa.rotate(local_axis_a).normalize_or_zero();
+                abs_f32(axis.dot(d) - rest_length) > tol
             }
         }
     }

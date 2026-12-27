@@ -20,7 +20,6 @@ impl PreparedJoint2d {
         encoded_a: u32,
         encoded_b: u32,
         h: f32,
-        substeps: u32,
         warm_start_scale: f32,
     ) -> Self {
         let (loc_a, loc_b) = match record.desc.kind {
@@ -75,9 +74,9 @@ impl PreparedJoint2d {
             correction_factor, ..
         } = &mut kind
         {
-            // Compose the same frame gain over any number of substeps.
+            // The authored gain is per 1/60 second. Compose it over actual elapsed time.
             *correction_factor =
-                1. - baryx_foundation::math::powf(1. - *correction_factor, 1. / substeps as f32);
+                1. - baryx_foundation::math::powf(1. - *correction_factor, 60. * h);
         }
         let softness = if is_soft {
             Softness::from_hertz_zeta(record.desc.hertz, record.desc.damping_ratio, h)
@@ -140,6 +139,10 @@ impl PreparedJoint2d {
             kind,
             spring,
             spring_softness,
+            limit_softness: record
+                .desc
+                .limit_spring
+                .map(|s| Softness::from_hertz_zeta(s.hertz, s.damping_ratio, h)),
             wheel_spring_softness,
             linear_impulse: record.linear_impulse * warm_start_scale,
             angular_impulse: record.angular_impulse * warm_start_scale,
