@@ -384,8 +384,8 @@ pub fn build_fracture_blob_from_hulls(
             bonds.push(CookedFractureBond {
                 a: left as u32,
                 b: right as u32,
-                centroid: overlap_lo * 0.5 + overlap_hi * 0.5,
-                normal,
+                centroid: (overlap_lo * 0.5 + overlap_hi * 0.5).flush_subnormal(),
+                normal: normal.flush_subnormal(),
                 area,
                 strength,
                 impulse_threshold,

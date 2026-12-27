@@ -179,7 +179,7 @@ fn locked_axis_damping_matches_inertia_weighted_implicit_solution() {
 }
 #[test]
 fn moving_ferry_and_rotating_deck_add_no_surface_drag() {
-    for spin in [0., 1.] {
+    for (spin, target) in [(0., false), (1., false), (0., true)] {
         let run = |drag| {
             let mut world = World3d::new();
             let ferry = deck(&mut world);
@@ -201,6 +201,19 @@ fn moving_ferry_and_rotating_deck_add_no_surface_drag() {
             for id in [ferry, car.chassis()] {
                 world
                     .set_body_velocity(id, Vec3::Z * 5., Vec3::Y * spin)
+                    .unwrap();
+            }
+            if target {
+                world
+                    .set_body_velocity(ferry, Vec3::ZERO, Vec3::ZERO)
+                    .unwrap();
+                let p = world.body_transform(ferry).unwrap().p;
+                world
+                    .set_kinematic_target(ferry, p + Vec3::Z * (5. * DT), Quat::IDENTITY)
+                    .unwrap();
+                let v = world.try_predicted_velocity_at_point(ferry, p, DT).unwrap();
+                world
+                    .set_body_velocity(car.chassis(), v, Vec3::ZERO)
                     .unwrap();
             }
             car.step(&mut world, DT, Default::default()).unwrap();
@@ -263,5 +276,61 @@ fn automatic_upshift_checks_new_probe_epoch() {
                 Gear::Forward(if airborne { 1 } else { 2 })
             );
         }
+    }
+}
+
+#[test]
+fn wave5d_post_step_mesh_overflow_restores_sibling_and_world() {
+    use baryx_3d::{DigestMode, PhysicsError};
+    for published in [false, true] {
+        let mut w = World3d::new();
+        let mut sibling = car(&mut w, 1., desc());
+        let mut chassis = BodyDesc3d::dynamic_at(Vec3::X * 2.6e38);
+        chassis.angular_velocity = Vec3::Z * 50.;
+        let id = w.create_body(chassis).unwrap();
+        w.attach_shape(
+            id,
+            ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::ONE).unwrap())),
+        )
+        .unwrap();
+        // The suspension initially points down. Its integrated X offset overflows
+        // only when the wheel mesh is updated after the chassis has turned.
+        let mut wheel = WheelDesc3d::new(Vec3::ZERO);
+        wheel.probe = WheelProbeMode::Raycast;
+        wheel.suspension.max_length = 1.6e38;
+        let mut vehicle =
+            VehicleController3d::register(&mut w, 4, id, VehicleDesc3d::new(vec![wheel])).unwrap();
+        sibling
+            .prepare_step(
+                &mut w,
+                DT,
+                VehicleInput {
+                    throttle: 1.,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        if published {
+            w.sync_queries().unwrap();
+        } else {
+            w.set_body_transform(id, Vec3::X * 2.6e38, Quat::IDENTITY)
+                .unwrap();
+        }
+        let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+        let drive = sibling.drivetrain_state().unwrap();
+        let mut probed = false;
+        let result = vehicle.step_with_hooks(
+            &mut w,
+            DT,
+            Default::default(),
+            |_| {},
+            |_, _| probed = true,
+            |_| panic!("unexpected mesh success"),
+        );
+        assert!(probed);
+        assert_eq!(result, Err(PhysicsError::NonFinite));
+        assert_eq!(w.step_index(), 0);
+        assert_eq!(sibling.drivetrain_state().unwrap(), drive);
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
     }
 }

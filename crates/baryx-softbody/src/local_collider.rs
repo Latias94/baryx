@@ -1285,7 +1285,10 @@ pub(crate) fn resolve_local_colliders_velocity(
             let hit = match (discrete, swept) {
                 (Some(d), Some(s)) if d.0.dot(s.0) > 0.0 => Some(d),
                 _ => swept
-                    .map(|(n, d, t)| (n, max_f32(0.0, d - (x[i] - predicted).dot(n)), t))
+                    .and_then(|(n, d, t)| {
+                        let rem = d - (x[i] - predicted).dot(n);
+                        (rem > 0.0).then_some((n, rem, t))
+                    })
                     .or(discrete),
             };
             if let Some((normal, depth, param_t)) = hit {

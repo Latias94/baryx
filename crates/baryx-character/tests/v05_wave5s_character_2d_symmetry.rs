@@ -467,3 +467,40 @@ fn character_3d_tapered_cylinder_profile_and_debug_wireframe() {
         );
     }
 }
+
+#[cfg(feature = "2d")]
+#[test]
+fn wave5d_offset_rotation_hits_only_the_padded_peer_2d() {
+    let mut world = World2d::new();
+    world.sync_queries();
+    let point = Rot2::from_radians(0.6).rotate(Vec2::X * 2.32);
+    let other = CharacterVirtual2d::new(CharacterSettings2d::new(circle(0.1)), point).unwrap();
+    for padding in [0., 0.2] {
+        let mut peer = other.as_peer(9);
+        peer.padding = padding;
+        let mut player = CharacterVirtual2d::new(
+            CharacterSettings2d {
+                shape: circle(0.1),
+                shape_offset: Vec2::X * 2.,
+                ..Default::default()
+            },
+            Vec2::ZERO,
+        )
+        .unwrap();
+        let result = player
+            .update_with_root_motion_with(
+                0.1,
+                Vec2::ZERO,
+                CharacterMotionInput2d {
+                    root_rotation: Rot2::from_radians(1.2),
+                    ..Default::default()
+                },
+                &world.query_view().unwrap(),
+                &[peer],
+                &mut DefaultContactListener,
+                &mut CharacterCommandBuffer2d::new(),
+            )
+            .unwrap();
+        assert_eq!(result.applied_rotation.sin < 0.7, padding > 0.);
+    }
+}

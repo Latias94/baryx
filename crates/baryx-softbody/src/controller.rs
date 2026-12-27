@@ -16,13 +16,15 @@ use crate::{
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use baryx_3d::{
     Aabb3, BodyId, BodyPose3d, CollisionFilter, CoreCheckpoint3d, DVec3, InlineScheduler, Quat,
-    TaskScheduler, Transform3, Vec3, World3dCore, WorldPos3,
+    TaskScheduler, Transform3, Vec3, World3dCore, WorldExtension, WorldPos3,
 };
 use baryx_foundation::{
     fp_guard::DeterministicFpGuard,
     hash::CanonicalHasher,
     math::{clamp_f32, flush_subnormal_f32},
 };
+
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// Index convention for skin targets and normals. Legacy methods prefer rows on ties.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,6 +237,71 @@ impl SoftBodyConfig3d {
     }
 }
 
+// A fixed anchor alone cannot distinguish a manual pin at the current bone
+// position from an authored attachment. Keep that choice in the snapshot.
+struct PinExtension<P> {
+    inner: Extension<P>,
+    manual: Arc<[AtomicU32]>,
+    asset: Arc<SoftBodyAsset3d>,
+}
+
+fn hash_manual_pins(words: &[AtomicU32], h: &mut CanonicalHasher) {
+    if words.iter().any(|w| w.load(Relaxed) != 0) {
+        for word in words {
+            h.push_u32(word.load(Relaxed));
+        }
+    }
+}
+
+impl<P: WorldPos3> WorldExtension for PinExtension<P> {
+    fn extension_id(&self) -> u32 {
+        self.inner.extension_id()
+    }
+    fn on_shift_origin_3d(&mut self, delta: DVec3) -> Result {
+        self.inner.on_shift_origin_3d(delta)
+    }
+    fn encode_deterministic(&self, h: &mut CanonicalHasher) {
+        self.inner.encode_deterministic(h);
+        hash_manual_pins(&self.manual, h);
+    }
+    fn capture_tier1(&self, out: &mut Vec<u8>) {
+        self.inner.capture_tier1(out);
+        // The original payload is word aligned. Leave it byte-identical when
+        // no authored attachment has been overridden.
+        if self.manual.iter().any(|w| w.load(Relaxed) != 0) {
+            for word in self.manual.iter() {
+                out.extend_from_slice(&word.load(Relaxed).to_le_bytes());
+            }
+            out.push(1);
+        }
+    }
+    fn restore_tier1(&mut self, bytes: &[u8]) -> Result {
+        let (base, mask) = if bytes.len() % 4 == 1 {
+            let size = self.manual.len() * 4 + 1;
+            require(bytes.len() >= size && bytes.last() == Some(&1))?;
+            let (base, tail) = bytes.split_at(bytes.len() - size);
+            let mask = tail.as_chunks::<4>().0;
+            require(mask.iter().any(|w| *w != [0; 4]))?;
+            for (k, word) in mask.iter().enumerate() {
+                let mut bits = u32::from_le_bytes(*word);
+                while bits != 0 {
+                    let i = k * 32 + bits.trailing_zeros() as usize;
+                    require(self.asset.weights.get(i) == Some(&0.))?;
+                    bits &= bits - 1;
+                }
+            }
+            (base, mask)
+        } else {
+            (bytes, &[][..])
+        };
+        self.inner.restore_tier1(base)?;
+        for (i, word) in self.manual.iter().enumerate() {
+            word.store(mask.get(i).copied().map_or(0, u32::from_le_bytes), Relaxed);
+        }
+        Ok(())
+    }
+}
+
 /// One soft body registered as a rollback extension. Keep it paired with the
 /// registering world. Slice access refreshes preallocated storage after host restores.
 pub struct SoftBodyController3d<P: WorldPos3 = Vec3> {
@@ -272,10 +339,14 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         let max_n = asset.particle_count() + split_cap;
         let positions = vec![P::default(); max_n];
         let velocities = vec![Vec3::ZERO; max_n];
-        world.register_extension(Box::new(Extension {
-            shared: shared.clone(),
-            tears: asset.tears.clone(),
-            scratch: frame.clone(),
+        world.register_extension(Box::new(PinExtension {
+            manual: solver.manual_pins.clone(),
+            asset: asset.clone(),
+            inner: Extension {
+                shared: shared.clone(),
+                tears: asset.tears.clone(),
+                scratch: frame.clone(),
+            },
         }))?;
         let cached_gen = Some(shared.generation());
         Ok(Self {
@@ -963,6 +1034,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     pub fn state_digest(&self) -> [u8; 32] {
         let mut h = CanonicalHasher::new("baryx.softbody.state.v1");
         self.shared.hash(&mut h);
+        hash_manual_pins(&self.solver.manual_pins, &mut h);
         h.finalize()
     }
 
@@ -1014,6 +1086,9 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         self.frame.velocity[i] = Vec3::ZERO;
         self.frame.wake();
         self.frame.validate()?;
+        if self.asset.weights.get(i) == Some(&0.) {
+            self.solver.manual_pins[i / 32].fetch_or(1 << (i % 32), Relaxed);
+        }
         self.shared.patch_base_particle(&self.frame, i);
         self.cached_gen = Some(epoch);
         Ok(())
@@ -1042,6 +1117,9 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     fn pin(&mut self, i: usize, pin: Pin) -> Result {
         self.sync_frame()?;
         require(i < self.frame.active_particles)?;
+        if self.asset.weights.get(i) == Some(&0.) {
+            self.solver.manual_pins[i / 32].fetch_and(!(1 << (i % 32)), Relaxed);
+        }
         self.frame.pins[i] = pin;
         self.frame.wake();
         self.shared.patch_base_particle(&self.frame, i);
@@ -1050,7 +1128,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
 
     /// Publishes an asset-space bone palette in this controller's current frame.
     /// Authored fixed vertices follow the interpolated skin targets. Released
-    /// vertices, body attachments and fixed pins on movable vertices retain their modes.
+    /// vertices, body attachments and explicit fixed pins retain their modes.
     /// Collider history is preserved across successive matching bindings.
     pub fn apply_skeleton_binding(&mut self, binding: &crate::SkeletonBinding3d) -> Result {
         require(

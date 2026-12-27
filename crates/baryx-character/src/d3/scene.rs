@@ -99,20 +99,10 @@ impl<P: WorldPos3> Scene3d<'_, P> {
             p: arm,
             q: self.rotation,
         };
-        let mut sweep = |target: &Shape3d, pose: Transform3, body, shape, peer| {
-            baryx_geom3d::visit_pivot_hits_3d(
-                self.shape,
-                start,
-                Vec3::ZERO,
-                angular,
-                arm,
-                target,
-                pose,
-                Vec3::ZERO,
-                Vec3::ZERO,
-                1.,
-                query.config().simd_mode,
-                |h| {
+        let mut used = 0;
+        let mut sweep =
+            |target: &Shape3d, pose: Transform3, body, shape, peer, padding: f32| -> Result {
+                let emit = |h: baryx_geom3d::ShapeCastHit3d| {
                     if matches!(h.status, Separating | ZeroMotion)
                         || (h.back_face
                             && self.solid_filter.back_face_mode == BackFaceMode::IgnoreBackFaces)
@@ -149,9 +139,59 @@ impl<P: WorldPos3> Scene3d<'_, P> {
                             had_collision: false,
                         },
                     });
-                },
-            );
-        };
+                };
+                let mode = query.config().simd_mode;
+                if arm == Vec3::ZERO {
+                    baryx_geom3d::visit_cast_hits_3d_with_options(
+                        self.shape,
+                        start,
+                        Vec3::ZERO,
+                        angular,
+                        target,
+                        pose,
+                        1.,
+                        128,
+                        ShapeQueryOptions3d {
+                            extra_convex_radius: padding,
+                            ..Default::default()
+                        },
+                        mode,
+                        emit,
+                    );
+                } else {
+                    let mut moving = None;
+                    let mut padded = None;
+                    if padding > 0. {
+                        padded = inflate_shape_3d(target, padding);
+                        if padded.is_none() {
+                            moving = inflate_shape_3d(self.shape, padding);
+                            if moving.is_none() {
+                                padded = Some(super::geometry::padded_pivot_peer(
+                                    target,
+                                    padding,
+                                    &mut self.scratch.padded_hulls,
+                                    &mut used,
+                                )?);
+                            }
+                        }
+                    }
+                    baryx_geom3d::visit_pivot_hits_3d(
+                        moving.as_ref().unwrap_or(self.shape),
+                        start,
+                        Vec3::ZERO,
+                        angular,
+                        arm,
+                        padded.as_ref().unwrap_or(target),
+                        pose,
+                        Vec3::ZERO,
+                        Vec3::ZERO,
+                        1.,
+                        mode,
+                        emit,
+                    );
+                }
+                Ok(())
+            };
         if arm != Vec3::ZERO {
             // A sphere about the pivot encloses every orientation, including the
             // part of the arc outside the swept chord. Visit each fixture once.
@@ -189,7 +229,7 @@ impl<P: WorldPos3> Scene3d<'_, P> {
                     p: tf.p.difference(position),
                     q: tf.q,
                 } * desc.local_transform;
-                sweep(&desc.shape, pose, h.body, h.shape, None);
+                sweep(&desc.shape, pose, h.body, h.shape, None, 0.)?;
             }
         }
         for peer in self.peers {
@@ -200,15 +240,16 @@ impl<P: WorldPos3> Scene3d<'_, P> {
                 p: peer.position.difference(position),
                 q: peer.rotation,
             };
-            let padded = inflate_shape_3d(peer.shape, peer.padding);
             sweep(
-                padded.as_ref().unwrap_or(peer.shape),
+                peer.shape,
                 pose,
                 BodyId::NULL,
                 ShapeId::NULL,
                 Some(peer.id),
-            );
+                peer.padding,
+            )?;
         }
+        self.scratch.padded_hulls.truncate(used);
         error.map_or(Ok(fraction), Err)
     }
 

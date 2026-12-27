@@ -19,10 +19,13 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             let kind = query.body_type(body).ok_or(PhysicsError::InvalidHandle)?;
             check(kind == BodyType::Kinematic && query.is_body_enabled(body) == Some(true))?;
         }
-        if let Some(shape) = self.proxy_shape
-            && query.shape(shape).is_none()
-        {
-            return Err(PhysicsError::InvalidHandle);
+        if let Some(shape) = self.proxy_shape {
+            let body = self.proxy.ok_or(PhysicsError::InvalidHandle)?;
+            let mut owned = false;
+            query.visit_shapes(|id, owner, _| owned |= id == shape && owner == body);
+            if !owned {
+                return Err(PhysicsError::InvalidHandle);
+            }
         }
         Ok(())
     }
@@ -58,7 +61,9 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             let target = if let Some(sid) = self.proxy_shape {
                 let mut owned = false;
                 query.visit_shapes(|id, owner, _| owned |= id == sid && owner == body);
-                check(owned)?;
+                if !owned {
+                    return Err(PhysicsError::InvalidHandle);
+                }
                 Some(sid)
             } else {
                 // Fixture-less proxies are valid.

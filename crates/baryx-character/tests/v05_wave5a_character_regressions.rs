@@ -298,3 +298,112 @@ fn stationary_inner_proxy_does_not_enqueue_a_stale_pose() {
     world.apply_batch_ordered(&mut [commands]).unwrap();
     assert_eq!(world.body_transform(proxy).unwrap().p, Vec3::ZERO);
 }
+
+#[test]
+fn wave5d_foreign_proxy_shape_rejected_before_listener() {
+    struct Listener(usize);
+    impl CharacterContactListener<Vec3> for Listener {
+        fn validate(&mut self, _: &CharacterContact3d) -> bool {
+            self.0 += 1;
+            true
+        }
+    }
+    let mut world = World3d::new();
+    let proxy = world
+        .create_body(BodyDesc3d::kinematic_at(Vec3::ZERO))
+        .unwrap();
+    let floor = world
+        .create_body(BodyDesc3d::static_at(-Vec3::Y * 0.5))
+        .unwrap();
+    let shape = world
+        .attach_shape(
+            floor,
+            ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+        )
+        .unwrap();
+    let view = world.sync_queries().unwrap();
+    let mut listener = Listener(0);
+    for sid in [Some(shape), None] {
+        let mut player = CharacterVirtual3d::new(
+            CharacterSettings3d {
+                shape: sphere(0.5),
+                enable_inner_body: Some(proxy),
+                enable_inner_body_shape: sid,
+                ..Default::default()
+            },
+            Vec3::Y * 0.49,
+        )
+        .unwrap();
+        let result = player.update_with(
+            DT,
+            Vec3::ZERO,
+            &view,
+            &[],
+            &mut listener,
+            &mut CommandBuffer3d::default(),
+        );
+        if sid.is_some() {
+            assert_eq!(result, Err(baryx_3d::PhysicsError::InvalidHandle));
+            assert_eq!(listener.0, 0);
+        } else {
+            result.unwrap();
+            assert!(listener.0 > 0);
+        }
+    }
+}
+
+#[test]
+fn wave5d_offset_rotation_hits_only_the_padded_peer_3d() {
+    use baryx_geom3d::{ConvexHull3d, Cylinder3d, TaperedCylinder3d};
+    let mut world = World3d::new();
+    let view = world.sync_queries().unwrap();
+    let half = Vec3::splat(0.1);
+    let point = Vec3::new(1., 0., -1.).normalize_or_zero() * 2.32;
+    for shape in [
+        Shape3d::Box(Box3d::try_new(half).unwrap()),
+        Shape3d::Cylinder(Cylinder3d::try_new(0.1, 0.1).unwrap()),
+        Shape3d::TaperedCylinder(TaperedCylinder3d::try_sharp(0.1, 0.1, 0.09).unwrap()),
+        Shape3d::ConvexHull(ConvexHull3d::from_box(half).unwrap().into()),
+    ] {
+        let other = CharacterVirtual3d::new(
+            CharacterSettings3d {
+                shape,
+                ..Default::default()
+            },
+            point,
+        )
+        .unwrap();
+        for padding in [0., 0.2] {
+            let mut peer = other.as_peer(7);
+            peer.padding = padding;
+            let mut player = CharacterVirtual3d::new(
+                CharacterSettings3d {
+                    shape: Shape3d::Box(Box3d::try_new(half).unwrap()),
+                    shape_offset: Vec3::X * 2.,
+                    ..Default::default()
+                },
+                Vec3::ZERO,
+            )
+            .unwrap();
+            let result = player
+                .update_with_root_motion_with(
+                    DT,
+                    Vec3::ZERO,
+                    CharacterMotionInput3d {
+                        root_delta: Transform3 {
+                            p: Vec3::ZERO,
+                            q: Quat::from_axis_angle(Vec3::Y, core::f32::consts::FRAC_PI_2),
+                        },
+                        ..Default::default()
+                    },
+                    &view,
+                    &[peer],
+                    &mut DefaultContactListener,
+                    &mut CommandBuffer3d::default(),
+                )
+                .unwrap();
+            let angle = result.applied_delta.q.twist_angle(Vec3::Y);
+            assert_eq!(angle < 1., padding > 0., "angle={angle}");
+        }
+    }
+}

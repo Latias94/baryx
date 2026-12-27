@@ -874,6 +874,16 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Remove both the cable's solver block and its extension. Earlier snapshots require the
     /// old extension topology and cannot be restored after this operation.
     pub fn remove_cable(&mut self, cable: &CableHandle3d) -> Res {
+        if !self
+            .user_constraint::<CableConstraint>(cable.id)
+            .is_some_and(|c| Arc::ptr_eq(&c.shared, &cable.shared))
+            || self
+                .extensions
+                .binary_search_by_key(&cable.shared.id, |e| e.extension_id())
+                .is_err()
+        {
+            return Err(PhysicsError::InvalidHandle);
+        }
         self.remove_user_constraint(cable.id)?;
         self.unregister_extension(cable.shared.id)
     }

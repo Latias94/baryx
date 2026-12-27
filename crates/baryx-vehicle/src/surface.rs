@@ -118,7 +118,7 @@ pub(crate) fn resistance<P: WorldPos3>(
             continue;
         };
         let relative = world.try_velocity_at_point(chassis, w.contact_point)?
-            - world.try_velocity_at_point(body, w.contact_point)?;
+            - world.try_predicted_velocity_at_point(body, w.contact_point, frame.setup.dt)?;
         let tangent = relative - w.contact_normal * relative.dot(w.contact_normal);
         let speed = f64::from(tangent.length());
         finite(speed.is_finite())?;

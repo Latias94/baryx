@@ -23,16 +23,18 @@ use crate::{
     },
     wind::sample_wind_zones,
 };
-use alloc::{vec, vec::Vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 use baryx_3d::{DVec3, Quat, TaskScheduler, Vec3, World3dCore, WorldPos3};
 use baryx_foundation::{
     math::{abs_f32, ceil_f32, flush_subnormal_f32, max_f32, min_f32, powf, sqrt_f32, sqrt_f64},
     simd::SimdLevel,
 };
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 const AUTO_RECENTER_THRESHOLD_SQ: f32 = 64.0; // 8.0 metres
 
 pub(crate) struct Solver<P: WorldPos3> {
+    pub(crate) manual_pins: Arc<[AtomicU32]>,
     pub(crate) tear_events: Vec<SoftBodyTearEvent>,
     emitted_edges: Vec<u32>,
     lra_queue: Vec<usize>,
@@ -64,6 +66,11 @@ pub(crate) struct Solver<P: WorldPos3> {
 }
 
 impl<P: WorldPos3> Solver<P> {
+    fn follows_skeleton(&self, a: &SoftBodyAsset3d, i: usize) -> bool {
+        a.weights.get(i) == Some(&0.)
+            && self.manual_pins[i / 32].load(Relaxed) & (1 << (i % 32)) == 0
+    }
+
     pub fn new(extension_id: u32, a: &SoftBodyAsset3d, c: SoftBodyConfig3d) -> Result<Self> {
         let base_n = a.particle_count();
         let split_cap = effective_split_capacity(a, c)?;
@@ -109,6 +116,9 @@ impl<P: WorldPos3> Solver<P> {
             VertexSplitScratch::new(0, 0)
         };
         Ok(Self {
+            manual_pins: (0..base_n.div_ceil(32))
+                .map(|_| AtomicU32::new(0))
+                .collect(),
             tear_events: Vec::with_capacity(a.distances.len() + extra_edges),
             emitted_edges: vec![
                 0;
@@ -202,7 +212,15 @@ impl<P: WorldPos3> Solver<P> {
             self.manifold.clear();
             let active_n = f.active_particles;
             for i in 0..active_n {
-                f.x[i] = f.anim_target_local(a, i);
+                let target = f.anim_target_local(a, i);
+                f.x[i] = match f.pins[i] {
+                    Pin::Fixed(p) if !f.skeleton_bound || !self.follows_skeleton(a, i) => p,
+                    Pin::Fixed(_) => {
+                        f.pins[i] = Pin::Fixed(target);
+                        target
+                    }
+                    _ => target,
+                };
                 f.velocity[i] = Vec3::ZERO;
             }
             let pose = HairPose {
@@ -364,6 +382,11 @@ impl<P: WorldPos3> Solver<P> {
             self.coupling.advance_substep(step, eff_substeps, h);
 
             let sub_alpha = step as f32 / eff_substeps as f32;
+            let anim_alpha = if f.anim_targets_has_prev {
+                sub_alpha
+            } else {
+                1.0
+            };
             let q_sub = if f.local_frame_active {
                 if step == eff_substeps || !f.ref_has_delta {
                     f.ref_rot
@@ -382,13 +405,15 @@ impl<P: WorldPos3> Solver<P> {
             //    ideal-gas pressure, and 3D hair clumping grid.
             for i in 0..active_n {
                 if let Pin::Fixed(p) = f.pins[i] {
-                    f.x[i] = if f.skeleton_bound && i < base_n && a.weights[i] == 0.0 {
+                    let anchor = if f.skeleton_bound && self.follows_skeleton(a, i) {
                         f.anim_targets_prev[i]
-                            .lerp(f.anim_targets_curr[i], sub_alpha)
+                            .lerp(f.anim_targets_curr[i], anim_alpha)
                             .flush_subnormal()
                     } else {
                         p
                     };
+                    f.pins[i] = Pin::Fixed(anchor);
+                    f.x[i] = anchor;
                     f.velocity[i] = Vec3::ZERO;
                 } else if let Some(wm) = a.weight_map.as_ref() {
                     let bi = base_vertex(i, base_n, &f.split_parent);
@@ -502,11 +527,6 @@ impl<P: WorldPos3> Solver<P> {
             self.lambda_rod_root_bt.fill(Vec3::ZERO);
             // 2. XPBD internal constraint iterations.
             let skin_alpha = if f.skinned_has_prev { sub_alpha } else { 1.0 };
-            let anim_alpha = if f.anim_targets_has_prev {
-                sub_alpha
-            } else {
-                1.0
-            };
 
             // Apply AnimDrive attraction ONCE per substep (independent of constraint iteration count)
             // before constraint iterations so distance, volume, LRA, backstop, and collider limits

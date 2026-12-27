@@ -231,13 +231,16 @@ macro_rules! scene2d {
                     }
                 }
                 for peer in self.peers {
-                    if self.self_peer_id != Some(peer.id)
-                        && let Some(h) = sweep(
-                            peer.shape,
-                            peer.position.difference_dvec2(position),
-                            peer.rotation,
-                        )
-                    {
+                    if self.self_peer_id == Some(peer.id) {
+                        continue;
+                    }
+                    let padded =
+                        (peer.padding > 0.).then(|| inflate_shape_2d(peer.shape, peer.padding));
+                    if let Some(h) = sweep(
+                        padded.as_ref().unwrap_or(peer.shape),
+                        peer.position.difference_dvec2(position),
+                        peer.rotation,
+                    ) {
                         consider(peer_sweep_hit(h, position, peer))?;
                     }
                 }

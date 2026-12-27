@@ -544,17 +544,26 @@ impl<P: WorldPos3> World3dCore<P> {
         let pad = self.s.config.speculative_distance;
         let trees = &mut self.s.trees;
         let i = trees.index(id.0)?;
-        trees.entries[i].tree.link_world_pose(id.1)?;
-        trees.clear_step();
-        let e = &mut trees.entries[i];
-        let (slot, generation) = trees.shape_ids.try_alloc()?;
-        Arc::make_mut(&mut e.shapes).push(Collider {
-            id: ShapeId::from_raw(slot, !generation),
+        let e = &trees.entries[i];
+        e.tree.link_world_pose(id.1)?;
+        let mut collider = Collider {
+            id: ShapeId::NULL,
             link: id.1,
             desc: shape,
-        });
+        };
+        let bounds = Entry::bounds(&e.tree, &e.shapes, e.origin, pad)?.union(Entry::bounds(
+            &e.tree,
+            ::core::slice::from_ref(&collider),
+            e.origin,
+            pad,
+        )?);
+        let (slot, generation) = trees.shape_ids.try_alloc()?;
+        collider.id = ShapeId::from_raw(slot, !generation);
+        trees.clear_step();
+        let e = &mut trees.entries[i];
+        Arc::make_mut(&mut e.shapes).push(collider);
+        e.cached_aabb = bounds;
         e.wake();
-        e.refresh_aabb(pad)?;
         self.invalidate_link_queries();
         Ok(())
     }
@@ -626,27 +635,25 @@ impl<P: WorldPos3> World3dCore<P> {
         swing: Option<f32>,
     ) -> Res {
         use ArticulationJoint::*;
-        let pad = self.s.config.speculative_distance;
-        let e = self.s.trees.get_mut(id.0)?;
-        e.tree.configure(id.1, |j| {
-            match j {
-                Revolute { limits, .. } | Prismatic { limits, .. } if swing.is_none() => {
-                    *limits = value
+        self.edit_limits(id, |tree| {
+            tree.configure(id.1, |j| {
+                match j {
+                    Revolute { limits, .. } | Prismatic { limits, .. } if swing.is_none() => {
+                        *limits = value
+                    }
+                    Spherical {
+                        twist_limit,
+                        swing_limit,
+                        ..
+                    } => {
+                        *twist_limit = value;
+                        *swing_limit = swing;
+                    }
+                    _ => return Err(PhysicsError::InvalidParameter),
                 }
-                Spherical {
-                    twist_limit,
-                    swing_limit,
-                    ..
-                } => {
-                    *twist_limit = value;
-                    *swing_limit = swing;
-                }
-                _ => return Err(PhysicsError::InvalidParameter),
-            }
-            Ok(())
-        })?;
-        e.wake();
-        e.refresh_aabb(pad)
+                Ok(())
+            })
+        })
     }
     /// Update passive joint armature, viscous damping, and Coulomb friction on a child link.
     pub fn set_articulation_joint_dynamics(
@@ -847,11 +854,28 @@ impl<P: WorldPos3> World3dCore<P> {
         id: ArticulationLinkId,
         soft_limit: ArticulationSoftLimit,
     ) -> Res {
+        self.edit_limits(id, |tree| tree.set_joint_soft_limit(id.1, soft_limit))
+    }
+
+    fn edit_limits(
+        &mut self,
+        id: ArticulationLinkId,
+        edit: impl FnOnce(&mut ArticulationTree) -> Res,
+    ) -> Res {
         let pad = self.s.config.speculative_distance;
         let e = self.s.trees.get_mut(id.0)?;
-        e.tree.set_joint_soft_limit(id.1, soft_limit)?;
+        let mut tree = e.tree.clone();
+        edit(&mut tree)?;
+        let bounds = Entry::bounds(&tree, &e.shapes, e.origin, pad)?;
+        let moved = tree.link_world_pose(id.1)? != e.tree.link_world_pose(id.1)?;
+        e.tree = tree;
+        e.cached_aabb = bounds;
         e.wake();
-        e.refresh_aabb(pad)
+        if moved {
+            self.s.trees.clear_step();
+            self.invalidate_link_queries();
+        }
+        Ok(())
     }
     /// Read the native RNEA gravity-compensation fraction on a tree (`0.0..=1.0`).
     pub fn articulation_gravity_compensation(&self, id: ArticulationId) -> Res<f32> {

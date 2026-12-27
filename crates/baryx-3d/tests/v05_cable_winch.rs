@@ -432,3 +432,27 @@ fn cable_rollback_shift_origin_f64_and_cross_isa_zero_alloc_parity() {
         rollback_and_allocations();
     }
 }
+
+#[test]
+fn wave5d_foreign_or_detached_cable_cannot_remove_local_constraints() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let make = || {
+        let mut w = World3d::new();
+        let a = payload(&mut w, Vec3::ZERO, 1.);
+        let b = payload(&mut w, Vec3::Y, 1.);
+        let handle = w
+            .create_cable(CableDesc3d::new(local(a), local(b), 1.))
+            .unwrap();
+        (w, handle)
+    };
+    let (mut a, foreign) = make();
+    let (mut b, local) = make();
+    assert_eq!(foreign.constraint_id(), local.constraint_id());
+    assert_eq!(foreign.extension_id(), local.extension_id());
+    assert_eq!(b.remove_cable(&foreign), Err(PhysicsError::InvalidHandle));
+    a.remove_cable(&foreign).unwrap();
+    assert_eq!(b.remove_cable(&foreign), Err(PhysicsError::InvalidHandle));
+    b.unregister_extension(local.extension_id()).unwrap();
+    assert_eq!(b.remove_cable(&local), Err(PhysicsError::InvalidHandle));
+    b.remove_user_constraint(local.constraint_id()).unwrap();
+}

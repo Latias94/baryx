@@ -1200,11 +1200,9 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             Ok((assists, wake))
         };
 
-        // Fast path: when queries are already published (`query_view().is_ok()`) and no due
-        // static chunks dirty the world, run all fallible probing and validation read-only
-        // before mutating `world`, avoiding a full-world `try_core_transaction` copy on
-        // steady-state `prepare_step` (and on `step` when no pre-step world writes are needed).
-        let fast_ready = if world.query_view().is_ok() {
+        // Only preparation can skip the full checkpoint. Stepping can still fail
+        // while computing wheel poses after sibling extensions have advanced.
+        let fast_ready = if scheduler.is_none() && world.query_view().is_ok() {
             world.commit_static_chunks()?;
             world.query_view().is_ok()
         } else {
@@ -1244,62 +1242,22 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                 }
                 Ok(())
             };
-            if let Some(scheduler) = scheduler {
-                if write_count == 0 {
-                    // `world.step_with_scheduler` is already self-transactional whenever a custom
-                    // constraint is registered, so with zero pre-step world writes no outer
-                    // full-world copy is required.
-                    self.shared.store(&frame);
-                    let result = (|| -> Result {
-                        world.step_with_scheduler(dt, scheduler)?;
-                        frame = self.shared.load()?;
-                        let final_pose = world
-                            .body_transform(self.chassis)
-                            .ok_or(PhysicsError::InvalidHandle)?;
-                        for (&d, w) in desc.wheels.iter().zip(&mut frame.wheels) {
-                            w.world_wheel_transform = patch::mesh_pose(final_pose, d, w)?;
-                        }
-                        self.shared.store(&frame);
-                        post_step(&frame.wheels[..n]);
-                        Ok(())
-                    })();
-                    if result.is_err() {
-                        self.shared.store(&previous);
-                    }
-                    return result;
-                }
-                let result = world.try_core_transaction(&mut self.checkpoint, |world| {
-                    apply_writes(world)?;
-                    self.shared.store(&frame);
-                    world.step_with_scheduler(dt, scheduler)?;
-                    frame = self.shared.load()?;
-                    let final_pose = world
-                        .body_transform(self.chassis)
-                        .ok_or(PhysicsError::InvalidHandle)?;
-                    for (&d, w) in desc.wheels.iter().zip(&mut frame.wheels) {
-                        w.world_wheel_transform = patch::mesh_pose(final_pose, d, w)?;
-                    }
-                    self.shared.store(&frame);
-                    post_step(&frame.wheels[..n]);
-                    Ok(())
-                });
-                if result.is_err() {
-                    self.shared.store(&previous);
-                }
-                return result;
+            if write_count <= 1 {
+                // Zero writes or a single atomic `baryx-3d` write needs no core checkpoint.
+                apply_writes(world)?;
             } else {
-                if write_count <= 1 {
-                    // Zero writes or a single atomic `baryx-3d` write needs no core checkpoint.
-                    apply_writes(world)?;
-                } else {
-                    world.try_core_transaction(&mut self.checkpoint, apply_writes)?;
-                }
-                self.shared.store(&frame);
-                return Ok(());
+                world.try_core_transaction(&mut self.checkpoint, apply_writes)?;
             }
+            self.shared.store(&frame);
+            return Ok(());
         }
 
-        let result = world.try_core_transaction(&mut self.checkpoint, |world| {
+        if scheduler.is_some() {
+            world.capture_snapshot(&mut self.step_snapshot);
+        }
+        // A failed probe or solve has no committed sibling updates. Preserve
+        // the previous query epoch and events without invoking extension restores.
+        let mut result = world.try_core_transaction(&mut self.checkpoint, |world| {
             world.commit_static_chunks()?;
             let (assists, wake) = {
                 let query = world.sync_queries()?;
@@ -1322,20 +1280,35 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             self.shared.store(&frame);
             if let Some(scheduler) = scheduler {
                 world.step_with_scheduler(dt, scheduler)?;
-                frame = self.shared.load()?;
-                let final_pose = world
-                    .body_transform(self.chassis)
-                    .ok_or(PhysicsError::InvalidHandle)?;
-                for (&d, w) in desc.wheels.iter().zip(&mut frame.wheels) {
-                    w.world_wheel_transform = patch::mesh_pose(final_pose, d, w)?;
-                }
-                self.shared.store(&frame);
-                post_step(&frame.wheels[..n]);
             }
             Ok(())
         });
         if result.is_err() {
             self.shared.store(&previous);
+        }
+        if scheduler.is_some() {
+            if result.is_ok() {
+                // A committed step has already advanced every sibling extension.
+                result = (|| -> Result {
+                    frame = self.shared.load()?;
+                    let final_pose = world
+                        .body_transform(self.chassis)
+                        .ok_or(PhysicsError::InvalidHandle)?;
+                    for (&d, w) in desc.wheels.iter().zip(&mut frame.wheels) {
+                        w.world_wheel_transform = patch::mesh_pose(final_pose, d, w)?;
+                    }
+                    self.shared.store(&frame);
+                    post_step(&frame.wheels[..n]);
+                    Ok(())
+                })();
+                if result.is_err()
+                    && let Err(err) = world.restore_snapshot(&self.step_snapshot)
+                {
+                    self.shared.store(&previous);
+                    result = Err(err);
+                }
+            }
+            world.recycle_snapshot(&mut self.step_snapshot);
         }
         result
     }

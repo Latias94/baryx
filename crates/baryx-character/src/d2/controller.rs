@@ -91,10 +91,65 @@ impl<P> CharacterCommandBuffer2d<P> {
         for (body, sid, desc) in &self.shape_updates {
             validate_proxy_shape(world, *body, *sid, desc)?;
         }
-        for &(body, pos, rot) in &self.poses {
+        for (index, &(body, pos, rot)) in self.poses.iter().enumerate() {
             validate_body(world, body, BodyType::Kinematic)?;
-            finite(pos.finite() && pos.difference(origin).is_finite())?;
-            validate_rotation(rot)?;
+            let p = pos.difference(origin);
+            finite(pos.finite() && p.is_finite())?;
+            let live = world
+                .body_transform(body)
+                .ok_or(PhysicsError::InvalidHandle)?;
+            // Preserve rotation bits on position-only writes, including repeated poses.
+            let mut q = live.q;
+            for &(id, _, rotation) in &self.poses[..index] {
+                if id == body && rotation != q {
+                    q = rotation.normalize();
+                }
+            }
+            let normalized = validate_rotation(rot)?;
+            if q != rot {
+                q = normalized;
+            }
+            let (center, _, _) = world
+                .body_mobility_world(body)
+                .ok_or(PhysicsError::InvalidHandle)?;
+            let local_center = live.q.inv_rotate(center - live.p);
+            finite((p + q.rotate(local_center)).is_finite())?;
+            let mut valid = true;
+            world.visit_shapes(|id, owner, live| {
+                if owner != body {
+                    return;
+                }
+                let (shape, local) = match self
+                    .shape_updates
+                    .iter()
+                    .rev()
+                    .find(|(_, sid, _)| *sid == id)
+                {
+                    Some((_, _, desc)) => {
+                        let mut local = desc.local_transform;
+                        local.q = local.q.normalize();
+                        (&desc.shape, local)
+                    }
+                    None => (&live.shape, live.local_transform),
+                };
+                let tf = Transform2 {
+                    p: p + q.rotate(local.p),
+                    q: q * local.q,
+                };
+                let a = shape.compute_aabb(tf);
+                let segment = matches!(
+                    shape.primitive(),
+                    Shape2d::Segment(_) | Shape2d::ChainSegment(_)
+                );
+                valid &= tf.p.is_finite()
+                    && a.min.is_finite()
+                    && a.max.is_finite()
+                    && a.min.x <= a.max.x
+                    && a.min.y <= a.max.y
+                    && a.min != a.max
+                    && (segment || (a.min.x < a.max.x && a.min.y < a.max.y));
+            });
+            finite(valid)?;
         }
         // Mirror apply_impulse_at_point in local f32 coordinates, including the
         // velocity rounding between consecutive pushes on the same dynamic body.

@@ -523,3 +523,93 @@ fn one_way_preflight_covers_sleepers_on_another_cow_page() {
     assert_eq!(w.is_body_awake(body), Some(false));
     assert_eq!(digest, w.state_digest(DigestMode::ExactInternal).unwrap());
 }
+
+#[cfg(feature = "articulation")]
+#[test]
+fn wave5d_articulation_bounds_are_transactional_and_clamps_invalidate_views() {
+    for soft in [false, true] {
+        let mut w = World3d::new();
+        let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+        let i = tree
+            .add_link(
+                0,
+                Transform3::IDENTITY,
+                LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::splat(0.2)),
+                ArticulationJoint::Spherical {
+                    swing_limit: None,
+                    twist_limit: None,
+                    drive: None,
+                },
+                JointState::default(),
+            )
+            .unwrap();
+        let id = w.create_articulation_at(tree, Vec3::Z * 2e38).unwrap();
+        let link = w.articulation_link(id, i).unwrap();
+        let mut bad = cube();
+        bad.local_transform.p = Vec3::Z * 2e38;
+        let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+        assert_eq!(
+            w.attach_articulation_shape(link, bad),
+            Err(PhysicsError::NonFinite)
+        );
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+        let mut offset = cube();
+        offset.local_transform.p = Vec3::Y * 1.6e38;
+        w.attach_articulation_shape(link, offset).unwrap();
+        let limits = Some((1.5, 1.6));
+        if soft {
+            w.set_articulation_joint_soft_limit(link, ArticulationSoftLimit::new(1., 1.))
+                .unwrap();
+            w.set_articulation_joint_limits(link, limits, None).unwrap();
+        }
+        let epoch = w.sync_queries().unwrap().epoch;
+        let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+        let result = if soft {
+            w.set_articulation_joint_soft_limit(link, ArticulationSoftLimit::HARD)
+        } else {
+            w.set_articulation_joint_limits(link, limits, None)
+        };
+        assert_eq!(result, Err(PhysicsError::NonFinite));
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+        assert_eq!(w.query_view().unwrap().epoch, epoch);
+        w.set_articulation_joint_limits(link, Some((0.1, 0.2)), None)
+            .unwrap();
+        if soft {
+            w.sync_queries().unwrap();
+            w.set_articulation_joint_soft_limit(link, ArticulationSoftLimit::HARD)
+                .unwrap();
+        }
+        assert_ne!(
+            w.articulation_joint_state(link).unwrap().orientation,
+            Quat::IDENTITY
+        );
+        assert!(w.query_view().is_err());
+    }
+}
+
+#[test]
+fn wave5d_reserved_spherical_replay_is_allocation_free() {
+    for mode in [
+        SimdMode::Scalar4,
+        SimdMode::Wide4,
+        #[cfg(target_arch = "x86_64")]
+        SimdMode::Avx2,
+    ] {
+        let mut w = solver_scene(mode, 2);
+        w.reserve_rollback_capacity(100, 100, 256, 64).unwrap();
+        let mut snap = World3dSnapshot::default();
+        let mut cycle = || {
+            w.capture_snapshot(&mut snap);
+            w.step(DT).unwrap();
+            w.restore_snapshot(&snap).unwrap();
+        };
+        for _ in 0..4 {
+            cycle();
+        }
+        let before = ALLOC.counts();
+        for _ in 0..4 {
+            cycle();
+        }
+        assert_eq!(ALLOC.counts(), before, "{mode:?}");
+    }
+}

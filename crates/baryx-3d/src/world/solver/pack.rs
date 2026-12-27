@@ -9,6 +9,7 @@ pub(super) struct StaticContactPlan<const W: usize> {
     pub(super) count: usize,
     pub(super) groups: Vec<StaticContactGroup<W>>,
     order: Vec<(usize, usize, usize)>,
+    rows_per_group: Option<usize>,
 }
 #[derive(Default)]
 pub(super) struct StaticContactGroup<const W: usize> {
@@ -78,6 +79,14 @@ impl<const W: usize> StaticContactPlan<W> {
                 let group = &mut self.groups[g];
                 let side = usize::from(a.body_type() == BodyType::Static);
                 let batches = &mut group.batches;
+                // A skewed layout can concentrate all pairs in one group.
+                // Fall back to the reserved global pack before growing locally.
+                if self
+                    .rows_per_group
+                    .is_some_and(|limit| batches.active >= limit)
+                {
+                    return;
+                }
                 let batch = if let Some(index) = group.open[side]
                     && batches.items[index].run_idx == stage
                     && batches.items[index].len < W
@@ -313,6 +322,7 @@ pub(super) struct IslandGroupPlan<const W: usize> {
     pub(super) order: Vec<usize>,
     pub(super) body_owner: Vec<(usize, usize)>,
     pub(super) joint_owner: Vec<GroupLink>,
+    rows_per_group: Option<usize>,
 }
 #[derive(Default)]
 pub(super) struct IslandGroup<const W: usize> {
@@ -427,6 +437,12 @@ impl<const W: usize> IslandGroupPlan<W> {
                     return;
                 }
                 let group = &mut self.groups[g];
+                if self
+                    .rows_per_group
+                    .is_some_and(|limit| group.spherical.active + group.joints.active >= limit)
+                {
+                    return;
+                }
                 let dummy = STATIC_DUMMY_ENCODED;
                 let encode = |slot: BodySlot| {
                     if slot.set_index == SET_AWAKE {
@@ -685,38 +701,126 @@ impl LinkWriteback {
     }
 }
 
+impl<const W: usize, D: Default> Storage<W, D> {
+    fn reserve_batches(&mut self, slots: usize, prepare: impl Fn(&mut D)) -> Res {
+        reserve(&mut self.items, slots)?;
+        while self.items.len() < slots {
+            self.items.push(Batch::default());
+        }
+        for batch in &mut self.items[..slots] {
+            batch.a.ensure_extra();
+            batch.b.ensure_extra();
+            prepare(&mut batch.data);
+        }
+        Ok(())
+    }
+}
+
+impl<const W: usize> Anchors<W> {
+    fn reserve_columns(&mut self) {
+        self.soft_cols.get_or_insert_with(Box::default);
+        self.peaks.get_or_insert_with(Box::default);
+    }
+}
+
+impl<const W: usize> Patches<W> {
+    fn reserve_columns(&mut self) {
+        self.first.cold.get_or_insert_with(Box::default);
+        for patch in &mut self.extra {
+            patch.cold.get_or_insert_with(Box::default);
+        }
+    }
+}
+
 impl<const W: usize> Pack<W> {
     pub(super) fn reserve(&mut self, pairs: usize) -> Res {
         reserve(&mut self.reverse, pairs)?;
         reserve(&mut self.reverse_links, pairs)?;
-        reserve(&mut self.runs, 33 * 6)?;
-        reserve(&mut self.run_bad, 33 * 6)?;
-        let contact_slots = (pairs.div_ceil(W) + 33).min(512);
-        reserve(&mut self.contacts.items, contact_slots)?;
-        while self.contacts.items.len() < contact_slots {
-            self.contacts.items.push(Default::default());
+        // Overflow colors preserve insertion order and can require one batch
+        // per constraint, even on a wide backend. Kinds may alternate too.
+        reserve(&mut self.runs, pairs.saturating_mul(2))?;
+        reserve(&mut self.run_bad, pairs.saturating_mul(2))?;
+        self.contacts
+            .reserve_batches(pairs, Patches::reserve_columns)?;
+        self.spherical
+            .reserve_batches(pairs, Anchors::reserve_columns)?;
+        self.joints
+            .reserve_batches(pairs, |j| j.anchors.reserve_columns())?;
+        self.verified
+            .rebuild(|indices| reserve(indices, pairs.saturating_mul(3)))?;
+        reserve(&mut self.statics.order, pairs)?;
+        reserve(&mut self.islands.joint_owner, pairs)
+    }
+
+    fn reserve_groups(&mut self, bodies: usize, pairs: usize) -> Res {
+        if pairs == 0 || bodies == 0 {
+            return Ok(());
         }
-        for b in &mut self.contacts.items[..contact_slots] {
-            let _ = b.a.ensure_extra();
-            let _ = b.b.ensure_extra();
-            if b.data.first.cold.is_none() {
-                b.data.first.cold = Some(Box::default());
-            }
+        // Budget by logical rows so a skewed group takes the same path for
+        // every SIMD width. Allow one extra row per owner above the mean.
+        let count = bodies.div_ceil(STATIC_GROUP_SIZE);
+        let rows = (pairs.div_ceil(count) + STATIC_GROUP_SIZE).min(pairs);
+        self.statics.rows_per_group = Some(rows);
+        reserve(&mut self.statics.groups, count)?;
+        while self.statics.groups.len() < count {
+            self.statics.groups.push(Default::default());
         }
-        let joint_slots = (pairs.div_ceil(W) + 33).min(128);
-        reserve(&mut self.joints.items, joint_slots)?;
-        while self.joints.items.len() < joint_slots {
-            self.joints.items.push(Default::default());
+        for group in &mut self.statics.groups[..count] {
+            reserve(&mut group.states, STATIC_GROUP_SIZE)?;
+            reserve(&mut group.budgets, STATIC_GROUP_SIZE)?;
+            reserve(&mut group.free, STATIC_GROUP_SIZE)?;
+            reserve(&mut group.samples, STATIC_GROUP_SIZE * 16)?;
+            // Two orientations per color can leave partially filled batches.
+            let slots = (rows.div_ceil(W) + 2 * 33).min(rows);
+            group
+                .batches
+                .reserve_batches(slots, Patches::reserve_columns)?;
         }
-        for b in &mut self.joints.items[..joint_slots] {
-            let _ = b.a.ensure_extra();
-            let _ = b.b.ensure_extra();
+        if bodies < 512 {
+            return Ok(());
         }
-        self.verified.rebuild(|indices| {
-            reserve(indices, contact_slots + joint_slots)?;
-            Ok(())
-        })?;
+        reserve(&mut self.islands.order, bodies)?;
+        reserve(&mut self.islands.body_owner, bodies)?;
+        // Each completed group has at least 65 bodies since components have at most 64.
+        let count = bodies.div_ceil(65);
+        let rows = (pairs.div_ceil(bodies.div_ceil(128)) + 128).min(pairs);
+        self.islands.rows_per_group = Some(rows);
+        reserve(&mut self.islands.groups, count)?;
+        while self.islands.groups.len() < count {
+            self.islands.groups.push(Default::default());
+        }
+        for group in &mut self.islands.groups[..count] {
+            reserve(&mut group.global, 128)?;
+            reserve(&mut group.states, 128)?;
+            reserve(&mut group.budgets, 128)?;
+            reserve(&mut group.free, 128)?;
+            reserve(&mut group.warm, 128)?;
+            reserve(&mut group.runs, 33 * 6)?;
+            let slots = rows.div_ceil(W);
+            group
+                .spherical
+                .reserve_batches((slots + 33).min(rows), Anchors::reserve_columns)?;
+            group
+                .joints
+                .reserve_batches((slots + 33 * 5).min(rows), |j| j.anchors.reserve_columns())?;
+        }
         Ok(())
+    }
+}
+
+impl<P> Scratch<P> {
+    pub(in crate::world) fn reserve_groups(
+        &mut self,
+        bodies: usize,
+        pairs: usize,
+        mode: SimdMode,
+    ) -> Res {
+        #[cfg(target_arch = "x86_64")]
+        if SimdLevel::resolve(mode) == SimdLevel::Avx2 {
+            return self.w8.reserve_groups(bodies, pairs);
+        }
+        let _ = mode;
+        self.w4.reserve_groups(bodies, pairs)
     }
 }
 
@@ -1357,4 +1461,45 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn wave5d_reserved_batches_include_cold_columns_and_local_plans() {
+    fn check<const W: usize>() {
+        let mut pack = Pack::<W>::default();
+        let pairs = 513 * W;
+        pack.reserve(pairs).unwrap();
+        pack.reserve_groups(512, pairs).unwrap();
+        for contacts in [&pack.contacts, &pack.statics.groups[0].batches] {
+            assert!(!contacts.items.is_empty());
+            assert!(contacts.items.iter().all(|b| b.a.extra.is_some()
+                && b.b.extra.is_some()
+                && b.data.first.cold.is_some()));
+        }
+        assert!(pack.contacts.items.len() > 512 && pack.joints.items.len() > 128);
+        for spherical in [&pack.spherical, &pack.islands.groups[0].spherical] {
+            assert!(!spherical.items.is_empty());
+            assert!(spherical.items.iter().all(|b| b.a.extra.is_some()
+                && b.b.extra.is_some()
+                && b.data.soft_cols.is_some()
+                && b.data.peaks.is_some()));
+        }
+        for joints in [&pack.joints, &pack.islands.groups[0].joints] {
+            assert!(
+                joints
+                    .items
+                    .iter()
+                    .all(|b| b.data.anchors.soft_cols.is_some() && b.data.anchors.peaks.is_some())
+            );
+        }
+        pack.verified
+            .rebuild(|indices| {
+                assert!(indices.capacity() >= pairs * 3);
+                Ok(())
+            })
+            .unwrap();
+    }
+    check::<4>();
+    check::<8>();
 }

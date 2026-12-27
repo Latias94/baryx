@@ -254,7 +254,10 @@ fn character_2d_and_3d_set_shape_and_commit_motion_atomic_on_proxy_error() {
     player.set_relative_velocity(Vec3::X).unwrap();
     for swap in [true, false] {
         if !swap {
-            assert!(player.set_shape(stance, &view).unwrap());
+            assert_eq!(
+                player.set_shape(stance, &view),
+                Err(baryx_3d::PhysicsError::InvalidHandle)
+            );
         }
         let mut before = Vec::new();
         player.capture_state(&mut before);
@@ -277,4 +280,45 @@ fn character_2d_and_3d_set_shape_and_commit_motion_atomic_on_proxy_error() {
     }
     world.apply_batch_ordered(&mut [commands]).unwrap();
     assert_eq!(world.body_transform(proxy).unwrap().p, Vec3::X);
+}
+
+#[test]
+fn wave5d_pose_preflight_uses_final_fixture_and_local_coordinates() {
+    macro_rules! check {
+        ($world:expr, $buffer:ident, $point:expr) => {{
+            let mut w = $world;
+            let point = $point;
+            let a = w.create_body(BodyDesc2d::kinematic_at(Vec2::ZERO)).unwrap();
+            let b = w.create_body(BodyDesc2d::kinematic_at(Vec2::ZERO)).unwrap();
+            let id = w.attach_shape(b, ShapeDesc2d::new(circle(4.))).unwrap();
+            let mut commands = $buffer::new();
+            commands.push_proxy_shape(b, id, ShapeDesc2d::new(circle(0.25)));
+            commands.push_proxy_pose(a, point(1.), Rot2::IDENTITY);
+            // This finite position collapses the staged circle but not the live one.
+            commands.push_proxy_pose(b, point(1e16), Rot2::IDENTITY);
+            assert_eq!(commands.apply(&mut w), Err(baryx_2d::PhysicsError::NonFinite));
+            assert_eq!(w.body_transform(a).unwrap().p, point(0.));
+            assert!(matches!(w.shape(id).unwrap().shape, Shape2d::Circle(c) if c.radius == 4.));
+            assert_eq!(commands.poses().len(), 2);
+            commands.push_proxy_shape(b, id, ShapeDesc2d::new(circle(8.)));
+            commands.apply(&mut w).unwrap();
+            assert_eq!(w.body_transform(a).unwrap().p, point(1.));
+            commands.push_proxy_pose(a, point(2.), Rot2::IDENTITY);
+            commands.push_proxy_pose(b, point(1e30), Rot2::IDENTITY);
+            assert_eq!(commands.apply(&mut w), Err(baryx_2d::PhysicsError::NonFinite));
+            assert_eq!(w.body_transform(a).unwrap().p, point(1.));
+        }};
+    }
+    check!(World2d::new(), CharacterCommandBuffer2d, |x| Vec2::new(
+        x, 0.
+    ));
+    #[cfg(feature = "f64-world")]
+    {
+        use baryx_2d::{World2dF64, foundation::math::DVec2};
+        let mut w = World2dF64::new();
+        let origin = DVec2::new(1e10, 0.);
+        w.set_origin(origin).unwrap();
+        check!(w, CharacterCommandBuffer2dF64, |x| origin
+            .offset(Vec2::new(x, 0.)));
+    }
 }

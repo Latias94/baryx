@@ -716,3 +716,63 @@ fn compressed_tet_recovery_matches_wide_parallel_scatter() {
         assert_eq!(trace(mode, &pool), reference);
     }
 }
+
+#[test]
+fn wave5d_manual_collar_pin_survives_binding_restore_and_mode_switch() {
+    let mut w = World3d::new();
+    let asset = SoftBodyAsset3d::cloth_grid(3, 2, 0.1, 0.01, 1e-3, 1e-3).unwrap();
+    let rest = asset.rest_positions().to_vec();
+    let mut bones = binding(&rest, Transform3::IDENTITY);
+    let mut c = register(
+        &mut w,
+        asset,
+        SoftBodyConfig3d {
+            substeps: 4,
+            ..config()
+        },
+    );
+    c.set_particle_pin(0, rest[0]).unwrap();
+    let mut snapshot = World3dSnapshot::default();
+    w.capture_snapshot(&mut snapshot);
+    c.clear_particle_pin(0).unwrap();
+    w.restore_snapshot(&snapshot).unwrap();
+    for dz in [0.02, 0.04] {
+        bones
+            .update_bone_transforms(
+                &[Transform3 {
+                    p: Vec3::Z * dz,
+                    ..Transform3::IDENTITY
+                }],
+                DT,
+            )
+            .unwrap();
+        c.apply_skeleton_binding(&bones).unwrap();
+        if dz == 0.02 {
+            c.set_particle_pin(1, rest[1] - Vec3::Y * 0.01).unwrap();
+        }
+        c.step(&mut w, DT).unwrap();
+        assert_eq!(c.particle_position(0).unwrap(), rest[0]);
+        assert_eq!(c.particle_position(1).unwrap(), rest[1] - Vec3::Y * 0.01);
+        assert_eq!(c.particle_position(2).unwrap(), rest[2] + Vec3::Z * dz);
+    }
+    let last = c.particle_position(2).unwrap();
+    c.set_skinned_targets(&rest, &[]).unwrap();
+    c.step(&mut w, DT).unwrap();
+    assert_eq!(c.particle_position(2).unwrap(), last);
+}
+
+#[test]
+fn wave5d_cleared_sweep_does_not_transfer_limb_velocity() {
+    let mut w = World3d::new();
+    let mut c = register(&mut w, points(vec![Vec3::ZERO]), config());
+    for x in [-1., 1.] {
+        c.set_local_colliders(&[
+            LocalCollider3d::plane(Vec3::X, 1.5),
+            LocalCollider3d::sphere(Vec3::X * x, 0.04),
+        ])
+        .unwrap();
+    }
+    c.step(&mut w, DT).unwrap();
+    assert!(c.particle_position(0).unwrap().x > 1.5);
+    assert_eq!(c.particle_velocity(0).unwrap(), Vec3::ZERO);
+}

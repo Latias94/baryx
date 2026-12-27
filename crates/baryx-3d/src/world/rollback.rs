@@ -240,6 +240,8 @@ impl<P: WorldPos3> World3dCore<P> {
         b.ccd.reserve(bodies, shapes)?;
         self.solver
             .reserve(bodies, pairs, self.s.config.simd_mode)?;
+        self.solver
+            .reserve_groups(bodies, pairs, self.s.config.simd_mode)?;
         reserve(&mut self.pools.freezing, bodies)?;
         reserve(&mut b.wake, bodies)?;
         reserve(&mut b.static_wakes, bodies)?;
@@ -383,7 +385,10 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         let next = self.prepare_restore_pools(snap)?;
         self.restore_extensions(snap)?;
-        self.restore_core(snap, next)?;
+        // restore_extensions journaled the live payloads before changing any extension.
+        if let Err(err) = self.restore_core(snap, next) {
+            return Err(self.undo_extensions(self.extensions.len(), err));
+        }
         self.epoch_kind = QueryEpoch3d::Committed;
         self.moves.clear();
         Ok(())
@@ -465,16 +470,24 @@ impl<P: WorldPos3> World3dCore<P> {
             e.capture_tier1(old);
         }
         for i in 0..self.extensions.len() {
-            if let Err(mut err) = edit(i, self.extensions[i].as_mut()) {
-                for (e, old) in self.extensions[..=i].iter_mut().zip(&undo[..=i]).rev() {
-                    if let Err(restore_error) = e.restore_tier1(old) {
-                        err = restore_error;
-                    }
-                }
-                return Err(err);
+            if let Err(err) = edit(i, self.extensions[i].as_mut()) {
+                return Err(self.undo_extensions(i + 1, err));
             }
         }
         Ok(())
+    }
+    fn undo_extensions(&mut self, count: usize, mut err: PhysicsError) -> PhysicsError {
+        let undo = &self.pools.extension_backup;
+        for (e, old) in self.extensions[..count]
+            .iter_mut()
+            .zip(&undo[..count])
+            .rev()
+        {
+            if let Err(restore_error) = e.restore_tier1(old) {
+                err = restore_error;
+            }
+        }
+        err
     }
     pub(super) fn restore_core(&mut self, snap: &Snapshot<P>, next: Option<CowPools>) -> Res {
         // Packed lane indices belong to the old dense directory, even on a
@@ -1157,6 +1170,48 @@ impl<P: WorldPos3> World3dCore<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave5d_core_failure_undoes_all_restored_extension_payloads() {
+        use ::core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+        struct Byte(u32, Arc<AtomicU8>);
+        impl WorldExtension for Byte {
+            fn extension_id(&self) -> u32 {
+                self.0
+            }
+            fn capture_tier1(&self, out: &mut Vec<u8>) {
+                out.push(self.1.load(Relaxed));
+            }
+            fn restore_tier1(&mut self, bytes: &[u8]) -> Res {
+                self.1.store(bytes[0], Relaxed);
+                Ok(())
+            }
+            fn encode_deterministic(&self, h: &mut CanonicalHasher) {
+                h.push_u32(self.1.load(Relaxed) as u32);
+            }
+        }
+        let mut w = World3d::new();
+        let id = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+        let shape = w
+            .attach_shape(
+                id,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+        let values = [Arc::new(AtomicU8::new(1)), Arc::new(AtomicU8::new(2))];
+        for (i, value) in values.iter().enumerate() {
+            w.register_extension(Box::new(Byte(i as u32 + 1, value.clone())))
+                .unwrap();
+        }
+        let mut snap = World3dSnapshot::default();
+        w.capture_snapshot(&mut snap);
+        values[0].store(3, Relaxed);
+        values[1].store(4, Relaxed);
+        // Force the same-directory proxy refit to fail after both restores.
+        w.proxies_by_shape[shape.index as usize] = None;
+        assert_eq!(w.restore_snapshot(&snap), Err(PhysicsError::InvalidHandle));
+        assert_eq!(values.map(|v| v.load(Relaxed)), [3, 4]);
+    }
 
     #[test]
     fn failed_core_restore_does_not_republish_the_old_epoch() {

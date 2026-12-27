@@ -231,3 +231,24 @@ fn fracture_blob_tiny_span_and_budget_diagnostics() {
         PhysicsError::BinaryMalformed
     );
 }
+
+#[test]
+fn wave5d_negative_bond_direction_roundtrips_component_bits() {
+    let hull = ConvexHull3d::from_box(Vec3::splat(0.5)).unwrap();
+    let chunks = [Vec3::X, Vec3::ZERO].map(|p| CookedFractureChunk {
+        local_transform: Transform3 {
+            p,
+            q: Quat::IDENTITY,
+        },
+        anchored: false,
+    });
+    let source =
+        build_fracture_blob_from_hulls(vec![hull; 2], chunks.to_vec(), 0., 1., 1.).unwrap();
+    let decoded = CookedFractureBlob::decode_bytes(&source.encode_bytes().unwrap()).unwrap();
+    let a = &source.bonds()[0];
+    let b = &decoded.bonds()[0];
+    let bits = |v: Vec3| [v.x, v.y, v.z].map(f32::to_bits);
+    assert_eq!(bits(a.normal), [(-1f32).to_bits(), 0, 0]);
+    assert_eq!(bits(a.normal), bits(b.normal));
+    assert_eq!(bits(a.centroid), bits(b.centroid));
+}

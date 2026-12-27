@@ -167,6 +167,76 @@ pub(super) fn inflate_shape_3d(shape: &Shape3d, extra: f32) -> Option<Shape3d> {
     }
 }
 
+// Pivot casts have no extra-radius parameter. Prefer adding the spherical
+// margin to either rounded shape before falling back to a padded peer.
+pub(super) fn padded_pivot_peer(
+    shape: &Shape3d,
+    extra: f32,
+    cache: &mut Vec<(Shape3d, f32, Shape3d)>,
+    used: &mut usize,
+) -> Result<Shape3d> {
+    use alloc::sync::Arc;
+    use baryx_geom3d::{ConvexHull3d, TaperedCylinder3d};
+    let padded = match shape.baked() {
+        Shape3d::Cylinder(c) => Shape3d::TaperedCylinder(TaperedCylinder3d::try_new(
+            c.half_height + extra,
+            c.radius + extra,
+            c.radius + extra,
+            extra,
+        )?),
+        Shape3d::TaperedCylinder(c) => {
+            let slope = (c.top_radius - c.bottom_radius) / (2. * c.half_height);
+            let side = extra * Vec3::new(1., slope, 0.).length();
+            Shape3d::TaperedCylinder(TaperedCylinder3d::try_new(
+                c.half_height + extra,
+                c.top_radius + side + extra * slope,
+                c.bottom_radius + side - extra * slope,
+                c.convex_radius + extra,
+            )?)
+        }
+        source @ (Shape3d::Box(_) | Shape3d::ConvexHull(_)) => {
+            // Preserve rounded corners and reuse immutable cores in peer order.
+            let index = *used;
+            *used += 1;
+            if let Some((old, radius, padded)) = cache.get(index)
+                && *radius == extra
+                && match (old, source) {
+                    (Shape3d::Box(a), Shape3d::Box(b)) => a == b,
+                    (Shape3d::ConvexHull(a), Shape3d::ConvexHull(b)) => Arc::ptr_eq(a, b),
+                    _ => false,
+                }
+            {
+                return Ok(padded.clone());
+            }
+            let box_hull;
+            let h = match source {
+                Shape3d::Box(b) => {
+                    box_hull = ConvexHull3d::from_box(b.half_extents)?;
+                    &box_hull
+                }
+                Shape3d::ConvexHull(h) => h.as_ref(),
+                _ => return Err(PhysicsError::InvalidParameter),
+            };
+            let (indices, counts) = h.face_loops_flat();
+            let padded = Shape3d::ConvexHull(Arc::new(ConvexHull3d::from_verified_topology(
+                h.vertices(),
+                &indices,
+                &counts,
+                h.radius() + extra,
+            )?));
+            let entry = (source.clone(), extra, padded.clone());
+            if let Some(slot) = cache.get_mut(index) {
+                *slot = entry;
+            } else {
+                cache.push(entry);
+            }
+            padded
+        }
+        _ => return Err(PhysicsError::InvalidParameter),
+    };
+    Ok(padded)
+}
+
 pub(super) fn conveyor_velocity_3d<P: WorldPos3>(
     query: &QueryView3d<'_, P>,
     contact: CharacterContact<Vec3, P>,
@@ -292,6 +362,7 @@ pub(super) struct QueryScratch3d<P> {
     pub(super) casts: ShapeCastScratch3d,
     pub(super) hits: Vec<WorldShapeCastHit3d<P>>,
     pub(super) excluded: Vec<ShapeId>,
+    pub(super) padded_hulls: Vec<(Shape3d, f32, Shape3d)>,
     pub(super) saved_contacts: ActiveContacts<Vec3, P>,
 }
 
@@ -302,6 +373,7 @@ impl<P> Default for QueryScratch3d<P> {
             casts: ShapeCastScratch3d::default(),
             hits: Vec::new(),
             excluded: Vec::new(),
+            padded_hulls: Vec::new(),
             saved_contacts: ActiveContacts::new(),
         }
     }
