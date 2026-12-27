@@ -263,8 +263,44 @@ required-features = ["3d"]
 opt-level = 2
 debug = 0
 
-[profile.test]
+[profile.dev.package.verim]
+opt-level = 2
+
+[profile.dev.package.baryx-foundation]
+opt-level = 2
+
+[profile.dev.package.baryx-core]
+opt-level = 2
+
+[profile.dev.package.baryx-geom2d]
+opt-level = 2
+
+[profile.dev.package.baryx-geom3d]
+opt-level = 2
+
+[profile.dev.package.baryx-2d]
+opt-level = 2
+
+[profile.dev.package.baryx-3d]
+opt-level = 2
+
+[profile.dev.package.baryx-vhacd]
+opt-level = 2
+
+[profile.dev.package.baryx-character]
 opt-level = 1
+
+[profile.dev.package.baryx-vehicle]
+opt-level = 1
+
+[profile.dev.package.baryx-ragdoll]
+opt-level = 1
+
+[profile.dev.package.baryx-softbody]
+opt-level = 1
+
+[profile.test]
+opt-level = 0
 debug = "line-tables-only"
 
 [profile.release]
