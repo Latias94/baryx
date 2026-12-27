@@ -16,8 +16,8 @@ pub use baryx_foundation::binary::delta::{
     DELTA_SCHEMA_MINOR, DeltaFrame2d, DeltaFrame3d, DeltaHeader, DeltaLimits, DeltaPosition2d,
     DeltaPosition3d, DeltaQuantConfig, DeltaRotation3d, MAX_POSITION_FRAC_BITS,
     MAX_VELOCITY_FRAC_BITS, QuatPrecision, decode_delta_2d, decode_delta_2d_into, decode_delta_3d,
-    decode_delta_3d_into, decode_delta_header, encode_delta_2d, encode_delta_3d, pack_rot2_u16,
-    unpack_rot2_u16,
+    decode_delta_3d_into, decode_delta_header, encode_delta_2d, encode_delta_2d_into,
+    encode_delta_3d, encode_delta_3d_into, pack_rot2_u16, unpack_rot2_u16,
 };
 
 /// Behavior when a decoded `BARYXDLT` frame references a `BodyId` not present in the target world.
@@ -37,10 +37,7 @@ mod engine {
     use alloc::vec::Vec;
     use baryx_core::solver_sets::BodyType;
     use baryx_foundation::{
-        binary::{
-            BinaryWriter, WorldKind,
-            delta::{checked_quantize_dyadic_f32_canonical, checked_quantize_dyadic_i64},
-        },
+        binary::{WorldKind, delta::checked_quantize_dyadic_f32_canonical},
         error::PhysicsError,
         id::BodyId,
     };
@@ -393,19 +390,8 @@ mod engine {
         }
     }
 
-    // Only internally constructed, sorted frames enter this writer. The foundation's
-    // general-purpose encoder validates arbitrary frames and allocates two temporary Vecs.
-    fn signed(w: &mut BinaryWriter<'_>, v: i64) -> Res {
-        let mut n = ((v << 1) ^ (v >> 63)) as u64;
-        while n >= 128 {
-            w.u8(n as u8 | 128)?;
-            n >>= 7;
-        }
-        w.u8(n as u8)
-    }
     trait Velocity: Sized {
         fn quantized(self, bits: u8, checked: bool) -> Res<Self>;
-        fn write(self, w: &mut BinaryWriter<'_>, bits: u8) -> Res;
     }
     impl Velocity for f32 {
         fn quantized(self, bits: u8, checked: bool) -> Res<Self> {
@@ -418,9 +404,6 @@ mod engine {
             let bits = u32::from(bits);
             Ok(dequantize_dyadic_i64(quantize_dyadic_i64(f64::from(self), bits), bits) as f32)
         }
-        fn write(self, w: &mut BinaryWriter<'_>, bits: u8) -> Res {
-            signed(w, checked_quantize_dyadic_i64(f64::from(self), bits)?)
-        }
     }
     macro_rules! vector_velocity {
         ($vec:ty, $($axis:ident),+) => {
@@ -428,16 +411,12 @@ mod engine {
                 fn quantized(self, bits: u8, checked:bool) -> Res<Self> {
                     Ok(Self::new($(self.$axis.quantized(bits,checked)?),+))
                 }
-                fn write(self, w: &mut BinaryWriter<'_>, bits: u8) -> Res {
-                    $(self.$axis.write(w, bits)?;)+
-                    Ok(())
-                }
             }
         };
     }
 
     macro_rules! world_adapter {
-        ($frame:ident,$body:ident,$position:ident,$decode:ident,$moves:ident,$sleep:ident,$pose:ident) => {
+        ($frame:ident,$body:ident,$position:ident,$encode:ident,$decode:ident,$moves:ident,$sleep:ident,$pose:ident) => {
             type Frame = $frame;
             type Body = $body;
             type PositionDelta = $position;
@@ -504,53 +483,7 @@ mod engine {
                 });
             }
             fn write(f: &Self::Frame, scratch: &mut Vec<u8>, out: &mut Vec<u8>) -> Res {
-                scratch.clear();
-                let mut w = BinaryWriter::new(scratch);
-                w.bytes(DELTA_MAGIC)?;
-                w.u16(DELTA_SCHEMA_MAJOR)?;
-                w.u16(DELTA_SCHEMA_MINOR)?;
-                w.u8(Self::KIND as u8)?;
-                w.u8(f.quant.position_frac_bits)?;
-                w.u8(f.quant.velocity_frac_bits)?;
-                w.u8(f.quant.quat_precision as u8)?;
-                w.u32(0)?;
-                w.u64(f.base_tick)?;
-                w.u64(f.target_tick)?;
-                w.u64(f.bodies.len() as u64)?;
-                w.u64(f.removed_bodies.len() as u64)?;
-                w.u64(0)?;
-                for b in &f.bodies {
-                    w.u64(b.body_id.raw())?;
-                    let flags = u8::from(b.position.is_some())
-                        | (u8::from(matches!(b.position, Some($position::Relative(_)))) << 1)
-                        | (u8::from(b.rotation.is_some()) << 2)
-                        | (u8::from(b.linear_velocity.is_some()) << 3)
-                        | (u8::from(b.angular_velocity.is_some()) << 4)
-                        | (u8::from(b.flags.went_to_sleep) << 5)
-                        | (u8::from(b.flags.woke_up) << 6)
-                        | (u8::from(b.flags.teleported) << 7);
-                    w.u8(flags)?;
-                    if let Some($position::Absolute(coords) | $position::Relative(coords)) =
-                        b.position
-                    {
-                        for v in coords {
-                            signed(&mut w, v)?;
-                        }
-                    }
-                    if let Some(r) = b.rotation {
-                        Self::write_rotation(&mut w, r)?;
-                    }
-                    if let Some(v) = b.linear_velocity {
-                        v.write(&mut w, f.quant.velocity_frac_bits)?;
-                    }
-                    if let Some(v) = b.angular_velocity {
-                        v.write(&mut w, f.quant.velocity_frac_bits)?;
-                    }
-                }
-                for id in &f.removed_bodies {
-                    w.u64(id.raw())?;
-                }
-                finish_packet(scratch, out)
+                $encode(f, scratch, out)
             }
             fn decode(bytes: &[u8], limits: DeltaLimits, f: &mut Self::Frame) -> Res {
                 $decode(bytes, limits, f)
@@ -615,106 +548,6 @@ mod engine {
             }
         };
     }
-    fn finish_packet(scratch: &mut [u8], out: &mut Vec<u8>) -> Res {
-        const PREFIX: usize = DELTA_HEADER_LEN - 32;
-        let len = (scratch.len() - PREFIX) as u64;
-        scratch[PREFIX - 8..PREFIX].copy_from_slice(&len.to_le_bytes());
-        let digest = checksum::hash(scratch);
-        out.try_reserve((scratch.len() + 32).saturating_sub(out.len()))
-            .map_err(|_| PhysicsError::CapacityExceeded)?;
-        out.clear();
-        out.extend_from_slice(&scratch[..PREFIX]);
-        out.extend_from_slice(&digest);
-        out.extend_from_slice(&scratch[PREFIX..]);
-        Ok(())
-    }
-
-    // One-shot unkeyed BLAKE3 for the contiguous v1 prefix + payload. The facade has
-    // no direct blake3 dependency and CanonicalHasher adds a domain separator. Keep
-    // this private and check complete packets against foundation's independent codec.
-    mod checksum {
-        const IV: [u32; 8] = [
-            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-            0x5be0cd19,
-        ];
-        const START: u32 = 1;
-        const END: u32 = 2;
-        const PARENT: u32 = 4;
-        const ROOT: u32 = 8;
-        fn mix(s: &mut [u32; 16], [a, b, c, d]: [usize; 4], x: u32, y: u32) {
-            s[a] = s[a].wrapping_add(s[b]).wrapping_add(x);
-            s[d] = (s[d] ^ s[a]).rotate_right(16);
-            s[c] = s[c].wrapping_add(s[d]);
-            s[b] = (s[b] ^ s[c]).rotate_right(12);
-            s[a] = s[a].wrapping_add(s[b]).wrapping_add(y);
-            s[d] = (s[d] ^ s[a]).rotate_right(8);
-            s[c] = s[c].wrapping_add(s[d]);
-            s[b] = (s[b] ^ s[c]).rotate_right(7);
-        }
-        fn compress(
-            cv: [u32; 8],
-            mut m: [u32; 16],
-            counter: u64,
-            len: u32,
-            flags: u32,
-        ) -> [u32; 8] {
-            let mut s = [0; 16];
-            s[..8].copy_from_slice(&cv);
-            s[8..12].copy_from_slice(&IV[..4]);
-            s[12..].copy_from_slice(&[counter as u32, (counter >> 32) as u32, len, flags]);
-            for _ in 0..7 {
-                for (i, lanes) in [
-                    [0, 4, 8, 12],
-                    [1, 5, 9, 13],
-                    [2, 6, 10, 14],
-                    [3, 7, 11, 15],
-                    [0, 5, 10, 15],
-                    [1, 6, 11, 12],
-                    [2, 7, 8, 13],
-                    [3, 4, 9, 14],
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    mix(&mut s, lanes, m[i * 2], m[i * 2 + 1]);
-                }
-                m = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8].map(|i| m[i]);
-            }
-            core::array::from_fn(|i| s[i] ^ s[i + 8])
-        }
-        fn subtree(bytes: &[u8], counter: u64, root: u32) -> [u32; 8] {
-            if bytes.len() > 1024 {
-                // The left subtree is the largest complete power of two strictly below len.
-                let split = bytes.len().next_power_of_two() / 2;
-                let mut block = [0; 16];
-                block[..8].copy_from_slice(&subtree(&bytes[..split], counter, 0));
-                block[8..].copy_from_slice(&subtree(
-                    &bytes[split..],
-                    counter + (split / 1024) as u64,
-                    0,
-                ));
-                return compress(IV, block, 0, 64, PARENT | root);
-            }
-            let mut cv = IV;
-            for (i, block) in bytes.chunks(64).enumerate() {
-                let mut padded = [0; 64];
-                padded[..block.len()].copy_from_slice(block);
-                let words = core::array::from_fn(|j| {
-                    u32::from_le_bytes(core::array::from_fn(|k| padded[4 * j + k]))
-                });
-                let mut flags = if i == 0 { START } else { 0 };
-                if (i + 1) * 64 >= bytes.len() {
-                    flags |= END | root;
-                }
-                cv = compress(cv, words, counter, block.len() as u32, flags);
-            }
-            cv
-        }
-        pub(super) fn hash(packet: &[u8]) -> [u8; 32] {
-            let words = subtree(packet, 0, ROOT);
-            core::array::from_fn(|i| words[i / 4].to_le_bytes()[i % 4])
-        }
-    }
 
     #[cfg(feature = "2d")]
     mod two {
@@ -737,9 +570,6 @@ mod engine {
                     fn unpack(bits: u16) -> Rot2 {
                         unpack_rot2_u16(bits)
                     }
-                    fn write_rotation(w: &mut BinaryWriter<'_>, r: Rot2) -> Res {
-                        w.u16(pack_rot2_u16(r))
-                    }
                     fn sync(w: &mut $world, b: &BodyDelta2d, mut tf: $tf, bits: u8) -> Res {
                         if let Some(dp) = b.position {
                             tf.p = dp.$resolve(tf.p, bits)?;
@@ -761,6 +591,7 @@ mod engine {
                         DeltaFrame2d,
                         BodyDelta2d,
                         DeltaPosition2d,
+                        encode_delta_2d_into,
                         decode_delta_2d_into,
                         $moves,
                         fell_asleep,
@@ -900,14 +731,8 @@ mod engine {
             fn unpack(r: DeltaRotation3d) -> DeltaRotation3d {
                 r
             }
-            fn write_rotation(w: &mut BinaryWriter<'_>, r: DeltaRotation3d) -> Res {
-                match r {
-                    DeltaRotation3d::Packed32(v) => w.u32(v),
-                    DeltaRotation3d::Packed64(v) => w.u64(v),
-                }
-            }
             fn resolve(dp: DeltaPosition3d, p: P, bits: u8) -> Res<P> {
-                if P::DOUBLE {
+                if P::IS_F64 {
                     Ok(P::from_dvec3(dp.resolve_dvec3(p.to_dvec3(), bits)?))
                 } else {
                     Ok(P::from_dvec3(
@@ -937,7 +762,7 @@ mod engine {
             type Rot = DeltaRotation3d;
             type Linear = Vec3;
             type Angular = Vec3;
-            const KIND: WorldKind = if P::DOUBLE {
+            const KIND: WorldKind = if P::IS_F64 {
                 WorldKind::World3dF64
             } else {
                 WorldKind::World3d
@@ -946,6 +771,7 @@ mod engine {
                 DeltaFrame3d,
                 BodyDelta3d,
                 DeltaPosition3d,
+                encode_delta_3d_into,
                 decode_delta_3d_into,
                 moved_bodies,
                 went_to_sleep,

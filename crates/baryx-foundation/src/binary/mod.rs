@@ -13,8 +13,8 @@ pub use delta::{
     DELTA_SCHEMA_MINOR, DeltaFrame2d, DeltaFrame3d, DeltaHeader, DeltaLimits, DeltaPosition2d,
     DeltaPosition3d, DeltaQuantConfig, DeltaRotation3d, MAX_POSITION_FRAC_BITS,
     MAX_VELOCITY_FRAC_BITS, QuatPrecision, decode_delta_2d, decode_delta_2d_into, decode_delta_3d,
-    decode_delta_3d_into, decode_delta_header, encode_delta_2d, encode_delta_3d, pack_rot2_u16,
-    unpack_rot2_u16,
+    decode_delta_3d_into, decode_delta_header, encode_delta_2d, encode_delta_2d_into,
+    encode_delta_3d, encode_delta_3d_into, pack_rot2_u16, unpack_rot2_u16,
 };
 pub use frame::{
     Frame, MAGIC, SCHEMA_MAJOR, SCHEMA_MINOR, append_section, decode_frame,
