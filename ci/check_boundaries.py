@@ -317,6 +317,15 @@ def check_source_invariants(errors: list[str]) -> None:
             if pat.search(code):
                 errors.append(f"[HYGIENE] {msg} ({rpath})")
 
+    wave_test_re = re.compile(r"(?i)(?:^|/)[^/]*wave\d+")
+    test_rs_files = list((ROOT / "tests").rglob("*.rs")) + [
+        p for d in (ROOT / "crates").glob("*/tests") for p in d.rglob("*.rs")
+    ]
+    for path in sorted(test_rs_files):
+        rpath = rel(path)
+        if wave_test_re.search(rpath):
+            errors.append(f"[HYGIENE] temporary milestone wave name in test path `{rpath}`; use a domain name")
+
 
 def check_governance_configs(errors: list[str]) -> None:
     gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
