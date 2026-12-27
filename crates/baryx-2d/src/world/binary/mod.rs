@@ -357,15 +357,26 @@ fn decode_into(
         }
     }
     finish(&sections)?;
+    // V1 carries one world-wide duration only. Snapshots preserve per-row history.
+    for c in world
+        .contacts
+        .iter_mut()
+        .chain(&mut world.sleeping_contacts)
+    {
+        c.last_h = world.prev_substep_h;
+    }
+    for j in &mut world.joints {
+        j.last_h = world.prev_substep_h;
+    }
     world.extensions = receiver.extensions.clone();
     world.friction_combiner = receiver.friction_combiner.clone();
     world.restitution_combiner = receiver.restitution_combiner.clone();
-    world
-        .extensions
-        .restore_binary(ext, &world.body_ids, &mut budget)?;
     if frame.required_capabilities != capabilities(&world.extensions, &world.custom) {
         return Err(PhysicsError::BinaryCapabilityMissing);
     }
+    world
+        .extensions
+        .restore_binary(ext, &world.body_ids, &mut budget)?;
     #[cfg(not(feature = "f64-world"))]
     let _ = (positions, hybrid);
     Ok(Staged {
@@ -566,9 +577,15 @@ impl World2d {
         registry: &CustomConstraintRegistry2d,
         limits: BinaryLimits,
     ) -> Result<(), PhysicsError> {
-        let staged = decode_into(self, bytes, limits, WorldKind::World2d, registry)?;
-        if staged.world.canonical_digest(DigestMode::ExactInternal)? != staged.digest {
-            return Err(PhysicsError::BinaryMalformed);
+        let mut staged = decode_into(self, bytes, limits, WorldKind::World2d, registry)?;
+        match staged.world.canonical_digest(DigestMode::ExactInternal) {
+            Ok(d) if d == staged.digest => (),
+            result => {
+                return Err(staged
+                    .world
+                    .extensions
+                    .abort_decode(result.err().unwrap_or(PhysicsError::BinaryMalformed)));
+            }
         }
         *self = staged.world;
         Ok(())
@@ -647,21 +664,33 @@ impl World2dF64 {
         registry: &CustomConstraintRegistry2d,
         limits: BinaryLimits,
     ) -> Result<(), PhysicsError> {
-        let decoded = decode_into(&self.inner, bytes, limits, WorldKind::World2dF64, registry)?;
-        let staged = Self {
+        let mut decoded = decode_into(&self.inner, bytes, limits, WorldKind::World2dF64, registry)?;
+        let Some(origin) = decoded.origin else {
+            return Err(decoded
+                .world
+                .extensions
+                .abort_decode(PhysicsError::BinaryMalformed));
+        };
+        let mut staged = Self {
             inner: decoded.world,
-            origin: decoded.origin.ok_or(PhysicsError::BinaryMalformed)?,
+            origin,
             world_positions: decoded.positions,
             previous: decoded.hybrid.previous,
             moves: decoded.hybrid.moves,
         };
         let digest = if decoded.legacy {
-            staged.inner.canonical_digest(DigestMode::ExactInternal)?
+            staged.inner.canonical_digest(DigestMode::ExactInternal)
         } else {
-            staged.canonical_digest(DigestMode::ExactInternal)?
+            staged.canonical_digest(DigestMode::ExactInternal)
         };
-        if digest != decoded.digest {
-            return Err(PhysicsError::BinaryMalformed);
+        match digest {
+            Ok(d) if d == decoded.digest => (),
+            result => {
+                return Err(staged
+                    .inner
+                    .extensions
+                    .abort_decode(result.err().unwrap_or(PhysicsError::BinaryMalformed)));
+            }
         }
         *self = staged;
         Ok(())

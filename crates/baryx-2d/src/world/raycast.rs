@@ -66,6 +66,9 @@ impl World2d {
         filter: QueryFilter2d,
         mut predicate: impl FnMut(ShapeId, BodyId) -> bool,
     ) -> Option<WorldRayHit2d> {
+        if ray.dir == Vec2::ZERO {
+            return None;
+        }
         let direction = RayDirection2d::new(ray.dir);
         let mut best: Option<WorldRayHit2d> = None;
         let mut test = |index: u32, max_t: f32| {
@@ -217,6 +220,121 @@ impl World2d {
             };
             let w_tf = compose_transform_2d(bdata.transform, srec.local_transform);
             point_in_shape_2d(&srec.shape, w_tf, point)
+        });
+    }
+}
+
+#[cfg(feature = "f64-world")]
+/// Local or absolute point accepted by [World2dF64::overlap_point].
+pub enum QueryPoint2dF64 {
+    /// Position relative to the floating origin.
+    Local(Vec2),
+    /// Absolute double-precision position.
+    Absolute(DVec2),
+}
+#[cfg(feature = "f64-world")]
+impl From<Vec2> for QueryPoint2dF64 {
+    fn from(point: Vec2) -> Self {
+        Self::Local(point)
+    }
+}
+#[cfg(feature = "f64-world")]
+impl From<DVec2> for QueryPoint2dF64 {
+    fn from(point: DVec2) -> Self {
+        Self::Absolute(point)
+    }
+}
+#[cfg(feature = "f64-world")]
+/// Hybrid query bounds in the local solver frame or absolute world coordinates.
+pub enum WorldAabb2F64 {
+    /// Single-precision bounds relative to the current origin.
+    Local(Aabb2),
+    /// Absolute double-precision lower and upper corners.
+    Absolute(DVec2, DVec2),
+}
+#[cfg(feature = "f64-world")]
+impl From<(DVec2, DVec2)> for WorldAabb2F64 {
+    fn from((min, max): (DVec2, DVec2)) -> Self {
+        Self::Absolute(min, max)
+    }
+}
+#[cfg(feature = "f64-world")]
+impl From<Aabb2> for WorldAabb2F64 {
+    fn from(b: Aabb2) -> Self {
+        Self::Local(b)
+    }
+}
+#[cfg(feature = "f64-world")]
+impl World2dF64 {
+    /// Query a local Aabb2 or absolute (min, max) double-precision corners.
+    pub fn query_aabb(
+        &self,
+        bounds: impl Into<WorldAabb2F64>,
+        filter: impl Into<QueryFilter2d>,
+        out: &mut Vec<ShapeId>,
+    ) {
+        out.clear();
+        let (min, max) = match bounds.into() {
+            WorldAabb2F64::Local(local) => return self.inner.query_aabb(local, filter, out),
+            WorldAabb2F64::Absolute(min, max) => (min, max),
+        };
+        if !min.is_finite() || !max.is_finite() || min.x > max.x || min.y > max.y {
+            return;
+        }
+        let filter = filter.into();
+        for (i, s) in self.inner.shapes.iter().enumerate() {
+            if !s.alive || !filter.accepts(&self.inner, i as u32, s) {
+                continue;
+            }
+            let bi = s.body_id.index as usize;
+            let b = &self.inner.bodies[bi];
+            if b.quarantined {
+                continue;
+            }
+            let bounds = s.shape.compute_aabb(compose_transform_2d(
+                Transform2 {
+                    p: Vec2::ZERO,
+                    q: b.transform.q,
+                },
+                s.local_transform,
+            ));
+            let p = self.world_positions[bi];
+            let lo = p.offset(bounds.min);
+            let hi = p.offset(bounds.max);
+            if lo.x <= max.x
+                && lo.y <= max.y
+                && hi.x >= min.x
+                && hi.y >= min.y
+                && let Some(g) = self.inner.shape_ids.generation_of(i as u32)
+            {
+                out.push(ShapeId::from_raw(i as u32, g));
+            }
+        }
+    }
+    /// Collect fixtures containing a local Vec2 or an absolute DVec2.
+    pub fn overlap_point(
+        &self,
+        point: impl Into<QueryPoint2dF64>,
+        filter: impl Into<QueryFilter2d>,
+        out: &mut Vec<ShapeId>,
+    ) {
+        let p = match point.into() {
+            QueryPoint2dF64::Local(local) => return self.inner.overlap_point(local, filter, out),
+            QueryPoint2dF64::Absolute(absolute) => absolute,
+        };
+        self.query_aabb((p, p), filter, out);
+        out.retain(|id| {
+            let s = &self.inner.shapes[id.index as usize];
+            let bi = s.body_id.index as usize;
+            let tf = Transform2 {
+                p: self.world_positions[bi].sub_to_f32(p),
+                q: self.inner.bodies[bi].transform.q,
+            };
+            point_in_shape_2d(
+                &s.shape,
+                compose_transform_2d(tf, s.local_transform),
+                Vec2::ZERO,
+            )
         });
     }
 }

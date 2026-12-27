@@ -158,6 +158,8 @@ struct Slot {
 #[derive(Clone, Default)]
 pub(crate) struct Extensions {
     slots: Vec<Slot>,
+    backup: Vec<Vec<u8>>,
+    restore_check: Vec<u8>,
     blocks: Vec<usize>,
     pub(super) wake_requests: Vec<BodyId>,
 }
@@ -185,6 +187,40 @@ impl Slot {
     }
 }
 impl Extensions {
+    // A cloned module can still refer to the same host state through an Arc.
+    // Capture every payload before the first edit, including the failing slot.
+    fn edit_extensions(
+        &mut self,
+        mut edit: impl FnMut(usize, &mut Slot) -> Result<(), PhysicsError>,
+    ) -> Result<(), PhysicsError> {
+        self.backup.resize_with(self.slots.len(), Vec::new);
+        for (slot, old) in self.slots.iter().zip(&mut self.backup) {
+            old.clear();
+            slot.live.state().capture_tier1(old);
+        }
+        for i in 0..self.slots.len() {
+            if let Err(e) = edit(i, &mut self.slots[i]) {
+                return Err(self.rollback_extensions(i + 1, e));
+            }
+        }
+        Ok(())
+    }
+    fn rollback_extensions(&mut self, count: usize, mut error: PhysicsError) -> PhysicsError {
+        for (slot, bytes) in self.slots[..count].iter_mut().zip(&self.backup).rev() {
+            if let Err(restore_error) = slot.live.state_mut().restore_tier1(bytes) {
+                self.restore_check.clear();
+                slot.live.state().capture_tier1(&mut self.restore_check);
+                if &self.restore_check != bytes {
+                    error = restore_error;
+                }
+            }
+        }
+        error
+    }
+    pub(super) fn abort_decode(&mut self, error: PhysicsError) -> PhysicsError {
+        self.rollback_extensions(self.slots.len(), error)
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }
@@ -245,10 +281,10 @@ impl Extensions {
         if records.len() != self.slots.len() {
             return Err(PhysicsError::BinaryCapabilityMissing);
         }
-        // This registry is an independent clone. Restore inactive payloads too,
+        // Stage engine-owned metadata first. Restore inactive payloads too,
         // without invoking a removal callback while validating a save.
         self.wake_requests.clear();
-        for (slot, record) in self.slots.iter_mut().zip(records) {
+        for (slot, record) in self.slots.iter_mut().zip(&records) {
             let schema = &slot.schema;
             if schema.id != record.extension_id || schema.version != record.schema_version {
                 return Err(PhysicsError::BinaryCapabilityMissing);
@@ -292,7 +328,11 @@ impl Extensions {
                     });
                 }
             }
-            slot.live.state_mut().restore_tier1(&record.payload)?;
+        }
+        binary::finish(&r)?;
+        self.edit_extensions(|i, slot| {
+            let schema = &slot.schema;
+            slot.live.state_mut().restore_tier1(&records[i].payload)?;
             if slot.live.state().extension_id() != schema.id
                 || slot.live.state().schema_version() != schema.version
                 || slot
@@ -303,8 +343,8 @@ impl Extensions {
                 return Err(PhysicsError::InvalidParameter);
             }
             slot.staging = slot.live.duplicate();
-        }
-        binary::finish(&r)
+            Ok(())
+        })
     }
     fn insert(&mut self, module: Box<dyn Module>, mut schema: Schema) -> Result<(), PhysicsError> {
         schema.id = module.state().extension_id();
@@ -373,24 +413,24 @@ impl Extensions {
         {
             return Err(PhysicsError::InvalidParameter);
         }
-        for (s, p) in self.slots.iter_mut().zip(src) {
+        self.edit_extensions(|i, s| {
+            let p = &src[i];
             if p.active {
                 validate_rows(&p.rows[..s.schema.count as usize])?;
-                s.staging.state_mut().restore_tier1(&p.bytes)?;
-                if s.staging.state().extension_id() != s.schema.id
-                    || s.staging.state().schema_version() != s.schema.version
-                    || s.staging
+                s.live.state_mut().restore_tier1(&p.bytes)?;
+                if s.live.state().extension_id() != s.schema.id
+                    || s.live.state().schema_version() != s.schema.version
+                    || s.live
                         .constraint()
                         .is_some_and(|c| c.bodies() != s.schema.bodies)
                 {
                     return Err(PhysicsError::InvalidParameter);
                 }
             }
-        }
+            Ok(())
+        })?;
         for (s, p) in self.slots.iter_mut().zip(src) {
-            if p.active {
-                core::mem::swap(&mut s.live, &mut s.staging)
-            } else {
+            if !p.active {
                 s.remove()
             }
             s.active = p.active;
@@ -400,14 +440,12 @@ impl Extensions {
         Ok(())
     }
     pub(super) fn shift(&mut self, d: Vec2) -> Result<(), PhysicsError> {
-        for s in self.slots.iter_mut().filter(|s| s.active) {
-            s.staging = s.live.duplicate();
-            s.staging.state_mut().on_shift_origin_2d(d)?;
-        }
-        for s in self.slots.iter_mut().filter(|s| s.active) {
-            core::mem::swap(&mut s.live, &mut s.staging);
-        }
-        Ok(())
+        self.edit_extensions(|_, s| {
+            if s.active {
+                s.live.state_mut().on_shift_origin_2d(d)?;
+            }
+            Ok(())
+        })
     }
     pub(super) fn destroy(&mut self, b: BodyId) {
         for s in &mut self.slots {

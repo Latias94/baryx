@@ -38,6 +38,7 @@ impl World2d {
         }
         self.removals.invalidate();
         self.joints[j_idx] = JointRecord2d {
+            last_h: 0.0,
             alive: true,
             desc,
             linear_impulse: Vec2::ZERO,

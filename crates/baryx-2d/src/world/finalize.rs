@@ -135,9 +135,11 @@ impl World2d {
                             angular_velocity: 0.0,
                             fell_asleep: false,
                             teleported: true,
+                            woke_up: false,
                         });
                     }
                     b.teleported = false;
+                    b.woke_up = false;
                 }
                 continue;
             }
@@ -172,6 +174,7 @@ impl World2d {
                 b.awake = false;
                 b.quarantined = true;
                 b.teleported = false;
+                b.woke_up = false;
                 if let Some(gen_val) = self.body_ids.generation_of(idx as u32) {
                     self.events.quarantined.push(QuarantineEvent {
                         body_id: BodyId::from_raw(idx as u32, gen_val),
@@ -196,9 +199,11 @@ impl World2d {
                         angular_velocity: b.ang_vel,
                         fell_asleep: false,
                         teleported: b.teleported,
+                        woke_up: b.woke_up,
                     });
                 }
                 b.teleported = false;
+                b.woke_up = false;
             }
         }
 
@@ -275,9 +280,11 @@ impl World2d {
                     angular_velocity: b.ang_vel,
                     fell_asleep,
                     teleported: b.teleported,
+                    woke_up: b.woke_up,
                 });
             }
             b.teleported = false;
+            b.woke_up = false;
             if fell_asleep {
                 let root = b.island_root as usize;
                 b.sleep_next = body_idx;

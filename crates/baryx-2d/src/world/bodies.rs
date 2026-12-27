@@ -2,7 +2,76 @@
 
 use super::*;
 
+pub(super) fn validate_rot2(q: Rot2) -> Result<Rot2, PhysicsError> {
+    if !q.is_finite() {
+        return Err(PhysicsError::NonFinite);
+    }
+    if q.dot(q) <= 1.0e-12 {
+        return Err(PhysicsError::InvalidParameter);
+    }
+    Ok(q.normalize())
+}
 impl World2d {
+    pub(super) fn validate_body_pose(
+        &self,
+        idx: usize,
+        p: Vec2,
+        q: Rot2,
+    ) -> Result<(), PhysicsError> {
+        self.validate_pose_bounds(idx, p, q, None)
+    }
+
+    pub(super) fn validate_pose_bounds(
+        &self,
+        idx: usize,
+        p: Vec2,
+        q: Rot2,
+        precise_position: Option<DVec2>,
+    ) -> Result<(), PhysicsError> {
+        if !p.is_finite() || !q.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let mut link = self.bodies[idx].first_shape;
+        while let Some(s) = self.shapes.get(link as usize) {
+            link = s.next_body_shape;
+            if !s.alive {
+                continue;
+            }
+            let tf = compose_transform_2d(Transform2 { p, q }, s.local_transform);
+            let a = s.shape.compute_aabb(tf);
+            if !tf.p.is_finite() || !a.min.is_finite() || !a.max.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            // Axis-aligned segments legitimately have zero width on one axis.
+            let segment = matches!(
+                s.shape.primitive(),
+                Shape2d::Segment(_) | Shape2d::ChainSegment(_)
+            );
+            let valid = |min: DVec2, max: DVec2| {
+                min.x <= max.x
+                    && min.y <= max.y
+                    && min != max
+                    && (segment || (min.x < max.x && min.y < max.y))
+            };
+            if !valid(a.min.into(), a.max.into()) {
+                let Some(position) = precise_position else {
+                    return Err(PhysicsError::NonFinite);
+                };
+                let relative = s.shape.compute_aabb(compose_transform_2d(
+                    Transform2 { p: Vec2::ZERO, q },
+                    s.local_transform,
+                ));
+                if !relative.min.is_finite()
+                    || !relative.max.is_finite()
+                    || !valid(position.offset(relative.min), position.offset(relative.max))
+                {
+                    return Err(PhysicsError::NonFinite);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Creates a rigid body, validating all finite transform and velocity fields.
     pub fn create_body(&mut self, desc: BodyDesc2d) -> Result<BodyId, PhysicsError> {
         if !desc.position.is_finite()
@@ -22,6 +91,7 @@ impl World2d {
             return Err(PhysicsError::InvalidParameter);
         }
 
+        let rot = validate_rot2(desc.rotation)?;
         if self.body_ids.next_slot() >= baryx_core::MAX_DENSE_SLOTS {
             return Err(PhysicsError::CapacityExceeded);
         }
@@ -56,7 +126,6 @@ impl World2d {
             *data = desc.user_data;
         }
 
-        let rot = desc.rotation.normalize();
         let tf = Transform2 {
             p: desc.position,
             q: rot,
@@ -252,9 +321,10 @@ impl World2d {
             q: if transform.q == self.bodies[idx].transform.q {
                 self.bodies[idx].transform.q
             } else {
-                transform.q.normalize()
+                validate_rot2(transform.q)?
             },
         };
+        self.validate_body_pose(idx, tf.p, tf.q)?;
         let center = tf.p + tf.q.rotate(self.bodies[idx].local_center);
         if !center.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -269,6 +339,7 @@ impl World2d {
         if !disabled {
             self.wake_body_internal(idx);
             self.wake_contact_neighbors(body_id);
+            self.wake_joint_neighbors(body_id);
             if self
                 .body_slots
                 .get(idx)
@@ -433,6 +504,7 @@ impl World2d {
                 && !self.bodies[idx].quarantined
             {
                 let b = &self.bodies[idx];
+                self.validate_body_pose(idx, b.transform.p - delta, b.transform.q)?;
                 if !(b.transform.p - delta).is_finite()
                     || !(b.prev_transform.p - delta).is_finite()
                     || !(b.world_center - delta).is_finite()
@@ -506,6 +578,7 @@ impl World2d {
                     if self.undo.recording {
                         self.undo.bodies.push((member, *body));
                     }
+                    body.woke_up = true;
                     body.awake = true;
                     body.sleep_time = 0.;
                     let next = core::mem::replace(&mut body.sleep_next, u32::MAX);

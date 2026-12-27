@@ -2,6 +2,15 @@
 
 use super::*;
 
+// Parked islands may have missed arbitrarily many changes to the global step size.
+pub(super) fn impulse_scale(h: f32, last_h: f32, fallback: f32) -> f32 {
+    if fallback == 0.0 || last_h <= 0.0 {
+        fallback
+    } else {
+        min_f32(h / last_h, 4.0)
+    }
+}
+
 /// Prepared scalar state shared across substeps of one 2D solver tick (used by both
 /// `step` and pull-model `begin_step`/`continue_step` for 0-bit parity).
 #[derive(Copy, Clone, Debug)]
@@ -104,6 +113,7 @@ pub(crate) fn prepare_2d_step(
             for lane in 0..count {
                 let ci = c_indices[start + lane];
                 let contact = &contacts[ci as usize];
+                let warm_scale = impulse_scale(h, contact.last_h, warm_scale);
                 let ba_idx = contact.body_a.index as usize;
                 let bb_idx = contact.body_b.index as usize;
                 let enc_a = scratch.body_to_encoded[ba_idx];
@@ -243,6 +253,7 @@ pub(crate) fn prepare_2d_step(
     scratch.overflow_contacts.clear();
     for &ci in &graph.color(OVERFLOW_COLOR_INDEX).contacts {
         let contact = &contacts[ci as usize];
+        let warm_scale = impulse_scale(h, contact.last_h, warm_scale);
         let ba_idx = contact.body_a.index as usize;
         let bb_idx = contact.body_b.index as usize;
         let enc_a = scratch.body_to_encoded[ba_idx];

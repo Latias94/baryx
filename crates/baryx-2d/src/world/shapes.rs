@@ -47,7 +47,7 @@ impl World2d {
         let body_tf = self.bodies[b_idx].transform;
         let local_tf = Transform2 {
             p: desc.local_transform.p,
-            q: desc.local_transform.q.normalize(),
+            q: bodies::validate_rot2(desc.local_transform.q)?,
         };
         let world_tf = compose_transform_2d(body_tf, local_tf);
         let aabb = desc.shape.compute_aabb(world_tf);

@@ -90,14 +90,12 @@ impl World2d {
         if !pose.p.is_finite() || !pose.q.is_finite() || !v.is_finite() || !w.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
-        if Vec2::new(pose.q.cos, pose.q.sin).normalize_or_zero() == Vec2::ZERO {
-            return Err(PhysicsError::InvalidParameter);
-        }
         let q = if pose.q == b.transform.q {
             pose.q
         } else {
-            pose.q.normalize()
+            bodies::validate_rot2(pose.q)?
         };
+        self.validate_body_pose(i, pose.p, q)?;
         let center = pose.p + q.rotate(b.local_center);
         if !center.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -110,7 +108,6 @@ impl World2d {
             abs_f32(atan2(rot.sin, rot.cos)),
         ) {
             self.set_body_transform(id, pose)?;
-            self.wake_joint_neighbors(id);
             for c in self.contacts.iter_mut().chain(&mut self.sleeping_contacts) {
                 if !c.retired && (c.body_a == id || c.body_b == id) {
                     if c.touching {
@@ -126,6 +123,11 @@ impl World2d {
         let wake = !policy.preserve_sleep
             || (v - b.lin_vel).length() > policy.wake_velocity_threshold
             || abs_f32(w - b.ang_vel) > policy.wake_velocity_threshold;
+        let (v, w) = if !b.awake && !wake {
+            (b.lin_vel, b.ang_vel)
+        } else {
+            (v, w)
+        };
         if !moved
             && v == b.lin_vel
             && w == b.ang_vel
@@ -149,8 +151,10 @@ impl World2d {
                 self.sleeping_bvh_dirty = true;
             }
         }
-        b.lin_vel = v;
-        b.ang_vel = w;
+        if b.awake {
+            b.lin_vel = v;
+            b.ang_vel = w;
+        }
         if moved
             && !self.bodies[i].awake
             && self.soft_reconciled_sleeper_needs_wake(id, i, old_transform)

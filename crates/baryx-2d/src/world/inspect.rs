@@ -576,6 +576,20 @@ impl World2d {
 
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
+    /// Draw in absolute world coordinates. Use debug_draw_relative_to for distant cameras.
+    pub fn debug_draw(&self, flags: DebugDrawFlags, sink: &mut dyn DebugDraw2d) {
+        self.debug_draw_relative_to(DVec2::ZERO, flags, sink);
+    }
+    /// Draw with optional absolute world bounds.
+    pub fn debug_draw_in_bounds(
+        &self,
+        bounds: Option<Aabb2>,
+        flags: DebugDrawFlags,
+        sink: &mut dyn DebugDraw2d,
+    ) {
+        self.debug_draw_relative_to_in_bounds(DVec2::ZERO, bounds, flags, sink);
+    }
+
     /// Emit selected debug layers relative to `origin`, subtracting in `f64` before narrowing to `f32`.
     pub fn debug_draw_relative_to(
         &self,

@@ -309,6 +309,7 @@ fn contact_read(r: &mut BinaryReader<'_>) -> Result<ContactRecord2d, PhysicsErro
     let sensor_is_b = read_bool(r)?;
     let enable_hit_events = read_bool(r)?;
     Ok(ContactRecord2d {
+        last_h: 0.0,
         retired,
         key,
         shape_a,
@@ -399,6 +400,7 @@ fn joint_read(r: &mut BinaryReader<'_>) -> Result<JointRecord2d, PhysicsError> {
         return Err(PhysicsError::BinaryMalformed);
     }
     Ok(JointRecord2d {
+        last_h: 0.0,
         alive,
         desc: JointDesc2d {
             body_a,
@@ -484,7 +486,9 @@ pub(super) fn decode(
     for _ in 0..joints {
         world.joints.push(joint_read(&mut r)?);
     }
-    let contacts = count(&mut r, limits.max_total_bytes / 160, 160)?;
+    let pairs = limits.max_shapes.saturating_mul(limits.max_shapes);
+    let contact_cap = pairs.min(limits.max_total_bytes / 160);
+    let contacts = count(&mut r, contact_cap, 160)?;
     world
         .contacts
         .try_reserve(contacts)
@@ -492,7 +496,7 @@ pub(super) fn decode(
     for _ in 0..contacts {
         world.contacts.push(contact_read(&mut r)?);
     }
-    let sleeping = count(&mut r, limits.max_total_bytes / 160, 160)?;
+    let sleeping = count(&mut r, contact_cap - contacts, 160)?;
     world
         .sleeping_contacts
         .try_reserve(sleeping)
@@ -500,7 +504,7 @@ pub(super) fn decode(
     for _ in 0..sleeping {
         world.sleeping_contacts.push(contact_read(&mut r)?);
     }
-    let latches = count(&mut r, limits.max_total_bytes / 20, 20)?;
+    let latches = count(&mut r, pairs.min(limits.max_total_bytes / 20), 20)?;
     world
         .latches
         .try_reserve(latches)

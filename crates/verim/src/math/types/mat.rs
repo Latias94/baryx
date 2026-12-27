@@ -3,7 +3,7 @@
 use core::ops::Add;
 
 use super::super::scalar::{abs_f32, abs_f64, canonicalize_zero_f32, flush_subnormal_f32, max_f32};
-use super::{DVec3, Quat, Vec2, Vec3};
+use super::{DVec2, DVec3, Quat, Rot2, Vec2, Vec3};
 
 /// Column-major 2×2 matrix (`#[repr(C)]` matching `glam::Mat2`).
 #[repr(C)]
@@ -24,6 +24,38 @@ impl Default for Mat2 {
 }
 
 impl Mat2 {
+    /// Builds a matrix from a unit complex rotation.
+    pub const fn from_rot2(q: Rot2) -> Self {
+        Self {
+            x_axis: Vec2::new(q.cos, q.sin),
+            y_axis: Vec2::new(-q.sin, q.cos),
+        }
+    }
+    /// Transposes the matrix.
+    pub const fn transpose(self) -> Self {
+        Self {
+            x_axis: Vec2::new(self.x_axis.x, self.y_axis.x),
+            y_axis: Vec2::new(self.x_axis.y, self.y_axis.y),
+        }
+    }
+    /// Solves a general system, returning zero for singular or non-finite inputs.
+    pub fn solve_or_zero(self, rhs: Vec2) -> Vec2 {
+        if !self.x_axis.is_finite() || !self.y_axis.is_finite() || !rhs.is_finite() {
+            return Vec2::ZERO;
+        }
+        // Products of two finite f32 components always fit in f64.
+        let x = DVec2::from(self.x_axis);
+        let y = DVec2::from(self.y_axis);
+        let b = DVec2::from(rhs);
+        let scale = super::super::max_f64(x.max_abs(), y.max_abs());
+        let det = x.perp_dot(y);
+        if abs_f64(det) <= RELATIVE_DET_TOLERANCE * scale * scale {
+            return Vec2::ZERO;
+        }
+        let [a, b] = narrow_matrix_result([b.perp_dot(y), x.perp_dot(b)], 1.0 / det);
+        Vec2::new(a, b)
+    }
+
     /// Identity 2×2 matrix.
     pub const IDENTITY: Self = Self {
         x_axis: Vec2::X,
@@ -208,7 +240,28 @@ pub struct SymMat2 {
     pub yy: f32,
 }
 
+impl Add for SymMat2 {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self {
+        Self {
+            xx: self.xx + rhs.xx,
+            xy: self.xy + rhs.xy,
+            yy: self.yy + rhs.yy,
+        }
+    }
+}
 impl SymMat2 {
+    /// All-zero matrix.
+    pub const ZERO: Self = Self::from_diagonal(Vec2::ZERO);
+    /// Constructs a diagonal matrix.
+    pub const fn from_diagonal(d: Vec2) -> Self {
+        Self {
+            xx: d.x,
+            xy: 0.0,
+            yy: d.y,
+        }
+    }
+
     /// Multiplies `self * v`.
     #[inline(always)]
     pub fn mul_vec2(self, v: Vec2) -> Vec2 {

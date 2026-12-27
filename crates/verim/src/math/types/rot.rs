@@ -27,6 +27,61 @@ impl Default for Rot2 {
 }
 
 impl Rot2 {
+    /// Principal signed angle in radians.
+    pub fn to_radians(self) -> f32 {
+        atan2(self.sin, self.cos)
+    }
+    /// Dot product of the complex components.
+    pub fn dot(self, rhs: Self) -> f32 {
+        self.cos * rhs.cos + self.sin * rhs.sin
+    }
+    /// Normalizes above the squared length threshold, returning zero on invalid input.
+    pub fn normalize_or_zero_eps(self, min_len_sq: f32) -> Self {
+        let v = Vec2::new(self.cos, self.sin).normalize_or_zero_eps(min_len_sq);
+        Self { cos: v.x, sin: v.y }
+    }
+    /// Normalizes above the squared length threshold, falling back to identity.
+    pub fn normalize_or_identity_eps(self, min_len_sq: f32) -> Self {
+        let q = self.normalize_or_zero_eps(min_len_sq);
+        if q.cos == 0.0 && q.sin == 0.0 {
+            Self::IDENTITY
+        } else {
+            q
+        }
+    }
+    /// Normalized chord interpolation, using the angular midpoint for antipodes.
+    pub fn nlerp(self, rhs: Self, t: f32) -> Self {
+        if t == 0.0 {
+            return self;
+        }
+        if t == 1.0 {
+            return rhs;
+        }
+        let q = Self {
+            cos: self.cos * (1.0 - t) + rhs.cos * t,
+            sin: self.sin * (1.0 - t) + rhs.sin * t,
+        };
+        if q.cos == 0.0 && q.sin == 0.0 {
+            self.slerp(rhs, t)
+        } else {
+            q.normalize()
+        }
+    }
+    /// Constant-speed interpolation along the shortest signed arc.
+    pub fn slerp(self, rhs: Self, t: f32) -> Self {
+        if t == 0.0 {
+            return self;
+        }
+        if t == 1.0 {
+            return rhs;
+        }
+        self.integrate_angular_velocity(self.inv_mul(rhs).to_radians(), t)
+    }
+    /// Advances a rotation by constant angular velocity in radians per second.
+    pub fn integrate_angular_velocity(self, omega: f32, dt: f32) -> Self {
+        (self * Self::from_radians(omega * dt)).normalize()
+    }
+
     /// Identity 2D rotation `(1.0, 0.0)`.
     pub const IDENTITY: Self = Self { cos: 1.0, sin: 0.0 };
 

@@ -792,6 +792,20 @@ macro_rules! queries {
                     |_| true,
                 )
             }
+            /// Sweep with rotation, radius inflation and an acceptance predicate.
+            #[allow(clippy::too_many_arguments)]
+            pub fn cast_shape_nonlinear_with_options(
+                &self,
+                a: &Shape2d,
+                tf: $transform,
+                d: Vec2,
+                angle: f32,
+                filter: QueryFilter2d,
+                options: ShapeCastOptions2d,
+                accept: impl FnMut(&WorldShapeCastHit2d<$point>) -> bool,
+            ) -> Res<Option<WorldShapeCastHit2d<$point>>> {
+                self.sweep(a, tf, d, angle, filter, options, accept)
+            }
             /// Reject candidates during a sweep with signed counterclockwise rotation.
             pub fn cast_shape_nonlinear_with_collector(
                 &self,
@@ -983,7 +997,38 @@ macro_rules! queries {
                 filter: QueryFilter2d,
                 out: &mut Vec<WorldShapeCastHit2d<$point>>,
             ) -> Res<()> {
-                self.contacts_for(a, tf, margin, filter, None, out)
+                self.contacts_for(
+                    a,
+                    tf,
+                    margin,
+                    filter,
+                    None,
+                    BackFaceMode2d::CollideWithBackFaces,
+                    out,
+                )
+            }
+            /// Collect contacts with optional inflation, seam welding and back-face rejection.
+            pub fn collide_shape_with_options(
+                &self,
+                a: &Shape2d,
+                tf: $transform,
+                margin: f32,
+                filter: QueryFilter2d,
+                options: ShapeCastOptions2d,
+                out: &mut Vec<WorldShapeCastHit2d<$point>>,
+            ) -> Res<()> {
+                let inflated;
+                let query = if options.extra_convex_radius != 0.0 {
+                    inflated = inflate_shape_2d(a, options.extra_convex_radius)?;
+                    &inflated
+                } else {
+                    a
+                };
+                let mut collector = InternalEdgeRemovingCollector2d::new();
+                let weld = options
+                    .weld_internal_edges
+                    .then_some((&mut collector, options.extra_convex_radius + margin));
+                self.contacts_for(query, tf, margin, filter, weld, options.back_face_mode, out)
             }
             /// Weld across all targets of this query. Radius bounds the supporting patch.
             #[allow(clippy::too_many_arguments)]
@@ -1001,8 +1046,17 @@ macro_rules! queries {
                     return Err(PhysicsError::InvalidParameter);
                 }
                 collector.clear();
-                self.contacts_for(a, tf, margin, filter, Some((collector, radius)), out)
+                self.contacts_for(
+                    a,
+                    tf,
+                    margin,
+                    filter,
+                    Some((collector, radius)),
+                    BackFaceMode2d::CollideWithBackFaces,
+                    out,
+                )
             }
+            #[allow(clippy::too_many_arguments)]
             fn contacts_for(
                 &self,
                 a: &Shape2d,
@@ -1010,6 +1064,7 @@ macro_rules! queries {
                 margin: f32,
                 filter: QueryFilter2d,
                 mut collector: Option<(&mut InternalEdgeRemovingCollector2d, f32)>,
+                back_faces: BackFaceMode2d,
                 out: &mut Vec<WorldShapeCastHit2d<$point>>,
             ) -> Res<()> {
                 let frame = self.frame(tf.p);
@@ -1036,6 +1091,9 @@ macro_rules! queries {
                             if let Some(mut h) = ShapeCastHit2d::from_manifold(&m, i, ta, tb, 0) {
                                 (h.surface_normal, h.back_face) =
                                     target_surface_2d(&s.shape, tb, h.contact_normal);
+                                if back_faces == BackFaceMode2d::IgnoreBackFaces && h.back_face {
+                                    continue;
+                                }
                                 h.target_id = id.raw();
                                 if let Some((c, _)) = &mut collector {
                                     if face(&s.shape, tb, h.contact_normal) {

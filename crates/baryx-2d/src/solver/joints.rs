@@ -78,7 +78,7 @@ impl JointStage<'_> {
                 encoded[b],
                 self.h,
                 self.substeps,
-                self.warm_scale,
+                super::prepare::impulse_scale(self.h, record.last_h, self.warm_scale),
             )
         };
         scratch.overflow_joints.extend(
@@ -164,7 +164,13 @@ impl JointStage<'_> {
                         let b = record.desc.body_b.index as usize;
                         pair.0[i] = encoded[a];
                         pair.1[i] = encoded[b];
-                        pin.pack(i, record, &bodies[a], &bodies[b], self.warm_scale);
+                        pin.pack(
+                            i,
+                            record,
+                            &bodies[a],
+                            &bodies[b],
+                            super::prepare::impulse_scale(self.h, record.last_h, self.warm_scale),
+                        );
                     }
                 }
             },

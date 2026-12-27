@@ -22,6 +22,11 @@ impl DVec2 {
     /// All-ones 2D vector `(1.0, 1.0)`.
     pub const ONE: Self = Self { x: 1.0, y: 1.0 };
 
+    /// Unit X vector.
+    pub const X: Self = Self::new(1.0, 0.0);
+    /// Unit Y vector.
+    pub const Y: Self = Self::new(0.0, 1.0);
+
     /// Creates a new `DVec2`.
     #[inline(always)]
     pub const fn new(x: f64, y: f64) -> Self {
@@ -63,93 +68,12 @@ impl DVec2 {
     pub fn perp_dot(self, rhs: Self) -> f64 {
         self.x * rhs.y - self.y * rhs.x
     }
-
-    /// Returns the squared Euclidean length `x^2 + y^2`.
-    #[inline(always)]
-    pub fn length_squared(self) -> f64 {
-        self.dot(self)
-    }
-
-    /// Returns a unit vector when `self` is finite and `x^2 + y^2 > min_len_sq`, or
-    /// [`Self::ZERO`] otherwise (including when `min_len_sq` is negative or non-finite).
-    ///
-    /// Rescales by `max(|x|, |y|)` before taking the square root so micro-scale vectors,
-    /// normalized RL observations, and astronomical coordinates normalize without intermediate
-    /// overflow or underflow. Passing `min_len_sq = 0.0` normalizes every finite nonzero vector.
-    #[inline]
-    pub fn normalize_or_zero_eps(self, min_len_sq: f64) -> Self {
-        if !min_len_sq.is_finite() || min_len_sq < 0.0 {
-            return Self::ZERO;
-        }
-        let scale = max_f64(abs_f64(self.x), abs_f64(self.y));
-        if scale == 0.0 || !self.is_finite() {
-            return Self::ZERO;
-        }
-        let sx = self.x / scale;
-        let sy = self.y / scale;
-        let scaled_len = sqrt_f64(sx * sx + sy * sy);
-        if min_len_sq > 0.0 && scale <= sqrt_f64(min_len_sq) / scaled_len {
-            return Self::ZERO;
-        }
-        Self::new(
-            canonicalize_zero_f64(sx / scaled_len),
-            canonicalize_zero_f64(sy / scaled_len),
-        )
-    }
 }
 
 impl From<Vec2> for DVec2 {
     #[inline(always)]
     fn from(v: Vec2) -> Self {
         Self::new(v.x as f64, v.y as f64)
-    }
-}
-
-impl Add for DVec2 {
-    type Output = Self;
-    #[inline(always)]
-    fn add(self, rhs: Self) -> Self {
-        Self::new(self.x + rhs.x, self.y + rhs.y)
-    }
-}
-
-impl AddAssign for DVec2 {
-    #[inline(always)]
-    fn add_assign(&mut self, rhs: Self) {
-        self.x += rhs.x;
-        self.y += rhs.y;
-    }
-}
-
-impl Sub for DVec2 {
-    type Output = Self;
-    #[inline(always)]
-    fn sub(self, rhs: Self) -> Self {
-        Self::new(self.x - rhs.x, self.y - rhs.y)
-    }
-}
-
-impl SubAssign for DVec2 {
-    #[inline(always)]
-    fn sub_assign(&mut self, rhs: Self) {
-        self.x -= rhs.x;
-        self.y -= rhs.y;
-    }
-}
-
-impl Neg for DVec2 {
-    type Output = Self;
-    #[inline(always)]
-    fn neg(self) -> Self {
-        Self::new(-self.x, -self.y)
-    }
-}
-
-impl Mul<f64> for DVec2 {
-    type Output = Self;
-    #[inline(always)]
-    fn mul(self, rhs: f64) -> Self {
-        Self::new(self.x * rhs, self.y * rhs)
     }
 }
 
@@ -483,5 +407,6 @@ macro_rules! impl_vector {
     };
 }
 
+impl_vector!(DVec2, 2, x, y);
 impl_vector!(DVec3, 3, x, y, z);
 impl_vector!(DVec4, 4, x, y, z, w);

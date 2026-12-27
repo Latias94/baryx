@@ -708,6 +708,7 @@ pub(crate) fn finish_2d_step(
             for lane in 0..(batch.lane_count as usize) {
                 let ci = batch.contact_indices[lane] as usize;
                 let contact = &mut contacts[ci];
+                contact.last_h = prep.h;
                 contact.manifold.rolling_impulse = flush_subnormal_f32(batch.rolling_impulse[lane]);
                 let mut total_n = 0.0f32;
                 let mut max_app = 0.0f32;
@@ -726,6 +727,7 @@ pub(crate) fn finish_2d_step(
     }
     for oc in &scratch.overflow_contacts {
         let contact = &mut contacts[oc.contact_index as usize];
+        contact.last_h = prep.h;
         contact.manifold.rolling_impulse = flush_subnormal_f32(oc.rolling_impulse);
         let mut total_n = 0.0f32;
         let mut max_app = 0.0f32;
@@ -738,6 +740,11 @@ pub(crate) fn finish_2d_step(
         }
         contact.total_normal_impulse = flush_subnormal_f32(total_n);
         contact.max_approach_speed = flush_subnormal_f32(max_app);
+    }
+    for color in 0..GRAPH_COLOR_COUNT {
+        for &ji in &graph.color(color).joints {
+            joints[ji as usize].last_h = prep.h;
+        }
     }
     scratch.pins.store(joints, scheduler)?;
     for color in &scratch.joint_colors {

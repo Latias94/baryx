@@ -690,3 +690,28 @@ impl World2d {
         Ok(())
     }
 }
+impl World2d {
+    /// Step with an explicit pair filter and optional ordered hooks.
+    pub fn step_with_options(
+        &mut self,
+        dt: f32,
+        scheduler: &dyn TaskScheduler,
+        filter: &dyn PureParallelContactFilter,
+        hooks: Option<&dyn PhysicsHooks2d>,
+    ) -> Result<(), PhysicsError> {
+        self.step_internal(dt, scheduler, Some(filter), hooks, None)
+    }
+}
+#[cfg(feature = "f64-world")]
+impl World2dF64 {
+    /// Step with an explicit pair filter and optional ordered hooks.
+    pub fn step_with_options(
+        &mut self,
+        dt: f32,
+        scheduler: &dyn TaskScheduler,
+        filter: &dyn PureParallelContactFilter,
+        hooks: Option<&dyn PhysicsHooks2d>,
+    ) -> Result<(), PhysicsError> {
+        self.step_hybrid(dt, scheduler, Some(filter), hooks)
+    }
+}

@@ -22,6 +22,11 @@ impl Default for Aabb2 {
 }
 
 impl Aabb2 {
+    /// Midpoint, avoiding overflow when both endpoints are large.
+    pub fn center(&self) -> Vec2 {
+        self.min * 0.5 + self.max * 0.5
+    }
+
     /// Inverted empty bounding box (`[+INF, -INF]`).
     pub const EMPTY: Self = Self {
         min: Vec2::splat(f32::INFINITY),

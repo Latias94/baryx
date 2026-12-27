@@ -859,3 +859,26 @@ impl World2dF64 {
         })
     }
 }
+impl World2d {
+    /// Begin a pull tick with the hook's own pair filter.
+    pub fn begin_step_with_hooks<'a>(
+        &'a mut self,
+        dt: f32,
+        scheduler: &'a dyn TaskScheduler,
+        hooks: &'a dyn PhysicsHooks2d,
+    ) -> Result<WorldStep2d<'a>, PhysicsError> {
+        self.begin_step_with_options(dt, scheduler, hooks.pair_filter(), Some(hooks))
+    }
+}
+#[cfg(feature = "f64-world")]
+impl World2dF64 {
+    /// Begin a pull tick with the hook's own pair filter.
+    pub fn begin_step_with_hooks<'a>(
+        &'a mut self,
+        dt: f32,
+        scheduler: &'a dyn TaskScheduler,
+        hooks: &'a dyn PhysicsHooks2d,
+    ) -> Result<WorldStep2dF64<'a>, PhysicsError> {
+        self.begin_step_with_options(dt, scheduler, hooks.pair_filter(), Some(hooks))
+    }
+}

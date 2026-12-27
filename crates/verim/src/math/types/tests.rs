@@ -292,3 +292,71 @@ fn sym_mat3_small_inertia_spd_and_rotation_preserve_accuracy() {
         );
     }
 }
+
+#[test]
+fn planar_vectors_matrices_and_rotations() {
+    let mut d = DVec2::from_array([-3., 4.]);
+    assert_eq!(d.length(), 5.);
+    assert_eq!(d.abs().to_array(), [3., 4.]);
+    assert_eq!(d.min(DVec2::ZERO).max(-DVec2::ONE), -DVec2::X);
+    assert_eq!(d.clamp(DVec2::ZERO, DVec2::ONE), DVec2::Y);
+    assert_eq!(DVec2::X.lerp(DVec2::Y, 0.5), 0.5 * DVec2::ONE);
+    d *= 2.;
+    d /= 2.;
+    d += DVec2::X;
+    d -= DVec2::X;
+    assert_eq!(d.normalize_or_zero(), d / 5.);
+    assert_eq!(Aabb2::new(Vec2::X, Vec2::Y).center(), Vec2::splat(0.5));
+    let q = Rot2 { cos: 0., sin: 1. };
+    assert_eq!(q.dot(Rot2::IDENTITY), 0.);
+    assert!((q.to_radians() - core::f32::consts::FRAC_PI_2).abs() < 1e-5);
+    let mid = Rot2::IDENTITY.nlerp(q, 0.5);
+    assert!(mid.dot(Rot2::IDENTITY.slerp(q, 0.5)) > 0.99999);
+    assert!(mid.dot(Rot2::IDENTITY.integrate_angular_velocity(q.to_radians(), 0.5)) > 0.99999);
+    assert_eq!(q.normalize_or_identity_eps(1.), Rot2::IDENTITY);
+    assert_eq!(q.normalize_or_zero_eps(0.), q);
+    let m = Mat2::from_rot2(q);
+    assert_eq!(m.transpose().mul_vec2(Vec2::Y), Vec2::X);
+    assert_eq!(m.solve_or_zero(Vec2::Y), Vec2::X);
+    assert_eq!(
+        Mat2 {
+            x_axis: Vec2::X,
+            y_axis: Vec2::X
+        }
+        .solve_or_zero(Vec2::Y),
+        Vec2::ZERO
+    );
+    let a = SymMat2::from_diagonal(Vec2::X) + SymMat2::from_diagonal(Vec2::Y) + SymMat2::ZERO;
+    assert_eq!(a.mul_vec2(Vec2::ONE), Vec2::ONE);
+}
+
+#[test]
+fn planar_release_nan_and_backend_parity() {
+    use crate::simd::{Simd, SimdDispatch, SimdLevel, SimdMode, dispatch_simd};
+    struct Probe(f32);
+    impl SimdDispatch for Probe {
+        type Output = [u32; 4];
+        #[inline(always)]
+        fn call<S: Simd>(self, s: S) -> Self::Output {
+            let mut lanes = [0.; 8];
+            s.store_f32s(s.splat_f32(self.0), &mut lanes);
+            let x = lanes[0];
+            let q = Rot2 { cos: x, sin: 0.5 };
+            let u = q.normalize_or_identity_eps(0.);
+            let a = u.slerp(Rot2::IDENTITY, 0.35);
+            let v = Mat2::from_rot2(q).solve_or_zero(Vec2::X);
+            [a.cos, a.sin, v.x, v.y].map(f32::to_bits)
+        }
+    }
+    for x in [0.125, -0.8, f32::MAX, f32::NAN, f32::INFINITY] {
+        let bits = dispatch_simd(SimdLevel::Scalar4, Probe(x));
+        for mode in [SimdMode::Wide4, SimdMode::Auto] {
+            assert_eq!(dispatch_simd(SimdLevel::resolve(mode), Probe(x)), bits);
+        }
+        assert!(bits.into_iter().all(|b| f32::from_bits(b).is_finite()));
+        if !x.is_finite() {
+            assert_eq!(&bits[2..], &[0, 0]);
+            assert_eq!(DVec2::splat(x as f64).normalize_or_zero(), DVec2::ZERO);
+        }
+    }
+}

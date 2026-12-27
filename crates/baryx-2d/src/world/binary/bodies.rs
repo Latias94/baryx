@@ -55,6 +55,7 @@ fn read_body(r: &mut BinaryReader<'_>) -> Result<BodyData2d, PhysicsError> {
         island_root: r.u32()?,
         sleep_next: r.u32()?,
         teleported: read_bool(r)?,
+        woke_up: false,
         quarantined: read_bool(r)?,
         first_shape: r.u32()?,
         non_colliding_joint_count: r.u32()?,

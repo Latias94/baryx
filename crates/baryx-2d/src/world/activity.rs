@@ -434,7 +434,7 @@ impl World2d {
             }
             let ba = &self.bodies[j.body_a.index as usize];
             let bb = &self.bodies[j.body_b.index as usize];
-            let driven = j.prevents_sleep(ba, bb, tol);
+            let driven = j.prevents_sleep(ba, bb, tol, self.joints[i].spring);
             edge(j.body_a, j.body_b, driven);
         }
         for id in self

@@ -310,6 +310,7 @@ impl World2d {
         if !is_sensor || touching {
             let mixed = self.mix_contact_material(sa, sb);
             return Some(ContactRecord2d {
+                last_h: prev_rec.map_or(0.0, |c| c.last_h),
                 retired: false,
                 key,
                 shape_a: sid_a,

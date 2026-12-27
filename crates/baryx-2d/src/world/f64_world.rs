@@ -470,6 +470,12 @@ impl World2dF64 {
                 let wp = self.world_positions[idx];
                 let local_p = wp.sub_to_f32(new_origin);
                 let b = &self.inner.bodies[idx];
+                self.inner.validate_pose_bounds(
+                    idx,
+                    local_p,
+                    b.transform.q,
+                    Some(wp - new_origin),
+                )?;
                 if !local_p.is_finite()
                     || !(local_p + (b.prev_transform.p - b.transform.p)).is_finite()
                     || !(local_p + b.transform.q.rotate(b.local_center)).is_finite()
@@ -619,7 +625,9 @@ impl World2dF64 {
                 return None;
             }
             let origin = Vec2::new((x + dx * base) as f32, (y + dy * base) as f32);
-            let local_max_t = baryx_foundation::math::narrow_up_f32(cur_limit - base);
+            let local_max_t = baryx_foundation::math::narrow_up_f32(
+                baryx_foundation::math::min_f64(cur_limit - base, f64::from(f32::MAX)),
+            );
             let hit = direction.cast(&s.shape, tf, origin, local_max_t)?;
             let t = base + f64::from(hit.t);
             if t > cur_limit
@@ -770,6 +778,7 @@ impl World2dF64 {
                 angular_velocity: m.angular_velocity,
                 fell_asleep: m.fell_asleep,
                 teleported: m.teleported,
+                woke_up: m.woke_up,
             }
         }));
     }
@@ -818,5 +827,17 @@ impl World2dF64 {
     #[inline]
     pub fn stats(&self) -> WorldStats2d {
         self.inner.stats()
+    }
+}
+
+impl World2dF64 {
+    /// Synchronize an absolute pose and optionally mark it as a teleport.
+    pub fn sync_body_transform(
+        &mut self,
+        id: BodyId,
+        tf: WorldTransform2F64,
+        teleported: bool,
+    ) -> Result<(), PhysicsError> {
+        self.sync_body_transform_f64(id, tf, teleported)
     }
 }

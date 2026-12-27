@@ -1139,7 +1139,7 @@ impl World2d {
             .position(|b| b.id == id)
             .ok_or(PhysicsError::InvalidHandle)?;
         let mut block = self.custom.blocks.remove(pos);
-        for &bid in block.object.bodies() {
+        for &bid in block.object.bodies().iter().chain(&block.supports) {
             self.wake_queue.push(bid.index as usize);
         }
         block.object.on_removed();

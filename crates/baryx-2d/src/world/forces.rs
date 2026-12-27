@@ -7,6 +7,77 @@ use baryx_foundation::math::{
 };
 use baryx_geom2d::project_point_2d;
 
+/// Summary of a completed radial blast.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExplosionReport2d {
+    /// Distinct dynamic bodies receiving impulses.
+    pub affected_bodies: usize,
+    /// Number of collected shape samples.
+    pub damage_samples: usize,
+}
+/// Impulse incident on one fixture before body aggregation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExplosionDamageSample2d<P = Vec2> {
+    /// Fixture owner.
+    pub body: BodyId,
+    /// Fixture handle.
+    pub shape: ShapeId,
+    /// Absolute point of application.
+    pub point: P,
+    /// Impulse in world axes.
+    pub impulse: Vec2,
+    /// Application point in body coordinates.
+    pub local_point: Vec2,
+    /// Impulse in body axes.
+    pub local_impulse: Vec2,
+    /// Attenuation factor.
+    pub falloff: f32,
+    /// Distance to the blast origin.
+    pub distance: f32,
+}
+/// Reusable storage for radial impulse queries and optional damage collection.
+#[derive(Default)]
+pub struct ExplosionScratch2d<P = Vec2> {
+    candidates: Vec<(u64, u64, u32)>,
+    pending: Vec<(BodyId, Vec2, Vec2)>,
+    committed: Vec<(BodyId, Vec2, f32)>,
+    samples: Vec<ExplosionDamageSample2d<P>>,
+    collect_damage: bool,
+}
+impl<P> ExplosionScratch2d<P> {
+    /// Ensure room for the indicated numbers of candidate shapes and bodies.
+    pub fn reserve(&mut self, shapes: usize, bodies: usize) -> Result<(), PhysicsError> {
+        fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<(), PhysicsError> {
+            v.try_reserve(n.saturating_sub(v.len()))
+                .map_err(|_| PhysicsError::CapacityExceeded)
+        }
+        reserve(&mut self.candidates, shapes)?;
+        reserve(&mut self.pending, shapes)?;
+        reserve(&mut self.committed, bodies)?;
+        reserve(&mut self.samples, shapes)
+    }
+    /// Include damage samples for eligible static and dynamic fixtures.
+    pub fn set_collect_damage(&mut self, enabled: bool) {
+        self.collect_damage = enabled;
+    }
+    /// Samples from the last successful blast in body and shape order. Empty on error.
+    pub fn damage_samples(&self) -> &[ExplosionDamageSample2d<P>] {
+        &self.samples
+    }
+    fn finish(
+        &mut self,
+        result: Result<usize, PhysicsError>,
+    ) -> Result<ExplosionReport2d, PhysicsError> {
+        if result.is_err() {
+            self.samples.clear();
+        }
+        result.map(|affected_bodies| ExplosionReport2d {
+            affected_bodies,
+            damage_samples: self.samples.len(),
+        })
+    }
+}
+
 /// Parameters for a deterministic radial 2D explosion impulse query.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ExplosionDesc2d<P = Vec2> {
@@ -163,21 +234,42 @@ impl World2d {
     /// non-finite, or [`PhysicsError::InvalidParameter`] if `radius < 0.0`, `falloff < 0.0`,
     /// or `desc.filter.body_types` contains unknown bits.
     pub fn explode(&mut self, desc: ExplosionDesc2d<Vec2>) -> Result<usize, PhysicsError> {
-        if !desc.position.is_finite() {
-            return Err(PhysicsError::NonFinite);
-        }
-        let origin_f64 = DVec2::new(f64::from(desc.position.x), f64::from(desc.position.y));
-        self.explode_core(origin_f64, None, desc.position, None, desc)
+        Ok(self
+            .explode_with_scratch(desc, &mut ExplosionScratch2d::default())?
+            .affected_bodies)
     }
-
-    pub(super) fn explode_core<P>(
+    /// Apply a blast with reusable buffers and optional per-fixture samples.
+    pub fn explode_with_scratch(
+        &mut self,
+        desc: ExplosionDesc2d,
+        scratch: &mut ExplosionScratch2d,
+    ) -> Result<ExplosionReport2d, PhysicsError> {
+        let result = self.explode_core(
+            desc.position.into(),
+            None,
+            desc.position,
+            None,
+            desc,
+            scratch,
+            |v| desc.position + v,
+        );
+        scratch.finish(result)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn explode_core<P>(
         &mut self,
         blast_world: DVec2,
         world_origin: Option<DVec2>,
         blast_local: Vec2,
         world_positions: Option<&[DVec2]>,
         desc: ExplosionDesc2d<P>,
+        scratch: &mut ExplosionScratch2d<P>,
+        point: impl Fn(Vec2) -> P,
     ) -> Result<usize, PhysicsError> {
+        scratch.samples.clear();
+        scratch.candidates.clear();
+        scratch.pending.clear();
+        scratch.committed.clear();
         if !blast_world.is_finite()
             || !blast_local.is_finite()
             || !desc.radius.is_finite()
@@ -203,7 +295,7 @@ impl World2d {
         // Gather candidate dynamic solid shapes overlapping the explosion AABB in canonical order.
         let mut filter = desc.filter;
         filter.sensor_mode = SensorMode::Exclude;
-        filter.body_types &= 4; // Dynamic only.
+        filter.body_types &= if scratch.collect_damage { 5 } else { 4 };
         if filter.body_types == 0 {
             return Ok(0);
         }
@@ -244,7 +336,7 @@ impl World2d {
             return Err(PhysicsError::NonFinite);
         }
 
-        let mut candidates: Vec<(u64, u64, u32)> = Vec::new();
+        let candidates = &mut scratch.candidates;
         let dirty = self.static_bvh_dirty || self.sleeping_bvh_dirty || self.awake_bvh_dirty;
         let mut collect = |s_idx: u32| {
             let Some(srec) = self.shapes.get(s_idx as usize) else {
@@ -255,7 +347,7 @@ impl World2d {
             }
             let b_idx = srec.body_id.index as usize;
             let b = &self.bodies[b_idx];
-            if b.quarantined || b.disabled || b.inv_mass <= 0.0 {
+            if b.quarantined || b.disabled || (b.inv_mass <= 0.0 && !scratch.collect_damage) {
                 return;
             }
             let bounds = if dirty {
@@ -278,6 +370,14 @@ impl World2d {
                 collect(i as u32);
             }
         } else {
+            if scratch.collect_damage {
+                self.static_bvh.query_aabb_with(
+                    query_box,
+                    filter.collision,
+                    self.config.simd_mode,
+                    &mut collect,
+                );
+            }
             self.sleeping_bvh.query_aabb_with(
                 query_box,
                 filter.collision,
@@ -294,9 +394,9 @@ impl World2d {
         candidates.sort_unstable();
         candidates.dedup_by_key(|c| c.2);
 
-        let mut pending: Vec<(BodyId, Vec2, Vec2)> = Vec::new(); // (body_id, impulse, lever_r)
+        let pending = &mut scratch.pending; // (body_id, impulse, lever_r)
 
-        for &(_, _, s_idx) in &candidates {
+        for &(_, _, s_idx) in candidates.iter() {
             let srec = &self.shapes[s_idx as usize];
             let body_id = srec.body_id;
             let b_idx = body_id.index as usize;
@@ -389,15 +489,33 @@ impl World2d {
             if !impulse.is_finite() || !lever.is_finite() {
                 return Err(PhysicsError::NonFinite);
             }
-            pending.push((body_id, impulse, lever));
+            if scratch.collect_damage {
+                let generation = self
+                    .shape_ids
+                    .generation_of(s_idx)
+                    .ok_or(PhysicsError::InvalidHandle)?;
+                scratch.samples.push(ExplosionDamageSample2d {
+                    body: body_id,
+                    shape: ShapeId::from_raw(s_idx, generation),
+                    point: point(closest_rel),
+                    impulse,
+                    local_point: b.transform.q.inv_rotate(closest_rel - body_p_rel),
+                    local_impulse: b.transform.q.inv_rotate(impulse),
+                    falloff: scale,
+                    distance,
+                });
+            }
+            if b.inv_mass > 0.0 {
+                pending.push((body_id, impulse, lever));
+            }
         }
 
         // Accumulate per-body cumulative `(sum_v, sum_w)` across all shapes of the same body and
         // validate finiteness for EVERY affected body BEFORE waking or committing ANY body.
         // (`candidates` is sorted by `(body_id.raw(), shape_id.raw())`, so shapes per body are
         // contiguous.)
-        let mut committed: Vec<(BodyId, Vec2, f32)> = Vec::new();
-        for &(body_id, impulse, lever) in &pending {
+        let committed = &mut scratch.committed;
+        for &(body_id, impulse, lever) in pending.iter() {
             let b = &self.bodies[body_id.index as usize];
             let (cur_v, cur_w) = if let Some(last) = committed.last_mut().filter(|e| e.0 == body_id)
             {
@@ -425,7 +543,7 @@ impl World2d {
             *cur_w = next_w;
         }
 
-        for &(body_id, final_v, final_w) in &committed {
+        for &(body_id, final_v, final_w) in committed.iter() {
             let idx = body_id.index as usize;
             self.wake_body_internal(idx);
             let b = &mut self.bodies[idx];
@@ -881,17 +999,26 @@ impl World2dF64 {
     /// Applies a radial blast impulse in authoritative `f64` world coordinates, returning the
     /// number of distinct dynamic bodies affected.
     pub fn explode(&mut self, desc: ExplosionDesc2d<DVec2>) -> Result<usize, PhysicsError> {
-        if !desc.position.is_finite() {
-            return Err(PhysicsError::NonFinite);
-        }
-        let local_pos = desc.position.sub_to_f32(self.origin);
-        self.inner.explode_core(
+        Ok(self
+            .explode_with_scratch(desc, &mut ExplosionScratch2d::default())?
+            .affected_bodies)
+    }
+    /// Apply a blast in absolute coordinates using reusable buffers.
+    pub fn explode_with_scratch(
+        &mut self,
+        desc: ExplosionDesc2d<DVec2>,
+        scratch: &mut ExplosionScratch2d<DVec2>,
+    ) -> Result<ExplosionReport2d, PhysicsError> {
+        let result = self.inner.explode_core(
             desc.position,
             Some(self.origin),
-            local_pos,
+            desc.position.sub_to_f32(self.origin),
             Some(&self.world_positions),
             desc,
-        )
+            scratch,
+            |v| desc.position.offset(v),
+        );
+        scratch.finish(result)
     }
 
     /// Applies aerodynamic drag and lift to a single shape.

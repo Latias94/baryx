@@ -220,6 +220,8 @@ pub(crate) struct BodyData2d {
     pub sleep_next: u32,
     /// Whether the body was teleported since the previous step.
     pub teleported: bool,
+    /// Woke from sleep since the last published step. Transient in binary v1.
+    pub woke_up: bool,
     /// Whether the body is quarantined by the NaN/Inf firewall.
     pub quarantined: bool,
     /// Head index of intrusive per-body attached shape list (`u32::MAX` if empty).
@@ -255,6 +257,7 @@ impl Default for BodyData2d {
             island_root: u32::MAX,
             sleep_next: u32::MAX,
             teleported: false,
+            woke_up: false,
             quarantined: false,
             first_shape: u32::MAX,
             non_colliding_joint_count: 0,
@@ -353,4 +356,6 @@ pub struct BodyMoveRecord2d<T = Transform2> {
     pub fell_asleep: bool,
     /// `true` if the body was teleported directly by the user.
     pub teleported: bool,
+    /// Woke from sleep since the last published step. Transient in binary v1.
+    pub woke_up: bool,
 }

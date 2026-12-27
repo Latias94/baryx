@@ -133,7 +133,8 @@ fn fixtures(w: &World2d) -> Result<(), PhysicsError> {
                 || s.rolling_resistance < 0.
                 || !(0.0..=1.).contains(&s.restitution)
                 || s.one_way.is_some_and(|p| {
-                    s.is_sensor
+                    slot.body_type() == BodyType::Dynamic
+                        || s.is_sensor
                         || p.tolerance < 0.
                         || !(0.98..=1.02).contains(&p.normal.length_squared())
                 })

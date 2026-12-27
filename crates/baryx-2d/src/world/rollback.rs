@@ -61,13 +61,16 @@ pub(super) struct SyncPublication {
 impl World2d {
     /// Captures a Two-Tier CoW rollback snapshot in-place into `dst` (**0 steady-state allocations**).
     pub fn capture_snapshot(&self, dst: &mut World2dSnapshot) {
+        self.extensions.capture(&mut dst.extensions);
+        self.capture_core(dst);
+    }
+    fn capture_core(&self, dst: &mut World2dSnapshot) {
         dst.valid = true;
         dst.bvh_dirty = (
             self.static_bvh_dirty,
             self.sleeping_bvh_dirty,
             self.awake_bvh_dirty,
         );
-        self.extensions.capture(&mut dst.extensions);
         self.custom.copy_to(&mut dst.custom);
         dst.ignored.clone_from(&self.ignored);
         dst.step_index = self.step_index;
@@ -178,6 +181,10 @@ impl World2d {
             return Err(PhysicsError::InvalidHandle);
         }
         self.extensions.restore(&snapshot.extensions)?;
+        self.restore_core(snapshot);
+        Ok(())
+    }
+    fn restore_core(&mut self, snapshot: &World2dSnapshot) {
         snapshot.custom.copy_to(&mut self.custom);
         self.undo.recording = false;
         self.dense.clear();
@@ -234,6 +241,104 @@ impl World2d {
             self.sleeping_bvh_dirty,
             self.awake_bvh_dirty,
         ) = snapshot.bvh_dirty;
-        Ok(())
+    }
+}
+
+/// Reusable core-only checkpoint. Hot vectors retain capacity between transactions.
+#[derive(Default)]
+pub struct CoreCheckpoint2d {
+    before: World2dSnapshot,
+    publication: Option<SyncPublication>,
+}
+/// Scratch for [World2d::try_core_transaction].
+pub type World2dCoreCheckpoint = CoreCheckpoint2d;
+impl CoreCheckpoint2d {
+    fn capture(&mut self, w: &World2d) {
+        w.capture_core(&mut self.before);
+        if let Some(p) = &mut self.publication {
+            p.events.contacts.clone_from(&w.events.contacts);
+            p.events.sensors.clone_from(&w.events.sensors);
+            p.events.quarantined.clone_from(&w.events.quarantined);
+            p.events.broken_joints.clone_from(&w.events.broken_joints);
+            p.moves.clone_from(&w.moved_bodies);
+            p.log.clear();
+            for e in w.last_log.entries() {
+                p.log.record(e.step_index, e.stage, e.digest);
+            }
+            p.profile = w.profile.clone();
+            p.epoch = w.epoch;
+            p.kind = w.epoch_kind;
+            p.friction = w.friction_combiner.clone();
+            p.restitution = w.restitution_combiner.clone();
+        } else {
+            self.publication = Some(w.sync_publication());
+        }
+    }
+    fn finish(&mut self, w: &mut World2d, rollback: bool) {
+        if rollback && let Some(p) = &mut self.publication {
+            w.restore_core(&self.before);
+            w.finish_snapshot_restore();
+            core::mem::swap(&mut w.events, &mut p.events);
+            core::mem::swap(&mut w.moved_bodies, &mut p.moves);
+            core::mem::swap(&mut w.last_log, &mut p.log);
+            w.profile = p.profile.clone();
+            w.epoch = p.epoch;
+            w.epoch_kind = p.kind;
+            w.friction_combiner = p.friction.take();
+            w.restitution_combiner = p.restitution.take();
+            (w.static_bvh_dirty, w.sleeping_bvh_dirty, w.awake_bvh_dirty) = self.before.bvh_dirty;
+        }
+        w.recycle_snapshot(&mut self.before);
+    }
+}
+impl World2d {
+    /// Commit on success or restore core state, query epoch and published outputs on error.
+    /// Registered world extensions and external effects remain the caller's responsibility.
+    /// Reuse scratch for allocation-free steady-state edits after warmup.
+    pub fn try_core_transaction<T>(
+        &mut self,
+        scratch: &mut CoreCheckpoint2d,
+        f: impl FnOnce(&mut Self) -> Result<T, PhysicsError>,
+    ) -> Result<T, PhysicsError> {
+        scratch.capture(self);
+        let result = f(self);
+        scratch.finish(self, result.is_err());
+        result
+    }
+}
+#[cfg(feature = "f64-world")]
+/// Reusable hybrid checkpoint including authoritative positions and move records.
+#[derive(Default)]
+pub struct CoreCheckpoint2dF64 {
+    core: CoreCheckpoint2d,
+    positions: Vec<DVec2>,
+    previous: Vec<DVec2>,
+    moves: Vec<BodyMoveRecord2d<WorldTransform2F64>>,
+}
+#[cfg(feature = "f64-world")]
+/// Scratch for [World2dF64::try_core_transaction].
+pub type World2dF64CoreCheckpoint = CoreCheckpoint2dF64;
+#[cfg(feature = "f64-world")]
+impl World2dF64 {
+    /// As [World2d::try_core_transaction], including the floating origin and absolute poses.
+    pub fn try_core_transaction<T>(
+        &mut self,
+        scratch: &mut CoreCheckpoint2dF64,
+        f: impl FnOnce(&mut Self) -> Result<T, PhysicsError>,
+    ) -> Result<T, PhysicsError> {
+        scratch.core.capture(&self.inner);
+        let origin = self.origin;
+        scratch.positions.clone_from(&self.world_positions);
+        scratch.previous.clone_from(&self.previous);
+        scratch.moves.clone_from(&self.moves);
+        let result = f(self);
+        scratch.core.finish(&mut self.inner, result.is_err());
+        if result.is_err() {
+            self.origin = origin;
+            self.world_positions.clone_from(&scratch.positions);
+            self.previous.clone_from(&scratch.previous);
+            self.moves.clone_from(&scratch.moves);
+        }
+        result
     }
 }

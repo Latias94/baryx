@@ -182,6 +182,7 @@ pub(super) fn decode(
             angular_velocity: r.finite_f32()?,
             fell_asleep: read_bool(&mut r)?,
             teleported: read_bool(&mut r)?,
+            woke_up: false,
         });
     }
     #[cfg(feature = "f64-world")]
@@ -212,6 +213,7 @@ pub(super) fn decode(
                 angular_velocity: m.angular_velocity,
                 fell_asleep: m.fell_asleep,
                 teleported: m.teleported,
+                woke_up: m.woke_up,
             });
         }
         finish(&r)?;

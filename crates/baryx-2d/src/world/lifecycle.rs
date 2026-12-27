@@ -363,3 +363,81 @@ impl core::ops::Deref for World2dF64 {
         &self.inner
     }
 }
+
+impl World2d {
+    // Preserve the handle, passage policy and all unrelated fixture fields.
+    fn edit_fixture(
+        &mut self,
+        id: ShapeId,
+        affects_mass: bool,
+        edit: impl FnOnce(&mut ShapeDesc2d),
+    ) -> Result<(), PhysicsError> {
+        let mut desc = self.shape(id).ok_or(PhysicsError::InvalidHandle)?;
+        edit(&mut desc);
+        let i = id.index as usize;
+        let s = &self.shapes[i];
+        if desc.is_sensor && s.one_way.is_some() {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let bi = s.body_id.index as usize;
+        if self.bodies[bi].quarantined {
+            return Err(PhysicsError::NonFinite);
+        }
+        let desc_pose_unchanged = desc.local_transform == s.local_transform;
+        let mut next = self.prepare_shape(s.body_id, desc)?.0;
+        if desc_pose_unchanged {
+            next.local_transform = s.local_transform;
+            next.aabb = s.shape.compute_aabb(compose_transform_2d(
+                self.bodies[bi].transform,
+                s.local_transform,
+            ));
+        }
+        next.one_way = s.one_way;
+        next.next_body_shape = s.next_body_shape;
+        let keep_mass = !affects_mass || (s.is_sensor && next.is_sensor);
+        let old_bounds = s.shape.compute_aabb(compose_transform_2d(
+            self.bodies[bi].transform,
+            s.local_transform,
+        ));
+        let old = core::mem::replace(&mut self.shapes[i], next);
+        if let Err(error) = self.finish_fixture_change(id, old_bounds, keep_mass) {
+            self.shapes[i] = old;
+            return Err(error);
+        }
+        Ok(())
+    }
+    /// Move a fixture relative to its owner, retaining its one-way policy.
+    pub fn set_shape_local_transform(
+        &mut self,
+        id: ShapeId,
+        t: Transform2,
+    ) -> Result<(), PhysicsError> {
+        self.edit_fixture(id, true, |d| d.local_transform = t)
+    }
+    /// Replace collision masks without recomputing mass.
+    pub fn set_shape_filter(
+        &mut self,
+        id: ShapeId,
+        f: baryx_foundation::bvh::CollisionFilter,
+    ) -> Result<(), PhysicsError> {
+        self.edit_fixture(id, false, |d| d.filter = f)
+    }
+    /// Change sensor participation. Clear one-way behavior before enabling a sensor.
+    pub fn set_shape_sensor(&mut self, id: ShapeId, sensor: bool) -> Result<(), PhysicsError> {
+        if self.shape_ids.is_valid(id.index, id.generation)
+            && self.shapes[id.index as usize].is_sensor == sensor
+        {
+            return Ok(());
+        }
+        self.edit_fixture(id, true, |d| d.is_sensor = sensor)
+    }
+    /// Change density, recomputing mass only for solid fixtures.
+    pub fn set_shape_density(&mut self, id: ShapeId, density: f32) -> Result<(), PhysicsError> {
+        self.edit_fixture(id, true, |d| d.density = density)
+    }
+    /// Update conveyor speed without retiring contacts.
+    pub fn set_shape_tangent_speed(&mut self, id: ShapeId, speed: f32) -> Result<(), PhysicsError> {
+        let s = self.shape(id).ok_or(PhysicsError::InvalidHandle)?;
+        self.set_shape_material(id, s.friction, s.restitution, s.rolling_resistance, speed)
+    }
+}

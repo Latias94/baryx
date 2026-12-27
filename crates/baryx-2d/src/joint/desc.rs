@@ -281,6 +281,12 @@ impl BreakableJointDesc2d {
     }
 }
 impl JointDesc2d {
+    /// Associates opaque host metadata with this joint.
+    pub const fn with_user_data(mut self, data: u64) -> Self {
+        self.user_data = data;
+        self
+    }
+
     /// Plain descriptors have no reaction limits.
     pub fn breakable(&self) -> bool {
         false
@@ -505,9 +511,16 @@ impl JointDesc2d {
 
     /// Returns `true` if this joint has an active motor drive or unresolved positional/limit
     /// residual beyond `tol` that must keep its island awake.
-    pub(crate) fn prevents_sleep(&self, ba: &BodyData2d, bb: &BodyData2d, tol: f32) -> bool {
+    pub(crate) fn prevents_sleep(
+        &self,
+        ba: &BodyData2d,
+        bb: &BodyData2d,
+        tol: f32,
+        spring: Option<JointSpring2d>,
+    ) -> bool {
         let (pa, qa) = (ba.transform.p, ba.transform.q);
         let (pb, qb) = (bb.transform.p, bb.transform.q);
+        let spring = spring.filter(|s| s.hertz > 0.0 && s.max_effort != Some(0.0));
         let tol_sq = tol * tol;
         match self.kind {
             JointKind2d::Revolute {
@@ -522,7 +535,10 @@ impl JointDesc2d {
                 max_motor_torque,
             } => {
                 let gap = (pb + qb.rotate(local_anchor_b)) - (pa + qa.rotate(local_anchor_a));
-                if gap.length_squared() > tol_sq {
+                if spring.is_some_and(|s| {
+                    abs_f32(relative_angle_error(qa, qb, reference_angle + s.target)) > tol
+                }) || gap.length_squared() > tol_sq
+                {
                     return true;
                 }
                 if enable_motor && motor_speed != 0.0 && max_motor_torque > 0.0 {
@@ -554,6 +570,9 @@ impl JointDesc2d {
             } => {
                 let dist =
                     ((pb + qb.rotate(local_anchor_b)) - (pa + qa.rotate(local_anchor_a))).length();
+                if spring.is_some_and(|s| abs_f32(dist - s.target) > tol) {
+                    return true;
+                }
                 if min_length >= max_length {
                     abs_f32(dist - length) > tol
                 } else {
@@ -584,7 +603,8 @@ impl JointDesc2d {
                 let d = (pb + qb.rotate(local_anchor_b)) - (pa + qa.rotate(local_anchor_a));
                 let axis = qa.rotate(local_axis_a).normalize_or_zero();
                 let perp = Vec2::new(-axis.y, axis.x);
-                if abs_f32(perp.dot(d)) > tol
+                if spring.is_some_and(|s| abs_f32(axis.dot(d) - s.target) > tol)
+                    || abs_f32(perp.dot(d)) > tol
                     || abs_f32(relative_angle_error(qa, qb, reference_angle)) > tol
                 {
                     return true;

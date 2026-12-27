@@ -1424,6 +1424,7 @@ impl World2d {
                 self.contacts.insert(
                     idx,
                     ContactRecord2d {
+                        last_h: 0.0,
                         retired: false,
                         key,
                         shape_a: impact.a,

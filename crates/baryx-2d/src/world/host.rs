@@ -497,6 +497,7 @@ impl World2d {
             }
             let b = &mut self.bodies[k];
             b.awake = false;
+            b.woke_up = false;
             b.island_root = root;
             b.lin_vel = Vec2::ZERO;
             b.ang_vel = 0.;
@@ -990,5 +991,174 @@ impl World2d {
             _ => return Err(PhysicsError::InvalidParameter),
         }
         self.edit_joint(id, d, false, true)
+    }
+}
+
+/// Cached impulse components of a single two-point contact manifold.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ContactImpulse2d {
+    /// Canonical contact normal.
+    pub normal: Vec2,
+    /// Sum of normal impulses.
+    pub load: f32,
+    /// Normal impulses in manifold point order.
+    pub point_loads: [f32; 2],
+    /// Total signed tangential impulse.
+    pub friction: f32,
+    /// Rolling resistance impulse.
+    pub rolling: f32,
+}
+impl World2d {
+    /// Accumulate a force and its moment about the center of mass atomically.
+    pub fn apply_force_at_point(&mut self, id: BodyId, force: Vec2, point: Vec2) -> Res {
+        let i = self.dynamic_index(id)?;
+        self.apply_force_with_arm(i, force, point - self.bodies[i].world_center)
+    }
+    fn apply_force_with_arm(&mut self, i: usize, force: Vec2, arm: Vec2) -> Res {
+        let b = &mut self.bodies[i];
+        let next = b.force + force;
+        let torque = if b.inv_inertia == 0.0 {
+            b.torque
+        } else {
+            b.torque + arm.perp_dot(force)
+        };
+        if !arm.is_finite() || !next.is_finite() || !torque.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        if b.inv_mass != 0.0 {
+            b.force = next.flush_subnormal();
+            b.torque = flush_subnormal_f32(torque);
+            self.wake_body_internal(i);
+        }
+        Ok(())
+    }
+    /// Clear pending force and torque without changing velocities.
+    pub fn clear_body_forces(&mut self, id: BodyId) -> Res {
+        let i = self.body_index(id)?;
+        self.bodies[i].force = Vec2::ZERO;
+        self.bodies[i].torque = 0.;
+        Ok(())
+    }
+    /// Return the gravity multiplier of a live body.
+    pub fn body_gravity_scale(&self, id: BodyId) -> Option<f32> {
+        Some(self.bodies[self.body_index(id).ok()?].gravity_scale)
+    }
+    fn pair_contact(&self, a: ShapeId, b: ShapeId) -> Option<&ContactRecord2d> {
+        self.contacts
+            .iter()
+            .chain(&self.sleeping_contacts)
+            .find(|c| {
+                !c.retired
+                    && !c.is_sensor
+                    && c.has_manifold
+                    && ((c.shape_a == a && c.shape_b == b) || (c.shape_a == b && c.shape_b == a))
+            })
+    }
+    /// Number of cached physical manifolds for this exact pair (zero or one).
+    pub fn manifold_count(&self, a: ShapeId, b: ShapeId) -> usize {
+        usize::from(self.pair_contact(a, b).is_some())
+    }
+    /// Inspect cached impulses for a live or sleeping pair. The only valid patch is zero.
+    pub fn contact_impulse(
+        &self,
+        a: ShapeId,
+        b: ShapeId,
+        patch: usize,
+    ) -> Option<ContactImpulse2d> {
+        if patch != 0 {
+            return None;
+        }
+        let m = &self.pair_contact(a, b)?.manifold;
+        let mut result = ContactImpulse2d {
+            normal: m.normal,
+            rolling: m.rolling_impulse,
+            ..Default::default()
+        };
+        for (load, p) in result.point_loads.iter_mut().zip(m.points()) {
+            *load = p.normal_impulse;
+            result.load += p.normal_impulse;
+            result.friction += p.tangent_impulse;
+        }
+        Some(result)
+    }
+    /// Read a joint's opaque host tag.
+    pub fn joint_user_data(&self, id: JointId) -> Option<u64> {
+        Some(self.joint_desc(id)?.user_data)
+    }
+    /// Set a host tag without waking the joint or discarding impulses.
+    pub fn set_joint_user_data(&mut self, id: JointId, data: u64) -> Res {
+        self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
+        self.joints[id.index as usize].desc.user_data = data;
+        Ok(())
+    }
+    /// Clear all impulses on one joint and wake its endpoints.
+    pub fn reset_joint_warm_start(&mut self, id: JointId) -> Res {
+        let desc = *self
+            .breakable_joint_desc(id)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        let j = &mut self.joints[id.index as usize];
+        *j = JointRecord2d {
+            alive: true,
+            desc,
+            spring: j.spring,
+            ..Default::default()
+        };
+        self.wake_body_internal(desc.body_a.index as usize);
+        self.wake_body_internal(desc.body_b.index as usize);
+        Ok(())
+    }
+    /// Clone the installed friction callback handle.
+    pub fn friction_combiner(&self) -> Option<MaterialCombinerFn> {
+        self.friction_combiner.as_ref().map(|c| c.0.clone())
+    }
+    /// Clone the installed restitution callback handle.
+    pub fn restitution_combiner(&self) -> Option<MaterialCombinerFn> {
+        self.restitution_combiner.as_ref().map(|c| c.0.clone())
+    }
+}
+#[cfg(feature = "f64-world")]
+impl World2dF64 {
+    /// Apply a force at an absolute world point.
+    pub fn apply_force_at_point(&mut self, id: BodyId, force: Vec2, point: DVec2) -> Res {
+        let i = self.inner.dynamic_index(id)?;
+        let b = &self.inner.bodies[i];
+        let arm = point.sub_to_f32(self.world_positions[i]) - b.transform.q.rotate(b.local_center);
+        self.inner.apply_force_with_arm(i, force, arm)
+    }
+    /// See [World2d::set_shape_local_transform].
+    pub fn set_shape_local_transform(&mut self, id: ShapeId, value: Transform2) -> Res {
+        self.inner.set_shape_local_transform(id, value)
+    }
+    /// See [World2d::set_shape_filter].
+    pub fn set_shape_filter(
+        &mut self,
+        id: ShapeId,
+        value: baryx_foundation::bvh::CollisionFilter,
+    ) -> Res {
+        self.inner.set_shape_filter(id, value)
+    }
+    /// See [World2d::set_shape_sensor].
+    pub fn set_shape_sensor(&mut self, id: ShapeId, value: bool) -> Res {
+        self.inner.set_shape_sensor(id, value)
+    }
+    /// See [World2d::set_shape_density].
+    pub fn set_shape_density(&mut self, id: ShapeId, value: f32) -> Res {
+        self.inner.set_shape_density(id, value)
+    }
+    /// See [World2d::set_shape_tangent_speed].
+    pub fn set_shape_tangent_speed(&mut self, id: ShapeId, value: f32) -> Res {
+        self.inner.set_shape_tangent_speed(id, value)
+    }
+    /// See [World2d::set_joint_user_data].
+    pub fn set_joint_user_data(&mut self, id: JointId, value: u64) -> Res {
+        self.inner.set_joint_user_data(id, value)
+    }
+    /// See [World2d::reset_joint_warm_start].
+    pub fn reset_joint_warm_start(&mut self, id: JointId) -> Res {
+        self.inner.reset_joint_warm_start(id)
+    }
+    /// See [World2d::clear_body_forces].
+    pub fn clear_body_forces(&mut self, id: BodyId) -> Res {
+        self.inner.clear_body_forces(id)
     }
 }

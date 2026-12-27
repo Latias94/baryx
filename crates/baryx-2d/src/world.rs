@@ -37,7 +37,7 @@ mod inspect;
 mod lifecycle;
 pub use inspect::*;
 mod host;
-pub use host::JointDrive2d;
+pub use host::{ContactImpulse2d, JointDrive2d};
 mod prediction;
 use prediction::KinematicTarget;
 mod pull_step;
@@ -73,8 +73,10 @@ mod step;
 pub use f64_world::{World2dF64, World2dF64Snapshot};
 pub use raycast::WorldRayHit2d;
 #[cfg(feature = "f64-world")]
-pub use raycast::WorldRayHit2dF64;
-pub use rollback::World2dSnapshot;
+pub use raycast::{QueryPoint2dF64, WorldAabb2F64, WorldRayHit2dF64};
+pub use rollback::{CoreCheckpoint2d, World2dCoreCheckpoint, World2dSnapshot};
+#[cfg(feature = "f64-world")]
+pub use rollback::{CoreCheckpoint2dF64, World2dF64CoreCheckpoint};
 
 use finalize::{commit_motion, emit_pending_end};
 use joints::validate_joint_kind;
@@ -586,7 +588,7 @@ impl World2d {
         count
     }
 
-    /// Contiguous slice of bodies moved during the most recent `step` (zero-scan ECS sync).
+    /// Published moves include every active dynamic body, even at rest, and moved kinematics.
     #[inline(always)]
     pub fn moved_bodies(&self) -> &[BodyMoveRecord2d] {
         &self.moved_bodies

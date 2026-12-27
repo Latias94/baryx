@@ -19,6 +19,8 @@ use core::f32::consts::TAU;
 /// Flat Tier-1 POD persistent joint state indexed by `JointId.index`.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct JointRecord2d {
+    /// Substep duration that produced the cached impulses.
+    pub last_h: f32,
     /// Whether this joint slot is alive.
     pub alive: bool,
     /// Joint definition.
@@ -41,6 +43,7 @@ impl Default for JointRecord2d {
     fn default() -> Self {
         Self {
             alive: false,
+            last_h: 0.0,
             desc: JointDesc2d::revolute(BodyId::NULL, BodyId::NULL, Vec2::ZERO, Vec2::ZERO).into(),
             spring: None,
             linear_impulse: Vec2::ZERO,
