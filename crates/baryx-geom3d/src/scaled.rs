@@ -10,9 +10,55 @@ use alloc::{sync::Arc, vec::Vec};
 use baryx_foundation::{
     bvh::Ray3d,
     error::PhysicsError::{self, *},
-    math::{Aabb3, DVec3, Transform3, Vec3, max_f32},
+    math::{Aabb3, DVec3, Mat3, Quat, Transform3, Vec3, max_f32},
     simd::SimdMode,
 };
+/// Tests whether a signed parent scale stays diagonal in the rotated child frame.
+/// Like Jolt, this tests shear only (absolute tolerance 1e-6), not minimum size.
+pub fn can_scale_be_rotated(rotation: Quat, scale: Vec3) -> bool {
+    if !scale.is_finite()
+        || !crate::valid_tf(Transform3 {
+            p: Vec3::ZERO,
+            q: rotation,
+        })
+    {
+        return false;
+    }
+    // The off-diagonal terms of R^T S R are unchanged by subtracting a
+    // multiple of I. Remove the uniform part before doing any products.
+    let r = Mat3::from_quat(rotation);
+    let dx = f64::from(scale.x) - f64::from(scale.z);
+    let dy = f64::from(scale.y) - f64::from(scale.z);
+    let orthogonal = |a: Vec3, b: Vec3| {
+        let xy = dx * f64::from(a.x) * f64::from(b.x) + dy * f64::from(a.y) * f64::from(b.y);
+        xy.abs() < 1e-6
+    };
+    orthogonal(r.x_axis, r.y_axis)
+        && orthogonal(r.x_axis, r.z_axis)
+        && orthogonal(r.y_axis, r.z_axis)
+}
+
+/// Repairs a compound parent scale for one child rotation. Clamp magnitudes to
+/// Jolt's 1e-6 minimum, then try uniform magnitudes before using X's sign for
+/// every axis. Non-finite scales yield identity. Shape-specific limits still apply.
+pub fn make_scale_valid(rotation: Quat, scale: Vec3) -> Vec3 {
+    if !scale.is_finite() {
+        return Vec3::ONE;
+    }
+    let sign = Vec3::new(scale.x.signum(), scale.y.signum(), scale.z.signum());
+    let mag = scale.abs().max(Vec3::splat(1e-6));
+    let clamped = Vec3::new(sign.x * mag.x, sign.y * mag.y, sign.z * mag.z);
+    if can_scale_be_rotated(rotation, clamped) {
+        return clamped;
+    }
+    let uniform = sign * uniform_radius_scale(mag);
+    if can_scale_be_rotated(rotation, uniform) {
+        uniform
+    } else {
+        Vec3::splat(uniform.x)
+    }
+}
+
 fn check(s: Vec3) -> Result<(), PhysicsError> {
     let v = s.abs();
     if !v.is_finite() {
@@ -28,8 +74,8 @@ fn odd(s: Vec3) -> bool {
 }
 /// Matches Jolt's `cScaleToleranceSq = 1e-8` relative axis agreement.
 fn near_equal_scale(a: f32, b: f32) -> bool {
-    let d = a - b;
-    let m = max_f32(a, b);
+    let d = f64::from(a) - f64::from(b);
+    let m = f64::from(max_f32(a, b));
     d * d <= 1.0e-8 * m * m
 }
 fn uniform(s: Vec3) -> bool {
@@ -40,15 +86,23 @@ fn uniform_xz(s: Vec3) -> bool {
     let a = s.abs();
     near_equal_scale(a.x, a.z)
 }
+fn valid_frustum_scale(scale: Vec3, radius: f32) -> bool {
+    let s = scale.abs();
+    uniform_xz(scale) && (radius == 0.0 || (s.x == s.y && s.y == s.z))
+}
 fn uniform_radius_scale(s: Vec3) -> f32 {
     if s.x == s.y && s.y == s.z {
         s.x
     } else {
-        (s.x + s.y + s.z) * (1.0 / 3.0)
+        ((f64::from(s.x) + f64::from(s.y) + f64::from(s.z)) / 3.) as f32
     }
 }
 fn xz_radius_scale(s: Vec3) -> f32 {
-    if s.x == s.z { s.x } else { (s.x + s.z) * 0.5 }
+    if s.x == s.z {
+        s.x
+    } else {
+        ((f64::from(s.x) + f64::from(s.z)) * 0.5) as f32
+    }
 }
 /// Bakes an exact transformed solid or surface once. Face construction from scaled
 /// vertices implements the normalized inverse-transpose normal transform. Spheres,
@@ -75,7 +129,7 @@ impl ScaledShape3d {
             .flush_subnormal();
             check(combined)?;
             let baked = Self::try_new(inner.shape.clone(), scale)?;
-            return Self::finish_baked(baked.shape, combined);
+            return Self::from_baked(baked.shape, combined);
         }
         let s = scale.abs();
         let mul =
@@ -122,9 +176,7 @@ impl ScaledShape3d {
                 let r_xz = xz_radius_scale(s);
                 Shape3d::Cylinder(Cylinder3d::try_new(c.half_height * s.y, c.radius * r_xz)?)
             }
-            Shape3d::TaperedCylinder(c)
-                if uniform_xz(scale) && (c.convex_radius == 0.0 || (s.x == s.y && s.y == s.z)) =>
-            {
+            Shape3d::TaperedCylinder(c) if valid_frustum_scale(scale, c.convex_radius) => {
                 let r_xz = xz_radius_scale(s);
                 let (top_r, bot_r) = if scale.y < 0.0 {
                     (c.bottom_radius * r_xz, c.top_radius * r_xz)
@@ -193,7 +245,8 @@ impl ScaledShape3d {
             | Shape3d::HeightField(_)
             | Shape3d::Voxels(_)
             | Shape3d::TriMesh(_) => {}
-            Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_) if uniform_xz(scale) => {}
+            Shape3d::Cylinder(_) if uniform_xz(scale) => {}
+            Shape3d::TaperedCylinder(c) if valid_frustum_scale(scale, c.convex_radius) => {}
             Shape3d::OffsetCenterOfMass(o) => {
                 // Validate that the inner shape accepts this scale.
                 let _ = Self::from_baked(o.inner().as_ref().clone(), scale)?;
@@ -237,7 +290,7 @@ impl ScaledShape3d {
     pub fn is_mirrored(&self) -> bool {
         odd(self.scale)
     }
-    /// Whether all axis magnitudes agree exactly.
+    /// Whether all axis magnitudes agree within the relative scale tolerance.
     pub fn is_uniform(&self) -> bool {
         uniform(self.scale)
     }
@@ -400,5 +453,52 @@ impl ScaledHeightField3d {
         out: &mut Vec<(u32, Manifold3d)>,
     ) {
         collide_shape_heightfield_3d(a, ta, &self.grid, tb, margin, mode, out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_compound_scale_in_child_frame() {
+        let yaw = Quat::from_axis_angle(Vec3::Y, core::f32::consts::FRAC_PI_4);
+        let swap = Quat::from_axis_angle(Vec3::Y, core::f32::consts::FRAC_PI_2);
+        let s = Vec3::new(-2., 3., 4.);
+        assert!(can_scale_be_rotated(Quat::IDENTITY, s));
+        assert!(can_scale_be_rotated(swap, s));
+        assert!(!can_scale_be_rotated(yaw, s));
+        assert_eq!(make_scale_valid(yaw, s), Vec3::splat(-3.));
+        let mirror = Vec3::new(2., -3., 4.);
+        assert_eq!(make_scale_valid(yaw, mirror), Vec3::new(3., -3., 3.));
+        assert_eq!(make_scale_valid(yaw, Vec3::ZERO), Vec3::splat(1e-6));
+        assert!(!can_scale_be_rotated(yaw, Vec3::splat(f32::INFINITY)));
+        assert_eq!(make_scale_valid(yaw, Vec3::splat(f32::NAN)), Vec3::ONE);
+        assert!(can_scale_be_rotated(yaw, Vec3::new(1., 2., 1.000001)));
+        assert!(!can_scale_be_rotated(yaw, Vec3::new(1., 2., 1.000004)));
+        for scale in [s, mirror, Vec3::new(1., 4., 1.), Vec3::splat(f32::MAX)] {
+            let fixed = make_scale_valid(yaw, scale);
+            assert!(can_scale_be_rotated(yaw, fixed));
+            assert_eq!(make_scale_valid(yaw, fixed), fixed);
+        }
+    }
+
+    #[test]
+    fn uniformity_survives_extreme_and_composed_scales() {
+        let sphere = Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap());
+        let baked = |s| ScaledShape3d::from_baked(sphere.clone(), s);
+        assert!(baked(Vec3::splat(2e19)).is_ok());
+        assert!(baked(Vec3::new(2e19, 1., 2e19)).is_err());
+        let s = Vec3::new(1.000075, 1., 1.);
+        let inner = ScaledShape3d::try_new(sphere, s).unwrap();
+        assert!(ScaledShape3d::try_new(Shape3d::Scaled(Arc::new(inner)), s).is_err());
+        for r in [0., 0.125] {
+            let c = Shape3d::TaperedCylinder(
+                crate::TaperedCylinder3d::try_new(1., 0.5, 0.8, r).unwrap(),
+            );
+            for scale in [Vec3::new(1., 2., 1.), Vec3::new(1., 1.00001, 1.)] {
+                assert_eq!(ScaledShape3d::from_baked(c.clone(), scale).is_ok(), r == 0.);
+            }
+        }
     }
 }

@@ -229,6 +229,91 @@ fn box_corner_reduction_precedes_world_translation() {
 }
 
 #[test]
+fn one_sided_deep_contacts_clamp_to_small_triangle() {
+    let mesh = TriMesh3d::try_new(
+        vec![
+            Vec3::new(0.1, 0., -0.1),
+            Vec3::new(0.1, 0., 0.1),
+            Vec3::new(0.3, 0., 0.),
+        ],
+        vec![[0, 1, 2]],
+    )
+    .unwrap()
+    .with_back_face_mode(BackFaceMode::IgnoreBackFaces);
+    for shape in [
+        Shape3d::Cylinder(Cylinder3d::try_new(0.5, 0.5).unwrap()),
+        Shape3d::TaperedCylinder(TaperedCylinder3d::try_new(0.5, 0.45, 0.5, 0.05).unwrap()),
+        Shape3d::TaperedCapsule(
+            TaperedCapsule3d::try_new(-Vec3::Y * 0.2, Vec3::Y * 0.2, 0.5, 0.4).unwrap(),
+        ),
+    ] {
+        for &mode in MODES {
+            let mut out = Vec::new();
+            let tf = at(-Vec3::Y * 0.4);
+            collide_shape_trimesh_3d(&shape, tf, &mesh, Transform3::IDENTITY, 0., mode, &mut out);
+            assert_eq!(out.len(), 1, "{shape:?} {out:?}");
+            let m = out[0];
+            assert_eq!(m.normal, -Vec3::Y);
+            for p in m.points() {
+                let v = p.local_anchor_b;
+                assert!(
+                    v.y.abs() < 1e-5 && v.x >= 0.09999 && v.x + 2. * v.z.abs() <= 0.30001,
+                    "{m:?}"
+                );
+                assert!(p.separation < -0.8);
+                assert!((v - (tf.p + p.local_anchor_a) - m.normal * p.separation).length() < 1e-5);
+            }
+            collide_shape_trimesh_3d(
+                &shape,
+                at(-Vec3::Y * 2.),
+                &mesh,
+                Transform3::IDENTITY,
+                0.,
+                mode,
+                &mut out,
+            );
+            assert!(out.is_empty());
+        }
+    }
+}
+
+#[test]
+fn yaw_crossing_keeps_impulses_on_incident_box_vertices() {
+    let floor = Shape3d::Box(Box3d::try_new(Vec3::new(4., 0.5, 4.)).unwrap());
+    let body = Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap());
+    for reverse in [false, true] {
+        let patch = |yaw: f32, mode| {
+            let q = Quat::from_axis_angle(Vec3::Y, yaw.to_radians())
+                * Quat::from_axis_angle(Vec3::X, 0.001);
+            let tf = Transform3 {
+                p: Vec3::new(0.3, 1., -0.2),
+                q,
+            };
+            if reverse {
+                collide_shapes_3d(&body, tf, &floor, Transform3::IDENTITY, 0.002, mode).flip()
+            } else {
+                collide_shapes_3d(&floor, Transform3::IDENTITY, &body, tf, 0.002, mode)
+            }
+        };
+        let impulse = |b: Vec3| f32::from(1 + u8::from(b.x > 0.) + 2 * u8::from(b.z > 0.));
+        let mut prev = patch(44.9, SimdMode::Scalar4);
+        assert_eq!(prev.point_count, 4);
+        for p in prev.points_mut() {
+            p.normal_impulse = impulse(p.local_anchor_b);
+        }
+        for &mode in MODES {
+            let mut next = patch(45.1, mode);
+            assert_eq!(next.point_count, 4);
+            assert_eq!(next, patch(45.1, SimdMode::Scalar4));
+            next.match_warm_start(&prev);
+            for p in next.points() {
+                assert_eq!(p.normal_impulse, impulse(p.local_anchor_b));
+            }
+        }
+    }
+}
+
+#[test]
 fn tilted_box_corners_recover_their_own_warm_impulses() {
     let cube = Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap());
     for x in [0., -0.525, 0.525] {

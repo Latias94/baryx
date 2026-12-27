@@ -662,13 +662,41 @@ pub(super) fn prepared_triangle_patch(
     if one_sided && m.normal.dot(world_tri_n) > 0.25 {
         let extreme = world(ta, support.support(ta.q.inv_rotate(n))) + n * support.radius();
         let projected = extreme - n * (extreme - plane_point).dot(n);
-        if face.contains_projection(local(tb, projected)) {
-            let mut rec = Manifold3d::with_normal(n);
-            rec.add(ta, tb, extreme, projected, m.points[0].feature_id, limit);
-            m = rec;
-        } else {
-            return Manifold3d::default();
+        let mut rec = Manifold3d::with_normal(n);
+        let witness = m.points[0];
+        let local_projection = local(tb, projected);
+        if face.contains_projection(local_projection) {
+            rec.add(ta, tb, extreme, projected, witness.feature_id, limit);
+        } else if matches!(
+            a.baked(),
+            Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_) | Shape3d::TaperedCapsule(_)
+        ) {
+            // Clamp in the triangle frame. Trace back from the lower support
+            // plane to get the actual curved surface at this footprint, not
+            // the depth of a distant overhanging tip. For a tilted body the
+            // closest edge may miss the solid, so also try EPA's witness.
+            let [u, v, w] = face.vertices.map(wide);
+            for seed in [local_projection, witness.local_anchor_b] {
+                let (q, _) = crate::softbody::closest_point_on_triangle_f64(wide(seed), u, v, w);
+                let b = world(tb, narrow(q));
+                let depth = (extreme - b).dot(n);
+                let ray = baryx_foundation::bvh::Ray3d {
+                    origin: b + n * depth,
+                    dir: -n,
+                    max_t: depth + limit + extra,
+                };
+                if let Some(hit) = crate::raycast_shape_3d(a, ta, ray, mode) {
+                    rec.add(ta, tb, hit.point + n * extra, b, witness.feature_id, limit);
+                    if rec.point_count != 0 {
+                        break;
+                    }
+                }
+            }
         }
+        if rec.point_count == 0 {
+            return rec;
+        }
+        m = rec;
     }
 
     if n != m.normal {

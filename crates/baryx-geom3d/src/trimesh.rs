@@ -7,7 +7,7 @@ mod ray;
 use baryx_foundation::{
     bvh::{Bvh4Leaf3d, Bvh4Tree3d, CHILD_INDEX_MASK, CollisionFilter},
     error::PhysicsError,
-    math::{Aabb3, DVec3, Vec3, acos, clamp_f32, min_f64, sin_cos},
+    math::{Aabb3, DVec3, Vec3, acos, clamp_f32, max_f32, max_f64, min_f64, sin_cos},
 };
 pub use qbvh::MeshCandidateCache3d;
 
@@ -26,13 +26,29 @@ pub struct TriMesh3d {
     material_ids: Arc<[u16]>,
     pub(crate) original_count: usize,
 }
+// Use the shortest local edge to protect small features, with room for
+// coordinate roundoff on translated meshes. Never bridge 1% of an edge.
+fn weld_radii(points: [Vec3; 3]) -> [f64; 3] {
+    let [a, b, c] = points.map(wide);
+    let edge = sqrt(min_f64(
+        (a - b).length_squared(),
+        min_f64((b - c).length_squared(), (c - a).length_squared()),
+    ));
+    let base = min_f64(1e-5, 1e-4 * edge);
+    points.map(|p| {
+        let v = p.abs();
+        let roundoff = 2. * f64::from(f32::EPSILON) * f64::from(max_f32(v.x, max_f32(v.y, v.z)));
+        min_f64(0.01 * edge, max_f64(base, roundoff))
+    })
+}
+
 impl TriMesh3d {
     /// Validates all references, drops zero-area faces and bakes sorted edge adjacency.
     pub fn try_new(vertices: Vec<Vec3>, indices: Vec<[u32; 3]>) -> Result<Self, PhysicsError> {
         Self::try_new_with_ghost_halo(vertices, indices, Vec::new())
     }
     /// Bakes oppositely wound neighbors sharing local endpoint coordinates (including UV-split
-    /// duplicate vertices within quantized weld tolerance). Ghost faces participate only in
+    /// duplicate vertices within local weld tolerance). Ghost faces participate only in
     /// adjacency. At non-manifold edges the largest normal dot product wins, with real faces
     /// then input order breaking ties.
     pub fn try_new_with_ghost_halo(
@@ -75,7 +91,7 @@ impl TriMesh3d {
         let mut leaves = Vec::new();
         let mut originals = Vec::new();
         let mut next_id = 0;
-        let mut min_edge_sq = f64::INFINITY;
+        let mut radii = vec![f64::INFINITY; vertices.len()];
         indices.retain(|&ids| {
             let original = next_id;
             next_id += 1;
@@ -84,11 +100,9 @@ impl TriMesh3d {
             if normal == Vec3::ZERO {
                 return false;
             }
-            for (p, q) in [(a, b), (b, c), (c, a)] {
-                let d2 = (wide(q) - wide(p)).length_squared();
-                if d2 > 0.0 {
-                    min_edge_sq = min_f64(min_edge_sq, d2);
-                }
+            for (id, radius) in ids.into_iter().zip(weld_radii([a, b, c])) {
+                let r = &mut radii[id as usize];
+                *r = min_f64(*r, radius);
             }
             let tri = normals.len();
             normals.push(normal);
@@ -109,13 +123,10 @@ impl TriMesh3d {
         }
         // Coordinate-keyed spatial vertex clustering welds UV/normal-split duplicate vertices
         // for edge adjacency without mutating the caller's vertex or index buffers.
-        let weld_tol = if min_edge_sq.is_finite() {
-            min_f64(1.0e-5, 1.0e-4 * sqrt(min_edge_sq))
-        } else {
-            0.0
-        };
-        let weld_tol_sq = weld_tol * weld_tol;
-        let mut order: Vec<u32> = (0..vertices.len() as u32).collect();
+        // Unreferenced vertices must not become weld representatives.
+        let mut order: Vec<u32> = (0..vertices.len() as u32)
+            .filter(|&i| radii[i as usize].is_finite())
+            .collect();
         order.sort_unstable_by(|&a, &b| {
             let va = vertices[a as usize];
             let vb = vertices[b as usize];
@@ -138,10 +149,11 @@ impl TriMesh3d {
             while j < order.len() {
                 let vj = order[j] as usize;
                 let pj = wide(vertices[vj]);
-                if pj.x - pi.x > weld_tol {
+                if pj.x - pi.x > radii[vi] {
                     break;
                 }
-                if canon[vj] == u32::MAX && (pj - pi).length_squared() <= weld_tol_sq {
+                let tol = min_f64(radii[vi], radii[vj]);
+                if canon[vj] == u32::MAX && (pj - pi).length_squared() <= tol * tol {
                     canon[vj] = cid;
                 }
                 j += 1;
@@ -161,7 +173,7 @@ impl TriMesh3d {
         let mut halo = alloc::collections::BTreeMap::new();
         // Search in the real weld order. Ghosts never move a representative
         // or join two otherwise independent real clusters.
-        let weld = |v: Vec3| {
+        let weld = |v: Vec3, weld_tol: f64| {
             let p = wide(v);
             let start =
                 order.partition_point(|&i| p.x - f64::from(vertices[i as usize].x) > weld_tol);
@@ -169,9 +181,13 @@ impl TriMesh3d {
                 .iter()
                 .copied()
                 .take_while(|&i| f64::from(vertices[i as usize].x) - p.x <= weld_tol)
-                .find(|&i| (wide(vertices[i as usize]) - p).length_squared() <= weld_tol_sq)
+                .find(|&i| {
+                    let tol = min_f64(weld_tol, radii[i as usize]);
+                    (wide(vertices[i as usize]) - p).length_squared() <= tol * tol
+                })
                 .map(|i| canon[i as usize])
         };
+        let mut ghost_ids = Vec::with_capacity(ghosts.len());
         if !ghosts.is_empty() {
             for &points in &ghosts {
                 let normal = triangle_normal(points);
@@ -180,7 +196,9 @@ impl TriMesh3d {
                 }
                 let j = normals.len();
                 normals.push(normal);
-                let ids = points.map(weld);
+                let tolerances = weld_radii(points);
+                let ids: [_; 3] = core::array::from_fn(|k| weld(points[k], tolerances[k]));
+                ghost_ids.push(ids);
                 for e in 0..3 {
                     if let (Some(u), Some(v)) = (ids[(e + 1) % 3], ids[e]) {
                         halo.entry((u, v)).or_insert_with(Vec::new).push(j);
@@ -188,6 +206,7 @@ impl TriMesh3d {
                 }
             }
         }
+        let mut adjacent = vec![[u32::MAX; 3]; indices.len()];
         edges.sort_unstable();
         for group in edges.chunk_by(|a, b| a.0 == b.0) {
             for &(_, i, e, forward, u, v) in group {
@@ -205,11 +224,12 @@ impl TriMesh3d {
                         continue;
                     }
                     nearest = cos;
+                    adjacent[i][e] = j as u32;
                     edge_angles[i][e] = dihedral(normals[i], normals[j], dir);
                 }
             }
         }
-        normals.truncate(indices.len());
+
         let bvh = Bvh4Tree3d::try_build_sah(leaves)?;
         let accel = Arc::new(qbvh::Accel::build(
             &bvh,
@@ -217,8 +237,15 @@ impl TriMesh3d {
             &indices,
             &normals,
             &edge_angles,
-            &canon,
+            qbvh::VertexFans::build(
+                &indices,
+                canon,
+                &ghost_ids,
+                adjacent,
+                &normals[indices.len()..],
+            ),
         ));
+        normals.truncate(indices.len());
         Ok(Self {
             originals,
             ghosts,
@@ -246,6 +273,12 @@ impl TriMesh3d {
     /// Original input triangle ordinal before degenerate face removal.
     pub fn original_subshape_id(&self, compacted_tri: u32) -> Option<u32> {
         self.originals.get(compacted_tri as usize).copied()
+    }
+    /// Returns the local winding normal and material for a contact's original
+    /// triangle ID (e.g. subshape_b). Removed faces and unknown IDs have no surface.
+    pub fn surface_by_subshape(&self, id: u32) -> Option<(Vec3, u16)> {
+        let index = self.originals.binary_search(&id).ok()?;
+        Some((self.normals[index], self.triangle_material(id)))
     }
     /// Sets one material ID for each original input triangle.
     pub fn with_triangle_materials(mut self, materials: Vec<u16>) -> Result<Self, PhysicsError> {
@@ -314,8 +347,8 @@ impl TriMesh3d {
     pub(crate) fn triangle(&self, i: usize) -> [Vec3; 3] {
         self.indices[i].map(|id| self.vertices[id as usize])
     }
-    /// Checks whether a local-space outward contact normal lies inside the Voronoi cone of
-    /// all triangles sharing the canonical vertex of compacted triangle `tri_idx` corner `corner`.
+    /// Tests the vertex support cone and the normal arcs of convex ridges
+    /// incident on compacted triangle `tri_idx` corner `corner`.
     pub(crate) fn is_in_vertex_cone(
         &self,
         compacted_tri: u32,
@@ -507,9 +540,86 @@ mod tests {
         assert_eq!(m.bvh().leaf_count(), 1);
         assert_eq!(m.bvh().leaves()[0].leaf_id, 0);
         assert_eq!(m.normals(), &[Vec3::Y]);
+        let m = m.with_triangle_materials(vec![7, 31]).unwrap();
+        assert_eq!(m.surface_by_subshape(0), None);
+        assert_eq!(m.surface_by_subshape(1), Some((Vec3::Y, 31)));
+        assert_eq!(m.surface_by_subshape(u32::MAX), None);
         assert!(!m.is_edge_active(0, 3));
         assert!(!m.is_edge_active(usize::MAX, 0));
     }
+    #[test]
+    fn saddle_keeps_ridge_arc_but_rejects_valley_and_ghost_intrusions() {
+        let o = Vec3::ZERO;
+        let ridge = Vec3::Z;
+        let ramp = Vec3::Y - Vec3::Z;
+        for height in [-0.5, 0.5] {
+            let right = Vec3::X + Vec3::Y * height;
+            let left = -Vec3::X + Vec3::Y * height;
+            let v = vec![o, ridge, right, left, ramp];
+            let all =
+                TriMesh3d::try_new(v.clone(), vec![[0, 1, 2], [1, 0, 3], [0, 2, 4], [0, 4, 3]])
+                    .unwrap();
+            let halo = TriMesh3d::try_new_with_ghost_halo(
+                v,
+                vec![[0, 1, 2]],
+                vec![[ridge, o, left], [o, right, ramp], [o, ramp, left]],
+            )
+            .unwrap();
+            for mesh in [all, halo] {
+                assert_eq!(mesh.is_in_vertex_cone(0, 0, Vec3::Y, false), height < 0.);
+                assert_eq!(mesh.is_in_vertex_cone(0, 0, -Vec3::Y, true), height > 0.);
+                assert!(!mesh.is_in_vertex_cone(0, 0, Vec3::X, false));
+                if height < 0. {
+                    use baryx_foundation::{math::Transform3, simd::SimdMode};
+                    let sphere = crate::Shape3d::Sphere(crate::Sphere3d::try_new(0.5).unwrap());
+                    let mut out = Vec::new();
+                    crate::collide_shape_trimesh_3d(
+                        &sphere,
+                        Transform3 {
+                            p: Vec3::Y * 0.49,
+                            ..Transform3::IDENTITY
+                        },
+                        &mesh,
+                        Transform3::IDENTITY,
+                        0.,
+                        SimdMode::Scalar4,
+                        &mut out,
+                    );
+                    assert!(out.iter().any(|m| m.normal.y < -0.9999), "{out:?}");
+                }
+            }
+        }
+        let mesh = TriMesh3d::try_new(vec![o, ridge, Vec3::X], vec![[0, 1, 2]]).unwrap();
+        assert!(mesh.is_in_vertex_cone(0, 0, Vec3::Y, false));
+        let halo = mesh.with_active_halo(vec![[o, ramp, -Vec3::X]]).unwrap();
+        assert!(!halo.is_in_vertex_cone(0, 0, Vec3::Y, false));
+    }
+
+    #[test]
+    fn local_weld_scale_survives_unrelated_detail_and_halos() {
+        let a = Vec3::X * 100.;
+        let b = a + Vec3::Z;
+        let offset = Vec3::X * (100_f32.next_up() - 100.);
+        let other = [b + offset, a + offset, a - Vec3::X];
+        let mut v = vec![
+            a,
+            b,
+            a + Vec3::X,
+            Vec3::ZERO,
+            Vec3::X * 0.01,
+            Vec3::Z * 0.01,
+        ];
+        let mut ids = vec![[0, 1, 2], [3, 4, 5]];
+        let halo = TriMesh3d::try_new_with_ghost_halo(v.clone(), ids.clone(), vec![other]).unwrap();
+        assert_eq!(halo.edge_angles()[0][0], -1);
+        v.extend(other);
+        ids.push([6, 7, 8]);
+        let mesh = TriMesh3d::try_new(v, ids).unwrap();
+        assert_eq!(mesh.edge_angles()[0][0], -1);
+        assert_eq!(mesh.edge_angles()[2][0], -1);
+        assert_eq!(mesh.edge_angles()[1], [0; 3]);
+    }
+
     #[test]
     fn concave_fold_is_inactive_convex_fold_and_boundary_are_active() {
         let v = vec![Vec3::ZERO, Vec3::Z, Vec3::X, Vec3::Y, -Vec3::Y, -Vec3::X];

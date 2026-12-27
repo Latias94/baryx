@@ -102,10 +102,57 @@ pub(super) struct Accel {
     pub packets: Vec<Packet>,
     base: [f32; 3],
     step: [f32; 3],
-    // Runtime CSR vertex-fan index keyed by canonical spatial vertex ID for vertex Voronoi cones.
+    fans: VertexFans,
+}
+
+/// Real and halo corners share one CSR index. Face numbers after the real
+/// prefix refer to non-colliding ghosts and never enter the BVH.
+#[derive(Debug)]
+pub(super) struct VertexFans {
     canon: Vec<u32>,
-    fan_offset: Vec<u32>,
-    fan_tris: Vec<u32>,
+    offsets: Vec<u32>,
+    corners: Vec<u32>,
+    adjacent: Vec<[u32; 3]>,
+    ghost_normals: Vec<Vec3>,
+}
+impl VertexFans {
+    pub fn build(
+        indices: &[[u32; 3]],
+        canon: Vec<u32>,
+        ghosts: &[[Option<u32>; 3]],
+        adjacent: Vec<[u32; 3]>,
+        ghost_normals: &[Vec3],
+    ) -> Self {
+        let mut offsets = vec![0u32; canon.len() + 1];
+        let faces = || {
+            indices
+                .iter()
+                .map(|tri| tri.map(|v| Some(canon[v as usize])))
+                .chain(ghosts.iter().copied())
+        };
+        for v in faces().flatten().flatten() {
+            offsets[v as usize + 1] += 1;
+        }
+        for i in 0..canon.len() {
+            offsets[i + 1] += offsets[i];
+        }
+        let mut cursor = offsets.clone();
+        let mut corners = vec![0; offsets[canon.len()] as usize];
+        for (i, v) in faces().flatten().enumerate() {
+            if let Some(cv) = v {
+                let slot = &mut cursor[cv as usize];
+                corners[*slot as usize] = i as u32;
+                *slot += 1;
+            }
+        }
+        Self {
+            canon,
+            offsets,
+            corners,
+            adjacent,
+            ghost_normals: ghost_normals.to_vec(),
+        }
+    }
 }
 impl Accel {
     pub fn build(
@@ -114,7 +161,7 @@ impl Accel {
         indices: &[[u32; 3]],
         normals: &[Vec3],
         angles: &[[i8; 3]],
-        canon: &[u32],
+        fans: VertexFans,
     ) -> Self {
         let root = tree.root_bounds();
         let base = xyz(root.min);
@@ -127,36 +174,12 @@ impl Accel {
             }
         });
         let n = indices.len().div_ceil(4);
-        let mut counts = vec![0u32; vertices.len()];
-        for &tri in indices {
-            for &v in &tri {
-                counts[canon[v as usize] as usize] += 1;
-            }
-        }
-        let mut fan_offset = Vec::with_capacity(vertices.len() + 1);
-        let mut total = 0u32;
-        for &c in &counts {
-            fan_offset.push(total);
-            total += c;
-        }
-        fan_offset.push(total);
-        let mut cursor = fan_offset.clone();
-        let mut fan_tris = vec![0u32; total as usize];
-        for (tri_idx, &tri) in indices.iter().enumerate() {
-            for &v in &tri {
-                let cv = canon[v as usize] as usize;
-                fan_tris[cursor[cv] as usize] = tri_idx as u32;
-                cursor[cv] += 1;
-            }
-        }
         let mut out = Self {
             base,
             step,
             nodes: Vec::with_capacity(n / 3 + 12),
             packets: Vec::with_capacity(n),
-            canon: canon.to_vec(),
-            fan_offset,
-            fan_tris,
+            fans,
         };
         // Both cached and uncached visits are subsequences of this legacy order.
         let mut level = Vec::with_capacity(n);
@@ -256,34 +279,67 @@ impl Accel {
         let Some(tri_ids) = mesh.indices.get(compacted_tri as usize) else {
             return true;
         };
-        let cv = self.canon[tri_ids[corner] as usize] as usize;
-        let start = self.fan_offset[cv] as usize;
-        let end = self.fan_offset[cv + 1] as usize;
-        for &fan_tri in &self.fan_tris[start..end] {
-            let fan_idx = fan_tri as usize;
-            let f_ids = mesh.indices[fan_idx];
-            let Some(k) = (0..3).find(|&c| self.canon[f_ids[c] as usize] as usize == cv) else {
+        let fans = &self.fans;
+        let i = compacted_tri as usize;
+        let real = mesh.indices.len();
+        // At a saddle the whole fan need not have a supporting plane. A
+        // convex incident ridge still supports its own arc of normals. Test
+        // the actual two normals, not a quantized dihedral or a fan average.
+        for e in [corner, (corner + 2) % 3] {
+            let code = mesh.edge_angles[i][e];
+            let convex = if backside { code < -1 } else { code > 0 };
+            if !convex {
                 continue;
+            }
+            let j = fans.adjacent[i][e] as usize;
+            let a = mesh.normals[i];
+            let b = if j < real {
+                mesh.normals[j]
+            } else {
+                fans.ghost_normals[j - real]
             };
-            let v_center = mesh.vertices[f_ids[k] as usize];
-            let v_next = mesh.vertices[f_ids[(k + 1) % 3] as usize];
-            let v_prev = mesh.vertices[f_ids[(k + 2) % 3] as usize];
-            for e_vec in [v_next - v_center, v_prev - v_center] {
-                let lean = outward_normal.dot(e_vec);
-                if lean > 0.0 && lean * lean > TOL_SQ * e_vec.length_squared() {
+            let axis = a.cross(b).normalize_or_zero();
+            let n = if backside {
+                -outward_normal
+            } else {
+                outward_normal
+            };
+            if axis != Vec3::ZERO
+                && n.dot(axis).abs() <= TOL
+                && n.dot(axis.cross(a)) >= -TOL
+                && n.dot(b.cross(axis)) >= -TOL
+            {
+                return true;
+            }
+        }
+        // Otherwise a true vertex witness must support every incident ray,
+        // including rays contributed only by a neighboring chunk.
+        let cv = fans.canon[tri_ids[corner] as usize] as usize;
+        let start = fans.offsets[cv] as usize;
+        let end = fans.offsets[cv + 1] as usize;
+        for &index in &fans.corners[start..end] {
+            let face = index as usize / 3;
+            let k = index as usize % 3;
+            let v = if face < real {
+                let codes = mesh.edge_angles[face];
+                let normal = if backside {
+                    -mesh.normals[face]
+                } else {
+                    mesh.normals[face]
+                };
+                if (codes[k] == 0 || codes[(k + 2) % 3] == 0) && outward_normal.dot(normal) < -TOL {
                     return false;
                 }
-            }
-            let fan_n = if backside {
-                -mesh.normals[fan_idx]
+                mesh.triangle(face)
             } else {
-                mesh.normals[fan_idx]
+                mesh.ghosts[face - real]
             };
-            let prev_edge = (k + 2) % 3;
-            if (mesh.edge_angles[fan_idx][k] == 0 || mesh.edge_angles[fan_idx][prev_edge] == 0)
-                && outward_normal.dot(fan_n) < -TOL
-            {
-                return false;
+            for other in [(k + 1) % 3, (k + 2) % 3] {
+                let ray = v[other] - v[k];
+                let lean = outward_normal.dot(ray);
+                if lean > 0.0 && lean * lean > TOL_SQ * ray.length_squared() {
+                    return false;
+                }
             }
         }
         true

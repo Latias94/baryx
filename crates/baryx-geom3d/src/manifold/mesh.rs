@@ -10,7 +10,7 @@ use crate::{
 };
 use alloc::vec::Vec;
 use baryx_foundation::{
-    math::{Aabb3, Transform3, Vec3, min_f32},
+    math::{Aabb3, Transform3, Vec3},
     simd::SimdMode,
 };
 
@@ -415,6 +415,7 @@ pub fn visit_oriented_patches_3d_with_options(
 struct ContactCluster {
     normal: Vec3,
     min_sep: f32,
+    normal_key: (u32, u32),
     material: u16,
     points: [ManifoldPoint3d; 32],
     count: u8,
@@ -424,6 +425,7 @@ impl Default for ContactCluster {
         Self {
             normal: Vec3::ZERO,
             min_sep: f32::MAX,
+            normal_key: (u32::MAX, u32::MAX),
             material: 0,
             points: [ManifoldPoint3d::default(); 32],
             count: 0,
@@ -432,14 +434,27 @@ impl Default for ContactCluster {
 }
 impl ContactCluster {
     fn reset(&mut self, m: Manifold3d) {
-        self.normal = m.normal;
-        self.min_sep = m.depth();
+        self.min_sep = f32::MAX;
         self.material = m.subshape_materials[1];
-        self.count = m.point_count;
-        self.points[..self.count as usize].copy_from_slice(m.points());
+        self.count = 0;
+        self.merge(&m);
+    }
+    fn merge(&mut self, m: &Manifold3d) {
+        for &p in m.points() {
+            // Keep the winning witness key even if a later buffer reduction
+            // drops that point in favor of a wider patch.
+            let key = (p.feature_id.0, p.subshape_b);
+            if p.separation < self.min_sep
+                || (p.separation == self.min_sep && key < self.normal_key)
+            {
+                self.min_sep = p.separation;
+                self.normal_key = key;
+                self.normal = m.normal;
+            }
+            self.push_point(p);
+        }
     }
     fn push_point(&mut self, p: ManifoldPoint3d) {
-        self.min_sep = min_f32(self.min_sep, p.separation);
         let c = self.count as usize;
         if c == self.points.len() {
             let kept = reduce_cluster_points(&mut self.points[..c], c, self.normal);
@@ -461,7 +476,8 @@ impl ContactCluster {
                 let a = self.points[i];
                 let b = self.points[best];
                 if a.separation < b.separation
-                    || (a.separation == b.separation && a.feature_id.0 < b.feature_id.0)
+                    || (a.separation == b.separation
+                        && (a.feature_id, a.subshape_b) < (b.feature_id, b.subshape_b))
                 {
                     best = i;
                 }
@@ -573,9 +589,7 @@ pub(super) fn visit_clustered_with_options(
             .iter_mut()
             .find(|c| c.material == m.subshape_materials[1] && c.normal.dot(m.normal) > 0.996)
         {
-            for &point in m.points() {
-                old.push_point(point);
-            }
+            old.merge(&m);
         } else if len < 8 {
             clusters[len].reset(m);
             len += 1;
@@ -938,6 +952,34 @@ mod tests {
             }
             assert_eq!(visit(&mut scratch, &mut cache), expected);
             assert!(scratch.clusters[0].points[31].separation.is_nan());
+        }
+    }
+    #[test]
+    fn deepest_cluster_normal_is_independent_of_visit_order() {
+        let floor = -Vec3::Y;
+        let ramp = Vec3::new(0.08715574, -0.9961947, 0.);
+        assert!(floor.dot(ramp) > 0.996);
+        let patch = |normal, separation, feature, tri| {
+            let mut m = Manifold3d::with_normal(normal);
+            m.point_count = 1;
+            m.points[0].separation = separation;
+            m.points[0].feature_id.0 = feature;
+            m.points[0].subshape_b = tri;
+            m
+        };
+        let rest = patch(floor, -0.001, 3, 7);
+        for other in [
+            patch(ramp, 0.001, 1, 1),
+            patch(ramp, -0.001, 4, 1),
+            patch(ramp, -0.001, 3, 8),
+        ] {
+            for (a, b) in [(rest, other), (other, rest)] {
+                let mut c = ContactCluster::default();
+                c.reset(a);
+                c.merge(&b);
+                assert_eq!(c.finalize(true), rest);
+                assert_eq!(c.finalize(false).normal, floor);
+            }
         }
     }
 }

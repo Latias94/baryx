@@ -7,9 +7,42 @@ use crate::{
 use baryx_foundation::{
     bvh::Ray2d,
     error::PhysicsError::{self, *},
-    math::{Aabb2, Transform2, Vec2},
+    math::{Aabb2, Rot2, Transform2, Vec2},
     simd::SimdMode,
 };
+/// Tests whether a signed parent scale stays diagonal in the rotated child frame.
+/// Like Jolt, this tests shear only (absolute tolerance 1e-6), not minimum size.
+pub fn can_scale_be_rotated(rotation: Rot2, scale: Vec2) -> bool {
+    let shear = (f64::from(scale.y) - f64::from(scale.x))
+        * f64::from(rotation.cos)
+        * f64::from(rotation.sin);
+    crate::submerged::valid_tf(Transform2 {
+        p: Vec2::ZERO,
+        q: rotation,
+    }) && shear.abs() < 1e-6
+}
+
+/// Repairs a compound parent scale for one child rotation. Clamp magnitudes to
+/// Jolt's 1e-6 minimum, then try uniform magnitudes before using X's sign for
+/// both axes. Non-finite scales yield identity. Shape-specific limits still apply.
+pub fn make_scale_valid(rotation: Rot2, scale: Vec2) -> Vec2 {
+    if !scale.is_finite() {
+        return Vec2::ONE;
+    }
+    let sign = Vec2::new(scale.x.signum(), scale.y.signum());
+    let mag = scale.abs().max(Vec2::splat(1e-6));
+    let clamped = Vec2::new(sign.x * mag.x, sign.y * mag.y);
+    if can_scale_be_rotated(rotation, clamped) {
+        return clamped;
+    }
+    let uniform = sign * (((f64::from(mag.x) + f64::from(mag.y)) * 0.5) as f32);
+    if can_scale_be_rotated(rotation, uniform) {
+        uniform
+    } else {
+        Vec2::splat(uniform.x)
+    }
+}
+
 /// Scaled geometry ready for use by ordinary 2D queries. Uniform magnitudes are
 /// required for circular skins. Reflections reverse segment and ghost order and
 /// rebuild polygon normals from the transformed CCW boundary.
@@ -202,5 +235,35 @@ impl ScaledShape2d {
         mode: SimdMode,
     ) -> Option<ShapeCastHit2d> {
         cast_shape_2d(a, ta, d, self.shape(), tb, end, mode)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_compound_scale_in_child_frame() {
+        let diagonal = Rot2::from_radians(core::f32::consts::FRAC_PI_4);
+        let swap = Rot2::from_radians(core::f32::consts::FRAC_PI_2);
+        let s = Vec2::new(-2., 4.);
+        assert!(can_scale_be_rotated(Rot2::IDENTITY, s));
+        assert_eq!(make_scale_valid(swap, s), s);
+        assert!(!can_scale_be_rotated(diagonal, s));
+        assert_eq!(make_scale_valid(diagonal, s), Vec2::splat(-3.));
+        assert_eq!(make_scale_valid(diagonal, s.abs()), Vec2::splat(3.));
+        assert!(can_scale_be_rotated(diagonal, Vec2::new(1., 1.000001)));
+        assert!(!can_scale_be_rotated(diagonal, Vec2::new(1., 1.000004)));
+        assert_eq!(make_scale_valid(diagonal, Vec2::ZERO), Vec2::splat(1e-6));
+        assert!(!can_scale_be_rotated(diagonal, Vec2::splat(f32::NAN)));
+        assert_eq!(
+            make_scale_valid(diagonal, Vec2::splat(f32::INFINITY)),
+            Vec2::ONE
+        );
+        for scale in [s, s.abs(), Vec2::splat(f32::MAX)] {
+            let fixed = make_scale_valid(diagonal, scale);
+            assert!(can_scale_be_rotated(diagonal, fixed));
+            assert_eq!(make_scale_valid(diagonal, fixed), fixed);
+        }
     }
 }

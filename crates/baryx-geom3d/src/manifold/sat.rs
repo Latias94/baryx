@@ -489,23 +489,59 @@ fn box_corners(patch: &mut Manifold3d, face_a: usize, face_b: usize) {
     if patch.point_count != 4 {
         return;
     }
-    let i = (face_a / 2 + 1) % 3;
-    let j = (i + 1) % 3;
-    let mut lo = patch.points[0].local_anchor_a;
-    let mut hi = lo;
-    for p in &patch.points[1..] {
-        lo = lo.min(p.local_anchor_a);
-        hi = hi.max(p.local_anchor_a);
-    }
-    let mid = coords(lo * 0.5 + hi * 0.5);
-    let corners = patch.points.map(|p| {
-        let a = coords(p.local_anchor_a);
-        u8::from(a[i] > mid[i]) | (u8::from(a[j] > mid[j]) << 1)
-    });
-    if corners.iter().fold(0u8, |mask, c| mask | (1 << c)) == 0xf {
-        for (p, c) in patch.points.iter_mut().zip(corners) {
-            p.feature_id = FeatureId3d::new(1, (8 * face_a + face_b) as u8, 0xf0 | c, false);
+    // If the entire A face lies inside B, the four surviving vertices
+    // belong to A. Keep their own domain when callers reverse the pair.
+    let from_a = patch.points.iter().all(|p| {
+        let planes = p.feature_id.0 as u8;
+        if p.feature_id.0 >> 31 == 0 {
+            planes & 0x0f == 0
+        } else {
+            planes & 0xf0 == 0
         }
+    });
+    // The face fixes one vertex bit. The two remaining signs identify the
+    // incident vertex independently of yaw and SAT reference selection.
+    let face = if from_a { face_a } else { face_b };
+    let i = (face / 2 + 1) % 3;
+    let j = (i + 1) % 3;
+    let uv = patch.points.map(|p| {
+        let v = coords(if from_a {
+            p.local_anchor_a
+        } else {
+            p.local_anchor_b
+        });
+        [v[i], v[j]]
+    });
+    let mut corners = uv.map(|[u, v]| u8::from(u > 0.) | (u8::from(v > 0.) << 1));
+    if corners.iter().fold(0u8, |mask, c| mask | (1 << c)) != 0xf {
+        // Clipping may leave multiple witnesses nearest the same B vertex.
+        // Match the whole quad to the four normalized face corners by least
+        // squared distance. Opposite corners have opposite scores, so only
+        // the six choices of the first diagonal need to be considered.
+        let mut best = f32::NEG_INFINITY;
+        for (a, b, c, d) in [
+            (0, 1, 2, 3),
+            (0, 2, 1, 3),
+            (0, 3, 1, 2),
+            (2, 3, 0, 1),
+            (1, 3, 0, 2),
+            (1, 2, 0, 3),
+        ] {
+            let plus = (uv[a][0] - uv[b][0]) + (uv[a][1] - uv[b][1]);
+            let minus = (uv[c][0] - uv[d][0]) - (uv[c][1] - uv[d][1]);
+            let score = abs_f32(plus) + abs_f32(minus);
+            if score > best {
+                best = score;
+                corners[a] = if plus > 0. { 3 } else { 0 };
+                corners[b] = corners[a] ^ 3;
+                corners[c] = if minus > 0. { 1 } else { 2 };
+                corners[d] = corners[c] ^ 3;
+            }
+        }
+    }
+    let domain = if from_a { 0xe0 } else { 0xf0 };
+    for (p, c) in patch.points.iter_mut().zip(corners) {
+        p.feature_id = FeatureId3d::new(1, (8 * face_a + face_b) as u8, domain | c, false);
     }
 }
 

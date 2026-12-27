@@ -257,7 +257,7 @@ fn cap_loops(loops: Vec<Vec<Vec3>>, normal: DVec3, pos: &mut Writer<'_>, neg: &m
             .zip(&depth)
             .filter_map(|(r, &d)| (d == level + 1 && contains(outer, r[0])).then_some(r.as_slice()))
             .collect();
-        holes.sort_by(|a, b| b[0].x.total_cmp(&a[0].x));
+        holes.sort_unstable_by(|a, b| b[0].x.total_cmp(&a[0].x));
         let mut path = outer.clone();
         let mut complete = true;
         for (i, hole) in holes.iter().enumerate() {
