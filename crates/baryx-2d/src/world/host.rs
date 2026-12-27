@@ -580,7 +580,7 @@ impl World2d {
         self.joints
             .get(id.index as usize)
             .filter(|j| j.alive)
-            .map(|j| &j.desc)
+            .map(|j| &j.desc.descriptor)
     }
     /// Return the force and torque limits, or None for a stale handle.
     pub fn joint_break_limits(&self, id: JointId) -> Option<(Option<f32>, Option<f32>)> {
@@ -610,7 +610,7 @@ impl World2d {
         d.validate_limits()?;
         validate_joint_kind(&d.kind)?;
         let j = &mut self.joints[id.index as usize];
-        j.desc = d;
+        j.desc.descriptor = d;
         if motor {
             j.motor_impulse = 0.;
         }
@@ -674,6 +674,9 @@ impl World2d {
         self.shapes[i].tangent_speed = tangent_speed;
         Arc::make_mut(&mut self.shape_revision);
         self.refresh_shape_contacts(id);
+        if self.shapes[i].is_sensor {
+            return Ok(());
+        }
         self.wake_shape_footprint(id.index);
         if body_type == BodyType::Static {
             self.wake_shape_contact_neighbors(id);
@@ -775,6 +778,9 @@ impl World2d {
         self.shapes[i].restitution_combine_rule = restitution_rule;
         Arc::make_mut(&mut self.shape_revision);
         self.refresh_shape_contacts(id);
+        if self.shapes[i].is_sensor {
+            return Ok(());
+        }
         self.wake_shape_footprint(id.index);
         if body_type == BodyType::Static {
             self.wake_shape_contact_neighbors(id);
@@ -1117,10 +1123,9 @@ impl World2d {
     }
     /// Clear all impulses on one joint and wake its endpoints.
     pub fn reset_joint_warm_start(&mut self, id: JointId) -> Res {
-        let desc = *self
-            .breakable_joint_desc(id)
-            .ok_or(PhysicsError::InvalidHandle)?;
+        self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
         let j = &mut self.joints[id.index as usize];
+        let desc = j.desc;
         *j = JointRecord2d {
             alive: true,
             desc,

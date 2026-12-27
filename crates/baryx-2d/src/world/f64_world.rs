@@ -150,7 +150,7 @@ impl World2dF64 {
     #[inline]
     pub fn create_joint(
         &mut self,
-        desc: impl Into<BreakableJointDesc2d>,
+        desc: impl Into<crate::JointOptions2d>,
     ) -> Result<JointId, PhysicsError> {
         self.inner.create_joint(desc)
     }

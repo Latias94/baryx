@@ -105,6 +105,10 @@ impl World2d {
         if !sa.alive
             || !sb.alive
             || a == b
+            || (!sa.is_sensor
+                && !sb.is_sensor
+                && self.body_slots.get(a.index as usize)?.body_type() != BodyType::Dynamic
+                && self.body_slots.get(b.index as usize)?.body_type() != BodyType::Dynamic)
             || ba.disabled
             || bb.disabled
             || ba.quarantined
@@ -266,6 +270,20 @@ impl World2d {
         let mut manifold = boxes::collide(&sa.shape, tf_a, &sb.shape, tf_b, spec);
         if manifold.point_count == 0 {
             return None;
+        }
+        if !is_sensor && self.static_bvh.leaf_count() > 1 {
+            let (moving, tm, tile, ts, m) = if self.body_type(sa.body_id) == Some(BodyType::Static)
+            {
+                (key.shape_b, tf_b, key.shape_a, tf_a, manifold.flip())
+            } else {
+                (key.shape_a, tf_a, key.shape_b, tf_b, manifold)
+            };
+            if (0..m.points().len()).all(|k| {
+                baryx_geom2d::ShapeCastHit2d::from_manifold(&m, k, tm, ts, 0)
+                    .is_some_and(|edge| self.hidden_edge(moving, tm, tile, edge, filter))
+            }) {
+                return None;
+            }
         }
         // Lift contact anchors from shape-local into body-local coordinates so 1:N compound
         // and offset shapes compute exact solver lever arms (`r = q * (anchor_body - local_center)`).

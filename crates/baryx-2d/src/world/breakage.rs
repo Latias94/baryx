@@ -16,7 +16,7 @@ impl World2d {
         d.break_force = force;
         d.break_torque = torque;
         d.validate_limits()?;
-        self.joints[id.index as usize].desc = d;
+        self.joints[id.index as usize].desc.descriptor = d;
         self.wake_body_internal(d.body_a.index as usize);
         self.wake_body_internal(d.body_b.index as usize);
         Ok(())
@@ -28,7 +28,10 @@ impl World2d {
     pub(super) fn collect_breakage(&mut self) {
         self.solver_scratch.visit_reactions(|i, p| {
             let d = self.joints[i as usize].desc;
-            if (d.break_force.is_some_and(|x| p.exceeds_force(x))
+            if (d
+                .break_impulse
+                .is_some_and(|x| p.force_impulse > f64::from(x))
+                || d.break_force.is_some_and(|x| p.exceeds_force(x))
                 || d.break_torque.is_some_and(|x| p.exceeds_torque(x)))
                 && let Some(g) = self.joint_ids.generation_of(i)
             {

@@ -356,7 +356,6 @@ pub(crate) fn prepare_2d_step(
         simd: simd_level,
         h,
         warm_scale,
-        substeps,
     };
     stage.prepare_data(
         graph,

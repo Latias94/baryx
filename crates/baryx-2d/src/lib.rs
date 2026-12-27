@@ -8,7 +8,7 @@
 //! - Use identical fixed inputs for bit-exact replay across supported SIMD backends and
 //!   worker counts. Reuse scratch and snapshot slots for allocation-free steady-state
 //!   stepping, pull-stepping ([WorldStep2d]), capture, restore, and ray casts after warm-up.
-//! - Synchronize queries after editing topology. A ray starting inside a solid or on its
+//! - Direct queries see edits immediately. Synchronize to publish a new query view. A ray starting inside a solid or on its
 //!   boundary returns `t = 0` with `started_inside` set. Read `moved_bodies()` and
 //!   `events()` after each step to update the host incrementally.
 //! - [World2d] always uses `f32`; `World2d::shift_origin` translates the world frame and notifies
@@ -99,7 +99,9 @@ pub use baryx_geom2d::{
     submerged_area_relative_2d,
 };
 pub use body::{BodyDesc2d, BodyMoveRecord2d, ShapeDesc2d};
-pub use joint::{BreakableJointDesc2d, JointDesc2d, JointKind2d, JointSpring2d};
+pub use joint::{
+    BreakableJointDesc2d, JointDesc2d, JointKind2d, JointOptions2d, JointSpring2d, LimitSpring2d,
+};
 pub use world::*;
 
 pub use baryx_core::dim::Dim2f32;

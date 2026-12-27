@@ -323,6 +323,8 @@ fn warmed_bullet_wake_and_replay_do_not_allocate() {
     w.capture_snapshot(&mut snapshot);
     let mut tick = || {
         w.restore_snapshot(&snapshot).unwrap();
+        w.apply_wind_to_body(a, WindDesc2d::new(Vec2::X * 120.01, 0.1, 0.))
+            .unwrap();
         w.step(1. / 60., &InlineScheduler).unwrap();
         assert!(w.body_velocity(b).unwrap().0.x > 59.);
     };

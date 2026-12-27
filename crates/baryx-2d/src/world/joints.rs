@@ -6,7 +6,7 @@ impl World2d {
     /// Creates a 2D constraint joint connecting `desc.body_a` and `desc.body_b`.
     pub fn create_joint(
         &mut self,
-        desc: impl Into<BreakableJointDesc2d>,
+        desc: impl Into<crate::JointOptions2d>,
     ) -> Result<JointId, PhysicsError> {
         let desc = desc.into();
         desc.validate_limits()?;

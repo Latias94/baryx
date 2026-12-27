@@ -32,7 +32,6 @@ pub(crate) fn solve_2d_substep_range(
         simd: prep.simd_level,
         h: prep.h,
         warm_scale: prep.warm_scale,
-        substeps: prep.substeps,
     };
     let joint_proofs = JointStage::verify_proofs(
         graph,

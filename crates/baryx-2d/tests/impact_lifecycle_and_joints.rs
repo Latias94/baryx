@@ -162,6 +162,7 @@ fn kinematic_sweeps_visit_awake_and_sleeping_sensor_pairs() {
             w.step_default(DT).unwrap();
             let events = &w.events().sensors;
             assert_eq!(events.len(), 2, "{sleeping} {sensor}");
+            assert_eq!(w.is_body_awake(b), Some(!sleeping));
             assert_ne!(events[0].entered, events[1].entered);
             assert!(
                 events
@@ -227,7 +228,7 @@ fn static_sensor_edits_discover_parked_overlaps() {
             w.set_body_transform(fixed, at(Vec2::ZERO)).unwrap();
         }
         w.step_default(DT).unwrap();
-        assert_eq!(w.is_body_awake(b), Some(true));
+        assert_eq!(w.is_body_awake(b), Some(false));
         assert!(
             w.events()
                 .sensors
@@ -584,3 +585,6 @@ fn propagation_digest_matches_across_widths_and_all_worker_counts() {
         }
     }
 }
+
+#[path = "impact_lifecycle_and_joints/track_c.rs"]
+mod track_c;

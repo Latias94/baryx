@@ -203,7 +203,16 @@ impl World2d {
             h.push_f32(j.desc.damping_ratio)?;
             h.push_u32(u32::from(j.desc.collide_connected));
             h.push_u64(j.desc.user_data);
-            if j.desc.breakable() {
+            if let Some(sp) = j.desc.limit_spring {
+                h.push_u32(u32::from_le_bytes(*b"LSP2"));
+                h.push_f32(sp.hertz)?;
+                h.push_f32(sp.damping_ratio)?;
+            }
+            if let Some(x) = j.desc.break_impulse {
+                h.push_u32(u32::from_le_bytes(*b"BIM2"));
+                h.push_f32(x)?;
+            }
+            if j.desc.descriptor.breakable() {
                 h.push_u32(u32::from_le_bytes(*b"BRK2"));
                 h.push_u32(j.desc.break_force.unwrap_or(0.).to_bits());
                 h.push_u32(j.desc.break_torque.unwrap_or(0.).to_bits());
