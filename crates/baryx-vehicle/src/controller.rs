@@ -685,7 +685,8 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                     .wrapping_add(i as u64))
                 .is_multiple_of(1 + u64::from(desc.probe_skip_ticks));
                 let w = &mut frame.wheels[i];
-                let (c, ext, patch_v) = probe.sample(&context, d, w, &mut contacts.sweep)?;
+                let hit = probe.locate(&context, d, w, &mut contacts.sweep)?;
+                let (c, ext, patch_v) = Probe::sample(&context, d, w, hit)?;
                 wake |= w.contact_body != previous.wheels[i].contact_body
                     || c.prescribed != Vec3::ZERO
                     || abs_f32(previous.wheels[i].compression - w.compression) > 0.001;
@@ -1044,7 +1045,6 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             }
             Drive::Motorcycle(bike, input) => {
                 bike.drive(&mut self.drivetrain, &mut frame, input, dt)?;
-                bike.balance(world, self.chassis, pose, &mut frame, dt)?;
                 ([1., 1.], input.throttle > 0.)
             }
             Drive::Tracked(tracks, input) => {
@@ -1094,14 +1094,41 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             };
             let mut wake = active;
             let mut patch_vels = [Vec2::ZERO; MAX_WHEELS];
-            for (i, (&d, probe)) in desc.wheels.iter().zip(&contacts.probes).enumerate() {
-                context.wheel_index = i;
-                context.predict = !(tick
+            let predict = |i: usize| {
+                !(tick
                     .wrapping_add(u64::from(self.chassis.index))
                     .wrapping_add(i as u64))
-                .is_multiple_of(1 + u64::from(desc.probe_skip_ticks));
+                .is_multiple_of(1 + u64::from(desc.probe_skip_ticks))
+            };
+            // Steering needs this tick's carriers even on the first landing. Reuse
+            // the witnesses except when steering changes the swept geometry.
+            let mut bike_hits = [None; 2];
+            if let Drive::Motorcycle(bike, _) = drive {
+                for (i, hit) in bike_hits.iter_mut().enumerate() {
+                    context.predict = predict(i);
+                    *hit = contacts.probes[i].locate(
+                        &context,
+                        desc.wheels[i],
+                        &frame.wheels[i],
+                        &mut contacts.sweep,
+                    )?;
+                }
+                bike.balance(&context, frame, bike_hits.map(|hit| hit.map(|h| h.body)))?;
+            }
+            for (i, (&d, probe)) in desc.wheels.iter().zip(&contacts.probes).enumerate() {
+                context.wheel_index = i;
+                context.predict = predict(i);
                 let w = &mut frame.wheels[i];
-                let (mut c, ext, patch_v) = probe.sample(&context, d, w, &mut contacts.sweep)?;
+                let hit = if matches!(drive, Drive::Motorcycle(..))
+                    && (i == 1
+                        || d.probe == crate::WheelProbeMode::Raycast
+                        || w.steer_angle == previous.wheels[i].steer_angle)
+                {
+                    bike_hits[i]
+                } else {
+                    probe.locate(&context, d, w, &mut contacts.sweep)?
+                };
+                let (mut c, ext, patch_v) = Probe::sample(&context, d, w, hit)?;
                 if car_input.is_none() {
                     let axis = self.drivetrain.wheel(i);
                     c.brake = axis.limit;
@@ -1133,7 +1160,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             }
             estimate_bar_loads(desc, frame);
             if let Drive::Motorcycle(bike, _) = drive {
-                let supported = frame.wheels[..2].iter().all(|w| w.suspension_force > 0.);
+                let supported = has_damped_support(query, self.chassis, pose, desc, frame)?;
                 bike.filter(frame, dt, supported);
             }
             let mut scales = [[1.; 2]; crate::desc::MAX_WHEELS];
@@ -1594,6 +1621,36 @@ impl<P: WorldPos3> ChassisAssistLoads<P> {
     }
 }
 
+fn has_damped_support<P: WorldPos3>(
+    world: &World3dCore<P>,
+    chassis: BodyId,
+    pose: BodyPose3d<P>,
+    desc: &VehicleDesc3d,
+    frame: &Frame<P>,
+) -> Result<bool> {
+    let dt = frame.setup.dt;
+    for (i, d) in desc.wheels.iter().enumerate() {
+        let w = frame.wheels[i];
+        let Some(body) = w.contact_body else {
+            continue;
+        };
+        let point = d
+            .force_point
+            .map_or(w.contact_point, |p| pose.p.add_f32(pose.q.rotate(p)));
+        let v = world.try_velocity_at_point(chassis, point)?
+            - world.try_predicted_velocity_at_point(body, w.contact_point, dt)?;
+        let speed = v.dot(w.contact_normal);
+        let c = frame.corners[i];
+        let damper = if speed < 0. { c.bump } else { c.rebound };
+        let load = w.suspension_force - damper * speed;
+        finite(load.is_finite())?;
+        if load > 0. {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn compute_chassis_assists<P: WorldPos3>(
     world: &World3dCore<P>,
     chassis: BodyId,
@@ -1605,29 +1662,7 @@ fn compute_chassis_assists<P: WorldPos3>(
 ) -> Result<(ChassisAssistLoads<P>, bool)> {
     let mass = frame.setup.chassis;
     let dt = frame.setup.dt;
-    let mut air = desc.air_control.enabled;
-    if air {
-        for (i, d) in desc.wheels.iter().enumerate() {
-            let w = frame.wheels[i];
-            let Some(body) = w.contact_body else {
-                continue;
-            };
-            let point = d
-                .force_point
-                .map_or(w.contact_point, |p| pose.p.add_f32(pose.q.rotate(p)));
-            let v = world.try_velocity_at_point(chassis, point)?
-                - world.try_predicted_velocity_at_point(body, w.contact_point, dt)?;
-            let speed = v.dot(w.contact_normal);
-            let c = frame.corners[i];
-            let damper = if speed < 0. { c.bump } else { c.rebound };
-            let load = w.suspension_force - damper * speed;
-            finite(load.is_finite())?;
-            if load > 0. {
-                air = false;
-                break;
-            }
-        }
-    }
+    let air = desc.air_control.enabled && !has_damped_support(world, chassis, pose, desc, frame)?;
     let aero_on = desc.aero.is_enabled();
     let sr_on = desc.self_righting.is_enabled();
     if !aero_on && !sr_on && !air && desc.surface_table.is_none() {

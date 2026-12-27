@@ -6,10 +6,12 @@ use crate::{
     state::*,
 };
 use baryx_3d::{
-    BodyId, BodyType, BodyWrite3d, CommandBuffer3d, PhysicsError, Quat, QueryFilter3d, QueryView3d,
-    ShapeId, Vec3, WorldPos3,
+    BodyPose3d, BodyType, BodyWrite3d, CommandBuffer3d, PhysicsError, Quat, QueryFilter3d,
+    QueryView3d, Shape3d, Vec3, WorldPos3,
 };
 use baryx_core::SensorMode;
+
+pub(super) type Proxy3d<P> = Option<ProxySync<BodyPose3d<P>, Shape3d>>;
 
 impl<P: WorldPos3> CharacterVirtual3d<P> {
     pub(super) fn validate_proxy(&self, query: &QueryView3d<'_, P>) -> Result {
@@ -36,76 +38,84 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         (pos, rotation)
     }
 
-    pub(super) fn emit_proxy_sync(
+    pub(super) fn prepare_proxy_sync(
         &mut self,
         query: &QueryView3d<'_, P>,
-        commands: &mut CommandBuffer3d<P>,
-        sync_shape: bool,
-    ) -> Result {
-        let Some(proxy) = self.proxy else {
-            return Ok(());
-        };
-        let (pos, rot) = Self::proxy_pose_for(self.state, self.rotation);
-        // Avoid waking a stationary proxy or invalidating its contact cache.
-        let current = query
-            .body_transform(proxy)
-            .ok_or(PhysicsError::InvalidHandle)?;
-        let bits = |q: Quat| [q.x, q.y, q.z, q.w].map(f32::to_bits);
-        if !current.p.total_cmp_coords(pos).is_eq() || bits(current.q) != bits(rot) {
-            commands.push(proxy, BodyWrite3d::Pose(pos, rot));
-        }
-        if sync_shape && self.state.proxy_shape_dirty {
-            let target_shape_id = if let Some(sid) = self.proxy_shape {
-                Some(sid)
-            } else {
-                // Probe whether the proxy currently has an attached primary fixture without failing
-                // when callers use a fixture-less proxy body.
-                self.probe_proxy_shape(query, proxy)?
-            };
-            if let Some(sid) = target_shape_id {
-                let shape = self.profiles[self.state.profile.0 as usize].shape.clone();
-                commands.push(
-                    proxy,
-                    BodyWrite3d::SetShape {
-                        shape_id: Some(sid),
-                        shape,
-                    },
-                );
-            }
-            self.state.proxy_shape_dirty = false;
-            self.publish_shared();
-        }
-        Ok(())
-    }
-
-    pub(super) fn probe_proxy_shape(
-        &mut self,
-        query: &QueryView3d<'_, P>,
-        proxy: BodyId,
-    ) -> Result<Option<ShapeId>> {
-        let Some(tf) = query.body_transform(proxy) else {
+        profile: CharacterShapeId,
+    ) -> Result<Proxy3d<P>> {
+        let Some(body) = self.proxy else {
             return Ok(None);
         };
-        let filter = QueryFilter3d {
-            body_types: 1 << (BodyType::Kinematic as u8),
-            sensor_mode: SensorMode::Exclude,
-            ..QueryFilter3d::ALL
+        let current = query
+            .body_transform(body)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        let replacement = if self.state.proxy_shape_dirty || profile != self.state.profile {
+            let shape = &self
+                .profiles
+                .get(profile.0 as usize)
+                .ok_or(PhysicsError::InvalidHandle)?
+                .shape;
+            let target = if let Some(sid) = self.proxy_shape {
+                let mut owned = false;
+                query.visit_shapes(|id, owner, _| owned |= id == sid && owner == body);
+                check(owned)?;
+                Some(sid)
+            } else {
+                // Fixture-less proxies are valid.
+                let filter = QueryFilter3d {
+                    body_types: 1 << (BodyType::Kinematic as u8),
+                    sensor_mode: SensorMode::Exclude,
+                    ..QueryFilter3d::ALL
+                };
+                query.collide_shape_with_collector(
+                    shape,
+                    current,
+                    0.01,
+                    filter,
+                    &mut self.query_scratch.collector,
+                    &mut self.query_scratch.hits,
+                )?;
+                self.query_scratch
+                    .hits
+                    .iter()
+                    .find(|hit| hit.body == body)
+                    .map(|hit| hit.shape)
+            };
+            target.map(|id| (id, shape.clone()))
+        } else {
+            None
         };
-        let probe_shape = &self.profiles[self.state.profile.0 as usize].shape;
-        query.collide_shape_with_collector(
-            probe_shape,
-            tf,
-            0.01,
-            filter,
-            &mut self.query_scratch.collector,
-            &mut self.query_scratch.hits,
-        )?;
-        Ok(self
-            .query_scratch
-            .hits
-            .iter()
-            .find(|hit| hit.body == proxy)
-            .map(|hit| hit.shape))
+        Ok(Some(ProxySync {
+            body,
+            current,
+            replacement,
+        }))
+    }
+
+    pub(super) fn emit_proxy_sync(&mut self, proxy: Proxy3d<P>, commands: &mut CommandBuffer3d<P>) {
+        let Some(ProxySync {
+            body,
+            current,
+            replacement,
+        }) = proxy
+        else {
+            return;
+        };
+        let (pos, rot) = Self::proxy_pose_for(self.state, self.rotation);
+        let bits = |q: Quat| [q.x, q.y, q.z, q.w].map(f32::to_bits);
+        if !current.p.total_cmp_coords(pos).is_eq() || bits(current.q) != bits(rot) {
+            commands.push(body, BodyWrite3d::Pose(pos, rot));
+        }
+        if let Some((sid, shape)) = replacement {
+            commands.push(
+                body,
+                BodyWrite3d::SetShape {
+                    shape_id: Some(sid),
+                    shape,
+                },
+            );
+        }
+        self.state.proxy_shape_dirty = false;
     }
 
     /// Queues the current pose (`BodyWrite3d::Pose`) and any pending shape change (`BodyWrite3d::SetShape`)
@@ -117,7 +127,10 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
     ) -> Result {
         self.validate_proxy(query)?;
         self.sync_from_shared();
-        self.emit_proxy_sync(query, commands, true)
+        let proxy = self.prepare_proxy_sync(query, self.state.profile)?;
+        self.emit_proxy_sync(proxy, commands);
+        self.publish_shared();
+        Ok(())
     }
 
     /// Refreshes the cached support velocity using the platform's instantaneous velocity plus conveyor tangent speed.
@@ -349,17 +362,11 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             peers,
             self.peer_id,
         );
-        let state = motion::step(
-            cfg,
-            state,
-            &mut self.active_contacts,
-            dt,
-            gravity,
-            settings,
-            &mut scene,
-            listener,
-            &mut self.scratch,
-        )?;
+        let state = self.scratch.stage_contacts(|pending, scratch| {
+            motion::step(
+                cfg, state, pending, dt, gravity, settings, &mut scene, listener, scratch,
+            )
+        })?;
         let rotation = scene.rotation;
         Ok((state, rotation))
     }
@@ -371,6 +378,8 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         query: &QueryView3d<'_, P>,
         commands: &mut CommandBuffer3d<P>,
     ) -> Result {
+        let proxy = self.prepare_proxy_sync(query, state.profile)?;
+        self.scratch.commit_contacts(&mut self.active_contacts);
         for push in &self.scratch.pushes {
             commands.push(
                 push.body,
@@ -382,7 +391,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         }
         self.rotation = rotation;
         self.state = state;
-        self.emit_proxy_sync(query, commands, true)?;
+        self.emit_proxy_sync(proxy, commands);
         self.publish_shared();
         Ok(())
     }

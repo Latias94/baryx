@@ -344,6 +344,24 @@ pub(crate) struct Scratch<V: Vector, P> {
     pub(crate) pushes: Vec<Push<V, P>>,
 }
 
+impl<V: Vector, P> Scratch<V, P> {
+    // Shape swaps and motion solves share one staging buffer and never nest.
+    // A failed solve or follow-up query leaves the published contacts intact.
+    pub(crate) fn stage_contacts<T>(
+        &mut self,
+        solve: impl FnOnce(&mut ActiveContacts<V, P>, &mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let mut pending = core::mem::replace(&mut self.temp_active, ActiveContacts::empty());
+        let result = solve(&mut pending, self);
+        self.temp_active = pending;
+        result
+    }
+
+    pub(crate) fn commit_contacts(&mut self, active: &mut ActiveContacts<V, P>) {
+        core::mem::swap(active, &mut self.temp_active);
+    }
+}
+
 impl<V: Vector, P> Default for Scratch<V, P> {
     fn default() -> Self {
         Self {

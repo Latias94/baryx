@@ -22,9 +22,8 @@ pub(crate) fn swap_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
     finite(max_penetration_depth.is_finite())?;
     check(max_penetration_depth >= 0.)?;
     scratch.ignored_contacts.clear();
-    let mut temp_active = core::mem::replace(&mut scratch.temp_active, ActiveContacts::empty());
-    temp_active.clear();
-    let res = (|| -> Result<Option<Runtime<V, P>>> {
+    scratch.stage_contacts(|temp_active, scratch| {
+        temp_active.clear();
         let exceeded = gather_contacts(
             cfg,
             candidate.position,
@@ -35,7 +34,7 @@ pub(crate) fn swap_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
             scene,
             listener,
             scratch,
-            &mut temp_active,
+            temp_active,
         )?;
         if scratch.reduced.iter().any(|hit| {
             !hit.contact.is_sensor
@@ -60,7 +59,7 @@ pub(crate) fn swap_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
             scene,
             scratch,
             None,
-            &mut temp_active,
+            temp_active,
         );
         candidate.max_hits_exceeded = exceeded;
         if old_ground.is_none_or(|old| candidate.support.is_none_or(|new| old.body != new.body))
@@ -73,12 +72,10 @@ pub(crate) fn swap_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
         let Some(active) = active else {
             return Ok(None);
         };
-        core::mem::swap(active, &mut temp_active);
+        core::mem::swap(active, temp_active);
 
         Ok(Some(candidate))
-    })();
-    scratch.temp_active = temp_active;
-    res
+    })
 }
 
 /// Fills a fixed-size stack buffer with deterministic candidate clearance offsets within

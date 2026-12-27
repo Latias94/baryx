@@ -9,11 +9,10 @@ use crate::{
     motion::{self, StepMotion},
     state::*,
 };
-use baryx_2d::{QueryFilter2d, QueryView2d, World2d};
+use baryx_2d::{QueryFilter2d, QueryView2d, ShapeDesc2d, World2d};
 use baryx_core::{SensorMode, solver_sets::BodyType};
 use baryx_foundation::{
     error::PhysicsError,
-    id::{BodyId, ShapeId},
     math::{Rot2, Transform2, Vec2},
 };
 #[cfg(feature = "f64-world")]
@@ -21,6 +20,8 @@ use {
     baryx_2d::World2dF64,
     baryx_foundation::math::{DVec2, WorldTransform2F64},
 };
+
+pub(super) type Proxy2d<T> = Option<ProxySync<T, ShapeDesc2d>>;
 
 macro_rules! controller2d_update {
     ($controller:ident, $scene:ident, $vel_view:ident, $world:ty, $point:ty, $transform:ident) => {
@@ -54,63 +55,83 @@ macro_rules! controller2d_update {
                 (pos, rotation)
             }
 
-            pub(super) fn probe_proxy_shape(
+            pub(super) fn prepare_proxy_sync(
                 &mut self,
                 query: &QueryView2d<'_, $world>,
-                proxy: BodyId,
-            ) -> Result<Option<ShapeId>> {
-                let Some(tf) = query.body_transform(proxy) else {
+                profile: CharacterShapeId,
+            ) -> Result<Proxy2d<$transform>> {
+                let Some(body) = self.proxy else {
                     return Ok(None);
                 };
-                let filter = QueryFilter2d {
-                    body_types: 1 << (BodyType::Kinematic as u8),
-                    sensor_mode: SensorMode::Exclude,
-                    ..QueryFilter2d::ALL
-                };
-                let probe_shape = &self.profiles[self.state.profile.0 as usize].shape;
-                query.collide_shape(
-                    probe_shape,
-                    $transform { p: tf.p, q: tf.q },
-                    0.01,
-                    filter,
-                    &mut self.query_scratch.hits,
-                )?;
-                Ok(self
-                    .query_scratch
-                    .hits
-                    .iter()
-                    .find(|hit| hit.body == proxy)
-                    .map(|hit| hit.shape))
+                let current = query
+                    .body_transform(body)
+                    .ok_or(PhysicsError::InvalidHandle)?;
+                let mut replacement = None;
+                if self.state.proxy_shape_dirty || profile != self.state.profile {
+                    let shape = &self
+                        .profiles
+                        .get(profile.0 as usize)
+                        .ok_or(PhysicsError::InvalidHandle)?
+                        .shape;
+                    let target = if let Some(sid) = self.proxy_shape {
+                        Some(sid)
+                    } else {
+                        let filter = QueryFilter2d {
+                            body_types: 1 << (BodyType::Kinematic as u8),
+                            sensor_mode: SensorMode::Exclude,
+                            ..QueryFilter2d::ALL
+                        };
+                        query.collide_shape(
+                            shape,
+                            current,
+                            0.01,
+                            filter,
+                            &mut self.query_scratch.hits,
+                        )?;
+                        self.query_scratch
+                            .hits
+                            .iter()
+                            .find(|hit| hit.body == body)
+                            .map(|hit| hit.shape)
+                    };
+                    if let Some(sid) = target {
+                        let mut desc = query.shape(sid).ok_or(PhysicsError::InvalidHandle)?;
+                        desc.shape = shape.clone();
+                        super::controller::validate_proxy_shape(query, body, sid, &desc)?;
+                        replacement = Some((sid, desc));
+                    }
+                }
+                Ok(Some(ProxySync {
+                    body,
+                    current,
+                    replacement,
+                }))
             }
 
             pub(super) fn emit_proxy_sync(
                 &mut self,
-                query: &QueryView2d<'_, $world>,
+                proxy: Proxy2d<$transform>,
                 commands: &mut impl CharacterCommands2d<$point>,
-                sync_shape: bool,
-            ) -> Result {
-                let Some(proxy) = self.proxy else {
-                    return Ok(());
+            ) {
+                let Some(ProxySync {
+                    body,
+                    current,
+                    replacement,
+                }) = proxy
+                else {
+                    return;
                 };
                 let (pos, rot) = Self::proxy_pose_for(self.state, self.rotation);
-                // Always emit Pose (not Target!) for 2D/3D InnerBody parity (P0-7).
-                commands.push_proxy_pose(proxy, pos, rot);
-                if sync_shape && self.state.proxy_shape_dirty {
-                    let target_shape_id = if let Some(sid) = self.proxy_shape {
-                        Some(sid)
-                    } else {
-                        self.probe_proxy_shape(query, proxy)?
-                    };
-                    if let Some(sid) = target_shape_id
-                        && let Some(mut desc) = query.shape(sid)
-                    {
-                        desc.shape = self.profiles[self.state.profile.0 as usize].shape.clone();
-                        commands.push_proxy_shape(proxy, sid, desc);
-                    }
-                    self.state.proxy_shape_dirty = false;
-                    self.publish_shared();
+                let bits = |q: Rot2| [q.cos, q.sin].map(f32::to_bits);
+                if !Position::total_cmp_coords(current.p, pos).is_eq()
+                    || bits(current.q) != bits(rot)
+                {
+                    commands.push_proxy_pose(body, pos, rot);
                 }
-                Ok(())
+                if let Some((sid, desc)) = replacement {
+                    commands.push_proxy_shape(body, sid, desc);
+                }
+                self.state.proxy_shape_dirty = false;
             }
 
             /// Queues the current inner-body pose (`Pose`) and any pending shape change (`SetShape`)
@@ -122,7 +143,10 @@ macro_rules! controller2d_update {
             ) -> Result {
                 self.validate_proxy(query)?;
                 self.sync_from_shared();
-                self.emit_proxy_sync(query, commands, true)
+                let proxy = self.prepare_proxy_sync(query, self.state.profile)?;
+                self.emit_proxy_sync(proxy, commands);
+                self.publish_shared();
+                Ok(())
             }
 
             /// Refreshes the cached support point velocity plus conveyor tangent speed from this query epoch.
@@ -316,6 +340,7 @@ macro_rules! controller2d_update {
                 validate_peers_2d(peers)?;
                 self.sync_from_shared();
                 let cfg = self.state.tuning(self.static_cfg);
+                let proxy = self.prepare_proxy_sync(query, self.state.profile)?;
                 self.next_passages.clone_from(&self.passages);
                 let mut scene = bind_scene!(
                     self,
@@ -327,18 +352,14 @@ macro_rules! controller2d_update {
                     next_passages,
                     peers
                 );
-                let state = motion::step(
-                    cfg,
-                    self.state,
-                    &mut self.active_contacts,
-                    dt,
-                    gravity,
-                    settings,
-                    &mut scene,
-                    listener,
-                    &mut self.scratch,
-                )?;
+                let state = self.scratch.stage_contacts(|pending, scratch| {
+                    motion::step(
+                        cfg, self.state, pending, dt, gravity, settings, &mut scene, listener,
+                        scratch,
+                    )
+                })?;
                 let ignored = scene.retained_drop_through(state.position, dt)?;
+                self.scratch.commit_contacts(&mut self.active_contacts);
                 self.rotation = scene.rotation;
                 for push in &self.scratch.pushes {
                     commands.push_impulse_at_point(push.body, push.impulse, push.point);
@@ -346,7 +367,7 @@ macro_rules! controller2d_update {
                 self.state = state;
                 self.ignored_surface = ignored;
                 core::mem::swap(&mut self.passages, &mut self.next_passages);
-                self.emit_proxy_sync(query, commands, true)?;
+                self.emit_proxy_sync(proxy, commands);
                 self.publish_shared();
                 Ok(())
             }

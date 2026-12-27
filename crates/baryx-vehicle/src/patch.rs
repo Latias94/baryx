@@ -46,13 +46,13 @@ pub(crate) struct ProbeContext<'a, P: WorldPos3> {
 }
 
 #[derive(Clone, Copy)]
-struct Hit<P> {
+pub(crate) struct Hit<P> {
     shape_id: ShapeId,
     subshape_id: u32,
     friction: f32,
     point: P,
     normal: Vec3,
-    body: BodyId,
+    pub body: BodyId,
     length: f32,
 }
 
@@ -62,6 +62,10 @@ fn cylinder_support(wheel: WheelDesc3d, axle: Vec3, normal: Vec3) -> f32 {
     (wheel.radius - bevel) * axle.cross(normal).length()
         + (0.5 * wheel.width - bevel) * abs_f32(axle.dot(normal))
         + bevel
+}
+
+fn steering_orientation(chassis: Quat, desc: WheelDesc3d, angle: f32) -> Quat {
+    chassis * Quat::from_axis_angle(desc.steering_axis, angle) * desc.orientation
 }
 
 impl Probe {
@@ -275,33 +279,24 @@ impl Probe {
         }
     }
 
-    pub fn sample<P: WorldPos3>(
+    pub fn locate<P: WorldPos3>(
         &self,
         context: &ProbeContext<'_, P>,
         desc: WheelDesc3d,
-        wheel: &mut WheelState3d<P>,
+        wheel: &WheelState3d<P>,
         scratch: &mut ShapeCastScratch3d,
-    ) -> Result<(Corner, CornerExt, Vec2)> {
+    ) -> Result<Option<Hit<P>>> {
         let world = context.world;
         let pose = context.pose;
         let old = *wheel;
         let suspension = desc.suspension;
-        *wheel = WheelState3d {
-            was_grounded: old.grounded,
-            was_slipping: crate::feedback::slipping(&old),
-            was_bottomed: crate::feedback::bottomed(&old, desc),
-            material_id: if old.grounded { old.material_id } else { 0 },
-            effect_id: if old.grounded { old.effect_id } else { 0 },
-            suspension_length: suspension.max_length,
-            angular_velocity: old.angular_velocity,
-            spin_angle: old.spin_angle,
-            steer_angle: old.steer_angle,
-            ..Default::default()
-        };
         let up = pose.q.rotate(-desc.suspension_direction);
-        let steered = pose.q
-            * Quat::from_axis_angle(desc.steering_axis, wheel.steer_angle)
-            * desc.orientation;
+        // A centerline ray has no axle-dependent geometry.
+        let steered = if self.shape.is_some() {
+            steering_orientation(pose.q, desc, wheel.steer_angle)
+        } else {
+            pose.q
+        };
         let mount = BodyPose3d::new(pose.p.add_f32(pose.q.rotate(desc.mount)), steered);
         let predicted = if context.predict
             && let (Some(body), Some(shape_id)) = (old.contact_body, old.shape_id)
@@ -331,15 +326,39 @@ impl Probe {
         } else {
             None
         };
-        let hit = match predicted {
-            Some(h) => h,
-            None => {
-                let Some(h) = self.sweep(context, mount, up, desc, scratch)? else {
-                    return Ok((Corner::default(), CornerExt::default(), Vec2::ZERO));
-                };
-                h
-            }
+        match predicted {
+            Some(hit) => Ok(Some(hit)),
+            None => self.sweep(context, mount, up, desc, scratch),
+        }
+    }
+
+    pub fn sample<P: WorldPos3>(
+        context: &ProbeContext<'_, P>,
+        desc: WheelDesc3d,
+        wheel: &mut WheelState3d<P>,
+        hit: Option<Hit<P>>,
+    ) -> Result<(Corner, CornerExt, Vec2)> {
+        let world = context.world;
+        let pose = context.pose;
+        let old = *wheel;
+        let suspension = desc.suspension;
+        *wheel = WheelState3d {
+            was_grounded: old.grounded,
+            was_slipping: crate::feedback::slipping(&old),
+            was_bottomed: crate::feedback::bottomed(&old, desc),
+            material_id: if old.grounded { old.material_id } else { 0 },
+            effect_id: if old.grounded { old.effect_id } else { 0 },
+            suspension_length: suspension.max_length,
+            angular_velocity: old.angular_velocity,
+            spin_angle: old.spin_angle,
+            steer_angle: old.steer_angle,
+            ..Default::default()
         };
+        let Some(hit) = hit else {
+            return Ok((Corner::default(), CornerExt::default(), Vec2::ZERO));
+        };
+        let up = pose.q.rotate(-desc.suspension_direction);
+        let steered = steering_orientation(pose.q, desc, wheel.steer_angle);
         let normal = hit.normal.normalize_or_zero();
         let heading = steered.rotate(Vec3::Z);
         let mut forward = steered.rotate(Vec3::X).cross(normal).normalize_or_zero();

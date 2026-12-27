@@ -187,6 +187,7 @@ pub struct CharacterImpulse2d<P = Vec2> {
 /// `sync_inner_body`.
 pub struct CharacterCommandBuffer2d<P = Vec2> {
     impulses: Vec<CharacterImpulse2d<P>>,
+    staged_velocities: Vec<(BodyId, Vec2, f32)>,
     poses: Vec<(BodyId, P, Rot2)>,
     shape_updates: Vec<(BodyId, ShapeId, ShapeDesc2d)>,
 }
@@ -202,6 +203,7 @@ impl<P> CharacterCommandBuffer2d<P> {
     pub const fn new() -> Self {
         Self {
             impulses: Vec::new(),
+            staged_velocities: Vec::new(),
             poses: Vec::new(),
             shape_updates: Vec::new(),
         }
@@ -212,7 +214,7 @@ impl<P> CharacterCommandBuffer2d<P> {
         &self.impulses
     }
 
-    /// Returns queued inner-body pose teleports in emission order.
+    /// Returns queued inner-body poses in emission order.
     pub fn poses(&self) -> &[(BodyId, P, Rot2)] {
         &self.poses
     }
@@ -225,6 +227,7 @@ impl<P> CharacterCommandBuffer2d<P> {
     /// Clears submitted or abandoned commands without releasing their storage.
     pub fn clear(&mut self) {
         self.impulses.clear();
+        self.staged_velocities.clear();
         self.poses.clear();
         self.shape_updates.clear();
     }

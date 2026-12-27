@@ -120,10 +120,14 @@ macro_rules! controller2d_actions {
                 query: &QueryView2d<'_, $world>,
                 commands: &mut impl CharacterCommands2d<$point>,
             ) -> Result<bool> {
+                self.validate_proxy(query)?;
+                self.sync_from_shared();
+                let proxy = self.prepare_proxy_sync(query, id)?;
                 let swapped =
                     self.set_shape_with_tolerance(id, max_penetration_depth, dt, query)?;
                 if swapped {
-                    self.emit_proxy_sync(query, commands, true)?;
+                    self.emit_proxy_sync(proxy, commands);
+                    self.publish_shared();
                 }
                 Ok(swapped)
             }

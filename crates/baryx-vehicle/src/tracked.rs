@@ -13,6 +13,37 @@ use baryx_foundation::{
     math::{abs_f32, max_f32},
 };
 
+// Sum in roadwheel order, including both raw limits and the belt-space
+// coefficients used by the shared spin row. Only resolved wheels contribute.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TrackBank {
+    pub inertia: f32,
+    braking: f32,
+    drag: f32,
+}
+impl TrackBank {
+    pub fn resolve(wheels: &[WheelDesc3d]) -> Result<Self> {
+        let mut bank = Self::default();
+        let mut inertia = 0.;
+        let mut torque = 0.;
+        for w in wheels {
+            inertia += w.inertia;
+            torque += w.brake_torque;
+            let r2 = w.radius * w.radius;
+            bank.inertia += w.inertia / r2;
+            bank.braking += w.brake_torque / w.radius;
+            bank.drag += w.angular_damping * w.inertia / r2;
+        }
+        finite(
+            [inertia, torque, bank.inertia, bank.braking, bank.drag]
+                .into_iter()
+                .all(f32::is_finite),
+        )?;
+        positive(&[bank.inertia])?;
+        Ok(bank)
+    }
+}
+
 /// Two parallel banks of equally spaced, independently suspended roadwheels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrackedVehicleDesc3d {
@@ -94,10 +125,6 @@ impl TrackedVehicleDesc3d {
         ])?;
         nonnegative(&[self.drive_torque, self.lateral_grip])?;
         require(self.lateral_grip <= 1.0)?;
-        finite(
-            (self.roadwheel.brake_torque * n as f32).is_finite()
-                && (self.roadwheel.inertia * n as f32).is_finite(),
-        )?;
         let mut wheels = Vec::with_capacity(n * 2);
         for side in [-0.5, 0.5] {
             for i in 0..n {
@@ -109,6 +136,9 @@ impl TrackedVehicleDesc3d {
                 wheel.steer = false;
                 wheels.push(wheel);
             }
+        }
+        for bank in wheels.chunks_exact(n) {
+            TrackBank::resolve(bank)?;
         }
         let mut desc = VehicleDesc3d::new(wheels);
         desc.probe_filter = self.probe_filter;
@@ -162,14 +192,8 @@ impl TrackedVehicleDesc3d {
             } else {
                 frame.setup.belt_right
             };
-            let mut drag = 0.;
-            let mut braking = 0.;
-            for i in start..start + n {
-                let w = self.wheels[i].unwrap_or(self.roadwheel);
-                drag += w.angular_damping * w.inertia / (w.radius * w.radius);
-                braking += w.brake_torque / w.radius;
-            }
-            let speed = speed / (1. + dt * drag / drive.wheel(start).inertia);
+            let bank = drive.banks[start / n];
+            let speed = speed / (1. + dt * bank.drag / bank.inertia);
             drive.motor(
                 start,
                 speed,
@@ -177,7 +201,7 @@ impl TrackedVehicleDesc3d {
                     / (self.roadwheel.radius
                         * (1. + 0.4 * max_f32(0., -input.left_drive * input.right_drive))),
                 self.max_angular_velocity * self.roadwheel.radius,
-                braking * brake,
+                bank.braking * brake,
                 dt,
             )?;
         }

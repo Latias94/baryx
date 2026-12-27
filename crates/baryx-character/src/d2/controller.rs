@@ -9,13 +9,13 @@ use crate::{
     state::*,
 };
 use alloc::{sync::Arc, vec, vec::Vec};
-use baryx_2d::{BackFaceMode2d, QueryFilter2d, World2d, geom::Shape2d};
-use baryx_core::extension::WorldExtension;
+use baryx_2d::{BackFaceMode2d, QueryFilter2d, ShapeDesc2d, World2d, geom::Shape2d};
+use baryx_core::{extension::WorldExtension, solver_sets::BodyType};
 use baryx_foundation::{
     error::PhysicsError,
     hash::CanonicalHasher,
     id::{BodyId, ShapeId},
-    math::{Rot2, Transform2, Vec2},
+    math::{Rot2, Transform2, Vec2, flush_subnormal_f32},
 };
 #[cfg(feature = "f64-world")]
 use {
@@ -23,8 +23,105 @@ use {
     baryx_foundation::math::{DVec2, WorldTransform2F64},
 };
 
+fn validate_body(world: &World2d, id: BodyId, kind: BodyType) -> Result {
+    let actual = world.body_type(id).ok_or(PhysicsError::InvalidHandle)?;
+    check(actual == kind && world.is_body_enabled(id) == Some(true))
+}
+
+// Mirrors World2d::prepare_shape for a kinematic fixture. Such replacements
+// never recompute dynamic mass, so successive edits cannot invalidate a pose
+// or an impulse preflight. The world exposes ownership through visit_shapes.
+pub(super) fn validate_proxy_shape(
+    world: &World2d,
+    body: BodyId,
+    sid: ShapeId,
+    desc: &ShapeDesc2d,
+) -> Result {
+    validate_body(world, body, BodyType::Kinematic)?;
+    let mut owner = None;
+    world.visit_shapes(|id, body, _| {
+        if id == sid {
+            owner = Some(body);
+        }
+    });
+    check(owner.ok_or(PhysicsError::InvalidHandle)? == body)?;
+    desc.shape.validate()?;
+    let local = desc.local_transform;
+    let q = validate_rotation(local.q)?;
+    finite(
+        local.p.is_finite()
+            && [
+                desc.density,
+                desc.friction,
+                desc.restitution,
+                desc.rolling_resistance,
+                desc.tangent_speed,
+            ]
+            .into_iter()
+            .all(f32::is_finite),
+    )?;
+    check(
+        desc.density >= 0.
+            && desc.friction >= 0.
+            && (0. ..=1.).contains(&desc.restitution)
+            && desc.rolling_resistance >= 0.,
+    )?;
+    let tf = world
+        .body_transform(body)
+        .ok_or(PhysicsError::InvalidHandle)?;
+    let bounds = desc.shape.compute_aabb(Transform2 {
+        p: tf.p + tf.q.rotate(local.p),
+        q: tf.q * q,
+    });
+    finite(bounds.min.is_finite() && bounds.max.is_finite())
+}
+
+impl<P> CharacterCommandBuffer2d<P> {
+    fn preflight(&mut self, world: &World2d, origin: P) -> Result
+    where
+        P: Position<Vec2>,
+    {
+        for (body, sid, desc) in &self.shape_updates {
+            validate_proxy_shape(world, *body, *sid, desc)?;
+        }
+        for &(body, pos, rot) in &self.poses {
+            validate_body(world, body, BodyType::Kinematic)?;
+            finite(pos.finite() && pos.difference(origin).is_finite())?;
+            validate_rotation(rot)?;
+        }
+        // Mirror apply_impulse_at_point in local f32 coordinates, including the
+        // velocity rounding between consecutive pushes on the same dynamic body.
+        self.staged_velocities.clear();
+        for push in &self.impulses {
+            let id = push.body;
+            validate_body(world, id, BodyType::Dynamic)?;
+            let point = push.point.difference(origin);
+            let impulse = push.impulse;
+            finite(push.point.finite() && point.is_finite() && impulse.is_finite())?;
+            let (center, inv_mass, inv_inertia) = world
+                .body_mobility_world(id)
+                .ok_or(PhysicsError::InvalidHandle)?;
+            let (v, w) = self
+                .staged_velocities
+                .iter()
+                .rev()
+                .find(|entry| entry.0 == id)
+                .map(|&(_, v, w)| (v, w))
+                .or_else(|| world.body_velocity(id))
+                .ok_or(PhysicsError::InvalidHandle)?;
+            let r = point - center;
+            let w = w + (r.x * impulse.y - r.y * impulse.x) * inv_inertia;
+            let v = v + impulse * inv_mass.x;
+            finite(v.is_finite() && w.is_finite())?;
+            self.staged_velocities
+                .push((id, v.flush_subnormal(), flush_subnormal_f32(w)));
+        }
+        Ok(())
+    }
+}
+
 macro_rules! controller2d_core {
-    ($controller:ident, $world:ty, $point:ty, $transform:ident, $local:expr, $id:expr, $doc:literal) => {
+    ($controller:ident, $world:ty, $point:ty, $transform:ident, $sync:ident, $origin:expr, $local:expr, $id:expr, $doc:literal) => {
         #[doc = $doc]
         /// Use an up axis for a platformer or a zero up vector and zero gravity for top-down sliding.
         /// For an optional kinematic proxy, both [`CharacterCommandBuffer2d`] and [`CommandBuffer2d`](baryx_2d::CommandBuffer2d)
@@ -531,31 +628,20 @@ macro_rules! controller2d_core {
         }
 
         impl CharacterCommandBuffer2d<$point> {
-            /// Applies inner-body shape updates, pose teleports, and off-center point impulses
-            /// in order, consuming the stream on success.
+            /// Applies validated kinematic fixture and pose writes followed by dynamic
+            /// point impulses. On error the world and pending commands are unchanged.
             pub fn apply(&mut self, world: &mut $world) -> Result {
-                if self
-                    .impulses
-                    .iter()
-                    .any(|push| world.body_transform(push.body).is_none())
-                    || self
-                        .poses
-                        .iter()
-                        .any(|&(body, _, _)| world.body_transform(body).is_none())
-                    || self.shape_updates.iter().any(|(body, sid, _)| {
-                        world.body_transform(*body).is_none() || world.shape(*sid).is_none()
-                    })
-                {
-                    return Err(PhysicsError::InvalidHandle);
-                }
+                self.preflight(world, ($origin)(world))?;
                 for (_, sid, desc) in &self.shape_updates {
                     world.replace_shape(*sid, desc.clone())?;
                 }
                 for &(body, pos, rot) in &self.poses {
-                    world.set_body_transform(body, $transform { p: pos, q: rot })?;
+                    // A kinematic proxy has zero local COM. Ordinary pose sync
+                    // preserves contact history and never creates target velocity.
+                    world.$sync(body, $transform { p: pos, q: rot }, false)?;
                 }
-                for push in &self.impulses {
-                    world.apply_impulse_at_point(push.body, push.impulse, push.point)?;
+                for &(body, v, w) in &self.staged_velocities {
+                    world.set_body_velocity(body, v, w)?;
                 }
                 self.clear();
                 Ok(())
@@ -569,6 +655,8 @@ controller2d_core!(
     World2d,
     Vec2,
     Transform2,
+    sync_body_transform,
+    |_: &World2d| Vec2::ZERO,
     true,
     b"CH2D",
     "Query-driven kinematic controller for a 32-bit 2D world."
@@ -580,6 +668,8 @@ controller2d_core!(
     World2dF64,
     DVec2,
     WorldTransform2F64,
+    sync_body_transform_f64,
+    World2dF64::origin,
     false,
     b"CH2W",
     "Query-driven 2D controller with authoritative 64-bit positions and 32-bit local motion."

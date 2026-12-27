@@ -169,12 +169,11 @@ impl MotorcycleDesc3d {
 
     pub(crate) fn balance<P: WorldPos3>(
         &self,
-        world: &World3dCore<P>,
-        chassis: BodyId,
-        pose: BodyPose3d<P>,
+        context: &crate::patch::ProbeContext<'_, P>,
         frame: &mut Frame<P>,
-        dt: f32,
+        supports: [Option<BodyId>; 2],
     ) -> Result {
+        let (world, chassis, pose, dt) = (context.world, context.chassis, context.pose, context.dt);
         let Controls::Motorcycle(input, lean) = &mut frame.controls else {
             return Err(PhysicsError::InvalidParameter);
         };
@@ -184,7 +183,38 @@ impl MotorcycleDesc3d {
         let (velocity, omega) = world
             .body_velocity(chassis)
             .ok_or(PhysicsError::InvalidHandle)?;
-        let speed = velocity.dot(forward);
+        // Compare both rigid motions at the chassis COM. This also removes
+        // the orbital velocity of an off-center bike on a turntable.
+        let mut ground = Vec3::ZERO;
+        let mut spin = Vec3::ZERO;
+        let weight = if supports.iter().all(Option::is_some) {
+            0.5
+        } else {
+            1.
+        };
+        for body in supports.into_iter().flatten() {
+            if world.body_type(body) == Some(baryx_3d::BodyType::Static) {
+                continue;
+            }
+            let (v, w) = if world.pending_kinematic_target(body).is_some() {
+                (
+                    world.try_predicted_velocity_at_point(body, context.com, dt)?,
+                    world.try_predicted_step_velocity(body, dt)?.1,
+                )
+            } else {
+                (
+                    world.try_velocity_at_point(body, context.com)?,
+                    world
+                        .body_velocity(body)
+                        .ok_or(PhysicsError::InvalidHandle)?
+                        .1,
+                )
+            };
+            ground += v * weight;
+            spin += w * weight;
+        }
+        let speed = (velocity - ground).dot(forward);
+        let omega = omega - spin;
         let gravity = world.gravity()
             * world
                 .body_gravity_scale(chassis)

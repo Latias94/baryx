@@ -74,6 +74,7 @@ impl WheelSpin {
 /// angular degree of freedom, including its inertia and combined brake budget.
 #[derive(Clone, Copy)]
 pub(crate) struct Drivetrain {
+    pub banks: [crate::tracked::TrackBank; 2],
     wheel_axes: [usize; MAX_WHEELS],
     axes: [WheelSpin; MAX_WHEELS],
 }
@@ -90,18 +91,22 @@ impl Drivetrain {
         for (&axis, wheel) in wheel_axes.iter().zip(&desc.wheels) {
             axes[axis].inertia += wheel.inertia;
         }
-        Self { wheel_axes, axes }
+        Self {
+            wheel_axes,
+            axes,
+            banks: Default::default(),
+        }
     }
 
     // All roadwheels of a bank act on the same spin row, even at partial support.
     pub fn tracks(desc: &VehicleDesc3d, per_side: usize) -> Result<Self> {
         let mut drive = Self::new(desc);
         drive.axes.fill(WheelSpin::default());
-        for (index, wheel) in desc.wheels.iter().enumerate() {
-            let start = index / per_side * per_side;
-            drive.wheel_axes[index] = start;
-            drive.axes[start].inertia += wheel.inertia / (wheel.radius * wheel.radius);
-            finite(drive.axes[start].inertia.is_finite())?;
+        for (side, wheels) in desc.wheels.chunks_exact(per_side).enumerate() {
+            let start = side * per_side;
+            drive.wheel_axes[start..start + per_side].fill(start);
+            drive.banks[side] = crate::tracked::TrackBank::resolve(wheels)?;
+            drive.axes[start].inertia = drive.banks[side].inertia;
         }
         Ok(drive)
     }

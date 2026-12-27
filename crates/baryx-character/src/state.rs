@@ -37,6 +37,14 @@ pub(crate) const RUNTIME_FLAG_ALL: u32 = RUNTIME_FLAG_MAX_HITS_EXCEEDED
     | RUNTIME_FLAG_ENHANCED_INTERNAL_EDGE_REMOVAL
     | RUNTIME_FLAG_CUSTOM_KNOCKBACK;
 
+// Resolve all fallible fixture lookups before motion or a profile swap can
+// publish contacts. Emission then needs only the final pose and this plan.
+pub(crate) struct ProxySync<T, S> {
+    pub body: BodyId,
+    pub current: T,
+    pub replacement: Option<(ShapeId, S)>,
+}
+
 pub(crate) struct SpinLock(AtomicBool);
 
 pub(crate) struct SpinGuard<'a>(&'a AtomicBool);
