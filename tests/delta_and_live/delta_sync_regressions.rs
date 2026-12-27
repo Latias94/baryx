@@ -2,6 +2,42 @@
 use baryx::delta::*;
 use baryx::foundation::error::PhysicsError;
 
+// Captured before the facade's independent packet writer was removed.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn assert_original_packet(kind: baryx::foundation::binary::WorldKind, packet: &[u8]) {
+    use baryx::foundation::binary::WorldKind::*;
+    let (digest, payload) = match kind {
+        World2d => (
+            "87813cabc315b32c6d0f3a27942f85841f0f3dde949a8fa6fda12b31916e7a09",
+            "1d801000000080400000",
+        ),
+        World2dF64 => (
+            "f38f4f9706b8be34c1f628d242c81d6a44eca190404fb7ec4c329780119e4966",
+            "1d801000000080400000",
+        ),
+        World3d => (
+            "15443699082becc645679175457c86014e62c64da498fc2066c79b56b7dc9583",
+            "1d801000000300000080400000000000",
+        ),
+        World3dF64 => (
+            "44f96928c77f8e36ddaaeef1a0f034197404a0d3d52bb408c6eabd23279fc852",
+            "1d801000000300000080400000000000",
+        ),
+    };
+    let mut expected = b"BARYXDLT".to_vec();
+    expected.extend([1, 0, 0, 0, kind as u8, 16, 12, 0, 0, 0, 0, 0]);
+    for field in [1u64, 1, 1, 0, 8 + payload.len() as u64 / 2] {
+        expected.extend(field.to_le_bytes());
+    }
+    let hex = format!("{digest}0100000000000000{payload}");
+    expected.extend(
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()),
+    );
+    assert_eq!(packet, expected);
+}
+
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 #[global_allocator]
 static COUNTER: baryx::core::disjoint::CountingSystem =
@@ -63,6 +99,9 @@ macro_rules! check_roundtrip_allocations {
                     .unwrap();
                 let after = COUNTER.counts();
                 assert_eq!(sent, &decoded);
+                if tick == 0 && !sleeping {
+                    assert_original_packet(sent.world_kind, &wire);
+                }
                 if tick >= 4 {
                     assert_eq!(sent.bodies.is_empty(), sleeping);
                     assert_eq!(
@@ -641,3 +680,11 @@ mod three {
         assert_eq!(COUNTER.counts(), before);
     }
 }
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+#[path = "live_inspector_alloc.rs"]
+mod live_inspector_alloc;
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+#[path = "live_inspector_ws.rs"]
+mod live_inspector_ws;

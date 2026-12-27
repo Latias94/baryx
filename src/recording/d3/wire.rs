@@ -18,7 +18,7 @@ const MAX_HULL_POINTS: usize = 2048;
 
 #[inline]
 pub(super) const fn is_f64_pos3<P: WorldPos3>() -> bool {
-    core::mem::size_of::<P>() == core::mem::size_of::<DVec3>()
+    P::IS_F64
 }
 
 pub(super) fn write_vec3(w: &mut BinaryWriter<'_>, v: Vec3) -> Result<(), PhysicsError> {

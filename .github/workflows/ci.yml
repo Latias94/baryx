@@ -204,6 +204,7 @@ jobs:
             shift
 
             local native_out native_f32 native_f64 wasm_out wasm_f32 wasm_f64
+            local native_slice wasm_slice
             native_out="$(cargo run --locked "$@" -p verim --example verim_simd_parity)"
             echo "=== Native (${{ matrix.os }}, ${label}) ==="
             echo "$native_out"
@@ -228,17 +229,24 @@ jobs:
               echo "ERROR (${label}): parity_f64 mismatch: expected=$EXPECTED_F64 native=$native_f64 wasm128=$wasm_f64" >&2
               exit 1
             fi
+            # Compare reductions with a partial final SIMD vector as well as both digests.
+            native_slice="$(printf '%s\n' "$native_out" | awk '/^slice_len=/')"
+            wasm_slice="$(printf '%s\n' "$wasm_out" | awk '/^slice_len=/')"
+            if [ -z "$native_slice" ] || [ "$native_slice" != "$wasm_slice" ]; then
+              echo "ERROR ($label): slice reduction mismatch: native=$native_slice wasm128=$wasm_slice" >&2
+              exit 1
+            fi
             echo "OK (${label}): native == Wasm128 == reference (f32=$native_f32, f64=$native_f64)"
           }
 
           verify_profile debug
           verify_profile release --release
 
-      - name: Test verim release contracts on Wasm128 via wasmtime
+      - name: Test verim release library and contracts on Wasm128 via wasmtime
         env:
           RUSTFLAGS: "-C target-feature=+simd128"
           CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
-        run: cargo test --locked --release --target wasm32-wasip1 -p verim --test contracts
+        run: cargo test --locked --release --target wasm32-wasip1 -p verim --all-features --lib --test contracts
 
   msrv:
     name: MSRV (verim 1.85, workspace 1.88)
@@ -346,7 +354,7 @@ jobs:
     name: Test (macos-latest, on-demand)
     if: github.event_name == 'workflow_dispatch' && inputs.include_macos
     runs-on: macos-latest
-    timeout-minutes: 35
+    timeout-minutes: 50
     steps:
       - *checkout
       - *toolchain

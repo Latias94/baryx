@@ -1,0 +1,1001 @@
+use super::*;
+use crate::delta::{DeltaLimits, decode_delta_header};
+use baryx_foundation::{
+    binary::{BinaryReader as Reader, BinaryWriter as Writer, WorldKind},
+    error::PhysicsError,
+    id::BodyId,
+};
+use core::fmt::Write as _;
+impl LiveInspectorFrame {
+    /// Serializes this frame into a canonical, deterministic JSON string without external crates.
+    ///
+    /// Any non-finite `f32` value (`NaN` or `±Inf`) or negative zero (`-0.0`) is clamped to `0`
+    /// so the output is guaranteed valid RFC 8259 JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(256 + self.bodies.len().saturating_mul(220));
+        self.write_json(&mut out);
+        out
+    }
+
+    /// Appends the canonical JSON representation of this frame to `out`.
+    ///
+    /// Non-finite `f32` values (`NaN`, `+Inf`, `-Inf`) and `-0.0` are normalized to `0` so emitted
+    /// numbers always conform to RFC 8259 JSON.
+    pub fn write_json(&self, out: &mut String) {
+        out.push_str("{\"v\":");
+        let _ = write!(out, "{}", self.v);
+        out.push_str(",\"dim\":");
+        let _ = write!(out, "{}", self.dim);
+        out.push_str(",\"tick\":");
+        let _ = write!(out, "{}", self.tick);
+        out.push_str(",\"digest\":\"");
+        write_hex_lower(out, &self.digest);
+        out.push_str("\",\"label\":");
+        write_json_string(out, &self.label);
+        out.push_str(",\"fixed_dt\":");
+        write_json_f32(out, self.fixed_dt);
+        out.push_str(",\"profile\":{\"broadphase_us\":");
+        let _ = write!(out, "{}", self.profile.broadphase_us);
+        out.push_str(",\"narrowphase_us\":");
+        let _ = write!(out, "{}", self.profile.narrowphase_us);
+        out.push_str(",\"solver_us\":");
+        let _ = write!(out, "{}", self.profile.solver_us);
+        out.push_str(",\"total_us\":");
+        let _ = write!(out, "{}", self.profile.total_us);
+        out.push_str("},\"stats\":{\"bodies\":");
+        let _ = write!(out, "{}", self.stats.bodies);
+        out.push_str(",\"awake\":");
+        let _ = write!(out, "{}", self.stats.awake);
+        out.push_str(",\"sleeping\":");
+        let _ = write!(out, "{}", self.stats.sleeping);
+        out.push_str(",\"contacts\":");
+        let _ = write!(out, "{}", self.stats.contacts);
+        out.push_str(",\"joints\":");
+        let _ = write!(out, "{}", self.stats.joints);
+        out.push_str("},\"bodies\":[");
+        for (idx, b) in self.bodies.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"id\":");
+            let _ = write!(out, "{}", b.id);
+            out.push_str(",\"kind\":");
+            let _ = write!(out, "{}", b.kind);
+            out.push_str(",\"awake\":");
+            out.push_str(if b.awake { "true" } else { "false" });
+            out.push_str(",\"pos\":");
+            write_xyz(out, b.pos);
+            out.push_str(",\"rot\":[");
+            write_json_f32(out, b.rot[0]);
+            out.push(',');
+            write_json_f32(out, b.rot[1]);
+            out.push(',');
+            write_json_f32(out, b.rot[2]);
+            out.push(',');
+            write_json_f32(out, b.rot[3]);
+            out.push(']');
+            for (name, value) in [
+                ("vel", b.vel),
+                ("half_extents", b.half_extents),
+                ("center", b.center),
+                ("com", b.com),
+            ] {
+                let _ = write!(out, ",\"{name}\":");
+                write_xyz(out, value);
+            }
+            out.push('}');
+        }
+        out.push(']');
+        write_overlay(out, "contacts", &self.contacts, |out, contact| {
+            out.push_str("{\"point\":");
+            write_xyz(out, contact.point);
+            out.push_str(",\"normal\":");
+            write_xyz(out, contact.normal);
+            out.push_str(",\"normal_impulse\":");
+            write_json_f32(out, contact.normal_impulse);
+            out.push('}');
+        });
+        write_overlay(out, "chunks", &self.chunks, |out, chunk| {
+            out.push_str("{\"min\":");
+            write_xyz(out, chunk.min);
+            out.push_str(",\"max\":");
+            write_xyz(out, chunk.max);
+            out.push('}');
+        });
+        write_overlay(out, "lines", &self.lines, |out, line| {
+            out.push_str("{\"a\":");
+            write_xyz(out, line.a);
+            out.push_str(",\"b\":");
+            write_xyz(out, line.b);
+            let _ = write!(out, ",\"color\":{}}}", line.color);
+        });
+        out.push('}');
+    }
+}
+
+fn write_overlay<T>(out: &mut String, name: &str, items: &[T], emit: impl Fn(&mut String, &T)) {
+    if items.is_empty() {
+        return;
+    }
+    let _ = write!(out, ",\"{name}\":[");
+    for (index, item) in items.iter().enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        emit(out, item);
+    }
+    out.push(']');
+}
+
+fn write_xyz(out: &mut String, [x, y, z]: [f32; 3]) {
+    out.push('[');
+    write_json_f32(out, x);
+    out.push(',');
+    write_json_f32(out, y);
+    out.push(',');
+    write_json_f32(out, z);
+    out.push(']');
+}
+
+fn write_hex_lower(out: &mut String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+}
+
+fn write_json_f32(out: &mut String, value: f32) {
+    let v = if !value.is_finite() || value == 0.0 {
+        0.0
+    } else {
+        value
+    };
+    let _ = write!(out, "{v}");
+}
+
+fn write_json_string(out: &mut String, text: &str) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+type Result<T> = core::result::Result<T, PhysicsError>;
+const MALFORMED: PhysicsError = PhysicsError::BinaryMalformed;
+/// Binary frame prefix. All multibyte fields are little endian.
+pub const LIVE_INSPECTOR_BINARY_MAGIC: &[u8; 8] = b"BARYXLI2";
+
+trait Field: Sized {
+    fn put(&self, w: &mut Writer<'_>) -> Result<()>;
+    fn get(r: &mut Reader<'_>) -> Result<Self>;
+}
+macro_rules! primitive {
+    ($ty:ty,$method:ident) => {
+        impl Field for $ty {
+            fn put(&self, w: &mut Writer<'_>) -> Result<()> {
+                w.$method(*self)
+            }
+            fn get(r: &mut Reader<'_>) -> Result<Self> {
+                r.$method()
+            }
+        }
+    };
+}
+primitive!(u8, u8);
+primitive!(u32, u32);
+primitive!(u64, u64);
+primitive!(f32, finite_f32);
+primitive!(f64, finite_f64);
+impl Field for bool {
+    fn put(&self, w: &mut Writer<'_>) -> Result<()> {
+        w.u8(u8::from(*self))
+    }
+    fn get(r: &mut Reader<'_>) -> Result<Self> {
+        match r.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(MALFORMED),
+        }
+    }
+}
+impl<T: Field + Default + Copy, const N: usize> Field for [T; N] {
+    fn put(&self, w: &mut Writer<'_>) -> Result<()> {
+        for x in self {
+            x.put(w)?;
+        }
+        Ok(())
+    }
+    fn get(r: &mut Reader<'_>) -> Result<Self> {
+        let mut xs = [T::default(); N];
+        for x in &mut xs {
+            *x = T::get(r)?;
+        }
+        Ok(xs)
+    }
+}
+// Keep each record's field order in one place for both directions.
+macro_rules! record {
+    ($name:ident, $($field:ident),+) => {
+        impl Field for $name {
+            fn put(&self, w: &mut Writer<'_>) -> Result<()> {
+                $(self.$field.put(w)?;)+
+                Ok(())
+            }
+            fn get(r: &mut Reader<'_>) -> Result<Self> {
+                Ok(Self { $($field: Field::get(r)?),+ })
+            }
+        }
+    };
+}
+record!(
+    LiveInspectorBody,
+    id,
+    kind,
+    awake,
+    pos,
+    rot,
+    vel,
+    half_extents,
+    center,
+    com
+);
+record!(
+    LiveInspectorProfile,
+    broadphase_us,
+    narrowphase_us,
+    solver_us,
+    total_us
+);
+record!(
+    LiveInspectorStats,
+    bodies,
+    awake,
+    sleeping,
+    contacts,
+    joints
+);
+record!(LiveInspectorShape, id, body_id, pos, rot, geometry);
+record!(LiveInspectorContact, point, normal, normal_impulse);
+record!(LiveInspectorChunk, min, max);
+record!(LiveInspectorLine, a, b, color);
+record!(LiveInspectorExtension, id, value);
+macro_rules! geometries {
+    ($($tag:literal => $variant:ident { $($field:ident),* }),+ $(,)?) => {
+        impl Field for LiveInspectorGeometry {
+            fn put(&self, w: &mut Writer<'_>) -> Result<()> {
+                match self {
+                    $(Self::$variant { $($field),* } => {
+                        w.u8($tag)?;
+                        $($field.put(w)?;)*
+                    }),+
+                }
+                Ok(())
+            }
+            fn get(r: &mut Reader<'_>) -> Result<Self> {
+                Ok(match r.u8()? {
+                    $($tag => Self::$variant { $($field: Field::get(r)?),* },)+
+                    _ => return Err(MALFORMED),
+                })
+            }
+        }
+    };
+}
+geometries! {
+    0 => Empty {},
+    1 => Ball { center, radius },
+    2 => Box { half_extents },
+    3 => Capsule { a, b, radius_a, radius_b },
+    4 => Cylinder { half_height, top_radius, bottom_radius },
+    5 => Segment { a, b, chain },
+    6 => Convex { vertices },
+    7 => Mesh { vertices, triangles },
+    8 => HeightField { rows, cols },
+    9 => Voxels { dims, voxel_size },
+    10 => HalfSpace { normal, offset },
+}
+fn length(w: &mut Writer<'_>, n: usize) -> Result<()> {
+    w.u32(n.try_into().map_err(|_| PhysicsError::CapacityExceeded)?)
+}
+fn write_list<T: Field>(w: &mut Writer<'_>, items: &[T]) -> Result<()> {
+    length(w, items.len())?;
+    for item in items {
+        item.put(w)?;
+    }
+    Ok(())
+}
+fn read_list<T: Field>(r: &mut Reader<'_>, out: &mut Vec<T>) -> Result<()> {
+    let n = r.u32()? as usize;
+    out.clear();
+    // Never reserve according to an untrusted count. Grow only for complete records.
+    for _ in 0..n {
+        let item = T::get(r)?;
+        out.try_reserve(1)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        out.push(item);
+    }
+    Ok(())
+}
+fn blob<'a>(r: &mut Reader<'a>) -> Result<&'a [u8]> {
+    let n = r.u32()? as usize;
+    r.bytes(n)
+}
+impl LiveInspectorFrame {
+    fn check_delta(&self, bytes: &[u8]) -> Result<()> {
+        let (h, _) = decode_delta_header(bytes, DeltaLimits::default())?;
+        let kind = match (self.dim, self.is_f64) {
+            (2, false) => WorldKind::World2d,
+            (2, true) => WorldKind::World2dF64,
+            (3, false) => WorldKind::World3d,
+            (3, true) => WorldKind::World3dF64,
+            _ => return Err(MALFORMED),
+        };
+        if h.world_kind != kind || h.target_tick != self.tick {
+            return Err(MALFORMED);
+        }
+        Ok(())
+    }
+    /// Replace out with a BARYXLI2 keyframe (None) or an incremental message
+    /// (Some authenticated BARYXDLT packet at this tick). Synchronize the delta
+    /// encoder at each keyframe. Body positions in keyframes are camera-relative,
+    /// whereas deltas use world coordinates. Send another keyframe on topology changes.
+    ///
+    /// Layout: magic, dimension, double flag, delta flag, tick, digest, origin,
+    /// timestep, UTF-8 label, profile, stats, awake/sleeping islands, optional
+    /// ten u64 nanos, body list or delta bytes, shapes, contacts, chunks, lines,
+    /// host metrics. Lists and blobs use u32 lengths. Booleans use one byte.
+    pub fn write_binary(&self, delta: Option<&[u8]>, out: &mut Vec<u8>) -> Result<()> {
+        if !matches!(self.dim, 2 | 3) {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        if let Some(bytes) = delta {
+            self.check_delta(bytes)?;
+        }
+        out.clear();
+        let w = &mut Writer::new(out);
+        w.bytes(LIVE_INSPECTOR_BINARY_MAGIC)?;
+        w.u8(self.dim)?;
+        self.is_f64.put(w)?;
+        delta.is_some().put(w)?;
+        w.u64(self.tick)?;
+        w.bytes(&self.digest)?;
+        self.origin.put(w)?;
+        w.finite_f32(self.fixed_dt)?;
+        length(w, self.label.len())?;
+        w.bytes(self.label.as_bytes())?;
+        self.profile.put(w)?;
+        self.stats.put(w)?;
+        w.u32(self.telemetry.awake_islands)?;
+        w.u32(self.telemetry.sleeping_islands)?;
+        let nanos = self.telemetry.phase_nanos();
+        nanos.is_some().put(w)?;
+        if let Some(phases) = nanos {
+            phases.put(w)?;
+        }
+        if let Some(bytes) = delta {
+            length(w, bytes.len())?;
+            w.bytes(bytes)?;
+        } else {
+            write_list(w, &self.bodies)?;
+        }
+        write_list(w, &self.shapes)?;
+        write_list(w, &self.contacts)?;
+        write_list(w, &self.chunks)?;
+        write_list(w, &self.lines)?;
+        write_list(w, &self.telemetry.extensions)
+    }
+    /// Refill this frame from binary v2. Returns None for a full keyframe.
+    /// For a delta, bodies is empty and the returned slice borrows the original
+    /// packet for the matching DeltaDecoder. Discard partial output on error.
+    pub fn decode_binary_into<'a>(&mut self, bytes: &'a [u8]) -> Result<Option<&'a [u8]>> {
+        let r = &mut Reader::new(bytes);
+        if r.bytes(8)? != LIVE_INSPECTOR_BINARY_MAGIC {
+            return Err(PhysicsError::BinarySchema);
+        }
+        self.v = LIVE_INSPECTOR_PROTOCOL_VERSION;
+        self.dim = r.u8()?;
+        if !matches!(self.dim, 2 | 3) {
+            return Err(MALFORMED);
+        }
+        self.is_f64 = bool::get(r)?;
+        let incremental = bool::get(r)?;
+        self.tick = r.u64()?;
+        self.digest.copy_from_slice(r.bytes(32)?);
+        self.origin = Field::get(r)?;
+        self.fixed_dt = r.finite_f32()?;
+        let label = core::str::from_utf8(blob(r)?).map_err(|_| MALFORMED)?;
+        self.label.clear();
+        self.label
+            .try_reserve(label.len())
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        self.label.push_str(label);
+        self.profile = Field::get(r)?;
+        self.stats = Field::get(r)?;
+        self.telemetry.awake_islands = r.u32()?;
+        self.telemetry.sleeping_islands = r.u32()?;
+        self.telemetry.profile = if bool::get(r)? {
+            let nanos = <[u64; 10]>::get(r)?;
+            #[cfg(feature = "3d")]
+            {
+                let mut p = baryx_3d::StepProfile3d::default();
+                p.nanos = nanos;
+                Some(p)
+            }
+            #[cfg(not(feature = "3d"))]
+            {
+                Some(nanos)
+            }
+        } else {
+            None
+        };
+        let delta = if incremental {
+            let packet = blob(r)?;
+            self.check_delta(packet)?;
+            self.bodies.clear();
+            Some(packet)
+        } else {
+            read_list(r, &mut self.bodies)?;
+            None
+        };
+        read_list(r, &mut self.shapes)?;
+        read_list(r, &mut self.contacts)?;
+        read_list(r, &mut self.chunks)?;
+        read_list(r, &mut self.lines)?;
+        read_list(r, &mut self.telemetry.extensions)?;
+        if r.remaining() != 0 {
+            return Err(MALFORMED);
+        }
+        Ok(delta)
+    }
+}
+
+/// Client request. The host decides which commands to honor and when to apply them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LiveInspectorCommand {
+    /// Stop automatic simulation steps.
+    Pause,
+    /// Restart automatic simulation steps.
+    Resume,
+    /// Advance a fixed number of steps.
+    Step {
+        /// Requested step count.
+        count: u32,
+    },
+    /// Seek in a host-managed recording.
+    Scrub {
+        /// Absolute simulation tick.
+        tick: u64,
+    },
+    /// Change the highlighted body.
+    Select {
+        /// None clears selection.
+        body_id: Option<BodyId>,
+    },
+    /// Begin, update, or end a drag.
+    PickDrag {
+        /// Generational handle of the picked body.
+        body_id: BodyId,
+        /// World coordinates in meters.
+        target: [f64; 3],
+        /// False ends the drag.
+        active: bool,
+    },
+}
+fn body_id(raw: u64) -> BodyId {
+    BodyId::from_raw((raw >> 32) as u32, raw as u32)
+}
+impl LiveInspectorCommand {
+    /// Replace out with a one-byte tag (0..5 in enum order), followed by
+    /// little-endian fields. Options use a presence byte before the raw ID.
+    pub fn write_binary(self, out: &mut Vec<u8>) -> Result<()> {
+        out.clear();
+        let w = &mut Writer::new(out);
+        match self {
+            Self::Pause => w.u8(0),
+            Self::Resume => w.u8(1),
+            Self::Step { count } => {
+                w.u8(2)?;
+                w.u32(count)
+            }
+            Self::Scrub { tick } => {
+                w.u8(3)?;
+                w.u64(tick)
+            }
+            Self::Select { body_id } => {
+                w.u8(4)?;
+                body_id.is_some().put(w)?;
+                if let Some(id) = body_id {
+                    w.u64(id.raw())?;
+                }
+                Ok(())
+            }
+            Self::PickDrag {
+                body_id,
+                target,
+                active,
+            } => {
+                w.u8(5)?;
+                w.u64(body_id.raw())?;
+                target.put(w)?;
+                active.put(w)
+            }
+        }
+    }
+    /// Decode one complete binary message, rejecting trailing data.
+    pub fn from_binary(bytes: &[u8]) -> Result<Self> {
+        let r = &mut Reader::new(bytes);
+        let cmd = match r.u8()? {
+            0 => Self::Pause,
+            1 => Self::Resume,
+            2 => Self::Step { count: r.u32()? },
+            3 => Self::Scrub { tick: r.u64()? },
+            4 => Self::Select {
+                body_id: if bool::get(r)? {
+                    Some(body_id(r.u64()?))
+                } else {
+                    None
+                },
+            },
+            5 => Self::PickDrag {
+                body_id: body_id(r.u64()?),
+                target: Field::get(r)?,
+                active: bool::get(r)?,
+            },
+            _ => return Err(MALFORMED),
+        };
+        if r.remaining() != 0 {
+            return Err(MALFORMED);
+        }
+        Ok(cmd)
+    }
+    /// Append a JSON command. IDs and ticks are decimal strings to avoid
+    /// rounding 64-bit integers in JavaScript clients.
+    pub fn write_json(self, out: &mut String) -> Result<()> {
+        match self {
+            Self::Pause => out.push_str(r#"{"cmd":"pause"}"#),
+            Self::Resume => out.push_str(r#"{"cmd":"resume"}"#),
+            Self::Step { count } => {
+                let _ = write!(out, r#"{{"cmd":"step","count":{count}}}"#);
+            }
+            Self::Scrub { tick } => {
+                let _ = write!(out, r#"{{"cmd":"scrub","tick":"{tick}"}}"#);
+            }
+            Self::Select { body_id: None } => out.push_str(r#"{"cmd":"select","body_id":null}"#),
+            Self::Select { body_id: Some(id) } => {
+                let _ = write!(out, r#"{{"cmd":"select","body_id":"{}"}}"#, id.raw());
+            }
+            Self::PickDrag {
+                body_id,
+                target,
+                active,
+            } => {
+                if !target.iter().all(|v| v.is_finite()) {
+                    return Err(PhysicsError::NonFinite);
+                }
+                let [x, y, z] = target.map(|v| if v == 0. { 0. } else { v });
+                let _ = write!(
+                    out,
+                    r#"{{"cmd":"pick_drag","body_id":"{}","target":[{x:?},{y:?},{z:?}],"active":{active}}}"#,
+                    body_id.raw()
+                );
+            }
+        }
+        Ok(())
+    }
+    /// Parse a flat JSON command object in any field order. Keys and command
+    /// names are literal ASCII. Accepts numeric or decimal-string ticks and IDs.
+    pub fn from_json(text: &str) -> Result<Self> {
+        let mut j = Json(text);
+        let (mut name, mut count, mut tick, mut id, mut target, mut active) =
+            (None, None, None, None, None, None);
+        j.expect("{")?;
+        loop {
+            let key = j.string()?;
+            j.expect(":")?;
+            match key {
+                "cmd" if name.is_none() => name = Some(j.string()?),
+                "count" if count.is_none() => {
+                    count = Some(j.number()?.parse::<u32>().map_err(|_| MALFORMED)?)
+                }
+                "tick" if tick.is_none() => tick = Some(j.integer()?),
+                "body_id" if id.is_none() => {
+                    id = Some(if j.take("null") {
+                        None
+                    } else {
+                        Some(body_id(j.integer()?))
+                    })
+                }
+                "active" if active.is_none() => {
+                    active = Some(if j.take("true") {
+                        true
+                    } else {
+                        j.expect("false")?;
+                        false
+                    })
+                }
+                "target" if target.is_none() => {
+                    j.expect("[")?;
+                    let mut xyz = [0f64; 3];
+                    for (i, v) in xyz.iter_mut().enumerate() {
+                        if i != 0 {
+                            j.expect(",")?;
+                        }
+                        *v = j.number()?.parse().map_err(|_| MALFORMED)?;
+                        if !v.is_finite() {
+                            return Err(PhysicsError::NonFinite);
+                        }
+                    }
+                    j.expect("]")?;
+                    target = Some(xyz);
+                }
+                _ => return Err(MALFORMED),
+            }
+            if j.take("}") {
+                break;
+            }
+            j.expect(",")?;
+        }
+        j.whitespace();
+        if !j.0.is_empty() {
+            return Err(MALFORMED);
+        }
+        match (name, count, tick, id, target, active) {
+            (Some("pause"), None, None, None, None, None) => Ok(Self::Pause),
+            (Some("resume"), None, None, None, None, None) => Ok(Self::Resume),
+            (Some("step"), Some(count), None, None, None, None) => Ok(Self::Step { count }),
+            (Some("scrub"), None, Some(tick), None, None, None) => Ok(Self::Scrub { tick }),
+            (Some("select"), None, None, Some(body_id), None, None) => Ok(Self::Select { body_id }),
+            (Some("pick_drag"), None, None, Some(Some(body_id)), Some(target), Some(active)) => {
+                Ok(Self::PickDrag {
+                    body_id,
+                    target,
+                    active,
+                })
+            }
+            _ => Err(MALFORMED),
+        }
+    }
+}
+// Only the command grammar is supported. No recursion or temporary strings.
+struct Json<'a>(&'a str);
+impl<'a> Json<'a> {
+    fn whitespace(&mut self) {
+        self.0 = self.0.trim_start_matches([' ', '\r', '\n', '\t']);
+    }
+    fn take(&mut self, s: &str) -> bool {
+        self.whitespace();
+        if let Some(rest) = self.0.strip_prefix(s) {
+            self.0 = rest;
+            true
+        } else {
+            false
+        }
+    }
+    fn expect(&mut self, s: &str) -> Result<()> {
+        self.take(s).then_some(()).ok_or(MALFORMED)
+    }
+    fn string(&mut self) -> Result<&'a str> {
+        self.expect("\"")?;
+        let (s, rest) = self.0.split_once('"').ok_or(MALFORMED)?;
+        self.0 = rest;
+        Ok(s)
+    }
+    fn integer(&mut self) -> Result<u64> {
+        self.whitespace();
+        let s = if self.0.starts_with('"') {
+            self.string()?
+        } else {
+            self.number()?
+        };
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(MALFORMED);
+        }
+        s.parse().map_err(|_| MALFORMED)
+    }
+    fn number(&mut self) -> Result<&'a str> {
+        self.whitespace();
+        let start = self.0;
+        let mut s = start.strip_prefix('-').unwrap_or(start);
+        fn digits(s: &str) -> Result<&str> {
+            let rest = s.trim_start_matches(|c: char| c.is_ascii_digit());
+            (rest.len() < s.len()).then_some(rest).ok_or(MALFORMED)
+        }
+        s = if let Some(rest) = s.strip_prefix('0') {
+            rest
+        } else {
+            digits(s)?
+        };
+        if let Some(rest) = s.strip_prefix('.') {
+            s = digits(rest)?;
+        }
+        if let Some(rest) = s.strip_prefix(['e', 'E']) {
+            s = digits(rest.strip_prefix(['+', '-']).unwrap_or(rest))?;
+        }
+        self.0 = s;
+        Ok(&start[..start.len() - s.len()])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn json_string_escaping_and_canonical_numbers() {
+        let frame = LiveInspectorFrame {
+            v: LIVE_INSPECTOR_PROTOCOL_VERSION,
+            dim: 3,
+            tick: 42,
+            digest: [0x0A; 32],
+            label: "demo \"quote\" \\slash\nline\t\u{0007}".into(),
+            fixed_dt: -0.0,
+            profile: LiveInspectorProfile {
+                broadphase_us: 10,
+                narrowphase_us: 20,
+                solver_us: 30,
+                total_us: 65,
+            },
+            stats: LiveInspectorStats {
+                bodies: 1,
+                awake: 1,
+                sleeping: 0,
+                contacts: 2,
+                joints: 0,
+            },
+            bodies: alloc::vec![LiveInspectorBody {
+                id: 7,
+                kind: 2,
+                awake: true,
+                pos: [-0.0, 1.5, f32::NAN],
+                rot: [0.0, 0.0, 0.0, 1.0],
+                vel: [0.0, -2.0, 0.0],
+                half_extents: [0.5, 0.5, 0.5],
+                center: [0.25, 1.5, 0.0],
+                com: [-0.0, 1.25, 0.0],
+            }],
+            ..Default::default()
+        };
+        let json = frame.to_json();
+        assert!(json.contains("\"v\":1,\"dim\":3,\"tick\":42"));
+        assert!(json.contains("\"label\":\"demo \\\"quote\\\" \\\\slash\\nline\\t\\u0007\""));
+        assert!(json.contains("\"fixed_dt\":0,"));
+        assert!(json.contains("\"pos\":[0,1.5,0]"));
+        assert!(json.contains("\"center\":[0.25,1.5,0]"));
+        assert!(json.contains("\"com\":[0,1.25,0]"));
+        assert!(!json.contains("NaN"));
+        assert!(!json.contains("-0"));
+    }
+
+    #[test]
+    fn commands_roundtrip_and_reject_malformed_input() {
+        use LiveInspectorCommand::*;
+        let id = BodyId::from_raw(u32::MAX, 7);
+        for cmd in [
+            Pause,
+            Resume,
+            Step { count: u32::MAX },
+            Scrub { tick: u64::MAX },
+            Select { body_id: None },
+            Select { body_id: Some(id) },
+            PickDrag {
+                body_id: id,
+                target: [-2.5, 1e100, 1e-100],
+                active: true,
+            },
+            PickDrag {
+                body_id: id,
+                target: [0.; 3],
+                active: false,
+            },
+        ] {
+            let mut text = String::new();
+            cmd.write_json(&mut text).unwrap();
+            assert_eq!(LiveInspectorCommand::from_json(&text), Ok(cmd));
+            let mut bytes = Vec::new();
+            cmd.write_binary(&mut bytes).unwrap();
+            assert_eq!(LiveInspectorCommand::from_binary(&bytes), Ok(cmd));
+            for i in 0..bytes.len() {
+                assert!(LiveInspectorCommand::from_binary(&bytes[..i]).is_err());
+            }
+            bytes.push(0);
+            assert!(LiveInspectorCommand::from_binary(&bytes).is_err());
+        }
+        assert_eq!(
+            LiveInspectorCommand::from_json(r#" { "tick": 99, "cmd": "scrub" } "#),
+            Ok(Scrub { tick: 99 })
+        );
+        for input in [
+            r#"{"cmd":"pause","cmd":"step"}"#,
+            r#"{"cmd":"pause"}x"#,
+            r#"{"cmd":"pause","count":0}"#,
+            r#"{"cmd":"step","count":01}"#,
+            r#"{"cmd":"step","count":4294967296}"#,
+            r#"{"cmd":"select"}"#,
+            r#"{"cmd":"pick_drag","body_id":1,"target":[0,1,1e999],"active":true}"#,
+        ] {
+            assert!(LiveInspectorCommand::from_json(input).is_err(), "{input}");
+        }
+        assert!(LiveInspectorCommand::from_binary(&[4, 2]).is_err());
+        let invalid = PickDrag {
+            body_id: id,
+            target: [f64::NAN; 3],
+            active: true,
+        };
+        assert!(invalid.write_json(&mut String::new()).is_err());
+        assert!(invalid.write_binary(&mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn keyframe_and_incremental_telemetry_roundtrip() {
+        use crate::delta::{DeltaFrame3d, decode_delta_3d, encode_delta_3d};
+        use LiveInspectorGeometry::*;
+        let mut f = LiveInspectorFrame {
+            v: 1,
+            dim: 3,
+            tick: 13,
+            origin: [1e9, -1., 3.],
+            label: "test".into(),
+            ..Default::default()
+        };
+        f.stats.joints = 7;
+        f.telemetry.awake_islands = 8;
+        f.telemetry.sleeping_islands = 2;
+        f.telemetry.extensions.push(LiveInspectorExtension {
+            id: 2,
+            value: u64::MAX,
+        });
+        #[cfg(feature = "3d")]
+        {
+            f.telemetry.profile.get_or_insert_default().nanos =
+                core::array::from_fn(|i| i as u64 + 1);
+        }
+        let zero = [0.; 3];
+        let rot = [0., 0., 0., 1.];
+        f.bodies.push(LiveInspectorBody {
+            id: 1,
+            kind: 2,
+            awake: true,
+            pos: zero,
+            rot,
+            vel: zero,
+            half_extents: [1.; 3],
+            center: zero,
+            com: zero,
+        });
+        f.stats.bodies = 1;
+        for (i, geometry) in [
+            Empty,
+            Ball {
+                center: zero,
+                radius: 1.,
+            },
+            Box {
+                half_extents: [1.; 3],
+            },
+            Capsule {
+                a: zero,
+                b: [1.; 3],
+                radius_a: 1.,
+                radius_b: 2.,
+            },
+            Cylinder {
+                half_height: 1.,
+                top_radius: 1.,
+                bottom_radius: 2.,
+            },
+            Segment {
+                a: zero,
+                b: [1.; 3],
+                chain: true,
+            },
+            Convex { vertices: 7 },
+            Mesh {
+                vertices: 10,
+                triangles: 3,
+            },
+            HeightField { rows: 4, cols: 5 },
+            Voxels {
+                dims: [3, 4, 5],
+                voxel_size: [0.5; 3],
+            },
+            HalfSpace {
+                normal: [0., 1., 0.],
+                offset: 1.,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            f.shapes.push(LiveInspectorShape {
+                id: i as u64 + 1,
+                body_id: 1,
+                pos: zero,
+                rot,
+                geometry,
+            });
+        }
+        let mut out = Vec::new();
+        let mut decoded = LiveInspectorFrame::default();
+        f.write_binary(None, &mut out).unwrap();
+        assert_eq!(&out[..8], b"BARYXLI2");
+        assert_eq!(decoded.decode_binary_into(&out), Ok(None));
+        assert_eq!(decoded, f);
+        let mut again = Vec::new();
+        decoded.write_binary(None, &mut again).unwrap();
+        assert_eq!(again, out);
+        let d = DeltaFrame3d {
+            base_tick: 12,
+            target_tick: 13,
+            ..Default::default()
+        };
+        let mut packet = Vec::new();
+        encode_delta_3d(&d, &mut packet).unwrap();
+        f.write_binary(Some(&packet), &mut out).unwrap();
+        let raw = decoded.decode_binary_into(&out).unwrap().unwrap();
+        assert_eq!(raw, packet);
+        assert_eq!(decode_delta_3d(raw, DeltaLimits::default()).unwrap(), d);
+        f.bodies.clear();
+        assert_eq!(decoded, f);
+        for n in 0..out.len() {
+            assert!(decoded.decode_binary_into(&out[..n]).is_err());
+        }
+        out.push(0);
+        assert!(decoded.decode_binary_into(&out).is_err());
+        out.pop();
+        out[11] ^= 1;
+        assert!(decoded.decode_binary_into(&out).is_err());
+        f.is_f64 = true;
+        assert!(f.write_binary(Some(&packet), &mut out).is_err());
+        f.is_f64 = false;
+        packet[60] ^= 1;
+        assert!(f.write_binary(Some(&packet), &mut out).is_err());
+    }
+
+    #[test]
+    fn nine_thousand_boxes_fit_default_queue() {
+        let mut f = LiveInspectorFrame {
+            dim: 3,
+            v: 1,
+            ..Default::default()
+        };
+        let rot = [0., 0., 0., 1.];
+        for id in 1..=9000 {
+            f.bodies.push(LiveInspectorBody {
+                id,
+                kind: 2,
+                awake: true,
+                pos: [0.; 3],
+                rot,
+                vel: [0.; 3],
+                half_extents: [1.; 3],
+                center: [0.; 3],
+                com: [0.; 3],
+            });
+            f.shapes.push(LiveInspectorShape {
+                id,
+                body_id: id,
+                pos: [0.; 3],
+                rot,
+                geometry: LiveInspectorGeometry::Box {
+                    half_extents: [1.; 3],
+                },
+            });
+        }
+        f.stats.bodies = 9000;
+        let mut out = Vec::new();
+        f.write_binary(None, &mut out).unwrap();
+        assert!(out.len() + 10 <= 2 << 20);
+    }
+}

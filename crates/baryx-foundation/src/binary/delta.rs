@@ -738,35 +738,31 @@ fn finalize_delta_frame(
     let total = DELTA_HEADER_LEN
         .checked_add(payload.len())
         .ok_or(PhysicsError::CapacityExceeded)?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve(total)
-        .map_err(|_| PhysicsError::CapacityExceeded)?;
-    bytes.extend_from_slice(DELTA_MAGIC);
-    bytes.extend_from_slice(&header.schema_major.to_le_bytes());
-    bytes.extend_from_slice(&header.schema_minor.to_le_bytes());
-    bytes.push(header.world_kind as u8);
-    bytes.push(header.quant.position_frac_bits);
-    bytes.push(header.quant.velocity_frac_bits);
-    bytes.push(header.quant.quat_precision as u8);
-    bytes.extend_from_slice(&header.flags.to_le_bytes());
-    bytes.extend_from_slice(&header.base_tick.to_le_bytes());
-    bytes.extend_from_slice(&header.target_tick.to_le_bytes());
-    bytes.extend_from_slice(&header.body_count.to_le_bytes());
-    bytes.extend_from_slice(&header.removed_count.to_le_bytes());
-    bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(&[0u8; 32]);
-    bytes.extend_from_slice(payload);
-
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&bytes[..60]);
-    hasher.update(payload);
-    bytes[60..DELTA_HEADER_LEN].copy_from_slice(hasher.finalize().as_bytes());
-
-    out.try_reserve(bytes.len().saturating_sub(out.len()))
+    // Complete all fallible work before replacing the caller's last valid packet.
+    out.try_reserve(total.saturating_sub(out.len()))
         .map_err(|_| PhysicsError::CapacityExceeded)?;
     out.clear();
-    out.extend_from_slice(&bytes);
+    out.extend_from_slice(DELTA_MAGIC);
+    out.extend_from_slice(&header.schema_major.to_le_bytes());
+    out.extend_from_slice(&header.schema_minor.to_le_bytes());
+    out.push(header.world_kind as u8);
+    out.push(header.quant.position_frac_bits);
+    out.push(header.quant.velocity_frac_bits);
+    out.push(header.quant.quat_precision as u8);
+    out.extend_from_slice(&header.flags.to_le_bytes());
+    out.extend_from_slice(&header.base_tick.to_le_bytes());
+    out.extend_from_slice(&header.target_tick.to_le_bytes());
+    out.extend_from_slice(&header.body_count.to_le_bytes());
+    out.extend_from_slice(&header.removed_count.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(&[0u8; 32]);
+    out.extend_from_slice(payload);
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&out[..60]);
+    hasher.update(payload);
+    out[60..DELTA_HEADER_LEN].copy_from_slice(hasher.finalize().as_bytes());
+
     Ok(())
 }
 
@@ -906,6 +902,16 @@ fn entry_flags_byte(
 /// Returns [`PhysicsError::CapacityExceeded`] if any finite velocity exceeds the `i64` dyadic
 /// velocity lattice at `frame.quant.velocity_frac_bits`.
 pub fn encode_delta_2d(frame: &DeltaFrame2d, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
+    encode_delta_2d_into(frame, &mut Vec::new(), out)
+}
+
+/// Encode using caller-owned payload scratch. Reuses both capacities after
+/// warm-up and leaves the output untouched on error.
+pub fn encode_delta_2d_into(
+    frame: &DeltaFrame2d,
+    payload: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) -> Result<(), PhysicsError> {
     if !matches!(frame.world_kind, WorldKind::World2d | WorldKind::World2dF64) {
         return Err(PhysicsError::InvalidParameter);
     }
@@ -920,9 +926,9 @@ pub fn encode_delta_2d(frame: &DeltaFrame2d, out: &mut Vec<u8>) -> Result<(), Ph
         &frame.removed_bodies,
     )?;
 
-    let mut payload = Vec::new();
+    payload.clear();
     {
-        let mut w = BinaryWriter::new(&mut payload);
+        let mut w = BinaryWriter::new(payload);
         for b in &frame.bodies {
             w.u64(b.body_id.raw())?;
             let (has_pos, pos_is_delta) = match b.position {
@@ -978,7 +984,7 @@ pub fn encode_delta_2d(frame: &DeltaFrame2d, out: &mut Vec<u8>) -> Result<(), Ph
             body_count: frame.bodies.len() as u64,
             removed_count: frame.removed_bodies.len() as u64,
         },
-        &payload,
+        payload,
     )
 }
 
@@ -1104,6 +1110,16 @@ pub fn decode_delta_2d_into(
 /// velocity lattice at `frame.quant.velocity_frac_bits`, or [`PhysicsError::InvalidParameter`]
 /// if a packed rotation does not match `frame.quant.quat_precision` or sets reserved bits.
 pub fn encode_delta_3d(frame: &DeltaFrame3d, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
+    encode_delta_3d_into(frame, &mut Vec::new(), out)
+}
+
+/// Encode using caller-owned payload scratch. Reuses both capacities after
+/// warm-up and leaves the output untouched on error.
+pub fn encode_delta_3d_into(
+    frame: &DeltaFrame3d,
+    payload: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) -> Result<(), PhysicsError> {
     if !matches!(frame.world_kind, WorldKind::World3d | WorldKind::World3dF64) {
         return Err(PhysicsError::InvalidParameter);
     }
@@ -1116,9 +1132,9 @@ pub fn encode_delta_3d(frame: &DeltaFrame3d, out: &mut Vec<u8>) -> Result<(), Ph
         &frame.removed_bodies,
     )?;
 
-    let mut payload = Vec::new();
+    payload.clear();
     {
-        let mut w = BinaryWriter::new(&mut payload);
+        let mut w = BinaryWriter::new(payload);
         for b in &frame.bodies {
             w.u64(b.body_id.raw())?;
             let (has_pos, pos_is_delta) = match b.position {
@@ -1184,7 +1200,7 @@ pub fn encode_delta_3d(frame: &DeltaFrame3d, out: &mut Vec<u8>) -> Result<(), Ph
             body_count: frame.bodies.len() as u64,
             removed_count: frame.removed_bodies.len() as u64,
         },
-        &payload,
+        payload,
     )
 }
 
