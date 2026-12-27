@@ -52,15 +52,6 @@ pub mod body_flags {
     pub const MASS_OVERRIDE: u32 = 1 << 6;
 }
 
-/// Signed contact cache index. Negative values encode static or inactive bodies.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BodySimIdx(pub i32);
-/// Tagged gather/scatter slot, separate from signed simulation indices.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DisjointSlotIdx(pub u32);
-
 /// Six lock bits, translation in the low three bits and angular locks in the high three.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -152,20 +143,6 @@ impl BodySlot {
     /// Replaces the low 23 behavior bits.
     pub fn set_flags(&mut self, value: u32) {
         self.type_and_flags = (self.type_and_flags & 511) | (value << 9);
-    }
-    /// Encodes the set-local index for a contact cache, using -1 for inactive slots.
-    pub fn encoded_body_sim_idx(self) -> BodySimIdx {
-        if !self.is_alive() {
-            return BodySimIdx(-1);
-        }
-        let Ok(i) = i32::try_from(self.local_index) else {
-            return BodySimIdx(-1);
-        };
-        BodySimIdx(match self.set_index {
-            SET_AWAKE => i,
-            SET_STATIC => (-i).checked_sub(2).unwrap_or(-1),
-            _ => -1,
-        })
     }
 }
 
@@ -708,10 +685,6 @@ mod tests {
             ),
             (BodyType::Dynamic, true, 58, 0x54321)
         );
-        slot.local_index = 2;
-        assert_eq!(slot.encoded_body_sim_idx(), BodySimIdx(-4));
-        slot.set_index = SET_AWAKE;
-        assert_eq!(slot.encoded_body_sim_idx(), BodySimIdx(2));
         let mut sets = SolverSets::<u32, u32, DenseBodySet<u32>>::default();
         for i in 1..=3 {
             sets.awake_set.push(i, i * 2, i * 3);

@@ -21,8 +21,6 @@ pub enum TaskKind {
     FinalizeBodies,
     /// Continuous collision detection sweeps.
     ContinuousCcd,
-    /// Sensor overlap evaluation.
-    Sensors,
 }
 
 /// Host-pluggable parallel execution contract (zero mandatory `rayon` dependency).
@@ -43,18 +41,6 @@ pub trait TaskScheduler: Send + Sync {
 
     /// Executes `count` logical worker indices (`0..count`) in a fork-join scope.
     fn scope_workers(&self, kind: TaskKind, count: usize, f: &(dyn Fn(usize) + Send + Sync));
-
-    /// Runs `side_task` concurrently with `foreground` when supported; defaults to serial inline.
-    fn join_overlapped(
-        &self,
-        _side_kind: TaskKind,
-        side_task: &mut (dyn FnMut() + Send),
-        foreground: &mut dyn FnMut(),
-    ) {
-        let _fp = DeterministicFpGuard::enter();
-        foreground();
-        side_task();
-    }
 }
 
 /// Zero-overhead single-threaded scheduler (`#![no_std]` and default `wasm32` executor).
@@ -127,31 +113,6 @@ impl TaskScheduler for ScopedThreadScheduler {
             });
         });
     }
-
-    fn join_overlapped(
-        &self,
-        side_kind: TaskKind,
-        side_task: &mut (dyn FnMut() + Send),
-        foreground: &mut dyn FnMut(),
-    ) {
-        if self.workers == 1 {
-            return InlineScheduler.join_overlapped(side_kind, side_task, foreground);
-        }
-        let _fp = DeterministicFpGuard::enter();
-        let spawned = std::thread::scope(|scope| {
-            let spawned = std::thread::Builder::new()
-                .spawn_scoped(scope, || {
-                    let _fp = DeterministicFpGuard::enter();
-                    side_task();
-                })
-                .is_ok();
-            foreground();
-            spawned
-        });
-        if !spawned {
-            side_task();
-        }
-    }
 }
 
 #[cfg(feature = "std")]
@@ -171,6 +132,9 @@ use baryx_foundation::fp_guard::DeterministicFpGuard;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Persistent native gang. Nested and concurrent calls can always drain inline.
+///
+/// Both drop and [Self::shutdown] synchronously join all helpers. Move the pool to a
+/// blocking thread for teardown in latency-sensitive UI, rendering or async code.
 #[cfg(feature = "std")]
 pub struct ResidentThreadPool(pub(crate) crate::disjoint::resident::Pool);
 #[cfg(feature = "std")]
@@ -179,6 +143,12 @@ impl ResidentThreadPool {
     /// If the host denies spawning, work runs inline.
     pub fn new(workers: usize) -> Self {
         Self(crate::disjoint::resident::Pool::new(workers))
+    }
+
+    /// Consumes the pool and waits for every resident thread to exit.
+    /// This gives the caller explicit control over when the blocking join occurs.
+    pub fn shutdown(self) {
+        drop(self);
     }
 }
 #[cfg(feature = "std")]
@@ -221,51 +191,32 @@ impl StageSync {
 /// Dropping a claim or unwinding its callback aborts the generation. Already running callbacks
 /// may finish, but outstanding claims skip their callbacks once they observe the abort.
 #[must_use = "Execute each claim exactly once to release the next stage"]
-pub struct StepWork<'a> {
-    sync: &'a StageSync,
-    aborted: &'a AtomicBool,
-    completed: bool,
-    kind: TaskKind,
-    stage: usize,
-    index: usize,
-    generation: u64,
-}
+pub struct StepWork<'a>(StepBatch<'a>);
 impl StepWork<'_> {
     /// Stable session generation supplied by the host.
     pub fn generation(&self) -> u64 {
-        self.generation
+        self.0.generation()
     }
     /// Execution phase classification for this claimed unit.
     pub fn kind(&self) -> TaskKind {
-        self.kind
+        self.0.kind()
     }
     /// Stage ordinal in the plan.
     pub fn stage(&self) -> usize {
-        self.stage
+        self.0.stage()
     }
     /// Unit ordinal in the stage.
     pub fn index(&self) -> usize {
-        self.index
+        self.0.start
     }
     /// Enters deterministic FP mode on the executing thread and publishes completion on return.
-    pub fn execute(mut self, run: impl FnOnce(TaskKind, usize, usize)) {
-        if self.aborted.load(Ordering::Acquire) {
-            return;
-        }
-        self.sync.started.fetch_add(1, Ordering::Release);
-        {
-            let _fp = DeterministicFpGuard::enter();
-            run(self.kind, self.stage, self.index);
-        }
-        self.sync.completed.fetch_add(1, Ordering::Release);
-        self.completed = true;
-    }
-}
-impl Drop for StepWork<'_> {
-    fn drop(&mut self) {
-        if !self.completed {
-            self.aborted.store(true, Ordering::Release);
-        }
+    pub fn execute(self, run: impl FnOnce(TaskKind, usize, usize)) {
+        let mut run = Some(run);
+        self.0.execute(|kind, stage, index| {
+            if let Some(run) = run.take() {
+                run(kind, stage, index);
+            }
+        });
     }
 }
 /// A contiguous range of pull-claimed units belonging to one stage and generation.
@@ -427,102 +378,62 @@ impl StepSession {
     pub fn stage_sync(&self, index: usize) -> Option<&StageSync> {
         self.stages.get(index).map(|s| &s.1)
     }
+    // A scoped drain must never claim units from a successor with a different task kind.
+    fn claim_batch(&self, stage: usize, max_units: usize) -> Option<StepBatch<'_>> {
+        let (desc, sync) = &self.stages[stage];
+        let mut start = sync.claimed.load(Ordering::Relaxed);
+        while start < desc.units {
+            let end = start.saturating_add(max_units.max(1)).min(desc.units);
+            match sync.claimed.compare_exchange_weak(
+                start,
+                end,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(StepBatch {
+                        sync,
+                        aborted: &self.aborted,
+                        completed: false,
+                        kind: desc.kind,
+                        stage,
+                        start,
+                        end,
+                        generation: self.generation,
+                    });
+                }
+                Err(actual) => start = actual,
+            }
+        }
+        None
+    }
+
     /// Tries to claim a contiguous batch of up to `max_units.max(1)` units from the active stage,
     /// skipping completed or empty stages with acquire ordering.
     pub fn poll_batch(&self, max_units: usize) -> StepBatchPoll<'_> {
-        let max_units = max_units.max(1);
         loop {
-            if self.aborted.load(Ordering::Acquire) {
+            if self.is_aborted() {
                 return StepBatchPoll::Aborted;
             }
-            let stage = self.current.load(Ordering::Acquire);
-            let Some((desc, sync)) = self.stages.get(stage) else {
+            let stage = self.current_stage();
+            if stage == self.stages.len() {
                 return StepBatchPoll::Complete;
-            };
-            let mut cur = sync.claimed.load(Ordering::Relaxed);
-            let claimed = loop {
-                if cur >= desc.units {
-                    break None;
-                }
-                let end = cur.saturating_add(max_units).min(desc.units);
-                match sync.claimed.compare_exchange_weak(
-                    cur,
-                    end,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(prev) => break Some((prev, end)),
-                    Err(actual) => cur = actual,
-                }
-            };
-            if let Some((start, end)) = claimed {
-                return StepBatchPoll::Work(StepBatch {
-                    sync,
-                    aborted: &self.aborted,
-                    completed: false,
-                    kind: desc.kind,
-                    stage,
-                    start,
-                    end,
-                    generation: self.generation,
-                });
             }
-            if sync.completed.load(Ordering::Acquire) != desc.units {
+            if let Some(batch) = self.claim_batch(stage, max_units) {
+                return StepBatchPoll::Work(batch);
+            }
+            if self.current_stage() == stage {
                 return StepBatchPoll::Pending;
             }
-            let _ = self.current.compare_exchange(
-                stage,
-                stage + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
         }
     }
     /// Tries to claim one unit, skipping completed or empty stages with acquire ordering.
     pub fn poll_work(&self) -> StepPoll<'_> {
-        loop {
-            if self.aborted.load(Ordering::Acquire) {
-                return StepPoll::Aborted;
-            }
-            let stage = self.current.load(Ordering::Acquire);
-            let Some((desc, sync)) = self.stages.get(stage) else {
-                return StepPoll::Complete;
-            };
-            let mut cur = sync.claimed.load(Ordering::Relaxed);
-            let claimed = loop {
-                if cur >= desc.units {
-                    break None;
-                }
-                match sync.claimed.compare_exchange_weak(
-                    cur,
-                    cur + 1,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(prev) => break Some(prev),
-                    Err(actual) => cur = actual,
-                }
-            };
-            if let Some(index) = claimed {
-                return StepPoll::Work(StepWork {
-                    sync,
-                    aborted: &self.aborted,
-                    completed: false,
-                    stage,
-                    kind: desc.kind,
-                    index,
-                    generation: self.generation,
-                });
-            }
-            if sync.completed.load(Ordering::Acquire) != desc.units {
-                return StepPoll::Pending;
-            }
-            let _ = self.current.compare_exchange(
-                stage,
-                stage + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+        match self.poll_batch(1) {
+            StepBatchPoll::Work(batch) => StepPoll::Work(StepWork(batch)),
+            StepBatchPoll::Pending => StepPoll::Pending,
+            StepBatchPoll::Aborted => StepPoll::Aborted,
+            StepBatchPoll::Complete => StepPoll::Complete,
         }
     }
     /// Reports completion even when the last worker has not polled again.
@@ -539,18 +450,32 @@ impl StepSession {
         batch_size: usize,
         run: impl Fn(TaskKind, usize, usize) + Send + Sync,
     ) -> bool {
-        let help = |_: usize| {
-            while let StepBatchPoll::Work(batch) = self.poll_batch(batch_size) {
-                batch.execute(&run);
+        let workers = scheduler.worker_count().clamp(1, MAX_WORKERS);
+        loop {
+            let stage = self.current_stage();
+            let Some((desc, sync)) = self.stages.get(stage) else {
+                return true;
+            };
+            if self.is_aborted() {
+                return false;
             }
-        };
-        scheduler.scope_workers(
-            TaskKind::SolverGang,
-            scheduler.worker_count().clamp(1, MAX_WORKERS),
-            &help,
-        );
-        help(0);
-        self.finish()
+            let help = |_: usize| {
+                while !self.is_aborted() {
+                    let Some(batch) = self.claim_batch(stage, batch_size) else {
+                        break;
+                    };
+                    batch.execute(&run);
+                }
+            };
+            scheduler.scope_workers(desc.kind, workers, &help);
+            // Cooperative schedulers may leave work unclaimed. Never wait for external claims.
+            if sync.claimed.load(Ordering::Relaxed) < desc.units {
+                help(0);
+            }
+            if sync.completed.load(Ordering::Acquire) != desc.units {
+                return false;
+            }
+        }
     }
     /// Helps drain a step synchronously. Returns false for outstanding claims or an aborted step.
     pub fn drain(
@@ -558,18 +483,7 @@ impl StepSession {
         scheduler: &dyn TaskScheduler,
         run: impl Fn(TaskKind, usize, usize) + Send + Sync,
     ) -> bool {
-        let help = |_: usize| {
-            while let StepPoll::Work(work) = self.poll_work() {
-                work.execute(&run);
-            }
-        };
-        scheduler.scope_workers(
-            TaskKind::SolverGang,
-            scheduler.worker_count().clamp(1, MAX_WORKERS),
-            &help,
-        );
-        help(0);
-        self.finish()
+        self.drain_batched(scheduler, 1, run)
     }
 }
 #[cfg(test)]
@@ -578,7 +492,64 @@ mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
-    fn inline_scheduler_executes_all_workers_and_overlapped_tasks() {
+    fn drains_route_each_nonempty_stage_to_its_own_task_kind() {
+        struct RecordingScheduler(AtomicUsize);
+        const KINDS: [TaskKind; 3] = [
+            TaskKind::BroadPhasePairs,
+            TaskKind::SolverGang,
+            TaskKind::FinalizeBodies,
+        ];
+        impl TaskScheduler for RecordingScheduler {
+            fn worker_count(&self) -> usize {
+                2
+            }
+            fn scope_workers(
+                &self,
+                kind: TaskKind,
+                count: usize,
+                f: &(dyn Fn(usize) + Send + Sync),
+            ) {
+                let ordinal = self.0.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(kind, KINDS[ordinal]);
+                InlineScheduler.scope_workers(kind, count, f);
+            }
+        }
+        let plan = [
+            StepStage {
+                kind: TaskKind::IslandSplit,
+                units: 0,
+            },
+            StepStage {
+                kind: KINDS[0],
+                units: 3,
+            },
+            StepStage {
+                kind: KINDS[1],
+                units: 2,
+            },
+            StepStage {
+                kind: KINDS[2],
+                units: 1,
+            },
+        ];
+        for batched in [false, true] {
+            let scheduler = RecordingScheduler(AtomicUsize::new(0));
+            let session = StepSession::new(1, &plan);
+            let run = |kind, stage, _| {
+                assert_eq!(scheduler.0.load(Ordering::Relaxed), stage);
+                assert_eq!(kind, KINDS[stage - 1]);
+            };
+            if batched {
+                assert!(session.drain_batched(&scheduler, 2, run));
+            } else {
+                assert!(session.drain(&scheduler, run));
+            }
+            assert_eq!(scheduler.0.load(Ordering::Relaxed), KINDS.len());
+        }
+    }
+
+    #[test]
+    fn inline_scheduler_executes_all_workers() {
         let sched = InlineScheduler;
         assert_eq!(sched.worker_count(), 1);
 
@@ -587,17 +558,6 @@ mod tests {
             sum.fetch_add(idx + 1, Ordering::Relaxed);
         });
         assert_eq!(sum.load(Ordering::Relaxed), 10);
-
-        let mut order = [0u8; 2];
-        let (first, second) = order.split_at_mut(1);
-        let mut side = || {
-            second[0] = 2;
-        };
-        let mut fg = || {
-            first[0] = 1;
-        };
-        sched.join_overlapped(TaskKind::TreeRebuild, &mut side, &mut fg);
-        assert_eq!(order, [1, 2]);
     }
 
     #[cfg(feature = "std")]
@@ -616,12 +576,6 @@ mod tests {
             true
         });
         assert!(calls.iter().all(|n| n.load(Ordering::Relaxed) == 1));
-        for workers in [1, 2] {
-            let scheduler = ScopedThreadScheduler::new(workers);
-            let (mut side, mut main) = (0, 0);
-            scheduler.join_overlapped(TaskKind::TreeRebuild, &mut || side += 1, &mut || main += 1);
-            assert_eq!((side, main), (1, 1));
-        }
     }
 
     #[test]
@@ -713,7 +667,7 @@ mod tests {
     fn recursive_resident_solver_never_waits_on_outer_workers() {
         use crate::disjoint::{GangSlices, run_solver_gang};
         let pool = ResidentThreadPool::new(2);
-        for kind in [TaskKind::Sensors, TaskKind::SolverGang] {
+        for kind in [TaskKind::NarrowPhaseCollide, TaskKind::SolverGang] {
             pool.scope_workers(kind, 2, &|i| {
                 if i != 0 {
                     return;
@@ -749,7 +703,7 @@ mod tests {
                 pool.scope_workers(TaskKind::SolverGang, n, &|i| {
                     let id = std::thread::current().id();
                     assert_eq!(*ids[i].get_or_init(|| id), id);
-                    pool.scope_workers(TaskKind::Sensors, 1, &|j| assert_eq!(j, 0));
+                    pool.scope_workers(TaskKind::NarrowPhaseCollide, 1, &|j| assert_eq!(j, 0));
                 });
             }
             let plan = [StepStage {
@@ -777,7 +731,7 @@ mod tests {
                 if i == 0 {
                     assert_eq!(std::thread::current().id(), caller);
                 }
-                pool.scope_workers(TaskKind::Sensors, 2, &|_| {
+                pool.scope_workers(TaskKind::NarrowPhaseCollide, 2, &|_| {
                     calls[i].fetch_add(1, Ordering::Relaxed);
                 });
             });
