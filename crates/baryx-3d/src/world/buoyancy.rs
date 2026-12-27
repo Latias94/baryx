@@ -96,7 +96,7 @@ pub struct BuoyancyResult3d<P = Vec3> {
     pub relative_center_of_buoyancy: Vec3,
 }
 
-fn scaled_impulse(v: Vec3, scale: f64) -> Res<Vec3> {
+pub(super) fn scaled_impulse(v: Vec3, scale: f64) -> Res<Vec3> {
     let j = (v.to_dvec3() * scale)
         .sub_to_f32(DVec3::ZERO)
         .flush_subnormal();
@@ -108,7 +108,7 @@ pub use baryx_core::BuoyancyWakePolicy;
 
 // Solve (I + D J M^-1 J^T) impulse = -D velocity in point/spin coordinates.
 // Locked rows of M^-1 vanish. No matrix inverse or heap scratch is needed.
-fn coupled_drag(
+pub(super) fn coupled_drag(
     r: &Rigid,
     arm: Vec3,
     v: Vec3,
@@ -181,7 +181,14 @@ fn coupled_drag(
 // Use the actual locked world-space inverse mass and inertia. For a common
 // scale t the change in kinetic energy in the fluid frame is
 // -t * work + t² * response / 2. Only the combined kinetic energy must decrease.
-fn drag_scale(rigid: &Rigid, arm: Vec3, v: Vec3, spin: Vec3, j: Vec3, torque: Vec3) -> Res<f64> {
+pub(super) fn drag_scale(
+    rigid: &Rigid,
+    arm: Vec3,
+    v: Vec3,
+    spin: Vec3,
+    j: Vec3,
+    torque: Vec3,
+) -> Res<f64> {
     let angular = arm.cross(j) + torque;
     let dw = rigid.inv_i.mul_vec3(angular);
     let dv = product(j, rigid.inv_mass);
@@ -318,6 +325,8 @@ impl<P: WorldPos3> World3dCore<P> {
         finite(
             dt.is_finite()
                 && quadratic_drag.is_finite()
+                && valid_pos(result.center_of_buoyancy)
+                && result.submerged_fraction.is_finite()
                 && result.relative_center_of_buoyancy.is_finite()
                 && result.waterplane_area.is_finite()
                 && result.submerged_volume.is_finite()
@@ -325,6 +334,7 @@ impl<P: WorldPos3> World3dCore<P> {
         )?;
         check(
             quadratic_drag >= 0.
+                && (0.0..=1.0).contains(&result.submerged_fraction)
                 && result.waterplane_area >= 0.
                 && (0.0..=result.total_volume).contains(&result.submerged_volume),
         )?;

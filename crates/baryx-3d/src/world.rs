@@ -12,6 +12,7 @@ use baryx_core::{
 };
 use foundation::{bvh::*, cow::*, hash::*, id::IdPool, math::*, simd::*};
 use geom::Manifold3d;
+pub(crate) mod areas;
 mod buoyancy;
 mod explosion;
 mod pull_step;

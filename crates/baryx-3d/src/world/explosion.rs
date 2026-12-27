@@ -221,7 +221,7 @@ fn surface_triangle(shape: &Shape3d, index: u32) -> Option<[Vec3; 3]> {
 }
 
 /// Analytic projected cross-sectional area of a convex shape along a unit local direction `u`.
-fn projected_area_3d(shape: &Shape3d, u: Vec3) -> f32 {
+pub(super) fn projected_area_3d(shape: &Shape3d, u: Vec3) -> f32 {
     let au = u.abs();
     let area = match shape.baked() {
         Shape3d::Sphere(s) => PI * s.radius * s.radius,
