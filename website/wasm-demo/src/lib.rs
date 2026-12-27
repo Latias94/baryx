@@ -44,6 +44,33 @@ struct WorldSummary {
 }
 
 impl Demo {
+    /// Deepest active rigid contact in meters. Speculative gaps contribute zero.
+    pub fn telemetry_max_penetration(&self) -> f32 {
+        let mut depth = 0.0_f32;
+        let mut sample = |separation: f32| {
+            if separation.is_finite() && -separation > depth {
+                depth = -separation;
+            }
+        };
+        let mut visit_2d = |world: &baryx_2d::World2d| {
+            world.visit_contact_manifolds(|_, _, patch| {
+                for point in patch.points() {
+                    sample(point.separation);
+                }
+            });
+        };
+        match &self.scene {
+            Scene::Plane(t) => visit_2d(&t.world),
+            Scene::Car2d(c) => visit_2d(&c.world),
+            Scene::Space(s) => s.world.visit_contact_manifolds(|_, _, patch| {
+                for point in patch.points() {
+                    sample(point.separation);
+                }
+            }),
+        }
+        depth
+    }
+
     fn count(&self) -> usize {
         match &self.scene {
             Scene::Plane(t) => t.world.body_count(),
@@ -638,11 +665,58 @@ pub extern "C" fn telemetry_max_lin_speed() -> f32 {
 pub extern "C" fn telemetry_max_ang_speed() -> f32 {
     read(|d| sample_telemetry(d).max_ang_speed)
 }
+#[unsafe(no_mangle)]
+pub extern "C" fn telemetry_max_penetration() -> f32 {
+    read(|d| d.telemetry_max_penetration())
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use baryx_3d::BodyType;
+
+    #[test]
+    fn penetration_matches_deepest_sphere_below_floor() {
+        use baryx_3d::{BodyDesc3d, Shape3d, ShapeDesc3d, Sphere3d};
+
+        assert_eq!(init_scene(12), 1);
+        let expected = read(|d| {
+            let Scene::Space(s) = &mut d.scene else {
+                unreachable!()
+            };
+            let world = &mut s.world;
+            let ids = [(-2., 0.498), (0., 0.49), (2., 0.505)].map(|(x, y)| {
+                let id = world
+                    .create_body(BodyDesc3d::dynamic_at(Vec3::new(x, y, 0.)))
+                    .unwrap();
+                let shape = Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap());
+                world.attach_shape(id, ShapeDesc3d::new(shape)).unwrap();
+                id
+            });
+            world.step(DT).unwrap();
+            ids.map(|id| 0.5 - world.body_transform(id).unwrap().p.y)
+        });
+        assert!(expected[1] > expected[0] && expected[0] > 0. && expected[2] < 0.);
+        assert!((telemetry_max_penetration() - expected[1]).abs() <= f32::EPSILON);
+    }
+
+    #[test]
+    fn penetration_tracks_current_rigid_contacts_and_resets() {
+        for id in [0, 2, 13, 12] {
+            assert_eq!(init_scene(id), 1);
+            assert_eq!(telemetry_max_penetration(), 0.0);
+            let mut peak = 0.0_f32;
+            for _ in 0..60 {
+                assert_eq!(step_scene(), 1);
+                let depth = telemetry_max_penetration();
+                assert!(depth.is_finite() && depth >= 0.0);
+                peak = max_f32(peak, depth);
+            }
+            assert_eq!(peak > 0.0, id != 12, "scene {id}: {peak}");
+            assert_eq!(reset_scene(), 1);
+            assert_eq!(telemetry_max_penetration(), 0.0);
+        }
+    }
 
     fn dynamics(s: &Space) -> Vec<baryx_3d::BodyId> {
         let mut ids = Vec::new();

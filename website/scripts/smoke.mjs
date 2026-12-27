@@ -33,11 +33,17 @@ const HIDE_BODIES = 1 << 13;
 
 function geometry(flags = 1) {
   api.render_debug(flags, 0.35, 0.22, 15);
+  checkLinesAndPoints();
+}
+
+function checkLinesAndPoints() {
   for (const [kind, stride] of [['line', 7], ['point', 5]]) {
     const count = api[kind + '_count']();
     assert(count > 0);
     const data = new Float32Array(api.memory.buffer, api[kind + '_buf_ptr'](), count * stride);
-    assert(data.every((v, i) => i % stride === stride - 1 || Number.isFinite(v)));
+    // The last word is packed RGBA, not an f32 coordinate or point size.
+    assert(data.every((v, i) => i % stride === stride - 1 || Number.isFinite(v)),
+      `non-finite ${kind} vertex at tick ${api.get_tick()}`);
   }
 }
 
@@ -169,6 +175,19 @@ const SCENES = [
   { id: 17, name: 'tracked-ramp',     bodies: 5,   ticks: 600,  minY: 0.25,  maxY: 4.0,  maxRadius: 12.0, maxLinSpeed: 25.0, maxAngSpeed: 25.0 },
 ];
 
+// Whole-run limits in meters, including first impact. Scene 14 includes the
+// four alternating-yaw watchtowers and a mixed-shape central pyramid.
+const STACK_LIMITS = new Map([
+  [0, 0.0015], [1, 0.0075], [5, 0.0007], [14, 0.0095],
+]);
+
+function penetration(name) {
+  const depth = api.telemetry_max_penetration();
+  assert(Number.isFinite(depth) && depth >= 0,
+    `${name} tick ${api.get_tick()}: invalid penetration ${depth}`);
+  return depth;
+}
+
 function runTelemetryGate(spec, opts = {}) {
   assert.equal(api.reset_scene(), 1, `reset before telemetry for ${spec.name}`);
   let observedMinY = Infinity;
@@ -176,6 +195,8 @@ function runTelemetryGate(spec, opts = {}) {
   let observedMaxR = 0;
   let observedMaxV = 0;
   let observedMaxW = 0;
+  let maxPenetration = 0;
+  const limit = STACK_LIMITS.get(spec.id);
 
   for (let t = 0; t < spec.ticks; t++) {
     if ((spec.id === 4 || spec.id === 12 || spec.id === 13) && t === 150) {
@@ -192,6 +213,11 @@ function runTelemetryGate(spec, opts = {}) {
     }
     assert.equal(api.step_scene(), 1, `${spec.name} failed step at tick ${t}`);
 
+    const depth = penetration(spec.name);
+    maxPenetration = Math.max(maxPenetration, depth);
+    if (limit !== undefined) {
+      assert(depth <= limit, `${spec.name} tick ${t + 1}: penetration ${depth} > ${limit} m`);
+    }
     const nonfinite = api.telemetry_nonfinite_count();
     assert.equal(nonfinite, 0, `${spec.name} tick ${t}: ${nonfinite} non-finite values`);
 
@@ -216,9 +242,20 @@ function runTelemetryGate(spec, opts = {}) {
     observedMaxV = Math.max(observedMaxV, maxV);
     observedMaxW = Math.max(observedMaxW, maxW);
   }
+  if (limit !== undefined) {
+    assert(maxPenetration > 0, `${spec.name}: missing rigid contacts`);
+    assert(api.get_sleeping_count() > 0, `${spec.name}: no sleeping bodies`);
+    if (spec.id !== 14) assert.equal(api.get_awake_count(), 0, spec.name);
+  }
+  if (api.get_sleeping_count() > 0) {
+    // Inspect all three buffers from the same draw, including empty BVH subtrees.
+    checkTriangles(WAVE4B_ALL_LAYERS | VIEW_XRAY, spec, 'sleeping');
+    checkLinesAndPoints();
+  }
   geometry();
   return {
     ticks: spec.ticks,
+    maxPenetration,
     minY: Number(observedMinY.toFixed(3)),
     maxY: Number(observedMaxY.toFixed(3)),
     maxR: Number(observedMaxR.toFixed(3)),
@@ -358,6 +395,13 @@ for (const spec of SCENES) {
   });
 }
 assert.equal(api.init_scene(18), 0);
+// VRM runs separately from the rigid world. Its static floor has no contacts.
+assert.equal(api.init_scene(12), 1);
+for (let t = 0; t < 360; t++) {
+  step(1);
+  assert.equal(penetration('vrm'), 0);
+}
+console.log({ scene: 12, name: 'vrm', maxPenetration: penetration('vrm') });
 console.log(`ALL ${SCENES.length} NON-VRM WASM SCENES PASSED DETERMINISM + PHYSICS TELEMETRY GATE.`);
 
 // Verify BARYXREC v1 Dual-Peer Diff Replayer exports, 1-ULP pinpointing, and export/re-import roundtrip.
