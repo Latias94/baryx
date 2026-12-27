@@ -423,19 +423,56 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
     pub(in crate::world) fn publish(&mut self) -> Res {
+        self.publish_with(&InlineScheduler)
+    }
+    pub(in crate::world) fn publish_with(&mut self, scheduler: &dyn TaskScheduler) -> Res {
         if !self.dirty {
             return Ok(());
         }
         let mode = self.s.config.simd_mode;
-        self.layers.awake.commit_updates(1.0);
-        let sleeping = ::core::mem::take(&mut self.broad.sleeping_changed);
-        let statics = ::core::mem::take(&mut self.broad.static_changed);
-        if sleeping {
-            self.layers.sleeping.commit_sparse_updates();
+        let sleeping = self.broad.sleeping_changed;
+        let statics = self.broad.static_changed;
+        let layers = &mut self.layers;
+        if (sleeping || statics)
+            && self.proxies_by_shape.len() >= 128
+            && scheduler.worker_count() > 1
+        {
+            let mut jobs = [
+                Some(&mut layers.awake),
+                sleeping.then_some(&mut layers.sleeping),
+                statics.then_some(&mut layers.static_tree),
+            ];
+            if !sleeping {
+                jobs.swap(1, 2);
+            }
+            for_each_dense_chunk(
+                &mut jobs[..1 + sleeping as usize + statics as usize],
+                1,
+                TaskKind::TreeRebuild,
+                scheduler,
+                |base, jobs| {
+                    for (i, job) in jobs.iter_mut().enumerate() {
+                        if let Some(tree) = job {
+                            if base + i == 0 {
+                                tree.commit_updates(1.0);
+                            } else {
+                                tree.commit_sparse_updates();
+                            }
+                        }
+                    }
+                },
+            )?;
+        } else {
+            layers.awake.commit_updates(1.0);
+            if sleeping {
+                layers.sleeping.commit_sparse_updates();
+            }
+            if statics {
+                layers.static_tree.commit_sparse_updates();
+            }
         }
-        if statics {
-            self.layers.static_tree.commit_sparse_updates();
-        }
+        self.broad.sleeping_changed = false;
+        self.broad.static_changed = false;
         self.update_parked_sensors(sleeping, statics)?;
         let b = &mut self.broad;
         b.moved.clear();
@@ -459,7 +496,7 @@ impl<P: WorldPos3> World3dCore<P> {
         {
             b.dirty_keys = true;
         }
-        self.layers.awake.query_moved_self_pairs(mode, &mut b.found);
+        b.query_moved(&self.layers.awake, None, mode, scheduler)?;
         self.ingest()?;
         for (owner, changed) in [
             (ProxyOwner::Sleeping, sleeping),
@@ -468,18 +505,20 @@ impl<P: WorldPos3> World3dCore<P> {
             if self.layers.tree(owner).committed().leaves().is_empty() {
                 continue;
             }
-            self.layers.awake.query_moved_vs_tree(
-                self.layers.tree(owner).committed(),
+            self.broad.query_moved(
+                &self.layers.awake,
+                Some(self.layers.tree(owner).committed()),
                 mode,
-                &mut self.broad.found,
-            );
+                scheduler,
+            )?;
             self.ingest()?;
             if changed && !self.layers.awake.committed().leaves().is_empty() {
-                self.layers.tree(owner).query_moved_vs_tree(
-                    self.layers.awake.committed(),
+                self.broad.query_moved(
+                    self.layers.tree(owner),
+                    Some(self.layers.awake.committed()),
                     mode,
-                    &mut self.broad.found,
-                );
+                    scheduler,
+                )?;
                 self.ingest()?;
             }
         }
@@ -723,5 +762,57 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.preflight_wakes()?;
         self.commit_wakes()
+    }
+}
+
+impl Broad {
+    // Match DynamicBvh4's directed cross-layer pairs and undirected self pairs.
+    // Only the joined, canonical stream is allowed to touch the pair table.
+    fn query_moved(
+        &mut self,
+        source: &DynamicBvh4_3d,
+        target: Option<&Bvh4Tree3d>,
+        mode: SimdMode,
+        scheduler: &dyn TaskScheduler,
+    ) -> Res {
+        let moved = source.moved_proxies();
+        if moved.len() < 128 || scheduler.worker_count() <= 1 {
+            if let Some(other) = target {
+                source.query_moved_vs_tree(other, mode, &mut self.found);
+            } else {
+                source.query_moved_self_pairs(mode, &mut self.found);
+            }
+            return Ok(());
+        }
+        let other = target.unwrap_or_else(|| source.committed());
+        let width = moved.len().div_ceil(self.query_chunks.len()).max(64);
+        let chunks = &mut self.query_chunks[..moved.len().div_ceil(width)];
+        for_each_dense_chunk(chunks, 1, TaskKind::TreeRebuild, scheduler, |base, outs| {
+            for (i, out) in outs.iter_mut().enumerate() {
+                out.clear();
+                let start = (base + i) * width;
+                for &id in &moved[start..(start + width).min(moved.len())] {
+                    let Some(slot) = source.leaf_for_proxy(id) else {
+                        continue;
+                    };
+                    let leaf = &source.committed().leaves()[slot];
+                    let a = leaf.leaf_id;
+                    other.query_aabb_with(leaf.bounds, leaf.filter, mode, |b| {
+                        if target.is_some() {
+                            out.push((a, b));
+                        } else if a != b {
+                            out.push((a.min(b), a.max(b)));
+                        }
+                    });
+                }
+            }
+        })?;
+        self.found.clear();
+        for out in chunks {
+            self.found.append(out);
+        }
+        self.found.sort_unstable();
+        self.found.dedup();
+        Ok(())
     }
 }

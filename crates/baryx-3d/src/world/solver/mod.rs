@@ -7,12 +7,14 @@ mod batch;
 mod contact;
 mod contact_kernel;
 mod integrate;
+mod island_groups;
 mod joints;
 mod pack;
 mod patch;
 mod simd_ops;
 mod stages;
 mod step;
+mod store;
 #[cfg(test)]
 mod tests;
 
@@ -28,12 +30,14 @@ use batch::*;
 use contact::*;
 use contact_kernel::*;
 use integrate::*;
+use island_groups::*;
 use joints::*;
 use pack::*;
 use patch::*;
 use simd_ops::*;
 use stages::Context;
-use step::{log_state, quarantine_pair, sanitize, sanitize_parallel};
+use step::{log_state, quarantine_pair, sanitize};
+use store::*;
 
 // Exact, ordered inputs to greedy coloring. Full generational handles and
 // slots distinguish even a swap-remove followed by reuse of the same index.
@@ -219,6 +223,7 @@ pub(super) struct Scratch<P> {
     prepared: Preparation<P>,
     pub tracks: Tracks,
     graph: ConstraintGraph,
+    colors: CanonicalColors,
     proof: DisjointVerifier,
     budget: Vec<Budget>,
     read: Vec<BodyState3d>,
@@ -280,6 +285,8 @@ impl Kind {
 
 impl<P> Scratch<P> {
     pub(super) fn reserve(&mut self, bodies: usize, pairs: usize, mode: SimdMode) -> Res {
+        self.invalidate_colors();
+        self.colors.reserve(pairs)?;
         reserve(&mut self.prepared.topology.awake, bodies)?;
         reserve(&mut self.prepared.topology.contacts, pairs)?;
         reserve(&mut self.prepared.topology.joints, pairs)?;
@@ -349,6 +356,10 @@ impl<P> Scratch<P> {
             return true;
         };
         self.read[i + 1].lin_vel == velocity && mask(b.linear, b.bits) != Vec3::ZERO
+    }
+    pub(super) fn invalidate_colors(&mut self) {
+        self.colors.invalidate();
+        self.invalidate_plan();
     }
     pub(super) fn invalidate_plan(&mut self) {
         self.prepared.topology.valid = false;

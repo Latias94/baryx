@@ -544,6 +544,7 @@ pub(super) struct Broad {
     pub candidates: Vec<PairKey>,
     candidate_mask: Vec<u8>,
     pub found: Vec<(u32, u32)>,
+    pub query_chunks: [Vec<(u32, u32)>; 32],
     pub moved: Vec<u32>,
     blocks: Vec<NarrowBlock>,
     has_mesh_cache: bool,

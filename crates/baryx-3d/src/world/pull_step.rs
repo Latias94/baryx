@@ -363,7 +363,7 @@ impl<P: WorldPos3> World3dCore<P> {
         hooks: Option<&dyn PhysicsHooks3d>,
     ) -> Res {
         match kind {
-            TaskKind::BroadPhasePairs => self.publish().map(|_| self.profile.mark(0)),
+            TaskKind::BroadPhasePairs => self.publish_with(scheduler).map(|_| self.profile.mark(0)),
             TaskKind::NarrowPhaseCollide => self.detect(dt, scheduler, filter, hooks),
             TaskKind::SolverGang => self.solve(
                 dt,
@@ -389,7 +389,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             .and_then(|_| {
                 self.profile.mark(7);
-                self.publish()?;
+                self.publish_with(scheduler)?;
                 self.profile.mark(8);
                 Ok(())
             }),

@@ -117,6 +117,14 @@ pub struct StepProfile3d {
     pub active: usize,
     /// The canonical coloring and packed lane plan both matched this step.
     pub reused_solver_plan: bool,
+    /// Number of canonical constraint rows retained without recoloring.
+    pub reused_color_rows: usize,
+    /// Persistent multi-manifold pairs refreshed in their existing slabs.
+    pub refreshed_slabs: usize,
+    /// Box pairs whose exact geometric inputs matched a previous query.
+    pub recycled_boxes: usize,
+    /// Number of independent groups executed in the local solver wave.
+    pub island_groups: usize,
     /// Serial dynamic contact constraints.
     pub overflow: usize,
     /// Inactive proxy lookups during tight candidate filtering, including static supports.

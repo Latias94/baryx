@@ -352,10 +352,6 @@ impl<const W: usize> Anchors<W> {
             .as_deref()
             .map_or(breakage::Peak::default(), |p| p.lanes[i])
     }
-    #[inline(always)]
-    pub(super) fn has_breakable(&self) -> bool {
-        self.peaks.as_deref().is_some_and(|p| p.any)
-    }
     // As in Joint::prepare, bounded spherical rows need no scalar inverse.
     // The SIMD kernel evaluates K at the current pose, including after Relax.
     #[allow(clippy::too_many_arguments)]

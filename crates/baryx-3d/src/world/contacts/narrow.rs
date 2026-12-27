@@ -8,6 +8,8 @@ pub(super) const BLOCK_STRIDE: usize = BLOCK * 8;
 #[derive(Default)]
 pub(super) struct NarrowBlock {
     pub(super) persistent: bool,
+    pub(super) recycled_boxes: usize,
+    pub(super) boxes: Vec<Option<BoxMemo>>,
     pub(super) has_mesh: bool,
     pub(super) has_sensor: bool,
     pub(super) has_sleep: bool,
@@ -48,15 +50,45 @@ pub(super) fn is_touching(m: &Manifold3d, persisted: bool) -> bool {
     m.points().iter().any(|p| p.separation <= limit)
 }
 impl NarrowBlock {
-    // An unchanged sequence of single manifolds has no new endpoints or
-    // sleeping proxies. Verify the whole sequence before updating in place.
-    pub(super) fn persistent_pairs(&self, previous: &[Pair]) -> bool {
-        self.hits.len() == previous.len()
-            && self
-                .hits
-                .iter()
-                .zip(previous)
-                .all(|(&(key, n), p)| n == 1 && p.count == 1 && key == p.key)
+    // Validate *all* slots before mutating any warm state. For a slab the
+    // canonical transfer greedily consumes the best aligned unused normal,
+    // preferring the LAST tied slot. Prove that this permutation is identity.
+    pub(super) fn persistent_pairs(&self, previous: &[Pair], contacts: &Contacts) -> bool {
+        if self.hits.len() != previous.len() || self.has_sensor || self.has_sleep {
+            return false;
+        }
+        let mut start = 0;
+        for (&(key, n), p) in self.hits.iter().zip(previous) {
+            if key != p.key || n != p.count as usize || n == 0 {
+                return false;
+            }
+            if n > 1 {
+                let old = contacts.warm(p);
+                for (i, m) in self.manifolds[start..start + n].iter().enumerate() {
+                    let w = &old[i];
+                    let dot = w.normal.dot(m.normal);
+                    if dot <= 0.9
+                        || old[i + 1..]
+                            .iter()
+                            .any(|other| other.normal.dot(m.normal) >= dot)
+                        || w.count != m.point_count as usize
+                        || m.points().iter().enumerate().any(|(j, p)| {
+                            w.ids[j] != p.feature_id.0
+                                || w.subshape_a[j] != p.subshape_a
+                                || w.subshape_b[j] != p.subshape_b
+                                || (w.anchors[j][0] - p.local_anchor_a).length_squared()
+                                    > 0.005 * 0.005
+                                || (w.anchors[j][1] - p.local_anchor_b).length_squared()
+                                    > 0.005 * 0.005
+                        })
+                    {
+                        return false;
+                    }
+                }
+            }
+            start += n;
+        }
+        true
     }
     pub(super) fn refresh(
         &self,
@@ -66,9 +98,16 @@ impl NarrowBlock {
         transfers: &mut usize,
     ) -> bool {
         let mut any_changed = false;
-        for (i, (p, m)) in pairs.iter_mut().zip(&self.manifolds).enumerate() {
-            p.start = start + i;
-            let touching = is_touching(m, p.touching && p.sensor.is_none());
+        let mut cursor = 0;
+        for (i, p) in pairs.iter_mut().enumerate() {
+            let ordinal = cursor;
+            p.start = start + cursor;
+            cursor += p.count as usize;
+            let ms = &self.manifolds[ordinal..cursor];
+            let m = &ms[0];
+            let touching = ms
+                .iter()
+                .any(|m| is_touching(m, p.touching && p.sensor.is_none()));
             let changed = touching != p.touching;
             transitions[i] = changed;
             any_changed |= changed;
@@ -86,7 +125,7 @@ impl NarrowBlock {
                         next.roll = w.roll;
                         next.spin = w.spin;
                         next.last_h = w.last_h;
-                        transfer_loads(w, m, &mut next, self.prediction(i));
+                        transfer_loads(w, m, &mut next, self.prediction(ordinal));
                         if transferred_seam(w, m, &next) {
                             *transfers += 1;
                         }
@@ -148,6 +187,7 @@ impl NarrowBlock {
         self.tight = 0;
         self.box_nanos = 0;
         self.box_pairs = 0;
+        self.recycled_boxes = 0;
         self.penetration = 0.;
         self.manifolds.clear();
         let mode = s.config.simd_mode;
@@ -331,22 +371,47 @@ impl NarrowBlock {
                         self.manifolds.extend_from_slice(&self.mesh);
                     }
                 }
+                (Shape3d::Box(a), Shape3d::Box(b)) => {
+                    // A raw box query is a pure function of exactly these bits.
+                    // Even signed zero must match. Wall clipping, materials, hooks
+                    // and compound IDs are deliberately applied AFTER the memo.
+                    let key = BoxKey {
+                        shapes: [box_bits(a.half_extents, ta), box_bits(b.half_extents, tc)],
+                        limit: limit.to_bits(),
+                        mode,
+                    };
+                    if self.boxes.len() <= slot {
+                        self.boxes.resize(BLOCK, None);
+                    }
+                    let m = if let Some(saved) = &self.boxes[slot]
+                        && saved.key == key
+                    {
+                        self.recycled_boxes += 1;
+                        saved.manifold
+                    } else {
+                        let m = aligned_faces(left, ta, right, tc, limit).unwrap_or_else(|| {
+                            let begin = clock.map_or(0, |now| now());
+                            let mut m = general_contact(left, ta, right, tc, limit, mode);
+                            if let Some(now) = clock {
+                                self.box_nanos += now().saturating_sub(begin);
+                                self.box_pairs += 1;
+                            }
+                            if m.point_count == 4 {
+                                sort4_points(&mut m.points);
+                            }
+                            m
+                        });
+                        self.boxes[slot] = Some(BoxMemo { key, manifold: m });
+                        m
+                    };
+                    if m.point_count != 0 {
+                        self.manifolds.push(m);
+                    }
+                }
                 _ => {
-                    let mut m = aligned_faces(left, ta, right, tc, limit).unwrap_or_else(|| {
-                        let time = clock.filter(|_| boxes);
-                        let begin = time.map_or(0, |now| now());
-                        let mut result = general_contact(left, ta, right, tc, limit, mode);
-                        if let Some(now) = time {
-                            self.box_nanos += now().saturating_sub(begin);
-                            self.box_pairs += 1;
-                        }
-                        if result.point_count == 4 && boxes {
-                            sort4_points(&mut result.points);
-                        }
-                        result
-                    });
+                    let mut m = aligned_faces(left, ta, right, tc, limit)
+                        .unwrap_or_else(|| general_contact(left, ta, right, tc, limit, mode));
                     if m.point_count == 4
-                        && !boxes
                         && (matches!(left, Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_))
                             || matches!(right, Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_)))
                     {
@@ -1043,4 +1108,22 @@ pub(super) fn weld<P: WorldPos3>(
         }
     }
     Ok(changed)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct BoxKey {
+    shapes: [[u32; 10]; 2],
+    limit: u32,
+    mode: SimdMode,
+}
+#[derive(Clone, Copy)]
+pub(super) struct BoxMemo {
+    key: BoxKey,
+    manifold: Manifold3d,
+}
+fn box_bits(h: Vec3, t: Transform3) -> [u32; 10] {
+    [
+        h.x, h.y, h.z, t.p.x, t.p.y, t.p.z, t.q.x, t.q.y, t.q.z, t.q.w,
+    ]
+    .map(f32::to_bits)
 }

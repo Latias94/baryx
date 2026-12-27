@@ -47,20 +47,6 @@ pub(super) fn sanitize(states: &mut [BodyState3d]) {
         }
     }
 }
-pub(super) fn sanitize_parallel(
-    states: &mut [BodyState3d],
-    scheduler: &dyn TaskScheduler,
-    min_parallel: usize,
-) -> Res {
-    if scheduler.worker_count() > 1 && states.len() >= min_parallel.max(256) {
-        for_each_dense_chunk(states, 256, TaskKind::SolverGang, scheduler, |_, chunk| {
-            sanitize(chunk);
-        })
-    } else {
-        sanitize(states);
-        Ok(())
-    }
-}
 pub(super) fn log_state(
     #[cfg(feature = "articulation")] trees: Option<&trees::Trees<impl WorldPos3>>,
     log: &mut DeterminismLog,
@@ -191,15 +177,12 @@ impl<P: WorldPos3> World3dCore<P> {
         let cacheable = cacheable && !s.trees.any_awake();
         let reuse = topology.refresh(s, self.broad.persistent_contacts)? && cacheable && !relinked;
         if !reuse {
-            self.solver.w4.statics.built = false;
-            self.solver.w8.statics.built = false;
             self.solver.w4.islands.built = false;
             self.solver.w8.islands.built = false;
             self.solver.w4.planned = false;
             self.solver.w8.planned = false;
             self.solver.w4.verified.invalidate();
             self.solver.w8.verified.invalidate();
-            graph.clear_for_awake_set(s.sets.awake_set.sims.len());
         }
         let awake_len = s.sets.awake_set.sims.len();
         let islands_stable = reuse && !relinked && topology.islands_cached;
@@ -288,23 +271,11 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         }
         topology.islands_cached = cacheable;
-        if !reuse {
-            for (k, p) in topology.contacts.iter().enumerate() {
-                if p.sensor.is_some() {
-                    continue;
-                }
-                let [a, b] = p.slots;
-                let (ids, n) = owners(a, b);
-                if n == 0 {
-                    continue;
-                }
-                if p.count > 1 || p.concave.contains(&true) {
-                    graph.try_add_rigid_mesh_contact(k as u32, p.count, &ids[..n])?;
-                } else {
-                    graph.try_add_contact(k as u32, &ids[..n])?;
-                }
-            }
-        }
+        self.profile.reused_color_rows = if reuse {
+            self.solver.colors.len()
+        } else {
+            self.solver.colors.update(graph, topology, cacheable)?
+        };
         if reuse {
             for &(body_a, body_b, steps, iters) in &topology.extra_budget_joints {
                 request(g, body_a, steps, iters);
@@ -323,9 +294,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 {
                     continue;
                 }
-                let (ids, n) = owners(a, b);
-                if n > 0 {
-                    graph.try_add_joint(k as u32, &ids[..n])?;
+                if owners(a, b).1 > 0 {
                     breakable += usize::from(d.breakable());
                     if d.extra_substeps != 0 || d.extra_solver_iterations != 0 {
                         topology.extra_budget_joints.push((
@@ -750,6 +719,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let level = SimdLevel::resolve(solver_mode(cfg.simd_mode));
         let Scratch {
             prepared,
+            colors: _,
             tracks,
             graph,
             proof,

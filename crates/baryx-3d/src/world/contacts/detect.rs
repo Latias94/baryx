@@ -55,6 +55,8 @@ impl Broad {
                 seams
                     .try_reserve_exact(BLOCK)
                     .map_err(|_| PhysicsError::CapacityExceeded)?;
+                let mut boxes = Vec::new();
+                reserve(&mut boxes, BLOCK)?;
                 let mut triangle_cache = Vec::new();
                 triangle_cache
                     .try_reserve_exact(BLOCK)
@@ -69,6 +71,7 @@ impl Broad {
                     predictions,
                     hits,
                     seams,
+                    boxes,
                     triangle_cache,
                     ..Default::default()
                 });
@@ -215,7 +218,7 @@ impl<P: WorldPos3> World3dCore<P> {
         self.wake_custom_supports()?;
         #[cfg(feature = "articulation")]
         if !self.s.trees.is_empty() {
-            self.publish()?;
+            self.publish_with(scheduler)?;
             self.wake_tree_swept(dt, filter, hooks)?;
             if self.s.trees.any_awake() {
                 let pair_limit = self.limits.map_or(usize::MAX, |v| v.2);
@@ -243,7 +246,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut parallel_begin_ready;
         let mut has_begin;
         loop {
-            self.publish()?;
+            self.publish_with(scheduler)?;
             unchanged = true;
             parallel_begin_ready = false;
             has_begin = false;
@@ -399,7 +402,8 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             let keys = &b.candidates;
             let suppressed = &b.suppressed;
-            let reuse = s.config.enable_warm_starting && keys.len() == s.contacts.pairs.len();
+            let reuse =
+                !mutated && s.config.enable_warm_starting && keys.len() == s.contacts.pairs.len();
             let clock = self.profile.clock;
             let block_chunk = if keys.len() < s.config.min_parallel_color_constraints {
                 n.max(1)
@@ -432,7 +436,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             .err();
                         block.persistent = reuse
                             && block.error.is_none()
-                            && block.persistent_pairs(&s.contacts.pairs[lo..hi]);
+                            && block.persistent_pairs(&s.contacts.pairs[lo..hi], &s.contacts);
                     }
                 },
             )?;
@@ -446,6 +450,8 @@ impl<P: WorldPos3> World3dCore<P> {
             self.profile.active = 0;
             self.profile.box_nanos = 0;
             self.profile.box_pairs = 0;
+            self.profile.recycled_boxes = 0;
+            self.profile.refreshed_slabs = 0;
             self.profile.tight = 0;
             self.profile.penetration = 0.;
             if let Some(err) = b.blocks[..n].iter().find_map(|block| block.error) {
@@ -612,12 +618,41 @@ impl<P: WorldPos3> World3dCore<P> {
                         }
                     }
                 }
+                // Slab offsets need not be dense after retirements. Keep the
+                // sparse writes ordered while inline refresh runs in parallel.
+                for (index, block) in b.blocks[..n]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| b.has_multi_manifold)
+                {
+                    for (j, &(_, count)) in block.hits.iter().enumerate() {
+                        if count == 1 {
+                            continue;
+                        }
+                        let k = index * BLOCK + j;
+                        let start = s.contacts.pairs[k].start - index * BLOCK_STRIDE;
+                        for (w, m) in s
+                            .contacts
+                            .warm_mut(k)
+                            .iter_mut()
+                            .zip(&block.manifolds[start..start + count])
+                        {
+                            // IDs, order and live point counts matched. The ordinary
+                            // transfer retains loads and clears transient reports.
+                            w.reported = [0.; 4];
+                            w.bounced = false;
+                            w.set_geometry(m);
+                        }
+                        self.profile.refreshed_slabs += 1;
+                    }
+                }
             }
             let mut total_hits = 0usize;
             for block in &b.blocks[..n] {
                 self.profile.active += block.manifolds.len();
                 self.profile.box_nanos += block.box_nanos;
                 self.profile.box_pairs += block.box_pairs;
+                self.profile.recycled_boxes += block.recycled_boxes;
                 self.profile.tight += block.tight;
                 self.profile.penetration = max_f32(self.profile.penetration, block.penetration);
                 total_hits += block.hits.len();

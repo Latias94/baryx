@@ -181,6 +181,11 @@ impl<P: WorldPos3> World3dCore<P> {
         reserve(&mut self.proxies_by_shape, shapes)?;
         let b = &mut self.broad;
         reserve(&mut b.found, pairs)?;
+        if shapes >= 128 {
+            for chunk in &mut b.query_chunks {
+                reserve(chunk, pairs.div_ceil(16))?;
+            }
+        }
         reserve(&mut b.parked_sensors, pairs)?;
         reserve(&mut b.keys, pairs)?;
         reserve(&mut b.candidates, pairs)?;
@@ -402,7 +407,7 @@ impl<P: WorldPos3> World3dCore<P> {
         // Packed lane indices belong to the old dense directory, even on a
         // journal rollback that restores the same tick and handle generations.
         self.broad.link_order = Default::default();
-        self.solver.invalidate_plan();
+        self.solver.invalidate_colors();
         self.dirty = true;
         let same = self.s.shapes.shares_directory_with(&snap.s.shapes)
             && Arc::ptr_eq(&self.s.chunks, &snap.s.chunks);

@@ -363,6 +363,11 @@ impl Custom {
         }
         changed
     }
+    pub(super) fn solver_bodies(&self) -> impl Iterator<Item = BodyId> + '_ {
+        self.blocks
+            .iter()
+            .flat_map(|b| b.object.bodies().iter().chain(&b.supports).copied())
+    }
     pub fn edges<'a, P: WorldPos3>(
         &'a self,
         s: &'a State<P>,

@@ -61,6 +61,7 @@ pub(super) struct Run {
     pub(super) count: usize,
     pub(super) stage: usize,
     pub(super) offset: usize,
+    pub(super) grain: usize,
     pub(super) all_static_a: bool,
     pub(super) all_isotropic: bool,
 }
@@ -188,6 +189,7 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
 }
 #[derive(Clone, Copy)]
 pub(super) struct Writeback {
+    pub(super) group: usize,
     pub(super) batch: usize,
     pub(super) lane: usize,
     // None means that the ordered store must handle a slab or empty pair.

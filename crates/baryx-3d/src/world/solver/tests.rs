@@ -56,6 +56,8 @@ fn local_islands_match_global_stages_after_plan_reuse() {
     );
     assert_eq!(world.last_determinism_log().entries(), stages);
     world.solver.w4.islands.count = 0;
+    world.solver.w4.islands.global_count = 512;
+    world.solver.w4.planned = false;
     world.step(dt).unwrap();
     assert!(world.solver.w4.planned);
     let reference = world.state_digest(DigestMode::ExactInternal).unwrap();
@@ -626,7 +628,7 @@ fn isotropic_columns_match_general_prepare_bit_for_bit() {
 }
 
 #[test]
-fn static_dispatch_uses_fixed_owner_ranges_and_rejects_dynamic_pairs() {
+fn static_and_dynamic_pairs_share_a_partition() {
     let mut world = World3d::try_with_config(
         Vec3::ZERO,
         SolverConfig {
@@ -657,8 +659,8 @@ fn static_dispatch_uses_fixed_owner_ranges_and_rejects_dynamic_pairs() {
             .unwrap();
     }
     world.step(1. / 60.).unwrap();
-    assert_eq!(world.solver.w4.statics.count, 2);
-    assert!(!world.solver.w4.planned);
+    assert_eq!(world.solver.w4.islands.count, 1);
+    assert_eq!(world.solver.w4.islands.groups[0].contacts.active, 65);
     let id = world
         .create_body(BodyDesc3d::dynamic_at(Vec3::new(0., 1., 0.)))
         .unwrap();
@@ -669,7 +671,9 @@ fn static_dispatch_uses_fixed_owner_ranges_and_rejects_dynamic_pairs() {
         )
         .unwrap();
     world.step(1. / 60.).unwrap();
-    assert_eq!(world.solver.w4.statics.count, 0);
+    assert_eq!(world.solver.w4.islands.count, 1);
+    assert_eq!(world.solver.w4.islands.groups[0].contacts.active, 66);
+    assert_eq!(world.solver.w4.contacts.active, 0);
     assert!(world.solver.w4.planned);
 }
 
@@ -732,4 +736,78 @@ fn link_order_and_suppression_survive_equal_length_replacement_and_restore() {
     check(&mut w, &ids[..3]);
     w.destroy_body(ids[0]).unwrap();
     check(&mut w, &ids[1..3]);
+}
+
+#[test]
+fn canonical_prefix_replay_matches_every_bucket_and_mask() {
+    let mut world = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            enable_sleeping: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fixed = world.create_body(BodyDesc3d::static_at(-Vec3::Y)).unwrap();
+    world
+        .attach_shape(
+            fixed,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(100., 1., 2.)).unwrap(),
+            )),
+        )
+        .unwrap();
+    let mut ids = Vec::new();
+    for i in 0..40 {
+        let id = world
+            .create_body(BodyDesc3d::dynamic_at(Vec3::new(i as f32, 0.5, 0.)))
+            .unwrap();
+        world
+            .attach_shape(
+                id,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+        ids.push(id);
+    }
+    for &id in &ids[1..] {
+        let mut d = JointDesc3d::spherical(
+            ids[0],
+            id,
+            JointFrame3d {
+                local_anchor_a: world.body_transform(id).unwrap().p
+                    - world.body_transform(ids[0]).unwrap().p,
+                ..Default::default()
+            },
+        );
+        d.collide_connected = true;
+        world.create_joint(d).unwrap();
+    }
+    let mut partial = false;
+    for i in 0..12 {
+        // Keep every ground pair in the prefix. Only the last dynamic
+        // pair toggles, before the joint suffix and its serial spill.
+        let pos = Vec3::new(if i % 2 == 0 { 39. } else { 39.1 }, 0.5, 0.);
+        world
+            .sync_body_transform(ids[39], pos, Quat::IDENTITY, false)
+            .unwrap();
+        world.step(1. / 60.).unwrap();
+        let t = &world.solver.prepared.topology;
+        let mut full = ConstraintGraph::new();
+        for (k, p) in t.contacts.iter().enumerate() {
+            let (ids, n) = owners(p.slots[0], p.slots[1]);
+            full.try_add_contact(k as u32, &ids[..n]).unwrap();
+        }
+        for (k, p) in t.joints.iter().enumerate() {
+            let (ids, n) = owners(p.slots[0], p.slots[1]);
+            full.try_add_joint(k as u32, &ids[..n]).unwrap();
+        }
+        let actual = &world.solver.graph;
+        assert_eq!(actual.body_color_masks(), full.body_color_masks());
+        assert_eq!(actual.colors(), full.colors());
+        assert_eq!(actual.dynamic_overflow(), full.dynamic_overflow());
+        assert_eq!(actual.static_overflow(), full.static_overflow());
+        partial |= !world.profile.reused_solver_plan && world.profile.reused_color_rows > 0;
+    }
+    assert!(partial);
 }
