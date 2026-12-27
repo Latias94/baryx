@@ -306,7 +306,9 @@ fn sparse_half_space_commands_keep_normal_bits() {
     assert!(frame.world_state.is_none());
     let encoded = frame.commands.unwrap();
     let mut roundtrip = Vec::new();
-    encode_commands_3d(&decode_commands_3d(encoded).unwrap(), &mut roundtrip).unwrap();
+    let decoded = decode_commands_3d(encoded).unwrap();
+    assert_eq!(decoded, commands);
+    encode_commands_3d(&decoded, &mut roundtrip).unwrap();
     assert_eq!(roundtrip, encoded);
     let mut target = d3::World3d::new();
     replay.restore_frame(1, &mut target).unwrap();
@@ -596,6 +598,229 @@ fn default_decode_limits_are_actionable() {
             frames,
             frames + 1,
             "max_frames",
+        );
+    }
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn hybrid_creation_keeps_absolute_position_and_decodes_legacy_local_creation() {
+    use RecordedCommand2dF64 as Cmd;
+    let origin = d2::DVec2::new(100_000_000., -100_000_000.);
+    let position = origin + d2::DVec2::new(0.12500003, 0.62500007);
+    let mut source =
+        d2::World2dF64::try_with_origin(origin, Vec2::ZERO, Default::default()).unwrap();
+    let mut recorder = WorldRecorder2dF64::try_new(DT, "large-world")
+        .unwrap()
+        .with_keyframe_interval(8);
+    recorder.record_keyframe(&source, None).unwrap();
+    let desc = d2::BodyDesc2d::dynamic_at(Vec2::Y);
+    let commands = [Cmd::CreateBody {
+        position,
+        desc,
+        shapes: vec![circle()],
+    }];
+    let mut bytes = Vec::new();
+    encode_commands_2d_f64(&commands, &mut bytes).unwrap();
+    assert_eq!(decode_commands_2d_f64(&bytes).unwrap(), commands);
+    recorder
+        .step_and_record(&mut source, &commands, None)
+        .unwrap();
+    let mut id = None;
+    source.inner().visit_bodies(|handle, _| id = Some(handle));
+    let body_id = id.unwrap();
+    assert_eq!(source.body_transform_f64(body_id).unwrap().p, position);
+    let bytes = recorder.to_bytes().unwrap();
+    let mut dst = d2::World2dF64::new();
+    WorldReplayer2dF64::from_bytes(&bytes)
+        .unwrap()
+        .restore_frame(1, &mut dst)
+        .unwrap();
+    assert_eq!(dst.body_transform_f64(body_id).unwrap().p, position);
+    let mut legacy = Vec::new();
+    encode_commands_2d(
+        &[RecordedCommand2d::CreateBody {
+            desc,
+            shapes: vec![],
+        }],
+        &mut legacy,
+    )
+    .unwrap();
+    legacy[..4].copy_from_slice(b"BD2D");
+    let commands = decode_commands_2d_f64(&legacy).unwrap();
+    assert_eq!(
+        commands,
+        [Cmd::CreateBodyLocal {
+            desc,
+            shapes: vec![]
+        }]
+    );
+    apply_commands_2d_f64(&mut dst, &commands).unwrap();
+    dst.inner().visit_bodies(|id, _| {
+        if id != body_id {
+            assert_eq!(
+                dst.body_transform_f64(id).unwrap().p,
+                origin.offset(Vec2::Y)
+            );
+        }
+    });
+    let force = [Cmd::ApplyForceAtPoint {
+        body_id,
+        force: Vec2::Y,
+        point: position + d2::DVec2::new(0.5, 0.),
+    }];
+    encode_commands_2d_f64(&force, &mut legacy).unwrap();
+    assert_eq!(decode_commands_2d_f64(&legacy).unwrap(), force);
+    apply_commands_2d_f64(&mut dst, &force).unwrap();
+}
+
+#[test]
+fn command_variants_round_trip_and_update_live_worlds() {
+    let mut wire = Vec::new();
+    let (mut two, body_id) = scene_2d(true);
+    let force = [RecordedCommand2d::ApplyForceAtPoint {
+        body_id,
+        force: Vec2::Y,
+        point: Vec2::X,
+    }];
+    encode_commands_2d(&force, &mut wire).unwrap();
+    assert_eq!(decode_commands_2d(&wire).unwrap(), force);
+    apply_commands_2d(&mut two, &force).unwrap();
+    two.step_default(DT).unwrap();
+    assert!(two.body_velocity(body_id).unwrap().1 > 0.);
+    let (mut three, a) = scene_3d(true);
+    let b = three
+        .create_body(d3::BodyDesc3d::dynamic_at(Vec3::X))
+        .unwrap();
+    let joint_id = three
+        .create_joint(d3::JointDesc3d::fixed(a, b, Default::default()))
+        .unwrap();
+    let limits = [RecordedCommand3d::SetJointBreakLimits {
+        joint_id,
+        force: Some(20.),
+        torque: None,
+    }];
+    encode_commands_3d(&limits, &mut wire).unwrap();
+    assert_eq!(decode_commands_3d(&wire).unwrap(), limits);
+    apply_commands_3d(&mut three, &limits).unwrap();
+    assert_eq!(three.joint_desc(joint_id).unwrap().break_force, Some(20.));
+    let mut changed = limits.clone();
+    changed[0] = RecordedCommand3d::SetJointBreakLimits {
+        joint_id,
+        force: None,
+        torque: Some(20.),
+    };
+    assert_ne!(changed, limits);
+}
+
+#[cfg(feature = "vehicle")]
+#[test]
+fn vehicle_keyframes_and_custom_stepper_share_registry() {
+    use baryx::vehicle::{VehicleController3d, VehicleDesc3d, WheelDesc3d};
+    let (mut world, chassis) = scene_3d(true);
+    let wheels = [-Vec3::X, Vec3::X].map(WheelDesc3d::new).to_vec();
+    let vehicle =
+        VehicleController3d::register(&mut world, 1, chassis, VehicleDesc3d::new(wheels)).unwrap();
+    let mut registry = d3::CustomConstraintRegistry3d::new();
+    vehicle.register_codec(&mut registry).unwrap();
+    let mut recorder = WorldRecorder3d::try_new(DT, "vehicle")
+        .unwrap()
+        .with_keyframe_interval(2);
+    let mut stream =
+        StreamingWorldRecorder3d::try_new(Vec::new(), DT, "vehicle", StreamChunkConfig::default())
+            .unwrap()
+            .with_keyframe_interval(2);
+    let mut stream_world = d3::World3d::new();
+    let mut state = Vec::new();
+    world
+        .encode_binary_state_with_registry(&mut state, &registry)
+        .unwrap();
+    stream_world
+        .decode_binary_state_with_registry_and_limits(&state, &registry, BinaryLimits::default())
+        .unwrap();
+    let commands = [RecordedCommand3d::Custom {
+        tag: 7,
+        payload: vec![3],
+    }];
+    let handle = |w: &mut d3::World3d, tag: u32, payload: &[u8]| {
+        assert_eq!((tag, payload), (7, &[3][..]));
+        w.apply_impulse(chassis, Vec3::Y)
+    };
+    assert_eq!(
+        recorder.step_and_record(&mut world, &[], None),
+        Err(PhysicsError::BinaryCapabilityMissing)
+    );
+    assert_eq!(world.step_index(), 0);
+    for _ in 0..2 {
+        recorder
+            .step_and_record_with_registry(&mut world, &registry, &[], None)
+            .unwrap();
+        stream
+            .step_and_record_with_registry(&mut stream_world, &registry, &[], None)
+            .unwrap();
+        recorder
+            .step_and_record_with_registry_and_custom(
+                &mut world, &registry, &commands, None, handle,
+            )
+            .unwrap();
+        stream
+            .step_and_record_with_registry_and_custom(
+                &mut stream_world,
+                &registry,
+                &commands,
+                None,
+                handle,
+            )
+            .unwrap();
+    }
+    for bytes in [recorder.to_bytes().unwrap(), stream.finish().unwrap()] {
+        let replay = WorldReplayer3d::from_bytes(&bytes).unwrap();
+        assert!(replay.frame(2).unwrap().world_state.is_some());
+        assert!(replay.frame(3).unwrap().world_state.is_none());
+        let mut dst = d3::World3d::new();
+        let before = dst.state_digest(ExactInternal).unwrap();
+        assert_eq!(
+            replay.restore_frame_with_options(
+                3,
+                &mut dst,
+                ReplayOptions3d {
+                    registry: Some(&registry),
+                    custom_handler: Some(&mut |_, _, _| Err(PhysicsError::InvalidParameter)),
+                    stepper: None
+                }
+            ),
+            Err(PhysicsError::InvalidParameter)
+        );
+        assert_eq!(dst.state_digest(ExactInternal).unwrap(), before);
+        let mut stepped = 0;
+        let mut handled = 0;
+        let options = ReplayOptions3d {
+            registry: Some(&registry),
+            custom_handler: Some(&mut |w, t, p| {
+                handled += 1;
+                handle(w, t, p)
+            }),
+            stepper: Some(&mut |w, tick, dt| {
+                stepped += 1;
+                assert_eq!(tick, 4);
+                w.step(dt)
+            }),
+        };
+        assert_eq!(
+            replay
+                .restore_frame_with_options(3, &mut dst, options)
+                .unwrap(),
+            4
+        );
+        assert_eq!((handled, stepped), (1, 1));
+        assert_eq!(
+            dst.state_digest(ExactInternal),
+            world.state_digest(ExactInternal)
+        );
+        assert!(
+            diff_recordings_3d_with_limits(&bytes, &bytes, RecordingLimits::default())
+                .unwrap()
+                .is_none()
         );
     }
 }
