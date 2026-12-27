@@ -1,0 +1,272 @@
+//! Rollback, recovery, and articulation compatibility regressions.
+use baryx_3d::{BodyPose3d, DigestMode, Quat, Transform3, Vec3, World3d, World3dSnapshot};
+use baryx_core::RollbackParticipant;
+use baryx_ragdoll::*;
+
+const DT: f32 = 1. / 60.;
+fn asset(n: usize) -> RagdollAsset3d {
+    RagdollAsset3d::new(
+        RagdollAsset3d::humanoid_preset().unwrap().bones()[..n].to_vec(),
+        &[],
+    )
+    .unwrap()
+}
+fn pose(x: f32) -> BodyPose3d {
+    BodyPose3d::new(Vec3::new(x, 2., 0.), Quat::IDENTITY)
+}
+fn support(pool: &mut RagdollPool3d) {
+    pool.set_physics_control(
+        0,
+        PhysicsControlSettings3d {
+            enabled: true,
+            world_controls: vec![WorldSpaceControl3d::upright_pelvis()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+#[test]
+fn implicit_targets_survive_activation_and_origin_shift_replay() {
+    for (spawn, shift) in [(12., 0.), (0., 512.), (12., 512.)] {
+        let mut world = World3d::new();
+        world.set_gravity(Vec3::ZERO).unwrap();
+        let mut pool = RagdollPool3d::new(&mut world, asset(1), 2, pose(0.)).unwrap();
+        pool.activate(
+            &mut world,
+            0,
+            RagdollMode::Dynamic,
+            &[pose(spawn)],
+            &[pose(spawn)],
+            DT,
+        )
+        .unwrap();
+        if shift != 0. {
+            world.shift_origin(Vec3::X * shift).unwrap();
+            pool.shift_origin(Vec3::X * shift).unwrap();
+        }
+        let mut snapshot = World3dSnapshot::default();
+        world.capture_snapshot(&mut snapshot);
+        let mut snapshot_payload = Vec::new();
+        pool.capture_state(&mut snapshot_payload);
+        let replay = |world: &mut World3d, pool: &mut RagdollPool3d| {
+            support(pool);
+            pool.step(world, DT).unwrap();
+            let body = pool.instance(0).unwrap().body_ids()[0];
+            assert_eq!(world.body_transform(body).unwrap().p.x, spawn - shift);
+            world.state_digest(DigestMode::ExactInternal).unwrap()
+        };
+        let expected = replay(&mut world, &mut pool);
+        pool.set_world_control_poses(0, &[pose(123.)]).unwrap();
+        world.restore_snapshot(&snapshot).unwrap();
+        pool.restore_state(&snapshot_payload).unwrap();
+        assert_eq!(expected, replay(&mut world, &mut pool));
+    }
+}
+#[test]
+fn detached_limb_falls_while_pelvis_is_supported() {
+    let mut world = World3d::new();
+    let asset = asset(2);
+    let mut bind = [pose(0.); 2];
+    asset.write_bind_poses(pose(0.), &mut bind).unwrap();
+    let mut pool = RagdollPool3d::new(&mut world, asset, 1, pose(0.)).unwrap();
+    pool.spawn(&mut world, RagdollMode::Dynamic, &bind, &bind, DT)
+        .unwrap();
+    pool.detach_limb(&mut world, 0, 1).unwrap();
+    // Separate the overlapping bind colliders so only gravity acts on the limb.
+    world
+        .set_body_transform(
+            pool.instance(0).unwrap().body_ids()[1],
+            Vec3::X * 5.,
+            Quat::IDENTITY,
+        )
+        .unwrap();
+    support(&mut pool);
+    pool.step(&mut world, DT).unwrap();
+    let ids = pool.instance(0).unwrap().body_ids();
+    assert!(world.body_velocity(ids[0]).unwrap().0.y.abs() < 0.01);
+    assert!(world.body_velocity(ids[1]).unwrap().0.y < -0.1);
+}
+#[test]
+fn vertical_facing_jitter_preserves_heading_and_clock_is_canonical() {
+    for sign in [-1., 1.] {
+        for jitter in [-0.015, 0., 0.015] {
+            let q = Quat::from_axis_angle(Vec3::X, sign * core::f32::consts::FRAC_PI_2 + jitter);
+            let root = compute_aligned_root(Transform3 { p: Vec3::ZERO, q }, Vec3::Y);
+            assert!(root.q.rotate(Vec3::X).dot(Vec3::X) > 0.999);
+        }
+    }
+    for t in [-0.0f32, 1e-25] {
+        let mut clock = GetUpTransition3d::from_bits([t.to_bits(), 1f32.to_bits()]).unwrap();
+        assert_eq!(clock.to_bits()[0], 0);
+        clock.advance(1e-25, true).unwrap();
+        assert_eq!(clock.to_bits()[0], 0);
+    }
+    assert!(GetUpTransition3d::new(1e-25).is_err());
+}
+#[cfg(feature = "f64-world")]
+#[test]
+fn recovery_preserves_wide_position() {
+    use baryx_3d::{Capsule3d, DVec3, QueryFilter3d, World3dF64};
+    let mut world = World3dF64::new();
+    world.sync_queries().unwrap();
+    let p = DVec3::new(1e9 + 0.25, 2., 0.);
+    let root = compute_aligned_root_pose(BodyPose3d::new(p, Quat::IDENTITY), Vec3::Y);
+    assert_eq!(p, root.p);
+    assert!(
+        check_stand_clearance(
+            &world,
+            root,
+            Capsule3d {
+                a: Vec3::ZERO,
+                b: Vec3::Y,
+                radius: 0.2
+            },
+            QueryFilter3d::ALL
+        )
+        .unwrap()
+    );
+}
+#[cfg(feature = "articulation")]
+#[test]
+fn simultaneous_slots_zero_generation_515_and_34_generation_one() {
+    let mut world = World3d::new();
+    let asset = asset(1);
+    let spawn =
+        |world: &mut World3d| ArticulatedRagdoll3d::spawn(world, asset.clone(), pose(0.)).unwrap();
+    let mut first = spawn(&mut world);
+    while first.id().raw() < 515 {
+        first.destroy(&mut world).unwrap();
+        first = spawn(&mut world);
+    }
+    assert_eq!(first.id().raw(), 515);
+    for slot in 1..=34u64 {
+        let next = spawn(&mut world);
+        assert_eq!(next.id().raw(), (slot << 32) | 1);
+    }
+    let mut snapshot = World3dSnapshot::default();
+    world.capture_snapshot(&mut snapshot);
+    let mut snapshot_payload = Vec::new();
+    first.capture_state(&mut snapshot_payload);
+    world.restore_snapshot(&snapshot).unwrap();
+    first.restore_state(&snapshot_payload).unwrap();
+}
+#[cfg(feature = "articulation")]
+#[test]
+fn changed_drive_invalidates_articulated_snapshot() {
+    let mut a = World3d::new();
+    let mut b = World3d::new();
+    let asset = asset(2);
+    let mut bones = asset.bones().to_vec();
+    bones[1].joint.as_mut().unwrap().drive.stiffness += 1.;
+    let source = ArticulatedRagdoll3d::spawn(&mut a, asset, pose(0.)).unwrap();
+    let mut target =
+        ArticulatedRagdoll3d::spawn(&mut b, RagdollAsset3d::new(bones, &[]).unwrap(), pose(0.))
+            .unwrap();
+    let mut snapshot = Vec::new();
+    source.capture_state(&mut snapshot);
+    assert!(target.restore_state(&snapshot).is_err());
+}
+
+#[test]
+fn soak_yaw_pitch_preserves_tier1_target_bits() {
+    let mut w = World3d::new();
+    let mut pool = RagdollPool3d::new(&mut w, asset(1), 1, pose(0.)).unwrap();
+    let q = Quat::from_axis_angle(Vec3::Y, 0.8) * Quat::from_axis_angle(Vec3::X, 0.18);
+    let target = BodyPose3d::new(Vec3::Y * 2., q);
+    pool.activate(&mut w, 0, RagdollMode::Dynamic, &[target], &[target], DT)
+        .unwrap();
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let mut data = Vec::new();
+    pool.capture_state(&mut data);
+    let q = q.normalize().canonical_hemisphere();
+    let bits = [q.x, q.y, q.z, q.w].map(f32::to_le_bytes).concat();
+    assert_eq!(&data[data.len() - 40..data.len() - 24], bits);
+    pool.park(&mut w, 0).unwrap();
+    pool.validate_state(&data).unwrap();
+    assert_eq!(pool.instance(0).unwrap().mode(), RagdollMode::Parked);
+    let mut bad = data.clone();
+    bad.pop();
+    assert!(pool.restore_state(&bad).is_err());
+    assert_eq!(pool.instance(0).unwrap().mode(), RagdollMode::Parked);
+    w.restore_snapshot(&snap).unwrap();
+    pool.restore_state(&data).unwrap();
+    let mut again = Vec::new();
+    pool.capture_state(&mut again);
+    assert_eq!(data, again);
+    for word in [(-0.0f32).to_bits(), 1, f32::NAN.to_bits(), 2f32.to_bits()] {
+        let mut invalid = data.clone();
+        let offset = data.len() - 40;
+        invalid[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        assert!(pool.restore_state(&invalid).is_err());
+        again.clear();
+        pool.capture_state(&mut again);
+        assert_eq!(data, again);
+    }
+}
+
+#[test]
+fn detachment_releases_only_the_ragdoll_layer() {
+    let mut w = World3d::new();
+    let asset = RagdollAsset3d::new(asset(2).bones().to_vec(), &[(0, 1)]).unwrap();
+    let mut bind = [pose(0.); 2];
+    asset.write_bind_poses(pose(0.), &mut bind).unwrap();
+    let mut pool = RagdollPool3d::new(&mut w, asset, 1, pose(0.)).unwrap();
+    let ids = pool.instance(0).unwrap().body_ids();
+    let (a, b) = (ids[0], ids[1]);
+    w.ignore_body_pair(a, b).unwrap();
+    pool.spawn(&mut w, RagdollMode::Dynamic, &bind, &bind, DT)
+        .unwrap();
+    assert!(!pool.collision_filter().should_collide_bodies(a, b));
+    pool.detach_limb(&mut w, 0, 1).unwrap();
+    assert!(pool.collision_filter().should_collide_bodies(a, b));
+    assert!(w.is_body_pair_ignored(a, b));
+    pool.park(&mut w, 0).unwrap();
+    assert!(w.is_body_pair_ignored(a, b));
+    pool.spawn(&mut w, RagdollMode::Dynamic, &bind, &bind, DT)
+        .unwrap();
+    w.remove_ignored_body_pair(a, b).unwrap();
+    assert!(w.is_body_pair_ignored(a, b));
+    pool.detach_limb(&mut w, 0, 1).unwrap();
+    assert!(!w.is_body_pair_ignored(a, b));
+}
+
+#[test]
+fn explosion_projection_preserves_velocity_and_skips_severed_joints() {
+    let mut w = World3d::new();
+    let asset = asset(2);
+    let mut bind = [pose(0.); 2];
+    asset.write_bind_poses(pose(0.), &mut bind).unwrap();
+    let mut pool = RagdollPool3d::new(&mut w, asset, 1, pose(0.)).unwrap();
+    pool.spawn(&mut w, RagdollMode::Dynamic, &bind, &bind, DT)
+        .unwrap();
+    let inst = pool.instance(0).unwrap();
+    let joint = *w.joint_desc(inst.joint_ids()[0]).unwrap();
+    let limb = joint.body_b;
+    let separation = |w: &World3d| {
+        let a = w.body_transform(joint.body_a).unwrap();
+        let b = w.body_transform(limb).unwrap();
+        (a.p + a.q.rotate(joint.frame.local_anchor_a)
+            - b.p
+            - b.q.rotate(joint.frame.local_anchor_b))
+        .length()
+    };
+    w.apply_impulse(limb, Vec3::X * 9000.).unwrap();
+    pool.step(&mut w, DT).unwrap();
+    let p = w.body_transform(limb).unwrap();
+    w.set_body_transform(limb, p.p + Vec3::X * 20., p.q)
+        .unwrap();
+    let velocity = w.body_velocity(limb);
+    let before = separation(&w);
+    assert!(before > 10.);
+    pool.project_joint_positions(&mut w, 0).unwrap();
+    assert_eq!(before, separation(&w));
+    pool.project_joint_positions(&mut w, 4).unwrap();
+    assert!(separation(&w) < 1e-4);
+    assert_eq!(velocity, w.body_velocity(limb));
+    pool.detach_limb(&mut w, 0, 1).unwrap();
+    w.set_body_transform(limb, p.p, p.q).unwrap();
+    let detached = w.body_transform(limb);
+    pool.project_joint_positions(&mut w, 4).unwrap();
+    assert_eq!(detached, w.body_transform(limb));
+}
