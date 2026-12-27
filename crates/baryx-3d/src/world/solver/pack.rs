@@ -18,6 +18,8 @@ pub(super) struct StaticContactGroup<const W: usize> {
     free: Vec<Vec3>,
     samples: Vec<(Vec3, Quat)>,
     batches: Storage<W, Patches<W>>,
+    // Rows of one color are disjoint. Keep one open batch per dynamic side.
+    open: [Option<usize>; 2],
     pub(super) error: Option<PhysicsError>,
 }
 impl<const W: usize> StaticContactPlan<W> {
@@ -49,6 +51,7 @@ impl<const W: usize> StaticContactPlan<W> {
             group.start = i * STATIC_GROUP_SIZE;
             group.batches.active = 0;
             group.batches.len = 0;
+            group.open = [None; 2];
         }
         self.order.clear();
         for (stage, (color, bucket)) in graph.ordered_color_stages().enumerate() {
@@ -72,21 +75,32 @@ impl<const W: usize> StaticContactPlan<W> {
                 let index = ids[0] as usize;
                 let g = index / STATIC_GROUP_SIZE;
                 let local = encode_dynamic_state((index % STATIC_GROUP_SIZE) as u32);
-                let encode = |slot: BodySlot| {
-                    if slot.body_type() == BodyType::Dynamic {
-                        local
-                    } else {
-                        STATIC_DUMMY_ENCODED
-                    }
+                let group = &mut self.groups[g];
+                let side = usize::from(a.body_type() == BodyType::Static);
+                let batches = &mut group.batches;
+                let batch = if let Some(index) = group.open[side]
+                    && batches.items[index].run_idx == stage
+                    && batches.items[index].len < W
+                {
+                    let row = &mut batches.items[index];
+                    row.ids[row.len] = k as usize;
+                    row.len += 1;
+                    batches.active += 1;
+                    index
+                } else {
+                    let index = batches.push(k as usize, true) - 1;
+                    let row = &mut batches.items[index];
+                    row.run_idx = stage;
+                    row.states = ([STATIC_DUMMY_ENCODED; W], [STATIC_DUMMY_ENCODED; W]);
+                    group.open[side] = Some(index);
+                    index
                 };
-                let batches = &mut self.groups[g].batches;
-                let new = batches.len == 0
-                    || batches.items[batches.len - 1].run_idx != stage
-                    || batches.items[batches.len - 1].len == W;
-                let batch =
-                    batches.push_local(k as usize, new, encode(a), encode(b), STATIC_DUMMY_ENCODED)
-                        - 1;
-                batches.items[batch].run_idx = stage;
+                let row = &mut batches.items[batch];
+                if side == 0 {
+                    row.states.0[row.len - 1] = local;
+                } else {
+                    row.states.1[row.len - 1] = local;
+                }
                 self.order.push((g, batch, batches.items[batch].len - 1));
             }
         }
@@ -215,7 +229,7 @@ impl<const W: usize> StaticContactGroup<W> {
                 }
             }
             if rotated {
-                refresh_batches(&self.budgets, batches, step + 1);
+                refresh_batches(level, &self.budgets, batches, step + 1);
             }
             for i in 0..iters {
                 run(states, batches, Pass::Relax, i);
@@ -246,26 +260,44 @@ impl<const W: usize> SimdDispatch for StaticPass<'_, W> {
         }
         let states = ::core::cell::Cell::from_mut(self.states).as_slice_of_cells();
         for batch in self.batches {
-            let mut x = LocalIo {
+            debug_assert!(batch.static_a ^ batch.static_b);
+            let mut owner = LocalIo {
                 states,
-                indices: batch.states.0,
-            };
-            let mut y = LocalIo {
-                states,
-                indices: batch.states.1,
+                indices: if batch.static_a {
+                    batch.states.1
+                } else {
+                    batch.states.0
+                },
             };
             macro_rules! contact {
-                ($mass:ty,$side:ty) => {
-                    batch.run_contact::<S, $mass, $side, _, _>(
-                        s, &mut x, &mut y, self.pass, self.step, self.iter, self.cfg,
-                    )
+                ($mass:ty) => {
+                    if batch.static_a {
+                        batch.run_contact::<S, $mass, StaticSideA, _, _>(
+                            s,
+                            &mut DummyIo,
+                            &mut owner,
+                            self.pass,
+                            self.step,
+                            self.iter,
+                            self.cfg,
+                        )
+                    } else {
+                        batch.run_contact::<S, $mass, DynSideA<S, $mass, true>, _, _>(
+                            s,
+                            &mut owner,
+                            &mut DummyIo,
+                            self.pass,
+                            self.step,
+                            self.iter,
+                            self.cfg,
+                        )
+                    }
                 };
             }
-            match (batch.static_a, batch.isotropic) {
-                (true, true) => contact!(IsoMass<S>, StaticSideA),
-                (true, false) => contact!(FullMass<S>, StaticSideA),
-                (false, true) => contact!(IsoMass<S>,DynSideA<S,IsoMass<S>>),
-                (false, false) => contact!(FullMass<S>,DynSideA<S,FullMass<S>>),
+            if batch.isotropic {
+                contact!(IsoMass<S>)
+            } else {
+                contact!(FullMass<S>)
             }
         }
     }

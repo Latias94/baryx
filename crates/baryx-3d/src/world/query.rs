@@ -334,7 +334,7 @@ impl<P: WorldPos3> World3dCore<P> {
             .iter()
             .any(|c| c.id == id && c.stream.is_some())
         {
-            self.transaction(|w| {
+            self.shape_transaction(|w| {
                 w.remove_chunk(id)?;
                 Arc::make_mut(&mut w.s.chunks).rebuild();
                 w.refresh_halos()

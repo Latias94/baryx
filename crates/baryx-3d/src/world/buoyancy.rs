@@ -406,17 +406,19 @@ impl<P: WorldPos3> World3dCore<P> {
                     }
                     bounds = bounds.union(d.shape.compute_aabb(d.local_transform));
                 }
-                let size = bounds.max - bounds.min;
-                let u = b.rotation.inv_rotate(point).abs();
-                let area_speed =
-                    u.dot(Vec3::new(size.y * size.z, size.z * size.x, size.x * size.y));
-                linear += 0.5
-                    * surface.fluid_density as f64
-                    * dt as f64
-                    * quadratic_drag as f64
-                    * area_speed as f64
-                    * result.submerged_volume
-                    / result.total_volume;
+                if bounds != Aabb3::EMPTY {
+                    let size = bounds.max - bounds.min;
+                    let u = b.rotation.inv_rotate(point).abs();
+                    let area_speed =
+                        u.dot(Vec3::new(size.y * size.z, size.z * size.x, size.x * size.y));
+                    linear += 0.5
+                        * surface.fluid_density as f64
+                        * dt as f64
+                        * quadratic_drag as f64
+                        * area_speed as f64
+                        * result.submerged_volume
+                        / result.total_volume;
+                }
             }
             let (j, torque) = coupled_drag(
                 &rigid,

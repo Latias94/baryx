@@ -237,6 +237,10 @@ fn disabled_contacts_do_not_wake_sleepers_or_repeat_hooks() {
         let d = BodyDesc3d::kinematic_at(Vec3::Y * 0.55);
         if one_way {
             platform(&mut w, d);
+            // Editing the platform wakes overlaps immediately. Isolate the next
+            // contact pass from that explicit host edit.
+            assert_eq!(w.is_body_awake(id), Some(true));
+            w.set_body_sleeping(id, true).unwrap();
         } else {
             add(&mut w, d, unit());
         }

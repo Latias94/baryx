@@ -336,6 +336,17 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
         #[inline(always)]
         |p| p.lambda.read(s),
     );
+    if pass == Pass::Warm && !(c.any_measure && step > 0) && !c.has_rolling {
+        let mut empty = c.tangent_u.read(s).eq(z);
+        empty = s.mask_and(empty, c.tangent_v.read(s).eq(z));
+        empty = s.mask_and(empty, c.spin.read(s).eq(z));
+        for l in &lambda[..count] {
+            empty = s.mask_and(empty, l.eq(z));
+        }
+        if !s.any_true(s.mask_not(empty)) {
+            return;
+        }
+    }
     if pass == Pass::Propagate {
         if !c.has_restitution {
             return;
@@ -354,7 +365,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
             return;
         };
         let (da, db, translation) = if pose {
-            (a.rotate_inv(n), b.rotate(n, true), n.dot(a.sub_p(b.p)))
+            (a.rotate_inv(n), A::rotate_b(b, n), n.dot(a.sub_p(b.p)))
         } else {
             (n, n, z)
         };
@@ -509,7 +520,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
         // Pass 1 (iter == 1): pure inelastic non-penetration propagation so resting
         // lower contacts pushed down by an upper rebound never end the substep with v_n < 0.
         let (da, db, translation) = if pose {
-            (a.rotate_inv(n), b.rotate(n, true), n.dot(a.sub_p(b.p)))
+            (a.rotate_inv(n), A::rotate_b(b, n), n.dot(a.sub_p(b.p)))
         } else {
             (n, n, z)
         };
@@ -660,7 +671,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
         let mut speeds = [z; 4];
         if c.any_measure && step > 0 {
             let (da, db, translation) = if pose {
-                (a.rotate_inv(n), b.rotate(n, true), n.dot(a.sub_p(b.p)))
+                (a.rotate_inv(n), A::rotate_b(b, n), n.dot(a.sub_p(b.p)))
             } else {
                 (n, n, z)
             };
@@ -760,7 +771,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
     }
     let inv_mass = a.normal_inv_mass(b, n);
     let (da, db, translation) = if pose {
-        (a.rotate_inv(n), b.rotate(n, true), n.dot(a.sub_p(b.p)))
+        (a.rotate_inv(n), A::rotate_b(b, n), n.dot(a.sub_p(b.p)))
     } else {
         (n, n, z)
     };

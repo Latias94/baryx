@@ -165,190 +165,147 @@ impl<const W: usize> Patch<W> {
         }
         Ok(())
     }
-    // Refresh only mass columns directly in place without materializing a temporary Contact.
-    pub(super) fn refresh_mass(
+    // Keep the scalar response order (linear, A, B). Only the final SPD2
+    // factorization needs the shared double-precision singularity policy.
+    pub(super) fn refresh_mass<S: Simd>(
         &mut self,
-        i: usize,
-        a: &Rigid,
-        b: &Rigid,
-        static_a: bool,
-        static_b: bool,
+        s: S,
+        mut a: Option<FullMass<S>>,
+        mut b: Option<FullMass<S>>,
+        mask: S::Mask,
+        changed: &[bool; W],
     ) {
-        let count = self.count.0[i] as usize;
-        if count == 0 {
+        if self.max_points == 0 {
             return;
         }
-        let (mut a, mut b) = (*a, *b);
         if self.scaled
             && let Some(cold) = self.cold.as_deref()
         {
-            let scale = ContactMassScale3d {
-                inv_mass: cold.mass_scale.map(|col| col.0[i]),
-                inv_inertia: cold.inertia_scale.map(|col| col.0[i]),
+            let scale = |m: FullMass<S>, i: usize| {
+                m.scaled(cold.mass_scale[i].read(s), cold.inertia_scale[i].read(s))
             };
-            scale.apply(&mut a, 0);
-            scale.apply(&mut b, 1);
+            a = a.map(|m| scale(m, 0));
+            b = b.map(|m| scale(m, 1));
         }
-        let (a, b) = (&a, &b);
-        let n = self.normal.get(i);
-        let u = self.u.get(i);
-        let v = n.cross(u).flush_subnormal();
-        let paired = self.has_paired && self.paired.0[i] != 0.;
-        let balanced = if static_a {
-            let linear = n.dot(product(n, b.inv_mass));
-            let mut rb_x_n = [Vec3::ZERO; 4];
-            let mut ib_vec = [Vec3::ZERO; 4];
-            for k in 0..count {
-                let rbxn = self.points[k].rb.get(i).cross(n);
-                let ib = b.inv_i.mul_vec3(rbxn);
-                let diag = linear + rbxn.dot(ib);
-                self.points[k].mass.0[i] = if paired {
-                    if diag > 0.0 && diag.is_finite() {
-                        diag
-                    } else {
-                        0.0
-                    }
-                } else {
-                    inv(diag)
-                };
-                if paired {
-                    rb_x_n[k] = rbxn;
-                    ib_vec[k] = ib;
-                }
-            }
-            if paired {
-                for (k, dst) in self.coupling.iter_mut().enumerate() {
-                    dst.0[i] = linear + rb_x_n[k * 2].dot(ib_vec[k * 2 + 1]);
-                }
-            }
-            let rb = self.center_rb.get(i);
-            let tm = plane_mass(u, v, |x| {
-                product(x, b.inv_mass) + b.inv_i.mul_vec3(rb.cross(x)).cross(rb)
-            });
-            self.tangent_mass_xx.0[i] = tm.xx;
-            self.tangent_mass_xy.0[i] = tm.xy;
-            self.tangent_mass_yy.0[i] = tm.yy;
-            if self.has_rolling
-                && let Some(cold) = self.cold.as_deref_mut()
-                && (cold.rolling.0[i] > 0. || cold.roll.get(i) != Vec3::ZERO)
-            {
-                let rm = plane_mass(u, v, |x| b.inv_i.mul_vec3(x));
-                cold.roll_mass_xx.0[i] = rm.xx;
-                cold.roll_mass_xy.0[i] = rm.xy;
-                cold.roll_mass_yy.0[i] = rm.yy;
-            }
-            self.spin_mass.0[i] = inv(n.dot(b.inv_i.mul_vec3(n)));
-            paired && linear > 0.0 && b.inv_i.mul_vec3(rb.cross(n)) == Vec3::ZERO
-        } else if static_b {
-            let linear = n.dot(product(n, a.inv_mass));
-            let mut ra_x_n = [Vec3::ZERO; 4];
-            let mut ia_vec = [Vec3::ZERO; 4];
-            for k in 0..count {
-                let raxn = self.points[k].ra.get(i).cross(n);
-                let ia = a.inv_i.mul_vec3(raxn);
-                let diag = linear + raxn.dot(ia);
-                self.points[k].mass.0[i] = if paired {
-                    if diag > 0.0 && diag.is_finite() {
-                        diag
-                    } else {
-                        0.0
-                    }
-                } else {
-                    inv(diag)
-                };
-                if paired {
-                    ra_x_n[k] = raxn;
-                    ia_vec[k] = ia;
-                }
-            }
-            if paired {
-                for (k, dst) in self.coupling.iter_mut().enumerate() {
-                    dst.0[i] = linear + ra_x_n[k * 2].dot(ia_vec[k * 2 + 1]);
-                }
-            }
-            let ra = self.center_ra.get(i);
-            let tm = plane_mass(u, v, |x| {
-                product(x, a.inv_mass) + a.inv_i.mul_vec3(ra.cross(x)).cross(ra)
-            });
-            self.tangent_mass_xx.0[i] = tm.xx;
-            self.tangent_mass_xy.0[i] = tm.xy;
-            self.tangent_mass_yy.0[i] = tm.yy;
-            if self.has_rolling
-                && let Some(cold) = self.cold.as_deref_mut()
-                && (cold.rolling.0[i] > 0. || cold.roll.get(i) != Vec3::ZERO)
-            {
-                let rm = plane_mass(u, v, |x| a.inv_i.mul_vec3(x));
-                cold.roll_mass_xx.0[i] = rm.xx;
-                cold.roll_mass_xy.0[i] = rm.xy;
-                cold.roll_mass_yy.0[i] = rm.yy;
-            }
-            self.spin_mass.0[i] = inv(n.dot(a.inv_i.mul_vec3(n)));
-            paired && linear > 0.0 && a.inv_i.mul_vec3(ra.cross(n)) == Vec3::ZERO
-        } else {
-            let linear = n.dot(product(n, a.inv_mass + b.inv_mass));
-            let mut ra_x_n = [Vec3::ZERO; 4];
-            let mut rb_x_n = [Vec3::ZERO; 4];
-            let mut ia_vec = [Vec3::ZERO; 4];
-            let mut ib_vec = [Vec3::ZERO; 4];
-            for k in 0..count {
-                let raxn = self.points[k].ra.get(i).cross(n);
-                let rbxn = self.points[k].rb.get(i).cross(n);
-                let ia = a.inv_i.mul_vec3(raxn);
-                let ib = b.inv_i.mul_vec3(rbxn);
-                let diag = linear + raxn.dot(ia) + rbxn.dot(ib);
-                self.points[k].mass.0[i] = if paired {
-                    if diag > 0.0 && diag.is_finite() {
-                        diag
-                    } else {
-                        0.0
-                    }
-                } else {
-                    inv(diag)
-                };
-                if paired {
-                    ra_x_n[k] = raxn;
-                    rb_x_n[k] = rbxn;
-                    ia_vec[k] = ia;
-                    ib_vec[k] = ib;
-                }
-            }
-            if paired {
-                for (k, dst) in self.coupling.iter_mut().enumerate() {
-                    let i0 = k * 2;
-                    let i1 = i0 + 1;
-                    dst.0[i] = linear + ra_x_n[i0].dot(ia_vec[i1]) + rb_x_n[i0].dot(ib_vec[i1]);
-                }
-            }
-            let ra = self.center_ra.get(i);
-            let rb = self.center_rb.get(i);
-            let tm = plane_mass(u, v, |x| response(a, b, ra, rb, x));
-            self.tangent_mass_xx.0[i] = tm.xx;
-            self.tangent_mass_xy.0[i] = tm.xy;
-            self.tangent_mass_yy.0[i] = tm.yy;
-            let k_sum = a.inv_i + b.inv_i;
-            if self.has_rolling
-                && let Some(cold) = self.cold.as_deref_mut()
-                && (cold.rolling.0[i] > 0. || cold.roll.get(i) != Vec3::ZERO)
-            {
-                let rm = plane_mass(u, v, |x| k_sum.mul_vec3(x));
-                cold.roll_mass_xx.0[i] = rm.xx;
-                cold.roll_mass_xy.0[i] = rm.xy;
-                cold.roll_mass_yy.0[i] = rm.yy;
-            }
-            self.spin_mass.0[i] = inv(n.dot(k_sum.mul_vec3(n)));
-            paired
-                && linear > 0.0
-                && a.inv_i.mul_vec3(ra.cross(n)) == Vec3::ZERO
-                && b.inv_i.mul_vec3(rb.cross(n)) == Vec3::ZERO
+        let z = X::splat(s, 0.);
+        let one = X::splat(s, 1.);
+        let zero = V(z, z, z);
+        let inv = |x: X<S>| {
+            let valid = x.gt(z);
+            (one / x.when(valid, one)).when(valid, z)
         };
-        if balanced {
-            let cold = self.cold.get_or_insert_with(Box::default);
-            cold.balanced.0[i] = 1.;
-            self.has_balanced = true;
-        } else if self.has_balanced
-            && let Some(cold) = self.cold.as_deref_mut()
-        {
-            cold.balanced.0[i] = 0.;
+        let (mass, tensor) = match (a, b) {
+            (Some(x), Some(y)) => {
+                let (p, q) = (x.inertia, y.inertia);
+                (x.mass + y.mass, M(p.0 + q.0, p.1 + q.1, p.2 + q.2))
+            }
+            (Some(m), None) | (None, Some(m)) => (m.mass, m.inertia),
+            (None, None) => return,
+        };
+        let n = self.normal.read(s);
+        let u = self.u.read(s);
+        let v = n.cross(u).flush();
+        let linear = n.dot(n.had(mass));
+        let count = self.count.read(s);
+        let paired = if self.has_paired {
+            self.paired.read(s).gt(z)
+        } else {
+            z.gt(one)
+        };
+        let mut prev = [zero; 2];
+        for (k, pt) in self.points[..self.max_points].iter_mut().enumerate() {
+            let mut diag = linear;
+            let mut cross = linear;
+            for (side, (body, arm)) in [(a, &pt.ra), (b, &pt.rb)].into_iter().enumerate() {
+                if let Some(m) = body {
+                    let r = arm.read(s).cross(n);
+                    let ir = m.inertia.mul(r);
+                    diag = diag + r.dot(ir);
+                    if self.has_paired {
+                        if k % 2 == 0 {
+                            prev[side] = r;
+                        } else {
+                            cross = cross + prev[side].dot(ir);
+                        }
+                    }
+                }
+            }
+            let mut value = inv(diag);
+            if self.has_paired {
+                let valid = s.mask_and(diag.gt(z), s.mask_not(diag.gt(X::splat(s, f32::MAX))));
+                value = diag.when(valid, z).when(paired, value);
+                if k % 2 == 1 {
+                    let col = &mut self.coupling[k / 2];
+                    col.store(s, cross.when(s.mask_and(paired, mask), col.read(s)));
+                }
+            }
+            let live = s.mask_and(mask, count.gt(X::splat(s, k as f32)));
+            pt.mass.store(s, value.when(live, pt.mass.read(s)));
+        }
+        let ra = a.map(|m| (m.inertia, self.center_ra.read(s)));
+        let rb = b.map(|m| (m.inertia, self.center_rb.read(s)));
+        let response = |x: V<S>| {
+            let mut r = x.had(mass);
+            if let Some((t, arm)) = ra {
+                r = r + t.mul(arm.cross(x)).cross(arm);
+            }
+            if let Some((t, arm)) = rb {
+                r = r + t.mul(arm.cross(x)).cross(arm);
+            }
+            r
+        };
+        let plane = |x: V<S>, y: V<S>| {
+            let xx = u.dot(x).lanes::<W>();
+            let xy = v.dot(x).lanes::<W>();
+            let yy = v.dot(y).lanes::<W>();
+            move |i: usize| {
+                crate::mass::solve_spd2(SymMat2 {
+                    xx: xx[i],
+                    xy: xy[i],
+                    yy: yy[i],
+                })
+            }
+        };
+        let tangent = plane(response(u), response(v));
+        let rolling = self
+            .has_rolling
+            .then(|| plane(tensor.mul(u), tensor.mul(v)));
+        for (i, &update) in changed.iter().enumerate() {
+            if !update || self.count.0[i] == 0. {
+                continue;
+            }
+            let tm = tangent(i);
+            self.tangent_mass_xx.0[i] = tm.xx;
+            self.tangent_mass_xy.0[i] = tm.xy;
+            self.tangent_mass_yy.0[i] = tm.yy;
+            if let Some(roll) = &rolling
+                && let Some(cold) = self.cold.as_deref_mut()
+                && (cold.rolling.0[i] > 0. || cold.roll.get(i) != Vec3::ZERO)
+            {
+                let rm = roll(i);
+                cold.roll_mass_xx.0[i] = rm.xx;
+                cold.roll_mass_xy.0[i] = rm.xy;
+                cold.roll_mass_yy.0[i] = rm.yy;
+            }
+        }
+        let live = s.mask_and(mask, count.gt(z));
+        let spin = inv(n.dot(tensor.mul(n)));
+        self.spin_mass
+            .store(s, spin.when(live, self.spin_mass.read(s)));
+        if self.has_paired {
+            let mut balanced = s.mask_and(paired, linear.gt(z));
+            for (t, arm) in [ra, rb].into_iter().flatten() {
+                let r = t.mul(arm.cross(n));
+                balanced = s.mask_and(
+                    balanced,
+                    s.mask_and(r.0.eq(z), s.mask_and(r.1.eq(z), r.2.eq(z))),
+                );
+            }
+            if self.has_balanced || s.any_true(s.mask_and(live, balanced)) {
+                let col = &mut self.cold.get_or_insert_with(Box::default).balanced;
+                col.store(s, one.when(balanced, z).when(live, col.read(s)));
+                self.has_balanced = true;
+            }
         }
     }
     pub(super) fn record_point_speeds<S: Simd>(&mut self, speeds: &[X<S>; 4], active: &[bool; W]) {

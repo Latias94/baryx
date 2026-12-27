@@ -93,13 +93,21 @@ impl AngularMotorSpring3d {
         if self.frequency < 0.0 || self.damping_ratio < 0.0 {
             let k = -self.frequency;
             let s = -self.damping_ratio + h * k;
-            (
-                Softness {
-                    bias_rate: k / s,
-                    ..Softness::RIGID
-                },
-                1.0 / (h * s),
-            )
+            let hs = h * s;
+            if s > 1.0e-20 && hs > 1.0e-20 && hs.is_finite() {
+                let bias_rate = k / s;
+                let cfm = 1.0 / hs;
+                if bias_rate.is_finite() && cfm.is_finite() {
+                    return (
+                        Softness {
+                            bias_rate,
+                            ..Softness::RIGID
+                        },
+                        cfm,
+                    );
+                }
+            }
+            (Softness::RIGID, 0.0)
         } else if self.drives_position() {
             (
                 Softness::from_hertz_zeta(self.frequency, self.damping_ratio, h),

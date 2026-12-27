@@ -215,7 +215,9 @@ impl<P: WorldPos3> World3dCore<P> {
             if journaled {
                 apply(self)?;
             } else {
-                self.transaction(apply)?;
+                // Standalone chunk edits never run extension callbacks. A due
+                // operation inside a step already belongs to the step journal.
+                self.shape_transaction(apply)?;
             }
         }
         self.s.watermark = Some(last);

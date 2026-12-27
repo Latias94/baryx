@@ -139,7 +139,11 @@ impl<P: WorldPos3> WorldStepExecutor3d<'_, P> {
         let undo = self.world.pools.cow_undo.take().unwrap_or_default();
         let mut result = Ok(());
         if let Some(mut j) = self.checkpoint.take() {
-            match self.world.restore_core(&j.before, undo.original) {
+            match self
+                .world
+                .restore_core(&j.before, undo.original)
+                .and_then(|()| self.world.restore_extensions(&j.before))
+            {
                 Ok(()) => {
                     self.world.epoch = self.saved_epoch;
                     self.world.epoch_kind = self.saved_kind;
@@ -147,7 +151,10 @@ impl<P: WorldPos3> WorldStepExecutor3d<'_, P> {
                     self.world.moves.clone_from(&j.moves);
                     self.world.broad.candidates.clone_from(&j.candidates);
                 }
-                Err(e) => result = Err(e),
+                Err(e) => {
+                    self.world.dirty = true;
+                    result = Err(e);
+                }
             }
             ::core::mem::swap(&mut j.events, &mut self.world.events);
             ::core::mem::swap(&mut j.log, &mut self.world.log);
@@ -160,13 +167,13 @@ impl<P: WorldPos3> WorldStepExecutor3d<'_, P> {
 
     fn finish_commit(&mut self) -> Res {
         if let Some(err) = self.failed {
-            let _ = self.rollback_if_needed();
+            self.rollback_if_needed()?;
             return Err(err);
         }
         let commit_res = self.world.commit_step_stages(self.hooks);
         if let Err(err) = commit_res {
             self.failed = Some(err);
-            let _ = self.rollback_if_needed();
+            self.rollback_if_needed()?;
             return Err(err);
         }
         self.committed = true;
@@ -278,6 +285,12 @@ impl<'a, P: WorldPos3> WorldStep3d<'a, P> {
         }
     }
 
+    /// Discard the step and report any failure to restore the checkpoint.
+    /// Queries remain dirty if restoration fails.
+    pub fn abort_step(mut self) -> Res {
+        self.exec.rollback_if_needed()
+    }
+
     /// Drains any remaining stages (if not already complete), verifies every physical stage
     /// actually executed through the bound executor, commits step outputs, and returns the
     /// reusable [`StepSession`] to the world.
@@ -292,10 +305,7 @@ impl<'a, P: WorldPos3> WorldStep3d<'a, P> {
         })();
         let result = match drain {
             Ok(()) => self.exec.finish_commit(),
-            Err(err) => {
-                let _ = self.exec.rollback_if_needed();
-                Err(err)
-            }
+            Err(err) => self.exec.rollback_if_needed().and(Err(err)),
         };
         if let Some(session) = self.session.take() {
             self.exec.world.session = session;
@@ -418,8 +428,8 @@ impl<P: WorldPos3> World3dCore<P> {
     /// [`AllowAllContactFilter`].
     ///
     /// Produces a bit-identical simulation state to [`Self::step`] with zero steady-state heap
-    /// allocations. Dropping or aborting the returned [`WorldStep3d`] rolls the world back
-    /// atomically to its pre-step state.
+    /// allocations. Dropping the handle attempts to roll back core and extension state.
+    /// Use [WorldStep3d::abort_step] to observe any rollback error.
     ///
     /// # Errors
     /// - [`PhysicsError::NonFinite`] if `dt` is `NaN` or infinite.
@@ -478,7 +488,7 @@ impl<P: WorldPos3> World3dCore<P> {
         };
         if let Err(err) = step.exec.world.prepare_step_stages(dt) {
             step.exec.failed = Some(err);
-            let _ = step.exec.rollback_if_needed();
+            step.exec.rollback_if_needed()?;
             return Err(err);
         }
         Ok(step)

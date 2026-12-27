@@ -97,7 +97,6 @@ fn one_page_transactions() {
     )
     .unwrap();
     world.reserve_rollback_capacity(8, 8, 8, 1).unwrap();
-    world.register_extension(Box::new(RejectRestore)).unwrap();
     let ground = world
         .create_body(BodyDesc3d::static_at(Vec3::ZERO))
         .unwrap();
@@ -117,6 +116,8 @@ fn one_page_transactions() {
         let tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
         world.create_articulation(tree).unwrap();
     }
+    // Only public core transactions exclude extensions. The limited step above is journaled.
+    world.register_extension(Box::new(RejectRestore)).unwrap();
     let mut scratch = World3dCoreCheckpoint::default();
     let mut nested = World3dCoreCheckpoint::default();
     let mut before_restore = None;

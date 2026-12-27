@@ -257,6 +257,53 @@ impl RefitTree {
             child = self.nodes[parent.node as usize].child_id[parent.slot as usize];
         }
     }
+    fn stage_leaf(&mut self, leaf: usize, area: Aabb3, links: &Topology, dirty: &mut [u64]) {
+        let record = &mut self.leaves[leaf];
+        if record.bounds == area {
+            return;
+        }
+        record.bounds = area;
+        let filter = record.filter;
+        let parent = links.leaf_parent[leaf];
+        self.write_child(parent, IS_LEAF_BIT | leaf as u32, area, filter);
+        dirty[parent.node as usize / 64] |= 1 << (parent.node % 64);
+    }
+
+    fn refit_ancestors(&mut self, links: &Topology, dirty: &mut [u64]) {
+        // A parent may share a word with its child. Re-read the word after propagation.
+        for word in (0..dirty.len()).rev() {
+            while dirty[word] != 0 {
+                let bit = 63 - dirty[word].leading_zeros();
+                dirty[word] &= !(1 << bit);
+                let i = word * 64 + bit as usize;
+                let node = &self.nodes[i];
+                let mut area = Aabb3::EMPTY;
+                let mut filter = CollisionFilter::NONE;
+                for (slot, &child) in node.child_id.iter().enumerate() {
+                    if child != EMPTY_SLOT {
+                        area = area.union(bounds(node, slot));
+                        filter.memberships |= node.memberships[slot];
+                        filter.filters |= self.filters[i][slot];
+                    }
+                }
+                if i == 0 {
+                    self.bounds = area;
+                    self.filter = filter;
+                    continue;
+                }
+                let parent = links.node_parent[i];
+                let (p, k) = (parent.node as usize, parent.slot as usize);
+                debug_assert!(p < i);
+                if bounds(&self.nodes[p], k) != area
+                    || self.nodes[p].memberships[k] != filter.memberships
+                    || self.filters[p][k] != filter.filters
+                {
+                    self.write_child(parent, i as u32, area, filter);
+                    dirty[p / 64] |= 1 << (p % 64);
+                }
+            }
+        }
+    }
     fn refit(&mut self, leaf: usize, updated: Aabb3, links: &Topology) {
         self.leaves[leaf].bounds = updated;
         let mut parent = links.leaf_parent[leaf];
@@ -1041,6 +1088,8 @@ pub struct DynamicBvh4_3d {
     // while a reader holds it. A rollback invalidates this optional acceleration cache.
     back: Option<Arc<Bvh4Tree3d>>,
     back_dirty: Vec<usize>,
+    // One bit per internal node. Draining in reverse DFS order clears the scratch.
+    dirty_nodes: Vec<u64>,
 }
 #[inline(always)]
 fn contains_aabb(outer: Aabb3, inner: Aabb3) -> bool {
@@ -1392,6 +1441,7 @@ impl DynamicBvh4_3d {
                     self.links.leaf_parent[idx] = parent;
                     t.leaves[idx].filter.filters
                 } else {
+                    debug_assert!(idx > i, "internal links must follow DFS allocation order");
                     self.links.node_parent[idx] = parent;
                     b.filters[idx]
                 };
@@ -1419,6 +1469,7 @@ impl DynamicBvh4_3d {
         if self.back_dirty.capacity() < self.active.len() {
             self.back_dirty.reserve(self.active.len());
         }
+        self.dirty_nodes.resize(t.nodes.len().div_ceil(64), 0);
         self.quality_cost = tree_cost(&self.front);
         self.dirty_paths = 0;
         debug_assert!(tree_depth(&self.front) <= 20);
@@ -1448,14 +1499,20 @@ impl DynamicBvh4_3d {
             return;
         };
         for slot in self.back_dirty.drain(..) {
-            t.refit(slot, self.front.leaves()[slot].bounds, &self.links);
+            t.stage_leaf(
+                slot,
+                self.front.leaves()[slot].bounds,
+                &self.links,
+                &mut self.dirty_nodes,
+            );
         }
         for id in &self.pending {
             if let Some(p) = self.proxies[id.0 as usize] {
-                t.refit(p.leaf, p.fat_aabb, &self.links);
+                t.stage_leaf(p.leaf, p.fat_aabb, &self.links, &mut self.dirty_nodes);
                 self.back_dirty.push(p.leaf);
             }
         }
+        t.refit_ancestors(&self.links, &mut self.dirty_nodes);
         core::mem::swap(&mut self.front, back);
     }
     // Sparse edits reuse child slots in two unpinned buffers. A moved last
@@ -1658,6 +1715,7 @@ impl DynamicBvh4_3d {
         dst.front.clone_from(&self.front);
         dst.back = None;
         dst.back_dirty.clear();
+        dst.dirty_nodes.clone_from(&self.dirty_nodes);
         dst.proxies.clone_from(&self.proxies);
         dst.free.clone_from(&self.free);
         dst.active.clone_from(&self.active);
@@ -1718,6 +1776,70 @@ mod tests {
     use super::*;
     fn area(x: f32) -> Aabb3 {
         Aabb3::new(Vec3::new(x, 0., 0.), Vec3::new(x + 1., 1., 1.))
+    }
+
+    #[test]
+    fn dynamic_bvh3d_batched_refit_matches_leaf_refit_bit_exact() {
+        let mut tree = DynamicBvh4_3d::default();
+        let ids: Vec<_> = (0..1024)
+            .map(|i| {
+                tree.insert_proxy(
+                    area(i as f32),
+                    Vec3::ZERO,
+                    CollisionFilter::new(1 << (i % 16), !(1 << (i % 12))),
+                    i,
+                    i as u64,
+                )
+                .unwrap()
+            })
+            .collect();
+        tree.commit_updates(1.);
+        let mut reference = (*tree.front).clone();
+        let quality = tree.quality_cost.to_bits();
+        for tick in 0..5 {
+            let Storage::Dynamic(expected) = &mut reference.storage else {
+                panic!()
+            };
+            for (i, &id) in ids.iter().enumerate() {
+                if (i + tick) % 4 == 0 {
+                    continue;
+                }
+                let updated = area(i as f32 + (tick + 1) as f32 * 0.5);
+                assert!(tree.try_update_proxy(id, updated, Vec3::ZERO).unwrap());
+                let proxy = tree.proxy(id).unwrap();
+                expected.refit(proxy.leaf, proxy.fat_aabb, &tree.links);
+            }
+            tree.commit_updates(1.);
+            let Storage::Dynamic(actual) = &tree.front.storage else {
+                panic!()
+            };
+            assert_eq!(tree.quality_cost.to_bits(), quality);
+            assert_eq!(actual.nodes, expected.nodes);
+            assert_eq!(actual.filters, expected.filters);
+            assert_eq!(actual.filter, expected.filter);
+            assert_eq!(actual.bounds, expected.bounds);
+            assert_eq!(
+                tree_cost(&tree.front).to_bits(),
+                tree_cost(&reference).to_bits()
+            );
+            assert!(tree.dirty_nodes.iter().all(|&v| v == 0));
+            for x in [1., 300., 715., 1024.] {
+                let ray = Ray3d {
+                    origin: Vec3::new(x, 2., 0.5),
+                    dir: -Vec3::Y,
+                    max_t: 4.,
+                };
+                let query = |tree: &Bvh4Tree3d| {
+                    let mut hits = Vec::new();
+                    tree.query_aabb(area(x), CollisionFilter::ALL, SimdMode::Auto, &mut hits);
+                    (
+                        hits,
+                        tree.cast_ray(ray, CollisionFilter::ALL, SimdMode::Auto, |_, t, _| Some(t)),
+                    )
+                };
+                assert_eq!(query(&tree.front), query(&reference));
+            }
+        }
     }
 
     fn check_filters(tree: &RefitTree, index: usize) -> CollisionFilter {

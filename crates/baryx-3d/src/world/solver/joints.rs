@@ -375,9 +375,13 @@ impl<const W: usize> Anchors<W> {
         let m = a.inv_mass + b.inv_mass;
         let bounded = |r: Vec3, t: SymMat3| {
             r.length_squared() < 1e12
-                && [t.xx, t.xy, t.xz, t.yy, t.yz, t.zz]
-                    .into_iter()
-                    .all(|x| abs_f32(x) < 1e12)
+                && if self.isotropic {
+                    abs_f32(t.xx) < 1e12
+                } else {
+                    [t.xx, t.xy, t.xz, t.yy, t.yz, t.zz]
+                        .into_iter()
+                        .all(|x| abs_f32(x) < 1e12)
+                }
         };
         let regular = [m.x, m.y, m.z]
             .into_iter()

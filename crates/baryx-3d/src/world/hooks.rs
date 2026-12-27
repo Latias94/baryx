@@ -477,6 +477,7 @@ impl<P: WorldPos3> State<P> {
 }
 impl<P: WorldPos3> World3dCore<P> {
     /// Configure a solid static or kinematic instance. None restores two-sided contacts.
+    /// Editing an enabled surface wakes overlapping sleeping bodies and articulations.
     pub fn set_one_way_surface(&mut self, id: ShapeId, surface: Option<OneWaySurface3d>) -> Res {
         let sh = self.s.shape(id)?;
         let b = sh.owner;
@@ -486,15 +487,23 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         let n = surface.map(|s| s.normal.normalize_or_zero());
         check(n.is_none_or(|n| n.is_finite() && n != Vec3::ZERO))?;
+        let slot = self.s.slot(b)?;
+        self.broad.clear_wakes();
+        if slot.set_index != SET_DISABLED {
+            self.collect_shape_wakes(b, id)?;
+        }
         if self.limits.is_some() {
             let mut plan = ::core::mem::take(&mut self.pools.plan);
             plan.clear();
-            let slot = self.s.slot(b)?;
             plan.body(&self.s, self.s.sim(slot))?;
-            plan.wake(&self.s, slot)?;
-            if let Some(list) = self.broad.supports.get(b.index as usize) {
-                for &id in list {
-                    plan.wake(&self.s, self.s.slot(id)?)?;
+            for &other in &self.broad.static_wakes {
+                plan.wake(&self.s, self.s.slot(other)?)?;
+            }
+            if slot.set_index != SET_STATIC
+                && let Some(list) = self.broad.supports.get(b.index as usize)
+            {
+                for &other in list {
+                    plan.wake(&self.s, self.s.slot(other)?)?;
                 }
             }
             let result = plan.check(self);
@@ -502,8 +511,14 @@ impl<P: WorldPos3> World3dCore<P> {
             result?;
         }
         self.preflight_body(b)?;
-        self.broad.clear_wakes();
-        self.invalidate(b, Some(id))?;
+        self.plan_wakes()?;
+        self.commit_wakes()?;
+        if slot.set_index == SET_STATIC {
+            self.reset_links(b);
+            self.retire_contacts(b, Some(id));
+        } else {
+            self.invalidate(b, Some(id))?;
+        }
         self.proxy(id, true)?;
         self.s.passage.detach(id, b);
         if let Some(n) = n {

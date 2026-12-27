@@ -106,9 +106,7 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     pub(super) fn stage_moves(&mut self) {
         if self.s.pending_moves.is_empty() {
-            // Defer population to `finalize` (immediately following) so large awake sets
-            // can fill `self.staging` in parallel with `scheduler` before poses are updated.
-            self.staging.clear();
+            // Retain the initialized prefix for the parallel overwrite in finalize.
             self.broad.deferred_stage_moves = true;
             return;
         }

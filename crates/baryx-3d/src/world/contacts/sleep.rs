@@ -164,33 +164,7 @@ impl<P: WorldPos3> World3dCore<P> {
         scheduler: &dyn TaskScheduler,
         hooks: Option<&dyn PhysicsHooks3d>,
     ) -> Res {
-        if ::core::mem::take(&mut self.broad.deferred_stage_moves) {
-            let sims = &self.s.sets.awake_set.sims;
-            if scheduler.worker_count() > 1 && sims.len() >= 256 {
-                self.staging.resize(sims.len(), BodyMoveRecord3d::empty());
-                for_each_dense_chunk(
-                    &mut self.staging,
-                    256,
-                    TaskKind::FinalizeBodies,
-                    scheduler,
-                    |base, dst| {
-                        for (k, rec) in dst.iter_mut().enumerate() {
-                            *rec = BodyMoveRecord3d::initial(&sims[base + k]);
-                        }
-                    },
-                )?;
-            } else {
-                self.staging.clear();
-                self.staging
-                    .extend(sims.iter().map(BodyMoveRecord3d::initial));
-            }
-        }
         let c = self.s.config;
-        self.broad.sleep.clear();
-        let mut staged = self.stage_sweeps(filter, scheduler, hooks)?;
-        // Staged impacts may have woken a sleeping target. Rebuilding the graph
-        // on the next eligible tick drains all old nodes before adding new ones.
-        let sleeping = c.enable_sleeping && self.has_sleep_eligible_awake();
         let has_phase_joints = !self.solver.has_no_phase_joints(&self.s)
             && self.s.links.iter().any(|l| {
                 matches!(
@@ -202,11 +176,76 @@ impl<P: WorldPos3> World3dCore<P> {
             && !has_phase_joints
             && hooks.is_none()
             && self.s.passage.surfaces.is_empty();
+        let static_only = in_place
+            && self.s.continuous.is_empty()
+            && !self.solver.tracks.kinematic
+            && !self.solver.tracks.bullets
+            && !self.s.cold.static_set.sims.is_empty();
+        let awake = &self.s.sets.awake_set;
+        let needs_static = |i: usize| {
+            let sim = &awake.sims[i];
+            let Some(head) = sim.head else { return false };
+            let Ok(slot) = self.s.slot(sim.id) else {
+                return true;
+            };
+            let v = &awake.states[i];
+            if v.delta_pos == Vec3::ZERO
+                && v.delta_rot == Quat::IDENTITY
+                && self.solver.path(i).is_empty()
+            {
+                return false;
+            }
+            let Ok(sh) = self.s.shape(head) else {
+                return true;
+            };
+            // Compounds require the full search. For single shapes use the exact
+            // predicate from sweep_static, including rotation and sampled paths.
+            sh.next.is_some() || Self::needs_sweep(sim, v, slot, sh.data(), &self.solver, c, dt)
+        };
+        let mut sweep = false;
+        if ::core::mem::take(&mut self.broad.deferred_stage_moves) {
+            let sims = &awake.sims;
+            if scheduler.worker_count() > 1 && sims.len() >= 256 {
+                use ::core::sync::atomic::{AtomicBool, Ordering};
+                let any = AtomicBool::new(false);
+                self.staging.resize(sims.len(), BodyMoveRecord3d::empty());
+                for_each_dense_chunk(
+                    &mut self.staging,
+                    256,
+                    TaskKind::FinalizeBodies,
+                    scheduler,
+                    |base, dst| {
+                        let mut check = static_only && !any.load(Ordering::Relaxed);
+                        for (k, rec) in dst.iter_mut().enumerate() {
+                            *rec = BodyMoveRecord3d::initial(&sims[base + k]);
+                            if check && needs_static(base + k) {
+                                any.store(true, Ordering::Relaxed);
+                                check = false;
+                            }
+                        }
+                    },
+                )?;
+                sweep = any.into_inner();
+            } else {
+                self.staging.clear();
+                self.staging.extend(sims.iter().enumerate().map(|(i, b)| {
+                    sweep = sweep || (static_only && needs_static(i));
+                    BodyMoveRecord3d::initial(b)
+                }));
+            }
+        } else if static_only {
+            sweep = (0..awake.sims.len()).any(needs_static);
+        }
+        self.broad.sleep.clear();
+        let mut staged = self.stage_sweeps(filter, scheduler, hooks)?;
+        // Staged impacts may have woken a sleeping target. Rebuilding the graph
+        // on the next eligible tick drains all old nodes before adding new ones.
+        let sleeping = c.enable_sleeping && self.has_sleep_eligible_awake();
         if !staged && in_place && self.s.continuous.is_empty() {
-            if !self.s.cold.static_set.sims.is_empty() {
+            if sweep {
                 self.stage_static_sweeps(filter, scheduler, dt)?;
             }
-            // With no static bodies and no moving targets no sweep is needed.
+            // No remaining moving targets or untested static sweeps.
             staged = true;
         }
         let len = self.s.sets.awake_set.sims.len();

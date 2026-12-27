@@ -315,6 +315,9 @@ impl<P: WorldPos3> World3dCore<P> {
         out.limits = self.limits;
         out.pages = self.pages;
         out.cold_changed = self.broad.cold_changed;
+        self.capture_extensions(out);
+    }
+    fn capture_extensions(&self, out: &mut Snapshot<P>) {
         out.extensions
             .resize_with(self.extensions.len(), Default::default);
         for (e, x) in self.extensions.iter().zip(&mut out.extensions) {
@@ -446,7 +449,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         Ok(next)
     }
-    fn restore_extensions(&mut self, snap: &Snapshot<P>) -> Res {
+    pub(super) fn restore_extensions(&mut self, snap: &Snapshot<P>) -> Res {
         self.edit_extensions(|i, e| e.restore_tier1(&snap.extensions[i].bytes))
     }
     pub(super) fn edit_extensions(
@@ -1014,6 +1017,7 @@ impl<P: WorldPos3> World3dCore<P> {
         snap.limits = self.limits;
         snap.pages = self.pages;
         snap.cold_changed = self.broad.cold_changed;
+        self.capture_extensions(snap);
         j.moves.clone_from(&self.moves);
         j.candidates.clone_from(&self.broad.candidates);
         ::core::mem::swap(&mut j.events, &mut self.events);
@@ -1070,6 +1074,8 @@ impl<P: WorldPos3> World3dCore<P> {
                     .clone_from(&self.s.cold.disabled_set.body_indices);
             }
             snap.s.cold = spare;
+        } else {
+            self.capture_extensions(snap);
         }
         snap.limits = self.limits;
         snap.pages = self.pages;
@@ -1107,7 +1113,14 @@ impl<P: WorldPos3> World3dCore<P> {
             {
                 reclaimed_cold = Some(self.s.cold.clone());
             }
-            match self.restore_core(snap, undo.original) {
+            let rollback = self.restore_core(snap, undo.original).and_then(|()| {
+                if preserve_reads {
+                    Ok(())
+                } else {
+                    self.restore_extensions(snap)
+                }
+            });
+            match rollback {
                 Ok(()) => {
                     self.epoch = epoch;
                     self.epoch_kind = kind;
@@ -1116,7 +1129,10 @@ impl<P: WorldPos3> World3dCore<P> {
                     self.moves.clone_from(&j.moves);
                     self.broad.candidates.clone_from(&j.candidates);
                 }
-                Err(error) => result = Err(error),
+                Err(error) => {
+                    self.dirty = true;
+                    result = Err(error);
+                }
             }
         } else if let Some(parent) = &mut outer
             && parent.original.is_none()

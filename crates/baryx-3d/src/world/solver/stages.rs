@@ -601,13 +601,13 @@ impl<P: WorldPos3> Context<'_, P> {
                                 == rot_epoch
                         {
                             gang.for_each_dense_s0(c_chunk, |budgets, batches| {
-                                refresh_batches(budgets, batches, rot_epoch);
+                                refresh_batches(level, budgets, batches, rot_epoch);
                             })?;
                             gang.for_each_dense_s1(s_chunk, |budgets, batches| {
-                                refresh_batches(budgets, batches, rot_epoch);
+                                refresh_batches(level, budgets, batches, rot_epoch);
                             })?;
                             gang.for_each_dense_s2(j_chunk, |budgets, batches| {
-                                refresh_batches(budgets, batches, rot_epoch);
+                                refresh_batches(level, budgets, batches, rot_epoch);
                             })?;
                         }
                         if has_tracks {
@@ -943,18 +943,21 @@ impl<P: WorldPos3> Context<'_, P> {
                 pack.contacts.refresh_mass(
                     self.budget,
                     rot_epoch,
+                    level,
                     self.scheduler,
                     cfg.min_parallel_color_constraints,
                 )?;
                 pack.spherical.refresh_mass(
                     self.budget,
                     rot_epoch,
+                    level,
                     self.scheduler,
                     cfg.min_parallel_color_constraints,
                 )?;
                 pack.joints.refresh_mass(
                     self.budget,
                     rot_epoch,
+                    level,
                     self.scheduler,
                     cfg.min_parallel_color_constraints,
                 )?;

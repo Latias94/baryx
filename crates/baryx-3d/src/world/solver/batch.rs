@@ -13,6 +13,7 @@ pub(super) struct Batch<const W: usize, D> {
     pub(super) uniform: bool,
     pub(super) bounce: bool,
     pub(super) static_a: bool,
+    pub(super) static_b: bool,
     pub(super) isotropic: bool,
     pub(super) has_invalid: bool,
     pub(super) run_idx: usize,
@@ -33,6 +34,7 @@ impl<const W: usize, D: Default> Default for Batch<W, D> {
             uniform: true,
             bounce: false,
             static_a: false,
+            static_b: false,
             isotropic: false,
             has_invalid: false,
             run_idx: 0,
@@ -68,56 +70,87 @@ pub(super) struct Storage<const W: usize, D> {
     pub(super) items: Vec<Batch<W, D>>,
     pub(super) len: usize,
 }
+struct Refresh<'a, const W: usize, D> {
+    budget: &'a [Budget],
+    batches: &'a mut [Batch<W, D>],
+    rot_epoch: u32,
+}
+impl<const W: usize, D: Rows<W>> SimdDispatch for Refresh<'_, W, D> {
+    type Output = ();
+    #[inline(always)]
+    fn call<S: Simd>(self, s: S) {
+        if S::LANES != W {
+            return;
+        }
+        let Self {
+            budget,
+            batches,
+            rot_epoch,
+        } = self;
+        for batch in batches {
+            let mut changed = [false; W];
+            for (i, lane) in changed.iter_mut().enumerate().take(batch.len) {
+                for (id, mass) in [
+                    (batch.states.0[i], &mut batch.a),
+                    (batch.states.1[i], &mut batch.b),
+                ] {
+                    if is_dynamic_state(id) {
+                        let r = &budget[decode_state_index(id)];
+                        if r.rot_epoch == rot_epoch {
+                            mass.set_inv_i(i, r.inv_i);
+                            *lane = true;
+                        }
+                    }
+                }
+            }
+            if !changed.contains(&true) {
+                continue;
+            }
+            match batch.data.view() {
+                View::Contact(p) => {
+                    let a = (!batch.static_a).then(|| FullMass::read(s, &batch.a));
+                    let b = (!batch.static_b).then(|| FullMass::read(s, &batch.b));
+                    let mask = X::load::<W>(s, |i| u8::from(changed[i]) as f32).gt(X::splat(s, 0.));
+                    for patch in ::core::iter::once(&mut p.first).chain(&mut p.extra[..p.extra_len])
+                    {
+                        patch.refresh_mass(s, a, b, mask, &changed);
+                    }
+                }
+                View::Spherical(j) => j.isotropic = false,
+                View::Joint(j) => {
+                    for (i, &lane) in changed.iter().enumerate().take(batch.len) {
+                        if lane
+                            && matches!(
+                                j.joint[i].kind,
+                                JointKind3d::Fixed
+                                    | JointKind3d::Prismatic(..)
+                                    | JointKind3d::Motor(..)
+                            )
+                        {
+                            let a = batch.a.rigid(i, Quat::IDENTITY, Default::default());
+                            let b = batch.b.rigid(i, Quat::IDENTITY, Default::default());
+                            j.joint[i].angular_mass = crate::mass::solve_spd3(a.inv_i + b.inv_i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 pub(super) fn refresh_batches<const W: usize, D: Rows<W>>(
+    level: SimdLevel,
     budget: &[Budget],
     batches: &mut [Batch<W, D>],
     rot_epoch: u32,
 ) {
-    for batch in batches {
-        for i in 0..batch.len {
-            let id_a = batch.states.0[i];
-            let id_b = batch.states.1[i];
-            let da =
-                is_dynamic_state(id_a) && budget[decode_state_index(id_a)].rot_epoch == rot_epoch;
-            let db =
-                is_dynamic_state(id_b) && budget[decode_state_index(id_b)].rot_epoch == rot_epoch;
-            if !da && !db {
-                continue;
-            }
-            if da {
-                batch.a.set_inv_i(i, budget[decode_state_index(id_a)].inv_i);
-            }
-            if db {
-                batch.b.set_inv_i(i, budget[decode_state_index(id_b)].inv_i);
-            }
-            let a = batch.a.rigid(i, Quat::IDENTITY, Default::default());
-            let b = batch.b.rigid(i, Quat::IDENTITY, Default::default());
-            let static_a = batch.static_a
-                || (id_a == STATIC_DUMMY_ENCODED
-                    && a.inv_mass == Vec3::ZERO
-                    && a.inv_i == SymMat3::ZERO);
-            let static_b = id_b == STATIC_DUMMY_ENCODED
-                && b.inv_mass == Vec3::ZERO
-                && b.inv_i == SymMat3::ZERO;
-            match batch.data.view() {
-                View::Contact(p) => {
-                    for patch in ::core::iter::once(&mut p.first).chain(&mut p.extra[..p.extra_len])
-                    {
-                        patch.refresh_mass(i, &a, &b, static_a, static_b);
-                    }
-                }
-                View::Joint(j) => {
-                    if matches!(
-                        j.joint[i].kind,
-                        JointKind3d::Fixed | JointKind3d::Prismatic(..) | JointKind3d::Motor(..)
-                    ) {
-                        j.joint[i].angular_mass = crate::mass::solve_spd3(a.inv_i + b.inv_i);
-                    }
-                }
-                View::Spherical(j) => j.isotropic = false,
-            }
-        }
-    }
+    dispatch_simd(
+        level,
+        Refresh {
+            budget,
+            batches,
+            rot_epoch,
+        },
+    );
 }
 impl<const W: usize, D: Rows<W>> Storage<W, D> {
     pub(super) fn mass_chunk(&self, minimum: usize) -> usize {
@@ -132,6 +165,7 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
         &mut self,
         budget: &[Budget],
         rot_epoch: u32,
+        level: SimdLevel,
         scheduler: &dyn TaskScheduler,
         minimum: usize,
     ) -> Res {
@@ -144,7 +178,7 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
             chunk,
             TaskKind::SolverGang,
             scheduler,
-            |_, batches| refresh_batches(budget, batches, rot_epoch),
+            |_, batches| refresh_batches(level, budget, batches, rot_epoch),
         )
     }
     pub(super) fn push_local(&mut self, id: usize, new: bool, a: u32, b: u32, dummy: u32) -> usize {
@@ -231,7 +265,20 @@ pub(super) fn solve_contact_patches<
 ) {
     let pose = contact_pass_uses_pose(pass, step, iter);
     let mut a = A::gather(s, body_a, x, pose);
-    let mut b = ContactBody::<S, C>::gather(s, body_b, y, pose);
+    let mut b = if A::STATIC_B {
+        let z = X::splat(s, 0.);
+        let zero = V(z, z, z);
+        ContactBody {
+            v: zero,
+            w: zero,
+            p: zero,
+            q: zero,
+            qw: X::splat(s, 1.),
+            m: C::zero(s),
+        }
+    } else {
+        ContactBody::<S, C>::gather(s, body_b, y, pose)
+    };
     let h = h_col.read(s);
     let mut prev_scaled = false;
     for c in ::core::iter::once(&mut p.first).chain(&mut p.extra[..p.extra_len]) {
@@ -257,7 +304,7 @@ pub(super) fn solve_contact_patches<
                 let z = X::splat(s, 0.);
                 let one = X::splat(s, 1.);
                 let (da, db, translation) = if pose {
-                    (a.rotate_inv(n), b.rotate(n, true), n.dot(a.sub_p(b.p)))
+                    (a.rotate_inv(n), A::rotate_b(&b, n), n.dot(a.sub_p(b.p)))
                 } else {
                     (n, n, z)
                 };
@@ -318,21 +365,29 @@ pub(super) fn solve_contact_patches<
             let refine = from_fn(|i| active[i] && cold_cols.rolling.0[i] > 0. && c.count.0[i] > 1.);
             if refine.iter().any(|&v| v) {
                 a.scatter(x, active, all_active);
-                b.scatter(y, active, all_active);
+                if !A::STATIC_B {
+                    b.scatter(y, active, all_active);
+                }
                 for _ in 0..3 {
                     patch_contact(
                         s, c, &mut a, &mut b, pass, step, iter, h, cfg, &refine, false, pose,
                     );
                 }
                 a.scatter(x, &refine, false);
-                b.scatter(y, &refine, false);
+                if !A::STATIC_B {
+                    b.scatter(y, &refine, false);
+                }
                 a = A::gather(s, body_a, x, pose);
-                b = ContactBody::<S, C>::gather(s, body_b, y, pose);
+                if !A::STATIC_B {
+                    b = ContactBody::<S, C>::gather(s, body_b, y, pose);
+                }
             }
         }
     }
     a.scatter(x, active, all_active);
-    b.scatter(y, active, all_active);
+    if !A::STATIC_B {
+        b.scatter(y, active, all_active);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -361,6 +416,15 @@ pub(super) fn solve_spherical_batch<
     all_active: bool,
     cold: bool,
 ) {
+    if pass == Pass::Warm
+        && step == 0
+        && j.linear
+            .0
+            .iter()
+            .all(|c| c.0[..len].iter().all(|&x| x == 0.))
+    {
+        return;
+    }
     let pose_id = step + u32::from(pass == Pass::Relax);
     let pose = pass != Pass::Warm && j.pose_epoch != pose_id;
     let mut a = A::gather(s, body_a, x, pose);
@@ -696,6 +760,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
         batch.uniform = true;
         batch.bounce = false;
         batch.static_a = batch.len > 0;
+        batch.static_b = batch.len > 0;
         batch.isotropic = batch.len > 0;
         match batch.data.view() {
             View::Contact(p) => {
@@ -744,6 +809,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             }
             let (a, b) = (pa.rigid(), pb.rigid());
             batch.static_a &= pa.is_static;
+            batch.static_b &= pb.is_static;
             batch.isotropic &= pa.isotropic && pb.isotropic;
             batch.a.set_fast(i, &a, pa.isotropic);
             batch.b.set_fast(i, &b, pb.isotropic);
@@ -767,7 +833,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     1.0
                 };
                 if let View::Spherical(j) = batch.data.view() {
-                    let linear = if !s.config.enable_warm_starting {
+                    let linear = if !s.config.enable_warm_starting || l.cache.linear == Vec3::ZERO {
                         Vec3::ZERO
                     } else if warm_scale == 1.0 {
                         l.cache.linear
@@ -775,7 +841,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                         (l.cache.linear * warm_scale).flush_subnormal()
                     };
                     j.isotropic =
-                        (i == 0 || j.isotropic) && isotropic(a.inv_i) && isotropic(b.inv_i);
+                        (i == 0 || j.isotropic) && pa.iso_inv_i >= 0. && pb.iso_inv_i >= 0.;
                     j.set_peak(i, breakage::Peak::new(d));
                     if !j.prepare_spherical(i, &a, &b, base, frame, linear, d, rate.h) {
                         batch.invalid[i] = true;
@@ -820,9 +886,19 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     || !(base + joint.rb - joint.ra).length_squared().is_finite()
                     || !finite_tensor(joint.mass)
                     || !finite_tensor(joint.angular_mass)
-                    || !joint.soft.mass_scale.is_finite()
-                    || !joint.soft.bias_rate.is_finite()
-                    || !joint.soft.impulse_scale.is_finite()
+                    || ![
+                        joint.soft,
+                        joint.st_cache.twist_soft,
+                        joint.st_cache.swing_soft,
+                    ]
+                    .iter()
+                    .all(|soft| {
+                        soft.mass_scale.is_finite()
+                            && soft.bias_rate.is_finite()
+                            && soft.impulse_scale.is_finite()
+                    })
+                    || !joint.st_cache.twist_cfm.is_finite()
+                    || !joint.st_cache.swing_cfm.is_finite()
                 {
                     batch.invalid[i] = true;
                     batch.has_invalid = true;
@@ -860,6 +936,25 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             };
             let ground = sa.body_type() != BodyType::Dynamic || sb.body_type() != BodyType::Dynamic;
             let soft = prep.soft[rate.steps as usize].ok_or(BAD)?[ground as usize];
+            let shapes = (da.shape.baked(), db.shape.baked());
+            let cap = matches!(
+                shapes,
+                (Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_), _)
+                    | (_, Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_))
+            );
+            let id_a = da.local_transform.q == Quat::IDENTITY
+                && da.local_transform.p == Vec3::ZERO
+                && ba.center == Vec3::ZERO;
+            let id_b = db.local_transform.q == Quat::IDENTITY
+                && db.local_transform.p == Vec3::ZERO
+                && bb.center == Vec3::ZERO;
+            let rad_a = rolling_skin_radius(shapes.0);
+            let rad_b = rolling_skin_radius(shapes.1);
+            let second = CUSTOM && matches!(shapes.0, Shape3d::HalfSpace(_));
+            let box_pair = matches!(shapes, (Shape3d::Box(_), Shape3d::Box(_)));
+            let tangent_speed = da.tangent_speed - db.tangent_speed;
+            let rolling = max_f32(da.rolling_resistance, db.rolling_resistance);
+            let twist = max_f32(da.twist_resistance, db.twist_resistance);
             for (t, w) in s.contacts.warm(p).iter().enumerate() {
                 let m = broad.manifold(p.start + t);
                 let edit = CUSTOM.then(|| broad.modified(p.start + t));
@@ -867,11 +962,8 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 let (mut iso_a, mut iso_b) = (pa.iso_inv_i, pb.iso_inv_i);
                 let mut disabled = 0;
                 let (mut friction, mut restitution, mut speed) =
-                    (friction, restitution, da.tangent_speed - db.tangent_speed);
-                let (mut rolling, mut twist) = (
-                    max_f32(da.rolling_resistance, db.rolling_resistance),
-                    max_f32(da.twist_resistance, db.twist_resistance),
-                );
+                    (friction, restitution, tangent_speed);
+                let (mut rolling, mut twist) = (rolling, twist);
                 if let Some(edit) = edit {
                     friction = edit.friction;
                     restitution = edit.restitution;
@@ -897,21 +989,18 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                         }
                     }
                 }
-                let second = matches!(da.shape.baked(), Shape3d::HalfSpace(_));
                 let apply_edit = |patch: &mut Patch<W>| -> Res {
-                    if let Some(edit) = edit {
+                    if let Some(edit) = edit
+                        && (disabled != 0
+                            || edit.surface_motion != SurfaceMotion3d::default()
+                            || edit.mass_scale != ContactMassScale3d::default())
+                    {
                         patch.apply_edit(i, edit, if second { bb } else { ba }, second)?;
                     }
                     Ok(())
                 };
-                let shapes = (da.shape.baked(), db.shape.baked());
-                let cap = matches!(
-                    shapes,
-                    (Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_), _)
-                        | (_, Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_))
-                );
-                let corners = matches!(shapes, (Shape3d::Box(_), Shape3d::Box(_)))
-                    || m.points[0].feature_id == FeatureId3d::new(1, 0x7f, 0xf0, false);
+                let corners =
+                    box_pair || m.points[0].feature_id == FeatureId3d::new(1, 0x7f, 0xf0, false);
                 let warm_scale = if w.last_h > 0.0 && w.last_h != rate.h {
                     min_f32(rate.h / w.last_h, 4.0)
                 } else {
@@ -926,12 +1015,6 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                         flush_subnormal_f32(w.spin * warm_scale),
                     )
                 };
-                let id_a = da.local_transform.q == Quat::IDENTITY
-                    && da.local_transform.p == Vec3::ZERO
-                    && ba.center == Vec3::ZERO;
-                let id_b = db.local_transform.q == Quat::IDENTITY
-                    && db.local_transform.p == Vec3::ZERO
-                    && bb.center == Vec3::ZERO;
                 let paired = m.point_count == 4
                     && (cap
                         || corners
@@ -939,8 +1022,6 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                                 .iter()
                                 .enumerate()
                                 .all(|(i, p)| p.feature_id.0 & 0xffff00ff == 0x100f0 + i as u32));
-                let rad_a = rolling_skin_radius(shapes.0);
-                let rad_b = rolling_skin_radius(shapes.1);
                 if disabled == 0
                     && p.count == 1
                     && (1..=4).contains(&m.point_count)

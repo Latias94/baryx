@@ -271,50 +271,54 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         Ok(())
     }
-    pub(in crate::world) fn invalidate(&mut self, id: BodyId, shape: Option<ShapeId>) -> Res {
-        let slot = self.s.editable(id)?;
-        if let Some(shape) = shape
-            && slot.set_index == SET_STATIC
-        {
-            // A compound static body may support many unrelated islands. Merge
-            // the old footprint with any proposed footprint before waking.
-            let old = self.s.shape(shape)?;
-            if matches!(old.data().shape.baked(), Shape3d::HalfSpace(_)) {
-                self.collect_plane_wakes(*self.s.sim(slot), &old.data().clone())
-            } else {
-                self.collect_overlaps(self.s.bounds(old), old.data().filter);
-            }
-            for event in &self.s.sensors.prev {
-                if event.sensor_shape == shape || event.visitor_shape == shape {
-                    for other in [event.sensor_body, event.visitor_body] {
-                        if self
-                            .s
-                            .slot(other)
-                            .is_ok_and(|slot| slot.set_index >= FIRST_SLEEPING_SET)
-                        {
-                            self.broad.static_wakes.push(other);
-                        }
-                    }
-                }
-            }
-            // A cached sensor witness can outlive geometric overlap at freeze.
-            if let Some(list) = self.broad.supports.get(id.index as usize) {
-                for &other in list {
-                    let set = self.s.slot(other)?.set_index;
-                    let slab = self.s.sets.sleeping_directory()
-                        [(set - FIRST_SLEEPING_SET) as usize]
-                        .as_ref()
-                        .ok_or(BAD)?;
-                    if slab
-                        .contacts
-                        .pairs
-                        .iter()
-                        .any(|p| p.shapes.contains(&shape))
+    pub(in crate::world) fn collect_shape_wakes(&mut self, id: BodyId, shape: ShapeId) -> Res {
+        let slot = self.s.slot(id)?;
+        // A compound static body may support many unrelated islands. Merge
+        // the old footprint with any proposed footprint before waking.
+        let old = self.s.shape(shape)?;
+        if matches!(old.data().shape.baked(), Shape3d::HalfSpace(_)) {
+            self.collect_plane_wakes(*self.s.sim(slot), &old.data().clone())
+        } else {
+            self.collect_overlaps(self.s.bounds(old), old.data().filter);
+        }
+        for event in &self.s.sensors.prev {
+            if event.sensor_shape == shape || event.visitor_shape == shape {
+                for other in [event.sensor_body, event.visitor_body] {
+                    if self
+                        .s
+                        .slot(other)
+                        .is_ok_and(|slot| slot.set_index >= FIRST_SLEEPING_SET)
                     {
                         self.broad.static_wakes.push(other);
                     }
                 }
             }
+        }
+        // A cached sensor witness can outlive geometric overlap at freeze.
+        if let Some(list) = self.broad.supports.get(id.index as usize) {
+            for &other in list {
+                let set = self.s.slot(other)?.set_index;
+                let slab = self.s.sets.sleeping_directory()[(set - FIRST_SLEEPING_SET) as usize]
+                    .as_ref()
+                    .ok_or(BAD)?;
+                if slab
+                    .contacts
+                    .pairs
+                    .iter()
+                    .any(|p| p.shapes.contains(&shape))
+                {
+                    self.broad.static_wakes.push(other);
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(in crate::world) fn invalidate(&mut self, id: BodyId, shape: Option<ShapeId>) -> Res {
+        let slot = self.s.editable(id)?;
+        if let Some(shape) = shape
+            && slot.set_index == SET_STATIC
+        {
+            self.collect_shape_wakes(id, shape)?;
             self.plan_wakes()?;
             self.commit_wakes()?;
         } else {
