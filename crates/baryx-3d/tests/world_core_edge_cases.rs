@@ -385,30 +385,15 @@ fn shared_mesh_and_large_page_budget() {
         assert!(Arc::ptr_eq(get(id), get(ids[0])));
     }
 }
-struct Counter(u32);
-impl WorldExtension for Counter {
-    fn extension_id(&self) -> u32 {
-        self.0
-    }
-    fn capture_tier1(&self, v: &mut Vec<u8>) {
-        v.extend(self.0.to_le_bytes());
-    }
-    fn restore_tier1(&mut self, v: &[u8]) -> Result<(), PhysicsError> {
-        assert_eq!(v, self.0.to_le_bytes());
-        Ok(())
-    }
-    fn encode_deterministic(&self, h: &mut CanonicalHasher) {
-        h.push_u32(self.0);
-    }
-}
 #[test]
-fn reversed_extensions_have_canonical_frames() {
-    let mut a = zero();
+fn host_state_is_separate_from_canonical_frames() {
+    let a = zero();
     let mut b = zero();
-    for i in [2, 1] {
-        a.register_extension(Box::new(Counter(i))).unwrap();
-        b.register_extension(Box::new(Counter(3 - i))).unwrap();
-    }
+    let mut host = [1, 2];
+    let first = encode(&a);
+    host.reverse();
+    assert_eq!(host, [2, 1]);
+    assert_eq!(first, encode(&a));
     let bytes = encode(&a);
     assert_eq!(bytes, encode(&b));
     b.decode_binary_state(&bytes).unwrap();
@@ -610,26 +595,23 @@ fn user_constraint_vetoes_manual_sleep() {
     w.set_body_sleeping(a, true).unwrap();
 }
 #[test]
-fn owner_checks_see_the_staged_world_before_restore() {
+fn host_checks_staged_owners_before_publication() {
     let mut w = zero();
-    w.register_extension(Box::new(Counter(3))).unwrap();
     let empty = encode(&w);
     let mut dest = zero();
-    dest.register_extension_with_owner_check(Box::new(Counter(3)), |_, live| {
-        if live(BodyId::from_raw(0, 1)) {
-            Ok(())
-        } else {
-            Err(PhysicsError::InvalidHandle)
-        }
-    })
-    .unwrap();
     w.create_body(BodyDesc3d::default()).unwrap();
     let bytes = encode(&w);
     dest.decode_binary_state(&bytes).unwrap();
-    assert_eq!(
-        dest.decode_binary_state(&empty),
-        Err(PhysicsError::InvalidHandle)
-    );
+    let install = |dest: &mut World3d, frame: &[u8]| {
+        let mut staged = zero();
+        staged.decode_binary_state(frame)?;
+        staged
+            .body_transform(BodyId::from_raw(0, 1))
+            .ok_or(PhysicsError::InvalidHandle)?;
+        *dest = staged;
+        Ok(())
+    };
+    assert_eq!(install(&mut dest, &empty), Err(PhysicsError::InvalidHandle));
     assert_eq!(encode(&dest), bytes);
 }
 #[test]

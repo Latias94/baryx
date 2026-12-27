@@ -8,7 +8,7 @@ use baryx_2d::geom::{Circle2d, Shape2d};
 use baryx_2d::{BodyDesc2d, DigestMode, ShapeDesc2d, World2d};
 use baryx_2d::{
     ContactContext2d, JointDesc2d, JointKind2d, OneWaySurface2d, PhysicsHooks2d, QueryFilter2d,
-    SolverContact2d, WorldExtension,
+    SolverContact2d,
 };
 #[cfg(feature = "f64-world")]
 use baryx_2d::{World2dF64, foundation::math::DVec2};
@@ -216,30 +216,6 @@ fn f64_restore_clears_branch_previous_positions() {
 }
 
 const DT: f32 = 1. / 60.;
-#[derive(Clone)]
-struct Score(u64);
-impl WorldExtension for Score {
-    fn extension_id(&self) -> u32 {
-        17
-    }
-    fn capture_tier1(&self, out: &mut Vec<u8>) {
-        out.extend(self.0.to_le_bytes())
-    }
-    fn restore_tier1(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
-        self.0 = u64::from_le_bytes(
-            bytes
-                .try_into()
-                .map_err(|_| PhysicsError::InvalidParameter)?,
-        );
-        if self.0 == u64::MAX {
-            return Err(PhysicsError::InvalidParameter);
-        }
-        Ok(())
-    }
-    fn encode_deterministic(&self, h: &mut CanonicalHasher) {
-        h.push_u64(self.0)
-    }
-}
 struct Hooks;
 impl PhysicsHooks2d for Hooks {
     fn ordered_pre_solve(&self, _: ContactContext2d, _: &mut SolverContact2d, latch: &mut u32) {
@@ -264,7 +240,6 @@ fn config(simd_mode: SimdMode) -> SolverConfig {
 macro_rules! populate {
     ($w:ident) => {{
         let w = &mut $w;
-        w.register_extension(Score(123456789)).unwrap();
         let ground = w
             .create_body(BodyDesc2d::static_at(-Vec2::Y * 0.5))
             .unwrap();
@@ -443,9 +418,7 @@ macro_rules! replay {
     ($a:ident,$b:ident,$sleep:ident,$active:ident,$delta:expr,$ray:expr) => {{
         let frame = bytes!($a);
         println!("{} bytes at tick {}", frame.len(), $a.step_index());
-        $b.register_extension(Score(0)).unwrap();
         $b.decode_binary_state(&frame).unwrap();
-        assert_eq!($b.extension::<Score>(17).unwrap().0, 123456789);
         compare!($a, $b, $ray, 0);
         let mut spawned = None;
         for tick in 1..=1000 {
@@ -583,8 +556,6 @@ fn nonempty_failures_are_atomic() {
     let bytes = bytes!(scene(SimdMode::Auto).0);
     let mut w = World2d::new();
     w.create_body(BodyDesc2d::dynamic_at(Vec2::X)).unwrap();
-    reject!(w, w.decode_binary_state(&bytes), BinaryCapabilityMissing);
-    w.register_extension(Score(45)).unwrap();
     for cut in [0, 12, 56, 57, bytes.len() / 2, bytes.len() - 1] {
         reject!(w, w.decode_binary_state(&bytes[..cut]), BinaryMalformed);
     }
@@ -627,9 +598,9 @@ fn nonempty_failures_are_atomic() {
         ),
         (
             BinaryLimitKind::Sections,
-            6,
+            5,
             BinaryLimits {
-                max_sections: 6,
+                max_sections: 5,
                 ..Default::default()
             },
         ),
@@ -707,16 +678,10 @@ fn nonempty_failures_are_atomic() {
     check!(b"CNST", |s| s[9..13].fill(0), InvalidHandle);
     check!(b"CNST", |s| s[25] = 255, BinaryMalformed);
     check!(b"ISLS", |s| s[12..16].fill(255), InvalidHandle);
-    check!(b"EEXT", |s| s[4] ^= 1, BinaryCapabilityMissing);
-    // The extension writes its value before returning this error.
-    check!(b"EEXT", |s| s[20..28].fill(255), InvalidParameter);
-    // Reach the final digest check after a successful extension restore.
     check!(b"META", |s| s[0] ^= 1, BinaryMalformed);
-    assert_eq!(w.extension::<Score>(17).unwrap().0, 45);
     #[cfg(feature = "f64-world")]
     {
         let mut h = World2dF64::new();
-        h.register_extension(Score(99)).unwrap();
         h.create_body(BodyDesc2d::dynamic_at(Vec2::Y)).unwrap();
         reject!(h, h.decode_binary_state(&bytes), BinarySchema);
         let frame = bytes!(h);
@@ -832,63 +797,109 @@ fn quarantine_disabled_and_unsorted_active_edits_roundtrip() {
 
 #[test]
 fn registered_constraint_restores_rows_and_inactive_state() {
-    use baryx_2d::{ConstraintStageContext, SolverOwner, UserConstraint, foundation::id::BodyId};
+    use baryx_2d::{
+        ConstraintStageContext, CustomConstraintRegistry2d, DecodedConstraint2d, UserConstraint,
+        UserConstraint2d, UserConstraintCodec2d, foundation::id::BodyId,
+    };
     #[derive(Clone)]
-    struct Block([BodyId; 1], Score);
-    impl WorldExtension for Block {
-        fn extension_id(&self) -> u32 {
+    struct Block([BodyId; 1], u64);
+    impl UserConstraint2d for Block {
+        fn jacobian(&self, _: usize, _: BodyId) -> (Vec2, f32) {
+            (Vec2::X, 0.)
+        }
+        fn encode_deterministic(&self, h: &mut CanonicalHasher) -> Result<(), PhysicsError> {
+            h.push_u64(self.1);
+            Ok(())
+        }
+    }
+    struct Codec;
+    impl UserConstraintCodec2d for Codec {
+        fn codec_id(&self) -> u32 {
             71
         }
-        fn capture_tier1(&self, out: &mut Vec<u8>) {
-            self.1.capture_tier1(out)
+        fn schema_version(&self) -> u32 {
+            1
         }
-        fn restore_tier1(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
-            self.1.restore_tier1(bytes)
+        fn validate_payload(&self, b: &[u8]) -> Result<(), PhysicsError> {
+            if b.len() == 8 {
+                Ok(())
+            } else {
+                Err(PhysicsError::BinaryMalformed)
+            }
         }
-        fn encode_deterministic(&self, h: &mut CanonicalHasher) {
-            self.1.encode_deterministic(h)
+        fn encode_payload(
+            &self,
+            o: &dyn std::any::Any,
+            out: &mut Vec<u8>,
+        ) -> Result<bool, PhysicsError> {
+            let Some(b) = o.downcast_ref::<Block>() else {
+                return Ok(false);
+            };
+            out.extend(b.1.to_le_bytes());
+            Ok(true)
         }
+        fn decode_payload(
+            &self,
+            ids: &[BodyId],
+            b: &[u8],
+        ) -> Result<DecodedConstraint2d, PhysicsError> {
+            Ok(DecodedConstraint2d::new(Block(
+                ids.try_into().map_err(|_| PhysicsError::BinaryMalformed)?,
+                u64::from_le_bytes(b.try_into().map_err(|_| PhysicsError::BinaryMalformed)?),
+            )))
+        }
+    }
+    let mut reg = CustomConstraintRegistry2d::new();
+    reg.register(Codec).unwrap();
+    macro_rules! encoded {
+        ($w:expr) => {{
+            let mut v = Vec::new();
+            $w.encode_binary_state_with_registry(&mut v, &reg).unwrap();
+            v
+        }};
     }
     impl UserConstraint for Block {
         fn bodies(&self) -> &[BodyId] {
             &self.0
         }
-        fn collect_dependencies(&self, out: &mut Vec<SolverOwner>) {
-            out.push(SolverOwner::Articulation(7));
-        }
         fn solve_rows(&mut self, ctx: &mut ConstraintStageContext<'_>) {
-            self.1.0 += 1;
+            self.1 += 1;
             ctx.rows_mut()[0].impulse += 0.125;
         }
         fn on_removed(&mut self) {
-            self.1.0 += 10;
+            self.1 += 10;
         }
     }
     let make = || {
         let mut w = World2d::new();
         let id = w.create_body(BodyDesc2d::dynamic_at(Vec2::Y)).unwrap();
-        w.register_user_constraint(Block([id], Score(0)), 1, 5)
-            .unwrap();
-        w
+        let key = w.add_custom_constraint(Block([id], 0)).unwrap();
+        (w, key)
     };
-    let mut a = make();
-    let mut b = make();
+    let (mut a, key) = make();
+    let (mut b, foreign) = make();
+    assert!(a.custom_constraint::<Block>(foreign).is_none());
     for _ in 0..10 {
         a.step_default(DT).unwrap();
     }
-    let live = bytes!(a);
-    b.decode_binary_state(&live).unwrap();
-    assert_eq!(live, bytes!(b));
+    let live = encoded!(a);
+    assert_eq!(
+        b.decode_binary_state(&live),
+        Err(PhysicsError::BinaryCapabilityMissing)
+    );
+    b.decode_binary_state_with_registry(&live, &reg).unwrap();
+    assert_eq!(live, encoded!(b));
     a.step_default(DT).unwrap();
     b.step_default(DT).unwrap();
-    assert_eq!(bytes!(a), bytes!(b));
-    a.remove_user_constraint(71).unwrap();
-    let mut c = make();
-    c.decode_binary_state(&bytes!(a)).unwrap();
-    assert!(c.extension::<Block>(71).is_none());
-    assert_eq!(bytes!(a), bytes!(c));
-    c.decode_binary_state(&live).unwrap();
-    assert_eq!(live, bytes!(c));
+    assert_eq!(encoded!(a), encoded!(b));
+    a.remove_custom_constraint(key).unwrap();
+    let (mut c, _) = make();
+    c.decode_binary_state_with_registry(&encoded!(a), &reg)
+        .unwrap();
+    assert_eq!(c.custom_constraint_count(), 0);
+    assert_eq!(encoded!(a), encoded!(c));
+    c.decode_binary_state_with_registry(&live, &reg).unwrap();
+    assert_eq!(live, encoded!(c));
 }
 
 #[cfg(feature = "std")]
@@ -904,7 +915,6 @@ fn worker_counts_preserve_bytes_after_restore() {
     for workers in 1..=16 {
         let pool = ResidentThreadPool::new(workers);
         let mut b = World2d::new();
-        b.register_extension(Score(0)).unwrap();
         b.decode_binary_state(&saved).unwrap();
         for _ in 0..4 {
             b.step_with_scheduler(DT, &pool).unwrap();

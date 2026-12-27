@@ -185,10 +185,10 @@ fn main() -> Result<(), PhysicsError> {
 
 在场景加载阶段预先分配 `World3dSnapshot` 槽位（或 `RollbackRing`）、`RagdollPool3d` 容量、`CharacterVirtual3d` 状态缓冲区以及 `ShapeCastScratch3d`，从而确保稳态步进、快照捕获、状态恢复与空间查询全程零堆分配。
 
-- **优先使用注册式控制器，自动融入回滚与 `BARYXWLD` 同步**：`CharacterVirtual3d::register(&mut world, ext_id, settings, pos)`（以及 `CharacterVirtual2d::register`）、`VehicleController3d::register`、`MotorcycleController3d::register`、`TrackedVehicleController3d::register`、`SoftBodyController3d::register` 和 `RagdollPool3d` 会直接作为世界扩展挂载，使 `World3dSnapshot`、`shift_origin` 以及 `encode_binary_state` / `decode_binary_state`（`BARYXWLD` v1）自动完成同步。未注册的 `CharacterVirtual3d::new(...)` 句柄仍然可以通过显式 `capture_state` / `restore_state` 使用。
+- 角色、布娃娃和软体由宿主持有。使用 `RollbackParticipant` 在同一帧捕获世界快照和各控制器状态，恢复前逐一验证。平移世界时同步调用控制器的 `shift_origin`。车辆约束随世界保存，使用 `VehicleCodec3d` 解码后，按原序号取回本地句柄并调用 `rebind`。
 - **及时回收被淘汰的 CoW 快照**：向 `RollbackRing::capture_slot_for_step_with` 与 `truncate_after_with` 传入 `|old| world.recycle_snapshot(old)`，立即归还独占 CoW 页与休眠内存块（sleeping slabs）。
 - **在不抹除热启动的前提下校正权威纠偏**：通过 `world.reconcile_body_state(id, pose, lin_vel, ang_vel, ReconcilePolicy::default())`（返回 `ReconcileOutcome::SoftReconciled` 或 `Teleported`）应用服务器的小幅状态偏差，并用 `snapshot.body_change_flags(&world, id)`（`BodyChangeFlags`）比对保留检查点的差异。
-- **使用 `BARYXWLD` v1 与烘焙二进制块安全同步中途加入节点**：调用 `world.encode_binary_state(&mut bytes)` 与 `peer.decode_binary_state(&bytes)` 实现 `DigestMode::ExactInternal` 0 比特偏差一致。`decode_binary_state`、`CookedMeshBlob::load_bytes` / `from_bytes`、`CookedCompoundBlob::decode_bytes` / `from_bytes` 以及 `WorldReplayer::from_bytes` 均默认自动强制执行安全上限 `BinaryLimits::default()`（`32 MiB`、`65,536` 刚体/关节、`131,072` 形状、`1,048,576` 顶点/三角形、`64` 节区、`64` 扩展，配合累计 `BinaryBudget` 以及录制解码上的 `RecordingLimits::max_command_bytes`），遇到超限的不可信载荷时直接返回 `PhysicsError::BinaryLimitExceeded { kind, limit, requested }`；仅当加载受信任的大型归档时，通过 `*_with_limits` 放宽预算或使用 `*_unchecked` 关闭资源上限。
+- **使用 `BARYXWLD` v1 与烘焙二进制块安全同步中途加入节点**：调用 `world.encode_binary_state(&mut bytes)` 与 `peer.decode_binary_state(&bytes)` 实现 `DigestMode::ExactInternal` 0 比特偏差一致。`decode_binary_state`、`CookedMeshBlob::load_bytes` / `from_bytes`、`CookedCompoundBlob::decode_bytes` / `from_bytes` 以及 `WorldReplayer::from_bytes` 均默认自动强制执行安全上限 `BinaryLimits::default()`（`32 MiB`、`65,536` 刚体/关节、`131,072` 形状、`1,048,576` 顶点/三角形、`64` 节区，配合累计 `BinaryBudget` 以及录制解码上的 `RecordingLimits::max_command_bytes`），遇到超限的不可信载荷时直接返回 `PhysicsError::BinaryLimitExceeded { kind, limit, requested }`；仅当加载受信任的大型归档时，通过 `*_with_limits` 放宽预算或使用 `*_unchecked` 关闭资源上限。
 
 ```rust
 use baryx::character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
@@ -208,10 +208,7 @@ fn main() -> Result<(), PhysicsError> {
         ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5))?)),
     )?;
     // 注册 CharacterVirtual3d，使 World3dSnapshot 与 BARYXWLD 自动跟踪其状态。
-    let mut player = CharacterVirtual3d::register(
-        &mut world,
-        1,
-        CharacterSettings3d::default(),
+    let mut player = CharacterVirtual3d::new(CharacterSettings3d::default(),
         Vec3::new(0.0, 1.0, 0.0),
     )?;
     let mut commands = CommandBuffer3d::new(0, 0, 1);
@@ -354,10 +351,7 @@ fn main() -> Result<(), PhysicsError> {
         vec![Vec3::new(0.0, 1.5, 0.0), Vec3::new(0.0, 1.3, -0.05), Vec3::new(0.0, 1.1, -0.1)],
         0.015,
     );
-    let mut hair = SoftBodyController3d::register(
-        &mut w3,
-        1,
-        SoftBodyAsset3d::hair_strands(&[strand])?,
+    let mut hair = SoftBodyController3d::new(SoftBodyAsset3d::hair_strands(&[strand])?,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
             enable_rigid_coupling: false,

@@ -43,7 +43,7 @@ characters, and `f64-world` for double-precision world positions. The crate is
   Archimedes buoyancy and fluid drag with `sample_swimming_state` and `apply_buoyancy`
   (`SwimmingSettings` -> `SwimmingState`).
 - **2D one-way platforms**: Mirror the host's one-way fixtures in `OneWaySurfaces2d` via
-  `register_with_one_way_surfaces` / `try_with_one_way_surfaces` and call
+  `try_with_one_way_surfaces` and call
   `request_drop_through` to pass through the current one-way support cleanly.
 
 ## Rollback and allocation

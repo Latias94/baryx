@@ -6,21 +6,14 @@ use baryx_softbody::*;
 
 const DT: f32 = 1. / 60.;
 
-fn make<P: WorldPos3 + 'static>(w: &mut World3dCore<P>, id: u32, p: P) -> SoftBodyController3d<P> {
+fn make<P: WorldPos3 + 'static>(p: P) -> SoftBodyController3d<P> {
     let a = SoftBodyAsset3d::cloth_grid(5, 6, 0.125, 0.04, 1e-6, 0.001).unwrap();
-    SoftBodyController3d::register(
-        w,
-        id,
-        a,
-        BodyPose3d::new(p, Quat::IDENTITY),
-        Default::default(),
-    )
-    .unwrap()
+    SoftBodyController3d::new(a, BodyPose3d::new(p, Quat::IDENTITY), Default::default()).unwrap()
 }
 
 fn replay<P: WorldPos3 + 'static>(p: P) {
     let mut w = World3dCore::new();
-    let mut s = make(&mut w, 1, p);
+    let mut s = make(p);
     let id = w
         .create_body(BodyDesc3d::dynamic_at(
             p.add_f32(Vec3::new(0.5, -0.625, 0.)),
@@ -70,8 +63,8 @@ fn snapshot_restores_pins_wind_and_reactions() {
 fn rebase<P: WorldPos3 + 'static>(delta: P) {
     let mut a = World3dCore::new();
     let mut b = World3dCore::new();
-    let mut s = make(&mut a, 1, P::default());
-    let mut t = make(&mut b, 1, delta);
+    let mut s = make(P::default());
+    let mut t = make(delta);
     // Keep a nonzero contact witness in both snapshots. A fixed local
     // anchor must follow the shifted host without rebasing the local offset.
     for (world, sheet, origin) in [(&mut a, &mut s, P::default()), (&mut b, &mut t, delta)] {
@@ -128,7 +121,7 @@ fn failed_rigid_tick_restores_both_and_allows_retry() {
         )
         .unwrap();
     }
-    let mut s = make(&mut w, 1, Vec3::Y * 1.975);
+    let mut s = make(Vec3::Y * 1.975);
     let saved = s.state_digest();
     let before = w.state_digest(DigestMode::ExactInternal).unwrap();
     assert_eq!(s.step(&mut w, DT), Err(PhysicsError::CapacityExceeded));
@@ -143,8 +136,8 @@ fn failed_rigid_tick_restores_both_and_allows_retry() {
 #[test]
 fn shared_prepare_rejects_duplicates_and_stale_anchors() {
     let mut w = World3d::new();
-    let mut s = make(&mut w, 1, Vec3::ZERO);
-    let mut t = make(&mut w, 2, Vec3::X);
+    let mut s = make(Vec3::ZERO);
+    let mut t = make(Vec3::X);
     s.attach_particle_to_body(5, BodyId::from_raw(999, 1), Vec3::ZERO)
         .unwrap();
     let before = s.state_digest();
@@ -161,16 +154,12 @@ fn shared_prepare_rejects_duplicates_and_stale_anchors() {
 
 #[test]
 fn incompatible_asset_and_settings_cannot_restore() {
-    let mut first = World3d::new();
-    let source = make(&mut first, 1, Vec3::ZERO);
+    let source = make(Vec3::ZERO);
     let mut snapshot = Vec::new();
     source.capture_state(&mut snapshot);
     for (spacing, friction) in [(0.125, 0.6), (0.126, 0.4)] {
-        let mut other = World3d::new();
         let asset = SoftBodyAsset3d::cloth_grid(5, 6, spacing, 0.04, 1e-6, 0.001).unwrap();
-        let mut t = SoftBodyController3d::register(
-            &mut other,
-            1,
+        let mut t = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -191,7 +180,7 @@ fn incompatible_asset_and_settings_cannot_restore() {
 #[test]
 fn shared_readers_track_step_pin_restore_and_origin_shift() {
     let mut w = World3d::new();
-    let mut s = make(&mut w, 1, Vec3::new(1.0, 2.0, -3.0));
+    let mut s = make(Vec3::new(1.0, 2.0, -3.0));
     s.set_wind(Vec3::Z * 1.5).unwrap();
     for _ in 0..8 {
         s.step(&mut w, DT).unwrap();
@@ -291,8 +280,8 @@ fn f64_relative_origin_reader_preserves_precision_at_fifty_kilometres() {
     let origin = DVec3::new(50_000.0, 25_000.0, -50_000.0);
     let mut local_world = World3d::new();
     let mut far_world = World3dF64::new();
-    let mut local_soft = make(&mut local_world, 1, Vec3::ZERO);
-    let mut far_soft: SoftBodyController3dF64 = make(&mut far_world, 1, origin);
+    let mut local_soft = make(Vec3::ZERO);
+    let mut far_soft: SoftBodyController3dF64 = make(origin);
 
     local_soft.set_wind(Vec3::Z * 1.25).unwrap();
     far_soft.set_wind(Vec3::Z * 1.25).unwrap();

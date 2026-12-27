@@ -475,16 +475,17 @@ mod softbody_recording_tests {
     use baryx::softbody::{SoftBodyAsset3d, SoftBodyConfig3d, SoftBodyController3d};
 
     #[test]
-    fn extension_world_diff_preserves_divergence_without_ext_and_restores_with_registered_worlds() {
+    fn host_tears_are_restored_alongside_recorded_world_divergence() {
+        use baryx::RollbackParticipant;
         let dt = 1.0 / 60.0;
         let asset = SoftBodyAsset3d::cloth_grid(4, 4, 0.2, 0.05, 1e-5, 0.05).unwrap();
         let pose = d3::BodyPose3d::new(d3::Vec3::ZERO, d3::Quat::IDENTITY);
         let cfg = SoftBodyConfig3d::default();
 
         let mut wa = d3::World3d::new();
-        let mut sa = SoftBodyController3d::register(&mut wa, 1, asset.clone(), pose, cfg).unwrap();
+        let mut sa = SoftBodyController3d::new(asset.clone(), pose, cfg).unwrap();
         let mut wb = d3::World3d::new();
-        let mut sb = SoftBodyController3d::register(&mut wb, 1, asset.clone(), pose, cfg).unwrap();
+        let mut sb = SoftBodyController3d::new(asset.clone(), pose, cfg).unwrap();
 
         let mut rec_a = WorldRecorder3d::try_new(dt, "soft-a").unwrap();
         let mut rec_b = WorldRecorder3d::try_new(dt, "soft-b").unwrap();
@@ -494,6 +495,13 @@ mod softbody_recording_tests {
         assert!(sb.tear_edge(0).unwrap());
         sa.step(&mut wa, dt).unwrap();
         sb.step(&mut wb, dt).unwrap();
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        sa.capture_state(&mut a);
+        sb.capture_state(&mut b);
+        assert_ne!(a, b);
+        // Record a corresponding rigid mutation to make the divergence visible to the world recorder.
+        wb.create_body(d3::BodyDesc3d::default()).unwrap();
         rec_a.record_frame(&wa, Some("tick1-intact")).unwrap();
         rec_b.record_frame(&wb, Some("tick1-torn")).unwrap();
 
@@ -502,7 +510,6 @@ mod softbody_recording_tests {
         assert_eq!(&bytes_a[..8], RECORDING_MAGIC);
         assert_eq!(&bytes_b[..8], RECORDING_MAGIC);
 
-        // Default diff_recordings_3d without registered extensions preserves divergence + notes.
         let report_no_ext = diff_recordings_3d(&bytes_a, &bytes_b)
             .unwrap()
             .expect("expected softbody desync report");
@@ -514,20 +521,15 @@ mod softbody_recording_tests {
                 ..
             }
         ));
-        assert_eq!(report_no_ext.state_diff, None);
-        assert_eq!(
-            report_no_ext.diff_error,
-            Some(PhysicsError::BinaryCapabilityMissing)
-        );
+        assert!(report_no_ext.state_diff.is_some());
+        assert_eq!(report_no_ext.diff_error, None);
         assert_eq!(report_no_ext.note_a.as_deref(), Some("tick1-intact"));
         assert_eq!(report_no_ext.note_b.as_deref(), Some("tick1-torn"));
 
-        // With preconfigured extension worlds, restoration succeeds cleanly without error.
         let mut ra_world = d3::World3d::new();
-        let ra_sb =
-            SoftBodyController3d::register(&mut ra_world, 1, asset.clone(), pose, cfg).unwrap();
+        let mut ra_sb = SoftBodyController3d::new(asset.clone(), pose, cfg).unwrap();
         let mut rb_world = d3::World3d::new();
-        let rb_sb = SoftBodyController3d::register(&mut rb_world, 1, asset, pose, cfg).unwrap();
+        let mut rb_sb = SoftBodyController3d::new(asset, pose, cfg).unwrap();
         let registry = d3::CustomConstraintRegistry3d::new();
         let report_ext = diff_recordings_3d_with_worlds(
             &bytes_a,
@@ -540,6 +542,10 @@ mod softbody_recording_tests {
         .unwrap()
         .expect("expected extension desync report");
         assert_eq!(report_ext.diff_error, None);
+        ra_sb.restore_state(&a).unwrap();
+        rb_sb.restore_state(&b).unwrap();
+        assert_eq!(sa.state_digest(), ra_sb.state_digest());
+        assert_eq!(sb.state_digest(), rb_sb.state_digest());
         assert_eq!(ra_sb.torn_edge_count(), 0);
         assert_eq!(rb_sb.torn_edge_count(), 1);
     }
@@ -1791,7 +1797,7 @@ mod audit_regression_3d_tests {
 // Track I4B Integration Closure Tests:
 // - ShapeDesc2d combine rules + RecordedCommand2d wire round-trip
 // - Standalone MAX_COMMAND_BYTES_PER_FRAME upfront enforcement
-// - Real extension_count in capture_step_profile_2d / capture_step_profile_3d
+// - Real custom_constraint_count in capture_step_profile_2d / capture_step_profile_3d
 // - CustomConstraintRegistry2d recording, restore, stepper & diff
 // - f64-world 2D & 3D offline/streaming recording, commands, seek & 1-ULP diff
 // ============================================================================
@@ -1799,34 +1805,39 @@ mod audit_regression_3d_tests {
 #[cfg(any(feature = "2d", feature = "3d"))]
 mod i4b_closure_tests {
     use super::*;
-    use baryx::core::extension::WorldExtension;
     use baryx::core::rollback::DigestMode;
     use baryx::foundation::BinaryLimitKind;
     use baryx::recording::MAX_COMMAND_BYTES_PER_FRAME;
 
-    #[derive(Clone, Debug, Default)]
-    struct CounterExt {
-        id: u32,
-        ticks: u32,
+    #[derive(Clone)]
+    struct Counter([baryx::foundation::id::BodyId; 1]);
+    impl baryx::core::extension::UserConstraint for Counter {
+        fn bodies(&self) -> &[baryx::foundation::id::BodyId] {
+            &self.0
+        }
     }
-
-    impl WorldExtension for CounterExt {
-        fn extension_id(&self) -> u32 {
-            self.id
+    #[cfg(feature = "2d")]
+    impl baryx::d2::UserConstraint2d for Counter {
+        fn jacobian(&self, _: usize, _: baryx::d2::BodyId) -> (baryx::d2::Vec2, f32) {
+            (baryx::d2::Vec2::X, 0.)
         }
-        fn schema_version(&self) -> u32 {
-            1
-        }
-        fn capture_tier1(&self, dst: &mut Vec<u8>) {
-            dst.extend_from_slice(&self.ticks.to_le_bytes());
-        }
-        fn restore_tier1(&mut self, src: &[u8]) -> Result<(), PhysicsError> {
-            let bytes: [u8; 4] = src.try_into().map_err(|_| PhysicsError::BinaryMalformed)?;
-            self.ticks = u32::from_le_bytes(bytes);
+        fn encode_deterministic(
+            &self,
+            _: &mut baryx::foundation::hash::CanonicalHasher,
+        ) -> Result<(), PhysicsError> {
             Ok(())
         }
-        fn encode_deterministic(&self, h: &mut baryx::foundation::hash::CanonicalHasher) {
-            h.push_u32(self.ticks);
+    }
+    #[cfg(feature = "3d")]
+    impl baryx::d3::UserConstraint3d for Counter {
+        fn jacobian(&self, _: usize, _: baryx::d3::BodyId) -> (baryx::d3::Vec3, baryx::d3::Vec3) {
+            (baryx::d3::Vec3::X, baryx::d3::Vec3::ZERO)
+        }
+        fn encode_deterministic(
+            &self,
+            _: &mut baryx::foundation::hash::CanonicalHasher,
+        ) -> Result<(), PhysicsError> {
+            Ok(())
         }
     }
 
@@ -1857,7 +1868,7 @@ mod i4b_closure_tests {
 
     #[cfg(feature = "2d")]
     #[test]
-    fn shape_desc_2d_combine_rules_wire_and_extension_count_in_profile() {
+    fn shape_desc_2d_combine_rules_wire_and_custom_constraint_count_in_profile() {
         use baryx::core::CoefficientCombineRule;
         use baryx::d2::prelude as d2;
         use baryx::recording::{
@@ -1866,14 +1877,13 @@ mod i4b_closure_tests {
         };
 
         let mut world = d2::World2d::new();
-        assert_eq!(world.extension_count(), 0);
-        assert_eq!(capture_step_profile_2d(&world).extension_count, 0);
+        assert_eq!(world.custom_constraint_count(), 0);
+        assert_eq!(capture_step_profile_2d(&world).custom_constraint_count, 0);
 
-        world
-            .register_extension(CounterExt { id: 77, ticks: 1 })
-            .unwrap();
-        assert_eq!(world.extension_count(), 1);
-        assert_eq!(capture_step_profile_2d(&world).extension_count, 1);
+        let body = world.create_body(d2::BodyDesc2d::default()).unwrap();
+        let key = world.add_custom_constraint(Counter([body])).unwrap();
+        assert_eq!(world.custom_constraint_count(), 1);
+        assert_eq!(capture_step_profile_2d(&world).custom_constraint_count, 1);
 
         // Attach & replace shape with explicit combine rules.
         let mut sdesc =
@@ -1925,26 +1935,25 @@ mod i4b_closure_tests {
             Some((CoefficientCombineRule::Max, CoefficientCombineRule::Average))
         );
 
-        world.unregister_extension(77).unwrap();
-        assert_eq!(world.extension_count(), 0);
-        assert_eq!(capture_step_profile_2d(&world).extension_count, 0);
+        world.remove_custom_constraint(key).unwrap();
+        assert_eq!(world.custom_constraint_count(), 0);
+        assert_eq!(capture_step_profile_2d(&world).custom_constraint_count, 0);
     }
 
     #[cfg(feature = "3d")]
     #[test]
-    fn capture_step_profile_3d_reports_real_extension_count() {
+    fn capture_step_profile_3d_reports_real_custom_constraint_count() {
         use baryx::d3::prelude as d3;
         use baryx::recording::capture_step_profile_3d;
 
         let mut world = d3::World3d::new();
-        assert_eq!(world.extension_count(), 0);
-        assert_eq!(capture_step_profile_3d(&world).extension_count, 0);
+        assert_eq!(world.custom_constraint_count(), 0);
+        assert_eq!(capture_step_profile_3d(&world).custom_constraint_count, 0);
 
-        world
-            .register_extension(Box::new(CounterExt { id: 88, ticks: 2 }))
-            .unwrap();
-        assert_eq!(world.extension_count(), 1);
-        assert_eq!(capture_step_profile_3d(&world).extension_count, 1);
+        let body = world.create_body(d3::BodyDesc3d::default()).unwrap();
+        world.register_user_constraint(Counter([body])).unwrap();
+        assert_eq!(world.custom_constraint_count(), 1);
+        assert_eq!(capture_step_profile_3d(&world).custom_constraint_count, 1);
     }
 
     #[cfg(feature = "2d")]
@@ -1953,7 +1962,7 @@ mod i4b_closure_tests {
         use baryx::core::extension::{ConstraintRow, ConstraintStageContext, UserConstraint};
         use baryx::d2::prelude as d2;
         use baryx::d2::{
-            CustomConstraint2d, CustomConstraintRegistry2d, DecodedConstraint2d,
+            CustomConstraintRegistry2d, DecodedConstraint2d, UserConstraint2d,
             UserConstraintCodec2d, solve_tgs_row,
         };
         use baryx::foundation::hash::CanonicalHasher;
@@ -1986,7 +1995,7 @@ mod i4b_closure_tests {
             fn solve_rows(&mut self, _ctx: &mut ConstraintStageContext<'_>) {}
         }
 
-        impl CustomConstraint2d for DragConstraint2d {
+        impl UserConstraint2d for DragConstraint2d {
             fn sequential_rows(&self) -> bool {
                 true
             }
@@ -2070,7 +2079,7 @@ mod i4b_closure_tests {
             .unwrap();
             w.set_body_velocity(b, d2::Vec2::new(4.0, 0.0), 0.0)
                 .unwrap();
-            w.register_custom_constraint(DragConstraint2d {
+            w.add_custom_constraint(DragConstraint2d {
                 bodies: [b],
                 max_impulse: drag,
             })

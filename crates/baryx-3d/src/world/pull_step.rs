@@ -139,11 +139,7 @@ impl<P: WorldPos3> WorldStepExecutor3d<'_, P> {
         let undo = self.world.pools.cow_undo.take().unwrap_or_default();
         let mut result = Ok(());
         if let Some(mut j) = self.checkpoint.take() {
-            match self
-                .world
-                .restore_core(&j.before, undo.original)
-                .and_then(|()| self.world.restore_extensions(&j.before))
-            {
+            match self.world.restore_core(&j.before, undo.original) {
                 Ok(()) => {
                     self.world.epoch = self.saved_epoch;
                     self.world.epoch_kind = self.saved_kind;
@@ -326,13 +322,6 @@ impl<P: WorldPos3> Drop for WorldStep3d<'_, P> {
 }
 
 impl<P: WorldPos3> World3dCore<P> {
-    pub(super) fn step_may_mutate_extensions(&self, hooks: Option<&dyn PhysicsHooks3d>) -> bool {
-        hooks.is_some()
-            || self.combiners.friction.is_some()
-            || self.combiners.restitution.is_some()
-            || !self.s.custom.is_empty()
-    }
-
     pub(super) fn needs_step_journal(&self, dt: f32, hooks: Option<&dyn PhysicsHooks3d>) -> bool {
         let journaled = hooks.is_some()
             || self.combiners.friction.is_some()
@@ -435,7 +424,7 @@ impl<P: WorldPos3> World3dCore<P> {
     /// [`AllowAllContactFilter`].
     ///
     /// Produces a bit-identical simulation state to [`Self::step`] with zero steady-state heap
-    /// allocations. Dropping the handle attempts to roll back core and extension state.
+    /// allocations. Dropping the handle attempts to roll back world state.
     /// Use [WorldStep3d::abort_step] to observe any rollback error.
     ///
     /// # Errors

@@ -67,24 +67,28 @@ struct Shared {
     value: Arc<AtomicU8>,
     order: Arc<Mutex<Vec<u32>>>,
 }
-impl WorldExtension for Shared {
-    fn extension_id(&self) -> u32 {
-        self.id
+impl RollbackParticipant<Vec2> for Shared {
+    fn validate_state(&self, data: &[u8]) -> Result<(), PhysicsError> {
+        match data {
+            [9] if self.id == 2 => Err(PhysicsError::InvalidParameter),
+            [_] => Ok(()),
+            _ => Err(PhysicsError::BinaryMalformed),
+        }
     }
-    fn capture_tier1(&self, out: &mut Vec<u8>) {
+    fn capture_state(&self, out: &mut Vec<u8>) {
         out.push(self.value.load(SeqCst));
     }
     fn encode_deterministic(&self, hasher: &mut CanonicalHasher) {
         hasher.push_u32(self.value.load(SeqCst).into());
     }
-    fn on_shift_origin_2d(&mut self, _delta: Vec2) -> Result<(), PhysicsError> {
+    fn shift_origin(&mut self, _delta: Vec2) -> Result<(), PhysicsError> {
         self.value.fetch_add(1, SeqCst);
         if self.id == 2 {
             return Err(PhysicsError::NonFinite);
         }
         Ok(())
     }
-    fn restore_tier1(&mut self, data: &[u8]) -> Result<(), PhysicsError> {
+    fn restore_state(&mut self, data: &[u8]) -> Result<(), PhysicsError> {
         self.value.store(data[0], SeqCst);
         self.order.lock().unwrap().push(self.id);
         if self.id == 2 && data[0] == 9 {
@@ -93,22 +97,22 @@ impl WorldExtension for Shared {
         Ok(())
     }
 }
-fn extension_atomicity() {
+fn participant_atomicity() {
     let mut world = empty();
     let order = Arc::new(Mutex::new(Vec::new()));
     let values = [Arc::new(AtomicU8::new(9)), Arc::new(AtomicU8::new(9))];
-    for (index, value) in values.iter().enumerate() {
-        world
-            .register_extension(Shared {
-                id: index as u32 + 1,
-                value: value.clone(),
-                order: order.clone(),
-            })
-            .unwrap();
-    }
+    let mut participants = std::array::from_fn::<_, 2, _>(|i| Shared {
+        id: i as u32 + 1,
+        value: values[i].clone(),
+        order: order.clone(),
+    });
     let mut snapshot = World2dSnapshot::default();
     world.capture_snapshot(&mut snapshot);
-    let bad = bytes(&world);
+    let bad = participants.each_ref().map(|p| {
+        let mut v = Vec::new();
+        p.capture_state(&mut v);
+        v
+    });
     for value in &values {
         value.store(7, SeqCst);
     }
@@ -124,17 +128,47 @@ fn extension_atomicity() {
         assert_eq!(trace.as_slice(), expected);
         trace.clear();
     };
-    assert_eq!(world.shift_origin(Vec2::Y), Err(PhysicsError::NonFinite));
+    let saved = participants.each_ref().map(|p| {
+        let mut v = Vec::new();
+        p.capture_state(&mut v);
+        v
+    });
+    assert!(
+        participants
+            .iter_mut()
+            .try_for_each(|p| p.shift_origin(Vec2::Y))
+            .is_err()
+    );
+    for (p, v) in participants.iter_mut().zip(&saved).rev() {
+        p.restore_state(v).unwrap();
+    }
     check(&world, &[2, 1]);
-    assert!(world.restore_snapshot(&snapshot).is_err());
+    assert!(
+        participants
+            .iter()
+            .zip(&bad)
+            .try_for_each(|(p, v)| p.validate_state(v))
+            .is_err()
+    );
+    check(&world, &[]);
+    assert!(
+        participants
+            .iter_mut()
+            .zip(&bad)
+            .try_for_each(|(p, v)| p.restore_state(v))
+            .is_err()
+    );
+    for (p, v) in participants.iter_mut().zip(&saved).rev() {
+        p.restore_state(v).unwrap();
+    }
     check(&world, &[1, 2, 2, 1]);
-    assert!(world.decode_binary_state(&bad).is_err());
-    check(&world, &[1, 2, 2, 1]);
+    world.restore_snapshot(&snapshot).unwrap();
+    let original = bytes(&world);
     assert_eq!(
         world.decode_binary_state(&wrong_digest),
         Err(PhysicsError::BinaryMalformed)
     );
-    check(&world, &[1, 2, 2, 1]);
+    assert_eq!(bytes(&world), original);
 }
 fn binary_limits() {
     let mut world = empty();
@@ -274,7 +308,7 @@ impl UserConstraint for Support {
         &self.owners
     }
 }
-impl CustomConstraint2d for Support {
+impl UserConstraint2d for Support {
     fn dynamic_support_bodies(&self, out: &mut Vec<BodyId>) {
         out.push(self.support);
     }
@@ -333,7 +367,7 @@ fn wake_sources() {
     assert_eq!(world.is_body_awake(body), Some(true));
     let support = world.create_body(BodyDesc2d::default()).unwrap();
     let custom = world
-        .register_custom_constraint(Support {
+        .add_custom_constraint(Support {
             owners: [body],
             support,
         })
@@ -682,7 +716,7 @@ fn hybrid() {
 }
 #[test]
 fn world_2d_symmetry_and_zero_alloc() {
-    extension_atomicity();
+    participant_atomicity();
     binary_limits();
     checked_poses_and_sleep();
     wake_sources();

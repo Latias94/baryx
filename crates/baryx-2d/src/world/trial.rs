@@ -37,10 +37,8 @@ pub(super) struct StepTrial {
     pub passages: Vec<Passage>,
     pub latches: Vec<hooks::ContactLatch>,
     pub islands: IslandTracker,
-    pub payloads: Vec<extension::Payload>,
     pub custom: custom::Custom2d,
     pub isolated: Vec<BodyId>,
-    pub wake: Vec<BodyId>,
     pub events: StepEvents,
     pub pending: PendingEndEvents,
     pub moved: Vec<BodyMoveRecord2d>,
@@ -101,22 +99,15 @@ impl World2d {
         t.latches.clone_from(&self.latches);
         self.islands.copy_into(&mut t.islands);
         t.pending.copy_from(&self.pending_lifecycle_events);
-        if self.extensions.has_blocks() {
-            self.extensions.capture(&mut t.payloads);
-        }
         if self.custom.needs_sync(&t.custom) {
             self.custom.copy_to(&mut t.custom);
         }
         t.isolated.clear();
-        t.wake.clear();
         t.swap_outputs(self);
         self.trial = t;
     }
 
     pub(super) fn begin_trial_attempt(&mut self) -> Result<(), PhysicsError> {
-        if self.extensions.has_blocks() {
-            self.extensions.begin_trial(&self.trial.payloads)?;
-        }
         self.undo.recording = true;
         self.undo.saved_parked = false;
         self.undo.joints.clear();
@@ -124,11 +115,6 @@ impl World2d {
         self.undo.bodies.clear();
         for &i in self.active.iter().chain(&self.changed_statics) {
             self.undo.bodies.push((i, self.bodies[i]));
-        }
-        let wake_len = self.trial.wake.len();
-        for wi in 0..wake_len {
-            let id = self.trial.wake[wi];
-            self.wake_body_internal(id.index as usize);
         }
         Ok(())
     }
@@ -141,22 +127,14 @@ impl World2d {
 
     pub(super) fn collect_trial_retries(&mut self) -> bool {
         // An output quarantine can invalidate impulses from earlier passes.
-        // A newly actuated sleeping block also needs a fresh awake set.
-        // Each retry adds at least one ID to either bounded list.
-        let prior = (self.trial.isolated.len(), self.trial.wake.len());
-        for &id in &self.extensions.wake_requests {
-            if !self.trial.wake.contains(&id) {
-                self.trial.wake.push(id);
-            }
-        }
+        let prior = self.trial.isolated.len();
         for event in &self.events.quarantined {
-            if (self.extensions.affected(event.body_id) || self.custom.affected(event.body_id))
-                && !self.trial.isolated.contains(&event.body_id)
+            if self.custom.affected(event.body_id) && !self.trial.isolated.contains(&event.body_id)
             {
                 self.trial.isolated.push(event.body_id);
             }
         }
-        prior != (self.trial.isolated.len(), self.trial.wake.len())
+        prior != self.trial.isolated.len()
     }
 
     pub(super) fn abort_trial_attempt(
@@ -164,13 +142,8 @@ impl World2d {
         positions: Option<WorldPositions<'_>>,
         restore_outputs: bool,
     ) -> Result<(), PhysicsError> {
-        let was_recording = core::mem::replace(&mut self.undo.recording, false);
+        self.undo.recording = false;
         let mut t = core::mem::take(&mut self.trial);
-        let rollback = if was_recording && self.extensions.has_blocks() {
-            self.extensions.abort_trial(&t.payloads)
-        } else {
-            Ok(())
-        };
         if t.custom.needs_sync(&self.custom) {
             t.custom.copy_to(&mut self.custom);
         }
@@ -219,7 +192,7 @@ impl World2d {
             t.swap_outputs(self);
         }
         self.trial = t;
-        rollback
+        Ok(())
     }
 
     pub(super) fn step_trial(

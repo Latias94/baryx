@@ -891,10 +891,7 @@ pub fn softbody_cloth(f: &mut Frame) -> Result {
     let (nx, ny) = (10usize, 8usize);
     let cloth_asset = SoftBodyAsset3d::cloth_grid(nx, ny, 0.24, 0.028, 1e-5, 0.012)?
         .with_generated_lra(LraDistanceMode::Geodesic, 1.05)?;
-    let mut cloth = SoftBodyController3d::register(
-        &mut w,
-        1,
-        cloth_asset,
+    let mut cloth = SoftBodyController3d::new(cloth_asset,
         BodyPose3d::new(Vec3::new(-2.65, 2.55, -0.25), Quat::IDENTITY),
         SoftBodyConfig3d {
             substeps: 4,
@@ -908,10 +905,7 @@ pub fn softbody_cloth(f: &mut Frame) -> Result {
 
     let (cx, cy, cz) = (3usize, 3usize, 3usize);
     let cube_asset = SoftBodyAsset3d::tetrahedral_box(cx, cy, cz, 0.30, 0.075, 2.5e-5, 5e-5)?;
-    let mut cube = SoftBodyController3d::register(
-        &mut w,
-        2,
-        cube_asset,
+    let mut cube = SoftBodyController3d::new(cube_asset,
         BodyPose3d::new(
             Vec3::new(0.85, 2.25, -0.35),
             Quat::from_axis_angle(Vec3::Z, 0.22),

@@ -46,7 +46,7 @@ impl Default for PreparedStep2d {
     }
 }
 
-/// Prepares SIMD contact batches, overflow contacts, joints, extensions, and custom constraints
+/// Prepares SIMD contact batches, overflow contacts, joints, and custom constraints
 /// once at the start of a tick.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_2d_step(
@@ -62,7 +62,6 @@ pub(crate) fn prepare_2d_step(
     graph: &ConstraintGraph,
     scratch: &mut ScratchSolver2d,
     pairs_by_color: &mut ColorPairs,
-    extensions: &mut crate::world::extension::Extensions,
     scheduler: &dyn TaskScheduler,
 ) -> Result<PreparedStep2d, PhysicsError> {
     let substeps = config.substeps + config.extra_substeps;
@@ -366,11 +365,6 @@ pub(crate) fn prepare_2d_step(
         joints,
     )?;
 
-    use crate::world::extension::Stage;
-    if !config.enable_warm_starting {
-        extensions.clear_impulses()
-    }
-    extensions.run(Stage::Step, step_index, 0, h, scratch, bodies)?;
     scratch.awake_travel.clear();
     scratch.awake_travel.resize(scratch.awake_states.len(), 0.);
     scratch.readonly_travel.clear();

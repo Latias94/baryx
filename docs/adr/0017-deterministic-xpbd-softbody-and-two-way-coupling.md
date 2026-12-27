@@ -23,7 +23,7 @@
    - Solve distance, dihedral bending, and Neo-Hookean tetrahedral volume constraints using
      deterministic graph-colored XPBD with $h^2$-scaled compliance overflow guards, coincident
      rest-direction fallbacks, and bounded inversion recovery iterations.
-   - Register the controller as a `WorldExtension` to capture/restore full particle state alongside
+   - Use `RollbackParticipant` to capture and restore full particle state alongside
      rigid rollback snapshots and binary `BARYXWLD` checkpoints; apply substep-consistent rigid-body
      contact impulses using rotational sweep reach so fast spheres and spinning bodies bounce off
      cloth/softbodies with zero energy drift and zero steady-state allocations.
@@ -35,7 +35,7 @@
   self-collision spatial hashing remains opt-in per workload cost profile.
 
 ## Considered Options
-- **Separate `baryx-softbody` crate coupled via `WorldExtension`**: Selected so rigid-only builds
+- **Separate `baryx-softbody` crate coupled via `RollbackParticipant`**: Selected so rigid-only builds
   pay zero compile/binary cost while soft-body hosts get native rollback and binary persistence.
 - **Embedding soft bodies inside `baryx-3d`**: Rejected to avoid bloating `baryx-3d` and coupling
   XPBD particle pools into rigid-body `SolverSets`.

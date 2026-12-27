@@ -264,13 +264,13 @@ pub(super) fn fleet(scale: Scale) -> ExtensionRecord {
                 slip = max_f32(slip, s.longitudinal_slip.abs());
             };
             for k in 0..4 {
-                observe(0, a.wheel_state(k).unwrap());
+                observe(0, a.wheel_state(&w, k).unwrap());
             }
             for k in 0..2 {
-                observe(1, b.wheel_state(k).unwrap());
+                observe(1, b.wheel_state(&w, k).unwrap());
             }
             for k in 0..2 * c.descriptor().roadwheels_per_side {
-                observe(2, c.wheel_state(k).unwrap());
+                observe(2, c.wheel_state(&w, k).unwrap());
             }
         }
     }
@@ -344,11 +344,14 @@ pub(super) fn ragdolls(scale: Scale) -> ExtensionRecord {
     // restore the same airborne poses and targets for the timed fall.
     let mut snap = World3dSnapshot::default();
     w.capture_snapshot(&mut snap);
+    let mut host = Vec::new();
+    pool.capture_state(&mut host);
     for _ in 0..WARM + scale.frames() {
         pool.step(&mut w, DT).unwrap();
         m.check(w.events().quarantined.is_empty());
     }
     w.restore_snapshot(&snap).unwrap();
+    pool.restore_state(&host).unwrap();
     drop(snap);
     let mut error = 0.;
     let mut drops = vec![0.; n];
@@ -459,7 +462,7 @@ fn measure_aero_load(downforce_coefficient: f32) -> f32 {
         car.step(&mut w, DT, VehicleInput::default()).unwrap();
     }
     (0..4)
-        .map(|k| car.wheel_state(k).unwrap().suspension_force)
+        .map(|k| car.wheel_state(&w, k).unwrap().suspension_force)
         .sum()
 }
 
@@ -582,7 +585,7 @@ pub(super) fn vehicle_v04(scale: Scale) -> ExtensionRecord {
         for (lane, (car, assist)) in cars.iter().enumerate() {
             abs_activations[lane] += usize::from(assist.abs_active);
             for k in 0..4 {
-                let ws = car.wheel_state(k).unwrap();
+                let ws = car.wheel_state(&w, k).unwrap();
                 m.check(
                     ws.world_wheel_transform.p.is_finite()
                         && ws.world_wheel_transform.q.is_finite()
@@ -903,11 +906,17 @@ pub(super) fn active_ragdoll_v04(scale: Scale) -> ExtensionRecord {
     let mut m = Meter::default();
     let mut snap = World3dSnapshot::default();
     let mut history = Vec::with_capacity(frames);
+    let mut saved = Vec::new();
     let mut ik_ref_iters = Vec::with_capacity(frames);
     let mut ik_ref_deltas = Vec::with_capacity(frames);
     for i in 0..total {
         if i == WARM {
             w.capture_snapshot(&mut snap);
+            for (art, ..) in &ragdolls {
+                let mut bytes = Vec::new();
+                art.capture_state(&mut bytes);
+                saved.push(bytes);
+            }
             reset_ik_arm(&mut ik_tree);
         }
         let (_, ik_res) = step_all(&mut w, &mut ragdolls, &mut ik_tree, &mut ik_deltas, i);
@@ -919,6 +928,9 @@ pub(super) fn active_ragdoll_v04(scale: Scale) -> ExtensionRecord {
         }
     }
     w.restore_snapshot(&snap).unwrap();
+    for ((art, ..), bytes) in ragdolls.iter_mut().zip(saved) {
+        art.restore_state(&bytes).unwrap();
+    }
     drop(snap);
     reset_ik_arm(&mut ik_tree);
 

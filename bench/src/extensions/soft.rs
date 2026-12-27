@@ -21,9 +21,7 @@ pub(super) fn cloth(scale: Scale) -> ExtensionRecord {
     let mut bodies: Vec<_> = (0..scale.size(1, 4))
         .map(|i| {
             let pose = BodyPose3d::new(Vec3::new(i as f32 * 4., 4., 0.), Quat::IDENTITY);
-            let mut b = Soft::register(
-                &mut w,
-                i as u32 + 1,
+            let mut b = Soft::new(
                 asset.clone(),
                 pose,
                 Config {
@@ -91,7 +89,7 @@ pub(super) fn volume(scale: Scale) -> ExtensionRecord {
     let mut bodies: Vec<_> = (0..scale.size(1, 8))
         .map(|i| {
             let pose = BodyPose3d::new(Vec3::new(i as f32 * 2., 0.6, 0.), Quat::IDENTITY);
-            Soft::register(&mut w, i as u32 + 1, asset.clone(), pose, config).unwrap()
+            Soft::new(asset.clone(), pose, config).unwrap()
         })
         .collect();
     let mut m = Meter::default();
@@ -178,7 +176,7 @@ pub(super) fn coupling(scale: Scale) -> ExtensionRecord {
             center + Vec3::new(-0.7, 0., 0.7),
             Quat::from_axis_angle(Vec3::X, std::f32::consts::FRAC_PI_2),
         );
-        let mut b = Soft::register(&mut w, j as u32 + 1, asset.clone(), pose, config).unwrap();
+        let mut b = Soft::new(asset.clone(), pose, config).unwrap();
         let start = b.particle_positions().to_vec();
         for (k, &p) in start.iter().enumerate() {
             if k % 11 == 0 || k % 11 == 10 || k >= 110 {
@@ -203,25 +201,41 @@ pub(super) fn coupling(scale: Scale) -> ExtensionRecord {
     let mut m = Meter::default();
     let mut snapshot = World3dSnapshot::default();
     let mut history = Vec::new();
+    let mut saved = Vec::new();
+    let signature = |w: &World3d, sheets: &[Soft]| {
+        let mut h = baryx::foundation::hash::CanonicalHasher::new("baryx.bench.sheets");
+        for sheet in sheets {
+            sheet.encode_deterministic(&mut h);
+        }
+        (digest(w), h.finalize())
+    };
     // Record an untimed 120 Hz reference trajectory through first impact.
-    // The measured replay must match every rigid and registered XPBD state.
+    // Replay must reproduce both rigid and host-owned XPBD state.
     let dt = DT * 0.5;
     for i in 0..WARM + scale.frames() {
         if i == WARM {
             w.capture_snapshot(&mut snapshot);
+            for b in &sheets {
+                let mut bytes = Vec::new();
+                b.capture_state(&mut bytes);
+                saved.push(bytes);
+            }
         }
         advance(&mut w, &mut sheets, dt);
         m.check(w.events().quarantined.is_empty());
         if i >= WARM {
-            history.push(digest(&w));
+            history.push(signature(&w, &sheets));
         }
     }
     w.restore_snapshot(&snapshot).unwrap();
+    for (b, bytes) in sheets.iter_mut().zip(saved) {
+        b.restore_state(&bytes).unwrap();
+    }
     let mut mismatches = 0;
     drop(snapshot);
     for (i, expected) in history.into_iter().enumerate() {
         m.frame(&mut w, i + WARM, |w| advance(w, &mut sheets, dt));
-        mismatches += usize::from(digest(&w) != expected);
+        mismatches += usize::from(signature(&w, &sheets) != expected);
         for (j, (b, (id, bob, c))) in sheets.iter_mut().zip(&mut loads).enumerate() {
             m.check(finite(&w, *id) && finite(&w, *bob) && pos(&w, *id).y > -0.2);
             let vy = w.body_velocity(*id).unwrap().0.y;
@@ -491,9 +505,7 @@ pub(super) fn anime_secondary_motion(scale: Scale) -> ExtensionRecord {
         induced_wind_scale: 0.15,
     };
     let init_pose = BodyPose3d::new(Vec3::Y, Quat::IDENTITY);
-    let mut skirt = Soft::register(
-        &mut w,
-        1,
+    let mut skirt = Soft::new(
         skirt_asset.clone(),
         init_pose,
         Config {
@@ -515,9 +527,7 @@ pub(super) fn anime_secondary_motion(scale: Scale) -> ExtensionRecord {
         max_frame_angular_velocity: 18.0,
         induced_wind_scale: 0.0,
     };
-    let mut hair = Soft::register(
-        &mut w,
-        2,
+    let mut hair = Soft::new(
         hair_asset.clone(),
         init_pose,
         Config {
@@ -553,17 +563,23 @@ pub(super) fn anime_secondary_motion(scale: Scale) -> ExtensionRecord {
     let mut m = Meter::default();
     let mut snapshot = World3dSnapshot::default();
     let mut history = Vec::with_capacity(scale.frames());
+    let mut saved_skirt = Vec::new();
+    let mut saved_hair = Vec::new();
     for i in 0..total {
         if i == WARM {
             w.capture_snapshot(&mut snapshot);
+            skirt.capture_state(&mut saved_skirt);
+            hair.capture_state(&mut saved_hair);
         }
         step_pair(&mut w, &mut skirt, &mut hair, i);
         m.check(w.events().quarantined.is_empty());
         if i >= WARM {
-            history.push(digest(&w));
+            history.push((digest(&w), skirt.state_digest(), hair.state_digest()));
         }
     }
     w.restore_snapshot(&snapshot).unwrap();
+    skirt.restore_state(&saved_skirt).unwrap();
+    hair.restore_state(&saved_hair).unwrap();
     drop(snapshot);
 
     let mut skirt_local = vec![Vec3::ZERO; skirt.particle_count()];
@@ -586,7 +602,8 @@ pub(super) fn anime_secondary_motion(scale: Scale) -> ExtensionRecord {
         m.frame(&mut w, tick, |w| {
             step_pair(w, &mut skirt, &mut hair, tick);
         });
-        mismatches += usize::from(digest(&w) != expected);
+        mismatches +=
+            usize::from((digest(&w), skirt.state_digest(), hair.state_digest()) != expected);
 
         let (_, kick_rad, stance_rad) = anime_motion_at(tick, total);
         let proxies = build_anime_body_proxies(kick_rad, stance_rad);

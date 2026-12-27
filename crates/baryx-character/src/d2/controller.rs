@@ -175,14 +175,6 @@ impl<P: Position<Vec2> + PartialEq + core::ops::Sub<Output = P>> CharacterVirtua
         }
     }
 
-    /// Constructs a standalone character and registers one-way rules for its fixtures.
-    pub fn register_with_one_way_surfaces(
-        settings: CharacterSettings2d,
-        position: P,
-        surfaces: OneWaySurfaces2d,
-    ) -> Result<Self> {
-        Self::new(settings, position)?.try_with_one_way_surfaces(surfaces)
-    }
     /// Installs one-way rules, reserving both passage buffers for allocation-free restores.
     pub fn try_with_one_way_surfaces(mut self, surfaces: OneWaySurfaces2d) -> Result<Self> {
         self.reset_support();

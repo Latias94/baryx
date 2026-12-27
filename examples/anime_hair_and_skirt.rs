@@ -200,9 +200,7 @@ fn main() -> Result<(), PhysicsError> {
         induced_wind_scale: 0.65,
     };
 
-    let mut skirt = SoftBodyController3d::register(
-        &mut world,
-        1,
+    let mut skirt = SoftBodyController3d::new(
         skirt_asset,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -219,9 +217,7 @@ fn main() -> Result<(), PhysicsError> {
         },
     )?;
 
-    let mut hair = SoftBodyController3d::register(
-        &mut world,
-        2,
+    let mut hair = SoftBodyController3d::new(
         hair_asset,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -256,7 +252,12 @@ fn main() -> Result<(), PhysicsError> {
     hair.set_wind_zones(&vortex)?;
 
     let mut checkpoint = World3dSnapshot::default();
+    use baryx::RollbackParticipant;
     world.capture_snapshot(&mut checkpoint);
+    let mut first = Vec::new();
+    let mut second = Vec::new();
+    skirt.capture_state(&mut first);
+    hair.capture_state(&mut second);
 
     let run = |world: &mut World3d,
                skirt: &mut SoftBodyController3d,
@@ -337,10 +338,16 @@ fn main() -> Result<(), PhysicsError> {
     assert!(render_out.iter().all(|p| p.is_finite() && p.x > 48.0));
 
     // Verify 0-bit exact snapshot rollback & replay across both controllers.
+    let host_digest = (skirt.state_digest(), hair.state_digest());
+    skirt.validate_state(&first)?;
+    hair.validate_state(&second)?;
     world.restore_snapshot(&checkpoint)?;
+    skirt.restore_state(&first)?;
+    hair.restore_state(&second)?;
     let (digest_b, _, _, _, _) = run(&mut world, &mut skirt, &mut hair)?;
 
     assert_eq!(digest_a, digest_b);
+    assert_eq!(host_digest, (skirt.state_digest(), hair.state_digest()));
     assert!(
         min_layer_gap > -0.015,
         "outer skirt layer should remain outside inner lining: min_layer_gap={min_layer_gap}"

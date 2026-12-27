@@ -1,8 +1,7 @@
 //! "Rug-Pull Torture": mid-step destruction, disabling, shape replacement, compound child removal,
 //! voxel excavation, rollback resurrection, and 2D/2D-f64 one-way chain drop + `BARYXWLD` forks.
 
-use std::sync::Arc;
-
+use crate::helpers::HostState;
 use baryx::character::{CharacterSettings3d, CharacterVirtual3d, GroundState, UpdateSettings};
 use baryx::d3::{
     BodyDesc3d, BodyPose3d, Box3d, CommandBuffer3d, DigestMode, InlineScheduler,
@@ -12,6 +11,7 @@ use baryx::d3::{
 use baryx::ragdoll::{RagdollAsset3d, RagdollMode, RagdollPool3d};
 use baryx::softbody::{SoftBodyAsset3d, SoftBodyConfig3d, SoftBodyController3d};
 use baryx::vehicle::{VehicleController3d, VehicleInput};
+use std::sync::Arc;
 
 use crate::helpers::{assert_world_all_finite, four_wheel_car_desc, spawn_vehicle_chassis};
 use crate::{DT, GRAVITY_3D};
@@ -85,13 +85,8 @@ fn rug_pull_support_under_character_vehicle_and_softbody() {
         .unwrap();
 
     // Register CharacterVirtual3d, VehicleController3d, and SoftBodyController3d.
-    let mut character = CharacterVirtual3d::register(
-        &mut world,
-        11,
-        CharacterSettings3d::default(),
-        Vec3::new(0.0, 0.82, 0.0),
-    )
-    .unwrap();
+    let mut character =
+        CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::new(0.0, 0.82, 0.0)).unwrap();
     let mut char_cmds = CommandBuffer3d::new(0, 0, 1);
 
     let car_chassis = spawn_vehicle_chassis(
@@ -104,9 +99,7 @@ fn rug_pull_support_under_character_vehicle_and_softbody() {
         VehicleController3d::register(&mut world, 12, car_chassis, four_wheel_car_desc()).unwrap();
 
     let cloth_asset = SoftBodyAsset3d::cloth_grid(4, 4, 0.25, 0.05, 1e-5, 1e-3).unwrap();
-    let mut cloth = SoftBodyController3d::register(
-        &mut world,
-        13,
+    let mut cloth = SoftBodyController3d::new(
         cloth_asset,
         BodyPose3d::new(Vec3::new(-6.0, 1.5, 0.0), Quat::IDENTITY),
         SoftBodyConfig3d::default(),
@@ -146,7 +139,7 @@ fn rug_pull_support_under_character_vehicle_and_softbody() {
     assert_eq!(character.ground_state(), GroundState::OnGround);
     assert_eq!(character.ground_body(), Some(support_body));
     assert!(
-        (0..4).any(|i| car.wheel_state(i).unwrap().grounded),
+        (0..4).any(|i| car.wheel_state(&world, i).unwrap().grounded),
         "car should be grounded on its compound tile"
     );
 
@@ -188,7 +181,7 @@ fn rug_pull_support_under_character_vehicle_and_softbody() {
     .unwrap();
     for i in 0..4 {
         assert!(
-            !car.wheel_state(i).unwrap().grounded,
+            !car.wheel_state(&world, i).unwrap().grounded,
             "car wheel {i} should become ungrounded after removing its support child"
         );
     }
@@ -351,8 +344,7 @@ fn rug_pull_support_under_character_vehicle_and_softbody() {
         ..Default::default()
     };
     let mut proxy_char =
-        CharacterVirtual3d::register(&mut world, 14, proxy_settings, Vec3::new(15.0, 2.0, 0.0))
-            .unwrap();
+        CharacterVirtual3d::new(proxy_settings, Vec3::new(15.0, 2.0, 0.0)).unwrap();
     let pos_saved = proxy_char.position();
 
     world.set_body_enabled(proxy, false).unwrap();
@@ -442,8 +434,7 @@ fn rug_pull_destroy_chassis_ragdoll_bone_and_voxel_excavation_rollback() {
     // Active RagdollPool3d on the voxel floor.
     let asset = RagdollAsset3d::humanoid_preset().unwrap();
     let rag_origin = BodyPose3d::new(Vec3::new(13.0, 1.8, 13.0), Quat::IDENTITY);
-    let mut ragdoll =
-        RagdollPool3d::with_extension_id(&mut world, asset.clone(), 1, rag_origin, 22).unwrap();
+    let mut ragdoll = RagdollPool3d::new(&mut world, asset.clone(), 1, rag_origin).unwrap();
     let mut poses = vec![rag_origin; asset.bones().len()];
     asset.write_bind_poses(rag_origin, &mut poses).unwrap();
     let slot = ragdoll
@@ -466,22 +457,24 @@ fn rug_pull_destroy_chassis_ragdoll_bone_and_voxel_excavation_rollback() {
             .unwrap();
             ragdoll.prepare_step(world, DT).unwrap();
             world
-                .step_with_options(DT, &InlineScheduler, ragdoll.collision_filter(), None)
+                .step_with_options(DT, &InlineScheduler, &ragdoll.collision_filter(), None)
                 .unwrap();
         };
 
     // Run ticks 0..12 recording snapshots, saving expected digests for ticks 5..12.
     let mut expected_digests = Vec::new();
     let mut expected_wheels = Vec::new();
+    let mut host = Vec::new();
     for tick in 0..12u64 {
         let s = ring.capture_slot_for_step(tick);
         world.capture_snapshot(s);
+        host.push(HostState::capture::<Vec3>(&[&ragdoll]));
         step_clean(&mut world, &mut car, &mut ragdoll);
         if tick >= 5 {
             expected_digests.push(world.state_digest(DigestMode::ExactInternal).unwrap());
             expected_wheels.push(
                 (0..4)
-                    .map(|i| car.wheel_state(i).unwrap())
+                    .map(|i| car.wheel_state(&world, i).unwrap())
                     .collect::<Vec<_>>(),
             );
         }
@@ -491,6 +484,7 @@ fn rug_pull_destroy_chassis_ragdoll_bone_and_voxel_excavation_rollback() {
     // 1) Excavate voxel crater under wheels & bullet via replace_shape
     // 2) Destroy vehicle chassis & ragdoll limb mid-run
     world.restore_snapshot(ring.find_step(5).unwrap()).unwrap();
+    host[5].restore::<Vec3>(&mut [&mut ragdoll]);
     world
         .replace_shape(voxel_shape, Shape3d::Voxels(build_voxel_slab(true)))
         .unwrap();
@@ -525,6 +519,7 @@ fn rug_pull_destroy_chassis_ragdoll_bone_and_voxel_excavation_rollback() {
 
     // Resurrect everything from RollbackRing tick 5!
     world.restore_snapshot(ring.find_step(5).unwrap()).unwrap();
+    host[5].restore::<Vec3>(&mut [&mut ragdoll]);
     ring.truncate_after(5);
     assert!(
         world.body_transform(car_chassis).is_some(),
@@ -545,7 +540,9 @@ fn rug_pull_destroy_chassis_ragdoll_bone_and_voxel_excavation_rollback() {
             expected_digests[idx],
             "resurrected replay world digest diverged at tick {tick}"
         );
-        let wheels: Vec<_> = (0..4).map(|i| car.wheel_state(i).unwrap()).collect();
+        let wheels: Vec<_> = (0..4)
+            .map(|i| car.wheel_state(&world, i).unwrap())
+            .collect();
         assert_eq!(
             wheels, expected_wheels[idx],
             "resurrected replay wheel telemetry diverged at tick {tick}"
@@ -557,8 +554,7 @@ fn rug_pull_destroy_chassis_ragdoll_bone_and_voxel_excavation_rollback() {
 #[test]
 fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
     use baryx::character::{
-        CharacterCommandBuffer2d, CharacterSettings2d, CharacterVirtual2d, GroundState2d,
-        OneWaySurfaces2d,
+        CharacterSettings2d, CharacterVirtual2d, GroundState2d, OneWaySurfaces2d,
     };
     use baryx::d2::{
         BodyDesc2d, Box2d, ChainSegment2d, DigestMode as DigestMode2d,
@@ -617,15 +613,10 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
         )
         .unwrap();
 
-    let mut player = CharacterVirtual2d::register_with_one_way_surfaces(
-        &mut world,
-        201,
-        CharacterSettings2d::default(),
-        Vec2::new(0.0, 0.85),
-        surfaces.clone(),
-    )
-    .unwrap();
-    let mut cmds = CharacterCommandBuffer2d::new();
+    let mut player = CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(0.0, 0.85))
+        .and_then(|player| player.try_with_one_way_surfaces(surfaces.clone()))
+        .unwrap();
+    let mut cmds = baryx::d2::CommandBuffer2d::default();
     let mut ring = Ring2d::<World2dSnapshot>::try_with_capacity(16).unwrap();
     world.sync_queries().unwrap();
 
@@ -648,7 +639,10 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
                 &mut cmds,
             )
             .unwrap();
-        cmds.apply(&mut world).unwrap();
+        world
+            .apply_batch_ordered(core::slice::from_mut(&mut cmds))
+            .unwrap();
+        cmds.clear(world.step_index());
         world.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
     }
     assert_eq!(player.ground_state(), GroundState2d::OnGround);
@@ -677,7 +671,10 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
                 &mut cmds,
             )
             .unwrap();
-        cmds.apply(&mut world).unwrap();
+        world
+            .apply_batch_ordered(core::slice::from_mut(&mut cmds))
+            .unwrap();
+        cmds.clear(world.step_index());
         world.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
     }
     assert_eq!(
@@ -735,6 +732,7 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
     // Save pre-rug-pull checkpoint into ring, then rug-pull lower_floor via replace_shape + destroy_body.
     let pre_rug_tick = world.step_index();
     world.capture_snapshot(ring.capture_slot_for_step(pre_rug_tick));
+    let saved = HostState::capture(&[&player]);
     world
         .replace_shape(
             lower_shape,
@@ -761,25 +759,24 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
     world
         .restore_snapshot(ring.find_step(pre_rug_tick).unwrap())
         .unwrap();
+    saved.restore(&mut [&mut player]);
+    cmds.clear(world.step_index());
     assert_eq!(player.ground_body(), Some(lower_floor));
     let shift = Vec2::new(11.5, -3.25);
     let pos_before_shift = player.position();
     world.shift_origin(shift).unwrap();
+    player.shift_origin(shift).unwrap();
     assert_eq!(player.position(), pos_before_shift - shift);
     world.sync_queries().unwrap();
 
     let mut binary = Vec::new();
     world.encode_binary_state(&mut binary).unwrap();
     let mut fork = World2d::new();
-    let mut fork_player = CharacterVirtual2d::register_with_one_way_surfaces(
-        &mut fork,
-        201,
-        CharacterSettings2d::default(),
-        Vec2::ZERO,
-        surfaces.clone(),
-    )
-    .unwrap();
+    let mut fork_player = CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::ZERO)
+        .and_then(|player| player.try_with_one_way_surfaces(surfaces.clone()))
+        .unwrap();
     fork.decode_binary_state(&binary).unwrap();
+    HostState::capture(&[&player]).restore(&mut [&mut fork_player]);
     let mut reencoded = Vec::new();
     fork.encode_binary_state(&mut reencoded).unwrap();
     assert_eq!(
@@ -787,7 +784,7 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
         "2D BARYXWLD re-encode must be byte-identical"
     );
 
-    let mut fork_cmds = CharacterCommandBuffer2d::new();
+    let mut fork_cmds = baryx::d2::CommandBuffer2d::default();
     for tick in 0..30u64 {
         let vel = if tick == 10 {
             Vec2::new(1.5, 3.2)
@@ -807,7 +804,8 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
                 c,
             )
             .unwrap();
-            c.apply(w).unwrap();
+            w.apply_batch_ordered(core::slice::from_mut(c)).unwrap();
+            c.clear(w.step_index());
             w.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
         }
         assert_eq!(
@@ -822,7 +820,7 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
     // --- Part B: World2dF64 at 50 km ---
     #[cfg(feature = "f64-world")]
     {
-        use baryx::character::{CharacterCommandBuffer2dF64, CharacterVirtual2dF64};
+        use baryx::character::CharacterVirtual2dF64;
         use baryx::d2::{DVec2, World2dF64, World2dF64Snapshot, WorldTransform2F64};
 
         let origin = DVec2::new(50_000.0, -50_000.0);
@@ -863,15 +861,13 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
         w64.set_origin(origin).unwrap();
         w64.sync_queries().unwrap();
 
-        let mut p64 = CharacterVirtual2dF64::register_with_one_way_surfaces(
-            &mut w64,
-            202,
+        let mut p64 = CharacterVirtual2dF64::new(
             CharacterSettings2d::default(),
             origin.offset(Vec2::new(0.0, 0.85)),
-            surf64.clone(),
         )
+        .and_then(|player| player.try_with_one_way_surfaces(surf64.clone()))
         .unwrap();
-        let mut cmds64 = CharacterCommandBuffer2dF64::new();
+        let mut cmds64 = baryx::d2::CommandBuffer2d::default();
         let mut ring64 = Ring2d::<World2dF64Snapshot>::try_with_capacity(8).unwrap();
 
         for tick in 0..16u64 {
@@ -890,7 +886,9 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
                 &mut cmds64,
             )
             .unwrap();
-            cmds64.apply(&mut w64).unwrap();
+            w64.apply_batch_ordered(core::slice::from_mut(&mut cmds64))
+                .unwrap();
+            cmds64.clear(w64.step_index());
             w64.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
         }
         assert_eq!(p64.ground_body(), Some(chain64_body));
@@ -911,7 +909,9 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
                 &mut cmds64,
             )
             .unwrap();
-            cmds64.apply(&mut w64).unwrap();
+            w64.apply_batch_ordered(core::slice::from_mut(&mut cmds64))
+                .unwrap();
+            cmds64.clear(w64.step_index());
             w64.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
         }
         assert_eq!(p64.ground_body(), Some(floor64));
@@ -945,20 +945,16 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
         let mut bin64 = Vec::new();
         w64.encode_binary_state(&mut bin64).unwrap();
         let mut fork64 = World2dF64::new();
-        let mut fork_p64 = CharacterVirtual2dF64::register_with_one_way_surfaces(
-            &mut fork64,
-            202,
-            CharacterSettings2d::default(),
-            DVec2::ZERO,
-            surf64,
-        )
-        .unwrap();
+        let mut fork_p64 = CharacterVirtual2dF64::new(CharacterSettings2d::default(), DVec2::ZERO)
+            .and_then(|player| player.try_with_one_way_surfaces(surf64))
+            .unwrap();
         fork64.decode_binary_state(&bin64).unwrap();
+        HostState::capture(&[&p64]).restore(&mut [&mut fork_p64]);
         let mut re64 = Vec::new();
         fork64.encode_binary_state(&mut re64).unwrap();
         assert_eq!(re64, bin64, "World2dF64 BARYXWLD re-encode must match");
 
-        let mut fork_cmds64 = CharacterCommandBuffer2dF64::new();
+        let mut fork_cmds64 = baryx::d2::CommandBuffer2d::default();
         for tick in 0..25u64 {
             let vel = Vec2::X * 1.2;
             for (w, p, c) in [
@@ -974,7 +970,8 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
                     c,
                 )
                 .unwrap();
-                c.apply(w).unwrap();
+                w.apply_batch_ordered(core::slice::from_mut(c)).unwrap();
+                c.clear(w.step_index());
                 w.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
             }
             assert_eq!(

@@ -369,7 +369,7 @@ pub fn run_seed_harness_baryxrec() {
         sleeping_count: 2,
         contact_count: 10,
         joint_count: 2,
-        extension_count: 0,
+        custom_constraint_count: 0,
         max_penetration_m: 0.001,
         max_contact_impulse: 4.5,
     };

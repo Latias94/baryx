@@ -36,10 +36,8 @@ fn step_capture_restore_reuse_storage() {
         ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.04).unwrap())),
     )
     .unwrap();
-    let mut add = |id, asset, p| {
-        SoftBodyController3d::register(
-            &mut w,
-            id,
+    let add = |asset, p| {
+        SoftBodyController3d::new(
             asset,
             BodyPose3d::new(p, Quat::IDENTITY),
             Default::default(),
@@ -47,13 +45,11 @@ fn step_capture_restore_reuse_storage() {
         .unwrap()
     };
     let mut sheet = add(
-        1,
         SoftBodyAsset3d::cloth_grid(9, 9, 0.1, 0.02, 1e-5, 0.001).unwrap(),
         Vec3::Y * 0.9,
     );
     sheet.attach_particle_to_body(80, id, Vec3::ZERO).unwrap();
     let mut cube = add(
-        2,
         SoftBodyAsset3d::tetrahedral_box(2, 2, 2, 0.1, 0.1, 1e-5, 1e-10).unwrap(),
         Vec3::new(2., 0.041, 0.),
     );
@@ -118,9 +114,7 @@ fn step_capture_restore_reuse_storage() {
         ])
         .unwrap();
     let rest_skin = skinned_asset.rest_positions().to_vec();
-    let mut skinned = SoftBodyController3d::register(
-        &mut w_skin,
-        3,
+    let mut skinned = SoftBodyController3d::new(
         skinned_asset,
         BodyPose3d::new(Vec3::new(-2.0, 1.0, 0.0), Quat::IDENTITY),
         Default::default(),
@@ -190,9 +184,7 @@ fn step_capture_restore_reuse_storage() {
         ],
     )
     .unwrap();
-    let mut cloth4 = SoftBodyController3d::register(
-        &mut w4,
-        10,
+    let mut cloth4 = SoftBodyController3d::new(
         cloth4_asset,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -251,9 +243,7 @@ fn step_capture_restore_reuse_storage() {
         2,
     )
     .unwrap();
-    let mut hair4 = SoftBodyController3d::register(
-        &mut w4,
-        11,
+    let mut hair4 = SoftBodyController3d::new(
         hair_asset,
         BodyPose3d::new(Vec3::new(2.0, 0.0, 0.0), Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -274,9 +264,7 @@ fn step_capture_restore_reuse_storage() {
 
     // 3. Stable Neo-Hookean FEM cube.
     let fem_asset = SoftBodyAsset3d::neo_hookean_box(1, 1, 1, 0.2, 0.05, 25_000.0, 0.35).unwrap();
-    let mut fem4 = SoftBodyController3d::register(
-        &mut w4,
-        12,
+    let mut fem4 = SoftBodyController3d::new(
         fem_asset,
         BodyPose3d::new(Vec3::new(-2.0, 0.0, 0.0), Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -371,9 +359,7 @@ fn distant_static_shapes_are_not_candidates() {
             .unwrap();
         world.attach_shape(id, sphere.clone()).unwrap();
     }
-    let mut cloth = SoftBodyController3d::register(
-        &mut world,
-        1,
+    let mut cloth = SoftBodyController3d::new(
         SoftBodyAsset3d::cloth_grid(2, 2, 0.2, 0.01, 0., 0.).unwrap(),
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         Default::default(),

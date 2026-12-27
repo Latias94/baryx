@@ -1,10 +1,6 @@
 //! Wave 5D regression tests for transactional edits, sleep, and hybrid precision.
 #![forbid(unsafe_code)]
 use baryx_2d::{foundation::hash::CanonicalHasher, *};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU8, Ordering::SeqCst},
-};
 
 #[cfg(feature = "std")]
 #[global_allocator]
@@ -24,28 +20,22 @@ fn at(x: f32) -> Transform2 {
 }
 
 #[derive(Clone)]
-struct SharedCounter([BodyId; 1], Arc<AtomicU8>);
-impl WorldExtension for SharedCounter {
-    fn extension_id(&self) -> u32 {
-        1
+struct Counter([BodyId; 1], u8);
+impl UserConstraint2d for Counter {
+    fn jacobian(&self, _: usize, _: BodyId) -> (Vec2, f32) {
+        (Vec2::X, 0.)
     }
-    fn capture_tier1(&self, out: &mut Vec<u8>) {
-        out.push(self.1.load(SeqCst));
-    }
-    fn restore_tier1(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
-        self.1.store(bytes[0], SeqCst);
+    fn encode_deterministic(&self, h: &mut CanonicalHasher) -> Result<(), PhysicsError> {
+        h.push_u32(self.1.into());
         Ok(())
     }
-    fn encode_deterministic(&self, h: &mut CanonicalHasher) {
-        h.push_u32(self.1.load(SeqCst).into());
-    }
 }
-impl UserConstraint for SharedCounter {
+impl UserConstraint for Counter {
     fn bodies(&self) -> &[BodyId] {
         &self.0
     }
     fn prepare_step(&mut self, _: &mut ConstraintStageContext<'_>) {
-        self.1.fetch_add(1, SeqCst);
+        self.1 += 1;
     }
     fn solve_rows(&mut self, ctx: &mut ConstraintStageContext<'_>) {
         if ctx.step == 2 {
@@ -54,45 +44,27 @@ impl UserConstraint for SharedCounter {
     }
 }
 
-fn dropped_trial_restores_shared_constraint_payload() {
+fn dropped_trial_restores_owned_constraint_payload() {
     let mut w = world();
     let id = w.create_body(BodyDesc2d::default()).unwrap();
-    let count = Arc::new(AtomicU8::new(7));
     w.attach_shape(id, disk()).unwrap();
-    w.register_constraint_rows(
-        SharedCounter([id], count.clone()),
-        1,
-        0,
-        &[Jacobian2d {
-            row: 0,
-            body: id,
-            linear: Vec2::X,
-            angular: 0.,
-        }],
-    )
-    .unwrap();
+    let key = w.add_custom_constraint(Counter([id], 7)).unwrap();
     {
         let mut step = w.begin_step(DT).unwrap();
         while step.continue_step().unwrap() {}
-        assert_eq!(count.load(SeqCst), 8);
     }
-    assert_eq!(count.load(SeqCst), 7);
+    assert_eq!(w.custom_constraint::<Counter>(key).unwrap().1, 7);
     w.step_default(DT).unwrap();
-    assert_eq!(count.load(SeqCst), 8);
+    assert_eq!(w.custom_constraint::<Counter>(key).unwrap().1, 8);
 
-    // The second tick requests a wake during the solver, forcing an attempt restart.
     w.set_body_sleeping(id, true).unwrap();
-    {
-        let mut step = w.begin_step(DT).unwrap();
-        for _ in 0..step.stage_count() {
-            assert!(step.continue_step_batched(usize::MAX).unwrap());
-        }
-        assert_eq!(step.current_stage(), 0);
-        assert_eq!(count.load(SeqCst), 8);
-        while step.continue_step().unwrap() {}
-        assert_eq!(count.load(SeqCst), 9);
-    }
-    assert_eq!(count.load(SeqCst), 8);
+    let mut snap = World2dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    w.custom_constraint_mut::<Counter>(key).unwrap();
+    w.step_default(DT).unwrap();
+    assert_eq!(w.custom_constraint::<Counter>(key).unwrap().1, 9);
+    w.restore_snapshot(&snap).unwrap();
+    assert_eq!(w.custom_constraint::<Counter>(key).unwrap().1, 8);
     assert_eq!(w.is_body_awake(id), Some(false));
 }
 
@@ -235,7 +207,7 @@ mod hybrid {
 fn world_2d_transactional_sleep_and_f64() {
     #[cfg(feature = "std")]
     unstepped_static_edits_stop_allocating();
-    dropped_trial_restores_shared_constraint_payload();
+    dropped_trial_restores_owned_constraint_payload();
     failed_sleep_preserves_teleported_contacts_and_events();
     soft_reconcile_respects_joint_exclusions_and_real_sleeping_overlaps();
     #[cfg(feature = "f64-world")]

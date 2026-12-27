@@ -43,17 +43,16 @@ use crate::helpers::{
 };
 use crate::{DT, GRAVITY_3D};
 
-const EXT_CAR: u32 = 101;
-const EXT_BIKE: u32 = 102;
-const EXT_TANK: u32 = 103;
-const EXT_CHAR: u32 = 104;
-const EXT_RAGDOLL: u32 = 105;
-const EXT_CLOTH: u32 = 106;
-const EXT_TET: u32 = 107;
+const CAR_ORDER: u32 = 101;
+const BIKE_ORDER: u32 = 102;
+const TANK_ORDER: u32 = 103;
+use crate::helpers::{HostState, host_digest};
+use baryx::RollbackParticipant;
 
 #[derive(Clone, Debug, PartialEq)]
 struct TickSignature<P> {
     world_digest: [u8; 32],
+    host_digest: [u8; 32],
     cloth_digest: [u8; 32],
     tet_digest: [u8; 32],
     car_wheels: Vec<WheelState3d<P>>,
@@ -96,12 +95,32 @@ struct CombinedArmsScene<P: WorldPos3 + 'static> {
     ragdoll_slot_a: usize,
     ragdoll_slot_b: usize,
     #[cfg(feature = "articulation")]
-    articulated_ragdoll: ArticulatedRagdoll3d,
+    articulated_ragdoll: ArticulatedRagdoll3d<P>,
     cloth: SoftBodyController3d<P>,
     tet_soft: SoftBodyController3d<P>,
 }
 
 impl<P: WorldPos3 + 'static> CombinedArmsScene<P> {
+    fn participants(&self) -> Vec<&dyn RollbackParticipant<P>> {
+        vec![
+            &self.character,
+            &self.ragdoll_pool,
+            &self.cloth,
+            &self.tet_soft,
+            #[cfg(feature = "articulation")]
+            &self.articulated_ragdoll,
+        ]
+    }
+    fn restore_host(&mut self, saved: &HostState) {
+        saved.restore::<P>(&mut [
+            &mut self.character,
+            &mut self.ragdoll_pool,
+            &mut self.cloth,
+            &mut self.tet_soft,
+            #[cfg(feature = "articulation")]
+            &mut self.articulated_ragdoll,
+        ]);
+    }
     fn build(origin: P, cfg: SolverConfig, live_cook_vhacd: bool) -> Self {
         let mut world = World3dCore::<P>::try_with_config(GRAVITY_3D, cfg)
             .expect("world construction must succeed");
@@ -386,9 +405,13 @@ impl<P: WorldPos3 + 'static> CombinedArmsScene<P> {
         ));
         car_hull.density = 500.0;
         world.attach_shape(car_chassis, car_hull).unwrap();
-        let car =
-            VehicleController3d::register(&mut world, EXT_CAR, car_chassis, four_wheel_car_desc())
-                .unwrap();
+        let car = VehicleController3d::register(
+            &mut world,
+            CAR_ORDER,
+            car_chassis,
+            four_wheel_car_desc(),
+        )
+        .unwrap();
 
         let bike_chassis = spawn_vehicle_chassis(
             &mut world,
@@ -398,7 +421,7 @@ impl<P: WorldPos3 + 'static> CombinedArmsScene<P> {
         );
         let bike = MotorcycleController3d::register(
             &mut world,
-            EXT_BIKE,
+            BIKE_ORDER,
             bike_chassis,
             MotorcycleDesc3d::default(),
         )
@@ -412,13 +435,13 @@ impl<P: WorldPos3 + 'static> CombinedArmsScene<P> {
         );
         let tank = TrackedVehicleController3d::register(
             &mut world,
-            EXT_TANK,
+            TANK_ORDER,
             tank_chassis,
             TrackedVehicleDesc3d::default(),
         )
         .unwrap();
 
-        // 11. Live registered CharacterVirtual3d with inner kinematic proxy.
+        // 11. Host-owned CharacterVirtual3d with inner kinematic proxy.
         let char_start = at(Vec3::new(-2.4, 0.85, -3.5));
         let character_proxy = world
             .create_body(BodyDesc3d::kinematic_at(char_start))
@@ -435,10 +458,10 @@ impl<P: WorldPos3 + 'static> CombinedArmsScene<P> {
             .unwrap();
         let char_settings = CharacterSettings3d {
             enable_inner_body: Some(character_proxy),
+            step_forward_test: 0.35,
             ..Default::default()
         };
-        let mut character =
-            CharacterVirtual3d::register(&mut world, EXT_CHAR, char_settings, char_start).unwrap();
+        let mut character = CharacterVirtual3d::new(char_settings, char_start).unwrap();
         let crouch_shape = character
             .register_shape(Shape3d::Box(
                 Box3d::try_new(Vec3::new(0.28, 0.35, 0.28)).unwrap(),
@@ -448,14 +471,8 @@ impl<P: WorldPos3 + 'static> CombinedArmsScene<P> {
         // 12. RagdollPool3d (2 slots) + optional ArticulatedRagdoll3d.
         let ragdoll_asset = RagdollAsset3d::humanoid_preset().unwrap();
         let pool_park_origin = BodyPose3d::new(at(Vec3::new(14.0, 2.0, 6.0)), Quat::IDENTITY);
-        let mut ragdoll_pool = RagdollPool3d::with_extension_id(
-            &mut world,
-            ragdoll_asset.clone(),
-            2,
-            pool_park_origin,
-            EXT_RAGDOLL,
-        )
-        .unwrap();
+        let mut ragdoll_pool =
+            RagdollPool3d::new(&mut world, ragdoll_asset.clone(), 2, pool_park_origin).unwrap();
         let mut poses_a =
             vec![BodyPose3d::new(origin, Quat::IDENTITY); ragdoll_asset.bones().len()];
         ragdoll_asset
@@ -514,14 +531,9 @@ impl<P: WorldPos3 + 'static> CombinedArmsScene<P> {
         // 13. SoftBodyController3d cloth net attached to bridge plank 1 + tetrahedral soft body.
         let cloth_asset = SoftBodyAsset3d::cloth_grid(4, 4, 0.25, 0.05, 1e-5, 1e-3).unwrap();
         let cloth_pose = BodyPose3d::new(at(Vec3::new(5.0, 1.02, 1.6)), Quat::IDENTITY);
-        let mut cloth = SoftBodyController3d::register(
-            &mut world,
-            EXT_CLOTH,
-            cloth_asset,
-            cloth_pose,
-            SoftBodyConfig3d::default(),
-        )
-        .unwrap();
+        let mut cloth =
+            SoftBodyController3d::new(cloth_asset, cloth_pose, SoftBodyConfig3d::default())
+                .unwrap();
         cloth
             .attach_particle_to_body(0, bridge_planks[1], Vec3::new(0.0, 0.10, 1.6))
             .unwrap();
@@ -534,14 +546,8 @@ impl<P: WorldPos3 + 'static> CombinedArmsScene<P> {
 
         let tet_asset = SoftBodyAsset3d::tetrahedral_box(2, 2, 2, 0.25, 0.12, 1e-5, 1e-5).unwrap();
         let tet_pose = BodyPose3d::new(at(Vec3::new(4.75, 0.25, 2.95)), Quat::IDENTITY);
-        let tet_soft = SoftBodyController3d::register(
-            &mut world,
-            EXT_TET,
-            tet_asset,
-            tet_pose,
-            SoftBodyConfig3d::default(),
-        )
-        .unwrap();
+        let tet_soft =
+            SoftBodyController3d::new(tet_asset, tet_pose, SoftBodyConfig3d::default()).unwrap();
 
         world.sync_queries().unwrap();
 
@@ -580,6 +586,15 @@ impl<P: WorldPos3 + 'static> CombinedArmsScene<P> {
     fn shift_origin(&mut self, delta: P) {
         self.world.shift_origin(delta).unwrap();
         self.buoyancy_surface.shift_origin(delta).unwrap();
+        self.character.shift_origin(delta).unwrap();
+        self.ragdoll_pool.shift_origin(delta).unwrap();
+        #[cfg(feature = "articulation")]
+        self.articulated_ragdoll.shift_origin(delta).unwrap();
+        self.cloth.shift_origin(delta).unwrap();
+        self.tet_soft.shift_origin(delta).unwrap();
+        self.car.shift_origin(&mut self.world, delta).unwrap();
+        self.bike.shift_origin(&mut self.world, delta).unwrap();
+        self.tank.shift_origin(&mut self.world, delta).unwrap();
         self.origin = P::from_dvec3(self.origin.to_dvec3() - delta.to_dvec3());
     }
 
@@ -787,7 +802,7 @@ impl<P: WorldPos3 + 'static> CombinedArmsScene<P> {
             .unwrap();
 
         self.world
-            .step_with_options(DT, scheduler, self.ragdoll_pool.collision_filter(), None)
+            .step_with_options(DT, scheduler, &self.ragdoll_pool.collision_filter(), None)
             .unwrap();
     }
 
@@ -796,7 +811,7 @@ impl<P: WorldPos3 + 'static> CombinedArmsScene<P> {
 
         let mut car_wheels = Vec::with_capacity(4);
         for i in 0..4 {
-            let w = self.car.wheel_state(i).unwrap();
+            let w = self.car.wheel_state(&self.world, i).unwrap();
             assert!(
                 w.world_wheel_transform.p.to_dvec3().is_finite()
                     && w.world_wheel_transform.q.is_finite()
@@ -806,7 +821,7 @@ impl<P: WorldPos3 + 'static> CombinedArmsScene<P> {
             );
             car_wheels.push(w);
         }
-        let bike_telemetry = self.bike.telemetry().unwrap();
+        let bike_telemetry = self.bike.telemetry(&self.world).unwrap();
         assert!(
             bike_telemetry.lean_angle.is_finite()
                 && bike_telemetry.lean_torque.is_finite()
@@ -824,7 +839,7 @@ impl<P: WorldPos3 + 'static> CombinedArmsScene<P> {
                     .is_finite(),
             "{ctx}: non-finite bike telemetry"
         );
-        let tank_telemetry = self.tank.telemetry().unwrap();
+        let tank_telemetry = self.tank.telemetry(&self.world).unwrap();
         assert!(
             tank_telemetry.left.suspension_force.is_finite()
                 && tank_telemetry.right.suspension_force.is_finite()
@@ -892,6 +907,7 @@ impl<P: WorldPos3 + 'static> CombinedArmsScene<P> {
         }
 
         TickSignature {
+            host_digest: host_digest(&self.participants()),
             world_digest: self.world.state_digest(DigestMode::ExactInternal).unwrap(),
             cloth_digest: self.cloth.state_digest(),
             tet_digest: self.tet_soft.state_digest(),
@@ -926,7 +942,7 @@ fn combined_arms_all_extensions_rollback_and_shift_origin() {
     let mut ring = RollbackRing::<World3dSnapshot>::try_with_capacity(16).unwrap();
     let shift = Vec3::new(12.5, -2.0, -7.25);
 
-    let mut host_history: Vec<(Vec3, BuoyancySurface3d<Vec3>)> = Vec::new();
+    let mut host_history: Vec<(Vec3, BuoyancySurface3d<Vec3>, HostState)> = Vec::new();
     let mut recorded: Vec<TickSignature<Vec3>> = Vec::new();
     let mut total_broken_events = 0usize;
     let initial_char_pos = scene.character.position();
@@ -945,7 +961,11 @@ fn combined_arms_all_extensions_rollback_and_shift_origin() {
 
     // Run 16 ticks, capturing every tick into the 16-slot RollbackRing before stepping.
     for tick in 0..16u64 {
-        host_history.push((scene.origin, scene.buoyancy_surface));
+        host_history.push((
+            scene.origin,
+            scene.buoyancy_surface,
+            HostState::capture(&scene.participants()),
+        ));
         let slot = ring.capture_slot_for_step(tick);
         scene.world.capture_snapshot(slot);
         scene.step_tick(tick, &InlineScheduler, true, Some(shift));
@@ -1050,6 +1070,7 @@ fn combined_arms_all_extensions_rollback_and_shift_origin() {
     ring.truncate_after(rewind_tick);
     scene.origin = host_history[rewind_tick as usize].0;
     scene.buoyancy_surface = host_history[rewind_tick as usize].1;
+    scene.restore_host(&host_history[rewind_tick as usize].2);
 
     for tick in rewind_tick..16u64 {
         let slot = ring.capture_slot_for_step(tick);
@@ -1082,12 +1103,16 @@ fn combined_arms_f64_50km_with_all_extensions() {
 
     let mut ring = RollbackRing::<World3dF64Snapshot>::try_with_capacity(16).unwrap();
     let shift = DVec3::new(256.0, 0.0, -256.0);
-    let mut host_history: Vec<(DVec3, BuoyancySurface3dF64)> = Vec::new();
+    let mut host_history: Vec<(DVec3, BuoyancySurface3dF64, HostState)> = Vec::new();
     let mut recorded: Vec<TickSignature<DVec3>> = Vec::new();
     let mut broken_count = 0usize;
 
     for tick in 0..16u64 {
-        host_history.push((scene.origin, scene.buoyancy_surface));
+        host_history.push((
+            scene.origin,
+            scene.buoyancy_surface,
+            HostState::capture(&scene.participants()),
+        ));
         let slot = ring.capture_slot_for_step(tick);
         scene.world.capture_snapshot(slot);
         scene.step_tick(tick, &InlineScheduler, true, Some(shift));
@@ -1145,6 +1170,7 @@ fn combined_arms_f64_50km_with_all_extensions() {
     ring.truncate_after(rewind_tick);
     scene.origin = host_history[rewind_tick as usize].0;
     scene.buoyancy_surface = host_history[rewind_tick as usize].1;
+    scene.restore_host(&host_history[rewind_tick as usize].2);
 
     for tick in rewind_tick..16u64 {
         let slot = ring.capture_slot_for_step(tick);
@@ -1263,7 +1289,7 @@ fn combined_arms_reconcile_and_baryxwld_mid_chaos_fork() {
     let (car_v, car_w) = scene.world.body_velocity(scene.car_chassis).unwrap();
     let car_wheels: Vec<WheelCorrection3d> = (0..4)
         .map(|i| {
-            let st = scene.car.wheel_state(i).unwrap();
+            let st = scene.car.wheel_state(&scene.world, i).unwrap();
             WheelCorrection3d {
                 spin_angle: st.spin_angle,
                 angular_velocity: st.angular_velocity,
@@ -1301,7 +1327,7 @@ fn combined_arms_reconcile_and_baryxwld_mid_chaos_fork() {
     let (bike_v, bike_w) = scene.world.body_velocity(scene.bike_chassis).unwrap();
     let bike_wheels: Vec<WheelCorrection3d> = (0..2)
         .map(|i| {
-            let st = scene.bike.wheel_state(i).unwrap();
+            let st = scene.bike.wheel_state(&scene.world, i).unwrap();
             WheelCorrection3d {
                 spin_angle: st.spin_angle,
                 angular_velocity: st.angular_velocity,
@@ -1325,11 +1351,19 @@ fn combined_arms_reconcile_and_baryxwld_mid_chaos_fork() {
     let tank_pose = scene.world.body_transform(scene.tank_chassis).unwrap();
     let (tank_v, tank_w) = scene.world.body_velocity(scene.tank_chassis).unwrap();
     let n_side = scene.tank.descriptor().roadwheels_per_side;
-    let left_w = scene.tank.wheel_state(0).unwrap().angular_velocity;
-    let right_w = scene.tank.wheel_state(n_side).unwrap().angular_velocity;
+    let left_w = scene
+        .tank
+        .wheel_state(&scene.world, 0)
+        .unwrap()
+        .angular_velocity;
+    let right_w = scene
+        .tank
+        .wheel_state(&scene.world, n_side)
+        .unwrap()
+        .angular_velocity;
     let tank_wheels: Vec<WheelCorrection3d> = (0..n_side * 2)
         .map(|i| {
-            let st = scene.tank.wheel_state(i).unwrap();
+            let st = scene.tank.wheel_state(&scene.world, i).unwrap();
             WheelCorrection3d {
                 spin_angle: st.spin_angle,
                 angular_velocity: if i < n_side { left_w } else { right_w },
@@ -1475,25 +1509,45 @@ fn combined_arms_reconcile_and_baryxwld_mid_chaos_fork() {
     let mut encoded = Vec::new();
     let mut registry = baryx::d3::CustomConstraintRegistry3d::new();
     scene.car.register_codec(&mut registry).unwrap();
-    scene.bike.register_codec(&mut registry).unwrap();
-    scene.tank.register_codec(&mut registry).unwrap();
     scene
         .world
         .encode_binary_state_with_registry(&mut encoded, &registry)
         .unwrap();
 
-    // Decode into a brand-new World3d with matching registered extensions.
+    let saved = HostState::capture(&scene.participants());
     let mut fork = CombinedArmsScene::<Vec3>::build(Vec3::ZERO, SolverConfig::default(), false);
     fork.origin = scene.origin;
     fork.buoyancy_surface = scene.buoyancy_surface;
-    let mut registry = baryx::d3::CustomConstraintRegistry3d::new();
-    fork.car.register_codec(&mut registry).unwrap();
-    fork.bike.register_codec(&mut registry).unwrap();
-    fork.tank.register_codec(&mut registry).unwrap();
     fork.world
         .decode_binary_state_with_registry(&encoded, &registry)
         .unwrap();
-
+    fork.restore_host(&saved);
+    // G05. Equal serialized ordinals grant no authority over a different world or instance.
+    assert!(scene.car.wheel_state(&fork.world, 0).is_err());
+    assert!(fork.car.wheel_state(&fork.world, 0).is_err());
+    let local = |id: baryx::d3::UserConstraintId| {
+        let handle = fork.world.constraint_handle(id.raw()).unwrap();
+        assert_ne!(id, handle);
+        handle
+    };
+    fork.car = VehicleController3d::rebind(
+        &fork.world,
+        local(scene.car.constraint_id()),
+        Default::default(),
+    )
+    .unwrap();
+    fork.bike = MotorcycleController3d::rebind(
+        &fork.world,
+        local(scene.bike.constraint_id()),
+        Default::default(),
+    )
+    .unwrap();
+    fork.tank = TrackedVehicleController3d::rebind(
+        &fork.world,
+        local(scene.tank.constraint_id()),
+        Default::default(),
+    )
+    .unwrap();
     // Verify byte-identical re-encode immediately after decode.
     let mut reencoded = Vec::new();
     fork.world

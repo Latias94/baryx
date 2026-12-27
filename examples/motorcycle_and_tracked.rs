@@ -98,7 +98,7 @@ fn main() -> Result<(), PhysicsError> {
         tank.prepare_step(&mut world, DT, tank_input)?;
         world.step(DT)?;
 
-        let bt = bike.telemetry()?;
+        let bt = bike.telemetry(&world)?;
         if bt.lean_angle.abs() > peak_lean {
             peak_lean = bt.lean_angle.abs();
         }
@@ -108,8 +108,8 @@ fn main() -> Result<(), PhysicsError> {
         }
     }
 
-    let bike_tel = bike.telemetry()?;
-    let tank_tel = tank.telemetry()?;
+    let bike_tel = bike.telemetry(&world)?;
+    let tank_tel = tank.telemetry(&world)?;
     let tank_forward_after = world.body_transform(tank_body).unwrap().q.rotate(Vec3::Z);
     let pivot_cos = tank_forward_before_pivot.dot(tank_forward_after);
 

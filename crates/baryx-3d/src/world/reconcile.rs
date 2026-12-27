@@ -389,8 +389,5 @@ impl<P: WorldPos3> World3dCore<P> {
             &mut self.pools.roots,
             &mut self.pools.sleep,
         );
-        for e in &mut snap.extensions {
-            e.bytes.clear();
-        }
     }
 }

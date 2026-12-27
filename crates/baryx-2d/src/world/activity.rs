@@ -530,12 +530,6 @@ impl World2d {
                 self.dense[j.body_b.index as usize],
             );
         }
-        self.extensions.connect(
-            &mut self.islands,
-            &self.body_slots,
-            &self.bodies,
-            &self.dense,
-        );
         self.custom.connect(
             &mut self.islands,
             &self.body_ids,

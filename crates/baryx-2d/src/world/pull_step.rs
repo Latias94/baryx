@@ -201,7 +201,6 @@ impl<'a> PullStepCore<'a> {
                         &world.graph,
                         &mut world.solver_scratch,
                         &world.pairs_by_color,
-                        &mut world.extensions,
                         &mut world.custom,
                         solver_scheduler,
                     );
@@ -239,7 +238,6 @@ impl<'a> PullStepCore<'a> {
                             &world.graph,
                             &mut world.solver_scratch,
                             &world.pairs_by_color,
-                            &mut world.extensions,
                             &mut world.custom,
                             solver_scheduler,
                         )?;
@@ -521,7 +519,7 @@ impl<'a> WorldStep2d<'a> {
         Ok(outcome)
     }
 
-    /// Drains any remaining stages (including any trial wake/quarantine retry), verifies every
+    /// Drains any remaining stages (including any trial quarantine retry), verifies every
     /// physical stage actually executed through the bound executor, commits step outputs, and
     /// returns the reusable [`StepSession`] to the world.
     ///

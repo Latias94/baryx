@@ -28,8 +28,6 @@ pub enum BinaryLimitKind {
     CommandBytes,
     /// The max_removed ceiling.
     RemovedBodies,
-    /// The max_extensions ceiling.
-    Extensions,
 }
 impl BinaryLimitKind {
     /// The name of the corresponding limit in diagnostic messages.
@@ -46,7 +44,6 @@ impl BinaryLimitKind {
             Self::Commands => "max_commands",
             Self::CommandBytes => "max_command_bytes",
             Self::RemovedBodies => "max_removed",
-            Self::Extensions => "max_extensions",
         }
     }
 }
@@ -83,7 +80,7 @@ pub enum PhysicsError {
     BinaryChecksum,
     /// A binary state frame uses an unsupported schema or world kind.
     BinarySchema,
-    /// A required binary capability or registered extension is unavailable.
+    /// A required binary capability or constraint codec is unavailable.
     BinaryCapabilityMissing,
 }
 

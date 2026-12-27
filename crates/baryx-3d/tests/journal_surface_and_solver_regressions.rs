@@ -24,16 +24,23 @@ struct Shared {
     reject: AtomicBool,
     captures: AtomicU8,
 }
-struct Extension(Arc<Shared>);
-impl WorldExtension for Extension {
-    fn extension_id(&self) -> u32 {
-        17
+struct Participant(Arc<Shared>);
+impl RollbackParticipant<Vec3> for Participant {
+    fn shift_origin(&mut self, _: Vec3) -> Result<(), PhysicsError> {
+        Ok(())
     }
-    fn capture_tier1(&self, out: &mut Vec<u8>) {
+    fn validate_state(&self, b: &[u8]) -> Result<(), PhysicsError> {
+        if b.len() == 1 {
+            Ok(())
+        } else {
+            Err(PhysicsError::InvalidParameter)
+        }
+    }
+    fn capture_state(&self, out: &mut Vec<u8>) {
         self.0.captures.fetch_add(1, SeqCst);
         out.push(self.0.value.load(SeqCst));
     }
-    fn restore_tier1(&mut self, data: &[u8]) -> Result<(), PhysicsError> {
+    fn restore_state(&mut self, data: &[u8]) -> Result<(), PhysicsError> {
         if self.0.reject.load(SeqCst) {
             return Err(PhysicsError::CapacityExceeded);
         }
@@ -58,14 +65,15 @@ fn journal() -> (World3d, Arc<Shared>) {
     add(&mut w, BodyDesc3d::static_at(Vec3::ZERO));
     add(&mut w, BodyDesc3d::dynamic_at(Vec3::Y * 0.99));
     let shared = Arc::new(Shared::default());
-    w.register_extension(Box::new(Extension(shared.clone())))
-        .unwrap();
     w.sync_queries().unwrap();
     (w, shared)
 }
 #[test]
-fn pull_step_drop_and_error_restore_registered_extensions() {
+fn pull_step_drop_and_error_restore_host_participants() {
     let (mut w, shared) = journal();
+    let mut host = Participant(shared.clone());
+    let mut bytes = Vec::new();
+    host.capture_state(&mut bytes);
     let epoch = w.query_view().unwrap().epoch;
     let hook = Hook(shared.clone(), false);
     for abort in [false, true] {
@@ -79,6 +87,7 @@ fn pull_step_drop_and_error_restore_registered_extensions() {
         } else {
             drop(step);
         }
+        host.restore_state(&bytes).unwrap();
         assert_eq!(shared.value.load(SeqCst), 0);
         assert_eq!(w.query_view().unwrap().epoch, epoch);
     }
@@ -88,40 +97,40 @@ fn pull_step_drop_and_error_restore_registered_extensions() {
         let step = w
             .begin_step_with_options(DT, &InlineScheduler, &AllowAllContactFilter, Some(&fail))
             .unwrap();
-        assert_eq!(
-            step.finish_step(),
-            Err(if reject {
-                PhysicsError::CapacityExceeded
-            } else {
-                PhysicsError::NonFinite
-            })
-        );
-        assert_eq!(w.query_view().is_err(), reject);
-        if !reject {
+        assert_eq!(step.finish_step(), Err(PhysicsError::NonFinite));
+        assert_eq!(w.query_view().unwrap().epoch, epoch);
+        let result = host.restore_state(&bytes);
+        if reject {
+            assert_eq!(result, Err(PhysicsError::CapacityExceeded));
+        } else {
+            result.unwrap();
             assert_eq!(shared.value.load(SeqCst), 0);
         }
     }
-    w.sync_queries().unwrap();
-    assert_eq!(
-        w.begin_step(DT).unwrap().abort_step(),
-        Err(PhysicsError::CapacityExceeded)
-    );
-    assert!(w.query_view().is_err());
+    w.begin_step(DT).unwrap().abort_step().unwrap();
 }
 #[test]
-fn step_transaction_error_restores_registered_extensions() {
+fn step_transaction_error_restores_host_participants() {
     let (mut w, shared) = journal();
     let hook = Hook(shared.clone(), true);
     let run = |w: &mut World3d| {
         w.step_with_options(DT, &InlineScheduler, &AllowAllContactFilter, Some(&hook))
     };
+    let mut host = Participant(shared.clone());
+    let mut bytes = Vec::new();
+    host.capture_state(&mut bytes);
     assert_eq!(run(&mut w), Err(PhysicsError::NonFinite));
+    host.restore_state(&bytes).unwrap();
     assert!(shared.captures.load(SeqCst) > 0);
     assert_eq!(shared.value.load(SeqCst), 0);
     assert!(w.query_view().is_ok());
     shared.reject.store(true, SeqCst);
-    assert_eq!(run(&mut w), Err(PhysicsError::CapacityExceeded));
-    assert!(w.query_view().is_err());
+    assert_eq!(run(&mut w), Err(PhysicsError::NonFinite));
+    assert_eq!(
+        host.restore_state(&bytes),
+        Err(PhysicsError::CapacityExceeded)
+    );
+    assert!(w.query_view().is_ok());
     let (mut w, shared) = journal();
     w.step(DT).unwrap();
     assert_eq!(shared.captures.load(SeqCst), 0);
@@ -438,12 +447,17 @@ fn phase_h3_solver_cross_isa_and_thread_bit_exact() {
     }
     let (mut w, shared) = journal();
     let hook = Hook(shared.clone(), false);
+    let mut host = Participant(shared.clone());
+    let mut bytes = Vec::new();
     let mut cycle = || {
+        bytes.clear();
+        host.capture_state(&mut bytes);
         let mut step = w
             .begin_step_with_options(DT, &InlineScheduler, &AllowAllContactFilter, Some(&hook))
             .unwrap();
         while step.continue_step().unwrap() {}
         step.abort_step().unwrap();
+        host.restore_state(&bytes).unwrap();
         assert_eq!(shared.value.load(SeqCst), 0);
     };
     for _ in 0..6 {

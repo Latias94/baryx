@@ -54,9 +54,7 @@ fn build_world(scale: Scale) -> (World3d, Soft, usize) {
     }
     let n = scale.size(7, 11);
     let asset = Asset::cloth_grid(n, n, 0.22, 0.02, 1e-6, 0.001).unwrap();
-    let soft = Soft::register(
-        &mut w,
-        1,
+    let soft = Soft::new(
         asset,
         BodyPose3d::new(Vec3::new(-1., 4.2, -1.), Quat::IDENTITY),
         Config {
@@ -128,7 +126,11 @@ pub(super) fn codec(scale: Scale) -> ExtensionRecord {
         .count()
         + reencoded.len().abs_diff(reference_bytes.len());
 
-    // Verify bit-exact forked replay after binary restoration.
+    // Pair the world frame with the controller checkpoint before resuming the simulation.
+    let mut host = Vec::new();
+    src_soft.capture_state(&mut host);
+    dst_soft.validate_state(&host).unwrap();
+    dst_soft.restore_state(&host).unwrap();
     let replay_ticks = scale.size(20, 60);
     let mut replay_mismatches = 0usize;
     for _ in 0..replay_ticks {
@@ -140,7 +142,9 @@ pub(super) fn codec(scale: Scale) -> ExtensionRecord {
             .prepare_step(&mut dst, DT, &InlineScheduler)
             .unwrap();
         dst.step(DT).unwrap();
-        replay_mismatches += usize::from(digest(&src) != digest(&dst));
+        replay_mismatches += usize::from(
+            digest(&src) != digest(&dst) || src_soft.state_digest() != dst_soft.state_digest(),
+        );
     }
 
     let total_mib = (byte_len as f64 * iterations as f64) / (1024.0 * 1024.0);

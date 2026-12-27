@@ -154,7 +154,7 @@ fn compressed_command_stream_and_embedded_profile_seek_exactly() {
         sleeping_count: 0,
         contact_count: 0,
         joint_count: 0,
-        extension_count: 0,
+        custom_constraint_count: 0,
         max_penetration_m: 0.0,
         max_contact_impulse: 0.0,
     });
@@ -304,7 +304,7 @@ fn zero_copy_uncompressed_and_same_peer_stats_profile_consistency() {
         sleeping_count: 3,
         contact_count: 18,
         joint_count: 4,
-        extension_count: 0,
+        custom_constraint_count: 0,
         max_penetration_m: 0.0,
         max_contact_impulse: 0.0,
     };
@@ -358,7 +358,7 @@ fn zero_copy_uncompressed_and_same_peer_stats_profile_consistency() {
         sleeping_count: 0,
         contact_count: 0,
         joint_count: 0,
-        extension_count: 0,
+        custom_constraint_count: 0,
         max_penetration_m: 0.0,
         max_contact_impulse: 0.0,
     });

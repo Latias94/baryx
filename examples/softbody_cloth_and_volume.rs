@@ -24,9 +24,7 @@ fn main() -> Result<(), PhysicsError> {
     let cloth_asset = SoftBodyAsset3d::cloth_grid(11, 9, 0.22, 0.03, 1e-5, 0.012)?
         .with_generated_lra(LraDistanceMode::Geodesic, 1.05)?;
     let cloth_pose = BodyPose3d::new(Vec3::new(-2.2, 2.4, 0.0), Quat::IDENTITY);
-    let mut cloth = SoftBodyController3d::register(
-        &mut world,
-        1,
+    let mut cloth = SoftBodyController3d::new(
         cloth_asset,
         cloth_pose,
         SoftBodyConfig3d {
@@ -42,9 +40,7 @@ fn main() -> Result<(), PhysicsError> {
     // 2. Bouncy tetrahedral soft-body cube dropped onto the rigid crate and floor.
     let cube_asset = SoftBodyAsset3d::tetrahedral_box(3, 3, 3, 0.28, 0.08, 2e-5, 4e-5)?;
     let cube_pose = BodyPose3d::new(Vec3::new(0.55, 1.85, -0.12), Quat::IDENTITY);
-    let mut cube = SoftBodyController3d::register(
-        &mut world,
-        2,
+    let mut cube = SoftBodyController3d::new(
         cube_asset,
         cube_pose,
         SoftBodyConfig3d {
@@ -59,7 +55,12 @@ fn main() -> Result<(), PhysicsError> {
 
     // Capture a rollback snapshot before stepping to confirm bit-exact extension replay.
     let mut checkpoint = World3dSnapshot::default();
+    use baryx::RollbackParticipant;
     world.capture_snapshot(&mut checkpoint);
+    let mut first = Vec::new();
+    let mut second = Vec::new();
+    cloth.capture_state(&mut first);
+    cube.capture_state(&mut second);
 
     let run = |world: &mut World3d,
                cloth: &mut SoftBodyController3d,
@@ -97,10 +98,16 @@ fn main() -> Result<(), PhysicsError> {
     };
 
     let (digest_a, max_cloth_z, min_cube_y) = run(&mut world, &mut cloth, &mut cube)?;
+    let host_digest = (cloth.state_digest(), cube.state_digest());
+    cloth.validate_state(&first)?;
+    cube.validate_state(&second)?;
     world.restore_snapshot(&checkpoint)?;
+    cloth.restore_state(&first)?;
+    cube.restore_state(&second)?;
     let (digest_b, _, _) = run(&mut world, &mut cloth, &mut cube)?;
 
     assert_eq!(digest_a, digest_b);
+    assert_eq!(host_digest, (cloth.state_digest(), cube.state_digest()));
     assert!(
         max_cloth_z > 0.25,
         "cloth should billow under wind: max_cloth_z={max_cloth_z}"

@@ -303,7 +303,6 @@ fn pose<P: WorldPos3>(s: &BodySim3d<P>, o: P, d: &ShapeDesc3d) -> Transform3 {
 #[derive(Default)]
 struct Pools<P> {
     roots: Vec<Arc<SleepDirectory<P>>>,
-    extension_backup: Vec<Vec<u8>>,
     writes: Vec<Option<(BodySim3d<P>, BodyState3d, u8)>>,
     plan: WritePlan,
     cow: CowPools,
@@ -324,7 +323,6 @@ struct CowPools {
 struct CowPoolUndo {
     original: Option<CowPools>,
 }
-type OwnerCheck = fn(&[u8], &dyn Fn(BodyId) -> bool) -> Res;
 /// Shared implementation for the two supported position types.
 pub struct World3dCore<P: WorldPos3> {
     s: State<P>,
@@ -342,8 +340,6 @@ pub struct World3dCore<P: WorldPos3> {
     islands: PersistentIslandGraph,
     events: StepEvents,
     log: DeterminismLog,
-    extensions: Vec<Box<dyn WorldExtension + Send + Sync>>,
-    owner_checks: Vec<Option<OwnerCheck>>,
     session: StepSession,
     solver: solver::Scratch<P>,
     combiners: hooks::MaterialCombiners,
@@ -386,8 +382,6 @@ impl<P: WorldPos3> Default for World3dCore<P> {
             islands: Default::default(),
             events: Default::default(),
             log: Default::default(),
-            extensions: Vec::new(),
-            owner_checks: Vec::new(),
             session: StepSession::default(),
             solver: Default::default(),
             combiners: Default::default(),
@@ -466,11 +460,7 @@ impl<P: WorldPos3> World3dCore<P> {
         finite(dt.is_finite())?;
         check((1e-8..=1e3).contains(&dt))?;
         if self.needs_step_journal(dt, hooks) {
-            if self.step_may_mutate_extensions(hooks) {
-                self.step_transaction(|w| w.step_inner(dt, scheduler, filter, hooks))
-            } else {
-                self.transaction(|w| w.step_inner(dt, scheduler, filter, hooks))
-            }
+            self.transaction(|w| w.step_inner(dt, scheduler, filter, hooks))
         } else {
             self.swap_outputs();
             let result = self.step_inner(dt, scheduler, filter, hooks);

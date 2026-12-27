@@ -294,44 +294,36 @@ struct Module {
     state: u32,
     fail: bool,
 }
-impl WorldExtension for Module {
-    fn extension_id(&self) -> u32 {
-        self.id
+impl UserConstraint2d for Module {
+    fn block_order(&self) -> u32 {
+        7
     }
-    fn on_shift_origin_2d(&mut self, delta: V) -> Result<(), PhysicsError> {
+    fn jacobian(&self, _: usize, _: BodyId) -> (V, f32) {
+        (V::X, 0.)
+    }
+    fn shift_origin(&mut self, delta: V) -> Result<(), PhysicsError> {
         self.state += 1000;
         if self.fail && delta == V::Y {
             return Err(PhysicsError::NonFinite);
         }
         Ok(())
     }
-    fn capture_tier1(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.state.to_le_bytes())
-    }
-    fn restore_tier1(&mut self, data: &[u8]) -> Result<(), PhysicsError> {
-        self.state = u32::from_le_bytes(
-            data.try_into()
-                .map_err(|_| PhysicsError::InvalidParameter)?,
-        );
-        if self.fail {
-            return Err(PhysicsError::InvalidParameter);
-        }
+    fn encode_deterministic(&self, h: &mut CanonicalHasher) -> Result<(), PhysicsError> {
+        h.push_u32(self.id);
+        h.push_u32(self.state);
         Ok(())
-    }
-    fn encode_deterministic(&self, h: &mut CanonicalHasher) {
-        h.push_u32(self.state)
     }
 }
 impl UserConstraint for Module {
     fn bodies(&self) -> &[BodyId] {
         &self.body
     }
-    fn collect_dependencies(&self, o: &mut Vec<SolverOwner>) {
-        o.push(SolverOwner::Articulation(3))
-    }
     fn prepare_step(&mut self, c: &mut ConstraintStageContext<'_>) {
         assert_eq!(c.block_order, 7);
         assert_eq!(c.rows().len(), 1);
+        let row = &mut c.rows_mut()[0];
+        row.effective_mass = 1.;
+        row.max_impulse = 0.1;
         self.state += 1;
     }
     fn prepare_substep(&mut self, c: &mut ConstraintStageContext<'_>) {
@@ -367,8 +359,8 @@ fn module(id: u32, b: BodyId) -> Module {
 #[test]
 fn atomic_failure_and_constraint_replay() {
     let (mut w, b, _) = scene(3., 0., false);
-    w.register_extension(module(1, b)).unwrap();
-    w.register_extension(Module {
+    w.add_custom_constraint(module(1, b)).unwrap();
+    w.add_custom_constraint(Module {
         fail: true,
         ..module(2, b)
     })
@@ -381,25 +373,15 @@ fn atomic_failure_and_constraint_replay() {
     w.shift_origin(V::X).unwrap();
     advance(&mut w, 1);
     let hash = exact(&w);
-    assert!(w.restore_snapshot(&snap).is_err());
-    assert_eq!(hash, exact(&w));
+    w.restore_snapshot(&snap).unwrap();
+    assert_ne!(hash, exact(&w));
+    assert_eq!(before, exact(&w));
     let (mut w, b, _) = scene(3., 0., false);
-    w.register_constraint_rows(
-        module(2, b),
-        1,
-        7,
-        &[Jacobian2d {
-            body: b,
-            row: 0,
-            linear: V::X,
-            angular: 0.,
-        }],
-    )
-    .unwrap();
+    let id = w.add_custom_constraint(module(2, b)).unwrap();
     advance(&mut w, 1);
     assert!(w.body_velocity(b).unwrap().0.x > 0.);
     let expected = 1 + (2 + 4 + 8 + 16) * w.config().substeps + 32;
-    assert_eq!(w.extension::<Module>(2).unwrap().state, expected);
+    assert_eq!(w.custom_constraint::<Module>(id).unwrap().state, expected);
     w.capture_snapshot(&mut snap);
     advance(&mut w, 2);
     let end = exact(&w);
@@ -407,8 +389,8 @@ fn atomic_failure_and_constraint_replay() {
     w.restore_snapshot(&snap).unwrap();
     advance(&mut w, 2);
     assert_eq!(end, exact(&w));
-    w.remove_user_constraint(2).unwrap();
-    assert!(w.extension::<Module>(2).is_none());
+    w.remove_custom_constraint(id).unwrap();
+    assert!(w.custom_constraint::<Module>(id).is_none());
     assert_ne!(end, exact(&w));
 }
 #[test]
@@ -440,7 +422,7 @@ fn parity_across_widths_and_workers() {
                     .unwrap();
                 w.attach_shape(ball_id, ShapeDesc2d::new(ball())).unwrap();
             }
-            w.register_user_constraint(module(4, b), 1, 7).unwrap();
+            w.add_custom_constraint(module(4, b)).unwrap();
             for i in 0..12 {
                 if i == 4 {
                     w.request_drop_through(b, s).unwrap()
@@ -504,8 +486,7 @@ fn hybrid_platform_extension_and_constraint_replay() {
         })
         .unwrap();
     w.attach_shape(b, ShapeDesc2d::new(ball())).unwrap();
-    w.register_extension(module(1, b)).unwrap();
-    w.register_user_constraint(module(2, b), 1, 7).unwrap();
+    w.add_custom_constraint(module(2, b)).unwrap();
     w.step_with_hooks(DT, &InlineScheduler, &Belt).unwrap();
     w.request_drop_through(b, s).unwrap();
     for _ in 0..10 {
@@ -524,20 +505,12 @@ fn hybrid_platform_extension_and_constraint_replay() {
     let hash = replay(&mut w);
     w.restore_snapshot(&snap).unwrap();
     assert_eq!(hash, replay(&mut w));
-    w.register_extension(Module {
-        fail: true,
-        ..module(3, b)
-    })
-    .unwrap();
-    w.capture_snapshot(&mut snap);
-    w.set_origin(origin).unwrap();
     let state = w.canonical_digest(DigestMode::ExactInternal).unwrap();
-    assert!(w.restore_snapshot(&snap).is_err());
+    assert!(w.restore_snapshot(&World2dF64Snapshot::default()).is_err());
     assert_eq!(
         state,
         w.canonical_digest(DigestMode::ExactInternal).unwrap()
     );
-    assert_eq!(w.origin(), origin);
 }
 
 #[test]

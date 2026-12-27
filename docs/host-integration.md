@@ -185,10 +185,10 @@ Eleven of the thirteen workspace libraries—including `baryx`, `baryx-foundatio
 
 Preallocate `World3dSnapshot` slots (or `RollbackRing`), `RagdollPool3d` capacity, `CharacterVirtual3d` state buffers, and `ShapeCastScratch3d` during scene load so steady-state ticks, captures, restores, and queries remain allocation-free.
 
-- **Prefer registered controllers for automatic rollback & `BARYXWLD` sync**: `CharacterVirtual3d::register(&mut world, ext_id, settings, pos)` (and `CharacterVirtual2d::register`), `VehicleController3d::register`, `MotorcycleController3d::register`, `TrackedVehicleController3d::register`, `SoftBodyController3d::register`, and `RagdollPool3d` attach directly as world extensions so `World3dSnapshot`, `shift_origin`, and `encode_binary_state` / `decode_binary_state` (`BARYXWLD` v1) synchronize them automatically. Unregistered `CharacterVirtual3d::new(...)` handles remain supported via explicit `capture_state` / `restore_state`.
+- Capture host-owned characters, ragdolls and soft bodies alongside each world snapshot using `RollbackParticipant`. Validate all payloads before restoring and rebase cached positions when the world shifts. Vehicle constraints travel with the world. After decoding with `VehicleCodec3d`, look up each local handle by ordinal and call `rebind`.
 - **Recycle evicted CoW snapshots**: pass `|old| world.recycle_snapshot(old)` to `RollbackRing::capture_slot_for_step_with` and `truncate_after_with` to return exclusive CoW pages and sleeping slabs immediately.
 - **Reconcile authoritative corrections without wiping warm-starts**: apply small server deltas through `world.reconcile_body_state(id, pose, lin_vel, ang_vel, ReconcilePolicy::default())` (`ReconcileOutcome::SoftReconciled` vs `Teleported`) and diff retained checkpoints with `snapshot.body_change_flags(&world, id)` (`BodyChangeFlags`).
-- **Sync late-joining peers safely with `BARYXWLD` v1 & cooked blobs**: call `world.encode_binary_state(&mut bytes)` and `peer.decode_binary_state(&bytes)` for 0-bit identical `DigestMode::ExactInternal` parity. `decode_binary_state`, `CookedMeshBlob::load_bytes` / `from_bytes`, `CookedCompoundBlob::decode_bytes` / `from_bytes`, and `WorldReplayer::from_bytes` enforce safe-default `BinaryLimits::default()` (`32 MiB`, `65,536` bodies/joints, `131,072` shapes, `1,048,576` vertices/triangles, `64` sections, `64` extensions; cumulative `BinaryBudget`, plus `RecordingLimits::max_command_bytes` on recordings) automatically and return `PhysicsError::BinaryLimitExceeded { kind, limit, requested }` on oversized untrusted inputs. Pass explicit ceilings via `*_with_limits` or opt out of resource caps on trusted large archives via `*_unchecked`.
+- **Sync late-joining peers safely with `BARYXWLD` v1 & cooked blobs**: call `world.encode_binary_state(&mut bytes)` and `peer.decode_binary_state(&bytes)` for 0-bit identical `DigestMode::ExactInternal` parity. `decode_binary_state`, `CookedMeshBlob::load_bytes` / `from_bytes`, `CookedCompoundBlob::decode_bytes` / `from_bytes`, and `WorldReplayer::from_bytes` enforce safe-default `BinaryLimits::default()` (`32 MiB`, `65,536` bodies/joints, `131,072` shapes, `1,048,576` vertices/triangles, `64` sections; cumulative `BinaryBudget`, plus `RecordingLimits::max_command_bytes` on recordings) automatically and return `PhysicsError::BinaryLimitExceeded { kind, limit, requested }` on oversized untrusted inputs. Pass explicit ceilings via `*_with_limits` or opt out of resource caps on trusted large archives via `*_unchecked`.
 
 ```rust
 use baryx::character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
@@ -208,10 +208,7 @@ fn main() -> Result<(), PhysicsError> {
         ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5))?)),
     )?;
     // Register CharacterVirtual3d so World3dSnapshot and BARYXWLD track it automatically.
-    let mut player = CharacterVirtual3d::register(
-        &mut world,
-        1,
-        CharacterSettings3d::default(),
+    let mut player = CharacterVirtual3d::new(CharacterSettings3d::default(),
         Vec3::new(0.0, 1.0, 0.0),
     )?;
     let mut commands = CommandBuffer3d::new(0, 0, 1);
@@ -354,10 +351,7 @@ fn main() -> Result<(), PhysicsError> {
         vec![Vec3::new(0.0, 1.5, 0.0), Vec3::new(0.0, 1.3, -0.05), Vec3::new(0.0, 1.1, -0.1)],
         0.015,
     );
-    let mut hair = SoftBodyController3d::register(
-        &mut w3,
-        1,
-        SoftBodyAsset3d::hair_strands(&[strand])?,
+    let mut hair = SoftBodyController3d::new(SoftBodyAsset3d::hair_strands(&[strand])?,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
             enable_rigid_coupling: false,

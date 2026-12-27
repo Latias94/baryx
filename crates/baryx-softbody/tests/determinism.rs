@@ -20,10 +20,8 @@ fn trace(mode: SimdMode, pool: &dyn TaskScheduler) -> Vec<[u8; 32]> {
         ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.08).unwrap())),
     )
     .unwrap();
-    let mut add = |id, asset, p| {
-        SoftBodyController3d::register(
-            &mut w,
-            id,
+    let add = |asset, p| {
+        SoftBodyController3d::new(
             asset,
             BodyPose3d::new(p, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -35,12 +33,10 @@ fn trace(mode: SimdMode, pool: &dyn TaskScheduler) -> Vec<[u8; 32]> {
         .unwrap()
     };
     let mut sheet = add(
-        1,
         SoftBodyAsset3d::cloth_grid(13, 11, 0.08, 0.03, 1e-5, 0.002).unwrap(),
         Vec3::ZERO,
     );
     let mut cube = add(
-        2,
         SoftBodyAsset3d::tetrahedral_box(2, 2, 2, 0.1, 0.1, 1e-6, 1e-9).unwrap(),
         Vec3::X * 2.,
     );
@@ -61,9 +57,7 @@ fn trace(mode: SimdMode, pool: &dyn TaskScheduler) -> Vec<[u8; 32]> {
         ));
     }
     let a = SoftBodyAsset3d::try_new(rest, weights, vec![0.; 1026], edges, vec![], vec![]).unwrap();
-    let mut springs = SoftBodyController3d::register(
-        &mut w,
-        3,
+    let mut springs = SoftBodyController3d::new(
         a,
         BodyPose3d::new(Vec3::Y * 5., Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -124,8 +118,8 @@ fn portable_trace() {
     assert_eq!(
         h.finalize(),
         [
-            242, 254, 125, 126, 31, 206, 157, 0, 160, 146, 242, 12, 50, 33, 190, 9, 4, 3, 110, 250,
-            247, 67, 176, 60, 90, 184, 156, 63, 153, 166, 18, 65
+            163, 88, 200, 168, 82, 148, 228, 182, 3, 38, 133, 87, 89, 13, 158, 217, 69, 7, 75, 157,
+            87, 200, 21, 243, 31, 145, 134, 200, 82, 152, 248, 220
         ]
     );
 }

@@ -87,21 +87,14 @@ fn hostile_atomic_rejection_all_extensions() {
     .unwrap();
 
     // Character.
-    let mut character = CharacterVirtual3d::register(
-        &mut world,
-        304,
-        CharacterSettings3d::default(),
-        Vec3::new(-4.0, 1.0, 0.0),
-    )
-    .unwrap();
+    let mut character =
+        CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::new(-4.0, 1.0, 0.0)).unwrap();
     let mut cmds = CommandBuffer3d::new(0, 0, 1);
 
     // Ragdoll pool.
     let rag_asset = RagdollAsset3d::humanoid_preset().unwrap();
     let rag_origin = BodyPose3d::new(Vec3::new(14.0, 1.5, 0.0), Quat::IDENTITY);
-    let mut ragdoll =
-        RagdollPool3d::with_extension_id(&mut world, rag_asset.clone(), 1, rag_origin, 305)
-            .unwrap();
+    let mut ragdoll = RagdollPool3d::new(&mut world, rag_asset.clone(), 1, rag_origin).unwrap();
     let mut rag_poses = vec![rag_origin; rag_asset.bones().len()];
     rag_asset
         .write_bind_poses(rag_origin, &mut rag_poses)
@@ -112,9 +105,7 @@ fn hostile_atomic_rejection_all_extensions() {
 
     // Softbody.
     let sb_asset = SoftBodyAsset3d::cloth_grid(3, 3, 0.25, 0.05, 1e-5, 1e-3).unwrap();
-    let mut softbody = SoftBodyController3d::register(
-        &mut world,
-        306,
+    let mut softbody = SoftBodyController3d::new(
         sb_asset,
         BodyPose3d::new(Vec3::new(-12.0, 2.0, 0.0), Quat::IDENTITY),
         SoftBodyConfig3d::default(),
@@ -134,16 +125,16 @@ fn hostile_atomic_rejection_all_extensions() {
         .prepare_step(&mut world, DT, &InlineScheduler)
         .unwrap();
     world
-        .step_with_options(DT, &InlineScheduler, ragdoll.collision_filter(), None)
+        .step_with_options(DT, &InlineScheduler, &ragdoll.collision_filter(), None)
         .unwrap();
     world.sync_queries().unwrap();
 
     let baseline_world = world.state_digest(DigestMode::ExactInternal).unwrap();
     let baseline_sb = softbody.state_digest();
     let baseline_char_pos = character.position();
-    let baseline_car_w0 = car.wheel_state(0).unwrap();
-    let baseline_bike = bike.telemetry().unwrap();
-    let baseline_tank = tank.telemetry().unwrap();
+    let baseline_car_w0 = car.wheel_state(&world, 0).unwrap();
+    let baseline_bike = bike.telemetry(&world).unwrap();
+    let baseline_tank = tank.telemetry(&world).unwrap();
 
     let assert_unchanged = |world: &World3d,
                             sb: &SoftBodyController3d,
@@ -168,17 +159,17 @@ fn hostile_atomic_rejection_all_extensions() {
             "{label}: character position mutated"
         );
         assert_eq!(
-            car.wheel_state(0).unwrap(),
+            car.wheel_state(world, 0).unwrap(),
             baseline_car_w0,
             "{label}: car state mutated"
         );
         assert_eq!(
-            bike.telemetry().unwrap(),
+            bike.telemetry(world).unwrap(),
             baseline_bike,
             "{label}: bike state mutated"
         );
         assert_eq!(
-            tank.telemetry().unwrap(),
+            tank.telemetry(world).unwrap(),
             baseline_tank,
             "{label}: tank state mutated"
         );
@@ -241,9 +232,7 @@ fn hostile_atomic_rejection_all_extensions() {
             .is_err()
     );
     assert!(
-        SoftBodyController3d::register(
-            &mut world,
-            399,
+        SoftBodyController3d::new(
             SoftBodyAsset3d::cloth_grid(2, 2, 0.2, 0.1, 1e-5, 1e-3).unwrap(),
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -291,7 +280,10 @@ fn hostile_atomic_rejection_all_extensions() {
             )
             .is_err()
         );
-        assert!(car.shift_origin(Vec3::new(s, 0.0, 0.0)).is_err());
+        assert!(
+            car.shift_origin(&mut world, Vec3::new(s, 0.0, 0.0))
+                .is_err()
+        );
         let bad_w = [WheelCorrection3d {
             spin_angle: s,
             angular_velocity: 0.0,
@@ -380,46 +372,64 @@ fn hostile_atomic_rejection_all_extensions() {
     // 3. MotorcycleController3d & TrackedVehicleController3d hostile inputs.
     for s in bad_scalars {
         assert!(
-            bike.set_input(MotorcycleInput3d {
-                throttle: s,
-                brake: 0.0,
-                steer: 0.0
-            })
+            bike.set_input(
+                &mut world,
+                MotorcycleInput3d {
+                    throttle: s,
+                    brake: 0.0,
+                    steer: 0.0
+                }
+            )
             .is_err()
         );
         assert!(
             bike.prepare_step(&mut world, s, MotorcycleInput3d::default())
                 .is_err()
         );
-        assert!(bike.shift_origin(Vec3::new(0.0, s, 0.0)).is_err());
         assert!(
-            tank.set_input(TrackedVehicleInput3d {
-                left_drive: s,
-                ..Default::default()
-            })
+            bike.shift_origin(&mut world, Vec3::new(0.0, s, 0.0))
+                .is_err()
+        );
+        assert!(
+            tank.set_input(
+                &mut world,
+                TrackedVehicleInput3d {
+                    left_drive: s,
+                    ..Default::default()
+                }
+            )
             .is_err()
         );
         assert!(
             tank.prepare_step(&mut world, s, TrackedVehicleInput3d::default())
                 .is_err()
         );
-        assert!(tank.shift_origin(Vec3::new(0.0, 0.0, s)).is_err());
+        assert!(
+            tank.shift_origin(&mut world, Vec3::new(0.0, 0.0, s))
+                .is_err()
+        );
     }
     assert!(
-        bike.set_input(MotorcycleInput3d {
-            throttle: 2.0,
-            brake: 0.0,
-            steer: 0.0
-        })
+        bike.set_input(
+            &mut world,
+            MotorcycleInput3d {
+                throttle: 2.0,
+                brake: 0.0,
+                steer: 0.0
+            }
+        )
         .is_err()
     );
     assert!(
-        tank.set_input(TrackedVehicleInput3d {
-            left_drive: -1.5,
-            right_drive: 0.0,
-            left_brake: 0.0,
-            right_brake: 0.0
-        })
+        tank.set_input(
+            &mut world,
+            TrackedVehicleInput3d {
+                left_drive: -1.5,
+                right_drive: 0.0,
+                left_brake: 0.0,
+                right_brake: 0.0
+            }
+        )
         .is_err()
     );
     // Mismatched bank wheel speeds must be rejected by TrackedVehicleController3d::reconcile_state.
@@ -719,7 +729,7 @@ fn hostile_atomic_rejection_all_extensions() {
         .prepare_step(&mut world, DT, &InlineScheduler)
         .unwrap();
     world
-        .step_with_options(DT, &InlineScheduler, ragdoll.collision_filter(), None)
+        .step_with_options(DT, &InlineScheduler, &ragdoll.collision_filter(), None)
         .unwrap();
     assert_world_all_finite(&world, "post-hostile-recovery");
 }
@@ -865,18 +875,14 @@ fn hostile_extreme_finite_numerics_speed_mass_ratio_and_scale() {
             )
             .unwrap();
 
-        let mut ch = CharacterVirtual3d::register(
-            &mut world,
-            401,
+        let mut ch = CharacterVirtual3d::new(
             CharacterSettings3d::default(),
             Vec3::new(3.0 + sub, 0.85, sub),
         )
         .unwrap();
         let mut cmds = CommandBuffer3d::new(0, 0, 1);
 
-        let mut sb = SoftBodyController3d::register(
-            &mut world,
-            402,
+        let mut sb = SoftBodyController3d::new(
             SoftBodyAsset3d::cloth_grid(3, 3, 0.25, 0.05, 1e-5, 1e-3).unwrap(),
             BodyPose3d::new(Vec3::new(-3.0, 2.0, sub), Quat::IDENTITY),
             SoftBodyConfig3d::default(),
@@ -954,9 +960,7 @@ fn hostile_extreme_finite_numerics_speed_mass_ratio_and_scale() {
             .attach_mutable_compound(vhacd_target, &boat_compound(500.0))
             .unwrap();
 
-        let mut cloth = SoftBodyController3d::register(
-            &mut world,
-            403,
+        let mut cloth = SoftBodyController3d::new(
             SoftBodyAsset3d::cloth_grid(4, 4, 0.25, 0.05, 1e-5, 1e-3).unwrap(),
             BodyPose3d::new(Vec3::new(-4.0, 1.8, -4.0), Quat::IDENTITY),
             SoftBodyConfig3d::default(),
@@ -1047,9 +1051,7 @@ fn hostile_extreme_finite_numerics_speed_mass_ratio_and_scale() {
             )
             .unwrap();
 
-        let mut cloth = SoftBodyController3d::register(
-            &mut world,
-            404,
+        let mut cloth = SoftBodyController3d::new(
             SoftBodyAsset3d::cloth_grid(3, 3, 0.25, 0.05, 1e-5, 1e-3).unwrap(),
             BodyPose3d::new(Vec3::new(0.5, 4.5, 0.0), Quat::IDENTITY),
             SoftBodyConfig3d::default(),
@@ -1103,9 +1105,7 @@ fn hostile_extreme_finite_numerics_speed_mass_ratio_and_scale() {
                 )
                 .unwrap();
         }
-        let mut mini_cloth = SoftBodyController3d::register(
-            &mut world,
-            405,
+        let mut mini_cloth = SoftBodyController3d::new(
             SoftBodyAsset3d::cloth_grid(3, 3, 0.02, 0.005, 1e-4, 1e-3).unwrap(),
             BodyPose3d::new(Vec3::new(0.5, 0.08, 0.0), Quat::IDENTITY),
             SoftBodyConfig3d::default(),

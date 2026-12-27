@@ -4,7 +4,7 @@
 //!    `enable_restitution_propagation`, `hit_event_speed_threshold`, `set_body_target_transform`,
 //!    `decompose_polygon_2d`, `FilterJoint2d`, `MoverJoint2d`, `PogoJoint2d`, unified
 //!    `JointSpring2d`, `CoefficientCombineRule` + custom combiners, `enable_dynamic_ccd`,
-//!    `CustomConstraint2d`, pull-model `begin_step`/`continue_step`).
+//!    `UserConstraint2d`, pull-model `begin_step`/`continue_step`).
 //! 2. Determinism & Invariance (`SimdMode::{Scalar4, Wide4, Auto}` x `1..=16` workers).
 //! 3. Far-Origin `World2dF64` (`(50_000.0, -50_000.0)` parity & `shift_origin`).
 //! 4. Rollback snapshot & `BARYXWLD` binary codec roundtrip (with `CustomConstraintRegistry2d`).
@@ -1114,7 +1114,7 @@ fn oracle_combine_rules_custom_combiners_and_dynamic_ccd() {
 }
 
 // ============================================================================
-// CustomConstraint2d + CustomConstraintRegistry2d + Pull-Step + Multi-Layer Suite
+// UserConstraint2d + CustomConstraintRegistry2d + Pull-Step + Multi-Layer Suite
 // ============================================================================
 
 #[derive(Clone)]
@@ -1150,7 +1150,7 @@ impl UserConstraint for VelocityServo2d {
     }
 }
 
-impl CustomConstraint2d for VelocityServo2d {
+impl UserConstraint2d for VelocityServo2d {
     fn block_order(&self) -> u32 {
         7
     }
@@ -1295,7 +1295,7 @@ fn build_rich_v04_world(simd_mode: SimdMode) -> (World2d, BodyId, ShapeId) {
     .unwrap();
     w.set_joint_limits(wj, Some((-0.25, 0.25))).unwrap();
 
-    // Pogo + Mover + Filter + Unified JointSpring2d + Concave decomposed body + CustomConstraint2d.
+    // Pogo + Mover + Filter + Unified JointSpring2d + Concave decomposed body + UserConstraint2d.
     let pogo = w
         .create_body(BodyDesc2d::dynamic_at(Vec2::new(4.0, 1.5)))
         .unwrap();
@@ -1379,7 +1379,7 @@ fn build_rich_v04_world(simd_mode: SimdMode) -> (World2d, BodyId, ShapeId) {
         ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.3).unwrap())),
     )
     .unwrap();
-    w.register_custom_constraint(VelocityServo2d {
+    w.add_custom_constraint(VelocityServo2d {
         bodies: [servo_body],
         target_vx: 3.0,
         max_impulse: 5.0,
@@ -1419,11 +1419,11 @@ fn layer2_pull_step_0bit_parity_and_simd_worker_invariance() {
     let ref_digest = baseline
         .canonical_digest(DigestMode::ExactInternal)
         .unwrap();
-    // Verify CustomConstraint2d actually drove servo_body velocity toward +3.0 m/s.
+    // Verify UserConstraint2d actually drove servo_body velocity toward +3.0 m/s.
     let servo_vx = baseline.body_velocity(servo_body).unwrap().0.x;
     assert!(
         abs_f32(servo_vx - 3.0) < 0.25,
-        "CustomConstraint2d VelocityServo2d vx = {servo_vx} vs 3.0"
+        "UserConstraint2d VelocityServo2d vx = {servo_vx} vs 3.0"
     );
 
     // 2. Pull-model `begin_step` / `continue_step_batched` / `finish_step` matches `step` 0-bit
@@ -1761,7 +1761,7 @@ fn layer4_world2d_f64_binary_roundtrip_with_v04_features() {
         Some(JointSpring2d::new(2.0, 0.5, 0.3).with_max_effort(10.0)),
     )
     .unwrap();
-    w.register_custom_constraint(VelocityServo2d {
+    w.add_custom_constraint(VelocityServo2d {
         bodies: [dyn_b],
         target_vx: 1.5,
         max_impulse: 4.0,

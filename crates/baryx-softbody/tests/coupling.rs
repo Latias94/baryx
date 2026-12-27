@@ -14,7 +14,7 @@ fn body(w: &mut World3d, desc: BodyDesc3d, half: f32, density: f32) -> BodyId {
     id
 }
 
-fn point(w: &mut World3d, p: Vec3) -> SoftBodyController3d {
+fn point(p: Vec3) -> SoftBodyController3d {
     let a = SoftBodyAsset3d::try_new(
         vec![Vec3::ZERO],
         vec![1.],
@@ -24,9 +24,7 @@ fn point(w: &mut World3d, p: Vec3) -> SoftBodyController3d {
         vec![],
     )
     .unwrap();
-    SoftBodyController3d::register(
-        w,
-        1,
+    SoftBodyController3d::new(
         a,
         BodyPose3d::new(p, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -46,7 +44,7 @@ fn off_center_contact_conserves_linear_and_angular_momentum() {
     let mut b = BodyDesc3d::dynamic_at(Vec3::ZERO);
     b.linear_velocity = Vec3::X;
     let id = body(&mut w, b, 0.5, 1.);
-    let mut s = point(&mut w, Vec3::new(0.6, 0.25, 0.));
+    let mut s = point(Vec3::new(0.6, 0.25, 0.));
     s.step(&mut w, DT).unwrap();
     let (v, omega) = w.body_velocity(id).unwrap();
     let u = s.particle_velocities()[0];
@@ -62,7 +60,7 @@ fn pending_kinematic_target_pushes_particle() {
     let mut w = World3d::new();
     w.set_gravity(Vec3::ZERO).unwrap();
     let id = body(&mut w, BodyDesc3d::kinematic_at(Vec3::ZERO), 0.5, 1.);
-    let mut s = point(&mut w, Vec3::X * 0.62);
+    let mut s = point(Vec3::X * 0.62);
     w.set_kinematic_target(id, Vec3::X * 0.05, Quat::IDENTITY)
         .unwrap();
     s.step(&mut w, DT).unwrap();
@@ -89,9 +87,7 @@ fn pinned_trampoline_catches_and_returns_load() {
             Vec3::new(-0.7, 0., 0.7),
             Quat::from_axis_angle(Vec3::X, std::f32::consts::FRAC_PI_2),
         );
-        let mut s = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut s = SoftBodyController3d::new(
             a,
             pose,
             SoftBodyConfig3d {
@@ -133,9 +129,7 @@ fn cloth_corner_supports_a_swinging_box() {
     desc.linear_velocity = Vec3::Z * 1.5;
     let id = body(&mut w, desc, 0.035, 300.);
     let a = SoftBodyAsset3d::cloth_grid(2, 7, 0.1, 0.01, 0., 0.005).unwrap();
-    let mut s = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut s = SoftBodyController3d::new(
         a,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -163,7 +157,7 @@ fn cloth_corner_supports_a_swinging_box() {
 fn rotating_kinematic_pin_reaches_the_prescribed_anchor() {
     let mut w = World3d::new();
     let id = body(&mut w, BodyDesc3d::kinematic_at(Vec3::ZERO), 0.1, 1.);
-    let mut s = point(&mut w, Vec3::X);
+    let mut s = point(Vec3::X);
     s.attach_particle_to_body(0, id, Vec3::X).unwrap();
     let q = Quat::from_axis_angle(Vec3::Z, 1.3);
     w.set_kinematic_target(id, Vec3::Y, q).unwrap();
@@ -187,9 +181,7 @@ fn moving_box_pushes_a_hanging_sheet() {
         }
         let id = body(&mut w, desc, 0.1, 500.);
         let asset = SoftBodyAsset3d::cloth_grid(7, 8, 0.1, 0.015, 1e-5, 0.004).unwrap();
-        let mut s = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut s = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             Default::default(),
@@ -223,7 +215,7 @@ fn shared_free_fall_has_no_lateral_spurious_impulse() {
     let mut shape = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
     shape.density = 1.;
     w.attach_shape(body_id, shape).unwrap();
-    let mut s = point(&mut w, Vec3::Y * 0.6);
+    let mut s = point(Vec3::Y * 0.6);
     s.step_with_scheduler(&mut w, DT, &InlineScheduler).unwrap();
     let body_velocity = w.body_velocity(body_id).unwrap().0;
     assert!(body_velocity.x.abs() < 1e-4);
@@ -240,7 +232,7 @@ fn rotating_kinematic_bar_is_included_in_coupling_reach() {
     ));
     shape.density = 1.;
     w.attach_shape(body_id, shape).unwrap();
-    let mut s = point(&mut w, Vec3::new(1., 0.2, 0.));
+    let mut s = point(Vec3::new(1., 0.2, 0.));
     w.set_kinematic_target(body_id, Vec3::ZERO, Quat::from_axis_angle(Vec3::Z, 0.1))
         .unwrap();
     s.step(&mut w, DT).unwrap();

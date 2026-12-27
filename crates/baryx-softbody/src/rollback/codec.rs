@@ -644,9 +644,7 @@ mod tests {
             SoftBodyConfig3d::default(),
         )
         .unwrap();
-        let mut ext = SoftBodyController3d::register(
-            &mut baryx_3d::World3d::new(),
-            1,
+        let mut ext = SoftBodyController3d::new(
             (*asset).clone(),
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d::default(),
@@ -713,9 +711,7 @@ mod tests {
             SoftBodyConfig3d::default(),
         )
         .unwrap();
-        let mut ext = SoftBodyController3d::register(
-            &mut baryx_3d::World3d::new(),
-            1,
+        let mut ext = SoftBodyController3d::new(
             (*asset).clone(),
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d::default(),
@@ -765,14 +761,7 @@ mod tests {
                          cfg: SoftBodyConfig3d|
          -> (Frame<Vec3>, SoftBodyController3d<Vec3>) {
             let frame = Frame::new(&asset, pose, cfg).unwrap();
-            let ext = SoftBodyController3d::register(
-                &mut baryx_3d::World3d::new(),
-                1,
-                (*asset).clone(),
-                pose,
-                cfg,
-            )
-            .unwrap();
+            let ext = SoftBodyController3d::new((*asset).clone(), pose, cfg).unwrap();
             (frame, ext)
         };
         let verify_single_section = |asset: Arc<SoftBodyAsset3d>,
@@ -1030,9 +1019,7 @@ mod tests {
         };
         let mut frame =
             Frame::new(&asset, BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY), cfg).unwrap();
-        let mut ext = SoftBodyController3d::register(
-            &mut baryx_3d::World3d::new(),
-            1,
+        let mut ext = SoftBodyController3d::new(
             (*asset).clone(),
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             cfg,

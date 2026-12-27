@@ -64,7 +64,7 @@ fn main() -> Result<(), PhysicsError> {
             p.x,
             p.y,
             p.z,
-            car.wheel_state(0)?.suspension_force
+            car.wheel_state(&world, 0)?.suspension_force
         );
     }
     Ok(())

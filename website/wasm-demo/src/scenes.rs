@@ -14,6 +14,8 @@ pub struct Space {
     pub scene: u32,
     pub world: World3d,
     pub snapshot: World3dSnapshot,
+    saved_cloth: Vec<u8>,
+    saved_doll: Vec<u8>,
     pub walker: Option<Walker>,
     pub doll: Option<RagdollPool3d>,
     pub vehicle: Option<VehicleController3d>,
@@ -314,6 +316,8 @@ impl Space {
             scene,
             world,
             snapshot: World3dSnapshot::default(),
+            saved_cloth: Vec::new(),
+            saved_doll: Vec::new(),
             walker,
             doll,
             vehicle,
@@ -337,9 +341,17 @@ impl Space {
     }
 
     pub fn capture(&mut self) {
-        // WorldExtension includes the registered cloth, vehicles, cables, and XPBD state.
+        self.saved_cloth.clear();
+        self.saved_doll.clear();
+        if let Some(c) = &self.cloth {
+            c.capture_state(&mut self.saved_cloth);
+        }
+        if let Some(d) = &self.doll {
+            d.capture_state(&mut self.saved_doll);
+        }
         self.world.capture_snapshot(&mut self.snapshot);
         if let Some(w) = &mut self.walker {
+            w.saved.clear();
             w.actor.capture_state(&mut w.saved);
         }
         if let Some(a) = &mut self.areas {
@@ -359,7 +371,22 @@ impl Space {
     }
 
     pub fn restore(&mut self) -> Res {
+        if let Some(w) = &self.walker {
+            w.actor.validate_state(&w.saved)?;
+        }
+        if let Some(c) = &self.cloth {
+            c.validate_state(&self.saved_cloth)?;
+        }
+        if let Some(d) = &self.doll {
+            d.validate_state(&self.saved_doll)?;
+        }
         self.world.restore_snapshot(&self.snapshot)?;
+        if let Some(c) = &mut self.cloth {
+            c.restore_state(&self.saved_cloth)?;
+        }
+        if let Some(d) = &mut self.doll {
+            d.restore_state(&self.saved_doll)?;
+        }
         if let Some(w) = &mut self.walker {
             w.actor.restore_state(&w.saved)?;
         }
@@ -399,7 +426,8 @@ impl Space {
             walker.update(&mut self.world, tick)?;
         }
         if let Some(cable) = &mut self.cable {
-            self.world.update_cable_wrapping(cable.handle.constraint_id())?;
+            self.world
+                .update_cable_wrapping(cable.handle.constraint_id())?;
         }
         if let Some(tracked) = &mut self.tracked {
             return tracked.step(&mut self.world);
@@ -1082,9 +1110,7 @@ fn trampoline(world: &mut World3d) -> Res<SoftBodyController3d> {
         Vec3::new(-2.5, 2.4, -2.5),
         Quat::from_axis_angle(Vec3::X, -std::f32::consts::FRAC_PI_2),
     );
-    let mut cloth = SoftBodyController3d::register(
-        world,
-        1,
+    let mut cloth = SoftBodyController3d::new(
         asset,
         pose,
         SoftBodyConfig3d {

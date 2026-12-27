@@ -28,7 +28,7 @@
      SIMD widths and worker counts.
    - Guard decoding with explicit `BinaryLimits`, fallible `try_reserve` allocation, strict enum
      and unit-quaternion validation, rollback capacity caps, and typed `CustomConstraintRegistry` /
-     `ExtensionCodec` registries for host-defined `UserConstraint` and `WorldExtension` state.
+     `UserConstraintCodec` implementations for world-owned blocks.
 2. **Non-destructive netcode reconciliation and snapshot ergonomics**:
    - Provide `reconcile_body_state(&mut self, id, target, policy) -> Result<ReconcileOutcome>`
      governed by `ReconcilePolicy` (inclusive `f64` squared position tolerance, angular/velocity

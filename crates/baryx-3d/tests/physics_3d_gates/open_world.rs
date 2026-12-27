@@ -621,24 +621,12 @@ fn one_page_chunk_pool_survives_hundred_cycles() {
         assert_eq!(w.body_count(), 0);
     }
 }
-struct RejectRestore;
-impl WorldExtension for RejectRestore {
-    fn extension_id(&self) -> u32 {
-        49
-    }
-    fn capture_tier1(&self, _: &mut Vec<u8>) {}
-    fn restore_tier1(&mut self, _: &[u8]) -> Result<(), PhysicsError> {
-        Err(PhysicsError::InvalidParameter)
-    }
-    fn encode_deterministic(&self, _: &mut foundation::hash::CanonicalHasher) {}
-}
 #[test]
-fn chunk_failure_bypasses_extension_and_preserves_publication() {
+fn chunk_failure_preserves_publication() {
     let mut w = world(Vec3::ZERO);
     let mut cfg = *w.config();
     cfg.enable_determinism_log = true;
     w.set_config(cfg).unwrap();
-    w.register_extension(Box::new(RejectRestore)).unwrap();
     w.reserve_rollback_capacity(3, 3, 8, 2).unwrap();
     floor(&mut w);
     add(&mut w, BodyDesc3d::dynamic_at(Vec3::Y * 0.49), ball());

@@ -7,7 +7,6 @@ use super::*;
 pub struct World2dSnapshot {
     pub(super) valid: bool,
     pub(super) bvh_dirty: (bool, bool, bool),
-    pub(super) extensions: Vec<extension::Payload>,
     pub(super) custom: custom::Custom2d,
     pub(super) step_index: u64,
     pub(super) prev_substep_h: f32,
@@ -76,7 +75,6 @@ impl World2d {
     }
     /// Capture into a reusable slot, replacing any previous contents.
     pub fn capture_snapshot(&self, dst: &mut World2dSnapshot) {
-        self.extensions.capture(&mut dst.extensions);
         self.capture_core(dst);
     }
     fn capture_core(&self, dst: &mut World2dSnapshot) {
@@ -124,7 +122,7 @@ impl World2d {
     }
 
     /// Run a fallible synchronization batch, including steps or keyframe restores.
-    /// On error restore the prior publication as well as the simulation and extensions.
+    /// On error restore the prior publication as well as the simulation.
     /// A failed rollback takes precedence over the original error.
     pub fn try_sync_transaction<T, E: From<PhysicsError>>(
         &mut self,
@@ -171,7 +169,7 @@ impl World2d {
     }
 
     /// Restores the world state bit-for-bit from `snapshot` (**0 steady-state allocations**).
-    /// Decode all extensions before committing any state. Registration schemas must match.
+    /// Restore world state, including world-owned constraints.
     pub fn restore_snapshot(&mut self, snapshot: &World2dSnapshot) -> Result<(), PhysicsError> {
         self.restore_state(snapshot)?;
         self.finish_snapshot_restore();
@@ -195,7 +193,6 @@ impl World2d {
         if !snapshot.valid {
             return Err(PhysicsError::InvalidHandle);
         }
-        self.extensions.restore(&snapshot.extensions)?;
         self.restore_core(snapshot);
         Ok(())
     }
@@ -309,7 +306,7 @@ impl CoreCheckpoint2d {
 }
 impl World2d {
     /// Commit on success or restore core state, query epoch and published outputs on error.
-    /// Registered world extensions and external effects remain the caller's responsibility.
+    /// Host-owned state remains the caller’s responsibility.
     /// Reuse scratch for allocation-free steady-state edits after warmup.
     pub fn try_core_transaction<T>(
         &mut self,

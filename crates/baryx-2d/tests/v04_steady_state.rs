@@ -50,7 +50,7 @@ impl UserConstraint for SteadyDamper2d {
     }
 }
 
-impl CustomConstraint2d for SteadyDamper2d {
+impl UserConstraint2d for SteadyDamper2d {
     fn jacobian(&self, _row: usize, body: BodyId) -> (Vec2, f32) {
         if body == self.bodies[0] {
             (Vec2::X, 0.0)
@@ -96,7 +96,7 @@ impl UserConstraint for SteadySpring2d {
     }
 }
 
-impl CustomConstraint2d for SteadySpring2d {
+impl UserConstraint2d for SteadySpring2d {
     fn jacobian(&self, _row: usize, body: BodyId) -> (Vec2, f32) {
         if body == self.bodies[0] {
             (Vec2::Y, 0.0)
@@ -240,7 +240,7 @@ fn v04_steady_state_step_pull_step_snapshot_and_raycast_zero_alloc() {
         .unwrap();
 
     let damper_id = world
-        .register_custom_constraint(SteadyDamper2d {
+        .add_custom_constraint(SteadyDamper2d {
             bodies: [mover_body],
             damping: 5.0,
         })
@@ -258,7 +258,7 @@ fn v04_steady_state_step_pull_step_snapshot_and_raycast_zero_alloc() {
     world.capture_snapshot(&mut snap);
     world.remove_custom_constraint(damper_id).unwrap();
     world
-        .register_custom_constraint(SteadySpring2d {
+        .add_custom_constraint(SteadySpring2d {
             bodies: [mover_body],
             stiffness: 4.0,
         })

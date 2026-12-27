@@ -4,17 +4,10 @@ pub type World3dSnapshot = Snapshot<Vec3>;
 /// Hybrid precision rollback slot.
 #[cfg(feature = "f64-world")]
 pub type World3dF64Snapshot = Snapshot<DVec3>;
-#[derive(Default)]
-struct ExtensionState {
-    id: u32,
-    version: u32,
-    bytes: Vec<u8>,
-}
 /// Reusable two-tier checkpoint. Spatial acceleration scratch is reconstructed locally.
 #[derive(Default)]
 pub struct Snapshot<P: WorldPos3> {
     s: State<P>,
-    extensions: Vec<ExtensionState>,
     valid: bool,
     cold_changed: bool,
     limits: Option<(usize, usize, usize)>,
@@ -44,7 +37,7 @@ impl<P: WorldPos3> Snapshot<P> {
     }
     /// Live Tier-1 payload, excluding shared directories and unused capacity.
     pub fn estimated_tier1_bytes(&self) -> usize {
-        self.s.bytes() + self.extensions.iter().map(|e| e.bytes.len()).sum::<usize>()
+        self.s.bytes()
     }
 }
 impl<P: WorldPos3> State<P> {
@@ -148,44 +141,7 @@ impl<P> Pools<P> {
     }
 }
 impl<P: WorldPos3> World3dCore<P> {
-    /// Returns the number of currently registered world extensions.
-    #[inline]
-    pub fn extension_count(&self) -> usize {
-        self.extensions.len()
-    }
-    /// Install a uniquely identified, versioned extension in canonical ID order.
-    pub fn register_extension(&mut self, e: Box<dyn WorldExtension + Send + Sync>) -> Res {
-        if self
-            .extensions
-            .iter()
-            .any(|x| x.extension_id() == e.extension_id())
-        {
-            return Err(PhysicsError::DuplicateOrderKey);
-        }
-        let index = self
-            .extensions
-            .partition_point(|x| x.extension_id() < e.extension_id());
-        self.extensions.insert(index, e);
-        self.owner_checks.insert(index, None);
-        Ok(())
-    }
-    /// Register an extension whose opaque bytes contain required body owners.
-    /// The validator receives a live-handle lookup in the staged world. Only
-    /// required owners should be checked. Historical contact IDs may be stale.
-    /// Validation precedes all restore callbacks for snapshots and binary frames.
-    pub fn register_extension_with_owner_check(
-        &mut self,
-        e: Box<dyn WorldExtension + Send + Sync>,
-        validate: OwnerCheck,
-    ) -> Res {
-        let index = self
-            .extensions
-            .partition_point(|x| x.extension_id() < e.extension_id());
-        self.register_extension(e)?;
-        self.owner_checks[index] = Some(validate);
-        Ok(())
-    }
-    /// Estimate current hot payload before extension serialization.
+    /// Estimate current hot payload.
     pub fn estimated_tier1_bytes(&self) -> usize {
         self.s.bytes()
     }
@@ -341,21 +297,10 @@ impl<P: WorldPos3> World3dCore<P> {
         out.limits = self.limits;
         out.pages = self.pages;
         out.cold_changed = self.broad.cold_changed;
-        self.capture_extensions(out);
-    }
-    fn capture_extensions(&self, out: &mut Snapshot<P>) {
-        out.extensions
-            .resize_with(self.extensions.len(), Default::default);
-        for (e, x) in self.extensions.iter().zip(&mut out.extensions) {
-            x.id = e.extension_id();
-            x.version = e.schema_version();
-            x.bytes.clear();
-            e.capture_tier1(&mut x.bytes);
-        }
     }
     /// Run a fallible synchronization batch that may step or replace the world.
-    /// Includes registered extension state and the previous query and step publication.
-    /// Registration schemas must remain fixed. A rollback error takes precedence.
+    /// Includes world-owned constraints and the previous query and step publication.
+    /// A rollback error takes precedence.
     pub fn try_sync_transaction<T, E: From<PhysicsError>>(
         &mut self,
         run: impl FnOnce(&mut Self) -> Result<T, E>,
@@ -392,27 +337,11 @@ impl<P: WorldPos3> World3dCore<P> {
 
     /// Restore shared cold roots and active constraints. Refit unchanged proxy layouts in place.
     pub fn restore_snapshot(&mut self, snap: &Snapshot<P>) -> Res {
-        if !snap.valid
-            || snap.extensions.len() != self.extensions.len()
-            || self
-                .extensions
-                .iter()
-                .zip(&snap.extensions)
-                .any(|(e, x)| e.extension_id() != x.id || e.schema_version() != x.version)
-        {
+        if !snap.valid {
             return Err(BAD);
         }
-        for (check, record) in self.owner_checks.iter().zip(&snap.extensions) {
-            if let Some(validate) = check {
-                validate(&record.bytes, &|id| snap.s.slot(id).is_ok())?;
-            }
-        }
         let next = self.prepare_restore_pools(snap)?;
-        self.restore_extensions(snap)?;
-        // restore_extensions journaled the live payloads before changing any extension.
-        if let Err(err) = self.restore_core(snap, next) {
-            return Err(self.undo_extensions(self.extensions.len(), err));
-        }
+        self.restore_core(snap, next)?;
         self.epoch_kind = QueryEpoch3d::Committed;
         self.moves.clear();
         Ok(())
@@ -477,41 +406,6 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         }
         Ok(next)
-    }
-    pub(super) fn restore_extensions(&mut self, snap: &Snapshot<P>) -> Res {
-        self.edit_extensions(|i, e| e.restore_tier1(&snap.extensions[i].bytes))
-    }
-    pub(super) fn edit_extensions(
-        &mut self,
-        mut edit: impl FnMut(usize, &mut dyn WorldExtension) -> Res,
-    ) -> Res {
-        // The extension interface accepts opaque bytes. Journal each original
-        // payload, including the failing extension in case it partially wrote.
-        let undo = &mut self.pools.extension_backup;
-        undo.resize_with(self.extensions.len(), Vec::new);
-        for (e, old) in self.extensions.iter().zip(undo.iter_mut()) {
-            old.clear();
-            e.capture_tier1(old);
-        }
-        for i in 0..self.extensions.len() {
-            if let Err(err) = edit(i, self.extensions[i].as_mut()) {
-                return Err(self.undo_extensions(i + 1, err));
-            }
-        }
-        Ok(())
-    }
-    fn undo_extensions(&mut self, count: usize, mut err: PhysicsError) -> PhysicsError {
-        let undo = &self.pools.extension_backup;
-        for (e, old) in self.extensions[..count]
-            .iter_mut()
-            .zip(&undo[..count])
-            .rev()
-        {
-            if let Err(restore_error) = e.restore_tier1(old) {
-                err = restore_error;
-            }
-        }
-        err
     }
     pub(super) fn restore_core(&mut self, snap: &Snapshot<P>, next: Option<CowPools>) -> Res {
         // Packed lane indices belong to the old dense directory, even on a
@@ -903,12 +797,6 @@ impl<P: WorldPos3> World3dCore<P> {
                 h.push_u64(i);
             }
         }
-        h.push_u64(self.extensions.len() as u64);
-        for e in &self.extensions {
-            h.push_u32(e.extension_id());
-            h.push_u32(e.schema_version());
-            e.encode_deterministic(&mut h);
-        }
         Ok(h.finalize())
     }
 }
@@ -1024,14 +912,7 @@ impl<P: WorldPos3> CoreCheckpoint3d<P> {
 impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn transaction(&mut self, run: impl FnOnce(&mut Self) -> Res) -> Res {
         let mut j = self.journal.take().unwrap_or_default();
-        let result = self.run_transaction(&mut j, run, false, false);
-        self.journal = Some(j);
-        result
-    }
-
-    pub(super) fn step_transaction(&mut self, run: impl FnOnce(&mut Self) -> Res) -> Res {
-        let mut j = self.journal.take().unwrap_or_default();
-        let result = self.run_transaction(&mut j, run, false, true);
+        let result = self.run_transaction(&mut j, run, false);
         self.journal = Some(j);
         result
     }
@@ -1039,15 +920,14 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Commit the closure's value on success, or restore core state, event streams,
     /// determinism log and query publication on error. Reuse the checkpoint across calls.
     ///
-    /// Registered [WorldExtension]s are neither captured nor restored. Any external
-    /// effects of the closure, including changes to extensions, remain the caller's responsibility.
+    /// The caller is responsible for restoring external effects.
     /// If rollback itself fails, its error takes precedence and queries remain dirty.
     pub fn try_core_transaction<T>(
         &mut self,
         scratch: &mut CoreCheckpoint3d<P>,
         f: impl FnOnce(&mut Self) -> Res<T>,
     ) -> Res<T> {
-        let result = self.run_transaction(scratch, f, true, false);
+        let result = self.run_transaction(scratch, f, true);
         // A host can repeatedly republish a moved pair without ever stepping.
         // Retire duplicate keys here instead of accumulating them until detection.
         if self.broad.keys.len() > self.broad.table.len() {
@@ -1062,7 +942,6 @@ impl<P: WorldPos3> World3dCore<P> {
         snap.limits = self.limits;
         snap.pages = self.pages;
         snap.cold_changed = self.broad.cold_changed;
-        self.capture_extensions(snap);
         j.moves.clone_from(&self.moves);
         j.candidates.clone_from(&self.broad.candidates);
         ::core::mem::swap(&mut j.events, &mut self.events);
@@ -1099,7 +978,6 @@ impl<P: WorldPos3> World3dCore<P> {
         j: &mut CoreCheckpoint3d<P>,
         run: impl FnOnce(&mut Self) -> Res<T>,
         preserve_reads: bool,
-        include_extensions: bool,
     ) -> Res<T> {
         let snap = &mut j.before;
         self.s.copy_to(&mut snap.s, &mut self.pools);
@@ -1120,9 +998,6 @@ impl<P: WorldPos3> World3dCore<P> {
                     .clone_from(&self.s.cold.disabled_set.body_indices);
             }
             snap.s.cold = spare;
-        }
-        if include_extensions {
-            self.capture_extensions(snap);
         }
         snap.limits = self.limits;
         snap.pages = self.pages;
@@ -1160,13 +1035,7 @@ impl<P: WorldPos3> World3dCore<P> {
             {
                 reclaimed_cold = Some(self.s.cold.clone());
             }
-            let rollback = self.restore_core(snap, undo.original).and_then(|()| {
-                if include_extensions {
-                    self.restore_extensions(snap)
-                } else {
-                    Ok(())
-                }
-            });
+            let rollback = self.restore_core(snap, undo.original);
             match rollback {
                 Ok(()) => {
                     self.epoch = epoch;
@@ -1204,86 +1073,6 @@ impl<P: WorldPos3> World3dCore<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn core_failure_undoes_all_restored_extension_payloads() {
-        use ::core::sync::atomic::{AtomicU8, Ordering::Relaxed};
-        struct Byte(u32, Arc<AtomicU8>);
-        impl WorldExtension for Byte {
-            fn extension_id(&self) -> u32 {
-                self.0
-            }
-            fn capture_tier1(&self, out: &mut Vec<u8>) {
-                out.push(self.1.load(Relaxed));
-            }
-            fn restore_tier1(&mut self, bytes: &[u8]) -> Res {
-                self.1.store(bytes[0], Relaxed);
-                Ok(())
-            }
-            fn encode_deterministic(&self, h: &mut CanonicalHasher) {
-                h.push_u32(self.1.load(Relaxed) as u32);
-            }
-        }
-        let mut w = World3d::new();
-        let id = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
-        let shape = w
-            .attach_shape(
-                id,
-                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
-            )
-            .unwrap();
-        let values = [Arc::new(AtomicU8::new(1)), Arc::new(AtomicU8::new(2))];
-        for (i, value) in values.iter().enumerate() {
-            w.register_extension(Box::new(Byte(i as u32 + 1, value.clone())))
-                .unwrap();
-        }
-        let mut snap = World3dSnapshot::default();
-        w.capture_snapshot(&mut snap);
-        values[0].store(3, Relaxed);
-        values[1].store(4, Relaxed);
-        // Force the same-directory proxy refit to fail after both restores.
-        w.proxies_by_shape[shape.index as usize] = None;
-        assert_eq!(w.restore_snapshot(&snap), Err(PhysicsError::InvalidHandle));
-        assert_eq!(values.map(|v| v.load(Relaxed)), [3, 4]);
-    }
-
-    #[test]
-    fn core_only_command_batch_does_not_capture_extensions() {
-        use ::core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-        struct CountingExt(Arc<AtomicUsize>);
-        impl WorldExtension for CountingExt {
-            fn extension_id(&self) -> u32 {
-                901
-            }
-            fn capture_tier1(&self, out: &mut Vec<u8>) {
-                self.0.fetch_add(1, Relaxed);
-                out.push(1);
-            }
-            fn restore_tier1(&mut self, _bytes: &[u8]) -> Res {
-                Ok(())
-            }
-            fn encode_deterministic(&self, h: &mut CanonicalHasher) {
-                h.push_u32(1);
-            }
-        }
-        let captures = Arc::new(AtomicUsize::new(0));
-        let mut w = World3d::new();
-        let body = w.create_body(BodyDesc3d::kinematic_at(Vec3::ZERO)).unwrap();
-        w.register_extension(Box::new(CountingExt(captures.clone())))
-            .unwrap();
-        let mut cmd = CommandBuffer3d::new(0, 0, 1);
-        cmd.push(
-            body,
-            BodyWrite3d::Target(Vec3::new(1.0, 0.0, 0.0), Quat::IDENTITY),
-        );
-        w.apply_batch_ordered(::core::slice::from_mut(&mut cmd))
-            .unwrap();
-        assert_eq!(
-            captures.load(Relaxed),
-            0,
-            "core-only command batch must not re-enter WorldExtension::capture_tier1"
-        );
-    }
 
     #[test]
     fn failed_core_restore_does_not_republish_the_old_epoch() {

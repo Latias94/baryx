@@ -2,8 +2,8 @@
 //! sequence fuzzer with strict Begin/End Contact & Sensor pairing, rollback replay parity,
 //! `BARYXWLD` checkpoints, and clean full teardown.
 
-use std::collections::{BTreeMap, BTreeSet};
-
+use crate::helpers::{HostState, host_digest};
+use baryx::RollbackParticipant;
 use baryx::character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
 use baryx::core::events::{ContactEventKind, StepEvents};
 use baryx::d3::{
@@ -19,6 +19,7 @@ use baryx::vehicle::{
     TrackedVehicleDesc3d, TrackedVehicleInput3d, VehicleController3d, VehicleInput,
     WheelCorrection3d,
 };
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::helpers::{
     SplitMix64, assert_world_all_finite, boat_compound, four_wheel_car_desc, spawn_vehicle_chassis,
@@ -123,6 +124,7 @@ fn random_primitive_shape(rng: &mut SplitMix64) -> Shape3d {
 }
 
 struct SavedStepMeta {
+    host: HostState,
     step_index: u64,
     shadow: FuzzShadow,
     world_digest: [u8; 32],
@@ -130,6 +132,29 @@ struct SavedStepMeta {
 }
 
 fn run_extension_fuzz_seed(seed: u64, ops: usize) {
+    let rebind = |world: &World3d,
+                  car: &mut VehicleController3d,
+                  bike: &mut MotorcycleController3d,
+                  tank: &mut TrackedVehicleController3d| {
+        *car = VehicleController3d::rebind(
+            world,
+            world.constraint_handle(car.constraint_id().raw()).unwrap(),
+            Default::default(),
+        )
+        .unwrap();
+        *bike = MotorcycleController3d::rebind(
+            world,
+            world.constraint_handle(bike.constraint_id().raw()).unwrap(),
+            Default::default(),
+        )
+        .unwrap();
+        *tank = TrackedVehicleController3d::rebind(
+            world,
+            world.constraint_handle(tank.constraint_id().raw()).unwrap(),
+            Default::default(),
+        )
+        .unwrap();
+    };
     let mut rng = SplitMix64(seed);
     let mut world = World3d::new();
 
@@ -162,13 +187,9 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
     buoy.angular_drag = 0.5;
 
     // Permanent extensions registered once up front.
-    let mut character = CharacterVirtual3d::register(
-        &mut world,
-        1,
-        CharacterSettings3d::default(),
-        Vec3::new(-4.0, 0.85, 0.0),
-    )
-    .unwrap();
+    let mut character =
+        CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::new(-4.0, 0.85, 0.0))
+            .unwrap();
     let stand_shape = character.shape_id();
     let crouch_shape = character
         .register_shape(Shape3d::Box(
@@ -212,14 +233,11 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
 
     let rag_asset = RagdollAsset3d::humanoid_preset().unwrap();
     let rag_park = BodyPose3d::new(Vec3::new(12.0, 2.0, 8.0), Quat::IDENTITY);
-    let mut ragdoll =
-        RagdollPool3d::with_extension_id(&mut world, rag_asset.clone(), 2, rag_park, 5).unwrap();
+    let mut ragdoll = RagdollPool3d::new(&mut world, rag_asset.clone(), 2, rag_park).unwrap();
     let local_bind: Vec<Transform3> = rag_asset.bones().iter().map(|b| b.bind_pose).collect();
 
     let sb_asset = SoftBodyAsset3d::cloth_grid(3, 3, 0.3, 0.06, 1e-5, 1e-3).unwrap();
-    let mut softbody = SoftBodyController3d::register(
-        &mut world,
-        6,
+    let mut softbody = SoftBodyController3d::new(
         sb_asset,
         BodyPose3d::new(Vec3::new(2.0, 2.2, 2.0), Quat::IDENTITY),
         SoftBodyConfig3d::default(),
@@ -274,7 +292,7 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
         ragdoll.prepare_step(world, DT).unwrap();
         softbody.prepare_step(world, DT, &InlineScheduler).unwrap();
         world
-            .step_with_options(DT, &InlineScheduler, ragdoll.collision_filter(), None)
+            .step_with_options(DT, &InlineScheduler, &ragdoll.collision_filter(), None)
             .unwrap();
         shadow.apply_events(world.events(), seed, op, phase);
 
@@ -285,10 +303,21 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
             "seed={seed} op={op}: non-finite character"
         );
         for i in 0..4 {
-            assert!(car.wheel_state(i).unwrap().suspension_force.is_finite());
+            assert!(
+                car.wheel_state(world, i)
+                    .unwrap()
+                    .suspension_force
+                    .is_finite()
+            );
         }
-        assert!(bike.telemetry().unwrap().lean_angle.is_finite());
-        assert!(tank.telemetry().unwrap().left.suspension_force.is_finite());
+        assert!(bike.telemetry(world).unwrap().lean_angle.is_finite());
+        assert!(
+            tank.telemetry(world)
+                .unwrap()
+                .left
+                .suspension_force
+                .is_finite()
+        );
         for p in softbody.particle_positions() {
             assert!(
                 p.is_finite(),
@@ -500,7 +529,7 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
                     let (v, w) = world.body_velocity(car_chassis).unwrap();
                     let wc: Vec<_> = (0..4)
                         .map(|i| {
-                            let st = car.wheel_state(i).unwrap();
+                            let st = car.wheel_state(&world, i).unwrap();
                             WheelCorrection3d {
                                 spin_angle: st.spin_angle,
                                 angular_velocity: st.angular_velocity,
@@ -616,6 +645,12 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
                 let delta = Vec3::new(rng.f32_signed(3.0), 0.0, rng.f32_signed(3.0));
                 world.shift_origin(delta).unwrap();
                 shadow.buoyancy.shift_origin(delta).unwrap();
+                character.shift_origin(delta).unwrap();
+                ragdoll.shift_origin(delta).unwrap();
+                softbody.shift_origin(delta).unwrap();
+                car.shift_origin(&mut world, delta).unwrap();
+                bike.shift_origin(&mut world, delta).unwrap();
+                tank.shift_origin(&mut world, delta).unwrap();
                 shadow.origin -= delta;
             }
             // 12: RollbackRing capture using `capture_slot_for_step_with` recycling.
@@ -625,6 +660,7 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
                 world.capture_snapshot(slot);
                 saved_meta.retain(|m| m.step_index < tick);
                 saved_meta.push(SavedStepMeta {
+                    host: HostState::capture::<Vec3>(&[&character, &ragdoll, &softbody]),
                     step_index: tick,
                     shadow: shadow.clone(),
                     world_digest: world.state_digest(DigestMode::ExactInternal).unwrap(),
@@ -646,6 +682,12 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
                     let target_tick = saved_meta[idx].step_index;
                     if let Some(snap) = ring.find_step(target_tick) {
                         world.restore_snapshot(snap).unwrap();
+                        rebind(&world, &mut car, &mut bike, &mut tank);
+                        saved_meta[idx].host.restore::<Vec3>(&mut [
+                            &mut character,
+                            &mut ragdoll,
+                            &mut softbody,
+                        ]);
                         shadow = saved_meta[idx].shadow.clone();
                         assert_eq!(
                             world.state_digest(DigestMode::ExactInternal).unwrap(),
@@ -681,12 +723,19 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
                         let digest_a = (
                             world.state_digest(DigestMode::ExactInternal).unwrap(),
                             softbody.state_digest(),
+                            host_digest::<Vec3>(&[&character, &ragdoll, &softbody]),
                         );
 
                         // Restore again and replay identically.
                         world
                             .restore_snapshot(ring.find_step(target_tick).unwrap())
                             .unwrap();
+                        rebind(&world, &mut car, &mut bike, &mut tank);
+                        saved_meta[idx].host.restore::<Vec3>(&mut [
+                            &mut character,
+                            &mut ragdoll,
+                            &mut softbody,
+                        ]);
                         shadow = saved_shadow_before;
                         for r in 0..2 {
                             do_step(
@@ -710,6 +759,7 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
                         let digest_b = (
                             world.state_digest(DigestMode::ExactInternal).unwrap(),
                             softbody.state_digest(),
+                            host_digest::<Vec3>(&[&character, &ragdoll, &softbody]),
                         );
                         assert_eq!(
                             digest_b, digest_a,
@@ -725,8 +775,6 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
                 let mut bytes = Vec::new();
                 let mut registry = baryx::d3::CustomConstraintRegistry3d::new();
                 car.register_codec(&mut registry).unwrap();
-                bike.register_codec(&mut registry).unwrap();
-                tank.register_codec(&mut registry).unwrap();
                 world
                     .encode_binary_state_with_registry(&mut bytes, &registry)
                     .unwrap();
@@ -738,6 +786,7 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
                     .decode_binary_state_with_registry(&bytes, &registry)
                     .unwrap();
                 let mut reencoded = Vec::new();
+                rebind(&world, &mut car, &mut bike, &mut tank);
                 world
                     .encode_binary_state_with_registry(&mut reencoded, &registry)
                     .unwrap();

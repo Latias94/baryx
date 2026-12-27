@@ -15,10 +15,8 @@ fn curtain() -> SoftBodyAsset3d {
         .unwrap()
 }
 
-fn register(w: &mut World3d, asset: SoftBodyAsset3d, strain: f32) -> SoftBodyController3d {
-    SoftBodyController3d::register(
-        w,
-        7,
+fn controller(asset: SoftBodyAsset3d, strain: f32) -> SoftBodyController3d {
+    SoftBodyController3d::new(
         asset,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -85,8 +83,7 @@ impl DebugDraw3d for Draw<'_> {
 
 #[test]
 fn debug_draw_callbacks_can_query_the_same_controller() {
-    let mut w = World3d::new();
-    let mut s = register(&mut w, curtain(), 0.);
+    let mut s = controller(curtain(), 0.);
     cut(&mut s);
     let mut draw = Draw {
         controller: Some(&s),
@@ -101,7 +98,7 @@ fn debug_draw_callbacks_can_query_the_same_controller() {
 #[test]
 fn geodesic_curtain_detaches_and_rays_and_debug_draw_see_the_hole() {
     let mut w = World3d::new();
-    let mut s = register(&mut w, curtain(), 0.0);
+    let mut s = controller(curtain(), 0.0);
     let mut before = Draw::default();
     s.debug_draw(&mut before);
     let face = s.cast_ray(GAP, -Vec3::Z, 2.).unwrap().unwrap().face_index;
@@ -130,13 +127,10 @@ fn geodesic_curtain_detaches_and_rays_and_debug_draw_see_the_hole() {
 
 #[test]
 fn invalid_cuts_and_strain_are_transactional_and_configuration_is_fingerprinted() {
-    let mut w = World3d::new();
     let pose = BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY);
     for max_edge_strain in [-1., f32::INFINITY, f32::NAN] {
         assert!(
-            SoftBodyController3d::register(
-                &mut w,
-                7,
+            SoftBodyController3d::new(
                 curtain(),
                 pose,
                 SoftBodyConfig3d {
@@ -147,7 +141,7 @@ fn invalid_cuts_and_strain_are_transactional_and_configuration_is_fingerprinted(
             .is_err()
         );
     }
-    let mut s = register(&mut w, curtain(), 0.0);
+    let mut s = controller(curtain(), 0.0);
     let digest = s.state_digest();
     assert!(!s.is_edge_torn(usize::MAX) && !s.is_face_torn(usize::MAX));
     assert_eq!(s.tear_edge(usize::MAX), Err(PhysicsError::InvalidParameter));
@@ -156,11 +150,11 @@ fn invalid_cuts_and_strain_are_transactional_and_configuration_is_fingerprinted(
     }
     assert!(s.tear_in_sphere(Vec3::splat(f32::NAN), 1.).is_err());
     assert_eq!(s.state_digest(), digest);
-    let mut snapshot = World3dSnapshot::default();
-    w.capture_snapshot(&mut snapshot);
-    let mut other = World3d::new();
-    let _other_s = register(&mut other, curtain(), 0.1);
-    assert!(other.restore_snapshot(&snapshot).is_err());
+    let mut bytes = Vec::new();
+    s.capture_state(&mut bytes);
+    let mut other = controller(curtain(), 0.1);
+    assert!(other.validate_state(&bytes).is_err());
+    assert!(other.restore_state(&bytes).is_err());
 }
 
 fn digests(w: &World3d, s: &SoftBodyController3d) -> [[u8; 32]; 2] {
@@ -179,9 +173,11 @@ fn pull(s: &mut SoftBodyController3d) {
 #[test]
 fn restore_then_replay_matches_every_digest_and_event() {
     let mut w = World3d::new();
-    let mut s = register(&mut w, curtain(), 0.15);
+    let mut s = controller(curtain(), 0.15);
     let mut snap = World3dSnapshot::default();
     w.capture_snapshot(&mut snap);
+    let mut saved = Vec::new();
+    s.capture_state(&mut saved);
     let run = |w: &mut World3d, s: &mut SoftBodyController3d| {
         cut(s);
         pull(s);
@@ -196,6 +192,7 @@ fn restore_then_replay_matches_every_digest_and_event() {
     };
     let expected = run(&mut w, &mut s);
     w.restore_snapshot(&snap).unwrap();
+    s.restore_state(&saved).unwrap();
     assert_eq!((s.torn_edge_count(), s.torn_face_count()), (0, 0));
     assert!(s.cast_ray(GAP, -Vec3::Z, 2.).unwrap().is_some());
     assert_eq!(expected, run(&mut w, &mut s));
@@ -204,15 +201,19 @@ fn restore_then_replay_matches_every_digest_and_event() {
 #[test]
 fn baryxwld_mid_tear_preserves_masks_and_continuation() {
     let mut w = World3d::new();
-    let mut s = register(&mut w, curtain(), 0.15);
+    let mut s = controller(curtain(), 0.15);
     cut(&mut s);
     pull(&mut s);
     s.step(&mut w, DT).unwrap();
     let mut bytes = Vec::new();
     w.encode_binary_state(&mut bytes).unwrap();
     let mut other = World3d::new();
-    let mut t = register(&mut other, curtain(), 0.15);
+    let mut t = controller(curtain(), 0.15);
     other.decode_binary_state(&bytes).unwrap();
+    let mut saved = Vec::new();
+    s.capture_state(&mut saved);
+    t.validate_state(&saved).unwrap();
+    t.restore_state(&saved).unwrap();
     assert_eq!(digests(&w, &s), digests(&other, &t));
     for i in 0..s.asset().distance_constraints().len() {
         assert_eq!(s.is_edge_torn(i), t.is_edge_torn(i));
@@ -282,7 +283,7 @@ fn auto_tear_trace_matches_across_simd_and_workers() {
             pool: scheduler,
             max_active_workers: AtomicUsize::new(0),
         };
-        let mut s = register(&mut w, asset.clone(), 0.08);
+        let mut s = controller(asset.clone(), 0.08);
         pull(&mut s);
         let mut trace = Vec::new();
         let mut total = 0;
@@ -338,10 +339,7 @@ fn zero_radius_cut_preserves_sub_f32_offsets_at_far_origin() {
         vec![],
     )
     .unwrap();
-    let mut w = World3dF64::new();
-    let mut s = SoftBodyController3dF64::register(
-        &mut w,
-        1,
+    let mut s = SoftBodyController3dF64::new(
         asset,
         BodyPose3d::new(origin, Quat::IDENTITY),
         Default::default(),
@@ -357,10 +355,7 @@ fn zero_radius_cut_preserves_sub_f32_offsets_at_far_origin() {
 #[test]
 fn far_origin_sphere_cuts_only_the_two_crossed_diagonals() {
     let origin = DVec3::new(1e10, -1e10, 1e10);
-    let mut w = World3dF64::new();
-    let mut s = SoftBodyController3dF64::register(
-        &mut w,
-        1,
+    let mut s = SoftBodyController3dF64::new(
         curtain(),
         BodyPose3d::new(origin, Quat::IDENTITY),
         Default::default(),
@@ -397,9 +392,7 @@ fn steady_state_tear_allocations() {
     }
     let mut w = World3d::new();
     w.reserve_rollback_capacity(8, 8, 16, 12).unwrap();
-    let mut s = SoftBodyController3d::register(
-        &mut w,
-        7,
+    let mut s = SoftBodyController3d::new(
         curtain(),
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -412,16 +405,23 @@ fn steady_state_tear_allocations() {
     let mut start = World3dSnapshot::default();
     let mut torn = World3dSnapshot::default();
     w.capture_snapshot(&mut start);
+    let mut initial = Vec::new();
+    let mut ripped = Vec::new();
+    s.capture_state(&mut initial);
     let mut cycle = || {
         w.restore_snapshot(&start).unwrap();
+        s.restore_state(&initial).unwrap();
         cut(&mut s);
         pull(&mut s);
         s.prepare_step(&mut w, DT, &InlineScheduler).unwrap();
         assert!(!s.tear_events().is_empty());
         w.step(DT).unwrap();
         w.capture_snapshot(&mut torn);
+        ripped.clear();
+        s.capture_state(&mut ripped);
         s.step(&mut w, DT).unwrap();
         w.restore_snapshot(&torn).unwrap();
+        s.restore_state(&ripped).unwrap();
         s.cast_ray(GAP, -Vec3::Z, 2.).unwrap();
         let mut draw = Draw {
             controller: Some(&s),

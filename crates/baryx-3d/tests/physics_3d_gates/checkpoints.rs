@@ -23,14 +23,21 @@ fn failed_noop_transaction_preserves_pair_budget_validation() {
 }
 
 struct Counter(Arc<AtomicU32>);
-impl WorldExtension for Counter {
-    fn extension_id(&self) -> u32 {
-        42
+impl RollbackParticipant<Vec3> for Counter {
+    fn shift_origin(&mut self, _: Vec3) -> Result<(), PhysicsError> {
+        Ok(())
     }
-    fn capture_tier1(&self, out: &mut Vec<u8>) {
+    fn validate_state(&self, b: &[u8]) -> Result<(), PhysicsError> {
+        if b.len() == 4 {
+            Ok(())
+        } else {
+            Err(PhysicsError::InvalidHandle)
+        }
+    }
+    fn capture_state(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.0.load(Ordering::Relaxed).to_le_bytes());
     }
-    fn restore_tier1(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
+    fn restore_state(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
         self.0.store(
             u32::from_le_bytes(bytes.try_into().map_err(|_| PhysicsError::InvalidHandle)?),
             Ordering::Relaxed,
@@ -42,11 +49,12 @@ impl WorldExtension for Counter {
     }
 }
 #[test]
-fn pending_generation_and_extension_restore() {
+fn pending_generation_and_participant_restore() {
     let mut w = World3d::new();
     let n = Arc::new(AtomicU32::new(8));
-    w.register_extension(Box::new(Counter(n.clone()))).unwrap();
-    assert!(w.register_extension(Box::new(Counter(n.clone()))).is_err());
+    let mut participant = Counter(n.clone());
+    let mut host = Vec::new();
+    participant.capture_state(&mut host);
     floor(&mut w);
     let (b, old) = add(&mut w, BodyDesc3d::dynamic_at(Vec3::Y * 0.5), unit());
     tick(&mut w, 1);
@@ -57,9 +65,14 @@ fn pending_generation_and_extension_restore() {
     w.capture_snapshot(&mut snap);
     let before = digest(&w);
     n.store(11, Ordering::Relaxed);
-    assert_ne!(digest(&w), before);
+    assert_eq!(digest(&w), before);
+    let mut changed = Vec::new();
+    participant.capture_state(&mut changed);
+    assert_ne!(host, changed);
+    participant.validate_state(&host).unwrap();
     tick(&mut w, 1);
     w.restore_snapshot(&snap).unwrap();
+    participant.restore_state(&host).unwrap();
     assert_eq!(n.load(Ordering::Relaxed), 8);
     assert_eq!(digest(&w), before);
     tick(&mut w, 1);
@@ -257,16 +270,23 @@ fn capacity_failures_are_typed() {
 }
 
 #[test]
-fn second_extension_failure_restores_both() {
+fn second_participant_failure_restores_both() {
     struct Reject(u32, Arc<AtomicU32>);
-    impl WorldExtension for Reject {
-        fn extension_id(&self) -> u32 {
-            self.0
+    impl RollbackParticipant<Vec3> for Reject {
+        fn shift_origin(&mut self, _: Vec3) -> Result<(), PhysicsError> {
+            Ok(())
         }
-        fn capture_tier1(&self, out: &mut Vec<u8>) {
+        fn validate_state(&self, b: &[u8]) -> Result<(), PhysicsError> {
+            if b.len() == 1 {
+                Ok(())
+            } else {
+                Err(PhysicsError::InvalidParameter)
+            }
+        }
+        fn capture_state(&self, out: &mut Vec<u8>) {
             out.push(self.1.load(Ordering::Relaxed) as u8);
         }
-        fn restore_tier1(&mut self, data: &[u8]) -> Result<(), PhysicsError> {
+        fn restore_state(&mut self, data: &[u8]) -> Result<(), PhysicsError> {
             self.1.store(data[0] as u32, Ordering::Relaxed);
             if self.0 == 2 && data[0] == 1 {
                 Err(PhysicsError::InvalidParameter)
@@ -281,18 +301,34 @@ fn second_extension_failure_restores_both() {
     let mut w = World3d::new();
     let a = Arc::new(AtomicU32::new(1));
     let b = Arc::new(AtomicU32::new(1));
-    for (id, v) in [(1, &a), (2, &b)] {
-        w.register_extension(Box::new(Reject(id, v.clone())))
-            .unwrap();
-    }
+    let mut participants = [Reject(1, a.clone()), Reject(2, b.clone())];
+    let saved = participants.each_ref().map(|p| {
+        let mut b = Vec::new();
+        p.capture_state(&mut b);
+        b
+    });
     let mut snap = World3dSnapshot::default();
     w.capture_snapshot(&mut snap);
     a.store(2, Ordering::Relaxed);
     b.store(3, Ordering::Relaxed);
     let before = digest(&w);
+    let undo = participants.each_ref().map(|p| {
+        let mut b = Vec::new();
+        p.capture_state(&mut b);
+        b
+    });
+    let result = participants
+        .iter_mut()
+        .zip(saved)
+        .try_for_each(|(p, b)| p.restore_state(&b));
+    assert_eq!(result, Err(PhysicsError::InvalidParameter));
+    for (p, b) in participants.iter_mut().zip(undo).rev() {
+        p.restore_state(&b).unwrap();
+    }
     assert_eq!(
-        w.restore_snapshot(&snap),
-        Err(PhysicsError::InvalidParameter)
+        (a.load(Ordering::Relaxed), b.load(Ordering::Relaxed)),
+        (2, 3)
     );
+    w.restore_snapshot(&snap).unwrap();
     assert_eq!(before, digest(&w));
 }

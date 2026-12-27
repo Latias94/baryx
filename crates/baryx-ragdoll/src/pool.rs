@@ -16,7 +16,6 @@ use crate::math::{Res, check, finite, read_poses, sample_velocity, timestep, tra
 use crate::state::{ControlStorage, PoolState, SlotState};
 use crate::{RagdollAsset3d, RagdollCollisionFilter, RagdollJointLimits3d, RagdollMode};
 
-const DEFAULT_EXTENSION_ID: u32 = u32::from_le_bytes(*b"RAG3");
 const RAGDOLL_IGNORED_PAIRS_LAYER: u8 = 1;
 
 /// Stable body and joint handles belonging to a single pool slot.
@@ -333,17 +332,6 @@ impl<P: WorldPos3> RagdollPool3d<P> {
         capacity: usize,
         origin: BodyPose3d<P>,
     ) -> Res<Self> {
-        Self::with_extension_id(world, asset, capacity, origin, DEFAULT_EXTENSION_ID)
-    }
-
-    /// Creates a pool with a host-assigned extension ID, allowing several assets in one world.
-    pub fn with_extension_id(
-        world: &mut World3dCore<P>,
-        asset: RagdollAsset3d,
-        capacity: usize,
-        origin: BodyPose3d<P>,
-        extension_id: u32,
-    ) -> Res<Self> {
         let bone_count = asset.bones().len();
         let body_count = capacity
             .checked_mul(bone_count)
@@ -381,12 +369,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                 }
                 instances.push(instance);
             }
-            let mut hash = CanonicalHasher::new("baryx.ragdoll.pool.v1");
-            hash.push_u32(extension_id);
-            for &word in topology_digest(&asset, &instances)?.as_chunks::<4>().0 {
-                hash.push_u32(u32::from_le_bytes(word));
-            }
-            Ok(hash.finalize())
+            topology_digest(&asset, &instances)
         })?;
         body_index.sort_unstable_by_key(|entry| entry.0.index);
         let state = PoolState {

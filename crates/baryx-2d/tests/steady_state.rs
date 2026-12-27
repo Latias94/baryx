@@ -15,38 +15,25 @@ use baryx_2d::{
 #[global_allocator]
 static COUNTER: CountingSystem = CountingSystem::new();
 #[derive(Clone)]
-struct Block([BodyId; 1]);
-impl WorldExtension for Block {
-    fn extension_id(&self) -> u32 {
-        1
-    }
-    fn capture_tier1(&self, b: &mut Vec<u8>) {
-        b.extend_from_slice(&self.0[0].raw().to_le_bytes())
-    }
-    fn restore_tier1(&mut self, b: &[u8]) -> Result<(), PhysicsError> {
-        assert_eq!(b, self.0[0].raw().to_le_bytes());
-        Ok(())
-    }
-    fn encode_deterministic(&self, h: &mut CanonicalHasher) {
-        h.push_u64(self.0[0].raw())
-    }
-}
+struct Block([BodyId; 1], Vec2);
 impl UserConstraint for Block {
     fn bodies(&self) -> &[BodyId] {
         &self.0
     }
-}
-impl UserConstraint2d for Block {
-    fn prepare_rows(
-        &mut self,
-        ctx: &mut ConstraintStageContext<'_>,
-        bodies: &[SolverBody2d],
-        terms: &mut [Jacobian2d],
-    ) {
-        assert_eq!(bodies[0].id, terms[0].body);
+    fn prepare_step(&mut self, ctx: &mut ConstraintStageContext<'_>) {
         ctx.rows_mut()[0].softness = baryx_2d::core::solver_sets::Softness::RIGID;
         ctx.rows_mut()[0].min_impulse = -1.;
         ctx.rows_mut()[0].max_impulse = 1.;
+    }
+}
+impl UserConstraint2d for Block {
+    fn jacobian(&self, _: usize, _: BodyId) -> (Vec2, f32) {
+        (self.1, 0.)
+    }
+    fn encode_deterministic(&self, h: &mut CanonicalHasher) -> Result<(), PhysicsError> {
+        h.push_u32(self.1.x.to_bits());
+        h.push_u32(self.1.y.to_bits());
+        Ok(())
     }
 }
 #[test]
@@ -83,7 +70,7 @@ fn warmed_passage_queries_extensions_and_rollback_do_not_allocate() {
     );
     w.attach_shape(b, ShapeDesc2d::new(ball.clone())).unwrap();
     w.request_drop_through(b, s).unwrap();
-    w.register_user_constraint(Block([b]), 1, 0).unwrap();
+    w.add_custom_constraint(Block([b], Vec2::X)).unwrap();
     let mut snap = World2dSnapshot::default();
     let mut collector = InternalEdgeRemovingCollector2d::new();
     let mut contacts = Vec::new();
@@ -149,18 +136,7 @@ fn alternating_schema_capture_does_not_allocate() {
             ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
         )
         .unwrap();
-        w.register_solved_rows(
-            Block([b]),
-            1,
-            0,
-            &[Jacobian2d {
-                body: b,
-                row: 0,
-                linear: axis,
-                angular: 0.,
-            }],
-        )
-        .unwrap();
+        w.add_custom_constraint(Block([b], axis)).unwrap();
         w
     };
     let mut a = make(Vec2::X);

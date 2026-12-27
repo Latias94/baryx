@@ -303,6 +303,27 @@ struct SoakExtensions {
 
 #[cfg(feature = "extensions")]
 impl SoakExtensions {
+    fn capture(&self, bytes: &mut [Vec<u8>; 3]) {
+        for b in bytes.iter_mut() {
+            b.clear();
+        }
+        self.character.capture_state(&mut bytes[0]);
+        self.ragdoll_pool.capture_state(&mut bytes[1]);
+        self.softbody.capture_state(&mut bytes[2]);
+    }
+    fn restore(&mut self, bytes: &[Vec<u8>; 3]) {
+        self.character.restore_state(&bytes[0]).unwrap();
+        self.ragdoll_pool.restore_state(&bytes[1]).unwrap();
+        self.softbody.restore_state(&bytes[2]).unwrap();
+    }
+    fn digest(&self) -> [u8; 32] {
+        let mut h = baryx::foundation::hash::CanonicalHasher::new("baryx.bench.soak");
+        self.character.encode_deterministic(&mut h);
+        self.ragdoll_pool.encode_deterministic(&mut h);
+        self.softbody.encode_deterministic(&mut h);
+        h.finalize()
+    }
+
     fn setup(w: &mut World3d) -> Self {
         // 1. Active vehicle driving a closed 14m-radius circular loop around (70, 0, 0).
         let mut chassis_shape = cube(Vec3::new(0.8, 0.2, 1.45));
@@ -341,13 +362,9 @@ impl SoakExtensions {
         }
 
         // 2. Active CharacterVirtual3d patrolling X in [-8, 8] at Z = 26, pushing crates.
-        let character = CharacterVirtual3d::register(
-            w,
-            102,
-            CharacterSettings3d::default(),
-            Vec3::new(-6.0, 0.9, 26.0),
-        )
-        .unwrap();
+        let character =
+            CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::new(-6.0, 0.9, 26.0))
+                .unwrap();
         let mut character_crates = Vec::new();
         for x in [-2.0f32, 2.0] {
             let p = Vec3::new(x, 0.4, 26.0);
@@ -366,8 +383,7 @@ impl SoakExtensions {
             Vec3::new(24.0, 1.35, 26.0),
             Quat::from_axis_angle(Vec3::X, 0.18),
         );
-        let mut ragdoll_pool =
-            RagdollPool3d::with_extension_id(w, ragdoll_asset.clone(), 1, origin, 103).unwrap();
+        let mut ragdoll_pool = RagdollPool3d::new(w, ragdoll_asset.clone(), 1, origin).unwrap();
         let mut ragdoll_poses = vec![origin; ragdoll_asset.bones().len()];
         ragdoll_asset
             .write_bind_poses(origin, &mut ragdoll_poses)
@@ -419,8 +435,7 @@ impl SoakExtensions {
             restitution: 0.2,
             ..Default::default()
         };
-        let mut softbody =
-            SoftBodyController3d::register(w, 104, soft_asset, soft_pose, soft_cfg).unwrap();
+        let mut softbody = SoftBodyController3d::new(soft_asset, soft_pose, soft_cfg).unwrap();
         let initial_particles = softbody.particle_positions().to_vec();
         for (k, &p) in initial_particles.iter().enumerate() {
             let row = k / 7;
@@ -525,7 +540,7 @@ impl SoakExtensions {
         self.softbody.prepare_step(w, DT, &InlineScheduler).unwrap();
 
         // Single unified world step with ragdoll self-collision filter.
-        w.step_with_filter(DT, &InlineScheduler, self.ragdoll_pool.collision_filter())
+        w.step_with_filter(DT, &InlineScheduler, &self.ragdoll_pool.collision_filter())
             .unwrap();
     }
 
@@ -762,6 +777,8 @@ pub fn run_soak(ticks: usize, mode: SimdMode) -> SoakReport {
     // Zone 4: Active extensions (Vehicle, Character, Ragdoll, SoftBody).
     #[cfg(feature = "extensions")]
     let mut ext = SoakExtensions::setup(&mut w3);
+    #[cfg(feature = "extensions")]
+    let mut host = Default::default();
 
     // Pre-reserve rollback & CoW page pools with generous headroom so steady-state
     // step / sleep-transition / snapshot / restore windows recycle from pools with 0 allocs.
@@ -1040,6 +1057,13 @@ pub fn run_soak(ticks: usize, mode: SimdMode) -> SoakReport {
             let d2 = shift_cycle_2d[shift_idx % shift_cycle_2d.len()];
             shift_idx += 1;
             w3.shift_origin(d3).unwrap();
+            #[cfg(feature = "extensions")]
+            {
+                ext.character.shift_origin(d3).unwrap();
+                ext.ragdoll_pool.shift_origin(d3).unwrap();
+                ext.vehicle.shift_origin(&mut w3, d3).unwrap();
+                ext.softbody.shift_origin(d3).unwrap();
+            }
             w2.shift_origin(d2).unwrap();
             origin_offset_3d += d3;
             origin_offset_2d += d2;
@@ -1073,7 +1097,10 @@ pub fn run_soak(ticks: usize, mode: SimdMode) -> SoakReport {
             w2.capture_snapshot(&mut snap_2d);
             // Save character patrol sign (host-side AI input outside physics).
             #[cfg(feature = "extensions")]
-            let saved_dir = ext.character_dir;
+            let saved_dir = {
+                ext.capture(&mut host);
+                ext.character_dir
+            };
 
             for _ in 0..2 {
                 step_both(
@@ -1085,6 +1112,8 @@ pub fn run_soak(ticks: usize, mode: SimdMode) -> SoakReport {
                 );
             }
             let d3_first = digest(&w3);
+            #[cfg(feature = "extensions")]
+            let d3_first = (d3_first, ext.digest());
             let d2_first = w2.canonical_digest(DigestMode::ExactInternal).unwrap();
 
             w3.restore_snapshot(ring_3d.find_step(cap_tick).unwrap())
@@ -1093,6 +1122,7 @@ pub fn run_soak(ticks: usize, mode: SimdMode) -> SoakReport {
             #[cfg(feature = "extensions")]
             {
                 ext.character_dir = saved_dir;
+                ext.restore(&host);
             }
 
             for _ in 0..2 {
@@ -1105,6 +1135,8 @@ pub fn run_soak(ticks: usize, mode: SimdMode) -> SoakReport {
                 );
             }
             let d3_second = digest(&w3);
+            #[cfg(feature = "extensions")]
+            let d3_second = (d3_second, ext.digest());
             let d2_second = w2.canonical_digest(DigestMode::ExactInternal).unwrap();
             if d3_first != d3_second || d2_first != d2_second {
                 rollback_mismatches += 1;
@@ -1196,6 +1228,8 @@ pub fn run_soak(ticks: usize, mode: SimdMode) -> SoakReport {
             // topology/churn mutation increased active pairs, then measure strictly pure
             // step / snapshot / restore / raycast work.
             w3.capture_snapshot(&mut audit_snap_3d);
+            #[cfg(feature = "extensions")]
+            ext.capture(&mut host);
             w2.capture_snapshot(&mut snap_2d);
             let mut hits_3d = 0usize;
             let mut hits_2d = 0usize;
@@ -1215,6 +1249,11 @@ pub fn run_soak(ticks: usize, mode: SimdMode) -> SoakReport {
             // Pure snapshot capture + restore cycle on both worlds.
             w3.capture_snapshot(&mut audit_snap_3d);
             w3.restore_snapshot(&audit_snap_3d).unwrap();
+            #[cfg(feature = "extensions")]
+            {
+                ext.capture(&mut host);
+                ext.restore(&host);
+            }
             w2.capture_snapshot(&mut snap_2d);
             w2.restore_snapshot(&snap_2d).unwrap();
 

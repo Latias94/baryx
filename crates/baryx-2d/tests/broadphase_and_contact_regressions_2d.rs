@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use baryx_2d::{
     core::{
-        extension::{ConstraintStageContext, UserConstraint, WorldExtension},
+        extension::{ConstraintStageContext, UserConstraint},
         graph::SolverOwner,
         solver_sets::Softness,
     },
@@ -69,7 +69,7 @@ impl UserConstraint for SimplePushCustom {
     }
 }
 
-impl CustomConstraint2d for SimplePushCustom {
+impl UserConstraint2d for SimplePushCustom {
     fn prevents_sleep(&self) -> bool {
         self.force_y != 0.0
     }
@@ -158,36 +158,27 @@ impl UserConstraintCodec2d for SimplePushCodec {
 }
 
 #[derive(Clone)]
-struct TimedWakeExtension {
+struct TimedWake {
     ids: Vec<BodyId>,
     wake_step: u64,
     ticks: u32,
-    ext_id: u32,
 }
 
-impl WorldExtension for TimedWakeExtension {
-    fn extension_id(&self) -> u32 {
-        self.ext_id
+impl UserConstraint2d for TimedWake {
+    fn prevents_sleep(&self) -> bool {
+        false
     }
-
-    fn capture_tier1(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.ticks.to_le_bytes());
+    fn jacobian(&self, _: usize, id: BodyId) -> (Vec2, f32) {
+        (if self.ids[0] == id { -Vec2::X } else { Vec2::X }, 0.)
     }
-
-    fn restore_tier1(&mut self, data: &[u8]) -> Result<(), PhysicsError> {
-        if data.len() != 4 {
-            return Err(PhysicsError::BinaryMalformed);
-        }
-        self.ticks = u32::from_le_bytes(data.try_into().unwrap());
+    fn encode_deterministic(&self, h: &mut CanonicalHasher) -> Result<(), PhysicsError> {
+        h.push_u32(self.ticks);
+        h.push_u64(self.wake_step);
         Ok(())
     }
-
-    fn encode_deterministic(&self, h: &mut CanonicalHasher) {
-        h.push_u32(self.ticks);
-    }
 }
 
-impl UserConstraint for TimedWakeExtension {
+impl UserConstraint for TimedWake {
     fn bodies(&self) -> &[BodyId] {
         &self.ids
     }
@@ -245,7 +236,7 @@ impl UserConstraint for QuarantineTriggerCustom {
     }
 }
 
-impl CustomConstraint2d for QuarantineTriggerCustom {
+impl UserConstraint2d for QuarantineTriggerCustom {
     fn jacobian(&self, _row: usize, body: BodyId) -> (Vec2, f32) {
         if body == self.bodies[0] {
             (Vec2::X, 0.0)
@@ -295,7 +286,7 @@ fn w2_01_pull_step_raii_progress_drop_rollback_split_and_f64_parity() {
         ))
         .unwrap();
     let _cid = w
-        .register_custom_constraint(SimplePushCustom {
+        .add_custom_constraint(SimplePushCustom {
             bodies: [b],
             support: None,
             force_y: 1.0,
@@ -494,32 +485,14 @@ fn w2_01_pull_step_matches_step_on_timed_wake_quarantine_retry_and_error_rollbac
             .create_body(BodyDesc2d::dynamic_at(Vec2::new(3.0, 0.5)))
             .unwrap();
         w.attach_shape(b, box_desc(0.5, 0.5)).unwrap();
-        w.register_constraint_rows(
-            TimedWakeExtension {
+        let key = w
+            .add_custom_constraint(TimedWake {
                 ids: vec![a, b],
                 wake_step: 91,
                 ticks: 0,
-                ext_id: 7001,
-            },
-            1,
-            0,
-            &[
-                Jacobian2d {
-                    row: 0,
-                    body: a,
-                    linear: -Vec2::X,
-                    angular: 0.0,
-                },
-                Jacobian2d {
-                    row: 0,
-                    body: b,
-                    linear: Vec2::X,
-                    angular: 0.0,
-                },
-            ],
-        )
-        .unwrap();
-        (w, a, b)
+            })
+            .unwrap();
+        (w, a, key)
     };
 
     let (mut ref_w, ref_a, _ref_b) = make_timed_world();
@@ -531,6 +504,8 @@ fn w2_01_pull_step_matches_step_on_timed_wake_quarantine_retry_and_error_rollbac
     assert!(!ref_w.is_body_awake(ref_a).unwrap());
     assert!(!pull_w.is_body_awake(pull_a).unwrap());
 
+    ref_w.custom_constraint_mut::<TimedWake>(_ref_b).unwrap();
+    pull_w.custom_constraint_mut::<TimedWake>(_pull_b).unwrap();
     for _ in 91..=96 {
         ref_w.step_default(DT).unwrap();
         step_pull(&mut pull_w, DT, 1).unwrap();
@@ -560,7 +535,7 @@ fn w2_01_pull_step_matches_step_on_timed_wake_quarantine_retry_and_error_rollbac
             .create_body(BodyDesc2d::dynamic_at(Vec2::new(3.0, 0.0)))
             .unwrap();
         w.attach_shape(b, circle_desc(0.5)).unwrap();
-        w.register_custom_constraint(QuarantineTriggerCustom {
+        w.add_custom_constraint(QuarantineTriggerCustom {
             bodies: [a, b],
             explode_step: 1,
             fail_with_nan_row: fail_nan,
@@ -625,7 +600,7 @@ fn w2_02_step_trial_does_not_resurrect_removed_custom_constraint() {
 
     // Register a custom constraint and step so `self.trial.custom` caches `id0`.
     let id0 = w
-        .register_custom_constraint(SimplePushCustom {
+        .add_custom_constraint(SimplePushCustom {
             bodies: [b],
             support: None,
             force_y: 2.0,
@@ -647,7 +622,7 @@ fn w2_02_step_trial_does_not_resurrect_removed_custom_constraint() {
         "removed custom constraint was resurrected by StepTrial abort"
     );
     let id1 = w
-        .register_custom_constraint(SimplePushCustom {
+        .add_custom_constraint(SimplePushCustom {
             bodies: [b],
             support: None,
             force_y: 0.0,
@@ -680,7 +655,7 @@ fn w2_03_v04_binary_codec_preserves_custom_next_supports_and_combiners() {
     let mut w = World2d::new();
     let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::Y)).unwrap();
     let id0 = w
-        .register_custom_constraint(SimplePushCustom {
+        .add_custom_constraint(SimplePushCustom {
             bodies: [b],
             support: None,
             force_y: 0.0,
@@ -715,7 +690,7 @@ fn w2_03_v04_binary_codec_preserves_custom_next_supports_and_combiners() {
         decoded.canonical_digest(DigestMode::ExactInternal).unwrap()
     );
     let next_id = decoded
-        .register_custom_constraint(SimplePushCustom {
+        .add_custom_constraint(SimplePushCustom {
             bodies: [b],
             support: None,
             force_y: 0.0,
@@ -726,7 +701,7 @@ fn w2_03_v04_binary_codec_preserves_custom_next_supports_and_combiners() {
         "deleted custom constraint next ID was lost across binary decode: id0={id0:?}, next_id={next_id:?}"
     );
     let orig_next_id = w
-        .register_custom_constraint(SimplePushCustom {
+        .add_custom_constraint(SimplePushCustom {
             bodies: [b],
             support: None,
             force_y: 0.0,
@@ -750,7 +725,7 @@ fn w2_03_v04_binary_codec_preserves_custom_next_supports_and_combiners() {
         .create_body(BodyDesc2d::dynamic_at(Vec2::new(5.0, 0.0)))
         .unwrap();
     ws.attach_shape(sup, circle_desc(0.4)).unwrap();
-    ws.register_custom_constraint(SimplePushCustom {
+    ws.add_custom_constraint(SimplePushCustom {
         bodies: [a],
         support: Some(sup),
         force_y: 0.0,
@@ -1273,7 +1248,7 @@ fn w2_05_joints_spring_clamp_zero_hertz_distance_fallback_wheel_motor_and_breaka
 }
 
 // ============================================================================
-// Finding 6 [P1/P2]: CustomConstraint2d ground-last order, impulse clamp &
+// Finding 6 [P1/P2]: UserConstraint2d ground-last order, impulse clamp &
 // zero effective_mass, transitive wake closure, disabled endpoint, stationary kinematic
 // ============================================================================
 
@@ -1308,7 +1283,7 @@ impl UserConstraint for DownwardPairPush {
     }
 }
 
-impl CustomConstraint2d for DownwardPairPush {
+impl UserConstraint2d for DownwardPairPush {
     fn jacobian(&self, _row: usize, body: BodyId) -> (Vec2, f32) {
         if body == self.bodies[0] {
             (-Vec2::Y, 0.0)
@@ -1367,7 +1342,7 @@ impl UserConstraint for ClampAndZeroMassCustom {
     }
 }
 
-impl CustomConstraint2d for ClampAndZeroMassCustom {
+impl UserConstraint2d for ClampAndZeroMassCustom {
     fn row_count(&self) -> usize {
         2
     }
@@ -1422,7 +1397,7 @@ impl UserConstraint for PairLinkCustom {
     }
 }
 
-impl CustomConstraint2d for PairLinkCustom {
+impl UserConstraint2d for PairLinkCustom {
     fn prevents_sleep(&self) -> bool {
         self.push_x != 0.0
     }
@@ -1465,7 +1440,7 @@ fn w2_06_custom_constraint_ground_last_clamp_transitive_wake_disabled_and_kinema
             .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 3.0)))
             .unwrap();
         w.attach_shape(upper, box_desc(0.5, 0.5)).unwrap();
-        w.register_custom_constraint(DownwardPairPush {
+        w.add_custom_constraint(DownwardPairPush {
             bodies: [lower, upper],
         })
         .unwrap();
@@ -1488,7 +1463,7 @@ fn w2_06_custom_constraint_ground_last_clamp_transitive_wake_disabled_and_kinema
         let mut w = World2d::try_with_config(Vec2::ZERO, cfg).unwrap();
         let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
         w.attach_shape(b, box_desc(0.5, 0.5)).unwrap(); // area = 1.0 => mass = 1.0
-        w.register_custom_constraint(ClampAndZeroMassCustom { bodies: [b] })
+        w.add_custom_constraint(ClampAndZeroMassCustom { bodies: [b] })
             .unwrap();
         w.step_default(DT).unwrap();
         let (v, _) = w.body_velocity(b).unwrap();
@@ -1527,13 +1502,13 @@ fn w2_06_custom_constraint_ground_last_clamp_transitive_wake_disabled_and_kinema
             w.attach_shape(body, circle_desc(0.4)).unwrap();
         }
         // Register B->C BEFORE A->B to guarantee fixed-point closure is order-independent.
-        w.register_custom_constraint(SimplePushCustom {
+        w.add_custom_constraint(SimplePushCustom {
             bodies: [b],
             support: Some(c),
             force_y: 0.0,
         })
         .unwrap();
-        w.register_custom_constraint(SimplePushCustom {
+        w.add_custom_constraint(SimplePushCustom {
             bodies: [a],
             support: Some(b),
             force_y: 0.0,
@@ -1567,7 +1542,7 @@ fn w2_06_custom_constraint_ground_last_clamp_transitive_wake_disabled_and_kinema
             .unwrap();
         w.attach_shape(a, box_desc(0.5, 0.5)).unwrap();
         w.attach_shape(b, box_desc(0.5, 0.5)).unwrap();
-        w.register_custom_constraint(PairLinkCustom {
+        w.add_custom_constraint(PairLinkCustom {
             bodies: [a, b],
             body0_is_dynamic: true,
             push_x: 5.0,
@@ -1599,7 +1574,7 @@ fn w2_06_custom_constraint_ground_last_clamp_transitive_wake_disabled_and_kinema
             })
             .unwrap();
         w.attach_shape(dyn_b, box_desc(0.5, 0.5)).unwrap();
-        w.register_custom_constraint(PairLinkCustom {
+        w.add_custom_constraint(PairLinkCustom {
             bodies: [kin, dyn_b],
             body0_is_dynamic: false,
             push_x: 0.0,
@@ -2013,44 +1988,29 @@ fn phase_i1_2d_3d_symmetry_mobility_shift_origin_debug_draw_and_reexports() {
     let _: baryx_2d::UserConstraintId = baryx_2d::core::UserConstraintId::from_raw(7);
 
     // 2. World2d::shift_origin auto-syncs queries; World2d::body_mobility_world matches
-    // inverse_mass_at_point; debug_draw_relative_to / _in_bounds & unregister_extension work.
+    // inverse_mass_at_point; debug_draw_relative_to / _in_bounds & remove_custom_constraint work.
     #[derive(Clone)]
-    struct ShiftCounterExt {
-        id: u32,
-        shifts: Arc<AtomicUsize>,
+    struct ShiftCounter([BodyId; 1], u32);
+    impl UserConstraint for ShiftCounter {
+        fn bodies(&self) -> &[BodyId] {
+            &self.0
+        }
     }
-    impl WorldExtension for ShiftCounterExt {
-        fn extension_id(&self) -> u32 {
-            self.id
+    impl UserConstraint2d for ShiftCounter {
+        fn jacobian(&self, _: usize, _: BodyId) -> (Vec2, f32) {
+            (Vec2::X, 0.)
         }
-        fn capture_tier1(&self, out: &mut Vec<u8>) {
-            out.extend_from_slice(&(self.shifts.load(Ordering::Relaxed) as u64).to_le_bytes());
-        }
-        fn restore_tier1(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
-            let v = u64::from_le_bytes(
-                bytes
-                    .try_into()
-                    .map_err(|_| PhysicsError::InvalidParameter)?,
-            );
-            self.shifts.store(v as usize, Ordering::Relaxed);
+        fn shift_origin(&mut self, _: Vec2) -> Result<(), PhysicsError> {
+            self.1 += 1;
             Ok(())
         }
-        fn encode_deterministic(&self, h: &mut CanonicalHasher) {
-            h.push_u64(self.shifts.load(Ordering::Relaxed) as u64);
-        }
-        fn on_shift_origin_2d(&mut self, _delta: Vec2) -> Result<(), PhysicsError> {
-            self.shifts.fetch_add(1, Ordering::Relaxed);
+        fn encode_deterministic(&self, h: &mut CanonicalHasher) -> Result<(), PhysicsError> {
+            h.push_u32(self.1);
             Ok(())
         }
     }
 
     let mut w = World2d::new();
-    let shifts_2d = Arc::new(AtomicUsize::new(0));
-    w.register_extension(ShiftCounterExt {
-        id: 9001,
-        shifts: Arc::clone(&shifts_2d),
-    })
-    .unwrap();
     let dyn_b = w
         .create_body(BodyDesc2d::dynamic_at(Vec2::new(10.0, 2.0)))
         .unwrap();
@@ -2059,9 +2019,9 @@ fn phase_i1_2d_3d_symmetry_mobility_shift_origin_debug_draw_and_reexports() {
     let shape_id = w.attach_shape(dyn_b, off_shape).unwrap();
     let static_b = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
 
-    // Verify shift_origin automatically syncs queries AND invokes extension shift callback.
+    let key = w.add_custom_constraint(ShiftCounter([dyn_b], 0)).unwrap();
     w.shift_origin(Vec2::new(4.0, 1.0)).unwrap();
-    assert_eq!(shifts_2d.load(Ordering::Relaxed), 1);
+    assert_eq!(w.custom_constraint::<ShiftCounter>(key).unwrap().1, 1);
     let ray = Ray2d {
         origin: Vec2::new(4.0, 0.85),
         dir: Vec2::X,
@@ -2126,29 +2086,23 @@ fn phase_i1_2d_3d_symmetry_mobility_shift_origin_debug_draw_and_reexports() {
     );
     assert!(culled.points.is_empty() && culled.lines == 0);
 
-    // Verify unregister_extension removes the extension and rejects double removal.
-    assert!(w.extension::<ShiftCounterExt>(9001).is_some());
-    w.unregister_extension(9001).unwrap();
-    assert!(w.extension::<ShiftCounterExt>(9001).is_none());
+    // Verify remove_custom_constraint removes the extension and rejects double removal.
+    assert!(w.custom_constraint::<ShiftCounter>(key).is_some());
+    w.remove_custom_constraint(key).unwrap();
+    assert!(w.custom_constraint::<ShiftCounter>(key).is_none());
     assert_eq!(
-        w.unregister_extension(9001),
+        w.remove_custom_constraint(key),
         Err(PhysicsError::InvalidHandle)
     );
 
     // 3. World2dF64 forwarded mutators, visit_bodies_f64, body_mobility_world,
-    // unregister_extension, and set_origin/shift_origin NOT firing on_shift_origin_2d.
+    // remove_custom_constraint, and set_origin/shift_origin NOT firing constraint rebasing.
     #[cfg(feature = "f64-world")]
     {
         let origin = DVec2::new(1.0e6, -5.0e5);
         let mut wf =
             World2dF64::try_with_origin(origin, Vec2::new(0.0, -9.81), SolverConfig::default())
                 .unwrap();
-        let shifts_f64 = Arc::new(AtomicUsize::new(0));
-        wf.register_extension(ShiftCounterExt {
-            id: 9002,
-            shifts: Arc::clone(&shifts_f64),
-        })
-        .unwrap();
 
         let b1 = wf
             .create_body_f64(
@@ -2164,7 +2118,7 @@ fn phase_i1_2d_3d_symmetry_mobility_shift_origin_debug_draw_and_reexports() {
             .unwrap();
         wf.attach_shape(b1, circle_desc(0.5)).unwrap();
         wf.attach_shape(b2, circle_desc(0.5)).unwrap();
-
+        let key = wf.add_custom_constraint(ShiftCounter([b1], 0)).unwrap();
         wf.ignore_body_pair(b1, b2).unwrap();
         assert!(wf.is_body_pair_ignored(b1, b2));
         wf.remove_ignored_body_pair(b1, b2).unwrap();
@@ -2192,19 +2146,19 @@ fn phase_i1_2d_3d_symmetry_mobility_shift_origin_debug_draw_and_reexports() {
         assert_eq!(visited[0].0, b1);
         assert!((visited[0].1.x - (origin.x + 1.0)).abs() < 1.0e-6);
 
-        // Floating-origin rebase must NOT fire on_shift_origin_2d on extensions!
+        // Floating-origin rebase must NOT fire constraint rebasing on extensions!
         let pos_before = wf.body_transform_f64(b1).unwrap().p;
         wf.shift_origin(DVec2::new(128.0, -64.0)).unwrap();
         wf.set_origin(origin).unwrap();
-        assert_eq!(shifts_f64.load(Ordering::Relaxed), 0);
+        assert_eq!(wf.custom_constraint::<ShiftCounter>(key).unwrap().1, 0);
         assert_eq!(wf.body_transform_f64(b1).unwrap().p, pos_before);
 
         wf.step_default(DT).unwrap();
         assert!(wf.body_transform_f64(b1).unwrap().p.y < pos_before.y);
 
-        wf.unregister_extension(9002).unwrap();
+        wf.remove_custom_constraint(key).unwrap();
         assert_eq!(
-            wf.unregister_extension(9002),
+            wf.remove_custom_constraint(key),
             Err(PhysicsError::InvalidHandle)
         );
     }

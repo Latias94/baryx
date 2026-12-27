@@ -1,10 +1,9 @@
-//! Zero-cost modular extension seams (`WorldExtension` & `UserConstraint`, ADR-0008).
+//! Host-owned rollback participants and world-owned user constraints.
 
 use crate::{graph::SolverOwner, solver_sets::Softness};
 use baryx_foundation::error::PhysicsError;
 use baryx_foundation::hash::CanonicalHasher;
 use baryx_foundation::id::BodyId;
-use baryx_foundation::math::{DVec3, Vec2};
 
 /// Fallible rollback contract for host-owned simulation state.
 pub trait RollbackParticipant<P> {
@@ -17,38 +16,6 @@ pub trait RollbackParticipant<P> {
     /// Rebase cached coordinates.
     fn shift_origin(&mut self, delta: P) -> Result<(), PhysicsError>;
     /// Hash simulation-affecting state in canonical order.
-    fn encode_deterministic(&self, hasher: &mut CanonicalHasher);
-}
-
-/// Lifecycle contract allowing external gameplay modules (`character`, `vehicle`, `ragdoll`,
-/// `one-way`, `areas`, or custom host physics) to participate automatically in Two-Tier CoW
-/// rollback snapshots, floating-origin shifts, and canonical digests.
-pub trait WorldExtension {
-    /// Unique stable identifier for snapshot framing.
-    fn extension_id(&self) -> u32;
-
-    /// Snapshot schema, incremented whenever the payload layout changes.
-    fn schema_version(&self) -> u32 {
-        1
-    }
-
-    /// Rebase any cached 2D world coordinates.
-    fn on_shift_origin_2d(&mut self, _delta: Vec2) -> Result<(), PhysicsError> {
-        Ok(())
-    }
-
-    /// Rebase any cached 3D world coordinates.
-    fn on_shift_origin_3d(&mut self, _delta: DVec3) -> Result<(), PhysicsError> {
-        Ok(())
-    }
-
-    /// Captures Tier-1 POD extension state into a reusable byte buffer without heap churn.
-    fn capture_tier1(&self, out: &mut alloc::vec::Vec<u8>);
-
-    /// Restores Tier-1 POD extension state from a previously captured byte slice.
-    fn restore_tier1(&mut self, bytes: &[u8]) -> Result<(), PhysicsError>;
-
-    /// Appends all simulation-affecting state after the host's ID and schema framing.
     fn encode_deterministic(&self, hasher: &mut CanonicalHasher);
 }
 
@@ -156,14 +123,22 @@ mod tests {
     use super::*;
     use alloc::vec::Vec;
     struct Counter(u32);
-    impl WorldExtension for Counter {
-        fn extension_id(&self) -> u32 {
-            7
+    impl RollbackParticipant<u32> for Counter {
+        fn shift_origin(&mut self, d: u32) -> Result<(), PhysicsError> {
+            self.0 -= d;
+            Ok(())
         }
-        fn capture_tier1(&self, out: &mut Vec<u8>) {
+        fn validate_state(&self, bytes: &[u8]) -> Result<(), PhysicsError> {
+            if bytes.len() == 4 {
+                Ok(())
+            } else {
+                Err(PhysicsError::InvalidHandle)
+            }
+        }
+        fn capture_state(&self, out: &mut Vec<u8>) {
             out.extend_from_slice(&self.0.to_le_bytes());
         }
-        fn restore_tier1(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
+        fn restore_state(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
             self.0 = u32::from_le_bytes(bytes.try_into().map_err(|_| PhysicsError::InvalidHandle)?);
             Ok(())
         }
@@ -177,24 +152,23 @@ mod tests {
         }
     }
     #[test]
-    fn versioned_extension_restores_digest_and_optional_hooks() {
+    fn participant_restores_digest_and_optional_hooks() {
         let mut c = Counter(91);
         let mut bytes = Vec::with_capacity(4);
-        let digest = |ext: &dyn WorldExtension| {
+        let digest = |ext: &dyn RollbackParticipant<u32>| {
             let mut h = CanonicalHasher::new("extension.test");
-            h.push_u32(ext.extension_id());
-            h.push_u32(ext.schema_version());
             ext.encode_deterministic(&mut h);
             h.finalize()
         };
         let original = digest(&c);
-        c.capture_tier1(&mut bytes);
+        c.capture_state(&mut bytes);
         c.0 = 0;
         assert_ne!(original, digest(&c));
-        assert!(c.restore_tier1(&bytes[..3]).is_err());
-        c.restore_tier1(&bytes).unwrap();
-        c.on_shift_origin_2d(Vec2::ZERO).unwrap();
-        c.on_shift_origin_3d(DVec3::ZERO).unwrap();
+        assert!(c.restore_state(&bytes[..3]).is_err());
+        c.restore_state(&bytes).unwrap();
+        c.shift_origin(1).unwrap();
+        assert_ne!(original, digest(&c));
+        c.restore_state(&bytes).unwrap();
         let mut rows = [ConstraintRow::default(); 6];
         let mut ctx = ConstraintStageContext::new(0, 0, 0.01, 0, true, &mut rows);
         c.collect_dependencies(&mut Vec::new());

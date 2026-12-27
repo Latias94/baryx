@@ -305,7 +305,21 @@ fn valid_mesh_beyond_default_vertex_budget_requires_explicit_opt_in() {
     vertices[1].z = 0.5;
     let blob = CookedTriMeshBlob::cook(&TriMesh3d::try_new(vertices, vec![[0, 1, 2]]).unwrap());
     let bytes = blob.to_bytes();
-    let error = CookedTriMeshBlob::load_bytes(bytes).unwrap_err();
+    // The sparse fixture exceeds both ceilings. Verify byte rejection first, then isolate vertices.
+    let defaults = BinaryLimits::default();
+    assert_eq!(
+        CookedTriMeshBlob::load_bytes(bytes).unwrap_err(),
+        PhysicsError::BinaryLimitExceeded {
+            kind: BinaryLimitKind::TotalBytes,
+            limit: defaults.max_total_bytes,
+            requested: bytes.len()
+        }
+    );
+    let byte_limits = BinaryLimits {
+        max_total_bytes: bytes.len(),
+        ..defaults
+    };
+    let error = CookedTriMeshBlob::load_bytes_with_limits(bytes, byte_limits).unwrap_err();
     assert_eq!(
         error,
         PhysicsError::BinaryLimitExceeded {
@@ -317,7 +331,7 @@ fn valid_mesh_beyond_default_vertex_budget_requires_explicit_opt_in() {
     assert!(error.to_string().contains("max_vertices"));
     let limits = BinaryLimits {
         max_vertices: requested,
-        ..BinaryLimits::default()
+        ..byte_limits
     };
     assert_eq!(
         CookedTriMeshBlob::load_bytes_with_limits(bytes, limits)

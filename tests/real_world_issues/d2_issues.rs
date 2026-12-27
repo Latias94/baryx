@@ -3,10 +3,7 @@
 use std::collections::BTreeSet;
 use std::f32::consts::{FRAC_PI_4, PI};
 
-use baryx::character::{
-    CharacterCommandBuffer2d, CharacterSettings2d, CharacterVirtual2d, GroundState2d,
-    UpdateSettings,
-};
+use baryx::character::{CharacterSettings2d, CharacterVirtual2d, GroundState2d, UpdateSettings};
 use baryx::core::events::ContactEventKind;
 use baryx::core::solver_sets::BodyType;
 use baryx::d2::{
@@ -1018,14 +1015,14 @@ fn rapier_488_1019_character_2d_elevators_stairs_and_v_grooves() {
         Vec2::new(0.0, 0.75),
     )
     .unwrap();
-    let mut cmds = CharacterCommandBuffer2d::new();
+    let mut cmds = baryx::d2::CommandBuffer2d::default();
     for tick in 0..30 {
         let next_y = -0.25 + ((tick + 1) as f32) * 0.05;
         world
             .set_kinematic_target(elev, Vec2::new(0.0, next_y), Rot2::IDENTITY)
             .unwrap();
         world.sync_queries().unwrap();
-        cmds.clear();
+        cmds.clear(world.step_index());
         ch.set_relative_velocity(Vec2::ZERO).unwrap();
         ch.extended_update(
             DT,
@@ -1068,7 +1065,7 @@ fn rapier_488_1019_character_2d_elevators_stairs_and_v_grooves() {
     let mut runner =
         CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(-1.5, 0.85)).unwrap();
     for _ in 0..150 {
-        cmds.clear();
+        cmds.clear(world.step_index());
         runner.set_relative_velocity(Vec2::new(4.0, 0.0)).unwrap();
         runner
             .extended_update(
@@ -1109,7 +1106,7 @@ fn rapier_488_1019_character_2d_elevators_stairs_and_v_grooves() {
     )
     .unwrap();
     for _ in 0..45 {
-        cmds.clear();
+        cmds.clear(world.step_index());
         vchar
             .extended_update(
                 DT,

@@ -119,29 +119,6 @@ use baryx_3d::*;
 use baryx_foundation::hash::CanonicalHasher;
 use std::{any::Any, sync::Arc};
 const DT: f32 = 1. / 60.;
-struct Counter(u32);
-impl WorldExtension for Counter {
-    fn extension_id(&self) -> u32 {
-        27
-    }
-    fn capture_tier1(&self, out: &mut Vec<u8>) {
-        out.extend(self.0.to_le_bytes());
-    }
-    fn restore_tier1(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
-        self.0 = u32::from_le_bytes(
-            bytes
-                .try_into()
-                .map_err(|_| PhysicsError::BinaryMalformed)?,
-        );
-        if self.0 == u32::MAX {
-            return Err(PhysicsError::InvalidParameter);
-        }
-        Ok(())
-    }
-    fn encode_deterministic(&self, h: &mut CanonicalHasher) {
-        h.push_u32(self.0);
-    }
-}
 #[derive(Clone)]
 struct Row([BodyId; 1], u32);
 impl UserConstraint for Row {
@@ -234,7 +211,6 @@ fn populate_with_rows<P: WorldPos3>(w: &mut World3dCore<P>, mode: SimdMode, cust
         ..Default::default()
     })
     .unwrap();
-    w.register_extension(Box::new(Counter(123))).unwrap();
     let at = |x: f64, y: f64| P::from_dvec3(DVec3::new(50_000. + x, y, 0.));
     let old = w.create_body(BodyDesc3d::dynamic_at(at(0., 0.))).unwrap();
     let stale = w.attach_shape(old, ShapeDesc3d::new(ball())).unwrap();
@@ -523,7 +499,6 @@ macro_rules! replay {
             a.encode_binary_state(&mut bytes).unwrap();
             let plain = bytes.len();
             let mut b = <$world>::new();
-            b.register_extension(Box::new(Counter(0))).unwrap();
             b.decode_binary_state(&bytes).unwrap();
             let mut again = Vec::new();
             b.encode_binary_state(&mut again).unwrap();
@@ -549,7 +524,6 @@ macro_rules! replay {
                 bytes.len()
             );
             let mut b = <$world>::new();
-            b.register_extension(Box::new(Counter(0))).unwrap();
             b.decode_binary_state_with_registry(&bytes, &registry())
                 .unwrap();
             assert_eq!(
@@ -621,9 +595,38 @@ fn malformed_nonempty_and_missing_capabilities_are_atomic() {
     receiver.attach_shape(id, ShapeDesc3d::new(cube())).unwrap();
     receiver.step(DT).unwrap();
     let before = receiver.state_digest(DigestMode::ExactInternal).unwrap();
+    // Unknown capabilities are rejected before any publication.
+    let f = baryx_foundation::binary::decode_frame(
+        &bytes,
+        baryx_foundation::binary::WorldKind::World3d,
+        BinaryLimits::default(),
+    )
+    .unwrap();
+    let mut bad = Vec::new();
+    baryx_foundation::binary::encode_frame(&mut bad, f.world_kind, 1 << 31, f.payload).unwrap();
     assert_eq!(
-        receiver.decode_binary_state(&bytes),
+        receiver.decode_binary_state(&bad),
         Err(PhysicsError::BinaryCapabilityMissing)
+    );
+    let mut payload = f.payload.to_vec();
+    baryx_foundation::binary::append_section(
+        &mut payload,
+        u32::from_le_bytes(*b"EEXT"),
+        1,
+        &[0; 4],
+    )
+    .unwrap();
+    bad.clear();
+    baryx_foundation::binary::encode_frame(
+        &mut bad,
+        f.world_kind,
+        f.required_capabilities,
+        &payload,
+    )
+    .unwrap();
+    assert_eq!(
+        receiver.decode_binary_state(&bad),
+        Err(PhysicsError::BinaryMalformed)
     );
     assert_eq!(
         before,
@@ -642,8 +645,6 @@ fn malformed_nonempty_and_missing_capabilities_are_atomic() {
         );
         assert_eq!(old, other.state_digest(DigestMode::ExactInternal).unwrap());
     }
-    receiver.register_extension(Box::new(Counter(902))).unwrap();
-    let before = receiver.state_digest(DigestMode::ExactInternal).unwrap();
     let ray_before = ray(&receiver);
     for i in [0, 7, 9, 25, 57, 100, bytes.len() / 2, bytes.len() - 1] {
         assert!(receiver.decode_binary_state(&bytes[..i]).is_err());
@@ -671,11 +672,7 @@ fn malformed_nonempty_and_missing_capabilities_are_atomic() {
         reframe(&bytes, |p| p[STATE_START + 20..STATE_START + 28].fill(255)),
         reframe(&bytes, |p| {
             let n = p.len();
-            p[n - 4..].fill(255);
-        }),
-        reframe(&bytes, |p| {
-            let n = p.len();
-            p[n - 1] ^= 1;
+            p[n - 8..].fill(255);
         }),
         reframe(&bytes, |p| {
             // Walk the four allocator tables, body slots and user data. Corrupt
@@ -866,7 +863,6 @@ fn registry_recovers_in_an_independent_process() {
         let mut bytes = Vec::new();
         std::io::stdin().read_to_end(&mut bytes).unwrap();
         let mut b = World3d::new();
-        b.register_extension(Box::new(Counter(0))).unwrap();
         b.decode_binary_state_with_registry(&bytes, &registry())
             .unwrap();
         let mut again = Vec::new();
@@ -922,7 +918,6 @@ fn restored_workers_share_wire_image() {
     for n in 1..=16 {
         let pool = ResidentThreadPool::new(n);
         let mut b = World3d::new();
-        b.register_extension(Box::new(Counter(0))).unwrap();
         b.decode_binary_state(&bytes).unwrap();
         for _ in 0..3 {
             b.step_with_scheduler(DT, &pool).unwrap();

@@ -1,8 +1,5 @@
-//! Symmetric 3D-style registry-backed custom 2D constraints (`CustomConstraint2d`,
+//! Symmetric 3D-style registry-backed custom 2D constraints (`UserConstraint2d`,
 //! `CustomConstraintRegistry2d`, `UserConstraintCodec2d`, `UserConstraintId`, `solve_tgs_row`).
-//!
-//! Coexists cleanly alongside the existing `WorldExtension`-based [`UserConstraint2d`] API so zero
-//! SemVer breaks occur and v0.3 golden frames remain byte-for-byte identical when unused.
 
 use super::*;
 use alloc::boxed::Box;
@@ -13,7 +10,7 @@ use baryx_foundation::binary::{BinaryBudget, BinaryReader, BinaryWriter};
 use baryx_foundation::math::clamp_f32;
 use core::any::Any;
 
-/// Maximum number of scalar constraint rows supported per [`CustomConstraint2d`] block.
+/// Maximum number of scalar constraint rows supported per [`UserConstraint2d`] block.
 pub const MAX_USER_CONSTRAINT_ROWS_2D: usize = 64;
 
 /// Apply one TGS Projected Gauss-Seidel step to a [`ConstraintRow`] using its effective mass,
@@ -43,7 +40,11 @@ pub use baryx_core::UserConstraintId;
 ///
 /// Solved inside every TGS Soft substep alongside built-in contacts and joints, rollback-safe via
 /// `Clone` / `clone_from`, and serializable in `BARYXWLD` frames via [`CustomConstraintRegistry2d`].
-pub trait CustomConstraint2d: UserConstraint + Send + Sync {
+pub trait UserConstraint2d: UserConstraint + Send + Sync {
+    /// Rebase world-space data after a translation of the authoritative frame.
+    fn shift_origin(&mut self, _delta: Vec2) -> Result<(), PhysicsError> {
+        Ok(())
+    }
     /// Stable execution order within a dynamic or ground pass. Ties break by registration ID.
     fn block_order(&self) -> u32 {
         0
@@ -73,7 +74,7 @@ pub trait CustomConstraint2d: UserConstraint + Send + Sync {
     fn encode_deterministic(&self, h: &mut CanonicalHasher) -> Result<(), PhysicsError>;
 }
 
-/// Versioned host codec registration for serializing a [`CustomConstraint2d`] in `BARYXWLD` frames.
+/// Versioned host codec registration for serializing a [`UserConstraint2d`] in `BARYXWLD` frames.
 pub trait UserConstraintCodec2d: Send + Sync {
     /// Stable codec identifier.
     fn codec_id(&self) -> u32;
@@ -127,19 +128,19 @@ pub struct DecodedConstraint2d(Box<dyn Erased2d>);
 
 impl DecodedConstraint2d {
     /// Wraps the same concrete type used for live registration.
-    pub fn new<T: CustomConstraint2d + Clone + 'static>(value: T) -> Self {
+    pub fn new<T: UserConstraint2d + Clone + 'static>(value: T) -> Self {
         Self(Box::new(value))
     }
 }
 
-trait Erased2d: CustomConstraint2d {
+trait Erased2d: UserConstraint2d {
     fn duplicate(&self) -> Box<dyn Erased2d>;
     fn copy_into(&self, dst: &mut Box<dyn Erased2d>);
     fn any(&mut self) -> &mut dyn Any;
     fn as_any(&self) -> &dyn Any;
 }
 
-impl<T: CustomConstraint2d + Clone + 'static> Erased2d for T {
+impl<T: UserConstraint2d + Clone + 'static> Erased2d for T {
     fn duplicate(&self) -> Box<dyn Erased2d> {
         Box::new(self.clone())
     }
@@ -170,6 +171,8 @@ struct Endpoint2d {
 struct CustomBlock2d {
     id: UserConstraintId,
     ordinal: u32,
+    // The permanent body set is part of the registration contract, even for mutable blocks.
+    permanent: Vec<BodyId>,
     object: Box<dyn Erased2d>,
     rows: Vec<ConstraintRow>,
     candidate: Vec<ConstraintRow>,
@@ -187,6 +190,7 @@ impl Clone for CustomBlock2d {
         Self {
             id: self.id,
             ordinal: self.ordinal,
+            permanent: self.permanent.clone(),
             object: self.object.duplicate(),
             rows: self.rows.clone(),
             candidate: vec![ConstraintRow::default(); self.count],
@@ -202,6 +206,7 @@ impl Clone for CustomBlock2d {
     fn clone_from(&mut self, other: &Self) {
         self.id = other.id;
         self.ordinal = other.ordinal;
+        self.permanent.clone_from(&other.permanent);
         self.rows.clone_from(&other.rows);
         self.candidate.resize(other.count, ConstraintRow::default());
         self.before.resize(other.count, 0.0);
@@ -372,8 +377,11 @@ impl Custom2d {
         body_ids: &IdPool,
         body_slots: &PagedCowVec<BodySlot, 256>,
         bodies: &[BodyData2d],
-    ) {
+    ) -> Result<(), PhysicsError> {
         for b in &mut self.blocks {
+            if b.object.bodies() != b.permanent {
+                return Err(PhysicsError::InvalidHandle);
+            }
             b.supports.clear();
             if !b.block_is_active(body_ids, bodies) {
                 continue;
@@ -392,6 +400,7 @@ impl Custom2d {
             b.supports.sort_unstable_by_key(|id| id.raw());
             b.supports.dedup();
         }
+        Ok(())
     }
 
     pub(super) fn collect_wakes(
@@ -614,6 +623,17 @@ impl Custom2d {
         Ok(())
     }
 
+    pub(super) fn shift_origin(&mut self, delta: Vec2) -> Result<(), PhysicsError> {
+        if self.blocks.is_empty() {
+            return Ok(());
+        }
+        let mut staged = self.blocks.clone();
+        for block in &mut staged {
+            block.object.shift_origin(delta)?;
+        }
+        self.blocks = staged;
+        Ok(())
+    }
     pub(crate) fn clear_impulses(&mut self) {
         for b in &mut self.blocks {
             b.clear();
@@ -944,6 +964,7 @@ impl Custom2d {
             blocks.push(CustomBlock2d {
                 id,
                 ordinal,
+                permanent: ids,
                 object,
                 rows,
                 candidate: vec![ConstraintRow::default(); nr],
@@ -1045,7 +1066,7 @@ impl CustomBlock2d {
 }
 
 fn validate_custom_dependencies(
-    object: &dyn CustomConstraint2d,
+    object: &dyn UserConstraint2d,
     supports: &[BodyId],
     body_ids: &IdPool,
     body_slots: &PagedCowVec<BodySlot, 256>,
@@ -1100,9 +1121,14 @@ fn validate_custom_rows(rows: &[ConstraintRow]) -> Result<(), PhysicsError> {
 }
 
 impl World2d {
-    /// Registers a registry-serializable K-body [`CustomConstraint2d`] block.
+    /// Number of active world-owned constraint blocks.
+    pub fn custom_constraint_count(&self) -> usize {
+        self.custom.blocks.len()
+    }
+
+    /// Registers a registry-serializable K-body [`UserConstraint2d`] block.
     /// At least one declared body must be dynamic.
-    pub fn register_custom_constraint<T: CustomConstraint2d + Clone + 'static>(
+    pub fn add_custom_constraint<T: UserConstraint2d + Clone + 'static>(
         &mut self,
         object: T,
     ) -> Result<UserConstraintId, PhysicsError> {
@@ -1146,6 +1172,7 @@ impl World2d {
         self.custom.next = next;
         self.custom.blocks.push(CustomBlock2d {
             id,
+            permanent: bodies.to_vec(),
             ordinal: object.block_order(),
             object: Box::new(object),
             rows: vec![ConstraintRow::default(); count],
@@ -1161,7 +1188,7 @@ impl World2d {
         Ok(id)
     }
 
-    /// Removes a previously registered [`CustomConstraint2d`] block and invokes `on_removed`.
+    /// Removes a previously registered [`UserConstraint2d`] block and invokes `on_removed`.
     pub fn remove_custom_constraint(&mut self, id: UserConstraintId) -> Result<(), PhysicsError> {
         let pos = self
             .custom
@@ -1186,8 +1213,8 @@ impl World2d {
             .ok()
             .map(|i| blocks[i].id)
     }
-    /// Borrows a live registered [`CustomConstraint2d`] by ID and concrete type.
-    pub fn custom_constraint<T: CustomConstraint2d + 'static>(
+    /// Borrows a live registered [`UserConstraint2d`] by ID and concrete type.
+    pub fn custom_constraint<T: UserConstraint2d + 'static>(
         &self,
         id: UserConstraintId,
     ) -> Option<&T> {
@@ -1200,8 +1227,8 @@ impl World2d {
             .downcast_ref()
     }
 
-    /// Mutably borrows a live registered [`CustomConstraint2d`] by ID and concrete type.
-    pub fn custom_constraint_mut<T: CustomConstraint2d + 'static>(
+    /// Mutably borrows a live registered [`UserConstraint2d`] by ID and concrete type.
+    pub fn custom_constraint_mut<T: UserConstraint2d + 'static>(
         &mut self,
         id: UserConstraintId,
     ) -> Option<&mut T> {
@@ -1223,33 +1250,42 @@ impl World2d {
 
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
-    /// Registers a registry-serializable K-body [`CustomConstraint2d`] block.
+    /// Number of active world-owned constraint blocks.
+    pub fn custom_constraint_count(&self) -> usize {
+        self.inner.custom_constraint_count()
+    }
+    /// Resolve a serialized ordinal to a handle bound to this world.
+    pub fn constraint_handle(&self, ordinal: u64) -> Option<UserConstraintId> {
+        self.inner.constraint_handle(ordinal)
+    }
+
+    /// Registers a registry-serializable K-body [`UserConstraint2d`] block.
     #[inline]
-    pub fn register_custom_constraint<T: CustomConstraint2d + Clone + 'static>(
+    pub fn add_custom_constraint<T: UserConstraint2d + Clone + 'static>(
         &mut self,
         object: T,
     ) -> Result<UserConstraintId, PhysicsError> {
-        self.inner.register_custom_constraint(object)
+        self.inner.add_custom_constraint(object)
     }
 
-    /// Removes a previously registered [`CustomConstraint2d`] block.
+    /// Removes a previously registered [`UserConstraint2d`] block.
     #[inline]
     pub fn remove_custom_constraint(&mut self, id: UserConstraintId) -> Result<(), PhysicsError> {
         self.inner.remove_custom_constraint(id)
     }
 
-    /// Borrows a live registered [`CustomConstraint2d`] by ID and concrete type.
+    /// Borrows a live registered [`UserConstraint2d`] by ID and concrete type.
     #[inline]
-    pub fn custom_constraint<T: CustomConstraint2d + 'static>(
+    pub fn custom_constraint<T: UserConstraint2d + 'static>(
         &self,
         id: UserConstraintId,
     ) -> Option<&T> {
         self.inner.custom_constraint(id)
     }
 
-    /// Mutably borrows a live registered [`CustomConstraint2d`] by ID and concrete type.
+    /// Mutably borrows a live registered [`UserConstraint2d`] by ID and concrete type.
     #[inline]
-    pub fn custom_constraint_mut<T: CustomConstraint2d + 'static>(
+    pub fn custom_constraint_mut<T: UserConstraint2d + 'static>(
         &mut self,
         id: UserConstraintId,
     ) -> Option<&mut T> {

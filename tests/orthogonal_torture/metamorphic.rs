@@ -572,9 +572,7 @@ fn dt_refinement_convergence_monotone() {
     let mut cloth_states: Vec<Vec<Vec3>> = Vec::new();
     for &dt in &dts {
         let mut w = World3d::new();
-        let mut sb = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut sb = SoftBodyController3d::new(
             asset.clone(),
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -821,9 +819,7 @@ fn thermodynamic_passivity_zero_external_work() {
         let cloth_asset =
             SoftBodyAsset3d::cloth_grid_with_options(4, 4, 0.2, 0.03, 1e-4, 1e-3, 0.05, Some(&[]))
                 .unwrap();
-        let mut sb = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut sb = SoftBodyController3d::new(
             cloth_asset,
             BodyPose3d::new(Vec3::new(2.0, 1.5, 0.0), Quat::IDENTITY),
             SoftBodyConfig3d::default(),

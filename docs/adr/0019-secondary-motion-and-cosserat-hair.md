@@ -62,7 +62,7 @@
 
 ## Considered Options
 - **Dedicated separate `baryx-hair` crate**: Rejected because skirts, ribbons, and hair share
-  local-space `SE(3)` frames, `LocalCollider3d`, `WindZone3d`, `WorldExtension` rollback slots,
+  local-space `SE(3)` frames, `LocalCollider3d`, `WindZone3d`, `RollbackParticipant` rollback slots,
   and `BARYXWLD` persistence inside `baryx-softbody`.
 - **World-space simulation with damped velocity clamps**: Rejected because high-speed dodges and
   teleports still over-stretch pinned roots and trigger excessive world-BVH lookups.

@@ -2,10 +2,7 @@
 //! a 6-plank `Revolute` suspension bridge, a motorized rotor, a `CharacterVirtual2d`
 //! climbing stairs onto a one-way platform, and floating-origin `shift_origin`.
 
-use baryx::character::{
-    CharacterCommandBuffer2d, CharacterSettings2d, CharacterVirtual2d, GroundState2d,
-    UpdateSettings,
-};
+use baryx::character::{CharacterSettings2d, CharacterVirtual2d, GroundState2d, UpdateSettings};
 use baryx::d2::geom::ChainSegment2d;
 use baryx::d2::prelude::*;
 
@@ -118,7 +115,7 @@ fn main() -> Result<(), PhysicsError> {
         CharacterSettings2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(0.24, 0.45))?)),
         Vec2::new(4.2, 0.5),
     )?;
-    let mut commands = CharacterCommandBuffer2d::new();
+    let mut commands = baryx::d2::CommandBuffer2d::default();
 
     for _ in 0..180 {
         player.set_relative_velocity(Vec2::new(1.4, 0.0))?;

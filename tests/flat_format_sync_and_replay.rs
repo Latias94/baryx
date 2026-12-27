@@ -353,33 +353,20 @@ impl std::io::Write for ShortSink {
 }
 
 #[test]
-fn rollback_errors_take_precedence_over_invalid_commands() {
-    #[derive(Clone)]
-    struct RejectRestore;
-    impl baryx::core::extension::WorldExtension for RejectRestore {
-        fn extension_id(&self) -> u32 {
-            17
-        }
-        fn capture_tier1(&self, _: &mut Vec<u8>) {}
-        fn restore_tier1(&mut self, _: &[u8]) -> Result<(), PhysicsError> {
-            Err(PhysicsError::BinaryCapabilityMissing)
-        }
-        fn encode_deterministic(&self, _: &mut baryx::foundation::hash::CanonicalHasher) {}
-    }
-
+fn invalid_commands_preserve_world_state() {
     let body_id = d2::BodyId::from_raw(999, 1);
     let mut two = d2::World2d::new();
-    two.register_extension(RejectRestore).unwrap();
     assert_eq!(
         apply_commands_2d(&mut two, &[RecordedCommand2d::DestroyBody { body_id }]),
-        Err(PhysicsError::BinaryCapabilityMissing)
+        Err(PhysicsError::InvalidHandle)
     );
     let mut three = d3::World3d::new();
-    three.register_extension(Box::new(RejectRestore)).unwrap();
     assert_eq!(
         apply_commands_3d(&mut three, &[RecordedCommand3d::DestroyBody { body_id }]),
-        Err(PhysicsError::BinaryCapabilityMissing)
+        Err(PhysicsError::InvalidHandle)
     );
+    assert_eq!(two.body_count(), 0);
+    assert_eq!(three.body_count(), 0);
 }
 
 macro_rules! recording_contract {
@@ -591,14 +578,6 @@ fn default_decode_limits_are_actionable() {
     check_bytes(CookedTriMeshBlob::load_bytes(&bomb).unwrap_err());
     #[cfg(feature = "vhacd")]
     check_bytes(baryx::vhacd::CookedCompoundBlob::decode_bytes(&bomb).unwrap_err());
-    let count = limits.max_extensions + 1;
-    assert_limit(
-        baryx::core::binary::decode_extensions(&(count as u32).to_le_bytes()).unwrap_err(),
-        BinaryLimitKind::Extensions,
-        limits.max_extensions,
-        count,
-        "max_extensions",
-    );
 
     let mut rec = WorldRecorder2d::try_new(DT, "x").unwrap();
     rec.record_frame(&d2::World2d::new(), None).unwrap();

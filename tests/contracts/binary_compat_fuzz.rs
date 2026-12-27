@@ -29,7 +29,7 @@ use baryx::d3::{
 };
 use baryx::foundation::binary::{
     BinaryLimits, BinaryReader, BinaryWriter, MAGIC, SCHEMA_MAJOR, SCHEMA_MINOR, WorldKind,
-    append_section, capability, decode_frame, encode_frame,
+    append_section, decode_frame, encode_frame,
 };
 use baryx::foundation::error::PhysicsError;
 use baryx::foundation::hash::CanonicalHasher;
@@ -828,10 +828,7 @@ mod ext_scene {
     use baryx::softbody::{SoftBodyAsset3d, SoftBodyConfig3d, SoftBodyController3d};
     use baryx::vehicle::{VehicleController3d, VehicleDesc3d, VehicleInput, WheelDesc3d};
 
-    pub const EXT_CHAR: u32 = 201;
-    pub const EXT_VEHICLE: u32 = 202;
-    pub const EXT_SOFTBODY: u32 = 203;
-    pub const EXT_RAGDOLL: u32 = 204;
+    pub const VEHICLE_ORDER: u32 = 202;
 
     pub fn compact_ragdoll_asset() -> RagdollAsset3d {
         let mat = RagdollMaterial3d::default();
@@ -946,7 +943,7 @@ mod ext_scene {
                 )
                 .unwrap();
 
-            // 1. CharacterVirtual3d (registered WorldExtension with kinematic proxy).
+            // Host-owned character with kinematic proxy.
             let char_pos = Vec3::new(-4.0, 0.9, 0.0);
             let char_proxy = world
                 .create_body(BodyDesc3d::kinematic_at(char_pos))
@@ -963,11 +960,9 @@ mod ext_scene {
                 enable_inner_body: Some(char_proxy),
                 ..Default::default()
             };
-            let character =
-                CharacterVirtual3d::register(&mut world, EXT_CHAR, char_settings, char_pos)
-                    .unwrap();
+            let character = CharacterVirtual3d::new(char_settings, char_pos).unwrap();
 
-            // 2. VehicleController3d (registered WorldExtension + UserConstraintCodec3d).
+            // World-owned vehicle block.
             let chassis = world
                 .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.85, 0.0)))
                 .unwrap();
@@ -978,7 +973,7 @@ mod ext_scene {
             world.attach_shape(chassis, hull).unwrap();
             let vehicle = VehicleController3d::register(
                 &mut world,
-                EXT_VEHICLE,
+                VEHICLE_ORDER,
                 chassis,
                 compact_vehicle_desc(),
             )
@@ -986,9 +981,7 @@ mod ext_scene {
 
             // 3. SoftBodyController3d (compact 3x3 cloth grid).
             let cloth_asset = SoftBodyAsset3d::cloth_grid(3, 3, 0.3, 0.08, 1e-5, 1e-3).unwrap();
-            let mut softbody = SoftBodyController3d::register(
-                &mut world,
-                EXT_SOFTBODY,
+            let mut softbody = SoftBodyController3d::new(
                 cloth_asset,
                 BodyPose3d::new(Vec3::new(4.0, 2.2, 0.0), Quat::IDENTITY),
                 SoftBodyConfig3d::default(),
@@ -999,9 +992,7 @@ mod ext_scene {
             // 4. RagdollPool3d (compact 3-bone active-drive ragdoll).
             let asset = compact_ragdoll_asset();
             let park = BodyPose3d::new(Vec3::new(9.0, 2.0, 4.0), Quat::IDENTITY);
-            let mut ragdoll_pool =
-                RagdollPool3d::with_extension_id(&mut world, asset.clone(), 1, park, EXT_RAGDOLL)
-                    .unwrap();
+            let mut ragdoll_pool = RagdollPool3d::new(&mut world, asset.clone(), 1, park).unwrap();
             let spawn_pose = BodyPose3d::new(Vec3::new(8.0, 1.2, 0.0), Quat::IDENTITY);
             let mut poses = vec![spawn_pose; asset.bones().len()];
             asset.write_bind_poses(spawn_pose, &mut poses).unwrap();
@@ -1145,7 +1136,14 @@ mod ext_scene {
 
         pub fn decode(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
             let reg = self.registry();
-            self.world.decode_binary_state_with_registry(bytes, &reg)
+            let ordinal = self.vehicle.constraint_id().raw();
+            self.world.decode_binary_state_with_registry(bytes, &reg)?;
+            let key = self
+                .world
+                .constraint_handle(ordinal)
+                .ok_or(PhysicsError::InvalidHandle)?;
+            self.vehicle = VehicleController3d::rebind(&self.world, key, Default::default())?;
+            Ok(())
         }
 
         pub fn build_golden(simd_mode: SimdMode) -> Self {
@@ -1480,7 +1478,21 @@ fn golden_3d_extensions_v1_decode_reencode_and_simd_parity() {
         .iter()
         .map(|&mode| {
             let mut scene = ExtensionsScene3d::build_base(mode);
+            use baryx::RollbackParticipant;
             scene.decode(GOLDEN_3D_EXTENSIONS).unwrap();
+            for (src, dst) in [
+                (
+                    &fresh.character as &dyn RollbackParticipant<Vec3>,
+                    &mut scene.character as &mut dyn RollbackParticipant<Vec3>,
+                ),
+                (&fresh.ragdoll_pool, &mut scene.ragdoll_pool),
+                (&fresh.softbody, &mut scene.softbody),
+            ] {
+                let mut state = Vec::new();
+                src.capture_state(&mut state);
+                dst.validate_state(&state).unwrap();
+                dst.restore_state(&state).unwrap();
+            }
             assert_eq!(
                 scene.encode(),
                 GOLDEN_3D_EXTENSIONS,
@@ -1908,21 +1920,25 @@ fn header_and_section_framing_boundary_matrix() {
     //    unknown tag, duplicate section, misordered sections, non-zero reserved u16, wrong version.
     let s2 = split_sections(f2.payload);
     let s3 = split_sections(f3.payload);
-    assert_eq!(s2.len(), 7, "2D canonical frame has 7 sections");
-    assert_eq!(s3.len(), 5, "3D canonical frame has 5 sections");
+    assert_eq!(s2.len(), 6);
+    assert_eq!(s3.len(), 4);
 
     // 7a. Unknown section tag (appended & replaced).
-    for (label, mutate) in [("append-unknown", true), ("replace-unknown", false)] {
+    for (label, mutate, tag) in [
+        ("append-unknown", true, b"JUNK"),
+        ("replace-unknown", false, b"JUNK"),
+        ("reject-retired-section", true, b"EEXT"),
+    ] {
         let mut secs2 = s2.clone();
         if mutate {
             secs2.push(RawSection {
-                tag: u32::from_le_bytes(*b"JUNK"),
+                tag: u32::from_le_bytes(*tag),
                 version: 1,
                 reserved: 0,
                 data: vec![1, 2, 3, 4],
             });
         } else {
-            secs2[0].tag = u32::from_le_bytes(*b"JUNK");
+            secs2[0].tag = u32::from_le_bytes(*tag);
         }
         let bad2 = reframe_sections(WorldKind::World2d, f2.required_capabilities, &secs2);
         assert_2d_rejects_atomically(
@@ -1936,13 +1952,13 @@ fn header_and_section_framing_boundary_matrix() {
         let mut secs3 = s3.clone();
         if mutate {
             secs3.push(RawSection {
-                tag: u32::from_le_bytes(*b"JUNK"),
+                tag: u32::from_le_bytes(*tag),
                 version: 1,
                 reserved: 0,
                 data: vec![1, 2, 3, 4],
             });
         } else {
-            secs3[0].tag = u32::from_le_bytes(*b"JUNK");
+            secs3[0].tag = u32::from_le_bytes(*tag);
         }
         let bad3 = reframe_sections(WorldKind::World3d, f3.required_capabilities, &secs3);
         assert_3d_rejects_atomically(
@@ -1954,7 +1970,7 @@ fn header_and_section_framing_boundary_matrix() {
         );
     }
 
-    // 7b. Duplicate sections (META duplicate & trailing EEXT duplicate).
+    // Duplicate first and last sections.
     for dup_idx in [0usize, s2.len() - 1] {
         let mut secs2 = s2.clone();
         secs2.push(secs2[dup_idx].clone());
@@ -2313,7 +2329,7 @@ fn oom_bomb_and_capacity_exhaustion_matrix() {
         assert_2d_rejects_atomically(&mut w2, &bad, default_limits, None, "2d-meta-cfg-len-bomb");
     }
 
-    // b) Huge leading counts in BODY (1), SHAP (2), CNST (3), ISLS (4), OUTP (5), EEXT (6).
+    // Huge leading counts in body, shape, constraint, island and output sections.
     for huge in huge_u64s {
         for sec_idx in [1usize, 2, 3, 4] {
             let mut secs = s2.clone();
@@ -2337,38 +2353,6 @@ fn oom_bomb_and_capacity_exhaustion_matrix() {
             default_limits,
             None,
             &format!("2d-outp-bomb-{huge:#x}"),
-        );
-
-        // EEXT huge extension count (u32) + huge extension payload len (u64).
-        let mut ext_count_bomb = s2.clone();
-        ext_count_bomb[6].data = (huge.min(u32::MAX as u64) as u32).to_le_bytes().to_vec();
-        let bad = reframe_sections(
-            WorldKind::World2d,
-            f2.required_capabilities,
-            &ext_count_bomb,
-        );
-        assert_2d_rejects_atomically(
-            &mut w2,
-            &bad,
-            default_limits,
-            None,
-            &format!("2d-eext-count-bomb-{huge:#x}"),
-        );
-
-        let mut ext_len_bomb = s2.clone();
-        let mut raw = Vec::new();
-        raw.extend_from_slice(&1u32.to_le_bytes());
-        raw.extend_from_slice(&7u32.to_le_bytes());
-        raw.extend_from_slice(&1u32.to_le_bytes());
-        raw.extend_from_slice(&huge.to_le_bytes());
-        ext_len_bomb[6].data = raw;
-        let bad = reframe_sections(WorldKind::World2d, capability::EXTENSIONS, &ext_len_bomb);
-        assert_2d_rejects_atomically(
-            &mut w2,
-            &bad,
-            default_limits,
-            None,
-            &format!("2d-eext-len-bomb-{huge:#x}"),
         );
     }
 
@@ -2437,7 +2421,7 @@ fn oom_bomb_and_capacity_exhaustion_matrix() {
         );
     }
 
-    // b) Huge counts in STAT (config len, body pool len), SHAP (table count), OUTP, EEXT.
+    // Huge counts in state, shape and output sections.
     for huge in huge_u64s {
         // STAT: tick(8) + gravity(12) = offset 20 -> config len u64.
         let mut stat_cfg = s3.clone();
@@ -2488,18 +2472,6 @@ fn oom_bomb_and_capacity_exhaustion_matrix() {
             None,
             &format!("3d-outp-bomb-{huge:#x}"),
         );
-
-        // EEXT huge extension count (u32) + huge payload len (u64).
-        let mut eext = s3.clone();
-        eext[4].data = (huge.min(u32::MAX as u64) as u32).to_le_bytes().to_vec();
-        let bad = reframe_sections(WorldKind::World3d, f3.required_capabilities, &eext);
-        assert_3d_rejects_atomically(
-            &mut w3,
-            &bad,
-            default_limits,
-            None,
-            &format!("3d-eext-count-bomb-{huge:#x}"),
-        );
     }
 
     // --- Tight BinaryLimits enforcement on valid golden frames ---
@@ -2509,7 +2481,7 @@ fn oom_bomb_and_capacity_exhaustion_matrix() {
             ..default_limits
         },
         BinaryLimits {
-            max_sections: 6,
+            max_sections: 5,
             ..default_limits
         },
         BinaryLimits {
@@ -2537,7 +2509,7 @@ fn oom_bomb_and_capacity_exhaustion_matrix() {
             ..default_limits
         },
         BinaryLimits {
-            max_sections: 4,
+            max_sections: 3,
             ..default_limits
         },
         BinaryLimits {
@@ -2578,13 +2550,8 @@ fn oom_bomb_and_capacity_exhaustion_matrix() {
 ))]
 #[test]
 fn real_extension_mismatch_and_corruption_atomicity() {
-    use baryx::character::{CharacterSettings3d, CharacterVirtual3d};
-    use baryx::d3::{BodyPose3d, CustomConstraintRegistry3d};
-    use baryx::softbody::{SoftBodyAsset3d, SoftBodyConfig3d, SoftBodyController3d};
-    use baryx::vehicle::VehicleController3d;
-    use ext_scene::{
-        EXT_CHAR, EXT_RAGDOLL, EXT_SOFTBODY, EXT_VEHICLE, ExtensionsScene3d, compact_vehicle_desc,
-    };
+    use baryx::RollbackParticipant;
+    use ext_scene::ExtensionsScene3d;
 
     // Build a pre-populated destination scene stepped with distinct reverse inputs.
     let mut dst = ExtensionsScene3d::build_base(SimdMode::Scalar4);
@@ -2597,235 +2564,61 @@ fn real_extension_mismatch_and_corruption_atomicity() {
             s.world.state_digest(DigestMode::ExactInternal).unwrap(),
             s.encode(),
             s.character.position(),
-            s.vehicle.wheel_state(0).unwrap().world_wheel_transform,
+            s.vehicle
+                .wheel_state(&s.world, 0)
+                .unwrap()
+                .world_wheel_transform,
             s.softbody.state_digest(),
             s.ragdoll_pool.instance(s.ragdoll_slot).unwrap().mode(),
         )
     };
     let before = snapshot_state(&dst);
 
-    // Parse EEXT section from GOLDEN_3D_EXTENSIONS so we can tamper individual extension records.
-    let frame = decode_frame(
+    let empty = baryx::d3::CustomConstraintRegistry3d::new();
+    assert_eq!(
+        dst.world
+            .decode_binary_state_with_registry(GOLDEN_3D_EXTENSIONS, &empty),
+        Err(PhysicsError::BinaryCapabilityMissing)
+    );
+    assert_eq!(snapshot_state(&dst), before);
+    let f = decode_frame(
         GOLDEN_3D_EXTENSIONS,
         WorldKind::World3d,
         BinaryLimits::default(),
     )
     .unwrap();
-    let sections = split_sections(frame.payload);
-    let eext_idx = sections
-        .iter()
-        .position(|s| s.tag == u32::from_le_bytes(*b"EEXT"))
-        .expect("EEXT section");
-    let mut records = baryx::core::binary::decode_extensions(&sections[eext_idx].data).unwrap();
-    assert_eq!(records.len(), 4, "expected 4 registered real extensions");
-
-    let repack_eext = |recs: &[baryx::core::binary::ExtensionRecord]| -> Vec<u8> {
-        let mut buf = Vec::new();
-        let mut w = BinaryWriter::new(&mut buf);
-        w.u32(recs.len() as u32).unwrap();
-        for rec in recs {
-            w.u32(rec.extension_id).unwrap();
-            w.u32(rec.schema_version).unwrap();
-            w.u64(rec.payload.len() as u64).unwrap();
-            w.bytes(&rec.payload).unwrap();
+    let mut sections = split_sections(f.payload);
+    sections[0].data[0] ^= 1;
+    assert_eq!(
+        dst.decode(&reframe_sections(
+            WorldKind::World3d,
+            f.required_capabilities,
+            &sections
+        )),
+        Err(PhysicsError::BinaryMalformed)
+    );
+    assert_eq!(snapshot_state(&dst), before);
+    let source = ExtensionsScene3d::build_golden(SimdMode::Scalar4);
+    let participants: [&dyn RollbackParticipant<Vec3>; 3] =
+        [&source.character, &source.softbody, &source.ragdoll_pool];
+    let saved = participants.map(|p| {
+        let mut bytes = Vec::new();
+        p.capture_state(&mut bytes);
+        bytes
+    });
+    for i in 0..3 {
+        let participant: &mut dyn RollbackParticipant<Vec3> = match i {
+            0 => &mut dst.character,
+            1 => &mut dst.softbody,
+            _ => &mut dst.ragdoll_pool,
+        };
+        let b = &saved[i];
+        participant.validate_state(b).unwrap();
+        for bad in [&b[..b.len() - 1], &saved[(i + 1) % 3][..], &[]] {
+            assert!(participant.validate_state(bad).is_err());
+            assert!(participant.restore_state(bad).is_err());
         }
-        let mut mod_secs = sections.clone();
-        mod_secs[eext_idx].data = buf;
-        reframe_sections(WorldKind::World3d, frame.required_capabilities, &mod_secs)
-    };
-
-    // 1. Corrupt each extension record payload in turn (tests rollback of earlier extensions too!).
-    for idx in 0..records.len() {
-        let mut tampered = records.clone();
-        // Flip config-digest byte & tail state byte in turn.
-        for byte_pos in [0usize, tampered[idx].payload.len() - 1] {
-            let mut one = tampered.clone();
-            one[idx].payload[byte_pos] ^= 0xFF;
-            let bad = repack_eext(&one);
-            assert!(
-                dst.decode(&bad).is_err(),
-                "corrupted extension #{idx} at byte {byte_pos} must fail"
-            );
-            assert_eq!(
-                snapshot_state(&dst),
-                before,
-                "corrupted extension #{idx} at byte {byte_pos} broke atomicity"
-            );
-        }
-        // Truncate payload.
-        let half = tampered[idx].payload.len() / 2;
-        tampered[idx].payload.truncate(half);
-        let bad_trunc = repack_eext(&tampered);
-        assert!(dst.decode(&bad_trunc).is_err());
         assert_eq!(snapshot_state(&dst), before);
-    }
-
-    // 2. Swap extension payloads between two records & swap record order.
-    {
-        let mut swapped_payloads = records.clone();
-        let p0 = swapped_payloads[0].payload.clone();
-        let p2 = swapped_payloads[2].payload.clone();
-        swapped_payloads[0].payload = p2;
-        swapped_payloads[2].payload = p0;
-        let bad = repack_eext(&swapped_payloads);
-        assert!(dst.decode(&bad).is_err());
-        assert_eq!(snapshot_state(&dst), before);
-
-        records.swap(0, 3);
-        let bad_order = repack_eext(&records);
-        assert_eq!(
-            dst.decode(&bad_order),
-            Err(PhysicsError::BinaryCapabilityMissing)
-        );
-        assert_eq!(snapshot_state(&dst), before);
-    }
-
-    // 3. Decode without the vehicle codec registered in CustomConstraintRegistry3d.
-    {
-        let empty_reg = CustomConstraintRegistry3d::new();
-        assert_eq!(
-            dst.world
-                .decode_binary_state_with_registry(GOLDEN_3D_EXTENSIONS, &empty_reg),
-            Err(PhysicsError::BinaryCapabilityMissing)
-        );
-        assert_eq!(snapshot_state(&dst), before);
-    }
-
-    // 4. Omit a registered extension (world has only 3 of the 4 extensions).
-    {
-        let mut partial = World3d::new();
-        let floor = partial
-            .create_body(BodyDesc3d::static_at(Vec3::ZERO))
-            .unwrap();
-        partial
-            .attach_shape(
-                floor,
-                ShapeDesc3d::new(Shape3d::HalfSpace(
-                    HalfSpace3d::try_new(Vec3::Y, 0.0).unwrap(),
-                )),
-            )
-            .unwrap();
-        let proxy = partial
-            .create_body(BodyDesc3d::kinematic_at(Vec3::new(-4.0, 0.9, 0.0)))
-            .unwrap();
-        let _ch = CharacterVirtual3d::register(
-            &mut partial,
-            EXT_CHAR,
-            CharacterSettings3d {
-                enable_inner_body: Some(proxy),
-                ..Default::default()
-            },
-            Vec3::new(-4.0, 0.9, 0.0),
-        )
-        .unwrap();
-        let chassis = partial
-            .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.85, 0.0)))
-            .unwrap();
-        let mut hull = ShapeDesc3d::new(Shape3d::Box(
-            Box3d::try_new(Vec3::new(0.8, 0.25, 1.45)).unwrap(),
-        ));
-        hull.density = 500.0;
-        partial.attach_shape(chassis, hull).unwrap();
-        let veh = VehicleController3d::register(
-            &mut partial,
-            EXT_VEHICLE,
-            chassis,
-            compact_vehicle_desc(),
-        )
-        .unwrap();
-        let _sb = SoftBodyController3d::register(
-            &mut partial,
-            EXT_SOFTBODY,
-            SoftBodyAsset3d::cloth_grid(3, 3, 0.3, 0.08, 1e-5, 1e-3).unwrap(),
-            BodyPose3d::new(Vec3::new(4.0, 2.2, 0.0), Quat::IDENTITY),
-            SoftBodyConfig3d::default(),
-        )
-        .unwrap();
-        partial.step(DT).unwrap();
-        let before_digest = partial.state_digest(DigestMode::ExactInternal).unwrap();
-        let mut reg = CustomConstraintRegistry3d::new();
-        veh.register_codec(&mut reg).unwrap();
-        assert_eq!(
-            partial.decode_binary_state_with_registry(GOLDEN_3D_EXTENSIONS, &reg),
-            Err(PhysicsError::BinaryCapabilityMissing)
-        );
-        assert_eq!(
-            partial.state_digest(DigestMode::ExactInternal).unwrap(),
-            before_digest
-        );
-    }
-
-    // 5. Register a mismatched extension set (same count = 4, wrong extension ID).
-    {
-        let mut mismatched = World3d::new();
-        let floor = mismatched
-            .create_body(BodyDesc3d::static_at(Vec3::ZERO))
-            .unwrap();
-        mismatched
-            .attach_shape(
-                floor,
-                ShapeDesc3d::new(Shape3d::HalfSpace(
-                    HalfSpace3d::try_new(Vec3::Y, 0.0).unwrap(),
-                )),
-            )
-            .unwrap();
-        let proxy = mismatched
-            .create_body(BodyDesc3d::kinematic_at(Vec3::new(-4.0, 0.9, 0.0)))
-            .unwrap();
-        let _ch = CharacterVirtual3d::register(
-            &mut mismatched,
-            EXT_CHAR,
-            CharacterSettings3d {
-                enable_inner_body: Some(proxy),
-                ..Default::default()
-            },
-            Vec3::new(-4.0, 0.9, 0.0),
-        )
-        .unwrap();
-        let chassis = mismatched
-            .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.85, 0.0)))
-            .unwrap();
-        let mut hull = ShapeDesc3d::new(Shape3d::Box(
-            Box3d::try_new(Vec3::new(0.8, 0.25, 1.45)).unwrap(),
-        ));
-        hull.density = 500.0;
-        mismatched.attach_shape(chassis, hull).unwrap();
-        let veh = VehicleController3d::register(
-            &mut mismatched,
-            EXT_VEHICLE,
-            chassis,
-            compact_vehicle_desc(),
-        )
-        .unwrap();
-        let _sb = SoftBodyController3d::register(
-            &mut mismatched,
-            EXT_SOFTBODY,
-            SoftBodyAsset3d::cloth_grid(3, 3, 0.3, 0.08, 1e-5, 1e-3).unwrap(),
-            BodyPose3d::new(Vec3::new(4.0, 2.2, 0.0), Quat::IDENTITY),
-            SoftBodyConfig3d::default(),
-        )
-        .unwrap();
-        // Register a second SoftBody under EXT_RAGDOLL + 999 instead of RagdollPool3d.
-        let _wrong = SoftBodyController3d::register(
-            &mut mismatched,
-            EXT_RAGDOLL + 999,
-            SoftBodyAsset3d::cloth_grid(3, 3, 0.3, 0.08, 1e-5, 1e-3).unwrap(),
-            BodyPose3d::new(Vec3::new(8.0, 2.2, 0.0), Quat::IDENTITY),
-            SoftBodyConfig3d::default(),
-        )
-        .unwrap();
-        mismatched.step(DT).unwrap();
-        let before_digest = mismatched.state_digest(DigestMode::ExactInternal).unwrap();
-        let mut reg = CustomConstraintRegistry3d::new();
-        veh.register_codec(&mut reg).unwrap();
-        assert_eq!(
-            mismatched.decode_binary_state_with_registry(GOLDEN_3D_EXTENSIONS, &reg),
-            Err(PhysicsError::BinaryCapabilityMissing)
-        );
-        assert_eq!(
-            mismatched.state_digest(DigestMode::ExactInternal).unwrap(),
-            before_digest
-        );
     }
 }
 

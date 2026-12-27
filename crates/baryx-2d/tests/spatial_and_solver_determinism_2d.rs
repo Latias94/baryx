@@ -660,20 +660,21 @@ fn m3_p1_7_hooks_wake_retry_completes_and_skips_sleeping_contacts() {
     assert_eq!(w.is_body_awake(far_sleeper), Some(false));
 }
 
-/// M3-P1-8: `remove_user_constraint` wakes sleeping bodies, and `JointKind2d::Motor` prevents sleep.
+/// M3-P1-8: `remove_custom_constraint` wakes sleeping bodies, and `JointKind2d::Motor` prevents sleep.
 #[test]
-fn m3_p1_8_remove_user_constraint_wakes_and_motor_prevents_sleep() {
+fn m3_p1_8_remove_custom_constraint_wakes_and_motor_prevents_sleep() {
     #[derive(Clone)]
     struct DummyConstraint(Vec<BodyId>);
-    impl WorldExtension for DummyConstraint {
-        fn extension_id(&self) -> u32 {
-            777
+    impl UserConstraint2d for DummyConstraint {
+        fn prevents_sleep(&self) -> bool {
+            false
         }
-        fn capture_tier1(&self, _: &mut Vec<u8>) {}
-        fn restore_tier1(&mut self, _: &[u8]) -> Result<(), PhysicsError> {
+        fn jacobian(&self, _: usize, _: BodyId) -> (Vec2, f32) {
+            (Vec2::X, 0.)
+        }
+        fn encode_deterministic(&self, _: &mut CanonicalHasher) -> Result<(), PhysicsError> {
             Ok(())
         }
-        fn encode_deterministic(&self, _: &mut CanonicalHasher) {}
     }
     impl UserConstraint for DummyConstraint {
         fn bodies(&self) -> &[BodyId] {
@@ -681,18 +682,17 @@ fn m3_p1_8_remove_user_constraint_wakes_and_motor_prevents_sleep() {
         }
     }
 
-    // 1. remove_user_constraint wakes sleeping body.
+    // 1. remove_custom_constraint wakes sleeping body.
     {
         let mut w = World2d::new();
         let b = w
             .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 5.0)))
             .unwrap();
         w.attach_shape(b, box_desc(0.5, 0.5)).unwrap();
+        let key = w.add_custom_constraint(DummyConstraint(vec![b])).unwrap();
         w.set_body_sleeping(b, true).unwrap();
-        w.register_user_constraint(DummyConstraint(vec![b]), 1, 0)
-            .unwrap();
         assert_eq!(w.is_body_awake(b), Some(false));
-        w.remove_user_constraint(777).unwrap();
+        w.remove_custom_constraint(key).unwrap();
         assert_eq!(w.is_body_awake(b), Some(true));
         step_n(&mut w, 10);
         assert!(w.body_transform(b).unwrap().p.y < 4.9);

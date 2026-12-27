@@ -74,19 +74,6 @@ fn dense_sweeps() {
     assert_eq!(COUNTER.counts(), before);
 }
 
-struct RejectRestore;
-impl WorldExtension for RejectRestore {
-    fn extension_id(&self) -> u32 {
-        42
-    }
-    fn capture_tier1(&self, _: &mut Vec<u8>) {
-        panic!("unexpected extension capture")
-    }
-    fn restore_tier1(&mut self, _: &[u8]) -> Result<(), PhysicsError> {
-        Err(PhysicsError::InvalidParameter)
-    }
-    fn encode_deterministic(&self, _: &mut foundation::hash::CanonicalHasher) {}
-}
 fn one_page_transactions() {
     let mut world = World3d::try_with_config(
         Vec3::ZERO,
@@ -116,8 +103,6 @@ fn one_page_transactions() {
         let tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
         world.create_articulation(tree).unwrap();
     }
-    // Only public core transactions exclude extensions. The limited step above is journaled.
-    world.register_extension(Box::new(RejectRestore)).unwrap();
     let mut scratch = World3dCoreCheckpoint::default();
     let mut nested = World3dCoreCheckpoint::default();
     let mut before_restore = None;

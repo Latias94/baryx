@@ -34,7 +34,7 @@ const fn world_kind_3d<P: WorldPos3>() -> WorldKind {
 }
 
 /// Captures a [`RecordingStepProfile`] from `world.step_profile()`, `world.stats()`,
-/// `world.extension_count()`, and active/sleeping contact manifolds.
+/// `world.custom_constraint_count()`, and active/sleeping contact manifolds.
 pub fn capture_step_profile_3d<P: WorldPos3>(world: &World3dCore<P>) -> RecordingStepProfile {
     let prof = world.step_profile();
     let stats = world.stats();
@@ -65,7 +65,7 @@ pub fn capture_step_profile_3d<P: WorldPos3>(world: &World3dCore<P>) -> Recordin
         sleeping_count: stats.sleeping_dynamic_body_count.min(u32::MAX as usize) as u32,
         contact_count: stats.contact_point_count.min(u32::MAX as usize) as u32,
         joint_count: stats.joint_count.min(u32::MAX as usize) as u32,
-        extension_count: world.extension_count().min(u32::MAX as usize) as u32,
+        custom_constraint_count: world.custom_constraint_count().min(u32::MAX as usize) as u32,
         max_penetration_m,
         max_contact_impulse: max_impulse,
     }

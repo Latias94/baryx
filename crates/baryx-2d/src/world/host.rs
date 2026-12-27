@@ -571,21 +571,15 @@ impl World2d {
             }
             graph.union_dynamic(c.body_a.index, c.body_b.index);
         }
-        if self.extensions.has_blocks() || !self.custom.is_empty() {
+        if !self.custom.is_empty() {
             let indices: Vec<_> = (0..self.bodies.len() as u32).collect();
-            if self.extensions.has_blocks() {
-                self.extensions
-                    .connect(&mut graph, &self.body_slots, &self.bodies, &indices);
-            }
-            if !self.custom.is_empty() {
-                self.custom.connect(
-                    &mut graph,
-                    &self.body_ids,
-                    &self.body_slots,
-                    &self.bodies,
-                    &indices,
-                );
-            }
+            self.custom.connect(
+                &mut graph,
+                &self.body_ids,
+                &self.body_slots,
+                &self.bodies,
+                &indices,
+            );
         }
         graph.finalize(true);
         let root = graph.island_root(id.index);

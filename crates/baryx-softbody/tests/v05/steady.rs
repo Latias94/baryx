@@ -1,10 +1,8 @@
 //! Runs inside the dedicated, single-test counting allocator binary.
 use super::*;
 const DT: f32 = 1. / 60.;
-fn register(w: &mut World3d, a: SoftBodyAsset3d, surface: bool) -> SoftBodyController3d {
-    SoftBodyController3d::register(
-        w,
-        1,
+fn controller(a: SoftBodyAsset3d, surface: bool) -> SoftBodyController3d {
+    SoftBodyController3d::new(
         a,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -57,7 +55,7 @@ pub fn large_faces() {
         .with_vertex_weight_map(map)
         .unwrap();
     let mut w = World3d::new();
-    let mut c = register(&mut w, a, true);
+    let mut c = controller(a, true);
     c.step(&mut w, DT).unwrap();
     for (i, patch) in c
         .particle_positions()
@@ -88,7 +86,7 @@ pub fn palette_sweep_and_readback() {
     )
     .unwrap();
     let mut w = World3d::new();
-    let mut c = register(&mut w, a, false);
+    let mut c = controller(a, false);
     let id = Transform3::IDENTITY;
     let mut binding = SkeletonBinding3d::new(
         &[Vec3::ZERO],

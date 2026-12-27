@@ -604,7 +604,7 @@ impl Geometry {
                 let z_axis = pose.q.rotate(Vec3::Z * r);
                 DebugDraw3d::line(self, pose.p - x_axis, pose.p + x_axis, mint);
                 DebugDraw3d::line(self, pose.p - z_axis, pose.p + z_axis, mint);
-                if let Ok(state) = ctrl.wheel_state(idx)
+                if let Ok(state) = ctrl.wheel_state(world, idx)
                     && state.grounded
                 {
                     DebugDraw3d::point(self, state.contact_point, 4.0, coral);
@@ -750,7 +750,7 @@ impl Geometry {
             let z_axis = pose.q.rotate(Vec3::Z * r);
             DebugDraw3d::line(self, pose.p - x_axis, pose.p + x_axis, mint);
             DebugDraw3d::line(self, pose.p - z_axis, pose.p + z_axis, mint);
-            if let Ok(state) = car.wheel_state(i)
+            if let Ok(state) = car.wheel_state(world, i)
                 && state.grounded
             {
                 DebugDraw3d::point(self, state.contact_point, 4., coral);

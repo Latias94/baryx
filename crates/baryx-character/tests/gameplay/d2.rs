@@ -531,12 +531,9 @@ fn participant_character2d_rollback_shift_and_binary_roundtrip() {
     world
         .attach_shape(target, ShapeDesc2d::new(cuboid(Vec2::splat(0.25))))
         .unwrap();
-    let mut player = CharacterVirtual2d::register_with_one_way_surfaces(
-        CharacterSettings2d::default(),
-        Vec2::Y * 0.82,
-        surfaces.clone(),
-    )
-    .unwrap();
+    let mut player = CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::Y * 0.82)
+        .and_then(|player| player.try_with_one_way_surfaces(surfaces.clone()))
+        .unwrap();
     let crouch_shape = cuboid(Vec2::new(0.25, 0.32));
     let crouched = player.register_shape(crouch_shape.clone()).unwrap();
     let standing = player.shape_id();

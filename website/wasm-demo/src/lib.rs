@@ -1034,7 +1034,10 @@ mod tests {
             if t == 60 || t == 120 {
                 tumbler.spawn(Vec2::new(0.0, 0.5)).unwrap();
             }
-            tumbler.world.step_with_scheduler(DT, &InlineScheduler).unwrap();
+            tumbler
+                .world
+                .step_with_scheduler(DT, &InlineScheduler)
+                .unwrap();
             // Recompute contacts at published poses, including pairs with no solver row.
             bodies.clear();
             tumbler.world.visit_shapes(|_, id, desc| {
@@ -1076,7 +1079,10 @@ mod tests {
         let mut snap = baryx_2d::World2dSnapshot::default();
         tumbler.world.capture_snapshot(&mut snap);
         for _ in 0..60 {
-            tumbler.world.step_with_scheduler(DT, &InlineScheduler).unwrap();
+            tumbler
+                .world
+                .step_with_scheduler(DT, &InlineScheduler)
+                .unwrap();
         }
         let d2 = tumbler
             .world
@@ -1084,7 +1090,10 @@ mod tests {
             .unwrap();
         tumbler.world.restore_snapshot(&snap).unwrap();
         for _ in 0..60 {
-            tumbler.world.step_with_scheduler(DT, &InlineScheduler).unwrap();
+            tumbler
+                .world
+                .step_with_scheduler(DT, &InlineScheduler)
+                .unwrap();
         }
         let d3 = tumbler
             .world

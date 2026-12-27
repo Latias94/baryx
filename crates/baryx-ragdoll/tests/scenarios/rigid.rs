@@ -78,8 +78,7 @@ fn multiple_pools_filter_only_their_own_disabled_pairs() {
     let origin = drop_pose();
     let animation = bind(&asset, origin);
     let mut first = RagdollPool3d::new(&mut world, asset.clone(), 2, origin).unwrap();
-    let mut second =
-        RagdollPool3d::with_extension_id(&mut world, asset.clone(), 1, origin, 100).unwrap();
+    let mut second = RagdollPool3d::new(&mut world, asset.clone(), 1, origin).unwrap();
     assert_eq!(
         first
             .spawn(&mut world, RagdollMode::Dynamic, &animation, &animation, DT)

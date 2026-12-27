@@ -120,7 +120,7 @@ fn failed_multi_body_transitions() {
     let pair = RagdollAsset3d::new(preset.bones()[..2].to_vec(), &[]).unwrap();
     let mut poses = [from; 2];
     pair.write_bind_poses(from, &mut poses).unwrap();
-    let mut pair_pool = RagdollPool3d::with_extension_id(&mut world, pair, 1, from, 43).unwrap();
+    let mut pair_pool = RagdollPool3d::new(&mut world, pair, 1, from).unwrap();
     let ids = pair_pool.instance(0).unwrap().body_ids();
     let (first, last) = (ids[0], ids[1]);
     for _ in 0..8 {

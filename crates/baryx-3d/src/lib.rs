@@ -127,7 +127,6 @@ pub use baryx_core::rollback::DigestMode;
 pub use baryx_core::{
     BodyChangeFlags, CoefficientCombineRule, ReconcileOutcome, ReconcilePolicy,
     events::*,
-    extension::WorldExtension,
     rollback::{RollbackRing, RollbackSnapshot},
     scheduler::*,
     solver_sets::{BodyType, LockedAxes3d, SolverConfig},

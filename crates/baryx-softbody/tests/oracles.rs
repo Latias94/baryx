@@ -6,13 +6,8 @@ use baryx_softbody::*;
 
 const DT: f32 = 1. / 60.;
 
-fn sheet(
-    w: &mut World3d,
-    a: SoftBodyAsset3d,
-    p: Vec3,
-    c: SoftBodyConfig3d,
-) -> SoftBodyController3d {
-    SoftBodyController3d::register(w, 1, a, BodyPose3d::new(p, Quat::IDENTITY), c).unwrap()
+fn sheet(a: SoftBodyAsset3d, p: Vec3, c: SoftBodyConfig3d) -> SoftBodyController3d {
+    SoftBodyController3d::new(a, BodyPose3d::new(p, Quat::IDENTITY), c).unwrap()
 }
 
 #[test]
@@ -34,7 +29,6 @@ fn torn_chain_lra_requires_the_original_anchor_component() {
     assert_eq!(a.lra_constraints(), &[LraConstraint3d::new(0, 1, 1.)]);
     let mut w = World3d::new();
     let mut s = sheet(
-        &mut w,
         a,
         Vec3::ZERO,
         SoftBodyConfig3d {
@@ -65,7 +59,6 @@ fn independent_explicit_tether_survives_pin_changes_and_unrelated_tears() {
         .unwrap();
         let mut w = World3d::new();
         let mut s = sheet(
-            &mut w,
             a,
             Vec3::ZERO,
             SoftBodyConfig3d {
@@ -90,7 +83,6 @@ fn self_collision_resumes_only_after_the_last_incident_edge_or_face_is_gone() {
     let separation = |a: SoftBodyAsset3d, cuts: &[usize]| {
         let mut w = World3d::new();
         let mut s = sheet(
-            &mut w,
             a,
             Vec3::ZERO,
             SoftBodyConfig3d {
@@ -179,7 +171,6 @@ fn auto_tear_uses_finite_lengths_and_strict_reported_strain() {
         )
         .unwrap();
         let mut s = sheet(
-            &mut w,
             a.clone(),
             Vec3::ZERO,
             SoftBodyConfig3d {
@@ -226,7 +217,6 @@ fn hanging_mass_first_update_and_equilibrium() {
         )
         .unwrap();
         let mut s = sheet(
-            &mut w,
             a,
             Vec3::ZERO,
             SoftBodyConfig3d {
@@ -258,7 +248,7 @@ fn hanging_drape_bounds_every_edge() {
     let mut w = World3d::new();
     let a = SoftBodyAsset3d::cloth_grid(9, 9, 0.12, 0.02, 1e-6, 0.002).unwrap();
     let edges = a.distance_constraints().to_vec();
-    let mut s = sheet(&mut w, a, Vec3::Y, Default::default());
+    let mut s = sheet(a, Vec3::Y, Default::default());
     s.set_wind(Vec3::Z * 2.).unwrap();
     let mut peak = 0f32;
     for _ in 0..120 {
@@ -294,7 +284,6 @@ fn cube_drop_bounces_without_inversion() {
     let rest: f32 = tets.iter().map(|t| t.rest_volume).sum();
     assert!((rest - 0.064).abs() < 1e-6);
     let mut s = sheet(
-        &mut w,
         a,
         Vec3::Y * 0.6,
         SoftBodyConfig3d {
@@ -367,7 +356,6 @@ fn collapsed_and_inverted_tetrahedra_recover_orientation() {
         )
         .unwrap();
         let mut s = sheet(
-            &mut w,
             a,
             Vec3::ZERO,
             SoftBodyConfig3d {
@@ -408,7 +396,6 @@ fn coincident_particles_separate_and_bounds_include_radii() {
     )
     .unwrap();
     let mut s = sheet(
-        &mut w,
         a,
         Vec3::ZERO,
         SoftBodyConfig3d {
@@ -438,7 +425,6 @@ fn coincident_distance_constraint_uses_rest_direction() {
     )
     .unwrap();
     let mut s = sheet(
-        &mut w,
         asset,
         Vec3::ZERO,
         SoftBodyConfig3d {
@@ -466,7 +452,6 @@ fn very_large_compliance_stays_finite_for_all_constraint_families() {
     )
     .unwrap();
     let mut s = sheet(
-        &mut w,
         asset,
         Vec3::ZERO,
         SoftBodyConfig3d {
@@ -493,7 +478,6 @@ fn one_iteration_inverted_tetrahedron_recovers_orientation_with_high_compliance(
     )
     .unwrap();
     let mut s = sheet(
-        &mut w,
         asset,
         Vec3::ZERO,
         SoftBodyConfig3d {
@@ -523,7 +507,6 @@ fn slack_chain_settles_to_a_symmetric_catenary() {
         .collect();
     let a = SoftBodyAsset3d::try_new(x, masses, vec![0.01; n], edges, vec![], vec![]).unwrap();
     let mut s = sheet(
-        &mut w,
         a,
         Vec3::ZERO,
         SoftBodyConfig3d {

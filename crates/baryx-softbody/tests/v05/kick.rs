@@ -72,9 +72,7 @@ fn full_kick_preserves_hair_cones_clearance_and_length() {
         max_frame_angular_velocity: 18.0,
         induced_wind_scale: 0.0,
     };
-    let mut hair = Soft::register(
-        &mut w,
-        2,
+    let mut hair = Soft::new(
         hair_asset.clone(),
         init_pose,
         Config {

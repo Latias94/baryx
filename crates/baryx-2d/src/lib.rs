@@ -11,13 +11,12 @@
 //! - Direct queries see edits immediately. Synchronize to publish a new query view. A ray starting inside a solid or on its
 //!   boundary returns `t = 0` with `started_inside` set. Read `moved_bodies()` and
 //!   `events()` after each step to update the host incrementally.
-//! - [World2d] always uses `f32`; `World2d::shift_origin` translates the world frame and notifies
-//!   registered extensions. `f64-world` adds `World2dF64`, where `shift_origin` / `set_origin`
+//! - [World2d] always uses `f32`; `World2d::shift_origin` translates the world frame. `f64-world` adds `World2dF64`, where `shift_origin` / `set_origin`
 //!   rebase only the internal local solver frame while leaving authoritative `f64` world
 //!   positions unchanged.
 //! - Supports ghost-vertex terrain chains ([ChainDesc2d]), radial explosions ([ExplosionDesc2d]),
 //!   aerodynamic wind ([WindDesc2d]), fluid buoyancy ([BuoyancySurface2d]), unified joint springs
-//!   ([JointSpring2d]), custom constraints ([CustomConstraint2d]), transactional `BARYXWLD` binary
+//!   ([JointSpring2d]), custom constraints ([UserConstraint2d]), transactional `BARYXWLD` binary
 //!   state frames ([BinaryLimits]), and RAII pull-model stepping ([WorldStep2d]).
 //!
 //! ## First steps
@@ -82,7 +81,11 @@
 extern crate alloc;
 
 pub use baryx_core as core;
-pub use baryx_core::RollbackParticipant;
+pub use baryx_core::{
+    RollbackParticipant,
+    extension::{ConstraintRow, ConstraintStageContext, UserConstraint},
+    graph::SolverOwner,
+};
 pub use baryx_foundation as foundation;
 pub use baryx_geom2d as geom;
 

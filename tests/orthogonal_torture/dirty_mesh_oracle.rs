@@ -357,9 +357,7 @@ fn dirty_mesh_120_bodies_softbody_character_and_simd_parity() {
     let cloth_asset =
         SoftBodyAsset3d::cloth_grid_with_options(4, 4, 0.25, 0.03, 1e-4, 1e-3, 0.05, Some(&[]))
             .unwrap();
-    let mut cloth = SoftBodyController3d::register(
-        &mut world,
-        1,
+    let mut cloth = SoftBodyController3d::new(
         cloth_asset,
         BodyPose3d::new(Vec3::new(-1.0, 1.4, -1.0), Quat::IDENTITY),
         SoftBodyConfig3d {

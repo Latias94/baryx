@@ -17,7 +17,7 @@ binary persistence, and an optional hybrid double-precision world (`World2dF64`)
   and deterministic island sleeping.
 - **Joints & custom constraints**: revolute, distance, weld, prismatic, motor, wheel, pogo, mover,
   filter, breakable limits, unified damped springs (`JointSpring2d`), and registry-serializable
-  K-body custom constraints (`CustomConstraint2d`).
+  K-body custom constraints (`UserConstraint2d`).
 - **Forces & queries**: radial occluded explosions (`ExplosionDesc2d`), aerodynamic wind drag/lift
   (`WindDesc2d`), hydrostatic buoyancy (`BuoyancySurface2d`), epoch-coherent raycasts, shape casts,
   point projections, and debug drawing (`DebugDraw2d`).

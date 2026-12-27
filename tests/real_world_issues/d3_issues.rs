@@ -1106,9 +1106,7 @@ fn softbody_split_impulse_50m_inverted_tet_and_lra_backstop() {
             vec![],
         )
         .unwrap();
-        let mut sb = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut sb = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -1136,9 +1134,7 @@ fn softbody_split_impulse_50m_inverted_tet_and_lra_backstop() {
         let asset = SoftBodyAsset3d::tetrahedral_box(1, 1, 1, cell, 0.1, 1e-5, 1e-8).unwrap();
         let tv = asset.volume_constraints()[0].vertices;
         let mut w = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
-        let mut sb = SoftBodyController3d::register(
-            &mut w,
-            2,
+        let mut sb = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::from_axis_angle(Vec3::Y, PI)),
             SoftBodyConfig3d {
@@ -1188,9 +1184,7 @@ fn softbody_split_impulse_50m_inverted_tet_and_lra_backstop() {
             .unwrap()
             .with_generated_lra(LraDistanceMode::Geodesic, 1.0)
             .unwrap();
-        let mut sb = SoftBodyController3d::register(
-            &mut w,
-            3,
+        let mut sb = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -1231,9 +1225,7 @@ fn softbody_split_impulse_50m_inverted_tet_and_lra_backstop() {
             })
             .collect();
         let cape_asset = cape_asset.with_skinned_constraints(skinned).unwrap();
-        let mut cape = SoftBodyController3d::register(
-            &mut w,
-            4,
+        let mut cape = SoftBodyController3d::new(
             cape_asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -2421,7 +2413,7 @@ fn baryx_m6_vehicle_dynamic_ferry_coupling_sleep_and_removal_3d() {
             car_tf.q.rotate(Vec3::Y)
         );
         for i in 0..4 {
-            let ws = car.wheel_state(i).unwrap();
+            let ws = car.wheel_state(&world, i).unwrap();
             assert!(ws.grounded && ws.contact_body == Some(ferry));
             assert!(ws.suspension_force > 500.0);
         }
@@ -2499,7 +2491,10 @@ fn baryx_m6_vehicle_dynamic_ferry_coupling_sleep_and_removal_3d() {
             "M6-02: vehicle failed to settle upright after ferry removal: tf={landed_tf:?}"
         );
         for i in 0..4 {
-            assert_ne!(car.wheel_state(i).unwrap().contact_body, Some(ferry));
+            assert_ne!(
+                car.wheel_state(&world, i).unwrap().contact_body,
+                Some(ferry)
+            );
         }
     }
 }
@@ -2606,7 +2601,10 @@ fn baryx_m8_ragdoll_swing_twist_drive_park_mass_and_replay_3d() {
 
     // Capture rollback snapshot, run perturbed active-drive replay, park, restore, and verify 0-bit match.
     let mut snapshot = World3dSnapshot::default();
+    use baryx::RollbackParticipant;
     world.capture_snapshot(&mut snapshot);
+    let mut saved = Vec::new();
+    pool.capture_state(&mut saved);
     let before_digest = world.state_digest(DigestMode::ExactInternal).unwrap();
 
     let run_replay = |w: &mut World3d, p: &mut RagdollPool3d| -> ([u8; 32], Vec<Transform3>) {
@@ -2639,7 +2637,9 @@ fn baryx_m8_ragdoll_swing_twist_drive_park_mass_and_replay_3d() {
     pool.set_active_target(slot2, &vec![Transform3::IDENTITY; asset.bones().len()])
         .unwrap();
     pool.park(&mut world, slot2).unwrap();
+    pool.validate_state(&saved).unwrap();
     world.restore_snapshot(&snapshot).unwrap();
+    pool.restore_state(&saved).unwrap();
 
     assert_eq!(
         world.state_digest(DigestMode::ExactInternal).unwrap(),

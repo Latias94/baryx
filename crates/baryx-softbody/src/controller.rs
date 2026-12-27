@@ -341,18 +341,6 @@ pub struct SoftBodyController3d<P: WorldPos3 = Vec3> {
 }
 
 impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
-    /// Compatibility constructor. The world and ID are unused. The caller owns
-    /// the controller and pairs its payload with the host snapshot.
-    pub fn register(
-        _world: &mut World3dCore<P>,
-        _extension_id: u32,
-        asset: SoftBodyAsset3d,
-        initial_pose: BodyPose3d<P>,
-        config: SoftBodyConfig3d,
-    ) -> Result<Self> {
-        Self::new(asset, initial_pose, config)
-    }
-
     /// Validate settings and allocate simulation and rollback storage.
     pub fn new(
         asset: SoftBodyAsset3d,
@@ -1468,9 +1456,7 @@ mod tests {
     fn strict_threshold_and_wake_only_on_new_cuts() {
         let a = SoftBodyAsset3d::cloth_grid(2, 2, 1., 1., 0., 0.).unwrap();
         let mut w = World3d::new();
-        let mut s = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut s = SoftBodyController3d::new(
             a,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -1529,9 +1515,7 @@ mod tests {
         )
         .unwrap();
         let mut w = World3d::new();
-        let mut s = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut s = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -1576,7 +1560,7 @@ mod tests {
         };
         let pose0 = BodyPose3d::new(Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY);
         let mut w = World3d::new();
-        let mut sb = SoftBodyController3d::register(&mut w, 1, asset.clone(), pose0, cfg).unwrap();
+        let mut sb = SoftBodyController3d::new(asset.clone(), pose0, cfg).unwrap();
 
         let assert_canonical = |sb: &SoftBodyController3d<Vec3>| {
             let patched = sb.state_digest();

@@ -29,7 +29,7 @@ import Preview from '../../../../components/Preview.astro';
 | `enable_self_collision` | `false` | 基于空间哈希的球体分离自碰撞（自动排除一环邻接粒子） |
 | `allow_sleeping` | `false` | 低速阈值休眠，受到冲量或风场变化时自动唤醒 |
 
-在捕获任何快照前，请为每个控制器分配世界内唯一的 `extension_id` 完成注册，这样 `World3dSnapshot`、`shift_origin` 与 `BARYXWLD` 二进制持久化就会自动接管其完整 XPBD 状态。单个软体可直接调用 `controller.step(&mut world, dt)`；存在多个软体控制器时，请按确定性顺序对每个控制器调用 `prepare_step(&mut world, dt, &scheduler)`，再统一调用一次 `world.step_with_scheduler(dt, &scheduler)`。
+宿主用 `SoftBodyController3d::new` 创建控制器，并用 `RollbackParticipant` 单独保存和恢复粒子状态。单个软体可调用 `controller.step(&mut world, dt)`。多个控制器按固定顺序调用 `prepare_step` 后，再统一调用一次 `world.step_with_scheduler`。
 
 ## 带 LRA、风场与精确回放的布料示例
 
@@ -48,9 +48,7 @@ fn main() -> Result<(), PhysicsError> {
     let asset = SoftBodyAsset3d::cloth_grid(9, 7, 0.2, 0.03, 1e-5, 0.01)?
         .with_generated_lra(LraDistanceMode::Geodesic, 1.05)?;
     let pose = BodyPose3d::new(Vec3::new(-0.8, 2.0, 0.0), Quat::IDENTITY);
-    let mut cloth = SoftBodyController3d::register(
-        &mut world,
-        1,
+    let mut cloth = SoftBodyController3d::new(
         asset,
         pose,
         SoftBodyConfig3d::default(),
@@ -58,13 +56,18 @@ fn main() -> Result<(), PhysicsError> {
     cloth.set_wind(Vec3::new(0.0, 0.1, 2.5))?;
 
     let mut snap = World3dSnapshot::default();
+    use baryx::RollbackParticipant;
     world.capture_snapshot(&mut snap);
+    let mut saved = Vec::new();
+    cloth.capture_state(&mut saved);
     for _ in 0..30 {
         cloth.step(&mut world, 1.0 / 60.0)?;
     }
     let expected = cloth.state_digest();
 
+    cloth.validate_state(&saved)?;
     world.restore_snapshot(&snap)?;
+    cloth.restore_state(&saved)?;
     for _ in 0..30 {
         cloth.step(&mut world, 1.0 / 60.0)?;
     }
@@ -113,9 +116,7 @@ fn main() -> Result<(), PhysicsError> {
         },
         ..Default::default()
     };
-    let mut hair = SoftBodyController3d::register(
-        &mut world,
-        1,
+    let mut hair = SoftBodyController3d::new(
         hair_asset,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         cfg,

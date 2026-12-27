@@ -67,9 +67,7 @@ fn make_unit_tet_cube(mu: f32, lambda: f32) -> SoftBodyAsset3d {
 fn g1_plane_normal_and_vortex_axis_bit_exact_roundtrip_zero_ulp_drift() {
     let asset = SoftBodyAsset3d::cloth_grid(3, 3, 0.2, 0.02, 1e-4, 1e-3).unwrap();
     let mut w = World3d::new();
-    let mut ctrl = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut ctrl = SoftBodyController3d::new(
         asset,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -129,10 +127,7 @@ fn g1_plane_normal_and_vortex_axis_bit_exact_roundtrip_zero_ulp_drift() {
 #[test]
 fn g1_subnormal_radii_rejected_after_flush() {
     let asset = SoftBodyAsset3d::cloth_grid(3, 3, 0.2, 0.02, 1e-4, 1e-3).unwrap();
-    let mut w = World3d::new();
-    let mut ctrl = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut ctrl = SoftBodyController3d::new(
         asset,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d::default(),
@@ -177,23 +172,11 @@ fn g1_cross_world_restore_preserves_initial_rot_for_hair_and_lod() {
 
     let rot90 = Quat::from_axis_angle(Vec3::Y, FRAC_PI_2).normalize();
     let mut w_rot = World3d::new();
-    let mut ctrl_rot = SoftBodyController3d::register(
-        &mut w_rot,
-        1,
-        asset.clone(),
-        BodyPose3d::new(Vec3::ZERO, rot90),
-        cfg,
-    )
-    .unwrap();
+    let mut ctrl_rot =
+        SoftBodyController3d::new(asset.clone(), BodyPose3d::new(Vec3::ZERO, rot90), cfg).unwrap();
     let mut w_id = World3d::new();
-    let mut ctrl_id = SoftBodyController3d::register(
-        &mut w_id,
-        1,
-        asset,
-        BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
-        cfg,
-    )
-    .unwrap();
+    let mut ctrl_id =
+        SoftBodyController3d::new(asset, BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY), cfg).unwrap();
 
     // Direction 1: capture 90°-spawned hair, restore into IDENTITY-spawned world, step both.
     ctrl_rot.set_lod_state(0.5, 1).unwrap();
@@ -213,9 +196,7 @@ fn g1_cross_world_restore_preserves_initial_rot_for_hair_and_lod() {
 
     // Direction 2: capture IDENTITY-spawned hair, restore into 90°-spawned world, step both.
     let mut w_id2 = World3d::new();
-    let mut ctrl_id2 = SoftBodyController3d::register(
-        &mut w_id2,
-        1,
+    let mut ctrl_id2 = SoftBodyController3d::new(
         ctrl_rot.asset().clone(),
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         cfg,
@@ -240,9 +221,7 @@ fn g1_cross_world_restore_preserves_initial_rot_for_hair_and_lod() {
 fn g1_local_collider_count_reads_locked_shared_immediately_after_restore() {
     let asset = SoftBodyAsset3d::cloth_grid(3, 3, 0.2, 0.02, 1e-4, 1e-3).unwrap();
     let mut w = World3d::new();
-    let mut ctrl = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut ctrl = SoftBodyController3d::new(
         asset,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d::default(),
@@ -289,9 +268,7 @@ fn g2_multi_substep_se3_translation_plus_90deg_rotation_zero_world_drift() {
     )
     .unwrap();
     let mut w = World3d::new();
-    let mut ctrl = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut ctrl = SoftBodyController3d::new(
         asset,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -347,9 +324,7 @@ fn g2_split_impulse_local_collider_no_pushout_spike_real_friction_and_sprint_zer
         )
         .unwrap();
         let mut w = World3d::new();
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut ctrl = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -385,9 +360,7 @@ fn g2_split_impulse_local_collider_no_pushout_spike_real_friction_and_sprint_zer
         )
         .unwrap();
         let mut w = World3d::new();
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut ctrl = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -427,9 +400,7 @@ fn g2_split_impulse_local_collider_no_pushout_spike_real_friction_and_sprint_zer
         )
         .unwrap();
         let mut w = World3d::new();
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut ctrl = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -480,10 +451,7 @@ fn g2_on_teleport_no_spurious_kick_and_strips_angular_fling_particles_and_rods()
             vec![],
         )
         .unwrap();
-        let mut w = World3d::new();
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut ctrl = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -524,9 +492,7 @@ fn g2_on_teleport_no_spurious_kick_and_strips_angular_fling_particles_and_rods()
         );
         let asset = SoftBodyAsset3d::hair_strands(&[strand]).unwrap();
         let mut w = World3d::new();
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut ctrl = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -604,9 +570,7 @@ fn g2_rigid_coupling_rotated_local_frame_axis_locked_inv_mass_and_broadphase() {
         vec![],
     )
     .unwrap();
-    let mut ctrl = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut ctrl = SoftBodyController3d::new(
         asset,
         BodyPose3d::new(Vec3::ZERO, rot90z),
         SoftBodyConfig3d {
@@ -653,9 +617,7 @@ fn g2_lod_step_interval_accumulates_dt_and_preserves_reference_motion() {
         )
         .unwrap();
         let mut w = World3d::new();
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut ctrl = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -710,9 +672,7 @@ fn g2_lod_step_interval_accumulates_dt_and_preserves_reference_motion() {
         )
         .unwrap();
         let mut w = World3d::new();
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut ctrl = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -750,9 +710,7 @@ fn g2_auto_recenter_keeps_local_colliders_and_frozen_lod_aligned() {
     )
     .unwrap();
     let mut w = World3d::new();
-    let mut ctrl = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut ctrl = SoftBodyController3d::new(
         asset,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -818,9 +776,7 @@ fn g2_tapered_capsule_small_cap_center_projects_in_one_shot() {
     )
     .unwrap();
     let mut w = World3d::new();
-    let mut ctrl = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut ctrl = SoftBodyController3d::new(
         asset,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -923,10 +879,7 @@ fn g3_zero_panic_api_bounds_and_invalid_inputs() {
     let rodless_bind =
         RenderStrandBinding3d::bind(&rodless, &[Vec3::new(0.5, 0.1, 0.0)], 1).unwrap();
     let rot90 = Quat::from_axis_angle(Vec3::Y, FRAC_PI_2).normalize();
-    let mut w = World3d::new();
-    let ctrl = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let ctrl = SoftBodyController3d::new(
         rodless,
         BodyPose3d::new(Vec3::ZERO, rot90),
         SoftBodyConfig3d::default(),
@@ -976,9 +929,7 @@ fn g3_neo_hookean_f64_schur_stiff_1e10_and_1e12_zero_rest_drift() {
         let asset = make_unit_tet_cube(stiffness, stiffness);
         let rest = asset.rest_positions().to_vec();
         let mut w = World3d::new();
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut ctrl = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -1024,9 +975,7 @@ fn g3_hair_grid_and_angle_limit_rotated_non_local_frame() {
     let rot90 = Quat::from_axis_angle(Vec3::Y, FRAC_PI_2).normalize();
     let origin = Vec3::new(3.0, 1.5, -2.0);
     let mut w = World3d::new();
-    let mut ctrl = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut ctrl = SoftBodyController3d::new(
         asset,
         BodyPose3d::new(origin, rot90),
         SoftBodyConfig3d {
@@ -1083,9 +1032,7 @@ fn g3_cosserat_rod_120deg_bend_twist_and_single_segment_horizontal_preload() {
             .with_cosserat_rods(rods, bends)
             .unwrap();
         let mut w = World3d::new();
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut ctrl = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -1122,9 +1069,7 @@ fn g3_cosserat_rod_120deg_bend_twist_and_single_segment_horizontal_preload() {
         desc.material.gravity_preload_factor = preload;
         let asset = SoftBodyAsset3d::hair_strands(&[desc]).unwrap();
         let mut w = World3d::new();
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut ctrl = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -1164,9 +1109,7 @@ fn g3_anim_drive_iteration_invariance_and_atomic_skinned_targets() {
         wm.anim_drive_damping[0] = 0.2;
         let asset = base.with_vertex_weight_map(wm).unwrap();
         let mut w = World3d::new();
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut ctrl = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -1213,9 +1156,7 @@ fn g3_anim_drive_iteration_invariance_and_atomic_skinned_targets() {
         .with_skinned_constraints(vec![SkinnedConstraint3d::new(0, 1.0, 0.0, 0.0)])
         .unwrap();
     let mut w = World3d::new();
-    let mut ctrl = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut ctrl = SoftBodyController3d::new(
         asset,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -1331,9 +1272,7 @@ fn g3_wind_zones_rankine_origin_shift_50km_precision_and_turbulence_bound() {
     )
     .unwrap();
     let mut w_a = World3d::new();
-    let mut ctrl_a = SoftBodyController3d::register(
-        &mut w_a,
-        1,
+    let mut ctrl_a = SoftBodyController3d::new(
         asset.clone(),
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -1344,9 +1283,7 @@ fn g3_wind_zones_rankine_origin_shift_50km_precision_and_turbulence_bound() {
     )
     .unwrap();
     let mut w_b = World3d::new();
-    let mut ctrl_b = SoftBodyController3d::register(
-        &mut w_b,
-        1,
+    let mut ctrl_b = SoftBodyController3d::new(
         asset,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -1404,10 +1341,7 @@ fn g3_cloth_proxy_skinning_boundary_extrapolation_exact_rest() {
         Vec3::new(0.20, -0.20, 0.01),
     ];
     let skin = ClothProxySkinning3d::bind(&asset, &render_rest).unwrap();
-    let mut w = World3d::new();
-    let ctrl = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let ctrl = SoftBodyController3d::new(
         asset,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d::default(),
@@ -1434,9 +1368,7 @@ fn g4_vertex_split_dedup_sphere_tear_lra_mass_fallback_and_debug_draw() {
         .with_max_split_vertices(2) // deliberately small to also exercise capacity fallback!
         .unwrap();
     let mut w = World3d::new();
-    let mut ctrl = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut ctrl = SoftBodyController3d::new(
         asset.clone(),
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -1540,9 +1472,7 @@ fn g4_plasticity_wrapped_bend_angle_and_elastic_tear_strain() {
         )
         .unwrap();
         let mut w = World3d::new();
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut ctrl = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -1578,9 +1508,7 @@ fn g4_plasticity_wrapped_bend_angle_and_elastic_tear_strain() {
     {
         let asset = SoftBodyAsset3d::cloth_grid(2, 3, 0.15, 0.02, 1e-5, 1e-2).unwrap();
         let mut w = World3d::new();
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut ctrl = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -1631,9 +1559,7 @@ fn g4_self_collision_huge_coords_large_triangle_multilayer_and_split_siblings() 
         )
         .unwrap();
         let mut w = World3d::new();
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut ctrl = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -1676,9 +1602,7 @@ fn g4_self_collision_huge_coords_large_triangle_multilayer_and_split_siblings() 
         .with_vertex_weight_map(wm)
         .unwrap();
         let mut w = World3d::new();
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut ctrl = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -1710,9 +1634,7 @@ fn g4_self_collision_huge_coords_large_triangle_multilayer_and_split_siblings() 
             .with_max_split_vertices(4)
             .unwrap();
         let mut w = World3d::new();
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut ctrl = SoftBodyController3d::new(
             asset.clone(),
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {

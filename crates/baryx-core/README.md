@@ -15,7 +15,7 @@
 | `graph`, `island`, `pair_table` | Deterministic 32-color ground-last constraint graph, island partitioning, and contact pair tables |
 | `solver_sets`, `material` | Three-tier `SolverSets`, `SolverConfig`, and `CoefficientCombineRule` |
 | `rollback`, `reconcile` | Pre-allocated `RollbackRing`, `DigestMode`, `ReconcilePolicy`, `ReconcileOutcome`, and `BodyChangeFlags` |
-| `binary`, `events`, `extension` | Flat 70-byte `SolverConfig` and `ExtensionRecord` wire codecs, deterministic event queues, and `WorldExtension` contracts |
+| `binary`, `events`, `extension` | Solver configuration codecs, deterministic event queues, host-owned `RollbackParticipant` state and world-owned `UserConstraint` blocks |
 | Root types | Shared `BuoyancyWakePolicy`, `UserConstraintId`, `SensorMode`, `DebugDrawFlags`, `DebugColorMode`, `DebugShapeMode`, and `IgnoredPairs` |
 
 ## Safety & Unsafe Confinement

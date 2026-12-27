@@ -265,3 +265,37 @@ pub(crate) fn assert_world_all_finite<P: WorldPos3>(world: &World3dCore<P>, ctx:
         }
     });
 }
+
+/// Keep checkpoints in stable host order. Validate every participant before any install.
+#[derive(Clone, Debug)]
+pub(crate) struct HostState(Vec<Vec<u8>>);
+impl HostState {
+    pub fn capture<P>(participants: &[&dyn baryx::RollbackParticipant<P>]) -> Self {
+        Self(
+            participants
+                .iter()
+                .map(|p| {
+                    let mut bytes = Vec::new();
+                    p.capture_state(&mut bytes);
+                    bytes
+                })
+                .collect(),
+        )
+    }
+    pub fn restore<P>(&self, participants: &mut [&mut dyn baryx::RollbackParticipant<P>]) {
+        assert_eq!(participants.len(), self.0.len());
+        for (p, bytes) in participants.iter().zip(&self.0) {
+            p.validate_state(bytes).unwrap();
+        }
+        for (p, bytes) in participants.iter_mut().zip(&self.0) {
+            p.restore_state(bytes).unwrap();
+        }
+    }
+}
+pub(crate) fn host_digest<P>(participants: &[&dyn baryx::RollbackParticipant<P>]) -> [u8; 32] {
+    let mut hash = baryx::foundation::hash::CanonicalHasher::new("baryx.test.host.v1");
+    for p in participants {
+        p.encode_deterministic(&mut hash);
+    }
+    hash.finalize()
+}

@@ -32,7 +32,6 @@ impl World2d {
             if self.prev_substep_h > 0.0 {
                 h.push_f32(self.prev_substep_h)?;
             }
-            self.extensions.hash(h)?;
             hash_config(h, &self.config)?;
             for pool in [&self.body_ids, &self.shape_ids, &self.joint_ids] {
                 // Nonzero even generations are the free list in ascending reuse order.

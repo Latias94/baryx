@@ -24,7 +24,6 @@ only_2d = [
     # 2D legacy/convenience aliases, predicates & distance-bounded point projection
     "canonical_digest",
     "cast_ray_with_predicate",
-    "extension",
     "project_point_within",
     "set_body_target_transform",
     # 2D custom constraint & breakable/spring joint APIs (3D uses user_constraint / set_joint_break_thresholds)
@@ -33,9 +32,7 @@ only_2d = [
     "custom_constraint_mut",
     "joint_break_limits",
     "joint_spring",
-    "register_constraint_rows",
-    "register_custom_constraint",
-    "register_solved_rows",
+    "add_custom_constraint",
     "remove_custom_constraint",
     "set_breakable_joint_parameters",
     "set_joint_break_limits",
@@ -151,7 +148,8 @@ only_3d = [
     "cast_shape_nonlinear_with_scratch",
     "cast_shape_with_scratch",
     # 3D point-velocity / combiner / digest / user-constraint naming
-    "register_extension_with_owner_check",
+    "register_user_constraint",
+    "remove_user_constraint",
     "try_free_velocity_at_point",
     "try_inverse_mass_at_point",
     "try_set_friction_combiner",
@@ -166,7 +164,6 @@ only_3d = [
 # CharacterVirtual2d vs CharacterVirtual3d
 only_2d = [
     # 2D one-way platformer surface helpers
-    "register_with_one_way_surfaces",
     "request_drop_through",
     "try_with_one_way_surfaces",
     "with_one_way_surfaces",

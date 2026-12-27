@@ -26,8 +26,8 @@ pub struct RecordingStepProfile {
     pub contact_count: u32,
     /// Live joints across active and sleeping sets.
     pub joint_count: u32,
-    /// Registered world extensions count.
-    pub extension_count: u32,
+    /// World-owned custom constraint count.
+    pub custom_constraint_count: u32,
     /// Deepest detected contact penetration in metres (`>= 0.0`, finite).
     pub max_penetration_m: f32,
     /// Peak normal contact impulse magnitude in N·s (`>= 0.0`, finite).
@@ -57,7 +57,7 @@ impl RecordingStepProfile {
         w.u32(self.sleeping_count)?;
         w.u32(self.contact_count)?;
         w.u32(self.joint_count)?;
-        w.u32(self.extension_count)?;
+        w.u32(self.custom_constraint_count)?;
         w.finite_f32(self.max_penetration_m)?;
         w.finite_f32(self.max_contact_impulse)?;
         Ok(())
@@ -73,7 +73,7 @@ impl RecordingStepProfile {
         let sleeping_count = r.u32()?;
         let contact_count = r.u32()?;
         let joint_count = r.u32()?;
-        let extension_count = r.u32()?;
+        let custom_constraint_count = r.u32()?;
         let max_penetration_m = r.finite_f32()?;
         let max_contact_impulse = r.finite_f32()?;
         if max_penetration_m < 0.0 || max_contact_impulse < 0.0 {
@@ -89,7 +89,7 @@ impl RecordingStepProfile {
             sleeping_count,
             contact_count,
             joint_count,
-            extension_count,
+            custom_constraint_count,
             max_penetration_m,
             max_contact_impulse,
         })

@@ -20,7 +20,7 @@ fn render_adjacency_tracks_tear_and_rollback() {
     .unwrap()
     .with_faces(vec![[0, 1, 2], [0, 2, 3]])
     .unwrap();
-    let mut c = register(&mut w, a);
+    let mut c = controller(a);
     let mut s = RenderReadbackScratch3d::new(&c).unwrap();
     let mut out = [RenderVertex3d::default(); 4];
     let mut snapshot = World3dSnapshot::default();
@@ -58,7 +58,7 @@ fn sparse_rows_use_reverse_lookup_for_both_live_reads_and_freeze() {
         .unwrap();
     assert_eq!(a.skinned_row(1), None);
     let mut w = World3d::new();
-    let mut c = register(&mut w, a);
+    let mut c = controller(a);
     c.update_skinned_targets(&[Vec3::Z, -Vec3::X], &[]).unwrap();
     c.set_lod_state(0., 1).unwrap();
     let expected = [-Vec3::X, Vec3::X, Vec3::Z];
@@ -71,11 +71,8 @@ fn sparse_rows_use_reverse_lookup_for_both_live_reads_and_freeze() {
 #[cfg(feature = "f64-world")]
 #[test]
 fn render_subtracts_far_origin_before_rounding() {
-    let mut w = World3dF64::new();
     let origin = DVec3::new(1e10, 1e10, -1e10);
-    let c = SoftBodyController3dF64::register(
-        &mut w,
-        1,
+    let c = SoftBodyController3dF64::new(
         particles(vec![Vec3::X * 0.125]),
         BodyPose3d::new(origin, Quat::IDENTITY),
         Default::default(),
@@ -102,7 +99,7 @@ fn swept_cloth_and_render_bytes_match_across_host_widths_and_workers() {
         .unwrap();
         let a = SoftBodyAsset3d::cloth_grid(13, 9, 0.04, 0.02, 1e-5, 0.001).unwrap();
         let uv: Vec<_> = a.rest_positions().iter().map(|p| [p.x, -p.y]).collect();
-        let mut c = register(&mut w, a);
+        let mut c = controller(a);
         let shape = |z| {
             LocalCollider3d::tapered_capsule(
                 Vec3::new(0.2, -0.1, z),

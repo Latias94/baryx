@@ -221,7 +221,6 @@ impl World2d {
         if !self.compounds.0.is_empty() {
             Arc::make_mut(&mut self.compounds).retire(body_id);
         }
-        self.extensions.destroy(body_id);
         self.custom.remove_body(body_id);
         self.cancel_target(body_id);
         Arc::make_mut(&mut self.shape_revision);
@@ -448,11 +447,11 @@ impl World2d {
         Ok(())
     }
 
-    // Validate all local publications before invoking a fallible extension or changing poses.
+    // Validate local publications before changing poses.
     pub(super) fn rebase_publications(
         &mut self,
         delta: Vec2,
-        shift_extensions: bool,
+        translate_world: bool,
         moved: impl Fn(usize, &BodyMoveRecord2d) -> (Vec2, Vec2),
     ) -> Result<(), PhysicsError> {
         if self
@@ -472,8 +471,8 @@ impl World2d {
         {
             return Err(PhysicsError::NonFinite);
         }
-        if shift_extensions {
-            self.extensions.shift(delta)?;
+        if translate_world {
+            self.custom.shift_origin(delta)?;
         }
         for c in self.contacts.iter_mut().chain(&mut self.sleeping_contacts) {
             for p in c.manifold.points_mut() {
@@ -486,13 +485,12 @@ impl World2d {
         Ok(())
     }
 
-    /// Shifts all body transforms by `-delta`, notifies registered extensions via
-    /// [`WorldExtension::on_shift_origin_2d`], and synchronizes query BVHs.
+    /// Shifts body transforms and synchronizes query BVHs.
     ///
     /// # Errors
     ///
     /// Returns [`PhysicsError::NonFinite`] if `delta` or any shifted body, target, contact, or
-    /// move coordinate overflows `f32`, or propagates any extension callback error atomically.
+    /// move coordinate overflows single precision.
     pub fn shift_origin(&mut self, delta: Vec2) -> Result<(), PhysicsError> {
         if !delta.is_finite() {
             return Err(PhysicsError::NonFinite);

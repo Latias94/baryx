@@ -15,8 +15,6 @@ pub struct BinaryLimits {
     pub max_triangles: usize,
     /// Maximum sections.
     pub max_sections: usize,
-    /// Maximum extension records.
-    pub max_extensions: usize,
     /// Maximum complete frame bytes.
     pub max_total_bytes: usize,
 }
@@ -29,7 +27,6 @@ impl Default for BinaryLimits {
             max_vertices: 16_785_409,
             max_triangles: 16_777_216,
             max_sections: 64,
-            max_extensions: 64,
             max_total_bytes: 160 << 20,
         }
     }
@@ -84,7 +81,6 @@ pub struct BinaryBudget {
     used_vertices: usize,
     used_triangles: usize,
     used_sections: usize,
-    used_extensions: usize,
     used_total_bytes: usize,
 }
 
@@ -100,7 +96,6 @@ impl BinaryBudget {
             used_vertices: 0,
             used_triangles: 0,
             used_sections: 0,
-            used_extensions: 0,
             used_total_bytes: 0,
         }
     }
@@ -122,7 +117,6 @@ impl BinaryBudget {
             BinaryLimitKind::Joints => self.used_joints,
             BinaryLimitKind::Vertices => self.used_vertices,
             BinaryLimitKind::Triangles => self.used_triangles,
-            BinaryLimitKind::Extensions => self.used_extensions,
             BinaryLimitKind::Frames
             | BinaryLimitKind::Commands
             | BinaryLimitKind::CommandBytes
@@ -151,10 +145,6 @@ impl BinaryBudget {
                 .limits
                 .max_triangles
                 .saturating_sub(self.used_triangles),
-            BinaryLimitKind::Extensions => self
-                .limits
-                .max_extensions
-                .saturating_sub(self.used_extensions),
             BinaryLimitKind::Frames
             | BinaryLimitKind::Commands
             | BinaryLimitKind::CommandBytes
@@ -178,7 +168,6 @@ impl BinaryBudget {
             BinaryLimitKind::Joints => (&mut self.used_joints, self.limits.max_joints),
             BinaryLimitKind::Vertices => (&mut self.used_vertices, self.limits.max_vertices),
             BinaryLimitKind::Triangles => (&mut self.used_triangles, self.limits.max_triangles),
-            BinaryLimitKind::Extensions => (&mut self.used_extensions, self.limits.max_extensions),
             BinaryLimitKind::Frames
             | BinaryLimitKind::Commands
             | BinaryLimitKind::CommandBytes
@@ -199,7 +188,6 @@ impl BinaryLimits {
             max_joints: usize::MAX,
             max_vertices: usize::MAX,
             max_triangles: usize::MAX,
-            max_extensions: usize::MAX,
         }
     }
     /// Checks that the byte budget can accommodate a world header.

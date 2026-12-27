@@ -167,9 +167,7 @@ fn layer1_local_space_sprint_spin_teleport_and_velocity_caps() {
             },
             ..Default::default()
         };
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut ctrl = SoftBodyController3d::new(
             cloth_asset.clone(),
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             cfg,
@@ -211,9 +209,7 @@ fn layer1_local_space_sprint_spin_teleport_and_velocity_caps() {
             },
             ..Default::default()
         };
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            2,
+        let mut ctrl = SoftBodyController3d::new(
             cloth_asset.clone(),
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             cfg,
@@ -289,9 +285,7 @@ fn layer1_local_space_sprint_spin_teleport_and_velocity_caps() {
         }
         let graded_asset = cloth_asset.clone().with_vertex_weight_map(wm).unwrap();
         let mut w = World3d::new();
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            3,
+        let mut ctrl = SoftBodyController3d::new(
             graded_asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -352,9 +346,7 @@ fn layer2_cosserat_cantilever_euler_bernoulli_trend() {
         desc.material.angular_damping = 6.0;
         let asset = SoftBodyAsset3d::hair_strands(&[desc]).unwrap();
         let mut w = World3d::new();
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut ctrl = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -431,9 +423,7 @@ fn layer2_cosserat_ribbon_spin_crosswind_zero_flip_and_length_drift() {
     let binding = RenderStrandBinding3d::bind(&asset, &render_rest, 2).unwrap();
 
     let mut w = World3d::new();
-    let mut ctrl = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut ctrl = SoftBodyController3d::new(
         asset.clone(),
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -584,9 +574,7 @@ fn layer2_gravity_preload_and_gradient_step_dependence() {
             desc.initial_gravity = Vec3::new(0.0, -9.81, 0.0);
             let asset = SoftBodyAsset3d::hair_strands(&[desc]).unwrap();
             let mut w = World3d::new();
-            let mut ctrl = SoftBodyController3d::register(
-                &mut w,
-                1,
+            let mut ctrl = SoftBodyController3d::new(
                 asset,
                 BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
                 SoftBodyConfig3d {
@@ -632,9 +620,7 @@ fn layer2_default_hair_material_flows_smoothly_without_root_kink() {
     let asset = SoftBodyAsset3d::hair_strands(&[desc]).unwrap();
 
     let mut w = World3d::new();
-    let mut ctrl = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut ctrl = SoftBodyController3d::new(
         asset,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -745,9 +731,7 @@ fn layer3_anime_combat_torture_two_layer_skirt_and_twintails_zero_penetration() 
         },
         ..Default::default()
     };
-    let mut skirt = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut skirt = SoftBodyController3d::new(
         skirt_asset.clone(),
         BodyPose3d::new(Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY),
         skirt_cfg,
@@ -762,9 +746,7 @@ fn layer3_anime_combat_torture_two_layer_skirt_and_twintails_zero_penetration() 
         local_space: skirt_cfg.local_space,
         ..Default::default()
     };
-    let mut hair = SoftBodyController3d::register(
-        &mut w,
-        2,
+    let mut hair = SoftBodyController3d::new(
         hair_asset.clone(),
         BodyPose3d::new(Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY),
         hair_cfg,
@@ -928,9 +910,7 @@ fn layer3_anime_combat_torture_two_layer_skirt_and_twintails_zero_penetration() 
     // Also verify InsideSphere & InsideCapsule safe containment bubbles!
     let bubble_asset = SoftBodyAsset3d::cloth_grid(4, 4, 0.1, 0.02, 1e-6, 1e-3).unwrap();
     let mut wb = World3d::new();
-    let mut cb = SoftBodyController3d::register(
-        &mut wb,
-        10,
+    let mut cb = SoftBodyController3d::new(
         bubble_asset.clone(),
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -974,9 +954,7 @@ fn layer4_vertex_split_tearing_mass_conservation_manifold_and_rollback() {
         .with_max_split_vertices(16)
         .unwrap();
     let mut w = World3d::new();
-    let mut ctrl = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut ctrl = SoftBodyController3d::new(
         asset.clone(),
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -1076,9 +1054,7 @@ fn layer4_vertex_split_tearing_mass_conservation_manifold_and_rollback() {
 fn layer4_plasticity_retains_dent_and_crease_with_clean_rollback() {
     let asset = SoftBodyAsset3d::cloth_grid(3, 2, 0.2, 0.05, 1e-5, 1e-4).unwrap();
     let mut w = World3d::new();
-    let mut ctrl = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut ctrl = SoftBodyController3d::new(
         asset.clone(),
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -1178,9 +1154,7 @@ fn layer4_neo_hookean_fem_ten_percent_compression_recovers_without_inversion() {
     let asset = SoftBodyAsset3d::neo_hookean_box(2, 2, 2, 0.25, 0.05, 50_000.0, 0.35).unwrap();
     let rest_vol: f32 = asset.neo_hookean_tets().iter().map(|t| t.rest_volume).sum();
     let mut w = World3d::new();
-    let mut ctrl = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut ctrl = SoftBodyController3d::new(
         asset.clone(),
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -1237,9 +1211,7 @@ fn layer4_wind_zones_hair_clumping_grid_proxy_skinning_and_lod() {
     {
         let asset = SoftBodyAsset3d::cloth_grid(4, 4, 0.1, 0.02, 1e-5, 1e-3).unwrap();
         let mut w = World3d::new();
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut ctrl = SoftBodyController3d::new(
             asset.clone(),
             BodyPose3d::new(Vec3::new(0.5, 0.5, 0.0), Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -1298,9 +1270,7 @@ fn layer4_wind_zones_hair_clumping_grid_proxy_skinning_and_lod() {
         let asset = SoftBodyAsset3d::hair_strands(&strands).unwrap();
         let run_spread = |grid_enabled: bool| -> f32 {
             let mut w = World3d::new();
-            let mut ctrl = SoftBodyController3d::register(
-                &mut w,
-                1,
+            let mut ctrl = SoftBodyController3d::new(
                 asset.clone(),
                 BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
                 SoftBodyConfig3d {
@@ -1357,9 +1327,7 @@ fn layer4_wind_zones_hair_clumping_grid_proxy_skinning_and_lod() {
         }
         let skinning = ClothProxySkinning3d::bind(&asset, &render_rest).unwrap();
         let mut w = World3d::new();
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut ctrl = SoftBodyController3d::new(
             asset.clone(),
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -1435,9 +1403,7 @@ fn layer4_wind_zones_hair_clumping_grid_proxy_skinning_and_lod() {
             .with_skinned_constraints(skinned)
             .unwrap();
         let mut w = World3d::new();
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            4,
+        let mut ctrl = SoftBodyController3d::new(
             asset.clone(),
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -1500,9 +1466,7 @@ fn run_v04_combined_trace<P: WorldPos3 + 'static>(
     .unwrap()
     .with_max_split_vertices(8)
     .unwrap();
-    let mut cloth = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut cloth = SoftBodyController3d::new(
         cloth_asset,
         BodyPose3d::new(origin, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -1554,9 +1518,7 @@ fn run_v04_combined_trace<P: WorldPos3 + 'static>(
         ),
     ])
     .unwrap();
-    let mut hair = SoftBodyController3d::register(
-        &mut w,
-        2,
+    let mut hair = SoftBodyController3d::new(
         hair_asset,
         BodyPose3d::new(origin.add_f32(Vec3::new(2.0, 0.0, 0.0)), Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -1577,9 +1539,7 @@ fn run_v04_combined_trace<P: WorldPos3 + 'static>(
 
     // 3. Stable Neo-Hookean FEM box.
     let fem_asset = SoftBodyAsset3d::neo_hookean_box(2, 2, 2, 0.15, 0.05, 25_000.0, 0.35).unwrap();
-    let mut fem = SoftBodyController3d::register(
-        &mut w,
-        3,
+    let mut fem = SoftBodyController3d::new(
         fem_asset,
         BodyPose3d::new(origin.add_f32(Vec3::new(-2.0, 0.0, 0.0)), Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -1652,9 +1612,7 @@ fn layer5_f64_world_fifty_kilometre_v04_parity() {
     )])
     .unwrap();
     let mut w = World3dF64::new();
-    let mut hair: SoftBodyController3dF64 = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut hair: SoftBodyController3dF64 = SoftBodyController3d::new(
         hair_asset,
         BodyPose3d::new(far_origin, Quat::IDENTITY),
         SoftBodyConfig3d {

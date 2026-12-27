@@ -831,6 +831,10 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         Ok(())
     }
+    /// Number of active world-owned constraint blocks.
+    pub fn custom_constraint_count(&self) -> usize {
+        self.s.custom.blocks.len()
+    }
     /// Register a rollback-cloneable K-body block. At least one endpoint must be dynamic.
     pub fn register_user_constraint<T: UserConstraint3d + Clone + 'static>(
         &mut self,

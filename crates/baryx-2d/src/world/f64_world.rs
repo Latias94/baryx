@@ -461,11 +461,7 @@ impl World2dF64 {
 
     /// Advances the local solver floating origin by `delta` (`origin <- origin + delta`).
     ///
-    /// Unlike [`World2d::shift_origin`]—which translates every body's world coordinates by
-    /// `-delta` and invokes [`WorldExtension::on_shift_origin_2d`]—`World2dF64::shift_origin`
-    /// only rebases the internal `f32` solver frame around the new origin. Authoritative `f64`
-    /// world positions remain unchanged, and registered [`WorldExtension`]s are **not** notified
-    /// via `on_shift_origin_2d`. Use [`Self::set_origin`] for an absolute destination.
+    /// Authoritative world positions remain unchanged. See [Self::set_origin].
     ///
     /// # Errors
     ///
@@ -479,9 +475,6 @@ impl World2dF64 {
     /// rebuilding local coordinates directly from authoritative `f64` world positions without
     /// accumulating drift and synchronizing query BVHs.
     ///
-    /// Authoritative `f64` world positions do not change, so registered [`WorldExtension`]s are
-    /// **not** notified via [`WorldExtension::on_shift_origin_2d`]. (Contrast with
-    /// [`World2d::shift_origin`], which translates the world frame itself.)
     ///
     /// # Errors
     ///
@@ -748,7 +741,7 @@ impl World2dF64 {
     }
 
     /// Run a fallible synchronization batch, including steps or keyframe restores.
-    /// On error restore the prior publication as well as the simulation and extensions.
+    /// On error restore the prior publication as well as the simulation.
     /// A failed rollback takes precedence over the original error.
     pub fn try_sync_transaction<T, E: From<PhysicsError>>(
         &mut self,
@@ -770,7 +763,7 @@ impl World2dF64 {
     }
 
     /// Restores this `World2dF64` bit-for-bit from `snapshot`.
-    /// Restore authoritative positions only after successful extension decoding.
+    /// Restore authoritative positions only after successful world restoration.
     pub fn restore_snapshot(&mut self, snapshot: &World2dF64Snapshot) -> Result<(), PhysicsError> {
         self.restore_state(snapshot)?;
         self.previous.clear();

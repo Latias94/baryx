@@ -60,7 +60,7 @@ fn main() -> Result<(), PhysicsError> {
         }
         controller.step(&mut w, 1. / 60., input)?;
     }
-    println!("Front load in N: {}", controller.wheel_state(0)?.suspension_force);
+    println!("Front load in N: {}", controller.wheel_state(&w, 0)?.suspension_force);
     Ok(())
 }
 ```
@@ -124,7 +124,7 @@ fn main() -> Result<(), PhysicsError> {
         };
         vehicle.step_with_stage_hooks(&mut w, dt, input, &mut assist)?;
     }
-    assert!(vehicle.wheel_state(0)?.grounded);
+    assert!(vehicle.wheel_state(&w, 0)?.grounded);
     assert!(w.body_transform(car).unwrap().p.z > 5.0);
     Ok(())
 }
@@ -144,4 +144,4 @@ Check loaded clearance before increasing grip. A bottomed suspension transfers l
 | `MotorcycleController3d` | `MotorcycleController3dF64` | Inline front/rear suspension, rear drive, bounded roll-lean spring, and transient counter-steer (`MotorcycleDesc3d`, `MotorcycleInput3d`, `MotorcycleTelemetry3d`) |
 | `TrackedVehicleController3d` | `TrackedVehicleController3dF64` | Two independent banks of `2..=16` roadwheels with skid-steering and neutral pivot turns (`TrackedVehicleDesc3d`, `TrackedVehicleInput3d::from_throttle_steer`, `TrackedVehicleTelemetry3d`) |
 
-Give each vehicle registered in the same world a distinct stable `extension_id`, call `prepare_step` (or `prepare_stored`) on each, and invoke `world.step(dt)` once per tick. See [motorcycle_and_tracked.rs](https://github.com/Latias94/baryx/blob/main/examples/motorcycle_and_tracked.rs) for a multi-vehicle ramp climb and leaning turn.
+Give each vehicle registered in the same world a stable `block_order`, call `prepare_step` (or `prepare_stored`) on each, and invoke `world.step(dt)` once per tick. See [motorcycle_and_tracked.rs](https://github.com/Latias94/baryx/blob/main/examples/motorcycle_and_tracked.rs) for a multi-vehicle ramp climb and leaning turn.

@@ -20,9 +20,8 @@ fn config() -> SoftBodyConfig3d {
     }
 }
 
-fn register(w: &mut World3d, asset: SoftBodyAsset3d, c: SoftBodyConfig3d) -> SoftBodyController3d {
-    SoftBodyController3d::register(w, 1, asset, BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY), c)
-        .unwrap()
+fn controller(asset: SoftBodyAsset3d, c: SoftBodyConfig3d) -> SoftBodyController3d {
+    SoftBodyController3d::new(asset, BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY), c).unwrap()
 }
 
 fn points(p: Vec<Vec3>) -> SoftBodyAsset3d {
@@ -55,7 +54,7 @@ fn binding(rest: &[Vec3], inv: Transform3) -> SkeletonBinding3d {
 fn canonical_inputs_survive_cached_reference_patch_restore_and_origin_shift() {
     fn trace(t: f32) -> [u8; 32] {
         let mut w = World3d::new();
-        let mut c = register(&mut w, points(vec![Vec3::Y]), config());
+        let mut c = controller(points(vec![Vec3::Y]), config());
         let pose = BodyPose3d::new(Vec3::new(1., t, -0.), Quat::from_xyzw(t, -0., -t, 1.));
         c.set_local_space_config(LocalSpaceConfig3d {
             linear_inertia_scale: t,
@@ -129,8 +128,7 @@ fn animated_trace(mode: SimdMode, stiffness: f32) -> [u8; 32] {
     ];
     let mut strand = HairStrandDesc3d::new(rest.clone(), 0.01);
     strand.material.global_pose_stiffness = StrandGradient3d::constant(stiffness);
-    let mut c = register(
-        &mut w,
+    let mut c = controller(
         SoftBodyAsset3d::hair_strands(&[strand]).unwrap(),
         SoftBodyConfig3d {
             substeps: 4,
@@ -202,8 +200,7 @@ fn collar_tracks_bones_but_manual_and_body_pins_remain_independent() {
     let mut w = World3d::new();
     let a = SoftBodyAsset3d::cloth_grid(3, 2, 0.1, 0.01, 1e-3, 1e-3).unwrap();
     let mut b = binding(a.rest_positions(), Transform3::IDENTITY);
-    let mut c = register(
-        &mut w,
+    let mut c = controller(
         a,
         SoftBodyConfig3d {
             substeps: 4,
@@ -240,8 +237,7 @@ fn isotropic_compression_rebounds_across_poisson_ratios() {
         let rest = vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
         let tet = NeoHookeanTet3d::from_youngs_poisson([0, 1, 2, 3], &rest, 50000., nu).unwrap();
         let mut w = World3d::new();
-        let mut c = register(
-            &mut w,
+        let mut c = controller(
             points(rest.clone())
                 .with_neo_hookean_tets(vec![tet])
                 .unwrap(),
@@ -277,7 +273,7 @@ fn small_cap_voronoi_region_uses_both_endpoints() {
         let q = p + n * d;
         assert!((shape.shape.signed_distance(q) - 0.01).abs() < 2e-7);
         let mut w = World3d::new();
-        let mut c = register(&mut w, points(vec![p]), config());
+        let mut c = controller(points(vec![p]), config());
         c.set_local_colliders(&[shape]).unwrap();
         c.step(&mut w, DT).unwrap();
         assert!((c.particle_position(0).unwrap() - q).length() < 2e-7);
@@ -297,7 +293,7 @@ fn moving_limb_uses_original_sweep_even_after_torso_pushout() {
             }
         };
         let mut w = World3d::new();
-        let mut c = register(&mut w, points(vec![Vec3::ZERO]), config());
+        let mut c = controller(points(vec![Vec3::ZERO]), config());
         c.set_local_colliders(&pair(-1.)).unwrap();
         c.set_local_colliders(&pair(1.)).unwrap();
         c.step(&mut w, DT).unwrap();
@@ -309,7 +305,7 @@ fn moving_limb_uses_original_sweep_even_after_torso_pushout() {
 #[test]
 fn simultaneous_contacts_get_a_second_clearance_pass() {
     let mut w = World3d::new();
-    let mut c = register(&mut w, points(vec![Vec3::ZERO]), config());
+    let mut c = controller(points(vec![Vec3::ZERO]), config());
     let planes = [
         LocalCollider3d::plane(Vec3::X, 0.),
         LocalCollider3d::plane(Vec3::new(-0.1, 1., 0.).normalize_or_zero(), 0.),
@@ -332,8 +328,7 @@ fn teleport_commits_collider_skin_and_animation_histories() {
         .unwrap()
         .with_skinned_constraints(vec![SkinnedConstraint3d::new(1, 0., 0., 0.)])
         .unwrap();
-    let mut c = register(
-        &mut w,
+    let mut c = controller(
         a,
         SoftBodyConfig3d {
             substeps: 4,
@@ -382,8 +377,7 @@ fn vrm_continuous_drag_is_independent_of_substeps_and_controller_damping() {
         .to_hair_material(DT)
         .unwrap();
         let mut w = World3d::new();
-        let mut c = register(
-            &mut w,
+        let mut c = controller(
             SoftBodyAsset3d::hair_strands(&[strand]).unwrap(),
             SoftBodyConfig3d {
                 substeps,
@@ -411,8 +405,7 @@ fn uv_sliver_cannot_dominate_a_larger_world_triangle() {
     ])
     .with_faces(vec![[0, 1, 2], [0, 3, 4]])
     .unwrap();
-    let mut w = World3d::new();
-    let c = register(&mut w, a, config());
+    let c = controller(a, config());
     let mut scratch = RenderReadbackScratch3d::new(&c).unwrap();
     let mut out = [RenderVertex3d::default(); 5];
     let uv = [[0., 0.], [1., 0.], [0., 1.], [0., 1.], [1e-18, 0.]];
@@ -437,8 +430,7 @@ fn runtime_unpin_splits_conservatively_and_spare_wind_replays() {
     )
     .unwrap();
     let mut w = World3d::new();
-    let mut c = register(
-        &mut w,
+    let mut c = controller(
         asset,
         SoftBodyConfig3d {
             tear_mode: TearMode::VertexSplit,
@@ -485,8 +477,7 @@ fn surface_only_separates_three_layers_in_reverse_index_order() {
         .with_vertex_weight_map(map)
         .unwrap();
     let mut w = World3d::new();
-    let mut c = register(
-        &mut w,
+    let mut c = controller(
         asset,
         SoftBodyConfig3d {
             enable_surface_self_collision: true,
@@ -515,8 +506,7 @@ fn world_contact_has_priority_over_hard_hair_cone() {
     sphere(&mut w, BodyDesc3d::static_at(center), 0.1);
     let mut d = HairStrandDesc3d::new(vec![Vec3::ZERO, Vec3::Y], 0.01);
     d.material.angle_limit = Some(0.02);
-    let mut c = register(
-        &mut w,
+    let mut c = controller(
         SoftBodyAsset3d::hair_strands(&[d]).unwrap(),
         SoftBodyConfig3d {
             enable_rigid_coupling: true,
@@ -541,7 +531,7 @@ fn head_on_cone_repair_preserves_pivot_length_and_clears_overlapping_proxies() {
             .unwrap()
             .with_vertex_weight_map(map)
             .unwrap();
-        let mut c = register(&mut w, a, config());
+        let mut c = controller(a, config());
         let proxies = [
             LocalCollider3d::plane(-axis, -2.004),
             LocalCollider3d::plane(-axis, -2.),
@@ -583,8 +573,7 @@ fn rigid_broadphase_includes_animation_and_strand_gravity_in_both_frames() {
                 d.material.gravity_factor = StrandGradient3d::constant(1.);
                 SoftBodyAsset3d::hair_strands(&[d]).unwrap()
             };
-            let mut c = register(
-                &mut w,
+            let mut c = controller(
                 asset,
                 SoftBodyConfig3d {
                     enable_rigid_coupling: true,
@@ -615,8 +604,7 @@ fn face_ccd_catches_a_fast_sphere_across_multiple_substeps() {
         let a = points(vec![-Vec3::X - Vec3::Y, Vec3::X - Vec3::Y, Vec3::Y])
             .with_faces(vec![[0, 1, 2]])
             .unwrap();
-        let mut c = register(
-            &mut w,
+        let mut c = controller(
             a,
             SoftBodyConfig3d {
                 enable_rigid_coupling: true,
@@ -649,8 +637,7 @@ fn pin_impulse_wakes_face_ccd_and_pullback_survives_pose_resync() {
         let a = points(vec![-Vec3::X - Vec3::Y, Vec3::X - Vec3::Y, Vec3::Y, center])
             .with_faces(vec![[0, 1, 2]])
             .unwrap();
-        let mut c = register(
-            &mut w,
+        let mut c = controller(
             a,
             SoftBodyConfig3d {
                 enable_rigid_coupling: true,
@@ -701,8 +688,7 @@ fn compressed_tet_recovery_matches_wide_parallel_scatter() {
             },
         )
         .unwrap();
-        let mut c = register(
-            &mut w,
+        let mut c = controller(
             points(rest.clone()).with_neo_hookean_tets(tets).unwrap(),
             config(),
         );
@@ -736,8 +722,7 @@ fn manual_collar_pin_survives_binding_restore_and_mode_switch() {
     let asset = SoftBodyAsset3d::cloth_grid(3, 2, 0.1, 0.01, 1e-3, 1e-3).unwrap();
     let rest = asset.rest_positions().to_vec();
     let mut bones = binding(&rest, Transform3::IDENTITY);
-    let mut c = register(
-        &mut w,
+    let mut c = controller(
         asset,
         SoftBodyConfig3d {
             substeps: 4,
@@ -780,7 +765,7 @@ fn manual_collar_pin_survives_binding_restore_and_mode_switch() {
 #[test]
 fn cleared_sweep_does_not_transfer_limb_velocity() {
     let mut w = World3d::new();
-    let mut c = register(&mut w, points(vec![Vec3::ZERO]), config());
+    let mut c = controller(points(vec![Vec3::ZERO]), config());
     for x in [-1., 1.] {
         c.set_local_colliders(&[
             LocalCollider3d::plane(Vec3::X, 1.5),

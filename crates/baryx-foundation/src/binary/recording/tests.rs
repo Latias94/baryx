@@ -86,7 +86,7 @@ fn roundtrip_v1_with_commands_profile_and_compression() {
         sleeping_count: 20,
         contact_count: 96,
         joint_count: 12,
-        extension_count: 1,
+        custom_constraint_count: 1,
         max_penetration_m: 0.0025,
         max_contact_impulse: 14.75,
     };

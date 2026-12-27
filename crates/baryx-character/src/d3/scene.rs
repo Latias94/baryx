@@ -802,8 +802,24 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
                     match eligible(&mut hit) {
                         Ok(true)
                             if found.is_none_or(|old| {
-                                hit.fraction
-                                    .total_cmp(&old.fraction)
+                                (hit.fraction + 0.)
+                                    .total_cmp(&(old.fraction + 0.))
+                                    .then(
+                                        (hit.contact.separation + 0.)
+                                            .total_cmp(&(old.contact.separation + 0.)),
+                                    )
+                                    .then(hit.contact.body.cmp(&old.contact.body))
+                                    .then(hit.contact.shape.cmp(&old.contact.shape))
+                                    .then(
+                                        (old.contact.surface_normal.dot(old.contact.normal) + 0.)
+                                            .total_cmp(
+                                                &(hit
+                                                    .contact
+                                                    .surface_normal
+                                                    .dot(hit.contact.normal)
+                                                    + 0.),
+                                            ),
+                                    )
                                     .then(hit.key().cmp(&old.key()))
                                     .is_lt()
                             }) =>

@@ -27,7 +27,7 @@ fn pose() -> BodyPose3d {
 fn setup(asset: SoftBodyAsset3d, c: SoftBodyConfig3d) -> (World3d, SoftBodyController3d) {
     let mut world = World3d::new();
     world.set_gravity(Vec3::ZERO).unwrap();
-    let ctrl = SoftBodyController3d::register(&mut world, 1, asset, pose(), c).unwrap();
+    let ctrl = SoftBodyController3d::new(asset, pose(), c).unwrap();
     (world, ctrl)
 }
 
@@ -172,9 +172,7 @@ fn se3_transform_invariance_arbitrary_pose_and_rotated_gravity() {
     let run = |p: BodyPose3d, before: bool| {
         let mut world = World3d::new();
         world.set_gravity(p.q.rotate(-Vec3::Y * 9.81)).unwrap();
-        let mut c = SoftBodyController3d::register(
-            &mut world,
-            1,
+        let mut c = SoftBodyController3d::new(
             plate(),
             p,
             SoftBodyConfig3d {
@@ -718,9 +716,7 @@ fn degenerate_hinge_rotated_coincidence_and_hard_chain_lengths() {
     .unwrap();
     let mut w = World3d::new();
     let q = Quat::from_axis_angle(Vec3::Z, PI * 0.5);
-    let mut c =
-        SoftBodyController3d::register(&mut w, 1, a, BodyPose3d::new(Vec3::ZERO, q), config())
-            .unwrap();
+    let mut c = SoftBodyController3d::new(a, BodyPose3d::new(Vec3::ZERO, q), config()).unwrap();
     c.set_particle_pin(1, Vec3::ZERO).unwrap();
     c.clear_particle_pin(1).unwrap();
     c.step(&mut w, DT).unwrap();
@@ -790,9 +786,7 @@ fn neo_hookean_parallel_color_with_partial_simd_tail() {
             },
         )
         .unwrap();
-        let mut c = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut c = SoftBodyController3d::new(
             a.clone(),
             pose(),
             SoftBodyConfig3d {

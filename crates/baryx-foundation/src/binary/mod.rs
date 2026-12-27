@@ -63,8 +63,6 @@ impl WorldKind {
 pub mod capability {
     /// The frame contains articulation state.
     pub const ARTICULATION: u32 = 1 << 0;
-    /// The frame contains registered world extensions.
-    pub const EXTENSIONS: u32 = 1 << 1;
     /// The frame contains user-defined constraints.
     pub const CUSTOM_CONSTRAINTS: u32 = 1 << 2;
     /// The frame contains static streaming chunks.

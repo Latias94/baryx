@@ -24,12 +24,11 @@ mod commands;
 pub use commands::*;
 pub(crate) mod custom;
 pub use custom::{
-    CustomConstraint2d, CustomConstraintRegistry2d, DecodedConstraint2d,
-    MAX_USER_CONSTRAINT_ROWS_2D, UserConstraintCodec2d, UserConstraintId, solve_tgs_row,
+    CustomConstraintRegistry2d, DecodedConstraint2d, MAX_USER_CONSTRAINT_ROWS_2D, UserConstraint2d,
+    UserConstraintCodec2d, UserConstraintId, solve_tgs_row,
 };
 mod diff;
 pub use diff::*;
-pub(crate) mod extension;
 mod forces;
 pub use forces::*;
 mod hooks;
@@ -50,7 +49,6 @@ mod reconcile;
 pub use baryx_core::{BodyChangeFlags, ReconcileOutcome, ReconcilePolicy};
 mod trial;
 mod welding;
-pub use extension::*;
 use hooks::Passage;
 pub use hooks::*;
 pub use query::*;
@@ -183,7 +181,6 @@ impl WorldPositions<'_> {
 #[derive(Debug)]
 pub struct World2d {
     empty_roots: reconcile::EmptyRoots,
-    extensions: Extensions,
     custom: custom::Custom2d,
     friction_combiner: Option<Combiner2d>,
     restitution_combiner: Option<Combiner2d>,
@@ -333,7 +330,6 @@ impl Clone for World2d {
     fn clone(&self) -> Self {
         Self {
             empty_roots: self.empty_roots.clone(),
-            extensions: self.extensions.clone(),
             custom: {
                 let mut copy = self.custom.clone();
                 copy.adopt_handles();
@@ -463,7 +459,6 @@ impl World2d {
             trial: Default::default(),
             undo: Default::default(),
             islands: IslandTracker::new(),
-            extensions: Extensions::default(),
             custom: custom::Custom2d::default(),
             friction_combiner: None,
             restitution_combiner: None,

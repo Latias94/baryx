@@ -1010,8 +1010,14 @@ fn extensions_operate_cleanly_on_voxel_terrain_3d() {
             .unwrap();
         w.sync_queries().unwrap();
 
-        let mut actor =
-            CharacterVirtual3d::new(Default::default(), Vec3::new(1.2, 1.2, 1.2)).unwrap();
+        let mut actor = CharacterVirtual3d::new(
+            baryx::character::CharacterSettings3d {
+                step_forward_test: 0.35,
+                ..Default::default()
+            },
+            Vec3::new(1.2, 1.2, 1.2),
+        )
+        .unwrap();
         let mut cmds = CommandBuffer3d::new(0, 0, 1);
         for tick in 0..180_u64 {
             cmds.clear(tick);

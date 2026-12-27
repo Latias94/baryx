@@ -111,10 +111,7 @@ fn v04_oracle_cosserat_cantilever_euler_bernoulli_and_bishop_continuity() {
         desc.material.stretch_compliance = STRETCH_COMP;
         let asset = SoftBodyAsset3d::hair_strands(&[desc]).unwrap();
         let mut w = World3d::new();
-        let mut ctrl = SoftBodyController3d::register(
-            &mut w,
-            1,
-            asset,
+        let mut ctrl = SoftBodyController3d::new(asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
                 substeps: 8,
@@ -200,10 +197,7 @@ fn v04_oracle_cosserat_cantilever_euler_bernoulli_and_bishop_continuity() {
     let asset = SoftBodyAsset3d::hair_strands(&[desc]).unwrap();
     let rest_len = segs as f32 * seg_len;
     let mut w = World3d::new();
-    let mut ctrl = SoftBodyController3d::register(
-        &mut w,
-        2,
-        asset.clone(),
+    let mut ctrl = SoftBodyController3d::new(asset.clone(),
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
             substeps: 6,

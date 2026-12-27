@@ -27,8 +27,6 @@ fn add_box_body(
 }
 
 fn single_particle(
-    w: &mut World3d,
-    id: u32,
     pos: Vec3,
     radius: f32,
     inv_mass: f32,
@@ -43,7 +41,7 @@ fn single_particle(
         vec![],
     )
     .unwrap();
-    SoftBodyController3d::register(w, id, asset, BodyPose3d::new(pos, Quat::IDENTITY), cfg).unwrap()
+    SoftBodyController3d::new(asset, BodyPose3d::new(pos, Quat::IDENTITY), cfg).unwrap()
 }
 
 // =============================================================================
@@ -65,8 +63,6 @@ fn static_overlap_zero_restitution_no_ejection() {
         // Box top face is at y = 0.0. Particle radius = 0.05 -> surface contact is at y = 0.05.
         // Place particle 5 cm embedded at y = 0.0 with zero initial velocity and restitution = 0.
         let mut sb = single_particle(
-            &mut w,
-            1,
             Vec3::new(0.0, 0.0, 0.0),
             0.05,
             1.0,
@@ -117,9 +113,7 @@ fn falling_rotated_tet_cube_inverted_recovery_at_50m() {
 
         // Register at origin (so local coords are at y = -50 when moved!) with auto_recenter OFF,
         // and rotated 180 degrees around Y.
-        let mut sb = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut sb = SoftBodyController3d::new(
             asset.clone(),
             BodyPose3d::new(Vec3::ZERO, Quat::from_axis_angle(Vec3::Y, PI)),
             SoftBodyConfig3d {
@@ -207,8 +201,6 @@ fn deeply_embedded_particle_escapes_box_and_halfspace() {
         )
         .unwrap();
         let mut sb = single_particle(
-            &mut w,
-            1,
             Vec3::new(0.0, -0.5, 0.0),
             0.05,
             1.0,
@@ -238,8 +230,6 @@ fn deeply_embedded_particle_escapes_box_and_halfspace() {
             0.5,
         );
         let mut sb = single_particle(
-            &mut w,
-            2,
             Vec3::new(0.0, 0.6, 0.0), // 0.4 m inside top face y = 1.0
             0.05,
             1.0,
@@ -291,9 +281,7 @@ fn cloth_does_not_tunnel_through_trimesh_and_heightfield() {
         let asset =
             SoftBodyAsset3d::cloth_grid_with_options(4, 4, 0.15, 0.02, 1e-5, 1e-5, 0.05, Some(&[]))
                 .unwrap();
-        let mut sb = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut sb = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(
                 Vec3::new(-0.2, -0.02, 0.2),
@@ -352,9 +340,7 @@ fn trimesh_10k_terrain_cloth_collision_perf_and_accuracy() {
     let asset =
         SoftBodyAsset3d::cloth_grid_with_options(10, 10, 0.12, 0.02, 1e-5, 1e-5, 0.05, Some(&[]))
             .unwrap();
-    let mut sb = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut sb = SoftBodyController3d::new(
         asset,
         BodyPose3d::new(
             Vec3::new(35.0, 0.12, 35.0),
@@ -398,9 +384,7 @@ fn distant_fast_body_does_not_degrade_or_steal_cloth_contacts() {
     let asset =
         SoftBodyAsset3d::cloth_grid_with_options(4, 4, 0.15, 0.02, 1e-5, 1e-5, 0.05, Some(&[]))
             .unwrap();
-    let mut sb = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut sb = SoftBodyController3d::new(
         asset,
         BodyPose3d::new(
             Vec3::new(0.0, 0.08, 0.0),
@@ -438,8 +422,6 @@ fn off_center_dynamic_pin_and_spinning_box_coupling() {
 
     let local_anchor = Vec3::new(0.4, 0.2, 0.0);
     let mut sb = single_particle(
-        &mut w,
-        1,
         local_anchor,
         0.02,
         1.0, // 1 kg particle hanging on off-center spinning corner!
@@ -489,9 +471,7 @@ fn cloth_resting_on_sleeping_box_does_not_sink_or_wake() {
     let asset =
         SoftBodyAsset3d::cloth_grid_with_options(4, 4, 0.1, 0.005, 1e-5, 1e-5, 0.05, Some(&[]))
             .unwrap();
-    let mut sb = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut sb = SoftBodyController3d::new(
         asset,
         BodyPose3d::new(
             Vec3::new(-0.15, 1.041, 0.15),
@@ -525,8 +505,6 @@ fn shared_free_fall_zero_vertical_spurious_impulse() {
 
     // Particle touching the top of the sphere at y = 0.6 (r_sphere 0.5 + r_part 0.1).
     let mut sb = single_particle(
-        &mut w,
-        1,
         Vec3::new(0.0, 0.6, 0.0),
         0.1,
         1.0,
@@ -567,8 +545,6 @@ fn cpr_p1_16_translating_and_rotating_kinematic_bar_hits_particle() {
         0.0,
     );
     let mut sb = single_particle(
-        &mut w,
-        1,
         Vec3::new(1.8, 0.36, 0.0),
         0.1,
         1.0,
@@ -612,9 +588,7 @@ fn high_res_hanging_cloth_with_lra_bounded_under_low_iterations() {
             .unwrap();
         assert_eq!(asset.lra_constraints().len(), nx * (ny - 1));
 
-        let mut sb = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut sb = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -653,9 +627,7 @@ fn mutable_runtime_pin_lra_guard_and_recenter_history() {
         .unwrap()
         .with_generated_lra(LraDistanceMode::Euclidean, 1.0)
         .unwrap();
-    let mut sb = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut sb = SoftBodyController3d::new(
         asset,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d::default(),
@@ -711,9 +683,7 @@ fn fast_moving_skinned_cape_no_velocity_spike_and_respects_backstop() {
         .collect();
     let asset = asset.with_skinned_constraints(skinned).unwrap();
 
-    let mut sb = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut sb = SoftBodyController3d::new(
         asset,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -809,9 +779,7 @@ fn dihedral_bend_six_jolt_configurations_and_zero_inplane_coupling() {
         for angle_deg in [0.0_f32, 90.0, 180.0, 270.0] {
             let mut w = World3d::new();
             w.set_gravity(Vec3::ZERO).unwrap();
-            let mut sb = SoftBodyController3d::register(
-                &mut w,
-                1,
+            let mut sb = SoftBodyController3d::new(
                 asset.clone(),
                 BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
                 SoftBodyConfig3d {
@@ -859,9 +827,7 @@ fn dihedral_bend_six_jolt_configurations_and_zero_inplane_coupling() {
             vec![],
         )
         .unwrap();
-        let mut sb = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut sb = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -891,12 +857,9 @@ fn dihedral_bend_six_jolt_configurations_and_zero_inplane_coupling() {
 
 #[test]
 fn surface_raycast_hits_front_and_back_with_barycentrics() {
-    let mut w = World3d::new();
     let asset = SoftBodyAsset3d::cloth_grid(3, 3, 0.5, 0.05, 1e-5, 0.05).unwrap();
     assert_eq!(asset.faces().len(), 8);
-    let sb = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let sb = SoftBodyController3d::new(
         asset,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d::default(),
@@ -964,9 +927,7 @@ fn bullet_ccd_hits_cloth_face_between_vertices() {
     .with_faces(vec![[0, 2, 3], [0, 3, 1]])
     .unwrap();
 
-    let mut sb = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut sb = SoftBodyController3d::new(
         asset,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -1005,9 +966,7 @@ fn flag_flutters_and_free_leaf_reaches_wind_terminal_velocity() {
         let asset =
             SoftBodyAsset3d::cloth_grid_with_options(3, 3, 0.2, 0.02, 1e-5, 1e-5, 0.05, Some(&[]))
                 .unwrap();
-        let mut leaf = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut leaf = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -1046,9 +1005,7 @@ fn flag_flutters_and_free_leaf_reaches_wind_terminal_velocity() {
             Some(&pinned),
         )
         .unwrap();
-        let mut flag = SoftBodyController3d::register(
-            &mut w,
-            2,
+        let mut flag = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(
                 Vec3::ZERO,
@@ -1136,9 +1093,7 @@ fn inflatable_pressure_cube_expands_and_bounces() {
         .unwrap();
 
     let rest_vol = (2.0 * s) * (2.0 * s) * (2.0 * s);
-    let mut balloon = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut balloon = SoftBodyController3d::new(
         asset,
         BodyPose3d::new(Vec3::new(0.0, 0.8, 0.0), Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -1196,9 +1151,7 @@ fn f64_traveling_softbody_10km_auto_recenter_preserves_precision() {
 
     let mut w_far = World3dF64::new();
     w_far.set_gravity(Vec3::ZERO).unwrap();
-    let mut sb_far: SoftBodyController3dF64 = SoftBodyController3d::register(
-        &mut w_far,
-        1,
+    let mut sb_far: SoftBodyController3dF64 = SoftBodyController3d::new(
         asset.clone(),
         BodyPose3d::new(DVec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -1258,9 +1211,7 @@ fn resting_cloth_sleeps_and_wakes_on_rigid_impact() {
     let asset =
         SoftBodyAsset3d::cloth_grid_with_options(4, 4, 0.15, 0.02, 1e-5, 1e-5, 0.05, Some(&[]))
             .unwrap();
-    let mut sb = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut sb = SoftBodyController3d::new(
         asset,
         BodyPose3d::new(
             Vec3::new(-0.2, 0.062, 0.2),
@@ -1316,8 +1267,6 @@ fn collision_filter_ignores_excluded_layer() {
 
     // Softbody on layer 1 (does not match floor layer 2) -> passes straight through floor!
     let mut ignored = single_particle(
-        &mut w,
-        1,
         Vec3::new(0.0, 0.2, 0.0),
         0.05,
         1.0,
@@ -1328,8 +1277,6 @@ fn collision_filter_ignores_excluded_layer() {
     );
     // Softbody on layer 2 -> stops on floor!
     let mut colliding = single_particle(
-        &mut w,
-        2,
         Vec3::new(1.0, 0.2, 0.0),
         0.05,
         1.0,
@@ -1367,8 +1314,6 @@ fn cloth_on_ice_vs_rubber_respects_combined_friction() {
             floor_friction,
         );
         let mut sb = single_particle(
-            &mut w,
-            1,
             Vec3::new(0.0, 0.05, 0.0),
             0.05,
             1.0,
@@ -1416,8 +1361,6 @@ fn particle_in_compound_l_corner_collides_with_both_subshapes() {
 
     // Place particle penetrating BOTH the floor (y < 0.05) and the wall (x < 0.05).
     let mut sb = single_particle(
-        &mut w,
-        1,
         Vec3::new(0.01, 0.01, 0.0),
         0.05,
         1.0,
@@ -1490,8 +1433,6 @@ fn contact_listener_validates_scales_inv_mass_and_detects_sensors() {
     );
 
     let mut sb = single_particle(
-        &mut w,
-        1,
         Vec3::new(0.0, 0.0, 0.0),
         0.05,
         1.0,
@@ -1551,9 +1492,7 @@ fn self_collision_ignores_adjacent_edges_when_radius_exceeds_half_spacing() {
     )
     .unwrap();
 
-    let mut sb = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut sb = SoftBodyController3d::new(
         asset,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -1597,9 +1536,7 @@ fn tiny_dt_heavy_particle_zero_compliance_stays_finite() {
     )
     .unwrap();
 
-    let mut sb = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut sb = SoftBodyController3d::new(
         asset,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -1624,7 +1561,7 @@ fn tiny_dt_heavy_particle_zero_compliance_stays_finite() {
 #[test]
 fn tier1_baryxwld_binary_roundtrip_continues_bit_identically() {
     let make_scene = || {
-        let mut w = World3d::new();
+        let w = World3d::new();
         let asset = SoftBodyAsset3d::cloth_grid(4, 4, 0.15, 0.03, 1e-5, 0.05)
             .unwrap()
             .with_generated_lra(LraDistanceMode::Geodesic, 1.05)
@@ -1634,9 +1571,7 @@ fn tier1_baryxwld_binary_roundtrip_continues_bit_identically() {
                 SkinnedConstraint3d::new(15, 0.2, 0.0, 0.1),
             ])
             .unwrap();
-        let sb = SoftBodyController3d::register(
-            &mut w,
-            7,
+        let sb = SoftBodyController3d::new(
             asset,
             BodyPose3d::new(Vec3::Y, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -1736,9 +1671,7 @@ fn softbody_features_bit_exact_across_simd_and_workers() {
                 SkinnedConstraint3d::new(119, 0.3, 0.0, 0.15),
             ])
             .unwrap();
-        let mut cloth = SoftBodyController3d::register(
-            &mut w,
-            1,
+        let mut cloth = SoftBodyController3d::new(
             cloth_asset,
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -1762,9 +1695,7 @@ fn softbody_features_bit_exact_across_simd_and_workers() {
 
         // Parallel volumetric tet box with pressure + surface faces.
         let tet_asset = SoftBodyAsset3d::tetrahedral_box(3, 3, 3, 0.1, 0.08, 1e-5, 1e-8).unwrap();
-        let mut tet = SoftBodyController3d::register(
-            &mut w,
-            2,
+        let mut tet = SoftBodyController3d::new(
             tet_asset,
             BodyPose3d::new(Vec3::new(2.0, -1.0, 0.0), Quat::IDENTITY),
             SoftBodyConfig3d {
@@ -1839,9 +1770,7 @@ fn oriented_convex_face_sweeps_distinguish_tip_hits_from_near_misses() {
             .unwrap()
             .with_faces(vec![[0, 1, 2]])
             .unwrap();
-            let mut cloth = SoftBodyController3d::register(
-                &mut world,
-                1,
+            let mut cloth = SoftBodyController3d::new(
                 face,
                 BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
                 SoftBodyConfig3d {

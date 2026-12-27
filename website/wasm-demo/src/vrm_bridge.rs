@@ -413,7 +413,7 @@ pub extern "C" fn vrm_finalize_init() -> u32 {
             return 0;
         }
 
-        let mut world = World3d::new();
+        let world = World3d::new();
         let hair_local_space = LocalSpaceConfig3d {
             linear_inertia_scale: 0.95,
             angular_inertia_scale: 0.98,
@@ -447,9 +447,7 @@ pub extern "C" fn vrm_finalize_init() -> u32 {
                 local_space: hair_local_space,
                 ..Default::default()
             };
-            let Ok(mut ctrl) =
-                SoftBodyController3d::register(&mut world, 1, asset, head_frame, cfg)
-            else {
+            let Ok(mut ctrl) = SoftBodyController3d::new(asset, head_frame, cfg) else {
                 return 0;
             };
             if ctrl.on_teleport(head_frame).is_err() {
@@ -479,9 +477,7 @@ pub extern "C" fn vrm_finalize_init() -> u32 {
                 local_space: skirt_local_space,
                 ..Default::default()
             };
-            let Ok(mut ctrl) =
-                SoftBodyController3d::register(&mut world, 2, asset, hips_frame, cfg)
-            else {
+            let Ok(mut ctrl) = SoftBodyController3d::new(asset, hips_frame, cfg) else {
                 return 0;
             };
             if ctrl.on_teleport(hips_frame).is_err() {

@@ -79,8 +79,7 @@ fn main() -> Result<(), PhysicsError> {
 }
 ```
 
-The host owns each controller. The compatibility constructor `register` delegates to
-`new` and ignores its world and ID arguments. Keep each controller paired with its
+The host owns each controller created with `SoftBodyController3d::new`. Pair it with its
 world throughout simulation. `step` and `step_with_scheduler` advance the host once.
 If either the soft solve or the host step returns an error, the core transaction and
 controller backup roll both simulations back.

@@ -146,6 +146,7 @@ fn penetration_budget(a: &Shape2d, b: &Shape2d, slop: f32) -> f32 {
 
 // A separating witness can switch corners during a rotation. Track the
 // support envelope in the original contact normal throughout the sweep.
+#[derive(Clone, Copy)]
 struct Support<'a> {
     shape: &'a Shape2d,
     offset: Vec2,
@@ -153,30 +154,71 @@ struct Support<'a> {
     angle: f32,
 }
 impl Support<'_> {
+    fn local_support(&self, d: Vec2) -> Vec2 {
+        match self.shape.primitive() {
+            Shape2d::Circle(c) => c.center,
+            Shape2d::Box(b) => Vec2::new(
+                if d.x >= 0. {
+                    b.half_extents.x
+                } else {
+                    -b.half_extents.x
+                },
+                if d.y >= 0. {
+                    b.half_extents.y
+                } else {
+                    -b.half_extents.y
+                },
+            ),
+            Shape2d::Capsule(c) => {
+                if d.dot(c.a) >= d.dot(c.b) {
+                    c.a
+                } else {
+                    c.b
+                }
+            }
+            Shape2d::Segment(s) => {
+                if d.dot(s.a) >= d.dot(s.b) {
+                    s.a
+                } else {
+                    s.b
+                }
+            }
+            Shape2d::ChainSegment(s) => {
+                if d.dot(s.a) >= d.dot(s.b) {
+                    s.a
+                } else {
+                    s.b
+                }
+            }
+            Shape2d::Polygon(p) => {
+                let mut best = p.vertices()[0];
+                let mut best_d = d.dot(best);
+                for &v in &p.vertices()[1..] {
+                    let dv = d.dot(v);
+                    if dv > best_d {
+                        best_d = dv;
+                        best = v;
+                    }
+                }
+                best
+            }
+            Shape2d::Scaled(s) => Self {
+                shape: s.shape(),
+                ..*self
+            }
+            .local_support(d),
+        }
+    }
     fn height(&self, n: Vec2, t: f32) -> f32 {
         let q = Rot2::from_radians(self.angle * t) * self.rotation;
         let d = q.inv_rotate(n);
         // Round radii cancel in the difference of two support heights.
-        let extent = match self.shape.primitive() {
-            Shape2d::Circle(c) => d.dot(c.center),
-            Shape2d::Box(b) => d.abs().dot(b.half_extents),
-            Shape2d::Capsule(c) => max_f32(d.dot(c.a), d.dot(c.b)),
-            Shape2d::Segment(s) => max_f32(d.dot(s.a), d.dot(s.b)),
-            Shape2d::ChainSegment(s) => max_f32(d.dot(s.a), d.dot(s.b)),
-            Shape2d::Polygon(p) => p
-                .vertices()
-                .iter()
-                .map(|&v| d.dot(v))
-                .fold(f32::NEG_INFINITY, max_f32),
-            Shape2d::Scaled(s) => {
-                return Self {
-                    shape: s.shape(),
-                    ..*self
-                }
-                .height(n, t);
-            }
-        };
-        d.dot(self.offset) + extent
+        d.dot(self.offset + self.local_support(d))
+    }
+    fn support_arm(&self, n: Vec2, t: f32) -> Vec2 {
+        let q = Rot2::from_radians(self.angle * t) * self.rotation;
+        let d = q.inv_rotate(n);
+        q.rotate(self.offset + self.local_support(d))
     }
     fn curvature(&self) -> f32 {
         if self.angle == 0. {
@@ -192,24 +234,44 @@ impl Support<'_> {
 fn fraction_plus_slop(
     hit: &ShapeCastHit2d,
     relative: Vec2,
-    a: Support<'_>,
-    b: Support<'_>,
+    (arm, angle): (Vec2, f32),
+    (target_arm, target_angle): (Vec2, f32),
+    plane_query: Option<Support<'_>>,
     budget: f32,
 ) -> f32 {
     let rest = 1. - hit.fraction;
     let n = hit.contact_normal;
-    let ha = a.height(-n, hit.fraction);
-    let hb = b.height(n, hit.fraction);
-    let intrusion = |u: f32| {
-        let t = u * rest;
-        let at = hit.fraction + t;
-        -n.dot(relative * t) + (a.height(-n, at) - ha) + (b.height(n, at) - hb)
-    };
-    // Each vertex arc lies below its chord plus this error. Taking the
-    // maximum over vertices preserves that upper bound across switches.
-    let error = (a.curvature() + b.curvature()) * rest * rest * 0.125;
-    first_crossing(&intrusion, budget, (0., 0.), (1., intrusion(1.)), error, 16)
-        .map_or(1., |u| hit.fraction + rest * u)
+    if let Some(a) = plane_query {
+        let ha = a.height(-n, hit.fraction);
+        let intrusion = |u: f32| {
+            let t = u * rest;
+            let at = hit.fraction + t;
+            let dt = Rot2::from_radians(target_angle * t).rotate(target_arm) - target_arm;
+            -n.dot(relative * t - dt) + (a.height(-n, at) - ha)
+        };
+        // Each vertex arc lies below its chord plus this error. Taking the
+        // maximum over vertices preserves that upper bound across switches.
+        let error = (a.curvature() + target_angle * target_angle * target_arm.length())
+            * rest
+            * rest
+            * 0.125;
+        first_crossing(&intrusion, budget, (0., 0.), (1., intrusion(1.)), error, 16)
+            .map_or(1., |u| hit.fraction + rest * u)
+    } else {
+        let intrusion = |u: f32| {
+            let t = u * rest;
+            let dr = Rot2::from_radians(angle * t).rotate(arm) - arm;
+            let dt = Rot2::from_radians(target_angle * t).rotate(target_arm) - target_arm;
+            -n.dot(relative * t + dr - dt)
+        };
+        let error = (angle * angle * arm.length()
+            + target_angle * target_angle * target_arm.length())
+            * rest
+            * rest
+            * 0.125;
+        first_crossing(&intrusion, budget, (0., 0.), (1., intrusion(1.)), error, 16)
+            .map_or(1., |u| hit.fraction + rest * u)
+    }
 }
 
 // First crossing of a normal displacement budget on one constant-twist arc.
@@ -1376,7 +1438,8 @@ impl World2d {
             let body = &self.bodies[s.body_id.index as usize];
             body.local_center + s.local_transform.q.rotate(q.inv_rotate(r))
         };
-        let local_query = local_anchor(moving, Rot2::from_radians(query_angle * t) * pivot.q, r);
+        let mut local_query =
+            local_anchor(moving, Rot2::from_radians(query_angle * t) * pivot.q, r);
         let local_target = local_anchor(
             target,
             Rot2::from_radians(motion.signed_angle * remaining * t) * q,
@@ -1410,31 +1473,57 @@ impl World2d {
             };
             let ra = support(moving, offset, pivot.q, angle, r);
             support_arm = support(target, target_arm, q, other_angle, rt);
+            let plane_query = (other_angle == 0.
+                && slot.body_type() == BodyType::Static
+                && matches!(
+                    shape.primitive(),
+                    Shape2d::Box(_)
+                        | Shape2d::Segment(_)
+                        | Shape2d::ChainSegment(_)
+                        | Shape2d::Polygon(_)
+                ))
+            .then_some(Support {
+                shape: &moving.shape,
+                offset,
+                rotation: pivot.q,
+                angle,
+            });
+            let budget = penetration_budget(&moving.shape, shape, self.config.linear_slop);
             let allow = fraction_plus_slop(
                 &hit,
                 rel,
-                Support {
-                    shape: &moving.shape,
-                    offset,
-                    rotation: pivot.q,
-                    angle,
-                },
-                Support {
-                    shape,
-                    offset: target_arm,
-                    rotation: q,
-                    angle: other_angle,
-                },
-                penetration_budget(&moving.shape, shape, self.config.linear_slop),
+                (ra, angle),
+                (support_arm, other_angle),
+                plane_query,
+                budget,
             );
             if allow >= 1. {
                 return None;
+            }
+            // If a witness is stationary or lifting while rotation swings a different
+            // corner into a static surface, advance to the switching corner's impact
+            // fraction and transfer the impulse lever arm to that plunging corner.
+            let mut switched_corner = false;
+            if let Some(sup) = plane_query
+                && angle != 0.
+                && allow > t
+            {
+                let dt_allow = allow - t;
+                let dr = Rot2::from_radians(angle * dt_allow).rotate(ra) - ra;
+                let witness_intrusion = -n.dot(rel * dt_allow + dr);
+                if witness_intrusion < budget * 0.5 {
+                    hit.fraction = allow;
+                    r = sup.support_arm(-n, allow);
+                    local_query =
+                        local_anchor(moving, Rot2::from_radians(query_angle * allow) * pivot.q, r);
+                    switched_corner = true;
+                }
             }
             // Keep the shared TOI pose to within the discrete contact skin.
             let speed = rel.length()
                 + abs_f32(angle) * ra.length()
                 + abs_f32(other_angle) * support_arm.length();
-            if hit.status != ShapeCastStatus2d::IterationCap {
+            if !switched_corner && hit.status != ShapeCastStatus2d::IterationCap {
                 hit.fraction = min_f32(allow, t + 32. * f32::EPSILON / speed);
             }
         }

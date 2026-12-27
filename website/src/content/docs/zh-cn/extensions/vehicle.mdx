@@ -60,7 +60,7 @@ fn main() -> Result<(), PhysicsError> {
         }
         controller.step(&mut w, 1. / 60., input)?;
     }
-    println!("Front load in N: {}", controller.wheel_state(0)?.suspension_force);
+    println!("Front load in N: {}", controller.wheel_state(&w, 0)?.suspension_force);
     Ok(())
 }
 ```
@@ -124,7 +124,7 @@ fn main() -> Result<(), PhysicsError> {
         };
         vehicle.step_with_stage_hooks(&mut w, dt, input, &mut assist)?;
     }
-    assert!(vehicle.wheel_state(0)?.grounded);
+    assert!(vehicle.wheel_state(&w, 0)?.grounded);
     assert!(w.body_transform(car).unwrap().p.z > 5.0);
     Ok(())
 }
@@ -144,4 +144,4 @@ fn main() -> Result<(), PhysicsError> {
 | `MotorcycleController3d` | `MotorcycleController3dF64` | 前后串联悬架、后轮驱动、限幅侧倾弹簧与瞬态反打转向（`MotorcycleDesc3d`、`MotorcycleInput3d`、`MotorcycleTelemetry3d`） |
 | `TrackedVehicleController3d` | `TrackedVehicleController3dF64` | 两侧独立 `2..=16` 个负重轮组，支持差速滑移转向与原地中心转向（`TrackedVehicleDesc3d`、`TrackedVehicleInput3d::from_throttle_steer`、`TrackedVehicleTelemetry3d`） |
 
-注册到同一物理世界的每辆载具都应分配唯一且稳定的 `extension_id`，每步先逐个调用 `prepare_step`（或 `prepare_stored`），再统一执行一次 `world.step(dt)`。多载具爬坡与压弯转向的完整示例参见 [motorcycle_and_tracked.rs](https://github.com/Latias94/baryx/blob/main/examples/motorcycle_and_tracked.rs)。
+注册到同一物理世界的每辆载具都应分配稳定的 `block_order`，每步先逐个调用 `prepare_step`（或 `prepare_stored`），再统一执行一次 `world.step(dt)`。多载具爬坡与压弯转向的完整示例参见 [motorcycle_and_tracked.rs](https://github.com/Latias94/baryx/blob/main/examples/motorcycle_and_tracked.rs)。

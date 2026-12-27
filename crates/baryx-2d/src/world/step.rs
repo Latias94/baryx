@@ -42,7 +42,7 @@ impl World2d {
         let _fp_guard = DeterministicFpGuard::enter();
 
         self.compact_contacts();
-        if hooks.is_some() || self.extensions.has_blocks() || !self.custom.is_empty() {
+        if hooks.is_some() || !self.custom.is_empty() {
             self.step_trial(
                 dt,
                 scheduler,
@@ -142,14 +142,8 @@ impl World2d {
         if !self.events.quarantined.is_empty() {
             self.active.retain(|&i| self.bodies[i].awake);
         }
-        self.extensions.dependencies(
-            &self.body_ids,
-            &mut self.bodies,
-            &self.body_slots,
-            &mut self.wake_queue,
-        )?;
         self.custom
-            .refresh_supports(&self.body_ids, &self.body_slots, &self.bodies);
+            .refresh_supports(&self.body_ids, &self.body_slots, &self.bodies)?;
         self.flush_wakes();
         if self.joints_dirty {
             self.resume_contacts();
@@ -356,12 +350,11 @@ impl World2d {
         for (d, &i) in self.active.iter().enumerate() {
             self.dense[i] = d as u32;
         }
-        // With no contact edges, sleeping, extensions, or custom constraints, the sorted active
+        // With no contact edges, sleeping, or custom constraints, the sorted active
         // slots and the joint list completely determine islands and colors.
         let cacheable = !self.config.enable_sleeping
             && self.contacts.is_empty()
             && !self.active_joints.is_empty()
-            && self.extensions.is_empty()
             && self.custom.is_empty()
             && self.events.quarantined.is_empty();
         let reuse = cacheable && self.joint_topology_len == Some(self.active.len());
@@ -374,7 +367,6 @@ impl World2d {
 
         // Stage 4: Build awake solver states + 32-color `ConstraintGraph`.
         self.build_constraint_graph_and_states(reuse)?;
-        self.extensions.reserve(&mut self.graph, &self.dense)?;
         let total_substeps = self
             .config
             .substeps
@@ -428,7 +420,6 @@ impl World2d {
             &self.graph,
             &mut self.solver_scratch,
             &mut self.pairs_by_color,
-            &mut self.extensions,
             solver_scheduler,
         )?;
         Ok((cacheable, prep))
@@ -529,7 +520,6 @@ impl World2d {
             &self.graph,
             &mut self.solver_scratch,
             &self.pairs_by_color,
-            &mut self.extensions,
             &mut self.custom,
             solver_scheduler,
         )?;
@@ -542,7 +532,6 @@ impl World2d {
             &self.graph,
             &mut self.solver_scratch,
             &self.pairs_by_color,
-            &mut self.extensions,
             &mut self.custom,
             solver_scheduler,
         )?;

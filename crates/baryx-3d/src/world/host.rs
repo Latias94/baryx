@@ -337,7 +337,7 @@ pub(super) fn subtract(p: DVec3, d: DVec3) -> DVec3 {
 impl<P: WorldPos3> World3dCore<P> {
     /// Subtract a world displacement from all poses, pending targets and spatial frames.
     /// Fixed pulley supports move with the world, including sleeping islands.
-    /// The subtraction uses world precision. Extension callbacks receive the full displacement.
+    /// The subtraction uses world precision.
     /// Queries are immediately available on success. Velocities and sleep membership are preserved.
     pub fn shift_origin(&mut self, delta: P) -> Res {
         finite(valid_pos(delta))?;
@@ -423,8 +423,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             world.refresh_all()?;
             world.publish()?;
-            world.s.custom.shift_cables(d)?;
-            world.edit_extensions(|_, e| e.on_shift_origin_3d(d))
+            world.s.custom.shift_cables(d)
         })?;
         for m in &mut self.moves {
             m.prev_pose.p = shift(m.prev_pose.p);
@@ -692,36 +691,8 @@ impl<P: WorldPos3> World3dCore<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ::core::sync::atomic::{AtomicU64, Ordering};
-    struct Observer(Arc<AtomicU64>);
-    impl WorldExtension for Observer {
-        fn extension_id(&self) -> u32 {
-            11
-        }
-        fn on_shift_origin_3d(&mut self, d: DVec3) -> Res {
-            self.0.store(d.x.to_bits(), Ordering::Relaxed);
-            if d.x == -1. {
-                return Err(PhysicsError::NonFinite);
-            }
-            Ok(())
-        }
-        fn capture_tier1(&self, out: &mut Vec<u8>) {
-            out.extend_from_slice(&self.0.load(Ordering::Relaxed).to_le_bytes());
-        }
-        fn restore_tier1(&mut self, bytes: &[u8]) -> Res {
-            let bytes = bytes.try_into().map_err(|_| BAD)?;
-            self.0.store(u64::from_le_bytes(bytes), Ordering::Relaxed);
-            Ok(())
-        }
-        fn encode_deterministic(&self, h: &mut CanonicalHasher) {
-            h.push_u64(self.0.load(Ordering::Relaxed));
-        }
-    }
     fn rebase<P: WorldPos3>(o: P) {
         let mut w = World3dCore::<P>::new();
-        let signal = Arc::new(AtomicU64::new(0));
-        w.register_extension(Box::new(Observer(signal.clone())))
-            .unwrap();
         let k = w.create_body(BodyDesc3d::kinematic_at(o)).unwrap();
         w.set_kinematic_target(k, o.add_f32(Vec3::X), Quat::IDENTITY)
             .unwrap();
@@ -734,25 +705,15 @@ mod tests {
             w.shift_origin(P::from_dvec3(DVec3::new(f64::INFINITY, 0., 0.)))
                 .is_err()
         );
-        assert_eq!(signal.load(Ordering::Relaxed), 0);
-        let epoch = w.sync_queries().unwrap().epoch;
-        assert_eq!(
-            w.shift_origin(P::from_dvec3(DVec3::new(-1., 0., 0.))),
-            Err(PhysicsError::NonFinite)
-        );
         assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
-        assert_eq!(w.query_view().unwrap().epoch, epoch);
-        assert_eq!(signal.load(Ordering::Relaxed), 0);
         w.shift_origin(o).unwrap();
         assert_eq!(w.body_transform(disabled).unwrap().p, P::default());
-        assert_eq!(signal.load(Ordering::Relaxed), o.to_dvec3().x.to_bits());
         w.step(1. / 60.).unwrap();
         assert_eq!(
             w.body_transform(k).unwrap().p,
             P::default().add_f32(Vec3::X)
         );
         w.restore_snapshot(&snap).unwrap();
-        assert_eq!(signal.load(Ordering::Relaxed), 0);
         assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
     }
     #[test]

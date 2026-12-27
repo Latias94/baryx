@@ -16,7 +16,6 @@ mod outputs;
 const OUTPUTS: u32 = u32::from_le_bytes(*b"OUTP");
 const SHAPETABLE: u32 = u32::from_le_bytes(*b"SHAP");
 const STATE: u32 = u32::from_le_bytes(*b"STAT");
-const EXTENSIONS: u32 = 0x5458_4545;
 #[inline]
 const fn world_kind<P: WorldPos3>() -> WorldKind {
     if P::DOUBLE {
@@ -465,7 +464,7 @@ fn decode_state3<P: WorldPos3>(
         trees: Default::default(),
     })
 }
-type Sections<'a> = (&'a [u8], &'a [u8], &'a [u8], &'a [u8], &'a [u8]);
+type Sections<'a> = (&'a [u8], &'a [u8], &'a [u8], &'a [u8]);
 fn section<'a>(
     r: &mut BinaryReader<'a>,
     expected_tag: u32,
@@ -483,11 +482,10 @@ fn sections(payload: &[u8]) -> Res<Sections<'_>> {
     let s = section(&mut r, STATE, 2)?;
     let t = section(&mut r, SHAPETABLE, 1)?;
     let o = section(&mut r, OUTPUTS, 1)?;
-    let e = section(&mut r, EXTENSIONS, 1)?;
     if r.remaining() != 0 {
         return Err(PhysicsError::BinaryMalformed);
     }
-    Ok((m, s, e, o, t))
+    Ok((m, s, o, t))
 }
 fn encode_meta<P: WorldPos3>(w: &World3dCore<P>, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
     let mut x = BinaryWriter::new(out);
@@ -539,7 +537,6 @@ mod streaming;
 use streaming::*;
 
 mod bindings;
-mod extensions;
 mod validate;
 use foundation::binary::capability;
 
@@ -599,11 +596,8 @@ fn decode_paths(
     Ok(crate::path::PathRegistry { ids, entries })
 }
 
-fn capabilities<P: WorldPos3>(s: &State<P>, extensions: bool) -> u32 {
+fn capabilities<P: WorldPos3>(s: &State<P>) -> u32 {
     let mut flags = 0;
-    if extensions {
-        flags |= capability::EXTENSIONS;
-    }
     if !s.custom.is_empty() {
         flags |= capability::CUSTOM_CONSTRAINTS;
     }
@@ -628,7 +622,7 @@ impl<P: WorldPos3> World3dCore<P> {
         registry: &CustomConstraintRegistry3d,
     ) -> Res {
         let _guard = DeterministicFpGuard::enter();
-        let caps = capabilities(&self.s, !self.extensions.is_empty());
+        let caps = capabilities(&self.s);
         let mut meta = Vec::new();
         encode_meta(self, &mut meta)?;
         let mut state = Vec::new();
@@ -661,7 +655,6 @@ impl<P: WorldPos3> World3dCore<P> {
         append_section(&mut payload, STATE, 2, &state)?;
         append_section(&mut payload, SHAPETABLE, 1, &table.bytes()?)?;
         append_section(&mut payload, OUTPUTS, 1, &outputs::encode(self)?)?;
-        append_section(&mut payload, EXTENSIONS, 1, &extensions::encode(self)?)?;
         encode_frame(out, world_kind::<P>(), caps, &payload)
     }
     /// Atomically install a complete world under default defensive [`BinaryLimits`].
@@ -720,15 +713,15 @@ impl<P: WorldPos3> World3dCore<P> {
             BinaryLimits::unbounded(),
         )
     }
-    /// Stage and verify the full frame, including registered Tier-1 extensions, before publication.
+    /// Stage and verify the full frame before publication.
     ///
     /// # Errors
     /// - [`PhysicsError::BinaryLimitExceeded`] if cumulative byte, section, body, shape, joint,
-    ///   vertex, triangle, or extension limits are exceeded.
+    ///   vertex, triangle, or joint limits are exceeded.
     /// - [`PhysicsError::BinarySchema`] if the frame version or world precision marker does not
     ///   match this world type.
     /// - [`PhysicsError::BinaryChecksum`] if the BLAKE3 frame digest does not match.
-    /// - [`PhysicsError::BinaryCapabilityMissing`] if required extensions, articulations, or
+    /// - [`PhysicsError::BinaryCapabilityMissing`] if required codecs, articulations, or
     ///   custom constraint codecs are not registered on the receiver.
     /// - [`PhysicsError::BinaryMalformed`], [`PhysicsError::NonFinite`],
     ///   [`PhysicsError::InvalidParameter`], [`PhysicsError::DegenerateShape`], or
@@ -743,14 +736,13 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut budget = BinaryBudget::new(limits);
         let frame = decode_frame_with_budget(bytes, world_kind::<P>(), &mut budget)?;
         let caps = frame.required_capabilities;
-        let supported =
-            capability::EXTENSIONS | capability::STREAMING_CHUNKS | capability::CUSTOM_CONSTRAINTS;
+        let supported = capability::STREAMING_CHUNKS | capability::CUSTOM_CONSTRAINTS;
         #[cfg(feature = "articulation")]
         let supported = supported | capability::ARTICULATION;
         if caps & !supported != 0 {
             return Err(PhysicsError::BinaryCapabilityMissing);
         }
-        let (meta, state, ext, out, assets) = sections(frame.payload)?;
+        let (meta, state, out, assets) = sections(frame.payload)?;
         let table = read_table(assets, &mut budget)?;
         let (digest, rollback_budget) = decode_meta(&mut BinaryReader::new(meta))?;
         let r = &mut BinaryReader::new(state);
@@ -797,7 +789,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 materials.push((id, material));
             }
         }
-        if r.remaining() != 0 || caps != capabilities(&s, BinaryReader::new(ext).u32()? != 0) {
+        if r.remaining() != 0 || caps != capabilities(&s) {
             return Err(PhysicsError::BinaryMalformed);
         }
         s.config.simd_mode = self.s.config.simd_mode;
@@ -826,7 +818,11 @@ impl<P: WorldPos3> World3dCore<P> {
             )?;
         }
         outputs::decode(out, &mut staged, limits)?;
-        extensions::commit(self, staged, ext, digest, limits)
+        if staged.state_digest(DigestMode::ExactInternal)? != digest {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        *self = staged;
+        Ok(())
     }
 }
 

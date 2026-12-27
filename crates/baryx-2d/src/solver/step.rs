@@ -19,7 +19,6 @@ pub(crate) fn solve_2d_substep_range(
     graph: &ConstraintGraph,
     scratch: &mut ScratchSolver2d,
     pairs_by_color: &ColorPairs,
-    extensions: &mut crate::world::extension::Extensions,
     custom: &mut crate::world::custom::Custom2d,
     scheduler: &dyn TaskScheduler,
 ) -> Result<(), PhysicsError> {
@@ -59,7 +58,6 @@ pub(crate) fn solve_2d_substep_range(
     let substeps = prep.substeps;
 
     use crate::world::custom::CustomStage;
-    use crate::world::extension::Stage;
     use baryx_core::{
         disjoint::{for_each_dense_chunk, for_each_dense_pair},
         scheduler::TaskKind,
@@ -105,14 +103,9 @@ pub(crate) fn solve_2d_substep_range(
             },
         )?;
 
-        if !config.enable_warm_starting {
-            extensions.clear_impulses();
-        }
-        extensions.run(Stage::Substep, step_index, substep, h, scratch, bodies)?;
-
         let has_custom = !custom.is_empty();
 
-        // 2b. Warm start all contact components, joints, extensions, and custom constraints.
+        // 2b. Warm start all contact components, joints, and custom constraints.
         if !has_custom {
             if config.enable_warm_starting {
                 for c in 0..(GRAPH_COLOR_COUNT - 1) {
@@ -141,7 +134,6 @@ pub(crate) fn solve_2d_substep_range(
                     }
                 }
                 stage.overflow(scratch, Pass::Warm);
-                extensions.run(Stage::Warm, step_index, substep, h, scratch, bodies)?;
             }
         } else {
             if config.enable_warm_starting {
@@ -220,7 +212,6 @@ pub(crate) fn solve_2d_substep_range(
                     }
                 }
                 stage.overflow_filtered(scratch, Pass::Warm, true);
-                extensions.run(Stage::Warm, step_index, substep, h, scratch, bodies)?;
             }
             custom.run(
                 &mut scratch.awake_states,
@@ -244,7 +235,7 @@ pub(crate) fn solve_2d_substep_range(
 
         // 2c. SolveJoints(use_bias = true) BEFORE PushContacts (bias pass, no friction).
         // When custom constraints are active, enforce strict ground-last order:
-        // dynamic built-in -> dynamic custom -> ground built-in -> extensions -> ground custom.
+        // dynamic built-in -> dynamic custom -> ground built-in -> ground custom.
         for _ in 0..=config.extra_solver_iterations {
             if !has_custom {
                 for (c, proof) in joint_proofs.iter().enumerate() {
@@ -286,7 +277,6 @@ pub(crate) fn solve_2d_substep_range(
                         config.max_contact_push_speed,
                     );
                 }
-                extensions.run(Stage::Push, step_index, substep, h, scratch, bodies)?;
             } else {
                 for (c, proof) in joint_proofs.iter().enumerate().take(DYNAMIC_COLOR_COUNT) {
                     if let Some(proof) = proof {
@@ -379,7 +369,6 @@ pub(crate) fn solve_2d_substep_range(
                         );
                     }
                 }
-                extensions.run(Stage::Push, step_index, substep, h, scratch, bodies)?;
                 custom.run(
                     &mut scratch.awake_states,
                     &scratch.readonly_states,
@@ -473,7 +462,6 @@ pub(crate) fn solve_2d_substep_range(
                         inv_h,
                     );
                 }
-                extensions.run(Stage::Relax, step_index, substep, h, scratch, bodies)?;
             } else {
                 for (c, proof) in joint_proofs.iter().enumerate().take(DYNAMIC_COLOR_COUNT) {
                     if let Some(proof) = proof {
@@ -550,7 +538,6 @@ pub(crate) fn solve_2d_substep_range(
                         );
                     }
                 }
-                extensions.run(Stage::Relax, step_index, substep, h, scratch, bodies)?;
                 custom.run(
                     &mut scratch.awake_states,
                     &scratch.readonly_states,
@@ -586,7 +573,7 @@ pub(crate) fn solve_2d_substep_range(
     Ok(())
 }
 
-/// Finalizes post-substep restitution, extension/custom impulse storage,
+/// Finalizes post-substep restitution, custom impulse storage,
 /// and warm-start writeback to contacts and joints.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_2d_step(
@@ -598,21 +585,10 @@ pub(crate) fn finish_2d_step(
     graph: &ConstraintGraph,
     scratch: &mut ScratchSolver2d,
     pairs_by_color: &ColorPairs,
-    extensions: &mut crate::world::extension::Extensions,
     custom: &mut crate::world::custom::Custom2d,
     scheduler: &dyn TaskScheduler,
 ) -> Result<[u8; 32], PhysicsError> {
     use crate::world::custom::CustomStage;
-    use crate::world::extension::Stage;
-
-    extensions.run(
-        Stage::Store,
-        prep.step_index,
-        prep.substeps - 1,
-        prep.h,
-        scratch,
-        bodies,
-    )?;
     custom.run(
         &mut scratch.awake_states,
         &scratch.readonly_states,
@@ -632,7 +608,6 @@ pub(crate) fn finish_2d_step(
         true,
     )?;
     if !config.enable_warm_starting {
-        extensions.clear_impulses();
         custom.clear_impulses();
     }
 

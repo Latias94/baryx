@@ -11,10 +11,8 @@ fn particles(rest: Vec<Vec3>) -> SoftBodyAsset3d {
     let n = rest.len();
     SoftBodyAsset3d::try_new(rest, vec![1.; n], vec![0.01; n], vec![], vec![], vec![]).unwrap()
 }
-fn register(w: &mut World3d, a: SoftBodyAsset3d) -> SoftBodyController3d {
-    SoftBodyController3d::register(
-        w,
-        1,
+fn controller(a: SoftBodyAsset3d) -> SoftBodyController3d {
+    SoftBodyController3d::new(
         a,
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -45,7 +43,7 @@ fn row_permutation_drives_constraints_and_frozen_lod_in_vertex_order() {
         .unwrap();
     assert_eq!(a.skinned_row(2), Some(0));
     assert_eq!(a.skinned_row(3), None);
-    let mut c = register(&mut w, a);
+    let mut c = controller(a);
     let vertices = rest.map(|p| p + Vec3::Z);
     let rows = [vertices[2], vertices[0], vertices[1]];
     c.set_skinned_targets(&rows, &[]).unwrap();
@@ -78,7 +76,7 @@ fn swept_solid_proxies_block_complete_crossings_in_both_directions() {
     for kind in 0..3 {
         for (x0, x1, p0, p1) in [(-1., 1., 0., 0.), (0., 0., -2., 2.), (1., -1., -1., 1.)] {
             let mut w = World3d::new();
-            let mut c = register(&mut w, particles(vec![Vec3::X * p0]));
+            let mut c = controller(particles(vec![Vec3::X * p0]));
             let start = proxy(kind, x0);
             let end = proxy(kind, x1);
             assert!(
@@ -106,7 +104,7 @@ fn ccd_rejects_near_miss_and_masked_proxy() {
     let a = particles(vec![Vec3::ZERO, Vec3::new(0., 0.03, 0.03)])
         .with_vertex_weight_map(map)
         .unwrap();
-    let mut c = register(&mut w, a);
+    let mut c = controller(a);
     c.set_local_colliders(&[proxy(0, -1.).with_group(1)])
         .unwrap();
     c.update_local_collider_pose(0, proxy(0, 1.).shape).unwrap();
@@ -168,8 +166,7 @@ fn palette_distinguishes_bind_space_and_bone_space_and_rejects_invalid_updates()
         .is_err()
     );
     assert_eq!(skin.skinned_targets(), [p]);
-    let mut w = World3d::new();
-    let mut c = register(&mut w, particles(vec![Vec3::X]));
+    let mut c = controller(particles(vec![Vec3::X]));
     c.set_reference_frame(BodyPose3d::new(Vec3::Z, Quat::IDENTITY), DT)
         .unwrap();
     c.apply_skeleton_binding(&skin).unwrap();
@@ -207,9 +204,7 @@ fn vrm_reference_drag_and_independent_gravity() {
         d
     };
     let mut w = World3d::new();
-    let mut c = SoftBodyController3d::register(
-        &mut w,
-        1,
+    let mut c = SoftBodyController3d::new(
         SoftBodyAsset3d::hair_strands(&[strand(1.), strand(-1.)]).unwrap(),
         BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -250,11 +245,7 @@ fn staging_layout_handedness_and_dirty_pages() {
     let mut rest = vec![Vec3::ZERO; 129];
     rest[1] = Vec3::X;
     rest[2] = Vec3::Y;
-    let mut w = World3d::new();
-    let mut c = register(
-        &mut w,
-        particles(rest.clone()).with_faces(vec![[0, 1, 2]]).unwrap(),
-    );
+    let mut c = controller(particles(rest.clone()).with_faces(vec![[0, 1, 2]]).unwrap());
     let mut s = RenderReadbackScratch3d::new(&c).unwrap();
     let mut out = [RenderVertex3d::default(); 129];
     let mut uv = [[0., 0.]; 129];
