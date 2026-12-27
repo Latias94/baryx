@@ -941,9 +941,9 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             .instances
             .get(slot)
             .ok_or(PhysicsError::InvalidHandle)?;
-        let state = instance.state.lock();
         for idx in 0..instance.joints.len() {
-            if let Some(joint) = state.live_joint(idx)
+            let joint = instance.state.lock().live_joint(idx);
+            if let Some(joint) = joint
                 && world.joint_desc(joint).is_some()
             {
                 world.reset_joint_warm_start(joint)?;
@@ -977,37 +977,40 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             .instances
             .get(slot)
             .ok_or(PhysicsError::InvalidHandle)?;
-        let state = instance.state.lock();
-        check(
-            state.has_any_kinematic()
-                && instance.mode() != RagdollMode::Parked
-                && target_poses.len() == instance.bodies.len(),
-        )?;
-        if let Some(previous) = previous {
-            fill_velocities(&mut self.velocity_scratch, previous, target_poses, None, dt)?;
-        } else {
-            timestep(dt)?;
-        }
-        self.commands.clear(world.step_index());
-        for (i, &to) in target_poses.iter().enumerate() {
-            if state.bone_mode(i) != RagdollMode::Kinematic {
-                continue;
-            }
-            let (v, w) = if previous.is_some() {
-                self.velocity_scratch[i]
+        {
+            let state = instance.state.lock();
+            check(
+                state.has_any_kinematic()
+                    && instance.mode() != RagdollMode::Parked
+                    && target_poses.len() == instance.bodies.len(),
+            )?;
+            if let Some(previous) = previous {
+                fill_velocities(&mut self.velocity_scratch, previous, target_poses, None, dt)?;
             } else {
-                sample_velocity(instance.pose(world, i)?, to, Vec3::ZERO, dt)?
-            };
-            let com = v + w.cross(
-                to.q.normalize()
-                    .rotate(self.asset.mass_properties()[i].center),
-            );
-            finite(com.is_finite())?;
-            self.velocity_scratch[i] = (com.flush_subnormal(), w);
-            self.commands
-                .push(instance.bodies[i], BodyWrite3d::Target(to.p, to.q));
+                timestep(dt)?;
+            }
+            self.commands.clear(world.step_index());
+            for (i, &to) in target_poses.iter().enumerate() {
+                if state.bone_mode(i) != RagdollMode::Kinematic {
+                    continue;
+                }
+                let (v, w) = if previous.is_some() {
+                    self.velocity_scratch[i]
+                } else {
+                    sample_velocity(instance.pose(world, i)?, to, Vec3::ZERO, dt)?
+                };
+                let com = v + w.cross(
+                    to.q.normalize()
+                        .rotate(self.asset.mass_properties()[i].center),
+                );
+                finite(com.is_finite())?;
+                self.velocity_scratch[i] = (com.flush_subnormal(), w);
+                self.commands
+                    .push(instance.bodies[i], BodyWrite3d::Target(to.p, to.q));
+            }
         }
         world.apply_batch_ordered(core::slice::from_mut(&mut self.commands))?;
+        let state = instance.state.lock();
         for (i, &velocity) in self.velocity_scratch.iter().enumerate() {
             state.set_sweep(
                 i,

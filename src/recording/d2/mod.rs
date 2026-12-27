@@ -1683,7 +1683,7 @@ mod tests {
         recorder
             .step_and_record_with_custom(&mut world, &second, Some("impulse"), handler)
             .unwrap();
-        recorder.step_and_record(&mut world, None).unwrap();
+        recorder.step_and_record(&mut world, &[], None).unwrap();
         let bytes = recorder.to_bytes().unwrap();
         let replay = WorldReplayer2dF64::from_bytes(&bytes).unwrap();
         assert!(replay.frame(3).unwrap().world_state.is_none());

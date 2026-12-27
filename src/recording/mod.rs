@@ -512,14 +512,14 @@ impl<'a> ReplayerStorage<'a> {
                 return Err(PhysicsError::BinaryMalformed);
             }
             prev_tick = Some(f.tick);
-            if let Some(cmds) = &f.commands {
-                if cmds.len() > limits.max_command_bytes {
-                    return Err(PhysicsError::BinaryLimitExceeded {
-                        kind: BinaryLimitKind::CommandBytes,
-                        limit: limits.max_command_bytes,
-                        requested: cmds.len(),
-                    });
-                }
+            if let Some(cmds) = &f.commands
+                && cmds.len() > limits.max_command_bytes
+            {
+                return Err(PhysicsError::BinaryLimitExceeded {
+                    kind: BinaryLimitKind::CommandBytes,
+                    limit: limits.max_command_bytes,
+                    requested: cmds.len(),
+                });
             }
         }
         Ok(Self::Owned(decoded))

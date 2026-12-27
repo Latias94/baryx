@@ -999,7 +999,14 @@ impl<P: WorldPos3> CoreCheckpoint3d<P> {
 impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn transaction(&mut self, run: impl FnOnce(&mut Self) -> Res) -> Res {
         let mut j = self.journal.take().unwrap_or_default();
-        let result = self.run_transaction(&mut j, run, false);
+        let result = self.run_transaction(&mut j, run, false, false);
+        self.journal = Some(j);
+        result
+    }
+
+    pub(super) fn step_transaction(&mut self, run: impl FnOnce(&mut Self) -> Res) -> Res {
+        let mut j = self.journal.take().unwrap_or_default();
+        let result = self.run_transaction(&mut j, run, false, true);
         self.journal = Some(j);
         result
     }
@@ -1015,7 +1022,7 @@ impl<P: WorldPos3> World3dCore<P> {
         scratch: &mut CoreCheckpoint3d<P>,
         f: impl FnOnce(&mut Self) -> Res<T>,
     ) -> Res<T> {
-        let result = self.run_transaction(scratch, f, true);
+        let result = self.run_transaction(scratch, f, true, false);
         // A host can repeatedly republish a moved pair without ever stepping.
         // Retire duplicate keys here instead of accumulating them until detection.
         if self.broad.keys.len() > self.broad.table.len() {
@@ -1067,6 +1074,7 @@ impl<P: WorldPos3> World3dCore<P> {
         j: &mut CoreCheckpoint3d<P>,
         run: impl FnOnce(&mut Self) -> Res<T>,
         preserve_reads: bool,
+        include_extensions: bool,
     ) -> Res<T> {
         let snap = &mut j.before;
         self.s.copy_to(&mut snap.s, &mut self.pools);
@@ -1087,7 +1095,8 @@ impl<P: WorldPos3> World3dCore<P> {
                     .clone_from(&self.s.cold.disabled_set.body_indices);
             }
             snap.s.cold = spare;
-        } else {
+        }
+        if include_extensions {
             self.capture_extensions(snap);
         }
         snap.limits = self.limits;
@@ -1127,10 +1136,10 @@ impl<P: WorldPos3> World3dCore<P> {
                 reclaimed_cold = Some(self.s.cold.clone());
             }
             let rollback = self.restore_core(snap, undo.original).and_then(|()| {
-                if preserve_reads {
-                    Ok(())
-                } else {
+                if include_extensions {
                     self.restore_extensions(snap)
+                } else {
+                    Ok(())
                 }
             });
             match rollback {
@@ -1172,7 +1181,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wave5d_core_failure_undoes_all_restored_extension_payloads() {
+    fn core_failure_undoes_all_restored_extension_payloads() {
         use ::core::sync::atomic::{AtomicU8, Ordering::Relaxed};
         struct Byte(u32, Arc<AtomicU8>);
         impl WorldExtension for Byte {
@@ -1211,6 +1220,44 @@ mod tests {
         w.proxies_by_shape[shape.index as usize] = None;
         assert_eq!(w.restore_snapshot(&snap), Err(PhysicsError::InvalidHandle));
         assert_eq!(values.map(|v| v.load(Relaxed)), [3, 4]);
+    }
+
+    #[test]
+    fn core_only_command_batch_does_not_capture_extensions() {
+        use ::core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        struct CountingExt(Arc<AtomicUsize>);
+        impl WorldExtension for CountingExt {
+            fn extension_id(&self) -> u32 {
+                901
+            }
+            fn capture_tier1(&self, out: &mut Vec<u8>) {
+                self.0.fetch_add(1, Relaxed);
+                out.push(1);
+            }
+            fn restore_tier1(&mut self, _bytes: &[u8]) -> Res {
+                Ok(())
+            }
+            fn encode_deterministic(&self, h: &mut CanonicalHasher) {
+                h.push_u32(1);
+            }
+        }
+        let captures = Arc::new(AtomicUsize::new(0));
+        let mut w = World3d::new();
+        let body = w.create_body(BodyDesc3d::kinematic_at(Vec3::ZERO)).unwrap();
+        w.register_extension(Box::new(CountingExt(captures.clone())))
+            .unwrap();
+        let mut cmd = CommandBuffer3d::new(0, 0, 1);
+        cmd.push(
+            body,
+            BodyWrite3d::Target(Vec3::new(1.0, 0.0, 0.0), Quat::IDENTITY),
+        );
+        w.apply_batch_ordered(::core::slice::from_mut(&mut cmd))
+            .unwrap();
+        assert_eq!(
+            captures.load(Relaxed),
+            0,
+            "core-only command batch must not re-enter WorldExtension::capture_tier1"
+        );
     }
 
     #[test]

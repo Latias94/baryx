@@ -326,6 +326,13 @@ impl<P: WorldPos3> Drop for WorldStep3d<'_, P> {
 }
 
 impl<P: WorldPos3> World3dCore<P> {
+    pub(super) fn step_may_mutate_extensions(&self, hooks: Option<&dyn PhysicsHooks3d>) -> bool {
+        hooks.is_some()
+            || self.combiners.friction.is_some()
+            || self.combiners.restitution.is_some()
+            || !self.s.custom.is_empty()
+    }
+
     pub(super) fn needs_step_journal(&self, dt: f32, hooks: Option<&dyn PhysicsHooks3d>) -> bool {
         let journaled = hooks.is_some()
             || self.combiners.friction.is_some()

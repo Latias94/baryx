@@ -459,7 +459,11 @@ impl<P: WorldPos3> World3dCore<P> {
         finite(dt.is_finite())?;
         check((1e-8..=1e3).contains(&dt))?;
         if self.needs_step_journal(dt, hooks) {
-            self.transaction(|w| w.step_inner(dt, scheduler, filter, hooks))
+            if self.step_may_mutate_extensions(hooks) {
+                self.step_transaction(|w| w.step_inner(dt, scheduler, filter, hooks))
+            } else {
+                self.transaction(|w| w.step_inner(dt, scheduler, filter, hooks))
+            }
         } else {
             self.swap_outputs();
             let result = self.step_inner(dt, scheduler, filter, hooks);
