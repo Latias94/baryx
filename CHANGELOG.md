@@ -4,6 +4,17 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.5.1]
+
+### Fixed
+
+- **SAT face-vs-edge stability for rotated 3D stacks (`baryx-geom3d`, `baryx-3d`)**: Replaced the overly tight `1e-5` face-vs-edge SAT preference bias in `collide_boxes_3d`, `poly_sat`, and `Box`-vs-`TriMesh` narrowphase with a scale-aware bias (`LINEAR_SLOP = 5 mm` for standard bodies, scaled by `0.1 * min(r_a, r_b)` for miniature shapes, floored at `1e-5`) plus an empty-face edge fallback while keeping exact separation rejection (`> limit`) unbiased, fixing 1-point edge-edge hijacking and vertical interpenetration in tilted rotated box/hull stacks (such as 45-degree alternating watchtowers).
+- **Empty-subtree BVH debug draw finiteness (`baryx-2d`, `baryx-3d`)**: Filtered out empty (`±Infinity`) internal BVH slots in `World2d::debug_draw` and `World3dCore::debug_draw` when all dynamic bodies in an awake tree go to sleep.
+
+### Verification
+
+- **Regression, cross-ISA & website gates**: Verified `check_boundaries.py`, `cargo fmt`, `cargo clippy --all-targets --all-features -- -D warnings` on Windows x86-64 and Apple Silicon ARM64, all **2,282** workspace tests (`nextest --workspace --all-features`, including new 45-degree rotated watchtower, miniature crossed-edge, and sleeping-BVH debug-draw regression tests), **31/31** `website/wasm-demo` tests, all **18** WASM Playground scenes + headless VRM/Replayer smoke tests (`npm run test:wasm`), **52/52** doc snippet tests (`npm run test:docs`), **49/49** `solver-lab` tests, **21/21** `bench` tests, and visual inspection of the live 180-body citadel watchtowers at tick 1,485.
+
 ## [0.5.0]
 
 ### Changed
@@ -169,7 +180,8 @@ Initial `0.1.0` release of the 11-crate Baryx physics workspace (`baryx`, `baryx
 - **0.x SemVer maturity**: Public APIs across the `0.1` workspace are ready for real engine integration, while minor ergonomic refinements remain possible before `1.0`.
 - **Planned `0.2` performance targets**: Large 3D joint networks (`3D-JointGrid-10k`, `3D-OneIsland-4k`, `3D-ManyIslands-4k`) do not yet match the 8-wide SIMD joint path shipped in `baryx-2d`, and dense mesh drop / raycast throughput (`3D-MeshDrop-4k`, `3D-RayMesh-128k`) leaves room for optimization.
 
-[Unreleased]: https://github.com/Latias94/baryx/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Latias94/baryx/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/Latias94/baryx/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Latias94/baryx/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Latias94/baryx/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Latias94/baryx/compare/v0.2.0...v0.3.0

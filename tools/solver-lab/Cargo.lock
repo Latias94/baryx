@@ -10,7 +10,7 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "baryx-2d"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "baryx-core",
  "baryx-foundation",
@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "baryx-3d"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "baryx-core",
  "baryx-foundation",
@@ -28,14 +28,14 @@ dependencies = [
 
 [[package]]
 name = "baryx-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-foundation"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "blake3",
  "verim",
@@ -43,21 +43,21 @@ dependencies = [
 
 [[package]]
 name = "baryx-geom2d"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-geom3d"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-softbody"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "baryx-3d",
  "baryx-core",
