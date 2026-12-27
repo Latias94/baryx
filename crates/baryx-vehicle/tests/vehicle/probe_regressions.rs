@@ -16,11 +16,10 @@ fn reversed_and_mixed_triangle_winding_supports_all_probe_modes() {
                 wheel.probe = mode;
                 wheel
             });
-            let mut vehicle = car(
-                &mut w,
-                BodyDesc3d::dynamic_at(Vec3::Y * 0.69),
-                VehicleDesc3d::new(wheels.into()),
-            );
+            // Reversed and mixed authoring explicitly requires two-sided roads.
+            let mut desc = VehicleDesc3d::new(wheels.into());
+            desc.probe_back_face_mode = BackFaceMode::CollideWithBackFaces;
+            let mut vehicle = car(&mut w, BodyDesc3d::dynamic_at(Vec3::Y * 0.69), desc);
 
             vehicle
                 .prepare_step(&mut w, DT, VehicleInput::default())

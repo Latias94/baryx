@@ -1543,16 +1543,21 @@ fn apply_world_controls<P: WorldPos3>(
     hit: HitReactionBlend3d,
     dt: f32,
 ) -> Res {
-    let total_mass: f32 = asset
-        .mass_properties()
-        .iter()
-        .enumerate()
-        .filter(|&(i, _)| {
-            let m = slot.bone_mode(i);
-            m != RagdollMode::Kinematic && m != RagdollMode::Parked
-        })
-        .map(|(_, m)| m.mass)
-        .sum();
+    let detached = slot.any_detached();
+    // A cut disconnects the entire subtree, including unflagged descendants.
+    let component = |mut bone: usize| {
+        if detached {
+            while let Some(parent) = asset.bones()[bone].parent {
+                if slot.is_detached(bone) {
+                    break;
+                }
+                bone = parent;
+            }
+            bone
+        } else {
+            0
+        }
+    };
     let hit_active = hit.is_active();
     let hit_scale = hit.stiffness_scale();
     let wc_count = control.world_control_count();
@@ -1575,6 +1580,20 @@ fn apply_world_controls<P: WorldPos3>(
         } else {
             1.0
         };
+        let root = component(i);
+        let supported = || {
+            asset
+                .mass_properties()
+                .iter()
+                .enumerate()
+                .filter(|&(b, _)| {
+                    !matches!(
+                        slot.bone_mode(b),
+                        RagdollMode::Kinematic | RagdollMode::Parked
+                    ) && component(b) == root
+                })
+        };
+        let total_mass: f32 = supported().map(|(_, m)| m.mass).sum();
         let support = ctrl.solve(
             world,
             endpoint,
@@ -1592,8 +1611,8 @@ fn apply_world_controls<P: WorldPos3>(
             // A limp floating skeleton has no joint torques to transmit a
             // concentrated support load. Support its weight at each COM while
             // leaving the six feedback rows at the requested bone origin.
-            for (&body, mass) in instance.bodies.iter().zip(asset.mass_properties()) {
-                world.apply_force(body, support * (mass.mass / total_mass))?;
+            for (b, mass) in supported() {
+                world.apply_force(instance.bodies[b], support * (mass.mass / total_mass))?;
             }
         } else {
             world.apply_force_at_point(instance.bodies[i], support, instance.pose(world, i)?.p)?;
@@ -1751,6 +1770,21 @@ fn create_slot<P: WorldPos3>(
 
 fn topology_digest(asset: &RagdollAsset3d, instances: &[RagdollInstance3d]) -> Res<[u8; 32]> {
     let mut hash = CanonicalHasher::new("baryx.ragdoll.topology.v1");
+    hash_asset(&mut hash, asset)?;
+    hash.push_u64(instances.len() as u64);
+    for instance in instances {
+        for &body in instance.body_ids() {
+            hash.push_u64(body.raw());
+        }
+        for &joint in instance.joint_ids() {
+            hash.push_u64(joint.raw());
+        }
+    }
+    hash_priorities(&mut hash, asset);
+    Ok(hash.finalize())
+}
+
+pub(crate) fn hash_asset(hash: &mut CanonicalHasher, asset: &RagdollAsset3d) -> Res {
     hash.push_u64(asset.bones().len() as u64);
     hash.push_u32(asset.is_stabilized() as u32);
     for (bone, mass) in asset.bones().iter().zip(asset.mass_properties()) {
@@ -1764,7 +1798,7 @@ fn topology_digest(asset: &RagdollAsset3d, instances: &[RagdollInstance3d]) -> R
                 hash.push_vec3(frame.p)?;
                 hash.push_quat(frame.q)?;
             }
-            hash_limits(&mut hash, joint.limits)?;
+            hash_limits(hash, joint.limits)?;
             for gain in [
                 joint.drive.stiffness,
                 joint.drive.damping,
@@ -1782,7 +1816,7 @@ fn topology_digest(asset: &RagdollAsset3d, instances: &[RagdollInstance3d]) -> R
         hash.push_vec3(brace.frame.local_anchor_b)?;
         hash.push_quat(brace.frame.local_rot_a)?;
         hash.push_quat(brace.frame.local_rot_b)?;
-        hash_limits(&mut hash, brace.limits)?;
+        hash_limits(hash, brace.limits)?;
     }
     for mass in asset.mass_properties() {
         let tensor = mass.inertia;
@@ -1797,22 +1831,16 @@ fn topology_digest(asset: &RagdollAsset3d, instances: &[RagdollInstance3d]) -> R
         hash.push_u64(first as u64);
         hash.push_u64(second as u64);
     }
-    hash.push_u64(instances.len() as u64);
-    for instance in instances {
-        for &body in instance.body_ids() {
-            hash.push_u64(body.raw());
-        }
-        for &joint in instance.joint_ids() {
-            hash.push_u64(joint.raw());
-        }
-    }
+    Ok(())
+}
+
+pub(crate) fn hash_priorities(hash: &mut CanonicalHasher, asset: &RagdollAsset3d) {
     if asset.has_constraint_priorities() {
         hash.push_u32(0x5052_494F);
         for &p in asset.constraint_priorities() {
             hash.push_u32(p);
         }
     }
-    Ok(hash.finalize())
 }
 
 fn hash_limits(hash: &mut CanonicalHasher, limits: RagdollJointLimits3d) -> Res {

@@ -293,12 +293,22 @@ fn advance_with_modulation<P: WorldPos3>(
         let b = curve[upper];
         (a.torque + (b.torque - a.torque) * ((rpm - a.rpm) / (b.rpm - a.rpm))) * input.throttle
     };
+    // Project angular momentum and implicit viscous damping onto each spin
+    // degree of freedom once. A locked pair shares both contributions.
+    let mut sums = [[0.0f64; 3]; MAX_WHEELS];
     for (index, wheel) in desc.wheels.iter().enumerate() {
-        let axis = drivetrain.wheel_mut(index);
-        axis.angular_velocity =
-            frame.wheels[index].angular_velocity / (1. + dt * wheel.angular_damping);
-        axis.impulse = 0.;
-        axis.limit = 0.;
+        let inertia = f64::from(wheel.inertia);
+        let sum = &mut sums[drivetrain.wheel_axes[index]];
+        sum[0] += inertia * f64::from(frame.wheels[index].angular_velocity);
+        sum[1] += inertia;
+        sum[2] += inertia * f64::from(wheel.angular_damping);
+    }
+    for (axis, [momentum, inertia, damping]) in drivetrain.axes.iter_mut().zip(sums) {
+        if inertia > 0. {
+            axis.angular_velocity = (momentum / (inertia + f64::from(dt) * damping)) as f32;
+            axis.impulse = 0.;
+            axis.limit = 0.;
+        }
     }
     let mut weights = [0.0f64; MAX_WHEELS];
     let center = |d: &crate::DifferentialDesc| {

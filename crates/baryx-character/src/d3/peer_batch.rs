@@ -2,7 +2,10 @@ use super::CharacterVirtual3d;
 use crate::state::{Position, Result, check, finite};
 use alloc::vec::Vec;
 use baryx_3d::{ShapeCastHit3d, ShapeQueryOptions3d, SimdMode, Transform3, Vec3, WorldPos3};
-use baryx_foundation::math::max_zero_f32;
+use baryx_foundation::{
+    fp_guard::DeterministicFpGuard,
+    math::{flush_subnormal_f32, max_zero_f32},
+};
 
 /// One participant. Its controller must have a unique peer ID.
 pub struct CharacterPushPeer3d<'a, P: WorldPos3 = Vec3> {
@@ -14,15 +17,19 @@ pub struct CharacterPushPeer3d<'a, P: WorldPos3 = Vec3> {
     pub locked: bool,
 }
 
+/// A push participant with a double-precision world position.
+#[cfg(feature = "f64-world")]
+pub type CharacterPushPeer3dF64<'a> = CharacterPushPeer3d<'a, baryx_3d::DVec3>;
+
 /// Equal and opposite impulse at the deepest witness of a canonical pair.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CharacterPairImpulse3d {
+pub struct CharacterPairImpulse3d<P = Vec3> {
     /// Smaller peer ID.
     pub a: u64,
     /// Larger peer ID.
     pub b: u64,
-    /// Contact midpoint in world coordinates (narrowed for reporting only).
-    pub point: Vec3,
+    /// Contact midpoint in world coordinates at the controller precision.
+    pub point: P,
     /// Unit impulse direction on B.
     pub normal: Vec3,
     /// Accumulated normal impulse in N s.
@@ -40,17 +47,18 @@ struct Body {
 /// Reusable contact and velocity storage. Resolve before individual sliding
 /// updates, while the incoming velocities still contain the closing speed.
 #[derive(Default)]
-pub struct CharacterPeerBatch3d {
+pub struct CharacterPeerBatch3d<P = Vec3> {
     bodies: Vec<Body>,
     indices: Vec<(usize, usize)>,
-    impulses: Vec<CharacterPairImpulse3d>,
+    impulses: Vec<CharacterPairImpulse3d<P>>,
 }
-impl CharacterPeerBatch3d {
-    /// Solve four projected passes in ascending ID order. Input order is preserved.
-    pub fn resolve<P: WorldPos3>(
+impl<P: WorldPos3> CharacterPeerBatch3d<P> {
+    /// Alternate projected passes over canonical ID order. Input order is preserved.
+    pub fn resolve(
         &mut self,
         peers: &mut [CharacterPushPeer3d<'_, P>],
-    ) -> Result<&[CharacterPairImpulse3d]> {
+    ) -> Result<&[CharacterPairImpulse3d<P>]> {
+        let _fp = DeterministicFpGuard::enter();
         self.bodies.clear();
         self.indices.clear();
         self.impulses.clear();
@@ -108,8 +116,7 @@ impl CharacterPeerBatch3d {
                                 depth = h.separation;
                                 let point = pa
                                     .position
-                                    .shifted((h.witness_query + h.witness_target) * 0.5)
-                                    .sub_to_f32(P::default());
+                                    .shifted((h.witness_query + h.witness_target) * 0.5);
                                 best = Some(CharacterPairImpulse3d {
                                     a: a.id,
                                     b: b.id,
@@ -122,27 +129,39 @@ impl CharacterPeerBatch3d {
                     },
                 );
                 if let Some(pair) = best {
-                    finite(pair.point.is_finite() && pair.normal.is_finite())?;
+                    finite(pair.point.finite() && pair.normal.is_finite())?;
                     self.indices.push((i, j));
                     self.impulses.push(pair);
                 }
             }
         }
-        for _ in 0..4 {
-            for (&(i, j), pair) in self.indices.iter().zip(&mut self.impulses) {
+        let count = self.indices.len();
+        for pass in 0..8 {
+            for step in 0..count {
+                let k = if pass % 2 == 0 {
+                    step
+                } else {
+                    count - 1 - step
+                };
+                let (i, j) = self.indices[k];
+                let pair = &mut self.impulses[k];
                 let (left, right) = self.bodies.split_at_mut(j);
                 let (a, b) = (&mut left[i], &mut right[0]);
-                let inv = a.inv_mass + b.inv_mass;
+                let inv = flush_subnormal_f32(a.inv_mass + b.inv_mass);
                 if inv == 0. {
                     continue;
                 }
-                let closing = ((a.velocity + a.delta) - (b.velocity + b.delta)).dot(pair.normal);
+                let closing = flush_subnormal_f32(
+                    ((a.velocity + a.delta) - (b.velocity + b.delta))
+                        .flush_subnormal()
+                        .dot(pair.normal),
+                );
                 let next = pair.impulse + closing / inv;
                 finite(next.is_finite() && inv.is_finite())?;
-                let next = max_zero_f32(next);
-                let impulse = pair.normal * (next - pair.impulse);
-                a.delta -= impulse * a.inv_mass;
-                b.delta += impulse * b.inv_mass;
+                let next = flush_subnormal_f32(max_zero_f32(next));
+                let impulse = (pair.normal * (next - pair.impulse)).flush_subnormal();
+                a.delta = (a.delta - impulse * a.inv_mass).flush_subnormal();
+                b.delta = (b.delta + impulse * b.inv_mass).flush_subnormal();
                 pair.impulse = next;
             }
         }

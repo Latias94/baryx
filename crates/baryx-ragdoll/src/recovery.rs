@@ -1,11 +1,11 @@
 use crate::{
     RagdollDrive3d, RagdollMode, RagdollPool3d,
-    math::{Res, check, finite, transform},
+    math::{Res, check, finite, rotation, validate_position},
 };
 use baryx_3d::{
-    Capsule3d, Quat, QueryFilter3d, Shape3d, Transform3, Vec3, World3d, World3dCore, WorldPos3,
+    BodyPose3d, Capsule3d, Quat, QueryFilter3d, Shape3d, Transform3, Vec3, World3dCore, WorldPos3,
 };
-use baryx_foundation::math::{Mat3, min_f32};
+use baryx_foundation::math::{Mat3, flush_subnormal_f32, min_f32};
 
 /// Pelvis axes are +Z anterior, +X right and +Y toward the head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,37 +37,51 @@ pub fn classify_lying_orientation(pelvis_rotation: Quat, up: Vec3) -> LyingOrien
 /// Project facing onto the ground, retaining the right axis when facing vertically.
 /// A degenerate up direction falls back to world Y.
 pub fn compute_aligned_root(pelvis_pose: Transform3, up: Vec3) -> Transform3 {
+    let pose = compute_aligned_root_pose(pelvis_pose.into(), up);
+    Transform3 {
+        p: pose.p,
+        q: pose.q,
+    }
+}
+/// Align a world-space pelvis without narrowing its position. Near vertical
+/// facing, use pelvis right throughout a dead zone to avoid unstable yaw.
+pub fn compute_aligned_root_pose<P: WorldPos3>(
+    pelvis_pose: BodyPose3d<P>,
+    up: Vec3,
+) -> BodyPose3d<P> {
     let mut y = up.normalize_or_zero();
     if y == Vec3::ZERO || !y.is_finite() {
         y = Vec3::Y;
     }
     let q = pelvis_pose.q.normalize_or_identity_eps(1e-12);
     let mut x = y.cross(q.rotate(Vec3::Z));
-    if x.length_squared() < 1e-8 {
+    if x.length_squared() < 0.04 {
         x = y.cross(q.rotate(Vec3::X).cross(y));
     }
     x = x.normalize_or_zero();
     let z = x.cross(y).normalize_or_zero();
-    Transform3 {
-        p: pelvis_pose.p,
-        q: Quat::from_mat3(Mat3 {
+    BodyPose3d::new(
+        pelvis_pose.p,
+        Quat::from_mat3(Mat3 {
             x_axis: x,
             y_axis: y,
             z_axis: z,
         })
         .normalize()
         .canonical_hemisphere(),
-    }
+    )
 }
 /// Test a root-local standing capsule in the published query epoch. Exclude
 /// the character's own bodies in the supplied filter. Floor tangency is allowed.
-pub fn check_stand_clearance(
-    world: &World3d,
-    root_pose: Transform3,
+pub fn check_stand_clearance<P: WorldPos3>(
+    world: &World3dCore<P>,
+    root_pose: impl Into<BodyPose3d<P>>,
     capsule: Capsule3d,
     filter: QueryFilter3d,
 ) -> Res<bool> {
-    let pose = transform(root_pose)?;
+    let mut pose = root_pose.into();
+    validate_position(pose.p)?;
+    pose.q = rotation(pose.q)?;
     let shape = Shape3d::Capsule(capsule);
     shape.validate()?;
     Ok(world
@@ -98,7 +112,12 @@ impl GetUpTransition3d {
         let [elapsed, duration] = words.map(f32::from_bits);
         finite(elapsed.is_finite() && duration.is_finite())?;
         check(duration > 0. && (0.0..=duration).contains(&elapsed))?;
-        Ok(Self { elapsed, duration })
+        let duration = flush_subnormal_f32(duration);
+        check(duration > 0.)?;
+        Ok(Self {
+            elapsed: flush_subnormal_f32(elapsed),
+            duration,
+        })
     }
     /// Smoothstep animation weight with zero derivative at both handoffs.
     pub fn blend_alpha(self) -> f32 {
@@ -110,7 +129,10 @@ impl GetUpTransition3d {
         finite(dt.is_finite())?;
         check(dt >= 0.)?;
         if clear {
-            self.elapsed = min_f32(self.duration, self.elapsed + dt);
+            self.elapsed = flush_subnormal_f32(min_f32(
+                self.duration,
+                self.elapsed + flush_subnormal_f32(dt),
+            ));
         }
         Ok(())
     }

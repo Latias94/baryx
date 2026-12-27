@@ -271,6 +271,7 @@ pub(crate) trait Scene<V: Vector, P: Position<V>>: SceneVelocity<V, P> {
         position: P,
         body: BodyId,
         rotation: Self::Rotation,
+        listener: &mut impl CharacterContactListener<V, P>,
     ) -> Result;
     fn body_type(&self, body: BodyId) -> Option<BodyType>;
     fn is_body_awake(&self, body: BodyId) -> Option<bool>;

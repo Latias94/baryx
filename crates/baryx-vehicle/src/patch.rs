@@ -196,7 +196,7 @@ impl Probe {
             // A convex cylinder witness flips between cap edges at
             // zero camber. Treating that discontinuity as a point
             // force instead of a distributed patch excites body roll.
-            let point = if matches!(shape, Shape3d::Cylinder(_))
+            let (point, subshape_id) = if matches!(shape, Shape3d::Cylinder(_))
                 && normal.dot(hit.surface_normal) >= 0.99999
                 && abs_f32(mount.q.rotate(Vec3::X).dot(normal)) * wheel.width
                     <= TREAD_PLANE_TOLERANCE
@@ -226,16 +226,18 @@ impl Probe {
                                 && surface.normal.dot(normal) >= 0.99999
                         },
                     )?
-                    .map_or(hit.witness_target, |surface| surface.point)
+                    .map_or((hit.witness_target, hit.subshape), |surface| {
+                        (surface.point, surface.subshape_id)
+                    })
             } else {
-                hit.witness_target
+                (hit.witness_target, hit.subshape)
             };
             Ok(Some(Hit {
                 point,
                 normal,
                 body: hit.body,
                 shape_id: hit.shape,
-                subshape_id: hit.subshape,
+                subshape_id,
                 friction: friction(hit.shape)?,
                 length: length - offset,
             }))
@@ -484,14 +486,7 @@ impl Probe {
             Some(BodyType::Kinematic) => c.prescribed = ground_v,
             _ => {}
         }
-        let v_long = v.dot(forward);
-        let v_lat = v.dot(right);
-        let speed = max_f32(
-            abs_f32(v_long),
-            abs_f32(wheel.angular_velocity * desc.radius),
-        );
-        c.reference_speed = max_f32(speed, desc.tire.static_speed);
-        c.blend = rolling_blend(max_f32(speed, abs_f32(v_lat)), desc.tire.static_speed);
+        let patch_velocity = Vec2::new(v.dot(forward), v.dot(right));
         if old.shape_id == wheel.shape_id
             && old.subshape_id == wheel.subshape_id
             && old.contact_body == wheel.contact_body
@@ -500,9 +495,20 @@ impl Probe {
         {
             c.warm = 1.;
         }
-        Ok((c, ext, Vec2::new(v_long, v_lat)))
+        Ok((c, ext, patch_velocity))
     }
 }
+
+impl Corner {
+    /// Refresh speed-dependent rows after both the probe and drivetrain solve.
+    pub(crate) fn update_speed(&mut self, desc: WheelDesc3d, spin: f32, velocity: Vec2) -> Result {
+        let speed = max_f32(abs_f32(velocity.x), abs_f32(spin * desc.radius));
+        self.reference_speed = max_f32(speed, desc.tire.static_speed);
+        self.blend = rolling_blend(max_f32(speed, abs_f32(velocity.y)), desc.tire.static_speed);
+        finite(velocity.is_finite() && self.reference_speed.is_finite() && self.blend.is_finite())
+    }
+}
+
 pub(crate) fn shape_material<P: WorldPos3>(
     world: &World3dCore<P>,
     id: ShapeId,

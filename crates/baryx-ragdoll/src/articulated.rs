@@ -186,7 +186,7 @@ impl ArticulatedRagdoll3d {
                 let links = attach_colliders(world, id, bones, &bone_in_link)?;
                 let topology = articulated_topology_digest(&asset, id)?;
                 world.register_extension(Box::new(ArticulatedExtension {
-                    id: articulated_extension_id(id),
+                    id: articulated_extension_id(id)?,
                     topology,
                     state: state.clone(),
                     is_f64,
@@ -785,7 +785,7 @@ impl ArticulatedRagdoll3d {
     /// Retires this tree and its colliders. Do not call while replaying its topology.
     pub fn destroy<P: WorldPos3>(self, world: &mut World3dCore<P>) -> Res {
         world.destroy_articulation(self.id)?;
-        world.unregister_extension(articulated_extension_id(self.id))
+        world.unregister_extension(articulated_extension_id(self.id)?)
     }
 
     fn sync_shadow<P: WorldPos3>(&mut self, world: &World3dCore<P>) -> Res<P> {
@@ -815,25 +815,18 @@ impl ArticulatedRagdoll3d {
     }
 }
 
-fn articulated_extension_id(id: ArticulationId) -> u32 {
-    let raw = id.raw();
-    let slot = (raw >> 32) as u32;
-    let generation = raw as u32;
+// Only one generation can occupy a slot. The topology still binds both words.
+fn articulated_extension_id(id: ArticulationId) -> Res<u32> {
     0x4152_0000u32
-        .wrapping_add(slot.wrapping_mul(257))
-        .wrapping_add(generation.wrapping_mul(17))
+        .checked_add((id.raw() >> 32) as u32)
+        .ok_or(PhysicsError::InvalidParameter)
 }
 
 fn articulated_topology_digest(asset: &RagdollAsset3d, id: ArticulationId) -> Res<[u8; 32]> {
     let mut hash = CanonicalHasher::new("baryx.ragdoll.articulated.v1");
     hash.push_u64(id.raw());
-    hash.push_u64(asset.bones().len() as u64);
-    for (bone, mass) in asset.bones().iter().zip(asset.mass_properties()) {
-        hash.push_vec3(mass.center)?;
-        hash.push_f32(mass.mass)?;
-        hash.push_vec3(bone.bind_pose.p)?;
-        hash.push_quat(bone.bind_pose.q)?;
-    }
+    crate::pool::hash_asset(&mut hash, asset)?;
+    crate::pool::hash_priorities(&mut hash, asset);
     Ok(hash.finalize())
 }
 

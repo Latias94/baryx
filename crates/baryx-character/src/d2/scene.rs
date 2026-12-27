@@ -766,6 +766,7 @@ macro_rules! scene2d {
                 position: $point,
                 body: BodyId,
                 rotation: Rot2,
+                _: &mut impl CharacterContactListener<Vec2, $point>,
             ) -> Result {
                 // Keep 2D platformer capsules upright unless explicitly opted in (P1-5).
                 if cfg.up != Vec2::ZERO && !self.follow_platform_rotation {

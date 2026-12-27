@@ -102,7 +102,14 @@ impl Scene<Vec2, Vec2> for SweepSample {
         Ok(None)
     }
 
-    fn follow_rotation(&mut self, _: Tuning<Vec2>, _: Vec2, _: BodyId, _: Rot2) -> Result {
+    fn follow_rotation(
+        &mut self,
+        _: Tuning<Vec2>,
+        _: Vec2,
+        _: BodyId,
+        _: Rot2,
+        _: &mut impl CharacterContactListener<Vec2>,
+    ) -> Result {
         Ok(())
     }
 

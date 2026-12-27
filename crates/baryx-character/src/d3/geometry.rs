@@ -285,6 +285,7 @@ pub(super) struct QueryScratch3d<P> {
     pub(super) casts: ShapeCastScratch3d,
     pub(super) hits: Vec<WorldShapeCastHit3d<P>>,
     pub(super) excluded: Vec<ShapeId>,
+    pub(super) saved_contacts: ActiveContacts<Vec3, P>,
 }
 
 impl<P> Default for QueryScratch3d<P> {
@@ -294,6 +295,7 @@ impl<P> Default for QueryScratch3d<P> {
             casts: ShapeCastScratch3d::default(),
             hits: Vec::new(),
             excluded: Vec::new(),
+            saved_contacts: ActiveContacts::new(),
         }
     }
 }

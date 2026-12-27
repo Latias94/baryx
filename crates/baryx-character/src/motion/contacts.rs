@@ -397,6 +397,7 @@ fn reduce_and_record_hits<V: Vector, P: Position<V>>(
 }
 
 fn remove_conflicting_contacts<V: Vector, P: Copy>(
+    cfg: Tuning<V>,
     reduced: &mut Vec<Hit<V, P>>,
     ignored: &mut Vec<ContactKey>,
 ) {
@@ -407,6 +408,7 @@ fn remove_conflicting_contacts<V: Vector, P: Copy>(
     // `reduced` is sorted ascending by separation (most penetrating first).
     // For opposing penetrating contacts on the same body (e.g., thin walls), drop the shallower one
     // and ignore its subshape for the remainder of MoveShape so sweeps do not immediately re-hit it.
+    let threshold = max_f32(cfg.tolerance, cfg.padding * 0.25);
     let mut keep_mask = [true; 256];
     let limit = len.min(256);
     for i in 0..limit {
@@ -414,7 +416,7 @@ fn remove_conflicting_contacts<V: Vector, P: Copy>(
             continue;
         }
         let ci = reduced[i];
-        if !ci.contact.can_push_character || ci.contact.separation >= 0. {
+        if !ci.contact.can_push_character || ci.contact.separation >= -threshold {
             continue;
         }
         let ni = ci.normal();
@@ -423,7 +425,7 @@ fn remove_conflicting_contacts<V: Vector, P: Copy>(
                 continue;
             }
             let cj = reduced[j];
-            if !cj.contact.can_push_character || cj.contact.separation >= 0. {
+            if !cj.contact.can_push_character || cj.contact.separation >= -threshold {
                 continue;
             }
             if ci.same_owner(cj) && ni.dot(cj.normal()) < -1e-3 {
@@ -534,7 +536,7 @@ pub(super) fn gather_contacts<V: Vector, P: Position<V>, S: Scene<V, P>>(
         );
     }
     let exceeded = reduce_and_record_hits(cfg, &mut scratch.hits, &mut scratch.reduced, active);
-    remove_conflicting_contacts(&mut scratch.reduced, &mut scratch.ignored_contacts);
+    remove_conflicting_contacts(cfg, &mut scratch.reduced, &mut scratch.ignored_contacts);
     Ok(exceeded)
 }
 

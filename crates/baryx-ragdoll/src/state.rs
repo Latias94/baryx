@@ -421,17 +421,22 @@ impl ControlStorage {
             let _ = rotation(pose.q)?;
         }
         // Pass 2: commit all validated targets.
+        let mut differs_from_initial = false;
         for (bone, &pose) in poses.iter().enumerate() {
             let p = canonical_world_pos(pose.p)?;
             let q = rotation(pose.q)?;
             let base = bone * WORLD_TARGET_WORDS;
             let words = encode_world_target(BodyPose3d::new(p, q), Vec3::ZERO, Vec3::ZERO);
+            differs_from_initial |=
+                words != self.initial_world_targets[base..base + WORLD_TARGET_WORDS];
             for (k, word) in words.into_iter().enumerate() {
                 self.world_targets[base + k].store(word, Ordering::Relaxed);
             }
         }
-        self.world_targets_explicit
-            .store(u32::from(explicit), Ordering::Relaxed);
+        self.world_targets_explicit.store(
+            u32::from(explicit || differs_from_initial),
+            Ordering::Relaxed,
+        );
         Ok(())
     }
 
@@ -489,6 +494,9 @@ impl ControlStorage {
             self.world_targets[base + 3].store(py[1], Ordering::Relaxed);
             self.world_targets[base + 4].store(pz[0], Ordering::Relaxed);
             self.world_targets[base + 5].store(pz[1], Ordering::Relaxed);
+        }
+        if delta != DVec3::ZERO {
+            self.world_targets_explicit.store(1, Ordering::Relaxed);
         }
     }
 

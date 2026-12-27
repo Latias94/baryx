@@ -46,9 +46,14 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             return Ok(());
         };
         let (pos, rot) = Self::proxy_pose_for(self.state, self.rotation);
-        // Always emit Pose (not Target!) so teleports never blast dynamic bodies and
-        // max_strength == 0 is never bypassed by infinite-mass kinematic velocity (P0-7).
-        commands.push(proxy, BodyWrite3d::Pose(pos, rot));
+        // Avoid waking a stationary proxy or invalidating its contact cache.
+        let current = query
+            .body_transform(proxy)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        let bits = |q: Quat| [q.x, q.y, q.z, q.w].map(f32::to_bits);
+        if !current.p.total_cmp_coords(pos).is_eq() || bits(current.q) != bits(rot) {
+            commands.push(proxy, BodyWrite3d::Pose(pos, rot));
+        }
         if sync_shape && self.state.proxy_shape_dirty {
             let target_shape_id = if let Some(sid) = self.proxy_shape {
                 Some(sid)

@@ -241,6 +241,7 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
             state.position,
             carry.surface.body,
             carry.follow_rotation,
+            listener,
         )?;
     }
     scene.track_passages(state.position, Some((initial.position, dt)))?;

@@ -8,7 +8,7 @@ use crate::state::{
     Runtime, Surface, Tuning, Vector, finite,
 };
 use baryx_core::solver_sets::BodyType;
-use baryx_foundation::math::max_f32;
+use baryx_foundation::math::{max_f32, min_f32};
 
 pub(super) fn on_slope<V: Vector>(velocity: V, up: V, slope: V) -> V {
     let lateral = velocity.lateral(up);
@@ -464,8 +464,35 @@ pub(super) fn floor<V: Vector, P: Position<V>, S: Scene<V, P>>(
     {
         let descent = motion.displacement(snapped, 1.).dot(cfg.up);
         if descent < 0. {
-            snapped = snapped.shifted(cfg.up * descent);
-            hit.contact = motion.advance_contact(hit.contact, 1.);
+            // The first sweep used the published platform pose. Spend only the
+            // remaining snap budget on following it, sweeping past that body.
+            let remaining = max_f32(0., (cfg.snap - snapped.difference(position)).dot(-cfg.up));
+            let down = cfg.up * -min_f32(-descent, remaining);
+            let platform = hit.contact.body;
+            if let Some(blocker) = blocking(
+                scene,
+                listener,
+                &[],
+                snapped,
+                scene.rotation(),
+                down,
+                0.,
+                None,
+                Some(dt),
+                |h| h.contact.peer.is_some() || h.contact.body != platform,
+            )? {
+                if !walkable(cfg, blocker) {
+                    return Ok(None);
+                }
+                (snapped, hit) = lowered(cfg, snapped, down, blocker);
+                hit.contact.had_collision = true;
+            } else if -descent > remaining {
+                // The carrier has left the support band. Do not attach mid-air.
+                return Ok(None);
+            } else {
+                snapped = snapped.shifted(down);
+                hit.contact = motion.advance_contact(hit.contact, 1.);
+            }
         }
     }
 

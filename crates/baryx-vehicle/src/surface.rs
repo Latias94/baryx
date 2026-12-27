@@ -1,5 +1,6 @@
 use crate::{Result, VehicleDesc3d, finite, require, state::Frame};
 use alloc::vec::Vec;
+use baryx_3d::{BodyId, World3dCore, WorldPos3};
 use baryx_foundation::{
     hash::CanonicalHasher,
     math::{Vec3, max_f32, min_f64},
@@ -88,13 +89,14 @@ impl VehicleSurfaceTable3d {
     }
 }
 
-/// Combine all loaded wheels before clamping the chassis impulse. The same
-/// fraction of rolling speed is removed from wheel spin and chassis motion.
-pub(crate) fn resistance<P>(
+/// Combine the tangent drag at each loaded wheel before clamping the chassis
+/// impulse. Wheel spin is damped independently in the wheel frame.
+pub(crate) fn resistance<P: WorldPos3>(
     desc: &VehicleDesc3d,
     frame: &mut Frame<P>,
+    world: &World3dCore<P>,
+    chassis: BodyId,
     velocity: Vec3,
-    vertical: Vec3,
     aero: Vec3,
 ) -> Result<Vec3> {
     let Some(table) = &desc.surface_table else {
@@ -103,9 +105,8 @@ pub(crate) fn resistance<P>(
     let mass = frame.setup.chassis.linear;
     let inv = f64::from(max_f32(mass.x, max_f32(mass.y, mass.z)));
     let dt = f64::from(frame.setup.dt);
-    let tangent = velocity - vertical * velocity.dot(vertical);
-    let speed = f64::from(tangent.length());
-    let mut force = 0.;
+    let mut force = [0.0f64; 3];
+    let mut coefficient = 0.;
     for (d, w) in desc.wheels.iter().zip(&mut frame.wheels) {
         if !w.grounded || w.suspension_force <= 0. {
             continue;
@@ -113,7 +114,21 @@ pub(crate) fn resistance<P>(
         let s = table.lookup(w.material_id);
         let rolling = f64::from(w.suspension_force) * f64::from(s.rolling_resistance);
         let drag = f64::from(s.viscous_drag);
-        force += rolling + speed * drag;
+        let Some(body) = w.contact_body else {
+            continue;
+        };
+        let relative = world.try_velocity_at_point(chassis, w.contact_point)?
+            - world.try_velocity_at_point(body, w.contact_point)?;
+        let tangent = relative - w.contact_normal * relative.dot(w.contact_normal);
+        let speed = f64::from(tangent.length());
+        finite(speed.is_finite())?;
+        if speed > 0. {
+            let k = rolling / speed + drag;
+            coefficient += k;
+            for (sum, component) in force.iter_mut().zip([tangent.x, tangent.y, tangent.z]) {
+                *sum += k * f64::from(component);
+            }
+        }
         let omega = f64::from(w.angular_velocity.abs());
         if omega > 0. && (rolling > 0. || drag > 0.) {
             let radius = f64::from(d.radius);
@@ -121,16 +136,21 @@ pub(crate) fn resistance<P>(
             w.angular_velocity *= (1. - min_f64(1., decel / omega)) as f32;
         }
     }
-    if speed == 0. || force == 0. || inv == 0. {
+    if coefficient == 0. || inv == 0. {
         return Ok(aero);
     }
-    // Aero already consumes part of the stopping impulse.
-    let available = 1. / (inv * dt) - f64::from(aero.length()) / f64::from(velocity.length());
+    // Bound the aggregate damping by the remaining stopping impulse, even
+    // when individual contacts have different velocities or normals.
+    let mut available = 1. / (inv * dt);
+    if aero != Vec3::ZERO {
+        available -= f64::from(aero.length()) / f64::from(velocity.length());
+    }
     if available <= 0. {
         return Ok(aero);
     }
-    let k = min_f64(force / speed, available * 0.999999);
-    let drag = aero - tangent * (k as f32);
+    let scale = min_f64(1., available * 0.999999 / coefficient);
+    let [x, y, z] = force.map(|f| (f * scale) as f32);
+    let drag = aero - Vec3::new(x, y, z);
     finite(drag.length_squared().is_finite())?;
     Ok(drag)
 }

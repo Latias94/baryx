@@ -39,6 +39,179 @@ impl<P: WorldPos3> Scene3d<'_, P> {
         }
     }
 
+    /// Use pivot-local coordinates so the rotated arm traces an arc even in wide worlds.
+    pub(super) fn rotation_fraction(
+        &mut self,
+        position: P,
+        angular: Vec3,
+        support: Option<(BodyId, Vec3, f32)>,
+        listener: &mut impl CharacterContactListener<Vec3, P>,
+    ) -> Result<f32> {
+        use baryx_3d::ShapeCastStatus::{Separating, ZeroMotion};
+        let arm = self.rotation.rotate(self.shape_offset);
+        let query = self.query;
+        let view = VelView3d {
+            query,
+            peers: self.peers,
+        };
+        let mut fraction = 1.;
+        let mut error = None;
+        let mut consider = |mut hit: Hit<Vec3, P>| {
+            if error.is_some()
+                || hit.fraction >= fraction
+                || support.is_some_and(|(body, up, slope)| {
+                    hit.contact.body == body && hit.contact.surface_normal.dot(up) >= slope
+                })
+            {
+                return false;
+            }
+            match motion::evaluate_sweep_hit(&view, listener, &mut hit, None) {
+                Ok(true) => {
+                    fraction = hit.fraction;
+                    true
+                }
+                Ok(false) => false,
+                Err(e) => {
+                    error = Some(e);
+                    false
+                }
+            }
+        };
+        if arm == Vec3::ZERO {
+            query.cast_shape_nonlinear_with_scratch(
+                self.shape,
+                BodyPose3d::new(position, self.rotation),
+                Vec3::ZERO,
+                angular,
+                self.solid_filter,
+                &mut self.scratch.casts,
+                |h| {
+                    if self.overflow_excluded != Some(h.body)
+                        && !matches!(h.status, Separating | ZeroMotion)
+                    {
+                        return consider(lift(query, *h));
+                    }
+                    false
+                },
+            )?;
+        }
+        let start = Transform3 {
+            p: arm,
+            q: self.rotation,
+        };
+        let mut sweep = |target: &Shape3d, pose: Transform3, body, shape, peer| {
+            baryx_geom3d::visit_pivot_hits_3d(
+                self.shape,
+                start,
+                Vec3::ZERO,
+                angular,
+                arm,
+                target,
+                pose,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                1.,
+                query.config().simd_mode,
+                |h| {
+                    if matches!(h.status, Separating | ZeroMotion)
+                        || (h.back_face
+                            && self.solid_filter.back_face_mode == BackFaceMode::IgnoreBackFaces)
+                    {
+                        return;
+                    }
+                    consider(Hit {
+                        fraction: h.fraction,
+                        status: h.status.into(),
+                        contact: CharacterContact {
+                            body,
+                            shape,
+                            peer,
+                            subshape: h.subshape,
+                            material: match target.baked() {
+                                Shape3d::HeightField(grid) => grid
+                                    .decode_subshape_id(h.subshape)
+                                    .map_or(0, |(x, z, _)| u32::from(grid.cell_material(x, z))),
+                                Shape3d::Voxels(grid) => grid
+                                    .decode_subshape_id(h.subshape)
+                                    .map_or(0, |(x, y, z, _, _)| {
+                                        u32::from(grid.cell_material(x, y, z))
+                                    }),
+                                _ => 0,
+                            },
+                            position: position.shifted(h.witness_target),
+                            normal: h.contact_normal,
+                            surface_normal: h.surface_normal,
+                            velocity: Vec3::ZERO,
+                            separation: h.separation,
+                            is_sensor: false,
+                            can_push_character: true,
+                            can_receive_impulses: peer.is_none(),
+                            had_collision: false,
+                        },
+                    });
+                },
+            );
+        };
+        if arm != Vec3::ZERO {
+            // A sphere about the pivot encloses every orientation, including the
+            // part of the arc outside the swept chord. Visit each fixture once.
+            let radius = arm.length()
+                + shape_center_local_3d(self.shape).length()
+                + shape_radius_3d(self.shape);
+            let bounds = Shape3d::Sphere(Sphere3d {
+                center: Vec3::ZERO,
+                radius,
+            });
+            query.collide_shape_with_collector(
+                &bounds,
+                BodyPose3d::new(position, Quat::IDENTITY),
+                0.,
+                QueryFilter3d {
+                    back_face_mode: BackFaceMode::CollideWithBackFaces,
+                    ..self.solid_filter
+                },
+                &mut self.scratch.collector,
+                &mut self.scratch.hits,
+            )?;
+            self.scratch.excluded.clear();
+            for h in &self.scratch.hits {
+                if self.overflow_excluded == Some(h.body)
+                    || self.scratch.excluded.contains(&h.shape)
+                {
+                    continue;
+                }
+                self.scratch.excluded.push(h.shape);
+                let desc = query.shape(h.shape).ok_or(PhysicsError::InvalidHandle)?;
+                let tf = query
+                    .body_transform(h.body)
+                    .ok_or(PhysicsError::InvalidHandle)?;
+                let pose = Transform3 {
+                    p: tf.p.difference(position),
+                    q: tf.q,
+                } * desc.local_transform;
+                sweep(&desc.shape, pose, h.body, h.shape, None);
+            }
+        }
+        for peer in self.peers {
+            if self.self_peer_id == Some(peer.id) {
+                continue;
+            }
+            let pose = Transform3 {
+                p: peer.position.difference(position),
+                q: peer.rotation,
+            };
+            let padded = inflate_shape_3d(peer.shape, peer.padding);
+            sweep(
+                padded.as_ref().unwrap_or(peer.shape),
+                pose,
+                BodyId::NULL,
+                ShapeId::NULL,
+                Some(peer.id),
+            );
+        }
+        error.map_or(Ok(fraction), Err)
+    }
+
     fn vel_view(&self) -> VelView3d<'_, P> {
         VelView3d {
             query: self.query,
@@ -776,30 +949,16 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
         position: P,
         body: BodyId,
         rotation: Quat,
+        listener: &mut impl CharacterContactListener<Vec3, P>,
     ) -> Result {
         let angle = rotation.twist_angle(cfg.up);
         if angle != 0. {
-            let shape_pos = self.shape_pos(position, self.rotation);
-            let overflow = self.overflow_excluded;
-            let hit = self.query.cast_shape_nonlinear_with_scratch(
-                self.shape,
-                BodyPose3d::new(shape_pos, self.rotation),
-                Quat::from_axis_angle(cfg.up, angle).rotate(self.rotation.rotate(cfg.shape_offset))
-                    - self.rotation.rotate(cfg.shape_offset),
+            let fraction = self.rotation_fraction(
+                position,
                 cfg.up * angle,
-                self.solid_filter,
-                &mut self.scratch.casts,
-                |hit| {
-                    overflow != Some(hit.body)
-                        && !(hit.body == body && hit.surface_normal.dot(cfg.up) >= cfg.slope_cos)
-                        && !matches!(
-                            hit.status,
-                            baryx_3d::ShapeCastStatus::Separating
-                                | baryx_3d::ShapeCastStatus::ZeroMotion
-                        )
-                },
+                Some((body, cfg.up, cfg.slope_cos)),
+                listener,
             )?;
-            let fraction = hit.map_or(1., |hit| hit.fraction);
             self.rotation = Quat::from_axis_angle(cfg.up, angle * fraction).compose(self.rotation);
         }
         Ok(())

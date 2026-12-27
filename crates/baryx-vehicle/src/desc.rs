@@ -763,6 +763,8 @@ pub struct VehicleDesc3d {
     pub steering: SteeringSettings,
     /// Collision layers for the wheel probes. Sensors and the chassis are always excluded.
     pub probe_filter: CollisionFilter,
+    /// Triangle sidedness for every wheel probe. Defaults to front faces only.
+    pub probe_back_face_mode: baryx_3d::BackFaceMode,
     /// Optional aerodynamic drag and downforce model (default disabled).
     pub aero: AeroSettings,
     /// Optional low-speed anti-rollover uprighting assist (default disabled).
@@ -796,6 +798,7 @@ impl VehicleDesc3d {
             transmission: TransmissionSettings::default(),
             steering: SteeringSettings::default(),
             probe_filter: CollisionFilter::ALL,
+            probe_back_face_mode: baryx_3d::BackFaceMode::IgnoreBackFaces,
             aero: AeroSettings::default(),
             self_righting: SelfRightingSettings::default(),
             surface_table: None,
@@ -989,6 +992,9 @@ impl VehicleDesc3d {
         }
         h.push_u32(self.probe_filter.memberships);
         h.push_u32(self.probe_filter.filters);
+        h.push_u32(u32::from(
+            self.probe_back_face_mode == baryx_3d::BackFaceMode::CollideWithBackFaces,
+        ));
         h.push_u32(self.wheels.len() as u32);
         for w in &self.wheels {
             let s = w.suspension;
