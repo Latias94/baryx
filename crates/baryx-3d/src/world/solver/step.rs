@@ -762,9 +762,7 @@ impl<P: WorldPos3> World3dCore<P> {
             #[cfg(feature = "articulation")]
             policy,
             #[cfg(feature = "articulation")]
-            awake_bvh: &self.awake,
-            #[cfg(feature = "articulation")]
-            inactive_bvh: &self.inactive,
+            layers: &self.layers,
             tracks,
             prepared,
             islands: g,

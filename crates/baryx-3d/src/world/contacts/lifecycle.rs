@@ -30,7 +30,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
     }
     // Reverse edges include suspended joints whose anchors may be far outside
-    // either shape. Geometry additions use the inactive BVH separately.
+    // either shape. Geometry additions query the sleeping layer separately.
     pub(in crate::world) fn index_slab(&mut self, slab: &SleepingIslandSlab3d<P>, insert: bool) {
         let key = slab.bodies[0].id;
         for id in slab.contacts.pairs.iter().flat_map(|p| p.bodies).chain(
@@ -66,6 +66,9 @@ impl<P: WorldPos3> World3dCore<P> {
         shape: &ShapeDesc3d,
     ) -> Res {
         self.broad.wakes.clear();
+        if shape.is_sensor {
+            return Ok(());
+        }
         if matches!(shape.shape.baked(), Shape3d::HalfSpace(_)) {
             self.collect_plane(b, shape);
             return self.preflight_wakes();
@@ -118,15 +121,17 @@ impl<P: WorldPos3> World3dCore<P> {
             self.s.config.speculative_distance,
             |bounds| area.intersects(bounds),
         );
-        if self.s.sets.sleeping_directory().is_empty() {
+        if self.layers.sleeping.active_proxy(0).is_none() {
             return;
         }
-        if self.broad.cold_changed {
-            self.inactive.flush_sparse_bounds();
+        if self.broad.sleeping_changed {
+            self.layers.sleeping.flush_sparse_bounds();
         }
-        self.inactive
-            .snapshot()
-            .query_aabb_with(area, filter, self.s.config.simd_mode, |i| {
+        self.layers.sleeping.snapshot().query_aabb_with(
+            area,
+            filter,
+            self.s.config.simd_mode,
+            |i| {
                 let sh = self.s.by_index(i);
                 if let Ok(slot) = self.s.slot(sh.owner)
                     && slot.set_index >= FIRST_SLEEPING_SET
@@ -135,7 +140,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 {
                     self.broad.wakes.bodies.push(sh.owner);
                 }
-            });
+            },
+        );
     }
     pub(in crate::world) fn preflight_wakes(&mut self) -> Res {
         self.broad.wakes.bodies.sort_unstable();
@@ -155,8 +161,15 @@ impl<P: WorldPos3> World3dCore<P> {
         result
     }
     pub(in crate::world) fn commit_wakes(&mut self) -> Res {
+        self.flush_wakes(false)
+    }
+    // The batch owns one invalidation for the entire set of topology edits.
+    pub(in crate::world) fn commit_batch_wakes(&mut self) -> Res {
+        self.flush_wakes(true)
+    }
+    fn flush_wakes(&mut self, invalidated: bool) -> Res {
         for i in 0..self.broad.wakes.bodies.len() {
-            self.wake_body(self.broad.wakes.bodies[i])?;
+            self.wake_body_inner(self.broad.wakes.bodies[i], invalidated)?;
         }
         #[cfg(feature = "articulation")]
         self.s.trees.commit_wakes(&self.broad.wakes.trees);
@@ -204,6 +217,9 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Restore every member and cached constraint in the sleeping component.
     pub fn wake_body(&mut self, id: BodyId) -> Res {
+        self.wake_body_inner(id, false)
+    }
+    fn wake_body_inner(&mut self, id: BodyId, invalidated: bool) -> Res {
         let slot = self.s.slot(id)?;
         if slot.set_index < FIRST_SLEEPING_SET {
             if slot.set_index == SET_AWAKE {
@@ -212,7 +228,9 @@ impl<P: WorldPos3> World3dCore<P> {
             return Ok(());
         }
         self.preflight_wake(id)?;
-        self.solver.invalidate_plan();
+        if !invalidated {
+            self.solver.invalidate_plan();
+        }
         self.s.sets.prepare_sleeping_write(&mut self.pools.roots);
         let slab = self.s.sets.take_sleeping_set(slot.set_index).ok_or(BAD)?;
         self.index_slab(&slab, false);
@@ -409,32 +427,30 @@ impl<P: WorldPos3> World3dCore<P> {
             return Ok(());
         }
         let mode = self.s.config.simd_mode;
-        self.awake.commit_updates(1.0);
-        let cold_changed = self.broad.cold_changed;
-        if cold_changed {
-            self.inactive.commit_sparse_updates();
-            self.broad.cold_changed = false;
+        self.layers.awake.commit_updates(1.0);
+        let sleeping = ::core::mem::take(&mut self.broad.sleeping_changed);
+        let statics = ::core::mem::take(&mut self.broad.static_changed);
+        if sleeping {
+            self.layers.sleeping.commit_sparse_updates();
         }
-        let cold = self.inactive.snapshot();
+        if statics {
+            self.layers.static_tree.commit_sparse_updates();
+        }
+        self.update_parked_sensors(sleeping, statics)?;
         let b = &mut self.broad;
         b.moved.clear();
-        for &p in self.awake.moved_proxies() {
-            if let Some(sh) = self.awake.proxy(p) {
+        for &p in self.layers.awake.moved_proxies() {
+            if let Some(sh) = self.layers.awake.proxy(p) {
                 b.moved.push(sh.leaf_id);
             }
         }
         let s = &self.s;
-        let awake = &self.awake;
         let fat = |i| {
             let sh = s.by_index(i);
             let Some(p) = self.proxies_by_shape[i as usize] else {
                 return Some(s.bounds(sh));
             };
-            let tree = if s.slot(sh.owner).ok()?.set_index == SET_AWAKE {
-                awake
-            } else {
-                &self.inactive
-            };
+            let tree = self.layers.tree(sh.proxy_owner);
             Some(tree.proxy(p)?.fat_aabb)
         };
         if b.table.prune_separated_for_moved(&b.moved, |a, c| {
@@ -443,15 +459,29 @@ impl<P: WorldPos3> World3dCore<P> {
         {
             b.dirty_keys = true;
         }
-        self.awake.query_moved_self_pairs(mode, &mut b.found);
+        self.layers.awake.query_moved_self_pairs(mode, &mut b.found);
         self.ingest()?;
-        self.awake
-            .query_moved_vs_tree(&cold, mode, &mut self.broad.found);
-        self.ingest()?;
-        if cold_changed {
-            self.inactive
-                .query_moved_vs_tree(&self.awake.snapshot(), mode, &mut self.broad.found);
+        for (owner, changed) in [
+            (ProxyOwner::Sleeping, sleeping),
+            (ProxyOwner::Static, statics),
+        ] {
+            if self.layers.tree(owner).committed().leaves().is_empty() {
+                continue;
+            }
+            self.layers.awake.query_moved_vs_tree(
+                self.layers.tree(owner).committed(),
+                mode,
+                &mut self.broad.found,
+            );
             self.ingest()?;
+            if changed && !self.layers.awake.committed().leaves().is_empty() {
+                self.layers.tree(owner).query_moved_vs_tree(
+                    self.layers.awake.committed(),
+                    mode,
+                    &mut self.broad.found,
+                );
+                self.ingest()?;
+            }
         }
         if !self.s.chunks.entries.is_empty() {
             let b = &mut self.broad;
@@ -459,11 +489,17 @@ impl<P: WorldPos3> World3dCore<P> {
             // the changed regions. Overlapping old/new bounds query each proxy once.
             if b.chunks_changed {
                 b.moved.clear();
-                b.moved
-                    .extend(self.awake.committed().leaves().iter().map(|p| p.leaf_id));
+                b.moved.extend(
+                    self.layers
+                        .awake
+                        .committed()
+                        .leaves()
+                        .iter()
+                        .map(|p| p.leaf_id),
+                );
             } else if !b.chunk_dirty_bounds.is_empty() {
                 for &area in &b.chunk_dirty_bounds {
-                    self.awake.committed().query_aabb_with(
+                    self.layers.awake.committed().query_aabb_with(
                         chunk_search(area, self.s.config.speculative_distance),
                         CollisionFilter::ALL,
                         mode,
@@ -475,7 +511,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             for &i in &b.moved {
                 let id = self.proxies_by_shape[i as usize].ok_or(BAD)?;
-                let p = self.awake.proxy(id).ok_or(BAD)?;
+                let p = self.layers.awake.proxy(id).ok_or(BAD)?;
                 b.chunk_awake_queries = b.chunk_awake_queries.wrapping_add(1);
                 self.s.chunks.visit(
                     chunk_search(p.fat_aabb, self.s.config.speculative_distance),
@@ -501,7 +537,7 @@ impl<P: WorldPos3> World3dCore<P> {
         filter: &dyn PureParallelContactFilter,
         hooks: Option<&dyn PhysicsHooks3d>,
     ) -> Res {
-        let has_sleepers = !self.s.sets.sleeping_directory().is_empty();
+        let has_sleepers = self.layers.sleeping.active_proxy(0).is_some();
         #[cfg(feature = "articulation")]
         let has_sleepers = has_sleepers || self.s.trees.has_sleepers();
         if !has_sleepers {
@@ -561,7 +597,8 @@ impl<P: WorldPos3> World3dCore<P> {
                     ))
                 };
                 let mut error = None;
-                self.inactive
+                self.layers
+                    .sleeping
                     .snapshot()
                     .query_aabb_with(area, a.filter, mode, |i| {
                         let other = self.s.by_index(i);

@@ -8,7 +8,8 @@ pub(super) struct SerialEffects<'a> {
 pub(super) struct SweepScene<'a, P> {
     pub(super) s: &'a State<P>,
     pub(super) solver: &'a Scratch<P>,
-    pub(super) inactive: &'a Bvh4Tree3d,
+    pub(super) sleeping: &'a Bvh4Tree3d,
+    pub(super) static_tree: &'a Bvh4Tree3d,
     pub(super) awake: &'a Bvh4Tree3d,
     pub(super) moving: &'a MovingShapes,
     pub(super) versions: &'a [u32],

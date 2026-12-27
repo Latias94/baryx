@@ -71,91 +71,113 @@ impl SensorTable {
         }
     }
 }
-impl<P: WorldPos3> State<P> {
-    pub(super) fn sleeping_sensor_pairs(
-        &self,
-        tree: &Bvh4Tree3d,
-        out: &mut Vec<PairKey>,
-        limit: usize,
-    ) -> Res {
-        if self.sensors.ids.is_empty() {
+impl<P: WorldPos3> World3dCore<P> {
+    // Parked candidates survive ticks without broadphase work. Narrowphase still
+    // evaluates filters and hooks, which can change independently of topology.
+    pub(super) fn update_parked_sensors(&mut self, sleeping: bool, statics: bool) -> Res {
+        let s = &self.s;
+        let b = &mut self.broad;
+        let planes = ::core::mem::take(&mut b.planes_changed);
+        let chunks = b.chunks_changed || !b.chunk_dirty_bounds.is_empty();
+        let out = &mut b.parked_sensors;
+        if s.sensors.ids.is_empty() || self.layers.sleeping.committed().leaves().is_empty() {
+            out.clear();
             return Ok(());
         }
-        let n = out.len();
-        for &id in &self.sensors.ids {
-            let sensor = self.shape(id)?;
-            let owner = self.slot(sensor.owner)?;
-            let sleeping = owner.set_index >= FIRST_SLEEPING_SET;
-            if !sleeping && owner.set_index != SET_STATIC {
-                continue;
+        if !(sleeping || statics || planes || chunks) {
+            return Ok(());
+        }
+        let eligible = |i: u32, j: u32| -> Option<bool> {
+            let a = s.shapes.get(i as usize)?;
+            let c = s.shapes.get(j as usize)?;
+            let sa = s.slot(a.owner).ok()?;
+            let sc = s.slot(c.owner).ok()?;
+            if a.owner == c.owner
+                || !(sa.set_index >= FIRST_SLEEPING_SET
+                    && (sc.set_index >= FIRST_SLEEPING_SET || sc.set_index == SET_STATIC)
+                    || sc.set_index >= FIRST_SLEEPING_SET && sa.set_index == SET_STATIC)
+            {
+                return None;
             }
-            let d = sensor.data();
-            if d.shape.is_empty() {
-                continue;
+            let da = a.desc.as_ref()?;
+            let dc = c.desc.as_ref()?;
+            if !(da.is_sensor || dc.is_sensor)
+                || !da.filter.matches(dc.filter)
+                || da.shape.is_empty()
+                || dc.shape.is_empty()
+            {
+                return None;
             }
-            if matches!(d.shape.baked(), Shape3d::HalfSpace(_)) {
-                // Infinite sensors have no finite query box. Visit only live
-                // inactive leaves, never the sleeping island directory.
-                let sim = self.sim(owner);
-                for leaf in tree.leaves() {
-                    let shape = self.by_index(leaf.leaf_id);
-                    if leaf.filter.matches(d.filter)
-                        && self.slot(shape.owner)?.set_index >= FIRST_SLEEPING_SET
-                        && planes::intersects(sim, d, self.bounds(shape), 0.)
-                    {
-                        out.push(PairKey::new(shape.id.index, id.index));
-                    }
-                }
-                continue;
-            }
-            let a = self.bounds(sensor);
-            let mut add = |i| {
-                let other = self.by_index(i);
-                if other.owner == sensor.owner || !d.filter.matches(other.data().filter) {
-                    return;
-                }
-                let other_sleeping = self
-                    .slot(other.owner)
-                    .is_ok_and(|s| s.set_index >= FIRST_SLEEPING_SET);
-                // Awake pairs are handled by publication. Static/static pairs
-                // are ineligible, and two sleeping sensors emit one key.
-                if (!sleeping && !other_sleeping)
-                    || (sleeping && other_sleeping && other.data().is_sensor && id > other.id)
-                {
-                    return;
-                }
-                if self.bounds(other).intersects(a) {
-                    out.push(PairKey::new(id.index, i));
+            Some(if matches!(da.shape.baked(), Shape3d::HalfSpace(_)) {
+                planes::intersects(s.sim(sa), da, s.bounds(c), 0.)
+            } else if matches!(dc.shape.baked(), Shape3d::HalfSpace(_)) {
+                planes::intersects(s.sim(sc), dc, s.bounds(a), 0.)
+            } else {
+                s.bounds(a).intersects(s.bounds(c))
+            })
+        };
+        out.retain(|k| {
+            let (i, j) = k.shapes();
+            eligible(i, j) == Some(true)
+        });
+        let mode = s.config.simd_mode;
+        let mut discover = |i: u32| {
+            let sh = s.by_index(i);
+            let area = s.bounds(sh);
+            let mask = sh.data().filter;
+            let mut add = |j| {
+                if eligible(i, j) == Some(true) {
+                    out.push(PairKey::new(i, j))
                 }
             };
-            tree.query_aabb_with(a, d.filter, self.config.simd_mode, &mut add);
-            if !sleeping {
-                continue;
-            }
-            self.chunks.visit(
-                chunk_search(a, self.config.speculative_distance),
-                d.filter,
-                self.config.simd_mode,
-                &mut add,
-            );
-            for &plane in &self.ids.planes {
-                let p = self.shape(plane)?;
-                if p.owner != sensor.owner
-                    && !p.data().is_sensor
-                    && d.filter.matches(p.data().filter)
-                    && planes::intersects(self.sim(self.slot(p.owner)?), p.data(), a, 0.)
-                {
-                    out.push(PairKey::new(id.index, plane.index));
+            self.layers
+                .sleeping
+                .committed()
+                .query_aabb_with(area, mask, mode, &mut add);
+            if sh.proxy_owner == ProxyOwner::Sleeping {
+                self.layers
+                    .static_tree
+                    .committed()
+                    .query_aabb_with(area, mask, mode, &mut add);
+                s.chunks.visit(
+                    chunk_search(area, s.config.speculative_distance),
+                    mask,
+                    mode,
+                    &mut add,
+                );
+                for p in &s.ids.planes {
+                    add(p.index);
                 }
             }
-        }
-        if out.len() > n {
-            out.sort_unstable();
-            out.dedup();
-            if out.len() > limit {
-                return Err(PhysicsError::CapacityExceeded);
+        };
+        if planes || b.chunks_changed {
+            for leaf in self.layers.sleeping.committed().leaves() {
+                discover(leaf.leaf_id);
+            }
+        } else {
+            for (dirty, tree) in [
+                (sleeping, &self.layers.sleeping),
+                (statics, &self.layers.static_tree),
+            ] {
+                if dirty {
+                    for &p in tree.moved_proxies() {
+                        if let Some(leaf) = tree.proxy(p) {
+                            discover(leaf.leaf_id);
+                        }
+                    }
+                }
+            }
+            for &area in &b.chunk_dirty_bounds {
+                self.layers.sleeping.committed().query_aabb_with(
+                    chunk_search(area, s.config.speculative_distance),
+                    CollisionFilter::ALL,
+                    mode,
+                    &mut discover,
+                );
             }
         }
+        out.sort_unstable();
+        out.dedup();
         Ok(())
     }
 }

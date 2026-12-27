@@ -43,6 +43,16 @@ only_2d = [
 ]
 
 only_3d = [
+    # Three-layer 3D broadphase and detached query publications.
+    "static_tree_rebuilds",
+    "capture_query_snapshot",
+    "capture_query_snapshot_into",
+    "shape_owner",
+    # Transactional ingestion of 3D compound bodies and streamed triangle halos.
+    "create_bodies_batch",
+    "destroy_bodies_batch",
+    "apply_prepared_halo_patches",
+    "commit_static_chunks_with_halos",
     "body_apply_gyroscopic_force",       # 3D angular momentum can change the spin axis.
     "set_body_apply_gyroscopic_force",
     "body_enhanced_internal_edge_removal", # 3D surface triangle and hull seams.

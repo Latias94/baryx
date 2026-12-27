@@ -398,11 +398,17 @@ impl<P: WorldPos3> PhysicsAreaSystem3d<P> {
                 q: a.pose.q,
             };
             let bounds = a.pose.p.conservative_world_aabb(shape.compute_aabb(ta));
-            world.visit_link_area(a.pose.p, bounds, a.filter.into(), |link, id, desc, t| {
-                if geom::overlap_shape_3d(&shape, ta, &desc.shape, t, world.s.config.simd_mode) {
-                    self.link_hits.push((link, index, id));
-                }
-            })?;
+            world.query_context().visit_link_area(
+                a.pose.p,
+                bounds,
+                a.filter.into(),
+                |link, id, desc, t| {
+                    if geom::overlap_shape_3d(&shape, ta, &desc.shape, t, world.s.config.simd_mode)
+                    {
+                        self.link_hits.push((link, index, id));
+                    }
+                },
+            )?;
         }
         self.link_hits.sort_unstable();
         for group in self.link_hits.chunk_by(|a, b| a.0 == b.0) {

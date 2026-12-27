@@ -109,27 +109,24 @@ impl<P: WorldPos3> World3dCore<P> {
             self.s.config.speculative_distance,
             |area| intersects(&body, desc, area, self.s.config.speculative_distance * 0.5),
         );
-        for slab in self.s.sets.sleeping_directory().iter().flatten() {
-            for b in &slab.bodies {
-                let mut cursor = b.head;
-                while let Some(id) = cursor {
-                    let sh = self.s.by_index(id.index);
-                    cursor = sh.next;
-                    if sh.data().shape.is_empty() {
-                        continue;
-                    }
-                    if sh.data().filter.matches(desc.filter)
-                        && intersects(
-                            &body,
-                            desc,
-                            self.s.bounds(sh),
-                            self.s.config.speculative_distance * 0.5,
-                        )
-                    {
-                        self.broad.wakes.bodies.push(b.id);
-                        break;
-                    }
-                }
+        if self.layers.sleeping.active_proxy(0).is_none() {
+            return;
+        }
+        if self.broad.sleeping_changed {
+            self.layers.sleeping.flush_sparse_bounds();
+        }
+        // Infinite planes have no finite query box. Inspect only live sleeping proxies.
+        for leaf in self.layers.sleeping.committed().leaves() {
+            let sh = self.s.by_index(leaf.leaf_id);
+            if leaf.filter.matches(desc.filter)
+                && intersects(
+                    &body,
+                    desc,
+                    leaf.bounds,
+                    self.s.config.speculative_distance * 0.5,
+                )
+            {
+                self.broad.wakes.bodies.push(sh.owner);
             }
         }
     }

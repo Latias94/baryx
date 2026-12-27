@@ -408,8 +408,7 @@ impl<P: WorldPos3> Trees<P> {
         &self,
         s: &RigidBodies<'_, P>,
         awake_states: &[BodyState3d],
-        awake_bvh: &DynamicBvh4_3d,
-        inactive_bvh: &DynamicBvh4_3d,
+        layers: &SpatialLayers3d,
         broad: &mut LinkBounds,
         patches: &mut Patches<'_>,
         phase: GatherPhase,
@@ -483,10 +482,10 @@ impl<P: WorldPos3> Trees<P> {
                 )?;
             }
         }
-        // Query static & sleeping rigid shapes via O(log N) BVH4 (inactive + mounted chunks)
+        // Query static & sleeping rigid shapes via O(log N) BVH4 and the mounted chunk TLAS
         // instead of scanning 0..high_water_mark().
-        let inactive_snap = inactive_bvh.snapshot();
-        let awake_snap = awake_bvh.snapshot();
+        let sleeping_tree = layers.sleeping.committed();
+        let awake_snap = layers.awake.committed();
         let mut cap_err: Option<PhysicsError> = None;
         for (i, leaf) in broad.leaves.iter().enumerate() {
             let (tree, shape) = broad.indices[i];
@@ -516,7 +515,13 @@ impl<P: WorldPos3> Trees<P> {
                     Other::Body(sh.id),
                 ));
             };
-            inactive_snap.query_aabb_with(leaf.bounds, leaf.filter, mode, &mut visit_rigid);
+            layers.static_tree.committed().query_aabb_with(
+                leaf.bounds,
+                leaf.filter,
+                mode,
+                &mut visit_rigid,
+            );
+            sleeping_tree.query_aabb_with(leaf.bounds, leaf.filter, mode, &mut visit_rigid);
             if !s.chunks.entries.is_empty() {
                 s.chunks.visit(
                     chunk_search(leaf.bounds, s.config.speculative_distance),
@@ -702,8 +707,7 @@ impl<P: WorldPos3> State<P> {
     }
     pub(in crate::world) fn tree_rows_with_bvh(
         &mut self,
-        awake_bvh: &DynamicBvh4_3d,
-        inactive_bvh: &DynamicBvh4_3d,
+        layers: &SpatialLayers3d,
         policy: Policy<'_>,
         step_zero: bool,
     ) -> Res {
@@ -722,8 +726,7 @@ impl<P: WorldPos3> State<P> {
             &rigid,
             &self.sets.awake_set.states,
             &mut self.passage,
-            awake_bvh,
-            inactive_bvh,
+            layers,
             policy,
             step_zero,
         )
@@ -763,8 +766,7 @@ impl<P: WorldPos3> Trees<P> {
         rigid: &RigidBodies<'_, P>,
         awake_states: &[BodyState3d],
         passage: &mut hooks::Passage,
-        awake_bvh: &DynamicBvh4_3d,
-        inactive_bvh: &DynamicBvh4_3d,
+        layers: &SpatialLayers3d,
         policy: Policy<'_>,
         step_zero: bool,
     ) -> Res {
@@ -785,8 +787,7 @@ impl<P: WorldPos3> Trees<P> {
         let result = self.gather(
             rigid,
             awake_states,
-            awake_bvh,
-            inactive_bvh,
+            layers,
             &mut bounds,
             &mut patches,
             if step_zero {
@@ -835,8 +836,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let result = s.trees.gather(
             &RigidBodies::from_state(s),
             &s.sets.awake_set.states,
-            &self.awake,
-            &self.inactive,
+            &self.layers,
             &mut bounds,
             &mut patches,
             GatherPhase::SleepingSupports,
@@ -896,7 +896,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 pairs: usize::MAX,
             })?;
             self.broad.wakes.clear();
-            let awake_snap = self.awake.snapshot();
+            let awake_snap = self.layers.awake.committed();
             // Refresh AABBs for awake trees so we can test sleeping-tree overlap accurately.
             for e in &mut self.s.trees.entries {
                 if !e.sleeping
@@ -969,11 +969,11 @@ impl<P: WorldPos3> World3dCore<P> {
             self.commit_wakes()?;
         }
         // 2. Sweep moving awake tree links against sleeping rigid bodies BEFORE rigid narrowphase.
-        if !self.s.config.enable_dynamic_ccd || self.s.sets.sleeping_directory().is_empty() {
+        if !self.s.config.enable_dynamic_ccd || self.layers.sleeping.active_proxy(0).is_none() {
             return Ok(());
         }
         self.broad.wakes.clear();
-        let inactive_snap = self.inactive.snapshot();
+        let sleeping_tree = self.layers.sleeping.committed();
         let mut error: Option<PhysicsError> = None;
         let expand = Vec3::splat(pad);
         for index in 0..self.s.trees.entries.len() {
@@ -1029,7 +1029,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         .get_or_insert_with(Default::default)
                         .edits,
                 );
-                inactive_snap.query_aabb_with(swept, c.desc.filter, mode, |sh_idx| {
+                sleeping_tree.query_aabb_with(swept, c.desc.filter, mode, |sh_idx| {
                     if error.is_some() {
                         return;
                     }

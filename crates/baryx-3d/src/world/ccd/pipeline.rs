@@ -58,20 +58,48 @@ impl<P: WorldPos3> World3dCore<P> {
         let limit = self.limits.map_or(baryx_core::MAX_DENSE_SLOTS, |v| v.2);
         let moving = &mut self.broad.ccd.moving_sensors;
         moving.clear();
-        for &sensor in &self.s.sensors.ids {
-            let sh = self.s.shape(sensor)?;
-            if self.s.slot(sh.owner)?.set_index == SET_AWAKE
-                || matches!(sh.data().shape.baked(), Shape3d::HalfSpace(_))
-            {
-                moving.push(sensor);
+        // A visitor can cross a sensor that starts and ends outside its own
+        // swept box. Index the complete sensor paths, including target rotations.
+        for (i, b) in self.s.sets.awake_set.sims.iter().enumerate() {
+            let mut next = b.head;
+            while let Some(id) = next {
+                let sh = self.s.shape(id)?;
+                next = sh.next;
+                let d = sh.data();
+                if !d.is_sensor || d.shape.is_empty() {
+                    continue;
+                }
+                let v = if staged {
+                    self.broad.ccd.states[i]
+                } else {
+                    self.s.sets.awake_set.states[i]
+                };
+                let end = [(v.delta_pos, v.delta_rot)];
+                let path = self.solver.path(i);
+                let path = if path.is_empty() { &end[..] } else { path };
+                let q = b.rotation * d.local_transform.q;
+                let arm = b.rotation.rotate(d.local_transform.p - b.center);
+                let area = d.shape.compute_aabb(Transform3 { p: Vec3::ZERO, q });
+                let swept = swept_shape(&d.shape, q, arm, area, path);
+                let bounds = Aabb3::from_f64_offset(swept.bounds, instance(b, d));
+                if bounds.min.is_finite() && bounds.max.is_finite() {
+                    moving.push(Bvh4Leaf3d {
+                        bounds,
+                        leaf_id: id.index,
+                        tie_key: id.raw(),
+                        filter: d.filter,
+                    });
+                }
             }
+        }
+        let tree = &mut self.broad.ccd.sensor_tree;
+        if moving.len() > LINEAR_TARGETS {
+            tree.try_rebuild_sah_with_scratch(moving, &mut self.broad.ccd.sensor_build)?;
         }
         let candidates = &mut self.broad.ccd.sensor_candidates;
         for (i, b) in self.s.sets.awake_set.sims.iter().enumerate() {
             let slot = self.s.slot(b.id)?;
-            if slot.body_type() != BodyType::Dynamic {
-                continue;
-            }
+
             let v = if staged {
                 self.broad.ccd.states[i]
             } else {
@@ -87,7 +115,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 let a = self.s.shapes.get(id.index as usize).ok_or(BAD)?;
                 cursor = a.next;
                 let da = a.data();
-                if da.is_sensor || da.shape.is_concave() || da.shape.is_empty() {
+                if da.shape.is_concave() || da.shape.is_empty() {
                     continue;
                 }
                 let arm = b.rotation.rotate(da.local_transform.p - b.center);
@@ -101,7 +129,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 let end = [(v.delta_pos, v.delta_rot)];
                 let path = if path.is_empty() { &end[..] } else { path };
                 let swept = swept_shape(&da.shape, base, arm, bounds, path);
-                let scan_static = slot.flags() & body_flags::IS_BULLET != 0
+                let scan_static = da.is_sensor
+                    || slot.flags() & body_flags::IS_BULLET != 0
                     || swept.travel >= sweep_threshold(&da.shape, self.s.config);
                 if !scan_static && moving.is_empty() {
                     continue;
@@ -109,20 +138,58 @@ impl<P: WorldPos3> World3dCore<P> {
                 let area = Aabb3::from_f64_offset(swept.bounds, origin);
                 candidates.clear();
                 if scan_static {
-                    self.inactive
-                        .committed()
-                        .query_aabb_with(area, da.filter, mode, |i| {
-                            let sh = self.s.by_index(i);
-                            if sh.data().is_sensor {
-                                candidates.push(sh.id);
-                            }
-                        });
-                    candidates.sort_unstable();
+                    let mut add = |i| {
+                        let sh = self.s.by_index(i);
+                        if sh.data().is_sensor || da.is_sensor {
+                            candidates.push(sh.id);
+                        }
+                    };
+                    for tree in [&self.layers.sleeping, &self.layers.static_tree] {
+                        tree.committed()
+                            .query_aabb_with(area, da.filter, mode, &mut add);
+                    }
+                    if da.is_sensor {
+                        self.s.chunks.visit(area, da.filter, mode, &mut add);
+                        self.layers
+                            .awake
+                            .committed()
+                            .query_aabb_with(area, da.filter, mode, &mut add);
+                    }
+                    for plane in &self.s.ids.planes {
+                        add(plane.index);
+                    }
                 }
-                for &sensor in candidates.iter().chain(moving.iter()) {
-                    let sh = self.s.shape(sensor)?;
+                if moving.len() > LINEAR_TARGETS {
+                    tree.query_aabb_with(area, da.filter, mode, |i| {
+                        candidates.push(self.s.by_index(i).id)
+                    });
+                } else {
+                    for leaf in moving.iter() {
+                        if leaf.filter.matches(da.filter) && leaf.bounds.intersects(area) {
+                            candidates.push(self.s.by_index(leaf.leaf_id).id);
+                        }
+                    }
+                }
+                candidates.sort_unstable();
+                candidates.dedup();
+                for &other in candidates.iter() {
+                    let sh = self.s.shape(other)?;
                     let ds = sh.data();
                     let ss = self.s.slot(sh.owner)?;
+                    // The moving visitor handles awake solid vs awake sensor.
+                    if da.is_sensor
+                        && ss.set_index == SET_AWAKE
+                        && !ds.shape.is_concave()
+                        && (!ds.is_sensor || id.index > other.index)
+                    {
+                        continue;
+                    }
+                    let (sensor, visitor) =
+                        if da.is_sensor && (!ds.is_sensor || id.index < other.index) {
+                            (a, sh)
+                        } else {
+                            (sh, a)
+                        };
                     if sh.owner == b.id
                         || ss.set_index == SET_DISABLED
                         || !da.filter.matches(ds.filter)
@@ -136,7 +203,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             .s
                             .sensors
                             .prev
-                            .binary_search_by_key(&(sensor, id), sensors::key)
+                            .binary_search_by_key(&(sensor.id, visitor.id), sensors::key)
                             .is_ok()
                     {
                         continue;
@@ -147,7 +214,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     {
                         continue;
                     }
-                    let (x, y) = if id < sensor { (a, sh) } else { (sh, a) };
+                    let (x, y) = if id < other { (a, sh) } else { (sh, a) };
                     if !filter.should_collide(
                         x.id,
                         x.owner,
@@ -236,10 +303,10 @@ impl<P: WorldPos3> World3dCore<P> {
                         t = next;
                     }
                     let e = SensorEvent {
-                        sensor_shape: sensor,
-                        visitor_shape: id,
-                        sensor_body: sh.owner,
-                        visitor_body: b.id,
+                        sensor_shape: sensor.id,
+                        visitor_shape: visitor.id,
+                        sensor_body: sensor.owner,
+                        visitor_body: visitor.owner,
                         entered: true,
                     };
                     if time < cutoff {
@@ -275,7 +342,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             let bounds = proxy_bounds(&target, d, self.s.config.speculative_distance);
             c.moving.visit(
-                self.awake.committed(),
+                self.layers.awake.committed(),
                 bounds,
                 d.filter,
                 self.s.config.simd_mode,
@@ -327,8 +394,9 @@ impl<P: WorldPos3> World3dCore<P> {
         let scene = SweepScene {
             s: &self.s,
             solver: &self.solver,
-            inactive: self.inactive.committed(),
-            awake: self.awake.committed(),
+            sleeping: self.layers.sleeping.committed(),
+            static_tree: self.layers.static_tree.committed(),
+            awake: self.layers.awake.committed(),
             moving: &scratch.moving,
             versions: &[],
             cutoffs: &[],
@@ -396,7 +464,7 @@ impl<P: WorldPos3> World3dCore<P> {
         self.broad.ccd.moving.prepare(
             &self.s,
             &self.solver,
-            (!self.dirty && !ordered).then(|| self.awake.committed()),
+            (!self.dirty && !ordered).then(|| self.layers.awake.committed()),
         )?;
         let len = self.s.sets.awake_set.sims.len();
         self.broad.ccd.states.resize(len, BodyState3d::default());
@@ -419,8 +487,9 @@ impl<P: WorldPos3> World3dCore<P> {
             let scene = SweepScene {
                 s: &self.s,
                 solver: &self.solver,
-                inactive: self.inactive.committed(),
-                awake: self.awake.committed(),
+                sleeping: self.layers.sleeping.committed(),
+                static_tree: self.layers.static_tree.committed(),
+                awake: self.layers.awake.committed(),
                 moving: &b.ccd.moving,
                 versions: &[],
                 cutoffs: &[],
@@ -696,7 +765,13 @@ impl<P: WorldPos3> World3dCore<P> {
                     let i = slot.local_index as usize;
                     if slot.body_type() != BodyType::Dynamic
                         || slot.flags() & body_flags::IS_BULLET != 0
-                        || (!(iter == 0 && (walls || region.intersects(leaf.bounds)))
+                        || (!(iter == 0
+                            && (walls
+                                || region.intersects(leaf.bounds)
+                                    && moving.kinematic_leaves.iter().any(|kin| {
+                                        kin.filter.matches(leaf.filter)
+                                            && kin.bounds.intersects(leaf.bounds)
+                                    })))
                             && !scratch.carried_moved[i])
                     {
                         continue;
@@ -705,7 +780,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     (body.position, body.rotation) = body.integrated_pose(scratch.states[i]);
                     let area = proxy_bounds(&body, sh.data(), self.s.config.linear_slop);
                     moving.visit(
-                        self.awake.committed(),
+                        self.layers.awake.committed(),
                         area,
                         leaf.filter,
                         mode,
@@ -883,7 +958,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         // Projection can drive a chain beyond its original swept bounds.
         // Static containment takes precedence over a prescribed pusher.
-        let static_tree = self.inactive.committed();
+        let static_tree = self.layers.static_tree.committed();
         let has_static = static_tree.leaf_count() != 0
             || !self.s.ids.planes.is_empty()
             || !self.s.chunks.entries.is_empty();
@@ -1048,7 +1123,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     );
                 };
                 self.broad.ccd.moving.visit(
-                    self.awake.committed(),
+                    self.layers.awake.committed(),
                     area,
                     d.filter,
                     mode,
@@ -1255,8 +1330,9 @@ impl<P: WorldPos3> World3dCore<P> {
         let scene = SweepScene {
             s: &self.s,
             solver: &self.solver,
-            inactive: self.inactive.committed(),
-            awake: self.awake.committed(),
+            sleeping: self.layers.sleeping.committed(),
+            static_tree: self.layers.static_tree.committed(),
+            awake: self.layers.awake.committed(),
             moving: &self.broad.ccd.moving,
             versions: &self.broad.ccd.versions,
             cutoffs: &self.broad.ccd.solid_time,

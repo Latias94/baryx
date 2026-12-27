@@ -104,7 +104,7 @@ impl Broad {
 
 impl<P: WorldPos3> World3dCore<P> {
     // Simulate discovery from each newly awake island while all proxies are
-    // still in the inactive tree. Only cold/cold pairs can be new on retry.
+    // still in the sleeping layer. Walls cannot extend the wake closure.
     fn preflight_detection(
         &mut self,
         dt: f32,
@@ -120,7 +120,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         b.wakes.sets.sort_unstable();
         b.wakes.sets.dedup();
-        let tree = self.inactive.snapshot();
+        let tree = self.layers.sleeping.committed();
         let mode = s.config.simd_mode;
         let mut index = 0;
         while index < b.wakes.sets.len() {
@@ -130,13 +130,6 @@ impl<P: WorldPos3> World3dCore<P> {
                 .as_ref()
                 .ok_or(BAD)?;
             for body in &slab.bodies {
-                if !s.ids.planes.is_empty() {
-                    s.plane_pairs(
-                        body,
-                        &mut b.wakes.pairs,
-                        limit.saturating_sub(b.candidates.len()),
-                    )?;
-                }
                 let mut cursor = body.head;
                 while let Some(id) = cursor {
                     let sh = s.shape(id)?;
@@ -147,7 +140,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     let area = s.bounds(sh);
                     let mask = sh.data().filter;
                     let start = b.wakes.pairs.len();
-                    let mut visit = |i| {
+                    let visit = |i| {
                         let other = s.by_index(i);
                         if other.owner != body.id
                             && mask.matches(other.data().filter)
@@ -159,13 +152,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             }
                         }
                     };
-                    tree.query_aabb_with(area, mask, mode, &mut visit);
-                    s.chunks.visit(
-                        chunk_search(area, s.config.speculative_distance),
-                        mask,
-                        mode,
-                        visit,
-                    );
+                    tree.query_aabb_with(area, mask, mode, visit);
                     if b.candidates.len() + b.wakes.pairs.len() > limit {
                         return Err(PhysicsError::CapacityExceeded);
                     }
@@ -173,7 +160,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         b.preview.collide(
                             s,
                             ::core::slice::from_ref(key),
-                            self.inactive.committed(),
+                            self.layers.static_tree.committed(),
                             &b.suppressed,
                             filter,
                             None,
@@ -233,8 +220,7 @@ impl<P: WorldPos3> World3dCore<P> {
             if self.s.trees.any_awake() {
                 let pair_limit = self.limits.map_or(usize::MAX, |v| v.2);
                 self.s.tree_rows_with_bvh(
-                    &self.awake,
-                    &self.inactive,
+                    &self.layers,
                     trees::Policy {
                         filter,
                         hooks,
@@ -273,8 +259,7 @@ impl<P: WorldPos3> World3dCore<P> {
             if parallel_filter {
                 b.candidate_mask.resize(b.keys.len(), 0);
                 let s = &self.s;
-                let awake = &self.awake;
-                let inactive = &self.inactive;
+                let layers = &self.layers;
                 let proxies = &self.proxies_by_shape;
                 let keys = &b.keys;
                 for_each_dense_chunk(
@@ -285,11 +270,8 @@ impl<P: WorldPos3> World3dCore<P> {
                     |base, flags| {
                         let tight = |i: u32| -> (Aabb3, u8) {
                             let sh = s.by_index(i);
-                            let (tree, inactive_flag) = if sh.proxy_owner == ProxyOwner::Inactive {
-                                (inactive, 1u8)
-                            } else {
-                                (awake, 0u8)
-                            };
+                            let tree = layers.tree(sh.proxy_owner);
+                            let inactive_flag = u8::from(sh.proxy_owner.cold());
                             let aabb = proxies[i as usize]
                                 .and_then(|p| tree.proxy(p))
                                 .map_or_else(|| s.bounds(sh), |p| p.tight_aabb);
@@ -315,12 +297,8 @@ impl<P: WorldPos3> World3dCore<P> {
             } else {
                 let mut tight = |i| {
                     let sh = self.s.by_index(i);
-                    let tree = if sh.proxy_owner == ProxyOwner::Inactive {
-                        self.profile.inactive_touches += 1;
-                        &self.inactive
-                    } else {
-                        &self.awake
-                    };
+                    let tree = self.layers.tree(sh.proxy_owner);
+                    self.profile.inactive_touches += usize::from(sh.proxy_owner.cold());
                     self.proxies_by_shape[i as usize]
                         .and_then(|p| tree.proxy(p))
                         .map_or_else(|| self.s.bounds(sh), |p| p.tight_aabb)
@@ -336,12 +314,13 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
 
-            if !self.s.sets.sleeping_directory().is_empty() {
-                self.s.sleeping_sensor_pairs(
-                    self.inactive.committed(),
-                    &mut b.candidates,
-                    limit,
-                )?;
+            if !b.parked_sensors.is_empty() {
+                b.candidates.extend_from_slice(&b.parked_sensors);
+                b.candidates.sort_unstable();
+                b.candidates.dedup();
+                if b.candidates.len() > limit {
+                    return Err(PhysicsError::CapacityExceeded);
+                }
             }
             // Hook sensors have no permanent sensor proxy. Recheck parked
             // overlaps until separation or a change in hook policy.
@@ -444,7 +423,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             .collide(
                                 s,
                                 &keys[lo..hi],
-                                self.inactive.committed(),
+                                self.layers.static_tree.committed(),
                                 suppressed,
                                 filter,
                                 clock,

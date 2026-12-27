@@ -9,7 +9,7 @@ fn sweep_area<P: WorldPos3>(origin: P, shape: &Shape3d, t: Transform3, delta: Ve
     origin.conservative_world_aabb(b.union(Aabb3::new(b.min + delta, b.max + delta)))
 }
 type LinkRayHit<P> = (UnifiedRayHit3d<P>, Option<u32>, u32);
-impl<P: WorldPos3> World3dCore<P> {
+impl<P: WorldPos3> QueryContext3d<'_, P> {
     /// Closest ray hit on a link, with witnesses in world coordinates.
     pub fn cast_ray_articulation(
         &self,
@@ -162,7 +162,7 @@ pub struct UnifiedShapeCastHit3d<P = Vec3> {
     /// Collider identity.
     pub shape_id: ShapeId,
 }
-impl<P: WorldPos3> World3dCore<P> {
+impl<P: WorldPos3> QueryContext3d<'_, P> {
     fn filtered_links(
         &self,
         origin: DVec3,
@@ -173,44 +173,41 @@ impl<P: WorldPos3> World3dCore<P> {
         if f.body_types & 4 == 0 || !f.sensor_mode.accepts(false) {
             return Ok(());
         }
-        let trees = &self.s.trees;
+        let trees = &self.links;
         let mut error = None;
         let mut test = |index: u32| {
-            let (i, j) = trees.link_indices[index as usize];
-            let e = &trees.entries[i];
-            let c = &e.shapes[j];
-            if f.excluded_bodies.contains(&Some(e.id.body()))
-                || f.exclude_body == Some(e.id.body())
-                || Some(c.id) == f.exclude_shape
-                || !f.collision.matches(c.desc.filter)
-            {
-                return;
-            }
-            let frame = match e.tree.link_world_pose(c.link) {
+            let (id, base, c, frame) = match trees.get(index) {
                 Ok(v) => v,
                 Err(err) => {
                     error = Some(err);
                     return;
                 }
             };
+            if f.excluded_bodies.contains(&Some(id.body()))
+                || f.exclude_body == Some(id.body())
+                || Some(c.id) == f.exclude_shape
+                || !f.collision.matches(c.desc.filter)
+            {
+                return;
+            }
             let local = c.desc.local_transform;
-            let relative = host::subtract(e.origin.to_dvec3(), origin)
+            let relative = host::subtract(base.to_dvec3(), origin)
                 .offset(frame.p)
                 .offset(frame.q.rotate(local.p));
             let t = Transform3 {
                 p: relative.sub_to_f32(DVec3::ZERO),
                 q: frame.q * local.q,
             };
-            visit(ArticulationLinkId(e.id, c.link), c, t, relative);
+            visit(ArticulationLinkId(id, c.link), c, t, relative);
         };
         match search {
             LinkSearch::Area(a) => {
                 trees
-                    .link_bvh
+                    .bvh()
                     .query_aabb_with(a, f.collision, self.s.config.simd_mode, test)
             }
             LinkSearch::Ray(dir, mut limit) => query::visit_bvh4_ray_f64(
-                &trees.link_bvh,
+                trees.bvh(),
                 origin,
                 dir,
                 f.collision,
@@ -575,5 +572,60 @@ impl<P: WorldPos3> World3dCore<P> {
             },
         )?;
         Ok(best)
+    }
+}
+
+type CapturedCollider<P> = (ArticulationId, P, Collider, Res<Transform3>);
+#[derive(Clone, Default)]
+pub(in crate::world) struct LinkSnapshot<P> {
+    tree: Arc<Bvh4Tree3d>,
+    poses: Vec<Option<CapturedCollider<P>>>,
+}
+impl<P: WorldPos3> LinkSnapshot<P> {
+    pub(in crate::world) fn capture(&mut self, t: &Trees<P>) {
+        self.tree = t.link_bvh.clone();
+        self.poses.clear();
+        self.poses.resize(t.shape_owners.len(), None);
+        for e in &t.entries {
+            for c in e.shapes.iter() {
+                self.poses[c.id.index as usize] =
+                    Some((e.id, e.origin, c.clone(), e.tree.link_world_pose(c.link)));
+            }
+        }
+    }
+}
+pub(in crate::world) enum LinkView<'a, P> {
+    Live(&'a Trees<P>),
+    Frozen(&'a LinkSnapshot<P>),
+}
+impl<P: WorldPos3> LinkView<'_, P> {
+    fn bvh(&self) -> &Bvh4Tree3d {
+        match self {
+            Self::Live(t) => &t.link_bvh,
+            Self::Frozen(t) => &t.tree,
+        }
+    }
+    pub(in crate::world) fn owner(&self, id: ShapeId) -> Option<BodyId> {
+        match self {
+            Self::Live(t) => t.collider_body(id),
+            Self::Frozen(t) => {
+                let (tree, _, c, _) = t.poses.get(id.index as usize)?.as_ref()?;
+                (c.id == id).then(|| tree.body())
+            }
+        }
+    }
+    fn get(&self, index: u32) -> Res<(ArticulationId, P, &Collider, Transform3)> {
+        match self {
+            Self::Live(t) => {
+                let (i, j) = t.link_indices[index as usize];
+                let e = &t.entries[i];
+                let c = &e.shapes[j];
+                Ok((e.id, e.origin, c, e.tree.link_world_pose(c.link)?))
+            }
+            Self::Frozen(t) => {
+                let (id, p, c, tf) = t.poses[index as usize].as_ref().ok_or(BAD)?;
+                Ok((*id, *p, c, (*tf)?))
+            }
+        }
     }
 }

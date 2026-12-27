@@ -131,7 +131,7 @@ impl NarrowBlock {
         &mut self,
         s: &State<P>,
         keys: &[PairKey],
-        cold: &Bvh4Tree3d,
+        static_tree: &Bvh4Tree3d,
         suppressed: &[(BodyId, BodyId)],
         filter: &dyn PureParallelContactFilter,
         clock: Option<fn() -> u64>,
@@ -364,7 +364,7 @@ impl NarrowBlock {
             if sensor.is_none()
                 && sa.body_type() == BodyType::Dynamic
                 && sc.body_type() == BodyType::Dynamic
-                && (cold.leaf_count() != 0 || !s.chunks.entries.is_empty())
+                && (static_tree.leaf_count() != 0 || !s.chunks.entries.is_empty())
             {
                 for m in &mut self.manifolds[start..] {
                     let mut n = 0;
@@ -401,7 +401,7 @@ impl NarrowBlock {
                                     .is_some_and(|h| h.t > 0. && h.t < 1.);
                                 }
                             };
-                            cold.query_aabb_with(area, da.filter, mode, &mut test_wall);
+                            static_tree.query_aabb_with(area, da.filter, mode, &mut test_wall);
                             s.chunks.visit(area, da.filter, mode, &mut test_wall);
                         }
                         if !blocked {

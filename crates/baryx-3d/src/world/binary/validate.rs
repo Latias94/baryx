@@ -99,7 +99,7 @@ fn bodies<P: WorldPos3>(world: &World3dCore<P>) -> Res {
             } else if slot.set_index == SET_AWAKE {
                 ProxyOwner::Awake
             } else {
-                ProxyOwner::Inactive
+                ProxyOwner::from_set(slot.set_index)
             };
             check(sh.proxy_owner == owner)?;
             next = sh.next;

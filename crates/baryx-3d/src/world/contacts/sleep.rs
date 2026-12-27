@@ -275,7 +275,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 let slots = &self.s.slots;
                 let shapes = &self.s.shapes;
                 let proxies = &self.proxies_by_shape;
-                let awake_tree = &self.awake;
+                let awake_tree = &self.layers.awake;
                 let solver = &self.solver;
                 for_each_dense_indexed(
                     &mut awake.sims,
@@ -457,7 +457,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             if sh.data().shape.is_empty() {
                                 continue;
                             }
-                            dirty |= self.awake.try_update_proxy(
+                            dirty |= self.layers.awake.try_update_proxy(
                                 self.proxies_by_shape[sh.id.index as usize].ok_or(BAD)?,
                                 proxy_bounds(&sim, sh.data(), c.speculative_distance),
                                 f.movement,
@@ -465,13 +465,20 @@ impl<P: WorldPos3> World3dCore<P> {
                         }
                     } else if f.flags & FIN_TIGHT_ONLY != 0 {
                         if !self
+                            .layers
                             .awake
                             .try_update_proxy_tight_contained(f.proxy, f.bounds)
                         {
-                            dirty |= self.awake.try_update_proxy(f.proxy, f.bounds, f.movement)?;
+                            dirty |= self
+                                .layers
+                                .awake
+                                .try_update_proxy(f.proxy, f.bounds, f.movement)?;
                         }
                     } else if f.flags & FIN_ESCAPED != 0 {
-                        dirty |= self.awake.try_update_proxy(f.proxy, f.bounds, f.movement)?;
+                        dirty |= self
+                            .layers
+                            .awake
+                            .try_update_proxy(f.proxy, f.bounds, f.movement)?;
                     }
                     if f.flags & FIN_QUARANTINED != 0 {
                         self.events.quarantined.push(QuarantineEvent {
@@ -660,7 +667,10 @@ impl<P: WorldPos3> World3dCore<P> {
                     quarantined,
                 } = self.finalized[i].ok_or(BAD)?;
                 if let Some((proxy, bounds)) = single {
-                    dirty |= self.awake.try_update_proxy(proxy, bounds, movement)?;
+                    dirty |= self
+                        .layers
+                        .awake
+                        .try_update_proxy(proxy, bounds, movement)?;
                 } else {
                     let mut next = sim.head;
                     while let Some(id) = next {
@@ -669,7 +679,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         if sh.data().shape.is_empty() {
                             continue;
                         }
-                        dirty |= self.awake.try_update_proxy(
+                        dirty |= self.layers.awake.try_update_proxy(
                             self.proxies_by_shape[sh.id.index as usize].ok_or(BAD)?,
                             proxy_bounds(&sim, sh.data(), c.speculative_distance),
                             movement,

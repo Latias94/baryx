@@ -349,7 +349,7 @@ impl Contacts {
         self.pairs.len() * size_of::<Pair>()
             + (2 * self.two.len() + 4 * self.four.len() + 8 * self.eight.len()) * size_of::<Warm>()
     }
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.pairs.clear();
         self.retired = 0;
         self.two.clear();
@@ -564,7 +564,10 @@ pub(super) struct Broad {
     pub suppressed: Vec<(BodyId, BodyId)>,
     pub dirty_keys: bool,
     pub relink: bool,
-    pub cold_changed: bool,
+    pub sleeping_changed: bool,
+    pub static_changed: bool,
+    pub parked_sensors: Vec<PairKey>,
+    pub planes_changed: bool,
     pub hook_cache: hooks::HookCache,
     pub modified_contacts: bool,
     pub overrides: Vec<Vec<SolverContact3d>>,
@@ -572,6 +575,7 @@ pub(super) struct Broad {
     pub chunks_changed: bool,
     pub chunk_awake_queries: u64,
     pub chunk_dirty_bounds: Vec<Aabb3>,
+    pub halo_ids: Vec<ShapeId>,
     pub tlas_rebuilds: u64,
     pub persistent_contacts: bool,
     contacts_mutated: bool,

@@ -200,6 +200,8 @@ impl BodyState3d {
 pub trait WorldPos3:
     private::Sealed + Copy + Default + ::core::fmt::Debug + PartialEq + Send + Sync
 {
+    /// True for double-precision world coordinates.
+    const IS_F64: bool = Self::DOUBLE;
     /// Select each translation component without converting its precision.
     fn locked_translation(self, target: Self, bits: u8) -> Self;
     /// Integrate a local displacement.

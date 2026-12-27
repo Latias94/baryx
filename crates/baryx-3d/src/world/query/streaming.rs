@@ -189,20 +189,37 @@ impl<P: WorldPos3> World3dCore<P> {
         journaled: bool,
         limit: usize,
     ) -> Res<usize> {
+        self.commit_with_patches(journaled, limit, &[])
+    }
+    /// Commit due mounts and use worker-prepared halos for the supplied targets.
+    /// Uncovered dirty neighbors are refreshed synchronously in the same transaction.
+    pub fn commit_static_chunks_with_halos(&mut self, patches: &[PreparedHaloPatch3d]) -> Res {
+        self.commit_with_patches(false, usize::MAX, patches)
+            .map(|_| ())
+    }
+    fn commit_with_patches(
+        &mut self,
+        journaled: bool,
+        limit: usize,
+        patches: &[PreparedHaloPatch3d],
+    ) -> Res<usize> {
         let n = self
             .s
             .queue
             .partition_point(|op| op.tick() <= self.s.tick)
             .min(limit);
         if n == 0 {
+            self.apply_prepared_halo_patches(patches)?;
             return Ok(0);
         }
         let last = self.s.queue[n - 1].order;
-        if self.s.queue[..n]
-            .iter()
-            .any(|op| op.blob.is_some() || self.static_chunk(op.order.1).is_some())
+        if !patches.is_empty()
+            || self.s.queue[..n]
+                .iter()
+                .any(|op| op.blob.is_some() || self.static_chunk(op.order.1).is_some())
         {
             let apply = |w: &mut Self| {
+                let start = w.broad.chunk_dirty_bounds.len();
                 for i in 0..n {
                     let op = w.s.queue[i].clone();
                     w.apply_chunk(&op)?;
@@ -210,7 +227,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 // No traversal observes intermediate entry indices during the batch.
                 Arc::make_mut(&mut w.s.chunks).rebuild();
                 w.broad.tlas_rebuilds = w.broad.tlas_rebuilds.wrapping_add(1);
-                w.refresh_halos()
+                w.refresh_halos(start, patches)
             };
             if journaled {
                 apply(self)?;
@@ -256,77 +273,181 @@ impl<P: WorldPos3> World3dCore<P> {
     }
 }
 
-impl<P: WorldPos3> World3dCore<P> {
-    // The immutable source retains the complete halo. Snapshot instance pages
-    // hold only the neighbors whose triangles are present on this timeline.
-    pub(super) fn refresh_halos(&mut self) -> Res {
-        fn key(t: [DVec3; 3]) -> [[u64; 3]; 3] {
-            let [a, b, c] =
-                t.map(|p| [p.x, p.y, p.z].map(|v| if v == 0. { 0 } else { v.to_bits() }));
-            [a, b, c].min([b, c, a]).min([c, a, b])
-        }
-        // Only index faces requested by a boundary. Cyclic rotations preserve winding.
-        let mut boundary = Vec::new();
-        for c in &self.s.chunks.entries {
-            if let Some((_, _, blob)) = &c.stream
-                && let Shape3d::TriMesh(m) = &blob.shape
-            {
-                boundary.extend(
-                    m.ghost_halo()
-                        .iter()
-                        .map(|t| (key(t.map(|v| c.blas.origin.offset(v))), c.id, false)),
-                );
+/// An immutable replacement for a specific source mesh at its prepared origin.
+#[derive(Clone)]
+pub struct PreparedHaloPatch3d {
+    origin: DVec3,
+    source: Arc<TriMesh3d>,
+    active: Arc<TriMesh3d>,
+    neighbors: Vec<(DVec3, Arc<TriMesh3d>)>,
+}
+fn face_key(t: [DVec3; 3]) -> [[u64; 3]; 3] {
+    // Cyclic rotations preserve winding. Reversed faces cannot weld.
+    let [a, b, c] = t.map(|p| [p.x, p.y, p.z].map(|v| if v == 0. { 0 } else { v.to_bits() }));
+    [a, b, c].min([b, c, a]).min([c, a, b])
+}
+fn halo_area(mesh: &TriMesh3d, origin: DVec3) -> Aabb3 {
+    let mut area = Aabb3::EMPTY;
+    for &v in mesh.ghost_halo().iter().flatten() {
+        area = area.union(Aabb3::new(v, v));
+    }
+    Aabb3::from_f64_offset(area, origin)
+}
+/// Cook a resident subset of a mesh's ghost faces without borrowing a world.
+/// Supply the adjacent source blobs in any order, excluding the target itself.
+pub fn prepare_static_chunk_halo(
+    target: &StaticChunkBlob3d,
+    neighbors: &[&StaticChunkBlob3d],
+) -> Res<PreparedHaloPatch3d> {
+    let Shape3d::TriMesh(mesh) = &target.shape else {
+        return Err(PhysicsError::InvalidParameter);
+    };
+    let origin = target.blas.origin;
+    let mut patch = PreparedHaloPatch3d {
+        origin,
+        source: mesh.clone(),
+        active: mesh.clone(),
+        neighbors: Vec::new(),
+    };
+    if mesh.ghost_halo().is_empty() {
+        return Ok(patch);
+    }
+    let mut active = Vec::new();
+    let mut contributors = alloc::vec![false;neighbors.len()];
+    for &ghost in mesh.ghost_halo() {
+        let key = face_key(ghost.map(|v| origin.offset(v)));
+        let local = ghost
+            .iter()
+            .fold(Aabb3::EMPTY, |b, &v| b.union(Aabb3::new(v, v)));
+        let border = Aabb3::from_f64_offset(local, origin);
+        for (k, &other) in neighbors.iter().enumerate() {
+            let Shape3d::TriMesh(m) = &other.shape else {
+                continue;
+            };
+            if ::core::ptr::eq(other, target) || !border.intersects(other.blas.world_bounds_f32()) {
+                continue;
             }
-        }
-        if boundary.is_empty() {
-            return Ok(());
-        }
-        boundary.sort_unstable_by_key(|r| r.0);
-        for c in &self.s.chunks.entries {
-            if let Some((_, _, blob)) = &c.stream
-                && let Shape3d::TriMesh(m) = &blob.shape
-            {
-                for t in m.indices() {
-                    let face = key(t.map(|i| c.blas.origin.offset(m.vertices()[i as usize])));
-                    let i = boundary.partition_point(|r| r.0 < face);
-                    for r in boundary[i..].iter_mut().take_while(|r| r.0 == face) {
-                        r.2 |= r.1 != c.id;
+            let o = other.blas.origin;
+            let query = Aabb3::from_f64_offset(border, DVec3::new(-o.x, -o.y, -o.z));
+            let mut found = false;
+            m.bvh()
+                .query_aabb_with(query, CollisionFilter::ALL, SimdMode::Auto, |i| {
+                    if !found {
+                        found = face_key(
+                            m.indices()[i as usize].map(|j| o.offset(m.vertices()[j as usize])),
+                        ) == key;
                     }
+                });
+            if found {
+                if !contributors[k] {
+                    patch.neighbors.push((o, m.clone()));
+                    contributors[k] = true;
                 }
+                active.push(ghost);
+                break;
             }
         }
-        for i in 0..self.s.chunks.entries.len() {
-            let c = &self.s.chunks.entries[i];
+    }
+    if active.len() != mesh.ghost_halo().len() {
+        patch.active = Arc::new(mesh.with_active_halo(active)?);
+    }
+    Ok(patch)
+}
+impl<P: WorldPos3> World3dCore<P> {
+    // Resolve by source identity and origin, so a stale job cannot overwrite a
+    // replacement chunk reusing the same application key or shape slot.
+    fn halo_target(&self, origin: DVec3, mesh: &Arc<TriMesh3d>) -> Res<ShapeId> {
+        let area = Aabb3::from_f64_offset(mesh.bvh().root_bounds(), origin);
+        let mut found = None;
+        self.s.chunks.tree.query_aabb_with(
+            area,
+            CollisionFilter::ALL,
+            self.s.config.simd_mode,
+            |i| {
+                let c = &self.s.chunks.entries[i as usize];
+                if let Some((_, _, blob)) = &c.stream
+                    && c.blas.origin == origin
+                    && let Shape3d::TriMesh(m) = &blob.shape
+                    && Arc::ptr_eq(m, mesh)
+                {
+                    found = Some(c.leaves[0].1);
+                }
+            },
+        );
+        found.ok_or(BAD)
+    }
+    /// Apply prepared adjacency to mounted meshes after validating their source identities.
+    /// Supply a complete neighbor set from the intended streaming revision.
+    pub fn apply_prepared_halo_patches(&mut self, patches: &[PreparedHaloPatch3d]) -> Res {
+        self.broad.halo_ids.clear();
+        self.broad
+            .halo_ids
+            .try_reserve(patches.len())
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        for patch in patches {
+            let id = self.halo_target(patch.origin, &patch.source)?;
+            for (o, m) in &patch.neighbors {
+                self.halo_target(*o, m)?;
+            }
+            // Preflight every CoW page before replacing any instance.
+            self.shape_mut(id)?.desc.as_ref().ok_or(BAD)?;
+            self.broad.halo_ids.push(id);
+        }
+        for (i, patch) in patches.iter().enumerate() {
+            let id = self.broad.halo_ids[i];
+            self.shape_mut(id)?.desc.as_mut().ok_or(BAD)?.shape =
+                Shape3d::TriMesh(patch.active.clone());
+        }
+        Ok(())
+    }
+    pub(super) fn refresh_halos(&mut self, start: usize, patches: &[PreparedHaloPatch3d]) -> Res {
+        self.apply_prepared_halo_patches(patches)?;
+        self.broad.halo_ids.sort_unstable();
+        let mode = self.s.config.simd_mode;
+        let mut dirty = Vec::new();
+        for &area in &self.broad.chunk_dirty_bounds[start..] {
+            self.s.chunks.tree.query_aabb_with(
+                chunk_search(area, 0.),
+                CollisionFilter::ALL,
+                mode,
+                |i| dirty.push(i),
+            );
+        }
+        dirty.sort_unstable();
+        dirty.dedup();
+        for i in dirty {
+            let chunks = &self.s.chunks;
+            let c = &chunks.entries[i as usize];
             let Some((_, _, source)) = &c.stream else {
                 continue;
             };
             let Shape3d::TriMesh(mesh) = &source.shape else {
                 continue;
             };
-            if mesh.ghost_halo().is_empty() {
+            let id = c.leaves[0].1;
+            if mesh.ghost_halo().is_empty() || self.broad.halo_ids.binary_search(&id).is_ok() {
                 continue;
             }
-            let id = c.leaves[0].1;
-            let mut active = Vec::new();
-            for &face in mesh.ghost_halo() {
-                let vertices = face.map(|v| c.blas.origin.offset(v));
-                let k = key(vertices);
-                let start = boundary.partition_point(|r| r.0 < k);
-                if boundary[start..]
-                    .iter()
-                    .take_while(|r| r.0 == k)
-                    .any(|r| r.1 == c.id && r.2)
-                {
-                    active.push(face);
-                }
-            }
+            let mut neighbors = Vec::new();
+            chunks.tree.query_aabb_with(
+                halo_area(mesh, c.blas.origin),
+                CollisionFilter::ALL,
+                mode,
+                |j| {
+                    if i != j
+                        && let Some((_, _, blob)) = &chunks.entries[j as usize].stream
+                    {
+                        neighbors.push(blob.as_ref());
+                    }
+                },
+            );
+            let patch = prepare_static_chunk_halo(source, &neighbors)?;
             if let Shape3d::TriMesh(current) = &self.s.shape(id)?.data().shape
-                && current.ghost_halo() == active
+                && current.ghost_halo() == patch.active.ghost_halo()
             {
                 continue;
             }
-            let mesh = mesh.with_active_halo(active)?;
-            self.shape_mut(id)?.desc.as_mut().ok_or(BAD)?.shape = Shape3d::TriMesh(Arc::new(mesh));
+            self.shape_mut(id)?.desc.as_mut().ok_or(BAD)?.shape = Shape3d::TriMesh(patch.active);
         }
         Ok(())
     }

@@ -194,7 +194,7 @@ pub(super) struct Trees<P> {
     shape_ids: IdPool,
     shape_owners: Vec<BodyId>,
     entries: Vec<Entry<P>>,
-    link_bvh: Bvh4Tree3d,
+    link_bvh: Arc<Bvh4Tree3d>,
     link_leaves: Vec<Bvh4Leaf3d>,
     link_indices: Vec<(usize, usize)>,
     link_build: Bvh4BuildScratch3d,
@@ -234,7 +234,7 @@ impl<P: WorldPos3> Trees<P> {
                 self.link_indices[c.id.index as usize] = (i, j);
             }
         }
-        self.link_bvh
+        Arc::make_mut(&mut self.link_bvh)
             .try_rebuild_sah_with_scratch(&self.link_leaves, &mut self.link_build)
     }
 
@@ -487,8 +487,7 @@ impl<P: WorldPos3> Trees<P> {
         d.link_indices.clone_from(&self.link_indices);
         d.link_leaves.clone_from(&self.link_leaves);
         // Keep independent backing storage across captures and restores.
-        d.link_bvh
-            .rebuild_sah_with_scratch(&d.link_leaves, &mut d.link_build);
+        Arc::make_mut(&mut d.link_bvh).rebuild_sah_with_scratch(&d.link_leaves, &mut d.link_build);
     }
     pub fn hash(&self, h: &mut CanonicalHasher, exact: bool) -> Res {
         if self.ids.epoch() == 0 {
@@ -1090,6 +1089,7 @@ mod contact;
 pub(super) use contact::RigidBodies;
 mod coupling;
 mod queries;
+pub(super) use queries::{LinkSnapshot, LinkView};
 
 impl<P: WorldPos3> Trees<P> {
     pub(super) fn rebase(&mut self, delta: DVec3, pad: f32) -> Res {

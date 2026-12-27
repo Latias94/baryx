@@ -113,10 +113,22 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
     pub(super) fn take(&mut self, s: BodySlot) -> Res {
+        if matches!(s.set_index, SET_STATIC | SET_DISABLED) {
+            Arc::make_mut(&mut self.s.cold);
+        }
+        self.take_unique(s)
+    }
+    fn take_unique(&mut self, s: BodySlot) -> Res {
         let i = s.local_index;
         let swap = match s.set_index {
-            SET_STATIC => Arc::make_mut(&mut self.s.cold).static_set.swap_remove(i),
-            SET_DISABLED => Arc::make_mut(&mut self.s.cold).disabled_set.swap_remove(i),
+            SET_STATIC => Arc::get_mut(&mut self.s.cold)
+                .ok_or(BAD)?
+                .static_set
+                .swap_remove(i),
+            SET_DISABLED => Arc::get_mut(&mut self.s.cold)
+                .ok_or(BAD)?
+                .disabled_set
+                .swap_remove(i),
             _ => {
                 let id = self.s.sim(s).id;
                 self.islands.remove_body(id.index);
@@ -159,6 +171,19 @@ impl<P: WorldPos3> World3dCore<P> {
             &mut self.pools.cow.user,
             self.limits.is_some(),
         )? = d.user_data;
+        let (slot, sim, state) = Self::body_parts(id, d, rotation);
+        self.put(slot, sim, state)?;
+        if d.start_asleep {
+            self.freeze_single(id)?;
+        }
+        Ok(id)
+    }
+
+    pub(super) fn body_parts(
+        id: BodyId,
+        d: BodyDesc3d<P>,
+        rotation: Quat,
+    ) -> (BodySlot, BodySim3d<P>, BodyState3d) {
         let mut slot = BodySlot::default();
         slot.set_body_type(d.body_type);
         slot.set_alive(true);
@@ -173,7 +198,7 @@ impl<P: WorldPos3> World3dCore<P> {
         } else {
             SET_AWAKE
         };
-        self.put(
+        (
             slot,
             BodySim3d {
                 id,
@@ -197,13 +222,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 ang_vel: mask(d.angular_velocity, bits >> 3),
                 ..Default::default()
             },
-        )?;
-        if d.start_asleep {
-            self.freeze_single(id)?;
-        }
-        Ok(id)
+        )
     }
-
     // Evaluate the proposed list in its final traversal order, without publishing
     // handles or changing the old mass, cached contacts or proxy tree.
     pub(super) fn proposed_mass(
@@ -450,36 +470,42 @@ impl<P: WorldPos3> World3dCore<P> {
         } else {
             slot
         };
+        self.prepare_shape_edit_ids();
+        if matches!(slot.set_index, SET_STATIC | SET_DISABLED) {
+            Arc::make_mut(&mut self.s.cold);
+        }
+        self.retire_body_unchecked(id, slot)
+    }
+    pub(super) fn retire_body_unchecked(&mut self, id: BodyId, slot: BodySlot) -> Res {
         self.retire_contacts(id, None);
         // No intermediate compound mass needs to be invertible during teardown.
         let mut cursor = self.s.sim(slot).head;
-        let awake = slot.set_index == SET_AWAKE;
         while let Some(sh) = cursor {
             cursor = self.s.shape(sh)?.next;
             if let Some(proxy) = self.proxies_by_shape[sh.index as usize].take() {
-                let tree = if awake {
-                    &mut self.awake
-                } else {
-                    &mut self.inactive
-                };
+                let tree = self
+                    .layers
+                    .edit(ProxyOwner::from_set(slot.set_index), &mut self.broad);
                 tree.remove_proxy(proxy);
             }
             self.dirty = true;
-            self.broad.cold_changed |= !awake;
-            self.s.register_plane(sh, false);
+            let ids = Arc::get_mut(&mut self.s.ids).ok_or(BAD)?;
+            if let Ok(i) = ids.planes.binary_search(&sh) {
+                ids.planes.remove(i);
+                self.broad.planes_changed = true;
+            }
+            ids.shape.free(sh.index, sh.generation);
             self.s.sensors.register(sh, false);
             self.s.passage.detach(sh, id);
             *self.shape_mut(sh)? = Default::default();
-            Arc::make_mut(&mut self.s.ids)
-                .shape
-                .free(sh.index, sh.generation);
         }
         for i in (0..self.s.links.len()).rev() {
             let j = self.s.links[i];
             if j.desc.body_a == id || j.desc.body_b == id {
                 self.s.links.swap_remove(i);
                 self.unlink(j.desc.body_a, j.desc.body_b);
-                Arc::make_mut(&mut self.s.ids)
+                Arc::get_mut(&mut self.s.ids)
+                    .ok_or(BAD)?
                     .joint
                     .free(j.id.index, j.id.generation);
             }
@@ -492,15 +518,15 @@ impl<P: WorldPos3> World3dCore<P> {
             self.s.pending_moves.remove(i);
         }
         self.s.ignored.retire(id);
-        Arc::make_mut(&mut self.s.ids)
-            .overrides
-            .retain(|x| x.0 != id);
-        Arc::make_mut(&mut self.s.ids).compounds.retire(id);
+        let ids = Arc::get_mut(&mut self.s.ids).ok_or(BAD)?;
+        ids.overrides.retain(|x| x.0 != id);
+        ids.compounds.retire(id);
         self.s.custom.remove_body(id, &mut self.islands);
         self.s.passage.remove_body(id);
-        self.take(slot)?;
+        self.take_unique(slot)?;
         *self.slot_mut(id.index)? = Default::default();
-        Arc::make_mut(&mut self.s.ids)
+        Arc::get_mut(&mut self.s.ids)
+            .ok_or(BAD)?
             .body
             .free(id.index, id.generation);
         Ok(())

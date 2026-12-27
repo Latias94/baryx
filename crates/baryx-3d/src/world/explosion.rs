@@ -498,25 +498,26 @@ impl<P: WorldPos3> World3dCore<P> {
         // Collect all eligible shapes in canonical (BodyId, ShapeId) order.
         let candidates = &mut scratch.candidates;
         candidates.clear();
-        self.visit(search_aabb, dyn_filter, scratch.collect_damage, |sh, b| {
-            let shape = &sh.data().shape;
-            if !shape.is_empty()
-                && (!shape.is_concave()
-                    || (scratch.collect_damage
-                        && self
-                            .s
-                            .slot(b.id)
-                            .is_ok_and(|slot| slot.flags() & MOUNTED != 0)))
-            {
-                candidates.push((b.id, sh.id));
-            }
-        });
+        self.query_context()
+            .visit(search_aabb, dyn_filter, scratch.collect_damage, |sh, b| {
+                let shape = &sh.data().shape;
+                if !shape.is_empty()
+                    && (!shape.is_concave()
+                        || (scratch.collect_damage
+                            && self
+                                .s
+                                .slot(b.id)
+                                .is_ok_and(|slot| slot.flags() & MOUNTED != 0)))
+                {
+                    candidates.push((b.id, sh.id));
+                }
+            });
         #[cfg(feature = "articulation")]
         {
             let links = &mut scratch.links;
             links.clear();
             let mut result: Res = Ok(());
-            self.visit_link_area(
+            self.query_context().visit_link_area(
                 desc.position,
                 search_aabb,
                 dyn_filter,

@@ -40,8 +40,11 @@ impl<P: WorldPos3> World3dCore<P> {
     }
 
     fn new_sleep_overlap(&mut self, old: BodySim3d<P>, position: P, rotation: Quat) -> Res<bool> {
-        if self.broad.cold_changed {
-            self.inactive.flush_sparse_bounds();
+        if self.broad.sleeping_changed {
+            self.layers.sleeping.flush_sparse_bounds();
+        }
+        if self.broad.static_changed {
+            self.layers.static_tree.flush_sparse_bounds();
         }
         let next = BodySim3d {
             position,
@@ -136,7 +139,13 @@ impl<P: WorldPos3> World3dCore<P> {
                     overlaps(&next) && !overlaps(&old)
                 };
             };
-            self.inactive.committed().query_aabb_with(
+            self.layers.sleeping.committed().query_aabb_with(
+                area,
+                a.filter,
+                self.s.config.simd_mode,
+                &mut test,
+            );
+            self.layers.static_tree.committed().query_aabb_with(
                 area,
                 a.filter,
                 self.s.config.simd_mode,
@@ -299,9 +308,9 @@ impl<P: WorldPos3> World3dCore<P> {
             // edges. Keep its proxy and let the tree queue only escaped bounds.
             let awake = slot.set_index == SET_AWAKE;
             let tree = if awake {
-                &mut self.awake
+                &mut self.layers.awake
             } else {
-                &mut self.inactive
+                &mut self.layers.sleeping
             };
             let mut next = old.head;
             while let Some(id) = next {
@@ -315,10 +324,10 @@ impl<P: WorldPos3> World3dCore<P> {
                 let proxy = self.proxies_by_shape[id.index as usize].ok_or(BAD)?;
                 if tree.try_update_proxy(proxy, self.s.bounds(sh), Vec3::ZERO)? {
                     self.dirty = true;
-                    self.broad.cold_changed |= !awake;
+                    self.broad.sleeping_changed |= !awake;
                 } else {
                     tree.mark_proxy_moved(proxy)?;
-                    self.broad.cold_changed |= !awake;
+                    self.broad.sleeping_changed |= !awake;
                 }
             }
         }

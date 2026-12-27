@@ -51,7 +51,6 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res {
         let sh = self.s.shape(id)?;
         let slot = self.s.slot(sh.owner)?;
-        let awake = slot.set_index == SET_AWAKE;
         let filter = sh.data().filter;
         let p = self.proxies_by_shape[id.index as usize];
         let old_owner = sh.proxy_owner;
@@ -64,26 +63,22 @@ impl<P: WorldPos3> World3dCore<P> {
         // Private pages record inactive proxy edits for rollback, even if ownership stays fixed.
         let owner = if bounds.is_none() || disabled {
             ProxyOwner::Disabled
-        } else if awake {
-            ProxyOwner::Awake
         } else {
-            ProxyOwner::Inactive
+            ProxyOwner::from_set(slot.set_index)
         };
-        if owner != old_owner || owner == ProxyOwner::Inactive {
+        if owner != old_owner || owner.cold() {
             self.shape_mut(id)?;
         }
-        if !awake {
-            self.broad.cold_changed = true;
-        }
-        let tree = if awake {
-            &mut self.awake
-        } else {
-            &mut self.inactive
-        };
+        self.broad.planes_changed |= plane
+            || (!self.s.ids.planes.is_empty() && self.s.ids.planes.binary_search(&id).is_ok());
+        let tree = self
+            .layers
+            .edit(if p.is_some() { old_owner } else { owner }, &mut self.broad);
         // An escaped proxy is already queued for rediscovery. A contained
         // edit must requeue it too because invalidation retired its pair edges.
         let keep = if let Some(p) = p {
             if let Some(bounds) = bounds
+                && owner == old_owner
                 && tree.proxy(p).is_some_and(|old| old.filter == filter)
             {
                 if !tree.try_update_proxy(p, bounds, Vec3::ZERO)? {
@@ -102,13 +97,19 @@ impl<P: WorldPos3> World3dCore<P> {
         } else if let Some(bounds) = bounds
             && !disabled
         {
-            Some(tree.insert_proxy(bounds, Vec3::ZERO, filter, id.index, id.raw())?)
+            Some(self.layers.edit(owner, &mut self.broad).insert_proxy(
+                bounds,
+                Vec3::ZERO,
+                filter,
+                id.index,
+                id.raw(),
+            )?)
         } else {
             None
         };
         self.proxies_by_shape[id.index as usize] = new;
         self.s.register_plane(id, register);
-        if owner != old_owner || owner == ProxyOwner::Inactive {
+        if owner != old_owner || owner.cold() {
             self.shape_mut(id)?.proxy_owner = owner;
         }
         self.dirty = true;
@@ -126,7 +127,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if self.limits.is_some() {
             for i in 0..self.s.shapes.len() {
                 let sh = self.s.by_index(i as u32);
-                if !sh.id.is_null() && sh.proxy_owner == ProxyOwner::Inactive {
+                if !sh.id.is_null() && sh.proxy_owner.cold() {
                     self.shape_mut(sh.id)?;
                 }
             }
@@ -659,9 +660,9 @@ impl<P: WorldPos3> World3dCore<P> {
         self.broad.wakes.clear();
         if slot.set_index != SET_DISABLED {
             let pad = Vec3::splat(max_f32(self.s.config.speculative_distance, 0.05));
-            let has_sleeping = !self.s.sets.sleeping_directory().is_empty();
-            if has_sleeping && self.broad.cold_changed {
-                self.inactive.flush_sparse_bounds();
+            let has_sleeping = self.layers.sleeping.active_proxy(0).is_some();
+            if has_sleeping && self.broad.sleeping_changed {
+                self.layers.sleeping.flush_sparse_bounds();
             }
             for &local_dirty in dirty_regions {
                 if !local_dirty.intersects(local_dirty) {
@@ -679,7 +680,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     |bounds| bounds.intersects(world_box),
                 );
                 if has_sleeping {
-                    self.inactive.snapshot().query_aabb_with(
+                    self.layers.sleeping.snapshot().query_aabb_with(
                         world_box,
                         filter,
                         self.s.config.simd_mode,

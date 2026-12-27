@@ -266,7 +266,11 @@ fn encode_state3<P: WorldPos3>(
         if let Some(d) = &x.desc {
             encode_desc(w, d, table)?;
         }
-        w.u8(x.proxy_owner as u8)?;
+        w.u8(match x.proxy_owner {
+            ProxyOwner::Disabled => 0,
+            ProxyOwner::Awake => 1,
+            ProxyOwner::Static | ProxyOwner::Sleeping => 2,
+        })?;
     }
     encode_sets(w, s)?;
     encode_links(w, &s.links)?;
@@ -350,7 +354,13 @@ fn decode_state3<P: WorldPos3>(
         let po = match r.u8()? {
             0 => ProxyOwner::Disabled,
             1 => ProxyOwner::Awake,
-            2 => ProxyOwner::Inactive,
+            2 if slots
+                .get(owner.index as usize)
+                .is_some_and(|s| s.set_index == SET_STATIC) =>
+            {
+                ProxyOwner::Static
+            }
+            2 => ProxyOwner::Sleeping,
             _ => return Err(PhysicsError::BinaryMalformed),
         };
         *shapes.get_mut(i).ok_or(PhysicsError::BinaryMalformed)? = ShapeSlot3d {

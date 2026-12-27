@@ -258,7 +258,7 @@ fn resolve_shape_options(
     }
     Ok(options)
 }
-impl<P: WorldPos3> World3dCore<P> {
+impl<P: WorldPos3> QueryContext3d<'_, P> {
     /// Linear convex sweep over the entire displacement.
     pub fn cast_shape(
         &self,
@@ -395,8 +395,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 tightened
             };
 
-        if !self.s.ids.planes.is_empty() {
-            for &id in &self.s.ids.planes {
+        if f.body_types & 1 != 0 {
+            for &id in self.planes(f) {
                 let sh = self.s.by_index(id.index);
                 if let Ok(slot) = self.s.slot(sh.owner)
                     && f.accepts(sh, slot)
@@ -405,8 +405,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
         }
-        for tree in [&self.awake, &self.inactive] {
-            if tree.committed().node_count() == 0 {
+        for tree in self.trees(f) {
+            if tree.node_count() == 0 {
                 continue;
             }
             tree.visit_aabb_sweep_closest(q0, d, acc.limit_f32, f.collision, simd_mode, |i| {
@@ -422,7 +422,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 test_leaf(&mut acc, sh, self.s.sim(slot))
             });
         }
-        if !self.s.chunks.entries.is_empty() && !acc.need_seam_pass {
+        if f.body_types & 1 != 0 && !self.s.chunks.entries.is_empty() && !acc.need_seam_pass {
             self.s.chunks.tree.visit_aabb_sweep_closest(
                 q0,
                 d,
@@ -684,7 +684,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 tightened
             };
         if closest_linear {
-            for &id in &self.s.ids.planes {
+            for &id in self.planes(f) {
                 let sh = self.s.by_index(id.index);
                 if let Ok(slot) = self.s.slot(sh.owner)
                     && f.accepts(sh, slot)
@@ -692,7 +692,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     let _ = test_shape(&mut acc, sh, self.s.sim(slot));
                 }
             }
-            for tree in [&self.awake, &self.inactive] {
+            for tree in self.trees(f) {
                 tree.visit_aabb_sweep_closest(q0, d, acc.limit_f32, f.collision, simd_mode, |i| {
                     let sh = self.s.by_index(i);
                     let slot = *self.s.slots.get(sh.owner.index as usize)?;
@@ -702,7 +702,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     test_shape(&mut acc, sh, self.s.sim(slot))
                 });
             }
-            if !self.s.chunks.entries.is_empty() {
+            if f.body_types & 1 != 0 && !self.s.chunks.entries.is_empty() {
                 self.s.chunks.tree.visit_aabb_sweep_closest(
                     q0,
                     d,
@@ -1020,7 +1020,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         };
 
-        for &id in &self.s.ids.planes {
+        for &id in self.planes(f) {
             let sh = self.s.by_index(id.index);
             if let Ok(slot) = self.s.slot(sh.owner)
                 && f.accepts(sh, slot)
@@ -1032,7 +1032,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if self.dirty {
             for i in 0..self.s.ids.shape.high_water_mark() {
                 let sh = self.s.by_index(i as u32);
-                if self.proxies_by_shape[i].is_some()
+                if sh.proxy_owner != ProxyOwner::Disabled
                     && aabb_dist_sq_f64(p_dvec, self.s.bounds(sh))
                         <= f64::from(best_dist).next_up() * f64::from(best_dist).next_up()
                     && let Ok(slot) = self.s.slot(sh.owner)
@@ -1042,7 +1042,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
         } else {
-            for tree in [self.awake.committed(), self.inactive.committed()] {
+            for tree in self.trees(f) {
                 visit_bvh4_closest_point(tree, p_dvec, f.collision, &mut best_dist, |leaf, lim| {
                     let sh = self.s.by_index(leaf.leaf_id);
                     if let Some(&slot) = self.s.slots.get(sh.owner.index as usize)
@@ -1054,7 +1054,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         }
 
-        if !self.s.chunks.entries.is_empty() {
+        if f.body_types & 1 != 0 && !self.s.chunks.entries.is_empty() {
             visit_bvh4_closest_point(
                 &self.s.chunks.tree,
                 p_dvec,

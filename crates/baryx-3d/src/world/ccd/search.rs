@@ -136,7 +136,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 },
             );
         };
-        self.inactive
+        self.static_tree
             .query_aabb_with(area, d.filter, mode, &mut test);
         self.s.chunks.visit(area, d.filter, mode, test);
         hidden
@@ -746,7 +746,13 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 for plane in &self.s.ids.planes {
                     test(plane.index, None)
                 }
-                self.inactive
+                // A force integrated after the wake prepass can drive a bullet
+                // into a still-parked dynamic target. It is never a static wall.
+                if bullet && self.s.config.enable_dynamic_ccd {
+                    self.sleeping
+                        .query_aabb_with(area, da.filter, mode, |i| test(i, None));
+                }
+                self.static_tree
                     .query_aabb_with(area, da.filter, mode, |i| test(i, None));
             }
             if (bullet && self.s.config.enable_dynamic_ccd)

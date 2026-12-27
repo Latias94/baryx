@@ -23,7 +23,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if self.limits.is_some() && self.s.config.speculative_distance != c.speculative_distance {
             for i in 0..self.s.ids.shape.high_water_mark() {
                 let sh = self.s.by_index(i as u32);
-                if sh.proxy_owner == ProxyOwner::Inactive {
+                if sh.proxy_owner.cold() {
                     self.shape_mut(sh.id)?;
                 }
             }

@@ -9,7 +9,6 @@ pub type World3dF64Snapshot = Snapshot<DVec3>;
 pub struct Snapshot<P: WorldPos3> {
     s: State<P>,
     valid: bool,
-    cold_changed: bool,
     limits: Option<(usize, usize, usize)>,
     pages: usize,
 }
@@ -182,6 +181,7 @@ impl<P: WorldPos3> World3dCore<P> {
         reserve(&mut self.proxies_by_shape, shapes)?;
         let b = &mut self.broad;
         reserve(&mut b.found, pairs)?;
+        reserve(&mut b.parked_sensors, pairs)?;
         reserve(&mut b.keys, pairs)?;
         reserve(&mut b.candidates, pairs)?;
         reserve(&mut b.moved, shapes)?;
@@ -288,7 +288,6 @@ impl<P: WorldPos3> World3dCore<P> {
         out.valid = true;
         out.limits = self.limits;
         out.pages = self.pages;
-        out.cold_changed = self.broad.cold_changed;
     }
     /// Run a fallible synchronization batch that may step or replace the world.
     /// Includes world-owned constraints and the previous query and step publication.
@@ -412,7 +411,12 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         // BVHs are runtime caches. Only changed cold instance pages can own
         // different inactive proxies. Never pin published trees in ring slots.
-        let mut cold_changed = self.broad.cold_changed || snap.cold_changed;
+        // Publication dirtiness belongs to the runtime trees. The snapshot's
+        // pending writes may have been published long ago. Requeue only diffs.
+        self.broad.planes_changed |= (!self.s.ids.planes.is_empty()
+            || !snap.s.ids.planes.is_empty())
+            && (!Arc::ptr_eq(&self.s.cold, &snap.s.cold) || !same);
+        self.broad.chunks_changed |= !Arc::ptr_eq(&self.s.chunks, &snap.s.chunks);
         self.broad.moved.clear();
         self.broad.candidates.clear();
         if !same {
@@ -426,37 +430,41 @@ impl<P: WorldPos3> World3dCore<P> {
                 for i in page * 256..(page + 1) * 256 {
                     let cold = |s: &State<P>| {
                         let sh = s.shapes.get(i)?;
-                        if sh.proxy_owner != ProxyOwner::Inactive {
+                        if !sh.proxy_owner.cold() {
                             return None;
                         }
-                        Some((sh.id, s.bounds(sh), sh.data().filter))
+                        Some((
+                            sh.proxy_owner,
+                            sh.id,
+                            s.bounds(sh),
+                            sh.data().filter,
+                            sh.data().is_sensor,
+                        ))
                     };
                     let from = cold(current);
                     let to = cold(target);
                     if from == to {
                         continue;
                     }
-                    if from.is_some() {
-                        self.inactive
+                    if let Some((owner, ..)) = from {
+                        self.layers
+                            .edit(owner, &mut self.broad)
                             .remove_proxy(self.proxies_by_shape[i].take().ok_or(BAD)?);
-                        cold_changed = true;
                     }
                     if to.is_some() {
                         self.broad.moved.push(i as u32);
-                        cold_changed = true;
                     }
                 }
             }
             for k in self.broad.keys.drain(..) {
                 self.broad.table.remove_pair(k);
             }
-            while let Some(p) = self.awake.active_proxy(0) {
-                if let Some(sh) = self.awake.proxy(p) {
+            while let Some(p) = self.layers.awake.active_proxy(0) {
+                if let Some(sh) = self.layers.awake.proxy(p) {
                     self.proxies_by_shape[sh.leaf_id as usize] = None;
                 }
-                self.awake.remove_proxy(p);
+                self.layers.awake.remove_proxy(p);
             }
-            self.broad.chunks_changed = true;
         }
         let reindex = !Arc::ptr_eq(
             self.s.sets.sleeping_directory(),
@@ -492,16 +500,12 @@ impl<P: WorldPos3> World3dCore<P> {
             let i = self.broad.moved[k];
             let sh = self.s.by_index(i);
             let id = sh.id;
-            let proxy = self.inactive.insert_proxy(
-                self.s.bounds(sh),
-                Vec3::ZERO,
-                sh.data().filter,
-                i,
-                id.raw(),
-            )?;
+            let proxy = self
+                .layers
+                .edit(sh.proxy_owner, &mut self.broad)
+                .insert_proxy(self.s.bounds(sh), Vec3::ZERO, sh.data().filter, i, id.raw())?;
             self.proxies_by_shape[i as usize] = Some(proxy);
         }
-        self.broad.cold_changed = cold_changed;
         for i in 0..self.s.sets.awake_set.sims.len() {
             let b = self.s.sets.awake_set.sims[i];
             if self.s.slot(b.id)?.body_type() == BodyType::Dynamic {
@@ -516,13 +520,13 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
                 let bounds = self.s.bounds(sh);
                 if same {
-                    self.awake.try_update_proxy(
+                    self.layers.awake.try_update_proxy(
                         self.proxies_by_shape[id.index as usize].ok_or(BAD)?,
                         bounds,
                         Vec3::ZERO,
                     )?;
                 } else {
-                    let p = self.awake.insert_proxy(
+                    let p = self.layers.awake.insert_proxy(
                         bounds,
                         Vec3::ZERO,
                         sh.data().filter,
@@ -963,7 +967,6 @@ impl<P: WorldPos3> World3dCore<P> {
         self.s.copy_to(&mut snap.s, &mut self.pools);
         snap.limits = self.limits;
         snap.pages = self.pages;
-        snap.cold_changed = self.broad.cold_changed;
         j.moves.clone_from(&self.moves);
         j.candidates.clone_from(&self.broad.candidates);
         ::core::mem::swap(&mut j.events, &mut self.events);
@@ -1023,7 +1026,6 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         snap.limits = self.limits;
         snap.pages = self.pages;
-        snap.cold_changed = self.broad.cold_changed;
         let (epoch, kind, dirty) = (self.epoch, self.epoch_kind, self.dirty);
         j.moves.clone_from(&self.moves);
         j.candidates.clone_from(&self.broad.candidates);

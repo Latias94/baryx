@@ -4,9 +4,7 @@ pub(super) struct Context<'a, P> {
     #[cfg(feature = "articulation")]
     pub(super) policy: trees::Policy<'a>,
     #[cfg(feature = "articulation")]
-    pub(super) awake_bvh: &'a DynamicBvh4_3d,
-    #[cfg(feature = "articulation")]
-    pub(super) inactive_bvh: &'a DynamicBvh4_3d,
+    pub(super) layers: &'a SpatialLayers3d,
     pub(super) tracks: &'a mut Tracks,
     pub(super) prepared: &'a mut Preparation<P>,
     pub(super) profile: &'a mut StepProfile3d,
@@ -614,8 +612,7 @@ impl<P: WorldPos3> Context<'_, P> {
                                         &rigid,
                                         states,
                                         passage,
-                                        self.awake_bvh,
-                                        self.inactive_bvh,
+                                        self.layers,
                                         self.policy,
                                         false,
                                     )?;

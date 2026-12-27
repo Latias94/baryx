@@ -90,24 +90,25 @@ impl DebrisPool3d {
         slots
             .try_reserve_exact(capacity)
             .map_err(|_| PhysicsError::CapacityExceeded)?;
-        world.transaction(|world| {
-            world.prepare_shape_edit_ids();
-            for _ in 0..capacity {
-                let body = world.create_body(BodyDesc3d::dynamic_at(origin))?;
-                world.set_body_enabled(body, false)?;
-                let shape = world.attach_shape(body, fixture.clone())?;
-                slots.push(Slot {
-                    body,
-                    shape,
-                    generation: 0,
-                    activated: 0,
-                    chunk: 0,
-                    age: 0,
-                    lod: DebrisLod3d::Recycled,
-                });
-            }
-            Ok(())
-        })?;
+        let item = BodyBatchItem3d {
+            body: BodyDesc3d::dynamic_at(origin),
+            shapes: ::core::slice::from_ref(fixture),
+            enabled: false,
+        };
+        let mut handles = Vec::new();
+        world.create_bodies_batch(&alloc::vec![item;capacity], &mut handles)?;
+        for body in handles {
+            let shape = world.s.sim(world.s.slot(body)?).head.ok_or(BAD)?;
+            slots.push(Slot {
+                body,
+                shape,
+                generation: 0,
+                activated: 0,
+                chunk: 0,
+                age: 0,
+                lod: DebrisLod3d::Recycled,
+            });
+        }
         Ok(Self {
             slots,
             sequence: 0,
@@ -159,31 +160,103 @@ impl DebrisPool3d {
         desc: BodyDesc3d<P>,
         fixture: ShapeDesc3d,
     ) -> Res<(DebrisHandle3d, Option<DebrisEvent3d>)> {
-        let index = self
-            .free
+        let mut free = self.free.len();
+        let mut sequence = self.sequence;
+        let result = world.shape_transaction(|w| {
+            let result = Self::activate(
+                &mut self.slots,
+                &self.free[..free],
+                &mut sequence,
+                w,
+                (chunk, desc, fixture),
+            )?;
+            if result.1.is_none() {
+                free -= 1;
+            }
+            w.solver.invalidate_plan();
+            Ok(result)
+        })?;
+        self.free.truncate(free);
+        self.sequence = sequence;
+        Ok(result)
+    }
+
+    /// Activate a fracture burst in input order. Append all handles and eviction
+    /// events only on success, rolling back the pool and world together on error.
+    pub fn spawn_batch<P: WorldPos3>(
+        &mut self,
+        world: &mut World3dCore<P>,
+        items: &[(u32, BodyDesc3d<P>, ShapeDesc3d)],
+        out_handles: &mut Vec<DebrisHandle3d>,
+        out_events: &mut Vec<DebrisEvent3d>,
+    ) -> Res {
+        if items.is_empty() {
+            return Ok(());
+        }
+        out_handles
+            .try_reserve(items.len())
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        out_events
+            .try_reserve(items.len().saturating_sub(self.free.len()))
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        let (h, e) = (out_handles.len(), out_events.len());
+        self.staged.clone_from(&self.slots);
+        let mut free = self.free.len();
+        let mut sequence = self.sequence;
+        let result = world.shape_transaction(|w| {
+            for item in items.iter().cloned() {
+                let (handle, event) =
+                    Self::activate(&mut self.staged, &self.free[..free], &mut sequence, w, item)?;
+                if let Some(ev) = event {
+                    out_events.push(ev);
+                } else {
+                    free -= 1;
+                }
+                out_handles.push(handle);
+            }
+            w.solver.invalidate_plan();
+            Ok(())
+        });
+        if result.is_ok() {
+            ::core::mem::swap(&mut self.slots, &mut self.staged);
+            self.free.truncate(free);
+            self.sequence = sequence;
+        } else {
+            out_handles.truncate(h);
+            out_events.truncate(e);
+        }
+        result
+    }
+    fn activate<P: WorldPos3>(
+        slots: &mut [Slot],
+        free: &[usize],
+        sequence: &mut u64,
+        w: &mut World3dCore<P>,
+        (chunk, desc, mut fixture): (u32, BodyDesc3d<P>, ShapeDesc3d),
+    ) -> Res<(DebrisHandle3d, Option<DebrisEvent3d>)> {
+        let index = free
             .last()
             .copied()
             .or_else(|| {
-                self.slots
+                slots
                     .iter()
                     .enumerate()
-                    .max_by_key(|(index, slot)| {
+                    .max_by_key(|(i, s)| {
                         (
-                            slot.lod,
-                            ::core::cmp::Reverse(slot.activated),
-                            ::core::cmp::Reverse(*index),
+                            s.lod,
+                            ::core::cmp::Reverse(s.activated),
+                            ::core::cmp::Reverse(*i),
                         )
                     })
-                    .map(|(index, _)| index)
+                    .map(|(i, _)| i)
             })
             .ok_or(BAD)?;
-        let mut slot = self.slots[index];
+        let mut slot = slots[index];
         let generation = slot
             .generation
             .checked_add(1)
             .ok_or(PhysicsError::CapacityExceeded)?;
-        let activated = self
-            .sequence
+        let activated = sequence
             .checked_add(1)
             .ok_or(PhysicsError::CapacityExceeded)?;
         check(
@@ -192,65 +265,28 @@ impl DebrisPool3d {
                 && !fixture.is_sensor
                 && !fixture.shape.is_empty(),
         )?;
-        validate_body(&desc)?;
-        world.shape_transaction(|world| {
-            let intact = slot.intact(world);
-            if !intact {
-                world.prepare_shape_edit_ids();
-                if !slot.body_live(world) {
-                    slot.body = world.create_body(BodyDesc3d::dynamic_at(desc.position))?;
-                }
+        let rotation = validate_body(&desc)?;
+        validate_shape(&mut fixture, BodyType::Dynamic)?;
+        if !slot.intact(w) {
+            w.prepare_shape_edit_ids();
+            if !slot.body_live(w) {
+                slot.body = w.create_body(BodyDesc3d::dynamic_at(desc.position))?;
             }
-            // Reuse the live proxy on eviction. Parking and reinserting it would
-            // append duplicate discovery work for every activation in a storm.
-            world.set_body_transform(slot.body, desc.position, desc.rotation)?;
-            if intact {
-                world.edit(slot.shape, |stored| *stored = fixture)?;
-            } else {
-                slot.shape = world.attach_shape(slot.body, fixture)?;
-            }
-            world.set_body_enabled(slot.body, true)?;
-            world.set_body_can_sleep(slot.body, desc.enable_sleep)?;
-            world.set_body_bullet(slot.body, desc.is_bullet)?;
-            world.set_body_locked_axes(
-                slot.body,
-                LockedAxes3d(desc.locked_axes.0 | if desc.fixed_rotation { 56 } else { 0 }),
-            )?;
-            world.set_body_damping(slot.body, desc.linear_damping, desc.angular_damping)?;
-            world.set_body_gravity_scale(slot.body, desc.gravity_scale)?;
-            let body = world.s.slot(slot.body)?;
-            let sim = world.s.sim_mut(body);
-            sim.steps = desc.extra_substeps;
-            sim.iters = desc.extra_solver_iterations;
-            sim.reset_sleep();
-            sim.clear_forces();
-            *pooled(
-                &mut world.s.users,
-                slot.body.index as usize,
-                &mut world.pools.cow.user,
-                world.limits.is_some(),
-            )? = desc.user_data;
-            world.set_body_velocity(slot.body, desc.linear_velocity, desc.angular_velocity)
-        })?;
-        // Filter changes and reactivations can still reinsert proxies. Coalesce
-        // those pending IDs once per pool turnover, retaining pair discovery.
-        if activated.is_multiple_of(self.slots.len() as u64) {
-            world.awake.flush_sparse_bounds();
+            slot.shape = w.attach_shape(slot.body, fixture.clone())?;
         }
-        self.sequence = activated;
-        let event = if slot.lod == DebrisLod3d::Recycled {
-            self.free.pop();
-            None
-        } else {
-            Some(DebrisEvent3d {
-                handle: DebrisHandle3d {
-                    slot: index,
-                    generation: slot.generation,
-                },
-                chunk: slot.chunk,
-            })
-        };
-        self.slots[index] = Slot {
+        w.reconfigure_debris_slot(slot, desc, rotation, fixture)?;
+        if activated.is_multiple_of(slots.len() as u64) {
+            w.layers.awake.flush_sparse_bounds();
+        }
+        let event = (slot.lod != DebrisLod3d::Recycled).then_some(DebrisEvent3d {
+            handle: DebrisHandle3d {
+                slot: index,
+                generation: slot.generation,
+            },
+            chunk: slot.chunk,
+        });
+        *sequence = activated;
+        slots[index] = Slot {
             generation,
             activated,
             chunk,
@@ -343,5 +379,64 @@ impl DebrisPool3d {
         }
         ::core::mem::swap(&mut self.slots, &mut self.staged);
         Ok(())
+    }
+}
+
+impl<P: WorldPos3> World3dCore<P> {
+    fn reconfigure_debris_slot(
+        &mut self,
+        slot: Slot,
+        d: BodyDesc3d<P>,
+        rotation: Quat,
+        fixture: ShapeDesc3d,
+    ) -> Res {
+        let id = slot.body;
+        let old = self.s.editable(id)?;
+        check(old.shape_count == 1 && old.body_type() == BodyType::Dynamic)?;
+        let (mut next, mut sim, state) = Self::body_parts(id, d, rotation);
+        self.validate_bounds(&sim, &fixture)?;
+        self.invalidate(id, None)?;
+        let old = self.s.slot(id)?;
+        let previous = *self.s.sim(old);
+        if old.set_index == SET_AWAKE {
+            self.note_move(&previous, false, false, true);
+        }
+        sim.head = Some(slot.shape);
+        next.shape_count = 1;
+        if old.set_index == SET_DISABLED {
+            self.broad.relink |= self.s.custom.participant_changed(id, &mut self.islands);
+            self.take(old)?;
+            self.put(next, sim, state)?;
+        } else {
+            next.local_index = old.local_index;
+            if old.flags() & body_flags::IS_BULLET != next.flags() & body_flags::IS_BULLET {
+                match self.s.continuous.binary_search(&id) {
+                    Ok(i) => {
+                        self.s.continuous.remove(i);
+                    }
+                    Err(i) => self.s.continuous.insert(i, id),
+                }
+            }
+            self.awake_sleep_eligible_count = None;
+            *self.slot_mut(id.index)? = next;
+            *self.s.sim_mut(next) = sim;
+            self.s.sets.awake_set.states[next.local_index as usize] = state;
+        }
+        let sh = self.shape_mut(slot.shape)?;
+        sh.sqrt_friction = sqrt_f32(fixture.friction);
+        sh.desc = Some(fixture);
+        self.s.sensors.register(slot.shape, false);
+        self.clear_mass_override(id);
+        let body = self.s.slot(id)?;
+        let mass = self.proposed_mass(body, BodyType::Dynamic, None, None)?;
+        let b = self.s.sim_mut(body);
+        (b.center, b.inv_mass, b.inertia) = mass;
+        *pooled(
+            &mut self.s.users,
+            id.index as usize,
+            &mut self.pools.cow.user,
+            self.limits.is_some(),
+        )? = d.user_data;
+        self.proxy(slot.shape, true)
     }
 }

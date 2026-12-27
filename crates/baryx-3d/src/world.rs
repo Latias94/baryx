@@ -61,6 +61,8 @@ use contacts::*;
 pub use query::*;
 pub use rollback::*;
 mod bodies;
+mod ingestion;
+pub use ingestion::BodyBatchItem3d;
 mod joints;
 mod lifecycle;
 mod shapes;
@@ -112,7 +114,57 @@ enum ProxyOwner {
     #[default]
     Disabled,
     Awake,
-    Inactive,
+    Sleeping,
+    Static,
+}
+impl ProxyOwner {
+    fn cold(self) -> bool {
+        matches!(self, Self::Sleeping | Self::Static)
+    }
+    fn from_set(set: u32) -> Self {
+        match set {
+            SET_STATIC => Self::Static,
+            SET_AWAKE => Self::Awake,
+            SET_DISABLED => Self::Disabled,
+            _ => Self::Sleeping,
+        }
+    }
+}
+pub(super) struct SpatialLayers3d {
+    pub(super) awake: DynamicBvh4_3d,
+    pub(super) sleeping: DynamicBvh4_3d,
+    pub(super) static_tree: DynamicBvh4_3d,
+}
+impl Default for SpatialLayers3d {
+    fn default() -> Self {
+        Self {
+            awake: DynamicBvh4_3d::new(0.04),
+            sleeping: DynamicBvh4_3d::new(0.),
+            static_tree: DynamicBvh4_3d::new(0.),
+        }
+    }
+}
+impl SpatialLayers3d {
+    fn tree(&self, owner: ProxyOwner) -> &DynamicBvh4_3d {
+        match owner {
+            ProxyOwner::Sleeping => &self.sleeping,
+            ProxyOwner::Static => &self.static_tree,
+            _ => &self.awake,
+        }
+    }
+    fn edit(&mut self, owner: ProxyOwner, broad: &mut Broad) -> &mut DynamicBvh4_3d {
+        match owner {
+            ProxyOwner::Sleeping => {
+                broad.sleeping_changed = true;
+                &mut self.sleeping
+            }
+            ProxyOwner::Static => {
+                broad.static_changed = true;
+                &mut self.static_tree
+            }
+            _ => &mut self.awake,
+        }
+    }
 }
 #[derive(Clone, Default)]
 struct ShapeSlot3d {
@@ -333,8 +385,7 @@ pub struct World3dCore<P: WorldPos3> {
     pools: Pools<P>,
     journal: Option<Box<CoreCheckpoint3d<P>>>,
     proxies_by_shape: Vec<Option<DynamicProxyId>>,
-    awake: DynamicBvh4_3d,
-    inactive: DynamicBvh4_3d,
+    layers: SpatialLayers3d,
     broad: Broad,
     // Derived from awake slots. A decoded world starts with an unbuilt count.
     awake_sleep_eligible_count: Option<usize>,
@@ -376,8 +427,7 @@ impl<P: WorldPos3> Default for World3dCore<P> {
             pools: Default::default(),
             journal: None,
             proxies_by_shape: Vec::new(),
-            awake: DynamicBvh4_3d::new(0.04),
-            inactive: Default::default(),
+            layers: Default::default(),
             broad: Default::default(),
             awake_sleep_eligible_count: None,
             finalized: Vec::new(),
@@ -417,7 +467,14 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Cumulative full broadphase builds for the awake and inactive trees.
     pub fn broadphase_rebuilds(&self) -> (u64, u64) {
-        (self.awake.rebuild_count(), self.inactive.rebuild_count())
+        (
+            self.layers.awake.rebuild_count(),
+            self.layers.sleeping.rebuild_count() + self.layers.static_tree.rebuild_count(),
+        )
+    }
+    /// Full SAH builds of the non-mounted static layer.
+    pub fn static_tree_rebuilds(&self) -> u64 {
+        self.layers.static_tree.rebuild_count()
     }
     /// Enable optional wall time sampling using a monotonic nanosecond clock.
     pub fn set_profile_clock(&mut self, clock: Option<fn() -> u64>) {

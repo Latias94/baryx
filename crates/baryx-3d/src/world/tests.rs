@@ -32,7 +32,7 @@ fn equal_time_hits_ignore_opposite_leaf_orders() {
     other.restore_snapshot(&snap).unwrap();
     let order = |world: &World3d| {
         let mut ids = Vec::new();
-        world.inactive.snapshot().query_aabb_with(
+        world.layers.static_tree.snapshot().query_aabb_with(
             Aabb3::new(-Vec3::splat(1.), Vec3::splat(1.)),
             CollisionFilter::ALL,
             SimdMode::Scalar4,
