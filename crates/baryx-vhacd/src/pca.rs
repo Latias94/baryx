@@ -1,8 +1,6 @@
 //! Deterministic 3×3 symmetric Jacobi eigendecomposition for PCA/OBB frames and split planes.
-use crate::voxelize::Cell;
-use baryx_foundation::math::{
-    DMat3, DVec3, Vec3, abs_f64, canonicalize_zero_f64, max_f64, sqrt_f64,
-};
+use crate::{hull::compare_dvec3, voxelize::Cell};
+use baryx_foundation::math::{DMat3, DVec3, abs_f64, canonicalize_zero_f64, max_f64, sqrt_f64};
 
 /// Orthonormal right-handed principal axes ordered by descending eigenvalue.
 #[derive(Clone, Copy, Debug)]
@@ -37,12 +35,6 @@ fn canonical_sign(v: DVec3) -> DVec3 {
         canonicalize_zero_f64(signed.y),
         canonicalize_zero_f64(signed.z),
     )
-}
-
-fn compare_vec(a: DVec3, b: DVec3) -> core::cmp::Ordering {
-    a.x.total_cmp(&b.x)
-        .then(a.y.total_cmp(&b.y))
-        .then(a.z.total_cmp(&b.z))
 }
 
 fn fallback_orthogonal(u: DVec3) -> DVec3 {
@@ -142,7 +134,7 @@ pub(crate) fn jacobi_eigen(mut a: [[f64; 3]; 3]) -> PrincipalAxes {
             let (va, ua) = pairs[j - 1];
             let (vb, ub) = pairs[j];
             let swap = if abs_f64(va - vb) <= tie_eps {
-                compare_vec(ub, ua).is_gt()
+                compare_dvec3(&ub, &ua).is_gt()
             } else {
                 vb > va
             };
@@ -189,42 +181,11 @@ fn add_outer(cov: &mut [[f64; 3]; 3], d: DVec3, w: f64) {
     }
 }
 
-/// Exact area-weighted surface covariance over canonically sorted triangles.
-pub(crate) fn from_triangles(tris: &[[Vec3; 3]]) -> PrincipalAxes {
-    let mut total_area = 0.0;
-    let mut weighted_mean = DVec3::ZERO;
-    for tri in tris {
-        let [a, b, c] = tri.map(DVec3::from);
-        let area = 0.5 * (b - a).cross(c - a).length();
-        total_area += area;
-        weighted_mean += (a + b + c) * (area / 3.0);
-    }
-    if total_area <= 0.0 || !total_area.is_finite() {
-        return PrincipalAxes::IDENTITY;
-    }
-    let mean = weighted_mean / total_area;
-    let mut cov = [[0.0; 3]; 3];
-    for tri in tris {
-        let [a, b, c] = tri.map(DVec3::from);
-        let area = 0.5 * (b - a).cross(c - a).length();
-        let w = area / 12.0;
-        let da = a - mean;
-        let db = b - mean;
-        let dc = c - mean;
-        let dm = (da + db + dc) / 3.0;
-        add_outer(&mut cov, da, w);
-        add_outer(&mut cov, db, w);
-        add_outer(&mut cov, dc, w);
-        add_outer(&mut cov, dm, 9.0 * w);
-    }
-    jacobi_eigen(cov)
-}
-
 /// Exact area-weighted surface covariance over canonically sorted `DVec3` triangles.
-pub(crate) fn from_dvec3_triangles(tris: &[[DVec3; 3]]) -> PrincipalAxes {
+pub(crate) fn from_triangles(tris: impl Iterator<Item = [DVec3; 3]> + Clone) -> PrincipalAxes {
     let mut total_area = 0.0;
     let mut weighted_mean = DVec3::ZERO;
-    for &[a, b, c] in tris {
+    for [a, b, c] in tris.clone() {
         let area = 0.5 * (b - a).cross(c - a).length();
         total_area += area;
         weighted_mean += (a + b + c) * (area / 3.0);
@@ -234,7 +195,7 @@ pub(crate) fn from_dvec3_triangles(tris: &[[DVec3; 3]]) -> PrincipalAxes {
     }
     let mean = weighted_mean / total_area;
     let mut cov = [[0.0; 3]; 3];
-    for &[a, b, c] in tris {
+    for [a, b, c] in tris {
         let area = 0.5 * (b - a).cross(c - a).length();
         let w = area / 12.0;
         let da = a - mean;

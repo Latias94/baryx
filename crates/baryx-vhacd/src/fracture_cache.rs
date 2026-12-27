@@ -11,7 +11,7 @@ use baryx_foundation::{
         self, BinaryChecksum, BinaryMalformed, BinarySchema, CapacityExceeded, InvalidParameter,
     },
     hash::CanonicalHasher,
-    math::{Quat, Transform3, Vec3},
+    math::{Quat, Transform3, Vec3, canonicalize_zero_f32},
 };
 
 /// Fracture archive signature.
@@ -58,17 +58,61 @@ pub struct CookedFractureBlob {
     digest: [u8; 32],
 }
 
+struct FractureDigest {
+    hash: CanonicalHasher,
+    len: u64,
+    tail: [u8; 4],
+}
+
+impl FractureDigest {
+    fn new() -> Self {
+        Self {
+            hash: CanonicalHasher::new("BARYXFRC.v1"),
+            len: 0,
+            tail: [0; 4],
+        }
+    }
+
+    fn update(&mut self, mut bytes: &[u8]) {
+        let pending = (self.len % 4) as usize;
+        self.len += bytes.len() as u64;
+        if pending != 0 {
+            let consumed = bytes.len().min(4 - pending);
+            self.tail[pending..pending + consumed].copy_from_slice(&bytes[..consumed]);
+            if pending + consumed < 4 {
+                return;
+            }
+            self.hash.push_u32(u32::from_le_bytes(self.tail));
+            bytes = &bytes[consumed..];
+        }
+        let (words, end) = bytes.as_chunks::<4>();
+        for word in words {
+            self.hash.push_u32(u32::from_le_bytes(*word));
+        }
+        self.tail[..end.len()].copy_from_slice(end);
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        // The v1 format widens each trailing byte separately.
+        for &byte in &self.tail[..(self.len % 4) as usize] {
+            self.hash.push_u32(u32::from(byte));
+        }
+        self.hash.push_u64(self.len);
+        self.hash.finalize()
+    }
+}
+
 fn digest(bytes: &[u8]) -> [u8; 32] {
-    let mut hash = CanonicalHasher::new("BARYXFRC.v1");
-    let (words, end) = bytes.as_chunks::<4>();
-    for word in words {
-        hash.push_u32(u32::from_le_bytes(*word));
+    let mut digest = FractureDigest::new();
+    digest.update(bytes);
+    digest.finalize()
+}
+
+fn finite_f32_bytes(value: f32) -> Result<[u8; 4], PhysicsError> {
+    if !value.is_finite() {
+        return Err(PhysicsError::NonFinite);
     }
-    for &byte in end {
-        hash.push_u32(u32::from(byte));
-    }
-    hash.push_u64(bytes.len() as u64);
-    hash.finalize()
+    Ok(canonicalize_zero_f32(value).to_le_bytes())
 }
 
 fn adjacency(
@@ -168,39 +212,52 @@ impl CookedFractureBlob {
         let nested = encode_cooked_hulls(&self.geometry)?;
         let mut bytes = Vec::new();
         let mut writer = BinaryWriter::new(&mut bytes);
-        writer.bytes(COOKED_FRACTURE_MAGIC)?;
-        writer.u32(COOKED_FRACTURE_VERSION)?;
-        writer.u32(u32::try_from(nested.len()).map_err(|_| CapacityExceeded)?)?;
-        writer.u32(u32::try_from(self.chunks.len()).map_err(|_| CapacityExceeded)?)?;
-        writer.u32(u32::try_from(self.bonds.len()).map_err(|_| CapacityExceeded)?)?;
-        writer.bytes(&nested)?;
+        self.write_archive_body(&nested, |field| writer.bytes(field))?;
+        let sum = digest(&bytes);
+        BinaryWriter::new(&mut bytes).bytes(&sum)?;
+        Ok(bytes)
+    }
+
+    fn write_archive_body(
+        &self,
+        nested: &[u8],
+        mut write: impl FnMut(&[u8]) -> Result<(), PhysicsError>,
+    ) -> Result<(), PhysicsError> {
+        write(COOKED_FRACTURE_MAGIC)?;
+        write(&COOKED_FRACTURE_VERSION.to_le_bytes())?;
+        for count in [nested.len(), self.chunks.len(), self.bonds.len()] {
+            write(
+                &u32::try_from(count)
+                    .map_err(|_| CapacityExceeded)?
+                    .to_le_bytes(),
+            )?;
+        }
+        write(nested)?;
         for chunk in &self.chunks {
-            writer.u8(u8::from(chunk.anchored))?;
+            write(&[u8::from(chunk.anchored)])?;
             let pose = chunk.local_transform;
             for value in [pose.p.x, pose.p.y, pose.p.z]
                 .into_iter()
                 .chain([pose.q.x, pose.q.y, pose.q.z, pose.q.w])
             {
-                writer.finite_f32(value)?;
+                write(&finite_f32_bytes(value)?)?;
             }
         }
         for bond in &self.bonds {
-            writer.u32(bond.a)?;
-            writer.u32(bond.b)?;
+            write(&bond.a.to_le_bytes())?;
+            write(&bond.b.to_le_bytes())?;
             for value in [bond.centroid.x, bond.centroid.y, bond.centroid.z]
                 .into_iter()
                 .chain([bond.normal.x, bond.normal.y, bond.normal.z])
                 .chain([bond.area, bond.strength, bond.impulse_threshold])
             {
-                writer.finite_f32(value)?;
+                write(&finite_f32_bytes(value)?)?;
             }
         }
         for &index in self.offsets.iter().chain(&self.adjacency) {
-            writer.u32(index)?;
+            write(&index.to_le_bytes())?;
         }
-        let sum = digest(&bytes);
-        bytes.extend_from_slice(&sum);
-        Ok(bytes)
+        Ok(())
     }
 
     /// Decodes an untrusted archive using default limits.
@@ -408,7 +465,12 @@ pub fn build_fracture_blob_from_hulls(
         adjacency,
         digest: [0; 32],
     };
-    let bytes = blob.encode_bytes()?;
-    blob.digest = *bytes.last_chunk::<32>().ok_or(BinaryMalformed)?;
+    let nested = encode_cooked_hulls(&blob.geometry)?;
+    let mut hasher = FractureDigest::new();
+    blob.write_archive_body(&nested, |field| {
+        hasher.update(field);
+        Ok(())
+    })?;
+    blob.digest = hasher.finalize();
     Ok(blob)
 }

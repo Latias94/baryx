@@ -476,6 +476,22 @@ fn best_cut(
     best
 }
 
+pub(crate) fn split_limit(part_count: usize, budget: usize) -> usize {
+    // Allow over-splitting up to 2 * max_convex_hulls (and up to 3x initial islands capped
+    // at 96 when initial disconnected islands exceed max_convex_hulls) before merge::reduce.
+    if budget <= 1 {
+        1
+    } else if part_count > budget {
+        (3 * part_count)
+            .min(96)
+            .max(part_count + budget)
+            .max(2 * budget)
+            .min(256)
+    } else {
+        (2 * budget).min(256)
+    }
+}
+
 pub(crate) fn refine(
     parts: &mut Vec<Part>,
     total: usize,
@@ -483,19 +499,7 @@ pub(crate) fn refine(
     params: &VhacdParams,
     tracker: &mut ProgressTracker<'_>,
 ) -> bool {
-    // Allow over-splitting up to 2 * max_convex_hulls (and up to 3x initial islands capped
-    // at 96 when initial disconnected islands exceed max_convex_hulls) before merge::reduce.
-    let split_limit = if params.max_convex_hulls <= 1 {
-        1
-    } else if parts.len() > params.max_convex_hulls {
-        (3 * parts.len())
-            .min(96)
-            .max(parts.len() + params.max_convex_hulls)
-            .max(2 * params.max_convex_hulls)
-            .min(256)
-    } else {
-        (2 * params.max_convex_hulls).min(256)
-    };
+    let split_limit = split_limit(parts.len(), params.max_convex_hulls);
     while parts.len() < split_limit {
         if !tracker.report_sub(0.35, 0.75, parts.len(), split_limit, VhacdStage::Split) {
             return false;

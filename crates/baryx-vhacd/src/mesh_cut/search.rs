@@ -1,13 +1,20 @@
 use super::{
-    CutContext, EXACT_SAMPLE_BUDGET, FAST_SAMPLE_BUDGET, NEIGHBOR_K,
+    CutContext,
     clip::clip_and_split_indexed,
     eval::{ConcavityScratch, F64Hull, compute_pair_concavity},
     mesh::{SplitMix64, aabb_dist_sq_dvec3, merge_two_indexed},
-    planes::{CutPlane, MeshPart, build_parts_retaining_all, candidate_planes_for_part},
+    planes::{
+        CutPlane, MeshPart, PartEvaluation, build_parts_retaining_all, candidate_planes_for_part,
+    },
 };
-use crate::{VhacdParams, VhacdStage, hull::compare_dvec3, observer::ProgressTracker};
+use crate::{
+    VhacdParams, VhacdStage,
+    hull::compare_dvec3,
+    neighbors::{all_pairs, candidate_pairs},
+    observer::ProgressTracker,
+};
 use alloc::{collections::BTreeMap, vec, vec::Vec};
-use baryx_foundation::math::{abs_f64, ln, max_f64, sqrt_f64};
+use baryx_foundation::math::{DVec3, abs_f64, ln, max_f64, sqrt_f64};
 
 // --- Bounded Deterministic MCTS Lookahead Cut Search ---
 
@@ -45,9 +52,8 @@ pub(super) fn eval_split_parts(
     part: &MeshPart,
     plane: CutPlane,
     ctx: CutContext,
-    sample_budget: usize,
-    hull_vert_cap: usize,
-    compute_rv: bool,
+    evaluation: PartEvaluation,
+    scratch: &mut ConcavityScratch,
 ) -> Option<Vec<MeshPart>> {
     let (neg_comps, pos_comps) = clip_and_split_indexed(
         &part.mesh,
@@ -60,18 +66,16 @@ pub(super) fn eval_split_parts(
         neg_comps,
         |_| part.depth + 1,
         ctx.global_diag,
-        sample_budget,
-        hull_vert_cap,
-        compute_rv,
+        evaluation,
+        scratch,
         false,
     )?;
     let pos_children = build_parts_retaining_all(
         pos_comps,
         |_| part.depth + 1,
         ctx.global_diag,
-        sample_budget,
-        hull_vert_cap,
-        compute_rv,
+        evaluation,
+        scratch,
         false,
     )?;
     children.extend(pos_children);
@@ -102,8 +106,18 @@ pub(super) fn mcts_select_cut(
     params: &VhacdParams,
     split_step: usize,
     tracker: &mut ProgressTracker<'_>,
+    scratch: &mut ConcavityScratch,
 ) -> Option<CutPlane> {
     let root_candidates = candidate_planes_for_part(&root_part.mesh, ctx.extent);
+    let expansion = PartEvaluation {
+        sample_budget: 24,
+        hull_vert_cap: 48,
+        compute_rv: false,
+    };
+    let rollout = PartEvaluation {
+        hull_vert_cap: 36,
+        ..expansion
+    };
     if root_candidates.is_empty() {
         return None;
     }
@@ -182,7 +196,7 @@ pub(super) fn mcts_select_cut(
             let target_part = nodes[cur].parts[target_idx].clone();
 
             if let Some(split_children) =
-                eval_split_parts(&target_part, plane, ctx, FAST_SAMPLE_BUDGET, 48, false)
+                eval_split_parts(&target_part, plane, ctx, expansion, scratch)
             {
                 let mut next_parts =
                     Vec::with_capacity(nodes[cur].parts.len() + split_children.len());
@@ -250,14 +264,9 @@ pub(super) fn mcts_select_cut(
                 } else {
                     rng.next_usize(cands.len())
                 };
-                if let Some(ch) = eval_split_parts(
-                    &rollout_parts[wi],
-                    cands[ci],
-                    ctx,
-                    FAST_SAMPLE_BUDGET,
-                    36,
-                    false,
-                ) {
+                if let Some(ch) =
+                    eval_split_parts(&rollout_parts[wi], cands[ci], ctx, rollout, scratch)
+                {
                     rollout_parts.swap_remove(wi);
                     rollout_parts.extend(ch);
                     d += 1;
@@ -323,64 +332,13 @@ pub(super) fn mcts_select_cut(
 
 // --- Post-Split Spatial Neighbor Merging ---
 
-fn candidate_merge_pairs(parts: &[Option<MeshPart>], active: usize) -> Vec<(usize, usize)> {
-    let mut pairs = Vec::new();
-    if active <= 16 {
-        for (i, a) in parts.iter().enumerate() {
-            if a.is_none() {
-                continue;
-            }
-            for (j, b) in parts.iter().enumerate().skip(i + 1) {
-                if b.is_some() {
-                    pairs.push((i, j));
-                }
-            }
-        }
-        return pairs;
-    }
-
-    let mut dists = Vec::with_capacity(active);
-    for (i, a) in parts.iter().enumerate() {
-        let Some(pa) = a else {
-            continue;
-        };
-        dists.clear();
-        for (j, b) in parts.iter().enumerate() {
-            if i == j {
-                continue;
-            }
-            let Some(pb) = b else {
-                continue;
-            };
-            dists.push((aabb_dist_sq_dvec3(pa.aabb, pb.aabb).to_bits(), j));
-        }
-        dists.sort_unstable();
-        for (rank, &(d2_bits, j)) in dists.iter().enumerate() {
-            if rank >= NEIGHBOR_K && d2_bits > 0 {
-                break;
-            }
-            let pair = if i < j { (i, j) } else { (j, i) };
-            pairs.push(pair);
-        }
-    }
-    pairs.sort_unstable();
-    pairs.dedup();
-    pairs
-}
-
-fn all_active_pairs(parts: &[Option<MeshPart>]) -> Vec<(usize, usize)> {
-    let mut pairs = Vec::new();
-    for (i, a) in parts.iter().enumerate() {
-        if a.is_none() {
-            continue;
-        }
-        for (j, b) in parts.iter().enumerate().skip(i + 1) {
-            if b.is_some() {
-                pairs.push((i, j));
-            }
-        }
-    }
-    pairs
+fn active_bounds(
+    parts: &[Option<MeshPart>],
+) -> impl Iterator<Item = (usize, (DVec3, DVec3))> + Clone + '_ {
+    parts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, part)| part.as_ref().map(|part| (i, part.aabb)))
 }
 
 pub(super) fn merge_mesh_parts(
@@ -427,7 +385,9 @@ pub(super) fn merge_mesh_parts(
         if !tracker.report_sub(0.75, 0.90, merges_done, total_merges, VhacdStage::Merge) {
             return None;
         }
-        let mut pairs = candidate_merge_pairs(&slots, active);
+        let mut pairs = candidate_pairs(active_bounds(&slots), active, |a, b| {
+            aabb_dist_sq_dvec3(a, b).to_bits()
+        });
         if pairs.is_empty() {
             break;
         }
@@ -503,7 +463,7 @@ pub(super) fn merge_mesh_parts(
             if best_cand.is_some() || !forced || expanded_all {
                 break best_cand;
             }
-            pairs = all_active_pairs(&slots);
+            pairs = all_pairs(active_bounds(&slots));
             expanded_all = true;
         };
 
@@ -525,26 +485,15 @@ pub(super) fn merge_mesh_parts(
             break;
         };
 
-        let merged = if forced {
-            MeshPart::build_with_aabb_fallback(
-                combined_mesh,
-                merged_depth,
-                global_diag,
-                EXACT_SAMPLE_BUDGET,
-                192,
-                true,
-            )
-        } else {
-            MeshPart::build(
-                combined_mesh,
-                merged_depth,
-                global_diag,
-                EXACT_SAMPLE_BUDGET,
-                192,
-                true,
-            )
-        };
-        if let Some(m) = merged {
+        let merged = MeshPart::build(
+            combined_mesh,
+            merged_depth,
+            global_diag,
+            PartEvaluation::EXACT,
+            forced,
+            &mut scratch,
+        );
+        if let Ok(m) = merged {
             if !forced && m.concavity > params.hausdorff_threshold {
                 // Exact Hausdorff + Rv verification rejected this optional merge; mark pair and continue.
                 costs.insert((i, j), (m.concavity, best_vol, true));

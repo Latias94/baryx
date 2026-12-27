@@ -56,6 +56,7 @@
 
 extern crate alloc;
 
+mod bvh;
 mod cache;
 mod components;
 mod concavity;
@@ -64,9 +65,11 @@ mod hull;
 mod input;
 mod merge;
 mod mesh_cut;
+mod neighbors;
 mod observer;
 mod output;
 mod pca;
+mod quickhull;
 mod sanitize;
 mod split;
 mod voxelize;

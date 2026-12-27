@@ -1,6 +1,7 @@
 use crate::{
     ConvexHull3d, PhysicsError, VhacdOutput, VhacdParams, VhacdStage,
-    concavity::{Part, aabb_dist_sq, closest_point_on_triangle, union_aabb},
+    bvh::TriBvh,
+    concavity::{Part, aabb_dist_sq, union_aabb},
     hull::{compare_dvec3, hull_volume, simplify_outer_hull},
     input::Mesh,
     observer::ProgressTracker,
@@ -8,156 +9,6 @@ use crate::{
 use alloc::vec::Vec;
 use baryx_foundation::math::{DVec3, flush_subnormal_f32};
 use baryx_geom3d::HullDispatchTier;
-
-fn box_dist_sq(p: DVec3, lo: DVec3, hi: DVec3) -> f64 {
-    let q = p.clamp(lo, hi);
-    (p - q).length_squared()
-}
-
-struct BvhNode {
-    lo: DVec3,
-    hi: DVec3,
-    left: u32,
-    right: u32,
-    start: u32,
-    count: u32,
-}
-
-struct TriBvh {
-    tris: Vec<[DVec3; 3]>,
-    nodes: Vec<BvhNode>,
-}
-
-impl TriBvh {
-    fn build(polys: &[Vec<DVec3>]) -> Self {
-        let mut tris = Vec::new();
-        for poly in polys {
-            for i in 1..poly.len().saturating_sub(1) {
-                tris.push([poly[0], poly[i], poly[i + 1]]);
-            }
-        }
-        let mut bvh = Self {
-            tris,
-            nodes: Vec::new(),
-        };
-        if !bvh.tris.is_empty() {
-            let count = bvh.tris.len();
-            bvh.nodes.reserve(count * 2);
-            bvh.build_node(0, count);
-        }
-        bvh
-    }
-
-    fn build_node(&mut self, start: usize, end: usize) -> u32 {
-        let mut lo = DVec3::splat(f64::MAX);
-        let mut hi = DVec3::splat(f64::MIN);
-        let mut cent_lo = DVec3::splat(f64::MAX);
-        let mut cent_hi = DVec3::splat(f64::MIN);
-        for tri in &self.tris[start..end] {
-            for &v in tri {
-                lo = lo.min(v);
-                hi = hi.max(v);
-            }
-            let c = (tri[0] + tri[1] + tri[2]) / 3.0;
-            cent_lo = cent_lo.min(c);
-            cent_hi = cent_hi.max(c);
-        }
-        let node_idx = self.nodes.len() as u32;
-        let count = end - start;
-        if count <= 8 {
-            self.nodes.push(BvhNode {
-                lo,
-                hi,
-                left: 0,
-                right: 0,
-                start: start as u32,
-                count: count as u32,
-            });
-            return node_idx;
-        }
-        let span = (cent_hi - cent_lo).to_array();
-        let axis = if span[0] >= span[1] && span[0] >= span[2] {
-            0
-        } else if span[1] >= span[2] {
-            1
-        } else {
-            2
-        };
-        let mid = start + count / 2;
-        self.tris[start..end].sort_unstable_by(|a, b| {
-            let ca = (a[0].to_array()[axis] + a[1].to_array()[axis] + a[2].to_array()[axis]) / 3.0;
-            let cb = (b[0].to_array()[axis] + b[1].to_array()[axis] + b[2].to_array()[axis]) / 3.0;
-            ca.total_cmp(&cb)
-                .then_with(|| compare_dvec3(&a[0], &b[0]))
-                .then_with(|| compare_dvec3(&a[1], &b[1]))
-                .then_with(|| compare_dvec3(&a[2], &b[2]))
-        });
-        self.nodes.push(BvhNode {
-            lo,
-            hi,
-            left: 0,
-            right: 0,
-            start: start as u32,
-            count: 0,
-        });
-        let left = self.build_node(start, mid);
-        let right = self.build_node(mid, end);
-        self.nodes[node_idx as usize].left = left;
-        self.nodes[node_idx as usize].right = right;
-        node_idx
-    }
-
-    fn closest_point(&self, p: DVec3, max_dist_sq: f64) -> Option<DVec3> {
-        if self.nodes.is_empty() {
-            return None;
-        }
-        let mut best_d2 = max_dist_sq;
-        let mut best_pt: Option<DVec3> = None;
-        let mut stack = Vec::with_capacity(32);
-        stack.push(0u32);
-        while let Some(idx) = stack.pop() {
-            let node = &self.nodes[idx as usize];
-            if box_dist_sq(p, node.lo, node.hi) > best_d2 {
-                continue;
-            }
-            if node.count > 0 {
-                let s = node.start as usize;
-                let e = s + node.count as usize;
-                for &tri in &self.tris[s..e] {
-                    let q = closest_point_on_triangle(p, tri);
-                    let d2 = (q - p).length_squared();
-                    if d2 < best_d2
-                        || (d2 == best_d2 && best_pt.is_some_and(|b| compare_dvec3(&q, &b).is_lt()))
-                    {
-                        best_d2 = d2;
-                        best_pt = Some(q);
-                    }
-                }
-            } else {
-                let l = &self.nodes[node.left as usize];
-                let r = &self.nodes[node.right as usize];
-                let dl = box_dist_sq(p, l.lo, l.hi);
-                let dr = box_dist_sq(p, r.lo, r.hi);
-                if dl <= dr {
-                    if dr <= best_d2 {
-                        stack.push(node.right);
-                    }
-                    if dl <= best_d2 {
-                        stack.push(node.left);
-                    }
-                } else {
-                    if dl <= best_d2 {
-                        stack.push(node.left);
-                    }
-                    if dr <= best_d2 {
-                        stack.push(node.right);
-                    }
-                }
-            }
-        }
-        best_pt
-    }
-}
 
 fn inside_slabs(p_local: DVec3, slabs: &[(DVec3, f64)], tol: f64) -> bool {
     slabs.iter().all(|&(n, d)| n.dot(p_local) <= d + tol)
@@ -192,10 +43,13 @@ fn shrink_wrap_hull(
     if part.polys.is_empty() {
         return None;
     }
-    let bvh = TriBvh::build(&part.polys);
-    if bvh.nodes.is_empty() {
-        return None;
-    }
+    let tris = part
+        .polys
+        .iter()
+        .flat_map(|poly| (1..poly.len().saturating_sub(1)).map(|i| [poly[0], poly[i], poly[i + 1]]))
+        .collect();
+    let bvh = TriBvh::from_triangles(tris);
+    let mut stack = Vec::with_capacity(32);
     let inv_rot = mesh.frame_rot.transpose();
     let max_dist_sq = mesh.cell_size.length_squared();
     let scale = mesh.max_cell_size();
@@ -205,7 +59,7 @@ fn shrink_wrap_hull(
     let mut any_moved = false;
     for &v in base_hull.vertices() {
         let p_local = inv_rot * DVec3::from(v);
-        if let Some(q_local) = bvh.closest_point(p_local, max_dist_sq)
+        if let Some(q_local) = bvh.closest_point(p_local, max_dist_sq, &mut stack)
             && inside_slabs(q_local, &part.slabs, slab_tol)
         {
             if (q_local - p_local).length_squared() > 0.0 {

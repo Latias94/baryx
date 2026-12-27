@@ -1,8 +1,8 @@
 use super::{
-    eval::{F64Hull, TriBvh, compute_part_concavity},
+    eval::{ConcavityScratch, F64Hull, compute_part_concavity},
     mesh::{IndexedMesh, aabb_dist_sq_dvec3, merge_two_indexed},
 };
-use crate::{hull::compare_dvec3, pca};
+use crate::{bvh::TriBvh, hull::compare_dvec3, pca};
 use alloc::{sync::Arc, vec, vec::Vec};
 use baryx_foundation::math::{DVec3, abs_f64, max_f64, min_f64};
 use core::f64::consts::FRAC_1_SQRT_2;
@@ -20,20 +20,48 @@ pub(super) struct MeshPart {
     pub(super) depth: u32,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PartEvaluation {
+    pub(super) sample_budget: usize,
+    pub(super) hull_vert_cap: usize,
+    pub(super) compute_rv: bool,
+}
+impl PartEvaluation {
+    pub(super) const EXACT: Self = Self {
+        sample_budget: 96,
+        hull_vert_cap: 192,
+        compute_rv: true,
+    };
+}
 impl MeshPart {
-    fn from_hull(
+    pub(super) fn build(
         mesh: IndexedMesh,
-        aabb: (DVec3, DVec3),
-        hull: F64Hull,
         depth: u32,
         global_diag: f64,
-        sample_budget: usize,
-        compute_rv: bool,
-    ) -> Self {
-        let bvh = Arc::new(TriBvh::build(&mesh));
-        let concavity =
-            compute_part_concavity(&mesh, &bvh, &hull, global_diag, sample_budget, compute_rv);
-        Self {
+        evaluation: PartEvaluation,
+        allow_aabb_fallback: bool,
+        scratch: &mut ConcavityScratch,
+    ) -> Result<Self, IndexedMesh> {
+        if mesh.tris.is_empty() || mesh.verts.len() < 4 {
+            return Err(mesh);
+        }
+        let aabb = mesh.aabb();
+        let mut hull = F64Hull::from_unique_sorted(&mesh.verts, evaluation.hull_vert_cap);
+        if hull.is_none() && allow_aabb_fallback {
+            hull = F64Hull::from_aabb_fallback(aabb.0, aabb.1);
+        }
+        let Some(hull) = hull else { return Err(mesh) };
+        let bvh = Arc::new(TriBvh::from_triangles(mesh.triangles().collect()));
+        let concavity = compute_part_concavity(
+            &mesh,
+            &bvh,
+            &hull,
+            global_diag,
+            evaluation.sample_budget,
+            evaluation.compute_rv,
+            scratch,
+        );
+        Ok(Self {
             mesh,
             bvh,
             aabb,
@@ -41,90 +69,7 @@ impl MeshPart {
             hull_volume: hull.volume,
             concavity,
             depth,
-        }
-    }
-
-    pub(super) fn try_build(
-        mesh: IndexedMesh,
-        depth: u32,
-        global_diag: f64,
-        sample_budget: usize,
-        hull_vert_cap: usize,
-        compute_rv: bool,
-    ) -> Result<Self, IndexedMesh> {
-        if mesh.tris.is_empty() || mesh.verts.len() < 4 {
-            return Err(mesh);
-        }
-        let aabb = mesh.aabb();
-        let Some(hull) = F64Hull::from_unique_sorted(&mesh.verts, hull_vert_cap) else {
-            return Err(mesh);
-        };
-        Ok(Self::from_hull(
-            mesh,
-            aabb,
-            hull,
-            depth,
-            global_diag,
-            sample_budget,
-            compute_rv,
-        ))
-    }
-
-    pub(super) fn build(
-        mesh: IndexedMesh,
-        depth: u32,
-        global_diag: f64,
-        sample_budget: usize,
-        hull_vert_cap: usize,
-        compute_rv: bool,
-    ) -> Option<Self> {
-        Self::try_build(
-            mesh,
-            depth,
-            global_diag,
-            sample_budget,
-            hull_vert_cap,
-            compute_rv,
-        )
-        .ok()
-    }
-
-    /// Builds a `MeshPart`, falling back to a conservative AABB `F64Hull` when extreme
-    /// aspect ratios fail `F64Hull::from_unique_sorted`'s cubic volume ratio check.
-    pub(super) fn build_with_aabb_fallback(
-        mesh: IndexedMesh,
-        depth: u32,
-        global_diag: f64,
-        sample_budget: usize,
-        hull_vert_cap: usize,
-        compute_rv: bool,
-    ) -> Option<Self> {
-        match Self::try_build(
-            mesh,
-            depth,
-            global_diag,
-            sample_budget,
-            hull_vert_cap,
-            compute_rv,
-        ) {
-            Ok(part) => Some(part),
-            Err(mesh) => {
-                if mesh.tris.is_empty() || mesh.verts.len() < 4 {
-                    return None;
-                }
-                let aabb = mesh.aabb();
-                let hull = F64Hull::from_aabb_fallback(aabb.0, aabb.1)?;
-                Some(Self::from_hull(
-                    mesh,
-                    aabb,
-                    hull,
-                    depth,
-                    global_diag,
-                    sample_budget,
-                    compute_rv,
-                ))
-            }
-        }
+        })
     }
 
     #[inline]
@@ -142,9 +87,8 @@ pub(super) fn build_parts_retaining_all(
     comps: Vec<IndexedMesh>,
     depth_at: impl Fn(usize) -> u32,
     global_diag: f64,
-    sample_budget: usize,
-    hull_vert_cap: usize,
-    compute_rv: bool,
+    evaluation: PartEvaluation,
+    scratch: &mut ConcavityScratch,
     allow_aabb_fallback: bool,
 ) -> Option<Vec<MeshPart>> {
     let mut buildable: Vec<MeshPart> = Vec::with_capacity(comps.len());
@@ -154,39 +98,22 @@ pub(super) fn build_parts_retaining_all(
         if comp.tris.is_empty() {
             continue;
         }
-        match MeshPart::try_build(
-            comp,
-            depth_at(i),
-            global_diag,
-            sample_budget,
-            hull_vert_cap,
-            compute_rv,
-        ) {
+        match MeshPart::build(comp, depth_at(i), global_diag, evaluation, false, scratch) {
             Ok(part) => buildable.push(part),
             Err(mesh) => unbuildable.push(mesh),
         }
     }
 
-    let rebuild = |mesh: IndexedMesh, depth: u32| -> Option<MeshPart> {
-        if allow_aabb_fallback {
-            MeshPart::build_with_aabb_fallback(
-                mesh,
-                depth,
-                global_diag,
-                sample_budget,
-                hull_vert_cap,
-                compute_rv,
-            )
-        } else {
-            MeshPart::build(
-                mesh,
-                depth,
-                global_diag,
-                sample_budget,
-                hull_vert_cap,
-                compute_rv,
-            )
-        }
+    let mut rebuild = |mesh: IndexedMesh, depth: u32| {
+        MeshPart::build(
+            mesh,
+            depth,
+            global_diag,
+            evaluation,
+            allow_aabb_fallback,
+            scratch,
+        )
+        .ok()
     };
 
     if buildable.is_empty() {
@@ -240,18 +167,7 @@ pub(super) fn candidate_planes_for_part(mesh: &IndexedMesh, extent: f64) -> Vec<
     dirs.push(DVec3::Y);
     dirs.push(DVec3::Z);
 
-    let dtris: Vec<[DVec3; 3]> = mesh
-        .tris
-        .iter()
-        .map(|&[a, b, c]| {
-            [
-                mesh.verts[a as usize],
-                mesh.verts[b as usize],
-                mesh.verts[c as usize],
-            ]
-        })
-        .collect();
-    let basis = pca::from_dvec3_triangles(&dtris);
+    let basis = pca::from_triangles(mesh.triangles());
     let mut push_dir = |dir: DVec3| {
         let n = dir.normalize_or_zero();
         if n.length_squared() <= 0.0 {
@@ -307,11 +223,11 @@ pub(super) fn candidate_planes_for_part(mesh: &IndexedMesh, extent: f64) -> Vec<
 
     // Actual flat faces remain available after a rotation, even when the
     // principal axes of a partially cut component no longer follow its walls.
-    let area_sum: f64 = dtris
-        .iter()
-        .map(|&[a, b, c]| (b - a).cross(c - a).length())
+    let area_sum: f64 = mesh
+        .triangles()
+        .map(|[a, b, c]| (b - a).cross(c - a).length())
         .sum();
-    for &[a, b, c] in &dtris {
+    for [a, b, c] in mesh.triangles() {
         let cross = (b - a).cross(c - a);
         if cross.length() > 0.02 * area_sum {
             push_dir(cross);
@@ -333,7 +249,7 @@ pub(super) fn candidate_planes_for_part(mesh: &IndexedMesh, extent: f64) -> Vec<
         let margin = 0.02 * span;
         let plane_tol = 1.0e-4 * span;
         let mut face_buckets: Vec<(f64, f64)> = Vec::new();
-        for &[a, b, c] in &dtris {
+        for [a, b, c] in mesh.triangles() {
             let cross = (b - a).cross(c - a);
             let len = cross.length();
             if len <= 0.0 {
