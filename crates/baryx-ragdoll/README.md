@@ -118,4 +118,4 @@ body-handle detachment.
 | `articulation` | Enable `ArticulatedRagdoll3d` and `ClosedLoopEndpoint3d::ArticulationLink`. |
 | `glam` | Forward `glam` math conversions through `baryx-3d` and foundation crates. |
 | `bytemuck` | Forward `bytemuck` `Pod`/`Zeroable` derives on core math types. |
-| `serde` | Forward `serde` serialization derives on core math and snapshot types. |
+| `serde` | Forward `#![no_std]` zero-allocation `serde` serialization on `verim` math types. |

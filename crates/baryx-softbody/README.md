@@ -215,7 +215,7 @@ Fallible builders, runtime setters, raycasts, and step methods return `PhysicsEr
 | `f64-world` | Add `SoftBodyController3dF64` with double-precision world translations. |
 | `glam` | Forward `glam` math conversions through `baryx-3d` and foundation crates. |
 | `bytemuck` | Forward `bytemuck` `Pod`/`Zeroable` derives on core math types. |
-| `serde` | Forward `serde` serialization derives on core math and snapshot types. |
+| `serde` | Forward `#![no_std]` zero-allocation `serde` serialization on `verim` math types. |
 
 Run `cargo nextest run --locked -p baryx-softbody --all-features` for analytical,
 contact, hair, cloth, tearing, rollback, allocation, and scheduler tests.

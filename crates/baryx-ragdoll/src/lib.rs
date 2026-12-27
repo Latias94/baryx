@@ -91,7 +91,7 @@
 //! | `articulation` | Enable reduced-coordinate `ArticulatedRagdoll3d` and articulation closed loops. |
 //! | `glam` | Forward `glam` math conversions through `baryx-3d` and foundation crates. |
 //! | `bytemuck` | Forward `bytemuck` `Pod`/`Zeroable` derives on core math types. |
-//! | `serde` | Forward `serde` serialization derives on core math and snapshot types. |
+//! | `serde` | Forward `#![no_std]` zero-allocation `serde` serialization on `verim` math types. |
 //!
 //! [Guide](https://frankorz.com/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
 

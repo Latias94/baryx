@@ -172,7 +172,7 @@ fn main() -> Result<(), PhysicsError> {
 
 ## 数学库互操作、Cargo 特性与线程规范
 
-- **干净的 `glam` 与 `serde` Feature 统一**：`baryx` 的可选 `glam` feature 仅以 `default-features = false, features = ["nostd-libm", "f64"]` 拉入 `glam`，因此启用 `baryx/glam` 不会把 `libm` 传染给渲染器侧对 `glam` 的使用。宿主既可启用 `baryx/glam` 获得 `From`/`Into` 转换，也可在边界直接拷贝字段。启用 `baryx/serde` 会向工作区数学与几何 crate（`verim`、`baryx-foundation`、`baryx-core`、`baryx-geom2d`、`baryx-geom3d`、`baryx-2d`、`baryx-3d`）透传 `#![no_std]` 零分配 `Serialize`/`Deserialize` 支持。
+- **干净的 `glam` 与 `serde` Feature 统一**：`baryx` 的可选 `glam` feature 仅以 `default-features = false, features = ["nostd-libm", "f64"]` 拉入 `glam`，因此启用 `baryx/glam` 不会把 `libm` 传染给渲染器侧对 `glam` 的使用。宿主既可启用 `baryx/glam` 获得 `From`/`Into` 转换，也可在边界直接拷贝字段。启用 `baryx/serde` 会向全工作区透传 `verim` 数学类型的 `#![no_std]` 零分配 `Serialize`/`Deserialize` 支持。
 - **MSRV 与 `no_std`**：`verim` 支持 Rust `1.85+`，零强制依赖且无堆分配器需求（非常适合用于共享网络同步或动画数学 crate）。完整的 `baryx` 工作区在 `#![no_std]` + `alloc` 下支持 Rust `1.88+`。
 - **将 `DeterministicFpGuard` 作用域收窄到最小**：Baryx 在内部通过 RAII 守卫管理浮点控制标志。不要在无关的渲染、音频或第三方数学代码期间一直持有 `DeterministicFpGuard`。
 - **自定义 `TaskScheduler` 不变量**：确保每个逻辑工作索引 `0..n` 恰好执行一次，在返回前 join 全部工作线程，避免可能导致线程池饥饿的嵌套阻塞派发，并按确定性键 `(tick, phase, producer)` 对每份 `CommandBuffer` 排序——绝不能依赖工作线程的完成顺序。

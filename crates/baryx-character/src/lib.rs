@@ -80,7 +80,7 @@
 //! | `f64-world` | Add double-precision position types alongside the f32 API. |
 //! | `glam` | Forward `glam` math conversions through enabled engine and foundation crates. |
 //! | `bytemuck` | Forward `bytemuck` `Pod`/`Zeroable` derives on core math types. |
-//! | `serde` | Forward `serde` serialization derives on core math and snapshot types. |
+//! | `serde` | Forward `#![no_std]` zero-allocation `serde` serialization on `verim` math types. |
 //!
 //! [Guide](https://frankorz.com/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
 

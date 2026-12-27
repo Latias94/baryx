@@ -547,11 +547,25 @@ pub extern "C" fn vrm_step(hair_col_count: u32, skirt_col_count: u32) -> u32 {
         let Some(hips_frame) = parse_pose(&rt.staging, 7) else {
             return 0;
         };
+        let hair_cols = hair_col_count as usize;
+        let skirt_cols = skirt_col_count as usize;
+        if hair_cols > MAX_COLLIDERS || skirt_cols > MAX_COLLIDERS {
+            return 0;
+        }
         let skirt_roots = sim.skirt_root_indices.len();
         let roots_off = 14usize;
-        let hair_col_off = roots_off + skirt_roots * 3;
-        let skirt_col_off = hair_col_off + (hair_col_count as usize) * 9;
-        if skirt_col_off + (skirt_col_count as usize) * 9 > rt.staging.len() {
+        let Some(hair_col_off) =
+            roots_off.checked_add(skirt_roots.checked_mul(3).unwrap_or(usize::MAX))
+        else {
+            return 0;
+        };
+        let Some(skirt_col_off) = hair_col_off.checked_add(hair_cols * 9) else {
+            return 0;
+        };
+        let Some(total_floats) = skirt_col_off.checked_add(skirt_cols * 9) else {
+            return 0;
+        };
+        if total_floats > rt.staging.len() {
             return 0;
         }
 

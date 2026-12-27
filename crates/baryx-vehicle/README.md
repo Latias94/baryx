@@ -121,4 +121,4 @@ fn join(bytes: &[u8], ordinal: u64) -> Result<(World3d, VehicleController3d), Ph
 | `f64-world` | Add `VehicleController3dF64`, `MotorcycleController3dF64`, and `TrackedVehicleController3dF64`. |
 | `glam` | Forward `glam` math conversions through `baryx-3d` and foundation crates. |
 | `bytemuck` | Forward `bytemuck` `Pod`/`Zeroable` derives on core math types. |
-| `serde` | Forward `serde` serialization derives on core math and snapshot types. |
+| `serde` | Forward `#![no_std]` zero-allocation `serde` serialization on `verim` math types. |

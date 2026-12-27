@@ -182,7 +182,7 @@ jobs:
           data = json.loads(pathlib.Path("benchmark-results/results.json").read_text(encoding="utf-8"))
           rows = data.get("records", data.get("extensions", data.get("results", [])))
           md = [
-              f"## Baryx Extension Benchmarks (`E1–E10`) — `{os.environ['BENCH_RUNNER']}`",
+              f"## Baryx Extension Benchmarks (`E1–E15, V1`) — `{os.environ['BENCH_RUNNER']}`",
               "",
               "| ID | Status | Samples | p50 (ms) | p99 (ms) | Mean (ms) | Core-ms | Allocs | Peak Calls | Key Metrics |",
               "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",

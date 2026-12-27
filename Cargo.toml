@@ -257,7 +257,7 @@ required-features = ["3d", "ragdoll", "articulation"]
 
 [[example]]
 name = "delta_netcode_and_live_inspector"
-required-features = ["3d"]
+required-features = ["std", "3d"]
 
 [profile.dev.package."*"]
 opt-level = 2

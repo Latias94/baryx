@@ -368,10 +368,16 @@ def check_docs_and_privacy(errors: list[str], warnings: list[str]) -> None:
 
     privacy_re = re.compile(r"([A-Za-z]:\\(?:Users|_agent-scratch|_repo-ref)|/Users/|100\.\d+\.\d+\.\d+)")
     scan_paths = (
-        [ROOT / name for name in ("AGENTS.md", "ARCHITECTURE.md", "README.md", "Cargo.toml", ".github/workflows/ci.yml")]
+        [ROOT / name for name in ("AGENTS.md", "ARCHITECTURE.md", "README.md", "Cargo.toml")]
+        + list((ROOT / ".github" / "workflows").glob("*.yml"))
         + list((ROOT / "docs").rglob("*.md"))
         + list((ROOT / "src").rglob("*.rs"))
+        + list((ROOT / "tests").rglob("*.rs"))
+        + list((ROOT / "examples").rglob("*.rs"))
         + list((ROOT / "crates").rglob("*.rs"))
+        + list((ROOT / "bench" / "src").rglob("*.rs"))
+        + list((ROOT / "tools").rglob("*.rs"))
+        + list((ROOT / "website" / "wasm-demo" / "src").rglob("*.rs"))
     )
     for path in scan_paths:
         if not path.is_file():

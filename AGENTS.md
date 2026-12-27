@@ -50,7 +50,7 @@ When verifying unsafe SIMD or parallel primitives, run
   debug disjoint-index assertions. Enforced by `ci/check_boundaries.py`.
 - **Additive Cargo features & zero-panic public APIs.** Keep `World2d`/`World3d` always `f32`;
   enabling `f64-world` adds `World2dF64`/`World3dF64` without mutating existing signatures. Return
-  typed `Result<_, PhysicsError>` (or route through `Quarantine`) on invalid inputs rather than
+  typed `Result<_, PhysicsError>` (or route through `QuarantineEvent`) on invalid inputs rather than
   panicking or aborting in library code.
 - **Steady-state zero allocations & solver-lab first.** Keep `step()`, `capture_snapshot()`,
   `restore_snapshot()`, and `cast_ray()` allocation-free in steady state. Prototype new solver or
