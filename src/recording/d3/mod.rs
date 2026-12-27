@@ -886,3 +886,12 @@ pub fn diff_recordings_3d_f64_with_worlds(
 ) -> Result<Option<RecordingDiffReport3dF64>, PhysicsError> {
     diff_recordings_3d_core(a_bytes, b_bytes, world_a, world_b, registry, limits)
 }
+
+// Both original 3D entry points already accept the registry in the same argument
+// position as the explicitly named 2D helpers.
+#[cfg(feature = "f64-world")]
+pub use diff_recordings_3d_f64_with_limits as diff_recordings_3d_f64_with_registry;
+#[cfg(feature = "f64-world")]
+pub use diff_recordings_3d_f64_with_worlds as diff_recordings_3d_f64_with_worlds_and_registry;
+pub use diff_recordings_3d_with_limits as diff_recordings_3d_with_registry;
+pub use diff_recordings_3d_with_worlds as diff_recordings_3d_with_worlds_and_registry;

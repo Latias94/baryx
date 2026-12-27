@@ -3,6 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(feature = "2d", feature = "3d"))]
+#[path = "delta_and_live/wave5a_delta.rs"]
+mod wave5a_delta;
+
 use baryx::delta::{DELTA_HEADER_LEN, DeltaLimits, DeltaQuantConfig, QuatPrecision};
 use baryx::foundation::error::PhysicsError;
 use baryx::foundation::math::abs_f32;

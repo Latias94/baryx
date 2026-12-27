@@ -1,12 +1,250 @@
 //! Delta-only peer synchronization regressions.
-use super::*;
-use alloc::vec::Vec;
-use baryx_foundation::error::PhysicsError;
+use baryx::delta::*;
+use baryx::foundation::error::PhysicsError;
 
 #[cfg(feature = "2d")]
 mod two {
     use super::*;
-    use baryx_2d::*;
+    use baryx::d2::*;
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[global_allocator]
+    static COUNTER: baryx::core::disjoint::CountingSystem =
+        baryx::core::disjoint::CountingSystem::new();
+
+    macro_rules! check_deltas {
+        ($world:ty, $encoder:ty, $decoder:ty, $checkpoint:ty) => {
+            fn pair() -> ($world, $world, BodyId) {
+                let mut src = <$world>::try_with_config(Vec2::ZERO, Default::default()).unwrap();
+                let mut dst = <$world>::try_with_config(Vec2::ZERO, Default::default()).unwrap();
+                let desc = BodyDesc2d::dynamic_at(Vec2::ZERO);
+                let id = src.create_body(desc).unwrap();
+                assert_eq!(dst.create_body(desc).unwrap(), id);
+                (src, dst, id)
+            }
+
+            #[test]
+            fn delta_2d_propagates_mid_window_woke_up_transition() {
+                let (mut src, mut dst, id) = pair();
+                let mut enc = <$encoder>::new();
+                enc.sync_baseline(&src);
+                src.set_body_sleeping(id, true).unwrap();
+                src.step_default(1. / 60.).unwrap();
+                dst.set_body_sleeping(id, true).unwrap();
+                src.wake_body(id).unwrap();
+                src.step_default(1. / 60.).unwrap();
+                let mut bytes = Vec::new();
+                for encoder in [&mut <$encoder>::new(), &mut enc] {
+                    let frame = encoder.encode_delta(&src, &mut bytes).unwrap();
+                    assert_eq!(frame.bodies.len(), 1);
+                    assert!(frame.bodies[0].flags.woke_up);
+                    assert!(!frame.bodies[0].flags.went_to_sleep);
+                }
+                <$decoder>::new().apply_delta(&mut dst, &bytes).unwrap();
+                assert_eq!(dst.is_body_awake(id), Some(true));
+                assert!(
+                    enc.encode_delta(&src, &mut bytes)
+                        .unwrap()
+                        .bodies
+                        .is_empty()
+                );
+            }
+
+            #[test]
+            fn delta_2d_pose_only_disabled_receiver_and_reenable_velocity_resync() {
+                let (mut src, mut dst, id) = pair();
+                let mut enc = <$encoder>::new();
+                let dec = <$decoder>::new();
+                let mut bytes = Vec::new();
+                dst.set_body_enabled(id, false).unwrap();
+                src.set_body_velocity(id, Vec2::Y, 2.).unwrap();
+                let mut pose = src.body_transform(id).unwrap();
+                pose.p.x = 3.;
+                src.set_body_transform(id, pose).unwrap();
+                enc.encode_delta(&src, &mut bytes).unwrap();
+                dec.apply_delta(&mut dst, &bytes).unwrap();
+                assert_eq!(dst.body_transform(id).unwrap().p, pose.p);
+                assert_eq!(dst.body_velocity(id), Some((Vec2::ZERO, 0.)));
+                assert_eq!(dst.is_body_enabled(id), Some(false));
+
+                src.set_body_enabled(id, false).unwrap();
+                assert!(
+                    enc.encode_delta(&src, &mut bytes)
+                        .unwrap()
+                        .bodies
+                        .is_empty()
+                );
+                let mut fresh = <$encoder>::new();
+                let frame = fresh.encode_delta(&src, &mut bytes).unwrap();
+                assert_eq!(frame.bodies[0].linear_velocity, None);
+                assert_eq!(frame.bodies[0].angular_velocity, None);
+                let mut synced = <$encoder>::new();
+                synced.sync_baseline(&src);
+                src.set_body_enabled(id, true).unwrap();
+                dst.set_body_enabled(id, true).unwrap();
+                for encoder in [&mut fresh, &mut synced, &mut enc] {
+                    let frame = encoder.encode_delta(&src, &mut bytes).unwrap();
+                    assert_eq!(frame.bodies[0].linear_velocity, Some(Vec2::Y));
+                    assert_eq!(frame.bodies[0].angular_velocity, Some(2.));
+                }
+                dec.apply_delta(&mut dst, &bytes).unwrap();
+                assert_eq!(dst.body_velocity(id), src.body_velocity(id));
+                assert!(
+                    enc.encode_delta(&src, &mut bytes)
+                        .unwrap()
+                        .bodies
+                        .is_empty()
+                );
+            }
+
+            #[test]
+            fn reusable_delta_frame_matches_wire_decoder_and_rejects_corruption() {
+                let (mut src, mut dst, id) = pair();
+                let desc = BodyDesc2d::dynamic_at(Vec2::X);
+                let removed = src.create_body(desc).unwrap();
+                assert_eq!(dst.create_body(desc).unwrap(), removed);
+                let mut enc = <$encoder>::new();
+                let dec = <$decoder>::new();
+                let mut checkpoint = <$checkpoint>::default();
+                let mut bytes = Vec::new();
+                enc.encode_delta(&src, &mut bytes).unwrap();
+                let mut frame = dec
+                    .apply_delta_with_checkpoint(&mut dst, &bytes, &mut checkpoint)
+                    .unwrap();
+
+                src.destroy_body(removed).unwrap();
+                let mut pose = src.body_transform(id).unwrap();
+                pose.p.x = -123.125;
+                src.set_body_transform(id, pose).unwrap();
+                src.set_body_velocity(id, -Vec2::X, -0.25).unwrap();
+                enc.encode_delta(&src, &mut bytes).unwrap();
+                let expected = decode_delta_2d(&bytes, DeltaLimits::default()).unwrap();
+                assert_eq!(expected.removed_bodies, [removed]);
+                assert!(matches!(
+                    expected.bodies[0].position,
+                    Some(DeltaPosition2d::Relative(_))
+                ));
+
+                let mode = baryx::core::rollback::DigestMode::ExactInternal;
+                let prior = dst.canonical_digest(mode).unwrap();
+                bytes[DELTA_HEADER_LEN] ^= 1;
+                assert_eq!(
+                    dec.apply_delta_with_checkpoint_into(
+                        &mut dst,
+                        &bytes,
+                        &mut checkpoint,
+                        &mut frame
+                    ),
+                    Err(PhysicsError::BinaryChecksum)
+                );
+                assert_eq!(dst.canonical_digest(mode).unwrap(), prior);
+                bytes[DELTA_HEADER_LEN] ^= 1;
+                dec.apply_delta_with_checkpoint_into(&mut dst, &bytes, &mut checkpoint, &mut frame)
+                    .unwrap();
+                assert_eq!(frame, expected);
+                assert_eq!(dst.body_transform(id).unwrap().p, pose.p);
+                assert_eq!(dst.body_velocity(id), src.body_velocity(id));
+                assert!(dst.body_transform(removed).is_none());
+            }
+
+            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+            #[test]
+            fn delta_2d_apply_delta_with_checkpoint_reuses_checkpoint_zero_alloc() {
+                // CountingSystem is process-wide. Nextest already isolates each test.
+                if std::env::var_os("NEXTEST").is_none()
+                    && std::env::var_os("BARYX_DELTA_ALLOC_CHILD").is_none()
+                {
+                    let status = std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", std::thread::current().name().unwrap()])
+                        .env("BARYX_DELTA_ALLOC_CHILD", "1")
+                        .status()
+                        .unwrap();
+                    assert!(status.success());
+                    return;
+                }
+                let (mut src, mut dst, id) = pair();
+                let mut enc = <$encoder>::new();
+                let dec = <$decoder>::new();
+                let mut checkpoint = <$checkpoint>::default();
+                let mut bytes = Vec::new();
+                src.set_body_velocity(id, Vec2::X, 1.).unwrap();
+                enc.encode_delta(&src, &mut bytes).unwrap();
+                let mut empty = Vec::new();
+                enc.encode_delta(&src, &mut empty).unwrap();
+                let mut frame = dec
+                    .apply_delta_with_checkpoint(&mut dst, &bytes, &mut checkpoint)
+                    .unwrap();
+                assert_eq!(dst.body_velocity(id), Some((Vec2::X, 1.)));
+                for _ in 0..4 {
+                    dec.apply_delta_with_checkpoint(&mut dst, &bytes, &mut checkpoint)
+                        .unwrap();
+                }
+                let before = COUNTER.counts();
+                for _ in 0..16 {
+                    dec.apply_delta_with_checkpoint(&mut dst, &empty, &mut checkpoint)
+                        .unwrap();
+                    dec.apply_delta_with_checkpoint_into(
+                        &mut dst,
+                        &bytes,
+                        &mut checkpoint,
+                        &mut frame,
+                    )
+                    .unwrap();
+                }
+                assert_eq!(COUNTER.counts(), before);
+                // A nonempty byte packet also owns the decoded body vector. Verify that
+                // the checkpoint path adds no allocations beyond standalone decoding.
+                let before = COUNTER.counts();
+                let decoded = decode_delta_2d(&bytes, DeltaLimits::default()).unwrap();
+                let mid = COUNTER.counts();
+                let applied = dec
+                    .apply_delta_with_checkpoint(&mut dst, &bytes, &mut checkpoint)
+                    .unwrap();
+                let after = COUNTER.counts();
+                assert_eq!(mid.0 - before.0, after.0 - mid.0);
+                assert_eq!(after.1, before.1);
+                assert_eq!(decoded, applied);
+                assert_eq!(decoded, frame);
+
+                src.set_body_velocity(id, Vec2::Y, 2.).unwrap();
+                src.create_body(BodyDesc2d::default()).unwrap();
+                enc.encode_delta(&src, &mut bytes).unwrap();
+                let mode = baryx::core::rollback::DigestMode::ExactInternal;
+                let prior = dst.canonical_digest(mode).unwrap();
+                assert_eq!(
+                    dec.apply_delta_with_checkpoint(&mut dst, &bytes, &mut checkpoint),
+                    Err(PhysicsError::InvalidHandle)
+                );
+                assert_eq!(dst.canonical_digest(mode).unwrap(), prior);
+                assert_eq!(
+                    dec.apply_delta_with_checkpoint_into(
+                        &mut dst,
+                        &bytes,
+                        &mut checkpoint,
+                        &mut frame
+                    ),
+                    Err(PhysicsError::InvalidHandle)
+                );
+                assert_eq!(dst.canonical_digest(mode).unwrap(), prior);
+            }
+        };
+    }
+
+    mod single {
+        use super::*;
+        check_deltas!(World2d, DeltaEncoder2d, DeltaDecoder2d, CoreCheckpoint2d);
+    }
+
+    #[cfg(feature = "f64-world")]
+    mod hybrid {
+        use super::*;
+        check_deltas!(
+            World2dF64,
+            DeltaEncoder2dF64,
+            DeltaDecoder2dF64,
+            CoreCheckpoint2dF64
+        );
+    }
 
     #[test]
     fn origin_shift_does_not_replay_on_receiver_and_teleports_expire() {
@@ -130,7 +368,7 @@ mod two {
 #[cfg(feature = "3d")]
 mod three {
     use super::*;
-    use baryx_3d::*;
+    use baryx::d3::*;
 
     fn rebase<P: WorldPos3>(delta: P) {
         let mut src = World3dCore::<P>::try_with_config(Vec3::ZERO, Default::default()).unwrap();

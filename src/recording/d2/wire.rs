@@ -20,6 +20,20 @@ pub(super) fn read_vec2(r: &mut BinaryReader<'_>) -> Result<Vec2, PhysicsError> 
     Ok(Vec2::new(r.finite_f32()?, r.finite_f32()?))
 }
 
+#[cfg(feature = "f64-world")]
+pub(super) fn write_dvec2(
+    w: &mut BinaryWriter<'_>,
+    v: baryx_2d::DVec2,
+) -> Result<(), PhysicsError> {
+    w.finite_f64(v.x)?;
+    w.finite_f64(v.y)
+}
+
+#[cfg(feature = "f64-world")]
+pub(super) fn read_dvec2(r: &mut BinaryReader<'_>) -> Result<baryx_2d::DVec2, PhysicsError> {
+    Ok(baryx_2d::DVec2::new(r.finite_f64()?, r.finite_f64()?))
+}
+
 pub(super) fn write_rot2(w: &mut BinaryWriter<'_>, q: Rot2) -> Result<(), PhysicsError> {
     w.finite_f32(q.cos)?;
     w.finite_f32(q.sin)

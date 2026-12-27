@@ -1,5 +1,32 @@
-mod commands;
 mod wire;
+
+// Keep two concrete enums so existing variant imports and unconstrained constructors
+// still work. Only absolute positions and the command magic depend on precision.
+mod commands {
+    use super::wire::{read_vec2 as read_point, write_vec2 as write_point};
+    use baryx_2d::{Transform2 as WorldTransform, Vec2 as WorldPoint, World2d as World};
+    const CMD2D_MAGIC: &[u8; 4] = b"BC2D";
+    include!("commands.rs");
+}
+
+#[cfg(feature = "f64-world")]
+mod commands_f64 {
+    use super::wire::{read_dvec2 as read_point, write_dvec2 as write_point};
+    use baryx_2d::{
+        DVec2 as WorldPoint, World2dF64 as World, WorldTransform2F64 as WorldTransform,
+    };
+    const CMD2D_MAGIC: &[u8; 4] = b"BD2D";
+    include!("commands.rs");
+}
+
+#[cfg(feature = "f64-world")]
+use commands_f64::run_commands_2d as run_commands_2d_f64;
+#[cfg(feature = "f64-world")]
+pub use commands_f64::{
+    RecordedCommand2d as RecordedCommand2dF64, apply_commands_2d as apply_commands_2d_f64,
+    apply_commands_2d_with_custom as apply_commands_2d_f64_with_custom,
+    decode_commands_2d as decode_commands_2d_f64, encode_commands_2d as encode_commands_2d_f64,
+};
 
 pub use commands::{
     RecordedCommand2d, apply_commands_2d, apply_commands_2d_with_custom, decode_commands_2d,
@@ -903,34 +930,80 @@ impl WorldRecorder2dF64 {
         note: Option<&str>,
     ) -> Result<(), PhysicsError> {
         let embed_keyframe = self.core.should_embed_keyframe();
-        self.record_inner(world, registry, note, embed_keyframe)
+        self.record_inner(world, registry, None, note, embed_keyframe)
     }
 
-    /// Appends the current [`World2dF64`] tick and unconditionally embeds a `BARYXWLD` keyframe.
+    /// Appends the current `World2dF64` tick together with the deterministic pre-step command
+    /// stream applied to reach this tick.
     ///
     /// # Errors
     ///
-    /// Returns validation, digest, or keyframe encoding errors.
-    pub fn record_keyframe(
+    /// Returns command-encoding, `note`, tick-monotonicity, digest, or keyframe-encoding errors.
+    pub fn record_frame_with_commands(
         &mut self,
         world: &World2dF64,
+        commands: &[RecordedCommand2dF64],
         note: Option<&str>,
     ) -> Result<(), PhysicsError> {
-        self.record_inner(world, &CustomConstraintRegistry2d::new(), note, true)
+        let embed_keyframe = self.core.should_embed_keyframe();
+        let encoded_cmds = if commands.is_empty() {
+            None
+        } else {
+            let mut buf = Vec::new();
+            encode_commands_2d_f64(commands, &mut buf)?;
+            Some(buf)
+        };
+        self.record_inner(
+            world,
+            &CustomConstraintRegistry2d::new(),
+            encoded_cmds,
+            note,
+            embed_keyframe,
+        )
     }
 
-    /// Advances `world` by `fixed_dt` and records the resulting frame atomically.
+    /// Advances the world without commands and records the resulting frame atomically.
     ///
     /// # Errors
     ///
-    /// Pre-validates `note` and tick monotonicity before mutating `world`, rolling `world` back
-    /// atomically if stepping or recording fails.
+    /// Returns validation, step or recording errors and rolls back on failure.
     pub fn step_and_record(
         &mut self,
         world: &mut World2dF64,
         note: Option<&str>,
     ) -> Result<(), PhysicsError> {
+        self.step_and_record_with_custom(world, &[], note, |_, _, _| Ok(()))
+    }
+
+    /// Applies the pre-step commands, steps and records, forwarding [`RecordedCommand2dF64::Custom`] commands to
+    /// `custom_handler`.
+    ///
+    /// Atomic: pre-validates `note`, command encoding, and tick monotonicity before mutating
+    /// `world`, and rolls `world` back to its prior snapshot if any apply, step, or record
+    /// operation fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns any validation, command-apply, `custom_handler`, stepping, or recording error
+    /// while leaving `world` restored to its pre-step snapshot.
+    pub fn step_and_record_with_custom<F>(
+        &mut self,
+        world: &mut World2dF64,
+        commands: &[RecordedCommand2dF64],
+        note: Option<&str>,
+        custom_handler: F,
+    ) -> Result<(), PhysicsError>
+    where
+        F: FnMut(&mut World2dF64, u32, &[u8]) -> Result<(), PhysicsError>,
+    {
         let note_owned = validate_note(note)?;
+        let encoded_cmds = if commands.is_empty() {
+            None
+        } else {
+            let mut buf = Vec::new();
+            encode_commands_2d_f64(commands, &mut buf)?;
+            Some(buf)
+        };
         let expected_tick = world
             .step_index()
             .checked_add(1)
@@ -940,33 +1013,55 @@ impl WorldRecorder2dF64 {
         let registry = CustomConstraintRegistry2d::new();
 
         world.try_sync_transaction(|world| {
+            run_commands_2d_f64(world, commands, custom_handler)?;
             world.step(dt, &InlineScheduler)?;
             let embed_keyframe = self.core.should_embed_keyframe();
-            self.record_inner_prevalidated(world, &registry, note_owned, embed_keyframe)
+            self.record_inner_prevalidated(
+                world,
+                &registry,
+                encoded_cmds,
+                note_owned,
+                embed_keyframe,
+            )
         })
+    }
+
+    /// Appends the current `World2dF64` tick and unconditionally embeds a `BARYXWLD` keyframe.
+    ///
+    /// # Errors
+    ///
+    /// Returns `note`, tick-monotonicity, digest, or keyframe-encoding errors.
+    pub fn record_keyframe(
+        &mut self,
+        world: &World2dF64,
+        note: Option<&str>,
+    ) -> Result<(), PhysicsError> {
+        self.record_inner(world, &CustomConstraintRegistry2d::new(), None, note, true)
     }
 
     fn record_inner(
         &mut self,
         world: &World2dF64,
         registry: &CustomConstraintRegistry2d,
+        commands: Option<Vec<u8>>,
         note: Option<&str>,
         embed_keyframe: bool,
     ) -> Result<(), PhysicsError> {
         let note = validate_note(note)?;
-        self.record_inner_prevalidated(world, registry, note, embed_keyframe)
+        self.record_inner_prevalidated(world, registry, commands, note, embed_keyframe)
     }
 
     fn record_inner_prevalidated(
         &mut self,
         world: &World2dF64,
         registry: &CustomConstraintRegistry2d,
+        commands: Option<Vec<u8>>,
         note: Option<String>,
         embed_keyframe: bool,
     ) -> Result<(), PhysicsError> {
         self.core.record_frame_prevalidated(
             world.step_index(),
-            None,
+            commands,
             note,
             embed_keyframe,
             || world.canonical_digest(DigestMode::ExactInternal),
@@ -1264,6 +1359,30 @@ impl<'a> WorldReplayer2dF64<'a> {
         self.restore_frame_with_registry(index, world, &CustomConstraintRegistry2d::new())
     }
 
+    /// Like [`Self::restore_frame`], forwarding [`RecordedCommand2dF64::Custom`] payloads to
+    /// `custom_handler`.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::restore_frame`], plus any error returned by `custom_handler`.
+    pub fn restore_frame_with_custom_handler<H>(
+        &self,
+        index: usize,
+        world: &mut World2dF64,
+        mut custom_handler: H,
+    ) -> Result<u64, PhysicsError>
+    where
+        H: FnMut(&mut World2dF64, u32, &[u8]) -> Result<(), PhysicsError>,
+    {
+        self.restore_inner(
+            index,
+            world,
+            &CustomConstraintRegistry2d::new(),
+            &mut custom_handler,
+            |w, _next_tick, dt| w.step(dt, &InlineScheduler),
+        )
+    }
+
     /// Atomically restores `world` to recorded frame `index` using an explicit
     /// [`CustomConstraintRegistry2d`].
     ///
@@ -1320,6 +1439,21 @@ impl<'a> WorldReplayer2dF64<'a> {
     where
         F: FnMut(&mut World2dF64, u64, f32) -> Result<(), PhysicsError>,
     {
+        self.restore_inner(index, world, registry, &mut |_, _, _| Ok(()), stepper)
+    }
+
+    fn restore_inner<H, F>(
+        &self,
+        index: usize,
+        world: &mut World2dF64,
+        registry: &CustomConstraintRegistry2d,
+        custom_handler: &mut H,
+        stepper: F,
+    ) -> Result<u64, PhysicsError>
+    where
+        H: FnMut(&mut World2dF64, u32, &[u8]) -> Result<(), PhysicsError>,
+        F: FnMut(&mut World2dF64, u64, f32) -> Result<(), PhysicsError>,
+    {
         replay_to_frame(
             &self.storage,
             self.limits,
@@ -1331,7 +1465,10 @@ impl<'a> WorldReplayer2dF64<'a> {
             },
             World2dF64::step_index,
             |w| w.canonical_digest(DigestMode::ExactInternal),
-            |_w, _cmd_bytes| Err(PhysicsError::BinarySchema),
+            |w, cmd_bytes| {
+                let cmds = decode_commands_2d_f64(cmd_bytes)?;
+                run_commands_2d_f64(w, &cmds, &mut *custom_handler)
+            },
             stepper,
         )
     }
@@ -1446,4 +1583,105 @@ pub fn diff_recordings_2d_f64_with_worlds_and_registry(
         note_a,
         note_b,
     }))
+}
+
+#[cfg(all(test, feature = "f64-world"))]
+mod tests {
+    use super::*;
+    use RecordedCommand2dF64 as Command;
+    use baryx_2d::{BodyDesc2d, DVec2, Rot2, Vec2, WorldTransform2F64};
+
+    #[test]
+    fn recorder_and_replayer_2d_f64_command_stream_and_custom_handler_roundtrip() {
+        let dt = 1. / 60.;
+        let origin = DVec2::new(100_000_000., -100_000_000.);
+        let mut world =
+            World2dF64::try_with_origin(origin, Vec2::ZERO, Default::default()).unwrap();
+        let body_id = world
+            .create_body_f64(origin, BodyDesc2d::default())
+            .unwrap();
+        let mut recorder = WorldRecorder2dF64::try_new(dt, "commands")
+            .unwrap()
+            .with_keyframe_interval(8);
+        recorder.record_keyframe(&world, None).unwrap();
+
+        let transform = WorldTransform2F64 {
+            p: origin + DVec2::new(0.125, -0.25),
+            q: Rot2::IDENTITY,
+        };
+        let first = [
+            Command::SetTransform { body_id, transform },
+            Command::ApplyImpulseAtPoint {
+                body_id,
+                impulse: Vec2::Y,
+                point: origin + DVec2::new(0.625, -0.25),
+            },
+        ];
+        let mut encoded = Vec::new();
+        encode_commands_2d_f64(&first, &mut encoded).unwrap();
+        assert_eq!(decode_commands_2d_f64(&encoded).unwrap(), first);
+        assert_eq!(
+            decode_commands_2d(&encoded),
+            Err(PhysicsError::BinaryMalformed)
+        );
+        apply_commands_2d_f64(&mut world, &first).unwrap();
+        assert_eq!(world.body_transform_f64(body_id).unwrap().p, transform.p);
+        world.step_default(dt).unwrap();
+        recorder
+            .record_frame_with_commands(&world, &first, None)
+            .unwrap();
+        let digest = |w: &World2dF64| w.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let after_first = digest(&world);
+
+        let second = [
+            Command::SetVelocity {
+                body_id,
+                linear: Vec2::X,
+                angular: 0.,
+            },
+            Command::Custom {
+                tag: 7,
+                payload: alloc::vec![3, 5],
+            },
+        ];
+        let handler = |w: &mut World2dF64, tag: u32, payload: &[u8]| {
+            assert_eq!(tag, 7);
+            assert_eq!(payload, &[3, 5]);
+            w.apply_impulse(body_id, Vec2::Y * f32::from(payload[0]))
+        };
+        assert_eq!(
+            recorder.step_and_record_with_custom(&mut world, &second, None, |_, _, _| Err(
+                PhysicsError::InvalidParameter
+            )),
+            Err(PhysicsError::InvalidParameter)
+        );
+        assert_eq!(digest(&world), after_first);
+        assert_eq!(recorder.frame_count(), 2);
+        recorder
+            .step_and_record_with_custom(&mut world, &second, Some("impulse"), handler)
+            .unwrap();
+        recorder.step_and_record(&mut world, None).unwrap();
+        let bytes = recorder.to_bytes().unwrap();
+        let replay = WorldReplayer2dF64::from_bytes(&bytes).unwrap();
+        assert!(replay.frame(3).unwrap().world_state.is_none());
+        assert_eq!(
+            decode_commands_2d_f64(replay.frame(2).unwrap().commands.unwrap()).unwrap(),
+            second
+        );
+        let mut dst = World2dF64::new();
+        assert_eq!(replay.restore_frame(1, &mut dst).unwrap(), 1);
+        assert_eq!(digest(&dst), after_first);
+        assert_eq!(
+            replay.restore_frame(3, &mut dst),
+            Err(PhysicsError::BinaryChecksum)
+        );
+        assert_eq!(digest(&dst), after_first);
+        assert_eq!(
+            replay
+                .restore_frame_with_custom_handler(3, &mut dst, handler)
+                .unwrap(),
+            3
+        );
+        assert_eq!(digest(&dst), digest(&world));
+    }
 }

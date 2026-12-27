@@ -4,18 +4,14 @@ use super::super::{
     read_opt_f32, write_body_id, write_bool, write_joint_id, write_opt_f32,
 };
 use super::wire::{
-    read_body_desc_2d, read_joint_desc_2d, read_rot2, read_shape_desc_2d, read_tf2, read_vec2,
-    write_body_desc_2d, write_joint_desc_2d, write_rot2, write_shape_desc_2d, write_tf2,
-    write_vec2,
+    read_body_desc_2d, read_joint_desc_2d, read_rot2, read_shape_desc_2d, read_vec2,
+    write_body_desc_2d, write_joint_desc_2d, write_rot2, write_shape_desc_2d, write_vec2,
 };
 use alloc::vec::Vec;
-use baryx_2d::{
-    BodyDesc2d, BodyId, BreakableJointDesc2d, JointId, Rot2, ShapeDesc2d, Transform2, Vec2, World2d,
-};
+use baryx_2d::{BodyDesc2d, BodyId, BreakableJointDesc2d, JointId, Rot2, ShapeDesc2d, Vec2};
 use baryx_foundation::binary::{BinaryReader, BinaryWriter};
 use baryx_foundation::error::PhysicsError;
 
-const CMD2D_MAGIC: &[u8; 4] = b"BC2D";
 const CMD2D_VERSION: u8 = 1;
 
 /// Deterministic 2D host mutation command recorded per simulation tick in `BARYXREC` v1.
@@ -23,7 +19,7 @@ const CMD2D_VERSION: u8 = 1;
 pub enum RecordedCommand2d {
     /// Create a rigid body and immediately attach zero or more shapes in order.
     CreateBody {
-        /// Body descriptor.
+        /// Body descriptor. Its position is relative to the current world origin.
         desc: BodyDesc2d,
         /// Attached shape descriptors (applied in deterministic slice order).
         shapes: Vec<ShapeDesc2d>,
@@ -45,14 +41,14 @@ pub enum RecordedCommand2d {
         /// Target body handle.
         body_id: BodyId,
         /// New world transform.
-        transform: Transform2,
+        transform: WorldTransform,
     },
     /// Prescribe the next kinematic target pose.
     SetKinematicTarget {
         /// Target kinematic body handle.
         body_id: BodyId,
         /// Target position.
-        position: Vec2,
+        position: WorldPoint,
         /// Target orientation.
         rotation: Rot2,
     },
@@ -98,7 +94,7 @@ pub enum RecordedCommand2d {
         /// Linear impulse in N·s.
         impulse: Vec2,
         /// Application point in world coordinates.
-        point: Vec2,
+        point: WorldPoint,
     },
     /// Add a scalar torque for one tick.
     ApplyTorque {
@@ -187,7 +183,8 @@ pub fn encode_commands_2d(
                 RecordedCommand2d::SetTransform { body_id, transform } => {
                     w.u8(3)?;
                     write_body_id(&mut w, *body_id)?;
-                    write_tf2(&mut w, *transform)?;
+                    write_point(&mut w, transform.p)?;
+                    write_rot2(&mut w, transform.q)?;
                 }
                 RecordedCommand2d::SetKinematicTarget {
                     body_id,
@@ -196,7 +193,7 @@ pub fn encode_commands_2d(
                 } => {
                     w.u8(4)?;
                     write_body_id(&mut w, *body_id)?;
-                    write_vec2(&mut w, *position)?;
+                    write_point(&mut w, *position)?;
                     write_rot2(&mut w, *rotation)?;
                 }
                 RecordedCommand2d::SetVelocity {
@@ -236,7 +233,7 @@ pub fn encode_commands_2d(
                     w.u8(10)?;
                     write_body_id(&mut w, *body_id)?;
                     write_vec2(&mut w, *impulse)?;
-                    write_vec2(&mut w, *point)?;
+                    write_point(&mut w, *point)?;
                 }
                 RecordedCommand2d::ApplyTorque { body_id, torque } => {
                     w.u8(11)?;
@@ -338,11 +335,14 @@ pub fn decode_commands_2d(bytes: &[u8]) -> Result<Vec<RecordedCommand2d>, Physic
             },
             3 => RecordedCommand2d::SetTransform {
                 body_id: read_body_id(&mut r)?,
-                transform: read_tf2(&mut r)?,
+                transform: WorldTransform {
+                    p: read_point(&mut r)?,
+                    q: read_rot2(&mut r)?,
+                },
             },
             4 => RecordedCommand2d::SetKinematicTarget {
                 body_id: read_body_id(&mut r)?,
-                position: read_vec2(&mut r)?,
+                position: read_point(&mut r)?,
                 rotation: read_rot2(&mut r)?,
             },
             5 => RecordedCommand2d::SetVelocity {
@@ -368,7 +368,7 @@ pub fn decode_commands_2d(bytes: &[u8]) -> Result<Vec<RecordedCommand2d>, Physic
             10 => RecordedCommand2d::ApplyImpulseAtPoint {
                 body_id: read_body_id(&mut r)?,
                 impulse: read_vec2(&mut r)?,
-                point: read_vec2(&mut r)?,
+                point: read_point(&mut r)?,
             },
             11 => RecordedCommand2d::ApplyTorque {
                 body_id: read_body_id(&mut r)?,
@@ -415,7 +415,7 @@ pub fn decode_commands_2d(bytes: &[u8]) -> Result<Vec<RecordedCommand2d>, Physic
 /// Returns the first world mutation error encountered and atomically rolls `world` back to its
 /// prior snapshot.
 pub fn apply_commands_2d(
-    world: &mut World2d,
+    world: &mut World,
     commands: &[RecordedCommand2d],
 ) -> Result<(), PhysicsError> {
     apply_commands_2d_with_custom(world, commands, |_, _, _| Ok(()))
@@ -432,12 +432,12 @@ pub fn apply_commands_2d(
 /// Returns the first error raised by any world mutation or `custom_handler`, leaving `world`
 /// rolled back bit-for-bit to its pre-batch snapshot.
 pub fn apply_commands_2d_with_custom<F>(
-    world: &mut World2d,
+    world: &mut World,
     commands: &[RecordedCommand2d],
     custom_handler: F,
 ) -> Result<(), PhysicsError>
 where
-    F: FnMut(&mut World2d, u32, &[u8]) -> Result<(), PhysicsError>,
+    F: FnMut(&mut World, u32, &[u8]) -> Result<(), PhysicsError>,
 {
     if commands.is_empty() {
         return Ok(());
@@ -447,9 +447,9 @@ where
 
 // The caller owns the transaction for the whole batch, recording step or seek.
 pub(super) fn run_commands_2d(
-    world: &mut World2d,
+    world: &mut World,
     commands: &[RecordedCommand2d],
-    mut custom_handler: impl FnMut(&mut World2d, u32, &[u8]) -> Result<(), PhysicsError>,
+    mut custom_handler: impl FnMut(&mut World, u32, &[u8]) -> Result<(), PhysicsError>,
 ) -> Result<(), PhysicsError> {
     for cmd in commands {
         match cmd {

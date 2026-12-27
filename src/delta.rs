@@ -8,7 +8,7 @@
 //! limits before mutating the target world and roll back atomically on any apply error.
 //! Every update for a sleeping dynamic body reasserts sleep after the writes, including
 //! motion sampled across a wake/sleep cycle whose events have already expired.
-//! Hosts mirror enable/disable transitions separately. Disabled 3D bodies participate in pose
+//! Hosts mirror enable/disable transitions separately. Disabled bodies participate in pose
 //! updates only. Mounted static chunks are host-owned and excluded even from removal tracking.
 
 pub use baryx_foundation::binary::delta::{
@@ -66,6 +66,7 @@ mod d2_delta {
         lin_vel: Vec2,
         ang_vel: f32,
         awake: bool,
+        pose_only: bool,
     }
 
     #[inline]
@@ -87,6 +88,132 @@ mod d2_delta {
     #[inline]
     fn vec2_bits_eq(a: Vec2, b: Vec2) -> bool {
         f32_bits_eq(a.x, b.x) && f32_bits_eq(a.y, b.y)
+    }
+
+    // The foundation decoder returns fresh Vecs. For caller-owned storage, keep the
+    // header, authentication and limits in foundation and decode the v1 payload in place.
+    fn decode_into(
+        bytes: &[u8],
+        limits: DeltaLimits,
+        frame: &mut DeltaFrame2d,
+    ) -> Result<(), PhysicsError> {
+        use baryx_foundation::binary::{BinaryReader, delta::checked_quantize_dyadic_i64};
+        use baryx_foundation::quant::dequantize_dyadic_i64;
+
+        fn signed(r: &mut BinaryReader<'_>) -> Result<i64, PhysicsError> {
+            let mut value = 0_u64;
+            for shift in (0..=63).step_by(7) {
+                let byte = r.u8()?;
+                // Minimal ULEB128, with at most one bit in the tenth byte.
+                if (shift > 0 && byte == 0) || (shift == 63 && byte > 1) {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                value |= u64::from(byte & 0x7f) << shift;
+                if byte & 0x80 == 0 {
+                    return Ok(((value >> 1) as i64) ^ -((value & 1) as i64));
+                }
+            }
+            Err(PhysicsError::BinaryMalformed)
+        }
+
+        let (header, payload) = decode_delta_header(bytes, limits)?;
+        if !matches!(
+            header.world_kind,
+            WorldKind::World2d | WorldKind::World2dF64
+        ) || header.quant.quat_precision != QuatPrecision::Bits32
+        {
+            return Err(PhysicsError::BinarySchema);
+        }
+        let velocity = |r: &mut BinaryReader<'_>| {
+            let q = signed(r)?;
+            let bits = header.quant.velocity_frac_bits;
+            let v = dequantize_dyadic_i64(q, u32::from(bits)) as f32;
+            if checked_quantize_dyadic_i64(f64::from(v), bits) != Ok(q) {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            Ok(if v == 0.0 { 0.0 } else { v })
+        };
+        let read_id = |r: &mut BinaryReader<'_>| -> Result<BodyId, PhysicsError> {
+            let raw = r.u64()?;
+            Ok(BodyId::from_raw((raw >> 32) as u32, raw as u32))
+        };
+        let mut r = BinaryReader::new(payload);
+        frame.bodies.clear();
+        frame.removed_bodies.clear();
+        frame
+            .bodies
+            .try_reserve(header.body_count as usize)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        frame
+            .removed_bodies
+            .try_reserve(header.removed_count as usize)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        for _ in 0..header.body_count {
+            let body_id = read_id(&mut r)?;
+            if frame.bodies.last().is_some_and(|b| b.body_id >= body_id) {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            let flags = r.u8()?;
+            let position = match flags & 0x03 {
+                0 => None,
+                1 => Some(DeltaPosition2d::Absolute([
+                    signed(&mut r)?,
+                    signed(&mut r)?,
+                ])),
+                3 => Some(DeltaPosition2d::Relative([
+                    signed(&mut r)?,
+                    signed(&mut r)?,
+                ])),
+                _ => return Err(PhysicsError::BinaryMalformed),
+            };
+            let rotation = if flags & 0x04 != 0 {
+                Some(unpack_rot2_u16(r.u16()?))
+            } else {
+                None
+            };
+            let linear_velocity = if flags & 0x08 != 0 {
+                Some(Vec2::new(velocity(&mut r)?, velocity(&mut r)?))
+            } else {
+                None
+            };
+            let angular_velocity = if flags & 0x10 != 0 {
+                Some(velocity(&mut r)?)
+            } else {
+                None
+            };
+            frame.bodies.push(BodyDelta2d {
+                body_id,
+                position,
+                rotation,
+                linear_velocity,
+                angular_velocity,
+                flags: BodyDeltaFlags {
+                    went_to_sleep: flags & 0x20 != 0,
+                    woke_up: flags & 0x40 != 0,
+                    teleported: flags & 0x80 != 0,
+                },
+            });
+        }
+        for _ in 0..header.removed_count {
+            let id = read_id(&mut r)?;
+            if frame.removed_bodies.last().is_some_and(|&prev| prev >= id)
+                || frame
+                    .bodies
+                    .binary_search_by_key(&id, |b| b.body_id)
+                    .is_ok()
+            {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            frame.removed_bodies.push(id);
+        }
+        if r.remaining() != 0 {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        frame.world_kind = header.world_kind;
+        frame.quant = header.quant;
+        frame.base_tick = header.base_tick;
+        frame.target_tick = header.target_tick;
+        Ok(())
     }
 
     /// Stateful incremental `BARYXDLT` v1 encoder for [`World2d`].
@@ -159,8 +286,9 @@ mod d2_delta {
         pub fn sync_baseline(&mut self, world: &World2d) {
             self.baseline.clear();
             world.visit_bodies(|id, tf| {
-                let is_static = world.body_type(id) == Some(BodyType::Static);
-                let (lin_vel, ang_vel) = if is_static {
+                let pose_only = world.body_type(id) == Some(BodyType::Static)
+                    || world.is_body_enabled(id) != Some(true);
+                let (lin_vel, ang_vel) = if pose_only {
                     (Vec2::ZERO, 0.0)
                 } else {
                     let (lv, av) = world.body_velocity(id).unwrap_or((Vec2::ZERO, 0.0));
@@ -178,6 +306,7 @@ mod d2_delta {
                         lin_vel,
                         ang_vel,
                         awake,
+                        pose_only,
                     },
                 );
             });
@@ -210,10 +339,10 @@ mod d2_delta {
                 target_tick
             };
 
-            let mut moved_flags: BTreeMap<BodyId, (bool, bool)> = BTreeMap::new();
+            let mut moved_flags: BTreeMap<BodyId, (bool, bool, bool)> = BTreeMap::new();
             if !self.initialized || target_tick > self.last_tick {
                 for m in world.moved_bodies() {
-                    moved_flags.insert(m.body_id, (m.fell_asleep, m.teleported));
+                    moved_flags.insert(m.body_id, (m.fell_asleep, m.woke_up, m.teleported));
                 }
             }
 
@@ -241,10 +370,10 @@ mod d2_delta {
                 let (lin_vel, ang_vel) = world.body_velocity(id).unwrap_or((Vec2::ZERO, 0.0));
                 let awake = world.is_body_awake(id).unwrap_or(false);
                 let body_type = world.body_type(id);
-                let is_static = body_type == Some(BodyType::Static);
-                let is_dynamic =
-                    body_type == Some(BodyType::Dynamic) && world.is_body_enabled(id) == Some(true);
-                let (q_lin, q_ang) = if is_static {
+                let pose_only =
+                    body_type == Some(BodyType::Static) || world.is_body_enabled(id) != Some(true);
+                let is_dynamic = body_type == Some(BodyType::Dynamic) && !pose_only;
+                let (q_lin, q_ang) = if pose_only {
                     (Vec2::ZERO, 0.0)
                 } else {
                     (
@@ -255,8 +384,8 @@ mod d2_delta {
                         )?,
                     )
                 };
-                let (moved_sleep, teleported) =
-                    moved_flags.get(&id).copied().unwrap_or((false, false));
+                let (moved_sleep, moved_wake, teleported) =
+                    moved_flags.get(&id).copied().unwrap_or_default();
 
                 match self.baseline.get(&id).copied() {
                     None => {
@@ -269,11 +398,11 @@ mod d2_delta {
                             body_id: id,
                             position: Some(qpos),
                             rotation: Some(tf.q),
-                            linear_velocity: (!is_static).then_some(q_lin),
-                            angular_velocity: (!is_static).then_some(q_ang),
+                            linear_velocity: (!pose_only).then_some(q_lin),
+                            angular_velocity: (!pose_only).then_some(q_ang),
                             flags: BodyDeltaFlags {
                                 went_to_sleep,
-                                woke_up: false,
+                                woke_up: is_dynamic && awake && moved_wake,
                                 teleported,
                             },
                         };
@@ -286,11 +415,12 @@ mod d2_delta {
                                 lin_vel: q_lin,
                                 ang_vel: q_ang,
                                 awake,
+                                pose_only,
                             },
                         );
                     }
                     Some(prev) => {
-                        let woke_up = is_dynamic && awake && !prev.awake;
+                        let woke_up = is_dynamic && awake && (moved_wake || !prev.awake);
                         let pos_delta = DeltaPosition2d::relative_dvec2(
                             prev.pos,
                             pos_d,
@@ -298,8 +428,10 @@ mod d2_delta {
                         )?;
                         let pos_changed = !matches!(pos_delta, DeltaPosition2d::Relative([0, 0]));
                         let rot_changed = rot_bits != prev.rot_bits;
-                        let lin_changed = !is_static && !vec2_bits_eq(q_lin, prev.lin_vel);
-                        let ang_changed = !is_static && !f32_bits_eq(q_ang, prev.ang_vel);
+                        let lin_changed =
+                            !pose_only && (prev.pose_only || !vec2_bits_eq(q_lin, prev.lin_vel));
+                        let ang_changed =
+                            !pose_only && (prev.pose_only || !f32_bits_eq(q_ang, prev.ang_vel));
                         let went_to_sleep = is_dynamic && !awake;
                         let sleep_event = went_to_sleep && (prev.awake || moved_sleep);
                         let changed = pos_changed || rot_changed || lin_changed || ang_changed;
@@ -333,6 +465,17 @@ mod d2_delta {
                                     lin_vel: if lin_changed { q_lin } else { prev.lin_vel },
                                     ang_vel: if ang_changed { q_ang } else { prev.ang_vel },
                                     awake,
+                                    pose_only,
+                                },
+                            );
+                        } else if pose_only && !prev.pose_only {
+                            // A silent disable still requires both velocities on reactivation.
+                            next_baseline.insert(
+                                id,
+                                Baseline2d {
+                                    pose_only,
+                                    awake,
+                                    ..prev
                                 },
                             );
                         }
@@ -418,15 +561,60 @@ mod d2_delta {
             world: &mut World2d,
             bytes: &[u8],
         ) -> Result<DeltaFrame2d, PhysicsError> {
+            self.apply_delta_with_checkpoint(world, bytes, &mut Default::default())
+        }
+
+        /// Authenticates and applies a packet with a reusable core checkpoint.
+        /// Nonempty packets allocate the returned frame's owned vectors during decoding.
+        /// Use [Self::apply_delta_with_checkpoint_into] to reuse those vectors across packets.
+        ///
+        /// # Errors
+        ///
+        /// Same as [Self::apply_delta].
+        pub fn apply_delta_with_checkpoint(
+            &self,
+            world: &mut World2d,
+            bytes: &[u8],
+            checkpoint: &mut baryx_2d::CoreCheckpoint2d,
+        ) -> Result<DeltaFrame2d, PhysicsError> {
             let frame = decode_delta_2d(bytes, self.limits)?;
+            self.apply_frame_with_checkpoint(world, &frame, checkpoint)?;
+            Ok(frame)
+        }
+
+        /// Authenticates and applies a packet, reusing both the checkpoint and the decoded
+        /// frame's buffers. Pass the result of [Self::apply_delta_with_checkpoint] as
+        /// scratch on subsequent ticks. Stable-size pose and velocity updates need no heap
+        /// allocations after warmup. The contents of the frame are unspecified on error.
+        ///
+        /// # Errors
+        ///
+        /// Same as [Self::apply_delta].
+        pub fn apply_delta_with_checkpoint_into(
+            &self,
+            world: &mut World2d,
+            bytes: &[u8],
+            checkpoint: &mut baryx_2d::CoreCheckpoint2d,
+            frame: &mut DeltaFrame2d,
+        ) -> Result<(), PhysicsError> {
+            decode_into(bytes, self.limits, frame)?;
+            self.apply_frame_with_checkpoint(world, frame, checkpoint)
+        }
+
+        fn apply_frame_with_checkpoint(
+            &self,
+            world: &mut World2d,
+            frame: &DeltaFrame2d,
+            checkpoint: &mut baryx_2d::CoreCheckpoint2d,
+        ) -> Result<(), PhysicsError> {
             if frame.world_kind != WorldKind::World2d {
                 return Err(PhysicsError::BinarySchema);
             }
             if frame.bodies.is_empty() && frame.removed_bodies.is_empty() {
-                return Ok(frame);
+                return Ok(());
             }
 
-            world.try_sync_transaction(|world| -> Result<(), PhysicsError> {
+            world.try_core_transaction(checkpoint, |world| {
                 for &id in &frame.removed_bodies {
                     if world.body_transform(id).is_some() {
                         world.destroy_body(id)?;
@@ -459,6 +647,7 @@ mod d2_delta {
                     }
                     if (b.linear_velocity.is_some() || b.angular_velocity.is_some())
                         && world.body_type(b.body_id) != Some(BodyType::Static)
+                        && world.is_body_enabled(b.body_id) == Some(true)
                     {
                         let (cur_lin, cur_ang) =
                             world.body_velocity(b.body_id).unwrap_or((Vec2::ZERO, 0.0));
@@ -486,8 +675,7 @@ mod d2_delta {
                 }
 
                 Ok(())
-            })?;
-            Ok(frame)
+            })
         }
     }
 
@@ -547,8 +735,9 @@ mod d2_delta {
             self.baseline.clear();
             world.inner().visit_bodies(|id, _| {
                 if let Some(tf) = world.body_transform_f64(id) {
-                    let is_static = world.inner().body_type(id) == Some(BodyType::Static);
-                    let (lin_vel, ang_vel) = if is_static {
+                    let pose_only = world.body_type(id) == Some(BodyType::Static)
+                        || world.is_body_enabled(id) != Some(true);
+                    let (lin_vel, ang_vel) = if pose_only {
                         (Vec2::ZERO, 0.0)
                     } else {
                         let (lv, av) = world.inner().body_velocity(id).unwrap_or((Vec2::ZERO, 0.0));
@@ -566,6 +755,7 @@ mod d2_delta {
                             lin_vel,
                             ang_vel,
                             awake,
+                            pose_only,
                         },
                     );
                 }
@@ -596,10 +786,10 @@ mod d2_delta {
                 target_tick
             };
 
-            let mut moved_flags: BTreeMap<BodyId, (bool, bool)> = BTreeMap::new();
+            let mut moved_flags: BTreeMap<BodyId, (bool, bool, bool)> = BTreeMap::new();
             if !self.initialized || target_tick > self.last_tick {
                 for m in world.moved_bodies_f64() {
-                    moved_flags.insert(m.body_id, (m.fell_asleep, m.teleported));
+                    moved_flags.insert(m.body_id, (m.fell_asleep, m.woke_up, m.teleported));
                 }
             }
 
@@ -628,11 +818,11 @@ mod d2_delta {
                 let (lin_vel, ang_vel) =
                     world.inner().body_velocity(id).unwrap_or((Vec2::ZERO, 0.0));
                 let awake = world.inner().is_body_awake(id).unwrap_or(false);
-                let body_type = world.inner().body_type(id);
-                let is_static = body_type == Some(BodyType::Static);
-                let is_dynamic =
-                    body_type == Some(BodyType::Dynamic) && world.is_body_enabled(id) == Some(true);
-                let (q_lin, q_ang) = if is_static {
+                let body_type = world.body_type(id);
+                let pose_only =
+                    body_type == Some(BodyType::Static) || world.is_body_enabled(id) != Some(true);
+                let is_dynamic = body_type == Some(BodyType::Dynamic) && !pose_only;
+                let (q_lin, q_ang) = if pose_only {
                     (Vec2::ZERO, 0.0)
                 } else {
                     (
@@ -643,8 +833,8 @@ mod d2_delta {
                         )?,
                     )
                 };
-                let (moved_sleep, teleported) =
-                    moved_flags.get(&id).copied().unwrap_or((false, false));
+                let (moved_sleep, moved_wake, teleported) =
+                    moved_flags.get(&id).copied().unwrap_or_default();
 
                 match self.baseline.get(&id).copied() {
                     None => {
@@ -657,11 +847,11 @@ mod d2_delta {
                             body_id: id,
                             position: Some(qpos),
                             rotation: Some(tf.q),
-                            linear_velocity: (!is_static).then_some(q_lin),
-                            angular_velocity: (!is_static).then_some(q_ang),
+                            linear_velocity: (!pose_only).then_some(q_lin),
+                            angular_velocity: (!pose_only).then_some(q_ang),
                             flags: BodyDeltaFlags {
                                 went_to_sleep,
-                                woke_up: false,
+                                woke_up: is_dynamic && awake && moved_wake,
                                 teleported,
                             },
                         });
@@ -673,11 +863,12 @@ mod d2_delta {
                                 lin_vel: q_lin,
                                 ang_vel: q_ang,
                                 awake,
+                                pose_only,
                             },
                         );
                     }
                     Some(prev) => {
-                        let woke_up = is_dynamic && awake && !prev.awake;
+                        let woke_up = is_dynamic && awake && (moved_wake || !prev.awake);
                         let pos_delta = DeltaPosition2d::relative_dvec2(
                             prev.pos,
                             tf.p,
@@ -685,8 +876,10 @@ mod d2_delta {
                         )?;
                         let pos_changed = !matches!(pos_delta, DeltaPosition2d::Relative([0, 0]));
                         let rot_changed = rot_bits != prev.rot_bits;
-                        let lin_changed = !is_static && !vec2_bits_eq(q_lin, prev.lin_vel);
-                        let ang_changed = !is_static && !f32_bits_eq(q_ang, prev.ang_vel);
+                        let lin_changed =
+                            !pose_only && (prev.pose_only || !vec2_bits_eq(q_lin, prev.lin_vel));
+                        let ang_changed =
+                            !pose_only && (prev.pose_only || !f32_bits_eq(q_ang, prev.ang_vel));
                         let went_to_sleep = is_dynamic && !awake;
                         let sleep_event = went_to_sleep && (prev.awake || moved_sleep);
                         let changed = pos_changed || rot_changed || lin_changed || ang_changed;
@@ -716,6 +909,17 @@ mod d2_delta {
                                     lin_vel: if lin_changed { q_lin } else { prev.lin_vel },
                                     ang_vel: if ang_changed { q_ang } else { prev.ang_vel },
                                     awake,
+                                    pose_only,
+                                },
+                            );
+                        } else if pose_only && !prev.pose_only {
+                            // A silent disable still requires both velocities on reactivation.
+                            next_baseline.insert(
+                                id,
+                                Baseline2d {
+                                    pose_only,
+                                    awake,
+                                    ..prev
                                 },
                             );
                         }
@@ -799,15 +1003,60 @@ mod d2_delta {
             world: &mut baryx_2d::World2dF64,
             bytes: &[u8],
         ) -> Result<DeltaFrame2d, PhysicsError> {
+            self.apply_delta_with_checkpoint(world, bytes, &mut Default::default())
+        }
+
+        /// Authenticates and applies a packet with a reusable core checkpoint.
+        /// Nonempty packets allocate the returned frame's owned vectors during decoding.
+        /// Use [Self::apply_delta_with_checkpoint_into] to reuse those vectors across packets.
+        ///
+        /// # Errors
+        ///
+        /// Same as [Self::apply_delta].
+        pub fn apply_delta_with_checkpoint(
+            &self,
+            world: &mut baryx_2d::World2dF64,
+            bytes: &[u8],
+            checkpoint: &mut baryx_2d::CoreCheckpoint2dF64,
+        ) -> Result<DeltaFrame2dF64, PhysicsError> {
             let frame = decode_delta_2d(bytes, self.limits)?;
+            self.apply_frame_with_checkpoint(world, &frame, checkpoint)?;
+            Ok(frame)
+        }
+
+        /// Authenticates and applies a packet, reusing both the checkpoint and the decoded
+        /// frame's buffers. Pass the result of [Self::apply_delta_with_checkpoint] as
+        /// scratch on subsequent ticks. Stable-size pose and velocity updates need no heap
+        /// allocations after warmup. The contents of the frame are unspecified on error.
+        ///
+        /// # Errors
+        ///
+        /// Same as [Self::apply_delta].
+        pub fn apply_delta_with_checkpoint_into(
+            &self,
+            world: &mut baryx_2d::World2dF64,
+            bytes: &[u8],
+            checkpoint: &mut baryx_2d::CoreCheckpoint2dF64,
+            frame: &mut DeltaFrame2dF64,
+        ) -> Result<(), PhysicsError> {
+            decode_into(bytes, self.limits, frame)?;
+            self.apply_frame_with_checkpoint(world, frame, checkpoint)
+        }
+
+        fn apply_frame_with_checkpoint(
+            &self,
+            world: &mut baryx_2d::World2dF64,
+            frame: &DeltaFrame2dF64,
+            checkpoint: &mut baryx_2d::CoreCheckpoint2dF64,
+        ) -> Result<(), PhysicsError> {
             if frame.world_kind != WorldKind::World2dF64 {
                 return Err(PhysicsError::BinarySchema);
             }
             if frame.bodies.is_empty() && frame.removed_bodies.is_empty() {
-                return Ok(frame);
+                return Ok(());
             }
 
-            world.try_sync_transaction(|world| -> Result<(), PhysicsError> {
+            world.try_core_transaction(checkpoint, |world| {
                 for &id in &frame.removed_bodies {
                     if world.body_transform_f64(id).is_some() {
                         world.destroy_body(id)?;
@@ -837,7 +1086,8 @@ mod d2_delta {
                         )?;
                     }
                     if (b.linear_velocity.is_some() || b.angular_velocity.is_some())
-                        && world.inner().body_type(b.body_id) != Some(BodyType::Static)
+                        && world.body_type(b.body_id) != Some(BodyType::Static)
+                        && world.is_body_enabled(b.body_id) == Some(true)
                     {
                         let (cur_lin, cur_ang) = world
                             .inner()
@@ -865,8 +1115,7 @@ mod d2_delta {
                     }
                 }
                 Ok(())
-            })?;
-            Ok(frame)
+            })
         }
     }
 }
@@ -875,6 +1124,10 @@ mod d2_delta {
 pub use d2_delta::{DeltaDecoder2d, DeltaEncoder2d};
 #[cfg(all(feature = "2d", feature = "f64-world"))]
 pub use d2_delta::{DeltaDecoder2dF64, DeltaEncoder2dF64};
+
+/// Hybrid 2D frames share the same wire representation and carry the world kind explicitly.
+#[cfg(all(feature = "2d", feature = "f64-world"))]
+pub type DeltaFrame2dF64 = DeltaFrame2d;
 
 #[cfg(feature = "3d")]
 mod d3_delta {
@@ -1444,7 +1697,3 @@ mod d3_delta {
 pub use d3_delta::{DeltaDecoder3d, DeltaDecoder3dCore, DeltaEncoder3d, DeltaEncoder3dCore};
 #[cfg(all(feature = "3d", feature = "f64-world"))]
 pub use d3_delta::{DeltaDecoder3dF64, DeltaEncoder3dF64};
-
-#[cfg(all(test, any(feature = "2d", feature = "3d")))]
-#[path = "../tests/delta_and_live/wave5a_delta.rs"]
-mod wave5a_delta;

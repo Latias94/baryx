@@ -662,9 +662,11 @@ pub use d2::{
 };
 #[cfg(all(feature = "2d", feature = "f64-world"))]
 pub use d2::{
-    RecordingDiffReport2dF64, WorldRecorder2dF64, WorldReplayer2dF64, diff_recordings_2d_f64,
-    diff_recordings_2d_f64_with_limits, diff_recordings_2d_f64_with_registry,
-    diff_recordings_2d_f64_with_worlds, diff_recordings_2d_f64_with_worlds_and_registry,
+    RecordedCommand2dF64, RecordingDiffReport2dF64, WorldRecorder2dF64, WorldReplayer2dF64,
+    apply_commands_2d_f64, apply_commands_2d_f64_with_custom, decode_commands_2d_f64,
+    diff_recordings_2d_f64, diff_recordings_2d_f64_with_limits,
+    diff_recordings_2d_f64_with_registry, diff_recordings_2d_f64_with_worlds,
+    diff_recordings_2d_f64_with_worlds_and_registry, encode_commands_2d_f64,
 };
 
 /// 3D offline recording, command-stream replay, and dual-peer diffing helpers.
@@ -677,14 +679,17 @@ pub use d3::{
     RecordedCommand3d, RecordingDiffReport3d, WorldRecorder3d, WorldRecorder3dCore,
     WorldReplayer3d, WorldReplayer3dCore, apply_commands_3d, apply_commands_3d_with_custom,
     capture_step_profile_3d, decode_commands_3d, diff_recordings_3d,
-    diff_recordings_3d_with_limits, diff_recordings_3d_with_worlds, encode_commands_3d,
+    diff_recordings_3d_with_limits, diff_recordings_3d_with_registry,
+    diff_recordings_3d_with_worlds, diff_recordings_3d_with_worlds_and_registry,
+    encode_commands_3d,
 };
 #[cfg(all(feature = "3d", feature = "f64-world"))]
 pub use d3::{
     RecordedCommand3dF64, RecordingDiffReport3dF64, WorldRecorder3dF64, WorldReplayer3dF64,
     apply_commands_3d_f64, apply_commands_3d_f64_with_custom, decode_commands_3d_f64,
-    diff_recordings_3d_f64, diff_recordings_3d_f64_with_limits, diff_recordings_3d_f64_with_worlds,
-    encode_commands_3d_f64,
+    diff_recordings_3d_f64, diff_recordings_3d_f64_with_limits,
+    diff_recordings_3d_f64_with_registry, diff_recordings_3d_f64_with_worlds,
+    diff_recordings_3d_f64_with_worlds_and_registry, encode_commands_3d_f64,
 };
 #[cfg(all(feature = "3d", feature = "std"))]
 pub use d3::{StreamingWorldRecorder3d, StreamingWorldRecorder3dCore};
