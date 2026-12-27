@@ -50,6 +50,7 @@ fn read_body(r: &mut BinaryReader<'_>) -> Result<BodyData2d, PhysicsError> {
         angular_damping: r.finite_f32()?,
         gravity_scale: r.finite_f32()?,
         sleep_time: r.finite_f32()?,
+        sleep_drift: [Vec2::ZERO; 2],
         awake: read_bool(r)?,
         disabled: read_bool(r)?,
         island_root: r.u32()?,

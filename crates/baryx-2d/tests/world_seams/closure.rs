@@ -727,7 +727,7 @@ fn dirty_queries_ignore_reused_leaves() {
     let fresh = w.attach_shape(a, shape).unwrap();
     assert_eq!(s.index, fresh.index);
     assert_ne!(s, fresh);
-    assert!(w.query_view().is_err());
+    assert_eq!(w.query_view().unwrap().shape_owner(fresh), Some(a));
     let f = QueryFilter2d::ALL;
     let mut ids = vec![];
     for x in [0., 8.] {

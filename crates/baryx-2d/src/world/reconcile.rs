@@ -173,6 +173,7 @@ impl World2d {
         let old_transform = self.bodies[i].transform;
         let b = &mut self.bodies[i];
         if moved {
+            b.reset_sleep();
             b.transform = Transform2 { p: pose.p, q };
             b.world_center = center;
             if b.awake {
@@ -193,6 +194,9 @@ impl World2d {
             if needs_wake {
                 self.wake_body_internal(i);
             }
+        }
+        if moved {
+            self.publish_body(i);
         }
         Ok(ReconcileOutcome::SoftReconciled)
     }
@@ -287,7 +291,6 @@ impl World2d {
                 let oj = o.body_id.index as usize;
                 if !o.alive
                     || oj == bi
-                    || (s.is_sensor && o.is_sensor)
                     || !s.filter.matches(o.filter)
                     || self.ignored.contains(id, o.body_id)
                 {
@@ -331,15 +334,9 @@ impl World2d {
                     m.point_count > 0 && m.points().iter().any(|p| p.separation <= slop)
                 }
             };
-            if self.static_bvh_dirty || self.sleeping_bvh_dirty {
-                for other in 0..self.shapes.len() {
-                    if test_other(other as u32) {
-                        return true;
-                    }
-                }
-            } else {
+            {
                 let mut hit = false;
-                self.static_bvh.query_aabb_with(
+                self.static_bvh.committed().query_aabb_with(
                     query_aabb,
                     s.filter,
                     self.config.simd_mode,
@@ -352,7 +349,7 @@ impl World2d {
                 if hit {
                     return true;
                 }
-                self.sleeping_bvh.query_aabb_with(
+                self.sleeping_bvh.committed().query_aabb_with(
                     query_aabb,
                     s.filter,
                     self.config.simd_mode,

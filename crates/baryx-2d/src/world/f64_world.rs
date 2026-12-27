@@ -545,6 +545,7 @@ impl World2dF64 {
             }
         }
         self.origin = new_origin;
+        self.inner.refresh_all_proxies();
         self.inner.static_bvh_dirty = true;
         self.inner.sleeping_bvh_dirty = true;
         self.inner.awake_bvh_dirty = true;
@@ -552,7 +553,7 @@ impl World2dF64 {
         Ok(())
     }
 
-    /// Rebuilds dirty query BVHs before calling [`Self::cast_ray_f64`].
+    /// Start an explicit query epoch before calling [`Self::cast_ray_f64`].
     #[inline]
     pub fn sync_queries(&mut self) -> Result<QueryView2d<'_, Self>, PhysicsError> {
         self.inner.sync_queries()?;
@@ -675,11 +676,7 @@ impl World2dF64 {
             world_origin.x - self.origin.x,
             world_origin.y - self.origin.y,
         );
-        if self.inner.static_bvh_dirty
-            || self.inner.sleeping_bvh_dirty
-            || self.inner.awake_bvh_dirty
-            || !local_origin.is_finite()
-        {
+        if !local_origin.is_finite() {
             for i in 0..self.inner.shapes.len() {
                 if let Some(t) = test(i as u32, limit)
                     && t < limit
@@ -695,7 +692,7 @@ impl World2dF64 {
                 &self.inner.awake_bvh,
             ] {
                 let mut tree_limit = limit;
-                tree.cast_ray_slab(
+                tree.committed().cast_ray_slab(
                     local_origin,
                     dir,
                     limit,

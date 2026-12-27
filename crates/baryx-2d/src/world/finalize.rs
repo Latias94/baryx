@@ -66,6 +66,7 @@ impl World2d {
                 b.torque = 0.0;
                 b.awake = false;
                 b.quarantined = true;
+                b.reset_sleep();
                 if let Some(gen_val) = self.body_ids.generation_of(body_idx) {
                     self.events.quarantined.push(QuarantineEvent {
                         body_id: BodyId::from_raw(body_idx, gen_val),
@@ -84,14 +85,19 @@ impl World2d {
             let allow_sleep = self.config.enable_sleeping
                 && self.dense[idx] != u32::MAX
                 && (slot.flags() & body_flags::ENABLE_SLEEP) != 0;
-            if allow_sleep && resting(b, delta_pos, delta_rot) && {
-                let flags = self.sleep_flags[self.islands.island_root(self.dense[idx]) as usize];
-                !flags.driven
-                    && (flags.supported
-                        || self.gravity == Vec2::ZERO
-                        || b.gravity_scale == 0.
-                        || b.inv_mass == 0.)
-            } {
+            if allow_sleep
+                && resting(b, delta_pos, delta_rot)
+                && b.within_sleep_window(delta_pos, &self.config, dt)
+                && {
+                    let flags =
+                        self.sleep_flags[self.islands.island_root(self.dense[idx]) as usize];
+                    !flags.driven
+                        && (flags.supported
+                            || self.gravity == Vec2::ZERO
+                            || b.gravity_scale == 0.
+                            || b.inv_mass == 0.)
+                }
+            {
                 b.sleep_time = min_f32(b.sleep_time + dt, f32::MAX);
                 if b.sleep_time >= self.config.sleep_time_threshold {
                     // All eligibility bits were reset before the solve. Registering
@@ -101,7 +107,7 @@ impl World2d {
                     any_eligible = true;
                 }
             } else {
-                b.sleep_time = 0.0;
+                b.reset_sleep();
             }
         }
 
@@ -173,6 +179,7 @@ impl World2d {
                 b.ang_vel = 0.0;
                 b.awake = false;
                 b.quarantined = true;
+                b.reset_sleep();
                 b.teleported = false;
                 b.woke_up = false;
                 if let Some(gen_val) = self.body_ids.generation_of(idx as u32) {
@@ -268,7 +275,7 @@ impl World2d {
                 b.awake = false;
                 b.lin_vel = Vec2::ZERO;
                 b.ang_vel = 0.0;
-                b.sleep_time = 0.0;
+                b.reset_sleep();
             }
             if let Some(gen_val) = self.body_ids.generation_of(body_idx) {
                 self.moved_bodies.push(BodyMoveRecord2d {
@@ -308,17 +315,30 @@ impl World2d {
         if self.sleeping_bvh_dirty || !self.events.quarantined.is_empty() {
             self.active.retain(|&i| self.bodies[i].awake);
         }
-        if self.sleeping_bvh_dirty && self.active.is_empty() && self.sleeping_bvh.leaf_count() == 0
-        {
-            // A whole-world sleep can reuse the old awake tree's allocation.
-            core::mem::swap(&mut self.sleeping_bvh, &mut self.awake_bvh);
+        if self.sleeping_bvh_dirty {
+            for j in 0..self.moved_bodies.len() {
+                let m = &self.moved_bodies[j];
+                if m.fell_asleep {
+                    self.stage_body(m.body_id.index as usize);
+                }
+            }
+            self.publish_edits();
         }
-        if self.sleeping_bvh_dirty || self.sleeping_bvh.leaf_count() != 0 {
+        self.publish_quarantined();
+        if self.sleeping_bvh_dirty || self.sleeping_bvh.committed().leaf_count() != 0 {
             self.park_contacts();
         }
         Ok(())
     }
 
+    pub(super) fn publish_quarantined(&mut self) {
+        if !self.events.quarantined.is_empty() {
+            for i in 0..self.events.quarantined.len() {
+                self.stage_body(self.events.quarantined[i].body_id.index as usize);
+            }
+            self.publish_edits();
+        }
+    }
     pub(super) fn emit_step_events(&mut self) {
         // The scratch table holds the previous sorted frame after the narrowphase swap.
         // Walk both tables once, after promotion and quarantine are final.

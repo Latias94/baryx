@@ -121,11 +121,14 @@ impl World2d {
         }
 
         let mut cursor = body.first_shape;
-        let sensors_only = (0..count).all(|_| {
+        let mut sensors_only = true;
+        for _ in 0..count {
+            self.stage_shape(cursor);
             let s = &self.shapes[cursor as usize];
             cursor = s.next_body_shape;
-            s.is_sensor
-        });
+            sensors_only &= s.is_sensor;
+        }
+        self.publish_edits();
         if sensors_only {
             if body_type == BodyType::Static {
                 self.static_bvh_dirty = true;

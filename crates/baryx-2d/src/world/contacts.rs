@@ -1,92 +1,219 @@
-//! 2D broadphase tree rebuild, pair filtering, material mixing, and narrowphase contact updates.
-
+//! Incremental proxy publication, persistent overlaps and narrowphase contact updates.
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layer {
+    Static,
+    Sleeping,
+    Awake,
+}
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ShapeProxy {
+    layer: Layer,
+    handle: DynamicProxyId,
+    sensor: bool,
+}
+
 impl World2d {
-    pub(super) fn rebuild_broadphase(&mut self) {
-        self.epoch = self.epoch.wrapping_add(1);
-        self.epoch_kind = QueryEpoch2d::Committed;
-        let spec_pad = Vec2::splat(max_f32(
+    fn manager(&mut self, layer: Layer) -> &mut DynamicBvh4_2d {
+        match layer {
+            Layer::Static => &mut self.static_bvh,
+            Layer::Sleeping => &mut self.sleeping_bvh,
+            Layer::Awake => &mut self.awake_bvh,
+        }
+    }
+
+    fn leaf(&mut self, id: u32) -> Option<(Layer, Bvh4Leaf2d, bool)> {
+        let s = self.shapes.get_mut(id as usize)?;
+        if !s.alive {
+            return None;
+        }
+        let i = s.body_id.index as usize;
+        let b = &self.bodies[i];
+        if b.disabled || b.quarantined || !s.filter.matches(CollisionFilter::ALL) {
+            return None;
+        }
+        let layer = if b.awake {
+            Layer::Awake
+        } else if self.body_slots.get(i)?.body_type() == BodyType::Static {
+            Layer::Static
+        } else {
+            Layer::Sleeping
+        };
+        let a = s
+            .shape
+            .compute_aabb(compose_transform_2d(b.transform, s.local_transform));
+        s.aabb = a;
+        if !a.min.is_finite() || !a.max.is_finite() {
+            return None;
+        }
+        let pad = Vec2::splat(max_f32(
             self.config.speculative_distance,
             self.config.linear_slop,
         ));
+        let bounds = Aabb2::new(
+            (a.min - pad).max(Vec2::splat(-f32::MAX)),
+            (a.max + pad).min(Vec2::splat(f32::MAX)),
+        );
+        Some((
+            layer,
+            Bvh4Leaf2d {
+                bounds,
+                leaf_id: id,
+                tie_key: id.into(),
+                filter: s.filter,
+            },
+            s.is_sensor,
+        ))
+    }
 
-        self.pairs_dirty |=
-            self.static_bvh_dirty || self.sleeping_bvh_dirty || self.awake_bvh_dirty;
-        if self.static_bvh_dirty {
-            self.static_leaves_scratch.clear();
-            for s_idx in 0..self.shapes.len() {
-                let s = &mut self.shapes[s_idx];
-                if !s.alive {
-                    continue;
-                }
-                let b_idx = s.body_id.index as usize;
-                let Some(slot) = self.body_slots.get(b_idx) else {
-                    continue;
-                };
-                if !slot.is_alive()
-                    || slot.body_type() != BodyType::Static
-                    || self.bodies[b_idx].disabled
-                    || self.bodies[b_idx].quarantined
-                {
-                    continue;
-                }
-                let w_tf = compose_transform_2d(self.bodies[b_idx].transform, s.local_transform);
-                let aabb = s.shape.compute_aabb(w_tf);
-                s.aabb = aabb;
-                self.static_leaves_scratch.push(Bvh4Leaf2d {
-                    bounds: Aabb2::new(aabb.min - spec_pad, aabb.max + spec_pad),
-                    leaf_id: s_idx as u32,
-                    tie_key: s_idx as u64,
-                    filter: s.filter,
-                });
-            }
-            self.static_bvh
-                .rebuild_sah_with_scratch(&self.static_leaves_scratch, &mut self.bvh_scratch);
-            self.static_bvh_dirty = false;
+    // Dense leaf indices change on removal. Only the manager-local proxy survives.
+    pub(super) fn stage_shape(&mut self, id: u32) {
+        let i = id as usize;
+        if self.shape_proxies.len() <= i {
+            self.shape_proxies.resize(i + 1, None);
+            self.moved_mask.resize(i + 1, false);
         }
+        let next = self.leaf(id);
+        let old = self.shape_proxies[i];
+        if old.is_none() && next.is_none() {
+            return;
+        }
+        if let (Some(p), Some((layer, leaf, sensor))) = (old, next)
+            && p.layer == layer
+            && p.sensor == sensor
+            && self
+                .manager(layer)
+                .proxy(p.handle)
+                .is_some_and(|v| v.filter == leaf.filter)
+        {
+            if self.manager(layer).update_leaf(p.handle, leaf.bounds) == Ok(false) {
+                return;
+            }
+        } else {
+            if let Some(p) = old {
+                self.manager(p.layer).remove_leaf(p.handle);
+                self.inactive_sensors -= usize::from(p.sensor && p.layer != Layer::Awake);
+            }
+            self.shape_proxies[i] = None;
+            if let Some((layer, leaf, sensor)) = next {
+                // Validated finite bounds and the world's stricter dense-slot limit
+                // satisfy the foundation insertion preconditions.
+                if let Ok(handle) = self.manager(layer).insert_leaf(leaf) {
+                    self.shape_proxies[i] = Some(ShapeProxy {
+                        layer,
+                        handle,
+                        sensor,
+                    });
+                    self.inactive_sensors += usize::from(sensor && layer != Layer::Awake);
+                }
+            }
+        }
+        if !self.moved_mask[i] {
+            self.moved_mask[i] = true;
+            self.changed_shapes.push(id);
+        }
+    }
 
-        if self.sleeping_bvh_dirty {
-            self.static_leaves_scratch.clear();
-            for (i, b) in self.bodies.iter().enumerate() {
-                if !b.awake
-                    && !b.disabled
-                    && !b.quarantined
-                    && self
-                        .body_slots
-                        .get(i)
-                        .is_some_and(|s| s.is_alive() && s.body_type() == BodyType::Dynamic)
-                {
-                    activity::append_shapes(
-                        b,
-                        &mut self.shapes,
-                        spec_pad,
-                        &mut self.static_leaves_scratch,
-                    );
-                }
-            }
-            self.sleeping_bvh
-                .rebuild_sah_with_scratch(&self.static_leaves_scratch, &mut self.bvh_scratch);
-            self.sleeping_bvh_dirty = false;
+    pub(super) fn stage_body(&mut self, i: usize) {
+        let mut cursor = self.bodies[i].first_shape;
+        while let Some(s) = self.shapes.get(cursor as usize) {
+            let id = cursor;
+            cursor = s.next_body_shape;
+            self.stage_shape(id);
         }
+    }
+    pub(super) fn publish_edits(&mut self) {
+        self.static_bvh.commit_sparse_updates();
+        self.sleeping_bvh.commit_sparse_updates();
+        self.awake_bvh.commit_sparse_updates();
+    }
+    pub(super) fn publish_body(&mut self, i: usize) {
+        self.stage_body(i);
+        self.publish_edits();
+    }
+    pub(super) fn refresh_all_proxies(&mut self) {
+        for i in 0..self.shape_proxies.len().max(self.shapes.len()) {
+            self.stage_shape(i as u32);
+        }
+        self.publish_edits();
+    }
+    pub(super) fn update_awake_bounds(&mut self) {
+        for i in 0..self.active.len() {
+            self.stage_body(self.active[i]);
+        }
+        // Allow foundation's cost watchdog on motion-only frames.
+        self.awake_bvh.commit_updates(1.0);
+    }
+    pub(super) fn commit_query_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.epoch_kind = QueryEpoch2d::Committed;
         if self.awake_bvh_dirty {
-            self.awake_leaves_scratch.clear();
             self.removals.invalidate();
             self.active.sort_unstable();
-            for &i in &self.active {
-                let b = &self.bodies[i];
-                if b.awake && !b.quarantined {
-                    activity::append_shapes(
-                        b,
-                        &mut self.shapes,
-                        spec_pad + Vec2::splat(self.config.speculative_distance),
-                        &mut self.awake_leaves_scratch,
-                    );
+        }
+        self.static_bvh_dirty = false;
+        self.sleeping_bvh_dirty = false;
+        self.awake_bvh_dirty = false;
+    }
+
+    // One persistent sorted table covers awake pairs and inactive sensor overlaps.
+    // Changes invalidate both endpoints before slot reuse. Exact AABB filtering and
+    // policy callbacks still run every tick, even inside an unchanged fat proxy.
+    pub(super) fn refresh_pairs(&mut self) {
+        if self.changed_shapes.is_empty() {
+            return;
+        }
+        let mask = &self.moved_mask;
+        self.pair_cache
+            .retain(|&(a, b)| !mask[a as usize] && !mask[b as usize]);
+        for &id in &self.changed_shapes {
+            let Some(p) = self.shape_proxies[id as usize] else {
+                continue;
+            };
+            let tree = match p.layer {
+                Layer::Awake => &self.awake_bvh,
+                Layer::Static => &self.static_bvh,
+                Layer::Sleeping => &self.sleeping_bvh,
+            };
+            let Some(proxy) = tree.proxy(p.handle) else {
+                continue;
+            };
+            for (other_tree, layer) in [
+                (&self.awake_bvh, Layer::Awake),
+                (&self.static_bvh, Layer::Static),
+                (&self.sleeping_bvh, Layer::Sleeping),
+            ] {
+                let inactive = layer != Layer::Awake && p.layer != Layer::Awake;
+                // A static fixture cannot visit a static trigger. Two triggers
+                // still form a single symmetric pair, even when both are fixed.
+                let both_static = layer == Layer::Static && p.layer == Layer::Static;
+                if both_static && !p.sensor {
+                    continue;
                 }
+                if inactive && self.inactive_sensors == 0 {
+                    continue;
+                }
+                other_tree.committed().query_aabb_with(
+                    proxy.fat_aabb,
+                    proxy.filter,
+                    self.config.simd_mode,
+                    |other| {
+                        if (mask[other as usize] && other <= id)
+                            || (inactive
+                                && (!p.sensor || both_static)
+                                && !self.shapes[other as usize].is_sensor)
+                        {
+                            return;
+                        }
+                        self.pair_cache.push((id.min(other), id.max(other)));
+                    },
+                );
             }
-            self.awake_bvh
-                .rebuild_sah_with_scratch(&self.awake_leaves_scratch, &mut self.bvh_scratch);
-            self.awake_bvh_dirty = false;
+        }
+        self.pair_cache.sort_unstable();
+        for id in self.changed_shapes.drain(..) {
+            self.moved_mask[id as usize] = false;
         }
     }
 
@@ -230,9 +357,6 @@ impl World2d {
     ) -> Option<ContactRecord2d> {
         let sa = &self.shapes[key.shape_a as usize];
         let sb = &self.shapes[key.shape_b as usize];
-        if sa.is_sensor && sb.is_sensor {
-            return None;
-        }
         let (sid_a, sid_b) = self.allowed_pair(key, filter)?;
         let ba_idx = sa.body_id.index as usize;
         let bb_idx = sb.body_id.index as usize;
@@ -271,7 +395,7 @@ impl World2d {
         if manifold.point_count == 0 {
             return None;
         }
-        if !is_sensor && self.static_bvh.leaf_count() > 1 {
+        if !is_sensor && self.static_bvh.committed().leaf_count() > 1 {
             let (moving, tm, tile, ts, m) = if self.body_type(sa.body_id) == Some(BodyType::Static)
             {
                 (key.shape_b, tf_b, key.shape_a, tf_a, manifold.flip())

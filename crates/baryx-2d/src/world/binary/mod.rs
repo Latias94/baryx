@@ -46,11 +46,62 @@ const CONSTRAINTS: u32 = u32::from_le_bytes(*b"CNST");
 const ISLANDS: u32 = u32::from_le_bytes(*b"ISLS");
 const OUTPUTS: u32 = u32::from_le_bytes(*b"OUTP");
 const CUSTOM: u32 = u32::from_le_bytes(*b"CUST");
+const SLEEP_DRIFT: u32 = u32::from_le_bytes(*b"SLP2");
 const SUBSTEP_H: u32 = u32::from_le_bytes(*b"HST2");
 
 #[inline]
 fn canon_substep_h(h: f32) -> f32 {
     if h == 0.0 { 0.0 } else { h }
+}
+
+// Omit zero windows to preserve the v1 byte stream and digest of legacy frames.
+fn encode_sleep_drift(
+    world: &World2d,
+    out: &mut Vec<u8>,
+    bytes: &mut Vec<u8>,
+) -> Result<(), PhysicsError> {
+    bytes.clear();
+    let mut w = BinaryWriter::new(bytes);
+    for (i, b) in world.bodies.iter().enumerate() {
+        if b.sleep_drift != [Vec2::ZERO; 2] {
+            w.u32(i as u32)?;
+            write_vec2(&mut w, b.sleep_drift[0])?;
+            write_vec2(&mut w, b.sleep_drift[1])?;
+        }
+    }
+    if !bytes.is_empty() {
+        append_section(out, SLEEP_DRIFT, 1, bytes)?;
+    }
+    Ok(())
+}
+fn decode_sleep_drift(bytes: &[u8], world: &mut World2d) -> Result<(), PhysicsError> {
+    let mut r = BinaryReader::new(bytes);
+    let mut next = 0;
+    if bytes.is_empty() {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    while r.remaining() != 0 {
+        let i = r.u32()? as usize;
+        let drift = [read_vec2(&mut r)?, read_vec2(&mut r)?];
+        let b = world
+            .bodies
+            .get_mut(i)
+            .ok_or(PhysicsError::BinaryMalformed)?;
+        if i < next
+            || !b.awake
+            || b.sleep_time <= 0.
+            || drift == [Vec2::ZERO; 2]
+            || !world
+                .body_slots
+                .get(i)
+                .is_some_and(|s| s.is_alive() && s.body_type() == BodyType::Dynamic)
+        {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        b.sleep_drift = drift;
+        next = i + 1;
+    }
+    Ok(())
 }
 
 fn encode_substep_h(world: &World2d, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
@@ -429,7 +480,7 @@ fn decode_into(
     for j in &mut world.joints {
         j.last_h = world.prev_substep_h;
     }
-    let mut stage = 0u8; // 0 = before JCP2, 1 = after JCP2, 2 = after CUST, 3 = after HST2
+    let mut stage = 0u8; // 0 = before JCP2, 1 = after JCP2, 2 = after CUST, 3 = after HST2, 4 = after SLP2
     while sections.remaining() != 0 {
         let (tag, body) = any_section(&mut sections, &budget)?;
         if tag == additions::TAG && stage < 1 {
@@ -441,6 +492,9 @@ fn decode_into(
         } else if tag == SUBSTEP_H && stage < 3 {
             decode_substep_h(body, &mut world)?;
             stage = 3;
+        } else if tag == SLEEP_DRIFT && stage < 4 {
+            decode_sleep_drift(body, &mut world)?;
+            stage = 4;
         } else {
             return Err(PhysicsError::BinaryMalformed);
         }
@@ -485,7 +539,8 @@ fn restore_topology(
     world.sleeping_bvh_dirty = true;
     // Rebuild sorts active slots. Preserve the submitted order of pending edits.
     let unsorted = (!world.active.is_sorted()).then(|| world.active.clone());
-    world.rebuild_broadphase();
+    world.refresh_all_proxies();
+    world.commit_query_epoch();
     if let Some(active) = unsorted {
         world.active = active;
         world.awake_bvh_dirty = true;
@@ -561,6 +616,7 @@ fn encode_all(
         append_section(&mut payload, CUSTOM, 1, &section)?;
     }
     encode_substep_h(w, &mut payload)?;
+    encode_sleep_drift(w, &mut payload, &mut section)?;
     encode_frame(
         out,
         if origin.is_some() {

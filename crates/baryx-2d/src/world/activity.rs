@@ -1,47 +1,48 @@
 //! Active slot indices, sleeping components and contact migration.
 use super::*;
 
-pub(super) fn append_shapes(
-    b: &BodyData2d,
-    shapes: &mut [ShapeRecord2d],
-    pad: Vec2,
-    out: &mut Vec<Bvh4Leaf2d>,
-) {
-    let mut id = b.first_shape;
-    while let Some(s) = shapes.get_mut(id as usize) {
-        // A closed bilateral mask cannot participate in any pair, sweep or
-        // scene query. Keep the fixture (including its mass) on the body.
-        if b.awake && !s.filter.matches(CollisionFilter::ALL) {
-            id = s.next_body_shape;
-            continue;
-        }
-        let tf = compose_transform_2d(b.transform, s.local_transform);
-        let aabb = s.shape.compute_aabb(tf);
-        s.aabb = aabb;
-        out.push(Bvh4Leaf2d {
-            bounds: Aabb2::new(aabb.min - pad, aabb.max + pad),
-            leaf_id: id,
-            tie_key: id as u64,
-            filter: s.filter,
-        });
-        id = s.next_body_shape;
-    }
+// Sensor transitions remain live regardless of either body's sleep state.
+fn live_contact(c: &ContactRecord2d, bodies: &[BodyData2d]) -> bool {
+    c.is_sensor || bodies[c.body_a.index as usize].awake || bodies[c.body_b.index as usize].awake
 }
 
-// Static trigger pairs stay in the live table even if the visitor is parked.
-fn live_contact(
-    c: &ContactRecord2d,
-    bodies: &[BodyData2d],
-    slots: &PagedCowVec<BodySlot, 256>,
-) -> bool {
-    bodies[c.body_a.index as usize].awake
-        || bodies[c.body_b.index as usize].awake
-        || (c.is_sensor
-            && [c.body_a, c.body_b].iter().any(|id| {
-                slots
-                    .get(id.index as usize)
-                    .is_some_and(|s| s.body_type() == BodyType::Static)
-            }))
+impl BodyData2d {
+    pub(super) fn reset_sleep(&mut self) {
+        self.sleep_time = 0.;
+        self.sleep_drift = [Vec2::ZERO; 2];
+    }
+
+    // Fixed-center spheres at the COM and two orthogonal radius endpoints.
+    // Integrate relative displacements so a floating-origin shift cannot move the
+    // window, and a large world coordinate cannot swallow small solver deltas.
+    pub(super) fn within_sleep_window(
+        &mut self,
+        delta: Vec2,
+        config: &SolverConfig,
+        dt: f32,
+    ) -> bool {
+        let radius = max_f32(config.linear_slop, 1.0e-5);
+        let q = self.transform.q;
+        let start = self.prev_transform.q;
+        // Suppress solver jitter only at the start of a window. Even if every
+        // sample is suppressed, their total travel is at most a quarter radius.
+        let jitter = 0.25 * radius * (dt / max_f32(dt, config.sleep_time_threshold));
+        if self.sleep_drift == [Vec2::ZERO; 2]
+            && q == start
+            && delta.length_squared() <= jitter * jitter
+        {
+            return true;
+        }
+        let center = (self.sleep_drift[0] + delta).flush_subnormal();
+        let axis = (self.sleep_drift[1] + Vec2::new(q.cos - start.cos, q.sin - start.sin))
+            .flush_subnormal();
+        self.sleep_drift = [center, axis];
+        let dx = axis * self.max_extent;
+        let dy = Vec2::new(-dx.y, dx.x);
+        [center, center + dx, center + dy]
+            .into_iter()
+            .all(|d| d.is_finite() && d.length_squared() <= radius * radius)
+    }
 }
 
 impl World2d {
@@ -100,7 +101,7 @@ impl World2d {
         self.undo.save_parked(&self.sleeping_contacts);
         let len = self.contacts.len();
         self.sleeping_contacts.retain(|c| {
-            if live_contact(c, &self.bodies, &self.body_slots) {
+            if live_contact(c, &self.bodies) {
                 self.contacts.push(*c);
                 false
             } else {
@@ -115,7 +116,7 @@ impl World2d {
         self.compact_contacts();
         let len = self.sleeping_contacts.len();
         self.contacts.retain(|c| {
-            if live_contact(c, &self.bodies, &self.body_slots) {
+            if live_contact(c, &self.bodies) {
                 true
             } else {
                 self.undo.save_parked(&self.sleeping_contacts);
@@ -181,48 +182,17 @@ impl World2d {
         if !area.min.is_finite() || !area.max.is_finite() {
             return;
         }
-        if !self.sleeping_bvh_dirty {
-            if self.sleeping_bvh.leaf_count() == 0 {
-                return;
-            }
-            let mut queue = core::mem::take(&mut self.wake_queue);
-            self.sleeping_bvh.query_aabb_with(
-                area,
-                CollisionFilter::ALL,
-                self.config.simd_mode,
-                |other| {
-                    let other = &self.shapes[other as usize];
-                    if !other.is_sensor {
-                        queue.push(other.body_id.index as usize);
-                    }
-                },
-            );
-            self.wake_queue = queue;
-        } else {
-            for (bi, b) in self.bodies.iter().enumerate() {
-                if b.awake
-                    || b.disabled
-                    || b.quarantined
-                    || !self
-                        .body_slots
-                        .get(bi)
-                        .is_some_and(|s| s.is_alive() && s.body_type() == BodyType::Dynamic)
-                {
-                    continue;
+        self.sleeping_bvh.committed().query_aabb_with(
+            area,
+            CollisionFilter::ALL,
+            self.config.simd_mode,
+            |other| {
+                let other = &self.shapes[other as usize];
+                if !other.is_sensor {
+                    self.wake_queue.push(other.body_id.index as usize);
                 }
-                let mut sid = b.first_shape;
-                while let Some(s) = self.shapes.get(sid as usize) {
-                    if s.alive && !s.is_sensor {
-                        let tf = compose_transform_2d(b.transform, s.local_transform);
-                        if s.shape.compute_aabb(tf).intersects(area) {
-                            self.wake_queue.push(bi);
-                            break;
-                        }
-                    }
-                    sid = s.next_body_shape;
-                }
-            }
-        }
+            },
+        );
         self.flush_wakes();
     }
 
@@ -231,7 +201,7 @@ impl World2d {
     pub(super) fn check_static_edits(&mut self, filter: &dyn PureParallelContactFilter) {
         self.changed_statics.sort_unstable();
         self.changed_statics.dedup();
-        if self.sleeping_bvh.leaf_count() == 0 {
+        if self.sleeping_bvh.committed().leaf_count() == 0 {
             return;
         }
         for &i in &self.changed_statics {
@@ -239,7 +209,7 @@ impl World2d {
             let mut id = body.first_shape;
             while let Some(s) = self.shapes.get(id as usize) {
                 let mut queue = core::mem::take(&mut self.wake_queue);
-                self.sleeping_bvh.query_aabb_with(
+                self.sleeping_bvh.committed().query_aabb_with(
                     s.aabb,
                     s.filter,
                     self.config.simd_mode,
@@ -271,131 +241,8 @@ impl World2d {
         }
         self.flush_wakes();
     }
-    pub(super) fn update_awake_bounds(&mut self) {
-        let spec_pad = Vec2::splat(max_f32(
-            self.config.speculative_distance,
-            self.config.linear_slop,
-        ));
-        let fat_pad = spec_pad + Vec2::splat(self.config.speculative_distance);
-        self.moved_awake_shapes.clear();
-        for leaf in &mut self.awake_leaves_scratch {
-            let s = &mut self.shapes[leaf.leaf_id as usize];
-            let b = &self.bodies[s.body_id.index as usize];
-            let tf = compose_transform_2d(b.transform, s.local_transform);
-            let bounds = s.shape.compute_aabb(tf);
-            s.aabb = bounds;
-            let lo = bounds.min - spec_pad;
-            let hi = bounds.max + spec_pad;
-            if !(leaf.bounds.min.x <= lo.x
-                && leaf.bounds.min.y <= lo.y
-                && leaf.bounds.max.x >= hi.x
-                && leaf.bounds.max.y >= hi.y)
-            {
-                let new_fat = Aabb2::new(bounds.min - fat_pad, bounds.max + fat_pad);
-                leaf.bounds = new_fat;
-                if self.awake_bvh.refit_leaf(leaf.leaf_id, new_fat) {
-                    self.moved_awake_shapes.push(leaf.leaf_id);
-                } else {
-                    self.awake_bvh_dirty = true;
-                }
-            }
-        }
-        if self.awake_bvh_dirty || self.moved_awake_shapes.is_empty() {
-            return;
-        }
-        if self.awake_bvh.needs_rebalance()
-            || self.moved_awake_shapes.len() * 4 > self.awake_leaves_scratch.len().max(16)
-        {
-            self.awake_bvh_dirty = true;
-            return;
-        }
-        if !self.pairs_dirty {
-            if self.moved_mask.len() < self.shapes.len() {
-                self.moved_mask.resize(self.shapes.len(), false);
-            }
-            for &id in &self.moved_awake_shapes {
-                self.moved_mask[id as usize] = true;
-            }
-            let mask = &self.moved_mask;
-            self.pair_cache
-                .retain(|&(a, b)| !mask[a as usize] && !mask[b as usize]);
-
-            let mut pairs = core::mem::take(&mut self.pair_cache);
-            for &id in &self.moved_awake_shapes {
-                let Some(fat) = self.awake_bvh.leaf_bounds(id) else {
-                    continue;
-                };
-                let filter = self.shapes[id as usize].filter;
-                let moved_mask = &self.moved_mask;
-                self.awake_bvh
-                    .query_aabb_with(fat, filter, self.config.simd_mode, |other| {
-                        if other == id || (moved_mask[other as usize] && other < id) {
-                            return;
-                        }
-                        pairs.push(if id < other { (id, other) } else { (other, id) });
-                    });
-                self.sleeping_bvh
-                    .query_aabb_with(fat, filter, self.config.simd_mode, |other| {
-                        pairs.push(if id < other { (id, other) } else { (other, id) });
-                    });
-                self.static_bvh
-                    .query_aabb_with(fat, filter, self.config.simd_mode, |other| {
-                        pairs.push(if id < other { (id, other) } else { (other, id) });
-                    });
-            }
-            pairs.sort_unstable();
-            pairs.dedup();
-            self.pair_cache = pairs;
-
-            for &id in &self.moved_awake_shapes {
-                self.moved_mask[id as usize] = false;
-            }
-        }
-    }
     pub(super) fn gather_pairs(&mut self) {
-        if self.pairs_dirty {
-            self.pair_cache.clear();
-            self.awake_bvh.query_self_pairs(&mut self.pair_cache);
-            self.awake_bvh
-                .query_cross_pairs(&self.sleeping_bvh, &mut self.pair_cache);
-            self.awake_bvh
-                .query_cross_pairs(&self.static_bvh, &mut self.pair_cache);
-            // Track static/sleeping sensor pairs in the live stream for exit
-            // detection without resuming any parked solid contacts.
-            if self.sleeping_bvh.leaf_count() != 0 && self.static_bvh.leaf_count() != 0 {
-                for (id, s) in self.shapes.iter().enumerate() {
-                    if !s.alive || !s.is_sensor {
-                        continue;
-                    }
-                    let i = s.body_id.index as usize;
-                    let body = &self.bodies[i];
-                    if body.disabled || body.quarantined || body.awake {
-                        continue;
-                    }
-                    let tree = if self
-                        .body_slots
-                        .get(i)
-                        .is_some_and(|v| v.body_type() == BodyType::Static)
-                    {
-                        &self.sleeping_bvh
-                    } else {
-                        &self.static_bvh
-                    };
-                    tree.query_aabb_with(s.aabb, s.filter, self.config.simd_mode, |other| {
-                        if !self.shapes[other as usize].is_sensor {
-                            self.pair_cache.push((id as u32, other));
-                        }
-                    });
-                }
-            }
-            for pair in &mut self.pair_cache {
-                if pair.0 > pair.1 {
-                    core::mem::swap(&mut pair.0, &mut pair.1);
-                }
-            }
-            self.pair_cache.sort_unstable();
-            self.pairs_dirty = false;
-        }
+        self.refresh_pairs();
         // The tree's extra margin is historical. Only exact padded overlaps may
         // enter the canonical pair stream, including immediately after rollback.
         let pad = Vec2::splat(max_f32(

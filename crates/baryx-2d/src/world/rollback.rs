@@ -185,7 +185,7 @@ impl World2d {
         self.static_bvh_dirty = true;
         self.sleeping_bvh_dirty = true;
         self.awake_bvh_dirty = true;
-        self.rebuild_broadphase();
+        self.commit_query_epoch();
     }
 
     // Command rollback restores simulation state within the same committed tick.
@@ -208,6 +208,30 @@ impl World2d {
         self.step_index = snapshot.step_index;
         self.prev_substep_h = snapshot.prev_substep_h;
         self.gravity = snapshot.gravity;
+        let same_shapes = Arc::ptr_eq(&self.shape_revision, &snapshot.shape_revision);
+        let same_layout = same_shapes
+            && self.bodies.len() == snapshot.bodies.len()
+            && self.config.linear_slop == snapshot.config.linear_slop
+            && self.config.speculative_distance == snapshot.config.speculative_distance;
+        // The POD copy is already linear. Record changed poses and layer transitions
+        // during that pass so unchanged statics never recompute bounds or touch a tree.
+        if same_layout {
+            for (i, (old, new)) in self.bodies.iter_mut().zip(&snapshot.bodies).enumerate() {
+                if new.first_shape != u32::MAX
+                    && (old.transform != new.transform
+                        || old.awake != new.awake
+                        || old.disabled != new.disabled
+                        || old.quarantined != new.quarantined
+                        || self.body_slots.get(i).map(|s| s.body_type())
+                            != snapshot.body_slots.get(i).map(|s| s.body_type()))
+                {
+                    self.wake_queue.push(i);
+                }
+                *old = *new;
+            }
+        } else {
+            self.bodies.clone_from(&snapshot.bodies);
+        }
         self.config = snapshot.config;
         self.body_slots.restore_from(&snapshot.body_slots);
         self.body_user_data.restore_from(&snapshot.body_user_data);
@@ -216,18 +240,24 @@ impl World2d {
         snapshot.joint_ids.copy_into(&mut self.joint_ids);
         self.compounds.clone_from(&snapshot.compounds);
 
-        self.bodies.clear();
-        self.bodies.extend_from_slice(&snapshot.bodies);
         self.targets.clone_from(&snapshot.targets);
-        if !Arc::ptr_eq(&self.shape_revision, &snapshot.shape_revision) {
+        if !same_shapes {
             self.shapes.clone_from(&snapshot.shapes);
             self.shape_revision.clone_from(&snapshot.shape_revision);
+            self.one_way_count = self
+                .shapes
+                .iter()
+                .filter(|s| s.alive && s.one_way.is_some())
+                .count();
         }
-        self.one_way_count = self
-            .shapes
-            .iter()
-            .filter(|s| s.alive && s.one_way.is_some())
-            .count();
+        if same_layout {
+            while let Some(i) = self.wake_queue.pop() {
+                self.stage_body(i);
+            }
+            self.publish_edits();
+        } else {
+            self.refresh_all_proxies();
+        }
         self.joints.clear();
         self.joints.extend_from_slice(&snapshot.joints);
         self.passages.clone_from(&snapshot.passages);
@@ -248,7 +278,6 @@ impl World2d {
         self.graph.clear_preserving_capacity();
         snapshot.islands.copy_into(&mut self.islands);
 
-        // Commands only mark trees dirty. The published trees and epoch remain intact.
         (
             self.static_bvh_dirty,
             self.sleeping_bvh_dirty,

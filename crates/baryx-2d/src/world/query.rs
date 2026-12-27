@@ -117,7 +117,7 @@ pub enum QueryEpoch2d {
 /// A read guard over a published spatial index. Mutation requires releasing the guard.
 pub struct QueryView2d<'a, W = World2d> {
     world: &'a W,
-    /// Monotonic publication number.
+    /// Last step, restore or explicit sync. Intervening edits are visible in this epoch.
     pub epoch: u64,
     /// How the current epoch was published.
     pub kind: QueryEpoch2d,
@@ -245,15 +245,6 @@ impl Offset for DVec2 {
     }
 }
 impl Frame<'_> {
-    fn dirty(&self) -> bool {
-        self.world.sleeping_bvh_dirty || self.world.awake_bvh_dirty || self.world.static_bvh_dirty
-    }
-    fn live_indices(&self) -> impl Iterator<Item = u32> + '_ {
-        let w = self.world;
-        w.shapes.iter().enumerate().filter_map(|(index, s)| {
-            (s.alive && !w.bodies[s.body_id.index as usize].quarantined).then_some(index as u32)
-        })
-    }
     fn validate_origin(&self) -> Res<()> {
         if !self.local.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -310,8 +301,7 @@ impl Frame<'_> {
         };
         // Published leaves already exclude disabled bodies and test both
         // collision masks. Avoid chasing body metadata for unrestricted queries.
-        let unrestricted = !self.dirty()
-            && filter.body_types == 7
+        let unrestricted = filter.body_types == 7
             && filter.sensor_mode == SensorMode::Include
             && filter.exclude_body.is_none()
             && filter.exclude_shape.is_none()
@@ -334,12 +324,9 @@ impl Frame<'_> {
                 );
             }
         };
-        if self.dirty() {
-            self.live_indices().for_each(test);
-            return Ok(());
-        }
         for tree in [&w.static_bvh, &w.sleeping_bvh, &w.awake_bvh] {
-            tree.query_aabb_with(area, filter.collision, w.config.simd_mode, &mut test)
+            tree.committed()
+                .query_aabb_with(area, filter.collision, w.config.simd_mode, &mut test)
         }
         Ok(())
     }
@@ -706,12 +693,9 @@ fn is_hidden_by_patch(e: &SweepSample2d, f: &CoplanarPatch2d, d: Vec2) -> bool {
 macro_rules! queries {
     ($world:ty,$point:ty,$transform:ty) => {
         impl $world {
-            /// Obtain a guard after step, restore or sync_queries. Dirty trees are rejected.
+            /// Borrow the current query trees, including edits since the last step.
             pub fn query_view(&self) -> Res<QueryView2d<'_, Self>> {
                 let frame = self.frame(<$point>::ZERO);
-                if frame.dirty() {
-                    return Err(PhysicsError::InvalidParameter);
-                }
                 Ok(QueryView2d {
                     world: self,
                     epoch: frame.world.epoch,
@@ -1194,8 +1178,7 @@ macro_rules! queries {
                     return Err(PhysicsError::InvalidParameter);
                 }
                 let w = frame.world;
-                let unrestricted = !frame.dirty()
-                    && filter.body_types == 7
+                let unrestricted = filter.body_types == 7
                     && filter.sensor_mode == SensorMode::Include
                     && filter.exclude_body.is_none()
                     && filter.exclude_shape.is_none()
@@ -1253,13 +1236,9 @@ macro_rules! queries {
                     }
                     None
                 };
-                if frame.dirty() {
-                    for index in frame.live_indices() {
-                        project(index);
-                    }
-                } else {
+                {
                     for tree in [&w.static_bvh, &w.sleeping_bvh, &w.awake_bvh] {
-                        best_d2 = tree.project_point_best_first(
+                        best_d2 = tree.committed().project_point_best_first(
                             query_local,
                             rel_pad,
                             best_d2,

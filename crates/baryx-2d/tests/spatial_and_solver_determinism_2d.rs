@@ -780,7 +780,7 @@ fn m3_p1_9_fixture_edits_wake_locally_without_waking_distant_sleepers() {
 }
 
 /// M4-P0-2 & M3-P2-3: Fast bullet emits Enter+Exit through thin sensor, suppressed if blocked by
-/// solid wall in front; sensor-vs-sensor emits zero events.
+/// solid wall in front; sensor-vs-sensor emits one canonical event.
 #[test]
 fn m4_p0_2_bullet_continuous_sensor_ccd_and_wall_occlusion() {
     // 1. Standalone thin sensor at x = 2.0, bullet travels x = 0 -> x = 5 in one tick.
@@ -851,7 +851,7 @@ fn m4_p0_2_bullet_continuous_sensor_ccd_and_wall_occlusion() {
         assert!(w.body_transform(bullet).unwrap().p.x < 1.0);
     }
 
-    // 3. M3-P2-3: Sensor-vs-sensor overlap must emit zero sensor events.
+    // 3. P1-8: Sensor-vs-sensor overlap has one canonical direction.
     {
         let mut w = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
         let a = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
@@ -865,7 +865,10 @@ fn m4_p0_2_bullet_continuous_sensor_ccd_and_wall_occlusion() {
         w.attach_shape(b, sb).unwrap();
 
         w.step_default(DT).unwrap();
-        assert!(w.events().sensors.is_empty());
+        assert_eq!(w.events().sensors.len(), 1);
+        let event = &w.events().sensors[0];
+        assert!(event.entered);
+        assert_eq!((event.sensor_body, event.visitor_body), (a, b));
     }
 }
 

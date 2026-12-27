@@ -303,10 +303,10 @@ fn first_crossing(
 
 impl World2d {
     pub(super) fn wake_swept_sleepers(&mut self, dt: f32) {
-        if self.sleeping_bvh.leaf_count() == 0 {
+        if self.sleeping_bvh.committed().leaf_count() == 0 {
             return;
         }
-        for leaf in &self.awake_leaves_scratch {
+        for leaf in self.awake_bvh.committed().leaves() {
             let s = &self.shapes[leaf.leaf_id as usize];
             let i = s.body_id.index as usize;
             if !s.alive
@@ -326,8 +326,11 @@ impl World2d {
                 |t| (t.displacement, abs_f32(t.angle(k.transform.q))),
             );
             let swept = bounds(s.aabb, k.world_center, delta, travel);
-            self.sleeping_bvh
-                .query_aabb_with(swept, s.filter, self.config.simd_mode, |other| {
+            self.sleeping_bvh.committed().query_aabb_with(
+                swept,
+                s.filter,
+                self.config.simd_mode,
+                |other| {
                     let o = &self.shapes[other as usize];
                     let j = o.body_id.index as usize;
                     if !s.is_sensor
@@ -341,7 +344,8 @@ impl World2d {
                     {
                         self.wake_queue.push(j);
                     }
-                });
+                },
+            );
         }
         self.flush_wakes();
     }
@@ -390,17 +394,17 @@ impl World2d {
         // body's individual sweep intersects the other's starting box.
         let mut region: Option<Aabb2> = None;
         let mut kin_pad = 0.;
-        // Reuse the static build buffer after publication. Each target contributes
+        // Each target contributes
         // its own swept box (including angular travel) to the temporary tree.
-        self.static_leaves_scratch.clear();
-        for leaf in &self.awake_leaves_scratch {
+        self.sweep_leaves.clear();
+        for leaf in self.awake_bvh.committed().leaves() {
             let s = &self.shapes[leaf.leaf_id as usize];
             let i = s.body_id.index as usize;
             let (st, travel) = self.motion(i);
             let pad = st.delta_pos.length()
                 + min_f32(travel, 2.) * radius(s.aabb, self.bodies[i].world_center);
             let area = bounds(s.aabb, self.bodies[i].world_center, st.delta_pos, travel);
-            self.static_leaves_scratch.push(Bvh4Leaf2d {
+            self.sweep_leaves.push(Bvh4Leaf2d {
                 bounds: area,
                 ..*leaf
             });
@@ -413,7 +417,7 @@ impl World2d {
             }
         }
         self.sweep_bvh
-            .rebuild_sah_with_scratch(&self.static_leaves_scratch, &mut self.bvh_scratch);
+            .rebuild_sah_with_scratch(&self.sweep_leaves, &mut self.sweep_scratch);
         self.sweep_blocked.clear();
         self.sweep_blocked.resize(self.bodies.len(), false);
         self.final_solid_time.clear();
@@ -425,8 +429,8 @@ impl World2d {
         sensor_hits.clear();
         // Parked bodies have no solver trajectory and must not be woken just
         // to detect a kinematic trigger crossing. Sweep from the moving side.
-        if kin_pad > 0. && self.sleeping_bvh.leaf_count() != 0 {
-            for leaf in &self.static_leaves_scratch {
+        if kin_pad > 0. {
+            for leaf in &self.sweep_leaves {
                 let shape = &self.shapes[leaf.leaf_id as usize];
                 let i = shape.body_id.index as usize;
                 if is_dynamic_state(self.solver_scratch.body_to_encoded[i]) {
@@ -446,16 +450,18 @@ impl World2d {
                     last: None,
                 };
                 let sweep = path.fixture(leaf.leaf_id, shape, body);
-                self.sleeping_bvh.query_aabb_with(
-                    leaf.bounds,
-                    shape.filter,
-                    self.config.simd_mode,
-                    |other| {
-                        if let Some(hit) = self.sensor_sweep_hit(i, sweep, other, filter) {
-                            sensor_hits.push(hit);
-                        }
-                    },
-                );
+                for tree in [&self.sleeping_bvh, &self.static_bvh] {
+                    tree.committed().query_aabb_with(
+                        leaf.bounds,
+                        shape.filter,
+                        self.config.simd_mode,
+                        |other| {
+                            if let Some(hit) = self.sensor_sweep_hit(i, sweep, other, filter) {
+                                sensor_hits.push(hit);
+                            }
+                        },
+                    );
+                }
             }
         }
         for &id in &self.solver_scratch.dynamic_awake_bodies {
@@ -736,7 +742,7 @@ impl World2d {
             region.min - Vec2::splat(kin_pad) - spec_pad,
             region.max + Vec2::splat(kin_pad) + spec_pad,
         );
-        for leaf in &self.awake_leaves_scratch {
+        for leaf in self.awake_bvh.committed().leaves() {
             let s = &self.shapes[leaf.leaf_id as usize];
             if s.is_sensor || s.one_way.is_some() {
                 continue;
@@ -760,7 +766,7 @@ impl World2d {
         let query_pad = Vec2::splat(local_pad) + spec_pad;
         let active_region = Aabb2::new(region.min - query_pad, region.max + query_pad);
 
-        for leaf in &self.awake_leaves_scratch {
+        for leaf in self.awake_bvh.committed().leaves() {
             let a = leaf.leaf_id;
             let sa = &self.shapes[a as usize];
             if sa.is_sensor || sa.one_way.is_some() {
@@ -786,8 +792,11 @@ impl World2d {
                 continue;
             }
             let search_a = Aabb2::new(swept_a_pad.min - query_pad, swept_a_pad.max + query_pad);
-            self.awake_bvh
-                .query_aabb_with(search_a, sa.filter, self.config.simd_mode, |b| {
+            self.awake_bvh.committed().query_aabb_with(
+                search_a,
+                sa.filter,
+                self.config.simd_mode,
+                |b| {
                     if a >= b {
                         return;
                     }
@@ -818,11 +827,12 @@ impl World2d {
                         return;
                     }
                     pairs.push((a, b));
-                });
+                },
+            );
             // Static-wall crusher containment: include static walls overlapping a carried dynamic
             // body's swept bounds so kinematic pistons cannot shove boxes through static walls.
             if is_dynamic_state(self.solver_scratch.body_to_encoded[bi_a]) {
-                self.static_bvh.query_aabb_with(
+                self.static_bvh.committed().query_aabb_with(
                     swept_a_pad,
                     sa.filter,
                     self.config.simd_mode,
@@ -1079,7 +1089,7 @@ impl World2d {
                 let candidate = &self.shapes[other as usize];
                 let i = candidate.body_id.index as usize;
                 let st = self.motion(i).0;
-                if moving.is_sensor ^ candidate.is_sensor {
+                if moving.is_sensor || candidate.is_sensor {
                     if let Some(sh_out) = sensor_hits.as_deref_mut()
                         && (opt.bullet
                             || opt.fast_static
@@ -1094,15 +1104,13 @@ impl World2d {
                     }
                     return;
                 }
-                if moving.is_sensor {
-                    return;
-                }
+
                 if let Some(hit) = self.fixture_impact(sweep, other, opt) {
                     hits.push(hit);
                 }
             };
             if path.last.is_some() || opt.bullet || opt.fast_static || self.one_way_count != 0 {
-                self.static_bvh.query_aabb_with(
+                self.static_bvh.committed().query_aabb_with(
                     swept,
                     moving.filter,
                     self.config.simd_mode,
@@ -1110,7 +1118,7 @@ impl World2d {
                 );
             }
             if opt.bullet && self.config.enable_dynamic_ccd {
-                self.sleeping_bvh.query_aabb_with(
+                self.sleeping_bvh.committed().query_aabb_with(
                     swept,
                     moving.filter,
                     self.config.simd_mode,
@@ -1132,7 +1140,7 @@ impl World2d {
         let moving = &self.shapes[sweep.id as usize];
         let target = &self.shapes[other as usize];
         let ti = target.body_id.index as usize;
-        if target.body_id == moving.body_id || moving.is_sensor == target.is_sensor {
+        if target.body_id == moving.body_id || (!moving.is_sensor && !target.is_sensor) {
             return None;
         }
         let key = ContactKey2d::new(sweep.id, other);
@@ -1164,7 +1172,7 @@ impl World2d {
             return None;
         }
         let (sensor_idx, visitor_idx, sensor_shape, visitor_shape, sensor_body, visitor_body) =
-            if moving.is_sensor {
+            if moving.is_sensor && (!target.is_sensor || sweep.id == key.shape_a) {
                 let (sm, st) = if sweep.id == key.shape_a {
                     (sid_a, sid_b)
                 } else {
@@ -1448,7 +1456,10 @@ impl World2d {
         let translation = motion.delta_pos * (remaining * t);
         hit.witness_query += translation;
         hit.witness_target += translation;
-        if slot.body_type() == BodyType::Static && self.static_bvh.leaf_count() > 1 && !rear {
+        if slot.body_type() == BodyType::Static
+            && self.static_bvh.committed().leaf_count() > 1
+            && !rear
+        {
             let q = Rot2::from_radians(angle * t) * pivot.q;
             let pose = Transform2 {
                 p: center + delta * t + q.rotate(offset),

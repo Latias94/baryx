@@ -122,6 +122,7 @@ impl World2d {
                 b.torque = 0.0;
                 b.awake = false;
                 b.quarantined = true;
+                b.reset_sleep();
                 if slot.body_type() == BodyType::Static {
                     self.static_bvh_dirty = true;
                 } else {
@@ -141,6 +142,7 @@ impl World2d {
         // Stage 1: publish edits and sweep kinematics before collecting awake pairs.
         if !self.events.quarantined.is_empty() {
             self.active.retain(|&i| self.bodies[i].awake);
+            self.publish_quarantined();
         }
         self.custom
             .refresh_supports(&self.body_ids, &self.body_slots, &self.bodies)?;
@@ -148,7 +150,7 @@ impl World2d {
         if self.joints_dirty {
             self.resume_contacts();
         }
-        self.rebuild_broadphase();
+        self.commit_query_epoch();
         self.refresh_joints();
         self.check_static_edits(filter);
         if active_kinematics != 0 {
@@ -220,7 +222,7 @@ impl World2d {
         }
         if self.awake_bvh_dirty {
             self.resume_contacts();
-            self.rebuild_broadphase();
+            self.commit_query_epoch();
         }
         self.gather_pairs();
         self.profile.broadphase_pairs = self.candidate_pairs.len();
@@ -310,7 +312,7 @@ impl World2d {
             }
             core::mem::swap(&mut self.contacts, &mut self.next_contacts);
             self.resume_contacts();
-            self.rebuild_broadphase();
+            self.commit_query_epoch();
             self.gather_pairs();
             self.update_contacts_narrowphase(filter, scheduler)?;
         }
@@ -475,10 +477,8 @@ impl World2d {
         if self.sleeping_bvh_dirty || !self.events.quarantined.is_empty() {
             self.awake_bvh_dirty = true;
         }
-        if !self.awake_bvh_dirty {
-            self.update_awake_bounds();
-        }
-        self.rebuild_broadphase();
+        self.update_awake_bounds();
+        self.commit_query_epoch();
         self.prev_substep_h = dt / (total_substeps as f32);
         self.unstepped_start_asleep.clear();
         self.step_index = tick;

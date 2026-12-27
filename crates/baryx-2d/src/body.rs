@@ -212,6 +212,8 @@ pub(crate) struct BodyData2d {
     pub gravity_scale: f32,
     /// Accumulated continuous rest time (seconds).
     pub sleep_time: f32,
+    /// COM drift and change of the rotated unit X axis from the rest window start.
+    pub sleep_drift: [Vec2; 2],
     /// Whether this body is currently awake.
     pub awake: bool,
     pub disabled: bool,
@@ -252,6 +254,7 @@ impl Default for BodyData2d {
             angular_damping: 0.0,
             gravity_scale: 1.0,
             sleep_time: 0.0,
+            sleep_drift: [Vec2::ZERO; 2],
             awake: false,
             disabled: false,
             island_root: u32::MAX,

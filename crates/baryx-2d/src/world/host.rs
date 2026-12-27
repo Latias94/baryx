@@ -94,7 +94,6 @@ impl World2d {
         if (old == 0) != (new == 0) {
             self.wake_body_internal(i);
             self.wake_body_internal(j);
-            self.pairs_dirty = true;
         }
         self.ignored.set_mask(a, b, new);
         Ok(())
@@ -414,7 +413,7 @@ impl World2d {
         b.disabled = !enabled;
         b.awake = enabled && ty != BodyType::Static;
         b.sleep_next = u32::MAX;
-        b.sleep_time = 0.;
+        b.reset_sleep();
         b.island_root = u32::MAX;
         b.force = Vec2::ZERO;
         b.torque = 0.;
@@ -433,6 +432,7 @@ impl World2d {
             .ok_or(PhysicsError::InvalidHandle)?
             .set_body_type(ty);
         self.reset_constraints(id);
+        self.publish_body(i);
         self.static_bvh_dirty = true;
         self.sleeping_bvh_dirty = true;
         self.awake_bvh_dirty = true;
@@ -601,7 +601,7 @@ impl World2d {
             b.ang_vel = 0.;
             b.force = Vec2::ZERO;
             b.torque = 0.;
-            b.sleep_time = 0.;
+            b.reset_sleep();
             if k as u32 != root {
                 b.sleep_next = next;
                 next = k as u32;
@@ -620,6 +620,7 @@ impl World2d {
         let mut cur = root as usize;
         loop {
             self.bodies[cur].teleported = false;
+            self.stage_body(cur);
             cur = self.bodies[cur].sleep_next as usize;
             if cur == root as usize || cur >= self.bodies.len() {
                 break;
@@ -628,6 +629,7 @@ impl World2d {
         self.sleeping_bvh_dirty = true;
         self.awake_bvh_dirty = true;
         self.joints_dirty = true;
+        self.publish_edits();
         self.park_contacts();
         Ok(())
     }

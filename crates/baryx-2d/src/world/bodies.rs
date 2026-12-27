@@ -232,6 +232,7 @@ impl World2d {
             if self.shapes[s_idx].alive {
                 self.one_way_count -= usize::from(self.shapes[s_idx].one_way.is_some());
                 self.shapes[s_idx] = ShapeRecord2d::default();
+                self.stage_shape(s_cursor);
                 if let Some(gen_val) = self.shape_ids.generation_of(s_cursor) {
                     self.shape_ids.free(s_cursor, gen_val);
                 }
@@ -244,6 +245,7 @@ impl World2d {
         }
         self.bodies[b_idx] = BodyData2d::default();
         self.body_ids.free(body_id.index, body_id.generation);
+        self.publish_edits();
         if was_static {
             self.static_bvh_dirty = true;
         } else {
@@ -345,6 +347,7 @@ impl World2d {
             self.wake_body_internal(idx);
             self.wake_contact_neighbors(body_id);
             self.wake_joint_neighbors(body_id);
+            self.publish_body(idx);
             if self
                 .body_slots
                 .get(idx)
@@ -538,24 +541,13 @@ impl World2d {
         self.static_bvh_dirty = true;
         self.sleeping_bvh_dirty = true;
         self.awake_bvh_dirty = true;
+        self.refresh_all_proxies();
         self.sync_queries()?;
         Ok(())
     }
 
     pub(super) fn has_sleeping_dynamic_shape(&self) -> bool {
-        if !self.sleeping_bvh_dirty {
-            return self.sleeping_bvh.leaf_count() > 0;
-        }
-        self.bodies.iter().enumerate().any(|(i, b)| {
-            !b.awake
-                && !b.disabled
-                && !b.quarantined
-                && b.first_shape != u32::MAX
-                && self
-                    .body_slots
-                    .get(i)
-                    .is_some_and(|s| s.is_alive() && s.body_type() == BodyType::Dynamic)
-        })
+        self.sleeping_bvh.committed().leaf_count() > 0
     }
 
     pub(super) fn wake_sleepers(&mut self, gravity_only: bool) {
@@ -584,22 +576,24 @@ impl World2d {
                     }
                     body.woke_up = true;
                     body.awake = true;
-                    body.sleep_time = 0.;
+                    body.reset_sleep();
                     let next = core::mem::replace(&mut body.sleep_next, u32::MAX);
                     if !self.unstepped_start_asleep.is_empty() {
                         self.unstepped_start_asleep.retain(|&u| u != member as u32);
                     }
                     self.push_active(member);
+                    self.stage_body(member);
                     member = next as usize;
                     if member == idx {
                         break;
                     }
                 }
+                self.publish_edits();
                 self.sleeping_bvh_dirty = true;
                 self.awake_bvh_dirty = true;
                 self.joints_dirty = true;
             }
-            self.bodies[idx].sleep_time = 0.0;
+            self.bodies[idx].reset_sleep();
         }
     }
 }
