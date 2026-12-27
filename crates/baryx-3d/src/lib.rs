@@ -179,6 +179,7 @@ pub use path::{
     PathRotationMode3d, PathSample3d,
 };
 pub use world::areas::*;
+pub use world::cable::*;
 pub use world::{
     BodyMoveRecord3d, BodyPose3d, BodyRef3d, BodyWrite3d, CastControl3d,
     CellCapacityRequirements3d, CellKey3d, CommandBuffer3d, CompoundHandle3d, ConstraintRow,

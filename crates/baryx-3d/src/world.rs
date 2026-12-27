@@ -26,6 +26,7 @@ mod cell_stream;
 pub use cell_stream::*;
 mod binary;
 mod breakage;
+pub(crate) mod cable;
 mod ccd;
 mod compound;
 mod contacts;
