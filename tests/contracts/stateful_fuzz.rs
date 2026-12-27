@@ -21,7 +21,7 @@ use baryx::foundation::{
 use crate::DT;
 
 #[derive(Copy, Clone)]
-struct SplitMix64(u64);
+pub(super) struct SplitMix64(pub(super) u64);
 
 impl SplitMix64 {
     fn next_u64(&mut self) -> u64 {
@@ -36,7 +36,7 @@ impl SplitMix64 {
         (self.next_u64() as usize) % upper
     }
 
-    fn f32_signed(&mut self, scale: f32) -> f32 {
+    pub(super) fn f32_signed(&mut self, scale: f32) -> f32 {
         let unit = ((self.next_u64() >> 40) as f32) / 16_777_216.0;
         (unit * 2.0 - 1.0) * scale
     }

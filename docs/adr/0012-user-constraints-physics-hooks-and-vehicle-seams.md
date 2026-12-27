@@ -1,11 +1,11 @@
 # ADR-0012: UserConstraint Lifecycle, Three-Tier PhysicsHooks, and Modular Vehicle Physics
 
-- **Status**: Accepted
+- **Status**: Accepted (partially superseded by [ADR-0021](0021-zero-lock-ownership-and-clean-slate-rollback.md))
 - **Date**: 2026-12-23
 - **Refines**: ADR-0007, ADR-0008
 
 ## Context & Decision Drivers
-- Exposing minimal placeholder `RollbackParticipant` and `UserConstraint` traits before defining their
+- Exposing minimal placeholder `WorldExtension` and `UserConstraint` traits before defining their
   full execution contracts locks in breaking changes as soon as vehicles, areas, or custom AAA
   constraints are added.
 - Wheeled vehicles with anti-roll bars and tracked vehicles couple more than two bodies (chassis +
@@ -16,7 +16,7 @@
   the next frame or across CCD.
 
 ## Decision Outcome
-1. **Seven-stage `UserConstraint` lifecycle & versioned `RollbackParticipant` contract**:
+1. **Seven-stage `UserConstraint` lifecycle & versioned `WorldExtension` contract**:
    - Define `UserConstraint` as an extensible 1–6 scalar Jacobian row block (with multi-block
      logical constraints declaring explicit block order) executing seven deterministic stages:
      `collect_dependencies` (declaring K-body / `SolverOwner` write-sets), `prepare_step`,
@@ -24,8 +24,10 @@
      `solve_rows` (distinguishing biased push vs unbiased relax), `store_impulses`, and `on_removed`.
    - Keep scheduling, stable IDs, write-set coloring, and rollback storage in `baryx-core`, while
      concrete 2D/3D Jacobian math lives in `baryx-2d` / `baryx-3d`.
-   - Host-owned controllers implement `RollbackParticipant`. Capture their state separately,
-     validate it before restoration and hash it alongside the world digest.
+   - Complete `WorldExtension` with `schema_version`, deterministic registration order,
+     `on_shift_origin`, bounded zero-alloc `capture_tier1` / `restore_tier1`, and
+     `encode_deterministic` (included in `ExactInternal`); keep unstable extension internals sealed
+     until v0.1 contract verification passes.
 2. **Three-tier deterministic `PhysicsHooks` & persistent passage latches**:
    - **Tier 1 (Broadphase / Pair)**: `PureParallelContactFilter` (`&self`, read-only).
    - **Tier 2 (Manifold)**: `modify_solver_contacts` mutating only the current contact's solver
@@ -42,7 +44,7 @@
    - Implement wheeled suspension, anti-roll bars (K-body write-set), dynamic ground reaction
      impulses (`velocity_at_point` / `inverse_mass_at_point`), and decoupled Pacejka / brush tire
      models under a combined Coulomb friction circle budget, followed in M3 by tracked vehicles with
-     shared track angular velocity — all stored in rollback-safe world-owned vehicle constraints.
+     shared track angular velocity — all stored in rollback-safe `WorldExtension` POD slabs.
 
 ## Consequences & Trade-offs
 - **Gains**: Unlocks wheeled/tracked vehicles, anti-roll bars, areas, and rollback-exact one-way

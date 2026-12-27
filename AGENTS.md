@@ -56,6 +56,15 @@ When verifying unsafe SIMD or parallel primitives, run
   `restore_snapshot()`, and `cast_ray()` allocation-free in steady state. Prototype new solver or
   joint math in `tools/solver-lab` against analytical oracles and `Joint Grid` before porting to
   wide SIMD.
+- **Zero-lock ownership (ADR-0021).** Host-owned gameplay controllers implement
+  `RollbackParticipant<P>`. Keep solver rows in the world and `SpinLock`, `WorldExtension`, and
+  `EEXT` out of production. Extensions resolve shape hits with O(1) `shape_owner`. Never scan
+  `visit_shapes` to find an owner.
+- **Bounded infallible stepping (ADR-0022).** Bound CCD retries and articulation updates, quarantine
+  numerical failures, preserve sleep drift, and keep body batch creation and destruction atomic.
+- **Anti-greenhouse verification (ADR-0022).** Exercise rotated and mixed stacks, mass ratios and
+  flush seams. Check snapshot and binary idempotency, exact branch replay, and Playground peak
+  penetration telemetry alongside deterministic digests.
 - **Isolated external workspaces & read-only references.** Keep `bench/`, `bench/compare/`, `fuzz/`,
   `tools/solver-lab/`, `tools/record-gifs/`, and `website/wasm-demo/` out of the root `Cargo.lock`,
   and keep `repo-ref/` strictly read-only and untracked.
@@ -69,7 +78,7 @@ When verifying unsafe SIMD or parallel primitives, run
 | Read for | Source |
 | --- | --- |
 | Enduring subsystem boundaries, 13-crate DAG, and dataflow | [ARCHITECTURE.md](ARCHITECTURE.md) |
-| Accepted architectural contracts (ADR-0001 through ADR-0020) | [docs/adr/README.md](docs/adr/README.md) |
+| Accepted architectural contracts (ADR-0001 through ADR-0022) | [docs/adr/README.md](docs/adr/README.md) |
 | Stability-gated throughput, extension, rollback, and determinism gates | [bench/README.md](bench/README.md) |
 | Crate purity, `unsafe` confinement, 2D/3D symmetry, and doc checks | [ci/check_boundaries.py](ci/check_boundaries.py), [ci/symmetry_allowlist.toml](ci/symmetry_allowlist.toml) |
 | Determinism clippy bans and supply-chain dependency policy | [clippy.toml](clippy.toml), [deny.toml](deny.toml) |

@@ -9,6 +9,7 @@
 //! - `joint_stability`: 2D/3D catenary bridges (Revolute, Spherical, wide PinKernel), loaded decks,
 //!   undamped pendulum energy passivity, high mass ratios, and driven joints.
 //! - `lifecycle_matrix`: 2D/3D Cartesian sleep/static/origin/snapshot & event-continuity contracts.
+//! - `snapshot_algebra` checks byte-exact rollback, binary replay, and large-world rebasing.
 //! - `stateful_fuzz`: SplitMix64 interleaved sequence fuzzing, Jolt-style Contact/Sensor pairing,
 //!   teardown zero-leak checks, rollback replay, and cross-SIMD bit-exactness.
 //! - `hostile_input`: Box2D-style NaN/Inf/out-of-range/stale-handle atomic rejection gauntlet.
@@ -32,6 +33,7 @@ mod joint_stability;
 mod lifecycle_matrix;
 mod physics_invariants;
 mod physics_laws;
+mod snapshot_algebra;
 mod stateful_fuzz;
 
 pub(crate) const DT: f32 = 1.0 / 60.0;

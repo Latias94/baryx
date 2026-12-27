@@ -1,6 +1,6 @@
 # ADR-0008: Two-Tier CoW Rollback, Deterministic Events, and Modular Extension Seams
 
-- **Status**: Accepted
+- **Status**: Accepted (partially superseded by [ADR-0021](0021-zero-lock-ownership-and-clean-slate-rollback.md))
 - **Date**: 2026-12-23
 
 ## Context & Decision Drivers
@@ -23,7 +23,7 @@
    - **Tier 1 (pre-allocated in-place POD ring buffer)**: flat contiguous copies of `Awake`/`Disabled`
      `SolverSet`s, dynamic `BodySim`/`BodyState`, inline + `Slab{2,4,8}` manifolds, warm-start
      impulses, intrusive `IslandGraph`, `body_color_mask` & color lists, dynamic/kinematic trees,
-     `static_{contact,joint}_heads`, `IdPool` min-heaps, and world-owned constraint blocks.
+     `static_{contact,joint}_heads`, `IdPool` min-heaps, and registered `WorldExtension` POD slabs.
      Steady-state capture/restore performs **0 heap allocations** (~14 KB for a 2D fighter with 20k
      static tiles; ~750 KB for 4,900 3D boxes at 90% sleep).
    - Built-in `canonical_digest(Semantic | ExactInternal, entity_order_key)` hashes finite,
@@ -42,10 +42,12 @@
    - Standalone `baryx-geom2d`/`baryx-geom3d` + `StaticScene` + versioned `CookedAsset` binary blobs
      (`magic + version + endianness + blake3 + alignment`).
    - `CustomConvexShape` trait escape hatch routed into Shrunken-Core GJK/EPA.
-   - `UserConstraint` (`prepare_substep` / `solve_rows` producing scalar Jacobian rows on
+   - `UserConstraint` (`prepare_substep` / `solve_rows` producing 1–6 scalar Jacobian rows on
      `&[BodyId]`, participating natively in 32-color `ConstraintGraph` and TGS Soft substeps).
-   - The host pairs `RollbackParticipant` checkpoints with world snapshots and calls
-     `shift_origin` and `encode_deterministic` in a stable order.
+   - `WorldExtension` trait (`on_shift_origin`, `capture_tier1`, `restore_tier1`,
+     `encode_deterministic`) making any gameplay module (`CharacterVirtual`, `TireJoint` Vehicle,
+     `DISABLED_SET` rollback-safe `RagdollAsset3d`, `Areas`, or custom user physics) automatically
+     rollback-safe, origin-rebase-safe, and hashable.
    - Zero-GPU `DebugRenderer` trait + deterministic binary `Recording`/`RecPlayer`.
    - Phase-3 parallel $O(N)$ `ArticulatedSolverTree` (Featherstone ABA / sparse tree $LDL^T$) seam
      running independent trees in parallel without serial worker-0 bottlenecks.
@@ -54,10 +56,11 @@
 - **Gains**: 20×–250× smaller snapshots than full-world serialization; rollback-compatible
   ragdolls/vehicles/one-way platforms; ~75% less ECS bridge glue in `nara`; clean AAA extensibility
   without OOP inheritance bloat.
-- **Costs**. Static mutations copy touched pages. Hosts manage participant buffers.
+- **Costs**: Static mutations bump `static_epoch` and CoW-copy touched 4 KB pages; `WorldExtension`
+  authors must keep rollback state in flat POD slabs.
 
 ## Considered Options
-- **Two-Tier CoW POD ring + sorted `EventSink` + `RollbackParticipant` seams**: Selected for 60 Hz GGPO
+- **Two-Tier CoW POD ring + sorted `EventSink` + `WorldExtension` seams**: Selected for 60 Hz GGPO
   budgets, strict 1-vs-N determinism, and zero-cost modularity.
 - **Full-world `serde` / `memcpy` snapshots**: Rejected due to multi-megabyte per-frame copies and
   rollback death spirals in large worlds.

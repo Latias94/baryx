@@ -1,6 +1,6 @@
 # ADR-0015: Deterministic Binary World Persistence and Netcode Reconciliation
 
-- **Status**: Accepted
+- **Status**: Accepted (partially superseded by [ADR-0021](0021-zero-lock-ownership-and-clean-slate-rollback.md))
 - **Date**: 2026-12-25
 - **Refines**: ADR-0002, ADR-0008, ADR-0012, ADR-0014
 
@@ -28,7 +28,7 @@
      SIMD widths and worker counts.
    - Guard decoding with explicit `BinaryLimits`, fallible `try_reserve` allocation, strict enum
      and unit-quaternion validation, rollback capacity caps, and typed `CustomConstraintRegistry` /
-     `UserConstraintCodec` implementations for world-owned blocks.
+     `ExtensionCodec` registries for host-defined `UserConstraint` and `WorldExtension` state.
 2. **Non-destructive netcode reconciliation and snapshot ergonomics**:
    - Provide `reconcile_body_state(&mut self, id, target, policy) -> Result<ReconcileOutcome>`
      governed by `ReconcilePolicy` (inclusive `f64` squared position tolerance, angular/velocity

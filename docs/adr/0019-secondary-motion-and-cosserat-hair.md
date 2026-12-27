@@ -1,6 +1,6 @@
 # ADR-0019: Local-Space Secondary Motion, Cosserat Hair Rods, and Multilayer Cloth
 
-- **Status**: Accepted
+- **Status**: Accepted (partially superseded by [ADR-0021](0021-zero-lock-ownership-and-clean-slate-rollback.md))
 - **Date**: 2026-12-25
 - **Refines**: ADR-0008, ADR-0017
 
@@ -62,7 +62,7 @@
 
 ## Considered Options
 - **Dedicated separate `baryx-hair` crate**: Rejected because skirts, ribbons, and hair share
-  local-space `SE(3)` frames, `LocalCollider3d`, `WindZone3d`, `RollbackParticipant` rollback slots,
+  local-space `SE(3)` frames, `LocalCollider3d`, `WindZone3d`, `WorldExtension` rollback slots,
   and `BARYXWLD` persistence inside `baryx-softbody`.
 - **World-space simulation with damped velocity clamps**: Rejected because high-speed dodges and
   teleports still over-stretch pinned roots and trigger excessive world-BVH lookups.

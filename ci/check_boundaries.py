@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mechanical boundary and invariant gate for the Baryx workspace (ADR-0001..0008).
+"""Mechanical boundary and invariant gate for the Baryx workspace.
 
 Uses the Python 3.11+ standard library only.
 Exits non-zero on any Enforced violation; prints Measured warnings without failing.
@@ -130,7 +130,7 @@ _RUST_TOKEN_RE = re.compile(
 )
 
 
-def sanitize_rust(src: str) -> str:
+def sanitize_rust(src: str, *, keep_wire_tag: bool = False) -> str:
     """Single-pass C-speed Rust lexical sanitizer.
 
     Blanks `//` line comments, nested `/* ... */` block comments, normal/byte/C
@@ -167,6 +167,10 @@ def sanitize_rust(src: str) -> str:
             seg = src[start:i]
             out.append("".join("\n" if ch == "\n" else " " for ch in seg))
             pos = i
+        elif keep_wire_tag and tok == 'b"EEXT"':
+            # Keep only the retired wire tag visible to the production source gate.
+            out.append(tok)
+            pos = end
         else:
             if "\n" in tok:
                 out.append("".join("\n" if ch == "\n" else " " for ch in tok))
@@ -177,7 +181,7 @@ def sanitize_rust(src: str) -> str:
 
 
 def strip_comments(src: str) -> str:
-    return sanitize_rust(src)
+    return sanitize_rust(src, keep_wire_tag=True)
 
 
 def dependency_package(name: str, dependency: str | dict, workspace_deps: dict) -> str:
@@ -268,6 +272,10 @@ def check_verim_dependencies(errors: list[str]) -> None:
 
 
 def check_source_invariants(errors: list[str]) -> None:
+    library = re.compile(r"^(?:crates/[^/]+/)?src/")
+    extensions = re.compile(r"^crates/baryx-(?:character|vehicle|ragdoll|softbody)/src/")
+    retired = re.compile(r'\b(?:SpinLock|WorldExtension|EEXT)\b|b"EEXT"')
+    visit_shapes = re.compile(r"\.visit_shapes\s*\(")
     unsafe_re = re.compile(r"\bunsafe\s*(\{|fn\b|impl\b|trait\b)")
     cfg_dim_re = re.compile(r'feature\s*=\s*"dim[23]"')
     verim_heap_re = re.compile(
@@ -284,6 +292,13 @@ def check_source_invariants(errors: list[str]) -> None:
         rpath = rel(path)
         raw = path.read_text(encoding="utf-8")
         code = strip_comments(raw)
+
+        if library.match(rpath):
+            production = _strip_cfg_test_items(code)
+            for token in sorted(set(retired.findall(production))):
+                errors.append(f"[OWNERSHIP] retired {token} in {rpath} (ADR-0021)")
+            if extensions.match(rpath) and visit_shapes.search(production):
+                errors.append(f"[OWNERSHIP] use O(1) shape_owner instead of visit_shapes in {rpath}")
 
         if rpath.startswith("crates/verim/src/") and (heap := verim_heap_re.search(code)):
             errors.append(f"[ALLOC] verim must not use heap allocation: {heap.group()} ({rpath})")
@@ -377,7 +392,20 @@ def _is_cfg_test_attr(attr_text: str) -> bool:
     compact = re.sub(r"\s+", "", attr_text)
     if not compact.startswith("#[cfg("):
         return False
-    return bool(re.search(r"(?:^|[(,])test(?:[,)]|$)", compact[6:]))
+    # A negated or optional test predicate can still compile in production.
+    if compact == "#[cfg(test)]":
+        return True
+    if not compact.startswith("#[cfg(all("):
+        return False
+    depth = 0
+    for token in re.findall(r"\w+|[()]", compact[len("#[cfg(all("):]):
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            depth -= 1
+        elif depth == 0 and token == "test":
+            return True
+    return False
 
 
 def _strip_cfg_test_items(code: str) -> str:
