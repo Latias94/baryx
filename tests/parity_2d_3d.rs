@@ -820,11 +820,13 @@ fn parity_character_virtual_snapshot_and_free_fall_2d_and_3d() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn wave5d_2d_binary_preserves_per_contact_last_h_and_woke_up_flag() {
+fn binary_2d_preserves_per_contact_last_h_and_woke_up_flag() {
     use baryx::d2::{Box2d, SolverConfig};
 
-    let mut cfg = SolverConfig::default();
-    cfg.enable_sleeping = true;
+    let cfg = SolverConfig {
+        enable_sleeping: true,
+        ..Default::default()
+    };
     let mut w = World2d::try_with_config(Vec2::new(0.0, -9.81), cfg).unwrap();
 
     // Static floor.
@@ -902,7 +904,7 @@ fn wave5d_2d_binary_preserves_per_contact_last_h_and_woke_up_flag() {
 }
 
 #[test]
-fn wave5d_delta_2d_frame_matches_wire_rotation_and_streaming_f64_commands_and_limits() {
+fn delta_2d_frame_matches_wire_rotation_and_streaming_f64_commands_and_limits() {
     use baryx::delta::{DeltaLimits, decode_delta_2d};
     use baryx::live_inspector::capture_live_frame_2d_relative;
     use baryx::recording::{
@@ -977,14 +979,18 @@ fn wave5d_delta_2d_frame_matches_wire_rotation_and_streaming_f64_commands_and_li
 
     // from_decoded must reject frames exceeding max_frames and command bytes exceeding max_command_bytes.
     let decoded_rec = decode_recording_owned(&stream_bytes, RecordingLimits::unbounded()).unwrap();
-    let mut tiny_frames = RecordingLimits::default();
-    tiny_frames.max_frames = 1;
+    let tiny_frames = RecordingLimits {
+        max_frames: 1,
+        ..Default::default()
+    };
     assert!(matches!(
         WorldReplayer2dF64::from_decoded(decoded_rec.clone(), tiny_frames),
         Err(PhysicsError::BinaryLimitExceeded { .. })
     ));
-    let mut tiny_cmds = RecordingLimits::default();
-    tiny_cmds.max_command_bytes = 2;
+    let tiny_cmds = RecordingLimits {
+        max_command_bytes: 2,
+        ..Default::default()
+    };
     assert!(matches!(
         WorldReplayer2dF64::from_decoded(decoded_rec, tiny_cmds),
         Err(PhysicsError::BinaryLimitExceeded { .. })

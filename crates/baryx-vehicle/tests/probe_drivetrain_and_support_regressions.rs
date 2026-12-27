@@ -280,7 +280,7 @@ fn automatic_upshift_checks_new_probe_epoch() {
 }
 
 #[test]
-fn wave5d_post_step_mesh_overflow_restores_sibling_and_world() {
+fn post_step_mesh_overflow_restores_sibling_and_world() {
     use baryx_3d::{DigestMode, PhysicsError};
     for published in [false, true] {
         let mut w = World3d::new();

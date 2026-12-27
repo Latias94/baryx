@@ -526,7 +526,7 @@ fn one_way_preflight_covers_sleepers_on_another_cow_page() {
 
 #[cfg(feature = "articulation")]
 #[test]
-fn wave5d_articulation_bounds_are_transactional_and_clamps_invalidate_views() {
+fn articulation_bounds_are_transactional_and_clamps_invalidate_views() {
     for soft in [false, true] {
         let mut w = World3d::new();
         let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
@@ -588,7 +588,7 @@ fn wave5d_articulation_bounds_are_transactional_and_clamps_invalidate_views() {
 }
 
 #[test]
-fn wave5d_reserved_spherical_replay_is_allocation_free() {
+fn reserved_spherical_replay_is_allocation_free() {
     for mode in [
         SimdMode::Scalar4,
         SimdMode::Wide4,

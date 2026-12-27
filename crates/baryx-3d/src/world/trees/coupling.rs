@@ -978,7 +978,7 @@ impl<P: WorldPos3> Trees<P> {
 }
 
 #[cfg(test)]
-mod wave_e5 {
+mod coupling_oracles {
     use super::*;
     use crate::{Base, LinkBody, World3d};
     fn ball(r: f32) -> ShapeDesc3d {

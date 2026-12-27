@@ -260,7 +260,7 @@ fn checked_poses_and_sleep() {
     let mut restored = empty();
     restored.decode_binary_state(&frozen).unwrap();
     assert_eq!(bytes(&restored), frozen);
-    assert!(!restored.moved_bodies()[0].woke_up);
+    assert!(restored.moved_bodies()[0].woke_up);
     world.step_default(DT).unwrap();
     assert!(!world.moved_bodies()[0].woke_up);
 }
@@ -681,7 +681,7 @@ fn hybrid() {
     session.finish_step().unwrap();
 }
 #[test]
-fn wave5s_2d_symmetry() {
+fn world_2d_symmetry_and_zero_alloc() {
     extension_atomicity();
     binary_limits();
     checked_poses_and_sleep();

@@ -633,7 +633,7 @@ fn pure_rolling_resistance_does_not_damp_twist() {
 /// Vertical-first edges, greedy dynamic colors, then ground.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "full-size release grid")]
-fn wave1a_grid_four_substeps() {
+fn joint_grid_four_substeps() {
     let mut world = World::default();
     let mut masks = [0u32; 10000];
     let mut colors: [Vec<Joint>; 5] = Default::default();

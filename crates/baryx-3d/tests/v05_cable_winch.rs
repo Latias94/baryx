@@ -434,7 +434,7 @@ fn cable_rollback_shift_origin_f64_and_cross_isa_zero_alloc_parity() {
 }
 
 #[test]
-fn wave5d_foreign_or_detached_cable_cannot_remove_local_constraints() {
+fn foreign_or_detached_cable_cannot_remove_local_constraints() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let make = || {
         let mut w = World3d::new();

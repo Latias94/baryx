@@ -1465,7 +1465,7 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
 
 #[cfg(test)]
 #[test]
-fn wave5d_reserved_batches_include_cold_columns_and_local_plans() {
+fn reserved_batches_include_cold_columns_and_local_plans() {
     fn check<const W: usize>() {
         let mut pack = Pack::<W>::default();
         let pairs = 513 * W;

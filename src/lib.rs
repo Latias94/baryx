@@ -210,7 +210,7 @@ pub use baryx_3d::geom as geom3d;
 pub use baryx_foundation::math;
 
 #[cfg(test)]
-mod wave4b_reexport_tests {
+mod public_reexport_tests {
     #[test]
     fn root_exposes_debug_draw_stats_profile_and_diff_apis() {
         let _: crate::core::DebugColorMode = crate::core::DebugColorMode::MotionType;

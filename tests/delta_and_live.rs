@@ -4,8 +4,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(any(feature = "2d", feature = "3d"))]
-#[path = "delta_and_live/wave5a_delta.rs"]
-mod wave5a_delta;
+#[path = "delta_and_live/delta_sync_regressions.rs"]
+mod delta_sync_regressions;
 
 use baryx::delta::{DELTA_HEADER_LEN, DeltaLimits, DeltaQuantConfig, QuatPrecision};
 use baryx::foundation::error::PhysicsError;

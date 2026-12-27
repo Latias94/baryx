@@ -233,7 +233,7 @@ fn fracture_blob_tiny_span_and_budget_diagnostics() {
 }
 
 #[test]
-fn wave5d_negative_bond_direction_roundtrips_component_bits() {
+fn negative_bond_direction_roundtrips_component_bits() {
     let hull = ConvexHull3d::from_box(Vec3::splat(0.5)).unwrap();
     let chunks = [Vec3::X, Vec3::ZERO].map(|p| CookedFractureChunk {
         local_transform: Transform3 {

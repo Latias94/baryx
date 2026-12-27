@@ -718,7 +718,7 @@ fn compressed_tet_recovery_matches_wide_parallel_scatter() {
 }
 
 #[test]
-fn wave5d_manual_collar_pin_survives_binding_restore_and_mode_switch() {
+fn manual_collar_pin_survives_binding_restore_and_mode_switch() {
     let mut w = World3d::new();
     let asset = SoftBodyAsset3d::cloth_grid(3, 2, 0.1, 0.01, 1e-3, 1e-3).unwrap();
     let rest = asset.rest_positions().to_vec();
@@ -762,7 +762,7 @@ fn wave5d_manual_collar_pin_survives_binding_restore_and_mode_switch() {
 }
 
 #[test]
-fn wave5d_cleared_sweep_does_not_transfer_limb_velocity() {
+fn cleared_sweep_does_not_transfer_limb_velocity() {
     let mut w = World3d::new();
     let mut c = register(&mut w, points(vec![Vec3::ZERO]), config());
     for x in [-1., 1.] {

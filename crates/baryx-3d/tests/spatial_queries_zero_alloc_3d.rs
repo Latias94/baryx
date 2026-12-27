@@ -11,7 +11,7 @@ use std::sync::Arc;
 static COUNTER: CountingSystem = CountingSystem::new();
 
 #[test]
-fn wave_r1_3d_spatial_queries_zero_alloc_steady_state() {
+fn spatial_queries_3d_zero_alloc_steady_state() {
     let mut world = World3d::new();
     let unit = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap()));
     for iz in 0..10 {

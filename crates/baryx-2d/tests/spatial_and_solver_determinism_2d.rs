@@ -1165,7 +1165,7 @@ fn m5_p0_7_command_buffer_2d_ordered_and_atomic() {
 /// Cross-SIMD (`Scalar4 == Wide4 == Auto`) and `1..=16` worker bit-exact determinism across
 /// all refactored 2D subsystems (chains, soft springs, bullets, sensors, sleeping).
 #[test]
-fn wave_r1_2d_cross_simd_and_worker_determinism() {
+fn world_2d_cross_simd_and_worker_determinism() {
     let run = |simd_mode: SimdMode, workers: usize| {
         let mut w = World2d::try_with_config(
             Vec2::new(0.0, -9.81),

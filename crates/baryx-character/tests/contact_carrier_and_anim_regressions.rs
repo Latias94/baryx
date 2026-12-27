@@ -300,7 +300,7 @@ fn stationary_inner_proxy_does_not_enqueue_a_stale_pose() {
 }
 
 #[test]
-fn wave5d_foreign_proxy_shape_rejected_before_listener() {
+fn foreign_proxy_shape_rejected_before_listener() {
     struct Listener(usize);
     impl CharacterContactListener<Vec3> for Listener {
         fn validate(&mut self, _: &CharacterContact3d) -> bool {
@@ -353,7 +353,7 @@ fn wave5d_foreign_proxy_shape_rejected_before_listener() {
 }
 
 #[test]
-fn wave5d_offset_rotation_hits_only_the_padded_peer_3d() {
+fn offset_rotation_hits_only_the_padded_peer_3d() {
     use baryx_geom3d::{ConvexHull3d, Cylinder3d, TaperedCylinder3d};
     let mut world = World3d::new();
     let view = world.sync_queries().unwrap();

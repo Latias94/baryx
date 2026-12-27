@@ -232,7 +232,7 @@ mod hybrid {
 
 // CountingSystem measures the entire process. Keep all cases in one test even under libtest.
 #[test]
-fn wave5d_2d_audit() {
+fn world_2d_transactional_sleep_and_f64() {
     #[cfg(feature = "std")]
     unstepped_static_edits_stop_allocating();
     dropped_trial_restores_shared_constraint_payload();

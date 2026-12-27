@@ -497,15 +497,15 @@ fn check_character_debug_draw_zero_alloc() {
 }
 
 #[test]
-fn wave3_parity_features_do_not_allocate_in_steady_state() {
+fn character_parity_features_do_not_allocate_in_steady_state() {
     #[cfg(feature = "2d")]
-    check_wave3_2d();
+    check_character_parity_2d();
     #[cfg(feature = "3d")]
-    check_wave3_3d();
+    check_character_parity_3d();
 }
 
 #[cfg(feature = "2d")]
-fn check_wave3_2d() {
+fn check_character_parity_2d() {
     use baryx_2d::{
         BodyDesc2d, BuoyancySurface2d, CommandBuffer2d, ShapeDesc2d, World2d,
         foundation::math::Vec2,
@@ -639,7 +639,7 @@ fn check_wave3_2d() {
 }
 
 #[cfg(feature = "3d")]
-fn check_wave3_3d() {
+fn check_character_parity_3d() {
     use baryx_3d::{
         BodyDesc3d, Box3d, BuoyancySurface3d, Capsule3d, CommandBuffer3d, Shape3d, ShapeDesc3d,
         Vec3, World3d,

@@ -470,7 +470,7 @@ fn character_3d_tapered_cylinder_profile_and_debug_wireframe() {
 
 #[cfg(feature = "2d")]
 #[test]
-fn wave5d_offset_rotation_hits_only_the_padded_peer_2d() {
+fn offset_rotation_hits_only_the_padded_peer_2d() {
     let mut world = World2d::new();
     world.sync_queries();
     let point = Rot2::from_radians(0.6).rotate(Vec2::X * 2.32);

@@ -1691,7 +1691,7 @@ fn tier1_baryxwld_binary_roundtrip_continues_bit_identically() {
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 #[test]
-fn wave_r3_all_new_features_bit_exact_across_simd_and_workers() {
+fn softbody_features_bit_exact_across_simd_and_workers() {
     let run = |mode: SimdMode, pool: &dyn TaskScheduler| -> Vec<[u8; 32]> {
         let mut w = World3d::try_with_config(
             -Vec3::Y * 9.81,

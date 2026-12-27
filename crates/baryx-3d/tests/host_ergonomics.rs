@@ -286,7 +286,7 @@ fn host_contracts() {
     contacts_and_rollback();
     properties_and_joints();
     dimension_specific();
-    wave4b_debug_draw_stats_and_diff_3d();
+    debug_draw_stats_and_diff_3d();
     steady_state();
     let oracle = exercise(SimdMode::Scalar4, 1);
     for mode in [
@@ -504,7 +504,7 @@ impl DebugDraw3d for CountSink3d {
     }
 }
 
-fn wave4b_debug_draw_stats_and_diff_3d() {
+fn debug_draw_stats_and_diff_3d() {
     let mut w = World3d::new();
     let floor = w
         .create_body(BodyDesc3d::static_at(Vec3::new(0.0, -0.5, 0.0)))

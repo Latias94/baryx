@@ -1821,7 +1821,7 @@ fn cpr_p1_13_multi_row_vehicle_seam_sleep_and_transient_support_survival() {
 // Parity (Scalar4 == Wide4 == Avx2, 1..=16 workers) & Steady-State Zero Alloc
 // ============================================================================
 
-fn build_combined_wave_world(simd_mode: SimdMode) -> World3d {
+fn build_combined_solver_articulation_world(simd_mode: SimdMode) -> World3d {
     let mut w = World3d::try_with_config(
         Vec3::new(0.0, -9.81, 0.0),
         SolverConfig {
@@ -1918,10 +1918,10 @@ fn build_combined_wave_world(simd_mode: SimdMode) -> World3d {
 }
 
 #[test]
-fn wave_r2_1_simd_worker_parity_and_steady_state_zero_alloc() {
+fn solver_articulation_simd_worker_parity_and_steady_state_zero_alloc() {
     let mut digests = Vec::new();
     for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
-        let mut w = build_combined_wave_world(mode);
+        let mut w = build_combined_solver_articulation_world(mode);
         for _ in 0..30 {
             w.step(DT).unwrap();
         }
@@ -1957,7 +1957,7 @@ fn wave_r2_1_simd_worker_parity_and_steady_state_zero_alloc() {
     }
     for workers in [1usize, 2, 4, 8, 16] {
         let sched = WorkerCountScheduler(workers);
-        let mut w = build_combined_wave_world(SimdMode::Auto);
+        let mut w = build_combined_solver_articulation_world(SimdMode::Auto);
         for _ in 0..30 {
             w.step_with_scheduler(DT, &sched).unwrap();
         }
@@ -1969,7 +1969,7 @@ fn wave_r2_1_simd_worker_parity_and_steady_state_zero_alloc() {
     }
 
     // Steady-state zero allocations across step, capture_snapshot, restore_snapshot.
-    let mut w = build_combined_wave_world(SimdMode::Auto);
+    let mut w = build_combined_solver_articulation_world(SimdMode::Auto);
     w.reserve_rollback_capacity(16, 16, 64, 16).unwrap();
     let mut snap = World3dSnapshot::default();
     // Warm past free-fall (~25 ticks) so the articulation and vehicle have landed and all

@@ -283,7 +283,7 @@ fn character_2d_and_3d_set_shape_and_commit_motion_atomic_on_proxy_error() {
 }
 
 #[test]
-fn wave5d_pose_preflight_uses_final_fixture_and_local_coordinates() {
+fn pose_preflight_uses_final_fixture_and_local_coordinates() {
     macro_rules! check {
         ($world:expr, $buffer:ident, $point:expr) => {{
             let mut w = $world;

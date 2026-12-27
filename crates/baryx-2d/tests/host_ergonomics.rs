@@ -274,7 +274,7 @@ fn host_contracts() {
     contacts_and_rollback();
     properties_and_joints();
     dimension_specific();
-    wave4b_debug_draw_stats_profile_and_diff();
+    debug_draw_stats_profile_and_diff_2d();
     steady_state();
     let oracle = exercise(SimdMode::Scalar4, 1);
     for mode in [
@@ -397,7 +397,7 @@ impl DebugDraw2d for CountSink2d {
     }
 }
 
-fn wave4b_debug_draw_stats_profile_and_diff() {
+fn debug_draw_stats_profile_and_diff_2d() {
     use std::sync::Arc;
 
     // 1. Shape2d::Scaled emits exact finite scaled wireframes for all primitive kinds.
