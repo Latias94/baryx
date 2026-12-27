@@ -5,24 +5,29 @@ world. The crate uses `#![no_std]` with `alloc` and `#![forbid(unsafe_code)]`. T
 default `std` feature forwards native scheduler support; use `default-features = false`
 for portable builds.
 
-## Register and step
+## Create, step, and restore
 
 ```rust
 use baryx_3d::{BodyPose3d, PhysicsError, Quat, Vec3, World3d, World3dSnapshot};
+use baryx_core::RollbackParticipant;
 use baryx_softbody::{SoftBodyAsset3d, SoftBodyController3d};
 
 fn main() -> Result<(), PhysicsError> {
     let mut world = World3d::new();
     let cloth = SoftBodyAsset3d::cloth_grid(13, 9, 0.1, 0.025, 1e-6, 0.002)?;
     let pose = BodyPose3d::new(Vec3::Y, Quat::IDENTITY);
-    let mut sheet = SoftBodyController3d::register(&mut world, 7, cloth, pose, Default::default())?;
+    let mut sheet = SoftBodyController3d::new(cloth, pose, Default::default())?;
     // Wind is a world-space air velocity (m/s) used by aerodynamic drag and lift.
     sheet.set_wind(Vec3::Z * 2.0)?;
     let mut saved = World3dSnapshot::default();
+    let mut payload = Vec::new();
     world.capture_snapshot(&mut saved);
+    sheet.capture_state(&mut payload);
     sheet.step(&mut world, 1.0 / 60.0)?;
     let digest = sheet.state_digest();
+    sheet.validate_state(&payload)?;
     world.restore_snapshot(&saved)?;
+    sheet.restore_state(&payload)?;
     sheet.step(&mut world, 1.0 / 60.0)?;
     assert_eq!(sheet.state_digest(), digest);
     Ok(())
@@ -61,7 +66,7 @@ fn main() -> Result<(), PhysicsError> {
         ..Default::default()
     };
     let head = BodyPose3d::new(Vec3::new(0.0, 1.6, 0.0), Quat::IDENTITY);
-    let mut hair = SoftBodyController3d::register(&mut world, 11, asset, head, cfg)?;
+    let mut hair = SoftBodyController3d::new(asset, head, cfg)?;
     hair.set_reference_frame(head, 1.0 / 60.0)?;
     hair.set_local_colliders(&[LocalCollider3d::sphere(Vec3::new(0.0, -0.15, 0.08), 0.1)])?;
     hair.set_wind_zones(&[WindZone3d::Directional {
@@ -74,15 +79,17 @@ fn main() -> Result<(), PhysicsError> {
 }
 ```
 
-Keep each controller paired with the registering world. Choose a unique stable extension
-ID and register every extension before capturing the first snapshot. `step` and
-`step_with_scheduler` advance the host once; if either the soft solve or the host step
-returns an error, the core transaction and controller backup roll both simulations back.
+The host owns each controller. The compatibility constructor `register` delegates to
+`new` and ignores its world and ID arguments. Keep each controller paired with its
+world throughout simulation. `step` and `step_with_scheduler` advance the host once.
+If either the soft solve or the host step returns an error, the core transaction and
+controller backup roll both simulations back.
 
 For multiple extensions, call `prepare_step(&mut world, dt, &scheduler)` on each in a
 stable order, then `world.step_with_scheduler(dt, &scheduler)` once. Duplicate
-preparation for the same tick fails. Capture a world snapshot before the first
-preparation if the entire group must roll back together.
+preparation for the same tick fails. For group rollback, capture the world and every
+participant before the first preparation. Validate all payloads before restoring the
+world, then restore each participant in order. Clear and reuse the payload buffers.
 
 ## Geometry, materials, and v0.4 capabilities
 
@@ -152,9 +159,13 @@ particle motion for aerodynamic drag and lift (not a constant acceleration). XPB
 scale compliance by the inverse squared substep duration and reset Lagrange multipliers
 each substep.
 
-Rigid coupling queries one published scene, predicts body motion across soft substeps,
-and builds conservative per-body swept bounds (`|Δp| + R |Δθ|`) alongside substep-swept
-`LocalCollider3d` proxies and triangle back-face recovery (`triangle_thickness`). Free
+Rigid coupling queries the scene BVH for each padded soft-body AABB. A second
+moving-body query pads by `rigid_sweep_speed * dt` to include incoming colliders.
+The default bound is 5,000 m/s. Increase it if scripted travel or rotating tips can
+move faster. Candidates are refined by swept bounds and sorted by shape handle.
+Face CCD uses oriented convex support points and conservative advancement. Dynamic
+bodies receive position pullback and linear and angular impulses before host integration.
+Free
 particles resolve up to `max_rigid_contacts_per_particle` (1..=5) nonsensor bodies using
 split-impulse reactions; body pins use explicit attachment constraints. Point impulses
 include angular response and commit in deterministic body and particle order.
@@ -175,13 +186,14 @@ mode with masked tails and worker-local vector staging, committing each color in
 row order. `InlineScheduler` and a warmed `ResidentThreadPool` reuse all simulation
 storage with zero steady-state heap allocations.
 
-The rollback extension fingerprints the rest geometry, solver configuration, and world
+The controller fingerprints the rest geometry, solver configuration, and world
 precision. Its Tier-1 binary state is **section-framed** via a canonical section bitmask:
 a fixed base record (header, base particles, skinned targets) followed only by active
 optional sections (tears, local space, Cosserat rods, local colliders, wind zones, LOD,
 plasticity, vertex-split topology, animation targets, and frame metadata). Full worst-case
-capacity is reserved upfront so section transitions never reallocate. Host `shift_origin`
-updates the shared origin, local reference frame, and wind zones atomically. With
+capacity is reserved upfront so section transitions never reallocate. Call `shift_origin`
+on the host and each participant with the same delta. Include each participant's
+`encode_deterministic` output when hashing the full scene. With
 `f64-world`, use `SoftBodyController3dF64`.
 
 ### Errors
@@ -194,7 +206,7 @@ Fallible builders, runtime setters, raycasts, and step methods return `PhysicsEr
   degenerate geometry, duplicate same-tick `prepare_step`, or forged/mismatched snapshot
   payloads.
 - `PhysicsError::InvalidHandle` when attaching particles to an invalid or removed rigid
-  body, or referencing an unknown extension state.
+  body.
 
 ## Cargo features
 

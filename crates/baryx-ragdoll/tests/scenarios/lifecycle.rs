@@ -1,5 +1,6 @@
 use super::*;
 use baryx_3d::{DigestMode, JointFrame3d, World3dSnapshot};
+use baryx_core::RollbackParticipant;
 use baryx_ragdoll::{
     AdditionalJointDesc3d, RagdollJointLimits3d, RagdollMode, RagdollPool3d, SkeletonMapper,
     StabilizeParams,
@@ -174,10 +175,13 @@ fn shoulder_brace_reset_snapshot_and_binary_replay() {
     let before = digest(&w);
     let mut snap = World3dSnapshot::default();
     w.capture_snapshot(&mut snap);
+    let mut snap_payload = Vec::new();
+    pool.capture_state(&mut snap_payload);
     pool.reset_warm_start(&mut w, 0).unwrap();
     let cleared = digest(&w);
     assert_ne!(before, cleared);
     w.restore_snapshot(&snap).unwrap();
+    pool.restore_state(&snap_payload).unwrap();
     for joint in joints {
         w.reset_joint_warm_start(joint).unwrap();
     }
@@ -188,8 +192,12 @@ fn shoulder_brace_reset_snapshot_and_binary_replay() {
     pool.set_active_target_with_velocity(0, &prev, &curr, DT)
         .unwrap();
     w.capture_snapshot(&mut snap);
+    let mut snap_payload = Vec::new();
+    pool.capture_state(&mut snap_payload);
     let mut bytes = Vec::new();
     w.encode_binary_state(&mut bytes).unwrap();
+    let mut bytes_payload = Vec::new();
+    pool.capture_state(&mut bytes_payload);
     let advance = |w: &mut World3d, pool: &mut RagdollPool3d| {
         for _ in 0..12 {
             pool.step(w, DT).unwrap();
@@ -210,8 +218,10 @@ fn shoulder_brace_reset_snapshot_and_binary_replay() {
     let expected = advance(&mut w, &mut pool);
     pool.set_active_target(0, &prev).unwrap();
     w.restore_snapshot(&snap).unwrap();
+    pool.restore_state(&snap_payload).unwrap();
     assert_eq!(advance(&mut w, &mut pool), expected);
     w.decode_binary_state(&bytes).unwrap();
+    pool.restore_state(&bytes_payload).unwrap();
     let mut reencoded = Vec::new();
     w.encode_binary_state(&mut reencoded).unwrap();
     assert_eq!(bytes, reencoded);
@@ -220,7 +230,7 @@ fn shoulder_brace_reset_snapshot_and_binary_replay() {
 
 #[cfg(feature = "std")]
 #[test]
-fn mode_polling_observes_complete_gain_sets_during_restore() {
+fn participant_restores_complete_gain_sets() {
     let asset = RagdollAsset3d::humanoid_preset().unwrap();
     let poses = bind(&asset, drop_pose());
     let mut w = World3d::new();
@@ -228,6 +238,8 @@ fn mode_polling_observes_complete_gain_sets_during_restore() {
     pool.spawn(&mut w, ACTIVE, &poses, &poses, DT).unwrap();
     let mut a = World3dSnapshot::default();
     w.capture_snapshot(&mut a);
+    let mut a_payload = Vec::new();
+    pool.capture_state(&mut a_payload);
     let other = RagdollMode::ActiveDrive {
         stiffness: 100.,
         damping: 5.,
@@ -236,17 +248,14 @@ fn mode_polling_observes_complete_gain_sets_during_restore() {
     pool.set_mode(&mut w, 0, other).unwrap();
     let mut b = World3dSnapshot::default();
     w.capture_snapshot(&mut b);
-    let instance = pool.instance(0).unwrap();
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            for _ in 0..100_000 {
-                let mode = instance.mode();
-                assert!(mode == ACTIVE || mode == other);
-            }
-        });
-        for _ in 0..128 {
-            w.restore_snapshot(&a).unwrap();
-            w.restore_snapshot(&b).unwrap();
-        }
-    });
+    let mut b_payload = Vec::new();
+    pool.capture_state(&mut b_payload);
+    for _ in 0..128 {
+        w.restore_snapshot(&a).unwrap();
+        pool.restore_state(&a_payload).unwrap();
+        assert_eq!(pool.instance(0).unwrap().mode(), ACTIVE);
+        w.restore_snapshot(&b).unwrap();
+        pool.restore_state(&b_payload).unwrap();
+        assert_eq!(pool.instance(0).unwrap().mode(), other);
+    }
 }

@@ -23,18 +23,17 @@ use crate::{
     },
     wind::sample_wind_zones,
 };
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 use baryx_3d::{DVec3, Quat, TaskScheduler, Vec3, World3dCore, WorldPos3};
 use baryx_foundation::{
     math::{abs_f32, ceil_f32, flush_subnormal_f32, max_f32, min_f32, powf, sqrt_f32, sqrt_f64},
     simd::SimdLevel,
 };
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 const AUTO_RECENTER_THRESHOLD_SQ: f32 = 64.0; // 8.0 metres
 
 pub(crate) struct Solver<P: WorldPos3> {
-    pub(crate) manual_pins: Arc<[AtomicU32]>,
+    pub(crate) manual_pins: Vec<u32>,
     pub(crate) tear_events: Vec<SoftBodyTearEvent>,
     emitted_edges: Vec<u32>,
     lra_queue: Vec<usize>,
@@ -67,11 +66,10 @@ pub(crate) struct Solver<P: WorldPos3> {
 
 impl<P: WorldPos3> Solver<P> {
     fn follows_skeleton(&self, a: &SoftBodyAsset3d, i: usize) -> bool {
-        a.weights.get(i) == Some(&0.)
-            && self.manual_pins[i / 32].load(Relaxed) & (1 << (i % 32)) == 0
+        a.weights.get(i) == Some(&0.) && self.manual_pins[i / 32] & (1 << (i % 32)) == 0
     }
 
-    pub fn new(extension_id: u32, a: &SoftBodyAsset3d, c: SoftBodyConfig3d) -> Result<Self> {
+    pub fn new(a: &SoftBodyAsset3d, c: SoftBodyConfig3d) -> Result<Self> {
         let base_n = a.particle_count();
         let split_cap = effective_split_capacity(a, c)?;
         let max_n = base_n + split_cap;
@@ -116,9 +114,7 @@ impl<P: WorldPos3> Solver<P> {
             VertexSplitScratch::new(0, 0)
         };
         Ok(Self {
-            manual_pins: (0..base_n.div_ceil(32))
-                .map(|_| AtomicU32::new(0))
-                .collect(),
+            manual_pins: vec![0; base_n.div_ceil(32)],
             tear_events: Vec::with_capacity(a.distances.len() + extra_edges),
             emitted_edges: vec![
                 0;
@@ -171,7 +167,7 @@ impl<P: WorldPos3> Solver<P> {
             hair_grid,
             split_scratch,
             manifold,
-            coupling: CollidingShapeCache::new(extension_id, a, c)?,
+            coupling: CollidingShapeCache::new(a, c)?,
         })
     }
 

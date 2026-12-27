@@ -4,6 +4,7 @@ use baryx_3d::{
     PureParallelContactFilter, ShapeId, Sphere3d, World3dSnapshot,
     prepare_static_chunk_heightfield,
 };
+use baryx_core::RollbackParticipant;
 use baryx_ragdoll::{RagdollCollisionFilter, RagdollMode, RagdollPool3d};
 
 #[test]
@@ -109,18 +110,30 @@ fn multiple_pools_filter_only_their_own_disabled_pairs() {
     let first_bodies = first.instance(0).unwrap().body_ids();
     let second_bodies = first.instance(1).unwrap().body_ids();
     let third_bodies = second.instance(0).unwrap().body_ids();
-    let mut filter = RagdollCollisionFilter::new();
-    filter.include(first.collision_filter());
-    filter.include(second.collision_filter());
+    fn send_sync<T: Send + Sync>(_: &T) {}
+    let filters = [first.collision_filter(), second.collision_filter()];
+    send_sync(&filters);
+    let filter = |a, b| {
+        filters
+            .iter()
+            .all(|f: &RagdollCollisionFilter<'_>| f.should_collide_bodies(a, b))
+    };
     let shape = ShapeId::from_raw(0, 1);
     for &(parent, child) in matrix {
         for bodies in [first_bodies, second_bodies, third_bodies] {
-            assert!(!filter.should_collide(shape, bodies[child], 0, shape, bodies[parent], 0));
+            assert!(!filters.iter().all(|f| f.should_collide(
+                shape,
+                bodies[child],
+                0,
+                shape,
+                bodies[parent],
+                0
+            )));
         }
-        assert!(filter.should_collide_bodies(first_bodies[parent], third_bodies[child]));
+        assert!(filter(first_bodies[parent], third_bodies[child]));
     }
     world
-        .step_with_filter(DT, &InlineScheduler, &filter)
+        .step_with_filter(DT, &InlineScheduler, &filters[0])
         .unwrap();
     assert!(world.events().contacts.iter().any(|event| {
         first_bodies.contains(&event.body_a) && third_bodies.contains(&event.body_b)
@@ -169,6 +182,8 @@ fn velocity_handoff_park_and_replay_preserve_ids_and_exact_state() {
     }
     let mut snapshot = World3dSnapshot::default();
     world.capture_snapshot(&mut snapshot);
+    let mut snapshot_payload = Vec::new();
+    pool.capture_state(&mut snapshot_payload);
     let before = world.state_digest(DigestMode::ExactInternal).unwrap();
     let mut poses = vec![Transform3::IDENTITY; bodies.len()];
     let mut trace = Vec::new();
@@ -199,6 +214,7 @@ fn velocity_handoff_park_and_replay_preserve_ids_and_exact_state() {
     assert!(world.events().contacts.is_empty());
 
     world.restore_snapshot(&snapshot).unwrap();
+    pool.restore_state(&snapshot_payload).unwrap();
     assert_eq!(pool.instance(0).unwrap().mode(), RagdollMode::Dynamic);
     assert_eq!(
         before,
@@ -303,6 +319,8 @@ fn active_drive_tracks_with_host_balance_and_restores_cached_targets() {
     assert_eq!(landed_feet, [true; 2]);
     let mut snapshot = World3dSnapshot::default();
     world.capture_snapshot(&mut snapshot);
+    let mut snapshot_payload = Vec::new();
+    pool.capture_state(&mut snapshot_payload);
     let before = world.state_digest(DigestMode::ExactInternal).unwrap();
     let mut poses = vec![Transform3::IDENTITY; asset.bones().len()];
     let mut replay = |world: &mut World3d, pool: &mut RagdollPool3d| {
@@ -342,14 +360,20 @@ fn active_drive_tracks_with_host_balance_and_restores_cached_targets() {
         )
     };
     let expected = replay(&mut world, &mut pool);
+    let mut original = Vec::new();
+    pool.capture_state(&mut original);
     pool.set_active_target(0, &vec![Transform3::IDENTITY; asset.bones().len()])
         .unwrap();
-    assert_ne!(
+    let mut changed = Vec::new();
+    pool.capture_state(&mut changed);
+    assert_ne!(original, changed);
+    assert_eq!(
         expected.0,
         world.state_digest(DigestMode::ExactInternal).unwrap()
     );
     pool.park(&mut world, 0).unwrap();
     world.restore_snapshot(&snapshot).unwrap();
+    pool.restore_state(&snapshot_payload).unwrap();
     assert_eq!(
         before,
         world.state_digest(DigestMode::ExactInternal).unwrap()

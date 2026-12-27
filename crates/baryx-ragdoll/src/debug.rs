@@ -174,16 +174,16 @@ impl<P: WorldPos3> RagdollPool3d<P> {
 }
 
 #[cfg(feature = "articulation")]
-impl ArticulatedRagdoll3d {
+impl<P: WorldPos3> ArticulatedRagdoll3d<P> {
     /// Emit bone segments, pivot frames, swing-cone arcs, and active-drive target axes
     /// relative to the world origin without heap allocations.
-    pub fn debug_draw<P: WorldPos3>(&self, world: &World3dCore<P>, sink: &mut dyn DebugDraw3d) {
+    pub fn debug_draw(&self, world: &World3dCore<P>, sink: &mut dyn DebugDraw3d) {
         self.debug_draw_relative_to(world, P::default(), sink);
     }
 
     /// Emit bone segments, pivot frames, swing-cone arcs, and active-drive target axes
     /// relative to `origin` without heap allocations.
-    pub fn debug_draw_relative_to<P: WorldPos3>(
+    pub fn debug_draw_relative_to(
         &self,
         world: &World3dCore<P>,
         origin: P,

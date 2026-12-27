@@ -1,10 +1,11 @@
-use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, vec, vec::Vec};
 use baryx_3d::{
     AngularLimitRange3d, ArticulationId, ArticulationJoint, ArticulationJointDynamics,
     ArticulationLinkId, ArticulationSoftLimit, ArticulationTree, Base, BodyPose3d,
-    CoreCheckpoint3d, DVec3, Drive, IkResult3d, IkSettings3d, IkTarget3d, JointState, LinkBody,
+    CoreCheckpoint3d, Drive, IkResult3d, IkSettings3d, IkTarget3d, JointState, LinkBody,
     PhysicsError, Transform3, Vec3, World3dCore, WorldPos3, normalize_angular_limits,
 };
+use baryx_core::RollbackParticipant;
 use baryx_foundation::hash::CanonicalHasher;
 use baryx_foundation::math::{Mat3, SymMat3, abs_f32, flush_subnormal_f32};
 
@@ -13,16 +14,15 @@ use crate::math::{
     Res, check, clamp_angle, compose, finite, read_poses, rotation, timestep, transform,
     validate_position,
 };
-use crate::state::{ArticulatedControlState, ArticulatedExtension};
+use crate::state::ArticulatedControlState;
 use crate::{RagdollAsset3d, RagdollBoneDesc3d, RagdollDrive3d, RagdollJointLimits3d};
 
 /// A floating-base Featherstone ragdoll compiled from the same asset as an impulse pool.
 ///
-/// The world owns generalized coordinates, motor targets, collider state, and the registered
-/// control rollback extension (`controls`, `world_targets`, and `hit_reaction`), so world
-/// snapshots, binary frames, `ExactInternal` digests, and `shift_origin` cover the entire
-/// articulated controller deterministically. Parked pooling is specific to the impulse backend.
-pub struct ArticulatedRagdoll3d {
+/// The world owns generalized coordinates, motors and colliders. Capture this
+/// participant alongside it for controls, world-space targets and hit reactions.
+pub struct ArticulatedRagdoll3d<P: WorldPos3 = Vec3> {
+    precision: core::marker::PhantomData<P>,
     asset: RagdollAsset3d,
     id: ArticulationId,
     links: Box<[ArticulationLinkId]>,
@@ -31,15 +31,15 @@ pub struct ArticulatedRagdoll3d {
     rollback_tree: ArticulationTree,
     tau_scratch: Vec<f32>,
     support: Vec<Vec3>,
-    state: Arc<ArticulatedControlState>,
+    state: ArticulatedControlState,
 }
 
-impl ArticulatedRagdoll3d {
+impl<P: WorldPos3> ArticulatedRagdoll3d<P> {
     /// Builds a floating pelvis and parent-first revolute or spherical links at the bind pose.
     ///
     /// Uses the full central tensor in the pivot frame. The tree backend supports circular
     /// cones and tree edges only. Unequal half angles or loop joints return InvalidParameter.
-    pub fn spawn<P: WorldPos3>(
+    pub fn spawn(
         world: &mut World3dCore<P>,
         asset: RagdollAsset3d,
         origin: BodyPose3d<P>,
@@ -49,7 +49,7 @@ impl ArticulatedRagdoll3d {
 
     /// Configure intra-tree collisions and optional armature, damping and friction per
     /// child in bone order. An empty slice selects native defaults for all child links.
-    pub fn spawn_with_options<P: WorldPos3>(
+    pub fn spawn_with_options(
         world: &mut World3dCore<P>,
         asset: RagdollAsset3d,
         origin: BodyPose3d<P>,
@@ -70,7 +70,7 @@ impl ArticulatedRagdoll3d {
     /// Configure intra-tree collisions, per-child joint dynamics, compliant soft limits,
     /// and dual-space [`PhysicsControlSettings3d`] (including native RNEA gravity compensation).
     #[allow(clippy::too_many_arguments)]
-    pub fn spawn_with_control<P: WorldPos3>(
+    pub fn spawn_with_control(
         world: &mut World3dCore<P>,
         asset: RagdollAsset3d,
         origin: BodyPose3d<P>,
@@ -177,24 +177,17 @@ impl ArticulatedRagdoll3d {
         let tau_scratch = vec![0.0f32; shadow.dof_count()];
         let mut bind_p = vec![origin; bones.len()];
         asset.write_bind_poses(origin, &mut bind_p)?;
-        let state = Arc::new(ArticulatedControlState::new(&bind_p, &control)?);
-        let is_f64 = core::mem::size_of::<P>() == core::mem::size_of::<DVec3>();
-
+        let mut state = ArticulatedControlState::new(&bind_p, &control)?;
         let (id, links) =
             world.try_core_transaction(&mut CoreCheckpoint3d::default(), |world| {
                 let id = world.create_articulation_at(tree, origin.p)?;
                 let links = attach_colliders(world, id, bones, &bone_in_link)?;
-                let topology = articulated_topology_digest(&asset, id)?;
-                world.register_extension(Box::new(ArticulatedExtension {
-                    id: articulated_extension_id(id)?,
-                    topology,
-                    state: state.clone(),
-                    is_f64,
-                }))?;
+                state.topology = articulated_topology_digest(&asset, id)?;
                 Ok((id, links))
             })?;
         let support = vec![Vec3::ZERO; bones.len()];
         Ok(Self {
+            precision: core::marker::PhantomData,
             asset,
             support,
             id,
@@ -229,43 +222,36 @@ impl ArticulatedRagdoll3d {
     /// Updates dual-space [`PhysicsControlSettings3d`] for this articulated ragdoll.
     pub fn set_physics_control(&mut self, settings: PhysicsControlSettings3d) -> Res {
         let validated = settings.validated(self.links.len())?;
-        self.state.lock().control().set_settings(&validated)
+        self.state.control.set_settings(&validated)
     }
 
     /// Reads the rollback-authoritative [`PhysicsControlSettings3d`] for this articulated ragdoll.
     pub fn physics_control(&self) -> PhysicsControlSettings3d {
-        self.state.lock().control().to_settings()
+        self.state.control().to_settings()
     }
 
     /// Updates the desired world-space pose and velocity for a controlled bone without allocating.
-    pub fn set_world_control_target<P: WorldPos3>(
+    pub fn set_world_control_target(
         &mut self,
         bone_index: usize,
         pose: BodyPose3d<P>,
         linear_vel: Vec3,
         angular_vel: Vec3,
     ) -> Res {
-        self.state.lock().control().set_world_target(
-            bone_index,
-            pose,
-            linear_vel,
-            angular_vel,
-            true,
-        )
+        self.state
+            .control
+            .set_world_target(bone_index, pose, linear_vel, angular_vel, true)
     }
 
     /// Atomically validates and updates all bone world-space control targets from a world-space
     /// animation pose slice. Any invalid pose leaves existing targets untouched.
-    pub fn set_world_control_poses<P: WorldPos3>(&mut self, poses: &[BodyPose3d<P>]) -> Res {
-        self.state
-            .lock()
-            .control()
-            .set_world_targets_from_poses(poses, true)
+    pub fn set_world_control_poses(&mut self, poses: &[BodyPose3d<P>]) -> Res {
+        self.state.control.set_world_targets_from_poses(poses, true)
     }
 
     /// Applies an impact impulse to `bone_index` and relaxes stiffness across its subtree,
     /// recovering smoothly over `recovery_seconds`.
-    pub fn apply_hit_reaction<P: WorldPos3>(
+    pub fn apply_hit_reaction(
         &mut self,
         world: &mut World3dCore<P>,
         bone_index: usize,
@@ -295,22 +281,18 @@ impl ArticulatedRagdoll3d {
                 Vec3::ZERO,
             )?;
         }
-        self.state.lock().set_hit_reaction(hit);
+        self.state.set_hit_reaction(hit);
         Ok(())
     }
 
     /// Returns the currently active localized hit-reaction state.
     pub fn hit_reaction(&self) -> HitReactionBlend3d {
-        self.state.lock().hit_reaction()
+        self.state.hit_reaction()
     }
 
     /// Computes exact RNEA generalized gravity torques `g(q)` into `out_tau` (`len == dof_count`)
     /// with zero steady-state allocations.
-    pub fn compute_gravity_torques<P: WorldPos3>(
-        &mut self,
-        world: &World3dCore<P>,
-        out_tau: &mut [f32],
-    ) -> Res {
+    pub fn compute_gravity_torques(&mut self, world: &World3dCore<P>, out_tau: &mut [f32]) -> Res {
         self.sync_shadow(world)?;
         self.shadow
             .compute_generalized_gravity_force(world.gravity(), out_tau)
@@ -318,11 +300,7 @@ impl ArticulatedRagdoll3d {
 
     /// Computes exact RNEA generalized Coriolis & centrifugal torques `C(q, qdot) * qdot`
     /// into `out_tau` (`len == dof_count`) with zero steady-state allocations.
-    pub fn compute_coriolis_torques<P: WorldPos3>(
-        &mut self,
-        world: &World3dCore<P>,
-        out_tau: &mut [f32],
-    ) -> Res {
+    pub fn compute_coriolis_torques(&mut self, world: &World3dCore<P>, out_tau: &mut [f32]) -> Res {
         self.sync_shadow(world)?;
         self.shadow.compute_coriolis_and_centrifugal_force(out_tau)
     }
@@ -336,7 +314,7 @@ impl ArticulatedRagdoll3d {
     /// is that of the bone. For large worlds see [Self::solve_ik_relative_to].
     /// Solves Damped Least-Squares multibody IK on the articulated skeleton and writes the
     /// resulting parent-local bone poses into `out_local_poses` (ready for [`Self::set_active_target`]).
-    pub fn solve_ik<P: WorldPos3>(
+    pub fn solve_ik(
         &mut self,
         world: &World3dCore<P>,
         target: IkTarget3d,
@@ -349,7 +327,7 @@ impl ArticulatedRagdoll3d {
     /// As [Self::solve_ik], with target position and output root translation
     /// relative to a precise world origin. The point and orientation refer to
     /// the bone frame, independent of how the inboard pivot was authored.
-    pub fn solve_ik_relative_to<P: WorldPos3>(
+    pub fn solve_ik_relative_to(
         &mut self,
         world: &World3dCore<P>,
         origin: P,
@@ -396,7 +374,7 @@ impl ArticulatedRagdoll3d {
     /// [`crate::BoneControl3d`] and [`HitReactionBlend3d`]), per-bone residual RNEA gravity
     /// compensation via native feedforward torques, and [`crate::WorldSpaceControl3d`] root/chest
     /// balance impulses before a world step.
-    pub fn prepare_control<P: WorldPos3>(
+    pub fn prepare_control(
         &mut self,
         world: &mut World3dCore<P>,
         local_targets: &[Transform3],
@@ -405,7 +383,7 @@ impl ArticulatedRagdoll3d {
     ) -> Res {
         let (was_sleeping, old_sleep_time) =
             world.save_articulation_state(self.id, &mut self.rollback_tree)?;
-        let old_hit = self.state.lock().hit_reaction();
+        let old_hit = self.state.hit_reaction();
         let res = self.prepare_control_inner(world, local_targets, base_gains, dt);
         if res.is_err() {
             let _ = world.restore_articulation_state(
@@ -414,12 +392,12 @@ impl ArticulatedRagdoll3d {
                 was_sleeping,
                 old_sleep_time,
             );
-            self.state.lock().set_hit_reaction(old_hit);
+            self.state.set_hit_reaction(old_hit);
         }
         res
     }
 
-    fn prepare_control_inner<P: WorldPos3>(
+    fn prepare_control_inner(
         &mut self,
         world: &mut World3dCore<P>,
         local_targets: &[Transform3],
@@ -431,15 +409,14 @@ impl ArticulatedRagdoll3d {
         let base_gains = base_gains.validated()?;
         transform(local_targets[0])?;
 
-        let guard = self.state.lock();
-        let control = guard.control();
+        let control = self.state.control();
         let ctrl_enabled = control.control_enabled();
         let base_gc = if ctrl_enabled {
             control.gravity_compensation()
         } else {
             0.0
         };
-        let mut hit = guard.hit_reaction();
+        let mut hit = self.state.hit_reaction();
         let hit_active = hit.is_active();
         let hit_stiff = hit.stiffness_scale();
         let hit_damp = hit.damping_scale();
@@ -464,7 +441,6 @@ impl ArticulatedRagdoll3d {
                 let eff_scale = residual(&self.asset, i, bone_scale);
                 abs_f32(eff_scale) > 1e-6
             });
-        drop(guard);
 
         if need_rnea {
             self.sync_shadow(world)?;
@@ -472,8 +448,7 @@ impl ArticulatedRagdoll3d {
                 .compute_generalized_gravity_force(gravity, &mut self.tau_scratch)?;
         }
 
-        let guard = self.state.lock();
-        let control = guard.control();
+        let control = self.state.control();
         let bones = self.asset.bones();
         let targets = bones.iter().enumerate().skip(1).map(|(i, bone)| {
             let joint = bone.joint.ok_or(PhysicsError::InvalidParameter)?;
@@ -617,7 +592,7 @@ impl ArticulatedRagdoll3d {
         }
         if hit_active {
             hit.advance(dt);
-            guard.set_hit_reaction(hit);
+            self.state.set_hit_reaction(hit);
         }
         Ok(())
     }
@@ -625,7 +600,7 @@ impl ArticulatedRagdoll3d {
     /// Atomically calls [`Self::prepare_control`] and advances the world by `dt`.
     /// On any error, rolls back drives, feedforward torques, world-control impulses,
     /// sleep state, and [`HitReactionBlend3d`] without allocating.
-    pub fn step_control<P: WorldPos3>(
+    pub fn step_control(
         &mut self,
         world: &mut World3dCore<P>,
         local_targets: &[Transform3],
@@ -634,7 +609,7 @@ impl ArticulatedRagdoll3d {
     ) -> Res {
         let (was_sleeping, old_sleep_time) =
             world.save_articulation_state(self.id, &mut self.rollback_tree)?;
-        let old_hit = self.state.lock().hit_reaction();
+        let old_hit = self.state.hit_reaction();
         let res = self
             .prepare_control_inner(world, local_targets, base_gains, dt)
             .and_then(|()| world.step(dt));
@@ -645,22 +620,18 @@ impl ArticulatedRagdoll3d {
                 was_sleeping,
                 old_sleep_time,
             );
-            self.state.lock().set_hit_reaction(old_hit);
+            self.state.set_hit_reaction(old_hit);
         }
         res
     }
 
     /// Writes each bone's world transform, not its inboard pivot transform.
-    pub fn read_world_poses<P: WorldPos3>(
-        &self,
-        world: &World3dCore<P>,
-        out: &mut [Transform3],
-    ) -> Res {
+    pub fn read_world_poses(&self, world: &World3dCore<P>, out: &mut [Transform3]) -> Res {
         self.read_world_poses_relative_to(world, P::default(), out)
     }
 
     /// Writes world-oriented skinning transforms relative to a render origin.
-    pub fn read_world_poses_relative_to<P: WorldPos3>(
+    pub fn read_world_poses_relative_to(
         &self,
         world: &World3dCore<P>,
         origin: P,
@@ -676,16 +647,12 @@ impl ArticulatedRagdoll3d {
     }
 
     /// Writes parent-local bone transforms, with the root relative to the world origin.
-    pub fn read_local_bone_poses<P: WorldPos3>(
-        &self,
-        world: &World3dCore<P>,
-        out: &mut [Transform3],
-    ) -> Res {
+    pub fn read_local_bone_poses(&self, world: &World3dCore<P>, out: &mut [Transform3]) -> Res {
         self.read_local_bone_poses_relative_to(world, P::default(), out)
     }
 
     /// Writes parent-local bone transforms, with only the root relative to the supplied origin.
-    pub fn read_local_bone_poses_relative_to<P: WorldPos3>(
+    pub fn read_local_bone_poses_relative_to(
         &self,
         world: &World3dCore<P>,
         origin: P,
@@ -702,7 +669,7 @@ impl ArticulatedRagdoll3d {
 
     /// Sets native PD drives from parent-local animation orientations, projected into limits.
     /// The root position and orientation are integrated freely; translations are not driven.
-    pub fn set_active_target<P: WorldPos3>(
+    pub fn set_active_target(
         &self,
         world: &mut World3dCore<P>,
         local_poses: &[Transform3],
@@ -712,7 +679,7 @@ impl ArticulatedRagdoll3d {
     }
 
     /// Set native orientation and parent-frame velocity targets from consecutive samples.
-    pub fn set_active_target_with_velocity<P: WorldPos3>(
+    pub fn set_active_target_with_velocity(
         &self,
         world: &mut World3dCore<P>,
         prev_local: &[Transform3],
@@ -724,7 +691,7 @@ impl ArticulatedRagdoll3d {
         self.set_targets(world, Some(prev_local), curr_local, dt, gains)
     }
 
-    fn set_targets<P: WorldPos3>(
+    fn set_targets(
         &self,
         world: &mut World3dCore<P>,
         previous: Option<&[Transform3]>,
@@ -775,7 +742,7 @@ impl ArticulatedRagdoll3d {
     }
 
     /// Disables all motors while retaining joint limits and collision shapes.
-    pub fn clear_active_target<P: WorldPos3>(&self, world: &mut World3dCore<P>) -> Res {
+    pub fn clear_active_target(&self, world: &mut World3dCore<P>) -> Res {
         world.set_articulation_targets(
             self.id,
             core::iter::repeat_n(Ok(None), self.links.len() - 1),
@@ -783,12 +750,11 @@ impl ArticulatedRagdoll3d {
     }
 
     /// Retires this tree and its colliders. Do not call while replaying its topology.
-    pub fn destroy<P: WorldPos3>(self, world: &mut World3dCore<P>) -> Res {
-        world.destroy_articulation(self.id)?;
-        world.unregister_extension(articulated_extension_id(self.id)?)
+    pub fn destroy(self, world: &mut World3dCore<P>) -> Res {
+        world.destroy_articulation(self.id)
     }
 
-    fn sync_shadow<P: WorldPos3>(&mut self, world: &World3dCore<P>) -> Res<P> {
+    fn sync_shadow(&mut self, world: &World3dCore<P>) -> Res<P> {
         let root_pose = world.articulation_link_pose(self.links[0])?;
         let root_vel = world.articulation_link_velocity(self.links[0])?;
         self.shadow.set_base_state(
@@ -809,17 +775,30 @@ impl ArticulatedRagdoll3d {
         Ok(root_pose.p)
     }
 
-    fn pose<P: WorldPos3>(&self, world: &World3dCore<P>, index: usize) -> Res<BodyPose3d<P>> {
+    fn pose(&self, world: &World3dCore<P>, index: usize) -> Res<BodyPose3d<P>> {
         let link = world.articulation_link_pose(self.links[index])?;
         Ok(compose(link, self.bone_in_link[index]))
     }
 }
 
-// Only one generation can occupy a slot. The topology still binds both words.
-fn articulated_extension_id(id: ArticulationId) -> Res<u32> {
-    0x4152_0000u32
-        .checked_add((id.raw() >> 32) as u32)
-        .ok_or(PhysicsError::InvalidParameter)
+impl<P: WorldPos3> RollbackParticipant<P> for ArticulatedRagdoll3d<P> {
+    fn capture_state(&self, out: &mut Vec<u8>) {
+        self.state.capture_tier1(out);
+    }
+
+    fn validate_state(&self, bytes: &[u8]) -> Result<(), PhysicsError> {
+        self.state.validate(bytes)
+    }
+    fn restore_state(&mut self, bytes: &[u8]) -> Res {
+        self.state.restore(bytes)
+    }
+    fn shift_origin(&mut self, delta: P) -> Result<(), PhysicsError> {
+        self.state.on_shift_origin_3d(delta.to_dvec3())
+    }
+
+    fn encode_deterministic(&self, hasher: &mut CanonicalHasher) {
+        self.state.encode_deterministic(hasher);
+    }
 }
 
 fn articulated_topology_digest(asset: &RagdollAsset3d, id: ArticulationId) -> Res<[u8; 32]> {

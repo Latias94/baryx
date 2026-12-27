@@ -148,7 +148,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         let _fp = DeterministicFpGuard::enter();
         let s = scratch;
         let n = self
-            .shared
+            .view()
             .read_render_snapshot(origin, &mut s.positions, &mut s.faces)?;
         require(out.len() >= n)?;
         if let Some(uv) = uv {

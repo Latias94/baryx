@@ -1,6 +1,7 @@
 //! Physical oracles independent of solver rows and stored motor coefficients.
 #![forbid(unsafe_code)]
 use baryx_3d::{BodyPose3d, Quat, Transform3, Vec3, World3d};
+use baryx_core::RollbackParticipant;
 #[cfg(feature = "articulation")]
 use baryx_ragdoll::ArticulatedRagdoll3d;
 use baryx_ragdoll::{
@@ -340,14 +341,20 @@ fn kinematic_to_dynamic_and_partial_subtree_preserves_momentum() {
         pool.step(&mut w, dt).unwrap();
         let mut snap = World3dSnapshot::default();
         w.capture_snapshot(&mut snap);
+        let mut snap_payload = Vec::new();
+        pool.capture_state(&mut snap_payload);
         let mut wire = Vec::new();
         w.encode_binary_state(&mut wire).unwrap();
+        let mut wire_payload = Vec::new();
+        pool.capture_state(&mut wire_payload);
         for partial in [false, true] {
             for mode in [RagdollMode::Dynamic, ACTIVE] {
                 if mode == ACTIVE {
                     w.decode_binary_state(&wire).unwrap();
+                    pool.restore_state(&wire_payload).unwrap();
                 } else {
                     w.restore_snapshot(&snap).unwrap();
+                    pool.restore_state(&snap_payload).unwrap();
                 }
                 if partial {
                     pool.set_subtree_mode(&mut w, 0, 4, mode).unwrap();
@@ -370,6 +377,7 @@ fn kinematic_to_dynamic_and_partial_subtree_preserves_momentum() {
             }
         }
         w.restore_snapshot(&snap).unwrap();
+        pool.restore_state(&snap_payload).unwrap();
         pool.step(&mut w, dt).unwrap();
         pool.set_mode(&mut w, 0, RagdollMode::Dynamic).unwrap();
         assert_eq!(

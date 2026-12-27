@@ -1,6 +1,7 @@
 //! Tier-1 identity, transaction boundaries and large world rebasing.
 #![forbid(unsafe_code)]
 use baryx_3d::*;
+use baryx_core::RollbackParticipant;
 use baryx_softbody::*;
 
 const DT: f32 = 1. / 60.;
@@ -37,6 +38,8 @@ fn replay<P: WorldPos3 + 'static>(p: P) {
     }
     let mut snapshot = Snapshot::default();
     w.capture_snapshot(&mut snapshot);
+    let mut snapshot_payload = Vec::new();
+    s.capture_state(&mut snapshot_payload);
     let sample = s.particle_positions().to_vec();
     let saved = s.state_digest();
     let run = |w: &mut World3dCore<P>, s: &mut SoftBodyController3d<P>| {
@@ -53,6 +56,7 @@ fn replay<P: WorldPos3 + 'static>(p: P) {
     s.set_particle_pin(1, p).unwrap();
     s.set_wind(Vec3::ZERO).unwrap();
     w.restore_snapshot(&snapshot).unwrap();
+    s.restore_state(&snapshot_payload).unwrap();
     assert_eq!(s.state_digest(), saved);
     assert_eq!(s.particle_positions(), sample);
     assert_eq!(expected, run(&mut w, &mut s));
@@ -86,6 +90,7 @@ fn rebase<P: WorldPos3 + 'static>(delta: P) {
         t.step(&mut b, DT).unwrap();
     }
     b.shift_origin(delta).unwrap();
+    t.shift_origin(delta).unwrap();
     assert_eq!(s.state_digest(), t.state_digest());
     assert_eq!(s.particle_positions(), t.particle_positions());
     for _ in 0..20 {
@@ -157,13 +162,13 @@ fn shared_prepare_rejects_duplicates_and_stale_anchors() {
 #[test]
 fn incompatible_asset_and_settings_cannot_restore() {
     let mut first = World3d::new();
-    let _s = make(&mut first, 1, Vec3::ZERO);
-    let mut snapshot = World3dSnapshot::default();
-    first.capture_snapshot(&mut snapshot);
+    let source = make(&mut first, 1, Vec3::ZERO);
+    let mut snapshot = Vec::new();
+    source.capture_state(&mut snapshot);
     for (spacing, friction) in [(0.125, 0.6), (0.126, 0.4)] {
         let mut other = World3d::new();
         let asset = SoftBodyAsset3d::cloth_grid(5, 6, spacing, 0.04, 1e-6, 0.001).unwrap();
-        let t = SoftBodyController3d::register(
+        let mut t = SoftBodyController3d::register(
             &mut other,
             1,
             asset,
@@ -176,7 +181,7 @@ fn incompatible_asset_and_settings_cannot_restore() {
         .unwrap();
         let old = t.state_digest();
         assert_eq!(
-            other.restore_snapshot(&snapshot),
+            t.restore_state(&snapshot),
             Err(PhysicsError::InvalidParameter)
         );
         assert_eq!(old, t.state_digest());
@@ -193,6 +198,8 @@ fn shared_readers_track_step_pin_restore_and_origin_shift() {
     }
     let mut snap = World3dSnapshot::default();
     w.capture_snapshot(&mut snap);
+    let mut snap_payload = Vec::new();
+    s.capture_state(&mut snap_payload);
 
     let n = s.particle_count();
     let mut pos_buf = vec![Vec3::ZERO; n];
@@ -242,6 +249,7 @@ fn shared_readers_track_step_pin_restore_and_origin_shift() {
         s.step(&mut w, DT).unwrap();
     }
     w.restore_snapshot(&snap).unwrap();
+    s.restore_state(&snap_payload).unwrap();
 
     let ro: &SoftBodyController3d = &s;
     assert_eq!(ro.read_positions(&mut pos_buf).unwrap(), n);
@@ -259,6 +267,7 @@ fn shared_readers_track_step_pin_restore_and_origin_shift() {
     // Shift origin on the world and verify &self reads immediately reflect the shift.
     let delta = Vec3::new(10.0, -4.0, 2.0);
     w.shift_origin(delta).unwrap();
+    s.shift_origin(delta).unwrap();
     let ro: &SoftBodyController3d = &s;
     assert_eq!(ro.read_positions(&mut pos_buf).unwrap(), n);
     for (shifted, orig) in pos_buf.iter().zip(&saved_pos) {
@@ -315,8 +324,11 @@ fn f64_relative_origin_reader_preserves_precision_at_fifty_kilometres() {
     // Snapshot restore + origin shift at 50 km also syncs &self reads immediately.
     let mut snap = World3dF64Snapshot::default();
     far_world.capture_snapshot(&mut snap);
+    let mut snap_payload = Vec::new();
+    far_soft.capture_state(&mut snap_payload);
     far_soft.step(&mut far_world, DT).unwrap();
     far_world.restore_snapshot(&snap).unwrap();
+    far_soft.restore_state(&snap_payload).unwrap();
     let mut after_restore = vec![Vec3::ZERO; n];
     let ro_far: &SoftBodyController3dF64 = &far_soft;
     assert_eq!(
@@ -329,6 +341,7 @@ fn f64_relative_origin_reader_preserves_precision_at_fifty_kilometres() {
 
     let shift = DVec3::new(1000.0, -500.0, 250.0);
     far_world.shift_origin(shift).unwrap();
+    far_soft.shift_origin(shift).unwrap();
     let mut after_shift = vec![Vec3::ZERO; n];
     let ro_far: &SoftBodyController3dF64 = &far_soft;
     assert_eq!(
@@ -338,4 +351,36 @@ fn f64_relative_origin_reader_preserves_precision_at_fifty_kilometres() {
         n
     );
     assert_eq!(after_shift, local_rel);
+}
+
+#[test]
+fn manual_pin_mask_must_match_the_staged_frame() {
+    let asset = SoftBodyAsset3d::cloth_grid(2, 2, 0.1, 0.01, 0., 0.).unwrap();
+    let mut sheet = SoftBodyController3d::new(
+        asset,
+        BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+        Default::default(),
+    )
+    .unwrap();
+    sheet.clear_particle_pin(0).unwrap();
+    let mut forged = Vec::new();
+    sheet.capture_state(&mut forged);
+    forged.extend_from_slice(&1u32.to_le_bytes());
+    forged.push(1);
+    sheet.set_particle_pin(0, Vec3::Y).unwrap();
+    let before = sheet.state_digest();
+    assert_eq!(
+        sheet.validate_state(&forged),
+        Err(PhysicsError::InvalidParameter)
+    );
+    assert_eq!(
+        sheet.restore_state(&forged),
+        Err(PhysicsError::InvalidParameter)
+    );
+    assert_eq!(sheet.state_digest(), before);
+    let mut valid = Vec::new();
+    sheet.capture_state(&mut valid);
+    sheet.clear_particle_pin(0).unwrap();
+    sheet.restore_state(&valid).unwrap();
+    assert_eq!(sheet.state_digest(), before);
 }

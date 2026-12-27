@@ -1,11 +1,7 @@
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use baryx_3d::{BodyPose3d, DVec3, JointId, PhysicsError, Quat, Vec3, WorldExtension, WorldPos3};
+use alloc::{boxed::Box, vec, vec::Vec};
+use baryx_3d::{BodyPose3d, DVec3, JointId, PhysicsError, Quat, Vec3, WorldPos3};
 use baryx_foundation::hash::CanonicalHasher;
 use baryx_foundation::math::flush_subnormal_f32;
-use core::{
-    hint::spin_loop,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
-};
 
 use crate::{
     BoneControl3d, HitReactionBlend3d, PhysicsControlSettings3d, RagdollBoneDesc3d, RagdollDrive3d,
@@ -149,11 +145,13 @@ fn decode_world_target(
         f32::from_bits(words[8]),
         f32::from_bits(words[9]),
     );
-    let q_norm = rotation(q)?;
-    check(
-        [q.x, q.y, q.z, q.w].map(f32::to_bits)
-            == [q_norm.x, q_norm.y, q_norm.z, q_norm.w].map(f32::to_bits),
-    )?;
+    finite(q.is_finite() && q.dot(q).is_finite())?;
+    check((q.dot(q) - 1.0).abs() <= 1e-4)?;
+    check(q == q.canonical_hemisphere())?;
+    for component in [q.x, q.y, q.z, q.w] {
+        check(component.to_bits() != (-0.0f32).to_bits())?;
+        check(flush_subnormal_f32(component).to_bits() == component.to_bits())?;
+    }
     let lin = Vec3::new(
         f32::from_bits(words[10]),
         f32::from_bits(words[11]),
@@ -165,7 +163,7 @@ fn decode_world_target(
         f32::from_bits(words[15]),
     );
     finite(lin.is_finite() && ang.is_finite())?;
-    let pose = BodyPose3d::new(DVec3::new(px, py, pz), q_norm);
+    let pose = BodyPose3d::new(DVec3::new(px, py, pz), q);
     check(encode_world_target(pose, lin, ang) == words)?;
     Ok((pose, lin, ang))
 }
@@ -188,402 +186,219 @@ fn canonical_world_pos<P: WorldPos3>(p: P) -> Res<DVec3> {
     }
 }
 
+type WorldTarget = (BodyPose3d<DVec3>, Vec3, Vec3);
+
 pub(crate) struct ControlStorage {
-    bone_count: usize,
-    max_world_controls: usize,
-    enabled: AtomicU32,
-    gravity_compensation: AtomicU32,
-    world_control_count: AtomicU32,
-    world_controls: Box<[AtomicU32]>,
-    has_bone_controls: AtomicU32,
-    bone_controls: Box<[AtomicU32]>,
-    world_targets_explicit: AtomicU32,
-    world_targets: Box<[AtomicU32]>,
-    initial_world_targets: Box<[u32]>,
+    settings: PhysicsControlSettings3d,
+    explicit: bool,
+    targets: Box<[WorldTarget]>,
+    initial: Box<[WorldTarget]>,
 }
 
 impl ControlStorage {
     pub(crate) fn new<P: WorldPos3>(initial_poses: &[BodyPose3d<P>]) -> Res<Self> {
-        let bone_count = initial_poses.len();
-        let max_wc = max_world_controls(bone_count);
-        let mut init_targets = Vec::with_capacity(bone_count * WORLD_TARGET_WORDS);
-        for &pose in initial_poses {
-            let p = canonical_world_pos(pose.p)?;
-            let q = rotation(pose.q)?;
-            init_targets.extend_from_slice(&encode_world_target(
-                BodyPose3d::new(p, q),
-                Vec3::ZERO,
-                Vec3::ZERO,
-            ));
-        }
-        let world_targets = init_targets.iter().copied().map(AtomicU32::new).collect();
-        let world_controls = (0..max_wc * WORLD_CONTROL_WORDS)
-            .map(|_| AtomicU32::new(0))
-            .collect();
-        let bone_controls = (0..bone_count)
-            .flat_map(|_| encode_bone_control(BoneControl3d::default()))
-            .map(AtomicU32::new)
-            .collect();
+        let n = initial_poses.len();
+        let initial: Box<[_]> = initial_poses
+            .iter()
+            .copied()
+            .map(Self::pose_target)
+            .collect::<Res<_>>()?;
         Ok(Self {
-            bone_count,
-            max_world_controls: max_wc,
-            enabled: AtomicU32::new(0),
-            gravity_compensation: AtomicU32::new(0),
-            world_control_count: AtomicU32::new(0),
-            world_controls,
-            has_bone_controls: AtomicU32::new(0),
-            bone_controls,
-            world_targets_explicit: AtomicU32::new(0),
-            world_targets,
-            initial_world_targets: init_targets.into_boxed_slice(),
+            settings: PhysicsControlSettings3d {
+                world_controls: Vec::with_capacity(max_world_controls(n)),
+                bone_controls: Vec::with_capacity(n),
+                ..Default::default()
+            },
+            explicit: false,
+            targets: initial.clone(),
+            initial,
         })
     }
 
-    pub(crate) fn is_default_control(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed) == 0
-            && self.gravity_compensation.load(Ordering::Relaxed) == 0
-            && self.world_control_count.load(Ordering::Relaxed) == 0
-            && self.has_bone_controls.load(Ordering::Relaxed) == 0
+    fn pose_target<P: WorldPos3>(pose: BodyPose3d<P>) -> Res<WorldTarget> {
+        let p = canonical_world_pos(pose.p)?;
+        let q = rotation(pose.q)?;
+        Ok((BodyPose3d::new(p, q), Vec3::ZERO, Vec3::ZERO))
     }
 
-    pub(crate) fn has_control_payload(&self) -> bool {
-        !self.is_default_control() || self.world_targets_explicit.load(Ordering::Relaxed) != 0
+    fn has_control_payload(&self) -> bool {
+        self.explicit
+            || self.settings.enabled
+            || self.settings.gravity_compensation != 0.
+            || !self.settings.world_controls.is_empty()
+            || !self.settings.bone_controls.is_empty()
     }
-
     pub(crate) fn control_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed) != 0
+        self.settings.enabled
     }
-
     pub(crate) fn gravity_compensation(&self) -> f32 {
-        f32::from_bits(self.gravity_compensation.load(Ordering::Relaxed))
+        self.settings.gravity_compensation
     }
-
     pub(crate) fn world_control_count(&self) -> usize {
-        self.world_control_count.load(Ordering::Relaxed) as usize
+        self.settings.world_controls.len()
     }
-
-    pub(crate) fn world_control(&self, index: usize) -> WorldSpaceControl3d {
-        let base = index * WORLD_CONTROL_WORDS;
-        let words: [u32; WORLD_CONTROL_WORDS] =
-            core::array::from_fn(|k| self.world_controls[base + k].load(Ordering::Relaxed));
-        WorldSpaceControl3d {
-            bone_index: words[0] as usize,
-            linear_stiffness: Vec3::new(
-                f32::from_bits(words[1]),
-                f32::from_bits(words[2]),
-                f32::from_bits(words[3]),
-            ),
-            linear_damping: Vec3::new(
-                f32::from_bits(words[4]),
-                f32::from_bits(words[5]),
-                f32::from_bits(words[6]),
-            ),
-            max_force: f32::from_bits(words[7]),
-            angular_stiffness: f32::from_bits(words[8]),
-            angular_damping: f32::from_bits(words[9]),
-            max_torque: f32::from_bits(words[10]),
-            gravity_support: f32::from_bits(words[11]),
-        }
+    pub(crate) fn world_control(&self, i: usize) -> WorldSpaceControl3d {
+        self.settings.world_controls[i]
     }
-
-    pub(crate) fn bone_control(&self, bone: usize) -> BoneControl3d {
-        if self.has_bone_controls.load(Ordering::Relaxed) == 0 {
-            return BoneControl3d::default();
-        }
-        let base = bone * BONE_CONTROL_WORDS;
-        BoneControl3d {
-            stiffness_scale: f32::from_bits(self.bone_controls[base].load(Ordering::Relaxed)),
-            damping_scale: f32::from_bits(self.bone_controls[base + 1].load(Ordering::Relaxed)),
-            max_torque_scale: f32::from_bits(self.bone_controls[base + 2].load(Ordering::Relaxed)),
-            gravity_compensation_scale: f32::from_bits(
-                self.bone_controls[base + 3].load(Ordering::Relaxed),
-            ),
-        }
+    pub(crate) fn bone_control(&self, i: usize) -> BoneControl3d {
+        self.settings.bone_control(i)
     }
-
     pub(crate) fn to_settings(&self) -> PhysicsControlSettings3d {
-        let wc_count = self.world_control_count();
-        let mut world_controls = Vec::with_capacity(wc_count);
-        for i in 0..wc_count {
-            world_controls.push(self.world_control(i));
-        }
-        let bone_controls = if self.has_bone_controls.load(Ordering::Relaxed) != 0 {
-            let mut v = Vec::with_capacity(self.bone_count);
-            for b in 0..self.bone_count {
-                v.push(self.bone_control(b));
-            }
-            v
-        } else {
-            Vec::new()
-        };
-        PhysicsControlSettings3d {
-            enabled: self.control_enabled(),
-            gravity_compensation: self.gravity_compensation(),
-            world_controls,
-            bone_controls,
-        }
+        self.settings.clone()
     }
-
-    pub(crate) fn set_settings(&self, settings: &PhysicsControlSettings3d) -> Res {
-        if settings.world_controls.len() > self.max_world_controls {
+    pub(crate) fn set_settings(&mut self, settings: &PhysicsControlSettings3d) -> Res {
+        if settings.world_controls.len() > max_world_controls(self.targets.len()) {
             return Err(PhysicsError::CapacityExceeded);
         }
-        self.enabled
-            .store(u32::from(settings.enabled), Ordering::Relaxed);
-        self.gravity_compensation
-            .store(settings.gravity_compensation.to_bits(), Ordering::Relaxed);
-        self.world_control_count
-            .store(settings.world_controls.len() as u32, Ordering::Relaxed);
-        for (i, &ctrl) in settings.world_controls.iter().enumerate() {
-            let base = i * WORLD_CONTROL_WORDS;
-            for (k, word) in encode_world_control(ctrl).into_iter().enumerate() {
-                self.world_controls[base + k].store(word, Ordering::Relaxed);
-            }
-        }
-        let has_bc = !settings.bone_controls.is_empty();
-        self.has_bone_controls
-            .store(u32::from(has_bc), Ordering::Relaxed);
-        if has_bc {
-            for (b, &bc) in settings.bone_controls.iter().enumerate() {
-                let base = b * BONE_CONTROL_WORDS;
-                for (k, word) in encode_bone_control(bc).into_iter().enumerate() {
-                    self.bone_controls[base + k].store(word, Ordering::Relaxed);
-                }
-            }
-        }
+        self.settings.enabled = settings.enabled;
+        self.settings.gravity_compensation = settings.gravity_compensation;
+        self.settings
+            .world_controls
+            .clone_from(&settings.world_controls);
+        self.settings
+            .bone_controls
+            .clone_from(&settings.bone_controls);
         Ok(())
     }
-
-    pub(crate) fn world_target(&self, bone: usize) -> (BodyPose3d<DVec3>, Vec3, Vec3) {
-        let base = bone * WORLD_TARGET_WORDS;
-        let words: [u32; WORLD_TARGET_WORDS] =
-            core::array::from_fn(|k| self.world_targets[base + k].load(Ordering::Relaxed));
-        let p = DVec3::new(
-            words_to_f64(words[0], words[1]),
-            words_to_f64(words[2], words[3]),
-            words_to_f64(words[4], words[5]),
-        );
-        let q = Quat::from_xyzw(
-            f32::from_bits(words[6]),
-            f32::from_bits(words[7]),
-            f32::from_bits(words[8]),
-            f32::from_bits(words[9]),
-        );
-        let lin = Vec3::new(
-            f32::from_bits(words[10]),
-            f32::from_bits(words[11]),
-            f32::from_bits(words[12]),
-        );
-        let ang = Vec3::new(
-            f32::from_bits(words[13]),
-            f32::from_bits(words[14]),
-            f32::from_bits(words[15]),
-        );
-        (BodyPose3d::new(p, q), lin, ang)
+    pub(crate) fn world_target(&self, bone: usize) -> WorldTarget {
+        self.targets[bone]
     }
-
     pub(crate) fn set_world_target<P: WorldPos3>(
-        &self,
+        &mut self,
         bone: usize,
         pose: BodyPose3d<P>,
         lin: Vec3,
         ang: Vec3,
         explicit: bool,
     ) -> Res {
-        check(bone < self.bone_count)?;
-        let p = canonical_world_pos(pose.p)?;
-        let q = rotation(pose.q)?;
+        check(bone < self.targets.len())?;
+        let (pose, _, _) = Self::pose_target(pose)?;
         finite(lin.is_finite() && ang.is_finite())?;
-        let base = bone * WORLD_TARGET_WORDS;
-        let words = encode_world_target(
-            BodyPose3d::new(p, q),
-            lin.flush_subnormal(),
-            ang.flush_subnormal(),
-        );
-        for (k, word) in words.into_iter().enumerate() {
-            self.world_targets[base + k].store(word, Ordering::Relaxed);
-        }
-        if explicit {
-            self.world_targets_explicit.store(1, Ordering::Relaxed);
-        }
+        self.targets[bone] = (pose, lin.flush_subnormal(), ang.flush_subnormal());
+        self.explicit |= explicit;
         Ok(())
     }
-
     pub(crate) fn set_world_targets_from_poses<P: WorldPos3>(
-        &self,
+        &mut self,
         poses: &[BodyPose3d<P>],
         explicit: bool,
     ) -> Res {
-        check(poses.len() == self.bone_count)?;
-        // Pass 1: validate ALL entries before writing ANY target (atomic batch setter).
+        check(poses.len() == self.targets.len())?;
         for &pose in poses {
-            let _ = canonical_world_pos(pose.p)?;
-            let _ = rotation(pose.q)?;
+            Self::pose_target(pose)?;
         }
-        // Pass 2: commit all validated targets.
-        let mut differs_from_initial = false;
-        for (bone, &pose) in poses.iter().enumerate() {
-            let p = canonical_world_pos(pose.p)?;
-            let q = rotation(pose.q)?;
-            let base = bone * WORLD_TARGET_WORDS;
-            let words = encode_world_target(BodyPose3d::new(p, q), Vec3::ZERO, Vec3::ZERO);
-            differs_from_initial |=
-                words != self.initial_world_targets[base..base + WORLD_TARGET_WORDS];
-            for (k, word) in words.into_iter().enumerate() {
-                self.world_targets[base + k].store(word, Ordering::Relaxed);
-            }
+        for (target, &pose) in self.targets.iter_mut().zip(poses) {
+            *target = Self::pose_target(pose)?;
         }
-        self.world_targets_explicit.store(
-            u32::from(explicit || differs_from_initial),
-            Ordering::Relaxed,
-        );
+        self.explicit = explicit || self.targets != self.initial;
         Ok(())
     }
-
-    pub(crate) fn reset_to_default(&self) {
-        self.enabled.store(0, Ordering::Relaxed);
-        self.gravity_compensation.store(0, Ordering::Relaxed);
-        self.world_control_count.store(0, Ordering::Relaxed);
-        self.has_bone_controls.store(0, Ordering::Relaxed);
-        self.world_targets_explicit.store(0, Ordering::Relaxed);
-        for (dst, &word) in self
-            .world_targets
-            .iter()
-            .zip(self.initial_world_targets.iter())
-        {
-            dst.store(word, Ordering::Relaxed);
-        }
+    fn reset_to_default(&mut self) {
+        self.settings.enabled = false;
+        self.settings.gravity_compensation = 0.;
+        self.settings.world_controls.clear();
+        self.settings.bone_controls.clear();
+        self.explicit = false;
+        self.targets.copy_from_slice(&self.initial);
     }
-
-    pub(crate) fn validate_shift_origin(&self, delta: DVec3, is_f64: bool) -> Res {
-        finite(delta.x.is_finite() && delta.y.is_finite() && delta.z.is_finite())?;
-        for bone in 0..self.bone_count {
-            let (pose, _, _) = self.world_target(bone);
-            let shifted = DVec3::new(pose.p.x - delta.x, pose.p.y - delta.y, pose.p.z - delta.z);
-            finite(shifted.x.is_finite() && shifted.y.is_finite() && shifted.z.is_finite())?;
-            if !is_f64 {
-                finite(
-                    (shifted.x as f32).is_finite()
-                        && (shifted.y as f32).is_finite()
-                        && (shifted.z as f32).is_finite(),
-                )?;
-            }
+    fn validate_shift_origin(&self, delta: DVec3, is_f64: bool) -> Res {
+        finite(delta.is_finite())?;
+        for (pose, _, _) in &self.targets {
+            let shifted = pose.p - delta;
+            finite(shifted.is_finite() && (is_f64 || shifted.sub_to_f32(DVec3::ZERO).is_finite()))?;
         }
         Ok(())
     }
-
-    pub(crate) fn apply_shift_origin(&self, delta: DVec3, is_f64: bool) {
-        for bone in 0..self.bone_count {
-            let base = bone * WORLD_TARGET_WORDS;
-            let (pose, _, _) = self.world_target(bone);
-            let sx = pose.p.x - delta.x;
-            let sy = pose.p.y - delta.y;
-            let sz = pose.p.z - delta.z;
-            let (px, py, pz) = if is_f64 {
-                (f64_to_words(sx), f64_to_words(sy), f64_to_words(sz))
-            } else {
-                (
-                    f64_to_words(f64::from(flush_subnormal_f32(sx as f32))),
-                    f64_to_words(f64::from(flush_subnormal_f32(sy as f32))),
-                    f64_to_words(f64::from(flush_subnormal_f32(sz as f32))),
-                )
+    fn apply_shift_origin(&mut self, delta: DVec3, is_f64: bool) {
+        for (pose, _, _) in &mut self.targets {
+            let shifted = pose.p - delta;
+            let canonical = |x: f64| {
+                if is_f64 {
+                    canonical_f64(x)
+                } else {
+                    f64::from(flush_subnormal_f32(x as f32))
+                }
             };
-            self.world_targets[base].store(px[0], Ordering::Relaxed);
-            self.world_targets[base + 1].store(px[1], Ordering::Relaxed);
-            self.world_targets[base + 2].store(py[0], Ordering::Relaxed);
-            self.world_targets[base + 3].store(py[1], Ordering::Relaxed);
-            self.world_targets[base + 4].store(pz[0], Ordering::Relaxed);
-            self.world_targets[base + 5].store(pz[1], Ordering::Relaxed);
+            pose.p = DVec3::new(
+                canonical(shifted.x),
+                canonical(shifted.y),
+                canonical(shifted.z),
+            );
         }
-        if delta != DVec3::ZERO {
-            self.world_targets_explicit.store(1, Ordering::Relaxed);
+        self.explicit |= delta != DVec3::ZERO;
+    }
+    fn visit(&self, mut write: impl FnMut(u32)) {
+        write(u32::from(self.settings.enabled));
+        write(self.settings.gravity_compensation.to_bits());
+        write(self.world_control_count() as u32);
+        for &ctrl in &self.settings.world_controls {
+            encode_world_control(ctrl).into_iter().for_each(&mut write);
+        }
+        write(u32::from(!self.settings.bone_controls.is_empty()));
+        for &ctrl in &self.settings.bone_controls {
+            encode_bone_control(ctrl).into_iter().for_each(&mut write);
+        }
+        write(u32::from(self.explicit));
+        for &(pose, lin, ang) in &self.targets {
+            encode_world_target(pose, lin, ang)
+                .into_iter()
+                .for_each(&mut write);
         }
     }
-
-    pub(crate) fn visit(&self, mut write: impl FnMut(u32)) {
-        write(self.enabled.load(Ordering::Relaxed));
-        write(self.gravity_compensation.load(Ordering::Relaxed));
-        let wc_count = self.world_control_count.load(Ordering::Relaxed);
-        write(wc_count);
-        for word in &self.world_controls[..(wc_count as usize) * WORLD_CONTROL_WORDS] {
-            write(word.load(Ordering::Relaxed));
-        }
-        let has_bc = self.has_bone_controls.load(Ordering::Relaxed);
-        write(has_bc);
-        if has_bc != 0 {
-            for word in &self.bone_controls {
-                write(word.load(Ordering::Relaxed));
-            }
-        }
-        write(self.world_targets_explicit.load(Ordering::Relaxed));
-        for word in &self.world_targets {
-            write(word.load(Ordering::Relaxed));
-        }
-    }
-
-    pub(crate) fn decode(
-        &self,
+    // The validation pass has no destination. The commit pass parses the same
+    // immutable bytes, with capacities fixed by the asset at construction.
+    fn decode(
         bytes: &mut &[u8],
-        write: bool,
-        require_non_default: bool,
+        n: usize,
         is_f64: bool,
+        present: bool,
+        mut dst: Option<&mut Self>,
     ) -> Res {
+        if let Some(s) = dst.as_deref_mut() {
+            s.reset_to_default();
+        }
+        if !present {
+            return Ok(());
+        }
         let enabled = take_u32(bytes)?;
         check(enabled <= 1)?;
         let gc_word = take_u32(bytes)?;
         let gc = f32::from_bits(gc_word);
         finite(gc.is_finite())?;
         check((0.0..=1.0).contains(&gc) && flush_subnormal_f32(gc).to_bits() == gc_word)?;
-        let wc_count = take_u32(bytes)? as usize;
-        check(wc_count <= self.max_world_controls)?;
-        for i in 0..wc_count {
-            let words: [u32; WORLD_CONTROL_WORDS] = take_array(bytes)?;
-            let _ = decode_world_control(words, self.bone_count)?;
-            if write {
-                let base = i * WORLD_CONTROL_WORDS;
-                for (k, word) in words.into_iter().enumerate() {
-                    self.world_controls[base + k].store(word, Ordering::Relaxed);
-                }
+        let count = take_u32(bytes)? as usize;
+        check(count <= max_world_controls(n))?;
+        for _ in 0..count {
+            let ctrl = decode_world_control(take_array(bytes)?, n)?;
+            if let Some(s) = dst.as_deref_mut() {
+                s.settings.world_controls.push(ctrl);
             }
         }
         let has_bc = take_u32(bytes)?;
         check(has_bc <= 1)?;
         if has_bc != 0 {
-            for b in 0..self.bone_count {
-                let words: [u32; BONE_CONTROL_WORDS] = take_array(bytes)?;
-                let _ = decode_bone_control(words)?;
-                if write {
-                    let base = b * BONE_CONTROL_WORDS;
-                    for (k, word) in words.into_iter().enumerate() {
-                        self.bone_controls[base + k].store(word, Ordering::Relaxed);
-                    }
+            for _ in 0..n {
+                let ctrl = decode_bone_control(take_array(bytes)?)?;
+                if let Some(s) = dst.as_deref_mut() {
+                    s.settings.bone_controls.push(ctrl);
                 }
             }
         }
         let explicit = take_u32(bytes)?;
-        check(explicit <= 1)?;
-        let default_ctrl = enabled == 0 && gc_word == 0 && wc_count == 0 && has_bc == 0;
-        if require_non_default {
-            check(!default_ctrl || explicit != 0)?;
-        }
-        for b in 0..self.bone_count {
-            let words: [u32; WORLD_TARGET_WORDS] = take_array(bytes)?;
-            let _ = decode_world_target(words, is_f64)?;
-            if write {
-                let base = b * WORLD_TARGET_WORDS;
-                for (k, word) in words.into_iter().enumerate() {
-                    self.world_targets[base + k].store(word, Ordering::Relaxed);
-                }
+        check(
+            explicit <= 1
+                && (enabled != 0 || gc_word != 0 || count != 0 || has_bc != 0 || explicit != 0),
+        )?;
+        for i in 0..n {
+            let target = decode_world_target(take_array(bytes)?, is_f64)?;
+            if let Some(s) = dst.as_deref_mut() {
+                s.targets[i] = target;
             }
         }
-        if write {
-            self.enabled.store(enabled, Ordering::Relaxed);
-            self.gravity_compensation.store(gc_word, Ordering::Relaxed);
-            self.world_control_count
-                .store(wc_count as u32, Ordering::Relaxed);
-            self.has_bone_controls.store(has_bc, Ordering::Relaxed);
-            self.world_targets_explicit
-                .store(explicit, Ordering::Relaxed);
+        if let Some(s) = dst {
+            s.settings.enabled = enabled != 0;
+            s.settings.gravity_compensation = gc;
+            s.explicit = explicit != 0;
         }
         Ok(())
     }
@@ -678,97 +493,37 @@ impl RagdollMode {
 }
 
 pub(crate) struct SlotState {
-    busy: AtomicBool,
-    mode_epoch: AtomicU32,
-    motors_dirty: AtomicBool,
-    bone_count: usize,
-    words: Box<[AtomicU32]>,
-    bone_modes: Box<[AtomicU32]>,
-    sweep_tick: [AtomicU32; 3],
-    sweep_velocities: Box<[[AtomicU32; 6]]>,
-    detached: Box<[AtomicU32]>,
-    live_joints: Box<[AtomicU32]>,
-    joint_count: usize,
-    hit_reaction: [AtomicU32; 4],
-    control: ControlStorage,
+    motors_dirty: bool,
+    mode: RagdollMode,
+    targets: Box<[Target]>,
+    bone_modes: Box<[RagdollMode]>,
+    sweep_tick: Option<u64>,
+    sweep_velocities: Box<[(Vec3, Vec3)]>,
+    detached: Box<[bool]>,
+    live_joints: Box<[Option<JointId>]>,
+    hit_reaction: HitReactionBlend3d,
+    pub(crate) control: ControlStorage,
 }
-
 impl SlotState {
     pub(crate) fn new<P: WorldPos3>(
         targets: &[Target],
         joints: &[JointId],
         initial_world_poses: &[BodyPose3d<P>],
     ) -> Res<Self> {
-        let bone_count = targets.len();
-        let words = RagdollMode::Parked
-            .words()
-            .into_iter()
-            .chain(targets.iter().copied().flat_map(target_words))
-            .map(AtomicU32::new)
-            .collect();
-        let bone_modes = (0..bone_count)
-            .flat_map(|_| RagdollMode::Parked.words())
-            .map(AtomicU32::new)
-            .collect();
-        let detached = (0..bone_count).map(|_| AtomicU32::new(0)).collect();
-        let live_joints = joints
-            .iter()
-            .flat_map(|&id| [id.index, id.generation])
-            .map(AtomicU32::new)
-            .collect();
-        let control = ControlStorage::new(initial_world_poses)?;
+        let n = targets.len();
         Ok(Self {
-            busy: AtomicBool::new(false),
-            mode_epoch: AtomicU32::new(0),
-            motors_dirty: AtomicBool::new(true),
-            bone_count,
-            words,
-            bone_modes,
-            sweep_tick: Default::default(),
-            sweep_velocities: (0..bone_count).map(|_| Default::default()).collect(),
-            detached,
-            live_joints,
-            joint_count: joints.len(),
-            hit_reaction: [
-                AtomicU32::new(HIT_INACTIVE_BONE),
-                AtomicU32::new(0),
-                AtomicU32::new(0),
-                AtomicU32::new(0),
-            ],
-            control,
+            motors_dirty: true,
+            mode: RagdollMode::Parked,
+            targets: targets.into(),
+            bone_modes: vec![RagdollMode::Parked; n].into_boxed_slice(),
+            sweep_tick: None,
+            sweep_velocities: vec![(Vec3::ZERO, Vec3::ZERO); n].into_boxed_slice(),
+            detached: vec![false; n].into_boxed_slice(),
+            live_joints: joints.iter().copied().map(Some).collect(),
+            hit_reaction: HitReactionBlend3d::default(),
+            control: ControlStorage::new(initial_world_poses)?,
         })
     }
-
-    pub(crate) fn lock(&self) -> StateGuard<'_> {
-        while self
-            .busy
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            spin_loop();
-        }
-        StateGuard(self)
-    }
-
-    // Polling mode never holds up a writer or waits for a target array copy.
-    pub(crate) fn mode(&self) -> RagdollMode {
-        loop {
-            let before = self.mode_epoch.load(Ordering::SeqCst);
-            let words = core::array::from_fn(|i| self.words[i].load(Ordering::SeqCst));
-            if before.is_multiple_of(2) && before == self.mode_epoch.load(Ordering::SeqCst) {
-                return RagdollMode::from_words(words);
-            }
-            spin_loop();
-        }
-    }
-
-    /// Lock-free detachment read safe for parallel contact filters.
-    pub(crate) fn is_detached_atomic(&self, bone: usize) -> bool {
-        self.detached
-            .get(bone)
-            .is_some_and(|flag| flag.load(Ordering::Acquire) != 0)
-    }
-
     /// Lock-free check for whether two bones lie in different connected components
     /// because of one or more detached limbs.
     pub(crate) fn is_separated_by_detachment(
@@ -779,7 +534,7 @@ impl SlotState {
     ) -> bool {
         let root_of = |mut cur: usize| -> usize {
             loop {
-                if self.is_detached_atomic(cur) {
+                if self.is_detached(cur) {
                     return cur;
                 }
                 match bones[cur].parent {
@@ -791,354 +546,211 @@ impl SlotState {
         root_of(a) != root_of(b)
     }
 
-    fn decode(&self, bytes: &mut &[u8], write: bool) -> Res<RagdollMode> {
+    fn decode(
+        bytes: &mut &[u8],
+        bones: usize,
+        joints: usize,
+        is_f64: bool,
+        mut dst: Option<&mut Self>,
+        mut check_index: impl FnMut(u32) -> Res,
+    ) -> Res {
         let mode_words = take_words(bytes)?;
-        let parsed = RagdollMode::from_words(mode_words);
-        check(parsed.validated()?.words() == mode_words)?;
-        let guard = write.then(|| self.lock());
-        if let Some(guard) = &guard {
-            guard.set_mode_only(parsed);
+        let mode = RagdollMode::from_words(mode_words);
+        check(mode.validated()?.words() == mode_words)?;
+        if let Some(s) = dst.as_deref_mut() {
+            s.mode = mode;
+            s.motors_dirty = true;
         }
-        for offset in (4..self.words.len()).step_by(8) {
-            let words = take_words(bytes)?;
-            unit(to_quat(words))?;
+        for i in 0..bones {
+            let orientation = to_quat(take_words(bytes)?);
+            unit(orientation)?;
             let velocity = take_words(bytes)?;
             check(velocity[3] == 0 && to_vec(velocity).is_finite())?;
-            if let Some(guard) = &guard {
-                guard.write(offset, words);
-                guard.write(offset + 4, velocity);
+            if let Some(s) = dst.as_deref_mut() {
+                s.targets[i] = Target {
+                    orientation,
+                    velocity: to_vec(velocity),
+                };
             }
         }
-        Ok(parsed)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn decode_details(
-        &self,
-        bytes: &mut &[u8],
-        slot_mode: RagdollMode,
-        write: bool,
-        is_f64: bool,
-        detached_scratch: &mut [bool],
-        seen_joint_indices: &mut Vec<u32>,
-    ) -> Res {
-        let guard = write.then(|| self.lock());
-        let mut has_kinematic = false;
-        for bone in 0..self.bone_count {
-            let mode_words = take_words(bytes)?;
-            let parsed = RagdollMode::from_words(mode_words);
-            check(parsed.validated()?.words() == mode_words)?;
-            has_kinematic |= parsed == RagdollMode::Kinematic;
-            if slot_mode == RagdollMode::Parked {
-                check(parsed == RagdollMode::Parked)?;
-            } else {
-                check(parsed != RagdollMode::Parked)?;
-            }
-            if let Some(guard) = &guard {
-                guard.set_bone_mode(bone, parsed);
+        let mut kinematic = false;
+        for i in 0..bones {
+            let words = take_words(bytes)?;
+            let m = RagdollMode::from_words(words);
+            check(
+                m.validated()?.words() == words
+                    && (m == RagdollMode::Parked) == (mode == RagdollMode::Parked),
+            )?;
+            kinematic |= m == RagdollMode::Kinematic;
+            if let Some(s) = dst.as_deref_mut() {
+                s.bone_modes[i] = m;
             }
         }
-        for (bone, slot_det) in detached_scratch
-            .iter_mut()
-            .enumerate()
-            .take(self.bone_count)
-        {
+        // Read the same flag slice again in joint order without a temporary vector.
+        let mut flags = *bytes;
+        for i in 0..bones {
             let flag = take_u32(bytes)?;
-            check(flag <= 1 && (bone != 0 || flag == 0))?;
-            let det = flag != 0;
-            *slot_det = det;
-            if let Some(guard) = &guard {
-                guard.set_detached(bone, det);
+            check(flag <= 1 && (i != 0 || flag == 0))?;
+            if let Some(s) = dst.as_deref_mut() {
+                s.detached[i] = flag != 0;
             }
         }
-        let tree_joints = self.bone_count.saturating_sub(1);
-        for joint_idx in 0..self.joint_count {
+        take_u32(&mut flags)?;
+        for j in 0..joints {
             let index = take_u32(bytes)?;
             let generation = take_u32(bytes)?;
             let id = JointId::from_raw(index, generation);
             if id.is_null() {
-                // Only canonical JointId::NULL (0, 0) represents an absent joint.
                 check(index == 0)?;
             } else {
                 check(generation & 1 == 1 && (index as usize) < baryx_core::MAX_DENSE_SLOTS)?;
-                if !write {
-                    seen_joint_indices.push(index);
-                }
+                check_index(index)?;
             }
-            if joint_idx < tree_joints {
-                // `detached[b] <=> live_joints[b - 1].is_none()`
-                check(detached_scratch[joint_idx + 1] == id.is_null())?;
+            if j + 1 < bones {
+                check((take_u32(&mut flags)? != 0) == id.is_null())?;
             }
-            let opt = (!id.is_null()).then_some(id);
-            if let Some(guard) = &guard {
-                guard.set_live_joint(joint_idx, opt);
+            if let Some(s) = dst.as_deref_mut() {
+                s.live_joints[j] = (!id.is_null()).then_some(id);
             }
         }
-        let hit_words = take_words(bytes)?;
-        let hit = decode_hit_reaction(hit_words, self.bone_count)?;
-        if slot_mode == RagdollMode::Parked {
-            check(!hit.is_active())?;
-        }
-        if let Some(guard) = &guard {
-            guard.set_hit_reaction(hit);
-        }
-        let control_mode = take_u32(bytes)?;
-        // Bit 0 is the original control payload. Bit 1 adds an optional sweep,
-        // so frames written before velocity caching still decode unchanged.
-        check(control_mode <= 3)?;
-        if control_mode & 2 != 0 {
-            check(has_kinematic)?;
+        let hit = decode_hit_reaction(take_words(bytes)?, bones)?;
+        check(mode != RagdollMode::Parked || !hit.is_active())?;
+        let payload = take_u32(bytes)?;
+        check(payload <= 3)?;
+        let mut sweep = None;
+        if payload & 2 != 0 {
+            check(kinematic)?;
             let [lo, hi] = take_array::<2>(bytes)?;
-            if let Some(g) = &guard {
-                g.set_sweep_tick(Some(u64::from(lo) | (u64::from(hi) << 32)));
-            }
-            for velocity in &self.sweep_velocities {
-                let words = take_array::<6>(bytes)?;
-                finite(words.iter().all(|&w| f32::from_bits(w).is_finite()))?;
-                if write {
-                    for (dst, word) in velocity.iter().zip(words) {
-                        dst.store(word, Ordering::Relaxed);
-                    }
+            sweep = Some(u64::from(lo) | (u64::from(hi) << 32));
+            for i in 0..bones {
+                let [x, y, z, a, b, c] = take_array::<6>(bytes)?.map(f32::from_bits);
+                let pair = (Vec3::new(x, y, z), Vec3::new(a, b, c));
+                finite(pair.0.is_finite() && pair.1.is_finite())?;
+                if let Some(s) = dst.as_deref_mut() {
+                    s.sweep_velocities[i] = pair;
                 }
             }
-        } else if let Some(g) = &guard {
-            g.set_sweep_tick(None);
         }
-        if control_mode & 1 != 0 {
-            self.control.decode(bytes, write, true, is_f64)?;
-        } else if write {
-            self.control.reset_to_default();
+        if let Some(s) = dst.as_deref_mut() {
+            s.sweep_tick = sweep;
+            s.hit_reaction = hit;
         }
-        if let Some(guard) = &guard {
-            guard.set_motors_dirty(true);
-        }
-        Ok(())
+        ControlStorage::decode(
+            bytes,
+            bones,
+            is_f64,
+            payload & 1 != 0,
+            dst.map(|s| &mut s.control),
+        )
     }
-}
-
-pub(crate) struct StateGuard<'a>(&'a SlotState);
-
-impl Drop for StateGuard<'_> {
-    fn drop(&mut self) {
-        self.0.busy.store(false, Ordering::Release);
-    }
-}
-
-impl StateGuard<'_> {
-    fn read(&self, offset: usize) -> [u32; 4] {
-        core::array::from_fn(|lane| self.0.words[offset + lane].load(Ordering::Relaxed))
-    }
-
-    fn write(&self, offset: usize, words: [u32; 4]) {
-        for (index, word) in words.into_iter().enumerate() {
-            self.0.words[offset + index].store(word, Ordering::Relaxed);
-        }
-    }
-
     pub(crate) fn mode(&self) -> RagdollMode {
-        RagdollMode::from_words(self.read(0))
+        self.mode
     }
-
     pub(crate) fn bone_mode(&self, bone: usize) -> RagdollMode {
-        let base = 4 * bone;
-        let words =
-            core::array::from_fn(|lane| self.0.bone_modes[base + lane].load(Ordering::Relaxed));
-        RagdollMode::from_words(words)
+        self.bone_modes[bone]
     }
-
     pub(crate) fn motors_dirty(&self) -> bool {
-        self.0.motors_dirty.load(Ordering::Relaxed)
+        self.motors_dirty
     }
-
-    pub(crate) fn set_motors_dirty(&self, dirty: bool) {
-        self.0.motors_dirty.store(dirty, Ordering::Relaxed);
+    pub(crate) fn set_motors_dirty(&mut self, dirty: bool) {
+        self.motors_dirty = dirty;
     }
-
-    pub(crate) fn set_bone_mode(&self, bone: usize, mode: RagdollMode) {
-        let base = 4 * bone;
-        for (lane, word) in mode.words().into_iter().enumerate() {
-            self.0.bone_modes[base + lane].store(word, Ordering::Relaxed);
-        }
-        self.0.motors_dirty.store(true, Ordering::Relaxed);
+    pub(crate) fn set_bone_mode(&mut self, bone: usize, mode: RagdollMode) {
+        self.bone_modes[bone] = mode;
+        self.motors_dirty = true;
     }
-
     pub(crate) fn is_partial(&self) -> bool {
-        let slot_words = self.mode().words();
-        for bone in 0..self.0.bone_count {
-            let base = 4 * bone;
-            for (lane, &expected) in slot_words.iter().enumerate() {
-                if self.0.bone_modes[base + lane].load(Ordering::Relaxed) != expected {
-                    return true;
-                }
-            }
-        }
-        false
+        self.bone_modes.iter().any(|&m| m != self.mode)
     }
-
     pub(crate) fn has_any_kinematic(&self) -> bool {
-        (0..self.0.bone_count).any(|b| self.bone_mode(b) == RagdollMode::Kinematic)
+        self.bone_modes.contains(&RagdollMode::Kinematic)
     }
-
     pub(crate) fn has_any_active_drive(&self) -> bool {
-        (0..self.0.bone_count).any(|b| self.bone_mode(b).drive().is_some())
+        self.bone_modes.iter().any(|m| m.drive().is_some())
     }
-
     pub(crate) fn target(&self, bone: usize) -> Target {
-        Target {
-            orientation: to_quat(self.read(4 + 8 * bone)),
-            velocity: to_vec(self.read(8 + 8 * bone)),
-        }
+        self.targets[bone]
     }
-
-    fn set_mode_only(&self, mode: RagdollMode) {
-        self.0.mode_epoch.fetch_add(1, Ordering::SeqCst);
-        for (dst, word) in self.0.words.iter().zip(mode.words()) {
-            dst.store(word, Ordering::SeqCst);
-        }
-        self.0.mode_epoch.fetch_add(1, Ordering::SeqCst);
-        self.0.motors_dirty.store(true, Ordering::Relaxed);
-    }
-
     pub(crate) fn sweep_tick(&self) -> Option<u64> {
-        let [valid, lo, hi] = self
-            .0
-            .sweep_tick
-            .each_ref()
-            .map(|v| v.load(Ordering::Relaxed));
-        (valid != 0).then_some(u64::from(lo) | (u64::from(hi) << 32))
+        self.sweep_tick
     }
-
-    pub(crate) fn set_sweep_tick(&self, tick: Option<u64>) {
-        for (dst, word) in self.0.sweep_tick.iter().zip(tick_words(tick)) {
-            dst.store(word, Ordering::Relaxed);
-        }
+    pub(crate) fn set_sweep_tick(&mut self, tick: Option<u64>) {
+        self.sweep_tick = tick;
     }
-
-    pub(crate) fn set_sweep(&self, i: usize, (v, w): (Vec3, Vec3)) {
-        for (dst, f) in self.0.sweep_velocities[i]
-            .iter()
-            .zip([v.x, v.y, v.z, w.x, w.y, w.z])
-        {
-            dst.store(f.to_bits(), Ordering::Relaxed);
-        }
+    pub(crate) fn set_sweep(&mut self, i: usize, pair: (Vec3, Vec3)) {
+        self.sweep_velocities[i] = pair;
     }
-
     pub(crate) fn sweep(&self, i: usize, tick: u64) -> Option<(Vec3, Vec3)> {
-        let driven = self.sweep_tick()?;
-        if tick.wrapping_sub(driven) > 1 {
-            return None;
-        }
-        let [x, y, z, a, b, c] = self.0.sweep_velocities[i]
-            .each_ref()
-            .map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
-        Some((Vec3::new(x, y, z), Vec3::new(a, b, c)))
+        (tick.wrapping_sub(self.sweep_tick?) <= 1).then_some(self.sweep_velocities[i])
     }
-
-    pub(crate) fn set_mode(&self, mode: RagdollMode) {
-        self.set_mode_only(mode);
-        for bone in 0..self.0.bone_count {
-            self.set_bone_mode(bone, mode);
-        }
+    pub(crate) fn set_mode(&mut self, mode: RagdollMode) {
+        self.mode = mode;
+        self.bone_modes.fill(mode);
+        self.motors_dirty = true;
     }
-
-    pub(crate) fn set_targets(&self, targets: &[Target]) {
-        for (index, &target) in targets.iter().enumerate() {
-            for (dst, word) in self.0.words[4 + 8 * index..]
-                .iter()
-                .zip(target_words(target))
-            {
-                dst.store(word, Ordering::Relaxed);
-            }
-        }
-        self.0.motors_dirty.store(true, Ordering::Relaxed);
+    pub(crate) fn set_targets(&mut self, targets: &[Target]) {
+        self.targets.copy_from_slice(targets);
+        self.motors_dirty = true;
     }
-
     pub(crate) fn is_detached(&self, bone: usize) -> bool {
-        self.0.detached[bone].load(Ordering::Acquire) != 0
+        self.detached[bone]
     }
-
     pub(crate) fn any_detached(&self) -> bool {
-        self.0
-            .detached
-            .iter()
-            .any(|flag| flag.load(Ordering::Acquire) != 0)
+        self.detached.contains(&true)
     }
-
-    pub(crate) fn set_detached(&self, bone: usize, detached: bool) {
-        self.0.detached[bone].store(u32::from(detached), Ordering::Release);
-        self.0.motors_dirty.store(true, Ordering::Relaxed);
+    pub(crate) fn set_detached(&mut self, bone: usize, detached: bool) {
+        self.detached[bone] = detached;
+        self.motors_dirty = true;
     }
-
-    pub(crate) fn live_joint(&self, joint_index: usize) -> Option<JointId> {
-        let base = 2 * joint_index;
-        let index = self.0.live_joints[base].load(Ordering::Relaxed);
-        let generation = self.0.live_joints[base + 1].load(Ordering::Relaxed);
-        let id = JointId::from_raw(index, generation);
-        (!id.is_null()).then_some(id)
+    pub(crate) fn live_joint(&self, j: usize) -> Option<JointId> {
+        self.live_joints[j]
     }
-
-    pub(crate) fn set_live_joint(&self, joint_index: usize, joint: Option<JointId>) {
-        let id = joint.unwrap_or(JointId::NULL);
-        let base = 2 * joint_index;
-        self.0.live_joints[base].store(id.index, Ordering::Relaxed);
-        self.0.live_joints[base + 1].store(id.generation, Ordering::Relaxed);
-        self.0.motors_dirty.store(true, Ordering::Relaxed);
+    pub(crate) fn set_live_joint(&mut self, j: usize, id: Option<JointId>) {
+        self.live_joints[j] = id;
+        self.motors_dirty = true;
     }
-
     pub(crate) fn hit_reaction(&self) -> HitReactionBlend3d {
-        let words: [u32; 4] =
-            core::array::from_fn(|i| self.0.hit_reaction[i].load(Ordering::Relaxed));
-        if words[0] == HIT_INACTIVE_BONE {
-            return HitReactionBlend3d::default();
-        }
-        HitReactionBlend3d {
-            bone_index: words[0] as usize,
-            relax_strength: f32::from_bits(words[1]),
-            recovery_seconds: f32::from_bits(words[2]),
-            remaining_seconds: f32::from_bits(words[3]),
-        }
+        self.hit_reaction
     }
-
-    pub(crate) fn set_hit_reaction(&self, hit: HitReactionBlend3d) {
-        let words = encode_hit_reaction(hit);
-        for (dst, word) in self.0.hit_reaction.iter().zip(words) {
-            dst.store(word, Ordering::Relaxed);
-        }
-        self.0.motors_dirty.store(true, Ordering::Relaxed);
+    pub(crate) fn set_hit_reaction(&mut self, hit: HitReactionBlend3d) {
+        self.hit_reaction = hit;
+        self.motors_dirty = true;
     }
-
     pub(crate) fn control(&self) -> &ControlStorage {
-        &self.0.control
+        &self.control
     }
-
     fn visit(&self, mut write: impl FnMut(u32)) {
-        for word in &self.0.words {
-            write(word.load(Ordering::Relaxed));
+        self.mode.words().into_iter().for_each(&mut write);
+        for &target in &self.targets {
+            target_words(target).into_iter().for_each(&mut write);
         }
-        for word in &self.0.bone_modes {
-            write(word.load(Ordering::Relaxed));
+        for &mode in &self.bone_modes {
+            mode.words().into_iter().for_each(&mut write);
         }
-        for word in &self.0.detached {
-            write(word.load(Ordering::Acquire));
+        for &flag in &self.detached {
+            write(u32::from(flag));
         }
-        for word in &self.0.live_joints {
-            write(word.load(Ordering::Relaxed));
+        for &joint in &self.live_joints {
+            let id = joint.unwrap_or(JointId::NULL);
+            write(id.index);
+            write(id.generation);
         }
-        for word in &self.0.hit_reaction {
-            write(word.load(Ordering::Relaxed));
-        }
-        let payload = self.0.control.has_control_payload();
-        let sweep = self.sweep_tick();
-        write(u32::from(payload) | (u32::from(sweep.is_some()) << 1));
-        if let Some(tick) = sweep {
+        encode_hit_reaction(self.hit_reaction)
+            .into_iter()
+            .for_each(&mut write);
+        let payload = self.control.has_control_payload();
+        write(u32::from(payload) | (u32::from(self.sweep_tick.is_some()) << 1));
+        if let Some(tick) = self.sweep_tick {
             write(tick as u32);
             write((tick >> 32) as u32);
-            for word in self.0.sweep_velocities.iter().flatten() {
-                write(word.load(Ordering::Relaxed));
+            for &(v, w) in &self.sweep_velocities {
+                for x in [v.x, v.y, v.z, w.x, w.y, w.z] {
+                    write(x.to_bits());
+                }
             }
         }
         if payload {
-            self.0.control.visit(write);
+            self.control.visit(write);
         }
     }
 }
@@ -1233,154 +845,111 @@ fn take_array<const N: usize>(bytes: &mut &[u8]) -> Res<[u32; N]> {
     }))
 }
 
-// A separate sequence protects the three-word preparation marker on 32-bit targets.
-pub(crate) struct PoolState {
-    pub(crate) slots: Box<[Arc<SlotState>]>,
-    tick: [AtomicU32; 3],
-    epoch: AtomicU32,
-}
-
-impl PoolState {
-    pub(crate) fn new(slots: Box<[Arc<SlotState>]>) -> Self {
-        Self {
-            slots,
-            tick: Default::default(),
-            epoch: AtomicU32::new(0),
-        }
-    }
-
-    pub(crate) fn prepared_tick(&self) -> Option<u64> {
-        loop {
-            let before = self.epoch.load(Ordering::SeqCst);
-            let [present, lo, hi] = self.tick.each_ref().map(|v| v.load(Ordering::SeqCst));
-            if before.is_multiple_of(2) && before == self.epoch.load(Ordering::SeqCst) {
-                return (present != 0).then_some(u64::from(lo) | (u64::from(hi) << 32));
-            }
-            spin_loop();
-        }
-    }
-
-    pub(crate) fn set_prepared_tick(&self, tick: Option<u64>) {
-        // Preparation and restore both require exclusive access to the owning world.
-        self.epoch.fetch_add(1, Ordering::SeqCst);
-        for (dst, word) in self.tick.iter().zip(tick_words(tick)) {
-            dst.store(word, Ordering::SeqCst);
-        }
-        self.epoch.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
 fn tick_words(tick: Option<u64>) -> [u32; 3] {
     let raw = tick.unwrap_or_default();
     [u32::from(tick.is_some()), raw as u32, (raw >> 32) as u32]
 }
 
-pub(crate) struct PoolExtension {
-    pub(crate) id: u32,
+pub(crate) struct PoolState<T> {
+    pub(crate) slots: Vec<T>,
+    pub(crate) tick: Option<u64>,
     pub(crate) topology: [u8; 32],
-    pub(crate) state: Arc<PoolState>,
     pub(crate) is_f64: bool,
-    pub(crate) detached_scratch: Vec<bool>,
-    pub(crate) seen_joint_indices: Vec<u32>,
 }
-
-impl PoolExtension {
-    pub(crate) fn new(
-        id: u32,
-        topology: [u8; 32],
-        state: Arc<PoolState>,
-        is_f64: bool,
-        bone_count: usize,
-        joint_count: usize,
-    ) -> Self {
-        let slot_count = state.slots.len();
-        Self {
-            id,
-            topology,
-            state,
-            is_f64,
-            detached_scratch: alloc::vec![false; bone_count],
-            seen_joint_indices: Vec::with_capacity(slot_count.saturating_mul(joint_count)),
-        }
-    }
-}
-
-impl WorldExtension for PoolExtension {
-    fn extension_id(&self) -> u32 {
-        self.id
-    }
-
-    fn schema_version(&self) -> u32 {
-        1
-    }
-
-    fn capture_tier1(&self, out: &mut Vec<u8>) {
+impl<T: AsRef<SlotState> + AsMut<SlotState>> PoolState<T> {
+    pub(crate) fn capture_tier1(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.topology);
-        for word in tick_words(self.state.prepared_tick()) {
+        for word in tick_words(self.tick) {
             out.extend_from_slice(&word.to_le_bytes());
         }
-        for slot in &self.state.slots {
-            slot.lock()
+        for slot in &self.slots {
+            slot.as_ref()
                 .visit(|word| out.extend_from_slice(&word.to_le_bytes()));
         }
     }
 
-    fn restore_tier1(&mut self, bytes: &[u8]) -> Res {
-        let (topology, bytes) = bytes
+    // A bounded bitmap covers ordinary dense handles in one pass. For sparse
+    // handles resume at the first uncovered index without allocating scratch.
+    pub(crate) fn validate(&self, bytes: &[u8]) -> Res<Option<u64>> {
+        let (topology, mut bytes) = bytes
             .split_first_chunk::<32>()
             .ok_or(PhysicsError::InvalidParameter)?;
         check(topology == &self.topology)?;
-        let mut bytes = bytes;
         let [present, lo, hi] = take_array::<3>(&mut bytes)?;
         let tick = (present != 0).then_some(u64::from(lo) | (u64::from(hi) << 32));
         check(tick_words(tick) == [present, lo, hi])?;
-        for write in [false, true] {
+        let mut base = 0;
+        loop {
+            let mut seen = [0u64; 256];
+            let mut next = u32::MAX;
             let mut cursor = bytes;
-            if !write {
-                self.seen_joint_indices.clear();
-            }
-            for slot in &self.state.slots {
-                let slot_mode = slot.decode(&mut cursor, write)?;
-                slot.decode_details(
+            for slot in &self.slots {
+                let slot = slot.as_ref();
+                SlotState::decode(
                     &mut cursor,
-                    slot_mode,
-                    write,
+                    slot.targets.len(),
+                    slot.live_joints.len(),
                     self.is_f64,
-                    &mut self.detached_scratch,
-                    &mut self.seen_joint_indices,
+                    None,
+                    |index| {
+                        if index >= base {
+                            let offset = (index - base) as usize;
+                            if let Some(word) = seen.get_mut(offset / 64) {
+                                let mask = 1 << (offset % 64);
+                                check(*word & mask == 0)?;
+                                *word |= mask;
+                            } else {
+                                next = next.min(index);
+                            }
+                        }
+                        Ok(())
+                    },
                 )?;
             }
-            if !write {
-                // Enforce uniqueness of all live joint slot indices across the entire pool.
-                self.seen_joint_indices.sort_unstable();
-                check(self.seen_joint_indices.windows(2).all(|w| w[0] < w[1]))?;
-            }
             check(cursor.is_empty())?;
+            if next == u32::MAX {
+                return Ok(tick);
+            }
+            base = next;
         }
-        self.state.set_prepared_tick(tick);
+    }
+    pub(crate) fn restore_tier1(&mut self, bytes: &[u8]) -> Res {
+        let tick = self.validate(bytes)?;
+        let mut cursor = &bytes[44..];
+        for slot in &mut self.slots {
+            let slot = slot.as_mut();
+            SlotState::decode(
+                &mut cursor,
+                slot.targets.len(),
+                slot.live_joints.len(),
+                self.is_f64,
+                Some(slot),
+                |_| Ok(()),
+            )?;
+        }
+        self.tick = tick;
         Ok(())
     }
-
-    fn encode_deterministic(&self, hasher: &mut CanonicalHasher) {
+    pub(crate) fn encode_deterministic(&self, hasher: &mut CanonicalHasher) {
         for &word in self.topology.as_chunks::<4>().0 {
             hasher.push_u32(u32::from_le_bytes(word));
         }
-        for word in tick_words(self.state.prepared_tick()) {
+        for word in tick_words(self.tick) {
             hasher.push_u32(word);
         }
-        for slot in &self.state.slots {
-            slot.lock().visit(|word| hasher.push_u32(word));
+        for slot in &self.slots {
+            slot.as_ref().visit(|word| hasher.push_u32(word));
         }
     }
 
-    fn on_shift_origin_3d(&mut self, delta: DVec3) -> Res {
-        for slot in &self.state.slots {
-            slot.lock()
+    pub(crate) fn on_shift_origin_3d(&mut self, delta: DVec3) -> Res {
+        for slot in &self.slots {
+            slot.as_ref()
                 .control()
                 .validate_shift_origin(delta, self.is_f64)?;
         }
-        for slot in &self.state.slots {
-            slot.lock().control().apply_shift_origin(delta, self.is_f64);
+        for slot in &mut self.slots {
+            slot.as_mut().control.apply_shift_origin(delta, self.is_f64);
         }
         Ok(())
     }
@@ -1388,89 +957,46 @@ impl WorldExtension for PoolExtension {
 
 #[cfg(feature = "articulation")]
 pub(crate) struct ArticulatedControlState {
-    busy: AtomicBool,
+    pub(crate) topology: [u8; 32],
+    pub(crate) is_f64: bool,
     bone_count: usize,
-    hit_reaction: [AtomicU32; 4],
-    control: ControlStorage,
+    hit_reaction: HitReactionBlend3d,
+    pub(crate) control: ControlStorage,
 }
-
-#[cfg(feature = "articulation")]
-pub(crate) struct ArticulatedGuard<'a>(&'a ArticulatedControlState);
-
-#[cfg(feature = "articulation")]
-impl Drop for ArticulatedGuard<'_> {
-    fn drop(&mut self) {
-        self.0.busy.store(false, Ordering::Release);
-    }
-}
-
 #[cfg(feature = "articulation")]
 impl ArticulatedControlState {
     pub(crate) fn new<P: WorldPos3>(
         initial_poses: &[BodyPose3d<P>],
         control: &PhysicsControlSettings3d,
     ) -> Res<Self> {
-        let storage = ControlStorage::new(initial_poses)?;
+        let mut storage = ControlStorage::new(initial_poses)?;
         storage.set_settings(control)?;
         Ok(Self {
-            busy: AtomicBool::new(false),
+            topology: [0; 32],
+            is_f64: core::mem::size_of::<P>() == core::mem::size_of::<DVec3>(),
             bone_count: initial_poses.len(),
-            hit_reaction: [
-                AtomicU32::new(HIT_INACTIVE_BONE),
-                AtomicU32::new(0),
-                AtomicU32::new(0),
-                AtomicU32::new(0),
-            ],
+            hit_reaction: HitReactionBlend3d::default(),
             control: storage,
         })
     }
 
-    pub(crate) fn lock(&self) -> ArticulatedGuard<'_> {
-        while self
-            .busy
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            spin_loop();
-        }
-        ArticulatedGuard(self)
-    }
-}
-
-#[cfg(feature = "articulation")]
-impl ArticulatedGuard<'_> {
     pub(crate) fn control(&self) -> &ControlStorage {
-        &self.0.control
+        &self.control
     }
 
     pub(crate) fn hit_reaction(&self) -> HitReactionBlend3d {
-        let words: [u32; 4] =
-            core::array::from_fn(|i| self.0.hit_reaction[i].load(Ordering::Relaxed));
-        if words[0] == HIT_INACTIVE_BONE {
-            return HitReactionBlend3d::default();
-        }
-        HitReactionBlend3d {
-            bone_index: words[0] as usize,
-            relax_strength: f32::from_bits(words[1]),
-            recovery_seconds: f32::from_bits(words[2]),
-            remaining_seconds: f32::from_bits(words[3]),
-        }
+        self.hit_reaction
     }
-
-    pub(crate) fn set_hit_reaction(&self, hit: HitReactionBlend3d) {
-        let words = encode_hit_reaction(hit);
-        for (dst, word) in self.0.hit_reaction.iter().zip(words) {
-            dst.store(word, Ordering::Relaxed);
-        }
+    pub(crate) fn set_hit_reaction(&mut self, hit: HitReactionBlend3d) {
+        self.hit_reaction = hit;
     }
-
     fn visit(&self, mut write: impl FnMut(u32)) {
-        for word in &self.0.hit_reaction {
-            write(word.load(Ordering::Relaxed));
-        }
-        if self.0.control.has_control_payload() {
+        encode_hit_reaction(self.hit_reaction)
+            .into_iter()
+            .for_each(&mut write);
+        if self.control.has_control_payload() {
             write(1);
-            self.0.control.visit(write);
+            self.control.visit(write);
         } else {
             write(0);
         }
@@ -1478,68 +1004,61 @@ impl ArticulatedGuard<'_> {
 }
 
 #[cfg(feature = "articulation")]
-pub(crate) struct ArticulatedExtension {
-    pub(crate) id: u32,
-    pub(crate) topology: [u8; 32],
-    pub(crate) state: Arc<ArticulatedControlState>,
-    pub(crate) is_f64: bool,
-}
-
-#[cfg(feature = "articulation")]
-impl WorldExtension for ArticulatedExtension {
-    fn extension_id(&self) -> u32 {
-        self.id
-    }
-
-    fn schema_version(&self) -> u32 {
-        1
-    }
-
-    fn capture_tier1(&self, out: &mut Vec<u8>) {
-        let guard = self.state.lock();
+impl ArticulatedControlState {
+    pub(crate) fn capture_tier1(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.topology);
-        guard.visit(|word| out.extend_from_slice(&word.to_le_bytes()));
+        self.visit(|word| out.extend_from_slice(&word.to_le_bytes()));
     }
 
-    fn restore_tier1(&mut self, bytes: &[u8]) -> Res {
-        let (topology, cursor) = bytes
-            .split_first_chunk::<32>()
+    pub(crate) fn validate(&self, bytes: &[u8]) -> Res {
+        Self::decode(bytes, self.topology, self.bone_count, self.is_f64, None)
+    }
+    pub(crate) fn restore(&mut self, bytes: &[u8]) -> Res {
+        self.validate(bytes)?;
+        Self::decode(
+            bytes,
+            self.topology,
+            self.bone_count,
+            self.is_f64,
+            Some(self),
+        )
+    }
+    fn decode(
+        bytes: &[u8],
+        topology: [u8; 32],
+        n: usize,
+        is_f64: bool,
+        mut dst: Option<&mut Self>,
+    ) -> Res {
+        let mut cursor = bytes
+            .strip_prefix(&topology)
             .ok_or(PhysicsError::InvalidParameter)?;
-        check(topology == &self.topology)?;
-        for write in [false, true] {
-            let mut c = cursor;
-            let hit_words = take_words(&mut c)?;
-            let hit = decode_hit_reaction(hit_words, self.state.bone_count)?;
-            let control_mode = take_u32(&mut c)?;
-            check(control_mode <= 1)?;
-            let guard = write.then(|| self.state.lock());
-            if let Some(guard) = &guard {
-                guard.set_hit_reaction(hit);
-            }
-            if control_mode == 1 {
-                self.state
-                    .control
-                    .decode(&mut c, write, true, self.is_f64)?;
-            } else if let Some(guard) = &guard {
-                guard.control().reset_to_default();
-            }
-            check(c.is_empty())?;
+        let hit = decode_hit_reaction(take_words(&mut cursor)?, n)?;
+        if let Some(s) = dst.as_deref_mut() {
+            s.hit_reaction = hit;
         }
-        Ok(())
+        let payload = take_u32(&mut cursor)?;
+        check(payload <= 1)?;
+        ControlStorage::decode(
+            &mut cursor,
+            n,
+            is_f64,
+            payload == 1,
+            dst.map(|s| &mut s.control),
+        )?;
+        check(cursor.is_empty())
     }
 
-    fn encode_deterministic(&self, hasher: &mut CanonicalHasher) {
-        let guard = self.state.lock();
+    pub(crate) fn encode_deterministic(&self, hasher: &mut CanonicalHasher) {
         for &word in self.topology.as_chunks::<4>().0 {
             hasher.push_u32(u32::from_le_bytes(word));
         }
-        guard.visit(|word| hasher.push_u32(word));
+        self.visit(|word| hasher.push_u32(word));
     }
 
-    fn on_shift_origin_3d(&mut self, delta: DVec3) -> Res {
-        let guard = self.state.lock();
-        guard.control().validate_shift_origin(delta, self.is_f64)?;
-        guard.control().apply_shift_origin(delta, self.is_f64);
+    pub(crate) fn on_shift_origin_3d(&mut self, delta: DVec3) -> Res {
+        self.control().validate_shift_origin(delta, self.is_f64)?;
+        self.control.apply_shift_origin(delta, self.is_f64);
         Ok(())
     }
 }
@@ -1548,17 +1067,30 @@ impl WorldExtension for ArticulatedExtension {
 mod tier1_validation_tests {
     use super::*;
 
-    fn make_ext(slots_n: usize) -> PoolExtension {
-        let bone_count = 2;
+    impl AsRef<SlotState> for SlotState {
+        fn as_ref(&self) -> &SlotState {
+            self
+        }
+    }
+    impl AsMut<SlotState> for SlotState {
+        fn as_mut(&mut self) -> &mut SlotState {
+            self
+        }
+    }
+    fn make_ext(slots_n: usize) -> PoolState<SlotState> {
         let targets = [Target::default(); 2];
         let poses = [BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY); 2];
         let mut slots = Vec::with_capacity(slots_n);
         for s in 0..slots_n {
             let jid = JointId::from_raw(s as u32, 1);
-            slots.push(Arc::new(SlotState::new(&targets, &[jid], &poses).unwrap()));
+            slots.push(SlotState::new(&targets, &[jid], &poses).unwrap());
         }
-        let state = Arc::new(PoolState::new(slots.into_boxed_slice()));
-        PoolExtension::new(0x1234, [7u8; 32], state, false, bone_count, 1)
+        PoolState {
+            slots,
+            tick: None,
+            topology: [7u8; 32],
+            is_f64: false,
+        }
     }
 
     fn write_u32(out: &mut Vec<u8>, v: u32) {
@@ -1597,7 +1129,7 @@ mod tier1_validation_tests {
     }
 
     fn build_v1_payload(
-        ext: &PoolExtension,
+        ext: &PoolState<SlotState>,
         slot_mode: RagdollMode,
         bone_modes: [RagdollMode; 2],
         detached: [u32; 2],

@@ -1,5 +1,6 @@
 use super::*;
-use baryx_3d::{DigestMode, HeightField3d, PhysicsError, Sphere3d, World3dSnapshot};
+use baryx_3d::{DigestMode, HeightField3d, PhysicsError, Sphere3d};
+use baryx_core::RollbackParticipant;
 use baryx_ragdoll::{RagdollAsset3d, RagdollMode, RagdollPool3d};
 use std::sync::Arc;
 
@@ -101,32 +102,29 @@ fn failed_activation_does_not_publish_partial_bodies_or_occupancy() {
 }
 
 #[test]
-fn snapshots_cannot_replace_filter_topology_and_duplicate_registration_is_atomic() {
+fn snapshots_cannot_replace_filter_topology_and_pools_are_independent() {
     let origin = drop_pose();
     let asset = RagdollAsset3d::humanoid_preset().unwrap();
     let different = RagdollAsset3d::new(asset.bones().to_vec(), &[]).unwrap();
     let mut first = World3d::new();
     let mut second = World3d::new();
-    let _pool = RagdollPool3d::new(&mut first, asset.clone(), 1, origin).unwrap();
-    let _other = RagdollPool3d::new(&mut second, different, 1, origin).unwrap();
+    let pool = RagdollPool3d::new(&mut first, asset.clone(), 1, origin).unwrap();
+    let mut other = RagdollPool3d::new(&mut second, different, 1, origin).unwrap();
     let before = second.state_digest(DigestMode::ExactInternal).unwrap();
-    let mut snapshot = World3dSnapshot::default();
-    first.capture_snapshot(&mut snapshot);
+    let mut snapshot = Vec::new();
+    pool.capture_state(&mut snapshot);
     assert_eq!(
-        second.restore_snapshot(&snapshot),
+        other.restore_state(&snapshot),
         Err(PhysicsError::InvalidParameter)
     );
     assert_eq!(
         before,
         second.state_digest(DigestMode::ExactInternal).unwrap()
     );
-    assert!(matches!(
-        RagdollPool3d::new(&mut second, asset, 1, origin),
-        Err(PhysicsError::DuplicateOrderKey)
-    ));
-    assert_eq!(
-        before,
-        second.state_digest(DigestMode::ExactInternal).unwrap()
+    let another = RagdollPool3d::new(&mut second, asset, 1, origin).unwrap();
+    assert_ne!(
+        another.instance(0).unwrap().body_ids(),
+        other.instance(0).unwrap().body_ids()
     );
 }
 
@@ -280,15 +278,20 @@ fn restore_rejects_an_asset_with_a_different_local_center() {
     let mut root = RagdollAsset3d::humanoid_preset().unwrap().bones()[0].clone();
     let mut world = World3d::new();
     let mut other = World3d::new();
-    let mut snapshot = World3dSnapshot::default();
-    for w in [&mut world, &mut other] {
-        let asset = RagdollAsset3d::new(vec![root.clone()], &[]).unwrap();
-        let _pool = RagdollPool3d::new(w, asset, 1, drop_pose()).unwrap();
-        root.shape_local_pose.p.x += 0.1;
-    }
-    world.capture_snapshot(&mut snapshot);
+    let mut snapshot = Vec::new();
+    let asset = RagdollAsset3d::new(vec![root.clone()], &[]).unwrap();
+    let pool = RagdollPool3d::new(&mut world, asset, 1, drop_pose()).unwrap();
+    pool.capture_state(&mut snapshot);
+    root.shape_local_pose.p.x += 0.1;
+    let mut target = RagdollPool3d::new(
+        &mut other,
+        RagdollAsset3d::new(vec![root], &[]).unwrap(),
+        1,
+        drop_pose(),
+    )
+    .unwrap();
     assert_eq!(
-        other.restore_snapshot(&snapshot),
+        target.restore_state(&snapshot),
         Err(PhysicsError::InvalidParameter)
     );
 }

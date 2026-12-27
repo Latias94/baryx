@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 use ::core::f32::consts::{PI, TAU};
 use baryx_3d::*;
+use baryx_core::RollbackParticipant;
 use baryx_foundation::math::{abs_f32, atan2, build_orthonormal_basis, cos, sin};
 use baryx_softbody::*;
 
@@ -539,9 +540,12 @@ fn vertex_split_surviving_edge_cuttable_and_plastic_seam_symmetry() {
     }
     let mut snap = World3dSnapshot::default();
     w.capture_snapshot(&mut snap);
+    let mut snap_payload = Vec::new();
+    c.capture_state(&mut snap_payload);
     c.reset_plasticity();
     assert_eq!(c.edge_rest_length(3).unwrap(), 1.0);
     w.restore_snapshot(&snap).unwrap();
+    c.restore_state(&snap_payload).unwrap();
     relative(c.edge_rest_length(3).unwrap(), 1.2, 1e-4);
     let (mut w, mut c) = split(
         fan()

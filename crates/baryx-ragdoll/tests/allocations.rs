@@ -4,7 +4,7 @@
 
 use baryx_3d::{
     BodyDesc3d, BodyPose3d, PhysicsError, Quat, Shape3d, ShapeDesc3d, SolverConfig, Sphere3d, Vec3,
-    World3d, WorldExtension,
+    World3d,
 };
 #[cfg(feature = "f64-world")]
 use baryx_3d::{DVec3, Transform3, World3dF64, World3dF64Snapshot};
@@ -28,21 +28,6 @@ fn warmed_pool_operations_reuse_storage() {
     articulated_step_control_steady_state_zero_alloc();
 }
 
-struct RejectRestore;
-
-impl WorldExtension for RejectRestore {
-    fn extension_id(&self) -> u32 {
-        42
-    }
-    fn capture_tier1(&self, _: &mut Vec<u8>) {
-        panic!("pool operation captured an unrelated extension")
-    }
-    fn restore_tier1(&mut self, _: &[u8]) -> Result<(), PhysicsError> {
-        Err(PhysicsError::InvalidParameter)
-    }
-    fn encode_deterministic(&self, _: &mut baryx_foundation::hash::CanonicalHasher) {}
-}
-
 fn one_page_transitions() {
     let mut world = World3d::try_with_config(
         Vec3::ZERO,
@@ -53,7 +38,7 @@ fn one_page_transitions() {
     )
     .unwrap();
     world.reserve_rollback_capacity(8, 8, 8, 1).unwrap();
-    world.register_extension(Box::new(RejectRestore)).unwrap();
+
     for mut desc in [
         BodyDesc3d::static_at(Vec3::ZERO),
         BodyDesc3d::dynamic_at(Vec3::Y * 0.99),
@@ -78,11 +63,11 @@ fn one_page_transitions() {
     let events = world.events().contacts.clone();
     let log = world.last_determinism_log().entries().to_vec();
     assert!(!events.is_empty() && !log.is_empty());
-    // Registration fails after creating and parking another body inside the transaction.
+    // Invalid capacity must not change the live host.
     let count = world.body_count();
     assert!(matches!(
-        RagdollPool3d::new(&mut world, asset, 1, from[0]),
-        Err(PhysicsError::DuplicateOrderKey)
+        RagdollPool3d::new(&mut world, asset, usize::MAX, from[0]),
+        Err(PhysicsError::CapacityExceeded)
     ));
     assert_eq!(world.body_count(), count);
     assert_eq!(world.events().contacts, events);
@@ -128,7 +113,7 @@ fn failed_multi_body_transitions() {
     )
     .unwrap();
     world.reserve_rollback_capacity(8, 8, 8, 1).unwrap();
-    world.register_extension(Box::new(RejectRestore)).unwrap();
+
     let dt = 1.0 / 60.0;
     let from = BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY);
     let preset = RagdollAsset3d::humanoid_preset().unwrap();
@@ -243,8 +228,12 @@ fn high_precision_active_ragdoll_readback_and_rollback_do_not_allocate() {
     let mut mapped = target.clone();
     let mut initial = World3dF64Snapshot::default();
     world.capture_snapshot(&mut initial);
+    use baryx_core::RollbackParticipant;
+    let mut initial_state = Vec::new();
+    pool.capture_state(&mut initial_state);
+    let mut payload = Vec::new();
     let mut frame = 0;
-    let mut advance = |world: &mut World3dF64| {
+    let mut advance = |world: &mut World3dF64, pool: &mut RagdollPool3d<DVec3>| {
         frame += 1;
         let angle = if frame % 2 == 0 { -0.55 } else { -0.42 };
         target[5].q = Quat::from_axis_angle(Vec3::X, angle);
@@ -257,6 +246,10 @@ fn high_precision_active_ragdoll_readback_and_rollback_do_not_allocate() {
             .local_to_world_poses(start, &target, &mut previous)
             .unwrap();
         pool.step(world, DT).unwrap();
+        payload.clear();
+        pool.capture_state(&mut payload);
+        pool.validate_state(&payload).unwrap();
+        pool.restore_state(&payload).unwrap();
         world.capture_snapshot(&mut snapshot);
         world.restore_snapshot(&snapshot).unwrap();
         let instance = pool.instance(0).unwrap();
@@ -278,9 +271,10 @@ fn high_precision_active_ragdoll_readback_and_rollback_do_not_allocate() {
     for run in 0..4 {
         let before = COUNTER.counts();
         for _ in 0..128 {
-            advance(&mut world);
+            advance(&mut world, &mut pool);
         }
         world.restore_snapshot(&initial).unwrap();
+        pool.restore_state(&initial_state).unwrap();
         if run >= 2 {
             assert_eq!(COUNTER.counts(), before);
         }
@@ -387,6 +381,13 @@ fn fifty_cycle_spawn_simulate_park_respawn_zero_alloc() {
         pool.apply_hit_reaction(world, slot, 2, Vec3::new(0.0, 0.0, 8.0), 0.7, 0.2)
             .unwrap();
         pool.step(world, dt).unwrap();
+        pool.project_joint_positions(world, 2).unwrap();
+        let ids = pool.instance(slot).unwrap().body_ids();
+        assert!(
+            !pool
+                .collision_filter()
+                .should_collide_bodies(ids[0], ids[1])
+        );
         pool.park(world, slot).unwrap();
     };
     // Warm up internal world caches and rollback buffers.
@@ -510,8 +511,15 @@ fn articulated_step_control_steady_state_zero_alloc() {
         art.step_control(&mut world, &local_bind, gains, dt)
             .unwrap();
     }
+    use baryx_core::RollbackParticipant;
+    let mut payload = Vec::new();
+    art.capture_state(&mut payload);
     let before = COUNTER.counts();
     for _ in 0..32 {
+        payload.clear();
+        art.capture_state(&mut payload);
+        art.validate_state(&payload).unwrap();
+        art.restore_state(&payload).unwrap();
         art.set_world_control_poses(&poses).unwrap();
         art.apply_hit_reaction(&mut world, 2, Vec3::new(0.0, 0.0, 2.0), 0.5, 0.1)
             .unwrap();

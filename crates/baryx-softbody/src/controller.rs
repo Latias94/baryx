@@ -7,16 +7,16 @@ use crate::{
     hair::rod_world_influence,
     local_collider::{DEFAULT_MAX_LOCAL_COLLIDERS, LocalColliderState},
     require,
-    rollback::{Extension, Shared},
+    rollback::FrameView,
     solver::Solver,
     state::{Frame, Pin, effective_split_capacity, flush_quat, is_bit_set, mark_edge_torn},
     tearing::{base_vertex, is_dyn_edge_torn, split_vertex_at_edge},
     wind::DEFAULT_MAX_WIND_ZONES,
 };
-use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 use baryx_3d::{
     Aabb3, BodyId, BodyPose3d, CollisionFilter, CoreCheckpoint3d, DVec3, InlineScheduler, Quat,
-    TaskScheduler, Transform3, Vec3, World3dCore, WorldExtension, WorldPos3,
+    TaskScheduler, Transform3, Vec3, World3dCore, WorldPos3,
 };
 use baryx_foundation::{
     fp_guard::DeterministicFpGuard,
@@ -24,7 +24,8 @@ use baryx_foundation::{
     math::{clamp_f32, flush_subnormal_f32},
 };
 
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use baryx_core::RollbackParticipant;
+use core::cell::RefCell;
 
 /// Index convention for skin targets and normals. Legacy methods prefer rows on ties.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +89,10 @@ pub struct SoftBodyConfig3d {
     pub max_rigid_contacts_per_particle: usize,
     /// Bilateral layer/mask filter for rigid-body broadphase and narrowphase collision.
     pub collision_filter: CollisionFilter,
+    /// Maximum rigid surface speed (m/s) used to pad moving-body BVH queries.
+    /// Defaults to the host bullet limit. Include angular tip speed and scripted
+    /// kinematic travel when setting a larger bound for a scene.
+    pub rigid_sweep_speed: f32,
     /// Enables particle contacts, face CCD, and rigid attachments.
     pub enable_rigid_coupling: bool,
     /// Enables spatial-hash sphere separation excluding 1-ring topological neighbors.
@@ -146,6 +151,7 @@ impl Default for SoftBodyConfig3d {
             triangle_thickness: 0.1,
             max_rigid_contacts_per_particle: 2,
             collision_filter: CollisionFilter::ALL,
+            rigid_sweep_speed: 5000.,
             enable_rigid_coupling: true,
             enable_self_collision: false,
             gravity_scale: 1.0,
@@ -205,6 +211,7 @@ impl SoftBodyConfig3d {
             self.contact_compliance,
             self.collision_margin,
             self.triangle_thickness,
+            self.rigid_sweep_speed,
             self.aerodynamic_drag,
             self.aerodynamic_lift,
             self.air_density,
@@ -237,80 +244,96 @@ impl SoftBodyConfig3d {
     }
 }
 
-// A fixed anchor alone cannot distinguish a manual pin at the current bone
-// position from an authored attachment. Keep that choice in the snapshot.
-struct PinExtension<P> {
-    inner: Extension<P>,
-    manual: Arc<[AtomicU32]>,
-    asset: Arc<SoftBodyAsset3d>,
-}
-
-fn hash_manual_pins(words: &[AtomicU32], h: &mut CanonicalHasher) {
-    if words.iter().any(|w| w.load(Relaxed) != 0) {
-        for word in words {
-            h.push_u32(word.load(Relaxed));
-        }
-    }
-}
-
-impl<P: WorldPos3> WorldExtension for PinExtension<P> {
-    fn extension_id(&self) -> u32 {
-        self.inner.extension_id()
-    }
-    fn on_shift_origin_3d(&mut self, delta: DVec3) -> Result {
-        self.inner.on_shift_origin_3d(delta)
+impl<P: WorldPos3> RollbackParticipant<P> for SoftBodyController3d<P> {
+    fn shift_origin(&mut self, delta: P) -> Result {
+        let stage = self.staging.get_mut();
+        stage.copy_from(&self.frame);
+        stage.rebase(delta.to_dvec3())?;
+        core::mem::swap(stage, &mut self.frame);
+        Ok(())
     }
     fn encode_deterministic(&self, h: &mut CanonicalHasher) {
-        self.inner.encode_deterministic(h);
-        hash_manual_pins(&self.manual, h);
+        self.frame.hash(&self.asset, &self.fingerprint, h);
+        if self.solver.manual_pins.iter().any(|&w| w != 0) {
+            for &word in &self.solver.manual_pins {
+                h.push_u32(word);
+            }
+        }
     }
-    fn capture_tier1(&self, out: &mut Vec<u8>) {
-        self.inner.capture_tier1(out);
-        // The original payload is word aligned. Leave it byte-identical when
-        // no authored attachment has been overridden.
-        if self.manual.iter().any(|w| w.load(Relaxed) != 0) {
-            for word in self.manual.iter() {
-                out.extend_from_slice(&word.load(Relaxed).to_le_bytes());
+    fn capture_state(&self, out: &mut Vec<u8>) {
+        self.frame.capture(&self.asset, &self.fingerprint, out);
+        if self.solver.manual_pins.iter().any(|&w| w != 0) {
+            for word in &self.solver.manual_pins {
+                out.extend_from_slice(&word.to_le_bytes());
             }
             out.push(1);
         }
     }
-    fn restore_tier1(&mut self, bytes: &[u8]) -> Result {
+    fn validate_state(&self, bytes: &[u8]) -> Result {
+        self.stage_snapshot(bytes).map(|_| ())
+    }
+    fn restore_state(&mut self, bytes: &[u8]) -> Result {
+        let mask = self.stage_snapshot(bytes)?;
+        for (i, word) in self.solver.manual_pins.iter_mut().enumerate() {
+            *word = mask.get(i).copied().map_or(0, u32::from_le_bytes);
+        }
+        core::mem::swap(&mut self.frame, self.staging.get_mut());
+        self.solver.tear_events.clear();
+        Ok(())
+    }
+}
+impl<P: WorldPos3> SoftBodyController3d<P> {
+    fn stage_snapshot<'a>(&self, bytes: &'a [u8]) -> Result<&'a [[u8; 4]]> {
         let (base, mask) = if bytes.len() % 4 == 1 {
-            let size = self.manual.len() * 4 + 1;
+            let size = self.solver.manual_pins.len() * 4 + 1;
             require(bytes.len() >= size && bytes.last() == Some(&1))?;
             let (base, tail) = bytes.split_at(bytes.len() - size);
             let mask = tail.as_chunks::<4>().0;
             require(mask.iter().any(|w| *w != [0; 4]))?;
-            for (k, word) in mask.iter().enumerate() {
-                let mut bits = u32::from_le_bytes(*word);
-                while bits != 0 {
-                    let i = k * 32 + bits.trailing_zeros() as usize;
-                    require(self.asset.weights.get(i) == Some(&0.))?;
-                    bits &= bits - 1;
-                }
-            }
             (base, mask)
         } else {
             (bytes, &[][..])
         };
-        self.inner.restore_tier1(base)?;
-        for (i, word) in self.manual.iter().enumerate() {
-            word.store(mask.get(i).copied().map_or(0, u32::from_le_bytes), Relaxed);
+        let mut stage = self
+            .staging
+            .try_borrow_mut()
+            .map_err(|_| baryx_3d::PhysicsError::InvalidParameter)?;
+        stage.decode_checked(&self.asset, &self.fingerprint, base)?;
+        for (k, word) in mask.iter().enumerate() {
+            let mut bits = u32::from_le_bytes(*word);
+            while bits != 0 {
+                let i = k * 32 + bits.trailing_zeros() as usize;
+                require(
+                    self.asset.weights.get(i) == Some(&0.)
+                        && matches!(stage.pins.get(i), Some(Pin::Fixed(_))),
+                )?;
+                bits &= bits - 1;
+            }
         }
-        Ok(())
+        Ok(mask)
+    }
+    pub(crate) fn view(&self) -> FrameView<'_, P> {
+        FrameView {
+            asset: &self.asset,
+            frame: &self.frame,
+        }
+    }
+    fn transaction(&mut self, edit: impl FnOnce(&mut Self) -> Result) -> Result {
+        self.staging.get_mut().copy_from(&self.frame);
+        let result = edit(self);
+        if result.is_err() {
+            core::mem::swap(self.staging.get_mut(), &mut self.frame);
+        }
+        result
     }
 }
-
-/// One soft body registered as a rollback extension. Keep it paired with the
-/// registering world. Slice access refreshes preallocated storage after host restores.
+/// Host-owned soft body. Capture and restore it alongside the rigid world.
 pub struct SoftBodyController3d<P: WorldPos3 = Vec3> {
-    asset: Arc<SoftBodyAsset3d>,
+    asset: SoftBodyAsset3d,
     config: SoftBodyConfig3d,
-    pub(crate) shared: Arc<Shared>,
-    cached_gen: Option<u32>,
-    frame: Frame<P>,
-    backup: Frame<P>,
+    fingerprint: [u8; 32],
+    staging: RefCell<Frame<P>>,
+    pub(crate) frame: Frame<P>,
     positions: Vec<P>,
     velocities: Vec<Vec3>,
     solver: Solver<P>,
@@ -318,10 +341,20 @@ pub struct SoftBodyController3d<P: WorldPos3 = Vec3> {
 }
 
 impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
-    /// Validates the pose and settings, allocates scratch and registers a unique stable ID.
+    /// Compatibility constructor. The world and ID are unused. The caller owns
+    /// the controller and pairs its payload with the host snapshot.
     pub fn register(
-        world: &mut World3dCore<P>,
-        extension_id: u32,
+        _world: &mut World3dCore<P>,
+        _extension_id: u32,
+        asset: SoftBodyAsset3d,
+        initial_pose: BodyPose3d<P>,
+        config: SoftBodyConfig3d,
+    ) -> Result<Self> {
+        Self::new(asset, initial_pose, config)
+    }
+
+    /// Validate settings and allocate simulation and rollback storage.
+    pub fn new(
         asset: SoftBodyAsset3d,
         initial_pose: BodyPose3d<P>,
         config: SoftBodyConfig3d,
@@ -332,47 +365,23 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         require(q.dot(q) > 1e-12)?;
         let split_cap = effective_split_capacity(&asset, config)?;
         let hash = config.fingerprint::<P>(&asset)?;
-        let asset = Arc::new(asset);
+
         let frame = Frame::new(&asset, initial_pose, config)?;
-        let shared = Arc::new(Shared::new(extension_id, hash, asset.clone(), &frame));
-        let solver = Solver::new(extension_id, &asset, config)?;
+        let solver = Solver::new(&asset, config)?;
         let max_n = asset.particle_count() + split_cap;
         let positions = vec![P::default(); max_n];
         let velocities = vec![Vec3::ZERO; max_n];
-        world.register_extension(Box::new(PinExtension {
-            manual: solver.manual_pins.clone(),
-            asset: asset.clone(),
-            inner: Extension {
-                shared: shared.clone(),
-                tears: asset.tears.clone(),
-                scratch: frame.clone(),
-            },
-        }))?;
-        let cached_gen = Some(shared.generation());
         Ok(Self {
             asset,
             config,
-            shared,
-            cached_gen,
-            backup: frame.clone(),
+            fingerprint: hash,
+            staging: RefCell::new(frame.clone()),
             frame,
             positions,
             velocities,
             solver,
             checkpoint: CoreCheckpoint3d::default(),
         })
-    }
-
-    /// Reloads `self.frame` from `self.shared` only if an external host operation
-    /// (`restore_tier1`, `on_shift_origin_3d`) or an aborted mutation invalidated the local cache.
-    #[inline]
-    fn sync_frame(&mut self) -> Result<u32> {
-        let epoch = self.shared.generation();
-        if self.cached_gen != Some(epoch) {
-            self.shared.load(&mut self.frame)?;
-            self.cached_gen = Some(epoch);
-        }
-        Ok(epoch)
     }
 
     /// Immutable rest data, faces, constraints, and render edges.
@@ -387,24 +396,24 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
 
     /// Number of active vertices in the particle slices (grows on [`TearMode::VertexSplit`] splits).
     pub fn particle_count(&self) -> usize {
-        self.shared.active_particle_count()
+        self.view().active_particles
     }
 
     /// Number of spare vertices created by [`TearMode::VertexSplit`] tearing.
     pub fn split_vertex_count(&self) -> usize {
-        self.shared
-            .active_particle_count()
+        self.view()
+            .active_particles
             .saturating_sub(self.asset.particle_count())
     }
 
     /// Total mass in kilograms across all active movable particles (conserved across vertex splits).
     pub fn total_mass(&self) -> f32 {
-        self.shared.total_mass()
+        self.view().total_mass()
     }
 
     /// Copies the current surface triangle indices (reflecting any vertex splits) into `out`.
     pub fn read_active_faces(&self, out: &mut [[usize; 3]]) -> Result<usize> {
-        self.shared.read_active_faces(out)
+        self.view().read_active_faces(out)
     }
 
     /// Read-only contact manifold collected on the most recent tick.
@@ -416,10 +425,8 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     pub fn set_local_space_config(&mut self, config: LocalSpaceConfig3d) -> Result {
         let config = config.flushed();
         config.validate()?;
-        self.sync_frame()?;
         self.frame.local_space = config;
         self.frame.wake();
-        self.shared.store(&self.frame);
         Ok(())
     }
 
@@ -491,138 +498,136 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     /// The first call establishes the spawn pose without inferring a velocity. Supply the
     /// initial pose before streaming motion samples to include the first moving interval.
     pub fn set_reference_frame(&mut self, transform: BodyPose3d<P>, dt: f32) -> Result {
-        let _fp = DeterministicFpGuard::enter();
-        let dt = flush_subnormal_f32(dt);
-        let transform = BodyPose3d::new(transform.p.add_f32(Vec3::ZERO), flush_quat(transform.q));
-        finite(
-            transform.p.to_dvec3().is_finite()
-                && transform.q.is_finite()
-                && transform.q.dot(transform.q).is_finite()
-                && dt.is_finite(),
-        )?;
-        require(transform.q.dot(transform.q) > 1e-12 && dt > 0.0)?;
-        let q = flush_quat(transform.q.normalize());
-        let epoch = self.sync_frame()?;
-        let was_local = self.frame.local_frame_active;
-        self.cached_gen = None;
+        self.transaction(|this| {
+            let _fp = DeterministicFpGuard::enter();
+            let dt = flush_subnormal_f32(dt);
+            let transform =
+                BodyPose3d::new(transform.p.add_f32(Vec3::ZERO), flush_quat(transform.q));
+            finite(
+                transform.p.to_dvec3().is_finite()
+                    && transform.q.is_finite()
+                    && transform.q.dot(transform.q).is_finite()
+                    && dt.is_finite(),
+            )?;
+            require(transform.q.dot(transform.q) > 1e-12 && dt > 0.0)?;
+            let q = flush_quat(transform.q.normalize());
+            let was_local = this.frame.local_frame_active;
 
-        if !was_local {
-            self.enter_local_frame()?;
-            self.frame.prev_ref_pos = transform.p;
-            self.frame.prev_ref_rot = q;
-        }
+            if !was_local {
+                this.enter_local_frame()?;
+                this.frame.prev_ref_pos = transform.p;
+                this.frame.prev_ref_rot = q;
+            }
 
-        let world_dp = transform.p.sub_to_f32(self.frame.prev_ref_pos);
-        finite(world_dp.is_finite())?;
+            let world_dp = transform.p.sub_to_f32(this.frame.prev_ref_pos);
+            finite(world_dp.is_finite())?;
 
-        // Do NOT overwrite `ref_lin_vel` / `ref_ang_vel` here: they hold the last-SOLVED carried
-        // frame velocities currently inside `f.velocity` / `f.rod_ang_vel` (used by `on_teleport`).
-        let moved = world_dp != Vec3::ZERO || self.frame.prev_ref_rot != q;
-        self.frame.origin = transform.p;
-        self.frame.ref_pos = transform.p;
-        self.frame.ref_rot = q;
-        self.frame.ref_step_dt = dt;
-        self.frame.ref_has_delta = moved;
-        if moved {
-            self.frame.wake();
-        }
-        if was_local {
-            self.frame.validate_reference_frame_update()?;
-            self.shared.patch_reference_frame(&self.frame);
-        } else {
-            self.frame.validate()?;
-            self.shared.store(&self.frame);
-        }
-        self.cached_gen = Some(epoch);
-        Ok(())
+            // Do NOT overwrite `ref_lin_vel` / `ref_ang_vel` here: they hold the last-SOLVED carried
+            // frame velocities currently inside `f.velocity` / `f.rod_ang_vel` (used by `on_teleport`).
+            let moved = world_dp != Vec3::ZERO || this.frame.prev_ref_rot != q;
+            this.frame.origin = transform.p;
+            this.frame.ref_pos = transform.p;
+            this.frame.ref_rot = q;
+            this.frame.ref_step_dt = dt;
+            this.frame.ref_has_delta = moved;
+            if moved {
+                this.frame.wake();
+            }
+            if was_local {
+                this.frame.validate_reference_frame_update()?;
+            } else {
+                this.frame.validate()?;
+            }
+            Ok(())
+        })
     }
 
     /// Teleports the character's local reference frame to `transform`, resetting frame history
     /// cleanly with zero residual velocity spike or constraint stretch.
     pub fn on_teleport(&mut self, transform: BodyPose3d<P>) -> Result {
-        let _fp = DeterministicFpGuard::enter();
-        let transform = BodyPose3d::new(transform.p.add_f32(Vec3::ZERO), flush_quat(transform.q));
-        finite(
-            transform.p.to_dvec3().is_finite()
-                && transform.q.is_finite()
-                && transform.q.dot(transform.q).is_finite(),
-        )?;
-        require(transform.q.dot(transform.q) > 1e-12)?;
-        let q = flush_quat(transform.q.normalize());
-        let epoch = self.sync_frame()?;
-        self.cached_gen = None;
+        self.transaction(|this| {
+            let _fp = DeterministicFpGuard::enter();
+            let transform =
+                BodyPose3d::new(transform.p.add_f32(Vec3::ZERO), flush_quat(transform.q));
+            finite(
+                transform.p.to_dvec3().is_finite()
+                    && transform.q.is_finite()
+                    && transform.q.dot(transform.q).is_finite(),
+            )?;
+            require(transform.q.dot(transform.q) > 1e-12)?;
+            let q = flush_quat(transform.q.normalize());
 
-        let active_n = self.frame.active_particles;
-        if !self.frame.local_frame_active {
-            self.enter_local_frame()?;
-            self.frame.velocity[..active_n].fill(Vec3::ZERO);
-            self.frame.rod_ang_vel.fill(Vec3::ZERO);
-        } else {
-            // Strip last-solved carried linear AND angular inertial velocities from particles and rods
-            // so teleporting out of a sprint or spin causes zero fling (and calling on_teleport without
-            // an intervening moving step subtracts zero).
-            let prev_v = self.frame.ref_lin_vel;
-            let prev_w = self.frame.ref_ang_vel;
-            if prev_v != Vec3::ZERO || prev_w != Vec3::ZERO {
-                let ls = self.frame.local_space;
-                let base_n = self.frame.base_particles;
-                for i in 0..active_n {
-                    if matches!(self.frame.pins[i], Pin::Fixed(_)) {
-                        continue;
-                    }
-                    let w_inf = self.asset.weight_map.as_ref().map_or(1.0, |wm| {
-                        wm.world_transform_influence
-                            [base_vertex(i, base_n, &self.frame.split_parent)]
-                    });
-                    let inf = clamp_f32(w_inf, 0.0, 1.0);
-                    let k_lin = clamp_f32(ls.linear_inertia_scale * inf, 0.0, 1.0);
-                    let k_ang = clamp_f32(ls.angular_inertia_scale * inf, 0.0, 1.0);
-                    let carried = prev_v * k_lin + prev_w.cross(self.frame.x[i]) * k_ang;
-                    self.frame.velocity[i] = (self.frame.velocity[i] - carried).flush_subnormal();
-                }
-                if prev_w != Vec3::ZERO {
-                    for r in 0..self.frame.rod_ang_vel.len() {
-                        if self.asset.rods[r].inv_mass <= 0.0 {
+            let active_n = this.frame.active_particles;
+            if !this.frame.local_frame_active {
+                this.enter_local_frame()?;
+                this.frame.velocity[..active_n].fill(Vec3::ZERO);
+                this.frame.rod_ang_vel.fill(Vec3::ZERO);
+            } else {
+                // Strip last-solved carried linear AND angular inertial velocities from particles and rods
+                // so teleporting out of a sprint or spin causes zero fling (and calling on_teleport without
+                // an intervening moving step subtracts zero).
+                let prev_v = this.frame.ref_lin_vel;
+                let prev_w = this.frame.ref_ang_vel;
+                if prev_v != Vec3::ZERO || prev_w != Vec3::ZERO {
+                    let ls = this.frame.local_space;
+                    let base_n = this.frame.base_particles;
+                    for i in 0..active_n {
+                        if matches!(this.frame.pins[i], Pin::Fixed(_)) {
                             continue;
                         }
-                        let r_inf = clamp_f32(rod_world_influence(&self.asset, r), 0.0, 1.0);
-                        let k_ang = clamp_f32(ls.angular_inertia_scale * r_inf, 0.0, 1.0);
-                        self.frame.rod_ang_vel[r] =
-                            (self.frame.rod_ang_vel[r] - prev_w * k_ang).flush_subnormal();
+                        let w_inf = this.asset.weight_map.as_ref().map_or(1.0, |wm| {
+                            wm.world_transform_influence
+                                [base_vertex(i, base_n, &this.frame.split_parent)]
+                        });
+                        let inf = clamp_f32(w_inf, 0.0, 1.0);
+                        let k_lin = clamp_f32(ls.linear_inertia_scale * inf, 0.0, 1.0);
+                        let k_ang = clamp_f32(ls.angular_inertia_scale * inf, 0.0, 1.0);
+                        let carried = prev_v * k_lin + prev_w.cross(this.frame.x[i]) * k_ang;
+                        this.frame.velocity[i] =
+                            (this.frame.velocity[i] - carried).flush_subnormal();
+                    }
+                    if prev_w != Vec3::ZERO {
+                        for r in 0..this.frame.rod_ang_vel.len() {
+                            if this.asset.rods[r].inv_mass <= 0.0 {
+                                continue;
+                            }
+                            let r_inf = clamp_f32(rod_world_influence(&this.asset, r), 0.0, 1.0);
+                            let k_ang = clamp_f32(ls.angular_inertia_scale * r_inf, 0.0, 1.0);
+                            this.frame.rod_ang_vel[r] =
+                                (this.frame.rod_ang_vel[r] - prev_w * k_ang).flush_subnormal();
+                        }
                     }
                 }
             }
-        }
 
-        self.frame.origin = transform.p;
-        self.frame.ref_pos = transform.p;
-        self.frame.prev_ref_pos = transform.p;
-        self.frame.ref_rot = q;
-        self.frame.prev_ref_rot = q;
-        self.frame.lod_tick_accum = 0;
-        self.frame.lod_dt_accum = 0.0;
-        crate::solver::commit_local_collider_prevs(&mut self.frame);
-        crate::solver::commit_skinned_prevs(&mut self.frame);
-        self.frame.ref_step_dt = 0.0;
-        self.frame.ref_lin_vel = Vec3::ZERO;
-        self.frame.ref_ang_vel = Vec3::ZERO;
-        self.frame.ref_has_delta = false;
-        self.frame.wake();
-        self.frame.validate()?;
-        self.shared.store(&self.frame);
-        self.cached_gen = Some(epoch);
-        Ok(())
+            this.frame.origin = transform.p;
+            this.frame.ref_pos = transform.p;
+            this.frame.prev_ref_pos = transform.p;
+            this.frame.ref_rot = q;
+            this.frame.prev_ref_rot = q;
+            this.frame.lod_tick_accum = 0;
+            this.frame.lod_dt_accum = 0.0;
+            crate::solver::commit_local_collider_prevs(&mut this.frame);
+            crate::solver::commit_skinned_prevs(&mut this.frame);
+            this.frame.ref_step_dt = 0.0;
+            this.frame.ref_lin_vel = Vec3::ZERO;
+            this.frame.ref_ang_vel = Vec3::ZERO;
+            this.frame.ref_has_delta = false;
+            this.frame.wake();
+            this.frame.validate()?;
+            Ok(())
+        })
     }
 
     /// Returns the active character local reference frame, or `None` if running in world space.
     pub fn reference_frame(&self) -> Option<BodyPose3d<P>> {
-        self.shared.reference_frame()
+        self.view().reference_frame()
     }
 
     /// Copies current local-space particle positions (in character reference frame when active)
     /// into `out[..self.particle_count()]` with zero allocations.
     pub fn read_local_positions(&self, out: &mut [Vec3]) -> Result<usize> {
-        self.shared.read_local_positions(out)
+        self.view().read_local_positions(out)
     }
 
     // Collider inputs always use asset coordinates. Only world-mode storage is oriented
@@ -646,48 +651,42 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     /// `config.max_local_colliders`). Preserves previous collider poses for smooth substep sweeping
     /// when length and shape variant tags match the existing list.
     pub fn set_local_colliders(&mut self, colliders: &[LocalCollider3d]) -> Result {
-        if colliders.len() > self.frame.max_local_colliders {
-            return Err(baryx_3d::PhysicsError::CapacityExceeded);
-        }
-        // Validate all colliders before mutating live state.
-        for &c in colliders {
-            let _ = c.validated()?;
-        }
-        let epoch = self.sync_frame()?;
-        let old_count = self.frame.local_collider_count;
-        self.cached_gen = None;
-        let preserve_prev = colliders.len() == old_count
-            && colliders
-                .iter()
-                .zip(&self.frame.local_colliders[..old_count])
-                .all(|(n, old)| n.shape.tag() == old.curr.shape.tag());
-        let lod_pending = self.frame.lod_tick_accum > 0;
-        for (i, &c) in colliders.iter().enumerate() {
-            let mut validated = c.validated()?;
-            validated.shape = self.collider_to_sim(validated.shape)?;
-            let prev_shape = if preserve_prev {
-                if lod_pending {
-                    self.frame.local_colliders[i].prev_shape
+        self.transaction(|this| {
+            if colliders.len() > this.frame.max_local_colliders {
+                return Err(baryx_3d::PhysicsError::CapacityExceeded);
+            }
+            // Validate all colliders before mutating live state.
+            for &c in colliders {
+                let _ = c.validated()?;
+            }
+            let old_count = this.frame.local_collider_count;
+            let preserve_prev = colliders.len() == old_count
+                && colliders
+                    .iter()
+                    .zip(&this.frame.local_colliders[..old_count])
+                    .all(|(n, old)| n.shape.tag() == old.curr.shape.tag());
+            let lod_pending = this.frame.lod_tick_accum > 0;
+            for (i, &c) in colliders.iter().enumerate() {
+                let mut validated = c.validated()?;
+                validated.shape = this.collider_to_sim(validated.shape)?;
+                let prev_shape = if preserve_prev {
+                    if lod_pending {
+                        this.frame.local_colliders[i].prev_shape
+                    } else {
+                        this.frame.local_colliders[i].curr.shape
+                    }
                 } else {
-                    self.frame.local_colliders[i].curr.shape
-                }
-            } else {
-                validated.shape
-            };
-            self.frame.local_colliders[i] = LocalColliderState {
-                curr: validated,
-                prev_shape,
-            };
-        }
-        self.frame.local_collider_count = colliders.len();
-        self.frame.wake();
-        if old_count > 0 && colliders.len() == old_count {
-            self.shared.patch_all_local_colliders(&self.frame);
-        } else {
-            self.shared.store(&self.frame);
-        }
-        self.cached_gen = Some(epoch);
-        Ok(())
+                    validated.shape
+                };
+                this.frame.local_colliders[i] = LocalColliderState {
+                    curr: validated,
+                    prev_shape,
+                };
+            }
+            this.frame.local_collider_count = colliders.len();
+            this.frame.wake();
+            Ok(())
+        })
     }
 
     /// Updates the asset-local shape/pose of proxy collider `index` in-place while retaining its
@@ -698,7 +697,6 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         shape: LocalColliderShape3d,
     ) -> Result {
         let mut validated = shape.validated()?;
-        self.sync_frame()?;
         require(index < self.frame.local_collider_count)?;
         validated = self.collider_to_sim(validated)?;
         let lod_pending = self.frame.lod_tick_accum > 0;
@@ -712,13 +710,12 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         }
         entry.curr.shape = validated;
         self.frame.wake();
-        self.shared.patch_local_collider(&self.frame, index);
         Ok(())
     }
 
-    /// Number of active local proxy colliders (reads live locked shared state).
+    /// Number of active local proxy colliders.
     pub fn local_collider_count(&self) -> usize {
-        self.shared.local_collider_count()
+        self.view().local_collider_count
     }
 
     /// Replaces the controller's local wind zone list (zero allocations up to `config.max_wind_zones`).
@@ -729,61 +726,49 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         for &z in zones {
             let _ = z.validated()?;
         }
-        self.sync_frame()?;
-        let old_count = self.frame.wind_zone_count;
         for (i, &z) in zones.iter().enumerate() {
             self.frame.wind_zones[i] = z.validated()?;
         }
         self.frame.wind_zone_count = zones.len();
         self.frame.wake();
-        if old_count > 0 && zones.len() == old_count {
-            self.shared.patch_wind_zones(&self.frame);
-        } else {
-            self.shared.store(&self.frame);
-        }
         Ok(())
     }
 
     /// Removes all local wind zones.
     pub fn clear_wind_zones(&mut self) {
-        let res = self.sync_frame();
-        debug_assert!(res.is_ok(), "clear_wind_zones load failed: {res:?}");
         if self.frame.wind_zone_count > 0 {
             self.frame.wind_zone_count = 0;
             self.frame.wake();
-            self.shared.store(&self.frame);
         }
     }
 
     /// Sets distance-based LOD blend (`0.0 = animation-only frozen`, `1.0 = full simulation`)
     /// and simulation step cadence (`step_interval >= 1`).
     pub fn set_lod_state(&mut self, blend: f32, step_interval: u32) -> Result {
-        let blend = flush_subnormal_f32(blend);
-        let lod = SoftBodyLod3d {
-            blend,
-            step_interval,
-        };
-        lod.validate()?;
-        let epoch = self.sync_frame()?;
-        self.cached_gen = None;
-        self.frame.lod_blend = blend;
-        self.frame.lod_step_interval = step_interval;
-        if blend <= 0.0 || step_interval == 1 {
-            self.frame.lod_tick_accum = 0;
-            self.frame.lod_dt_accum = 0.0;
-        } else if self.frame.lod_tick_accum >= step_interval {
-            self.frame.lod_tick_accum = step_interval - 1;
-        }
-        self.frame.wake();
-        self.frame.validate()?;
-        self.shared.store(&self.frame);
-        self.cached_gen = Some(epoch);
-        Ok(())
+        self.transaction(|this| {
+            let blend = flush_subnormal_f32(blend);
+            let lod = SoftBodyLod3d {
+                blend,
+                step_interval,
+            };
+            lod.validate()?;
+            this.frame.lod_blend = blend;
+            this.frame.lod_step_interval = step_interval;
+            if blend <= 0.0 || step_interval == 1 {
+                this.frame.lod_tick_accum = 0;
+                this.frame.lod_dt_accum = 0.0;
+            } else if this.frame.lod_tick_accum >= step_interval {
+                this.frame.lod_tick_accum = step_interval - 1;
+            }
+            this.frame.wake();
+            this.frame.validate()?;
+            Ok(())
+        })
     }
 
     /// Current distance-based LOD state.
     pub fn lod_state(&self) -> SoftBodyLod3d {
-        self.shared.lod_state()
+        self.view().lod_state()
     }
 
     /// Interpolates high-density render hair strand vertices from live simulated guide strands
@@ -793,7 +778,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         binding: &RenderStrandBinding3d,
         out: &mut [P],
     ) -> Result<usize> {
-        self.shared.interpolate_render_strands(binding, out)
+        self.view().interpolate_render_strands(binding, out)
     }
 
     /// Evaluates high-resolution cloth render mesh positions from live simulated proxy triangles
@@ -803,43 +788,39 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         skinning: &ClothProxySkinning3d,
         out: &mut [P],
     ) -> Result<usize> {
-        self.shared.evaluate_render_positions(skinning, out)
+        self.view().evaluate_render_positions(skinning, out)
     }
 
     /// Copies live world-space Cosserat rod Bishop frame orientations into `out` with zero allocations.
     pub fn read_rod_rotations(&self, out: &mut [Quat]) -> Result<usize> {
-        self.shared.read_rod_rotations(out)
+        self.view().read_rod_rotations(out)
     }
 
     /// Resets any accumulated plastic deformation back to the asset's initial rest lengths and angles.
     pub fn reset_plasticity(&mut self) {
-        let res = self.sync_frame();
-        debug_assert!(res.is_ok(), "reset_plasticity load failed: {res:?}");
         self.frame.reset_plasticity_to_asset(&self.asset);
         self.frame.wake();
-        self.shared.store(&self.frame);
     }
 
     /// Current rest length of distance constraint `edge_index` (reflecting plastic flow).
     pub fn edge_rest_length(&self, edge_index: usize) -> Result<f32> {
-        self.shared.edge_rest_length(edge_index)
+        self.view().edge_rest_length(edge_index)
     }
 
     /// Current rest angle in radians of dihedral bend constraint `bend_index` (reflecting plastic flow).
     pub fn bend_rest_angle(&self, bend_index: usize) -> Result<f32> {
-        self.shared.bend_rest_angle(bend_index)
+        self.view().bend_rest_angle(bend_index)
     }
 
     /// Minimum deformation-gradient determinant `det(F)` across all [`crate::NeoHookeanTet3d`] elements,
     /// or `None` if this asset has no Neo-Hookean tetrahedra.
     pub fn min_neo_hookean_det_f(&self) -> Option<f32> {
-        self.shared.min_neo_hookean_det_f()
+        self.view().min_neo_hookean_det_f()
     }
 
     /// Sever a distance constraint (or split its vertex in [`TearMode::VertexSplit`] mode).
     /// Returns true and wakes the body only on the first cut. Invalid indices return an error.
     pub fn tear_edge(&mut self, edge_index: usize) -> Result<bool> {
-        self.sync_frame()?;
         let changed = match self.config.tear_mode {
             TearMode::Bitset => {
                 require(edge_index < self.asset.distances.len())?;
@@ -857,7 +838,6 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         };
         if changed {
             self.frame.wake();
-            self.shared.store(&self.frame);
         }
         Ok(changed)
     }
@@ -868,7 +848,6 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         let _fp = DeterministicFpGuard::enter();
         finite(center.to_dvec3().is_finite() && radius.is_finite())?;
         require(radius >= 0.0)?;
-        self.sync_frame()?;
         let rel = center.to_dvec3() - self.frame.origin.to_dvec3();
         finite(rel.is_finite())?;
         let center_sim = if self.frame.local_frame_active {
@@ -919,29 +898,28 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         }
         if count > 0 {
             self.frame.wake();
-            self.shared.store(&self.frame);
         }
         Ok(count)
     }
 
     /// Whether this distance constraint was severed. Rewritten live segments remain cuttable. Out-of-range indices return false.
     pub fn is_edge_torn(&self, edge_index: usize) -> bool {
-        self.shared.is_edge_torn(edge_index)
+        self.view().is_edge_torn(edge_index)
     }
 
     /// Whether this surface triangle has been removed. Out-of-range indices return false.
     pub fn is_face_torn(&self, face_index: usize) -> bool {
-        face_index < self.asset.faces.len() && self.shared.is_face_torn(face_index)
+        face_index < self.asset.faces.len() && self.view().is_face_torn(face_index)
     }
 
     /// Number of severed distance constraints in the current world state.
     pub fn torn_edge_count(&self) -> usize {
-        self.shared.torn_edge_count()
+        self.view().torn_edge_count()
     }
 
     /// Number of removed surface triangles in the current world state.
     pub fn torn_face_count(&self) -> usize {
-        self.shared.torn_face_count()
+        self.view().torn_face_count()
     }
 
     /// Automatic tears from the last step attempt in ascending edge order.
@@ -952,58 +930,62 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
 
     /// Returns true if the soft body is currently asleep.
     pub fn is_sleeping(&self) -> bool {
-        self.shared.is_sleeping()
+        self.frame.sleeping
     }
 
     /// Explicitly wakes the soft body and resets its sleep timer.
     pub fn wake(&mut self) {
-        let res = self.sync_frame();
-        debug_assert!(res.is_ok(), "wake load failed: {res:?}");
         if self.frame.sleeping || self.frame.sleep_timer != 0.0 {
             self.frame.wake();
-            self.shared.patch_wake();
         }
     }
 
     /// Current world positions in active particle order.
     pub fn particle_positions(&mut self) -> &[P] {
-        let count = self.shared.read_positions(&mut self.positions).unwrap_or(0);
+        let count = FrameView {
+            frame: &self.frame,
+            asset: &self.asset,
+        }
+        .read_positions(&mut self.positions)
+        .unwrap_or(0);
         &self.positions[..count]
     }
 
     /// Current velocities in metres per second.
     pub fn particle_velocities(&mut self) -> &[Vec3] {
-        let count = self
-            .shared
-            .read_velocities(&mut self.velocities)
-            .unwrap_or(0);
+        let count = FrameView {
+            frame: &self.frame,
+            asset: &self.asset,
+        }
+        .read_velocities(&mut self.velocities)
+        .unwrap_or(0);
         &self.velocities[..count]
     }
 
-    /// Current world position of a single particle, reflecting host restores and origin shifts.
+    /// Current world position of a single particle, reflecting participant restores and origin shifts.
     pub fn particle_position(&self, index: usize) -> Result<P> {
         require(index < self.particle_count())?;
-        Ok(self.shared.particle_position(index))
+        Ok(self.view().particle_position(index))
     }
 
-    /// Current velocity of a single particle in metres per second, reflecting host restores.
+    /// Current velocity of a single particle in metres per second, reflecting participant restores.
     pub fn particle_velocity(&self, index: usize) -> Result<Vec3> {
         require(index < self.particle_count())?;
-        Ok(self.shared.particle_velocity(index))
+        Ok(self.view().particle_velocity(index))
     }
 
     /// Copies current world positions in active order into `out[..self.particle_count()]`
-    /// without mutating controller scratch, reflecting host restores and origin shifts.
+    /// without mutating controller scratch, reflecting participant restores and origin shifts.
     /// Returns the number of positions written.
     pub fn read_positions(&self, out: &mut [P]) -> Result<usize> {
-        self.shared.read_positions(out)
+        self.view().read_positions(out)
     }
 
     /// Copies current particle velocities in active order into `out[..self.particle_count()]`
-    /// without mutating controller scratch, reflecting host restores.
+    /// without mutating controller scratch, reflecting participant restores.
     /// Returns the number of velocities written.
     pub fn read_velocities(&self, out: &mut [Vec3]) -> Result<usize> {
-        self.shared.read_velocities(out)
+        self.view().read_velocities(out)
     }
 
     /// Writes particle positions relative to `origin` into `out[..self.particle_count()]`,
@@ -1011,13 +993,13 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     /// large `f64-world` scenes. Returns the number of positions written.
     pub fn read_positions_relative_to(&self, origin: P, out: &mut [Vec3]) -> Result<usize> {
         finite(origin.to_dvec3().is_finite())?;
-        self.shared.read_positions_relative_to(origin, out)
+        self.view().read_positions_relative_to(origin, out)
     }
 
     /// World bounds including particle radii and collision skin, rounded outwards for f64 worlds.
     pub fn world_aabb(&self) -> Aabb3 {
-        self.shared
-            .world_aabb::<P>(&self.asset.radii, self.config.collision_margin)
+        self.view()
+            .world_aabb(&self.asset.radii, self.config.collision_margin)
     }
 
     /// Casts a ray against this soft body's surface triangles (`asset.faces()`) with zero allocations.
@@ -1027,14 +1009,13 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         dir: Vec3,
         max_t: f32,
     ) -> Result<Option<SoftBodyRayHit3d<P>>> {
-        self.shared.cast_ray(&self.asset.faces, origin, dir, max_t)
+        self.view().cast_ray(&self.asset.faces, origin, dir, max_t)
     }
 
     /// BLAKE3 over the asset fingerprint and canonical Tier-1 wire image.
     pub fn state_digest(&self) -> [u8; 32] {
         let mut h = CanonicalHasher::new("baryx.softbody.state.v1");
-        self.shared.hash(&mut h);
-        hash_manual_pins(&self.solver.manual_pins, &mut h);
+        self.encode_deterministic(&mut h);
         h.finalize()
     }
 
@@ -1043,55 +1024,49 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     pub fn set_wind(&mut self, wind_velocity: Vec3) -> Result {
         let wind_velocity = wind_velocity.flush_subnormal();
         finite(wind_velocity.is_finite())?;
-        self.sync_frame()?;
         if self.frame.wind != wind_velocity {
             self.frame.wind = wind_velocity;
             self.frame.wake();
-            self.shared.patch_wind(&self.frame);
         }
         Ok(())
     }
 
     /// Applies an instantaneous world-space impulse (`N*s`) to particle `i` and wakes the soft body.
     pub fn apply_particle_impulse(&mut self, i: usize, impulse: Vec3) -> Result {
-        finite(impulse.is_finite())?;
-        let epoch = self.sync_frame()?;
-        require(i < self.frame.active_particles)?;
-        let w = self.frame.effective_inv_mass(&self.asset, i);
-        if w > 0.0 && impulse != Vec3::ZERO {
-            let imp_local = if self.frame.local_frame_active {
-                self.frame.ref_rot.inv_rotate(impulse)
-            } else {
-                impulse
-            };
-            self.cached_gen = None;
-            self.frame.velocity[i] = (self.frame.velocity[i] + imp_local * w).flush_subnormal();
-            self.frame.wake();
-            self.frame.validate()?;
-            self.shared.patch_base_particle(&self.frame, i);
-            self.cached_gen = Some(epoch);
-        }
-        Ok(())
+        self.transaction(|this| {
+            finite(impulse.is_finite())?;
+            require(i < this.frame.active_particles)?;
+            let w = this.frame.effective_inv_mass(&this.asset, i);
+            if w > 0.0 && impulse != Vec3::ZERO {
+                let imp_local = if this.frame.local_frame_active {
+                    this.frame.ref_rot.inv_rotate(impulse)
+                } else {
+                    impulse
+                };
+                this.frame.velocity[i] = (this.frame.velocity[i] + imp_local * w).flush_subnormal();
+                this.frame.wake();
+                this.frame.validate()?;
+            }
+            Ok(())
+        })
     }
 
     /// Teleports a particle to a fixed world-space pin, clears its velocity, and wakes the soft body.
     pub fn set_particle_pin(&mut self, i: usize, position: P) -> Result {
-        let epoch = self.sync_frame()?;
-        require(i < self.frame.active_particles)?;
-        let p = self.frame.world_to_local(position);
-        finite(p.is_finite())?;
-        self.cached_gen = None;
-        self.frame.pins[i] = Pin::Fixed(p);
-        self.frame.x[i] = p;
-        self.frame.velocity[i] = Vec3::ZERO;
-        self.frame.wake();
-        self.frame.validate()?;
-        if self.asset.weights.get(i) == Some(&0.) {
-            self.solver.manual_pins[i / 32].fetch_or(1 << (i % 32), Relaxed);
-        }
-        self.shared.patch_base_particle(&self.frame, i);
-        self.cached_gen = Some(epoch);
-        Ok(())
+        self.transaction(|this| {
+            require(i < this.frame.active_particles)?;
+            let p = this.frame.world_to_local(position);
+            finite(p.is_finite())?;
+            this.frame.pins[i] = Pin::Fixed(p);
+            this.frame.x[i] = p;
+            this.frame.velocity[i] = Vec3::ZERO;
+            this.frame.wake();
+            this.frame.validate()?;
+            if this.asset.weights.get(i) == Some(&0.) {
+                this.solver.manual_pins[i / 32] |= 1 << (i % 32);
+            }
+            Ok(())
+        })
     }
 
     /// Releases either pin type and wakes the soft body.
@@ -1115,14 +1090,12 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     }
 
     fn pin(&mut self, i: usize, pin: Pin) -> Result {
-        self.sync_frame()?;
         require(i < self.frame.active_particles)?;
         if self.asset.weights.get(i) == Some(&0.) {
-            self.solver.manual_pins[i / 32].fetch_and(!(1 << (i % 32)), Relaxed);
+            self.solver.manual_pins[i / 32] &= !(1 << (i % 32));
         }
         self.frame.pins[i] = pin;
         self.frame.wake();
-        self.shared.patch_base_particle(&self.frame, i);
         Ok(())
     }
 
@@ -1135,7 +1108,6 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
             binding.is_initialized()
                 && binding.skinned_targets().len() == self.asset.particle_count(),
         )?;
-        self.sync_frame()?;
         if binding.local_colliders().len() > self.frame.max_local_colliders {
             return Err(baryx_3d::PhysicsError::CapacityExceeded);
         }
@@ -1213,168 +1185,165 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         layout: Option<SkinTargetLayout3d>,
         skeleton_bound: bool,
     ) -> Result {
-        let skin_n = self.asset.skinned.len();
-        let part_n = self.asset.particle_count();
-        let by_row = layout != Some(SkinTargetLayout3d::VertexOrder)
-            && skin_n > 0
-            && targets.len() == skin_n;
-        let by_vertex =
-            layout != Some(SkinTargetLayout3d::ConstraintOrder) && targets.len() == part_n;
-        require(by_row || by_vertex)?;
-        let normals_empty = normals.is_empty();
-        let normals_by_row = layout != Some(SkinTargetLayout3d::VertexOrder)
-            && skin_n > 0
-            && normals.len() == skin_n;
-        let normals_by_vertex = normals.len() == part_n;
-        require(normals_empty || normals_by_row || normals_by_vertex)?;
-        if skin_n == 0 {
-            require(by_vertex && (normals_empty || normals_by_vertex))?;
-        }
-
-        // A complete row set is a permutation of the mesh. Use its inverse for
-        // both derived face normals and the LOD/AnimDrive vertex buffer.
-        let full = targets.len() == part_n;
-        let epoch = self.sync_frame()?;
-
-        let source = |i: usize| {
-            if by_row {
-                self.asset.skinned_row(i).unwrap_or(i)
-            } else {
-                i
+        self.transaction(|this| {
+            let skin_n = this.asset.skinned.len();
+            let part_n = this.asset.particle_count();
+            let by_row = layout != Some(SkinTargetLayout3d::VertexOrder)
+                && skin_n > 0
+                && targets.len() == skin_n;
+            let by_vertex =
+                layout != Some(SkinTargetLayout3d::ConstraintOrder) && targets.len() == part_n;
+            require(by_row || by_vertex)?;
+            let normals_empty = normals.is_empty();
+            let normals_by_row = layout != Some(SkinTargetLayout3d::VertexOrder)
+                && skin_n > 0
+                && normals.len() == skin_n;
+            let normals_by_vertex = normals.len() == part_n;
+            require(normals_empty || normals_by_row || normals_by_vertex)?;
+            if skin_n == 0 {
+                require(by_vertex && (normals_empty || normals_by_vertex))?;
             }
-        };
-        // Pre-validate EVERY incoming target and normal before mutating ANY live state.
-        for &t in targets {
-            let local = self.frame.world_to_local(t);
-            finite(
-                t.to_dvec3().is_finite()
-                    && local.is_finite()
-                    && self.frame.origin.add_f32(local).to_dvec3().is_finite(),
-            )?;
-        }
-        for &n in normals {
-            finite(n.is_finite())?;
-        }
 
-        self.cached_gen = None;
+            // A complete row set is a permutation of the mesh. Use its inverse for
+            // both derived face normals and the LOD/AnimDrive vertex buffer.
+            let full = targets.len() == part_n;
 
-        let lod_pending = self.frame.lod_tick_accum > 0;
-        let mut moved = false;
-
-        if skin_n > 0 {
-            let was_init = self.frame.skinned_initialized;
-            if !was_init {
-                moved = true;
-            }
-            for k in 0..skin_n {
-                let src_idx = if by_row {
-                    k
+            let source = |i: usize| {
+                if by_row {
+                    this.asset.skinned_row(i).unwrap_or(i)
                 } else {
-                    self.asset.skinned[k].vertex
-                };
-                let local = self.frame.world_to_local(targets[src_idx]);
-                if was_init {
-                    if !lod_pending {
-                        let prev = self.frame.skinned_curr[k];
-                        self.frame.skinned_prev[k] = prev;
-                    }
-                    if self.frame.skinned_prev[k] != local {
-                        moved = true;
-                    }
-                } else {
-                    self.frame.skinned_prev[k] = local;
+                    i
                 }
-                self.frame.skinned_curr[k] = local;
+            };
+            // Pre-validate EVERY incoming target and normal before mutating ANY live state.
+            for &t in targets {
+                let local = this.frame.world_to_local(t);
+                finite(
+                    t.to_dvec3().is_finite()
+                        && local.is_finite()
+                        && this.frame.origin.add_f32(local).to_dvec3().is_finite(),
+                )?;
+            }
+            for &n in normals {
+                finite(n.is_finite())?;
+            }
 
-                let n = if !normals_empty {
-                    let n_idx = if normals_by_row {
-                        k
-                    } else {
-                        self.asset.skinned[k].vertex
-                    };
-                    let raw = normals[n_idx].normalize_or_zero();
-                    if self.frame.local_frame_active {
-                        self.frame.ref_rot.inv_rotate(raw)
-                    } else {
-                        raw
-                    }
-                } else if full && self.asset.skinned[k].normal_face_count > 0 {
-                    let row = self.asset.skinned[k];
-                    let mut sum = Vec3::ZERO;
-                    for &fi in &row.normal_face_indices[..row.normal_face_count as usize] {
-                        let face = fi as usize;
-                        if is_bit_set(&self.frame.torn_faces, face) {
-                            continue;
-                        }
-                        let [a, b, c] = self.asset.faces[face];
-                        let p0 = self.frame.world_to_local(targets[source(a)]);
-                        let p1 = self.frame.world_to_local(targets[source(b)]);
-                        let p2 = self.frame.world_to_local(targets[source(c)]);
-                        sum += (p1 - p0).cross(p2 - p0).normalize_or_zero();
-                    }
-                    sum.normalize_or_zero()
-                } else {
-                    Vec3::ZERO
-                };
-                self.frame.skinned_normals[k] = n.flush_subnormal();
-            }
-            self.frame.skinned_initialized = true;
-            self.frame.skinned_has_prev = was_init;
-        }
+            let lod_pending = this.frame.lod_tick_accum > 0;
+            let mut moved = false;
 
-        // Keep full-mesh animation target buffer synchronized with skinned rows.
-        if full && (populate_full_anim || self.frame.anim_targets_active) {
-            if populate_full_anim {
-                moved |= self.frame.skeleton_bound != skeleton_bound;
-                self.frame.skeleton_bound = skeleton_bound;
-            }
-            let was_init = self.frame.anim_targets_active;
-            if !was_init {
-                moved = true;
-            }
-            for i in 0..part_n {
-                let local = self.frame.world_to_local(targets[source(i)]);
-                if was_init {
-                    if !lod_pending {
-                        let prev = self.frame.anim_targets_curr[i];
-                        self.frame.anim_targets_prev[i] = prev;
-                    }
-                    if self.frame.anim_targets_prev[i] != local {
-                        moved = true;
-                    }
-                } else {
-                    self.frame.anim_targets_prev[i] = local;
-                }
-                self.frame.anim_targets_curr[i] = local;
-            }
-            self.frame.anim_targets_active = true;
-            self.frame.anim_targets_has_prev = was_init;
-        } else if by_row && self.frame.anim_targets_active {
-            // Sync updated skinned rows into the active full-mesh animation buffer so
-            // AnimDrive never reads stale targets when callers switch from full to row updates.
-            if !lod_pending {
-                self.frame
-                    .anim_targets_prev
-                    .copy_from_slice(&self.frame.anim_targets_curr);
-            }
-            for k in 0..skin_n {
-                let vi = self.asset.skinned[k].vertex;
-                let local = self.frame.skinned_curr[k];
-                if self.frame.anim_targets_prev[vi] != local {
+            if skin_n > 0 {
+                let was_init = this.frame.skinned_initialized;
+                if !was_init {
                     moved = true;
                 }
-                self.frame.anim_targets_curr[vi] = local;
-            }
-            self.frame.anim_targets_has_prev = true;
-        }
+                for k in 0..skin_n {
+                    let src_idx = if by_row {
+                        k
+                    } else {
+                        this.asset.skinned[k].vertex
+                    };
+                    let local = this.frame.world_to_local(targets[src_idx]);
+                    if was_init {
+                        if !lod_pending {
+                            let prev = this.frame.skinned_curr[k];
+                            this.frame.skinned_prev[k] = prev;
+                        }
+                        if this.frame.skinned_prev[k] != local {
+                            moved = true;
+                        }
+                    } else {
+                        this.frame.skinned_prev[k] = local;
+                    }
+                    this.frame.skinned_curr[k] = local;
 
-        if moved {
-            self.frame.wake();
-        }
-        self.frame.validate()?;
-        self.shared.store(&self.frame);
-        self.cached_gen = Some(epoch);
-        Ok(())
+                    let n = if !normals_empty {
+                        let n_idx = if normals_by_row {
+                            k
+                        } else {
+                            this.asset.skinned[k].vertex
+                        };
+                        let raw = normals[n_idx].normalize_or_zero();
+                        if this.frame.local_frame_active {
+                            this.frame.ref_rot.inv_rotate(raw)
+                        } else {
+                            raw
+                        }
+                    } else if full && this.asset.skinned[k].normal_face_count > 0 {
+                        let row = this.asset.skinned[k];
+                        let mut sum = Vec3::ZERO;
+                        for &fi in &row.normal_face_indices[..row.normal_face_count as usize] {
+                            let face = fi as usize;
+                            if is_bit_set(&this.frame.torn_faces, face) {
+                                continue;
+                            }
+                            let [a, b, c] = this.asset.faces[face];
+                            let p0 = this.frame.world_to_local(targets[source(a)]);
+                            let p1 = this.frame.world_to_local(targets[source(b)]);
+                            let p2 = this.frame.world_to_local(targets[source(c)]);
+                            sum += (p1 - p0).cross(p2 - p0).normalize_or_zero();
+                        }
+                        sum.normalize_or_zero()
+                    } else {
+                        Vec3::ZERO
+                    };
+                    this.frame.skinned_normals[k] = n.flush_subnormal();
+                }
+                this.frame.skinned_initialized = true;
+                this.frame.skinned_has_prev = was_init;
+            }
+
+            // Keep full-mesh animation target buffer synchronized with skinned rows.
+            if full && (populate_full_anim || this.frame.anim_targets_active) {
+                if populate_full_anim {
+                    moved |= this.frame.skeleton_bound != skeleton_bound;
+                    this.frame.skeleton_bound = skeleton_bound;
+                }
+                let was_init = this.frame.anim_targets_active;
+                if !was_init {
+                    moved = true;
+                }
+                for i in 0..part_n {
+                    let local = this.frame.world_to_local(targets[source(i)]);
+                    if was_init {
+                        if !lod_pending {
+                            let prev = this.frame.anim_targets_curr[i];
+                            this.frame.anim_targets_prev[i] = prev;
+                        }
+                        if this.frame.anim_targets_prev[i] != local {
+                            moved = true;
+                        }
+                    } else {
+                        this.frame.anim_targets_prev[i] = local;
+                    }
+                    this.frame.anim_targets_curr[i] = local;
+                }
+                this.frame.anim_targets_active = true;
+                this.frame.anim_targets_has_prev = was_init;
+            } else if by_row && this.frame.anim_targets_active {
+                // Sync updated skinned rows into the active full-mesh animation buffer so
+                // AnimDrive never reads stale targets when callers switch from full to row updates.
+                if !lod_pending {
+                    this.frame
+                        .anim_targets_prev
+                        .copy_from_slice(&this.frame.anim_targets_curr);
+                }
+                for k in 0..skin_n {
+                    let vi = this.asset.skinned[k].vertex;
+                    let local = this.frame.skinned_curr[k];
+                    if this.frame.anim_targets_prev[vi] != local {
+                        moved = true;
+                    }
+                    this.frame.anim_targets_curr[vi] = local;
+                }
+                this.frame.anim_targets_has_prev = true;
+            }
+
+            if moved {
+                this.frame.wake();
+            }
+            this.frame.validate()?;
+            Ok(())
+        })
     }
 
     /// Sets a global multiplier (`>= 0.0`, default `1.0`) applied to every
@@ -1383,11 +1352,9 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         let scale = flush_subnormal_f32(scale);
         finite(scale.is_finite())?;
         require(scale >= 0.0)?;
-        self.sync_frame()?;
         if self.frame.skinned_scale != scale {
             self.frame.skinned_scale = scale;
             self.frame.wake();
-            self.shared.patch_skinned_scale(&self.frame);
         }
         Ok(())
     }
@@ -1453,66 +1420,11 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         self.solver.tear_events.clear();
         finite(dt.is_finite())?;
         require((1e-8..=1e3).contains(&dt))?;
-        let epoch = self.sync_frame()?;
         let tick = world.step_index();
         require(self.frame.tick != Some(tick))?;
 
-        // When rigid coupling is disabled and host step is not requested (`prepare_step`),
-        // `world` is only read; skip `try_core_transaction` and backup decode completely.
-        if !self.config.enable_rigid_coupling && !step {
-            self.cached_gen = None;
-            let res = self.solver.solve(
-                world,
-                &self.asset,
-                self.config,
-                &mut self.frame,
-                dt,
-                scheduler,
-                listener,
-            );
-            if res.is_err() {
-                self.solver.tear_events.clear();
-                return res;
-            }
-            self.frame.tick = Some(tick);
-            self.shared.store(&self.frame);
-            self.cached_gen = Some(epoch);
-            return Ok(());
-        }
-
-        // Coupled `prepare_step`: `world` does not run `step`, so publish directly after the
-        // core transaction commits (zero backup decode; any error leaves `Shared` untouched).
-        if !step {
-            self.cached_gen = None;
-            let result = world.try_core_transaction(&mut self.checkpoint, |world| {
-                if self.config.enable_rigid_coupling && self.frame.lod_blend > 0.0 {
-                    world.commit_static_chunks()?;
-                    world.sync_queries()?;
-                }
-                self.solver.solve(
-                    world,
-                    &self.asset,
-                    self.config,
-                    &mut self.frame,
-                    dt,
-                    scheduler,
-                    listener,
-                )?;
-                Ok(())
-            });
-            if result.is_err() {
-                self.solver.tear_events.clear();
-                return result;
-            }
-            self.frame.tick = Some(tick);
-            self.shared.store(&self.frame);
-            self.cached_gen = Some(epoch);
-            return Ok(());
-        }
-
-        self.cached_gen = None;
-        let mut published = false;
-        let result = world.try_core_transaction(&mut self.checkpoint, |world| {
+        self.staging.get_mut().copy_from(&self.frame);
+        let solve = |world: &mut World3dCore<P>| {
             if self.config.enable_rigid_coupling && self.frame.lod_blend > 0.0 {
                 world.commit_static_chunks()?;
                 world.sync_queries()?;
@@ -1526,20 +1438,21 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
                 scheduler,
                 listener,
             )?;
-            self.frame.tick = Some(tick);
-            // Host step digests include the just-prepared frame. Core checkpoints omit extensions.
-            self.shared.publish(&self.frame, &mut self.backup)?;
-            published = true;
-            world.step_with_scheduler(dt, scheduler)?;
-            Ok(())
-        });
-        if result.is_err() {
-            self.solver.tear_events.clear();
-            if published {
-                self.shared.store(&self.backup);
+            if step {
+                world.step_with_scheduler(dt, scheduler)?;
             }
+            Ok(())
+        };
+        let result = if self.config.enable_rigid_coupling || step {
+            world.try_core_transaction(&mut self.checkpoint, solve)
         } else {
-            self.cached_gen = Some(epoch);
+            solve(world)
+        };
+        if result.is_err() {
+            core::mem::swap(&mut self.frame, self.staging.get_mut());
+            self.solver.tear_events.clear();
+        } else {
+            self.frame.tick = Some(tick);
         }
         result
     }
@@ -1651,7 +1564,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_shared_patches_match_full_store_and_invalidate_on_restore_and_origin_shift() {
+    fn direct_reads_follow_restore_and_origin_shift() {
         use baryx_3d::{DigestMode, World3d, World3dSnapshot};
 
         let asset = SoftBodyAsset3d::cloth_grid(3, 3, 0.2, 0.02, 1e-4, 1e-3).unwrap();
@@ -1665,23 +1578,23 @@ mod tests {
         let mut w = World3d::new();
         let mut sb = SoftBodyController3d::register(&mut w, 1, asset.clone(), pose0, cfg).unwrap();
 
-        let assert_shared_exact = |sb: &SoftBodyController3d<Vec3>| {
+        let assert_canonical = |sb: &SoftBodyController3d<Vec3>| {
             let patched = sb.state_digest();
-            let mut reloaded = sb.frame.clone();
-            sb.shared.load(&mut reloaded).unwrap();
-            sb.shared.store(&reloaded);
+            let mut snapshot = Vec::new();
+            sb.capture_state(&mut snapshot);
+            sb.validate_state(&snapshot).unwrap();
             assert_eq!(patched, sb.state_digest());
         };
 
         // 1. Enter local frame (full store) then patch reference frame repeatedly.
         sb.set_reference_frame(pose0, 1.0 / 60.0).unwrap();
-        assert_shared_exact(&sb);
+        assert_canonical(&sb);
         let pose1 = BodyPose3d::new(
             Vec3::new(0.25, 1.0, -0.1),
             Quat::from_axis_angle(Vec3::Y, 0.35).normalize(),
         );
         sb.set_reference_frame(pose1, 1.0 / 60.0).unwrap();
-        assert_shared_exact(&sb);
+        assert_canonical(&sb);
         assert_eq!(sb.reference_frame(), Some(pose1));
 
         // 2. Set local colliders, then patch individual and full lists.
@@ -1690,7 +1603,7 @@ mod tests {
             LocalCollider3d::capsule(Vec3::ZERO, Vec3::Y * 0.3, 0.08),
         ];
         sb.set_local_colliders(&cols).unwrap();
-        assert_shared_exact(&sb);
+        assert_canonical(&sb);
         sb.update_local_collider_pose(
             1,
             LocalColliderShape3d::Capsule {
@@ -1700,34 +1613,35 @@ mod tests {
             },
         )
         .unwrap();
-        assert_shared_exact(&sb);
+        assert_canonical(&sb);
         sb.set_local_colliders(&cols).unwrap();
-        assert_shared_exact(&sb);
+        assert_canonical(&sb);
 
         // 3. Patch wind, wind zones, pins, impulses, and skinned scale.
         sb.set_wind(Vec3::new(1.5, 0.0, -0.5)).unwrap();
-        assert_shared_exact(&sb);
+        assert_canonical(&sb);
         let wz = [WindZone3d::Directional {
             velocity: Vec3::new(2.0, 0.0, 0.0),
         }];
         sb.set_wind_zones(&wz).unwrap();
-        assert_shared_exact(&sb);
+        assert_canonical(&sb);
         sb.set_wind_zones(&[WindZone3d::Directional {
             velocity: Vec3::new(3.0, 0.5, 0.0),
         }])
         .unwrap();
-        assert_shared_exact(&sb);
+        assert_canonical(&sb);
         sb.set_particle_pin(4, Vec3::new(0.2, 0.9, 0.0)).unwrap();
-        assert_shared_exact(&sb);
+        assert_canonical(&sb);
         sb.clear_particle_pin(4).unwrap();
-        assert_shared_exact(&sb);
+        assert_canonical(&sb);
         sb.apply_particle_impulse(4, Vec3::new(0.0, 0.02, 0.0))
             .unwrap();
-        assert_shared_exact(&sb);
+        assert_canonical(&sb);
         sb.set_skinned_max_distance_multiplier(0.5).unwrap();
-        assert_shared_exact(&sb);
+        assert_canonical(&sb);
 
-        // 4. Snapshot restore + origin shift must bump Shared::generation and resync cached frame!
+        let mut payload = Vec::new();
+        sb.capture_state(&mut payload);
         let mut snap = World3dSnapshot::default();
         w.capture_snapshot(&mut snap);
         let snap_digest = w.state_digest(DigestMode::ExactInternal).unwrap();
@@ -1738,7 +1652,7 @@ mod tests {
         assert_ne!(after_step_digest, snap_digest);
 
         w.restore_snapshot(&snap).unwrap();
-        // Now immediately step; must reload restored Shared and match fresh replay bit-for-bit!
+        sb.restore_state(&payload).unwrap();
         sb.prepare_step(&mut w, 1.0 / 60.0, &InlineScheduler)
             .unwrap();
         w.step(1.0 / 60.0).unwrap();
@@ -1747,7 +1661,7 @@ mod tests {
             after_step_digest
         );
 
-        // Origin shift must also bump generation so subsequent setter sees shifted origin.
+        sb.shift_origin(Vec3::new(10.0, 0., 0.)).unwrap();
         w.shift_origin(Vec3::new(10.0, 0.0, 0.0)).unwrap();
         let shifted_ref = sb.reference_frame().unwrap();
         assert!((shifted_ref.p.x - (pose1.p.x - 10.0)).abs() < 1e-4);
@@ -1759,18 +1673,15 @@ mod tests {
             },
         )
         .unwrap();
-        assert_shared_exact(&sb);
+        assert_canonical(&sb);
         assert!((sb.reference_frame().unwrap().p.x - (pose1.p.x - 10.0)).abs() < 1e-4);
 
-        // 5. Failed validation AFTER mutating `self.frame` must invalidate `cached_gen` and leave `Shared` intact.
         sb.set_particle_pin(4, Vec3::new(1.0e38, 0.0, 0.0)).unwrap();
         let before_err = sb.state_digest();
         let bad_pose = BodyPose3d::new(Vec3::new(f32::MAX, 0.0, 0.0), Quat::IDENTITY);
         assert!(sb.set_reference_frame(bad_pose, 1.0 / 60.0).is_err());
         assert_eq!(sb.state_digest(), before_err);
-        assert!(sb.cached_gen.is_none());
-        // Next valid call must reload clean Shared and succeed.
         sb.set_reference_frame(shifted_ref, 1.0 / 60.0).unwrap();
-        assert_shared_exact(&sb);
+        assert_canonical(&sb);
     }
 }

@@ -59,9 +59,10 @@ fn main() -> Result<(), PhysicsError> {
   solve with highest stability.
 - `disable_parent_child_collisions_with_separation(poses, min_separation)` (and
   `with_auto_disabled_overlaps(metres)`) disables parent-child pairs plus any bone pairs
-  overlapping or closer than `min_separation` in the reference pose. The pool registers
-  these via `ignore_body_pair` per slot, and `RagdollCollisionFilter` remains available
-  for external pair queries.
+  overlapping or closer than `min_separation` in the reference pose. The pool owns ignored-pair
+  layer 1. Detaching a limb only removes exclusions from this layer, preserving
+  host rules on layer 0. `pool.collision_filter()` borrows a read-only, thread-safe
+  view of the pool's current exclusions.
 - Use `EllipticalSwingTwist` for asymmetric normal/plane half-angles, `[-π, π]` twist
   intervals for continuous rotation, and `with_additional_joints` for passive
   cross-braces.
@@ -85,11 +86,14 @@ intact. `activate` snaps a slot and transfers velocity from two world-space samp
   explicitly with `detach_limb`.
 - **Closed loops**: Connect rigid hands or four-bar linkages natively via
   `attach_closed_loop_joint` or ERP/CFM `ClosedLoopJoint3d` (`ClosedLoopEndpoint3d::RigidBody`).
-- **Rollback schema**: Both the pooled and articulated extensions use extension schema
-  version **`1`** (capturing occupancy, per-bone modes, detachment state, active targets,
-  `PhysicsControlSettings3d`, and `HitReactionBlend3d`). Restore into a world with
-  matching registered extensions and topology; reuse pose and snapshot buffers for
-  steady-state zero-allocation operation.
+- **Position projection** — Call `pool.project_joint_positions(&mut world, iterations)`
+  after a step to reduce anchor separation under extreme impulses. Zero iterations
+  leave the world unchanged. Detached constraints are skipped.
+- **Rollback** — Both ragdoll types implement `baryx_core::RollbackParticipant`.
+  Capture each payload in a cleared, reusable buffer alongside the host snapshot.
+  Validate all payloads before restoring the world, then restore each participant
+  with the same topology. Include each participant when hashing simulation state
+  and forward origin shifts in the same stable order.
 
 ## Reduced coordinates (`articulation`)
 

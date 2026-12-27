@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 use super::*;
 use baryx_3d::{DigestMode, PhysicsError, World3dSnapshot};
+use baryx_core::RollbackParticipant;
 use baryx_ragdoll::{RagdollMode, RagdollPool3d};
 
 struct SplitMix64(u64);
@@ -70,8 +71,10 @@ fn pooled_drive_fall_and_reuse_replay() {
         pool.step(&mut w, DT).unwrap();
         let mut snapshot = World3dSnapshot::default();
         w.capture_snapshot(&mut snapshot);
+        let mut snapshot_payload = Vec::new();
+        pool.capture_state(&mut snapshot_payload);
         let checkpoint = digest(&w);
-        let mut replay = |w: &mut World3d| {
+        let replay = |w: &mut World3d, pool: &mut RagdollPool3d| {
             let mut rng = SplitMix64(rng.0);
             let mut trace = Vec::new();
             for tick in 0..14 {
@@ -108,10 +111,11 @@ fn pooled_drive_fall_and_reuse_replay() {
             }
             trace
         };
-        let first = replay(&mut w);
+        let first = replay(&mut w, &mut pool);
         w.restore_snapshot(&snapshot).unwrap();
+        pool.restore_state(&snapshot_payload).unwrap();
         assert_eq!(digest(&w), checkpoint);
-        assert_eq!(first, replay(&mut w), "seed={seed}");
+        assert_eq!(first, replay(&mut w, &mut pool), "seed={seed}");
         // Parking retains the preallocated bodies. Tear down the owned handles explicitly.
         pool.park(&mut w, 0).unwrap();
         for &joint in pool.instance(0).unwrap().joint_ids() {
@@ -167,7 +171,7 @@ fn articulated_motor_and_impulse_replay() {
     for seed in 0..3 {
         let mut w = World3d::new();
         let asset = RagdollAsset3d::humanoid_preset().unwrap();
-        let tree = ArticulatedRagdoll3d::spawn(&mut w, asset.clone(), drop_pose()).unwrap();
+        let mut tree = ArticulatedRagdoll3d::spawn(&mut w, asset.clone(), drop_pose()).unwrap();
         let mut bad = target(&asset, &mut SplitMix64(seed));
         let before = digest(&w);
         assert_eq!(
@@ -182,13 +186,16 @@ fn articulated_motor_and_impulse_replay() {
         assert_eq!(digest(&w), before);
         let mut snapshot = World3dSnapshot::default();
         let mut trace = Vec::new();
+        let mut tree_payload = Vec::new();
         for replay in [false, true] {
             if replay {
                 w.restore_snapshot(&snapshot).unwrap();
+                tree.restore_state(&tree_payload).unwrap();
             }
             for tick in (if replay { 6 } else { 0 })..16 {
                 if !replay && tick == 6 {
                     w.capture_snapshot(&mut snapshot);
+                    tree.capture_state(&mut tree_payload);
                 }
                 let mut rng = SplitMix64(seed * 16 + tick);
                 tree.set_active_target(&mut w, &target(&asset, &mut rng), drive)

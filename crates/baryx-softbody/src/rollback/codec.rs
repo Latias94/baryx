@@ -628,12 +628,12 @@ impl<P: WorldPos3> Frame<P> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Extension, Shared};
     use super::*;
+    use crate::SoftBodyController3d;
     use crate::{SoftBodyAsset3d, SoftBodyConfig3d, state::mark_edge_torn};
     use alloc::{sync::Arc, vec::Vec};
-    use baryx_3d::{BodyPose3d, PhysicsError, Quat, WorldExtension};
-    use core::sync::atomic::Ordering;
+    use baryx_3d::{BodyPose3d, PhysicsError, Quat};
+    use baryx_core::RollbackParticipant;
 
     #[test]
     fn forged_tail_bits_are_rejected_without_publishing() {
@@ -644,18 +644,26 @@ mod tests {
             SoftBodyConfig3d::default(),
         )
         .unwrap();
-        let shared = Arc::new(Shared::new(1, [0; 32], asset.clone(), &frame));
-        let mut ext = Extension {
-            shared: shared.clone(),
-            tears: asset.tears.clone(),
-            scratch: frame.clone(),
-        };
+        let mut ext = SoftBodyController3d::register(
+            &mut baryx_3d::World3d::new(),
+            1,
+            (*asset).clone(),
+            BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+            SoftBodyConfig3d::default(),
+        )
+        .unwrap();
+        let base_words = HEADER_WORDS
+            + frame.base_particles * PARTICLE_STRIDE
+            + frame.skinned_curr.len() * SKINNED_STRIDE;
+        let edges = base_words + 1;
+        let bends = edges + frame.torn_edges.len();
+        let faces = bends + frame.torn_bends.len();
         let mut clean = Vec::new();
-        ext.capture_tier1(&mut clean);
+        ext.capture_state(&mut clean);
         assert!(mark_edge_torn(&asset, &mut frame, 0));
-        shared.store(&frame);
+        ext.frame.copy_from(&frame);
         let mut cut = Vec::new();
-        ext.capture_tier1(&mut cut);
+        ext.capture_state(&mut cut);
         assert!(clean.len() < cut.len());
         assert_eq!(frame.torn_bends, [1]); // Side of the face, not the hinge itself.
         assert_eq!(frame.torn_faces, [2]);
@@ -664,36 +672,36 @@ mod tests {
         let mut zero_suffix = clean.clone();
         zero_suffix.resize(cut.len(), 0);
         assert_eq!(
-            ext.restore_tier1(&zero_suffix),
+            ext.restore_state(&zero_suffix),
             Err(PhysicsError::InvalidParameter)
         );
-        let mask_off = 32 + shared.base_words * 4;
+        let mask_off = 32 + base_words * 4;
         zero_suffix[mask_off..mask_off + 4].copy_from_slice(&SEC_TEARS.to_le_bytes());
         assert_eq!(
-            ext.restore_tier1(&zero_suffix),
+            ext.restore_state(&zero_suffix),
             Err(PhysicsError::InvalidParameter)
         );
         let mut unknown_bit = clean.clone();
         unknown_bit[mask_off..mask_off + 4].copy_from_slice(&(1u32 << 31).to_le_bytes());
         assert_eq!(
-            ext.restore_tier1(&unknown_bit),
+            ext.restore_state(&unknown_bit),
             Err(PhysicsError::InvalidParameter)
         );
-        for offset in [shared.edges.start, shared.bends.start, shared.faces.start] {
+        for offset in [edges, bends, faces] {
             let mut invalid = cut.clone();
             invalid[32 + offset * 4 + 3] |= 0x80;
             assert_eq!(
-                ext.restore_tier1(&invalid),
+                ext.restore_state(&invalid),
                 Err(PhysicsError::InvalidParameter)
             );
             let mut actual = Vec::new();
-            ext.capture_tier1(&mut actual);
+            ext.capture_state(&mut actual);
             assert_eq!(actual, cut);
         }
-        ext.restore_tier1(&clean).unwrap();
-        assert_eq!(shared.torn_edge_count(), 0);
-        ext.restore_tier1(&cut).unwrap();
-        assert_eq!(shared.torn_face_count(), 1);
+        ext.restore_state(&clean).unwrap();
+        assert_eq!(ext.torn_edge_count(), 0);
+        ext.restore_state(&cut).unwrap();
+        assert_eq!(ext.torn_face_count(), 1);
     }
 
     #[test]
@@ -705,35 +713,43 @@ mod tests {
             SoftBodyConfig3d::default(),
         )
         .unwrap();
-        let shared = Arc::new(Shared::new(1, [0; 32], asset.clone(), &frame));
-        let mut ext = Extension {
-            shared: shared.clone(),
-            tears: asset.tears.clone(),
-            scratch: frame.clone(),
-        };
+        let mut ext = SoftBodyController3d::register(
+            &mut baryx_3d::World3d::new(),
+            1,
+            (*asset).clone(),
+            BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+            SoftBodyConfig3d::default(),
+        )
+        .unwrap();
+        let base_words = HEADER_WORDS
+            + frame.base_particles * PARTICLE_STRIDE
+            + frame.skinned_curr.len() * SKINNED_STRIDE;
+        let edges = base_words + 1;
+        let bends = edges + frame.torn_edges.len();
+        let faces = bends + frame.torn_bends.len();
         let mut clean = Vec::new();
-        ext.capture_tier1(&mut clean);
+        ext.capture_state(&mut clean);
         assert!(mark_edge_torn(&asset, &mut frame, 0));
-        shared.store(&frame);
+        ext.frame.copy_from(&frame);
         let mut cut = Vec::new();
-        ext.capture_tier1(&mut cut);
-        ext.restore_tier1(&clean).unwrap();
-        for offset in [shared.faces.start, shared.bends.start] {
+        ext.capture_state(&mut cut);
+        ext.restore_state(&clean).unwrap();
+        for offset in [faces, bends] {
             // Flip every in-range bit independently, including missing and spurious tears.
             for bit in 0..8 {
                 let mut forged = cut.clone();
                 forged[32 + 4 * offset] ^= 1 << bit;
                 assert_eq!(
-                    ext.restore_tier1(&forged),
+                    ext.restore_state(&forged),
                     Err(PhysicsError::InvalidParameter)
                 );
                 let mut live = Vec::new();
-                ext.capture_tier1(&mut live);
+                ext.capture_state(&mut live);
                 assert_eq!(live, clean);
             }
         }
-        ext.restore_tier1(&cut).unwrap();
-        assert_eq!(shared.torn_edge_count(), 1);
+        ext.restore_state(&cut).unwrap();
+        assert_eq!(ext.torn_edge_count(), 1);
     }
 
     #[test]
@@ -747,26 +763,27 @@ mod tests {
         let make_pair = |asset: Arc<SoftBodyAsset3d>,
                          pose: BodyPose3d<Vec3>,
                          cfg: SoftBodyConfig3d|
-         -> (Frame<Vec3>, Arc<Shared>, Extension<Vec3>) {
+         -> (Frame<Vec3>, SoftBodyController3d<Vec3>) {
             let frame = Frame::new(&asset, pose, cfg).unwrap();
-            let shared = Arc::new(Shared::new(1, [0x5A; 32], asset.clone(), &frame));
-            let ext = Extension {
-                shared: shared.clone(),
-                tears: asset.tears.clone(),
-                scratch: frame.clone(),
-            };
-            (frame, shared, ext)
+            let ext = SoftBodyController3d::register(
+                &mut baryx_3d::World3d::new(),
+                1,
+                (*asset).clone(),
+                pose,
+                cfg,
+            )
+            .unwrap();
+            (frame, ext)
         };
-
         let verify_single_section = |asset: Arc<SoftBodyAsset3d>,
                                      pose: BodyPose3d<Vec3>,
                                      cfg: SoftBodyConfig3d,
                                      expected_mask: u32,
                                      mutate: &dyn Fn(&SoftBodyAsset3d, &mut Frame<Vec3>)|
          -> usize {
-            let (mut frame, shared, mut ext) = make_pair(asset.clone(), pose, cfg);
+            let (mut frame, mut ext) = make_pair(asset.clone(), pose, cfg);
             let mut clean = Vec::new();
-            ext.capture_tier1(&mut clean);
+            ext.capture_state(&mut clean);
 
             mutate(&asset, &mut frame);
             frame.validate().unwrap();
@@ -775,18 +792,21 @@ mod tests {
                 expected_mask,
                 "expected single section mask {expected_mask:#x}"
             );
-            shared.store(&frame);
+            ext.frame.copy_from(&frame);
 
             let mut snap = Vec::new();
-            ext.capture_tier1(&mut snap);
+            ext.capture_state(&mut snap);
             let total_words = (snap.len() - 32) / 4;
-            let payload_words = total_words - shared.base_words - 1;
+            let base_words = HEADER_WORDS
+                + frame.base_particles * PARTICLE_STRIDE
+                + frame.skinned_curr.len() * SKINNED_STRIDE;
+            let payload_words = total_words - base_words - 1;
 
             // Restore back to clean, then restore single-section snapshot, then re-capture!
-            ext.restore_tier1(&clean).unwrap();
-            ext.restore_tier1(&snap).unwrap();
+            ext.restore_state(&clean).unwrap();
+            ext.restore_state(&snap).unwrap();
             let mut re = Vec::new();
-            ext.capture_tier1(&mut re);
+            ext.capture_state(&mut re);
             assert_eq!(re, snap, "single-section mask {expected_mask:#x} drifted");
             payload_words
         };
@@ -928,9 +948,9 @@ mod tests {
             max_split_vertices: 4,
             ..Default::default()
         };
-        let (mut vs_frame, vs_shared, mut vs_ext) = make_pair(cloth.clone(), id_pose, vs_cfg);
+        let (mut vs_frame, mut vs_ext) = make_pair(cloth.clone(), id_pose, vs_cfg);
         let mut vs_clean = Vec::new();
-        vs_ext.capture_tier1(&mut vs_clean);
+        vs_ext.capture_state(&mut vs_clean);
         let mut vs_scratch = crate::tearing::VertexSplitScratch::new(
             cloth.particle_count() + vs_frame.split_capacity,
             cloth.faces.len(),
@@ -945,13 +965,13 @@ mod tests {
         let vs_mask = vs_frame.section_mask(&cloth);
         assert_ne!(vs_mask & SEC_VERTEX_SPLIT, 0);
         assert_eq!(vs_mask & !(SEC_TEARS | SEC_VERTEX_SPLIT), 0);
-        vs_shared.store(&vs_frame);
+        vs_ext.frame.copy_from(&vs_frame);
         let mut vs_snap = Vec::new();
-        vs_ext.capture_tier1(&mut vs_snap);
-        vs_ext.restore_tier1(&vs_clean).unwrap();
-        vs_ext.restore_tier1(&vs_snap).unwrap();
+        vs_ext.capture_state(&mut vs_snap);
+        vs_ext.restore_state(&vs_clean).unwrap();
+        vs_ext.restore_state(&vs_snap).unwrap();
         let mut vs_re = Vec::new();
-        vs_ext.capture_tier1(&mut vs_re);
+        vs_ext.capture_state(&mut vs_re);
         assert_eq!(vs_re, vs_snap);
 
         // 8. SEC_ANIM_TARGETS alone
@@ -1010,29 +1030,38 @@ mod tests {
         };
         let mut frame =
             Frame::new(&asset, BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY), cfg).unwrap();
-        let shared = Arc::new(Shared::new(7, [0x33; 32], asset.clone(), &frame));
-        let mut ext = Extension {
-            shared: shared.clone(),
-            tears: asset.tears.clone(),
-            scratch: frame.clone(),
-        };
+        let mut ext = SoftBodyController3d::register(
+            &mut baryx_3d::World3d::new(),
+            1,
+            (*asset).clone(),
+            BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+            cfg,
+        )
+        .unwrap();
+        let base_words = HEADER_WORDS
+            + frame.base_particles * PARTICLE_STRIDE
+            + frame.skinned_curr.len() * SKINNED_STRIDE;
+        let edges = base_words + 1;
+        let bends = edges + frame.torn_edges.len();
+        let faces = bends + frame.torn_bends.len();
 
         let mut clean = Vec::new();
-        ext.capture_tier1(&mut clean);
+        ext.capture_state(&mut clean);
 
-        let assert_rejected = |ext: &mut Extension<Vec3>, forged: &[u8], baseline: &[u8]| {
-            assert_eq!(
-                ext.restore_tier1(forged),
-                Err(PhysicsError::InvalidParameter),
-                "hostile Tier-1 payload must be rejected"
-            );
-            let mut live = Vec::new();
-            ext.capture_tier1(&mut live);
-            assert_eq!(
-                live, baseline,
-                "rejected payload must not mutate live state"
-            );
-        };
+        let assert_rejected =
+            |ext: &mut SoftBodyController3d<Vec3>, forged: &[u8], baseline: &[u8]| {
+                assert_eq!(
+                    ext.restore_state(forged),
+                    Err(PhysicsError::InvalidParameter),
+                    "hostile Tier-1 payload must be rejected"
+                );
+                let mut live = Vec::new();
+                ext.capture_state(&mut live);
+                assert_eq!(
+                    live, baseline,
+                    "rejected payload must not mutate live state"
+                );
+            };
 
         // A. SEC_LOCAL_SPACE forgeries: non-unit ref_rot/prev_ref_rot & ref_has_delta when inactive,
         //    AND forged torn_faces / torn_bends while torn_edges == 0 in a (!split_dirty) payload!
@@ -1041,12 +1070,12 @@ mod tests {
         frame.ref_step_dt = 1.0 / 60.0;
         frame.ref_rot = Quat::IDENTITY;
         frame.prev_ref_rot = Quat::IDENTITY;
-        shared.store(&frame);
+        ext.frame.copy_from(&frame);
         let mut ls_snap = Vec::new();
-        ext.capture_tier1(&mut ls_snap);
-        ext.restore_tier1(&clean).unwrap();
+        ext.capture_state(&mut ls_snap);
+        ext.restore_state(&clean).unwrap();
 
-        let ls_start = shared.base_words + 1;
+        let ls_start = base_words + 1;
         // 1. Non-unit ref_rot (offset +13..+17 inside SEC_LOCAL_SPACE: flags(1)+6 f32+ref_pos(6) = 13)
         let mut bad_ref_rot = ls_snap.clone();
         patch_word(&mut bad_ref_rot, ls_start + 13, 2.0f32.to_bits());
@@ -1063,18 +1092,14 @@ mod tests {
         assert_rejected(&mut ext, &bad_delta_flag, &clean);
 
         // 4. Forged torn_faces & torn_bends while torn_edges is all-zeros in !split_dirty!
-        let tear_words = shared.faces.end - shared.edges.start;
-        for off in [shared.faces.start, shared.bends.start] {
+        let tear_words = faces + frame.torn_faces.len() - edges;
+        for off in [faces, bends] {
             let mut forged_tear = Vec::with_capacity(ls_snap.len() + tear_words * 4);
-            let split_byte = 32 + (shared.base_words + 1) * 4;
+            let split_byte = 32 + (base_words + 1) * 4;
             forged_tear.extend_from_slice(&ls_snap[..split_byte]);
             forged_tear.resize(split_byte + tear_words * 4, 0);
             forged_tear.extend_from_slice(&ls_snap[split_byte..]);
-            patch_word(
-                &mut forged_tear,
-                shared.base_words,
-                SEC_TEARS | SEC_LOCAL_SPACE,
-            );
+            patch_word(&mut forged_tear, base_words, SEC_TEARS | SEC_LOCAL_SPACE);
             patch_word(&mut forged_tear, off, 1);
             assert_rejected(&mut ext, &forged_tear, &clean);
         }
@@ -1086,12 +1111,12 @@ mod tests {
         lod_frame.lod_step_interval = 3;
         lod_frame.lod_tick_accum = 1;
         lod_frame.lod_dt_accum = 1.0 / 60.0;
-        shared.store(&lod_frame);
+        ext.frame.copy_from(&lod_frame);
         let mut lod_snap = Vec::new();
-        ext.capture_tier1(&mut lod_snap);
-        ext.restore_tier1(&clean).unwrap();
+        ext.capture_state(&mut lod_snap);
+        ext.restore_state(&clean).unwrap();
 
-        let lod_start = shared.base_words + 1;
+        let lod_start = base_words + 1;
         // 1. lod_tick_accum == lod_step_interval (3 >= 3)
         let mut bad_accum = lod_snap.clone();
         patch_word(&mut bad_accum, lod_start + 2, 3);
@@ -1113,12 +1138,12 @@ mod tests {
             Frame::new(&asset, BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY), cfg).unwrap();
         meta_frame.initial_rot =
             Quat::from_axis_angle(Vec3::Y, core::f32::consts::FRAC_PI_2).normalize();
-        shared.store(&meta_frame);
+        ext.frame.copy_from(&meta_frame);
         let mut meta_snap = Vec::new();
-        ext.capture_tier1(&mut meta_snap);
-        ext.restore_tier1(&clean).unwrap();
+        ext.capture_state(&mut meta_snap);
+        ext.restore_state(&clean).unwrap();
 
-        let meta_start = shared.base_words + 1;
+        let meta_start = base_words + 1;
         let mut bad_init_rot = meta_snap.clone();
         patch_word(&mut bad_init_rot, meta_start, 3.0f32.to_bits());
         assert_rejected(&mut ext, &bad_init_rot, &clean);
@@ -1132,11 +1157,13 @@ mod tests {
         );
         assert!(split_vertex_at_edge(&asset, &mut vs_frame, &mut scratch, 4));
         assert!(vs_frame.active_edges > vs_frame.base_edges);
-        shared.store(&vs_frame);
-        let vs_start = shared.sec_offsets[6].load(Ordering::Relaxed) as usize;
+        ext.frame.copy_from(&vs_frame);
+        let mut offsets = [0; 9];
+        vs_frame.encode_canonical(&asset, vs_frame.section_mask(&asset), &mut offsets, |_| {});
+        let vs_start = offsets[6] as usize;
         let mut vs_snap = Vec::new();
-        ext.capture_tier1(&mut vs_snap);
-        ext.restore_tier1(&clean).unwrap();
+        ext.capture_state(&mut vs_snap);
+        ext.restore_state(&clean).unwrap();
 
         let active_p = read_word(&mut vs_snap, vs_start) as usize;
         let active_e = read_word(&mut vs_snap, vs_start + 1) as usize;
