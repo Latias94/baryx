@@ -1,0 +1,135 @@
+---
+title: "关联生态"
+description: "与 Baryx 无缝组合的纯 Rust 确定性游戏底座生态：底层数学、回滚联机、游戏 AI、骨骼动画、游戏 HUD 与 Nara 引擎。"
+tableOfContents: false
+---
+
+Baryx 本身保持克制与宿主无关，既可以单独接入 Bevy、Fyrox 或自研 C/C++/Rust 引擎，也可以与同一套坚持 `#![no_std]`、数据导向与跨平台确定性理念的纯 Rust 姊妹库无缝拼装。
+
+<div class="alma-page" style="margin-top: 1.5rem;">
+  <div class="alma-cards">
+    <div class="alma-card">
+      <span class="alma-icon" data-tone="cyan" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M4 17 10 7l4 7 3-4 3 7"/></svg>
+      </span>
+      <h3>verim</h3>
+      <p>零依赖、零堆分配的跨指令集确定性 2D/3D 数学与 5 后端 SIMD 内核（<code>Scalar4</code> / <code>Sse2</code> / <code>Avx2</code> / <code>Neon</code> / <code>Wasm128</code>），为整套生态提供位级一致运算底座。</p>
+      <div class="alma-chips">
+        <span class="alma-chip">数学与 SIMD</span>
+        <span class="alma-chip">no_std</span>
+      </div>
+      <div class="alma-row-actions" style="margin-top: 14px;">
+        <a class="alma-row-btn" href="https://crates.io/crates/verim">crates.io ↗</a>
+        <a class="alma-row-btn" href="/baryx/zh-cn/determinism/verim-math/">使用指南</a>
+      </div>
+    </div>
+
+    <div class="alma-card">
+      <span class="alma-icon" data-tone="amber" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 3-6.3M4 4v5h5"/></svg>
+      </span>
+      <h3>reelback</h3>
+      <p>引擎无关、<code>#![no_std]</code> 的 Sans-IO 多人同步、事务性回滚与 Iris 风格状态复制微内核，可直接对接 Baryx 快照与 <code>BARYXDLT</code> 增量包（预计将在 Baryx 新版本发布后正式上架 crates.io）。</p>
+      <div class="alma-chips">
+        <span class="alma-chip">联机与回滚</span>
+        <span class="alma-chip">即将上架</span>
+      </div>
+      <div class="alma-row-actions" style="margin-top: 14px;">
+        <a class="alma-row-btn" href="https://frankorz.com/reelback/">官网 ↗</a>
+        <a class="alma-row-btn" href="https://github.com/Latias94/reelback">GitHub ↗</a>
+      </div>
+    </div>
+
+    <div class="alma-card">
+      <span class="alma-icon" data-tone="violet" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3m0 12v3M3 12h3m12 0h3m-3.6-6.4-2.1 2.1m-6.6 6.6-2.1 2.1m0-10.8 2.1 2.1m6.6 6.6 2.1 2.1"/></svg>
+      </span>
+      <h3>krisix</h3>
+      <p>基于 <code>verim</code> 构建的确定性 <code>#![no_std]</code> 游戏 AI 决策微内核：Utility AI / IAUS 评分、HTN 规划器、空间 EQS / 流场与全宽 SIMD 群体 AI 仲裁。</p>
+      <div class="alma-chips">
+        <span class="alma-chip">游戏 AI</span>
+        <span class="alma-chip">HTN &amp; EQS</span>
+      </div>
+      <div class="alma-row-actions" style="margin-top: 14px;">
+        <a class="alma-row-btn" href="https://crates.io/crates/krisix">crates.io ↗</a>
+        <a class="alma-row-btn" href="https://docs.rs/krisix">docs.rs ↗</a>
+      </div>
+    </div>
+
+    <div class="alma-card">
+      <span class="alma-icon" data-tone="mint" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M5 19 10 9l4 5 5-9"/><circle cx="5" cy="19" r="1.5"/><circle cx="19" cy="5" r="1.5"/></svg>
+      </span>
+      <h3>prepose</h3>
+      <p>确定性 <code>#![no_std]</code> 骨骼动画前端：离线动作压缩、AoSoA&lt;8&gt; SIMD 姿态混合、Root Motion 提取与高速正向运动学（FK）。</p>
+      <div class="alma-chips">
+        <span class="alma-chip">骨骼动画</span>
+        <span class="alma-chip">SIMD 混合</span>
+      </div>
+      <div class="alma-row-actions" style="margin-top: 14px;">
+        <a class="alma-row-btn" href="https://crates.io/crates/prepose">crates.io ↗</a>
+        <a class="alma-row-btn" href="https://docs.rs/prepose">docs.rs ↗</a>
+      </div>
+    </div>
+
+    <div class="alma-card">
+      <span class="alma-icon" data-tone="sakura" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="5" r="2"/><path d="M12 7v5m0 0-4 7m4-7 4 7M7 11l5 1 5-1"/></svg>
+      </span>
+      <h3>afterpose</h3>
+      <p>引擎无关的确定性姿态后处理管线（位于动画采样与蒙皮之间）：惯性过渡（Inertialization）、Two-Bone / Aim / LookAt / FABRIK / CCD IK、脚部贴地与弹簧骨。</p>
+      <div class="alma-chips">
+        <span class="alma-chip">多体 IK</span>
+        <span class="alma-chip">姿态后处理</span>
+      </div>
+      <div class="alma-row-actions" style="margin-top: 14px;">
+        <a class="alma-row-btn" href="https://crates.io/crates/afterpose">crates.io ↗</a>
+        <a class="alma-row-btn" href="https://docs.rs/afterpose">docs.rs ↗</a>
+      </div>
+    </div>
+
+    <div class="alma-card">
+      <span class="alma-icon" data-tone="indigo" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M9 9v11"/></svg>
+      </span>
+      <h3>fret</h3>
+      <p>面向游戏 HUD、3D 工具面板与桌面应用的纯 Rust 无宿主保留模式 UI：使用 <code>.fret</code> 编写，可直接录制进 <code>wgpu::RenderPass</code>、CPU 光栅化或输出 C99 渲染包。</p>
+      <div class="alma-chips">
+        <span class="alma-chip">游戏 HUD</span>
+        <span class="alma-chip">保留模式 UI</span>
+      </div>
+      <div class="alma-row-actions" style="margin-top: 14px;">
+        <a class="alma-row-btn" href="https://crates.io/crates/fret">crates.io ↗</a>
+        <a class="alma-row-btn" href="https://fret-ui.dev">fret-ui.dev ↗</a>
+        <a class="alma-row-btn" href="https://github.com/fret-ui/fret">GitHub ↗</a>
+      </div>
+    </div>
+  </div>
+
+  <div class="alma-group" style="margin-top: 20px;">
+    <div class="alma-rows">
+      <div class="alma-row">
+        <div class="alma-row-main">
+          <span class="alma-row-icon" data-tone="cyan">NARA</span>
+          <div class="alma-row-title">
+            <strong>Nara — 开源 Rust 2D / 3D 游戏引擎</strong>
+            <span>面向桌面端与 WebGPU 的轻量级 Rust 游戏引擎，将 PBR / 风格化渲染与确定性物理、动画、UI 及联机底座整合为完整运行时。</span>
+          </div>
+        </div>
+        <div class="alma-row-actions">
+          <a class="alma-row-btn" href="https://github.com/Latias94/nara">GitHub ↗</a>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+## 在同一个固定步长里如何协同
+
+上述每个 crate 都可以独立引入，也可以在同一个确定性游戏循环中顺滑协作：
+
+1. **网络同步（`reelback`）**：收集确认/预测输入，在延迟包到达时触发物理世界快照回滚与追帧。
+2. **游戏 AI（`krisix`）**：基于 `verim` 完成确定性 Utility/HTN 决策、空间查询与群体仲裁。
+3. **骨骼动画（`prepose` → `afterpose`）**：完成动画混合与 Root Motion 提取，驱动 `baryx-character` 移动，并借助 Baryx 射线查询实现精准脚部贴地 IK 与主动布娃娃目标姿态。
+4. **物理仿真（`baryx`）**：按固定步长推进刚体、关节、载具、角色、布娃娃与软体头发/布料。
+5. **界面与渲染（`fret` / `nara`）**：直接读取发布后的确定性变换渲染画面与游戏 HUD，彻底解耦仿真与表现层。

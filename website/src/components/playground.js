@@ -1,8 +1,8 @@
 import { effectiveCameraDistance, hex, paintDebugBuffers, renderLegend } from './canvas-renderer.js';
 
 // Camera targets are the centers of the initial stacks, in metres.
-const heights = [4, 10, 0, 1.5, 1, 2.3, 1.0, 2.2, 2.4, 0, 2.2, 1, 0.90, 1.1];
-const distances = [15, 30, 15, 15, 5.2, 9, 15, 14, 9, 14, 12, 20, 3.25, 15.5];
+const heights = [4, 10, 0, 1.5, 1, 2.3, 1.0, 2.2, 2.4, 0, 2.2, 1, 0.90, 1.1, 2.8, 3.0, 3.2, 1.2];
+const distances = [15, 30, 15, 15, 5.2, 9, 15, 14, 9, 14, 12, 20, 3.25, 15.5, 19.5, 16.5, 13.5, 16.5];
 const views = {
   4: {
     poseOn: 'Enable motors',
@@ -65,6 +65,52 @@ const views = {
     poseOffZh: '常规驱动',
     hint: 'Click anywhere to trigger a 2D blast · Scroll to zoom',
     hintZh: '点击任意位置触发 2D 爆炸冲击 · 滚轮缩放',
+  },
+  14: {
+    yaw: 0.58,
+    pitch: 0.38,
+    action: 'Drop Wave (+12)',
+    actionZh: '投放波次 (+12)',
+    poseOn: 'Shockwave',
+    poseOff: 'Shockwave',
+    poseOnZh: '径向引爆',
+    poseOffZh: '径向引爆',
+    hint: '180–360 bodies live in WASM · Click to drop +12 wave or fire Shockwave',
+    hintZh: 'WASM 实时 180–360 刚体压测 · 点击投放 +12 波次或点击径向引爆',
+  },
+  15: {
+    yaw: 0.14,
+    pitch: 0.24,
+    action: 'Drop Shape',
+    actionZh: '投放刚体',
+    poseOn: 'Anti-Gravity',
+    poseOff: 'Orbital Core',
+    poseOnZh: '反重力脉冲',
+    poseOffZh: '恢复引力核',
+    hint: 'Left: Zero-G updraft · Right: Planetary PointGravity · Click to drop shapes',
+    hintZh: '左侧失重上升流 · 右侧行星点引力核 · 点击投放刚体',
+  },
+  16: {
+    yaw: 0.14,
+    pitch: 0.18,
+    action: 'Push Ball',
+    actionZh: '推动重球',
+    poseOn: 'Reel In',
+    poseOff: 'Pay Out',
+    poseOnZh: '收缆提升',
+    poseOffZh: '放缆下摆',
+    hint: 'Inextensible Cable3d wrapping around boom · Toggle winch or push ball',
+    hintZh: '不可伸长 Cable3d 动态绕障 · 切换绞车收放或推动重球',
+  },
+  17: {
+    yaw: 1.08,
+    pitch: 0.34,
+    poseOn: 'Pivot Turn',
+    poseOff: 'Drive Ramp',
+    poseOnZh: '原地转向',
+    poseOffZh: '爬坡行驶',
+    hint: '8-roadwheel tracked vehicle climbing ramp · Toggle Pivot Turn',
+    hintZh: '8 负重轮履带车爬坡往返 · 切换原地转向',
   },
 };
 
@@ -134,11 +180,20 @@ class PhysicsLab extends HTMLElement {
     let id, yaw, pitch, distance, targetYaw, targetPitch, targetDistance, drag;
     let running = !matchMedia('(prefers-reduced-motion: reduce)').matches;
     let visible = false, dirty = true, previous = 0, elapsed = 0, frame, saved;
+    let stepMsEma = 0;
     let vrmStage = null;
     let vrmBooting = false;
+    const isVrmScene = () => id === 12;
     const usingVrm = () => id === 12 && Boolean(vrmStage?.ready && vrmStage?.active);
-    const stepCurrent = () => (usingVrm() ? (vrmStage.step() ? 1 : 0) : api.step_scene());
-    const digest = () => (usingVrm() ? vrmStage.digestHex() : (hex(api.get_digest_hi()) + hex(api.get_digest_lo())));
+    const stepCurrent = () => {
+      if (isVrmScene() && !usingVrm()) return 1;
+      const t0 = performance.now();
+      const ok = usingVrm() ? (vrmStage.step() ? 1 : 0) : api.step_scene();
+      const dtMs = performance.now() - t0;
+      stepMsEma = stepMsEma === 0 ? dtMs : stepMsEma * 0.85 + dtMs * 0.15;
+      return ok;
+    };
+    const digest = () => (usingVrm() ? vrmStage.digestHex() : isVrmScene() ? '—' : (hex(api.get_digest_hi()) + hex(api.get_digest_lo())));
 
     function ensureVrmStage() {
       if (vrmStage) {
@@ -147,6 +202,11 @@ class PhysicsLab extends HTMLElement {
           vrmStage.resetPhysics();
           status.hidden = true;
           dirty = true;
+        } else if (vrmStage.failed) {
+          status.hidden = false;
+          status.textContent = zh
+            ? 'VRM 模型加载失败，请确认网络或刷新页面重试。'
+            : 'Failed to load VRM model. Reload to retry.';
         }
         return;
       }
@@ -170,12 +230,22 @@ class PhysicsLab extends HTMLElement {
           dirty = true;
         } else {
           vrmStage.setActive(false);
-          if (id === 12) status.hidden = true;
+          if (id === 12) {
+            status.hidden = false;
+            status.textContent = zh
+              ? 'VRM 模型加载失败，请刷新页面重试。'
+              : 'Failed to load VRM model. Reload to retry.';
+          }
         }
       }).catch(err => {
         vrmBooting = false;
         console.error(err);
-        if (id === 12) status.hidden = true;
+        if (id === 12) {
+          status.hidden = false;
+          status.textContent = zh
+            ? 'VRM 模型加载失败，请刷新页面重试。'
+            : 'Failed to load VRM model. Reload to retry.';
+        }
       });
     }
 
@@ -253,7 +323,8 @@ class PhysicsLab extends HTMLElement {
       yaw = targetYaw = view?.yaw ?? (id === 3 ? -0.28 : id === 6 ? 1.15 : id === 7 ? 0.16 : 0.48);
       pitch = targetPitch = view?.pitch ?? (id === 1 ? 0.14 : id === 6 ? 0.34 : 0.29);
       distance = targetDistance = distances[id];
-      button('pose').hidden = !(id === 4 || id === 12 || id === 13);
+      stepMsEma = 0;
+      button('pose').hidden = !(id === 4 || id >= 12);
       button('restore').disabled = true;
       button('spawn').textContent = zh
         ? (view?.actionZh ?? (id === 5 ? '施加扰动' : '发射'))
@@ -278,12 +349,17 @@ class PhysicsLab extends HTMLElement {
     button('step').onclick = () => { play(false); command(stepCurrent()); };
     button('reset').onclick = () => reset(false);
     button('spawn').onclick = () => command(
-      usingVrm()
-        ? (vrmStage.triggerWindGust() ? 1 : 0)
+      isVrmScene()
+        ? (usingVrm() && vrmStage.triggerWindGust() ? 1 : 1)
         : (api.trigger_toolbar_spawn ? api.trigger_toolbar_spawn() : api.spawn_object(0, 0)),
     );
-    button('pose').onclick = () => command(usingVrm() ? (vrmStage.toggleSpinGust() ? 1 : 0) : api.toggle_pose());
+    button('pose').onclick = () => command(
+      isVrmScene()
+        ? (usingVrm() && vrmStage.toggleSpinGust() ? 1 : 1)
+        : api.toggle_pose(),
+    );
     button('capture').onclick = () => {
+      if (isVrmScene() && !usingVrm()) return;
       const ok = usingVrm() ? (vrmStage.captureSnapshot() ? 1 : 0) : api.capture_snapshot();
       if (!command(ok)) return;
       saved = digest();
@@ -292,6 +368,7 @@ class PhysicsLab extends HTMLElement {
       find('output').textContent = (zh ? '第 ' + tk + ' 步' : 'Tick ' + tk) + ' · ' + saved;
     };
     button('restore').onclick = () => {
+      if (isVrmScene() && !usingVrm()) return;
       play(false);
       const ok = usingVrm() ? (vrmStage.restoreSnapshot() ? 1 : 0) : api.restore_snapshot();
       if (command(ok)) {
@@ -408,13 +485,15 @@ class PhysicsLab extends HTMLElement {
             | ((state.color & 3) << 9)
             | ((state.view & 3) << 11)
             | (state.bodies ? 0 : (1 << 13));
-          if (usingVrm()) {
+          if (isVrmScene()) {
             const ctx = canvas.getContext('2d');
             if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
-            const effDist = effectiveCameraDistance(canvas, distance, id);
-            vrmStage.render(yaw, pitch, effDist, heights[id], state.view, state.bodies, state.layers !== 0);
-            button('tick').textContent = vrmStage.getTick();
-            button('count').textContent = 1;
+            if (usingVrm()) {
+              const effDist = effectiveCameraDistance(canvas, distance, id);
+              vrmStage.render(yaw, pitch, effDist, heights[id], state.view, state.bodies, state.layers !== 0);
+              button('tick').textContent = vrmStage.getTick();
+              button('count').textContent = 1;
+            }
             const awake = button('awake'), sleeping = button('sleeping');
             const islands = button('islands'), contacts = button('contacts');
             if (awake) awake.textContent = 0;
@@ -432,8 +511,10 @@ class PhysicsLab extends HTMLElement {
             if (islands) islands.textContent = api.get_island_count();
             if (contacts) contacts.textContent = api.get_contact_count();
           }
+          const stepMsEl = button('step-ms');
+          if (stepMsEl) stepMsEl.textContent = stepMsEma.toFixed(2) + ' ms';
           button('digest').textContent = digest();
-          const activePose = usingVrm() ? vrmStage.spinActive() : api.pose_active();
+          const activePose = usingVrm() ? vrmStage.spinActive() : isVrmScene() ? 0 : api.pose_active();
           const v = views[id];
           button('pose').textContent = zh
             ? (activePose ? (v?.poseOffZh ?? '关闭电机') : (v?.poseOnZh ?? '开启电机'))

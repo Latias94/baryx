@@ -57,6 +57,7 @@ export default defineConfig({
         'showcase/playground',
         'showcase/replayer',
         'showcase/examples',
+        'showcase/ecosystem',
       ] },
       { label: 'API Reference', translations: { 'zh-CN': 'API 参考' }, items: [
         { label: 'Baryx ↗', translations: { 'zh-CN': 'Baryx 文档 ↗' }, link: 'https://frankorz.com/baryx/api/baryx/' },

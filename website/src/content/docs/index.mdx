@@ -1,25 +1,254 @@
 ---
 title: Baryx
-description: Build deterministic 2D and 3D physics simulations in Rust, then rewind and replay them in your browser.
+description: Pure-Rust 2D and 3D game physics that never desyncs across platforms—with instant rollback, characters, vehicles, ragdolls, and cloth.
 template: splash
 ---
 import Playground from '../../components/Playground.astro';
 
-<div class="splash">
-  <div>
-    <p class="kicker">Baryx / Rust physics</p>
-    <h1>Same inputs.<br/><em>Same physics.</em></h1>
-    <p class="intro">Build a 2D or 3D world in Rust. Step it across CPU architectures, rewind a collision, and check every replay against a BLAKE3 digest.</p>
-    <nav class="actions" aria-label="Explore Baryx">
-      <a href="/baryx/getting-started/installation/">Get Started →</a>
-      <a href="/baryx/showcase/playground/">Try Live WASM Playground</a>
-      <a href="/baryx/api/baryx/">API Reference ↗</a>
+<div class="alma-page">
+  <section class="alma-hero">
+    <a class="alma-pill" href="/baryx/showcase/playground/">
+      <span class="alma-pill-badge">WASM</span>
+      <span>18 live 2D/3D physics demos &amp; stress tests in your browser →</span>
+    </a>
+
+    <div class="alma-mark" aria-hidden="true">
+      <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <path d="M15.5 7H35.5A11 11 0 0 1 35.5 29H15.5Z" fill="currentColor"/>
+        <path class="mark-accent" d="M35.5 29A14 14 0 0 1 35.5 57H15.5V41.5Z"/>
+      </svg>
+    </div>
+
+    <h1>Same inputs, same physics.<br/><em>On every platform, every replay.</em></h1>
+
+    <p class="alma-sub">
+      A pure-Rust 2D and 3D game physics engine with built-in characters, vehicles, ragdolls, and cloth. Identical simulation across Windows, macOS, ARM, and Web—no frame hitches, no desyncs, instant rewind.
+    </p>
+
+    <nav class="alma-actions" aria-label="Explore Baryx">
+      <a class="alma-btn alma-btn-primary" href="/baryx/getting-started/installation/">Get Started →</a>
+      <a class="alma-btn" href="/baryx/showcase/playground/">Live WASM Playground</a>
+      <a class="alma-btn" href="/baryx/showcase/replayer/">Replay Debugger</a>
+      <a class="alma-btn" href="/baryx/api/baryx/">API Reference ↗</a>
     </nav>
-  </div>
-  <Playground mini />
-</div>
-<div class="features">
-  <a href="/baryx/simulation/worlds-and-stepping/"><span class="feature-id">01 / Simulate</span><strong>One fixed tick</strong>Follow a body from creation through TGS Soft contact solving to a render transform.</a>
-  <a href="/baryx/extensions/character-virtual/"><span class="feature-id">02 / Control</span><strong>From stairs to suspension</strong>Give a character a moving floor, tune a tire, or drive a ragdoll toward a pose.</a>
-  <a href="/baryx/determinism/rollback-snapshots/"><span class="feature-id">03 / Rewind</span><strong>Replay late inputs</strong>Share cold state across snapshots and compare the same tick after a correction.</a>
+
+    <p class="alma-meta">x86_64 · ARM64 · WASM32 · 13 no_std crates · MIT / Apache-2.0</p>
+
+    <div class="alma-stage">
+      <Playground mini />
+    </div>
+  </section>
+
+  <section class="alma-section">
+    <div class="alma-head">
+      <div>
+        <span class="alma-eyebrow">Deterministic Core</span>
+        <h2 class="alma-h2">Built for lockstep.<br/><em>Tuned for throughput.</em></h2>
+      </div>
+      <p class="alma-lead">
+        Every contact, joint, and broadphase query runs on <code>verim</code> bit-exact math—zero FMA drift, zero platform libm surprises, and zero steady-state heap allocations.
+      </p>
+    </div>
+
+    <div class="alma-group">
+      <div class="alma-points">
+        <a class="alma-point" href="/baryx/determinism/cross-isa-determinism/">
+          <h3><span class="alma-point-tag">01</span> Identical across x86, ARM &amp; Web</h3>
+          <p>Bit-exact 256-bit BLAKE3 state digests across Scalar, SSE2, AVX2 (W8), NEON, Wasm128, and 1–16 worker threads—no hidden cross-platform desyncs.</p>
+        </a>
+        <a class="alma-point" href="/baryx/simulation/worlds-and-stepping/">
+          <h3><span class="alma-point-tag">02</span> Rock-solid stacks &amp; fast meshes</h3>
+          <p>Substepped 8-wide SIMD TGS Soft contact and joint solvers, quantized 4-wide QBVH4 triangle meshes, dual-layer broadphase, and swept CCD.</p>
+        </a>
+        <a class="alma-point" href="/baryx/determinism/rollback-snapshots/">
+          <h3><span class="alma-point-tag">03</span> Instant rollback without frame hitches</h3>
+          <p>Snapshot, rewind, and sync multiplayer state via <code>BARYXWLD</code> and compact <code>BARYXDLT</code> deltas—zero heap allocations in steady-state stepping.</p>
+        </a>
+        <a class="alma-point" href="/baryx/showcase/replayer/">
+          <h3><span class="alma-point-tag">04</span> Pinpoint desyncs to the exact frame</h3>
+          <p>Diff dual-peer <code>BARYXREC</code> recordings down to the exact body and single floating-point bit (1 ULP), or attach the live WebSocket inspector.</p>
+        </a>
+      </div>
+    </div>
+  </section>
+
+  <section class="alma-section">
+    <div class="alma-head alma-head-single">
+      <div>
+        <span class="alma-eyebrow">Gameplay Extensions</span>
+        <h2 class="alma-h2">Not just rigid boxes.<br/><em>A complete gameplay runtime.</em></h2>
+      </div>
+    </div>
+
+    <div class="alma-cards">
+      <a class="alma-card" href="/baryx/extensions/character-virtual/">
+        <span class="alma-icon" data-tone="amber" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.5"/><path d="M12 8.5v7m-4-4.5 4 1.5 4-1.5M9 21l3-5.5 3 5.5"/></svg>
+        </span>
+        <h3>Virtual Character 2D &amp; 3D</h3>
+        <p>Stair stepping, slope limits, moving platforms, ghost-edge removal, ledge mantling, swimming buoyancy, and peer knockback.</p>
+        <div class="alma-chips">
+          <span class="alma-chip">baryx-character</span>
+          <span class="alma-chip">2D &amp; 3D</span>
+        </div>
+      </a>
+
+      <a class="alma-card" href="/baryx/extensions/vehicle/">
+        <span class="alma-icon" data-tone="mint" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><rect x="3" y="9" width="18" height="6" rx="2"/><circle cx="7.5" cy="16.5" r="2.5"/><circle cx="16.5" cy="16.5" r="2.5"/><path d="M6 9 8.5 5h7L18 9"/></svg>
+        </span>
+        <h3>Vehicles, Moto &amp; Tracked</h3>
+        <p>Ackermann steering, Pacejka tire curves, ABS/TCS/ESC hooks, leaning motorcycles, and dual-bank pivot-turning tracked vehicles.</p>
+        <div class="alma-chips">
+          <span class="alma-chip">baryx-vehicle</span>
+          <span class="alma-chip">Pacejka</span>
+        </div>
+      </a>
+
+      <a class="alma-card" href="/baryx/extensions/ragdoll/">
+        <span class="alma-icon" data-tone="violet" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="4.5" r="2"/><path d="M12 6.5v6m0-4-5 2m5-2 5 2m-5 2-3.5 7m3.5-7 3.5 7"/></svg>
+        </span>
+        <h3>Active Ragdoll &amp; Articulations</h3>
+        <p>Featherstone reduced-coordinate joint trees, RNEA gravity compensation, multibody IK, closed-loop grips, and runtime limb detach.</p>
+        <div class="alma-chips">
+          <span class="alma-chip">baryx-ragdoll</span>
+          <span class="alma-chip">Featherstone</span>
+        </div>
+      </a>
+
+      <a class="alma-card" href="/baryx/extensions/softbody/">
+        <span class="alma-icon" data-tone="sakura" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M4 6c4 2 8-2 16 0v12c-8-2-12 2-16 0V6Z"/><path d="M9 6.5v11.5M15 6.2v11.5"/></svg>
+        </span>
+        <h3>SoftBody, Cosserat Hair &amp; VRM</h3>
+        <p>Anisotropic multi-layer cloth, Neo-Hookean FEM tetrahedra, Cosserat elastic hair rods in SE(3) local space, and vortex wind zones.</p>
+        <div class="alma-chips">
+          <span class="alma-chip">baryx-softbody</span>
+          <span class="alma-chip">VRM</span>
+        </div>
+      </a>
+
+      <a class="alma-card" href="/baryx/simulation/buoyancy-and-destruction/">
+        <span class="alma-icon" data-tone="cyan" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M3 16c2-1.5 4-1.5 6 0s4 1.5 6 0 4-1.5 6 0"/><path d="M12 4v7m-4-3 4 3 4-3"/></svg>
+        </span>
+        <h3>Areas, Cables &amp; Destruction</h3>
+        <p>Zero-G and planetary <code>PhysicsAreaSystem3d</code>, inextensible obstacle-wrapping <code>Cable3d</code> winches, buoyancy, fracture, and <code>baryx-vhacd</code>.</p>
+        <div class="alma-chips">
+          <span class="alma-chip">Cable3d</span>
+          <span class="alma-chip">Areas</span>
+          <span class="alma-chip">VHACD</span>
+        </div>
+      </a>
+
+      <a class="alma-card" href="/baryx/determinism/large-worlds/">
+        <span class="alma-icon" data-tone="indigo" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18"/></svg>
+        </span>
+        <h3>Large Worlds &amp; f64 Precision</h3>
+        <p>Double-precision <code>World2dF64</code> / <code>World3dF64</code> at 50 km, atomic <code>shift_origin</code> rebasing, async chunk streaming, and custom schedulers.</p>
+        <div class="alma-chips">
+          <span class="alma-chip">f64-world</span>
+          <span class="alma-chip">Streaming</span>
+        </div>
+      </a>
+    </div>
+  </section>
+
+  <section class="alma-section alma-section-last">
+    <div class="alma-head alma-head-single">
+      <div>
+        <span class="alma-eyebrow">Interactive Lab &amp; Stress Tests</span>
+        <h2 class="alma-h2">Run it live in WebAssembly.<br/><em>Measure every millisecond.</em></h2>
+      </div>
+    </div>
+
+    <div class="alma-group">
+      <div class="alma-rows">
+        <div class="alma-row">
+          <div class="alma-row-main">
+            <span class="alma-row-icon" data-tone="amber">180+</span>
+            <div class="alma-row-title">
+              <strong>3D Stress Test: Citadel &amp; Shockwaves</strong>
+              <span>180 to 360 dynamic bodies live in WASM with real-time step timing and radial blasts</span>
+            </div>
+          </div>
+          <div class="alma-row-actions">
+            <a class="alma-row-btn" href="/baryx/showcase/playground/?scene=stress-citadel">Launch <span class="meta">60 Hz</span></a>
+          </div>
+        </div>
+
+        <div class="alma-row">
+          <div class="alma-row-main">
+            <span class="alma-row-icon" data-tone="sakura">VRM</span>
+            <div class="alma-row-title">
+              <strong>Anime Hair &amp; Skirt (CC0 VRM)</strong>
+              <span>15 Cosserat hair chains and 6 coupled skirt panels driven live by Baryx WASM</span>
+            </div>
+          </div>
+          <div class="alma-row-actions">
+            <a class="alma-row-btn" href="/baryx/showcase/playground/?scene=anime-cloth">Launch <span class="meta">WebGL</span></a>
+          </div>
+        </div>
+
+        <div class="alma-row">
+          <div class="alma-row-main">
+            <span class="alma-row-icon" data-tone="violet">0-G</span>
+            <div class="alma-row-title">
+              <strong>Physics Areas &amp; Cable Winch</strong>
+              <span>Planetary point-gravity orbits and 500:1 mass-ratio obstacle-wrapping cables</span>
+            </div>
+          </div>
+          <div class="alma-row-actions">
+            <a class="alma-row-btn" href="/baryx/showcase/playground/?scene=gravity-areas">Areas <span class="meta">3D</span></a>
+            <a class="alma-row-btn" href="/baryx/showcase/playground/?scene=cable-crane">Cable <span class="meta">3D</span></a>
+          </div>
+        </div>
+
+        <div class="alma-row">
+          <div class="alma-row-main">
+            <span class="alma-row-icon" data-tone="mint">VEH</span>
+            <div class="alma-row-title">
+              <strong>Wheeled &amp; Tracked Vehicles</strong>
+              <span>Closed-loop speed-bump suspension, Ackermann steering, and 8-roadwheel ramp climb</span>
+            </div>
+          </div>
+          <div class="alma-row-actions">
+            <a class="alma-row-btn" href="/baryx/showcase/playground/?scene=vehicle">Car <span class="meta">3D</span></a>
+            <a class="alma-row-btn" href="/baryx/showcase/playground/?scene=tracked-ramp">Tracked <span class="meta">3D</span></a>
+            <a class="alma-row-btn" href="/baryx/showcase/playground/?scene=wheel-car-2d">Buggy <span class="meta">2D</span></a>
+          </div>
+        </div>
+
+        <div class="alma-row">
+          <div class="alma-row-main">
+            <span class="alma-row-icon" data-tone="cyan">BENCH</span>
+            <div class="alma-row-title">
+              <strong>7-Engine Benchmarks &amp; 25 Rust Examples</strong>
+              <span>Stability-gated timings against Box3D, Jolt, PhysX, Rapier, and Box2D</span>
+            </div>
+          </div>
+          <div class="alma-row-actions">
+            <a class="alma-row-btn" href="/baryx/benchmarks/overview/">Benchmarks <span class="meta">7 engines</span></a>
+            <a class="alma-row-btn" href="/baryx/showcase/examples/">Examples <span class="meta">25 rs</span></a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="alma-footer">
+    <div class="alma-footer-links">
+      <a href="/baryx/getting-started/installation/">Docs</a>
+      <a href="/baryx/showcase/playground/">Playground</a>
+      <a href="/baryx/showcase/replayer/">Replayer</a>
+      <a href="/baryx/benchmarks/overview/">Benchmarks</a>
+      <a href="/baryx/showcase/examples/">Examples</a>
+      <a href="/baryx/showcase/ecosystem/">Ecosystem</a>
+      <a href="/baryx/api/baryx/">API</a>
+      <a href="https://github.com/Latias94/baryx">GitHub</a>
+    </div>
+    <span>Baryx · Deterministic 2D/3D Rust Physics · MIT / Apache-2.0</span>
+  </footer>
 </div>

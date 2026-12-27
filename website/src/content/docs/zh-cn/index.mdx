@@ -1,25 +1,254 @@
 ---
 title: Baryx
-description: 用 Rust 构建确定性 2D 与 3D 物理模拟，并在浏览器中即时回溯与重放。
+description: 为真实游戏打造的纯 Rust 2D/3D 确定性物理引擎——跨平台不失步、不卡顿，内置角色、载具、布娃娃与软体布料。
 template: splash
 ---
 import Playground from '../../../components/Playground.astro';
 
-<div class="splash">
-  <div>
-    <p class="kicker">Baryx / Rust 物理引擎</p>
-    <h1>相同输入。<br/><em>相同物理。</em></h1>
-    <p class="intro">用 Rust 构建 2D 或 3D 物理世界。跨 CPU 架构推进模拟、回溯碰撞过程，并通过 BLAKE3 摘要校验每一次重放。</p>
-    <nav class="actions" aria-label="探索 Baryx">
-      <a href="/baryx/zh-cn/getting-started/installation/">快速开始 →</a>
-      <a href="/baryx/zh-cn/showcase/playground/">体验在线 WASM 演练场</a>
-      <a href="/baryx/api/baryx/">API 文档 ↗</a>
+<div class="alma-page">
+  <section class="alma-hero">
+    <a class="alma-pill" href="/baryx/zh-cn/showcase/playground/">
+      <span class="alma-pill-badge">WASM</span>
+      <span>18 个浏览器实时 2D/3D 物理与压测演练场 →</span>
+    </a>
+
+    <div class="alma-mark" aria-hidden="true">
+      <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <path d="M15.5 7H35.5A11 11 0 0 1 35.5 29H15.5Z" fill="currentColor"/>
+        <path class="mark-accent" d="M35.5 29A14 14 0 0 1 35.5 57H15.5V41.5Z"/>
+      </svg>
+    </div>
+
+    <h1>相同输入，相同物理。<br/><em>无论哪台设备，永远不失步。</em></h1>
+
+    <p class="alma-sub">
+      为真实游戏打造的纯 Rust 2D/3D 物理引擎。内置角色、载具、布娃娃与软体布料，在 Windows、macOS、ARM 与浏览器上跑出完全一致的结果——无帧率卡顿、无跨端漂移、随时可回放。
+    </p>
+
+    <nav class="alma-actions" aria-label="探索 Baryx">
+      <a class="alma-btn alma-btn-primary" href="/baryx/zh-cn/getting-started/installation/">快速开始 →</a>
+      <a class="alma-btn" href="/baryx/zh-cn/showcase/playground/">在线 WASM 演练场</a>
+      <a class="alma-btn" href="/baryx/zh-cn/showcase/replayer/">回放调试器</a>
+      <a class="alma-btn" href="/baryx/api/baryx/">API 文档 ↗</a>
     </nav>
-  </div>
-  <Playground mini />
-</div>
-<div class="features">
-  <a href="/baryx/zh-cn/simulation/worlds-and-stepping/"><span class="feature-id">01 / 模拟</span><strong>单一固定步长</strong>追踪刚体从创建、TGS Soft 接触求解到渲染变换的完整流程。</a>
-  <a href="/baryx/zh-cn/extensions/character-virtual/"><span class="feature-id">02 / 控制</span><strong>从阶梯到悬挂</strong>为角色提供移动平台，调校车辆轮胎，或驱动布娃娃趋向目标姿态。</a>
-  <a href="/baryx/zh-cn/determinism/rollback-snapshots/"><span class="feature-id">03 / 回溯</span><strong>重放延迟输入</strong>在快照间共享冷状态，并在纠偏后比对同一物理帧的状态。</a>
+
+    <p class="alma-meta">x86_64 · ARM64 · WASM32 · 13 个 no_std crate · MIT / Apache-2.0</p>
+
+    <div class="alma-stage">
+      <Playground mini />
+    </div>
+  </section>
+
+  <section class="alma-section">
+    <div class="alma-head">
+      <div>
+        <span class="alma-eyebrow">确定性内核</span>
+        <h2 class="alma-h2">为帧同步而生，<br/><em>同样为高吞吐打磨。</em></h2>
+      </div>
+      <p class="alma-lead">
+        所有接触、关节与空间查询都建立在 <code>verim</code> 位级一致数学内核之上——无 FMA 漂移、无平台 libm 差异、稳态零堆分配。
+      </p>
+    </div>
+
+    <div class="alma-group">
+      <div class="alma-points">
+        <a class="alma-point" href="/baryx/zh-cn/determinism/cross-isa-determinism/">
+          <h3><span class="alma-point-tag">01</span> 跨平台与多线程零失步</h3>
+          <p>在 x86 (SSE2/AVX2)、ARM (NEON)、WebAssembly 与 1–16 线程间产出完全一致的 256 位 BLAKE3 状态摘要，联机帧同步告别漂移。</p>
+        </a>
+        <a class="alma-point" href="/baryx/zh-cn/simulation/worlds-and-stepping/">
+          <h3><span class="alma-point-tag">02</span> 稳固堆叠与高速网格碰撞</h3>
+          <p>8 宽 SIMD 子步 TGS Soft 接触与关节求解、量化 4 宽 QBVH4 三角网格、静动态双层宽相隔离与解析扫掠 CCD。</p>
+        </a>
+        <a class="alma-point" href="/baryx/zh-cn/determinism/rollback-snapshots/">
+          <h3><span class="alma-point-tag">03</span> 不卡顿的快照回滚与网络同步</h3>
+          <p>运行期稳态零堆分配，支持毫秒级快照回滚、<code>BARYXWLD</code> v1 持久化与紧凑 <code>BARYXDLT</code> 增量包，轻松支撑帧同步与回放。</p>
+        </a>
+        <a class="alma-point" href="/baryx/zh-cn/showcase/replayer/">
+          <h3><span class="alma-point-tag">04</span> 把联机分歧定位到具体那一帧</h3>
+          <p>双端 <code>BARYXREC</code> 录制对比可将分歧精确到具体刚体乃至 1 ULP 浮点比特，也支持通过 WebSocket 直连本地服务实时调试。</p>
+        </a>
+      </div>
+    </div>
+  </section>
+
+  <section class="alma-section">
+    <div class="alma-head alma-head-single">
+      <div>
+        <span class="alma-eyebrow">玩法运行时扩展</span>
+        <h2 class="alma-h2">不止刚体碰撞，<br/><em>一套完整的游戏物理底座。</em></h2>
+      </div>
+    </div>
+
+    <div class="alma-cards">
+      <a class="alma-card" href="/baryx/zh-cn/extensions/character-virtual/">
+        <span class="alma-icon" data-tone="amber" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.5"/><path d="M12 8.5v7m-4-4.5 4 1.5 4-1.5M9 21l3-5.5 3 5.5"/></svg>
+        </span>
+        <h3>2D / 3D 虚拟角色</h3>
+        <p>台阶攀爬、坡度约束、移动平台跟随、幽灵边消除、攀缘探测、游泳浮力与双向击退。</p>
+        <div class="alma-chips">
+          <span class="alma-chip">baryx-character</span>
+          <span class="alma-chip">2D &amp; 3D</span>
+        </div>
+      </a>
+
+      <a class="alma-card" href="/baryx/zh-cn/extensions/vehicle/">
+        <span class="alma-icon" data-tone="mint" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><rect x="3" y="9" width="18" height="6" rx="2"/><circle cx="7.5" cy="16.5" r="2.5"/><circle cx="16.5" cy="16.5" r="2.5"/><path d="M6 9 8.5 5h7L18 9"/></svg>
+        </span>
+        <h3>四轮车、摩托与履带车</h3>
+        <p>阿克曼转向、Pacejka 魔术轮胎曲线、ABS/TCS/ESC 钩子、过弯压弯摩托与双侧履带原地转向。</p>
+        <div class="alma-chips">
+          <span class="alma-chip">baryx-vehicle</span>
+          <span class="alma-chip">Pacejka</span>
+        </div>
+      </a>
+
+      <a class="alma-card" href="/baryx/zh-cn/extensions/ragdoll/">
+        <span class="alma-icon" data-tone="violet" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="4.5" r="2"/><path d="M12 6.5v6m0-4-5 2m5-2 5 2m-5 2-3.5 7m3.5-7 3.5 7"/></svg>
+        </span>
+        <h3>主动布娃娃与关节树</h3>
+        <p>Featherstone 约化坐标树、RNEA 重力补偿、多体 IK、双闭环握持约束与运行时断肢。</p>
+        <div class="alma-chips">
+          <span class="alma-chip">baryx-ragdoll</span>
+          <span class="alma-chip">Featherstone</span>
+        </div>
+      </a>
+
+      <a class="alma-card" href="/baryx/zh-cn/extensions/softbody/">
+        <span class="alma-icon" data-tone="sakura" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M4 6c4 2 8-2 16 0v12c-8-2-12 2-16 0V6Z"/><path d="M9 6.5v11.5M15 6.2v11.5"/></svg>
+        </span>
+        <h3>软体布料、发丝与 VRM</h3>
+        <p>各向异性多层百褶裙、Neo-Hookean 四面体 FEM、SE(3) 局部空间 Cosserat 弹性发丝与涡旋风场。</p>
+        <div class="alma-chips">
+          <span class="alma-chip">baryx-softbody</span>
+          <span class="alma-chip">VRM</span>
+        </div>
+      </a>
+
+      <a class="alma-card" href="/baryx/zh-cn/simulation/buoyancy-and-destruction/">
+        <span class="alma-icon" data-tone="cyan" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M3 16c2-1.5 4-1.5 6 0s4 1.5 6 0 4-1.5 6 0"/><path d="M12 4v7m-4-3 4 3 4-3"/></svg>
+        </span>
+        <h3>物理场域、线缆与破坏</h3>
+        <p>失重/行星引力 <code>PhysicsAreaSystem3d</code>、不可伸长绕障 <code>Cable3d</code> 绞车、阿基米德浮力、实时破碎与 <code>baryx-vhacd</code>。</p>
+        <div class="alma-chips">
+          <span class="alma-chip">Cable3d</span>
+          <span class="alma-chip">Areas</span>
+          <span class="alma-chip">VHACD</span>
+        </div>
+      </a>
+
+      <a class="alma-card" href="/baryx/zh-cn/determinism/large-worlds/">
+        <span class="alma-icon" data-tone="indigo" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18"/></svg>
+        </span>
+        <h3>开放大世界与 f64 高精度</h3>
+        <p>50 公里级 <code>World2dF64</code> / <code>World3dF64</code> 双精度坐标、原子 <code>shift_origin</code>、分块异步流式加载与自定义调度器。</p>
+        <div class="alma-chips">
+          <span class="alma-chip">f64-world</span>
+          <span class="alma-chip">流式分块</span>
+        </div>
+      </a>
+    </div>
+  </section>
+
+  <section class="alma-section alma-section-last">
+    <div class="alma-head alma-head-single">
+      <div>
+        <span class="alma-eyebrow">交互演练场与实时压测</span>
+        <h2 class="alma-h2">在浏览器中直接运行，<br/><em>每一帧毫秒可见。</em></h2>
+      </div>
+    </div>
+
+    <div class="alma-group">
+      <div class="alma-rows">
+        <div class="alma-row">
+          <div class="alma-row-main">
+            <span class="alma-row-icon" data-tone="amber">180+</span>
+            <div class="alma-row-title">
+              <strong>3D 压测：180 刚体堡垒与径向冲击波</strong>
+              <span>WASM 实时解算 180–360 刚体，附带单步毫秒耗时读数与动态波次投放</span>
+            </div>
+          </div>
+          <div class="alma-row-actions">
+            <a class="alma-row-btn" href="/baryx/zh-cn/showcase/playground/?scene=stress-citadel">立即体验 <span class="meta">60 Hz</span></a>
+          </div>
+        </div>
+
+        <div class="alma-row">
+          <div class="alma-row-main">
+            <span class="alma-row-icon" data-tone="sakura">VRM</span>
+            <div class="alma-row-title">
+              <strong>二次元长发与百褶裙 (CC0 VRM)</strong>
+              <span>Baryx WASM 实时驱动 15 条 Cosserat 发丝骨骼与 6 片圆周耦合裙摆</span>
+            </div>
+          </div>
+          <div class="alma-row-actions">
+            <a class="alma-row-btn" href="/baryx/zh-cn/showcase/playground/?scene=anime-cloth">立即体验 <span class="meta">WebGL</span></a>
+          </div>
+        </div>
+
+        <div class="alma-row">
+          <div class="alma-row-main">
+            <span class="alma-row-icon" data-tone="violet">0-G</span>
+            <div class="alma-row-title">
+              <strong>物理场域与绕障线缆绞车</strong>
+              <span>失重上升流、行星点引力核轨道，以及 500:1 质量比不可伸长动态绕障绞车</span>
+            </div>
+          </div>
+          <div class="alma-row-actions">
+            <a class="alma-row-btn" href="/baryx/zh-cn/showcase/playground/?scene=gravity-areas">物理场域 <span class="meta">3D</span></a>
+            <a class="alma-row-btn" href="/baryx/zh-cn/showcase/playground/?scene=cable-crane">绕障绞车 <span class="meta">3D</span></a>
+          </div>
+        </div>
+
+        <div class="alma-row">
+          <div class="alma-row-main">
+            <span class="alma-row-icon" data-tone="mint">VEH</span>
+            <div class="alma-row-title">
+              <strong>四轮悬挂与履带爬坡</strong>
+              <span>闭环减速带往返、阿克曼转向以及 8 负重轮履带车爬坡与原地转向</span>
+            </div>
+          </div>
+          <div class="alma-row-actions">
+            <a class="alma-row-btn" href="/baryx/zh-cn/showcase/playground/?scene=vehicle">四轮车 <span class="meta">3D</span></a>
+            <a class="alma-row-btn" href="/baryx/zh-cn/showcase/playground/?scene=tracked-ramp">履带车 <span class="meta">3D</span></a>
+            <a class="alma-row-btn" href="/baryx/zh-cn/showcase/playground/?scene=wheel-car-2d">赛车 <span class="meta">2D</span></a>
+          </div>
+        </div>
+
+        <div class="alma-row">
+          <div class="alma-row-main">
+            <span class="alma-row-icon" data-tone="cyan">BENCH</span>
+            <div class="alma-row-title">
+              <strong>七引擎基准对比与 25 个 Rust 示例</strong>
+              <span>附带稳定性门禁的实测数据（对比 Box3D、Jolt、PhysX、Rapier 与 Box2D）</span>
+            </div>
+          </div>
+          <div class="alma-row-actions">
+            <a class="alma-row-btn" href="/baryx/zh-cn/benchmarks/overview/">性能基准 <span class="meta">7 引擎</span></a>
+            <a class="alma-row-btn" href="/baryx/zh-cn/showcase/examples/">示例画廊 <span class="meta">25 rs</span></a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="alma-footer">
+    <div class="alma-footer-links">
+      <a href="/baryx/zh-cn/getting-started/installation/">文档</a>
+      <a href="/baryx/zh-cn/showcase/playground/">演练场</a>
+      <a href="/baryx/zh-cn/showcase/replayer/">回放器</a>
+      <a href="/baryx/zh-cn/benchmarks/overview/">基准测试</a>
+      <a href="/baryx/zh-cn/showcase/examples/">示例画廊</a>
+      <a href="/baryx/zh-cn/showcase/ecosystem/">关联生态</a>
+      <a href="/baryx/api/baryx/">API 文档</a>
+      <a href="https://github.com/Latias94/baryx">GitHub</a>
+    </div>
+    <span>Baryx · 确定性 2D/3D Rust 物理引擎 · MIT / Apache-2.0</span>
+  </footer>
 </div>

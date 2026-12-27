@@ -1,6 +1,6 @@
 ---
 title: 在线 WASM 演练场
-description: 在浏览器中探索 14 个 Baryx 物理演示场景，并实时检验快照回滚与确定性。
+description: 在浏览器中探索 18 个 Baryx 物理、玩法扩展与实时压测演示场景，并检验逐比特快照回滚。
 tableOfContents: false
 ---
 import Playground from '../../../../components/Playground.astro';
@@ -48,5 +48,9 @@ import Playground from '../../../../components/Playground.astro';
 | [**体素地形**](?scene=11) | 向立方体、球体与胶囊体 **发射炮弹**；按住 `Shift` 点击阶梯体素可实时挖掘地形，点击 **回滚恢复** 即可让方块原样归位。 |
 | [**二次元长发与百褶裙 (VRM)**](?scene=anime-cloth) | 加载官方 **CC0 1.0** 二次元角色模型（Sendagaya Shino，关闭 VRM 自带 SpringBone），改由 **Baryx `baryx-softbody` WASM** 实时驱动全部 15 条真实发丝骨骼链（Cosserat 弹性杆 + `LocalSpaceConfig3d`）与 6 条耦合百褶裙骨骼链（圆周纬向/剪切约束 + 腿部/骨盆 `LocalCollider3d` 防穿模）及 `WindZone3d` 气旋。支持 **透视（X-Ray）/ 线框（Wire）** 直接透视底层碰撞胶囊与软体骨架，并支持 0-bit BLAKE3 快照回滚。 |
 | [**2D 悬挂赛车**](?scene=wheel-car-2d) | 观看由 `WheelJoint2d` 弹簧阻尼悬挂驱动的 2D 赛车驶过零幽灵边 `Chain2d` 起伏山丘与动态木箱。点击画布任意位置或 **爆炸冲击** 触发径向 `explode` 冲击波，点击 **加速推进** 切换高扭矩驱动。 |
+| [**3D 压测：180 刚体堡垒**](?scene=stress-citadel) | 浏览器 WASM 实时压力测试，包含 180 个咬合堡垒砖块、角楼与中庭杂物。可实时观察 **步时 (ms)** 读数，点击 **投放波次 (+12)** 扩容至 360 个刚体，或点击 **径向引爆** 触发 3D `explode` 冲击波。 |
+| [**3D 物理场域：失重与引力核**](?scene=gravity-areas) | 左侧展示 `PhysicsAreaSystem3d` 失重上升流腔体，右侧展示行星 `PointGravity` 轨道引力核。点击画布可向对应场域投放刚体，点击 **反重力脉冲** 可实时反转引力核。 |
+| [**3D 线缆绞车与绕障拆迁**](?scene=cable-crane) | 200 kg 重球挂接在不可伸长解析 `Cable3d` 线缆上，摆动过程中动态绕过上方横梁并撞碎木箱塔（500:1 质量比）。点击 **收缆提升 / 放缆下摆** 可实时操控绞车。 |
+| [**3D 履带车爬坡与转向**](?scene=tracked-ramp) | 观察 2.8 吨 8 负重轮 `TrackedVehicleController3d` 往返攀爬双坡道桥梁；点击 **原地转向** 即可通过反向履带差速原地旋转。 |
 
-浏览器端在本地以固定 60 Hz 步长运行模拟，并在帧率偏低时限制单帧追赶步数。演练场为每个场景设定 160 个刚体上限。点击 **重置** 会清空已存快照并将相机重置回初始视角。
+浏览器端采用硬件 WebGL 24-bit 深度缓冲渲染并以固定 60 Hz 本地推进模拟，在帧率偏低时自动限制单帧追赶步数。点击 **重置** 会清空已存快照并将相机重置回初始视角。

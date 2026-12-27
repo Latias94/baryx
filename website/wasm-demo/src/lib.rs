@@ -98,15 +98,43 @@ impl Demo {
                     }
                     w.actor.encode_deterministic(&mut h);
                     h.finalize()
-                } else if let Some(a) = &s.anime {
-                    let mut h = CanonicalHasher::new("baryx.playground.anime.v1");
+                } else if s.vehicle.is_some() {
+                    let mut h = CanonicalHasher::new("baryx.playground.vehicle.v1");
                     for chunk in world.as_chunks::<4>().0 {
                         h.push_u32(u32::from_le_bytes(*chunk));
                     }
-                    h.push_u32(u32::from(a.spin_gust));
-                    h.push_u32(a.gust_ticks);
-                    h.push_u32(a.spin_angle.to_bits());
-                    h.push_u32(a.wind_tick);
+                    h.push_u32(u32::from(s.vehicle_phase));
+                    h.push_u32(u32::from(s.vehicle_brake_ticks));
+                    h.finalize()
+                } else if let Some(a) = &s.areas {
+                    let mut h = CanonicalHasher::new("baryx.playground.areas.v1");
+                    for chunk in world.as_chunks::<4>().0 {
+                        h.push_u32(u32::from_le_bytes(*chunk));
+                    }
+                    h.push_u32(u32::from(a.inverted));
+                    h.finalize()
+                } else if let Some(c) = &s.cable {
+                    let mut h = CanonicalHasher::new("baryx.playground.cable.v1");
+                    for chunk in world.as_chunks::<4>().0 {
+                        h.push_u32(u32::from_le_bytes(*chunk));
+                    }
+                    h.push_u32(u32::from(c.reel_in));
+                    h.finalize()
+                } else if let Some(t) = &s.tracked {
+                    let mut h = CanonicalHasher::new("baryx.playground.tracked.v1");
+                    for chunk in world.as_chunks::<4>().0 {
+                        h.push_u32(u32::from_le_bytes(*chunk));
+                    }
+                    h.push_u32(if t.dir > 0 { 1 } else { 0 });
+                    h.push_u32(u32::from(t.pivot));
+                    h.push_u32(u32::from(t.brake_ticks));
+                    h.finalize()
+                } else if s.scene == 14 {
+                    let mut h = CanonicalHasher::new("baryx.playground.stress.v1");
+                    for chunk in world.as_chunks::<4>().0 {
+                        h.push_u32(u32::from_le_bytes(*chunk));
+                    }
+                    h.push_u32(s.stress_wave_seq);
                     h.finalize()
                 } else {
                     world
@@ -132,7 +160,7 @@ fn edit(f: impl FnOnce(&mut Demo) -> Res) -> u32 {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn init_scene(id: u32) -> u32 {
-    if id > 13 {
+    if id > 17 {
         return 0;
     }
     let scene = if id == 2 {
@@ -195,7 +223,8 @@ fn interact_inner(d: &mut Demo, x: f32, y: f32, dig: bool) -> Res {
     if dig && d.id != 11 {
         return Err(PhysicsError::InvalidParameter);
     }
-    if !dig && d.id != 12 && d.id != 13 && d.count() >= 160 {
+    let body_cap = if d.id == 14 { 360 } else { 160 };
+    if !dig && d.id != 12 && d.id != 13 && d.id != 16 && d.count() >= body_cap {
         return Err(PhysicsError::CapacityExceeded);
     }
     let [yaw, pitch, dist] = d.camera;
@@ -212,7 +241,8 @@ fn interact_inner(d: &mut Demo, x: f32, y: f32, dig: bool) -> Res {
             let (sp, cp) = sin_cos(pitch);
             let dir = Vec3::new(-sy * cp, -sp, -cy * cp);
             let center = [
-                4., 10., 0., 1.5, 1., 2.3, 1.0, 2.2, 2.4, 0., 2.2, 1., 0.96, 1.1,
+                4., 10., 0., 1.5, 1., 2.3, 1.0, 2.2, 2.4, 0., 2.2, 1., 0.96, 1.1, 2.8, 3.0, 3.0,
+                1.2,
             ][d.id as usize];
             let target = Vec3::Y * center
                 + (Vec3::new(cy, 0., -sy) * x + Vec3::new(-sy * sp, cp, -cy * sp) * y) * dist;
@@ -220,16 +250,16 @@ fn interact_inner(d: &mut Demo, x: f32, y: f32, dig: bool) -> Res {
             let ray = target - eye;
             if dig {
                 s.excavate(eye, ray.normalize_or_zero())
-            } else if (8..=10).contains(&d.id) {
+            } else if (8..=10).contains(&d.id) || d.id == 14 || d.id == 15 {
                 // Intersect the perspective ray with the horizontal drop surface.
                 let hit = if ray.y < -0.001 && eye.y > center {
                     eye + ray * ((center - eye.y) / ray.y)
                 } else {
                     target
                 };
-                s.launch(hit, dir)
+                s.launch(hit, dir, d.tick)
             } else {
-                s.launch(Vec3::new(target.x, max_f32(target.y, 0.6), target.z), dir)
+                s.launch(Vec3::new(target.x, max_f32(target.y, 0.6), target.z), dir, d.tick)
             }
         }
     }
@@ -237,7 +267,7 @@ fn interact_inner(d: &mut Demo, x: f32, y: f32, dig: bool) -> Res {
 #[unsafe(no_mangle)]
 pub extern "C" fn toggle_pose() -> u32 {
     edit(|d| match &mut d.scene {
-        Scene::Space(s) => s.toggle(),
+        Scene::Space(s) => s.toggle(d.tick),
         Scene::Car2d(c) => c.toggle_boost(),
         _ => Ok(()),
     })
@@ -310,6 +340,7 @@ pub(crate) fn decode_debug_flags(flags: u32, is_2d: bool) -> DebugDrawFlags {
         articulations: flags & 256 != 0,
         color_mode,
         shape_mode,
+        ..Default::default()
     }
 }
 
@@ -433,7 +464,6 @@ pub extern "C" fn get_cloth_vertex_coord(index: u32, axis: u32) -> f32 {
         Scene::Space(s) => s
             .cloth
             .as_mut()
-            .or_else(|| s.anime.as_mut().map(|a| &mut a.skirt))
             .and_then(|cloth| cloth.particle_positions().get(index as usize))
             .map_or(f32::NAN, |p| match axis {
                 0 => p.x,
@@ -561,27 +591,6 @@ fn sample_telemetry(d: &mut Demo) -> TelemetrySnapshot {
                     }
                 }
             }
-            if let Some(anime) = &mut s.anime {
-                for ctrl in [&mut anime.skirt, &mut anime.ribbon, &mut anime.hair] {
-                    for &p in ctrl.particle_positions() {
-                        if !p.is_finite() {
-                            nonfinite += 1;
-                        } else {
-                            min_y = verim::math::min_f32(min_y, p.y);
-                            max_y = max_f32(max_y, p.y);
-                            let r_xz = verim::math::sqrt_f32(p.x * p.x + p.z * p.z);
-                            max_radius = max_f32(max_radius, r_xz);
-                        }
-                    }
-                    for &v in ctrl.particle_velocities() {
-                        if !v.is_finite() {
-                            nonfinite += 1;
-                        } else {
-                            max_lin_speed = max_f32(max_lin_speed, v.length());
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -651,7 +660,7 @@ mod tests {
         let saved = digest(s);
         s.capture();
         let run = |s: &mut Space| {
-            s.launch(Vec3::Y, Vec3::new(0., -0.5, -0.866)).unwrap();
+            s.launch(Vec3::Y, Vec3::new(0., -0.5, -0.866), tick).unwrap();
             let mut events = Vec::new();
             for t in tick..tick + steps {
                 s.step(t).unwrap();
@@ -852,7 +861,7 @@ mod tests {
         assert!(max_y > 7.5, "9-row pyramid collapsed: max_y={max_y}");
 
         // Launch cannonball and verify impact + finite state.
-        space.launch(Vec3::new(0.0, 3.0, 0.0), -Vec3::Z).unwrap();
+        space.launch(Vec3::new(0.0, 3.0, 0.0), -Vec3::Z, 240).unwrap();
         for t in 240..420 {
             space.step(t).unwrap();
         }
@@ -874,7 +883,7 @@ mod tests {
         let (sy, cy) = sin_cos(0.48);
         let (sp, cp) = sin_cos(0.29);
         let dir = Vec3::new(-sy * cp, -sp, -cy * cp);
-        space.launch(Vec3::Y * 4., dir).unwrap();
+        space.launch(Vec3::Y * 4., dir, 240).unwrap();
         let mut bodies = Vec::new();
         space.world.visit_bodies(|id, pose| {
             if space.world.body_type(id) == Some(BodyType::Dynamic) {
@@ -1017,6 +1026,20 @@ mod tests {
                 p.y > -0.2,
                 "character fell through floor at tick {t}: {p:?}"
             );
+            // Verify the physical capsule bottom (p.y - 0.8) never embeds into the step directly
+            // beneath its center (x in [-4, 2]).
+            if p.x >= -3.8 && p.x <= 1.8 {
+                let step_idx = ((p.x + 4.0) as i32).clamp(0, 5) as f32;
+                let step_top = (step_idx + 1.0) * 0.2;
+                let foot_y = p.y - 0.8;
+                assert!(
+                    foot_y >= step_top - 0.04,
+                    "character embedded in stair at tick {t}: x={:.3} foot_y={:.3} step_top={:.3}",
+                    p.x,
+                    foot_y,
+                    step_top
+                );
+            }
             max_x = max_f32(max_x, p.x);
             max_y = max_f32(max_y, p.y);
         }
@@ -1039,7 +1062,7 @@ mod tests {
         }
         assert_all_3d_finite(&space);
         assert!(!space.active());
-        space.toggle().unwrap();
+        space.toggle(150).unwrap();
         assert!(space.active());
         for t in 150..330 {
             space.step(t).unwrap();
@@ -1064,7 +1087,7 @@ mod tests {
         space.world.capture_snapshot(&mut space.snapshot);
         let run_launch = |space: &mut Space| -> (Vec3, [u8; 32]) {
             let before = space.world.body_count();
-            space.launch(Vec3::new(0.0, 2.3, 0.0), -Vec3::Z).unwrap();
+            space.launch(Vec3::new(0.0, 2.3, 0.0), -Vec3::Z, 30).unwrap();
             assert_eq!(space.world.body_count(), before + 1);
             let mut ball_id = None;
             space.world.visit_bodies(|id, _| {
@@ -1105,23 +1128,41 @@ mod tests {
     fn playground_scene_6_vehicle_crosses_speed_bumps_upright() {
         let mut space = Space::new(6).unwrap();
         let chassis = space.vehicle.as_ref().unwrap().chassis();
+        let mut min_z = f32::INFINITY;
         let mut max_z = f32::NEG_INFINITY;
-        for t in 0..440 {
+        let mut max_abs_x = 0.0_f32;
+        let mut prev_phase = space.vehicle_phase;
+        let mut reversals = 0u32;
+        // 3,600 ticks (60 simulated seconds): verify the closed-loop shuttle stays centered on
+        // the deck across many forward & reverse speed-bump crossings without drifting off.
+        for t in 0..3600u32 {
             space.step(t).unwrap();
             let pose = space.world.body_transform(chassis).unwrap();
             assert!(pose.p.is_finite() && pose.q.is_finite());
             let up_y = pose.q.rotate(Vec3::Y).y;
             assert!(up_y > 0.7, "vehicle flipped at tick {t}: up_y={up_y}");
             assert!(
-                pose.p.y > 0.2,
-                "vehicle sunk through road at tick {t}: {pose:?}"
+                pose.p.y > 0.25 && pose.p.y < 2.2,
+                "vehicle left road height at tick {t}: {pose:?}"
             );
+            assert!(
+                verim::math::abs_f32(pose.p.x) < 2.5 && verim::math::abs_f32(pose.p.z) < 8.5,
+                "vehicle drifted toward platform edge at tick {t}: {pose:?}"
+            );
+            min_z = verim::math::min_f32(min_z, pose.p.z);
             max_z = max_f32(max_z, pose.p.z);
+            max_abs_x = max_f32(max_abs_x, verim::math::abs_f32(pose.p.x));
+            if space.vehicle_phase != prev_phase
+                && (space.vehicle_phase == 2 || space.vehicle_phase == 4)
+            {
+                reversals += 1;
+            }
+            prev_phase = space.vehicle_phase;
         }
         assert_all_3d_finite(&space);
         assert!(
-            max_z > 0.5,
-            "vehicle failed to drive over speed bumps: max_z={max_z}"
+            max_z >= 4.2 && min_z <= -4.2 && reversals >= 6,
+            "vehicle failed closed-loop shuttle: min_z={min_z:.2} max_z={max_z:.2} reversals={reversals} max_abs_x={max_abs_x:.2}"
         );
     }
 
@@ -1195,6 +1236,8 @@ mod tests {
                 DebugDrawFlags {
                     color_mode: expected_mode,
                     shape_mode: DebugShapeMode::Wireframe,
+                    streaming_chunks: false,
+                    surface_motion: false,
                     ..DebugDrawFlags::ALL
                 }
             );
@@ -1389,7 +1432,11 @@ mod tests {
         );
         assert!(!decode_debug_flags(VIEW_SOLID | HIDE_BODIES, false).bodies);
 
-        for id in 0..=13u32 {
+        for id in 0..=17u32 {
+            if id == 12 {
+                // Scene 12 is pure VRM via vrm_bridge.rs (no legacy geometric fallback doll).
+                continue;
+            }
             assert_eq!(init_scene(id), 1, "failed to init scene {id}");
             for _ in 0..10 {
                 assert_eq!(step_scene(), 1, "scene {id} failed step");
@@ -1423,7 +1470,7 @@ mod tests {
                         assert_eq!(f32::from_bits(tri[8]), 0.0);
                     }
                 }
-                if id == 8 || id == 12 {
+                if id == 8 {
                     assert!(
                         d.geometry.tris.iter().any(|t| t[10] & 8 != 0),
                         "scene {id} cloth missing double-sided triangles"
@@ -1446,9 +1493,11 @@ mod tests {
             );
             assert!(line_count() > 0, "scene {id} X-Ray missing wireframe lines");
 
-            // Hide bodies: removes all body/virtual/cloth/water/terrain triangles.
+            // Hide bodies: removes all body/virtual/cloth/water/terrain triangles (except scene 15 area overlay).
             render_debug(VIEW_SOLID | HIDE_BODIES, 0.35, 0.22, 15.0);
-            assert_eq!(tri_count(), 0, "scene {id} hide_bodies still emitted tris");
+            if id != 15 {
+                assert_eq!(tri_count(), 0, "scene {id} hide_bodies still emitted tris");
+            }
         }
     }
 
@@ -1517,40 +1566,174 @@ mod tests {
     }
 
     #[test]
-    fn playground_scene_12_anime_cloth_and_twintails_replay() {
-        let mut s = Space::new(12).unwrap();
-        for t in 0..90 {
+    fn playground_scene_14_stress_citadel_blasts_waves_and_replays() {
+        let mut s = Space::new(14).unwrap();
+        assert_eq!(s.world.body_count(), 181, "expected 180 dynamic + 1 floor");
+        for t in 0..60 {
             s.step(t).unwrap();
             assert_all_3d_finite(&s);
         }
-        let anime = s.anime.as_mut().unwrap();
-        let skirt_pos = anime.skirt.particle_positions();
-        assert!(skirt_pos.iter().all(|p| p.is_finite() && p.y > 0.05));
-        let hair_pos = anime.hair.particle_positions();
-        assert!(hair_pos.iter().all(|p| p.is_finite() && p.y > 0.05));
-
-        let saved = s.world.state_digest(DigestMode::ExactInternal).unwrap();
         s.capture();
-        s.toggle().unwrap();
-        assert!(s.active());
-        for t in 90..150 {
+        let saved = s.world.state_digest(DigestMode::ExactInternal).unwrap();
+        s.toggle(60).unwrap(); // radial shockwave explosion
+        s.launch(Vec3::ZERO, -Vec3::Y, 60).unwrap(); // +12 wave
+        assert_eq!(s.world.body_count(), 193);
+        for t in 60..140 {
             s.step(t).unwrap();
+            assert_all_3d_finite(&s);
         }
-        let spun = s.world.state_digest(DigestMode::ExactInternal).unwrap();
-        assert_ne!(spun, saved);
+        let after = s.world.state_digest(DigestMode::ExactInternal).unwrap();
+        assert_ne!(after, saved);
         s.restore().unwrap();
-        assert!(!s.active());
+        assert_eq!(s.world.body_count(), 181);
         assert_eq!(
             s.world.state_digest(DigestMode::ExactInternal).unwrap(),
             saved
         );
-        s.toggle().unwrap();
-        for t in 90..150 {
+        s.toggle(60).unwrap();
+        s.launch(Vec3::ZERO, -Vec3::Y, 60).unwrap();
+        for t in 60..140 {
             s.step(t).unwrap();
         }
         assert_eq!(
             s.world.state_digest(DigestMode::ExactInternal).unwrap(),
-            spun
+            after
+        );
+    }
+
+    #[test]
+    fn playground_scene_15_physics_areas_zero_g_orbit_and_replay() {
+        let mut s = Space::new(15).unwrap();
+        for t in 0..120 {
+            s.step(t).unwrap();
+            assert_all_3d_finite(&s);
+        }
+        // Zero-G + orbital bodies should stay lofted well above floor rather than collapsing flat.
+        let lofted = dynamics(&s)
+            .into_iter()
+            .filter(|&id| s.world.body_transform(id).unwrap().p.y > 1.2)
+            .count();
+        assert!(
+            lofted >= 12,
+            "expected >= 12 bodies lofted in zero-G/orbit areas, got {lofted}"
+        );
+        s.capture();
+        let saved = s.world.state_digest(DigestMode::ExactInternal).unwrap();
+        s.toggle(120).unwrap();
+        assert!(s.active());
+        for t in 120..180 {
+            s.step(t).unwrap();
+            assert_all_3d_finite(&s);
+        }
+        let inverted = s.world.state_digest(DigestMode::ExactInternal).unwrap();
+        assert_ne!(inverted, saved);
+        s.restore().unwrap();
+        assert!(!s.active());
+        s.toggle(120).unwrap();
+        for t in 120..180 {
+            s.step(t).unwrap();
+        }
+        assert_eq!(
+            s.world.state_digest(DigestMode::ExactInternal).unwrap(),
+            inverted
+        );
+    }
+
+    #[test]
+    fn playground_scene_16_cable_crane_wraps_and_replays() {
+        let mut s = Space::new(16).unwrap();
+        let ball = s.cable.as_ref().unwrap().ball;
+        let crates: Vec<(baryx_3d::BodyId, Vec3)> = dynamics(&s)
+            .into_iter()
+            .filter(|&id| id != ball)
+            .map(|id| (id, s.world.body_transform(id).unwrap().p))
+            .collect();
+        let mut max_nodes = 0usize;
+        for t in 0..240 {
+            s.step(t).unwrap();
+            assert_all_3d_finite(&s);
+            let mut pts = [Vec3::ZERO; baryx_3d::MAX_CABLE_NODES];
+            let count = s.cable.as_ref().unwrap().handle.nodes_world(&s.world, &mut pts);
+            max_nodes = max_nodes.max(count);
+        }
+        let displaced = crates
+            .iter()
+            .filter(|&&(id, p0)| (s.world.body_transform(id).unwrap().p - p0).length() > 0.35)
+            .count();
+        assert!(
+            max_nodes >= 3,
+            "cable must actively wrap around the guide boom: max_nodes={max_nodes}"
+        );
+        assert!(
+            displaced >= 4,
+            "wrecking ball failed to smash the crate stack: displaced={displaced}"
+        );
+        s.capture();
+        let saved = s.world.state_digest(DigestMode::ExactInternal).unwrap();
+        s.toggle(240).unwrap(); // reel in
+        for t in 240..300 {
+            s.step(t).unwrap();
+            assert_all_3d_finite(&s);
+        }
+        let reeled = s.world.state_digest(DigestMode::ExactInternal).unwrap();
+        assert_ne!(reeled, saved);
+        s.restore().unwrap();
+        assert!(!s.active());
+        s.toggle(240).unwrap();
+        for t in 240..300 {
+            s.step(t).unwrap();
+        }
+        assert_eq!(
+            s.world.state_digest(DigestMode::ExactInternal).unwrap(),
+            reeled
+        );
+    }
+
+    #[test]
+    fn playground_scene_17_tracked_vehicle_climbs_ramp_and_pivots() {
+        let mut s = Space::new(17).unwrap();
+        let chassis = s.tracked.as_ref().unwrap().controller.chassis();
+        let mut max_y = 0.0_f32;
+        for t in 0..360 {
+            s.step(t).unwrap();
+            let pose = s.world.body_transform(chassis).unwrap();
+            assert!(pose.p.is_finite() && pose.q.is_finite());
+            assert!(pose.q.rotate(Vec3::Y).y > 0.7, "tracked flipped at tick {t}");
+            max_y = max_f32(max_y, pose.p.y);
+        }
+        assert!(
+            max_y > 1.25,
+            "tracked vehicle failed to climb center ramp: max_y={max_y}"
+        );
+        s.capture();
+        let saved = s.world.state_digest(DigestMode::ExactInternal).unwrap();
+        let fwd_before = s.world.body_transform(chassis).unwrap().q.rotate(Vec3::Z);
+        s.toggle(360).unwrap(); // neutral pivot turn
+        for t in 360..450 {
+            s.step(t).unwrap();
+            assert_all_3d_finite(&s);
+        }
+        let fwd_after = s.world.body_transform(chassis).unwrap().q.rotate(Vec3::Z);
+        assert!(
+            fwd_before.dot(fwd_after) < 0.92,
+            "tracked vehicle did not pivot in place: dot={}",
+            fwd_before.dot(fwd_after)
+        );
+        let pivoted = s.world.state_digest(DigestMode::ExactInternal).unwrap();
+        assert_ne!(pivoted, saved);
+        s.restore().unwrap();
+        assert_eq!(
+            s.world.state_digest(DigestMode::ExactInternal).unwrap(),
+            saved
+        );
+        assert!(!s.active());
+        s.toggle(360).unwrap();
+        for t in 360..450 {
+            s.step(t).unwrap();
+        }
+        assert_eq!(
+            s.world.state_digest(DigestMode::ExactInternal).unwrap(),
+            pivoted
         );
     }
 
@@ -1642,187 +1825,6 @@ mod tests {
         render_debug(1 << 11, 0.0, 0.0, 15.5);
         assert_eq!(line_count(), max_lines);
         assert_eq!(point_count(), max_points);
-    }
-
-    #[test]
-    fn scene_12_proxy_capsules_and_head_sphere_have_positive_signed_volume() {
-        use baryx_softbody::LocalColliderShape3d;
-
-        let signed_volume = |tris: &[[u32; 11]]| -> f32 {
-            let mut sum = 0.0_f64;
-            for tri in tris {
-                let a = Vec3::new(
-                    f32::from_bits(tri[0]),
-                    f32::from_bits(tri[1]),
-                    f32::from_bits(tri[2]),
-                );
-                let b = Vec3::new(
-                    f32::from_bits(tri[3]),
-                    f32::from_bits(tri[4]),
-                    f32::from_bits(tri[5]),
-                );
-                let c = Vec3::new(
-                    f32::from_bits(tri[6]),
-                    f32::from_bits(tri[7]),
-                    f32::from_bits(tri[8]),
-                );
-                sum += f64::from(a.dot(b.cross(c)));
-            }
-            (sum / 6.0) as f32
-        };
-
-        let s = Space::new(12).unwrap();
-        let anime = s.anime.as_ref().unwrap();
-        let tf = anime.frame;
-        let world_pt = |p: Vec3| tf.p + tf.q.rotate(p);
-
-        let mut checked_capsules = 0usize;
-        let mut checked_spheres = 0usize;
-        for (idx, col) in anime.proxies[..7].iter().enumerate() {
-            let mut g = Geometry::default();
-            match col.shape {
-                LocalColliderShape3d::TaperedCapsule {
-                    a,
-                    b,
-                    radius_a,
-                    radius_b,
-                } => {
-                    g.tapered_capsule_solid(
-                        world_pt(a),
-                        world_pt(b),
-                        radius_a,
-                        radius_b,
-                        0xc5d8_e6ff,
-                    );
-                    let vol = signed_volume(&g.tris);
-                    assert!(
-                        vol > 1e-4,
-                        "proxy {idx} tapered capsule must have positive CCW signed volume, got {vol}"
-                    );
-                    checked_capsules += 1;
-                }
-                LocalColliderShape3d::Sphere { center, radius } => {
-                    g.sphere_solid(world_pt(center), radius, 0xf2df_d7ff);
-                    let vol = signed_volume(&g.tris);
-                    assert!(
-                        vol > 1e-4,
-                        "proxy {idx} sphere must have positive CCW signed volume, got {vol}"
-                    );
-                    checked_spheres += 1;
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(checked_capsules, 5, "expected torso + 2 thighs + 2 shins");
-        assert_eq!(checked_spheres, 2, "expected pelvis + head spheres");
-
-        // Degenerate a == b tapered capsule must also use right-handed basis (u x v = +n).
-        let mut g_deg = Geometry::default();
-        g_deg.tapered_capsule_solid(Vec3::Y, Vec3::Y, 0.25, 0.25, 0xffffffff);
-        let vol_deg = signed_volume(&g_deg.tris);
-        assert!(
-            vol_deg > 1e-3,
-            "degenerate tapered capsule must have positive CCW signed volume, got {vol_deg}"
-        );
-    }
-
-    #[test]
-    fn scene_12_hair_and_skirt_genuinely_flow_without_leg_clipping() {
-        use crate::scenes::{
-            HAIR_TWIN_SEGS, SKIRT_COLS, SKIRT_LAYER_VERTS, SKIRT_ROWS, anime_leg_joints,
-        };
-
-        // Signed distance from point `p` to tapered capsule `(a, ra) -> (b, rb)`.
-        let tapered_capsule_clearance = |p: Vec3, a: Vec3, b: Vec3, ra: f32, rb: f32| -> f32 {
-            let ab = b - a;
-            let len_sq = ab.length_squared();
-            let t = if len_sq > 1e-12 {
-                clamp_f32((p - a).dot(ab) / len_sq, 0.0, 1.0)
-            } else {
-                0.0
-            };
-            let closest = a + ab * t;
-            let r = ra + (rb - ra) * t;
-            (p - closest).length() - r
-        };
-
-        let mut s = Space::new(12).unwrap();
-        let to_local = |tf: baryx_3d::BodyPose3d, p: Vec3| tf.q.conjugate().rotate(p - tf.p);
-
-        let left_tip_idx = HAIR_TWIN_SEGS;
-        let right_tip_idx = 2 * HAIR_TWIN_SEGS + 1;
-        let hem_start = SKIRT_LAYER_VERTS + (SKIRT_ROWS - 1) * SKIRT_COLS;
-        let hem_end = SKIRT_LAYER_VERTS + SKIRT_ROWS * SKIRT_COLS;
-
-        let init_tf = s.anime.as_ref().unwrap().frame;
-        let init_hair_l = to_local(
-            init_tf,
-            s.anime.as_mut().unwrap().hair.particle_positions()[left_tip_idx],
-        );
-        let init_hair_r = to_local(
-            init_tf,
-            s.anime.as_mut().unwrap().hair.particle_positions()[right_tip_idx],
-        );
-        let init_hem: Vec<Vec3> = s.anime.as_mut().unwrap().skirt.particle_positions()
-            [hem_start..hem_end]
-            .iter()
-            .map(|&p| to_local(init_tf, p))
-            .collect();
-
-        let mut max_hair_swing = 0.0_f32;
-        let mut max_skirt_swing = 0.0_f32;
-        let mut min_leg_clearance = f32::INFINITY;
-
-        for t in 0..150u32 {
-            s.step(t).unwrap();
-            let anime = s.anime.as_mut().unwrap();
-            let tf = anime.frame;
-            let lp = anime.left_leg_pitch;
-            let rp = anime.right_leg_pitch;
-
-            let hl = to_local(tf, anime.hair.particle_positions()[left_tip_idx]);
-            let hr = to_local(tf, anime.hair.particle_positions()[right_tip_idx]);
-            max_hair_swing = max_f32(max_hair_swing, (hl - init_hair_l).length());
-            max_hair_swing = max_f32(max_hair_swing, (hr - init_hair_r).length());
-
-            let skirt_pos = anime.skirt.particle_positions();
-            for (k, &p) in skirt_pos[hem_start..hem_end].iter().enumerate() {
-                let lp_v = to_local(tf, p);
-                max_skirt_swing = max_f32(max_skirt_swing, (lp_v - init_hem[k]).length());
-            }
-
-            // Check EVERY skirt vertex against all 4 rendered visual leg segments (thighs + shins).
-            let (l_hip, l_knee, l_ankle) = anime_leg_joints(1.0, lp);
-            let (r_hip, r_knee, r_ankle) = anime_leg_joints(-1.0, rp);
-            let visual_legs = [
-                (l_hip, l_knee, 0.048_f32, 0.036_f32),
-                (r_hip, r_knee, 0.048, 0.036),
-                (l_knee, l_ankle, 0.035, 0.025),
-                (r_knee, r_ankle, 0.035, 0.025),
-            ];
-            for &p in skirt_pos {
-                let loc = to_local(tf, p);
-                for &(a, b, ra, rb) in &visual_legs {
-                    let clr = tapered_capsule_clearance(loc, a, b, ra, rb);
-                    if clr < min_leg_clearance {
-                        min_leg_clearance = clr;
-                    }
-                }
-            }
-        }
-
-        assert!(
-            max_hair_swing >= 0.25,
-            "twin-tail tips barely moved in local space: max_hair_swing={max_hair_swing:.4} m"
-        );
-        assert!(
-            max_skirt_swing >= 0.08,
-            "skirt hem barely swayed in local space: max_skirt_swing={max_skirt_swing:.4} m"
-        );
-        assert!(
-            min_leg_clearance >= 0.012,
-            "skirt vertex clipped visual leg capsule: min_leg_clearance={min_leg_clearance:.4} m"
-        );
     }
 
     #[test]

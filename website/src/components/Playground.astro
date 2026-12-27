@@ -20,6 +20,10 @@ const zh = (Astro.currentLocale ?? '').toLowerCase() === 'zh-cn';
       <option value="11">{zh ? '体素地形' : 'Voxel World'}</option>
       <option value="anime-cloth">{zh ? '二次元长发与百褶裙 (VRM)' : 'Anime Hair & Skirt (VRM)'}</option>
       <option value="wheel-car-2d">{zh ? '2D 悬挂赛车' : '2D Suspension Car'}</option>
+      <option value="stress-citadel">{zh ? '3D 压测：180 刚体堡垒' : '3D Stress: 180-Body Citadel'}</option>
+      <option value="gravity-areas">{zh ? '3D 物理场域：失重与引力核' : '3D Physics Areas & Zero-G'}</option>
+      <option value="cable-crane">{zh ? '3D 线缆绞车与绕障拆迁' : '3D Cable Winch & Crane'}</option>
+      <option value="tracked-ramp">{zh ? '3D 履带车爬坡与转向' : '3D Tracked Vehicle & Ramp'}</option>
     </select>
     <span class="rate">60 Hz</span>
   </div>
@@ -36,6 +40,7 @@ const zh = (Astro.currentLocale ?? '').toLowerCase() === 'zh-cn';
     <span class="debug-only">{zh ? '休眠' : 'Sleep'} <b data-sleeping>0</b></span>
     <span class="debug-only">{zh ? '物理岛' : 'Islands'} <b data-islands>0</b></span>
     <span class="debug-only">{zh ? '接触' : 'Contacts'} <b data-contacts>0</b></span>
+    <span class="debug-only">{zh ? '步时' : 'Step'} <b data-step-ms>0.0 ms</b></span>
     <span>BLAKE3 <b data-digest>—</b></span>
   </div>
   <div class="controls">

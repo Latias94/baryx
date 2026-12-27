@@ -2,16 +2,13 @@ use crate::{DT, Res};
 use baryx_3d::*;
 use baryx_character::{CharacterVirtual3d, UpdateSettings};
 use baryx_ragdoll::{RagdollAsset3d, RagdollMode, RagdollPool3d};
-use baryx_softbody::{
-    DihedralBendConstraint3d, DistanceConstraint3d, HairStrandDesc3d, LocalCollider3d,
-    LocalSpaceConfig3d, SoftBodyAsset3d, SoftBodyConfig3d, SoftBodyController3d, StrandGradient3d,
-    VertexWeightMap3d, WindZone3d,
-};
+use baryx_softbody::{SoftBodyAsset3d, SoftBodyConfig3d, SoftBodyController3d};
 use baryx_vehicle::{
-    DifferentialDesc, DifferentialKind, Gear, SteeringSettings, VehicleController3d, VehicleDesc3d,
-    VehicleInput, WheelDesc3d,
+    DifferentialDesc, DifferentialKind, Gear, SteeringSettings, TrackedVehicleController3d,
+    TrackedVehicleDesc3d, TrackedVehicleInput3d, VehicleController3d, VehicleDesc3d, VehicleInput,
+    WheelDesc3d,
 };
-use verim::math::{abs_f32, atan2, clamp_f32, cos, sin, sin_cos};
+use verim::math::{abs_f32, clamp_f32, sin_cos};
 
 pub struct Space {
     pub scene: u32,
@@ -20,45 +17,53 @@ pub struct Space {
     pub walker: Option<Walker>,
     pub doll: Option<RagdollPool3d>,
     pub vehicle: Option<VehicleController3d>,
+    pub vehicle_phase: u8,
+    pub vehicle_brake_ticks: u16,
+    saved_vehicle_phase: u8,
+    saved_vehicle_brake_ticks: u16,
+    pub tracked: Option<TrackedDemo>,
     pub cloth: Option<SoftBodyController3d>,
-    pub anime: Option<Anime>,
     pub water: Option<Water>,
+    pub areas: Option<AreasDemo>,
+    pub cable: Option<CableDemo>,
     pub terrain: Option<crate::draw::Terrain>,
     pub fractures: Vec<Fracture>,
     saved_fractures: Vec<Fracture>,
+    pub blasts: Vec<Blast3d>,
+    saved_blasts: Vec<Blast3d>,
+    pub stress_wave_seq: u32,
+    saved_stress_wave_seq: u32,
 }
 
-pub const SKIRT_COLS: usize = 20;
-pub const SKIRT_ROWS: usize = 8;
-pub const SKIRT_LAYER_VERTS: usize = SKIRT_COLS * SKIRT_ROWS;
-pub const RIBBON_NX: usize = 5;
-pub const RIBBON_NY: usize = 8;
-pub const HAIR_TWIN_SEGS: usize = 11;
-pub const HAIR_LOCK_SEGS: usize = 6;
-pub const HAIR_BACK_SEGS: usize = 7;
+#[derive(Clone, Copy)]
+pub struct Blast3d {
+    pub position: Vec3,
+    pub tick: u32,
+}
 
-pub struct Anime {
-    pub skirt: SoftBodyController3d,
-    pub ribbon: SoftBodyController3d,
-    pub hair: SoftBodyController3d,
-    pub frame: BodyPose3d,
-    pub proxies: [LocalCollider3d; 8],
-    pub left_leg_pitch: f32,
-    pub right_leg_pitch: f32,
-    pub arm_swing: f32,
-    pub spin_gust: bool,
-    pub gust_ticks: u32,
-    pub spin_angle: f32,
-    pub wind_tick: u32,
-    saved_frame: BodyPose3d,
-    saved_proxies: [LocalCollider3d; 8],
-    saved_left_leg_pitch: f32,
-    saved_right_leg_pitch: f32,
-    saved_arm_swing: f32,
-    saved_spin_gust: bool,
-    saved_gust_ticks: u32,
-    saved_spin_angle: f32,
-    saved_wind_tick: u32,
+pub struct AreasDemo {
+    pub system: PhysicsAreaSystem3d,
+    pub saved: PhysicsAreaState3d,
+    pub core_id: PhysicsAreaId,
+    pub inverted: bool,
+    saved_inverted: bool,
+}
+
+pub struct CableDemo {
+    pub handle: Cable3d,
+    pub ball: BodyId,
+    pub reel_in: bool,
+    saved_reel_in: bool,
+}
+
+pub struct TrackedDemo {
+    pub controller: TrackedVehicleController3d,
+    pub dir: i8,
+    pub pivot: bool,
+    pub brake_ticks: u16,
+    saved_dir: i8,
+    saved_pivot: bool,
+    saved_brake_ticks: u16,
 }
 
 pub struct Water {
@@ -91,14 +96,19 @@ impl Space {
         let mut walker = None;
         let mut doll = None;
         let mut vehicle = None;
+        let mut tracked = None;
         let mut cloth = None;
-        let mut anime = None;
         let mut water = None;
+        let mut areas = None;
+        let mut cable = None;
         let mut terrain = None;
-        let floor_half = if scene == 6 {
-            Vec3::new(9., 0.2, 12.)
-        } else {
-            Vec3::new(9., 0.2, 7.)
+        let floor_half = match scene {
+            6 => Vec3::new(9., 0.2, 12.),
+            14 => Vec3::new(16., 0.2, 16.),
+            15 => Vec3::new(11., 0.2, 8.),
+            16 => Vec3::new(16., 0.2, 10.),
+            17 => Vec3::new(10., 0.2, 13.),
+            _ => Vec3::new(9., 0.2, 7.),
         };
         if scene != 11 {
             let floor = if scene == 9 { -3. } else { 0. };
@@ -190,7 +200,13 @@ impl Space {
             8 => cloth = Some(trampoline(&mut world)?),
             9 => water = Some(Water::new(&mut world)?),
             11 => terrain = Some(basin(&mut world)?),
-            12 => anime = Some(Anime::new(&mut world)?),
+            // Scene 12 (Anime Hair & Skirt) is driven exclusively by the Three.js VRM stage +
+            // `vrm_bridge.rs`; no legacy geometric fallback doll is instantiated here.
+            12 => {}
+            14 => build_stress_citadel(&mut world)?,
+            15 => areas = Some(AreasDemo::new(&mut world)?),
+            16 => cable = Some(CableDemo::new(&mut world)?),
+            17 => tracked = Some(TrackedDemo::new(&mut world)?),
             7 | 10 => {
                 // Pre-sagged eight-plank revolute suspension bridge with natural slack and damping.
                 world.set_config(SolverConfig {
@@ -301,43 +317,73 @@ impl Space {
             walker,
             doll,
             vehicle,
+            vehicle_phase: 0,
+            vehicle_brake_ticks: 0,
+            saved_vehicle_phase: 0,
+            saved_vehicle_brake_ticks: 0,
+            tracked,
             cloth,
-            anime,
             water,
+            areas,
+            cable,
             terrain,
             fractures: Vec::new(),
             saved_fractures: Vec::new(),
+            blasts: Vec::new(),
+            saved_blasts: Vec::new(),
+            stress_wave_seq: 0,
+            saved_stress_wave_seq: 0,
         })
     }
+
     pub fn capture(&mut self) {
-        // WorldExtension includes the registered cloth, pins and XPBD state.
+        // WorldExtension includes the registered cloth, vehicles, cables, and XPBD state.
         self.world.capture_snapshot(&mut self.snapshot);
         if let Some(w) = &mut self.walker {
             w.actor.capture_state(&mut w.saved);
         }
-        if let Some(a) = &mut self.anime {
+        if let Some(a) = &mut self.areas {
             a.capture();
         }
+        if let Some(c) = &mut self.cable {
+            c.saved_reel_in = c.reel_in;
+        }
+        if let Some(t) = &mut self.tracked {
+            t.capture();
+        }
+        self.saved_vehicle_phase = self.vehicle_phase;
+        self.saved_vehicle_brake_ticks = self.vehicle_brake_ticks;
         self.saved_fractures.clone_from(&self.fractures);
+        self.saved_blasts.clone_from(&self.blasts);
+        self.saved_stress_wave_seq = self.stress_wave_seq;
     }
+
     pub fn restore(&mut self) -> Res {
         self.world.restore_snapshot(&self.snapshot)?;
         if let Some(w) = &mut self.walker {
             w.actor.restore_state(&w.saved)?;
         }
-        if let Some(a) = &mut self.anime {
-            a.restore();
+        if let Some(a) = &mut self.areas {
+            a.restore()?;
         }
+        if let Some(c) = &mut self.cable {
+            c.reel_in = c.saved_reel_in;
+        }
+        if let Some(t) = &mut self.tracked {
+            t.restore();
+        }
+        self.vehicle_phase = self.saved_vehicle_phase;
+        self.vehicle_brake_ticks = self.saved_vehicle_brake_ticks;
         self.fractures.clone_from(&self.saved_fractures);
+        self.blasts.clone_from(&self.saved_blasts);
+        self.stress_wave_seq = self.saved_stress_wave_seq;
         if let Some(terrain) = &mut self.terrain {
             *terrain = crate::draw::Terrain::new(&self.world, terrain.shape)?;
         }
         Ok(())
     }
+
     pub fn step(&mut self, tick: u32) -> Res {
-        if let Some(anime) = &mut self.anime {
-            return anime.step(&mut self.world, tick);
-        }
         if let Some(cloth) = &mut self.cloth {
             let breeze = sin_cos((tick % 240) as f32 * (std::f32::consts::TAU / 240.)).0;
             cloth.set_wind(Vec3::new(0.6, 1.8, 0.4) * breeze)?;
@@ -346,45 +392,105 @@ impl Space {
         if let Some(water) = &mut self.water {
             water.apply(&mut self.world)?;
         }
+        if let Some(areas) = &mut self.areas {
+            areas.system.apply(&mut self.world, DT)?;
+        }
         if let Some(walker) = &mut self.walker {
             walker.update(&mut self.world, tick)?;
         }
+        if let Some(cable) = &mut self.cable {
+            self.world.sync_queries()?;
+            let view = self.world.query_view()?;
+            cable.handle.update_wrapping(&view)?;
+        }
+        if let Some(tracked) = &mut self.tracked {
+            return tracked.step(&mut self.world);
+        }
         if let Some(car) = &mut self.vehicle {
-            let phase = tick % 440;
-            let x = self
+            // Closed-loop Z-shuttle between z = -5.0 and z = +5.0 with Lyapunov-stable
+            // yaw-damped PD lane-centering for both Forward and Reverse gears.
+            let chassis = car.chassis();
+            let pose = self
                 .world
-                .body_transform(car.chassis())
-                .map_or(0.0, |pose| pose.p.x);
-            let center_steer = clamp_f32(-x * 0.14, -0.35, 0.35);
-            let input = if phase < 25 {
-                VehicleInput {
+                .body_transform(chassis)
+                .unwrap_or(BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY));
+            let (lin_v, ang_v) = self
+                .world
+                .body_velocity(chassis)
+                .unwrap_or((Vec3::ZERO, Vec3::ZERO));
+            let fwd = pose.q.rotate(Vec3::Z);
+
+            match self.vehicle_phase {
+                0 => {
+                    self.vehicle_brake_ticks = self.vehicle_brake_ticks.saturating_add(1);
+                    if self.vehicle_brake_ticks >= 20 {
+                        self.vehicle_phase = 1;
+                        self.vehicle_brake_ticks = 0;
+                    }
+                }
+                1 => {
+                    if pose.p.z >= 3.8 {
+                        self.vehicle_phase = 2;
+                        self.vehicle_brake_ticks = 0;
+                    }
+                }
+                2 => {
+                    self.vehicle_brake_ticks = self.vehicle_brake_ticks.saturating_add(1);
+                    if (abs_f32(lin_v.z) < 0.25 && self.vehicle_brake_ticks >= 18)
+                        || self.vehicle_brake_ticks >= 60
+                    {
+                        self.vehicle_phase = 3;
+                        self.vehicle_brake_ticks = 0;
+                    }
+                }
+                3 => {
+                    if pose.p.z <= -3.8 {
+                        self.vehicle_phase = 4;
+                        self.vehicle_brake_ticks = 0;
+                    }
+                }
+                _ => {
+                    self.vehicle_brake_ticks = self.vehicle_brake_ticks.saturating_add(1);
+                    if (abs_f32(lin_v.z) < 0.25 && self.vehicle_brake_ticks >= 18)
+                        || self.vehicle_brake_ticks >= 60
+                    {
+                        self.vehicle_phase = 1;
+                        self.vehicle_brake_ticks = 0;
+                    }
+                }
+            }
+
+            let input = match self.vehicle_phase {
+                0 => VehicleInput {
                     brake: 0.25,
                     ..Default::default()
+                },
+                1 => {
+                    let steer =
+                        clamp_f32(-(0.22 * pose.p.x + 0.90 * fwd.x + 0.25 * ang_v.y), -0.45, 0.45);
+                    let throttle = if lin_v.z < 5.2 { 0.48 } else { 0.0 };
+                    VehicleInput {
+                        throttle,
+                        steer,
+                        gear: Some(Gear::Forward(1)),
+                        ..Default::default()
+                    }
                 }
-            } else if phase < 185 {
-                VehicleInput {
-                    throttle: 0.55,
-                    steer: center_steer,
-                    gear: Some(Gear::Forward(1)),
-                    ..Default::default()
+                3 => {
+                    let steer =
+                        clamp_f32(-(0.22 * pose.p.x - 0.90 * fwd.x - 0.25 * ang_v.y), -0.45, 0.45);
+                    let throttle = if lin_v.z > -5.2 { 0.48 } else { 0.0 };
+                    VehicleInput {
+                        throttle,
+                        steer,
+                        gear: Some(Gear::Reverse),
+                        ..Default::default()
+                    }
                 }
-            } else if phase < 235 {
-                VehicleInput {
+                _ => VehicleInput {
                     brake: 1.0,
                     ..Default::default()
-                }
-            } else if phase < 395 {
-                VehicleInput {
-                    throttle: 0.55,
-                    steer: -center_steer,
-                    gear: Some(Gear::Reverse),
-                    ..Default::default()
-                }
-            } else {
-                VehicleInput {
-                    brake: 1.0,
-                    ..Default::default()
-                }
+                },
             };
             car.step(&mut self.world, DT, input)
         } else if let Some(pool) = &mut self.doll {
@@ -400,22 +506,53 @@ impl Space {
                     });
                 }
             }
+            self.blasts.retain(|b| tick.wrapping_sub(b.tick) <= 45);
             Ok(())
         }
     }
+
     pub fn active(&self) -> bool {
-        if let Some(a) = &self.anime {
-            return a.spin_gust;
+        if let Some(a) = &self.areas {
+            return a.inverted;
+        }
+        if let Some(c) = &self.cable {
+            return c.reel_in;
+        }
+        if let Some(t) = &self.tracked {
+            return t.pivot;
         }
         self.doll
             .as_ref()
             .and_then(|p| p.instance(0))
             .is_some_and(|i| matches!(i.mode(), RagdollMode::ActiveDrive { .. }))
     }
-    pub fn toggle(&mut self) -> Res {
-        if let Some(a) = &mut self.anime {
-            a.spin_gust = !a.spin_gust;
-            return a.apply_wind();
+
+    pub fn toggle(&mut self, tick: u32) -> Res {
+        if self.scene == 14 {
+            let center = Vec3::new(0.0, 2.2, 0.0);
+            let _ = self
+                .world
+                .explode(ExplosionDesc3d::new(center, 9.0, 4.5, 42.0))?;
+            if self.blasts.len() >= 6 {
+                self.blasts.remove(0);
+            }
+            self.blasts.push(Blast3d {
+                position: center,
+                tick,
+            });
+            return Ok(());
+        }
+        if let Some(a) = &mut self.areas {
+            return a.toggle();
+        }
+        if let Some(c) = &mut self.cable {
+            c.reel_in = !c.reel_in;
+            let speed = if c.reel_in { -1.15 } else { 1.15 };
+            return c.handle.set_reel(speed, 2.2, 5.8);
+        }
+        if let Some(t) = &mut self.tracked {
+            t.pivot = !t.pivot;
+            return Ok(());
         }
         let mode = if self.active() {
             RagdollMode::Dynamic
@@ -436,10 +573,57 @@ impl Space {
         }
         Ok(())
     }
-    pub fn launch(&mut self, target: Vec3, direction: Vec3) -> Res {
-        if let Some(a) = &mut self.anime {
-            a.gust_ticks = 90;
-            return a.apply_wind();
+
+    pub fn launch(&mut self, target: Vec3, direction: Vec3, tick: u32) -> Res {
+        if self.scene == 14 {
+            // Stress-test Drop Wave: spawns +12 dynamic shapes in a compact overhead ring (cap 360).
+            let cx = clamp_f32(target.x, -6.0, 6.0);
+            let cz = clamp_f32(target.z, -6.0, 6.0);
+            let seq = self.stress_wave_seq;
+            self.stress_wave_seq = self.stress_wave_seq.wrapping_add(1);
+            for k in 0..12u32 {
+                if self.world.body_count() >= 360 {
+                    break;
+                }
+                let ang = (k as f32 + seq as f32 * 0.37) * (std::f32::consts::TAU / 12.0);
+                let (s, c) = sin_cos(ang);
+                let r = 0.8 + (k % 3) as f32 * 0.7;
+                let y = 7.4 + (k / 4) as f32 * 1.15;
+                let mut desc = BodyDesc3d::dynamic_at(Vec3::new(cx + c * r, y, cz + s * r));
+                desc.linear_velocity = Vec3::new(0.0, -3.5, 0.0);
+                let shape = match (k + seq) % 3 {
+                    0 => Shape3d::Box(Box3d::try_new(Vec3::splat(0.42))?),
+                    1 => Shape3d::Sphere(Sphere3d::try_new(0.42)?),
+                    _ => Shape3d::Cylinder(Cylinder3d::try_new(0.42, 0.36)?),
+                };
+                attach(&mut self.world, desc, shape, 1.4)?;
+            }
+            return Ok(());
+        }
+        if self.scene == 15 {
+            // Drop a shape right into whichever PhysicsArea the user clicked.
+            let px = clamp_f32(target.x, -6.2, 6.2);
+            let pz = clamp_f32(target.z, -3.6, 3.6);
+            let mut desc = BodyDesc3d::dynamic_at(Vec3::new(px, 4.6, pz));
+            if px > 0.0 {
+                // Give satellites in the planetary core a gentle tangential orbit kick.
+                desc.linear_velocity = Vec3::new(0.0, 0.0, 4.0);
+            }
+            let shape = match tick % 3 {
+                0 => Shape3d::Box(Box3d::try_new(Vec3::splat(0.36))?),
+                1 => Shape3d::Sphere(Sphere3d::try_new(0.38)?),
+                _ => Shape3d::Capsule(Capsule3d::try_vertical(0.24, 0.28)?),
+            };
+            attach(&mut self.world, desc, shape, 1.0)?;
+            return Ok(());
+        }
+        if self.scene == 16 {
+            // Give the heavy wrecking ball a clean swing impulse toward the crate tower.
+            if let Some(c) = &self.cable {
+                self.world
+                    .apply_impulse(c.ball, Vec3::new(1100.0, 120.0, 0.0))?;
+            }
+            return Ok(());
         }
         if (8..=10).contains(&self.scene) {
             let (width, depth, height, speed, density, shape) = match self.scene {
@@ -495,486 +679,382 @@ fn attach(world: &mut World3d, body: BodyDesc3d, shape: Shape3d, density: f32) -
     Ok(id)
 }
 
-fn build_pleated_skirt_asset() -> Res<SoftBodyAsset3d> {
-    let cols = SKIRT_COLS;
-    let rows = SKIRT_ROWS;
-    let layer_verts = SKIRT_LAYER_VERTS;
-    let total_verts = layer_verts * 2;
-    let height = 0.44_f32;
-    let dy = height / (rows - 1) as f32;
-    let inv_mass = 1.0 / 0.010;
-
-    let mut rest = Vec::with_capacity(total_verts);
-    let mut weights = Vec::with_capacity(total_verts);
-    let mut radii = Vec::with_capacity(total_verts);
-    let mut distances = Vec::new();
-    let mut faces = Vec::new();
-    let mut bends = Vec::new();
-    let mut wm = VertexWeightMap3d::uniform(total_verts);
-
-    for layer in 0..2usize {
-        let base_r = if layer == 0 { 0.168 } else { 0.206 };
-        let flare_gain = if layer == 0 { 0.56 } else { 0.68 };
-        let v_offset = layer * layer_verts;
-        for r in 0..rows {
-            let v_frac = r as f32 / (rows - 1) as f32;
-            let flare = 1.0 + flare_gain * v_frac;
-            let y = -(r as f32) * dy;
-            for c in 0..cols {
-                let theta = (c as f32 / cols as f32) * std::f32::consts::TAU;
-                let pleat = if layer == 1 {
-                    0.018 * v_frac * cos(theta * 10.0)
-                } else {
-                    0.0
-                };
-                let rad = base_r * flare + pleat;
-                let idx = v_offset + r * cols + c;
-                rest.push(Vec3::new(rad * cos(theta), y, rad * sin(theta)));
-                weights.push(if r == 0 { 0.0 } else { inv_mass });
-                radii.push(0.012);
-                wm.cloth_layer[idx] = layer as u8;
-                wm.world_transform_influence[idx] = 0.25 + 0.75 * v_frac;
-                wm.damping[idx] = if layer == 1 { 0.78 } else { 0.95 };
-                wm.drag[idx] = if layer == 1 { 1.9 } else { 1.2 };
-                wm.lift[idx] = if layer == 1 { 1.4 } else { 0.6 };
-            }
-        }
-        let mut tri_edges = Vec::new();
-        for r in 0..rows {
-            for c in 0..cols {
-                let a = v_offset + r * cols + c;
-                let b = v_offset + r * cols + ((c + 1) % cols);
-                // Generous horizontal weft compliance lets the pleated hem bloom outward on twirls.
-                distances.push(DistanceConstraint3d::new(
-                    [a, b],
-                    (rest[b] - rest[a]).length(),
-                    0.045,
-                ));
-                if r + 1 < rows {
-                    let c_down = v_offset + (r + 1) * cols + c;
-                    let d_diag = v_offset + (r + 1) * cols + ((c + 1) % cols);
-                    // Stiff vertical warp keeps crisp skirt length without sagging.
-                    distances.push(DistanceConstraint3d::new(
-                        [a, c_down],
-                        (rest[c_down] - rest[a]).length(),
-                        1.0e-5,
-                    ));
-                    // Supple diagonal shear lets pleats billow & flare cleanly without locking rigid.
-                    distances.push(DistanceConstraint3d::new(
-                        [a, d_diag],
-                        (rest[d_diag] - rest[a]).length(),
-                        0.055,
-                    ));
-                    distances.push(DistanceConstraint3d::new(
-                        [b, c_down],
-                        (rest[c_down] - rest[b]).length(),
-                        0.055,
-                    ));
-                    let f0 = [a, b, d_diag];
-                    let f1 = [a, d_diag, c_down];
-                    faces.push(f0);
-                    faces.push(f1);
-                    for [i, j, k] in [f0, f1] {
-                        for [u, v, w] in [[i, j, k], [j, k, i], [k, i, j]] {
-                            tri_edges.push((u.min(v), u.max(v), w));
-                        }
-                    }
-                }
-            }
-        }
-        tri_edges.sort_unstable();
-        for group in tri_edges.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
-            let (i, j, k) = group[0];
-            if let Some(&(_, _, l)) = group.get(1) {
-                let is_warp = (i % cols) == (j % cols);
-                let bend_comp = if is_warp { 0.14 } else { 0.35 };
-                if let Ok(bend) =
-                    DihedralBendConstraint3d::from_rest([i, j, k, l], &rest, bend_comp)
-                {
-                    bends.push(bend);
-                }
-            }
-        }
-    }
-
-    SoftBodyAsset3d::try_new(rest, weights, radii, distances, bends, Vec::new())?
-        .with_faces(faces)?
-        .with_vertex_weight_map(wm)
-}
-
-fn build_hair_asset() -> Res<SoftBodyAsset3d> {
-    let make_strand =
-        |root: Vec3, segs: usize, seg_len: f32, dir: Vec3, arch_x: f32, arch_z: f32, r0: f32| {
-            let d = dir.normalize_or_zero();
-            let positions: Vec<Vec3> = (0..=segs)
-                .map(|k| {
-                    let frac = k as f32 / segs as f32;
-                    // Gentle outward anime arc near the root, draping smoothly down toward the tip.
-                    let bell = sin(frac * std::f32::consts::PI);
-                    let curve = Vec3::new(
-                        arch_x * (0.45 * bell + 0.55 * frac),
-                        0.03 * bell,
-                        arch_z * frac,
-                    );
-                    root + d * (k as f32 * seg_len) + curve
-                })
-                .collect();
-            let mut desc = HairStrandDesc3d::new(positions, 0.012);
-            desc.material.gravity_factor = StrandGradient3d::new(0.45, 1.0, 0.0, 1.0);
-            // Calibrated for rod_inv_mass ~ 1700 at h = 1/240: fluffy arched root, silky flowing tips.
-            desc.material.bend_compliance = 0.24;
-            desc.material.bend_compliance_multiplier = [0.16, 0.72, 2.2, 4.6];
-            desc.material.stretch_compliance = 1.0e-6;
-            desc.material.global_pose_stiffness = StrandGradient3d::new(0.014, 0.0, 0.0, 0.20);
-            desc.material.gravity_preload_factor = 0.22;
-            desc.material.radius = StrandGradient3d::new(r0, 0.008, 0.0, 1.0);
-            desc.material.world_transform_influence = StrandGradient3d::new(0.20, 0.96, 0.0, 1.0);
-            desc.material.linear_damping_scale = 0.55;
-            desc.material.angular_damping = 0.45;
-            desc.material.angle_limit = Some(1.48);
-            desc.material.enable_lra = true;
-            desc
-        };
-
-    let left_tail = make_strand(
-        Vec3::new(0.125, 0.67, -0.04),
-        HAIR_TWIN_SEGS,
-        0.074,
-        Vec3::new(0.18, -0.94, -0.26),
-        0.10,
-        -0.06,
-        0.018,
-    );
-    let right_tail = make_strand(
-        Vec3::new(-0.125, 0.67, -0.04),
-        HAIR_TWIN_SEGS,
-        0.074,
-        Vec3::new(-0.18, -0.94, -0.26),
-        -0.10,
-        -0.06,
-        0.018,
-    );
-    let left_lock = make_strand(
-        Vec3::new(0.105, 0.64, 0.065),
-        HAIR_LOCK_SEGS,
-        0.056,
-        Vec3::new(0.10, -0.98, 0.14),
-        0.02,
-        0.02,
-        0.012,
-    );
-    let right_lock = make_strand(
-        Vec3::new(-0.105, 0.64, 0.065),
-        HAIR_LOCK_SEGS,
-        0.056,
-        Vec3::new(-0.10, -0.98, 0.14),
-        -0.02,
-        0.02,
-        0.012,
-    );
-    let back_hair = make_strand(
-        Vec3::new(0.0, 0.61, -0.115),
-        HAIR_BACK_SEGS,
-        0.062,
-        Vec3::new(0.0, -0.95, -0.30),
-        0.0,
-        -0.05,
-        0.015,
-    );
-    SoftBodyAsset3d::hair_strands(&[left_tail, right_tail, left_lock, right_lock, back_hair])
-}
-
-/// Returns `(hip, knee, ankle)` in character local space for `side = +1` (left) or `-1` (right).
-pub fn anime_leg_joints(side: f32, pitch: f32) -> (Vec3, Vec3, Vec3) {
-    let hip = Vec3::new(0.076 * side, -0.02, 0.0);
-    let (sp, cp) = sin_cos(pitch);
-    let knee = hip + Vec3::new(0.0, -cp, sp) * 0.40;
-    let shin_bend = verim::math::max_f32(0.08, verim::math::max_f32(pitch * 0.72, -pitch * 0.45));
-    let (ss, cs) = sin_cos(pitch - shin_bend);
-    let ankle = knee + Vec3::new(0.0, -cs, ss) * 0.42;
-    (hip, knee, ankle)
-}
-
-fn anime_proxies(left_pitch: f32, right_pitch: f32) -> [LocalCollider3d; 8] {
-    let torso = LocalCollider3d::tapered_capsule(
-        Vec3::new(0.0, 0.04, 0.0),
-        Vec3::new(0.0, 0.43, 0.0),
-        0.116,
-        0.112,
-    );
-    let pelvis = LocalCollider3d::sphere(Vec3::new(0.0, -0.03, 0.0), 0.140);
-    let head = LocalCollider3d::sphere(Vec3::new(0.0, 0.62, 0.0), 0.138);
-    let (r_hip, r_knee, r_ankle) = anime_leg_joints(-1.0, right_pitch);
-    let (l_hip, l_knee, l_ankle) = anime_leg_joints(1.0, left_pitch);
-    // Physics leg capsules are intentionally +0.028..0.032 m wider than the slender visual legs
-    // so neither cloth vertices nor 2D painter's sorting can ever clip legs through the skirt.
-    let right_thigh = LocalCollider3d::tapered_capsule(r_hip, r_knee, 0.080, 0.064);
-    let left_thigh = LocalCollider3d::tapered_capsule(l_hip, l_knee, 0.080, 0.064);
-    let right_shin = LocalCollider3d::tapered_capsule(r_knee, r_ankle, 0.064, 0.048);
-    let left_shin = LocalCollider3d::tapered_capsule(l_knee, l_ankle, 0.064, 0.048);
-    let floor_plane = LocalCollider3d::plane(Vec3::Y, -0.89);
-    [
-        torso,
-        pelvis,
-        head,
-        right_thigh,
-        left_thigh,
-        right_shin,
-        left_shin,
-        floor_plane,
-    ]
-}
-
-fn anime_motion(tick: u32, spin_angle: f32) -> (BodyPose3d, f32, f32, f32) {
-    let t = tick as f32 * DT;
-    // Spirited runway figure-8 stride tightly framed near origin + built-in graceful 360 deg twirl.
-    let omega = 1.10_f32;
-    let x = 0.90 * sin(omega * t);
-    let z = 0.50 * sin(2.0 * omega * t);
-    let dx = 0.90 * omega * cos(omega * t);
-    let dz = 1.00 * omega * cos(2.0 * omega * t);
-    let heading = atan2(dx, dz);
-
-    let cycle = 3.6_f32;
-    let twirl_dur = 1.05_f32;
-    let phase_t = t - ((t / cycle) as i32 as f32) * cycle;
-    let auto_twirl = if phase_t > 0.70 && phase_t < 0.70 + twirl_dur {
-        let u = (phase_t - 0.70) / twirl_dur;
-        let s = u * u * (3.0 - 2.0 * u);
-        std::f32::consts::TAU * s
-    } else {
-        0.0
-    };
-
-    let stride = 6.8 * t;
-    let bounce = 0.045 * abs_f32(sin(stride));
-    let left_pitch = 0.50 * sin(stride);
-    let right_pitch = -0.50 * sin(stride);
-    let arm_swing = 0.48 * sin(stride);
-    let rot = Quat::from_axis_angle(Vec3::Y, heading + auto_twirl + spin_angle);
-    (
-        BodyPose3d::new(Vec3::new(x, 0.90 + bounce, z), rot),
-        left_pitch,
-        right_pitch,
-        arm_swing,
-    )
-}
-
-impl Anime {
-    fn new(world: &mut World3d) -> Res<Self> {
-        let local_space = LocalSpaceConfig3d {
-            linear_inertia_scale: 0.74,
-            angular_inertia_scale: 0.82,
-            max_frame_linear_velocity: 16.0,
-            max_frame_angular_velocity: 18.0,
-            induced_wind_scale: 0.68,
-        };
-        let (frame, left_leg_pitch, right_leg_pitch, arm_swing) = anime_motion(0, 0.0);
-        let proxies = anime_proxies(left_leg_pitch, right_leg_pitch);
-
-        let skirt_asset = build_pleated_skirt_asset()?;
-        let skirt_cfg = SoftBodyConfig3d {
-            substeps: 4,
-            iterations: 3,
-            damping: 0.48,
-            collision_margin: 0.006,
-            aerodynamic_drag: 3.4,
-            aerodynamic_lift: 2.2,
-            enable_rigid_coupling: false,
-            enable_self_collision: true,
-            enable_surface_self_collision: true,
-            local_space,
-            ..Default::default()
-        };
-        let mut skirt = SoftBodyController3d::register(world, 1, skirt_asset, frame, skirt_cfg)?;
-        // Activate local reference frame BEFORE setting local colliders so q0_inv never rotates them.
-        skirt.on_teleport(frame)?;
-        skirt.set_local_colliders(&proxies)?;
-
-        // Flowing back waist sash built directly with `cloth_anisotropic` + `VertexWeightMap3d`.
-        let mut ribbon_wm = VertexWeightMap3d::uniform(RIBBON_NX * RIBBON_NY);
-        for i in 0..(RIBBON_NX * RIBBON_NY) {
-            let row = i / RIBBON_NX;
-            let frac = row as f32 / (RIBBON_NY - 1) as f32;
-            ribbon_wm.world_transform_influence[i] = 0.25 + 0.75 * frac;
-            ribbon_wm.damping[i] = 0.75;
-            ribbon_wm.drag[i] = 2.0;
-            ribbon_wm.lift[i] = 1.4;
-        }
-        let ribbon_asset = SoftBodyAsset3d::cloth_anisotropic(
-            RIBBON_NX, RIBBON_NY, 0.040, 0.068, 0.008, 1.0e-5, 2.5e-3, 2.0e-3, 0.025, 0.08, None,
-        )?
-        .with_vertex_weight_map(ribbon_wm)?;
-        let ribbon_pose = BodyPose3d::new(
-            frame.p + frame.q.rotate(Vec3::new(-0.08, 0.04, -0.14)),
-            frame.q,
-        );
-        let ribbon_cfg = SoftBodyConfig3d {
-            substeps: 4,
-            iterations: 3,
-            damping: 0.70,
-            collision_margin: 0.005,
-            aerodynamic_drag: 2.5,
-            aerodynamic_lift: 1.5,
-            enable_rigid_coupling: false,
-            local_space,
-            ..Default::default()
-        };
-        let mut ribbon =
-            SoftBodyController3d::register(world, 2, ribbon_asset, ribbon_pose, ribbon_cfg)?;
-        ribbon.on_teleport(ribbon_pose)?;
-        ribbon.set_local_colliders(&[LocalCollider3d::plane(Vec3::Y, -0.89)])?;
-
-        let hair_asset = build_hair_asset()?;
-        let hair_cfg = SoftBodyConfig3d {
-            substeps: 4,
-            iterations: 3,
-            damping: 0.62,
-            collision_margin: 0.005,
-            aerodynamic_drag: 2.6,
-            enable_rigid_coupling: false,
-            local_space,
-            ..Default::default()
-        };
-        let mut hair = SoftBodyController3d::register(world, 3, hair_asset, frame, hair_cfg)?;
-        hair.on_teleport(frame)?;
-        hair.set_local_colliders(&proxies)?;
-
-        let mut anime = Self {
-            skirt,
-            ribbon,
-            hair,
-            frame,
-            proxies,
-            left_leg_pitch,
-            right_leg_pitch,
-            arm_swing,
-            spin_gust: false,
-            gust_ticks: 0,
-            spin_angle: 0.0,
-            wind_tick: 0,
-            saved_frame: frame,
-            saved_proxies: proxies,
-            saved_left_leg_pitch: left_leg_pitch,
-            saved_right_leg_pitch: right_leg_pitch,
-            saved_arm_swing: arm_swing,
-            saved_spin_gust: false,
-            saved_gust_ticks: 0,
-            saved_spin_angle: 0.0,
-            saved_wind_tick: 0,
-        };
-        anime.apply_wind()?;
-        Ok(anime)
-    }
-
-    pub fn apply_wind(&mut self) -> Res {
-        let t = self.wind_tick as f32 * DT;
-        let (s1, c1) = sin_cos(1.6 * t);
-        let (_, c2) = sin_cos(2.1 * t);
-        let gust_active = self.spin_gust || self.gust_ticks > 0;
-        let zones = if gust_active {
-            [
-                WindZone3d::Directional {
-                    velocity: Vec3::new(3.8 + 1.2 * s1, 1.0 + 0.3 * c2, 1.6 * c1),
-                },
-                WindZone3d::Vortex {
-                    center: self.frame.p,
-                    axis: Vec3::Y,
-                    tangential_speed: 7.5,
-                    inward_pull: -1.8,
-                    radius: 1.0,
-                },
-                WindZone3d::Turbulence {
-                    strength: 2.4,
-                    frequency: 2.2,
-                    speed: 3.4,
-                    seed: 42,
-                },
-            ]
+/// Builds a 180-dynamic-body interlocking 3D citadel for live WASM stress testing:
+/// - 96 perimeter citadel wall bricks (6 floors x 16 alternating bricks)
+/// - 48 corner watchtower blocks (4 corners x 12 tiers)
+/// - 36 mixed courtyard / battlement props (boxes, spheres, cylinders)
+fn build_stress_citadel(world: &mut World3d) -> Res {
+    // 1. Central 6-story octagonal brick ring: 6 * 16 = 96 bricks.
+    let brick_half = Vec3::new(0.56, 0.32, 0.32);
+    let ring_r = 3.25_f32;
+    for level in 0..6usize {
+        let y = 0.32 + level as f32 * 0.645;
+        let phase = if level % 2 == 0 {
+            0.0
         } else {
-            [
-                WindZone3d::Directional {
-                    velocity: Vec3::new(2.4 + 1.3 * s1, 0.35 + 0.25 * c2, 1.0 * c1),
-                },
-                WindZone3d::Turbulence {
-                    strength: 1.45,
-                    frequency: 1.9,
-                    speed: 2.8,
-                    seed: 7,
-                },
-                WindZone3d::Directional {
-                    velocity: Vec3::ZERO,
-                },
-            ]
+            std::f32::consts::PI / 16.0
         };
-        let slice = if gust_active { &zones[..] } else { &zones[..2] };
-        self.skirt.set_wind_zones(slice)?;
-        self.ribbon.set_wind_zones(slice)?;
-        self.hair.set_wind_zones(slice)?;
-        Ok(())
+        for i in 0..16usize {
+            let ang = phase + i as f32 * (std::f32::consts::TAU / 16.0);
+            let (s, c) = sin_cos(ang);
+            let mut desc = BodyDesc3d::dynamic_at(Vec3::new(c * ring_r, y, s * ring_r));
+            // Align brick long X-axis tangent to the ring.
+            desc.rotation = Quat::from_axis_angle(Vec3::Y, -ang + std::f32::consts::FRAC_PI_2);
+            attach(world, desc, Shape3d::Box(Box3d::try_new(brick_half)?), 1.2)?;
+        }
     }
 
-    fn step(&mut self, world: &mut World3d, tick: u32) -> Res {
-        let gust_active = self.spin_gust || self.gust_ticks > 0;
-        if gust_active {
-            let omega_spin = if self.spin_gust { 6.0 } else { 8.0 };
-            self.spin_angle += omega_spin * DT;
-            if self.spin_angle > std::f32::consts::TAU {
-                self.spin_angle -= std::f32::consts::TAU;
+    // 2. Four corner watchtowers (4 * 12 = 48 blocks).
+    let tower_half = Vec3::new(0.48, 0.30, 0.48);
+    for &(tx, tz) in &[(-5.6_f32, -5.6_f32), (5.6, -5.6), (-5.6, 5.6), (5.6, 5.6)] {
+        for tier in 0..12usize {
+            let y = 0.30 + tier as f32 * 0.605;
+            let mut desc = BodyDesc3d::dynamic_at(Vec3::new(tx, y, tz));
+            if tier % 2 == 1 {
+                desc.rotation = Quat::from_axis_angle(Vec3::Y, std::f32::consts::FRAC_PI_4);
+            }
+            attach(world, desc, Shape3d::Box(Box3d::try_new(tower_half)?), 1.1)?;
+        }
+    }
+
+    // 3. Central 3-tier pyramid of 36 mixed boxes, spheres & cylinders inside the citadel.
+    let mut placed = 0usize;
+    for layer in 0..3usize {
+        let y = 0.42 + layer as f32 * 0.88;
+        let side = 4 - layer;
+        for iz in 0..side {
+            for ix in 0..side {
+                if placed >= 36 {
+                    break;
+                }
+                let x = (ix as f32 - (side - 1) as f32 * 0.5) * 0.92;
+                let z = (iz as f32 - (side - 1) as f32 * 0.5) * 0.92;
+                let shape = match placed % 3 {
+                    0 => Shape3d::Box(Box3d::try_new(Vec3::splat(0.38))?),
+                    1 => Shape3d::Cylinder(Cylinder3d::try_new(0.38, 0.34)?),
+                    _ => Shape3d::Sphere(Sphere3d::try_new(0.38)?),
+                };
+                attach(world, BodyDesc3d::dynamic_at(Vec3::new(x, y, z)), shape, 1.0)?;
+                placed += 1;
             }
         }
-        if self.gust_ticks > 0 {
-            self.gust_ticks -= 1;
+    }
+    // Fill remaining props around the inner courtyard up to exact 180 dynamic bodies.
+    while placed < 36 {
+        let k = placed - 29;
+        let ang = k as f32 * (std::f32::consts::TAU / 7.0);
+        let (s, c) = sin_cos(ang);
+        let pos = Vec3::new(c * 5.2, 0.45, s * 5.2);
+        let shape = if placed % 2 == 0 {
+            Shape3d::Sphere(Sphere3d::try_new(0.42)?)
+        } else {
+            Shape3d::Cylinder(Cylinder3d::try_new(0.44, 0.36)?)
+        };
+        attach(world, BodyDesc3d::dynamic_at(pos), shape, 1.2)?;
+        placed += 1;
+    }
+    Ok(())
+}
+
+impl AreasDemo {
+    pub const ZERO_G_CENTER: Vec3 = Vec3::new(-3.2, 3.2, 0.0);
+    pub const ZERO_G_HALF: Vec3 = Vec3::new(2.9, 3.0, 3.2);
+    pub const CORE_CENTER: Vec3 = Vec3::new(3.1, 3.3, 0.0);
+    pub const CORE_RADIUS: f32 = 3.8;
+
+    fn new(world: &mut World3d) -> Res<Self> {
+        // Low perimeter curbs keep floating/orbiting bodies comfortably framed.
+        for (p, half) in [
+            (Vec3::new(0.0, 0.45, -7.6), Vec3::new(11.0, 0.45, 0.4)),
+            (Vec3::new(0.0, 0.45, 7.6), Vec3::new(11.0, 0.45, 0.4)),
+            (Vec3::new(-10.6, 0.45, 0.0), Vec3::new(0.4, 0.45, 7.2)),
+            (Vec3::new(10.6, 0.45, 0.0), Vec3::new(0.4, 0.45, 7.2)),
+        ] {
+            block(world, BodyDesc3d::static_at(p), half)?;
         }
-        self.wind_tick = tick + 1;
-        let (frame, left_pitch, right_pitch, arm_swing) = anime_motion(tick + 1, self.spin_angle);
-        self.frame = frame;
-        self.left_leg_pitch = left_pitch;
-        self.right_leg_pitch = right_pitch;
-        self.arm_swing = arm_swing;
-        self.proxies = anime_proxies(left_pitch, right_pitch);
 
-        self.skirt.set_reference_frame(frame, DT)?;
-        let ribbon_pose = BodyPose3d::new(
-            frame.p + frame.q.rotate(Vec3::new(-0.08, 0.04, -0.14)),
-            frame.q,
-        );
-        self.ribbon.set_reference_frame(ribbon_pose, DT)?;
-        self.hair.set_reference_frame(frame, DT)?;
-        self.apply_wind()?;
+        let mut system = PhysicsAreaSystem3d::with_capacity(4);
+        // 1. Left Zero-G Updraft Chamber.
+        system.add_area(PhysicsAreaDesc3d {
+            pose: BodyPose3d::new(Self::ZERO_G_CENTER, Quat::IDENTITY),
+            shape: PhysicsAreaShape3d::Box {
+                half_extents: Self::ZERO_G_HALF,
+            },
+            priority: 5,
+            gravity: AreaGravityMode3d::Override(Vec3::new(0.0, 0.35, 0.0)),
+            linear_damping: 0.45,
+            angular_damping: 0.25,
+            wind: Some(AreaWind3d {
+                velocity: Vec3::new(0.0, 2.4, 0.0),
+                air_density: 1.2,
+                drag_coefficient: 1.0,
+                gust_amplitude: Vec3::new(1.4, 0.9, 1.4),
+            }),
+            ..Default::default()
+        })?;
 
-        for (idx, p) in self.proxies.iter().enumerate() {
-            self.skirt.update_local_collider_pose(idx, p.shape)?;
-            self.hair.update_local_collider_pose(idx, p.shape)?;
+        // 2. Right Planetary Zero-G Shell (cancels world gravity inside orbital sphere).
+        system.add_area(PhysicsAreaDesc3d {
+            pose: BodyPose3d::new(Self::CORE_CENTER, Quat::IDENTITY),
+            shape: PhysicsAreaShape3d::Sphere {
+                radius: Self::CORE_RADIUS,
+            },
+            priority: 10,
+            gravity: AreaGravityMode3d::Override(Vec3::ZERO),
+            linear_damping: 0.08,
+            angular_damping: 0.10,
+            ..Default::default()
+        })?;
+
+        // 3. Right Planetary Point-Gravity Core (toggleable to upward anti-gravity pulse).
+        let core_id = system.add_area(Self::core_desc(false))?;
+
+        // 10 weightless shapes in the left Zero-G chamber.
+        for i in 0..10usize {
+            let ang = i as f32 * (std::f32::consts::TAU / 10.0);
+            let (s, c) = sin_cos(ang);
+            let pos = Self::ZERO_G_CENTER
+                + Vec3::new(c * 1.45, (i as f32 - 4.5) * 0.32, s * 1.45);
+            let mut desc = BodyDesc3d::dynamic_at(pos);
+            desc.angular_velocity = Vec3::new(0.5, 0.8, -0.4);
+            let shape = match i % 3 {
+                0 => Shape3d::Box(Box3d::try_new(Vec3::splat(0.34))?),
+                1 => Shape3d::Sphere(Sphere3d::try_new(0.36)?),
+                _ => Shape3d::Capsule(Capsule3d::try_vertical(0.22, 0.26)?),
+            };
+            attach(world, desc, shape, 1.0)?;
         }
 
-        self.skirt.prepare_step(world, DT, &InlineScheduler)?;
-        self.ribbon.prepare_step(world, DT, &InlineScheduler)?;
-        self.hair.step(world, DT)
+        // 10 orbital satellites circling the right Planetary Core.
+        for i in 0..10usize {
+            let ang = i as f32 * (std::f32::consts::TAU / 10.0);
+            let (s, c) = sin_cos(ang);
+            let r = 1.9 + (i % 2) as f32 * 0.55;
+            let elev = ((i % 3) as f32 - 1.0) * 0.55;
+            let pos = Self::CORE_CENTER + Vec3::new(c * r, elev, s * r);
+            let tangent = Vec3::new(-s, 0.18 * c, c).normalize_or_zero();
+            let mut desc = BodyDesc3d::dynamic_at(pos);
+            desc.linear_velocity = tangent * 4.9;
+            desc.angular_velocity = Vec3::new(0.4, 0.6, 0.3);
+            let shape = if i % 2 == 0 {
+                Shape3d::Sphere(Sphere3d::try_new(0.32)?)
+            } else {
+                Shape3d::Box(Box3d::try_new(Vec3::splat(0.30))?)
+            };
+            attach(world, desc, shape, 1.0)?;
+        }
+
+        let mut saved = PhysicsAreaState3d::default();
+        system.capture_state(&mut saved);
+        Ok(Self {
+            system,
+            saved,
+            core_id,
+            inverted: false,
+            saved_inverted: false,
+        })
+    }
+
+    fn core_desc(inverted: bool) -> PhysicsAreaDesc3d {
+        PhysicsAreaDesc3d {
+            pose: BodyPose3d::new(Self::CORE_CENTER, Quat::IDENTITY),
+            shape: PhysicsAreaShape3d::Sphere {
+                radius: Self::CORE_RADIUS,
+            },
+            priority: 10,
+            gravity: if inverted {
+                AreaGravityMode3d::Additive(Vec3::new(0.0, 12.0, 0.0))
+            } else {
+                AreaGravityMode3d::PointGravity {
+                    center_local: Vec3::ZERO,
+                    acceleration: 14.0,
+                    falloff_radius: 2.0,
+                    max_acceleration: 24.0,
+                }
+            },
+            ..Default::default()
+        }
+    }
+
+    fn toggle(&mut self) -> Res {
+        self.inverted = !self.inverted;
+        self.system
+            .set_area_desc(self.core_id, Self::core_desc(self.inverted))
     }
 
     fn capture(&mut self) {
-        self.saved_frame = self.frame;
-        self.saved_proxies = self.proxies;
-        self.saved_left_leg_pitch = self.left_leg_pitch;
-        self.saved_right_leg_pitch = self.right_leg_pitch;
-        self.saved_arm_swing = self.arm_swing;
-        self.saved_spin_gust = self.spin_gust;
-        self.saved_gust_ticks = self.gust_ticks;
-        self.saved_spin_angle = self.spin_angle;
-        self.saved_wind_tick = self.wind_tick;
+        self.system.capture_state(&mut self.saved);
+        self.saved_inverted = self.inverted;
+    }
+
+    fn restore(&mut self) -> Res {
+        self.system.restore_state(&self.saved)?;
+        self.inverted = self.saved_inverted;
+        Ok(())
+    }
+}
+
+impl CableDemo {
+    fn new(world: &mut World3d) -> Res<Self> {
+        // Static crane pylon well clear on the left + horizontal cantilever boom.
+        block(
+            world,
+            BodyDesc3d::static_at(Vec3::new(-6.2, 3.3, 0.0)),
+            Vec3::new(0.28, 3.3, 0.28),
+        )?;
+        block(
+            world,
+            BodyDesc3d::static_at(Vec3::new(-4.0, 6.45, 0.0)),
+            Vec3::new(2.4, 0.18, 0.24),
+        )?;
+        // Obstacle wrap guide bar placed directly in the pendulum's forward sweep so the cable
+        // visibly bends/wraps around it and whips the heavy ball into the crate stack!
+        block(
+            world,
+            BodyDesc3d::static_at(Vec3::new(-0.75, 4.25, 0.0)),
+            Vec3::new(0.26, 0.26, 1.5),
+        )?;
+
+        // Heavy 200+ kg wrecking ball (500:1 mass ratio vs crates) starting cleanly inside gantry.
+        let mut ball_desc = BodyDesc3d::dynamic_at(Vec3::new(-4.85, 4.35, 0.0));
+        ball_desc.linear_velocity = Vec3::new(3.2, -0.8, 0.0);
+        let ball = attach(
+            world,
+            ball_desc,
+            Shape3d::Sphere(Sphere3d::try_new(0.65)?),
+            180.0,
+        )?;
+
+        let mut desc = CableDesc3d::new(
+            CableEndpoint3d::World(Vec3::new(-2.0, 6.25, 0.0)),
+            CableEndpoint3d::Body {
+                body: ball,
+                local_anchor: Vec3::new(0.0, 0.65, 0.0),
+            },
+            3.65,
+        );
+        desc.min_length = 2.0;
+        desc.max_reel_length = 5.6;
+        desc.damping = 0.06;
+        desc.wrap_offset = 0.04;
+        let handle = world.create_cable(desc)?;
+
+        // Target 3x4 stack of light crates right in the wrapped whip arc.
+        for row in 0..4usize {
+            for col in 0..3usize {
+                let x = 0.75 + col as f32 * 0.88;
+                let y = 0.42 + row as f32 * 0.86;
+                let mut crate_desc = BodyDesc3d::dynamic_at(Vec3::new(x, y, 0.0));
+                crate_desc.linear_damping = 0.35;
+                block(world, crate_desc, Vec3::splat(0.41))?;
+            }
+        }
+
+        Ok(Self {
+            handle,
+            ball,
+            reel_in: false,
+            saved_reel_in: false,
+        })
+    }
+}
+
+impl TrackedDemo {
+    fn new(world: &mut World3d) -> Res<Self> {
+        // Flush dual-slope ramp bridge (meets y = 0.0 seamlessly at z = +-5.8, crest y = 0.744 m).
+        let mut up = BodyDesc3d::static_at(Vec3::new(0.0, 0.222, -3.3));
+        up.rotation = Quat::from_axis_angle(Vec3::X, -0.15);
+        block(world, up, Vec3::new(2.8, 0.15, 2.5))?;
+
+        block(
+            world,
+            BodyDesc3d::static_at(Vec3::new(0.0, 0.594, 0.0)),
+            Vec3::new(2.8, 0.15, 1.05),
+        )?;
+
+        let mut down = BodyDesc3d::static_at(Vec3::new(0.0, 0.222, 3.3));
+        down.rotation = Quat::from_axis_angle(Vec3::X, 0.15);
+        block(world, down, Vec3::new(2.8, 0.15, 2.5))?;
+
+        // Tracked vehicle chassis (2,800 kg) with 2 banks x 4 roadwheels.
+        let chassis = world.create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.92, -7.4)))?;
+        let half = Vec3::new(1.02, 0.34, 1.65);
+        let mut hull = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(half)?));
+        hull.density = 2800.0 / (8.0 * half.x * half.y * half.z);
+        world.attach_shape(chassis, hull)?;
+
+        let mut desc = TrackedVehicleDesc3d::new(4, 1.85, 2.7);
+        desc.drive_torque = 2800.0;
+        let controller = TrackedVehicleController3d::register(world, 2, chassis, desc)?;
+        Ok(Self {
+            controller,
+            dir: 1,
+            pivot: false,
+            brake_ticks: 20,
+            saved_dir: 1,
+            saved_pivot: false,
+            saved_brake_ticks: 20,
+        })
+    }
+
+    fn step(&mut self, world: &mut World3d) -> Res {
+        let chassis = self.controller.chassis();
+        let pose = world
+            .body_transform(chassis)
+            .unwrap_or(BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY));
+        let (lin_v, ang_v) = world
+            .body_velocity(chassis)
+            .unwrap_or((Vec3::ZERO, Vec3::ZERO));
+        let fwd = pose.q.rotate(Vec3::Z);
+
+        let input = if self.pivot {
+            TrackedVehicleInput3d::from_throttle_steer(0.0, 0.78)
+        } else {
+            if self.dir > 0 && pose.p.z >= 7.0 {
+                self.dir = -1;
+                self.brake_ticks = 26;
+            } else if self.dir < 0 && pose.p.z <= -7.0 {
+                self.dir = 1;
+                self.brake_ticks = 26;
+            }
+            if self.brake_ticks > 0 {
+                self.brake_ticks -= 1;
+                TrackedVehicleInput3d {
+                    left_brake: 0.9,
+                    right_brake: 0.9,
+                    ..Default::default()
+                }
+            } else {
+                let speed_fwd = lin_v.dot(fwd);
+                let throttle = if self.dir > 0 {
+                    if speed_fwd < 4.2 { 0.62 } else { 0.15 }
+                } else if speed_fwd > -4.2 {
+                    -0.62
+                } else {
+                    -0.15
+                };
+                // Gentle differential track steer keeps the tank aligned down the ramp lane.
+                let steer = if self.dir > 0 {
+                    clamp_f32(-(0.18 * pose.p.x + 0.75 * fwd.x + 0.20 * ang_v.y), -0.35, 0.35)
+                } else {
+                    clamp_f32(0.18 * pose.p.x - 0.75 * fwd.x - 0.20 * ang_v.y, -0.35, 0.35)
+                };
+                TrackedVehicleInput3d::from_throttle_steer(throttle, steer)
+            }
+        };
+        self.controller.step(world, DT, input)
+    }
+
+    fn capture(&mut self) {
+        self.saved_dir = self.dir;
+        self.saved_pivot = self.pivot;
+        self.saved_brake_ticks = self.brake_ticks;
     }
 
     fn restore(&mut self) {
-        self.frame = self.saved_frame;
-        self.proxies = self.saved_proxies;
-        self.left_leg_pitch = self.saved_left_leg_pitch;
-        self.right_leg_pitch = self.saved_right_leg_pitch;
-        self.arm_swing = self.saved_arm_swing;
-        self.spin_gust = self.saved_spin_gust;
-        self.gust_ticks = self.saved_gust_ticks;
-        self.spin_angle = self.saved_spin_angle;
-        self.wind_tick = self.saved_wind_tick;
+        self.dir = self.saved_dir;
+        self.pivot = self.saved_pivot;
+        self.brake_ticks = self.saved_brake_ticks;
     }
 }
 

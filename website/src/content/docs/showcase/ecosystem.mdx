@@ -1,0 +1,135 @@
+---
+title: "Ecosystem"
+description: "Companion pure-Rust crates that compose cleanly with Baryx—deterministic math, rollback netcode, game AI, skeletal animation, retained HUD UI, and the Nara game engine."
+tableOfContents: false
+---
+
+Baryx is designed as a focused, host-agnostic physics library. It composes cleanly with a family of independent, pure-Rust game runtime crates sharing the same `#![no_std]` discipline, data-oriented architecture, and cross-ISA determinism philosophy.
+
+<div class="alma-page" style="margin-top: 1.5rem;">
+  <div class="alma-cards">
+    <div class="alma-card">
+      <span class="alma-icon" data-tone="cyan" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M4 17 10 7l4 7 3-4 3 7"/></svg>
+      </span>
+      <h3>verim</h3>
+      <p>Zero-dependency, zero-allocation deterministic 2D/3D math and 5-backend SIMD (<code>Scalar4</code>, <code>Sse2</code>, <code>Avx2</code>, <code>Neon</code>, <code>Wasm128</code>) powering bit-exact simulation across the whole stack.</p>
+      <div class="alma-chips">
+        <span class="alma-chip">Math &amp; SIMD</span>
+        <span class="alma-chip">no_std</span>
+      </div>
+      <div class="alma-row-actions" style="margin-top: 14px;">
+        <a class="alma-row-btn" href="https://crates.io/crates/verim">crates.io ↗</a>
+        <a class="alma-row-btn" href="/baryx/determinism/verim-math/">Guide</a>
+      </div>
+    </div>
+
+    <div class="alma-card">
+      <span class="alma-icon" data-tone="amber" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 3-6.3M4 4v5h5"/></svg>
+      </span>
+      <h3>reelback</h3>
+      <p>Engine-agnostic, <code>#![no_std]</code> Sans-IO multiplayer synchronization, transactional rollback, and Iris-style state replication microkernel. Pairs directly with Baryx snapshots and <code>BARYXDLT</code> deltas. Scheduled for crates.io right after the next Baryx release.</p>
+      <div class="alma-chips">
+        <span class="alma-chip">Netcode &amp; Rollback</span>
+        <span class="alma-chip">Coming soon</span>
+      </div>
+      <div class="alma-row-actions" style="margin-top: 14px;">
+        <a class="alma-row-btn" href="https://frankorz.com/reelback/">Website ↗</a>
+        <a class="alma-row-btn" href="https://github.com/Latias94/reelback">GitHub ↗</a>
+      </div>
+    </div>
+
+    <div class="alma-card">
+      <span class="alma-icon" data-tone="violet" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3m0 12v3M3 12h3m12 0h3m-3.6-6.4-2.1 2.1m-6.6 6.6-2.1 2.1m0-10.8 2.1 2.1m6.6 6.6 2.1 2.1"/></svg>
+      </span>
+      <h3>krisix</h3>
+      <p>Deterministic <code>#![no_std]</code> game AI decision microkernel built on <code>verim</code>: Utility AI/IAUS scoring, HTN planning, spatial EQS/flow fields, and full-width SIMD crowd arbitration.</p>
+      <div class="alma-chips">
+        <span class="alma-chip">Game AI</span>
+        <span class="alma-chip">HTN &amp; EQS</span>
+      </div>
+      <div class="alma-row-actions" style="margin-top: 14px;">
+        <a class="alma-row-btn" href="https://crates.io/crates/krisix">crates.io ↗</a>
+        <a class="alma-row-btn" href="https://docs.rs/krisix">docs.rs ↗</a>
+      </div>
+    </div>
+
+    <div class="alma-card">
+      <span class="alma-icon" data-tone="mint" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M5 19 10 9l4 5 5-9"/><circle cx="5" cy="19" r="1.5"/><circle cx="19" cy="5" r="1.5"/></svg>
+      </span>
+      <h3>prepose</h3>
+      <p>Deterministic <code>#![no_std]</code> skeletal animation frontend handling offline clip compression, AoSoA&lt;8&gt; SIMD pose blending, root motion extraction, and fast-path forward kinematics.</p>
+      <div class="alma-chips">
+        <span class="alma-chip">Animation</span>
+        <span class="alma-chip">SIMD Blending</span>
+      </div>
+      <div class="alma-row-actions" style="margin-top: 14px;">
+        <a class="alma-row-btn" href="https://crates.io/crates/prepose">crates.io ↗</a>
+        <a class="alma-row-btn" href="https://docs.rs/prepose">docs.rs ↗</a>
+      </div>
+    </div>
+
+    <div class="alma-card">
+      <span class="alma-icon" data-tone="sakura" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="5" r="2"/><path d="M12 7v5m0 0-4 7m4-7 4 7M7 11l5 1 5-1"/></svg>
+      </span>
+      <h3>afterpose</h3>
+      <p>Engine-agnostic deterministic pose post-processing pipeline between sampling and skinning: inertialization, Two-Bone / Aim / LookAt / FABRIK / CCD IK, foot-planting, and spring bones.</p>
+      <div class="alma-chips">
+        <span class="alma-chip">IK &amp; Foot-Plant</span>
+        <span class="alma-chip">Post-Pose</span>
+      </div>
+      <div class="alma-row-actions" style="margin-top: 14px;">
+        <a class="alma-row-btn" href="https://crates.io/crates/afterpose">crates.io ↗</a>
+        <a class="alma-row-btn" href="https://docs.rs/afterpose">docs.rs ↗</a>
+      </div>
+    </div>
+
+    <div class="alma-card">
+      <span class="alma-icon" data-tone="indigo" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M9 9v11"/></svg>
+      </span>
+      <h3>fret</h3>
+      <p>Hostless retained UI in pure Rust for game HUDs, 3D workbenches, and desktop tools. Author in <code>.fret</code> and render into <code>wgpu::RenderPass</code>, CPU pixels, or a C99 render packet.</p>
+      <div class="alma-chips">
+        <span class="alma-chip">Game HUD</span>
+        <span class="alma-chip">Retained UI</span>
+      </div>
+      <div class="alma-row-actions" style="margin-top: 14px;">
+        <a class="alma-row-btn" href="https://crates.io/crates/fret">crates.io ↗</a>
+        <a class="alma-row-btn" href="https://fret-ui.dev">fret-ui.dev ↗</a>
+        <a class="alma-row-btn" href="https://github.com/fret-ui/fret">GitHub ↗</a>
+      </div>
+    </div>
+  </div>
+
+  <div class="alma-group" style="margin-top: 20px;">
+    <div class="alma-rows">
+      <div class="alma-row">
+        <div class="alma-row-main">
+          <span class="alma-row-icon" data-tone="cyan">NARA</span>
+          <div class="alma-row-title">
+            <strong>Nara — Open-Source Rust 2D &amp; 3D Game Engine</strong>
+            <span>Lean Rust game engine targeting desktop and WebGPU, integrating PBR/painterly rendering with the deterministic physics, animation, UI, and netcode stack.</span>
+          </div>
+        </div>
+        <div class="alma-row-actions">
+          <a class="alma-row-btn" href="https://github.com/Latias94/nara">GitHub ↗</a>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+## How the pieces fit in one fixed tick
+
+Every crate is standalone—you can adopt Baryx alone in Bevy, Fyrox, Macroquad, or a custom C/C++/Rust engine—or combine the stack cleanly in a single deterministic game loop:
+
+1. **Netcode (`reelback`)** collects confirmed/predicted peer inputs and triggers snapshot rollbacks when late packets arrive.
+2. **AI (`krisix`)** scores tactical actions, spatial queries, and crowd commands deterministically on `verim`.
+3. **Animation (`prepose` → `afterpose`)** samples and blends skeletal clips, feeds root motion to `baryx-character`, and runs IK / foot-planting / ragdoll targets against live Baryx raycasts.
+4. **Physics (`baryx`)** advances rigid bodies, joints, vehicles, characters, ragdolls, and secondary cloth/hair in one fixed step.
+5. **HUD & Engine (`fret` / `nara`)** renders the scene and retained game UI from the published transforms without coupling simulation state to the renderer.
