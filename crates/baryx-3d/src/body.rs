@@ -340,6 +340,7 @@ pub(crate) struct BodySim3d<P> {
     pub angular_damping: f32,
     pub gravity_scale: f32,
     pub sleep: f32,
+    pub sleep_drift: [Vec3; 3],
     pub steps: u32,
     pub iters: u32,
     pub motion: MotionLimits,
@@ -369,6 +370,11 @@ impl MotionLimits {
     }
 }
 impl<P: WorldPos3> BodySim3d<P> {
+    pub(crate) fn reset_sleep(&mut self) {
+        self.sleep = 0.;
+        self.sleep_drift = [Vec3::ZERO; 3];
+    }
+
     pub(crate) fn clear_forces(&mut self) {
         self.force = Vec3::ZERO;
         self.torque = Vec3::ZERO;

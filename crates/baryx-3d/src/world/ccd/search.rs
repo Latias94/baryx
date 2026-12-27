@@ -693,9 +693,9 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 hit.status,
                                 ShapeCastStatus::Hit | ShapeCastStatus::IterationCap
                             ) || (hit.status == ShapeCastStatus::InitialOverlap
-                                    // There is no new TOI for a pair already deeper than
-                                    // the contact skin. Its recovery belongs to the solver.
-                                    && hit.separation >= -budget
+                                    // Test additional closing travel even for a deep start.
+                                    // Separating recovery remains free to leave the overlap.
+                                    && (hit.separation >= -budget || relative.length_squared().is_finite())
                                     && (t0 == 0. || push.is_some()))
                             {
                                 accept(SweepContact {
@@ -752,12 +752,20 @@ impl<P: WorldPos3> SweepScene<'_, P> {
             if (bullet && self.s.config.enable_dynamic_ccd)
                 || self.moving.kinematics.is_some_and(|a| a.intersects(area))
             {
-                self.moving
-                    .visit(self.awake, area, da.filter, mode, ordered, |i, travel| {
+                self.moving.visit(
+                    self.awake,
+                    area,
+                    da.filter,
+                    mode,
+                    slot.flags() & body_flags::IS_BULLET != 0
+                        && self.s.config.enable_dynamic_ccd
+                        && self.solver.tracks.bullets,
+                    |i, travel| {
                         if i != id.index {
                             test(i, Some(travel));
                         }
-                    });
+                    },
+                );
             }
             if sweep_static {
                 self.s
@@ -1004,12 +1012,18 @@ impl SweepHit {
         Ok((tangent, speed))
     }
 
-    pub(super) fn order(self, source: usize, secondary: bool) -> Reverse<SweepOrder> {
+    pub(super) fn order(
+        self,
+        source: usize,
+        secondary: bool,
+        generation: u8,
+    ) -> Reverse<SweepOrder> {
         Reverse(SweepOrder {
             time: self.time.to_bits(),
             key: self.key,
             source,
             secondary,
+            generation,
         })
     }
 

@@ -207,7 +207,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let slot = self.s.slot(id)?;
         if slot.set_index < FIRST_SLEEPING_SET {
             if slot.set_index == SET_AWAKE {
-                self.s.sim_mut(slot).sleep = 0.0;
+                self.s.sim_mut(slot).reset_sleep();
             }
             return Ok(());
         }
@@ -225,7 +225,15 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.proxy(id, false)?;
             }
             s.set_index = SET_AWAKE;
-            self.put(s, BodySim3d { sleep: 0.0, ..b }, Default::default())?;
+            self.put(
+                s,
+                BodySim3d {
+                    sleep: 0.0,
+                    sleep_drift: Default::default(),
+                    ..b
+                },
+                Default::default(),
+            )?;
             self.proxies(self.s.slot(b.id)?, true)?;
         }
         for &p in &slab.contacts.pairs {
@@ -608,11 +616,12 @@ impl<P: WorldPos3> World3dCore<P> {
                             1.,
                             mode,
                             |hit| {
-                                if hit.status != ShapeCastStatus::Hit
-                                    || hit
-                                        .contact_normal
-                                        .dot(d + spin.cross(arm + hit.witness_target - ta.p))
-                                        <= 0.
+                                if hit.status != ShapeCastStatus::IterationCap
+                                    && (hit.status != ShapeCastStatus::Hit
+                                        || hit
+                                            .contact_normal
+                                            .dot(d + spin.cross(arm + hit.witness_target - ta.p))
+                                            <= 0.)
                                 {
                                     return;
                                 }

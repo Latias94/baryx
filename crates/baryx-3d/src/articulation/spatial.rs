@@ -278,15 +278,21 @@ fn min_eigenvalue_lower_bound(center: &SpatialMat6) -> Checked<f64> {
     Ok(1. / max_inv)
 }
 
+impl Link {
+    pub(crate) fn centered_inertia(&self) -> SpatialMat6 {
+        // Shift link inertia from the inboard joint frame back to the center of mass.
+        let x = SpatialMat6::x(Transform3 {
+            p: -self.com,
+            q: Quat::IDENTITY,
+        });
+        let mut center = SpatialMat6::default();
+        center.accumulate(&x, &self.inertia);
+        center
+    }
+}
+
 pub(crate) fn link_min_inertia_at_com(link: &Link) -> Checked<f64> {
-    // Shift link.inertia from the inboard joint frame back to the center of mass.
-    let x = SpatialMat6::x(Transform3 {
-        p: -link.com,
-        q: Quat::IDENTITY,
-    });
-    let mut center = SpatialMat6::default();
-    center.accumulate(&x, &link.inertia);
-    min_eigenvalue_lower_bound(&center)
+    min_eigenvalue_lower_bound(&link.centered_inertia())
 }
 
 pub(super) fn about(world: Transform3, origin: Vec3) -> SpatialMat6 {

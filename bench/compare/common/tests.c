@@ -87,8 +87,18 @@ int compare_fixtures(void) {
             CHECK(dynamic == (r->dimension == 3 ? 5000 : 528));
         if (r->work == Sleeping)
             CHECK(dynamic == 200 + asleep && r->threads == 1);
-        if (r->work == Mixed || r->work == DropMesh)
+        if (r->work == DropMesh)
             CHECK(s.shapes->triangle_count == 32768);
+        if (r->work == Mixed) {
+            CHECK(s.shapes->triangle_count == 32768 + 512);
+            for (unsigned side = 0; side < 2; side++) {
+                for (unsigned x = 0; x <= 128; x++) {
+                    const float *top = s.vertices[(129 + side) * 129 + x];
+                    const float *base = s.vertices[side * 128 * 129 + x];
+                    CHECK(top[0] == base[0] && top[2] == base[2] && top[1] - base[1] == 2);
+                }
+            }
+        }
         if (r->work == TerrainRay)
             CHECK(s.shapes->triangle_count == 131072);
         if (r->work == Heavy)
@@ -187,6 +197,16 @@ int compare_quality(void) {
         else if (r->work == Mixed || r->work == DropMesh) {
             states[1].pose.position[1] = -1;
             CHECK(terrain_depth(&s, states + 1, s.shapes + 1) > 1);
+        } else if (r->work == Stacks) {
+            /* Four millimetres per layer is legal even at the 50th layer. */
+            for (unsigned i = 1; i < r->count; i++)
+                states[i].pose.position[1] -= .004f * (1 + (i - 1) % 50);
+            observe(o, &s, states, &q, 60, 0, 0);
+            observe(o, &s, states, &q, 61, 1, 0);
+            CHECK(!q.failure && q.drift == 0 && q.tail_mm > 3);
+            states[50].pose.position[0] += .11f;
+            observe(o, &s, states, &q, 62, 1, 1);
+            CHECK(q.failure && q.drift > .1);
         } else if (s.fixture.joint_count) {
             observe(o, &s, states, &q, 1, 1, 1);
             CHECK(!q.failure && q.rms_mm == 0);

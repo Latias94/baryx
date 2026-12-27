@@ -947,9 +947,21 @@ impl<P: WorldPos3> World3dCore<P> {
         f: impl Into<QueryFilter3d>,
         out: &mut Vec<ShapeId>,
     ) -> Res {
-        let t = t.into();
+        self.collect_overlap_shape(a, t.into(), f, out, |_, id| id)?;
+        out.sort_unstable();
+        Ok(())
+    }
+    pub(in crate::world) fn collect_overlap_shape<T>(
+        &self,
+        a: &Shape3d,
+        t: BodyPose3d<P>,
+        f: impl Into<QueryFilter3d>,
+        out: &mut Vec<T>,
+        map: impl Fn(BodyId, ShapeId) -> T,
+    ) -> Res {
         let ta = start(a, t)?;
         let f = f.into().validated()?;
+
         out.clear();
         self.visit(
             t.p.conservative_world_aabb(a.compute_aabb(ta)),
@@ -962,11 +974,11 @@ impl<P: WorldPos3> World3dCore<P> {
                 if primitive_overlap(a, ta, shape, tb).unwrap_or_else(|| {
                     geom::overlap_shape_3d(a, ta, shape, tb, self.s.config.simd_mode)
                 }) {
-                    out.push(sh.id)
+                    out.push(map(b.id, sh.id))
                 }
             },
         );
-        out.sort_unstable();
+
         Ok(())
     }
     /// Nearest boundary within a finite search radius (best-first BVH pruned, zero alloc).

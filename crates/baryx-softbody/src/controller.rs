@@ -15,8 +15,10 @@ use crate::{
 };
 use alloc::{vec, vec::Vec};
 use baryx_3d::{
-    Aabb3, BodyId, BodyPose3d, CollisionFilter, CoreCheckpoint3d, DVec3, InlineScheduler, Quat,
-    TaskScheduler, Transform3, Vec3, World3dCore, WorldPos3,
+    Aabb3, BodyId, BodyPose3d, BuoyancySurface3d, CollisionFilter, CoreCheckpoint3d, DVec3,
+    ExplosionDesc3d, InlineScheduler, PhysicsAreaSystem3d, Quat, QueryView3d, SensorMode, Shape3d,
+    ShapeDesc3d, Sphere3d, TaskScheduler, Transform3, Vec3, World3dCore, WorldPos3,
+    sample_submerged_shapes,
 };
 use baryx_foundation::{
     fp_guard::DeterministicFpGuard,
@@ -327,6 +329,28 @@ impl<P: WorldPos3> SoftBodyController3d<P> {
         result
     }
 }
+fn fluid_impulse<P: WorldPos3>(
+    surface: &BuoyancySurface3d<P>,
+    dt: f32,
+    gravity: Vec3,
+    point: P,
+    v: Vec3,
+    r: f32,
+    w: f32,
+) -> Result<Vec3> {
+    if r == 0. {
+        return Ok(Vec3::ZERO);
+    }
+    let sphere = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(r)?));
+    let sample =
+        sample_submerged_shapes(point, Quat::IDENTITY, Vec3::ZERO, [Ok(&sphere)], surface)?;
+    let k = (sample.submerged_volume * f64::from(surface.fluid_density) * f64::from(dt)) as f32;
+    let drag = k * surface.linear_drag;
+    Ok(((surface.fluid_velocity - v) * (drag / (1. + w * drag))
+        - gravity * (k * surface.buoyancy_scale))
+        .flush_subnormal())
+}
+
 /// Host-owned soft body. Capture and restore it alongside the rigid world.
 pub struct SoftBodyController3d<P: WorldPos3 = Vec3> {
     asset: SoftBodyAsset3d,
@@ -1017,6 +1041,128 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
             self.frame.wake();
         }
         Ok(())
+    }
+
+    // Stage all particle velocities before publication. Fixed pins, split vertices
+    // and local reference frames follow the same conventions as particle impulses.
+    fn apply_samples(
+        &mut self,
+        mut sample: impl FnMut(P, Vec3, f32, f32) -> Result<Vec3>,
+    ) -> Result<usize> {
+        let _fp = DeterministicFpGuard::enter();
+        let n = self.frame.active_particles;
+        let mut affected = 0;
+        for i in 0..n {
+            let w = self.frame.effective_inv_mass(&self.asset, i);
+            self.velocities[i] = self.frame.velocity[i];
+            if w == 0. {
+                continue;
+            }
+            let radius = self
+                .asset
+                .radii
+                .get(i)
+                .copied()
+                .unwrap_or_else(|| self.frame.dyn_radii[i]);
+            let j = sample(
+                self.particle_position(i)?,
+                self.particle_velocity(i)?,
+                radius,
+                w,
+            )?;
+            if j == Vec3::ZERO {
+                continue;
+            }
+            let local = if self.frame.local_frame_active {
+                self.frame.ref_rot.inv_rotate(j)
+            } else {
+                j
+            };
+            let next = (self.frame.velocity[i] + local * w).flush_subnormal();
+            finite(next.is_finite())?;
+            self.velocities[i] = next;
+            affected += 1;
+        }
+        if affected > 0 {
+            self.frame.velocity[..n].copy_from_slice(&self.velocities[..n]);
+            self.frame.wake();
+        }
+        Ok(affected)
+    }
+
+    /// Apply a blast to particle collision spheres, including static occlusion.
+    pub fn apply_explosion(
+        &mut self,
+        query: &QueryView3d<'_, P>,
+        desc: &ExplosionDesc3d<P>,
+    ) -> Result<usize> {
+        if !desc.filter.collision.matches(self.config.collision_filter)
+            || desc.filter.body_types & 4 == 0
+            || desc.filter.sensor_mode == SensorMode::Only
+        {
+            return Ok(0);
+        }
+        self.apply_samples(|point, _, radius, _| {
+            if radius == 0. {
+                return Ok(Vec3::ZERO);
+            }
+            let sphere = Shape3d::Sphere(Sphere3d::try_new(radius)?);
+            let tf = Transform3 {
+                p: point.sub_to_f32(desc.position),
+                q: Quat::IDENTITY,
+            };
+            Ok(desc
+                .evaluate_sample(query, &sphere, tf, None)?
+                .map_or(Vec3::ZERO, |x| x.impulse))
+        })
+    }
+
+    /// Apply lift and implicit current drag using the most recent host gravity
+    /// (standard downward gravity before the first step). Returns affected particles.
+    pub fn apply_buoyancy(&mut self, surface: &BuoyancySurface3d<P>, dt: f32) -> Result<usize> {
+        surface.validate()?;
+        finite(dt.is_finite())?;
+        require(dt > 0.)?;
+        let gravity = if self.frame.tick.is_none() {
+            -Vec3::Y * 9.81
+        } else {
+            self.frame.last_gravity
+        };
+        self.apply_samples(|point, v, r, w| fluid_impulse(surface, dt, gravity, point, v, r, w))
+    }
+
+    /// Sample force volumes once per movable particle. The host step supplies
+    /// background gravity, so only the change due to volumes is applied here.
+    pub fn apply_area_fields(
+        &mut self,
+        query: &QueryView3d<'_, P>,
+        areas: &PhysicsAreaSystem3d<P>,
+        dt: f32,
+    ) -> Result<usize> {
+        finite(dt.is_finite())?;
+        require(dt > 0.)?;
+        let filter = self.config.collision_filter;
+        self.apply_samples(|point, v, r, w| {
+            let field = areas.sample_field_at(query, point, filter)?;
+            let mut j = (field.gravity - query.gravity()) * (dt / w) + field.linear_force * dt;
+            j -= v * ((1. - baryx_foundation::math::exp(-dt * field.linear_damping)) / w);
+            if let Some(wind) = field.wind {
+                let flow = wind.velocity - v;
+                let k = 0.5
+                    * wind.air_density
+                    * wind.drag_coefficient
+                    * core::f32::consts::PI
+                    * r
+                    * r
+                    * flow.length()
+                    * dt;
+                j += flow * (k / (1. + k * w));
+            }
+            if let Some(fluid) = field.fluid {
+                j += fluid_impulse(&fluid, dt, field.gravity, point, v, r, w)?;
+            }
+            Ok(j.flush_subnormal())
+        })
     }
 
     /// Applies an instantaneous world-space impulse (`N*s`) to particle `i` and wakes the soft body.

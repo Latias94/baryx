@@ -50,6 +50,8 @@ only_3d = [
     "body_velocity_limits",             # 3D per-body limits complement the integrator caps.
     "set_body_velocity_limits",
     # 3D Featherstone reduced-coordinate articulation trees
+    "query_articulation_buoyancy",
+    "apply_articulation_buoyancy",
     "apply_articulation_link_impulse",
     "apply_articulation_paired_impulse",
     "articulation_gravity_compensation",
@@ -151,6 +153,10 @@ only_3d = [
     "cast_ray_with_collector",
     "cast_ray_with_control",
     "cast_shape_all_targets",
+    # Mixed rigid and articulation owners are specific to the 3D engine.
+    "query_aabb_all_targets",
+    "overlap_shape_all_targets",
+    "overlap_point_all_targets",
     "cast_shape_nonlinear_with_scratch",
     "cast_shape_with_scratch",
     # 3D point-velocity / combiner / digest / user-constraint naming

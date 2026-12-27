@@ -235,6 +235,59 @@ fn passive(
     twice_delta <= 2. * work
 }
 
+/// Integrate independent convex fixtures relative to a common origin. The dry
+/// center is an offset in world axes. Fallible iterators can traverse live slots.
+pub fn sample_submerged_shapes<'a, P: WorldPos3>(
+    position: P,
+    rotation: Quat,
+    center: Vec3,
+    shapes: impl IntoIterator<Item = Res<&'a ShapeDesc3d>>,
+    surface: &BuoyancySurface3d<P>,
+) -> Res<BuoyancyResult3d<P>> {
+    surface.validate()?;
+    finite(valid_pos(position) && rotation.is_finite() && center.is_finite())?;
+    // Project before narrowing. A distant point along a tilted surface
+    // can have large components even when the body is millimetres away.
+    let mut result = BuoyancyResult3d {
+        center_of_buoyancy: position.add_f32(center),
+        relative_center_of_buoyancy: center,
+        ..Default::default()
+    };
+    let mut moment = DVec3::ZERO;
+    for desc in shapes {
+        let desc = desc?;
+        if desc.is_sensor || desc.shape.is_concave() || desc.shape.is_empty() {
+            continue;
+        }
+        if matches!(desc.shape.baked(), Shape3d::HalfSpace(_)) {
+            continue;
+        }
+        let (part, waterplane_area) = geom::submerged::submerged_volume_and_waterplane_relative_3d(
+            &desc.shape,
+            position.to_dvec3(),
+            Transform3 {
+                p: rotation.rotate(desc.local_transform.p),
+                q: rotation * desc.local_transform.q,
+            },
+            surface.surface_point.to_dvec3(),
+            surface.surface_normal,
+        )?;
+        result.waterplane_area += waterplane_area;
+        result.total_volume += part.total_volume;
+        result.submerged_volume += part.submerged_volume;
+        moment += part.center_of_buoyancy.to_dvec3() * part.submerged_volume;
+    }
+    if result.submerged_volume > 0. {
+        result.submerged_fraction = (result.submerged_volume / result.total_volume) as f32;
+        let relative = (moment / result.submerged_volume).sub_to_f32(DVec3::ZERO);
+        result.relative_center_of_buoyancy = relative;
+        result.center_of_buoyancy =
+            P::from_dvec3(position.to_dvec3() + moment / result.submerged_volume);
+        finite(valid_pos(result.center_of_buoyancy))?;
+    }
+    Ok(result)
+}
+
 impl<P: WorldPos3> World3dCore<P> {
     /// Measures all attached non-sensor convex shapes without waking the body.
     /// Intersecting shapes contribute independently. Rounded hulls use their
@@ -246,48 +299,77 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<BuoyancyResult3d<P>> {
         surface.validate()?;
         let b = self.s.sim(self.s.slot(body)?);
-        // Project before narrowing. A distant point along a tilted surface
-        // can have large components even when the body is millimetres away.
-        let mut result = BuoyancyResult3d {
-            center_of_buoyancy: b.com(),
-            relative_center_of_buoyancy: b.rotation.rotate(b.center),
-            ..Default::default()
-        };
-        let mut moment = DVec3::ZERO;
         let mut next = b.head;
-        while let Some(id) = next {
-            let slot = self.s.shape(id)?;
-            next = slot.next;
-            let desc = slot.data();
-            if desc.is_sensor || desc.shape.is_concave() || desc.shape.is_empty() {
-                continue;
-            }
-            if matches!(desc.shape.baked(), Shape3d::HalfSpace(_)) {
-                continue;
-            }
-            let (part, waterplane_area) =
-                geom::submerged::submerged_volume_and_waterplane_relative_3d(
-                    &desc.shape,
-                    b.position.to_dvec3(),
-                    Transform3 {
-                        p: b.rotation.rotate(desc.local_transform.p),
-                        q: b.rotation * desc.local_transform.q,
-                    },
-                    surface.surface_point.to_dvec3(),
-                    surface.surface_normal,
-                )?;
-            result.waterplane_area += waterplane_area;
-            result.total_volume += part.total_volume;
-            result.submerged_volume += part.submerged_volume;
-            moment += part.center_of_buoyancy.to_dvec3() * part.submerged_volume;
+        let shapes = ::core::iter::from_fn(|| {
+            let slot = self.s.shape(next.take()?);
+            Some(slot.map(|sh| {
+                next = sh.next;
+                sh.data()
+            }))
+        });
+        sample_submerged_shapes(
+            b.position,
+            b.rotation,
+            b.rotation.rotate(b.center),
+            shapes,
+            surface,
+        )
+    }
+
+    #[cfg(feature = "articulation")]
+    /// Measure all solids attached to one link without waking it.
+    pub fn query_articulation_buoyancy(
+        &self,
+        id: ArticulationLinkId,
+        surface: &BuoyancySurface3d<P>,
+    ) -> Res<BuoyancyResult3d<P>> {
+        let pose = self.articulation_link_pose(id)?;
+        let (link, shapes) = self.s.trees.link_solids(id)?;
+        sample_submerged_shapes(
+            pose.p,
+            pose.q,
+            pose.q.rotate(link.com),
+            shapes.map(Ok),
+            surface,
+        )
+    }
+
+    #[cfg(feature = "articulation")]
+    /// Apply lift and implicit current and spin drag at the displaced centroid.
+    pub fn apply_articulation_buoyancy(
+        &mut self,
+        id: ArticulationLinkId,
+        surface: &BuoyancySurface3d<P>,
+        dt: f32,
+    ) -> Res<BuoyancyResult3d<P>> {
+        finite(dt.is_finite())?;
+        check(dt > 0.)?;
+        let mut result = self.query_articulation_buoyancy(id, surface)?;
+        let displaced = result.submerged_volume * f64::from(surface.fluid_density);
+        if displaced == 0. || self.s.trees.fixed_base(id)? {
+            return Ok(result);
         }
-        if result.submerged_volume > 0. {
-            result.submerged_fraction = (result.submerged_volume / result.total_volume) as f32;
-            let relative = (moment / result.submerged_volume).sub_to_f32(DVec3::ZERO);
-            result.relative_center_of_buoyancy = relative;
-            result.center_of_buoyancy =
-                P::from_dvec3(b.position.to_dvec3() + moment / result.submerged_volume);
-            finite(valid_pos(result.center_of_buoyancy))?;
+        let (body, rigid) = self.link_rigid(id)?;
+        let arm = result.relative_center_of_buoyancy - body.rotation.rotate(body.center);
+        let relative = rigid.velocity_at(arm) - surface.fluid_velocity;
+        let k = displaced * f64::from(dt);
+        result.buoyancy_impulse =
+            scaled_impulse(self.gravity(), -k * f64::from(surface.buoyancy_scale))?;
+        let (j, t) = coupled_drag(
+            &rigid,
+            arm,
+            relative,
+            SymMat3::rotate_sym(Mat3::from_quat(body.rotation), body.inertia),
+            k * f64::from(surface.linear_drag),
+            k * f64::from(surface.angular_drag) * f64::from(body.inv_mass),
+            (surface.surface_normal, 0.),
+        )?;
+        result.linear_drag_impulse = j;
+        result.angular_drag_impulse = t;
+        let linear = result.buoyancy_impulse + j;
+        if linear != Vec3::ZERO || t != Vec3::ZERO {
+            self.apply_articulation_link_impulse(id, result.center_of_buoyancy, linear, t)?;
+            result.applied = true;
         }
         Ok(result)
     }

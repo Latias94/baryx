@@ -452,7 +452,7 @@ impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn wake_for_material_change(&mut self) -> Res {
         self.wake_all()?;
         for body in &mut self.s.sets.awake_set.sims {
-            body.sleep = 0.;
+            body.reset_sleep();
         }
         self.solver.invalidate_plan();
         Ok(())

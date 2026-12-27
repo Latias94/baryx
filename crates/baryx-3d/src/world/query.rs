@@ -446,9 +446,21 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Replace the output with exact shape AABB overlaps in handle order.
     pub fn query_aabb(&self, a: Aabb3, f: impl Into<QueryFilter3d>, out: &mut Vec<ShapeId>) -> Res {
+        self.collect_query_aabb(a, f, out, |_, id| id)?;
+        out.sort_unstable();
+        Ok(())
+    }
+    pub(in crate::world) fn collect_query_aabb<T>(
+        &self,
+        a: Aabb3,
+        f: impl Into<QueryFilter3d>,
+        out: &mut Vec<T>,
+        map: impl Fn(BodyId, ShapeId) -> T,
+    ) -> Res {
         finite(a.min.is_finite() && a.max.is_finite())?;
         check(a.intersects(a))?;
         let f = f.into().validated()?;
+
         out.clear();
         self.visit(a, f, true, |sh, b| {
             let d = sh.data();
@@ -460,16 +472,28 @@ impl<P: WorldPos3> World3dCore<P> {
                     .intersects(a),
             };
             if overlaps {
-                out.push(sh.id);
+                out.push(map(b.id, sh.id));
             }
         });
-        out.sort_unstable();
+
         Ok(())
     }
     /// Replace output with instances containing a point.
     pub fn overlap_point(&self, p: P, f: impl Into<QueryFilter3d>, out: &mut Vec<ShapeId>) -> Res {
+        self.collect_overlap_point(p, f, out, |_, id| id)?;
+        out.sort_unstable();
+        Ok(())
+    }
+    pub(in crate::world) fn collect_overlap_point<T>(
+        &self,
+        p: P,
+        f: impl Into<QueryFilter3d>,
+        out: &mut Vec<T>,
+        map: impl Fn(BodyId, ShapeId) -> T,
+    ) -> Res {
         finite(valid_pos(p))?;
         let f = f.into().validated()?;
+
         out.clear();
         self.visit(
             p.conservative_world_aabb(Aabb3::new(Vec3::ZERO, Vec3::ZERO)),
@@ -480,11 +504,11 @@ impl<P: WorldPos3> World3dCore<P> {
                 let plane = planes::relative(b, d, p.to_dvec3());
                 let (shape, tf) = relative_shape(b, p, d, plane.as_ref());
                 if geom::point_in_shape_3d(shape, tf, Vec3::ZERO) {
-                    out.push(sh.id);
+                    out.push(map(b.id, sh.id));
                 }
             },
         );
-        out.sort_unstable();
+
         Ok(())
     }
     /// Cast a single-precision world ray.

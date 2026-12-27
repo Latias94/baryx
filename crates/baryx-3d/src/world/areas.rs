@@ -257,6 +257,23 @@ pub struct PhysicsAreaState3d<P: WorldPos3 = Vec3> {
     next: u32,
 }
 
+/// Combined field at a world point. Wind includes the current tick's gust.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AreaFieldSample3d<P = Vec3> {
+    /// World gravity after override and additive fields.
+    pub gravity: Vec3,
+    /// Sum of constant forces in newtons.
+    pub linear_force: Vec3,
+    /// Translation damping rate in inverse seconds.
+    pub linear_damping: f32,
+    /// Rotation damping rate in inverse seconds.
+    pub angular_damping: f32,
+    /// Highest-priority active air flow.
+    pub wind: Option<AreaWind3d>,
+    /// Highest-priority fluid plane in world axes.
+    pub fluid: Option<BuoyancySurface3d<P>>,
+}
+
 /// Persistent force volumes evaluated once before each world step. Reuse the
 /// system and command buffers to retain their high-water capacities.
 #[derive(Default)]
@@ -265,6 +282,10 @@ pub struct PhysicsAreaSystem3d<P: WorldPos3 = Vec3> {
     shapes: Vec<ShapeId>,
     hits: Vec<AreaHit>,
     loads: Vec<(BodyId, Vec3, Vec3)>,
+    #[cfg(feature = "articulation")]
+    link_hits: Vec<(ArticulationLinkId, usize, ShapeId)>,
+    #[cfg(feature = "articulation")]
+    link_loads: Vec<(ArticulationLinkId, P, Vec3, Vec3)>,
 }
 
 /// Persistent volumes for a double-precision position world.
@@ -274,6 +295,149 @@ pub type PhysicsAreaSystem3dF64 = PhysicsAreaSystem3d<DVec3>;
 type AreaHit = (BodyId, usize, ShapeId);
 
 impl<P: WorldPos3> PhysicsAreaSystem3d<P> {
+    /// Sample active volumes at a point without modifying the world or the area system.
+    pub fn sample_field_at(
+        &self,
+        query: &QueryView3d<'_, P>,
+        point: P,
+        filter: CollisionFilter,
+    ) -> Res<AreaFieldSample3d<P>> {
+        finite(valid_pos(point))?;
+        let mut out = AreaFieldSample3d::default();
+        let body = BodySim3d {
+            position: point,
+            rotation: Quat::IDENTITY,
+            ..Default::default()
+        };
+        let mut error = None;
+        let areas = self.state.areas.iter().filter_map(|(_, a)| {
+            if !a.enabled || !filter.matches(a.filter) {
+                return None;
+            }
+            let shape = match a.shape.geometry() {
+                Ok(s) => s,
+                Err(e) => {
+                    error = Some(e);
+                    return None;
+                }
+            };
+            geom::point_in_shape_3d(
+                &shape,
+                Transform3::default(),
+                a.pose.q.inv_rotate(point.sub_to_f32(a.pose.p)),
+            )
+            .then_some(a)
+        });
+        let mut exclusive = i32::MIN;
+        let c = compose(
+            &body,
+            areas.take_while(|a| {
+                if a.priority < exclusive {
+                    return false;
+                }
+                if a.exclusive {
+                    exclusive = a.priority;
+                }
+                if let Some(mut wind) = a.wind
+                    && out.wind.is_none()
+                {
+                    let phase =
+                        (query.step_index() % 256) as f32 * (::core::f32::consts::TAU / 256.);
+                    wind.velocity += wind.gust_amplitude * sin(phase);
+                    wind.gust_amplitude = Vec3::ZERO;
+                    out.wind = Some(wind);
+                }
+                if let Some(w) = a.buoyancy
+                    && out.fluid.is_none()
+                {
+                    let n = a.pose.q.rotate(w.surface_normal).normalize_or_zero();
+                    out.fluid = Some(BuoyancySurface3d {
+                        surface_point: a.pose.p.add_f32(n * w.surface_offset_local),
+                        surface_normal: n,
+                        fluid_density: w.fluid_density,
+                        fluid_velocity: w.fluid_velocity,
+                        linear_drag: w.linear_drag,
+                        angular_drag: w.angular_drag,
+                        buoyancy_scale: 1.,
+                    });
+                }
+                true
+            }),
+        );
+        if let Some(e) = error {
+            return Err(e);
+        }
+        out.gravity = (c.gravity_base.unwrap_or(query.gravity()).to_dvec3() + c.extra_gravity)
+            .sub_to_f32(DVec3::ZERO);
+        out.linear_force = c.force.sub_to_f32(DVec3::ZERO);
+        out.linear_damping = c.linear_damping as f32;
+        out.angular_damping = c.angular_damping as f32;
+        finite(
+            out.gravity.is_finite()
+                && out.linear_force.is_finite()
+                && out.linear_damping.is_finite()
+                && out.angular_damping.is_finite(),
+        )?;
+        Ok(out)
+    }
+
+    #[cfg(feature = "articulation")]
+    fn evaluate_links(&mut self, world: &World3dCore<P>, dt: f32) -> Res {
+        self.link_hits.clear();
+        self.link_loads.clear();
+        if world.s.trees.is_empty() {
+            return Ok(());
+        }
+        for (index, (_, a)) in self.state.areas.iter().enumerate() {
+            if !a.enabled {
+                continue;
+            }
+            let shape = a.shape.geometry()?;
+            let ta = Transform3 {
+                p: Vec3::ZERO,
+                q: a.pose.q,
+            };
+            let bounds = a.pose.p.conservative_world_aabb(shape.compute_aabb(ta));
+            world.visit_link_area(a.pose.p, bounds, a.filter.into(), |link, id, desc, t| {
+                if geom::overlap_shape_3d(&shape, ta, &desc.shape, t, world.s.config.simd_mode) {
+                    self.link_hits.push((link, index, id));
+                }
+            })?;
+        }
+        self.link_hits.sort_unstable();
+        for group in self.link_hits.chunk_by(|a, b| a.0 == b.0) {
+            let id = group[0].0;
+            if world.s.trees.fixed_base(id)? {
+                continue;
+            }
+            let (body, rigid) = world.link_rigid(id)?;
+            self.hits.clear();
+            self.hits.extend(
+                group
+                    .iter()
+                    .map(|&(_, index, shape)| (id.0.body(), index, shape)),
+            );
+            let (force, torque) = body_load(
+                world,
+                &body,
+                rigid,
+                &self.hits,
+                &self.state.areas,
+                world.gravity(),
+                dt,
+            )?;
+            if force != Vec3::ZERO || torque != Vec3::ZERO {
+                self.link_loads.push((
+                    id,
+                    body.com(),
+                    scaled_impulse(force, dt.into())?,
+                    scaled_impulse(torque, dt.into())?,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Create an empty system.
     pub fn new() -> Self {
         Self::default()
@@ -400,6 +564,8 @@ impl<P: WorldPos3> PhysicsAreaSystem3d<P> {
     /// predicted change in linear or angular speed exceeds its sleep threshold.
     pub fn apply(&mut self, world: &mut World3dCore<P>, dt: f32) -> Res<usize> {
         self.evaluate(world, world.gravity(), dt)?;
+        #[cfg(feature = "articulation")]
+        self.evaluate_links(world, dt)?;
         for &(id, _, _) in &self.loads {
             world.preflight_wake(id)?;
         }
@@ -411,10 +577,18 @@ impl<P: WorldPos3> PhysicsAreaSystem3d<P> {
                 world.apply_torque(id, torque)?;
             }
         }
-        Ok(self.loads.len())
+        let count = self.loads.len();
+        #[cfg(feature = "articulation")]
+        let count = {
+            for &(id, p, linear, angular) in &self.link_loads {
+                world.apply_articulation_link_impulse(id, p, linear, angular)?;
+            }
+            count + self.link_loads.len()
+        };
+        Ok(count)
     }
 
-    /// Append the same loads as [Self::apply] in body-handle order. Pass the
+    /// Append the rigid loads as [Self::apply] in body-handle order. Pass the
     /// gravity that will be used for the next step and reuse the command buffer
     /// across ticks. The query view and command submission must refer to the
     /// same world state for bit-exact equivalence to direct application.
@@ -515,24 +689,26 @@ fn point_gravity<P: WorldPos3>(
     delta * (magnitude / distance)
 }
 
-fn body_load<P: WorldPos3>(
-    world: &World3dCore<P>,
+struct Composition {
+    exclusive: i32,
+    gravity_base: Option<Vec3>,
+    extra_gravity: DVec3,
+    force: DVec3,
+    linear_damping: f64,
+    angular_damping: f64,
+}
+fn compose<'a, P: WorldPos3 + 'a>(
     body: &BodySim3d<P>,
-    rigid: Rigid,
-    hits: &[AreaHit],
-    areas: &[(PhysicsAreaId, PhysicsAreaDesc3d<P>)],
-    gravity: Vec3,
-    dt: f32,
-) -> Res<(Vec3, Vec3)> {
+    areas: impl Iterator<Item = &'a PhysicsAreaDesc3d<P>>,
+) -> Composition {
     let mut exclusive = i32::MIN;
-    let baseline = gravity * body.gravity_scale;
+
     let mut gravity_base = None;
     let mut extra_gravity = DVec3::ZERO;
     let mut force = DVec3::ZERO;
     let mut linear_damping = 0.;
     let mut angular_damping = 0.;
-    for group in hits.chunk_by(|a, b| a.1 == b.1) {
-        let area = &areas[group[0].1].1;
+    for area in areas {
         if area.priority < exclusive {
             break;
         }
@@ -565,6 +741,44 @@ fn body_load<P: WorldPos3>(
         linear_damping += f64::from(area.linear_damping);
         angular_damping += f64::from(area.angular_damping);
     }
+    Composition {
+        exclusive,
+        gravity_base,
+        extra_gravity,
+        force,
+        linear_damping,
+        angular_damping,
+    }
+}
+fn fixture<P: WorldPos3>(world: &World3dCore<P>, id: ShapeId) -> Res<&ShapeDesc3d> {
+    #[cfg(feature = "articulation")]
+    if id.generation & 1 == 0 {
+        return world.s.trees.shape_desc(id);
+    }
+    Ok(world.s.shape(id)?.data())
+}
+fn body_load<P: WorldPos3>(
+    world: &World3dCore<P>,
+    body: &BodySim3d<P>,
+    rigid: Rigid,
+    hits: &[AreaHit],
+    areas: &[(PhysicsAreaId, PhysicsAreaDesc3d<P>)],
+    gravity: Vec3,
+    dt: f32,
+) -> Res<(Vec3, Vec3)> {
+    let baseline = gravity * body.gravity_scale;
+    let Composition {
+        exclusive,
+        gravity_base,
+        extra_gravity,
+        mut force,
+        linear_damping,
+        angular_damping,
+    } = compose(
+        body,
+        hits.chunk_by(|a, b| a.1 == b.1)
+            .map(|group| &areas[group[0].1].1),
+    );
     let base = gravity_base.unwrap_or(baseline).to_dvec3();
     let effective_gravity = base + extra_gravity;
     let mass = 1. / f64::from(body.inv_mass);
@@ -672,7 +886,7 @@ fn wind_drag<P: WorldPos3>(
     let direction = scaled_impulse(flow, 1. / speed)?;
     let mut area = 0.;
     for &(_, _, id) in hits {
-        let desc = world.s.shape(id)?.data();
+        let desc = fixture(world, id)?;
         let rotation = body.rotation * desc.local_transform.q;
         area += f64::from(projected_area_3d(
             &desc.shape,
@@ -710,7 +924,7 @@ fn water_load<P: WorldPos3>(
     let mut waterplane = 0.;
     let mut moment = DVec3::ZERO;
     for &(_, _, id) in hits {
-        let desc = world.s.shape(id)?.data();
+        let desc = fixture(world, id)?;
         let (part, cut) = geom::submerged::submerged_volume_and_waterplane_relative_3d(
             &desc.shape,
             DVec3::ZERO,
@@ -741,7 +955,7 @@ fn water_load<P: WorldPos3>(
     if water.quadratic_drag > 0. && speed > 0. {
         let direction = scaled_impulse(relative, 1. / speed)?;
         for &(_, _, id) in hits {
-            let desc = world.s.shape(id)?.data();
+            let desc = fixture(world, id)?;
             let rotation = body.rotation * desc.local_transform.q;
             let area = projected_area_3d(&desc.shape, rotation.inv_rotate(direction));
             linear +=

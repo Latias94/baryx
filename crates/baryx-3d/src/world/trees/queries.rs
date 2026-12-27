@@ -1,18 +1,15 @@
 //! Link queries return generational link handles and preserve rigid query types.
 use super::*;
+enum LinkSearch {
+    Area(Aabb3),
+    Ray(Vec3, f64),
+}
+fn sweep_area<P: WorldPos3>(origin: P, shape: &Shape3d, t: Transform3, delta: Vec3) -> Aabb3 {
+    let b = shape.compute_aabb(t);
+    origin.conservative_world_aabb(b.union(Aabb3::new(b.min + delta, b.max + delta)))
+}
 type LinkRayHit<P> = (UnifiedRayHit3d<P>, Option<u32>, u32);
 impl<P: WorldPos3> World3dCore<P> {
-    fn visit_links(
-        &self,
-        origin: P,
-        filter: CollisionFilter,
-        mut visit: impl FnMut(ArticulationLinkId, &Shape3d, Transform3),
-    ) -> Res {
-        finite(valid_pos(origin))?;
-        self.filtered_links(origin.to_dvec3(), filter.into(), |id, c, t, _| {
-            visit(id, &c.desc.shape, t)
-        })
-    }
     /// Closest ray hit on a link, with witnesses in world coordinates.
     pub fn cast_ray_articulation(
         &self,
@@ -62,25 +59,30 @@ impl<P: WorldPos3> World3dCore<P> {
         };
         let mut best: Option<(ArticulationLinkId, ShapeCastHit3d)> = None;
         finite(valid_pos(start.p))?;
-        self.filtered_links(start.p.to_dvec3(), filter.into(), |id, c, t, relative| {
-            geom::visit_wide_cast_hits_3d(
-                shape,
-                a,
-                delta,
-                Vec3::ZERO,
-                &c.desc.shape,
-                relative,
-                t.q,
-                self.s.config.simd_mode,
-                |hit| {
-                    if best.is_none_or(|(old_id, old)| {
-                        (hit.precise_fraction, id) < (old.precise_fraction, old_id)
-                    }) {
-                        best = Some((id, hit));
-                    }
-                },
-            );
-        })?;
+        self.filtered_links(
+            start.p.to_dvec3(),
+            LinkSearch::Area(sweep_area(start.p, shape, a, delta)),
+            filter.into(),
+            |id, c, t, relative| {
+                geom::visit_wide_cast_hits_3d(
+                    shape,
+                    a,
+                    delta,
+                    Vec3::ZERO,
+                    &c.desc.shape,
+                    relative,
+                    t.q,
+                    self.s.config.simd_mode,
+                    |hit| {
+                        if best.is_none_or(|(old_id, old)| {
+                            (hit.precise_fraction, id) < (old.precise_fraction, old_id)
+                        }) {
+                            best = Some((id, hit));
+                        }
+                    },
+                );
+            },
+        )?;
         Ok(best)
     }
     /// Replace output with overlapping links in handle order, once per link.
@@ -98,11 +100,18 @@ impl<P: WorldPos3> World3dCore<P> {
             q: rotation(start.q)?,
         };
         out.clear();
-        self.visit_links(start.p, filter, |id, b, t| {
-            if geom::overlap_shape_3d(shape, a, b, t, self.s.config.simd_mode) {
-                out.push(id);
-            }
-        })?;
+        finite(valid_pos(start.p))?;
+        self.filtered_links(
+            start.p.to_dvec3(),
+            LinkSearch::Area(sweep_area(start.p, shape, a, Vec3::ZERO)),
+            filter.into(),
+            |id, c, t, _| {
+                let b = &c.desc.shape;
+                if geom::overlap_shape_3d(shape, a, b, t, self.s.config.simd_mode) {
+                    out.push(id);
+                }
+            },
+        )?;
         out.sort_unstable();
         out.dedup();
         Ok(())
@@ -157,30 +166,144 @@ impl<P: WorldPos3> World3dCore<P> {
     fn filtered_links(
         &self,
         origin: DVec3,
+        search: LinkSearch,
         f: QueryFilter3d,
         mut visit: impl FnMut(ArticulationLinkId, &Collider, Transform3, DVec3),
     ) -> Res {
         if f.body_types & 4 == 0 || !f.sensor_mode.accepts(false) {
             return Ok(());
         }
-        for e in &self.s.trees.entries {
-            for c in e
-                .shapes
-                .iter()
-                .filter(|c| Some(c.id) != f.exclude_shape && f.collision.matches(c.desc.filter))
+        let trees = &self.s.trees;
+        let mut error = None;
+        let mut test = |index: u32| {
+            let (i, j) = trees.link_indices[index as usize];
+            let e = &trees.entries[i];
+            let c = &e.shapes[j];
+            if f.excluded_bodies.contains(&Some(e.id.body()))
+                || f.exclude_body == Some(e.id.body())
+                || Some(c.id) == f.exclude_shape
+                || !f.collision.matches(c.desc.filter)
             {
-                let frame = e.tree.link_world_pose(c.link)?;
-                let local = c.desc.local_transform;
-                let relative = host::subtract(e.origin.to_dvec3(), origin)
-                    .offset(frame.p)
-                    .offset(frame.q.rotate(local.p));
-                let t = Transform3 {
-                    p: relative.sub_to_f32(DVec3::ZERO),
-                    q: frame.q * local.q,
-                };
-                visit(ArticulationLinkId(e.id, c.link), c, t, relative);
+                return;
             }
+            let frame = match e.tree.link_world_pose(c.link) {
+                Ok(v) => v,
+                Err(err) => {
+                    error = Some(err);
+                    return;
+                }
+            };
+            let local = c.desc.local_transform;
+            let relative = host::subtract(e.origin.to_dvec3(), origin)
+                .offset(frame.p)
+                .offset(frame.q.rotate(local.p));
+            let t = Transform3 {
+                p: relative.sub_to_f32(DVec3::ZERO),
+                q: frame.q * local.q,
+            };
+            visit(ArticulationLinkId(e.id, c.link), c, t, relative);
+        };
+        match search {
+            LinkSearch::Area(a) => {
+                trees
+                    .link_bvh
+                    .query_aabb_with(a, f.collision, self.s.config.simd_mode, test)
+            }
+            LinkSearch::Ray(dir, mut limit) => query::visit_bvh4_ray_f64(
+                &trees.link_bvh,
+                origin,
+                dir,
+                f.collision,
+                self.s.config.simd_mode,
+                &mut limit,
+                &mut false,
+                |leaf, _, _, _| test(leaf.leaf_id),
+            ),
         }
+        error.map_or(Ok(()), Err)
+    }
+
+    pub(in crate::world) fn visit_link_area(
+        &self,
+        origin: P,
+        area: Aabb3,
+        f: QueryFilter3d,
+        mut visit: impl FnMut(ArticulationLinkId, ShapeId, &ShapeDesc3d, Transform3),
+    ) -> Res {
+        self.filtered_links(
+            origin.to_dvec3(),
+            LinkSearch::Area(area),
+            f,
+            |id, c, t, _| visit(id, c.id, &c.desc, t),
+        )
+    }
+
+    /// Replace output with unique rigid and link owners in canonical order.
+    pub fn query_aabb_all_targets(
+        &self,
+        a: Aabb3,
+        f: impl Into<QueryFilter3d>,
+        out: &mut Vec<QueryTarget3d>,
+    ) -> Res {
+        let f = f.into();
+        self.collect_query_aabb(a, f, out, |id, _| QueryTarget3d::RigidBody(id))?;
+        self.filtered_links(DVec3::ZERO, LinkSearch::Area(a), f, |id, _, _, _| {
+            out.push(QueryTarget3d::ArticulationLink(id))
+        })?;
+        out.sort_unstable();
+        out.dedup();
+        Ok(())
+    }
+    /// Replace output with unique owners whose solids contain the point.
+    pub fn overlap_point_all_targets(
+        &self,
+        p: P,
+        f: impl Into<QueryFilter3d>,
+        out: &mut Vec<QueryTarget3d>,
+    ) -> Res {
+        let f = f.into();
+        self.collect_overlap_point(p, f, out, |id, _| QueryTarget3d::RigidBody(id))?;
+        self.visit_link_area(
+            p,
+            p.conservative_world_aabb(Aabb3::new(Vec3::ZERO, Vec3::ZERO)),
+            f,
+            |id, _, d, t| {
+                if geom::point_in_shape_3d(&d.shape, t, Vec3::ZERO) {
+                    out.push(QueryTarget3d::ArticulationLink(id));
+                }
+            },
+        )?;
+        out.sort_unstable();
+        out.dedup();
+        Ok(())
+    }
+    /// Replace output with unique owners intersecting a convex query shape.
+    pub fn overlap_shape_all_targets(
+        &self,
+        a: &Shape3d,
+        t: impl Into<BodyPose3d<P>>,
+        f: impl Into<QueryFilter3d>,
+        out: &mut Vec<QueryTarget3d>,
+    ) -> Res {
+        let t = t.into();
+        let f = f.into();
+        self.collect_overlap_shape(a, t, f, out, |id, _| QueryTarget3d::RigidBody(id))?;
+        let ta = Transform3 {
+            p: Vec3::ZERO,
+            q: rotation(t.q)?,
+        };
+        self.visit_link_area(
+            t.p,
+            sweep_area(t.p, a, ta, Vec3::ZERO),
+            f,
+            |id, _, d, tb| {
+                if geom::overlap_shape_3d(a, ta, &d.shape, tb, self.s.config.simd_mode) {
+                    out.push(QueryTarget3d::ArticulationLink(id));
+                }
+            },
+        )?;
+        out.sort_unstable();
+        out.dedup();
         Ok(())
     }
     /// Cast against all targets, breaking equal times by owner then collider. Links use the dynamic mask.
@@ -255,132 +378,137 @@ impl<P: WorldPos3> World3dCore<P> {
             treat_convex_as_solid: f.treat_convex_as_solid,
         };
         let fallback_normal = -query::dir_unit(dir);
-        self.filtered_links(origin, f, |id, c, tf, relative| {
-            let cur_limit = best.map_or(max_t, |(old, _, _)| old.t);
-            let target = QueryTarget3d::ArticulationLink(id);
-            let local = Transform3 {
-                p: Vec3::ZERO,
-                q: tf.q,
-            };
-            let exact = match c.desc.shape.baked() {
-                Shape3d::Box(cube) if tf.q == Quat::IDENTITY => {
-                    Some(Aabb3::new(-cube.half_extents, cube.half_extents))
-                }
-                _ => None,
-            };
-            let bounds = exact.unwrap_or_else(|| c.desc.shape.compute_aabb(local));
-            let Some((entry, enter_n, exit, exit_n, inside)) =
-                query::slab_interval(DVec3::ZERO, dir, cur_limit, relative, bounds)
-            else {
-                return;
-            };
-            if exact.is_some() {
-                let (t, normal, started_inside, back_face) = if inside {
-                    if f.treat_convex_as_solid {
+        self.filtered_links(
+            origin,
+            LinkSearch::Ray(dir, max_t),
+            f,
+            |id, c, tf, relative| {
+                let cur_limit = best.map_or(max_t, |(old, _, _)| old.t);
+                let target = QueryTarget3d::ArticulationLink(id);
+                let local = Transform3 {
+                    p: Vec3::ZERO,
+                    q: tf.q,
+                };
+                let exact = match c.desc.shape.baked() {
+                    Shape3d::Box(cube) if tf.q == Quat::IDENTITY => {
+                        Some(Aabb3::new(-cube.half_extents, cube.half_extents))
+                    }
+                    _ => None,
+                };
+                let bounds = exact.unwrap_or_else(|| c.desc.shape.compute_aabb(local));
+                let Some((entry, enter_n, exit, exit_n, inside)) =
+                    query::slab_interval(DVec3::ZERO, dir, cur_limit, relative, bounds)
+                else {
+                    return;
+                };
+                if exact.is_some() {
+                    let (t, normal, started_inside, back_face) = if inside {
+                        if f.treat_convex_as_solid {
+                            (
+                                0.0,
+                                if enter_n == Vec3::ZERO {
+                                    fallback_normal
+                                } else {
+                                    enter_n
+                                },
+                                true,
+                                false,
+                            )
+                        } else if exit <= cur_limit {
+                            (exit, exit_n, false, true)
+                        } else {
+                            return;
+                        }
+                    } else {
                         (
-                            0.0,
+                            entry,
                             if enter_n == Vec3::ZERO {
                                 fallback_normal
                             } else {
                                 enter_n
                             },
-                            true,
+                            false,
                             false,
                         )
-                    } else if exit <= cur_limit {
-                        (exit, exit_n, false, true)
-                    } else {
-                        return;
-                    }
-                } else {
-                    (
-                        entry,
-                        if enter_n == Vec3::ZERO {
-                            fallback_normal
-                        } else {
-                            enter_n
+                    };
+                    record(
+                        &mut best,
+                        UnifiedRayHit3d {
+                            target,
+                            t,
+                            point: P::from_dvec3(origin + dir.to_dvec3() * t),
+                            normal,
+                            started_inside,
+                            back_face,
+                            shape_id: c.id,
+                            user_data: c.desc.user_data,
                         },
-                        false,
-                        false,
-                    )
-                };
-                record(
-                    &mut best,
-                    UnifiedRayHit3d {
-                        target,
-                        t,
-                        point: P::from_dvec3(origin + dir.to_dvec3() * t),
-                        normal,
-                        started_inside,
-                        back_face,
-                        shape_id: c.id,
-                        user_data: c.desc.user_data,
-                    },
-                    None,
-                    0,
-                );
-                return;
-            }
-            // Back off in the local frame only after the exact range test.
-            let span = bounds.max - bounds.min;
-            let radius = max_f32(span.x, max_f32(span.y, span.z));
-            let speed = dir.abs();
-            let max_speed = max_f32(speed.x, max_f32(speed.y, speed.z));
-            let offset = if inside {
-                0.0
-            } else {
-                max_f64(
-                    0.,
-                    entry - f64::from(radius * (16. * f32::EPSILON)) / f64::from(max_speed),
-                )
-            };
-            let along = |t| {
-                DVec3::new(
-                    f64::from(dir.x) * t,
-                    f64::from(dir.y) * t,
-                    f64::from(dir.z) * t,
-                )
-            };
-            let ray = Ray3d {
-                origin: along(offset).sub_to_f32(relative),
-                dir,
-                max_t: min_f32(((cur_limit - offset) as f32).next_up(), f32::MAX),
-            };
-            if let Some(h) = geom::raycast_shape_3d_with_options(
-                &c.desc.shape,
-                local,
-                ray,
-                ray_opts,
-                self.s.config.simd_mode,
-            ) {
-                let t = offset + f64::from(h.t);
-                if t > cur_limit {
+                        None,
+                        0,
+                    );
                     return;
                 }
-                let d = along(t);
-                record(
-                    &mut best,
-                    UnifiedRayHit3d {
-                        target,
-                        t,
-                        point: P::from_dvec3(DVec3::new(
-                            origin.x + d.x,
-                            origin.y + d.y,
-                            origin.z + d.z,
-                        )),
-                        normal: h.normal,
-                        started_inside: f.treat_convex_as_solid
-                            && t == 0.
-                            && geom::point_in_shape_3d(&c.desc.shape, local, ray.origin),
-                        back_face: h.back_face,
-                        shape_id: c.id,
-                        user_data: c.desc.user_data,
-                    },
-                    h.triangle_index,
-                    h.subshape_id,
-                );
-            }
-        })?;
+                // Back off in the local frame only after the exact range test.
+                let span = bounds.max - bounds.min;
+                let radius = max_f32(span.x, max_f32(span.y, span.z));
+                let speed = dir.abs();
+                let max_speed = max_f32(speed.x, max_f32(speed.y, speed.z));
+                let offset = if inside {
+                    0.0
+                } else {
+                    max_f64(
+                        0.,
+                        entry - f64::from(radius * (16. * f32::EPSILON)) / f64::from(max_speed),
+                    )
+                };
+                let along = |t| {
+                    DVec3::new(
+                        f64::from(dir.x) * t,
+                        f64::from(dir.y) * t,
+                        f64::from(dir.z) * t,
+                    )
+                };
+                let ray = Ray3d {
+                    origin: along(offset).sub_to_f32(relative),
+                    dir,
+                    max_t: min_f32(((cur_limit - offset) as f32).next_up(), f32::MAX),
+                };
+                if let Some(h) = geom::raycast_shape_3d_with_options(
+                    &c.desc.shape,
+                    local,
+                    ray,
+                    ray_opts,
+                    self.s.config.simd_mode,
+                ) {
+                    let t = offset + f64::from(h.t);
+                    if t > cur_limit {
+                        return;
+                    }
+                    let d = along(t);
+                    record(
+                        &mut best,
+                        UnifiedRayHit3d {
+                            target,
+                            t,
+                            point: P::from_dvec3(DVec3::new(
+                                origin.x + d.x,
+                                origin.y + d.y,
+                                origin.z + d.z,
+                            )),
+                            normal: h.normal,
+                            started_inside: f.treat_convex_as_solid
+                                && t == 0.
+                                && geom::point_in_shape_3d(&c.desc.shape, local, ray.origin),
+                            back_face: h.back_face,
+                            shape_id: c.id,
+                            user_data: c.desc.user_data,
+                        },
+                        h.triangle_index,
+                        h.subshape_id,
+                    );
+                }
+            },
+        )?;
         Ok(best)
     }
     /// Sweep a convex shape against all targets. Equal fractions use owner then collider order.
@@ -413,34 +541,39 @@ impl<P: WorldPos3> World3dCore<P> {
         let origin = start.p.to_dvec3();
         let point =
             |v: DVec3| P::from_dvec3(DVec3::new(origin.x + v.x, origin.y + v.y, origin.z + v.z));
-        self.filtered_links(origin, f, |id, c, t, relative| {
-            let target = QueryTarget3d::ArticulationLink(id);
-            geom::visit_wide_cast_hits_3d(
-                shape,
-                a,
-                delta,
-                Vec3::ZERO,
-                &c.desc.shape,
-                relative,
-                t.q,
-                self.s.config.simd_mode,
-                |h| {
-                    if best.is_none_or(|old| {
-                        (h.precise_fraction, target, c.id)
-                            < (old.fraction, old.target, old.shape_id)
-                    }) {
-                        best = Some(UnifiedShapeCastHit3d {
-                            target,
-                            fraction: h.precise_fraction,
-                            witness_query: point(h.precise_witnesses[0]),
-                            witness_target: point(h.precise_witnesses[1]),
-                            contact_normal: h.contact_normal,
-                            shape_id: c.id,
-                        });
-                    }
-                },
-            );
-        })?;
+        self.filtered_links(
+            origin,
+            LinkSearch::Area(sweep_area(start.p, shape, a, delta)),
+            f,
+            |id, c, t, relative| {
+                let target = QueryTarget3d::ArticulationLink(id);
+                geom::visit_wide_cast_hits_3d(
+                    shape,
+                    a,
+                    delta,
+                    Vec3::ZERO,
+                    &c.desc.shape,
+                    relative,
+                    t.q,
+                    self.s.config.simd_mode,
+                    |h| {
+                        if best.is_none_or(|old| {
+                            (h.precise_fraction, target, c.id)
+                                < (old.fraction, old.target, old.shape_id)
+                        }) {
+                            best = Some(UnifiedShapeCastHit3d {
+                                target,
+                                fraction: h.precise_fraction,
+                                witness_query: point(h.precise_witnesses[0]),
+                                witness_target: point(h.precise_witnesses[1]),
+                                contact_normal: h.contact_normal,
+                                shape_id: c.id,
+                            });
+                        }
+                    },
+                );
+            },
+        )?;
         Ok(best)
     }
 }

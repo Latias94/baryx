@@ -513,6 +513,21 @@ pub fn diff_world_state_3d<P: WorldPos3>(
             )
         })
         .or_else(|| check_body(id, "sleep_time", f32_bits(ba.sleep), f32_bits(bb.sleep)))
+        .or_else(|| {
+            for (point, name) in ["sleep_drift.com", "sleep_drift.x", "sleep_drift.y"]
+                .into_iter()
+                .enumerate()
+            {
+                let a = ba.sleep_drift[point];
+                let b = bb.sleep_drift[point];
+                for (x, y) in [(a.x, b.x), (a.y, b.y), (a.z, b.z)] {
+                    if let Some(diff) = check_body(id, name, f32_bits(x), f32_bits(y)) {
+                        return Some(diff);
+                    }
+                }
+            }
+            None
+        })
         .or_else(|| check_body(id, "inv_mass", f32_bits(ba.inv_mass), f32_bits(bb.inv_mass)))
         .or_else(|| check_body(id, "center.x", f32_bits(ba.center.x), f32_bits(bb.center.x)))
         .or_else(|| check_body(id, "center.y", f32_bits(ba.center.y), f32_bits(bb.center.y)))

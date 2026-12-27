@@ -222,7 +222,7 @@ impl DebrisPool3d {
             let sim = world.s.sim_mut(body);
             sim.steps = desc.extra_substeps;
             sim.iters = desc.extra_solver_iterations;
-            sim.sleep = 0.;
+            sim.reset_sleep();
             sim.clear_forces();
             *pooled(
                 &mut world.s.users,

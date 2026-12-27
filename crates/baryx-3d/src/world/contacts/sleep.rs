@@ -10,6 +10,40 @@ pub(super) fn extent<P: WorldPos3>(b: &BodySim3d<P>, d: &ShapeDesc3d) -> f32 {
         .max((a.min - b.center).abs())
         .length()
 }
+// Integrate relative motion at three non-collinear points. This keeps the
+// window invariant under origin shifts and preserves small deltas far from zero.
+fn within_window<P: WorldPos3>(
+    sim: &mut BodySim3d<P>,
+    start: Quat,
+    delta: Vec3,
+    extent: f32,
+    c: SolverConfig,
+    dt: f32,
+) -> bool {
+    let radius = max_f32(c.linear_slop, 1.0e-5);
+    // Ignore translation-only solver jitter while the window is empty.
+    // Even persistent jitter consumes at most half the radius over one timeout.
+    let jitter = radius * 0.5 * (dt / max_f32(dt, c.sleep_time_threshold));
+    if sim.sleep_drift == [Vec3::ZERO; 3]
+        && sim.rotation == start
+        && delta.length_squared() <= jitter * jitter
+    {
+        return true;
+    }
+    for (drift, axis) in sim
+        .sleep_drift
+        .iter_mut()
+        .zip([Vec3::ZERO, Vec3::X, Vec3::Y])
+    {
+        let change = (sim.rotation.rotate(axis) - start.rotate(axis)) * extent;
+        *drift = (*drift + delta + change).flush_subnormal();
+        if !drift.is_finite() || drift.length_squared() > radius * radius {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) fn finish_body<P: WorldPos3>(
     b: BodySim3d<P>,
     mut v: BodyState3d,
@@ -48,6 +82,7 @@ pub(super) fn finish_body<P: WorldPos3>(
     sim.clear_forces();
     let movement = sim.position.sub_to_f32(b.position);
     if c.enable_sleeping
+        && !quarantined
         && World3dCore::<P>::sleep_eligible(slot)
         && {
             let turn = 2. * Vec3::new(v.delta_rot.x, v.delta_rot.y, v.delta_rot.z).length();
@@ -55,10 +90,11 @@ pub(super) fn finish_body<P: WorldPos3>(
         }
         && v.lin_vel.length() + v.ang_vel.length() * extent <= c.sleep_linear_threshold
         && v.ang_vel.length_squared() <= c.sleep_angular_threshold * c.sleep_angular_threshold
+        && within_window(&mut sim, b.rotation, v.delta_pos, extent, c, dt)
     {
         sim.sleep += dt;
     } else {
-        sim.sleep = 0.0;
+        sim.reset_sleep();
     }
     v.delta_pos = Vec3::ZERO;
     v.delta_rot = Quat::IDENTITY;
@@ -300,7 +336,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                 continue;
                             }
                             if next.sleep > 0. && solver.prevents_sleep(base + k, state.lin_vel) {
-                                next.sleep = 0.;
+                                next.reset_sleep();
                             }
                             *sim = next;
                             *v = state;
@@ -389,7 +425,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         quarantined = true;
                     }
                     if sim.sleep > 0. && self.solver.prevents_sleep(i, state.lin_vel) {
-                        sim.sleep = 0.;
+                        sim.reset_sleep();
                     }
                     self.s.sets.awake_set.sims[i] = sim;
                     self.s.sets.awake_set.states[i] = state;
@@ -641,7 +677,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     }
                 }
                 if sim.sleep > 0. && self.solver.prevents_sleep(i, state.lin_vel) {
-                    sim.sleep = 0.;
+                    sim.reset_sleep();
                 }
                 self.s.sets.awake_set.sims[i] = sim;
                 self.s.sets.awake_set.states[i] = state;
@@ -689,7 +725,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         continue;
                     }
                     let sim = self.s.sim_mut(slot);
-                    sim.sleep = 0.;
+                    sim.reset_sleep();
                     if let Some(id) = self.islands.island_of(sim.id.index)
                         && let Some((_, _, x, y)) = self.islands.state(id)
                     {
@@ -786,6 +822,9 @@ impl<P: WorldPos3> World3dCore<P> {
                     members[s.local_index as usize] = jobs.len() as u32;
                 }
             });
+            for b in &mut dst.bodies {
+                b.sleep_drift = [Vec3::ZERO; 3];
+            }
             dst.bodies.sort_unstable_by_key(|b| b.id);
             jobs.push(slab);
         }
@@ -833,7 +872,10 @@ impl<P: WorldPos3> World3dCore<P> {
         dst.bodies.clear();
         dst.contacts.clear();
         dst.joints.clear();
-        dst.bodies.push(*self.s.sim(self.s.slot(id)?));
+        dst.bodies.push(BodySim3d {
+            sleep_drift: Default::default(),
+            ..*self.s.sim(self.s.slot(id)?)
+        });
         self.install_slab(slab)
     }
     fn install_slab(&mut self, slab: Arc<SleepingIslandSlab3d<P>>) -> Res {

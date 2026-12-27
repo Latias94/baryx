@@ -1,5 +1,25 @@
 use super::*;
 
+// A centered rod can sweep a large distance even with a stationary COM.
+// Use the integrated angular budget, never the endpoint quaternion (a whole
+// turn has indistinguishable endpoints). Both preparation paths use this test.
+fn sample_rotation(sh: &ShapeSlot3d, center: Vec3, angle: f32, cfg: SolverConfig) -> bool {
+    let d = sh.data();
+    if sh.next.is_some() || d.local_transform.p != center {
+        return true;
+    }
+    if angle == 0. || d.is_sensor || d.shape.is_empty() {
+        return false;
+    }
+    if let Shape3d::Box(cube) = d.shape.baked() {
+        let h = cube.half_extents;
+        let radius = max_f32(h.x, max_f32(h.y, h.z));
+        return radius > 2. * min_f32(h.x, min_f32(h.y, h.z))
+            && angle * radius >= ccd::sweep_threshold(&d.shape, cfg);
+    }
+    false
+}
+
 pub(super) fn quarantine_pair<P: WorldPos3>(s: &mut State<P>, bodies: [BodyId; 2]) -> Res {
     for id in bodies {
         let slot = s.slot(id)?;
@@ -560,7 +580,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             if angle >= ::core::f32::consts::FRAC_PI_2
                                 || b.head.is_some_and(|id| {
                                     let sh = shapes.get(id.index as usize).expect("live proxy");
-                                    sh.next.is_some() || sh.data().local_transform.p != b.center
+                                    sample_rotation(sh, b.center, angle, cfg)
                                 })
                             {
                                 local_sample = true;
@@ -680,7 +700,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     if angle >= ::core::f32::consts::FRAC_PI_2
                         || b.head.is_some_and(|id| {
                             let sh = shapes.get(id.index as usize).expect("live proxy");
-                            sh.next.is_some() || sh.data().local_transform.p != b.center
+                            sample_rotation(sh, b.center, angle, cfg)
                         })
                     {
                         local_sample = true;

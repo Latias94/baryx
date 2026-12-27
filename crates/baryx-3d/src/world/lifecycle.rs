@@ -48,7 +48,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if self.s.gravity != v {
             self.wake_all()?;
             for body in &mut self.s.sets.awake_set.sims {
-                body.sleep = 0.;
+                body.reset_sleep();
             }
             self.s.gravity = v;
         }

@@ -194,6 +194,10 @@ pub(super) struct Trees<P> {
     shape_ids: IdPool,
     shape_owners: Vec<BodyId>,
     entries: Vec<Entry<P>>,
+    link_bvh: Bvh4Tree3d,
+    link_leaves: Vec<Bvh4Leaf3d>,
+    link_indices: Vec<(usize, usize)>,
+    link_build: Bvh4BuildScratch3d,
     spare: Vec<Entry<P>>,
     empty: EmptyTopology,
     cache: Vec<Impulse>,
@@ -213,6 +217,57 @@ pub(super) struct Trees<P> {
     late: Vec<(BodyId, BodyState3d, u32)>,
 }
 impl<P: WorldPos3> Trees<P> {
+    pub(super) fn rebuild_links(&mut self) -> Res {
+        self.link_leaves.clear();
+        self.link_indices.resize(self.shape_owners.len(), (0, 0));
+        for (i, e) in self.entries.iter().enumerate() {
+            for (j, c) in e.shapes.iter().enumerate() {
+                if c.desc.shape.is_empty() {
+                    continue;
+                }
+                self.link_leaves.push(Bvh4Leaf3d {
+                    leaf_id: c.id.index,
+                    bounds: e.collider_bounds(c, 0.)?,
+                    tie_key: c.id.raw(),
+                    filter: c.desc.filter,
+                });
+                self.link_indices[c.id.index as usize] = (i, j);
+            }
+        }
+        self.link_bvh
+            .try_rebuild_sah_with_scratch(&self.link_leaves, &mut self.link_build)
+    }
+
+    pub(super) fn link_solids(
+        &self,
+        id: ArticulationLinkId,
+    ) -> Res<(
+        &crate::articulation::Link,
+        impl Iterator<Item = &ShapeDesc3d>,
+    )> {
+        let e = self.get(id.0)?;
+        let link = e.tree.links.get(id.1).ok_or(BAD)?;
+        Ok((
+            link,
+            e.shapes
+                .iter()
+                .filter(move |c| c.link == id.1)
+                .map(|c| &c.desc),
+        ))
+    }
+    pub(super) fn shape_desc(&self, id: ShapeId) -> Res<&ShapeDesc3d> {
+        let &(i, j) = self.link_indices.get(id.index as usize).ok_or(BAD)?;
+        let shape = self
+            .entries
+            .get(i)
+            .and_then(|e| e.shapes.get(j))
+            .ok_or(BAD)?;
+        check(shape.id == id)?;
+        Ok(&shape.desc)
+    }
+    pub(super) fn fixed_base(&self, id: ArticulationLinkId) -> Res<bool> {
+        Ok(id.1 == 0 && !self.get(id.0)?.tree.is_floating())
+    }
     fn clear_step(&mut self) {
         self.rows.clear();
         self.order.clear();
@@ -429,6 +484,11 @@ impl<P: WorldPos3> Trees<P> {
             d.entries[i].clone_from(b);
         }
         d.cache.clone_from(&self.cache);
+        d.link_indices.clone_from(&self.link_indices);
+        d.link_leaves.clone_from(&self.link_leaves);
+        // Keep independent backing storage across captures and restores.
+        d.link_bvh
+            .rebuild_sah_with_scratch(&d.link_leaves, &mut d.link_build);
     }
     pub fn hash(&self, h: &mut CanonicalHasher, exact: bool) -> Res {
         if self.ids.epoch() == 0 {
@@ -513,6 +573,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 h: 0.,
             },
         );
+        if pos + 1 != t.entries.len() {
+            t.rebuild_links()?;
+        }
         Ok(id)
     }
     fn collect_articulation_wakes(
@@ -558,9 +621,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.s.passage.remove_tree(id);
         t.ids.free(id.0, id.1);
-        if !entry.shapes.is_empty() {
-            self.invalidate_link_queries();
-        }
+        self.invalidate_link_queries()?;
         Ok(())
     }
     /// Resolve a dense link number, including base zero.
@@ -602,12 +663,43 @@ impl<P: WorldPos3> World3dCore<P> {
         Arc::make_mut(&mut e.shapes).push(collider);
         e.cached_aabb = bounds;
         e.wake();
-        self.invalidate_link_queries();
+        self.invalidate_link_queries()?;
         Ok(())
     }
-    fn invalidate_link_queries(&mut self) {
+    fn invalidate_link_queries(&mut self) -> Res {
+        self.s.trees.rebuild_links()?;
         self.dirty = true;
         self.epoch = self.epoch.wrapping_add(1);
+        Ok(())
+    }
+    // Use the free link inertia to predict passive drag. Applying the resulting
+    // wrench through ABA accounts for the joint response and coupled links.
+    pub(super) fn link_rigid(&self, id: ArticulationLinkId) -> Res<(BodySim3d<P>, Rigid)> {
+        let pose = self.articulation_link_pose(id)?;
+        let v = self.articulation_link_velocity(id)?;
+        let (link, _) = self.s.trees.link_solids(id)?;
+        let m = link.centered_inertia().0;
+        check(m[3][3] > 0.)?;
+        let b = BodySim3d {
+            position: pose.p,
+            rotation: pose.q,
+            center: link.com,
+            gravity_scale: 1.,
+            inv_mass: 1. / m[3][3] as f32,
+            inertia: SymMat3 {
+                xx: m[0][0] as f32,
+                xy: m[0][1] as f32,
+                xz: m[0][2] as f32,
+                yy: m[1][1] as f32,
+                yz: m[1][2] as f32,
+                zz: m[2][2] as f32,
+            },
+            ..Default::default()
+        };
+        let mut rigid = b.rigid(0);
+        rigid.state.lin_vel = v.linear + v.angular.cross(pose.q.rotate(link.com));
+        rigid.state.ang_vel = v.angular;
+        Ok((b, rigid))
     }
     /// Global pose of the inboard frame.
     pub fn articulation_link_pose(&self, id: ArticulationLinkId) -> Res<BodyPose3d<P>> {
@@ -915,7 +1007,7 @@ impl<P: WorldPos3> World3dCore<P> {
         e.wake();
         if moved {
             self.s.trees.clear_step();
-            self.invalidate_link_queries();
+            self.invalidate_link_queries()?;
         }
         Ok(())
     }
@@ -989,7 +1081,7 @@ impl<P: WorldPos3> World3dCore<P> {
         e.sleeping = sleeping;
         e.sleep_time = sleep_time;
         self.s.trees.clear_step();
-        self.invalidate_link_queries();
+        self.invalidate_link_queries()?;
         Ok(())
     }
 }
@@ -1006,7 +1098,7 @@ impl<P: WorldPos3> Trees<P> {
             finite(valid_pos(entry.origin))?;
             entry.refresh_aabb(pad)?;
         }
-        Ok(())
+        self.rebuild_links()
     }
 }
 

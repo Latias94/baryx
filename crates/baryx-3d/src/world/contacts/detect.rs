@@ -59,9 +59,14 @@ impl Broad {
                 triangle_cache
                     .try_reserve_exact(BLOCK)
                     .map_err(|_| PhysicsError::CapacityExceeded)?;
+                let mut predictions = Vec::new();
+                predictions
+                    .try_reserve_exact(BLOCK)
+                    .map_err(|_| PhysicsError::CapacityExceeded)?;
                 self.blocks.push(NarrowBlock {
                     manifolds,
                     mesh,
+                    predictions,
                     hits,
                     seams,
                     triangle_cache,

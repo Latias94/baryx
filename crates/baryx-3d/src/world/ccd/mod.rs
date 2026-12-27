@@ -18,6 +18,7 @@ use pipeline::sample_path;
 pub(super) use toi::sweep_threshold;
 use toi::*;
 
+const MAX_CCD_RECASTS_PER_BODY: u8 = 4;
 const CCD_BLOCK: usize = 64;
 const LINEAR_TARGETS: usize = 16;
 
@@ -44,6 +45,7 @@ pub(super) struct CcdScratch {
     sensor_candidates: Vec<ShapeId>,
     versions: Vec<u32>,
     recasts: Vec<usize>,
+    recast_count: Vec<u8>,
     pushes: Vec<Option<SweepHit>>,
     passed: Vec<(ShapeId, ShapeId)>,
     carried_bodies: Vec<bool>,
@@ -56,12 +58,14 @@ pub(super) struct CcdScratch {
 #[derive(Default)]
 struct MovingShapes {
     kinematics: Option<Aabb3>,
+    kinematic_leaves: Vec<Bvh4Leaf3d>,
     leaves: Vec<Bvh4Leaf3d>,
     targets: Vec<(u32, f32)>,
     tree: Bvh4Tree3d,
     build: Bvh4BuildScratch3d,
     by_shape: Vec<usize>,
     reuse: Option<SweepInflation>,
+    tree_ready: bool,
 }
 
 #[derive(Default)]
@@ -147,9 +151,36 @@ fn swept_shape(
 }
 
 impl CcdScratch {
+    // A primary cast only certifies the start until committed. A secondary
+    // cast starts at the previously published impact, before the carry.
+    fn stop_recasts(&mut self, i: usize) {
+        if !self.clamped[i] {
+            self.states[i].delta_pos = Vec3::ZERO;
+            self.states[i].delta_rot = Quat::IDENTITY;
+            self.solid_time[i] = 0.;
+            self.versions[i] += 1;
+            self.clamped[i] = true;
+        }
+        self.hits[i] = Ok(None);
+    }
+
+    fn allow_recast(&mut self, i: usize) -> bool {
+        if self.recast_count[i] >= MAX_CCD_RECASTS_PER_BODY {
+            self.stop_recasts(i);
+            return false;
+        }
+        self.recast_count[i] += 1;
+        true
+    }
+
     // After publication swaps the buffers these are the Relax predictions.
     pub(super) fn predicted(&self, i: usize) -> BodyState3d {
         self.states[i]
+    }
+
+    fn enqueue(&mut self, hit: SweepHit, i: usize, secondary: bool) {
+        self.order
+            .push(hit.order(i, secondary, self.recast_count[i]));
     }
 
     pub(super) fn reserve(&mut self, bodies: usize, shapes: usize) -> Res {
@@ -160,6 +191,8 @@ impl CcdScratch {
         reserve(&mut self.solid_time, bodies)?;
         reserve(&mut self.versions, bodies)?;
         reserve(&mut self.recasts, shapes)?;
+        reserve(&mut self.recast_count, bodies)?;
+        reserve(&mut self.moving.kinematic_leaves, shapes)?;
         reserve(&mut self.pushes, bodies)?;
         reserve(&mut self.carried_bodies, bodies)?;
         reserve(&mut self.before_projection, bodies)?;
@@ -171,7 +204,11 @@ impl CcdScratch {
         reserve(&mut self.moving.targets, shapes)?;
         reserve(&mut self.moving.by_shape, shapes)?;
         self.order
-            .try_reserve(bodies.saturating_sub(self.order.len()))
+            .try_reserve(
+                bodies
+                    .saturating_mul(1 + usize::from(MAX_CCD_RECASTS_PER_BODY))
+                    .saturating_sub(self.order.len()),
+            )
             .map_err(|_| PhysicsError::CapacityExceeded)?;
         reserve(&mut self.passed, shapes)?;
         reserve(&mut self.carried, shapes)?;
@@ -181,16 +218,18 @@ impl CcdScratch {
 impl MovingShapes {
     fn clear(&mut self) {
         self.leaves.clear();
+        self.kinematic_leaves.clear();
         self.targets.clear();
         self.kinematics = None;
         self.reuse = None;
+        self.tree_ready = false;
     }
 
     fn prepare<P: WorldPos3>(
         &mut self,
         s: &State<P>,
         solver: &Scratch<P>,
-        _ordered: bool,
+
         committed: Option<&Bvh4Tree3d>,
     ) -> Res {
         let awake = &s.sets.awake_set;
@@ -222,29 +261,34 @@ impl MovingShapes {
                 if kinematic && swept.travel > 0. {
                     self.kinematics = Some(self.kinematics.map_or(bounds, |a| a.union(bounds)));
                 }
-                if committed.is_some() {
+                if committed.is_some() && (!kinematic || solver.tracks.bullets) {
                     inflation.include(s.bounds(sh), bounds);
                 }
-                self.leaves.push(Bvh4Leaf3d {
+                let leaf = Bvh4Leaf3d {
                     bounds,
                     leaf_id: self.targets.len() as u32,
                     tie_key: id.raw(),
                     filter: d.filter,
-                });
+                };
+                if kinematic && swept.travel > 0. {
+                    self.kinematic_leaves.push(leaf);
+                }
+                self.leaves.push(leaf);
                 self.targets.push((id.index, swept.travel));
             }
         }
         if self.leaves.len() > LINEAR_TARGETS {
-            if committed.is_some_and(|tree| inflation.fits_tree(tree)) {
+            if committed.is_some_and(|tree| !solver.tracks.bullets || inflation.fits_tree(tree)) {
                 self.by_shape.clear();
                 self.by_shape.resize(s.shapes.len(), usize::MAX);
                 for (i, &(shape, _)) in self.targets.iter().enumerate() {
                     self.by_shape[shape as usize] = i;
                 }
                 self.reuse = Some(inflation);
-            } else {
+            } else if solver.tracks.bullets {
                 self.tree
                     .try_rebuild_sah_with_scratch(&self.leaves, &mut self.build)?;
+                self.tree_ready = true;
             }
         }
         Ok(())
@@ -256,9 +300,18 @@ impl MovingShapes {
         area: Aabb3,
         filter: CollisionFilter,
         mode: SimdMode,
-        _ordered: bool,
+        dynamic: bool,
         mut visit: impl FnMut(u32, f32),
     ) {
+        if !dynamic {
+            for leaf in &self.kinematic_leaves {
+                if leaf.bounds.intersects(area) && leaf.filter.matches(filter) {
+                    let (shape, travel) = self.targets[leaf.leaf_id as usize];
+                    visit(shape, travel);
+                }
+            }
+            return;
+        }
         let expanded = self.reuse.as_ref().map(|r| r.search_area(area));
         if let Some(query) = expanded.filter(|a| a.min.is_finite() && a.max.is_finite()) {
             awake.query_aabb_with(query, filter, mode, |shape| {
@@ -269,7 +322,7 @@ impl MovingShapes {
                     visit(shape, self.targets[i].1);
                 }
             });
-        } else if expanded.is_none() && self.leaves.len() > LINEAR_TARGETS {
+        } else if expanded.is_none() && self.leaves.len() > LINEAR_TARGETS && self.tree_ready {
             self.tree.query_aabb_with(area, filter, mode, |i| {
                 let (shape, travel) = self.targets[i as usize];
                 visit(shape, travel);

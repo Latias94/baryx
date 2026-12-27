@@ -27,7 +27,7 @@ pub type ExplosionDesc3dF64 = ExplosionDesc3d<DVec3>;
 /// Summary of a radial blast.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExplosionReport3d {
-    /// Number of dynamic bodies receiving a nonzero impulse.
+    /// Number of distinct rigid bodies and links receiving a nonzero impulse.
     pub affected_bodies: usize,
     /// Number of localized samples collected.
     pub damage_samples: usize,
@@ -61,6 +61,8 @@ pub struct ExplosionScratch3d<P = Vec3> {
     impulses: Vec<(BodyId, Vec3, Vec3)>,
     samples: Vec<ExplosionDamageSample3d<P>>,
     collect_damage: bool,
+    #[cfg(feature = "articulation")]
+    links: Vec<(ArticulationLinkId, ShapeId, P, Vec3)>,
 }
 
 impl<P> ExplosionScratch3d<P> {
@@ -68,6 +70,8 @@ impl<P> ExplosionScratch3d<P> {
     pub fn reserve(&mut self, shapes: usize, bodies: usize) -> Res {
         rollback::reserve(&mut self.candidates, shapes)?;
         rollback::reserve(&mut self.impulses, bodies)?;
+        #[cfg(feature = "articulation")]
+        rollback::reserve(&mut self.links, shapes)?;
         rollback::reserve(&mut self.samples, shapes)
     }
 
@@ -304,6 +308,125 @@ fn shape_local_center_3d(shape: &Shape3d) -> Vec3 {
     }
 }
 
+/// A blast contribution in world axes before aggregation by owner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExplosionSample3d {
+    /// Application point relative to the explosion center.
+    pub offset: Vec3,
+    /// Linear impulse after attenuation and projected area scaling.
+    pub impulse: Vec3,
+    /// Fraction of full pressure at the sampled distance.
+    pub falloff: f32,
+    /// Distance to the solid, zero if the blast starts inside.
+    pub distance: f32,
+}
+
+impl<P: WorldPos3> ExplosionDesc3d<P> {
+    /// Evaluate one solid in the blast-centered frame. Returns the relative application
+    /// point, world impulse, attenuation and surface distance. The owner cannot occlude itself.
+    pub fn evaluate_sample(
+        &self,
+        query: &World3dCore<P>,
+        shape: &Shape3d,
+        rel_tf: Transform3,
+        owner: Option<BodyId>,
+    ) -> Res<Option<ExplosionSample3d>> {
+        let desc = self;
+        let extent = self.radius + self.falloff;
+        finite(
+            extent.is_finite()
+                && valid_pos(self.position)
+                && self.impulse_per_area.is_finite()
+                && rel_tf.p.is_finite(),
+        )?;
+        check(self.radius >= 0. && self.falloff >= 0.)?;
+        let filter = self.filter.validated()?;
+        if extent == 0. || self.impulse_per_area == 0. {
+            return Ok(None);
+        }
+        let mode = query.s.config.simd_mode;
+        let blast_d = self.position.to_dvec3();
+        let proj = geom::project_point_3d(shape, rel_tf, Vec3::ZERO, mode);
+        if !proj.distance.is_finite() {
+            return Ok(None);
+        }
+        let dist = if proj.inside { 0.0 } else { proj.distance };
+        if dist > extent {
+            return Ok(None);
+        }
+        let shape_center_rel = rel_tf.transform_point(shape_local_center_3d(shape));
+
+        if desc.occlusion && !proj.inside {
+            let target_rel = proj.point;
+            let target_len = target_rel.length();
+            if target_len > 1.0e-4 {
+                let ray_dir = target_rel * (1.0 / target_len);
+                let occ_filter = QueryFilter3d {
+                    sensor_mode: SensorMode::Exclude,
+                    body_types: 1 << BodyType::Static as u8,
+                    back_face_mode: BackFaceMode::CollideWithBackFaces,
+                    treat_convex_as_solid: true,
+                    ..filter
+                };
+                let max_t = max_f32(0.0, target_len - 1.0e-4) as f64;
+                if max_t > 0.0
+                    && query
+                        .cast_ray_f64_with_collector(blast_d, ray_dir, max_t, occ_filter, |hit| {
+                            Some(hit.body_id) != owner
+                        })?
+                        .is_some()
+                {
+                    return Ok(None);
+                }
+            }
+        }
+
+        let apply_pt = if proj.inside {
+            shape_center_rel
+        } else {
+            proj.point
+        };
+        let dir = if apply_pt.length_squared() > 100.0 * f32::EPSILON * f32::EPSILON {
+            apply_pt.normalize_or_zero()
+        } else if shape_center_rel.length_squared() > 100.0 * f32::EPSILON * f32::EPSILON {
+            shape_center_rel.normalize_or_zero()
+        } else {
+            Vec3::X
+        };
+        let local_dir = rel_tf.q.inv_rotate(dir).normalize_or_zero();
+        let area =
+            if let Some([a, b, c]) = proj.triangle_index.and_then(|i| surface_triangle(shape, i)) {
+                0.5 * abs_f32((b - a).cross(c - a).dot(local_dir))
+            } else {
+                projected_area_3d(shape, local_dir)
+            };
+        if area <= 0.0 {
+            return Ok(None);
+        }
+        let scale = if dist <= desc.radius {
+            1.0
+        } else if desc.falloff > 0.0 {
+            clamp_f32((extent - dist) / desc.falloff, 0.0, 1.0)
+        } else {
+            0.0
+        };
+        if scale <= 0.0 {
+            return Ok(None);
+        }
+        let mag = flush_subnormal_f32(desc.impulse_per_area * area * scale);
+        finite(mag.is_finite())?;
+        if mag == 0.0 {
+            return Ok(None);
+        }
+        let j = (dir * mag).flush_subnormal();
+        Ok(Some(ExplosionSample3d {
+            offset: apply_pt,
+            impulse: j,
+            falloff: scale,
+            distance: dist,
+        }))
+    }
+}
 impl<P: WorldPos3> World3dCore<P> {
     /// Applies a deterministic radial blast impulse to dynamic bodies within `radius + falloff`
     /// in canonical [`BodyId`] order, optionally casting static occlusion rays to shield targets
@@ -388,14 +511,43 @@ impl<P: WorldPos3> World3dCore<P> {
                 candidates.push((b.id, sh.id));
             }
         });
-        if candidates.is_empty() {
-            return Ok(0);
+        #[cfg(feature = "articulation")]
+        {
+            let links = &mut scratch.links;
+            links.clear();
+            let mut result: Res = Ok(());
+            self.visit_link_area(
+                desc.position,
+                search_aabb,
+                dyn_filter,
+                |id, shape, d, tf| {
+                    if result.is_err() {
+                        return;
+                    }
+                    result = (|| {
+                        if self.s.trees.fixed_base(id)? {
+                            return Ok(());
+                        }
+                        if let Some(ExplosionSample3d {
+                            offset, impulse: j, ..
+                        }) = desc.evaluate_sample(self, &d.shape, tf, None)?
+                        {
+                            let point = desc.position.add_f32(offset);
+                            finite(valid_pos(point))?;
+                            links.push((id, shape, point, j));
+                        }
+                        Ok(())
+                    })();
+                },
+            )?;
+            result?;
+            links.sort_unstable_by_key(|x| (x.0, x.1));
         }
         candidates.sort_unstable();
         candidates.dedup();
 
         // Compute per-body impulses before mutating/waking any bodies.
-        let mode = self.s.config.simd_mode;
+
         let blast_d = desc.position.to_dvec3();
         let impulses = &mut scratch.impulses;
         impulses.clear();
@@ -434,85 +586,15 @@ impl<P: WorldPos3> World3dCore<P> {
             let d = sh.data();
             let b = self.s.sim(slot);
             let rel_tf = pose(b, desc.position, d);
-            let proj = geom::project_point_3d(&d.shape, rel_tf, Vec3::ZERO, mode);
-            if !proj.distance.is_finite() {
+            let Some(ExplosionSample3d {
+                offset: apply_pt,
+                impulse: j,
+                falloff: scale,
+                distance: dist,
+            }) = desc.evaluate_sample(self, &d.shape, rel_tf, Some(body_id))?
+            else {
                 continue;
-            }
-            let dist = if proj.inside { 0.0 } else { proj.distance };
-            if dist > extent {
-                continue;
-            }
-            let shape_center_rel = rel_tf.transform_point(shape_local_center_3d(&d.shape));
-
-            if desc.occlusion && !proj.inside {
-                let target_rel = proj.point;
-                let target_len = target_rel.length();
-                if target_len > 1.0e-4 {
-                    let ray_dir = target_rel * (1.0 / target_len);
-                    let occ_filter = QueryFilter3d {
-                        sensor_mode: SensorMode::Exclude,
-                        body_types: 1 << BodyType::Static as u8,
-                        back_face_mode: BackFaceMode::CollideWithBackFaces,
-                        treat_convex_as_solid: true,
-                        ..filter
-                    };
-                    let max_t = max_f32(0.0, target_len - 1.0e-4) as f64;
-                    if max_t > 0.0
-                        && self
-                            .cast_ray_f64_with_collector(
-                                blast_d,
-                                ray_dir,
-                                max_t,
-                                occ_filter,
-                                |hit| hit.body_id != body_id,
-                            )?
-                            .is_some()
-                    {
-                        continue;
-                    }
-                }
-            }
-
-            let apply_pt = if proj.inside {
-                shape_center_rel
-            } else {
-                proj.point
             };
-            let dir = if apply_pt.length_squared() > 100.0 * f32::EPSILON * f32::EPSILON {
-                apply_pt.normalize_or_zero()
-            } else if shape_center_rel.length_squared() > 100.0 * f32::EPSILON * f32::EPSILON {
-                shape_center_rel.normalize_or_zero()
-            } else {
-                Vec3::X
-            };
-            let local_dir = rel_tf.q.inv_rotate(dir).normalize_or_zero();
-            let area = if let Some([a, b, c]) = proj
-                .triangle_index
-                .and_then(|i| surface_triangle(&d.shape, i))
-            {
-                0.5 * abs_f32((b - a).cross(c - a).dot(local_dir))
-            } else {
-                projected_area_3d(&d.shape, local_dir)
-            };
-            if area <= 0.0 {
-                continue;
-            }
-            let scale = if dist <= desc.radius {
-                1.0
-            } else if desc.falloff > 0.0 {
-                clamp_f32((extent - dist) / desc.falloff, 0.0, 1.0)
-            } else {
-                0.0
-            };
-            if scale <= 0.0 {
-                continue;
-            }
-            let mag = flush_subnormal_f32(desc.impulse_per_area * area * scale);
-            finite(mag.is_finite())?;
-            if mag == 0.0 {
-                continue;
-            }
-            let j = (dir * mag).flush_subnormal();
             if scratch.collect_damage {
                 let point = desc.position.add_f32(apply_pt);
                 finite(valid_pos(point) && j.is_finite())?;
@@ -581,6 +663,13 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut affected = 0usize;
         for &(body_id, lin_j, ang_j) in impulses.iter() {
             self.load(body_id, lin_j, ang_j, None, true)?;
+            affected += 1;
+        }
+        #[cfg(feature = "articulation")]
+        for group in scratch.links.chunk_by(|a, b| a.0 == b.0) {
+            for &(id, _, point, j) in group {
+                self.apply_articulation_link_impulse(id, point, j, Vec3::ZERO)?;
+            }
             affected += 1;
         }
         Ok(affected)

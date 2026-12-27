@@ -209,7 +209,7 @@ pub use world::{
     diff_world_state_3d, prepare_static_chunk_heightfield, prepare_static_chunk_mesh,
     prepare_static_chunk_voxels, solve_tgs_row,
 };
-pub use world::{BuoyancyResult3d, BuoyancySurface3d, BuoyancyWakePolicy};
+pub use world::{BuoyancyResult3d, BuoyancySurface3d, BuoyancyWakePolicy, sample_submerged_shapes};
 #[cfg(feature = "f64-world")]
 pub use world::{
     BuoyancySurface3dF64, ExplosionDesc3dF64, World3dF64, World3dF64CoreCheckpoint,
@@ -217,9 +217,9 @@ pub use world::{
 };
 pub use world::{
     DebrisEvent3d, DebrisHandle3d, DebrisLod3d, DebrisPool3d, DebrisPoolState3d,
-    ExplosionDamageSample3d, ExplosionReport3d, ExplosionScratch3d, FractureAsset3d,
-    FractureBondDesc3d, FractureChunkDesc3d, FractureDamageEvent3d, FractureEvent3d,
-    FractureGraph3d, FractureInstance3d, FractureState3d, FractureSystem3d,
+    ExplosionDamageSample3d, ExplosionReport3d, ExplosionSample3d, ExplosionScratch3d,
+    FractureAsset3d, FractureBondDesc3d, FractureChunkDesc3d, FractureDamageEvent3d,
+    FractureEvent3d, FractureGraph3d, FractureInstance3d, FractureState3d, FractureSystem3d,
 };
 #[cfg(doctest)]
 /// ```compile_fail

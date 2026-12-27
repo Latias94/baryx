@@ -465,7 +465,15 @@ fn decode_state3<P: WorldPos3>(
         trees: Default::default(),
     })
 }
-type Sections<'a> = (&'a [u8], &'a [u8], &'a [u8], &'a [u8], Option<&'a [u8]>);
+const SLEEP_DRIFT: u32 = u32::from_le_bytes(*b"SLP3");
+type Sections<'a> = (
+    &'a [u8],
+    &'a [u8],
+    &'a [u8],
+    &'a [u8],
+    Option<&'a [u8]>,
+    Option<&'a [u8]>,
+);
 fn section<'a>(
     r: &mut BinaryReader<'a>,
     expected_tag: u32,
@@ -483,13 +491,21 @@ fn sections(payload: &[u8]) -> Res<Sections<'_>> {
     let s = section(&mut r, STATE, 2)?;
     let t = section(&mut r, SHAPETABLE, 1)?;
     let o = section(&mut r, OUTPUTS, 1)?;
-    let options = (r.remaining() != 0)
-        .then(|| section(&mut r, solver_options::TAG, 1))
-        .transpose()?;
+    let mut options = None;
+    let mut drift = None;
+    if r.remaining() != 0 {
+        let tail = &payload[payload.len() - r.remaining()..];
+        if tail.starts_with(&solver_options::TAG.to_le_bytes()) {
+            options = Some(section(&mut r, solver_options::TAG, 1)?);
+        }
+        if r.remaining() != 0 {
+            drift = Some(section(&mut r, SLEEP_DRIFT, 1)?);
+        }
+    }
     if r.remaining() != 0 {
         return Err(PhysicsError::BinaryMalformed);
     }
-    Ok((m, s, o, t, options))
+    Ok((m, s, o, t, options, drift))
 }
 fn encode_meta<P: WorldPos3>(w: &World3dCore<P>, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
     let mut x = BinaryWriter::new(out);
@@ -661,6 +677,19 @@ impl<P: WorldPos3> World3dCore<P> {
         append_section(&mut payload, SHAPETABLE, 1, &table.bytes()?)?;
         append_section(&mut payload, OUTPUTS, 1, &outputs::encode(self)?)?;
         solver_options::encode(&self.s, &mut payload)?;
+        let mut drift = Vec::new();
+        let w = &mut BinaryWriter::new(&mut drift);
+        for (i, b) in self.s.sets.awake_set.sims.iter().enumerate() {
+            if b.sleep_drift != [Vec3::ZERO; 3] {
+                w.u64(i as u64)?;
+                for d in b.sleep_drift {
+                    v3w(w, d)?;
+                }
+            }
+        }
+        if !drift.is_empty() {
+            append_section(&mut payload, SLEEP_DRIFT, 1, &drift)?;
+        }
         encode_frame(out, world_kind::<P>(), caps, &payload)
     }
     /// Atomically install a complete world under default defensive [`BinaryLimits`].
@@ -748,7 +777,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if caps & !supported != 0 {
             return Err(PhysicsError::BinaryCapabilityMissing);
         }
-        let (meta, state, out, assets, options) = sections(frame.payload)?;
+        let (meta, state, out, assets, options, drift) = sections(frame.payload)?;
         let table = read_table(assets, &mut budget)?;
         let (digest, rollback_budget) = decode_meta(&mut BinaryReader::new(meta))?;
         let r = &mut BinaryReader::new(state);
@@ -800,6 +829,27 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         if let Some(bytes) = options {
             solver_options::decode(bytes, &mut s)?;
+        }
+        if let Some(bytes) = drift {
+            let r = &mut BinaryReader::new(bytes);
+            let mut lower = 0;
+            if bytes.is_empty() {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            while r.remaining() > 0 {
+                let i = usize::try_from(r.u64()?).map_err(|_| PhysicsError::BinaryMalformed)?;
+                let b = s
+                    .sets
+                    .awake_set
+                    .sims
+                    .get_mut(i)
+                    .ok_or(PhysicsError::BinaryMalformed)?;
+                b.sleep_drift = [v3r(r)?, v3r(r)?, v3r(r)?];
+                if i < lower || b.sleep <= 0. || b.sleep_drift == [Vec3::ZERO; 3] {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                lower = i + 1;
+            }
         }
         s.config.simd_mode = self.s.config.simd_mode;
         let mut staged = Self {

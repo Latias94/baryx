@@ -61,6 +61,7 @@ fn decode_body_sim<P: WorldPos3>(r: &mut BinaryReader<'_>) -> Result<BodySim3d<P
         angular_damping: f32r(r)?,
         gravity_scale: f32r(r)?,
         sleep: f32r(r)?,
+        sleep_drift: Default::default(),
         steps: r.u32()?,
         iters: r.u32()?,
         motion: MotionLimits::default(),

@@ -279,7 +279,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 bounds,
                 d.filter,
                 self.s.config.simd_mode,
-                false,
+                true,
                 |i, _| {
                     if let Ok(slot) = self.s.slot(self.s.by_index(i).owner)
                         && slot.flags() & body_flags::IS_BULLET != 0
@@ -292,14 +292,13 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         c.recasts.sort_unstable();
         c.recasts.dedup();
-        if c.recasts.is_empty() {
-            return Ok(());
-        }
-        // One entry per source. Removing replaced entries also invalidates equal-time ties.
-        c.order
-            .retain(|entry| c.recasts.binary_search(&entry.0.source).is_err());
+        // Invalidate replaced entries by generation, including equal-time ties.
+        // Scanning the entire heap on every impact would cost quadratic work.
         for k in 0..self.broad.ccd.recasts.len() {
             let i = self.broad.ccd.recasts[k];
+            if !self.broad.ccd.allow_recast(i) {
+                continue;
+            }
             let b = self.s.sets.awake_set.sims[i];
             let v = self.broad.ccd.states[i];
             if v.flags != 0 {
@@ -308,7 +307,7 @@ impl<P: WorldPos3> World3dCore<P> {
             let next = self.search_ordered(&b, &v, filter, hooks, None)?;
             self.broad.ccd.hits[i] = Ok(next);
             if let Some(h) = next {
-                self.broad.ccd.order.push(h.order(i, false));
+                self.broad.ccd.enqueue(h, i, false);
             }
         }
         Ok(())
@@ -397,7 +396,6 @@ impl<P: WorldPos3> World3dCore<P> {
         self.broad.ccd.moving.prepare(
             &self.s,
             &self.solver,
-            ordered,
             (!self.dirty && !ordered).then(|| self.awake.committed()),
         )?;
         let len = self.s.sets.awake_set.sims.len();
@@ -457,18 +455,26 @@ impl<P: WorldPos3> World3dCore<P> {
         // order so a second bullet cannot move an already stopped target forward.
         let scratch = &mut self.broad.ccd;
         scratch.order.clear();
+        scratch.recast_count.clear();
+        scratch.recast_count.resize(len, 0);
         scratch.carried_bodies.clear();
         scratch.carried_bodies.resize(len, false);
         scratch.clamped.clear();
         scratch.clamped.resize(len, false);
         for (i, result) in scratch.hits.iter().enumerate() {
             if let Some(hit) = (*result)? {
-                scratch.order.push(hit.order(i, false));
+                scratch.order.push(hit.order(i, false, 0));
             }
         }
-        while let Some(Reverse(entry)) = self.broad.ccd.order.pop() {
+        let max_pops = len.saturating_mul(4).max(64);
+        for _ in 0..max_pops {
+            let Some(Reverse(entry)) = self.broad.ccd.order.pop() else {
+                break;
+            };
             let i = entry.source;
-            if self.broad.ccd.clamped[i] && !entry.secondary {
+            if entry.generation != self.broad.ccd.recast_count[i]
+                || (self.broad.ccd.clamped[i] && !entry.secondary)
+            {
                 continue;
             }
             let Some(hit) = self.broad.ccd.hits[i]? else {
@@ -484,12 +490,15 @@ impl<P: WorldPos3> World3dCore<P> {
                 && target.set_index == SET_AWAKE
                 && self.broad.ccd.versions[target.local_index as usize] != hit.target_version
             {
+                if !self.broad.ccd.allow_recast(i) {
+                    continue;
+                }
                 // Only the retained source interval is eligible for a fresh cast.
                 let push = self.broad.ccd.pushes[i];
                 let next = self.search_ordered(&b, &v, filter, hooks, push.as_ref())?;
                 self.broad.ccd.hits[i] = Ok(next);
                 if let Some(h) = next {
-                    self.broad.ccd.order.push(h.order(i, entry.secondary));
+                    self.broad.ccd.enqueue(h, i, entry.secondary);
                 } else if let Some(h) = push {
                     self.broad.ccd.states[i].delta_pos = h.motion.0 + h.carry;
                 }
@@ -497,8 +506,15 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             // Recast any remaining motion from the contact pose so sliding or
             // being carried cannot move a bullet through a second obstacle.
+            let mut hit = hit;
             let blocker = if !entry.secondary && hit.carry != Vec3::ZERO && hit.time < 1. {
-                self.search_ordered(&b, &v, filter, hooks, Some(&hit))?
+                if self.broad.ccd.recast_count[i] >= MAX_CCD_RECASTS_PER_BODY {
+                    hit.carry = Vec3::ZERO;
+                    None
+                } else {
+                    self.broad.ccd.recast_count[i] += 1;
+                    self.search_ordered(&b, &v, filter, hooks, Some(&hit))?
+                }
             } else {
                 None
             };
@@ -511,7 +527,7 @@ impl<P: WorldPos3> World3dCore<P> {
             if let Some(stop) = blocker {
                 self.broad.ccd.pushes[i] = Some(hit);
                 self.broad.ccd.hits[i] = Ok(Some(stop));
-                self.broad.ccd.order.push(stop.order(i, true));
+                self.broad.ccd.enqueue(stop, i, true);
             } else if !entry.secondary {
                 v.delta_pos += hit.carry;
             }
@@ -522,7 +538,10 @@ impl<P: WorldPos3> World3dCore<P> {
             if !entry.secondary && hit.target_carry != Vec3::ZERO && hit.time < 1. {
                 let target_owner = self.s.shape(hit.key.1)?.owner;
                 let tslot = self.s.slot(target_owner)?;
-                if tslot.body_type() == BodyType::Dynamic && tslot.set_index == SET_AWAKE {
+                if tslot.body_type() == BodyType::Dynamic
+                    && tslot.set_index == SET_AWAKE
+                    && self.broad.ccd.allow_recast(tslot.local_index as usize)
+                {
                     let j = tslot.local_index as usize;
                     let tb = self.s.sets.awake_set.sims[j];
                     let tv = self.broad.ccd.states[j];
@@ -551,7 +570,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     {
                         self.broad.ccd.pushes[j] = Some(target_push);
                         self.broad.ccd.hits[j] = Ok(Some(stop));
-                        self.broad.ccd.order.push(stop.order(j, true));
+                        self.broad.ccd.enqueue(stop, j, true);
                     } else {
                         self.broad.ccd.states[j].delta_pos += hit.target_carry;
                     }
@@ -569,6 +588,14 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
         }
+        let scratch = &mut self.broad.ccd;
+        for k in 0..scratch.order.len() {
+            let entry = &scratch.order.as_slice()[k].0;
+            if scratch.recast_count[entry.source] == entry.generation {
+                scratch.stop_recasts(entry.source);
+            }
+        }
+        scratch.order.clear();
         if self.solver.tracks.kinematic {
             self.limit_carried_pairs(filter, hooks)?;
         }
@@ -624,184 +651,229 @@ impl<P: WorldPos3> World3dCore<P> {
                 scratch.carried_bodies[sa.local_index as usize] = true;
             }
         }
-        if !scratch.carried_bodies.iter().any(|&v| v) {
-            return Ok(());
-        }
         let Some(region) = moving.kinematics else {
             return Ok(());
         };
-        let pairs = &mut scratch.carried;
-        pairs.clear();
         let mode = self.s.config.simd_mode;
-        let ordered = hooks.is_some() || !self.s.passage.surfaces.is_empty();
-        let eligible = |id| {
-            self.s.slot(id).is_ok_and(|slot| {
-                matches!(slot.body_type(), BodyType::Dynamic | BodyType::Kinematic)
-                    && slot.flags() & body_flags::IS_BULLET == 0
-            })
-        };
-        let is_dynamic = |id| {
-            self.s
-                .slot(id)
-                .is_ok_and(|slot| slot.body_type() == BodyType::Dynamic)
-        };
-        for (leaf, &(i, _)) in moving.leaves.iter().zip(&moving.targets) {
-            if !region.intersects(leaf.bounds) {
-                continue;
-            }
-            let a = self.s.by_index(i);
-            if !eligible(a.owner) {
-                continue;
-            }
-            let a_dyn = is_dynamic(a.owner);
-            moving.visit(
-                self.awake.committed(),
-                leaf.bounds,
-                leaf.filter,
-                mode,
-                ordered,
-                |j, _| {
-                    let b = self.s.by_index(j);
-                    if a.id < b.id
-                        && a.owner != b.owner
-                        && eligible(b.owner)
-                        && (a_dyn || is_dynamic(b.owner))
-                        && !self.s.ignored.contains(a.owner, b.owner)
-                        && self
-                            .broad
-                            .suppressed
-                            .binary_search(&sorted(a.owner, b.owner))
-                            .is_err()
-                        && filter.should_collide(
-                            a.id,
-                            a.owner,
-                            a.data().user_data,
-                            b.id,
-                            b.owner,
-                            b.data().user_data,
-                        )
-                    {
-                        pairs.push((a.id, b.id));
-                    }
-                },
-            );
-        }
-        pairs.sort_unstable_by_key(|&(a, b)| {
-            let ka = self
-                .s
-                .shape(a)
-                .ok()
-                .and_then(|sh| self.s.slot(sh.owner).ok())
-                .is_some_and(|slot| slot.body_type() != BodyType::Dynamic);
-            let kb = self
-                .s
-                .shape(b)
-                .ok()
-                .and_then(|sh| self.s.slot(sh.owner).ok())
-                .is_some_and(|slot| slot.body_type() != BodyType::Dynamic);
-            (ka || kb, a, b)
-        });
-        let state_len = self.broad.ccd.states.len();
-        let scratch = &mut self.broad.ccd;
+        let state_len = scratch.states.len();
         scratch.before_projection.clear();
         scratch
             .before_projection
             .extend(scratch.states.iter().map(|v| v.delta_pos));
-        self.broad.ccd.carried_moved.clear();
-        self.broad.ccd.carried_moved.resize(state_len, true);
-        self.broad.ccd.carried_next.clear();
-        self.broad.ccd.carried_next.resize(state_len, false);
-        for iter in 0..12 {
-            let mut worst = 0.;
-            if iter > 0 {
-                self.broad.ccd.carried_next.fill(false);
+        scratch.carried_moved.clone_from(&scratch.carried_bodies);
+        // A discrete contact may transmit a wall impulse before the solver's
+        // endpoint is projected. Seed the immediate support neighbours too.
+        for pair in self.s.contacts.live_pairs() {
+            if pair.sensor.is_some() {
+                continue;
             }
-            for k in 0..self.broad.ccd.carried.len() {
-                let (a, b) = self.broad.ccd.carried[k];
-                let (a, b) = (self.s.shape(a)?, self.s.shape(b)?);
-                let (sa, sb) = (self.s.slot(a.owner)?, self.s.slot(b.owner)?);
+            let [a, b] = pair.bodies;
+            let (sa, sb) = (self.s.slot(a)?, self.s.slot(b)?);
+            if sa.set_index == SET_AWAKE
+                && sb.set_index == SET_AWAKE
+                && sa.body_type() == BodyType::Dynamic
+                && sb.body_type() == BodyType::Dynamic
+            {
                 let (i, j) = (sa.local_index as usize, sb.local_index as usize);
-                if iter > 0 && !self.broad.ccd.carried_moved[i] && !self.broad.ccd.carried_moved[j]
-                {
-                    continue;
+                scratch.carried_moved[i] |= scratch.carried_bodies[j];
+                scratch.carried_moved[j] |= scratch.carried_bodies[i];
+            }
+        }
+        scratch.carried_next.resize(state_len, false);
+        for iter in 0..16 {
+            let mut worst = 0.;
+            self.broad.ccd.carried_next.fill(false);
+            // The wall pass uses the current endpoints, including bodies first
+            // reached in this iteration. Probe all walls once for deep starts.
+            for walls in [false, true] {
+                let scratch = &mut self.broad.ccd;
+                let moving = &scratch.moving;
+                let pairs = &mut scratch.carried;
+                pairs.clear();
+                for (leaf, &(index, _)) in moving.leaves.iter().zip(&moving.targets) {
+                    let sh = self.s.by_index(index);
+                    let slot = self.s.slot(sh.owner)?;
+                    let i = slot.local_index as usize;
+                    if slot.body_type() != BodyType::Dynamic
+                        || slot.flags() & body_flags::IS_BULLET != 0
+                        || (!(iter == 0 && (walls || region.intersects(leaf.bounds)))
+                            && !scratch.carried_moved[i])
+                    {
+                        continue;
+                    }
+                    let mut body = *self.s.sim(slot);
+                    (body.position, body.rotation) = body.integrated_pose(scratch.states[i]);
+                    let area = proxy_bounds(&body, sh.data(), self.s.config.linear_slop);
+                    moving.visit(
+                        self.awake.committed(),
+                        area,
+                        leaf.filter,
+                        mode,
+                        !walls,
+                        |j, _| {
+                            let other = self.s.by_index(j);
+                            let Ok(target) = self.s.slot(other.owner) else {
+                                return;
+                            };
+                            if sh.owner == other.owner
+                                || target.flags() & body_flags::IS_BULLET != 0
+                                || (target.body_type() == BodyType::Kinematic) != walls
+                            {
+                                return;
+                            }
+                            // A diagonal wall covers much of the scene in world space.
+                            // Cull in the wall frame before sorting or invoking hooks.
+                            if walls && let Shape3d::Box(cube) = other.data().shape.baked() {
+                                let wall = self.s.sim(target);
+                                let (p, q) = wall.target.unwrap_or_else(|| {
+                                    wall.integrated_pose(
+                                        scratch.states[target.local_index as usize],
+                                    )
+                                });
+                                let t = other.data().local_transform;
+                                let center = q.inv_rotate(body.position.sub_to_f32(p)) - t.p;
+                                let local = Transform3 {
+                                    p: t.q.inv_rotate(
+                                        center
+                                            + q.inv_rotate(
+                                                body.rotation.rotate(sh.data().local_transform.p),
+                                            ),
+                                    ),
+                                    q: (q * t.q).conjugate()
+                                        * (body.rotation * sh.data().local_transform.q),
+                                };
+                                let h = cube.half_extents + Vec3::splat(self.s.config.linear_slop);
+                                if !sh
+                                    .data()
+                                    .shape
+                                    .compute_aabb(local)
+                                    .intersects(Aabb3::new(-h, h))
+                                {
+                                    return;
+                                }
+                            }
+                            let (a, b) = if sh.id < other.id {
+                                (sh, other)
+                            } else {
+                                (other, sh)
+                            };
+                            if !self.s.ignored.contains(a.owner, b.owner)
+                                && self
+                                    .broad
+                                    .suppressed
+                                    .binary_search(&sorted(a.owner, b.owner))
+                                    .is_err()
+                                && filter.should_collide(
+                                    a.id,
+                                    a.owner,
+                                    a.data().user_data,
+                                    b.id,
+                                    b.owner,
+                                    b.data().user_data,
+                                )
+                            {
+                                pairs.push((a.id, b.id));
+                            }
+                        },
+                    );
                 }
-                let origin = self.s.sim(sa).com();
-                let pose = |slot: BodySlot, shape: &ShapeDesc3d| {
-                    let idx = slot.local_index as usize;
-                    let body = self.s.sim(slot);
-                    let state = self.broad.ccd.states[idx];
-                    let rotation = state.delta_rot * body.rotation;
-                    let tf = Transform3 {
-                        p: body.com().sub_to_f32(origin)
-                            + state.delta_pos
-                            + rotation.rotate(shape.local_transform.p - body.center),
-                        q: rotation * shape.local_transform.q,
+                pairs.sort_unstable();
+                pairs.dedup();
+                for k in 0..self.broad.ccd.carried.len() {
+                    let (a, b) = self.broad.ccd.carried[k];
+                    let (a, b) = (self.s.shape(a)?, self.s.shape(b)?);
+                    let (sa, sb) = (self.s.slot(a.owner)?, self.s.slot(b.owner)?);
+                    let (i, j) = (sa.local_index as usize, sb.local_index as usize);
+                    let origin = self.s.sim(sa).com();
+                    let pose = |slot: BodySlot, shape: &ShapeDesc3d| {
+                        let idx = slot.local_index as usize;
+                        let body = self.s.sim(slot);
+                        let state = self.broad.ccd.states[idx];
+                        let mut endpoint = *body;
+                        (endpoint.position, endpoint.rotation) =
+                            body.target.unwrap_or_else(|| body.integrated_pose(state));
+                        let tf = relative_instance(&endpoint, shape, origin.to_dvec3());
+                        (tf, mask(Vec3::splat(body.inv_mass), slot.locked_axes().0))
                     };
-                    (tf, mask(Vec3::splat(body.inv_mass), slot.locked_axes().0))
-                };
-                let (ta, ma) = pose(sa, a.data());
-                let (tb, mb) = pose(sb, b.data());
-                let (da, db) = (&a.data().shape, &b.data().shape);
-                if !da.compute_aabb(ta).intersects(db.compute_aabb(tb)) {
-                    continue;
-                }
-                let patch = geom::collide_shape_3d(da, ta, db, tb, 0., mode);
-                let depth = patch
-                    .points()
-                    .iter()
-                    .map(|p| -p.separation)
-                    .fold(0., max_f32);
-                let excess = depth - penetration_budget(da, db, self.s.config.linear_slop);
-                let n = patch.normal;
-                let (mut ma, mut mb) = (ma, mb);
-                let mut mass = n.dot(product(ma + mb, n));
-                if excess > 0. && mass > 0. {
-                    if let Some(h) = hooks {
-                        let contact = SolverContact3d::from_slots(
-                            a,
-                            b,
-                            n,
-                            -depth,
-                            [
-                                contact_material(a.data(), patch.points[0].subshape_a),
-                                contact_material(b.data(), patch.points[0].subshape_b),
-                            ],
-                            &self.s.materials,
-                            self.combiners,
-                        )?;
-                        let mut contact = contact;
-                        contact.geometry(&patch, origin.to_dvec3());
-                        let edit = self.broad.hook_cache.apply(
-                            h,
-                            contact,
-                            0,
-                            self.s.passage.get(contact.shapes),
-                        )?;
-                        if !edit.solves() {
-                            continue;
-                        }
-                        ma = ma * edit.mass_scale.inv_mass[0];
-                        mb = mb * edit.mass_scale.inv_mass[1];
-                        mass = n.dot(product(ma + mb, n));
-                        if mass <= 0. {
-                            continue;
-                        }
+                    let (ta, ma) = pose(sa, a.data());
+                    let (tb, mb) = pose(sb, b.data());
+                    let (da, db) = (&a.data().shape, &b.data().shape);
+                    if !da.compute_aabb(ta).intersects(db.compute_aabb(tb)) {
+                        continue;
                     }
-                    worst = max_f32(worst, excess);
-                    let shift = n * (excess / mass);
-                    let da_shift = product(ma, shift);
-                    let db_shift = product(mb, shift);
-                    if da_shift != Vec3::ZERO {
-                        self.broad.ccd.states[i].delta_pos -= da_shift;
-                        self.broad.ccd.carried_next[i] = true;
+                    if self.s.passage.ignores(a.id, b.owner)
+                        || self.s.passage.ignores(b.id, a.owner)
+                        || self
+                            .s
+                            .passage
+                            .behind(a.id, ta, db, tb, self.s.config.linear_slop)
+                        || self
+                            .s
+                            .passage
+                            .behind(b.id, tb, da, ta, self.s.config.linear_slop)
+                    {
+                        continue;
                     }
-                    if db_shift != Vec3::ZERO {
-                        self.broad.ccd.states[j].delta_pos += db_shift;
-                        self.broad.ccd.carried_next[j] = true;
+                    let patch = geom::collide_shape_3d(da, ta, db, tb, 0., mode);
+                    let depth = patch
+                        .points()
+                        .iter()
+                        .map(|p| -p.separation)
+                        .fold(0., max_f32);
+                    let excess = depth - penetration_budget(da, db, self.s.config.linear_slop);
+                    let n = patch.normal;
+                    let (mut ma, mut mb) = (ma, mb);
+                    let mut mass = n.dot(product(ma + mb, n));
+                    if excess > 0. && mass > 0. {
+                        if let Some(h) = hooks {
+                            let contact = SolverContact3d::from_slots(
+                                a,
+                                b,
+                                n,
+                                -depth,
+                                [
+                                    contact_material(a.data(), patch.points[0].subshape_a),
+                                    contact_material(b.data(), patch.points[0].subshape_b),
+                                ],
+                                &self.s.materials,
+                                self.combiners,
+                            )?;
+                            let mut contact = contact;
+                            contact.geometry(&patch, origin.to_dvec3());
+                            let edit = self.broad.hook_cache.apply(
+                                h,
+                                contact,
+                                0,
+                                self.s.passage.get(contact.shapes),
+                            )?;
+                            if !edit.solves() {
+                                continue;
+                            }
+                            ma = ma * edit.mass_scale.inv_mass[0];
+                            mb = mb * edit.mass_scale.inv_mass[1];
+                            mass = n.dot(product(ma + mb, n));
+                            if mass <= 0. {
+                                continue;
+                            }
+                        }
+                        worst = max_f32(worst, excess);
+                        let shift = n * (excess / mass);
+                        let da_shift = product(ma, shift);
+                        let db_shift = product(mb, shift);
+                        if da_shift != Vec3::ZERO {
+                            self.broad.ccd.states[i].delta_pos -= da_shift;
+                            self.broad.ccd.carried_next[i] = true;
+                            self.broad.ccd.carried_moved[i] = true;
+                        }
+                        if db_shift != Vec3::ZERO {
+                            self.broad.ccd.states[j].delta_pos += db_shift;
+                            self.broad.ccd.carried_next[j] = true;
+                            self.broad.ccd.carried_moved[j] = true;
+                        }
                     }
                 }
             }
-            if worst <= self.s.config.linear_slop {
+            if worst <= 1e-4 {
                 break;
             }
             ::core::mem::swap(
@@ -811,6 +883,10 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         // Projection can drive a chain beyond its original swept bounds.
         // Static containment takes precedence over a prescribed pusher.
+        let static_tree = self.inactive.committed();
+        let has_static = static_tree.leaf_count() != 0
+            || !self.s.ids.planes.is_empty()
+            || !self.s.chunks.entries.is_empty();
         for i in 0..state_len {
             let start = self.broad.ccd.before_projection[i];
             let v = self.broad.ccd.states[i];
@@ -846,8 +922,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     let Ok(slot) = self.s.slot(other.owner) else {
                         return;
                     };
-                    if slot.body_type() != BodyType::Static
-                        || dc.is_sensor
+                    if dc.is_sensor
                         || !dc.filter.matches(d.filter)
                         || self.s.ignored.contains(body.id, other.owner)
                         || self
@@ -873,7 +948,19 @@ impl<P: WorldPos3> World3dCore<P> {
                     ) {
                         return;
                     }
-                    let tb = relative_instance(self.s.sim(slot), dc, origin);
+                    let mut wall = *self.s.sim(slot);
+                    match slot.body_type() {
+                        BodyType::Static => (),
+                        BodyType::Kinematic if slot.set_index == SET_AWAKE => {
+                            (wall.position, wall.rotation) = wall.target.unwrap_or_else(|| {
+                                wall.integrated_pose(
+                                    self.broad.ccd.states[slot.local_index as usize],
+                                )
+                            });
+                        }
+                        _ => return,
+                    }
+                    let tb = relative_instance(&wall, dc, origin);
                     if self.s.passage.ignores(other.id, sh.owner)
                         || self.s.passage.behind(
                             other.id,
@@ -882,6 +969,15 @@ impl<P: WorldPos3> World3dCore<P> {
                             ta,
                             self.s.config.linear_slop,
                         )
+                    {
+                        return;
+                    }
+                    // Endpoint contacts were resolved in the wall pass. A short
+                    // correction cannot traverse a box wall, and recasting it from
+                    // an initial overlap can undo the other wall's corner correction.
+                    if slot.body_type() == BodyType::Kinematic
+                        && matches!(dc.shape.baked(), Shape3d::Box(_))
+                        && delta.length_squared() < width(&dc.shape) * width(&dc.shape)
                     {
                         return;
                     }
@@ -951,13 +1047,21 @@ impl<P: WorldPos3> World3dCore<P> {
                         },
                     );
                 };
-                self.inactive
-                    .committed()
-                    .query_aabb_with(area, d.filter, mode, &mut test);
-                for plane in &self.s.ids.planes {
-                    test(plane.index);
+                self.broad.ccd.moving.visit(
+                    self.awake.committed(),
+                    area,
+                    d.filter,
+                    mode,
+                    false,
+                    |j, _| test(j),
+                );
+                if has_static {
+                    static_tree.query_aabb_with(area, d.filter, mode, &mut test);
+                    for plane in &self.s.ids.planes {
+                        test(plane.index);
+                    }
+                    self.s.chunks.visit(area, d.filter, mode, test);
                 }
-                self.s.chunks.visit(area, d.filter, mode, test);
                 if let Some(e) = error {
                     return Err(e);
                 }
@@ -1079,6 +1183,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.broad.ccd.hits.resize(n, Ok(None));
                 self.broad.ccd.carried_bodies.resize(n, false);
                 self.broad.ccd.clamped.resize(n, false);
+                self.broad.ccd.recast_count.resize(n, 0);
                 self.broad.ccd.versions.resize(n, 0);
                 self.broad.ccd.solid_time.resize(n, 1.);
                 self.broad.ccd.pushes.resize(n, None);

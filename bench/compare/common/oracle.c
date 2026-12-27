@@ -104,6 +104,7 @@ struct Oracle {
     double *travel, *world_travel;
     double (*previous)[3];
     unsigned *still;
+    int settled;
 };
 Oracle *oracle_create(const Scene *s) {
     size_t n = s->fixture.body_count;
@@ -332,11 +333,26 @@ void observe(Oracle *o, const Scene *s, const State *states, Quality *q, uint32_
             }
         }
         if (s->work == Pyramid || s->work == Stacks || s->work == Heavy || s->work == Sleeping) {
-            if (tail)
-                q->drift = fmax(q->drift, sqrt(drift));
+            if (s->work == Stacks && tick == 60)
+                for (int k = 0; k < 3; k++)
+                    o->previous[i][k] = p[k];
+            if (tail) {
+                double distance = sqrt(drift);
+                if (s->work == Stacks && (o->settled || tick == 60)) {
+                    /* As in arena::top_drift, discount initial compression only.
+                       Test lateral travel from both spawn and the settled pose. */
+                    const double *base = o->previous[i];
+                    double initial = hypot(p[0] - d->pose.position[0], p[2] - d->pose.position[2]);
+                    double lateral = hypot(p[0] - base[0], p[2] - base[2]);
+                    distance = fmax(initial, lateral) + fabs(p[1] - base[1]);
+                }
+                q->drift = fmax(q->drift, distance);
+            }
             q->drop = fmax(q->drop, (double)d->pose.position[1] - p[1]);
         }
     }
+    if (s->work == Stacks && tick == 60)
+        o->settled = 1;
     if (f->joint_count && tail)
         joints(s, o->ob, q);
     if (s->work == Tumbler)

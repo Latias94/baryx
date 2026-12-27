@@ -66,28 +66,35 @@ fn step_snapshot_restore_and_raycast_perform_zero_steady_state_allocations() {
     world.query_aabb(query_box, CollisionFilter::ALL, &mut query_out);
     world.overlap_point(Vec2::new(0.0, -0.5), CollisionFilter::ALL, &mut query_out);
 
-    // Begin strict steady-state zero-allocation audit.
+    // Warm the entire rollback interval, including the contact high-water mark
+    // reached after tick 40. Audit exactly the same frames and operations.
+    let mut checkpoint = World2dSnapshot::default();
+    world.capture_snapshot(&mut checkpoint);
+    let mut replay = |world: &mut World2d| {
+        for _ in 0..10 {
+            world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
+            let hit = world.cast_ray(ray, CollisionFilter::ALL);
+            assert!(hit.is_some());
+            world.query_aabb(query_box, CollisionFilter::ALL, &mut query_out);
+            assert!(!query_out.is_empty());
+            world.overlap_point(Vec2::new(0.0, -0.5), CollisionFilter::ALL, &mut query_out);
+            assert!(!query_out.is_empty());
+        }
+        world.capture_snapshot(&mut snap);
+        for _ in 0..5 {
+            world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
+        }
+        world.restore_snapshot(&snap).unwrap();
+        let post_rb_hit = world.cast_ray(ray, CollisionFilter::ALL);
+        assert!(post_rb_hit.is_some());
+        for _ in 0..5 {
+            world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
+        }
+    };
+    replay(&mut world);
+    world.restore_snapshot(&checkpoint).unwrap();
     let before = ALLOCATOR.counts();
-    for _ in 0..10 {
-        world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
-        let hit = world.cast_ray(ray, CollisionFilter::ALL);
-        assert!(hit.is_some());
-        world.query_aabb(query_box, CollisionFilter::ALL, &mut query_out);
-        assert!(!query_out.is_empty());
-        world.overlap_point(Vec2::new(0.0, -0.5), CollisionFilter::ALL, &mut query_out);
-        assert!(!query_out.is_empty());
-    }
-    world.capture_snapshot(&mut snap);
-    for _ in 0..5 {
-        world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
-    }
-    world.restore_snapshot(&snap).unwrap();
-    let post_rb_hit = world.cast_ray(ray, CollisionFilter::ALL);
-    assert!(post_rb_hit.is_some());
-    for _ in 0..5 {
-        world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
-    }
-
+    replay(&mut world);
     assert_eq!(ALLOCATOR.counts(), before);
     // A single test keeps libtest's process-wide allocator observations isolated.
     for lifecycle in [false, true] {

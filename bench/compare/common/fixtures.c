@@ -94,16 +94,17 @@ static void islands(Scene *s) {
 }
 static int terrain(Scene *s, unsigned n) {
     unsigned stride = n + 1;
-    s->vertices = calloc(stride * stride, sizeof *s->vertices);
-    s->indices = calloc(2 * n * n, sizeof *s->indices);
+    unsigned lips = s->work == Mixed ? 2 : 0;
+    s->vertices = calloc(stride * (stride + lips), sizeof *s->vertices);
+    s->indices = calloc(2 * n * (n + lips), sizeof *s->indices);
     if (!s->vertices || !s->indices)
         return 0;
     body(s, 0, Static, 0, 0, 0, TriMesh, 0, 0, 0);
     s->shapes[0] = (ShapeDesc){.kind = TriMesh,
                                .vertices = (const float (*)[3])s->vertices,
                                .indices = (const uint32_t (*)[3])s->indices,
-                               .vertex_count = stride * stride,
-                               .triangle_count = 2 * n * n};
+                               .vertex_count = stride * (stride + lips),
+                               .triangle_count = 2 * n * (n + lips)};
     for (unsigned z = 0; z <= n; z++)
         for (unsigned x = 0; x <= n; x++) {
             unsigned a = z * stride + x, b = a + stride;
@@ -117,6 +118,22 @@ static int terrain(Scene *s, unsigned n) {
                 memcpy(s->indices[2 * (z * n + x)], (x + z) % 2 ? odd : even, sizeof even);
             }
         }
+    /* Shared edges and inward winding preserve the ridge samples for the oracle. */
+    for (unsigned side = 0; side < lips; side++) {
+        unsigned bottom = side * n * stride, top = (stride + side) * stride;
+        for (unsigned x = 0; x <= n; x++) {
+            float *v = s->vertices[top + x];
+            v[0] = (float)x;
+            v[1] = s->vertices[bottom + x][1] + 2.f;
+            v[2] = (float)(side * n);
+            if (x < n) {
+                unsigned a = bottom + x + side, b = bottom + x + 1 - side;
+                unsigned c = top + x + side, d = top + x + 1 - side;
+                uint32_t quad[] = {a, b, c, c, b, d};
+                memcpy(s->indices[2 * ((n + side) * n + x)], quad, sizeof quad);
+            }
+        }
+    }
     return 1;
 }
 static void tumbler(Scene *s, int three) {

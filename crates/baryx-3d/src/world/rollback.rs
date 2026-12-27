@@ -714,6 +714,12 @@ impl<P: WorldPos3> World3dCore<P> {
                 ] {
                     h.push_f32(f)?;
                 }
+                if b.sleep_drift != [Vec3::ZERO; 3] {
+                    h.push_u32(u32::from_le_bytes(*b"SLP3"));
+                    for point in b.sleep_drift {
+                        h.push_vec3(point)?;
+                    }
+                }
                 h.push_u32(b.steps);
                 h.push_u32(b.iters);
                 if b.motion != MotionLimits::default() {

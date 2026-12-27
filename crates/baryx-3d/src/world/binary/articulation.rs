@@ -458,6 +458,7 @@ impl<P: WorldPos3> Trees<P> {
                 list.push(x);
             }
         }
+        t.rebuild_links()?;
         s.trees = t;
         Ok(())
     }

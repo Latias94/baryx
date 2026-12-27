@@ -26,6 +26,7 @@ pub(super) struct SweepOrder {
     pub(super) key: (ShapeId, ShapeId, u32),
     pub(super) source: usize,
     pub(super) secondary: bool,
+    pub(super) generation: u8,
 }
 
 #[derive(Clone, Copy)]

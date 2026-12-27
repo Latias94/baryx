@@ -1174,7 +1174,7 @@ impl<P: WorldPos3> Trees<P> {
                 e.sleep_time = 0.;
             }
         }
-        Ok(())
+        self.rebuild_links()
     }
 }
 
