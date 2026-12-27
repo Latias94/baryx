@@ -2,9 +2,11 @@
 
 use baryx_foundation::bvh::Ray2d;
 use baryx_foundation::math::{
-    Transform2, Vec2, abs_f32, clamp_f32, clamp_f64, max_f32, min_f32, min_f64, sqrt_f32,
+    Transform2, Vec2, abs_f32, canonicalize_zero_f32, clamp_f32, clamp_f64, flush_subnormal_f32,
+    max_f32, min_f32, min_f64, sqrt_f32,
 };
 
+use crate::precision::{narrow, wide};
 use crate::shape::{Capsule2d, Circle2d, ConvexPolygon2d, Segment2d, Shape2d};
 
 /// Exact surface hit returned by [`raycast_shape_2d`].
@@ -59,18 +61,14 @@ impl RayDirection2d {
         origin: Vec2,
         max_t: f32,
     ) -> Option<ShapeRayHit2d> {
-        if let Shape2d::Scaled(s) = shape {
-            // Match ScaledShape2d::raycast without normalizing a second time.
-            if !crate::sweep::valid(tf) {
-                return None;
-            }
-            let mut hit = self.cast_primitive(s.shape(), tf, origin, max_t)?;
-            hit.normal = hit.normal.flush_subnormal();
-            hit.point = hit.point.flush_subnormal();
-            hit.t += 0.;
-            return Some(hit);
+        if !crate::sweep::valid(tf) || shape.validate().is_err() {
+            return None;
         }
-        self.cast_primitive(shape, tf, origin, max_t)
+        let mut hit = self.cast_primitive(shape.primitive(), tf, origin, max_t)?;
+        hit.normal = hit.normal.flush_subnormal();
+        hit.point = hit.point.flush_subnormal();
+        hit.t = canonicalize_zero_f32(flush_subnormal_f32(hit.t));
+        (hit.point.is_finite() && hit.normal.is_finite() && hit.t.is_finite()).then_some(hit)
     }
 
     #[inline]
@@ -93,7 +91,7 @@ impl RayDirection2d {
         }
         let scaled_max_t = min_f64((max_t as f64) * self.length, f32::MAX as f64) as f32;
 
-        let local_origin = tf.q.inv_rotate(origin - tf.p);
+        let local_origin = tf.q.inv_rotate(narrow(wide(origin) - wide(tf.p)));
         let local_dir = tf.q.inv_rotate(self.unit);
 
         let local_hit = match *shape {
@@ -136,11 +134,14 @@ impl RayDirection2d {
 
 /// Returns `true` if world `point` lies inside or on the boundary of `shape` at `tf`.
 pub fn point_in_shape_2d(shape: &Shape2d, tf: Transform2, point: Vec2) -> bool {
-    if !point.is_finite() {
+    if !point.is_finite() || !crate::sweep::valid(tf) || shape.validate().is_err() {
         return false;
     }
-    let p = tf.q.inv_rotate(point - tf.p);
-    match *shape {
+    let p = tf.q.inv_rotate(narrow(wide(point) - wide(tf.p)));
+    if !p.is_finite() {
+        return false;
+    }
+    match *shape.primitive() {
         Shape2d::Circle(c) => (p - c.center).length_squared() <= c.radius * c.radius,
         Shape2d::Box(b) => abs_f32(p.x) <= b.half_extents.x && abs_f32(p.y) <= b.half_extents.y,
         Shape2d::Polygon(poly) => point_in_polygon_local(&poly, p),
@@ -155,8 +156,7 @@ pub fn point_in_shape_2d(shape: &Shape2d, tf: Transform2, point: Vec2) -> bool {
             let closest = c.a + ab * t;
             (p - closest).length_squared() <= c.radius * c.radius
         }
-        Shape2d::Scaled(ref s) => point_in_shape_2d(s.shape(), tf, point),
-        Shape2d::Segment(_) | Shape2d::ChainSegment(_) => false,
+        Shape2d::Scaled(_) | Shape2d::Segment(_) | Shape2d::ChainSegment(_) => false,
     }
 }
 

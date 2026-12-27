@@ -32,9 +32,21 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
     {
         return Vec3::ZERO;
     }
-    let cap = max_velocity.abs();
     // Skip dummy `+-f32::MAX` cap planes so uncapped solves avoid 6.5x wasted O(N^3) work.
     const UNBOUNDED_CAP: f32 = f32::MAX * 0.5;
+    // Use the same sentinel for enumeration, rounding and feasibility.
+    let bound = |v: f32| {
+        if v.abs() < UNBOUNDED_CAP {
+            v.abs()
+        } else {
+            f32::MAX
+        }
+    };
+    let cap = Vec3::new(
+        bound(max_velocity.x),
+        bound(max_velocity.y),
+        bound(max_velocity.z),
+    );
     let mut stack_buf = [(DVec3::ZERO, 0.0_f64); 64];
     let mut heap_buf: Vec<(DVec3, f64)> = Vec::new();
     let mut stack_len = 0usize;
@@ -139,9 +151,10 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
     // Nearest rounding can put a boundary solution just outside a wall.
     // Search the immediate f32 rounding cell, then small inward ULP nudges if needed.
     let feasible = |v: Vec3| {
-        v.x.abs() <= cap.x
-            && v.y.abs() <= cap.y
-            && v.z.abs() <= cap.z
+        v.is_finite()
+            && (cap.x >= UNBOUNDED_CAP || v.x.abs() <= cap.x)
+            && (cap.y >= UNBOUNDED_CAP || v.y.abs() <= cap.y)
+            && (cap.z >= UNBOUNDED_CAP || v.z.abs() <= cap.z)
             && all.iter().all(|&(n, o)| n.dot(wide(v)) >= o)
     };
     let rounded = narrow(best).min(cap).max(-cap).flush_subnormal();
@@ -265,16 +278,27 @@ impl InternalEdgeRemovingCollector3d {
     /// a supporting patch. The normal tolerance is 0.1 mm. Reuses all scratch.
     pub fn flush(&mut self, radius: f32, out: &mut Vec<ShapeCastHit3d>) {
         out.clear();
+        self.drain_with(radius, |hit| out.push(hit));
+        out.sort_unstable_by(cmp_cast_hit_3d);
+    }
+    /// Discard an unfinished batch while retaining capacity.
+    pub fn clear(&mut self) {
+        self.faces.clear();
+        self.edges.clear();
+    }
+    /// Visit surviving samples before sorting, allowing a world to lift their coordinates.
+    pub fn drain_with(&mut self, radius: f32, mut emit: impl FnMut(ShapeCastHit3d)) {
         for (edge, mat, layer) in self.edges.drain(..) {
             let hidden = self
                 .faces
                 .iter()
                 .any(|&(face, m, l)| Self::hides(face, edge, radius, mat == m && layer == l));
             if !hidden {
-                out.push(edge)
+                emit(edge)
             }
         }
-        out.extend(self.faces.drain(..).map(|x| x.0));
-        out.sort_unstable_by(cmp_cast_hit_3d);
+        for (hit, _, _) in self.faces.drain(..) {
+            emit(hit)
+        }
     }
 }

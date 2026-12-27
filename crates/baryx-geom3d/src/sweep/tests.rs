@@ -11,12 +11,12 @@ fn splitmix64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-fn rf(state: &mut u64, lo: f32, hi: f32) -> f32 {
+pub(super) fn rf(state: &mut u64, lo: f32, hi: f32) -> f32 {
     let u = ((splitmix64(state) >> 40) as f32) / ((1u32 << 24) as f32);
     lo + u * (hi - lo)
 }
 
-fn rand_quat(state: &mut u64) -> Quat {
+pub(super) fn rand_quat(state: &mut u64) -> Quat {
     let axis = Vec3::new(
         rf(state, -1.0, 1.0),
         rf(state, -1.0, 1.0),
@@ -619,4 +619,153 @@ fn rotating_thin_box_hits_mesh_between_clear_endpoints() {
     for &mode in BOX_MODES {
         assert_same_cast(result, cast(mode));
     }
+}
+
+#[test]
+fn rotating_box_grazing_edge_resolves_without_gjk_stall() {
+    // The bottom Z edge crosses a tilted triangle's X edge. Its interior
+    // recedes below the edge, so neither face normal separates this graze.
+    let half = Vec3::new(0.25, 0.65, 0.08);
+    let shape = Shape3d::Box(Box3d::try_new(half).unwrap());
+    let spin = 0.12;
+    let mid = Quat::from_axis_angle(Vec3::Z, 0.21).rotate(Vec3::new(half.x, half.y, 0.));
+    let rise = spin * mid.x;
+    for tilt in [0., 0.37, -0.89, 1.47] {
+        let q = Quat::from_axis_angle(Vec3::new(2., -1., 3.).normalize_or_zero(), tilt);
+        let vertices = [-Vec3::X * 2., Vec3::new(0., -2., 1.), Vec3::X * 2.].map(|v| q.rotate(v));
+        let face = crate::trimesh::SurfaceTriangle {
+            vertices,
+            normal: crate::trimesh::triangle_normal(vertices),
+            ..Default::default()
+        };
+        for clearance in [0.00002, -0.00002] {
+            let pose = Transform3 {
+                p: q.rotate(Vec3::Y * (mid.y - rise * 0.5 + clearance)),
+                q: q * Quat::from_axis_angle(Vec3::Z, 0.15),
+            };
+            let cast = |mode| {
+                Motion::new(
+                    &shape,
+                    pose,
+                    q.rotate(Vec3::Y * rise),
+                    q.rotate(Vec3::Z * spin),
+                    Transform3::IDENTITY,
+                    1.,
+                    4,
+                    mode,
+                )
+                .unwrap()
+                .cast_face(face, BackFaceMode::DoubleSided)
+            };
+            let hit = cast(SimdMode::Scalar4);
+            if clearance > 0. {
+                assert!(hit.is_none(), "tilt {tilt}: {hit:?}");
+            } else {
+                let h = hit.unwrap();
+                assert_eq!(h.status, ShapeCastStatus::Hit, "tilt {tilt}: {h:?}");
+                assert!((0.39..0.47).contains(&h.fraction), "{h:?}");
+            }
+            for &mode in BOX_MODES {
+                assert_same_cast(hit, cast(mode));
+            }
+        }
+    }
+}
+
+#[test]
+fn deep_mesh_queries_fit_half_megabyte_stack() {
+    extern crate std;
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let mesh = crate::TriMesh3d::try_new(
+                floor_triangle().vertices.to_vec(),
+                alloc::vec![[0, 1, 2]],
+            )
+            .unwrap();
+            let mut out = alloc::vec::Vec::with_capacity(8);
+            let id = Transform3::IDENTITY;
+            let pose = |y| Transform3 {
+                p: Vec3::Y * y,
+                ..id
+            };
+            let mode = SimdMode::Scalar4;
+            for shape in [
+                Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap()),
+                Shape3d::Cylinder(crate::Cylinder3d::try_new(0.5, 0.3).unwrap()),
+            ] {
+                crate::collide_shape_trimesh_3d(
+                    &shape,
+                    pose(0.28),
+                    &mesh,
+                    id,
+                    0.01,
+                    mode,
+                    &mut out,
+                );
+                assert!(!out.is_empty());
+                let hit =
+                    cast_shape_trimesh_3d(&shape, pose(1.), -Vec3::Y, &mesh, id, 1., mode).unwrap();
+                assert_eq!(hit.status, ShapeCastStatus3d::Hit);
+                let surface = Shape3d::TriMesh(alloc::sync::Arc::new(mesh.clone()));
+                assert!(
+                    collide_shape_3d(&shape, pose(0.28), &surface, id, 0.01, mode).point_count > 0
+                );
+                assert!(
+                    cast_shape_nonlinear_3d(
+                        &shape,
+                        pose(1.),
+                        -Vec3::Y,
+                        Vec3::Z * 0.02,
+                        &surface,
+                        id,
+                        1.,
+                        128,
+                        mode
+                    )
+                    .is_some()
+                );
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn unbounded_cap_sentinel_is_consistent_during_projection() {
+    let x = 0.875 * f32::MAX;
+    let v = Vec3::new(x, -1., 2.);
+    for cap in [0.5 * f32::MAX, 0.75 * f32::MAX, f32::MAX] {
+        let caps = Vec3::new(cap, 3., 1.);
+        let result = solve_planes_3d(&[ConstraintPlane3d::fixed(Vec3::Y)], v, caps);
+        assert_eq!(result, Vec3::new(x, 0., 1.));
+    }
+}
+
+#[test]
+fn collector_drain_and_clear_retain_no_stale_faces() {
+    let shape = Shape3d::Sphere(Sphere3d::try_new(0.25).unwrap());
+    let hit = cast_shape_3d(
+        &shape,
+        Transform3::IDENTITY,
+        Vec3::X,
+        &shape,
+        Transform3 {
+            p: Vec3::X,
+            ..Transform3::IDENTITY
+        },
+        1.,
+        SimdMode::Scalar4,
+    )
+    .unwrap();
+    let mut collector = InternalEdgeRemovingCollector3d::new();
+    collector.add_edge(hit, 0, 0);
+    collector.add_face(hit, 0, 0);
+    collector.clear();
+    collector.add_face(hit, 0, 0);
+    let mut out = alloc::vec::Vec::new();
+    collector.drain_with(0.25, |h| out.push(h));
+    assert_eq!(out, [hit]);
+    collector.drain_with(0.25, |_| panic!("stale hit"));
 }

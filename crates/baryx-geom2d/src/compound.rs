@@ -1,7 +1,7 @@
 //! Editable local geometry. World instances retain an independent shape per child.
 use crate::{
     FluidLine2d, MassProperties2d, Shape2d, SubmergedArea2d,
-    precision::wide,
+    precision::{narrow, wide},
     submerged::{Areas, measure, valid_tf},
 };
 use alloc::vec::Vec;
@@ -66,7 +66,28 @@ pub struct MutableCompoundShape2d {
     nodes: Vec<Node>,
     allow_surfaces: bool,
 }
+/// Compound geometry with editable children.
+pub type CompoundShape2d = MutableCompoundShape2d;
 impl MutableCompoundShape2d {
+    /// Build from convex polygons in the compound frame at unit density.
+    pub fn from_polygons(polygons: &[crate::ConvexPolygon2d]) -> Result<Self, PhysicsError> {
+        Self::from_polygons_with_density(polygons, 1.)
+    }
+    /// Build from a nonempty slice with a common positive density multiplier.
+    pub fn from_polygons_with_density(
+        polygons: &[crate::ConvexPolygon2d],
+        density: f32,
+    ) -> Result<Self, PhysicsError> {
+        if polygons.is_empty() {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let mut compound = Self::new();
+        for &polygon in polygons {
+            compound.add_child(Shape2d::Polygon(polygon), Transform2::IDENTITY, density)?;
+        }
+        Ok(compound)
+    }
+
     /// Empty dynamic-compatible descriptor.
     pub fn new() -> Self {
         Self::default()
@@ -333,7 +354,7 @@ impl MutableCompoundShape2d {
     ) -> Result<SubmergedArea2d, PhysicsError> {
         let mut a =
             self.submerged_area_relative(wide(tf.p), tf.q, wide(line_point), line_normal)?;
-        a.center_of_buoyancy += tf.p;
+        a.center_of_buoyancy = narrow(wide(tf.p) + wide(a.center_of_buoyancy));
         if !a.center_of_buoyancy.is_finite() {
             return Err(PhysicsError::NonFinite);
         }

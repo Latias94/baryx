@@ -510,65 +510,32 @@ impl Shape2d {
 
     /// Computes a tight world-space [`Aabb2`] under `tf`.
     pub fn compute_aabb(&self, tf: Transform2) -> Aabb2 {
-        match *self {
-            Self::Scaled(ref s) => s.world_aabb(tf),
-            Self::Circle(c) => {
-                let wc = tf.p + tf.q.rotate(c.center);
-                let r = Vec2::splat(c.radius);
-                Aabb2::new(wc - r, wc + r)
-            }
-            Self::Box(b) => {
-                let ax =
-                    abs_f32(tf.q.cos) * b.half_extents.x + abs_f32(tf.q.sin) * b.half_extents.y;
-                let ay =
-                    abs_f32(tf.q.sin) * b.half_extents.x + abs_f32(tf.q.cos) * b.half_extents.y;
-                let ext = Vec2::new(ax, ay);
-                Aabb2::new(tf.p - ext, tf.p + ext)
-            }
-            Self::Capsule(c) => {
-                let wa = tf.p + tf.q.rotate(c.a);
-                let wb = tf.p + tf.q.rotate(c.b);
-                let r = Vec2::splat(c.radius);
-                Aabb2::new(wa.min(wb) - r, wa.max(wb) + r)
-            }
-            Self::Segment(s) => {
-                let wa = tf.p + tf.q.rotate(s.a);
-                let wb = tf.p + tf.q.rotate(s.b);
-                Aabb2::new(wa.min(wb), wa.max(wb))
-            }
-            Self::ChainSegment(c) => {
-                let wa = tf.p + tf.q.rotate(c.a);
-                let wb = tf.p + tf.q.rotate(c.b);
-                Aabb2::new(wa.min(wb), wa.max(wb))
-            }
-            Self::Polygon(poly) => {
-                let verts = poly.vertices();
-                if verts.is_empty() {
-                    return Aabb2::EMPTY;
-                }
-                let mut min_x = f32::INFINITY;
-                let mut min_y = f32::INFINITY;
-                let mut max_x = f32::NEG_INFINITY;
-                let mut max_y = f32::NEG_INFINITY;
-                for &v in verts {
-                    let w = tf.p + tf.q.rotate(v);
-                    min_x = min_f32(min_x, w.x);
-                    min_y = min_f32(min_y, w.y);
-                    max_x = max_f32(max_x, w.x);
-                    max_y = max_f32(max_y, w.y);
-                }
-                let r = Vec2::splat(poly.radius);
-                Aabb2::new(Vec2::new(min_x, min_y) - r, Vec2::new(max_x, max_y) + r)
-            }
+        if self.validate().is_err() || !crate::sweep::valid(tf) {
+            return Aabb2::EMPTY;
+        }
+        crate::distance::query_bounds(self.primitive(), tf)
+    }
+
+    /// Checked mass and inverse inertia for a solid at positive area density.
+    pub fn try_mass_properties(&self, density: f32) -> Result<MassProperties2d, PhysicsError> {
+        self.validate()?;
+        if self.is_surface() || density <= 0. {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let m = self.compute_mass_properties(density);
+        if m.mass == 0. {
+            Err(PhysicsError::NonFinite)
+        } else {
+            Ok(m)
         }
     }
 
     /// Computes exact 2D mass, center of mass, and rotational inertia for `density` (`kg / m^2`).
     pub fn compute_mass_properties(&self, density: f32) -> MassProperties2d {
-        if density <= 0.0 || !density.is_finite() {
+        if density <= 0.0 || !density.is_finite() || self.validate().is_err() {
             return MassProperties2d::default();
         }
-        match *self {
+        let m = match *self {
             Self::Scaled(ref s) => s.mass_properties(density),
             Self::Circle(c) => {
                 let area = core::f32::consts::PI * c.radius * c.radius;
@@ -677,6 +644,15 @@ impl Shape2d {
                     center: world_c,
                 }
             }
+        };
+        if m.center.is_finite()
+            && [m.mass, m.inv_mass, m.inertia, m.inv_inertia]
+                .iter()
+                .all(|&x| x.is_finite() && x > 0.)
+        {
+            m
+        } else {
+            MassProperties2d::default()
         }
     }
 }
@@ -684,6 +660,99 @@ impl Shape2d {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_queries_reject_invalid_geometry_poses_and_overflow() {
+        use baryx_foundation::{bvh::Ray2d, math::Rot2};
+        let shape = Shape2d::Circle(Circle2d::try_new(1.).unwrap());
+        let bad = Shape2d::Circle(Circle2d {
+            radius: -1.,
+            center: Vec2::ZERO,
+        });
+        let id = Transform2::IDENTITY;
+        let invalid = Transform2 {
+            q: Rot2 { cos: 0., sin: 0. },
+            ..id
+        };
+        let ray = Ray2d {
+            origin: Vec2::new(-2., -1e-25),
+            dir: Vec2::X,
+            max_t: 4.,
+        };
+        for (s, t) in [(&shape, invalid), (&bad, id)] {
+            assert_eq!(s.compute_aabb(t), Aabb2::EMPTY);
+            assert!(!crate::point_in_shape_2d(s, t, Vec2::ZERO));
+            assert!(crate::raycast_shape_2d(s, t, ray).is_none());
+            assert_eq!(
+                crate::collide_shapes_2d(s, t, &shape, id, 0.).point_count,
+                0
+            );
+        }
+        for d in [f32::INFINITY, f32::NAN, -0.1] {
+            assert_eq!(
+                crate::collide_shapes_2d(&shape, id, &shape, id, d).point_count,
+                0
+            );
+        }
+        let hit = crate::raycast_shape_2d(&shape, id, ray).unwrap();
+        assert_eq!(hit.normal.y.to_bits(), 0);
+        assert_eq!(hit.point.y.to_bits(), 0);
+        let far = Transform2 {
+            p: Vec2::X * 33554432.,
+            ..id
+        };
+        let bounds = shape.world_aabb(far);
+        assert!(bounds.min.x < far.p.x && bounds.max.x > far.p.x);
+        for (s, d) in [
+            (&bad, 1.),
+            (&shape, 0.),
+            (&shape, f32::MAX),
+            (&shape, f32::NAN),
+        ] {
+            assert!(s.try_mass_properties(d).is_err());
+            assert_eq!(s.mass_properties(d), MassProperties2d::default());
+        }
+    }
+
+    #[test]
+    fn scaled_mass_compound_displacement_and_oriented_bounds() {
+        use crate::{CompoundShape2d, ScaledShape2d, oriented_bounding_box_2d};
+        use baryx_foundation::math::DVec2;
+        let circle = Shape2d::Circle(Circle2d::try_new(0.25).unwrap());
+        let scaled = ScaledShape2d::try_new(circle.clone(), Vec2::new(-2., 2.0001)).unwrap();
+        assert!(scaled.is_uniform());
+        assert_eq!(
+            scaled.try_mass_properties(2.).unwrap(),
+            scaled.mass_properties(2.)
+        );
+        assert!(ScaledShape2d::try_new(circle, Vec2::new(2., 2.001)).is_err());
+        let poly = Box2d::try_new(Vec2::new(1., 0.5)).unwrap().to_polygon();
+        let shape = Shape2d::Polygon(poly);
+        assert!(CompoundShape2d::from_polygons(&[]).is_err());
+        let compound = CompoundShape2d::from_polygons_with_density(&[poly], 2.).unwrap();
+        assert_eq!(
+            compound.compute_mass_properties(1.).mass,
+            shape.try_mass_properties(2.).unwrap().mass
+        );
+        let id = Transform2::IDENTITY;
+        let area = shape.submerged_area(id, Vec2::Y, Vec2::Y).unwrap();
+        assert_eq!(
+            area,
+            shape
+                .submerged_area_relative(DVec2::ZERO, id, DVec2::new(0., 1.), Vec2::Y)
+                .unwrap()
+        );
+        let moved = Transform2 {
+            p: Vec2::new(-1e-25, -0.),
+            ..id
+        };
+        let actual = compound.submerged_area(moved, Vec2::Y, Vec2::Y).unwrap();
+        assert_eq!(actual.center_of_buoyancy.x.to_bits(), 0);
+        let obb = oriented_bounding_box_2d(poly.vertices()).unwrap();
+        assert_eq!(obb.rotation().rotate(Vec2::X), obb.axis_x);
+        assert!(poly.vertices().iter().all(|&p| obb.contains(p)));
+        assert!(!obb.contains(Vec2::X * 3.));
+    }
 
     #[test]
     fn accepts_thin_wall_and_rejects_sub_slop_box() {

@@ -45,6 +45,27 @@ pub struct SubmergedArea2d {
     /// False when a polygon's collision margin is excluded.
     pub exact: bool,
 }
+impl Shape2d {
+    /// Displaced area and world center of buoyancy below the fluid line.
+    pub fn submerged_area(
+        &self,
+        tf: Transform2,
+        line_point: Vec2,
+        line_normal: Vec2,
+    ) -> Result<SubmergedArea2d, PhysicsError> {
+        submerged_area_2d(self, tf, line_point, line_normal)
+    }
+    /// Evaluate a relative pose and center about a double-precision origin.
+    pub fn submerged_area_relative(
+        &self,
+        origin: DVec2,
+        rel_tf: Transform2,
+        line_point: DVec2,
+        line_normal: Vec2,
+    ) -> Result<SubmergedArea2d, PhysicsError> {
+        submerged_area_relative_2d(self, origin, rel_tf, line_point, line_normal)
+    }
+}
 /// Clips baked solid geometry against a fluid line. Polygon margins are excluded
 /// consistently with mass properties. Open segments have no displacement.
 pub fn submerged_area_2d(

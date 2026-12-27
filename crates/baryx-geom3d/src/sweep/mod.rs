@@ -17,6 +17,9 @@ pub use project::{
 pub use rounded_box::LinearRoundedBoxSweep3d;
 pub use types::{PointProjection3d, ShapeCastHit3d, ShapeCastStatus, cmp_cast_hit_3d};
 
+/// Dimension-qualified status for 3D shape casts.
+pub type ShapeCastStatus3d = ShapeCastStatus;
+
 use motion::Motion;
 
 use crate::{
@@ -238,6 +241,24 @@ pub fn cast_shape_about_pivot_3d(
     best
 }
 
+/// Linear convex cast against a triangle mesh in its own frame.
+pub fn cast_shape_trimesh_3d(
+    a: &Shape3d,
+    ta: Transform3,
+    d: Vec3,
+    mesh: &crate::TriMesh3d,
+    tb: Transform3,
+    max_fraction: f32,
+    mode: SimdMode,
+) -> Option<ShapeCastHit3d> {
+    let motion = Motion::new(a, ta, d, Vec3::ZERO, tb, max_fraction, 64, mode)?;
+    let mut best = None;
+    let bf = mesh.back_face_mode();
+    mesh.visit_packets(motion.bounds(), mode, true, None, |f| {
+        motion.test_face(f, bf, &mut best)
+    });
+    best
+}
 /// Linear convex cast against non-hole terrain triangles.
 pub fn cast_shape_heightfield_3d(
     a: &Shape3d,

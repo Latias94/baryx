@@ -366,7 +366,10 @@ fn shared_scaled_variants_match_explicit_reflections() {
         (segment(-V::X, V::X * 2.), segment(-V::X * 2., V::X)),
     ] {
         let s = Shape2d::Scaled(ScaledShape2d::try_new(src, V::new(-1., 1.)).unwrap().into());
-        assert!(ScaledShape2d::try_new(s.clone(), V::splat(2.)).is_err());
+        let nested = ScaledShape2d::try_new(s.clone(), V::splat(2.)).unwrap();
+        assert_eq!(nested.scale(), V::new(-2., 2.));
+        let direct = ScaledShape2d::try_new(explicit.clone(), V::splat(2.)).unwrap();
+        assert_eq!(nested.shape(), direct.shape());
         let t = T::default();
         let q = at(V::Y * 0.3);
         let r = Ray2d {

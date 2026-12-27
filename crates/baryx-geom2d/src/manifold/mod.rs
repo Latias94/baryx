@@ -153,12 +153,14 @@ pub fn collide_shapes_2d(
     tf_b: Transform2,
     speculative_distance: f32,
 ) -> Manifold2d {
-    for shape in [shape_a, shape_b] {
-        if let Shape2d::Polygon(p) = shape.primitive()
-            && !(3..=p.vertices.len()).contains(&(p.count as usize))
-        {
-            return Manifold2d::default();
-        }
+    if !crate::sweep::valid(tf_a)
+        || !crate::sweep::valid(tf_b)
+        || !speculative_distance.is_finite()
+        || speculative_distance < 0.
+        || shape_a.validate().is_err()
+        || shape_b.validate().is_err()
+    {
+        return Manifold2d::default();
     }
     let origin = tf_a.p;
     let rebased = origin != Vec2::ZERO;

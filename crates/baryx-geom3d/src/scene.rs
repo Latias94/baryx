@@ -69,6 +69,26 @@ impl<T> core::ops::Deref for SceneHit3d<T> {
         &self.hit
     }
 }
+/// Stages items in insertion order. Validation occurs on build.
+#[derive(Default, Debug)]
+pub struct StaticSceneBuilder3d {
+    items: Vec<StaticSceneItem3d>,
+}
+impl StaticSceneBuilder3d {
+    /// Empty builder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Append one item.
+    pub fn add(&mut self, item: StaticSceneItem3d) -> &mut Self {
+        self.items.push(item);
+        self
+    }
+    /// Build an immutable query index.
+    pub fn build(self) -> Result<StaticScene3d, PhysicsError> {
+        StaticScene3d::try_new(self.items)
+    }
+}
 /// Static top-level BVH. All query buffers belong to the caller.
 #[derive(Clone, Debug)]
 pub struct StaticScene3d {
@@ -77,6 +97,15 @@ pub struct StaticScene3d {
     planes: Vec<u32>,
 }
 impl StaticScene3d {
+    /// Begin a scene.
+    pub fn builder() -> StaticSceneBuilder3d {
+        StaticSceneBuilder3d::default()
+    }
+    /// Replace all items atomically on success.
+    pub fn rebuild(&mut self, items: Vec<StaticSceneItem3d>) -> Result<(), PhysicsError> {
+        *self = Self::try_new(items)?;
+        Ok(())
+    }
     /// Builds a static scene. Infinite half-spaces are tested separately. Empty items retain their slot.
     pub fn try_new(items: Vec<StaticSceneItem3d>) -> Result<Self, PhysicsError> {
         if items.len() > u32::MAX as usize {
@@ -459,4 +488,28 @@ fn visible(b: Aabb3, n: baryx_foundation::math::DVec3, origin: Vec3, offset: f32
         if n.z >= 0. { b.min.z } else { b.max.z },
     );
     n.dot(wide(v) - wide(origin)) <= offset as f64
+}
+
+#[cfg(test)]
+#[test]
+fn builder_preserves_order_and_rebuild_is_atomic() {
+    let item = |key| {
+        StaticSceneItem3d::new(
+            Shape3d::Sphere(Sphere3d::try_new(1.).unwrap()),
+            Transform3::IDENTITY,
+            CollisionFilter::ALL,
+            key,
+        )
+    };
+    let mut builder = StaticScene3d::builder();
+    builder.add(item(7)).add(item(4));
+    let mut scene = builder.build().unwrap();
+    let mut bad = item(5);
+    bad.transform.p.x = f32::NAN;
+    assert!(scene.rebuild(alloc::vec![bad]).is_err());
+    assert_eq!(scene.items()[0].user_data, 7);
+    assert_eq!(scene.items()[1].user_data, 4);
+    scene.rebuild(alloc::vec![item(11)]).unwrap();
+    assert_eq!(scene.items().len(), 1);
+    assert_eq!(scene.items()[0].user_data, 11);
 }

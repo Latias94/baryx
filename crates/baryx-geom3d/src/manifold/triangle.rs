@@ -27,13 +27,20 @@ use baryx_foundation::{
 pub(super) struct MeshBox {
     axes: [Vec3; 3],
     half: Vec3,
+    // Conservative mesh-space projection of the box on each coordinate axis.
+    extent: Vec3,
     corners: [Vec3; 8],
 }
 impl MeshBox {
     pub(super) fn new(b: Box3d, t: Transform3) -> Self {
+        let axes = AXES.map(|axis| t.q.rotate(axis));
+        let [x, y, z] = axes.map(Vec3::abs);
+        let h = b.half_extents;
+        let extent = x * h.x + y * h.y + z * h.z;
         Self {
-            axes: AXES.map(|axis| t.q.rotate(axis)),
-            half: b.half_extents,
+            axes,
+            half: h,
+            extent,
             corners: core::array::from_fn(|i| t.q.rotate(box_vertex(b.half_extents, i))),
         }
     }
@@ -133,21 +140,43 @@ impl MeshBox {
         one_sided: bool,
     ) -> Manifold3d {
         let empty = Manifold3d::default();
-        let p = v.map(|x| x + b.tf.p);
-        let side = p[0].dot(normal);
+        let origin = v[0] + b.tf.p;
+        let side = origin.dot(normal);
         let n = if !one_sided && side > 0. {
             -normal
         } else {
             normal
         };
+        let max_gap = limit + a.margin();
+        // The box is centrally symmetric. Project one cached corner for both
+        // sides. A tied local axis uses the face/edge center, as in Box3d::support.
+        let d = a.tf.q.inv_rotate(n);
+        // Test the triangle plane against the OBB, retaining the exact support
+        // arithmetic for contacts and near ties (including one-sided recovery).
+        let radius = d.abs().dot(self.half);
+        let slack = 16. * f32::EPSILON * (radius + origin.abs().dot(n.abs()));
+        if abs_f32(side) > radius + max_gap + slack {
+            return empty;
+        }
+        let support = if d.x != 0. && d.y != 0. && d.z != 0. {
+            let id =
+                usize::from(d.x > 0.) | usize::from(d.y > 0.) << 1 | usize::from(d.z > 0.) << 2;
+            self.corners[id]
+        } else {
+            a.support(n)
+        };
+        if one_sided && (support - origin).dot(n) <= 0. {
+            return empty;
+        }
         let fb = FaceAxis {
             index: usize::from(!one_sided && side > 0.),
             n,
-            gap: (a.support(-n) - p[0]).dot(n),
+            gap: (-support - origin).dot(n),
         };
-        if fb.gap > limit + a.margin() {
+        if fb.gap > max_gap {
             return empty;
         }
+        let p = [origin, v[1] + b.tf.p, v[2] + b.tf.p];
         let h = coords(self.half);
         let mut fa = FaceAxis {
             index: 0,
@@ -158,7 +187,7 @@ impl MeshBox {
             let [x, y, z] = p.map(|v| v.dot(axis));
             let low = min_f32(x, min_f32(y, z)) - h[i];
             let high = -max_f32(x, max_f32(y, z)) - h[i];
-            if low > limit + a.margin() || high > limit + a.margin() {
+            if low > max_gap || high > max_gap {
                 return empty;
             }
             if high > fa.gap {
@@ -183,7 +212,7 @@ impl MeshBox {
         } else {
             max_f32(fa.gap, fb.gap)
         };
-        let mut highest = min_f32(gap + 1e-5, limit + a.margin());
+        let mut highest = min_f32(gap + 1e-5, max_gap);
         let mut winner = None;
         for (j, &start) in p.iter().enumerate() {
             let edge = p[(j + 1) % 3] - start;
@@ -197,7 +226,10 @@ impl MeshBox {
                 let len2 = n.length_squared();
                 if len2 <= 1e-12 * length {
                     let cross = wide(axis).cross(wide(p[(j + 1) % 3]) - wide(start));
-                    let bound = f64::from(limit + a.margin()) * sqrt(cross.length_squared());
+                    if cross == DVec3::ZERO {
+                        continue;
+                    }
+                    let bound = f64::from(max_gap) * sqrt(cross.length_squared());
                     if a.gap(b, cross) > bound || a.gap(b, -cross) > bound {
                         return empty;
                     }
@@ -252,7 +284,7 @@ impl MeshBox {
                         let inv = 1. / baryx_foundation::math::sqrt_f32(len2);
                         (raw * inv, n * inv)
                     };
-                if separation > limit + a.margin() {
+                if separation > max_gap {
                     return empty;
                 }
                 if separation > highest && u != 0. && v != 0. {
@@ -289,14 +321,25 @@ impl MeshBox {
             return patch;
         }
         // Speculative corner contacts have no overlapping face projections.
-        let max_g = limit + a.margin();
-        let mut best = max_g * max_g;
+        let mut best = max_gap * max_gap;
         let mut result = empty;
+        // A triangle edge outside the padded box AABB cannot be the closest
+        // speculative pair. Test it once instead of against all twelve edges.
+        let pad =
+            Vec3::splat(max_gap + 16. * f32::EPSILON * (self.half.x + self.half.y + self.half.z));
+        let bounds = Aabb3::new(-self.extent - pad, self.extent + pad);
+        let candidates = [0, 1, 2].map(|j| {
+            let (x, y) = (p[j], p[(j + 1) % 3]);
+            bounds.intersects(Aabb3::new(x.min(y), x.max(y)))
+        });
         for i in 0..12 {
             let e = self.edge(i);
             let lo = e[0].min(e[1]);
             let hi = e[0].max(e[1]);
-            for j in 0..3 {
+            for (j, &candidate) in candidates.iter().enumerate() {
+                if !candidate {
+                    continue;
+                }
                 let (x, y) = (p[j], p[(j + 1) % 3]);
                 if (x.min(y) - hi)
                     .max(lo - x.max(y))
@@ -356,6 +399,32 @@ pub(crate) fn triangle_patch_with_options(
     movement_dir: Option<Vec3>,
     extra: f32,
 ) -> Manifold3d {
+    // CCD already rebases on A. With an unrotated target, all box axes
+    // and triangle vertices are in the same frame used by the mesh SAT.
+    if let Shape3d::Box(cube) = a
+        && ta.p == Vec3::ZERO
+        && tb.q == Transform3::IDENTITY.q
+        && extra == 0.
+    {
+        let prepared = MeshBox::new(*cube, ta);
+        let patch = prepared_triangle_patch(
+            a,
+            ta,
+            face,
+            tb,
+            limit,
+            mode,
+            back_face_mode,
+            movement_dir,
+            extra,
+            Some(&prepared),
+            None,
+        );
+        // Retain the general SAT for numerically marginal cast witnesses.
+        if patch.point_count != 0 {
+            return patch;
+        }
+    }
     prepared_triangle_patch(
         a,
         ta,
@@ -482,7 +551,7 @@ pub(super) fn prepared_triangle_patch(
 
     // For one-sided surfaces (IgnoreBackFaces), cull bodies completely behind the triangle plane
     // while keeping straddling bodies (e.g. a thin box sunk past its center) recovering upward.
-    if one_sided {
+    if one_sided && prepared.is_none() {
         let highest = world(ta, support.support(ta.q.inv_rotate(world_tri_n)))
             + world_tri_n * support.radius();
         if (highest - plane_point).dot(world_tri_n) <= 0.0 {
@@ -498,14 +567,12 @@ pub(super) fn prepared_triangle_patch(
     };
     let poly = Poly::new_with_extra(a, ta, mode, extra);
     let mut clipped_tri: Option<ClippedTriangleSupport> = None;
-    let mut m = if let Some(s) = Sweep::new_with_extra(a, ta, extra) {
+    let mut m = if let (Some(b), Some(poly)) = (prepared, poly) {
+        b.collide(poly, tri, v, normal, limit, one_sided)
+    } else if let Some(s) = Sweep::new_with_extra(a, ta, extra) {
         poly_sweep(tri, s, limit).flip()
     } else if let Some(poly) = poly {
-        if let Some(b) = prepared {
-            b.collide(poly, tri, v, normal, limit, one_sided)
-        } else {
-            polys(poly, tri, limit)
-        }
+        polys(poly, tri, limit)
     } else {
         // Clip huge/needle triangles in `f64` around `ta.p` before GJK/EPA so 200 m sliver
         // coordinates cannot cause `f32` cancellation or ill-conditioned EPA polytopes (N1).
@@ -700,22 +767,25 @@ pub(super) fn prepared_triangle_patch(
     // Enrich non-poly convex shapes (Cylinder, TaperedCapsule, LargeGjkEpa) with multi-point
     // supporting-face clipping against the triangle.
     if poly.is_none() && m.point_count > 0 {
-        let supporting_tri_face = |outward_dir: Vec3| -> SupportingFace {
-            if let Some(ct) = clipped_tri {
-                let mut out = SupportingFace::EMPTY;
+        let enrich = || {
+            let mut fa = SupportingFace::EMPTY;
+            let mut fb = SupportingFace::EMPTY;
+            supporting_face_along(a, ta, m.normal, extra, mode, &mut fa);
+            let outward_dir = -m.normal;
+            if let Some(ct) = &clipped_tri {
                 if world_tri_n.dot(outward_dir) >= 0.0 {
                     for &p in &ct.verts[..ct.count] {
-                        out.push(ta.p + p);
+                        fb.push(ta.p + p);
                     }
                 } else {
                     for &p in ct.verts[..ct.count].iter().rev() {
-                        out.push(ta.p + p);
+                        fb.push(ta.p + p);
                     }
                 }
-                out
             } else {
-                supporting_face_triangle(v, normal, tb, outward_dir)
+                supporting_face_triangle(v, normal, tb, outward_dir, &mut fb);
             }
+            clip_supporting_faces(ta, tb, &fa, &fb, m, limit)
         };
         if let Shape3d::Cylinder(cyl) = a
             && extra == 0.0
@@ -724,9 +794,7 @@ pub(super) fn prepared_triangle_patch(
             if enriched.point_count > 1 {
                 m = enriched;
             } else {
-                let fa = supporting_face_along(a, ta, m.normal, extra, mode);
-                let fb = supporting_tri_face(-m.normal);
-                m = clip_supporting_faces(ta, tb, fa, fb, m, limit);
+                m = enrich();
             }
         } else if matches!(
             a.baked(),
@@ -735,9 +803,7 @@ pub(super) fn prepared_triangle_patch(
                 | Shape3d::ConvexHull(_)
                 | Shape3d::Cylinder(_)
         ) {
-            let fa = supporting_face_along(a, ta, m.normal, extra, mode);
-            let fb = supporting_tri_face(-m.normal);
-            m = clip_supporting_faces(ta, tb, fa, fb, m, limit);
+            m = enrich();
         }
     }
     m

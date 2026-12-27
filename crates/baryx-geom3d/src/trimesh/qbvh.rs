@@ -61,6 +61,9 @@ impl Packet {
                 s.cmp_le(s.min(a, s.min(v, c)), high),
                 s.cmp_ge(s.max(a, s.max(v, c)), low),
             ));
+            if keep == 0 {
+                return 0;
+            }
             if plane {
                 // Project the padded query interval relative to vertex zero.
                 let n = s.load_f32s(&self.normal[k]);
@@ -322,6 +325,11 @@ pub struct MeshCandidateCache3d {
     asset: Weak<Accel>,
     bounds: Aabb3,
     packets: [u32; 16],
+    // Replay exact masks only for an identical padded query. Movement inside
+    // the fat bounds still requires a fresh test against every saved packet.
+    last_query: Aabb3,
+    last_plane: bool,
+    masks: [u8; 16],
     len: usize,
 }
 struct Query<'a, F> {
@@ -342,9 +350,8 @@ impl<F: FnMut(SurfaceTriangle)> Simd4Dispatch for Query<'_, F> {
             mut emit,
         } = self;
         let tree = &mesh.accel;
-        let mut packet = |id: u32| {
+        let mut packet = |id: u32, mut mask: u32| {
             let p = &tree.packets[id as usize];
-            let mut mask = p.overlaps(s, b, plane);
             while mask != 0 {
                 let l = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
@@ -358,24 +365,36 @@ impl<F: FnMut(SurfaceTriangle)> Simd4Dispatch for Query<'_, F> {
             }
         };
         let Some(cache) = cache else {
-            return tree.visit(s, b, packet);
+            return tree.visit(s, b, |id| {
+                packet(id, tree.packets[id as usize].overlaps(s, b, plane))
+            });
         };
         // Weak keeps the allocation identity unique without pinning mesh data.
         if cache.asset.as_ptr() == Arc::as_ptr(tree) && cache.bounds.union(b) == cache.bounds {
-            for &id in &cache.packets[..cache.len] {
-                packet(id);
+            let reuse = cache.last_query == b && cache.last_plane == plane;
+            for (i, &id) in cache.packets[..cache.len].iter().enumerate() {
+                if !reuse {
+                    cache.masks[i] = tree.packets[id as usize].overlaps(s, b, plane) as u8;
+                }
+                packet(id, u32::from(cache.masks[i]));
             }
+            cache.last_query = b;
+            cache.last_plane = plane;
             return;
         }
         let pad = Vec3::splat(0.05);
         cache.bounds = Aabb3::new(b.min - pad, b.max + pad);
         cache.len = 0;
+        cache.last_query = b;
+        cache.last_plane = plane;
         tree.visit(s, cache.bounds, |id| {
+            let mask = tree.packets[id as usize].overlaps(s, b, plane);
             if let Some(slot) = cache.packets.get_mut(cache.len) {
                 *slot = id;
+                cache.masks[cache.len] = mask as u8;
             }
             cache.len += 1;
-            packet(id);
+            packet(id, mask);
         });
         cache.asset = if cache.len <= cache.packets.len() {
             Arc::downgrade(tree)

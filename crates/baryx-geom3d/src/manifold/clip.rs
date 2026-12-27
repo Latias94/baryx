@@ -21,7 +21,6 @@ const FACE_SAMPLES: usize = 32;
 const CLIP_CAPACITY: usize = 2 * FACE_SAMPLES;
 
 /// Stack-allocated world-space supporting face or clipped polygon.
-#[derive(Clone, Copy)]
 pub(super) struct SupportingFace {
     vertices: [Vec3; CLIP_CAPACITY],
     count: usize,
@@ -52,11 +51,13 @@ pub(super) fn supporting_face_along(
     outward_dir: Vec3,
     extra_radius: f32,
     mode: SimdMode,
-) -> SupportingFace {
-    let mut out = SupportingFace::EMPTY;
+    out: &mut SupportingFace,
+) {
+    out.count = 0;
+    out.cap_domain = 0;
     let d = tf.q.inv_rotate(outward_dir).normalize_or_zero();
     if d == Vec3::ZERO {
-        return out;
+        return;
     }
     let inflate = outward_dir * extra_radius;
     match shape.baked() {
@@ -221,7 +222,6 @@ pub(super) fn supporting_face_along(
         }
         _ => {}
     }
-    out
 }
 
 pub(super) fn supporting_face_triangle(
@@ -229,8 +229,10 @@ pub(super) fn supporting_face_triangle(
     tri_normal: Vec3,
     tf: Transform3,
     outward_dir: Vec3,
-) -> SupportingFace {
-    let mut out = SupportingFace::EMPTY;
+    out: &mut SupportingFace,
+) {
+    out.count = 0;
+    out.cap_domain = 0;
     let wn = tf.q.rotate(tri_normal);
     if wn.dot(outward_dir) >= 0.0 {
         for p in v {
@@ -241,19 +243,23 @@ pub(super) fn supporting_face_triangle(
             out.push(world(tf, p));
         }
     }
-    out
 }
 
-fn clip_poly_vs_poly(poly_to_clip: &[Vec3], clip_poly: &[Vec3], proj_dir: Vec3) -> SupportingFace {
-    let mut bufs = [SupportingFace::EMPTY; 2];
-    for &v in poly_to_clip {
-        bufs[0].push(v);
-    }
-    let mut src = 0usize;
+// Alternate borrowed buffers and return only the live slice. No polygon copies
+// are needed when an odd number of nondegenerate clip planes survives.
+fn clip_poly_vs_poly<'a>(
+    poly_to_clip: &[Vec3],
+    clip_poly: &[Vec3],
+    proj_dir: Vec3,
+    mut src: &'a mut SupportingFace,
+    mut dst: &'a mut SupportingFace,
+) -> &'a [Vec3] {
+    src.count = poly_to_clip.len();
+    src.vertices[..src.count].copy_from_slice(poly_to_clip);
     let m = clip_poly.len();
     for i in 0..m {
-        if bufs[src].count < 2 {
-            return SupportingFace::EMPTY;
+        if src.count < 2 {
+            return &[];
         }
         let e1 = clip_poly[i];
         let e2 = clip_poly[(i + 1) % m];
@@ -267,36 +273,30 @@ fn clip_poly_vs_poly(poly_to_clip: &[Vec3], clip_poly: &[Vec3], proj_dir: Vec3) 
         if clip_n.length_squared() <= 1.0e-12 {
             continue;
         }
-        let dst = 1 - src;
-        bufs[dst].count = 0;
-        let n_in = bufs[src].count;
-        let mut prev = bufs[src].vertices[n_in - 1];
+        dst.count = 0;
+        let n_in = src.count;
+        let mut prev = src.vertices[n_in - 1];
         let mut prev_d = (prev - e1).dot(clip_n);
         let mut prev_in = prev_d >= 0.0;
-        for j in 0..n_in {
-            let cur = bufs[src].vertices[j];
+        for &cur in src.slice() {
             let cur_d = (cur - e1).dot(clip_n);
             let cur_in = cur_d >= 0.0;
             if cur_in != prev_in && prev_d != 0. && cur_d != 0. {
                 let denom = prev_d - cur_d;
                 if abs_f32(denom) > 1.0e-20 {
-                    bufs[dst].push(prev + (cur - prev) * (prev_d / denom));
+                    dst.push(prev + (cur - prev) * (prev_d / denom));
                 }
             }
             if cur_in {
-                bufs[dst].push(cur);
+                dst.push(cur);
             }
             prev = cur;
             prev_d = cur_d;
             prev_in = cur_in;
         }
-        src = dst;
+        core::mem::swap(&mut src, &mut dst);
     }
-    if bufs[src].count < 2 {
-        SupportingFace::EMPTY
-    } else {
-        bufs[src]
-    }
+    if src.count < 2 { &[] } else { src.slice() }
 }
 
 fn clip_segment_vs_poly(seg: [Vec3; 2], clip_poly: &[Vec3], proj_dir: Vec3) -> Option<[Vec3; 2]> {
@@ -335,8 +335,8 @@ fn clip_segment_vs_poly(seg: [Vec3; 2], clip_poly: &[Vec3], proj_dir: Vec3) -> O
 pub(super) fn clip_supporting_faces(
     ta: Transform3,
     tb: Transform3,
-    face_a: SupportingFace,
-    face_b: SupportingFace,
+    face_a: &SupportingFace,
+    face_b: &SupportingFace,
     base: Manifold3d,
     limit: f32,
 ) -> Manifold3d {
@@ -405,12 +405,14 @@ pub(super) fn clip_supporting_faces(
         }
     } else if face_a.count >= 3 && face_b.count >= 3 {
         // Polygon vs polygon: clip B onto A along `n`, project back onto A's plane.
-        let clipped = clip_poly_vs_poly(face_b.slice(), face_a.slice(), n);
+        let mut src = SupportingFace::EMPTY;
+        let mut dst = SupportingFace::EMPTY;
+        let clipped = clip_poly_vs_poly(face_b.slice(), face_a.slice(), n, &mut src, &mut dst);
         let origin = face_a.vertices[0];
         let plane_n = (face_a.vertices[1] - origin).cross(face_a.vertices[2] - origin);
         let denom = n.dot(plane_n);
         if abs_f32(denom) > 1.0e-3 * plane_n.length() {
-            for (k, &pb) in clipped.slice().iter().enumerate() {
+            for (k, &pb) in clipped.iter().enumerate() {
                 let dist = (pb - origin).dot(plane_n) / denom;
                 let pa = pb - n * dist;
                 push_pair(pa, pb, k as u8);
@@ -490,7 +492,16 @@ mod tests {
         assert!(h.faces().iter().any(|f| f.edge_count == 64));
         let shape = Shape3d::ConvexHull(Arc::new(h));
         let face = |q, mode| {
-            supporting_face_along(&shape, Transform3 { p: Vec3::ZERO, q }, Vec3::Y, 0., mode)
+            let mut out = SupportingFace::EMPTY;
+            supporting_face_along(
+                &shape,
+                Transform3 { p: Vec3::ZERO, q },
+                Vec3::Y,
+                0.,
+                mode,
+                &mut out,
+            );
+            out
         };
         let a = face(Quat::IDENTITY, SimdMode::Scalar4);
         assert_eq!(a.count, FACE_SAMPLES);
@@ -502,11 +513,13 @@ mod tests {
             assert_eq!(a.slice(), face(Quat::IDENTITY, mode).slice());
         }
         let b = face(Quat::from_axis_angle(Vec3::Y, 0.05), SimdMode::Scalar4);
-        let clipped = clip_poly_vs_poly(a.slice(), b.slice(), Vec3::Y);
-        assert!(clipped.count > FACE_SAMPLES);
+        let mut src = SupportingFace::EMPTY;
+        let mut dst = SupportingFace::EMPTY;
+        let clipped = clip_poly_vs_poly(a.slice(), b.slice(), Vec3::Y, &mut src, &mut dst);
+        assert!(clipped.len() > FACE_SAMPLES);
         for n in [Vec3::X, -Vec3::X, Vec3::Z, -Vec3::Z] {
             assert!(a.slice().iter().any(|v| v.dot(n) > 0.9999));
-            assert!(clipped.slice().iter().any(|v| v.dot(n) > 0.98));
+            assert!(clipped.iter().any(|v| v.dot(n) > 0.98));
         }
     }
 }

@@ -451,98 +451,91 @@ impl<'a> Motion<'a> {
         (center - r, center + r)
     }
 
-    fn box_arc_clear(&self, half: Vec3, tri: [DVec3; 3], normal: Vec3) -> bool {
+    // Walk the dyadic intervals from left to right without recursion or a pose
+    // stack. None means every interval had a separating plane. Otherwise the
+    // returned time is a safe lower bound, never an assumed contact.
+    fn box_arc_prefix(&self, half: Vec3, tri: &[DVec3; 3], normal: Vec3) -> Option<f64> {
         let angle = self.angular.length();
-        if angle == 0. {
-            return false;
-        }
         let end = f64::from(self.end);
-        let last = self.rotation_at(angle, end);
-        let first = (self.start.q, self.arm);
-        let omega = wide(self.angular);
-        let phi = f64::from(angle) * end;
-        let radius = f64::from(self.radius);
-        let clear = |axis: Vec3| {
-            let n = wide(axis);
-            let [x, y, z] = tri.map(|v| v.dot(n));
-            let lo = min_f64(x, min_f64(y, z));
-            let hi = max_f64(x, max_f64(y, z));
-            let (a, b) = self.box_span(half, n, 0., first);
-            if a <= hi && b >= lo {
-                return false;
-            }
-            let (c, d) = self.box_span(half, n, end, last);
-            let gap = max_f64(min_f64(a, c) - hi, lo - max_f64(b, d));
-            if gap <= f64::from(EPS) {
-                return false;
-            }
-            let transverse = omega.cross(n).length() / omega.length();
-            let sag = phi * phi * 0.125 * transverse * radius;
-            gap > sag + f64::from(EPS) + 16. * f64::from(f32::EPSILON) * (radius + 1.)
-        };
-        let clear_faces = |q: Quat| {
-            [Vec3::X, Vec3::Y, Vec3::Z]
-                .into_iter()
-                .any(|v| clear(q.rotate(v)))
-        };
-        clear(self.target.q.rotate(normal))
-            || clear_faces(first.0)
-            || clear_faces(last.0)
-            || clear_faces(self.rotation_at(angle, end * 0.5).0)
-    }
-
-    // A lower bound for every material point is also one for the minimum
-    // support, even when the minimizing corner switches. On a subinterval
-    // the chord error is at most 4*sag*s*(1-s), s in [0,1]. The linear
-    // envelope 4*sag*s gives a safe prefix even on the first uncertain arc.
-    fn box_safe_until(&self, half: Vec3, tri: [Vec3; 3], n: DVec3, time: f64, angle: f32) -> f64 {
-        let offset = self.target_position - wide(self.start.p);
-        let [x, y, z] = tri.map(|p| (offset + rotate(self.target.q, wide(p))).dot(n));
-        let far = max_f64(x, max_f64(y, z));
-        let radius = f64::from(self.radius);
-        let error = 16. * f64::from(f32::EPSILON) * (radius + 1.);
-        let gap = |t| self.box_span(half, n, t, self.rotation_at(angle, t)).0 - far - error;
-        let mut left = time;
-        let mut start_gap = gap(left);
-        if start_gap <= 0. {
-            return time;
+        if angle == 0. || end == 0. {
+            return Some(0.);
         }
         let omega = wide(self.angular);
-        let end = f64::from(self.end);
-        let phi = f64::from(angle) * (end - time);
-        let mut sag = phi * phi * 0.125 * radius * omega.cross(n).length() / omega.length();
-        let mut pieces = 1;
-        // If curvature can consume most of the initial gap, the midpoint
-        // may be much closer than either endpoint. Resolve it in this sample.
-        let threshold = if start_gap <= 2. * sag {
-            f64::from(EPS * 4.)
-        } else {
-            start_gap
-        };
-        while pieces < 16 && sag > threshold {
-            pieces *= 2;
-            sag *= 0.25;
-        }
-        for i in 1..=pieces {
-            let right = if i == pieces {
-                end
-            } else {
-                time + (end - time) * (f64::from(i) / f64::from(pieces))
-            };
-            let end_gap = gap(right);
-            if min_f64(start_gap, end_gap) <= sag {
-                let drop = start_gap - end_gap + 4. * sag;
-                if drop >= start_gap {
-                    return max_f64(
-                        left,
-                        (left + (right - left) * (start_gap / drop)).next_down(),
-                    );
+        let spin_axis = omega * (1. / omega.length());
+        let radius = f64::from(self.radius);
+        // rotation_at normalizes all nonzero samples. Account for the
+        // initial quaternion norm defect allowed by the public pose check.
+        let norm_error = f64::from((self.start.q.dot(self.start.q) - 1.).abs());
+        let error = 16. * f64::from(f32::EPSILON) * (radius + 1.) + 2. * norm_error * radius;
+        let plane = rotate(self.target.q, wide(normal));
+        let edges = [tri[1] - tri[0], tri[2] - tri[1], tri[0] - tri[2]];
+        const STEPS: u32 = 64;
+        let mut index = 0;
+        let mut width = STEPS;
+        let mut left = 0.;
+        let mut first = (self.start.q, self.arm);
+        loop {
+            let right = end * (f64::from(index + width) / f64::from(STEPS));
+            let last = self.rotation_at(angle, right);
+            let phi = f64::from(angle) * (right - left);
+            let curvature = phi * phi * 0.125 * radius;
+            let mut prefix = left;
+            let mut clear = |n: DVec3| {
+                let [x, y, z] = tri.map(|v| v.dot(n));
+                let lo = min_f64(x, min_f64(y, z));
+                let hi = max_f64(x, max_f64(y, z));
+                let (a, b) = self.box_span(half, n, left, first);
+                let gap = max_f64(a - hi, lo - b);
+                if gap <= 0. {
+                    return false;
                 }
+                // Unnormalized edge axes scale both the error and the sagitta.
+                let pad = error * n.length();
+                let start = gap - pad;
+                if start <= 0. {
+                    return false;
+                }
+                let (c, d) = self.box_span(half, n, right, last);
+                let finish = (if a > hi { c - hi } else { lo - d }) - pad;
+                // Every material point lies within 4*sag*s*(1-s) of its
+                // chord. This remains valid when the support corner changes.
+                let sag = curvature * spin_axis.cross(n).length();
+                // A steeply receding chord can certify the whole interval even
+                // when one endpoint is much closer than the peak chord error.
+                if min_f64(start, finish) > sag
+                    || (finish > 0. && max_f64(start, finish) >= 4. * sag)
+                {
+                    return true;
+                }
+                let drop = start - finish + 4. * sag;
+                if drop >= start {
+                    prefix = max_f64(prefix, (left + (right - left) * (start / drop)).next_down());
+                }
+                false
+            };
+            // Try face normals before the nine edge pairs. Hold each axis
+            // fixed for both endpoints, then recompute after a certified arc.
+            let separated = clear(plane) || {
+                let axes = [DVec3::X, DVec3::Y, DVec3::Z].map(|v| rotate(first.0, v));
+                axes.into_iter().any(&mut clear)
+                    || edges
+                        .iter()
+                        .any(|&edge| axes.into_iter().any(|axis| clear(axis.cross(edge))))
+            };
+            if separated {
+                index += width;
+                if index == STEPS {
+                    return None;
+                }
+                first = last;
+                left = right;
+                width = 1 << index.trailing_zeros();
+            } else if width > 1 && prefix > left && curvature > f64::from(EPS) {
+                width /= 2;
+            } else {
+                return Some(prefix);
             }
-            left = right;
-            start_gap = end_gap;
         }
-        end
     }
 
     pub(super) fn cast_face(
@@ -559,21 +552,19 @@ impl<'a> Motion<'a> {
         if !area2.is_finite() || area2 == 0. {
             return None;
         }
-        let mut linear_toi = None;
+        let mut initial_time = None;
         if let Shape3d::Box(cube) = self.shape
             && self.target_angular == Vec3::ZERO
         {
             let offset = self.target_position - wide(self.start.p);
             let tri = f.vertices.map(|v| offset + rotate(self.target.q, wide(v)));
             if self.angular == Vec3::ZERO && self.options.extra_convex_radius == 0. {
-                linear_toi = Some(self.linear_box_time(cube.half_extents, tri)?);
-            } else if self.angular != Vec3::ZERO
-                && self.box_arc_clear(cube.half_extents, tri, f.normal)
-            {
-                return None;
+                initial_time = Some(self.linear_box_time(cube.half_extents, tri)?);
+            } else if self.angular != Vec3::ZERO {
+                initial_time = Some(self.box_arc_prefix(cube.half_extents, &tri, f.normal)?);
             }
         }
-        self.advance(&f.vertices, None, Some(f), back_face_mode, linear_toi)
+        self.advance(&f.vertices, None, Some(f), back_face_mode, initial_time)
     }
 
     pub(super) fn advance(
@@ -582,7 +573,7 @@ impl<'a> Motion<'a> {
         solid: Option<&Shape3d>,
         face: Option<SurfaceTriangle>,
         back_face_mode: BackFaceMode,
-        linear_toi: Option<f64>,
+        initial_time: Option<f64>,
     ) -> Option<ShapeCastHit3d> {
         let a = InflatedSupport {
             inner: convex(self.shape, self.mode)?,
@@ -607,7 +598,8 @@ impl<'a> Motion<'a> {
         let start = wide(self.start.p);
         let offset = self.target_position - start;
         let end = self.end as f64;
-        let mut time = linear_toi.unwrap_or(0.);
+        let linear_toi = initial_time.is_some() && self.angular == Vec3::ZERO;
+        let mut time = initial_time.unwrap_or(0.);
         let mut last = None;
         // Preserve the last-safe-pose contract of axial box-on-box casts.
         // A spin about the translation axis can change the tied face witnesses
@@ -619,7 +611,7 @@ impl<'a> Motion<'a> {
             && wide(self.angular).cross(motion) == DVec3::ZERO;
         let mut endpoint = None;
         let mut passing_back = false;
-        'advance: for _ in 0..self.iterations {
+        for _ in 0..self.iterations {
             let (q, arm) = self.rotation_at(angle, time);
             let qa = Transform3 { p: Vec3::ZERO, q };
             let shift = motion * time + (wide(arm) - wide(self.arm));
@@ -651,7 +643,7 @@ impl<'a> Motion<'a> {
             let plane = |n| support_plane(n, qa.q, relative);
             // SAT already found the first common instant. Go straight to the
             // shared contact patch for feature IDs, seam filtering and witnesses.
-            let (delta, core_a, core_b) = if linear_toi.is_some() {
+            let (delta, core_a, core_b) = if linear_toi {
                 (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO)
             } else {
                 cast_core(&a, qa, b, tb)?
@@ -835,7 +827,7 @@ impl<'a> Motion<'a> {
             });
             let status = if unresolved
                 || gap > EPS * 4.
-                || (linear_toi.is_none()
+                || (!linear_toi
                     && time == 0.
                     && gap > 8. * f32::EPSILON
                     && angle == 0.
@@ -884,27 +876,6 @@ impl<'a> Motion<'a> {
                 return Some(hit);
             }
             last = Some(hit);
-            if let (Shape3d::Box(cube), Some(f)) = (self.shape, face)
-                && angle > 0.
-                && self.target_angular == Vec3::ZERO
-                && time < end
-            {
-                // Near tangency the simplex direction can be noisy. Try the
-                // geometric face first, then the actual witness direction.
-                let normal = tb.q.rotate(f.normal);
-                let normal = if n.dot(normal) < 0. { -normal } else { normal };
-                for dir in [normal, n] {
-                    let safe =
-                        self.box_safe_until(cube.half_extents, f.vertices, wide(dir), time, angle);
-                    if safe >= end {
-                        return None;
-                    }
-                    if safe > time {
-                        time = safe;
-                        continue 'advance;
-                    }
-                }
-            }
             let lower = plane(n).0;
             if lower <= 0. {
                 break;
@@ -1008,5 +979,60 @@ mod tests {
         let hit = result.unwrap();
         assert_eq!(hit.status, ShapeCastStatus::Hit);
         assert!(hit.fraction > 0. && hit.fraction < 0.5);
+    }
+    #[test]
+    fn rotating_box_prefix_never_skips_a_sampled_penetration() {
+        use crate::sweep::tests::{rand_quat, rf};
+        let mut state = 0x784b_055a;
+        let mut overlaps = 0;
+        for _ in 0..256 {
+            let half = Vec3::new(0.32, 0.12, 0.19);
+            let shape = Shape3d::Box(Box3d::try_new(half).unwrap());
+            let pose = Transform3 {
+                p: Vec3::Y * rf(&mut state, 0.2, 0.7),
+                q: rand_quat(&mut state),
+            };
+            let omega = rand_quat(&mut state).rotate(Vec3::X) * rf(&mut state, 0.001, 3.);
+            let d = Vec3::new(0.1, rf(&mut state, -0.6, 0.1), 0.2);
+            let surface = Transform3 {
+                p: Vec3::ZERO,
+                q: rand_quat(&mut state),
+            };
+            let mut arc =
+                Motion::new(&shape, pose, d, omega, surface, 1., 4, SimdMode::Scalar4).unwrap();
+            arc.arm = rand_quat(&mut state).rotate(Vec3::X) * 0.13;
+            arc.radius += arc.arm.length();
+            let vertices = [
+                Vec3::new(-0.5, 0., -0.5),
+                Vec3::Z * 0.5,
+                Vec3::new(0.5, 0., -0.5),
+            ];
+            let tri = vertices.map(|v| crate::precision::rotate(surface.q, wide(v)) - wide(pose.p));
+            let prefix = arc.box_arc_prefix(half, &tri, Vec3::Y);
+            for i in 0..=32 {
+                let t = f64::from(i) / 32.;
+                let (q, arm) = arc.rotation_at(omega.length(), t);
+                let shift = wide(d) * t + (wide(arm) - wide(arc.arm));
+                // Independent static 13-axis slab test with a shrunken box to
+                // exclude cases that only touch its numerical tolerance band.
+                let sample = Motion {
+                    start: Transform3 { q, ..pose },
+                    d: Vec3::ZERO,
+                    ..arc
+                };
+                if sample
+                    .linear_box_time(half - Vec3::splat(1e-4), tri.map(|v| v - shift))
+                    .is_some()
+                {
+                    overlaps += 1;
+                    assert!(
+                        prefix.is_some_and(|p| p <= t),
+                        "prefix {prefix:?}, overlap at {t}"
+                    );
+                    break;
+                }
+            }
+        }
+        assert!(overlaps > 40);
     }
 }

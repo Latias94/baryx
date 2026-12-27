@@ -18,6 +18,12 @@ pub struct ScaledShape2d {
     shape: Shape2d,
     scale: Vec2,
 }
+// Compare relative magnitudes in f64 so large finite scales cannot overflow the square.
+fn near_equal_scale(a: f32, b: f32) -> bool {
+    let d = f64::from(a) - f64::from(b);
+    let m = f64::from(baryx_foundation::math::max_f32(a, b));
+    d * d <= 1e-8 * m * m
+}
 impl ScaledShape2d {
     /// Validates the input and the final absolute thickness.
     pub fn try_new(shape: Shape2d, scale: Vec2) -> Result<Self, PhysicsError> {
@@ -28,8 +34,10 @@ impl ScaledShape2d {
         if s.x < 1e-4 || s.y < 1e-4 {
             return Err(InvalidParameter);
         }
-        if matches!(shape, Shape2d::Scaled(_)) {
-            return Err(InvalidParameter);
+        if let Shape2d::Scaled(inner) = shape {
+            let combined = Vec2::new(inner.scale.x * scale.x, inner.scale.y * scale.y);
+            let baked = Self::try_new(inner.shape.clone(), scale)?;
+            return Self::from_baked(baked.shape, combined);
         }
         shape.validate()?;
         let mul = |v: Vec2| Vec2::new(v.x * scale.x, v.y * scale.y).flush_subnormal();
@@ -45,16 +53,14 @@ impl ScaledShape2d {
             Ok(ends)
         };
         let shape = match shape {
-            Shape2d::Circle(c) if s.x == s.y => {
+            Shape2d::Circle(c) if near_equal_scale(s.x, s.y) => {
                 Shape2d::Circle(Circle2d::try_new_at(mul(c.center), c.radius * s.x)?)
             }
-            Shape2d::Capsule(c) if s.x == s.y => Shape2d::Capsule(Capsule2d::try_from_segment(
-                mul(c.a),
-                mul(c.b),
-                c.radius * s.x,
-            )?),
+            Shape2d::Capsule(c) if near_equal_scale(s.x, s.y) => Shape2d::Capsule(
+                Capsule2d::try_from_segment(mul(c.a), mul(c.b), c.radius * s.x)?,
+            ),
             Shape2d::Box(b) => Shape2d::Box(Box2d::try_new(mul(b.half_extents).abs())?),
-            Shape2d::Polygon(p) if p.radius == 0. || s.x == s.y => {
+            Shape2d::Polygon(p) if p.radius == 0. || near_equal_scale(s.x, s.y) => {
                 // Keep every source edge, including very shallow corners which
                 // a new hull search might merge after anisotropic scaling.
                 let mut poly = p;
@@ -101,9 +107,9 @@ impl ScaledShape2d {
         }
         shape.validate()?;
         match &shape {
-            Shape2d::Circle(_) | Shape2d::Capsule(_) if s.x == s.y => {}
+            Shape2d::Circle(_) | Shape2d::Capsule(_) if near_equal_scale(s.x, s.y) => {}
             Shape2d::Box(_) => {}
-            Shape2d::Polygon(p) if p.radius == 0. || s.x == s.y => {}
+            Shape2d::Polygon(p) if p.radius == 0. || near_equal_scale(s.x, s.y) => {}
             Shape2d::Segment(c) => {
                 if (c.b - c.a).length() < MIN_SHAPE_THICKNESS_2D {
                     return Err(DegenerateShape);
@@ -145,10 +151,10 @@ impl ScaledShape2d {
     pub fn is_mirrored(&self) -> bool {
         (self.scale.x < 0.) ^ (self.scale.y < 0.)
     }
-    /// Whether both magnitudes match exactly.
+    /// Whether both magnitudes agree within squared relative tolerance 1e-8.
     pub fn is_uniform(&self) -> bool {
         let s = self.scale.abs();
-        s.x == s.y
+        near_equal_scale(s.x, s.y)
     }
     /// Baked local geometry, usable on either side of a query.
     pub fn shape(&self) -> &Shape2d {
@@ -166,16 +172,13 @@ impl ScaledShape2d {
     pub fn mass_properties(&self, density: f32) -> MassProperties2d {
         self.shape.compute_mass_properties(density)
     }
+    /// Checked solid mass and inverse inertia.
+    pub fn try_mass_properties(&self, density: f32) -> Result<MassProperties2d, PhysicsError> {
+        self.shape.try_mass_properties(density)
+    }
     /// World ray test.
     pub fn raycast(&self, tf: Transform2, ray: Ray2d) -> Option<ShapeRayHit2d> {
-        if !crate::sweep::valid(tf) {
-            return None;
-        }
-        let mut h = raycast_shape_2d(self.shape(), tf, ray)?;
-        h.normal = h.normal.flush_subnormal();
-        h.point = h.point.flush_subnormal();
-        h.t += 0.;
-        Some(h)
+        raycast_shape_2d(self.shape(), tf, ray)
     }
     /// Predictive patch from query to this target.
     pub fn collide(

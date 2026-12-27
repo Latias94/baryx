@@ -183,6 +183,21 @@ pub struct Obb2d {
     /// Half widths along the two axes.
     pub half_extents: Vec2,
 }
+impl Obb2d {
+    /// Orientation of the local X axis.
+    pub fn rotation(&self) -> baryx_foundation::math::Rot2 {
+        baryx_foundation::math::Rot2 {
+            cos: self.axis_x.x,
+            sin: self.axis_x.y,
+        }
+    }
+    /// Inclusive containment using the same precision as the fitted extents.
+    pub fn contains(&self, p: Vec2) -> bool {
+        let d = wide(p) - wide(self.center);
+        d.dot(wide(self.axis_x)).abs() <= f64::from(self.half_extents.x)
+            && d.dot(wide(self.axis_y)).abs() <= f64::from(self.half_extents.y)
+    }
+}
 /// Rotate four supporting calipers around the convex hull in linear time after sorting.
 pub fn oriented_bounding_box_2d(points: &[Vec2]) -> Option<Obb2d> {
     let h = convex_hull_points_2d(points);

@@ -98,12 +98,16 @@ impl ShapeCastHit2d {
         })
     }
 }
-/// Earlier fractions then deeper contacts then stable target, primitive and feature IDs.
+/// Order by time, depth, target ID, face alignment, primitive and feature ID.
 pub fn cmp_cast_hit_2d(a: &ShapeCastHit2d, b: &ShapeCastHit2d) -> Ordering {
     (a.fraction + 0.)
         .total_cmp(&(b.fraction + 0.))
         .then((a.separation + 0.).total_cmp(&(b.separation + 0.)))
         .then(a.target_id.cmp(&b.target_id))
+        .then(
+            (b.surface_normal.dot(b.contact_normal) + 0.)
+                .total_cmp(&(a.surface_normal.dot(a.contact_normal) + 0.)),
+        )
         .then(a.subshape.cmp(&b.subshape))
         .then(a.feature.cmp(&b.feature))
 }
@@ -331,6 +335,48 @@ pub struct InternalEdgeRemovingCollector2d {
     edges: Vec<(ShapeCastHit2d, u16, u32)>,
 }
 impl InternalEdgeRemovingCollector2d {
+    /// Test an edge against a supporting face with compatible material and layer.
+    pub fn hides(
+        face: ShapeCastHit2d,
+        edge: ShapeCastHit2d,
+        radius: f32,
+        compatible: bool,
+    ) -> bool {
+        let delta = edge.witness_target - face.witness_target;
+        let n = face.surface_normal;
+        let cos = n.dot(edge.contact_normal);
+        // A buried edge leans back into the supporting patch. A normal
+        // pointing away from it can be a genuine outside corner.
+        let tangent = edge.contact_normal - n * cos;
+        let dt = edge.fraction - face.fraction;
+        // A linear slide into a coplanar seam may reach the edge later.
+        // Extrapolate the same support and require it to remain on this patch.
+        let supported = dt == 0.
+            || (dt > 0.
+                && face.translation == edge.translation
+                && face.translation.is_some_and(|d| {
+                    let shift = d * dt;
+                    let centers = edge.witness_query - face.witness_query
+                        + (edge.contact_normal - face.contact_normal) * radius;
+                    shift.dot(n) <= 0.
+                        && shift.length_squared() <= radius * radius
+                        && (centers - shift).length_squared() <= 1.0e-8
+                }));
+        compatible
+            && radius.is_finite()
+            && radius >= 0.
+            && supported
+            && abs_f32(delta.dot(n)) <= 1.0e-4
+            && delta.length_squared() <= radius * radius
+            && cos > 1.0e-5
+            && tangent.length_squared() > 1.0e-12
+            && tangent.dot(delta) <= 1.0e-6
+            && !matches!(
+                face.status,
+                ShapeCastStatus2d::IterationCap | ShapeCastStatus2d::Separating
+            )
+            && edge.status != ShapeCastStatus2d::IterationCap
+    }
     /// Empty moving-body collector.
     pub fn new() -> Self {
         Self::default()
@@ -358,43 +404,10 @@ impl InternalEdgeRemovingCollector2d {
     /// Visit surviving samples before sorting, allowing a world to lift their coordinates.
     pub fn drain_with(&mut self, radius: f32, mut emit: impl FnMut(ShapeCastHit2d)) {
         for (edge, mat, layer) in self.edges.drain(..) {
-            let hidden = self.faces.iter().any(|&(face, m, l)| {
-                let delta = edge.witness_target - face.witness_target;
-                let n = face.surface_normal;
-                let cos = n.dot(edge.contact_normal);
-                // A buried edge leans back into the supporting patch. A normal
-                // pointing away from it can be a genuine outside corner.
-                let tangent = edge.contact_normal - n * cos;
-                let dt = edge.fraction - face.fraction;
-                // A linear slide into a coplanar seam may reach the edge later.
-                // Extrapolate the same support and require it to remain on this patch.
-                let supported = dt == 0.
-                    || (dt > 0.
-                        && face.translation == edge.translation
-                        && face.translation.is_some_and(|d| {
-                            let shift = d * dt;
-                            let centers = edge.witness_query - face.witness_query
-                                + (edge.contact_normal - face.contact_normal) * radius;
-                            shift.dot(n) <= 0.
-                                && shift.length_squared() <= radius * radius
-                                && (centers - shift).length_squared() <= 1.0e-8
-                        }));
-                mat == m
-                    && layer == l
-                    && radius.is_finite()
-                    && radius >= 0.
-                    && supported
-                    && abs_f32(delta.dot(n)) <= 1.0e-4
-                    && delta.length_squared() <= radius * radius
-                    && cos > 1.0e-5
-                    && tangent.length_squared() > 1.0e-12
-                    && tangent.dot(delta) <= 1.0e-6
-                    && !matches!(
-                        face.status,
-                        ShapeCastStatus2d::IterationCap | ShapeCastStatus2d::Separating
-                    )
-                    && edge.status != ShapeCastStatus2d::IterationCap
-            });
+            let hidden = self
+                .faces
+                .iter()
+                .any(|&(face, m, l)| Self::hides(face, edge, radius, mat == m && layer == l));
             if !hidden {
                 emit(edge)
             }
@@ -804,6 +817,7 @@ pub fn cast_relative_2d(
                 n = -m.normal;
                 feature = p.feature_id;
             } else if let Shape2d::ChainSegment(chain) = b {
+                last = None;
                 let chain = chain.sanitized();
                 let a = world(tb, chain.a);
                 let b = world(tb, chain.b);
@@ -892,7 +906,12 @@ pub fn cast_relative_2d(
         } else if status != ShapeCastStatus2d::IterationCap {
             return Some(hit);
         }
-        last = Some(hit);
+        // A rejected interval also invalidates the preceding approach sample.
+        if rejected {
+            last = None;
+        } else {
+            last = Some(hit);
+        }
         let step = if rejected {
             if time >= end {
                 return separating;
@@ -900,7 +919,32 @@ pub fn cast_relative_2d(
             // Skip only this connected contact interval. Penetration divided by
             // the maximum point speed bounds time to exit. Cross the tolerance
             // band in bounded increments, then resume ordinary advancement.
-            max_f64(-gap as f64, 2. * EPS as f64) / (spin + d.length() as f64)
+            let speed = spin + d.length() as f64;
+            let mut skip = max_f64(-gap as f64, 2. * EPS as f64) / speed;
+            // A circle crossing a fixed edge cannot reenter from the front
+            // while its normal speed stays positive and its center projects
+            // onto the segment. Bound the first reversal by |omega| * spin.
+            if let (Shape2d::Circle(_), Shape2d::ChainSegment(chain)) = (a, b)
+                && target_angle == 0.
+                && spin > 0.
+            {
+                let center = ca.points()[0];
+                let normal = q.rotate(chain.outward_normal());
+                let tangent = -perp(normal);
+                let room = min_f32(
+                    (center - world(tb, chain.a)).dot(tangent),
+                    (world(tb, chain.b) - center).dot(tangent),
+                );
+                let rate = (d + perp(center) * angle).dot(normal);
+                skip = max_f64(
+                    skip,
+                    min_f64(
+                        f64::from(room) / speed,
+                        f64::from(rate) / (f64::from(angle.abs()) * spin),
+                    ),
+                );
+            }
+            skip
         } else {
             // Evaluate the support plane before adding the relative translation
             // or rounding either skin. (1+|n|^2)/2 bounds |n| from above.
@@ -936,3 +980,79 @@ pub fn cast_relative_2d(
     last.or(separating)
 }
 pub use crate::distance::project_point_2d;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ChainSegment2d, Circle2d};
+
+    #[test]
+    fn support_alignment_breaks_ties_before_primitive_id() {
+        let ball = Shape2d::Circle(Circle2d::try_new(0.5).unwrap());
+        let id = Transform2::IDENTITY;
+        let other = Transform2 { p: -Vec2::Y, ..id };
+        let patch = collide_shapes_2d(&ball, id, &ball, other, 0.);
+        let face = ShapeCastHit2d::from_manifold(&patch, 0, id, other, 8).unwrap();
+        let mut edge = face;
+        edge.subshape = 1;
+        edge.contact_normal = Vec2::new(0.6, 0.8);
+        assert!(cmp_cast_hit_2d(&face, &edge).is_lt());
+        assert!(InternalEdgeRemovingCollector2d::hides(
+            face, edge, 0.5, true
+        ));
+        assert!(!InternalEdgeRemovingCollector2d::hides(
+            face, edge, 0.5, false
+        ));
+    }
+
+    #[test]
+    fn rotating_chain_back_face_never_blocks_at_iteration_cap() {
+        let chain = Shape2d::ChainSegment(
+            ChainSegment2d::try_new(-Vec2::X * 4., -Vec2::X * 2., Vec2::X * 2., Vec2::X * 4.)
+                .unwrap(),
+        );
+        let circle = Shape2d::Circle(Circle2d::try_new(0.5).unwrap());
+        for y in [0.25, 0.75] {
+            let hit = cast_relative_2d(
+                &circle,
+                Transform2::IDENTITY,
+                Vec2::ZERO,
+                Vec2::Y,
+                0.,
+                &chain,
+                DVec2::new(0., y),
+                Rot2::IDENTITY,
+                Vec2::ZERO,
+                0.05,
+                1.,
+                8,
+            );
+            assert_eq!(hit, None, "initial offset {y}");
+        }
+    }
+
+    #[test]
+    fn rotating_graze_retains_initial_separating_witness() {
+        let circle = Shape2d::Circle(Circle2d::try_new(0.5).unwrap());
+        // The pivot sends the circle nearly tangent to the target at t=0.
+        for budget in [1, 2, 8] {
+            let hit = cast_relative_2d(
+                &circle,
+                Transform2::IDENTITY,
+                Vec2::X,
+                Vec2::X * 0.001,
+                1.,
+                &circle,
+                DVec2::ZERO,
+                Rot2::IDENTITY,
+                Vec2::ZERO,
+                0.,
+                1.,
+                budget,
+            )
+            .unwrap();
+            assert_eq!(hit.status, ShapeCastStatus2d::Separating);
+            assert_eq!(hit.fraction, 0.);
+        }
+    }
+}

@@ -25,7 +25,6 @@ pub use types::{FeatureId3d, Manifold3d, ManifoldPoint3d};
 use capsule::{Sweep, poly_sweep, sweeps};
 use clip::{clip_supporting_faces, supporting_face_along};
 use cylinder::{enrich_cylinder_pair, enrich_poly_cylinder};
-use mesh::visit_clustered_with_options;
 use plane::plane_patch;
 use poly::Poly;
 use sat::{collide_boxes_3d, polys};
@@ -141,24 +140,7 @@ pub fn collide_shapes_3d_with_options(
         return plane_patch(b, tb, *h, ta, limit, extra, mode).flip();
     }
     if b.is_concave() {
-        let mut result = Manifold3d::default();
-        visit_clustered_with_options(
-            a,
-            ta,
-            b,
-            tb,
-            limit,
-            mode,
-            options,
-            None,
-            &mut MeshContactScratch3d::default(),
-            |m| {
-                if m.depth() < result.depth() {
-                    result = m
-                }
-            },
-        );
-        return result;
+        return mesh::deepest_patch(a, ta, b, tb, limit, mode, options);
     }
     if a.is_concave() {
         return collide_shapes_3d_with_options(b, tb, a, ta, limit, options, mode).flip();
@@ -171,6 +153,13 @@ pub fn collide_shapes_3d_with_options(
     {
         return collide_boxes_3d(*x, ta, *y, tb, limit).translated(origin);
     }
+    let enrich = |base: Manifold3d| {
+        let mut fa = clip::SupportingFace::EMPTY;
+        let mut fb = clip::SupportingFace::EMPTY;
+        supporting_face_along(a, ta, base.normal, extra, mode, &mut fa);
+        supporting_face_along(b, tb, -base.normal, 0., mode, &mut fb);
+        clip_supporting_faces(ta, tb, &fa, &fb, base, limit)
+    };
     let m = match (
         Sweep::new_with_extra(a, ta, extra),
         Sweep::new(b, tb),
@@ -195,14 +184,10 @@ pub fn collide_shapes_3d_with_options(
                 if enriched.point_count > 1 {
                     enriched
                 } else {
-                    let fa = supporting_face_along(a, ta, base.normal, extra, mode);
-                    let fb = supporting_face_along(b, tb, -base.normal, 0.0, mode);
-                    clip_supporting_faces(ta, tb, fa, fb, base, limit)
+                    enrich(base)
                 }
             } else if base.point_count > 0 {
-                let fa = supporting_face_along(a, ta, base.normal, extra, mode);
-                let fb = supporting_face_along(b, tb, -base.normal, 0.0, mode);
-                clip_supporting_faces(ta, tb, fa, fb, base, limit)
+                enrich(base)
             } else {
                 base
             }
@@ -221,14 +206,10 @@ pub fn collide_shapes_3d_with_options(
                 if enriched.point_count > 1 {
                     enriched
                 } else {
-                    let fa = supporting_face_along(a, ta, base.normal, extra, mode);
-                    let fb = supporting_face_along(b, tb, -base.normal, 0.0, mode);
-                    clip_supporting_faces(ta, tb, fa, fb, base, limit)
+                    enrich(base)
                 }
             } else if base.point_count > 0 {
-                let fa = supporting_face_along(a, ta, base.normal, extra, mode);
-                let fb = supporting_face_along(b, tb, -base.normal, 0.0, mode);
-                clip_supporting_faces(ta, tb, fa, fb, base, limit)
+                enrich(base)
             } else {
                 base
             }
@@ -246,14 +227,10 @@ pub fn collide_shapes_3d_with_options(
                     if cap_pair.point_count > 1 {
                         cap_pair
                     } else {
-                        let fa = supporting_face_along(a, ta, base.normal, 0.0, mode);
-                        let fb = supporting_face_along(b, tb, -base.normal, 0.0, mode);
-                        clip_supporting_faces(ta, tb, fa, fb, base, limit)
+                        enrich(base)
                     }
                 } else {
-                    let fa = supporting_face_along(a, ta, base.normal, extra, mode);
-                    let fb = supporting_face_along(b, tb, -base.normal, 0.0, mode);
-                    clip_supporting_faces(ta, tb, fa, fb, base, limit)
+                    enrich(base)
                 }
             } else {
                 Manifold3d::default()

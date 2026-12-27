@@ -117,6 +117,37 @@ pub fn visit_cached_trimesh_3d(
     );
 }
 
+// Keep the reduction buffers out of the recursive shape dispatch frame.
+#[inline(never)]
+pub(super) fn deepest_patch(
+    a: &Shape3d,
+    ta: Transform3,
+    b: &Shape3d,
+    tb: Transform3,
+    limit: f32,
+    mode: SimdMode,
+    options: ShapeQueryOptions3d,
+) -> Manifold3d {
+    let mut result = Manifold3d::default();
+    visit_clustered_with_options(
+        a,
+        ta,
+        b,
+        tb,
+        limit,
+        mode,
+        options,
+        None,
+        &mut MeshContactScratch3d::default(),
+        |m| {
+            if m.depth() < result.depth() {
+                result = m;
+            }
+        },
+    );
+    result
+}
+
 /// Reusable contact reduction buffers. Only the current visit's prefixes are live.
 #[derive(Default)]
 pub struct MeshContactScratch3d {
@@ -150,6 +181,15 @@ pub fn visit_cached_trimesh_3d_with_scratch(
         emit,
     );
 }
+// Round the speculative skin and query bounds outwards before packet culling.
+fn padded(bounds: Aabb3, limit: f32, extra: f32) -> Aabb3 {
+    let pad = baryx_foundation::math::DVec3::splat(f64::from(limit) + f64::from(extra));
+    crate::precision::outward(
+        crate::precision::wide(bounds.min) - pad,
+        crate::precision::wide(bounds.max) + pad,
+    )
+}
+
 pub(super) trait Surface {
     fn mesh(&self) -> Option<&TriMesh3d>;
     fn material(&self, id: u32) -> u16;
@@ -180,7 +220,7 @@ impl Surface for TriMesh3d {
         mode: SimdMode,
         visit: impl FnMut(crate::trimesh::SurfaceTriangle),
     ) {
-        self.visit_packets(b, mode, false, None, visit)
+        self.visit_packets(b, mode, true, None, visit)
     }
 }
 impl Surface for Shape3d {
@@ -337,12 +377,11 @@ pub fn visit_oriented_patches_3d_with_options(
         p: local(tb, ta.p),
         q: tb.q.conjugate() * ta.q,
     });
-    let pad = Vec3::splat(limit + extra);
     let bf_mode = options
         .back_face_mode
         .unwrap_or_else(|| b.default_back_face_mode());
     let mesh_ref = b.mesh();
-    b.visit_faces(Aabb3::new(bounds.min - pad, bounds.max + pad), mode, |f| {
+    b.visit_faces(padded(bounds, limit, extra), mode, |f| {
         let mut m = prepared_triangle_patch(
             a,
             ta,
@@ -373,7 +412,6 @@ pub fn visit_oriented_patches_3d_with_options(
 }
 
 /// Fixed-capacity buffered contact cluster for global 4-point quad reduction (zero allocs).
-#[derive(Clone, Copy)]
 struct ContactCluster {
     normal: Vec3,
     min_sep: f32,
@@ -473,10 +511,9 @@ pub(super) fn visit_clustered_with_options(
         q: tb.q.conjugate() * ta.q,
     };
     let bounds = a.compute_aabb(relative);
-    let pad = Vec3::splat(limit + extra);
     let MeshContactScratch3d { clusters, faces } = scratch;
     let mut len = 0usize;
-    let query = Aabb3::new(bounds.min - pad, bounds.max + pad);
+    let query = padded(bounds, limit, extra);
     let triangles = mesh.mesh();
     let bf_mode = options
         .back_face_mode
@@ -600,7 +637,7 @@ pub(super) fn visit_clustered_with_options(
             }
         }
     } else if let Some(t) = triangles {
-        t.visit_packets(query, mode, false, cache, &mut collect);
+        t.visit_packets(query, mode, true, cache, &mut collect);
     } else {
         mesh.visit_faces(query, mode, collect);
     }
@@ -623,6 +660,231 @@ pub(super) fn visit_clustered_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_patch_bits(a: &Manifold3d, b: &Manifold3d) {
+        assert_eq!(a, b);
+        let bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        assert_eq!(bits(a.normal), bits(b.normal));
+        for (p, q) in a.points().iter().zip(b.points()) {
+            assert_eq!(bits(p.point), bits(q.point));
+            assert_eq!(bits(p.local_anchor_a), bits(q.local_anchor_a));
+            assert_eq!(bits(p.local_anchor_b), bits(q.local_anchor_b));
+            assert_eq!(p.separation.to_bits(), q.separation.to_bits());
+        }
+    }
+
+    #[test]
+    fn box_trimesh_narrowphase_fast_path_matches_reference_and_cross_isa() {
+        use baryx_foundation::{bvh::CollisionFilter, math::Quat};
+        let mut state = 0x5ac0_9e11u32;
+        let mut random = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 8) as f32 / 16777216.
+        };
+        let mut scratch = MeshContactScratch3d::default();
+        let mut cache = MeshCandidateCache3d::default();
+        let mut hits = 0;
+        let mut misses = 0;
+        for ridge in [-0.45, 0., 0.45] {
+            let mesh = TriMesh3d::try_new(
+                alloc::vec![
+                    Vec3::new(-1., 0., -1.),
+                    Vec3::new(-1., 0., 1.),
+                    Vec3::new(0., ridge, -1.),
+                    Vec3::new(0., ridge, 1.),
+                    Vec3::new(1., 0., -1.),
+                    Vec3::new(1., 0., 1.)
+                ],
+                alloc::vec![[0, 1, 2], [2, 1, 3], [2, 3, 4], [4, 3, 5]],
+            )
+            .unwrap()
+            .with_triangle_materials(alloc::vec![11, 12, 13, 14])
+            .unwrap();
+            for i in 0..128 {
+                let cube = crate::Box3d::try_new(Vec3::new(
+                    0.1 + 0.3 * random(),
+                    0.2,
+                    0.12 + 0.2 * random(),
+                ))
+                .unwrap();
+                let shape = Shape3d::Box(cube);
+                let pose = Transform3 {
+                    p: Vec3::new(
+                        random() * 2.4 - 1.2,
+                        random() * 1.6 - 0.8,
+                        random() * 2. - 1.,
+                    ),
+                    q: Quat::from_axis_angle(
+                        Vec3::new(1., random(), random()).normalize_or_zero(),
+                        random() * 3.,
+                    ),
+                };
+                let limit = if i % 2 == 0 { 0. } else { 0.032 };
+                let bf = if i % 4 < 2 {
+                    BackFaceMode::IgnoreBackFaces
+                } else {
+                    BackFaceMode::DoubleSided
+                };
+                let extra = if i % 8 < 4 { 0. } else { 0.015 };
+                let options = ShapeQueryOptions3d {
+                    back_face_mode: Some(bf),
+                    extra_convex_radius: extra,
+                    active_edge_movement_direction: Some(Vec3::X),
+                };
+                let scalar = SimdMode::Scalar4;
+                // Full-precision legacy BVH without packet plane culling or
+                // cache. Distinct materials keep one reduced patch per owner.
+                let at = Transform3 {
+                    p: Vec3::ZERO,
+                    ..pose
+                };
+                let bt = Transform3 {
+                    p: -pose.p,
+                    ..Transform3::IDENTITY
+                };
+                let prepared = (extra == 0.).then(|| MeshBox::new(cube, at));
+                let mut expected = Vec::new();
+                mesh.bvh().query_aabb_with(
+                    padded(shape.compute_aabb(pose), limit, extra),
+                    CollisionFilter::ALL,
+                    scalar,
+                    |id| {
+                        let face = mesh.surface_face(id);
+                        let mut m = prepared_triangle_patch(
+                            &shape,
+                            at,
+                            face,
+                            bt,
+                            limit,
+                            scalar,
+                            bf,
+                            Some(Vec3::X),
+                            extra,
+                            prepared.as_ref(),
+                            Some(&mesh),
+                        );
+                        if m.point_count == 0 {
+                            return;
+                        }
+                        m.subshape_materials[1] = mesh.triangle_material(face.id);
+                        for p in m.points_mut() {
+                            p.subshape_b = face.id;
+                            p.feature_id.0 ^= face.id.wrapping_mul(0x9e37_79b9) & 0x7fff_ffff;
+                        }
+                        let mut cluster = ContactCluster::default();
+                        cluster.reset(m);
+                        expected.push(cluster.finalize(false).translated(pose.p));
+                    },
+                );
+                if expected.is_empty() {
+                    misses += 1;
+                } else {
+                    hits += 1;
+                }
+                for mode in [
+                    scalar,
+                    SimdMode::Wide4,
+                    #[cfg(target_arch = "x86_64")]
+                    SimdMode::Avx2,
+                ] {
+                    for cached in [false, true] {
+                        let mut actual = Vec::new();
+                        visit_clustered_with_options(
+                            &shape,
+                            pose,
+                            &mesh,
+                            Transform3::IDENTITY,
+                            limit,
+                            mode,
+                            options,
+                            cached.then_some(&mut cache),
+                            &mut scratch,
+                            |m| actual.push(m),
+                        );
+                        assert_eq!(actual.len(), expected.len(), "ridge {ridge} case {i}");
+                        for (a, b) in actual.iter().zip(&expected) {
+                            assert_patch_bits(a, b);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(hits > 50 && misses > 50);
+    }
+
+    #[test]
+    fn cached_welded_quad_preserves_corner_keys_and_material_seams() {
+        let mesh = TriMesh3d::try_new(
+            alloc::vec![
+                Vec3::new(-2., 0., -2.),
+                Vec3::new(-2., 0., 2.),
+                Vec3::new(2., 0., -2.),
+                Vec3::new(2., 0., 2.)
+            ],
+            alloc::vec![[0, 1, 2], [2, 1, 3]],
+        )
+        .unwrap();
+        let split = mesh
+            .clone()
+            .with_triangle_materials(alloc::vec![3, 4])
+            .unwrap();
+        let shape = Shape3d::Box(crate::Box3d::try_new(Vec3::splat(0.2)).unwrap());
+        let mut cache = MeshCandidateCache3d::default();
+        let mut scratch = MeshContactScratch3d::default();
+        for x in [-0.01, 0., 0.01] {
+            let pose = Transform3 {
+                p: Vec3::new(x, 0.201, 0.),
+                ..Transform3::IDENTITY
+            };
+            for surface in [&mesh, &split] {
+                let mut expected = Vec::new();
+                collide_shape_trimesh_3d(
+                    &shape,
+                    pose,
+                    surface,
+                    Transform3::IDENTITY,
+                    0.005,
+                    SimdMode::Scalar4,
+                    &mut expected,
+                );
+                if surface.triangle_materials().is_empty() {
+                    assert_eq!(expected.len(), 1);
+                    assert_eq!(expected[0].point_count, 4);
+                    assert!(
+                        expected[0]
+                            .points()
+                            .iter()
+                            .all(|p| p.feature_id.0 & 0xff00 == 0xff00)
+                    );
+                } else {
+                    assert_eq!(expected.len(), 2);
+                }
+                for mode in [
+                    SimdMode::Scalar4,
+                    SimdMode::Wide4,
+                    #[cfg(target_arch = "x86_64")]
+                    SimdMode::Avx2,
+                ] {
+                    let mut actual = Vec::new();
+                    visit_cached_trimesh_3d_with_scratch(
+                        &shape,
+                        pose,
+                        surface,
+                        Transform3::IDENTITY,
+                        0.005,
+                        mode,
+                        &mut cache,
+                        &mut scratch,
+                        |m| actual.push(m),
+                    );
+                    assert_eq!(actual.len(), expected.len());
+                    for (a, b) in actual.iter().zip(&expected) {
+                        assert_patch_bits(a, b);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn mesh_scratch_ignores_poisoned_tails() {
