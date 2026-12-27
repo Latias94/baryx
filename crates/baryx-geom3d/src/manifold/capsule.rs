@@ -187,7 +187,7 @@ fn box_sphere(a: Poly<'_>, h: Vec3, b: Sweep, limit: f32) -> Manifold3d {
     m.add(
         a.tf,
         b.tf,
-        world(a.tf, x),
+        world(a.tf, x) + n * a.margin(),
         b.line[0] - n * b.r,
         FeatureId3d::new(6, feature, 0, false),
         limit,

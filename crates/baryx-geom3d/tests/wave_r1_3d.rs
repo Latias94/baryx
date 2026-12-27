@@ -1033,3 +1033,72 @@ fn m4_p1_6_bounded_project_point_parity_and_simd() {
     assert!(exit_hit.normal.x > 0.999);
     let _ = (min_f32(1.0, 2.0), max_f32(1.0, 2.0));
 }
+
+#[test]
+fn convex_exit_ray_at_exact_max_t() {
+    for shape in [
+        Shape3d::Sphere(Sphere3d::try_new(1.).unwrap()),
+        Shape3d::Box(Box3d::try_new(Vec3::splat(1.)).unwrap()),
+        hull_from_box(Vec3::splat(1.)),
+    ] {
+        for &mode in MODES {
+            let cast = |max_t| {
+                raycast_shape_3d_with_options(
+                    &shape,
+                    Transform3::IDENTITY,
+                    Ray3d {
+                        origin: Vec3::ZERO,
+                        dir: Vec3::X,
+                        max_t,
+                    },
+                    RayCastOptions3d {
+                        back_face_mode: BackFaceMode::DoubleSided,
+                        treat_convex_as_solid: false,
+                    },
+                    mode,
+                )
+            };
+            assert!(cast(1.0_f32.next_down()).is_none());
+            let hit = cast(1.).unwrap();
+            assert!(hit.back_face);
+            assert_eq!((hit.t, hit.normal), (1., Vec3::X));
+        }
+    }
+}
+
+#[test]
+fn inflated_box_vs_sphere_preserves_query_margin() {
+    let cube = Shape3d::Box(Box3d::try_new(Vec3::splat(1.)).unwrap());
+    let ball = Shape3d::Sphere(Sphere3d::try_new(0.1).unwrap());
+    let options = ShapeQueryOptions3d {
+        extra_convex_radius: 0.2,
+        ..Default::default()
+    };
+    for (base, dir, gap) in [
+        (Vec3::X, Vec3::X, -0.25),
+        (Vec3::X, Vec3::X, 0.25),
+        (Vec3::X + Vec3::Y, Vec3::X + Vec3::Y, 0.25),
+        (Vec3::splat(1.), Vec3::splat(1.), 0.25),
+    ] {
+        let n = dir.normalize_or_zero();
+        let collide = |mode| {
+            collide_shapes_3d_with_options(
+                &cube,
+                Transform3::IDENTITY,
+                &ball,
+                at(base + n * gap),
+                0.,
+                options,
+                mode,
+            )
+        };
+        let m = collide(SimdMode::Scalar4);
+        assert_eq!(m.point_count, 1);
+        let p = m.points()[0];
+        assert!((p.local_anchor_a - base - n * 0.2).length() < 1e-6);
+        assert!((p.separation - (gap - 0.3)).abs() < 1e-6);
+        for &mode in MODES {
+            assert_eq!(collide(mode), m);
+        }
+    }
+}

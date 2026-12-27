@@ -41,7 +41,13 @@ fn gjk_oracle(
     let b = Shape3d::Box(cube);
     let motion = Motion::new(a, ta, d, Vec3::ZERO, tb, end, 128, SimdMode::Scalar4)?;
     let target = convex(&b, SimdMode::Scalar4)?;
-    motion.advance(&target, Some(&b), None, BackFaceMode::CollideWithBackFaces)
+    motion.advance(
+        &target,
+        Some(&b),
+        None,
+        BackFaceMode::CollideWithBackFaces,
+        None,
+    )
 }
 
 fn check_against_oracle(
@@ -348,4 +354,269 @@ fn oblique_capsule_defers_to_general_sweep() {
     )
     .expect("oblique capsule must still hit via general fallback");
     assert_eq!(hit.status, ShapeCastStatus::Hit);
+}
+
+const BOX_MODES: &[SimdMode] = &[
+    SimdMode::Scalar4,
+    SimdMode::Wide4,
+    #[cfg(target_arch = "x86_64")]
+    SimdMode::Avx2,
+];
+
+fn assert_same_cast(a: Option<ShapeCastHit3d>, b: Option<ShapeCastHit3d>) {
+    assert_eq!(a, b);
+    if let (Some(a), Some(b)) = (a, b) {
+        let bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        let wide_bits = |v: DVec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        let vectors = |h: ShapeCastHit3d| {
+            [
+                h.contact_normal,
+                h.surface_normal,
+                h.witness_query,
+                h.witness_target,
+            ]
+            .map(bits)
+        };
+        assert_eq!(vectors(a), vectors(b));
+        assert_eq!(
+            a.precise_witnesses.map(wide_bits),
+            b.precise_witnesses.map(wide_bits)
+        );
+        assert_eq!(a.fraction.to_bits(), b.fraction.to_bits());
+        assert_eq!(a.precise_fraction.to_bits(), b.precise_fraction.to_bits());
+        assert_eq!(a.separation.to_bits(), b.separation.to_bits());
+    }
+}
+
+fn floor_triangle() -> crate::trimesh::SurfaceTriangle {
+    crate::trimesh::SurfaceTriangle {
+        vertices: [
+            Vec3::new(-4., 0., -4.),
+            Vec3::new(0., 0., 4.),
+            Vec3::new(4., 0., -4.),
+        ],
+        normal: Vec3::Y,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn rotating_offset_sphere_reenters_front_of_one_sided_triangle() {
+    let shape = Shape3d::Sphere(Sphere3d::try_new_at(-Vec3::Y, 0.1).unwrap());
+    for &mode in BOX_MODES {
+        let cast = |end, bf| {
+            Motion::new(
+                &shape,
+                Transform3::IDENTITY,
+                Vec3::ZERO,
+                Vec3::Z * core::f32::consts::TAU,
+                Transform3::IDENTITY,
+                end,
+                64,
+                mode,
+            )
+            .unwrap()
+            .cast_face(floor_triangle(), bf)
+        };
+        let back = cast(1., BackFaceMode::DoubleSided).unwrap();
+        assert!(back.back_face && back.fraction < 0.25);
+        assert!(cast(0.5, BackFaceMode::IgnoreBackFaces).is_none());
+        // Also start behind a finite face and swing around its open edge,
+        // without touching on the rising half of the orbit.
+        let mut partial = floor_triangle();
+        for p in &mut partial.vertices {
+            p.x -= 2.;
+        }
+        let around = Motion::new(
+            &shape,
+            Transform3::IDENTITY,
+            Vec3::ZERO,
+            Vec3::Z * core::f32::consts::TAU,
+            Transform3::IDENTITY,
+            1.,
+            64,
+            mode,
+        )
+        .unwrap()
+        .cast_face(partial, BackFaceMode::IgnoreBackFaces)
+        .unwrap();
+        assert_eq!(around.status, ShapeCastStatus::Hit);
+        assert!((around.fraction - 0.73406).abs() < 1e-4);
+        let front = cast(1., BackFaceMode::IgnoreBackFaces).unwrap();
+        assert_eq!(front.status, ShapeCastStatus::Hit);
+        assert!(!front.back_face && front.contact_normal.y > 0.999);
+        assert!((front.fraction - 0.73406).abs() < 1e-4, "{front:?}");
+    }
+}
+
+#[test]
+fn grazing_rotating_box_resolves_twenty_microns_in_four_iterations() {
+    // At mid-arc the descending corner's vertical velocity cancels the rise.
+    let half = Vec3::new(0.25, 0.65, 0.02);
+    let shape = Shape3d::Box(Box3d::try_new(half).unwrap());
+    let omega = Vec3::Z * 0.06;
+    // Keep the same support corner throughout by choosing a nonzero mid angle.
+    let mid = Quat::from_axis_angle(Vec3::Z, 0.12).rotate(Vec3::new(half.x, half.y, 0.));
+    let rise = omega.z * mid.x;
+    for clearance in [0.00002, -0.00002] {
+        let pose = Transform3 {
+            p: Vec3::Y * (mid.y - rise * 0.5 + clearance),
+            q: Quat::from_axis_angle(Vec3::Z, 0.09),
+        };
+        let cast = |mode| {
+            Motion::new(
+                &shape,
+                pose,
+                Vec3::Y * rise,
+                omega,
+                Transform3::IDENTITY,
+                1.,
+                if clearance > 0. { 1 } else { 4 },
+                mode,
+            )
+            .unwrap()
+            .cast_face(floor_triangle(), BackFaceMode::DoubleSided)
+        };
+        let result = cast(SimdMode::Scalar4);
+        if clearance > 0. {
+            assert!(result.is_none(), "{result:?}");
+        } else {
+            let hit = result.unwrap();
+            assert_eq!(hit.status, ShapeCastStatus::Hit, "{hit:?}");
+            assert!((0.33..0.40).contains(&hit.fraction), "{hit:?}");
+        }
+        for &mode in BOX_MODES {
+            assert_same_cast(result, cast(mode));
+        }
+    }
+}
+
+#[test]
+fn translating_box_triangle_sat_matches_gjk_on_1000_random_casts() {
+    let mut state = 0x5397_21aa_0088;
+    let vector = |s: &mut u64, lo, hi| Vec3::new(rf(s, lo, hi), rf(s, lo, hi), rf(s, lo, hi));
+    let mut hits = 0;
+    for i in 0..1000 {
+        let shape = Shape3d::Box(Box3d::try_new(vector(&mut state, 0.1, 0.7)).unwrap());
+        let ta = Transform3 {
+            p: vector(&mut state, -2., 2.),
+            q: rand_quat(&mut state),
+        };
+        let tb = Transform3 {
+            p: vector(&mut state, -0.4, 0.4),
+            q: rand_quat(&mut state),
+        };
+        let vertices = core::array::from_fn(|_| vector(&mut state, -1., 1.));
+        let f = crate::trimesh::SurfaceTriangle {
+            vertices,
+            normal: crate::trimesh::triangle_normal(vertices),
+            ..Default::default()
+        };
+        let d = if i % 2 == 0 {
+            (tb.p - ta.p) * 1.5
+        } else {
+            vector(&mut state, -3., 3.)
+        };
+        let motion = |mode| Motion::new(&shape, ta, d, Vec3::ZERO, tb, 1., 128, mode).unwrap();
+        let bf = BackFaceMode::DoubleSided;
+        let oracle = motion(SimdMode::Scalar4).advance(&vertices, None, Some(f), bf, None);
+        let cast = |mode| motion(mode).cast_face(f, bf);
+        let result = cast(SimdMode::Scalar4);
+        for &mode in BOX_MODES {
+            assert_same_cast(result, cast(mode));
+        }
+        assert_eq!(
+            result.is_some(),
+            oracle.is_some(),
+            "case {i}: {result:?} vs {oracle:?}"
+        );
+        if let (Some(a), Some(b)) = (result, oracle) {
+            hits += 1;
+            assert_ne!(a.status, ShapeCastStatus::IterationCap);
+            assert!(
+                (a.fraction - b.fraction).abs() < 0.00025,
+                "case {i}: {a:?} vs {b:?}"
+            );
+        }
+    }
+    assert!((250..750).contains(&hits));
+}
+
+#[test]
+fn box_triangle_linear_endpoint_overlap_and_back_face() {
+    let shape = Shape3d::Box(Box3d::try_new(Vec3::splat(0.25)).unwrap());
+    let f = floor_triangle();
+    for &mode in BOX_MODES {
+        let cast = |height, dy, bf| {
+            Motion::new(
+                &shape,
+                Transform3 {
+                    p: Vec3::Y * height,
+                    ..Transform3::IDENTITY
+                },
+                Vec3::Y * dy,
+                Vec3::ZERO,
+                Transform3::IDENTITY,
+                1.,
+                1,
+                mode,
+            )
+            .unwrap()
+            .cast_face(f, bf)
+        };
+        let front = BackFaceMode::IgnoreBackFaces;
+        let hit = cast(1.25, -1., front).unwrap();
+        assert_eq!(hit.status, ShapeCastStatus::Hit);
+        assert_eq!(hit.precise_fraction, 1.);
+        assert_eq!(hit.contact_normal, Vec3::Y);
+        assert!(cast(1.25002, -1., front).is_none());
+        assert_eq!(
+            cast(0.125, 0., front).unwrap().status,
+            ShapeCastStatus::InitialOverlap
+        );
+        assert_eq!(
+            cast(0.25, 1., front).unwrap().status,
+            ShapeCastStatus::Separating
+        );
+        assert!(cast(-1.25, 2., front).is_none());
+        assert!(
+            cast(-1.25, 2., BackFaceMode::DoubleSided)
+                .unwrap()
+                .back_face
+        );
+    }
+}
+
+#[test]
+fn rotating_thin_box_hits_mesh_between_clear_endpoints() {
+    let shape = Shape3d::Box(Box3d::try_new(Vec3::new(1., 0.005, 0.01)).unwrap());
+    let f = floor_triangle();
+    let mesh = Shape3d::TriMesh(alloc::sync::Arc::new(
+        crate::TriMesh3d::try_new(f.vertices.to_vec(), alloc::vec![[0, 1, 2]])
+            .unwrap()
+            .with_back_face_mode(BackFaceMode::IgnoreBackFaces),
+    ));
+    let cast = |mode| {
+        cast_shape_nonlinear_3d(
+            &shape,
+            Transform3 {
+                p: Vec3::Y * 0.9,
+                ..Transform3::IDENTITY
+            },
+            Vec3::ZERO,
+            Vec3::Z * core::f32::consts::PI,
+            &mesh,
+            Transform3::IDENTITY,
+            1.,
+            64,
+            mode,
+        )
+    };
+    let result = cast(SimdMode::Scalar4);
+    let hit = result.unwrap();
+    assert_eq!(hit.status, ShapeCastStatus::Hit, "{hit:?}");
+    assert!((0.34..0.37).contains(&hit.fraction));
+    for &mode in BOX_MODES {
+        assert_same_cast(result, cast(mode));
+    }
 }

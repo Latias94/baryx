@@ -298,7 +298,7 @@ fn convex_exit_hit(shape: &Shape3d, o: DVec3, d: DVec3, max_t: f64) -> Hit {
     if !bounds.min.is_finite() || !bounds.max.is_finite() {
         return None;
     }
-    // Find a point strictly outside the convex shape's AABB along the ray (clamped to max_t).
+    // Find a point strictly outside the convex shape's AABB along the ray. Only the exit is range-limited.
     let mut t_far = f64::INFINITY;
     for (ox, dx, lo, hi) in [
         (o.x, d.x, bounds.min.x as f64, bounds.max.x as f64),
@@ -317,15 +317,8 @@ fn convex_exit_hit(shape: &Shape3d, o: DVec3, d: DVec3, max_t: f64) -> Hit {
     }
     let span = (bounds.max - bounds.min).length() as f64;
     let margin_t = (span + 1.0) / d_len;
-    let start_t = min_f64(
-        max_t,
-        baryx_foundation::math::max_f64(0.0, t_far) + margin_t,
-    );
+    let start_t = baryx_foundation::math::max_f64(0.0, t_far) + margin_t;
     let end_local = o + (d * start_t);
-    // If the clamped end point is still strictly inside the solid, the ray never exits within max_t.
-    if point_in_shape_3d(shape, Transform3::IDENTITY, narrow(end_local)) {
-        return None;
-    }
     let inv_d = d * (-1.0);
     let (inv_t, normal) = match shape {
         Shape3d::TaperedCapsule(c) => taper(end_local, inv_d, *c)?,

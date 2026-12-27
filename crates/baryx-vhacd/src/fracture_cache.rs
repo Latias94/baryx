@@ -87,7 +87,7 @@ fn adjacency(
             || bond.b as usize >= count
             || !bond.centroid.is_finite()
             || !bond.normal.is_finite()
-            || bond.normal.normalize_or_zero() == Vec3::ZERO
+            || (bond.normal.length_squared() - 1.0).abs() > 8.0 * f32::EPSILON
             || !bond.area.is_finite()
             || bond.area <= 0.0
             || !bond.strength.is_finite()
@@ -225,8 +225,11 @@ impl CookedFractureBlob {
     ) -> Result<Self, PhysicsError> {
         baryx_foundation::binary::check_limit(
             BinaryLimitKind::TotalBytes,
-            bytes.len(),
-            budget.remaining(BinaryLimitKind::TotalBytes),
+            budget
+                .used(BinaryLimitKind::TotalBytes)
+                .checked_add(bytes.len())
+                .ok_or(CapacityExceeded)?,
+            budget.limits().max_total_bytes,
         )?;
         let end = bytes.len().checked_sub(32).ok_or(BinaryMalformed)?;
         let mut reader = BinaryReader::new(&bytes[..end]);
@@ -367,7 +370,11 @@ pub fn build_fracture_blob_from_hulls(
             axes.sort_unstable_by(|&left, &right| {
                 span[left].total_cmp(&span[right]).then(left.cmp(&right))
             });
-            if span[axes[0]] < -proximity || span[axes[1]] <= 0.0 {
+            let area = span[axes[1]] * span[axes[2]];
+            if span[axes[0]] < -proximity
+                || span[axes[1]] <= 0.0
+                || !(area > 0.0 && area.is_finite())
+            {
                 continue;
             }
             let delta = (other_lo + other_hi) - (lo + hi);
@@ -379,7 +386,7 @@ pub fn build_fracture_blob_from_hulls(
                 b: right as u32,
                 centroid: overlap_lo * 0.5 + overlap_hi * 0.5,
                 normal,
-                area: span[axes[1]] * span[axes[2]],
+                area,
                 strength,
                 impulse_threshold,
             });

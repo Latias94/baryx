@@ -16,22 +16,26 @@ use baryx_foundation::{
     simd::SimdMode,
 };
 
-/// Stack-allocated world-space supporting face (up to 32 vertices: polygon >= 3, segment == 2, point == 0).
+// Intersecting two convex polygons can retain as many vertices as both inputs combined.
+const FACE_SAMPLES: usize = 32;
+const CLIP_CAPACITY: usize = 2 * FACE_SAMPLES;
+
+/// Stack-allocated world-space supporting face or clipped polygon.
 #[derive(Clone, Copy)]
 pub(super) struct SupportingFace {
-    vertices: [Vec3; 32],
+    vertices: [Vec3; CLIP_CAPACITY],
     count: usize,
     // Sampling domain survives polygon clipping, independent of vertex order.
     cap_domain: u8,
 }
 impl SupportingFace {
     pub(super) const EMPTY: Self = Self {
-        vertices: [Vec3::ZERO; 32],
+        vertices: [Vec3::ZERO; CLIP_CAPACITY],
         count: 0,
         cap_domain: 0,
     };
     pub(super) fn push(&mut self, v: Vec3) {
-        if self.count < 32 {
+        if self.count < self.vertices.len() {
             self.vertices[self.count] = v;
             self.count += 1;
         }
@@ -174,12 +178,45 @@ pub(super) fn supporting_face_along(
             let f = h.faces()[face_idx];
             let margin = h.radius() + extra_radius;
             let shift = outward_dir * margin;
-            let count = (f.edge_count as usize).min(32);
-            let mut e_idx = f.first_edge;
-            for _ in 0..count {
-                let e = h.half_edges()[e_idx as usize];
-                out.push(world(tf, h.vertices()[e.origin as usize]) + shift);
-                e_idx = e.next;
+            let count = f.edge_count as usize;
+            let ring = || {
+                let mut edge = f.first_edge;
+                (0..count).map(move |_| {
+                    let e = h.half_edges()[edge as usize];
+                    edge = e.next;
+                    h.vertices()[e.origin as usize]
+                })
+            };
+            if count <= FACE_SAMPLES {
+                for v in ring() {
+                    out.push(world(tf, v) + shift);
+                }
+            } else {
+                // Reserve each distinct axial extreme, then distribute the remaining
+                // samples uniformly around the ring without changing its winding.
+                let mut extremes = [0usize; 6];
+                let mut best = [f32::NEG_INFINITY; 6];
+                for (i, v) in ring().enumerate() {
+                    for (k, x) in [v.x, -v.x, v.y, -v.y, v.z, -v.z].into_iter().enumerate() {
+                        if x > best[k] {
+                            best[k] = x;
+                            extremes[k] = i;
+                        }
+                    }
+                }
+                extremes.sort_unstable();
+                let reserved = 1 + extremes.windows(2).filter(|w| w[0] != w[1]).count();
+                let mut stride = 0;
+                for (i, v) in ring().enumerate() {
+                    if !extremes.contains(&i) {
+                        stride += FACE_SAMPLES - reserved;
+                        if stride < count - reserved {
+                            continue;
+                        }
+                        stride -= count - reserved;
+                    }
+                    out.push(world(tf, v) + shift);
+                }
             }
         }
         _ => {}
@@ -240,7 +277,7 @@ fn clip_poly_vs_poly(poly_to_clip: &[Vec3], clip_poly: &[Vec3], proj_dir: Vec3) 
             let cur = bufs[src].vertices[j];
             let cur_d = (cur - e1).dot(clip_n);
             let cur_in = cur_d >= 0.0;
-            if cur_in != prev_in {
+            if cur_in != prev_in && prev_d != 0. && cur_d != 0. {
                 let denom = prev_d - cur_d;
                 if abs_f32(denom) > 1.0e-20 {
                     bufs[dst].push(prev + (cur - prev) * (prev_d / denom));
@@ -307,11 +344,16 @@ pub(super) fn clip_supporting_faces(
         return base;
     }
     let n = base.normal;
-    let mut cands = [ManifoldPoint3d::default(); 36];
+    let mut cands = [ManifoldPoint3d::default(); CLIP_CAPACITY + 4];
     let mut cand_count = 0usize;
     let mut push_pair = |wa: Vec3, wb: Vec3, tag: u8| {
         let sep = (wb - wa).dot(n);
-        if sep <= limit && sep.is_finite() && wa.is_finite() && wb.is_finite() && cand_count < 36 {
+        if sep <= limit
+            && sep.is_finite()
+            && wa.is_finite()
+            && wb.is_finite()
+            && cand_count < cands.len()
+        {
             cands[cand_count] = ManifoldPoint3d {
                 subshape_a: 0,
                 subshape_b: 0,
@@ -416,7 +458,7 @@ pub(super) fn clip_supporting_faces(
         if cands[..cand_count]
             .iter()
             .all(|q| q.separation > p.separation + 1.0e-5)
-            && cand_count < 36
+            && cand_count < cands.len()
         {
             cands[cand_count] = p;
             cand_count += 1;
@@ -427,4 +469,44 @@ pub(super) fn clip_supporting_faces(
     out.point_count = kept as u8;
     out.points[..kept].copy_from_slice(&cands[..kept]);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::{sync::Arc, vec::Vec};
+    use baryx_foundation::math::{Quat, sin_cos};
+
+    #[test]
+    fn large_64gon_prism_support_face_covers_full_footprint() {
+        let mut points = Vec::new();
+        for i in 0..64 {
+            let (s, c) = sin_cos(core::f32::consts::TAU * (i as f32 / 64.));
+            for y in [-1., 1.] {
+                points.push(Vec3::new(c, y, s));
+            }
+        }
+        let h = crate::ConvexHull3d::try_from_points(&points, 0.).unwrap();
+        assert!(h.faces().iter().any(|f| f.edge_count == 64));
+        let shape = Shape3d::ConvexHull(Arc::new(h));
+        let face = |q, mode| {
+            supporting_face_along(&shape, Transform3 { p: Vec3::ZERO, q }, Vec3::Y, 0., mode)
+        };
+        let a = face(Quat::IDENTITY, SimdMode::Scalar4);
+        assert_eq!(a.count, FACE_SAMPLES);
+        for mode in [
+            SimdMode::Wide4,
+            #[cfg(target_arch = "x86_64")]
+            SimdMode::Avx2,
+        ] {
+            assert_eq!(a.slice(), face(Quat::IDENTITY, mode).slice());
+        }
+        let b = face(Quat::from_axis_angle(Vec3::Y, 0.05), SimdMode::Scalar4);
+        let clipped = clip_poly_vs_poly(a.slice(), b.slice(), Vec3::Y);
+        assert!(clipped.count > FACE_SAMPLES);
+        for n in [Vec3::X, -Vec3::X, Vec3::Z, -Vec3::Z] {
+            assert!(a.slice().iter().any(|v| v.dot(n) > 0.9999));
+            assert!(clipped.slice().iter().any(|v| v.dot(n) > 0.98));
+        }
+    }
 }

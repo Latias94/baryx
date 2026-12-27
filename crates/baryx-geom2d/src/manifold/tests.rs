@@ -220,3 +220,20 @@ fn sharp_diagonal_corners_use_euclidean_gap() {
         assert!((m.points[0].separation - 0.05).abs() < 1e-6);
     }
 }
+
+#[test]
+fn corner_touching_2d_boxes_emit_one_unique_contact() {
+    let shape = Shape2d::Box(Box2d::try_new(Vec2::new(0.5, 0.5)).unwrap());
+    for x in [-1., 1.] {
+        for y in [-1., 1.] {
+            let pose = Transform2 {
+                p: Vec2::new(x, y),
+                q: Rot2::IDENTITY,
+            };
+            let m = collide_shapes_2d(&shape, Transform2::default(), &shape, pose, 0.);
+            assert_eq!(m.point_count, 1);
+            assert_eq!(m.points[0].point, pose.p * 0.5);
+            assert_eq!(m.points[0].separation, 0.);
+        }
+    }
+}

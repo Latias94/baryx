@@ -5,7 +5,7 @@
 //! Empty BVH lanes encode zero bounds and EMPTY_SLOT. All filters are open.
 //! V2 optionally appends MATI with one little-endian u16 per original input triangle.
 //! Cooking without material IDs retains the byte-exact V1 representation.
-use crate::TriMesh3d;
+use crate::{BackFaceMode, TriMesh3d};
 use alloc::{vec, vec::Vec};
 use baryx_foundation::{
     BinaryLimitKind,
@@ -191,6 +191,10 @@ impl CookedMeshBlob {
     /// Checks header, lengths, directory, digest, geometry, adjacency and BLAS.
     pub fn verify_and_load(&self) -> Result<TriMesh3d, PhysicsError> {
         Self::load_bytes(&self.0)
+    }
+    /// Verifies a V1 or V2 mesh and applies a runtime policy that is not stored on disk.
+    pub fn load_with_back_face_mode(&self, mode: BackFaceMode) -> Result<TriMesh3d, PhysicsError> {
+        Ok(self.verify_and_load()?.with_back_face_mode(mode))
     }
     /// Reconstructs this mesh within explicit resource ceilings.
     pub fn verify_and_load_with_limits(
@@ -648,6 +652,26 @@ mod tests {
                 requested: 12,
             }
         );
+    }
+    #[test]
+    fn cooked_mesh_load_with_back_face_mode() {
+        let mesh = TriMesh3d::try_new(vec![Vec3::ZERO, Vec3::Z, Vec3::X], vec![[0, 1, 2]]).unwrap();
+        for mesh in [
+            mesh.clone(),
+            mesh.with_triangle_materials(vec![42]).unwrap(),
+        ] {
+            let blob = CookedMeshBlob::cook(&mesh);
+            let loaded = blob
+                .load_with_back_face_mode(BackFaceMode::IgnoreBackFaces)
+                .unwrap();
+            assert_eq!(loaded.back_face_mode(), BackFaceMode::IgnoreBackFaces);
+            assert_eq!(loaded.triangle_materials(), mesh.triangle_materials());
+            assert_eq!(CookedMeshBlob::cook(&loaded), blob);
+            assert_eq!(
+                blob.verify_and_load().unwrap().back_face_mode(),
+                BackFaceMode::CollideWithBackFaces
+            );
+        }
     }
     #[test]
     fn multi_node_blas_and_absent_halo_roundtrip() {

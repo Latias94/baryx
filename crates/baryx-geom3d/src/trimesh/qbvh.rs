@@ -51,6 +51,8 @@ impl Packet {
         let mut near = s.splat_f32(0.);
         let mut far = near;
         let mut scale = near;
+        let mut edge1 = near;
+        let mut edge2 = near;
         for k in 0..3 {
             let [a, v, c] = self.v.each_ref().map(|v| s.load_f32s(&v[k]));
             let low = s.splat_f32(xyz(b.min)[k]);
@@ -66,7 +68,16 @@ impl Packet {
                 let y = s.mul(n, s.sub(high, a));
                 near = s.add(near, s.min(x, y));
                 far = s.add(far, s.max(x, y));
-                scale = s.add(scale, s.max(s.abs(x), s.abs(y)));
+                // Rounded normals need not make both edge projections exactly zero.
+                // Enclose all three vertices, even on long, thin triangles.
+                let u = s.mul(n, s.sub(v, a));
+                let w = s.mul(n, s.sub(c, a));
+                edge1 = s.add(edge1, u);
+                edge2 = s.add(edge2, w);
+                scale = s.add(
+                    scale,
+                    s.max(s.max(s.abs(x), s.abs(y)), s.max(s.abs(u), s.abs(w))),
+                );
             }
         }
         if plane {
@@ -74,7 +85,10 @@ impl Packet {
                 s.splat_f32(1e-20),
                 s.mul(scale, s.splat_f32(32. * f32::EPSILON)),
             );
-            keep &= !s.bitmask(s.mask_or(s.cmp_gt(near, eps), s.cmp_lt(far, s.neg(eps))));
+            let zero = s.splat_f32(0.);
+            let lo = s.sub(s.min(zero, s.min(edge1, edge2)), eps);
+            let hi = s.add(s.max(zero, s.max(edge1, edge2)), eps);
+            keep &= !s.bitmask(s.mask_or(s.cmp_gt(near, hi), s.cmp_lt(far, lo)));
         }
         keep
     }
@@ -534,6 +548,34 @@ impl TriMesh3d {
 mod tests {
     use super::*;
     use alloc::vec;
+    #[test]
+    fn swept_aabb_plane_filter_retains_boundary_and_rejects_separated_slabs() {
+        let vertices = vec![Vec3::ZERO, Vec3::new(4., 4., 0.), Vec3::new(0., 0., 4.)];
+        let mesh = TriMesh3d::try_new(vertices.clone(), vec![[0, 1, 2]]).unwrap();
+        for mode in [
+            SimdMode::Scalar4,
+            SimdMode::Wide4,
+            #[cfg(target_arch = "x86_64")]
+            SimdMode::Avx2,
+        ] {
+            let count = |bounds| {
+                let mut hits = 0;
+                mesh.visit_packets(bounds, mode, true, None, |_| hits += 1);
+                hits
+            };
+            for &p in &vertices {
+                assert_eq!(count(Aabb3::new(p, p)), 1);
+            }
+            assert_eq!(
+                count(Aabb3::new(Vec3::new(1., 2., 0.), Vec3::new(2., 3., 1.))),
+                1
+            );
+            assert_eq!(
+                count(Aabb3::new(Vec3::new(1., 2.01, 0.), Vec3::new(2., 3., 1.))),
+                0
+            );
+        }
+    }
     #[test]
     fn packed_visits_are_legacy_subsequences_even_on_flat_and_extreme_axes() {
         for scale in [1e-14, 1., 1e16, 1e32] {

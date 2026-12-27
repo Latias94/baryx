@@ -1,6 +1,6 @@
 //! Convex polygon SAT, Sutherland-Hodgman clipping, and polygon-vs-primitive manifolds.
 
-use baryx_foundation::math::{Transform2, Vec2, abs_f32, clamp_f32, max_f32, min_f32, sqrt_f32};
+use baryx_foundation::math::{Transform2, Vec2, clamp_f32, max_f32, min_f32, sqrt_f32};
 
 use crate::shape::{Capsule2d, Circle2d, ConvexPolygon2d, Segment2d};
 
@@ -162,13 +162,8 @@ pub(super) fn clip_segment_to_line(
         out[count] = input[1];
         count += 1;
     }
-    if (d0 > SIDE_CLIP_TOL) != (d1 > SIDE_CLIP_TOL) && count < 2 {
-        let denom = d0 - d1;
-        let t = if abs_f32(denom) > 1.0e-20 {
-            clamp_f32(d0 / denom, 0.0, 1.0)
-        } else {
-            0.5
-        };
+    if (d0 < 0.0 && d1 > SIDE_CLIP_TOL) || (d1 < 0.0 && d0 > SIDE_CLIP_TOL) {
+        let t = d0 / (d0 - d1);
         let v = input[0].v + (input[1].v - input[0].v) * t;
         let id = if d0 > SIDE_CLIP_TOL {
             input[0].id
@@ -179,6 +174,21 @@ pub(super) fn clip_segment_to_line(
         count += 1;
     }
     (out, count)
+}
+
+// Rounded intersections may still land exactly on the retained endpoint.
+fn add_clipped(m: &mut Manifold2d, point: super::ManifoldPoint2d) {
+    if m.point_count == 1 && m.points[0].point == point.point {
+        let old = m.points[0];
+        if point.separation < old.separation
+            || (point.separation == old.separation && point.feature_id < old.feature_id)
+        {
+            m.points[0] = point;
+        }
+    } else {
+        m.points[m.point_count as usize] = point;
+        m.point_count += 1;
+    }
 }
 
 pub(super) fn collide_polygons(
@@ -270,8 +280,7 @@ pub(super) fn collide_polygons(
             let p_inc = cv.v - ref_n * inc_poly.radius;
             let p_ref = cv.v - ref_n * (sep + inc_poly.radius);
             let fid = FeatureId::new(ref_face as u8, cv.id, false);
-            m.points[m.point_count as usize] = make_point(ref_tf, inc_tf, p_ref, p_inc, sep, fid);
-            m.point_count += 1;
+            add_clipped(&mut m, make_point(ref_tf, inc_tf, p_ref, p_inc, sep, fid));
         }
     }
 
@@ -510,9 +519,10 @@ pub(super) fn collide_polygon_capsule(
                 if sep <= speculative {
                     let pa = cv.v + normal_ab * poly.radius;
                     let pb = cv.v - ref_n_b * (sep + poly.radius);
-                    m.points[m.point_count as usize] =
-                        make_point(tf_a, tf_b, pa, pb, sep, FeatureId::new(cv.id, 3, false));
-                    m.point_count += 1;
+                    add_clipped(
+                        &mut m,
+                        make_point(tf_a, tf_b, pa, pb, sep, FeatureId::new(cv.id, 3, false)),
+                    );
                 }
             }
             if m.point_count > 0 {
@@ -552,15 +562,17 @@ pub(super) fn collide_polygon_capsule(
                 if sep <= speculative {
                     let pb = cv.v - ref_n * cap.radius;
                     let pa = cv.v - ref_n * (sep + cap.radius);
-                    m.points[m.point_count as usize] = make_point(
-                        tf_a,
-                        tf_b,
-                        pa,
-                        pb,
-                        sep,
-                        FeatureId::new(best_poly_face as u8, cv.id, false),
+                    add_clipped(
+                        &mut m,
+                        make_point(
+                            tf_a,
+                            tf_b,
+                            pa,
+                            pb,
+                            sep,
+                            FeatureId::new(best_poly_face as u8, cv.id, false),
+                        ),
                     );
-                    m.point_count += 1;
                 }
             }
             if m.point_count > 0 {

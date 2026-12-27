@@ -191,3 +191,43 @@ fn byte_shape_bond_and_nested_geometry_budgets_are_cumulative() {
         );
     }
 }
+
+#[test]
+fn fracture_blob_tiny_span_and_budget_diagnostics() {
+    let hull = ConvexHull3d::try_from_points(&[Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], 0.).unwrap();
+    let mut chunks = vec![CookedFractureChunk::default(); 2];
+    // The second hull extends toward negative Y and Z, leaving two tiny positive spans.
+    chunks[1].local_transform = Transform3 {
+        p: Vec3::new(1., 1e-25, 1e-25),
+        q: Quat {
+            x: 1.,
+            y: 0.,
+            z: 0.,
+            w: 0.,
+        },
+    };
+    let tiny = build_fracture_blob_from_hulls(vec![hull; 2], chunks, 0., 1., 0.).unwrap();
+    assert!(tiny.bonds().is_empty());
+    let mut bytes = blob().encode_bytes().unwrap();
+    let limit = bytes.len() + 2;
+    let mut budget = BinaryBudget::new(BinaryLimits {
+        max_total_bytes: limit,
+        ..Default::default()
+    });
+    budget.charge(BinaryLimitKind::TotalBytes, 7).unwrap();
+    assert_eq!(
+        CookedFractureBlob::decode_bytes_with_budget(&bytes, &mut budget).unwrap_err(),
+        PhysicsError::BinaryLimitExceeded {
+            kind: BinaryLimitKind::TotalBytes,
+            limit,
+            requested: 7 + bytes.len()
+        }
+    );
+    let normal = 24 + u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize + 3 * 29 + 20;
+    bytes[normal..normal + 4].copy_from_slice(&2f32.to_le_bytes());
+    reseal(&mut bytes);
+    assert_eq!(
+        CookedFractureBlob::decode_bytes(&bytes).unwrap_err(),
+        PhysicsError::BinaryMalformed
+    );
+}
