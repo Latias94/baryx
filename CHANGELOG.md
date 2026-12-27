@@ -4,6 +4,34 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.5.0]
+
+### Changed
+
+- **Breaking (`baryx-vehicle`, `baryx`)**: Bumped `VehicleController3d` rollback extension payload to schema version `2` to persist `VehicleFeedbackEvent3d` telemetry cleanly across snapshots and `BARYXWLD` frames (`3d_extensions` archives from `v0.4.0` that embed vehicle controllers must be re-encoded; all four core world `BARYXWLD` v1 golden formats `2d`, `2d_f64`, `3d`, and `3d_f64` remain byte-compatible).
+- **Breaking (`baryx`)**: Unified `WorldRecorder2dF64::step_and_record` and `StreamingWorldRecorder2dF64::step_and_record` to accept `&mut [CommandBuffer2dF64]` alongside `WorldRecorder2d` and `WorldRecorder3d`/`3dF64`, and unified zero-allocation delta decoding via `decode_delta_2d_into` / `decode_delta_3d_into` and `DeltaDecoder3dCore::apply_delta_with_checkpoint_into`.
+- **Phase H2 & H3 3D throughput (`baryx-core`, `baryx-geom3d`, `baryx-3d`)**: Eliminated the rotating-mesh CCD spike via C² sagitta `Motion::bounds()`, Box-TriMesh swept SAT/interval CCD, stack-safe clipping, 64-segment rotating sweeps, parallel non-bullet static CCD, batched BVH4 refits, localized 64-body `StaticContactGroup` solves, parallel `IslandGroup` spherical writeback, and oversubscription-aware `ResidentThreadPool` spin budgets while preserving 0-bit cross-ISA and 1–16 worker parity (idle-CPU Windows x64 Intel i7-11700 AVX2 Release vs `v0.4.0`: `3D-MeshDrop-4k` 8T `p99` `4,084.4 -> 9.71 ms` / 421× and `mean` `545.9 -> 5.32 ms` / 102.7×, 1T `p99` `4,762.5 -> 46.25 ms` and `mean` `773.9 -> 24.98 ms`; `3D-ManyIslands-4k` 8T `2.04 -> 1.42 ms` / -30.4%; `3D-OneIsland-4k` 8T `2.47 -> 1.66 ms` / -32.9%; `3D-JointGrid-10k` 8T `4.94 -> 4.12 ms` / -16.5%; `3D-Pyramid-5k` 1T/8T `13.36 / 3.48 -> 11.39 / 3.34 ms`; `B3` sleeping `5k -> 50k` flat `O(1)` at `0.167 -> 0.165 ms` with 0 cold scans; Full extensions `16/16 PASS` with `E2` 24 vehicles `3.77 ms`, `E4` 900-particle cloth `1.11 ms`, `E6` cloth-rigid `0.86 ms`, and `E11` anime hair+skirt `2.47 ms` at 0 steady-state allocations).
+- **Decoupled `verim` dependency (`Cargo.toml`)**: Updated the workspace dependency on `verim` to `0.4.1` on its independent release track (`verim-v0.4.1`).
+
+### Added
+
+- **Open-world cell streaming, batch TLAS & local sensor queries (`baryx-3d`)**: Added off-thread validated `PreparedPhysicsCell3d`, atomic `commit_prepared_cell` / `unload_cell`, `StreamingBudget3d`, `StreamingMemoryStats3d`, batched TLAS rebuilds (`<= 1`/step across 64 chunk replacements), reverse awake queries via `chunk_dirty_bounds`, and `O(local)` sensor BVH queries eliminating `O(N_sleeping)` scans.
+- **Per-triangle mesh materials, CoW material table & rich contact hooks (`baryx-geom3d`, `baryx-3d`, `baryx-vehicle`)**: Added per-triangle `TriMesh3d` materials with `CookedMeshBlob` V2 `MATI` persistence (V1 backward compatible), world CoW `PhysicsMaterial3d` registry, full 3D `SurfaceMotion3d`, per-contact `ContactMassScale3d`, `disabled_points` bitmask, `ContactResponseMode::Sensor` (including CCD sensor events), and automatic vehicle tire material lookup from hit triangles.
+- **Deterministic fracture graphs, debris pooling & cooked fracture blobs (`baryx-3d`, `baryx-vhacd`)**: Added zero-allocation `ExplosionScratch3d` and local damage samples, spare-ID compound child detachment and momentum-preserving `split_compound_with_spares`, rollback-safe connectivity fracture graphs, fixed-capacity LRU/LOD `DebrisPool3d`, and BLAKE3-authenticated `BARYXFRC` `CookedFractureBlob`.
+- **Priority physics areas & analytical obstacle-wrapping cable winches (`baryx-3d`)**: Added priority-blended `PhysicsAreaSystem3d` force/gravity/damping/buoyancy volumes and analytical inextensible obstacle-wrapping `Cable3d` winches with rollback and deterministic digests.
+- **3A gameplay & anime/VRM soft-body runtime (`baryx-character`, `baryx-ragdoll`, `baryx-vehicle`, `baryx-softbody`)**: Added `RootMotion2d`/`3d`, order-independent `PeerBatch2d`/`3d`, and 3D `TaperedCylinder` character support; `PoseMixer3d` and `GetUpTransition3d` ragdoll animation blending; `VehicleSurfaceTable3d`, `VehicleFeedbackEvent3d`, and `AirControl3d`; and uncapped soft-body skinning (`>4,096` vertices), `SkinTargetLayout3d`, substep-swept local sphere/capsule/tapered-capsule CCD, `SkeletonBinding3d` + `VrmSpringBoneParams3d`, `O(1)` `vertex_to_skinned`, and 16-byte-aligned `bytemuck::Pod` `RenderVertex3d`/`SkinMatrix3d` dirty-page GPU readback.
+- **2D/3D API & runtime symmetry (`baryx-2d`, `baryx-3d`, `baryx-character`, `baryx-foundation`, `baryx`, `ci`)**: Added `CoreCheckpoint2d`, 2D shape mutators, `BodyMoveRecord2d::woke_up` persistence, 2D character pivot-arc `follow_rotation`, `WorldReplayer3dCore::restore_frame_with_stepper`, 2D/3D BVH parity, `DebugDraw3d`/`LiveInspector` v0.5 & FFI layout locks, runtime `tests/parity_2d_3d.rs` suite, and a mechanical 2D/3D symmetry & macro-arity gate in `ci/check_boundaries.py`.
+- **Redesigned website, WebGL Z-buffer 3D renderer, 18 WASM scenes & Ecosystem page (`website`, `README`)**: Upgraded the interactive Playground to a hardware WebGL Z-buffer renderer (fixing chassis floor bleed-through and character stair clipping), removed the legacy procedural hair mesh in favor of pure VRM, expanded the Playground to 18 interactive scenes, launched the Ecosystem page (`verim`, `reelback`, `krisix`, `prepose`, `afterpose`, `fret`, `nara`), and refreshed outcome-first documentation slogans.
+
+### Fixed
+
+- **Anime hair cone accuracy & soft-body edge cases (`baryx-softbody`)**: Fixed `E11 Full` Cosserat hair cone limit enforcement (`0.03978 rad -> 0.000000149 rad` with 0 penetrations and 0 steady-state allocations), preserved manual collar pins across skeleton binding restores and mode switches, and dropped phantom limb-velocity transfers when swept local colliders clear before contact.
+- **Solver, rollback, recording & WebSocket hardening (`baryx-2d`, `baryx-3d`, `baryx-character`, `baryx-vehicle`, `baryx-ragdoll`, `baryx`)**: Fixed 2D `World2dF64` sync/trial previous-pose rollback, per-contact/joint `last_h` mixed-`dt` binary persistence (`HST2` optional section), 2D CCD manifold binary synthesis, 3D 6-DOF Jacobian normalization, contact mass scale isolation, core-only transaction isolation from extension capture, ground-relative motorcycle balance, per-bank tracked checks, atomic 2D/3D character proxy synchronization, and RFC 6455 WebSocket Close/frame validation in `LiveInspectorServer`.
+
+### Verification
+
+- **Full 13-stage release gate matrix**: Verified **2,279/2,279** passing workspace tests (`nextest --workspace --all-features`), **56/56** doc tests across all 13 crates, `RUSTDOCFLAGS="-D warnings"` 0 warnings, **46/46** `verim --release` contract tests, **7/7** `wasm32-unknown-unknown --no-default-features` crates, **22/22** examples, **49/49** `tools/solver-lab` tests, **21/21** `bench` gates (including **16/16** Full `E1–E15`/`V1` with 0 steady-state allocations on all runtime cases), **31/31** `website/wasm-demo` tests + **52/52** doc snippet tests + **18** WASM scenes, and **97/97** Miri UB-clean tests (`63 baryx-core` + `34 verim`).
+
 ## [0.4.0]
 
 ### Changed
@@ -141,7 +169,8 @@ Initial `0.1.0` release of the 11-crate Baryx physics workspace (`baryx`, `baryx
 - **0.x SemVer maturity**: Public APIs across the `0.1` workspace are ready for real engine integration, while minor ergonomic refinements remain possible before `1.0`.
 - **Planned `0.2` performance targets**: Large 3D joint networks (`3D-JointGrid-10k`, `3D-OneIsland-4k`, `3D-ManyIslands-4k`) do not yet match the 8-wide SIMD joint path shipped in `baryx-2d`, and dense mesh drop / raycast throughput (`3D-MeshDrop-4k`, `3D-RayMesh-128k`) leaves room for optimization.
 
-[Unreleased]: https://github.com/Latias94/baryx/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Latias94/baryx/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/Latias94/baryx/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Latias94/baryx/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Latias94/baryx/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Latias94/baryx/compare/v0.1.0...v0.2.0

@@ -6,6 +6,16 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.4.1]
+
+### Added
+
+- **2D/3D math parity helpers**: Added `DVec2::X`, `DVec2::Y`, and unified `DVec2` vector algebra via the shared vector macro; added `Rot2::to_radians`, `dot`, `normalize_or_zero_eps`, `normalize_or_identity_eps`, `nlerp`, `slerp`, and `integrate_angular_velocity`; added `Mat2::from_rot2`, `transpose`, and `solve_or_zero` (with `f64` determinant scaling); added `SymMat2::ZERO`, `from_diagonal`, and `Add`; and added overflow-safe `Aabb2::center`.
+
+### Fixed
+
+- **Large-coordinate `Aabb3::center` overflow**: Computed `Aabb3::center` as `self.min * 0.5 + self.max * 0.5` so finite large-coordinate bounds cannot overflow to `±inf` during midpoint evaluation.
+
 ## [0.4.0]
 
 ### Changed
@@ -52,7 +62,8 @@ Initial standalone release of `verim` (`#![no_std]`, zero mandatory dependencies
 - **5-backend bit-exact `Simd` abstraction**: Added `Scalar4`, `Sse2`, `Avx2` (8-wide), `Neon`, and `Wasm128` backends with zero FMA, exact IEEE `div`/`sqrt`, canonical `min`/`max`, software subnormal flush at `1e-20`, transcendental kernels (`sin_cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `exp2`, `ln`, `log2`, `powf`), `DeterministicFpGuard`, and `parity_digest`.
 - **Network quantization**: Added smallest-three quaternion packing (`pack_quat_smallest_three_u32` / `u64`), bounded uniform grids (`quantize_u16`, `quantize_u32`, `quantize_unit_i16`), and `pack_vec3_u16`.
 
-[Unreleased]: https://github.com/Latias94/baryx/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Latias94/baryx/compare/verim-v0.4.1...HEAD
+[0.4.1]: https://github.com/Latias94/baryx/compare/v0.4.0...verim-v0.4.1
 [0.4.0]: https://github.com/Latias94/baryx/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Latias94/baryx/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Latias94/baryx/compare/v0.1.0...v0.2.0
