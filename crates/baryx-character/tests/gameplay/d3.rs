@@ -503,7 +503,7 @@ fn feet_anchored_shape_swap_respects_headroom() {
 
 fn exact_digest(world: &World3d, controller: &CharacterVirtual3d) -> ([u8; 32], [u8; 32]) {
     let mut hasher = CanonicalHasher::new("character.3d.replay");
-    WorldExtension::encode_deterministic(controller, &mut hasher);
+    baryx_core::RollbackParticipant::encode_deterministic(controller, &mut hasher);
     (
         world.state_digest(DigestMode::ExactInternal).unwrap(),
         hasher.finalize(),
@@ -548,13 +548,11 @@ fn replay_motion(simd_mode: SimdMode) -> Vec<([u8; 32], [u8; 32])> {
     let mut commands = CommandBuffer3d::new(0, 0, 1);
     walk(&mut controller, &world, DT, Vec3::ZERO, &mut commands);
     assert_eq!(controller.ground_body(), Some(floor));
-    world
-        .register_extension(Box::new(controller.clone()))
-        .unwrap();
+
     let mut snapshot = World3dSnapshot::default();
     world.capture_snapshot(&mut snapshot);
     let mut controller_bytes = Vec::new();
-    WorldExtension::capture_tier1(&controller, &mut controller_bytes);
+    baryx_core::RollbackParticipant::capture_state(&controller, &mut controller_bytes);
     let run = |world: &mut World3d,
                controller: &mut CharacterVirtual3d,
                commands: &mut CommandBuffer3d| {
@@ -584,13 +582,13 @@ fn replay_motion(simd_mode: SimdMode) -> Vec<([u8; 32], [u8; 32])> {
     };
     let expected = run(&mut world, &mut controller, &mut commands);
     world.restore_snapshot(&snapshot).unwrap();
-    WorldExtension::restore_tier1(&mut controller, &controller_bytes).unwrap();
+    baryx_core::RollbackParticipant::restore_state(&mut controller, &controller_bytes).unwrap();
     assert_eq!(run(&mut world, &mut controller, &mut commands), expected);
     controller.restore_state(&controller_bytes).unwrap();
     let position = controller.position();
     let support = controller.ground_position();
     let shift = Vec3::new(16., 1., -4.);
-    controller.on_shift_origin_3d(shift.to_dvec3()).unwrap();
+    controller.shift_origin(shift).unwrap();
     assert_eq!(controller.position(), position - shift);
     assert_eq!(controller.ground_position(), support - shift);
     expected
@@ -624,7 +622,7 @@ fn f64_controller_retains_sub_ulp_locomotion_at_fifty_kilometers() {
 }
 
 #[test]
-fn registered_character3d_auto_rollback_shift_and_binary_roundtrip() {
+fn participant_character3d_rollback_shift_and_binary_roundtrip() {
     let mut world = World3d::new();
     let floor_id = floor(&mut world);
     let target = world
@@ -633,18 +631,9 @@ fn registered_character3d_auto_rollback_shift_and_binary_roundtrip() {
     world
         .attach_shape(target, ShapeDesc3d::new(cuboid(Vec3::splat(0.25))))
         .unwrap();
-    let mut player = CharacterVirtual3d::register(
-        &mut world,
-        42,
-        CharacterSettings3d::default(),
-        Vec3::Y * 0.82,
-    )
-    .unwrap();
-    // Duplicate extension IDs must be rejected without mutating the world.
-    assert!(
-        CharacterVirtual3d::register(&mut world, 42, CharacterSettings3d::default(), Vec3::ZERO)
-            .is_err()
-    );
+    let mut player =
+        CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::Y * 0.82).unwrap();
+
     let crouch_shape = cuboid(Vec3::new(0.3, 0.35, 0.3));
     let standing = player.shape_id();
     let crouched = player.register_shape(crouch_shape.clone()).unwrap();
@@ -656,6 +645,8 @@ fn registered_character3d_auto_rollback_shift_and_binary_roundtrip() {
 
     let mut snapshot = World3dSnapshot::default();
     world.capture_snapshot(&mut snapshot);
+    let mut checkpoint = Vec::new();
+    player.capture_state(&mut checkpoint);
     let mut binary = Vec::new();
     world.encode_binary_state(&mut binary).unwrap();
     let saved_pos = player.position();
@@ -693,8 +684,8 @@ fn registered_character3d_auto_rollback_shift_and_binary_roundtrip() {
     assert_ne!(player.position(), saved_pos);
     assert_eq!(player.shape_id(), crouched);
 
-    // 1. Snapshot restore updates the live handle automatically without manual restore_state.
     world.restore_snapshot(&snapshot).unwrap();
+    player.restore_state(&checkpoint).unwrap();
     assert_eq!(player.position(), saved_pos);
     assert_eq!(player.ground_position(), saved_support);
     assert_eq!(player.ground_body(), Some(floor_id));
@@ -705,10 +696,11 @@ fn registered_character3d_auto_rollback_shift_and_binary_roundtrip() {
     );
     assert_eq!(run(&mut world, &mut player, &mut commands), expected);
 
-    // 2. Origin shift on the world automatically shifts the live handle and its support.
     world.restore_snapshot(&snapshot).unwrap();
+    player.restore_state(&checkpoint).unwrap();
     let shift = Vec3::new(16., 1., -4.);
     world.shift_origin(shift).unwrap();
+    player.shift_origin(shift).unwrap();
     assert_eq!(player.position(), saved_pos - shift);
     assert_eq!(player.ground_position(), saved_support - shift);
     world.sync_queries().unwrap();
@@ -716,8 +708,8 @@ fn registered_character3d_auto_rollback_shift_and_binary_roundtrip() {
     walk(&mut player, &world, DT, Vec3::X * 2., &mut commands);
     assert!(player.position().x > (saved_pos - shift).x);
 
-    // 3. BARYXWLD binary state round-trip updates both in-place and fresh worlds with live handles.
     world.decode_binary_state(&binary).unwrap();
+    player.restore_state(&checkpoint).unwrap();
     assert_eq!(player.position(), saved_pos);
     assert_eq!(player.ground_body(), Some(floor_id));
     assert_eq!(
@@ -727,16 +719,12 @@ fn registered_character3d_auto_rollback_shift_and_binary_roundtrip() {
     assert_eq!(run(&mut world, &mut player, &mut commands), expected);
 
     let mut fresh_world = World3d::new();
-    let mut fresh_player = CharacterVirtual3d::register(
-        &mut fresh_world,
-        42,
-        CharacterSettings3d::default(),
-        Vec3::ZERO,
-    )
-    .unwrap();
+    let mut fresh_player =
+        CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::ZERO).unwrap();
     let fresh_crouched = fresh_player.register_shape(crouch_shape).unwrap();
     assert_eq!(fresh_crouched, crouched);
     fresh_world.decode_binary_state(&binary).unwrap();
+    fresh_player.restore_state(&checkpoint).unwrap();
     assert_eq!(fresh_player.position(), saved_pos);
     assert_eq!(fresh_player.ground_body(), Some(floor_id));
     assert_eq!(
@@ -751,7 +739,7 @@ fn registered_character3d_auto_rollback_shift_and_binary_roundtrip() {
 
 #[cfg(feature = "f64-world")]
 #[test]
-fn registered_character3d_f64_auto_rollback_shift_and_binary_roundtrip() {
+fn participant_character3d_f64_rollback_shift_and_binary_roundtrip() {
     use baryx_3d::World3dF64Snapshot;
     use baryx_character::CharacterVirtual3dF64;
 
@@ -766,9 +754,7 @@ fn registered_character3d_f64_auto_rollback_shift_and_binary_roundtrip() {
         .attach_shape(floor_id, ShapeDesc3d::new(cuboid(Vec3::new(6., 0.25, 6.))))
         .unwrap();
     let start = origin.offset(Vec3::Y * 0.82);
-    let mut player =
-        CharacterVirtual3dF64::register(&mut world, 77, CharacterSettings3d::default(), start)
-            .unwrap();
+    let mut player = CharacterVirtual3dF64::new(CharacterSettings3d::default(), start).unwrap();
     world.sync_queries().unwrap();
 
     let mut commands = CommandBuffer3d::default();
@@ -786,6 +772,8 @@ fn registered_character3d_f64_auto_rollback_shift_and_binary_roundtrip() {
 
     let mut snap = World3dF64Snapshot::default();
     world.capture_snapshot(&mut snap);
+    let mut checkpoint = Vec::new();
+    player.capture_state(&mut checkpoint);
     let mut binary = Vec::new();
     world.encode_binary_state(&mut binary).unwrap();
     let saved_pos = player.position();
@@ -807,19 +795,19 @@ fn registered_character3d_f64_auto_rollback_shift_and_binary_roundtrip() {
     let advanced_pos = player.position();
     assert!(advanced_pos.x > saved_pos.x + 0.1);
 
-    // Snapshot restore updates the f64 handle automatically.
     world.restore_snapshot(&snap).unwrap();
+    player.restore_state(&checkpoint).unwrap();
     assert_eq!(player.position(), saved_pos);
     assert_eq!(player.ground_position(), saved_support);
 
-    // World origin shift rebases the f64 handle and support automatically.
     let delta = DVec3::new(1_000., -500., 250.);
     world.shift_origin(delta).unwrap();
+    player.shift_origin(delta).unwrap();
     assert_eq!(player.position(), saved_pos - delta);
     assert_eq!(player.ground_position(), saved_support - delta);
 
-    // Binary state decode restores the live handle back to the 50 km coordinates.
     world.decode_binary_state(&binary).unwrap();
+    player.restore_state(&checkpoint).unwrap();
     assert_eq!(player.position(), saved_pos);
     assert_eq!(player.ground_body(), Some(floor_id));
     for _ in 0..8 {

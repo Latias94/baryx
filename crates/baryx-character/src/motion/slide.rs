@@ -43,6 +43,7 @@ pub(super) fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
             return Ok((position, last_velocity, exceeded));
         }
         let elapsed = 1. - remaining / travel.dt;
+        scene.set_peer_interval(travel.dt - remaining, remaining);
         // Re-query contacts after moving so passed doorway corners drop out and newly
         // encountered curved segments / moving obstacles enter cleanly (P1-1).
         if outer > 0 {
@@ -196,6 +197,7 @@ pub(super) fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
         // steep-slope overrides survive the first projection.
         let mut listener_override: Option<V> = None;
         if !scratch.constraints.planes.is_empty() {
+            scratch.crushed |= scratch.constraints.pinched();
             let pre_solve = wish;
             let mut solved_touching = solve_slide(
                 &mut scratch.constraints,
@@ -279,11 +281,14 @@ pub(super) fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
                 }
                 v
             };
-            if remaining <= cfg.min_time || (velocity == V::ZERO && travel.carrier.is_none()) {
+            if remaining <= cfg.min_time
+                || (velocity == V::ZERO && travel.carrier.is_none() && scene.peer_duration() == 0.)
+            {
                 return Ok((position, velocity, exceeded));
             }
             let displacement = velocity * remaining;
             let rotation = scene.rotation();
+            scene.set_peer_interval(travel.dt - remaining, remaining);
             let ordinary = blocking(
                 scene,
                 listener,
@@ -343,7 +348,9 @@ pub(super) fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
                 return Ok((position.shifted(displacement), velocity, exceeded));
             };
 
-            let safe = if in_carrier_frame {
+            let safe = if hit.contact.peer.is_some() {
+                safe_fraction(cfg, hit, relative - hit.contact.velocity * remaining)
+            } else if in_carrier_frame {
                 safe_fraction(cfg, hit, relative)
             } else {
                 safe_fraction_refined(
@@ -422,6 +429,7 @@ pub(super) fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
                 cfg.constraints,
                 Some(velocity),
             );
+            scratch.crushed |= scratch.constraints.pinched();
             let solved_next = solve_slide(
                 &mut scratch.constraints,
                 &mut scratch.uphill,
@@ -527,10 +535,11 @@ pub(super) fn blocking<V: Vector, P: Position<V>, S: Scene<V, P>>(
     dt: Option<f32>,
     mut include: impl FnMut(Hit<V, P>) -> bool,
 ) -> Result<Option<Hit<V, P>>> {
-    if displacement == V::ZERO {
+    let duration = scene.peer_duration();
+    if displacement == V::ZERO && duration == 0. {
         return Ok(None);
     }
-    let epsilon = displacement.length() * 1e-5;
+
     scene.cast(
         position,
         rotation,
@@ -540,10 +549,15 @@ pub(super) fn blocking<V: Vector, P: Position<V>, S: Scene<V, P>>(
         dt,
         listener,
         |hit| {
+            let relative = if hit.contact.peer.is_some() {
+                displacement - hit.contact.velocity * duration
+            } else {
+                displacement
+            };
             !hit.contact.is_sensor
                 && !ignored.contains(&hit.key())
                 && include(hit)
-                && displacement.dot(hit.normal()) < -epsilon
+                && relative.dot(hit.normal()) < -relative.length() * 1e-5
         },
     )
 }

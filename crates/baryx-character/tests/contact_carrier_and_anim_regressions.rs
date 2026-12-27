@@ -190,7 +190,7 @@ fn root_translation_stops_on_peer_and_slides() {
     );
 }
 #[test]
-fn failed_solve_after_stance_restores_registered_state_and_contacts() {
+fn failed_solve_after_stance_restores_participant_state_and_contacts() {
     struct FailOnWall(BodyId, bool);
     impl CharacterContactListener<Vec3> for FailOnWall {
         fn adjust_body_velocity(&mut self, contact: &CharacterContact3d, v: &mut Vec3) {
@@ -211,8 +211,7 @@ fn failed_solve_after_stance_restores_registered_state_and_contacts() {
         BodyDesc3d::static_at(Vec3::X * 1.5),
         Vec3::new(0.1, 2., 2.),
     );
-    let mut player =
-        CharacterVirtual3d::register(&mut world, 12, Default::default(), Vec3::Y * 0.82).unwrap();
+    let mut player = CharacterVirtual3d::new(Default::default(), Vec3::Y * 0.82).unwrap();
     let stance = player.register_shape(sphere(0.25)).unwrap();
     let view = world.sync_queries().unwrap();
     player.refresh_contacts(&view).unwrap();

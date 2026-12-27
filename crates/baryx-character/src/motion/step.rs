@@ -31,6 +31,7 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
 ) -> Result<Runtime<V, P>> {
     finite(dt.is_finite() && gravity.finite() && (gravity * dt).finite())?;
     check((1e-8..=1e3).contains(&dt))?;
+    scratch.crushed = false;
     scratch.impacts.clear();
     scratch.pushes.clear();
     scratch.ignored_contacts.clear();
@@ -229,6 +230,7 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
         scratch,
         active,
     )?;
+    scene.set_peer_interval(dt, 0.);
     max_hits_exceeded |= slide_exceeded;
     state.position = position;
     state.velocity = solved;
@@ -424,6 +426,7 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
     }
 
     state.max_hits_exceeded = max_hits_exceeded;
+    state.crushed = scratch.crushed;
     active.canonicalize();
     finite(
         state.position.finite()
@@ -475,6 +478,7 @@ fn recover<V: Vector, P: Position<V>, S: Scene<V, P>>(
         if scratch.constraints.planes.is_empty() {
             break;
         }
+        scratch.crushed |= scratch.constraints.pinched();
         let correction = scratch.constraints.solve(V::ZERO);
         let distance = correction.length();
         if distance == 0. || !distance.is_finite() {

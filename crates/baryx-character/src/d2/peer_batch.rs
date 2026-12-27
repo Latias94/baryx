@@ -86,7 +86,7 @@ macro_rules! push_controller {
                 Ok(self.as_peer(self.peer_id().ok_or(PhysicsError::InvalidParameter)?))
             }
             fn validate_delta(&self, delta: Vec2) -> Result {
-                let state = self.live_state().0;
+                let state = self.state;
                 let v = state.velocity + delta;
                 finite(v.is_finite() && (v + state.carry()).is_finite())
             }

@@ -443,7 +443,7 @@ fn filters_and_world_precision_rebases_are_part_of_rollback() {
     let mut player = CharacterVirtual3d::new(Default::default(), start).unwrap();
     assert_eq!(player.shift_origin(-start), Err(PhysicsError::NonFinite));
     assert_eq!(
-        player.on_shift_origin_3d((-start).to_dvec3()),
+        baryx_core::RollbackParticipant::shift_origin(&mut player, -start),
         Err(PhysicsError::NonFinite)
     );
     assert_eq!(player.position(), start);

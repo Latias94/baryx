@@ -3,6 +3,10 @@ use crate::state::{Tuning, Vector};
 use alloc::vec::Vec;
 use baryx_foundation::math::{max_f32, min_f32};
 
+// At cos(theta) = -0.9, equal closing speeds are amplified by sqrt(20)
+// along the bisector. Treat narrower wedges as opposing constraints.
+const OPPOSING_DOT: f32 = -0.9;
+
 #[derive(Clone, Copy)]
 struct Constraint<V> {
     normal: V,
@@ -99,16 +103,8 @@ impl<V: Vector> Constraints<V> {
         if self.planes.is_empty() {
             return wish.clean();
         }
-        // Reject directly opposing infeasible constraint pairs (e.g. closing corridor crush)
-        // before `V::solve` can blow up on a near-parallel wedge intersection (P0-2).
-        for i in 0..self.entries.len() {
-            for j in (i + 1)..self.entries.len() {
-                if self.entries[i].normal.dot(self.entries[j].normal) < -0.95
-                    && self.entries[i].offset + self.entries[j].offset > 1e-4
-                {
-                    return self.solve_infeasible_fallback(wish);
-                }
-            }
+        if self.has_closing_pair(OPPOSING_DOT) {
+            return self.solve_infeasible_fallback(wish);
         }
         let exact = V::solve(&self.planes, wish);
         // Near a cone apex the exact solution can round to a tiny infeasible vector.
@@ -123,6 +119,20 @@ impl<V: Vector> Constraints<V> {
         self.solve_infeasible_fallback(wish)
     }
 
+    fn has_closing_pair(&self, dot_limit: f32) -> bool {
+        self.entries.iter().enumerate().any(|(i, a)| {
+            self.entries[i + 1..]
+                .iter()
+                .any(|b| a.offset + b.offset > 1e-5 && a.normal.dot(b.normal) <= dot_limit)
+        })
+    }
+
+    // A narrow but open wedge can still slide out. Only a closed interval
+    // along the same axis is a pinch, including overlapping stationary slabs.
+    pub(super) fn pinched(&self) -> bool {
+        self.has_closing_pair(-0.99999)
+    }
+
     fn is_feasible(&self, velocity: V, wish: V) -> bool {
         let wish_len = wish.length();
         let mut max_offset = 0.0_f32;
@@ -132,7 +142,9 @@ impl<V: Vector> Constraints<V> {
                 max_offset = a;
             }
         }
-        let bound = max_f32(wish_len, max_offset) * 8.0 + 16.0;
+        // A nearly singular three-plane intersection need not contain an
+        // opposing pair. Limit amplification relative to the actual input scale.
+        let bound = wish_len + 4.5 * max_offset + 1e-5;
         let speed = velocity.length();
         if speed > bound {
             return false;
@@ -159,14 +171,18 @@ impl<V: Vector> Constraints<V> {
         // opposing static slab faces) so Gauss-Seidel converges to their midpoint instead of ping-ponging.
         for i in 0..count {
             for j in (i + 1)..count {
-                if local[i].priority == local[j].priority
-                    && local[i].normal.dot(local[j].normal) < -0.95
-                {
+                if local[i].normal.dot(local[j].normal) <= OPPOSING_DOT {
                     let sum = local[i].offset + local[j].offset;
                     if sum > 0. {
-                        let half = sum * 0.5;
-                        local[i].offset -= half;
-                        local[j].offset -= half;
+                        // Preserve the higher priority surface. Split the correction
+                        // evenly for equal priorities to avoid alternating winners.
+                        let share = match local[i].priority.cmp(&local[j].priority) {
+                            core::cmp::Ordering::Less => sum,
+                            core::cmp::Ordering::Greater => 0.,
+                            core::cmp::Ordering::Equal => sum * 0.5,
+                        };
+                        local[i].offset -= share;
+                        local[j].offset -= sum - share;
                     }
                 }
             }
@@ -186,7 +202,7 @@ impl<V: Vector> Constraints<V> {
         // Remove only inward travel, preserving the free tangent of a crushed corridor.
         for (i, a) in local[..count].iter().enumerate() {
             for b in &local[i + 1..count] {
-                if a.normal.dot(b.normal) < -0.95 {
+                if a.normal.dot(b.normal) <= OPPOSING_DOT {
                     let sum = a.normal + b.normal;
                     if sum.length_squared() < 1e-8 {
                         continue;
@@ -212,6 +228,18 @@ impl<V: Vector> Constraints<V> {
             if !changed {
                 break;
             }
+        }
+        // Stop a cycling active set at a closed apex. Project onto the
+        // homogeneous cone so unconstrained tangential motion survives.
+        if local[..count]
+            .iter()
+            .any(|c| c.normal.dot(v) < c.offset - 1e-4)
+        {
+            let mut cone = [V::plane(V::ZERO, 0.); 16];
+            for (dst, c) in cone.iter_mut().zip(&local[..count]) {
+                *dst = V::plane(c.normal, 0.);
+            }
+            v = V::solve(&cone[..count], wish);
         }
         if v.finite() { v.clean() } else { V::ZERO }
     }
@@ -296,4 +324,25 @@ pub(super) fn solve_slide<V: Vector>(
         v = next;
     }
     v
+}
+
+#[cfg(all(test, feature = "3d"))]
+#[test]
+fn three_closing_planes_do_not_amplify_small_axial_components() {
+    use baryx_foundation::math::Vec3;
+    // An almost flat tripod. No pair is opposed, but resolving all three
+    // offsets exactly would launch the character along Z at 8 m/s.
+    let mut constraints = Constraints::default();
+    for normal in [
+        Vec3::new(1., 0., 0.125),
+        Vec3::new(-0.5, 0.866_025_4, 0.125),
+        Vec3::new(-0.5, -0.866_025_4, 0.125),
+    ] {
+        constraints.add(normal.normalize_or_zero(), 1., 1, 8, None);
+    }
+    let mut v = Vec3::ZERO;
+    for _ in 0..32 {
+        v = constraints.solve(v);
+        assert_eq!(v, Vec3::ZERO);
+    }
 }

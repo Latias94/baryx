@@ -414,3 +414,50 @@ fn filter_enhanced_internal_edges_preserves_walls_curbs_gaps_and_handles_over_25
     // face_b has higher dot with edge_ab (0.995 vs 0.968) and matches edge_ab's plane.
     assert!((e1.contact.normal.x - face_b.contact.surface_normal.x).abs() < 1e-4);
 }
+
+#[test]
+fn downhill_tile_welds_backward_edge_but_preserves_outside_corner() {
+    // Flat tile A ends at x=0. Tile B descends at 15 degrees to the right.
+    let flat = make_hit_2d(1, 0, Vec2::new(-0.04, 0.), Vec2::Y, Vec2::Y, 0.01);
+    let downhill = Vec2::new(0.258_819_04, 0.965_925_8);
+    // At the far side of an outside drop, the contact normal points away
+    // from the supporting patch. Keep that normal, including on a bevel.
+    for (x, surface, expected) in [
+        (-0.6, downhill, Vec2::Y),
+        (0.6, downhill, Vec2::new(0.6, 0.8)),
+        (0.6, Vec2::X, Vec2::new(0.6, 0.8)),
+    ] {
+        let edge = make_hit_2d(2, 0, Vec2::ZERO, Vec2::new(x, 0.8), surface, 0.01);
+        let mut hits = [edge, flat];
+        filter_enhanced_internal_edges(
+            test_tuning_2d(),
+            0.3,
+            Some(Vec2::X),
+            &mut hits,
+            &mut Vec::new(),
+        );
+        let result = hits.iter().find(|h| h.key() == edge.key()).unwrap();
+        assert_eq!(result.contact.normal, expected);
+        if x > 0. {
+            assert_eq!(result.contact.surface_normal, edge.contact.surface_normal);
+        }
+    }
+}
+
+#[test]
+fn closing_18_3_degree_wedge_and_third_plane_do_not_eject_or_jitter() {
+    let mut constraints = Constraints::default();
+    // The unguarded intersection requires >6 times the closing speed.
+    for sign in [-1., 1.] {
+        let n = Rot2::from_radians(sign * 9.15_f32.to_radians()).rotate(Vec2::Y * sign);
+        constraints.add(n, 1., 1, 8, None);
+    }
+    assert!(!constraints.pinched());
+    assert_eq!(constraints.solve(Vec2::ZERO), Vec2::ZERO);
+    constraints.add(Vec2::X, 0., 2, 8, None);
+    let mut v = Vec2::X;
+    for _ in 0..32 {
+        v = constraints.solve(v);
+        assert!(v.length() < 1e-5, "{v:?}");
+    }
+}

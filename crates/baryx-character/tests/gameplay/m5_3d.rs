@@ -1253,13 +1253,8 @@ fn cpr_p1_12_active_contacts_rollback_binary_and_simd_parity() {
 
         let mut settings = CharacterSettings3d::default();
         settings.filter.sensor_mode = SensorMode::Include;
-        let mut player = CharacterVirtual3d::register(
-            &mut world,
-            99,
-            settings.clone(),
-            Vec3::new(-0.31, 0.82, 0.0),
-        )
-        .unwrap();
+        let mut player =
+            CharacterVirtual3d::new(settings.clone(), Vec3::new(-0.31, 0.82, 0.0)).unwrap();
         let peer = CharacterVirtual3d::new(settings, Vec3::new(-0.31, 0.82, -0.62)).unwrap();
         world.sync_queries().unwrap();
 
@@ -1307,6 +1302,8 @@ fn cpr_p1_12_active_contacts_rollback_binary_and_simd_parity() {
         let saved_contacts: Vec<_> = player.active_contacts().to_vec();
         let mut snap = World3dSnapshot::default();
         world.capture_snapshot(&mut snap);
+        let mut checkpoint = Vec::new();
+        player.capture_state(&mut checkpoint);
         let mut binary = Vec::new();
         world.encode_binary_state(&mut binary).unwrap();
         let digest_a = world.state_digest(DigestMode::ExactInternal).unwrap();
@@ -1323,6 +1320,7 @@ fn cpr_p1_12_active_contacts_rollback_binary_and_simd_parity() {
         );
 
         world.restore_snapshot(&snap).unwrap();
+        player.restore_state(&checkpoint).unwrap();
         assert!(player.can_walk_stairs(Vec3::X));
         assert_eq!(player.active_contacts(), saved_contacts.as_slice());
         assert_eq!(
@@ -1340,9 +1338,9 @@ fn cpr_p1_12_active_contacts_rollback_binary_and_simd_parity() {
         .unwrap();
         let mut fresh_settings = CharacterSettings3d::default();
         fresh_settings.filter.sensor_mode = SensorMode::Include;
-        let mut fresh_player =
-            CharacterVirtual3d::register(&mut fresh, 99, fresh_settings, Vec3::ZERO).unwrap();
+        let mut fresh_player = CharacterVirtual3d::new(fresh_settings, Vec3::ZERO).unwrap();
         fresh.decode_binary_state(&binary).unwrap();
+        fresh_player.restore_state(&checkpoint).unwrap();
         assert!(fresh_player.can_walk_stairs(Vec3::X));
         assert_eq!(fresh_player.active_contacts(), saved_contacts.as_slice());
         assert_eq!(
@@ -1582,13 +1580,8 @@ fn p1_4_back_face_mode_ignore_exits_single_sided_trimesh() {
 fn p1_5_runtime_setters_roundtrip_through_rollback() {
     let mut world = World3d::new();
     floor(&mut world);
-    let mut player = CharacterVirtual3d::register(
-        &mut world,
-        55,
-        CharacterSettings3d::default(),
-        Vec3::new(0.0, 0.82, 0.0),
-    )
-    .unwrap();
+    let mut player =
+        CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::new(0.0, 0.82, 0.0)).unwrap();
     world.sync_queries().unwrap();
 
     player.set_up(Vec3::new(0.0, 1.0, 0.0)).unwrap();
@@ -1603,6 +1596,8 @@ fn p1_5_runtime_setters_roundtrip_through_rollback() {
 
     let mut snap = World3dSnapshot::default();
     world.capture_snapshot(&mut snap);
+    let mut checkpoint = Vec::new();
+    player.capture_state(&mut checkpoint);
 
     player.set_mass(40.0).unwrap();
     player.set_max_strength(10.0).unwrap();
@@ -1610,6 +1605,7 @@ fn p1_5_runtime_setters_roundtrip_through_rollback() {
     player.set_rotation(Quat::IDENTITY).unwrap();
 
     world.restore_snapshot(&snap).unwrap();
+    player.restore_state(&checkpoint).unwrap();
     assert_eq!(player.mass(), 95.0);
     assert_eq!(player.max_strength(), 250.0);
     assert_eq!(player.shape_offset(), Vec3::new(0.0, 0.05, 0.0));

@@ -1,28 +1,19 @@
 use super::geometry::{QueryScratch3d, align_up, profile, rotation_distance, validate_rotation};
-use super::shared::{CharacterExtension3d, Shared3d, encode_state_3d, parse_state_3d};
 use super::{CharacterContact3d, CharacterPeer3d, CharacterSettings3d, CharacterVirtual3d};
 use crate::{
     motion::{self, Scratch},
     state::*,
 };
-use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
-use baryx_3d::{
-    BackFaceMode, BodyId, DVec3, PhysicsError, Quat, Shape3d, ShapeId, Vec3, World3dCore,
-    WorldExtension, WorldPos3,
-};
+use alloc::{vec, vec::Vec};
+use baryx_3d::{BackFaceMode, BodyId, PhysicsError, Quat, Shape3d, ShapeId, Vec3, WorldPos3};
 use baryx_foundation::hash::CanonicalHasher;
 
 impl<P: WorldPos3> Clone for CharacterVirtual3d<P> {
     fn clone(&self) -> Self {
         let mut active_contacts = ActiveContacts::new();
-        let (state, rotation) = if let Some(shared) = &self.shared {
-            shared.load_full(&mut active_contacts.entries)
-        } else {
-            active_contacts
-                .entries
-                .clone_from(&self.active_contacts.entries);
-            (self.state, self.rotation)
-        };
+        active_contacts
+            .entries
+            .clone_from(&self.active_contacts.entries);
         Self {
             static_cfg: self.static_cfg,
             filter: self.filter,
@@ -31,43 +22,13 @@ impl<P: WorldPos3> Clone for CharacterVirtual3d<P> {
             proxy_shape: self.proxy_shape,
             peer_id: self.peer_id,
             config_digest: self.config_digest,
-            state,
-            rotation,
+            state: self.state,
+            rotation: self.rotation,
             active_contacts,
             profiles: self.profiles.clone(),
-            extension_id: self.extension_id,
-            shared: None,
             query_scratch: QueryScratch3d::default(),
             scratch: Scratch::default(),
         }
-    }
-}
-
-impl<P: WorldPos3 + 'static> CharacterVirtual3d<P> {
-    /// Creates a controller and registers its rollback extension in `world` under
-    /// the caller's stable, world-unique `extension_id`.
-    ///
-    /// Snapshot capture/restore, floating-origin shifts, and `BARYXWLD` binary state
-    /// round-trips automatically synchronize with this live handle.
-    pub fn register(
-        world: &mut World3dCore<P>,
-        extension_id: u32,
-        settings: CharacterSettings3d,
-        position: P,
-    ) -> Result<Self> {
-        let mut controller = Self::new(settings, position)?.with_extension_id(extension_id);
-        let shared = Arc::new(Shared3d::new(
-            extension_id,
-            controller.static_cfg,
-            controller.config_digest,
-            controller.state,
-            controller.rotation,
-            controller.active_contacts.as_slice(),
-            &controller.profiles,
-        )?);
-        world.register_extension(Box::new(CharacterExtension3d(Arc::clone(&shared))))?;
-        controller.shared = Some(shared);
-        Ok(controller)
     }
 }
 
@@ -106,147 +67,16 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             rotation,
             active_contacts: ActiveContacts::new(),
             profiles: vec![profile(settings.shape)?],
-            extension_id: u32::from_le_bytes(*b"CH3D"),
-            shared: None,
             query_scratch: QueryScratch3d::default(),
             scratch: Scratch::default(),
         })
-    }
-
-    pub(super) fn live_state(&self) -> (Runtime<Vec3, P>, Quat) {
-        if let Some(shared) = &self.shared {
-            shared.load_header()
-        } else {
-            (self.state, self.rotation)
-        }
-    }
-
-    pub(super) fn sync_from_shared(&mut self) {
-        if let Some(shared) = &self.shared {
-            let (state, rotation) = shared.load_full(&mut self.active_contacts.entries);
-            self.state = state;
-            self.rotation = rotation;
-        }
-    }
-
-    pub(super) fn publish_shared(&self) {
-        if let Some(shared) = &self.shared {
-            shared.store(self.state, self.rotation, self.active_contacts.as_slice());
-        }
-    }
-
-    fn ensure_shared_profile_capacity(&self, current_len: usize) -> Result {
-        if self.shared.is_some() && current_len >= MAX_SHARED_PROFILES {
-            return Err(PhysicsError::CapacityExceeded);
-        }
-        Ok(())
-    }
-
-    fn push_shared_profile(&self, digest: [u8; 32]) -> Result {
-        if let Some(shared) = &self.shared {
-            shared.push_profile(digest)?;
-        }
-        Ok(())
-    }
-
-    fn live_active_contact_count(&self) -> usize {
-        if let Some(shared) = &self.shared {
-            let _guard = shared.lock.lock();
-            shared.load_header_locked().2
-        } else {
-            self.active_contacts.entries.len()
-        }
-    }
-
-    fn live_active_contact(&self, index: usize) -> Option<CharacterContact3d<P>> {
-        if let Some(shared) = &self.shared {
-            let _guard = shared.lock.lock();
-            let count = shared.load_header_locked().2;
-            (index < count).then(|| shared.load_active_contact_locked(index))
-        } else {
-            self.active_contacts.entries.get(index).copied()
-        }
-    }
-
-    fn copy_live_active_contacts(&self, out: &mut Vec<CharacterContact3d<P>>) {
-        if let Some(shared) = &self.shared {
-            let _ = shared.load_full(out);
-        } else {
-            out.clear();
-            out.extend_from_slice(self.active_contacts.as_slice());
-        }
-    }
-
-    fn live_has_collided_with(&self, body: BodyId) -> bool {
-        if let Some(shared) = &self.shared {
-            let _guard = shared.lock.lock();
-            let count = shared.load_header_locked().2;
-            (0..count).any(|i| {
-                let c = shared.load_active_contact_locked(i);
-                c.peer.is_none() && c.body == body
-            })
-        } else {
-            self.active_contacts
-                .entries
-                .iter()
-                .any(|c| c.peer.is_none() && c.body == body)
-        }
-    }
-
-    fn live_has_collided_with_peer(&self, peer_id: u64) -> bool {
-        if let Some(shared) = &self.shared {
-            let _guard = shared.lock.lock();
-            let count = shared.load_header_locked().2;
-            (0..count).any(|i| shared.load_active_contact_locked(i).peer == Some(peer_id))
-        } else {
-            self.active_contacts
-                .entries
-                .iter()
-                .any(|c| c.peer == Some(peer_id))
-        }
-    }
-
-    fn live_can_walk_stairs(&self, displacement: Vec3) -> bool {
-        if let Some(shared) = &self.shared {
-            let _guard = shared.lock.lock();
-            let (state, _, count) = shared.load_header_locked();
-            let cfg = state.tuning(self.static_cfg);
-            let mut buf = [CharacterContact {
-                body: BodyId::NULL,
-                shape: ShapeId::NULL,
-                peer: None,
-                subshape: 0,
-                material: 0,
-                position: P::default(),
-                normal: Vec3::ZERO,
-                surface_normal: Vec3::ZERO,
-                velocity: Vec3::ZERO,
-                separation: 0.,
-                is_sensor: false,
-                can_push_character: false,
-                can_receive_impulses: false,
-                had_collision: false,
-            }; MAX_ACTIVE_CONTACTS];
-            for (i, slot) in buf[..count].iter_mut().enumerate() {
-                *slot = shared.load_active_contact_locked(i);
-            }
-            motion::can_step(cfg, state, &buf[..count], displacement)
-        } else {
-            let cfg = self.state.tuning(self.static_cfg);
-            motion::can_step(
-                cfg,
-                self.state,
-                self.active_contacts.as_slice(),
-                displacement,
-            )
-        }
     }
 
     controller_accessors!(P, Vec3, Shape3d, Quat, CharacterContact3d<P>, false);
 
     /// Builds a read-only peer snapshot for character-vs-character collision with other controllers.
     pub fn as_peer(&self, id: u64) -> CharacterPeer3d<'_, P> {
-        let (state, rotation) = self.live_state();
+        let (state, rotation) = (self.state, self.rotation);
         let shape_pos = state
             .position
             .shifted(rotation.rotate(state.params.shape_offset));
@@ -263,21 +93,24 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
 
     /// Subtracts a world-precision delta from the character, cached support, and active contacts atomically.
     pub fn shift_origin(&mut self, delta: P) -> Result {
-        self.on_shift_origin_3d(delta.to_dvec3())
+        let delta = delta.to_dvec3();
+        finite(delta.is_finite())?;
+        let mut next = self.state;
+        next.rebase(|p| P::from_dvec3(p.to_dvec3() - delta))?;
+        self.active_contacts
+            .rebase(|p| P::from_dvec3(p.to_dvec3() - delta))?;
+        self.state = next;
+        Ok(())
     }
-
     pub(super) fn reset_support(&mut self) {
         self.state.detach();
         self.state.departed = None;
+        self.state.crushed = false;
         self.state.max_hits_exceeded = false;
         self.active_contacts.clear();
     }
 
     fn write_state(&self, out: &mut impl Write) {
-        if let Some(shared) = &self.shared {
-            shared.write_state(out);
-            return;
-        }
         encode_state_3d(
             out,
             self.config_digest,
@@ -288,41 +121,162 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         );
     }
 
-    fn read_state(&mut self, bytes: &[u8]) -> Result {
-        if let Some(shared) = &self.shared {
-            let (state, rotation) = shared.read_state(bytes, &mut self.active_contacts.entries)?;
-            self.state = state;
-            self.rotation = rotation;
-            return Ok(());
-        }
-        let (state, rotation) = parse_state_3d(
+    #[allow(clippy::type_complexity)]
+    fn decode(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(
+        Runtime<Vec3, P>,
+        Quat,
+        [CharacterContact3d<P>; MAX_ACTIVE_CONTACTS],
+        usize,
+    )> {
+        let mut temp = [CharacterContact {
+            body: BodyId::NULL,
+            shape: ShapeId::NULL,
+            peer: None,
+            subshape: 0,
+            material: 0,
+            position: P::default(),
+            normal: Vec3::ZERO,
+            surface_normal: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            separation: 0.,
+            is_sensor: false,
+            can_push_character: false,
+            can_receive_impulses: false,
+            had_collision: false,
+        }; MAX_ACTIVE_CONTACTS];
+        let (state, rotation, count) = parse_state_3d_array(
             bytes,
             self.config_digest,
             self.static_cfg,
             |id| self.profiles.get(id.0 as usize).map(|entry| entry.digest),
-            &mut self.active_contacts.entries,
+            &mut temp,
         )?;
+        Ok((state, rotation, temp, count))
+    }
+    fn read_state(&mut self, bytes: &[u8]) -> Result {
+        let (state, rotation, temp, count) = self.decode(bytes)?;
+        self.active_contacts.entries.clear();
+        self.active_contacts
+            .entries
+            .extend_from_slice(&temp[..count]);
         self.state = state;
         self.rotation = rotation;
         Ok(())
     }
 }
-
-impl<P: WorldPos3> WorldExtension for CharacterVirtual3d<P> {
-    extension_payload!();
-
-    fn on_shift_origin_3d(&mut self, delta: DVec3) -> Result {
-        if let Some(shared) = &self.shared {
-            shared.on_shift_origin_3d(delta)?;
-            self.sync_from_shared();
-            return Ok(());
-        }
-        finite(delta.is_finite())?;
-        let mut next = self.state;
-        next.rebase(|p| P::from_dvec3(p.to_dvec3() - delta))?;
-        self.active_contacts
-            .rebase(|p| P::from_dvec3(p.to_dvec3() - delta))?;
-        self.state = next;
-        Ok(())
+impl<P: WorldPos3> baryx_core::RollbackParticipant<P> for CharacterVirtual3d<P> {
+    rollback_payload!(P);
+}
+pub(super) fn encode_state_3d<P: WorldPos3>(
+    out: &mut impl Write,
+    config_digest: [u8; 32],
+    state: Runtime<Vec3, P>,
+    rotation: Quat,
+    active: &[CharacterContact<Vec3, P>],
+    digest_of: impl Fn(CharacterShapeId) -> [u8; 32],
+) {
+    out.word(STATE_VERSION);
+    out.signature(config_digest);
+    let rotation = rotation.canonical_hemisphere();
+    for value in [rotation.x, rotation.y, rotation.z, rotation.w] {
+        out.float(value);
     }
+    state.write_with(out, active, digest_of);
+}
+
+/// Zero-allocation parser writing active contacts into a fixed stack array.
+pub(super) fn parse_state_3d_array<P: WorldPos3>(
+    bytes: &[u8],
+    config_digest: [u8; 32],
+    static_cfg: StaticConfig,
+    digest_of: impl Fn(CharacterShapeId) -> Option<[u8; 32]>,
+    active_buf: &mut [CharacterContact<Vec3, P>; MAX_ACTIVE_CONTACTS],
+) -> Result<(Runtime<Vec3, P>, Quat, usize)> {
+    let mut input = Read(bytes);
+    input.read_header(config_digest)?;
+    let rotation = Quat::from_xyzw(
+        input.float()?,
+        input.float()?,
+        input.float()?,
+        input.float()?,
+    );
+    check((rotation.dot(rotation) - 1.).abs() <= 1e-4)?;
+    let mut params = DynamicTuning::<Vec3>::read(&mut input, false)?;
+    let flags = input.word()?;
+    check(flags & !RUNTIME_FLAG_ALL == 0)?;
+    let max_hits_exceeded = flags & RUNTIME_FLAG_MAX_HITS_EXCEEDED != 0;
+    let proxy_shape_dirty = flags & RUNTIME_FLAG_PROXY_SHAPE_DIRTY != 0;
+    params.enhanced_internal_edge_removal =
+        flags & RUNTIME_FLAG_ENHANCED_INTERNAL_EDGE_REMOVAL != 0;
+    if flags & RUNTIME_FLAG_CUSTOM_KNOCKBACK != 0 {
+        let kb = KnockbackSettings::read(&mut input)?;
+        check(!kb.is_default())?;
+        params.knockback = kb;
+    }
+    let cfg = Tuning::from_parts(static_cfg, params);
+    let position = P::read(&mut input)?;
+    let velocity = <Vec3 as Vector>::read(&mut input)?;
+    let ground = match input.word()? {
+        0 => GroundState::OnGround,
+        1 => GroundState::OnSteepGround,
+        2 => GroundState::NotSupported,
+        3 => GroundState::InAir,
+        _ => return Err(PhysicsError::InvalidParameter),
+    };
+    let profile = CharacterShapeId(input.word()?);
+    let signature = input.take::<32>()?;
+    check(digest_of(profile).is_some_and(|expected| expected == signature))?;
+    let support = if matches!(ground, GroundState::OnGround | GroundState::OnSteepGround) {
+        let contact = CharacterContact::<Vec3, P>::read(&mut input)?;
+        check(
+            !contact.is_sensor
+                && contact.normal.dot(cfg.up) > 1e-3
+                && contact.surface_normal.dot(cfg.up) > 1e-3
+                && cfg.in_support_band(contact.separation),
+        )?;
+        Some(contact)
+    } else {
+        None
+    };
+    let departed = Surface::read_optional(&mut input)?;
+    check(departed.is_none() || support.is_none())?;
+    let count = input.word()? as usize;
+    check(count <= MAX_ACTIVE_CONTACTS)?;
+    let mut last_key = None;
+    let mut solid_active = 0usize;
+    for slot in active_buf[..count].iter_mut() {
+        let contact = CharacterContact::<Vec3, P>::read(&mut input)?;
+        let key = contact.identity_key();
+        check(last_key.is_none_or(|prev| prev < key))?;
+        last_key = Some(key);
+        if !contact.is_sensor {
+            solid_active += 1;
+        }
+        *slot = contact;
+    }
+    if let Some(contact) = support {
+        if ground == GroundState::OnSteepGround {
+            check(cfg.steep(contact.surface_normal))?;
+        } else {
+            check(!cfg.steep(contact.surface_normal) || solid_active >= 2)?;
+        }
+    }
+    check(input.0.is_empty())?;
+    let state = Runtime {
+        position,
+        velocity,
+        ground,
+        support,
+        profile,
+        departed,
+        params,
+        max_hits_exceeded,
+        proxy_shape_dirty,
+        crushed: flags & RUNTIME_FLAG_CRUSHED != 0,
+    };
+    finite((state.velocity + state.carry()).is_finite())?;
+    Ok((state, rotation.canonical_hemisphere(), count))
 }

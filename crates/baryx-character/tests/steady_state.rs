@@ -34,9 +34,7 @@ fn check_2d() {
         foundation::math::Vec2,
         geom::{Box2d, Shape2d},
     };
-    use baryx_character::{
-        CharacterCommandBuffer2d, CharacterSettings2d, CharacterVirtual2d, UpdateSettings,
-    };
+    use baryx_character::{CharacterSettings2d, CharacterVirtual2d, UpdateSettings};
     let mut world = World2d::new();
     let floor = world
         .create_body(BodyDesc2d::static_at(-Vec2::Y * 0.25))
@@ -56,13 +54,13 @@ fn check_2d() {
     let query = world.query_view().unwrap();
     let mut character =
         CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::Y * 0.82).unwrap();
-    let mut commands = CharacterCommandBuffer2d::new();
+    let mut commands = baryx_2d::CommandBuffer2d::default();
     let mut rollback = Vec::new();
     let mut end_of_tick = Vec::new();
     character.set_relative_velocity(Vec2::X * 4.).unwrap();
     character.capture_state(&mut rollback);
     assert_reuses_allocations(|_| {
-        commands.clear();
+        commands.clear(0);
         character.restore_state(&rollback).unwrap();
         character
             .extended_update(
@@ -75,10 +73,11 @@ fn check_2d() {
             .unwrap();
         assert_eq!(character.ground_body(), Some(floor));
         assert!(character.position().x > 0.5 && character.position().x < 0.9);
-        assert_eq!(commands.impulses().len(), 1);
-        assert_eq!(commands.impulses()[0].body, target);
+
         character.capture_state(&mut end_of_tick);
     });
+    world.apply_batch_ordered(&mut [commands]).unwrap();
+    assert!(world.body_velocity(target).unwrap().0.x > 0.);
 }
 
 #[cfg(feature = "3d")]
@@ -132,23 +131,21 @@ fn check_3d() {
 }
 
 #[test]
-fn registered_character_world_snapshots_do_not_allocate() {
+fn participant_checkpoints_and_state_digests_do_not_allocate() {
     #[cfg(feature = "2d")]
-    check_registered_2d();
+    check_participant_2d();
     #[cfg(feature = "3d")]
-    check_registered_3d();
+    check_participant_3d();
 }
 
 #[cfg(feature = "2d")]
-fn check_registered_2d() {
+fn check_participant_2d() {
     use baryx_2d::{
         BodyDesc2d, ShapeDesc2d, World2d, World2dSnapshot,
         foundation::math::Vec2,
         geom::{Box2d, Shape2d},
     };
-    use baryx_character::{
-        CharacterCommandBuffer2d, CharacterSettings2d, CharacterVirtual2d, UpdateSettings,
-    };
+    use baryx_character::{CharacterSettings2d, CharacterVirtual2d, UpdateSettings};
     let mut world = World2d::new();
     let floor = world
         .create_body(BodyDesc2d::static_at(-Vec2::Y * 0.25))
@@ -160,22 +157,23 @@ fn check_registered_2d() {
         )
         .unwrap();
     world.sync_queries().unwrap();
-    let mut player = CharacterVirtual2d::register(
-        &mut world,
-        11,
-        CharacterSettings2d::default(),
-        Vec2::Y * 0.82,
-    )
-    .unwrap();
-    let mut commands = CharacterCommandBuffer2d::new();
+    let mut player =
+        CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::Y * 0.82).unwrap();
+    let mut commands = baryx_2d::CommandBuffer2d::default();
     let mut snap = World2dSnapshot::default();
     let mut end_of_tick = World2dSnapshot::default();
     player.set_relative_velocity(Vec2::X * 2.).unwrap();
     world.capture_snapshot(&mut snap);
     world.capture_snapshot(&mut end_of_tick);
+    let mut checkpoint = Vec::new();
+    player.capture_state(&mut checkpoint);
+    let digest = player.state_digest();
+    let mut bytes = Vec::new();
     assert_reuses_allocations(|_| {
-        commands.clear();
+        commands.clear(0);
         world.restore_snapshot(&snap).unwrap();
+        player.restore_state(&checkpoint).unwrap();
+        assert_eq!(digest, player.state_digest());
         world.sync_queries().unwrap();
         player
             .extended_update(
@@ -189,11 +187,17 @@ fn check_registered_2d() {
         assert_eq!(player.ground_body(), Some(floor));
         world.capture_snapshot(&mut end_of_tick);
         world.restore_snapshot(&end_of_tick).unwrap();
+        bytes.clear();
+        baryx_core::RollbackParticipant::capture_state(&player, &mut bytes);
+        baryx_core::RollbackParticipant::validate_state(&player, &bytes).unwrap();
+        let end_digest = player.state_digest();
+        baryx_core::RollbackParticipant::restore_state(&mut player, &bytes).unwrap();
+        assert_eq!(end_digest, player.state_digest());
     });
 }
 
 #[cfg(feature = "3d")]
-fn check_registered_3d() {
+fn check_participant_3d() {
     use baryx_3d::{
         BodyDesc3d, Box3d, CommandBuffer3d, Shape3d, ShapeDesc3d, Vec3, World3d, World3dSnapshot,
     };
@@ -212,22 +216,23 @@ fn check_registered_3d() {
         )
         .unwrap();
     world.sync_queries().unwrap();
-    let mut player = CharacterVirtual3d::register(
-        &mut world,
-        11,
-        CharacterSettings3d::default(),
-        Vec3::Y * 0.82,
-    )
-    .unwrap();
+    let mut player =
+        CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::Y * 0.82).unwrap();
     let mut commands = CommandBuffer3d::default();
     let mut snap = World3dSnapshot::default();
     let mut end_of_tick = World3dSnapshot::default();
     player.set_relative_velocity(Vec3::X * 2.).unwrap();
     world.capture_snapshot(&mut snap);
     world.capture_snapshot(&mut end_of_tick);
+    let mut checkpoint = Vec::new();
+    player.capture_state(&mut checkpoint);
+    let digest = player.state_digest();
+    let mut bytes = Vec::new();
     assert_reuses_allocations(|index| {
         commands.clear(index);
         world.restore_snapshot(&snap).unwrap();
+        player.restore_state(&checkpoint).unwrap();
+        assert_eq!(digest, player.state_digest());
         world.sync_queries().unwrap();
         player
             .extended_update(
@@ -241,6 +246,12 @@ fn check_registered_3d() {
         assert_eq!(player.ground_body(), Some(floor));
         world.capture_snapshot(&mut end_of_tick);
         world.restore_snapshot(&end_of_tick).unwrap();
+        bytes.clear();
+        baryx_core::RollbackParticipant::capture_state(&player, &mut bytes);
+        baryx_core::RollbackParticipant::validate_state(&player, &bytes).unwrap();
+        let end_digest = player.state_digest();
+        baryx_core::RollbackParticipant::restore_state(&mut player, &bytes).unwrap();
+        assert_eq!(end_digest, player.state_digest());
     });
 }
 

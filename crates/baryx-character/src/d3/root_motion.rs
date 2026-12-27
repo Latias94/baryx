@@ -87,7 +87,6 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         )?;
         self.validate_proxy(query)?;
         validate_peers_3d(peers)?;
-        self.sync_from_shared();
         let before = (self.state, self.rotation);
         self.query_scratch
             .saved_contacts
@@ -165,6 +164,9 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             };
             finite(applied.p.is_finite() && residual.p.is_finite())?;
             self.commit_motion(state, rotation, query, commands)?;
+            if self.state.crushed {
+                listener.on_crushed();
+            }
             Ok(CharacterMotionResult3d {
                 applied_delta: applied,
                 residual_delta: residual,
@@ -178,7 +180,6 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
                 &mut self.active_contacts,
                 &mut self.query_scratch.saved_contacts,
             );
-            self.publish_shared();
         }
         result
     }

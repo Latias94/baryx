@@ -50,7 +50,6 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             finite(dt.is_finite())?;
             check((1e-8..=1e3).contains(&dt))?;
         }
-        self.sync_from_shared();
         let cfg = self.state.tuning(self.static_cfg);
         let shape = &self
             .profiles
@@ -96,11 +95,11 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             return Ok(false);
         };
         self.state = state;
-        self.publish_shared();
         Ok(true)
     }
 
-    /// Tries a registered shape and immediately queues inner-body `Pose` + `SetShape` commands on success.
+    /// Queues the new proxy shape on success. With a time step, any change in
+    /// foot height uses a kinematic target. Otherwise it uses an immediate pose.
     pub fn set_shape_with_commands(
         &mut self,
         id: CharacterShapeId,
@@ -110,12 +109,10 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         commands: &mut CommandBuffer3d<P>,
     ) -> Result<bool> {
         self.validate_proxy(query)?;
-        self.sync_from_shared();
         let proxy = self.prepare_proxy_sync(query, id)?;
         let swapped = self.set_shape_with_tolerance(id, max_penetration_depth, dt, query)?;
         if swapped {
-            self.emit_proxy_sync(proxy, commands);
-            self.publish_shared();
+            self.emit_proxy_sync(proxy, commands, dt.is_some());
         }
         Ok(swapped)
     }
@@ -138,7 +135,6 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         finite(max_offset.is_finite() && max_penetration_depth.is_finite())?;
         check(max_offset >= 0.0 && max_penetration_depth >= 0.0)?;
         self.validate_proxy(query)?;
-        self.sync_from_shared();
         let cfg = self.state.tuning(self.static_cfg);
         let target_shape = &self
             .profiles
@@ -214,7 +210,6 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             )?;
             if centered_reachable && let Some(state) = centered_fit {
                 self.state = state;
-                self.publish_shared();
                 return Ok(Some(Vec3::ZERO));
             }
         }
@@ -290,7 +285,6 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
                 &mut self.scratch,
             )? {
                 self.state = state;
-                self.publish_shared();
                 return Ok(Some(offset));
             }
         }
@@ -307,7 +301,6 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         query: &QueryView3d<'_, P>,
     ) -> Result<Option<LedgeHit3d<P>>> {
         self.validate_proxy(query)?;
-        self.sync_from_shared();
         let cfg = self.state.tuning(self.static_cfg);
         let shape = &self.profiles[self.state.profile.0 as usize].shape;
         let mut scene = self.query_scratch.bind(
@@ -341,7 +334,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
     ) -> Result<SwimmingState3d> {
         surface.validate()?;
         let settings = settings.validate()?;
-        let (state, rotation) = self.live_state();
+        let (state, rotation) = (self.state, self.rotation);
         let shape = &self.profiles[state.profile.0 as usize].shape;
         let rel_tf = Transform3 {
             p: rotation.rotate(state.params.shape_offset),
@@ -393,7 +386,6 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         check((1e-8..=1e3).contains(&dt))?;
         surface.validate()?;
         let settings = settings.validate()?;
-        self.sync_from_shared();
         let shape = &self.profiles[self.state.profile.0 as usize].shape;
         let rotation = self.rotation;
         let rel_tf = Transform3 {
@@ -466,7 +458,6 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             }
         }
         self.state.velocity = relative;
-        self.publish_shared();
         Ok(swim_state)
     }
 
@@ -481,7 +472,6 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         finite(max_penetration_depth.is_finite())?;
         check(max_penetration_depth >= 0.)?;
         self.validate_proxy(query)?;
-        self.sync_from_shared();
         let cfg = self.state.tuning(self.static_cfg);
         let shape = &self.profiles[self.state.profile.0 as usize].shape;
         let mut scene = self.query_scratch.bind(
@@ -512,7 +502,6 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         };
         self.rotation = rotation;
         self.state = state;
-        self.publish_shared();
         Ok(true)
     }
 }

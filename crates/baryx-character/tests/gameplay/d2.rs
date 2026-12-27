@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use baryx_2d::{
     BodyDesc2d, DigestMode, OneWaySurface2d, ShapeDesc2d, World2d, World2dSnapshot,
-    core::{extension::WorldExtension, scheduler::InlineScheduler, solver_sets::SolverConfig},
+    core::{scheduler::InlineScheduler, solver_sets::SolverConfig},
     foundation::{
         hash::CanonicalHasher,
         id::{BodyId, ShapeId},
@@ -11,8 +11,7 @@ use baryx_2d::{
     geom::{Box2d, Shape2d},
 };
 use baryx_character::{
-    CharacterCommandBuffer2d, CharacterSettings2d, CharacterVirtual2d, GroundState2d,
-    OneWaySurfaces2d, UpdateSettings,
+    CharacterSettings2d, CharacterVirtual2d, GroundState2d, OneWaySurfaces2d, UpdateSettings,
 };
 
 mod fuzz;
@@ -44,7 +43,7 @@ fn walk(
     world: &World2d,
     dt: f32,
     velocity: Vec2,
-    commands: &mut CharacterCommandBuffer2d,
+    commands: &mut baryx_2d::CommandBuffer2d,
 ) {
     controller.set_relative_velocity(velocity).unwrap();
     controller
@@ -66,7 +65,7 @@ fn platformer_stairs_and_downhill_snap_do_not_cancel_jump() {
     world.sync_queries().unwrap();
     let settings = CharacterSettings2d::new(cuboid(Vec2::new(0.25, 0.5)));
     let mut player = CharacterVirtual2d::new(settings, Vec2::new(-0.33, 0.52)).unwrap();
-    let mut commands = CharacterCommandBuffer2d::new();
+    let mut commands = baryx_2d::CommandBuffer2d::default();
     walk(&mut player, &world, DT, Vec2::ZERO, &mut commands);
     walk(&mut player, &world, 0.125, Vec2::X * 8., &mut commands);
     assert!(
@@ -110,7 +109,7 @@ fn platformer_capsule_climbs_rounded_stair_edges_at_sixty_hz() {
     world.sync_queries().unwrap();
     let start = Vec2::new(-0.75, 0.82);
     let mut player = CharacterVirtual2d::new(CharacterSettings2d::default(), start).unwrap();
-    let mut commands = CharacterCommandBuffer2d::new();
+    let mut commands = baryx_2d::CommandBuffer2d::default();
     for tick in 0..96 {
         let before = player.position();
         walk(&mut player, &world, DT, Vec2::X * 2., &mut commands);
@@ -145,7 +144,7 @@ fn platformer_stays_planted_on_walkable_slope() {
     world.sync_queries().unwrap();
     let start = Vec2::Y * (0.5 + 0.313 / normal.y);
     let mut player = CharacterVirtual2d::new(CharacterSettings2d::default(), start).unwrap();
-    let mut commands = CharacterCommandBuffer2d::new();
+    let mut commands = baryx_2d::CommandBuffer2d::default();
     for _ in 0..120 {
         walk(&mut player, &world, DT, Vec2::ZERO, &mut commands);
     }
@@ -174,7 +173,7 @@ fn one_way_platform_allows_jump_land_and_replayable_drop_through() {
     let mut player = CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::Y * -1.)
         .unwrap()
         .with_one_way_surfaces(surfaces);
-    let mut commands = CharacterCommandBuffer2d::new();
+    let mut commands = baryx_2d::CommandBuffer2d::default();
     player.set_relative_velocity(Vec2::Y * 8.).unwrap();
     let mut highest = f32::NEG_INFINITY;
     let view = world.query_view().unwrap();
@@ -233,7 +232,7 @@ fn exact_moving_platform_point_velocity_includes_angular_arm() {
         ..Default::default()
     };
     let mut player = CharacterVirtual2d::new(settings.clone(), start).unwrap();
-    let mut commands = CharacterCommandBuffer2d::new();
+    let mut commands = baryx_2d::CommandBuffer2d::default();
     walk(&mut player, &world, DT, Vec2::ZERO, &mut commands);
     let linear = Vec2::new(1.4, 0.2);
     let angular = -0.8;
@@ -287,7 +286,7 @@ fn top_down_slides_along_a_wall_and_stops_at_a_crease() {
         .with_up(Vec2::ZERO)
         .unwrap();
     let mut player = CharacterVirtual2d::new(settings, Vec2::ZERO).unwrap();
-    let mut commands = CharacterCommandBuffer2d::new();
+    let mut commands = baryx_2d::CommandBuffer2d::default();
     let view = world.query_view().unwrap();
     for _ in 0..2 {
         player.set_relative_velocity(Vec2::new(8., 4.)).unwrap();
@@ -334,7 +333,7 @@ fn crouching_preserves_foot_height_and_blocks_uncrouch_under_ceiling() {
         &world,
         0.15,
         Vec2::X * 10.,
-        &mut CharacterCommandBuffer2d::new(),
+        &mut baryx_2d::CommandBuffer2d::default(),
     );
     assert!(!player.set_shape(standing, &view).unwrap());
     assert_eq!(player.shape_id(), crouched);
@@ -375,15 +374,20 @@ fn replay_pushes(simd_mode: SimdMode) -> Vec<([u8; 32], [u8; 32])> {
         ..CharacterSettings2d::default().with_up(Vec2::ZERO).unwrap()
     };
     let mut player = CharacterVirtual2d::new(settings, Vec2::ZERO).unwrap();
+    let view_mass_inverse = world
+        .query_view()
+        .unwrap()
+        .inverse_mass_at_point(target, Vec2::X * 1.1, Vec2::X)
+        .unwrap();
     let profile = player.register_shape(cuboid(Vec2::splat(0.25))).unwrap();
-    world.register_extension(player.clone()).unwrap();
+
     let mut world_snapshot = World2dSnapshot::default();
     world.capture_snapshot(&mut world_snapshot);
     let mut player_snapshot = Vec::new();
-    player.capture_tier1(&mut player_snapshot);
+    player.capture_state(&mut player_snapshot);
     let run = |world: &mut World2d, player: &mut CharacterVirtual2d| {
         let mut hashes = Vec::new();
-        let mut commands = CharacterCommandBuffer2d::default();
+        let mut commands = baryx_2d::CommandBuffer2d::default();
         for tick in 0..18 {
             let view = world.query_view().unwrap();
             if tick == 4 {
@@ -393,15 +397,16 @@ fn replay_pushes(simd_mode: SimdMode) -> Vec<([u8; 32], [u8; 32])> {
             player
                 .update(0.1, Vec2::ZERO, &view, &mut commands)
                 .unwrap();
+
+            world
+                .apply_batch_ordered(std::slice::from_mut(&mut commands))
+                .unwrap();
             if tick == 0 {
-                assert_eq!(commands.impulses().len(), 1);
-                assert_eq!(commands.impulses()[0].body, target);
                 assert!(
-                    commands.impulses()[0].impulse.x > 0.
-                        && commands.impulses()[0].impulse.length() <= 0.200_001
+                    world.body_velocity(target).unwrap().0.length() / view_mass_inverse
+                        <= 0.200_001
                 );
             }
-            commands.apply(world).unwrap();
             assert!(world.body_velocity(target).unwrap().0.x > 0.);
             world.step_with_scheduler(DT, &InlineScheduler).unwrap();
             let mut digest = CanonicalHasher::new("character.2d.replay");
@@ -415,27 +420,15 @@ fn replay_pushes(simd_mode: SimdMode) -> Vec<([u8; 32], [u8; 32])> {
     };
     let expected = run(&mut world, &mut player);
     world.restore_snapshot(&world_snapshot).unwrap();
-    player.restore_tier1(&player_snapshot).unwrap();
+    player.restore_state(&player_snapshot).unwrap();
     assert_eq!(run(&mut world, &mut player), expected);
 
-    let id = player.extension_id();
+    player.restore_state(&player_snapshot).unwrap();
     let delta = Vec2::new(5., -3.);
-    world.shift_origin(delta).unwrap();
-    assert_eq!(
-        world
-            .extension::<CharacterVirtual2d>(id)
-            .unwrap()
-            .position(),
-        -delta
-    );
-    world.restore_snapshot(&world_snapshot).unwrap();
-    assert_eq!(
-        world
-            .extension::<CharacterVirtual2d>(id)
-            .unwrap()
-            .position(),
-        Vec2::ZERO
-    );
+    player.shift_origin(delta).unwrap();
+    assert_eq!(player.position(), -delta);
+    player.restore_state(&player_snapshot).unwrap();
+    assert_eq!(player.position(), Vec2::ZERO);
     expected
 }
 
@@ -462,7 +455,7 @@ fn invalid_inputs_and_malformed_state_are_rejected_without_mutation() {
             0.,
             G,
             &world.query_view().unwrap(),
-            &mut CharacterCommandBuffer2d::new()
+            &mut baryx_2d::CommandBuffer2d::default()
         ),
         Err(PhysicsError::InvalidParameter)
     );
@@ -480,7 +473,7 @@ fn invalid_inputs_and_malformed_state_are_rejected_without_mutation() {
 #[test]
 fn sub_ulp_motion_and_absolute_contacts_survive_f64_rebase() {
     use baryx_2d::{World2dF64, foundation::math::DVec2};
-    use baryx_character::{CharacterCommandBuffer2dF64, CharacterVirtual2dF64};
+    use baryx_character::CharacterVirtual2dF64;
     let origin = DVec2::new(50_000., 50_000.);
     let mut world = World2dF64::new();
     let floor = world
@@ -496,7 +489,7 @@ fn sub_ulp_motion_and_absolute_contacts_survive_f64_rebase() {
     world.sync_queries().unwrap();
     let start = origin.offset(Vec2::Y * 0.82);
     let mut player = CharacterVirtual2dF64::new(CharacterSettings2d::default(), start).unwrap();
-    let mut commands = CharacterCommandBuffer2dF64::new();
+    let mut commands = baryx_2d::CommandBuffer2d::default();
     player.set_relative_velocity(Vec2::X * 0.04).unwrap();
     player
         .update(0.01, G, &world.query_view().unwrap(), &mut commands)
@@ -507,7 +500,7 @@ fn sub_ulp_motion_and_absolute_contacts_survive_f64_rebase() {
     let support = player.ground_position();
     let next = origin.offset(Vec2::new(100., 25.));
     world.shift_origin(next).unwrap();
-    player.on_shift_origin_2d(next.sub_to_f32(origin)).unwrap();
+
     assert_eq!(player.ground_position(), support);
     world.sync_queries().unwrap();
     player
@@ -517,7 +510,7 @@ fn sub_ulp_motion_and_absolute_contacts_survive_f64_rebase() {
 }
 
 #[test]
-fn registered_character2d_auto_rollback_shift_and_binary_roundtrip() {
+fn participant_character2d_rollback_shift_and_binary_roundtrip() {
     let mut world = World2d::new();
     let (floor_id, _) = floor(&mut world);
     let (_, one_way_shape) = slab(&mut world, Vec2::new(2.0, 0.6), Vec2::new(1.5, 0.05));
@@ -539,29 +532,24 @@ fn registered_character2d_auto_rollback_shift_and_binary_roundtrip() {
         .attach_shape(target, ShapeDesc2d::new(cuboid(Vec2::splat(0.25))))
         .unwrap();
     let mut player = CharacterVirtual2d::register_with_one_way_surfaces(
-        &mut world,
-        42,
         CharacterSettings2d::default(),
         Vec2::Y * 0.82,
         surfaces.clone(),
     )
     .unwrap();
-    // Duplicate extension IDs must fail without mutating the world.
-    assert!(
-        CharacterVirtual2d::register(&mut world, 42, CharacterSettings2d::default(), Vec2::ZERO)
-            .is_err()
-    );
     let crouch_shape = cuboid(Vec2::new(0.25, 0.32));
     let crouched = player.register_shape(crouch_shape.clone()).unwrap();
     let standing = player.shape_id();
     world.sync_queries().unwrap();
 
-    let mut commands = CharacterCommandBuffer2d::new();
+    let mut commands = baryx_2d::CommandBuffer2d::default();
     walk(&mut player, &world, DT, Vec2::ZERO, &mut commands);
     assert_eq!(player.ground_body(), Some(floor_id));
 
     let mut snapshot = World2dSnapshot::default();
     world.capture_snapshot(&mut snapshot);
+    let mut checkpoint = Vec::new();
+    player.capture_state(&mut checkpoint);
     let mut binary = Vec::new();
     world.encode_binary_state(&mut binary).unwrap();
     let saved_pos = player.position();
@@ -570,7 +558,7 @@ fn registered_character2d_auto_rollback_shift_and_binary_roundtrip() {
 
     let run = |world: &mut World2d, player: &mut CharacterVirtual2d| {
         let mut hashes = Vec::new();
-        let mut commands = CharacterCommandBuffer2d::default();
+        let mut commands = baryx_2d::CommandBuffer2d::default();
         for tick in 0..20 {
             let view = world.query_view().unwrap();
             if tick == 5 {
@@ -585,9 +573,11 @@ fn registered_character2d_auto_rollback_shift_and_binary_roundtrip() {
             player
                 .extended_update(DT, G, UpdateSettings::default(), &view, &mut commands)
                 .unwrap();
-            commands.apply(world).unwrap();
+            world
+                .apply_batch_ordered(std::slice::from_mut(&mut commands))
+                .unwrap();
             world.step_with_scheduler(DT, &InlineScheduler).unwrap();
-            let mut digest = CanonicalHasher::new("character.2d.registered");
+            let mut digest = CanonicalHasher::new("character.2d.participant");
             player.encode_deterministic(&mut digest);
             hashes.push((
                 world.canonical_digest(DigestMode::ExactInternal).unwrap(),
@@ -601,8 +591,8 @@ fn registered_character2d_auto_rollback_shift_and_binary_roundtrip() {
     assert_ne!(player.position(), saved_pos);
     assert_eq!(player.shape_id(), crouched);
 
-    // 1. Snapshot restore updates the live handle automatically without manual restore_state.
     world.restore_snapshot(&snapshot).unwrap();
+    player.restore_state(&checkpoint).unwrap();
     assert_eq!(player.position(), saved_pos);
     assert_eq!(player.ground_position(), saved_support);
     assert_eq!(player.ground_body(), Some(floor_id));
@@ -613,10 +603,11 @@ fn registered_character2d_auto_rollback_shift_and_binary_roundtrip() {
     );
     assert_eq!(run(&mut world, &mut player), expected);
 
-    // 2. Origin shift on the world shifts the live handle and its cached support automatically.
     world.restore_snapshot(&snapshot).unwrap();
+    player.restore_state(&checkpoint).unwrap();
     let shift = Vec2::new(7.5, -2.25);
     world.shift_origin(shift).unwrap();
+    player.shift_origin(shift).unwrap();
     assert_eq!(player.position(), saved_pos - shift);
     assert_eq!(player.ground_position(), saved_support - shift);
     world.sync_queries().unwrap();
@@ -625,6 +616,7 @@ fn registered_character2d_auto_rollback_shift_and_binary_roundtrip() {
 
     // 3. BARYXWLD binary state round-trip restores both in-place and fresh worlds + handles.
     world.decode_binary_state(&binary).unwrap();
+    player.restore_state(&checkpoint).unwrap();
     assert_eq!(player.position(), saved_pos);
     assert_eq!(player.ground_body(), Some(floor_id));
     assert_eq!(
@@ -634,17 +626,13 @@ fn registered_character2d_auto_rollback_shift_and_binary_roundtrip() {
     assert_eq!(run(&mut world, &mut player), expected);
 
     let mut fresh_world = World2d::new();
-    let mut fresh_player = CharacterVirtual2d::register_with_one_way_surfaces(
-        &mut fresh_world,
-        42,
-        CharacterSettings2d::default(),
-        Vec2::ZERO,
-        surfaces,
-    )
-    .unwrap();
+    let mut fresh_player = CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::ZERO)
+        .unwrap()
+        .with_one_way_surfaces(surfaces);
     let fresh_crouched = fresh_player.register_shape(crouch_shape).unwrap();
     assert_eq!(fresh_crouched, crouched);
     fresh_world.decode_binary_state(&binary).unwrap();
+    fresh_player.restore_state(&checkpoint).unwrap();
     assert_eq!(fresh_player.position(), saved_pos);
     assert_eq!(fresh_player.ground_body(), Some(floor_id));
     assert_eq!(
@@ -658,9 +646,9 @@ fn registered_character2d_auto_rollback_shift_and_binary_roundtrip() {
 
 #[cfg(feature = "f64-world")]
 #[test]
-fn registered_character2d_f64_auto_rollback_shift_and_binary_roundtrip() {
+fn participant_character2d_f64_rollback_shift_and_binary_roundtrip() {
     use baryx_2d::{World2dF64, World2dF64Snapshot, foundation::math::DVec2};
-    use baryx_character::{CharacterCommandBuffer2dF64, CharacterVirtual2dF64};
+    use baryx_character::CharacterVirtual2dF64;
 
     let origin = DVec2::new(50_000., 50_000.);
     let mut world = World2dF64::new();
@@ -677,10 +665,8 @@ fn registered_character2d_f64_auto_rollback_shift_and_binary_roundtrip() {
     world.sync_queries().unwrap();
 
     let start = origin.offset(Vec2::Y * 0.82);
-    let mut player =
-        CharacterVirtual2dF64::register(&mut world, 77, CharacterSettings2d::default(), start)
-            .unwrap();
-    let mut commands = CharacterCommandBuffer2dF64::new();
+    let mut player = CharacterVirtual2dF64::new(CharacterSettings2d::default(), start).unwrap();
+    let mut commands = baryx_2d::CommandBuffer2d::default();
     player.set_relative_velocity(Vec2::X * 0.4).unwrap();
     player
         .extended_update(
@@ -695,6 +681,8 @@ fn registered_character2d_f64_auto_rollback_shift_and_binary_roundtrip() {
 
     let mut snap = World2dF64Snapshot::default();
     world.capture_snapshot(&mut snap);
+    let mut checkpoint = Vec::new();
+    player.capture_state(&mut checkpoint);
     let mut binary = Vec::new();
     world.encode_binary_state(&mut binary).unwrap();
     let saved_pos = player.position();
@@ -716,8 +704,8 @@ fn registered_character2d_f64_auto_rollback_shift_and_binary_roundtrip() {
     let advanced_pos = player.position();
     assert!(advanced_pos.x > saved_pos.x + 0.1);
 
-    // Snapshot restore syncs the live f64 handle automatically.
     world.restore_snapshot(&snap).unwrap();
+    player.restore_state(&checkpoint).unwrap();
     assert_eq!(player.position(), saved_pos);
     assert_eq!(player.ground_position(), saved_support);
 
@@ -727,8 +715,8 @@ fn registered_character2d_f64_auto_rollback_shift_and_binary_roundtrip() {
     assert_eq!(player.position(), saved_pos);
     assert_eq!(player.ground_position(), saved_support);
 
-    // BARYXWLD binary round-trip restores the live handle and replays identically.
     world.decode_binary_state(&binary).unwrap();
+    player.restore_state(&checkpoint).unwrap();
     assert_eq!(player.position(), saved_pos);
     assert_eq!(player.ground_body(), Some(floor_id));
     for _ in 0..8 {

@@ -46,7 +46,7 @@ fn descending_platform_jump_continues_relative_motion_after_rollback() {
     world.sync_queries().unwrap();
     let mut player =
         CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::Y * 0.8).unwrap();
-    let mut commands = CharacterCommandBuffer2d::default();
+    let mut commands = baryx_2d::CommandBuffer2d::default();
     walk(&mut player, &world, DT, Vec2::ZERO, &mut commands);
     world.step_with_scheduler(DT, &InlineScheduler).unwrap();
     let before = player.position();
@@ -62,7 +62,7 @@ fn descending_platform_jump_continues_relative_motion_after_rollback() {
     player.capture_state(&mut checkpoint);
     world.capture_snapshot(&mut snapshot);
     let run = |world: &mut World2d, player: &mut CharacterVirtual2d| {
-        let mut commands = CharacterCommandBuffer2d::default();
+        let mut commands = baryx_2d::CommandBuffer2d::default();
         let mut expected = player.position();
         let mut velocity = -Vec2::Y * 2. + G * DT;
         (0..8)
@@ -107,7 +107,7 @@ fn glancing_wall_preserves_tangential_displacement() {
             1.,
             Vec2::ZERO,
             &world.query_view().unwrap(),
-            &mut CharacterCommandBuffer2d::default(),
+            &mut baryx_2d::CommandBuffer2d::default(),
         )
         .unwrap();
     near(player.position(), Vec2::new(0.73, 1.), 2e-5);
@@ -129,7 +129,7 @@ fn rotating_platform_preserves_radius_local_position_and_heading_for_ten_seconds
         start,
     )
     .unwrap();
-    let mut commands = CharacterCommandBuffer2d::default();
+    let mut commands = baryx_2d::CommandBuffer2d::default();
     for tick in 0..600 {
         let omega = if tick / 16 % 2 == 0 { 1.2 } else { -1.2 };
         world.set_body_velocity(body, Vec2::ZERO, omega).unwrap();
@@ -166,7 +166,7 @@ fn target_driven_platform_carries_translation_rotation_and_point_velocity() {
         start,
     )
     .unwrap();
-    let mut commands = CharacterCommandBuffer2d::default();
+    let mut commands = baryx_2d::CommandBuffer2d::default();
     walk(&mut player, &world, DT, Vec2::ZERO, &mut commands);
     for tick in 1..=180 {
         let t = tick as f32 * DT;
@@ -206,7 +206,7 @@ fn jump_that_peaks_one_centimeter_below_a_one_way_top_falls_back_through() {
         .set_relative_velocity(Vec2::Y * initial_velocity)
         .unwrap();
     let query = world.query_view().unwrap();
-    let mut commands = CharacterCommandBuffer2d::default();
+    let mut commands = baryx_2d::CommandBuffer2d::default();
     let mut apex = f32::NEG_INFINITY;
     for _ in 0..90 {
         player
@@ -229,7 +229,7 @@ fn one_way_passage_survives_an_in_overlap_reversal_and_rollback() {
     let mut player = CharacterVirtual2d::new(CharacterSettings2d::default(), -Vec2::Y)
         .unwrap()
         .with_one_way_surfaces(surfaces.clone());
-    let mut commands = CharacterCommandBuffer2d::default();
+    let mut commands = baryx_2d::CommandBuffer2d::default();
     player.set_relative_velocity(Vec2::Y * 4.).unwrap();
     player
         .update(0.4725, Vec2::ZERO, &query, &mut commands)
@@ -240,7 +240,7 @@ fn one_way_passage_survives_an_in_overlap_reversal_and_rollback() {
     let run = |player: &mut CharacterVirtual2d| {
         player.set_relative_velocity(-Vec2::Y).unwrap();
         assert!(!player.stick_to_floor(&query).unwrap());
-        let mut commands = CharacterCommandBuffer2d::default();
+        let mut commands = baryx_2d::CommandBuffer2d::default();
         (0..48)
             .map(|_| {
                 player
@@ -279,7 +279,7 @@ fn drop_through_fast_ascending_one_way_uses_the_predicted_frame_and_replays() {
     let mut player = CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::Y * 0.82)
         .unwrap()
         .with_one_way_surfaces(surfaces.clone());
-    let mut commands = CharacterCommandBuffer2d::default();
+    let mut commands = baryx_2d::CommandBuffer2d::default();
     walk(&mut player, &world, DT, Vec2::ZERO, &mut commands);
     world.step_with_scheduler(DT, &InlineScheduler).unwrap();
     assert_eq!(player.ground_shape(), Some(shape));
@@ -293,7 +293,7 @@ fn drop_through_fast_ascending_one_way_uses_the_predicted_frame_and_replays() {
     player.capture_state(&mut checkpoint);
     world.capture_snapshot(&mut snapshot);
     let run = |world: &mut World2d, player: &mut CharacterVirtual2d| {
-        let mut commands = CharacterCommandBuffer2d::default();
+        let mut commands = baryx_2d::CommandBuffer2d::default();
         let mut height = player.position().y - world.body_transform(body).unwrap().p.y;
         let mut speed = G.y * DT;
         (0..45)
@@ -359,20 +359,14 @@ fn coplanar_targets_are_pushed_independently_of_contact_plane_merging() {
         };
         let mut player = CharacterVirtual2d::new(settings, Vec2::X * 0.73).unwrap();
         player.set_relative_velocity(Vec2::X * 4.).unwrap();
-        let mut commands = CharacterCommandBuffer2d::default();
+        let mut commands = baryx_2d::CommandBuffer2d::default();
         player
             .update(0.1, Vec2::ZERO, &world.query_view().unwrap(), &mut commands)
             .unwrap();
-        assert!(commands.impulses().iter().all(|push| push.impulse.x > 0.));
-        assert_eq!(
-            commands
-                .impulses()
-                .iter()
-                .map(|push| push.body)
-                .collect::<Vec<_>>(),
-            targets
-        );
-        commands.apply(&mut world).unwrap();
+
+        world
+            .apply_batch_ordered(std::slice::from_mut(&mut commands))
+            .unwrap();
         for target in targets {
             assert!(world.body_velocity(target).unwrap().0.x > 0.);
         }
@@ -396,7 +390,7 @@ fn shrinking_at_the_edge_clears_support_and_preserves_world_velocity() {
         &world,
         DT,
         Vec2::ZERO,
-        &mut CharacterCommandBuffer2d::default(),
+        &mut baryx_2d::CommandBuffer2d::default(),
     );
     world.step_with_scheduler(DT, &InlineScheduler).unwrap();
     assert_eq!(player.ground_body(), Some(body));
@@ -428,7 +422,7 @@ fn supported_one_way_character() -> (CharacterVirtual2d, Vec<u8>, BodyId, ShapeI
         &world,
         DT,
         Vec2::ZERO,
-        &mut CharacterCommandBuffer2d::default(),
+        &mut baryx_2d::CommandBuffer2d::default(),
     );
     assert_eq!(player.ground_shape(), Some(shape));
     let mut bytes = Vec::new();
@@ -545,7 +539,7 @@ fn filters_and_world_precision_rebases_are_part_of_rollback() {
     let mut player = CharacterVirtual2d::new(Default::default(), start).unwrap();
     assert_eq!(player.shift_origin(-start), Err(PhysicsError::NonFinite));
     assert_eq!(
-        player.on_shift_origin_2d(-start),
+        baryx_core::RollbackParticipant::shift_origin(&mut player, -start),
         Err(PhysicsError::NonFinite)
     );
     assert_eq!(player.position(), start);
@@ -571,7 +565,7 @@ fn destroyed_one_way_platform_retires_passage_and_partial_drops_are_invalid() {
     let mut player = CharacterVirtual2d::new(Default::default(), -Vec2::Y)
         .unwrap()
         .with_one_way_surfaces(surfaces);
-    let mut commands = CharacterCommandBuffer2d::default();
+    let mut commands = baryx_2d::CommandBuffer2d::default();
     player.set_relative_velocity(Vec2::Y * 4.).unwrap();
     player
         .update(

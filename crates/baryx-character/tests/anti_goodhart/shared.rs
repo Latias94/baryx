@@ -569,3 +569,136 @@ fn manual_stance_change_honors_peers_and_validation() {
             .unwrap()
     );
 }
+
+#[test]
+fn translating_peer_cannot_pass_through_a_head_on_or_stationary_character() {
+    let mut w = W::new();
+    sync(&mut w);
+    for speed in [0., 10.] {
+        let mut ch = Player::new(Settings::new(ball(V::ZERO)), -V::X).unwrap();
+        let mut other = Player::new(Settings::new(ball(V::ZERO)), V::X).unwrap();
+        other.set_relative_velocity(-V::X * 10.).unwrap();
+        ch.set_relative_velocity(V::X * speed).unwrap();
+        let mut commands = Commands::default();
+        ch.update_with(
+            0.2,
+            V::ZERO,
+            &w.query_view().unwrap(),
+            &[other.as_peer(7)],
+            &mut baryx_character::DefaultContactListener,
+            &mut commands,
+        )
+        .unwrap();
+        assert!(
+            ch.has_collided_with_peer(7),
+            "{speed}: {:?}",
+            ch.active_contacts()
+        );
+        let peer_end = other.position() - V::X * 2.;
+        let gap = peer_end.x - ch.position().x;
+        assert!((0.599..0.66).contains(&gap), "{speed}: gap={gap}");
+    }
+}
+
+#[test]
+fn closing_pistons_signal_crush_once_and_a_stationary_corridor_clears_it() {
+    #[derive(Default)]
+    struct Listener(usize);
+    impl baryx_character::CharacterContactListener<V> for Listener {
+        fn on_crushed(&mut self) {
+            self.0 += 1;
+        }
+    }
+    let mut w = W::new();
+    let walls = [-1., 1.].map(|sign| {
+        let id = w
+            .create_body(Body::kinematic_at(V::X * (sign * 0.42)))
+            .unwrap();
+        w.attach_shape(id, Fixture::new(cube(v(0.1, 2., 2.))))
+            .unwrap();
+        (id, sign)
+    });
+    sync(&mut w);
+    let mut ch = Player::new(Settings::new(ball(V::ZERO)), V::ZERO).unwrap();
+    let mut listener = Listener::default();
+    let mut commands = Commands::default();
+    let mut saved = Vec::new();
+    for (index, closing) in [false, true, false].into_iter().enumerate() {
+        for (id, sign) in walls {
+            let x = if closing { 0.37 } else { 0.42 };
+            w.set_kinematic_target(id, V::X * (sign * x), Q::IDENTITY)
+                .unwrap();
+        }
+        ch.extended_update_with(
+            DT,
+            V::ZERO,
+            UpdateSettings::default(),
+            &w.query_view().unwrap(),
+            &[],
+            &mut listener,
+            &mut commands,
+        )
+        .unwrap();
+        assert_eq!(ch.is_crushed(), closing, "{:?}", ch.active_contacts());
+        assert_eq!(listener.0, usize::from(index > 0));
+        if closing {
+            ch.capture_state(&mut saved);
+        }
+    }
+    ch.restore_state(&saved).unwrap();
+    assert!(ch.is_crushed());
+}
+
+#[test]
+fn fixed_tick_proxy_predicts_velocity_and_manual_sync_teleports() {
+    let mut w = W::new();
+    let proxy = w.create_body(Body::kinematic_at(V::ZERO)).unwrap();
+    let fixture = w.attach_shape(proxy, Fixture::new(ball(V::ZERO))).unwrap();
+    sync(&mut w);
+    let mut ch = Player::new(
+        Settings {
+            enable_inner_body: Some(proxy),
+            enable_inner_body_shape: Some(fixture),
+            ..Settings::new(ball(V::ZERO))
+        },
+        V::ZERO,
+    )
+    .unwrap();
+    let mut commands = Commands::default();
+    assert_eq!(w.query_view().unwrap().shape_owner(fixture), Some(proxy));
+    ch.set_relative_velocity(V::X * 3.).unwrap();
+    ch.update(DT, V::ZERO, &w.query_view().unwrap(), &mut commands)
+        .unwrap();
+    apply(&mut w, &mut commands);
+    assert_eq!(w.body_transform(proxy).unwrap().p, V::ZERO);
+    let velocity = w.try_predicted_step_velocity(proxy, DT).unwrap().0;
+    assert!((velocity - V::X * 3.).length() < 1e-5, "{velocity:?}");
+    advance(&mut w, DT);
+    assert_eq!(w.body_transform(proxy).unwrap().p, ch.position());
+    commands.clear(1);
+    sync(&mut w);
+    ch.set_position(V::Y).unwrap();
+    ch.sync_inner_body(&w.query_view().unwrap(), &mut commands)
+        .unwrap();
+    apply(&mut w, &mut commands);
+    assert_eq!(w.body_transform(proxy).unwrap().p, V::Y);
+}
+
+#[test]
+fn detached_participant_clone_and_digest_are_independent_and_restore_is_atomic() {
+    use baryx_core::RollbackParticipant;
+    let original = Player::new(Settings::default(), V::ZERO).unwrap();
+    let mut ch = original.clone();
+    let mut bytes = vec![1, 2, 3];
+    RollbackParticipant::capture_state(&original, &mut bytes);
+    assert_eq!(&bytes[..3], &[1, 2, 3]);
+    ch.set_position(V::X).unwrap();
+    let moved = ch.state_digest();
+    assert_ne!(original.state_digest(), moved);
+    assert_eq!(original.position(), V::ZERO);
+    assert!(RollbackParticipant::validate_state(&ch, &bytes[3..bytes.len() - 1]).is_err());
+    assert!(RollbackParticipant::restore_state(&mut ch, &bytes[3..bytes.len() - 1]).is_err());
+    assert_eq!(ch.state_digest(), moved);
+    RollbackParticipant::restore_state(&mut ch, &bytes[3..]).unwrap();
+    assert_eq!(ch.state_digest(), original.state_digest());
+}

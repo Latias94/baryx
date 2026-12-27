@@ -21,9 +21,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         }
         if let Some(shape) = self.proxy_shape {
             let body = self.proxy.ok_or(PhysicsError::InvalidHandle)?;
-            let mut owned = false;
-            query.visit_shapes(|id, owner, _| owned |= id == shape && owner == body);
-            if !owned {
+            if query.shape_owner(shape) != Some(body) {
                 return Err(PhysicsError::InvalidHandle);
             }
         }
@@ -59,9 +57,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
                 .ok_or(PhysicsError::InvalidHandle)?
                 .shape;
             let target = if let Some(sid) = self.proxy_shape {
-                let mut owned = false;
-                query.visit_shapes(|id, owner, _| owned |= id == sid && owner == body);
-                if !owned {
+                if query.shape_owner(sid) != Some(body) {
                     return Err(PhysicsError::InvalidHandle);
                 }
                 Some(sid)
@@ -97,7 +93,12 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         }))
     }
 
-    pub(super) fn emit_proxy_sync(&mut self, proxy: Proxy3d<P>, commands: &mut CommandBuffer3d<P>) {
+    pub(super) fn emit_proxy_sync(
+        &mut self,
+        proxy: Proxy3d<P>,
+        commands: &mut CommandBuffer3d<P>,
+        during_step: bool,
+    ) {
         let Some(ProxySync {
             body,
             current,
@@ -109,7 +110,14 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         let (pos, rot) = Self::proxy_pose_for(self.state, self.rotation);
         let bits = |q: Quat| [q.x, q.y, q.z, q.w].map(f32::to_bits);
         if !current.p.total_cmp_coords(pos).is_eq() || bits(current.q) != bits(rot) {
-            commands.push(body, BodyWrite3d::Pose(pos, rot));
+            commands.push(
+                body,
+                if during_step {
+                    BodyWrite3d::Target(pos, rot)
+                } else {
+                    BodyWrite3d::Pose(pos, rot)
+                },
+            );
         }
         if let Some((sid, shape)) = replacement {
             commands.push(
@@ -131,16 +139,13 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         commands: &mut CommandBuffer3d<P>,
     ) -> Result {
         self.validate_proxy(query)?;
-        self.sync_from_shared();
         let proxy = self.prepare_proxy_sync(query, self.state.profile)?;
-        self.emit_proxy_sync(proxy, commands);
-        self.publish_shared();
+        self.emit_proxy_sync(proxy, commands, false);
         Ok(())
     }
 
     /// Refreshes the cached support velocity using the platform's instantaneous velocity plus conveyor tangent speed.
     pub fn update_ground_velocity(&mut self, query: &QueryView3d<'_, P>) -> Result {
-        self.sync_from_shared();
         motion::refresh_velocity(&mut self.state, |contact| {
             if contact.peer.is_some() {
                 return Ok(Some(contact.velocity));
@@ -153,7 +158,6 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
                 Ok(None)
             }
         })?;
-        self.publish_shared();
         Ok(())
     }
 
@@ -166,7 +170,6 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
     ) -> Result {
         finite(dt.is_finite())?;
         check((1e-8..=1e3).contains(&dt))?;
-        self.sync_from_shared();
         let position = self.state.position;
         motion::refresh_velocity(&mut self.state, |contact| {
             if contact.peer.is_some() {
@@ -201,7 +204,6 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
                 None => Ok(None),
             }
         })?;
-        self.publish_shared();
         Ok(())
     }
 
@@ -220,7 +222,6 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
     ) -> Result {
         self.validate_proxy(query)?;
         validate_peers_3d(peers)?;
-        self.sync_from_shared();
         let cfg = self.state.tuning(self.static_cfg);
         let shape = &self.profiles[self.state.profile.0 as usize].shape;
         let mut scene = self.query_scratch.bind(
@@ -243,7 +244,6 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             listener,
             &mut self.scratch,
         )?;
-        self.publish_shared();
         Ok(())
     }
 
@@ -292,7 +292,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         )
     }
 
-    /// Runs one fixed-duration motion tick and appends ordered `ImpulseAtPoint` pushes and proxy `Pose`.
+    /// Runs one fixed-duration motion tick and appends ordered `ImpulseAtPoint` pushes and proxy `Target`.
     /// Pass a finite positive duration and external gravity for airborne and steep-slope motion.
     pub fn extended_update(
         &mut self,
@@ -329,7 +329,6 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         check((1e-8..=1e3).contains(&dt))?;
         self.validate_proxy(query)?;
         validate_peers_3d(peers)?;
-        self.sync_from_shared();
         let (state, rotation) = self.solve_motion(
             (self.state, self.rotation),
             dt,
@@ -339,7 +338,11 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             peers,
             listener,
         )?;
-        self.commit_motion(state, rotation, query, commands)
+        self.commit_motion(state, rotation, query, commands)?;
+        if self.state.crushed {
+            listener.on_crushed();
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -396,8 +399,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         }
         self.rotation = rotation;
         self.state = state;
-        self.emit_proxy_sync(proxy, commands);
-        self.publish_shared();
+        self.emit_proxy_sync(proxy, commands, true);
         Ok(())
     }
 
@@ -417,7 +419,6 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         self.validate_proxy(query)?;
         validate_peers_3d(peers)?;
         finite(displacement.length_squared().is_finite())?;
-        self.sync_from_shared();
         let cfg = self.state.tuning(self.static_cfg);
         if !motion::stair_preconditions(cfg, self.state, displacement) {
             return Ok(false);
@@ -457,7 +458,6 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             listener,
         )?;
         self.state = state;
-        self.publish_shared();
         Ok(true)
     }
 
@@ -475,7 +475,6 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
     ) -> Result<bool> {
         self.validate_proxy(query)?;
         validate_peers_3d(peers)?;
-        self.sync_from_shared();
         let cfg = self.state.tuning(self.static_cfg);
         let mut scene = self.query_scratch.bind(
             query,
@@ -497,9 +496,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             &mut scene,
             listener,
         )?;
-        if snapped {
-            self.publish_shared();
-        }
+
         Ok(snapped)
     }
 }

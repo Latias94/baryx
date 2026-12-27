@@ -1,7 +1,7 @@
 //! Side-scrolling and top-down character controllers over published 2D queries.
 
 mod geometry;
-mod shared;
+
 #[macro_use]
 mod scene;
 mod actions;
@@ -23,7 +23,7 @@ use self::geometry::rotation_valid;
 use crate::state::*;
 use alloc::vec::Vec;
 use baryx_2d::{
-    BackFaceMode2d, BodyWrite2d, CommandBuffer2d, OneWaySurface2d, QueryFilter2d, ShapeDesc2d,
+    BackFaceMode2d, OneWaySurface2d, QueryFilter2d,
     geom::{Capsule2d, Shape2d},
 };
 #[cfg(feature = "f64-world")]
@@ -173,142 +173,5 @@ impl OneWaySurfaces2d {
             digest.float(rule.tolerance);
         }
         digest.finalize()
-    }
-}
-
-/// One capped impulse applied at a world contact point on a dynamic 2D body.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CharacterImpulse2d<P = Vec2> {
-    /// Dynamic target body.
-    pub body: BodyId,
-    /// World-space application point (induces linear and angular response).
-    pub point: P,
-    /// World-space linear impulse.
-    pub impulse: Vec2,
-}
-
-/// Reusable ordered 2D character command stream (impulses, inner-body poses, and shape updates).
-///
-/// Both `CharacterCommandBuffer2d<P>` and [`baryx_2d::CommandBuffer2d<P>`] implement
-/// [`CharacterCommands2d<P>`] and may be passed directly to `update` / `extended_update` /
-/// `sync_inner_body`.
-pub struct CharacterCommandBuffer2d<P = Vec2> {
-    impulses: Vec<CharacterImpulse2d<P>>,
-    staged_velocities: Vec<(BodyId, Vec2, f32)>,
-    poses: Vec<(BodyId, P, Rot2)>,
-    shape_updates: Vec<(BodyId, ShapeId, ShapeDesc2d)>,
-}
-
-impl<P> Default for CharacterCommandBuffer2d<P> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<P> CharacterCommandBuffer2d<P> {
-    /// Creates an empty stream.
-    pub const fn new() -> Self {
-        Self {
-            impulses: Vec::new(),
-            staged_velocities: Vec::new(),
-            poses: Vec::new(),
-            shape_updates: Vec::new(),
-        }
-    }
-
-    /// Returns impulse writes in emission order.
-    pub fn impulses(&self) -> &[CharacterImpulse2d<P>] {
-        &self.impulses
-    }
-
-    /// Returns queued inner-body poses in emission order.
-    pub fn poses(&self) -> &[(BodyId, P, Rot2)] {
-        &self.poses
-    }
-
-    /// Returns queued inner-body shape replacements in emission order.
-    pub fn shape_updates(&self) -> &[(BodyId, ShapeId, ShapeDesc2d)] {
-        &self.shape_updates
-    }
-
-    /// Clears submitted or abandoned commands without releasing their storage.
-    pub fn clear(&mut self) {
-        self.impulses.clear();
-        self.staged_velocities.clear();
-        self.poses.clear();
-        self.shape_updates.clear();
-    }
-
-    /// Moves all recorded writes into an ordered [`CommandBuffer2d`] and clears `self`.
-    pub fn drain_into(&mut self, out: &mut CommandBuffer2d<P>)
-    where
-        P: Copy,
-    {
-        for (body, sid, desc) in self.shape_updates.drain(..) {
-            out.push(body, BodyWrite2d::SetShape(sid, desc));
-        }
-        for (body, pos, rot) in self.poses.drain(..) {
-            out.push(body, BodyWrite2d::Pose(pos, rot));
-        }
-        for push in self.impulses.drain(..) {
-            out.push(
-                push.body,
-                BodyWrite2d::ImpulseAtPoint(push.impulse, push.point),
-            );
-        }
-    }
-}
-
-/// Push stream for a world with f64 positions.
-#[cfg(feature = "f64-world")]
-pub type CharacterCommandBuffer2dF64 = CharacterCommandBuffer2d<DVec2>;
-
-mod sealed {
-    pub trait Sealed {}
-}
-
-/// Command sink accepted by 2D character updates and inner-body synchronization.
-///
-/// Implemented for both [`CharacterCommandBuffer2d<P>`] and [`baryx_2d::CommandBuffer2d<P>`].
-pub trait CharacterCommands2d<P>: sealed::Sealed {
-    /// Records an impulse at a world-space application point.
-    fn push_impulse_at_point(&mut self, body: BodyId, impulse: Vec2, point: P);
-    /// Records an inner-body pose update without synthetic velocity.
-    fn push_proxy_pose(&mut self, body: BodyId, position: P, rotation: Rot2);
-    /// Records an inner-body fixture replacement.
-    fn push_proxy_shape(&mut self, body: BodyId, shape: ShapeId, desc: ShapeDesc2d);
-}
-
-impl<P> sealed::Sealed for CharacterCommandBuffer2d<P> {}
-impl<P: Copy> CharacterCommands2d<P> for CharacterCommandBuffer2d<P> {
-    fn push_impulse_at_point(&mut self, body: BodyId, impulse: Vec2, point: P) {
-        self.impulses.push(CharacterImpulse2d {
-            body,
-            point,
-            impulse,
-        });
-    }
-
-    fn push_proxy_pose(&mut self, body: BodyId, position: P, rotation: Rot2) {
-        self.poses.push((body, position, rotation));
-    }
-
-    fn push_proxy_shape(&mut self, body: BodyId, shape: ShapeId, desc: ShapeDesc2d) {
-        self.shape_updates.push((body, shape, desc));
-    }
-}
-
-impl<P> sealed::Sealed for CommandBuffer2d<P> {}
-impl<P: Copy> CharacterCommands2d<P> for CommandBuffer2d<P> {
-    fn push_impulse_at_point(&mut self, body: BodyId, impulse: Vec2, point: P) {
-        self.push(body, BodyWrite2d::ImpulseAtPoint(impulse, point));
-    }
-
-    fn push_proxy_pose(&mut self, body: BodyId, position: P, rotation: Rot2) {
-        self.push(body, BodyWrite2d::Pose(position, rotation));
-    }
-
-    fn push_proxy_shape(&mut self, body: BodyId, shape: ShapeId, desc: ShapeDesc2d) {
-        self.push(body, BodyWrite2d::SetShape(shape, desc));
     }
 }
