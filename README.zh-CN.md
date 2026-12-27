@@ -8,9 +8,9 @@
 
 # Baryx
 
-**纯 Rust 打造的确定性 2D / 3D 刚体与柔体物理引擎**
+**相同输入，相同物理——无论哪台设备，永远不失步。**
 
-跨 x86-64、AArch64 与 WebAssembly 的逐比特一致固定步长仿真——在回滚网络同步下依然全程开启宽 SIMD 与多线程。
+为真实游戏打造的纯 Rust 2D / 3D 物理引擎，内置角色、载具、布娃娃、绳索、重力场与软体布料，在 Windows、macOS、ARM 与浏览器上跑出完全一致的结果。
 
 [![CI](https://github.com/Latias94/baryx/actions/workflows/ci.yml/badge.svg)](https://github.com/Latias94/baryx/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-45efb5)](#许可证)
@@ -19,7 +19,7 @@
 [![WASM](https://img.shields.io/badge/WASM-simd128-7965d6)](#cargo-特性)
 [![Docs](https://img.shields.io/badge/docs-guide-0e7490)](https://frankorz.com/baryx/zh-cn/)
 
-[**在线 WASM 演练场（14 个场景）**](https://frankorz.com/baryx/zh-cn/showcase/playground/) · [**双端回放与实时调试器**](https://frankorz.com/baryx/zh-cn/showcase/replayer/) · [**使用指南**](https://frankorz.com/baryx/zh-cn/) · [**宿主引擎集成**](https://github.com/Latias94/baryx/blob/main/docs/host-integration.zh-CN.md) · [API 文档](https://docs.rs/baryx) · [基准测试](#基准测试) · [示例](#示例)
+[**在线 WASM 演练场（18 个场景）**](https://frankorz.com/baryx/zh-cn/showcase/playground/) · [**双端回放与实时调试器**](https://frankorz.com/baryx/zh-cn/showcase/replayer/) · [**关联生态**](https://frankorz.com/baryx/zh-cn/showcase/ecosystem/) · [**使用指南**](https://frankorz.com/baryx/zh-cn/) · [**宿主引擎集成**](https://github.com/Latias94/baryx/blob/main/docs/host-integration.zh-CN.md) · [API 文档](https://docs.rs/baryx) · [基准测试](#基准测试) · [示例](#示例)
 
 [English](https://github.com/Latias94/baryx/blob/main/README.md) · **简体中文**
 
@@ -213,7 +213,7 @@ baryx = { version = "0.4", default-features = false, features = ["3d"] }
 
 ## 示例
 
-通过 `cargo run --locked --all-features --example <name>` 运行任意示例（或仅传入下表列出的最小 feature 集）。可在 [示例画廊](https://frankorz.com/baryx/zh-cn/showcase/examples/) 与 [在线 WASM 演练场](https://frankorz.com/baryx/zh-cn/showcase/playground/) 中浏览全部卡片、实时录制与 14 个浏览器交互演示。
+通过 `cargo run --locked --all-features --example <name>` 运行任意示例（或仅传入下表列出的最小 feature 集）。可在 [示例画廊](https://frankorz.com/baryx/zh-cn/showcase/examples/) 与 [在线 WASM 演练场](https://frankorz.com/baryx/zh-cn/showcase/playground/) 中浏览全部卡片、实时录制与 18 个浏览器交互演示。
 
 | 示例 | 最小特性集 | 演示内容 |
 | --- | --- | --- |
@@ -245,7 +245,7 @@ baryx = { version = "0.4", default-features = false, features = ["3d"] }
 
 ## 文档与贡献
 
-- **使用指南与在线演练场**：[frankorz.com/baryx/zh-cn](https://frankorz.com/baryx/zh-cn/)
+- **使用指南与在线演练场**：[frankorz.com/baryx/zh-cn](https://frankorz.com/baryx/zh-cn/) · [关联生态](https://frankorz.com/baryx/zh-cn/showcase/ecosystem/)
 - **宿主引擎集成指南**：[docs/host-integration.zh-CN.md](https://github.com/Latias94/baryx/blob/main/docs/host-integration.zh-CN.md)
 - **架构与 ADR**：[ARCHITECTURE.md](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md) · [docs/adr/README.md](https://github.com/Latias94/baryx/blob/main/docs/adr/README.md)
 - **版本发布记录**：[CHANGELOG.md](https://github.com/Latias94/baryx/blob/main/CHANGELOG.md)

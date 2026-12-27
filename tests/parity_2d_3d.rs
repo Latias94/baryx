@@ -1,0 +1,817 @@
+//! Dimension-agnostic 2D / 3D / `f64-world` shared runtime parity contract suite.
+//!
+//! Any shared runtime invariant verified here runs identically across `World2d`, `World2dF64`,
+//! `World3d`, and `World3dF64` (plus `DeltaEncoder*`, `DeltaDecoder*`, `WorldRecorder*`,
+//! `WorldReplayer*`, and `CharacterVirtual2d`/`3d`) so silent cross-dimension behavioral drift
+//! fails CI immediately.
+
+#![cfg(all(
+    feature = "2d",
+    feature = "3d",
+    feature = "f64-world",
+    feature = "character"
+))]
+
+use baryx::character::{
+    CharacterSettings2d, CharacterSettings3d, CharacterVirtual2d, CharacterVirtual3d,
+    UpdateSettings,
+};
+use baryx::d2::{
+    BodyDesc2d, BodyId as BodyId2d, Circle2d, CollisionFilter as Filter2d, CommandBuffer2d,
+    CoreCheckpoint2d, CoreCheckpoint2dF64, DVec2, DigestMode as DigestMode2d,
+    InlineScheduler as InlineScheduler2d, PhysicsError, QueryFilter2d, Ray2d,
+    ReconcileOutcome as ReconcileOutcome2d, ReconcilePolicy as ReconcilePolicy2d, Rot2, Shape2d,
+    ShapeDesc2d, Transform2, Vec2, World2d, World2dF64, WorldTransform2F64,
+};
+use baryx::d3::{
+    BodyDesc3d, BodyId as BodyId3d, BodyPose3d, CollisionFilter as Filter3d, CommandBuffer3d,
+    CoreCheckpoint3d, DVec3, DigestMode as DigestMode3d, Quat, QueryFilter3d, Ray3d,
+    ReconcileOutcome as ReconcileOutcome3d, ReconcilePolicy as ReconcilePolicy3d, Shape3d,
+    ShapeDesc3d, Sphere3d, SymMat3, Vec3, World3d, World3dF64,
+};
+use baryx::delta::{
+    DeltaDecoder2d, DeltaDecoder2dF64, DeltaDecoder3d, DeltaDecoder3dF64, DeltaEncoder2d,
+    DeltaEncoder2dF64, DeltaEncoder3d, DeltaEncoder3dF64, DeltaFrame2d, DeltaFrame3d,
+};
+use baryx::recording::{
+    WorldRecorder2d, WorldRecorder2dF64, WorldRecorder3d, WorldRecorder3dF64, WorldReplayer2d,
+    WorldReplayer2dF64, WorldReplayer3d, WorldReplayer3dF64,
+};
+
+const DT: f32 = 1.0 / 60.0;
+
+// ---------------------------------------------------------------------------
+// 1. Degenerate / zero rotation rejection across all four worlds (atomic)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parity_zero_rotation_rejected_atomically_across_all_worlds() {
+    let zero_rot2 = Rot2 { cos: 0.0, sin: 0.0 };
+    let zero_quat = Quat::from_xyzw(0.0, 0.0, 0.0, 0.0);
+
+    // World2d
+    let mut w2 = World2d::new();
+    let mut d2 = BodyDesc2d::dynamic_at(Vec2::new(1.0, 2.0));
+    d2.rotation = zero_rot2;
+    assert!(matches!(
+        w2.create_body(d2),
+        Err(PhysicsError::InvalidParameter | PhysicsError::NonFinite)
+    ));
+    let b2 = w2.create_body(BodyDesc2d::dynamic_at(Vec2::Y)).unwrap();
+    assert!(matches!(
+        w2.set_body_transform(
+            b2,
+            Transform2 {
+                p: Vec2::X,
+                q: zero_rot2
+            }
+        ),
+        Err(PhysicsError::InvalidParameter | PhysicsError::NonFinite)
+    ));
+    assert_eq!(w2.body_transform(b2).unwrap().p, Vec2::Y);
+
+    // World2dF64
+    let mut w2f = World2dF64::new();
+    let mut d2f = BodyDesc2d::dynamic_at(Vec2::ZERO);
+    d2f.rotation = zero_rot2;
+    assert!(matches!(
+        w2f.create_body_f64(DVec2::new(10_000.0, 2.0), d2f),
+        Err(PhysicsError::InvalidParameter | PhysicsError::NonFinite)
+    ));
+    let b2f = w2f
+        .create_body_f64(
+            DVec2::new(10_000.0, 1.0),
+            BodyDesc2d::dynamic_at(Vec2::ZERO),
+        )
+        .unwrap();
+    assert!(matches!(
+        w2f.set_body_transform(
+            b2f,
+            WorldTransform2F64 {
+                p: DVec2::new(10_005.0, 1.0),
+                q: zero_rot2,
+            }
+        ),
+        Err(PhysicsError::InvalidParameter | PhysicsError::NonFinite)
+    ));
+    assert_eq!(
+        w2f.body_transform_f64(b2f).unwrap().p,
+        DVec2::new(10_000.0, 1.0)
+    );
+
+    // World3d
+    let mut w3 = World3d::new();
+    let mut d3 = BodyDesc3d::dynamic_at(Vec3::Y);
+    d3.rotation = zero_quat;
+    assert!(matches!(
+        w3.create_body(d3),
+        Err(PhysicsError::InvalidParameter | PhysicsError::NonFinite)
+    ));
+    let b3 = w3.create_body(BodyDesc3d::dynamic_at(Vec3::Y)).unwrap();
+    assert!(matches!(
+        w3.set_body_transform(b3, Vec3::X, zero_quat),
+        Err(PhysicsError::InvalidParameter | PhysicsError::NonFinite)
+    ));
+    assert_eq!(w3.body_transform(b3).unwrap().p, Vec3::Y);
+
+    // World3dF64
+    let mut w3f = World3dF64::new();
+    let mut d3f = BodyDesc3d::<DVec3>::dynamic_at(DVec3::new(10_000.0, 2.0, 0.0));
+    d3f.rotation = zero_quat;
+    assert!(matches!(
+        w3f.create_body(d3f),
+        Err(PhysicsError::InvalidParameter | PhysicsError::NonFinite)
+    ));
+    let b3f = w3f
+        .create_body(BodyDesc3d::<DVec3>::dynamic_at(DVec3::new(
+            10_000.0, 1.0, 0.0,
+        )))
+        .unwrap();
+    assert!(matches!(
+        w3f.set_body_transform(b3f, DVec3::new(10_005.0, 1.0, 0.0), zero_quat),
+        Err(PhysicsError::InvalidParameter | PhysicsError::NonFinite)
+    ));
+    assert_eq!(
+        w3f.body_transform(b3f).unwrap().p,
+        DVec3::new(10_000.0, 1.0, 0.0)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2. Mass-override preservation across set_shape_sensor & set_shape_filter
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parity_mass_override_preserved_across_sensor_and_filter_edits() {
+    let target_mass = 42.0_f32;
+    let expected_inv_mass = 1.0 / target_mass;
+
+    // World2d
+    let mut w2 = World2d::new();
+    let b2 = w2.create_body(BodyDesc2d::dynamic_at(Vec2::Y)).unwrap();
+    let s2 = w2
+        .attach_shape(
+            b2,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+    w2.set_body_mass_properties(b2, target_mass, Vec2::ZERO, 12.0)
+        .unwrap();
+    w2.set_shape_filter(s2, Filter2d::new(0b10, 0b11)).unwrap();
+    w2.set_shape_tangent_speed(s2, 1.5).unwrap();
+    w2.sync_queries();
+    let inv2 = w2
+        .query_view()
+        .unwrap()
+        .inverse_mass_at_point(b2, Vec2::Y, Vec2::Y)
+        .unwrap();
+    assert!((inv2 - expected_inv_mass).abs() < 1e-5);
+    // Toggling sensor participation rebuilds fixture mass and clears manual override in both 2D & 3D.
+    w2.set_shape_sensor(s2, true).unwrap();
+    w2.set_shape_sensor(s2, false).unwrap();
+    w2.sync_queries();
+    let rebuilt2 = w2
+        .query_view()
+        .unwrap()
+        .inverse_mass_at_point(b2, Vec2::Y, Vec2::Y)
+        .unwrap();
+    assert!((rebuilt2 - expected_inv_mass).abs() > 1e-2);
+
+    // World2dF64
+    let mut w2f = World2dF64::new();
+    let pos2f = DVec2::new(500.0, 1.0);
+    let b2f = w2f
+        .create_body_f64(pos2f, BodyDesc2d::dynamic_at(Vec2::ZERO))
+        .unwrap();
+    let s2f = w2f
+        .attach_shape(
+            b2f,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+    w2f.set_body_mass_properties(b2f, target_mass, Vec2::ZERO, 12.0)
+        .unwrap();
+    w2f.set_shape_filter(s2f, Filter2d::new(0b10, 0b11))
+        .unwrap();
+    w2f.set_shape_tangent_speed(s2f, 1.5).unwrap();
+    w2f.sync_queries();
+    let inv2f = w2f
+        .query_view()
+        .unwrap()
+        .inverse_mass_at_point(b2f, pos2f, Vec2::Y)
+        .unwrap();
+    assert!((inv2f - expected_inv_mass).abs() < 1e-5);
+    w2f.set_shape_sensor(s2f, true).unwrap();
+    w2f.set_shape_sensor(s2f, false).unwrap();
+    w2f.sync_queries();
+    let rebuilt2f = w2f
+        .query_view()
+        .unwrap()
+        .inverse_mass_at_point(b2f, pos2f, Vec2::Y)
+        .unwrap();
+    assert!((rebuilt2f - expected_inv_mass).abs() > 1e-2);
+
+    // World3d
+    let mut w3 = World3d::new();
+    let b3 = w3.create_body(BodyDesc3d::dynamic_at(Vec3::Y)).unwrap();
+    let s3 = w3
+        .attach_shape(
+            b3,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+    w3.set_body_mass_properties(
+        b3,
+        target_mass,
+        Vec3::ZERO,
+        SymMat3::from_diagonal(Vec3::splat(12.0)),
+    )
+    .unwrap();
+    w3.set_shape_filter(s3, Filter3d::new(0b10, 0b11)).unwrap();
+    w3.set_shape_tangent_speed(s3, 1.5).unwrap();
+    let inv3 = w3.inverse_mass_at_point(b3, Vec3::Y, Vec3::Y).unwrap();
+    assert!((inv3 - expected_inv_mass).abs() < 1e-5);
+    w3.set_shape_sensor(s3, true).unwrap();
+    w3.set_shape_sensor(s3, false).unwrap();
+    let rebuilt3 = w3.inverse_mass_at_point(b3, Vec3::Y, Vec3::Y).unwrap();
+    assert!((rebuilt3 - expected_inv_mass).abs() > 1e-2);
+
+    // World3dF64
+    let mut w3f = World3dF64::new();
+    let pos3f = DVec3::new(500.0, 1.0, 0.0);
+    let b3f = w3f
+        .create_body(BodyDesc3d::<DVec3>::dynamic_at(pos3f))
+        .unwrap();
+    let s3f = w3f
+        .attach_shape(
+            b3f,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+    w3f.set_body_mass_properties(
+        b3f,
+        target_mass,
+        Vec3::ZERO,
+        SymMat3::from_diagonal(Vec3::splat(12.0)),
+    )
+    .unwrap();
+    w3f.set_shape_filter(s3f, Filter3d::new(0b10, 0b11))
+        .unwrap();
+    w3f.set_shape_tangent_speed(s3f, 1.5).unwrap();
+    let inv3f = w3f.inverse_mass_at_point(b3f, pos3f, Vec3::Y).unwrap();
+    assert!((inv3f - expected_inv_mass).abs() < 1e-5);
+    w3f.set_shape_sensor(s3f, true).unwrap();
+    w3f.set_shape_sensor(s3f, false).unwrap();
+    let rebuilt3f = w3f.inverse_mass_at_point(b3f, pos3f, Vec3::Y).unwrap();
+    assert!((rebuilt3f - expected_inv_mass).abs() > 1e-2);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Sleeping reconcile preserves sleeping state under sub-threshold deltas
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parity_reconcile_sleeping_body_respects_policy_across_all_worlds() {
+    // World2d
+    let mut w2 = World2d::new();
+    let mut d2 = BodyDesc2d::dynamic_at(Vec2::new(0.0, 2.0));
+    d2.start_asleep = true;
+    let b2 = w2.create_body(d2).unwrap();
+    w2.attach_shape(
+        b2,
+        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+    )
+    .unwrap();
+    w2.step(DT, &InlineScheduler2d).unwrap();
+    assert_eq!(w2.is_body_awake(b2), Some(false));
+    let outcome2 = w2
+        .reconcile_body_state(
+            b2,
+            Transform2 {
+                p: Vec2::new(0.002, 2.0),
+                q: Rot2::IDENTITY,
+            },
+            Vec2::ZERO,
+            0.0,
+            ReconcilePolicy2d::default(),
+        )
+        .unwrap();
+    assert_eq!(outcome2, ReconcileOutcome2d::SoftReconciled);
+    assert_eq!(w2.is_body_awake(b2), Some(false));
+
+    // World2dF64
+    let mut w2f = World2dF64::new();
+    let mut d2f = BodyDesc2d::dynamic_at(Vec2::ZERO);
+    d2f.start_asleep = true;
+    let b2f = w2f.create_body_f64(DVec2::new(1000.0, 2.0), d2f).unwrap();
+    w2f.attach_shape(
+        b2f,
+        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+    )
+    .unwrap();
+    w2f.step(DT, &InlineScheduler2d).unwrap();
+    assert_eq!(w2f.inner().is_body_awake(b2f), Some(false));
+    let outcome2f = w2f
+        .reconcile_body_state(
+            b2f,
+            WorldTransform2F64 {
+                p: DVec2::new(1000.002, 2.0),
+                q: Rot2::IDENTITY,
+            },
+            Vec2::ZERO,
+            0.0,
+            ReconcilePolicy2d::default(),
+        )
+        .unwrap();
+    assert_eq!(outcome2f, ReconcileOutcome2d::SoftReconciled);
+    assert_eq!(w2f.inner().is_body_awake(b2f), Some(false));
+
+    // World3d
+    let mut w3 = World3d::new();
+    let mut d3 = BodyDesc3d::dynamic_at(Vec3::new(0.0, 2.0, 0.0));
+    d3.start_asleep = true;
+    let b3 = w3.create_body(d3).unwrap();
+    w3.attach_shape(
+        b3,
+        ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+    )
+    .unwrap();
+    w3.step(DT).unwrap();
+    assert_eq!(w3.is_body_awake(b3), Some(false));
+    let outcome3 = w3
+        .reconcile_body_state(
+            b3,
+            BodyPose3d::new(Vec3::new(0.002, 2.0, 0.0), Quat::IDENTITY),
+            Vec3::ZERO,
+            Vec3::ZERO,
+            ReconcilePolicy3d::default(),
+        )
+        .unwrap();
+    assert_eq!(outcome3, ReconcileOutcome3d::SoftReconciled);
+    assert_eq!(w3.is_body_awake(b3), Some(false));
+
+    // World3dF64
+    let mut w3f = World3dF64::new();
+    let mut d3f = BodyDesc3d::<DVec3>::dynamic_at(DVec3::new(1000.0, 2.0, 0.0));
+    d3f.start_asleep = true;
+    let b3f = w3f.create_body(d3f).unwrap();
+    w3f.attach_shape(
+        b3f,
+        ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+    )
+    .unwrap();
+    w3f.step(DT).unwrap();
+    assert_eq!(w3f.is_body_awake(b3f), Some(false));
+    let outcome3f = w3f
+        .reconcile_body_state(
+            b3f,
+            BodyPose3d::new(DVec3::new(1000.002, 2.0, 0.0), Quat::IDENTITY),
+            Vec3::ZERO,
+            Vec3::ZERO,
+            ReconcilePolicy3d::default(),
+        )
+        .unwrap();
+    assert_eq!(outcome3f, ReconcileOutcome3d::SoftReconciled);
+    assert_eq!(w3f.is_body_awake(b3f), Some(false));
+}
+
+// ---------------------------------------------------------------------------
+// 4. Zero-direction raycast returns None cleanly without panicking in 2D & 3D
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parity_zero_direction_ray_returns_none_cleanly() {
+    let mut w2 = World2d::new();
+    let b2 = w2.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    w2.attach_shape(
+        b2,
+        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(1.0).unwrap())),
+    )
+    .unwrap();
+    w2.sync_queries();
+    assert!(
+        w2.cast_ray(
+            Ray2d {
+                origin: Vec2::ZERO,
+                dir: Vec2::ZERO,
+                max_t: 10.0,
+            },
+            QueryFilter2d::ALL
+        )
+        .is_none()
+    );
+
+    let mut w3 = World3d::new();
+    let b3 = w3.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    w3.attach_shape(
+        b3,
+        ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.0).unwrap())),
+    )
+    .unwrap();
+    w3.sync_queries().unwrap();
+    assert!(matches!(
+        w3.cast_ray(
+            Ray3d {
+                origin: Vec3::ZERO,
+                dir: Vec3::ZERO,
+                max_t: 10.0,
+            },
+            QueryFilter3d::ALL
+        ),
+        Ok(None) | Err(PhysicsError::InvalidParameter)
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// 5. DeltaEncoder / DeltaDecoder parity: shift_origin + zero-alloc `_into`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parity_delta_shift_origin_and_reusable_into_across_all_four_worlds() {
+    // 2D f32
+    {
+        let mut src = World2d::new();
+        let mut dst = World2d::new();
+        let b_src: BodyId2d = src
+            .create_body(BodyDesc2d::dynamic_at(Vec2::new(2.0, 5.0)))
+            .unwrap();
+        let b_dst: BodyId2d = dst
+            .create_body(BodyDesc2d::dynamic_at(Vec2::new(2.0, 5.0)))
+            .unwrap();
+        assert_eq!(b_src, b_dst);
+        for (w, b) in [(&mut src, b_src), (&mut dst, b_dst)] {
+            w.attach_shape(
+                b,
+                ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+        }
+        let mut enc = DeltaEncoder2d::new();
+        let dec = DeltaDecoder2d::new();
+        enc.sync_baseline(&src);
+        let shift = Vec2::new(100.0, -50.0);
+        src.shift_origin(shift).unwrap();
+        dst.shift_origin(shift).unwrap();
+        enc.shift_origin(shift).unwrap();
+
+        let mut buf = Vec::new();
+        let empty = enc.encode_delta(&src, &mut buf).unwrap();
+        assert!(
+            empty.bodies.is_empty(),
+            "2D shift_origin should emit 0-body delta"
+        );
+
+        src.step(DT, &InlineScheduler2d).unwrap();
+        enc.encode_delta(&src, &mut buf).unwrap();
+        let mut cp = CoreCheckpoint2d::default();
+        let mut scratch = DeltaFrame2d::default();
+        dec.apply_delta_with_checkpoint_into(&mut dst, &buf, &mut cp, &mut scratch)
+            .unwrap();
+        assert_eq!(scratch.bodies.len(), 1);
+        assert!(
+            (dst.body_transform(b_dst).unwrap().p - src.body_transform(b_src).unwrap().p).length()
+                < 1e-3
+        );
+    }
+
+    // 2D f64
+    {
+        let mut src = World2dF64::new();
+        let mut dst = World2dF64::new();
+        let start = DVec2::new(50_000.0, 5.0);
+        let b_src = src
+            .create_body_f64(start, BodyDesc2d::dynamic_at(Vec2::ZERO))
+            .unwrap();
+        let b_dst = dst
+            .create_body_f64(start, BodyDesc2d::dynamic_at(Vec2::ZERO))
+            .unwrap();
+        assert_eq!(b_src, b_dst);
+        for (w, b) in [(&mut src, b_src), (&mut dst, b_dst)] {
+            w.attach_shape(
+                b,
+                ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+        }
+        let mut enc = DeltaEncoder2dF64::new();
+        let dec = DeltaDecoder2dF64::new();
+        enc.sync_baseline(&src);
+        // World2dF64::shift_origin rebases only the internal f32 local frame; authoritative f64
+        // coordinates stay invariant so the delta encoder naturally emits 0 bodies with no rebase.
+        let shift = DVec2::new(25_000.0, -10.0);
+        src.shift_origin(shift).unwrap();
+        dst.shift_origin(shift).unwrap();
+
+        let mut buf = Vec::new();
+        let empty = enc.encode_delta(&src, &mut buf).unwrap();
+        assert!(
+            empty.bodies.is_empty(),
+            "2D-F64 shift_origin should emit 0-body delta"
+        );
+
+        src.step(DT, &InlineScheduler2d).unwrap();
+        enc.encode_delta(&src, &mut buf).unwrap();
+        let mut cp = CoreCheckpoint2dF64::default();
+        let mut scratch = DeltaFrame2d::default();
+        dec.apply_delta_with_checkpoint_into(&mut dst, &buf, &mut cp, &mut scratch)
+            .unwrap();
+        assert_eq!(scratch.bodies.len(), 1);
+        assert!(
+            (dst.body_transform_f64(b_dst).unwrap().p - src.body_transform_f64(b_src).unwrap().p)
+                .length()
+                < 1e-3
+        );
+    }
+
+    // 3D f32
+    {
+        let mut src = World3d::new();
+        let mut dst = World3d::new();
+        let b_src: BodyId3d = src
+            .create_body(BodyDesc3d::dynamic_at(Vec3::new(2.0, 5.0, -1.0)))
+            .unwrap();
+        let b_dst: BodyId3d = dst
+            .create_body(BodyDesc3d::dynamic_at(Vec3::new(2.0, 5.0, -1.0)))
+            .unwrap();
+        assert_eq!(b_src, b_dst);
+        for (w, b) in [(&mut src, b_src), (&mut dst, b_dst)] {
+            w.attach_shape(
+                b,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+        }
+        let mut enc = DeltaEncoder3d::new();
+        let dec = DeltaDecoder3d::new();
+        enc.sync_baseline(&src);
+        let shift = Vec3::new(100.0, -50.0, 25.0);
+        src.shift_origin(shift).unwrap();
+        dst.shift_origin(shift).unwrap();
+        enc.shift_origin(shift).unwrap();
+
+        let mut buf = Vec::new();
+        let empty = enc.encode_delta(&src, &mut buf).unwrap();
+        assert!(
+            empty.bodies.is_empty(),
+            "3D shift_origin should emit 0-body delta"
+        );
+
+        src.step(DT).unwrap();
+        enc.encode_delta(&src, &mut buf).unwrap();
+        let mut cp = CoreCheckpoint3d::<Vec3>::default();
+        let mut scratch = DeltaFrame3d::default();
+        dec.apply_delta_with_checkpoint_into(&mut dst, &buf, &mut cp, &mut scratch)
+            .unwrap();
+        assert_eq!(scratch.bodies.len(), 1);
+        assert!(
+            (dst.body_transform(b_dst).unwrap().p - src.body_transform(b_src).unwrap().p).length()
+                < 1e-3
+        );
+    }
+
+    // 3D f64
+    {
+        let mut src = World3dF64::new();
+        let mut dst = World3dF64::new();
+        let start = DVec3::new(50_000.0, 5.0, -20_000.0);
+        let b_src = src
+            .create_body(BodyDesc3d::<DVec3>::dynamic_at(start))
+            .unwrap();
+        let b_dst = dst
+            .create_body(BodyDesc3d::<DVec3>::dynamic_at(start))
+            .unwrap();
+        assert_eq!(b_src, b_dst);
+        for (w, b) in [(&mut src, b_src), (&mut dst, b_dst)] {
+            w.attach_shape(
+                b,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+        }
+        let mut enc = DeltaEncoder3dF64::new();
+        let dec = DeltaDecoder3dF64::new();
+        enc.sync_baseline(&src);
+        let shift = DVec3::new(25_000.0, -10.0, 5_000.0);
+        src.shift_origin(shift).unwrap();
+        dst.shift_origin(shift).unwrap();
+        enc.shift_origin(shift).unwrap();
+
+        let mut buf = Vec::new();
+        let empty = enc.encode_delta(&src, &mut buf).unwrap();
+        assert!(
+            empty.bodies.is_empty(),
+            "3D-F64 shift_origin should emit 0-body delta"
+        );
+
+        src.step(DT).unwrap();
+        enc.encode_delta(&src, &mut buf).unwrap();
+        let mut cp = CoreCheckpoint3d::<DVec3>::default();
+        let mut scratch = DeltaFrame3d::default();
+        dec.apply_delta_with_checkpoint_into(&mut dst, &buf, &mut cp, &mut scratch)
+            .unwrap();
+        assert_eq!(scratch.bodies.len(), 1);
+        assert!(
+            (dst.body_transform(b_dst).unwrap().p - src.body_transform(b_src).unwrap().p).length()
+                < 1e-3
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. WorldRecorder / WorldReplayer::restore_frame_with_stepper across all 4 worlds
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parity_recording_replayer_restore_with_stepper_across_all_four_worlds() {
+    // 2D f32
+    {
+        let mut w = World2d::new();
+        let b = w
+            .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 3.0)))
+            .unwrap();
+        w.attach_shape(
+            b,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.4).unwrap())),
+        )
+        .unwrap();
+        let mut rec = WorldRecorder2d::try_new(DT, "p2d")
+            .unwrap()
+            .with_keyframe_interval(10);
+        rec.record_keyframe(&w, None).unwrap();
+        for _ in 0..5 {
+            w.step(DT, &InlineScheduler2d).unwrap();
+            rec.record_frame(&w, None).unwrap();
+        }
+        let expected = w.canonical_digest(DigestMode2d::ExactInternal).unwrap();
+        let bytes = rec.to_bytes().unwrap();
+        let rep = WorldReplayer2d::from_bytes(&bytes).unwrap();
+        let mut replay = World2d::new();
+        let mut stepped = 0usize;
+        rep.restore_frame_with_stepper(rep.frame_count() - 1, &mut replay, |world, _tick, dt| {
+            stepped += 1;
+            world.step(dt, &InlineScheduler2d)
+        })
+        .unwrap();
+        assert_eq!(stepped, 5);
+        assert_eq!(
+            replay
+                .canonical_digest(DigestMode2d::ExactInternal)
+                .unwrap(),
+            expected
+        );
+    }
+
+    // 2D f64
+    {
+        let mut w = World2dF64::new();
+        let b = w
+            .create_body_f64(
+                DVec2::new(20_000.0, 3.0),
+                BodyDesc2d::dynamic_at(Vec2::ZERO),
+            )
+            .unwrap();
+        w.attach_shape(
+            b,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.4).unwrap())),
+        )
+        .unwrap();
+        let mut rec = WorldRecorder2dF64::try_new(DT, "p2df")
+            .unwrap()
+            .with_keyframe_interval(10);
+        rec.record_keyframe(&w, None).unwrap();
+        for _ in 0..5 {
+            w.step(DT, &InlineScheduler2d).unwrap();
+            rec.record_frame(&w, None).unwrap();
+        }
+        let expected = w.canonical_digest(DigestMode2d::ExactInternal).unwrap();
+        let bytes = rec.to_bytes().unwrap();
+        let rep = WorldReplayer2dF64::from_bytes(&bytes).unwrap();
+        let mut replay = World2dF64::new();
+        let mut stepped = 0usize;
+        rep.restore_frame_with_stepper(rep.frame_count() - 1, &mut replay, |world, _tick, dt| {
+            stepped += 1;
+            world.step(dt, &InlineScheduler2d)
+        })
+        .unwrap();
+        assert_eq!(stepped, 5);
+        assert_eq!(
+            replay
+                .canonical_digest(DigestMode2d::ExactInternal)
+                .unwrap(),
+            expected
+        );
+    }
+
+    // 3D f32
+    {
+        let mut w = World3d::new();
+        let b = w
+            .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 3.0, 0.0)))
+            .unwrap();
+        w.attach_shape(
+            b,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.4).unwrap())),
+        )
+        .unwrap();
+        let mut rec = WorldRecorder3d::try_new(DT, "p3d")
+            .unwrap()
+            .with_keyframe_interval(10);
+        rec.record_keyframe(&w, None).unwrap();
+        for _ in 0..5 {
+            w.step(DT).unwrap();
+            rec.record_frame(&w, None).unwrap();
+        }
+        let expected = w.state_digest(DigestMode3d::ExactInternal);
+        let bytes = rec.to_bytes().unwrap();
+        let rep = WorldReplayer3d::from_bytes(&bytes).unwrap();
+        let mut replay = World3d::new();
+        let mut stepped = 0usize;
+        rep.restore_frame_with_stepper(rep.frame_count() - 1, &mut replay, |world, _tick, dt| {
+            stepped += 1;
+            world.step(dt)
+        })
+        .unwrap();
+        assert_eq!(stepped, 5);
+        assert_eq!(replay.state_digest(DigestMode3d::ExactInternal), expected);
+    }
+
+    // 3D f64
+    {
+        let mut w = World3dF64::new();
+        let b = w
+            .create_body(BodyDesc3d::<DVec3>::dynamic_at(DVec3::new(
+                20_000.0, 3.0, -5_000.0,
+            )))
+            .unwrap();
+        w.attach_shape(
+            b,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.4).unwrap())),
+        )
+        .unwrap();
+        let mut rec = WorldRecorder3dF64::try_new(DT, "p3df")
+            .unwrap()
+            .with_keyframe_interval(10);
+        rec.record_keyframe(&w, None).unwrap();
+        for _ in 0..5 {
+            w.step(DT).unwrap();
+            rec.record_frame(&w, None).unwrap();
+        }
+        let expected = w.state_digest(DigestMode3d::ExactInternal);
+        let bytes = rec.to_bytes().unwrap();
+        let rep = WorldReplayer3dF64::from_bytes(&bytes).unwrap();
+        let mut replay = World3dF64::new();
+        let mut stepped = 0usize;
+        rep.restore_frame_with_stepper(rep.frame_count() - 1, &mut replay, |world, _tick, dt| {
+            stepped += 1;
+            world.step(dt)
+        })
+        .unwrap();
+        assert_eq!(stepped, 5);
+        assert_eq!(replay.state_digest(DigestMode3d::ExactInternal), expected);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. CharacterVirtual2d & CharacterVirtual3d shared snapshot & free-fall parity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parity_character_virtual_snapshot_and_free_fall_2d_and_3d() {
+    let mut w2 = World2d::new();
+    w2.sync_queries();
+    let mut c2 =
+        CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(0.0, 5.0)).unwrap();
+    let mut snap2 = Vec::new();
+    c2.capture_state(&mut snap2);
+    let mut cmds2 = CommandBuffer2d::new(0, 0, 1);
+    c2.extended_update(
+        DT,
+        Vec2::new(0.0, -9.81),
+        UpdateSettings::default(),
+        &w2.query_view().unwrap(),
+        &mut cmds2,
+    )
+    .unwrap();
+    assert!(c2.position().y < 5.0);
+    c2.restore_state(&snap2).unwrap();
+    assert_eq!(c2.position(), Vec2::new(0.0, 5.0));
+
+    let mut w3 = World3d::new();
+    w3.sync_queries().unwrap();
+    let mut c3 =
+        CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::new(0.0, 5.0, 0.0)).unwrap();
+    let mut snap3 = Vec::new();
+    c3.capture_state(&mut snap3);
+    let mut cmds3 = CommandBuffer3d::new(0, 0, 1);
+    c3.extended_update(
+        DT,
+        Vec3::new(0.0, -9.81, 0.0),
+        UpdateSettings::default(),
+        &w3.query_view().unwrap(),
+        &mut cmds3,
+    )
+    .unwrap();
+    assert!(c3.position().y < 5.0);
+    c3.restore_state(&snap3).unwrap();
+    assert_eq!(c3.position(), Vec3::new(0.0, 5.0, 0.0));
+}

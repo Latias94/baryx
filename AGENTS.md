@@ -59,6 +59,10 @@ When verifying unsafe SIMD or parallel primitives, run
 - **Isolated external workspaces & read-only references.** Keep `bench/`, `bench/compare/`, `fuzz/`,
   `tools/solver-lab/`, `tools/record-gifs/`, and `website/wasm-demo/` out of the root `Cargo.lock`,
   and keep `repo-ref/` strictly read-only and untracked.
+- **2D/3D API & runtime symmetry.** Keep shared `World`, `CharacterVirtual`, `Delta`, and
+  `Recorder`/`Replayer` surfaces aligned across `2d`, `3d`, and `f64-world`. Any intentional
+  single-dimension `pub fn` must be documented in `ci/symmetry_allowlist.toml` (enforced by
+  `ci/check_boundaries.py`), and shared runtime invariants are verified in `tests/parity_2d_3d.rs`.
 
 ## Architecture Map
 
@@ -67,6 +71,6 @@ When verifying unsafe SIMD or parallel primitives, run
 | Enduring subsystem boundaries, 13-crate DAG, and dataflow | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | Accepted architectural contracts (ADR-0001 through ADR-0020) | [docs/adr/README.md](docs/adr/README.md) |
 | Stability-gated throughput, extension, rollback, and determinism gates | [bench/README.md](bench/README.md) |
-| Crate purity, `unsafe` confinement, and doc checks | [ci/check_boundaries.py](ci/check_boundaries.py) |
+| Crate purity, `unsafe` confinement, 2D/3D symmetry, and doc checks | [ci/check_boundaries.py](ci/check_boundaries.py), [ci/symmetry_allowlist.toml](ci/symmetry_allowlist.toml) |
 | Determinism clippy bans and supply-chain dependency policy | [clippy.toml](clippy.toml), [deny.toml](deny.toml) |
 | Layered test profiles and anti-hang timeouts | [.config/nextest.toml](.config/nextest.toml) |

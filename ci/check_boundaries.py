@@ -302,6 +302,207 @@ def check_docs_and_privacy(errors: list[str], warnings: list[str]) -> None:
             errors.append(f"[PRIVACY] host-specific path or private IP leaked in {rel(path)}")
 
 
+def extract_impl_pub_fns(paths: list[pathlib.Path], type_patterns: list[str]) -> set[str]:
+    """Extract inherent `pub [const] fn` names from impl blocks matching `type_patterns`."""
+    fns: set[str] = set()
+    compiled = [re.compile(pat) for pat in type_patterns]
+    fn_re = re.compile(r"\bpub\s+(?:const\s+)?fn\s+([a-zA-Z0-9_]+)\b")
+    for path in paths:
+        if not path.is_file():
+            continue
+        code = strip_comments(path.read_text(encoding="utf-8"))
+        idx = 0
+        n = len(code)
+        while idx < n:
+            m = re.search(r"\bimpl\b[^{;]*\{", code[idx:])
+            if not m:
+                break
+            header = m.group(0)
+            block_start = idx + m.end()
+            depth = 1
+            i = block_start
+            while i < n and depth > 0:
+                ch = code[i]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                i += 1
+            body = code[block_start : i - 1]
+            idx = i
+            if re.search(r"\bfor\b", header):
+                continue
+            if not any(pat.search(header) for pat in compiled):
+                continue
+            bdepth = 0
+            j = 0
+            mbody = len(body)
+            while j < mbody:
+                c = body[j]
+                if c == "{":
+                    bdepth += 1
+                    j += 1
+                elif c == "}":
+                    bdepth -= 1
+                    j += 1
+                elif bdepth == 0:
+                    fm = fn_re.match(body, j)
+                    if fm:
+                        fns.add(fm.group(1))
+                        j = fm.end()
+                    else:
+                        j += 1
+                else:
+                    j += 1
+    return fns
+
+
+def check_2d_3d_symmetry(errors: list[str]) -> None:
+    allowlist_path = ROOT / "ci" / "symmetry_allowlist.toml"
+    if not allowlist_path.is_file():
+        errors.append("[SYMMETRY] missing ci/symmetry_allowlist.toml")
+        return
+    allow = parse_toml(allowlist_path)
+
+    families: list[
+        tuple[
+            str,
+            tuple[str, str],
+            list[pathlib.Path],
+            list[str],
+            list[pathlib.Path],
+            list[str],
+        ]
+    ] = [
+        (
+            "world",
+            ("only_2d", "only_3d"),
+            list((ROOT / "crates" / "baryx-2d" / "src").rglob("*.rs")),
+            [r"\bWorld2d\b"],
+            list((ROOT / "crates" / "baryx-3d" / "src").rglob("*.rs")),
+            [r"\bWorld3dCore\b", r"\bWorld3d\b"],
+        ),
+        (
+            "character_virtual",
+            ("only_2d", "only_3d"),
+            list((ROOT / "crates" / "baryx-character" / "src" / "d2").rglob("*.rs"))
+            + [ROOT / "crates" / "baryx-character" / "src" / "lib.rs"],
+            [r"\bCharacterVirtual2d\b", r"\$controller\b"],
+            list((ROOT / "crates" / "baryx-character" / "src" / "d3").rglob("*.rs"))
+            + [ROOT / "crates" / "baryx-character" / "src" / "lib.rs"],
+            [r"\bCharacterVirtual3d\b", r"\$controller\b"],
+        ),
+        (
+            "delta_encoder",
+            ("only_2d", "only_3d"),
+            [ROOT / "src" / "delta.rs"],
+            [r"\bDeltaEncoder2d\b"],
+            [ROOT / "src" / "delta.rs"],
+            [r"\bDeltaEncoder3dCore\b"],
+        ),
+        (
+            "delta_decoder",
+            ("only_2d", "only_3d"),
+            [ROOT / "src" / "delta.rs"],
+            [r"\bDeltaDecoder2d\b"],
+            [ROOT / "src" / "delta.rs"],
+            [r"\bDeltaDecoder3dCore\b"],
+        ),
+        (
+            "world_recorder",
+            ("only_2d", "only_3d"),
+            list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
+            [r"\bWorldRecorder2d\b"],
+            list((ROOT / "src" / "recording" / "d3").rglob("*.rs")),
+            [r"\bWorldRecorder3dCore\b", r"\bWorldRecorder3d\b"],
+        ),
+        (
+            "world_replayer",
+            ("only_2d", "only_3d"),
+            list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
+            [r"\bWorldReplayer2d\b"],
+            list((ROOT / "src" / "recording" / "d3").rglob("*.rs")),
+            [r"\bWorldReplayer3dCore\b", r"\bWorldReplayer3d\b"],
+        ),
+        (
+            "delta_encoder_2d_f64",
+            ("only_f32", "only_f64"),
+            [ROOT / "src" / "delta.rs"],
+            [r"\bDeltaEncoder2d\b"],
+            [ROOT / "src" / "delta.rs"],
+            [r"\bDeltaEncoder2dF64\b"],
+        ),
+        (
+            "delta_decoder_2d_f64",
+            ("only_f32", "only_f64"),
+            [ROOT / "src" / "delta.rs"],
+            [r"\bDeltaDecoder2d\b"],
+            [ROOT / "src" / "delta.rs"],
+            [r"\bDeltaDecoder2dF64\b"],
+        ),
+        (
+            "world_recorder_2d_f64",
+            ("only_f32", "only_f64"),
+            list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
+            [r"\bWorldRecorder2d\b"],
+            list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
+            [r"\bWorldRecorder2dF64\b"],
+        ),
+        (
+            "world_replayer_2d_f64",
+            ("only_f32", "only_f64"),
+            list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
+            [r"\bWorldReplayer2d\b"],
+            list((ROOT / "src" / "recording" / "d2").rglob("*.rs")),
+            [r"\bWorldReplayer2dF64\b"],
+        ),
+    ]
+
+    for family, (key_a, key_b), paths_a, pats_a, paths_b, pats_b in families:
+        cfg = allow.get(family)
+        if not isinstance(cfg, dict):
+            errors.append(f"[SYMMETRY] missing `[{family}]` section in ci/symmetry_allowlist.toml")
+            continue
+        fns_a = extract_impl_pub_fns(paths_a, pats_a)
+        fns_b = extract_impl_pub_fns(paths_b, pats_b)
+        if not fns_a or not fns_b:
+            errors.append(
+                f"[SYMMETRY] extractor found empty method set for `{family}` (A={len(fns_a)}, B={len(fns_b)})"
+            )
+            continue
+
+        actual_a = fns_a - fns_b
+        actual_b = fns_b - fns_a
+        allowed_a = set(cfg.get(key_a, []))
+        allowed_b = set(cfg.get(key_b, []))
+
+        unlisted_a = sorted(actual_a - allowed_a)
+        unlisted_b = sorted(actual_b - allowed_b)
+        stale_a = sorted(allowed_a - actual_a)
+        stale_b = sorted(allowed_b - actual_b)
+
+        if unlisted_a:
+            errors.append(
+                f"[SYMMETRY] `{family}.{key_a}` has undocumented asymmetric pub fn(s): {unlisted_a} "
+                f"(mirror across dimensions or document in ci/symmetry_allowlist.toml)"
+            )
+        if unlisted_b:
+            errors.append(
+                f"[SYMMETRY] `{family}.{key_b}` has undocumented asymmetric pub fn(s): {unlisted_b} "
+                f"(mirror across dimensions or document in ci/symmetry_allowlist.toml)"
+            )
+        if stale_a:
+            errors.append(
+                f"[SYMMETRY] `{family}.{key_a}` has stale allowlist entry/entries: {stale_a} "
+                f"(remove from ci/symmetry_allowlist.toml)"
+            )
+        if stale_b:
+            errors.append(
+                f"[SYMMETRY] `{family}.{key_b}` has stale allowlist entry/entries: {stale_b} "
+                f"(remove from ci/symmetry_allowlist.toml)"
+            )
+
+
 def main() -> int:
     errors: list[str] = []
     warnings: list[str] = []
@@ -312,6 +513,7 @@ def main() -> int:
     check_source_invariants(errors)
     check_governance_configs(errors)
     check_docs_and_privacy(errors, warnings)
+    check_2d_3d_symmetry(errors)
 
     for warn in warnings:
         print(f"WARN: {warn}")

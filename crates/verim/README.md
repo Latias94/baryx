@@ -1,8 +1,10 @@
 # verim
 
-**Zero-dependency, `#![no_std]` bit-exact deterministic math & wide SIMD for Rust simulations.**
+**Same math, every CPU—fast SIMD without cross-platform drift.**
 
-[docs.rs](https://docs.rs/verim) · [crates.io](https://crates.io/crates/verim) · [Cross-ISA Parity Example](https://github.com/Latias94/baryx/blob/main/crates/verim/examples/verim_simd_parity.rs) · [Benchmarks](https://github.com/Latias94/baryx/tree/main/bench/compare)
+Zero-dependency, `#![no_std]`, zero-allocation 2D/3D math and wide SIMD for Rust games, physics, AI, and rollback netcode.
+
+[docs.rs](https://docs.rs/verim) · [crates.io](https://crates.io/crates/verim) · [Baryx Ecosystem](https://frankorz.com/baryx/showcase/ecosystem/) · [Cross-ISA Parity Example](https://github.com/Latias94/baryx/blob/main/crates/verim/examples/verim_simd_parity.rs) · [Benchmarks](https://github.com/Latias94/baryx/tree/main/bench/compare)
 
 ---
 

@@ -546,6 +546,19 @@ pub struct DeltaFrame2d {
     pub removed_bodies: Vec<BodyId>,
 }
 
+impl Default for DeltaFrame2d {
+    fn default() -> Self {
+        Self {
+            world_kind: WorldKind::World2d,
+            quant: DeltaQuantConfig::default(),
+            base_tick: 0,
+            target_tick: 0,
+            bodies: Vec::new(),
+            removed_bodies: Vec::new(),
+        }
+    }
+}
+
 /// Owned 3D incremental delta snapshot ready to encode or apply.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeltaFrame3d {
@@ -561,6 +574,19 @@ pub struct DeltaFrame3d {
     pub bodies: Vec<BodyDelta3d>,
     /// Strictly ascending removed body handles (disjoint from `bodies`).
     pub removed_bodies: Vec<BodyId>,
+}
+
+impl Default for DeltaFrame3d {
+    fn default() -> Self {
+        Self {
+            world_kind: WorldKind::World3d,
+            quant: DeltaQuantConfig::default(),
+            base_tick: 0,
+            target_tick: 0,
+            bodies: Vec::new(),
+            removed_bodies: Vec::new(),
+        }
+    }
 }
 
 /// Deterministically packs a 2D rotation into an unsigned 16-bit angle over `[0, 2π)`.
@@ -958,6 +984,20 @@ pub fn encode_delta_2d(frame: &DeltaFrame2d, out: &mut Vec<u8>) -> Result<(), Ph
 
 /// Validates and decodes an untrusted 2D `BARYXDLT` v1 frame under explicit [`DeltaLimits`].
 pub fn decode_delta_2d(bytes: &[u8], limits: DeltaLimits) -> Result<DeltaFrame2d, PhysicsError> {
+    let mut frame = DeltaFrame2d::default();
+    decode_delta_2d_into(bytes, limits, &mut frame)?;
+    Ok(frame)
+}
+
+/// Validates and decodes an untrusted 2D `BARYXDLT` v1 frame into caller-owned storage `out`.
+///
+/// Reuses `out.bodies` and `out.removed_bodies` capacity across calls so steady-state decoding
+/// performs zero heap allocations once warmed up. Contents of `out` are unspecified on error.
+pub fn decode_delta_2d_into(
+    bytes: &[u8],
+    limits: DeltaLimits,
+    out: &mut DeltaFrame2d,
+) -> Result<(), PhysicsError> {
     let (header, payload) = decode_delta_header(bytes, limits)?;
     if !matches!(
         header.world_kind,
@@ -969,12 +1009,12 @@ pub fn decode_delta_2d(bytes: &[u8], limits: DeltaLimits) -> Result<DeltaFrame2d
 
     let body_count = header.body_count as usize;
     let removed_count = header.removed_count as usize;
-    let mut bodies = Vec::new();
-    bodies
+    out.bodies.clear();
+    out.bodies
         .try_reserve(body_count)
         .map_err(|_| PhysicsError::CapacityExceeded)?;
-    let mut removed_bodies = Vec::new();
-    removed_bodies
+    out.removed_bodies.clear();
+    out.removed_bodies
         .try_reserve(removed_count)
         .map_err(|_| PhysicsError::CapacityExceeded)?;
 
@@ -1019,7 +1059,7 @@ pub fn decode_delta_2d(bytes: &[u8], limits: DeltaLimits) -> Result<DeltaFrame2d
         } else {
             None
         };
-        bodies.push(BodyDelta2d {
+        out.bodies.push(BodyDelta2d {
             body_id,
             position,
             rotation,
@@ -1039,25 +1079,22 @@ pub fn decode_delta_2d(bytes: &[u8], limits: DeltaLimits) -> Result<DeltaFrame2d
         if prev_removed.is_some_and(|p| id <= p) {
             return Err(PhysicsError::BinaryMalformed);
         }
-        if bodies.binary_search_by_key(&id, |b| b.body_id).is_ok() {
+        if out.bodies.binary_search_by_key(&id, |b| b.body_id).is_ok() {
             return Err(PhysicsError::BinaryMalformed);
         }
         prev_removed = Some(id);
-        removed_bodies.push(id);
+        out.removed_bodies.push(id);
     }
 
     if r.remaining() != 0 {
         return Err(PhysicsError::BinaryMalformed);
     }
 
-    Ok(DeltaFrame2d {
-        world_kind: header.world_kind,
-        quant: header.quant,
-        base_tick: header.base_tick,
-        target_tick: header.target_tick,
-        bodies,
-        removed_bodies,
-    })
+    out.world_kind = header.world_kind;
+    out.quant = header.quant;
+    out.base_tick = header.base_tick;
+    out.target_tick = header.target_tick;
+    Ok(())
 }
 
 /// Encodes a [`DeltaFrame3d`] into a BLAKE3-authenticated `BARYXDLT` v1 byte buffer.
@@ -1153,6 +1190,20 @@ pub fn encode_delta_3d(frame: &DeltaFrame3d, out: &mut Vec<u8>) -> Result<(), Ph
 
 /// Validates and decodes an untrusted 3D `BARYXDLT` v1 frame under explicit [`DeltaLimits`].
 pub fn decode_delta_3d(bytes: &[u8], limits: DeltaLimits) -> Result<DeltaFrame3d, PhysicsError> {
+    let mut frame = DeltaFrame3d::default();
+    decode_delta_3d_into(bytes, limits, &mut frame)?;
+    Ok(frame)
+}
+
+/// Validates and decodes an untrusted 3D `BARYXDLT` v1 frame into caller-owned storage `out`.
+///
+/// Reuses `out.bodies` and `out.removed_bodies` capacity across calls so steady-state decoding
+/// performs zero heap allocations once warmed up. Contents of `out` are unspecified on error.
+pub fn decode_delta_3d_into(
+    bytes: &[u8],
+    limits: DeltaLimits,
+    out: &mut DeltaFrame3d,
+) -> Result<(), PhysicsError> {
     let (header, payload) = decode_delta_header(bytes, limits)?;
     if !matches!(
         header.world_kind,
@@ -1163,12 +1214,12 @@ pub fn decode_delta_3d(bytes: &[u8], limits: DeltaLimits) -> Result<DeltaFrame3d
 
     let body_count = header.body_count as usize;
     let removed_count = header.removed_count as usize;
-    let mut bodies = Vec::new();
-    bodies
+    out.bodies.clear();
+    out.bodies
         .try_reserve(body_count)
         .map_err(|_| PhysicsError::CapacityExceeded)?;
-    let mut removed_bodies = Vec::new();
-    removed_bodies
+    out.removed_bodies.clear();
+    out.removed_bodies
         .try_reserve(removed_count)
         .map_err(|_| PhysicsError::CapacityExceeded)?;
 
@@ -1228,7 +1279,7 @@ pub fn decode_delta_3d(bytes: &[u8], limits: DeltaLimits) -> Result<DeltaFrame3d
         } else {
             None
         };
-        bodies.push(BodyDelta3d {
+        out.bodies.push(BodyDelta3d {
             body_id,
             position,
             rotation,
@@ -1248,25 +1299,22 @@ pub fn decode_delta_3d(bytes: &[u8], limits: DeltaLimits) -> Result<DeltaFrame3d
         if prev_removed.is_some_and(|p| id <= p) {
             return Err(PhysicsError::BinaryMalformed);
         }
-        if bodies.binary_search_by_key(&id, |b| b.body_id).is_ok() {
+        if out.bodies.binary_search_by_key(&id, |b| b.body_id).is_ok() {
             return Err(PhysicsError::BinaryMalformed);
         }
         prev_removed = Some(id);
-        removed_bodies.push(id);
+        out.removed_bodies.push(id);
     }
 
     if r.remaining() != 0 {
         return Err(PhysicsError::BinaryMalformed);
     }
 
-    Ok(DeltaFrame3d {
-        world_kind: header.world_kind,
-        quant: header.quant,
-        base_tick: header.base_tick,
-        target_tick: header.target_tick,
-        bodies,
-        removed_bodies,
-    })
+    out.world_kind = header.world_kind;
+    out.quant = header.quant;
+    out.base_tick = header.base_tick;
+    out.target_tick = header.target_tick;
+    Ok(())
 }
 
 #[cfg(test)]

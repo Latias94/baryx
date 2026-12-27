@@ -8,9 +8,9 @@
 
 # Baryx
 
-**Deterministic 2D and 3D rigid-body & soft-body physics in pure Rust**
+**Same inputs, same physics—on every platform, every replay.**
 
-Bit-exact fixed-step simulation across x86-64, AArch64, and WebAssembly—with wide SIMD and multithreading kept on during rollback.
+Pure-Rust 2D & 3D physics with built-in characters, vehicles, ragdolls, cables, physics areas, and soft bodies—fast wide-SIMD simulation that stays bit-identical across Windows, macOS, ARM, and WebAssembly.
 
 [![CI](https://github.com/Latias94/baryx/actions/workflows/ci.yml/badge.svg)](https://github.com/Latias94/baryx/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-45efb5)](#license)
@@ -19,7 +19,7 @@ Bit-exact fixed-step simulation across x86-64, AArch64, and WebAssembly—with w
 [![WASM](https://img.shields.io/badge/WASM-simd128-7965d6)](#cargo-features)
 [![Docs](https://img.shields.io/badge/docs-guide-0e7490)](https://frankorz.com/baryx/)
 
-[**Live WASM Playground (14 Scenes)**](https://frankorz.com/baryx/showcase/playground/) · [**Dual-Peer Replayer & Live Inspector**](https://frankorz.com/baryx/showcase/replayer/) · [**Guide**](https://frankorz.com/baryx/) · [**Host Integration**](https://github.com/Latias94/baryx/blob/main/docs/host-integration.md) · [API Reference](https://docs.rs/baryx) · [Benchmarks](#benchmarks) · [Examples](#examples)
+[**Live WASM Playground (18 Scenes)**](https://frankorz.com/baryx/showcase/playground/) · [**Dual-Peer Replayer & Live Inspector**](https://frankorz.com/baryx/showcase/replayer/) · [**Ecosystem**](https://frankorz.com/baryx/showcase/ecosystem/) · [**Guide**](https://frankorz.com/baryx/) · [**Host Integration**](https://github.com/Latias94/baryx/blob/main/docs/host-integration.md) · [API Reference](https://docs.rs/baryx) · [Benchmarks](#benchmarks) · [Examples](#examples)
 
 **English** · [简体中文](https://github.com/Latias94/baryx/blob/main/README.zh-CN.md)
 
@@ -213,7 +213,7 @@ For WebAssembly, compile for `wasm32-unknown-unknown` and pass `-C target-featur
 
 ## Examples
 
-Run any example with `cargo run --locked --all-features --example <name>` (or pass only the minimum features listed below). Browse all cards, live recordings, and all 14 browser demos in the [Example Gallery](https://frankorz.com/baryx/showcase/examples/) and [Live WASM Playground](https://frankorz.com/baryx/showcase/playground/).
+Run any example with `cargo run --locked --all-features --example <name>` (or pass only the minimum features listed below). Browse all cards, live recordings, and all 18 browser demos in the [Example Gallery](https://frankorz.com/baryx/showcase/examples/) and [Live WASM Playground](https://frankorz.com/baryx/showcase/playground/).
 
 | Example | Min features | What it demonstrates |
 | --- | --- | --- |
@@ -245,7 +245,7 @@ Run any example with `cargo run --locked --all-features --example <name>` (or pa
 
 ## Documentation & contributing
 
-- **User Guide & Live Playground**: [frankorz.com/baryx](https://frankorz.com/baryx/)
+- **User Guide & Live Playground**: [frankorz.com/baryx](https://frankorz.com/baryx/) · [Ecosystem](https://frankorz.com/baryx/showcase/ecosystem/)
 - **Host Integration Guide**: [docs/host-integration.md](https://github.com/Latias94/baryx/blob/main/docs/host-integration.md)
 - **Architecture & ADRs**: [ARCHITECTURE.md](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md) · [docs/adr/README.md](https://github.com/Latias94/baryx/blob/main/docs/adr/README.md)
 - **Release History**: [CHANGELOG.md](https://github.com/Latias94/baryx/blob/main/CHANGELOG.md)

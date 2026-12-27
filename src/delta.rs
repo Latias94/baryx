@@ -15,8 +15,9 @@ pub use baryx_foundation::binary::delta::{
     BodyDelta2d, BodyDelta3d, BodyDeltaFlags, DELTA_HEADER_LEN, DELTA_MAGIC, DELTA_SCHEMA_MAJOR,
     DELTA_SCHEMA_MINOR, DeltaFrame2d, DeltaFrame3d, DeltaHeader, DeltaLimits, DeltaPosition2d,
     DeltaPosition3d, DeltaQuantConfig, DeltaRotation3d, MAX_POSITION_FRAC_BITS,
-    MAX_VELOCITY_FRAC_BITS, QuatPrecision, decode_delta_2d, decode_delta_3d, decode_delta_header,
-    encode_delta_2d, encode_delta_3d, pack_rot2_u16, unpack_rot2_u16,
+    MAX_VELOCITY_FRAC_BITS, QuatPrecision, decode_delta_2d, decode_delta_2d_into, decode_delta_3d,
+    decode_delta_3d_into, decode_delta_header, encode_delta_2d, encode_delta_3d, pack_rot2_u16,
+    unpack_rot2_u16,
 };
 
 /// Behavior when a decoded `BARYXDLT` frame references a `BodyId` not present in the target world.
@@ -88,132 +89,6 @@ mod d2_delta {
     #[inline]
     fn vec2_bits_eq(a: Vec2, b: Vec2) -> bool {
         f32_bits_eq(a.x, b.x) && f32_bits_eq(a.y, b.y)
-    }
-
-    // The foundation decoder returns fresh Vecs. For caller-owned storage, keep the
-    // header, authentication and limits in foundation and decode the v1 payload in place.
-    fn decode_into(
-        bytes: &[u8],
-        limits: DeltaLimits,
-        frame: &mut DeltaFrame2d,
-    ) -> Result<(), PhysicsError> {
-        use baryx_foundation::binary::{BinaryReader, delta::checked_quantize_dyadic_i64};
-        use baryx_foundation::quant::dequantize_dyadic_i64;
-
-        fn signed(r: &mut BinaryReader<'_>) -> Result<i64, PhysicsError> {
-            let mut value = 0_u64;
-            for shift in (0..=63).step_by(7) {
-                let byte = r.u8()?;
-                // Minimal ULEB128, with at most one bit in the tenth byte.
-                if (shift > 0 && byte == 0) || (shift == 63 && byte > 1) {
-                    return Err(PhysicsError::BinaryMalformed);
-                }
-                value |= u64::from(byte & 0x7f) << shift;
-                if byte & 0x80 == 0 {
-                    return Ok(((value >> 1) as i64) ^ -((value & 1) as i64));
-                }
-            }
-            Err(PhysicsError::BinaryMalformed)
-        }
-
-        let (header, payload) = decode_delta_header(bytes, limits)?;
-        if !matches!(
-            header.world_kind,
-            WorldKind::World2d | WorldKind::World2dF64
-        ) || header.quant.quat_precision != QuatPrecision::Bits32
-        {
-            return Err(PhysicsError::BinarySchema);
-        }
-        let velocity = |r: &mut BinaryReader<'_>| {
-            let q = signed(r)?;
-            let bits = header.quant.velocity_frac_bits;
-            let v = dequantize_dyadic_i64(q, u32::from(bits)) as f32;
-            if checked_quantize_dyadic_i64(f64::from(v), bits) != Ok(q) {
-                return Err(PhysicsError::BinaryMalformed);
-            }
-            Ok(if v == 0.0 { 0.0 } else { v })
-        };
-        let read_id = |r: &mut BinaryReader<'_>| -> Result<BodyId, PhysicsError> {
-            let raw = r.u64()?;
-            Ok(BodyId::from_raw((raw >> 32) as u32, raw as u32))
-        };
-        let mut r = BinaryReader::new(payload);
-        frame.bodies.clear();
-        frame.removed_bodies.clear();
-        frame
-            .bodies
-            .try_reserve(header.body_count as usize)
-            .map_err(|_| PhysicsError::CapacityExceeded)?;
-        frame
-            .removed_bodies
-            .try_reserve(header.removed_count as usize)
-            .map_err(|_| PhysicsError::CapacityExceeded)?;
-        for _ in 0..header.body_count {
-            let body_id = read_id(&mut r)?;
-            if frame.bodies.last().is_some_and(|b| b.body_id >= body_id) {
-                return Err(PhysicsError::BinaryMalformed);
-            }
-            let flags = r.u8()?;
-            let position = match flags & 0x03 {
-                0 => None,
-                1 => Some(DeltaPosition2d::Absolute([
-                    signed(&mut r)?,
-                    signed(&mut r)?,
-                ])),
-                3 => Some(DeltaPosition2d::Relative([
-                    signed(&mut r)?,
-                    signed(&mut r)?,
-                ])),
-                _ => return Err(PhysicsError::BinaryMalformed),
-            };
-            let rotation = if flags & 0x04 != 0 {
-                Some(unpack_rot2_u16(r.u16()?))
-            } else {
-                None
-            };
-            let linear_velocity = if flags & 0x08 != 0 {
-                Some(Vec2::new(velocity(&mut r)?, velocity(&mut r)?))
-            } else {
-                None
-            };
-            let angular_velocity = if flags & 0x10 != 0 {
-                Some(velocity(&mut r)?)
-            } else {
-                None
-            };
-            frame.bodies.push(BodyDelta2d {
-                body_id,
-                position,
-                rotation,
-                linear_velocity,
-                angular_velocity,
-                flags: BodyDeltaFlags {
-                    went_to_sleep: flags & 0x20 != 0,
-                    woke_up: flags & 0x40 != 0,
-                    teleported: flags & 0x80 != 0,
-                },
-            });
-        }
-        for _ in 0..header.removed_count {
-            let id = read_id(&mut r)?;
-            if frame.removed_bodies.last().is_some_and(|&prev| prev >= id)
-                || frame
-                    .bodies
-                    .binary_search_by_key(&id, |b| b.body_id)
-                    .is_ok()
-            {
-                return Err(PhysicsError::BinaryMalformed);
-            }
-            frame.removed_bodies.push(id);
-        }
-        if r.remaining() != 0 {
-            return Err(PhysicsError::BinaryMalformed);
-        }
-        frame.world_kind = header.world_kind;
-        frame.quant = header.quant;
-        frame.base_tick = header.base_tick;
-        frame.target_tick = header.target_tick;
-        Ok(())
     }
 
     /// Stateful incremental `BARYXDLT` v1 encoder for [`World2d`].
@@ -597,7 +472,7 @@ mod d2_delta {
             checkpoint: &mut baryx_2d::CoreCheckpoint2d,
             frame: &mut DeltaFrame2d,
         ) -> Result<(), PhysicsError> {
-            decode_into(bytes, self.limits, frame)?;
+            decode_delta_2d_into(bytes, self.limits, frame)?;
             self.apply_frame_with_checkpoint(world, frame, checkpoint)
         }
 
@@ -1039,7 +914,7 @@ mod d2_delta {
             checkpoint: &mut baryx_2d::CoreCheckpoint2dF64,
             frame: &mut DeltaFrame2dF64,
         ) -> Result<(), PhysicsError> {
-            decode_into(bytes, self.limits, frame)?;
+            decode_delta_2d_into(bytes, self.limits, frame)?;
             self.apply_frame_with_checkpoint(world, frame, checkpoint)
         }
 
@@ -1620,11 +1495,39 @@ mod d3_delta {
             checkpoint: &mut CoreCheckpoint3d<P>,
         ) -> Result<DeltaFrame3d, PhysicsError> {
             let frame = decode_delta_3d(bytes, self.limits)?;
+            self.apply_frame_with_checkpoint(world, &frame, checkpoint)?;
+            Ok(frame)
+        }
+
+        /// Authenticates and applies a packet, reusing both `checkpoint` and `frame`'s vector
+        /// buffers so steady-state pose and velocity updates perform zero heap allocations after
+        /// warmup. Contents of `frame` are unspecified on error.
+        ///
+        /// # Errors
+        ///
+        /// Same as [`Self::apply_delta`].
+        pub fn apply_delta_with_checkpoint_into(
+            &self,
+            world: &mut World3dCore<P>,
+            bytes: &[u8],
+            checkpoint: &mut CoreCheckpoint3d<P>,
+            frame: &mut DeltaFrame3d,
+        ) -> Result<(), PhysicsError> {
+            decode_delta_3d_into(bytes, self.limits, frame)?;
+            self.apply_frame_with_checkpoint(world, frame, checkpoint)
+        }
+
+        fn apply_frame_with_checkpoint(
+            &self,
+            world: &mut World3dCore<P>,
+            frame: &DeltaFrame3d,
+            checkpoint: &mut CoreCheckpoint3d<P>,
+        ) -> Result<(), PhysicsError> {
             if frame.world_kind != world_kind_3d::<P>() {
                 return Err(PhysicsError::BinarySchema);
             }
             if frame.bodies.is_empty() && frame.removed_bodies.is_empty() {
-                return Ok(frame);
+                return Ok(());
             }
 
             world.try_core_transaction(checkpoint, |world| {
@@ -1688,7 +1591,7 @@ mod d3_delta {
 
                 Ok(())
             })?;
-            Ok(frame)
+            Ok(())
         }
     }
 }

@@ -681,6 +681,30 @@ impl<'a, P: WorldPos3> WorldReplayer3dCore<'a, P> {
         )
     }
 
+    /// Like [`Self::restore_frame`], delegating each intermediate tick between the nearest
+    /// preceding keyframe and `index` to `stepper(world, target_step_tick, fixed_dt)`.
+    /// Standard commands run before the callback. Custom payloads are ignored.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::restore_frame`], plus any error returned by `stepper`.
+    pub fn restore_frame_with_stepper<F>(
+        &self,
+        index: usize,
+        world: &mut World3dCore<P>,
+        stepper: F,
+    ) -> Result<u64, PhysicsError>
+    where
+        F: FnMut(&mut World3dCore<P>, u64, f32) -> Result<(), PhysicsError>,
+    {
+        self.restore_frame_with_registry_and_stepper(
+            index,
+            world,
+            &CustomConstraintRegistry3d::new(),
+            stepper,
+        )
+    }
+
     /// Like [`Self::restore_frame_with_registry`], delegating each intermediate tick between
     /// the nearest preceding keyframe and `index` to `stepper(world, target_step_tick, fixed_dt)`.
     /// Standard commands run before the callback. Custom payloads are ignored.

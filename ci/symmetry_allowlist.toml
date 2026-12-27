@@ -1,0 +1,229 @@
+# Intentional 2D/3D (and f32/f64) public method asymmetries enforced by `ci/check_boundaries.py`.
+#
+# Rules:
+# - Every new asymmetric `pub fn` across the tracked families MUST either be mirrored
+#   across dimensions/precisions or explicitly documented here with a clear rationale.
+# - Stale entries (methods that become symmetric or are removed) fail CI so this list
+#   only shrinks over time.
+
+[world]
+# World2d vs World3dCore / World3d
+only_2d = [
+    # 2D area-based buoyancy & 2D planar wind helpers
+    "apply_buoyancy_impulse_from_area",
+    "apply_wind",
+    "apply_wind_to_body",
+    # Box2D-style 2D ghost-connected terrain chains
+    "attach_chain",
+    "detach_chain",
+    "set_chain_all_materials",
+    "set_chain_segment_material",
+    # 2D pull-step hooks & default step convenience alias
+    "begin_step_with_hooks",
+    "step_default",
+    # 2D legacy/convenience aliases and predicates
+    "canonical_digest",
+    "cast_ray_with_predicate",
+    "extension",
+    "set_body_target_transform",
+    # 2D custom constraint & breakable/spring joint APIs (3D uses user_constraint / set_joint_break_thresholds)
+    "breakable_joint_desc",
+    "custom_constraint",
+    "custom_constraint_mut",
+    "joint_break_limits",
+    "joint_spring",
+    "register_constraint_rows",
+    "register_custom_constraint",
+    "register_solved_rows",
+    "remove_custom_constraint",
+    "set_breakable_joint_parameters",
+    "set_joint_break_limits",
+    "set_joint_spring",
+    "set_joint_spring_limits",
+    "set_joint_spring_target",
+    "visit_breakable_joints",
+]
+
+only_3d = [
+    # 3D Featherstone reduced-coordinate articulation trees
+    "apply_articulation_link_impulse",
+    "apply_articulation_paired_impulse",
+    "articulation_gravity_compensation",
+    "articulation_joint_drive",
+    "articulation_joint_dynamics",
+    "articulation_joint_feedforward_torque",
+    "articulation_joint_soft_limit",
+    "articulation_joint_state",
+    "articulation_link",
+    "articulation_link_angular_response",
+    "articulation_link_impulse_response",
+    "articulation_link_pose",
+    "articulation_link_spatial_response",
+    "articulation_link_velocity",
+    "articulation_paired_angular_response",
+    "articulation_paired_impulse_response",
+    "articulation_paired_spatial_response",
+    "attach_articulation_shape",
+    "cast_ray_articulation",
+    "cast_shape_articulation",
+    "create_articulation",
+    "create_articulation_at",
+    "destroy_articulation",
+    "disable_articulation_self_collision_pair",
+    "enable_articulation_self_collision_pair",
+    "is_articulation_sleeping",
+    "overlap_shape_articulation",
+    "request_articulation_drop_through",
+    "restore_articulation_state",
+    "save_articulation_state",
+    "set_articulation_gravity_compensation",
+    "set_articulation_joint_drive",
+    "set_articulation_joint_dynamics",
+    "set_articulation_joint_feedforward_torque",
+    "set_articulation_joint_limits",
+    "set_articulation_joint_soft_limit",
+    "set_articulation_link_external_wrench",
+    "set_articulation_self_collision",
+    "set_articulation_targets",
+    "wake_articulation",
+    # 3D volume buoyancy, 6-DOF axis locks & velocity split setters
+    "apply_buoyancy_impulse_from_volume",
+    "body_locked_axes",
+    "set_body_angular_velocity",
+    "set_body_linear_velocity",
+    "set_body_locked_axes",
+    # 3D-specific broadphase / triangle cache / streaming chunk diagnostics & cell lifecycle
+    "broadphase_rebuilds",
+    "clear_triangle_cache",
+    "cold_directory_scans",
+    "commit_due_budgeted",
+    "commit_prepared_cell",
+    "commit_static_chunks",
+    "copy_moved_bodies_into",
+    "estimated_tier1_bytes",
+    "is_body_mounted",
+    "mount_static_chunk",
+    "queue_static_chunk_mount",
+    "queue_static_chunk_unmount",
+    "reserve_rollback_capacity",
+    "static_chunk",
+    "static_revision",
+    "streaming_awake_queries",
+    "streaming_memory_stats",
+    "streaming_tlas_rebuilds",
+    "unload_cell",
+    "unmount_static_chunk",
+    "visit_static_chunks",
+    # 3D analytical cable, path constraint, swing-twist, pulley & break thresholds
+    "create_cable",
+    "path",
+    "path_joint_fraction",
+    "register_path",
+    "remove_cable",
+    "set_joint_break_thresholds",
+    "set_joint_swing_twist_limits",
+    "set_joint_swing_twist_motor",
+    "set_path_motor",
+    "set_pulley_max_length",
+    "unregister_path",
+    # 3D compound fracture, heightfield/voxel terrain & material registry
+    "detach_compound_child_to_body",
+    "detach_compound_children_into",
+    "detach_compound_children_with_momentum",
+    "material",
+    "modify_heightfield_samples",
+    "modify_voxel_cells",
+    "register_material",
+    "remove_material",
+    "split_compound_with_spares",
+    # 3D extended scene queries, collectors, nonlinear sweeps & query view
+    "cast_ray_all_targets",
+    "cast_ray_f64",
+    "cast_ray_f64_all_targets",
+    "cast_ray_f64_with_collector",
+    "cast_ray_f64_with_control",
+    "cast_ray_with_collector",
+    "cast_ray_with_control",
+    "cast_shape",
+    "cast_shape_all_targets",
+    "cast_shape_nonlinear",
+    "cast_shape_nonlinear_with_collector",
+    "cast_shape_nonlinear_with_options",
+    "cast_shape_nonlinear_with_scratch",
+    "cast_shape_with_collector",
+    "cast_shape_with_options",
+    "cast_shape_with_scratch",
+    "collide_shape",
+    "collide_shape_with_collector",
+    "collide_shape_with_options",
+    "overlap_shape",
+    "project_point",
+    "query_view",
+    # 3D point-velocity / inverse-mass / combiner / digest / user-constraint naming
+    "inverse_mass_at_point",
+    "register_extension_with_owner_check",
+    "state_digest",
+    "step_with_scheduler",
+    "try_free_velocity_at_point",
+    "try_inverse_mass_at_point",
+    "try_predicted_velocity_at_point",
+    "try_set_friction_combiner",
+    "try_set_restitution_combiner",
+    "try_velocity_at_point",
+    "user_constraint",
+    "user_constraint_mut",
+    "velocity_at_point",
+    "visit_relative_contacts",
+]
+
+[character_virtual]
+# CharacterVirtual2d vs CharacterVirtual3d
+only_2d = [
+    # 2D one-way platformer surface helpers
+    "register_with_one_way_surfaces",
+    "request_drop_through",
+    "try_with_one_way_surfaces",
+    "with_one_way_surfaces",
+]
+only_3d = []
+
+[delta_encoder]
+# DeltaEncoder2d vs DeltaEncoder3dCore (100% symmetric)
+only_2d = []
+only_3d = []
+
+[delta_decoder]
+# DeltaDecoder2d vs DeltaDecoder3dCore (100% symmetric)
+only_2d = []
+only_3d = []
+
+[world_recorder]
+# WorldRecorder2d vs WorldRecorder3dCore (100% symmetric)
+only_2d = []
+only_3d = []
+
+[world_replayer]
+# WorldReplayer2d vs WorldReplayer3dCore (100% symmetric)
+only_2d = []
+only_3d = []
+
+[delta_encoder_2d_f64]
+# World2dF64::shift_origin rebases only the internal f32 local frame without moving authoritative
+# f64 world coordinates, so DeltaEncoder2dF64 baselines intentionally do not expose `shift_origin`.
+only_f32 = ["shift_origin"]
+only_f64 = []
+
+[delta_decoder_2d_f64]
+# DeltaDecoder2d vs DeltaDecoder2dF64 (100% symmetric)
+only_f32 = []
+only_f64 = []
+
+[world_recorder_2d_f64]
+# WorldRecorder2d vs WorldRecorder2dF64 (100% symmetric)
+only_f32 = []
+only_f64 = []
+
+[world_replayer_2d_f64]
+# WorldReplayer2d vs WorldReplayer2dF64 (100% symmetric)
+only_f32 = []
+only_f64 = []
