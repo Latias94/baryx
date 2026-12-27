@@ -85,7 +85,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
         draw_triad(chassis_p, chassis.q, 0.5, sink);
 
         for (i, wheel) in self.descriptor().wheels.iter().enumerate() {
-            let Ok(state) = self.wheel_state(i) else {
+            let Ok(state) = self.wheel_state(world, i) else {
                 continue;
             };
             let hub_pose = self
@@ -144,7 +144,7 @@ impl<P: WorldPos3 + 'static> MotorcycleController3d<P> {
         let Some(chassis) = world.body_transform(self.chassis()) else {
             return;
         };
-        let Ok(tel) = self.telemetry() else {
+        let Ok(tel) = self.telemetry(world) else {
             return;
         };
         let p = chassis.p.sub_to_f32(origin);

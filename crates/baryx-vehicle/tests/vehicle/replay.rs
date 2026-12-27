@@ -87,8 +87,8 @@ fn ggpo_mid_turn_replay_restores_every_stamp_and_telemetry_bit() {
             w.capture_snapshot(ring.capture_slot_for_step(tick));
         }
         if tick >= rewind {
-            let wheels = std::array::from_fn::<_, 4, _>(|i| car.wheel_state(i).unwrap());
-            trace.push((digest(&w), wheels, car.drivetrain_state().unwrap()));
+            let wheels = std::array::from_fn::<_, 4, _>(|i| car.wheel_state(&w, i).unwrap());
+            trace.push((digest(&w), wheels, car.drivetrain_state(&w).unwrap()));
         }
         car.step(&mut w, DT, input(tick)).unwrap();
     }
@@ -98,10 +98,10 @@ fn ggpo_mid_turn_replay_restores_every_stamp_and_telemetry_bit() {
     for (tick, (stamp, wheels, drivetrain)) in (rewind..160).zip(trace) {
         assert_eq!(digest(&w), stamp, "tick {tick}");
         assert_eq!(
-            std::array::from_fn::<_, 4, _>(|i| car.wheel_state(i).unwrap()),
+            std::array::from_fn::<_, 4, _>(|i| car.wheel_state(&w, i).unwrap()),
             wheels
         );
-        assert_eq!(car.drivetrain_state().unwrap(), drivetrain);
+        assert_eq!(car.drivetrain_state(&w).unwrap(), drivetrain);
         car.step(&mut w, DT, input(tick)).unwrap();
     }
     assert_eq!(digest(&w), end);
@@ -161,7 +161,7 @@ fn f64_vehicle_preserves_local_travel_and_replays_at_fifty_kilometres() {
         for _ in 0..90 {
             car.step(&mut w, DT, VehicleInput::default()).unwrap();
         }
-        let wheel = car.wheel_state(0).unwrap();
+        let wheel = car.wheel_state(&w, 0).unwrap();
         assert_eq!(wheel.contact_body, Some(floor));
         assert!(
             (wheel.contact_point.y - origin.y).abs() < 3.0e-7,
@@ -185,15 +185,19 @@ fn f64_vehicle_preserves_local_travel_and_replays_at_fifty_kilometres() {
             for tick in 0..100 {
                 car.step(w, DT, input(tick)).unwrap();
             }
-            (digest(w), car.wheel_state(0).unwrap())
+            (digest(w), car.wheel_state(w, 0).unwrap())
         };
         let first = run(&mut w, &mut car);
         w.decode_binary_state_with_registry(&bytes, &registry)
             .unwrap();
-        assert_eq!(run(&mut w, &mut car), first);
+        let local = w.constraint_handle(car.constraint_id().raw()).unwrap();
+        let mut joined = VehicleController3d::rebind(&w, local, Default::default()).unwrap();
+        assert_eq!(run(&mut w, &mut joined), first);
         w.restore_snapshot(&snap).unwrap();
-        assert_eq!(car.wheel_state(0).unwrap(), wheel);
-        assert_eq!(run(&mut w, &mut car), first);
+        let local = w.constraint_handle(car.constraint_id().raw()).unwrap();
+        let mut restored = VehicleController3d::rebind(&w, local, Default::default()).unwrap();
+        assert_eq!(restored.wheel_state(&w, 0).unwrap(), wheel);
+        assert_eq!(run(&mut w, &mut restored), first);
     }
 }
 
@@ -210,10 +214,10 @@ fn origin_rebase_moves_only_world_space_fields_and_is_rollback_state() {
     let mut snap = World3dSnapshot::default();
     w.capture_snapshot(&mut snap);
     let before = digest(&w);
-    let wheel = car.wheel_state(0).unwrap();
+    let wheel = car.wheel_state(&w, 0).unwrap();
     let delta = Vec3::new(3.25, -0.5, 8.0);
-    car.shift_origin(delta).unwrap();
-    let shifted = car.wheel_state(0).unwrap();
+    car.shift_origin(&mut w, delta).unwrap();
+    let shifted = car.wheel_state(&w, 0).unwrap();
     assert_eq!(shifted.contact_point, wheel.contact_point - delta);
     assert_eq!(
         shifted.world_wheel_transform.p,
@@ -227,7 +231,7 @@ fn origin_rebase_moves_only_world_space_fields_and_is_rollback_state() {
     assert_eq!(shifted.compression, wheel.compression);
     assert_ne!(digest(&w), before);
     w.restore_snapshot(&snap).unwrap();
-    assert_eq!(car.wheel_state(0).unwrap(), wheel);
+    assert_eq!(car.wheel_state(&w, 0).unwrap(), wheel);
     assert_eq!(digest(&w), before);
 }
 
@@ -249,12 +253,12 @@ fn final_checkpoint_includes_this_ticks_wheel_loads() {
     );
     let mut snap = World3dSnapshot::default();
     w.capture_snapshot(&mut snap);
-    assert_eq!(car.wheel_state(0).unwrap().suspension_force, 0.);
+    assert_eq!(car.wheel_state(&w, 0).unwrap().suspension_force, 0.);
     car.prepare_step(&mut w, DT, input(0)).unwrap();
-    let load = car.wheel_state(0).unwrap().suspension_force;
+    let load = car.wheel_state(&w, 0).unwrap().suspension_force;
     assert!(load > 0.);
     w.step(DT).unwrap();
-    let load = car.wheel_state(0).unwrap().suspension_force;
+    let load = car.wheel_state(&w, 0).unwrap().suspension_force;
     assert!(load > 0.);
     let expected = w.last_determinism_log().entries().to_vec();
     assert_eq!(
@@ -263,7 +267,7 @@ fn final_checkpoint_includes_this_ticks_wheel_loads() {
     );
     w.restore_snapshot(&snap).unwrap();
     car.step(&mut w, DT, input(0)).unwrap();
-    assert_eq!(car.wheel_state(0).unwrap().suspension_force, load);
+    assert_eq!(car.wheel_state(&w, 0).unwrap().suspension_force, load);
     assert_eq!(w.last_determinism_log().entries(), expected);
 }
 
@@ -277,10 +281,10 @@ fn rebase_keeps_sub_float_wheel_offsets() {
         BodyDesc3d::dynamic_at(origin),
         settings(WheelProbeMode::Raycast),
     );
-    let wheel = car.wheel_state(0).unwrap();
-    car.shift_origin(origin).unwrap();
+    let wheel = car.wheel_state(&w, 0).unwrap();
+    car.shift_origin(&mut w, origin).unwrap();
     assert_eq!(
-        car.wheel_state(0).unwrap().world_wheel_transform.p.x,
+        car.wheel_state(&w, 0).unwrap().world_wheel_transform.p.x,
         wheel.world_wheel_transform.p.x - origin.x
     );
 }

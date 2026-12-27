@@ -93,7 +93,7 @@ fn back_facing_mesh_cannot_support_any_default_probe() {
                 prepare(&mut car, &mut world, hooks);
                 for i in 0..2 {
                     assert_eq!(
-                        car.wheel_state(i).unwrap().grounded,
+                        car.wheel_state(&world, i).unwrap().grounded,
                         !reversed,
                         "{mode:?} {reversed} {hooks}"
                     );
@@ -114,7 +114,7 @@ fn cylinder_median_witness_and_material_agree_across_seam() {
     let mut car = car(&mut world, 0.65, d);
     prepare(&mut car, &mut world, false);
     for (i, expected) in [11, 22].into_iter().enumerate() {
-        let w = car.wheel_state(i).unwrap();
+        let w = car.wheel_state(&world, i).unwrap();
         assert!((w.contact_point.x - car.descriptor().wheels[i].mount.x).abs() < 1e-4);
         assert_eq!(w.material_id, expected);
         assert_eq!(w.subshape_id, [1, 2][i]);
@@ -167,8 +167,8 @@ fn locked_axis_damping_matches_inertia_weighted_implicit_solution() {
                 },
             )
             .unwrap();
-            let w = car.wheel_state(0).unwrap().angular_velocity;
-            assert_eq!(w, car.wheel_state(1).unwrap().angular_velocity);
+            let w = car.wheel_state(&world, 0).unwrap().angular_velocity;
+            assert_eq!(w, car.wheel_state(&world, 1).unwrap().angular_velocity);
             w
         };
         let w = solve(false);
@@ -217,7 +217,7 @@ fn moving_ferry_and_rotating_deck_add_no_surface_drag() {
                     .unwrap();
             }
             car.step(&mut world, DT, Default::default()).unwrap();
-            assert!(car.wheel_state(0).unwrap().suspension_force > 0.);
+            assert!(car.wheel_state(&world, 0).unwrap().suspension_force > 0.);
             world.body_velocity(car.chassis()).unwrap()
         };
         assert_eq!(run(0.), run(1000.));
@@ -249,7 +249,7 @@ fn first_touch_bump_damping_disables_air_torque() {
             },
         )
         .unwrap();
-        assert!(car.wheel_state(0).unwrap().suspension_force > 0.);
+        assert!(car.wheel_state(&world, 0).unwrap().suspension_force > 0.);
         world.body_velocity(car.chassis()).unwrap().1
     };
     assert_eq!(run(0.), run(1.));
@@ -262,7 +262,7 @@ fn automatic_upshift_checks_new_probe_epoch() {
             let road = deck(&mut world);
             let mut car = car(&mut world, 0.65, driven());
             car.step(&mut world, DT, Default::default()).unwrap();
-            assert!(car.wheel_state(0).unwrap().grounded);
+            assert!(car.wheel_state(&world, 0).unwrap().grounded);
             spin(&mut world, &mut car, 100.);
             if airborne {
                 world
@@ -270,9 +270,9 @@ fn automatic_upshift_checks_new_probe_epoch() {
                     .unwrap();
             }
             prepare(&mut car, &mut world, hooks);
-            assert_eq!(car.wheel_state(0).unwrap().grounded, !airborne);
+            assert_eq!(car.wheel_state(&world, 0).unwrap().grounded, !airborne);
             assert_eq!(
-                car.drivetrain_state().unwrap().gear,
+                car.drivetrain_state(&world).unwrap().gear,
                 Gear::Forward(if airborne { 1 } else { 2 })
             );
         }
@@ -317,7 +317,7 @@ fn post_step_mesh_overflow_restores_sibling_and_world() {
                 .unwrap();
         }
         let before = w.state_digest(DigestMode::ExactInternal).unwrap();
-        let drive = sibling.drivetrain_state().unwrap();
+        let drive = sibling.drivetrain_state(&w).unwrap();
         let mut probed = false;
         let result = vehicle.step_with_hooks(
             &mut w,
@@ -330,7 +330,7 @@ fn post_step_mesh_overflow_restores_sibling_and_world() {
         assert!(probed);
         assert_eq!(result, Err(PhysicsError::NonFinite));
         assert_eq!(w.step_index(), 0);
-        assert_eq!(sibling.drivetrain_state().unwrap(), drive);
+        assert_eq!(sibling.drivetrain_state(&w).unwrap(), drive);
         assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
     }
 }

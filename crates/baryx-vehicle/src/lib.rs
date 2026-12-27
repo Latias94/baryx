@@ -53,7 +53,7 @@
 //! vehicle.set_tire_force_callback(Some(Arc::new(PacejkaTireParams::default())));
 //! let mut assist = AbsTcsEscAssist::default();
 //! vehicle.step_with_stage_hooks(&mut world, 1.0 / 60.0, VehicleInput::default(), &mut assist)?;
-//! let pose = vehicle.wheel_state(0)?.world_wheel_transform;
+//! let pose = vehicle.wheel_state(&world, 0)?.world_wheel_transform;
 //! assert!(pose.p.y < 1.0);
 //! # Ok(())
 //! # }
@@ -61,7 +61,7 @@
 //!
 //! ## A shared motorcycle and tracked vehicle tick
 //!
-//! Give each dynamic chassis its own extension ID. The following function
+//! Use the registration order key to order the solver blocks. The following function
 //! assumes both hulls and terrain have already been attached to the world.
 //!
 //! ```rust
@@ -72,7 +72,7 @@
 //!     let mut bike = MotorcycleController3d::register(world, 1, bike, Default::default())?;
 //!     let mut tank = TrackedVehicleController3d::register(world, 2, tank, Default::default())?;
 //!     let dt = 1.0 / 60.0;
-//!     bike.set_input(MotorcycleInput3d { throttle: 0.5, ..Default::default() })?;
+//!     bike.set_input(world, MotorcycleInput3d { throttle: 0.5, ..Default::default() })?;
 //!     let pivot = TrackedVehicleInput3d::from_throttle_steer(0.0, 0.6);
 //!     for _ in 0..60 {
 //!         bike.prepare_stored(world, dt)?;
@@ -122,7 +122,9 @@ pub use air_control::*;
 pub use feedback::*;
 pub use surface::*;
 mod callbacks;
+mod codec;
 mod constraint;
+pub use codec::VehicleCodec3d;
 mod controller;
 mod debug;
 mod desc;
@@ -139,7 +141,7 @@ pub use callbacks::{
     TireForceInput, TireForceOutput, VehicleHookContext, VehicleStepHooks, WheelSurfaceContact,
     evaluate_pacejka_magic_formula,
 };
-pub use controller::{VehicleController3d, WheelCorrection3d};
+pub use controller::{VehicleCallbacks3d, VehicleController3d, WheelCorrection3d};
 /// Wheeled vehicle controller with double-precision world positions.
 #[cfg(feature = "f64-world")]
 pub type VehicleController3dF64 = VehicleController3d<baryx_3d::DVec3>;
@@ -235,11 +237,31 @@ mod f64_alias_tests {
             .unwrap();
         world.step(dt).unwrap();
 
-        assert!((car.wheel_state(0).unwrap().world_wheel_transform.p.x - 10_000.0).abs() < 2.0);
-        assert!((bike.telemetry().unwrap().front.world_wheel_transform.p.x - 10_010.0).abs() < 2.0);
+        assert!(
+            (car.wheel_state(&world, 0)
+                .unwrap()
+                .world_wheel_transform
+                .p
+                .x
+                - 10_000.0)
+                .abs()
+                < 2.0
+        );
+        assert!(
+            (bike
+                .telemetry(&world)
+                .unwrap()
+                .front
+                .world_wheel_transform
+                .p
+                .x
+                - 10_010.0)
+                .abs()
+                < 2.0
+        );
         assert!(
             (tank
-                .telemetry()
+                .telemetry(&world)
                 .unwrap()
                 .left
                 .front

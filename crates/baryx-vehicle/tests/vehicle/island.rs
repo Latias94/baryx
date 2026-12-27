@@ -33,7 +33,7 @@ fn light_ferry_settles_sleeps_wakes_and_loses_only_transient_support() {
                 Some(false),
                 "{id:?} {:?} {:?}",
                 w.body_velocity(id),
-                car.wheel_state(0)
+                car.wheel_state(&w, 0)
             );
         }
         if !throttle {
@@ -65,7 +65,7 @@ fn light_ferry_settles_sleeps_wakes_and_loses_only_transient_support() {
         }
         w.destroy_body(deck).unwrap();
         advance(&mut w, &mut car, 120, Default::default());
-        assert_ne!(car.wheel_state(0).unwrap().contact_body, Some(deck));
+        assert_ne!(car.wheel_state(&w, 0).unwrap().contact_body, Some(deck));
         near(position(&w, &car).y, RIDE, 0.01);
     }
 }
@@ -85,11 +85,11 @@ fn two_supports_disable_destroy_reuse_and_exclusions() {
         settings(MODES[0]),
     );
     advance(&mut w, &mut car, 1, Default::default());
-    assert_eq!(car.wheel_state(0).unwrap().contact_body, Some(l));
+    assert_eq!(car.wheel_state(&w, 0).unwrap().contact_body, Some(l));
     w.set_body_enabled(l, false).unwrap();
     advance(&mut w, &mut car, 1, Default::default());
-    assert!(!car.wheel_state(0).unwrap().grounded);
-    assert_eq!(car.wheel_state(1).unwrap().contact_body, Some(r));
+    assert!(!car.wheel_state(&w, 0).unwrap().grounded);
+    assert_eq!(car.wheel_state(&w, 1).unwrap().contact_body, Some(r));
     w.destroy_body(l).unwrap();
     let new = box_body(
         &mut w,
@@ -97,10 +97,10 @@ fn two_supports_disable_destroy_reuse_and_exclusions() {
         Vec3::new(0.65, 0.1, 3.),
         5000.,
     );
-    car.set_excluded_bodies(&[l, r]).unwrap();
+    car.set_excluded_bodies(&mut w, &[l, r]).unwrap();
     advance(&mut w, &mut car, 1, Default::default());
-    assert_eq!(car.wheel_state(0).unwrap().contact_body, Some(new));
-    assert!(!car.wheel_state(1).unwrap().grounded);
+    assert_eq!(car.wheel_state(&w, 0).unwrap().contact_body, Some(new));
+    assert!(!car.wheel_state(&w, 1).unwrap().grounded);
 }
 #[test]
 fn prepared_deep_compression_binary_snapshot_and_reconciliation() {
@@ -124,8 +124,12 @@ fn prepared_deep_compression_binary_snapshot_and_reconciliation() {
     assert!(bytes.starts_with(b"BARYXWLD"));
     let mut snap = World3dSnapshot::default();
     w.capture_snapshot(&mut snap);
-    let (mut b, peer, reg) = build();
+    let mut b = World3d::new();
+    let mut reg = CustomConstraintRegistry3d::new();
+    reg.register(VehicleCodec3d::<Vec3>::default()).unwrap();
     b.decode_binary_state_with_registry(&bytes, &reg).unwrap();
+    let id = b.constraint_handle(car.constraint_id().raw()).unwrap();
+    let peer = VehicleController3d::rebind(&b, id, Default::default()).unwrap();
     let mut again = Vec::new();
     b.encode_binary_state_with_registry(&mut again, &reg)
         .unwrap();
@@ -139,8 +143,8 @@ fn prepared_deep_compression_binary_snapshot_and_reconciliation() {
             b.state_digest(DigestMode::ExactInternal)
         );
     }
-    let s = car.wheel_state(0).unwrap();
-    assert_eq!(peer.wheel_state(0).unwrap(), s);
+    let s = car.wheel_state(&w, 0).unwrap();
+    assert_eq!(peer.wheel_state(&b, 0).unwrap(), s);
     assert!(s.compression > 0.4);
     let pose = w.body_transform(car.chassis()).unwrap();
     let (v, a) = w.body_velocity(car.chassis()).unwrap();
@@ -157,7 +161,7 @@ fn prepared_deep_compression_binary_snapshot_and_reconciliation() {
         Default::default(),
     )
     .unwrap();
-    assert_eq!(car.wheel_state(0).unwrap().compression, s.compression);
+    assert_eq!(car.wheel_state(&w, 0).unwrap().compression, s.compression);
 }
 #[test]
 fn crosses_asphalt_ice_and_zero_grip_without_cached_traction() {
@@ -186,7 +190,7 @@ fn crosses_asphalt_ice_and_zero_grip_without_cached_traction() {
             },
         )
         .unwrap();
-        let s = car.wheel_state(2).unwrap();
+        let s = car.wheel_state(&w, 2).unwrap();
         let i = ids.iter().position(|&x| Some(x) == s.shape_id).unwrap();
         seen[i] = true;
         near(
@@ -232,7 +236,7 @@ fn climbing_idlers_share_belt_speed_and_reconcile() {
         )
         .unwrap();
     }
-    let s = t.telemetry().unwrap();
+    let s = t.telemetry(&w).unwrap();
     assert!(s.left.belt_velocity > 0.);
     assert_eq!(s.left.belt_velocity, s.right.belt_velocity);
     near(
@@ -246,7 +250,7 @@ fn climbing_idlers_share_belt_speed_and_reconcile() {
         1e-5,
     );
     let mut samples = std::array::from_fn::<_, 8, _>(|i| {
-        let wheel = t.wheel_state(i).unwrap();
+        let wheel = t.wheel_state(&w, i).unwrap();
         WheelCorrection3d {
             angular_velocity: wheel.angular_velocity,
             compression: wheel.compression,
@@ -323,7 +327,7 @@ fn straight_cylinder_tread_is_centered_on_pitched_ramp() {
             },
         )
         .unwrap();
-        let s = car.wheel_state(0).unwrap();
+        let s = car.wheel_state(&w, 0).unwrap();
         assert!(s.grounded && s.contact_point.x.abs() < 1e-4, "{s:?}");
         assert!(w.body_transform(id).unwrap().q.rotate(Vec3::X).y.abs() < 1e-4);
     }
@@ -363,7 +367,7 @@ fn effective_spring_and_steering_geometry_ignore_vertical_walls() {
         },
     )
     .unwrap();
-    let s = car.wheel_state(0).unwrap();
+    let s = car.wheel_state(&w, 0).unwrap();
     assert!(!s.grounded && s.steer_angle > 0.);
     near(velocity(&w, &car).z, 3. * DT, 1e-5);
     near(velocity(&w, &car).y, 0., 1e-5);
@@ -403,17 +407,17 @@ fn locked_diff_and_manual_clutch_respect_reconciled_spin() {
         throttle: 1.,
         ..Default::default()
     };
-    c.set_clutch(1.).unwrap();
+    c.set_clutch(&mut w, 1.).unwrap();
     c.step(&mut w, DT, drive).unwrap();
     near(
-        c.wheel_state(2).unwrap().angular_velocity,
+        c.wheel_state(&w, 2).unwrap().angular_velocity,
         -120. / (1. + 0.1 * DT),
         1e-5,
     );
-    c.set_clutch(0.).unwrap();
+    c.set_clutch(&mut w, 0.).unwrap();
     c.step(&mut w, DT, drive).unwrap();
-    assert!(c.wheel_state(2).unwrap().angular_velocity > -115.);
-    let engine = c.drivetrain_state().unwrap();
+    assert!(c.wheel_state(&w, 2).unwrap().angular_velocity > -115.);
+    let engine = c.drivetrain_state(&w).unwrap();
     assert_eq!(engine.gear, Gear::Forward(1));
     assert!((850.0..=6500.).contains(&engine.engine_rpm));
 }
@@ -432,7 +436,7 @@ fn prepared_support_removed_before_island_build_has_no_phantom_load() {
         w.step(DT).unwrap();
         near(velocity(&w, &car).y, -G * DT, 1e-5);
         for i in 0..4 {
-            assert!(!car.wheel_state(i).unwrap().grounded)
+            assert!(!car.wheel_state(&w, i).unwrap().grounded)
         }
     }
 }
@@ -482,7 +486,7 @@ fn cross_shaft_projects_unequal_inertias_without_adding_energy() {
         let mut energy = 4. * 4. + 3. * 2. * 2.;
         for _ in 0..8 {
             t.step(&mut w, DT, input).unwrap();
-            let v = t.telemetry().unwrap();
+            let v = t.telemetry(&w).unwrap();
             let (a, b) = (v.left.belt_velocity, v.right.belt_velocity);
             let next = f64::from(a) * f64::from(a) + 3. * f64::from(b) * f64::from(b);
             assert!(next <= energy, "{next} > {energy}");
@@ -569,8 +573,8 @@ fn center_bias_favors_supported_axle_and_signed_drive_switches_ranges() {
             ..Default::default()
         };
         c.prepare_step(&mut w, DT, cmd).unwrap();
-        let a = c.wheel_state(0).unwrap();
-        let b = c.wheel_state(2).unwrap();
+        let a = c.wheel_state(&w, 0).unwrap();
+        let b = c.wheel_state(&w, 2).unwrap();
         assert!(!a.grounded && b.grounded);
         w.step(DT).unwrap();
         c.step(
@@ -582,9 +586,9 @@ fn center_bias_favors_supported_axle_and_signed_drive_switches_ranges() {
             },
         )
         .unwrap();
-        assert_eq!(c.drivetrain_state().unwrap().gear, Gear::Reverse);
+        assert_eq!(c.drivetrain_state(&w).unwrap().gear, Gear::Reverse);
         c.step(&mut w, DT, cmd).unwrap();
-        assert_eq!(c.drivetrain_state().unwrap().gear, Gear::Forward(1));
+        assert_eq!(c.drivetrain_state(&w).unwrap().gear, Gear::Forward(1));
         (a.angular_velocity, b.angular_velocity)
     };
     let even = run(1.);
@@ -593,4 +597,84 @@ fn center_bias_favors_supported_axle_and_signed_drive_switches_ranges() {
         biased.0 < even.0 && biased.1 > even.1,
         "{even:?} {biased:?}"
     );
+}
+
+#[test]
+fn braking_when_dynamic_support_disappears_round_trips_through_both_snapshots() {
+    for destroy in [false, true] {
+        let mut w = world();
+        let (deck, mut car) = ferry(&mut w);
+        let pose = w.body_transform(car.chassis()).unwrap();
+        let wheels = [WheelCorrection3d {
+            angular_velocity: 50.,
+            ..Default::default()
+        }; 4];
+        car.reconcile_state(
+            &mut w,
+            pose,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            &wheels,
+            Default::default(),
+        )
+        .unwrap();
+        car.prepare_step(
+            &mut w,
+            DT,
+            VehicleInput {
+                brake: 0.3,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(car.wheel_state(&w, 0).unwrap().contact_body, Some(deck));
+        if destroy {
+            w.destroy_body(deck).unwrap();
+        } else {
+            w.set_body_enabled(deck, false).unwrap();
+        }
+        w.step(DT).unwrap();
+        let sample = car.wheel_state(&w, 0).unwrap();
+        assert!(!sample.grounded && (0.0..49.0).contains(&sample.angular_velocity));
+        let mut snap = World3dSnapshot::default();
+        w.capture_snapshot(&mut snap);
+        let digest = w.state_digest(DigestMode::ExactInternal).unwrap();
+        car.step(&mut w, DT, Default::default()).unwrap();
+        w.restore_snapshot(&snap).unwrap();
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), digest);
+        let mut registry = CustomConstraintRegistry3d::new();
+        registry
+            .register(VehicleCodec3d::<Vec3>::default())
+            .unwrap();
+        let mut bytes = Vec::new();
+        w.encode_binary_state_with_registry(&mut bytes, &registry)
+            .unwrap();
+        let mut peer = World3d::new();
+        peer.decode_binary_state_with_registry(&bytes, &registry)
+            .unwrap();
+        assert_eq!(
+            peer.state_digest(DigestMode::ExactInternal).unwrap(),
+            digest
+        );
+    }
+}
+
+#[test]
+fn translating_dynamic_ferry_wakes_sleeping_chassis_during_prepare() {
+    let mut w = world();
+    let (deck, mut car) = ferry(&mut w);
+    // Establish the same four witnesses before the deck starts operating.
+    // A pre-existing dynamic island would wake both bodies on velocity edit.
+    w.set_body_type(deck, BodyType::Static).unwrap();
+    car.step(&mut w, DT, Default::default()).unwrap();
+    w.set_body_sleeping(car.chassis(), true).unwrap();
+    w.set_body_type(deck, BodyType::Dynamic).unwrap();
+    w.set_body_velocity(deck, Vec3::X * 2., Vec3::ZERO).unwrap();
+    assert_eq!(w.is_body_awake(deck), Some(true));
+    assert_eq!(w.is_body_awake(car.chassis()), Some(false));
+    car.prepare_step(&mut w, DT, Default::default()).unwrap();
+    assert_eq!(w.is_body_awake(car.chassis()), Some(true));
+    assert_eq!(car.wheel_state(&w, 0).unwrap().contact_body, Some(deck));
+    w.step(DT).unwrap();
+    assert!(velocity(&w, &car).x > 0.);
 }

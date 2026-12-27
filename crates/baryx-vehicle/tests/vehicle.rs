@@ -25,6 +25,8 @@ mod replay;
 mod specialized;
 #[path = "vehicle/validation.rs"]
 mod validation;
+#[path = "vehicle/world_owned.rs"]
+mod world_owned;
 
 const DT: f32 = 1.0 / 60.0;
 const MASS: f32 = 1200.0;
@@ -140,9 +142,9 @@ fn near(actual: f32, expected: f32, epsilon: f32) {
 }
 
 #[track_caller]
-fn grip_is_bounded(car: &VehicleController3d) {
+fn grip_is_bounded(w: &World3d, car: &VehicleController3d) {
     for (i, desc) in car.descriptor().wheels.iter().enumerate() {
-        let s = car.wheel_state(i).unwrap();
+        let s = car.wheel_state(w, i).unwrap();
         let long = f64::from(s.longitudinal_force);
         let lat = f64::from(s.lateral_force);
         let budget = f64::from(desc.tire.friction) * f64::from(s.suspension_force);
@@ -186,7 +188,7 @@ fn equilibrium_on_flat_floor_and_heightfield() {
             );
         }
         for i in 0..4 {
-            let wheel = car.wheel_state(i).unwrap();
+            let wheel = car.wheel_state(&w, i).unwrap();
             assert!(wheel.grounded);
             assert_eq!(wheel.contact_body, Some(ground));
             near(wheel.compression, MASS * G / (4.0 * STIFFNESS), 5.0e-5);
@@ -215,7 +217,7 @@ fn probes_exclude_chassis_and_sensors_in_all_modes() {
         car.prepare_step(&mut w, DT, VehicleInput::default())
             .unwrap();
         for i in 0..4 {
-            assert_eq!(car.wheel_state(i).unwrap().contact_body, Some(ground));
+            assert_eq!(car.wheel_state(&w, i).unwrap().contact_body, Some(ground));
         }
     }
 }
@@ -238,8 +240,8 @@ fn reconciliation_changes_spin_without_differentiating_compression() {
             spin_angle: 0.3,
             angular_velocity: 0.5,
         }; 4];
-        let gear = car.drivetrain_state().unwrap();
-        let ground = car.wheel_state(0).unwrap().contact_body;
+        let gear = car.drivetrain_state(&w).unwrap();
+        let ground = car.wheel_state(&w, 0).unwrap().contact_body;
         assert!(ground.is_some());
         let policy = ReconcilePolicy::default();
         let before = w.state_digest(DigestMode::ExactInternal).unwrap();
@@ -255,8 +257,8 @@ fn reconciliation_changes_spin_without_differentiating_compression() {
             Ok(ReconcileOutcome::SoftReconciled)
         );
         assert_eq!(w.body_transform(car.chassis()), Some(pose));
-        assert_eq!(car.drivetrain_state().unwrap(), gear);
-        let wheel = car.wheel_state(0).unwrap();
+        assert_eq!(car.drivetrain_state(&w).unwrap(), gear);
+        let wheel = car.wheel_state(&w, 0).unwrap();
         assert_eq!(wheel.contact_body, ground);
         assert_eq!(
             (wheel.angular_velocity, wheel.spin_angle, wheel.compression),
@@ -268,7 +270,7 @@ fn reconciliation_changes_spin_without_differentiating_compression() {
         );
         car.prepare_step(&mut w, DT, VehicleInput::default())
             .unwrap();
-        car.wheel_state(0).unwrap().suspension_force
+        car.wheel_state(&w, 0).unwrap().suspension_force
     };
     let load = run(0.01);
     assert!(load > 0.);

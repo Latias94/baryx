@@ -87,7 +87,7 @@ impl MotorcycleDesc3d {
         self.vehicle()?.validate()
     }
 
-    fn vehicle(&self) -> Result<VehicleDesc3d> {
+    pub(crate) fn vehicle(&self) -> Result<VehicleDesc3d> {
         positive(&[
             self.front.mount.z - self.rear.mount.z,
             self.max_angular_velocity,
@@ -373,8 +373,8 @@ controller_api!(
 
 impl<P: WorldPos3 + 'static> MotorcycleController3d<P> {
     /// Reads a coherent sample including any rollback or origin shift.
-    pub fn telemetry(&self) -> Result<MotorcycleTelemetry3d<P>> {
-        let frame = self.vehicle.shared.load()?;
+    pub fn telemetry(&self, world: &World3dCore<P>) -> Result<MotorcycleTelemetry3d<P>> {
+        let frame = self.vehicle.frame(world)?;
         let Controls::Motorcycle(_, lean) = frame.controls else {
             return Err(PhysicsError::InvalidParameter);
         };

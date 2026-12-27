@@ -34,15 +34,17 @@ fn accelerates_and_turns_under_the_combined_grip_budget() {
             },
         )
         .unwrap();
-        grip_is_bounded(&car);
-        let rear = car.wheel_state(2).unwrap();
+        grip_is_bounded(&w, &car);
+        let rear = car.wheel_state(&w, 2).unwrap();
         combined |= rear.longitudinal_force.abs() > 100.0 && rear.lateral_force.abs() > 100.0;
     }
     let pose = w.body_transform(car.chassis()).unwrap();
     assert!(pose.q.rotate(Vec3::Z).x > 0.12);
     assert!(position(&w, &car).x > 0.25);
     assert!(combined);
-    assert!(car.wheel_state(1).unwrap().steer_angle > car.wheel_state(0).unwrap().steer_angle);
+    assert!(
+        car.wheel_state(&w, 1).unwrap().steer_angle > car.wheel_state(&w, 0).unwrap().steer_angle
+    );
 }
 
 #[test]
@@ -71,10 +73,10 @@ fn service_brakes_hold_a_stopped_car_on_a_grade() {
     let stopped = position(&w, &car);
     for _ in 0..200 {
         car.step(&mut w, DT, brakes).unwrap();
-        grip_is_bounded(&car);
+        grip_is_bounded(&w, &car);
         assert!((position(&w, &car) - stopped).length() < 8.0e-5);
         for i in 0..4 {
-            assert_eq!(car.wheel_state(i).unwrap().angular_velocity, 0.0);
+            assert_eq!(car.wheel_state(&w, i).unwrap().angular_velocity, 0.0);
         }
     }
 }
@@ -140,7 +142,7 @@ fn hard_landings_compress_the_bump_stops_and_recover_ride_height() {
         let mut hit_bump_stop = false;
         for _ in 0..210 {
             car.step(&mut w, DT, VehicleInput::default()).unwrap();
-            let wheel = car.wheel_state(0).unwrap();
+            let wheel = car.wheel_state(&w, 0).unwrap();
             hit_bump_stop |= wheel.grounded
                 && wheel.suspension_length <= suspension.min_length + 1e-4
                 || wheel.bump_impulse > 0.;
@@ -193,7 +195,7 @@ fn crosses_a_suspended_dynamic_bridge_and_depresses_the_deck() {
         .unwrap();
         depressed = max_f32(depressed, -0.1 - w.body_transform(deck).unwrap().p.y);
         for index in 0..4 {
-            let wheel = car.wheel_state(index).unwrap();
+            let wheel = car.wheel_state(&w, index).unwrap();
             if wheel.contact_body == Some(deck) {
                 load = max_f32(load, wheel.suspension_force);
             }
@@ -279,7 +281,7 @@ fn rolls_over_irregular_heightfield_and_a_low_curb_in_every_mode() {
                 p.y > 0.48 && p.y < 0.89 && v.y.abs() < 2.0 && v.z > 1.5,
                 "{mode:?}: {p:?}, {v:?}"
             );
-            curb_hit |= (0..4).any(|i| car.wheel_state(i).unwrap().contact_body == Some(curb));
+            curb_hit |= (0..4).any(|i| car.wheel_state(&w, i).unwrap().contact_body == Some(curb));
             if p.z > 13.0 {
                 break;
             }
@@ -312,7 +314,7 @@ fn service_brakes_cancel_pending_lateral_force() {
     for _ in 0..120 {
         w.apply_force(car.chassis(), Vec3::X * 1000.).unwrap();
         car.step(&mut w, DT, brakes).unwrap();
-        grip_is_bounded(&car);
+        grip_is_bounded(&w, &car);
         assert!((position(&w, &car).x - start.x).abs() < 1e-5);
         assert!(
             velocity(&w, &car).x.abs() < 1e-5,

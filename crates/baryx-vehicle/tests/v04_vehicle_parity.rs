@@ -138,7 +138,7 @@ fn iso_0_to_100_kmh_acceleration_upshifts_and_rolling_kinematics() {
             },
         )
         .unwrap();
-        let drive = car.drivetrain_state().unwrap();
+        let drive = car.drivetrain_state(&w).unwrap();
         assert!(
             drive.engine_rpm >= idle - 1.0 && drive.engine_rpm <= redline + 1.0,
             "tick {tick}: rpm {} out of [{idle}, {redline}]",
@@ -153,7 +153,7 @@ fn iso_0_to_100_kmh_acceleration_upshifts_and_rolling_kinematics() {
         }
         let v = w.body_velocity(car.chassis()).unwrap().0.z;
         if tick > 120 && v > 12.0 {
-            let rear = car.wheel_state(2).unwrap();
+            let rear = car.wheel_state(&w, 2).unwrap();
             let wheel_speed = rear.angular_velocity * radius;
             let rel_err = abs_f32(wheel_speed - v) / max_f32(v, 1.0);
             assert!(
@@ -223,14 +223,14 @@ fn iso_skidpad_arb_monotonicity_load_sensitivity_and_pneumatic_trail() {
             max_roll = max_f32(max_roll, abs_f32(pose.q.rotate(Vec3::X).y));
             if tick >= 60 {
                 yaw_sum += omega.y;
-                let fl = car.wheel_state(0).unwrap();
-                let fr = car.wheel_state(1).unwrap();
+                let fl = car.wheel_state(&w, 0).unwrap();
+                let fr = car.wheel_state(&w, 1).unwrap();
                 aligning_sum += fl.aligning_torque + fr.aligning_torque;
                 lat_sum += fl.lateral_force + fr.lateral_force;
                 if trail > 0.0 {
                     // Exact M_z = -t_p * F_lat contract on each grounded wheel.
                     for i in 0..4 {
-                        let ws = car.wheel_state(i).unwrap();
+                        let ws = car.wheel_state(&w, i).unwrap();
                         if ws.grounded {
                             assert!(
                                 abs_f32(ws.aligning_torque + trail * ws.lateral_force) < 1.0e-3,
@@ -353,7 +353,7 @@ fn iso_asphalt_to_ice_friction_combiner_and_abs_tcs_esc_hooks() {
             let p = w.body_transform(car.chassis()).unwrap().p;
             let v = w.body_velocity(car.chassis()).unwrap().0;
             assert!(p.is_finite() && v.is_finite());
-            let ws = car.wheel_state(0).unwrap();
+            let ws = car.wheel_state(&w, 0).unwrap();
             if ws.grounded {
                 if abs_f32(ws.friction - 1.0) < 0.01 {
                     saw_asphalt = true;
@@ -496,7 +496,7 @@ fn iso_asphalt_to_ice_friction_combiner_and_abs_tcs_esc_hooks() {
             } else {
                 car.step(&mut w, DT, cmd).unwrap();
             }
-            max_spin = max_f32(max_spin, car.wheel_state(2).unwrap().angular_velocity);
+            max_spin = max_f32(max_spin, car.wheel_state(&w, 2).unwrap().angular_velocity);
         }
         (max_spin, tcs_active)
     };
@@ -733,11 +733,11 @@ fn iso_aero_downforce_compression_grip_and_drag_terminal_velocity() {
             car.step(&mut w, DT, VehicleInput::default()).unwrap();
         }
         let straight_comp: f32 = (0..4)
-            .map(|i| car.wheel_state(i).unwrap().compression)
+            .map(|i| car.wheel_state(&w, i).unwrap().compression)
             .sum::<f32>()
             * 0.25;
         let straight_load: f32 = (0..4)
-            .map(|i| car.wheel_state(i).unwrap().suspension_force)
+            .map(|i| car.wheel_state(&w, i).unwrap().suspension_force)
             .sum();
         let mut peak_lat_force = 0.0f32;
         for _ in 0..45 {
@@ -751,7 +751,7 @@ fn iso_aero_downforce_compression_grip_and_drag_terminal_velocity() {
             )
             .unwrap();
             let total_lat: f32 = (0..4)
-                .map(|i| abs_f32(car.wheel_state(i).unwrap().lateral_force))
+                .map(|i| abs_f32(car.wheel_state(&w, i).unwrap().lateral_force))
                 .sum();
             peak_lat_force = max_f32(peak_lat_force, total_lat);
         }
@@ -839,7 +839,7 @@ fn iso_pacejka_magic_formula_analytical_and_closed_loop_tire_callback() {
         car.set_friction_combiner(Some(Arc::new(|_: &WheelSurfaceContact| (1.0, 1.0))));
         car.set_tire_force_callback(Some(Arc::new(params)));
         car.step(&mut w, DT, VehicleInput::default()).unwrap();
-        let ws = car.wheel_state(0).unwrap();
+        let ws = car.wheel_state(&w, 0).unwrap();
         (
             abs_f32(ws.lateral_force),
             ws.aligning_torque,
@@ -903,7 +903,7 @@ fn torture_curb_climb_cylinder_vs_raycast_and_jump_bump_stop() {
             )
             .unwrap();
             for i in 0..4 {
-                let ws = car.wheel_state(i).unwrap();
+                let ws = car.wheel_state(&w, i).unwrap();
                 peak_bump = max_f32(peak_bump, ws.bump_impulse);
                 hit_curb |= ws.contact_body == Some(curb);
             }
@@ -938,7 +938,7 @@ fn torture_curb_climb_cylinder_vs_raycast_and_jump_bump_stop() {
         let y = w.body_transform(car.chassis()).unwrap().p.y;
         min_y = baryx_foundation::math::min_f32(min_y, y);
         for i in 0..4 {
-            max_bump = max_f32(max_bump, car.wheel_state(i).unwrap().bump_impulse);
+            max_bump = max_f32(max_bump, car.wheel_state(&w, i).unwrap().bump_impulse);
         }
     }
     assert!(
@@ -998,7 +998,7 @@ fn torture_heavy_on_light_20_rubble_boxes_without_chassis_collapse() {
         min_y = baryx_foundation::math::min_f32(min_y, pose.p.y);
         max_y = max_f32(max_y, pose.p.y);
         for i in 0..4 {
-            if let Some(cb) = car.wheel_state(i).unwrap().contact_body
+            if let Some(cb) = car.wheel_state(&w, i).unwrap().contact_body
                 && rubble_ids.contains(&cb)
             {
                 touched_rubble = true;
@@ -1051,7 +1051,7 @@ fn torture_self_righting_from_upside_down() {
         "car failed to self-right from upside-down: up_y={up_y}, p={:?}",
         pose.p
     );
-    assert!((0..4).all(|i| car.wheel_state(i).unwrap().grounded));
+    assert!((0..4).all(|i| car.wheel_state(&w, i).unwrap().grounded));
 }
 
 #[test]
@@ -1174,7 +1174,7 @@ fn motorcycle_centripetal_lean_equilibrium_and_friction_combiner() {
         };
         bike.step(&mut w, DT, input).unwrap();
     }
-    let tel = bike.telemetry().unwrap();
+    let tel = bike.telemetry(&w).unwrap();
     let (v, omega) = w.body_velocity(bike.chassis()).unwrap();
     let speed = v.length();
     let radius = speed / abs_f32(omega.y);
@@ -1234,6 +1234,16 @@ fn tracked_tank_360_degree_counter_rotating_pivot_low_com_drift() {
 // Layer 4: Determinism (SIMD x Workers), Rollback & f64-world 50 km Parity
 // ============================================================================
 
+fn configure_tractor<P: WorldPos3 + 'static>(tractor: &mut VehicleController3d<P>) {
+    tractor.set_friction_combiner(Some(Arc::new(|c: &WheelSurfaceContact| {
+        let mu = if c.wheel_index < 2 { 0.95 } else { 0.85 };
+        (mu, mu)
+    })));
+    tractor.set_tire_force_callback(Some(Arc::new(
+        PacejkaTireParams::default().with_static_floor(0.1),
+    )));
+}
+
 fn build_v04_combo_scene<P: WorldPos3 + 'static>(
     origin: P,
     simd_mode: SimdMode,
@@ -1279,14 +1289,7 @@ fn build_v04_combo_scene<P: WorldPos3 + 'static>(
     let mut tractor_body = BodyDesc3d::dynamic_at(origin.add_f32(Vec3::new(0.0, RIDE, 0.0)));
     tractor_body.linear_velocity = Vec3::Z * 8.0;
     let mut tractor = spawn_car(&mut w, 40, tractor_body, desc);
-    tractor.set_friction_combiner(Some(Arc::new(|c: &WheelSurfaceContact| {
-        let mu = if c.wheel_index < 2 { 0.95 } else { 0.85 };
-        (mu, mu)
-    })));
-    tractor.set_tire_force_callback(Some(Arc::new(
-        PacejkaTireParams::default().with_static_floor(0.1),
-    )));
-
+    configure_tractor(&mut tractor);
     let trailer_wheels = [(-0.8, -0.8), (0.8, -0.8)]
         .into_iter()
         .map(|(x, z)| {
@@ -1387,9 +1390,9 @@ fn rollback_v04_combo_restores_aligning_torque_and_all_telemetry_bits() {
             w.capture_snapshot(&mut snap);
         }
         if tick >= 25 {
-            let wheels = std::array::from_fn::<_, 4, _>(|i| tractor.wheel_state(i).unwrap());
+            let wheels = std::array::from_fn::<_, 4, _>(|i| tractor.wheel_state(&w, i).unwrap());
             nonzero_aligning |= wheels.iter().any(|ws| abs_f32(ws.aligning_torque) > 1.0);
-            trace.push((digest(&w), wheels, tractor.drivetrain_state().unwrap()));
+            trace.push((digest(&w), wheels, tractor.drivetrain_state(&w).unwrap()));
         }
         step_combo(
             &mut w,
@@ -1410,11 +1413,11 @@ fn rollback_v04_combo_restores_aligning_torque_and_all_telemetry_bits() {
     for (offset, (stamp, wheels, drive)) in trace.into_iter().enumerate() {
         assert_eq!(digest(&w), stamp, "digest mismatch at offset {offset}");
         assert_eq!(
-            std::array::from_fn::<_, 4, _>(|i| tractor.wheel_state(i).unwrap()),
+            std::array::from_fn::<_, 4, _>(|i| tractor.wheel_state(&w, i).unwrap()),
             wheels,
             "wheel telemetry mismatch at offset {offset}"
         );
-        assert_eq!(tractor.drivetrain_state().unwrap(), drive);
+        assert_eq!(tractor.drivetrain_state(&w).unwrap(), drive);
         step_combo(
             &mut w,
             &mut tractor,
@@ -1443,14 +1446,13 @@ fn f64_world_50km_v04_combo_parity_binary_codec_and_rollback() {
             &InlineScheduler,
         );
     }
-    let ws0 = tractor.wheel_state(0).unwrap();
+    let ws0 = tractor.wheel_state(&w, 0).unwrap();
     assert!(ws0.grounded);
     assert!((ws0.contact_point.y - origin.y).abs() < 1.0e-5);
     assert!(abs_f32(ws0.aligning_torque) > 0.5);
 
     let mut reg = CustomConstraintRegistry3d::new();
     tractor.register_codec(&mut reg).unwrap();
-    trailer.register_codec(&mut reg).unwrap();
     let mut bytes = Vec::new();
     w.encode_binary_state_with_registry(&mut bytes, &reg)
         .unwrap();
@@ -1464,21 +1466,24 @@ fn f64_world_50km_v04_combo_parity_binary_codec_and_rollback() {
         for tick in 20..55 {
             step_combo(w, tr, tl, asst, tick, &InlineScheduler);
         }
-        (digest(w), tr.wheel_state(0).unwrap())
+        (digest(w), tr.wheel_state(w, 0).unwrap())
     };
     let expected = run(&mut w, &mut tractor, &mut trailer, &mut assist);
 
     w.decode_binary_state_with_registry(&bytes, &reg).unwrap();
-    assert_eq!(
-        run(&mut w, &mut tractor, &mut trailer, &mut assist),
-        expected
-    );
-
-    w.restore_snapshot(&snap).unwrap();
-    assert_eq!(
-        run(&mut w, &mut tractor, &mut trailer, &mut assist),
-        expected
-    );
+    for restore in [false, true] {
+        if restore {
+            w.restore_snapshot(&snap).unwrap();
+        }
+        let joined = |c: &VehicleController3dF64| {
+            let id = w.constraint_handle(c.constraint_id().raw()).unwrap();
+            VehicleController3dF64::rebind(&w, id, Default::default()).unwrap()
+        };
+        let mut a = joined(&tractor);
+        let mut b = joined(&trailer);
+        configure_tractor(&mut a);
+        assert_eq!(run(&mut w, &mut a, &mut b, &mut assist), expected);
+    }
 }
 
 #[test]
@@ -1593,7 +1598,7 @@ fn audit_fix1_rubble_1000kg_over_0_5kg_no_launch_and_comoving_galilean_invarianc
         max_y = max_f32(max_y, p.y);
         max_vy = max_f32(max_vy, v.y);
         for i in 0..4 {
-            if let Some(cb) = car.wheel_state(i).unwrap().contact_body
+            if let Some(cb) = car.wheel_state(&w, i).unwrap().contact_body
                 && rubble_ids.contains(&cb)
             {
                 touched_rubble = true;
@@ -1636,7 +1641,7 @@ fn audit_fix1_rubble_1000kg_over_0_5kg_no_launch_and_comoving_galilean_invarianc
         let mut car = VehicleController3d::register(&mut w, 102, chassis, desc).unwrap();
 
         car.step(&mut w, DT, VehicleInput::default()).unwrap();
-        let ws = car.wheel_state(0).unwrap();
+        let ws = car.wheel_state(&w, 0).unwrap();
         assert_eq!(ws.contact_body, Some(slab));
         assert!(
             abs_f32(ws.longitudinal_force) < 1.0e-5 && abs_f32(ws.lateral_force) < 1.0e-5,
@@ -1734,7 +1739,7 @@ fn audit_fix2_aero_drag_stability_clamp_and_offset_com_pressure_center() {
 }
 
 #[test]
-fn audit_fix3_multi_vehicle_step_with_stage_hooks_post_step_error_rolls_back_all_extensions() {
+fn audit_fix3_multi_vehicle_step_with_stage_hooks_post_step_error_rolls_back_all_constraints() {
     struct BadPostStepHook;
     impl VehicleStepHooks for BadPostStepHook {
         fn post_step(&mut self, ctx: &mut VehicleHookContext<'_>) {
@@ -1798,10 +1803,10 @@ fn audit_fix3_multi_vehicle_step_with_stage_hooks_post_step_error_rolls_back_all
         .unwrap();
     let before_digest = digest(&w);
     let before_tick = w.step_index();
-    let before_a_wheels: [_; 4] = std::array::from_fn(|i| car_a.wheel_state(i).unwrap());
-    let before_a_drive = car_a.drivetrain_state().unwrap();
-    let before_b_wheels: [_; 4] = std::array::from_fn(|i| car_b.wheel_state(i).unwrap());
-    let before_b_drive = car_b.drivetrain_state().unwrap();
+    let before_a_wheels: [_; 4] = std::array::from_fn(|i| car_a.wheel_state(&w, i).unwrap());
+    let before_a_drive = car_a.drivetrain_state(&w).unwrap();
+    let before_b_wheels: [_; 4] = std::array::from_fn(|i| car_b.wheel_state(&w, i).unwrap());
+    let before_b_drive = car_b.drivetrain_state(&w).unwrap();
 
     let err = car_b.step_with_stage_hooks(
         &mut w,
@@ -1816,16 +1821,16 @@ fn audit_fix3_multi_vehicle_step_with_stage_hooks_post_step_error_rolls_back_all
     assert_eq!(w.step_index(), before_tick);
     assert_eq!(digest(&w), before_digest);
     assert_eq!(
-        std::array::from_fn::<_, 4, _>(|i| car_a.wheel_state(i).unwrap()),
+        std::array::from_fn::<_, 4, _>(|i| car_a.wheel_state(&w, i).unwrap()),
         before_a_wheels,
         "Vehicle A wheel state leaked after Vehicle B post_step failure"
     );
-    assert_eq!(car_a.drivetrain_state().unwrap(), before_a_drive);
+    assert_eq!(car_a.drivetrain_state(&w).unwrap(), before_a_drive);
     assert_eq!(
-        std::array::from_fn::<_, 4, _>(|i| car_b.wheel_state(i).unwrap()),
+        std::array::from_fn::<_, 4, _>(|i| car_b.wheel_state(&w, i).unwrap()),
         before_b_wheels
     );
-    assert_eq!(car_b.drivetrain_state().unwrap(), before_b_drive);
+    assert_eq!(car_b.drivetrain_state(&w).unwrap(), before_b_drive);
 
     // Retry on the same tick with clean hooks must succeed cleanly.
     car_b
@@ -1873,10 +1878,10 @@ fn audit_fix4_post_collide_preserves_slip_for_shifts_and_refreshes_patch_vels() 
             &mut hooks,
         )
         .unwrap();
-        let slip = abs_f32(car.wheel_state(2).unwrap().longitudinal_slip);
+        let slip = abs_f32(car.wheel_state(&w, 2).unwrap().longitudinal_slip);
         if tick > 3 && slip > car.descriptor().wheels[2].tire.longitudinal.peak_slip {
             assert_eq!(
-                car.drivetrain_state().unwrap().gear,
+                car.drivetrain_state(&w).unwrap().gear,
                 Gear::Forward(1),
                 "tick {tick}: spurious upshift while spinning (slip={slip})"
             );
@@ -1944,7 +1949,7 @@ fn audit_fix5_tire_force_callback_hard_budget_zero_load_and_tiny_ref_guards() {
         4.0 * hard_cap
     );
     for i in 0..4 {
-        let ws = car.wheel_state(i).unwrap();
+        let ws = car.wheel_state(&w, i).unwrap();
         assert!(
             abs_f32(ws.lateral_force) * DT <= hard_cap + 1.0e-3
                 && abs_f32(ws.longitudinal_force) * DT <= hard_cap + 1.0e-3,
@@ -1972,7 +1977,7 @@ fn audit_fix5_tire_force_callback_hard_budget_zero_load_and_tiny_ref_guards() {
         aligning_torque: 25.0,
     })));
     car.step(&mut w, DT, VehicleInput::default()).unwrap();
-    let ws = car.wheel_state(0).unwrap();
+    let ws = car.wheel_state(&w, 0).unwrap();
     assert_eq!(ws.suspension_force, 0.0);
     assert_eq!(ws.longitudinal_force, 0.0);
     assert_eq!(ws.lateral_force, 0.0);
@@ -1998,7 +2003,7 @@ fn audit_fix5_tire_force_callback_hard_budget_zero_load_and_tiny_ref_guards() {
         aligning_torque: 0.0,
     })));
     car.step(&mut w, DT, VehicleInput::default()).unwrap();
-    let ws = car.wheel_state(0).unwrap();
+    let ws = car.wheel_state(&w, 0).unwrap();
     assert!(ws.lateral_force.is_finite() && abs_f32(ws.lateral_force) * DT <= 20.0 + 1.0e-3);
 }
 
@@ -2026,9 +2031,9 @@ fn audit_fix6_friction_combiner_2e38_overflow_fails_atomically_without_poisoning
             "zero_load={zero_load}: (2e38, 2e38) combiner should fail atomically with NonFinite"
         );
         assert_eq!(digest(&w), before);
-        // SharedState must not be poisoned: wheel_state reads succeed and stay finite.
+        // World-owned state must not be poisoned: wheel_state reads succeed and stay finite.
         for i in 0..4 {
-            let ws = car.wheel_state(i).unwrap();
+            let ws = car.wheel_state(&w, i).unwrap();
             assert!(ws.friction.is_finite() && ws.grip[0].is_finite() && ws.grip[1].is_finite());
         }
         car.set_friction_combiner(None);
@@ -2129,7 +2134,7 @@ fn audit_fix7_abs_tcs_esc_nan_steer_passthrough_and_auto_reverse_tcs() {
             }
             max_rev_spin = max_f32(
                 max_rev_spin,
-                abs_f32(car.wheel_state(2).unwrap().angular_velocity),
+                abs_f32(car.wheel_state(&w, 2).unwrap().angular_velocity),
             );
         }
         (max_rev_spin, tcs_triggered)
@@ -2189,7 +2194,7 @@ fn audit_fix8_road_train_merges_exclusions_and_preflights_capacity_atomically() 
         .prepare_step(&mut w, DT, VehicleInput::default())
         .unwrap();
     for i in 0..4 {
-        let cb = trailer1.wheel_state(i).unwrap().contact_body;
+        let cb = trailer1.wheel_state(&w, i).unwrap().contact_body;
         assert_ne!(
             cb,
             Some(tractor.chassis()),
@@ -2213,7 +2218,7 @@ fn audit_fix8_road_train_merges_exclusions_and_preflights_capacity_atomically() 
         )
     });
     let mut extra = spawn_unit(&mut w, 123, -10.2, 1.5);
-    trailer2.set_excluded_bodies(&dummies).unwrap();
+    trailer2.set_excluded_bodies(&mut w, &dummies).unwrap();
     let before = digest(&w);
     let err = couple_trailer_controllers(
         &mut w,

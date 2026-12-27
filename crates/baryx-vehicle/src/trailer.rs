@@ -172,11 +172,11 @@ pub fn couple_trailer_controllers<P: WorldPos3 + 'static>(
     let _fp = DeterministicFpGuard::enter();
     require(tractor.chassis() != trailer.chassis())?;
     desc.validate()?;
-    let tractor_excluded = tractor.plan_excluded_with(trailer.chassis())?;
-    let trailer_excluded = trailer.plan_excluded_with(tractor.chassis())?;
+    let tractor_excluded = tractor.plan_excluded_with(world, trailer.chassis())?;
+    let trailer_excluded = trailer.plan_excluded_with(world, tractor.chassis())?;
     let joint = attach_trailer_hitch(world, tractor.chassis(), trailer.chassis(), desc)?;
-    tractor.store_excluded_bodies(tractor_excluded)?;
-    trailer.store_excluded_bodies(trailer_excluded)?;
+    tractor.store_excluded_bodies(world, tractor_excluded)?;
+    trailer.store_excluded_bodies(world, trailer_excluded)?;
     Ok(joint)
 }
 

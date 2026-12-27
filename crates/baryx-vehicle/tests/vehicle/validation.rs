@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn invalid_parameters_fail_before_world_or_extension_state_changes() {
+fn invalid_parameters_fail_before_world_or_vehicle_state_changes() {
     let baseline = settings(WheelProbeMode::Raycast);
     let mut w = world();
     let chassis = box_body(
@@ -43,8 +43,21 @@ fn invalid_parameters_fail_before_world_or_extension_state_changes() {
         assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), original);
     }
     let mut car = VehicleController3d::register(&mut w, 7, chassis, baseline.clone()).unwrap();
-    assert!(VehicleController3d::register(&mut w, 7, chassis, baseline).is_err());
-    assert_eq!(car.wheel_state(4), Err(PhysicsError::InvalidParameter));
+    let mut other = world();
+    let other_id = box_body(
+        &mut other,
+        BodyDesc3d::dynamic_at(Vec3::Y),
+        Vec3::splat(0.4),
+        MASS,
+    );
+    let peer = VehicleController3d::register(&mut other, 7, other_id, baseline).unwrap();
+    assert_eq!(peer.constraint_id().raw(), car.constraint_id().raw());
+    assert_eq!(car.wheel_state(&other, 0), Err(PhysicsError::InvalidHandle));
+    assert_eq!(
+        car.set_clutch(&mut other, 0.),
+        Err(PhysicsError::InvalidHandle)
+    );
+    assert_eq!(car.wheel_state(&w, 4), Err(PhysicsError::InvalidParameter));
     let original = w.state_digest(DigestMode::ExactInternal).unwrap();
     assert_eq!(
         car.step(
@@ -103,7 +116,7 @@ fn prepare_step_composes_with_host_stepping_and_rejects_a_duplicate_tick() {
     w.restore_snapshot(&snap).unwrap();
     car.step(&mut w, DT, throttle).unwrap();
     assert_eq!(w.body_transform(car.chassis()).unwrap(), chassis);
-    assert_eq!(car.wheel_state(0).unwrap().world_wheel_transform, mesh);
+    assert_eq!(car.wheel_state(&w, 0).unwrap().world_wheel_transform, mesh);
 }
 
 #[test]
@@ -114,14 +127,14 @@ fn failed_contact_solve_restores_the_world_and_allows_retry() {
     desc.wheels[3].tire.friction = f32::MAX;
     let mut car = car(&mut w, BodyDesc3d::dynamic_at(Vec3::Y * RIDE), desc);
     let before = w.state_digest(DigestMode::ExactInternal).unwrap();
-    let wheel = car.wheel_state(0).unwrap();
+    let wheel = car.wheel_state(&w, 0).unwrap();
     for _ in 0..2 {
         assert_eq!(
             car.step(&mut w, DT, VehicleInput::default()),
             Err(PhysicsError::NonFinite)
         );
         assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
-        assert_eq!(car.wheel_state(0).unwrap(), wheel);
+        assert_eq!(car.wheel_state(&w, 0).unwrap(), wheel);
     }
 }
 
@@ -142,7 +155,7 @@ fn registers_and_drives_the_suspension_of_a_pure_rotation_chassis() {
     let (linear, angular) = w.body_velocity(chassis).unwrap();
     assert_eq!(linear, Vec3::ZERO);
     assert!(angular.x < 0.0);
-    assert!(vehicle.wheel_state(0).unwrap().suspension_force > 0.0);
+    assert!(vehicle.wheel_state(&w, 0).unwrap().suspension_force > 0.0);
 }
 
 #[test]
@@ -197,7 +210,7 @@ fn neutral_full_throttle_keeps_extreme_rpm_finite_in_rollback_state() {
     let mut previous = idle;
     for dt in [DT, 1.0, 1000.0, DT] {
         vehicle.step(&mut w, dt, input).unwrap();
-        let drive = vehicle.drivetrain_state().unwrap();
+        let drive = vehicle.drivetrain_state(&w).unwrap();
         let h = f64::from(dt);
         let expected =
             f64::from(previous) + (f64::from(f32::MAX) - f64::from(previous)) * h / (0.15 + h);
@@ -220,8 +233,8 @@ fn manual_reverse_neutral_and_automatic_upshift_drive_the_expected_wheels() {
         ..Default::default()
     };
     advance(&mut w, &mut manual, 8, pedal);
-    assert_eq!(manual.wheel_state(2).unwrap().angular_velocity, 0.0);
-    assert!(manual.drivetrain_state().unwrap().engine_rpm > 1000.0);
+    assert_eq!(manual.wheel_state(&w, 2).unwrap().angular_velocity, 0.0);
+    assert!(manual.drivetrain_state(&w).unwrap().engine_rpm > 1000.0);
     advance(
         &mut w,
         &mut manual,
@@ -231,9 +244,9 @@ fn manual_reverse_neutral_and_automatic_upshift_drive_the_expected_wheels() {
             ..pedal
         },
     );
-    assert_eq!(manual.drivetrain_state().unwrap().gear, Gear::Reverse);
-    assert!(manual.wheel_state(2).unwrap().angular_velocity < -10.0);
-    assert_eq!(manual.wheel_state(0).unwrap().angular_velocity, 0.0);
+    assert_eq!(manual.drivetrain_state(&w).unwrap().gear, Gear::Reverse);
+    assert!(manual.wheel_state(&w, 2).unwrap().angular_velocity < -10.0);
+    assert_eq!(manual.wheel_state(&w, 0).unwrap().angular_velocity, 0.0);
 
     let mut w = world();
     let mut automatic = car(
@@ -252,7 +265,10 @@ fn manual_reverse_neutral_and_automatic_upshift_drive_the_expected_wheels() {
     );
     // Automatic shifting waits for grounded, low-slip wheels. This car is
     // deliberately airborne at y=80, so it remains in first gear.
-    assert_eq!(automatic.drivetrain_state().unwrap().gear, Gear::Forward(1));
+    assert_eq!(
+        automatic.drivetrain_state(&w).unwrap().gear,
+        Gear::Forward(1)
+    );
 }
 
 #[test]
@@ -275,8 +291,8 @@ fn limited_slip_and_locked_axles_drive_on_split_grip() {
         );
         (
             velocity(&w, &car).z,
-            car.wheel_state(2).unwrap(),
-            car.wheel_state(3).unwrap(),
+            car.wheel_state(&w, 2).unwrap(),
+            car.wheel_state(&w, 3).unwrap(),
         )
     };
     let (open, left, right) = run(DifferentialKind::Open);
@@ -309,7 +325,7 @@ fn one_handbrake_can_stop_a_locked_axle_while_airborne() {
         },
     )
     .unwrap();
-    let spin = car.wheel_state(2).unwrap().angular_velocity;
+    let spin = car.wheel_state(&w, 2).unwrap().angular_velocity;
     assert!(spin > 5.0);
     assert!(spin * 2.4 < car.descriptor().wheels[2].handbrake_torque * DT);
     car.step(
@@ -322,7 +338,7 @@ fn one_handbrake_can_stop_a_locked_axle_while_airborne() {
     )
     .unwrap();
     for index in [2, 3] {
-        let wheel = car.wheel_state(index).unwrap();
+        let wheel = car.wheel_state(&w, index).unwrap();
         assert!(!wheel.grounded);
         assert_eq!(wheel.angular_velocity, 0.0);
     }

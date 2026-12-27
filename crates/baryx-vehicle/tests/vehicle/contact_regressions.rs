@@ -29,7 +29,7 @@ fn equal_gravity_free_fall_has_no_contact_impulse_or_relative_velocity() {
 
         vehicle.step(&mut w, DT, VehicleInput::default()).unwrap();
 
-        let wheel = vehicle.wheel_state(0).unwrap();
+        let wheel = vehicle.wheel_state(&w, 0).unwrap();
         assert_eq!(wheel.contact_body, Some(ground));
         assert_eq!(wheel.compression, 0.0);
         assert_eq!(wheel.suspension_force, 0.0);
@@ -86,7 +86,7 @@ fn braked_on_target(translation: Vec3, rotation: Quat, mount: Vec3) -> (Vec3, Ve
             },
         )
         .unwrap();
-    let wheel = vehicle.wheel_state(0).unwrap();
+    let wheel = vehicle.wheel_state(&w, 0).unwrap();
     assert_eq!(wheel.contact_body, Some(ground));
     assert!(expected.length() > 0.05);
     assert_eq!(wheel.angular_velocity, 0.0);
@@ -130,7 +130,7 @@ fn lifting_kinematic_target_contributes_to_suspension_damping() {
 
     let impulse = spring_oracle(w.config().substeps, 0., -lift, 3400.);
     let expected_force = impulse / DT;
-    let wheel = vehicle.wheel_state(0).unwrap();
+    let wheel = vehicle.wheel_state(&w, 0).unwrap();
     assert_eq!(wheel.contact_body, Some(ground));
     near(wheel.suspension_force, expected_force, 0.004);
     near(
@@ -186,7 +186,7 @@ fn steered_rank_one_tangent_block_fully_brakes_the_free_axis() {
         let v = velocity(&w, &vehicle);
         assert!(v.z.abs() < 1.0e-7, "steer={steer}, v={v:?}");
         assert_eq!(v.x, 0.0);
-        let wheel = vehicle.wheel_state(0).unwrap();
+        let wheel = vehicle.wheel_state(&w, 0).unwrap();
         assert_eq!(wheel.angular_velocity, 0.0);
         assert!(wheel.longitudinal_force < 0.0);
     }
@@ -206,7 +206,7 @@ fn passive_small_inertia_tire_stays_below_zero_slip_and_dissipates_energy() {
 
     vehicle.step(&mut w, DT, VehicleInput::default()).unwrap();
 
-    let wheel = vehicle.wheel_state(0).unwrap();
+    let wheel = vehicle.wheel_state(&w, 0).unwrap();
     let v = velocity(&w, &vehicle).z;
     assert!(wheel.angular_velocity > 0.0);
     assert!(wheel.angular_velocity * desc.radius <= v);
@@ -243,9 +243,9 @@ fn planar_chassis_keeps_load_for_drive_and_braking_with_vertical_axis_locked() {
         },
     );
     assert!(velocity(&w, &vehicle).z > 2.0);
-    assert!(vehicle.wheel_state(2).unwrap().suspension_force > 3000.0);
-    assert!(vehicle.wheel_state(2).unwrap().longitudinal_force > 0.0);
-    grip_is_bounded(&vehicle);
+    assert!(vehicle.wheel_state(&w, 2).unwrap().suspension_force > 3000.0);
+    assert!(vehicle.wheel_state(&w, 2).unwrap().longitudinal_force > 0.0);
+    grip_is_bounded(&w, &vehicle);
 
     advance(
         &mut w,
@@ -258,7 +258,7 @@ fn planar_chassis_keeps_load_for_drive_and_braking_with_vertical_axis_locked() {
     );
     near(velocity(&w, &vehicle).z, 0.0, 1.0e-5);
     assert_eq!(position(&w, &vehicle).y, 0.65);
-    grip_is_bounded(&vehicle);
+    grip_is_bounded(&w, &vehicle);
 }
 
 fn bump_crossing(initial_length: f32, initial_speed: f32, enters: bool) {
@@ -314,7 +314,7 @@ fn bump_crossing(initial_length: f32, initial_speed: f32, enters: bool) {
 
     near(velocity(&w, &vehicle).y, expected_speed, 3.0e-6);
     near(
-        vehicle.wheel_state(0).unwrap().suspension_force,
+        vehicle.wheel_state(&w, 0).unwrap().suspension_force,
         TEST_MASS * (expected_speed - initial_speed) / dt,
         0.03,
     );
@@ -354,8 +354,8 @@ fn anti_roll_transfers_load_between_extended_suspensions_and_respects_the_floor(
             .prepare_step(&mut w, DT, VehicleInput::default())
             .unwrap();
 
-        let left = vehicle.wheel_state(0).unwrap();
-        let right = vehicle.wheel_state(1).unwrap();
+        let left = vehicle.wheel_state(&w, 0).unwrap();
+        let right = vehicle.wheel_state(&w, 1).unwrap();
         assert!(left.grounded && right.grounded);
         assert_eq!([left.compression, right.compression], [0.0; 2]);
         near(left.suspension_length, 0.45, 1.0e-6);
@@ -394,7 +394,7 @@ fn zero_load_vehicle_never_wakes_a_sleeping_dynamic_platform() {
 
     for _ in 0..5 {
         vehicle.step(&mut w, DT, VehicleInput::default()).unwrap();
-        let wheel = vehicle.wheel_state(0).unwrap();
+        let wheel = vehicle.wheel_state(&w, 0).unwrap();
         assert_eq!(wheel.contact_body, Some(ground));
         assert_eq!(wheel.suspension_force, 0.0);
         assert_eq!(w.is_body_awake(ground), Some(false));

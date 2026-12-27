@@ -1,27 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-use baryx_3d::foundation::hash::CanonicalHasher;
-
 use super::*;
-
-struct RejectRestore(Arc<AtomicUsize>);
-
-impl WorldExtension for RejectRestore {
-    fn extension_id(&self) -> u32 {
-        42
-    }
-
-    fn capture_tier1(&self, out: &mut Vec<u8>) {
-        out.push(0);
-    }
-
-    fn restore_tier1(&mut self, _: &[u8]) -> Result<(), PhysicsError> {
-        self.0.fetch_add(1, Ordering::Relaxed);
-        Err(PhysicsError::InvalidParameter)
-    }
-
-    fn encode_deterministic(&self, _: &mut CanonicalHasher) {}
-}
 
 fn failure_fixture(pages: usize) -> (World3d, VehicleController3d, ShapeId) {
     let mut w = World3d::try_with_config(
@@ -64,14 +41,11 @@ fn failure_fixture(pages: usize) -> (World3d, VehicleController3d, ShapeId) {
 }
 
 #[test]
-fn failed_solve_never_calls_reject_restore_and_can_retry_at_the_same_tick() {
+fn failed_solve_restores_world_state_and_can_retry_at_the_same_tick() {
     let (mut w, mut vehicle, _) = failure_fixture(1);
-    let restores = Arc::new(AtomicUsize::new(0));
-    w.register_extension(Box::new(RejectRestore(Arc::clone(&restores))))
-        .unwrap();
     let digest = w.state_digest(DigestMode::ExactInternal).unwrap();
-    let wheel = vehicle.wheel_state(0).unwrap();
-    let drive = vehicle.drivetrain_state().unwrap();
+    let wheel = vehicle.wheel_state(&w, 0).unwrap();
+    let drive = vehicle.drivetrain_state(&w).unwrap();
     let epoch = w.query_view().unwrap().epoch;
     let events = w.events().clone();
     let log = w.last_determinism_log().entries().to_vec();
@@ -83,8 +57,8 @@ fn failed_solve_never_calls_reject_restore_and_can_retry_at_the_same_tick() {
     );
 
     assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), digest);
-    assert_eq!(vehicle.wheel_state(0).unwrap(), wheel);
-    assert_eq!(vehicle.drivetrain_state().unwrap(), drive);
+    assert_eq!(vehicle.wheel_state(&w, 0).unwrap(), wheel);
+    assert_eq!(vehicle.drivetrain_state(&w).unwrap(), drive);
     assert_eq!(w.query_view().unwrap().epoch, epoch);
     assert_eq!(w.events().contacts, events.contacts);
     assert_eq!(w.events().sensors, events.sensors);
@@ -95,8 +69,7 @@ fn failed_solve_never_calls_reject_restore_and_can_retry_at_the_same_tick() {
         .step(&mut w, 1.0e-6, VehicleInput::default())
         .unwrap();
     assert_eq!(w.step_index(), tick + 1);
-    assert!(vehicle.wheel_state(3).unwrap().grounded);
-    assert_eq!(restores.load(Ordering::Relaxed), 0);
+    assert!(vehicle.wheel_state(&w, 3).unwrap().grounded);
 }
 
 #[test]
@@ -175,7 +148,7 @@ fn world_failure_after_load_submission_restores_telemetry_and_allows_retry() {
         ..Default::default()
     };
     vehicle.prepare_step(&mut w, DT, input).unwrap();
-    assert!(vehicle.wheel_state(0).unwrap().suspension_force > 0.);
+    assert!(vehicle.wheel_state(&w, 0).unwrap().suspension_force > 0.);
     w.restore_snapshot(&snap).unwrap();
     let before = w.state_digest(DigestMode::ExactInternal).unwrap();
     assert_eq!(
@@ -183,8 +156,8 @@ fn world_failure_after_load_submission_restores_telemetry_and_allows_retry() {
         Err(PhysicsError::CapacityExceeded)
     );
     assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
-    assert_eq!(vehicle.wheel_state(0).unwrap().suspension_force, 0.);
+    assert_eq!(vehicle.wheel_state(&w, 0).unwrap().suspension_force, 0.);
     w.reserve_rollback_capacity(4, 4, 16, 4).unwrap();
     vehicle.step(&mut w, DT, input).unwrap();
-    assert!(vehicle.wheel_state(0).unwrap().suspension_force > 0.);
+    assert!(vehicle.wheel_state(&w, 0).unwrap().suspension_force > 0.);
 }

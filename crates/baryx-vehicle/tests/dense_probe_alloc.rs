@@ -70,7 +70,7 @@ fn warm_dense_convex_wheel_probes_never_allocate_or_reallocate() {
             vehicle
                 .step(&mut world, DT, VehicleInput::default())
                 .unwrap();
-            let contact = vehicle.wheel_state(0).unwrap();
+            let contact = vehicle.wheel_state(&world, 0).unwrap();
             assert!(contact.grounded && contact.suspension_force > 0.0);
         };
         for _ in 0..16 {

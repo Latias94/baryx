@@ -62,7 +62,7 @@ pub(crate) fn bottomed<P>(w: &WheelState3d<P>, d: WheelDesc3d) -> bool {
 }
 impl<P: WorldPos3 + 'static> VehicleController3d<P> {
     /// Sample after stepping the world, including externally scheduled steps.
-    /// Repeated reads are idempotent. History comes from the rollback extension.
+    /// Repeated reads are idempotent. History lives in the world-owned constraint.
     pub fn feedback_events(&self, world: &World3dCore<P>) -> Result<VehicleFeedback3d> {
         use VehicleFeedbackKind3d::*;
         let mut out = VehicleFeedback3d {
@@ -75,7 +75,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             }; MAX_WHEELS * 3 + 1],
             len: 0,
         };
-        let frame = self.shared.load()?;
+        let frame = self.frame(world)?;
         if frame.prepared_tick.is_none() {
             return Ok(out);
         }

@@ -112,7 +112,7 @@ impl TrackedVehicleDesc3d {
         self.vehicle()?.validate()
     }
 
-    fn vehicle(&self) -> Result<VehicleDesc3d> {
+    pub(crate) fn vehicle(&self) -> Result<VehicleDesc3d> {
         let n = self.roadwheels_per_side;
         require((2..=MAX_WHEELS / 2).contains(&n))?;
         positive(&[
@@ -306,9 +306,9 @@ controller_api!(
 
 impl<P: WorldPos3 + 'static> TrackedVehicleController3d<P> {
     /// Reads both track banks including changes from rollback and origin shifts.
-    pub fn telemetry(&self) -> Result<TrackedVehicleTelemetry3d<P>> {
+    pub fn telemetry(&self, world: &World3dCore<P>) -> Result<TrackedVehicleTelemetry3d<P>> {
         let _fp = DeterministicFpGuard::enter();
-        let frame = self.vehicle.shared.load()?;
+        let frame = self.vehicle.frame(world)?;
         let n = self.desc.roadwheels_per_side;
         let bank = |start: usize| {
             let wheels = &frame.wheels[start..start + n];

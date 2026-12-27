@@ -13,7 +13,8 @@ static COUNTER: CountingSystem = CountingSystem::new();
 
 #[test]
 fn warmed_vehicle_step_snapshot_and_restore_do_not_allocate() {
-    warmed_motorcycle_and_tracks();
+    warmed_motorcycle_and_tracks(4);
+    warmed_motorcycle_and_tracks(16);
     warmed_dynamic_support();
     warmed_v04_features_do_not_allocate();
     for mode in [
@@ -74,7 +75,10 @@ fn warmed_vehicle_step_snapshot_and_restore_do_not_allocate() {
             world
                 .restore_snapshot(ring.find_step(tick).unwrap())
                 .unwrap();
-            assert_eq!(vehicle.wheel_state(0).unwrap().contact_body, Some(ground));
+            assert_eq!(
+                vehicle.wheel_state(&world, 0).unwrap().contact_body,
+                Some(ground)
+            );
         };
         for _ in 0..32 {
             advance();
@@ -90,7 +94,7 @@ fn warmed_vehicle_step_snapshot_and_restore_do_not_allocate() {
 
 // Run in the existing isolated allocator test process, so std's parallel
 // test runner cannot add allocations to the measurement window.
-fn warmed_motorcycle_and_tracks() {
+fn warmed_motorcycle_and_tracks(per_side: usize) {
     let mut w = World3d::new();
     w.reserve_rollback_capacity(8, 8, 16, 12).unwrap();
     let mut spawn = |body, half, mass| {
@@ -116,7 +120,7 @@ fn warmed_motorcycle_and_tracks() {
         1600.0,
     );
     let mut b = MotorcycleController3d::register(&mut w, 1, bike, Default::default()).unwrap();
-    let mut desc = TrackedVehicleDesc3d::default();
+    let mut desc = TrackedVehicleDesc3d::new(per_side, 1.8, 2.6);
     desc.roadwheel.probe = WheelProbeMode::SphereCast;
     let mut t = TrackedVehicleController3d::register(&mut w, 2, hull, desc).unwrap();
     let mut snap = World3dSnapshot::default();
@@ -138,14 +142,14 @@ fn warmed_motorcycle_and_tracks() {
         )
         .unwrap();
         w.step(1.0 / 60.0).unwrap();
-        let bike = b.capture_state().unwrap();
-        let tank = t.capture_state().unwrap();
-        b.restore_state(&bike).unwrap();
-        t.restore_state(&tank).unwrap();
+        let bike = b.capture_state(&w).unwrap();
+        let tank = t.capture_state(&w).unwrap();
+        b.restore_state(&mut w, &bike).unwrap();
+        t.restore_state(&mut w, &tank).unwrap();
         w.capture_snapshot(&mut snap);
         w.restore_snapshot(&snap).unwrap();
-        assert!(b.telemetry().unwrap().balance_active);
-        assert_eq!(t.telemetry().unwrap().right.grounded_wheels, 4);
+        assert!(b.telemetry(&w).unwrap().balance_active);
+        assert_eq!(t.telemetry(&w).unwrap().right.grounded_wheels, per_side);
     };
     for _ in 0..32 {
         tick();
@@ -211,7 +215,7 @@ fn warmed_dynamic_support() {
     let mut snap = World3dSnapshot::default();
     let mut run = || {
         c.step(&mut w, 1. / 60., Default::default()).unwrap();
-        assert_eq!(c.wheel_state(0).unwrap().contact_body, Some(plank));
+        assert_eq!(c.wheel_state(&w, 0).unwrap().contact_body, Some(plank));
         w.capture_snapshot(&mut snap);
         w.restore_snapshot(&snap).unwrap();
     };

@@ -51,8 +51,8 @@ impl VehicleSurface3d {
 /// Immutable sorted table. Share via the descriptor's Arc across controllers.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VehicleSurfaceTable3d {
-    entries: Vec<VehicleSurface3d>,
-    fallback: VehicleSurface3d,
+    pub(crate) entries: Vec<VehicleSurface3d>,
+    pub(crate) fallback: VehicleSurface3d,
 }
 impl VehicleSurfaceTable3d {
     /// Validate once, rejecting duplicate material IDs and negative coefficients.

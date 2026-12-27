@@ -41,7 +41,7 @@ fn steer() -> MotorcycleInput3d {
 fn motorcycle_parked_on_moving_ferry_stays_upright() {
     let (mut world, mut bike, _) = bike(0.71, 20., Vec3::Z * 20.);
     bike.prepare_step(&mut world, DT, steer()).unwrap();
-    let t = bike.telemetry().unwrap();
+    let t = bike.telemetry(&world).unwrap();
     assert!(t.front.grounded && t.rear.grounded);
     assert_eq!(t.target_lean_angle, 0.);
     assert_eq!(t.filtered_lean_angle, 0.);
@@ -52,7 +52,7 @@ fn motorcycle_parked_on_moving_ferry_stays_upright() {
     world.step(DT).unwrap();
     for _ in 0..60 {
         bike.step(&mut world, DT, steer()).unwrap();
-        assert!(bike.telemetry().unwrap().lean_angle.abs() < 1e-3);
+        assert!(bike.telemetry(&world).unwrap().lean_angle.abs() < 1e-3);
     }
 }
 #[test]
@@ -64,7 +64,7 @@ fn turntable_motion_does_not_bias_lean_or_lock() {
             .unwrap();
         // Seed a solved resultant so the yaw feedback term is active.
         bike.step(&mut world, DT, Default::default()).unwrap();
-        assert!(bike.telemetry().unwrap().front.suspension_force > 0.);
+        assert!(bike.telemetry(&world).unwrap().front.suspension_force > 0.);
         world
             .set_body_angular_velocity(deck, Vec3::Y * yaw)
             .unwrap();
@@ -75,7 +75,7 @@ fn turntable_motion_does_not_bias_lean_or_lock() {
             .set_body_linear_velocity(bike.chassis(), Vec3::Z * (4. + 2. * yaw))
             .unwrap();
         bike.prepare_step(&mut world, DT, steer()).unwrap();
-        let t = bike.telemetry().unwrap();
+        let t = bike.telemetry(&world).unwrap();
         assert!(t.target_lean_angle > 0.);
         [t.target_lean_angle, t.front.steer_angle].map(f32::to_bits)
     };
@@ -87,7 +87,7 @@ fn motorcycle_supported_filter_matches_damped_load_over_bump() {
     for (height, vy, supported) in [(0.84, -3., true), (0.71, 3., false), (1.5, -3., false)] {
         let (mut world, mut bike, _) = bike(height, 0., Vec3::new(0., vy, 8.));
         bike.prepare_step(&mut world, DT, steer()).unwrap();
-        let t = bike.telemetry().unwrap();
+        let t = bike.telemetry(&world).unwrap();
         assert_eq!(t.front.grounded, height < 1.);
         assert_eq!(t.front.suspension_force > 0., height < 0.8);
         assert_eq!(t.target_lean_angle > 0., supported);

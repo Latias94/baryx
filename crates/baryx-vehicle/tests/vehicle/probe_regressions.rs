@@ -26,7 +26,7 @@ fn reversed_and_mixed_triangle_winding_supports_all_probe_modes() {
                 .unwrap();
 
             for index in 0..2 {
-                let wheel = vehicle.wheel_state(index).unwrap();
+                let wheel = vehicle.wheel_state(&w, index).unwrap();
                 assert_eq!(
                     wheel.contact_body,
                     Some(road),
@@ -63,7 +63,7 @@ fn partial_cylinder_tread_uses_a_witness_on_the_platform_and_applies_its_moment(
 
     vehicle.step(&mut w, DT, VehicleInput::default()).unwrap();
 
-    let contact = vehicle.wheel_state(0).unwrap();
+    let contact = vehicle.wheel_state(&w, 0).unwrap();
     assert_eq!(contact.contact_body, Some(ground));
     assert!(contact.suspension_force > 0.0);
     assert!(contact.contact_point.x >= platform_origin.x - platform_half.x - 1.0e-5);
@@ -107,7 +107,7 @@ fn ray_from_inside_a_side_wall_continues_to_the_road() {
         .prepare_step(&mut w, DT, VehicleInput::default())
         .unwrap();
 
-    let wheel = vehicle.wheel_state(0).unwrap();
+    let wheel = vehicle.wheel_state(&w, 0).unwrap();
     assert_eq!(wheel.contact_body, Some(ground));
     assert_eq!(wheel.contact_normal, Vec3::Y);
     near(wheel.suspension_length, 0.35, 1.0e-6);
@@ -128,7 +128,7 @@ fn ray_from_inside_the_road_preserves_deep_compression() {
         .prepare_step(&mut w, DT, VehicleInput::default())
         .unwrap();
 
-    let contact = vehicle.wheel_state(0).unwrap();
+    let contact = vehicle.wheel_state(&w, 0).unwrap();
     assert_eq!(contact.contact_body, Some(ground));
     assert_eq!(contact.contact_normal, Vec3::Y);
     near(contact.contact_point.y, 0.0, 1.0e-6);

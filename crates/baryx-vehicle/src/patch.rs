@@ -49,7 +49,6 @@ pub(crate) struct ProbeContext<'a, P: WorldPos3> {
 pub(crate) struct Hit<P> {
     shape_id: ShapeId,
     subshape_id: u32,
-    friction: f32,
     point: P,
     normal: Vec3,
     pub body: BodyId,
@@ -111,7 +110,6 @@ impl Probe {
         let filter = context.filter;
         let support_normal =
             |n: Vec3| n.dot(context.vertical) >= context.min_dot && n.dot(up) > 0.05;
-        let friction = |id| combined(query, id, wheel.tire.friction);
         let offset = if matches!(self.shape, Some(Shape3d::Sphere(_))) {
             wheel.radius - wheel.probe_radius.unwrap_or(wheel.radius)
         } else {
@@ -177,7 +175,6 @@ impl Probe {
                     body: surface.body_id,
                     shape_id: surface.shape_id,
                     subshape_id: surface.subshape_id,
-                    friction: friction(surface.shape_id)?,
                     length,
                 }));
             };
@@ -242,7 +239,6 @@ impl Probe {
                 body: hit.body,
                 shape_id: hit.shape,
                 subshape_id,
-                friction: friction(hit.shape)?,
                 length: length - offset,
             }))
         } else {
@@ -268,7 +264,6 @@ impl Probe {
                 Ok(Hit {
                     shape_id: hit.shape_id,
                     subshape_id: hit.subshape_id,
-                    friction: friction(hit.shape_id)?,
                     point,
                     normal,
                     body: hit.body_id,
@@ -321,7 +316,6 @@ impl Probe {
                     body,
                     shape_id,
                     subshape_id: old.subshape_id,
-                    friction: combined(world, shape_id, desc.tire.friction)?,
                 })
         } else {
             None
@@ -390,11 +384,17 @@ impl Probe {
             .spring
             .at_mass(if inverse > 0. { 1. / inverse } else { 1. })?;
         let load = suspension.preload + rates.stiffness * compression;
+        let road_friction = u16::try_from(id)
+            .ok()
+            .and_then(|key| world.material(key))
+            .map_or(
+                world
+                    .shape(hit.shape_id)
+                    .ok_or(baryx_3d::PhysicsError::InvalidHandle)?
+                    .friction,
+                |m| m.friction,
+            );
         let (wheel_friction, grip) = if let Some(combiner) = context.friction_combiner {
-            let road_friction = world
-                .shape(hit.shape_id)
-                .ok_or(baryx_3d::PhysicsError::InvalidHandle)?
-                .friction;
             let contact = WheelSurfaceContact {
                 wheel_index: context.wheel_index,
                 tire_longitudinal_friction: desc.tire.friction * desc.tire.longitudinal.peak,
@@ -427,15 +427,17 @@ impl Probe {
             )?;
             (avg, g)
         } else {
+            let combined = baryx_foundation::math::sqrt_f32(road_friction)
+                * baryx_foundation::math::sqrt_f32(desc.tire.friction);
             let g = [
-                hit.friction * desc.tire.longitudinal.peak * context.grip[0],
-                hit.friction * desc.tire.lateral.peak * context.grip[1],
+                combined * desc.tire.longitudinal.peak * context.grip[0],
+                combined * desc.tire.lateral.peak * context.grip[1],
             ];
             finite(
                 (desc.tire.friction * (max_zero_f32(load) * context.dt)).is_finite()
                     && g.iter().all(|v| v.is_finite()),
             )?;
-            (hit.friction, g)
+            (combined, g)
         };
         wheel.grounded = true;
         wheel.contact_body = Some(hit.body);
@@ -554,14 +556,6 @@ pub(crate) fn shape_material<P: WorldPos3>(
         _ => desc.user_data as u32,
     }
 }
-fn combined<P: WorldPos3>(world: &World3dCore<P>, id: ShapeId, tire: f32) -> Result<f32> {
-    let road = world
-        .shape(id)
-        .ok_or(baryx_3d::PhysicsError::InvalidHandle)?
-        .friction;
-    Ok(baryx_foundation::math::sqrt_f32(road) * baryx_foundation::math::sqrt_f32(tire))
-}
-
 // The host can return a synthetic upward ray normal when the hardpoint is
 // inside a solid. Use the actual penetration direction for that same shape.
 fn interior_boundary<P: WorldPos3>(

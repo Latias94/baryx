@@ -128,7 +128,7 @@ fn bump_stop_compliance_matches_hookes_law_and_dt_invariance() {
         c.step(&mut w, dt, Default::default()).unwrap();
         let mut sum = 0.;
         for i in 0..4 {
-            let s = c.wheel_state(i).unwrap();
+            let s = c.wheel_state(&w, i).unwrap();
             let f = s.bump_impulse / dt;
             near(f, 7000., 350.);
             near(s.suspension_force, spring + 7000., 350.);
@@ -148,7 +148,7 @@ fn droop_zone_touchdown_preserves_bump_damping() {
     let mut c = car(&mut w, b, car_desc());
     c.step(&mut w, DT, Default::default()).unwrap();
     for i in 0..4 {
-        let s = c.wheel_state(i).unwrap();
+        let s = c.wheel_state(&w, i).unwrap();
         near(s.suspension_length, 0.54, 1e-5);
         assert!(s.suspension_force > 2000., "{s:?}");
     }
@@ -171,7 +171,7 @@ fn motorcycle_reverse_turn_leans_inward_and_bank_zero_speed_continuity() {
         )
         .unwrap();
     }
-    let t = c.telemetry().unwrap();
+    let t = c.telemetry(&w).unwrap();
     assert!(t.lean_angle > 0.05 && t.balance_active, "{t:?}");
     let q = Quat::from_axis_angle(Vec3::Z, std::f32::consts::PI / 18.);
     let mut w = road(Vec3::ZERO, q, -Vec3::Y * G);
@@ -203,7 +203,7 @@ fn motorcycle_reverse_turn_leans_inward_and_bank_zero_speed_continuity() {
             )
             .unwrap();
         }
-        targets[i] = c.telemetry().unwrap().target_lean_angle;
+        targets[i] = c.telemetry(&w).unwrap().target_lean_angle;
     }
     assert!(targets[0].abs() > 0.03);
     near(targets[0], targets[1], 0.02);
@@ -303,7 +303,7 @@ fn tracked_full_throttle_steer_and_single_stick_coast_no_infinite_lockup() {
         .unwrap();
         let input = TrackedVehicleInput3d::from_throttle_steer(throttle, steer);
         c.step(&mut w, DT, input).unwrap();
-        let t = c.telemetry().unwrap();
+        let t = c.telemetry(&w).unwrap();
         let (l, r) = (t.left.belt_velocity, t.right.belt_velocity);
         if throttle == 1. {
             assert!(l > r && r > 0.);
@@ -444,7 +444,7 @@ fn probe_skip_ticks_on_15deg_slope_and_shoulder_droop_cutoff() {
                 let mut c = car(&mut w, b, d);
                 for _ in 0..6 {
                     c.step(&mut w, DT, Default::default()).unwrap();
-                    let s = c.wheel_state(0).unwrap();
+                    let s = c.wheel_state(&w, 0).unwrap();
                     assert_eq!(s.grounded, length < 0.55, "{mode:?} {axis:?} {s:?}");
                     if s.grounded {
                         near(s.suspension_length, length, 1e-3);
@@ -495,14 +495,14 @@ fn high_speed_cornering_arb_monotonicity_past_inside_unload_and_16_wheel_cross_b
             },
         )
         .unwrap();
-        let outside = c.wheel_state(0).unwrap().suspension_force;
-        let inside = c.wheel_state(partner).unwrap().suspension_force;
+        let outside = c.wheel_state(&w, 0).unwrap().suspension_force;
+        let inside = c.wheel_state(&w, partner).unwrap().suspension_force;
         w.step(DT).unwrap();
         (
             outside,
             inside,
-            c.wheel_state(0).unwrap().suspension_force,
-            c.wheel_state(partner).unwrap().suspension_force,
+            c.wheel_state(&w, 0).unwrap().suspension_force,
+            c.wheel_state(&w, partner).unwrap().suspension_force,
         )
     };
     let mut previous = (0., 0.);
@@ -621,6 +621,8 @@ fn warm_flags(w: &World3d, c: &VehicleController3d) -> Vec<f32> {
     bytes
         .windows(9 * 4)
         .filter(|part| part.starts_with(rates.as_flattened()))
+        // Model records precede the four runtime corners in the vehicle payload.
+        .skip(c.descriptor().wheels.len())
         .map(|part| f32::from_le_bytes(part[32..36].try_into().unwrap()))
         .collect()
 }
@@ -636,20 +638,20 @@ fn auto_upshift_no_rpm_flare_and_direct_teleport_clears_warm_start() {
         throttle: 1.,
         ..Default::default()
     };
-    let mut before = c.drivetrain_state().unwrap();
+    let mut before = c.drivetrain_state(&w).unwrap();
     for _ in 0..300 {
         c.step(&mut w, DT, gas).unwrap();
-        let after = c.drivetrain_state().unwrap();
+        let after = c.drivetrain_state(&w).unwrap();
         if after.gear == Gear::Forward(2) {
             break;
         }
         assert_eq!(after.gear, Gear::Forward(1));
         before = after;
     }
-    let open = c.drivetrain_state().unwrap();
+    let open = c.drivetrain_state(&w).unwrap();
     assert_eq!(open.gear, Gear::Forward(2));
     c.step(&mut w, DT, gas).unwrap();
-    let after = c.drivetrain_state().unwrap();
+    let after = c.drivetrain_state(&w).unwrap();
     assert!(
         after.engine_rpm <= open.engine_rpm && open.engine_rpm <= before.engine_rpm,
         "{before:?} -> {open:?} -> {after:?}"
@@ -798,7 +800,7 @@ fn dt_60_vs_120_invariance_suite() {
             )
             .unwrap();
             assert!(hooks.0);
-            assert_eq!(c.wheel_state(2).unwrap().aligning_torque, 3.);
+            assert_eq!(c.wheel_state(&w, 2).unwrap().aligning_torque, 3.);
         }
     }
     let sample = |dt| {

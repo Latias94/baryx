@@ -1,18 +1,16 @@
-//! Ordered vehicle blocks. The extension owns tick-boundary state, including
-//! prepared contacts. Only the host row cache survives between solves here.
+//! World-owned vehicle constraint and deterministic solver work buffers.
 use crate::{
     Result, VehicleDesc3d,
     desc::MAX_WHEELS,
     drivetrain::Drivetrain,
     mobility::Motion,
     patch::{Patch, budget, project_tire},
-    require,
-    state::{Controls, CornerExt, Frame, SharedState},
+    state::{Controls, CornerExt, Frame, FrameCodec},
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use baryx_3d::{
-    BodyId, ConstraintStageContext, CustomConstraintRegistry3d, DecodedConstraint3d,
-    UserConstraint, UserConstraint3d, UserConstraintCodec3d, Vec3, World3dCore, WorldPos3,
+    BodyId, ConstraintStageContext, MAX_USER_CONSTRAINT_ROWS_3D, UserConstraint, UserConstraint3d,
+    Vec3, WorldPos3,
 };
 use baryx_foundation::{
     hash::CanonicalHasher,
@@ -21,127 +19,128 @@ use baryx_foundation::{
         narrow_down_f32, sin_cos, sqrt_f32,
     },
 };
-use core::{
-    any::Any,
-    sync::atomic::{AtomicU32, Ordering},
-};
-
-const BATCH: usize = 14;
 const STRIDE: usize = 4;
 // Roll, three linear pivot/gravity components, and cone.
 const BODY_ROWS: usize = 5;
+pub(crate) const MAX_VEHICLE_ROWS: usize = MAX_WHEELS * STRIDE + BODY_ROWS;
+const _: () = assert!(MAX_VEHICLE_ROWS <= MAX_USER_CONSTRAINT_ROWS_3D);
 
 #[derive(Clone)]
-pub(crate) struct Binding<P> {
-    pub shared: Arc<SharedState<P>>,
+pub(crate) struct Binding {
+    pub block_order: u32,
+    pub config: [u8; 32],
+    pub kind: Kind,
     pub chassis: BodyId,
     pub desc: Arc<VehicleDesc3d>,
-    pub drive: Drivetrain,
     pub tracks: bool,
     pub lean_stiffness: f32,
 }
-impl<P: WorldPos3 + 'static> Binding<P> {
-    pub fn install(&self, w: &mut World3dCore<P>) -> Result {
-        for first in (0..self.desc.wheels.len()).step_by(BATCH) {
-            w.register_user_constraint(self.block(first))?;
-        }
-        Ok(())
+#[derive(Clone)]
+pub(crate) enum Kind {
+    Car,
+    Motorcycle(Arc<crate::MotorcycleDesc3d>),
+    Tracked(Arc<crate::TrackedVehicleDesc3d>),
+}
+impl Binding {
+    // Both local registration and binary import derive the same solver topology.
+    pub(crate) fn new(
+        block_order: u32,
+        chassis: BodyId,
+        kind: Kind,
+        desc: VehicleDesc3d,
+    ) -> Result<(Self, Drivetrain)> {
+        desc.validate()?;
+        let (config, drive, lean_stiffness) = match &kind {
+            Kind::Car => (desc.fingerprint(chassis)?, Drivetrain::new(&desc), 0.),
+            Kind::Motorcycle(d) => (
+                d.fingerprint(&desc, chassis)?,
+                Drivetrain::new(&desc),
+                d.lean_stiffness,
+            ),
+            Kind::Tracked(d) => (
+                d.fingerprint(&desc, chassis)?,
+                Drivetrain::tracks(&desc, d.roadwheels_per_side)?,
+                0.,
+            ),
+        };
+        Ok((
+            Self {
+                block_order,
+                config,
+                chassis,
+                tracks: matches!(kind, Kind::Tracked(_)),
+                kind,
+                desc: Arc::new(desc),
+                lean_stiffness,
+            },
+            drive,
+        ))
     }
-    pub fn register(&self, r: &mut CustomConstraintRegistry3d) -> Result {
-        r.register(self.clone())
-    }
-    fn block(&self, first: usize) -> VehicleConstraint<P> {
+
+    pub fn block<P: WorldPos3>(&self, frame: Frame<P>, drive: Drivetrain) -> VehicleConstraint<P> {
         VehicleConstraint {
             binding: self.clone(),
-            first,
-            end: (first + BATCH).min(self.desc.wheels.len()),
+            frame,
             work: Box::new(Work {
-                frame: Frame::new(self.desc.engine.idle_rpm),
-                drive: self.drive,
+                drive,
                 patches: [Patch::default(); MAX_WHEELS],
-                velocity: [0.; 64],
+                velocity: [0.; MAX_VEHICLE_ROWS],
                 support: [0; MAX_WHEELS],
-                live: AtomicU32::new(0),
                 active: false,
             }),
         }
     }
 }
-// A receiving controller supplies its own local binding. The model fingerprint
-// is verified before any detached block may refer to the receiving extension.
-impl<P: WorldPos3 + 'static> UserConstraintCodec3d for Binding<P> {
-    fn codec_id(&self) -> u32 {
-        self.shared.id
-    }
-    fn schema_version(&self) -> u32 {
-        u32::from_le_bytes(*b"VEH1")
-    }
-    fn validate_payload(&self, b: &[u8]) -> Result {
-        require(
-            b.len() == 33
-                && b[..32] == self.shared.config
-                && usize::from(b[32]) < self.desc.wheels.len()
-                && usize::from(b[32]).is_multiple_of(BATCH),
-        )
-    }
-    fn encode_payload(&self, object: &dyn Any, out: &mut Vec<u8>) -> Result<bool> {
-        let Some(v) = object.downcast_ref::<VehicleConstraint<P>>() else {
-            return Ok(false);
-        };
-        if !Arc::ptr_eq(&self.shared, &v.binding.shared) {
-            return Ok(false);
-        }
-        out.extend_from_slice(&self.shared.config);
-        out.push(v.first as u8);
-        Ok(true)
-    }
-    fn decode_payload(&self, bodies: &[BodyId], b: &[u8]) -> Result<DecodedConstraint3d> {
-        self.validate_payload(b)?;
-        require(bodies == [self.chassis])?;
-        Ok(DecodedConstraint3d::new(self.block(usize::from(b[32]))))
-    }
-}
-struct Work<P> {
-    frame: Frame<P>,
+struct Work {
     drive: Drivetrain,
     patches: [Patch; MAX_WHEELS],
-    velocity: [f32; 64],
+    velocity: [f32; MAX_VEHICLE_ROWS],
     support: [usize; MAX_WHEELS],
-    // The host filters stale dynamic IDs between probing and island binding.
-    // Its Jacobian visits identify the actual participants before solve_rows.
-    live: AtomicU32,
     active: bool,
 }
-struct VehicleConstraint<P> {
-    binding: Binding<P>,
-    first: usize,
-    end: usize,
-    work: Box<Work<P>>,
+pub(crate) struct VehicleConstraint<P> {
+    pub binding: Binding,
+    pub(crate) frame: Frame<P>,
+    work: Box<Work>,
 }
 impl<P: WorldPos3 + 'static> Clone for VehicleConstraint<P> {
     fn clone(&self) -> Self {
-        self.binding.block(self.first)
+        self.binding.block(self.frame.clone(), self.work.drive)
     }
     fn clone_from(&mut self, src: &Self) {
         self.binding = src.binding.clone();
-        self.first = src.first;
-        self.end = src.end;
+        self.frame.clone_from(&src.frame);
+        self.work.drive = src.work.drive;
         self.work.active = false;
     }
 }
 impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
     fn row_count(&self) -> usize {
-        self.base() + if self.first == 0 { BODY_ROWS } else { 0 }
+        self.base() + BODY_ROWS
     }
     fn block_order(&self) -> u32 {
-        self.binding.shared.id
+        self.binding.block_order
     }
     fn prevents_sleep(&self) -> bool {
-        self.binding.shared.prevents_sleep()
+        self.frame.setup.drive_active > 0.
+            || self.frame.shift_time > 0.
+            || self.frame.drivetrain.engine_rpm > self.binding.desc.engine.idle_rpm + 1.
+            || self.frame.wheels[..self.binding.desc.wheels.len()]
+                .iter()
+                .any(|w| abs_f32(w.angular_velocity) > 0.17)
     }
     fn dynamic_support_bodies(&self, out: &mut Vec<BodyId>) {
-        // All batches share one island and time grid, even with split terrain.
-        self.binding.shared.dynamic_support_bodies(out);
+        for (c, w) in self.frame.corners[..self.binding.desc.wheels.len()]
+            .iter()
+            .zip(&self.frame.wheels)
+        {
+            if c.dynamic > 0.
+                && let Some(id) = w.contact_body
+                && !out.contains(&id)
+            {
+                out.push(id);
+            }
+        }
     }
     fn jacobian(&self, row: usize, body: BodyId) -> (Vec3, Vec3) {
         let zero = (Vec3::ZERO, Vec3::ZERO);
@@ -149,7 +148,7 @@ impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
             return zero;
         }
         let chassis = body == self.binding.chassis;
-        let f = &self.work.frame;
+        let f = &self.frame;
         if row >= self.base() {
             return if !chassis {
                 zero
@@ -163,14 +162,11 @@ impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
                 }
             };
         }
-        let i = self.first + row / STRIDE;
+        let i = row / STRIDE;
         let c = f.corners[i];
         let w = f.wheels[i];
         if !w.grounded || (!chassis && w.contact_body != Some(body)) {
             return zero;
-        }
-        if !chassis && row.is_multiple_of(STRIDE) {
-            self.work.live.fetch_or(1 << i, Ordering::Relaxed);
         }
         let n = match row % STRIDE {
             0 | 1 => w.contact_normal,
@@ -187,8 +183,9 @@ impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
         self.work.velocity[i] = v;
     }
     fn encode_deterministic(&self, h: &mut CanonicalHasher) -> Result {
-        h.push_u32(self.binding.shared.id);
-        h.push_u32(self.first as u32);
+        h.push_u32(self.binding.block_order);
+        FrameCodec::new(self.binding.config, &self.binding.desc, self.frame.controls)
+            .visit(&self.frame, |word| h.push_u32(word));
         Ok(())
     }
 }
@@ -198,30 +195,19 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
     }
     fn prepare_step(&mut self, ctx: &mut ConstraintStageContext<'_>) {
         self.work.active = false;
-        let Ok(f) = self.binding.shared.load() else {
-            ctx.rows_mut()[0].bias = f32::NAN;
-            return;
-        };
+        let f = &self.frame;
         if f.prepared_tick != Some(ctx.step) || f.setup.dt <= 0. {
             ctx.rows_mut().fill(Default::default());
             return;
         }
         self.work.active = true;
-        *self.work.live.get_mut() = 0;
-        self.work.frame = f;
-        self.work.drive = self.binding.drive;
-        self.work
-            .import_spin(self.binding.tracks, self.binding.desc.wheels.len());
-        // A cross-block bar needs both endpoint mobilities, even before its
-        // partner's first sweep. Only the owner integrates and exports travel.
-        let local = self.first..self.end;
-        let indices = if self.binding.desc.anti_roll_bars.is_empty() {
-            local.clone()
-        } else {
-            0..self.binding.desc.wheels.len()
-        };
-        for i in indices {
-            let f = &self.work.frame;
+        self.work.import_spin(
+            &self.frame,
+            self.binding.tracks,
+            self.binding.desc.wheels.len(),
+        );
+        for i in 0..self.binding.desc.wheels.len() {
+            let f = &self.frame;
             let c = f.corners[i];
             let w = f.wheels[i];
             let r = if self.binding.tracks {
@@ -236,13 +222,7 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
                 r,
                 self.work.drive.wheel(i).inertia,
             );
-            if !local.contains(&i) {
-                continue;
-            }
-            if self.split() && !self.binding.desc.anti_roll_bars.is_empty() {
-                self.binding.shared.bar_travel[i].store(0, Ordering::Relaxed);
-            }
-            self.work.support[i] = (self.first..i)
+            self.work.support[i] = (0..i)
                 .find(|&j| f.wheels[j].contact_body == w.contact_body)
                 .unwrap_or(i);
         }
@@ -254,11 +234,11 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
         let step = ctx.substep;
         let h = ctx.h;
         let rows = ctx.rows_mut();
-        for (k, i) in (self.first..self.end).enumerate() {
+        for i in 0..self.binding.desc.wheels.len() {
             let p = &mut self.work.patches[i];
-            let w = self.work.frame.wheels[i];
-            let c = self.work.frame.corners[i];
-            let row = &mut rows[k * STRIDE..][..STRIDE];
+            let w = self.frame.wheels[i];
+            let c = self.frame.corners[i];
+            let row = &mut rows[i * STRIDE..][..STRIDE];
             if !w.grounded || (step == 0 && (c.warm == 0. || c.dynamic > 0.)) {
                 row.fill(Default::default());
             }
@@ -266,10 +246,10 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
             // spring and projected passive lateral impulse are safe to seed.
             row[1].impulse = 0.;
             row[2].impulse = 0.;
-            let ext = self.work.frame.ext_corners[i];
+            let ext = self.frame.ext_corners[i];
             let d = self.binding.desc.wheels[i];
             let warm_budget = if ext.custom_tire_active > 0.0 {
-                custom_substep_budget(ext, row[0].impulse, h, self.work.frame.setup.dt)
+                custom_substep_budget(ext, row[0].impulse, h, self.frame.setup.dt)
             } else if d.tire.load_sensitivity > 0.0 {
                 let ls = d.tire.load_sensitivity_scale(row[0].impulse / h);
                 budget([w.grip[0] * ls, w.grip[1] * ls], row[0].impulse)
@@ -292,10 +272,10 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
         if !self.work.active {
             return;
         }
-        for (k, i) in (self.first..self.end).enumerate() {
+        for i in 0..self.binding.desc.wheels.len() {
             let p = &mut self.work.patches[i];
-            p.spring = ctx.rows()[k * STRIDE].impulse;
-            p.tire.y = ctx.rows()[k * STRIDE + 3].impulse;
+            p.spring = ctx.rows()[i * STRIDE].impulse;
+            p.tire.y = ctx.rows()[i * STRIDE + 3].impulse;
         }
     }
     fn solve_rows(&mut self, ctx: &mut ConstraintStageContext<'_>) {
@@ -307,11 +287,11 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
         if !self.work.active {
             return;
         }
-        let dt = self.work.frame.setup.dt;
+        let dt = self.frame.setup.dt;
         let final_step = (ctx.substep as f32 + 1.5) * ctx.h > dt;
-        for i in self.first..self.end {
+        for i in 0..self.binding.desc.wheels.len() {
             let p = &mut self.work.patches[i];
-            let c = self.work.frame.corners[i];
+            let c = self.frame.corners[i];
             if c.alignment > 0. {
                 p.travel += p.normal_speed * ctx.h / c.alignment;
             }
@@ -321,14 +301,9 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
         if !final_step {
             return;
         }
-        if self.split()
-            && let Ok(f) = self.binding.shared.load()
-        {
-            self.work.frame = f;
-        }
         let base = self.base();
-        let frame = &mut self.work.frame;
-        for i in self.first..self.end {
+        let frame = &mut self.frame;
+        for i in 0..self.binding.desc.wheels.len() {
             let p = self.work.patches[i];
             let w = &mut frame.wheels[i];
             let d = self.binding.desc.wheels[i];
@@ -378,19 +353,15 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
                 w.aligning_torque = 0.0;
             }
         }
-        if self.first == 0
-            && let Controls::Motorcycle(_, ref mut lean) = frame.controls
-        {
+        if let Controls::Motorcycle(_, ref mut lean) = frame.controls {
             lean.active = frame.setup.lean_limit > 0.
                 && self.work.patches[..2].iter().all(|p| p.normal() > 0.);
             lean.torque = ctx.rows()[base].impulse / ctx.h;
         }
-        self.binding.shared.store(frame);
     }
 }
-impl<P: WorldPos3> Work<P> {
-    fn import_spin(&mut self, tracks: bool, n: usize) {
-        let f = &self.frame;
+impl Work {
+    fn import_spin<P: WorldPos3>(&mut self, f: &Frame<P>, tracks: bool, n: usize) {
         for i in 0..n {
             let axis = self.drive.wheel_mut(i);
             axis.angular_velocity = if tracks {
@@ -406,45 +377,50 @@ impl<P: WorldPos3> Work<P> {
             axis.impulse = f.corners[i].brake_used;
         }
     }
-    fn export_spin(&mut self, desc: &VehicleDesc3d, tracks: bool) {
+    fn export_spin<P: WorldPos3>(
+        &mut self,
+        frame: &mut Frame<P>,
+        desc: &VehicleDesc3d,
+        tracks: bool,
+    ) {
         let n = desc.wheels.len();
         if tracks {
-            self.frame.setup.belt_left = self.drive.wheel(0).angular_velocity;
-            self.frame.setup.belt_right = self.drive.wheel(n / 2).angular_velocity;
+            frame.setup.belt_left = self.drive.wheel(0).angular_velocity;
+            frame.setup.belt_right = self.drive.wheel(n / 2).angular_velocity;
         }
         for (i, d) in desc.wheels.iter().enumerate() {
             let axis = self.drive.wheel(i);
-            self.frame.wheels[i].angular_velocity = if tracks {
+            frame.wheels[i].angular_velocity = if tracks {
                 axis.angular_velocity / d.radius
             } else {
                 axis.angular_velocity
             };
-            self.frame.corners[i].brake_used = axis.impulse;
+            frame.corners[i].brake_used = axis.impulse;
         }
     }
 }
 impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
-    fn base(&self) -> usize {
-        (self.end - self.first) * STRIDE
+    pub(crate) fn drivetrain(&self) -> Drivetrain {
+        self.work.drive
     }
-    fn split(&self) -> bool {
-        self.binding.desc.wheels.len() > BATCH
+
+    fn base(&self) -> usize {
+        self.binding.desc.wheels.len() * STRIDE
     }
     fn solve(&mut self, ctx: &mut ConstraintStageContext<'_>) -> Result {
         let base = self.base();
-        let split = self.split();
         let desc = &self.binding.desc;
         let n = desc.wheels.len();
         let tracks = self.binding.tracks;
         let work = &mut *self.work;
-        if split {
-            work.frame = self.binding.shared.load()?;
-            work.import_spin(tracks, n);
-        }
-        let live = *work.live.get_mut();
-        for i in self.first..self.end {
-            if work.frame.corners[i].dynamic > 0. && live & (1 << i) == 0 {
-                let wheel = &mut work.frame.wheels[i];
+        let live = ctx.live_supports();
+        for i in 0..n {
+            if self.frame.corners[i].dynamic > 0.
+                && self.frame.wheels[i]
+                    .contact_body
+                    .is_none_or(|id| !live.contains(&id))
+            {
+                let wheel = &mut self.frame.wheels[i];
                 *wheel = crate::WheelState3d {
                     angular_velocity: wheel.angular_velocity,
                     spin_angle: wheel.spin_angle,
@@ -453,11 +429,17 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                     suspension_length: desc.wheels[i].suspension.max_length,
                     ..Default::default()
                 };
-                work.frame.corners[i] = Default::default();
-                work.frame.ext_corners[i] = Default::default();
+                // A lost contact leaves its axle (possibly shared by a belt) braking.
+                let axis = work.drive.wheel(i);
+                self.frame.corners[i] = crate::state::Corner {
+                    brake: axis.limit,
+                    brake_used: axis.impulse,
+                    ..Default::default()
+                };
+                self.frame.ext_corners[i] = Default::default();
             }
         }
-        let f = &work.frame;
+        let f = &self.frame;
         let setup = f.setup;
         let mass = setup.chassis;
         let push = ctx.use_bias;
@@ -484,21 +466,13 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
         for sweep in 0..sweeps {
             for bar in &desc.anti_roll_bars {
                 let (l, r) = (bar.left, bar.right);
-                let local = self.first..self.end;
-                if !local.contains(&l) && !local.contains(&r) {
-                    continue;
-                }
                 if !f.wheels[l].grounded || !f.wheels[r].grounded {
                     continue;
                 }
                 let diff = |i: usize| {
                     let p = work.patches[i];
                     let c = f.corners[i];
-                    let travel = if local.contains(&i) {
-                        p.travel + h * p.normal_speed / c.alignment
-                    } else {
-                        f32::from_bits(self.binding.shared.bar_travel[i].load(Ordering::Relaxed))
-                    };
+                    let travel = p.travel + h * p.normal_speed / c.alignment;
                     c.compression - travel
                 };
                 let inverse = work.patches[l].normal_inverse + work.patches[r].normal_inverse;
@@ -509,7 +483,7 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
             }
             let mut pivot = Vec3::ZERO;
             let mut load = 0.;
-            for (k, i) in (self.first..self.end).enumerate() {
+            for i in 0..n {
                 let wheel = f.wheels[i];
                 if !wheel.grounded {
                     continue;
@@ -518,7 +492,7 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                 let atten = f.ext_corners[i].rubble_attenuation;
                 let normal = wheel.contact_normal;
                 let ground = &mut supports[work.support[i]];
-                let speed = work.velocity[k * STRIDE]
+                let speed = work.velocity[i * STRIDE]
                     + normal.dot(chassis.at(c.arm) - ground.at(c.ground_arm) - c.prescribed);
                 let mut compliance = desc.wheels[i].suspension.bump_stop_compliance;
                 let mut damping_scale = 1.0;
@@ -566,7 +540,7 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                 pivot += c.arm * p.normal();
                 load += p.normal();
             }
-            if self.first == 0 {
+            {
                 let roll = setup.roll_axis;
                 let inertia = mass.angular.mul_vec3(roll);
                 let mobility = roll.dot(inertia);
@@ -622,13 +596,13 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                     row.impulse = next;
                 }
             }
-            for ordinal in 0..self.end - self.first {
-                let k = if sweep % 2 == 0 {
+            for ordinal in 0..n {
+                let i = if sweep % 2 == 0 {
                     ordinal
                 } else {
-                    self.end - self.first - 1 - ordinal
+                    n - 1 - ordinal
                 };
-                let i = self.first + k;
+
                 let w = f.wheels[i];
                 if !w.grounded {
                     continue;
@@ -638,8 +612,8 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                 let ground = &mut supports[work.support[i]];
                 let delta = chassis.at(c.arm) - ground.at(c.ground_arm) - c.prescribed;
                 let velocity = Vec2::new(
-                    work.velocity[k * STRIDE + 2] + delta.dot(c.forward),
-                    work.velocity[k * STRIDE + 3] + delta.dot(c.right),
+                    work.velocity[i * STRIDE + 2] + delta.dot(c.forward),
+                    work.velocity[i * STRIDE + 3] + delta.dot(c.right),
                 );
                 let p = &mut work.patches[i];
                 let d = desc.wheels[i];
@@ -668,7 +642,7 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                 }
             }
         }
-        for (k, i) in (self.first..self.end).enumerate() {
+        for i in 0..n {
             let p = &mut work.patches[i];
             let c = f.corners[i];
             if !f.wheels[i].grounded {
@@ -676,25 +650,18 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
             }
             let v = chassis.at(c.arm) - supports[work.support[i]].at(c.ground_arm) - c.prescribed;
             p.speed = Vec2::new(
-                work.velocity[k * STRIDE + 2] + v.dot(c.forward),
-                work.velocity[k * STRIDE + 3] + v.dot(c.right),
+                work.velocity[i * STRIDE + 2] + v.dot(c.forward),
+                work.velocity[i * STRIDE + 3] + v.dot(c.right),
             );
-            p.normal_speed = work.velocity[k * STRIDE] + v.dot(f.wheels[i].contact_normal);
-            if split && !desc.anti_roll_bars.is_empty() {
-                let predicted = p.travel + h * p.normal_speed / c.alignment;
-                self.binding.shared.bar_travel[i].store(predicted.to_bits(), Ordering::Relaxed);
-            }
-            for (row, j) in rows[k * STRIDE..]
+            p.normal_speed = work.velocity[i * STRIDE] + v.dot(f.wheels[i].contact_normal);
+            for (row, j) in rows[i * STRIDE..]
                 .iter_mut()
                 .zip([p.spring, p.stop, p.tire.x, p.tire.y])
             {
                 row.impulse = j;
             }
         }
-        work.export_spin(desc, tracks);
-        if split {
-            self.binding.shared.store(&work.frame);
-        }
+        work.export_spin(&mut self.frame, desc, tracks);
         Ok(())
     }
 }

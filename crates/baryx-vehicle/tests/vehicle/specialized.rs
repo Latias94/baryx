@@ -43,7 +43,7 @@ fn motorcycle_accelerates_and_banks_into_a_steady_turn() {
             }
         };
         b.step(&mut w, DT, input).unwrap();
-        let t = b.telemetry().unwrap();
+        let t = b.telemetry(&w).unwrap();
         let (v, spin) = w.body_velocity(b.chassis()).unwrap();
         let pose = w.body_transform(b.chassis()).unwrap();
         assert!(t.balance_active && t.lean_torque.abs() <= b.descriptor().max_lean_torque);
@@ -93,7 +93,7 @@ fn tracks_pivot_and_differential() {
             let pose = w.body_transform(t.chassis()).unwrap();
             if throttle == 0.0 {
                 assert!(pose.p.x.abs() + pose.p.z.abs() < 0.002 && v.length() < 0.02);
-                let sample = t.telemetry().unwrap();
+                let sample = t.telemetry(&w).unwrap();
                 assert!(sample.left.angular_velocity > 0.0 && sample.right.angular_velocity < 0.0);
                 if tick == 90 {
                     assert!(
@@ -157,7 +157,7 @@ fn tracked_teleport_canonicalizes_zero_compression_and_wheel_pose() {
         Ok(ReconcileOutcome::Teleported)
     );
     for i in 0..8 {
-        let wheel = t.wheel_state(i).unwrap();
+        let wheel = t.wheel_state(&w, i).unwrap();
         assert_eq!(wheel.compression, 0.);
         assert_eq!(
             wheel.suspension_length,
@@ -193,9 +193,9 @@ fn tracked_climb() {
         )
         .unwrap();
         let pose = w.body_transform(t.chassis()).unwrap();
-        let sample = t.telemetry().unwrap();
+        let sample = t.telemetry(&w).unwrap();
         for i in 0..10 {
-            let wheel = t.wheel_state(i).unwrap();
+            let wheel = t.wheel_state(&w, i).unwrap();
             let bank = if i < 5 { sample.left } else { sample.right };
             assert_eq!(
                 wheel.angular_velocity.to_bits(),
@@ -224,7 +224,7 @@ fn jump_disables_balance_through_droop_and_recovers_on_landing() {
         let mut air = 0;
         for _ in 0..155 {
             b.step(&mut w, DT, Default::default()).unwrap();
-            let t = b.telemetry().unwrap();
+            let t = b.telemetry(&w).unwrap();
             if !t.front.grounded && !t.rear.grounded {
                 air += 1;
             }
@@ -233,7 +233,7 @@ fn jump_disables_balance_through_droop_and_recovers_on_landing() {
                 assert_eq!(t.lean_torque, 0.0);
             }
         }
-        let t = b.telemetry().unwrap();
+        let t = b.telemetry(&w).unwrap();
         assert!(air > 20 && t.balance_active, "{mode:?} {air} {t:?}");
         near(t.lean_angle, 0.0, 0.035);
         near(w.body_transform(b.chassis()).unwrap().p.y, 0.713, 0.02);
@@ -256,7 +256,7 @@ fn crash_gate_stops_self_righting_even_on_two_loaded_wheels() {
         },
     );
     b.prepare_step(&mut w, DT, Default::default()).unwrap();
-    let t = b.telemetry().unwrap();
+    let t = b.telemetry(&w).unwrap();
     assert!(t.front.suspension_force > 0.0 && t.rear.suspension_force > 0.0);
     assert!(!t.balance_active && t.lean_angle.abs() > b.descriptor().crash_angle);
     assert_eq!(t.lean_torque, 0.0);
@@ -278,13 +278,16 @@ fn high_speed_lock_is_limited_and_countersteers_before_turn_in() {
             ..Default::default()
         },
     );
-    b.set_input(MotorcycleInput3d {
-        steer: 1.0,
-        ..Default::default()
-    })
+    b.set_input(
+        &mut w,
+        MotorcycleInput3d {
+            steer: 1.0,
+            ..Default::default()
+        },
+    )
     .unwrap();
     b.step_stored(&mut w, DT).unwrap();
-    let t = b.telemetry().unwrap();
+    let t = b.telemetry(&w).unwrap();
     assert_eq!(t.target_lean_angle, b.descriptor().max_lean_angle);
     assert!(t.front.steer_angle < 0.0 && t.lean_torque.abs() <= 50.0);
 }
@@ -308,7 +311,7 @@ fn single_track_support_and_independent_brakes() {
                 input.right_brake = 1.0;
             }
             t.step(&mut w, DT, input).unwrap();
-            let s = t.telemetry().unwrap();
+            let s = t.telemetry(&w).unwrap();
             assert_eq!(s.left.grounded_wheels, 4);
             assert!(s.left.suspension_force > 0.0 && s.left.longitudinal_force > 0.0);
             assert_eq!(s.right.grounded_wheels, 0);
@@ -393,8 +396,8 @@ fn shared_world_restores_every_controller_sample_and_digest() {
     for _ in 0..24 {
         trace.push((
             digest(&w),
-            b.capture_state().unwrap(),
-            t.capture_state().unwrap(),
+            b.capture_state(&w).unwrap(),
+            t.capture_state(&w).unwrap(),
         ));
         shared_tick(&mut w, &mut b, &mut t, &InlineScheduler);
     }
@@ -402,8 +405,8 @@ fn shared_world_restores_every_controller_sample_and_digest() {
     w.restore_snapshot(&snap).unwrap();
     for (stamp, before_b, before_t) in trace {
         assert_eq!(digest(&w), stamp);
-        assert_eq!(b.capture_state().unwrap(), before_b);
-        assert_eq!(t.capture_state().unwrap(), before_t);
+        assert_eq!(b.capture_state(&w).unwrap(), before_b);
+        assert_eq!(t.capture_state(&w).unwrap(), before_t);
         shared_tick(&mut w, &mut b, &mut t, &InlineScheduler);
     }
     assert_eq!(digest(&w), end);
@@ -446,22 +449,24 @@ fn world_shift_rebases_all_witnesses_and_meshes_and_rewinds() {
     let mut snap = World3dSnapshot::default();
     w.capture_snapshot(&mut snap);
     let delta = Vec3::new(3.5, -0.25, 1.25);
-    let samples = || {
+    let samples = |w: &World3d| {
         (0..2)
-            .map(|i| b.wheel_state(i).unwrap())
-            .chain((0..6).map(|i| t.wheel_state(i).unwrap()))
+            .map(|i| b.wheel_state(w, i).unwrap())
+            .chain((0..6).map(|i| t.wheel_state(w, i).unwrap()))
             .collect::<Vec<_>>()
     };
-    let original = samples();
+    let original = samples(&w);
     w.shift_origin(delta).unwrap();
-    for (mut a, shifted) in original.iter().copied().zip(samples()) {
+    b.shift_origin(&mut w, delta).unwrap();
+    t.shift_origin(&mut w, delta).unwrap();
+    for (mut a, shifted) in original.iter().copied().zip(samples(&w)) {
         assert!(a.grounded);
         a.contact_point -= delta;
         a.world_wheel_transform.p -= delta;
         assert_eq!(a, shifted);
     }
     w.restore_snapshot(&snap).unwrap();
-    assert_eq!(samples(), original);
+    assert_eq!(samples(&w), original);
     assert_eq!(digest(&w), before);
 }
 
@@ -477,18 +482,20 @@ fn distant_double_precision_banks_and_motorcycle_rebase_and_replay() {
     let mut snapshot = World3dF64Snapshot::default();
     w.capture_snapshot(&mut snapshot);
     let mut run = |w: &mut World3dF64| {
-        let bike = b.telemetry().unwrap().front;
-        let bank = t.telemetry().unwrap().right.rear;
+        let bike = b.telemetry(w).unwrap().front;
+        let bank = t.telemetry(w).unwrap().right.rear;
         for wheel in [bike, bank] {
             assert!((wheel.contact_point.y - origin.y).abs() < 1.0e-6);
         }
         w.shift_origin(origin).unwrap();
+        b.shift_origin(w, origin).unwrap();
+        t.shift_origin(w, origin).unwrap();
         assert_eq!(
-            b.wheel_state(0).unwrap().contact_point.x,
+            b.wheel_state(w, 0).unwrap().contact_point.x,
             bike.contact_point.x - origin.x
         );
         assert_eq!(
-            t.wheel_state(5).unwrap().world_wheel_transform.p.z,
+            t.wheel_state(w, 5).unwrap().world_wheel_transform.p.z,
             bank.world_wheel_transform.p.z - origin.z
         );
         for _ in 0..8 {
@@ -541,15 +548,15 @@ fn invalid_settings_and_commands_are_rejected_without_publishing_changes() {
             left_drive: bad,
             ..Default::default()
         };
-        assert!(b.set_input(rider).is_err());
-        assert!(t.set_input(driver).is_err());
+        assert!(b.set_input(&mut w, rider).is_err());
+        assert!(t.set_input(&mut w, driver).is_err());
         assert!(b.step(&mut w, DT, rider).is_err());
         assert!(t.step(&mut w, DT, driver).is_err());
     }
     assert!(b.step(&mut w, f32::NAN, Default::default()).is_err());
     assert!(t.step(&mut w, 0.0, Default::default()).is_err());
-    assert!(b.wheel_state(2).is_err());
-    assert!(t.wheel_state(6).is_err());
+    assert!(b.wheel_state(&w, 2).is_err());
+    assert!(t.wheel_state(&w, 6).is_err());
     assert_eq!(digest(&w), stamp);
 }
 
@@ -563,20 +570,20 @@ fn local_restore_tracks_inputs_configuration_and_prepared_tick() {
         brake: 0.0,
     };
     let driver = TrackedVehicleInput3d::from_throttle_steer(0.0, -1.0);
-    b.set_input(rider).unwrap();
-    t.set_input(driver).unwrap();
+    b.set_input(&mut w, rider).unwrap();
+    t.set_input(&mut w, driver).unwrap();
     b.prepare_stored(&mut w, DT).unwrap();
     t.prepare_stored(&mut w, DT).unwrap();
     let stamp = digest(&w);
-    let bs = b.capture_state().unwrap();
-    let ts = t.capture_state().unwrap();
-    b.set_input(Default::default()).unwrap();
-    t.set_input(Default::default()).unwrap();
+    let bs = b.capture_state(&w).unwrap();
+    let ts = t.capture_state(&w).unwrap();
+    b.set_input(&mut w, Default::default()).unwrap();
+    t.set_input(&mut w, Default::default()).unwrap();
     assert_ne!(digest(&w), stamp);
-    b.restore_state(&bs).unwrap();
-    t.restore_state(&ts).unwrap();
-    assert_eq!(b.input().unwrap(), rider);
-    assert_eq!(t.input().unwrap(), driver);
+    b.restore_state(&mut w, &bs).unwrap();
+    t.restore_state(&mut w, &ts).unwrap();
+    assert_eq!(b.input(&w).unwrap(), rider);
+    assert_eq!(t.input(&w).unwrap(), driver);
     assert!(b.prepare_stored(&mut w, DT).is_err());
     assert!(t.prepare_stored(&mut w, DT).is_err());
     assert_eq!(digest(&w), stamp);
@@ -600,8 +607,8 @@ fn local_restore_tracks_inputs_configuration_and_prepared_tick() {
         },
     )
     .unwrap();
-    assert!(other_b.restore_state(&bs).is_err());
-    assert!(other_t.restore_state(&ts).is_err());
+    assert!(other_b.restore_state(&mut w, &bs).is_err());
+    assert!(other_t.restore_state(&mut w, &ts).is_err());
 }
 
 #[test]
@@ -618,7 +625,7 @@ fn fully_airborne_banks_spin_independently_and_brake_to_rest() {
     for _ in 0..12 {
         t.step(&mut w, DT, input).unwrap();
     }
-    let sample = t.telemetry().unwrap();
+    let sample = t.telemetry(&w).unwrap();
     assert!(sample.left.angular_velocity < 0.0 && sample.right.angular_velocity > 0.0);
     assert_eq!(
         sample.left.front.angular_velocity,
@@ -633,9 +640,9 @@ fn fully_airborne_banks_spin_independently_and_brake_to_rest() {
         },
     )
     .unwrap();
-    assert_eq!(t.telemetry().unwrap().left.angular_velocity, 0.0);
+    assert_eq!(t.telemetry(&w).unwrap().left.angular_velocity, 0.0);
     near(
-        t.telemetry().unwrap().right.angular_velocity,
+        t.telemetry(&w).unwrap().right.angular_velocity,
         sample.right.angular_velocity / (1. + DT * t.descriptor().roadwheel.angular_damping),
         2e-6,
     );
@@ -664,7 +671,7 @@ fn signed_lean_airborne_decay_and_high_speed_lock() {
                 .0
                 .dot(pose.q.rotate(Vec3::Z));
             bike.step(&mut w, DT, input).unwrap();
-            let t = bike.telemetry().unwrap();
+            let t = bike.telemetry(&w).unwrap();
             let (s, c) = foundation::math::sin_cos(bike.descriptor().max_lean_angle);
             let lock = foundation::math::atan2(G * 1.6 * s, v * v * c);
             assert!(t.front.steer_angle.abs() <= lock + 1e-6, "{i} {t:?}");
@@ -676,10 +683,10 @@ fn signed_lean_airborne_decay_and_high_speed_lock() {
         let pose = w.body_transform(bike.chassis()).unwrap();
         w.set_body_transform(bike.chassis(), pose.p + Vec3::Y * 30., pose.q)
             .unwrap();
-        let mut previous = bike.telemetry().unwrap().filtered_lean_angle.abs();
+        let mut previous = bike.telemetry(&w).unwrap().filtered_lean_angle.abs();
         for _ in 0..60 {
             bike.step(&mut w, DT, input).unwrap();
-            let t = bike.telemetry().unwrap();
+            let t = bike.telemetry(&w).unwrap();
             assert!(
                 !t.balance_active && t.lean_torque == 0. && t.filtered_lean_angle.abs() <= previous
             );
@@ -706,7 +713,7 @@ fn bank_feedback_and_loaded_pivot_only() {
         }
         let mut bike = bike(&mut w, body, d);
         bike.step(&mut w, DT, Default::default()).unwrap();
-        let s = bike.telemetry().unwrap();
+        let s = bike.telemetry(&w).unwrap();
         assert_eq!(s.balance_active, front_loaded);
         if front_loaded {
             let (v, a) = w.body_velocity(bike.chassis()).unwrap();
@@ -718,9 +725,55 @@ fn bank_feedback_and_loaded_pivot_only() {
                 "{v:?} {a:?} {patch}"
             );
             bike.step(&mut w, DT, Default::default()).unwrap();
-            assert!(bike.telemetry().unwrap().target_lean_angle < 0.);
+            assert!(bike.telemetry(&w).unwrap().target_lean_angle < 0.);
         } else {
             assert_eq!(s.lean_torque, 0.);
         }
     }
+}
+
+#[test]
+fn empty_world_hot_join_rebinds_both_specialized_models_and_continues_exactly() {
+    let mut w = world();
+    let (mut b, mut t) = pair(&mut w, Vec3::ZERO);
+    for _ in 0..10 {
+        shared_tick(&mut w, &mut b, &mut t, &InlineScheduler);
+    }
+    let mut registry = CustomConstraintRegistry3d::new();
+    registry
+        .register(VehicleCodec3d::<Vec3>::default())
+        .unwrap();
+    let mut bytes = Vec::new();
+    w.encode_binary_state_with_registry(&mut bytes, &registry)
+        .unwrap();
+    let mut peer = World3d::new();
+    peer.decode_binary_state_with_registry(&bytes, &registry)
+        .unwrap();
+    let mut again = Vec::new();
+    peer.encode_binary_state_with_registry(&mut again, &registry)
+        .unwrap();
+    assert_eq!(again, bytes);
+    let bike_id = peer.constraint_handle(b.constraint_id().raw()).unwrap();
+    let tank_id = peer.constraint_handle(t.constraint_id().raw()).unwrap();
+    assert!(MotorcycleController3d::rebind(&peer, b.constraint_id(), Default::default()).is_err());
+    assert!(VehicleController3d::rebind(&peer, bike_id, Default::default()).is_err());
+    assert!(TrackedVehicleController3d::rebind(&peer, bike_id, Default::default()).is_err());
+    let mut bike = MotorcycleController3d::rebind(&peer, bike_id, Default::default()).unwrap();
+    let mut tank = TrackedVehicleController3d::rebind(&peer, tank_id, Default::default()).unwrap();
+    for _ in 0..12 {
+        assert_eq!(
+            b.capture_state(&w).unwrap(),
+            bike.capture_state(&peer).unwrap()
+        );
+        assert_eq!(
+            t.capture_state(&w).unwrap(),
+            tank.capture_state(&peer).unwrap()
+        );
+        shared_tick(&mut w, &mut b, &mut t, &InlineScheduler);
+        shared_tick(&mut peer, &mut bike, &mut tank, &InlineScheduler);
+        assert_eq!(digest(&w), digest(&peer));
+    }
+    peer.decode_binary_state_with_registry(&bytes, &registry)
+        .unwrap();
+    assert_eq!(bike.telemetry(&peer), Err(PhysicsError::InvalidHandle));
 }

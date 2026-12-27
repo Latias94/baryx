@@ -1,0 +1,428 @@
+//! One stateless codec per position precision, shared by every vehicle in a world.
+use crate::{
+    constraint::{Binding, Kind, VehicleConstraint},
+    state::{Controls, FrameCodec},
+    *,
+};
+use alloc::{sync::Arc, vec::Vec};
+use baryx_3d::{
+    BackFaceMode, BodyId, CollisionFilter, DecodedConstraint3d, Quat, UserConstraintCodec3d, Vec3,
+    WorldPos3,
+};
+use baryx_foundation::{
+    binary::{BinaryReader as Reader, BinaryWriter as Writer},
+    fp_guard::DeterministicFpGuard,
+};
+use core::{any::Any, marker::PhantomData};
+
+/// Register once before encoding or decoding a world, including an empty receiver.
+#[derive(Default)]
+pub struct VehicleCodec3d<P = Vec3>(PhantomData<P>);
+
+impl<P: WorldPos3 + 'static> VehicleCodec3d<P> {
+    fn decode(bytes: &[u8]) -> Result<VehicleConstraint<P>> {
+        let _fp = DeterministicFpGuard::enter();
+        let mut r = Reader::new(bytes);
+        let block_order = r.u32()?;
+        let chassis = BodyId::from_raw(r.u32()?, r.u32()?);
+        require(!chassis.is_null())?;
+        let (kind, desc, controls) = match r.u8()? {
+            0 => (Kind::Car, VehicleDesc3d::read(&mut r)?, Controls::Car),
+            1 => {
+                let d = MotorcycleDesc3d::read(&mut r)?;
+                (
+                    Kind::Motorcycle(Arc::new(d)),
+                    d.vehicle()?,
+                    Controls::Motorcycle(Default::default(), Default::default()),
+                )
+            }
+            2 => {
+                let d = TrackedVehicleDesc3d::read(&mut r)?;
+                (
+                    Kind::Tracked(Arc::new(d)),
+                    d.vehicle()?,
+                    Controls::Tracked(Default::default()),
+                )
+            }
+            _ => return Err(PhysicsError::InvalidParameter),
+        };
+        let (binding, drive) = Binding::new(block_order, chassis, kind, desc)?;
+        let frame = FrameCodec::<P>::new(binding.config, &binding.desc, controls)
+            .decode(r.bytes(r.remaining())?)?;
+        Ok(binding.block(frame, drive))
+    }
+}
+impl<P: WorldPos3 + 'static> UserConstraintCodec3d for VehicleCodec3d<P> {
+    fn codec_id(&self) -> u32 {
+        u32::from_le_bytes(*b"VEH3")
+    }
+    fn schema_version(&self) -> u32 {
+        1
+    }
+    fn validate_payload(&self, bytes: &[u8]) -> Result {
+        Self::decode(bytes).map(drop)
+    }
+    fn encode_payload(&self, object: &dyn Any, out: &mut Vec<u8>) -> Result<bool> {
+        let Some(c) = object.downcast_ref::<VehicleConstraint<P>>() else {
+            return Ok(false);
+        };
+        let b = &c.binding;
+        let mut w = Writer::new(out);
+        w.u32(b.block_order)?;
+        w.u32(b.chassis.index)?;
+        w.u32(b.chassis.generation)?;
+        match &b.kind {
+            Kind::Car => {
+                w.u8(0)?;
+                b.desc.write(&mut w)?;
+            }
+            Kind::Motorcycle(d) => {
+                w.u8(1)?;
+                d.write(&mut w)?;
+            }
+            Kind::Tracked(d) => {
+                w.u8(2)?;
+                d.write(&mut w)?;
+            }
+        }
+        FrameCodec::new(b.config, &b.desc, c.frame.controls)
+            .visit(&c.frame, |x| out.extend_from_slice(&x.to_le_bytes()));
+        Ok(true)
+    }
+    fn decode_payload(&self, bodies: &[BodyId], bytes: &[u8]) -> Result<DecodedConstraint3d> {
+        let c = Self::decode(bytes)?;
+        require(bodies == [c.binding.chassis])?;
+        Ok(DecodedConstraint3d::new(c))
+    }
+}
+
+trait Wire: Sized {
+    fn write(&self, w: &mut Writer<'_>) -> Result;
+    fn read(r: &mut Reader<'_>) -> Result<Self>;
+}
+macro_rules! scalar {
+    ($ty:ty, $method:ident) => {
+        impl Wire for $ty {
+            fn write(&self, w: &mut Writer<'_>) -> Result {
+                w.$method(*self)
+            }
+            fn read(r: &mut Reader<'_>) -> Result<Self> {
+                r.$method()
+            }
+        }
+    };
+}
+scalar!(u8, u8);
+scalar!(u32, u32);
+scalar!(f32, finite_f32);
+impl Wire for usize {
+    fn write(&self, w: &mut Writer<'_>) -> Result {
+        w.u32(u32::try_from(*self).map_err(|_| PhysicsError::CapacityExceeded)?)
+    }
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(r.u32()? as usize)
+    }
+}
+impl Wire for bool {
+    fn write(&self, w: &mut Writer<'_>) -> Result {
+        w.u8(u8::from(*self))
+    }
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        let x = r.u8()?;
+        require(x <= 1)?;
+        Ok(x != 0)
+    }
+}
+impl<T: Wire> Wire for Option<T> {
+    fn write(&self, w: &mut Writer<'_>) -> Result {
+        self.is_some().write(w)?;
+        if let Some(x) = self {
+            x.write(w)?;
+        }
+        Ok(())
+    }
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        bool::read(r)?.then(|| T::read(r)).transpose()
+    }
+}
+// Restrict collection lengths before allocating. Unbounded curves and surface
+// tables are still bounded by the bytes remaining in the payload.
+trait ListItem: Wire {
+    const MAX_COUNT: usize;
+}
+impl ListItem for WheelDesc3d {
+    const MAX_COUNT: usize = desc::MAX_WHEELS;
+}
+impl ListItem for AntiRollBarDesc {
+    const MAX_COUNT: usize = desc::MAX_WHEELS / 2;
+}
+impl ListItem for DifferentialDesc {
+    const MAX_COUNT: usize = desc::MAX_WHEELS;
+}
+impl ListItem for f32 {
+    const MAX_COUNT: usize = u8::MAX as usize;
+}
+impl ListItem for TorquePoint {
+    const MAX_COUNT: usize = usize::MAX;
+}
+impl ListItem for VehicleSurface3d {
+    const MAX_COUNT: usize = usize::MAX;
+}
+impl<T: ListItem> Wire for Vec<T> {
+    fn write(&self, w: &mut Writer<'_>) -> Result {
+        self.len().write(w)?;
+        for x in self {
+            x.write(w)?;
+        }
+        Ok(())
+    }
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        // Every list element has at least one 32-bit field. Grow only as records decode.
+        let n = usize::read(r)?;
+        require(n <= T::MAX_COUNT && n <= r.remaining() / 4)?;
+        let mut items = Vec::new();
+        for _ in 0..n {
+            items.push(T::read(r)?);
+        }
+        Ok(items)
+    }
+}
+impl Wire for Arc<VehicleSurfaceTable3d> {
+    fn write(&self, w: &mut Writer<'_>) -> Result {
+        self.entries.write(w)?;
+        self.fallback.write(w)
+    }
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Arc::new(VehicleSurfaceTable3d::new(
+            Vec::read(r)?,
+            VehicleSurface3d::read(r)?,
+        )?))
+    }
+}
+impl Wire for [Option<WheelDesc3d>; desc::MAX_WHEELS] {
+    fn write(&self, w: &mut Writer<'_>) -> Result {
+        for wheel in self {
+            wheel.write(w)?;
+        }
+        Ok(())
+    }
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        let mut wheels = [None; desc::MAX_WHEELS];
+        for wheel in &mut wheels {
+            *wheel = Option::read(r)?;
+        }
+        Ok(wheels)
+    }
+}
+// The field list defines the wire order in both directions. Missing fields fail to compile.
+macro_rules! record {
+    ($ty:ident { $($field:ident),+ $(,)? }) => {
+        impl Wire for $ty {
+            fn write(&self, w: &mut Writer<'_>) -> Result {
+                $(self.$field.write(w)?;)+
+                Ok(())
+            }
+            fn read(r: &mut Reader<'_>) -> Result<Self> {
+                Ok(Self { $($field: Wire::read(r)?,)+ })
+            }
+        }
+    };
+}
+record!(Vec3 { x, y, z });
+record!(Quat { x, y, z, w });
+record!(CollisionFilter {
+    memberships,
+    filters
+});
+
+macro_rules! tagged {
+    ($ty:ident { $($tag:literal => $variant:ident $( { $($field:ident),+ } )?),+ $(,)? }) => {
+        impl Wire for $ty {
+            fn write(&self, w: &mut Writer<'_>) -> Result {
+                match self {
+                    $(Self::$variant $( { $($field),+ } )? => {
+                        w.u8($tag)?;
+                        $( $($field.write(w)?;)+ )?
+                    }),+
+                }
+                Ok(())
+            }
+            fn read(r: &mut Reader<'_>) -> Result<Self> {
+                Ok(match r.u8()? {
+                    $($tag => Self::$variant $( { $($field: Wire::read(r)?),+ } )?,)+
+                    _ => return Err(PhysicsError::InvalidParameter),
+                })
+            }
+        }
+    };
+}
+tagged!(WheelProbeMode { 0 => Raycast, 1 => SphereCast, 2 => CylinderCast });
+tagged!(BackFaceMode { 0 => IgnoreBackFaces, 1 => CollideWithBackFaces });
+tagged!(TransmissionMode { 0 => Automatic, 1 => Manual });
+tagged!(SpringSettings {
+    0 => Rates { stiffness, bump_damping, rebound_damping },
+    1 => EffectiveFrequency { frequency_hz, damping_ratio },
+    2 => Frequency { frequency_hz, damping_ratio, sprung_mass },
+});
+tagged!(DifferentialKind { 0 => Open, 1 => LimitedSlip { max_bias_ratio }, 2 => Locked });
+tagged!(SteeringSettings { 0 => Direct { max_angle }, 1 => Ackermann { max_angle, wheelbase } });
+record!(SuspensionSettings {
+    spring,
+    rest_length,
+    min_length,
+    max_length,
+    preload,
+    bump_stop_compliance,
+});
+record!(SlipCurve {
+    peak,
+    peak_slip,
+    slide_slip,
+    sliding,
+});
+record!(TireSettings {
+    longitudinal,
+    lateral,
+    friction,
+    longitudinal_stiffness,
+    lateral_stiffness,
+    static_speed,
+    load_sensitivity,
+    reference_load,
+    pneumatic_trail,
+});
+record!(AeroSettings {
+    drag_coefficient,
+    downforce_coefficient,
+    frontal_area,
+    air_density,
+    pressure_center_local,
+});
+record!(SelfRightingSettings {
+    enabled,
+    trigger_angle,
+    max_speed,
+    torque,
+    damping,
+});
+record!(WheelDesc3d {
+    suspension_direction,
+    steering_axis,
+    orientation,
+    force_point,
+    shoulder_radius,
+    probe_radius,
+    probe_clearance,
+    angular_damping,
+    mount,
+    radius,
+    width,
+    inertia,
+    probe,
+    suspension,
+    tire,
+    steer,
+    brake_torque,
+    handbrake_torque,
+});
+record!(AntiRollBarDesc {
+    left,
+    right,
+    stiffness,
+});
+record!(DifferentialDesc {
+    left,
+    right,
+    kind,
+    torque_share,
+});
+record!(TorquePoint { rpm, torque });
+record!(EngineSettings {
+    inertia,
+    angular_damping,
+    clutch_strength,
+    idle_rpm,
+    redline_rpm,
+    torque_curve,
+});
+record!(TransmissionSettings {
+    auto_reverse,
+    mode,
+    forward_ratios,
+    reverse_ratio,
+    final_drive,
+    upshift_rpm,
+    downshift_rpm,
+    shift_interval,
+});
+record!(VehicleDesc3d {
+    surface_table,
+    air_control,
+    center_bias_ratio,
+    min_support_dot,
+    max_pitch_roll_angle,
+    gravity_override,
+    probe_skip_ticks,
+    wheels,
+    anti_roll_bars,
+    differentials,
+    engine,
+    transmission,
+    steering,
+    probe_filter,
+    probe_back_face_mode,
+    aero,
+    self_righting,
+    rubble_mass_ratio_threshold,
+    min_solver_substeps,
+    max_wheel_impulse,
+});
+record!(MotorcycleDesc3d {
+    front,
+    rear,
+    probe_filter,
+    gravity_override,
+    probe_skip_ticks,
+    drive_torque,
+    max_angular_velocity,
+    max_steer_angle,
+    max_lean_angle,
+    crash_angle,
+    lean_stiffness,
+    lean_damping,
+    max_lean_torque,
+    lean_response_time,
+    counter_steer,
+});
+record!(TrackedVehicleDesc3d {
+    wheels,
+    reduction,
+    longitudinal_grip,
+    synchronize,
+    roadwheels_per_side,
+    track_width,
+    track_length,
+    roadwheel,
+    drive_torque,
+    max_angular_velocity,
+    lateral_grip,
+    probe_filter,
+    gravity_override,
+    probe_skip_ticks,
+});
+record!(AirControl3d {
+    pitch_torque,
+    roll_torque,
+    yaw_torque,
+    max_angular_speed,
+    enabled,
+});
+record!(VehicleSurface3d {
+    material_id,
+    longitudinal_grip,
+    lateral_grip,
+    rolling_resistance,
+    viscous_drag,
+    sinkage,
+    effect_id,
+});

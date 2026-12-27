@@ -54,10 +54,10 @@ fn drive(mode: WheelProbeMode, seeds: std::ops::Range<u64>) {
                 }
                 car.step(&mut w, DT, input)
                     .unwrap_or_else(|e| panic!("{mode:?} seed={seed} tick={tick}: {e:?}"));
-                grip_is_bounded(&car);
+                grip_is_bounded(&w, &car);
                 let chassis = w.body_transform(car.chassis()).unwrap();
                 assert!(chassis.p.is_finite() && chassis.q.is_finite());
-                let wheels = std::array::from_fn::<_, 4, _>(|i| car.wheel_state(i).unwrap());
+                let wheels = std::array::from_fn::<_, 4, _>(|i| car.wheel_state(&w, i).unwrap());
                 for wheel in &wheels {
                     let t = wheel.world_wheel_transform;
                     assert!(t.p.is_finite() && t.q.is_finite());
@@ -68,7 +68,7 @@ fn drive(mode: WheelProbeMode, seeds: std::ops::Range<u64>) {
                     w.state_digest(DigestMode::ExactInternal).unwrap(),
                     chassis,
                     wheels,
-                    car.drivetrain_state().unwrap(),
+                    car.drivetrain_state(&w).unwrap(),
                 );
                 if replay {
                     assert_eq!(frame, trace[tick], "{mode:?} seed={seed} tick={tick}");
@@ -142,13 +142,13 @@ fn rejected_descriptors_and_driver_inputs_are_atomic() {
         }
         let mut car = VehicleController3d::register(&mut w, 7, id, settings(mode)).unwrap();
         car.step(&mut w, DT, VehicleInput::default()).unwrap();
-        let telemetry = |c: &VehicleController3d| {
+        let telemetry = |w: &World3d, c: &VehicleController3d| {
             (
-                c.drivetrain_state().unwrap(),
-                std::array::from_fn::<_, 4, _>(|i| c.wheel_state(i).unwrap()),
+                c.drivetrain_state(w).unwrap(),
+                std::array::from_fn::<_, 4, _>(|i| c.wheel_state(w, i).unwrap()),
             )
         };
-        let saved = telemetry(&car);
+        let saved = telemetry(&w, &car);
         for i in 0..6 {
             let mut input = VehicleInput::default();
             let mut dt = DT;
@@ -168,7 +168,11 @@ fn rejected_descriptors_and_driver_inputs_are_atomic() {
             };
             assert_eq!(car.step(&mut w, dt, input), Err(error));
             assert_eq!(digest(&w), before);
-            assert_eq!(telemetry(&car), saved);
+            if i == 5 {
+                assert_eq!(car.drivetrain_state(&w), Err(InvalidHandle));
+            } else {
+                assert_eq!(telemetry(&w, &car), saved);
+            }
         }
     }
 }

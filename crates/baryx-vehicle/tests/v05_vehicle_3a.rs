@@ -93,7 +93,7 @@ fn vehicle_surface_feedback_rollback_and_air_control() {
                 (WheelTouchdown, Some(i as u8), ID, 92)
             );
         }
-        let w = car.wheel_state(0).unwrap();
+        let w = car.wheel_state(&world, 0).unwrap();
         assert_eq!(w.effect_id, 92);
         assert!((w.suspension_length - 0.32).abs() < 1e-5);
         assert!(w.grip[0] > 0. && w.grip[0] < w.grip[1]);
@@ -214,11 +214,22 @@ fn vehicle_trimesh_per_triangle_surface_materials() {
         )
         .unwrap(),
     ));
+    world
+        .register_material(
+            11u16,
+            baryx_3d::PhysicsMaterial3d {
+                friction: 0.,
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let mut car = VehicleController3d::register(&mut world, 5, chassis, desc).unwrap();
     car.step(&mut world, DT, VehicleInput::default()).unwrap();
+    assert_eq!(car.wheel_state(&world, 0).unwrap().grip, [0.; 2]);
+    assert!(car.wheel_state(&world, 1).unwrap().friction > 0.);
     // Left wheels (x = -0.8) hit material 11 -> effect_id 110; right wheels (x = +0.8) hit 22 -> 220.
-    assert_eq!(car.wheel_state(0).unwrap().effect_id, 110);
-    assert_eq!(car.wheel_state(2).unwrap().effect_id, 110);
-    assert_eq!(car.wheel_state(1).unwrap().effect_id, 220);
-    assert_eq!(car.wheel_state(3).unwrap().effect_id, 220);
+    assert_eq!(car.wheel_state(&world, 0).unwrap().effect_id, 110);
+    assert_eq!(car.wheel_state(&world, 2).unwrap().effect_id, 110);
+    assert_eq!(car.wheel_state(&world, 1).unwrap().effect_id, 220);
+    assert_eq!(car.wheel_state(&world, 3).unwrap().effect_id, 220);
 }

@@ -68,7 +68,7 @@ fn main() -> Result<(), PhysicsError> {
         },
         &mut assist,
     )?;
-    assert!(vehicle.wheel_state(0)?.world_wheel_transform.p.y < 1.0);
+    assert!(vehicle.wheel_state(&world, 0)?.world_wheel_transform.p.y < 1.0);
     Ok(())
 }
 ```
@@ -78,12 +78,40 @@ fn main() -> Result<(), PhysicsError> {
 Register each controller with an enabled dynamic chassis before taking world snapshots.
 Call `prepare_step` once per controller per tick and then step the world, or call `step`
 / `step_with_stage_hooks` to advance one vehicle and the world together. Failed calls roll back
-through a core transaction independently of other extensions and publish telemetry only on
-success. Reapply the same inputs when replaying.
+the core transaction, including all vehicle frames, solver caches, and published events. Reapply the same inputs when replaying.
 
 Controllers reuse query, contact, and core checkpoint buffers after warm-up, including
 convex sweep storage for dense terrain, and release checkpoint rollback pages at the end
 of each call.
+
+## World ownership and hot join
+
+Each chassis uses one world-owned solver block with four rows per wheel and five body
+rows. A 32-wheel model uses 133 rows. The integer passed to `register` orders the blocks.
+The world assigns each instance a local handle. Use the same world for all state reads
+and edits. After a world origin shift, call `shift_origin(&mut world, delta)` once on
+each vehicle controller to rebase cached wheel poses and witnesses.
+
+Register `VehicleCodec3d` once per registry. Its `VEH3` version 1 payload includes the
+descriptor, surface table, controls and runtime frame for each vehicle. Send the raw
+ordinal from `controller.constraint_id().raw()` alongside the application's vehicle
+identity. Resolve it again after import and supply the local tire and hook callbacks.
+The motorcycle and tracked controllers have the same `rebind` API.
+
+```rust
+use baryx_3d::{CustomConstraintRegistry3d, PhysicsError, Vec3, World3d};
+use baryx_vehicle::{VehicleCodec3d, VehicleController3d};
+
+fn join(bytes: &[u8], ordinal: u64) -> Result<(World3d, VehicleController3d), PhysicsError> {
+    let mut registry = CustomConstraintRegistry3d::new();
+    registry.register(VehicleCodec3d::<Vec3>::default())?;
+    let mut world = World3d::new();
+    world.decode_binary_state_with_registry(bytes, &registry)?;
+    let id = world.constraint_handle(ordinal).ok_or(PhysicsError::InvalidHandle)?;
+    let controller = VehicleController3d::rebind(&world, id, Default::default())?;
+    Ok((world, controller))
+}
+```
 
 ## Cargo features
 
