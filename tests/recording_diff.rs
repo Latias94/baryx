@@ -470,7 +470,8 @@ mod softbody_recording_tests {
     use super::*;
     use baryx::d3::prelude as d3;
     use baryx::recording::{
-        RecordingDivergence, WorldRecorder3d, diff_recordings_3d, diff_recordings_3d_with_worlds,
+        RecordingDivergence, WorldRecorder3d, diff_recordings_3d,
+        diff_recordings_3d_with_worlds_and_registry,
     };
     use baryx::softbody::{SoftBodyAsset3d, SoftBodyConfig3d, SoftBodyController3d};
 
@@ -531,7 +532,7 @@ mod softbody_recording_tests {
         let mut rb_world = d3::World3d::new();
         let mut rb_sb = SoftBodyController3d::new(asset, pose, cfg).unwrap();
         let registry = d3::CustomConstraintRegistry3d::new();
-        let report_ext = diff_recordings_3d_with_worlds(
+        let report_ext = diff_recordings_3d_with_worlds_and_registry(
             &bytes_a,
             &bytes_b,
             &mut ra_world,
@@ -2103,14 +2104,15 @@ mod i4b_closure_tests {
             .unwrap();
 
         for tick in 1..=6u64 {
-            wa.step_default(dt).unwrap();
+            rec_a
+                .step_and_record_with_registry(&mut wa, &reg, &[], None)
+                .unwrap();
             wb.step_default(dt).unwrap();
             if tick == 5 {
                 let mut v = wb.body_velocity(bb).unwrap().0;
                 v.x = f32::from_bits(v.x.to_bits() + 1);
                 wb.set_body_velocity(bb, v, 0.0).unwrap();
             }
-            rec_a.record_frame_with_registry(&wa, &reg, None).unwrap();
             rec_b
                 .record_frame_with_registry(&wb, &reg, (tick == 5).then_some("perturbed"))
                 .unwrap();
@@ -2362,7 +2364,10 @@ mod i4b_closure_tests {
         };
         let mut cmd_wire = Vec::new();
         encode_commands_3d_f64(core::slice::from_ref(&impulse_cmd), &mut cmd_wire).unwrap();
-        assert_eq!(decode_commands_3d_f64(&cmd_wire).unwrap().len(), 1);
+        assert_eq!(
+            decode_commands_3d_f64(&cmd_wire).unwrap(),
+            core::slice::from_ref(&impulse_cmd)
+        );
         // Cross-precision command wire must not decode as f32 BC3D.
         assert_eq!(
             baryx::recording::decode_commands_3d(&cmd_wire).unwrap_err(),

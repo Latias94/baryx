@@ -2,15 +2,83 @@
 use baryx::delta::*;
 use baryx::foundation::error::PhysicsError;
 
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+#[global_allocator]
+static COUNTER: baryx::core::disjoint::CountingSystem =
+    baryx::core::disjoint::CountingSystem::new();
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn isolated_allocator_test() -> bool {
+    if std::env::var_os("NEXTEST").is_some()
+        || std::env::var_os("BARYX_DELTA_ALLOC_CHILD").is_some()
+    {
+        return true;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env("BARYX_DELTA_ALLOC_CHILD", "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    false
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+macro_rules! check_roundtrip_allocations {
+    ($src:ident,$dst:ident,$id:ident,$enc:ty,$dec:ty,$velocity:expr,$angular:expr) => {{
+        if !isolated_allocator_test() {
+            return;
+        }
+        let mut encoder = <$enc>::new();
+        let decoder = <$dec>::new();
+        let mut checkpoint = Default::default();
+        let mut wire = Vec::new();
+        let mut decoded = Default::default();
+        let mut owned = Default::default();
+        $src.set_body_velocity($id, $velocity, $angular).unwrap();
+        for sleeping in [false, true] {
+            if sleeping {
+                $src.set_body_sleeping($id, true).unwrap();
+            }
+            for tick in 0..24 {
+                $src.step_with_scheduler(1. / 64., &baryx::core::scheduler::InlineScheduler)
+                    .unwrap();
+                assert_eq!($src.is_body_awake($id), Some(!sleeping));
+                let before = COUNTER.counts();
+                let sent = if tick % 2 == 0 {
+                    encoder.encode_delta(&$src, &mut wire).unwrap()
+                } else {
+                    encoder
+                        .encode_delta_into(&$src, &mut wire, &mut owned)
+                        .unwrap();
+                    &owned
+                };
+                decoder
+                    .apply_delta_with_checkpoint_into(
+                        &mut $dst,
+                        &wire,
+                        &mut checkpoint,
+                        &mut decoded,
+                    )
+                    .unwrap();
+                let after = COUNTER.counts();
+                assert_eq!(sent, &decoded);
+                if tick >= 4 {
+                    assert_eq!(sent.bodies.is_empty(), sleeping);
+                    assert_eq!(
+                        after, before,
+                        "allocation or reallocation on tick {tick}, sleeping={sleeping}"
+                    );
+                }
+            }
+        }
+    }};
+}
+
 #[cfg(feature = "2d")]
 mod two {
     use super::*;
     use baryx::d2::*;
-
-    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    #[global_allocator]
-    pub(super) static COUNTER: baryx::core::disjoint::CountingSystem =
-        baryx::core::disjoint::CountingSystem::new();
 
     macro_rules! check_deltas {
         ($world:ty, $encoder:ty, $decoder:ty, $checkpoint:ty) => {
@@ -21,6 +89,13 @@ mod two {
                 let id = src.create_body(desc).unwrap();
                 assert_eq!(dst.create_body(desc).unwrap(), id);
                 (src, dst, id)
+            }
+
+            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+            #[test]
+            fn active_and_sleeping_2d_encode_apply_zero_alloc() {
+                let (mut src, mut dst, id) = pair();
+                check_roundtrip_allocations!(src, dst, id, $encoder, $decoder, Vec2::X, 0.);
             }
 
             #[test]
@@ -151,15 +226,7 @@ mod two {
             #[test]
             fn delta_2d_apply_delta_with_checkpoint_reuses_checkpoint_zero_alloc() {
                 // CountingSystem is process-wide. Nextest already isolates each test.
-                if std::env::var_os("NEXTEST").is_none()
-                    && std::env::var_os("BARYX_DELTA_ALLOC_CHILD").is_none()
-                {
-                    let status = std::process::Command::new(std::env::current_exe().unwrap())
-                        .args(["--exact", std::thread::current().name().unwrap()])
-                        .env("BARYX_DELTA_ALLOC_CHILD", "1")
-                        .status()
-                        .unwrap();
-                    assert!(status.success());
+                if !isolated_allocator_test() {
                     return;
                 }
                 let (mut src, mut dst, id) = pair();
@@ -370,6 +437,75 @@ mod three {
     use super::*;
     use baryx::d3::*;
 
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    fn roundtrip<P: WorldPos3>() {
+        let mut src = World3dCore::<P>::try_with_config(Vec3::ZERO, Default::default()).unwrap();
+        let mut dst = World3dCore::<P>::try_with_config(Vec3::ZERO, Default::default()).unwrap();
+        let desc = BodyDesc3d::dynamic_at(P::default());
+        let id = src.create_body(desc).unwrap();
+        assert_eq!(dst.create_body(desc).unwrap(), id);
+        check_roundtrip_allocations!(
+            src,
+            dst,
+            id,
+            DeltaEncoder3dCore<P>,
+            DeltaDecoder3dCore<P>,
+            Vec3::X,
+            Vec3::ZERO
+        );
+    }
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[test]
+    fn active_and_sleeping_3d_encode_apply_zero_alloc() {
+        roundtrip::<Vec3>();
+        #[cfg(feature = "f64-world")]
+        roundtrip::<DVec3>();
+    }
+
+    #[test]
+    fn multi_chunk_packets_match_foundation_and_failed_encode_preserves_baseline() {
+        let mut world = World3d::new();
+        let mut ids = Vec::new();
+        for i in 0..350 {
+            ids.push(
+                world
+                    .create_body(BodyDesc3d::dynamic_at(Vec3::new(i as f32, -0.75, 1.25)))
+                    .unwrap(),
+            );
+        }
+        for precision in [QuatPrecision::Bits32, QuatPrecision::Bits64] {
+            let mut enc = DeltaEncoder3d::try_new(DeltaQuantConfig {
+                quat_precision: precision,
+                ..Default::default()
+            })
+            .unwrap();
+            let mut wire = Vec::new();
+            let mut reference = Vec::new();
+            let frame = enc.encode_delta(&world, &mut wire).unwrap();
+            encode_delta_3d(frame, &mut reference).unwrap();
+            assert!(wire.len() > 4096);
+            assert_eq!(wire, reference);
+            let id = ids[0];
+            world.set_body_velocity(id, Vec3::Y, Vec3::X).unwrap();
+            let last = ids.pop().unwrap();
+            world
+                .set_body_transform(last, Vec3::X * 1e16, Quat::IDENTITY)
+                .unwrap();
+            assert_eq!(
+                enc.encode_delta(&world, &mut wire),
+                Err(PhysicsError::CapacityExceeded)
+            );
+            assert_eq!(wire, reference);
+            world.destroy_body(last).unwrap();
+            let frame = enc.encode_delta(&world, &mut wire).unwrap();
+            assert_eq!(frame.removed_bodies, [last]);
+            assert_eq!(frame.bodies[0].linear_velocity, Some(Vec3::Y));
+            encode_delta_3d(frame, &mut reference).unwrap();
+            assert_eq!(wire, reference);
+            world.set_body_velocity(id, Vec3::ZERO, Vec3::ZERO).unwrap();
+        }
+    }
+
     fn rebase<P: WorldPos3>(delta: P) {
         let mut src = World3dCore::<P>::try_with_config(Vec3::ZERO, Default::default()).unwrap();
         let mut dst = World3dCore::<P>::try_with_config(Vec3::ZERO, Default::default()).unwrap();
@@ -455,15 +591,7 @@ mod three {
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     #[test]
     fn delta_3d_apply_delta_with_checkpoint_into_reuses_buffers_zero_alloc() {
-        if std::env::var_os("NEXTEST").is_none()
-            && std::env::var_os("BARYX_DELTA_ALLOC_CHILD").is_none()
-        {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap()])
-                .env("BARYX_DELTA_ALLOC_CHILD", "1")
-                .status()
-                .unwrap();
-            assert!(status.success());
+        if !isolated_allocator_test() {
             return;
         }
         let mut src = World3d::new();
@@ -503,13 +631,13 @@ mod three {
         );
         bytes[DELTA_HEADER_LEN] ^= 1;
 
-        let before = super::two::COUNTER.counts();
+        let before = COUNTER.counts();
         for _ in 0..16 {
             dec.apply_delta_with_checkpoint_into(&mut dst, &empty, &mut cp, &mut frame)
                 .unwrap();
             dec.apply_delta_with_checkpoint_into(&mut dst, &bytes, &mut cp, &mut frame)
                 .unwrap();
         }
-        assert_eq!(super::two::COUNTER.counts(), before);
+        assert_eq!(COUNTER.counts(), before);
     }
 }

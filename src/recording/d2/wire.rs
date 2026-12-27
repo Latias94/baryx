@@ -1,8 +1,9 @@
+use super::super::MAX_SHAPES_PER_CREATE;
 use super::super::{
     body_type_from_u8, body_type_to_u8, read_body_id, read_bool, read_opt_combine_rule,
     read_opt_f32, write_body_id, write_bool, write_opt_combine_rule, write_opt_f32,
 };
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use baryx_2d::{
     BodyDesc2d, Box2d, BreakableJointDesc2d, Capsule2d, ChainSegment2d, Circle2d, CollisionFilter,
     ConvexPolygon2d, JointDesc2d, JointKind2d, Rot2, ScaledShape2d, Segment2d, Shape2d,
@@ -58,10 +59,41 @@ pub(super) fn read_tf2(r: &mut BinaryReader<'_>) -> Result<Transform2, PhysicsEr
     })
 }
 
-pub(super) fn write_body_desc_2d(
+pub(super) fn write_creation(
     w: &mut BinaryWriter<'_>,
-    d: &BodyDesc2d,
+    desc: &BodyDesc2d,
+    shapes: &[ShapeDesc2d],
 ) -> Result<(), PhysicsError> {
+    if shapes.len() > MAX_SHAPES_PER_CREATE {
+        return Err(PhysicsError::CapacityExceeded);
+    }
+    write_body_desc_2d(w, desc)?;
+    w.u16(shapes.len() as u16)?;
+    for shape in shapes {
+        write_shape_desc_2d(w, shape)?;
+    }
+    Ok(())
+}
+
+pub(super) fn read_creation(
+    r: &mut BinaryReader<'_>,
+) -> Result<(BodyDesc2d, Vec<ShapeDesc2d>), PhysicsError> {
+    let desc = read_body_desc_2d(r)?;
+    let count = r.u16()? as usize;
+    if count > MAX_SHAPES_PER_CREATE {
+        return Err(PhysicsError::CapacityExceeded);
+    }
+    let mut shapes = Vec::new();
+    shapes
+        .try_reserve(count)
+        .map_err(|_| PhysicsError::CapacityExceeded)?;
+    for _ in 0..count {
+        shapes.push(read_shape_desc_2d(r)?);
+    }
+    Ok((desc, shapes))
+}
+
+fn write_body_desc_2d(w: &mut BinaryWriter<'_>, d: &BodyDesc2d) -> Result<(), PhysicsError> {
     w.u8(body_type_to_u8(d.body_type))?;
     write_vec2(w, d.position)?;
     write_rot2(w, d.rotation)?;
@@ -77,7 +109,7 @@ pub(super) fn write_body_desc_2d(
     w.u64(d.user_data)
 }
 
-pub(super) fn read_body_desc_2d(r: &mut BinaryReader<'_>) -> Result<BodyDesc2d, PhysicsError> {
+fn read_body_desc_2d(r: &mut BinaryReader<'_>) -> Result<BodyDesc2d, PhysicsError> {
     Ok(BodyDesc2d {
         body_type: body_type_from_u8(r.u8()?)?,
         position: read_vec2(r)?,

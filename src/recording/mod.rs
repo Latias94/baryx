@@ -576,83 +576,6 @@ impl<'a> ReplayerStorage<'a> {
 }
 
 #[cfg(any(feature = "2d", feature = "3d"))]
-#[allow(clippy::too_many_arguments)]
-fn replay_to_frame<W>(
-    storage: &ReplayerStorage<'_>,
-    limits: RecordingLimits,
-    index: usize,
-    world: &mut W,
-    try_tx: impl FnOnce(
-        &mut W,
-        &mut dyn FnMut(&mut W) -> Result<u64, PhysicsError>,
-    ) -> Result<u64, PhysicsError>,
-    mut decode_keyframe: impl FnMut(&mut W, &[u8], BinaryLimits) -> Result<(), PhysicsError>,
-    mut step_index: impl FnMut(&W) -> u64,
-    mut digest: impl FnMut(&W) -> Result<[u8; 32], PhysicsError>,
-    mut apply_cmd_bytes: impl FnMut(&mut W, &[u8]) -> Result<(), PhysicsError>,
-    mut stepper: impl FnMut(&mut W, u64, f32) -> Result<(), PhysicsError>,
-) -> Result<u64, PhysicsError> {
-    let target = storage.frame(index).ok_or(PhysicsError::InvalidParameter)?;
-    let kf_idx = storage
-        .nearest_keyframe_at_or_before(index)
-        .ok_or(PhysicsError::BinaryMalformed)?;
-    let kf = storage.frame(kf_idx).ok_or(PhysicsError::BinaryMalformed)?;
-    let total_steps = target
-        .tick
-        .checked_sub(kf.tick)
-        .ok_or(PhysicsError::BinaryMalformed)?;
-    if total_steps > limits.max_frames as u64 {
-        return Err(PhysicsError::BinaryLimitExceeded {
-            kind: BinaryLimitKind::Frames,
-            limit: limits.max_frames,
-            requested: usize::try_from(total_steps).unwrap_or(usize::MAX),
-        });
-    }
-    let blob = kf.world_state.ok_or(PhysicsError::BinaryMalformed)?;
-    let dt = storage.header().fixed_dt;
-
-    let mut run = |world: &mut W| -> Result<u64, PhysicsError> {
-        decode_keyframe(world, blob, limits.binary_limits)?;
-        if step_index(world) != kf.tick {
-            return Err(PhysicsError::BinaryMalformed);
-        }
-        if digest(world)? != kf.digest {
-            return Err(PhysicsError::BinaryChecksum);
-        }
-        let mut cur_tick = kf.tick;
-        for fi in (kf_idx + 1)..=index {
-            let frame = storage.frame(fi).ok_or(PhysicsError::BinaryMalformed)?;
-            if frame.tick <= cur_tick || frame.tick > target.tick {
-                return Err(PhysicsError::BinaryMalformed);
-            }
-            for gap_tick in (cur_tick + 1)..frame.tick {
-                stepper(world, gap_tick, dt)?;
-            }
-            if let Some(cmd_bytes) = frame.commands {
-                if cmd_bytes.len() > limits.max_command_bytes {
-                    return Err(PhysicsError::BinaryLimitExceeded {
-                        kind: BinaryLimitKind::CommandBytes,
-                        limit: limits.max_command_bytes,
-                        requested: cmd_bytes.len(),
-                    });
-                }
-                apply_cmd_bytes(world, cmd_bytes)?;
-            }
-            stepper(world, frame.tick, dt)?;
-            cur_tick = frame.tick;
-        }
-        if step_index(world) != target.tick {
-            return Err(PhysicsError::BinaryMalformed);
-        }
-        if digest(world)? != target.digest {
-            return Err(PhysicsError::BinaryChecksum);
-        }
-        Ok(target.tick)
-    };
-    try_tx(world, &mut run)
-}
-
-#[cfg(any(feature = "2d", feature = "3d"))]
 #[allow(clippy::type_complexity)]
 fn diff_archives_with_restore<D>(
     view_a: &RecordingArchiveRef<'_>,
@@ -693,6 +616,119 @@ fn diff_archives_with_restore<D>(
     Some((divergence, state_diff, diff_error, note_a, note_b))
 }
 
+#[cfg(any(feature = "2d", feature = "3d"))]
+mod session;
+#[cfg(any(feature = "2d", feature = "3d"))]
+pub use session::ReplayOptions;
+
+// Bind the dimension-specific command codecs and binary state API once. The
+// recorder, streaming writer and replayer all use the same transaction contract.
+#[cfg(any(feature = "2d", feature = "3d"))]
+macro_rules! world_io {
+    ($command:ty,$registry:ty,$encode:ident,$decode:ident,$run:ident) => {
+        type Command = $command;
+        type Registry = $registry;
+        fn tick(&self) -> u64 {
+            self.step_index()
+        }
+        fn digest(&self) -> Result<[u8; 32], PhysicsError> {
+            self.state_digest(DigestMode::ExactInternal)
+        }
+        fn step(&mut self, dt: f32) -> Result<(), PhysicsError> {
+            self.step_with_scheduler(dt, &InlineScheduler)
+        }
+        fn keyframe(
+            &self,
+            out: &mut Vec<u8>,
+            registry: &Self::Registry,
+        ) -> Result<(), PhysicsError> {
+            self.encode_binary_state_with_registry(out, registry)
+        }
+        fn restore(
+            &mut self,
+            bytes: &[u8],
+            registry: &Self::Registry,
+            limits: BinaryLimits,
+        ) -> Result<(), PhysicsError> {
+            self.decode_binary_state_with_registry_and_limits(bytes, registry, limits)
+        }
+        fn transaction<T, E: From<PhysicsError>>(
+            &mut self,
+            run: impl FnOnce(&mut Self) -> Result<T, E>,
+        ) -> Result<T, E> {
+            self.try_sync_transaction(run)
+        }
+        fn encode(commands: &[Self::Command], out: &mut Vec<u8>) -> Result<(), PhysicsError> {
+            $encode(commands, out)
+        }
+        fn decode(bytes: &[u8]) -> Result<Vec<Self::Command>, PhysicsError> {
+            $decode(bytes)
+        }
+        fn apply(
+            &mut self,
+            commands: &[Self::Command],
+            handler: impl FnMut(&mut Self, u32, &[u8]) -> Result<(), PhysicsError>,
+        ) -> Result<(), PhysicsError> {
+            $run(self, commands, handler)
+        }
+    };
+}
+
+#[cfg(any(feature = "2d", feature = "3d"))]
+macro_rules! diff_api {
+    ($world:ty,$report:ty,$registry:ty,$core:ident,$compare:ident,$limits:ident,$registered:ident,$worlds:ident,$both:ident) => {
+        /// Finds the first divergence under default defensive limits.
+        pub fn $compare(a: &[u8], b: &[u8]) -> Result<Option<$report>, PhysicsError> {
+            $limits(a, b, RecordingLimits::default())
+        }
+        /// Compares recordings under explicit limits.
+        pub fn $limits(
+            a: &[u8],
+            b: &[u8],
+            limits: RecordingLimits,
+        ) -> Result<Option<$report>, PhysicsError> {
+            $registered(a, b, &Default::default(), limits)
+        }
+        /// Uses registered codecs when restoring divergent frames.
+        pub fn $registered(
+            a: &[u8],
+            b: &[u8],
+            registry: &$registry,
+            limits: RecordingLimits,
+        ) -> Result<Option<$report>, PhysicsError> {
+            $both(
+                a,
+                b,
+                &mut <$world>::new(),
+                &mut <$world>::new(),
+                registry,
+                limits,
+            )
+        }
+        /// Restores divergent frames into caller-provided worlds.
+        pub fn $worlds(
+            a: &[u8],
+            b: &[u8],
+            wa: &mut $world,
+            wb: &mut $world,
+            limits: RecordingLimits,
+        ) -> Result<Option<$report>, PhysicsError> {
+            $both(a, b, wa, wb, &Default::default(), limits)
+        }
+        /// Uses caller-provided worlds, codecs and defensive limits.
+        pub fn $both(
+            a: &[u8],
+            b: &[u8],
+            wa: &mut $world,
+            wb: &mut $world,
+            registry: &$registry,
+            limits: RecordingLimits,
+        ) -> Result<Option<$report>, PhysicsError> {
+            $core(a, b, wa, wb, registry, limits)
+        }
+    };
+}
+
 /// 2D offline recording, command-stream replay, and dual-peer diffing helpers.
 #[cfg(feature = "2d")]
 mod d2;
@@ -702,17 +738,17 @@ pub use d2::StreamingWorldRecorder2d;
 pub use d2::StreamingWorldRecorder2dF64;
 #[cfg(feature = "2d")]
 pub use d2::{
-    RecordedCommand2d, RecordingDiffReport2d, WorldRecorder2d, WorldReplayer2d, apply_commands_2d,
-    apply_commands_2d_with_custom, capture_step_profile_2d, decode_commands_2d, diff_recordings_2d,
-    diff_recordings_2d_with_limits, diff_recordings_2d_with_registry,
+    RecordedCommand2d, RecordingDiffReport2d, ReplayOptions2d, WorldRecorder2d, WorldReplayer2d,
+    apply_commands_2d, apply_commands_2d_with_custom, capture_step_profile_2d, decode_commands_2d,
+    diff_recordings_2d, diff_recordings_2d_with_limits, diff_recordings_2d_with_registry,
     diff_recordings_2d_with_worlds, diff_recordings_2d_with_worlds_and_registry,
     encode_commands_2d,
 };
 #[cfg(all(feature = "2d", feature = "f64-world"))]
 pub use d2::{
-    RecordedCommand2dF64, RecordingDiffReport2dF64, WorldRecorder2dF64, WorldReplayer2dF64,
-    apply_commands_2d_f64, apply_commands_2d_f64_with_custom, decode_commands_2d_f64,
-    diff_recordings_2d_f64, diff_recordings_2d_f64_with_limits,
+    RecordedCommand2dF64, RecordingDiffReport2dF64, ReplayOptions2dF64, WorldRecorder2dF64,
+    WorldReplayer2dF64, apply_commands_2d_f64, apply_commands_2d_f64_with_custom,
+    decode_commands_2d_f64, diff_recordings_2d_f64, diff_recordings_2d_f64_with_limits,
     diff_recordings_2d_f64_with_registry, diff_recordings_2d_f64_with_worlds,
     diff_recordings_2d_f64_with_worlds_and_registry, encode_commands_2d_f64,
 };
@@ -724,18 +760,18 @@ mod d3;
 pub use d3::StreamingWorldRecorder3dF64;
 #[cfg(feature = "3d")]
 pub use d3::{
-    RecordedCommand3d, RecordingDiffReport3d, WorldRecorder3d, WorldRecorder3dCore,
-    WorldReplayer3d, WorldReplayer3dCore, apply_commands_3d, apply_commands_3d_with_custom,
-    capture_step_profile_3d, decode_commands_3d, diff_recordings_3d,
+    RecordedCommand3d, RecordingDiffReport3d, ReplayOptions3d, WorldRecorder3d,
+    WorldRecorder3dCore, WorldReplayer3d, WorldReplayer3dCore, apply_commands_3d,
+    apply_commands_3d_with_custom, capture_step_profile_3d, decode_commands_3d, diff_recordings_3d,
     diff_recordings_3d_with_limits, diff_recordings_3d_with_registry,
     diff_recordings_3d_with_worlds, diff_recordings_3d_with_worlds_and_registry,
     encode_commands_3d,
 };
 #[cfg(all(feature = "3d", feature = "f64-world"))]
 pub use d3::{
-    RecordedCommand3dF64, RecordingDiffReport3dF64, WorldRecorder3dF64, WorldReplayer3dF64,
-    apply_commands_3d_f64, apply_commands_3d_f64_with_custom, decode_commands_3d_f64,
-    diff_recordings_3d_f64, diff_recordings_3d_f64_with_limits,
+    RecordedCommand3dF64, RecordingDiffReport3dF64, ReplayOptions3dF64, WorldRecorder3dF64,
+    WorldReplayer3dF64, apply_commands_3d_f64, apply_commands_3d_f64_with_custom,
+    decode_commands_3d_f64, diff_recordings_3d_f64, diff_recordings_3d_f64_with_limits,
     diff_recordings_3d_f64_with_registry, diff_recordings_3d_f64_with_worlds,
     diff_recordings_3d_f64_with_worlds_and_registry, encode_commands_3d_f64,
 };

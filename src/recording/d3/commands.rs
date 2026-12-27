@@ -1,7 +1,7 @@
 use super::super::{
     MAX_COMMAND_BYTES_PER_FRAME, MAX_COMMANDS_PER_FRAME, MAX_CUSTOM_COMMAND_BYTES,
     MAX_SHAPES_PER_CREATE, check_command_bytes_limit, read_body_id, read_bool, read_joint_id,
-    write_body_id, write_bool, write_joint_id,
+    read_opt_f32, write_body_id, write_bool, write_joint_id, write_opt_f32,
 };
 use super::wire::{
     is_f64_pos3, read_body_desc_3d, read_joint_desc_3d, read_pos3, read_quat, read_shape_desc_3d,
@@ -148,6 +148,15 @@ pub enum RecordedCommand3d<P = Vec3> {
         /// Target joint handle.
         joint_id: JointId,
     },
+    /// Update the thresholds on a live joint without discarding cached impulses.
+    SetJointBreakLimits {
+        /// Target joint handle.
+        joint_id: JointId,
+        /// Maximum reaction force in Newtons.
+        force: Option<f32>,
+        /// Maximum reaction torque in newton metres.
+        torque: Option<f32>,
+    },
     /// Opaque host-defined deterministic command payload dispatched via custom handler.
     Custom {
         /// Application-defined command tag.
@@ -155,6 +164,93 @@ pub enum RecordedCommand3d<P = Vec3> {
         /// Opaque deterministic byte payload.
         payload: Vec<u8>,
     },
+}
+
+// ShapeDesc3d does not implement PartialEq. Compare geometry and all descriptor
+// fields directly so equality does not allocate or depend on successful encoding.
+fn shape_eq(a: &ShapeDesc3d, b: &ShapeDesc3d) -> bool {
+    use alloc::sync::Arc;
+    use baryx_3d::Shape3d::*;
+    fn geometry(a: &baryx_3d::Shape3d, b: &baryx_3d::Shape3d) -> bool {
+        match (a, b) {
+            (Sphere(a), Sphere(b)) => a == b,
+            (Box(a), Box(b)) => a == b,
+            (Capsule(a), Capsule(b)) => a == b,
+            (Cylinder(a), Cylinder(b)) => a == b,
+            (TaperedCapsule(a), TaperedCapsule(b)) => a == b,
+            (TaperedCylinder(a), TaperedCylinder(b)) => a == b,
+            (HalfSpace(a), HalfSpace(b)) => a == b,
+            (Empty(a), Empty(b)) => a == b,
+            (ConvexHull(a), ConvexHull(b)) => {
+                Arc::ptr_eq(a, b)
+                    || (a.radius() == b.radius()
+                        && a.vertices() == b.vertices()
+                        && a.faces().len() == b.faces().len()
+                        && (0..a.faces().len())
+                            .all(|i| a.face_vertex_indices(i).eq(b.face_vertex_indices(i))))
+            }
+            (Scaled(a), Scaled(b)) => a.scale() == b.scale() && geometry(a.shape(), b.shape()),
+            (OffsetCenterOfMass(a), OffsetCenterOfMass(b)) => {
+                a.offset() == b.offset() && geometry(a.inner(), b.inner())
+            }
+            // Terrain assets have no command encoding and are shared by identity.
+            (TriMesh(a), TriMesh(b)) => Arc::ptr_eq(a, b),
+            (HeightField(a), HeightField(b)) => Arc::ptr_eq(a, b),
+            (Voxels(a), Voxels(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+    geometry(&a.shape, &b.shape)
+        && a.material_id == b.material_id
+        && a.local_transform == b.local_transform
+        && a.twist_resistance == b.twist_resistance
+        && a.density == b.density
+        && a.friction == b.friction
+        && a.restitution == b.restitution
+        && a.friction_combine_rule == b.friction_combine_rule
+        && a.restitution_combine_rule == b.restitution_combine_rule
+        && a.rolling_resistance == b.rolling_resistance
+        && a.tangent_speed == b.tangent_speed
+        && a.filter == b.filter
+        && a.is_sensor == b.is_sensor
+        && a.enable_hit_events == b.enable_hit_events
+        && a.user_data == b.user_data
+}
+impl<P: PartialEq> PartialEq for RecordedCommand3d<P> {
+    fn eq(&self, other: &Self) -> bool {
+        use RecordedCommand3d::*;
+        // Match each ordinary variant by field name. The compiler checks that no
+        // field was omitted when a command gains another parameter.
+        macro_rules! compare {
+            ($($variant:ident { $($field:ident : $rhs:ident),+ }),+ $(,)?)=>{
+                match (self,other) {
+                    (CreateBody {desc,shapes},CreateBody{desc:other_desc,shapes:other_shapes})=>
+                        desc==other_desc && shapes.len()==other_shapes.len() && shapes.iter().zip(other_shapes).all(|(a,b)|shape_eq(a,b)),
+                    (AttachShape{body_id,shape},AttachShape{body_id:id,shape:other_shape})=>body_id==id && shape_eq(shape,other_shape),
+                    $(( $variant { $($field),+ }, $variant { $($field:$rhs),+ })=> $($field==$rhs)&&+,)+
+                    _=>false,
+                }
+            };
+        }
+        compare! {
+            DestroyBody {body_id: id},
+            SetTransform {body_id: id, position: p, rotation: q},
+            SetKinematicTarget {body_id: id, position: p, rotation: q},
+            SetVelocity {body_id: id, linear: v, angular: w},
+            SetSleeping {body_id: id, sleeping: flag},
+            WakeBody {body_id: id},
+            ApplyForce {body_id: id, force: f},
+            ApplyForceAtPoint {body_id: id, force: f, point: p},
+            ApplyImpulse {body_id: id, impulse: v},
+            ApplyImpulseAtPoint {body_id: id, impulse: v, point: p},
+            ApplyTorque {body_id: id, torque: t},
+            ApplyAngularImpulse {body_id: id, impulse: v},
+            CreateJoint {desc: d},
+            DestroyJoint {joint_id: id},
+            SetJointBreakLimits {joint_id: id, force: f, torque: t},
+            Custom {tag: t, payload: bytes},
+        }
+    }
 }
 
 /// Hybrid double-precision (`DVec3`) 3D recorded command alias.
@@ -283,6 +379,16 @@ pub(super) fn encode_commands_3d_core<P: WorldPos3>(
                     w.u8(15)?;
                     write_joint_id(&mut w, *joint_id)?;
                 }
+                RecordedCommand3d::SetJointBreakLimits {
+                    joint_id,
+                    force,
+                    torque,
+                } => {
+                    w.u8(17)?;
+                    write_joint_id(&mut w, *joint_id)?;
+                    write_opt_f32(&mut w, *force)?;
+                    write_opt_f32(&mut w, *torque)?;
+                }
                 RecordedCommand3d::Custom { tag, payload } => {
                     if payload.len() > MAX_CUSTOM_COMMAND_BYTES {
                         return Err(PhysicsError::CapacityExceeded);
@@ -400,6 +506,11 @@ pub(super) fn decode_commands_3d_core<P: WorldPos3>(
             },
             15 => RecordedCommand3d::DestroyJoint {
                 joint_id: read_joint_id(&mut r)?,
+            },
+            17 => RecordedCommand3d::SetJointBreakLimits {
+                joint_id: read_joint_id(&mut r)?,
+                force: read_opt_f32(&mut r)?,
+                torque: read_opt_f32(&mut r)?,
             },
             16 => {
                 let tag = r.u32()?;
@@ -626,6 +737,13 @@ pub(super) fn run_commands_3d_core<P: WorldPos3>(
             }
             RecordedCommand3d::DestroyJoint { joint_id } => {
                 world.destroy_joint(*joint_id)?;
+            }
+            RecordedCommand3d::SetJointBreakLimits {
+                joint_id,
+                force,
+                torque,
+            } => {
+                world.set_joint_break_thresholds(*joint_id, *force, *torque)?;
             }
             RecordedCommand3d::Custom { tag, payload } => {
                 custom_handler(world, *tag, payload)?;

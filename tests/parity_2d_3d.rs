@@ -931,7 +931,10 @@ fn delta_2d_frame_matches_wire_rotation_and_streaming_f64_commands_and_limits() 
     let mut wire = Vec::new();
     let frame = enc.encode_delta(&w2, &mut wire).unwrap();
     let decoded = decode_delta_2d(&wire, DeltaLimits::default()).unwrap();
-    assert_eq!(frame, decoded);
+    assert_eq!(frame, &decoded);
+    let mut reference = Vec::new();
+    baryx::delta::encode_delta_2d(frame, &mut reference).unwrap();
+    assert_eq!(wire, reference);
 
     // C-P2-3: capture_live_frame_2d_relative guards non-finite origin cleanly.
     let live = capture_live_frame_2d_relative(&w2, DVec2::new(f64::NAN, 0.0), "nan-origin", DT);
