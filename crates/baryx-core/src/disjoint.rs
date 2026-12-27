@@ -1700,37 +1700,101 @@ pub(crate) mod resident {
         }
     }
 }
+#[cfg(feature = "std")]
+static NEXT_COUNTING_THREAD_TAG: AtomicUsize = AtomicUsize::new(1);
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    static COUNTING_THREAD_TAG: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "std")]
+#[inline]
+fn counting_thread_tag() -> usize {
+    COUNTING_THREAD_TAG
+        .try_with(|cell| {
+            let tag = cell.get();
+            if tag != 0 {
+                tag
+            } else {
+                let next = NEXT_COUNTING_THREAD_TAG.fetch_add(1, Ordering::Relaxed);
+                cell.set(next);
+                next
+            }
+        })
+        .unwrap_or(0)
+}
+
 /// Optional process-wide allocation counter for auditing disjoint worker stages.
 /// Only takes effect when explicitly installed as the host global allocator.
 #[cfg(feature = "std")]
 #[derive(Default)]
 pub struct CountingSystem {
+    first_thread: AtomicUsize,
     allocations: AtomicUsize,
     reallocations: AtomicUsize,
+    worker_allocations: AtomicUsize,
+    worker_reallocations: AtomicUsize,
 }
 #[cfg(feature = "std")]
 impl CountingSystem {
     /// Create an allocator backed by the native system allocator.
     pub const fn new() -> Self {
         Self {
+            first_thread: AtomicUsize::new(0),
             allocations: AtomicUsize::new(0),
             reallocations: AtomicUsize::new(0),
+            worker_allocations: AtomicUsize::new(0),
+            worker_reallocations: AtomicUsize::new(0),
         }
     }
-    /// Cumulative (alloc, realloc) calls across all workers.
+
+    #[inline]
+    fn first_thread_tag(&self, current: usize) -> usize {
+        let first = self.first_thread.load(Ordering::Relaxed);
+        if first != 0 || current == 0 {
+            return first;
+        }
+        match self
+            .first_thread
+            .compare_exchange(0, current, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => current,
+            Err(existing) => existing,
+        }
+    }
+
+    /// Cumulative (alloc, realloc) calls across the calling thread and all worker threads,
+    /// excluding concurrent harness bookkeeping on the process main thread when called from
+    /// a spawned test thread.
     pub fn counts(&self) -> (usize, usize) {
-        (
-            self.allocations.load(Ordering::SeqCst),
-            self.reallocations.load(Ordering::SeqCst),
-        )
+        let first = self.first_thread.load(Ordering::Acquire);
+        let tag = counting_thread_tag();
+        if first != 0 && tag != first {
+            (
+                self.worker_allocations.load(Ordering::SeqCst),
+                self.worker_reallocations.load(Ordering::SeqCst),
+            )
+        } else {
+            (
+                self.allocations.load(Ordering::SeqCst),
+                self.reallocations.load(Ordering::SeqCst),
+            )
+        }
     }
 }
 #[cfg(feature = "std")]
 // SAFETY: Every allocation and deallocation uses System, with the original
-// pointer, layout and size. Atomic counters cannot allocate or unwind.
+// pointer, layout and size. Atomic counters and const-initialized Copy TLS
+// cannot allocate or unwind.
 unsafe impl std::alloc::GlobalAlloc for CountingSystem {
     unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        let tag = counting_thread_tag();
+        let first = self.first_thread_tag(tag);
         self.allocations.fetch_add(1, Ordering::Relaxed);
+        if first != 0 && tag != first {
+            self.worker_allocations.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: Forward the caller's valid layout unchanged.
         unsafe { std::alloc::System.alloc(l) }
     }
@@ -1739,7 +1803,12 @@ unsafe impl std::alloc::GlobalAlloc for CountingSystem {
         unsafe { std::alloc::System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
+        let tag = counting_thread_tag();
+        let first = self.first_thread_tag(tag);
         self.reallocations.fetch_add(1, Ordering::Relaxed);
+        if first != 0 && tag != first {
+            self.worker_reallocations.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: Preserve the allocation's provenance, layout and requested size.
         unsafe { std::alloc::System.realloc(p, l, n) }
     }
@@ -2536,5 +2605,68 @@ mod tests {
         for (i, st) in dynamic.iter().enumerate() {
             assert_eq!(st.pose_sentinel, 0xDEAD_BEEF_0000_0000 | (i as u64));
         }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn counting_system_isolates_first_thread_from_spawned_workers() {
+        use std::alloc::{GlobalAlloc, Layout};
+
+        let counter = CountingSystem::new();
+        let layout = Layout::from_size_align(16, 8).unwrap();
+
+        // First allocation claims this thread as the harness/main thread.
+        // SAFETY: Valid non-zero layout allocated and immediately freed via `counter`.
+        unsafe {
+            let ptr = counter.alloc(layout);
+            assert!(!ptr.is_null());
+            let ptr = counter.realloc(ptr, layout, 32);
+            assert!(!ptr.is_null());
+            counter.dealloc(ptr, Layout::from_size_align(32, 8).unwrap());
+        }
+        assert_eq!(counter.counts(), (1, 1));
+
+        std::thread::scope(|scope| {
+            let child = scope.spawn(|| {
+                // Spawned test thread sees zero prior harness allocations.
+                assert_eq!(counter.counts(), (0, 0));
+
+                // Allocations on the test thread itself are counted.
+                // SAFETY: Valid non-zero layout allocated and immediately freed via `counter`.
+                unsafe {
+                    let ptr = counter.alloc(layout);
+                    assert!(!ptr.is_null());
+                    counter.dealloc(ptr, layout);
+                }
+                assert_eq!(counter.counts(), (1, 0));
+
+                // Allocations on nested worker threads are also counted.
+                std::thread::scope(|inner| {
+                    inner.spawn(|| {
+                        // SAFETY: Valid non-zero layout allocated and freed via `counter`.
+                        unsafe {
+                            let ptr = counter.alloc(layout);
+                            assert!(!ptr.is_null());
+                            let ptr = counter.realloc(ptr, layout, 32);
+                            assert!(!ptr.is_null());
+                            counter.dealloc(ptr, Layout::from_size_align(32, 8).unwrap());
+                        }
+                    });
+                });
+                assert_eq!(counter.counts(), (2, 1));
+            });
+
+            // Concurrent allocations on the first/harness thread must not pollute the child.
+            // SAFETY: Valid non-zero layout allocated and immediately freed via `counter`.
+            unsafe {
+                let ptr = counter.alloc(layout);
+                assert!(!ptr.is_null());
+                counter.dealloc(ptr, layout);
+            }
+            child.join().unwrap();
+        });
+
+        // Calling counts() from the first thread still reports all process allocations.
+        assert_eq!(counter.counts(), (4, 2));
     }
 }

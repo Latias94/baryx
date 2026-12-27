@@ -10,6 +10,7 @@
 mod serde_contract;
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use verim::simd::SimdMode;
@@ -20,13 +21,80 @@ use verim::{
     ln_slice, parity_digest, powf_slice, quant, sin_cos_slice, sqrt_slice, sum_f32, sum_sq_f32,
 };
 
-struct CountingSystem(AtomicUsize);
+static NEXT_THREAD_TAG: AtomicUsize = AtomicUsize::new(1);
+
+std::thread_local! {
+    static THREAD_TAG: Cell<usize> = const { Cell::new(0) };
+}
+
+#[inline]
+fn thread_tag() -> usize {
+    THREAD_TAG
+        .try_with(|cell| {
+            let tag = cell.get();
+            if tag != 0 {
+                tag
+            } else {
+                let next = NEXT_THREAD_TAG.fetch_add(1, Ordering::Relaxed);
+                cell.set(next);
+                next
+            }
+        })
+        .unwrap_or(0)
+}
+
+struct CountingSystem {
+    first_thread: AtomicUsize,
+    total_bytes: AtomicUsize,
+    worker_bytes: AtomicUsize,
+}
+
+impl CountingSystem {
+    const fn new() -> Self {
+        Self {
+            first_thread: AtomicUsize::new(0),
+            total_bytes: AtomicUsize::new(0),
+            worker_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn first_thread_tag(&self, current: usize) -> usize {
+        let first = self.first_thread.load(Ordering::Relaxed);
+        if first != 0 || current == 0 {
+            return first;
+        }
+        match self
+            .first_thread
+            .compare_exchange(0, current, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => current,
+            Err(existing) => existing,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        let first = self.first_thread.load(Ordering::Acquire);
+        let tag = thread_tag();
+        if first != 0 && tag != first {
+            self.worker_bytes.load(Ordering::SeqCst)
+        } else {
+            self.total_bytes.load(Ordering::SeqCst)
+        }
+    }
+}
 
 // SAFETY: All memory operations delegate to System with the original arguments. Updating the
-// counter performs no allocations or unwinding.
+// atomic counters and const-initialized Copy TLS performs no allocations or unwinding.
 unsafe impl GlobalAlloc for CountingSystem {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        self.0.fetch_add(layout.size(), Ordering::Relaxed);
+        let tag = thread_tag();
+        let first = self.first_thread_tag(tag);
+        self.total_bytes.fetch_add(layout.size(), Ordering::Relaxed);
+        if first != 0 && tag != first {
+            self.worker_bytes
+                .fetch_add(layout.size(), Ordering::Relaxed);
+        }
         // SAFETY: The caller guarantees a valid allocation layout.
         unsafe { System.alloc(layout) }
     }
@@ -37,18 +105,23 @@ unsafe impl GlobalAlloc for CountingSystem {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        self.0.fetch_add(new_size, Ordering::Relaxed);
+        let tag = thread_tag();
+        let first = self.first_thread_tag(tag);
+        self.total_bytes.fetch_add(new_size, Ordering::Relaxed);
+        if first != 0 && tag != first {
+            self.worker_bytes.fetch_add(new_size, Ordering::Relaxed);
+        }
         // SAFETY: The caller guarantees the original System allocation and valid new size.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
 
 #[global_allocator]
-static ALLOCATOR: CountingSystem = CountingSystem(AtomicUsize::new(0));
+static ALLOCATOR: CountingSystem = CountingSystem::new();
 
 #[test]
 fn full_feature_api_allocates_zero_bytes() {
-    let before = ALLOCATOR.0.load(Ordering::Relaxed);
+    let before = ALLOCATOR.bytes();
     #[cfg(feature = "serde")]
     serde_contract::check();
     for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
@@ -93,7 +166,7 @@ fn full_feature_api_allocates_zero_bytes() {
         )));
         black_box(quant::quantize_u16(black_box(-1.0e-20), -1.0, 1.0));
     }
-    let after = ALLOCATOR.0.load(Ordering::Relaxed);
+    let after = ALLOCATOR.bytes();
 
     assert_eq!(
         after.wrapping_sub(before),
