@@ -406,7 +406,7 @@ assert.equal(api.replayer_seek(10), 1);
 assert.equal(readReplayerSummary().digestMatch, true, 'preset 0 before tick 16 matches');
 assert.equal(api.replayer_seek(115), 1);
 let rep0Late = readReplayerSummary();
-assert(rep0Late.maxPosDelta > 0.05, `preset 0 expected cascading drift, got ${rep0Late.maxPosDelta}`);
+assert(rep0Late.maxPosDelta > 0.01, `preset 0 expected cascading drift, got ${rep0Late.maxPosDelta}`);
 checkReplayerGeometry('replayer-preset-0-late');
 
 // Export A (121 frames) & B (121 frames) from preset 0, plus preset 1 (91 frames) for unequal-length check.

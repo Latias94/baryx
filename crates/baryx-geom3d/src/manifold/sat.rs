@@ -1,7 +1,7 @@
 use super::{
     capsule::closest_segments,
     poly::{AXES, Core, Edge, Poly},
-    types::{FeatureId3d, Manifold3d, ManifoldPoint3d, PARALLEL_EDGE_SIN_SQ},
+    types::{FeatureId3d, Manifold3d, ManifoldPoint3d, PARALLEL_EDGE_SIN_SQ, edge_axis_bias},
 };
 use crate::{
     Box3d,
@@ -576,6 +576,8 @@ pub(super) fn collide_boxes_3d(
         extra_margin: 0.0,
     };
     let mut edge = None;
+    let edge_bias = edge_axis_bias(a.half_extents.length(), b.half_extents.length());
+    let strong_edge_threshold = min_f32(best + edge_bias, limit);
     let mut highest = min_f32(best + 1e-5, limit);
     let q_norm_sq = |q: Quat| q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
     let unit_quats =
@@ -683,14 +685,14 @@ pub(super) fn collide_boxes_3d(
             }
             if gap > highest {
                 highest = gap;
-                edge = Some((i, j));
+                edge = Some((i, j, gap));
             }
         }
     }
-    if let Some((i, j)) = edge {
+    let emit_edge = |i: usize, j: usize| -> Option<Manifold3d> {
         let mut n = unit(wide(ta.q.rotate(AXES[i])).cross(wide(tb.q.rotate(AXES[j]))));
         if n == Vec3::ZERO {
-            return Manifold3d::default();
+            return Some(Manifold3d::default());
         }
         if n.dot(delta) < 0. {
             n = -n;
@@ -708,8 +710,15 @@ pub(super) fn collide_boxes_3d(
                 FeatureId3d::new(3, ea as u8, eb as u8, false),
                 limit,
             );
-            return patch;
+            return Some(patch);
         }
+        None
+    };
+    if let Some((i, j, edge_gap)) = edge
+        && edge_gap > strong_edge_threshold
+        && let Some(patch) = emit_edge(i, j)
+    {
+        return patch;
     }
     let patch = if face < 6 {
         box_face(a, ta, b, face, limit, t_vec, r_mat)
@@ -724,9 +733,16 @@ pub(super) fn collide_boxes_3d(
             r_mat.transpose(),
         )
     };
-    // Degenerate clips and speculative corner distances retain the full
-    // segment oracle instead of manufacturing a face contact.
+    // Degenerate clips and speculative corner distances retain the edge witness
+    // (when an edge axis beat the face axis) or the full segment oracle instead
+    // of manufacturing a bogus face contact.
     let Some((mut patch, incident)) = patch else {
+        if let Some((i, j, _)) = edge
+            && let Some(patch) = emit_edge(i, j)
+            && patch.point_count != 0
+        {
+            return patch;
+        }
         return polys(pa, pb, limit);
     };
     if face < 6 {
@@ -789,30 +805,48 @@ pub(super) fn poly_sat<'a, const N: usize>(
     } else {
         max_f32(fa.gap, fb.gap)
     };
-    if let Some(edge) = edge_axis(a, b, min_f32(gap + 1.0e-5, max_gap)) {
-        if edge.gap > max_gap {
-            return Manifold3d::default();
-        }
-        if !one_sided_tri.is_some_and(|tri_n| edge.n.dot(tri_n) > 0.25) {
-            let (x, y) = closest_segments(edge.a.line, edge.b.line);
-            let n = edge.n;
-            let mut m = Manifold3d::with_normal(n);
-            m.add(
-                a.tf,
-                b.tf,
-                x + n * a.margin(),
-                y - n * b.margin(),
-                FeatureId3d::new(3, edge.a.id as u8, edge.b.id as u8, false),
-                limit,
-            );
-            return m;
-        }
+    let edge_bias = edge_axis_bias(a.ball().1, b.ball().1);
+    let strong_edge_threshold = min_f32(gap + edge_bias, max_gap);
+    let edge_cand = edge_axis(a, b, min_f32(gap + 1.0e-5, max_gap));
+    if let Some(edge) = edge_cand
+        && edge.gap > max_gap
+    {
+        return Manifold3d::default();
+    }
+    let emit_edge = |edge: EdgeAxis| -> Manifold3d {
+        let (x, y) = closest_segments(edge.a.line, edge.b.line);
+        let n = edge.n;
+        let mut m = Manifold3d::with_normal(n);
+        m.add(
+            a.tf,
+            b.tf,
+            x + n * a.margin(),
+            y - n * b.margin(),
+            FeatureId3d::new(3, edge.a.id as u8, edge.b.id as u8, false),
+            limit,
+        );
+        m
+    };
+    if let Some(edge) = edge_cand
+        && edge.gap > strong_edge_threshold
+        && !one_sided_tri.is_some_and(|tri_n| edge.n.dot(tri_n) > 0.25)
+    {
+        return emit_edge(edge);
     }
     let mut patch = if use_fb {
         clip_faces::<N>(b, a, fb, limit).flip()
     } else {
         clip_faces::<N>(a, b, fa, limit)
     };
+    if patch.point_count == 0
+        && let Some(edge) = edge_cand
+        && !one_sided_tri.is_some_and(|tri_n| edge.n.dot(tri_n) > 0.25)
+    {
+        let m = emit_edge(edge);
+        if m.point_count != 0 {
+            return m;
+        }
+    }
     if patch.point_count == 0 && gap <= 0.0 {
         // Arc straddles can round to zero. A failed clip needs an independent
         // separating-axis check before projecting a witness onto a face.

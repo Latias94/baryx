@@ -526,10 +526,12 @@ impl World2d {
             self.visit_bvh_nodes(|n| {
                 for i in 0..4 {
                     if n.child_id[i] != EMPTY_SLOT {
-                        let b = Aabb2::new(
-                            Vec2::new(n.min_x[i], n.min_y[i]) - bvh_offset,
-                            Vec2::new(n.max_x[i], n.max_y[i]) - bvh_offset,
-                        );
+                        let min = Vec2::new(n.min_x[i], n.min_y[i]);
+                        let max = Vec2::new(n.max_x[i], n.max_y[i]);
+                        if !min.is_finite() || !max.is_finite() || min.x > max.x || min.y > max.y {
+                            continue;
+                        }
+                        let b = Aabb2::new(min - bvh_offset, max - bvh_offset);
                         if aabb_in_bounds(clip, b) {
                             draw_bounds(b, TREE, sink);
                         }

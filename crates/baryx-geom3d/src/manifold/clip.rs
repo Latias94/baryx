@@ -507,6 +507,7 @@ mod tests {
         assert_eq!(a.count, FACE_SAMPLES);
         for mode in [
             SimdMode::Wide4,
+            SimdMode::Auto,
             #[cfg(target_arch = "x86_64")]
             SimdMode::Avx2,
         ] {

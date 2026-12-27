@@ -466,8 +466,11 @@ impl Space {
                     ..Default::default()
                 },
                 1 => {
-                    let steer =
-                        clamp_f32(-(0.22 * pose.p.x + 0.90 * fwd.x + 0.25 * ang_v.y), -0.45, 0.45);
+                    let steer = clamp_f32(
+                        -(0.22 * pose.p.x + 0.90 * fwd.x + 0.25 * ang_v.y),
+                        -0.45,
+                        0.45,
+                    );
                     let throttle = if lin_v.z < 5.2 { 0.48 } else { 0.0 };
                     VehicleInput {
                         throttle,
@@ -477,8 +480,11 @@ impl Space {
                     }
                 }
                 3 => {
-                    let steer =
-                        clamp_f32(-(0.22 * pose.p.x - 0.90 * fwd.x - 0.25 * ang_v.y), -0.45, 0.45);
+                    let steer = clamp_f32(
+                        -(0.22 * pose.p.x - 0.90 * fwd.x - 0.25 * ang_v.y),
+                        -0.45,
+                        0.45,
+                    );
                     let throttle = if lin_v.z > -5.2 { 0.48 } else { 0.0 };
                     VehicleInput {
                         throttle,
@@ -734,7 +740,12 @@ fn build_stress_citadel(world: &mut World3d) -> Res {
                     1 => Shape3d::Cylinder(Cylinder3d::try_new(0.38, 0.34)?),
                     _ => Shape3d::Sphere(Sphere3d::try_new(0.38)?),
                 };
-                attach(world, BodyDesc3d::dynamic_at(Vec3::new(x, y, z)), shape, 1.0)?;
+                attach(
+                    world,
+                    BodyDesc3d::dynamic_at(Vec3::new(x, y, z)),
+                    shape,
+                    1.0,
+                )?;
                 placed += 1;
             }
         }
@@ -813,8 +824,7 @@ impl AreasDemo {
         for i in 0..10usize {
             let ang = i as f32 * (std::f32::consts::TAU / 10.0);
             let (s, c) = sin_cos(ang);
-            let pos = Self::ZERO_G_CENTER
-                + Vec3::new(c * 1.45, (i as f32 - 4.5) * 0.32, s * 1.45);
+            let pos = Self::ZERO_G_CENTER + Vec3::new(c * 1.45, (i as f32 - 4.5) * 0.32, s * 1.45);
             let mut desc = BodyDesc3d::dynamic_at(pos);
             desc.angular_velocity = Vec3::new(0.5, 0.8, -0.4);
             let shape = match i % 3 {
@@ -1035,7 +1045,11 @@ impl TrackedDemo {
                 };
                 // Gentle differential track steer keeps the tank aligned down the ramp lane.
                 let steer = if self.dir > 0 {
-                    clamp_f32(-(0.18 * pose.p.x + 0.75 * fwd.x + 0.20 * ang_v.y), -0.35, 0.35)
+                    clamp_f32(
+                        -(0.18 * pose.p.x + 0.75 * fwd.x + 0.20 * ang_v.y),
+                        -0.35,
+                        0.35,
+                    )
                 } else {
                     clamp_f32(0.18 * pose.p.x - 0.75 * fwd.x - 0.20 * ang_v.y, -0.35, 0.35)
                 };

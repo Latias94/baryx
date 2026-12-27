@@ -259,7 +259,11 @@ fn interact_inner(d: &mut Demo, x: f32, y: f32, dig: bool) -> Res {
                 };
                 s.launch(hit, dir, d.tick)
             } else {
-                s.launch(Vec3::new(target.x, max_f32(target.y, 0.6), target.z), dir, d.tick)
+                s.launch(
+                    Vec3::new(target.x, max_f32(target.y, 0.6), target.z),
+                    dir,
+                    d.tick,
+                )
             }
         }
     }
@@ -660,7 +664,8 @@ mod tests {
         let saved = digest(s);
         s.capture();
         let run = |s: &mut Space| {
-            s.launch(Vec3::Y, Vec3::new(0., -0.5, -0.866), tick).unwrap();
+            s.launch(Vec3::Y, Vec3::new(0., -0.5, -0.866), tick)
+                .unwrap();
             let mut events = Vec::new();
             for t in tick..tick + steps {
                 s.step(t).unwrap();
@@ -861,7 +866,9 @@ mod tests {
         assert!(max_y > 7.5, "9-row pyramid collapsed: max_y={max_y}");
 
         // Launch cannonball and verify impact + finite state.
-        space.launch(Vec3::new(0.0, 3.0, 0.0), -Vec3::Z, 240).unwrap();
+        space
+            .launch(Vec3::new(0.0, 3.0, 0.0), -Vec3::Z, 240)
+            .unwrap();
         for t in 240..420 {
             space.step(t).unwrap();
         }
@@ -1087,7 +1094,9 @@ mod tests {
         space.world.capture_snapshot(&mut space.snapshot);
         let run_launch = |space: &mut Space| -> (Vec3, [u8; 32]) {
             let before = space.world.body_count();
-            space.launch(Vec3::new(0.0, 2.3, 0.0), -Vec3::Z, 30).unwrap();
+            space
+                .launch(Vec3::new(0.0, 2.3, 0.0), -Vec3::Z, 30)
+                .unwrap();
             assert_eq!(space.world.body_count(), before + 1);
             let mut ball_id = None;
             space.world.visit_bodies(|id, _| {
@@ -1569,9 +1578,28 @@ mod tests {
     fn playground_scene_14_stress_citadel_blasts_waves_and_replays() {
         let mut s = Space::new(14).unwrap();
         assert_eq!(s.world.body_count(), 181, "expected 180 dynamic + 1 floor");
+        let tower_bodies: Vec<baryx_3d::BodyId> = dynamics(&s)[96..144].to_vec();
         for t in 0..60 {
             s.step(t).unwrap();
             assert_all_3d_finite(&s);
+        }
+        // All four 12-tier alternating 45-degree corner watchtowers must settle cleanly without
+        // interpenetration (each tier height is 0.60 m).
+        for corner in 0..4usize {
+            let ys: Vec<f32> = tower_bodies[corner * 12..(corner + 1) * 12]
+                .iter()
+                .map(|&id| s.world.body_transform(id).unwrap().p.y)
+                .collect();
+            let min_dy = ys
+                .windows(2)
+                .map(|w| w[1] - w[0])
+                .fold(f32::INFINITY, verim::math::min_f32);
+            assert!(
+                min_dy >= 0.585 && ys[11] >= 6.85,
+                "watchtower {corner} sagged/interpenetrated: top={:.4} min_dy={:.4}",
+                ys[11],
+                min_dy
+            );
         }
         s.capture();
         let saved = s.world.state_digest(DigestMode::ExactInternal).unwrap();
@@ -1653,7 +1681,12 @@ mod tests {
             s.step(t).unwrap();
             assert_all_3d_finite(&s);
             let mut pts = [Vec3::ZERO; baryx_3d::MAX_CABLE_NODES];
-            let count = s.cable.as_ref().unwrap().handle.nodes_world(&s.world, &mut pts);
+            let count = s
+                .cable
+                .as_ref()
+                .unwrap()
+                .handle
+                .nodes_world(&s.world, &mut pts);
             max_nodes = max_nodes.max(count);
         }
         let displaced = crates
@@ -1698,7 +1731,10 @@ mod tests {
             s.step(t).unwrap();
             let pose = s.world.body_transform(chassis).unwrap();
             assert!(pose.p.is_finite() && pose.q.is_finite());
-            assert!(pose.q.rotate(Vec3::Y).y > 0.7, "tracked flipped at tick {t}");
+            assert!(
+                pose.q.rotate(Vec3::Y).y > 0.7,
+                "tracked flipped at tick {t}"
+            );
             max_y = max_f32(max_y, pose.p.y);
         }
         assert!(

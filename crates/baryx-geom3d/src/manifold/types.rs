@@ -7,6 +7,17 @@ use baryx_foundation::math::{Transform3, Vec3, abs_f32, max_f32, min_f32};
 pub(super) const CONTACT_DEDUP_SQ: f32 = 1.0e-6;
 /// Penetration tolerance for deepest-point override during 4-point quad reduction (`5.0 mm`).
 pub(super) const LINEAR_SLOP: f32 = MIN_SHAPE_THICKNESS_3D;
+/// Scale-aware face-vs-edge SAT preference bias (`5.0 mm` for standard bodies, scaled down for
+/// miniature shapes, floored at `1e-5`). Prevents near-parallel cross-edge axes on tilted rotated
+/// stacks from hijacking 4-point face manifolds into unstable 1-point edge-edge contacts while
+/// keeping exact separation rejection (`> limit`) unbiased.
+#[inline]
+pub(super) fn edge_axis_bias(radius_a: f32, radius_b: f32) -> f32 {
+    max_f32(
+        1.0e-5,
+        min_f32(LINEAR_SLOP, 0.1 * min_f32(radius_a, radius_b)),
+    )
+}
 /// Squared sine tolerance for parallel edges (`0.005^2`, Box3D `B3_PARALLEL_EDGE_TOL`).
 pub(super) const PARALLEL_EDGE_SIN_SQ: f32 = 2.5e-5;
 /// Tilt threshold (`tan^2(5 deg)`) for aligning cylinder cap octagons toward tilt (Jolt).

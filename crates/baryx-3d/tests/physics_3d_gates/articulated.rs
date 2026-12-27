@@ -144,6 +144,7 @@ fn tree_replay_width_and_worker_parity() {
         let pool = ResidentThreadPool::new(n);
         for mode in [
             SimdMode::Wide4,
+            SimdMode::Auto,
             #[cfg(target_arch = "x86_64")]
             SimdMode::Avx2,
         ] {

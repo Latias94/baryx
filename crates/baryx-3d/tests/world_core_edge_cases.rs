@@ -532,6 +532,7 @@ fn simd_and_workers_preserve_sweeps_and_sensor_order() {
     let reference = run(SimdMode::Scalar4, &InlineScheduler);
     for mode in [
         SimdMode::Wide4,
+        SimdMode::Auto,
         #[cfg(target_arch = "x86_64")]
         SimdMode::Avx2,
     ] {

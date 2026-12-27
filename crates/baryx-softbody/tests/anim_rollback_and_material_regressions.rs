@@ -180,6 +180,7 @@ fn live_head_rotation_and_rollback_across_backends() {
         let scalar = animated_trace(SimdMode::Scalar4, k);
         for m in [
             SimdMode::Wide4,
+            SimdMode::Auto,
             #[cfg(target_arch = "x86_64")]
             SimdMode::Avx2,
         ] {
@@ -710,6 +711,7 @@ fn compressed_tet_recovery_matches_wide_parallel_scatter() {
     let pool = ResidentThreadPool::new(3);
     for mode in [
         SimdMode::Wide4,
+        SimdMode::Auto,
         #[cfg(target_arch = "x86_64")]
         SimdMode::Avx2,
     ] {

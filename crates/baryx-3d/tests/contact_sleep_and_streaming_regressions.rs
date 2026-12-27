@@ -293,6 +293,7 @@ fn spin_at_patch_center_matches_across_simd_and_workers() {
     let reference = run(SimdMode::Scalar4, &InlineScheduler);
     for mode in [
         SimdMode::Wide4,
+        SimdMode::Auto,
         #[cfg(target_arch = "x86_64")]
         SimdMode::Avx2,
     ] {
@@ -763,4 +764,131 @@ fn overflow_in_a_surface_field_rejects_the_whole_step() {
     );
     assert_eq!(result, Err(PhysicsError::NonFinite));
     assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+}
+
+#[test]
+fn rotated_watchtower_45_degree_stack_stays_upright_across_simd_modes() {
+    let run = |mode: SimdMode| {
+        let mut w = World3d::new();
+        w.set_config(SolverConfig {
+            simd_mode: mode,
+            ..Default::default()
+        })
+        .unwrap();
+        let floor = w
+            .create_body(BodyDesc3d::static_at(Vec3::Y * -0.2))
+            .unwrap();
+        w.attach_shape(
+            floor,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(16., 0.2, 16.)).unwrap(),
+            )),
+        )
+        .unwrap();
+
+        let half = Vec3::new(0.48, 0.30, 0.48);
+        let mut ids = Vec::with_capacity(12);
+        for tier in 0..12usize {
+            let mut desc = BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.30 + tier as f32 * 0.605, 0.0));
+            if tier % 2 == 1 {
+                desc.rotation = Quat::from_axis_angle(Vec3::Y, std::f32::consts::FRAC_PI_4);
+            }
+            let id = w.create_body(desc).unwrap();
+            let mut sd = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(half).unwrap()));
+            sd.density = 1.1;
+            w.attach_shape(id, sd).unwrap();
+            ids.push(id);
+        }
+        for _ in 0..240 {
+            w.step(DT).unwrap();
+        }
+        let ys: Vec<f32> = ids
+            .iter()
+            .map(|&id| w.body_transform(id).unwrap().p.y)
+            .collect();
+        let min_dy = ys
+            .windows(2)
+            .map(|p| p[1] - p[0])
+            .fold(f32::INFINITY, |a, b| if b < a { b } else { a });
+        assert!(
+            min_dy >= 0.590 && ys[11] >= 6.85,
+            "45-degree watchtower sagged under mode={mode:?}: top={:.4} min_dy={:.4}",
+            ys[11],
+            min_dy
+        );
+        w.state_digest(DigestMode::ExactInternal).unwrap()
+    };
+
+    let reference = run(SimdMode::Scalar4);
+    for mode in [
+        SimdMode::Wide4,
+        SimdMode::Auto,
+        #[cfg(target_arch = "x86_64")]
+        SimdMode::Avx2,
+    ] {
+        assert_eq!(run(mode), reference, "digest mismatch for {mode:?}");
+    }
+}
+
+#[test]
+fn debug_draw_bvh_skips_empty_subtrees_after_all_dynamic_bodies_sleep() {
+    struct FiniteSink {
+        lines: usize,
+        nonfinite: usize,
+    }
+    impl DebugDraw3d for FiniteSink {
+        fn line(&mut self, a: Vec3, b: Vec3, _color: u32) {
+            self.lines += 1;
+            if !a.is_finite() || !b.is_finite() {
+                self.nonfinite += 1;
+            }
+        }
+        fn point(&mut self, p: Vec3, _size: f32, _color: u32) {
+            if !p.is_finite() {
+                self.nonfinite += 1;
+            }
+        }
+        fn triangle(&mut self, a: Vec3, b: Vec3, c: Vec3, _color: u32) {
+            if !a.is_finite() || !b.is_finite() || !c.is_finite() {
+                self.nonfinite += 1;
+            }
+        }
+    }
+
+    let mut w = World3d::new();
+    let floor = w
+        .create_body(BodyDesc3d::static_at(Vec3::Y * -0.5))
+        .unwrap();
+    w.attach_shape(
+        floor,
+        ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(16., 0.5, 16.)).unwrap(),
+        )),
+    )
+    .unwrap();
+    for x in 0..8 {
+        for z in 0..4 {
+            add(
+                &mut w,
+                BodyDesc3d::dynamic_at(Vec3::new(x as f32 * 1.5 - 5.0, 0.5, z as f32 * 1.5 - 2.0)),
+            );
+        }
+    }
+    for _ in 0..180 {
+        w.step(DT).unwrap();
+    }
+    assert_eq!(w.stats().awake_dynamic_body_count, 0);
+    let mut sink = FiniteSink {
+        lines: 0,
+        nonfinite: 0,
+    };
+    w.debug_draw(
+        DebugDrawFlags {
+            bvh: true,
+            ..Default::default()
+        },
+        &mut sink,
+    );
+    assert!(sink.lines > 0);
+    assert_eq!(sink.nonfinite, 0);
 }

@@ -200,6 +200,7 @@ jobs:
           set +e
           cargo fuzz run "$FUZZ_TARGET" \
             --fuzz-dir fuzz \
+            --target x86_64-unknown-linux-gnu \
             --sanitizer "$FUZZ_SANITIZER" \
             -- \
             -max_total_time="$FUZZ_DURATION" \

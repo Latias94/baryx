@@ -2,7 +2,7 @@ use super::{
     cylinder::enrich_poly_cylinder_face,
     poly::{AXES, Core, Poly},
     sat::{EdgeAxis, poly_sat},
-    types::area,
+    types::{area, edge_axis_bias},
     *,
 };
 use crate::{
@@ -535,19 +535,27 @@ mod oracle_tests {
                 q: Quat::from_axis_angle(Vec3::new(c, v, s).normalize_or_zero(), f * 0.337),
             };
             let axes = AXES.map(|a| tb.q.rotate(a));
-            let mut sep = f32::NEG_INFINITY;
-            for axis in AXES
-                .into_iter()
-                .chain(axes)
-                .chain(AXES.into_iter().flat_map(|a| axes.map(move |b| a.cross(b))))
-            {
+            let mut face_sep = f32::NEG_INFINITY;
+            for axis in AXES.into_iter().chain(axes) {
+                let n = axis.normalize_or_zero();
+                let gap = abs_f32(n.dot(tb.p)) - h.dot(n.abs()) - h.dot(tb.q.inv_rotate(n).abs());
+                face_sep = max_f32(face_sep, gap);
+            }
+            let mut edge_sep = f32::NEG_INFINITY;
+            for axis in AXES.into_iter().flat_map(|a| axes.map(move |b| a.cross(b))) {
                 if axis.length_squared() < 1.0e-12 {
                     continue;
                 }
                 let n = axis.normalize_or_zero();
                 let gap = abs_f32(n.dot(tb.p)) - h.dot(n.abs()) - h.dot(tb.q.inv_rotate(n).abs());
-                sep = max_f32(sep, gap);
+                edge_sep = max_f32(edge_sep, gap);
             }
+            let sep = max_f32(face_sep, edge_sep);
+            let expected_depth = if edge_sep > face_sep + edge_axis_bias(h.length(), h.length()) {
+                edge_sep
+            } else {
+                face_sep
+            };
             for (a, b) in [
                 (&box_shape, &box_shape),
                 (&box_shape, &hull),
@@ -556,7 +564,10 @@ mod oracle_tests {
                 let m = collide_shapes_3d(a, ta, b, tb, 0.0, SimdMode::Auto);
                 assert_eq!(m.point_count > 0, sep <= 0.0, "{i} {sep} {m:?}");
                 if sep < 0.0 {
-                    assert!(abs_f32(m.depth() - sep) < 2.0e-4, "{i} {sep} {m:?}");
+                    assert!(
+                        m.depth() >= expected_depth - 2.0e-4 && m.depth() <= sep + 2.0e-4,
+                        "{i} sep={sep} expected={expected_depth} {m:?}"
+                    );
                     assert!(m.normal.dot(tb.p) > 0.0)
                 }
             }
@@ -608,5 +619,78 @@ mod oracle_tests {
                 assert_eq!(s, 0.0);
             }
         }
+    }
+
+    #[test]
+    fn tilted_rotated_stacks_keep_four_point_face_manifold_and_miniature_edge_contacts() {
+        let half = Vec3::new(0.48, 0.30, 0.48);
+        let b = Shape3d::Box(Box3d::try_new(half).unwrap());
+        let h = hull(half);
+        let mesh = Arc::new(
+            TriMesh3d::try_new(
+                vec![
+                    Vec3::new(-4.0, 0.0, -4.0),
+                    Vec3::new(-4.0, 0.0, 4.0),
+                    Vec3::new(4.0, 0.0, 4.0),
+                    Vec3::new(4.0, 0.0, -4.0),
+                ],
+                vec![[0, 1, 2], [0, 2, 3]],
+            )
+            .unwrap(),
+        );
+        let floor = Shape3d::TriMesh(mesh);
+        for yaw in [
+            core::f32::consts::FRAC_PI_6,
+            core::f32::consts::FRAC_PI_4,
+            core::f32::consts::FRAC_PI_3,
+        ] {
+            for tilt_deg in [0.01_f32, 0.1, 0.5, 1.0, 2.0] {
+                let tilt = tilt_deg.to_radians();
+                let q_tilt = Quat::from_axis_angle(Vec3::X, tilt * 0.7)
+                    * Quat::from_axis_angle(Vec3::Z, tilt)
+                    * Quat::from_axis_angle(Vec3::Y, yaw);
+                let tb = Transform3 {
+                    p: Vec3::Y * 0.599,
+                    q: q_tilt,
+                };
+                for (sa, sb) in [(&b, &b), (&b, &h), (&h, &h)] {
+                    let m = collide_shapes_3d(sa, Transform3::IDENTITY, sb, tb, 0.02, AUTO);
+                    assert_eq!(
+                        m.point_count, 4,
+                        "yaw={yaw} tilt={tilt_deg} deg hijacked into non-face contact: {m:?}"
+                    );
+                    assert!(m.normal.y > 0.99, "{m:?}");
+                }
+                let tm = Transform3 {
+                    p: Vec3::Y * 0.299,
+                    q: q_tilt,
+                };
+                let mf = collide_shapes_3d(&floor, Transform3::IDENTITY, &b, tm, 0.02, AUTO);
+                assert_eq!(
+                    mf.point_count, 4,
+                    "box-on-trimesh yaw={yaw} tilt={tilt_deg} deg lost face contact: {mf:?}"
+                );
+                assert!(mf.normal.y > 0.99, "{mf:?}");
+            }
+        }
+        // Miniature 2 cm cubes in genuine 45-deg X vs 45-deg Z crossed-edge contact must still
+        // select the edge-edge axis (kind 3) rather than being swallowed by an unscaled 5 mm bias.
+        let mini = Shape3d::Box(Box3d::try_new(Vec3::splat(0.01)).unwrap());
+        let ta = Transform3 {
+            p: Vec3::ZERO,
+            q: Quat::from_axis_angle(Vec3::X, core::f32::consts::FRAC_PI_4),
+        };
+        let reach = 0.01 * core::f32::consts::SQRT_2;
+        let tb = Transform3 {
+            p: Vec3::Y * (2.0 * reach - 0.001),
+            q: Quat::from_axis_angle(Vec3::Z, core::f32::consts::FRAC_PI_4),
+        };
+        let m = collide_shapes_3d(&mini, ta, &mini, tb, 0.0, AUTO);
+        assert_eq!(
+            m.point_count, 1,
+            "miniature crossed edges expected 1-pt edge contact: {m:?}"
+        );
+        assert_eq!((m.points[0].feature_id.0 >> 16) & 0xff, 3, "{m:?}");
+        assert!(abs_f32(m.depth() + 0.001) < 1.0e-5, "{m:?}");
     }
 }

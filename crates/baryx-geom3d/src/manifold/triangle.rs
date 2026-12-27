@@ -6,7 +6,7 @@ use super::{
     cylinder::{enrich_poly_cylinder, enrich_poly_cylinder_face},
     poly::{AXES, Core, Poly},
     sat::{FaceAxis, box_witness, clip_faces, coords, polys},
-    types::{FeatureId3d, Manifold3d},
+    types::{FeatureId3d, Manifold3d, edge_axis_bias},
 };
 use crate::{
     BackFaceMode, Box3d, ConvexSupport3d, Shape3d, TriMesh3d,
@@ -212,6 +212,8 @@ impl MeshBox {
         } else {
             max_f32(fa.gap, fb.gap)
         };
+        let edge_bias = edge_axis_bias(a.ball().1, b.ball().1);
+        let strong_edge_threshold = min_f32(gap + edge_bias, max_gap);
         let mut highest = min_f32(gap + 1e-5, max_gap);
         let mut winner = None;
         for (j, &start) in p.iter().enumerate() {
@@ -289,13 +291,11 @@ impl MeshBox {
                 }
                 if separation > highest && u != 0. && v != 0. {
                     highest = separation;
-                    winner = Some((i, j, unit_n));
+                    winner = Some((i, j, unit_n, separation));
                 }
             }
         }
-        if let Some((i, j, n)) = winner
-            && !(one_sided && n.dot(normal) > 0.25)
-        {
+        let emit_edge = |i: usize, j: usize, n: Vec3| -> Manifold3d {
             let (_, id) = box_witness(a.tf, self.half, i, n);
             let (x, y) = closest_segments(self.edge(id), [p[j], p[(j + 1) % 3]]);
             let mut patch = Manifold3d::with_normal(n);
@@ -307,13 +307,28 @@ impl MeshBox {
                 FeatureId3d::new(3, id as u8, j as u8, false),
                 limit,
             );
-            return patch;
+            patch
+        };
+        if let Some((i, j, n, edge_sep)) = winner
+            && edge_sep > strong_edge_threshold
+            && !(one_sided && n.dot(normal) > 0.25)
+        {
+            return emit_edge(i, j, n);
         }
         let patch = if use_fb {
             clip_faces::<8>(b, a, fb, limit).flip()
         } else {
             clip_faces::<8>(a, b, fa, limit)
         };
+        if patch.point_count == 0
+            && let Some((i, j, n, _)) = winner
+            && !(one_sided && n.dot(normal) > 0.25)
+        {
+            let m = emit_edge(i, j, n);
+            if m.point_count != 0 {
+                return m;
+            }
+        }
         if patch.point_count == 0 && gap <= 0.0 {
             return polys(a, b, limit);
         }

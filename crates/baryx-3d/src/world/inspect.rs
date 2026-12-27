@@ -587,10 +587,17 @@ impl<P: WorldPos3> World3dCore<P> {
             self.visit_bvh_nodes(|n| {
                 for i in 0..4 {
                     if n.child_id[i] != EMPTY_SLOT {
-                        let b = Aabb3::new(
-                            Vec3::new(n.min_x[i], n.min_y[i], n.min_z[i]) - offset,
-                            Vec3::new(n.max_x[i], n.max_y[i], n.max_z[i]) - offset,
-                        );
+                        let min = Vec3::new(n.min_x[i], n.min_y[i], n.min_z[i]);
+                        let max = Vec3::new(n.max_x[i], n.max_y[i], n.max_z[i]);
+                        if !min.is_finite()
+                            || !max.is_finite()
+                            || min.x > max.x
+                            || min.y > max.y
+                            || min.z > max.z
+                        {
+                            continue;
+                        }
+                        let b = Aabb3::new(min - offset, max - offset);
                         if aabb_in_bounds_3d(clip, b) {
                             draw_bounds_3d(b, TREE, sink);
                         }
