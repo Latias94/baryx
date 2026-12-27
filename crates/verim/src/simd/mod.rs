@@ -455,9 +455,15 @@ pub trait Simd: sealed::Sealed + Copy + Clone + Send + Sync + Debug + 'static {
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 // Hardware sqrt instructions disagree on the sign and payload of invalid results.
+// Keep the fallback NaN opaque so LLVM cannot fold `select(a >= 0, sqrt(a), NAN)`
+// back into a bare hardware `sqrt` instruction on x86_64/AArch64/Wasm128 in release builds.
 #[inline(always)]
 fn canonical_sqrt<S: Simd>(s: S, a: S::F32s, result: S::F32s) -> S::F32s {
-    s.select(s.cmp_ge(a, s.splat_f32(0.0)), result, s.splat_f32(f32::NAN))
+    s.select(
+        s.cmp_ge(a, s.splat_f32(0.0)),
+        result,
+        s.splat_f32(core::hint::black_box(f32::from_bits(0x7FC0_0000))),
+    )
 }
 
 /// Fixed 4-wide SIMD operations (`Bvh4` ray/AABB traversal and 4×4 AoS↔SoA transposes).

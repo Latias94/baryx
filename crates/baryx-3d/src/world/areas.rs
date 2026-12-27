@@ -524,7 +524,6 @@ fn body_load<P: WorldPos3>(
     gravity: Vec3,
     dt: f32,
 ) -> Res<(Vec3, Vec3)> {
-    let groups = hits.chunk_by(|a, b| a.1 == b.1);
     let mut exclusive = i32::MIN;
     let baseline = gravity * body.gravity_scale;
     let mut gravity_base = None;
@@ -532,7 +531,7 @@ fn body_load<P: WorldPos3>(
     let mut force = DVec3::ZERO;
     let mut linear_damping = 0.;
     let mut angular_damping = 0.;
-    for group in groups.clone() {
+    for group in hits.chunk_by(|a, b| a.1 == b.1) {
         let area = &areas[group[0].1].1;
         if area.priority < exclusive {
             break;
@@ -596,7 +595,7 @@ fn body_load<P: WorldPos3>(
         )?;
         drag.add(j, t);
     }
-    for group in groups {
+    for group in hits.chunk_by(|a, b| a.1 == b.1) {
         let area = &areas[group[0].1].1;
         if area.priority < exclusive {
             break;

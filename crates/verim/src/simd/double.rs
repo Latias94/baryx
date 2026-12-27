@@ -160,9 +160,15 @@ pub(super) fn canonical_nan_f64() -> f64 {
     core::hint::black_box(f64::from_bits(0x7FF8_0000_0000_0000))
 }
 
+// Keep the fallback NaN opaque so LLVM cannot fold `select(v == v, v, NAN)`
+// back into `v` (preserving non-canonical NaN signs/payloads on AArch64 NEON).
 #[inline(always)]
 fn canonical<S: Simd64>(s: S, value: S::F64s) -> S::F64s {
-    s.select(s.eq(value, value), value, s.splat(f64::NAN))
+    s.select(
+        s.eq(value, value),
+        value,
+        s.splat(core::hint::black_box(f64::from_bits(0x7FF8_0000_0000_0000))),
+    )
 }
 
 /// Computes `(ax*bx + ay*by) + az*bz` per lane on triples of coordinate registers,

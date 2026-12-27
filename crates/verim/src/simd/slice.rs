@@ -33,7 +33,11 @@ fn fold_pair_4<S: Simd>(s: S, lo: S::F32s, hi: S::F32s) -> f32 {
     let mut b = [0.0_f32; MAX_SIMD_LANES];
     s.store_f32s(s.add(lo, hi), &mut b);
     let sum = (b[0] + b[2]) + (b[1] + b[3]);
-    if sum.is_nan() { f32::NAN } else { sum }
+    if sum.is_nan() {
+        crate::simd::canonical_nan_f32()
+    } else {
+        sum
+    }
 }
 
 #[inline(always)]
@@ -45,7 +49,11 @@ fn fold_8<S: Simd>(s: S, acc: S::F32s) -> f32 {
     let b2 = lanes[2] + lanes[6];
     let b3 = lanes[3] + lanes[7];
     let sum = (b0 + b2) + (b1 + b3);
-    if sum.is_nan() { f32::NAN } else { sum }
+    if sum.is_nan() {
+        crate::simd::canonical_nan_f32()
+    } else {
+        sum
+    }
 }
 
 /// Sums `values` using the deterministic Virtual 8-Lane reduction tree.

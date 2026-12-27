@@ -15,6 +15,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 ### Fixed
 
 - **Large-coordinate `Aabb3::center` overflow**: Computed `Aabb3::center` as `self.min * 0.5 + self.max * 0.5` so finite large-coordinate bounds cannot overflow to `±inf` during midpoint evaluation.
+- **Release SIMD NaN canonicalization across AArch64 NEON & wide backends**: Kept fallback quiet NaNs opaque in `canonical_sqrt`, `Simd64::canonical`, `Mat4` column canonicalization, and slice reducers so LLVM release optimizers cannot fold `select` guards back into raw hardware instructions that leak `-qNaN` or non-canonical NaN payloads.
 
 ## [0.4.0]
 

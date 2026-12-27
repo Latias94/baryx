@@ -394,7 +394,14 @@ impl Mat4 {
         let sum = s.add(xy, zw);
         // Opposite infinities from overflowing products can produce different
         // NaN signs even when all input components are finite.
-        Self::store_column(s, s.select(s.cmp_eq(sum, sum), sum, s.splat_f32(f32::NAN)))
+        Self::store_column(
+            s,
+            s.select(
+                s.cmp_eq(sum, sum),
+                sum,
+                s.splat_f32(core::hint::black_box(f32::from_bits(0x7FC0_0000))),
+            ),
+        )
     }
 
     #[inline(always)]
@@ -421,7 +428,7 @@ impl Mat4 {
         // also enter this inline rare path where only actual NaN lanes are canonicalized.
         let check = s.add(s.add(c0, c1), s.add(c2, c3));
         if s.bitmask(s.cmp_eq(check, check)) != 0xf {
-            let nan = s.splat_f32(f32::NAN);
+            let nan = s.splat_f32(core::hint::black_box(f32::from_bits(0x7FC0_0000)));
             c0 = s.select(s.cmp_eq(c0, c0), c0, nan);
             c1 = s.select(s.cmp_eq(c1, c1), c1, nan);
             c2 = s.select(s.cmp_eq(c2, c2), c2, nan);
