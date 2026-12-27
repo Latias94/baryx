@@ -54,15 +54,15 @@ fn inextensible_cable_100k_mass_ratio_zero_sag() {
                 world.apply_force(anchor, Vec3::Y * 981_000.0).unwrap();
             }
             world.step(DT).unwrap();
-            let error = (cable.current_length(&world) - cable.max_length()).abs();
+            let error = (cable.current_length(&world) - cable.max_length(&world).unwrap()).abs();
             assert!(
                 error < 0.001,
                 "extension {error}, tension {}",
-                cable.tension()
+                cable.tension(&world).unwrap()
             );
         }
         assert!(world.body_transform(load).unwrap().p.y < -3.99);
-        assert!((cable.tension() - 981_000.0).abs() < 2_000.0);
+        assert!((cable.tension(&world).unwrap() - 981_000.0).abs() < 2_000.0);
     }
     let mut world = World3d::new();
     let load = payload(&mut world, Vec3::ZERO, 1_000.0);
@@ -92,7 +92,7 @@ fn winch_reeling_in_and_paying_out_lifts_and_lowers_payload() {
         ))
         .unwrap();
     for (speed, stop, upper) in [(-1.0, 4.2, 5.0), (0.8, 4.8, 4.8)] {
-        cable.set_reel(speed, 4.2, upper).unwrap();
+        cable.set_reel(&mut world, speed, 4.2, upper).unwrap();
         let mut previous = world.body_transform(load).unwrap().p.y;
         for tick in 0..40 {
             world.step(DT).unwrap();
@@ -101,13 +101,13 @@ fn winch_reeling_in_and_paying_out_lifts_and_lowers_payload() {
             if speed < 0.0 || tick >= 16 {
                 assert!(((height - previous) / DT + speed).abs() < 0.005);
             }
-            assert!(cable.current_length(&world) <= cable.max_length() + 0.001);
+            assert!(cable.current_length(&world) <= cable.max_length(&world).unwrap() + 0.001);
             previous = height;
         }
         for _ in 0..80 {
             world.step(DT).unwrap();
         }
-        assert_eq!(cable.max_length(), stop);
+        assert_eq!(cable.max_length(&world).unwrap(), stop);
         assert!((cable.current_length(&world) - stop).abs() < 0.001);
     }
 }
@@ -144,9 +144,7 @@ fn cable_wraps_and_unwraps_around_obstacle_pillar() {
             ))
             .unwrap();
         assert_eq!(
-            cable
-                .update_wrapping(&world.sync_queries().unwrap())
-                .unwrap(),
+            world.update_cable_wrapping(cable.constraint_id()).unwrap(),
             0
         );
         world
@@ -155,13 +153,11 @@ fn cable_wraps_and_unwraps_around_obstacle_pillar() {
         world.step(DT).unwrap();
         world.set_body_linear_velocity(load, Vec3::ZERO).unwrap();
         assert_eq!(
-            cable
-                .update_wrapping(&world.sync_queries().unwrap())
-                .unwrap(),
+            world.update_cable_wrapping(cable.constraint_id()).unwrap(),
             1
         );
         assert_eq!(
-            cable.update_wrapping(&world.query_view().unwrap()).unwrap(),
+            world.update_cable_wrapping(cable.constraint_id()).unwrap(),
             1
         );
         let mut saved = World3dSnapshot::default();
@@ -177,12 +173,12 @@ fn cable_wraps_and_unwraps_around_obstacle_pillar() {
                 .unwrap();
             assert_eq!(cable.nodes_world(&world, &mut points), 3);
             assert!((points[1] - old - Vec3::Y * 0.25).length() < 1e-5);
-            cable.sync_geometry(&world).unwrap();
+            cable.sync_geometry(&mut world).unwrap();
         }
-        cable.set_max_length(direct - 0.005).unwrap();
+        cable.set_max_length(&mut world, direct - 0.005).unwrap();
         world.step(DT).unwrap();
-        assert!(cable.tension() > 0.0);
-        assert!(cable.current_length(&world) - cable.max_length() < 0.001);
+        assert!(cable.tension(&world).unwrap() > 0.0);
+        assert!(cable.current_length(&world) - cable.max_length(&world).unwrap() < 0.001);
         assert!((world.body_transform(load).unwrap().p - start).length() < direct);
         let position = world.body_transform(load).unwrap().p;
         world
@@ -190,9 +186,7 @@ fn cable_wraps_and_unwraps_around_obstacle_pillar() {
             .unwrap();
         world.step(DT).unwrap();
         assert_eq!(
-            cable
-                .update_wrapping(&world.sync_queries().unwrap())
-                .unwrap(),
+            world.update_cable_wrapping(cable.constraint_id()).unwrap(),
             0
         );
         assert!((cable.current_length(&world) - (clear - start).length()).abs() < 1e-5);
@@ -211,25 +205,26 @@ fn breakable_cable_snaps_above_max_tension_and_reports_tension() {
     desc.max_tension = 5_000.0;
     let cable = world.create_cable(desc).unwrap();
     world.step(DT).unwrap();
-    assert_eq!(cable.tension(), 0.0);
-    assert!(!cable.is_broken());
+    assert_eq!(cable.tension(&world).unwrap(), 0.0);
+    assert!(!cable.is_broken(&world).unwrap());
     let mut saved = World3dSnapshot::default();
     world.capture_snapshot(&mut saved);
-    cable.set_max_length(cable.current_length(&world)).unwrap();
+    let length = cable.current_length(&world);
+    cable.set_max_length(&mut world, length).unwrap();
     world.step(DT).unwrap();
-    assert!(cable.is_broken());
-    let tension = cable.tension();
+    assert!(cable.is_broken(&world).unwrap());
+    let tension = cable.tension(&world).unwrap();
     assert!(tension > desc.max_tension);
     let before = world.body_transform(load).unwrap().p.y;
     for _ in 0..20 {
         world.step(DT).unwrap();
     }
-    assert_eq!(cable.tension(), tension);
+    assert_eq!(cable.tension(&world).unwrap(), tension);
     assert!(world.body_transform(load).unwrap().p.y < before - 0.3);
     world.restore_snapshot(&saved).unwrap();
-    assert!(!cable.is_broken());
-    assert_eq!(cable.tension(), 0.0);
-    assert_eq!(cable.max_length(), 3.0);
+    assert!(!cable.is_broken(&world).unwrap());
+    assert_eq!(cable.tension(&world).unwrap(), 0.0);
+    assert_eq!(cable.max_length(&world).unwrap(), 3.0);
 }
 
 #[cfg(feature = "std")]
@@ -267,14 +262,12 @@ fn digest<P: WorldPos3>(mode: SimdMode, workers: usize) -> [u8; 32] {
         }
     }
     assert_eq!(
-        cable
-            .update_wrapping(&world.sync_queries().unwrap())
-            .unwrap(),
+        world.update_cable_wrapping(cable.constraint_id()).unwrap(),
         1
     );
     let scheduler = ScopedThreadScheduler::new(workers);
     for _ in 0..3 {
-        cable.sync_geometry(&world).unwrap();
+        cable.sync_geometry(&mut world).unwrap();
         world.step_with_scheduler(DT, &scheduler).unwrap();
     }
     assert_ne!(world.body_velocity(post).unwrap().0, Vec3::ZERO);
@@ -295,7 +288,7 @@ fn rollback_and_allocations() {
             3.0,
         ))
         .unwrap();
-    cable.set_reel(-0.25, 2.5, 4.0).unwrap();
+    cable.set_reel(&mut world, -0.25, 2.5, 4.0).unwrap();
     let mut before = World3dF64Snapshot::default();
     world.capture_snapshot(&mut before);
     let previous = world.state_digest(DigestMode::ExactInternal).unwrap();
@@ -305,7 +298,7 @@ fn rollback_and_allocations() {
     assert_eq!(nodes[0], DVec3::new(0.125, 0.0, 0.0));
     assert_eq!(cable.current_length(&world), 3.0);
     world.step(DT).unwrap();
-    assert!(cable.max_length() < 3.0);
+    assert!(cable.max_length(&world).unwrap() < 3.0);
     world.restore_snapshot(&before).unwrap();
     assert_eq!(
         previous,
@@ -313,38 +306,30 @@ fn rollback_and_allocations() {
     );
     assert_eq!(cable.nodes_world(&world, &mut nodes), 2);
     assert_eq!(nodes[0], anchor);
-    assert_eq!(cable.max_length(), 3.0);
+    assert_eq!(cable.max_length(&world).unwrap(), 3.0);
     world.shift_origin(origin).unwrap();
-    let mut registry = CustomConstraintRegistry3d::new();
-    cable.register_codec(&mut registry).unwrap();
     let mut bytes = Vec::new();
-    world
-        .encode_binary_state_with_registry(&mut bytes, &registry)
-        .unwrap();
+    world.encode_binary_state(&mut bytes).unwrap();
     let mut receiver = World3dF64::new();
-    let receiver_load = payload(&mut receiver, DVec3::ZERO, 1.0);
-    let received = receiver
-        .create_cable(CableDesc3d::new(
-            CableEndpoint3d::World(DVec3::ZERO),
-            local(receiver_load),
-            1.0,
-        ))
-        .unwrap();
-    let mut receiver_registry = CustomConstraintRegistry3d::new();
-    received.register_codec(&mut receiver_registry).unwrap();
-    receiver
-        .decode_binary_state_with_registry(&bytes, &receiver_registry)
-        .unwrap();
+    receiver.decode_binary_state(&bytes).unwrap();
+    let received = receiver.cable_handle(cable.constraint_id().raw()).unwrap();
+    assert_eq!(
+        cable.max_length(&receiver),
+        Err(PhysicsError::InvalidHandle)
+    );
     assert_eq!(
         world.state_digest(DigestMode::ExactInternal).unwrap(),
         receiver.state_digest(DigestMode::ExactInternal).unwrap()
     );
-    assert_eq!(received.max_length(), cable.max_length());
+    assert_eq!(
+        received.max_length(&receiver).unwrap(),
+        cable.max_length(&world).unwrap()
+    );
     let mut reused = World3dF64Snapshot::default();
     assert_allocation_free(|| {
         world.step(DT).unwrap();
         assert_eq!(
-            cable.update_wrapping(&world.query_view().unwrap()).unwrap(),
+            world.update_cable_wrapping(cable.constraint_id()).unwrap(),
             0
         );
         world.capture_snapshot(&mut reused);
@@ -379,16 +364,14 @@ fn wrapped_replay_allocations() {
         ))
         .unwrap();
     assert_eq!(
-        cable
-            .update_wrapping(&world.sync_queries().unwrap())
-            .unwrap(),
+        world.update_cable_wrapping(cable.constraint_id()).unwrap(),
         1
     );
     let mut reused = World3dSnapshot::default();
     assert_allocation_free(|| {
         world.step(DT).unwrap();
         assert_eq!(
-            cable.update_wrapping(&world.query_view().unwrap()).unwrap(),
+            world.update_cable_wrapping(cable.constraint_id()).unwrap(),
             1
         );
         world.capture_snapshot(&mut reused);
@@ -447,12 +430,100 @@ fn foreign_or_detached_cable_cannot_remove_local_constraints() {
     };
     let (mut a, foreign) = make();
     let (mut b, local) = make();
-    assert_eq!(foreign.constraint_id(), local.constraint_id());
-    assert_eq!(foreign.extension_id(), local.extension_id());
+    assert_ne!(foreign.constraint_id(), local.constraint_id());
     assert_eq!(b.remove_cable(&foreign), Err(PhysicsError::InvalidHandle));
     a.remove_cable(&foreign).unwrap();
     assert_eq!(b.remove_cable(&foreign), Err(PhysicsError::InvalidHandle));
-    b.unregister_extension(local.extension_id()).unwrap();
+    b.remove_cable(&local).unwrap();
     assert_eq!(b.remove_cable(&local), Err(PhysicsError::InvalidHandle));
-    b.remove_user_constraint(local.constraint_id()).unwrap();
+}
+
+#[derive(Clone)]
+struct TestBlock([BodyId; 1], usize);
+impl UserConstraint for TestBlock {
+    fn bodies(&self) -> &[BodyId] {
+        &self.0
+    }
+}
+impl UserConstraint3d for TestBlock {
+    fn prevents_sleep(&self) -> bool {
+        false
+    }
+    fn row_count(&self) -> usize {
+        self.1
+    }
+    fn jacobian(&self, _: usize, _: BodyId) -> (Vec3, Vec3) {
+        (Vec3::ZERO, Vec3::ZERO)
+    }
+    fn encode_deterministic(
+        &self,
+        h: &mut foundation::hash::CanonicalHasher,
+    ) -> Result<(), PhysicsError> {
+        h.push_u64(self.1 as u64);
+        Ok(())
+    }
+}
+#[cfg(feature = "std")]
+#[test]
+fn g01_g03_read_only_ring_and_mixed_typed_spares() {
+    let _lock = SERIAL.lock().unwrap();
+    let mut world = World3d::new();
+    world.reserve_rollback_capacity(16, 16, 32, 24).unwrap();
+    let body = payload(&mut world, Vec3::Y, 1.);
+    let desc = CableDesc3d::new(CableEndpoint3d::World(Vec3::ZERO), local(body), 2.);
+    let cable = world.create_cable(desc).unwrap();
+    let small = world
+        .register_user_constraint(TestBlock([body], 2))
+        .unwrap();
+    let large = world
+        .register_user_constraint(TestBlock([body], 136))
+        .unwrap();
+    let mut saved = World3dSnapshot::default();
+    world.capture_snapshot(&mut saved);
+    let mut ring: [World3dSnapshot; 3] = Default::default();
+    let mut cursor = 0;
+    assert_allocation_free(|| {
+        let slot = &mut ring[cursor];
+        cursor = (cursor + 1) % 3;
+        world.reclaim_snapshot(slot);
+        world.remove_cable(&cable).unwrap();
+        world.remove_user_constraint(small).unwrap();
+        world.create_cable(desc).unwrap();
+        world
+            .register_user_constraint(TestBlock([body], 2))
+            .unwrap();
+        world.capture_snapshot_read_only(slot).unwrap();
+        assert_eq!(
+            world.capture_snapshot_read_only(slot),
+            Err(PhysicsError::InvalidParameter)
+        );
+        world.restore_snapshot(&saved).unwrap();
+        assert_eq!(world.user_constraint::<TestBlock>(large).unwrap().1, 136);
+        world.restore_snapshot(slot).unwrap();
+        assert_eq!(cable.max_length(&world), Err(PhysicsError::InvalidHandle));
+        world.restore_snapshot(&saved).unwrap();
+    });
+}
+#[test]
+fn reel_length_and_mutable_borrow_wake_parked_endpoints() {
+    let _lock = SERIAL.lock().unwrap();
+    let mut w = World3d::new();
+    let body = payload(&mut w, Vec3::Y, 1.);
+    let cable = w
+        .create_cable(CableDesc3d::new(
+            CableEndpoint3d::World(Vec3::ZERO),
+            local(body),
+            2.,
+        ))
+        .unwrap();
+    let id = w.register_user_constraint(TestBlock([body], 1)).unwrap();
+    w.set_body_sleeping(body, true).unwrap();
+    cable.set_max_length(&mut w, 1.5).unwrap();
+    assert_eq!(w.is_body_awake(body), Some(true));
+    w.set_body_sleeping(body, true).unwrap();
+    w.user_constraint_mut::<TestBlock>(id).unwrap();
+    assert_eq!(w.is_body_awake(body), Some(true));
+    w.set_body_sleeping(body, true).unwrap();
+    cable.set_reel(&mut w, -0.1, 0.5, 2.).unwrap();
+    assert_eq!(w.is_body_awake(body), Some(true));
 }

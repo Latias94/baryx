@@ -1008,7 +1008,7 @@ fn rapier_488_1019_character_2d_elevators_stairs_and_v_grooves() {
     world
         .attach_shape(elev, ShapeDesc2d::new(rect(4.0, 0.25)))
         .unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
 
     let mut ch = CharacterVirtual2d::new(
         CharacterSettings2d {
@@ -1024,7 +1024,7 @@ fn rapier_488_1019_character_2d_elevators_stairs_and_v_grooves() {
         world
             .set_kinematic_target(elev, Vec2::new(0.0, next_y), Rot2::IDENTITY)
             .unwrap();
-        world.sync_queries();
+        world.sync_queries().unwrap();
         cmds.clear();
         ch.set_relative_velocity(Vec2::ZERO).unwrap();
         ch.extended_update(
@@ -1040,7 +1040,7 @@ fn rapier_488_1019_character_2d_elevators_stairs_and_v_grooves() {
             GroundState2d::OnGround,
             "Rapier #488: dropped OnGround on rising elevator at tick {tick}"
         );
-        world.step(DT, &InlineScheduler).unwrap();
+        world.step_with_scheduler(DT, &InlineScheduler).unwrap();
     }
 
     // Subcase B: Multi-tile floor + staircase climb without micro-facet deadstop.
@@ -1063,7 +1063,7 @@ fn rapier_488_1019_character_2d_elevators_stairs_and_v_grooves() {
         w2.attach_shape(step_b, ShapeDesc2d::new(rect(0.225, rise * 0.5)))
             .unwrap();
     }
-    w2.sync_queries();
+    w2.sync_queries().unwrap();
 
     let mut runner =
         CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(-1.5, 0.85)).unwrap();
@@ -1102,7 +1102,7 @@ fn rapier_488_1019_character_2d_elevators_stairs_and_v_grooves() {
         w3.attach_shape(wall, ShapeDesc2d::new(rect(4.0, 0.25)))
             .unwrap();
     }
-    w3.sync_queries();
+    w3.sync_queries().unwrap();
     let mut vchar = CharacterVirtual2d::new(
         CharacterSettings2d::new(Shape2d::Circle(Circle2d::try_new(0.3).unwrap())),
         Vec2::new(0.0, 0.72),
@@ -1149,7 +1149,7 @@ fn rapier_1097_moving_disabled_body_and_dt_bounds_2d() {
     world.set_body_enabled(disabled, false).unwrap();
 
     world.step_default(DT).unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     for tick in 0..30 {
         world
             .set_body_transform(
@@ -1162,7 +1162,7 @@ fn rapier_1097_moving_disabled_body_and_dt_bounds_2d() {
             .unwrap();
         world.step_default(DT).unwrap();
     }
-    world.sync_queries();
+    world.sync_queries().unwrap();
     // Disabled body remains invisible to spatial queries at its moved location.
     assert!(
         world

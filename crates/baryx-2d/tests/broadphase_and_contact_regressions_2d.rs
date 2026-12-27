@@ -430,7 +430,7 @@ fn w2_01_pull_step_raii_progress_drop_rollback_split_and_f64_parity() {
             )
             .unwrap();
         wf.attach_shape(fb, circle_desc(0.4)).unwrap();
-        wf.step(DT, &InlineScheduler).unwrap();
+        wf.step_with_scheduler(DT, &InlineScheduler).unwrap();
         let pre_pos = wf.body_transform_f64(fb).unwrap();
         let pre_f64_digest = wf.canonical_digest(DigestMode::ExactInternal).unwrap();
         let mut wf_ref = wf.clone();
@@ -732,7 +732,12 @@ fn w2_03_v04_binary_codec_preserves_custom_next_supports_and_combiners() {
             force_y: 0.0,
         })
         .unwrap();
-    assert_eq!(next_id, orig_next_id);
+    assert_eq!(next_id.raw(), orig_next_id.raw());
+    assert_ne!(next_id, orig_next_id);
+    assert_eq!(
+        w.remove_custom_constraint(next_id),
+        Err(PhysicsError::InvalidHandle)
+    );
 
     // Part B: Dynamic `supports` persisted & hashed in CUST so `set_body_sleeping(A, true)`
     // matches identically between binary decode and in-memory snapshot.
@@ -867,7 +872,7 @@ fn w2_03_v04_binary_codec_preserves_custom_next_supports_and_combiners() {
         })));
         dst64.decode_binary_state(&b64).unwrap();
         for _ in 0..8 {
-            dst64.step(DT, &InlineScheduler).unwrap();
+            dst64.step_with_scheduler(DT, &InlineScheduler).unwrap();
         }
         assert!(
             calls_f64.load(Ordering::Relaxed) > 0 && calls_r64.load(Ordering::Relaxed) > 0,
@@ -1794,7 +1799,7 @@ fn w2_09_explode_sensor_only_atomic_finiteness_and_f64_far_origin() {
             sd.density = 1.0e-3;
             w.attach_shape(target, sd).unwrap();
         }
-        w.sync_queries();
+        w.sync_queries().unwrap();
         let desc = ExplosionDesc2d::new(Vec2::ZERO, 5.0, 0.0, 1.0e38);
         assert_eq!(w.explode(desc), Err(PhysicsError::NonFinite));
         assert!(
@@ -1846,7 +1851,7 @@ fn w2_09_explode_sensor_only_atomic_finiteness_and_f64_far_origin() {
             let s = w.attach_shape(b, sd).unwrap();
             w.apply_wind(s, WindDesc2d::new(Vec2::new(10.0, 0.0), 1.0, 0.0))
                 .unwrap();
-            w.step(DT, &InlineScheduler).unwrap();
+            w.step_with_scheduler(DT, &InlineScheduler).unwrap();
             w.body_velocity(b).unwrap()
         };
         let w0 = run_wind(DVec2::ZERO);

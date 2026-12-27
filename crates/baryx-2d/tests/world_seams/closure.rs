@@ -160,7 +160,7 @@ fn registration_snapshots_bodies_once() {
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(
-        w.step(DT, &InlineScheduler),
+        w.step_with_scheduler(DT, &InlineScheduler),
         Err(PhysicsError::InvalidHandle)
     );
     let bad = BodyId::from_raw(u32::MAX, 1);
@@ -195,7 +195,10 @@ fn invalid_row_rolls_back_and_round_trips() {
         let (mut w, a, _) = pair();
         w.register_user_constraint(rows(&[a], mode), 1, 0).unwrap();
         let hash = exact(&w);
-        assert_eq!(w.step(DT, &InlineScheduler), Err(PhysicsError::NonFinite));
+        assert_eq!(
+            w.step_with_scheduler(DT, &InlineScheduler),
+            Err(PhysicsError::NonFinite)
+        );
         assert_eq!(exact(&w), hash);
         assert_eq!(w.extension::<Rows>(42).unwrap().ticks, 0);
         let mut s = World2dSnapshot::default();
@@ -235,7 +238,7 @@ fn undeclared_rigid_rejected_across_reuse() {
     w.register_user_constraint(rows(&[a], Mode::Extra(b.index)), 1, 0)
         .unwrap();
     assert_eq!(
-        w.step(DT, &InlineScheduler),
+        w.step_with_scheduler(DT, &InlineScheduler),
         Err(PhysicsError::InvalidHandle)
     );
     w.destroy_body(b).unwrap();
@@ -243,7 +246,7 @@ fn undeclared_rigid_rejected_across_reuse() {
     assert_eq!(b.index, c.index);
     assert_ne!(b, c);
     assert_eq!(
-        w.step(DT, &InlineScheduler),
+        w.step_with_scheduler(DT, &InlineScheduler),
         Err(PhysicsError::InvalidHandle)
     );
 }
@@ -338,7 +341,7 @@ fn failed_hook_retry_keeps_begin_end_and_sensor_exit() {
     assert!(w.events().sensors[0].entered);
     w.destroy_body(old).unwrap();
     let (new, _) = add(&mut w, BodyDesc2d::static_at(-V::Y), disk(0.5));
-    w.sync_queries();
+    w.sync_queries().unwrap();
     let epoch = w.query_view().unwrap().epoch;
     let before = exact(&w);
     assert_eq!(
@@ -525,7 +528,7 @@ fn targeted_half_turn_sweeps_eccentric_circle_past_120_degrees() {
         let end = Rot2 { cos: -1., sin: 0. };
         w.set_kinematic_target(kinematic, V::ZERO, end).unwrap();
 
-        w.step(1., &InlineScheduler).unwrap();
+        w.step_with_scheduler(1., &InlineScheduler).unwrap();
 
         assert_eq!(w.body_transform(kinematic).unwrap().q, end);
         let velocity = w.body_velocity(dynamic).unwrap().0;
@@ -564,7 +567,7 @@ fn spinning_bar_commits_impact_pose() {
         },
         bar.clone(),
     );
-    w.step(1., &InlineScheduler).unwrap();
+    w.step_with_scheduler(1., &InlineScheduler).unwrap();
     let tf = w.body_transform(b).unwrap();
     let x = bar.shape.compute_aabb(tf).max.x;
     assert!(tf.q.sin > 0.2 && (-1e-4..=0.).contains(&x), "{tf:?}, {x}");
@@ -586,7 +589,7 @@ fn large_spin_uses_integrated_arc() {
     arm.local_transform.p = V::X;
     w.attach_shape(b, arm).unwrap();
     w.set_body_velocity(b, V::ZERO, 4.).unwrap();
-    w.step(1., &InlineScheduler).unwrap();
+    w.step_with_scheduler(1., &InlineScheduler).unwrap();
     let q = w.body_transform(b).unwrap().q;
     assert!((q.sin / q.cos - 4.).abs() < 1e-5, "{q:?}");
 }
@@ -633,7 +636,7 @@ fn dynamic_last_mass_change_is_atomic() {
     let mut zero = disk(0.2);
     zero.density = 0.;
     let decoration = w.attach_shape(a, zero.clone()).unwrap();
-    w.sync_queries();
+    w.sync_queries().unwrap();
     let solid = w
         .cast_ray(
             Ray2d {
@@ -661,7 +664,7 @@ fn dynamic_last_mass_change_is_atomic() {
 fn far_sweep_keeps_endpoint_gap() {
     let mut w = empty();
     add(&mut w, BodyDesc2d::static_at(V::X * 2.), disk(0.5));
-    w.sync_queries();
+    w.sync_queries().unwrap();
     let d = V::X * 1e8;
     assert!(
         w.cast_shape(&ball(), at(-d), d, QueryFilter2d::ALL)
@@ -674,7 +677,7 @@ fn far_sweep_keeps_endpoint_gap() {
         let mut w = World2dF64::new();
         let a = w.create_body(BodyDesc2d::static_at(V::X * 2.)).unwrap();
         w.attach_shape(a, disk(0.5)).unwrap();
-        w.sync_queries();
+        w.sync_queries().unwrap();
         assert!(
             w.cast_shape(
                 &ball(),
@@ -702,7 +705,7 @@ fn mirrored_segment_cast_and_contact_agree() {
         BodyDesc2d::static_at(V::ZERO),
         ShapeDesc2d::new(Shape2d::Scaled(s.into())),
     );
-    w.sync_queries();
+    w.sync_queries().unwrap();
     let mut out = Vec::new();
     for n in [V::Y, -V::Y] {
         let hit = w
@@ -725,7 +728,7 @@ fn crossing_segments_have_intersection_witness() {
         BodyDesc2d::static_at(V::ZERO),
         ShapeDesc2d::new(segment(V::X)),
     );
-    w.sync_queries();
+    w.sync_queries().unwrap();
     let mut ids = vec![];
     let mut out = vec![];
     let tf = at(V::X * 0.25);
@@ -741,7 +744,7 @@ fn crossing_segments_have_intersection_witness() {
 fn dirty_queries_ignore_reused_leaves() {
     let mut w = empty();
     let (a, s) = add(&mut w, BodyDesc2d::static_at(V::ZERO), disk(0.5));
-    w.sync_queries();
+    w.sync_queries().unwrap();
     w.detach_shape(s).unwrap();
     let mut shape = disk(0.5);
     shape.local_transform.p = V::X * 8.;
@@ -779,7 +782,7 @@ fn distant_hybrid_ray_uses_fixture_origin() {
         .create_body_f64(DVec2::new(1e8, 0.), BodyDesc2d::static_at(V::ZERO))
         .unwrap();
     w.attach_shape(b, disk(0.5)).unwrap();
-    w.sync_queries();
+    w.sync_queries().unwrap();
     let hit = w
         .cast_ray_f64(DVec2::new(1e8 + 3., 0.), -V::X, 10., QueryFilter2d::ALL)
         .unwrap();
@@ -796,7 +799,7 @@ fn nonlinear_collector_skips_nearer_surface() {
     let mut w = empty();
     let (_, far) = add(&mut w, BodyDesc2d::static_at(V::ZERO), platform());
     let (_, near) = add(&mut w, BodyDesc2d::static_at(V::Y * 2.), platform());
-    w.sync_queries();
+    w.sync_queries().unwrap();
     let view = w.query_view().unwrap();
     let hit = view
         .cast_shape_nonlinear_with_collector(
@@ -818,7 +821,7 @@ fn nonlinear_collector_skips_nearer_surface() {
             let a = w.create_body(BodyDesc2d::static_at(V::Y * y)).unwrap();
             w.attach_shape(a, platform()).unwrap();
         }
-        w.sync_queries();
+        w.sync_queries().unwrap();
         let hit = w
             .query_view()
             .unwrap()
@@ -917,12 +920,12 @@ fn solved_motor_replays_across_widths_and_workers() {
                 &[term(a, V::ZERO), term(b, V::ZERO)],
             )
             .unwrap();
-            w.step(DT, &scheduler).unwrap();
+            w.step_with_scheduler(DT, &scheduler).unwrap();
             let mut snap = World2dSnapshot::default();
             w.capture_snapshot(&mut snap);
             for _ in 0..2 {
                 w.restore_snapshot(&snap).unwrap();
-                w.step(DT, &scheduler).unwrap();
+                w.step_with_scheduler(DT, &scheduler).unwrap();
                 let h = exact(&w);
                 assert_eq!(*reference.get_or_insert(h), h);
             }

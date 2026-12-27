@@ -192,7 +192,7 @@ fn assert_invariants_2d(w: &mut World2d, shadow: &Shadow, seed: u64, step: usize
         );
     }
 
-    w.sync_queries();
+    w.sync_queries().unwrap();
     let ray = Ray2d {
         origin: Vec2::new(-12.0, 0.5),
         dir: Vec2::X,

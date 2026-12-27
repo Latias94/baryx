@@ -175,6 +175,7 @@ struct CustomBlock2d {
     candidate: Vec<ConstraintRow>,
     before: Vec<f32>,
     count: usize,
+    live: Vec<BodyId>,
     supports: Vec<BodyId>,
     owners: Vec<SolverOwner>,
     ends: Vec<Endpoint2d>,
@@ -191,6 +192,7 @@ impl Clone for CustomBlock2d {
             candidate: vec![ConstraintRow::default(); self.count],
             before: vec![0.0; self.count],
             count: self.count,
+            live: Vec::new(),
             supports: self.supports.clone(),
             owners: Vec::new(),
             ends: Vec::new(),
@@ -222,6 +224,7 @@ pub(crate) enum CustomStage {
 
 #[derive(Default)]
 pub(crate) struct Custom2d {
+    owner: baryx_core::ConstraintOwner,
     next: u64,
     blocks: Vec<CustomBlock2d>,
     spare: Vec<CustomBlock2d>,
@@ -231,6 +234,7 @@ pub(crate) struct Custom2d {
 impl Clone for Custom2d {
     fn clone(&self) -> Self {
         Self {
+            owner: Default::default(),
             next: self.next,
             blocks: self.blocks.clone(),
             spare: Vec::new(),
@@ -249,6 +253,12 @@ impl core::fmt::Debug for Custom2d {
 }
 
 impl Custom2d {
+    pub(super) fn adopt_handles(&mut self) {
+        for block in &mut self.blocks {
+            self.owner.adopt(&mut block.id);
+        }
+    }
+
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.blocks.is_empty()
@@ -539,6 +549,7 @@ impl Custom2d {
             if !active {
                 continue;
             }
+            b.live.clear();
             for &support in &b.supports {
                 let i = support.index as usize;
                 if !body_ids.is_valid(support.index, support.generation)
@@ -560,6 +571,7 @@ impl Custom2d {
                 if !b.owners.contains(&owner) {
                     b.owners.push(owner);
                 }
+                b.live.push(support);
                 b.ends.push(Endpoint2d {
                     body: support,
                     encoded: enc,
@@ -585,14 +597,17 @@ impl Custom2d {
             }
             b.candidate.resize(b.count, ConstraintRow::default());
             b.candidate[..b.count].copy_from_slice(&b.rows[..b.count]);
-            b.object.prepare_step(&mut ConstraintStageContext::new(
-                tick,
-                0,
-                b.h,
-                b.ordinal,
-                false,
-                &mut b.candidate[..b.count],
-            ));
+            b.object.prepare_step(
+                &mut ConstraintStageContext::new(
+                    tick,
+                    0,
+                    b.h,
+                    b.ordinal,
+                    false,
+                    &mut b.candidate[..b.count],
+                )
+                .with_live_supports(&b.live),
+            );
             validate_custom_rows(&b.candidate[..b.count])?;
             b.rows[..b.count].copy_from_slice(&b.candidate[..b.count]);
         }
@@ -634,28 +649,34 @@ impl Custom2d {
             let apply_bias = matches!(phase, CustomStage::Push);
             match phase {
                 CustomStage::Warm => {
-                    b.object.prepare_substep(&mut ConstraintStageContext::new(
-                        tick,
-                        step,
-                        b.h,
-                        b.ordinal,
-                        apply_bias,
-                        &mut b.candidate[..count],
-                    ));
+                    b.object.prepare_substep(
+                        &mut ConstraintStageContext::new(
+                            tick,
+                            step,
+                            b.h,
+                            b.ordinal,
+                            apply_bias,
+                            &mut b.candidate[..count],
+                        )
+                        .with_live_supports(&b.live),
+                    );
                     validate_custom_rows(&b.candidate[..count])?;
                     if !warm {
                         b.rows[..count].copy_from_slice(&b.candidate[..count]);
                         b.clear();
                         continue;
                     }
-                    b.object.warm_start(&mut ConstraintStageContext::new(
-                        tick,
-                        step,
-                        b.h,
-                        b.ordinal,
-                        apply_bias,
-                        &mut b.candidate[..count],
-                    ));
+                    b.object.warm_start(
+                        &mut ConstraintStageContext::new(
+                            tick,
+                            step,
+                            b.h,
+                            b.ordinal,
+                            apply_bias,
+                            &mut b.candidate[..count],
+                        )
+                        .with_live_supports(&b.live),
+                    );
                     validate_custom_rows(&b.candidate[..count])?;
                     for i in 0..count {
                         let row = &mut b.candidate[i];
@@ -687,7 +708,8 @@ impl Custom2d {
                                 b.ordinal,
                                 apply_bias,
                                 &mut b.candidate[..count],
-                            ),
+                            )
+                            .with_live_supports(&b.live),
                         );
                         validate_custom_rows(&b.candidate[..count])?;
                         if !(0..count).all(|j| j == i || b.candidate[j].impulse == b.before[j]) {
@@ -713,14 +735,17 @@ impl Custom2d {
                         let v = b.velocity(i, awake_states, readonly_states)?;
                         b.object.row_velocity(i, v);
                     }
-                    b.object.solve_rows(&mut ConstraintStageContext::new(
-                        tick,
-                        step,
-                        b.h,
-                        b.ordinal,
-                        apply_bias,
-                        &mut b.candidate[..count],
-                    ));
+                    b.object.solve_rows(
+                        &mut ConstraintStageContext::new(
+                            tick,
+                            step,
+                            b.h,
+                            b.ordinal,
+                            apply_bias,
+                            &mut b.candidate[..count],
+                        )
+                        .with_live_supports(&b.live),
+                    );
                     validate_custom_rows(&b.candidate[..count])?;
                     for i in 0..count {
                         let row = &mut b.candidate[i];
@@ -736,14 +761,17 @@ impl Custom2d {
                     }
                 }
                 CustomStage::Store => {
-                    b.object.store_impulses(&ConstraintStageContext::new(
-                        tick,
-                        step,
-                        b.h,
-                        b.ordinal,
-                        apply_bias,
-                        &mut b.candidate[..count],
-                    ));
+                    b.object.store_impulses(
+                        &ConstraintStageContext::new(
+                            tick,
+                            step,
+                            b.h,
+                            b.ordinal,
+                            apply_bias,
+                            &mut b.candidate[..count],
+                        )
+                        .with_live_supports(&b.live),
+                    );
                     continue;
                 }
             }
@@ -921,6 +949,7 @@ impl Custom2d {
                 candidate: vec![ConstraintRow::default(); nr],
                 before: vec![0.0; nr],
                 count: nr,
+                live: Vec::new(),
                 supports,
                 owners,
                 ends: Vec::new(),
@@ -928,6 +957,7 @@ impl Custom2d {
             });
         }
         Ok(Self {
+            owner: Default::default(),
             next,
             blocks,
             spare: Vec::new(),
@@ -1105,7 +1135,7 @@ impl World2d {
             &mut owners,
         )?;
 
-        let id = UserConstraintId::from_raw(self.custom.next);
+        let id = self.custom.owner.bind(self.custom.next);
         let next = id
             .raw()
             .checked_add(1)
@@ -1122,6 +1152,7 @@ impl World2d {
             candidate: vec![ConstraintRow::default(); count],
             before: vec![0.0; count],
             count,
+            live: Vec::new(),
             supports: Vec::new(),
             owners,
             ends: Vec::new(),
@@ -1147,6 +1178,14 @@ impl World2d {
         Ok(())
     }
 
+    /// Resolve a portable constraint ordinal after importing a snapshot.
+    pub fn constraint_handle(&self, ordinal: u64) -> Option<UserConstraintId> {
+        let blocks = &self.custom.blocks;
+        blocks
+            .binary_search_by_key(&ordinal, |b| b.id.raw())
+            .ok()
+            .map(|i| blocks[i].id)
+    }
     /// Borrows a live registered [`CustomConstraint2d`] by ID and concrete type.
     pub fn custom_constraint<T: CustomConstraint2d + 'static>(
         &self,
@@ -1166,13 +1205,19 @@ impl World2d {
         &mut self,
         id: UserConstraintId,
     ) -> Option<&mut T> {
-        self.custom
+        let i = self
+            .custom
             .blocks
-            .iter_mut()
-            .find(|b| b.id == id)?
-            .object
-            .any()
-            .downcast_mut()
+            .iter()
+            .position(|b| b.id == id && b.object.as_any().is::<T>())?;
+        let block = &self.custom.blocks[i];
+        for &body in block.object.bodies().iter().chain(&block.supports) {
+            if self.body_ids.is_valid(body.index, body.generation) {
+                self.wake_queue.push(body.index as usize);
+            }
+        }
+        self.flush_wakes();
+        self.custom.blocks[i].object.any().downcast_mut()
     }
 }
 

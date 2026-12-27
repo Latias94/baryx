@@ -2,29 +2,58 @@ use super::*;
 impl<P: WorldPos3> World3dCore<P> {
     /// Suppress contacts and sweeps for two distinct bodies until removal or destruction.
     pub fn ignore_body_pair(&mut self, a: BodyId, b: BodyId) -> Result<(), PhysicsError> {
-        self.edit_pair(a, b, true)
+        self.edit_pair(a, b, 0, true)
     }
     /// Allow the pair again, subject to other filters and joint exclusions.
     pub fn remove_ignored_body_pair(&mut self, a: BodyId, b: BodyId) -> Result<(), PhysicsError> {
-        self.edit_pair(a, b, false)
+        self.edit_pair(a, b, 0, false)
     }
     /// Test a persistent exclusion in either order.
     pub fn is_body_pair_ignored(&self, a: BodyId, b: BodyId) -> bool {
         self.s.ignored.contains(a, b)
     }
-    fn edit_pair(&mut self, a: BodyId, b: BodyId, value: bool) -> Result<(), PhysicsError> {
+    /// Add an idempotent exclusion in layer 0 (host) or 1..=63 (independent sources).
+    pub fn ignore_pair_in_layer(
+        &mut self,
+        a: BodyId,
+        b: BodyId,
+        layer: u8,
+    ) -> Result<(), PhysicsError> {
+        self.edit_pair(a, b, layer, true)
+    }
+    /// Release only this source's exclusion, retaining all other layers.
+    pub fn unignore_pair_in_layer(
+        &mut self,
+        a: BodyId,
+        b: BodyId,
+        layer: u8,
+    ) -> Result<(), PhysicsError> {
+        self.edit_pair(a, b, layer, false)
+    }
+    fn edit_pair(
+        &mut self,
+        a: BodyId,
+        b: BodyId,
+        layer: u8,
+        value: bool,
+    ) -> Result<(), PhysicsError> {
         if a == b {
             return Err(PhysicsError::InvalidParameter);
         }
         self.s.slot(a)?;
         self.s.slot(b)?;
-        if self.is_body_pair_ignored(a, b) != value {
+        let bit = 1u64
+            .checked_shl(layer.into())
+            .ok_or(PhysicsError::InvalidParameter)?;
+        let old = self.s.ignored.mask(a, b);
+        let new = if value { old | bit } else { old & !bit };
+        if (old == 0) != (new == 0) {
             self.preflight_wake(a)?;
             self.preflight_wake(b)?;
             self.wake_body(a)?;
             self.wake_body(b)?;
-            self.s.ignored.set(a, b, value);
         }
+        self.s.ignored.set_mask(a, b, new);
         Ok(())
     }
 }
@@ -394,6 +423,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             world.refresh_all()?;
             world.publish()?;
+            world.s.custom.shift_cables(d)?;
             world.edit_extensions(|_, e| e.on_shift_origin_3d(d))
         })?;
         for m in &mut self.moves {
@@ -409,6 +439,9 @@ impl<P: WorldPos3> World3dCore<P> {
 impl<P: WorldPos3> World3dCore<P> {
     /// Borrow a live descriptor, including constraints in frozen islands.
     pub fn joint_desc(&self, id: JointId) -> Option<&JointDesc3d> {
+        self.joint_link(id).map(|j| &j.desc)
+    }
+    fn joint_link(&self, id: JointId) -> Option<&Link> {
         self.s
             .links
             .iter()
@@ -421,8 +454,32 @@ impl<P: WorldPos3> World3dCore<P> {
                     .flat_map(|slab| &slab.joints),
             )
             .find(|j| j.id == id)
-            .map(|j| &j.desc)
     }
+    /// Seconds accumulated towards sleep for a live body.
+    pub fn body_sleep_time(&self, id: BodyId) -> Option<f32> {
+        Some(self.s.sim(self.s.slot(id).ok()?).sleep)
+    }
+    /// Pose before the pending edit or last published move, or the current pose if stationary.
+    pub fn body_prev_transform(&self, id: BodyId) -> Option<BodyPose3d<P>> {
+        let current = self.body_transform(id)?;
+        Some(
+            self.s
+                .pending_moves
+                .iter()
+                .chain(&self.moves)
+                .find(|m| m.body_id == id)
+                .map_or(current, |m| m.prev_pose),
+        )
+    }
+    /// Cached linear, angular and scalar impulses, phase and last substep duration.
+    pub fn joint_warm_start(&self, id: JointId) -> Option<JointWarmStart3d> {
+        Some(self.joint_link(id)?.cache)
+    }
+    /// Stored contact hook latch, or zero if unset.
+    pub fn one_way_latch(&self, a: ShapeId, b: ShapeId) -> u64 {
+        self.s.passage.get([a.min(b), a.max(b)])
+    }
+
     fn edit_joint(&mut self, id: JointId, mut d: JointDesc3d, row: Option<usize>) -> Res {
         let prev = *self.joint_desc(id).ok_or(BAD)?;
         check(

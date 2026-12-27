@@ -144,26 +144,70 @@ fn penetration_budget(a: &Shape2d, b: &Shape2d, slop: f32) -> f32 {
     min_f32(slop, 0.25 * min_f32(width(a), width(b)))
 }
 
-// Use the signed sweep angles, including any full turns. Rotating a disk
-// moves only its center for support purposes, but still affects friction.
+// A separating witness can switch corners during a rotation. Track the
+// support envelope in the original contact normal throughout the sweep.
+struct Support<'a> {
+    shape: &'a Shape2d,
+    offset: Vec2,
+    rotation: Rot2,
+    angle: f32,
+}
+impl Support<'_> {
+    fn height(&self, n: Vec2, t: f32) -> f32 {
+        let q = Rot2::from_radians(self.angle * t) * self.rotation;
+        let d = q.inv_rotate(n);
+        // Round radii cancel in the difference of two support heights.
+        let extent = match self.shape.primitive() {
+            Shape2d::Circle(c) => d.dot(c.center),
+            Shape2d::Box(b) => d.abs().dot(b.half_extents),
+            Shape2d::Capsule(c) => max_f32(d.dot(c.a), d.dot(c.b)),
+            Shape2d::Segment(s) => max_f32(d.dot(s.a), d.dot(s.b)),
+            Shape2d::ChainSegment(s) => max_f32(d.dot(s.a), d.dot(s.b)),
+            Shape2d::Polygon(p) => p
+                .vertices()
+                .iter()
+                .map(|&v| d.dot(v))
+                .fold(f32::NEG_INFINITY, max_f32),
+            Shape2d::Scaled(s) => {
+                return Self {
+                    shape: s.shape(),
+                    ..*self
+                }
+                .height(n, t);
+            }
+        };
+        d.dot(self.offset) + extent
+    }
+    fn curvature(&self) -> f32 {
+        if self.angle == 0. {
+            return 0.;
+        }
+        let bounds = self.shape.compute_aabb(Transform2 {
+            p: self.offset,
+            q: Rot2::IDENTITY,
+        });
+        self.angle * self.angle * radius(bounds, Vec2::ZERO)
+    }
+}
 fn fraction_plus_slop(
     hit: &ShapeCastHit2d,
     relative: Vec2,
-    (arm, angle): (Vec2, f32),
-    (target_arm, target_angle): (Vec2, f32),
+    a: Support<'_>,
+    b: Support<'_>,
     budget: f32,
 ) -> f32 {
     let rest = 1. - hit.fraction;
+    let n = hit.contact_normal;
+    let ha = a.height(-n, hit.fraction);
+    let hb = b.height(n, hit.fraction);
     let intrusion = |u: f32| {
         let t = u * rest;
-        let dr = Rot2::from_radians(angle * t).rotate(arm) - arm;
-        let dt = Rot2::from_radians(target_angle * t).rotate(target_arm) - target_arm;
-        -hit.contact_normal.dot(relative * t + dr - dt)
+        let at = hit.fraction + t;
+        -n.dot(relative * t) + (a.height(-n, at) - ha) + (b.height(n, at) - hb)
     };
-    let error = (angle * angle * arm.length() + target_angle * target_angle * target_arm.length())
-        * rest
-        * rest
-        * 0.125;
+    // Each vertex arc lies below its chord plus this error. Taking the
+    // maximum over vertices preserves that upper bound across switches.
+    let error = (a.curvature() + b.curvature()) * rest * rest * 0.125;
     first_crossing(&intrusion, budget, (0., 0.), (1., intrusion(1.)), error, 16)
         .map_or(1., |u| hit.fraction + rest * u)
 }
@@ -788,10 +832,9 @@ impl World2d {
             }
             self.disabled_pairs.sort_unstable();
         }
-        for _ in 0..8 {
+        for _ in 0..16 {
             let mut worst = 0.;
-            // Solve movable pairs first, then static-wall containment pairs last so static world
-            // geometry always acts as an impenetrable boundary under kinematic crushes (`M4-P1-1`).
+            // Resolve dynamic pushes before prescribed walls, including rotating tumblers.
             for static_pass in [false, true] {
                 for &(a, b) in &pairs[base..] {
                     if hooks.is_some()
@@ -803,15 +846,15 @@ impl World2d {
                         continue;
                     }
                     let (sa, sb) = (&self.shapes[a as usize], &self.shapes[b as usize]);
-                    let has_static = self
+                    let has_wall = self
                         .body_slots
                         .get(sa.body_id.index as usize)
-                        .is_some_and(|s| s.body_type() == BodyType::Static)
+                        .is_some_and(|s| s.body_type() != BodyType::Dynamic)
                         || self
                             .body_slots
                             .get(sb.body_id.index as usize)
-                            .is_some_and(|s| s.body_type() == BodyType::Static);
-                    if has_static != static_pass {
+                            .is_some_and(|s| s.body_type() != BodyType::Dynamic);
+                    if has_wall != static_pass {
                         continue;
                     }
                     let pose = |s: &ShapeRecord2d| {
@@ -1370,8 +1413,18 @@ impl World2d {
             let allow = fraction_plus_slop(
                 &hit,
                 rel,
-                (ra, angle),
-                (support_arm, other_angle),
+                Support {
+                    shape: &moving.shape,
+                    offset,
+                    rotation: pivot.q,
+                    angle,
+                },
+                Support {
+                    shape,
+                    offset: target_arm,
+                    rotation: q,
+                    angle: other_angle,
+                },
                 penetration_budget(&moving.shape, shape, self.config.linear_slop),
             );
             if allow >= 1. {

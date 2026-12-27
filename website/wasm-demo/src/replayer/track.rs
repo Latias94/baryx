@@ -223,13 +223,13 @@ impl LoadedTrack {
                         w.capture_snapshot(&mut backup);
                         let res = (|| -> Result<(), PhysicsError> {
                             for _ in 0..(delta - 1) {
-                                w.step(fixed_dt, &InlineScheduler)?;
+                                w.step_with_scheduler(fixed_dt, &InlineScheduler)?;
                             }
                             if let Some(raw) = cmd_bytes {
                                 let cmds = decode_commands_2d(raw)?;
                                 apply_commands_2d(w, &cmds)?;
                             }
-                            w.step(fixed_dt, &InlineScheduler)?;
+                            w.step_with_scheduler(fixed_dt, &InlineScheduler)?;
                             if w.step_index() != target_tick
                                 || w.canonical_digest(DigestMode::ExactInternal)? != target_digest
                             {
@@ -325,14 +325,14 @@ impl LoadedTrack {
                             return Err(PhysicsError::BinaryMalformed);
                         }
                         for _ in (cur_tick + 1)..frame.tick {
-                            w.step(fixed_dt, &InlineScheduler)?;
+                            w.step_with_scheduler(fixed_dt, &InlineScheduler)?;
                         }
                         if let Some(raw) = frame.commands.as_ref().map(|c| c.as_bytes(&self.bytes))
                         {
                             let cmds = decode_commands_2d(raw)?;
                             apply_commands_2d(w, &cmds)?;
                         }
-                        w.step(fixed_dt, &InlineScheduler)?;
+                        w.step_with_scheduler(fixed_dt, &InlineScheduler)?;
                         cur_tick = frame.tick;
                     }
                     if w.step_index() != target_tick {

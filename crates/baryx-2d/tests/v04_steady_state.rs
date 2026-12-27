@@ -253,7 +253,7 @@ fn v04_steady_state_step_pull_step_snapshot_and_raycast_zero_alloc() {
     // Warm up step, pull-step, cancel-step, snapshot capture/restore (including alternating
     // concrete custom constraint types in slot 0 via `spare` recycling), and raycast capacities.
     for _ in 0..8 {
-        world.step(dt, &InlineScheduler).unwrap();
+        world.step_with_scheduler(dt, &InlineScheduler).unwrap();
     }
     world.capture_snapshot(&mut snap);
     world.remove_custom_constraint(damper_id).unwrap();
@@ -263,7 +263,7 @@ fn v04_steady_state_step_pull_step_snapshot_and_raycast_zero_alloc() {
             stiffness: 4.0,
         })
         .unwrap();
-    world.step(dt, &InlineScheduler).unwrap();
+    world.step_with_scheduler(dt, &InlineScheduler).unwrap();
     world.capture_snapshot(&mut snap_alt);
 
     // Warm up alternating restores and pull-step drop-rollback so spare pools and scratch buffers settle.
@@ -292,7 +292,7 @@ fn v04_steady_state_step_pull_step_snapshot_and_raycast_zero_alloc() {
     // Measure steady-state allocations: MUST be 0 across all hot operations including
     // alternating concrete custom-constraint snapshot restores and RAII pull-step drop-rollback!
     let before = COUNTER.counts();
-    world.step(dt, &InlineScheduler).unwrap();
+    world.step_with_scheduler(dt, &InlineScheduler).unwrap();
     world.capture_snapshot(&mut snap);
     {
         let mut step = world.begin_step(dt).unwrap();
@@ -306,7 +306,7 @@ fn v04_steady_state_step_pull_step_snapshot_and_raycast_zero_alloc() {
     let hit = world.cast_ray(ray, QueryFilter2d::ALL);
     assert!(hit.is_some());
     world.restore_snapshot(&snap_alt).unwrap();
-    world.step(dt, &InlineScheduler).unwrap();
+    world.step_with_scheduler(dt, &InlineScheduler).unwrap();
     world.restore_snapshot(&snap).unwrap();
     let after = COUNTER.counts();
     assert_eq!(

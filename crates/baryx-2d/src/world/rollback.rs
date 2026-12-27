@@ -60,6 +60,21 @@ pub(super) struct SyncPublication {
 
 impl World2d {
     /// Captures a Two-Tier CoW rollback snapshot in-place into `dst` (**0 steady-state allocations**).
+    pub fn capture_snapshot_read_only(
+        &self,
+        dst: &mut World2dSnapshot,
+    ) -> Result<(), PhysicsError> {
+        if dst.valid {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        self.capture_snapshot(dst);
+        Ok(())
+    }
+    /// Release shared roots while retaining storage for subsequent captures.
+    pub fn reclaim_snapshot(&mut self, dst: &mut World2dSnapshot) {
+        self.recycle_snapshot(dst);
+    }
+    /// Capture into a reusable slot, replacing any previous contents.
     pub fn capture_snapshot(&self, dst: &mut World2dSnapshot) {
         self.extensions.capture(&mut dst.extensions);
         self.capture_core(dst);
@@ -186,6 +201,7 @@ impl World2d {
     }
     fn restore_core(&mut self, snapshot: &World2dSnapshot) {
         snapshot.custom.copy_to(&mut self.custom);
+        self.custom.adopt_handles();
         self.undo.recording = false;
         self.dense.clear();
         self.solver_scratch.body_to_encoded.clear();

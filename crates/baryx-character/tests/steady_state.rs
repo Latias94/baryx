@@ -52,7 +52,7 @@ fn check_2d() {
             )
             .unwrap();
     }
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let query = world.query_view().unwrap();
     let mut character =
         CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::Y * 0.82).unwrap();
@@ -159,7 +159,7 @@ fn check_registered_2d() {
             ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(4., 0.25)).unwrap())),
         )
         .unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let mut player = CharacterVirtual2d::register(
         &mut world,
         11,
@@ -176,7 +176,7 @@ fn check_registered_2d() {
     assert_reuses_allocations(|_| {
         commands.clear();
         world.restore_snapshot(&snap).unwrap();
-        world.sync_queries();
+        world.sync_queries().unwrap();
         player
             .extended_update(
                 0.25,
@@ -279,7 +279,7 @@ fn check_peers_and_sensors_2d() {
         ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(0.4, 0.8)).unwrap()));
     sensor_desc.is_sensor = true;
     world.attach_shape(sensor, sensor_desc).unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let query = world.query_view().unwrap();
     let mut settings = CharacterSettings2d::default();
     settings.filter.sensor_mode = SensorMode::Include;
@@ -407,7 +407,7 @@ fn check_character_debug_draw_zero_alloc() {
                 ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(6.0, 0.25)).unwrap())),
             )
             .unwrap();
-        world.sync_queries();
+        world.sync_queries().unwrap();
         let query = world.query_view().unwrap();
         let mut player =
             CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::Y * 0.82).unwrap();
@@ -580,7 +580,7 @@ fn check_character_parity_2d() {
     world
         .set_body_velocity(pusher, Vec2::new(10.0, 0.0), 0.0)
         .unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let query = world.query_view().unwrap();
 
     let crouch = Shape2d::Capsule(Capsule2d {

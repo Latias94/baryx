@@ -5,6 +5,10 @@ use baryx_foundation::math::DVec2;
 
 impl World2d {
     /// Hashes public kinematics or the full simulation state for deterministic replay.
+    pub fn state_digest(&self, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
+        self.canonical_digest(mode)
+    }
+    /// Compatibility alias for the canonical state digest.
     pub fn canonical_digest(&self, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
         let mut h = CanonicalHasher::new(match mode {
             DigestMode::Semantic => "baryx.world2d.v1",
@@ -278,6 +282,10 @@ impl World2d {
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
     /// Hashes authoritative world positions. Exact replay also includes origin and local state.
+    pub fn state_digest(&self, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
+        self.canonical_digest(mode)
+    }
+    /// Compatibility alias for the canonical state digest.
     pub fn canonical_digest(&self, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
         let mut h = CanonicalHasher::new(match mode {
             DigestMode::Semantic => "baryx.world2d.f64.v1",

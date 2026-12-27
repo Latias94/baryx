@@ -6,7 +6,11 @@ impl World2d {
     /// Advances the simulation by fixed timestep `dt` (`> 0.0`) using `scheduler`.
     ///
     /// Performs **zero heap allocations in steady state** once internal scratch capacities warm up.
-    pub fn step(&mut self, dt: f32, scheduler: &dyn TaskScheduler) -> Result<(), PhysicsError> {
+    pub fn step_with_scheduler(
+        &mut self,
+        dt: f32,
+        scheduler: &dyn TaskScheduler,
+    ) -> Result<(), PhysicsError> {
         self.step_internal(dt, scheduler, None, None, None)
     }
 

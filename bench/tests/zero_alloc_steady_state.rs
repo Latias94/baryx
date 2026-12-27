@@ -58,7 +58,7 @@ fn step_snapshot_restore_and_raycast_perform_zero_steady_state_allocations() {
     let mut query_out: Vec<ShapeId> = Vec::with_capacity(64);
     let query_box = Aabb2::new(Vec2::new(-3.0, -1.0), Vec2::new(3.0, 5.0));
     for _ in 0..40 {
-        world.step(1.0 / 60.0, &sched).unwrap();
+        world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
     }
     world.capture_snapshot(&mut snap);
     world.restore_snapshot(&snap).unwrap();
@@ -69,7 +69,7 @@ fn step_snapshot_restore_and_raycast_perform_zero_steady_state_allocations() {
     // Begin strict steady-state zero-allocation audit.
     let before = ALLOCATOR.counts();
     for _ in 0..10 {
-        world.step(1.0 / 60.0, &sched).unwrap();
+        world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
         let hit = world.cast_ray(ray, CollisionFilter::ALL);
         assert!(hit.is_some());
         world.query_aabb(query_box, CollisionFilter::ALL, &mut query_out);
@@ -79,13 +79,13 @@ fn step_snapshot_restore_and_raycast_perform_zero_steady_state_allocations() {
     }
     world.capture_snapshot(&mut snap);
     for _ in 0..5 {
-        world.step(1.0 / 60.0, &sched).unwrap();
+        world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
     }
     world.restore_snapshot(&snap).unwrap();
     let post_rb_hit = world.cast_ray(ray, CollisionFilter::ALL);
     assert!(post_rb_hit.is_some());
     for _ in 0..5 {
-        world.step(1.0 / 60.0, &sched).unwrap();
+        world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
     }
 
     assert_eq!(ALLOCATOR.counts(), before);

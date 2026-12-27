@@ -179,6 +179,7 @@ struct LinkSweep {
 pub(super) struct Trees<P> {
     ids: IdPool,
     shape_ids: IdPool,
+    shape_owners: Vec<BodyId>,
     entries: Vec<Entry<P>>,
     spare: Vec<Entry<P>>,
     empty: EmptyTopology,
@@ -339,10 +340,17 @@ impl<P: WorldPos3> Trees<P> {
         (c.id, c.link, &c.desc)
     }
     pub(super) fn collider_body(&self, shape: ShapeId) -> Option<BodyId> {
-        self.entries
-            .iter()
-            .find(|e| e.shapes.iter().any(|c| c.id == shape))
-            .map(|e| e.id.body())
+        if !self.shape_ids.is_valid(shape.index, !shape.generation) {
+            return None;
+        }
+        self.shape_owners.get(shape.index as usize).copied()
+    }
+    fn set_shape_owner(&mut self, shape: ShapeId, owner: BodyId) {
+        let i = shape.index as usize;
+        if i >= self.shape_owners.len() {
+            self.shape_owners.resize(i + 1, BodyId::NULL);
+        }
+        self.shape_owners[i] = owner;
     }
     pub(super) fn has_sleepers(&self) -> bool {
         self.entries.iter().any(|entry| entry.sleeping)
@@ -403,6 +411,7 @@ impl<P: WorldPos3> Trees<P> {
         d.clear_step();
         self.ids.copy_into(&mut d.ids);
         self.shape_ids.copy_into(&mut d.shape_ids);
+        d.shape_owners.clone_from(&self.shape_owners);
         while d.entries.len() > self.entries.len() {
             if let Some(mut entry) = d.entries.pop() {
                 entry.shapes.clone_from(&d.empty.shapes);
@@ -559,6 +568,7 @@ impl<P: WorldPos3> World3dCore<P> {
         )?);
         let (slot, generation) = trees.shape_ids.try_alloc()?;
         collider.id = ShapeId::from_raw(slot, !generation);
+        trees.set_shape_owner(collider.id, id.0.body());
         trees.clear_step();
         let e = &mut trees.entries[i];
         Arc::make_mut(&mut e.shapes).push(collider);

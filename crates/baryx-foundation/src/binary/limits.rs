@@ -26,11 +26,11 @@ impl Default for BinaryLimits {
             max_bodies: 65_536,
             max_shapes: 131_072,
             max_joints: 65_536,
-            max_vertices: 1_048_576,
-            max_triangles: 1_048_576,
+            max_vertices: 16_785_409,
+            max_triangles: 16_777_216,
             max_sections: 64,
             max_extensions: 64,
-            max_total_bytes: 32 << 20,
+            max_total_bytes: 160 << 20,
         }
     }
 }

@@ -49,7 +49,7 @@ fn filtered_queries() {
         shapes.push(w.attach_shape(id, d).unwrap());
         ids.push(id);
     }
-    w.sync_queries();
+    w.sync_queries().unwrap();
     let cast = |f: QueryFilter2d| w.cast_ray(ray(), f);
     let all = QueryFilter2d::ALL;
     assert!(cast(all).unwrap().started_inside);
@@ -240,7 +240,7 @@ fn exercise(mode: SimdMode, workers: usize) -> ([u8; 32], [u8; 32]) {
             w.ignore_body_pair(a, b).unwrap();
         }
     }
-    w.step(DT, &scheduler).unwrap();
+    w.step_with_scheduler(DT, &scheduler).unwrap();
     (
         digest(&w),
         w.last_determinism_log().entries().last().unwrap().digest,

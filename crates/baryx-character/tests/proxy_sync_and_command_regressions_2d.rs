@@ -28,7 +28,7 @@ fn character_2d_inner_proxy_skips_unchanged_pose_and_matches_3d_parity() {
     .unwrap();
     let mut commands = CharacterCommandBuffer2d::new();
     let mut ordered = CommandBuffer2d::default();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let view = world.query_view().unwrap();
     player.sync_inner_body(&view, &mut commands).unwrap();
     player.sync_inner_body(&view, &mut ordered).unwrap();
@@ -61,7 +61,7 @@ fn character_2d_inner_proxy_skips_unchanged_pose_and_matches_3d_parity() {
     world.apply_batch_ordered(&mut [ordered]).unwrap();
     assert_eq!(world.body_transform(proxy).unwrap().p, Vec2::X);
     assert_eq!(world.body_velocity(proxy), Some((Vec2::ZERO, 0.)));
-    world.sync_queries();
+    world.sync_queries().unwrap();
     player
         .update(
             1. / 60.,
@@ -92,7 +92,7 @@ fn wide_proxy_preserves_absolute_pose_and_rejects_local_overflow() {
     )
     .unwrap();
     let mut commands = CharacterCommandBuffer2dF64::new();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let view = world.query_view().unwrap();
     player.sync_inner_body(&view, &mut commands).unwrap();
     assert!(commands.poses().is_empty());
@@ -103,7 +103,7 @@ fn wide_proxy_preserves_absolute_pose_and_rejects_local_overflow() {
     assert!(commands.apply(&mut world).is_err());
     assert_eq!(world.body_transform(proxy).unwrap().p, pos);
     commands.clear();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     player
         .sync_inner_body(&world.query_view().unwrap(), &mut commands)
         .unwrap();
@@ -191,7 +191,7 @@ fn character_2d_and_3d_set_shape_and_commit_motion_atomic_on_proxy_error() {
     let stance = player.register_shape(circle(0.25)).unwrap();
     let mut commands = CharacterCommandBuffer2d::new();
     commands.push_proxy_pose(proxy, Vec2::X, Rot2::IDENTITY);
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let view = world.query_view().unwrap();
     player.set_relative_velocity(Vec2::X).unwrap();
     for swap in [true, false] {

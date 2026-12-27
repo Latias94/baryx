@@ -121,7 +121,7 @@ delta_contract!(
     DeltaEncoder2d,
     DeltaDecoder2d,
     scene_2d,
-    |w: &mut d2::World2d| w.step(DT, &InlineScheduler).unwrap(),
+    |w: &mut d2::World2d| w.step_with_scheduler(DT, &InlineScheduler).unwrap(),
     |w: &mut d2::World2d, id| w
         .set_body_transform(id, w.body_transform(id).unwrap())
         .unwrap(),
@@ -143,7 +143,7 @@ delta_contract!(
         w.attach_shape(id, circle()).unwrap();
         (w, id)
     },
-    |w: &mut d2::World2dF64| w.step(DT, &InlineScheduler).unwrap(),
+    |w: &mut d2::World2dF64| w.step_with_scheduler(DT, &InlineScheduler).unwrap(),
     |w: &mut d2::World2dF64, id| w
         .set_body_transform_f64(id, w.body_transform_f64(id).unwrap())
         .unwrap(),
@@ -511,12 +511,12 @@ recording_contract!(
     DeltaEncoder2d,
     DeltaDecoder2d,
     canonical_digest,
-    |w: &mut d2::World2d| w.step(DT, &InlineScheduler).unwrap(),
+    |w: &mut d2::World2d| w.step_with_scheduler(DT, &InlineScheduler).unwrap(),
     |r: &WorldReplayer2d<'_>, w: &mut d2::World2d, id| {
         r.restore_frame_with_stepper(1, w, |w, _, dt| {
             assert!(w.body_velocity(id).unwrap().0.x > 0.);
             w.set_gravity(Vec2::Y)?;
-            w.step(dt, &InlineScheduler)
+            w.step_with_scheduler(dt, &InlineScheduler)
         })
         .unwrap();
     }

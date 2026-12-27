@@ -100,7 +100,7 @@ fn bullet_respects_noncolliding_joint() {
         *max_length = 3.0;
     }
     w.create_joint(joint).unwrap();
-    w.step(DT, &InlineScheduler).unwrap();
+    w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     assert!(w.body_transform(b).unwrap().p.x > 0.99);
 }
 
@@ -117,7 +117,7 @@ fn bullet_checks_bilateral_masks_per_shape() {
         )
         .unwrap();
     }
-    w.step(DT, &InlineScheduler).unwrap();
+    w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     assert!(w.body_transform(b).unwrap().p.x > 0.99);
 }
 
@@ -125,7 +125,7 @@ fn bullet_checks_bilateral_masks_per_shape() {
 fn grazing_circle_stops_at_analytic_toi() {
     let (mut w, b, _) = bullet_scene(0.15);
     w.attach_shape(b, circle(0.1)).unwrap();
-    w.step(DT, &InlineScheduler).unwrap();
+    w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     let p = w.body_transform(b).unwrap().p;
     assert!(
         abs_f32(p.x + sqrt_f32(0.2 * 0.2 - 0.15 * 0.15)) < 1e-5,
@@ -148,7 +148,7 @@ fn offset_compound_sweeps_each_convex_shape() {
         s.local_transform.p = -Vec2::Y;
         s.density = 0.0;
         w.attach_shape(b, s).unwrap();
-        w.step(DT, &InlineScheduler).unwrap();
+        w.step_with_scheduler(DT, &InlineScheduler).unwrap();
         let x = w.body_transform(b).unwrap().p.x;
         assert!(abs_f32(x + 0.2) < 1e-4, "{shape:?} {x}");
     }
@@ -163,7 +163,7 @@ fn sleeper(scale: f32) -> (World2d, BodyId) {
         })
         .unwrap();
     w.attach_shape(b, circle(0.5)).unwrap();
-    w.step(0.6, &InlineScheduler).unwrap();
+    w.step_with_scheduler(0.6, &InlineScheduler).unwrap();
     assert_eq!(w.is_body_awake(b), Some(false));
     (w, b)
 }
@@ -201,11 +201,11 @@ fn static_attachment_and_teleport_wake_new_overlaps() {
             .unwrap();
         w.attach_shape(wall, circle(0.5)).unwrap();
         if teleport {
-            w.step(DT, &InlineScheduler).unwrap();
+            w.step_with_scheduler(DT, &InlineScheduler).unwrap();
             assert_eq!(w.is_body_awake(b), Some(false));
             w.set_body_transform(wall, at(0.8)).unwrap();
         }
-        w.step(DT, &InlineScheduler).unwrap();
+        w.step_with_scheduler(DT, &InlineScheduler).unwrap();
         assert_eq!(w.is_body_awake(b), Some(true));
         assert!(w.body_transform(b).unwrap().p.x < 0.0);
     }
@@ -221,7 +221,7 @@ fn zero_sleep_time_still_requires_rest() {
     .unwrap();
     let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
     w.set_body_velocity(b, Vec2::X * 10.0, 0.0).unwrap();
-    w.step(DT, &InlineScheduler).unwrap();
+    w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     assert_eq!(w.is_body_awake(b), Some(true));
     assert_eq!(w.body_velocity(b).unwrap().0.x, 10.0);
 }
@@ -238,16 +238,16 @@ fn circles(x: f32) -> (World2d, BodyId) {
 #[test]
 fn speculative_recontact_does_not_end_touching() {
     let (mut w, b) = circles(1.0);
-    w.step(DT, &InlineScheduler).unwrap();
+    w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     assert_eq!(w.events().contacts[0].kind, ContactEventKind::Begin);
     w.set_body_transform(b, at(1.01)).unwrap();
     w.set_body_velocity(b, -Vec2::X * 2.0, 0.0).unwrap();
-    w.step(DT, &InlineScheduler).unwrap();
+    w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     assert!(w.body_velocity(b).unwrap().0.x > -2.0);
     assert!(w.events().contacts.is_empty());
     w.set_body_transform(b, at(1.01)).unwrap();
     w.set_body_velocity(b, Vec2::ZERO, 0.0).unwrap();
-    w.step(DT, &InlineScheduler).unwrap();
+    w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     assert_eq!(w.events().contacts.len(), 1);
     assert_eq!(w.events().contacts[0].kind, ContactEventKind::End);
 }
@@ -261,7 +261,7 @@ fn kinematic_half_turn_is_committed() {
             ..BodyDesc2d::kinematic_at(Vec2::ZERO)
         })
         .unwrap();
-    w.step(1.0, &InlineScheduler).unwrap();
+    w.step_with_scheduler(1.0, &InlineScheduler).unwrap();
     let q = w.body_transform(b).unwrap().q;
     assert_eq!(q.sin, 0.0);
     assert!(q.cos < -0.999);
@@ -304,7 +304,7 @@ fn high_friction_remains_encodable() {
         )
         .unwrap();
     }
-    w.step(DT, &InlineScheduler).unwrap();
+    w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     w.canonical_digest(DigestMode::ExactInternal).unwrap();
     assert!(w.events().quarantined.is_empty());
 }
@@ -342,7 +342,7 @@ fn sub_ulp_motion_accumulates_in_world_coordinates() {
         )
         .unwrap();
     for _ in 0..60 {
-        w.step(DT, &InlineScheduler).unwrap();
+        w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     }
     assert!((w.body_transform_f64(b).unwrap().p.x - 1_000_001.0).abs() < 1e-6);
     assert_eq!(w.inner().body_transform(b).unwrap().p.x, 1_000_001.0);
@@ -377,7 +377,7 @@ fn strict_configuration_is_atomic() {
         assert_eq!(w.set_config(config), Err(PhysicsError::InvalidParameter));
         assert_eq!(*w.config(), SolverConfig::default());
     }
-    w.step(DT, &InlineScheduler).unwrap();
+    w.step_with_scheduler(DT, &InlineScheduler).unwrap();
 }
 
 #[test]
@@ -393,7 +393,7 @@ fn extra_substeps_match_an_equivalent_fixed_step_count() {
         )
         .unwrap();
         let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
-        w.step(1.0, &InlineScheduler).unwrap();
+        w.step_with_scheduler(1.0, &InlineScheduler).unwrap();
         w.body_transform(b).unwrap().p.y
     };
     assert_eq!(fall(1, 3), fall(4, 0));
@@ -416,7 +416,7 @@ fn extra_solver_iterations_propagate_a_coupled_contact() {
             .unwrap();
         w.attach_shape(c, circle(0.5)).unwrap();
         w.set_body_velocity(c, -Vec2::X, 0.0).unwrap();
-        w.step(DT, &InlineScheduler).unwrap();
+        w.step_with_scheduler(DT, &InlineScheduler).unwrap();
         // Normal velocity residual across the dynamic pair should converge to zero.
         abs_f32(w.body_velocity(c).unwrap().0.x - w.body_velocity(b).unwrap().0.x)
     };
@@ -433,7 +433,7 @@ fn linear_slop_controls_touching_without_masking_penetration() {
             ..Default::default()
         })
         .unwrap();
-        w.step(DT, &InlineScheduler).unwrap();
+        w.step_with_scheduler(DT, &InlineScheduler).unwrap();
         (w.events().contacts.len(), w.body_transform(b).unwrap().p.x)
     };
     assert_eq!(solve(1.003, 0.005).0, 1);
@@ -454,7 +454,7 @@ fn stage_log_uses_one_tick_and_distinguishes_kinematic_poses() {
         w.create_body(BodyDesc2d::kinematic_at(Vec2::X * x))
             .unwrap();
         for tick in 1..=2 {
-            w.step(DT, &InlineScheduler).unwrap();
+            w.step_with_scheduler(DT, &InlineScheduler).unwrap();
             let entries = w.last_determinism_log().entries();
             assert_eq!(entries.len(), 6);
             assert!(entries.iter().all(|e| e.step_index == tick));
@@ -472,7 +472,7 @@ fn quarantined_body_and_joint_remain_encodable() {
     w.create_joint(JointDesc2d::distance(a, b, Vec2::ZERO, Vec2::ZERO, 1.0))
         .unwrap();
     w.apply_force(b, Vec2::X * f32::MAX).unwrap();
-    w.step(16.0, &InlineScheduler).unwrap();
+    w.step_with_scheduler(16.0, &InlineScheduler).unwrap();
     assert_eq!(w.events().quarantined[0].body_id, b);
     w.canonical_digest(DigestMode::ExactInternal).unwrap();
 }
@@ -533,7 +533,7 @@ fn hybrid_raycast_returns_world_point_after_rebase() {
         )
         .unwrap();
     w.attach_shape(b, circle(0.5)).unwrap();
-    w.sync_queries();
+    w.sync_queries().unwrap();
     for shift in [0.0, 4.0] {
         w.set_origin(origin.offset(Vec2::X * shift)).unwrap();
         let hit: WorldRayHit2dF64 = w
@@ -564,7 +564,7 @@ fn hybrid_rotation_preserves_offset_com_below_local_ulp() {
     let mut s = circle(0.1);
     s.local_transform.p = Vec2::X * 0.01;
     w.attach_shape(b, s).unwrap();
-    w.step(1.0, &InlineScheduler).unwrap();
+    w.step_with_scheduler(1.0, &InlineScheduler).unwrap();
     let next = w.body_transform_f64(b).unwrap();
     assert!((next.p.x - p.x - 0.02).abs() < 1e-7);
 }
@@ -572,14 +572,14 @@ fn hybrid_rotation_preserves_offset_com_below_local_ulp() {
 #[test]
 fn quarantined_contact_does_not_poison_future_snapshots() {
     let (mut w, b) = circles(1.0);
-    w.step(DT, &InlineScheduler).unwrap();
+    w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     w.apply_force(b, -Vec2::X * f32::MAX).unwrap();
-    w.step(16.0, &InlineScheduler).unwrap();
+    w.step_with_scheduler(16.0, &InlineScheduler).unwrap();
     assert_eq!(w.events().quarantined[0].body_id, b);
     w.canonical_digest(DigestMode::ExactInternal).unwrap();
     assert_eq!(w.events().contacts.len(), 1);
     assert_eq!(w.events().contacts[0].kind, ContactEventKind::End);
-    w.step(DT, &InlineScheduler).unwrap();
+    w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     assert!(w.events().contacts.is_empty());
     w.canonical_digest(DigestMode::ExactInternal).unwrap();
 }
@@ -629,7 +629,7 @@ fn grazing_near_miss_and_separating_bullet_are_free_to_move() {
         )
         .unwrap();
         w.attach_shape(b, circle(0.1)).unwrap();
-        w.step(DT, &InlineScheduler).unwrap();
+        w.step_with_scheduler(DT, &InlineScheduler).unwrap();
         assert!(w.body_transform(b).unwrap().p.x >= x + 1.99);
     }
 }
@@ -643,7 +643,7 @@ fn rotating_offset_bullet_cannot_sweep_through_static_circle() {
     arm.density = 0.0;
     w.attach_shape(b, arm).unwrap();
     w.set_body_velocity(b, Vec2::ZERO, 4.0).unwrap();
-    w.step(1.0, &InlineScheduler).unwrap();
+    w.step_with_scheduler(1.0, &InlineScheduler).unwrap();
     assert!(w.body_transform(b).unwrap().q.cos > 0.0);
 }
 
@@ -659,7 +659,7 @@ fn filtered_static_overlap_leaves_sleepers_alone() {
         },
     )
     .unwrap();
-    w.step(DT, &InlineScheduler).unwrap();
+    w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     assert_eq!(w.is_body_awake(b), Some(false));
 }
 
@@ -692,7 +692,7 @@ fn extra_solver_work_and_stage_logs_are_width_invariant() {
             w.attach_shape(b, circle(0.5)).unwrap();
         }
         for _ in 0..5 {
-            w.step(DT, &InlineScheduler).unwrap();
+            w.step_with_scheduler(DT, &InlineScheduler).unwrap();
         }
         (
             w.canonical_digest(DigestMode::ExactInternal).unwrap(),
@@ -717,13 +717,13 @@ fn dropped_and_persisting_contacts_share_one_transition_pass() {
         w.attach_shape(b, circle(0.5)).unwrap();
         bodies.push(b);
     }
-    w.step(DT, &InlineScheduler).unwrap();
+    w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     assert_eq!(w.events().contacts.len(), 3);
     w.set_body_transform(bodies[0], at(-2.0)).unwrap();
     w.set_body_transform(bodies[1], at(5.01)).unwrap();
     w.set_body_velocity(bodies[1], -Vec2::X * 2.0, 0.0).unwrap();
     w.set_body_transform(bodies[2], at(10.0)).unwrap();
-    w.step(DT, &InlineScheduler).unwrap();
+    w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     let ends = &w.events().contacts;
     assert_eq!(ends.len(), 2);
     assert_eq!([ends[0].body_b, ends[1].body_b], [bodies[0], bodies[2]]);
@@ -734,11 +734,11 @@ fn dropped_and_persisting_contacts_share_one_transition_pass() {
 fn finite_parameter_ranges_have_a_distinct_error() {
     let mut w = world();
     assert_eq!(
-        w.step(0., &InlineScheduler),
+        w.step_with_scheduler(0., &InlineScheduler),
         Err(PhysicsError::InvalidParameter)
     );
     assert_eq!(
-        w.step(f32::NAN, &InlineScheduler),
+        w.step_with_scheduler(f32::NAN, &InlineScheduler),
         Err(PhysicsError::NonFinite)
     );
     let b = w.create_body(BodyDesc2d::default()).unwrap();
@@ -758,15 +758,15 @@ fn static_anchor_edit_wakes_parked_joint_without_contacts() {
     let b = w.create_body(BodyDesc2d::default()).unwrap();
     w.create_joint(JointDesc2d::revolute(b, a, Vec2::ZERO, Vec2::ZERO))
         .unwrap();
-    w.step(0.6, &InlineScheduler).unwrap();
+    w.step_with_scheduler(0.6, &InlineScheduler).unwrap();
     assert_eq!(w.is_body_awake(b), Some(false));
     w.attach_shape(a, circle(0.1)).unwrap();
     assert_eq!(w.is_body_awake(b), Some(true));
-    w.step(0.6, &InlineScheduler).unwrap();
+    w.step_with_scheduler(0.6, &InlineScheduler).unwrap();
     assert_eq!(w.is_body_awake(b), Some(false));
     w.set_body_transform(a, at(1.)).unwrap();
     assert_eq!(w.is_body_awake(b), Some(true));
-    w.step(DT, &InlineScheduler).unwrap();
+    w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     assert!(w.body_transform(b).unwrap().p.x > 0.1);
 }
 
@@ -777,11 +777,11 @@ fn changing_gravity_restarts_rest_timer_even_with_support() {
     let b = w.create_body(BodyDesc2d::default()).unwrap();
     w.create_joint(JointDesc2d::revolute(a, b, Vec2::ZERO, Vec2::ZERO))
         .unwrap();
-    w.step(0.49, &InlineScheduler).unwrap();
+    w.step_with_scheduler(0.49, &InlineScheduler).unwrap();
     w.set_gravity(-Vec2::Y * 0.001).unwrap();
-    w.step(0.02, &InlineScheduler).unwrap();
+    w.step_with_scheduler(0.02, &InlineScheduler).unwrap();
     assert_eq!(w.is_body_awake(b), Some(true));
-    w.step(0.49, &InlineScheduler).unwrap();
+    w.step_with_scheduler(0.49, &InlineScheduler).unwrap();
     assert_eq!(w.is_body_awake(b), Some(false));
 }
 
@@ -823,7 +823,7 @@ fn low_speed_hinge_and_slider_keep_their_island_awake() {
         }
         w.create_joint(joint).unwrap();
         for _ in 0..60 {
-            w.step(DT, &InlineScheduler).unwrap();
+            w.step_with_scheduler(DT, &InlineScheduler).unwrap();
         }
         assert_eq!(w.is_body_awake(c), Some(true));
         let (v, spin) = w.body_velocity(b).unwrap();
@@ -842,7 +842,7 @@ fn diagonal_box_fast_path_stops_at_euclidean_corner_contact() {
         w.attach_shape(id, rect(0.5, 0.5)).unwrap();
     }
     w.set_body_velocity(b, Vec2::splat(-10.), 0.).unwrap();
-    w.step(DT, &InlineScheduler).unwrap();
+    w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     let p = w.body_transform(b).unwrap().p;
     assert!((p - Vec2::splat(1.)).length() < 1e-4, "{p:?}");
 }
@@ -866,7 +866,7 @@ fn flat_square_elastic_bounce_has_no_spin_discrete_and_ccd() {
         let mut square = rect(0.5, 0.5);
         square.restitution = 1.;
         w.attach_shape(b, square).unwrap();
-        w.step(DT, &InlineScheduler).unwrap();
+        w.step_with_scheduler(DT, &InlineScheduler).unwrap();
         let (v, spin) = w.body_velocity(b).unwrap();
         assert!(
             spin.abs() < 1e-5 && (v - Vec2::Y * speed).length() < 1e-4,
@@ -908,7 +908,7 @@ fn bullet_dynamic_toi_clamps_both_poses_and_transfers_momentum() {
             for id in [a, b] {
                 w.attach_shape(id, circle(0.1)).unwrap();
             }
-            w.step(DT, &InlineScheduler).unwrap();
+            w.step_with_scheduler(DT, &InlineScheduler).unwrap();
             let x = w.body_transform(a).unwrap().p.x;
             let y = w.body_transform(b).unwrap().p.x;
             assert!(
@@ -953,7 +953,7 @@ fn flush_bullet_cannot_cross_minimum_wall_even_with_large_slop() {
             })
             .unwrap();
         w.attach_shape(b, circle(0.01)).unwrap();
-        w.step(DT, &InlineScheduler).unwrap();
+        w.step_with_scheduler(DT, &InlineScheduler).unwrap();
         assert!(w.body_transform(b).unwrap().p.x <= -0.00999);
     }
 }
@@ -978,7 +978,7 @@ fn rotating_offset_disk_leaves_then_reenters_the_same_floor() {
         tip.density = 0.;
         w.attach_shape(b, tip).unwrap();
         w.set_body_velocity(b, Vec2::ZERO, 300.).unwrap();
-        w.step(DT, &InlineScheduler).unwrap();
+        w.step_with_scheduler(DT, &InlineScheduler).unwrap();
         let q = w.body_transform(b).unwrap().q;
         assert!(q.cos < -0.999 && q.sin.abs() < 1e-4, "{q:?}");
     }
@@ -1002,7 +1002,7 @@ fn second_bullet_hits_first_bullet_at_its_clamped_pose() {
     };
     let first = launch(-Vec2::X, Vec2::X * 120.);
     let second = launch(Vec2::new(-0.2, 1.6), -Vec2::Y * 120.);
-    w.step(DT, &InlineScheduler).unwrap();
+    w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     assert!((w.body_transform(first).unwrap().p.x + 0.2).abs() < 1e-5);
     assert!((w.body_transform(second).unwrap().p.y - 0.2).abs() < 1e-5);
     assert!((w.body_velocity(second).unwrap().0.y + 60.).abs() < 1e-3);
@@ -1024,7 +1024,7 @@ fn rounded_negative_determinant_pin_cannot_inject_kinetic_energy() {
         .unwrap();
     w.create_joint(JointDesc2d::revolute(a, b, Vec2::ZERO, arm))
         .unwrap();
-    w.step(DT, &InlineScheduler).unwrap();
+    w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     assert!(w.events().quarantined.is_empty());
     let (v, spin) = w.body_velocity(b).unwrap();
     assert!(v.length_squared() + spin * spin < 1e-3, "{v:?} {spin}");
@@ -1057,7 +1057,7 @@ fn flat_chain_seam_rolls_without_a_second_normal_torque() {
     disk.friction = 0.;
     w.attach_shape(b, disk).unwrap();
     for _ in 0..4 {
-        w.step(DT, &InlineScheduler).unwrap();
+        w.step_with_scheduler(DT, &InlineScheduler).unwrap();
         let mut points = 0;
         w.visit_contact_manifolds(|_, _, m| points += m.point_count);
         assert_eq!(points, 1);
@@ -1077,7 +1077,7 @@ fn unloaded_side_contact_does_not_put_free_fall_to_sleep() {
         .create_body(BodyDesc2d::dynamic_at(Vec2::X * 0.5))
         .unwrap();
     w.attach_shape(b, circle(0.5)).unwrap();
-    w.step(0.6, &InlineScheduler).unwrap();
+    w.step_with_scheduler(0.6, &InlineScheduler).unwrap();
     assert_eq!(w.is_body_awake(b), Some(true));
     assert!(w.body_velocity(b).unwrap().0.y < -0.005);
 }

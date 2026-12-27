@@ -14,7 +14,7 @@ impl Custom {
         for b in &self.blocks {
             let mut payload = Vec::new();
             let mut found = None;
-            for codec in &reg.codecs {
+            for codec in reg.codecs() {
                 payload.clear();
                 if codec.encode_payload(b.object.as_any(), &mut payload)? {
                     found = Some(codec);
@@ -64,8 +64,7 @@ impl Custom {
         for _ in 0..n {
             let key = (r.u32()?, r.u32()?);
             let codec = reg
-                .codecs
-                .iter()
+                .codecs()
                 .find(|x| (x.codec_id(), x.schema_version()) == key)
                 .ok_or(PhysicsError::BinaryCapabilityMissing)?;
             let id = UserConstraintId::from_raw(r.u64()?);
@@ -117,6 +116,7 @@ impl Custom {
                 candidate: vec![ConstraintRow::default(); nr],
                 before: vec![0.; nr],
                 count: nr,
+                live: Vec::new(),
                 supports: Vec::new(),
                 prev_supports: Vec::new(),
                 owners,
@@ -127,6 +127,7 @@ impl Custom {
             });
         }
         Ok(Self {
+            owner: Default::default(),
             next,
             blocks,
             spare: Vec::new(),

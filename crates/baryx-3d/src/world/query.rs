@@ -239,6 +239,16 @@ pub struct QueryView3d<'a, P: WorldPos3 = Vec3> {
     /// Publication point.
     pub kind: QueryEpoch3d,
 }
+impl<P: WorldPos3> QueryView3d<'_, P> {
+    /// Constant-time lookup of the rigid owner or articulation callback body.
+    pub fn shape_owner(&self, id: ShapeId) -> Option<BodyId> {
+        #[cfg(feature = "articulation")]
+        if id.generation & 1 == 0 {
+            return self.world.s.trees.collider_body(id);
+        }
+        Some(self.world.s.shape(id).ok()?.owner)
+    }
+}
 impl<P: WorldPos3> ::core::ops::Deref for QueryView3d<'_, P> {
     type Target = World3dCore<P>;
     fn deref(&self) -> &Self::Target {

@@ -6,7 +6,7 @@ fn diagnostic_stage_hashes_are_opt_in() {
     let scheduler = baryx_core::scheduler::InlineScheduler;
     for enabled in [false, true, false] {
         world.config.enable_determinism_log = enabled;
-        world.step(1.0 / 60.0, &scheduler).unwrap();
+        world.step_with_scheduler(1.0 / 60.0, &scheduler).unwrap();
         assert_eq!(
             world.last_determinism_log().entries().len(),
             if enabled { 6 } else { 0 }
@@ -27,7 +27,7 @@ fn slot_reuse_does_not_overwrite_snapshot_user_data() {
     assert_eq!(world.create_body(desc).unwrap().index, original.index);
     world.restore_snapshot(&snap).unwrap();
     world
-        .step(1.0 / 60.0, &baryx_core::scheduler::InlineScheduler)
+        .step_with_scheduler(1.0 / 60.0, &baryx_core::scheduler::InlineScheduler)
         .unwrap();
     assert!(
         world
@@ -56,7 +56,7 @@ fn reused_contact_lanes_clear_old_points_and_rolling_impulses() {
         .create_body(BodyDesc2d::dynamic_at(Vec2::new(3., 0.49)))
         .unwrap();
     let other = w.attach_shape(b, rect(0.5)).unwrap();
-    w.step(dt, &InlineScheduler).unwrap();
+    w.step_with_scheduler(dt, &InlineScheduler).unwrap();
     assert_eq!(w.contacts[0].manifold.point_count, 2);
     assert_eq!(
         w.solver_scratch
@@ -74,7 +74,7 @@ fn reused_contact_lanes_clear_old_points_and_rolling_impulses() {
     for old in [0., 0.125, 0.] {
         for world in [&mut w, &mut mixed] {
             world.contacts[0].manifold.rolling_impulse = old;
-            world.step(dt, &InlineScheduler).unwrap();
+            world.step_with_scheduler(dt, &InlineScheduler).unwrap();
             assert_eq!(world.contacts[0].manifold.rolling_impulse.to_bits(), 0);
         }
         let bits = |world: &World2d| {
@@ -92,7 +92,7 @@ fn reused_contact_lanes_clear_old_points_and_rolling_impulses() {
     let mut fresh = w.clone();
     fresh.solver_scratch = ScratchSolver2d::default();
     for world in [&mut w, &mut fresh] {
-        world.step(dt, &InlineScheduler).unwrap();
+        world.step_with_scheduler(dt, &InlineScheduler).unwrap();
         assert_eq!(world.contacts[0].manifold.point_count, 1);
     }
     assert_eq!(

@@ -199,7 +199,7 @@ fn ordered_2d() {
                     );
                 }
             }
-            w.step(DT, pool).unwrap();
+            w.step_with_scheduler(DT, pool).unwrap();
             let frame = (
                 w.canonical_digest(DigestMode::ExactInternal).unwrap(),
                 w.events().clone(),

@@ -119,7 +119,7 @@ fn kinematic_input_and_damping_are_canonical_before_stepping() {
         w.set_body_velocity(b, Vec2::new(1e-30, -0.0), -0.0)
             .unwrap();
     }
-    w.step(1.0, &InlineScheduler).unwrap();
+    w.step_with_scheduler(1.0, &InlineScheduler).unwrap();
     assert!(w.moved_bodies().is_empty());
 }
 
@@ -140,7 +140,7 @@ fn stage_digest_covers_normal_feature_velocity_and_event_payloads() {
         let id = w.create_body(desc).unwrap();
         w.attach_shape(id, circle()).unwrap();
     }
-    w.step(1.0 / 60.0, &InlineScheduler).unwrap();
+    w.step_with_scheduler(1.0 / 60.0, &InlineScheduler).unwrap();
     fn digest(w: &mut World2d, stage: DeterminismStage) -> [u8; 32] {
         w.last_log.clear();
         w.record_stage_digest(w.step_index, stage, None);
@@ -200,7 +200,9 @@ fn teleport_into_distance_interval_clears_cached_negative_impulse() {
     };
     world.set_body_transform(b, released).unwrap();
     world.set_body_velocity(b, Vec2::ZERO, 0.0).unwrap();
-    world.step(1.0 / 60.0, &InlineScheduler).unwrap();
+    world
+        .step_with_scheduler(1.0 / 60.0, &InlineScheduler)
+        .unwrap();
     assert_eq!(world.body_transform(b), Some(released));
     assert_eq!(world.body_velocity(b), Some((Vec2::ZERO, 0.0)));
     assert_eq!(world.joints[id.index as usize].linear_impulse, Vec2::ZERO);
@@ -232,7 +234,7 @@ fn parked_contacts_and_dense_indices_survive_replay_and_slot_reuse() {
         })
         .unwrap();
     world.attach_shape(awake, circle()).unwrap();
-    let step = |w: &mut World2d| w.step(1. / 60., &InlineScheduler).unwrap();
+    let step = |w: &mut World2d| w.step_with_scheduler(1. / 60., &InlineScheduler).unwrap();
     step(&mut world);
     step(&mut world);
     assert_eq!(world.sleeping_bvh.leaf_count(), 64);
@@ -246,7 +248,7 @@ fn parked_contacts_and_dense_indices_survive_replay_and_slot_reuse() {
     world.capture_snapshot(&mut snap);
     let replay = |w: &mut World2d| {
         w.apply_impulse(ids[32], Vec2::Y).unwrap();
-        w.sync_queries();
+        w.sync_queries().unwrap();
         step(w);
         assert_eq!(w.awake_dynamic_body_count(), 65);
         assert_eq!(w.contacts.len(), 63);
@@ -325,7 +327,9 @@ fn hybrid_sleeping_queries_tie_break_and_replay_through_rebase() {
             .unwrap();
         ids.push((body, id));
     }
-    world.step(1. / 60., &InlineScheduler).unwrap();
+    world
+        .step_with_scheduler(1. / 60., &InlineScheduler)
+        .unwrap();
     assert_eq!(world.is_body_awake(ids[0].0), Some(false));
     let mut snap = World2dF64Snapshot::default();
     world.capture_snapshot(&mut snap);
@@ -355,7 +359,7 @@ fn hybrid_sleeping_queries_tie_break_and_replay_through_rebase() {
             ids[0].1
         );
         w.apply_impulse(ids[0].0, Vec2::X).unwrap();
-        w.step(1. / 60., &InlineScheduler).unwrap();
+        w.step_with_scheduler(1. / 60., &InlineScheduler).unwrap();
         [DigestMode::ExactInternal, DigestMode::Semantic]
             .map(|mode| w.canonical_digest(mode).unwrap())
     };
@@ -465,7 +469,7 @@ fn capsule_and_box_queries_agree_with_general_geometry() {
     let b = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
     let target = Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap());
     let shape = w.attach_shape(b, ShapeDesc2d::new(target.clone())).unwrap();
-    w.sync_queries();
+    w.sync_queries().unwrap();
     let cap = Shape2d::Capsule(Capsule2d::try_vertical(0.25, 0.2).unwrap());
     let mut out = Vec::new();
     for dir in [Vec2::Y, -Vec2::Y, Vec2::X, -Vec2::X] {
@@ -567,7 +571,7 @@ fn shifted_manifolds_and_moves_round_trip_in_both_frames() {
             w.attach_shape(b, circle()).unwrap();
         }
     }
-    w.step(1. / 60., &InlineScheduler).unwrap();
+    w.step_with_scheduler(1. / 60., &InlineScheduler).unwrap();
     let points = |w: &World2d| {
         [
             w.contacts[0].manifold.points()[0].point,
@@ -635,7 +639,7 @@ fn hybrid_sub_ulp_kinematic_motion_is_published_and_logged() {
             .unwrap();
         let end = DVec2::new(start.x + dx, 0.);
         w.set_kinematic_target(b, end, Rot2::IDENTITY).unwrap();
-        w.step(1. / 60., &InlineScheduler).unwrap();
+        w.step_with_scheduler(1. / 60., &InlineScheduler).unwrap();
         assert!(w.inner.targets.is_empty());
         assert_eq!(w.moved_bodies_f64().len(), 1);
         let m = w.moved_bodies_f64()[0];
@@ -692,14 +696,14 @@ fn m3_p1_9_incremental_bvh_refit_avoids_full_rebuild_and_rebalances_on_drift() {
         w.attach_shape(b, circle()).unwrap();
         bodies.push(b);
     }
-    w.step(1.0 / 60.0, &InlineScheduler).unwrap();
+    w.step_with_scheduler(1.0 / 60.0, &InlineScheduler).unwrap();
     let builds_after_init = w.awake_bvh.rebuild_count();
 
     // Move a single body faster than fat margin for 10 steps: must refit incrementally without full SAH rebuilds.
     w.set_body_velocity(bodies[0], Vec2::new(8.0, 0.0), 0.0)
         .unwrap();
     for _ in 0..10 {
-        w.step(1.0 / 60.0, &InlineScheduler).unwrap();
+        w.step_with_scheduler(1.0 / 60.0, &InlineScheduler).unwrap();
     }
     assert_eq!(
         w.awake_bvh.rebuild_count(),
@@ -717,7 +721,7 @@ fn m3_p1_9_incremental_bvh_refit_avoids_full_rebuild_and_rebalances_on_drift() {
         w.set_body_velocity(b, dir, 0.0).unwrap();
     }
     for _ in 0..30 {
-        w.step(1.0 / 60.0, &InlineScheduler).unwrap();
+        w.step_with_scheduler(1.0 / 60.0, &InlineScheduler).unwrap();
     }
     assert!(
         w.awake_bvh.rebuild_count() > builds_after_init,
@@ -748,7 +752,7 @@ fn m4_p0_5_world2d_f64_raycast_visits_sublinear_leaves_and_matches_bruteforce() 
             shapes.push(s);
         }
     }
-    w.sync_queries();
+    w.sync_queries().unwrap();
 
     let ray_origin = DVec2::new(origin.x - 10.0, origin.y + 6.0 * 4.0);
     let dir = Vec2::new(1.0, 0.03).normalize_or_zero();
@@ -795,7 +799,7 @@ fn m4_p1_6_bounded_project_point_visits_sublinear_leaves_and_matches_bruteforce(
             .unwrap();
         }
     }
-    w.sync_queries();
+    w.sync_queries().unwrap();
 
     let query = Vec2::new(20.8, 12.1);
     let mut leaf_visits = 0usize;

@@ -91,7 +91,7 @@ fn p0_1_fast_rising_elevator_deep_penetration_keeps_on_ground_2d() {
     world
         .attach_shape(elevator, ShapeDesc2d::new(rect(Vec2::new(4.0, 0.25))))
         .unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
 
     let settings = CharacterSettings2d {
         penetration_recovery_speed: 0.25,
@@ -106,7 +106,7 @@ fn p0_1_fast_rising_elevator_deep_penetration_keeps_on_ground_2d() {
         world
             .set_kinematic_target(elevator, Vec2::new(0.0, next_elev_y), Rot2::IDENTITY)
             .unwrap();
-        world.sync_queries();
+        world.sync_queries().unwrap();
         commands.clear();
         step_char(&mut player, &world, DT, Vec2::ZERO, &mut commands);
         assert_eq!(
@@ -117,7 +117,7 @@ fn p0_1_fast_rising_elevator_deep_penetration_keeps_on_ground_2d() {
         assert_eq!(player.ground_body(), Some(elevator));
         assert!(player.position().y > prev_y);
         prev_y = player.position().y;
-        world.step(DT, &InlineScheduler).unwrap();
+        world.step_with_scheduler(DT, &InlineScheduler).unwrap();
     }
 }
 
@@ -138,7 +138,7 @@ fn p0_2_corridor_crush_thin_slab_and_curved_wall_2d() {
     world
         .set_body_velocity(piston, Vec2::new(-1.5, 0.0), 0.0)
         .unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
 
     let mut topdown = CharacterVirtual2d::new(
         CharacterSettings2d::new(Shape2d::Circle(Circle2d::try_new(0.3).unwrap()))
@@ -164,7 +164,7 @@ fn p0_2_corridor_crush_thin_slab_and_curved_wall_2d() {
     let mut world2 = World2d::new();
     floor(&mut world2);
     slab(&mut world2, Vec2::new(0.0, 1.0), Vec2::new(0.025, 1.0));
-    world2.sync_queries();
+    world2.sync_queries().unwrap();
     let mut player2 =
         CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(0.05, 0.82)).unwrap();
     for _ in 0..20 {
@@ -191,7 +191,7 @@ fn p0_2_corridor_crush_thin_slab_and_curved_wall_2d() {
             .attach_shape(body, ShapeDesc2d::new(rect(Vec2::new(0.15, chord * 0.55))))
             .unwrap();
     }
-    world3.sync_queries();
+    world3.sync_queries().unwrap();
     let r_char = radius - 0.15 - 0.32;
     let start_a = 3.0_f32 * (PI / 180.0);
     let (sa, ca) = sin_cos(start_a);
@@ -242,9 +242,9 @@ fn p0_3_standing_on_awake_dynamic_crate_zero_jitter_and_sleeps_2d() {
             shape_with_density(rect(Vec2::new(0.8, 0.5)), 50.0),
         )
         .unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     for _ in 0..2 {
-        world.step(DT, &InlineScheduler).unwrap();
+        world.step_with_scheduler(DT, &InlineScheduler).unwrap();
     }
     assert!(world.is_body_awake(crate_body).unwrap());
 
@@ -256,11 +256,11 @@ fn p0_3_standing_on_awake_dynamic_crate_zero_jitter_and_sleeps_2d() {
     let mut slept = false;
 
     for tick in 0..180 {
-        world.sync_queries();
+        world.sync_queries().unwrap();
         commands.clear();
         step_char(&mut player, &world, DT, Vec2::ZERO, &mut commands);
         commands.apply(&mut world).unwrap();
-        world.step(DT, &InlineScheduler).unwrap();
+        world.step_with_scheduler(DT, &InlineScheduler).unwrap();
 
         assert_eq!(player.ground_state(), GroundState2d::OnGround);
         assert_eq!(player.ground_body(), Some(crate_body));
@@ -287,11 +287,11 @@ fn p0_3_standing_on_awake_dynamic_crate_zero_jitter_and_sleeps_2d() {
         if slept {
             break;
         }
-        world.step(DT, &InlineScheduler).unwrap();
+        world.step_with_scheduler(DT, &InlineScheduler).unwrap();
         slept = world.is_body_awake(crate_body) == Some(false);
     }
     assert!(slept, "crate never slept after unloading");
-    world.sync_queries();
+    world.sync_queries().unwrap();
     commands.clear();
     step_char(&mut player, &world, DT, Vec2::ZERO, &mut commands);
     commands.apply(&mut world).unwrap();
@@ -314,7 +314,7 @@ fn p0_4_steep_slope_and_p0_6_v_groove_and_supporting_volume_2d() {
     world
         .attach_shape(ramp, ShapeDesc2d::new(rect(Vec2::new(6.0, 0.25))))
         .unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
 
     let n = Vec2::new(-sin(angle), cos(angle));
     let mut player = CharacterVirtual2d::new(CharacterSettings2d::default(), n * 1.16).unwrap();
@@ -345,7 +345,7 @@ fn p0_4_steep_slope_and_p0_6_v_groove_and_supporting_volume_2d() {
             .attach_shape(wall, ShapeDesc2d::new(rect(Vec2::new(4.0, 0.25))))
             .unwrap();
     }
-    world2.sync_queries();
+    world2.sync_queries().unwrap();
     let mut ball = CharacterVirtual2d::new(
         CharacterSettings2d::new(Shape2d::Circle(Circle2d::try_new(0.3).unwrap())),
         Vec2::new(0.0, 0.72),
@@ -374,7 +374,7 @@ fn p0_4_steep_slope_and_p0_6_v_groove_and_supporting_volume_2d() {
     world3
         .attach_shape(shelf, ShapeDesc2d::new(rect(Vec2::new(0.12, 0.05))))
         .unwrap();
-    world3.sync_queries();
+    world3.sync_queries().unwrap();
     let mut jumper =
         CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(0.0, 1.0)).unwrap();
     jumper
@@ -389,7 +389,7 @@ fn p0_5_narrow_curb_240hz_and_p1_8_flat_floor_stairs_2d() {
     floor(&mut world);
     let curb = slab(&mut world, Vec2::new(0.06, 0.09), Vec2::new(0.06, 0.09));
     slab(&mut world, Vec2::new(0.50, 1.0), Vec2::new(0.38, 1.0));
-    world.sync_queries();
+    world.sync_queries().unwrap();
 
     let mut player =
         CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(-0.5, 0.82)).unwrap();
@@ -410,7 +410,7 @@ fn p0_5_narrow_curb_240hz_and_p1_8_flat_floor_stairs_2d() {
     let mut world2 = World2d::new();
     floor(&mut world2);
     let step2 = slab(&mut world2, Vec2::new(1.0, 0.1), Vec2::new(1.0, 0.1));
-    world2.sync_queries();
+    world2.sync_queries().unwrap();
     let mut fast =
         CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(-0.6, 0.82)).unwrap();
     for _ in 0..160 {
@@ -428,7 +428,7 @@ fn p0_5_narrow_curb_240hz_and_p1_8_flat_floor_stairs_2d() {
 
     let mut world3 = World2d::new();
     floor(&mut world3);
-    world3.sync_queries();
+    world3.sync_queries().unwrap();
     let mut flat =
         CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(0.0, 0.82)).unwrap();
     step_char(&mut flat, &world3, DT, Vec2::X, &mut commands);
@@ -459,7 +459,7 @@ fn p0_7_peers_and_inner_body_2d_parity() {
         .unwrap();
     let stand = CharacterSettings2d::default().shape;
     let proxy_shape = world.attach_shape(proxy, ShapeDesc2d::new(stand)).unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
 
     let mut alice = CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(-1.0, 0.82))
         .unwrap()
@@ -504,11 +504,11 @@ fn p0_7_peers_and_inner_body_2d_parity() {
     world
         .apply_batch_ordered(slice::from_mut(&mut cbuf))
         .unwrap();
-    world.step(DT, &InlineScheduler).unwrap();
+    world.step_with_scheduler(DT, &InlineScheduler).unwrap();
     assert!(abs_f32(world.body_velocity(bystander).unwrap().0.x) < 1e-4);
     assert!(abs_f32(world.body_transform(proxy).unwrap().p.x - 100.0) < 1e-4);
 
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let mut char_buf = CharacterCommandBuffer2d::new();
     assert!(
         p.set_shape_with_commands(
@@ -521,7 +521,7 @@ fn p0_7_peers_and_inner_body_2d_parity() {
         .unwrap()
     );
     char_buf.apply(&mut world).unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let updated = world.query_view().unwrap().shape(proxy_shape).unwrap();
     assert!(
         matches!(updated.shape, Shape2d::Capsule(c) if abs_f32((c.b.y - c.a.y) * 0.5 - 0.2) < 1e-5)
@@ -547,17 +547,17 @@ fn p0_8_seesaw_weight_hinged_flap_and_fair_budget_2d() {
     world
         .create_joint(JointDesc2d::revolute(anchor, plank, Vec2::ZERO, Vec2::ZERO))
         .unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
 
     let mut player =
         CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(1.4, 1.92)).unwrap();
     let mut commands = CharacterCommandBuffer2d::new();
     for _ in 0..20 {
-        world.sync_queries();
+        world.sync_queries().unwrap();
         commands.clear();
         step_char(&mut player, &world, DT, Vec2::ZERO, &mut commands);
         commands.apply(&mut world).unwrap();
-        world.step(DT, &InlineScheduler).unwrap();
+        world.step_with_scheduler(DT, &InlineScheduler).unwrap();
     }
     assert!(
         world.body_velocity(plank).unwrap().1 < -0.1,
@@ -583,7 +583,7 @@ fn p0_8_seesaw_weight_hinged_flap_and_fair_budget_2d() {
             Vec2::new(0.0, -0.8),
         ))
         .unwrap();
-    world2.sync_queries();
+    world2.sync_queries().unwrap();
 
     let mut pusher = CharacterVirtual2d::new(
         CharacterSettings2d::new(Shape2d::Circle(Circle2d::try_new(0.3).unwrap()))
@@ -593,14 +593,14 @@ fn p0_8_seesaw_weight_hinged_flap_and_fair_budget_2d() {
     )
     .unwrap();
     for _ in 0..15 {
-        world2.sync_queries();
+        world2.sync_queries().unwrap();
         commands.clear();
         pusher.set_relative_velocity(Vec2::X * 3.0).unwrap();
         pusher
             .update(DT, Vec2::ZERO, &world2.query_view().unwrap(), &mut commands)
             .unwrap();
         commands.apply(&mut world2).unwrap();
-        world2.step(DT, &InlineScheduler).unwrap();
+        world2.step_with_scheduler(DT, &InlineScheduler).unwrap();
     }
     assert!(abs_f32(world2.body_velocity(door).unwrap().1) > 0.2);
 
@@ -616,7 +616,7 @@ fn p0_8_seesaw_weight_hinged_flap_and_fair_budget_2d() {
             .attach_shape(b, ShapeDesc2d::new(rect(Vec2::new(0.25, 0.25))))
             .unwrap();
     }
-    world3.sync_queries();
+    world3.sync_queries().unwrap();
     let mut s3 = CharacterSettings2d::new(rect(Vec2::new(0.3, 0.5)))
         .with_up(Vec2::ZERO)
         .unwrap();
@@ -673,7 +673,7 @@ fn p0_9_and_p0_10_belt_transition_tiny_hop_sensors_and_listener_2d() {
         .attach_shape(belt, ShapeDesc2d::new(rect(Vec2::new(2.0, 0.25))))
         .unwrap();
     world.set_body_velocity(belt, Vec2::X * 5.0, 0.0).unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
 
     let mut player =
         CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(-0.02, 0.82)).unwrap();
@@ -687,7 +687,7 @@ fn p0_9_and_p0_10_belt_transition_tiny_hop_sensors_and_listener_2d() {
 
     let mut world2 = World2d::new();
     floor(&mut world2);
-    world2.sync_queries();
+    world2.sync_queries().unwrap();
     let mut hop =
         CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(0.0, 0.82)).unwrap();
     step_char(&mut hop, &world2, DT, Vec2::ZERO, &mut commands);
@@ -717,7 +717,7 @@ fn p0_9_and_p0_10_belt_transition_tiny_hop_sensors_and_listener_2d() {
     world3
         .attach_shape(heavy, ShapeDesc2d::new(rect(Vec2::splat(0.3))))
         .unwrap();
-    world3.sync_queries();
+    world3.sync_queries().unwrap();
 
     let mut s3 = CharacterSettings2d::default();
     s3.filter.sensor_mode = SensorMode::Include;
@@ -769,7 +769,7 @@ fn cpr_p1_11_excluded_platform_does_not_weld_adjacent_edge_2d() {
             ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.20).unwrap())),
         )
         .unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
 
     let mut s = CharacterSettings2d::new(Shape2d::Circle(Circle2d::try_new(0.20).unwrap()));
     s.enable_inner_body = Some(proxy);
@@ -821,11 +821,11 @@ fn cpr_p1_12_active_contacts_rollback_binary_and_simd_parity_2d() {
         s.filter.sensor_mode = SensorMode::Include;
         let mut player =
             CharacterVirtual2d::register(&mut world, 88, s, Vec2::new(-0.31, 0.82)).unwrap();
-        world.sync_queries();
+        world.sync_queries().unwrap();
 
         let mut commands = CharacterCommandBuffer2d::new();
         for _ in 0..3 {
-            world.sync_queries();
+            world.sync_queries().unwrap();
             commands.clear();
             player.set_relative_velocity(Vec2::X * 2.0).unwrap();
             player
@@ -841,7 +841,7 @@ fn cpr_p1_12_active_contacts_rollback_binary_and_simd_parity_2d() {
                 )
                 .unwrap();
             commands.apply(&mut world).unwrap();
-            world.step(DT, &InlineScheduler).unwrap();
+            world.step_with_scheduler(DT, &InlineScheduler).unwrap();
         }
 
         assert!(player.can_walk_stairs(Vec2::X));
@@ -860,10 +860,10 @@ fn cpr_p1_12_active_contacts_rollback_binary_and_simd_parity_2d() {
         let digest_a = world.canonical_digest(DigestMode::ExactInternal).unwrap();
 
         for _ in 0..20 {
-            world.sync_queries();
+            world.sync_queries().unwrap();
             commands.clear();
             step_char(&mut player, &world, DT, -Vec2::X * 3.0, &mut commands);
-            world.step(DT, &InlineScheduler).unwrap();
+            world.step_with_scheduler(DT, &InlineScheduler).unwrap();
         }
         assert!(!player.can_walk_stairs(Vec2::X));
 
@@ -920,7 +920,7 @@ fn p1_3_conveyor_p1_4_welded_boxes_p1_5_upright_and_p2_3_one_way_2d() {
     world
         .attach_shape(belt, shape_conveyor(rect(Vec2::new(10.0, 0.25)), 4.0))
         .unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let mut player =
         CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(0.0, 0.82)).unwrap();
     let mut commands = CharacterCommandBuffer2d::new();
@@ -942,7 +942,7 @@ fn p1_3_conveyor_p1_4_welded_boxes_p1_5_upright_and_p2_3_one_way_2d() {
             Vec2::new(0.25, 0.25),
         );
     }
-    world2.sync_queries();
+    world2.sync_queries().unwrap();
     let mut runner =
         CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(0.0, 0.82)).unwrap();
     for _ in 0..60 {
@@ -961,14 +961,14 @@ fn p1_3_conveyor_p1_4_welded_boxes_p1_5_upright_and_p2_3_one_way_2d() {
         .attach_shape(seesaw, ShapeDesc2d::new(rect(Vec2::new(4.0, 0.25))))
         .unwrap();
     world3.set_body_velocity(seesaw, Vec2::ZERO, 0.8).unwrap();
-    world3.sync_queries();
+    world3.sync_queries().unwrap();
     let mut upright =
         CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(0.5, 0.82)).unwrap();
     for _ in 0..20 {
-        world3.sync_queries();
+        world3.sync_queries().unwrap();
         commands.clear();
         step_char(&mut upright, &world3, DT, Vec2::ZERO, &mut commands);
-        world3.step(DT, &InlineScheduler).unwrap();
+        world3.step_with_scheduler(DT, &InlineScheduler).unwrap();
         assert_eq!(
             upright.rotation(),
             Rot2::IDENTITY,
@@ -987,7 +987,7 @@ fn p1_3_conveyor_p1_4_welded_boxes_p1_5_upright_and_p2_3_one_way_2d() {
     world4
         .set_body_velocity(esc, Vec2::new(0.0, -4.0), 0.0)
         .unwrap();
-    world4.sync_queries();
+    world4.sync_queries().unwrap();
     let mut rider =
         CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(-0.01, 0.82)).unwrap();
     for _ in 0..10 {
@@ -1066,7 +1066,7 @@ fn stick_to_floor_drops_off_sharp_box_ledge_dead_zone_2d() {
         .attach_shape(terrain, ShapeDesc2d::new(Shape2d::ChainSegment(seg)))
         .unwrap();
     slab(&mut world, Vec2::new(6.0, 0.12), Vec2::new(1.0, 0.12));
-    world.sync_queries();
+    world.sync_queries().unwrap();
 
     for speed in [1.1_f32, 1.4, 1.75, 2.3] {
         let mut player = CharacterVirtual2d::new(

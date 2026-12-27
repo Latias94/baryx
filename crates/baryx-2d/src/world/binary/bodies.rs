@@ -100,12 +100,7 @@ pub(super) fn encode(
         write_dvec2(&mut w, t.world)?;
         write_vec2(&mut w, t.displacement)?;
     }
-    let ignored = world.ignored.entries();
-    write_len(&mut w, ignored.len())?;
-    for &(a, b) in ignored {
-        w.u64(a.raw())?;
-        w.u64(b.raw())?;
-    }
+    world.ignored.encode_binary(&mut w)?;
     write_len(&mut w, world.active.len())?;
     for &i in &world.active {
         w.u64(u64::try_from(i).map_err(|_| PhysicsError::CapacityExceeded)?)?;
@@ -184,6 +179,7 @@ pub(super) fn decode(
     for _ in 0..ignored {
         let a = body_handle(r.u64()?);
         let b = body_handle(r.u64()?);
+        let (a, b, mask) = baryx_core::IgnoredPairs::decode_pair(a, b, &mut r)?;
         if !world.body_ids.is_valid(a.index, a.generation)
             || !world.body_ids.is_valid(b.index, b.generation)
             || a >= b
@@ -194,7 +190,7 @@ pub(super) fn decode(
             return Err(PhysicsError::BinaryMalformed);
         }
         previous = Some((a, b));
-        world.ignored.set(a, b, true);
+        world.ignored.set_mask(a, b, mask);
     }
     let active = count(&mut r, slots, 8)?;
     world

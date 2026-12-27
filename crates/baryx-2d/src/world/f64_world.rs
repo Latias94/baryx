@@ -48,6 +48,17 @@ impl Default for World2dF64 {
 }
 
 impl World2dF64 {
+    /// Previous pose in absolute coordinates.
+    pub fn body_prev_transform(&self, id: BodyId) -> Option<WorldTransform2F64> {
+        let prev = self.inner.body_prev_transform(id)?;
+        let current = self.inner.body_transform(id)?;
+        let p = self.moves.iter().find(|m| m.body_id == id).map_or_else(
+            || self.world_positions[id.index as usize].offset(prev.p - current.p),
+            |m| m.prev_transform.p,
+        );
+        Some(WorldTransform2F64 { p, q: prev.q })
+    }
+
     /// Creates an empty hybrid `f64`-position 2D physics world anchored at `(0.0, 0.0)`.
     pub fn new() -> Self {
         Self {
@@ -364,6 +375,24 @@ impl World2dF64 {
         }
     }
 
+    /// Add a source-owned collision exclusion.
+    pub fn ignore_pair_in_layer(
+        &mut self,
+        a: BodyId,
+        b: BodyId,
+        layer: u8,
+    ) -> Result<(), PhysicsError> {
+        self.inner.ignore_pair_in_layer(a, b, layer)
+    }
+    /// Release a source-owned collision exclusion.
+    pub fn unignore_pair_in_layer(
+        &mut self,
+        a: BodyId,
+        b: BodyId,
+        layer: u8,
+    ) -> Result<(), PhysicsError> {
+        self.inner.unignore_pair_in_layer(a, b, layer)
+    }
     /// Suppress contacts and sweeps for two distinct bodies until removal or destruction.
     #[inline]
     pub fn ignore_body_pair(&mut self, a: BodyId, b: BodyId) -> Result<(), PhysicsError> {
@@ -526,14 +555,15 @@ impl World2dF64 {
         self.inner.static_bvh_dirty = true;
         self.inner.sleeping_bvh_dirty = true;
         self.inner.awake_bvh_dirty = true;
-        self.inner.sync_queries();
+        self.inner.sync_queries()?;
         Ok(())
     }
 
     /// Rebuilds dirty query BVHs before calling [`Self::cast_ray_f64`].
     #[inline]
-    pub fn sync_queries(&mut self) {
-        self.inner.sync_queries();
+    pub fn sync_queries(&mut self) -> Result<QueryView2d<'_, Self>, PhysicsError> {
+        self.inner.sync_queries()?;
+        self.query_view()
     }
 
     /// Raycast relative to each authoritative fixture position using conservative `f64`-slab
@@ -695,6 +725,21 @@ impl World2dF64 {
     }
 
     /// Captures a rollback snapshot of this `World2dF64` in-place.
+    pub fn capture_snapshot_read_only(
+        &self,
+        dst: &mut World2dF64Snapshot,
+    ) -> Result<(), PhysicsError> {
+        if dst.inner.valid {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        self.capture_snapshot(dst);
+        Ok(())
+    }
+    /// Release shared roots while retaining storage for subsequent captures.
+    pub fn reclaim_snapshot(&mut self, dst: &mut World2dF64Snapshot) {
+        self.recycle_snapshot(dst);
+    }
+    /// Capture into a reusable slot, replacing any previous contents.
     pub fn capture_snapshot(&self, dst: &mut World2dF64Snapshot) {
         dst.origin = self.origin;
         dst.world_positions.clear();
@@ -750,11 +795,19 @@ impl World2dF64 {
     /// authoritative `DVec2` positions.
     #[inline]
     pub fn step_default(&mut self, dt: f32) -> Result<(), PhysicsError> {
-        self.step(dt, &baryx_core::scheduler::InlineScheduler)
+        self.step(dt)
+    }
+    /// Advance one fixed tick on the calling thread.
+    pub fn step(&mut self, dt: f32) -> Result<(), PhysicsError> {
+        self.step_with_scheduler(dt, &baryx_core::scheduler::InlineScheduler)
     }
 
     /// Advances the hybrid-precision 2D world by `dt` and updates authoritative `DVec2` positions.
-    pub fn step(&mut self, dt: f32, scheduler: &dyn TaskScheduler) -> Result<(), PhysicsError> {
+    pub fn step_with_scheduler(
+        &mut self,
+        dt: f32,
+        scheduler: &dyn TaskScheduler,
+    ) -> Result<(), PhysicsError> {
         self.step_hybrid(dt, scheduler, None, None)
     }
     /// Published moves in absolute world coordinates, independent of the floating origin.

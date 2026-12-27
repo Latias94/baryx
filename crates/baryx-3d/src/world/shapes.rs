@@ -338,7 +338,14 @@ impl<P: WorldPos3> World3dCore<P> {
                     .iter()
                     .any(|b| b.shapes.iter().flatten().any(|&x| x == id)),
         )?;
-        self.edit(id, |d| d.shape = shape)?;
+        let owner = self.s.shape(id)?.owner;
+        let automatic = self
+            .s
+            .ids
+            .overrides
+            .binary_search_by_key(&owner, |x| x.0)
+            .is_err();
+        self.edit_shape(id, automatic, |d| d.shape = shape)?;
         self.s.passage.detach(id, self.s.shape(id)?.owner);
         Ok(())
     }

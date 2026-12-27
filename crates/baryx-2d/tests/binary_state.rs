@@ -114,8 +114,8 @@ fn non_empty_state_roundtrips_canonically() {
     assert_eq!(bytes, reencoded);
     let scheduler = InlineScheduler;
     for _ in 0..20 {
-        a.step(1.0 / 60.0, &scheduler).unwrap();
-        b.step(1.0 / 60.0, &scheduler).unwrap();
+        a.step_with_scheduler(1.0 / 60.0, &scheduler).unwrap();
+        b.step_with_scheduler(1.0 / 60.0, &scheduler).unwrap();
         assert_eq!(
             a.canonical_digest(DigestMode::ExactInternal).unwrap(),
             b.canonical_digest(DigestMode::ExactInternal).unwrap()
@@ -196,7 +196,9 @@ fn f64_origin_is_part_of_the_authenticated_state() {
 fn f64_restore_clears_branch_previous_positions() {
     let mut world = World2dF64::new();
     world.create_body(BodyDesc2d::static_at(Vec2::Y)).unwrap();
-    world.step(1. / 60., &InlineScheduler).unwrap();
+    world
+        .step_with_scheduler(1. / 60., &InlineScheduler)
+        .unwrap();
     let mut snapshot = Default::default();
     world.capture_snapshot(&mut snapshot);
     let branch = |world: &mut World2dF64, _steps: usize| {
@@ -378,7 +380,7 @@ macro_rules! populate {
             }
         }
         for _ in 0..59 {
-            w.step(DT, &InlineScheduler).unwrap();
+            w.step_with_scheduler(DT, &InlineScheduler).unwrap();
         }
         w.step_with_hooks(DT, &InlineScheduler, &Hooks).unwrap();
         assert_eq!(w.is_body_awake(sleeper), Some(false));
@@ -401,7 +403,7 @@ fn scene(mode: SimdMode) -> (World2d, [baryx_foundation::id::BodyId; 2]) {
     w.ignore_body_pair(k, a).unwrap();
     w.set_kinematic_target(k, Vec2::new(10.05, 4.), Rot2::IDENTITY)
         .unwrap();
-    w.sync_queries();
+    w.sync_queries().unwrap();
     (w, [s, a])
 }
 macro_rules! bytes {
@@ -483,8 +485,8 @@ macro_rules! replay {
                 $a.shift_origin($delta).unwrap();
                 $b.shift_origin($delta).unwrap();
             }
-            $a.step(DT, &InlineScheduler).unwrap();
-            $b.step(DT, &InlineScheduler).unwrap();
+            $a.step_with_scheduler(DT, &InlineScheduler).unwrap();
+            $b.step_with_scheduler(DT, &InlineScheduler).unwrap();
             compare!($a, $b, $ray, tick);
         }
         let final_frame = bytes!($a);
@@ -512,7 +514,7 @@ fn hybrid_scene(mode: SimdMode, base: DVec2) -> (World2dF64, [baryx_foundation::
     a.set_kinematic_target(k, base + DVec2::new(10.000_000_1, 4.), Rot2::IDENTITY)
         .unwrap();
     a.shift_origin(DVec2::new(0.125, 0.)).unwrap();
-    a.sync_queries();
+    a.sync_queries().unwrap();
     (a, [s, m])
 }
 #[test]
@@ -905,7 +907,7 @@ fn worker_counts_preserve_bytes_after_restore() {
         b.register_extension(Score(0)).unwrap();
         b.decode_binary_state(&saved).unwrap();
         for _ in 0..4 {
-            b.step(DT, &pool).unwrap();
+            b.step_with_scheduler(DT, &pool).unwrap();
         }
         assert_eq!(expected, bytes!(b), "{workers} workers");
     }

@@ -481,13 +481,11 @@ fn g05_constraint_ids_across_worlds_and_rollback() {
     }
     absent(&mut b, id);
     let other = b.register_user_constraint(Row([bb], 2)).unwrap();
-    // Wave 1: distinguish world ownership. In v0.5.1 equal local ordinals
-    // alias, even for mutation/removal, but resolve only to the receiver's row.
-    assert_eq!(id, other);
-    b.user_constraint_mut::<Row>(id).unwrap().1 = 3;
-    assert_eq!(b.user_constraint::<Row>(other).unwrap().1, 3);
-    b.remove_user_constraint(id).unwrap();
-    absent(&mut b, other);
+    assert_eq!(id.raw(), other.raw());
+    assert_ne!(id, other);
+    absent(&mut b, id);
+    absent(&mut a, other);
+    assert_eq!(b.user_constraint::<Row>(other).unwrap().1, 2);
     assert_eq!(a.user_constraint::<Row>(id).unwrap().1, 1);
 
     let mut saved = World3dSnapshot::default();
@@ -500,11 +498,66 @@ fn g05_constraint_ids_across_worlds_and_rollback() {
     a.restore_snapshot(&saved).unwrap();
     assert_eq!(a.user_constraint::<Row>(id).unwrap().1, 1);
     absent(&mut a, future);
-    // Wave 1: reject stale handles from a discarded timeline. v0.5.1
-    // restores the ordinal counter too, so the next registration reuses it.
     let replayed = a.register_user_constraint(Row([ba], 5)).unwrap();
-    assert_eq!(replayed, future);
-    assert_eq!(a.user_constraint::<Row>(future).unwrap().1, 5);
+    assert_eq!(replayed.raw(), future.raw());
+    assert_ne!(replayed, future);
+    absent(&mut a, future);
+    assert_eq!(a.user_constraint::<Row>(replayed).unwrap().1, 5);
     a.remove_user_constraint(replayed).unwrap();
     absent(&mut a, future);
+}
+
+#[test]
+fn shape_ownership_mass_sleep_and_layered_exclusions() {
+    let mut w = World3d::new();
+    let (a, shape) = add(&mut w, BodyDesc3d::dynamic_at(Vec3::ZERO), sphere(), 0.);
+    let b = w.create_body(BodyDesc3d::dynamic_at(Vec3::X * 3.)).unwrap();
+    w.set_body_mass_properties(a, 7., Vec3::ZERO, SymMat3::from_diagonal(Vec3::ONE))
+        .unwrap();
+    w.set_shape_filter(shape, CollisionFilter::new(1, 3))
+        .unwrap();
+    w.replace_shape(shape, cuboid(Vec3::splat(0.5))).unwrap();
+    let q = w.sync_queries().unwrap();
+    assert_eq!(q.shape_owner(shape), Some(a));
+    assert_eq!(
+        q.inverse_mass_at_point(a, Vec3::ZERO, Vec3::X).unwrap(),
+        1. / 7.
+    );
+    w.ignore_pair_in_layer(b, a, 4).unwrap();
+    w.ignore_body_pair(a, b).unwrap();
+    let mut bytes = Vec::new();
+    w.encode_binary_state(&mut bytes).unwrap();
+    let mut other = World3d::new();
+    other.decode_binary_state(&bytes).unwrap();
+    other.unignore_pair_in_layer(a, b, 4).unwrap();
+    assert!(other.is_body_pair_ignored(b, a));
+    other.remove_ignored_body_pair(a, b).unwrap();
+    assert!(!other.is_body_pair_ignored(a, b));
+    for sleeping in [true, false] {
+        other
+            .reconcile_body_state_with_sleep(
+                a,
+                other.body_transform(a).unwrap(),
+                Vec3::ZERO,
+                Vec3::ZERO,
+                Default::default(),
+                Some(sleeping),
+            )
+            .unwrap();
+        assert_eq!(other.is_body_awake(a), Some(!sleeping));
+    }
+    other.detach_shape(shape).unwrap();
+    other.attach_shape(b, ShapeDesc3d::new(sphere())).unwrap();
+    assert_eq!(other.sync_queries().unwrap().shape_owner(shape), None);
+}
+#[test]
+fn terrain_budget_covers_4096_squared_cells_and_shared_samples() {
+    let limits = default_binary_limits_3d();
+    let mut budget = foundation::binary::BinaryBudget::new(limits);
+    use foundation::error::BinaryLimitKind::*;
+    budget.charge(Vertices, 16_785_409).unwrap();
+    budget.charge(Triangles, 4096 * 4096).unwrap();
+    budget
+        .charge(TotalBytes, 4 * (16_785_409 + 4096 * 4096) + 4096)
+        .unwrap();
 }

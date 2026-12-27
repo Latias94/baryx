@@ -306,7 +306,7 @@ pub fn run_baryx_2d(scene: &Scene2d) -> EngineResult<RunOutcome2d> {
 
     let mut max_ke = 0.0f32;
     for _ in 0..scene.ticks {
-        w.step(DT, &InlineScheduler)
+        w.step_with_scheduler(DT, &InlineScheduler)
             .map_err(|e| format!("baryx2d step: {e:?}"))?;
         if !w.events().quarantined.is_empty() {
             return Err("baryx2d quarantined a body".into());
@@ -323,7 +323,7 @@ pub fn run_baryx_2d(scene: &Scene2d) -> EngineResult<RunOutcome2d> {
 
     let mut query_hits = Vec::with_capacity(scene.queries.len());
     if !scene.queries.is_empty() {
-        w.sync_queries();
+        w.sync_queries().unwrap();
         for q in &scene.queries {
             let hit = match q {
                 QuerySpec2d::Raycast { origin, dir, max_t } => w

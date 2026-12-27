@@ -64,7 +64,7 @@ macro_rules! query_suite {
         let body = w.create_body(BodyDesc2d::dynamic_at(V::X * 6.)).unwrap();
         w.attach_shape(body, ShapeDesc2d::new(ball())).unwrap();
         assert!(w.query_view().is_err());
-        w.sync_queries();
+        w.sync_queries().unwrap();
         let view = w.query_view().unwrap();
         let epoch = view.epoch;
         let all = QueryFilter2d::ALL;
@@ -201,7 +201,7 @@ fn scene(y: f32, v: f32, bullet: bool) -> (World2d, BodyId, ShapeId) {
 }
 fn advance(w: &mut World2d, n: usize) {
     for _ in 0..n {
-        w.step(DT, &InlineScheduler).unwrap()
+        w.step_with_scheduler(DT, &InlineScheduler).unwrap()
     }
 }
 #[test]
@@ -509,14 +509,14 @@ fn hybrid_platform_extension_and_constraint_replay() {
     w.step_with_hooks(DT, &InlineScheduler, &Belt).unwrap();
     w.request_drop_through(b, s).unwrap();
     for _ in 0..10 {
-        w.step(DT, &InlineScheduler).unwrap()
+        w.step_with_scheduler(DT, &InlineScheduler).unwrap()
     }
     let mut snap = World2dF64Snapshot::default();
     w.capture_snapshot(&mut snap);
     let replay = |w: &mut World2dF64| {
         w.set_origin(origin.offset(V::X)).unwrap();
         for _ in 0..36 {
-            w.step(DT, &InlineScheduler).unwrap()
+            w.step_with_scheduler(DT, &InlineScheduler).unwrap()
         }
         assert!(w.body_transform(b).unwrap().p.y < origin.y - 1.);
         w.canonical_digest(DigestMode::ExactInternal).unwrap()
@@ -551,7 +551,7 @@ fn query_ties_and_hook_disable_are_stable() {
     let (mut w, b, s) = scene(2., -240., true);
     let k = w.create_body(BodyDesc2d::kinematic_at(V::ZERO)).unwrap();
     w.attach_shape(k, platform()).unwrap();
-    w.sync_queries();
+    w.sync_queries().unwrap();
     let f = QueryFilter2d {
         exclude_body: Some(b),
         ..Default::default()
@@ -754,11 +754,11 @@ fn configured_color_cutoff_dispatches_and_matches_one_worker() {
             ..Default::default()
         })
         .unwrap();
-    below.step(DT, &pool).unwrap();
+    below.step_with_scheduler(DT, &pool).unwrap();
     assert_eq!(pool.1.load(Ordering::Relaxed), 0);
     for _ in 0..12 {
-        serial.step(DT, &InlineScheduler).unwrap();
-        parallel.step(DT, &pool).unwrap();
+        serial.step_with_scheduler(DT, &InlineScheduler).unwrap();
+        parallel.step_with_scheduler(DT, &pool).unwrap();
         assert_eq!(exact(&serial), exact(&parallel));
     }
     assert!(pool.1.load(Ordering::Relaxed) > 0);

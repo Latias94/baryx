@@ -223,7 +223,7 @@ fn detach_uses_live_pose_and_chain_material_uses_segment_footprint() {
     let mut w = world();
     let support = w.create_body(BodyDesc2d::static_at(Vec2::X * 10.)).unwrap();
     let s = w.attach_shape(support, circle(0.5)).unwrap();
-    w.sync_queries();
+    w.sync_queries().unwrap();
     w.set_body_transform(support, at(Vec2::ZERO)).unwrap();
     let near = park(&mut w, Vec2::Y);
     w.detach_shape(s).unwrap();
@@ -345,7 +345,7 @@ fn explosion_walls_respect_masks_shape_and_all_five_body_exclusions() {
     for id in &mut ids {
         *id = Some(w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap());
     }
-    w.sync_queries();
+    w.sync_queries().unwrap();
     for filter in [
         QueryFilter2d {
             collision: CollisionFilter::new(1, 1),

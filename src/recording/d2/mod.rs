@@ -236,7 +236,7 @@ impl WorldRecorder2d {
 
         world.try_sync_transaction(|world| {
             run_commands_2d(world, commands, custom_handler)?;
-            world.step(dt, &InlineScheduler)?;
+            world.step_with_scheduler(dt, &InlineScheduler)?;
             let embed_keyframe = self.core.should_embed_keyframe();
             self.record_inner_prevalidated(
                 world,
@@ -485,7 +485,7 @@ impl<W: std::io::Write> StreamingWorldRecorder2d<W> {
 
         world.try_sync_transaction(|world| {
             run_commands_2d(world, commands, |_, _, _| Ok(()))?;
-            world.step(dt, &InlineScheduler)?;
+            world.step_with_scheduler(dt, &InlineScheduler)?;
             self.record_frame_prevalidated(world, &registry, encoded_cmds, note_owned)
         })
     }
@@ -630,7 +630,7 @@ impl<'a> WorldReplayer2d<'a> {
             world,
             &CustomConstraintRegistry2d::new(),
             &mut custom_handler,
-            |w, _next_tick, dt| w.step(dt, &InlineScheduler),
+            |w, _next_tick, dt| w.step_with_scheduler(dt, &InlineScheduler),
         )
     }
 
@@ -652,7 +652,7 @@ impl<'a> WorldReplayer2d<'a> {
             world,
             registry,
             &mut |_, _, _| Ok(()),
-            |w, _next_tick, dt| w.step(dt, &InlineScheduler),
+            |w, _next_tick, dt| w.step_with_scheduler(dt, &InlineScheduler),
         )
     }
 
@@ -1015,7 +1015,7 @@ impl WorldRecorder2dF64 {
 
         world.try_sync_transaction(|world| {
             run_commands_2d_f64(world, commands, custom_handler)?;
-            world.step(dt, &InlineScheduler)?;
+            world.step_with_scheduler(dt, &InlineScheduler)?;
             let embed_keyframe = self.core.should_embed_keyframe();
             self.record_inner_prevalidated(
                 world,
@@ -1260,7 +1260,7 @@ impl<W: std::io::Write> StreamingWorldRecorder2dF64<W> {
 
         world.try_sync_transaction(|world| {
             run_commands_2d_f64(world, commands, |_, _, _| Ok(()))?;
-            world.step(dt, &InlineScheduler)?;
+            world.step_with_scheduler(dt, &InlineScheduler)?;
             self.record_frame_prevalidated(world, &registry, encoded_cmds, note_owned)
         })
     }
@@ -1402,7 +1402,7 @@ impl<'a> WorldReplayer2dF64<'a> {
             world,
             &CustomConstraintRegistry2d::new(),
             &mut custom_handler,
-            |w, _next_tick, dt| w.step(dt, &InlineScheduler),
+            |w, _next_tick, dt| w.step_with_scheduler(dt, &InlineScheduler),
         )
     }
 
@@ -1419,7 +1419,7 @@ impl<'a> WorldReplayer2dF64<'a> {
         registry: &CustomConstraintRegistry2d,
     ) -> Result<u64, PhysicsError> {
         self.restore_frame_with_registry_and_stepper(index, world, registry, |w, _tick, dt| {
-            w.step(dt, &InlineScheduler)
+            w.step_with_scheduler(dt, &InlineScheduler)
         })
     }
 

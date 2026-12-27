@@ -163,6 +163,7 @@ extern crate alloc;
 extern crate std;
 
 pub use baryx_core as core;
+pub use baryx_core::RollbackParticipant;
 pub use baryx_foundation as foundation;
 
 /// Incremental quantized delta snapshots (`BARYXDLT` v1) wired to 2D and 3D worlds.

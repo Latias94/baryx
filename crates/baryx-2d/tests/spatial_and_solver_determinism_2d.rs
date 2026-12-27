@@ -27,7 +27,7 @@ fn circle_desc(r: f32) -> ShapeDesc2d {
 
 fn step_n(w: &mut World2d, n: usize) {
     for _ in 0..n {
-        w.step(DT, &InlineScheduler).unwrap();
+        w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     }
 }
 
@@ -93,7 +93,7 @@ fn m1_08_large_coord_5_box_stack_matches_origin() {
             fboxes.push(b);
         }
         for _ in 0..120 {
-            wf.step(DT, &InlineScheduler).unwrap();
+            wf.step_with_scheduler(DT, &InlineScheduler).unwrap();
         }
         for (p0, &b) in at_origin.iter().zip(fboxes.iter()) {
             let pf = wf.body_transform_f64(b).unwrap().p.sub_to_f32(origin);
@@ -962,7 +962,7 @@ fn m4_p1_7_world_raycast_tiny_directions() {
         .create_body(BodyDesc2d::static_at(Vec2::new(10.0, 0.0)))
         .unwrap();
     w.attach_shape(b, box_desc(0.5, 0.5)).unwrap();
-    w.sync_queries();
+    w.sync_queries().unwrap();
 
     let hit = w
         .cast_ray(
@@ -989,7 +989,7 @@ fn m5_p1_4_tilemap_sweep_zero_snag_and_options() {
             .unwrap();
         w.attach_shape(tile, box_desc(0.5, 0.5)).unwrap();
     }
-    w.sync_queries();
+    w.sync_queries().unwrap();
 
     let cap = Shape2d::Capsule(
         Capsule2d::try_from_segment(Vec2::new(0.0, 0.25), Vec2::new(0.0, 0.75), 0.25).unwrap(),
@@ -1032,7 +1032,7 @@ fn m5_p1_4_tilemap_sweep_zero_snag_and_options() {
         .create_body(BodyDesc2d::static_at(Vec2::new(10.0, -0.3)))
         .unwrap();
     w.attach_shape(step_up, box_desc(0.5, 0.5)).unwrap();
-    w.sync_queries();
+    w.sync_queries().unwrap();
     let step_hit = w
         .cast_shape_with_collector(
             &cap,
@@ -1055,7 +1055,7 @@ fn m5_p1_4_tilemap_sweep_zero_snag_and_options() {
         )),
     )
     .unwrap();
-    w2.sync_queries();
+    w2.sync_queries().unwrap();
     let probe = Shape2d::Circle(Circle2d::try_new(0.2).unwrap());
     // Outward normal of vertical segment (0,-1)->(0,1) is (-1, 0); sweeping from +X toward -X hits back face.
     let ignore_opt = ShapeCastOptions2d {
@@ -1226,7 +1226,7 @@ fn world_2d_cross_simd_and_worker_determinism() {
 
         let pool = ResidentThreadPool::new(workers);
         for _ in 0..40 {
-            w.step(DT, &pool).unwrap();
+            w.step_with_scheduler(DT, &pool).unwrap();
         }
         w.canonical_digest(DigestMode::ExactInternal).unwrap()
     };

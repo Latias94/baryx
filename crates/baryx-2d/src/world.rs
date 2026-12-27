@@ -37,6 +37,7 @@ mod inspect;
 mod lifecycle;
 pub use inspect::*;
 mod host;
+pub use host::JointWarmStart2d;
 pub use host::{ContactImpulse2d, JointDrive2d};
 mod prediction;
 use prediction::KinematicTarget;
@@ -333,7 +334,11 @@ impl Clone for World2d {
         Self {
             empty_roots: self.empty_roots.clone(),
             extensions: self.extensions.clone(),
-            custom: self.custom.clone(),
+            custom: {
+                let mut copy = self.custom.clone();
+                copy.adopt_handles();
+                copy
+            },
             friction_combiner: self.friction_combiner.clone(),
             restitution_combiner: self.restitution_combiner.clone(),
             step_session: baryx_core::scheduler::StepSession::default(),
@@ -536,9 +541,10 @@ impl World2d {
 
     /// Rebuilds any dirty query BVHs immediately so spatial queries reflect
     /// freshly spawned, destroyed, or teleported shapes prior to calling [`Self::step`].
-    pub fn sync_queries(&mut self) {
+    pub fn sync_queries(&mut self) -> Result<QueryView2d<'_, Self>, PhysicsError> {
         self.rebuild_broadphase();
         self.epoch_kind = QueryEpoch2d::Synced;
+        self.query_view()
     }
 
     /// Runtime provenance metadata reflecting the active SIMD backend.

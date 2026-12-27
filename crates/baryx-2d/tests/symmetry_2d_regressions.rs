@@ -231,7 +231,7 @@ fn checked_poses_and_sleep() {
         max_t: 5.,
     };
     assert!(world.cast_ray(ray, QueryFilter2d::ALL).is_none());
-    world.sync_queries();
+    world.sync_queries().unwrap();
     assert!(world.cast_ray(ray, QueryFilter2d::ALL).is_none());
     world.set_body_sleeping(body, true).unwrap();
     for (position, outcome) in [
@@ -455,7 +455,7 @@ fn queries_and_steps() {
         .create_body(BodyDesc2d::static_at(Vec2::ZERO))
         .unwrap();
     let target = world.attach_shape(anchor, disk()).unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let shape = disk().shape;
     let options = ShapeCastOptions2d {
         extra_convex_radius: 0.25,
@@ -586,7 +586,7 @@ fn hybrid() {
         .unwrap();
     world.set_shape_density(shape, 2.).unwrap();
     world.set_shape_tangent_speed(shape, 1.).unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     assert!(world.set_origin(DVec2::X * f64::from(f32::MAX)).is_err());
     assert_eq!(world.origin(), origin);
     let mut ids = Vec::new();

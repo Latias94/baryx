@@ -115,6 +115,7 @@
 extern crate alloc;
 
 pub use baryx_core as core;
+pub use baryx_core::RollbackParticipant;
 pub use baryx_foundation as foundation;
 pub use baryx_geom3d as geom;
 
@@ -179,6 +180,17 @@ pub use path::{
     PathRotationMode3d, PathSample3d,
 };
 pub use world::areas::*;
+/// Default defensive budgets for 3D worlds, including a 4096 by 4096 cell
+/// heightfield. Each cell and each of its shared corner samples uses four bytes.
+pub fn default_binary_limits_3d() -> BinaryLimits {
+    BinaryLimits {
+        max_vertices: 4097 * 4097,
+        max_triangles: 4096 * 4096,
+        max_total_bytes: 160 << 20,
+        ..BinaryLimits::default()
+    }
+}
+pub use world::JointWarmStart3d;
 pub use world::cable::*;
 pub use world::{
     BodyMoveRecord3d, BodyPose3d, BodyRef3d, BodyWrite3d, CastControl3d,

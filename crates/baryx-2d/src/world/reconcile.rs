@@ -46,6 +46,36 @@ impl World2dSnapshot {
     }
 }
 impl World2d {
+    /// Apply a correction and an optional authoritative sleep decision atomically.
+    /// A sleeping body has zero velocity. None keeps the policy's normal wake rules.
+    pub fn reconcile_body_state_with_sleep(
+        &mut self,
+        id: BodyId,
+        pose: Transform2,
+        lin_vel: Vec2,
+        ang_vel: f32,
+        mut policy: ReconcilePolicy,
+        authoritative_sleeping: Option<bool>,
+    ) -> Result<ReconcileOutcome, PhysicsError> {
+        let Some(sleep) = authoritative_sleeping else {
+            return self.reconcile_body_state(id, pose, lin_vel, ang_vel, policy);
+        };
+        if !sleep {
+            policy.preserve_sleep = false;
+            return self.reconcile_body_state(id, pose, lin_vel, ang_vel, policy);
+        }
+        self.try_core_transaction(&mut Default::default(), |world| {
+            let outcome = world.reconcile_body_state(id, pose, lin_vel, ang_vel, policy)?;
+            let changed = world.is_body_awake(id) == Some(true);
+            world.set_body_sleeping(id, true)?;
+            Ok(if changed && outcome == ReconcileOutcome::Skipped {
+                ReconcileOutcome::SoftReconciled
+            } else {
+                outcome
+            })
+        })
+    }
+
     /// Invalidate an evicted checkpoint and release shared directories. The 2D
     /// engine uses reference-counted pages without a fixed page budget. Hot
     /// buffers and immutable geometry remain available for the next capture.
@@ -378,6 +408,36 @@ impl World2dF64Snapshot {
 }
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
+    /// Apply a correction and an optional authoritative sleep decision atomically.
+    /// A sleeping body has zero velocity. None keeps the policy's normal wake rules.
+    pub fn reconcile_body_state_with_sleep(
+        &mut self,
+        id: BodyId,
+        pose: WorldTransform2F64,
+        lin_vel: Vec2,
+        ang_vel: f32,
+        mut policy: ReconcilePolicy,
+        authoritative_sleeping: Option<bool>,
+    ) -> Result<ReconcileOutcome, PhysicsError> {
+        let Some(sleep) = authoritative_sleeping else {
+            return self.reconcile_body_state(id, pose, lin_vel, ang_vel, policy);
+        };
+        if !sleep {
+            policy.preserve_sleep = false;
+            return self.reconcile_body_state(id, pose, lin_vel, ang_vel, policy);
+        }
+        self.try_core_transaction(&mut Default::default(), |world| {
+            let outcome = world.reconcile_body_state(id, pose, lin_vel, ang_vel, policy)?;
+            let changed = world.is_body_awake(id) == Some(true);
+            world.set_body_sleeping(id, true)?;
+            Ok(if changed && outcome == ReconcileOutcome::Skipped {
+                ReconcileOutcome::SoftReconciled
+            } else {
+                outcome
+            })
+        })
+    }
+
     /// Invalidate the checkpoint and detach its shared pages for reuse.
     pub fn recycle_snapshot(&mut self, snap: &mut World2dF64Snapshot) {
         self.inner.recycle_snapshot(&mut snap.inner);

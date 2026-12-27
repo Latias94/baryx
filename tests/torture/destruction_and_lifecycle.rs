@@ -627,7 +627,7 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
     .unwrap();
     let mut cmds = CharacterCommandBuffer2d::new();
     let mut ring = Ring2d::<World2dSnapshot>::try_with_capacity(16).unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
 
     // Settle on the one-way ChainSegment2d platform (preserve vertical gravity while airborne).
     for tick in 0..16u64 {
@@ -649,7 +649,7 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
             )
             .unwrap();
         cmds.apply(&mut world).unwrap();
-        world.step(DT, &InlineScheduler2d).unwrap();
+        world.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
     }
     assert_eq!(player.ground_state(), GroundState2d::OnGround);
     assert_eq!(player.ground_body(), Some(chain_body));
@@ -678,7 +678,7 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
             )
             .unwrap();
         cmds.apply(&mut world).unwrap();
-        world.step(DT, &InlineScheduler2d).unwrap();
+        world.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
     }
     assert_eq!(
         player.ground_body(),
@@ -742,7 +742,7 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
         )
         .unwrap();
     world.destroy_body(lower_floor).unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     player
         .update_ground_velocity(&world.query_view().unwrap())
         .unwrap();
@@ -766,7 +766,7 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
     let pos_before_shift = player.position();
     world.shift_origin(shift).unwrap();
     assert_eq!(player.position(), pos_before_shift - shift);
-    world.sync_queries();
+    world.sync_queries().unwrap();
 
     let mut binary = Vec::new();
     world.encode_binary_state(&mut binary).unwrap();
@@ -808,7 +808,7 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
             )
             .unwrap();
             c.apply(w).unwrap();
-            w.step(DT, &InlineScheduler2d).unwrap();
+            w.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
         }
         assert_eq!(
             fork.canonical_digest(DigestMode2d::ExactInternal).unwrap(),
@@ -861,7 +861,7 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
         )
         .unwrap();
         w64.set_origin(origin).unwrap();
-        w64.sync_queries();
+        w64.sync_queries().unwrap();
 
         let mut p64 = CharacterVirtual2dF64::register_with_one_way_surfaces(
             &mut w64,
@@ -891,7 +891,7 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
             )
             .unwrap();
             cmds64.apply(&mut w64).unwrap();
-            w64.step(DT, &InlineScheduler2d).unwrap();
+            w64.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
         }
         assert_eq!(p64.ground_body(), Some(chain64_body));
         assert!(p64.request_drop_through());
@@ -912,7 +912,7 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
             )
             .unwrap();
             cmds64.apply(&mut w64).unwrap();
-            w64.step(DT, &InlineScheduler2d).unwrap();
+            w64.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
         }
         assert_eq!(p64.ground_body(), Some(floor64));
 
@@ -940,7 +940,7 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
             pre_shift,
             "hybrid World2dF64 local origin shift keeps absolute DVec2 character position intact"
         );
-        w64.sync_queries();
+        w64.sync_queries().unwrap();
 
         let mut bin64 = Vec::new();
         w64.encode_binary_state(&mut bin64).unwrap();
@@ -975,7 +975,7 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
                 )
                 .unwrap();
                 c.apply(w).unwrap();
-                w.step(DT, &InlineScheduler2d).unwrap();
+                w.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
             }
             assert_eq!(
                 fork64

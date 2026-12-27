@@ -383,6 +383,7 @@ impl<P: WorldPos3> Trees<P> {
             let sleeping = flag(r)?;
             let tree = read_tree(r, budget)?;
             let shape_count = r.budget_records(budget, BinaryLimitKind::Shapes, 92)?;
+            let owner = id.body();
             let mut shapes = Vec::new();
             for _ in 0..shape_count {
                 let id = shape_id(r)?;
@@ -391,6 +392,7 @@ impl<P: WorldPos3> Trees<P> {
                 let desc = decode_desc(r, budget, table)?;
                 validate_shape(&mut desc.clone(), BodyType::Dynamic)?;
                 check(!desc.is_sensor)?;
+                t.set_shape_owner(id, owner);
                 shapes.push(Collider { id, link, desc });
             }
             let mut entry = Entry {

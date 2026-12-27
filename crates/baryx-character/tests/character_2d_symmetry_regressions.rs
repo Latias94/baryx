@@ -45,7 +45,7 @@ fn character_2d_inner_body_rejects_foreign_shape_owner() {
     player.capture_state(&mut before);
     let mut commands = CharacterCommandBuffer2d::new();
     commands.push_proxy_pose(other, Vec2::Y, Rot2::IDENTITY);
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let view = world.query_view().unwrap();
     assert_eq!(
         player.sync_inner_body(&view, &mut commands),
@@ -121,7 +121,7 @@ fn character_2d_follow_rotation_uses_pivot_arc_listener_and_peers() {
                 Vec2::ZERO,
             )
             .unwrap();
-            world.sync_queries();
+            world.sync_queries().unwrap();
             player
                 .refresh_contacts(&world.query_view().unwrap())
                 .unwrap();
@@ -173,7 +173,7 @@ fn character_2d_grazes_support_glides_over_coplanar_chain_seam_by_default() {
             .unwrap();
         floor
     });
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let view = world.query_view().unwrap();
     for (sign, from, to) in [(1., floors[0], floors[1]), (-1., floors[1], floors[0])] {
         let mut player =
@@ -294,7 +294,7 @@ fn character_2d_root_motion_wall_clip_rotation_and_error_atomicity() {
             .unwrap();
             let standing = player.shape_id();
             let stance = player.register_shape(circle(0.25)).unwrap();
-            world.sync_queries();
+            world.sync_queries().unwrap();
             let view = world.query_view().unwrap();
             player.refresh_contacts(&view).unwrap();
             assert_eq!(player.ground_body(), Some(floor));
@@ -472,7 +472,7 @@ fn character_3d_tapered_cylinder_profile_and_debug_wireframe() {
 #[test]
 fn offset_rotation_hits_only_the_padded_peer_2d() {
     let mut world = World2d::new();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let point = Rot2::from_radians(0.6).rotate(Vec2::X * 2.32);
     let other = CharacterVirtual2d::new(CharacterSettings2d::new(circle(0.1)), point).unwrap();
     for padding in [0., 0.2] {

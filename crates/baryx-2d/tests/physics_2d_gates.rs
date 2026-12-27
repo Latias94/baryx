@@ -162,7 +162,7 @@ fn pyramid_8_layers_stacks_stably_sleeps_and_wakes_on_impact() {
 
     // Simulate 5 seconds (300 ticks @ 60 Hz).
     for _ in 0..300 {
-        world.step(1.0 / 60.0, &sched).unwrap();
+        world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
     }
 
     let top_tf = world.body_transform(top_body).unwrap();
@@ -192,7 +192,7 @@ fn pyramid_8_layers_stacks_stably_sleeps_and_wakes_on_impact() {
     world.attach_shape(ball, ball_shape).unwrap();
 
     for _ in 0..30 {
-        world.step(1.0 / 60.0, &sched).unwrap();
+        world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
     }
     assert!(
         world.awake_dynamic_body_count() > 5,
@@ -211,7 +211,7 @@ fn simd_w8_w4_scalar_are_bit_exact_over_120_chaotic_frames() {
     for mode in modes {
         let mut world = build_chaotic_scene(mode, 1);
         for _ in 0..120 {
-            world.step(1.0 / 60.0, &sched).unwrap();
+            world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
         }
         digests.push(world.canonical_digest(DigestMode::ExactInternal).unwrap());
         logs.push(world.last_determinism_log().clone());
@@ -281,7 +281,7 @@ fn worker_count_invariance_all_integers_1_to_16_is_bit_exact() {
                 ..*wide.config()
             })
             .unwrap();
-        world.step(1.0 / 60.0, sched).unwrap();
+        world.step_with_scheduler(1.0 / 60.0, sched).unwrap();
         assert_eq!(world.events().contacts.len(), 513);
         world.canonical_digest(DigestMode::ExactInternal).unwrap()
     };
@@ -289,7 +289,7 @@ fn worker_count_invariance_all_integers_1_to_16_is_bit_exact() {
     let run = |sched: &dyn TaskScheduler| {
         let mut world = build_chaotic_scene(SimdMode::Auto, 1);
         core::array::from_fn::<_, 80, _>(|_| {
-            world.step(1.0 / 60.0, sched).unwrap();
+            world.step_with_scheduler(1.0 / 60.0, sched).unwrap();
             world.canonical_digest(DigestMode::ExactInternal).unwrap()
         })
     };
@@ -323,7 +323,7 @@ fn ggpo_cow_rollback_replays_bit_identically() {
     let mut ring = RollbackRing::<World2dSnapshot>::try_with_capacity(16).unwrap();
 
     for frame in 1..=100u64 {
-        world.step(1.0 / 60.0, &sched).unwrap();
+        world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
         if (25..=40).contains(&frame) {
             world.capture_snapshot(ring.next_capture_slot());
         }
@@ -338,7 +338,7 @@ fn ggpo_cow_rollback_replays_bit_identically() {
     assert_eq!(world.step_index(), 35);
 
     for _ in 36..=100 {
-        world.step(1.0 / 60.0, &sched).unwrap();
+        world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
     }
     let replayed_hash = world.canonical_digest(DigestMode::ExactInternal).unwrap();
     assert_eq!(
@@ -365,7 +365,7 @@ fn analytical_oracles_freefall_bounce_pendulum_and_ghost_free_chain() {
             .unwrap();
         let dt = 1.0 / 60.0;
         for _ in 0..60 {
-            world.step(dt, &sched).unwrap();
+            world.step_with_scheduler(dt, &sched).unwrap();
         }
         // Symplectic Euler with 4 substeps per 1/60s (240 Hz) closely tracks y0 - 0.5*g*t^2.
         let y = world.body_transform(b).unwrap().p.y;
@@ -401,7 +401,7 @@ fn analytical_oracles_freefall_bounce_pendulum_and_ghost_free_chain() {
         let mut post_bounce_peak = 0.0f32;
         let mut touched = false;
         for _ in 0..160 {
-            world.step(1.0 / 60.0, &sched).unwrap();
+            world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
             for ev in &world.events().contacts {
                 if matches!(ev.kind, ContactEventKind::Hit { .. }) {
                     saw_hit = true;
@@ -453,7 +453,7 @@ fn analytical_oracles_freefall_bounce_pendulum_and_ghost_free_chain() {
             .unwrap();
 
         for _ in 0..120 {
-            world.step(1.0 / 60.0, &sched).unwrap();
+            world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
             let tf = world.body_transform(bob).unwrap();
             let pin_world = tf.p + tf.q.rotate(Vec2::new(-2.0, 0.0));
             let err = (pin_world - Vec2::new(0.0, 5.0)).length();
@@ -489,7 +489,7 @@ fn analytical_oracles_freefall_bounce_pendulum_and_ghost_free_chain() {
         world.attach_shape(sled, sled_shape).unwrap();
 
         for _ in 0..50 {
-            world.step(1.0 / 60.0, &sched).unwrap();
+            world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
             let (v, _) = world.body_velocity(sled).unwrap();
             assert!(
                 abs_f32(v.y) < 0.08,
@@ -515,7 +515,7 @@ fn analytical_oracles_freefall_bounce_pendulum_and_ghost_free_chain() {
                 ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(1.0).unwrap())),
             )
             .unwrap();
-        world.step(1.0 / 60.0, &sched).unwrap();
+        world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
         let hit = world
             .cast_ray(
                 Ray2d {
@@ -571,7 +571,7 @@ fn world2d_f64_preserves_submillimeter_stacking_at_100000km() {
 
     let sched = InlineScheduler;
     for _ in 0..120 {
-        world.step(1.0 / 60.0, &sched).unwrap();
+        world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
     }
     let tf = world.body_transform_f64(box_body).unwrap();
     let dy = (tf.p.y - (origin.y + 0.5)).abs();
@@ -601,7 +601,7 @@ fn world2d_f64_preserves_submillimeter_stacking_at_100000km() {
     // Snapshot & raycast_f64 round-trip.
     let mut snap = baryx_2d::World2dF64Snapshot::default();
     world.capture_snapshot(&mut snap);
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let hit = world
         .cast_ray_f64(DVec2::new(-5.0, 0.5), Vec2::X, 10.0, CollisionFilter::ALL)
         .expect("cast_ray_f64 should hit probe");
@@ -644,7 +644,7 @@ fn compound_offset_shapes_and_poisson_restitution_energy_bound() {
         world.attach_shape(body, right_foot).unwrap();
 
         for _ in 0..180 {
-            world.step(1.0 / 60.0, &sched).unwrap();
+            world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
         }
         // Foot bottom is at local y = -0.75 - 0.25 = -1.0 -> body origin must rest at y ~= 1.0.
         let tf = world.body_transform(body).unwrap();
@@ -680,7 +680,7 @@ fn compound_offset_shapes_and_poisson_restitution_energy_bound() {
         world.attach_shape(tall_box, bs).unwrap();
 
         for _ in 0..10 {
-            world.step(1.0 / 60.0, &sched).unwrap();
+            world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
         }
         let (v, w) = world.body_velocity(tall_box).unwrap();
         assert!(v.y > 1.5, "elastic box failed to bounce: vy = {}", v.y);
@@ -739,7 +739,7 @@ fn joints_prismatic_motor_pi_crossing_and_limit_release() {
         world.create_joint(jdesc).unwrap();
 
         for _ in 0..90 {
-            world.step(1.0 / 60.0, &sched).unwrap();
+            world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
         }
         let tf = world.body_transform(slider).unwrap();
         assert!(
@@ -786,7 +786,7 @@ fn joints_prismatic_motor_pi_crossing_and_limit_release() {
         };
         world.create_joint(jdesc).unwrap();
 
-        world.step(1.0 / 60.0, &sched).unwrap();
+        world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
         let (_, w) = world.body_velocity(rotor).unwrap();
         assert!(
             w > 0.0,
@@ -837,7 +837,7 @@ fn overflow_color_31_and_1_to_16_workers_are_bit_exact() {
     let run = |mode: SimdMode, sched: &dyn TaskScheduler| -> [u8; 32] {
         let mut w = build_hub(mode);
         for _ in 0..30 {
-            w.step(1.0 / 60.0, sched).unwrap();
+            w.step_with_scheduler(1.0 / 60.0, sched).unwrap();
         }
         w.canonical_digest(DigestMode::ExactInternal).unwrap()
     };
@@ -886,7 +886,7 @@ fn bullet_ccd_kinematic_wake_sensor_end_and_post_rollback_queries() {
             )
             .unwrap();
         for _ in 0..5 {
-            world.step(1.0 / 60.0, &sched).unwrap();
+            world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
         }
         let x = world.body_transform(bullet).unwrap().p.x;
         assert!(
@@ -916,7 +916,7 @@ fn bullet_ccd_kinematic_wake_sensor_end_and_post_rollback_queries() {
         let sensor_shape = world.attach_shape(sensor_body, sdesc).unwrap();
         assert!(sensor_shape.index > visitor_shape.index);
 
-        world.step(1.0 / 60.0, &sched).unwrap();
+        world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
         let enter_ev = world
             .events()
             .sensors
@@ -929,7 +929,7 @@ fn bullet_ccd_kinematic_wake_sensor_end_and_post_rollback_queries() {
         // Move far away so pair drops out of broadphase -> End event must preserve sensor_shape!
         let mut saw_exit = false;
         for _ in 0..20 {
-            world.step(1.0 / 60.0, &sched).unwrap();
+            world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
             for ev in &world.events().sensors {
                 if !ev.entered {
                     assert_eq!(ev.sensor_shape, sensor_shape);
@@ -956,7 +956,7 @@ fn bullet_ccd_kinematic_wake_sensor_end_and_post_rollback_queries() {
                 ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(1.0).unwrap())),
             )
             .unwrap();
-        world.step(1.0 / 60.0, &sched).unwrap();
+        world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
 
         let mut snap = World2dSnapshot::default();
         world.capture_snapshot(&mut snap);
@@ -982,7 +982,7 @@ fn bullet_ccd_kinematic_wake_sensor_end_and_post_rollback_queries() {
                 },
             )
             .unwrap();
-        world.step(1.0 / 60.0, &sched).unwrap();
+        world.step_with_scheduler(1.0 / 60.0, &sched).unwrap();
 
         // Roll back -> immediately raycast (must not panic and must hit `st` back at x = 5.0!).
         world.restore_snapshot(&snap).unwrap();
@@ -1012,7 +1012,9 @@ fn steady_state_reuses_event_buffers_and_queries_after_rollback() {
     let mut desc = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(1.0).unwrap()));
     desc.is_sensor = true;
     world.attach_shape(sensor, desc).unwrap();
-    world.step(1.0 / 60.0, &InlineScheduler).unwrap();
+    world
+        .step_with_scheduler(1.0 / 60.0, &InlineScheduler)
+        .unwrap();
     let mut reverse = world.clone();
     world.destroy_body(ids[0]).unwrap();
     world.destroy_body(ids[1]).unwrap();
@@ -1046,7 +1048,7 @@ fn steady_state_reuses_event_buffers_and_queries_after_rollback() {
             let replay_exits = w.step_index() == 1;
             w.capture_snapshot(&mut snapshot);
             w.restore_snapshot(&snapshot).unwrap();
-            w.step(1.0 / 60.0, scheduler).unwrap();
+            w.step_with_scheduler(1.0 / 60.0, scheduler).unwrap();
             if replay_exits {
                 assert_eq!(w.events().contacts.len(), 2);
                 assert_eq!(w.events().sensors.len(), 2);
@@ -1128,7 +1130,7 @@ fn small_pyramid_never_dispatches_worker_tasks() {
         }
     }
     for _ in 0..12 {
-        w.step(1. / 60., &NoDispatch).unwrap();
+        w.step_with_scheduler(1. / 60., &NoDispatch).unwrap();
     }
 }
 
@@ -1183,7 +1185,7 @@ fn pin_batches_and_mixed_joint_tails_match_across_workers() {
                 ..*w.config()
             })
             .unwrap();
-            w.step(1. / 60., scheduler).unwrap();
+            w.step_with_scheduler(1. / 60., scheduler).unwrap();
         }
         assert!(w.events().quarantined.is_empty());
         w.canonical_digest(DigestMode::ExactInternal).unwrap()
@@ -1225,7 +1227,7 @@ fn two_point_heavy_on_light_settles_below_ten_millimeters() {
         w.attach_shape(id, shape).unwrap();
     }
     for tick in 1..=360 {
-        w.step(1. / 60., &InlineScheduler).unwrap();
+        w.step_with_scheduler(1. / 60., &InlineScheduler).unwrap();
         let low = w.body_transform(a).unwrap().p.y;
         let top = w.body_transform(b).unwrap().p.y;
         assert!(w.events().quarantined.is_empty());

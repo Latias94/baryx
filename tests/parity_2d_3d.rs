@@ -150,7 +150,7 @@ fn parity_mass_override_preserved_across_sensor_and_filter_edits() {
         .unwrap();
     w2.set_shape_filter(s2, Filter2d::new(0b10, 0b11)).unwrap();
     w2.set_shape_tangent_speed(s2, 1.5).unwrap();
-    w2.sync_queries();
+    w2.sync_queries().unwrap();
     let inv2 = w2
         .query_view()
         .unwrap()
@@ -160,7 +160,7 @@ fn parity_mass_override_preserved_across_sensor_and_filter_edits() {
     // Toggling sensor participation rebuilds fixture mass and clears manual override in both 2D & 3D.
     w2.set_shape_sensor(s2, true).unwrap();
     w2.set_shape_sensor(s2, false).unwrap();
-    w2.sync_queries();
+    w2.sync_queries().unwrap();
     let rebuilt2 = w2
         .query_view()
         .unwrap()
@@ -185,7 +185,7 @@ fn parity_mass_override_preserved_across_sensor_and_filter_edits() {
     w2f.set_shape_filter(s2f, Filter2d::new(0b10, 0b11))
         .unwrap();
     w2f.set_shape_tangent_speed(s2f, 1.5).unwrap();
-    w2f.sync_queries();
+    w2f.sync_queries().unwrap();
     let inv2f = w2f
         .query_view()
         .unwrap()
@@ -194,7 +194,7 @@ fn parity_mass_override_preserved_across_sensor_and_filter_edits() {
     assert!((inv2f - expected_inv_mass).abs() < 1e-5);
     w2f.set_shape_sensor(s2f, true).unwrap();
     w2f.set_shape_sensor(s2f, false).unwrap();
-    w2f.sync_queries();
+    w2f.sync_queries().unwrap();
     let rebuilt2f = w2f
         .query_view()
         .unwrap()
@@ -273,7 +273,7 @@ fn parity_reconcile_sleeping_body_respects_policy_across_all_worlds() {
         ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
     )
     .unwrap();
-    w2.step(DT, &InlineScheduler2d).unwrap();
+    w2.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
     assert_eq!(w2.is_body_awake(b2), Some(false));
     let outcome2 = w2
         .reconcile_body_state(
@@ -300,7 +300,7 @@ fn parity_reconcile_sleeping_body_respects_policy_across_all_worlds() {
         ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
     )
     .unwrap();
-    w2f.step(DT, &InlineScheduler2d).unwrap();
+    w2f.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
     assert_eq!(w2f.inner().is_body_awake(b2f), Some(false));
     let outcome2f = w2f
         .reconcile_body_state(
@@ -379,7 +379,7 @@ fn parity_zero_direction_ray_handled_cleanly() {
         ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(1.0).unwrap())),
     )
     .unwrap();
-    w2.sync_queries();
+    w2.sync_queries().unwrap();
     assert!(
         w2.cast_ray(
             Ray2d {
@@ -453,7 +453,7 @@ fn parity_delta_shift_origin_and_reusable_into_across_all_four_worlds() {
             "2D shift_origin should emit 0-body delta"
         );
 
-        src.step(DT, &InlineScheduler2d).unwrap();
+        src.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
         enc.encode_delta(&src, &mut buf).unwrap();
         let mut cp = CoreCheckpoint2d::default();
         let mut scratch = DeltaFrame2d::default();
@@ -501,7 +501,7 @@ fn parity_delta_shift_origin_and_reusable_into_across_all_four_worlds() {
             "2D-F64 shift_origin should emit 0-body delta"
         );
 
-        src.step(DT, &InlineScheduler2d).unwrap();
+        src.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
         enc.encode_delta(&src, &mut buf).unwrap();
         let mut cp = CoreCheckpoint2dF64::default();
         let mut scratch = DeltaFrame2d::default();
@@ -631,7 +631,7 @@ fn parity_recording_replayer_restore_with_stepper_across_all_four_worlds() {
             .with_keyframe_interval(10);
         rec.record_keyframe(&w, None).unwrap();
         for _ in 0..5 {
-            w.step(DT, &InlineScheduler2d).unwrap();
+            w.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
             rec.record_frame(&w, None).unwrap();
         }
         let expected = w.canonical_digest(DigestMode2d::ExactInternal).unwrap();
@@ -641,7 +641,7 @@ fn parity_recording_replayer_restore_with_stepper_across_all_four_worlds() {
         let mut stepped = 0usize;
         rep.restore_frame_with_stepper(rep.frame_count() - 1, &mut replay, |world, _tick, dt| {
             stepped += 1;
-            world.step(dt, &InlineScheduler2d)
+            world.step_with_scheduler(dt, &InlineScheduler2d)
         })
         .unwrap();
         assert_eq!(stepped, 5);
@@ -672,7 +672,7 @@ fn parity_recording_replayer_restore_with_stepper_across_all_four_worlds() {
             .with_keyframe_interval(10);
         rec.record_keyframe(&w, None).unwrap();
         for _ in 0..5 {
-            w.step(DT, &InlineScheduler2d).unwrap();
+            w.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
             rec.record_frame(&w, None).unwrap();
         }
         let expected = w.canonical_digest(DigestMode2d::ExactInternal).unwrap();
@@ -682,7 +682,7 @@ fn parity_recording_replayer_restore_with_stepper_across_all_four_worlds() {
         let mut stepped = 0usize;
         rep.restore_frame_with_stepper(rep.frame_count() - 1, &mut replay, |world, _tick, dt| {
             stepped += 1;
-            world.step(dt, &InlineScheduler2d)
+            world.step_with_scheduler(dt, &InlineScheduler2d)
         })
         .unwrap();
         assert_eq!(stepped, 5);
@@ -776,7 +776,7 @@ fn parity_recording_replayer_restore_with_stepper_across_all_four_worlds() {
 #[test]
 fn parity_character_virtual_snapshot_and_free_fall_2d_and_3d() {
     let mut w2 = World2d::new();
-    w2.sync_queries();
+    w2.sync_queries().unwrap();
     let mut c2 =
         CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(0.0, 5.0)).unwrap();
     let mut snap2 = Vec::new();
@@ -849,7 +849,8 @@ fn binary_2d_preserves_per_contact_last_h_and_woke_up_flag() {
     )
     .unwrap();
     for _ in 0..180 {
-        w.step(1.0 / 60.0, &InlineScheduler2d).unwrap();
+        w.step_with_scheduler(1.0 / 60.0, &InlineScheduler2d)
+            .unwrap();
     }
     assert_eq!(w.is_body_awake(a), Some(false));
 
@@ -862,7 +863,8 @@ fn binary_2d_preserves_per_contact_last_h_and_woke_up_flag() {
         ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.4).unwrap())),
     )
     .unwrap();
-    w.step(1.0 / 30.0, &InlineScheduler2d).unwrap();
+    w.step_with_scheduler(1.0 / 30.0, &InlineScheduler2d)
+        .unwrap();
     assert_eq!(w.is_body_awake(a), Some(false));
 
     let mut blob = Vec::new();
@@ -879,8 +881,11 @@ fn binary_2d_preserves_per_contact_last_h_and_woke_up_flag() {
     // Wake A on both worlds and step at dt2: bit-identical warm-start scaling must hold.
     w.wake_body(a).unwrap();
     restored.wake_body(a).unwrap();
-    w.step(1.0 / 30.0, &InlineScheduler2d).unwrap();
-    restored.step(1.0 / 30.0, &InlineScheduler2d).unwrap();
+    w.step_with_scheduler(1.0 / 30.0, &InlineScheduler2d)
+        .unwrap();
+    restored
+        .step_with_scheduler(1.0 / 30.0, &InlineScheduler2d)
+        .unwrap();
     assert_eq!(
         restored
             .canonical_digest(DigestMode2d::ExactInternal)

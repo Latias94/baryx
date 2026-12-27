@@ -9,6 +9,36 @@ impl<P: WorldPos3> Snapshot<P> {
 }
 
 impl<P: WorldPos3> World3dCore<P> {
+    /// Apply a correction and an optional authoritative sleep decision atomically.
+    /// A sleeping body has zero velocity. None keeps the policy's normal wake rules.
+    pub fn reconcile_body_state_with_sleep(
+        &mut self,
+        id: BodyId,
+        pose: BodyPose3d<P>,
+        lin_vel: Vec3,
+        ang_vel: Vec3,
+        mut policy: ReconcilePolicy,
+        authoritative_sleeping: Option<bool>,
+    ) -> Result<ReconcileOutcome, PhysicsError> {
+        let Some(sleep) = authoritative_sleeping else {
+            return self.reconcile_body_state(id, pose, lin_vel, ang_vel, policy);
+        };
+        if !sleep {
+            policy.preserve_sleep = false;
+            return self.reconcile_body_state(id, pose, lin_vel, ang_vel, policy);
+        }
+        self.shape_transaction(|world| {
+            let outcome = world.reconcile_body_state(id, pose, lin_vel, ang_vel, policy)?;
+            let changed = world.is_body_awake(id) == Some(true);
+            world.set_body_sleeping(id, true)?;
+            Ok(if changed && outcome == ReconcileOutcome::Skipped {
+                ReconcileOutcome::SoftReconciled
+            } else {
+                outcome
+            })
+        })
+    }
+
     fn new_sleep_overlap(&mut self, old: BodySim3d<P>, position: P, rotation: Quat) -> Res<bool> {
         if self.broad.cold_changed {
             self.inactive.flush_sparse_bounds();

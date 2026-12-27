@@ -188,6 +188,9 @@ impl World2d {
         {
             return;
         }
+        if let Some(slot) = self.body_slots.get_mut(owner.index as usize) {
+            slot.set_flags(slot.flags() & !body_flags::MASS_OVERRIDE);
+        }
         for j in &mut self.joints {
             if j.alive && (j.desc.body_a == owner || j.desc.body_b == owner) {
                 *j = JointRecord2d {

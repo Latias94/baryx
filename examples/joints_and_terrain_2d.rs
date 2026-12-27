@@ -112,7 +112,7 @@ fn main() -> Result<(), PhysicsError> {
         step_body,
         ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(1.0, 0.12))?)),
     )?;
-    world.sync_queries();
+    world.sync_queries().unwrap();
 
     let mut player = CharacterVirtual2d::new(
         CharacterSettings2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(0.24, 0.45))?)),

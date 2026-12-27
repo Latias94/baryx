@@ -1,29 +1,102 @@
 use super::*;
+/// Persistent solver impulses for a 2D joint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JointWarmStart2d {
+    /// Linear impulse.
+    pub linear: Vec2,
+    /// Angular impulse.
+    pub angular: f32,
+    /// Motor impulse.
+    pub motor: f32,
+    /// Limit impulse.
+    pub limit: f32,
+    /// Spring impulse.
+    pub spring: f32,
+    /// Last substep duration.
+    pub last_h: f32,
+}
 impl World2d {
+    /// Seconds accumulated towards sleep for a live body.
+    pub fn body_sleep_time(&self, id: BodyId) -> Option<f32> {
+        Some(self.bodies[self.body_index(id).ok()?].sleep_time)
+    }
+    /// Pose before the last integration.
+    pub fn body_prev_transform(&self, id: BodyId) -> Option<Transform2> {
+        Some(self.bodies[self.body_index(id).ok()?].prev_transform)
+    }
+    /// Cached impulses and previous substep duration.
+    pub fn joint_warm_start(&self, id: JointId) -> Option<JointWarmStart2d> {
+        if !self.joint_ids.is_valid(id.index, id.generation) {
+            return None;
+        }
+        let j = self.joints.get(id.index as usize)?;
+        Some(JointWarmStart2d {
+            linear: j.linear_impulse,
+            angular: j.angular_impulse,
+            motor: j.motor_impulse,
+            limit: j.limit_impulse,
+            spring: j.spring_impulse,
+            last_h: j.last_h,
+        })
+    }
+    /// Stored contact hook latch, or zero if unset.
+    pub fn one_way_latch(&self, a: ShapeId, b: ShapeId) -> u64 {
+        u64::from(hooks::latch_value(&self.latches, a.min(b), a.max(b)))
+    }
+
     /// Suppress contacts and sweeps for two distinct bodies until removal or destruction.
     pub fn ignore_body_pair(&mut self, a: BodyId, b: BodyId) -> Result<(), PhysicsError> {
-        self.edit_pair(a, b, true)
+        self.edit_pair(a, b, 0, true)
     }
     /// Allow the pair again, subject to other filters and joint exclusions.
     pub fn remove_ignored_body_pair(&mut self, a: BodyId, b: BodyId) -> Result<(), PhysicsError> {
-        self.edit_pair(a, b, false)
+        self.edit_pair(a, b, 0, false)
     }
     /// Test a persistent exclusion in either order.
     pub fn is_body_pair_ignored(&self, a: BodyId, b: BodyId) -> bool {
         self.ignored.contains(a, b)
     }
-    fn edit_pair(&mut self, a: BodyId, b: BodyId, value: bool) -> Result<(), PhysicsError> {
+    /// Add an idempotent exclusion in layer 0 (host) or 1..=63 (independent sources).
+    pub fn ignore_pair_in_layer(
+        &mut self,
+        a: BodyId,
+        b: BodyId,
+        layer: u8,
+    ) -> Result<(), PhysicsError> {
+        self.edit_pair(a, b, layer, true)
+    }
+    /// Release only this source's exclusion, retaining all other layers.
+    pub fn unignore_pair_in_layer(
+        &mut self,
+        a: BodyId,
+        b: BodyId,
+        layer: u8,
+    ) -> Result<(), PhysicsError> {
+        self.edit_pair(a, b, layer, false)
+    }
+    fn edit_pair(
+        &mut self,
+        a: BodyId,
+        b: BodyId,
+        layer: u8,
+        value: bool,
+    ) -> Result<(), PhysicsError> {
         if a == b {
             return Err(PhysicsError::InvalidParameter);
         }
         let i = self.body_index(a)?;
         let j = self.body_index(b)?;
-        if self.is_body_pair_ignored(a, b) != value {
+        let bit = 1u64
+            .checked_shl(layer.into())
+            .ok_or(PhysicsError::InvalidParameter)?;
+        let old = self.ignored.mask(a, b);
+        let new = if value { old | bit } else { old & !bit };
+        if (old == 0) != (new == 0) {
             self.wake_body_internal(i);
             self.wake_body_internal(j);
             self.pairs_dirty = true;
-            self.ignored.set(a, b, value);
         }
+        self.ignored.set_mask(a, b, new);
         Ok(())
     }
 }
@@ -50,7 +123,11 @@ impl World2d {
     }
     /// Advance on the calling thread.
     pub fn step_default(&mut self, dt: f32) -> Res {
-        self.step(dt, &baryx_core::scheduler::InlineScheduler)
+        self.step(dt)
+    }
+    /// Advance one fixed tick on the calling thread.
+    pub fn step(&mut self, dt: f32) -> Result<(), PhysicsError> {
+        self.step_with_scheduler(dt, &baryx_core::scheduler::InlineScheduler)
     }
     /// Host metadata for a live body.
     pub fn body_user_data(&self, id: BodyId) -> Option<u64> {
@@ -235,6 +312,9 @@ impl World2d {
         self.wake_body_internal(i);
         self.reset_constraints(id);
         let b = &mut self.bodies[i];
+        if let Some(slot) = self.body_slots.get_mut(i) {
+            slot.set_flags(slot.flags() | body_flags::MASS_OVERRIDE);
+        }
         b.mass = mass;
         b.inv_mass = 1. / mass;
         b.local_center = center;

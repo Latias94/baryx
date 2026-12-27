@@ -669,7 +669,7 @@ impl<P: WorldPos3> World3dCore<P> {
     /// # Errors
     /// See [`Self::decode_binary_state_with_registry_and_limits`].
     pub fn decode_binary_state(&mut self, bytes: &[u8]) -> Res {
-        self.decode_binary_state_with_limits(bytes, BinaryLimits::default())
+        self.decode_binary_state_with_limits(bytes, crate::default_binary_limits_3d())
     }
     /// Decodes trusted world data without resource ceilings. Wire and registry checks still apply.
     ///
@@ -699,7 +699,11 @@ impl<P: WorldPos3> World3dCore<P> {
         bytes: &[u8],
         registry: &CustomConstraintRegistry3d,
     ) -> Res {
-        self.decode_binary_state_with_registry_and_limits(bytes, registry, BinaryLimits::default())
+        self.decode_binary_state_with_registry_and_limits(
+            bytes,
+            registry,
+            crate::default_binary_limits_3d(),
+        )
     }
     /// Decodes trusted world data without resource ceilings. Wire and registry checks still apply.
     ///
@@ -758,6 +762,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         bindings::decode(r, &mut budget, &mut s)?;
         s.custom = custom::Custom::decode(r, &mut budget, registry, &s)?;
+        s.custom.adopt_handles();
         if r.remaining() != 0 {
             if r.u32()? != u32::from_le_bytes(*b"MATL") {
                 return Err(PhysicsError::BinaryMalformed);

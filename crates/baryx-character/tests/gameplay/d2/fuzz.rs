@@ -24,7 +24,7 @@ fn bits(v: V) -> [u32; 2] {
 }
 
 fn sync(w: &mut World) {
-    w.sync_queries();
+    w.sync_queries().unwrap();
 }
 
 fn flush(w: &mut World, c: &mut Commands) {
@@ -32,7 +32,7 @@ fn flush(w: &mut World, c: &mut Commands) {
 }
 
 fn step(w: &mut World) {
-    w.step(DT, &InlineScheduler).unwrap();
+    w.step_with_scheduler(DT, &InlineScheduler).unwrap();
 }
 
 fn restore(w: &mut World, s: &Snapshot) {

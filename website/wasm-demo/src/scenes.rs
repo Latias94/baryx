@@ -399,9 +399,7 @@ impl Space {
             walker.update(&mut self.world, tick)?;
         }
         if let Some(cable) = &mut self.cable {
-            self.world.sync_queries()?;
-            let view = self.world.query_view()?;
-            cable.handle.update_wrapping(&view)?;
+            self.world.update_cable_wrapping(cable.handle.constraint_id())?;
         }
         if let Some(tracked) = &mut self.tracked {
             return tracked.step(&mut self.world);
@@ -554,7 +552,7 @@ impl Space {
         if let Some(c) = &mut self.cable {
             c.reel_in = !c.reel_in;
             let speed = if c.reel_in { -1.15 } else { 1.15 };
-            return c.handle.set_reel(speed, 2.2, 5.8);
+            return c.handle.set_reel(&mut self.world, speed, 2.2, 5.8);
         }
         if let Some(t) = &mut self.tracked {
             t.pivot = !t.pivot;

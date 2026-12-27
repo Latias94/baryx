@@ -66,6 +66,14 @@ impl<P: WorldPos3> State<P> {
             + self.pending.bytes()
     }
     fn copy_to(&self, d: &mut Self, pools: &mut Pools<P>) {
+        ::core::mem::replace(&mut d.slots, self.slots.clone()).recycle_into(&mut pools.cow.body);
+        ::core::mem::replace(&mut d.users, self.users.clone()).recycle_into(&mut pools.cow.user);
+        ::core::mem::replace(&mut d.shapes, self.shapes.clone()).recycle_into(&mut pools.cow.shape);
+        self.sets
+            .copy_sleeping_into_pooled(&mut d.sets, &mut pools.roots, &mut pools.sleep);
+        self.copy_active_to(d);
+    }
+    fn copy_active_to(&self, d: &mut Self) {
         d.pending_moves.clone_from(&self.pending_moves);
         d.sensors.ids.clone_from(&self.sensors.ids);
         d.sensors.prev.clone_from(&self.sensors.prev);
@@ -86,11 +94,6 @@ impl<P: WorldPos3> State<P> {
         d.chunks.clone_from(&self.chunks);
         d.paths.clone_from(&self.paths);
         d.materials.clone_from(&self.materials);
-        ::core::mem::replace(&mut d.slots, self.slots.clone()).recycle_into(&mut pools.cow.body);
-        ::core::mem::replace(&mut d.users, self.users.clone()).recycle_into(&mut pools.cow.user);
-        ::core::mem::replace(&mut d.shapes, self.shapes.clone()).recycle_into(&mut pools.cow.shape);
-        self.sets
-            .copy_sleeping_into_pooled(&mut d.sets, &mut pools.roots, &mut pools.sleep);
         let a = &self.sets.awake_set;
         let b = &mut d.sets.awake_set;
         b.sims.clone_from(&a.sims);
@@ -313,6 +316,27 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Reuse an existing ring slot, returning obsolete unique pages to the pools.
     pub fn capture_snapshot(&mut self, out: &mut Snapshot<P>) {
         self.s.copy_to(&mut out.s, &mut self.pools);
+        self.finish_capture(out);
+    }
+    /// Capture into a vacant slot without borrowing the world's recycling pools.
+    /// Return an occupied slot with [Self::reclaim_snapshot] before reusing it.
+    pub fn capture_snapshot_read_only(&self, out: &mut Snapshot<P>) -> Res {
+        if out.valid {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        out.s.slots.restore_from(&self.s.slots);
+        out.s.users.restore_from(&self.s.users);
+        out.s.shapes.restore_from(&self.s.shapes);
+        self.s.sets.copy_sleeping_into(&mut out.s.sets);
+        self.s.copy_active_to(&mut out.s);
+        self.finish_capture(out);
+        Ok(())
+    }
+    /// Return exclusive pages and sleeping roots while retaining hot capacity.
+    pub fn reclaim_snapshot(&mut self, out: &mut Snapshot<P>) {
+        self.recycle_snapshot(out);
+    }
+    fn finish_capture(&self, out: &mut Snapshot<P>) {
         out.valid = true;
         out.limits = self.limits;
         out.pages = self.pages;
@@ -560,6 +584,7 @@ impl<P: WorldPos3> World3dCore<P> {
             stash_spare_ids(&mut self.spare_ids, self.s.ids.clone());
         }
         snap.s.copy_to(&mut self.s, &mut self.pools);
+        self.s.custom.adopt_handles();
         self.awake_sleep_eligible_count = None;
         self.broad.contact_index.reset();
         if reindex {

@@ -2789,7 +2789,7 @@ mod d2_parity {
     fn t1_conveyor_on_adjust_body_velocity_2d() {
         let mut world = World2d::new();
         let belt = static_box(&mut world, Vec2::new(15.0, -0.25), Vec2::new(20.0, 0.25));
-        world.sync_queries();
+        world.sync_queries().unwrap();
         let query = world.query_view().unwrap();
 
         let mut player =
@@ -2872,7 +2872,7 @@ mod d2_parity {
         let mut world = World2d::new();
         static_box(&mut world, Vec2::new(0.0, -0.25), Vec2::new(20.0, 0.25));
         let wall = static_box(&mut world, Vec2::new(1.25, 3.0), Vec2::new(0.25, 3.0));
-        world.sync_queries();
+        world.sync_queries().unwrap();
         let query = world.query_view().unwrap();
 
         let mut player =
@@ -2919,7 +2919,7 @@ mod d2_parity {
             static_box(&mut world, Vec2::new(0.0, -0.25), Vec2::new(20.0, 0.25));
             let angle = -15.0_f32.to_radians();
             static_box_rot(&mut world, Vec2::new(4.0, 1.4), angle, Vec2::new(4.0, 0.15));
-            world.sync_queries();
+            world.sync_queries().unwrap();
             let query = world.query_view().unwrap();
 
             let settings = CharacterSettings2d {
@@ -2971,7 +2971,7 @@ mod d2_parity {
                 Vec2::new(cx + 15.0, cy * 0.5),
                 Vec2::new(15.0, cy * 0.5),
             );
-            world.sync_queries();
+            world.sync_queries().unwrap();
             let query = world.query_view().unwrap();
 
             let settings = CharacterSettings2d {
@@ -3018,7 +3018,7 @@ mod d2_parity {
                 let center = dir * center_along - normal * thick;
                 static_box_rot(&mut world, center, slope, Vec2::new(seg_len * 0.5, thick));
             }
-            world.sync_queries();
+            world.sync_queries().unwrap();
             let query = world.query_view().unwrap();
 
             let settings = CharacterSettings2d {
@@ -3077,7 +3077,7 @@ mod d2_parity {
         world
             .set_body_velocity(train, Vec2::new(20.0, 0.0), 0.0)
             .unwrap();
-        world.sync_queries();
+        world.sync_queries().unwrap();
 
         let settings = CharacterSettings2d {
             mass: 70.0,
@@ -3095,7 +3095,7 @@ mod d2_parity {
         let mut engulfed = false;
 
         for _ in 0..30 {
-            world.sync_queries();
+            world.sync_queries().unwrap();
             commands.clear();
             player
                 .extended_update(
@@ -3112,7 +3112,7 @@ mod d2_parity {
                 engulfed = true;
             }
             commands.apply(&mut world).unwrap();
-            world.step(DT, &InlineScheduler).unwrap();
+            world.step_with_scheduler(DT, &InlineScheduler).unwrap();
         }
         assert!(!engulfed, "2D character engulfed by train");
         assert!(
@@ -3137,7 +3137,7 @@ mod d2_parity {
         let open_ledge = static_box(&mut world, Vec2::new(4.0, 0.5), Vec2::new(1.0, 0.5)); // x in [3, 5], top y = 1.0
         let blocked_ledge = static_box(&mut world, Vec2::new(8.0, 0.5), Vec2::new(1.0, 0.5)); // x in [7, 9], top y = 1.0
         static_box(&mut world, Vec2::new(8.0, 2.15), Vec2::new(1.5, 0.25)); // low ceiling above ledge
-        world.sync_queries();
+        world.sync_queries().unwrap();
         let query = world.query_view().unwrap();
 
         let crouch = Shape2d::Capsule(Capsule2d {
@@ -3206,7 +3206,7 @@ mod d2_parity {
         // 2D swimming / Archimedes buoyancy.
         let mut pool = World2d::new();
         static_box(&mut pool, Vec2::new(0.0, -5.25), Vec2::new(20.0, 0.25));
-        pool.sync_queries();
+        pool.sync_queries().unwrap();
         let pool_q = pool.query_view().unwrap();
         let mut water = BuoyancySurface2d::try_new(Vec2::new(0.0, 2.0), Vec2::Y, 1000.0).unwrap();
         water.fluid_velocity = Vec2::new(1.5, 0.0);
@@ -3258,7 +3258,7 @@ mod d2_parity {
             w.attach_shape(train, sd).unwrap();
             w.set_body_velocity(train, Vec2::new(15.0, 0.0), 0.0)
                 .unwrap();
-            w.sync_queries();
+            w.sync_queries().unwrap();
 
             let mut c = CharacterVirtual2d::register(
                 &mut w,
@@ -3277,7 +3277,7 @@ mod d2_parity {
             let mut buf = CharacterCommandBuffer2d::new();
             let mut snap = World2dSnapshot::default();
             for tick in 0..20 {
-                w.sync_queries();
+                w.sync_queries().unwrap();
                 buf.clear();
                 c.extended_update(
                     DT,
@@ -3288,7 +3288,7 @@ mod d2_parity {
                 )
                 .unwrap();
                 buf.apply(&mut w).unwrap();
-                w.step(DT, &InlineScheduler).unwrap();
+                w.step_with_scheduler(DT, &InlineScheduler).unwrap();
                 if tick == 9 {
                     w.capture_snapshot(&mut snap);
                 }
@@ -3298,7 +3298,7 @@ mod d2_parity {
             assert!(c.enhanced_internal_edge_removal());
             assert!(c.knockback_settings().enable_dynamic_knockback);
             for _ in 10..20 {
-                w.sync_queries();
+                w.sync_queries().unwrap();
                 buf.clear();
                 c.extended_update(
                     DT,
@@ -3309,7 +3309,7 @@ mod d2_parity {
                 )
                 .unwrap();
                 buf.apply(&mut w).unwrap();
-                w.step(DT, &InlineScheduler).unwrap();
+                w.step_with_scheduler(DT, &InlineScheduler).unwrap();
             }
             let d2 = w.canonical_digest(DigestMode::ExactInternal).unwrap();
             assert_eq!(d1, d2, "2D rollback diverged");
@@ -3348,7 +3348,7 @@ mod d2_parity {
             .attach_shape(ledge, ShapeDesc2d::new(rect(Vec2::new(1.0, 0.5))))
             .unwrap();
         world.shift_origin(origin).unwrap();
-        world.sync_queries();
+        world.sync_queries().unwrap();
         let query = world.query_view().unwrap();
 
         let mut player = baryx_character::CharacterVirtual2dF64::new(
@@ -3402,7 +3402,7 @@ mod d2_parity {
     fn t5_top_down_turntable_and_peer_determinism_2d() {
         let mut world = World2d::new();
         let floor = static_box(&mut world, Vec2::new(0.0, -0.25), Vec2::new(15.0, 0.25));
-        world.sync_queries();
+        world.sync_queries().unwrap();
         let query = world.query_view().unwrap();
 
         let run = |order: &[usize; 8]| -> [u8; 32] {
@@ -3510,7 +3510,7 @@ mod d2_parity {
         let ow_shape = world
             .attach_shape(ow_body, ShapeDesc2d::new(rect(Vec2::new(2.0, 0.1))))
             .unwrap();
-        world.sync_queries();
+        world.sync_queries().unwrap();
         let query = world.query_view().unwrap();
 
         let settings = CharacterSettings2d {
@@ -3593,7 +3593,7 @@ mod d2_parity {
         let mut world = World2d::new();
         static_box(&mut world, Vec2::new(0.0, -0.25), Vec2::new(10.0, 0.25));
         static_box(&mut world, Vec2::new(2.0, 0.10), Vec2::new(1.0, 0.10));
-        world.sync_queries();
+        world.sync_queries().unwrap();
         let query = world.query_view().unwrap();
 
         let shallow_water =
@@ -3670,7 +3670,7 @@ mod d2_parity {
             mworld
                 .set_body_velocity(plat, Vec2::new(3.0, 0.0), 0.0)
                 .unwrap();
-            mworld.sync_queries();
+            mworld.sync_queries().unwrap();
             let mut rider =
                 CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(0.0, 0.82))
                     .unwrap();
@@ -3680,7 +3680,7 @@ mod d2_parity {
             assert_eq!(rider.ground_body(), Some(plat));
             let x0 = rider.position().x;
             for tick in 0..20 {
-                mworld.sync_queries();
+                mworld.sync_queries().unwrap();
                 cmds.clear();
                 rider.set_relative_velocity(Vec2::ZERO).unwrap();
                 let st = rider
@@ -3701,7 +3701,7 @@ mod d2_parity {
                     GroundState2d::OnGround,
                     "2D moving platform wading detached at tick {tick}"
                 );
-                mworld.step(DT, &InlineScheduler).unwrap();
+                mworld.step_with_scheduler(DT, &InlineScheduler).unwrap();
             }
             assert!(
                 abs_f32((rider.position().x - x0) - 3.0 * (20.0 * DT)) < 0.05,
@@ -3810,7 +3810,7 @@ mod d2_parity {
             )
             .unwrap();
         world.set_body_velocity(wheel, Vec2::ZERO, 0.3).unwrap();
-        world.sync_queries();
+        world.sync_queries().unwrap();
 
         // 1. Zeroing `*lin = 0; *ang = 0;` yields exact 0 velocity (no phantom -omega x r!).
         let mut frozen =
@@ -3860,7 +3860,7 @@ mod d2_parity {
             rider.ground_velocity()
         );
         for _ in 0..15 {
-            world.sync_queries();
+            world.sync_queries().unwrap();
             cmds.clear();
             rider.set_relative_velocity(Vec2::ZERO).unwrap();
             rider
@@ -3874,7 +3874,7 @@ mod d2_parity {
                     &mut cmds,
                 )
                 .unwrap();
-            world.step(DT, &InlineScheduler).unwrap();
+            world.step_with_scheduler(DT, &InlineScheduler).unwrap();
         }
         // Single combined 0.6 rad/s CCW arc from top moves character left (-X) cleanly!
         assert!(
@@ -3925,7 +3925,7 @@ mod d2_parity {
             60.0_f32.to_radians(),
             Vec2::new(3.0, 0.2),
         );
-        world.sync_queries();
+        world.sync_queries().unwrap();
         let query = world.query_view().unwrap();
 
         let mut p_nan =
@@ -3992,7 +3992,7 @@ mod d2_parity {
             world
                 .set_body_velocity(projectile, Vec2::new(60.0, 0.0), 0.0)
                 .unwrap();
-            world.sync_queries();
+            world.sync_queries().unwrap();
 
             let settings = CharacterSettings2d {
                 knockback: KnockbackSettings {
@@ -4057,7 +4057,7 @@ mod d2_parity {
             static_box(&mut world, Vec2::new(0.0, -0.25), Vec2::new(20.0, 0.25));
             let wall1 = static_box(&mut world, Vec2::new(1.0, 1.0), Vec2::new(0.1, 1.0));
             let _wall2 = static_box(&mut world, Vec2::new(2.2, 1.0), Vec2::new(0.1, 1.0));
-            world.sync_queries();
+            world.sync_queries().unwrap();
             let query = world.query_view().unwrap();
 
             let mut ch =
@@ -4135,7 +4135,7 @@ mod d2_parity {
             let mut world = World2d::new();
             static_box(&mut world, Vec2::new(0.0, -0.25), Vec2::new(15.0, 0.25));
             static_box(&mut world, Vec2::new(0.50, 1.0), Vec2::new(0.05, 1.0));
-            world.sync_queries();
+            world.sync_queries().unwrap();
             let query = world.query_view().unwrap();
 
             let c0 = Shape2d::Circle(Circle2d {
@@ -4183,7 +4183,7 @@ mod d2_parity {
             let ow_ceil_shape = world
                 .attach_shape(ow_ceil_body, ShapeDesc2d::new(rect(Vec2::new(2.0, 0.05))))
                 .unwrap();
-            world.sync_queries();
+            world.sync_queries().unwrap();
             let query = world.query_view().unwrap();
 
             // Thin high ceiling at y = 1.70 does not hide reachable ledge at y = 0.80.

@@ -178,7 +178,16 @@ impl World2d {
             old.local_transform,
         );
         let old_aabb = old.shape.compute_aabb(old_tf);
-        if let Err(e) = self.finish_fixture_change(id, old_aabb, pure_sensor_edit) {
+        if let Err(e) = self.finish_fixture_change(
+            id,
+            old_aabb,
+            pure_sensor_edit
+                || (self.shapes[i].alive
+                    && self
+                        .body_slots
+                        .get(owner.index as usize)
+                        .is_some_and(|slot| slot.flags() & body_flags::MASS_OVERRIDE != 0)),
+        ) {
             self.shapes[i] = old;
             return Err(e);
         }

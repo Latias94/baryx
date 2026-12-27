@@ -66,7 +66,7 @@ fn dirty_shape_queries_match_synced_after_slot_reuse_and_motion() {
     let mut w = world(0.);
     let a = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
     let old = w.attach_shape(a, disk(0.5)).unwrap();
-    w.sync_queries();
+    w.sync_queries().unwrap();
     w.detach_shape(old).unwrap();
     let id = w.attach_shape(a, disk(0.3)).unwrap();
     assert_ne!(id, old);
@@ -97,7 +97,7 @@ fn dirty_shape_queries_match_synced_after_slot_reuse_and_motion() {
         (overlap, contacts, cast, projection)
     };
     let dirty = read(&w);
-    w.sync_queries();
+    w.sync_queries().unwrap();
     assert_eq!(dirty, read(&w));
 }
 
@@ -570,7 +570,7 @@ fn jam_and_compliant_stop_replay_identically_across_widths_and_workers() {
             w.capture_snapshot(&mut snapshot);
             for _ in 0..2 {
                 w.restore_snapshot(&snapshot).unwrap();
-                w.step(DT, &pool).unwrap();
+                w.step_with_scheduler(DT, &pool).unwrap();
                 let digest = w.canonical_digest(DigestMode::ExactInternal).unwrap();
                 assert_eq!(
                     *reference.get_or_insert(digest),

@@ -521,6 +521,7 @@ fn decode_custom(
 ) -> Result<(), PhysicsError> {
     let mut r = BinaryReader::new(bytes);
     world.custom = custom::Custom2d::decode_binary(&mut r, budget, registry, world)?;
+    world.custom.adopt_handles();
     if !world.custom.has_state() {
         return Err(PhysicsError::BinaryMalformed);
     }

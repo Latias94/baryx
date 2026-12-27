@@ -93,9 +93,14 @@ fn warmed_passage_queries_extensions_and_rollback_do_not_allocate() {
         ..Default::default()
     };
     let mut tick = || {
-        w.step(1. / 60., &InlineScheduler).unwrap();
-        w.capture_snapshot(&mut snap);
+        w.step_with_scheduler(1. / 60., &InlineScheduler).unwrap();
+        w.capture_snapshot_read_only(&mut snap).unwrap();
+        assert_eq!(
+            w.capture_snapshot_read_only(&mut snap),
+            Err(PhysicsError::InvalidParameter)
+        );
         w.restore_snapshot(&snap).unwrap();
+        w.reclaim_snapshot(&mut snap);
         let pose = Transform2 {
             p: Vec2::Y * 1.4,
             ..Default::default()
@@ -161,16 +166,16 @@ fn alternating_schema_capture_does_not_allocate() {
     let mut a = make(Vec2::X);
     let mut b = make(Vec2::Y);
     for _ in 0..8 {
-        a.step(1. / 60., &InlineScheduler).unwrap();
-        b.step(1. / 60., &InlineScheduler).unwrap();
+        a.step_with_scheduler(1. / 60., &InlineScheduler).unwrap();
+        b.step_with_scheduler(1. / 60., &InlineScheduler).unwrap();
     }
     let mut snap = World2dSnapshot::default();
     a.capture_snapshot(&mut snap);
     b.capture_snapshot(&mut snap);
     let before = COUNTER.counts();
     for _ in 0..32 {
-        a.step(1. / 60., &InlineScheduler).unwrap();
-        b.step(1. / 60., &InlineScheduler).unwrap();
+        a.step_with_scheduler(1. / 60., &InlineScheduler).unwrap();
+        b.step_with_scheduler(1. / 60., &InlineScheduler).unwrap();
         a.capture_snapshot(&mut snap);
         b.capture_snapshot(&mut snap)
     }
@@ -202,7 +207,7 @@ fn sleeping_snapshot_round_trips_do_not_allocate() {
     }
     let mut snap = World2dSnapshot::default();
     let mut tick = || {
-        w.step(1. / 60., &InlineScheduler).unwrap();
+        w.step_with_scheduler(1. / 60., &InlineScheduler).unwrap();
         assert_eq!(w.awake_dynamic_body_count(), 1);
         w.capture_snapshot(&mut snap);
         w.restore_snapshot(&snap).unwrap();
@@ -282,10 +287,10 @@ fn warmed_joint_colors_do_not_allocate() {
     let pool = baryx_2d::core::scheduler::ResidentThreadPool::new(8);
     let mut snap = World2dSnapshot::default();
     let mut tick = || {
-        w.step(1. / 60., &pool).unwrap();
+        w.step_with_scheduler(1. / 60., &pool).unwrap();
         w.capture_snapshot(&mut snap);
         w.restore_snapshot(&snap).unwrap();
-        w.step(1. / 60., &InlineScheduler).unwrap();
+        w.step_with_scheduler(1. / 60., &InlineScheduler).unwrap();
     };
     for _ in 0..4 {
         tick();
@@ -325,7 +330,7 @@ fn warmed_bullet_wake_and_replay_do_not_allocate() {
         w.restore_snapshot(&snapshot).unwrap();
         w.apply_wind_to_body(a, WindDesc2d::new(Vec2::X * 120.01, 0.1, 0.))
             .unwrap();
-        w.step(1. / 60., &InlineScheduler).unwrap();
+        w.step_with_scheduler(1. / 60., &InlineScheduler).unwrap();
         assert!(w.body_velocity(b).unwrap().0.x > 59.);
     };
     for _ in 0..4 {

@@ -540,7 +540,7 @@ impl World2d {
         self.static_bvh_dirty = true;
         self.sleeping_bvh_dirty = true;
         self.awake_bvh_dirty = true;
-        self.sync_queries();
+        self.sync_queries()?;
         Ok(())
     }
 

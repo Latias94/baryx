@@ -225,7 +225,10 @@ pub(super) fn topology(
         if slot.is_alive() != (w.body_ids.generations()[i] & 1 != 0)
             || slot.type_and_flags & 3 == 3
             || slot.flags()
-                & !(body_flags::ENABLE_SLEEP | body_flags::IS_BULLET | body_flags::FIXED_ROTATION)
+                & !(body_flags::ENABLE_SLEEP
+                    | body_flags::IS_BULLET
+                    | body_flags::FIXED_ROTATION
+                    | body_flags::MASS_OVERRIDE)
                 != 0
             || slot.locked_axes().0 != 0
             || slot.set_index != 0

@@ -72,6 +72,10 @@ pub mod dim;
 pub mod disjoint;
 pub mod events;
 pub mod extension;
+pub use extension::RollbackParticipant;
+/// Maximum scalar rows in a 3D user constraint block.
+pub const MAX_USER_CONSTRAINT_ROWS_3D: usize = 136;
+const _: () = assert!(MAX_USER_CONSTRAINT_ROWS_3D == 136);
 pub mod graph;
 pub mod island;
 pub mod material;
@@ -97,13 +101,39 @@ pub enum BuoyancyWakePolicy {
 ///
 /// Keys are never reused along one simulation timeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, Hash)]
-pub struct UserConstraintId(u64);
+pub struct UserConstraintId(u64, u64, u64);
+
+/// Process-local binding identity, excluded from simulation ordering and wire state.
+#[derive(Debug)]
+pub struct ConstraintOwner(u64);
+impl Default for ConstraintOwner {
+    fn default() -> Self {
+        Self(fresh_binding())
+    }
+}
+fn fresh_binding() -> u64 {
+    use ::core::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+impl ConstraintOwner {
+    /// Issue a new handle even when a discarded timeline used this ordinal.
+    pub fn bind(&self, raw: u64) -> UserConstraintId {
+        UserConstraintId(raw, self.0, fresh_binding())
+    }
+    /// Preserve same-world bindings and isolate imported snapshots.
+    pub fn adopt(&self, id: &mut UserConstraintId) {
+        if id.1 != self.0 {
+            *id = self.bind(id.raw());
+        }
+    }
+}
 
 impl UserConstraintId {
-    /// Constructs a registration key from its monotonic raw identifier.
+    /// Constructs an unbound timeline key. Resolve it in the receiving world before use.
     #[inline]
     pub const fn from_raw(raw: u64) -> Self {
-        Self(raw)
+        Self(raw, 0, 0)
     }
 
     /// Returns the monotonic raw identifier.
@@ -262,46 +292,126 @@ impl DebugDrawFlags {
 
 /// Sorted, generation-aware collision exclusions shared by snapshot roots.
 #[derive(Clone, Debug, Default)]
-pub struct IgnoredPairs(alloc::sync::Arc<alloc::vec::Vec<(BodyId, BodyId)>>);
+pub struct IgnoredPairs(alloc::sync::Arc<PairDirectory>);
 use baryx_foundation::id::BodyId;
+#[derive(Clone, Debug, Default)]
+struct PairDirectory {
+    pairs: alloc::vec::Vec<(BodyId, BodyId)>,
+    masks: alloc::vec::Vec<u64>,
+}
 impl IgnoredPairs {
     /// Whether two snapshots still share the same exclusion directory.
     pub fn shares_root(&self, other: &Self) -> bool {
         alloc::sync::Arc::ptr_eq(&self.0, &other.0)
     }
-    /// Canonical entries in deterministic order.
+    /// Canonical union of all layers.
     pub fn entries(&self) -> &[(BodyId, BodyId)] {
-        &self.0
+        &self.0.pairs
     }
-    /// Test either ordering.
+    /// Source bits parallel to the sorted entries. Bit zero belongs to the host.
+    pub fn masks(&self) -> &[u64] {
+        &self.0.masks
+    }
+    /// All owners of a pair, in either order.
+    pub fn mask(&self, a: BodyId, b: BodyId) -> u64 {
+        self.entries()
+            .binary_search(&(a.min(b), a.max(b)))
+            .map_or(0, |i| self.0.masks[i])
+    }
+    /// Test the union of all exclusions.
     pub fn contains(&self, a: BodyId, b: BodyId) -> bool {
-        self.0.binary_search(&(a.min(b), a.max(b))).is_ok()
+        self.mask(a, b) != 0
     }
-    /// Update membership after the owning world validates the endpoints.
+    /// Change the host layer only.
     pub fn set(&mut self, a: BodyId, b: BodyId, value: bool) {
+        let old = self.mask(a, b);
+        self.set_mask(a, b, if value { old | 1 } else { old & !1 });
+    }
+    /// Install the complete validated source mask for a pair.
+    pub fn set_mask(&mut self, a: BodyId, b: BodyId, mask: u64) {
         let key = (a.min(b), a.max(b));
-        match self.0.binary_search(&key) {
-            Ok(i) if !value => {
-                alloc::sync::Arc::make_mut(&mut self.0).remove(i);
+        match self.entries().binary_search(&key) {
+            Ok(i) if mask != self.0.masks[i] => {
+                let d = alloc::sync::Arc::make_mut(&mut self.0);
+                if mask == 0 {
+                    d.pairs.remove(i);
+                    d.masks.remove(i);
+                } else {
+                    d.masks[i] = mask;
+                }
             }
-            Err(i) if value => alloc::sync::Arc::make_mut(&mut self.0).insert(i, key),
+            Err(i) if mask != 0 => {
+                let d = alloc::sync::Arc::make_mut(&mut self.0);
+                d.pairs.insert(i, key);
+                d.masks.insert(i, mask);
+            }
             _ => {}
         }
     }
-    /// Release every exclusion owned by a retired body.
+    /// Release all layers for a retired generation.
     pub fn retire(&mut self, id: BodyId) {
-        if self.0.iter().any(|&(a, b)| a == id || b == id) {
-            alloc::sync::Arc::make_mut(&mut self.0).retain(|&(a, b)| a != id && b != id);
+        if self.entries().iter().any(|&(a, b)| a == id || b == id) {
+            let d = alloc::sync::Arc::make_mut(&mut self.0);
+            let mut i = 0;
+            d.pairs.retain(|&(a, b)| {
+                let keep = a != id && b != id;
+                if !keep {
+                    d.masks[i] = 0;
+                }
+                i += 1;
+                keep
+            });
+            d.masks.retain(|&m| m != 0);
         }
     }
-    /// Append a tagged non-empty section, retaining legacy empty-world hashes.
+    /// Encode host-only pairs in their original format. Reversed endpoints
+    /// introduce a non-default mask, impossible in a legacy sorted pair.
+    pub fn encode_binary(
+        &self,
+        w: &mut baryx_foundation::binary::BinaryWriter<'_>,
+    ) -> Result<(), PhysicsError> {
+        w.u64(self.entries().len() as u64)?;
+        for (&(a, b), &mask) in self.entries().iter().zip(self.masks()) {
+            if mask == 1 {
+                w.u64(a.raw())?;
+                w.u64(b.raw())?;
+            } else {
+                w.u64(b.raw())?;
+                w.u64(a.raw())?;
+                w.u64(mask)?;
+            }
+        }
+        Ok(())
+    }
+    /// Read the ownership suffix and normalize the pair before ordering checks.
+    pub fn decode_pair(
+        a: BodyId,
+        b: BodyId,
+        r: &mut baryx_foundation::binary::BinaryReader<'_>,
+    ) -> Result<(BodyId, BodyId, u64), PhysicsError> {
+        if a <= b {
+            return Ok((a, b, 1));
+        }
+        let mask = r.u64()?;
+        if mask < 2 {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        Ok((b, a, mask))
+    }
+    /// Include ownership while preserving legacy host-only hashes.
     pub fn encode_canonical(&self, h: &mut baryx_foundation::hash::CanonicalHasher) {
-        if !self.0.is_empty() {
+        if !self.entries().is_empty() {
             h.push_u32(0x50414952);
-            h.push_u64(self.0.len() as u64);
-            for (a, b) in self.entries() {
-                h.push_u64(a.raw());
-                h.push_u64(b.raw());
+            h.push_u64(self.entries().len() as u64);
+            for (&(a, b), &mask) in self.entries().iter().zip(self.masks()) {
+                if mask == 1 {
+                    h.push_u64(a.raw());
+                    h.push_u64(b.raw());
+                } else {
+                    h.push_u64(b.raw());
+                    h.push_u64(a.raw());
+                    h.push_u64(mask);
+                }
             }
         }
     }

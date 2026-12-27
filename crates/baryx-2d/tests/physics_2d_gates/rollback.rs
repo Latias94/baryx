@@ -98,7 +98,7 @@ fn destruction_queues_both_ends_once_across_slot_reuse_and_rollback() {
             },
         )
         .unwrap();
-    world.step(DT, &InlineScheduler).unwrap();
+    world.step_with_scheduler(DT, &InlineScheduler).unwrap();
     assert_eq!(world.events().contacts[0].kind, ContactEventKind::Begin);
     assert!(world.events().sensors[0].entered);
     let exit = SensorEvent {
@@ -118,7 +118,9 @@ fn destruction_queues_both_ends_once_across_slot_reuse_and_rollback() {
 
     let mut sensor_first = world.clone();
     sensor_first.destroy_body(sensor).unwrap();
-    sensor_first.step(DT, &InlineScheduler).unwrap();
+    sensor_first
+        .step_with_scheduler(DT, &InlineScheduler)
+        .unwrap();
     assert_eq!(sensor_first.events().sensors, [exit]);
     assert!(sensor_first.events().contacts.is_empty());
 
@@ -133,13 +135,17 @@ fn destruction_queues_both_ends_once_across_slot_reuse_and_rollback() {
     let mut pending = World2dSnapshot::default();
     world.capture_snapshot(&mut pending);
     let queued = exact(&world);
-    assert!(world.step(f32::NAN, &InlineScheduler).is_err());
+    assert!(
+        world
+            .step_with_scheduler(f32::NAN, &InlineScheduler)
+            .is_err()
+    );
     for _ in 0..2 {
         assert_eq!(exact(&world), queued);
-        world.step(DT, &InlineScheduler).unwrap();
+        world.step_with_scheduler(DT, &InlineScheduler).unwrap();
         assert_eq!(world.events().contacts, [end]);
         assert_eq!(world.events().sensors, [exit]);
-        world.step(DT, &InlineScheduler).unwrap();
+        world.step_with_scheduler(DT, &InlineScheduler).unwrap();
         assert!(world.events().contacts.is_empty());
         assert!(world.events().sensors.is_empty());
         world.restore_snapshot(&pending).unwrap();
@@ -279,14 +285,14 @@ fn hybrid_digest_preserves_world_precision_and_pending_exits() {
         },
     )
     .unwrap();
-    w.step(DT, &InlineScheduler).unwrap();
+    w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     w.destroy_body(sensor).unwrap();
     let mut saved = World2dF64Snapshot::default();
     w.capture_snapshot(&mut saved);
     let hash = w.canonical_digest(DigestMode::ExactInternal).unwrap();
     for _ in 0..2 {
         assert_eq!(hash, w.canonical_digest(DigestMode::ExactInternal).unwrap());
-        w.step(DT, &InlineScheduler).unwrap();
+        w.step_with_scheduler(DT, &InlineScheduler).unwrap();
         assert_eq!(w.events().sensors.len(), 1);
         assert!(!w.events().sensors[0].entered);
         w.restore_snapshot(&saved).unwrap();
@@ -300,7 +306,7 @@ fn nested_replay_matches_confirmed_ticks_over_10_000_steps() {
         if impulse != 0.0 {
             w.apply_impulse(id, Vec2::new(0.0, impulse)).unwrap();
         }
-        w.step(DT, &InlineScheduler).unwrap();
+        w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     }
     let mut predicted = World2d::new();
     let floor = predicted

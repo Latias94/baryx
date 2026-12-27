@@ -847,7 +847,7 @@ pub fn run_soak(ticks: usize, mode: SimdMode) -> SoakReport {
             }
         }
         for _ in 0..8 {
-            w2.step(DT, &InlineScheduler).unwrap();
+            w2.step_with_scheduler(DT, &InlineScheduler).unwrap();
         }
         w2.capture_snapshot(&mut snap_2d);
         for id in temp_2d {
@@ -957,7 +957,7 @@ pub fn run_soak(ticks: usize, mode: SimdMode) -> SoakReport {
             let _ = origin_offset_3d;
             w3.step(DT).unwrap();
         }
-        w2.step(DT, &InlineScheduler).unwrap();
+        w2.step_with_scheduler(DT, &InlineScheduler).unwrap();
     };
 
     // Pre-warm snapshot slots & query caches once before the main loop.
@@ -1210,7 +1210,7 @@ pub fn run_soak(ticks: usize, mode: SimdMode) -> SoakReport {
             }
             // Pure 2D step burst.
             for _ in 0..STEADY_AUDIT_STEPS {
-                w2.step(DT, &InlineScheduler).unwrap();
+                w2.step_with_scheduler(DT, &InlineScheduler).unwrap();
             }
             // Pure snapshot capture + restore cycle on both worlds.
             w3.capture_snapshot(&mut audit_snap_3d);

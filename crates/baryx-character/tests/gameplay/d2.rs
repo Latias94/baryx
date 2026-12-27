@@ -63,7 +63,7 @@ fn platformer_stairs_and_downhill_snap_do_not_cancel_jump() {
     let mut world = World2d::new();
     floor(&mut world);
     slab(&mut world, Vec2::new(0.75, 0.125), Vec2::new(0.75, 0.125));
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let settings = CharacterSettings2d::new(cuboid(Vec2::new(0.25, 0.5)));
     let mut player = CharacterVirtual2d::new(settings, Vec2::new(-0.33, 0.52)).unwrap();
     let mut commands = CharacterCommandBuffer2d::new();
@@ -107,7 +107,7 @@ fn platformer_capsule_climbs_rounded_stair_edges_at_sixty_hz() {
             Vec2::new(0.5, height * 0.5),
         );
     }
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let start = Vec2::new(-0.75, 0.82);
     let mut player = CharacterVirtual2d::new(CharacterSettings2d::default(), start).unwrap();
     let mut commands = CharacterCommandBuffer2d::new();
@@ -142,7 +142,7 @@ fn platformer_stays_planted_on_walkable_slope() {
     world
         .attach_shape(body, ShapeDesc2d::new(cuboid(Vec2::new(6., 0.25))))
         .unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let start = Vec2::Y * (0.5 + 0.313 / normal.y);
     let mut player = CharacterVirtual2d::new(CharacterSettings2d::default(), start).unwrap();
     let mut commands = CharacterCommandBuffer2d::new();
@@ -170,7 +170,7 @@ fn one_way_platform_allows_jump_land_and_replayable_drop_through() {
     world.set_one_way_surface(platform, Some(rule)).unwrap();
     let mut surfaces = OneWaySurfaces2d::default();
     surfaces.insert(platform, rule, Rot2::IDENTITY).unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let mut player = CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::Y * -1.)
         .unwrap()
         .with_one_way_surfaces(surfaces);
@@ -226,7 +226,7 @@ fn exact_moving_platform_point_velocity_includes_angular_arm() {
     world
         .attach_shape(platform, ShapeDesc2d::new(cuboid(Vec2::new(5., 0.25))))
         .unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let start = Vec2::new(2., 0.82);
     let settings = CharacterSettings2d {
         follow_platform_rotation: true,
@@ -238,7 +238,7 @@ fn exact_moving_platform_point_velocity_includes_angular_arm() {
     let linear = Vec2::new(1.4, 0.2);
     let angular = -0.8;
     world.set_body_velocity(platform, linear, angular).unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let arm = player.ground_position() - center;
     let expected = linear + Vec2::new(-arm.y, arm.x) * angular;
     let query = world.query_view().unwrap();
@@ -282,7 +282,7 @@ fn top_down_slides_along_a_wall_and_stops_at_a_crease() {
     let mut world = World2d::new();
     slab(&mut world, Vec2::new(1.1, 0.), Vec2::new(0.1, 5.));
     slab(&mut world, Vec2::new(0., 2.1), Vec2::new(5., 0.1));
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let settings = CharacterSettings2d::new(cuboid(Vec2::splat(0.25)))
         .with_up(Vec2::ZERO)
         .unwrap();
@@ -319,7 +319,7 @@ fn crouching_preserves_foot_height_and_blocks_uncrouch_under_ceiling() {
     let mut world = World2d::new();
     floor(&mut world);
     slab(&mut world, Vec2::new(1.5, 1.1), Vec2::new(0.7, 0.15));
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let mut player =
         CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::Y * 0.82).unwrap();
     let standing = player.shape_id();
@@ -369,7 +369,7 @@ fn replay_pushes(simd_mode: SimdMode) -> Vec<([u8; 32], [u8; 32])> {
     world
         .attach_shape(target, ShapeDesc2d::new(cuboid(Vec2::splat(0.25))))
         .unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let settings = CharacterSettings2d {
         max_strength: 2.,
         ..CharacterSettings2d::default().with_up(Vec2::ZERO).unwrap()
@@ -403,7 +403,7 @@ fn replay_pushes(simd_mode: SimdMode) -> Vec<([u8; 32], [u8; 32])> {
             }
             commands.apply(world).unwrap();
             assert!(world.body_velocity(target).unwrap().0.x > 0.);
-            world.step(DT, &InlineScheduler).unwrap();
+            world.step_with_scheduler(DT, &InlineScheduler).unwrap();
             let mut digest = CanonicalHasher::new("character.2d.replay");
             player.encode_deterministic(&mut digest);
             hashes.push((
@@ -451,7 +451,7 @@ fn invalid_inputs_and_malformed_state_are_rejected_without_mutation() {
         Err(PhysicsError::InvalidParameter)
     ));
     let mut world = World2d::new();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let mut player = CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::Y).unwrap();
     assert_eq!(
         player.set_relative_velocity(Vec2::new(f32::NAN, 0.)),
@@ -493,7 +493,7 @@ fn sub_ulp_motion_and_absolute_contacts_survive_f64_rebase() {
         .attach_shape(floor, ShapeDesc2d::new(cuboid(Vec2::new(3., 0.25))))
         .unwrap();
     world.shift_origin(origin).unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let start = origin.offset(Vec2::Y * 0.82);
     let mut player = CharacterVirtual2dF64::new(CharacterSettings2d::default(), start).unwrap();
     let mut commands = CharacterCommandBuffer2dF64::new();
@@ -509,7 +509,7 @@ fn sub_ulp_motion_and_absolute_contacts_survive_f64_rebase() {
     world.shift_origin(next).unwrap();
     player.on_shift_origin_2d(next.sub_to_f32(origin)).unwrap();
     assert_eq!(player.ground_position(), support);
-    world.sync_queries();
+    world.sync_queries().unwrap();
     player
         .update(0.01, G, &world.query_view().unwrap(), &mut commands)
         .unwrap();
@@ -554,7 +554,7 @@ fn registered_character2d_auto_rollback_shift_and_binary_roundtrip() {
     let crouch_shape = cuboid(Vec2::new(0.25, 0.32));
     let crouched = player.register_shape(crouch_shape.clone()).unwrap();
     let standing = player.shape_id();
-    world.sync_queries();
+    world.sync_queries().unwrap();
 
     let mut commands = CharacterCommandBuffer2d::new();
     walk(&mut player, &world, DT, Vec2::ZERO, &mut commands);
@@ -586,7 +586,7 @@ fn registered_character2d_auto_rollback_shift_and_binary_roundtrip() {
                 .extended_update(DT, G, UpdateSettings::default(), &view, &mut commands)
                 .unwrap();
             commands.apply(world).unwrap();
-            world.step(DT, &InlineScheduler).unwrap();
+            world.step_with_scheduler(DT, &InlineScheduler).unwrap();
             let mut digest = CanonicalHasher::new("character.2d.registered");
             player.encode_deterministic(&mut digest);
             hashes.push((
@@ -619,7 +619,7 @@ fn registered_character2d_auto_rollback_shift_and_binary_roundtrip() {
     world.shift_origin(shift).unwrap();
     assert_eq!(player.position(), saved_pos - shift);
     assert_eq!(player.ground_position(), saved_support - shift);
-    world.sync_queries();
+    world.sync_queries().unwrap();
     walk(&mut player, &world, DT, Vec2::X * 2.0, &mut commands);
     assert!(player.position().x > (saved_pos - shift).x);
 
@@ -674,7 +674,7 @@ fn registered_character2d_f64_auto_rollback_shift_and_binary_roundtrip() {
         .attach_shape(floor_id, ShapeDesc2d::new(cuboid(Vec2::new(6., 0.25))))
         .unwrap();
     world.shift_origin(origin).unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
 
     let start = origin.offset(Vec2::Y * 0.82);
     let mut player =
@@ -711,7 +711,7 @@ fn registered_character2d_f64_auto_rollback_shift_and_binary_roundtrip() {
                 &mut commands,
             )
             .unwrap();
-        world.step(DT, &InlineScheduler).unwrap();
+        world.step_with_scheduler(DT, &InlineScheduler).unwrap();
     }
     let advanced_pos = player.position();
     assert!(advanced_pos.x > saved_pos.x + 0.1);
@@ -742,7 +742,7 @@ fn registered_character2d_f64_auto_rollback_shift_and_binary_roundtrip() {
                 &mut commands,
             )
             .unwrap();
-        world.step(DT, &InlineScheduler).unwrap();
+        world.step_with_scheduler(DT, &InlineScheduler).unwrap();
     }
     assert_eq!(player.position(), advanced_pos);
 }

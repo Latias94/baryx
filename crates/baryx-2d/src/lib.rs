@@ -82,6 +82,7 @@
 extern crate alloc;
 
 pub use baryx_core as core;
+pub use baryx_core::RollbackParticipant;
 pub use baryx_foundation as foundation;
 pub use baryx_geom2d as geom;
 

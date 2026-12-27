@@ -392,7 +392,7 @@ fn build_2d_golden_world(simd_mode: SimdMode) -> World2d {
     .unwrap();
 
     for _ in 0..75 {
-        w.step(DT, &InlineScheduler).unwrap();
+        w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     }
     assert_eq!(
         w.is_body_awake(stack_a),
@@ -415,7 +415,7 @@ fn build_2d_golden_world(simd_mode: SimdMode) -> World2d {
         has_warm_contact,
         "2D golden scene must have warm-started contact impulse"
     );
-    w.sync_queries();
+    w.sync_queries().unwrap();
     w
 }
 
@@ -465,13 +465,13 @@ fn build_2d_f64_golden_world(simd_mode: SimdMode) -> World2dF64 {
     .unwrap();
 
     for _ in 0..18 {
-        w.step(DT, &InlineScheduler).unwrap();
+        w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     }
     w.shift_origin(DVec2::new(0.375, -0.125)).unwrap();
     for _ in 0..6 {
-        w.step(DT, &InlineScheduler).unwrap();
+        w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     }
-    w.sync_queries();
+    w.sync_queries().unwrap();
     w
 }
 
@@ -1263,10 +1263,10 @@ fn golden_2d_v1_decode_reencode_and_simd_parity() {
         .collect();
 
     for tick in 1..=10 {
-        fresh.step(DT, &InlineScheduler).unwrap();
+        fresh.step_with_scheduler(DT, &InlineScheduler).unwrap();
         let expected = fresh.canonical_digest(DigestMode::ExactInternal).unwrap();
         for (mode, w) in &mut decoded_worlds {
-            w.step(DT, &InlineScheduler).unwrap();
+            w.step_with_scheduler(DT, &InlineScheduler).unwrap();
             assert_eq!(
                 w.canonical_digest(DigestMode::ExactInternal).unwrap(),
                 expected,
@@ -1323,10 +1323,10 @@ fn golden_2d_f64_v1_decode_reencode_and_simd_parity() {
         .collect();
 
     for tick in 1..=10 {
-        fresh.step(DT, &InlineScheduler).unwrap();
+        fresh.step_with_scheduler(DT, &InlineScheduler).unwrap();
         let expected = fresh.canonical_digest(DigestMode::ExactInternal).unwrap();
         for (mode, w) in &mut decoded_worlds {
-            w.step(DT, &InlineScheduler).unwrap();
+            w.step_with_scheduler(DT, &InlineScheduler).unwrap();
             assert_eq!(
                 w.canonical_digest(DigestMode::ExactInternal).unwrap(),
                 expected,
@@ -1540,7 +1540,7 @@ fn build_prepopulated_2d() -> World2d {
     ))
     .unwrap();
     for _ in 0..4 {
-        w.step(DT, &InlineScheduler).unwrap();
+        w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     }
     w
 }
@@ -3023,9 +3023,11 @@ fn hostile_mutation_fuzzer_2d_and_3d() {
                 }
                 Ok(()) => {
                     for tick in 0..5 {
-                        target.step(DT, &InlineScheduler).unwrap_or_else(|e| {
-                            panic!("2D fuzz iter {iter} step {tick} failed: {e:?}")
-                        });
+                        target
+                            .step_with_scheduler(DT, &InlineScheduler)
+                            .unwrap_or_else(|e| {
+                                panic!("2D fuzz iter {iter} step {tick} failed: {e:?}")
+                            });
                         assert_2d_all_finite(&target, &format!("2D fuzz iter {iter} tick {tick}"));
                     }
                     let mut re = Vec::new();

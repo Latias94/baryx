@@ -449,7 +449,7 @@ fn oracle_explode_2d_radial_symmetry_and_static_occlusion() {
         .unwrap();
         ring_bodies.push((b, pos.normalize_or_zero()));
     }
-    w.sync_queries();
+    w.sync_queries().unwrap();
 
     let affected = w
         .explode(ExplosionDesc2d::new(Vec2::ZERO, 2.0, 4.0, 10.0))
@@ -498,7 +498,7 @@ fn oracle_explode_2d_radial_symmetry_and_static_occlusion() {
         ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.3)).unwrap())),
     )
     .unwrap();
-    wo.sync_queries();
+    wo.sync_queries().unwrap();
 
     // Default `ExplosionDesc2d::new` enables static occlusion (matching 3D).
     let blast = ExplosionDesc2d::new(Vec2::ZERO, 2.0, 4.0, 12.0);
@@ -1399,7 +1399,7 @@ fn build_rich_v04_world(simd_mode: SimdMode) -> (World2d, BodyId, ShapeId) {
         w.attach_shape(b, sd).unwrap();
     }
 
-    w.sync_queries();
+    w.sync_queries().unwrap();
     let _ = w
         .explode(ExplosionDesc2d::new(Vec2::new(2.0, 1.0), 3.0, 4.0, 2.0))
         .unwrap();
@@ -1414,7 +1414,7 @@ fn layer2_pull_step_0bit_parity_and_simd_worker_invariance() {
     // 1. Run baseline with Scalar4 + 1 worker via `step`.
     for _ in 0..30 {
         baseline.apply_wind(wheel_shape, wind).unwrap();
-        baseline.step(DT, &InlineScheduler).unwrap();
+        baseline.step_with_scheduler(DT, &InlineScheduler).unwrap();
     }
     let ref_digest = baseline
         .canonical_digest(DigestMode::ExactInternal)
@@ -1456,7 +1456,7 @@ fn layer2_pull_step_0bit_parity_and_simd_worker_invariance() {
             let sched = ScopedThreadScheduler::new(workers);
             for _ in 0..30 {
                 w.apply_wind(sw, wind).unwrap();
-                w.step(DT, &sched).unwrap();
+                w.step_with_scheduler(DT, &sched).unwrap();
             }
             assert_eq!(
                 w.canonical_digest(DigestMode::ExactInternal).unwrap(),
@@ -1561,7 +1561,7 @@ fn layer3_far_origin_world2d_f64_wheel_chain_explode_wind_kinematic_and_pull_ste
         )
         .unwrap();
 
-        w.sync_queries();
+        w.sync_queries().unwrap();
         let hit = w
             .explode(ExplosionDesc2dF64::new(
                 origin.offset(Vec2::new(-2.0, 1.0)),
@@ -1585,7 +1585,7 @@ fn layer3_far_origin_world2d_f64_wheel_chain_explode_wind_kinematic_and_pull_ste
                 while step.continue_step_batched(2).unwrap() {}
                 step.finish_step().unwrap();
             } else {
-                w.step(DT, &InlineScheduler).unwrap();
+                w.step_with_scheduler(DT, &InlineScheduler).unwrap();
             }
             if step == 20 {
                 w.shift_origin(DVec2::new(1000.0, -500.0)).unwrap();
@@ -1770,7 +1770,7 @@ fn layer4_world2d_f64_binary_roundtrip_with_v04_features() {
     .unwrap();
 
     for _ in 0..10 {
-        w.step(DT, &InlineScheduler).unwrap();
+        w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     }
 
     let mut reg = CustomConstraintRegistry2d::new();
@@ -1796,8 +1796,8 @@ fn layer4_world2d_f64_binary_roundtrip_with_v04_features() {
     assert!(!restored.config().enable_dynamic_ccd);
 
     for _ in 0..10 {
-        w.step(DT, &InlineScheduler).unwrap();
-        restored.step(DT, &InlineScheduler).unwrap();
+        w.step_with_scheduler(DT, &InlineScheduler).unwrap();
+        restored.step_with_scheduler(DT, &InlineScheduler).unwrap();
     }
     assert_eq!(
         w.canonical_digest(DigestMode::ExactInternal).unwrap(),

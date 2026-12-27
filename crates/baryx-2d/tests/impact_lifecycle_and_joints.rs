@@ -574,7 +574,7 @@ fn propagation_digest_matches_across_widths_and_all_worker_counts() {
                 );
             }
         }
-        w.step(DT, scheduler).unwrap();
+        w.step_with_scheduler(DT, scheduler).unwrap();
         w.canonical_digest(DigestMode::ExactInternal).unwrap()
     };
     let baseline = run(SimdMode::Scalar4, &InlineScheduler);

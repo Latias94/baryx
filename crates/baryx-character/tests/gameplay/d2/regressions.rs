@@ -43,12 +43,12 @@ fn descending_platform_jump_continues_relative_motion_after_rollback() {
     let mut world = World2d::new();
     let (body, _) = platform(&mut world, Vec2::new(3., 0.25));
     world.set_body_velocity(body, -Vec2::Y * 4., 0.).unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let mut player =
         CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::Y * 0.8).unwrap();
     let mut commands = CharacterCommandBuffer2d::default();
     walk(&mut player, &world, DT, Vec2::ZERO, &mut commands);
-    world.step(DT, &InlineScheduler).unwrap();
+    world.step_with_scheduler(DT, &InlineScheduler).unwrap();
     let before = player.position();
     walk(&mut player, &world, DT, Vec2::Y * 2., &mut commands);
     near(
@@ -56,7 +56,7 @@ fn descending_platform_jump_continues_relative_motion_after_rollback() {
         before + (-Vec2::Y * 2. + G * DT) * DT,
         1e-6,
     );
-    world.step(DT, &InlineScheduler).unwrap();
+    world.step_with_scheduler(DT, &InlineScheduler).unwrap();
     let mut checkpoint = Vec::new();
     let mut snapshot = World2dSnapshot::default();
     player.capture_state(&mut checkpoint);
@@ -71,7 +71,7 @@ fn descending_platform_jump_continues_relative_motion_after_rollback() {
                 world
                     .set_body_velocity(body, Vec2::Y * platform_speed, 0.)
                     .unwrap();
-                world.sync_queries();
+                world.sync_queries().unwrap();
                 player
                     .update(DT, G, &world.query_view().unwrap(), &mut commands)
                     .unwrap();
@@ -80,7 +80,7 @@ fn descending_platform_jump_continues_relative_motion_after_rollback() {
                 near(player.position(), expected, 2e-6);
                 near(player.linear_velocity(), velocity, 2e-6);
                 assert_eq!(player.ground_state(), GroundState2d::InAir, "tick {tick}");
-                world.step(DT, &InlineScheduler).unwrap();
+                world.step_with_scheduler(DT, &InlineScheduler).unwrap();
                 digest(world, player)
             })
             .collect::<Vec<_>>()
@@ -96,7 +96,7 @@ fn descending_platform_jump_continues_relative_motion_after_rollback() {
 fn glancing_wall_preserves_tangential_displacement() {
     let mut world = World2d::new();
     slab(&mut world, Vec2::X * 1.25, Vec2::new(0.25, 5.));
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let settings = CharacterSettings2d::new(cuboid(Vec2::splat(0.25)))
         .with_up(Vec2::ZERO)
         .unwrap();
@@ -118,7 +118,7 @@ fn glancing_wall_preserves_tangential_displacement() {
 fn rotating_platform_preserves_radius_local_position_and_heading_for_ten_seconds() {
     let mut world = World2d::new();
     let (body, _) = platform(&mut world, Vec2::new(5., 0.25));
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let start = Vec2::new(2., 0.82);
     let local = start + Vec2::Y * 0.25;
     let mut player = CharacterVirtual2d::new(
@@ -133,12 +133,12 @@ fn rotating_platform_preserves_radius_local_position_and_heading_for_ten_seconds
     for tick in 0..600 {
         let omega = if tick / 16 % 2 == 0 { 1.2 } else { -1.2 };
         world.set_body_velocity(body, Vec2::ZERO, omega).unwrap();
-        world.sync_queries();
+        world.sync_queries().unwrap();
         player
             .update(DT, G, &world.query_view().unwrap(), &mut commands)
             .unwrap();
         assert_eq!(player.ground_body(), Some(body), "tick {tick}");
-        world.step(DT, &InlineScheduler).unwrap();
+        world.step_with_scheduler(DT, &InlineScheduler).unwrap();
         let pose = world.body_transform(body).unwrap();
         let arm = player.position() - pose.p;
         assert!((arm.length() - local.length()).abs() < 0.001);
@@ -155,7 +155,7 @@ fn rotating_platform_preserves_radius_local_position_and_heading_for_ten_seconds
 fn target_driven_platform_carries_translation_rotation_and_point_velocity() {
     let mut world = World2d::new();
     let (body, _) = platform(&mut world, Vec2::new(5., 0.25));
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let start = Vec2::new(2., 0.82);
     let local = start + Vec2::Y * 0.25;
     let mut player = CharacterVirtual2d::new(
@@ -185,7 +185,7 @@ fn target_driven_platform_carries_translation_rotation_and_point_velocity() {
             0.001,
         );
         near(player.ground_velocity(), expected_velocity, 0.001);
-        world.step(DT, &InlineScheduler).unwrap();
+        world.step_with_scheduler(DT, &InlineScheduler).unwrap();
     }
 }
 
@@ -194,7 +194,7 @@ fn jump_that_peaks_one_centimeter_below_a_one_way_top_falls_back_through() {
     let mut world = World2d::new();
     let (_, shape) = slab(&mut world, Vec2::ZERO, Vec2::new(3., 0.1));
     let surfaces = one_way(&mut world, shape);
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let ascent_ticks = 36;
     let initial_velocity = -G.y * DT * (ascent_ticks as f32 + 0.5);
     let rise = -G.y * DT * DT * ascent_ticks as f32 * ascent_ticks as f32 * 0.5;
@@ -224,7 +224,7 @@ fn one_way_passage_survives_an_in_overlap_reversal_and_rollback() {
     let mut world = World2d::new();
     let (_, shape) = slab(&mut world, Vec2::ZERO, Vec2::new(3., 0.1));
     let surfaces = one_way(&mut world, shape);
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let query = world.query_view().unwrap();
     let mut player = CharacterVirtual2d::new(CharacterSettings2d::default(), -Vec2::Y)
         .unwrap()
@@ -275,19 +275,19 @@ fn drop_through_fast_ascending_one_way_uses_the_predicted_frame_and_replays() {
     let (body, shape) = platform(&mut world, Vec2::new(3., 0.1));
     let surfaces = one_way(&mut world, shape);
     world.set_body_velocity(body, Vec2::Y * 10., 0.).unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let mut player = CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::Y * 0.82)
         .unwrap()
         .with_one_way_surfaces(surfaces.clone());
     let mut commands = CharacterCommandBuffer2d::default();
     walk(&mut player, &world, DT, Vec2::ZERO, &mut commands);
-    world.step(DT, &InlineScheduler).unwrap();
+    world.step_with_scheduler(DT, &InlineScheduler).unwrap();
     assert_eq!(player.ground_shape(), Some(shape));
     assert!(player.request_drop_through());
     player
         .update(DT, G, &world.query_view().unwrap(), &mut commands)
         .unwrap();
-    world.step(DT, &InlineScheduler).unwrap();
+    world.step_with_scheduler(DT, &InlineScheduler).unwrap();
     let mut checkpoint = Vec::new();
     let mut snapshot = World2dSnapshot::default();
     player.capture_state(&mut checkpoint);
@@ -308,7 +308,7 @@ fn drop_through_fast_ascending_one_way_uses_the_predicted_frame_and_replays() {
                     )
                     .unwrap();
                 assert_eq!(player.ground_body(), None, "tick {tick}");
-                world.step(DT, &InlineScheduler).unwrap();
+                world.step_with_scheduler(DT, &InlineScheduler).unwrap();
                 speed += G.y * DT;
                 height += speed * DT;
                 let actual = player.position().y - world.body_transform(body).unwrap().p.y;
@@ -350,7 +350,7 @@ fn coplanar_targets_are_pushed_independently_of_contact_plane_merging() {
                 targets.push(target);
             }
         }
-        world.sync_queries();
+        world.sync_queries().unwrap();
         let settings = CharacterSettings2d {
             max_strength: 1000.,
             ..CharacterSettings2d::new(cuboid(Vec2::new(0.25, 0.45)))
@@ -384,7 +384,7 @@ fn shrinking_at_the_edge_clears_support_and_preserves_world_velocity() {
     let mut world = World2d::new();
     let (body, _) = platform(&mut world, Vec2::new(0.45, 0.25));
     world.set_body_velocity(body, -Vec2::X, 0.).unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let mut player = CharacterVirtual2d::new(
         CharacterSettings2d::new(cuboid(Vec2::new(0.4, 0.3))),
         Vec2::new(0.7, 0.32),
@@ -398,7 +398,7 @@ fn shrinking_at_the_edge_clears_support_and_preserves_world_velocity() {
         Vec2::ZERO,
         &mut CharacterCommandBuffer2d::default(),
     );
-    world.step(DT, &InlineScheduler).unwrap();
+    world.step_with_scheduler(DT, &InlineScheduler).unwrap();
     assert_eq!(player.ground_body(), Some(body));
     assert_eq!(player.ground_state(), GroundState2d::OnGround);
     assert!(!player.can_walk_stairs(Vec2::X));
@@ -419,7 +419,7 @@ fn supported_one_way_character() -> (CharacterVirtual2d, Vec<u8>, BodyId, ShapeI
     let mut world = World2d::new();
     let (body, shape) = floor(&mut world);
     let surfaces = one_way(&mut world, shape);
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let mut player = CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::Y * 0.82)
         .unwrap()
         .with_one_way_surfaces(surfaces);
@@ -567,7 +567,7 @@ fn destroyed_one_way_platform_retires_passage_and_partial_drops_are_invalid() {
     let mut world = World2d::new();
     let (body, shape) = slab(&mut world, Vec2::ZERO, Vec2::new(3., 0.1));
     let surfaces = one_way(&mut world, shape);
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let mut player = CharacterVirtual2d::new(Default::default(), -Vec2::Y)
         .unwrap()
         .with_one_way_surfaces(surfaces);
@@ -585,7 +585,7 @@ fn destroyed_one_way_platform_retires_passage_and_partial_drops_are_invalid() {
     player.capture_state(&mut bytes);
     let overlapping = bytes.len();
     world.destroy_body(body).unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     player
         .update(DT, Vec2::ZERO, &world.query_view().unwrap(), &mut commands)
         .unwrap();
@@ -603,13 +603,13 @@ fn destroyed_one_way_platform_retires_passage_and_partial_drops_are_invalid() {
 fn support_overflow_does_not_publish_a_snap_or_velocity_refresh() {
     let mut world = World2d::new();
     let (body, _) = platform(&mut world, Vec2::new(3., 0.25));
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let mut player = CharacterVirtual2d::new(Default::default(), Vec2::Y).unwrap();
     assert!(player.stick_to_floor(&world.query_view().unwrap()).unwrap());
     let speed = Vec2::X * f32::MAX;
     player.set_relative_velocity(speed).unwrap();
     world.set_body_velocity(body, speed, 0.).unwrap();
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let query = world.query_view().unwrap();
     let before = digest(&world, &player);
     assert_eq!(

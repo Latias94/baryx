@@ -6,6 +6,20 @@ use baryx_foundation::hash::CanonicalHasher;
 use baryx_foundation::id::BodyId;
 use baryx_foundation::math::{DVec3, Vec2};
 
+/// Fallible rollback contract for host-owned simulation state.
+pub trait RollbackParticipant<P> {
+    /// Append a complete checkpoint to reusable storage.
+    fn capture_state(&self, out: &mut alloc::vec::Vec<u8>);
+    /// Validate a detached payload before committing a restore.
+    fn validate_state(&self, bytes: &[u8]) -> Result<(), PhysicsError>;
+    /// Install a checkpoint, rejecting incompatible state.
+    fn restore_state(&mut self, bytes: &[u8]) -> Result<(), PhysicsError>;
+    /// Rebase cached coordinates.
+    fn shift_origin(&mut self, delta: P) -> Result<(), PhysicsError>;
+    /// Hash simulation-affecting state in canonical order.
+    fn encode_deterministic(&self, hasher: &mut CanonicalHasher);
+}
+
 /// Lifecycle contract allowing external gameplay modules (`character`, `vehicle`, `ragdoll`,
 /// `one-way`, `areas`, or custom host physics) to participate automatically in Two-Tier CoW
 /// rollback snapshots, floating-origin shifts, and canonical digests.
@@ -55,7 +69,7 @@ pub struct ConstraintRow {
     pub impulse: f32,
 }
 
-/// Execution context for one ordered block of up to six scalar rows.
+/// Execution context for one ordered block of scalar rows.
 ///
 /// ```compile_fail,E0616
 /// use baryx_core::extension::ConstraintStageContext;
@@ -75,6 +89,7 @@ pub struct ConstraintStageContext<'a> {
     /// True for biased push, false for unbiased relaxation.
     pub use_bias: bool,
     /// Reusable scalar row storage owned by the solver.
+    supports: &'a [BodyId],
     rows: &'a mut [ConstraintRow],
 }
 impl<'a> ConstraintStageContext<'a> {
@@ -93,8 +108,18 @@ impl<'a> ConstraintStageContext<'a> {
             h,
             block_order,
             use_bias,
+            supports: &[],
             rows,
         }
+    }
+    /// Bind the awake transient participants in solver order.
+    pub fn with_live_supports(mut self, supports: &'a [BodyId]) -> Self {
+        self.supports = supports;
+        self
+    }
+    /// Sorted unique awake dynamic supports, excluding permanent endpoints.
+    pub fn live_supports(&self) -> &[BodyId] {
+        self.supports
     }
     /// Inspect the active rows.
     pub fn rows(&self) -> &[ConstraintRow] {

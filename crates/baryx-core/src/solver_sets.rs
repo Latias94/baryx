@@ -48,6 +48,8 @@ pub mod body_flags {
     pub const TELEPORTED: u32 = 1 << 4;
     /// Body is currently disabled (resides in `SET_DISABLED`).
     pub const DISABLED: u32 = 1 << 5;
+    /// Explicitly supplied 2D mass and inertia survive fixture replacement.
+    pub const MASS_OVERRIDE: u32 = 1 << 6;
 }
 
 /// Signed contact cache index. Negative values encode static or inactive bodies.

@@ -2,12 +2,7 @@
 use super::*;
 
 pub(super) fn encode<P: WorldPos3>(w: &mut BinaryWriter<'_>, s: &State<P>) -> Res {
-    let pairs = s.ignored.entries();
-    w.u64(pairs.len() as u64)?;
-    for &(a, b) in pairs {
-        w.u64(a.raw())?;
-        w.u64(b.raw())?;
-    }
+    s.ignored.encode_binary(w)?;
     w.u64(s.ids.planes.len() as u64)?;
     for id in &s.ids.planes {
         w.u64(id.raw())?;
@@ -52,12 +47,13 @@ pub(super) fn decode<P: WorldPos3>(
     let l = budget.limits();
     let mut last = None;
     for _ in 0..records(r, l.max_bodies.saturating_mul(l.max_bodies), 16)? {
-        let pair = (body(r)?, body(r)?);
+        let (a, b, mask) = baryx_core::IgnoredPairs::decode_pair(body(r)?, body(r)?, r)?;
+        let pair = (a, b);
         s.slot(pair.0)?;
         s.slot(pair.1)?;
         check(pair.0 < pair.1 && last.is_none_or(|x| x < pair))?;
         last = Some(pair);
-        s.ignored.set(pair.0, pair.1, true);
+        s.ignored.set_mask(a, b, mask);
     }
     let plane_count = r.limited_records(BinaryLimitKind::Shapes, l.max_shapes, 8)?;
     let mut planes = vec_reserve(plane_count)?;

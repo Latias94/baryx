@@ -1348,11 +1348,11 @@ pub fn scene2d_to_rust_snippet(s: &Scene2d) -> String {
     }
     if s.ticks > 0 {
         out.push_str(&format!(
-            "    for _ in 0..{} {{ w.step(1.0 / 60.0, &InlineScheduler).unwrap(); }}\n",
+            "    for _ in 0..{} {{ w.step_with_scheduler(1.0 / 60.0, &InlineScheduler).unwrap(); }}\n",
             s.ticks
         ));
     } else {
-        out.push_str("    w.sync_queries();\n");
+        out.push_str("    w.sync_queries().unwrap();\n");
         for q in &s.queries {
             match q {
                 QuerySpec2d::Raycast { origin, dir, max_t } => out.push_str(&format!(

@@ -116,7 +116,9 @@ only_3d = [
     "unmount_static_chunk",
     "visit_static_chunks",
     # 3D analytical cable, path constraint, swing-twist, pulley & break thresholds
+    "cable_handle",
     "create_cable",
+    "update_cable_wrapping",
     "path",
     "path_joint_fraction",
     "register_path",
@@ -150,8 +152,6 @@ only_3d = [
     "cast_shape_with_scratch",
     # 3D point-velocity / combiner / digest / user-constraint naming
     "register_extension_with_owner_check",
-    "state_digest",
-    "step_with_scheduler",
     "try_free_velocity_at_point",
     "try_inverse_mass_at_point",
     "try_set_friction_combiner",

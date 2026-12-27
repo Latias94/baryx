@@ -278,7 +278,7 @@ impl Car2d {
                 self.stall_ticks = 0;
             }
         }
-        self.world.step(DT, &InlineScheduler)?;
+        self.world.step_with_scheduler(DT, &InlineScheduler)?;
         self.blasts.retain(|b| tick.wrapping_sub(b.tick) <= 28);
         Ok(())
     }

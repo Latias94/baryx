@@ -70,7 +70,7 @@ fn box2d_1005_zero_length_capsule_and_replace_shape_2d() {
     for _ in 0..60 {
         world.step_default(DT).unwrap();
     }
-    world.sync_queries();
+    world.sync_queries().unwrap();
     let tf = world.body_transform(body).unwrap();
     let (v, w) = world.body_velocity(body).unwrap();
     assert!(tf.p.is_finite() && v.is_finite() && w.is_finite());

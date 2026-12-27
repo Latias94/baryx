@@ -139,14 +139,21 @@ struct Ids {
     shape: IdPool,
     joint: IdPool,
 }
-#[derive(Clone, Copy, Debug, Default)]
-struct Cache {
-    linear: Vec3,
-    angular: Vec3,
-    rows: [f32; 7],
-    phase: f32,
-    last_h: f32,
+/// Persistent solver cache for an awake or frozen joint.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct JointWarmStart3d {
+    /// Linear impulse.
+    pub linear: Vec3,
+    /// Angular impulse.
+    pub angular: Vec3,
+    /// Scalar impulses in joint row order.
+    pub rows: [f32; 7],
+    /// Accumulated mechanical phase.
+    pub phase: f32,
+    /// Last substep duration.
+    pub last_h: f32,
 }
+type Cache = JointWarmStart3d;
 #[derive(Clone, Copy, Debug)]
 struct Link {
     id: JointId,

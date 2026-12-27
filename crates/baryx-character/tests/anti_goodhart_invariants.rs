@@ -44,10 +44,10 @@ mod d2 {
         4. * h.x * h.y
     }
     fn sync(w: &mut W) {
-        w.sync_queries();
+        w.sync_queries().unwrap();
     }
     fn advance(w: &mut W, dt: f32) {
-        w.step(dt, &InlineScheduler).unwrap();
+        w.step_with_scheduler(dt, &InlineScheduler).unwrap();
     }
     fn apply(w: &mut W, cmds: &mut Commands) {
         cmds.apply(w).unwrap();

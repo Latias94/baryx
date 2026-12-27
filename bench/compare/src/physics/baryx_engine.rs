@@ -342,7 +342,7 @@ dimension!(
     |q: Rot2| [q.cos, q.sin, 0., 0.],
     |w| [0., 0., w],
     joint2,
-    step,
+    step_with_scheduler,
     Ray2d,
     ray2,
     Transform2,

@@ -473,7 +473,7 @@ mod delta_2d_tests {
         let step_tol = 1.0 / 65_536.0;
         for _ in 0..15 {
             server
-                .step(dt, &baryx::core::scheduler::InlineScheduler)
+                .step_with_scheduler(dt, &baryx::core::scheduler::InlineScheduler)
                 .unwrap();
             enc.encode_delta(&server, &mut buf).unwrap();
             dec.apply_delta(&mut client, &buf).unwrap();

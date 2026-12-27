@@ -123,7 +123,7 @@ macro_rules! check_failed_batch {
                 JointDesc2d::revolute($floor, $pin, Vec2::ZERO, Vec2::ZERO).with_break_force(1.),
             )
             .unwrap();
-        $w.step(DT, &InlineScheduler).unwrap();
+        $w.step_with_scheduler(DT, &InlineScheduler).unwrap();
         let events = $w.events().clone();
         let moves = $w.$moves().to_vec();
         assert_eq!(events.broken_joints[0].joint_id, j);
@@ -333,7 +333,7 @@ fn pin_fracture_is_lane_and_worker_invariant() {
                 ..Default::default()
             })
             .unwrap();
-            w.step(DT, &pool).unwrap();
+            w.step_with_scheduler(DT, &pool).unwrap();
             assert_eq!(w.broken_joints().len(), 344);
             let fracture_digest = digest(&w);
             let events = w.broken_joints().to_vec();
@@ -341,7 +341,7 @@ fn pin_fracture_is_lane_and_worker_invariant() {
                 assert_eq!(e.joint_id.index, i as u32 * 3);
                 assert!((e.force - 9.81).abs() < 0.01, "{e:?}");
             }
-            w.step(DT, &pool).unwrap();
+            w.step_with_scheduler(DT, &pool).unwrap();
             assert!(w.broken_joints().is_empty());
             let sample = (fracture_digest, digest(&w), events);
             assert_eq!(
@@ -603,7 +603,7 @@ fn far_origin_preserves_submillimetre_draft() {
         w.compound_child_shape_id(h, child)
     );
     assert!(w.apply_buoyancy_impulse(b, &s, DT).unwrap().applied);
-    copy.step(DT, &InlineScheduler).unwrap();
+    copy.step_with_scheduler(DT, &InlineScheduler).unwrap();
     assert_eq!(copy.broken_joints()[0].joint_id, j);
     s.shift_origin(p).unwrap();
     let rel = c

@@ -5,7 +5,7 @@ use alloc::vec;
 pub use baryx_core::extension::{ConstraintRow, ConstraintStageContext, UserConstraint};
 
 /// Maximum number of scalar constraint rows supported per [`UserConstraint3d`] block.
-pub const MAX_USER_CONSTRAINT_ROWS_3D: usize = 64;
+pub use baryx_core::MAX_USER_CONSTRAINT_ROWS_3D;
 
 /// Apply one TGS Projected Gauss-Seidel step to a [`ConstraintRow`] using its
 /// effective mass, softness (`mass_scale`, `bias_rate`, `impulse_scale`), and clamp bounds.
@@ -103,9 +103,13 @@ impl CustomConstraintRegistry3d {
     pub fn new() -> Self {
         Self::default()
     }
+    fn codecs(&self) -> impl Iterator<Item = &dyn UserConstraintCodec3d> {
+        ::core::iter::once(&cable::CableCodec as &dyn UserConstraintCodec3d)
+            .chain(self.codecs.iter().map(Box::as_ref))
+    }
     /// Registers a codec, rejecting duplicate identifier and schema pairs.
     pub fn register<T: UserConstraintCodec3d + 'static>(&mut self, codec: T) -> Res {
-        if self.codecs.iter().any(|x| {
+        if self.codecs().any(|x| {
             x.codec_id() == codec.codec_id() && x.schema_version() == codec.schema_version()
         }) {
             return Err(PhysicsError::DuplicateOrderKey);
@@ -162,6 +166,7 @@ struct Block {
     candidate: Vec<ConstraintRow>,
     before: Vec<f32>,
     count: usize,
+    live: Vec<BodyId>,
     supports: Vec<BodyId>,
     prev_supports: Vec<BodyId>,
     owners: Vec<SolverOwner>,
@@ -180,6 +185,7 @@ impl Clone for Block {
             candidate: vec![ConstraintRow::default(); self.count],
             before: vec![0.; self.count],
             count: self.count,
+            live: Vec::new(),
             supports: Vec::new(),
             prev_supports: Vec::new(),
             owners: Vec::new(),
@@ -203,12 +209,27 @@ impl Clone for Block {
 }
 #[derive(Default)]
 pub(super) struct Custom {
+    owner: baryx_core::ConstraintOwner,
     next: u64,
     blocks: Vec<Block>,
     spare: Vec<Block>,
     order: Vec<(bool, u32, u64, usize)>,
 }
 impl Custom {
+    pub(super) fn adopt_handles(&mut self) {
+        for block in &mut self.blocks {
+            self.owner.adopt(&mut block.id);
+        }
+    }
+
+    pub(super) fn shift_cables(&mut self, delta: DVec3) -> Res {
+        for block in &mut self.blocks {
+            if let Some(c) = block.object.any().downcast_mut::<cable::CableConstraint>() {
+                c.shift(delta)?;
+            }
+        }
+        Ok(())
+    }
     pub fn bytes(&self) -> usize {
         self.blocks.len() * size_of::<Block>()
             + self
@@ -222,26 +243,42 @@ impl Custom {
     }
     pub fn copy_to(&self, d: &mut Self) {
         d.next = self.next;
-        while d.blocks.len() > self.blocks.len() {
-            if let Some(b) = d.blocks.pop() {
-                d.spare.push(b);
+        // Prefer the smallest compatible buffer, even when the larger buffer
+        // is already at this index. Later rows may need its full capacity.
+        for (i, src) in self.blocks.iter().enumerate() {
+            let ty = src.object.as_any().type_id();
+            if d.blocks.get(i).is_some_and(|x| {
+                x.object.as_any().type_id() == ty && x.rows.capacity() == src.count
+            }) {
+                d.blocks[i].clone_from(src);
+                continue;
             }
-        }
-        for (i, b) in self.blocks.iter().enumerate() {
-            if i == d.blocks.len() {
-                if let Some(k) = d
-                    .spare
-                    .iter()
-                    .position(|x| x.object.as_any().type_id() == b.object.as_any().type_id())
-                {
-                    d.blocks.push(d.spare.swap_remove(k));
-                } else {
-                    d.blocks.push(b.clone());
+            let candidate = d.blocks[i..]
+                .iter()
+                .enumerate()
+                .map(|(j, x)| (false, i + j, x))
+                .chain(d.spare.iter().enumerate().map(|(j, x)| (true, j, x)))
+                .filter(|(_, _, x)| {
+                    x.object.as_any().type_id() == ty && x.rows.capacity() >= src.count
+                })
+                .min_by_key(|(_, _, x)| x.rows.capacity())
+                .map(|(spare, j, _)| (spare, j));
+            match candidate {
+                Some((false, j)) => d.blocks.swap(i, j),
+                Some((true, j)) if i < d.blocks.len() => {
+                    ::core::mem::swap(&mut d.blocks[i], &mut d.spare[j])
+                }
+                Some((true, j)) => d.blocks.push(d.spare.swap_remove(j)),
+                None => {
+                    d.blocks.insert(i, src.clone());
                     continue;
                 }
             }
-            d.blocks[i].clone_from(b);
+            d.blocks[i].clone_from(src);
         }
+        d.spare.extend(d.blocks.drain(self.blocks.len()..));
+        // Prewarm space for deletion of all currently active blocks.
+        d.spare.reserve(d.blocks.len());
         d.order.clear();
     }
     pub fn hash(&self, h: &mut CanonicalHasher) -> Res {
@@ -377,7 +414,9 @@ impl Custom {
     }
     fn retire(&mut self, i: usize, g: &mut PersistentIslandGraph) {
         Self::unlink_block(&self.blocks[i], g);
-        self.blocks.remove(i).object.on_removed();
+        let mut old = self.blocks.remove(i);
+        old.object.on_removed();
+        self.spare.push(old);
     }
     pub fn remove_body(&mut self, id: BodyId, g: &mut PersistentIslandGraph) {
         for i in (0..self.blocks.len()).rev() {
@@ -452,6 +491,7 @@ impl Custom {
             check(!any_sleeping)?;
             // Append live, awake transient dynamic support bodies cleanly without failing
             // if a support was destroyed, disabled, or sleeping.
+            b.live.clear();
             for &support in &b.supports {
                 let Ok(slot) = s.slot(support) else {
                     continue;
@@ -467,6 +507,7 @@ impl Custom {
                     steps = steps.max(x);
                     iters = iters.max(y);
                 }
+                b.live.push(support);
                 b.ends.push(Endpoint {
                     body: support,
                     slot,
@@ -492,14 +533,17 @@ impl Custom {
             }
             b.candidate.resize(b.count, ConstraintRow::default());
             b.candidate[..b.count].copy_from_slice(&b.rows[..b.count]);
-            b.object.prepare_step(&mut ConstraintStageContext::new(
-                s.tick,
-                0,
-                b.h,
-                b.ordinal,
-                false,
-                &mut b.candidate[..b.count],
-            ));
+            b.object.prepare_step(
+                &mut ConstraintStageContext::new(
+                    s.tick,
+                    0,
+                    b.h,
+                    b.ordinal,
+                    false,
+                    &mut b.candidate[..b.count],
+                )
+                .with_live_supports(&b.live),
+            );
             validate(&b.candidate[..b.count])?;
             b.rows[..b.count].copy_from_slice(&b.candidate[..b.count]);
         }
@@ -541,28 +585,34 @@ impl Custom {
             let apply_bias = matches!(phase, Stage::Push);
             match phase {
                 Stage::Warm => {
-                    b.object.prepare_substep(&mut ConstraintStageContext::new(
-                        tick,
-                        step,
-                        b.h,
-                        b.ordinal,
-                        apply_bias,
-                        &mut b.candidate[..count],
-                    ));
+                    b.object.prepare_substep(
+                        &mut ConstraintStageContext::new(
+                            tick,
+                            step,
+                            b.h,
+                            b.ordinal,
+                            apply_bias,
+                            &mut b.candidate[..count],
+                        )
+                        .with_live_supports(&b.live),
+                    );
                     validate(&b.candidate[..count])?;
                     if !warm {
                         b.rows[..count].copy_from_slice(&b.candidate[..count]);
                         b.clear();
                         continue;
                     }
-                    b.object.warm_start(&mut ConstraintStageContext::new(
-                        tick,
-                        step,
-                        b.h,
-                        b.ordinal,
-                        apply_bias,
-                        &mut b.candidate[..count],
-                    ));
+                    b.object.warm_start(
+                        &mut ConstraintStageContext::new(
+                            tick,
+                            step,
+                            b.h,
+                            b.ordinal,
+                            apply_bias,
+                            &mut b.candidate[..count],
+                        )
+                        .with_live_supports(&b.live),
+                    );
                     validate(&b.candidate[..count])?;
                     for i in 0..count {
                         let imp = b.candidate[i].impulse;
@@ -586,7 +636,8 @@ impl Custom {
                                 b.ordinal,
                                 apply_bias,
                                 &mut b.candidate[..count],
-                            ),
+                            )
+                            .with_live_supports(&b.live),
                         );
                         validate(&b.candidate[..count])?;
                         check((0..count).all(|j| j == i || b.candidate[j].impulse == b.before[j]))?;
@@ -599,14 +650,17 @@ impl Custom {
                         let v = b.velocity(i)?;
                         b.object.row_velocity(i, v);
                     }
-                    b.object.solve_rows(&mut ConstraintStageContext::new(
-                        tick,
-                        step,
-                        b.h,
-                        b.ordinal,
-                        apply_bias,
-                        &mut b.candidate[..count],
-                    ));
+                    b.object.solve_rows(
+                        &mut ConstraintStageContext::new(
+                            tick,
+                            step,
+                            b.h,
+                            b.ordinal,
+                            apply_bias,
+                            &mut b.candidate[..count],
+                        )
+                        .with_live_supports(&b.live),
+                    );
                     validate(&b.candidate[..count])?;
                     for i in 0..count {
                         let delta = b.candidate[i].impulse - b.rows[i].impulse;
@@ -614,14 +668,17 @@ impl Custom {
                     }
                 }
                 Stage::Store => {
-                    b.object.store_impulses(&ConstraintStageContext::new(
-                        tick,
-                        step,
-                        b.h,
-                        b.ordinal,
-                        apply_bias,
-                        &mut b.candidate[..count],
-                    ));
+                    b.object.store_impulses(
+                        &ConstraintStageContext::new(
+                            tick,
+                            step,
+                            b.h,
+                            b.ordinal,
+                            apply_bias,
+                            &mut b.candidate[..count],
+                        )
+                        .with_live_supports(&b.live),
+                    );
                     continue;
                 }
             }
@@ -788,7 +845,19 @@ impl<P: WorldPos3> World3dCore<P> {
             dynamic |= self.s.slot(id)?.body_type() == BodyType::Dynamic;
         }
         check(dynamic)?;
-        let mut owners = Vec::new();
+        let spare = self
+            .s
+            .custom
+            .spare
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| x.object.as_any().is::<T>() && x.rows.capacity() >= count)
+            .min_by_key(|(_, x)| x.rows.capacity())
+            .map(|(i, _)| i);
+        let mut owners = spare
+            .map(|i| ::core::mem::take(&mut self.s.custom.spare[i].owners))
+            .unwrap_or_default();
+        owners.clear();
         if bodies
             .iter()
             .all(|&id| self.s.slot(id).is_ok_and(|x| x.set_index != SET_DISABLED))
@@ -806,7 +875,7 @@ impl<P: WorldPos3> World3dCore<P> {
             res?;
         }
 
-        let id = UserConstraintId::from_raw(self.s.custom.next);
+        let id = self.s.custom.owner.bind(self.s.custom.next);
         let next = id
             .raw()
             .checked_add(1)
@@ -815,24 +884,52 @@ impl<P: WorldPos3> World3dCore<P> {
             self.wake_body(id)?;
         }
         self.s.custom.next = next;
-        self.s.custom.blocks.push(Block {
-            id,
-            ordinal: object.block_order(),
-            object: Box::new(object),
-            rows: vec![ConstraintRow::default(); count],
-            candidate: vec![ConstraintRow::default(); count],
-            before: vec![0.; count],
-            count,
-            supports: Vec::new(),
-            prev_supports: Vec::new(),
-            ends: Vec::new(),
-            owners,
-            steps: 0,
-            iters: 0,
-            h: 0.,
-        });
+        if let Some(i) = spare {
+            let mut block = self.s.custom.spare.swap_remove(i);
+            block.id = id;
+            block.ordinal = object.block_order();
+            *block.object.any().downcast_mut::<T>().ok_or(BAD)? = object;
+            block.count = count;
+            block.rows.clear();
+            block.rows.resize(count, ConstraintRow::default());
+            block.before.resize(count, 0.);
+            block.candidate.resize(count, ConstraintRow::default());
+            block.supports.clear();
+            block.prev_supports.clear();
+            block.live.clear();
+            block.owners = owners;
+            block.ends.clear();
+            self.s.custom.blocks.push(block);
+        } else {
+            self.s.custom.blocks.push(Block {
+                id,
+                ordinal: object.block_order(),
+                object: Box::new(object),
+                rows: vec![ConstraintRow::default(); count],
+                candidate: vec![ConstraintRow::default(); count],
+                before: vec![0.; count],
+                count,
+                live: Vec::new(),
+                supports: Vec::new(),
+                prev_supports: Vec::new(),
+                ends: Vec::new(),
+                owners,
+                steps: 0,
+                iters: 0,
+                h: 0.,
+            });
+            self.s.custom.spare.reserve(self.s.custom.blocks.len());
+        }
         self.broad.relink = true;
         Ok(id)
+    }
+    /// Resolve a timeline ordinal to a fresh local binding after import.
+    pub fn constraint_handle(&self, ordinal: u64) -> Option<UserConstraintId> {
+        let blocks = &self.s.custom.blocks;
+        blocks
+            .binary_search_by_key(&ordinal, |b| b.id.raw())
+            .ok()
+            .map(|i| blocks[i].id)
     }
     /// Borrow a registered constraint by concrete type.
     pub fn user_constraint<T: 'static>(&self, id: UserConstraintId) -> Option<&T> {
@@ -847,14 +944,31 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Edit constraint parameters while preserving its endpoints and row count.
     pub fn user_constraint_mut<T: 'static>(&mut self, id: UserConstraintId) -> Option<&mut T> {
+        self.edit_registered(id).ok()
+    }
+    pub(super) fn edit_registered<T: 'static>(&mut self, id: UserConstraintId) -> Res<&mut T> {
+        let i = self
+            .s
+            .custom
+            .blocks
+            .iter()
+            .position(|b| b.id == id && b.object.as_any().is::<T>())
+            .ok_or(PhysicsError::InvalidHandle)?;
+        self.wake_constraint(i)?;
+        self.s.custom.blocks[i]
+            .object
+            .any()
+            .downcast_mut()
+            .ok_or(PhysicsError::InvalidHandle)
+    }
+    pub(super) fn registered_mut<T: 'static>(&mut self, id: UserConstraintId) -> Res<&mut T> {
         self.s
             .custom
             .blocks
             .iter_mut()
-            .find(|block| block.id == id)?
-            .object
-            .any()
-            .downcast_mut()
+            .find(|b| b.id == id)
+            .and_then(|b| b.object.any().downcast_mut())
+            .ok_or(PhysicsError::InvalidHandle)
     }
     /// Release the block and retire its island edges.
     pub fn remove_user_constraint(&mut self, id: UserConstraintId) -> Res {
@@ -865,6 +979,13 @@ impl<P: WorldPos3> World3dCore<P> {
             .iter()
             .position(|b| b.id == id)
             .ok_or(BAD)?;
+        self.wake_constraint(i)?;
+        self.s.custom.retire(i, &mut self.islands);
+        self.broad.relink = true;
+        self.solver.invalidate_plan();
+        Ok(())
+    }
+    fn wake_constraint(&mut self, i: usize) -> Res {
         let block = &self.s.custom.blocks[i];
         self.broad.clear_wakes();
         self.broad.static_wakes.extend(
@@ -880,10 +1001,6 @@ impl<P: WorldPos3> World3dCore<P> {
                         .is_ok_and(|slot| slot.set_index >= FIRST_SLEEPING_SET)
                 }),
         );
-        self.wake_collected()?;
-        self.s.custom.retire(i, &mut self.islands);
-        self.broad.relink = true;
-        self.solver.invalidate_plan();
-        Ok(())
+        self.wake_collected()
     }
 }

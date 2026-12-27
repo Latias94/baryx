@@ -166,7 +166,7 @@ fn soft_reconcile_respects_joint_exclusions_and_real_sleeping_overlaps() {
             w.set_body_sleeping(a, true).unwrap();
             w.set_body_sleeping(b, true).unwrap();
             if synced {
-                w.sync_queries();
+                w.sync_queries().unwrap();
             }
             assert_eq!(
                 w.reconcile_body_state(b, at(0.98), Vec2::ZERO, 0., Default::default()),

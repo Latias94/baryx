@@ -2,7 +2,6 @@
 
 use super::*;
 use ::core::any::Any;
-use ::core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Maximum cable path nodes, including both endpoints.
 pub const MAX_CABLE_NODES: usize = 16;
@@ -94,7 +93,7 @@ impl<P: Default> Default for CableDesc3d<P> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Settings {
     compliance: f32,
     damping: f32,
@@ -134,7 +133,6 @@ struct Winch {
 
 const WINCH_WORDS: usize = 4;
 const GUIDE_WORDS: usize = 12;
-const FRAME_WORDS: usize = 1 + MAX_CABLE_NODES * GUIDE_WORDS;
 
 fn pair(first: f32, second: f32) -> u64 {
     u64::from(first.to_bits()) | (u64::from(second.to_bits()) << 32)
@@ -260,101 +258,6 @@ impl Guide {
     }
 }
 
-// A short guarded atomic record provides safe shared access on no_std targets.
-// Geometry and winch words are separate so substeps touch only the four winch words.
-struct CableShared {
-    id: u32,
-    settings: Settings,
-    bodies: [BodyId; 2],
-    body_count: usize,
-    locked: AtomicBool,
-    winch: [AtomicU64; WINCH_WORDS],
-    frame: [AtomicU64; FRAME_WORDS],
-}
-
-struct CableGuard<'a>(&'a CableShared);
-
-impl CableShared {
-    fn lock(&self) -> CableGuard<'_> {
-        while self.locked.swap(true, Ordering::Acquire) {
-            while self.locked.load(Ordering::Relaxed) {
-                ::core::hint::spin_loop();
-            }
-        }
-        CableGuard(self)
-    }
-
-    fn bodies(&self) -> &[BodyId] {
-        &self.bodies[..self.body_count]
-    }
-}
-
-impl Drop for CableGuard<'_> {
-    fn drop(&mut self) {
-        self.0.locked.store(false, Ordering::Release);
-    }
-}
-
-impl CableGuard<'_> {
-    fn winch(&self) -> Winch {
-        Winch::from_words(::core::array::from_fn(|index| {
-            self.0.winch[index].load(Ordering::Relaxed)
-        }))
-    }
-
-    fn set_winch(&self, winch: Winch) {
-        for (slot, word) in self.0.winch.iter().zip(winch.words()) {
-            slot.store(word, Ordering::Relaxed);
-        }
-    }
-
-    fn frame(&self) -> Frame {
-        let header = self.0.frame[0].load(Ordering::Relaxed);
-        let mut frame = Frame {
-            count: header as u32 as usize,
-            support_velocity: f32::from_bits((header >> 32) as u32),
-            ..Frame::default()
-        };
-        for (index, guide) in frame.guides[..frame.count].iter_mut().enumerate() {
-            let start = 1 + GUIDE_WORDS * index;
-            *guide = Guide::from_words(::core::array::from_fn(|word| {
-                self.0.frame[start + word].load(Ordering::Relaxed)
-            }));
-        }
-        frame
-    }
-
-    fn set_frame(&self, frame: &Frame) {
-        self.0.frame[0].store(frame.header(), Ordering::Relaxed);
-        for (index, guide) in frame.active().iter().enumerate() {
-            let start = 1 + GUIDE_WORDS * index;
-            for (slot, word) in self.0.frame[start..start + GUIDE_WORDS]
-                .iter()
-                .zip(guide.words())
-            {
-                slot.store(word, Ordering::Relaxed);
-            }
-        }
-    }
-
-    fn guide_records(&self) -> &[[AtomicU64; GUIDE_WORDS]] {
-        let count = self.0.frame[0].load(Ordering::Relaxed) as u32 as usize;
-        self.0.frame[1..1 + count * GUIDE_WORDS].as_chunks().0
-    }
-
-    fn write_words(&self, mut write: impl FnMut(u64)) {
-        for word in self
-            .0
-            .winch
-            .iter()
-            .chain(&self.0.frame[..1])
-            .chain(self.guide_records().as_flattened())
-        {
-            write(word.load(Ordering::Relaxed));
-        }
-    }
-}
-
 impl Frame {
     fn active(&self) -> &[Guide] {
         &self.guides[..self.count]
@@ -365,85 +268,75 @@ impl Frame {
     }
 }
 
-/// A controller for a registered cable. Clones refer to the same cable.
-///
-/// Apply mutations between ticks. Call [Self::sync_geometry] after external pose or mass edits,
-/// and before each tick for changing cable directions. [Self::update_wrapping] also refreshes
-/// geometry. A straight radial cable can advance its length and reel without a query.
-#[derive(Clone)]
-pub struct CableHandle3d {
-    id: UserConstraintId,
-    shared: Arc<CableShared>,
-}
+/// Host binding for a cable block. Only its raw ordinal is portable.
+pub type CableId = UserConstraintId;
 
+/// Copyable controller. All simulation state belongs to the addressed world.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CableHandle3d {
+    id: CableId,
+}
 /// Winch and guide controller for a 3D cable.
 pub type Cable3d = CableHandle3d;
-
 impl CableHandle3d {
-    /// The underlying user constraint ID.
-    pub fn constraint_id(&self) -> UserConstraintId {
+    /// Underlying user constraint handle.
+    pub fn constraint_id(&self) -> CableId {
         self.id
     }
-
-    /// Extension ID carrying the cable's rollback and origin-shift state.
-    pub fn extension_id(&self) -> u32 {
-        self.shared.id
+    fn get<P: WorldPos3>(self, world: &World3dCore<P>) -> Res<&CableConstraint> {
+        world
+            .user_constraint(self.id)
+            .ok_or(PhysicsError::InvalidHandle)
     }
-
-    /// Register this cable's binding in a binary-state registry.
-    ///
-    /// On the receiver register a cable with the same extension ID, endpoint bodies and immutable
-    /// settings, then use its binding in the receiver's registry.
-    pub fn register_codec(&self, registry: &mut CustomConstraintRegistry3d) -> Res {
-        registry.register(CableBinding(Arc::clone(&self.shared)))
+    fn edit<P: WorldPos3>(self, world: &mut World3dCore<P>) -> Res<&mut CableConstraint> {
+        world.edit_registered(self.id)
     }
-
-    /// Set winch speed and travel stops, clamping the currently paid-out length.
-    pub fn set_reel(&self, reel_speed: f32, min_length: f32, max_reel_length: f32) -> Res {
+    /// Set winch speed and travel stops and wake the coupled bodies.
+    pub fn set_reel<P: WorldPos3>(
+        &self,
+        world: &mut World3dCore<P>,
+        reel_speed: f32,
+        min_length: f32,
+        max_reel_length: f32,
+    ) -> Res {
         validate_reel(reel_speed, min_length, max_reel_length)?;
-        let guard = self.shared.lock();
-        let mut winch = guard.winch();
+        let winch = &mut self.edit(world)?.winch;
         winch.speed = flush_subnormal_f32(reel_speed);
         winch.min = flush_subnormal_f32(min_length);
         winch.max = flush_subnormal_f32(max_reel_length);
         winch.limit = clamp_f32(winch.limit, winch.min, winch.max);
-        guard.set_winch(winch);
         Ok(())
     }
-
-    /// Immediately set the paid-out length, subject to the winch travel stops.
-    pub fn set_max_length(&self, length: f32) -> Res {
+    /// Change paid-out length within travel stops and wake the coupled bodies.
+    pub fn set_max_length<P: WorldPos3>(&self, world: &mut World3dCore<P>, length: f32) -> Res {
         finite(length.is_finite())?;
-        check(length >= 0.0)?;
-        let guard = self.shared.lock();
-        let mut winch = guard.winch();
+        check(length >= 0.)?;
+        let winch = &mut self.edit(world)?.winch;
         winch.limit = clamp_f32(flush_subnormal_f32(length), winch.min, winch.max);
-        guard.set_winch(winch);
         Ok(())
     }
-
-    /// Current paid-out length in metres.
-    pub fn max_length(&self) -> f32 {
-        self.shared.lock().winch().limit
+    /// Paid-out length in metres.
+    pub fn max_length<P: WorldPos3>(&self, world: &World3dCore<P>) -> Res<f32> {
+        Ok(self.get(world)?.winch.limit)
     }
-
-    /// Peak tension in the last substep, or the triggering tension after a break, in newtons.
-    pub fn tension(&self) -> f32 {
-        self.shared.lock().winch().tension
+    /// Peak tension in newtons during the last substep or at breakage.
+    pub fn tension<P: WorldPos3>(&self, world: &World3dCore<P>) -> Res<f32> {
+        Ok(self.get(world)?.winch.tension)
     }
-
-    /// Whether a tension-limited cable has snapped.
-    pub fn is_broken(&self) -> bool {
-        self.shared.lock().winch().broken
+    /// Whether this cable has snapped.
+    pub fn is_broken<P: WorldPos3>(&self, world: &World3dCore<P>) -> Res<bool> {
+        Ok(self.get(world)?.winch.broken)
     }
-
     /// Resolve active node positions into a caller-owned array. Returns zero for a stale endpoint.
     pub fn nodes_world<P: WorldPos3>(
         &self,
         world: &World3dCore<P>,
         out: &mut [P; MAX_CABLE_NODES],
     ) -> usize {
-        let frame = self.shared.lock().frame();
+        let Ok(cable) = self.get(world) else {
+            return 0;
+        };
+        let frame = &cable.frame;
         if let Ok(points) = frame.points(world) {
             for (point, dst) in points[..frame.count].iter().zip(out) {
                 *dst = P::from_dvec3(*point);
@@ -456,7 +349,10 @@ impl CableHandle3d {
 
     /// Total current path length in metres. Returns zero for a stale endpoint.
     pub fn current_length<P: WorldPos3>(&self, world: &World3dCore<P>) -> f32 {
-        let frame = self.shared.lock().frame();
+        let Ok(cable) = self.get(world) else {
+            return 0.;
+        };
+        let frame = &cable.frame;
         frame
             .points(world)
             .map_or(0.0, |points| path_length(&points[..frame.count]))
@@ -470,10 +366,10 @@ impl CableHandle3d {
         origin: DVec3,
         draw: &mut impl DebugDraw3d,
     ) {
-        let (frame, winch) = {
-            let guard = self.shared.lock();
-            (guard.frame(), guard.winch())
+        let Ok(cable) = self.get(world) else {
+            return;
         };
+        let (frame, winch) = (&cable.frame, cable.winch);
         let Ok(points) = frame.points(world) else {
             return;
         };
@@ -482,8 +378,7 @@ impl CableHandle3d {
         } else if winch.tension == 0.0 && path_length(&points[..frame.count]) < winch.limit {
             0x909090ff
         } else {
-            let red =
-                (255.0 * min_f32(1.0, winch.tension / self.shared.settings.max_tension)) as u32;
+            let red = (255.0 * min_f32(1.0, winch.tension / cable.settings.max_tension)) as u32;
             (red << 24) | ((255 - red) << 16) | 0x30ff
         };
         for segment in points[..frame.count].windows(2) {
@@ -718,21 +613,48 @@ fn cast_segment<P: WorldPos3>(
 
 impl CableHandle3d {
     /// Resample anchors, directions, moment arms and inverse masses without issuing rays.
-    pub fn sync_geometry<P: WorldPos3>(&self, world: &World3dCore<P>) -> Res {
-        let guard = self.shared.lock();
-        let mut frame = guard.frame();
+    pub fn sync_geometry<P: WorldPos3>(&self, world: &mut World3dCore<P>) -> Res {
+        let mut frame = self.get(world)?.frame;
         frame.prune(world);
-        self.publish_frame(world, &guard, &mut frame)
+        self.publish_frame(world, frame)
     }
-
-    /// Insert guides at ray hits and release clear, outward-facing corners.
-    /// Returns the number of intermediate nodes. Call after publishing world queries.
-    pub fn update_wrapping<P: WorldPos3>(&self, query: &QueryView3d<'_, P>) -> Res<usize> {
-        let guard = self.shared.lock();
-        let mut frame = guard.frame();
-        frame.prune(query);
-        if !guard.winch().broken {
-            let settings = self.shared.settings;
+    fn publish_frame<P: WorldPos3>(&self, world: &mut World3dCore<P>, mut frame: Frame) -> Res {
+        let length = frame.sample(world, self.get(world)?.bodies())?;
+        let previous = &self.get(world)?.frame;
+        let changed = previous.count != frame.count
+            || previous
+                .active()
+                .iter()
+                .zip(frame.active())
+                .any(|(a, b)| a.node != b.node || a.obstacle != b.obstacle);
+        let c = if changed {
+            self.edit(world)?
+        } else {
+            world.registered_mut(self.id)?
+        };
+        c.frame = frame;
+        c.winch.length = length;
+        Ok(())
+    }
+}
+impl<P: WorldPos3> World3dCore<P> {
+    /// Resolve a portable cable ordinal after importing a snapshot or binary frame.
+    pub fn cable_handle(&self, ordinal: u64) -> Option<CableHandle3d> {
+        let id = self.constraint_handle(ordinal)?;
+        self.user_constraint::<CableConstraint>(id)
+            .map(|_| CableHandle3d { id })
+    }
+    /// Refresh obstacle guides and geometry using a synchronized spatial view.
+    pub fn update_cable_wrapping(&mut self, id: CableId) -> Res<usize> {
+        let handle = CableHandle3d { id };
+        let cable = handle.get(self)?;
+        let mut frame = cable.frame;
+        let settings = cable.settings;
+        let broken = cable.winch.broken;
+        frame.prune(self);
+        if !broken {
+            let view = self.sync_queries()?;
+            let query = &view;
             let mut index = 1;
             while index + 1 < frame.count {
                 let before = frame.guides[index - 1];
@@ -763,27 +685,9 @@ impl CableHandle3d {
                 index += 1;
             }
         }
-        self.publish_frame(&**query, &guard, &mut frame)?;
+        handle.publish_frame(self, frame)?;
         Ok(frame.count - 2)
     }
-
-    fn publish_frame<P: WorldPos3>(
-        &self,
-        world: &World3dCore<P>,
-        guard: &CableGuard<'_>,
-        frame: &mut Frame,
-    ) -> Res {
-        let mut winch = guard.winch();
-        winch.length = frame.sample(world, self.shared.bodies())?;
-        guard.set_frame(frame);
-        guard.set_winch(winch);
-        Ok(())
-    }
-}
-
-const CABLE_EXTENSION_START: u32 = u32::from_be_bytes(*b"CB\0\0");
-
-impl<P: WorldPos3> World3dCore<P> {
     /// Register a cable with at least one dynamic endpoint. Registration allocates its controller
     /// and solver block. Reuse them for subsequent ticks and rollback.
     pub fn create_cable(&mut self, desc: CableDesc3d<P>) -> Res<CableHandle3d> {
@@ -816,17 +720,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 body_count += 1;
             }
         }
-        let mut id = CABLE_EXTENSION_START;
-        for extension in &self.extensions {
-            if extension.extension_id() == id {
-                id += 1;
-            }
-        }
-        if id - CABLE_EXTENSION_START > u32::from(u16::MAX) {
-            return Err(PhysicsError::CapacityExceeded);
-        }
-        let shared = Arc::new(CableShared {
-            id,
+        let mut cable = CableConstraint {
             bodies,
             body_count,
             settings: Settings {
@@ -836,10 +730,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 wrap_offset: flush_subnormal_f32(desc.wrap_offset),
                 wrap_filter: desc.wrap_filter,
             },
-            locked: AtomicBool::new(false),
-            winch: Default::default(),
-            frame: ::core::array::from_fn(|_| AtomicU64::new(0)),
-        });
+            ..Default::default()
+        };
         let mut frame = Frame {
             count: 2,
             ..Frame::default()
@@ -853,201 +745,19 @@ impl<P: WorldPos3> World3dCore<P> {
             max,
             speed: flush_subnormal_f32(desc.reel_speed),
             limit: clamp_f32(flush_subnormal_f32(desc.max_length), min, max),
-            length: frame.sample(self, shared.bodies())?,
+            length: frame.sample(self, cable.bodies())?,
             ..Winch::default()
         };
-        {
-            let guard = shared.lock();
-            guard.set_frame(&frame);
-            guard.set_winch(winch);
-        }
-        self.register_extension(Box::new(CableBinding(Arc::clone(&shared))))?;
-        match self.register_user_constraint(CableConstraint::new(Arc::clone(&shared))) {
-            Ok(id) => Ok(CableHandle3d { id, shared }),
-            Err(error) => {
-                self.unregister_extension(id)?;
-                Err(error)
-            }
-        }
+        cable.frame = frame;
+        cable.winch = winch;
+        Ok(CableHandle3d {
+            id: self.register_user_constraint(cable)?,
+        })
     }
-
-    /// Remove both the cable's solver block and its extension. Earlier snapshots require the
-    /// old extension topology and cannot be restored after this operation.
+    /// Remove the addressed cable, retaining any snapshot copies.
     pub fn remove_cable(&mut self, cable: &CableHandle3d) -> Res {
-        if !self
-            .user_constraint::<CableConstraint>(cable.id)
-            .is_some_and(|c| Arc::ptr_eq(&c.shared, &cable.shared))
-            || self
-                .extensions
-                .binary_search_by_key(&cable.shared.id, |e| e.extension_id())
-                .is_err()
-        {
-            return Err(PhysicsError::InvalidHandle);
-        }
-        self.remove_user_constraint(cable.id)?;
-        self.unregister_extension(cable.shared.id)
-    }
-}
-
-/// Inline, copyable winch and path state. World rollback captures this state automatically.
-#[derive(Clone, Copy)]
-pub struct CableState3d {
-    frame: Frame,
-    winch: Winch,
-}
-
-impl CableHandle3d {
-    /// Capture cable state without allocating. World poses are captured separately by the world.
-    pub fn capture_state(&self) -> CableState3d {
-        CableBinding(Arc::clone(&self.shared)).state()
-    }
-
-    /// Restore state captured from this cable at the corresponding world poses.
-    pub fn restore_state(&self, state: &CableState3d) -> Res {
-        CableBinding(Arc::clone(&self.shared)).restore(state)
-    }
-}
-
-#[derive(Clone)]
-struct CableBinding(Arc<CableShared>);
-
-impl CableBinding {
-    fn state(&self) -> CableState3d {
-        let guard = self.0.lock();
-        CableState3d {
-            frame: guard.frame(),
-            winch: guard.winch(),
-        }
-    }
-
-    fn restore(&self, state: &CableState3d) -> Res {
-        let guard = self.0.lock();
-        let previous = guard.frame();
-        let frame = &state.frame;
-        check(
-            previous.guides[0].node.body == frame.guides[0].node.body
-                && previous.guides[previous.count - 1].node.body
-                    == frame.guides[frame.count - 1].node.body,
-        )?;
-        guard.set_frame(frame);
-        guard.set_winch(state.winch);
-        Ok(())
-    }
-}
-
-impl WorldExtension for CableBinding {
-    fn extension_id(&self) -> u32 {
-        self.0.id
-    }
-
-    fn on_shift_origin_3d(&mut self, delta: DVec3) -> Res {
-        let guard = self.0.lock();
-        let mut frame = guard.frame();
-        for guide in &mut frame.guides[..frame.count] {
-            if guide.node.body.is_none() {
-                let point = guide.node.world_anchor - delta;
-                finite(point.sub_to_f32(DVec3::ZERO).is_finite())?;
-                guide.node.world_anchor = DVec3::new(
-                    canonicalize_zero_f64(point.x),
-                    canonicalize_zero_f64(point.y),
-                    canonicalize_zero_f64(point.z),
-                );
-            }
-        }
-        guard.set_frame(&frame);
-        Ok(())
-    }
-
-    fn capture_tier1(&self, out: &mut Vec<u8>) {
-        out.reserve((WINCH_WORDS + FRAME_WORDS) * size_of::<u64>());
-        self.0
-            .lock()
-            .write_words(|word| out.extend_from_slice(&word.to_le_bytes()));
-    }
-
-    fn restore_tier1(&mut self, bytes: &[u8]) -> Res {
-        let mut chunks = bytes.as_chunks::<8>().0.iter();
-        let mut read = || {
-            chunks
-                .next()
-                .copied()
-                .map(u64::from_le_bytes)
-                .ok_or(PhysicsError::BinaryMalformed)
-        };
-        let winch = Winch::from_words([read()?, read()?, read()?, read()?]);
-        let header = read()?;
-        let count = header as u32 as usize;
-        let support_velocity = f32::from_bits((header >> 32) as u32);
-        if !(2..=MAX_CABLE_NODES).contains(&count)
-            || !winch.valid()
-            || !support_velocity.is_finite()
-            || bytes.len() != (WINCH_WORDS + 1 + count * GUIDE_WORDS) * size_of::<u64>()
-        {
-            return Err(PhysicsError::BinaryMalformed);
-        }
-        let mut frame = Frame {
-            count,
-            support_velocity,
-            ..Frame::default()
-        };
-        for guide in &mut frame.guides[..count] {
-            let mut words = [0; GUIDE_WORDS];
-            for word in &mut words {
-                *word = read()?;
-            }
-            *guide = Guide::from_words(words);
-            if !guide.valid() {
-                return Err(PhysicsError::BinaryMalformed);
-            }
-        }
-        self.restore(&CableState3d { frame, winch })
-    }
-
-    fn encode_deterministic(&self, hasher: &mut CanonicalHasher) {
-        let settings = self.0.settings;
-        for setting in [
-            settings.compliance,
-            settings.damping,
-            settings.max_tension,
-            settings.wrap_offset,
-        ] {
-            hasher.push_u32(setting.to_bits());
-        }
-        hasher.push_u32(settings.wrap_filter.memberships);
-        hasher.push_u32(settings.wrap_filter.filters);
-        self.0.lock().write_words(|word| hasher.push_u64(word));
-    }
-}
-
-impl UserConstraintCodec3d for CableBinding {
-    fn codec_id(&self) -> u32 {
-        self.0.id
-    }
-
-    fn schema_version(&self) -> u32 {
-        1
-    }
-
-    fn validate_payload(&self, bytes: &[u8]) -> Res {
-        if bytes.is_empty() {
-            Ok(())
-        } else {
-            Err(PhysicsError::BinaryMalformed)
-        }
-    }
-
-    fn encode_payload(&self, object: &dyn Any, _out: &mut Vec<u8>) -> Res<bool> {
-        Ok(object
-            .downcast_ref::<CableConstraint>()
-            .is_some_and(|cable| Arc::ptr_eq(&cable.shared, &self.0)))
-    }
-
-    fn decode_payload(&self, bodies: &[BodyId], bytes: &[u8]) -> Res<DecodedConstraint3d> {
-        self.validate_payload(bytes)?;
-        check(bodies == self.0.bodies())?;
-        Ok(DecodedConstraint3d::new(CableConstraint::new(Arc::clone(
-            &self.0,
-        ))))
+        cable.get(self)?;
+        self.remove_user_constraint(cable.id)
     }
 }
 
@@ -1055,55 +765,56 @@ impl UserConstraintCodec3d for CableBinding {
 /// inward. Push bounds the end-of-substep length. Relax removes rigid position correction from
 /// velocity while retaining the current reel rate. Between samples, the same Jacobians advance
 /// the path length using the velocities observed by the host.
-struct CableConstraint {
-    shared: Arc<CableShared>,
+#[derive(Clone, Default)]
+pub(super) struct CableConstraint {
+    settings: Settings,
+    bodies: [BodyId; 2],
+    body_count: usize,
     frame: Frame,
     winch: Winch,
     velocity: f32,
-    visits: AtomicU32,
-    transient: u32,
-    endpoint_inv_mass: f32,
     inv_mass: f32,
     end_limit: f32,
     end_length: f32,
     peak_tension: f32,
 }
-
 impl CableConstraint {
-    fn new(shared: Arc<CableShared>) -> Self {
-        Self {
-            shared,
-            frame: Frame::default(),
-            winch: Winch::default(),
-            velocity: 0.0,
-            visits: AtomicU32::new(0),
-            transient: 0,
-            endpoint_inv_mass: 0.0,
-            inv_mass: 0.0,
-            end_limit: 0.0,
-            end_length: 0.0,
-            peak_tension: 0.0,
+    pub(super) fn shift(&mut self, delta: DVec3) -> Res {
+        for guide in &mut self.frame.guides[..self.frame.count] {
+            if guide.node.body.is_none() {
+                let p = guide.node.world_anchor - delta;
+                finite(p.sub_to_f32(DVec3::ZERO).is_finite())?;
+                guide.node.world_anchor = DVec3::new(
+                    canonicalize_zero_f64(p.x),
+                    canonicalize_zero_f64(p.y),
+                    canonicalize_zero_f64(p.z),
+                );
+            }
+        }
+        Ok(())
+    }
+    fn words(&self, mut emit: impl FnMut(u64)) {
+        let s = self.settings;
+        emit(pair(s.compliance, s.damping));
+        emit(pair(s.max_tension, s.wrap_offset));
+        emit(u64::from(s.wrap_filter.memberships) | (u64::from(s.wrap_filter.filters) << 32));
+        for x in self.winch.words() {
+            emit(x);
+        }
+        emit(self.frame.header());
+        for guide in self.frame.active() {
+            for x in guide.words() {
+                emit(x);
+            }
         }
     }
 }
-
-impl Clone for CableConstraint {
-    fn clone(&self) -> Self {
-        Self::new(Arc::clone(&self.shared))
-    }
-
-    fn clone_from(&mut self, source: &Self) {
-        self.shared.clone_from(&source.shared);
-    }
-}
-
 impl UserConstraint3d for CableConstraint {
     fn dynamic_support_bodies(&self, out: &mut Vec<BodyId>) {
-        let guard = self.shared.lock();
-        if !guard.winch().broken {
-            for guide in guard.guide_records() {
-                if guide[11].load(Ordering::Relaxed) >> 32 != 0
-                    && let Some(body) = body(guide[0].load(Ordering::Relaxed))
+        if !self.winch.broken {
+            for guide in self.frame.active() {
+                if guide.dynamic
+                    && let Some(body) = guide.node.body
                     && !self.bodies().contains(&body)
                 {
                     out.push(body);
@@ -1111,65 +822,41 @@ impl UserConstraint3d for CableConstraint {
             }
         }
     }
-
     fn prevents_sleep(&self) -> bool {
-        !self.shared.lock().winch().broken
+        !self.winch.broken && self.winch.speed != 0.
     }
-
     fn jacobian(&self, _row: usize, body: BodyId) -> (Vec3, Vec3) {
-        for (index, guide) in self.frame.active().iter().enumerate() {
-            if guide.node.body == Some(body) {
-                if self.transient & (1 << index) != 0 {
-                    self.visits.fetch_or(1 << index, Ordering::Relaxed);
-                }
-                return (guide.linear, guide.angular);
-            }
-        }
-        (Vec3::ZERO, Vec3::ZERO)
+        self.frame
+            .active()
+            .iter()
+            .find(|g| g.node.body == Some(body))
+            .map_or((Vec3::ZERO, Vec3::ZERO), |g| (g.linear, g.angular))
     }
-
     fn row_velocity(&mut self, _row: usize, velocity: f32) {
         self.velocity = -(velocity + self.frame.support_velocity);
-        let mut live = *self.visits.get_mut();
-        *self.visits.get_mut() = 0;
-        self.inv_mass = self.endpoint_inv_mass;
-        while live != 0 {
-            let index = live.trailing_zeros();
-            self.inv_mass += self.frame.guides[index as usize].inv_mass;
-            live &= live - 1;
-        }
     }
-
-    fn encode_deterministic(&self, hasher: &mut CanonicalHasher) -> Res {
-        hasher.push_u32(self.shared.id);
+    fn encode_deterministic(&self, h: &mut CanonicalHasher) -> Res {
+        h.push_u32(CableCodec.codec_id());
+        h.push_u32(CableCodec.schema_version());
+        self.words(|x| h.push_u64(x));
         Ok(())
     }
 }
-
 impl UserConstraint for CableConstraint {
     fn bodies(&self) -> &[BodyId] {
-        self.shared.bodies()
+        &self.bodies[..self.body_count]
     }
-
-    fn prepare_step(&mut self, _ctx: &mut ConstraintStageContext<'_>) {
-        let guard = self.shared.lock();
-        self.frame = guard.frame();
-        self.winch = guard.winch();
-        self.transient = 0;
-        self.endpoint_inv_mass = 0.0;
-        for (index, guide) in self.frame.active().iter().enumerate() {
+    fn prepare_step(&mut self, ctx: &mut ConstraintStageContext<'_>) {
+        self.inv_mass = 0.;
+        for guide in self.frame.active() {
             if guide.dynamic
                 && let Some(body) = guide.node.body
+                && (self.bodies().contains(&body) || ctx.live_supports().contains(&body))
             {
-                if self.shared.bodies().contains(&body) {
-                    self.endpoint_inv_mass += guide.inv_mass;
-                } else {
-                    self.transient |= 1 << index;
-                }
+                self.inv_mass += guide.inv_mass;
             }
         }
     }
-
     fn prepare_substep(&mut self, ctx: &mut ConstraintStageContext<'_>) {
         self.end_limit = flush_subnormal_f32(clamp_f32(
             self.winch.limit + self.winch.speed * ctx.h,
@@ -1177,14 +864,12 @@ impl UserConstraint for CableConstraint {
             self.winch.max,
         ));
         self.end_length = self.winch.length;
-        self.peak_tension = 0.0;
-        *self.visits.get_mut() = 0;
+        self.peak_tension = 0.;
         ctx.rows_mut()[0] = ConstraintRow {
             max_impulse: f32::MAX,
             ..ConstraintRow::default()
         };
     }
-
     fn solve_rows(&mut self, ctx: &mut ConstraintStageContext<'_>) {
         if self.winch.broken || self.inv_mass <= 0.0 {
             ctx.rows_mut()[0].impulse = 0.0;
@@ -1192,7 +877,7 @@ impl UserConstraint for CableConstraint {
         }
         let h = ctx.h;
         let push = ctx.use_bias;
-        let settings = self.shared.settings;
+        let settings = self.settings;
         let old = ctx.rows()[0].impulse;
         if !push && (settings.compliance != 0.0 || old == 0.0) {
             return;
@@ -1242,6 +927,104 @@ impl UserConstraint for CableConstraint {
         if !self.winch.broken || self.peak_tension > 0.0 {
             self.winch.tension = self.peak_tension;
         }
-        self.shared.lock().set_winch(self.winch);
+    }
+}
+
+/// Built-in wire codec. Endpoints are also framed by the custom block header.
+pub(super) struct CableCodec;
+impl CableCodec {
+    fn read(bytes: &[u8]) -> Res<CableConstraint> {
+        let mut r = foundation::binary::BinaryReader::new(bytes);
+        let (compliance, damping) = unpack(r.u64()?);
+        let (max_tension, wrap_offset) = unpack(r.u64()?);
+        let wrap_filter = CollisionFilter {
+            memberships: r.u32()?,
+            filters: r.u32()?,
+        };
+        let words = [r.u64()?, r.u64()?, r.u64()?, r.u64()?];
+        let winch = Winch::from_words(words);
+        let header = r.u64()?;
+        let count = header as u32 as usize;
+        let support_velocity = f32::from_bits((header >> 32) as u32);
+        if ![compliance, damping, wrap_offset]
+            .into_iter()
+            .all(|x| x.is_finite() && x >= 0.)
+            || max_tension.is_nan()
+            || max_tension <= 0.
+            || !winch.valid()
+            || words != winch.words()
+            || !support_velocity.is_finite()
+            || !(2..=MAX_CABLE_NODES).contains(&count)
+            || r.remaining() != count * GUIDE_WORDS * 8
+        {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        let mut frame = Frame {
+            count,
+            support_velocity,
+            ..Default::default()
+        };
+        for (i, guide) in frame.guides[..count].iter_mut().enumerate() {
+            let mut record = [0; GUIDE_WORDS];
+            for x in &mut record {
+                *x = r.u64()?;
+            }
+            *guide = Guide::from_words(record);
+            if !guide.valid()
+                || guide.words() != record
+                || (guide.dynamic && guide.node.body.is_none())
+                || ((i == 0 || i + 1 == count) != guide.obstacle.is_none())
+                || (guide.obstacle.is_some()
+                    && guide.node.body.is_some()
+                    && guide.node.body != guide.obstacle)
+            {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+        }
+        let mut cable = CableConstraint {
+            settings: Settings {
+                compliance,
+                damping,
+                max_tension,
+                wrap_offset,
+                wrap_filter,
+            },
+            winch,
+            frame,
+            ..Default::default()
+        };
+        for id in [frame.guides[0].node.body, frame.guides[count - 1].node.body]
+            .into_iter()
+            .flatten()
+        {
+            if !cable.bodies().contains(&id) {
+                cable.bodies[cable.body_count] = id;
+                cable.body_count += 1;
+            }
+        }
+        Ok(cable)
+    }
+}
+impl UserConstraintCodec3d for CableCodec {
+    fn codec_id(&self) -> u32 {
+        u32::from_le_bytes(*b"CABL")
+    }
+    fn schema_version(&self) -> u32 {
+        1
+    }
+    fn validate_payload(&self, bytes: &[u8]) -> Res {
+        Self::read(bytes).map(|_| ())
+    }
+    fn encode_payload(&self, object: &dyn Any, out: &mut Vec<u8>) -> Res<bool> {
+        let Some(c) = object.downcast_ref::<CableConstraint>() else {
+            return Ok(false);
+        };
+        c.words(|x| out.extend_from_slice(&x.to_le_bytes()));
+        Ok(true)
+    }
+    fn decode_payload(&self, bodies: &[BodyId], bytes: &[u8]) -> Res<DecodedConstraint3d> {
+        let cable = Self::read(bytes)?;
+        check(cable.bodies() == bodies)?;
+        Ok(DecodedConstraint3d::new(cable))
     }
 }

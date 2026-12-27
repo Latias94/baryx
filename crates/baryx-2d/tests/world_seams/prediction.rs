@@ -46,7 +46,7 @@ fn dynamic_prediction_matches_substep_gravity_and_offset_center_bits() {
         let (linear, angular) = w.try_predicted_step_velocity(id, dt).unwrap();
         let point_velocity = w.try_predicted_velocity_at_point(id, point, dt).unwrap();
 
-        w.step(dt, &InlineScheduler).unwrap();
+        w.step_with_scheduler(dt, &InlineScheduler).unwrap();
         let (actual_linear, actual_angular) = w.body_velocity(id).unwrap();
         assert_eq!(
             pose_bits(predicted),
@@ -66,7 +66,7 @@ fn dynamic_prediction_matches_substep_gravity_and_offset_center_bits() {
 fn sleeping_dynamic_prediction_matches_stationary_step_bits() {
     let mut w = World2d::try_with_config(-V::Y * 0.03125, SolverConfig::default()).unwrap();
     let id = w.create_body(BodyDesc2d::dynamic_at(V::X)).unwrap();
-    w.step(0.5, &InlineScheduler).unwrap();
+    w.step_with_scheduler(0.5, &InlineScheduler).unwrap();
     assert_eq!(w.is_body_awake(id), Some(true), "unsupported free fall");
     w.set_body_sleeping(id, true).unwrap();
     assert_eq!(w.is_body_awake(id), Some(false));
@@ -75,7 +75,7 @@ fn sleeping_dynamic_prediction_matches_stationary_step_bits() {
     let (linear, angular) = w.try_predicted_step_velocity(id, 0.5).unwrap();
     let point_velocity = w.try_predicted_velocity_at_point(id, V::Y, 0.5).unwrap();
 
-    w.step(0.5, &InlineScheduler).unwrap();
+    w.step_with_scheduler(0.5, &InlineScheduler).unwrap();
     assert_eq!(w.is_body_awake(id), Some(false));
     assert_eq!(pose_bits(predicted), pose_bits(pose));
     assert_eq!(
@@ -101,7 +101,7 @@ fn predicted_targets_survive_replay_and_drive_one_step() {
     w.capture_snapshot(&mut snap);
     let pending = exact(&w);
     assert_ne!(before, pending);
-    w.sync_queries();
+    w.sync_queries().unwrap();
     let view = w.query_view().unwrap();
     let target = view.pending_kinematic_target(id).unwrap();
     assert_eq!(view.body_type(id), Some(BodyType::Kinematic));
@@ -115,18 +115,18 @@ fn predicted_targets_survive_replay_and_drive_one_step() {
         Ok(v + V::Y * spin)
     );
     assert_eq!(exact(&w), pending);
-    w.step(0.25, &InlineScheduler).unwrap();
+    w.step_with_scheduler(0.25, &InlineScheduler).unwrap();
     assert_eq!(w.body_transform(id), Some(target));
     assert_eq!(w.pending_kinematic_target(id), None);
     assert_eq!(w.body_velocity(id), Some((V::ZERO, 0.)));
     let after = exact(&w);
     w.restore_snapshot(&snap).unwrap();
     assert_eq!(exact(&w), pending);
-    w.step(0.25, &InlineScheduler).unwrap();
+    w.step_with_scheduler(0.25, &InlineScheduler).unwrap();
     assert_eq!(exact(&w), after);
     w.set_body_velocity(id, V::Y, 3.).unwrap();
     let next = w.predicted_step_pose(id, 0.25).unwrap();
-    w.step(0.25, &InlineScheduler).unwrap();
+    w.step_with_scheduler(0.25, &InlineScheduler).unwrap();
     assert_eq!(w.body_transform(id), Some(next));
 }
 
@@ -212,7 +212,7 @@ fn predicted_hybrid_target_survives_origin_shift() {
     let target = view.pending_kinematic_target(id).unwrap();
     assert_eq!(target.p, end);
     assert_eq!(view.predicted_step_pose(id, 0.25), Ok(target));
-    w.step(0.25, &InlineScheduler).unwrap();
+    w.step_with_scheduler(0.25, &InlineScheduler).unwrap();
     assert_eq!(w.body_transform(id), Some(target));
     assert_eq!(w.pending_kinematic_target(id), None);
 }
