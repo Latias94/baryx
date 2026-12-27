@@ -35,6 +35,112 @@ impl<P: WorldPos3> SweepScene<'_, P> {
         Ok(impacts)
     }
 
+    // A grazing sweep may never emit the resting support as a TOI. Probe only
+    // its seam neighborhood at the candidate pose, independent of BVH visit order.
+    #[allow(clippy::too_many_arguments)]
+    fn hidden_seam(
+        &self,
+        mover: ShapeId,
+        at: Transform3,
+        target: &ShapeSlot3d,
+        tb: Transform3,
+        origin: DVec3,
+        travel: Vec3,
+        mut edge: ShapeCastHit3d,
+    ) -> bool {
+        let td = target.data();
+        if !ContactWelder::recover(&mut edge, &td.shape, tb) {
+            return false;
+        }
+        let query = self.s.by_index(mover.index);
+        let d = query.data();
+        let bounds = d.shape.compute_aabb(at);
+        let welder = ContactWelder {
+            radius: (bounds.max - bounds.min).length() * 0.5,
+            movement: Some(travel),
+        };
+        edge.target_id = target.id.raw();
+        // Both witnesses below are evaluated at this same instant.
+        edge.fraction = 0.;
+        let mat = subshape_material(td, edge.subshape);
+        let margin = self.s.config.linear_slop;
+        let pad = Vec3::splat(margin);
+        let area = Aabb3::from_f64_offset(
+            Aabb3::new(edge.witness_target - pad, edge.witness_target + pad),
+            origin,
+        );
+        let mode = self.s.config.simd_mode;
+        let mut hidden = false;
+        let mut test = |i| {
+            if hidden || i == target.id.index {
+                return;
+            }
+            let face = self.s.by_index(i);
+            let fd = face.data();
+            let Ok(slot) = self.s.slot(face.owner) else {
+                return;
+            };
+            if slot.body_type() != BodyType::Static
+                || fd.is_sensor
+                || td.filter != fd.filter
+                || self.s.ignored.contains(query.owner, face.owner)
+                || self.s.passage.ignores(face.id, query.owner)
+                || self
+                    .suppressed
+                    .binary_search(&sorted(query.owner, face.owner))
+                    .is_ok()
+            {
+                return;
+            }
+            let (a, b) = if mover < face.id {
+                (query, face)
+            } else {
+                (face, query)
+            };
+            if !self.filter.should_collide(
+                a.id,
+                a.owner,
+                a.data().user_data,
+                b.id,
+                b.owner,
+                b.data().user_data,
+            ) {
+                return;
+            }
+            let tf = relative_instance(self.s.sim(slot), fd, origin);
+            if self.s.passage.behind(face.id, tf, &d.shape, at, margin) {
+                return;
+            }
+            geom::manifold::visit_oriented_patches_3d_with_options(
+                &d.shape,
+                at,
+                &fd.shape,
+                tf,
+                margin,
+                ShapeQueryOptions3d {
+                    active_edge_movement_direction: Some(travel),
+                    ..Default::default()
+                },
+                mode,
+                |sub, m, _, _| {
+                    if subshape_material(fd, sub) != mat {
+                        return;
+                    }
+                    for j in 0..m.point_count as usize {
+                        if let Some(mut h) = ShapeCastHit3d::from_manifold(&m, j, at, tf, sub) {
+                            h.target_id = face.id.raw();
+                            hidden |= ContactWelder::recover(&mut h, &fd.shape, tf)
+                                && welder.hides(h, edge, (&fd.shape, tf), (&td.shape, tb));
+                        }
+                    }
+                },
+            );
+        };
+        self.inactive
+            .query_aabb_with(area, d.filter, mode, &mut test);
+        self.s.chunks.visit(area, d.filter, mode, test);
+        hidden
+    }
     pub(super) fn search(
         &self,
         b: &BodySim3d<P>,
@@ -168,7 +274,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     if self
                         .s
                         .passage
-                        .behind(sh.id, tb, hooks::center(&da.shape, ta))
+                        .behind(sh.id, tb, &da.shape, ta, self.s.config.linear_slop)
                     {
                         effects.passed.push((sh.id, id));
                         return;
@@ -377,32 +483,17 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                         let time = t0 + (t1 - t0) * advance;
                         let first = a.id == id;
                         let side = usize::from(first);
-                        let mut ids = [0; 2];
                         let primitive = hit.subshape;
-                        let (index, material_id) = match dc.shape.baked() {
-                            Shape3d::TriMesh(mesh) => {
-                                (primitive, mesh.triangle_material(primitive))
-                            }
-                            Shape3d::HeightField(g) => (
-                                primitive / 2,
-                                g.decode_subshape_id(primitive)
-                                    .map_or(0, |(x, z, _)| g.cell_material(x, z)),
-                            ),
-                            Shape3d::Voxels(g) => (
-                                primitive / 12,
-                                g.decode_subshape_id(primitive)
-                                    .map_or(0, |(x, y, z, _, _)| g.cell_material(x, y, z)),
-                            ),
-                            _ => (0, 0),
-                        };
-                        ids[side] = material_id;
-                        let mut material = match SolverContact3d::with_materials(
+                        let mut ids = [a.data().material_id, c.data().material_id];
+                        ids[side] = subshape_material(dc, primitive);
+                        let mut material = match SolverContact3d::from_slots(
                             a,
                             c,
                             if first { -hit.normal } else { hit.normal },
                             hit.separation,
+                            ids,
+                            &self.s.materials,
                             self.combiners,
-                            ids.map(|id| self.s.material(id)),
                         ) {
                             Ok(c) => c,
                             Err(e) => {
@@ -410,8 +501,16 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 return;
                             }
                         };
-                        material.subshape_materials = ids;
-                        material.subshapes[0][side] = index;
+                        material.positions[0] = origin.offset(
+                            hit.witness_query
+                                + (hit.witness_target - hit.witness_query) * 0.5
+                                + (te - tp) * hit.fraction,
+                        );
+                        material.subshapes[0][side] = match dc.shape.baked() {
+                            Shape3d::Voxels(_) => primitive / 12,
+                            Shape3d::HeightField(_) => primitive / 2,
+                            _ => primitive,
+                        };
                         if let Some((h, cache)) = effects.as_mut().and_then(|e| e.hooks.as_mut()) {
                             // Keep aggregate mesh patches distinct from triangle zero.
                             let patch = if dc.shape.is_concave() {
@@ -554,7 +653,11 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 } else {
                                     flush_subnormal_f32(-material.tangent_velocity)
                                 },
-                                normal: -hit.normal,
+                                normal: if first {
+                                    material.normal
+                                } else {
+                                    -material.normal
+                                },
                             });
                         }
                     };
@@ -568,42 +671,73 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                             accept(hit);
                         }
                     } else {
-                        geom::visit_pivot_hits_3d(
-                            &da.shape,
-                            start,
-                            relative,
-                            angular,
-                            arm0,
-                            &dc.shape,
-                            other,
-                            target_spin,
-                            target_arm0,
-                            bound,
-                            mode,
-                            |hit| {
-                                if matches!(
-                                    hit.status,
-                                    ShapeCastStatus::Hit | ShapeCastStatus::IterationCap
-                                ) || (hit.status == ShapeCastStatus::InitialOverlap
+                        let enhanced = b.motion.enhanced_edges;
+                        let visit = |hit: ShapeCastHit3d| {
+                            if enhanced
+                                && s.body_type() == BodyType::Static
+                                && hit.status != ShapeCastStatus::IterationCap
+                            {
+                                let delta = rotate_by(Quat::IDENTITY, angular, hit.fraction);
+                                let at = Transform3 {
+                                    p: start.p
+                                        + relative * hit.fraction
+                                        + (delta.rotate(arm0) - arm0),
+                                    q: delta * start.q,
+                                };
+                                if self.hidden_seam(id, at, sh, other, origin, relative, hit) {
+                                    return;
+                                }
+                            }
+
+                            if matches!(
+                                hit.status,
+                                ShapeCastStatus::Hit | ShapeCastStatus::IterationCap
+                            ) || (hit.status == ShapeCastStatus::InitialOverlap
                                     // There is no new TOI for a pair already deeper than
                                     // the contact skin. Its recovery belongs to the solver.
                                     && hit.separation >= -budget
                                     && (t0 == 0. || push.is_some()))
-                                {
-                                    accept(SweepContact {
-                                        capped: hit.status == ShapeCastStatus::IterationCap,
-                                        initial_overlap: hit.status
-                                            == ShapeCastStatus::InitialOverlap,
-                                        fraction: hit.fraction,
-                                        normal: hit.contact_normal,
-                                        witness_query: hit.witness_query,
-                                        witness_target: hit.witness_target,
-                                        separation: hit.separation,
-                                        subshape: hit.subshape,
-                                    });
-                                }
-                            },
-                        );
+                            {
+                                accept(SweepContact {
+                                    capped: hit.status == ShapeCastStatus::IterationCap,
+                                    initial_overlap: hit.status == ShapeCastStatus::InitialOverlap,
+                                    fraction: hit.fraction,
+                                    normal: hit.contact_normal,
+                                    witness_query: hit.witness_query,
+                                    witness_target: hit.witness_target,
+                                    separation: hit.separation,
+                                    subshape: hit.subshape,
+                                });
+                            }
+                        };
+                        if enhanced
+                            && target_spin == Vec3::ZERO
+                            && (angular == Vec3::ZERO || arm0 == Vec3::ZERO)
+                        {
+                            let options = ShapeQueryOptions3d {
+                                active_edge_movement_direction: Some(relative),
+                                ..Default::default()
+                            };
+                            geom::sweep::visit_cast_hits_3d_with_options(
+                                &da.shape, start, relative, angular, &dc.shape, other, bound, 128,
+                                options, mode, visit,
+                            );
+                        } else {
+                            geom::visit_pivot_hits_3d(
+                                &da.shape,
+                                start,
+                                relative,
+                                angular,
+                                arm0,
+                                &dc.shape,
+                                other,
+                                target_spin,
+                                target_arm0,
+                                bound,
+                                mode,
+                                visit,
+                            );
+                        }
                     }
                     t0 = t1;
                 }
@@ -705,49 +839,30 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 {
                                     let normal = -h.contact_normal;
                                     let rigid_first = id <= sid;
-                                    let (friction, restitution) =
-                                        hooks::combine_material_coeffs_ordered(
-                                            id,
-                                            da,
-                                            sqrt_f32(da.friction),
-                                            sid,
-                                            desc,
-                                            sqrt_f32(desc.friction),
-                                            self.combiners,
-                                        )?;
-                                    let mut edit = SolverContact3d {
-                                        shapes: if rigid_first { [id, sid] } else { [sid, id] },
-                                        bodies: if rigid_first {
+                                    let descs = if rigid_first { [da, desc] } else { [desc, da] };
+                                    let mut edit = SolverContact3d::from_descriptors(
+                                        [id.min(sid), id.max(sid)],
+                                        if rigid_first {
                                             [b.id, owner]
                                         } else {
                                             [owner, b.id]
                                         },
-                                        articulation_links: if rigid_first {
-                                            [None, Some(link)]
-                                        } else {
-                                            [Some(link), None]
-                                        },
-                                        normal: if rigid_first { normal } else { -normal },
-                                        separation: h.separation,
-                                        enabled: true,
-                                        latch_state: 0,
-                                        friction,
-                                        restitution,
-                                        tangent_velocity: if rigid_first {
-                                            da.tangent_speed - desc.tangent_speed
-                                        } else {
-                                            desc.tangent_speed - da.tangent_speed
-                                        },
-                                        rolling_resistance: 0.,
-                                        twist_resistance: 0.,
-                                        subshapes: [[0; 2]; 4],
-                                        surface_motion: SurfaceMotion3d::default(),
-                                        reference_offset_f64: None,
-                                        mass_scale: ContactMassScale3d::default(),
-                                        disabled_points: 0,
-                                        point_count: 1,
-                                        subshape_materials: [0; 2],
-                                        mode: ContactResponseMode::Solve,
+                                        descs,
+                                        descs.map(|d| sqrt_f32(d.friction)),
+                                        if rigid_first { normal } else { -normal },
+                                        h.separation,
+                                        descs.map(|d| d.material_id),
+                                        &self.s.materials,
+                                        self.combiners,
+                                    )?;
+                                    edit.positions[0] = origin.offset(
+                                        h.witness_query
+                                            + (h.witness_target - h.witness_query) * 0.5,
+                                    );
+                                    edit.articulation_links = if rigid_first {
+                                        [None, Some(link)]
+                                    } else {
+                                        [Some(link), None]
                                     };
                                     if let Some((hook, cache)) =
                                         effects.as_mut().and_then(|x| x.hooks.as_mut())
@@ -775,7 +890,11 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                             time,
                                             key,
                                             motion,
-                                            normal,
+                                            normal: if rigid_first {
+                                                edit.normal
+                                            } else {
+                                                -edit.normal
+                                            },
                                             link: Some(link),
                                             target_version: 0,
                                             capped: h.status == ShapeCastStatus::IterationCap,
@@ -969,6 +1088,7 @@ impl SweepHit {
         let mut spin = v.ang_vel - angular * impulse;
         let mut target_velocity = t.lin_vel + target_linear * impulse;
         let mut target_spin = t.ang_vel + target_angular * impulse;
+        let mut friction = Vec3::ZERO;
         if self.friction > 0. {
             let slip = v.lin_vel + v.ang_vel.cross(self.lever)
                 - t.lin_vel
@@ -989,6 +1109,7 @@ impl SweepHit {
             if ka + kb > 0. {
                 let cap = self.friction * impulse;
                 let jt = max_f32(-cap, min_f32(cap, slip_speed / (ka + kb)));
+                friction = tangent * jt;
                 velocity -= la * jt;
                 spin -= wa * jt;
                 target_velocity += lb * jt;
@@ -1022,6 +1143,14 @@ impl SweepHit {
             shapes,
             bodies,
             hit: hit.then_some((speed, impulse)),
+            impulse: ContactImpulse3d {
+                normal: if moving < target { n } else { -n },
+                point_loads: [impulse, 0., 0., 0.],
+                load: impulse,
+                friction: if moving < target { friction } else { -friction },
+                rolling: Vec3::ZERO,
+                twist: 0.,
+            },
         }))
     }
 }

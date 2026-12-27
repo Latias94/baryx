@@ -27,6 +27,7 @@ pub(super) struct CcdImpact {
     pub shapes: [ShapeId; 2],
     pub bodies: [BodyId; 2],
     pub hit: Option<(f32, f32)>,
+    pub impulse: ContactImpulse3d,
 }
 
 #[derive(Default)]

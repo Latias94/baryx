@@ -25,6 +25,7 @@ pub(super) fn encode<P: WorldPos3>(s: &State<P>, payload: &mut Vec<u8>) -> Res {
         .enumerate()
         .filter(|(_, j)| j.desc.break_impulse.is_some() || j.desc.limit_spring.is_some());
     let warm = contacts
+        .clone()
         .flat_map(|c| c.live_pairs().flat_map(|p| c.warm(p)))
         .enumerate()
         .filter(|(_, w)| w.has_bounce_report());
@@ -33,7 +34,12 @@ pub(super) fn encode<P: WorldPos3>(s: &State<P>, payload: &mut Vec<u8>) -> Res {
         joints.clone().count(),
         warm.clone().count(),
     ];
-    if counts == [0; 3] {
+    let surfaces = contacts
+        .flat_map(|c| c.live_pairs().flat_map(|p| c.warm(p)))
+        .enumerate()
+        .filter(|(_, w)| w.has_surface_ids());
+    let surface_count = surfaces.clone().count();
+    if counts == [0; 3] && surface_count == 0 {
         return Ok(());
     }
     let mut bytes = Vec::new();
@@ -43,7 +49,7 @@ pub(super) fn encode<P: WorldPos3>(s: &State<P>, payload: &mut Vec<u8>) -> Res {
     }
     for (i, b) in bodies {
         w.u64(i as u64)?;
-        w.u8(b.motion.gyro as u8)?;
+        w.u8(b.motion.gyro as u8 | (u8::from(b.motion.enhanced_edges) << 1))?;
         f32w(w, b.motion.linear)?;
         f32w(w, b.motion.angular)?;
     }
@@ -62,6 +68,19 @@ pub(super) fn encode<P: WorldPos3>(s: &State<P>, payload: &mut Vec<u8>) -> Res {
             f32w(w, n)?;
         }
     }
+    // Optional sparse tail in the same flat awake/sleeping order as bounce reports.
+    if surface_count != 0 {
+        w.u64(surface_count as u64)?;
+        for (index, patch) in surfaces {
+            w.u64(index as u64)?;
+            w.u16(patch.material_a)?;
+            w.u16(patch.material_b)?;
+            for i in 0..patch.count {
+                w.u32(patch.subshape_a[i])?;
+                w.u32(patch.subshape_b[i])?;
+            }
+        }
+    }
     append_section(payload, TAG, 1, &bytes)
 }
 
@@ -77,7 +96,7 @@ fn next_offset(r: &mut BinaryReader<'_>, previous: &mut usize) -> Res<usize> {
 pub(super) fn decode<P: WorldPos3>(bytes: &[u8], s: &mut State<P>) -> Res {
     let r = &mut BinaryReader::new(bytes);
     let counts = [r.u64()?, r.u64()?, r.u64()?];
-    check(counts != [0; 3])?;
+    check(counts != [0; 3] || r.remaining() > 0)?;
     let cold = Arc::make_mut(&mut s.cold);
     // Take the directory to borrow awake and sleeping storage independently.
     let mut sleepers = ::core::mem::take(s.sets.sleeping_directory_mut());
@@ -101,8 +120,11 @@ pub(super) fn decode<P: WorldPos3>(bytes: &[u8], s: &mut State<P>) -> Res {
             let b = bodies
                 .nth(next_offset(r, &mut previous)?)
                 .ok_or(PhysicsError::BinaryMalformed)?;
+            let flags = r.u8()?;
+            check(flags <= 3)?;
             b.motion = MotionLimits {
-                gyro: flag(r)?,
+                gyro: flags & 1 != 0,
+                enhanced_edges: flags & 2 != 0,
                 linear: f32r(r)?,
                 angular: f32r(r)?,
             };
@@ -160,7 +182,42 @@ pub(super) fn decode<P: WorldPos3>(bytes: &[u8], s: &mut State<P>) -> Res {
                 }
             }
         }
-        check(next.is_none() && r.remaining() == 0)
+        check(next.is_none())?;
+        if r.remaining() == 0 {
+            return Ok(());
+        }
+        let mut remaining = r.u64()?;
+        check(remaining > 0)?;
+        let mut next = r.u64()?;
+        let mut index = 0;
+        for c in ::core::iter::once(&mut s.contacts).chain(
+            sleep
+                .iter_mut()
+                .flatten()
+                .map(|slab| &mut Arc::make_mut(slab).contacts),
+        ) {
+            for pair in 0..c.pairs.len() {
+                for patch in c.warm_mut(pair) {
+                    if index == next {
+                        patch.material_a = r.u16()?;
+                        patch.material_b = r.u16()?;
+                        for i in 0..patch.count {
+                            patch.subshape_a[i] = r.u32()?;
+                            patch.subshape_b[i] = r.u32()?;
+                        }
+                        check(patch.has_surface_ids())?;
+                        remaining -= 1;
+                        if remaining == 0 {
+                            return check(r.remaining() == 0);
+                        }
+                        next = r.u64()?;
+                        check(next > index)?;
+                    }
+                    index += 1;
+                }
+            }
+        }
+        Err(PhysicsError::BinaryMalformed)
     })();
     *s.sets.sleeping_directory_mut() = sleepers;
     result

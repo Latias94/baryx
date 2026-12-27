@@ -14,6 +14,10 @@ use narrow::*;
 pub(super) struct Warm {
     pub normal: Vec3,
     pub ids: [u32; 4],
+    pub subshape_a: [u32; 4],
+    pub subshape_b: [u32; 4],
+    pub material_a: u16,
+    pub material_b: u16,
     pub anchors: [[Vec3; 2]; 4],
     pub count: usize,
     pub lambda: [f32; 4],
@@ -33,16 +37,29 @@ impl Warm {
 
     // Populate only live witnesses. The rest of a fresh cache stays zero
     // even if geometry used the tail as scratch during clipping.
+    pub(super) fn has_surface_ids(&self) -> bool {
+        self.material_a != 0
+            || self.material_b != 0
+            || self.subshape_a != [0; 4]
+            || self.subshape_b != [0; 4]
+    }
     fn set_geometry(&mut self, m: &Manifold3d) {
+        [self.material_a, self.material_b] = m.subshape_materials;
         self.count = m.point_count as usize;
         self.normal = m.normal;
         for (i, p) in m.points().iter().enumerate() {
+            self.subshape_a[i] = p.subshape_a;
+            self.subshape_b[i] = p.subshape_b;
             self.ids[i] = p.feature_id.0;
             self.anchors[i] = [p.local_anchor_a, p.local_anchor_b];
         }
     }
 }
 #[derive(Clone, Copy)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Inline warm starts keep the common single-patch pair Copy and allocation-free"
+)]
 enum Storage {
     Inline1(Warm),
     Slab2(usize),
@@ -267,6 +284,7 @@ impl Contacts {
             shapes,
             bodies,
             hit,
+            ..
         } = impact;
         let key = PairKey::new(shapes[0].index, shapes[1].index);
         index.update(&self.pairs, slots);
@@ -603,13 +621,19 @@ impl<P: WorldPos3> World3dCore<P> {
         let c = &self.s.contacts;
         let p = c.live_pairs().find(|p| p.shapes == [a.min(b), a.max(b)])?;
         let w = c.warm(p).get(patch)?;
-        Some(ContactImpulse3d {
+        Some(w.impulse())
+    }
+}
+impl Warm {
+    pub(super) fn impulse(&self) -> ContactImpulse3d {
+        let w = self;
+        ContactImpulse3d {
             normal: w.normal,
             load: w.reported.iter().sum(),
             point_loads: w.reported,
             friction: w.slide,
             rolling: w.roll,
             twist: w.spin,
-        })
+        }
     }
 }

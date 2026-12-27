@@ -121,7 +121,7 @@ pub struct StepProfile3d {
     pub overflow: usize,
     /// Inactive proxy lookups during tight candidate filtering, including static supports.
     pub inactive_touches: usize,
-    /// Loaded patches transferred to a different manifold count before solving.
+    /// Loaded patches transferred across subshapes or to a different manifold count before solving.
     pub warm_transfers: usize,
     /// Deepest detected contact in metres, sampled before integration.
     pub penetration: f32,

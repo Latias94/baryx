@@ -17,6 +17,7 @@ pub(super) struct NarrowBlock {
     pub(super) seams: Vec<(ShapeId, ShapeId, usize, bool)>,
     pub(super) manifolds: Vec<Manifold3d>,
     pub(super) mesh: Vec<Manifold3d>,
+    pub(super) predictions: Vec<[Vec3; 2]>,
     pub(super) mesh_scratch: geom::manifold::MeshContactScratch3d,
     // Slots follow the canonical block keys, regardless of worker assignment.
     pub(super) triangle_cache: Vec<Option<([ShapeId; 2], geom::trimesh::MeshCandidateCache3d)>>,
@@ -62,6 +63,7 @@ impl NarrowBlock {
         start: usize,
         pairs: &mut [Pair],
         transitions: &mut [bool],
+        transfers: &mut usize,
     ) -> bool {
         let mut any_changed = false;
         for (i, (p, m)) in pairs.iter_mut().zip(&self.manifolds).enumerate() {
@@ -84,18 +86,47 @@ impl NarrowBlock {
                         next.roll = w.roll;
                         next.spin = w.spin;
                         next.last_h = w.last_h;
-                        transfer_loads(w, m, &mut next);
+                        transfer_loads(w, m, &mut next, self.prediction(i));
+                        if transferred_seam(w, m, &next) {
+                            *transfers += 1;
+                        }
                     }
                     next.set_geometry(m);
                     *w = next;
                     continue;
                 }
-                w.normal = m.normal;
-                w.anchors = m.points.map(|p| [p.local_anchor_a, p.local_anchor_b]);
+                w.set_geometry(m);
             }
         }
         any_changed
     }
+    // Compute after welding and hook compaction, so slab and inline paths use identical ordinals.
+    pub(super) fn predict_anchors<P: WorldPos3>(&mut self, s: &State<P>, dt: f32) -> Res {
+        self.predictions.clear();
+        if !self.has_mesh {
+            return Ok(());
+        }
+        for &(key, count) in &self.hits {
+            let (x, y) = key.shapes();
+            let (a, b) = (s.by_index(x), s.by_index(y));
+            let mut shift = [Vec3::ZERO; 2];
+            for (side, surface, mover) in [(0, a, b), (1, b, a)] {
+                if matches!(surface.data().shape.baked(), Shape3d::TriMesh(_)) {
+                    let slot = s.slot(surface.owner)?;
+                    let relative = s.state(s.slot(mover.owner)?).lin_vel - s.state(slot).lin_vel;
+                    let q = s.sim(slot).rotation * surface.data().local_transform.q;
+                    shift[side] = q.inv_rotate(relative * dt);
+                }
+            }
+            self.predictions
+                .resize(self.predictions.len() + count, shift);
+        }
+        Ok(())
+    }
+    pub(super) fn prediction(&self, i: usize) -> [Vec3; 2] {
+        self.predictions.get(i).copied().unwrap_or_default()
+    }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn collide<P: WorldPos3>(
         &mut self,
         s: &State<P>,
@@ -104,8 +135,10 @@ impl NarrowBlock {
         suppressed: &[(BodyId, BodyId)],
         filter: &dyn PureParallelContactFilter,
         clock: Option<fn() -> u64>,
+        dt: f32,
     ) -> Res {
         self.hits.clear();
+        self.has_mesh = false;
         self.seams.clear();
         self.has_sensor = false;
         self.has_sleep = false;
@@ -173,6 +206,15 @@ impl NarrowBlock {
             }
             self.tight += 1;
             let start = self.manifolds.len();
+            let options = |flip: bool| {
+                let (mover, target, body) = if flip { (sc, sa, bc) } else { (sa, sc, ba) };
+                ShapeQueryOptions3d {
+                    active_edge_movement_direction: (body.motion.enhanced_edges
+                        && mover.body_type() == BodyType::Dynamic)
+                        .then(|| (s.state(mover).lin_vel - s.state(target).lin_vel) * dt),
+                    ..Default::default()
+                }
+            };
             match (left, right) {
                 (Shape3d::HalfSpace(_), _) | (_, Shape3d::HalfSpace(_)) => {
                     let flip = matches!(left, Shape3d::HalfSpace(_));
@@ -208,46 +250,84 @@ impl NarrowBlock {
                     self.has_mesh = true;
                     let flip = matches!(left, Shape3d::TriMesh(_));
                     let (query, surface) = if flip { (tc, ta) } else { (ta, tc) };
-                    if self.triangle_cache.len() <= slot {
-                        self.triangle_cache.resize_with(BLOCK, || None);
+                    let opts = options(flip);
+                    if opts.active_edge_movement_direction.is_some() {
+                        geom::manifold::collide_surface_3d_with_options(
+                            other,
+                            query,
+                            if flip { left } else { right },
+                            surface,
+                            limit,
+                            opts,
+                            mode,
+                            &mut self.mesh,
+                        );
+                        self.manifolds.extend(
+                            self.mesh
+                                .iter()
+                                .copied()
+                                .map(|m| if flip { m.flip() } else { m }),
+                        );
+                    } else {
+                        if self.triangle_cache.len() <= slot {
+                            self.triangle_cache.resize_with(BLOCK, || None);
+                        }
+                        let ids = [a.id, c.id];
+                        let (saved, cache) = self.triangle_cache[slot]
+                            .get_or_insert_with(|| (ids, Default::default()));
+                        if *saved != ids {
+                            *saved = ids;
+                            *cache = Default::default();
+                        }
+                        geom::manifold::visit_cached_trimesh_3d_with_scratch(
+                            other,
+                            query,
+                            mesh,
+                            surface,
+                            limit,
+                            mode,
+                            cache,
+                            &mut self.mesh_scratch,
+                            |m| self.manifolds.push(if flip { m.flip() } else { m }),
+                        );
                     }
-                    let ids = [a.id, c.id];
-                    let (saved, cache) =
-                        self.triangle_cache[slot].get_or_insert_with(|| (ids, Default::default()));
-                    if *saved != ids {
-                        *saved = ids;
-                        *cache = Default::default();
-                    }
-                    geom::manifold::visit_cached_trimesh_3d_with_scratch(
-                        other,
-                        query,
-                        mesh,
-                        surface,
-                        limit,
-                        mode,
-                        cache,
-                        &mut self.mesh_scratch,
-                        |m| self.manifolds.push(if flip { m.flip() } else { m }),
-                    );
                 }
                 (m @ (Shape3d::HeightField(_) | Shape3d::Voxels(_)), other) => {
                     if let Some(patch) =
-                        flat_grid(m, ta, other, tc, limit, true, mode, &mut self.mesh)
+                        flat_grid(da, ta, other, tc, limit, true, mode, &mut self.mesh)
                     {
                         self.manifolds.push(patch);
                     } else {
-                        geom::collide_surface_3d(other, tc, m, ta, limit, mode, &mut self.mesh);
+                        geom::manifold::collide_surface_3d_with_options(
+                            other,
+                            tc,
+                            m,
+                            ta,
+                            limit,
+                            options(true),
+                            mode,
+                            &mut self.mesh,
+                        );
                         self.manifolds
                             .extend(self.mesh.iter().copied().map(Manifold3d::flip));
                     }
                 }
                 (other, m @ (Shape3d::HeightField(_) | Shape3d::Voxels(_))) => {
                     if let Some(patch) =
-                        flat_grid(m, tc, other, ta, limit, false, mode, &mut self.mesh)
+                        flat_grid(dc, tc, other, ta, limit, false, mode, &mut self.mesh)
                     {
                         self.manifolds.push(patch);
                     } else {
-                        geom::collide_surface_3d(other, ta, m, tc, limit, mode, &mut self.mesh);
+                        geom::manifold::collide_surface_3d_with_options(
+                            other,
+                            ta,
+                            m,
+                            tc,
+                            limit,
+                            options(false),
+                            mode,
+                            &mut self.mesh,
+                        );
                         self.manifolds.extend_from_slice(&self.mesh);
                     }
                 }
@@ -372,7 +452,12 @@ impl NarrowBlock {
                         }
                     }
                 }
-                for m in &self.manifolds[start..] {
+                for m in &mut self.manifolds[start..] {
+                    let p = m.points[0];
+                    m.subshape_materials = [
+                        contact_material(da, p.subshape_a),
+                        contact_material(dc, p.subshape_b),
+                    ];
                     for p in m.points() {
                         self.penetration = max_f32(self.penetration, -p.separation);
                     }
@@ -393,6 +478,7 @@ impl NarrowBlock {
                                 Shape3d::HeightField(_)
                                     | Shape3d::Voxels(_)
                                     | Shape3d::TriMesh(_)
+                                    | Shape3d::ConvexHull(_)
                                     | Shape3d::Box(_)
                             )
                         {
@@ -549,7 +635,7 @@ pub(super) fn extruded_faces(
 // stable witnesses. Interior diagonals must not perturb the paired normal rows.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn flat_grid(
-    surface: &Shape3d,
+    desc: &ShapeDesc3d,
     tf: Transform3,
     other: &Shape3d,
     t: Transform3,
@@ -561,6 +647,7 @@ pub(super) fn flat_grid(
     if tf.q != Quat::IDENTITY || t.q != Quat::IDENTITY {
         return None;
     }
+    let surface = desc.shape.baked();
     let center = t.p - tf.p;
     let (bounds, h, cap) = match (surface, other) {
         (Shape3d::HeightField(grid), Shape3d::Box(b)) if grid.is_planar_rectangle() => {
@@ -630,7 +717,11 @@ pub(super) fn flat_grid(
         // A flush rim requires the full surface SAT. Preserve the four stable
         // support corners only after the general path confirms the plane.
         geom::collide_surface_3d(other, t, surface, tf, limit, mode, scratch);
-        if scratch.is_empty() || scratch.iter().any(|m| m.normal.dot(-n) < 0.99999) {
+        if scratch.is_empty()
+            || scratch
+                .iter()
+                .any(|m| m.normal.dot(-n) < weld::FACE_ALIGN_COS)
+        {
             return None;
         }
     }
@@ -650,11 +741,11 @@ pub(super) fn flat_grid(
             )
         };
         let a = Vec3::new(center.x + corner.x, bounds.min.y, center.z + corner.z);
-        let (index, material) = match surface {
+        let index = match surface {
             Shape3d::HeightField(grid) => {
                 let x = ((a.x / grid.scale().x) as u32).min(grid.cols() - 2);
                 let z = ((a.z / grid.scale().z) as u32).min(grid.rows() - 2);
-                (z * (grid.cols() - 1) + x, grid.cell_material(x, z))
+                z * (grid.cols() - 1) + x
             }
             Shape3d::Voxels(grid) => {
                 let [nx, ny, nz] = grid.dims();
@@ -662,7 +753,7 @@ pub(super) fn flat_grid(
                 let x = ((a.x / size.x) as u32).min(nx - 1);
                 let y = ((a.y / size.y) as u32).min(ny - 1);
                 let z = ((a.z / size.z) as u32).min(nz - 1);
-                ((z * ny + y) * nx + x, grid.cell_material(x, y, z))
+                (z * ny + y) * nx + x
             }
             _ => return None,
         };
@@ -671,6 +762,7 @@ pub(super) fn flat_grid(
         } else {
             p.subshape_b = index;
         }
+        let material = contact_material(desc, index);
         let id = &mut m.subshape_materials[usize::from(!first)];
         if i != 0 && *id != material {
             return None;
@@ -748,7 +840,14 @@ pub(super) fn aligned_faces(
 // Match persistent topological feature IDs first (Box2D v3 / Box3D contract so sliding and
 // rolling contacts keep warm-start loads past 5 mm/tick), then fall back to local witness
 // proximity only for unmatched points under an unchanged normal.
-pub(super) fn transfer_loads(old: &Warm, m: &Manifold3d, new: &mut Warm) {
+pub(super) fn transferred_seam(old: &Warm, m: &Manifold3d, new: &Warm) -> bool {
+    m.points().iter().enumerate().any(|(i, p)| {
+        new.lambda[i] > 0.
+            && !(0..old.count)
+                .any(|j| [old.subshape_a[j], old.subshape_b[j]] == [p.subshape_a, p.subshape_b])
+    })
+}
+pub(super) fn transfer_loads(old: &Warm, m: &Manifold3d, new: &mut Warm, shift: [Vec3; 2]) {
     if old.count == 4 && m.point_count == 4 && old.ids == m.points.map(|p| p.feature_id.0) {
         new.lambda = old.lambda;
         return;
@@ -778,6 +877,17 @@ pub(super) fn transfer_loads(old: &Warm, m: &Manifold3d, new: &mut Warm) {
                 (*x - p.local_anchor_a).length_squared(),
                 (*y - p.local_anchor_b).length_squared(),
             );
+            let dist = if old.subshape_a[j] != p.subshape_a || old.subshape_b[j] != p.subshape_b {
+                min_f32(
+                    dist,
+                    max_f32(
+                        (*x + shift[0] - p.local_anchor_a).length_squared(),
+                        (*y + shift[1] - p.local_anchor_b).length_squared(),
+                    ),
+                )
+            } else {
+                dist
+            };
             if used & (1 << j) == 0 && dist < best {
                 best = dist;
                 index = Some(j)
@@ -800,6 +910,7 @@ pub(super) struct Seam {
     pub(super) hit: ShapeCastHit3d,
     pub(super) material: u16,
     pub(super) layer: CollisionFilter,
+    pub(super) tf: Transform3,
 }
 // Gather in the moving body's frame across all parallel blocks. A rim may
 // only be suppressed by a different compatible instance at the same plane.
@@ -810,6 +921,7 @@ pub(super) fn weld<P: WorldPos3>(
     blocks: &mut [NarrowBlock],
     entries: &mut Vec<SeamEntry>,
     items: &mut Vec<Seam>,
+    dt: f32,
 ) -> Res<bool> {
     entries.clear();
     for (block, b) in blocks.iter().enumerate() {
@@ -827,7 +939,8 @@ pub(super) fn weld<P: WorldPos3>(
         let mover = group[0].0;
         let query = s.shape(mover)?;
         let a = query.data();
-        let body = s.sim(s.slot(query.owner)?);
+        let mover_slot = s.slot(query.owner)?;
+        let body = s.sim(mover_slot);
         let ta = pose(body, body.position, a);
         let radius = match a.shape.baked() {
             Shape3d::Sphere(ball) => ball.radius,
@@ -835,6 +948,13 @@ pub(super) fn weld<P: WorldPos3>(
                 let bounds = a.shape.compute_aabb(ta);
                 (bounds.max - bounds.min).length() * 0.5
             }
+        };
+        let welder = ContactWelder {
+            radius,
+            movement: body
+                .motion
+                .enhanced_edges
+                .then(|| s.state(mover_slot).lin_vel * dt),
         };
         items.clear();
         for &(_, target, block_u32, index_u32, flip) in group {
@@ -849,68 +969,30 @@ pub(super) fn weld<P: WorldPos3>(
                 let Some(mut hit) = ShapeCastHit3d::from_manifold(&m, point, ta, tb, 0) else {
                     continue;
                 };
-                let local = tb.q.inv_rotate(hit.contact_normal);
-                let (n, material) = match d.shape.baked() {
-                    Shape3d::TriMesh(mesh) => {
-                        let p = m.points[point].local_anchor_b;
-                        let pad = Vec3::splat(0.0001);
-                        let mut best = None;
-                        mesh.bvh().query_aabb_with(
-                            Aabb3::new(p - pad, p + pad),
-                            CollisionFilter::ALL,
-                            s.config.simd_mode,
-                            |i| {
-                                let k = i as usize;
-                                let n = mesh.normals()[k];
-                                let a = mesh.vertices()[mesh.indices()[k][0] as usize];
-                                let dist = n.dot(p - a).abs();
-                                if dist <= 0.0001 && best.is_none_or(|old| (dist, k) < old) {
-                                    best = Some((dist, k));
-                                }
-                            },
+                let p = m.points[point];
+                hit.target_id = target.raw();
+                hit.subshape = match d.shape.baked() {
+                    Shape3d::HeightField(g) => {
+                        // Keep the generating cell at a grid boundary, even when its neighbor is a hole.
+                        let cell = p.subshape_b;
+                        let x = cell % (g.cols() - 1);
+                        let z = cell / (g.cols() - 1);
+                        let side = u8::from(
+                            p.local_anchor_b.x / g.scale().x - x as f32
+                                > p.local_anchor_b.z / g.scale().z - z as f32,
                         );
-                        let Some((_, k)) = best else {
+                        let Some(id) = g.subshape_id(x, z, side) else {
                             continue;
                         };
-                        (mesh.normals()[k], m.subshape_materials[1])
+                        id
                     }
-                    Shape3d::Voxels(grid) => {
-                        let Some(surface) = grid.surface_at(m.points[point].local_anchor_b, local)
-                        else {
-                            continue;
-                        };
-                        surface
-                    }
-                    Shape3d::HeightField(grid) => {
-                        let p = m.points[point].local_anchor_b;
-                        let scale = grid.scale();
-                        let x = ((p.x / scale.x) as u32).min(grid.cols() - 2);
-                        let z = ((p.z / scale.z) as u32).min(grid.rows() - 2);
-                        let side = u8::from(p.x / scale.x - x as f32 > p.z / scale.z - z as f32);
-                        let Some([a, b, c]) = grid.triangle(x, z, side) else {
-                            continue;
-                        };
-                        (
-                            (b - a).cross(c - a).normalize_or_zero(),
-                            grid.cell_material(x, z),
-                        )
-                    }
-                    Shape3d::Box(_) => {
-                        let v = local.abs();
-                        (
-                            if v.x >= v.y && v.x >= v.z {
-                                Vec3::X
-                            } else if v.y >= v.z {
-                                Vec3::Y
-                            } else {
-                                Vec3::Z
-                            },
-                            0,
-                        )
-                    }
-                    _ => continue,
+                    Shape3d::Voxels(_) => p.subshape_b.saturating_mul(12),
+                    _ => p.subshape_b,
                 };
-                hit.surface_normal = tb.q.rotate(if n.dot(local) < 0. { -n } else { n });
+                if !ContactWelder::recover(&mut hit, &d.shape, tb) {
+                    continue;
+                }
+                let material = subshape_material(d, hit.subshape);
                 items.push(Seam {
                     target,
                     block,
@@ -918,6 +1000,7 @@ pub(super) fn weld<P: WorldPos3>(
                     hit,
                     material,
                     layer: d.filter,
+                    tf: tb,
                     point,
                 });
             }
@@ -925,18 +1008,17 @@ pub(super) fn weld<P: WorldPos3>(
         // `group` is sorted by `(block, index)` and points were pushed in reverse
         // index order, so `items` is already ordered by `(block, index, Reverse(point))`.
         for e in items.iter() {
-            if e.hit.contact_normal.dot(e.hit.surface_normal) < 0.99999
-                && items.iter().any(|f| {
-                    f.target != e.target
-                        && f.hit.contact_normal.dot(f.hit.surface_normal) >= 0.99999
-                        && InternalEdgeRemovingCollector3d::hides(
-                            f.hit,
-                            e.hit,
-                            radius,
-                            f.material == e.material && f.layer == e.layer,
-                        )
-                })
-            {
+            if items.iter().any(|f| {
+                f.target != e.target
+                    && f.material == e.material
+                    && f.layer == e.layer
+                    && welder.hides(
+                        f.hit,
+                        e.hit,
+                        (&s.by_index(f.target.index).data().shape, f.tf),
+                        (&s.by_index(e.target.index).data().shape, e.tf),
+                    )
+            }) {
                 let m = &mut blocks[e.block].manifolds[e.index];
                 m.points
                     .copy_within(e.point + 1..m.point_count as usize, e.point);

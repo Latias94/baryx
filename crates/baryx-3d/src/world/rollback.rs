@@ -718,7 +718,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 h.push_u32(b.iters);
                 if b.motion != MotionLimits::default() {
                     h.push_u32(u32::MAX);
-                    h.push_u32(u32::from(b.motion.gyro));
+                    h.push_u32(
+                        u32::from(b.motion.gyro) | (u32::from(b.motion.enhanced_edges) << 1),
+                    );
                     h.push_f32(b.motion.linear)?;
                     h.push_f32(b.motion.angular)?;
                 }
@@ -849,6 +851,14 @@ fn constraints(h: &mut CanonicalHasher, contacts: &Contacts, links: &[Link]) -> 
             }
             for v in w.lambda {
                 h.push_f32(v)?;
+            }
+            if w.has_surface_ids() {
+                h.push_u32(u32::from_le_bytes(*b"SUR3"));
+                h.push_u32(u32::from(w.material_a) | (u32::from(w.material_b) << 16));
+                for i in 0..w.count {
+                    h.push_u32(w.subshape_a[i]);
+                    h.push_u32(w.subshape_b[i]);
+                }
             }
             if w.has_bounce_report() {
                 h.push_u32(u32::MAX);

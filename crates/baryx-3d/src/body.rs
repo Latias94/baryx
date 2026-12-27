@@ -29,6 +29,8 @@ pub struct BodyDesc3d<P = Vec3> {
     pub gravity_scale: f32,
     /// Include torque-free gyroscopic motion of dynamic bodies (default: true).
     pub apply_gyroscopic_force: bool,
+    /// Use predicted travel to remove hidden contact edges on dynamic bodies.
+    pub enhanced_internal_edge_removal: bool,
     /// Additional linear speed cap in metres per second.
     pub max_linear_velocity: f32,
     /// Additional angular speed cap in radians per second.
@@ -60,6 +62,7 @@ impl<P: Default> Default for BodyDesc3d<P> {
             angular_damping: 0.0,
             gravity_scale: 1.0,
             apply_gyroscopic_force: true,
+            enhanced_internal_edge_removal: false,
             max_linear_velocity: f32::MAX,
             max_angular_velocity: f32::MAX,
             enable_sleep: true,
@@ -109,6 +112,8 @@ impl<P: Default> BodyDesc3d<P> {
 pub struct ShapeDesc3d {
     /// Validated collision shape geometry.
     pub shape: Shape3d,
+    /// Fallback material key when a primitive has no nonzero material.
+    pub material_id: u16,
     /// Shape offset in body-local coordinates.
     pub local_transform: Transform3,
     /// Twist resistance in metres.
@@ -144,6 +149,7 @@ impl ShapeDesc3d {
     pub fn new(shape: Shape3d) -> Self {
         Self {
             shape,
+            material_id: 0,
             local_transform: Transform3::default(),
             twist_resistance: 0.0,
             density: 1.0,
@@ -342,6 +348,7 @@ pub(crate) struct BodySim3d<P> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MotionLimits {
     pub gyro: bool,
+    pub enhanced_edges: bool,
     pub linear: f32,
     pub angular: f32,
 }
@@ -349,6 +356,7 @@ impl Default for MotionLimits {
     fn default() -> Self {
         Self {
             gyro: true,
+            enhanced_edges: false,
             linear: f32::MAX,
             angular: f32::MAX,
         }

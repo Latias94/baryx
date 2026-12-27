@@ -220,7 +220,7 @@ impl Patches<'_> {
             if let Err(i) = self.passage.links.binary_search(&key) {
                 if self
                     .passage
-                    .behind(b.shape, b.pose, hooks::center(&a.desc.shape, a.pose))
+                    .behind(b.shape, b.pose, &a.desc.shape, a.pose, self.cfg.linear_slop)
                 {
                     if geom::overlap_shape_3d(
                         &a.desc.shape,
@@ -268,45 +268,25 @@ impl Patches<'_> {
             .points()
             .iter()
             .fold(f32::INFINITY, |v, p| min_f32(v, p.separation));
-        let effective = |slot: Instance<'_>, id: u16| {
-            materials::lookup(self.materials, id)
-                .unwrap_or_else(|| PhysicsMaterial3d::shape(slot.desc))
-        };
-        let ma = effective(a, m.subshape_materials[0]);
-        let mb = effective(b, m.subshape_materials[1]);
-        let (friction, restitution) = hooks::combine_material_coeffs(
-            ma,
-            sqrt_f32(ma.friction),
-            mb,
-            sqrt_f32(mb.friction),
-            self.policy.combiners,
-        )?;
-        let mut edit = SolverContact3d {
+        let mut edit = SolverContact3d::from_descriptors(
             shapes,
             bodies,
-            articulation_links: [a.link, b.link],
-            normal: m.normal,
-            separation: gap,
-            enabled: true,
-            latch_state: self.passage.get(shapes),
-            friction,
-            restitution,
-            tangent_velocity: a.desc.tangent_speed - b.desc.tangent_speed,
-            rolling_resistance: max_f32(ma.rolling_resistance, mb.rolling_resistance),
-            twist_resistance: max_f32(ma.twist_resistance, mb.twist_resistance),
-            subshapes: m.points.map(|p| [p.subshape_a, p.subshape_b]),
-            surface_motion: SurfaceMotion3d::default(),
-            reference_offset_f64: None,
-            mass_scale: ContactMassScale3d::default(),
-            disabled_points: 0,
-            point_count: m.point_count,
-            subshape_materials: m.subshape_materials,
-            mode: ContactResponseMode::Solve,
-        };
+            [a.desc, b.desc],
+            [sqrt_f32(a.desc.friction), sqrt_f32(b.desc.friction)],
+            m.normal,
+            gap,
+            [
+                contact_material(a.desc, m.points[0].subshape_a),
+                contact_material(b.desc, m.points[0].subshape_b),
+            ],
+            self.materials,
+            self.policy.combiners,
+        )?;
+        edit.geometry(&m, self.origin);
+        edit.articulation_links = [a.link, b.link];
+        edit.latch_state = self.passage.get(shapes);
         if let Some(h) = self.policy.hooks {
             edit = self.edits.apply_link(h, edit, sub as usize)?;
-            // Reuse the hook decision, but project spin on this substep's normal.
-            edit.normal = m.normal;
             self.passage.set(shapes, edit.latch_state);
         } else {
             edit.validate()?;
@@ -314,7 +294,7 @@ impl Patches<'_> {
         if !edit.solves() {
             return Ok(());
         }
-        let conveyor = solver::conveyor_axis(m.normal) * edit.tangent_velocity;
+        let conveyor = solver::conveyor_axis(edit.normal) * edit.tangent_velocity;
         self.rows
             .try_reserve(m.points().len())
             .map_err(|_| PhysicsError::CapacityExceeded)?;
@@ -326,9 +306,11 @@ impl Patches<'_> {
             let conveyor = (conveyor + velocity).flush_subnormal();
             finite(conveyor.is_finite())?;
             self.rows.push(Row {
+                point_index: index,
+                extra_load: 0.,
                 cache: Impulse {
                     key: Key(shapes, sub, p.feature_id),
-                    n: -m.normal,
+                    n: -edit.normal,
                     lambda: 0.,
                     tangent: Vec3::ZERO,
                     angular: Vec3::ZERO,
@@ -339,7 +321,7 @@ impl Patches<'_> {
                     b.at(p.point, edit.mass_scale, 1),
                 ],
                 scale: edit.mass_scale,
-                gap: p.separation,
+                gap: edit.separations[index],
                 target: 0.,
                 incoming: 0.,
                 propagate_lambda: 0.,
@@ -1039,6 +1021,14 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
                 let link_id = ArticulationLinkId(e.id, c.link);
                 let link_body = e.id.body();
+                let mut edits = ::core::mem::take(
+                    &mut self
+                        .s
+                        .trees
+                        .bounds
+                        .get_or_insert_with(Default::default)
+                        .edits,
+                );
                 inactive_snap.query_aabb_with(swept, c.desc.filter, mode, |sh_idx| {
                     if error.is_some() {
                         return;
@@ -1089,67 +1079,83 @@ impl<P: WorldPos3> World3dCore<P> {
                     // If hooks are active, defer waking to `tree_rows` + `wake_tree_contacts`
                     // when shapes already overlap, or skip if hooks reject swept contact.
                     if let Some(h) = hooks {
-                        let (friction, restitution) = match hooks::combine_material_coeffs_ordered(
-                            c.id,
-                            &c.desc,
-                            sqrt_f32(c.desc.friction),
-                            other.id,
+                        let link_first = c.id < other.id;
+                        let descriptors = if link_first {
+                            [&c.desc, other.data()]
+                        } else {
+                            [other.data(), &c.desc]
+                        };
+                        let tf = query::relative_instance(
+                            self.s.sim(slot),
                             other.data(),
-                            other.sqrt_friction,
+                            e.origin.to_dvec3(),
+                        );
+                        let mut sample = None;
+                        geom::visit_pivot_hits_3d(
+                            &c.desc.shape,
+                            pose,
+                            d,
+                            spin,
+                            pose.p - link_pose.p,
+                            &other.data().shape,
+                            tf,
+                            Vec3::ZERO,
+                            Vec3::ZERO,
+                            1.,
+                            mode,
+                            |hit| {
+                                if sample.as_ref().is_none_or(|previous| {
+                                    geom::cmp_cast_hit_3d(&hit, previous).is_lt()
+                                }) {
+                                    sample = Some(hit);
+                                }
+                            },
+                        );
+                        let Some(hit) = sample else {
+                            return;
+                        };
+                        let sweep_n = -hit.contact_normal;
+                        let result = SolverContact3d::from_descriptors(
+                            [sa, sb],
+                            [ba, bb],
+                            descriptors,
+                            descriptors.map(|d| sqrt_f32(d.friction)),
+                            if link_first { sweep_n } else { -sweep_n },
+                            hit.separation,
+                            descriptors.map(|d| d.material_id),
+                            &self.s.materials,
                             self.combiners,
-                        ) {
-                            Ok(pair) => pair,
+                        )
+                        .and_then(|mut edit| {
+                            edit.positions[0] = e.origin.to_dvec3().offset(
+                                hit.witness_query + (hit.witness_target - hit.witness_query) * 0.5,
+                            );
+                            edit.articulation_links = if link_first {
+                                [Some(link_id), None]
+                            } else {
+                                [None, Some(link_id)]
+                            };
+                            edit.latch_state = self.s.passage.get([sa, sb]);
+                            edits.apply_link(h, edit, 0)
+                        });
+                        let edit = match result {
+                            Ok(e) => e,
                             Err(err) => {
                                 error = Some(err);
                                 return;
                             }
                         };
-                        let link_first = c.id < other.id;
-                        let mut sweep_n = d.normalize_or_zero();
-                        if sweep_n == Vec3::ZERO {
-                            sweep_n = Vec3::Y;
-                        }
-                        let mut edit = SolverContact3d {
-                            shapes: [sa, sb],
-                            bodies: [ba, bb],
-                            articulation_links: if link_first {
-                                [Some(link_id), None]
-                            } else {
-                                [None, Some(link_id)]
-                            },
-                            normal: if link_first { sweep_n } else { -sweep_n },
-                            separation: 0.,
-                            enabled: true,
-                            latch_state: self.s.passage.get([sa, sb]),
-                            friction,
-                            restitution,
-                            tangent_velocity: if link_first {
-                                c.desc.tangent_speed - other.data().tangent_speed
-                            } else {
-                                other.data().tangent_speed - c.desc.tangent_speed
-                            },
-                            rolling_resistance: 0.,
-                            twist_resistance: 0.,
-                            subshapes: [[0; 2]; 4],
-                            surface_motion: SurfaceMotion3d::default(),
-                            reference_offset_f64: None,
-                            mass_scale: ContactMassScale3d::default(),
-                            disabled_points: 0,
-                            point_count: 1,
-                            subshape_materials: [0; 2],
-                            mode: ContactResponseMode::Solve,
-                        };
-                        h.modify_solver_contacts(&mut edit);
-                        if let Err(err) = edit.validate() {
-                            error = Some(err);
-                            return;
-                        }
                         if !edit.solves() {
                             return;
                         }
                     }
                     self.broad.wakes.bodies.push(other.owner);
                 });
+                self.s
+                    .trees
+                    .bounds
+                    .get_or_insert_with(Default::default)
+                    .edits = edits;
                 if let Some(err) = error {
                     return Err(err);
                 }

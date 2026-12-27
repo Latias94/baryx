@@ -12,23 +12,6 @@ pub(super) struct MaterialCombiners {
     pub restitution: Option<MaterialCombiner3d>,
 }
 
-pub(super) fn combine_material_coeffs_ordered(
-    id_a: ShapeId,
-    a: &ShapeDesc3d,
-    sqrt_fa: f32,
-    id_b: ShapeId,
-    b: &ShapeDesc3d,
-    sqrt_fb: f32,
-    combiners: MaterialCombiners,
-) -> Res<(f32, f32)> {
-    let (a, b) = (PhysicsMaterial3d::shape(a), PhysicsMaterial3d::shape(b));
-    if id_a <= id_b {
-        combine_material_coeffs(a, sqrt_fa, b, sqrt_fb, combiners)
-    } else {
-        combine_material_coeffs(b, sqrt_fb, a, sqrt_fa, combiners)
-    }
-}
-
 pub(super) fn combine_material_coeffs(
     a: PhysicsMaterial3d,
     sqrt_fa: f32,
@@ -163,7 +146,21 @@ pub enum ContactResponseMode {
     /// Suppress the contact.
     Ignore,
 }
-/// Solver material overrides for one contact patch. Geometry is read-only to the solver.
+/// Canonical identity of a solved contact patch.
+#[derive(Clone, Copy, Debug)]
+pub struct ContactContext3d {
+    /// First shape and owner.
+    pub a: (ShapeId, BodyId),
+    /// Second shape and owner.
+    pub b: (ShapeId, BodyId),
+    /// Normal from A to B.
+    pub normal: Vec3,
+    /// Patch ordinal for contact_impulse.
+    pub patch: usize,
+    /// True for a continuous impact outside the discrete table.
+    pub continuous: bool,
+}
+/// Editable geometry and response for one patch. Point identities and positions are read-only.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct SolverContact3d {
@@ -180,7 +177,13 @@ pub struct SolverContact3d {
     pub articulation_links: [Option<ArticulationLinkId>; 2],
     /// Direction from the first instance to the second.
     pub normal: Vec3,
-    /// Deepest signed gap.
+    /// Original world-space midpoints, valid up to point_count.
+    pub positions: [DVec3; 4],
+    /// Editable signed gaps, in metres. Negative denotes penetration.
+    pub separations: [f32; 4],
+    normal_edited: bool,
+    gap_edits: u8,
+    /// Deepest signed gap. Changing it shifts all unedited point gaps.
     pub separation: f32,
     /// Nonnegative Coulomb coefficient.
     pub friction: f32,
@@ -245,39 +248,54 @@ impl SolverContact3d {
     pub fn contact_id(&self) -> [ShapeId; 2] {
         self.shapes
     }
-    pub(super) fn new(
+    pub(super) fn from_slots(
         a: &ShapeSlot3d,
         b: &ShapeSlot3d,
         normal: Vec3,
         separation: f32,
+        ids: [u16; 2],
+        table: &[(u16, PhysicsMaterial3d)],
         combiners: MaterialCombiners,
     ) -> Res<Self> {
-        Self::with_materials(a, b, normal, separation, combiners, [None; 2])
+        Self::from_descriptors(
+            [a.id, b.id],
+            [a.owner, b.owner],
+            [a.data(), b.data()],
+            [a.sqrt_friction, b.sqrt_friction],
+            normal,
+            separation,
+            ids,
+            table,
+            combiners,
+        )
     }
-    pub(super) fn with_materials(
-        a: &ShapeSlot3d,
-        b: &ShapeSlot3d,
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_descriptors(
+        shapes: [ShapeId; 2],
+        bodies: [BodyId; 2],
+        [x, y]: [&ShapeDesc3d; 2],
+        roots: [f32; 2],
         normal: Vec3,
         separation: f32,
+        ids: [u16; 2],
+        table: &[(u16, PhysicsMaterial3d)],
         combiners: MaterialCombiners,
-        materials: [Option<PhysicsMaterial3d>; 2],
     ) -> Res<Self> {
-        let (x, y) = (a.data(), b.data());
-        let effective = |slot: &ShapeSlot3d, m: Option<PhysicsMaterial3d>| match m {
+        let effective = |d: &ShapeDesc3d, i: usize| match materials::lookup(table, ids[i]) {
             Some(m) => (m, sqrt_f32(m.friction)),
-            None => (PhysicsMaterial3d::shape(slot.data()), slot.sqrt_friction),
+            None => (PhysicsMaterial3d::shape(d), roots[i]),
         };
-        let (ma, fa) = effective(a, materials[0]);
-        let (mb, fb) = effective(b, materials[1]);
-        let (friction, restitution) = if a.id <= b.id {
-            combine_material_coeffs(ma, fa, mb, fb, combiners)?
-        } else {
-            combine_material_coeffs(mb, fb, ma, fa, combiners)?
-        };
+        let (ma, fa) = effective(x, 0);
+        let (mb, fb) = effective(y, 1);
+        let (friction, restitution) = combine_material_coeffs(ma, fa, mb, fb, combiners)?;
         Ok(Self {
             latch_state: 0,
-            shapes: [a.id, b.id],
-            bodies: [a.owner, b.owner],
+            shapes,
+            bodies,
+            positions: [DVec3::ZERO; 4],
+            separations: [separation; 4],
+            normal_edited: false,
+            gap_edits: 0,
             #[cfg(feature = "articulation")]
             articulation_links: [None; 2],
             normal,
@@ -294,9 +312,42 @@ impl SolverContact3d {
             mass_scale: ContactMassScale3d::default(),
             disabled_points: 0,
             point_count: 1,
-            subshape_materials: [0; 2],
+            subshape_materials: ids,
             mode: ContactResponseMode::Solve,
         })
+    }
+    pub(super) fn geometry(&mut self, m: &Manifold3d, origin: DVec3) {
+        self.point_count = m.point_count;
+        self.subshapes = m.points.map(|p| [p.subshape_a, p.subshape_b]);
+        for (i, p) in m.points().iter().enumerate() {
+            self.positions[i] = origin.offset(p.point);
+            self.separations[i] = p.separation;
+        }
+    }
+    pub(super) fn geometry_edited(&self) -> bool {
+        self.normal_edited || self.gap_edits != 0
+    }
+    fn finish_geometry(&mut self, original: &Self) -> Res {
+        self.positions = original.positions;
+        self.normal_edited = self.normal != original.normal;
+        finite(self.normal.is_finite() && self.separation.is_finite())?;
+        if self.normal_edited {
+            self.normal = self.normal.normalize_or_zero();
+            check(self.normal != Vec3::ZERO && self.normal.is_finite())?;
+        }
+        let shift = self.separation - original.separation;
+        self.separation = f32::INFINITY;
+        for i in 0..self.point_count as usize {
+            if self.separations[i] == original.separations[i] {
+                self.separations[i] += shift;
+            }
+            finite(self.separations[i].is_finite())?;
+            if self.separations[i] != original.separations[i] {
+                self.gap_edits |= 1 << i;
+            }
+            self.separation = min_f32(self.separation, self.separations[i]);
+        }
+        Ok(())
     }
     pub(super) fn validate(&self) -> Res {
         let mut scales = self
@@ -332,10 +383,15 @@ impl SolverContact3d {
 pub trait PhysicsHooks3d {
     /// Override material response or disable this solver contact for one tick.
     fn modify_solver_contacts(&self, contact: &mut SolverContact3d);
+    /// Serial geometry and response edits after the initial modification.
+    fn ordered_pre_solve(&self, _contact: &mut SolverContact3d) {}
+    /// Final impulses in canonical shape and patch order after a successful step.
+    fn on_contact_solved(&self, _pair: ContactContext3d, _impulse: ContactImpulse3d) {}
     /// Ordered pre-solve notification after material validation, including disabled patches.
     fn pre_solve(&self, _contact: &SolverContact3d) {}
 }
-/// One-way solid side in shape-local coordinates.
+/// One-way solid side in shape-local coordinates. The blocking support plane
+/// tolerates twice the solver's linear slop to keep compressed contacts supported.
 #[derive(Clone, Copy, Debug)]
 pub struct OneWaySurface3d {
     /// Nonzero outward direction, normalized at registration.
@@ -343,7 +399,9 @@ pub struct OneWaySurface3d {
 }
 #[derive(Default)]
 pub(super) struct Passage {
-    pub surfaces: Vec<(ShapeId, BodyId, Vec3)>,
+    // The fourth field is derived once at registration and binary restore. Replacing
+    // geometry detaches the surface. Local offsets remain valid across rigid motion.
+    pub surfaces: Vec<(ShapeId, BodyId, Vec3, f32)>,
     // A latch spans the whole compound, including transitions across triangles.
     pub(super) active: Vec<(ShapeId, BodyId, ShapeId)>,
     pub(super) requests: Vec<(ShapeId, BodyId, ShapeId)>,
@@ -363,7 +421,7 @@ impl Passage {
         extra
             + self.latches.len() * size_of::<([ShapeId; 2], u64)>()
             + (self.active.len() + self.requests.len()) * size_of::<(ShapeId, BodyId, ShapeId)>()
-            + self.surfaces.len() * size_of::<(ShapeId, BodyId, Vec3)>()
+            + self.surfaces.len() * size_of::<(ShapeId, BodyId, Vec3, f32)>()
     }
     pub fn remove_body(&mut self, id: BodyId) {
         self.active.retain(|x| x.1 != id);
@@ -393,7 +451,7 @@ impl Passage {
             }
         }
         h.push_u64(self.surfaces.len() as u64);
-        for &(id, b, n) in &self.surfaces {
+        for &(id, b, n, _) in &self.surfaces {
             h.push_u64(id.raw());
             h.push_u64(b.raw());
             h.push_vec3(n)?;
@@ -440,10 +498,25 @@ impl Passage {
             .binary_search_by_key(&(id, b), |x| (x.0, x.1))
             .is_ok()
     }
-    pub fn behind(&self, id: ShapeId, tf: Transform3, p: Vec3) -> bool {
-        self.surfaces
-            .iter()
-            .any(|&(s, _, n)| s == id && tf.q.rotate(n).dot(p - tf.p) < 0.)
+    pub fn behind(
+        &self,
+        id: ShapeId,
+        tf: Transform3,
+        mover: &Shape3d,
+        tm: Transform3,
+        slop: f32,
+    ) -> bool {
+        self.surfaces.iter().any(|&(s, _, local, floor)| {
+            if s != id {
+                return false;
+            }
+            let n = tf.q.rotate(local);
+
+            let bottom = n.dot(tm.p - tf.p) - support_height(mover, tm.q.inv_rotate(-n));
+            // A resting contact may already be compressed by the speculative solver.
+            let tolerance = 2. * slop + 8. * f32::EPSILON * (1. + floor.abs() + bottom.abs());
+            bottom < floor - tolerance
+        })
     }
     pub(super) fn latch(&mut self, id: ShapeId, b: BodyId, child: ShapeId) {
         if let Err(i) = self.active.binary_search(&(id, b, child)) {
@@ -466,9 +539,65 @@ impl Passage {
         }
     }
 }
-/// Classify the instance geometry, including intrinsic offsets, in a shared frame.
-pub(super) fn center(shape: &Shape3d, t: Transform3) -> Vec3 {
-    shape.compute_aabb(t).center()
+/// Support distance in shape space, including each core's spherical margin.
+pub(super) fn support_height(shape: &Shape3d, n: Vec3) -> f32 {
+    use geom::ConvexSupport3d;
+    let core: &dyn ConvexSupport3d = match shape.baked() {
+        Shape3d::Box(x) => x,
+        Shape3d::Sphere(x) => x,
+        Shape3d::Capsule(x) => x,
+        Shape3d::TaperedCapsule(x) => x,
+        Shape3d::Cylinder(x) => x,
+        Shape3d::TaperedCylinder(x) => x,
+        Shape3d::ConvexHull(x) => x.as_ref(),
+        Shape3d::HalfSpace(p) => return p.normal.dot(n) * p.offset,
+        Shape3d::TriMesh(m) => {
+            return m
+                .indices()
+                .iter()
+                .flatten()
+                .fold(f32::NEG_INFINITY, |h, &i| {
+                    max_f32(h, m.vertices()[i as usize].dot(n))
+                });
+        }
+        Shape3d::HeightField(grid) => {
+            let mut high = f32::NEG_INFINITY;
+            for z in 0..grid.rows() - 1 {
+                for x in 0..grid.cols() - 1 {
+                    for t in 0..2 {
+                        if let Some(vertices) = grid.triangle(x, z, t) {
+                            for p in vertices {
+                                high = max_f32(high, n.dot(p));
+                            }
+                        }
+                    }
+                }
+            }
+            return high;
+        }
+        Shape3d::Voxels(grid) => {
+            let [nx, ny, nz] = grid.dims();
+            let size = grid.voxel_size();
+            let corner = Vec3::ZERO.max(n).dot(size);
+            let mut high = f32::NEG_INFINITY;
+            for z in 0..nz {
+                for y in 0..ny {
+                    for x in 0..nx {
+                        if grid.is_solid(x, y, z) {
+                            high = max_f32(
+                                high,
+                                n.dot(product(Vec3::new(x as f32, y as f32, z as f32), size))
+                                    + corner,
+                            );
+                        }
+                    }
+                }
+            }
+            return high;
+        }
+        _ => return 0.,
+    };
+    core.support(n).dot(n) + core.radius()
 }
 impl<P: WorldPos3> State<P> {
     fn overlaps(&self, x: ShapeId, y: ShapeId) -> Res<bool> {
@@ -552,7 +681,8 @@ impl<P: WorldPos3> World3dCore<P> {
         self.proxy(id, true)?;
         self.s.passage.detach(id, b);
         if let Some(n) = n {
-            self.s.passage.surfaces.push((id, b, n));
+            let plane = support_height(&self.s.shape(id)?.data().shape, n);
+            self.s.passage.surfaces.push((id, b, n, plane));
             self.s.passage.surfaces.sort_unstable_by_key(|x| x.0);
         }
         Ok(())
@@ -616,8 +746,54 @@ impl<P: WorldPos3> World3dCore<P> {
 pub(super) struct HookCache {
     pub(super) swept_sensors: Vec<(f32, SensorEvent)>,
     edits: Vec<(([ShapeId; 2], usize), SolverContact3d)>,
+    reporting: bool,
+    solved: Vec<(ContactContext3d, ContactImpulse3d)>,
 }
 impl HookCache {
+    pub(super) fn record(
+        &mut self,
+        shapes: [ShapeId; 2],
+        bodies: [BodyId; 2],
+        patch: usize,
+        continuous: bool,
+        impulse: ContactImpulse3d,
+    ) {
+        if self.reporting {
+            self.solved.push((
+                ContactContext3d {
+                    a: (shapes[0], bodies[0]),
+                    b: (shapes[1], bodies[1]),
+                    normal: impulse.normal,
+                    patch,
+                    continuous,
+                },
+                impulse,
+            ));
+        }
+    }
+    pub(super) fn collect_solved(&mut self, c: &Contacts) {
+        self.reporting = true;
+        for p in c.live_pairs().filter(|p| p.sensor.is_none()) {
+            for (i, w) in c.warm(p).iter().enumerate() {
+                let impulse = w.impulse();
+                if p.touching
+                    || impulse.load != 0.
+                    || impulse.friction != Vec3::ZERO
+                    || impulse.rolling != Vec3::ZERO
+                    || impulse.twist != 0.
+                {
+                    self.record(p.shapes, p.bodies, i, false, impulse);
+                }
+            }
+        }
+    }
+    pub(super) fn publish_solved(&mut self, h: &dyn PhysicsHooks3d) {
+        self.solved
+            .sort_unstable_by_key(|(c, _)| (c.a.0, c.b.0, c.continuous, c.patch));
+        for &(pair, impulse) in &self.solved {
+            h.on_contact_solved(pair, impulse);
+        }
+    }
     pub(super) fn solved_edit(
         &self,
         shapes: [ShapeId; 2],
@@ -657,6 +833,8 @@ impl HookCache {
     }
     pub fn clear(&mut self) {
         self.edits.clear();
+        self.solved.clear();
+        self.reporting = false;
         self.swept_sensors.clear();
     }
     pub fn commit(&self, passage: &mut Passage) {
@@ -678,11 +856,29 @@ impl HookCache {
     ) -> Res<SolverContact3d> {
         let key = (edit.shapes, patch);
         match self.edits.binary_search_by_key(&key, |x| x.0) {
-            Ok(i) => Ok(self.edits[i].1),
+            Ok(i) => {
+                // The same decision can be reused for a later sweep or articulation substep.
+                let mut cached = self.edits[i].1;
+                if !cached.normal_edited {
+                    cached.normal = edit.normal;
+                }
+                if cached.gap_edits == 0 {
+                    cached.separation = edit.separation;
+                }
+                for i in 0..4 {
+                    if cached.gap_edits & (1 << i) == 0 {
+                        cached.separations[i] = edit.separations[i];
+                    }
+                }
+                cached.positions = edit.positions;
+                cached.point_count = edit.point_count;
+                Ok(cached)
+            }
             Err(i) => {
                 edit.latch_state = value;
                 let original = edit;
                 h.modify_solver_contacts(&mut edit);
+                h.ordered_pre_solve(&mut edit);
                 if !edit.enabled && edit.mode == ContactResponseMode::Solve {
                     edit.mode = ContactResponseMode::Ignore;
                 }
@@ -692,9 +888,8 @@ impl HookCache {
                 }
                 edit.shapes = original.shapes;
                 edit.bodies = original.bodies;
-                edit.normal = original.normal;
-                edit.separation = original.separation;
                 edit.point_count = original.point_count;
+                edit.finish_geometry(&original)?;
                 edit.subshape_materials = original.subshape_materials;
                 edit.subshapes = original.subshapes;
                 edit.validate()?;
@@ -738,7 +933,9 @@ pub(super) fn modify<P: WorldPos3>(
                     if s.passage.behind(
                         surface.id,
                         pose(t, p, surface.data()),
-                        center(&other.data().shape, pose(mover, p, other.data())),
+                        &other.data().shape,
+                        pose(mover, p, other.data()),
+                        s.config.linear_slop,
                     ) {
                         latch = Some((surface.id, other.owner, other.id));
                         break;
@@ -752,23 +949,24 @@ pub(super) fn modify<P: WorldPos3>(
             if latch.is_some() {
                 continue;
             }
-            let patch = patches[m];
+            let mut patch = patches[m];
             let gap = patch
                 .points()
                 .iter()
                 .fold(f32::INFINITY, |x, p| min_f32(x, p.separation));
-            let mut edit = SolverContact3d::with_materials(
+            let mut edit = SolverContact3d::from_slots(
                 a,
                 b,
                 patch.normal,
                 gap,
+                patch.subshape_materials,
+                &s.materials,
                 combiners,
-                patch.subshape_materials.map(|id| s.material(id)),
             )?;
-            edit.point_count = patch.point_count;
-            edit.subshape_materials = patch.subshape_materials;
-            edit.subshapes = patch.points.map(|p| [p.subshape_a, p.subshape_b]);
             if !sensor && let Some(h) = hooks {
+                let ba = s.sim(s.slot(a.owner)?);
+                let bb = s.sim(s.slot(b.owner)?);
+                edit.geometry(&patch, ba.position.to_dvec3());
                 edit = cache.apply(
                     h,
                     edit,
@@ -776,6 +974,21 @@ pub(super) fn modify<P: WorldPos3>(
                     update.unwrap_or_else(|| s.passage.get(edit.shapes)),
                 )?;
                 update = Some(edit.latch_state);
+                if edit.geometry_edited() {
+                    let ta = pose(ba, ba.position, a.data());
+                    let tb = pose(bb, ba.position, b.data());
+                    patch.normal = edit.normal;
+                    // Solver kernels derive gaps from local witnesses. Rebuild them symmetrically.
+                    for (i, p) in patch.points_mut().iter_mut().enumerate() {
+                        if edit.normal_edited || edit.gap_edits & (1 << i) != 0 {
+                            p.separation = edit.separations[i];
+                            let half = edit.normal * (p.separation * 0.5);
+                            p.local_anchor_a = ta.q.inv_rotate(p.point - ta.p - half);
+                            p.local_anchor_b = tb.q.inv_rotate(p.point - tb.p + half);
+                            finite(p.local_anchor_a.is_finite() && p.local_anchor_b.is_finite())?;
+                        }
+                    }
+                }
             }
             if edit.solves() {
                 patches[write] = patch;

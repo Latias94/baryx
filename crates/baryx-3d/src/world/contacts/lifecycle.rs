@@ -585,7 +585,13 @@ impl<P: WorldPos3> World3dCore<P> {
                         }
                         let tb = pose(self.s.sim(slot), b.position, c);
                         if self.s.passage.ignores(id, other.owner)
-                            || self.s.passage.behind(id, ta, hooks::center(&c.shape, tb))
+                            || self.s.passage.behind(
+                                id,
+                                ta,
+                                &c.shape,
+                                tb,
+                                self.s.config.linear_slop,
+                            )
                         {
                             return;
                         }
@@ -611,7 +617,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                     return;
                                 }
                                 if let Some(h) = hooks {
-                                    let edit = match SolverContact3d::new(
+                                    let edit = match SolverContact3d::from_slots(
                                         x,
                                         y,
                                         if x.id == id {
@@ -620,9 +626,23 @@ impl<P: WorldPos3> World3dCore<P> {
                                             -hit.contact_normal
                                         },
                                         hit.separation,
+                                        [x, y].map(|slot| {
+                                            if slot.id == id {
+                                                subshape_material(slot.data(), hit.subshape)
+                                            } else {
+                                                slot.data().material_id
+                                            }
+                                        }),
+                                        &self.s.materials,
                                         self.combiners,
                                     ) {
-                                        Ok(edit) => edit,
+                                        Ok(mut edit) => {
+                                            edit.positions[0] = b
+                                                .position
+                                                .to_dvec3()
+                                                .offset(hit.witness_target + d * hit.fraction);
+                                            edit
+                                        }
                                         Err(e) => {
                                             error = Some(e);
                                             return;

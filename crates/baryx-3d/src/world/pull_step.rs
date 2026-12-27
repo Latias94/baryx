@@ -379,6 +379,11 @@ impl<P: WorldPos3> World3dCore<P> {
                 },
             ),
             _ => {
+                if hooks.is_some() {
+                    self.broad.hook_cache.collect_solved(&self.s.contacts);
+                    #[cfg(feature = "articulation")]
+                    self.s.trees.collect_solved(&mut self.broad.hook_cache);
+                }
                 self.stage_moves();
                 self.finalize(dt, filter, scheduler, hooks)
             }
@@ -408,6 +413,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 DeterminismStage::PostSleepAndEvents,
                 self.final_stage_digest()?,
             );
+        }
+        if let Some(h) = hooks {
+            self.broad.hook_cache.publish_solved(h);
         }
         self.profile.mark(9);
         Ok(())

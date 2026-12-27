@@ -414,6 +414,7 @@ fn decode_warm(r: &mut BinaryReader<'_>) -> Result<Warm, PhysicsError> {
         roll,
         spin,
         last_h,
+        ..Warm::default()
     })
 }
 pub(super) fn encode_contacts(w: &mut BinaryWriter<'_>, c: &Contacts) -> Result<(), PhysicsError> {

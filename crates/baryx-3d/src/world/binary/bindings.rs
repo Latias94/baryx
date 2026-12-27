@@ -18,7 +18,7 @@ pub(super) fn encode<P: WorldPos3>(w: &mut BinaryWriter<'_>, s: &State<P>) -> Re
     }
     let p = &s.passage;
     w.u64(p.surfaces.len() as u64)?;
-    for (id, b, n) in &p.surfaces {
+    for (id, b, n, _) in &p.surfaces {
         w.u64(id.raw())?;
         w.u64(b.raw())?;
         v3w(w, *n)?;
@@ -117,7 +117,8 @@ pub(super) fn decode<P: WorldPos3>(
                 && (0.98..=1.02).contains(&norm_sq)
                 && p.surfaces.last().is_none_or(|x| x.0 < a),
         )?;
-        p.surfaces.push((a, b, n));
+        p.surfaces
+            .push((a, b, n, support_height(&sh.data().shape, n)));
     }
     let pairs = l.max_shapes.saturating_mul(l.max_shapes);
     for list in [&mut p.active, &mut p.requests] {

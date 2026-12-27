@@ -49,7 +49,7 @@ fn sample<P: WorldPos3>(p: P, sh: &ShapeSlot3d, h: ShapeCastHit3d) -> WorldShape
         shape: sh.id,
         subshape: h.subshape,
         feature: h.feature,
-        material: material(&sh.data().shape, h.subshape),
+        material: subshape_material(sh.data(), h.subshape),
         fraction: h.fraction,
         precise_fraction: h.precise_fraction,
         witness_query: p.add_f32(h.witness_query),
@@ -65,21 +65,10 @@ impl<P: WorldPos3> WorldRayHit3d<P> {
     /// Resolves this hit's terrain material against the world that produced it.
     /// Use before replacing the shape. A removed shape returns None.
     pub fn material(&self, world: &World3dCore<P>) -> Option<u16> {
-        Some(material(
-            &world.shape(self.shape_id)?.shape,
+        Some(subshape_material(
+            world.shape(self.shape_id)?,
             self.subshape_id,
         ))
-    }
-}
-fn material(shape: &Shape3d, subshape: u32) -> u16 {
-    match shape.baked() {
-        Shape3d::Voxels(grid) => grid
-            .decode_subshape_id(subshape)
-            .map_or(0, |(x, y, z, _, _)| grid.cell_material(x, y, z)),
-        Shape3d::HeightField(grid) => grid
-            .decode_subshape_id(subshape)
-            .map_or(0, |(x, z, _)| grid.cell_material(x, z)),
-        _ => 0,
     }
 }
 fn cast_sample<P: WorldPos3>(
@@ -107,6 +96,8 @@ pub struct WorldPointProjection3d<P = Vec3> {
     pub shape: ShapeId,
     /// Surface primitive ID.
     pub subshape: u32,
+    /// Effective material at the projection.
+    pub material: u16,
     /// Projected point.
     pub point: P,
     /// Outward unit normal.
@@ -125,7 +116,7 @@ pub struct ShapeCastScratch3d {
 /// Reusable workspace for a moving query. Flush once across all instances.
 #[derive(Default)]
 pub struct ContactCollector3d {
-    edges: InternalEdgeRemovingCollector3d,
+    candidates: Vec<(ShapeCastHit3d, u16, u32)>,
     hits: Vec<ShapeCastHit3d>,
 }
 fn start<P: WorldPos3>(a: &Shape3d, t: BodyPose3d<P>) -> Res<Transform3> {
@@ -170,8 +161,6 @@ fn box_ball_overlap(b: Box3d, tb: Transform3, s: Sphere3d, ts: Transform3) -> Op
     (gap.abs() > pad).then_some(gap < 0.)
 }
 
-const FACE_ALIGN_COS: f32 = 0.99985;
-
 struct SweepAcc<'a> {
     first: Option<(ShapeCastHit3d, u16, u32)>,
     local: Option<[(ShapeCastHit3d, u16, u32); 16]>,
@@ -205,7 +194,7 @@ impl<'a> SweepAcc<'a> {
         tightened: &mut Option<f32>,
     ) {
         const INLINE: usize = 16;
-        let is_face = hit.contact_normal.dot(hit.surface_normal) >= FACE_ALIGN_COS;
+        let is_face = ContactWelder::is_face(&hit);
         if closest_linear {
             let next_limit = if is_face {
                 narrow_up_f32(hit.precise_fraction)
@@ -229,7 +218,7 @@ impl<'a> SweepAcc<'a> {
             && self.local.is_none()
             && let Some((prev, _, _)) = self.first
         {
-            let prev_is_face = prev.contact_normal.dot(prev.surface_normal) >= FACE_ALIGN_COS;
+            let prev_is_face = ContactWelder::is_face(&prev);
             if prev_is_face && hit.fraction > prev.fraction {
                 return;
             }
@@ -252,58 +241,6 @@ impl<'a> SweepAcc<'a> {
             _ => self.spill.push(item),
         }
         self.len += 1;
-    }
-}
-
-#[inline(always)]
-fn box_surface_normal(contact_normal: Vec3, q: Quat) -> Vec3 {
-    let n = if q == Quat::IDENTITY {
-        contact_normal
-    } else {
-        q.inv_rotate(contact_normal)
-    };
-    let v = n.abs();
-    let s = if v.x >= v.y && v.x >= v.z {
-        if n.x < 0.0 { -Vec3::X } else { Vec3::X }
-    } else if v.y >= v.z {
-        if n.y < 0.0 { -Vec3::Y } else { Vec3::Y }
-    } else if n.z < 0.0 {
-        -Vec3::Z
-    } else {
-        Vec3::Z
-    };
-    if q == Quat::IDENTITY { s } else { q.rotate(s) }
-}
-
-fn hull_surface_normal(hull: &ConvexHull3d, contact_normal: Vec3, q: Quat) -> Vec3 {
-    let n = if q == Quat::IDENTITY {
-        contact_normal
-    } else {
-        q.inv_rotate(contact_normal)
-    };
-    let planes = hull.planes();
-    let mut best = planes[0].normal;
-    let mut best_dot = best.dot(n);
-    for p in &planes[1..] {
-        let d = p.normal.dot(n);
-        if d > best_dot {
-            best_dot = d;
-            best = p.normal;
-        }
-    }
-    if q == Quat::IDENTITY {
-        best
-    } else {
-        q.rotate(best)
-    }
-}
-
-#[inline(always)]
-fn shape_surface_normal(shape: &Shape3d, contact_normal: Vec3, q: Quat) -> Option<Vec3> {
-    match shape.baked() {
-        Shape3d::Box(_) => Some(box_surface_normal(contact_normal, q)),
-        Shape3d::ConvexHull(hull) => Some(hull_surface_normal(hull, contact_normal, q)),
-        _ => None,
     }
 }
 
@@ -343,7 +280,8 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
         let t = t.into();
         let f = f.into();
-        let options = resolve_shape_options(f, options)?;
+        let mut options = resolve_shape_options(f, options)?;
+        options.active_edge_movement_direction.get_or_insert(d);
         if !self.dirty
             && [d.x, d.y, d.z].iter().all(|&v| {
                 v == 0.0 || (abs_f32(v) > 1.0e-20 && abs_f32(v) <= 1.0 / f32::MIN_POSITIVE)
@@ -434,7 +372,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 {
                     if let Some(mut hit) = hit {
                         hit.target_id = sh.id.raw();
-                        hit.surface_normal = box_surface_normal(hit.contact_normal, q);
+                        hit.surface_normal = ContactWelder::box_normal(hit.contact_normal, q);
                         acc.record(hit, &mut tightened);
                     }
                     return tightened;
@@ -647,6 +585,8 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
         let ta = start(a, t)?;
         finite(d.is_finite() && angular.length_squared().is_finite())?;
+        let mut options = options;
+        options.active_edge_movement_direction.get_or_insert(d);
         let rounded_box = (angular == Vec3::ZERO)
             .then(|| {
                 geom::LinearRoundedBoxSweep3d::new_with_extra(a, ta, d, options.extra_convex_radius)
@@ -696,7 +636,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 let mut tightened = None;
                 let mut record = |mut hit: ShapeCastHit3d| {
                     hit.target_id = sh.id.raw();
-                    if let Some(sn) = shape_surface_normal(&desc.shape, hit.contact_normal, q) {
+                    if let Some(sn) =
+                        ContactWelder::normal(&desc.shape, hit.subshape, hit.contact_normal, q)
+                    {
                         hit.surface_normal = sn;
                     }
                     if let Some(accept) = &mut accept
@@ -706,7 +648,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     }
                     acc.push(
                         hit,
-                        material(&desc.shape, hit.subshape),
+                        subshape_material(desc, hit.subshape),
                         desc.filter.memberships,
                         closest_linear,
                         &mut tightened,
@@ -819,18 +761,12 @@ impl<P: WorldPos3> World3dCore<P> {
                 .copied()
         };
         let mut best = None;
-        for (hit, m, l) in hits() {
-            if hit.contact_normal.dot(hit.surface_normal) < FACE_ALIGN_COS
-                && hits().any(|(face, mat, layer)| {
-                    if m != mat
-                        || l != layer
-                        || face.contact_normal.dot(face.surface_normal) < FACE_ALIGN_COS
-                    {
-                        return false;
-                    }
-                    InternalEdgeRemovingCollector3d::hides(face, hit, radius, true)
-                })
-            {
+        let welder = ContactWelder {
+            radius,
+            movement: options.active_edge_movement_direction,
+        };
+        for candidate @ (hit, _, _) in hits() {
+            if self.hidden(&welder, origin, candidate, hits()) {
                 continue;
             }
             if best.as_ref().is_none_or(|old: &ShapeCastHit3d| {
@@ -853,6 +789,36 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         }
         Ok(best.map(sample))
+    }
+    fn hidden(
+        &self,
+        welder: &ContactWelder,
+        origin: DVec3,
+        (hit, mat, layer): (ShapeCastHit3d, u16, u32),
+        mut hits: impl Iterator<Item = (ShapeCastHit3d, u16, u32)>,
+    ) -> bool {
+        let target = |h: ShapeCastHit3d| {
+            let sh = self.s.by_index((h.target_id >> 32) as u32);
+            let body = self.s.sim(self.s.slot(sh.owner).ok()?);
+            Some((
+                &sh.data().shape,
+                relative_instance(body, sh.data(), origin),
+                sh.data().filter,
+            ))
+        };
+        hits.any(|(face, m, l)| {
+            if m != mat
+                || l != layer
+                || face.target_id == hit.target_id
+                || !ContactWelder::is_face(&face)
+            {
+                return false;
+            }
+            let (Some((a, ta, fa)), Some((b, tb, fb))) = (target(face), target(hit)) else {
+                return false;
+            };
+            fa == fb && welder.hides(face, hit, (a, ta), (b, tb))
+        })
     }
     /// Gather predictive and penetrating manifold points, removing hidden internal edges.
     pub fn collide_shape(
@@ -917,6 +883,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let pad = Vec3::splat(margin + options.extra_convex_radius);
         let area =
             t.p.conservative_world_aabb(Aabb3::new(bounds.min - pad, bounds.max + pad));
+        scratch.candidates.clear();
         self.visit(area, f, true, |sh, b| {
             let desc = sh.data();
             let plane = planes::relative(b, desc, t.p.to_dvec3());
@@ -935,22 +902,33 @@ impl<P: WorldPos3> World3dCore<P> {
                             hit.target_id = sh.id.raw();
                             hit.surface_normal = -n;
                             hit.back_face = back;
-                            let mat = sample(t.p, sh, hit).material;
-                            let layer = desc.filter.memberships;
-                            if hit.contact_normal.dot(-n) < FACE_ALIGN_COS {
-                                scratch.edges.add_edge(hit, mat, layer)
-                            } else {
-                                scratch.edges.add_face(hit, mat, layer)
-                            }
+                            ContactWelder::recover(&mut hit, shape, tb);
+                            scratch.candidates.push((
+                                hit,
+                                subshape_material(desc, sub),
+                                desc.filter.memberships,
+                            ));
                         }
                     }
                 },
             );
         });
-        scratch.edges.flush(
-            (bounds.max - bounds.min).length() * 0.5 + options.extra_convex_radius,
-            &mut scratch.hits,
-        );
+        let welder = ContactWelder {
+            radius: (bounds.max - bounds.min).length() * 0.5 + options.extra_convex_radius,
+            movement: options.active_edge_movement_direction,
+        };
+        scratch.hits.clear();
+        for &candidate in &scratch.candidates {
+            if !self.hidden(
+                &welder,
+                t.p.to_dvec3(),
+                candidate,
+                scratch.candidates.iter().copied(),
+            ) {
+                scratch.hits.push(candidate.0);
+            }
+        }
+        scratch.hits.sort_unstable_by(geom::cmp_cast_hit_3d);
         out.clear();
         for &hit in &scratch.hits {
             out.push(sample(
@@ -1021,6 +999,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     body: sh.owner,
                     shape: sh.id,
                     subshape: x.subshape,
+                    material: subshape_material(desc, x.subshape),
                     point: p.add_f32(x.point),
                     normal: x.normal,
                     distance: x.distance,
@@ -1251,7 +1230,7 @@ struct ClosestLinearAcc {
 impl ClosestLinearAcc {
     #[inline(always)]
     fn record(&mut self, hit: ShapeCastHit3d, tightened: &mut Option<f32>) {
-        let is_face = hit.contact_normal.dot(hit.surface_normal) >= FACE_ALIGN_COS;
+        let is_face = ContactWelder::is_face(&hit);
         let next_limit = if is_face {
             narrow_up_f32(hit.precise_fraction)
         } else {
@@ -1268,7 +1247,7 @@ impl ClosestLinearAcc {
             *tightened = Some(self.limit_f32);
         }
         if let Some(prev) = self.best {
-            let prev_is_face = prev.contact_normal.dot(prev.surface_normal) >= FACE_ALIGN_COS;
+            let prev_is_face = ContactWelder::is_face(&prev);
             if prev_is_face && hit.fraction > prev.fraction {
                 return;
             }
@@ -1320,7 +1299,9 @@ fn test_leaf_general(
         simd_mode,
         |mut hit| {
             hit.target_id = sh.id.raw();
-            if let Some(sn) = shape_surface_normal(&desc.shape, hit.contact_normal, q) {
+            if let Some(sn) =
+                ContactWelder::normal(&desc.shape, hit.subshape, hit.contact_normal, q)
+            {
                 hit.surface_normal = sn;
             }
             acc.record(hit, tightened);

@@ -328,6 +328,7 @@ impl Row {
             return Ok(false);
         }
         self.apply(v, n * dp, Vec3::ZERO)?;
+        self.extra_load += self.cache.lambda + dp;
         self.propagate_lambda = flush_subnormal_f32(self.propagate_lambda + dp);
         self.peak_lambda = max_f32(self.peak_lambda, self.propagate_lambda);
         if let Some((_, approach)) = &mut self.hit {
@@ -431,6 +432,7 @@ impl Row {
                         let delta = (target_v - vn) / k;
                         self.apply(v, n * delta, Vec3::ZERO)?;
                         self.peak_lambda = max_f32(self.peak_lambda, self.cache.lambda + delta);
+                        self.extra_load += self.cache.lambda + delta;
                         self.cache.lambda = 0.;
                         self.cache.tangent = Vec3::ZERO;
                         self.cache.angular = Vec3::ZERO;
@@ -448,6 +450,7 @@ impl Row {
                 let k = self.inverse(v, n, false)?;
                 if k > 0. {
                     let delta = -vn / k;
+                    self.extra_load += delta;
                     self.apply(v, n * delta, Vec3::ZERO)?;
                     self.peak_lambda = max_f32(self.peak_lambda, self.cache.lambda + delta);
                 }
@@ -1017,6 +1020,55 @@ impl<P: WorldPos3> Trees<P> {
             }
         }
         Ok(())
+    }
+    pub(in crate::world) fn collect_solved(&self, cache: &mut hooks::HookCache) {
+        if self.pairs_emitted == 0 {
+            return;
+        }
+        // Rows are sorted by canonical pair, primitive, then feature. Restore the
+        // original manifold slots even when individual points were disabled.
+        for group in self
+            .rows
+            .chunk_by(|a, b| a.cache.key.0 == b.cache.key.0 && a.cache.key.1 == b.cache.key.1)
+        {
+            let first = &group[0];
+            if first
+                .ends
+                .iter()
+                .any(|end| matches!(end,End::Link{tree,..} if self.entries[*tree].quarantined))
+            {
+                continue;
+            }
+            let bodies = first.ends.map(|end| match end {
+                End::Link { tree, .. } => self.entries[tree].id.body(),
+                End::Body { id, .. } => id,
+            });
+            let mut result = ContactImpulse3d {
+                normal: -first.cache.n,
+                point_loads: [0.; 4],
+                load: 0.,
+                friction: Vec3::ZERO,
+                rolling: Vec3::ZERO,
+                twist: 0.,
+            };
+            for row in group {
+                result.point_loads[row.point_index] = row.cache.lambda + row.extra_load;
+                result.friction -= row.cache.tangent;
+                let twist = row.cache.angular.dot(row.cache.n);
+                result.twist += twist;
+                result.rolling -= row.cache.angular - row.cache.n * twist;
+            }
+            result.load = result.point_loads.iter().sum();
+            if result.load > 0. || group.iter().any(|row| row.gap <= 0.) {
+                cache.record(
+                    first.cache.key.0,
+                    bodies,
+                    first.cache.key.1 as usize,
+                    false,
+                    result,
+                );
+            }
+        }
     }
     pub(in crate::world) fn dedup_hits(&self, events: &mut StepEvents) {
         let contacts = &mut events.contacts;

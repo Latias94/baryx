@@ -757,7 +757,20 @@ impl<P: WorldPos3> World3dCore<P> {
                 let mut mass = n.dot(product(ma + mb, n));
                 if excess > 0. && mass > 0. {
                     if let Some(h) = hooks {
-                        let contact = SolverContact3d::new(a, b, n, -depth, self.combiners)?;
+                        let contact = SolverContact3d::from_slots(
+                            a,
+                            b,
+                            n,
+                            -depth,
+                            [
+                                contact_material(a.data(), patch.points[0].subshape_a),
+                                contact_material(b.data(), patch.points[0].subshape_b),
+                            ],
+                            &self.s.materials,
+                            self.combiners,
+                        )?;
+                        let mut contact = contact;
+                        contact.geometry(&patch, origin.to_dvec3());
                         let edit = self.broad.hook_cache.apply(
                             h,
                             contact,
@@ -861,6 +874,17 @@ impl<P: WorldPos3> World3dCore<P> {
                         return;
                     }
                     let tb = relative_instance(self.s.sim(slot), dc, origin);
+                    if self.s.passage.ignores(other.id, sh.owner)
+                        || self.s.passage.behind(
+                            other.id,
+                            tb,
+                            &d.shape,
+                            ta,
+                            self.s.config.linear_slop,
+                        )
+                    {
+                        return;
+                    }
                     geom::visit_pivot_hits_3d(
                         &d.shape,
                         ta,
@@ -878,7 +902,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                 return;
                             }
                             if let Some(hook) = hooks {
-                                let edit = match SolverContact3d::new(
+                                let edit = match SolverContact3d::from_slots(
                                     a,
                                     b,
                                     if a.id == id {
@@ -887,9 +911,23 @@ impl<P: WorldPos3> World3dCore<P> {
                                         h.contact_normal
                                     },
                                     h.separation,
+                                    [a, b].map(|slot| {
+                                        if slot.id == id {
+                                            slot.data().material_id
+                                        } else {
+                                            subshape_material(slot.data(), h.subshape)
+                                        }
+                                    }),
+                                    &self.s.materials,
                                     self.combiners,
                                 ) {
-                                    Ok(e) => e,
+                                    Ok(mut e) => {
+                                        e.positions[0] = origin.offset(
+                                            h.witness_query
+                                                + (h.witness_target - h.witness_query) * 0.5,
+                                        );
+                                        e
+                                    }
                                     Err(e) => {
                                         error = Some(e);
                                         return;
@@ -945,6 +983,8 @@ impl<P: WorldPos3> World3dCore<P> {
             let p = b.com().add_f32(v.delta_pos + hit.lever);
             let locks = self.s.slot(b.id)?.locked_axes().0;
             let mut candidate = *v;
+            let mut load = 0.;
+            let mut friction = Vec3::ZERO;
             if self
                 .s
                 .trees
@@ -976,6 +1016,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             0.
                         };
                         let impulse = (1. + bounce) * speed / mass;
+                        load = impulse;
                         let mut transmitted = n * (impulse * hit.scale.inv_mass[1]);
                         v.lin_vel -= linear * impulse;
                         v.ang_vel -= angular * impulse;
@@ -986,6 +1027,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                 let (linear, angular, mass) = response(tangent, kt);
                                 if mass > 0. {
                                     let jt = min_f32(hit.friction * impulse, slip / mass);
+                                    friction = tangent * jt;
                                     transmitted += tangent * (jt * hit.scale.inv_mass[1]);
                                     v.lin_vel -= linear * jt;
                                     v.ang_vel -= angular * jt;
@@ -1003,6 +1045,26 @@ impl<P: WorldPos3> World3dCore<P> {
                 })?
             {
                 *v = candidate;
+                let (a, c, _) = hit.key;
+                let first = a < c;
+                self.broad.hook_cache.record(
+                    [a.min(c), a.max(c)],
+                    if first {
+                        [b.id, link.0.body()]
+                    } else {
+                        [link.0.body(), b.id]
+                    },
+                    0,
+                    true,
+                    ContactImpulse3d {
+                        normal: if first { n } else { -n },
+                        point_loads: [load, 0., 0., 0.],
+                        load,
+                        friction: if first { friction } else { -friction },
+                        rolling: Vec3::ZERO,
+                        twist: 0.,
+                    },
+                );
             }
             return Ok(());
         }
@@ -1035,6 +1097,9 @@ impl<P: WorldPos3> World3dCore<P> {
             None
         };
         if let Some(impact) = hit.resolve(&self.s, b, v, other)? {
+            self.broad
+                .hook_cache
+                .record(impact.shapes, impact.bodies, 0, true, impact.impulse);
             self.s.contacts.impact(
                 &mut self.broad.contact_index,
                 self.s.slots.len(),

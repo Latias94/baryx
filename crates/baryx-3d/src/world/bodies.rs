@@ -182,6 +182,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 gravity_scale: flush_subnormal_f32(d.gravity_scale),
                 motion: MotionLimits {
                     gyro: d.apply_gyroscopic_force,
+                    enhanced_edges: d.enhanced_internal_edge_removal,
                     linear: flush_subnormal_f32(d.max_linear_velocity),
                     angular: flush_subnormal_f32(d.max_angular_velocity),
                 },

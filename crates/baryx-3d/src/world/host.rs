@@ -193,6 +193,17 @@ impl<P: WorldPos3> World3dCore<P> {
         check(s.body_type() == BodyType::Dynamic && s.set_index != SET_DISABLED)?;
         Ok(s)
     }
+    /// Whether predicted travel guides edge removal for this body.
+    pub fn body_enhanced_internal_edge_removal(&self, id: BodyId) -> Option<bool> {
+        Some(self.s.sim(self.s.slot(id).ok()?).motion.enhanced_edges)
+    }
+    /// Enable movement-aware seam removal on a dynamic body.
+    pub fn set_body_enhanced_internal_edge_removal(&mut self, id: BodyId, enabled: bool) -> Res {
+        self.dynamic_slot(id)?;
+        let slot = self.movable(id)?;
+        self.s.sim_mut(slot).motion.enhanced_edges = enabled;
+        Ok(())
+    }
     /// Whether the body uses torque-free gyroscopic motion.
     pub fn body_apply_gyroscopic_force(&self, id: BodyId) -> Option<bool> {
         Some(self.s.sim(self.s.slot(id).ok()?).motion.gyro)

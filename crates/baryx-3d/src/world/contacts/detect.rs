@@ -100,7 +100,12 @@ impl Broad {
 impl<P: WorldPos3> World3dCore<P> {
     // Simulate discovery from each newly awake island while all proxies are
     // still in the inactive tree. Only cold/cold pairs can be new on retry.
-    fn preflight_detection(&mut self, filter: &dyn PureParallelContactFilter, limit: usize) -> Res {
+    fn preflight_detection(
+        &mut self,
+        dt: f32,
+        filter: &dyn PureParallelContactFilter,
+        limit: usize,
+    ) -> Res {
         let s = &self.s;
         let b = &mut self.broad;
         b.wakes.sets.clear();
@@ -167,6 +172,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             &b.suppressed,
                             filter,
                             None,
+                            dt,
                         )?;
                         if b.preview.hits.is_empty() {
                             continue;
@@ -437,6 +443,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                 suppressed,
                                 filter,
                                 clock,
+                                dt,
                             )
                             .err();
                         block.persistent = reuse
@@ -478,7 +485,8 @@ impl<P: WorldPos3> World3dCore<P> {
                     }
                 }
             }
-            if multi_seam_targets && weld(s, &mut b.blocks[..n], &mut b.seam_entries, &mut b.seams)?
+            if multi_seam_targets
+                && weld(s, &mut b.blocks[..n], &mut b.seam_entries, &mut b.seams, dt)?
             {
                 persistent = false;
             }
@@ -540,13 +548,16 @@ impl<P: WorldPos3> World3dCore<P> {
                         .sort_unstable_by_key(|id| ::core::cmp::Reverse(*id));
                     b.wakes.bodies.dedup();
                     if self.limits.is_some() {
-                        self.preflight_detection(filter, limit)?;
+                        self.preflight_detection(dt, filter, limit)?;
                     }
                     self.broad.wakes.bodies.reverse();
                     self.commit_wakes()?;
                     self.close_support_wakes()?;
                     continue;
                 }
+            }
+            for block in &mut b.blocks[..n] {
+                block.predict_anchors(s, dt)?;
             }
             if let Some(h) = hooks {
                 b.hook_cache.notify(h);
@@ -569,6 +580,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 } else {
                     BLOCK * 4
                 };
+                let transfers = ::core::sync::atomic::AtomicUsize::new(0);
                 let any_transition = ::core::sync::atomic::AtomicBool::new(false);
                 for_each_dense_pair(
                     pairs,
@@ -578,6 +590,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     scheduler,
                     |base, pairs, flags| {
                         let mut local_changed = false;
+                        let mut moved = 0;
                         // Serial execution can coalesce multiple whole blocks.
                         for (j, (pairs, flags)) in pairs
                             .chunks_mut(BLOCK)
@@ -585,14 +598,22 @@ impl<P: WorldPos3> World3dCore<P> {
                             .enumerate()
                         {
                             let index = base / BLOCK + j;
-                            local_changed |=
-                                b.blocks[index].refresh(index * BLOCK_STRIDE, pairs, flags);
+                            local_changed |= b.blocks[index].refresh(
+                                index * BLOCK_STRIDE,
+                                pairs,
+                                flags,
+                                &mut moved,
+                            );
+                        }
+                        if moved > 0 {
+                            transfers.fetch_add(moved, ::core::sync::atomic::Ordering::Relaxed);
                         }
                         if local_changed {
                             any_transition.store(true, ::core::sync::atomic::Ordering::Relaxed);
                         }
                     },
                 )?;
+                self.profile.warm_transfers += transfers.into_inner();
                 if any_transition.load(::core::sync::atomic::Ordering::Relaxed) {
                     for (&changed, p) in b.transitions.iter().zip(pairs) {
                         if changed {
@@ -803,13 +824,9 @@ impl<P: WorldPos3> World3dCore<P> {
                                     && enable_warm
                                     && o.normal.dot(m.normal) > 0.9
                                 {
-                                    p.storage = Storage::Inline1(Warm {
-                                        normal: m.normal,
-                                        anchors: m
-                                            .points
-                                            .map(|pt| [pt.local_anchor_a, pt.local_anchor_b]),
-                                        ..*o
-                                    });
+                                    let mut warm = *o;
+                                    warm.set_geometry(m);
+                                    p.storage = Storage::Inline1(warm);
                                 } else {
                                     let mut w = Warm::default();
                                     if enable_warm
@@ -829,9 +846,15 @@ impl<P: WorldPos3> World3dCore<P> {
                                         w.roll = o.roll;
                                         w.spin = o.spin;
                                         w.last_h = o.last_h;
-                                        transfer_loads(o, m, &mut w);
-                                        if old.is_some_and(|old_p| old_p.count as usize != 1)
-                                            && w.lambda.iter().any(|&l| l > 0.)
+                                        transfer_loads(
+                                            o,
+                                            m,
+                                            &mut w,
+                                            blocks[block_idx].prediction(cursor - count),
+                                        );
+                                        if transferred_seam(o, m, &w)
+                                            || old.is_some_and(|old_p| old_p.count as usize != 1)
+                                                && w.lambda.iter().any(|&l| l > 0.)
                                         {
                                             local_transfers += 1;
                                         }
@@ -902,7 +925,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                 let old = s.contacts.pairs.get(prev).filter(|p| p.key == key);
                                 let warm = b.next.allocate_slab_at(out_i);
                                 let mut used = 0u8;
-                                for (m, w) in ms.iter().zip(warm) {
+                                for (ordinal, (m, w)) in ms.iter().zip(warm).enumerate() {
                                     if s.config.enable_warm_starting
                                         && let Some((idx, o)) = old.and_then(|p| {
                                             s.contacts
@@ -925,9 +948,15 @@ impl<P: WorldPos3> World3dCore<P> {
                                         w.roll = o.roll;
                                         w.spin = o.spin;
                                         w.last_h = o.last_h;
-                                        transfer_loads(o, m, w);
-                                        if old.is_some_and(|p| p.count as usize != ms.len())
-                                            && w.lambda.iter().any(|&l| l > 0.)
+                                        transfer_loads(
+                                            o,
+                                            m,
+                                            w,
+                                            block.prediction(cursor - count + ordinal),
+                                        );
+                                        if transferred_seam(o, m, w)
+                                            || old.is_some_and(|p| p.count as usize != ms.len())
+                                                && w.lambda.iter().any(|&l| l > 0.)
                                         {
                                             self.profile.warm_transfers += 1;
                                         }
@@ -1005,11 +1034,8 @@ impl<P: WorldPos3> World3dCore<P> {
                             && s.config.enable_warm_starting
                             && o.normal.dot(m.normal) > 0.9
                         {
-                            let w = Warm {
-                                normal: m.normal,
-                                anchors: m.points.map(|p| [p.local_anchor_a, p.local_anchor_b]),
-                                ..*o
-                            };
+                            let mut w = *o;
+                            w.set_geometry(m);
                             b.next.pairs.push(Pair {
                                 storage: Storage::Inline1(w),
                                 ..p
@@ -1018,7 +1044,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         }
                         let warm = b.next.allocate(p);
                         let mut used = 0u8;
-                        for (m, w) in ms.iter().zip(warm) {
+                        for (ordinal, (m, w)) in ms.iter().zip(warm).enumerate() {
                             if s.config.enable_warm_starting
                                 && let Some((index, o)) = old.and_then(|p| {
                                     s.contacts
@@ -1040,9 +1066,10 @@ impl<P: WorldPos3> World3dCore<P> {
                                 w.roll = o.roll;
                                 w.spin = o.spin;
                                 w.last_h = o.last_h;
-                                transfer_loads(o, m, w);
-                                if old.is_some_and(|p| p.count as usize != ms.len())
-                                    && w.lambda.iter().any(|&l| l > 0.)
+                                transfer_loads(o, m, w, block.prediction(cursor - count + ordinal));
+                                if transferred_seam(o, m, w)
+                                    || old.is_some_and(|p| p.count as usize != ms.len())
+                                        && w.lambda.iter().any(|&l| l > 0.)
                                 {
                                     self.profile.warm_transfers += 1;
                                 }

@@ -1,5 +1,28 @@
 use super::*;
 
+/// Queries use primitive IDs, while clustered grid contacts use cell ordinals.
+pub(super) fn subshape_material(shape: &ShapeDesc3d, subshape: u32) -> u16 {
+    let id = match shape.shape.baked() {
+        Shape3d::Voxels(g) => g
+            .decode_subshape_id(subshape)
+            .map_or(0, |(x, y, z, _, _)| g.cell_material(x, y, z)),
+        Shape3d::HeightField(g) => g
+            .decode_subshape_id(subshape)
+            .map_or(0, |(x, z, _)| g.cell_material(x, z)),
+        Shape3d::TriMesh(mesh) => mesh.surface_by_subshape(subshape).map_or(0, |(_, id)| id),
+        _ => 0,
+    };
+    if id == 0 { shape.material_id } else { id }
+}
+pub(super) fn contact_material(d: &ShapeDesc3d, cell: u32) -> u16 {
+    let primitive = match d.shape.baked() {
+        Shape3d::Voxels(_) => cell.saturating_mul(12),
+        Shape3d::HeightField(_) => cell.saturating_mul(2),
+        _ => cell,
+    };
+    subshape_material(d, primitive)
+}
+
 /// Sub-shape material key. Zero selects the shape's own coefficients.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]

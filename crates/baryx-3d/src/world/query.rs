@@ -210,6 +210,8 @@ pub struct WorldRayHit3d<P = Vec3> {
     pub shape_id: ShapeId,
     /// Triangle or original chunk leaf identifier.
     pub subshape_id: u32,
+    /// Effective material at the hit.
+    pub material: u16,
     /// Instance metadata.
     pub user_data: u64,
 }
@@ -614,6 +616,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 shape_id: sh.id,
                 body_id: sh.owner,
                 subshape_id,
+                material: subshape_material(sh.data(), subshape_id),
                 user_data: sh.data().user_data,
             };
             match on_hit(&hit) {

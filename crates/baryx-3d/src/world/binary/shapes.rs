@@ -329,7 +329,11 @@ pub(in crate::world) fn encode_desc(
     w.u32(d.filter.memberships)?;
     w.u32(d.filter.filters)?;
     w.u8(d.is_sensor as u8)?;
-    w.u8(d.enable_hit_events as u8)?;
+    // Bit 7 announces a nonzero fallback ID. Untagged descriptors keep their v1 bytes.
+    w.u8(d.enable_hit_events as u8 | (u8::from(d.material_id != 0) << 7))?;
+    if d.material_id != 0 {
+        w.u16(d.material_id)?;
+    }
     w.u64(d.user_data)?;
     table.write(w, &d.shape)
 }
@@ -354,10 +358,20 @@ pub(in crate::world) fn decode_desc(
         filters: r.u32()?,
     };
     let is_sensor = flag(r)?;
-    let enable_hit_events = flag(r)?;
+    let flags = r.u8()?;
+    check(flags & 0x7e == 0)?;
+    let enable_hit_events = flags & 1 != 0;
+    let material_id = if flags & 0x80 != 0 {
+        let id = r.u16()?;
+        check(id != 0)?;
+        id
+    } else {
+        0
+    };
     let user_data = r.u64()?;
     let shape = read_ref(r, budget, table)?;
     let d = ShapeDesc3d {
+        material_id,
         shape,
         local_transform,
         twist_resistance,

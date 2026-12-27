@@ -45,6 +45,8 @@ only_2d = [
 only_3d = [
     "body_apply_gyroscopic_force",       # 3D angular momentum can change the spin axis.
     "set_body_apply_gyroscopic_force",
+    "body_enhanced_internal_edge_removal", # 3D surface triangle and hull seams.
+    "set_body_enhanced_internal_edge_removal",
     "body_velocity_limits",             # 3D per-body limits complement the integrator caps.
     "set_body_velocity_limits",
     # 3D Featherstone reduced-coordinate articulation trees

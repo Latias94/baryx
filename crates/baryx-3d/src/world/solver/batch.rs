@@ -902,18 +902,18 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             let sha = s.shape(p.shapes[0])?;
             let shb = s.shape(p.shapes[1])?;
             let (da, db) = (sha.data(), shb.data());
-            let (friction, restitution) = if CUSTOM {
-                (0.0, 0.0)
+            let defaults = if CUSTOM {
+                None
             } else {
-                hooks::combine_material_coeffs_ordered(
-                    sha.id,
-                    da,
-                    sha.sqrt_friction,
-                    shb.id,
-                    db,
-                    shb.sqrt_friction,
+                Some(SolverContact3d::from_slots(
+                    sha,
+                    shb,
+                    Vec3::ZERO,
+                    0.,
+                    [da.material_id, db.material_id],
+                    &s.materials,
                     combiners,
-                )?
+                )?)
             };
             let ground = sa.body_type() != BodyType::Dynamic || sb.body_type() != BodyType::Dynamic;
             let softness = prep.soft[rate.steps as usize].ok_or(BAD)?;
@@ -950,25 +950,20 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             let rad_b = rolling_skin_radius(shapes.1);
             let second = CUSTOM && matches!(shapes.0, Shape3d::HalfSpace(_));
             let box_pair = matches!(shapes, (Shape3d::Box(_), Shape3d::Box(_)));
-            let tangent_speed = da.tangent_speed - db.tangent_speed;
-            let rolling = max_f32(da.rolling_resistance, db.rolling_resistance);
-            let twist = max_f32(da.twist_resistance, db.twist_resistance);
             for (t, w) in s.contacts.warm(p).iter().enumerate() {
                 let m = broad.manifold(p.start + t);
                 let edit = CUSTOM.then(|| broad.modified(p.start + t));
                 let (mut a, mut b) = (a, b);
                 let (mut iso_a, mut iso_b) = (pa.iso_inv_i, pb.iso_inv_i);
-                let mut disabled = 0;
-                let (mut friction, mut restitution, mut speed) =
-                    (friction, restitution, tangent_speed);
-                let (mut rolling, mut twist) = (rolling, twist);
+                let response = edit.or(defaults.as_ref()).ok_or(BAD)?;
+                let (friction, restitution, speed) = (
+                    response.friction,
+                    response.restitution,
+                    response.tangent_velocity,
+                );
+                let (rolling, twist) = (response.rolling_resistance, response.twist_resistance);
+                let disabled = response.disabled_points;
                 if let Some(edit) = edit {
-                    friction = edit.friction;
-                    restitution = edit.restitution;
-                    speed = edit.tangent_velocity;
-                    rolling = edit.rolling_resistance;
-                    twist = edit.twist_resistance;
-                    disabled = edit.disabled_points;
                     let scale = edit.mass_scale;
                     if scale != ContactMassScale3d::default() {
                         scale.apply(&mut a, 0);
@@ -1111,7 +1106,8 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     (_, Shape3d::HalfSpace(_)) => Some((1, bb, db, pa.com)),
                     _ => None,
                 };
-                if let Some((side, body, desc, origin)) = plane
+                if !response.geometry_edited()
+                    && let Some((side, body, desc, origin)) = plane
                     && let Some(Shape3d::HalfSpace(h)) =
                         planes::relative(body, desc, origin.to_dvec3())
                 {

@@ -159,6 +159,8 @@ enum End {
     },
 }
 struct Row {
+    point_index: usize,
+    extra_load: f32,
     cache: Impulse,
     ends: [End; 2],
     scale: ContactMassScale3d,

@@ -195,9 +195,9 @@ pub use world::cable::*;
 pub use world::{
     BodyMoveRecord3d, BodyPose3d, BodyRef3d, BodyWrite3d, CastControl3d,
     CellCapacityRequirements3d, CellKey3d, CommandBuffer3d, CompoundHandle3d, ConstraintRow,
-    ConstraintStageContext, ContactCollector3d, ContactImpulse3d, ContactMassScale3d,
-    ContactResponseMode, CoreCheckpoint3d, CustomConstraintRegistry3d, DebugDraw3d,
-    DecodedConstraint3d, ExplosionDesc3d, LocalBodyId, LocalJointId, LocalShapeId,
+    ConstraintStageContext, ContactCollector3d, ContactContext3d, ContactImpulse3d,
+    ContactMassScale3d, ContactResponseMode, CoreCheckpoint3d, CustomConstraintRegistry3d,
+    DebugDraw3d, DecodedConstraint3d, ExplosionDesc3d, LocalBodyId, LocalJointId, LocalShapeId,
     MAX_USER_CONSTRAINT_ROWS_3D, MaterialCombineMode, MaterialCombiner3d, MaterialId,
     MountedCellHandle3d, OneWaySurface3d, PhysicsHooks3d, PhysicsMaterial3d, PreparedBody3d,
     PreparedJoint3d, PreparedPhysicsCell3d, PreparedShape3d, QueryEpoch3d, QueryFilter3d,

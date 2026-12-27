@@ -30,6 +30,8 @@ pub(crate) mod cable;
 mod ccd;
 mod compound;
 mod contacts;
+mod weld;
+use weld::ContactWelder;
 mod fracture;
 mod planes;
 pub use compound::CompoundHandle3d;

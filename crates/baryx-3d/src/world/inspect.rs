@@ -303,6 +303,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 for (patch, w) in c.warm(pair).iter().enumerate() {
                     let mut m = Manifold3d {
                         normal: w.normal,
+                        subshape_materials: [w.material_a, w.material_b],
                         point_count: w.count as u8,
                         friction_impulse: w.slide,
                         rolling_impulse: w.roll,
@@ -310,6 +311,8 @@ impl<P: WorldPos3> World3dCore<P> {
                         ..Default::default()
                     };
                     for (i, p) in m.points_mut().iter_mut().enumerate() {
+                        p.subshape_a = w.subshape_a[i];
+                        p.subshape_b = w.subshape_b[i];
                         [p.local_anchor_a, p.local_anchor_b] = w.anchors[i];
                         let x = a.transform_point(p.local_anchor_a);
                         let y = b.transform_point(p.local_anchor_b);
