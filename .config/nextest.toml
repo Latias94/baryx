@@ -1,10 +1,10 @@
 [test-groups.heavy-compile]
 max-threads = 1
 
-[test-groups.soak]
+[test-groups.multi-worker]
 max-threads = 2
 
-[test-groups.torture]
+[test-groups.soak]
 max-threads = 2
 
 [profile.default]
@@ -13,8 +13,8 @@ fail-fast = true
 slow-timeout = { period = "30s", terminate-after = 4 }
 
 [[profile.default.overrides]]
-filter = 'test(/worker_parity|combined_arms|parallel_kinematic_joint_fan/)'
-test-group = 'torture'
+filter = 'test(/worker_parity|and_workers|worker_counts|1_to_16|thread_bit_exact|combined_arms|parallel_kinematic_joint_fan|across_widths_and_workers|multi_worker|threads_match|parallel_solver/)'
+test-group = 'multi-worker'
 
 [[profile.default.overrides]]
 filter = 'test(/soak|fuzz_long/)'
@@ -26,8 +26,8 @@ default-filter = 'not test(/soak|fuzz_long|repro_wasm/)'
 slow-timeout = { period = "15s", terminate-after = 3 }
 
 [[profile.fast.overrides]]
-filter = 'test(/worker_parity|combined_arms|parallel_kinematic_joint_fan/)'
-test-group = 'torture'
+filter = 'test(/worker_parity|and_workers|worker_counts|1_to_16|thread_bit_exact|combined_arms|parallel_kinematic_joint_fan|across_widths_and_workers|multi_worker|threads_match|parallel_solver/)'
+test-group = 'multi-worker'
 slow-timeout = { period = "30s", terminate-after = 3 }
 
 [profile.ci]
@@ -35,8 +35,8 @@ fail-fast = false
 slow-timeout = { period = "45s", terminate-after = 4 }
 
 [[profile.ci.overrides]]
-filter = 'test(/worker_parity|combined_arms|parallel_kinematic_joint_fan/)'
-test-group = 'torture'
+filter = 'test(/worker_parity|and_workers|worker_counts|1_to_16|thread_bit_exact|combined_arms|parallel_kinematic_joint_fan|across_widths_and_workers|multi_worker|threads_match|parallel_solver/)'
+test-group = 'multi-worker'
 
 [[profile.ci.overrides]]
 filter = 'test(/soak|fuzz_long/)'
