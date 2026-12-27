@@ -1,27 +1,20 @@
-use super::{
-    FLAG_SKINNED_INIT, FLAG_SLEEPING, FLAGS_OFFSET, HEADER_WORDS, PARTICLE_ANCHOR_OFFSET,
-    PARTICLE_STRIDE, SKINNED_STRIDE, SPARE_PARTICLE_STRIDE, Shared,
-};
+use super::{FrameView, Pin, is_bit_set};
 use crate::{Result, SoftBodyRayHit3d, finite, require};
-use baryx_3d::{Aabb3, DVec3, Quat, Vec3, WorldPos3};
+use baryx_3d::{Aabb3, DVec3, Vec3, WorldPos3};
 use baryx_foundation::math::{abs_f64, clamp_f64, flush_subnormal_f32, min_f64, sqrt_f64};
-use core::sync::atomic::Ordering;
 
-pub(crate) struct SharedDebugReader<'a> {
-    shared: &'a Shared,
-    particle_count: usize,
-    pub active_particles: usize,
-    pub active_edges: usize,
+pub(crate) struct DebugReader<'a, P> {
+    view: &'a FrameView<'a, P>,
     shift: DVec3,
-    local_frame_active: bool,
-    ref_rot: Quat,
-    pub sleeping: bool,
-    pub skinned_init: bool,
 }
-
-impl SharedDebugReader<'_> {
-    fn relative(&self, offset: usize) -> Vec3 {
-        let local = self.shared.load_vec3(offset);
+impl<'a, P> core::ops::Deref for DebugReader<'a, P> {
+    type Target = FrameView<'a, P>;
+    fn deref(&self) -> &Self::Target {
+        self.view
+    }
+}
+impl<P: WorldPos3> DebugReader<'_, P> {
+    fn relative(&self, local: Vec3) -> Vec3 {
         let oriented = if self.local_frame_active {
             self.ref_rot.rotate(local)
         } else {
@@ -31,70 +24,56 @@ impl SharedDebugReader<'_> {
     }
 
     pub fn edge_disabled(&self, i: usize) -> bool {
-        self.shared.is_edge_disabled_locked(i)
+        self.is_edge_torn(i)
     }
 
     pub fn bend_torn(&self, i: usize) -> bool {
-        self.shared.tear_bit(self.shared.bends.start, i)
+        is_bit_set(&self.torn_bends, i)
     }
 
     pub fn face_torn(&self, i: usize) -> bool {
-        self.shared.tear_bit(self.shared.faces.start, i)
+        self.is_face_torn(i)
     }
 
     #[inline]
     pub fn face(&self, face_index: usize) -> [usize; 3] {
-        self.shared.load_face_locked(face_index)
+        self.load_face(face_index)
     }
 
     #[inline]
     pub fn edge(&self, edge_index: usize) -> [usize; 2] {
-        self.shared.load_edge_locked(edge_index)
+        self.load_edge(edge_index)
     }
 
     #[inline]
     pub fn bend(&self, bend_index: usize) -> [usize; 4] {
-        self.shared.load_bend_locked(bend_index)
+        self.load_bend(bend_index)
     }
 
     #[inline]
     pub fn x(&self, index: usize) -> Vec3 {
-        let oriented = self.shared.load_oriented_x_locked(index);
+        let oriented = self.load_oriented_x(index);
         (self.shift + DVec3::from(oriented)).sub_to_f32(DVec3::ZERO)
     }
 
-    #[inline]
-    pub fn pin_tag(&self, index: usize) -> u32 {
-        self.shared.load_pin_tag_locked(index)
-    }
-
-    #[inline]
-    pub fn pin_anchor(&self, index: usize) -> Vec3 {
-        if index < self.shared.base_particles {
-            self.relative(HEADER_WORDS + index * PARTICLE_STRIDE + PARTICLE_ANCHOR_OFFSET)
-        } else {
-            let split_off = self.shared.sec_offsets[6].load(Ordering::Relaxed) as usize;
-            let spare_idx = index - self.shared.base_particles;
-            self.relative(
-                split_off + 2 + spare_idx * SPARE_PARTICLE_STRIDE + PARTICLE_ANCHOR_OFFSET,
-            )
+    pub fn pin_tag(&self, i: usize) -> u32 {
+        match self.pins[i] {
+            Pin::Free => 0,
+            Pin::Fixed(_) => 1,
+            Pin::Body(..) => 2,
         }
     }
-
-    #[inline]
-    pub fn skinned_target(&self, skinned_index: usize) -> Vec3 {
-        let base =
-            HEADER_WORDS + self.particle_count * PARTICLE_STRIDE + skinned_index * SKINNED_STRIDE;
-        self.relative(base)
+    pub fn pin_anchor(&self, i: usize) -> Vec3 {
+        self.relative(match self.pins[i] {
+            Pin::Free => Vec3::ZERO,
+            Pin::Fixed(x) | Pin::Body(_, x) => x,
+        })
     }
-
-    #[inline]
-    pub fn skinned_normal(&self, skinned_index: usize) -> Vec3 {
-        let base = HEADER_WORDS
-            + self.particle_count * PARTICLE_STRIDE
-            + skinned_index * SKINNED_STRIDE
-            + 6;
-        let n = self.shared.load_vec3(base);
+    pub fn skinned_target(&self, i: usize) -> Vec3 {
+        self.relative(self.skinned_curr[i])
+    }
+    pub fn skinned_normal(&self, i: usize) -> Vec3 {
+        let n = self.skinned_normals[i];
         if self.local_frame_active {
             self.ref_rot.rotate(n)
         } else {
@@ -103,62 +82,36 @@ impl SharedDebugReader<'_> {
     }
 }
 
-impl Shared {
-    /// Read each batch from one coherent frame, then release the lock before invoking the sink.
-    pub(crate) fn debug_batches<P: WorldPos3, T: Copy>(
+impl<P: WorldPos3> FrameView<'_, P> {
+    pub(crate) fn debug_batches<T>(
         &self,
         origin: P,
-        particle_count: usize,
         count: usize,
-        read: impl Fn(&SharedDebugReader<'_>, usize) -> Option<T>,
+        read: impl Fn(&DebugReader<'_, P>, usize) -> Option<T>,
         mut emit: impl FnMut(T),
     ) {
-        const BATCH: usize = 64;
-        let mut batch = [None; BATCH];
-        for start in (0..count).step_by(BATCH) {
-            let items = &mut batch[..(count - start).min(BATCH)];
-            {
-                let _guard = self.lock();
-                let flags = self.words[FLAGS_OFFSET].load(Ordering::Relaxed);
-                let reader = SharedDebugReader {
-                    shared: self,
-                    particle_count,
-                    active_particles: self.active_particles.load(Ordering::Relaxed) as usize,
-                    active_edges: self.active_edges.load(Ordering::Relaxed) as usize,
-                    shift: self.load_origin::<P>().to_dvec3() - origin.to_dvec3(),
-                    local_frame_active: self.local_frame_active.load(Ordering::Relaxed),
-                    ref_rot: self.load_ref_rot_locked(),
-                    sleeping: flags & FLAG_SLEEPING != 0,
-                    skinned_init: flags & FLAG_SKINNED_INIT != 0,
-                };
-                for (i, item) in items.iter_mut().enumerate() {
-                    *item = read(&reader, start + i);
-                }
-            }
-            for &item in items.iter().flatten() {
+        let reader = DebugReader {
+            view: self,
+            shift: self.origin.to_dvec3() - origin.to_dvec3(),
+        };
+        for i in 0..count {
+            if let Some(item) = read(&reader, i) {
                 emit(item);
             }
         }
     }
-
-    pub fn world_aabb<P: WorldPos3>(&self, radii: &[f32], margin: f32) -> Aabb3 {
-        let _guard = self.lock();
-        let origin = self.load_origin::<P>();
-        let count = self.active_particles.load(Ordering::Relaxed) as usize;
-        let first_x = self.load_oriented_x_locked(0);
+    pub fn world_aabb(&self, radii: &[f32], margin: f32) -> Aabb3 {
+        let origin = self.origin;
+        let count = self.active_particles;
+        let first_x = self.load_oriented_x(0);
         let mut lo = first_x;
         let mut hi = first_x;
-        let split_off = self.sec_offsets[6].load(Ordering::Relaxed) as usize;
         for i in 0..count {
-            let x = self.load_oriented_x_locked(i);
+            let x = self.load_oriented_x(i);
             let r = if let Some(&rad) = radii.get(i) {
                 rad
             } else {
-                let s = i - self.base_particles;
-                f32::from_bits(
-                    self.words[split_off + 2 + s * SPARE_PARTICLE_STRIDE + 13]
-                        .load(Ordering::Relaxed),
-                )
+                self.dyn_radii[i]
             };
             let pad = Vec3::splat(r + margin);
             lo = lo.min(x - pad);
@@ -168,7 +121,7 @@ impl Shared {
     }
 
     /// Zero-allocation double-precision Moller-Trumbore raycast against surface triangles.
-    pub fn cast_ray<P: WorldPos3>(
+    pub fn cast_ray(
         &self,
         faces: &[[usize; 3]],
         ray_origin: P,
@@ -180,21 +133,20 @@ impl Shared {
         if faces.is_empty() {
             return Ok(None);
         }
-        let _guard = self.lock();
-        let count = self.active_particles.load(Ordering::Relaxed) as usize;
+        let count = self.active_particles;
         if count == 0 {
             return Ok(None);
         }
-        let frame_origin = self.load_origin::<P>();
+        let frame_origin = self.origin;
         let o = ray_origin.to_dvec3() - frame_origin.to_dvec3();
         let d = DVec3::new(f64::from(dir.x), f64::from(dir.y), f64::from(dir.z));
         let mut best_t = f64::from(max_t);
 
         // Coarse local AABB slab reject before scanning triangles.
-        let mut lo = self.load_oriented_x_locked(0);
+        let mut lo = self.load_oriented_x(0);
         let mut hi = lo;
         for i in 1..count {
-            let p = self.load_oriented_x_locked(i);
+            let p = self.load_oriented_x(i);
             lo = lo.min(p);
             hi = hi.max(p);
         }
@@ -204,13 +156,13 @@ impl Shared {
 
         let mut best: Option<(f64, usize, [f32; 3], Vec3, bool)> = None;
         for face_index in 0..faces.len() {
-            if self.tear_bit(self.faces.start, face_index) {
+            if self.is_face_torn(face_index) {
                 continue;
             }
-            let [i0, i1, i2] = self.load_face_locked(face_index);
-            let p0 = self.load_oriented_x_locked(i0);
-            let p1 = self.load_oriented_x_locked(i1);
-            let p2 = self.load_oriented_x_locked(i2);
+            let [i0, i1, i2] = self.load_face(face_index);
+            let p0 = self.load_oriented_x(i0);
+            let p1 = self.load_oriented_x(i1);
+            let p2 = self.load_oriented_x(i2);
 
             let a = DVec3::new(f64::from(p0.x), f64::from(p0.y), f64::from(p0.z));
             let b = DVec3::new(f64::from(p1.x), f64::from(p1.y), f64::from(p1.z));

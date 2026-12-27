@@ -20,7 +20,7 @@ pub(crate) fn count_bits(words: impl Iterator<Item = u32>) -> usize {
     words.map(|w| w.count_ones() as usize).sum()
 }
 
-/// Readers see all three masks together at the next locked publish.
+/// Update all three masks together.
 pub(crate) fn mark_edge_torn<P>(a: &SoftBodyAsset3d, f: &mut Frame<P>, edge: usize) -> bool {
     if is_bit_set(&f.torn_edges, edge) {
         return false;
@@ -204,6 +204,88 @@ impl<P> Frame<P> {
 }
 
 impl<P: WorldPos3> Frame<P> {
+    // Reuse every vector allocation. Derived Clone::clone_from would replace the frame.
+    pub(crate) fn copy_from(&mut self, source: &Self) {
+        // Exhaustive destructuring makes new persistent fields a compile error
+        // until they are also included in rollback staging.
+        macro_rules! copy_fields {
+            ($($field:ident),+ $(,)?) => {
+                let Self { $($field),+ } = self;
+                $($field.clone_from(&source.$field);)+
+            };
+        }
+        copy_fields!(
+            origin,
+            tick,
+            wind,
+            last_gravity,
+            sleep_timer,
+            skinned_scale,
+            sleeping,
+            skinned_initialized,
+            skinned_has_prev,
+            x,
+            velocity,
+            pins,
+            torn_edges,
+            torn_bends,
+            torn_faces,
+            tear_counts,
+            base_particles,
+            base_edges,
+            initial_rot,
+            recenter_offset,
+            default_local_space,
+            max_local_colliders,
+            max_wind_zones,
+            split_capacity,
+            extra_edge_capacity,
+            skinned_curr,
+            skinned_prev,
+            skinned_normals,
+            local_frame_active,
+            local_space,
+            ref_pos,
+            ref_rot,
+            prev_ref_pos,
+            prev_ref_rot,
+            ref_step_dt,
+            ref_lin_vel,
+            ref_ang_vel,
+            ref_has_delta,
+            rod_rotations,
+            rod_ang_vel,
+            local_colliders,
+            local_collider_count,
+            wind_zones,
+            wind_zone_count,
+            wind_time,
+            lod_blend,
+            lod_step_interval,
+            lod_tick_accum,
+            lod_dt_accum,
+            plastic_edge_rest,
+            plastic_bend_rest,
+            active_particles,
+            active_edges,
+            split_dirty,
+            dyn_inv_mass,
+            dyn_radii,
+            split_parent,
+            dyn_faces,
+            dyn_edges,
+            dyn_edge_rest,
+            dyn_edge_comp,
+            dyn_extra_torn_edges,
+            dyn_bends,
+            split_edge_marks,
+            skeleton_bound,
+            anim_targets_active,
+            anim_targets_has_prev,
+            anim_targets_curr,
+            anim_targets_prev,
+        );
+    }
     pub fn new(a: &SoftBodyAsset3d, pose: BodyPose3d<P>, c: SoftBodyConfig3d) -> Result<Self> {
         let q = flush_quat(pose.q.normalize());
         let base_n = a.particle_count();

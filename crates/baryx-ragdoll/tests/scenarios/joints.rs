@@ -1,5 +1,6 @@
 use super::*;
 use baryx_3d::{InlineScheduler, Sphere3d};
+use baryx_core::RollbackParticipant;
 use baryx_foundation::math::{max_f32, sin};
 use baryx_ragdoll::{
     RagdollBoneDesc3d, RagdollDrive3d, RagdollJointDesc3d,
@@ -184,7 +185,7 @@ fn passive_swing_overhang_does_not_wake_sleeping_pair() {
     // No preparation is needed for passive limits.
     for _ in 0..120 {
         world
-            .step_with_filter(DT, &InlineScheduler, pool.collision_filter())
+            .step_with_filter(DT, &InlineScheduler, &pool.collision_filter())
             .unwrap();
     }
     assert_eq!(world.awake_dynamic_body_count(), 0);
@@ -247,15 +248,22 @@ fn failed_world_step_undoes_drives_and_preparation_replays_once() {
     world.reserve_rollback_capacity(4, 4, 16, 8).unwrap();
     let mut unprepared = World3dSnapshot::default();
     world.capture_snapshot(&mut unprepared);
+    let mut unprepared_payload = Vec::new();
+    pool.capture_state(&mut unprepared_payload);
     pool.step(&mut world, DT).unwrap();
     let success = digest(&world);
     world.restore_snapshot(&unprepared).unwrap();
+    pool.restore_state(&unprepared_payload).unwrap();
     pool.prepare_step(&mut world, DT).unwrap();
     assert_eq!(world.body_velocity(child).unwrap().1, Vec3::ZERO);
     let mut prepared = World3dSnapshot::default();
     world.capture_snapshot(&mut prepared);
+    let mut prepared_payload = Vec::new();
+    pool.capture_state(&mut prepared_payload);
     world.restore_snapshot(&unprepared).unwrap();
+    pool.restore_state(&unprepared_payload).unwrap();
     world.restore_snapshot(&prepared).unwrap();
+    pool.restore_state(&prepared_payload).unwrap();
     let driven = digest(&world);
     assert_eq!(
         pool.prepare_step(&mut world, DT),
@@ -263,7 +271,7 @@ fn failed_world_step_undoes_drives_and_preparation_replays_once() {
     );
     assert_eq!(digest(&world), driven);
     world
-        .step_with_filter(DT, &InlineScheduler, pool.collision_filter())
+        .step_with_filter(DT, &InlineScheduler, &pool.collision_filter())
         .unwrap();
     assert!(world.body_velocity(child).unwrap().1.x > 0.);
     assert_eq!(digest(&world), success);
@@ -530,7 +538,10 @@ fn bind_overlap_filter_is_native_and_slot_local() {
     }
     let mut bytes = Vec::new();
     w.encode_binary_state(&mut bytes).unwrap();
+    let mut bytes_payload = Vec::new();
+    pool.capture_state(&mut bytes_payload);
     w.decode_binary_state(&bytes).unwrap();
+    pool.restore_state(&bytes_payload).unwrap();
     w.step(DT).unwrap();
     let ids = pool.instance(0).unwrap().body_ids();
     assert!(

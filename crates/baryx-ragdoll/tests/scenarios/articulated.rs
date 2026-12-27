@@ -2,6 +2,7 @@ use super::*;
 use baryx_3d::{ContactEventKind, DigestMode, PhysicsError, World3dSnapshot};
 #[cfg(feature = "f64-world")]
 use baryx_3d::{DVec3, World3dF64Snapshot};
+use baryx_core::RollbackParticipant;
 use baryx_ragdoll::{ArticulatedRagdoll3d, RagdollDrive3d};
 
 fn drive() -> RagdollDrive3d {
@@ -79,7 +80,7 @@ fn native_active_targets_track_and_rollback_through_floor_contact() {
     let mut world = World3d::new();
     floor(&mut world);
     let asset = RagdollAsset3d::humanoid_preset().unwrap();
-    let tree = ArticulatedRagdoll3d::spawn(&mut world, asset.clone(), drop_pose()).unwrap();
+    let mut tree = ArticulatedRagdoll3d::spawn(&mut world, asset.clone(), drop_pose()).unwrap();
     let mut target: Vec<_> = asset.bones().iter().map(|bone| bone.bind_pose).collect();
     target[5].q = Quat::from_axis_angle(Vec3::X, -0.8);
     tree.set_active_target(&mut world, &target, drive())
@@ -96,6 +97,8 @@ fn native_active_targets_track_and_rollback_through_floor_contact() {
     );
     let mut snapshot = World3dSnapshot::default();
     world.capture_snapshot(&mut snapshot);
+    let mut snapshot_payload = Vec::new();
+    tree.capture_state(&mut snapshot_payload);
     let rewind_digest = world.state_digest(DigestMode::ExactInternal).unwrap();
     let mut output = vec![Transform3::IDENTITY; asset.bones().len()];
     let mut expected = Vec::new();
@@ -124,6 +127,7 @@ fn native_active_targets_track_and_rollback_through_floor_contact() {
         expected.last().unwrap().0
     );
     world.restore_snapshot(&snapshot).unwrap();
+    tree.restore_state(&snapshot_payload).unwrap();
     assert_eq!(
         rewind_digest,
         world.state_digest(DigestMode::ExactInternal).unwrap()
@@ -152,9 +156,11 @@ fn articulated_poses_keep_high_precision_origin() {
     let asset = RagdollAsset3d::humanoid_preset().unwrap();
     let origin = DVec3::new(50_000.0, 50_000.0, 50_000.0);
     let spawn = BodyPose3d::new(origin, Quat::IDENTITY);
-    let tree = ArticulatedRagdoll3d::spawn(&mut world, asset.clone(), spawn).unwrap();
+    let mut tree = ArticulatedRagdoll3d::spawn(&mut world, asset.clone(), spawn).unwrap();
     let mut snapshot = World3dF64Snapshot::default();
     world.capture_snapshot(&mut snapshot);
+    let mut snapshot_payload = Vec::new();
+    tree.capture_state(&mut snapshot_payload);
     for _ in 0..12 {
         world.step(DT).unwrap();
     }
@@ -164,6 +170,7 @@ fn articulated_poses_keep_high_precision_origin() {
     assert_coherent(&asset, &output, 1e-5);
     assert!(output[0].p.y < -0.03 && output[0].p.y > -0.08);
     world.restore_snapshot(&snapshot).unwrap();
+    tree.restore_state(&snapshot_payload).unwrap();
     tree.read_world_poses_relative_to(&world, origin, &mut output)
         .unwrap();
     assert!(output[0].p.length() < 1e-6);

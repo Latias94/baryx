@@ -1,7 +1,6 @@
 //! Wave 3 Track 3D — 6-Layer Ragdoll & Articulation Parity Verification Suite.
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "articulation")]
 use baryx_3d::{
     ArticulationJoint, ArticulationSoftLimit, ArticulationTree, Base, IkSettings3d, IkTarget3d,
     JointState, LinkBody, SpatialVec6,
@@ -14,6 +13,8 @@ use baryx_3d::{
 use baryx_3d::{DVec3, World3dF64, World3dF64Snapshot};
 #[cfg(feature = "std")]
 use baryx_3d::{ResidentThreadPool, SimdMode};
+#[cfg(feature = "articulation")]
+use baryx_core::RollbackParticipant;
 use baryx_foundation::math::{atan2, max_f32, sqrt_f32};
 #[cfg(feature = "articulation")]
 use baryx_ragdoll::ArticulatedRagdoll3d;
@@ -838,6 +839,8 @@ fn layer4_dual_space_physics_control_hit_reaction_partial_and_detach() {
         // Snapshot before detachment.
         let mut snap_intact = World3dSnapshot::default();
         world.capture_snapshot(&mut snap_intact);
+        let mut snap_intact_payload = Vec::new();
+        pool.capture_state(&mut snap_intact_payload);
         let intact_digest = world.state_digest(DigestMode::ExactInternal).unwrap();
 
         // Detach left upper arm (bone 4): torso/spine collision re-enabled, forearm stays attached to upper arm!
@@ -891,7 +894,10 @@ fn layer4_dual_space_physics_control_hit_reaction_partial_and_detach() {
         // Snapshot after detachment, roll back to intact, verify bit-exact restore.
         let mut snap_detached = World3dSnapshot::default();
         world.capture_snapshot(&mut snap_detached);
+        let mut snap_detached_payload = Vec::new();
+        pool.capture_state(&mut snap_detached_payload);
         world.restore_snapshot(&snap_intact).unwrap();
+        pool.restore_state(&snap_intact_payload).unwrap();
         assert_eq!(pool.is_limb_detached(slot, 4), Some(false));
         assert!(pool.instance(slot).unwrap().live_joint_id(3).is_some());
         assert!(
@@ -906,6 +912,7 @@ fn layer4_dual_space_physics_control_hit_reaction_partial_and_detach() {
 
         // Restore detached snapshot, then park -> respawn and verify full intact restoration.
         world.restore_snapshot(&snap_detached).unwrap();
+        pool.restore_state(&snap_detached_payload).unwrap();
         assert_eq!(pool.is_limb_detached(slot, 4), Some(true));
         pool.park(&mut world, slot).unwrap();
         let respawned = pool
@@ -1394,6 +1401,8 @@ fn layer6_fifty_cycle_pool_reuse_determinism_rollback_and_f64_25km() {
 
         let mut snap = World3dF64Snapshot::default();
         world.capture_snapshot(&mut snap);
+        let mut snap_payload = Vec::new();
+        pool.capture_state(&mut snap_payload);
         let mut out = vec![Transform3::IDENTITY; asset.bones().len()];
         for tick in 0..20 {
             if tick == 5 {
@@ -1415,6 +1424,7 @@ fn layer6_fifty_cycle_pool_reuse_determinism_rollback_and_f64_25km() {
         );
 
         world.restore_snapshot(&snap).unwrap();
+        pool.restore_state(&snap_payload).unwrap();
         for tick in 0..20 {
             if tick == 5 {
                 pool.apply_hit_reaction(&mut world, slot, 4, Vec3::new(0.0, 0.0, 12.0), 0.7, 0.2)
@@ -1748,15 +1758,17 @@ fn audit_f7_physics_control_rollback_binary_shift_origin_bone_origin_vel_and_ato
         // Snapshot + mutate controls + restore -> must restore `ctrl_a` and digest identically!
         let mut snap = World3dSnapshot::default();
         world.capture_snapshot(&mut snap);
+        let mut snap_payload = Vec::new();
+        pool.capture_state(&mut snap_payload);
         let digest_a = world.state_digest(DigestMode::ExactInternal).unwrap();
 
         pool.set_physics_control(slot, PhysicsControlSettings3d::default())
             .unwrap();
-        assert_ne!(
-            world.state_digest(DigestMode::ExactInternal).unwrap(),
-            digest_a
-        );
+        let mut changed = Vec::new();
+        pool.capture_state(&mut changed);
+        assert_ne!(changed, snap_payload);
         world.restore_snapshot(&snap).unwrap();
+        pool.restore_state(&snap_payload).unwrap();
         assert_eq!(pool.physics_control(slot), Some(ctrl_a.clone()));
         assert_eq!(
             world.state_digest(DigestMode::ExactInternal).unwrap(),
@@ -1766,9 +1778,12 @@ fn audit_f7_physics_control_rollback_binary_shift_origin_bone_origin_vel_and_ato
         // Binary encode/decode roundtrip into a second pool with same topology!
         let mut bytes = Vec::new();
         world.encode_binary_state(&mut bytes).unwrap();
+        let mut bytes_payload = Vec::new();
+        pool.capture_state(&mut bytes_payload);
         let mut world2 = World3d::new();
-        let pool2 = RagdollPool3d::new(&mut world2, asset.clone(), 1, origin).unwrap();
+        let mut pool2 = RagdollPool3d::new(&mut world2, asset.clone(), 1, origin).unwrap();
         world2.decode_binary_state(&bytes).unwrap();
+        pool2.restore_state(&bytes_payload).unwrap();
         assert_eq!(pool2.physics_control(0), Some(ctrl_a.clone()));
         assert_eq!(
             world2.state_digest(DigestMode::ExactInternal).unwrap(),
@@ -1778,6 +1793,7 @@ fn audit_f7_physics_control_rollback_binary_shift_origin_bone_origin_vel_and_ato
         // shift_origin(512.0, 0, 0) shifts world_targets in lockstep -> zero tracking error!
         world.set_gravity(Vec3::ZERO).unwrap();
         world.shift_origin(Vec3::new(512.0, 0.0, 0.0)).unwrap();
+        pool.shift_origin(Vec3::new(512.0, 0.0, 0.0)).unwrap();
         let pelvis_before = world
             .body_transform(pool.instance(slot).unwrap().body_ids()[0])
             .unwrap();
@@ -1835,13 +1851,15 @@ fn audit_f7_physics_control_rollback_binary_shift_origin_bone_origin_vel_and_ato
 
         let mut snap = World3dSnapshot::default();
         world.capture_snapshot(&mut snap);
+        let mut snap_payload = Vec::new();
+        art.capture_state(&mut snap_payload);
         art.set_physics_control(PhysicsControlSettings3d::default())
             .unwrap();
-        assert_ne!(
-            world.state_digest(DigestMode::ExactInternal).unwrap(),
-            digest0
-        );
+        let mut changed = Vec::new();
+        art.capture_state(&mut changed);
+        assert_ne!(changed, snap_payload);
         world.restore_snapshot(&snap).unwrap();
+        art.restore_state(&snap_payload).unwrap();
         assert_eq!(art.physics_control(), ctrl);
         assert_eq!(
             world.state_digest(DigestMode::ExactInternal).unwrap(),
@@ -1849,6 +1867,7 @@ fn audit_f7_physics_control_rollback_binary_shift_origin_bone_origin_vel_and_ato
         );
 
         world.shift_origin(Vec3::new(512.0, 0.0, 0.0)).unwrap();
+        art.shift_origin(Vec3::new(512.0, 0.0, 0.0)).unwrap();
         let p0 = world.articulation_link_pose(art.link_ids()[0]).unwrap().p;
         assert!(p0.x.abs() < 1e-4);
         let gains = RagdollDrive3d {
@@ -1928,6 +1947,9 @@ fn audit_f7_physics_control_rollback_binary_shift_origin_bone_origin_vel_and_ato
         };
 
         world.shift_origin(DVec3::new(512.0, 0.0, -512.0)).unwrap();
+        pool.shift_origin(DVec3::new(512.0, 0.0, -512.0)).unwrap();
+        #[cfg(feature = "articulation")]
+        art.shift_origin(DVec3::new(512.0, 0.0, -512.0)).unwrap();
         let p_pool_before = world
             .body_transform(pool.instance(slot).unwrap().body_ids()[0])
             .unwrap()

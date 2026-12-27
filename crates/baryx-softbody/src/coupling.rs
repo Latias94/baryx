@@ -13,7 +13,7 @@ use baryx_3d::{
 use baryx_foundation::math::{
     Mat3, abs_f32, atan2, clamp_f32, flush_subnormal_f32, max_f32, min_f32, sqrt_f32,
 };
-use baryx_geom3d::SoftBodyVertexHit3d;
+use baryx_geom3d::{ConvexSupport3d, SoftBodyVertexHit3d, closest_points};
 
 /// Per-shape contact overrides negotiated by [`SoftBodyContactListener::on_validate`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -226,7 +226,7 @@ struct CachedShape {
     shape: Shape3d,
     local_tf: Transform3,
     local_aabb: Aabb3,
-    sweep_sphere: Option<(Vec3, f32)>,
+    sweep_geometry: Option<(Vec3, f32)>,
     is_half_space: bool,
     extra_pad: f32,
     sim_tf: Transform3,
@@ -264,6 +264,7 @@ struct PinRow {
 /// Once-per-tick colliding leaf-shape cache and local rigid-body velocity accumulator.
 pub(crate) struct CollidingShapeCache<P: WorldPos3> {
     bvh_shapes: Vec<ShapeId>,
+    moving_shapes: Vec<ShapeId>,
     bodies: Vec<CachedBody<P>>,
     shapes: Vec<CachedShape>,
     pin_rows: Vec<PinRow>,
@@ -276,7 +277,7 @@ pub(crate) struct CollidingShapeCache<P: WorldPos3> {
 }
 
 impl<P: WorldPos3> CollidingShapeCache<P> {
-    pub fn new(_extension_id: u32, a: &SoftBodyAsset3d, c: SoftBodyConfig3d) -> Result<Self> {
+    pub fn new(a: &SoftBodyAsset3d, c: SoftBodyConfig3d) -> Result<Self> {
         let max_n = a.particle_count() + effective_split_capacity(a, c)?;
         let mut bvh_shapes = Vec::new();
         bvh_shapes
@@ -298,6 +299,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
         }
         Ok(Self {
             bvh_shapes,
+            moving_shapes: Vec::with_capacity(64),
             bodies,
             shapes,
             pin_rows,
@@ -506,74 +508,83 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
         };
         view.query_aabb(sb_world_aabb, qf, &mut self.bvh_shapes)?;
 
-        // 4. Resolve (ShapeId -> BodyId) for BVH hits AND check awake moving bodies with per-body
-        //    conservative motion bound `|dp| + R * |dtheta|` (never global max reach!).
+        // The BVH stores current bounds. Extend only the moving-body query,
+        // then refine each prospective entrant before calling the listener.
+        let pad = Vec3::splat(c.rigid_sweep_speed * dt);
+        let moving = QueryFilter3d {
+            body_types: (1 << BodyType::Dynamic as u8) | (1 << BodyType::Kinematic as u8),
+            ..qf
+        };
+        view.query_aabb(
+            Aabb3::new(sb_world_aabb.min - pad, sb_world_aabb.max + pad),
+            moving,
+            &mut self.moving_shapes,
+        )?;
         let world_g = world.gravity();
-        let has_listener = listener.is_some();
-        view.visit_shapes(|sid, owner, desc| {
-            let in_bvh = self.bvh_shapes.binary_search(&sid).is_ok();
-            if !in_bvh {
-                // Static and sleeping shapes never move during `dt`: if not in BVH, they cannot collide.
-                let Some(btype) = view.body_type(owner) else {
-                    return;
-                };
-                if btype == BodyType::Static
-                    || view.is_body_enabled(owner) != Some(true)
-                    || view.is_body_awake(owner) != Some(true)
-                {
-                    return;
-                }
-                if !c.collision_filter.matches(desc.filter) {
-                    return;
-                }
-                if desc.is_sensor && !has_listener {
-                    return;
-                }
-                let Some(pose0) = view.body_transform(owner) else {
-                    return;
-                };
-                if !matches!(desc.shape.baked(), Shape3d::HalfSpace(_)) {
-                    let local_aabb = desc.shape.compute_aabb(desc.local_transform);
-                    let radius_r = local_aabb.max.abs().max(local_aabb.min.abs()).length();
-                    let (dp_len, dtheta) = if let Some(target) =
-                        view.pending_kinematic_target(owner)
-                    {
-                        let dp = target.p.sub_to_f32(pose0.p).length();
-                        let dq = pose0.q.inv_mul(target.q);
-                        let ang = 2.0 * atan2(Vec3::new(dq.x, dq.y, dq.z).length(), abs_f32(dq.w));
-                        (dp, ang)
-                    } else {
-                        let (v0, w0) = view.body_velocity(owner).unwrap_or_default();
-                        let (v1, w1) = view
-                            .try_predicted_step_velocity(owner, dt)
-                            .unwrap_or((v0, w0));
-                        let g_acc = if btype == BodyType::Dynamic {
-                            world_g * view.body_gravity_scale(owner).unwrap_or(0.0)
-                        } else {
-                            Vec3::ZERO
-                        };
-                        let dp =
-                            max_f32(v0.length(), v1.length()) * dt + 0.5 * g_acc.length() * dt * dt;
-                        let ang = max_f32(w0.length(), w1.length()) * dt;
-                        (dp, ang)
-                    };
-                    // Conservative per-body swept bound: |Δp| + R * |Δθ| (CPR-P1-16).
-                    let motion = dp_len + radius_r * dtheta + 1e-4;
-                    let shape_t0 =
-                        pose0
-                            .p
-                            .conservative_world_aabb(desc.shape.compute_aabb(Transform3 {
-                                p: pose0.q.rotate(desc.local_transform.p),
-                                q: pose0.q * desc.local_transform.q,
-                            }));
-                    let pad = Vec3::splat(motion);
-                    let swept = Aabb3::new(shape_t0.min - pad, shape_t0.max + pad);
-                    if !swept.intersects(sb_world_aabb) {
-                        return;
-                    }
-                }
+        let initial = self.bvh_shapes.len();
+        for &sid in &self.moving_shapes {
+            if self.bvh_shapes[..initial].binary_search(&sid).is_ok() {
+                continue;
             }
-
+            let Some(owner) = view.shape_owner(sid) else {
+                continue;
+            };
+            if view.is_body_awake(owner) != Some(true) {
+                continue;
+            }
+            let Some(desc) = view.shape(sid) else {
+                continue;
+            };
+            let Some(start) = view.body_transform(owner) else {
+                continue;
+            };
+            let bounds = desc.shape.compute_aabb(desc.local_transform);
+            // Dynamic bodies rotate around their center of mass. Include the
+            // offset even when the shape is only one part of a compound body.
+            let pivot = world
+                .body_mobility_world(owner)
+                .map_or(Vec3::ZERO, |(com, _, _)| {
+                    start.q.inv_rotate(com.sub_to_f32(start.p))
+                });
+            let radius = (bounds.min - pivot)
+                .abs()
+                .max((bounds.max - pivot).abs())
+                .length();
+            let (travel, turn) = if let Some(end) = view.pending_kinematic_target(owner) {
+                (
+                    end.p.sub_to_f32(start.p).length(),
+                    rotation_angle(start.q, end.q),
+                )
+            } else {
+                let (v, w) = view.body_velocity(owner).unwrap_or_default();
+                let (vp, wp) = view
+                    .try_predicted_step_velocity(owner, dt)
+                    .unwrap_or((v, w));
+                let gravity = world_g * view.body_gravity_scale(owner).unwrap_or(0.);
+                (
+                    max_f32(v.length(), vp.length()) * dt + gravity.length() * dt * dt,
+                    max_f32(w.length(), wp.length()) * dt,
+                )
+            };
+            let reach = Vec3::splat(travel + turn * radius + 1e-4);
+            let tf = Transform3 {
+                p: start.q.rotate(desc.local_transform.p),
+                q: start.q * desc.local_transform.q,
+            };
+            let at_start = start.p.conservative_world_aabb(desc.shape.compute_aabb(tf));
+            if Aabb3::new(at_start.min - reach, at_start.max + reach).intersects(sb_world_aabb) {
+                self.bvh_shapes.push(sid);
+            }
+        }
+        self.bvh_shapes.sort_unstable();
+        for shape_index in 0..self.bvh_shapes.len() {
+            let sid = self.bvh_shapes[shape_index];
+            let Some(desc) = view.shape(sid) else {
+                continue;
+            };
+            let Some(owner) = view.shape_owner(sid) else {
+                continue;
+            };
             let mut settings = SoftBodyContactSettings {
                 inv_mass_scale_soft: 1.0,
                 inv_mass_scale_rigid: 1.0,
@@ -583,7 +594,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             };
             if let Some(l) = listener.as_deref_mut() {
                 if !l.on_validate(owner, sid, &mut settings) {
-                    return;
+                    continue;
                 }
                 settings.inv_mass_scale_soft = if settings.inv_mass_scale_soft.is_finite() {
                     max_f32(0.0, settings.inv_mass_scale_soft)
@@ -610,7 +621,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                     && settings.inv_mass_scale_soft == 0.0
                     && (btype != BodyType::Dynamic || settings.inv_mass_scale_rigid == 0.0)
                 {
-                    return;
+                    continue;
                 }
             }
 
@@ -629,7 +640,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             } else {
                 1e-4
             };
-            let sweep_sphere = convex_sweep_sphere(&desc.shape);
+            let sweep_geometry = convex_sweep_geometry(&desc.shape);
             self.shapes.push(CachedShape {
                 body_id: owner,
                 shape_id: sid,
@@ -637,7 +648,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 shape: desc.shape.clone(),
                 local_tf: desc.local_transform,
                 local_aabb,
-                sweep_sphere,
+                sweep_geometry,
                 is_half_space,
                 extra_pad,
                 sim_tf: Transform3::IDENTITY,
@@ -649,7 +660,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 inv_mass_scale_rigid: settings.inv_mass_scale_rigid,
                 is_sensor: settings.is_sensor,
             });
-        });
+        }
 
         // 5. Canonical total ordering by (BodyId, ShapeId) for bit-exact determinism.
         self.bodies.sort_unstable_by_key(|b| b.id);
@@ -1218,7 +1229,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             if cs.is_sensor {
                 continue;
             }
-            let Some((local_center, shape_radius)) = cs.sweep_sphere else {
+            let Some((local_center, shape_radius)) = cs.sweep_geometry else {
                 continue;
             };
             let cs_body_id = cs.body_id;
@@ -1228,22 +1239,36 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             let cs_restitution = cs.restitution;
             let cs_inv_mass_scale_soft = cs.inv_mass_scale_soft;
             let cs_inv_mass_scale_rigid = cs.inv_mass_scale_rigid;
-            let (s0, s1) = {
-                let rb = &self.bodies[cs_body_idx];
-                if rb.body_type == BodyType::Static || !(rb.was_awake || rb.has_impulse) {
-                    continue;
-                }
-                let local_pt = cs_local_tf.transform_point(local_center);
-                let p0 = rb.prev_pos + rb.prev_rot.rotate(local_pt);
-                let p1 = rb.cur_pos + rb.cur_rot.rotate(local_pt);
-                (p0, p1)
-            };
-            let disp = s1 - s0;
-            if disp.length_squared() < 1e-12 {
+            let rb = &self.bodies[cs_body_idx];
+            if rb.body_type == BodyType::Static || !(rb.was_awake || rb.has_impulse) {
                 continue;
             }
-            let r_eff = shape_radius + c.collision_margin;
-            let pad = Vec3::splat(r_eff);
+            let Some(support) = convex_support(&cs.shape) else {
+                continue;
+            };
+            let local_com = rb.local_com;
+            let local_pt = cs_local_tf.transform_point(local_center);
+            let turn = rotation_angle(rb.prev_rot, rb.cur_rot);
+            let motion = FaceSweep {
+                shape: support,
+                local: cs_local_tf,
+                start: Transform3 {
+                    p: rb.prev_pos,
+                    q: rb.prev_rot,
+                },
+                end: Transform3 {
+                    p: rb.cur_pos,
+                    q: rb.cur_rot,
+                },
+                angular_bound: turn * (local_pt.length() + shape_radius),
+                margin: c.collision_margin,
+            };
+            if motion.angular_bound == 0. && (rb.cur_pos - rb.prev_pos).length_squared() < 1e-12 {
+                continue;
+            }
+            let s0 = rb.prev_pos + rb.prev_rot.rotate(local_pt);
+            let s1 = rb.cur_pos + rb.cur_rot.rotate(local_pt);
+            let pad = Vec3::splat(shape_radius + c.collision_margin + turn * local_pt.length());
             let sweep_lo = s0.min(s1) - pad;
             let sweep_hi = s0.max(s1) + pad;
 
@@ -1350,32 +1375,14 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 }
                 let n_face = cross * (1.0 / area2);
 
-                let rel_disp = disp - v_avg * h;
-                let dir_dot = rel_disp.dot(n_face);
-                let (n_hit, speed_along) = if dir_dot >= 0.0 {
-                    (n_face, dir_dot)
-                } else {
-                    (-n_face, -dir_dot)
+                let Some((n_hit, witness, arm, pen)) =
+                    motion.cast([p0, p1, p2], v_avg * h, n_face, local_com)
+                else {
+                    continue;
                 };
-                if speed_along < 1e-8 {
-                    continue;
-                }
-                // Check whether the swept sphere approaches or crosses the triangle plane.
-                let d0 = (s0 - p0_start).dot(n_hit);
-                let d1 = (s1 - p0).dot(n_hit);
-                // Sphere was on the incoming side (or touching) and penetrated/crossed during h.
-                if d0 > 0.0 || d1 < -r_eff {
-                    continue;
-                }
-                let t_plane = clamp_f32(-d0 / speed_along, 0.0, 1.0);
-                let q = s1 - rel_disp * (1.0 - t_plane);
-                let (bary, closest) = closest_barycentric_on_triangle(q, p0, p1, p2);
-                if (q - closest).length_squared() > r_eff * r_eff {
-                    continue;
-                }
-
+                let (bary, closest) = closest_barycentric_on_triangle(witness, p0, p1, p2);
                 let rb = &mut self.bodies[cs_body_idx];
-                let r2 = closest - rb.cur_com;
+                let r2 = arm;
                 let v_rb = rb.lin_vel + rb.ang_vel.cross(r2);
                 let v_tri = v0 * bary[0] + v1 * bary[1] + v2 * bary[2];
                 let vn = (v_tri - v_rb).dot(n_hit);
@@ -1390,19 +1397,19 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 let dyn_active = rb.body_type == BodyType::Dynamic && cs_inv_mass_scale_rigid > 0.0;
                 let local_active = self.local_frame_active;
                 let ref_q = self.ref_q_u;
-                let w_rb_n = if dyn_active {
-                    let rxn = r2.cross(n_hit);
-                    let lin = if local_active {
-                        n_hit.dot(rb.cur_inv_mass.mul_vec3(n_hit))
-                    } else {
-                        n_hit.x * n_hit.x * rb.inv_mass.x
-                            + n_hit.y * n_hit.y * rb.inv_mass.y
-                            + n_hit.z * n_hit.z * rb.inv_mass.z
-                    };
-                    let ang = rxn.dot(rb.cur_inv_i.mul_vec3(rxn));
-                    (lin + ang) * cs_inv_mass_scale_rigid
+                // Translation alone is available for position pullback. The
+                // impulse also acts through the contact's angular lever arm.
+                let mobility = if dyn_active {
+                    rb.cur_inv_mass.mul_vec3(n_hit) * cs_inv_mass_scale_rigid
                 } else {
-                    0.0
+                    Vec3::ZERO
+                };
+                let linear_weight = n_hit.dot(mobility);
+                let rxn = r2.cross(n_hit);
+                let w_rb_n = if dyn_active {
+                    linear_weight + rxn.dot(rb.cur_inv_i.mul_vec3(rxn)) * cs_inv_mass_scale_rigid
+                } else {
+                    0.
                 };
                 let w_eff = w_tri + w_rb_n;
                 if w_eff <= 1e-30 {
@@ -1418,8 +1425,14 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 finite(j_vec.is_finite())?;
 
                 // Pure position separation along n_hit so the bullet stays behind the cloth face.
-                let pen = max_f32(0.0, d1 + r_eff);
-                let push_scale = pen / w_eff;
+
+                let position_weight = w_tri + linear_weight;
+                let push_scale = if position_weight > 1e-30 {
+                    pen / position_weight
+                } else {
+                    0.
+                };
+                let shift_sim = mobility * push_scale;
                 let verts = [i0, i1, i2];
                 for k in 0..3 {
                     let vi = verts[k];
@@ -1444,7 +1457,6 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                         rb.ang_vel_w += rb.cur_inv_i_w.mul_vec3(l_rb_w);
                         rb.lin_vel = ref_q.inv_rotate(rb.lin_vel_w);
                         rb.ang_vel = ref_q.inv_rotate(rb.ang_vel_w);
-                        let shift_sim = n_hit * (push_scale * w_rb_n);
                         rb.cur_com -= shift_sim;
                         rb.cur_pos = rb.cur_com - rb.cur_rot.rotate(rb.local_com);
                         rb.face_pullback_w += ref_q.rotate(shift_sim);
@@ -1464,8 +1476,8 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                         rb.lin_vel_w = rb.lin_vel;
                         rb.ang_vel_w = rb.ang_vel;
                         // Pull predicted center back to the impact surface for subsequent substeps.
-                        rb.face_pullback_w += n_hit * (push_scale * w_rb_n);
-                        rb.cur_com -= n_hit * (push_scale * w_rb_n);
+                        rb.face_pullback_w += shift_sim;
+                        rb.cur_com -= shift_sim;
                         rb.cur_pos = rb.cur_com - rb.cur_rot.rotate(rb.local_com);
                         rb.cur_com_w = rb.cur_com;
                         rb.cur_pos_w = rb.cur_pos;
@@ -1505,10 +1517,21 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             if rb.body_type != BodyType::Dynamic || !rb.has_impulse {
                 continue;
             }
+            if rb.face_pullback_w != Vec3::ZERO {
+                let pose = world
+                    .body_transform(rb.id)
+                    .ok_or(PhysicsError::InvalidHandle)?;
+                world.sync_body_transform(
+                    rb.id,
+                    pose.p.add_f32(-rb.face_pullback_w),
+                    pose.q,
+                    false,
+                )?;
+            }
             if rb.accum_lin_impulse == Vec3::ZERO && rb.accum_ang_impulse == Vec3::ZERO {
                 continue;
             }
-            if !rb.was_awake {
+            if !rb.was_awake && rb.face_pullback_w == Vec3::ZERO {
                 let dv = Vec3::new(
                     rb.accum_lin_impulse.x * rb.inv_mass.x,
                     rb.accum_lin_impulse.y * rb.inv_mass.y,
@@ -1597,29 +1620,111 @@ fn collide_vertex_against_cached<P: WorldPos3>(
     )
 }
 
-fn convex_sweep_sphere(shape: &Shape3d) -> Option<(Vec3, f32)> {
-    match shape.baked() {
-        Shape3d::Sphere(s) => Some((s.center, s.radius)),
-        Shape3d::Capsule(c) => Some(((c.a + c.b) * 0.5, c.radius)),
-        Shape3d::Box(b) => Some((
-            Vec3::ZERO,
-            min_f32(
-                b.half_extents.x,
-                min_f32(b.half_extents.y, b.half_extents.z),
-            ),
-        )),
-        Shape3d::Cylinder(c) => Some((Vec3::ZERO, min_f32(c.radius, c.half_height))),
-        Shape3d::TaperedCapsule(c) => Some(((c.a + c.b) * 0.5, min_f32(c.radius_a, c.radius_b))),
-        Shape3d::ConvexHull(h) => {
-            let aabb = shape.compute_aabb(Transform3::IDENTITY);
-            let half = (aabb.max - aabb.min) * 0.5;
-            Some((
-                aabb.center(),
-                min_f32(half.x, min_f32(half.y, half.z)) + h.radius(),
-            ))
-        }
-        _ => None,
+fn rotation_angle(a: Quat, b: Quat) -> f32 {
+    let q = a.inv_mul(b);
+    2. * atan2(Vec3::new(q.x, q.y, q.z).length(), abs_f32(q.w))
+}
+
+fn convex_support(shape: &Shape3d) -> Option<&dyn ConvexSupport3d> {
+    Some(match shape.baked() {
+        Shape3d::Sphere(x) => x,
+        Shape3d::Capsule(x) => x,
+        Shape3d::TaperedCapsule(x) => x,
+        Shape3d::Box(x) => x,
+        Shape3d::Cylinder(x) => x,
+        Shape3d::TaperedCylinder(x) => x,
+        Shape3d::ConvexHull(x) => x.as_ref(),
+        _ => return None,
+    })
+}
+
+struct Triangle([Vec3; 3]);
+impl ConvexSupport3d for Triangle {
+    fn support(&self, d: Vec3) -> Vec3 {
+        let [a, b, c] = self.0;
+        let ab = if (b - a).dot(d) > 0. { b } else { a };
+        if (c - ab).dot(d) > 0. { c } else { ab }
     }
+}
+
+struct FaceSweep<'a> {
+    shape: &'a dyn ConvexSupport3d,
+    local: Transform3,
+    start: Transform3,
+    end: Transform3,
+    angular_bound: f32,
+    margin: f32,
+}
+impl FaceSweep<'_> {
+    // Conservative advancement in the translating face frame. GJK witnesses
+    // include primitive margins. Only a separating plane bounds the next step.
+    fn cast(
+        &self,
+        vertices: [Vec3; 3],
+        travel: Vec3,
+        face_normal: Vec3,
+        com: Vec3,
+    ) -> Option<(Vec3, Vec3, Vec3, f32)> {
+        let tri = Triangle(vertices);
+        let delta = self.end.p - self.start.p - travel;
+        let mut t = 0.;
+        let mut normal = if delta.dot(face_normal) >= 0. {
+            face_normal
+        } else {
+            -face_normal
+        };
+        for _ in 0..64 {
+            let q = self.start.q.slerp(self.end.q, t);
+            let p = self.start.p + travel + delta * t;
+            let tf = Transform3 {
+                p: p + q.rotate(self.local.p),
+                q: q * self.local.q,
+            };
+            let (rigid, face) = closest_points(self.shape, tf, &tri, Transform3::IDENTITY)?;
+            let diff = face - rigid;
+            let distance = diff.length();
+            if distance > 1e-6 {
+                normal = diff * (1. / distance);
+            }
+            if distance <= self.margin + 1e-5 {
+                if t == 0. && distance <= 1e-6 && (p - vertices[0]).dot(normal) > 0. {
+                    normal = -normal;
+                }
+                let end_q = self.end.q * self.local.q;
+                let extreme = self.shape.support(end_q.inv_rotate(normal));
+                let end = self.end.p + self.end.q.rotate(self.local.transform_point(extreme));
+                let depth = (end - face).dot(normal) + self.shape.radius() + self.margin;
+                return Some((normal, face, rigid - p - q.rotate(com), max_f32(0., depth)));
+            }
+            let speed = delta.dot(normal) + self.angular_bound;
+            if speed <= 1e-9 {
+                return None;
+            }
+            let support = tf.transform_point(self.shape.support(tf.q.inv_rotate(normal)));
+            let gap =
+                (tri.support(-normal) - support).dot(normal) - self.shape.radius() - self.margin;
+            t += max_f32(gap, 1e-6) / speed;
+            if t > 1. {
+                return None;
+            }
+        }
+        None
+    }
+}
+
+fn convex_sweep_geometry(shape: &Shape3d) -> Option<(Vec3, f32)> {
+    // Keep the complete convex extent for the face CCD broadphase.  The old
+    // implementation used the inscribed radius, which could tunnel a box,
+    // cylinder, tapered cylinder, or hull through a cloth face.
+    if shape.is_concave() || matches!(shape.baked(), Shape3d::HalfSpace(_) | Shape3d::Empty(_)) {
+        return None;
+    }
+    let aabb = shape.compute_aabb(Transform3::IDENTITY);
+    if aabb == Aabb3::EMPTY {
+        return None;
+    }
+    let center = aabb.center();
+    Some((center, (aabb.max - center).length()))
 }
 
 fn closest_barycentric_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> ([f32; 3], Vec3) {

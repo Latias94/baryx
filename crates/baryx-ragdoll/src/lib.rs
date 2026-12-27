@@ -22,13 +22,14 @@
 //!
 //! ## Fixed tick and rollback
 //!
-//! Preallocate and register a [`RagdollPool3d`] before taking rollback snapshots (extension
-//! schema version `1`). Call [`RagdollPool3d::step`] to publish active targets and advance
+//! Capture the pool's [participant state](baryx_core::RollbackParticipant) alongside
+//! each host snapshot. Call [`RagdollPool3d::step`] to publish active targets and advance
 //! the world, or [`RagdollPool3d::prepare_step`] on each active pool followed by one host
 //! world step.
 //!
 //! ```rust
 //! use baryx_3d::{BodyPose3d, PhysicsError, Quat, Vec3, World3d};
+//! use baryx_core::RollbackParticipant;
 //! use baryx_ragdoll::{
 //!     PhysicsControlSettings3d, RagdollAsset3d, RagdollMode, RagdollPool3d, WorldSpaceControl3d,
 //! };
@@ -54,7 +55,15 @@
 //! )?;
 //! pool.set_world_control_poses(slot, &animation)?;
 //! pool.apply_hit_reaction(&mut world, slot, 2, Vec3::Z * 4.0, 0.7, 0.25)?;
+//! let mut host = baryx_3d::World3dSnapshot::default();
+//! let mut payload = Vec::new();
+//! world.capture_snapshot(&mut host);
+//! pool.capture_state(&mut payload);
 //! pool.step(&mut world, 1.0 / 60.0)?;
+//! pool.project_joint_positions(&mut world, 2)?;
+//! pool.validate_state(&payload)?;
+//! world.restore_snapshot(&host)?;
+//! pool.restore_state(&payload)?;
 //! pool.set_subtree_mode(&mut world, slot, 3, RagdollMode::Dynamic)?;
 //! pool.detach_limb(&mut world, slot, 3)?;
 //! pool.park(&mut world, slot)?;

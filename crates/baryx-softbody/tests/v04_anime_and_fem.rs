@@ -5,6 +5,7 @@
 
 use ::core::f32::consts::{PI, TAU};
 use baryx_3d::*;
+use baryx_core::RollbackParticipant;
 use baryx_foundation::math::{abs_f32, clamp_f32, cos, max_f32, sin, sqrt_f32};
 use baryx_softbody::*;
 
@@ -1001,6 +1002,8 @@ fn layer4_vertex_split_tearing_mass_conservation_manifold_and_rollback() {
     let mass_before = ctrl.total_mass();
     let mut snap_before = World3dSnapshot::default();
     w.capture_snapshot(&mut snap_before);
+    let mut snap_before_payload = Vec::new();
+    ctrl.capture_state(&mut snap_before_payload);
     let digest_before = ctrl.state_digest();
 
     let mut total_events = 0usize;
@@ -1050,16 +1053,20 @@ fn layer4_vertex_split_tearing_mass_conservation_manifold_and_rollback() {
     // Capture post-split snapshot, rollback to pre-split, verify 0-bit match, then restore post-split!
     let mut snap_after = World3dSnapshot::default();
     w.capture_snapshot(&mut snap_after);
+    let mut snap_after_payload = Vec::new();
+    ctrl.capture_state(&mut snap_after_payload);
     let digest_after = ctrl.state_digest();
     let splits_after = ctrl.split_vertex_count();
 
     w.restore_snapshot(&snap_before).unwrap();
+    ctrl.restore_state(&snap_before_payload).unwrap();
     assert_eq!(ctrl.state_digest(), digest_before);
     assert_eq!(ctrl.split_vertex_count(), 0);
     assert_eq!(ctrl.particle_count(), asset.particle_count());
     assert!(abs_f32(ctrl.total_mass() - mass_before) < 1e-6);
 
     w.restore_snapshot(&snap_after).unwrap();
+    ctrl.restore_state(&snap_after_payload).unwrap();
     assert_eq!(ctrl.state_digest(), digest_after);
     assert_eq!(ctrl.split_vertex_count(), splits_after);
     assert!(abs_f32(ctrl.total_mass() - mass_before) < 1e-5);
@@ -1095,6 +1102,8 @@ fn layer4_plasticity_retains_dent_and_crease_with_clean_rollback() {
 
     let mut snap_init = World3dSnapshot::default();
     w.capture_snapshot(&mut snap_init);
+    let mut snap_init_payload = Vec::new();
+    ctrl.capture_state(&mut snap_init_payload);
     let digest_init = ctrl.state_digest();
 
     // Stretch AND fold the cloth beyond yield thresholds!
@@ -1146,9 +1155,12 @@ fn layer4_plasticity_retains_dent_and_crease_with_clean_rollback() {
     // Verify 0-bit Tier-1 rollback restores initial elastic rest state cleanly!
     let mut snap_plastic = World3dSnapshot::default();
     w.capture_snapshot(&mut snap_plastic);
+    let mut snap_plastic_payload = Vec::new();
+    ctrl.capture_state(&mut snap_plastic_payload);
     let digest_plastic = ctrl.state_digest();
 
     w.restore_snapshot(&snap_init).unwrap();
+    ctrl.restore_state(&snap_init_payload).unwrap();
     assert_eq!(ctrl.state_digest(), digest_init);
     for i in 0..asset.distance_constraints().len() {
         assert_eq!(
@@ -1157,6 +1169,7 @@ fn layer4_plasticity_retains_dent_and_crease_with_clean_rollback() {
         );
     }
     w.restore_snapshot(&snap_plastic).unwrap();
+    ctrl.restore_state(&snap_plastic_payload).unwrap();
     assert_eq!(ctrl.state_digest(), digest_plastic);
 }
 
@@ -1658,6 +1671,8 @@ fn layer5_f64_world_fifty_kilometre_v04_parity() {
     hair.step(&mut w, DT).unwrap();
     let mut snap = World3dF64Snapshot::default();
     w.capture_snapshot(&mut snap);
+    let mut snap_payload = Vec::new();
+    hair.capture_state(&mut snap_payload);
     let saved = hair.state_digest();
     hair.on_teleport(BodyPose3d::new(
         far_origin + DVec3::new(100.0, 0.0, 0.0),
@@ -1667,5 +1682,6 @@ fn layer5_f64_world_fifty_kilometre_v04_parity() {
     hair.step(&mut w, DT).unwrap();
     assert_ne!(hair.state_digest(), saved);
     w.restore_snapshot(&snap).unwrap();
+    hair.restore_state(&snap_payload).unwrap();
     assert_eq!(hair.state_digest(), saved);
 }

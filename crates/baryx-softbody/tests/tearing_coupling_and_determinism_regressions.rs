@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use baryx_3d::*;
+use baryx_core::RollbackParticipant;
 use baryx_foundation::math::{abs_f32, max_f32, min_f32, sqrt_f32};
 use baryx_softbody::*;
 use std::f32::consts::{FRAC_PI_2, PI};
@@ -1661,6 +1662,8 @@ fn tier1_baryxwld_binary_roundtrip_continues_bit_identically() {
 
     let mut bytes = Vec::new();
     w_a.encode_binary_state(&mut bytes).unwrap();
+    let mut bytes_payload = Vec::new();
+    sb_a.capture_state(&mut bytes_payload);
     let digest_before = (
         sb_a.state_digest(),
         w_a.state_digest(DigestMode::ExactInternal).unwrap(),
@@ -1668,6 +1671,7 @@ fn tier1_baryxwld_binary_roundtrip_continues_bit_identically() {
 
     let (mut w_b, mut sb_b) = make_scene();
     w_b.decode_binary_state(&bytes).unwrap();
+    sb_b.restore_state(&bytes_payload).unwrap();
     assert_eq!(
         digest_before,
         (
@@ -1803,6 +1807,76 @@ fn softbody_features_bit_exact_across_simd_and_workers() {
                 run(mode, &pool),
                 "Wave R3 parity mismatch for {mode:?} with {workers} workers"
             );
+        }
+    }
+}
+
+#[test]
+fn oriented_convex_face_sweeps_distinguish_tip_hits_from_near_misses() {
+    let half = Vec3::new(0.04, 0.5, 0.04);
+    for shape in [
+        Shape3d::Capsule(Capsule3d::try_from_segment(-Vec3::Y * 0.5, Vec3::Y * 0.5, 0.04).unwrap()),
+        Shape3d::Box(Box3d::try_new(half).unwrap()),
+        Shape3d::Cylinder(Cylinder3d::try_new(0.5, 0.04).unwrap()),
+        Shape3d::TaperedCylinder(TaperedCylinder3d::try_sharp(0.5, 0.07, 0.03).unwrap()),
+        Shape3d::ConvexHull(Arc::new(ConvexHull3d::from_box(half).unwrap())),
+    ] {
+        for hit in [false, true] {
+            let mut world = World3d::new();
+            world.set_gravity(Vec3::ZERO).unwrap();
+            let face = SoftBodyAsset3d::try_new(
+                vec![
+                    Vec3::new(-2., -2., 0.),
+                    Vec3::new(0., -2., 0.),
+                    Vec3::new(0., 2., 0.),
+                ],
+                vec![1.; 3],
+                vec![0.01; 3],
+                vec![],
+                vec![],
+                vec![],
+            )
+            .unwrap()
+            .with_faces(vec![[0, 1, 2]])
+            .unwrap();
+            let mut cloth = SoftBodyController3d::register(
+                &mut world,
+                1,
+                face,
+                BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+                SoftBodyConfig3d {
+                    substeps: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let start = Vec3::new(0.26, 0., -0.3);
+            let mut desc = BodyDesc3d::dynamic_at(start);
+            desc.linear_velocity = Vec3::Z * 40.;
+            let id = world.create_body(desc).unwrap();
+            let mut collider = ShapeDesc3d::new(shape.clone());
+            if hit {
+                collider.local_transform.q = Quat::from_axis_angle(Vec3::Z, FRAC_PI_2);
+            }
+            collider.density = 500.;
+            world.attach_shape(id, collider).unwrap();
+            // Inspect writeback before host integration can move the body.
+            cloth
+                .prepare_step(&mut world, DT, &InlineScheduler)
+                .unwrap();
+            let end = world.body_transform(id).unwrap().p;
+            let velocity = world.body_velocity(id).unwrap().0;
+            assert_eq!(!cloth.manifold().is_empty(), hit, "{shape:?}");
+            if hit {
+                assert!(
+                    end.z < start.z && velocity.z < 40.,
+                    "{shape:?} {end:?} {velocity:?}"
+                );
+                assert!(cloth.particle_velocities().iter().any(|v| v.z > 0.));
+            } else {
+                assert_eq!(end, start);
+                assert_eq!(velocity, Vec3::Z * 40.);
+            }
         }
     }
 }

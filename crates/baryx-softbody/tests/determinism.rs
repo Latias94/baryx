@@ -119,13 +119,13 @@ fn portable_trace() {
         }
     }
     // One fixed reference shared by native and wasm32, including the rigid host.
-    // Regenerated after Phase H exact O(1) `body_mobility_world`, `Mat3` box-box narrowphase,
-    // and symmetric 2x2 paired Finish(1) propagation.
+    // The host digest now excludes participants. The separate controller digests
+    // include the rigid sweep speed used by the broadphase.
     assert_eq!(
         h.finalize(),
         [
-            206, 22, 78, 111, 106, 245, 22, 53, 60, 133, 138, 127, 96, 161, 151, 129, 93, 170, 192,
-            158, 251, 59, 59, 253, 45, 216, 82, 213, 17, 194, 209, 34
+            242, 254, 125, 126, 31, 206, 157, 0, 160, 146, 242, 12, 50, 33, 190, 9, 4, 3, 110, 250,
+            247, 67, 176, 60, 90, 184, 156, 63, 153, 166, 18, 65
         ]
     );
 }

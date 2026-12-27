@@ -2,6 +2,7 @@
 #![cfg(feature = "std")]
 #![forbid(unsafe_code)]
 use baryx_3d::{core::disjoint::CountingSystem, *};
+use baryx_core::RollbackParticipant;
 use baryx_softbody::*;
 
 #[path = "v05/steady.rs"]
@@ -12,6 +13,7 @@ static COUNTER: CountingSystem = CountingSystem::new();
 
 #[test]
 fn step_capture_restore_reuse_storage() {
+    distant_static_shapes_are_not_candidates();
     v05::large_faces();
     v05::palette_sweep_and_readback();
     let mut w = World3d::new();
@@ -60,6 +62,7 @@ fn step_capture_restore_reuse_storage() {
     let mut cube_pos = vec![Vec3::ZERO; cube.particle_count()];
     let mut sheet_vel = vec![Vec3::ZERO; sheet.particle_count()];
     let mut sheet_rel = vec![Vec3::ZERO; sheet.particle_count()];
+    let mut sheet_payload = Vec::new();
     let mut tick = |parallel: bool| {
         let dt = 1. / 60.;
         cube.prepare_step(&mut w, dt, &InlineScheduler).unwrap();
@@ -69,6 +72,10 @@ fn step_capture_restore_reuse_storage() {
             sheet.step(&mut w, dt).unwrap();
         }
         let index = w.step_index();
+        sheet_payload.clear();
+        sheet.capture_state(&mut sheet_payload);
+        sheet.validate_state(&sheet_payload).unwrap();
+        sheet.restore_state(&sheet_payload).unwrap();
         w.capture_snapshot(ring.capture_slot_for_step(index));
         w.restore_snapshot(ring.find_step(index).unwrap()).unwrap();
         assert_eq!(cube.read_positions(&mut cube_pos).unwrap(), cube_pos.len());
@@ -285,6 +292,7 @@ fn step_capture_restore_reuse_storage() {
     let mut render_cloth = vec![Vec3::ZERO; cloth_skin.render_vertex_count()];
     let mut render_hair = vec![Vec3::ZERO; hair_bind.render_vertex_count()];
 
+    let mut cloth4_payload = Vec::new();
     let mut tick_v04 = |step_i: u32, do_tear: bool| {
         if do_tear {
             let _ = cloth4.tear_edge(5).unwrap();
@@ -315,6 +323,10 @@ fn step_capture_restore_reuse_storage() {
         fem4.prepare_step(&mut w4, dt, &InlineScheduler).unwrap();
         cloth4.step(&mut w4, dt).unwrap();
         let idx = w4.step_index();
+        cloth4_payload.clear();
+        cloth4.capture_state(&mut cloth4_payload);
+        cloth4.validate_state(&cloth4_payload).unwrap();
+        cloth4.restore_state(&cloth4_payload).unwrap();
         w4.capture_snapshot(ring4.capture_slot_for_step(idx));
         w4.restore_snapshot(ring4.find_step(idx).unwrap()).unwrap();
         cloth_skin
@@ -340,4 +352,43 @@ fn step_capture_restore_reuse_storage() {
         before_v04,
         "v0.4 step/capture/restore/skinning/vertex-split must perform 0 steady-state allocations"
     );
+}
+
+fn distant_static_shapes_are_not_candidates() {
+    struct Count(usize);
+    impl SoftBodyContactListener for Count {
+        fn on_validate(&mut self, _: BodyId, _: ShapeId, _: &mut SoftBodyContactSettings) -> bool {
+            self.0 += 1;
+            false
+        }
+    }
+    let mut world = World3d::new();
+    world.set_gravity(Vec3::ZERO).unwrap();
+    let sphere = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.1).unwrap()));
+    for i in 0..=2000 {
+        let id = world
+            .create_body(BodyDesc3d::static_at(Vec3::X * (i as f32 * 200.)))
+            .unwrap();
+        world.attach_shape(id, sphere.clone()).unwrap();
+    }
+    let mut cloth = SoftBodyController3d::register(
+        &mut world,
+        1,
+        SoftBodyAsset3d::cloth_grid(2, 2, 0.2, 0.01, 0., 0.).unwrap(),
+        BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+        Default::default(),
+    )
+    .unwrap();
+    for i in 0..12 {
+        let mut count = Count(0);
+        let before = COUNTER.counts();
+        cloth
+            .prepare_step_with_listener(&mut world, 1. / 60., &InlineScheduler, &mut count)
+            .unwrap();
+        assert_eq!(count.0, 1);
+        if i >= 4 {
+            assert_eq!(before, COUNTER.counts());
+        }
+        world.step(1. / 60.).unwrap();
+    }
 }

@@ -1,5 +1,6 @@
 //! Stream consistency across rollback, topology changes, precision and scheduling.
 use super::*;
+use baryx_core::RollbackParticipant;
 
 #[test]
 fn render_adjacency_tracks_tear_and_rollback() {
@@ -24,6 +25,8 @@ fn render_adjacency_tracks_tear_and_rollback() {
     let mut out = [RenderVertex3d::default(); 4];
     let mut snapshot = World3dSnapshot::default();
     w.capture_snapshot(&mut snapshot);
+    let mut snapshot_payload = Vec::new();
+    c.capture_state(&mut snapshot_payload);
     let first = c
         .write_render_vertices(Vec3::ZERO, None, &mut out, &mut s)
         .unwrap();
@@ -37,6 +40,7 @@ fn render_adjacency_tracks_tear_and_rollback() {
     assert_eq!(out[0].normal, [1., 0., 0., 0.]);
     assert_eq!(out[1].normal, [0., 1., 0., 0.]);
     w.restore_snapshot(&snapshot).unwrap();
+    c.restore_state(&snapshot_payload).unwrap();
     let restored = c
         .write_render_vertices(Vec3::ZERO, None, &mut out, &mut s)
         .unwrap();

@@ -1,6 +1,7 @@
 //! Wave 5A soft-body animation, rollback, contact and material regressions.
 #![forbid(unsafe_code)]
 use baryx_3d::*;
+use baryx_core::RollbackParticipant;
 use baryx_foundation::math::{exp, powf};
 use baryx_softbody::*;
 
@@ -75,14 +76,18 @@ fn canonical_inputs_survive_cached_reference_patch_restore_and_origin_shift() {
         assert_eq!(c.lod_state().blend.to_bits(), 0);
         let mut snapshot = Snapshot::default();
         w.capture_snapshot(&mut snapshot);
+        let mut snapshot_payload = Vec::new();
+        c.capture_state(&mut snapshot_payload);
         let run = |w: &mut World3d, c: &mut SoftBodyController3d| {
             w.shift_origin(Vec3::Z).unwrap();
+            c.shift_origin(Vec3::Z).unwrap();
             c.on_teleport(pose).unwrap();
             c.step(w, DT).unwrap();
             c.state_digest()
         };
         let result = run(&mut w, &mut c);
         w.restore_snapshot(&snapshot).unwrap();
+        c.restore_state(&snapshot_payload).unwrap();
         assert_eq!(result, run(&mut w, &mut c));
         result
     }
@@ -146,6 +151,8 @@ fn animated_trace(mode: SimdMode, stiffness: f32) -> [u8; 32] {
     c.apply_skeleton_binding(&b).unwrap();
     let mut snap = Snapshot::default();
     w.capture_snapshot(&mut snap);
+    let mut snap_payload = Vec::new();
+    c.capture_state(&mut snap_payload);
     let saved = b.capture_snapshot();
     let run = |w: &mut World3d, c: &mut SoftBodyController3d, b: &mut SkeletonBinding3d| {
         c.step(w, DT).unwrap();
@@ -170,6 +177,7 @@ fn animated_trace(mode: SimdMode, stiffness: f32) -> [u8; 32] {
     b.restore_snapshot(&saved).unwrap();
     assert_eq!(saved, b.clone().capture_snapshot());
     w.restore_snapshot(&snap).unwrap();
+    c.restore_state(&snap_payload).unwrap();
     assert_eq!(expected, run(&mut w, &mut c, &mut b));
     expected
 }
@@ -444,6 +452,8 @@ fn runtime_unpin_splits_conservatively_and_spare_wind_replays() {
     c.set_wind(Vec3::Y * 10.).unwrap();
     let mut snap = Snapshot::default();
     w.capture_snapshot(&mut snap);
+    let mut snap_payload = Vec::new();
+    c.capture_state(&mut snap_payload);
     let run = |w: &mut World3d, c: &mut SoftBodyController3d| {
         c.step(w, DT).unwrap();
         assert!(c.tear_edge(0).unwrap());
@@ -455,6 +465,7 @@ fn runtime_unpin_splits_conservatively_and_spare_wind_replays() {
     };
     let digest = run(&mut w, &mut c);
     w.restore_snapshot(&snap).unwrap();
+    c.restore_state(&snap_payload).unwrap();
     assert_eq!(run(&mut w, &mut c), digest);
 }
 
@@ -736,8 +747,11 @@ fn manual_collar_pin_survives_binding_restore_and_mode_switch() {
     c.set_particle_pin(0, rest[0]).unwrap();
     let mut snapshot = World3dSnapshot::default();
     w.capture_snapshot(&mut snapshot);
+    let mut snapshot_payload = Vec::new();
+    c.capture_state(&mut snapshot_payload);
     c.clear_particle_pin(0).unwrap();
     w.restore_snapshot(&snapshot).unwrap();
+    c.restore_state(&snapshot_payload).unwrap();
     for dz in [0.02, 0.04] {
         bones
             .update_bone_transforms(

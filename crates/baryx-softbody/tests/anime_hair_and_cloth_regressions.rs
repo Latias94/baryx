@@ -4,6 +4,7 @@ use baryx_3d::{
     BodyDesc3d, BodyPose3d, Box3d, DVec3, DebugDraw3d, DigestMode, LockedAxes3d, PhysicsError,
     Quat, Shape3d, ShapeDesc3d, Vec3, World3d, World3dF64, World3dSnapshot,
 };
+use baryx_core::RollbackParticipant;
 use baryx_foundation::math::{Mat3, abs_f32, abs_f64, max_f32, sqrt_f32};
 use baryx_softbody::{
     AngleLimit3d, ClothProxySkinning3d, CosseratRodConstraint3d, DistanceConstraint3d,
@@ -95,12 +96,15 @@ fn g1_plane_normal_and_vortex_axis_bit_exact_roundtrip_zero_ulp_drift() {
 
     let mut snap1 = Vec::new();
     w.encode_binary_state(&mut snap1).unwrap();
+    let mut snap1_payload = Vec::new();
+    ctrl.capture_state(&mut snap1_payload);
     let h1 = (
         ctrl.state_digest(),
         w.state_digest(DigestMode::ExactInternal).unwrap(),
     );
 
     w.decode_binary_state(&snap1).unwrap();
+    ctrl.restore_state(&snap1_payload).unwrap();
     let mut snap2 = Vec::new();
     w.encode_binary_state(&mut snap2).unwrap();
     let h2 = (
@@ -112,7 +116,10 @@ fn g1_plane_normal_and_vortex_axis_bit_exact_roundtrip_zero_ulp_drift() {
     assert_eq!(h1, h2);
     // Confirm the exact 0x3f3504f3 pattern appears inside the snapshot payload for both plane & vortex.
     let needle = diag_expected.to_le_bytes();
-    let occurrences = snap1.windows(4).filter(|w| *w == needle).count();
+    let mut snap2_payload = Vec::new();
+    ctrl.capture_state(&mut snap2_payload);
+    assert_eq!(snap1_payload, snap2_payload);
+    let occurrences = snap1_payload.windows(4).filter(|w| *w == needle).count();
     assert!(
         occurrences >= 4,
         "expected >= 4 occurrences of exact diagonal unit bits 0x3f3504f3, got {occurrences}"
@@ -193,7 +200,10 @@ fn g1_cross_world_restore_preserves_initial_rot_for_hair_and_lod() {
     ctrl_rot.step(&mut w_rot, DT).unwrap();
     let mut snap_rot = Vec::new();
     w_rot.encode_binary_state(&mut snap_rot).unwrap();
+    let mut snap_rot_payload = Vec::new();
+    ctrl_rot.capture_state(&mut snap_rot_payload);
     w_id.decode_binary_state(&snap_rot).unwrap();
+    ctrl_id.restore_state(&snap_rot_payload).unwrap();
     for _ in 0..10 {
         ctrl_rot.step(&mut w_rot, DT).unwrap();
         ctrl_id.step(&mut w_id, DT).unwrap();
@@ -214,7 +224,10 @@ fn g1_cross_world_restore_preserves_initial_rot_for_hair_and_lod() {
     ctrl_id2.step(&mut w_id2, DT).unwrap();
     let mut snap_id = Vec::new();
     w_id2.encode_binary_state(&mut snap_id).unwrap();
+    let mut snap_id_payload = Vec::new();
+    ctrl_id2.capture_state(&mut snap_id_payload);
     w_rot.decode_binary_state(&snap_id).unwrap();
+    ctrl_rot.restore_state(&snap_id_payload).unwrap();
     for _ in 0..10 {
         ctrl_id2.step(&mut w_id2, DT).unwrap();
         ctrl_rot.step(&mut w_rot, DT).unwrap();
@@ -245,11 +258,14 @@ fn g1_local_collider_count_reads_locked_shared_immediately_after_restore() {
 
     let mut snap = World3dSnapshot::default();
     w.capture_snapshot(&mut snap);
+    let mut snap_payload = Vec::new();
+    ctrl.capture_state(&mut snap_payload);
     ctrl.set_local_colliders(&[]).unwrap();
     assert_eq!(ctrl.local_collider_count(), 0);
 
     // Restore directly on World3d without calling any &mut method on ctrl!
     w.restore_snapshot(&snap).unwrap();
+    ctrl.restore_state(&snap_payload).unwrap();
     assert_eq!(
         ctrl.local_collider_count(),
         2,
@@ -1358,6 +1374,7 @@ fn g3_wind_zones_rankine_origin_shift_50km_precision_and_turbulence_bound() {
     ctrl_b.set_wind_zones(&zones).unwrap();
     let shift = Vec3::new(25.0, -10.0, 15.0);
     w_b.shift_origin(shift).unwrap();
+    ctrl_b.shift_origin(shift).unwrap();
     for _ in 0..15 {
         ctrl_a.step(&mut w_a, DT).unwrap();
         ctrl_b.step(&mut w_b, DT).unwrap();
