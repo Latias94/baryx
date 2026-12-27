@@ -173,7 +173,12 @@ impl World2d {
         // preserving any custom `set_body_mass_properties` override (`LC-03`, matching `attach_shape`).
         let old = core::mem::replace(&mut self.shapes[i], replacement);
         let pure_sensor_edit = old.is_sensor && (!self.shapes[i].alive || self.shapes[i].is_sensor);
-        if let Err(e) = self.finish_fixture_change(id, old.aabb, pure_sensor_edit) {
+        let old_tf = compose_transform_2d(
+            self.bodies[owner.index as usize].transform,
+            old.local_transform,
+        );
+        let old_aabb = old.shape.compute_aabb(old_tf);
+        if let Err(e) = self.finish_fixture_change(id, old_aabb, pure_sensor_edit) {
             self.shapes[i] = old;
             return Err(e);
         }

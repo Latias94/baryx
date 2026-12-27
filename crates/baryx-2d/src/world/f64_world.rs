@@ -1,6 +1,11 @@
 //! Additive hybrid double-precision (`f64` world positions, `f32` local solver) 2D world.
 
 use super::*;
+use baryx_foundation::math::canonicalize_zero_f64;
+
+pub(super) fn canonical_position(p: DVec2) -> DVec2 {
+    DVec2::new(canonicalize_zero_f64(p.x), canonicalize_zero_f64(p.y))
+}
 
 /// Zero-allocation rollback snapshot for [`World2dF64`].
 #[derive(Clone, Debug, Default)]
@@ -64,7 +69,7 @@ impl World2dF64 {
             return Err(PhysicsError::NonFinite);
         }
         Ok(Self {
-            origin,
+            origin: canonical_position(origin),
             world_positions: Vec::new(),
             previous: Vec::new(),
             moves: Vec::new(),
@@ -109,6 +114,7 @@ impl World2dF64 {
         if !world_pos.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
+        let world_pos = canonical_position(world_pos);
         desc.position = world_pos.sub_to_f32(self.origin);
         let id = self.inner.create_body(desc)?;
         let idx = id.index as usize;
@@ -296,7 +302,7 @@ impl World2dF64 {
         if self.world_positions.len() <= idx {
             self.world_positions.resize(idx + 1, DVec2::ZERO);
         }
-        self.world_positions[idx] = transform.p;
+        self.world_positions[idx] = canonical_position(transform.p);
         Ok(())
     }
 
@@ -453,6 +459,7 @@ impl World2dF64 {
     /// Returns [`PhysicsError::NonFinite`] if `new_origin`, the origin delta, or any rebased
     /// local body, contact, or move coordinate overflows `f32`.
     pub fn set_origin(&mut self, new_origin: DVec2) -> Result<(), PhysicsError> {
+        let new_origin = canonical_position(new_origin);
         if !new_origin.is_finite() {
             return Err(PhysicsError::NonFinite);
         }

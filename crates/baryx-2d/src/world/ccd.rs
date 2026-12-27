@@ -20,6 +20,8 @@ pub(super) struct SensorSweepHit {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Impact {
     hit: ShapeCastHit2d,
+    local_query: Vec2,
+    local_target: Vec2,
     a: ShapeId,
     b: ShapeId,
     surface: ShapeId,
@@ -514,6 +516,17 @@ impl World2d {
         Ok(())
     }
 
+    fn swept_pose(&self, s: &ShapeRecord2d) -> Transform2 {
+        let i = s.body_id.index as usize;
+        let body = &self.bodies[i];
+        let st = self.motion(i).0;
+        let q = st.delta_rot * body.transform.q * s.local_transform.q;
+        Transform2 {
+            p: body.world_center + st.delta_pos + q.rotate(arm(s, body)),
+            q,
+        }
+    }
+
     // Motion of a prescribed support can close a whole chain of gaps after
     // the discrete rows were built. Limit excess *normal* displacement at
     // the proposed poses, distributing it by inverse mass, using per-pair
@@ -658,17 +671,20 @@ impl World2d {
             pairs.truncate(write);
         }
         if let Some(hooks) = hooks {
+            // The newly appended suffix is unique because the pairs are sorted and deduplicated.
+            let cached = self.hook_cache.len();
             for &(a, b) in &pairs[base..] {
+                let key = ContactKey2d::new(a, b);
+                if let Ok(i) = self.hook_cache[..cached].binary_search_by_key(&key, |e| e.0) {
+                    if !self.hook_cache[i].1.enabled {
+                        self.disabled_pairs.push(key);
+                    }
+                    continue;
+                }
                 let sa = &self.shapes[a as usize];
                 let sb = &self.shapes[b as usize];
-                let ta = compose_transform_2d(
-                    self.bodies[sa.body_id.index as usize].transform,
-                    sa.local_transform,
-                );
-                let tb = compose_transform_2d(
-                    self.bodies[sb.body_id.index as usize].transform,
-                    sb.local_transform,
-                );
+                let ta = self.swept_pose(sa);
+                let tb = self.swept_pose(sb);
                 let patch = collide_shapes_2d(&sa.shape, ta, &sb.shape, tb, 0.);
                 if patch.point_count == 0 {
                     continue;
@@ -682,16 +698,14 @@ impl World2d {
                     continuous: false,
                 };
                 let mut out = self.mix_contact_material(sa, sb);
-                out.latch_state = hooks::latch_value(&self.latches, sid_a, sid_b);
-                hooks.modify_solver_contacts(pair, &mut out);
-                let mut latch = out.latch_state;
-                hooks.ordered_pre_solve(pair, &mut out, &mut latch);
-                out.latch_state = latch;
-                out.validate()?;
-                hooks::set_latch(&mut self.latches, sid_a, sid_b, out.latch_state);
+                self.run_impact_hooks(hooks, pair, &mut out)?;
+                self.hook_cache.push((key, out));
                 if !out.enabled {
-                    self.disabled_pairs.push(ContactKey2d::new(a, b));
+                    self.disabled_pairs.push(key);
                 }
+            }
+            if self.hook_cache.len() > cached {
+                self.hook_cache.sort_unstable_by_key(|e| e.0);
             }
             self.disabled_pairs.sort_unstable();
         }
@@ -723,14 +737,11 @@ impl World2d {
                     }
                     let pose = |s: &ShapeRecord2d| {
                         let i = s.body_id.index as usize;
-                        let body = &self.bodies[i];
-                        let st = self.motion(i).0;
-                        let q = st.delta_rot * body.transform.q * s.local_transform.q;
-                        let tf = Transform2 {
-                            p: body.world_center + st.delta_pos + q.rotate(arm(s, body)),
-                            q,
-                        };
-                        (tf, self.solver_scratch.body_to_encoded[i], body.inv_mass)
+                        (
+                            self.swept_pose(s),
+                            self.solver_scratch.body_to_encoded[i],
+                            self.bodies[i].inv_mass,
+                        )
                     };
                     let (ta, i, ma) = pose(sa);
                     let (tb, j, mb) = pose(sb);
@@ -1156,6 +1167,7 @@ impl World2d {
                 angle
             }
         };
+        let query_angle = angle;
         let angle = sweep_angle(moving, offset, angle);
         let other_angle = sweep_angle(target, target_arm, motion.signed_angle * remaining);
         let two_sided;
@@ -1233,6 +1245,21 @@ impl World2d {
         let t = hit.fraction;
         let mut r = hit.witness_query - center - rel * t;
         let mut rt = hit.witness_target - target_center;
+        // The cast holds the target center fixed. Save body-local witnesses before
+        // adjusting solver arms, then restore the shared translation for world points.
+        let local_anchor = |s: &ShapeRecord2d, q: Rot2, r: Vec2| {
+            let body = &self.bodies[s.body_id.index as usize];
+            body.local_center + s.local_transform.q.rotate(q.inv_rotate(r))
+        };
+        let local_query = local_anchor(moving, Rot2::from_radians(query_angle * t) * pivot.q, r);
+        let local_target = local_anchor(
+            target,
+            Rot2::from_radians(motion.signed_angle * remaining * t) * q,
+            rt,
+        );
+        let translation = motion.delta_pos * (remaining * t);
+        hit.witness_query += translation;
+        hit.witness_target += translation;
         let mut support_arm = rt;
         if rear {
             if t == 0. && (rel + spin(r, angle) - spin(rt, other_angle)).dot(n) >= 0. {
@@ -1298,6 +1325,8 @@ impl World2d {
             &self.shapes[b.index as usize],
         );
         Some(Impact {
+            local_query,
+            local_target,
             hit,
             a,
             b,
@@ -1311,6 +1340,28 @@ impl World2d {
             arm: r,
         })
     }
+    // Only run these callbacks once a pair reaches the front of the TOI queue
+    // or a carried pair actually intersects at the end of the sweep.
+    fn run_impact_hooks(
+        &mut self,
+        hooks: &dyn PhysicsHooks2d,
+        pair: ContactContext2d,
+        out: &mut SolverContact2d,
+    ) -> Result<(), PhysicsError> {
+        let (a, b) = (pair.a.0, pair.b.0);
+        out.latch_state = hooks::latch_value(&self.latches, a, b);
+        hooks.modify_solver_contacts(pair, out);
+        out.validate()?;
+        if out.enabled {
+            let mut latch = out.latch_state;
+            hooks.ordered_pre_solve(pair, out, &mut latch);
+            out.latch_state = latch;
+            out.validate()?;
+        }
+        hooks::set_latch(&mut self.latches, a, b, out.latch_state);
+        Ok(())
+    }
+
     // Resolve equal-time rear passages before choosing a blocking fixture.
     fn accept_impact(
         &mut self,
@@ -1328,21 +1379,23 @@ impl World2d {
         }
         if let Some(h) = hooks {
             let (a, b) = (impact.a, impact.b);
-            let n = impact.hit.contact_normal;
-            let out = &mut impact.material;
-            out.latch_state = hooks::latch_value(&self.latches, a, b);
-            h.modify_solver_contacts(
-                ContactContext2d {
-                    a: (a, self.shapes[a.index as usize].body_id),
-                    b: (b, self.shapes[b.index as usize].body_id),
-                    normal: if a == s { n } else { -n },
-                    continuous: true,
-                },
-                out,
-            );
-            out.validate()?;
-            hooks::set_latch(&mut self.latches, a, b, out.latch_state);
-            if !out.enabled {
+            let key = ContactKey2d::new(a.index, b.index);
+            // A moving support may also reach the carried-pair pass. Keep the
+            // decision (including a veto) in the same sorted cache as discrete pairs.
+            match self.hook_cache.binary_search_by_key(&key, |e| e.0) {
+                Ok(i) => impact.material = self.hook_cache[i].1,
+                Err(i) => {
+                    let pair = ContactContext2d {
+                        a: (a, self.shapes[a.index as usize].body_id),
+                        b: (b, self.shapes[b.index as usize].body_id),
+                        normal: impact.normal(),
+                        continuous: true,
+                    };
+                    self.run_impact_hooks(h, pair, &mut impact.material)?;
+                    self.hook_cache.insert(i, (key, impact.material));
+                }
+            }
+            if !impact.material.enabled {
                 return Ok(None);
             }
         }
@@ -1377,12 +1430,12 @@ impl World2d {
                         shape_b: impact.b,
                         body_a: sa.body_id,
                         body_b: sb.body_id,
-                        manifold: baryx_geom2d::Manifold2d::default(),
+                        manifold: impact.manifold(),
                         friction: impact.material.friction,
                         restitution: impact.material.restitution,
                         rolling_resistance: max_f32(sa.rolling_resistance, sb.rolling_resistance),
                         tangent_speed: impact.material.tangent_velocity,
-                        has_manifold: false,
+                        has_manifold: true,
                         touching: true,
                         was_touching,
                         is_sensor: false,
@@ -1404,6 +1457,36 @@ fn clamp_pose(st: &mut BodyState2d, t: f32) {
 }
 
 impl Impact {
+    fn normal(&self) -> Vec2 {
+        if self.a == self.surface {
+            self.hit.contact_normal
+        } else {
+            -self.hit.contact_normal
+        }
+    }
+
+    fn manifold(&self) -> baryx_geom2d::Manifold2d {
+        let (local_anchor_a, local_anchor_b) = if self.a == self.trigger {
+            (self.local_query, self.local_target)
+        } else {
+            (self.local_target, self.local_query)
+        };
+        let point = baryx_geom2d::ManifoldPoint2d {
+            local_anchor_a,
+            local_anchor_b,
+            point: self.hit.witness_query * 0.5 + self.hit.witness_target * 0.5,
+            separation: self.hit.separation,
+            feature_id: self.hit.feature,
+            ..Default::default()
+        };
+        baryx_geom2d::Manifold2d {
+            normal: self.normal(),
+            point_count: 1,
+            points: [point, Default::default()],
+            ..Default::default()
+        }
+    }
+
     fn apply(
         self,
         a: &BodyData2d,

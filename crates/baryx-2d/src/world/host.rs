@@ -97,6 +97,9 @@ impl World2d {
             return Err(PhysicsError::NonFinite);
         }
         let i = self.dynamic_index(id)?;
+        if self.bodies[i].inv_inertia == 0.0 {
+            return Ok(());
+        }
         let next = self.bodies[i].torque + torque;
         if !next.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -112,6 +115,9 @@ impl World2d {
         }
         let i = self.dynamic_index(id)?;
         let inv_i = self.bodies[i].inv_inertia;
+        if inv_i == 0.0 {
+            return Ok(());
+        }
         let next = self.bodies[i].ang_vel + impulse * inv_i;
         if !next.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -129,7 +135,8 @@ impl World2d {
     /// Wake every sleeping body currently touching or jointed to `id`
     /// (for example, after dynamically changing a filter or hook predicate).
     pub fn wake_touching(&mut self, id: BodyId) -> Res {
-        let _ = self.body_index(id)?;
+        let i = self.body_index(id)?;
+        self.wake_body_footprint_sleepers(i);
         self.wake_contact_neighbors(id);
         self.wake_joint_neighbors(id);
         Ok(())
@@ -302,7 +309,7 @@ impl World2d {
             }
             b.max_extent = self.compute_body_max_extent(&b);
         }
-        self.wake_static_neighbors(i);
+        self.wake_body_footprint_sleepers(i);
         self.wake_body_internal(i);
         self.wake_contact_neighbors(id);
         self.wake_joint_neighbors(id);
@@ -642,6 +649,7 @@ impl World2d {
         self.shapes[i].tangent_speed = tangent_speed;
         Arc::make_mut(&mut self.shape_revision);
         self.refresh_shape_contacts(id);
+        self.wake_shape_footprint(id.index);
         if body_type == BodyType::Static {
             self.wake_shape_contact_neighbors(id);
         } else {
@@ -742,6 +750,7 @@ impl World2d {
         self.shapes[i].restitution_combine_rule = restitution_rule;
         Arc::make_mut(&mut self.shape_revision);
         self.refresh_shape_contacts(id);
+        self.wake_shape_footprint(id.index);
         if body_type == BodyType::Static {
             self.wake_shape_contact_neighbors(id);
         } else {

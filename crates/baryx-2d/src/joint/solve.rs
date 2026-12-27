@@ -72,7 +72,7 @@ impl PreparedJoint2d {
                 ..
             } => {
                 let inv_i_sum = i_a + i_b;
-                let axial_mass = if inv_i_sum > 0.0 {
+                let axial_mass = if inv_i_sum > 1.0e-20 {
                     1.0 / inv_i_sum
                 } else {
                     0.0
@@ -252,7 +252,7 @@ impl PreparedJoint2d {
             } => {
                 // Angular weld row (branch-cut free at ±PI).
                 let inv_i_sum = i_a + i_b;
-                if inv_i_sum > 0.0 {
+                if inv_i_sum > 1.0e-20 {
                     let axial_mass = 1.0 / inv_i_sum;
                     let cdot_ang = sb.ang_vel - sa.ang_vel;
                     let use_soft = use_bias || self.is_soft;
@@ -394,23 +394,34 @@ impl PreparedJoint2d {
                 // Expand the determinant to avoid cancellation on long arms.
                 let (ia, ib, x, y) = (i_a as f64, i_b as f64, s1 as f64, s2 as f64);
                 let mass = m_a as f64 + m_b as f64;
-                let k11 = mass + ia * x * x + ib * y * y;
-                let k12 = ia * x + ib * y;
-                let k22 = if ia + ib > 0. { ia + ib } else { 1. };
-                let det = mass * k22 + ia * ib * (x - y) * (x - y);
-                if det > 0. {
-                    let rhs = cdot + bias;
-                    let (u, v) = (rhs.x as f64, rhs.y as f64);
+                let k22 = ia + ib;
+                let rhs = cdot + bias;
+                let (u, v) = (rhs.x as f64, rhs.y as f64);
+                let (dp, da) = if k22 <= 1.0e-20 {
+                    // With rotation locked only the perpendicular translation row remains.
+                    self.angular_impulse = 0.0;
+                    if mass <= 1.0e-20 {
+                        return;
+                    }
+                    (-ms * (u / mass) as f32 - is * self.linear_impulse.x, 0.0)
+                } else {
+                    let k11 = mass + ia * x * x + ib * y * y;
+                    let k12 = ia * x + ib * y;
+                    let det = mass * k22 + ia * ib * (x - y) * (x - y);
+                    if det <= 1.0e-20 {
+                        return;
+                    }
                     let dp = -ms * ((k22 * u - k12 * v) / det) as f32 - is * self.linear_impulse.x;
                     let da = -ms * ((k11 * v - k12 * u) / det) as f32 - is * self.angular_impulse;
-                    self.linear_impulse = Vec2::new(self.linear_impulse.x + dp, 0.);
-                    self.angular_impulse += da;
-                    let p = perp * dp;
-                    sa.lin_vel -= p * m_a;
-                    sa.ang_vel -= i_a * (s1 * dp + da);
-                    sb.lin_vel += p * m_b;
-                    sb.ang_vel += i_b * (s2 * dp + da);
-                }
+                    (dp, da)
+                };
+                self.linear_impulse = Vec2::new(self.linear_impulse.x + dp, 0.);
+                self.angular_impulse += da;
+                let p = perp * dp;
+                sa.lin_vel -= p * m_a;
+                sa.ang_vel -= i_a * (s1 * dp + da);
+                sb.lin_vel += p * m_b;
+                sb.ang_vel += i_b * (s2 * dp + da);
             }
             JointKind2d::Motor {
                 angular_offset,
@@ -482,7 +493,7 @@ impl PreparedJoint2d {
 
                 // 1. Rotational wheel motor.
                 let inv_i_sum = i_a + i_b;
-                if enable_motor && inv_i_sum > 0.0 {
+                if enable_motor && inv_i_sum > 1.0e-20 {
                     let motor_mass = 1.0 / inv_i_sum;
                     let cdot = (sb.ang_vel - sa.ang_vel) - motor_speed;
                     let old = self.motor_impulse;

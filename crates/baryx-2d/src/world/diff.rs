@@ -1,6 +1,11 @@
 //! Offline read-only bit-level state comparison for deterministic 2D desync diagnosis.
 
 use super::*;
+use baryx_foundation::math::canonicalize_zero_f64;
+
+fn f64_bits(v: f64) -> u64 {
+    canonicalize_zero_f64(v).to_bits()
+}
 
 /// First exact bit-level divergence detected between two 2D worlds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,8 +220,8 @@ pub fn diff_world_state_2d_f64(a: &World2dF64, b: &World2dF64) -> Option<WorldSt
             b: b.inner.step_index,
         });
     }
-    if let Some(d) = check_bits_global("origin.x", a.origin.x.to_bits(), b.origin.x.to_bits())
-        .or_else(|| check_bits_global("origin.y", a.origin.y.to_bits(), b.origin.y.to_bits()))
+    if let Some(d) = check_bits_global("origin.x", f64_bits(a.origin.x), f64_bits(b.origin.x))
+        .or_else(|| check_bits_global("origin.y", f64_bits(a.origin.y), f64_bits(b.origin.y)))
     {
         return Some(d);
     }
@@ -311,8 +316,8 @@ fn diff_world_2d_core(
         if let Some((pa_all, pb_all)) = f64_pos {
             let pa = pa_all.get(i).copied().unwrap_or(DVec2::ZERO);
             let pb = pb_all.get(i).copied().unwrap_or(DVec2::ZERO);
-            if let Some(d) = check_bits_body(id, "world_position.x", pa.x.to_bits(), pb.x.to_bits())
-                .or_else(|| check_bits_body(id, "world_position.y", pa.y.to_bits(), pb.y.to_bits()))
+            if let Some(d) = check_bits_body(id, "world_position.x", f64_bits(pa.x), f64_bits(pb.x))
+                .or_else(|| check_bits_body(id, "world_position.y", f64_bits(pa.y), f64_bits(pb.y)))
             {
                 return Some(d);
             }

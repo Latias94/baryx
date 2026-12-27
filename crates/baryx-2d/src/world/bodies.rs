@@ -121,7 +121,7 @@ impl World2d {
             return Err(PhysicsError::InvalidHandle);
         }
         let b_idx = body_id.index as usize;
-        self.wake_static_neighbors(b_idx);
+        self.wake_body_footprint_sleepers(b_idx);
         self.unstepped_start_asleep
             .retain(|&idx| idx != body_id.index);
         self.wake_body_internal(b_idx);
@@ -259,7 +259,7 @@ impl World2d {
         if !center.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
-        self.wake_static_neighbors(idx);
+        self.wake_body_footprint_sleepers(idx);
         let b = &mut self.bodies[idx];
         b.transform = tf;
         b.world_center = center;
@@ -302,12 +302,8 @@ impl World2d {
             return Ok(());
         }
         let b = &mut self.bodies[idx];
-        b.lin_vel = linear.flush_subnormal();
-        b.ang_vel = if (slot.flags() & body_flags::FIXED_ROTATION) != 0 {
-            0.0
-        } else {
-            flush_subnormal_f32(angular)
-        };
+        (b.lin_vel, b.ang_vel) =
+            b.constrained_velocity(slot.body_type(), slot.flags(), linear, angular);
         if b.lin_vel != Vec2::ZERO || b.ang_vel != 0.0 {
             self.wake_body_internal(idx);
         }
@@ -330,6 +326,9 @@ impl World2d {
         {
             if self.bodies[idx].quarantined {
                 return Err(PhysicsError::NonFinite);
+            }
+            if self.bodies[idx].inv_mass == 0.0 {
+                return Ok(());
             }
             let next = self.bodies[idx].force + force;
             if !next.is_finite() {
@@ -359,6 +358,9 @@ impl World2d {
                 return Err(PhysicsError::NonFinite);
             }
             let inv_m = self.bodies[idx].inv_mass;
+            if inv_m == 0.0 {
+                return Ok(());
+            }
             let next = self.bodies[idx].lin_vel + impulse * inv_m;
             if !next.is_finite() {
                 return Err(PhysicsError::NonFinite);
@@ -522,5 +524,28 @@ impl World2d {
             }
             self.bodies[idx].sleep_time = 0.0;
         }
+    }
+}
+
+impl BodyData2d {
+    pub(super) fn constrained_velocity(
+        &self,
+        kind: BodyType,
+        flags: u32,
+        linear: Vec2,
+        angular: f32,
+    ) -> (Vec2, f32) {
+        let dynamic = kind == BodyType::Dynamic;
+        let v = if dynamic && self.inv_mass == 0.0 {
+            Vec2::ZERO
+        } else {
+            linear.flush_subnormal()
+        };
+        let w = if flags & body_flags::FIXED_ROTATION != 0 || (dynamic && self.inv_inertia == 0.0) {
+            0.0
+        } else {
+            flush_subnormal_f32(angular)
+        };
+        (v, w)
     }
 }

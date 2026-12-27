@@ -102,12 +102,7 @@ impl World2d {
         if !center.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
-        let v = v.flush_subnormal();
-        let w = if slot.flags() & body_flags::FIXED_ROTATION != 0 {
-            0.
-        } else {
-            flush_subnormal_f32(w)
-        };
+        let (v, w) = b.constrained_velocity(slot.body_type(), slot.flags(), v, w);
         let rot = b.transform.q.inv_mul(q);
         let moved = delta != DVec2::ZERO || q != b.transform.q;
         if !policy.allows_soft(
@@ -389,7 +384,7 @@ impl World2dF64 {
         let outcome =
             self.inner
                 .reconcile_local(id, local, pose.p - old.p, (lin_vel, ang_vel), policy)?;
-        self.world_positions[id.index as usize] = pose.p;
+        self.world_positions[id.index as usize] = f64_world::canonical_position(pose.p);
         Ok(outcome)
     }
 }

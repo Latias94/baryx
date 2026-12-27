@@ -331,13 +331,19 @@ impl World2d {
                 let ray_len = closest_rel.length();
                 if ray_len > 1.0e-4 {
                     let ray_dir = closest_rel * (1.0 / ray_len);
-                    let occ_filter = QueryFilter2d {
-                        collision: CollisionFilter::ALL,
-                        exclude_body: Some(body_id),
-                        excluded_bodies: [None; 4],
-                        exclude_shape: None,
+                    let mut occ_filter = QueryFilter2d {
                         sensor_mode: SensorMode::Exclude,
                         body_types: 1, // Static walls only.
+                        ..desc.filter
+                    };
+                    let extra = if let Some(slot) = core::iter::once(&mut occ_filter.exclude_body)
+                        .chain(&mut occ_filter.excluded_bodies)
+                        .find(|slot| slot.is_none())
+                    {
+                        *slot = Some(body_id);
+                        None
+                    } else {
+                        Some(body_id)
                     };
                     let max_t = max_f32(ray_len - 1.0e-4, 0.0);
                     let occluded = self.cast_occlusion_ray(
@@ -348,6 +354,7 @@ impl World2d {
                         ray_dir,
                         max_t,
                         occ_filter,
+                        extra,
                     );
                     if occluded {
                         continue;
@@ -438,6 +445,7 @@ impl World2d {
         dir: Vec2,
         max_t: f32,
         filter: QueryFilter2d,
+        extra: Option<BodyId>,
     ) -> bool {
         if let Some(positions) = world_positions {
             let direction = RayDirection2d::new(dir);
@@ -446,7 +454,7 @@ impl World2d {
                 let Some(s) = self.shapes.get(s_idx as usize) else {
                     return false;
                 };
-                if !s.alive || !filter.accepts(self, s_idx, s) {
+                if !s.alive || Some(s.body_id) == extra || !filter.accepts(self, s_idx, s) {
                     return false;
                 }
                 let bi = s.body_id.index as usize;
@@ -497,14 +505,15 @@ impl World2d {
                 hit
             }
         } else {
-            self.cast_ray(
-                Ray2d {
-                    origin: blast_local,
-                    dir,
-                    max_t,
-                },
-                filter,
-            )
+            let ray = Ray2d {
+                origin: blast_local,
+                dir,
+                max_t,
+            };
+            match extra {
+                Some(id) => self.cast_ray_with_predicate(ray, filter, |_, body| body != id),
+                None => self.cast_ray(ray, filter),
+            }
             .is_some()
         }
     }

@@ -180,21 +180,13 @@ impl World2d {
             }
         }
         if s.one_way != surface {
-            let owner = s.body_id;
-            let owner_idx = owner.index as usize;
-            let tf = compose_transform_2d(self.bodies[owner_idx].transform, s.local_transform);
-            let bounds = s.shape.compute_aabb(tf);
             self.one_way_count -= usize::from(s.one_way.is_some());
             self.one_way_count += usize::from(surface.is_some());
             Arc::make_mut(&mut self.shape_revision);
             s.one_way = surface;
             self.passages.retain(|p| p.surface != id);
-            let pad = Vec2::splat(max_f32(
-                self.config.speculative_distance,
-                self.config.linear_slop,
-            ));
             self.wake_shape_contact_neighbors(id);
-            self.wake_sleepers_in_aabb(Aabb2::new(bounds.min - pad, bounds.max + pad));
+            self.wake_shape_footprint(id.index);
         }
         Ok(())
     }

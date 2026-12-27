@@ -141,29 +141,30 @@ impl World2d {
     }
     // A newly parked body may have no contact graph yet. Visit the old support
     // footprints while the shape list and transform are still intact.
-    pub(super) fn wake_static_neighbors(&mut self, i: usize) {
-        let body = self.bodies[i];
-        if body.disabled
-            || !self
-                .body_slots
-                .get(i)
-                .is_some_and(|s| s.body_type() == BodyType::Static)
-        {
+    pub(super) fn wake_body_footprint_sleepers(&mut self, i: usize) {
+        let mut cursor = self.bodies[i].first_shape;
+        while let Some(shape) = self.shapes.get(cursor as usize) {
+            let id = cursor;
+            cursor = shape.next_body_shape;
+            self.wake_shape_footprint(id);
+        }
+    }
+
+    pub(super) fn wake_shape_footprint(&mut self, shape_id: u32) {
+        let shape = &self.shapes[shape_id as usize];
+        let body = &self.bodies[shape.body_id.index as usize];
+        if body.disabled {
             return;
         }
+        let tf = compose_transform_2d(body.transform, shape.local_transform);
+        let bounds = shape.shape.compute_aabb(tf);
         let pad = Vec2::splat(max_f32(
             self.config.speculative_distance,
             self.config.linear_slop,
         ));
-        let mut cursor = body.first_shape;
-        while let Some(s) = self.shapes.get(cursor as usize) {
-            cursor = s.next_body_shape;
-            let bounds = s
-                .shape
-                .compute_aabb(compose_transform_2d(body.transform, s.local_transform));
-            self.wake_sleepers_in_aabb(Aabb2::new(bounds.min - pad, bounds.max + pad));
-        }
+        self.wake_sleepers_in_aabb(Aabb2::new(bounds.min - pad, bounds.max + pad));
     }
+
     pub(super) fn wake_sleepers_in_aabb(&mut self, area: Aabb2) {
         if !area.min.is_finite() || !area.max.is_finite() {
             return;

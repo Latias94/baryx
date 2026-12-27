@@ -139,6 +139,22 @@ mod d2_delta {
             self.baseline.clear();
         }
 
+        /// Rebase the baseline when both peers shift their 2D worlds by the same delta.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`PhysicsError::NonFinite`] without mutation if the delta or any shifted position is non-finite.
+        pub fn shift_origin(&mut self, delta: Vec2) -> Result<(), PhysicsError> {
+            let shift = |p: DVec2| Vec2::new(p.x as f32, p.y as f32) - delta;
+            if !delta.is_finite() || self.baseline.values().any(|b| !shift(b.pos).is_finite()) {
+                return Err(PhysicsError::NonFinite);
+            }
+            for b in self.baseline.values_mut() {
+                b.pos = DVec2::from(shift(b.pos));
+            }
+            Ok(())
+        }
+
         /// Captures `world`'s current live body poses as the baseline without emitting a frame.
         pub fn sync_baseline(&mut self, world: &World2d) {
             self.baseline.clear();
@@ -195,8 +211,10 @@ mod d2_delta {
             };
 
             let mut moved_flags: BTreeMap<BodyId, (bool, bool)> = BTreeMap::new();
-            for m in world.moved_bodies() {
-                moved_flags.insert(m.body_id, (m.fell_asleep, m.teleported));
+            if !self.initialized || target_tick > self.last_tick {
+                for m in world.moved_bodies() {
+                    moved_flags.insert(m.body_id, (m.fell_asleep, m.teleported));
+                }
             }
 
             let mut live: BTreeMap<BodyId, Transform2> = BTreeMap::new();
@@ -452,17 +470,18 @@ mod d2_delta {
                     }
                 }
 
-                // Pass 2: apply sleep / wake transitions after all island poses & velocities settle.
+                // Sleep can affect an entire island. Explicit wakes must win regardless of ID order.
                 for b in &frame.bodies {
-                    if world.body_transform(b.body_id).is_none() {
-                        continue;
-                    }
-                    if b.flags.woke_up {
-                        world.wake_body(b.body_id)?;
-                    } else if b.flags.went_to_sleep
+                    if b.flags.went_to_sleep
+                        && world.is_body_enabled(b.body_id) == Some(true)
                         && world.body_type(b.body_id) == Some(BodyType::Dynamic)
                     {
                         world.set_body_sleeping(b.body_id, true)?;
+                    }
+                }
+                for b in &frame.bodies {
+                    if b.flags.woke_up && world.is_body_enabled(b.body_id) == Some(true) {
+                        world.wake_body(b.body_id)?;
                     }
                 }
 
@@ -578,8 +597,10 @@ mod d2_delta {
             };
 
             let mut moved_flags: BTreeMap<BodyId, (bool, bool)> = BTreeMap::new();
-            for m in world.moved_bodies_f64() {
-                moved_flags.insert(m.body_id, (m.fell_asleep, m.teleported));
+            if !self.initialized || target_tick > self.last_tick {
+                for m in world.moved_bodies_f64() {
+                    moved_flags.insert(m.body_id, (m.fell_asleep, m.teleported));
+                }
             }
 
             let mut live: BTreeMap<BodyId, baryx_2d::WorldTransform2F64> = BTreeMap::new();
@@ -829,16 +850,18 @@ mod d2_delta {
                         )?;
                     }
                 }
+                // Sleep can affect an entire island. Explicit wakes must win regardless of ID order.
                 for b in &frame.bodies {
-                    if world.body_transform_f64(b.body_id).is_none() {
-                        continue;
-                    }
-                    if b.flags.woke_up {
-                        world.wake_body(b.body_id)?;
-                    } else if b.flags.went_to_sleep
-                        && world.inner().body_type(b.body_id) == Some(BodyType::Dynamic)
+                    if b.flags.went_to_sleep
+                        && world.is_body_enabled(b.body_id) == Some(true)
+                        && world.body_type(b.body_id) == Some(BodyType::Dynamic)
                     {
                         world.set_body_sleeping(b.body_id, true)?;
+                    }
+                }
+                for b in &frame.bodies {
+                    if b.flags.woke_up && world.is_body_enabled(b.body_id) == Some(true) {
+                        world.wake_body(b.body_id)?;
                     }
                 }
                 Ok(())
@@ -1006,6 +1029,23 @@ mod d3_delta {
             self.baseline.clear();
         }
 
+        /// Rebase the baseline when both peers shift their 3D worlds by the same delta.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`PhysicsError::NonFinite`] without mutation if the delta or any shifted position is non-finite.
+        pub fn shift_origin(&mut self, delta: P) -> Result<(), PhysicsError> {
+            let d = delta.to_dvec3();
+            let shift = |p: DVec3| P::from_dvec3(p - d).to_dvec3();
+            if !d.is_finite() || self.baseline.values().any(|b| !shift(b.pos).is_finite()) {
+                return Err(PhysicsError::NonFinite);
+            }
+            for b in self.baseline.values_mut() {
+                b.pos = shift(b.pos);
+            }
+            Ok(())
+        }
+
         /// Captures `world`'s live body poses as the baseline without emitting a frame.
         pub fn sync_baseline(&mut self, world: &World3dCore<P>) {
             self.baseline.clear();
@@ -1070,8 +1110,10 @@ mod d3_delta {
             };
 
             let mut moved_flags: BTreeMap<BodyId, (bool, bool, bool)> = BTreeMap::new();
-            for m in world.moved_bodies() {
-                moved_flags.insert(m.body_id, (m.went_to_sleep, m.woke_up, m.teleported));
+            if !self.initialized || target_tick > self.last_tick {
+                for m in world.moved_bodies() {
+                    moved_flags.insert(m.body_id, (m.went_to_sleep, m.woke_up, m.teleported));
+                }
             }
 
             let mut live: BTreeMap<BodyId, BodyPose3d<P>> = BTreeMap::new();
@@ -1362,6 +1404,7 @@ mod d3_delta {
                         world.sync_body_transform(b.body_id, new_p, new_q, b.flags.teleported)?;
                     }
                     if (b.linear_velocity.is_some() || b.angular_velocity.is_some())
+                        && world.is_body_enabled(b.body_id) == Some(true)
                         && world.body_type(b.body_id) != Some(BodyType::Static)
                     {
                         let (cur_lin, cur_ang) = world
@@ -1375,17 +1418,18 @@ mod d3_delta {
                     }
                 }
 
-                // Pass 2: apply sleep / wake transitions after all island poses & velocities settle.
+                // Sleep can affect an entire island. Explicit wakes must win regardless of ID order.
                 for b in &frame.bodies {
-                    if world.body_transform(b.body_id).is_none() {
-                        continue;
-                    }
-                    if b.flags.woke_up {
-                        world.wake_body(b.body_id)?;
-                    } else if b.flags.went_to_sleep
+                    if b.flags.went_to_sleep
+                        && world.is_body_enabled(b.body_id) == Some(true)
                         && world.body_type(b.body_id) == Some(BodyType::Dynamic)
                     {
                         world.set_body_sleeping(b.body_id, true)?;
+                    }
+                }
+                for b in &frame.bodies {
+                    if b.flags.woke_up && world.is_body_enabled(b.body_id) == Some(true) {
+                        world.wake_body(b.body_id)?;
                     }
                 }
 
@@ -1400,3 +1444,7 @@ mod d3_delta {
 pub use d3_delta::{DeltaDecoder3d, DeltaDecoder3dCore, DeltaEncoder3d, DeltaEncoder3dCore};
 #[cfg(all(feature = "3d", feature = "f64-world"))]
 pub use d3_delta::{DeltaDecoder3dF64, DeltaEncoder3dF64};
+
+#[cfg(all(test, any(feature = "2d", feature = "3d")))]
+#[path = "../tests/delta_and_live/wave5a_delta.rs"]
+mod wave5a_delta;
