@@ -16,11 +16,13 @@ characters, and `f64-world` for double-precision world positions. The crate is
    stair stepping and floor snap as requested. In 2D top-down mode set up and gravity to
    zero.
 3. Release the query view, apply the recorded command stream in deterministic producer
-   order, and step the world. In 3D use `baryx_3d::CommandBuffer3d` with
-   `apply_batch_ordered`; in 2D pass either `baryx_2d::CommandBuffer2d` directly or the
-   crate's `CharacterCommandBuffer2d` (`apply` / `drain_into`). Both dimensions emit
-   bounded impulses using effective inverse mass at the contact and can synchronize an
-   optional kinematic inner-body proxy (`sync_inner_body`).
+   order, and step the world. Use `baryx_2d::CommandBuffer2d` or `baryx_3d::CommandBuffer3d` with
+   `apply_batch_ordered`. Both dimensions emit bounded contact impulses. A moving
+   inner-body proxy gets a kinematic target for the next world step. Use the same
+   fixed time step for the character and world. After a teleport, call
+   `sync_inner_body` to write the pose immediately when the batch is applied.
+4. Read `is_crushed()` after the update or implement `on_crushed` on the contact
+   listener. An unresolved pinch produces one notification per committed tick.
 
 ## v0.4 locomotion, contact hooks, and environment assists
 
@@ -46,13 +48,16 @@ characters, and `f64-world` for double-precision world positions. The crate is
 
 ## Rollback and allocation
 
-Register the same immutable shape palette and one-way rules on every peer. Capture
-externally owned controllers with `capture_state` alongside the world snapshot, or
-register the controller as a `WorldExtension` so world snapshots include it automatically.
-Notify externally owned controllers through the dimension-specific origin-shift callback
-when rebasing the world origin.
+Register the same immutable shape palette and one-way rules on every peer. Each
+controller is an independent `baryx_core::RollbackParticipant`. Capture and restore
+its bytes alongside the world snapshot. The standalone `capture_state` method
+replaces the buffer contents, while the trait method appends to a host stream.
+Validate each payload before restoring a batch. Use `state_digest()` to compare
+controller state without allocating a byte buffer. Call `shift_origin` with the
+same coordinate delta when rebasing absolute positions. A change to the 2D hybrid
+world's local frame leaves absolute double-precision character positions intact.
 
-Reuse the controller, command buffer, and snapshot buffer across ticks: contact, sweep,
+Reuse the controller, command buffer, and snapshot buffer across ticks. Contact, sweep,
 and solver scratch retain their high-water capacities for zero steady-state allocations.
 
 ## Cargo features

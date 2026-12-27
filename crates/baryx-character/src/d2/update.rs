@@ -4,12 +4,13 @@ use super::geometry::{conveyor_velocity_2d, validate_peers_2d};
 use super::scene::{Scene2d, VelView2d};
 #[cfg(feature = "f64-world")]
 use super::scene::{Scene2dF64, VelView2dF64};
-use super::{CharacterCommands2d, CharacterPeer2d, CharacterUpdateSettings2d, CharacterVirtual2d};
+use super::{CharacterPeer2d, CharacterUpdateSettings2d, CharacterVirtual2d};
 use crate::{
     motion::{self, StepMotion},
     state::*,
 };
-use baryx_2d::{QueryFilter2d, QueryView2d, ShapeDesc2d, World2d};
+use baryx_2d::CommandBuffer2d;
+use baryx_2d::{BodyWrite2d, QueryFilter2d, QueryView2d, ShapeDesc2d, World2d};
 use baryx_core::{SensorMode, solver_sets::BodyType};
 use baryx_foundation::{
     error::PhysicsError,
@@ -40,11 +41,9 @@ macro_rules! controller2d_update {
                     )?;
                 }
                 if let Some(shape) = self.proxy_shape {
-                    super::controller::validate_owner(
-                        query,
-                        self.proxy.ok_or(PhysicsError::InvalidHandle)?,
-                        shape,
-                    )?;
+                    if query.shape_owner(shape) != self.proxy {
+                        return Err(PhysicsError::InvalidHandle);
+                    }
                 }
                 Ok(())
             }
@@ -105,7 +104,7 @@ macro_rules! controller2d_update {
                     if let Some(sid) = target {
                         let mut desc = query.shape(sid).ok_or(PhysicsError::InvalidHandle)?;
                         desc.shape = shape.clone();
-                        super::controller::validate_proxy_shape(query, body, sid, &desc)?;
+                        super::controller::validate_proxy_shape(query, body, &desc)?;
                         replacement = Some((sid, desc));
                     }
                 }
@@ -119,7 +118,8 @@ macro_rules! controller2d_update {
             pub(super) fn emit_proxy_sync(
                 &mut self,
                 proxy: Proxy2d<$transform>,
-                commands: &mut impl CharacterCommands2d<$point>,
+                commands: &mut CommandBuffer2d<$point>,
+                during_step: bool,
             ) {
                 let Some(ProxySync {
                     body,
@@ -134,32 +134,36 @@ macro_rules! controller2d_update {
                 if !Position::total_cmp_coords(current.p, pos).is_eq()
                     || bits(current.q) != bits(rot)
                 {
-                    commands.push_proxy_pose(body, pos, rot);
+                    commands.push(
+                        body,
+                        if during_step {
+                            BodyWrite2d::Target(pos, rot)
+                        } else {
+                            BodyWrite2d::Pose(pos, rot)
+                        },
+                    );
                 }
                 if let Some((sid, desc)) = replacement {
-                    commands.push_proxy_shape(body, sid, desc);
+                    commands.push(body, BodyWrite2d::SetShape(sid, desc));
                 }
                 self.state.proxy_shape_dirty = false;
             }
 
             /// Queues the current inner-body pose (`Pose`) and any pending shape change (`SetShape`)
-            /// into either [`CharacterCommandBuffer2d`](super::CharacterCommandBuffer2d) or [`CommandBuffer2d`](baryx_2d::CommandBuffer2d).
+            /// into [`CommandBuffer2d`](baryx_2d::CommandBuffer2d).
             pub fn sync_inner_body(
                 &mut self,
                 query: &QueryView2d<'_, $world>,
-                commands: &mut impl CharacterCommands2d<$point>,
+                commands: &mut CommandBuffer2d<$point>,
             ) -> Result {
                 self.validate_proxy(query)?;
-                self.sync_from_shared();
                 let proxy = self.prepare_proxy_sync(query, self.state.profile)?;
-                self.emit_proxy_sync(proxy, commands);
-                self.publish_shared();
+                self.emit_proxy_sync(proxy, commands, false);
                 Ok(())
             }
 
             /// Refreshes the cached support point velocity plus conveyor tangent speed from this query epoch.
             pub fn update_ground_velocity(&mut self, query: &QueryView2d<'_, $world>) -> Result {
-                self.sync_from_shared();
                 motion::refresh_velocity(&mut self.state, |contact| {
                     if contact.peer.is_some() {
                         return Ok(Some(contact.velocity));
@@ -174,7 +178,6 @@ macro_rules! controller2d_update {
                         Ok(None)
                     }
                 })?;
-                self.publish_shared();
                 Ok(())
             }
 
@@ -187,7 +190,6 @@ macro_rules! controller2d_update {
             ) -> Result {
                 finite(dt.is_finite())?;
                 check((1e-8..=1e3).contains(&dt))?;
-                self.sync_from_shared();
                 let position = self.state.position;
                 motion::refresh_velocity(&mut self.state, |contact| {
                     if contact.peer.is_some() {
@@ -223,7 +225,6 @@ macro_rules! controller2d_update {
                         None => Ok(None),
                     }
                 })?;
-                self.publish_shared();
                 Ok(())
             }
 
@@ -241,7 +242,6 @@ macro_rules! controller2d_update {
             ) -> Result {
                 self.validate_proxy(query)?;
                 validate_peers_2d(peers)?;
-                self.sync_from_shared();
                 let cfg = self.state.tuning(self.static_cfg);
                 let mut scene = bind_scene!(
                     self,
@@ -261,7 +261,6 @@ macro_rules! controller2d_update {
                     listener,
                     &mut self.scratch,
                 )?;
-                self.publish_shared();
                 Ok(())
             }
 
@@ -271,7 +270,7 @@ macro_rules! controller2d_update {
                 dt: f32,
                 gravity: Vec2,
                 query: &QueryView2d<'_, $world>,
-                commands: &mut impl CharacterCommands2d<$point>,
+                commands: &mut CommandBuffer2d<$point>,
             ) -> Result {
                 self.extended_update(
                     dt,
@@ -294,7 +293,7 @@ macro_rules! controller2d_update {
                 query: &QueryView2d<'_, $world>,
                 peers: &[CharacterPeer2d<'_, $point>],
                 listener: &mut impl CharacterContactListener<Vec2, $point>,
-                commands: &mut impl CharacterCommands2d<$point>,
+                commands: &mut CommandBuffer2d<$point>,
             ) -> Result {
                 self.extended_update_with(
                     dt,
@@ -317,7 +316,7 @@ macro_rules! controller2d_update {
                 gravity: Vec2,
                 settings: CharacterUpdateSettings2d,
                 query: &QueryView2d<'_, $world>,
-                commands: &mut impl CharacterCommands2d<$point>,
+                commands: &mut CommandBuffer2d<$point>,
             ) -> Result {
                 self.extended_update_with(
                     dt,
@@ -340,13 +339,12 @@ macro_rules! controller2d_update {
                 query: &QueryView2d<'_, $world>,
                 peers: &[CharacterPeer2d<'_, $point>],
                 listener: &mut impl CharacterContactListener<Vec2, $point>,
-                commands: &mut impl CharacterCommands2d<$point>,
+                commands: &mut CommandBuffer2d<$point>,
             ) -> Result {
                 finite(dt.is_finite() && gravity.is_finite())?;
                 check((1e-8..=1e3).contains(&dt))?;
                 self.validate_proxy(query)?;
                 validate_peers_2d(peers)?;
-                self.sync_from_shared();
                 let proxy = self.prepare_proxy_sync(query, self.state.profile)?;
                 let solved = self.solve_motion(
                     (self.state, self.rotation),
@@ -358,6 +356,9 @@ macro_rules! controller2d_update {
                     listener,
                 )?;
                 self.commit_motion(solved, proxy, commands);
+                if self.state.crushed {
+                    listener.on_crushed();
+                }
                 Ok(())
             }
 
@@ -401,18 +402,20 @@ macro_rules! controller2d_update {
                 &mut self,
                 solved: SolvedMotion2d<$point>,
                 proxy: Proxy2d<$transform>,
-                commands: &mut impl CharacterCommands2d<$point>,
+                commands: &mut CommandBuffer2d<$point>,
             ) {
                 self.scratch.commit_contacts(&mut self.active_contacts);
                 self.rotation = solved.rotation;
                 for push in &self.scratch.pushes {
-                    commands.push_impulse_at_point(push.body, push.impulse, push.point);
+                    commands.push(
+                        push.body,
+                        BodyWrite2d::ImpulseAtPoint(push.impulse, push.point),
+                    );
                 }
                 self.state = solved.state;
                 self.ignored_surface = solved.ignored;
                 core::mem::swap(&mut self.passages, &mut self.next_passages);
-                self.emit_proxy_sync(proxy, commands);
-                self.publish_shared();
+                self.emit_proxy_sync(proxy, commands, true);
             }
 
             /// Tries an upward, forward and downward sweep from the current pose.
@@ -434,7 +437,6 @@ macro_rules! controller2d_update {
                 self.validate_proxy(query)?;
                 validate_peers_2d(peers)?;
                 finite(displacement.length_squared().is_finite())?;
-                self.sync_from_shared();
                 let cfg = self.state.tuning(self.static_cfg);
                 if !motion::stair_preconditions(cfg, self.state, displacement) {
                     return Ok(false);
@@ -472,7 +474,6 @@ macro_rules! controller2d_update {
                     listener,
                 )?;
                 self.state = state;
-                self.publish_shared();
                 Ok(true)
             }
 
@@ -489,7 +490,6 @@ macro_rules! controller2d_update {
             ) -> Result<bool> {
                 self.validate_proxy(query)?;
                 validate_peers_2d(peers)?;
-                self.sync_from_shared();
                 let cfg = self.state.tuning(self.static_cfg);
                 let mut scene = bind_scene!(
                     self,
@@ -509,9 +509,7 @@ macro_rules! controller2d_update {
                     &mut scene,
                     listener,
                 )?;
-                if snapped {
-                    self.publish_shared();
-                }
+
                 Ok(snapped)
             }
         }

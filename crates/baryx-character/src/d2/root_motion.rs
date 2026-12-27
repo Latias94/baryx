@@ -1,9 +1,10 @@
 use super::{
-    CharacterCommands2d, CharacterPeer2d, CharacterVirtual2d,
+    CharacterPeer2d, CharacterVirtual2d,
     geometry::{validate_peers_2d, validate_rotation},
     scene::Scene2d,
 };
 use crate::state::*;
+use baryx_2d::CommandBuffer2d;
 use baryx_2d::{QueryFilter2d, QueryView2d, World2d};
 use baryx_core::SensorMode;
 use baryx_foundation::{
@@ -61,7 +62,7 @@ macro_rules! controller2d_root_motion {
                 gravity: Vec2,
                 input: CharacterMotionInput2d,
                 query: &QueryView2d<'_, $world>,
-                commands: &mut impl CharacterCommands2d<$point>,
+                commands: &mut CommandBuffer2d<$point>,
             ) -> Result<CharacterMotionResult2d> {
                 self.update_with_root_motion_with(
                     dt,
@@ -86,7 +87,7 @@ macro_rules! controller2d_root_motion {
                 query: &QueryView2d<'_, $world>,
                 peers: &[CharacterPeer2d<'_, $point>],
                 listener: &mut impl CharacterContactListener<Vec2, $point>,
-                commands: &mut impl CharacterCommands2d<$point>,
+                commands: &mut CommandBuffer2d<$point>,
             ) -> Result<CharacterMotionResult2d> {
                 finite(
                     dt.is_finite()
@@ -105,7 +106,6 @@ macro_rules! controller2d_root_motion {
                 )?;
                 self.validate_proxy(query)?;
                 validate_peers_2d(peers)?;
-                self.sync_from_shared();
 
                 let mut initial = self.state;
                 if let Some(id) = input.target_shape
@@ -177,6 +177,9 @@ macro_rules! controller2d_root_motion {
                 let residual_delta = (input.root_delta - applied_delta).flush_subnormal();
                 finite(applied_delta.is_finite() && residual_delta.is_finite())?;
                 self.commit_motion(solved, proxy, commands);
+                if self.state.crushed {
+                    listener.on_crushed();
+                }
                 Ok(CharacterMotionResult2d {
                     applied_delta,
                     residual_delta,

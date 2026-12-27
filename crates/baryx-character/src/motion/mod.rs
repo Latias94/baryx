@@ -213,6 +213,11 @@ pub(crate) trait Scene<V: Vector, P: Position<V>>: SceneVelocity<V, P> {
     type Rotation: Rotation<V>;
 
     fn rotation(&self) -> Self::Rotation;
+    // Only the slide advances time. Shape changes and probes sample a frozen scene.
+    fn set_peer_interval(&mut self, _elapsed: f32, _remaining: f32) {}
+    fn peer_duration(&self) -> f32 {
+        0.
+    }
     fn foot_offset(&self, up: V) -> f32;
     fn shape_mid_up(&self, up: V) -> f32;
     fn shape_radius(&self) -> f32;
@@ -327,6 +332,7 @@ pub(crate) struct Push<V, P> {
 }
 
 pub(crate) struct Scratch<V: Vector, P> {
+    crushed: bool,
     hits: Vec<Hit<V, P>>,
     pub(crate) reduced: Vec<Hit<V, P>>,
     carrier_hits: Vec<Hit<V, P>>,
@@ -365,6 +371,7 @@ impl<V: Vector, P> Scratch<V, P> {
 impl<V: Vector, P> Default for Scratch<V, P> {
     fn default() -> Self {
         Self {
+            crushed: false,
             hits: Vec::new(),
             reduced: Vec::new(),
             carrier_hits: Vec::new(),

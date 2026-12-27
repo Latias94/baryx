@@ -2,7 +2,6 @@ use super::geometry::{
     QueryScratch2d, bottom, conveyor_velocity_2d, horiz_extent_2d, inflate_shape_2d, lift, mid_up,
     shape_center_local_2d, shape_radius_2d,
 };
-use super::shared::Position2dWords;
 use super::{CharacterPeer2d, OneWaySurfaces2d};
 use crate::{
     motion::{self, ContactKey, Hit, Rotation, Scene, SceneVelocity, StepMotion},
@@ -17,16 +16,14 @@ use baryx_2d::{
     },
 };
 use baryx_core::solver_sets::BodyType;
+use baryx_foundation::math::DVec2;
 use baryx_foundation::{
     error::PhysicsError,
     id::{BodyId, ShapeId},
     math::{Rot2, Transform2, Vec2, abs_f32, atan2},
 };
 #[cfg(feature = "f64-world")]
-use {
-    baryx_2d::World2dF64,
-    baryx_foundation::math::{DVec2, WorldTransform2F64},
-};
+use {baryx_2d::World2dF64, baryx_foundation::math::WorldTransform2F64};
 
 macro_rules! bind_scene {
     ($owner:ident, $scene:ident, $query:ident, $id:expr, $rotation:expr, $cfg:expr, $passages:ident, $peers:expr) => {{
@@ -64,6 +61,8 @@ macro_rules! bind_scene {
             passages: &mut $owner.$passages,
             peers: $peers,
             self_peer_id: $owner.peer_id,
+            peer_elapsed: 0.,
+            peer_duration: 0.,
             margin: $cfg.margin(),
             radius,
         }
@@ -117,6 +116,8 @@ macro_rules! scene2d {
             pub(super) passages: &'a mut Vec<Surface>,
             pub(super) peers: &'a [CharacterPeer2d<'a, $point>],
             pub(super) self_peer_id: Option<u64>,
+            pub(super) peer_elapsed: f32,
+            pub(super) peer_duration: f32,
             pub(super) margin: f32,
             pub(super) radius: f32,
         }
@@ -203,9 +204,8 @@ macro_rules! scene2d {
                         .query
                         .body_transform(candidate.body)
                         .ok_or(PhysicsError::InvalidHandle)?;
-                    let offset =
-                        tf.p.difference_dvec2(position)
-                            .offset(tf.q.rotate(desc.local_transform.p));
+                    let offset = (DVec2::from(tf.p) - DVec2::from(position))
+                        .offset(tf.q.rotate(desc.local_transform.p));
                     let Some(h) = sweep(&desc.shape, offset, tf.q * desc.local_transform.q) else {
                         continue;
                     };
@@ -238,7 +238,7 @@ macro_rules! scene2d {
                         (peer.padding > 0.).then(|| inflate_shape_2d(peer.shape, peer.padding));
                     if let Some(h) = sweep(
                         padded.as_ref().unwrap_or(peer.shape),
-                        peer.position.difference_dvec2(position),
+                        DVec2::from(peer.position) - DVec2::from(position),
                         peer.rotation,
                     ) {
                         consider(peer_sweep_hit(h, position, peer))?;
@@ -566,6 +566,17 @@ macro_rules! scene2d {
                 self.rotation
             }
 
+            fn set_peer_interval(&mut self, elapsed: f32, remaining: f32) {
+                self.peer_elapsed = elapsed;
+                self.peer_duration = remaining;
+            }
+            fn peer_duration(&self) -> f32 {
+                if self.peers.is_empty() {
+                    0.
+                } else {
+                    self.peer_duration
+                }
+            }
             fn foot_offset(&self, up: Vec2) -> f32 {
                 bottom(self.shape, self.rotation, up)
                     + self.rotation.rotate(self.shape_offset).dot(up)
@@ -658,16 +669,21 @@ macro_rules! scene2d {
                 }
 
                 // Pure read-only peer character-vs-character contacts with combined padding (P0-7).
+                if self.peers.is_empty() {
+                    return Ok(());
+                }
                 let simd_mode = self.query.config().simd_mode;
                 let ta = Transform2 {
                     p: Vec2::ZERO,
                     q: rotation,
                 };
+                let bounds = self.shape.compute_aabb(ta);
                 for peer in self.peers {
                     if self.self_peer_id == Some(peer.id) {
                         continue;
                     }
-                    let rel_p = peer.position.difference(shape_pos);
+                    let rel_p = peer.position.difference(shape_pos)
+                        + peer.linear_velocity * self.peer_elapsed;
                     if !rel_p.is_finite() {
                         continue;
                     }
@@ -675,6 +691,14 @@ macro_rules! scene2d {
                         p: rel_p,
                         q: peer.rotation,
                     };
+                    let pad = Vec2::splat(margin + peer.padding);
+                    let mut padded = bounds;
+                    padded.min -= pad;
+                    padded.max += pad;
+                    if !padded.intersects(peer.shape.compute_aabb(tb)) {
+                        continue;
+                    }
+
                     let m = collide_shape_2d(
                         self.shape,
                         ta,
@@ -809,11 +833,29 @@ macro_rules! scene2d {
                         p: Vec2::ZERO,
                         q: rotation,
                     };
+                    let bounds = self.shape.compute_aabb(ta);
                     for peer in self.peers {
                         if self.self_peer_id == Some(peer.id) {
                             continue;
                         }
-                        let offset = peer.position.difference_dvec2(shape_pos);
+
+                        // Sweep in the translating peer frame, then move the witness back to world space.
+                        let advance = peer.linear_velocity * self.peer_elapsed;
+                        let travel = peer.linear_velocity * self.peer_duration;
+                        let relative = delta - travel;
+                        let pad = Vec2::splat(extra_radius + peer.padding);
+                        let mut swept = bounds;
+                        swept.min += relative.min(Vec2::ZERO) - pad;
+                        swept.max += relative.max(Vec2::ZERO) + pad;
+                        let target = Transform2 {
+                            p: peer.position.difference(shape_pos) + advance,
+                            q: peer.rotation,
+                        };
+                        if !swept.intersects(peer.shape.compute_aabb(target)) {
+                            continue;
+                        }
+                        let offset =
+                            (DVec2::from(peer.position) - DVec2::from(shape_pos)).offset(advance);
                         if !offset.is_finite() {
                             continue;
                         }
@@ -829,7 +871,7 @@ macro_rules! scene2d {
                             query_shape,
                             ta,
                             Vec2::ZERO,
-                            delta,
+                            relative,
                             0.,
                             peer.shape,
                             offset,
@@ -839,7 +881,8 @@ macro_rules! scene2d {
                             1.,
                             64,
                         ) {
-                            let mut candidate = peer_sweep_hit(h, shape_pos, peer);
+                            let mut candidate =
+                                peer_sweep_hit(h, shape_pos.shifted(travel * h.fraction), peer);
                             if accept(candidate)
                                 && motion::evaluate_sweep_hit(
                                     &vel_view,

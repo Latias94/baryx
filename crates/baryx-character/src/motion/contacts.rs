@@ -259,7 +259,7 @@ pub(super) fn filter_enhanced_internal_edges<V: Vector, P: Position<V>>(
             let buried_edge = !faces_into_character
                 && sn_dot >= 0.5
                 && tangent.length_squared() > 1.0e-12
-                && tangent.dot(delta_tan) > 1.0e-5;
+                && tangent.dot(delta_tan) < -1.0e-5;
             if coplanar_seam || buried_edge {
                 let is_better = best_face.is_none_or(|(b_cos, b_d2, b_sep, b_contact)| {
                     cos.total_cmp(&b_cos)

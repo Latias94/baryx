@@ -8,13 +8,13 @@
 #[path = "anti_goodhart"]
 mod d2 {
     use baryx_2d::{
-        BodyDesc2d as Body, BodyId, InlineScheduler, ShapeDesc2d as Fixture, World2d as W,
+        BodyDesc2d as Body, BodyId, CommandBuffer2d as Commands, InlineScheduler,
+        ShapeDesc2d as Fixture, World2d as W,
         foundation::math::{Rot2 as Q, Vec2 as V},
         geom::{Box2d, Capsule2d, Circle2d, Shape2d as Shape},
     };
     use baryx_character::{
-        CharacterCommandBuffer2d as Commands, CharacterSettings2d as Settings,
-        CharacterVirtual2d as Player, GroundState2d as Ground,
+        CharacterSettings2d as Settings, CharacterVirtual2d as Player, GroundState2d as Ground,
     };
     fn v(x: f32, y: f32, _z: f32) -> V {
         V::new(x, y)
@@ -50,7 +50,7 @@ mod d2 {
         w.step_with_scheduler(dt, &InlineScheduler).unwrap();
     }
     fn apply(w: &mut W, cmds: &mut Commands) {
-        cmds.apply(w).unwrap();
+        w.apply_batch_ordered(std::slice::from_mut(cmds)).unwrap();
     }
     fn frame() -> Q {
         tilt(1.13)

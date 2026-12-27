@@ -412,6 +412,8 @@ impl<P: WorldPos3> QueryScratch3d<P> {
             overflow_excluded,
             peers,
             self_peer_id,
+            peer_elapsed: 0.,
+            peer_duration: 0.,
             scratch: self,
         }
     }

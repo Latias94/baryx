@@ -11,10 +11,12 @@
 //! `extended_update` (or `extended_update_with` for peer characters and
 //! [`CharacterContactListener`] hooks including `on_adjust_body_velocity` and
 //! `on_contact_solve`), apply the ordered command stream (`baryx_3d::CommandBuffer3d` in 3D,
-//! or `baryx_2d::CommandBuffer2d` / `CharacterCommandBuffer2d` in 2D), then step the world.
+//! or `baryx_2d::CommandBuffer2d` in 2D), then step the world.
 //! Reuse the controller and buffers to retain sweep capacity with zero steady-state
-//! allocations. For deterministic replay, register the controller as a world extension or
-//! snapshot externally owned controllers alongside the world.
+//! allocations. For deterministic replay, capture and restore the controller as a
+//! `baryx_core::RollbackParticipant` alongside the world. Compare `state_digest()`
+//! independently of the world digest. Use the same fixed step for both so a
+//! moving inner proxy receives its intended kinematic velocity.
 //!
 //! ## First steps
 //!

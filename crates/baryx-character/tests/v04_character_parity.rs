@@ -1308,13 +1308,8 @@ mod d3_parity {
                 },
                 ..Default::default()
             };
-            let mut player = CharacterVirtual3d::register(
-                &mut world,
-                0xC43D,
-                char_settings,
-                Vec3::new(0.0, 0.82, 0.0),
-            )
-            .unwrap();
+            let mut player =
+                CharacterVirtual3d::new(char_settings, Vec3::new(0.0, 0.82, 0.0)).unwrap();
             let mut listener = TurntableConveyorListener3d {
                 turntable: BodyId::NULL,
                 conveyor: floor,
@@ -1354,6 +1349,8 @@ mod d3_parity {
             }
             if do_rollback {
                 world.capture_snapshot(&mut snap);
+                let mut checkpoint = Vec::new();
+                player.capture_state(&mut checkpoint);
                 let mut bin = Vec::new();
                 world.encode_binary_state(&mut bin).unwrap();
                 for tick in 25..50u64 {
@@ -1361,6 +1358,7 @@ mod d3_parity {
                 }
                 let digest_first = world.state_digest(DigestMode::ExactInternal).unwrap();
                 world.restore_snapshot(&snap).unwrap();
+                player.restore_state(&checkpoint).unwrap();
                 assert!(player.enhanced_internal_edge_removal());
                 assert!(player.knockback_settings().enable_dynamic_knockback);
                 for tick in 25..50u64 {
@@ -1370,6 +1368,7 @@ mod d3_parity {
                 assert_eq!(digest_first, digest_replayed, "rollback digest diverged");
                 // Binary decode roundtrip also reproduces the exact same digest.
                 world.decode_binary_state(&bin).unwrap();
+                player.restore_state(&checkpoint).unwrap();
                 for tick in 25..50u64 {
                     step_one(tick, &mut world, &mut player, &mut listener, &mut commands);
                 }
@@ -2734,10 +2733,9 @@ mod d2_parity {
         *,
     };
     use baryx_character::{
-        CharacterCommandBuffer2d, CharacterContact2d, CharacterContactListener,
-        CharacterContactSettings, CharacterSettings2d, CharacterVirtual2d, DefaultContactListener,
-        GroundState2d, KnockbackSettings, LedgeProbeSettings, OneWaySurfaces2d, SwimmingSettings,
-        UpdateSettings,
+        CharacterContact2d, CharacterContactListener, CharacterContactSettings,
+        CharacterSettings2d, CharacterVirtual2d, DefaultContactListener, GroundState2d,
+        KnockbackSettings, LedgeProbeSettings, OneWaySurfaces2d, SwimmingSettings, UpdateSettings,
     };
 
     const DT: f32 = 1.0 / 60.0;
@@ -2799,13 +2797,13 @@ mod d2_parity {
             vel: Vec2::new(4.0, 0.0),
             omega: 0.0,
         };
-        let mut commands = CharacterCommandBuffer2d::new();
+        let mut commands = baryx_2d::CommandBuffer2d::default();
         player
             .refresh_contacts_with(&query, &[], &mut listener)
             .unwrap();
         let x0 = player.position().x;
         for _ in 0..300 {
-            commands.clear();
+            commands.clear(0);
             player.set_relative_velocity(Vec2::ZERO).unwrap();
             player
                 .extended_update_with(
@@ -2826,7 +2824,7 @@ mod d2_parity {
             player.position().x - x0
         );
         // Jump inherits conveyor velocity.
-        commands.clear();
+        commands.clear(0);
         player.set_relative_velocity(Vec2::new(0.0, 5.0)).unwrap();
         player
             .extended_update_with(
@@ -2881,12 +2879,12 @@ mod d2_parity {
             wall,
             clamp_hits: 0,
         };
-        let mut commands = CharacterCommandBuffer2d::new();
+        let mut commands = baryx_2d::CommandBuffer2d::default();
         let y0 = player.position().y;
         player.set_linear_velocity(Vec2::new(0.5, 0.0)).unwrap();
 
         for _ in 0..60 {
-            commands.clear();
+            commands.clear(0);
             player
                 .extended_update_with(
                     DT,
@@ -2927,9 +2925,9 @@ mod d2_parity {
                 ..Default::default()
             };
             let mut player = CharacterVirtual2d::new(settings, Vec2::new(0.0, 0.82)).unwrap();
-            let mut commands = CharacterCommandBuffer2d::new();
+            let mut commands = baryx_2d::CommandBuffer2d::default();
             for _ in 0..120 {
-                commands.clear();
+                commands.clear(0);
                 player.set_relative_velocity(Vec2::new(12.0, 0.0)).unwrap();
                 player
                     .extended_update(
@@ -2979,9 +2977,9 @@ mod d2_parity {
                 ..Default::default()
             };
             let mut player = CharacterVirtual2d::new(settings, Vec2::new(0.0, 0.82)).unwrap();
-            let mut commands = CharacterCommandBuffer2d::new();
+            let mut commands = baryx_2d::CommandBuffer2d::default();
             for _ in 0..420 {
-                commands.clear();
+                commands.clear(0);
                 player.set_relative_velocity(Vec2::new(5.0, 0.0)).unwrap();
                 player
                     .extended_update(
@@ -3026,12 +3024,12 @@ mod d2_parity {
                 ..Default::default()
             };
             let mut player = CharacterVirtual2d::new(settings, Vec2::new(-0.8, 0.82)).unwrap();
-            let mut commands = CharacterCommandBuffer2d::new();
+            let mut commands = baryx_2d::CommandBuffer2d::default();
             let mut prev_x = player.position().x;
             let mut prev_y = player.position().y;
             let mut max_dy = 0.0_f32;
             for tick in 0..110 {
-                commands.clear();
+                commands.clear(0);
                 player.set_relative_velocity(Vec2::new(8.0, 0.0)).unwrap();
                 player
                     .extended_update(
@@ -3090,13 +3088,13 @@ mod d2_parity {
             ..Default::default()
         };
         let mut player = CharacterVirtual2d::new(settings, Vec2::new(0.0, 0.82)).unwrap();
-        let mut commands = CharacterCommandBuffer2d::new();
+        let mut commands = baryx_2d::CommandBuffer2d::default();
         let mut peak_vx = 0.0_f32;
         let mut engulfed = false;
 
         for _ in 0..30 {
             world.sync_queries().unwrap();
-            commands.clear();
+            commands.clear(0);
             player
                 .extended_update(
                     DT,
@@ -3111,7 +3109,9 @@ mod d2_parity {
             if player.position().x < tx {
                 engulfed = true;
             }
-            commands.apply(&mut world).unwrap();
+            world
+                .apply_batch_ordered(std::slice::from_mut(&mut commands))
+                .unwrap();
             world.step_with_scheduler(DT, &InlineScheduler).unwrap();
         }
         assert!(!engulfed, "2D character engulfed by train");
@@ -3219,11 +3219,11 @@ mod d2_parity {
         };
         let mut swimmer =
             CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(0.0, 0.2)).unwrap();
-        let mut cmds = CharacterCommandBuffer2d::new();
+        let mut cmds = baryx_2d::CommandBuffer2d::default();
         let mut last = swimmer.sample_swimming_state(&water, swim_cfg).unwrap();
         assert!(last.head_submerged);
         for _ in 0..300 {
-            cmds.clear();
+            cmds.clear(0);
             last = swimmer
                 .apply_buoyancy(DT, GRAVITY, &water, swim_cfg)
                 .unwrap();
@@ -3239,7 +3239,7 @@ mod d2_parity {
         assert!(last.is_swimming && !last.head_submerged);
         assert!(abs_f32(swimmer.linear_velocity().x - 1.5) < 0.15);
 
-        // 2D SIMD parity + registered rollback parity for new Wave 3 settings.
+        // 2D SIMD parity + participant rollback parity for new Wave 3 settings.
         let run_2d = |mode: SimdMode| -> [u8; 32] {
             let mut w = World2d::try_with_config(
                 GRAVITY,
@@ -3260,9 +3260,7 @@ mod d2_parity {
                 .unwrap();
             w.sync_queries().unwrap();
 
-            let mut c = CharacterVirtual2d::register(
-                &mut w,
-                0xC42D,
+            let mut c = CharacterVirtual2d::new(
                 CharacterSettings2d {
                     enhanced_internal_edge_removal: true,
                     knockback: KnockbackSettings {
@@ -3274,11 +3272,12 @@ mod d2_parity {
                 Vec2::new(0.0, 0.82),
             )
             .unwrap();
-            let mut buf = CharacterCommandBuffer2d::new();
+            let mut buf = baryx_2d::CommandBuffer2d::default();
             let mut snap = World2dSnapshot::default();
+            let mut checkpoint = Vec::new();
             for tick in 0..20 {
                 w.sync_queries().unwrap();
-                buf.clear();
+                buf.clear(0);
                 c.extended_update(
                     DT,
                     GRAVITY,
@@ -3287,19 +3286,22 @@ mod d2_parity {
                     &mut buf,
                 )
                 .unwrap();
-                buf.apply(&mut w).unwrap();
+                w.apply_batch_ordered(std::slice::from_mut(&mut buf))
+                    .unwrap();
                 w.step_with_scheduler(DT, &InlineScheduler).unwrap();
                 if tick == 9 {
                     w.capture_snapshot(&mut snap);
+                    c.capture_state(&mut checkpoint);
                 }
             }
             let d1 = w.canonical_digest(DigestMode::ExactInternal).unwrap();
             w.restore_snapshot(&snap).unwrap();
+            c.restore_state(&checkpoint).unwrap();
             assert!(c.enhanced_internal_edge_removal());
             assert!(c.knockback_settings().enable_dynamic_knockback);
             for _ in 10..20 {
                 w.sync_queries().unwrap();
-                buf.clear();
+                buf.clear(0);
                 c.extended_update(
                     DT,
                     GRAVITY,
@@ -3308,7 +3310,8 @@ mod d2_parity {
                     &mut buf,
                 )
                 .unwrap();
-                buf.apply(&mut w).unwrap();
+                w.apply_batch_ordered(std::slice::from_mut(&mut buf))
+                    .unwrap();
                 w.step_with_scheduler(DT, &InlineScheduler).unwrap();
             }
             let d2 = w.canonical_digest(DigestMode::ExactInternal).unwrap();
@@ -3379,10 +3382,10 @@ mod d2_parity {
             at(Vec2::new(-5.0, 1.0)),
         )
         .unwrap();
-        let mut cmds = baryx_character::CharacterCommandBuffer2dF64::new();
+        let mut cmds = baryx_2d::CommandBuffer2d::default();
         let mut last = swimmer.sample_swimming_state(&water, swim_cfg).unwrap();
         for _ in 0..360 {
-            cmds.clear();
+            cmds.clear(0);
             last = swimmer
                 .apply_buoyancy(DT, GRAVITY, &water, swim_cfg)
                 .unwrap();
@@ -3421,7 +3424,7 @@ mod d2_parity {
                     c
                 })
                 .collect();
-            let mut cmds = CharacterCommandBuffer2d::new();
+            let mut cmds = baryx_2d::CommandBuffer2d::default();
             let mut listener = DefaultContactListener;
             for _ in 0..45 {
                 let snaps: Vec<(u64, Vec2, Rot2, Vec2, f32, f32)> = chars
@@ -3461,7 +3464,7 @@ mod d2_parity {
                     chars[idx]
                         .set_relative_velocity(Vec2::new(dir, 0.0))
                         .unwrap();
-                    cmds.clear();
+                    cmds.clear(0);
                     chars[idx]
                         .extended_update_with(
                             DT,
@@ -3522,9 +3525,9 @@ mod d2_parity {
             stick_to_floor: true,
         };
         let mut ch = CharacterVirtual2d::new(settings.clone(), Vec2::new(0.4, 0.82)).unwrap();
-        let mut cmds = CharacterCommandBuffer2d::new();
+        let mut cmds = baryx_2d::CommandBuffer2d::default();
         for tick in 0..40 {
-            cmds.clear();
+            cmds.clear(0);
             ch.set_relative_velocity(Vec2::new(5.0, 0.0)).unwrap();
             ch.extended_update(DT, GRAVITY, no_stairs, &query, &mut cmds)
                 .unwrap();
@@ -3538,7 +3541,7 @@ mod d2_parity {
         // Separated gap blocking in 2D.
         let mut gap_ch = CharacterVirtual2d::new(settings.clone(), Vec2::new(7.42, 0.65)).unwrap();
         for tick in 0..25 {
-            cmds.clear();
+            cmds.clear(0);
             gap_ch.set_linear_velocity(Vec2::new(4.0, 0.0)).unwrap();
             gap_ch
                 .extended_update(
@@ -3576,7 +3579,7 @@ mod d2_parity {
         ow_ch.refresh_contacts(&query).unwrap();
         ow_ch.set_relative_velocity(Vec2::new(0.0, 7.5)).unwrap();
         for _ in 0..25 {
-            cmds.clear();
+            cmds.clear(0);
             ow_ch
                 .extended_update(DT, GRAVITY, UpdateSettings::default(), &query, &mut cmds)
                 .unwrap();
@@ -3627,10 +3630,10 @@ mod d2_parity {
         );
 
         wader.refresh_contacts(&query).unwrap();
-        let mut cmds = CharacterCommandBuffer2d::new();
+        let mut cmds = baryx_2d::CommandBuffer2d::default();
         let mut wet_ticks = 0usize;
         for tick in 0..45 {
-            cmds.clear();
+            cmds.clear(0);
             wader.set_relative_velocity(Vec2::new(3.0, 0.0)).unwrap();
             let st = wader
                 .apply_buoyancy(DT, GRAVITY, &shallow_water, swim_cfg)
@@ -3681,7 +3684,7 @@ mod d2_parity {
             let x0 = rider.position().x;
             for tick in 0..20 {
                 mworld.sync_queries().unwrap();
-                cmds.clear();
+                cmds.clear(0);
                 rider.set_relative_velocity(Vec2::ZERO).unwrap();
                 let st = rider
                     .apply_buoyancy(DT, GRAVITY, &shallow_water, swim_cfg)
@@ -3716,7 +3719,7 @@ mod d2_parity {
             CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(-3.0, 0.82)).unwrap();
         floater.refresh_contacts(&query).unwrap();
         for _ in 0..15 {
-            cmds.clear();
+            cmds.clear(0);
             floater
                 .apply_buoyancy(DT, GRAVITY, &deep_water, swim_cfg)
                 .unwrap();
@@ -3816,13 +3819,13 @@ mod d2_parity {
         let mut frozen =
             CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(0.0, 0.82)).unwrap();
         let mut zero_l = ZeroSpinListener2d(wheel);
-        let mut cmds = CharacterCommandBuffer2d::new();
+        let mut cmds = baryx_2d::CommandBuffer2d::default();
         frozen
             .refresh_contacts_with(&world.query_view().unwrap(), &[], &mut zero_l)
             .unwrap();
         assert_eq!(frozen.ground_velocity(), Vec2::ZERO);
         for _ in 0..10 {
-            cmds.clear();
+            cmds.clear(0);
             frozen.set_relative_velocity(Vec2::ZERO).unwrap();
             frozen
                 .extended_update_with(
@@ -3861,7 +3864,7 @@ mod d2_parity {
         );
         for _ in 0..15 {
             world.sync_queries().unwrap();
-            cmds.clear();
+            cmds.clear(0);
             rider.set_relative_velocity(Vec2::ZERO).unwrap();
             rider
                 .extended_update_with(
@@ -3930,7 +3933,7 @@ mod d2_parity {
 
         let mut p_nan =
             CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(0.0, 0.82)).unwrap();
-        let mut cmds = CharacterCommandBuffer2d::new();
+        let mut cmds = baryx_2d::CommandBuffer2d::default();
         p_nan.set_linear_velocity(Vec2::new(0.0, -1.0)).unwrap();
         assert_eq!(
             p_nan
@@ -3952,7 +3955,7 @@ mod d2_parity {
         let mut l = SteepClimb2d { ramp, calls: 0 };
         let start = climber.position();
         for _ in 0..35 {
-            cmds.clear();
+            cmds.clear(0);
             climber.set_linear_velocity(Vec2::new(3.0, 0.0)).unwrap();
             climber
                 .extended_update_with(
@@ -4004,7 +4007,7 @@ mod d2_parity {
                 ..Default::default()
             };
             let mut ch = CharacterVirtual2d::new(settings, Vec2::new(0.0, 0.82)).unwrap();
-            let mut cmds = CharacterCommandBuffer2d::new();
+            let mut cmds = baryx_2d::CommandBuffer2d::default();
             ch.extended_update(
                 DT,
                 GRAVITY,
@@ -4067,9 +4070,9 @@ mod d2_parity {
                 pass_wall: wall1,
                 saw_vel: false,
             };
-            let mut cmds = CharacterCommandBuffer2d::new();
+            let mut cmds = baryx_2d::CommandBuffer2d::default();
             for _ in 0..30 {
-                cmds.clear();
+                cmds.clear(0);
                 ch.set_relative_velocity(Vec2::new(8.0, 0.0)).unwrap();
                 ch.extended_update_with(
                     DT,

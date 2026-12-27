@@ -43,8 +43,8 @@ fn character_2d_inner_body_rejects_foreign_shape_owner() {
     .unwrap();
     let mut before = Vec::new();
     player.capture_state(&mut before);
-    let mut commands = CharacterCommandBuffer2d::new();
-    commands.push_proxy_pose(other, Vec2::Y, Rot2::IDENTITY);
+    let mut commands = baryx_2d::CommandBuffer2d::default();
+    commands.push(other, baryx_2d::BodyWrite2d::Pose(Vec2::Y, Rot2::IDENTITY));
     world.sync_queries().unwrap();
     let view = world.query_view().unwrap();
     assert_eq!(
@@ -62,8 +62,8 @@ fn character_2d_inner_body_rejects_foreign_shape_owner() {
     let mut after = Vec::new();
     player.capture_state(&mut after);
     assert_eq!(before, after);
-    assert_eq!(commands.poses(), &[(other, Vec2::Y, Rot2::IDENTITY)]);
-    assert!(commands.shape_updates().is_empty() && commands.impulses().is_empty());
+    world.apply_batch_ordered(&mut [commands]).unwrap();
+    assert_eq!(world.body_transform(other).unwrap().p, Vec2::Y);
 }
 
 #[cfg(feature = "2d")]
@@ -141,7 +141,7 @@ fn character_2d_follow_rotation_uses_pivot_arc_listener_and_peers() {
                     &world.query_view().unwrap(),
                     &peers,
                     &mut filter,
-                    &mut CharacterCommandBuffer2d::new(),
+                    &mut baryx_2d::CommandBuffer2d::default(),
                 )
                 .unwrap();
             let q = player.rotation();
@@ -187,7 +187,7 @@ fn character_2d_grazes_support_glides_over_coplanar_chain_seam_by_default() {
                 0.1,
                 -Vec2::Y * 10.,
                 &view,
-                &mut CharacterCommandBuffer2d::new(),
+                &mut baryx_2d::CommandBuffer2d::default(),
             )
             .unwrap();
         assert_eq!(player.ground_body(), Some(to));
@@ -280,9 +280,7 @@ fn character_2d_root_motion_wall_clip_rotation_and_error_atomicity() {
             let fixture = world
                 .attach_shape(proxy, ShapeDesc2d::new(circle(0.3)))
                 .unwrap();
-            let mut player = $controller::register(
-                &mut world,
-                12,
+            let mut player = $controller::new(
                 CharacterSettings2d {
                     shape: circle(0.3),
                     enable_inner_body: Some(proxy),
@@ -308,8 +306,11 @@ fn character_2d_root_motion_wall_clip_rotation_and_error_atomicity() {
                 target_shape: Some(stance),
                 flags: 0x51,
             };
-            let mut commands = CharacterCommandBuffer2d::new();
-            commands.push_proxy_pose(proxy, point(0., 1.), Rot2::IDENTITY);
+            let mut commands = baryx_2d::CommandBuffer2d::default();
+            commands.push(
+                proxy,
+                baryx_2d::BodyWrite2d::Pose(point(0., 1.), Rot2::IDENTITY),
+            );
             let mut listener = FailOnWall(wall, false);
             let failed = player.update_with_root_motion_with(
                 0.1,
@@ -325,10 +326,13 @@ fn character_2d_root_motion_wall_clip_rotation_and_error_atomicity() {
             let mut after = Vec::new();
             player.capture_state(&mut after);
             assert_eq!(before, after);
-            assert_eq!(commands.poses(), &[(proxy, point(0., 1.), Rot2::IDENTITY)]);
-            assert!(commands.shape_updates().is_empty() && commands.impulses().is_empty());
+            world.apply_batch_ordered(std::slice::from_mut(&mut commands)).unwrap();
+            assert_eq!(world.body_transform(proxy).unwrap().p, point(0., 1.));
+            assert!(matches!(world.shape(fixture).unwrap().shape, Shape2d::Circle(c) if c.radius == 0.3));
+            world.sync_queries().unwrap();
+            let view = world.query_view().unwrap();
 
-            commands.clear();
+            commands.clear(0);
             let result: CharacterMotionResult2d = player
                 .update_with_root_motion(0.1, Vec2::ZERO, input, &view, &mut commands)
                 .unwrap();
@@ -344,13 +348,7 @@ fn character_2d_root_motion_wall_clip_rotation_and_error_atomicity() {
                 "{result:?}"
             );
             assert!((result.residual_delta - Vec2::X * 1.07).length() < 0.002);
-            assert_eq!(
-                commands.poses(),
-                &[(proxy, player.position(), player.rotation())]
-            );
-            assert_eq!(commands.shape_updates().len(), 1);
-            assert_eq!(commands.shape_updates()[0].1, fixture);
-            assert!(commands.impulses().is_empty());
+            let emitted = commands.clone();
 
             // The wall now prevents widening. Wish motion alone is also clipped.
             let blocked = CharacterMotionInput2d {
@@ -363,9 +361,13 @@ fn character_2d_root_motion_wall_clip_rotation_and_error_atomicity() {
                 .unwrap();
             assert!(!retry.shape_switched);
             assert_eq!(player.shape_id(), stance);
-            assert_eq!(commands.shape_updates().len(), 1);
+
             assert!(retry.applied_delta.length() < 0.002);
             assert!((retry.residual_delta - input.root_delta).length() < 0.002);
+            world.apply_batch_ordered(&mut [emitted]).unwrap();
+            assert!(matches!(world.shape(fixture).unwrap().shape, Shape2d::Circle(c) if c.radius == 0.25));
+            world.sync_queries().unwrap();
+            let view = world.query_view().unwrap();
 
             // Only the arc intersects this peer. The chord and both endpoints are clear.
             let mut spinner = $controller::new(
@@ -498,7 +500,7 @@ fn offset_rotation_hits_only_the_padded_peer_2d() {
                 &world.query_view().unwrap(),
                 &[peer],
                 &mut DefaultContactListener,
-                &mut CharacterCommandBuffer2d::new(),
+                &mut baryx_2d::CommandBuffer2d::default(),
             )
             .unwrap();
         assert_eq!(result.applied_rotation.sin < 0.7, padding > 0.);

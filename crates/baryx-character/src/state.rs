@@ -1,4 +1,4 @@
-use alloc::{boxed::Box, vec::Vec};
+use alloc::vec::Vec;
 use baryx_foundation::{
     error::PhysicsError,
     hash::CanonicalHasher,
@@ -6,16 +6,12 @@ use baryx_foundation::{
     math::{canonicalize_zero_f32, flush_subnormal_f32, max_f32, sin_cos},
 };
 use core::{
-    array,
     cmp::Ordering as CmpOrdering,
-    hint::spin_loop,
     ops::{Add, Mul, Neg, Sub},
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 pub(crate) type Result<T = ()> = core::result::Result<T, PhysicsError>;
 pub(crate) const STATE_VERSION: u32 = 2;
-pub(crate) const MAX_SHARED_PROFILES: usize = 64;
 /// Hard cap on decision-affecting active contacts retained in rollback state.
 pub const MAX_ACTIVE_CONTACTS: usize = 32;
 
@@ -32,10 +28,12 @@ pub(crate) const RUNTIME_FLAG_MAX_HITS_EXCEEDED: u32 = 1 << 0;
 pub(crate) const RUNTIME_FLAG_PROXY_SHAPE_DIRTY: u32 = 1 << 1;
 pub(crate) const RUNTIME_FLAG_ENHANCED_INTERNAL_EDGE_REMOVAL: u32 = 1 << 2;
 pub(crate) const RUNTIME_FLAG_CUSTOM_KNOCKBACK: u32 = 1 << 3;
+pub(crate) const RUNTIME_FLAG_CRUSHED: u32 = 1 << 4;
 pub(crate) const RUNTIME_FLAG_ALL: u32 = RUNTIME_FLAG_MAX_HITS_EXCEEDED
     | RUNTIME_FLAG_PROXY_SHAPE_DIRTY
     | RUNTIME_FLAG_ENHANCED_INTERNAL_EDGE_REMOVAL
-    | RUNTIME_FLAG_CUSTOM_KNOCKBACK;
+    | RUNTIME_FLAG_CUSTOM_KNOCKBACK
+    | RUNTIME_FLAG_CRUSHED;
 
 // Resolve all fallible fixture lookups before motion or a profile swap can
 // publish contacts. Emission then needs only the final pose and this plan.
@@ -43,194 +41,6 @@ pub(crate) struct ProxySync<T, S> {
     pub body: BodyId,
     pub current: T,
     pub replacement: Option<(ShapeId, S)>,
-}
-
-pub(crate) struct SpinLock(AtomicBool);
-
-pub(crate) struct SpinGuard<'a>(&'a AtomicBool);
-
-impl Drop for SpinGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
-impl SpinLock {
-    pub(crate) const fn new() -> Self {
-        Self(AtomicBool::new(false))
-    }
-
-    pub(crate) fn lock(&self) -> SpinGuard<'_> {
-        while self
-            .0
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            spin_loop();
-        }
-        SpinGuard(&self.0)
-    }
-}
-
-pub(crate) struct AtomicProfiles {
-    count: AtomicU32,
-    digests: Box<[[AtomicU32; 8]]>,
-}
-
-impl AtomicProfiles {
-    pub(crate) fn new<S>(initial: &[Profile<S>]) -> Result<Self> {
-        if initial.len() > MAX_SHARED_PROFILES {
-            return Err(PhysicsError::CapacityExceeded);
-        }
-        let mut storage = Vec::new();
-        storage
-            .try_reserve_exact(MAX_SHARED_PROFILES)
-            .map_err(|_| PhysicsError::CapacityExceeded)?;
-        for _ in 0..MAX_SHARED_PROFILES {
-            storage.push(array::from_fn(|_| AtomicU32::new(0)));
-        }
-        let table = Self {
-            count: AtomicU32::new(initial.len() as u32),
-            digests: storage.into_boxed_slice(),
-        };
-        for (slot, entry) in table.digests.iter().zip(initial) {
-            write_digest_words(slot, entry.digest);
-        }
-        Ok(table)
-    }
-
-    pub(crate) fn push_locked(&self, digest: [u8; 32]) -> Result<u32> {
-        let index = self.count.load(Ordering::Relaxed) as usize;
-        if index >= self.digests.len() {
-            return Err(PhysicsError::CapacityExceeded);
-        }
-        write_digest_words(&self.digests[index], digest);
-        self.count.store((index + 1) as u32, Ordering::Relaxed);
-        Ok(index as u32)
-    }
-
-    pub(crate) fn digest_locked(&self, id: CharacterShapeId) -> Option<[u8; 32]> {
-        let index = id.0 as usize;
-        if index >= self.count.load(Ordering::Relaxed) as usize {
-            return None;
-        }
-        Some(read_digest_words(&self.digests[index]))
-    }
-}
-
-pub(crate) fn write_digest_words(dst: &[AtomicU32; 8], digest: [u8; 32]) {
-    for (slot, chunk) in dst.iter().zip(digest.as_chunks::<4>().0) {
-        slot.store(u32::from_le_bytes(*chunk), Ordering::Relaxed);
-    }
-}
-
-pub(crate) fn read_digest_words(src: &[AtomicU32; 8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    for (index, word) in src.iter().enumerate() {
-        out[index * 4..(index + 1) * 4]
-            .copy_from_slice(&word.load(Ordering::Relaxed).to_le_bytes());
-    }
-    out
-}
-
-pub(crate) fn split_u64(value: u64) -> [u32; 2] {
-    [value as u32, (value >> 32) as u32]
-}
-
-pub(crate) fn join_u64(lo: u32, hi: u32) -> u64 {
-    u64::from(lo) | (u64::from(hi) << 32)
-}
-
-pub(crate) fn decode_ground(word: u32) -> GroundState {
-    match word {
-        0 => GroundState::OnGround,
-        1 => GroundState::OnSteepGround,
-        2 => GroundState::NotSupported,
-        _ => GroundState::InAir,
-    }
-}
-
-pub(crate) struct AtomicWriter<'a> {
-    words: &'a [AtomicU32],
-    cursor: usize,
-}
-
-impl<'a> AtomicWriter<'a> {
-    pub(crate) fn new(words: &'a [AtomicU32]) -> Self {
-        Self { words, cursor: 0 }
-    }
-
-    pub(crate) fn word(&mut self, value: u32) {
-        self.words[self.cursor].store(value, Ordering::Relaxed);
-        self.cursor += 1;
-    }
-
-    pub(crate) fn wide(&mut self, value: u64) {
-        for word in split_u64(value) {
-            self.word(word);
-        }
-    }
-
-    pub(crate) fn zeros(&mut self, count: usize) {
-        for _ in 0..count {
-            self.word(0);
-        }
-    }
-
-    pub(crate) fn surface_opt(&mut self, surface: Option<Surface>) {
-        if let Some(surface) = surface {
-            self.wide(surface.body.raw());
-            self.wide(surface.shape.raw());
-        } else {
-            self.wide(BodyId::NULL.raw());
-            self.wide(ShapeId::NULL.raw());
-        }
-    }
-
-    pub(crate) fn finish(self) {
-        debug_assert_eq!(self.cursor, self.words.len());
-    }
-}
-
-pub(crate) struct AtomicReader<'a> {
-    words: &'a [AtomicU32],
-    cursor: usize,
-}
-
-impl<'a> AtomicReader<'a> {
-    pub(crate) fn new(words: &'a [AtomicU32]) -> Self {
-        Self { words, cursor: 0 }
-    }
-
-    pub(crate) fn word(&mut self) -> u32 {
-        let value = self.words[self.cursor].load(Ordering::Relaxed);
-        self.cursor += 1;
-        value
-    }
-
-    pub(crate) fn wide(&mut self) -> u64 {
-        let lo = self.word();
-        let hi = self.word();
-        join_u64(lo, hi)
-    }
-
-    pub(crate) fn skip(&mut self, count: usize) {
-        self.cursor += count;
-    }
-
-    pub(crate) fn surface_opt(&mut self) -> Option<Surface> {
-        let body = read_body(self.wide());
-        let shape = read_shape(self.wide());
-        if body.raw() == 0 && shape.raw() == 0 {
-            None
-        } else {
-            Some(Surface { body, shape })
-        }
-    }
-
-    pub(crate) fn finish(self) {
-        debug_assert_eq!(self.cursor, self.words.len());
-    }
 }
 
 pub(crate) fn check(valid: bool) -> Result {
@@ -629,6 +439,9 @@ pub trait CharacterContactListener<V, P = V> {
     fn contact_settings(&mut self, _contact: &CharacterContact<V, P>) -> CharacterContactSettings {
         CharacterContactSettings::default()
     }
+
+    /// Called once per committed tick with an unresolved pinch.
+    fn on_crushed(&mut self) {}
 
     /// Called when solving a blocking contact; may inspect or adjust `new_character_velocity`
     /// (for example, clamping uphill steep-slope boosts, sustaining wall-runs, or energy shields).
@@ -1488,6 +1301,7 @@ pub(crate) struct Runtime<V, P> {
     pub(crate) params: DynamicTuning<V>,
     pub(crate) max_hits_exceeded: bool,
     pub(crate) proxy_shape_dirty: bool,
+    pub(crate) crushed: bool,
 }
 
 impl<V: Vector, P: Position<V>> Runtime<V, P> {
@@ -1502,6 +1316,7 @@ impl<V: Vector, P: Position<V>> Runtime<V, P> {
             params,
             max_hits_exceeded: false,
             proxy_shape_dirty: false,
+            crushed: false,
         }
     }
 
@@ -1515,6 +1330,7 @@ impl<V: Vector, P: Position<V>> Runtime<V, P> {
             | (u32::from(self.params.enhanced_internal_edge_removal)
                 * RUNTIME_FLAG_ENHANCED_INTERNAL_EDGE_REMOVAL)
             | (u32::from(!self.params.knockback.is_default()) * RUNTIME_FLAG_CUSTOM_KNOCKBACK)
+            | (u32::from(self.crushed) * RUNTIME_FLAG_CRUSHED)
     }
 
     pub(crate) fn detach(&mut self) {

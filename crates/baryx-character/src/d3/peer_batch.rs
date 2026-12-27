@@ -168,7 +168,7 @@ impl<P: WorldPos3> CharacterPeerBatch3d<P> {
         for b in &self.bodies {
             let p = &peers[b.index].controller;
             let v = p.relative_velocity() + b.delta;
-            finite(v.is_finite() && (v + p.live_state().0.carry()).is_finite())?;
+            finite(v.is_finite() && (v + p.state.carry()).is_finite())?;
         }
         for b in &self.bodies {
             if b.delta != Vec3::ZERO {

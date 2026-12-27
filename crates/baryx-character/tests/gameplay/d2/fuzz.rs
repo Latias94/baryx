@@ -9,7 +9,7 @@ type World = World2d;
 type Body = BodyDesc2d;
 type Snapshot = World2dSnapshot;
 type ShapeDesc = ShapeDesc2d;
-type Commands = CharacterCommandBuffer2d;
+type Commands = baryx_2d::CommandBuffer2d;
 type Rotation = Rot2;
 fn slope() -> Rotation {
     Rot2::from_radians(1.1)
@@ -28,7 +28,7 @@ fn sync(w: &mut World) {
 }
 
 fn flush(w: &mut World, c: &mut Commands) {
-    c.apply(w).unwrap();
+    w.apply_batch_ordered(std::slice::from_mut(c)).unwrap();
 }
 
 fn step(w: &mut World) {

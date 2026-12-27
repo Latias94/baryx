@@ -6,10 +6,9 @@ use super::geometry::{
 use super::scene::Scene2d;
 #[cfg(feature = "f64-world")]
 use super::scene::Scene2dF64;
-use super::{
-    CharacterCommands2d, CharacterPeer2d, CharacterVirtual2d, LedgeHit2d, SwimmingState2d,
-};
+use super::{CharacterPeer2d, CharacterVirtual2d, LedgeHit2d, SwimmingState2d};
 use crate::{motion, state::*};
+use baryx_2d::CommandBuffer2d;
 #[cfg(feature = "f64-world")]
 use baryx_2d::World2dF64;
 use baryx_2d::{
@@ -69,7 +68,6 @@ macro_rules! controller2d_actions {
                     finite(dt.is_finite())?;
                     check((1e-8..=1e3).contains(&dt))?;
                 }
-                self.sync_from_shared();
                 let Some(state) =
                     self.stage_shape(id, max_penetration_depth, dt, query, peers, listener)?
                 else {
@@ -77,7 +75,6 @@ macro_rules! controller2d_actions {
                 };
                 self.scratch.commit_contacts(&mut self.active_contacts);
                 self.state = state;
-                self.publish_shared();
                 Ok(true)
             }
 
@@ -125,23 +122,22 @@ macro_rules! controller2d_actions {
                 )
             }
 
-            /// Tries a registered shape and immediately queues inner-body `Pose` + `SetShape` commands on success.
+            /// Queues the new proxy shape on success. With a time step, any change in
+            /// foot height uses a kinematic target. Otherwise it uses an immediate pose.
             pub fn set_shape_with_commands(
                 &mut self,
                 id: CharacterShapeId,
                 max_penetration_depth: f32,
                 dt: Option<f32>,
                 query: &QueryView2d<'_, $world>,
-                commands: &mut impl CharacterCommands2d<$point>,
+                commands: &mut CommandBuffer2d<$point>,
             ) -> Result<bool> {
                 self.validate_proxy(query)?;
-                self.sync_from_shared();
                 let proxy = self.prepare_proxy_sync(query, id)?;
                 let swapped =
                     self.set_shape_with_tolerance(id, max_penetration_depth, dt, query)?;
                 if swapped {
-                    self.emit_proxy_sync(proxy, commands);
-                    self.publish_shared();
+                    self.emit_proxy_sync(proxy, commands, dt.is_some());
                 }
                 Ok(swapped)
             }
@@ -164,7 +160,6 @@ macro_rules! controller2d_actions {
                 finite(max_offset.is_finite() && max_penetration_depth.is_finite())?;
                 check(max_offset >= 0.0 && max_penetration_depth >= 0.0)?;
                 self.validate_proxy(query)?;
-                self.sync_from_shared();
                 let cfg = self.state.tuning(self.static_cfg);
                 let target_shape = &self
                     .profiles
@@ -231,7 +226,6 @@ macro_rules! controller2d_actions {
                     )?;
                     if centered_reachable && let Some(state) = centered_fit {
                         self.state = state;
-                        self.publish_shared();
                         return Ok(Some(Vec2::ZERO));
                     }
                 }
@@ -291,7 +285,6 @@ macro_rules! controller2d_actions {
                         &mut self.scratch,
                     )? {
                         self.state = state;
-                        self.publish_shared();
                         return Ok(Some(offset));
                     }
                 }
@@ -308,7 +301,6 @@ macro_rules! controller2d_actions {
                 query: &QueryView2d<'_, $world>,
             ) -> Result<Option<LedgeHit2d<$point>>> {
                 self.validate_proxy(query)?;
-                self.sync_from_shared();
                 let cfg = self.state.tuning(self.static_cfg);
                 let mut scene = bind_scene!(
                     self,
@@ -339,7 +331,7 @@ macro_rules! controller2d_actions {
             ) -> Result<SwimmingState2d> {
                 surface.validate()?;
                 let settings = settings.validate()?;
-                let (state, rotation) = self.live_state();
+                let (state, rotation) = (self.state, self.rotation);
                 let shape = &self.profiles[state.profile.0 as usize].shape;
                 let rel_tf = Transform2 {
                     p: rotation.rotate(state.params.shape_offset),
@@ -391,7 +383,6 @@ macro_rules! controller2d_actions {
                 check((1e-8..=1e3).contains(&dt))?;
                 surface.validate()?;
                 let settings = settings.validate()?;
-                self.sync_from_shared();
                 let shape = &self.profiles[self.state.profile.0 as usize].shape;
                 let rotation = self.rotation;
                 let rel_tf = Transform2 {
@@ -466,7 +457,6 @@ macro_rules! controller2d_actions {
                     }
                 }
                 self.state.velocity = relative;
-                self.publish_shared();
                 Ok(swim_state)
             }
 
@@ -481,7 +471,6 @@ macro_rules! controller2d_actions {
                 finite(max_penetration_depth.is_finite())?;
                 check(max_penetration_depth >= 0.)?;
                 self.validate_proxy(query)?;
-                self.sync_from_shared();
                 let cfg = self.state.tuning(self.static_cfg);
                 let mut scene = bind_scene!(
                     self,
@@ -509,7 +498,6 @@ macro_rules! controller2d_actions {
                 };
                 self.rotation = rotation;
                 self.state = state;
-                self.publish_shared();
                 Ok(true)
             }
         }

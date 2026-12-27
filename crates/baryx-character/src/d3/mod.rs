@@ -8,13 +8,13 @@ mod root_motion;
 mod scene;
 pub use peer_batch::*;
 pub use root_motion::*;
-mod shared;
+
 mod update;
 
 use self::geometry::QueryScratch3d;
-use self::shared::Shared3d;
+
 use crate::{motion::Scratch, state::*};
-use alloc::{sync::Arc, vec::Vec};
+use alloc::vec::Vec;
 #[cfg(feature = "f64-world")]
 use baryx_3d::DVec3;
 use baryx_3d::{
@@ -81,9 +81,9 @@ character_settings!(
 /// 3D kinematic controller over a published query view.
 ///
 /// After updating, submit the caller's command stream with the world's ordered batch API.
-/// For an optional inner body, create a kinematic body in the host; the controller emits
-/// `BodyWrite3d::Pose` (preventing teleport velocity blasts) and `BodyWrite3d::SetShape`
-/// when `set_shape` changes the active collider.
+/// For an optional inner body, create a kinematic body in the host. Fixed ticks emit
+/// `BodyWrite3d::Target` for motion. Manual `sync_inner_body` uses `BodyWrite3d::Pose`.
+/// A pending collider change also emits `BodyWrite3d::SetShape`.
 ///
 /// Reuse the command buffer and controller to retain sweep and contact capacity on steady ticks.
 ///
@@ -116,8 +116,6 @@ pub struct CharacterVirtual3d<P: WorldPos3 = Vec3> {
     rotation: Quat,
     active_contacts: ActiveContacts<Vec3, P>,
     profiles: Vec<Profile<Shape3d>>,
-    extension_id: u32,
-    shared: Option<Arc<Shared3d<P>>>,
     query_scratch: QueryScratch3d<P>,
     scratch: Scratch<Vec3, P>,
 }
