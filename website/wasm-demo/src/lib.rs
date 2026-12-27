@@ -9,7 +9,7 @@ use baryx::foundation::hash::CanonicalHasher;
 use baryx_2d::Vec2;
 use baryx_3d::{
     BodyType, DebugColorMode, DebugDrawFlags, DebugShapeMode, DigestMode, InlineScheduler,
-    PhysicsError, Vec3,
+    PhysicsError, RollbackParticipant, Vec3,
 };
 use car2d::Car2d;
 use draw::Geometry;
@@ -155,6 +155,20 @@ impl Demo {
                     h.push_u32(if t.dir > 0 { 1 } else { 0 });
                     h.push_u32(u32::from(t.pivot));
                     h.push_u32(u32::from(t.brake_ticks));
+                    h.finalize()
+                } else if let Some(c) = &s.cloth {
+                    let mut h = CanonicalHasher::new("baryx.playground.cloth.v1");
+                    for chunk in world.as_chunks::<4>().0 {
+                        h.push_u32(u32::from_le_bytes(*chunk));
+                    }
+                    c.encode_deterministic(&mut h);
+                    h.finalize()
+                } else if let Some(d) = &s.doll {
+                    let mut h = CanonicalHasher::new("baryx.playground.ragdoll.v1");
+                    for chunk in world.as_chunks::<4>().0 {
+                        h.push_u32(u32::from_le_bytes(*chunk));
+                    }
+                    d.encode_deterministic(&mut h);
                     h.finalize()
                 } else if s.scene == 14 {
                     let mut h = CanonicalHasher::new("baryx.playground.stress.v1");

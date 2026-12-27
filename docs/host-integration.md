@@ -207,16 +207,19 @@ fn main() -> Result<(), PhysicsError> {
         crate_id,
         ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5))?)),
     )?;
-    // Register CharacterVirtual3d so World3dSnapshot and BARYXWLD track it automatically.
-    let mut player = CharacterVirtual3d::new(CharacterSettings3d::default(),
+    // Host owns CharacterVirtual3d and checkpoints it alongside World3d via RollbackParticipant.
+    let mut player = CharacterVirtual3d::new(
+        CharacterSettings3d::default(),
         Vec3::new(0.0, 1.0, 0.0),
     )?;
     let mut commands = CommandBuffer3d::new(0, 0, 1);
     let mut world_snap = World3dSnapshot::default();
+    let mut player_snap = Vec::new();
 
-    // 1. Capture world and registered controller together at the exact same tick.
+    // 1. Capture world and host-owned controller together at the exact same tick.
     let _ = world.sync_queries()?;
     world.capture_snapshot(&mut world_snap);
+    player.capture_state(&mut player_snap);
 
     // 2. Advance one canonical tick: query -> drop view -> submit -> step.
     let dt = 1.0 / 60.0;
@@ -256,8 +259,10 @@ fn main() -> Result<(), PhysicsError> {
     )?;
     assert_eq!(outcome, ReconcileOutcome::SoftReconciled);
 
-    // 5. Rewind world (registered character rewinds automatically), re-sync queries, and replay.
+    // 5. Validate and rewind host-owned character alongside the world, re-sync queries, and replay.
+    player.validate_state(&player_snap)?;
     world.restore_snapshot(&world_snap)?;
+    player.restore_state(&player_snap)?;
     let _ = world.sync_queries()?;
     step_once(&mut world, &mut player, &mut commands, 1)?;
 

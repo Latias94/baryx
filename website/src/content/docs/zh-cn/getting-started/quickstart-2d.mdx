@@ -19,7 +19,7 @@ import Preview from '../../../../components/Preview.astro';
 ## 运行下落模拟
 
 1. 启用 `2d` 特性，并将下方代码粘贴到 `src/main.rs`。分别为地面和圆球创建独立刚体。
-2. 挂载对应的碰撞体（fixture），并使用内联调度器推进物理世界。
+2. 挂载对应的碰撞体（fixture），并以固定 60 Hz 步长推进物理世界。
 3. 运行 `cargo run`。圆球中心应稳定停在距地面约一个半径的高度附近（允许存在微小的接触容差）。
 
 ```rust
@@ -34,7 +34,7 @@ fn main() -> Result<(), PhysicsError> {
     let disk = Shape2d::Circle(Circle2d::try_new(0.5)?);
     w.attach_shape(ball, ShapeDesc2d::new(disk))?;
     for _ in 0..60 {
-        w.step(1. / 60., &InlineScheduler)?;
+        w.step(1. / 60.)?;
     }
     println!("{:?}", w.body_transform(ball));
     Ok(())

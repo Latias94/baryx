@@ -207,16 +207,19 @@ fn main() -> Result<(), PhysicsError> {
         crate_id,
         ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5))?)),
     )?;
-    // 注册 CharacterVirtual3d，使 World3dSnapshot 与 BARYXWLD 自动跟踪其状态。
-    let mut player = CharacterVirtual3d::new(CharacterSettings3d::default(),
+    // 宿主直接持有 CharacterVirtual3d，并通过 RollbackParticipant 与 World3d 同步快照。
+    let mut player = CharacterVirtual3d::new(
+        CharacterSettings3d::default(),
         Vec3::new(0.0, 1.0, 0.0),
     )?;
     let mut commands = CommandBuffer3d::new(0, 0, 1);
     let mut world_snap = World3dSnapshot::default();
+    let mut player_snap = Vec::new();
 
-    // 1. 在同一精确 tick 同时捕获世界与已注册控制器的快照。
+    // 1. 在同一精确 tick 同时捕获世界与宿主持有控制器的快照。
     let _ = world.sync_queries()?;
     world.capture_snapshot(&mut world_snap);
+    player.capture_state(&mut player_snap);
 
     // 2. 推进一个标准 tick：查询 -> 释放视图 -> 提交命令 -> 步进。
     let dt = 1.0 / 60.0;
@@ -256,8 +259,10 @@ fn main() -> Result<(), PhysicsError> {
     )?;
     assert_eq!(outcome, ReconcileOutcome::SoftReconciled);
 
-    // 5. 回滚世界（已注册角色自动同步回滚），重新同步查询并重放。
+    // 5. 校验并同步回滚世界与宿主持有角色，重新同步查询并重放。
+    player.validate_state(&player_snap)?;
     world.restore_snapshot(&world_snap)?;
+    player.restore_state(&player_snap)?;
     let _ = world.sync_queries()?;
     step_once(&mut world, &mut player, &mut commands, 1)?;
 

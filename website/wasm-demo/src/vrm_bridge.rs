@@ -9,7 +9,8 @@
 use crate::{DT, Res};
 use baryx::foundation::hash::CanonicalHasher;
 use baryx_3d::{
-    BodyPose3d, DigestMode, InlineScheduler, PhysicsError, Quat, Vec3, World3d, World3dSnapshot,
+    BodyPose3d, DigestMode, InlineScheduler, PhysicsError, Quat, RollbackParticipant, Vec3,
+    World3d, World3dSnapshot,
 };
 use baryx_softbody::{
     DistanceConstraint3d, HairMaterial3d, HairStrandDesc3d, LocalCollider3d, LocalSpaceConfig3d,
@@ -33,6 +34,8 @@ struct PendingChain {
 struct VrmSim {
     world: World3d,
     snapshot: World3dSnapshot,
+    saved_hair: Vec<u8>,
+    saved_skirt: Vec<u8>,
     hair: Option<SoftBodyController3d>,
     skirt: Option<SoftBodyController3d>,
     /// Index of each skirt chain's pinned root vertex inside `skirt`.
@@ -295,6 +298,14 @@ impl VrmSim {
         h.push_u32(u32::from(self.spin_gust));
         h.push_u32(self.gust_ticks);
         h.push_u32(self.spin_angle.to_bits());
+        h.push_u32(u32::from(self.hair.is_some()));
+        if let Some(hair) = &self.hair {
+            hair.encode_deterministic(&mut h);
+        }
+        h.push_u32(u32::from(self.skirt.is_some()));
+        if let Some(skirt) = &self.skirt {
+            skirt.encode_deterministic(&mut h);
+        }
         let d = h.finalize();
         self.digest = Some(d);
         Ok(d)
@@ -489,6 +500,8 @@ pub extern "C" fn vrm_finalize_init() -> u32 {
         let mut sim = VrmSim {
             world,
             snapshot: World3dSnapshot::default(),
+            saved_hair: Vec::new(),
+            saved_skirt: Vec::new(),
             hair,
             skirt,
             skirt_root_indices,
@@ -665,6 +678,14 @@ pub extern "C" fn vrm_capture_snapshot() -> u32 {
         let Some(sim) = rt.sim.as_mut() else {
             return 0;
         };
+        sim.saved_hair.clear();
+        sim.saved_skirt.clear();
+        if let Some(hair) = &sim.hair {
+            hair.capture_state(&mut sim.saved_hair);
+        }
+        if let Some(skirt) = &sim.skirt {
+            skirt.capture_state(&mut sim.saved_skirt);
+        }
         sim.world.capture_snapshot(&mut sim.snapshot);
         sim.saved = Some(SavedMeta {
             tick: sim.tick,
@@ -687,7 +708,27 @@ pub extern "C" fn vrm_restore_snapshot() -> u32 {
         let Some(saved) = sim.saved else {
             return 0;
         };
+        if let Some(hair) = &sim.hair
+            && hair.validate_state(&sim.saved_hair).is_err()
+        {
+            return 0;
+        }
+        if let Some(skirt) = &sim.skirt
+            && skirt.validate_state(&sim.saved_skirt).is_err()
+        {
+            return 0;
+        }
         if sim.world.restore_snapshot(&sim.snapshot).is_err() {
+            return 0;
+        }
+        if let Some(hair) = &mut sim.hair
+            && hair.restore_state(&sim.saved_hair).is_err()
+        {
+            return 0;
+        }
+        if let Some(skirt) = &mut sim.skirt
+            && skirt.restore_state(&sim.saved_skirt).is_err()
+        {
             return 0;
         }
         sim.tick = saved.tick;
@@ -861,23 +902,28 @@ mod tests {
         // Verify 0-bit exact snapshot capture & restore under Spin Gust + Wind Gust!
         assert_eq!(vrm_capture_snapshot(), 1);
         let saved = digest_all();
+        let saved_out = read_out();
         assert_eq!(vrm_toggle_spin_gust(), 1);
         assert_eq!(vrm_trigger_wind_gust(), 1);
         for t in 80..120u32 {
             step_once(t, vrm_spin_angle());
         }
         let gusted = digest_all();
+        let gusted_out = read_out();
         assert_ne!(gusted, saved);
+        assert_ne!(gusted_out, saved_out);
 
         assert_eq!(vrm_restore_snapshot(), 1);
         assert_eq!(vrm_spin_active(), 0);
         assert_eq!(vrm_tick(), 80);
         assert_eq!(digest_all(), saved);
+        assert_eq!(read_out(), saved_out);
         assert_eq!(vrm_toggle_spin_gust(), 1);
         assert_eq!(vrm_trigger_wind_gust(), 1);
         for t in 80..120u32 {
             step_once(t, vrm_spin_angle());
         }
         assert_eq!(digest_all(), gusted);
+        assert_eq!(read_out(), gusted_out);
     }
 }

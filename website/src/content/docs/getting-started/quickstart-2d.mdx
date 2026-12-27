@@ -19,7 +19,7 @@ Drop a disk onto a floor and read its position after one second.
 ## Run the drop
 
 1. Enable `2d` and paste the program into `src/main.rs`. Create separate bodies for the floor and ball.
-2. Attach the fixtures and advance the world with the inline scheduler.
+2. Attach the fixtures and advance the world at a fixed 60 Hz step.
 3. Run `cargo run`. The center should settle near one radius above the floor. Allow for small contact tolerances.
 
 ```rust
@@ -34,7 +34,7 @@ fn main() -> Result<(), PhysicsError> {
     let disk = Shape2d::Circle(Circle2d::try_new(0.5)?);
     w.attach_shape(ball, ShapeDesc2d::new(disk))?;
     for _ in 0..60 {
-        w.step(1. / 60., &InlineScheduler)?;
+        w.step(1. / 60.)?;
     }
     println!("{:?}", w.body_transform(ball));
     Ok(())
