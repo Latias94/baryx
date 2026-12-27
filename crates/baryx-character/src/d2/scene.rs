@@ -70,6 +70,33 @@ macro_rules! bind_scene {
     }};
 }
 
+fn peer_sweep_hit<P: Position<Vec2>>(
+    h: ShapeCastHit2d,
+    shape_pos: P,
+    peer: &CharacterPeer2d<'_, P>,
+) -> Hit<Vec2, P> {
+    Hit {
+        fraction: h.fraction,
+        status: h.status.into(),
+        contact: CharacterContact {
+            body: BodyId::NULL,
+            shape: ShapeId::NULL,
+            peer: Some(peer.id),
+            subshape: h.subshape,
+            material: 0,
+            position: shape_pos.shifted(h.witness_target),
+            normal: h.contact_normal,
+            surface_normal: h.surface_normal,
+            velocity: peer.linear_velocity,
+            separation: h.separation,
+            is_sensor: false,
+            can_push_character: true,
+            can_receive_impulses: false,
+            had_collision: false,
+        },
+    }
+}
+
 macro_rules! scene2d {
     ($scene:ident, $vel_view:ident, $world:ty, $point:ty, $transform:ident) => {
         pub(super) struct $scene<'a> {
@@ -101,6 +128,120 @@ macro_rules! scene2d {
                 } else {
                     position.shifted(rotation.rotate(self.shape_offset))
                 }
+            }
+
+            // The enclosing disk covers the whole arc. Cast in the pivot frame to
+            // retain small offsets when the world position is double precision.
+            pub(super) fn rotation_fraction(
+                &mut self,
+                position: $point,
+                angle: f32,
+                support: Option<(BodyId, Vec2, f32)>,
+                listener: &mut impl CharacterContactListener<Vec2, $point>,
+            ) -> Result<f32> {
+                let arm = self.rotation.rotate(self.shape_offset);
+                let bounds = Shape2d::Circle(Circle2d {
+                    center: Vec2::ZERO,
+                    radius: arm.length()
+                        + shape_center_local_2d(self.shape).length()
+                        + shape_radius_2d(self.shape),
+                });
+                self.query.collide_shape(
+                    &bounds,
+                    $transform {
+                        p: position,
+                        q: Rot2::IDENTITY,
+                    },
+                    0.,
+                    self.solid_filter,
+                    &mut self.scratch.hits,
+                )?;
+                self.scratch.hits.sort_unstable_by_key(|h| h.shape.raw());
+                self.scratch.hits.dedup_by_key(|h| h.shape);
+                let view = self.vel_view();
+                let mut fraction = 1.;
+                let mut consider = |mut hit: Hit<Vec2, $point>| -> Result {
+                    if motion::evaluate_sweep_hit(&view, listener, &mut hit, None)?
+                        && hit.fraction < fraction
+                    {
+                        fraction = hit.fraction;
+                    }
+                    Ok(())
+                };
+                let sweep = |target: &Shape2d, offset, q| {
+                    // cast_relative_2d rotates the local arm by start.q itself.
+                    cast_relative_2d(
+                        self.shape,
+                        Transform2 {
+                            p: Vec2::ZERO,
+                            q: self.rotation,
+                        },
+                        self.shape_offset,
+                        Vec2::ZERO,
+                        angle,
+                        target,
+                        offset,
+                        q,
+                        Vec2::ZERO,
+                        0.,
+                        1.,
+                        64,
+                    )
+                    .filter(|h| {
+                        !matches!(
+                            h.status,
+                            ShapeCastStatus2d::Separating | ShapeCastStatus2d::ZeroMotion
+                        )
+                    })
+                };
+                for &candidate in &self.scratch.hits {
+                    let desc = self
+                        .query
+                        .shape(candidate.shape)
+                        .ok_or(PhysicsError::InvalidHandle)?;
+                    let tf = self
+                        .query
+                        .body_transform(candidate.body)
+                        .ok_or(PhysicsError::InvalidHandle)?;
+                    let offset =
+                        tf.p.difference_dvec2(position)
+                            .offset(tf.q.rotate(desc.local_transform.p));
+                    let Some(h) = sweep(&desc.shape, offset, tf.q * desc.local_transform.q) else {
+                        continue;
+                    };
+                    if support.is_some_and(|(body, up, slope)| {
+                        candidate.body == body && h.surface_normal.dot(up) >= slope
+                    }) {
+                        continue;
+                    }
+                    // Retain fixture identity/material, replacing the disk witnesses
+                    // with those of the actual rotating shape before one-way checks.
+                    let mut hit = candidate;
+                    hit.fraction = h.fraction;
+                    hit.status = h.status;
+                    hit.subshape = h.subshape;
+                    hit.witness_query = position.shifted(h.witness_query);
+                    hit.witness_target = position.shifted(h.witness_target);
+                    hit.contact_normal = h.contact_normal;
+                    hit.surface_normal = h.surface_normal;
+                    hit.separation = h.separation;
+                    hit.back_face = h.back_face;
+                    if self.solid(position, self.rotation, &hit, None) {
+                        consider(lift(self.query, hit))?;
+                    }
+                }
+                for peer in self.peers {
+                    if self.self_peer_id != Some(peer.id)
+                        && let Some(h) = sweep(
+                            peer.shape,
+                            peer.position.difference_dvec2(position),
+                            peer.rotation,
+                        )
+                    {
+                        consider(peer_sweep_hit(h, position, peer))?;
+                    }
+                }
+                Ok(fraction)
             }
 
             fn collect_raw(&mut self, position: $point, rotation: Rot2, margin: f32) -> Result {
@@ -695,26 +836,7 @@ macro_rules! scene2d {
                             1.,
                             64,
                         ) {
-                            let mut candidate = Hit {
-                                fraction: h.fraction,
-                                status: h.status.into(),
-                                contact: CharacterContact {
-                                    body: BodyId::NULL,
-                                    shape: ShapeId::NULL,
-                                    peer: Some(peer.id),
-                                    subshape: h.subshape,
-                                    material: 0,
-                                    position: shape_pos.shifted(h.witness_target),
-                                    normal: h.contact_normal,
-                                    surface_normal: h.surface_normal,
-                                    velocity: peer.linear_velocity,
-                                    separation: h.separation,
-                                    is_sensor: false,
-                                    can_push_character: true,
-                                    can_receive_impulses: false,
-                                    had_collision: false,
-                                },
-                            };
+                            let mut candidate = peer_sweep_hit(h, shape_pos, peer);
                             if accept(candidate)
                                 && motion::evaluate_sweep_hit(
                                     &vel_view,
@@ -766,7 +888,7 @@ macro_rules! scene2d {
                 position: $point,
                 body: BodyId,
                 rotation: Rot2,
-                _: &mut impl CharacterContactListener<Vec2, $point>,
+                listener: &mut impl CharacterContactListener<Vec2, $point>,
             ) -> Result {
                 // Keep 2D platformer capsules upright unless explicitly opted in (P1-5).
                 if cfg.up != Vec2::ZERO && !self.follow_platform_rotation {
@@ -774,29 +896,17 @@ macro_rules! scene2d {
                 }
                 let angle = atan2(rotation.sin, rotation.cos);
                 if angle != 0. {
-                    let shape_pos = self.shape_pos(position, self.rotation);
-                    let hit = self.query.cast_shape_nonlinear_with_collector(
-                        self.shape,
-                        $transform {
-                            p: shape_pos,
-                            q: self.rotation,
-                        },
-                        rotation.rotate(self.rotation.rotate(cfg.shape_offset))
-                            - self.rotation.rotate(cfg.shape_offset),
+                    let fraction = self.rotation_fraction(
+                        position,
                         angle,
-                        self.solid_filter,
-                        |hit| {
-                            self.solid(position, self.rotation, hit, None)
-                                && !(hit.body == body
-                                    && hit.surface_normal.dot(cfg.up) >= cfg.slope_cos)
-                                && !matches!(
-                                    hit.status,
-                                    ShapeCastStatus2d::Separating | ShapeCastStatus2d::ZeroMotion
-                                )
-                        },
+                        Some((body, cfg.up, cfg.slope_cos)),
+                        listener,
                     )?;
-                    let applied =
-                        hit.map_or(rotation, |hit| Rot2::from_radians(angle * hit.fraction));
+                    let applied = if fraction == 1. {
+                        rotation
+                    } else {
+                        Rot2::from_radians(angle * fraction)
+                    };
                     self.rotation = applied.compose(self.rotation);
                 }
                 Ok(())
@@ -962,20 +1072,37 @@ macro_rules! scene2d {
                 support: CharacterContact<Vec2, $point>,
                 displacement: Vec2,
             ) -> bool {
-                if !self.enhanced_internal_edge_removal {
-                    return false;
-                }
                 let contact = hit.contact;
                 if contact.peer.is_some() || support.peer.is_some() {
                     return false;
                 }
                 let n = support.surface_normal;
-                let cos_normal = n.dot(contact.normal);
-                n.dot(contact.surface_normal) >= 0.999
-                    && cos_normal > 0.7
-                    && cos_normal < 0.99999
-                    && abs_f32(contact.position.difference(support.position).dot(n)) <= 2.0e-3
-                    && displacement.dot(n) >= -1.0e-4 * displacement.length()
+                let cos = n.dot(contact.normal);
+                let height = abs_f32(contact.position.difference(support.position).dot(n));
+                let aligned = n.dot(contact.surface_normal);
+                let tangent = displacement.dot(n);
+                let length = displacement.length();
+                let enhanced = self.enhanced_internal_edge_removal
+                    && aligned >= 0.999
+                    && cos > 0.7
+                    && cos < 0.99999
+                    && height <= 2e-3
+                    && tangent >= -1e-4 * length;
+                let seam = || {
+                    contact.material == support.material
+                        && aligned >= 0.99999
+                        && n.dot(support.normal) >= 0.99999
+                        && (0.999..0.99999).contains(&cos)
+                        && height <= 1e-4
+                        && tangent >= -1e-5 * length
+                        && self.query.shape(contact.shape).is_some_and(|target| {
+                            target.shape.is_surface()
+                                && self.query.shape(support.shape).is_some_and(|floor| {
+                                    floor.filter.memberships == target.filter.memberships
+                                })
+                        })
+                };
+                (enhanced || seam())
                     && (contact.body == support.body
                         || (support.velocity == Vec2::ZERO
                             && self.query.velocity_at_point(contact.body, contact.position)

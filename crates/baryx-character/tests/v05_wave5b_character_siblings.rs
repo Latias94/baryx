@@ -166,7 +166,7 @@ fn character_2d_and_3d_set_shape_and_commit_motion_atomic_on_proxy_error() {
         World3d,
     };
     // Both handles are live, but the fixture belongs to a different body.
-    // Only the dirty shape resolution path can detect the bad pairing.
+    // Reject the pairing even before the proxy shape becomes dirty.
     let mut world = World2d::new();
     let proxy = world
         .create_body(BodyDesc2d::kinematic_at(Vec2::ZERO))
@@ -195,9 +195,6 @@ fn character_2d_and_3d_set_shape_and_commit_motion_atomic_on_proxy_error() {
     let view = world.query_view().unwrap();
     player.set_relative_velocity(Vec2::X).unwrap();
     for swap in [true, false] {
-        if !swap {
-            assert!(player.set_shape(stance, &view).unwrap());
-        }
         let mut before = Vec::new();
         player.capture_state(&mut before);
         if swap {
@@ -207,6 +204,10 @@ fn character_2d_and_3d_set_shape_and_commit_motion_atomic_on_proxy_error() {
                     .is_err()
             );
         } else {
+            assert_eq!(
+                player.set_shape(stance, &view),
+                Err(baryx_2d::PhysicsError::InvalidHandle)
+            );
             assert!(
                 player
                     .update(0.1, Vec2::ZERO, &view, &mut commands)

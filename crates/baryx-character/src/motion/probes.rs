@@ -69,10 +69,10 @@ pub(crate) fn swap_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
         }
         finite(candidate.velocity.finite() && (candidate.velocity + candidate.carry()).finite())?;
         temp_active.canonicalize();
-        let Some(active) = active else {
-            return Ok(None);
-        };
-        core::mem::swap(active, temp_active);
+        // A caller composing a larger transaction can leave the contacts staged.
+        if let Some(active) = active {
+            core::mem::swap(active, temp_active);
+        }
 
         Ok(Some(candidate))
     })

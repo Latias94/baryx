@@ -6,7 +6,14 @@ mod shared;
 mod scene;
 mod actions;
 mod controller;
+mod peer_batch;
+mod root_motion;
 mod update;
+pub use root_motion::{CharacterMotionInput2d, CharacterMotionResult2d};
+
+pub use peer_batch::{CharacterPairImpulse2d, CharacterPeerBatch2d, CharacterPushPeer2d};
+#[cfg(feature = "f64-world")]
+pub use peer_batch::{CharacterPeerBatch2dF64, CharacterPushPeer2dF64};
 
 pub use self::controller::CharacterVirtual2d;
 #[cfg(feature = "f64-world")]
@@ -237,17 +244,17 @@ impl<P> CharacterCommandBuffer2d<P> {
     where
         P: Copy,
     {
+        for (body, sid, desc) in self.shape_updates.drain(..) {
+            out.push(body, BodyWrite2d::SetShape(sid, desc));
+        }
+        for (body, pos, rot) in self.poses.drain(..) {
+            out.push(body, BodyWrite2d::Pose(pos, rot));
+        }
         for push in self.impulses.drain(..) {
             out.push(
                 push.body,
                 BodyWrite2d::ImpulseAtPoint(push.impulse, push.point),
             );
-        }
-        for (body, pos, rot) in self.poses.drain(..) {
-            out.push(body, BodyWrite2d::Pose(pos, rot));
-        }
-        for (body, sid, desc) in self.shape_updates.drain(..) {
-            out.push(body, BodyWrite2d::SetShape(sid, desc));
         }
     }
 }

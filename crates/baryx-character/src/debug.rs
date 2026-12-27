@@ -293,6 +293,17 @@ mod draw3d {
                     line(a + d, b + d);
                 }
             }
+            Shape3d::TaperedCylinder(c) => {
+                let top = Vec3::Y * c.half_height;
+                for (center, radius) in [(top, c.top_radius), (-top, c.bottom_radius)] {
+                    if radius > 0. {
+                        ring(center, Vec3::X * radius, Vec3::Z * radius, &mut line);
+                    }
+                }
+                for d in [Vec3::X, Vec3::Z, -Vec3::X, -Vec3::Z] {
+                    line(-top + d * c.bottom_radius, top + d * c.top_radius);
+                }
+            }
             Shape3d::TaperedCapsule(c) => {
                 let v = c.b - c.a;
                 let length = v.length();

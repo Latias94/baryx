@@ -23,6 +23,12 @@ use {
 
 pub(super) type Proxy2d<T> = Option<ProxySync<T, ShapeDesc2d>>;
 
+pub(super) struct SolvedMotion2d<P> {
+    pub(super) state: Runtime<Vec2, P>,
+    rotation: Rot2,
+    ignored: Option<Surface>,
+}
+
 macro_rules! controller2d_update {
     ($controller:ident, $scene:ident, $vel_view:ident, $world:ty, $point:ty, $transform:ident) => {
         impl $controller {
@@ -33,10 +39,12 @@ macro_rules! controller2d_update {
                         kind == BodyType::Kinematic && query.is_body_enabled(body) == Some(true),
                     )?;
                 }
-                if let Some(shape) = self.proxy_shape
-                    && query.shape(shape).is_none()
-                {
-                    return Err(PhysicsError::InvalidHandle);
+                if let Some(shape) = self.proxy_shape {
+                    super::controller::validate_owner(
+                        query,
+                        self.proxy.ok_or(PhysicsError::InvalidHandle)?,
+                        shape,
+                    )?;
                 }
                 Ok(())
             }
@@ -339,37 +347,72 @@ macro_rules! controller2d_update {
                 self.validate_proxy(query)?;
                 validate_peers_2d(peers)?;
                 self.sync_from_shared();
-                let cfg = self.state.tuning(self.static_cfg);
                 let proxy = self.prepare_proxy_sync(query, self.state.profile)?;
+                let solved = self.solve_motion(
+                    (self.state, self.rotation),
+                    dt,
+                    gravity,
+                    settings,
+                    query,
+                    peers,
+                    listener,
+                )?;
+                self.commit_motion(solved, proxy, commands);
+                Ok(())
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            pub(super) fn solve_motion(
+                &mut self,
+                (state, rotation): (Runtime<Vec2, $point>, Rot2),
+                dt: f32,
+                gravity: Vec2,
+                settings: CharacterUpdateSettings2d,
+                query: &QueryView2d<'_, $world>,
+                peers: &[CharacterPeer2d<'_, $point>],
+                listener: &mut impl CharacterContactListener<Vec2, $point>,
+            ) -> Result<SolvedMotion2d<$point>> {
+                let cfg = state.tuning(self.static_cfg);
                 self.next_passages.clone_from(&self.passages);
                 let mut scene = bind_scene!(
                     self,
                     $scene,
                     query,
-                    self.state.profile,
-                    self.rotation,
+                    state.profile,
+                    rotation,
                     cfg,
                     next_passages,
                     peers
                 );
                 let state = self.scratch.stage_contacts(|pending, scratch| {
                     motion::step(
-                        cfg, self.state, pending, dt, gravity, settings, &mut scene, listener,
-                        scratch,
+                        cfg, state, pending, dt, gravity, settings, &mut scene, listener, scratch,
                     )
                 })?;
                 let ignored = scene.retained_drop_through(state.position, dt)?;
+                Ok(SolvedMotion2d {
+                    state,
+                    rotation: scene.rotation,
+                    ignored,
+                })
+            }
+
+            pub(super) fn commit_motion(
+                &mut self,
+                solved: SolvedMotion2d<$point>,
+                proxy: Proxy2d<$transform>,
+                commands: &mut impl CharacterCommands2d<$point>,
+            ) {
                 self.scratch.commit_contacts(&mut self.active_contacts);
-                self.rotation = scene.rotation;
+                self.rotation = solved.rotation;
                 for push in &self.scratch.pushes {
                     commands.push_impulse_at_point(push.body, push.impulse, push.point);
                 }
-                self.state = state;
-                self.ignored_surface = ignored;
+                self.state = solved.state;
+                self.ignored_surface = solved.ignored;
                 core::mem::swap(&mut self.passages, &mut self.next_passages);
                 self.emit_proxy_sync(proxy, commands);
                 self.publish_shared();
-                Ok(())
             }
 
             /// Tries an upward, forward and downward sweep from the current pose.

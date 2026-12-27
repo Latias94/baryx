@@ -272,6 +272,13 @@ pub(super) fn profile(shape: Shape3d) -> Result<Profile<Shape3d>> {
             digest.float(tc.radius_a);
             digest.float(tc.radius_b);
         }
+        Shape3d::TaperedCylinder(c) => {
+            digest.word(6);
+            digest.float(c.half_height);
+            digest.float(c.top_radius);
+            digest.float(c.bottom_radius);
+            digest.float(c.convex_radius);
+        }
         _ => return Err(PhysicsError::InvalidParameter),
     }
     Ok(Profile {

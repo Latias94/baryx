@@ -70,6 +70,26 @@ macro_rules! controller2d_actions {
                     check((1e-8..=1e3).contains(&dt))?;
                 }
                 self.sync_from_shared();
+                let Some(state) =
+                    self.stage_shape(id, max_penetration_depth, dt, query, peers, listener)?
+                else {
+                    return Ok(false);
+                };
+                self.scratch.commit_contacts(&mut self.active_contacts);
+                self.state = state;
+                self.publish_shared();
+                Ok(true)
+            }
+
+            pub(super) fn stage_shape(
+                &mut self,
+                id: CharacterShapeId,
+                max_penetration_depth: f32,
+                dt: Option<f32>,
+                query: &QueryView2d<'_, $world>,
+                peers: &[CharacterPeer2d<'_, $point>],
+                listener: &mut impl CharacterContactListener<Vec2, $point>,
+            ) -> Result<Option<Runtime<Vec2, $point>>> {
                 let cfg = self.state.tuning(self.static_cfg);
                 let shape = &self
                     .profiles
@@ -93,22 +113,16 @@ macro_rules! controller2d_actions {
                     ..self.state
                 };
 
-                let Some(state) = motion::swap_shape(
+                motion::swap_shape(
                     cfg,
                     candidate,
-                    Some(&mut self.active_contacts),
+                    None,
                     max_penetration_depth,
                     dt,
                     &mut scene,
                     listener,
                     &mut self.scratch,
-                )?
-                else {
-                    return Ok(false);
-                };
-                self.state = state;
-                self.publish_shared();
-                Ok(true)
+                )
             }
 
             /// Tries a registered shape and immediately queues inner-body `Pose` + `SetShape` commands on success.

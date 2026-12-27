@@ -28,6 +28,19 @@ fn validate_body(world: &World2d, id: BodyId, kind: BodyType) -> Result {
     check(actual == kind && world.is_body_enabled(id) == Some(true))
 }
 
+pub(super) fn validate_owner(world: &World2d, body: BodyId, sid: ShapeId) -> Result {
+    let mut owner = None;
+    world.visit_shapes(|id, body, _| {
+        if id == sid {
+            owner = Some(body);
+        }
+    });
+    if owner != Some(body) {
+        return Err(PhysicsError::InvalidHandle);
+    }
+    Ok(())
+}
+
 // Mirrors World2d::prepare_shape for a kinematic fixture. Such replacements
 // never recompute dynamic mass, so successive edits cannot invalidate a pose
 // or an impulse preflight. The world exposes ownership through visit_shapes.
@@ -38,13 +51,7 @@ pub(super) fn validate_proxy_shape(
     desc: &ShapeDesc2d,
 ) -> Result {
     validate_body(world, body, BodyType::Kinematic)?;
-    let mut owner = None;
-    world.visit_shapes(|id, body, _| {
-        if id == sid {
-            owner = Some(body);
-        }
-    });
-    check(owner.ok_or(PhysicsError::InvalidHandle)? == body)?;
+    validate_owner(world, body, sid)?;
     desc.shape.validate()?;
     let local = desc.local_transform;
     let q = validate_rotation(local.q)?;
