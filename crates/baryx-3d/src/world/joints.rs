@@ -60,10 +60,11 @@ impl<P: WorldPos3> World3dCore<P> {
             return Err(PhysicsError::InvalidParameter);
         };
         pc.motor = motor;
-        let checked_pc = *pc;
         d.validate()?;
-        let path = self.s.paths.get(checked_pc.path_id).ok_or(BAD)?;
-        checked_pc.validate_against_path(path)?;
+        if let JointKind3d::Path(pc) = &mut d.kind {
+            let path = self.s.paths.get(pc.path_id).ok_or(BAD)?;
+            pc.validate_against_path(path)?;
+        }
         self.preflight_wake(d.body_a)?;
         self.preflight_wake(d.body_b)?;
         self.wake_body(d.body_a)?;
@@ -98,7 +99,7 @@ impl<P: WorldPos3> World3dCore<P> {
         d.validate()?;
         let sa = self.s.slot(d.body_a)?;
         let sb = self.s.slot(d.body_b)?;
-        let initial_phase = if let JointKind3d::Path(pc) = d.kind {
+        let initial_phase = if let JointKind3d::Path(pc) = &mut d.kind {
             let path = self.s.paths.get(pc.path_id).ok_or(BAD)?;
             pc.validate_against_path(path)?;
             let ba = self.s.sim(sa);

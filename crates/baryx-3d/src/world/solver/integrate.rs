@@ -123,23 +123,28 @@ impl Budget {
             v.ang_vel = clamp_vec3_speed(v.ang_vel, max_rot / self.h);
         }
         v.delta_pos += v.lin_vel * self.h;
-        let w = v.ang_vel;
-        let speed = w.length();
-        if speed > 1e-20 && speed.is_finite() {
-            let prev = v.delta_rot;
-            let dq = Quat::from_axis_angle(
-                w * (1. / speed),
-                if self.kinematic {
-                    speed * self.h
-                } else {
-                    min_f32(speed * self.h, max_rot)
-                },
-            );
-            v.delta_rot = (dq * v.delta_rot).normalize();
-            v.delta_rot != prev
-        } else {
-            false
-        }
+        integrate_rotation(v, self.h, self.kinematic)
+    }
+}
+
+#[inline]
+pub(in crate::world) fn integrate_rotation(v: &mut BodyState3d, h: f32, kinematic: bool) -> bool {
+    let w = v.ang_vel;
+    let speed = w.length();
+    if speed > 1e-20 && speed.is_finite() {
+        let prev = v.delta_rot;
+        let dq = Quat::from_axis_angle(
+            w * (1. / speed),
+            if kinematic {
+                speed * h
+            } else {
+                min_f32(speed * h, ::core::f32::consts::FRAC_PI_2)
+            },
+        );
+        v.delta_rot = (dq * v.delta_rot).normalize();
+        v.delta_rot != prev
+    } else {
+        false
     }
 }
 

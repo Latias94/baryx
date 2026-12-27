@@ -32,6 +32,15 @@ pub enum WorldStateDiff3d<P: WorldPos3 = Vec3> {
         /// Exact bit representation in world B.
         b_bits: u64,
     },
+    /// First differing registered sub-shape material in key order.
+    Material {
+        /// Material key.
+        id: MaterialId,
+        /// Registered value in world A, if present.
+        a: Option<PhysicsMaterial3d>,
+        /// Registered value in world B, if present.
+        b: Option<PhysicsMaterial3d>,
+    },
     /// Live rigid body counts differ.
     BodyCount {
         /// Live body count in world A.
@@ -320,6 +329,18 @@ pub fn diff_world_state_3d<P: WorldPos3>(
             a: a.s.tick,
             b: b.s.tick,
         });
+    }
+    for index in 0..a.s.materials.len().max(b.s.materials.len()) {
+        let left = a.s.materials.get(index);
+        let right = b.s.materials.get(index);
+        if left != right {
+            let id = left.into_iter().chain(right).map(|entry| entry.0).min()?;
+            return Some(WorldStateDiff3d::Material {
+                id: MaterialId(id),
+                a: a.material(id),
+                b: b.material(id),
+            });
+        }
     }
     if let Some(d) = check_global(
         "gravity.x",

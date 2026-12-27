@@ -645,17 +645,15 @@ impl<P: WorldPos3> World3dCore<P> {
         // Optional suffix leaves every material-free world byte-identical.
         if !self.s.materials.is_empty() {
             w.u32(u32::from_le_bytes(*b"MATL"))?;
-            w.u64(self.s.materials.iter().flatten().count() as u64)?;
-            for (id, m) in self.s.materials.iter().enumerate() {
-                if let Some(m) = m {
-                    w.u16(id as u16)?;
-                    for v in m.coefficients() {
-                        f32w(w, v)?;
-                    }
-                    w.u8(m.friction_rule as u8)?;
-                    w.u8(m.restitution_rule as u8)?;
-                    w.u64(m.user_data)?;
+            w.u64(self.s.materials.len() as u64)?;
+            for &(id, m) in self.s.materials.iter() {
+                w.u16(id)?;
+                for v in m.coefficients() {
+                    f32w(w, v)?;
                 }
+                w.u8(m.friction_rule as u8)?;
+                w.u8(m.restitution_rule as u8)?;
+                w.u64(m.user_data)?;
             }
         }
         let mut payload = Vec::new();
@@ -765,6 +763,10 @@ impl<P: WorldPos3> World3dCore<P> {
                 return Err(PhysicsError::BinaryMalformed);
             }
             let count = records(r, usize::from(u16::MAX), 28)?;
+            // Sub-shape material entries share the aggregate shape metadata budget.
+            budget.charge(BinaryLimitKind::Shapes, count)?;
+            let materials = Arc::make_mut(&mut s.materials);
+            reserve(materials, count)?;
             if count == 0 {
                 return Err(PhysicsError::BinaryMalformed);
             }
@@ -775,20 +777,19 @@ impl<P: WorldPos3> World3dCore<P> {
                     return Err(PhysicsError::BinaryMalformed);
                 }
                 previous = id;
-                s.register_material(
-                    id,
-                    PhysicsMaterial3d {
-                        friction: f32r(r)?,
-                        restitution: f32r(r)?,
-                        rolling_resistance: f32r(r)?,
-                        twist_resistance: f32r(r)?,
-                        friction_rule: CoefficientCombineRule::from_u8(r.u8()?)
-                            .ok_or(PhysicsError::BinaryMalformed)?,
-                        restitution_rule: CoefficientCombineRule::from_u8(r.u8()?)
-                            .ok_or(PhysicsError::BinaryMalformed)?,
-                        user_data: r.u64()?,
-                    },
-                )?;
+                let material = PhysicsMaterial3d {
+                    friction: f32r(r)?,
+                    restitution: f32r(r)?,
+                    rolling_resistance: f32r(r)?,
+                    twist_resistance: f32r(r)?,
+                    friction_rule: CoefficientCombineRule::from_u8(r.u8()?)
+                        .ok_or(PhysicsError::BinaryMalformed)?,
+                    restitution_rule: CoefficientCombineRule::from_u8(r.u8()?)
+                        .ok_or(PhysicsError::BinaryMalformed)?,
+                    user_data: r.u64()?,
+                }
+                .normalized(id)?;
+                materials.push((id, material));
             }
         }
         if r.remaining() != 0 || caps != capabilities(&s, BinaryReader::new(ext).u32()? != 0) {

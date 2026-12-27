@@ -199,6 +199,27 @@ fn tapered_cylinder_projected_area(c: &TaperedCylinder3d, u: Vec3) -> f32 {
     }
 }
 
+// Streamed terrain is a surface, not a convex solid. Sample the projected
+// area of the closest primitive selected by the point query.
+fn surface_triangle(shape: &Shape3d, index: u32) -> Option<[Vec3; 3]> {
+    match shape.baked() {
+        Shape3d::TriMesh(mesh) => Some(
+            mesh.indices()
+                .get(index as usize)?
+                .map(|i| mesh.vertices()[i as usize]),
+        ),
+        Shape3d::HeightField(grid) => {
+            let (x, z, tri) = grid.decode_subshape_id(index)?;
+            grid.triangle(x, z, tri)
+        }
+        Shape3d::Voxels(grid) => {
+            let (x, y, z, face, tri) = grid.decode_subshape_id(index)?;
+            grid.face_triangle(x, y, z, face, tri)
+        }
+        _ => None,
+    }
+}
+
 /// Analytic projected cross-sectional area of a convex shape along a unit local direction `u`.
 fn projected_area_3d(shape: &Shape3d, u: Vec3) -> f32 {
     let au = u.abs();
@@ -297,6 +318,7 @@ impl<P: WorldPos3> World3dCore<P> {
     }
 
     /// Applies a blast with caller-owned scratch and optional per-shape damage samples.
+    /// Mounted terrain contributes the projected area of its nearest triangle.
     pub fn explode_with_scratch(
         &mut self,
         desc: ExplosionDesc3d<P>,
@@ -353,8 +375,16 @@ impl<P: WorldPos3> World3dCore<P> {
         // Collect all eligible shapes in canonical (BodyId, ShapeId) order.
         let candidates = &mut scratch.candidates;
         candidates.clear();
-        self.visit(search_aabb, dyn_filter, false, |sh, b| {
-            if !sh.data().shape.is_empty() && !sh.data().shape.is_concave() {
+        self.visit(search_aabb, dyn_filter, scratch.collect_damage, |sh, b| {
+            let shape = &sh.data().shape;
+            if !shape.is_empty()
+                && (!shape.is_concave()
+                    || (scratch.collect_damage
+                        && self
+                            .s
+                            .slot(b.id)
+                            .is_ok_and(|slot| slot.flags() & MOUNTED != 0)))
+            {
                 candidates.push((b.id, sh.id));
             }
         });
@@ -420,19 +450,22 @@ impl<P: WorldPos3> World3dCore<P> {
                 if target_len > 1.0e-4 {
                     let ray_dir = target_rel * (1.0 / target_len);
                     let occ_filter = QueryFilter3d {
-                        collision: CollisionFilter::ALL,
-                        exclude_body: Some(body_id),
-                        excluded_bodies: [None; 4],
-                        exclude_shape: None,
                         sensor_mode: SensorMode::Exclude,
                         body_types: 1 << BodyType::Static as u8,
                         back_face_mode: BackFaceMode::CollideWithBackFaces,
                         treat_convex_as_solid: true,
+                        ..filter
                     };
                     let max_t = max_f32(0.0, target_len - 1.0e-4) as f64;
                     if max_t > 0.0
                         && self
-                            .cast_ray_f64(blast_d, ray_dir, max_t, occ_filter)?
+                            .cast_ray_f64_with_collector(
+                                blast_d,
+                                ray_dir,
+                                max_t,
+                                occ_filter,
+                                |hit| hit.body_id != body_id,
+                            )?
                             .is_some()
                     {
                         continue;
@@ -453,7 +486,14 @@ impl<P: WorldPos3> World3dCore<P> {
                 Vec3::X
             };
             let local_dir = rel_tf.q.inv_rotate(dir).normalize_or_zero();
-            let area = projected_area_3d(&d.shape, local_dir);
+            let area = if let Some([a, b, c]) = proj
+                .triangle_index
+                .and_then(|i| surface_triangle(&d.shape, i))
+            {
+                0.5 * abs_f32((b - a).cross(c - a).dot(local_dir))
+            } else {
+                projected_area_3d(&d.shape, local_dir)
+            };
             if area <= 0.0 {
                 continue;
             }

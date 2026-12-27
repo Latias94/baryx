@@ -384,6 +384,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 let chunks = Arc::make_mut(&mut s.chunks);
                 for c in &mut chunks.entries {
                     c.blas.origin = shift(P::from_dvec3(c.blas.origin)).to_dvec3();
+                    if let Some((_, _, blob)) = &mut c.stream {
+                        Arc::make_mut(blob).set_origin(c.blas.origin);
+                    }
                     let bounds = c.blas.world_bounds_f32();
                     finite(bounds.min.is_finite() && bounds.max.is_finite())?;
                 }
@@ -432,7 +435,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let unchanged_kind = prev.kind == d.kind;
         let unchanged_frame = prev.frame == d.frame;
         d.validate()?;
-        if let JointKind3d::Path(pc) = d.kind {
+        if let JointKind3d::Path(pc) = &mut d.kind {
             let path = self.s.paths.get(pc.path_id).ok_or(BAD)?;
             pc.validate_against_path(path)?;
         }
@@ -500,6 +503,15 @@ impl<P: WorldPos3> World3dCore<P> {
         d.hertz = hertz;
         d.zeta = damping_ratio;
         self.edit_joint(id, d, None)
+    }
+    /// Change the maximum weighted rope length and clear the cached tension.
+    pub fn set_pulley_max_length(&mut self, id: JointId, max_length: f32) -> Res {
+        let mut d = *self.joint_desc(id).ok_or(BAD)?;
+        let JointKind3d::Pulley(p) = &mut d.kind else {
+            return Err(PhysicsError::InvalidParameter);
+        };
+        p.max_length = max_length;
+        self.edit_joint(id, d, Some(0))
     }
     /// Set a distance interval (equal bounds give a target) or optional hinge/slider limits.
     pub fn set_joint_limits(&mut self, id: JointId, limits: Option<(f32, f32)>) -> Res {

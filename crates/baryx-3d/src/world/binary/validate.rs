@@ -178,7 +178,7 @@ fn constraints<P: WorldPos3>(s: &State<P>) -> Res {
             check(ids.insert(j.id) && s.ids.joint.is_valid(j.id.index, j.id.generation))?;
             let mut d = j.desc;
             d.validate()?;
-            if let JointKind3d::Path(pc) = d.kind {
+            if let JointKind3d::Path(pc) = &mut d.kind {
                 let path = s.paths.get(pc.path_id).ok_or(BAD)?;
                 pc.validate_against_path(path)?;
             }
@@ -289,7 +289,8 @@ fn chunks<P: WorldPos3>(s: &State<P>) -> Res {
                     && leaf.bounds.intersects(leaf.bounds),
             )?;
         }
-        if let Some((key, _, _)) = &c.stream {
+        if let Some((key, _, blob)) = &c.stream {
+            check(blob.binary_parts().0 == c.blas.origin)?;
             check(keys.insert(*key) && c.leaves.len() == 1 && c.leaves[0].0 == 0)?;
         }
     }

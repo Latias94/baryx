@@ -96,6 +96,7 @@ impl FractureSystem3d {
                 .binary_search_by_key(&parent, |entry| entry.0)
                 .is_err(),
         )?;
+        check(source.body_type() != BodyType::Dynamic || source.locked_axes().0 == 0)?;
         let count = asset.chunks.len();
         let mut shapes = Vec::with_capacity(count);
         world.transaction(|world| {
@@ -183,6 +184,25 @@ impl FractureSystem3d {
         for chunk in 0..count {
             if self.asset.chunks[chunk].anchored && !marked(&self.visited, chunk) {
                 self.flood(chunk);
+            }
+        }
+        if self.visited == self.state.released_chunks {
+            // No anchor remains. Keep the largest attached component, with
+            // the first (lowest-indexed) root winning ties.
+            let mut primary = None;
+            let mut largest = 0;
+            for chunk in 0..count {
+                if !marked(&self.visited, chunk) {
+                    self.flood(chunk);
+                    if self.queue.len() > largest {
+                        largest = self.queue.len();
+                        primary = Some(chunk);
+                    }
+                }
+            }
+            self.visited.copy_from_slice(&self.state.released_chunks);
+            if let Some(root) = primary {
+                self.flood(root);
             }
         }
         let mut detached = 0;

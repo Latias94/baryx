@@ -397,6 +397,7 @@ impl Joint {
                 let qa = qa * self.frame.local_rot_a;
                 let qb = qb * self.frame.local_rot_b;
                 let relative = qa.inv_mul(if qa.dot(qb) < 0. { -qb } else { qb });
+                let (q_swing, _) = decompose_swing_twist_x(relative);
                 let basis = [Vec3::X, Vec3::Y, Vec3::Z];
                 let locked_count = (0..3)
                     .filter(|&i| matches!(spec[i + 3], JointAxis3d::Locked))
@@ -414,16 +415,16 @@ impl Joint {
                     angular += n0 * r[3 + locked_indices[0]] + n1 * r[3 + locked_indices[1]];
                     let e = basis[free_i];
                     let axis = match spec[3 + free_i] {
-                        JointAxis3d::Limited(..) => coordinate_axis(qa, relative, e),
+                        JointAxis3d::Limited(..) => coordinate_axis(qa, q_swing, e).0,
                         _ => qa.rotate(e),
                     };
                     angular += axis * r[3 + free_i];
                 } else {
                     for (i, e) in basis.into_iter().enumerate() {
                         let axis = match spec[i + 3] {
-                            JointAxis3d::Limited(..) => coordinate_axis(qa, relative, e),
+                            JointAxis3d::Limited(..) => coordinate_axis(qa, q_swing, e).0,
                             JointAxis3d::Locked if locked_count == 1 => {
-                                coordinate_axis(qa, relative, e)
+                                coordinate_axis(qa, q_swing, e).0
                             }
                             _ => qa.rotate(e),
                         };
@@ -593,8 +594,8 @@ impl Joint {
                 let idx = (0..3)
                     .find(|&i| matches!(spec[i + 3], JointAxis3d::Locked))
                     .unwrap_or(0);
-                let n = coordinate_axis(qa, relative, basis[idx]);
-                let x = swing_twist_angles[idx];
+                let (n, scale) = coordinate_axis(qa, q_swing, basis[idx]);
+                let x = swing_twist_angles[idx] * scale;
                 let cache = &mut self.rows[3 + idx];
                 let mut p = *cache;
                 if !warm {
@@ -668,85 +669,93 @@ impl Joint {
             Generic6Dof(_) => axes = generic,
             _ => return,
         }
-        let mut row = |index: usize, n: Vec3, angular: bool, x: f32, axis: JointAxis3d| {
-            let cache = &mut self.rows[index];
-            let relative = if angular {
-                b.state.ang_vel - a.state.ang_vel
-            } else {
-                b.velocity_at(rb) - a.velocity_at(ra)
-            };
-            let speed = n.dot(relative);
-            let mut speculative = false;
-            let (error, lo, hi, target) = match axis {
-                JointAxis3d::Free => return,
-                JointAxis3d::Locked => (x, -f32::MAX, f32::MAX, 0.0),
-                JointAxis3d::Motorized(d) => (0.0, -d.max_effort * h, d.max_effort * h, d.speed),
-                JointAxis3d::Limited(min, max) => {
-                    if min == max {
-                        (
-                            if angular { wrap(x - min) } else { x - min },
-                            -f32::MAX,
-                            f32::MAX,
-                            0.0,
-                        )
-                    } else {
-                        let (lower, upper) = limit_gaps(x, min, max, angular);
-                        if lower >= 0. && upper <= 0. {
-                            if warm {
-                                *cache = 0.;
-                                return;
-                            }
-                            speculative = true;
-                            if speed * h < -lower {
-                                (0., 0., f32::MAX, -lower / h)
-                            } else if speed * h > -upper {
-                                (0., -f32::MAX, 0., -upper / h)
-                            } else if *cache > 0.0 {
-                                (0., 0., f32::MAX, -lower / h)
-                            } else if *cache < 0.0 {
-                                (0., -f32::MAX, 0., -upper / h)
-                            } else {
-                                return;
-                            }
-                        } else if lower < 0. {
-                            (lower, 0., f32::MAX, 0.)
+        let mut row =
+            |index: usize, n: Vec3, angular: bool, x: f32, axis: JointAxis3d, scale: f32| {
+                let cache = &mut self.rows[index];
+                let relative = if angular {
+                    b.state.ang_vel - a.state.ang_vel
+                } else {
+                    b.velocity_at(rb) - a.velocity_at(ra)
+                };
+                let speed = n.dot(relative);
+                let mut speculative = false;
+                let (error, lo, hi, target) = match axis {
+                    JointAxis3d::Free => return,
+                    JointAxis3d::Locked => (x, -f32::MAX, f32::MAX, 0.0),
+                    JointAxis3d::Motorized(d) => {
+                        (0.0, -d.max_effort * h, d.max_effort * h, d.speed)
+                    }
+                    JointAxis3d::Limited(min, max) => {
+                        if min == max {
+                            (
+                                if angular {
+                                    wrap(x - min) * scale
+                                } else {
+                                    x - min
+                                },
+                                -f32::MAX,
+                                f32::MAX,
+                                0.0,
+                            )
                         } else {
-                            (upper, -f32::MAX, 0., 0.)
+                            let (lower, upper) = limit_gaps(x, min, max, angular);
+                            let (lower, upper) = (lower * scale, upper * scale);
+                            if lower >= 0. && upper <= 0. {
+                                if warm {
+                                    *cache = 0.;
+                                    return;
+                                }
+                                speculative = true;
+                                if speed * h < -lower {
+                                    (0., 0., f32::MAX, -lower / h)
+                                } else if speed * h > -upper {
+                                    (0., -f32::MAX, 0., -upper / h)
+                                } else if *cache > 0.0 {
+                                    (0., 0., f32::MAX, -lower / h)
+                                } else if *cache < 0.0 {
+                                    (0., -f32::MAX, 0., -upper / h)
+                                } else {
+                                    return;
+                                }
+                            } else if lower < 0. {
+                                (lower, 0., f32::MAX, 0.)
+                            } else {
+                                (upper, -f32::MAX, 0., 0.)
+                            }
                         }
                     }
+                };
+                // The sign of a unilateral impulse encodes its active side.
+                if warm {
+                    *cache = clamp_f32(*cache, lo, hi);
+                }
+                let mut p = *cache;
+                if !warm {
+                    let k = if angular {
+                        angular_k.mul_vec3(n)
+                    } else {
+                        response(a, b, ra, rb, n)
+                    };
+                    let den = n.dot(k);
+                    if den <= 0.0 {
+                        return;
+                    }
+                    let c = if speculative || matches!(axis, JointAxis3d::Motorized(_)) {
+                        Softness::RIGID
+                    } else {
+                        s
+                    };
+                    let dp = -c.mass_scale * (speed - target + c.bias_rate * error) / den
+                        - c.impulse_scale * p;
+                    *cache = flush_subnormal_f32(clamp_f32(p + dp, lo, hi));
+                    p = *cache - p;
+                }
+                if angular {
+                    torque(a, b, n * p)
+                } else {
+                    apply(a, b, ra, rb, n * p)
                 }
             };
-            // The sign of a unilateral impulse encodes its active side.
-            if warm {
-                *cache = clamp_f32(*cache, lo, hi);
-            }
-            let mut p = *cache;
-            if !warm {
-                let k = if angular {
-                    angular_k.mul_vec3(n)
-                } else {
-                    response(a, b, ra, rb, n)
-                };
-                let den = n.dot(k);
-                if den <= 0.0 {
-                    return;
-                }
-                let c = if speculative || matches!(axis, JointAxis3d::Motorized(_)) {
-                    Softness::RIGID
-                } else {
-                    s
-                };
-                let dp = -c.mass_scale * (speed - target + c.bias_rate * error) / den
-                    - c.impulse_scale * p;
-                *cache = flush_subnormal_f32(clamp_f32(p + dp, lo, hi));
-                p = *cache - p;
-            }
-            if angular {
-                torque(a, b, n * p)
-            } else {
-                apply(a, b, ra, rb, n * p)
-            }
-        };
         if let Some((n, len, min, max)) = distance_args {
             row(
                 0,
@@ -754,6 +763,7 @@ impl Joint {
                 false,
                 len,
                 JointAxis3d::Limited(if min == 0. { -f32::MAX } else { min }, max),
+                1.,
             );
             return;
         }
@@ -783,7 +793,7 @@ impl Joint {
                 let (lo, hi) = limit_gaps(x, l, u, angular);
                 d.speed = clamp_f32(d.speed, min_f32(0., -lo / h), max_f32(0., -hi / h));
             }
-            row(6, n, angular, 0., JointAxis3d::Motorized(d));
+            row(6, n, angular, 0., JointAxis3d::Motorized(d), 1.);
         }
         let last = match self.kind {
             Prismatic(..) => 0,
@@ -799,23 +809,20 @@ impl Joint {
                 continue;
             }
             let e = basis[i % 3];
-            let (n, x) = if i < 3 {
+            let (n, x, scale) = if i < 3 {
                 let n = qa.rotate(e);
-                (n, gap.dot(n))
+                (n, gap.dot(n), 1.)
             } else if matches!(axis, JointAxis3d::Limited(..)) {
-                (
-                    if matches!(self.kind, Generic6Dof(_)) {
-                        coordinate_axis(qa, relative, e)
-                    } else {
-                        twist_to_world.rotate(e)
-                    },
-                    swing_twist_angles[i - 3],
-                )
+                let (n, scale) = if matches!(self.kind, Generic6Dof(_)) {
+                    coordinate_axis(qa, q_swing, e)
+                } else {
+                    (twist_to_world.rotate(e), 1.)
+                };
+                (n, swing_twist_angles[i - 3], scale)
             } else {
-                // Unit-length axis for Motorized angular rows (never non-unit log_gradient).
-                (qa.rotate(e), err.dot(e))
+                (qa.rotate(e), err.dot(e), 1.)
             };
-            row(i, n, i >= 3, x, axis);
+            row(i, n, i >= 3, x, axis, scale);
         }
     }
 }

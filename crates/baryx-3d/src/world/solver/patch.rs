@@ -64,6 +64,7 @@ pub(super) struct PatchCold<const W: usize> {
     pub(super) measure: Column<W>,
     pub(super) speed: Column<W>,
     pub(super) speed_v: Column<W>,
+    pub(super) spin_speed: Column<W>,
     pub(super) mass_scale: [Column<W>; 2],
     pub(super) inertia_scale: [Column<W>; 2],
     pub(super) twist: Column<W>,
@@ -149,13 +150,16 @@ impl<const W: usize> Patch<W> {
             } else {
                 self.center_ra.get(i)
             };
-            let velocity =
-                field.velocity(body.com_relative_to(field.reference_offset.to_dvec3()) + arm);
+            let (velocity, spin) = edit.surface_at(
+                body.position.to_dvec3(),
+                body.rotation.rotate(body.center) + arm,
+            )?;
             let u = self.u.get(i);
             let v = self.normal.get(i).cross(u).flush_subnormal();
             let cold = self.cold.get_or_insert_with(Box::default);
             cold.speed.0[i] = flush_subnormal_f32(edit.tangent_velocity + u.dot(velocity));
             cold.speed_v.0[i] = flush_subnormal_f32(v.dot(velocity));
+            cold.spin_speed.0[i] = spin;
             finite(cold.speed.0[i].is_finite() && cold.speed_v.0[i].is_finite())?;
             self.has_speed = true;
         }
@@ -384,6 +388,7 @@ impl<const W: usize> Patch<W> {
             if self.has_speed {
                 cold.speed = Default::default();
                 cold.speed_v = Default::default();
+                cold.spin_speed = Default::default();
             }
             if self.has_twist {
                 cold.twist = Default::default();

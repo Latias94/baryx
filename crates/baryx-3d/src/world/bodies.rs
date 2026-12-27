@@ -368,7 +368,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if slot.set_index == SET_STATIC {
             self.collect_static_body(*self.s.sim(slot))?;
         } else {
-            self.broad.static_wakes.clear();
+            self.broad.clear_wakes();
         }
         if let Some(keys) = self.broad.supports.get(id.index as usize) {
             self.broad.static_wakes.extend_from_slice(keys);
@@ -489,7 +489,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 calculated
             })
         };
-        if enabled && ty == BodyType::Static {
+        let static_change = s.set_index == SET_STATIC || (enabled && ty == BodyType::Static);
+        if static_change {
             self.plan_static_body(*b)?;
         }
         self.preflight_body(id)?;
@@ -519,7 +520,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if let Some(mass) = mass {
             self.commit_mass(s, mass);
         }
-        if s.set_index == SET_STATIC {
+        if static_change {
             self.commit_wakes()?;
         }
         self.proxies(s, true)
@@ -582,11 +583,13 @@ impl<P: WorldPos3> World3dCore<P> {
         };
         self.validate_pose(&sim, p, q)?;
         if old.set_index == SET_STATIC {
-            self.plan_static_body(BodySim3d {
+            self.collect_static_body(sim)?;
+            self.append_static_body(BodySim3d {
                 position: p,
                 rotation: q,
                 ..sim
             })?;
+            self.plan_wakes()?;
             self.preflight_body(id)?;
         }
         if teleported {

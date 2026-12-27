@@ -535,12 +535,16 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 lever: r,
                                 scale,
                                 surface_velocity: {
-                                    let field = material.surface_motion;
-                                    let velocity = field.velocity(
-                                        b.com_relative_to(field.reference_offset.to_dvec3())
-                                            + motion.0
-                                            + r,
-                                    );
+                                    let (velocity, _) = match material.surface_at(
+                                        b.position.to_dvec3(),
+                                        b.rotation.rotate(b.center) + motion.0 + r,
+                                    ) {
+                                        Ok(value) => value,
+                                        Err(e) => {
+                                            error = Some(e);
+                                            return;
+                                        }
+                                    };
                                     if first { velocity } else { -velocity }
                                 },
                                 bounce: material.restitution,
@@ -738,6 +742,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                         twist_resistance: 0.,
                                         subshapes: [[0; 2]; 4],
                                         surface_motion: SurfaceMotion3d::default(),
+                                        reference_offset_f64: None,
                                         mass_scale: ContactMassScale3d::default(),
                                         disabled_points: 0,
                                         point_count: 1,
@@ -760,6 +765,12 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                             prev.0 + (p - prev.0) * h.fraction,
                                             rotate_by(prev.1, spin, h.fraction),
                                         );
+                                        let lever =
+                                            arm + h.witness_query - prev.0 - relative * h.fraction;
+                                        let (velocity, _) = edit.surface_at(
+                                            b.position.to_dvec3(),
+                                            b.rotation.rotate(b.center) + motion.0 + lever,
+                                        )?;
                                         best = Some(SweepHit {
                                             time,
                                             key,
@@ -768,9 +779,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                             link: Some(link),
                                             target_version: 0,
                                             capped: h.status == ShapeCastStatus::IterationCap,
-                                            lever: arm + h.witness_query
-                                                - prev.0
-                                                - relative * h.fraction,
+                                            lever,
                                             carry: Vec3::ZERO,
                                             target_motion: (Vec3::ZERO, Quat::IDENTITY),
                                             target_carry: Vec3::ZERO,
@@ -782,7 +791,11 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                             } else {
                                                 edit.mass_scale.reversed()
                                             },
-                                            surface_velocity: Vec3::ZERO,
+                                            surface_velocity: if rigid_first {
+                                                velocity
+                                            } else {
+                                                -velocity
+                                            },
                                             tangent_speed: hit_tangent_speed,
                                         });
                                     }
@@ -864,6 +877,14 @@ fn sphere_box_face(
 }
 
 impl SweepHit {
+    pub(super) fn tangent(&self, n: Vec3, relative: Vec3) -> Res<(Vec3, f32)> {
+        let slip = relative + solver::conveyor_axis(n) * self.tangent_speed + self.surface_velocity;
+        let tangent = (slip - n * n.dot(slip)).normalize_or_zero();
+        let speed = slip.dot(tangent);
+        finite(slip.is_finite() && speed.is_finite())?;
+        Ok((tangent, speed))
+    }
+
     pub(super) fn order(self, source: usize, secondary: bool) -> Reverse<SweepOrder> {
         Reverse(SweepOrder {
             time: self.time.to_bits(),
@@ -952,8 +973,7 @@ impl SweepHit {
             let slip = v.lin_vel + v.ang_vel.cross(self.lever)
                 - t.lin_vel
                 - t.ang_vel.cross(self.target_lever);
-            let slip = slip + solver::conveyor_axis(n) * self.tangent_speed + self.surface_velocity;
-            let tangent = (slip - n * n.dot(slip)).normalize_or_zero();
+            let (tangent, slip_speed) = self.tangent(n, slip)?;
             let (la, wa, ka) = response(b, slot, self.motion.1, self.lever, tangent);
             let (lb, wb, kb) = if other.is_some() {
                 response(
@@ -968,7 +988,7 @@ impl SweepHit {
             };
             if ka + kb > 0. {
                 let cap = self.friction * impulse;
-                let jt = max_f32(-cap, min_f32(cap, slip.dot(tangent) / (ka + kb)));
+                let jt = max_f32(-cap, min_f32(cap, slip_speed / (ka + kb)));
                 velocity -= la * jt;
                 spin -= wa * jt;
                 target_velocity += lb * jt;

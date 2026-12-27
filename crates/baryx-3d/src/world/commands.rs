@@ -112,9 +112,10 @@ impl<P: WorldPos3> World3dCore<P> {
                         if slot.set_index == SET_STATIC {
                             let mut sim = *self.s.sim(slot);
                             plan.body(&self.s, &sim)?;
+                            self.collect_static_body(sim)?;
                             sim.position = *p;
                             sim.rotation = rotation(*q)?;
-                            self.collect_static_body(sim)?;
+                            self.append_static_body(sim)?;
                             for &key in &self.broad.static_wakes {
                                 plan.wake(&self.s, self.s.slot(key)?)?;
                             }
@@ -135,7 +136,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             };
                             let mut d = self.s.shape(sid)?.data().clone();
                             d.shape = shape.clone();
-                            self.broad.static_wakes.clear();
+                            self.broad.clear_wakes();
                             if matches!(d.shape.baked(), Shape3d::HalfSpace(_)) {
                                 self.collect_plane_wakes(sim, &d);
                             } else if !d.shape.is_empty() {

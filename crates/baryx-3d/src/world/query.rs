@@ -267,7 +267,7 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn mount_static_chunk(&mut self, mut blas: StaticChunkBvh4_3d) -> Res<StaticChunkId> {
         let position = Self::normalize_chunk(&mut blas)?;
         check(blas.is_static_blas() && blas.tree.leaf_count() > 0)?;
-        self.broad.static_wakes.clear();
+        self.broad.clear_wakes();
         let mut leaves = Vec::new();
         for l in blas.tree.leaves() {
             Box3d::try_new((l.bounds.max - l.bounds.min) * 0.5)?;

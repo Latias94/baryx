@@ -160,6 +160,7 @@ struct Row {
     friction: f32,
     bounce: f32,
     conveyor: Vec3,
+    spin_speed: f32,
     roll: f32,
     spin: f32,
     hit: Option<([BodyId; 2], f32)>,
@@ -343,8 +344,34 @@ impl<P: WorldPos3> Trees<P> {
             .find(|e| e.shapes.iter().any(|c| c.id == shape))
             .map(|e| e.id.body())
     }
+    pub(super) fn has_sleepers(&self) -> bool {
+        self.entries.iter().any(|entry| entry.sleeping)
+    }
     pub fn any_awake(&self) -> bool {
         self.entries.iter().any(|e| !e.sleeping)
+    }
+    pub(super) fn collect_wakes(
+        &self,
+        out: &mut Vec<usize>,
+        filter: CollisionFilter,
+        intersects: impl Fn(Aabb3) -> bool,
+    ) {
+        for (index, entry) in self.entries.iter().enumerate() {
+            if entry.sleeping
+                && intersects(entry.cached_aabb)
+                && entry
+                    .shapes
+                    .iter()
+                    .any(|shape| filter.matches(shape.desc.filter))
+            {
+                out.push(index);
+            }
+        }
+    }
+    pub(super) fn commit_wakes(&mut self, indices: &[usize]) {
+        for &index in indices {
+            self.entries[index].wake();
+        }
     }
     pub fn wake_all(&mut self) {
         for e in &mut self.entries {

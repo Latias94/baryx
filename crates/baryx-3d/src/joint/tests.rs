@@ -34,6 +34,19 @@ fn angular_jacobians_match_finite_differences() {
             let diff = (angular_error(Quat::IDENTITY, p) - angular_error(Quat::IDENTITY, m)).dot(e)
                 / (2. * h);
             assert!(abs_f32(diff - log_gradient(r, e).dot(n)) < 0.001);
+            let coordinate = |q| {
+                let (swing, twist) = decompose_swing_twist_x(q);
+                if e == Vec3::X {
+                    2. * atan2(twist.x, twist.w)
+                } else if e == Vec3::Y {
+                    2. * atan2(swing.y, swing.w)
+                } else {
+                    2. * atan2(swing.z, swing.w)
+                }
+            };
+            let derivative = wrap(coordinate(p) - coordinate(m)) / (2. * h);
+            let (axis, scale) = coordinate_axis(Quat::IDENTITY, decompose_swing_twist_x(q).0, e);
+            assert!(abs_f32(derivative * scale - axis.dot(n)) < 0.001);
             let diff = wrap(p.twist_angle(e) - m.twist_angle(e)) / (2. * h);
             assert!(abs_f32(diff - twist_gradient(q, e).dot(n)) < 0.001);
         }
@@ -57,5 +70,28 @@ fn opposite_limit_drops_cached_impulse() {
         j.solve(&mut a, &mut b, 0.01, Phase::Warm, &PathRegistry::default());
         assert_eq!(j.rows[0], 0.);
         assert_eq!(b.state.lin_vel, Vec3::ZERO);
+    }
+}
+
+#[test]
+fn generic_warm_start_applies_one_physical_torque_even_at_the_pole() {
+    for pole in [Vec3::Y, Vec3::Z] {
+        for delta in [0., 0.00004, 0.001414, 0.002, 0.01] {
+            for index in 3..6 {
+                let mut axes = [JointAxis3d::Free; 6];
+                axes[index] = JointAxis3d::Locked;
+                let mut j = Joint::new(Default::default(), JointKind3d::Generic6Dof(axes));
+                let mut a = Rigid::default();
+                let mut b = Rigid {
+                    rotation: Quat::from_axis_angle(pole, PI - delta),
+                    inv_i: SymMat3::from_diagonal(Vec3::ONE),
+                    ..Default::default()
+                };
+                j.prepare(Vec3::ZERO, &a, &b, 0.01);
+                j.rows[index] = 1.;
+                j.solve(&mut a, &mut b, 0.01, Phase::Warm, &PathRegistry::default());
+                assert!(abs_f32(b.state.ang_vel.length() - 1.) < 1e-5);
+            }
+        }
     }
 }

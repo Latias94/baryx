@@ -1156,7 +1156,13 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
         patch_cap
     };
     let rel_w = a.rel_w(b.w);
-    let trial = spin - c.spin_mass.read(s) * n.dot(rel_w);
+    let mut twist_speed = n.dot(rel_w);
+    if c.has_speed
+        && let Some(cold) = c.cold.as_deref()
+    {
+        twist_speed = twist_speed - cold.spin_speed.read(s);
+    }
+    let trial = spin - c.spin_mass.read(s) * twist_speed;
     let twist = trial.min(cap).max(-cap).flush();
     a.impulse_torque(b, n * (twist - spin));
     if !c.has_rolling {

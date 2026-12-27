@@ -181,7 +181,7 @@ struct Patches<'a> {
     passage: &'a mut Passage,
     pairs: usize,
     edits: &'a mut HookCache,
-    materials: &'a [Option<PhysicsMaterial3d>],
+    materials: &'a [(u16, PhysicsMaterial3d)],
     origin: DVec3,
 }
 impl Patches<'_> {
@@ -264,10 +264,7 @@ impl Patches<'_> {
             .iter()
             .fold(f32::INFINITY, |v, p| min_f32(v, p.separation));
         let effective = |slot: Instance<'_>, id: u16| {
-            self.materials
-                .get(usize::from(id))
-                .copied()
-                .flatten()
+            materials::lookup(self.materials, id)
                 .unwrap_or_else(|| PhysicsMaterial3d::shape(slot.desc))
         };
         let ma = effective(a, m.subshape_materials[0]);
@@ -294,6 +291,7 @@ impl Patches<'_> {
             twist_resistance: max_f32(ma.twist_resistance, mb.twist_resistance),
             subshapes: m.points.map(|p| [p.subshape_a, p.subshape_b]),
             surface_motion: SurfaceMotion3d::default(),
+            reference_offset_f64: None,
             mass_scale: ContactMassScale3d::default(),
             disabled_points: 0,
             point_count: m.point_count,
@@ -302,6 +300,8 @@ impl Patches<'_> {
         };
         if let Some(h) = self.policy.hooks {
             edit = self.edits.apply_link(h, edit, sub as usize)?;
+            // Reuse the hook decision, but project spin on this substep's normal.
+            edit.normal = m.normal;
             self.passage.set(shapes, edit.latch_state);
         } else {
             edit.validate()?;
@@ -309,7 +309,7 @@ impl Patches<'_> {
         if !edit.solves() {
             return Ok(());
         }
-        let conveyor = build_orthonormal_basis(m.normal).0 * edit.tangent_velocity;
+        let conveyor = solver::conveyor_axis(m.normal) * edit.tangent_velocity;
         self.rows
             .try_reserve(m.points().len())
             .map_err(|_| PhysicsError::CapacityExceeded)?;
@@ -317,15 +317,9 @@ impl Patches<'_> {
             if edit.disabled_points & (1 << index) != 0 {
                 continue;
             }
-            let field = edit.surface_motion;
-            let conveyor = if field == SurfaceMotion3d::default() {
-                conveyor
-            } else {
-                conveyor
-                    + field.velocity(
-                        self.origin.sub_to_f32(field.reference_offset.to_dvec3()) + p.point,
-                    )
-            };
+            let (velocity, spin_speed) = edit.surface_at(self.origin, p.point)?;
+            let conveyor = (conveyor + velocity).flush_subnormal();
+            finite(conveyor.is_finite())?;
             self.rows.push(Row {
                 cache: Impulse {
                     key: Key(shapes, sub, p.feature_id),
@@ -349,6 +343,7 @@ impl Patches<'_> {
                 friction: edit.friction,
                 bounce: edit.restitution,
                 conveyor,
+                spin_speed,
                 roll: edit.rolling_resistance,
                 spin: edit.twist_resistance,
                 hit: (a.desc.enable_hit_events || b.desc.enable_hit_events).then_some((bodies, 0.)),
@@ -578,9 +573,7 @@ impl<P: WorldPos3> Trees<P> {
         Ok(())
     }
     pub(in crate::world) fn append_hook_sensors(&self, out: &mut Vec<SensorEvent>) {
-        if self.rows_ready
-            && let Some(bounds) = self.bounds.as_deref()
-        {
+        if let Some(bounds) = self.bounds.as_deref() {
             bounds.edits.link_overlaps(out);
         }
     }
@@ -651,7 +644,6 @@ impl<P: WorldPos3> State<P> {
         awake_bvh: &DynamicBvh4_3d,
         inactive_bvh: &DynamicBvh4_3d,
         policy: Policy<'_>,
-        first: bool,
         step_zero: bool,
     ) -> Res {
         let mut rows = ::core::mem::take(&mut self.trees.rows);
@@ -659,9 +651,6 @@ impl<P: WorldPos3> State<P> {
         let mut passage = ::core::mem::take(&mut self.passage);
         let mut bounds = self.trees.bounds.take().unwrap_or_default();
         let mut edits = ::core::mem::take(&mut bounds.edits);
-        if first {
-            edits.clear();
-        }
         let mut patches = Patches {
             policy,
             cfg: self.config,
@@ -701,20 +690,16 @@ impl<P: WorldPos3> World3dCore<P> {
     // without persisting dense indices or relying on last frame's impulses.
     fn check_sleeping_supports(&mut self, policy: Policy<'_>) -> Res {
         let s = &mut self.s;
-        if s.gravity == Vec3::ZERO
-            || !s
-                .trees
-                .entries
-                .iter()
-                .any(|e| e.sleeping && e.tree.is_floating())
-        {
+        if !s.trees.entries.iter().any(|e| {
+            e.sleeping
+                && (policy.hooks.is_some() || (s.gravity != Vec3::ZERO && e.tree.is_floating()))
+        }) {
             return Ok(());
         }
         let mut rows = ::core::mem::take(&mut s.trees.rows);
         rows.clear();
         let mut bounds = s.trees.bounds.take().unwrap_or_default();
         let mut edits = ::core::mem::take(&mut bounds.edits);
-        edits.clear();
         let mut passage = ::core::mem::take(&mut s.passage);
         let mut patches = Patches {
             policy,
@@ -754,7 +739,7 @@ impl<P: WorldPos3> World3dCore<P> {
         s.trees.rows = rows;
         result?;
         for e in &mut s.trees.entries {
-            if e.sleeping && e.tree.is_floating() && !e.supported {
+            if s.gravity != Vec3::ZERO && e.sleeping && e.tree.is_floating() && !e.supported {
                 e.wake();
             }
         }
@@ -773,6 +758,10 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         let mode = self.s.config.simd_mode;
         let pad = self.s.config.speculative_distance;
+        // Support probes, newly awake rows and substeps share one hook decision per patch.
+        if let Some(bounds) = self.s.trees.bounds.as_deref_mut() {
+            bounds.edits.clear();
+        }
         // 1. Wake any sleeping tree if sleeping is disabled, external wrench exists,
         //    or an awake rigid body / awake tree overlaps its cached AABB.
         if !self.s.config.enable_sleeping {
@@ -830,7 +819,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if !self.s.config.enable_dynamic_ccd || self.s.sets.sleeping_directory().is_empty() {
             return Ok(());
         }
-        self.broad.static_wakes.clear();
+        self.broad.clear_wakes();
         let inactive_snap = self.inactive.snapshot();
         let mut error: Option<PhysicsError> = None;
         let expand = Vec3::splat(pad);
@@ -955,6 +944,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             twist_resistance: 0.,
                             subshapes: [[0; 2]; 4],
                             surface_motion: SurfaceMotion3d::default(),
+                            reference_offset_f64: None,
                             mass_scale: ContactMassScale3d::default(),
                             disabled_points: 0,
                             point_count: 1,

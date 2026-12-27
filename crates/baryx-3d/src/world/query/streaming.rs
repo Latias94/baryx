@@ -9,6 +9,9 @@ impl StaticChunkBlob3d {
     pub(in crate::world) fn binary_parts(&self) -> (DVec3, &Shape3d) {
         (self.blas.origin, &self.shape)
     }
+    pub(in crate::world) fn set_origin(&mut self, origin: DVec3) {
+        self.blas.origin = origin;
+    }
     pub(in crate::world) fn binary_new(origin: DVec3, shape: Shape3d) -> Res<Arc<Self>> {
         check(matches!(
             shape,

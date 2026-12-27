@@ -330,32 +330,43 @@ pub(super) fn log_gradient(r: Vec3, e: Vec3) -> Vec3 {
     };
     e + r.cross(e) * 0.5 + r.cross(r.cross(e)) * k
 }
-// Differentiate the swing and twist atan2 coordinates under a left increment in A.
-pub(super) fn coordinate_axis(qa: Quat, q: Quat, e: Vec3) -> Vec3 {
-    let d = q.w * q.w + q.x * q.x;
-    if d <= 1e-10 {
-        return qa.rotate(e);
-    }
-    if e == Vec3::X {
-        return qa.rotate(twist_gradient(q, e));
-    }
-    let v = Vec3::new(q.x, q.y, q.z);
-    let grad = |axis: Vec3| axis * q.w + v.cross(axis);
-    let dx = grad(Vec3::X);
-    let dd = (dx * q.x - v * q.w) * 2.;
-    let (a, da) = if e == Vec3::Y {
-        (
-            q.w * q.y - q.x * q.z,
-            grad(Vec3::Y) * q.w - v * q.y - dx * q.z - grad(Vec3::Z) * q.x,
-        )
+// Unit gradients of the three atan2 coordinates under a left increment.
+// For swing = (0,y,z,w), the twist gradient is (w,z,-y)/w. The Y and Z
+// gradients are the swung basis vectors divided by w²+y² and w²+z².
+// Scale the errors instead of the axes so cached impulses stay in N m s.
+pub(super) fn coordinate_axis(qa: Quat, swing: Quat, e: Vec3) -> (Vec3, f32) {
+    let d = swing.w * swing.w;
+    let scale = if e == Vec3::X {
+        swing.w
+    } else if e == Vec3::Y {
+        d + swing.y * swing.y
     } else {
-        (
-            q.w * q.z + q.x * q.y,
-            grad(Vec3::Z) * q.w - v * q.z + dx * q.y + grad(Vec3::Y) * q.x,
-        )
+        d + swing.z * swing.z
     };
-    qa.rotate((da * d - dd * a) * (1. / (d * d + a * a)))
+    // At opposite poles the swing plane is undefined. Blend the frame (not
+    // opposing basis vectors) to identity and fade out the ambiguous bias.
+    let (frame, scale) = if d < 1e-6 {
+        let t = d * 1e6;
+        let weight = t * t * (3. - 2. * t);
+        let frame = Quat::from_xyzw(
+            0.,
+            swing.y * weight,
+            swing.z * weight,
+            1. - weight + swing.w * weight,
+        )
+        .normalize();
+        (frame, scale * weight)
+    } else {
+        (swing, scale)
+    };
+    let axis = if e == Vec3::X {
+        Vec3::new(frame.w, frame.z, -frame.y)
+    } else {
+        frame.rotate(e)
+    };
+    (qa.rotate(axis), scale)
 }
+#[cfg(test)]
 pub(super) fn twist_gradient(q: Quat, e: Vec3) -> Vec3 {
     let v = Vec3::new(q.x, q.y, q.z);
     let t = v.dot(e);

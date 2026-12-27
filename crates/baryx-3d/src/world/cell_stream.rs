@@ -175,17 +175,30 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(mounted)
     }
 
-    /// Remove a mounted cell atomically, including its joints, shapes and bodies.
+    /// Remove a mounted cell atomically, skipping retired generations.
+    /// A null handle indicates a malformed mount record.
     pub fn unload_cell(&mut self, mounted: &MountedCellHandle3d) -> Res {
+        fn live(pool: &IdPool, index: u32, generation: u32) -> Res<bool> {
+            if generation == 0 {
+                return Err(BAD);
+            }
+            Ok(pool.is_valid(index, generation))
+        }
         self.transaction(|world| {
             for &joint in mounted.joints.iter().rev() {
-                world.destroy_joint(joint)?;
+                if live(&world.s.ids.joint, joint.index, joint.generation)? {
+                    world.destroy_joint(joint)?;
+                }
             }
             for &shape in mounted.shapes.iter().rev() {
-                world.detach_shape(shape)?;
+                if live(&world.s.ids.shape, shape.index, shape.generation)? {
+                    world.detach_shape(shape)?;
+                }
             }
             for &body in mounted.bodies.iter().rev() {
-                world.destroy_body(body)?;
+                if live(&world.s.ids.body, body.index, body.generation)? {
+                    world.destroy_body(body)?;
+                }
             }
             Ok(())
         })

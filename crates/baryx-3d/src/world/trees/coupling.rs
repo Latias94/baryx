@@ -314,6 +314,8 @@ impl Row {
             let w = self.relative(v, true)?;
             let twist = w.dot(n);
             let roll = w - n * twist;
+            // Both the relative velocity and normal are reversed from canonical order.
+            let twist = twist - self.spin_speed;
             let mut spin = self.cache.angular.dot(n);
             let mut drag = self.cache.angular - n * spin;
             let dir = (-roll).normalize_or_zero();
@@ -858,12 +860,7 @@ impl<P: WorldPos3> Trees<P> {
             }
             let h_late = self.dt / *steps as f32;
             v.delta_pos += v.lin_vel * h_late;
-            let speed = v.ang_vel.length();
-            if speed > 0. {
-                v.delta_rot = (Quat::from_axis_angle(v.ang_vel * (1. / speed), speed * h_late)
-                    * v.delta_rot)
-                    .normalize();
-            }
+            solver::integrate_rotation(v, h_late, false);
         }
         let awake_len = states.len();
         for &(_, i) in &self.order {
@@ -998,6 +995,27 @@ mod wave_e5 {
             },
         )
         .unwrap()
+    }
+    #[test]
+    fn late_wake_caps_rotation_and_skips_nonfinite_speed() {
+        let mut trees = Trees::<Vec3> {
+            dt: 1.,
+            ..Default::default()
+        };
+        for speed in [100., f32::MAX, f32::INFINITY] {
+            trees.late.push((
+                BodyId::NULL,
+                BodyState3d {
+                    ang_vel: Vec3::new(speed, 0., 0.),
+                    ..Default::default()
+                },
+                1,
+            ));
+        }
+        trees.integrate_poses(0, &[]).unwrap();
+        assert!((trees.late[0].1.delta_rot.rotate(Vec3::Y) - Vec3::Z).length() < 1e-5);
+        assert!((trees.late[1].1.delta_rot.rotate(Vec3::Y) - Vec3::Z).length() < 1e-5);
+        assert_eq!(trees.late[2].1.delta_rot, Quat::IDENTITY);
     }
     #[test]
     fn p1_12_tree_island_tree_fixed_point() {

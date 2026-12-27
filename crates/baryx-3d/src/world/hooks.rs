@@ -84,15 +84,6 @@ pub struct SurfaceMotion3d {
     /// World-space origin for the angular term, evaluated at the contact centre.
     pub reference_offset: Vec3,
 }
-impl SurfaceMotion3d {
-    pub(super) fn velocity(self, offset: Vec3) -> Vec3 {
-        if self.angular == Vec3::ZERO {
-            self.linear
-        } else {
-            self.linear + self.angular.cross(offset)
-        }
-    }
-}
 /// Per-side inverse mass and inertia multipliers for one contact.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ContactMassScale3d {
@@ -188,6 +179,8 @@ pub struct SolverContact3d {
     pub subshapes: [[u32; 2]; 4],
     /// Target velocity of B relative to A, added to the legacy first-tangent speed.
     pub surface_motion: SurfaceMotion3d,
+    /// Optional full-precision world pivot overriding the motion's f32 reference offset.
+    pub reference_offset_f64: Option<DVec3>,
     /// Per-side inverse mass and inertia scaling. Each pair is ordered [A, B].
     pub mass_scale: ContactMassScale3d,
     /// Bit i disables point i. Only the low point_count bits are used.
@@ -200,6 +193,21 @@ pub struct SolverContact3d {
     pub mode: ContactResponseMode,
 }
 impl SolverContact3d {
+    // Subtract the pivot before narrowing to contact space. The caller supplies
+    // a local point relative to its own high-precision origin.
+    pub(super) fn surface_at(&self, origin: DVec3, point: Vec3) -> Res<(Vec3, f32)> {
+        let field = self.surface_motion;
+        let mut velocity = field.linear;
+        if field.angular != Vec3::ZERO {
+            let pivot = self
+                .reference_offset_f64
+                .unwrap_or_else(|| field.reference_offset.to_dvec3());
+            velocity += field.angular.cross(origin.sub_to_f32(pivot) + point);
+        }
+        let spin = self.normal.dot(field.angular);
+        finite(velocity.is_finite() && spin.is_finite())?;
+        Ok((velocity.flush_subnormal(), flush_subnormal_f32(spin)))
+    }
     pub(super) fn sensor_event(&self) -> Option<SensorEvent> {
         (self.enabled && self.mode == ContactResponseMode::Sensor).then_some(SensorEvent {
             sensor_shape: self.shapes[0],
@@ -263,6 +271,7 @@ impl SolverContact3d {
             twist_resistance: max_f32(ma.twist_resistance, mb.twist_resistance),
             subshapes: [[0; 2]; 4],
             surface_motion: SurfaceMotion3d::default(),
+            reference_offset_f64: None,
             mass_scale: ContactMassScale3d::default(),
             disabled_points: 0,
             point_count: 1,
@@ -285,6 +294,9 @@ impl SolverContact3d {
                 && self.surface_motion.linear.is_finite()
                 && self.surface_motion.angular.is_finite()
                 && self.surface_motion.reference_offset.is_finite()
+                && self
+                    .reference_offset_f64
+                    .is_none_or(|pivot| pivot.is_finite())
                 && scales.clone().all(f32::is_finite),
         )?;
         check(
@@ -490,7 +502,7 @@ impl<P: WorldPos3> World3dCore<P> {
             result?;
         }
         self.preflight_body(b)?;
-        self.broad.static_wakes.clear();
+        self.broad.clear_wakes();
         self.invalidate(b, Some(id))?;
         self.proxy(id, true)?;
         self.s.passage.detach(id, b);

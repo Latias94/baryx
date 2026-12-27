@@ -442,7 +442,16 @@ impl Work {
             } else {
                 log(q.orientation.inv_mul(goal))
             };
-            (error, q.orientation.inv_rotate(d.target_vel))
+            // Locked directions must not consume the shared motor torque budget.
+            let mut error = error;
+            let mut target = q.orientation.inv_rotate(d.target_vel);
+            for axis in locks(joint, q) {
+                if axis != Vec3::ZERO {
+                    error -= axis * axis.dot(error);
+                    target -= axis * axis.dot(target);
+                }
+            }
+            (error, target)
         } else {
             (
                 Vec3::X * (d.target_pos.x - q.position),

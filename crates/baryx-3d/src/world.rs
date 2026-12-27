@@ -193,7 +193,7 @@ struct State<P> {
     continuous: Vec<BodyId>,
     custom: custom::Custom,
     passage: hooks::Passage,
-    materials: Arc<Vec<Option<PhysicsMaterial3d>>>,
+    materials: Arc<Vec<(u16, PhysicsMaterial3d)>>,
     chunks: Arc<Chunks>,
     paths: Arc<crate::path::PathRegistry>,
     queue: Vec<query::streaming::Operation>,

@@ -87,6 +87,19 @@ impl ArticulationTree {
                 self.next[idx].refresh(link, parent)?;
             }
         }
+        // Keep column assembly, escape probes and delta application in the
+        // same reduced coordinate space. Fixed links still participate in FK.
+        let active_joint = |joint| match joint {
+            Revolute {
+                limits: Some((lo, hi)),
+                ..
+            }
+            | Prismatic {
+                limits: Some((lo, hi)),
+                ..
+            } if lo == hi => Fixed,
+            _ => joint,
+        };
         let has_ori = target.target_orientation.is_some() && target.orientation_weight > 0.;
         let dim = if has_ori { 6 } else { 3 };
         let w_p = target.position_weight as f64;
@@ -152,7 +165,7 @@ impl ArticulationTree {
                 }
                 let t_k = self.next[idx].world;
                 let r = p_eff - t_k.p;
-                match link.joint {
+                match active_joint(link.joint) {
                     Fixed => (),
                     Revolute { axis, .. } => {
                         let w = t_k.q.rotate(axis);
@@ -256,7 +269,7 @@ impl ArticulationTree {
                                 }
                                 continue;
                             }
-                            match link.joint {
+                            match active_joint(link.joint) {
                                 Fixed => (),
                                 Revolute { limits, .. } | Prismatic { limits, .. } => {
                                     if target_col == col_cursor {
@@ -341,7 +354,7 @@ impl ArticulationTree {
                     }
                     continue;
                 }
-                match link.joint {
+                match active_joint(link.joint) {
                     Fixed => (),
                     Revolute { limits, .. } | Prismatic { limits, .. } => {
                         let dq = (self.ik_delta[col_cursor] * scale) as f32;

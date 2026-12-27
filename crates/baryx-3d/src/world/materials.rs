@@ -65,40 +65,35 @@ impl PhysicsMaterial3d {
             self.twist_resistance,
         ]
     }
+    pub(super) fn normalized(self, id: u16) -> Res<Self> {
+        let coefficients = self.coefficients();
+        finite(coefficients.iter().all(|value| value.is_finite()))?;
+        check(id != 0 && self.restitution <= 1. && coefficients.iter().all(|&value| value >= 0.))?;
+        let [friction, restitution, rolling_resistance, twist_resistance] =
+            coefficients.map(flush_subnormal_f32);
+        Ok(Self {
+            friction,
+            restitution,
+            rolling_resistance,
+            twist_resistance,
+            ..self
+        })
+    }
+}
+
+pub(super) fn lookup(table: &[(u16, PhysicsMaterial3d)], id: u16) -> Option<PhysicsMaterial3d> {
+    if id == 0 {
+        return None;
+    }
+    table
+        .binary_search_by_key(&id, |entry| entry.0)
+        .ok()
+        .map(|i| table[i].1)
 }
 
 impl<P: WorldPos3> State<P> {
-    pub(super) fn register_material(&mut self, id: u16, material: PhysicsMaterial3d) -> Res {
-        let coefficients = material.coefficients();
-        finite(coefficients.iter().all(|value| value.is_finite()))?;
-        check(
-            id != 0 && material.restitution <= 1. && coefficients.iter().all(|&value| value >= 0.),
-        )?;
-        let index = usize::from(id);
-        let table = Arc::make_mut(&mut self.materials);
-        if index >= table.len() {
-            reserve(table, index + 1)?;
-            table.resize(index + 1, None);
-        }
-        table[index] = Some(material);
-        Ok(())
-    }
-
-    fn remove_material(&mut self, id: u16) -> Option<PhysicsMaterial3d> {
-        let previous = self.material(id)?;
-        let table = Arc::make_mut(&mut self.materials);
-        table[usize::from(id)] = None;
-        table.truncate(
-            table
-                .iter()
-                .rposition(Option::is_some)
-                .map_or(0, |index| index + 1),
-        );
-        Some(previous)
-    }
-
     pub(super) fn material(&self, id: u16) -> Option<PhysicsMaterial3d> {
-        self.materials.get(usize::from(id)).copied().flatten()
+        lookup(&self.materials, id)
     }
 }
 
@@ -109,12 +104,35 @@ impl<P: WorldPos3> World3dCore<P> {
         id: impl Into<MaterialId>,
         material: PhysicsMaterial3d,
     ) -> Res {
-        self.s.register_material(id.into().0, material)
+        let id = id.into().0;
+        let material = material.normalized(id)?;
+        let index = self.s.materials.binary_search_by_key(&id, |entry| entry.0);
+        match index {
+            Ok(i) if self.s.materials[i].1 == material => return Ok(()),
+            Err(_) => {
+                let table = Arc::make_mut(&mut self.s.materials);
+                reserve(table, table.len() + 1)?;
+            }
+            _ => {}
+        }
+        self.wake_for_material_change()?;
+        let table = Arc::make_mut(&mut self.s.materials);
+        match index {
+            Ok(i) => table[i].1 = material,
+            Err(i) => table.insert(i, (id, material)),
+        }
+        Ok(())
     }
 
     /// Removes a sub-shape material and returns its previous value.
     pub fn remove_material(&mut self, id: impl Into<MaterialId>) -> Option<PhysicsMaterial3d> {
-        self.s.remove_material(id.into().0)
+        let index = self
+            .s
+            .materials
+            .binary_search_by_key(&id.into().0, |entry| entry.0)
+            .ok()?;
+        self.wake_for_material_change().ok()?;
+        Some(Arc::make_mut(&mut self.s.materials).remove(index).1)
     }
 
     /// Returns the material currently registered for an ID.

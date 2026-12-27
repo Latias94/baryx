@@ -233,18 +233,23 @@ pub(super) fn solve_contact_patches<
     let mut a = A::gather(s, body_a, x, pose);
     let mut b = ContactBody::<S, C>::gather(s, body_b, y, pose);
     let h = h_col.read(s);
+    let mut prev_scaled = false;
     for c in ::core::iter::once(&mut p.first).chain(&mut p.extra[..p.extra_len]) {
         // Patches of the same pair can have independent response scales.
         if c.scaled
             && let Some(cols) = c.cold.as_deref()
         {
-            a.scale_mass(
-                C::read(s, body_a),
-                cols.mass_scale[0].read(s),
-                cols.inertia_scale[0].read(s),
+            a.set_mass(
+                C::read(s, body_a)
+                    .scaled(cols.mass_scale[0].read(s), cols.inertia_scale[0].read(s)),
             );
             b.m = C::read(s, body_b)
                 .scaled(cols.mass_scale[1].read(s), cols.inertia_scale[1].read(s));
+            prev_scaled = true;
+        } else if prev_scaled {
+            a.set_mass(C::read(s, body_a));
+            b.m = C::read(s, body_b);
+            prev_scaled = false;
         }
         if cold {
             if c.any_measure && step > 0 {
@@ -324,11 +329,6 @@ pub(super) fn solve_contact_patches<
                 a = A::gather(s, body_a, x, pose);
                 b = ContactBody::<S, C>::gather(s, body_b, y, pose);
             }
-        }
-        if c.scaled && p.extra_len != 0 {
-            let one = X::splat(s, 1.);
-            a.scale_mass(C::read(s, body_a), one, one);
-            b.m = C::read(s, body_b);
         }
     }
     a.scatter(x, active, all_active);

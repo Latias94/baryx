@@ -268,13 +268,16 @@ impl<P: WorldPos3> World3dCore<P> {
             self.detach_shape(shape)?;
             self.attach_shape(detached, desc)?;
         }
-        let center = self.s.sim(self.s.slot(detached)?).center;
-        let arm = parent.rotation.rotate(center - parent.center);
-        self.set_body_velocity(
-            detached,
-            velocity.lin_vel + velocity.ang_vel.cross(arm),
-            velocity.ang_vel,
-        )?;
+        let child = self.s.sim(self.s.slot(detached)?);
+        if child.inv_mass > 0. {
+            let center = child.center;
+            let arm = parent.rotation.rotate(center - parent.center);
+            self.set_body_velocity(
+                detached,
+                velocity.lin_vel + velocity.ang_vel.cross(arm),
+                velocity.ang_vel,
+            )?;
+        }
         if source.body_type() == BodyType::Dynamic {
             let remaining = self.s.sim(self.s.slot(owner)?);
             if remaining.inv_mass > 0.0 {
@@ -298,4 +301,23 @@ impl<P: WorldPos3> World3dCore<P> {
         let id = self.compound_child_shape_id(h, child)?;
         self.transaction(|w| w.set_shape_local_transform(id, tf))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn empty_split_has_no_velocity_field() {
+    // Public physical fixtures require positive mass. Exercise the empty
+    // intermediate body directly at the split boundary.
+    let mut world = World3d::new();
+    let parent = world
+        .create_body(BodyDesc3d::dynamic_at(Vec3::ZERO))
+        .unwrap();
+    let shape = Shape3d::Sphere(Sphere3d::try_new(1.).unwrap());
+    world.attach_shape(parent, ShapeDesc3d::new(shape)).unwrap();
+    world.set_body_velocity(parent, Vec3::X, Vec3::Z).unwrap();
+    let child = world
+        .split_physical_shapes(parent, 0, |_, _| Err(BAD))
+        .unwrap();
+    assert_eq!(world.body_velocity(child), Some((Vec3::ZERO, Vec3::ZERO)));
+    assert_eq!(world.body_velocity(parent), Some((Vec3::X, Vec3::Z)));
 }

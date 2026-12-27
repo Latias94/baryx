@@ -259,10 +259,13 @@ impl PathConstraint3d {
     }
 
     pub(crate) fn validate_against_path(
-        &self,
+        &mut self,
         path: &PathConstraintPathHermite3d,
     ) -> Result<(), PhysicsError> {
         let max_t = path.max_fraction();
+        if path.is_loop() && self.limits == Some((0., max_t)) {
+            self.limits = None;
+        }
         if let Some((lo, hi)) = self.limits {
             check(lo >= 0.0 && hi <= max_t && lo <= hi)?;
         }

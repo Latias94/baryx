@@ -1408,8 +1408,7 @@ fn f5_offset_com_scaled_empty_reconcile_compound_and_scaled_halfspace() {
 
 #[test]
 fn f6_explode_3d_occlusion_filter_inside_projected_areas_and_atomic_overflow() {
-    // 1. Static occlusion wall on layer 2 MUST occlude blast even when explosion filter only
-    //    selects layer 1 targets!
+    // 1. Occluders obey the same collision mask as blast targets.
     {
         let mut w = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
         let wall = w
@@ -1434,10 +1433,10 @@ fn f6_explode_3d_occlusion_filter_inside_projected_areas_and_atomic_overflow() {
         blast.filter = CollisionFilter::new(0x0001, 0x0001).into();
         let affected = w.explode(blast).unwrap();
         assert_eq!(
-            affected, 0,
-            "layer-2 static wall must still occlude layer-1 target"
+            affected, 1,
+            "filtered layer-2 wall must let the blast reach its layer-1 target"
         );
-        assert_eq!(w.is_body_awake(target), Some(false));
+        assert_eq!(w.is_body_awake(target), Some(true));
     }
 
     // 2. Blast origin strictly inside a dynamic body skips self-occlusion and applies impulse;

@@ -202,10 +202,10 @@ pub use world::{
     World3dF64Snapshot,
 };
 pub use world::{
-    DebrisEvent3d, DebrisHandle3d, DebrisLod3d, DebrisPool3d, ExplosionDamageSample3d,
-    ExplosionReport3d, ExplosionScratch3d, FractureAsset3d, FractureBondDesc3d,
-    FractureChunkDesc3d, FractureDamageEvent3d, FractureEvent3d, FractureGraph3d,
-    FractureInstance3d, FractureState3d, FractureSystem3d,
+    DebrisEvent3d, DebrisHandle3d, DebrisLod3d, DebrisPool3d, DebrisPoolState3d,
+    ExplosionDamageSample3d, ExplosionReport3d, ExplosionScratch3d, FractureAsset3d,
+    FractureBondDesc3d, FractureChunkDesc3d, FractureDamageEvent3d, FractureEvent3d,
+    FractureGraph3d, FractureInstance3d, FractureState3d, FractureSystem3d,
 };
 #[cfg(doctest)]
 /// ```compile_fail
@@ -230,3 +230,19 @@ pub use baryx_core::{DebugColorMode, DebugDrawFlags, DebugShapeMode, SensorMode}
 pub mod prelude {
     pub use crate::*;
 }
+
+/// Double-precision world positions for [PreparedPhysicsCell3d].
+#[cfg(feature = "f64-world")]
+pub type PreparedPhysicsCell3dF64 = PreparedPhysicsCell3d<DVec3>;
+
+/// Double-precision world positions for [PreparedBody3d].
+#[cfg(feature = "f64-world")]
+pub type PreparedBody3dF64 = PreparedBody3d<DVec3>;
+
+/// Double-precision world positions for [ExplosionDamageSample3d].
+#[cfg(feature = "f64-world")]
+pub type ExplosionDamageSample3dF64 = ExplosionDamageSample3d<DVec3>;
+
+/// Double-precision world positions for [ExplosionScratch3d].
+#[cfg(feature = "f64-world")]
+pub type ExplosionScratch3dF64 = ExplosionScratch3d<DVec3>;

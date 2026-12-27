@@ -681,14 +681,9 @@ impl<P: WorldPos3> World3dCore<P> {
         if exact {
             if !s.materials.is_empty() {
                 h.push_u32(u32::from_le_bytes(*b"MATL"));
-                h.push_u64(s.materials.iter().flatten().count() as u64);
-                for (id, material) in s
-                    .materials
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(id, entry)| entry.map(|material| (id, material)))
-                {
-                    h.push_u32(id as u32);
+                h.push_u64(s.materials.len() as u64);
+                for &(id, material) in s.materials.iter() {
+                    h.push_u32(u32::from(id));
                     for coefficient in material.coefficients() {
                         h.push_f32(coefficient)?;
                     }

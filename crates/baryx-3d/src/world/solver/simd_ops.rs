@@ -612,7 +612,7 @@ impl<S: Simd, C: ContactMass<S>> ContactBody<S, C> {
     }
 }
 pub(super) trait SideA<S: Simd, C: ContactMass<S>> {
-    fn scale_mass(&mut self, original: C, mass: X<S>, inertia: X<S>);
+    fn set_mass(&mut self, mass: C);
     fn gather<const W: usize, IO: StateIo<W>>(s: S, r: &Mass<W>, io: &IO, pose: bool) -> Self;
     fn scatter<const W: usize, IO: StateIo<W>>(
         &self,
@@ -662,7 +662,7 @@ pub(super) trait SideA<S: Simd, C: ContactMass<S>> {
 }
 pub(super) struct StaticSideA;
 impl<S: Simd, C: ContactMass<S>> SideA<S, C> for StaticSideA {
-    fn scale_mass(&mut self, _: C, _: X<S>, _: X<S>) {}
+    fn set_mass(&mut self, _: C) {}
     #[inline(always)]
     fn gather<const W: usize, IO: StateIo<W>>(_s: S, _r: &Mass<W>, _io: &IO, _pose: bool) -> Self {
         Self
@@ -791,8 +791,8 @@ impl<S: Simd, C: ContactMass<S>> SideA<S, C> for StaticSideA {
 }
 pub(super) struct DynSideA<S: Simd, C: ContactMass<S>>(pub(super) ContactBody<S, C>);
 impl<S: Simd, C: ContactMass<S>> SideA<S, C> for DynSideA<S, C> {
-    fn scale_mass(&mut self, original: C, mass: X<S>, inertia: X<S>) {
-        self.0.m = original.scaled(mass, inertia);
+    fn set_mass(&mut self, mass: C) {
+        self.0.m = mass;
     }
     #[inline(always)]
     fn gather<const W: usize, IO: StateIo<W>>(s: S, r: &Mass<W>, io: &IO, pose: bool) -> Self {

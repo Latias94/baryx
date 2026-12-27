@@ -17,6 +17,8 @@ mod step;
 mod tests;
 
 pub(super) use contact::{conveyor_axis, meets_hit_event_threshold};
+#[cfg(feature = "articulation")]
+pub(super) use integrate::integrate_rotation;
 pub(super) use integrate::target_velocity;
 pub(super) use simd_ops::Pass;
 

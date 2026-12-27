@@ -944,17 +944,22 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             let p = b.com().add_f32(v.delta_pos + hit.lever);
             let (velocity, other_mass) = self.s.trees.ccd_response(link, p, n)?;
-            let speed = (v.lin_vel + v.ang_vel.cross(hit.lever) - velocity).dot(n);
+            let relative = v.lin_vel + v.ang_vel.cross(hit.lever) - velocity;
+            let speed = relative.dot(n);
             let mut rigid = BodySim3d {
                 rotation: v.delta_rot * b.rotation,
                 ..*b
             }
             .rigid(self.s.slot(b.id)?.locked_axes().0);
             hit.scale.apply(&mut rigid, 0);
-            let linear = product(rigid.inv_mass, n);
-            let axis = hit.lever.cross(n);
-            let angular = rigid.inv_i.mul_vec3(axis);
-            let mass = other_mass * hit.scale.inv_mass[1] + linear.dot(n) + angular.dot(axis);
+            let response = |dir: Vec3, link_mass: f32| {
+                let linear = product(rigid.inv_mass, dir);
+                let axis = hit.lever.cross(dir);
+                let angular = rigid.inv_i.mul_vec3(axis);
+                let mass = link_mass * hit.scale.inv_mass[1] + linear.dot(dir) + angular.dot(axis);
+                (linear, angular, mass)
+            };
+            let (linear, angular, mass) = response(n, other_mass);
             if speed > 0. && mass > 0. {
                 let bounce = if speed > self.s.config.restitution_threshold {
                     hit.bounce
@@ -962,14 +967,24 @@ impl<P: WorldPos3> World3dCore<P> {
                     0.
                 };
                 let impulse = (1. + bounce) * speed / mass;
-                self.apply_articulation_link_impulse(
-                    link,
-                    p,
-                    n * (impulse * hit.scale.inv_mass[1]),
-                    Vec3::ZERO,
-                )?;
+                let mut transmitted = n * (impulse * hit.scale.inv_mass[1]);
                 v.lin_vel -= linear * impulse;
                 v.ang_vel -= angular * impulse;
+                if hit.friction > 0. {
+                    let (tangent, slip) = hit.tangent(n, relative)?;
+                    if tangent != Vec3::ZERO {
+                        let (_, kt) = self.s.trees.ccd_response(link, p, tangent)?;
+                        let (linear, angular, mass) = response(tangent, kt);
+                        if mass > 0. {
+                            let jt = min_f32(hit.friction * impulse, slip / mass);
+                            transmitted += tangent * (jt * hit.scale.inv_mass[1]);
+                            v.lin_vel -= linear * jt;
+                            v.ang_vel -= angular * jt;
+                        }
+                    }
+                }
+                finite(v.lin_vel.is_finite() && v.ang_vel.is_finite() && transmitted.is_finite())?;
+                self.apply_articulation_link_impulse(link, p, transmitted, Vec3::ZERO)?;
             }
             return Ok(());
         }

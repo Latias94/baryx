@@ -527,6 +527,8 @@ pub(super) struct Broad {
     wake_pairs: Vec<PairKey>,
     preview: NarrowBlock,
     pub static_wakes: Vec<BodyId>,
+    #[cfg(feature = "articulation")]
+    pub tree_wakes: Vec<usize>,
     pub supports: Vec<Vec<BodyId>>,
     pub members: Vec<u32>,
     pub sleep: Vec<u32>,

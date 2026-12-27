@@ -237,7 +237,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let s = self.s.editable(owner)?;
         let mass = self.proposed_mass(s, s.body_type(), Some(id), None)?;
         if s.set_index == SET_STATIC {
-            self.broad.static_wakes.clear();
+            self.broad.clear_wakes();
         }
         self.preflight_body(owner)?;
         self.invalidate(owner, Some(id))?;
@@ -320,6 +320,17 @@ impl<P: WorldPos3> World3dCore<P> {
         check(!v || !self.s.passage.surfaces.iter().any(|s| s.0 == id))?;
         self.edit(id, |d| d.is_sensor = v)
     }
+    fn wake_shape_response(&mut self, owner: BodyId, desc: &ShapeDesc3d) -> Res {
+        let slot = self.s.editable(owner)?;
+        self.preflight_body(owner)?;
+        self.plan_dependents(owner)?;
+        if slot.set_index == SET_STATIC {
+            self.plan_static_shape(*self.s.sim(slot), desc)?;
+            self.commit_wakes()?;
+        }
+        self.wake_body(owner)?;
+        self.wake_dependents(owner)
+    }
     /// Update friction, restitution and resistance lengths.
     pub fn set_shape_material(
         &mut self,
@@ -337,12 +348,9 @@ impl<P: WorldPos3> World3dCore<P> {
         d.twist_resistance = twist;
         d.rolling_resistance = rolling;
         validate_shape(&mut d, self.s.editable(owner)?.body_type())?;
-        self.preflight_body(owner)?;
-        self.plan_dependents(owner)?;
-        self.wake_body(owner)?;
-        self.wake_dependents(owner)?;
+        self.wake_shape_response(owner, &d)?;
         let sh = self.shape_mut(id)?;
-        sh.sqrt_friction = sqrt_f32(friction);
+        sh.sqrt_friction = sqrt_f32(d.friction);
         sh.desc = Some(d);
         self.solver.invalidate_plan();
         Ok(())
@@ -362,10 +370,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut d = shape.data().clone();
         d.tangent_speed = tangent_speed;
         validate_shape(&mut d, self.s.editable(owner)?.body_type())?;
-        self.preflight_body(owner)?;
-        self.plan_dependents(owner)?;
-        self.wake_body(owner)?;
-        self.wake_dependents(owner)?;
+        self.wake_shape_response(owner, &d)?;
         self.shape_mut(id)?.desc = Some(d);
         self.solver.invalidate_plan();
         Ok(())
@@ -387,10 +392,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut d = shape.data().clone();
         d.friction_combine_rule = friction;
         d.restitution_combine_rule = restitution;
-        self.preflight_body(owner)?;
-        self.plan_dependents(owner)?;
-        self.wake_body(owner)?;
-        self.wake_dependents(owner)?;
+        self.wake_shape_response(owner, &d)?;
         self.shape_mut(id)?.desc = Some(d);
         self.solver.invalidate_plan();
         Ok(())
@@ -612,7 +614,7 @@ impl<P: WorldPos3> World3dCore<P> {
             return Err(PhysicsError::DegenerateShape);
         }
 
-        self.broad.static_wakes.clear();
+        self.broad.clear_wakes();
         if slot.set_index != SET_DISABLED {
             let pad = Vec3::splat(max_f32(self.s.config.speculative_distance, 0.05));
             let has_sleeping = !self.s.sets.sleeping_directory().is_empty();

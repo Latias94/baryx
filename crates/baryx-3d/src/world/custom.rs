@@ -750,7 +750,7 @@ impl<P: WorldPos3> World3dCore<P> {
             return Ok(());
         }
         loop {
-            self.broad.static_wakes.clear();
+            self.broad.clear_wakes();
             for b in &self.s.custom.blocks {
                 let members = b.object.bodies().iter().chain(&b.supports).copied();
                 if members.clone().any(|id| {

@@ -1,5 +1,13 @@
 use super::*;
 
+impl Broad {
+    pub(in crate::world) fn clear_wakes(&mut self) {
+        self.static_wakes.clear();
+        #[cfg(feature = "articulation")]
+        self.tree_wakes.clear();
+    }
+}
+
 impl<P: WorldPos3> World3dCore<P> {
     /// Current number of contact patches for a shape pair.
     pub fn manifold_count(&self, a: ShapeId, b: ShapeId) -> usize {
@@ -57,7 +65,7 @@ impl<P: WorldPos3> World3dCore<P> {
         b: BodySim3d<P>,
         shape: &ShapeDesc3d,
     ) -> Res {
-        self.broad.static_wakes.clear();
+        self.broad.clear_wakes();
         if matches!(shape.shape.baked(), Shape3d::HalfSpace(_)) {
             self.collect_plane_wakes(b, shape);
             return self.plan_wakes();
@@ -76,11 +84,18 @@ impl<P: WorldPos3> World3dCore<P> {
         self.plan_wakes()
     }
     pub(in crate::world) fn collect_static_body(&mut self, b: BodySim3d<P>) -> Res {
-        self.broad.static_wakes.clear();
+        self.broad.clear_wakes();
+        self.append_static_body(b)
+    }
+    pub(in crate::world) fn append_static_body(&mut self, b: BodySim3d<P>) -> Res {
         let mut cursor = b.head;
         while let Some(id) = cursor {
             let sh = self.s.shape(id)?;
             cursor = sh.next;
+            // Sensors track exits independently and never provide physical support.
+            if sh.data().is_sensor {
+                continue;
+            }
             if matches!(sh.data().shape.baked(), Shape3d::HalfSpace(_)) {
                 self.collect_plane_wakes(b, &sh.data().clone());
                 continue;
@@ -96,6 +111,12 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
     pub(in crate::world) fn collect_overlaps(&mut self, area: Aabb3, filter: CollisionFilter) {
+        #[cfg(feature = "articulation")]
+        self.s
+            .trees
+            .collect_wakes(&mut self.broad.tree_wakes, filter, |bounds| {
+                area.intersects(bounds)
+            });
         if self.s.sets.sleeping_directory().is_empty() {
             return;
         }
@@ -127,7 +148,9 @@ impl<P: WorldPos3> World3dCore<P> {
         for i in 0..self.broad.static_wakes.len() {
             self.wake_body(self.broad.static_wakes[i])?;
         }
-        self.broad.static_wakes.clear();
+        #[cfg(feature = "articulation")]
+        self.s.trees.commit_wakes(&self.broad.tree_wakes);
+        self.broad.clear_wakes();
         Ok(())
     }
     pub(in crate::world) fn preflight_wake(&mut self, id: BodyId) -> Res {
@@ -455,17 +478,21 @@ impl<P: WorldPos3> World3dCore<P> {
         filter: &dyn PureParallelContactFilter,
         hooks: Option<&dyn PhysicsHooks3d>,
     ) -> Res {
-        if self.s.sets.sleeping_directory().is_empty() {
+        let has_sleepers = !self.s.sets.sleeping_directory().is_empty();
+        #[cfg(feature = "articulation")]
+        let has_sleepers = has_sleepers || self.s.trees.has_sleepers();
+        if !has_sleepers {
             return Ok(());
         }
-        self.broad.static_wakes.clear();
+        self.broad.clear_wakes();
         let mode = self.s.config.simd_mode;
-        for &body in &self.s.continuous {
+        for index in 0..self.s.continuous.len() {
+            let body = self.s.continuous[index];
             let slot = self.s.slot(body)?;
             if slot.body_type() == BodyType::Dynamic && !self.s.config.enable_dynamic_ccd {
                 continue;
             }
-            let b = self.s.sim(slot);
+            let b = *self.s.sim(slot);
             let v = self.s.state(slot);
             let d = b
                 .target
@@ -489,8 +516,15 @@ impl<P: WorldPos3> World3dCore<P> {
                 if a.is_sensor || a.shape.is_empty() {
                     continue;
                 }
-                let ta = pose(b, b.position, a);
                 let bounds = self.s.bounds(sh);
+                // A receding lift has no incoming TOI. Parked bodies may also
+                // have no cached support edge, so include the starting footprint.
+                if slot.body_type() == BodyType::Kinematic {
+                    self.collect_overlaps(bounds, a.filter);
+                }
+                let sh = self.s.shape(id)?;
+                let a = sh.data();
+                let ta = pose(&b, b.position, a);
                 let arm = b.rotation.rotate(a.local_transform.p - b.center);
                 let area = if spin == Vec3::ZERO {
                     bounds.union(Aabb3::new(bounds.min + d, bounds.max + d))

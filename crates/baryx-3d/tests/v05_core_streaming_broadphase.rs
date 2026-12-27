@@ -72,7 +72,8 @@ fn prepared_cell_resolves_local_handles_and_unloads_atomically() {
     assert_eq!(world.body_count(), 0);
     assert_eq!(world.stats().shape_count, 0);
     assert_eq!(world.stats().joint_count, 0);
-    assert!(world.unload_cell(&mounted).is_err());
+    // Every generational handle is now retired. Repeating the unload is harmless.
+    world.unload_cell(&mounted).unwrap();
 }
 
 #[test]

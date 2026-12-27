@@ -29,7 +29,7 @@ pub struct DebrisEvent3d {
     pub chunk: u32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Slot {
     body: BodyId,
     shape: ShapeId,
@@ -40,12 +40,39 @@ struct Slot {
     lod: DebrisLod3d,
 }
 
+impl Slot {
+    fn body_live<P: WorldPos3>(&self, world: &World3dCore<P>) -> bool {
+        world
+            .s
+            .ids
+            .body
+            .is_valid(self.body.index, self.body.generation)
+    }
+    fn intact<P: WorldPos3>(&self, world: &World3dCore<P>) -> bool {
+        self.body_live(world)
+            && world
+                .s
+                .shape(self.shape)
+                .is_ok_and(|shape| shape.owner == self.body)
+    }
+}
+
+/// Debris activation order, generations and ages for a matching world snapshot.
+#[derive(Clone, Debug, Default)]
+pub struct DebrisPoolState3d {
+    slots: Vec<Slot>,
+    free: Vec<usize>,
+    sequence: u64,
+    filter: Option<CollisionFilter>,
+}
+
 /// Fixed-capacity pool of precreated one-fixture rigid bodies.
 pub struct DebrisPool3d {
     slots: Vec<Slot>,
     free: Vec<usize>,
     sequence: u64,
     debris_filter: CollisionFilter,
+    staged: Vec<Slot>,
 }
 
 impl DebrisPool3d {
@@ -84,9 +111,27 @@ impl DebrisPool3d {
         Ok(Self {
             slots,
             sequence: 0,
+            staged: Vec::with_capacity(capacity),
             free: (0..capacity).rev().collect(),
             debris_filter,
         })
+    }
+
+    /// Capture alongside the world at the same tick. Reuse the output across ticks.
+    pub fn capture_snapshot(&self, out: &mut DebrisPoolState3d) {
+        out.slots.clone_from(&self.slots);
+        out.free.clone_from(&self.free);
+        out.sequence = self.sequence;
+        out.filter = Some(self.debris_filter);
+    }
+
+    /// Restore after restoring the corresponding world snapshot.
+    pub fn restore_snapshot(&mut self, state: &DebrisPoolState3d) -> Res {
+        check(state.slots.len() == self.slots.len() && state.filter == Some(self.debris_filter))?;
+        self.slots.clone_from(&state.slots);
+        self.free.clone_from(&state.free);
+        self.sequence = state.sequence;
+        Ok(())
     }
 
     /// Number of precreated slots.
@@ -132,7 +177,7 @@ impl DebrisPool3d {
                     .map(|(index, _)| index)
             })
             .ok_or(BAD)?;
-        let slot = self.slots[index];
+        let mut slot = self.slots[index];
         let generation = slot
             .generation
             .checked_add(1)
@@ -148,12 +193,22 @@ impl DebrisPool3d {
                 && !fixture.shape.is_empty(),
         )?;
         validate_body(&desc)?;
-        check(world.s.shape(slot.shape)?.owner == slot.body)?;
         world.shape_transaction(|world| {
+            let intact = slot.intact(world);
+            if !intact {
+                world.prepare_shape_edit_ids();
+                if !slot.body_live(world) {
+                    slot.body = world.create_body(BodyDesc3d::dynamic_at(desc.position))?;
+                }
+            }
             // Reuse the live proxy on eviction. Parking and reinserting it would
             // append duplicate discovery work for every activation in a storm.
             world.set_body_transform(slot.body, desc.position, desc.rotation)?;
-            world.edit(slot.shape, |stored| *stored = fixture)?;
+            if intact {
+                world.edit(slot.shape, |stored| *stored = fixture)?;
+            } else {
+                slot.shape = world.attach_shape(slot.body, fixture)?;
+            }
             world.set_body_enabled(slot.body, true)?;
             world.set_body_can_sleep(slot.body, desc.enable_sleep)?;
             world.set_body_bullet(slot.body, desc.is_bullet)?;
@@ -221,54 +276,72 @@ impl DebrisPool3d {
         events: &mut Vec<DebrisEvent3d>,
     ) -> Res {
         check(thresholds[0] <= thresholds[1] && thresholds[1] <= thresholds[2])?;
-        let retiring = self
-            .slots
-            .iter()
-            .filter(|slot| {
-                slot.lod != DebrisLod3d::Recycled && slot.age.saturating_add(1) >= thresholds[2]
-            })
-            .count();
-        if retiring > events.capacity() - events.len() {
-            return Err(PhysicsError::CapacityExceeded);
-        }
-        for (index, slot) in self.slots.iter_mut().enumerate() {
+        self.staged.clone_from(&self.slots);
+        let mut retiring = 0;
+        let mut parking = false;
+        let mut changed = false;
+        for slot in &mut self.staged {
             if slot.lod == DebrisLod3d::Recycled {
                 continue;
             }
-            let age = slot.age.saturating_add(1);
-            let lod = if age >= thresholds[2] {
+            slot.age = slot.age.saturating_add(1);
+            let lod = if slot.age >= thresholds[2] || !slot.intact(world) {
+                retiring += 1;
                 DebrisLod3d::Recycled
-            } else if age >= thresholds[1] {
+            } else if slot.age >= thresholds[1] {
                 DebrisLod3d::Sleeping
-            } else if age >= thresholds[0] {
+            } else if slot.age >= thresholds[0] {
                 DebrisLod3d::DebrisOnly
             } else {
                 DebrisLod3d::FullRigid
             };
-            if lod > slot.lod {
-                match lod {
+            changed |= lod > slot.lod;
+            parking |= slot.lod < DebrisLod3d::Sleeping && lod >= DebrisLod3d::Sleeping;
+            slot.lod = slot.lod.max(lod);
+        }
+        if retiring > events.capacity() - events.len() {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        let apply = |world: &mut World3dCore<P>| {
+            for (old, slot) in self.slots.iter().zip(&self.staged) {
+                if old.lod == slot.lod {
+                    continue;
+                }
+                match slot.lod {
                     DebrisLod3d::FullRigid => {}
                     DebrisLod3d::DebrisOnly => {
                         world.set_shape_filter(slot.shape, self.debris_filter)?
                     }
                     DebrisLod3d::Sleeping | DebrisLod3d::Recycled => {
-                        world.set_body_enabled(slot.body, false)?
+                        if slot.body_live(world) {
+                            world.set_body_enabled(slot.body, false)?;
+                        }
                     }
                 }
-                slot.lod = lod;
-                if lod == DebrisLod3d::Recycled {
-                    self.free.push(index);
-                    events.push(DebrisEvent3d {
-                        handle: DebrisHandle3d {
-                            slot: index,
-                            generation: slot.generation,
-                        },
-                        chunk: slot.chunk,
-                    });
-                }
             }
-            slot.age = age;
+            Ok(())
+        };
+        // Parking mutates the disabled set. Use its pooled transaction checkpoint
+        // to avoid cloning the cold directory on each pool turnover.
+        if parking {
+            world.shape_transaction(apply)?;
+        } else if changed {
+            world.transaction(apply)?;
         }
+        // Publish only once every world edit succeeded. Both buffers are preallocated.
+        for (index, (old, slot)) in self.slots.iter().zip(&self.staged).enumerate() {
+            if old.lod != slot.lod && slot.lod == DebrisLod3d::Recycled {
+                self.free.push(index);
+                events.push(DebrisEvent3d {
+                    handle: DebrisHandle3d {
+                        slot: index,
+                        generation: slot.generation,
+                    },
+                    chunk: slot.chunk,
+                });
+            }
+        }
+        ::core::mem::swap(&mut self.slots, &mut self.staged);
         Ok(())
     }
 }

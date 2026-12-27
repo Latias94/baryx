@@ -688,13 +688,7 @@ impl<P: WorldPos3> Context<'_, P> {
             if TREES {
                 if step != 0 {
                     s.refresh_link_passage()?;
-                    s.tree_rows_with_bvh(
-                        self.awake_bvh,
-                        self.inactive_bvh,
-                        self.policy,
-                        false,
-                        false,
-                    )?;
+                    s.tree_rows_with_bvh(self.awake_bvh, self.inactive_bvh, self.policy, false)?;
                 }
                 s.prepare_trees(step, self.graph)?;
             }

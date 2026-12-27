@@ -227,7 +227,6 @@ impl<P: WorldPos3> World3dCore<P> {
                         pairs: pair_limit,
                     },
                     true,
-                    true,
                 )?;
                 self.wake_tree_contacts()?;
             } else {
@@ -481,7 +480,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             s.sensors.next.clear();
             #[cfg(feature = "articulation")]
-            if hooks.is_some() && s.trees.any_awake() {
+            if hooks.is_some() && !s.trees.is_empty() {
                 s.trees.append_hook_sensors(&mut s.sensors.next);
             }
             b.modified_contacts =

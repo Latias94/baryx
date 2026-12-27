@@ -41,7 +41,11 @@ impl<P: WorldPos3> World3dCore<P> {
                 let Ok(slot) = self.s.slot(other.owner) else {
                     return;
                 };
-                if slot.body_type() != BodyType::Static && !d.is_sensor && !a.is_sensor {
+                if slot.set_index < FIRST_SLEEPING_SET
+                    && slot.body_type() != BodyType::Static
+                    && !d.is_sensor
+                    && !a.is_sensor
+                {
                     return;
                 }
                 let tb = pose(self.s.sim(slot), position, d);
