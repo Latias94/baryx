@@ -179,7 +179,12 @@ impl World2d {
         self.sleeping_bvh_dirty = true;
         self.joints_dirty = true;
         self.awake_bvh_dirty = true;
-        self.rebuild_broadphase();
+        // Trial topology is fixed. Only bodies in the undo log could have moved.
+        for i in 0..self.undo.bodies.len() {
+            self.stage_body(self.undo.bodies[i].0);
+        }
+        self.publish_edits();
+        self.commit_query_epoch();
         let pub_state = t.publication;
         self.step_index = pub_state.step_index;
         self.prev_substep_h = pub_state.prev_substep_h;

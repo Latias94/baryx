@@ -58,7 +58,7 @@ impl World2d {
         for i in 0..self.events.broken_joints.len() {
             self.destroy_joint(self.events.broken_joints[i].joint_id)?;
         }
-        self.pairs_dirty = true;
+
         self.refresh_joints();
         Ok(())
     }

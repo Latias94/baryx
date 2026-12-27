@@ -99,7 +99,10 @@ use baryx_core::scheduler::TaskScheduler;
 // Avoid staging a parallel narrow phase and dependent color sweeps on small worlds.
 const PARALLEL_WORLD_BODIES: usize = 1024;
 use baryx_core::solver_sets::{BodySlot, BodyType, SolverConfig, body_flags};
-use baryx_foundation::bvh::{Bvh4Leaf2d, CollisionFilter, Ray2d};
+use baryx_foundation::bvh::{
+    Bvh4BuildScratch2d, Bvh4Leaf2d, Bvh4Tree2d, CollisionFilter, DynamicBvh4_2d, DynamicProxyId,
+    Ray2d,
+};
 use baryx_foundation::cow::PagedCowVec;
 use baryx_foundation::error::PhysicsError;
 use baryx_foundation::fp_guard::DeterministicFpGuard;
@@ -113,6 +116,8 @@ use baryx_foundation::math::{
 };
 use baryx_foundation::simd::{Provenance, runtime_provenance};
 use baryx_geom2d::{Shape2d, collide_shapes_2d, point_in_shape_2d, query::RayDirection2d};
+use bvh::Traversal;
+use contacts::ShapeProxy;
 #[cfg(test)]
 use tests::TestPool as IdPool;
 
@@ -160,7 +165,7 @@ impl WorldPositions<'_> {
 ///
 /// Keep body handles between ticks. Apply edits, advance by a fixed duration
 /// with [Self::step_default] or a host scheduler via [Self::step], then read
-/// [Self::events] before the next tick. Use [Self::sync_queries] to see edits
+/// [Self::events] before the next tick. Spatial queries also see edits
 /// before stepping. The `f64-world` feature adds a separate `World2dF64`.
 ///
 /// ```rust
@@ -222,7 +227,7 @@ pub struct World2d {
     islands: IslandTracker,
     sleep_flags: Vec<SleepFlags>,
     sweep_hits: Vec<ccd::Impact>,
-    sweep_bvh: bvh::DynamicBvh4_2d,
+    sweep_bvh: Bvh4Tree2d,
     recasts: ccd::RecastScratch,
     wind_shapes: Vec<ShapeId>,
     sweep_followups: Vec<ccd::Impact>,
@@ -232,10 +237,10 @@ pub struct World2d {
     one_way_count: usize,
     epoch: u64,
     epoch_kind: QueryEpoch2d,
-    /// Static trees rebuild lazily when static fixtures change.
-    static_bvh: bvh::DynamicBvh4_2d,
-    awake_bvh: bvh::DynamicBvh4_2d,
-    sleeping_bvh: bvh::DynamicBvh4_2d,
+    /// Published immediately on edits. Dirty flags track simulation bookkeeping.
+    static_bvh: DynamicBvh4_2d,
+    awake_bvh: DynamicBvh4_2d,
+    sleeping_bvh: DynamicBvh4_2d,
     sleeping_bvh_dirty: bool,
     dense: Vec<u32>,
     active_joints: Vec<usize>,
@@ -245,14 +250,14 @@ pub struct World2d {
     static_bvh_dirty: bool,
     awake_bvh_dirty: bool,
     /// Pre-allocated scratch buffers keeping `step()` allocation-free in steady state.
-    static_leaves_scratch: Vec<Bvh4Leaf2d>,
-    awake_leaves_scratch: Vec<Bvh4Leaf2d>,
-    bvh_scratch: bvh::DynamicBvhScratch2d,
-    moved_awake_shapes: Vec<u32>,
+    sweep_leaves: Vec<Bvh4Leaf2d>,
+    shape_proxies: Vec<Option<ShapeProxy>>,
+    inactive_sensors: usize,
+    sweep_scratch: Bvh4BuildScratch2d,
+    changed_shapes: Vec<u32>,
     moved_mask: Vec<bool>,
     hook_cache: Vec<(ContactKey2d, SolverContact2d)>,
     pair_cache: Vec<(u32, u32)>,
-    pairs_dirty: bool,
     candidate_pairs: Vec<(u32, u32)>,
     next_contacts: Vec<ContactRecord2d>,
     previous_indices: Vec<usize>,
@@ -391,14 +396,14 @@ impl Clone for World2d {
             wake_queue: self.wake_queue.clone(),
             static_bvh_dirty: self.static_bvh_dirty,
             awake_bvh_dirty: self.awake_bvh_dirty,
-            static_leaves_scratch: self.static_leaves_scratch.clone(),
-            awake_leaves_scratch: self.awake_leaves_scratch.clone(),
-            bvh_scratch: self.bvh_scratch.clone(),
-            moved_awake_shapes: self.moved_awake_shapes.clone(),
+            sweep_leaves: self.sweep_leaves.clone(),
+            shape_proxies: self.shape_proxies.clone(),
+            inactive_sensors: self.inactive_sensors,
+            sweep_scratch: self.sweep_scratch.clone(),
+            changed_shapes: self.changed_shapes.clone(),
             moved_mask: self.moved_mask.clone(),
             hook_cache: self.hook_cache.clone(),
             pair_cache: self.pair_cache.clone(),
-            pairs_dirty: self.pairs_dirty,
             candidate_pairs: self.candidate_pairs.clone(),
             next_contacts: self.next_contacts.clone(),
             previous_indices: self.previous_indices.clone(),
@@ -475,8 +480,8 @@ impl World2d {
             sweep_blocked: Vec::new(),
             sweep_sensor_hits: Vec::new(),
             final_solid_time: Vec::new(),
-            static_bvh: bvh::DynamicBvh4_2d::default(),
-            awake_bvh: bvh::DynamicBvh4_2d::default(),
+            static_bvh: DynamicBvh4_2d::default(),
+            awake_bvh: DynamicBvh4_2d::new(config.speculative_distance),
             static_bvh_dirty: true,
             awake_bvh_dirty: true,
             dense: Vec::new(),
@@ -484,16 +489,16 @@ impl World2d {
             excluded_joints: Vec::new(),
             joints_dirty: true,
             wake_queue: Vec::new(),
-            sleeping_bvh: bvh::DynamicBvh4_2d::default(),
+            sleeping_bvh: DynamicBvh4_2d::default(),
             sleeping_bvh_dirty: false,
-            static_leaves_scratch: Vec::new(),
-            awake_leaves_scratch: Vec::new(),
-            bvh_scratch: bvh::DynamicBvhScratch2d::default(),
-            moved_awake_shapes: Vec::new(),
+            sweep_leaves: Vec::new(),
+            shape_proxies: Vec::new(),
+            inactive_sensors: 0,
+            sweep_scratch: Bvh4BuildScratch2d::default(),
+            changed_shapes: Vec::new(),
             moved_mask: Vec::new(),
             hook_cache: Vec::new(),
             pair_cache: Vec::new(),
-            pairs_dirty: true,
             candidate_pairs: Vec::new(),
             next_contacts: Vec::new(),
             previous_indices: Vec::new(),
@@ -520,24 +525,25 @@ impl World2d {
     /// [`PhysicsError::InvalidParameter`] for finite values outside their allowed ranges.
     pub fn set_config(&mut self, config: SolverConfig) -> Result<(), PhysicsError> {
         config.validate()?;
-        if self.config.speculative_distance != config.speculative_distance
-            || self.config.linear_slop != config.linear_slop
+        let previous = self.config;
+        self.config = config;
+        if previous.speculative_distance != config.speculative_distance
+            || previous.linear_slop != config.linear_slop
         {
+            self.refresh_all_proxies();
             self.static_bvh_dirty = true;
             self.sleeping_bvh_dirty = true;
             self.awake_bvh_dirty = true;
         }
-        if self.config.enable_sleeping && !config.enable_sleeping {
+        if previous.enable_sleeping && !config.enable_sleeping {
             self.wake_sleepers(false);
         }
-        self.config = config;
         Ok(())
     }
 
-    /// Rebuilds any dirty query BVHs immediately so spatial queries reflect
-    /// freshly spawned, destroyed, or teleported shapes prior to calling [`Self::step`].
+    /// Start an explicit query epoch. Edits are also visible before synchronization.
     pub fn sync_queries(&mut self) -> Result<QueryView2d<'_, Self>, PhysicsError> {
-        self.rebuild_broadphase();
+        self.commit_query_epoch();
         self.epoch_kind = QueryEpoch2d::Synced;
         self.query_view()
     }

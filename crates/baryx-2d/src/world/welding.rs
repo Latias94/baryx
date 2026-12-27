@@ -66,7 +66,7 @@ impl World2d {
                 return false;
             }
             let mut hidden = false;
-            self.static_bvh.query_aabb_with(
+            self.static_bvh.committed().query_aabb_with(
                 Aabb2::new(end - pad, end + pad),
                 query.filter,
                 self.config.simd_mode,

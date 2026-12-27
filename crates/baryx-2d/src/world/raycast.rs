@@ -96,16 +96,12 @@ impl World2d {
             }
             Some(h.t)
         };
-        if self.static_bvh_dirty || self.sleeping_bvh_dirty || self.awake_bvh_dirty {
-            for i in 0..self.shapes.len() {
-                test(i as u32, ray.max_t);
-            }
-        } else {
+        {
             let origin_f64 = DVec2::new(f64::from(ray.origin.x), f64::from(ray.origin.y));
             let mut limit = f64::from(ray.max_t);
             for tree in [&self.static_bvh, &self.sleeping_bvh, &self.awake_bvh] {
                 let mut tree_limit = limit;
-                tree.cast_ray_slab(
+                tree.committed().cast_ray_slab(
                     origin_f64,
                     ray.dir,
                     limit,
@@ -142,7 +138,6 @@ impl World2d {
         if !aabb.min.is_finite() || !aabb.max.is_finite() {
             return;
         }
-        let dirty = self.static_bvh_dirty || self.sleeping_bvh_dirty || self.awake_bvh_dirty;
         let mut push_if_exact = |idx: u32| {
             let Some(srec) = self.shapes.get(idx as usize) else {
                 return;
@@ -154,14 +149,7 @@ impl World2d {
             if self.bodies.get(b_idx).is_some_and(|b| b.quarantined) {
                 return;
             }
-            let bounds = if dirty {
-                srec.shape.compute_aabb(compose_transform_2d(
-                    self.bodies[b_idx].transform,
-                    srec.local_transform,
-                ))
-            } else {
-                srec.aabb
-            };
+            let bounds = srec.aabb;
             if !bounds.intersects(aabb) {
                 return;
             }
@@ -169,24 +157,20 @@ impl World2d {
                 out.push(ShapeId::from_raw(idx, gen_val));
             }
         };
-        if dirty {
-            for i in 0..self.shapes.len() {
-                push_if_exact(i as u32)
-            }
-        } else {
-            self.static_bvh.query_aabb_with(
+        {
+            self.static_bvh.committed().query_aabb_with(
                 aabb,
                 filter.collision,
                 self.config.simd_mode,
                 &mut push_if_exact,
             );
-            self.sleeping_bvh.query_aabb_with(
+            self.sleeping_bvh.committed().query_aabb_with(
                 aabb,
                 filter.collision,
                 self.config.simd_mode,
                 &mut push_if_exact,
             );
-            self.awake_bvh.query_aabb_with(
+            self.awake_bvh.committed().query_aabb_with(
                 aabb,
                 filter.collision,
                 self.config.simd_mode,

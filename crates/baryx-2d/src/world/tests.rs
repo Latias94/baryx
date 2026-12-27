@@ -237,8 +237,8 @@ fn parked_contacts_and_dense_indices_survive_replay_and_slot_reuse() {
     let step = |w: &mut World2d| w.step_with_scheduler(1. / 60., &InlineScheduler).unwrap();
     step(&mut world);
     step(&mut world);
-    assert_eq!(world.sleeping_bvh.leaf_count(), 64);
-    assert_eq!(world.awake_bvh.leaf_count(), 1);
+    assert_eq!(world.sleeping_bvh.committed().leaf_count(), 64);
+    assert_eq!(world.awake_bvh.committed().leaf_count(), 1);
     assert_eq!(world.active, [awake.index as usize]);
     assert_eq!(world.graph.body_color_masks().len(), 1);
     assert_eq!(world.sleeping_contacts.len(), 63);
@@ -534,7 +534,7 @@ fn joint_graph_reuse_tracks_edits_and_restore() {
         w.step_default(1. / 60.).unwrap();
     }
     assert!(w.solver_scratch.reuse_joint_graph);
-    assert_eq!(w.awake_bvh.leaf_count(), 0);
+    assert_eq!(w.awake_bvh.committed().leaf_count(), 0);
     w.capture_snapshot(&mut snap);
     w.step_default(1. / 60.).unwrap();
     let expected = w.canonical_digest(DigestMode::ExactInternal).unwrap();
@@ -543,7 +543,7 @@ fn joint_graph_reuse_tracks_edits_and_restore() {
     assert!(!w.solver_scratch.reuse_joint_graph);
     w.replace_shape(fixture, circle()).unwrap();
     w.step_default(1. / 60.).unwrap();
-    assert_eq!(w.awake_bvh.leaf_count(), 1);
+    assert_eq!(w.awake_bvh.committed().leaf_count(), 1);
     assert_eq!(w.contacts.len(), 1);
     w.restore_snapshot(&snap).unwrap();
     w.step_default(1. / 60.).unwrap();
@@ -803,7 +803,7 @@ fn m4_p1_6_bounded_project_point_visits_sublinear_leaves_and_matches_bruteforce(
 
     let query = Vec2::new(20.8, 12.1);
     let mut leaf_visits = 0usize;
-    w.static_bvh.project_point_best_first(
+    w.static_bvh.committed().project_point_best_first(
         DVec2::new(f64::from(query.x), f64::from(query.y)),
         0.0,
         f64::INFINITY,

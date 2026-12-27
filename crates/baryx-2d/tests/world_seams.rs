@@ -63,7 +63,7 @@ macro_rules! query_suite {
         w.set_body_velocity(k, V::Y, 2.).unwrap();
         let body = w.create_body(BodyDesc2d::dynamic_at(V::X * 6.)).unwrap();
         w.attach_shape(body, ShapeDesc2d::new(ball())).unwrap();
-        assert!(w.query_view().is_err());
+        assert_eq!(w.query_view().unwrap().shape_owner(trigger), Some(k));
         w.sync_queries().unwrap();
         let view = w.query_view().unwrap();
         let epoch = view.epoch;

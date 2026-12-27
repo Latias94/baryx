@@ -385,6 +385,15 @@ fn diff_world_2d_core(
             )
         })
         .or_else(|| {
+            ["sleep_drift.com", "sleep_drift.axis"]
+                .into_iter()
+                .enumerate()
+                .find_map(|(i, name)| {
+                    let bits = |v: Vec2| f32_bits(v.x) | (f32_bits(v.y) << 32);
+                    check_bits_body(id, name, bits(ba.sleep_drift[i]), bits(bb.sleep_drift[i]))
+                })
+        })
+        .or_else(|| {
             check_bits_body(
                 id,
                 "island_root",

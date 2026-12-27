@@ -337,7 +337,6 @@ impl World2d {
         }
 
         let candidates = &mut scratch.candidates;
-        let dirty = self.static_bvh_dirty || self.sleeping_bvh_dirty || self.awake_bvh_dirty;
         let mut collect = |s_idx: u32| {
             let Some(srec) = self.shapes.get(s_idx as usize) else {
                 return;
@@ -350,12 +349,7 @@ impl World2d {
             if b.quarantined || b.disabled || (b.inv_mass <= 0.0 && !scratch.collect_damage) {
                 return;
             }
-            let bounds = if dirty {
-                srec.shape
-                    .compute_aabb(compose_transform_2d(b.transform, srec.local_transform))
-            } else {
-                srec.aabb
-            };
+            let bounds = srec.aabb;
             if !bounds.intersects(query_box) {
                 return;
             }
@@ -365,26 +359,22 @@ impl World2d {
             }
         };
 
-        if dirty {
-            for i in 0..self.shapes.len() {
-                collect(i as u32);
-            }
-        } else {
+        {
             if scratch.collect_damage {
-                self.static_bvh.query_aabb_with(
+                self.static_bvh.committed().query_aabb_with(
                     query_box,
                     filter.collision,
                     self.config.simd_mode,
                     &mut collect,
                 );
             }
-            self.sleeping_bvh.query_aabb_with(
+            self.sleeping_bvh.committed().query_aabb_with(
                 query_box,
                 filter.collision,
                 self.config.simd_mode,
                 &mut collect,
             );
-            self.awake_bvh.query_aabb_with(
+            self.awake_bvh.committed().query_aabb_with(
                 query_box,
                 filter.collision,
                 self.config.simd_mode,
@@ -596,17 +586,10 @@ impl World2d {
                     .cast(&s.shape, tf, rel_origin, max_t)
                     .is_some_and(|h| f64::from(h.t) < max_t_f64)
             };
-            if self.static_bvh_dirty {
-                for i in 0..self.shapes.len() {
-                    if test(i as u32) {
-                        return true;
-                    }
-                }
-                false
-            } else {
+            {
                 let mut hit = false;
                 let rel_pad = 8.0 * f64::from(f32::EPSILON);
-                self.static_bvh.cast_ray_slab(
+                self.static_bvh.committed().cast_ray_slab(
                     blast_local_f64,
                     dir,
                     max_t_f64,

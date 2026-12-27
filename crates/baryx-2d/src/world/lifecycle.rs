@@ -279,6 +279,8 @@ impl World2d {
             });
         }
         self.pending_lifecycle_events.sort_canonical();
+        self.stage_shape(id.index);
+        self.publish_edits();
         if kind == BodyType::Static {
             self.static_bvh_dirty = true
         } else if !body.awake && pure_sensor_edit {

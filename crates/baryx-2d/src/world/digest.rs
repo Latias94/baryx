@@ -83,6 +83,11 @@ impl World2d {
                 h.push_f32(b.angular_damping)?;
                 h.push_f32(b.gravity_scale)?;
                 h.push_f32(b.sleep_time)?;
+                if b.sleep_drift != [Vec2::ZERO; 2] {
+                    h.push_u32(u32::from_le_bytes(*b"SLP2"));
+                    h.push_vec2(b.sleep_drift[0])?;
+                    h.push_vec2(b.sleep_drift[1])?;
+                }
                 h.push_u32(b.island_root);
                 if b.sleep_next != u32::MAX {
                     h.push_u32(b.sleep_next);

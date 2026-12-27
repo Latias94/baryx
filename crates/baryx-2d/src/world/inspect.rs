@@ -53,6 +53,8 @@ pub struct WorldStats2d {
     pub sleeping_island_count: usize,
     /// Published 4-wide BVH internal nodes across static, sleeping, and awake trees.
     pub broadphase_node_count: usize,
+    /// Lifetime full static SAH builds, including the first nonempty publication.
+    pub static_bvh_rebuilds: u64,
 }
 
 const BODY_STATIC: u32 = 0x90a4aeff;
@@ -165,9 +167,10 @@ impl World2d {
                 s.contact_point_count += c.manifold.points().len();
             }
         }
-        s.broadphase_node_count = self.static_bvh.nodes().len()
-            + self.sleeping_bvh.nodes().len()
-            + self.awake_bvh.nodes().len();
+        s.static_bvh_rebuilds = self.static_bvh.rebuild_count();
+        s.broadphase_node_count = self.static_bvh.committed().nodes().len()
+            + self.sleeping_bvh.committed().nodes().len()
+            + self.awake_bvh.committed().nodes().len();
         s
     }
 
@@ -216,10 +219,10 @@ impl World2d {
             }
         }
     }
-    /// Visit the last published static, sleeping and awake BVH nodes. Sync after edits.
+    /// Visit the last published static, sleeping and awake BVH nodes.
     pub fn visit_bvh_nodes(&self, mut f: impl FnMut(&Bvh4Node2d)) {
         for t in [&self.static_bvh, &self.sleeping_bvh, &self.awake_bvh] {
-            for node in t.nodes() {
+            for node in t.committed().nodes() {
                 f(node);
             }
         }
