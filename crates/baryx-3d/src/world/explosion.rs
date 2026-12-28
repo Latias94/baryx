@@ -63,6 +63,8 @@ pub struct ExplosionScratch3d<P = Vec3> {
     collect_damage: bool,
     #[cfg(feature = "articulation")]
     links: Vec<(ArticulationLinkId, ShapeId, P, Vec3)>,
+    #[cfg(feature = "articulation")]
+    trial: Option<ArticulationTree>,
 }
 
 impl<P> ExplosionScratch3d<P> {
@@ -660,6 +662,14 @@ impl<P: WorldPos3> World3dCore<P> {
             result?;
         }
 
+        #[cfg(feature = "articulation")]
+        self.s.trees.validate_impulses(
+            &mut scratch.trial,
+            scratch
+                .links
+                .iter()
+                .map(|&(id, _, p, j)| (id, p, j, Vec3::ZERO)),
+        )?;
         // Apply deterministically in canonical BodyId order, waking sleeping bodies.
         let mut affected = 0usize;
         for &(body_id, lin_j, ang_j) in impulses.iter() {

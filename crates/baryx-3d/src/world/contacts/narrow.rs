@@ -150,7 +150,10 @@ impl NarrowBlock {
             let (a, b) = (s.by_index(x), s.by_index(y));
             let mut shift = [Vec3::ZERO; 2];
             for (side, surface, mover) in [(0, a, b), (1, b, a)] {
-                if matches!(surface.data().shape.baked(), Shape3d::TriMesh(_)) {
+                if matches!(
+                    surface.data().shape.baked(),
+                    Shape3d::TriMesh(_) | Shape3d::HeightField(_) | Shape3d::Voxels(_)
+                ) {
                     let slot = s.slot(surface.owner)?;
                     let relative = s.state(s.slot(mover.owner)?).lin_vel - s.state(slot).lin_vel;
                     let q = s.sim(slot).rotation * surface.data().local_transform.q;
@@ -333,6 +336,7 @@ impl NarrowBlock {
                     }
                 }
                 (m @ (Shape3d::HeightField(_) | Shape3d::Voxels(_)), other) => {
+                    self.has_mesh = true;
                     if let Some(patch) =
                         flat_grid(da, ta, other, tc, limit, true, mode, &mut self.mesh)
                     {
@@ -353,6 +357,7 @@ impl NarrowBlock {
                     }
                 }
                 (other, m @ (Shape3d::HeightField(_) | Shape3d::Voxels(_))) => {
+                    self.has_mesh = true;
                     if let Some(patch) =
                         flat_grid(dc, tc, other, ta, limit, false, mode, &mut self.mesh)
                     {
@@ -542,11 +547,14 @@ impl NarrowBlock {
                                 target.data().shape.baked(),
                                 Shape3d::HeightField(_)
                                     | Shape3d::Voxels(_)
+                                    | Shape3d::HalfSpace(_)
                                     | Shape3d::TriMesh(_)
                                     | Shape3d::ConvexHull(_)
                                     | Shape3d::Box(_)
                             )
                         {
+                            self.multi_seam_targets |= count > 1
+                                && matches!(target.data().shape.baked(), Shape3d::TriMesh(_));
                             match self.seam_target {
                                 None => self.seam_target = Some(target.id),
                                 Some(first) if first != target.id => {
@@ -986,9 +994,8 @@ pub(super) struct Seam {
     pub(super) tf: Transform3,
 }
 // Gather in the moving body's frame across all parallel blocks. A rim may
-// only be suppressed by a different compatible instance at the same plane.
-// Two-stage compact pass: group by mover, skip single-target movers in O(1),
-// and hoist mover AABB/radius computation once per multi-target mover.
+// be suppressed by a compatible neighboring surface, including a different
+// triangle of the same mesh at a non-indexed T-junction.
 pub(super) fn weld<P: WorldPos3>(
     s: &State<P>,
     blocks: &mut [NarrowBlock],
@@ -1005,8 +1012,7 @@ pub(super) fn weld<P: WorldPos3>(
     entries.sort_unstable_by_key(|&(mover, _, block, index, _)| (mover, block, index));
     let mut changed = false;
     for group in entries.chunk_by(|a, b| a.0 == b.0) {
-        let first_target = group[0].1;
-        if group.iter().all(|e| e.1 == first_target) {
+        if group.len() < 2 {
             continue;
         }
         let mover = group[0].0;
@@ -1082,8 +1088,7 @@ pub(super) fn weld<P: WorldPos3>(
         // index order, so `items` is already ordered by `(block, index, Reverse(point))`.
         for e in items.iter() {
             if items.iter().any(|f| {
-                f.target != e.target
-                    && f.material == e.material
+                f.material == e.material
                     && f.layer == e.layer
                     && welder.hides(
                         f.hit,
@@ -1134,4 +1139,39 @@ fn box_bits(h: Vec3, t: Transform3) -> [u32; 10] {
         h.x, h.y, h.z, t.p.x, t.p.y, t.p.z, t.q.x, t.q.y, t.q.z, t.q.w,
     ]
     .map(f32::to_bits)
+}
+
+#[test]
+fn grid_anchor_prediction() {
+    for shape in [
+        Shape3d::Voxels(
+            VoxelGrid3d::try_new([1; 3], Vec3::ONE, alloc::vec![1], None)
+                .unwrap()
+                .into(),
+        ),
+        Shape3d::HeightField(
+            HeightField3d::try_new(2, 2, Vec3::ONE, alloc::vec![0.;4], None, None)
+                .unwrap()
+                .into(),
+        ),
+    ] {
+        let mut w = World3d::new();
+        let a = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        let b = w.create_body(BodyDesc3d::dynamic_at(Vec3::Y)).unwrap();
+        let x = w.attach_shape(a, ShapeDesc3d::new(shape)).unwrap();
+        let y = w
+            .attach_shape(
+                b,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.).unwrap())),
+            )
+            .unwrap();
+        w.set_body_linear_velocity(b, Vec3::X).unwrap();
+        let mut block = NarrowBlock {
+            has_mesh: true,
+            ..Default::default()
+        };
+        block.hits.push((PairKey::new(x.index, y.index), 1));
+        block.predict_anchors(&w.s, 0.25).unwrap();
+        assert_eq!(block.prediction(0)[0], Vec3::X * 0.25);
+    }
 }

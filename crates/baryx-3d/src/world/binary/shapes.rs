@@ -456,3 +456,75 @@ pub(super) fn read_ref(
         i => table.get(i as usize).cloned().ok_or(BAD),
     }
 }
+
+pub(super) fn decode_shape_order<P: WorldPos3>(
+    r: &mut BinaryReader<'_>,
+    s: &mut State<P>,
+    mut first: Option<u32>,
+) -> Res {
+    let count = s.ids.shape.live_count();
+    let suffix = first.is_some() || r.remaining() != 0;
+    if suffix && r.remaining().checked_add(4 * usize::from(first.is_some())) != count.checked_mul(4)
+    {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    let mut seen = vec_reserve(if suffix { count } else { 0 })?;
+    if suffix {
+        seen.resize(count, false);
+    }
+    let mut live = 0;
+    let mut inverted = false;
+    let mut prev = 0;
+    for i in 0..s.shapes.len() {
+        let id = s.by_index(i as u32).id;
+        if id.is_null() {
+            continue;
+        }
+        if id.index as usize != i {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        live += 1;
+        let rank = if suffix {
+            let rank = match first.take() {
+                Some(x) => x,
+                None => r.u32()?,
+            };
+            if rank == 0
+                || rank as usize > count
+                || ::core::mem::replace(&mut seen[rank as usize - 1], true)
+            {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            inverted |= rank < prev;
+            prev = rank;
+            rank
+        } else {
+            live
+        };
+        s.sensors.attach(id, u64::from(rank));
+    }
+    if live as usize != count || u64::from(live) > s.ids.shape.epoch() || suffix != inverted {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    Ok(())
+}
+
+#[test]
+fn reject_noncanonical_shape_order() {
+    let mut w = World3d::new();
+    let id = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    for _ in 0..2 {
+        w.attach_shape(
+            id,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.).unwrap())),
+        )
+        .unwrap();
+    }
+    for pair in [[1u32, 2], [2, 2], [0, 1], [3, 1]] {
+        let bytes = pair.map(u32::to_le_bytes).concat();
+        assert_eq!(
+            decode_shape_order(&mut BinaryReader::new(&bytes), &mut w.s, None),
+            Err(PhysicsError::BinaryMalformed)
+        );
+    }
+}

@@ -1,8 +1,7 @@
 use super::*;
 
 impl<P: WorldPos3> World3dCore<P> {
-    // A disabled or static set is edited during slot reuse. The core checkpoint
-    // copies it into reusable buffers instead of cloning its Arc on every edit.
+    // Ordinary edits share cold storage with the checkpoint until a write.
     pub(super) fn shape_transaction<T>(&mut self, run: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
         let mut checkpoint = self.journal.take().unwrap_or_default();
         let result = self.try_core_transaction(&mut checkpoint, run);
@@ -151,8 +150,17 @@ impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn attach_instance(
         &mut self,
         owner: BodyId,
+        d: ShapeDesc3d,
+        standalone: bool,
+    ) -> Res<ShapeId> {
+        self.attach_fixture(owner, d, standalone, false)
+    }
+    pub(super) fn attach_fixture(
+        &mut self,
+        owner: BodyId,
         mut d: ShapeDesc3d,
         standalone: bool,
+        defer_mass: bool,
     ) -> Res<ShapeId> {
         let s = self.s.editable(owner)?;
         validate_shape(&mut d, s.body_type())?;
@@ -163,7 +171,7 @@ impl<P: WorldPos3> World3dCore<P> {
             return Err(PhysicsError::CapacityExceeded);
         }
         let bounds = self.validate_bounds(self.s.sim(s), &d)?;
-        let mass = (!d.is_sensor)
+        let mass = (!defer_mass && !d.is_sensor)
             .then(|| self.proposed_mass(s, s.body_type(), None, Some(&d)))
             .transpose()?;
         if standalone && s.set_index == SET_STATIC {
@@ -206,6 +214,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if mass.is_some() {
             self.clear_mass_override(owner);
         }
+        self.s.sensors.attach(id, self.s.ids.shape.epoch());
         self.s.sensors.register(id, d.is_sensor);
         let next = self.s.sim(s).head;
         *self.shape_mut(id)? = ShapeSlot3d {
@@ -716,6 +725,12 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         // Mutate terrain directly in place (true CoW; avoids cloning ShapeDesc3d beforehand).
         mutate(self.shape_mut(shape_id)?.desc.as_mut().ok_or(BAD)?)?;
+        if let Some(i) = self.s.passage.surfaces.iter().position(|x| x.0 == shape_id) {
+            self.s.passage.surfaces[i].3 = support_height(
+                &self.s.shape(shape_id)?.data().shape,
+                self.s.passage.surfaces[i].2,
+            );
+        }
         if slot.set_index != SET_DISABLED {
             if slot.set_index != SET_STATIC {
                 self.wake_body(owner)?;

@@ -163,6 +163,7 @@ fn cylinder_exterior_edge_keeps_witness_normal_next_to_seam() {
         BackFaceMode::CollideWithBackFaces,
         None,
         0.0,
+        None,
     );
     assert_eq!(m.normal, raw.normal);
     assert!(

@@ -319,3 +319,22 @@ fn standalone_and_mixed_planes_displace_no_water() {
     let mixed = w.query_buoyancy(b, &water()).unwrap();
     assert_eq!((mixed.submerged_volume, mixed.total_volume), (0.5, 1.));
 }
+
+#[test]
+fn heavy_seabed_stays_asleep() {
+    #[cfg(feature = "std")]
+    crate::measure();
+    let (mut w, id) = setup(cube(), 2000., -1., 0.);
+    let floor = w.create_body(BodyDesc3d::static_at(-Vec3::Y * 2.)).unwrap();
+    w.attach_shape(floor, solid(cube(), 1.)).unwrap();
+    let f = water();
+    for i in 0..360 {
+        let result = w.query_buoyancy(id, &f).unwrap();
+        w.apply_buoyancy_with_options(id, result, &f, 1. / 60., BuoyancyWakePolicy::Wake, 0.)
+            .unwrap();
+        w.step(1. / 60.).unwrap();
+        if i >= 200 {
+            assert_eq!(w.is_body_awake(id), Some(false));
+        }
+    }
+}

@@ -156,6 +156,7 @@ impl PointBvh {
         offset: f64,
         eps: f64,
         mut best: Option<(f64, usize)>,
+        used: &[bool],
         stack: &mut Vec<u32>,
     ) -> Option<(f64, usize)> {
         stack.clear();
@@ -183,7 +184,10 @@ impl PointBvh {
             for &(point, id) in &self.items[start..start + node.count as usize] {
                 let score = normal.dot(point) - offset;
                 let id = id as usize;
-                if score > eps && best.is_none_or(|(d, i)| score > d || (score == d && id < i)) {
+                if !used.get(id).copied().unwrap_or(false)
+                    && score > eps
+                    && best.is_none_or(|(d, i)| score > d || (score == d && id < i))
+                {
                     best = Some((score, id));
                 }
             }
@@ -314,7 +318,7 @@ impl TriBvh {
                     if d2 < best_d2
                         || (KEEP_TIES
                             && d2 == best_d2
-                            && best_pt.is_some_and(|b| compare_dvec3(&q, &b).is_lt()))
+                            && best_pt.is_none_or(|b| compare_dvec3(&q, &b).is_lt()))
                     {
                         best_d2 = d2;
                         best_pt = Some(q);
@@ -344,6 +348,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn zero_distance_projection() {
+        let bvh = TriBvh::from_triangles(alloc::vec![[DVec3::ZERO, DVec3::X, DVec3::Y]]);
+        assert_eq!(
+            bvh.closest_point(DVec3::ZERO, 0., &mut Vec::new()),
+            Some(DVec3::ZERO)
+        );
+    }
+    #[test]
+    fn voxel_eye_skips_consumed_tie() {
+        let pts = [DVec3::X, DVec3::X + DVec3::Y, DVec3::Z, DVec3::ZERO];
+        let bvh = PointBvh::from_points(&pts);
+        let used = [true, false, false, false];
+        let (_, eye) = bvh
+            .farthest_above_plane(DVec3::X, 0., 0., None, &used, &mut Vec::new())
+            .unwrap();
+        assert!(!used[eye]);
+        let pts: Vec<_> = (0..27)
+            .map(|i| DVec3::new((i % 3) as f64, ((i / 3) % 3) as f64, (i / 9) as f64))
+            .collect();
+        let hull =
+            crate::quickhull::build(&pts, pts.len(), 1e-10, crate::quickhull::HullPolicy::Voxel)
+                .unwrap();
+        assert!(
+            hull.faces
+                .iter()
+                .all(|f| pts.iter().all(|&p| f.normal.dot(p) - f.offset <= 1e-10))
+        );
+    }
+    #[test]
     fn farthest_plane_query_resolves_ties_across_leaves() {
         let normal = -DVec3::Y;
         let points: Vec<_> = (0..24)
@@ -352,11 +385,11 @@ mod tests {
         let bvh = PointBvh::from_points(&points);
         let mut stack = Vec::new();
         assert_eq!(
-            bvh.farthest_above_plane(normal, 1.0, 0.5, Some((2.0, 22)), &mut stack),
+            bvh.farthest_above_plane(normal, 1.0, 0.5, Some((2.0, 22)), &[], &mut stack),
             Some((2.0, 0))
         );
         assert_eq!(
-            bvh.farthest_above_plane(normal, 1.0, 2.0, None, &mut stack),
+            bvh.farthest_above_plane(normal, 1.0, 2.0, None, &[], &mut stack),
             None
         );
     }

@@ -891,3 +891,249 @@ fn debug_draw_bvh_skips_empty_subtrees_after_all_dynamic_bodies_sleep() {
     assert!(sink.lines > 0);
     assert_eq!(sink.nonfinite, 0);
 }
+
+#[test]
+fn batch_preserves_sibling_sleep() {
+    for rev in [false, true] {
+        let mut w = World3d::new();
+        w.step(DT).unwrap();
+        let mut d = BodyDesc3d::dynamic_at(Y);
+        d.start_asleep = true;
+        let sh = [cube()];
+        let mut items = [d, BodyDesc3d::static_at(O)].map(|body| BodyBatchItem3d {
+            body,
+            shapes: &sh,
+            enabled: true,
+        });
+        if rev {
+            items.reverse();
+        }
+        let mut ids = Vec::new();
+        w.create_bodies_batch(&items, &mut ids).unwrap();
+        assert_eq!(w.is_body_awake(ids[rev as usize]), Some(false));
+    }
+}
+#[test]
+fn static_sensor_edits_preserve_sleep() {
+    for detach in [false, true] {
+        let mut w = World3d::new();
+        let b = w.create_body(BodyDesc3d::static_at(O)).unwrap();
+        let mut d = cube();
+        d.is_sensor = true;
+        let sh = w.attach_shape(b, d).unwrap();
+        let visitor = parked(&mut w, O);
+        w.step(DT).unwrap();
+        if detach {
+            w.detach_shape(sh).unwrap();
+        } else {
+            w.set_shape_filter(sh, CollisionFilter::new(2, 0)).unwrap();
+        }
+        assert_eq!(w.is_body_awake(visitor), Some(false));
+    }
+}
+#[test]
+fn discrete_one_way_landing() {
+    for gap in [0.025, 0.045, 0.06, 0.12, 0.2, 0.3] {
+        let mut w = World3d::new();
+        let mut cfg = *w.config();
+        cfg.speculative_distance = 0.01;
+        w.set_config(cfg).unwrap();
+        let (_, sh) = add(&mut w, BodyDesc3d::static_at(O));
+        w.set_one_way_surface(sh, Some(OneWaySurface3d { normal: Y }))
+            .unwrap();
+        let mut d = BodyDesc3d::dynamic_at(Y * (1. + gap));
+        d.linear_velocity = -Y * 5.;
+        let b = w.create_body(d).unwrap();
+        w.attach_shape(
+            b,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+        for _ in 0..30 {
+            w.step(DT).unwrap();
+        }
+        assert!(w.body_transform(b).unwrap().p.y > 0.96, "{gap}");
+    }
+}
+#[test]
+fn vertical_drop_on_split_mesh() {
+    let mut w = World3d::new();
+    let mesh = TriMesh3d::try_new(
+        vec![-X - Z, Z - X, X + Z, X - Z],
+        vec![[0, 1, 2], [0, 2, 3]],
+    )
+    .unwrap();
+    let a = w.create_body(BodyDesc3d::static_at(O)).unwrap();
+    w.attach_shape(a, ShapeDesc3d::new(Shape3d::TriMesh(mesh.into())))
+        .unwrap();
+    let mut d = BodyDesc3d::dynamic_at(Y * 0.495 + X * 0.08);
+    d.linear_velocity = -Y * 5.;
+    d.enhanced_internal_edge_removal = true;
+    let b = w.create_body(d).unwrap();
+    w.attach_shape(
+        b,
+        ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+    )
+    .unwrap();
+    w.step(DT).unwrap();
+    let v = w.body_velocity(b).unwrap().0;
+    assert_eq!((v.x, v.z), (0., 0.));
+}
+
+#[test]
+fn hook_sensor_uses_edited_gap() {
+    let mut w = World3d::new();
+    add(&mut w, BodyDesc3d::static_at(O));
+    add(&mut w, BodyDesc3d::dynamic_at(Y * 0.98));
+    let hook = Hook(|c| {
+        c.mode = ContactResponseMode::Sensor;
+        c.separation = 0.1;
+    });
+    w.step_with_hooks(DT, &hook).unwrap();
+    assert!(w.events().sensors.is_empty());
+}
+
+#[test]
+fn bullet_glides_to_real_wall() {
+    for enhanced in [false, true] {
+        let mut w = World3d::new();
+        w.set_gravity(O).unwrap();
+        for p in [-X * 0.5, X * 0.5, X * 1.5 + Y] {
+            let b = w.create_body(BodyDesc3d::static_at(p)).unwrap();
+            let mut d = cube();
+            d.friction = 0.;
+            w.attach_shape(b, d).unwrap();
+        }
+        let mut d = BodyDesc3d::dynamic_at(Vec3::new(-0.7, 0.99, 0.));
+        d.is_bullet = true;
+        d.enhanced_internal_edge_removal = enhanced;
+        d.linear_velocity = X * 60.;
+        let b = w.create_body(d).unwrap();
+        let mut ball = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+        ball.friction = 0.;
+        w.attach_shape(b, ball).unwrap();
+        w.step(DT).unwrap();
+        assert!(
+            w.body_velocity(b).unwrap().0.x > 59.9,
+            "{:?}",
+            w.body_velocity(b)
+        );
+        w.step(DT).unwrap();
+        assert!(w.body_transform(b).unwrap().p.x <= 0.501);
+    }
+}
+
+#[test]
+fn discrete_crossing_uses_previous_support() {
+    let mut w = World3d::new();
+    let (_, sh) = add(&mut w, BodyDesc3d::static_at(O));
+    w.set_one_way_surface(sh, Some(OneWaySurface3d { normal: Y }))
+        .unwrap();
+    let mut d = BodyDesc3d::dynamic_at(Y * 1.04);
+    d.linear_velocity = -Y * 5.;
+    let b = w.create_body(d).unwrap();
+    w.attach_shape(
+        b,
+        ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+    )
+    .unwrap();
+    w.sync_body_transform(b, Y * (1.04 - 5. * DT), Quat::IDENTITY, false)
+        .unwrap();
+    w.step(DT).unwrap();
+    assert!(w.body_velocity(b).unwrap().0.y > -1.);
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn edited_plane_far_origin() {
+    fn solve(y: f64) -> Vec3 {
+        let mut w = World3dF64::new();
+        let a = w.create_body(BodyDesc3d::static_at(DVec3::Y * y)).unwrap();
+        let h = HalfSpace3d::try_new(Y, -y as f32).unwrap();
+        w.attach_shape(a, ShapeDesc3d::new(Shape3d::HalfSpace(h)))
+            .unwrap();
+        let b = w
+            .create_body(BodyDesc3d::dynamic_at(DVec3::Y * 0.49))
+            .unwrap();
+        w.attach_shape(
+            b,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+        w.set_body_linear_velocity(b, -Y).unwrap();
+        w.step_with_hooks(DT, &Hook(|c| c.separation = 0.01))
+            .unwrap();
+        w.body_velocity(b).unwrap().0
+    }
+    assert_eq!(solve(0.), solve(1_048_576.));
+    assert_eq!(solve(0.), solve(1_073_741_824.));
+}
+
+#[test]
+fn glide_across_t_junction_and_chunks() {
+    for kind in 0..5 {
+        let mut w = World3d::new();
+        let mut ground = |p, shape| {
+            let id = w.create_body(BodyDesc3d::static_at(p)).unwrap();
+            let mut d = ShapeDesc3d::new(shape);
+            d.friction = 0.;
+            w.attach_shape(id, d).unwrap();
+        };
+        let grid = || {
+            Shape3d::Voxels(
+                VoxelGrid3d::try_new([1; 3], Vec3::new(2., 1., 2.), vec![1], None)
+                    .unwrap()
+                    .into(),
+            )
+        };
+        if kind <= 1 {
+            let mut vertices = vec![-X * 2. - Z, -X * 2. + Z, Z, -Z];
+            let mut indices = vec![[0, 1, 2], [0, 2, 3]];
+            if kind == 0 {
+                vertices.extend([O, X * 2. - Z, X * 2. + Z]);
+                indices.extend([[3, 4, 5], [4, 2, 6], [4, 6, 5]]);
+            }
+            ground(
+                O,
+                Shape3d::TriMesh(TriMesh3d::try_new(vertices, indices).unwrap().into()),
+            );
+        } else if kind == 2 {
+            ground(
+                -X * 2. - Z,
+                Shape3d::HeightField(
+                    HeightField3d::try_new(2, 2, Vec3::new(2., 1., 2.), vec![0.; 4], None, None)
+                        .unwrap()
+                        .into(),
+                ),
+            );
+        } else if kind == 3 {
+            ground(O, Shape3d::HalfSpace(HalfSpace3d::try_new(Y, 0.).unwrap()));
+        } else {
+            ground(-X * 2. - Y - Z, grid());
+        }
+        if kind == 4 {
+            ground(-Y - Z, grid());
+        } else if kind != 0 {
+            ground(
+                X - Y * 0.5,
+                Shape3d::Box(Box3d::try_new(Vec3::new(1., 0.5, 1.)).unwrap()),
+            );
+        }
+        let mut d = BodyDesc3d::dynamic_at(-X * 0.65 + Y * 0.495 + Z * 0.01);
+        d.linear_velocity = X * 3.;
+        d.enhanced_internal_edge_removal = true;
+        let body = w.create_body(d).unwrap();
+        let mut sh = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+        sh.friction = 0.;
+        w.attach_shape(body, sh).unwrap();
+        for _ in 0..26 {
+            w.step(DT).unwrap();
+            let v = w.body_velocity(body).unwrap().0;
+            assert!(
+                (v.x - 3.).abs() < 0.001 && v.z.abs() < 0.001,
+                "{kind}: {v:?}"
+            );
+        }
+        assert!(w.body_transform(body).unwrap().p.y > 0.48);
+    }
+}

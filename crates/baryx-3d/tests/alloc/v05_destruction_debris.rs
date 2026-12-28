@@ -479,3 +479,79 @@ fn pool_parks_low_priority_slots_and_rejects_failed_activations() {
     );
     assert!(pool.body(new).is_some());
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn debris_offset_velocity() {
+    crate::measure();
+    let mut w = World3d::new();
+    let sh = cube(Vec3::X);
+    let mut pool = DebrisPool3d::prewarm(&mut w, 1, Vec3::ZERO, &sh, CollisionFilter::ALL).unwrap();
+    let mut d = BodyDesc3d::dynamic_at(Vec3::ZERO);
+    d.angular_velocity = Vec3::Z;
+    let (h, _) = pool.spawn(&mut w, 1, d, sh).unwrap();
+    assert_eq!(w.body_velocity(pool.body(h).unwrap()).unwrap().0, Vec3::Y);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn debris_static_world_allocation_bound() {
+    crate::measure();
+    let mut w = World3d::new();
+    for _ in 0..2048 {
+        w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    }
+    let sh = cube(Vec3::ZERO);
+    let mut pool = DebrisPool3d::prewarm(&mut w, 2, Vec3::ZERO, &sh, CollisionFilter::ALL).unwrap();
+    assert_steady(|| {
+        pool.spawn(&mut w, 0, BodyDesc3d::dynamic_at(Vec3::ZERO), sh.clone())
+            .unwrap();
+    });
+}
+#[cfg(feature = "std")]
+#[test]
+fn reserved_sensor_sleep_step_allocations() {
+    crate::measure();
+    let mut w = World3d::new();
+    w.set_gravity(Vec3::ZERO).unwrap();
+    let mut sensor = cube(Vec3::ZERO);
+    sensor.is_sensor = true;
+    let a = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    w.attach_shape(a, sensor.clone()).unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        let b = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+        for _ in 0..2 {
+            w.attach_shape(b, sensor.clone()).unwrap();
+        }
+        ids.push(b);
+    }
+    w.reserve_rollback_capacity(8, 16, 36, 4).unwrap();
+    assert_steady(|| {
+        for &id in &ids {
+            w.set_body_sleeping(id, true).unwrap();
+        }
+        w.step(1. / 60.).unwrap();
+        for &id in &ids {
+            w.wake_body(id).unwrap();
+        }
+        w.step(1. / 60.).unwrap();
+    });
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn recycled_order_logged_step_allocations() {
+    crate::measure();
+    let mut w = World3d::new();
+    let mut cfg = *w.config();
+    cfg.enable_determinism_log = true;
+    w.set_config(cfg).unwrap();
+    let id = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    let tmp = w.attach_shape(id, cube(Vec3::ZERO)).unwrap();
+    w.attach_shape(id, cube(Vec3::X)).unwrap();
+    w.detach_shape(tmp).unwrap();
+    w.attach_shape(id, cube(Vec3::ZERO)).unwrap();
+    w.reserve_rollback_capacity(4, 4, 8, 2).unwrap();
+    assert_steady(|| w.step(1. / 60.).unwrap());
+}

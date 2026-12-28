@@ -64,6 +64,7 @@ impl ContactWelder {
         q: Quat,
     ) -> Option<Vec3> {
         match shape.baked() {
+            Shape3d::HalfSpace(h) => Some(q.rotate(h.normal)),
             Shape3d::Box(_) => Some(Self::box_normal(contact_normal, q)),
             Shape3d::ConvexHull(hull) => Some(Self::hull_surface_normal(hull, contact_normal, q)),
             Shape3d::TriMesh(mesh) => Some(oriented(
@@ -115,6 +116,18 @@ impl ContactWelder {
                 .planes()
                 .iter()
                 .all(|plane| plane.separation(local) <= PLANE_TOLERANCE + h.radius()),
+            Shape3d::HalfSpace(h) => (h.normal.dot(local) - h.offset).abs() <= PLANE_TOLERANCE,
+            Shape3d::TriMesh(_) | Shape3d::HeightField(_) | Shape3d::Voxels(_) => {
+                geom::project_point_bounded_3d(
+                    shape,
+                    Transform3::IDENTITY,
+                    local,
+                    PLANE_TOLERANCE,
+                    SimdMode::Scalar4,
+                )
+                .distance
+                    <= PLANE_TOLERANCE
+            }
             _ => false,
         }
     }
@@ -126,7 +139,9 @@ impl ContactWelder {
         edge_shape: (&Shape3d, Transform3),
     ) -> bool {
         if !Self::is_face(&face)
-            || face.target_id == edge.target_id
+            || (face.target_id == edge.target_id
+                && (face.subshape == edge.subshape
+                    || !matches!(edge_shape.0.baked(), Shape3d::TriMesh(_))))
             || face.fraction > edge.fraction
             || matches!(
                 face.status,
@@ -141,13 +156,22 @@ impl ContactWelder {
         if alignment >= FACE_ALIGN_COS || alignment < -0.0001 {
             return false;
         }
-        // Triangle cones, including saddle ridges, have already been classified by geometry.
+        // At a shallow concave transition the new face tilts toward the
+        // support. Only discard a rim steeper than that face, never the slope.
+        let slope = edge.surface_normal.dot(n);
         if matches!(
             edge_shape.0.baked(),
             Shape3d::TriMesh(_) | Shape3d::HeightField(_)
-        ) && edge.surface_normal.dot(n) < FACE_ALIGN_COS
+        ) && slope < FACE_ALIGN_COS
         {
-            return false;
+            let delta = edge.witness_target - face.witness_target;
+            if slope < 0.965
+                || alignment >= slope
+                || edge.surface_normal.dot(delta) >= -PLANE_TOLERANCE
+                || edge.contact_normal.dot(edge.surface_normal) <= alignment
+            {
+                return false;
+            }
         }
         if !Self::is_face(&edge)
             && InternalEdgeRemovingCollector3d::hides(face, edge, self.radius, true)
@@ -156,12 +180,22 @@ impl ContactWelder {
         }
         if !matches!(
             edge_shape.0.baked(),
-            Shape3d::Box(_) | Shape3d::ConvexHull(_)
+            Shape3d::Box(_) | Shape3d::ConvexHull(_) | Shape3d::Voxels(_)
         ) {
             return false;
         }
         let (shape, tf) = edge_shape;
-        let support = support_height(shape, tf.q.inv_rotate(n));
+        let local = tf.q.inv_rotate(n);
+        let support = if let Shape3d::Voxels(g) = shape.baked() {
+            let Some((x, y, z, _, _)) = g.decode_subshape_id(edge.subshape) else {
+                return false;
+            };
+            let cell = Vec3::new(x as f32, y as f32, z as f32);
+            local.dot(product(cell + Vec3::splat(0.5), g.voxel_size()))
+                + local.abs().dot(g.voxel_size()) * 0.5
+        } else {
+            support_height(shape, local)
+        };
         if (n.dot(tf.p - face.witness_target) + support).abs() > PLANE_TOLERANCE {
             return false;
         }
@@ -173,5 +207,142 @@ impl ContactWelder {
             && (tangent - drift).length_squared() <= self.radius * self.radius
             && tangent.dot(edge.contact_normal) <= PLANE_TOLERANCE
             && Self::covers(face_shape.0, face_shape.1, edge.witness_target - n * depth)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn hit(id: u64, sub: u32, p: Vec3, n: Vec3, surface: Vec3) -> ShapeCastHit3d {
+        let mut m = Manifold3d {
+            point_count: 1,
+            normal: -n,
+            ..Default::default()
+        };
+        m.points[0].local_anchor_b = p;
+        let mut h =
+            ShapeCastHit3d::from_manifold(&m, 0, Transform3::IDENTITY, Transform3::IDENTITY, sub)
+                .unwrap();
+        h.target_id = id;
+        h.surface_normal = surface;
+        h
+    }
+    fn mesh() -> Shape3d {
+        Shape3d::TriMesh(
+            TriMesh3d::try_new(
+                alloc::vec![Vec3::ZERO, Vec3::Z, Vec3::X, Vec3::X + Vec3::Z],
+                alloc::vec![[0, 1, 2], [1, 3, 2]],
+            )
+            .unwrap()
+            .into(),
+        )
+    }
+    fn welded(face: &Shape3d, edge: &Shape3d, same: bool, n: Vec3, surface: Vec3) -> bool {
+        let p = Vec3::Z * 0.5 + Vec3::X;
+        let h = hit(1, 0, p - Vec3::X * 0.1, Vec3::Y, Vec3::Y);
+        let e = hit(
+            if same { 1 } else { 2 },
+            1,
+            p,
+            n.normalize_or_zero(),
+            surface,
+        );
+        ContactWelder {
+            radius: 0.5,
+            movement: Some(Vec3::X),
+        }
+        .hides(
+            h,
+            e,
+            (face, Transform3::IDENTITY),
+            (
+                edge,
+                Transform3 {
+                    p: Vec3::new(1.5, -0.5, 0.5),
+                    q: Quat::IDENTITY,
+                },
+            ),
+        )
+    }
+    #[test]
+    fn same_mesh_t_junction() {
+        let m = mesh();
+        assert!(welded(&m, &m, true, Vec3::Y - Vec3::X, Vec3::Y));
+        assert!(!welded(&m, &m, true, -Vec3::X, -Vec3::X));
+    }
+    #[test]
+    fn mixed_flush_faces() {
+        let b = Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap());
+        for s in [
+            mesh(),
+            Shape3d::HeightField(
+                HeightField3d::try_new(2, 2, Vec3::ONE, alloc::vec![0.;4], None, None)
+                    .unwrap()
+                    .into(),
+            ),
+            Shape3d::HalfSpace(HalfSpace3d::try_new(Vec3::Y, 0.).unwrap()),
+        ] {
+            assert!(welded(&s, &b, false, -Vec3::X, -Vec3::X));
+        }
+    }
+    #[test]
+    fn voxel_chunk_side() {
+        let grid = VoxelGrid3d::try_new([1; 3], Vec3::ONE, alloc::vec![1], None).unwrap();
+        let s = Shape3d::Voxels(grid.into());
+        let mut f = hit(1, 0, Vec3::new(0.9, 1., 0.5), Vec3::Y, Vec3::Y);
+        f.separation = -0.01;
+        let e = hit(2, 0, Vec3::new(1., 1., 0.5), -Vec3::X, -Vec3::X);
+        assert!(
+            ContactWelder {
+                radius: 0.5,
+                movement: Some(Vec3::X)
+            }
+            .hides(
+                f,
+                e,
+                (&s, Transform3::IDENTITY),
+                (
+                    &s,
+                    Transform3 {
+                        p: Vec3::X,
+                        q: Quat::IDENTITY
+                    }
+                )
+            )
+        );
+    }
+    #[test]
+    fn uphill_ramp_rejects_backward_rim() {
+        let m = mesh();
+        for slope in [
+            mesh(),
+            Shape3d::HeightField(
+                HeightField3d::try_new(
+                    2,
+                    2,
+                    Vec3::ONE,
+                    alloc::vec![0., 0.268, 0., 0.268],
+                    None,
+                    None,
+                )
+                .unwrap()
+                .into(),
+            ),
+        ] {
+            assert!(welded(
+                &m,
+                &slope,
+                false,
+                Vec3::Y - Vec3::X,
+                Vec3::new(-0.258819, 0.965926, 0.)
+            ));
+            assert!(!welded(
+                &m,
+                &slope,
+                false,
+                Vec3::Y - Vec3::X,
+                Vec3::new(0.258819, 0.965926, 0.)
+            ));
+        }
     }
 }

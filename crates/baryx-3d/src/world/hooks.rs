@@ -183,6 +183,7 @@ pub struct SolverContact3d {
     pub positions: [DVec3; 4],
     /// Editable signed gaps, in metres. Negative denotes penetration.
     pub separations: [f32; 4],
+    from_manifold: bool,
     normal_edited: bool,
     gap_edits: u8,
     /// Deepest signed gap. Changing it shifts all unedited point gaps.
@@ -297,6 +298,7 @@ impl SolverContact3d {
             bodies,
             positions: [DVec3::ZERO; 4],
             separations: [separation; 4],
+            from_manifold: false,
             normal_edited: false,
             gap_edits: 0,
             #[cfg(feature = "articulation")]
@@ -320,9 +322,11 @@ impl SolverContact3d {
         })
     }
     pub(super) fn geometry(&mut self, m: &Manifold3d, origin: DVec3) {
+        self.from_manifold = true;
         self.point_count = m.point_count;
-        self.subshapes = m.points.map(|p| [p.subshape_a, p.subshape_b]);
+        self.subshapes = [[0; 2]; 4];
         for (i, p) in m.points().iter().enumerate() {
+            self.subshapes[i] = [p.subshape_a, p.subshape_b];
             self.positions[i] = origin.offset(p.point);
             self.separations[i] = p.separation;
         }
@@ -529,6 +533,33 @@ impl Passage {
         self.active
             .binary_search_by_key(&(id, b), |x| (x.0, x.1))
             .is_ok()
+    }
+    pub(super) fn behind_at_start<P: WorldPos3>(
+        &self,
+        s: &State<P>,
+        surface: &ShapeSlot3d,
+        other: &ShapeSlot3d,
+    ) -> Res<bool> {
+        let previous = |id| -> Res<_> {
+            let mut b = *s.sim(s.slot(id)?);
+            if let Ok(i) = s.pending_moves.binary_search_by_key(&id, |m| m.body_id) {
+                let m = &s.pending_moves[i];
+                if !m.teleported {
+                    b.position = m.prev_pose.p;
+                    b.rotation = m.prev_pose.q;
+                }
+            }
+            Ok(b)
+        };
+        let a = previous(surface.owner)?;
+        let b = previous(other.owner)?;
+        Ok(self.behind(
+            surface.id,
+            pose(&a, b.position, surface.data()),
+            &other.data().shape,
+            pose(&b, b.position, other.data()),
+            s.config.linear_slop,
+        ))
     }
     pub fn behind(
         &self,
@@ -902,6 +933,15 @@ impl HookCache {
                         cached.separations[i] = flush_subnormal_f32(edit.separations[i]);
                     }
                 }
+                // A swept witness never inherits a discrete patch's point mask,
+                // even if both happen to have one point and identical subshape IDs.
+                if cached.from_manifold != edit.from_manifold
+                    || cached.point_count != edit.point_count
+                    || cached.subshapes != edit.subshapes
+                {
+                    cached.disabled_points = 0;
+                }
+                cached.subshapes = edit.subshapes;
                 cached.positions = edit.positions;
                 cached.point_count = edit.point_count;
                 Ok(cached)
@@ -968,7 +1008,8 @@ pub(super) fn modify<P: WorldPos3>(
                         &other.data().shape,
                         pose(mover, p, other.data()),
                         s.config.linear_slop,
-                    ) {
+                    ) && s.passage.behind_at_start(s, surface, other)?
+                    {
                         latch = Some((surface.id, other.owner, other.id));
                         break;
                     }
@@ -1010,14 +1051,49 @@ pub(super) fn modify<P: WorldPos3>(
                     let ta = pose(ba, ba.position, a.data());
                     let tb = pose(bb, ba.position, b.data());
                     patch.normal = edit.normal;
-                    // Solver kernels derive gaps from local witnesses. Rebuild them symmetrically.
-                    for (i, p) in patch.points_mut().iter_mut().enumerate() {
-                        if edit.normal_edited || edit.gap_edits & (1 << i) != 0 {
+                    // A plane's local origin can be arbitrarily far from the finite COM.
+                    // Bake the edited gap into the finite anchor so the solver can
+                    // keep its ordinary COM-relative plane path.
+                    let plane = match (a.data().shape.baked(), b.data().shape.baked()) {
+                        (Shape3d::HalfSpace(_), _) => Some((true, ba, a.data(), bb, b.data())),
+                        (_, Shape3d::HalfSpace(_)) => Some((false, bb, b.data(), ba, a.data())),
+                        _ => None,
+                    };
+                    if let Some((first, ground, surface, body, desc)) = plane {
+                        let origin = body.com().to_dvec3();
+                        let Some(Shape3d::HalfSpace(h)) = planes::relative(ground, surface, origin)
+                        else {
+                            return Err(BAD);
+                        };
+                        let tf = query::relative_instance(body, desc, origin);
+                        let outward = if first { edit.normal } else { -edit.normal };
+                        for (i, p) in patch.points_mut().iter_mut().enumerate() {
+                            let anchor = if first {
+                                &mut p.local_anchor_b
+                            } else {
+                                &mut p.local_anchor_a
+                            };
+                            let arm = tf.p + tf.q.rotate(*anchor);
                             p.separation = edit.separations[i];
-                            let half = edit.normal * (p.separation * 0.5);
-                            p.local_anchor_a = ta.q.inv_rotate(p.point - ta.p - half);
-                            p.local_anchor_b = tb.q.inv_rotate(p.point - tb.p + half);
-                            finite(p.local_anchor_a.is_finite() && p.local_anchor_b.is_finite())?;
+                            *anchor += tf
+                                .q
+                                .inv_rotate(outward * (p.separation + h.offset - arm.dot(outward)));
+                            finite(anchor.is_finite())?;
+                        }
+                        edit.normal_edited = false;
+                        edit.gap_edits = 0;
+                    } else {
+                        // Solver kernels derive gaps from local witnesses. Rebuild them symmetrically.
+                        for (i, p) in patch.points_mut().iter_mut().enumerate() {
+                            if edit.normal_edited || edit.gap_edits & (1 << i) != 0 {
+                                p.separation = edit.separations[i];
+                                let half = edit.normal * (p.separation * 0.5);
+                                p.local_anchor_a = ta.q.inv_rotate(p.point - ta.p - half);
+                                p.local_anchor_b = tb.q.inv_rotate(p.point - tb.p + half);
+                                finite(
+                                    p.local_anchor_a.is_finite() && p.local_anchor_b.is_finite(),
+                                )?;
+                            }
                         }
                     }
                 }
@@ -1026,7 +1102,7 @@ pub(super) fn modify<P: WorldPos3>(
                 patches[write] = patch;
                 overrides.push(edit);
                 write += 1;
-            } else if gap <= 0.
+            } else if edit.separation <= 0.
                 && let Some(event) = edit.sensor_event()
             {
                 overlap = Some(event);
@@ -1049,4 +1125,101 @@ pub(super) fn modify<P: WorldPos3>(
     patches.truncate(write);
     hits.truncate(pairs);
     Ok(())
+}
+
+#[test]
+fn cached_mask_and_subshapes_are_patch_local() {
+    struct Disable;
+    impl PhysicsHooks3d for Disable {
+        fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+            c.disabled_points = 1;
+        }
+    }
+    let mut w = World3d::new();
+    let [a, b] = [Vec3::ZERO, Vec3::Y].map(|p| {
+        let id = w.create_body(BodyDesc3d::dynamic_at(p)).unwrap();
+        w.attach_shape(
+            id,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.).unwrap())),
+        )
+        .unwrap()
+    });
+    let mut cache = HookCache::default();
+    let mut c = SolverContact3d::from_slots(
+        w.s.shape(a).unwrap(),
+        w.s.shape(b).unwrap(),
+        Vec3::Y,
+        0.,
+        [0; 2],
+        &[],
+        w.combiners,
+    )
+    .unwrap();
+    let sweep = c;
+    c.point_count = 2;
+    c.subshapes[1] = [7, 8];
+    cache.apply(&Disable, c, 0, 0).unwrap();
+    let mut m = Manifold3d {
+        point_count: 1,
+        ..Default::default()
+    };
+    m.points[1].subshape_a = 123;
+    c.geometry(&m, DVec3::ZERO);
+    let out = cache.apply(&Disable, c, 0, 0).unwrap();
+    assert!(out.solves());
+    assert_eq!(out.subshapes[1], [0, 0]);
+    cache.clear();
+    assert!(!cache.apply(&Disable, c, 0, 0).unwrap().solves());
+    assert!(cache.apply(&Disable, sweep, 0, 0).unwrap().solves());
+}
+#[test]
+fn terrain_floor_follows_edits() {
+    for voxels in [false, true] {
+        let mut w = World3d::new();
+        let b = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        let shape = if voxels {
+            Shape3d::Voxels(
+                VoxelGrid3d::try_new([1, 2, 1], Vec3::ONE, alloc::vec![1], None)
+                    .unwrap()
+                    .into(),
+            )
+        } else {
+            Shape3d::HeightField(
+                HeightField3d::try_new(2, 2, Vec3::ONE, alloc::vec![0.;4], None, None)
+                    .unwrap()
+                    .into(),
+            )
+        };
+        let sh = w.attach_shape(b, ShapeDesc3d::new(shape)).unwrap();
+        w.set_one_way_surface(sh, Some(OneWaySurface3d { normal: Vec3::Y }))
+            .unwrap();
+        if voxels {
+            w.modify_voxel_cells(sh, &[([0, 1, 0], true)]).unwrap();
+        } else {
+            w.modify_heightfield_samples(sh, 0, 0, 2, 2, &[2.; 4])
+                .unwrap();
+        }
+        assert_eq!(w.s.passage.surfaces[0].3, 2.);
+        let mut bytes = Vec::new();
+        w.encode_binary_state(&mut bytes).unwrap();
+        let mut other = World3d::new();
+        other.decode_binary_state(&bytes).unwrap();
+        assert_eq!(other.s.passage.surfaces, w.s.passage.surfaces);
+        let mut back = Vec::new();
+        other.encode_binary_state(&mut back).unwrap();
+        assert_eq!(back, bytes);
+        if voxels {
+            w.modify_voxel_cells(sh, &[([0, 1, 0], false)]).unwrap();
+        } else {
+            w.modify_heightfield_samples(sh, 0, 0, 2, 2, &[1.; 4])
+                .unwrap();
+        }
+        assert_eq!(w.s.passage.surfaces[0].3, 1.);
+        bytes.clear();
+        w.encode_binary_state(&mut bytes).unwrap();
+        other.decode_binary_state(&bytes).unwrap();
+        back.clear();
+        other.encode_binary_state(&mut back).unwrap();
+        assert_eq!(back, bytes);
+    }
 }

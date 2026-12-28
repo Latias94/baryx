@@ -72,7 +72,8 @@ impl<P: WorldPos3> SweepScene<'_, P> {
         let mode = self.s.config.simd_mode;
         let mut hidden = false;
         let mut test = |i| {
-            if hidden || i == target.id.index {
+            if hidden || (i == target.id.index && !matches!(td.shape.baked(), Shape3d::TriMesh(_)))
+            {
                 return;
             }
             let face = self.s.by_index(i);
@@ -138,6 +139,9 @@ impl<P: WorldPos3> SweepScene<'_, P> {
         };
         self.static_tree
             .query_aabb_with(area, d.filter, mode, &mut test);
+        for plane in &self.s.ids.planes {
+            test(plane.index);
+        }
         self.s.chunks.visit(area, d.filter, mode, test);
         hidden
     }
@@ -275,6 +279,11 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                         .s
                         .passage
                         .behind(sh.id, tb, &da.shape, ta, self.s.config.linear_slop)
+                        && self
+                            .s
+                            .passage
+                            .behind_at_start(self.s, sh, self.s.by_index(id.index))
+                            .unwrap_or(true)
                     {
                         effects.passed.push((sh.id, id));
                         return;
@@ -533,6 +542,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                             if !material.solves() {
                                 if !hit.capped
                                     && !hit.initial_overlap
+                                    && (!material.geometry_edited() || material.separation <= 0.)
                                     && let Some(event) = material.sensor_event()
                                 {
                                     cache.swept_sensors.push((toi, event));
@@ -668,13 +678,38 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     };
                     if let Some(face) = face {
                         if let Some(hit) = face {
-                            accept(hit);
+                            let at = Transform3 {
+                                p: start.p + relative * hit.fraction,
+                                ..start
+                            };
+                            let mut patch = Manifold3d {
+                                normal: -hit.normal,
+                                point_count: 1,
+                                ..Default::default()
+                            };
+                            patch.points[0].local_anchor_a =
+                                at.q.inv_rotate(hit.witness_query - at.p);
+                            patch.points[0].local_anchor_b =
+                                other.q.inv_rotate(hit.witness_target - other.p);
+                            if s.body_type() != BodyType::Static
+                                || !ShapeCastHit3d::from_manifold(
+                                    &patch,
+                                    0,
+                                    at,
+                                    other,
+                                    hit.subshape,
+                                )
+                                .is_some_and(|edge| {
+                                    self.hidden_seam(id, at, sh, other, origin, relative, edge)
+                                })
+                            {
+                                accept(hit);
+                            }
                         }
                     } else {
                         let enhanced = b.motion.enhanced_edges;
                         let visit = |hit: ShapeCastHit3d| {
-                            if enhanced
-                                && s.body_type() == BodyType::Static
+                            if s.body_type() == BodyType::Static
                                 && hit.status != ShapeCastStatus::IterationCap
                             {
                                 let delta = rotate_by(Quat::IDENTITY, angular, hit.fraction);

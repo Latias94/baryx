@@ -38,6 +38,14 @@ pub(super) fn diff_shape_slot_3d<P: WorldPos3>(
         .or_else(|| {
             check_shape(
                 id,
+                "material_id",
+                da.material_id.into(),
+                db.material_id.into(),
+            )
+        })
+        .or_else(|| {
+            check_shape(
+                id,
                 "local_transform.p.x",
                 f32_bits(da.local_transform.p.x),
                 f32_bits(db.local_transform.p.x),

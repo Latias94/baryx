@@ -105,7 +105,22 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut shapes = alloc::vec![None;ids.high_water_mark()];
         self.transaction(|w| {
             for (id, c) in desc.children() {
-                shapes[id.index as usize] = Some(w.attach_shape(body, c.clone().into())?);
+                shapes[id.index as usize] =
+                    Some(w.attach_fixture(body, c.clone().into(), true, true)?);
+            }
+            let slot = w.s.slot(body)?;
+            if slot.body_type() == BodyType::Dynamic && shapes.iter().any(Option::is_some) {
+                let mass = w.proposed_mass(slot, BodyType::Dynamic, None, None)?;
+                w.clear_mass_override(body);
+                if slot.set_index >= FIRST_SLEEPING_SET {
+                    let slab = w.s.sets.sleeping_set_mut(slot.set_index).ok_or(BAD)?;
+                    let sim = &mut slab.bodies[slot.local_index as usize];
+                    (sim.center, sim.inv_mass, sim.inertia) = mass;
+                    slab.contacts.reset_body_impulses(body);
+                    w.reset_links(body);
+                } else {
+                    w.commit_mass(slot, mass);
+                }
             }
             Arc::make_mut(&mut w.s.ids).compounds.0.insert(
                 i,

@@ -769,3 +769,29 @@ fn collector_drain_and_clear_retain_no_stale_faces() {
     assert_eq!(out, [hit]);
     collector.drain_with(0.25, |_| panic!("stale hit"));
 }
+
+#[test]
+fn cast_rejects_ghost_vertex_cone() {
+    let o = Vec3::ZERO;
+    let mesh = crate::TriMesh3d::try_new_with_ghost_halo(
+        alloc::vec![o, Vec3::Z, Vec3::X],
+        alloc::vec![[0, 1, 2]],
+        alloc::vec![[o, -Vec3::Z, -Vec3::X]],
+    )
+    .unwrap();
+    let ball = Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap());
+    let start = Transform3 {
+        p: Vec3::new(-0.15, 0.48, -0.15),
+        q: Quat::IDENTITY,
+    };
+    let hit = cast_shape_trimesh_3d(
+        &ball,
+        start,
+        (Vec3::X + Vec3::Z) * 0.5,
+        &mesh,
+        Transform3::IDENTITY,
+        1.,
+        SimdMode::Scalar4,
+    );
+    assert!(hit.is_none_or(|h| h.contact_normal.y > 0.9999), "{hit:?}");
+}

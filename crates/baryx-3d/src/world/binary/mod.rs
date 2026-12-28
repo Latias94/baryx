@@ -681,6 +681,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 w.u64(m.user_data)?;
             }
         }
+        for &rank in self.s.shape_order_ranks().iter() {
+            w.u32(rank)?;
+        }
         let mut payload = Vec::new();
         append_section(&mut payload, META, 1, &meta)?;
         append_section(&mut payload, STATE, 2, &state)?;
@@ -800,10 +803,13 @@ impl<P: WorldPos3> World3dCore<P> {
         bindings::decode(r, &mut budget, &mut s)?;
         s.custom = custom::Custom::decode(r, &mut budget, registry, &s)?;
         s.custom.adopt_handles();
-        if r.remaining() != 0 {
-            if r.u32()? != u32::from_le_bytes(*b"MATL") {
-                return Err(PhysicsError::BinaryMalformed);
-            }
+        let mut first_rank = if r.remaining() != 0 {
+            Some(r.u32()?)
+        } else {
+            None
+        };
+        if first_rank == Some(u32::from_le_bytes(*b"MATL")) {
+            first_rank = None;
             let count = records(r, usize::from(u16::MAX), 28)?;
             // Sub-shape material entries share the aggregate shape metadata budget.
             budget.charge(BinaryLimitKind::Shapes, count)?;
@@ -834,6 +840,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 materials.push((id, material));
             }
         }
+        decode_shape_order(r, &mut s, first_rank)?;
         if r.remaining() != 0 || caps != capabilities(&s) {
             return Err(PhysicsError::BinaryMalformed);
         }
@@ -887,6 +894,7 @@ impl<P: WorldPos3> World3dCore<P> {
             )?;
         }
         outputs::decode(out, &mut staged, limits)?;
+        staged.s.sensors.decoded_output_tick = Some(staged.s.tick);
         if staged.state_digest(DigestMode::ExactInternal)? != digest {
             return Err(PhysicsError::BinaryMalformed);
         }
