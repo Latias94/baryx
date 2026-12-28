@@ -774,3 +774,69 @@ fn check_character_parity_3d() {
         character.capture_state(&mut out);
     });
 }
+
+#[cfg(feature = "3d")]
+#[test]
+fn warmed_link_push_and_sparse_batch_do_not_allocate() {
+    use baryx_3d::{
+        ArticulationTree, Base, Box3d, CommandBuffer3d, LinkBody, Shape3d, ShapeDesc3d, Sphere3d,
+        Transform3, Vec3, World3d,
+    };
+    use baryx_character::{
+        CharacterPeerBatch3d, CharacterPushPeer3d, CharacterSettings3d, CharacterVirtual3d,
+        apply_character_link_impulses_3d,
+    };
+    let _guard = crate::MEASURE.lock().unwrap();
+    let mut world = World3d::new();
+    let tree = ArticulationTree::new(
+        Base::Floating(LinkBody::from_diagonal(100., Vec3::ZERO, Vec3::splat(40.))),
+        Transform3::IDENTITY,
+    )
+    .unwrap();
+    let id = world.create_articulation(tree).unwrap();
+    let link = world.articulation_link(id, 0).unwrap();
+    world
+        .attach_articulation_shape(
+            link,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(0.1, 2., 2.)).unwrap(),
+            )),
+        )
+        .unwrap();
+    world.sync_queries().unwrap();
+    let mut commands = CommandBuffer3d::default();
+    let mut batch = CharacterPeerBatch3d::default();
+    let mut players = [0, 1, 2].map(|id| {
+        CharacterVirtual3d::new(
+            CharacterSettings3d::new(Shape3d::Sphere(Sphere3d::try_new(0.3).unwrap())),
+            Vec3::X * [-1., -1.6, 500.][id],
+        )
+        .unwrap()
+        .with_peer_id(id as u64)
+    });
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    players[0].set_relative_velocity(Vec3::X * 120.).unwrap();
+    players[0].capture_state(&mut before);
+    assert_reuses_allocations(|_| {
+        players[0].restore_state(&before).unwrap();
+        let mut peers = players.each_mut().map(|controller| CharacterPushPeer3d {
+            controller,
+            resistance: 1.,
+            locked: false,
+        });
+        assert_eq!(batch.resolve(&mut peers).unwrap().len(), 1);
+        players[0]
+            .update(
+                1. / 60.,
+                Vec3::ZERO,
+                &world.query_view().unwrap(),
+                &mut commands,
+            )
+            .unwrap();
+        apply_character_link_impulses_3d(&mut players[0], &mut world).unwrap();
+        players[0].capture_state(&mut after);
+        players[0].restore_state(&after).unwrap();
+    });
+    assert!(world.articulation_link_velocity(link).unwrap().linear.x > 1.);
+}

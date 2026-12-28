@@ -756,3 +756,59 @@ fn velocity_uses_parent_joint_frame_and_bounded_twist_arc() {
     pool.prepare_step(&mut w, DT).unwrap();
     assert!((get_velocity(&w, &pool).x - 8.).abs() < 1e-5);
 }
+
+#[test]
+fn projection_preserves_sleep_and_residual_drift_for_150_ticks() {
+    let (mut world, mut pool) = start(
+        pair(Revolute { angle: (0., 0.) }, Quat::IDENTITY),
+        RagdollMode::Dynamic,
+    );
+    for _ in 0..150 {
+        pool.step(&mut world, DT).unwrap();
+        pool.project_joint_positions(&mut world, 4).unwrap();
+    }
+    assert_eq!(world.awake_dynamic_body_count(), 0);
+    // Reproduce a restored sleeping island with a sub-slop anchor residual.
+    let child = pool.instance(0).unwrap().body_ids()[1];
+    world
+        .set_body_transform(child, Vec3::X * 0.0001, Quat::IDENTITY)
+        .unwrap();
+    world.set_body_sleeping(child, true).unwrap();
+    let before = world.body_transform(child);
+    assert_eq!(world.awake_dynamic_body_count(), 0);
+    for _ in 0..150 {
+        pool.project_joint_positions(&mut world, 4).unwrap();
+        assert_eq!(world.body_transform(child), before);
+        pool.step(&mut world, DT).unwrap();
+        assert_eq!(world.awake_dynamic_body_count(), 0);
+    }
+}
+
+#[test]
+fn projection_respects_locked_revolute_and_swing_twist() {
+    for limits in [
+        Revolute { angle: (0., 0.) },
+        SwingTwist {
+            swing: 0.,
+            twist: (0., 0.),
+        },
+    ] {
+        let mut bones = pair(limits, Quat::IDENTITY).bones().to_vec();
+        bones[1].bind_pose.p = Vec3::Y;
+        bones[1].joint.as_mut().unwrap().parent_frame.p = Vec3::Y;
+        let (mut world, mut pool) = start(
+            RagdollAsset3d::new(bones, &[]).unwrap(),
+            RagdollMode::Dynamic,
+        );
+        let ids = pool.instance(0).unwrap().body_ids();
+        let (a, b) = (ids[0], ids[1]);
+        world
+            .set_body_transform(b, Vec3::Y + Vec3::X, Quat::IDENTITY)
+            .unwrap();
+        pool.project_joint_positions(&mut world, 8).unwrap();
+        let a = world.body_transform(a).unwrap();
+        let b = world.body_transform(b).unwrap();
+        assert_eq!(a.q, b.q);
+        assert!((a.p + Vec3::Y - b.p).length() < 1e-5);
+    }
+}

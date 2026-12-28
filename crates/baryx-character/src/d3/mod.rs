@@ -9,7 +9,9 @@ mod scene;
 pub use peer_batch::*;
 pub use root_motion::*;
 
+mod impulses;
 mod update;
+pub use impulses::apply_character_link_impulses_3d;
 
 use self::geometry::QueryScratch3d;
 
@@ -80,7 +82,8 @@ character_settings!(
 
 /// 3D kinematic controller over a published query view.
 ///
-/// After updating, submit the caller's command stream with the world's ordered batch API.
+/// After updating, release the query view and call [`apply_character_link_impulses_3d`]
+/// for articulated targets. Submit the rigid command stream with the ordered batch API.
 /// For an optional inner body, create a kinematic body in the host. Fixed ticks emit
 /// `BodyWrite3d::Target` for motion. Manual `sync_inner_body` uses `BodyWrite3d::Pose`.
 /// A pending collider change also emits `BodyWrite3d::SetShape`.
@@ -96,6 +99,7 @@ character_settings!(
 /// player.set_relative_velocity(Vec3::X)?;
 /// let mut commands = CommandBuffer3d::default();
 /// player.update(0.01, Vec3::ZERO, &world.sync_queries()?, &mut commands)?;
+/// baryx_character::apply_character_link_impulses_3d(&mut player, &mut world)?;
 /// assert!(player.position().x > 0.0);
 /// # Ok(()) }
 /// ```
@@ -118,6 +122,7 @@ pub struct CharacterVirtual3d<P: WorldPos3 = Vec3> {
     profiles: Vec<Profile<Shape3d>>,
     query_scratch: QueryScratch3d<P>,
     scratch: Scratch<Vec3, P>,
+    link_pushes: impulses::LinkPushes<P>,
 }
 
 /// Controller with authoritative 64-bit world positions and 32-bit local motion.

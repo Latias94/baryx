@@ -404,3 +404,44 @@ fn offset_rotation_hits_only_the_padded_peer_3d() {
         }
     }
 }
+
+#[test]
+fn character_rollback_rejects_noncanonical_targets() {
+    let mut subject = CharacterVirtual3d::new(Default::default(), Vec3::X * 13.25).unwrap();
+    let mut bytes = Vec::new();
+    subject.capture_state(&mut bytes);
+    let rotation = 4 + 32;
+    let pos = bytes
+        .windows(8)
+        .position(|b| b == 13.25f64.to_le_bytes())
+        .unwrap();
+    for (offset, bad) in [
+        (0, -0.0f32),
+        (4, f32::from_bits(1)),
+        (12, -1.),
+        (12, 2.),
+        (12, 1.00002),
+        (16, -0.),
+        (20, 1e-25),
+    ] {
+        let mut corrupt = bytes.clone();
+        let i = rotation + offset;
+        corrupt[i..i + 4].copy_from_slice(&bad.to_le_bytes());
+        assert_eq!(
+            subject.validate_state(&corrupt),
+            Err(baryx_3d::PhysicsError::InvalidParameter)
+        );
+    }
+    for bad in [-0.0, f64::from_bits(1), 13.25000000001] {
+        let mut corrupt = bytes.clone();
+        corrupt[pos..pos + 8].copy_from_slice(&bad.to_le_bytes());
+        assert_eq!(
+            subject.restore_state(&corrupt),
+            Err(baryx_3d::PhysicsError::InvalidParameter)
+        );
+    }
+    subject.restore_state(&bytes).unwrap();
+    let mut restored = Vec::new();
+    subject.capture_state(&mut restored);
+    assert_eq!(bytes, restored);
+}

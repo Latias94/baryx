@@ -3,7 +3,7 @@ use baryx_foundation::{
     error::PhysicsError,
     hash::CanonicalHasher,
     id::{BodyId, ShapeId},
-    math::{canonicalize_zero_f32, flush_subnormal_f32, max_f32, sin_cos},
+    math::{flush_subnormal_f32, max_f32, sin_cos},
 };
 use core::{
     cmp::Ordering as CmpOrdering,
@@ -478,7 +478,8 @@ pub enum GroundState {
 /// A character contact with normals pointing from the target toward the character.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CharacterContact<V, P = V> {
-    /// Target rigid body (`BodyId::NULL` when `peer` is `Some`).
+    /// Rigid body, or an even-generation collider key for a 3D articulation.
+    /// Use the shape to resolve the link. Peers have a null body.
     pub body: BodyId,
     /// Target fixture or instance (`ShapeId::NULL` when `peer` is `Some`).
     pub shape: ShapeId,
@@ -516,6 +517,14 @@ impl<V, P> CharacterContact<V, P> {
         }
     }
 
+    pub(crate) fn target_kind(&self) -> u8 {
+        if self.peer.is_some() {
+            2
+        } else {
+            u8::from(self.body.generation & 1 == 0)
+        }
+    }
+
     pub(crate) fn flags_bits(&self) -> u32 {
         (u32::from(self.is_sensor) * CONTACT_FLAG_SENSOR)
             | (u32::from(self.can_push_character) * CONTACT_FLAG_CAN_PUSH)
@@ -523,9 +532,9 @@ impl<V, P> CharacterContact<V, P> {
             | (u32::from(self.had_collision) * CONTACT_FLAG_HAD_COLLISION)
     }
 
-    pub(crate) fn identity_key(&self) -> (bool, u64, u64, u64, u32, bool) {
+    pub(crate) fn identity_key(&self) -> (u8, u64, u64, u64, u32, bool) {
         (
-            self.peer.is_some(),
+            self.target_kind(),
             self.body.raw(),
             self.shape.raw(),
             self.peer.unwrap_or(0),
@@ -568,7 +577,7 @@ impl<V, P> CharacterContact<V, P> {
             Some(peer_raw)
         } else {
             check(peer_raw == 0)?;
-            if !live_body(body) || !live_shape(shape) {
+            if !valid_surface::<V>(body, shape) {
                 return Err(PhysicsError::InvalidHandle);
             }
             None
@@ -712,6 +721,11 @@ pub(crate) struct Surface {
     pub(crate) body: BodyId,
 }
 
+fn valid_surface<V: Vector>(body: BodyId, shape: ShapeId) -> bool {
+    (live_body(body) && live_shape(shape))
+        || (V::LINKS && !shape.is_null() && shape.generation & 1 == 0 && body.raw() == shape.raw())
+}
+
 impl Surface {
     pub(crate) fn write(self, out: &mut impl Write) {
         out.wide(self.body.raw());
@@ -727,13 +741,13 @@ impl Surface {
         }
     }
 
-    pub(crate) fn read_optional(input: &mut Read<'_>) -> Result<Option<Self>> {
+    pub(crate) fn read_optional<V: Vector>(input: &mut Read<'_>) -> Result<Option<Self>> {
         let body = read_body(input.wide()?);
         let shape = read_shape(input.wide()?);
         if body.raw() == 0 && shape.raw() == 0 {
             return Ok(None);
         }
-        if !live_body(body) || !live_shape(shape) {
+        if !valid_surface::<V>(body, shape) {
             return Err(PhysicsError::InvalidHandle);
         }
         Ok(Some(Self { body, shape }))
@@ -763,7 +777,7 @@ pub(crate) trait Write {
     fn wide(&mut self, value: u64);
 
     fn float(&mut self, value: f32) {
-        self.word(canonicalize_zero_f32(value).to_bits());
+        self.word(flush_subnormal_f32(value).to_bits());
     }
 
     fn signature(&mut self, digest: [u8; 32]) {
@@ -822,7 +836,27 @@ impl Read<'_> {
     pub(crate) fn float(&mut self) -> Result<f32> {
         let value = f32::from_bits(self.word()?);
         finite(value.is_finite())?;
+        check(value.to_bits() == flush_subnormal_f32(value).to_bits())?;
         Ok(value)
+    }
+
+    #[cfg(any(feature = "3d", feature = "f64-world"))]
+    fn coordinate(&mut self, wide: bool) -> Result<f64> {
+        let value = f64::from_bits(self.wide()?);
+        finite(value.is_finite())?;
+        check(value.to_bits() == canonical_coordinate(value, wide).to_bits())?;
+        Ok(value)
+    }
+}
+
+#[cfg(any(feature = "3d", feature = "f64-world"))]
+fn canonical_coordinate(value: f64, wide: bool) -> f64 {
+    if !wide {
+        f64::from(flush_subnormal_f32(value as f32))
+    } else if value == 0. || value.is_subnormal() {
+        0.
+    } else {
+        value
     }
 }
 
@@ -836,6 +870,7 @@ pub(crate) trait Vector:
     + Neg<Output = Self>
     + Mul<f32, Output = Self>
 {
+    const LINKS: bool = false;
     type Plane: Copy;
     const ZERO: Self;
     fn dot(self, rhs: Self) -> f32;
@@ -940,6 +975,7 @@ mod vec3 {
     }
 
     impl Vector for Vec3 {
+        const LINKS: bool = true;
         type Plane = ConstraintPlane3d;
         const ZERO: Self = Self::ZERO;
         fn dot(self, rhs: Self) -> f32 {
@@ -1051,11 +1087,11 @@ impl Position<baryx_foundation::math::Vec2> for baryx_foundation::math::DVec2 {
     }
     fn write(self, out: &mut impl Write) {
         for value in [self.x, self.y] {
-            out.wide(baryx_foundation::math::canonicalize_zero_f64(value).to_bits());
+            out.wide(canonical_coordinate(value, true).to_bits());
         }
     }
     fn read(input: &mut Read<'_>) -> Result<Self> {
-        let point = Self::new(f64::from_bits(input.wide()?), f64::from_bits(input.wide()?));
+        let point = Self::new(input.coordinate(true)?, input.coordinate(true)?);
         finite(point.is_finite())?;
         Ok(point)
     }
@@ -1086,14 +1122,14 @@ impl<P: baryx_3d::WorldPos3> Position<baryx_3d::Vec3> for P {
     fn write(self, out: &mut impl Write) {
         let point = self.to_dvec3();
         for value in [point.x, point.y, point.z] {
-            out.wide(baryx_foundation::math::canonicalize_zero_f64(value).to_bits());
+            out.wide(canonical_coordinate(value, P::IS_F64).to_bits());
         }
     }
     fn read(input: &mut Read<'_>) -> Result<Self> {
         let point = baryx_3d::DVec3::new(
-            f64::from_bits(input.wide()?),
-            f64::from_bits(input.wide()?),
-            f64::from_bits(input.wide()?),
+            input.coordinate(P::IS_F64)?,
+            input.coordinate(P::IS_F64)?,
+            input.coordinate(P::IS_F64)?,
         );
         finite(point.sub_to_f32(baryx_3d::DVec3::ZERO).is_finite())?;
         Ok(Self::from_dvec3(point))

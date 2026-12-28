@@ -48,6 +48,9 @@ struct Body {
 /// updates, while the incoming velocities still contain the closing speed.
 #[derive(Default)]
 pub struct CharacterPeerBatch3d<P = Vec3> {
+    #[cfg(test)]
+    narrow_pairs: usize,
+    sweep: crate::peer_sweep::PeerSweep<3>,
     bodies: Vec<Body>,
     indices: Vec<(usize, usize)>,
     impulses: Vec<CharacterPairImpulse3d<P>>,
@@ -59,6 +62,10 @@ impl<P: WorldPos3> CharacterPeerBatch3d<P> {
         peers: &mut [CharacterPushPeer3d<'_, P>],
     ) -> Result<&[CharacterPairImpulse3d<P>]> {
         let _fp = DeterministicFpGuard::enter();
+        #[cfg(test)]
+        {
+            self.narrow_pairs = 0;
+        }
         self.bodies.clear();
         self.indices.clear();
         self.impulses.clear();
@@ -80,59 +87,77 @@ impl<P: WorldPos3> CharacterPeerBatch3d<P> {
         }
         self.bodies.sort_unstable_by_key(|b| b.id);
         check(self.bodies.windows(2).all(|w| w[0].id != w[1].id))?;
-        // Enumerating the sorted upper triangle generates each key exactly once.
-        for (i, a) in self.bodies.iter().enumerate() {
+        self.sweep.clear();
+        for a in &self.bodies {
+            let pa = peers[a.index].controller.as_peer(a.id);
+            let bounds = pa.shape.compute_aabb(Transform3 {
+                p: Vec3::ZERO,
+                q: pa.rotation,
+            });
+            let p = pa.position.to_dvec3();
+            self.sweep.add(
+                [p.x, p.y, p.z],
+                [bounds.min.x, bounds.min.y, bounds.min.z],
+                [bounds.max.x, bounds.max.y, bounds.max.z],
+                pa.padding,
+            );
+        }
+        for &(i, j) in self.sweep.candidates() {
+            let (a, b) = (&self.bodies[i], &self.bodies[j]);
             let pa = peers[a.index].controller.as_peer(a.id);
             let ta = Transform3 {
                 p: Vec3::ZERO,
                 q: pa.rotation,
             };
-            for (j, b) in self.bodies.iter().enumerate().skip(i + 1) {
-                let pb = peers[b.index].controller.as_peer(b.id);
-                let tb = Transform3 {
-                    p: pb.position.difference(pa.position),
-                    q: pb.rotation,
-                };
-                if !tb.p.is_finite() {
-                    continue;
-                }
-                let mut best = None;
-                let mut depth = f32::INFINITY;
-                let margin = pa.padding + pb.padding;
-                baryx_geom3d::manifold::visit_oriented_patches_3d_with_options(
-                    pa.shape,
-                    ta,
-                    pb.shape,
-                    tb,
-                    margin,
-                    ShapeQueryOptions3d::default(),
-                    SimdMode::Auto,
-                    |sub, m, _, _| {
-                        for k in 0..m.point_count as usize {
-                            if let Some(h) = ShapeCastHit3d::from_manifold(&m, k, ta, tb, sub)
-                                && h.separation <= margin
-                                && h.separation < depth
-                            {
-                                depth = h.separation;
-                                let point = pa
-                                    .position
-                                    .shifted((h.witness_query + h.witness_target) * 0.5);
-                                best = Some(CharacterPairImpulse3d {
-                                    a: a.id,
-                                    b: b.id,
-                                    point,
-                                    normal: -h.contact_normal,
-                                    impulse: 0.,
-                                });
-                            }
+
+            let pb = peers[b.index].controller.as_peer(b.id);
+            let tb = Transform3 {
+                p: pb.position.difference(pa.position),
+                q: pb.rotation,
+            };
+            if !tb.p.is_finite() {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.narrow_pairs += 1;
+            }
+            let mut best = None;
+            let mut depth = f32::INFINITY;
+            let margin = pa.padding + pb.padding;
+            baryx_geom3d::manifold::visit_oriented_patches_3d_with_options(
+                pa.shape,
+                ta,
+                pb.shape,
+                tb,
+                margin,
+                ShapeQueryOptions3d::default(),
+                SimdMode::Auto,
+                |sub, m, _, _| {
+                    for k in 0..m.point_count as usize {
+                        if let Some(h) = ShapeCastHit3d::from_manifold(&m, k, ta, tb, sub)
+                            && h.separation <= margin
+                            && h.separation < depth
+                        {
+                            depth = h.separation;
+                            let point = pa
+                                .position
+                                .shifted((h.witness_query + h.witness_target) * 0.5);
+                            best = Some(CharacterPairImpulse3d {
+                                a: a.id,
+                                b: b.id,
+                                point,
+                                normal: -h.contact_normal,
+                                impulse: 0.,
+                            });
                         }
-                    },
-                );
-                if let Some(pair) = best {
-                    finite(pair.point.finite() && pair.normal.is_finite())?;
-                    self.indices.push((i, j));
-                    self.impulses.push(pair);
-                }
+                    }
+                },
+            );
+            if let Some(pair) = best {
+                finite(pair.point.finite() && pair.normal.is_finite())?;
+                self.indices.push((i, j));
+                self.impulses.push(pair);
             }
         }
         let count = self.indices.len();
@@ -178,4 +203,51 @@ impl<P: WorldPos3> CharacterPeerBatch3d<P> {
         }
         Ok(&self.impulses)
     }
+}
+
+#[test]
+fn sparse_peer_batch_culls_and_preserves_pair_order_3d() {
+    let run = |reverse: bool| {
+        let mut players: Vec<_> = (0..64)
+            .map(|id| {
+                let x = match id {
+                    0 => 1.,
+                    1 => 0.,
+                    2 => 0.5,
+                    _ => id as f32 * 5.,
+                };
+                let mut player = CharacterVirtual3d::new(
+                    crate::CharacterSettings3d::new(baryx_3d::Shape3d::Sphere(
+                        baryx_3d::Sphere3d::try_new(0.24).unwrap(),
+                    )),
+                    Vec3::X * x,
+                )
+                .unwrap()
+                .with_peer_id(id);
+                player.set_relative_velocity(Vec3::X * (0.5 - x)).unwrap();
+                player
+            })
+            .collect();
+        let mut peers: Vec<_> = players
+            .iter_mut()
+            .map(|controller| CharacterPushPeer3d {
+                controller,
+                resistance: 1.,
+                locked: false,
+            })
+            .collect();
+        if reverse {
+            peers.reverse();
+        }
+        let mut batch = CharacterPeerBatch3d::default();
+        let hits = batch.resolve(&mut peers).unwrap().to_vec();
+        assert_eq!(
+            hits.iter().map(|p| (p.a, p.b)).collect::<Vec<_>>(),
+            [(0, 2), (1, 2)]
+        );
+        assert!(hits.iter().all(|p| p.impulse > 0.));
+        assert_eq!(batch.narrow_pairs, 2);
+        hits
+    };
+    assert_eq!(run(false), run(true));
 }
