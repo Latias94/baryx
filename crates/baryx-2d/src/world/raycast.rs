@@ -470,7 +470,7 @@ impl<P: WorldPos2> storage::World2d<P> {
         }
         let direction = RayDirection2d::new(ray.dir);
         let mut best: Option<WorldRayHit2d> = None;
-        let mut test = |index: u32, max_t: f32| {
+        let mut test = |index: u32, max_t: f32, best: &mut Option<WorldRayHit2d>| {
             let s = self.shapes.get(index as usize)?;
             if !s.alive || !filter.accepts(self, index, s) {
                 return None;
@@ -483,7 +483,7 @@ impl<P: WorldPos2> storage::World2d<P> {
             let tf = self.fixture_transform(s);
             let h = direction.cast(&s.shape, tf, ray.origin, max_t)?;
             if best.is_none_or(|prev| (h.t, id.raw()) < (prev.t, prev.shape_id.raw())) {
-                best = Some(WorldRayHit2d {
+                *best = Some(WorldRayHit2d {
                     started_inside: point_in_shape_2d(&s.shape, tf, ray.origin),
                     t: h.t,
                     point: h.point,
@@ -495,30 +495,84 @@ impl<P: WorldPos2> storage::World2d<P> {
             }
             Some(h.t)
         };
-        {
-            let mut limit = ray.max_t;
-            for tree in [&self.static_bvh, &self.sleeping_bvh, &self.awake_bvh] {
-                tree.committed().visit_ray(
-                    Ray2d {
-                        max_t: limit,
-                        ..ray
-                    },
-                    filter.collision,
-                    self.config.simd_mode,
-                    |leaf, _, bound| {
-                        if let Some(t) = test(leaf.leaf_id, bound) {
-                            // Predicate queries restart at the original limit for each tree.
-                            if CLOSEST {
-                                limit = min_f32(limit, t);
-                            }
-                            VisitControl::Clip(t)
-                        } else {
-                            VisitControl::Continue
-                        }
-                    },
-                );
-            }
+        // Slab entries can lie just above the rounded f32 hit. Widen the BVH
+        // clip by one ULP while keeping the exact (t, shape ID) ordering.
+        let clip = |t: f32| min_f32(ray.max_t, t.next_up());
+        for tree in [&self.static_bvh, &self.sleeping_bvh, &self.awake_bvh] {
+            let max_t = match best {
+                Some(hit) if CLOSEST => clip(hit.t),
+                _ => ray.max_t,
+            };
+            tree.committed().visit_ray(
+                Ray2d { max_t, ..ray },
+                filter.collision,
+                self.config.simd_mode,
+                |leaf, _, bound| match test(leaf.leaf_id, bound, &mut best) {
+                    Some(t) if CLOSEST => VisitControl::Clip(clip(t)),
+                    Some(t) => VisitControl::Clip(t),
+                    None => VisitControl::Continue,
+                },
+            );
         }
         best
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Segment2d, SimdMode};
+
+    fn check_segment_tie(cross_tree: bool) {
+        let x = 2_097_152.;
+        let ray = Ray2d {
+            origin: Vec2::ZERO,
+            dir: Vec2::X * 25.,
+            max_t: 100_000.,
+        };
+        let t = x / ray.dir.x;
+        assert!(f64::from(t) * 25. < f64::from(x));
+        for vertical_first in [true, false] {
+            let mut world = World2d::new();
+            let mut attach = |vertical: bool| {
+                let pos = Vec2::X * x;
+                let desc = if cross_tree && vertical {
+                    BodyDesc2d::kinematic_at(pos)
+                } else {
+                    BodyDesc2d::static_at(pos)
+                };
+                let body = world.create_body(desc).unwrap();
+                // The angled segment enters the BVH earlier but hits at the same t.
+                let end = if vertical { Vec2::Y } else { Vec2::new(4., 1.) };
+                let segment = Segment2d::try_new(-end, end).unwrap();
+                world
+                    .attach_shape(body, ShapeDesc2d::new(Shape2d::Segment(segment)))
+                    .unwrap()
+            };
+            let first = attach(vertical_first);
+            let second = attach(!vertical_first);
+            assert!(first.raw() < second.raw());
+            for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+                world.config.simd_mode = mode;
+                for id in [first, second] {
+                    let hit = world
+                        .cast_ray_with_predicate(ray, QueryFilter2d::ALL, |s, _| s == id)
+                        .unwrap();
+                    assert_eq!(hit.t, t);
+                }
+                let hit = world.cast_ray(ray, QueryFilter2d::ALL).unwrap();
+                assert_eq!((hit.t, hit.shape_id), (t, first));
+            }
+        }
+    }
+
+    #[test]
+    fn closest_ray_breaks_rounded_segment_ties_within_a_tree() {
+        check_segment_tie(false);
+    }
+
+    #[test]
+    fn closest_ray_breaks_rounded_segment_ties_across_trees() {
+        check_segment_tie(true);
     }
 }

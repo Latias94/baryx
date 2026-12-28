@@ -373,6 +373,7 @@ pub(super) fn reduce_cluster_points(pts: &mut [ManifoldPoint3d], count: usize, n
         let dx = tangent(wide(q.point) - p);
         let side = normal.cross(dx);
         let (mut lo, mut hi) = (0., 0.);
+        let (mut l_ext, mut h_ext) = (first, first);
         for (j, r) in pts.iter().enumerate() {
             if i == j || j == first {
                 continue;
@@ -380,20 +381,21 @@ pub(super) fn reduce_cluster_points(pts: &mut [ManifoldPoint3d], count: usize, n
             let signed = side.dot(tangent(wide(r.point) - p));
             if signed < lo {
                 lo = signed;
+                l_ext = j;
             }
             if signed > hi {
                 hi = signed;
+                h_ext = j;
             }
         }
-        let score = hi - lo;
-        if score < score_floor {
+        if hi - lo < score_floor {
             continue;
         }
         let lo_bound = lo * AREA_TIE_RATIO;
         let hi_bound = hi * AREA_TIE_RATIO;
-        let (mut l_lo, mut l_hi) = (first, first);
+        let (mut l_lo, mut l_hi) = ((first, 0.), (first, 0.));
         let (mut l_min_proj, mut l_max_proj) = (f64::INFINITY, f64::NEG_INFINITY);
-        let (mut h_lo, mut h_hi) = (first, first);
+        let (mut h_lo, mut h_hi) = ((first, 0.), (first, 0.));
         let (mut h_min_proj, mut h_max_proj) = (f64::INFINITY, f64::NEG_INFINITY);
         for (j, r) in pts.iter().enumerate() {
             if i == j || j == first {
@@ -405,36 +407,46 @@ pub(super) fn reduce_cluster_points(pts: &mut [ManifoldPoint3d], count: usize, n
                 let proj = dx.dot(dp);
                 if proj < l_min_proj {
                     l_min_proj = proj;
-                    l_lo = j;
+                    l_lo = (j, signed);
                 }
                 if proj > l_max_proj {
                     l_max_proj = proj;
-                    l_hi = j;
+                    l_hi = (j, signed);
                 }
             }
             if hi > 0. && signed > 0. && signed >= hi_bound {
                 let proj = dx.dot(dp);
                 if proj < h_min_proj {
                     h_min_proj = proj;
-                    h_lo = j;
+                    h_lo = (j, signed);
                 }
                 if proj > h_max_proj {
                     h_max_proj = proj;
-                    h_hi = j;
+                    h_hi = (j, signed);
                 }
             }
         }
-        let l_cands = [l_lo, l_hi];
-        let h_cands = [h_lo, h_hi];
-        let mut l = l_lo;
-        let mut h = h_lo;
+        // A true peak can project between both ends of a nearly flat side.
+        // Rank each pair by its own span and area, including the exact extrema.
+        let l_cands = [(l_ext, lo), l_lo, l_hi];
+        let h_cands = [(h_ext, hi), h_lo, h_hi];
+        let (mut l, mut h) = (l_ext, h_ext);
+        let mut score = hi - lo;
         let mut best_cross = -1.;
-        for cl in l_cands {
+        for (li, &(cl, low)) in l_cands.iter().enumerate() {
+            if l_cands[..li].iter().any(|&(id, _)| id == cl) {
+                continue;
+            }
             let pl = wide(pts[cl].point);
-            for ch in h_cands {
+            for (hi_idx, &(ch, high)) in h_cands.iter().enumerate() {
+                let actual_score = high - low;
+                if actual_score < score_floor || h_cands[..hi_idx].iter().any(|&(id, _)| id == ch) {
+                    continue;
+                }
                 let cross = tangent(wide(pts[ch].point) - pl).length_squared();
-                if cross > best_cross {
+                if cross > best_cross || (cross == best_cross && actual_score > score) {
                     best_cross = cross;
+                    score = actual_score;
                     l = cl;
                     h = ch;
                 }

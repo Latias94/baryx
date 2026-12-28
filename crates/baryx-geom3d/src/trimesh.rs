@@ -130,40 +130,6 @@ impl WeldGeometry<'_> {
             .then(a.cmp(&b))
     }
 
-    // The serialized map is a certificate: every used vertex points directly
-    // to a preceding or equal, coincident root. Unused vertices have no fan.
-    fn validate_canon(&self, canon: &[u32]) -> Result<(), PhysicsError> {
-        let mut roots = reserved(canon.len())?;
-        for (i, &id) in canon.iter().enumerate() {
-            let j = id as usize;
-            if !self.radii[i].is_finite() {
-                if id != u32::MAX {
-                    return Err(PhysicsError::BinaryMalformed);
-                }
-            } else if j == i {
-                roots.push(id);
-            } else if canon.get(j) != Some(&id)
-                || !self.radii[j].is_finite()
-                || self.compare_vertices(id, i as u32).is_gt()
-                || !coincident(
-                    (self.vertices[i], self.radii[i]),
-                    (self.vertices[j], self.radii[j]),
-                )
-            {
-                return Err(PhysicsError::BinaryMalformed);
-            }
-        }
-        // A split at exactly the same coordinates must not hide a reverse edge.
-        roots.sort_unstable_by(|&a, &b| self.compare_vertices(a, b));
-        if roots
-            .windows(2)
-            .any(|pair| self.vertices[pair[0] as usize] == self.vertices[pair[1] as usize])
-        {
-            return Err(PhysicsError::BinaryMalformed);
-        }
-        Ok(())
-    }
-
     // Match actual endpoints before mapping to fans. A closer isolated
     // vertex must not steal a corner from an oppositely wound real edge.
     fn ghost_owners(
@@ -238,6 +204,8 @@ impl WeldGeometry<'_> {
         }
     }
     fn reversed(&self, i: usize, e: usize, j: usize, k: usize) -> bool {
+        #[cfg(test)]
+        tests::REVERSE_COMPARISONS.with(|n| n.set(n.get() + 1));
         coincident(self.corner(i, e), self.corner(j, (k + 1) % 3))
             && coincident(self.corner(i, (e + 1) % 3), self.corner(j, k))
     }
@@ -267,19 +235,62 @@ impl WeldGeometry<'_> {
         Ok(canon)
     }
 
-    // A halo supplies unindexed coordinates. Without one, decoding needs
-    // only the serialized representatives and the directed half-edge table.
     pub(crate) fn restore_topology(
         &self,
         canon: Vec<u32>,
         normals: &[Vec3],
         ghost_normals: Vec<Vec3>,
     ) -> Result<(qbvh::VertexFans, Vec<[i8; 3]>), PhysicsError> {
-        self.validate_canon(&canon)?;
-        let halo_grid = (!self.ghosts.is_empty())
-            .then(|| VertexGrid::new(self))
-            .transpose()?;
+        // Only the cook's ordered weld resolves non-transitive proximity uniquely.
+        let grid = VertexGrid::new(self)?;
+        if canon != self.weld_vertices(&grid)? {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        let halo_grid = (!self.ghosts.is_empty()).then_some(grid);
         self.topology(canon, halo_grid, normals, ghost_normals)
+    }
+
+    fn collapse_repeated_edges(
+        &self,
+        edges: &mut Vec<(u32, u32, u32)>,
+        normal_at: impl Fn(usize) -> Vec3,
+    ) -> Result<Vec<(u32, u32)>, PhysicsError> {
+        // Both the reverse test and the fold angle depend on the actual
+        // endpoints, their weld radii and the normal, not just the fan IDs.
+        let bits = |p: Vec3| [p.x, p.y, p.z].map(|x| (x + 0.).to_bits());
+        let key = |id: u32| {
+            let (i, e) = (id as usize / 3, id as usize % 3);
+            let corner = |k| {
+                let (p, radius) = self.corner(i, k);
+                (bits(p), radius.to_bits())
+            };
+            (corner(e), corner((e + 1) % 3), bits(normal_at(i)))
+        };
+        // Collapse both search directions. A real face cannot contain its
+        // own reverse: the weld radius is at most 1% of its shortest edge.
+        let mut copies = Vec::new();
+        for group in edges.chunk_by_mut(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            if group.len() <= 4 || group[0].0 == group[0].1 {
+                continue;
+            }
+            group.sort_unstable_by_key(|&(_, _, id)| (key(id), id));
+            for same in group.chunk_by_mut(|a, b| key(a.2) == key(b.2)) {
+                let representative = same[0].2;
+                copies
+                    .try_reserve(same.len() - 1)
+                    .map_err(|_| PhysicsError::CapacityExceeded)?;
+                for (_, _, id) in &mut same[1..] {
+                    if (*id as usize / 3) < self.indices.len() {
+                        copies.push((*id, representative));
+                    }
+                    *id = u32::MAX;
+                }
+            }
+            // Restore input order for equal dots and the cos == 1 early exit.
+            group.sort_unstable();
+        }
+        edges.retain(|&(_, _, id)| id != u32::MAX);
+        Ok(copies)
     }
 
     fn topology(
@@ -317,6 +328,14 @@ impl WeldGeometry<'_> {
             }
         }
         edges.sort_unstable();
+        let normal_at = |face: usize| {
+            if face < indices.len() {
+                normals[face]
+            } else {
+                ghost_normals[face - indices.len()]
+            }
+        };
+        let copies = self.collapse_repeated_edges(&mut edges, normal_at)?;
         let mut adjacent = reserved(indices.len())?;
         adjacent.resize(indices.len(), [u32::MAX; 3]);
         let mut angles = reserved(indices.len())?;
@@ -338,11 +357,7 @@ impl WeldGeometry<'_> {
                 }
                 // Shallowest continuation wins. Sorted corner IDs put real
                 // faces before ghosts and break normal ties by input order.
-                let normal = if j < indices.len() {
-                    normals[j]
-                } else {
-                    ghost_normals[j - indices.len()]
-                };
+                let normal = normal_at(j);
                 let cos = clamp_f32(normals[i].dot(normal), -1., 1.);
                 if cos > nearest {
                     nearest = cos;
@@ -357,6 +372,12 @@ impl WeldGeometry<'_> {
             }
         }
         drop(edges);
+        for (id, representative) in copies {
+            let (i, e) = (id as usize / 3, id as usize % 3);
+            let (j, k) = (representative as usize / 3, representative as usize % 3);
+            adjacent[i][e] = adjacent[j][k];
+            angles[i][e] = angles[j][k];
+        }
         let fans = qbvh::VertexFans::build(indices, canon, &ghost_ids, adjacent, ghost_normals)?;
         Ok((fans, angles))
     }
@@ -738,7 +759,57 @@ impl SurfaceTriangle {
 }
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
+    std::thread_local! {
+        pub(super) static REVERSE_COMPARISONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn repeated_opposite_faces_share_reverse_edge_searches() {
+        const N: usize = 512;
+        let mut indices = vec![[0, 1, 2]; N];
+        indices.resize(2 * N, [1, 0, 2]);
+        REVERSE_COMPARISONS.set(0);
+        let mesh = TriMesh3d::try_new(vec![Vec3::ZERO, Vec3::X, Vec3::Y], indices).unwrap();
+        let comparisons = REVERSE_COMPARISONS.get();
+        assert_eq!(comparisons, 6, "one search per directed edge");
+        for (i, &neighbors) in mesh.accel.fans.adjacent.iter().enumerate() {
+            assert_eq!(neighbors, [if i < N { N as u32 } else { 0 }; 3]);
+            assert_eq!(mesh.edge_angles[i], [0; 3]);
+        }
+    }
+
+    #[test]
+    fn repeated_edges_prefer_the_shallowest_fold_then_lowest_corner() {
+        let vertices = vec![
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec3::Z,
+            -Vec3::Y - Vec3::Z,
+            -Vec3::Y + Vec3::Z,
+        ];
+        // Two opposite folds have equal normal dots. Their signed angles differ.
+        for [first, second] in [[4, 5], [5, 4]] {
+            let mut faces = vec![[0, 1, 2]; 5];
+            faces.extend([
+                [1, 0, 3],
+                [1, 0, first],
+                [1, 0, second],
+                [1, 0, second],
+                [1, 0, first],
+            ]);
+            let mesh = TriMesh3d::try_new(vertices.clone(), faces).unwrap();
+            let angle = dihedral(Vec3::Z, mesh.normals[6], Vec3::X);
+            assert_ne!(angle, dihedral(Vec3::Z, mesh.normals[7], Vec3::X));
+            for i in 0..5 {
+                assert_eq!(mesh.accel.fans.adjacent[i][0], 6);
+                assert_eq!(mesh.edge_angles[i][0], angle);
+            }
+        }
+    }
+
     #[test]
     fn planar_wall_weld_candidates_stay_local() {
         // Count the actual candidate visits instead of using a wall-clock limit.

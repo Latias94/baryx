@@ -563,6 +563,34 @@ mod tests {
     }
 
     #[test]
+    fn valid_digest_cannot_split_near_coincident_weld_roots() {
+        let mut mesh = TriMesh3d::try_new(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::X * 5e-6, -Vec3::Y],
+            vec![[0, 1, 2], [1, 3, 4]],
+        )
+        .unwrap();
+        let canonical = CookedMeshBlob::cook(&mesh).verify_and_load().unwrap();
+        assert_eq!(canonical.accel.fans.canon[3], 0);
+        assert_eq!(canonical.accel.fans.adjacent[0][0], 1);
+        assert_eq!(canonical.edge_angles[0][0], -1);
+
+        // Rebuild the entire CSR for separate roots and recook the open edges.
+        Arc::get_mut(&mut mesh.accel).unwrap().fans = crate::trimesh::qbvh::VertexFans::build(
+            &mesh.indices,
+            vec![0, 1, 2, 3, 4],
+            &[],
+            vec![[u32::MAX; 3]; 2],
+            Vec::new(),
+        )
+        .unwrap();
+        mesh.edge_angles.fill([0; 3]);
+        assert_eq!(
+            CookedMeshBlob::cook(&mesh).verify_and_load().unwrap_err(),
+            BinaryMalformed
+        );
+    }
+
+    #[test]
     fn valid_digest_cannot_erase_a_flat_real_or_ghost_neighbor() {
         for ghost in [false, true] {
             let mut mesh = if ghost {

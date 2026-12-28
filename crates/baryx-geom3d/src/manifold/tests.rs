@@ -876,6 +876,44 @@ fn rotated_triangle_midpoints_and_vertical_offsets_preserve_support() {
 }
 
 #[test]
+fn balanced_patch_keeps_the_peak_between_nearly_tied_endpoints() {
+    let polygon = [
+        (0., 0.),
+        (49.5, 39.9964),
+        (50., 40.),
+        (50.5, 39.9964),
+        (100., 0.),
+        (50., -40.),
+    ];
+    let expected = [
+        Vec3::ZERO,
+        Vec3::new(50., -40., 0.),
+        Vec3::X * 100.,
+        Vec3::new(50., 40., 0.),
+    ];
+    for sign in [-1., 1.] {
+        for shift in 0..polygon.len() {
+            let mut points = polygon.map(|(x, y)| ManifoldPoint3d {
+                point: Vec3::new(x, sign * y, 0.),
+                ..Default::default()
+            });
+            points.rotate_left(shift);
+            let kept = super::types::reduce_cluster_points(&mut points, polygon.len(), Vec3::Z);
+            assert_eq!(kept, 4);
+            let patch = &points[..kept];
+            for point in expected {
+                assert!(
+                    patch.iter().any(|p| p.point == point),
+                    "missing {point:?} in {patch:?}"
+                );
+            }
+            let sum = patch.iter().fold(Vec3::ZERO, |sum, p| sum + p.point);
+            assert_eq!(sum * 0.25, Vec3::new(50., 0., 0.));
+        }
+    }
+}
+
+#[test]
 fn rotated_regular_even_polygons_reduce_to_balanced_rectangles() {
     use super::types::reduce_cluster_points;
     for sides in [6usize, 10usize] {

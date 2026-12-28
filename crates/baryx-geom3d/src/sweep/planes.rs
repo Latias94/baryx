@@ -233,6 +233,7 @@ fn project_planes(
         })
     };
     let mut retry_subsets = false;
+    let mut rejected = None;
     for _ in 0..96 {
         let before = best;
         let mut changed = false;
@@ -318,18 +319,32 @@ fn project_planes(
                 retry_subsets = false;
                 break;
             }
+            rejected = candidate.or(rejected);
             retry_subsets = count >= 3;
         }
         if before == best && !changed {
             break;
         }
     }
-    // Enumerate once on the final dual support, never in the iteration loop.
-    if retry_subsets {
-        let active = walls()
-            .zip(pushes)
-            .filter_map(|(row, push)| (push > 0.).then_some(row));
-        if let Some((v, dir)) = polish_subsets(input, planes, cap, active) {
+    // An inactive wall can block the analytic solution long before the
+    // slow primal iterate reaches it. Include both sets of violations.
+    if dual && (retry_subsets || !feasible_projection(best, walls(), cap)) {
+        let mut omitted = false;
+        let active = walls().zip(pushes).filter_map(|((n, h), push)| {
+            let include = push > 0. || n.dot(best) < h || rejected.is_some_and(|v| n.dot(v) < h);
+            omitted |= !include;
+            include.then_some((n, h))
+        });
+        let solution = polish_subsets(input, planes, cap, active).or_else(|| {
+            // The distinct rows already keep the strictest parallel offset.
+            // Bound the exhaustive retry, including its original-plane checks.
+            if omitted && planes.len() <= distinct.len() {
+                polish_subsets(input, planes, cap, walls())
+            } else {
+                None
+            }
+        });
+        if let Some((v, dir)) = solution {
             best = v;
             slide_inward = dir;
         }
@@ -585,6 +600,43 @@ mod tests {
                 target,
             );
         });
+    }
+
+    #[test]
+    fn inactive_wall_blocks_the_two_wall_projection_without_losing_slide() {
+        let eps = 1. / 1024.;
+        let walls = [
+            ConstraintPlane3d {
+                normal: Vec3::X,
+                offset: 1.,
+            },
+            ConstraintPlane3d {
+                normal: Vec3::new(-1., eps, 0.),
+                offset: -1.,
+            },
+            ConstraintPlane3d {
+                normal: Vec3::new(-1., eps / 4., 0.),
+                offset: -1. + eps / 4.,
+            },
+        ];
+        let input = Vec3::new(0., -1., 1.);
+        let cap = Vec3::splat(10.);
+        check_projection(0, &walls, input, cap, Vec3::splat(1.));
+
+        // Above the exhaustive retry limit, the rejected candidate alone
+        // must bring the third wall into the reduced search.
+        let mut repeated = [walls[0]; 65];
+        repeated[..3].copy_from_slice(&walls);
+        check_projection(1, &repeated, input, cap, Vec3::splat(1.));
+
+        // z - y >= 1 accepts both the iterate and the two-wall optimum.
+        // Only the full retry can see that the third wall also forces z >= 2.
+        let fourth = ConstraintPlane3d {
+            normal: Vec3::Z - Vec3::Y,
+            offset: 1.,
+        };
+        let extended = [walls[0], walls[1], walls[2], fourth];
+        check_projection(2, &extended, input, cap, Vec3::new(1., 1., 2.));
     }
 
     #[test]
