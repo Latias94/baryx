@@ -113,10 +113,14 @@ impl Budget {
     pub(super) fn integrate_position(&self, v: &mut BodyState3d) -> bool {
         let max_rot = ::core::f32::consts::FRAC_PI_2;
         if !self.kinematic {
-            // Let constraints resolve large finite momenta before testing the
-            // residual velocity. Prescribed kinematic motion has no dynamic cap.
-            if exceeds_velocity_limit(v.lin_vel) || exceeds_velocity_limit(v.ang_vel) {
+            // Let constraints resolve large finite momenta across all substeps before
+            // `finish_motion` quarantines any residual overflow velocity. Prescribed
+            // kinematic motion has no dynamic cap.
+            if !v.lin_vel.is_finite() || !v.ang_vel.is_finite() {
                 step::quarantine(v);
+                return false;
+            }
+            if exceeds_velocity_limit(v.lin_vel) || exceeds_velocity_limit(v.ang_vel) {
                 return false;
             }
             let travel_velocity = self.bounded_linear(v.lin_vel);
