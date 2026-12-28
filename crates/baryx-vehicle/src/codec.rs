@@ -61,7 +61,7 @@ impl<P: WorldPos3 + 'static> VehicleCodec3d<P> {
         let (frame, pairs) = FrameCodec::<P>::new(binding.config, &binding.desc, controls)
             .decode(r.bytes(r.remaining())?)?;
         let mut block = binding.block(frame, drive);
-        block.pairs = pairs;
+        block.pairs.extend(pairs);
         Ok(block)
     }
 }
@@ -568,14 +568,14 @@ fn veh3_rejects_nonphysical_and_noncanonical_frame_words() {
     }
 }
 
-#[test]
-fn veh3_rejects_indefinite_and_asymmetric_link_responses() {
+#[cfg(test)]
+fn coupled_supports(n: usize, correlation: f32) -> VehicleConstraint<Vec3> {
     use crate::mobility::{LinkPair, LinkSupport};
-    let desc = VehicleDesc3d::new(alloc::vec![WheelDesc3d::new(Vec3::ZERO);2]);
+    let desc = VehicleDesc3d::new(alloc::vec![WheelDesc3d::new(Vec3::ZERO);n]);
     let (binding, drive) = Binding::new(1, BodyId::from_raw(0, 1), Kind::Car, desc).unwrap();
     let mut frame = crate::state::Frame::<Vec3>::new(binding.desc.engine.idle_rpm);
     let identity = core::array::from_fn(|i| core::array::from_fn(|j| if i == j { 1. } else { 0. }));
-    for i in 0..2 {
+    for i in 0..n {
         frame.wheels[i].grounded = true;
         frame.wheels[i].contact_body = Some(BodyId::from_raw(1, 2));
         frame.wheels[i].shape_id = Some(baryx_3d::ShapeId::from_raw(i as u32, 1));
@@ -590,21 +590,65 @@ fn veh3_rejects_indefinite_and_asymmetric_link_responses() {
         });
     }
     let mut block = binding.block(frame, drive);
-    block
-        .pairs
-        .push(LinkPair::new(&block.frame, [1, 0], identity).unwrap());
-    let codec = VehicleCodec3d::<Vec3>::default();
-    let mut bytes = Vec::new();
-    codec.encode_payload(&block, &mut bytes).unwrap();
-    codec.validate_payload(&bytes).unwrap();
-    for start in [bytes.len() - 36 * 4, bytes.len() - (3 * 36 + 1) * 4] {
-        for entries in [&[(7usize, -1f32)][..], &[(1, 0.1)], &[(1, 2.), (6, 2.)]] {
-            let mut bad = bytes.clone();
-            for &(index, x) in entries {
-                let pos = start + 4 * index;
-                bad[pos..pos + 4].copy_from_slice(&x.to_le_bytes());
-            }
-            assert!(codec.validate_payload(&bad).is_err());
+    for i in 0..n {
+        for j in 0..i {
+            block.pairs.push(LinkPair {
+                wheels: [i, j],
+                cross: identity.map(|row| row.map(|x| x * correlation)),
+            });
         }
     }
+    block
+}
+
+#[cfg(test)]
+fn validate_encoded(block: &VehicleConstraint<Vec3>) -> Result {
+    let codec = VehicleCodec3d::<Vec3>::default();
+    let mut bytes = Vec::new();
+    codec.encode_payload(block, &mut bytes).unwrap();
+    codec.validate_payload(&bytes)
+}
+
+#[test]
+fn veh3_rejects_indefinite_and_asymmetric_link_responses() {
+    let mut block = coupled_supports(2, 0.);
+    validate_encoded(&block).unwrap();
+    let identity = block.frame.links[0].unwrap().inverse;
+    for entries in [&[(7usize, -1f32)][..], &[(1, 0.1)], &[(1, 2.), (6, 2.)]] {
+        let mut m = identity;
+        for &(index, x) in entries {
+            m[index / 6][index % 6] = x;
+        }
+        block.frame.links[0].as_mut().unwrap().inverse = m;
+        assert!(validate_encoded(&block).is_err());
+    }
+    for symmetric in [false, true] {
+        let mut m = [[0.; 6]; 6];
+        m[0][0] = 1_048_576.;
+        m[1][2] = 1.;
+        if symmetric {
+            m[2][1] = 1.;
+        }
+        block.frame.links[0].as_mut().unwrap().inverse = m;
+        assert!(validate_encoded(&block).is_err());
+        // Exercise normalization also when neither of the small axes is locked.
+        m[1][1] = 0.25;
+        m[2][2] = 0.25;
+        block.frame.links[0].as_mut().unwrap().inverse = m;
+        assert!(validate_encoded(&block).is_err());
+    }
+}
+
+#[test]
+fn veh3_requires_passivity_of_the_entire_link_system() {
+    assert!(validate_encoded(&coupled_supports(2, -2.)).is_err());
+    // Every pair is passive, but the collective eigenvalue 1 + 2*r is negative.
+    validate_encoded(&coupled_supports(2, -0.75)).unwrap();
+    assert!(validate_encoded(&coupled_supports(3, -0.75)).is_err());
+    validate_encoded(&coupled_supports(3, -0.5)).unwrap();
+    let mut block = coupled_supports(2, 0.);
+    block.pairs[0].cross[1][5] = -1.;
+    validate_encoded(&block).unwrap();
+    block.pairs[0].cross[1][5] = -1.01;
+    assert!(validate_encoded(&block).is_err());
 }

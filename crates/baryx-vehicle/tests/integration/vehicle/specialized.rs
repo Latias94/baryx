@@ -979,3 +979,64 @@ fn stored_input_preserves_wake_error_and_retries_after_reader_release() {
     assert_eq!(w.is_body_awake(body), Some(true));
     assert_eq!(bike.input(&w).unwrap().throttle, 0.5);
 }
+
+fn split_bridge() -> World3d {
+    let mut w = world();
+    let body = LinkBody::from_diagonal(500., Vec3::ZERO, Vec3::splat(500.));
+    let mut tree = ArticulationTree::new(Base::Floating(body), Transform3::IDENTITY).unwrap();
+    tree.add_link(
+        0,
+        Transform3::IDENTITY,
+        body,
+        ArticulationJoint::Fixed,
+        JointState::default(),
+    )
+    .unwrap();
+    let tree = w.create_articulation(tree).unwrap();
+    for (i, z) in [0.8, -0.8].into_iter().enumerate() {
+        let link = w.articulation_link(tree, i).unwrap();
+        let mut road = box_shape(Vec3::new(2., 0.1, 0.7), 0.);
+        road.local_transform.p = Vec3::new(0., -0.1, z);
+        w.attach_articulation_shape(link, road).unwrap();
+    }
+    w
+}
+
+macro_rules! check_support_checkpoint {
+    ($factory:ident, $desc:expr) => {{
+        let mut w = split_bridge();
+        let mut controller = $factory(&mut w, BodyDesc3d::dynamic_at(Vec3::Y * 0.7), $desc);
+        let unprepared = controller.capture_state(&w).unwrap();
+        controller
+            .prepare_step(&mut w, DT, Default::default())
+            .unwrap();
+        let link = |i| {
+            let wheel = controller.wheel_state(&w, i).unwrap();
+            w.articulation_shape(wheel.shape_id.unwrap()).unwrap().0
+        };
+        assert_ne!(link(0), link(1));
+        let prepared = controller.capture_state(&w).unwrap();
+        let digest = w.state_digest(DigestMode::ExactInternal).unwrap();
+        let mut snapshot = World3dSnapshot::default();
+        w.capture_snapshot(&mut snapshot);
+        w.step(DT).unwrap();
+        let after = w.state_digest(DigestMode::ExactInternal).unwrap();
+        w.restore_snapshot(&snapshot).unwrap();
+        controller.restore_state(&mut w, &unprepared).unwrap();
+        controller.restore_state(&mut w, &prepared).unwrap();
+        assert_eq!(digest, w.state_digest(DigestMode::ExactInternal).unwrap());
+        controller.restore_prepared_supports(&mut w).unwrap();
+        w.step(DT).unwrap();
+        assert_eq!(after, w.state_digest(DigestMode::ExactInternal).unwrap());
+    }};
+}
+
+#[test]
+fn motorcycle_checkpoint_restores_coupled_supports_and_replays() {
+    check_support_checkpoint!(bike, MotorcycleDesc3d::default());
+}
+
+#[test]
+fn tracked_checkpoint_restores_coupled_supports_and_replays() {
+    check_support_checkpoint!(tracks, TrackedVehicleDesc3d::new(2, 1.8, 1.6));
+}

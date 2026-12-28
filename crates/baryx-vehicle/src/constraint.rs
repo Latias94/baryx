@@ -80,7 +80,14 @@ impl Binding {
     pub fn block<P: WorldPos3>(&self, frame: Frame<P>, drive: Drivetrain) -> VehicleConstraint<P> {
         VehicleConstraint {
             binding: self.clone(),
-            pairs: Vec::new(),
+            // Specialized controllers can restore an inline checkpoint into
+            // a fresh constraint before it has prepared any contacts.
+            pairs: if matches!(self.kind, Kind::Car) {
+                Vec::new()
+            } else {
+                let n = self.desc.wheels.len();
+                Vec::with_capacity(n * (n - 1) / 2)
+            },
             frame,
             work: Box::new(Work {
                 drive,
@@ -808,7 +815,7 @@ impl<P: WorldPos3> Frame<P> {
             } else {
                 continue;
             };
-            let delta = pair.cross.response(corner.ground_arm, j);
+            let delta = pair.response(source, corner.ground_arm, j);
             supports[destination].v += delta.v;
             supports[destination].w += delta.w;
         }
@@ -832,4 +839,131 @@ impl<P: WorldPos3> Frame<P> {
         self.ext_corners[i] = Default::default();
         self.links[i] = None;
     }
+}
+
+#[test]
+fn eccentric_hinge_transfers_wheel_impulses_reciprocally_without_adding_energy() {
+    use crate::{SpringSettings, VehicleController3d, WheelDesc3d};
+    use baryx_3d::*;
+    let mut w = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            substeps: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+    // Izz = 2 * 0.25 + 0.125 * 2^2 = 1 about the hinge.
+    let body = LinkBody::from_diagonal(0.125, Vec3::ZERO, Vec3::splat(0.25));
+    tree.add_link(
+        0,
+        Transform3::IDENTITY,
+        body,
+        ArticulationJoint::Revolute {
+            axis: Vec3::Z,
+            limits: None,
+            drive: None,
+        },
+        JointState::default(),
+    )
+    .unwrap();
+    tree.add_link(
+        1,
+        Transform3 {
+            p: Vec3::X * 2.,
+            q: Quat::IDENTITY,
+        },
+        body,
+        ArticulationJoint::Fixed,
+        JointState::default(),
+    )
+    .unwrap();
+    let tree = w.create_articulation(tree).unwrap();
+    let points = [-0.5, 0.5].map(|z| Vec3::new(1., 0., z));
+    for (i, p) in points.into_iter().enumerate() {
+        let link = w.articulation_link(tree, i + 1).unwrap();
+        let mut shape = ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(0.4, 0.1, 0.4)).unwrap(),
+        ));
+        shape.local_transform.p = p - w.articulation_link_pose(link).unwrap().p - Vec3::Y * 0.1;
+        w.attach_articulation_shape(link, shape).unwrap();
+    }
+    let mut chassis = BodyDesc3d::dynamic_at(Vec3::new(1., 0.75, 0.));
+    chassis.fixed_rotation = true;
+    chassis.linear_velocity = -Vec3::Y;
+    let chassis = w.create_body(chassis).unwrap();
+    let mut hull = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.25)).unwrap()));
+    hull.density = 80.; // 10 kg
+    w.attach_shape(chassis, hull).unwrap();
+    let wheels = points.map(|p| {
+        let mut wheel = WheelDesc3d::new(p - Vec3::X);
+        wheel.suspension.spring = SpringSettings::Rates {
+            stiffness: 100.,
+            bump_damping: 1e7,
+            rebound_damping: 1e7,
+        };
+        wheel
+    });
+    let mut car =
+        VehicleController3d::register(&mut w, 1, chassis, VehicleDesc3d::new(wheels.into()))
+            .unwrap();
+    let dt = 1. / 60.;
+    car.prepare_step(&mut w, dt, Default::default()).unwrap();
+    let block = w
+        .user_constraint::<VehicleConstraint<Vec3>>(car.constraint_id())
+        .unwrap();
+    let [pair] = block.pairs.as_slice() else {
+        panic!("expected one support pair")
+    };
+    // Wheel 1 is B. The stored B -> A block has [vy,wz] rows [[0,0],[2,1]].
+    assert_eq!(pair.wheels, [1, 0]);
+    assert_eq!([pair.cross[1][5], pair.cross[5][1]], [0., 2.]);
+    // The singular diagonal at A makes a transposed wire block fail PSD validation.
+    let codec = FrameCodec::new(
+        block.binding.config,
+        &block.binding.desc,
+        block.frame.controls,
+    );
+    let mut bytes = Vec::new();
+    codec.visit(&block.frame, &block.pairs, |x| {
+        bytes.extend_from_slice(&x.to_le_bytes())
+    });
+    let (decoded, pairs) = codec.decode(&bytes).unwrap();
+    assert_eq!(pairs, block.pairs);
+    let block = w
+        .user_constraint_mut::<VehicleConstraint<Vec3>>(car.constraint_id())
+        .unwrap();
+    block.frame = decoded;
+    block.pairs = pairs;
+    car.restore_prepared_supports(&mut w).unwrap();
+    let block = w
+        .user_constraint::<VehicleConstraint<Vec3>>(car.constraint_id())
+        .unwrap();
+    let frame = &block.frame;
+    for source in 0..2 {
+        let mut supports = [Motion::default(); MAX_WHEELS];
+        frame.scatter_support(
+            &mut supports,
+            &block.pairs,
+            source,
+            frame.corners[source],
+            Vec3::Y,
+        );
+        for i in 0..2 {
+            let motion = supports[i];
+            assert_eq!(motion.w, Vec3::Z);
+            assert_eq!(motion.v, Vec3::Y * (2. * i as f32));
+            assert_eq!(motion.at(frame.corners[i].ground_arm).y, 1.);
+        }
+    }
+    w.step(dt).unwrap();
+    let omega = w
+        .articulation_link_velocity(w.articulation_link(tree, 1).unwrap())
+        .unwrap()
+        .angular
+        .z;
+    let v = w.body_velocity(chassis).unwrap().0;
+    let energy = 5. * v.length_squared() + 0.5 * omega * omega;
+    assert!(omega < -0.8 && energy <= 5. + 1e-5, "{omega}, {energy} J");
 }

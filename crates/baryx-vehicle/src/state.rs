@@ -1,4 +1,4 @@
-use crate::mobility::{LinkPair, LinkSupport, Mobility, validate_response};
+use crate::mobility::{LinkPair, LinkSupport, Mobility, validate_coupled, validate_response};
 use alloc::vec::Vec;
 use baryx_3d::{ShapeId, SymMat3};
 use core::marker::PhantomData;
@@ -542,7 +542,7 @@ impl<P: WorldPos3> FrameCodec<P> {
             for pair in pairs {
                 let [i, j] = pair.wheels;
                 emit((i * MAX_WHEELS + j) as u32);
-                for row in pair.relative {
+                for row in pair.cross {
                     push_words(&mut emit, row.map(bits));
                 }
             }
@@ -673,6 +673,7 @@ impl<P: WorldPos3> FrameCodec<P> {
                 }
                 require(frame.wheels[i].grounded && frame.corners[i].dynamic == 0.)?;
                 let inverse = reader.response()?;
+                validate_response(&inverse)?;
                 frame.links[i] = Some(LinkSupport { id: None, inverse });
             }
             let mut previous = 0;
@@ -687,10 +688,14 @@ impl<P: WorldPos3> FrameCodec<P> {
                         && frame.links[j].is_some()
                         && frame.wheels[i].contact_body == frame.wheels[j].contact_body,
                 )?;
-                pairs.push(LinkPair::new(&frame, [i, j], reader.response()?)?);
+                pairs.push(LinkPair {
+                    wheels: [i, j],
+                    cross: reader.response()?,
+                });
                 previous = key;
             }
         }
+        validate_coupled(&frame.links, &pairs)?;
         Ok((frame, pairs))
     }
 }
@@ -764,7 +769,6 @@ impl<I: Iterator<Item = u32>> Reader<I> {
                 *x = self.scalar()?;
             }
         }
-        validate_response(&matrix)?;
         Ok(matrix)
     }
     fn double_word(&mut self) -> Result<u64> {

@@ -377,7 +377,8 @@ controller_api!(
     MotorcycleDesc3d,
     MotorcycleInput3d,
     MotorcycleState3d,
-    Motorcycle
+    Motorcycle,
+    2
 );
 
 impl<P: WorldPos3 + 'static> MotorcycleController3d<P> {

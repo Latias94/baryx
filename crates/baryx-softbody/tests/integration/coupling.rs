@@ -855,3 +855,141 @@ fn rotating_offset_sphere_sweeps_the_mass_center_arc() {
             .any(|hit| hit.body == id && hit.impulse.length() > 0.)
     );
 }
+
+#[test]
+fn eccentric_hinge_preserves_passivity_at_opposite_contact_arms() {
+    let mut w = World3d::new();
+    w.set_gravity(Vec3::ZERO).unwrap();
+    let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+    // Izz = 2 * 0.25 + 0.125 * 2^2 = 1 about the hinge.
+    let body = LinkBody::from_diagonal(0.125, Vec3::ZERO, Vec3::splat(0.25));
+    tree.add_link(
+        0,
+        Transform3::IDENTITY,
+        body,
+        ArticulationJoint::Revolute {
+            axis: Vec3::Z,
+            limits: None,
+            drive: None,
+        },
+        JointState::default(),
+    )
+    .unwrap();
+    tree.add_link(
+        1,
+        Transform3 {
+            p: Vec3::X * 2.,
+            q: Quat::IDENTITY,
+        },
+        body,
+        ArticulationJoint::Fixed,
+        JointState::default(),
+    )
+    .unwrap();
+    let tree = w.create_articulation(tree).unwrap();
+    let points = [-0.5, 0.5].map(|z| Vec3::new(1., 0., z));
+    for (i, p) in points.into_iter().enumerate() {
+        let link = w.articulation_link(tree, i + 1).unwrap();
+        let mut shape = ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(0.4, 0.1, 0.4)).unwrap(),
+        ));
+        shape.local_transform.p = p - w.articulation_link_pose(link).unwrap().p - Vec3::Y * 0.1;
+        shape.friction = 0.;
+        shape.restitution = 0.;
+        w.attach_articulation_shape(link, shape).unwrap();
+    }
+    let asset = SoftBodyAsset3d::try_new(
+        points.into(),
+        vec![0.1; 2],
+        vec![0.1; 2],
+        vec![],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let mut soft = SoftBodyController3d::new(
+        asset,
+        BodyPose3d::new(Vec3::Y * 0.1, Quat::IDENTITY),
+        SoftBodyConfig3d {
+            substeps: 1,
+            damping: 0.,
+            friction: 0.,
+            restitution: 0.,
+            collision_margin: 0.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for i in 0..2 {
+        soft.apply_particle_impulse(i, -Vec3::Y * 10.).unwrap();
+    }
+    let particle_energy = |soft: &mut SoftBodyController3d| {
+        soft.particle_velocities()
+            .iter()
+            .map(|v| 5. * v.length_squared())
+            .sum::<f32>()
+    };
+    assert_eq!(particle_energy(&mut soft), 10.);
+    soft.step(&mut w, DT).unwrap();
+    assert_eq!(soft.manifold().len(), 2);
+    let omega = w
+        .articulation_link_velocity(w.articulation_link(tree, 1).unwrap())
+        .unwrap()
+        .angular
+        .z;
+    let energy = particle_energy(&mut soft) + 0.5 * omega * omega;
+    assert!(omega < -0.9 && energy <= 10. + 1e-5, "{omega}, {energy} J");
+}
+
+#[test]
+fn spinning_sphere_transfers_a_shallow_face_impact_between_vertices() {
+    let mut w = World3d::new();
+    w.set_gravity(Vec3::ZERO).unwrap();
+    let id = w
+        .create_body(BodyDesc3d::kinematic_at(Vec3::Y * 1.001))
+        .unwrap();
+    w.attach_shape(
+        id,
+        ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.).unwrap())),
+    )
+    .unwrap();
+    w.set_kinematic_target(
+        id,
+        Vec3::Y * 0.999,
+        Quat::from_axis_angle(Vec3::Y, std::f32::consts::FRAC_PI_2),
+    )
+    .unwrap();
+    let asset = SoftBodyAsset3d::try_new(
+        vec![
+            Vec3::new(-5., 0., -5.),
+            Vec3::new(5., 0., -5.),
+            Vec3::Z * 5.,
+        ],
+        vec![1.; 3],
+        vec![0.005; 3],
+        vec![],
+        vec![],
+        vec![],
+    )
+    .unwrap()
+    .with_faces(vec![[0, 1, 2]])
+    .unwrap();
+    let mut cloth = SoftBodyController3d::new(
+        asset,
+        BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+        SoftBodyConfig3d {
+            substeps: 1,
+            damping: 0.,
+            collision_margin: 0.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    cloth.step(&mut w, DT).unwrap();
+    let [hit] = cloth.manifold().particle_contacts() else {
+        panic!("{:?}", cloth.manifold())
+    };
+    assert_eq!(hit.body, id);
+    assert!(hit.impulse.y < 0. && hit.penetration > 0., "{hit:?}");
+    assert!(cloth.particle_velocities().iter().all(|v| v.y < 0.));
+}

@@ -73,11 +73,25 @@ struct CachedBody<P> {
 
 type SpatialResponse = [[f64; 6]; 6];
 
-fn spatial_delta(response: &SpatialResponse, j: Vec3, torque: Vec3) -> (Vec3, Vec3) {
+fn spatial_delta(
+    response: &SpatialResponse,
+    transpose: bool,
+    j: Vec3,
+    torque: Vec3,
+) -> (Vec3, Vec3) {
     let wrench = [j.x, j.y, j.z, torque.x, torque.y, torque.z].map(f64::from);
-    let [x, y, z, wx, wy, wz] = response
-        .each_ref()
-        .map(|row| row.iter().zip(wrench).map(|(m, v)| m * v).sum::<f64>() as f32);
+    let [x, y, z, wx, wy, wz] = core::array::from_fn(|r| {
+        (0..6)
+            .map(|c| {
+                let m = if transpose {
+                    response[c][r]
+                } else {
+                    response[r][c]
+                };
+                m * wrench[c]
+            })
+            .sum::<f64>() as f32
+    });
     (Vec3::new(x, y, z), Vec3::new(wx, wy, wz))
 }
 
@@ -105,7 +119,7 @@ fn scatter_link_impulse<P: WorldPos3>(
             let lo = (source - start).min(offset);
             &cross[base + hi * (hi - 1) / 2 + lo]
         };
-        let (v, w) = spatial_delta(delta, j, l);
+        let (v, w) = spatial_delta(delta, source < start + offset, j, l);
         dst.link_dv += v;
         dst.link_dw += w;
         dst.lin_vel_w += v;
@@ -120,7 +134,7 @@ impl<P: WorldPos3> CachedBody<P> {
     // Spatial response at the inboard frame, linear first. Retain the off-diagonal
     // translation/rotation blocks, which are generally nonzero for constrained links.
     fn link_delta(&self, j: Vec3, torque: Vec3) -> (Vec3, Vec3) {
-        spatial_delta(&self.response, j, torque)
+        spatial_delta(&self.response, false, j, torque)
     }
 
     fn link_weight(&self, q: Quat, arm: Vec3, axis: Vec3) -> f32 {
@@ -879,18 +893,14 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 a.pair_base = base;
                 a.gravity_accel = gravity;
                 for b in &left[start..] {
-                    let pair = world.articulation_paired_spatial_response(
+                    // Store high index -> low index. Reciprocity gives the reverse transpose.
+                    let pair = world.articulation_cross_spatial_response(
                         a.link.ok_or(PhysicsError::InvalidHandle)?,
                         a.start_pos_world,
                         b.link.ok_or(PhysicsError::InvalidHandle)?,
                         b.start_pos_world,
                     )?;
-                    // Polarize the relative response (Ja-Jb) M^-1 (Ja-Jb)^T.
-                    self.cross_responses.push(core::array::from_fn(|r| {
-                        core::array::from_fn(|c| {
-                            0.5 * (a.response[r][c] + b.response[r][c] - pair[r][c])
-                        })
-                    }));
+                    self.cross_responses.push(pair);
                 }
             }
             start = end;
@@ -1410,6 +1420,12 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             let local_pt = cs_local_tf.transform_point(local_center);
             let turn = rotation_angle(rb.prev_rot, rb.cur_rot);
             let orbit = (local_pt - local_com).length();
+            // A sphere's self-spin never changes its support plane.
+            let angular_radius = if matches!(cs.shape.baked(), Shape3d::Sphere(_)) {
+                (cs_local_tf.p - local_com).length()
+            } else {
+                orbit + shape_radius
+            };
             let mut motion = FaceSweep {
                 shape: support,
                 local: cs_local_tf,
@@ -1421,7 +1437,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                     p: rb.cur_pos,
                     q: rb.cur_rot,
                 },
-                angular_bound: turn * (orbit + shape_radius),
+                angular_bound: turn * angular_radius,
                 margin: c.collision_margin,
             };
             let s0 = rb.prev_pos + rb.prev_rot.rotate(local_pt);

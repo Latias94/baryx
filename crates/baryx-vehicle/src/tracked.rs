@@ -302,7 +302,8 @@ controller_api!(
     TrackedVehicleDesc3d,
     TrackedVehicleInput3d,
     TrackedVehicleState3d,
-    Tracked
+    Tracked,
+    MAX_WHEELS
 );
 
 impl<P: WorldPos3 + 'static> TrackedVehicleController3d<P> {

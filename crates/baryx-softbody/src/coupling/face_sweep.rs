@@ -60,7 +60,9 @@ impl FaceSweep<'_> {
         }
         let mut t = 0.;
         let mut normal = Vec3::ZERO;
-        for _ in 0..64 {
+        const ADVANCES: usize = 64;
+        const SAMPLES: usize = 16;
+        for step in 0..=ADVANCES + SAMPLES {
             let vertices = core::array::from_fn(|i| start[i] + travel[i] * t);
             let tri = Triangle(vertices);
             let q = self.start.q.slerp(self.end.q, t);
@@ -104,6 +106,16 @@ impl FaceSweep<'_> {
                     depth: max_f32(0., depth),
                     toi: t,
                 });
+            }
+            // A loose angular bound can stall conservative advancement. Sample
+            // the remaining interval in order, including its midpoint and end.
+            if step >= ADVANCES {
+                let remaining = ADVANCES + SAMPLES - step;
+                if remaining == 0 {
+                    break;
+                }
+                t += (1. - t) / remaining as f32;
+                continue;
             }
             let [a, b, c] = relative.map(|travel| travel.dot(normal));
             let speed = max_f32(max_f32(a, b), c) + self.angular_bound;
@@ -200,4 +212,40 @@ fn closest_triangle_weights(p: Vec3, [a, b, c]: [Vec3; 3]) -> [f32; 3] {
     } else {
         [1.0 / 3.0; 3]
     }
+}
+
+#[test]
+fn eccentric_sphere_with_loose_orbital_bound_still_reaches_the_face() {
+    use baryx_3d::{Quat, Sphere3d};
+    let sphere = Sphere3d::try_new(1.).unwrap();
+    let turn = core::f32::consts::FRAC_PI_2;
+    // The offset is parallel to the spin axis. The orbital bound vastly
+    // exceeds the actual closing speed, exhausting the advancement budget.
+    let mut sweep = FaceSweep {
+        shape: &sphere,
+        local: Transform3 {
+            p: Vec3::Y,
+            q: Quat::IDENTITY,
+        },
+        start: Transform3 {
+            p: Vec3::Y * 0.001,
+            q: Quat::IDENTITY,
+        },
+        end: Transform3 {
+            p: -Vec3::Y * 0.001,
+            q: Quat::from_axis_angle(Vec3::Y, turn),
+        },
+        angular_bound: turn,
+        margin: 0.,
+    };
+    let face = [
+        Vec3::new(-5., 0., -5.),
+        Vec3::new(5., 0., -5.),
+        Vec3::Z * 5.,
+    ];
+    let cast = |s: &FaceSweep<'_>| s.cast(face, [Vec3::ZERO; 3], face, Vec3::ZERO);
+    let hit = cast(&sweep).unwrap();
+    assert!((0.49..0.57).contains(&hit.toi) && hit.depth > 0.);
+    sweep.end.p = Vec3::Y * 0.0001;
+    assert!(cast(&sweep).is_none());
 }
