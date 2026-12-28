@@ -163,7 +163,34 @@ pub struct UnifiedShapeCastHit3d<P = Vec3> {
     /// Collider identity.
     pub shape_id: ShapeId,
 }
-impl<P: WorldPos3> QueryContext3d<'_, P> {
+impl<'a, P: WorldPos3> QueryContext3d<'a, P> {
+    /// Resolve a live link collider in constant time, including its generation.
+    pub fn articulation_shape(&self, id: ShapeId) -> Option<(ArticulationLinkId, &'a ShapeDesc3d)> {
+        let (tree, c) = match self.links {
+            LinkView::Live(t) => {
+                let &(i, j) = t.link_indices.get(id.index as usize)?;
+                let e = t.entries.get(i)?;
+                (e.id, e.shapes.get(j)?)
+            }
+            LinkView::Frozen(t) => {
+                let (tree, _, c, _) = t.poses.get(id.index as usize)?.as_ref()?;
+                (*tree, c)
+            }
+        };
+        (c.id == id).then_some((ArticulationLinkId(tree, c.link), &c.desc))
+    }
+    /// Visit link shapes overlapping a world-space AABB. Poses are relative to origin.
+    pub fn visit_articulation_shapes_in_aabb(
+        &self,
+        origin: P,
+        area: Aabb3,
+        filter: impl Into<QueryFilter3d>,
+        visit: impl FnMut(ArticulationLinkId, ShapeId, &ShapeDesc3d, Transform3),
+    ) -> Res {
+        finite(valid_pos(origin) && area.min.is_finite() && area.max.is_finite())?;
+        check(area.intersects(area))?;
+        self.visit_link_area(origin, area, filter.into().validated()?, visit)
+    }
     fn filtered_links(
         &self,
         origin: DVec3,

@@ -467,12 +467,12 @@ impl JointDesc3d {
                     AngularLimitRange3d::Locked(target) => abs_f32(wrap(v - target)) > tol,
                     AngularLimitRange3d::Limited(lo, hi) => {
                         let (dl, du) = limit_gaps(v, lo, hi, true);
-                        dl < -tol || du > tol
+                        self.limit_spring.is_none() && (dl < -tol || du > tol)
                     }
                 }
             } else {
                 let (lo, hi) = limit_gaps(v, l, u, false);
-                lo < -tol || hi > tol
+                (l == u || self.limit_spring.is_none()) && (lo < -tol || hi > tol)
             }
         };
         let anchor = gap.length_squared() > tol * tol;
@@ -529,6 +529,10 @@ impl JointDesc3d {
                 }
                 let ay = st.plane_half_cone_angle;
                 let az = st.normal_half_cone_angle;
+                if self.limit_spring.is_some() && (ay > 1e-4 || az > 1e-4) {
+                    return (ay <= 1e-4 && abs_f32(st_angles[1]) > tol)
+                        || (az <= 1e-4 && abs_f32(st_angles[2]) > tol);
+                }
                 if ay <= 1e-4 && az <= 1e-4 {
                     let (_, [c0, c1]) = hinge_perpendicular_rows(a, b);
                     c0 * c0 + c1 * c1 > tol * tol
@@ -603,8 +607,12 @@ impl JointDesc3d {
                     let violates = match path.classify_limit_arc(cur_s, lo_f, hi_f) {
                         crate::path::LimitArcClass::Locked(err) => abs_f32(err) > tol,
                         crate::path::LimitArcClass::Inside { .. } => false,
-                        crate::path::LimitArcClass::Below(err) => -err > tol,
-                        crate::path::LimitArcClass::Above(err) => err > tol,
+                        crate::path::LimitArcClass::Below(err) => {
+                            self.limit_spring.is_none() && -err > tol
+                        }
+                        crate::path::LimitArcClass::Above(err) => {
+                            self.limit_spring.is_none() && err > tol
+                        }
                     };
                     if violates {
                         return true;

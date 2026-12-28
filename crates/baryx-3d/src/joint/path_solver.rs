@@ -188,7 +188,7 @@ impl Joint {
             {
                 crate::path::LimitArcClass::Locked(err) => (err, -f32::MAX, f32::MAX, 0.0, true),
                 crate::path::LimitArcClass::Inside { dist_lo, dist_hi } => {
-                    if warm {
+                    if warm || self.limit_softness.is_some() {
                         *cache = 0.0;
                         (0.0, 0.0, 0.0, 0.0, false)
                     } else if v_t * h < -dist_lo {
@@ -218,7 +218,13 @@ impl Joint {
                 if !warm {
                     let den = t_world.dot(response(a, b, ra_eff, rb, t_world));
                     if den > 1e-20 && den.is_finite() {
-                        let c = if speculative { Softness::RIGID } else { s_lin };
+                        let c = if speculative {
+                            Softness::RIGID
+                        } else if lo_f == hi_f {
+                            s_lin
+                        } else {
+                            self.limit_softness.unwrap_or(s_lin)
+                        };
                         let dp = -c.mass_scale * (v_t - target + c.bias_rate * error) / den
                             - c.impulse_scale * p;
                         *cache = flush_subnormal_f32(clamp_f32(p + dp, lo_imp, hi_imp));

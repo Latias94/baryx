@@ -74,6 +74,8 @@ only_3d = [
     "articulation_paired_angular_response",
     "articulation_paired_impulse_response",
     "articulation_paired_spatial_response",
+    "articulation_shape",
+    "visit_articulation_shapes_in_aabb",
     "attach_articulation_shape",
     "cast_ray_articulation",
     "cast_shape_articulation",

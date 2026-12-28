@@ -10,6 +10,20 @@ use crate::simd::{
     exp_slice, ln_slice, powf_slice, sin_cos_slice, sqrt_slice, sum_f32, sum_sq_f32,
 };
 
+fn parity_lane_f32(x: f32) -> f32 {
+    if x.is_nan() {
+        crate::simd::canonical_nan_f32()
+    } else {
+        x
+    }
+}
+fn parity_lane_f64(x: f64) -> f64 {
+    if x.is_nan() {
+        crate::simd::canonical_nan_f64()
+    } else {
+        x
+    }
+}
 const INPUTS: [f32; 40] = [
     0.0,
     -0.0,
@@ -113,7 +127,7 @@ pub fn parity_digest(mode: SimdMode) -> u64 {
                 lerp_f32(-1.0, x, 0.375),
                 flush_subnormal_f32_eps(x, 1.0e-30),
             ]
-            .map(|v| if v.is_nan() { f32::NAN } else { v }),
+            .map(parity_lane_f32),
         );
     }
     for x in [
@@ -141,7 +155,7 @@ pub fn parity_digest(mode: SimdMode) -> u64 {
         digest.f32s([
             sum_f32(mode, a),
             sum_sq_f32(mode, a),
-            dot_f32(mode, a, b).unwrap_or(f32::NAN),
+            dot_f32(mode, a, b).unwrap_or_else(|_| crate::simd::canonical_nan_f32()),
         ]);
         if sin_cos_slice(mode, a, &mut out_sin[..len], &mut out_cos[..len]).is_ok() {
             digest.f32s(out_sin[..len].iter().copied());
@@ -171,7 +185,7 @@ pub fn parity_digest(mode: SimdMode) -> u64 {
     let inf_cancel = [f32::INFINITY, 1.0, f32::NEG_INFINITY];
     digest.f32s([
         sum_f32(mode, &neg_zeros),
-        dot_f32(mode, &pos_zeros, &neg_zeros).unwrap_or(f32::NAN),
+        dot_f32(mode, &pos_zeros, &neg_zeros).unwrap_or_else(|_| crate::simd::canonical_nan_f32()),
         sum_f32(mode, &pos_qnan),
         sum_f32(mode, &neg_qnan),
         sum_f32(mode, &inf_cancel),
@@ -356,15 +370,24 @@ impl crate::simd::Simd64Kernel for Binary64 {
                     digest.bytes(result[lane].to_le_bytes());
                 }
                 for result in &raw_results {
-                    let value = if result[lane].is_nan() {
-                        f64::NAN
-                    } else {
-                        result[lane]
-                    };
+                    let value = parity_lane_f64(result[lane]);
                     digest.bytes(value.to_le_bytes());
                 }
             }
         }
         digest
+    }
+}
+
+#[test]
+fn raw_parity_lanes_clear_nan_sign_and_payload() {
+    for bits in [0xff80_0123, 0xffc0_0000, 0x7fc0_0123] {
+        assert_eq!(parity_lane_f32(f32::from_bits(bits)).to_bits(), 0x7fc0_0000);
+    }
+    for bits in [0xfff0_0000_0000_0123, 0xfff8_0000_0000_0000] {
+        assert_eq!(
+            parity_lane_f64(f64::from_bits(bits)).to_bits(),
+            0x7ff8_0000_0000_0000
+        );
     }
 }

@@ -261,7 +261,7 @@ pub(super) fn solve_angular_limit(
             return;
         }
         if compliant {
-            torque(a, b, axis * -core::mem::take(cache));
+            *cache = 0.;
             return;
         }
         speculative = true;

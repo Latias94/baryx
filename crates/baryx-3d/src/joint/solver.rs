@@ -713,13 +713,8 @@ impl Joint {
                                     return;
                                 }
                                 if self.limit_softness.is_some() {
-                                    // Discharge an impulse already applied this substep.
-                                    let old = core::mem::take(cache);
-                                    if angular {
-                                        torque(a, b, n * -old);
-                                    } else {
-                                        apply(a, b, ra, rb, n * -old);
-                                    }
+                                    // Push has already moved the bodies. Relax must not undo it.
+                                    *cache = 0.;
                                     return;
                                 }
                                 speculative = true;
@@ -844,4 +839,34 @@ impl Joint {
             row(i, n, i >= 3, x, axis, scale);
         }
     }
+}
+
+#[test]
+fn compliant_stop_keeps_push_after_coupled_translation() {
+    let mut a = Rigid {
+        rotation: Quat::IDENTITY,
+        state: Default::default(),
+        inv_mass: Vec3::ZERO,
+        inv_i: SymMat3::ZERO,
+    };
+    let mut b = Rigid {
+        inv_mass: Vec3::splat(1.),
+        ..a
+    };
+    let h = 1. / 60.;
+    let mut j = Joint::new(
+        Default::default(),
+        JointKind3d::Prismatic(Some((0., 1.)), None),
+    );
+    j.limit_spring = Some(LimitSpring3d::new(4., 1.));
+    j.prepare(Vec3::X * 1.01, &a, &b, h);
+    let paths = PathRegistry::default();
+    j.solve(&mut a, &mut b, h, Phase::Push, &paths);
+    assert!(b.state.lin_vel.x < 0.);
+    // Another row pulls the slider inside during integration.
+    b.state.lin_vel.x -= 2.;
+    b.state.delta_pos = b.state.lin_vel * h;
+    let before = b.state.lin_vel;
+    j.solve(&mut a, &mut b, h, Phase::Relax, &paths);
+    assert_eq!(b.state.lin_vel, before);
 }

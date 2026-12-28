@@ -91,3 +91,5 @@ mod custom_audit;
 mod motion_audit;
 mod open_world;
 mod ray_fast_path;
+
+mod solver_lifecycle;

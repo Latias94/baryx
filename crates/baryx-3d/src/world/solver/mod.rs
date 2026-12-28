@@ -150,7 +150,7 @@ impl Topology {
                         id: l.id,
                         bodies: [d.body_a, d.body_b],
                         slots: [s.slot(d.body_a)?, s.slot(d.body_b)?],
-                        kind: Kind::joint(d.kind),
+                        kind: Kind::joint(d),
                         collide_connected: d.collide_connected,
                     },
                 );
@@ -242,11 +242,11 @@ enum Kind {
     Joint,
 }
 impl Kind {
-    fn joint(k: JointKind3d) -> Self {
-        match k {
+    fn joint(d: JointDesc3d) -> Self {
+        match d.kind {
             JointKind3d::Spherical => Self::Spherical,
             JointKind3d::Fixed => Self::Fixed,
-            JointKind3d::Distance(..) => Self::Distance,
+            JointKind3d::Distance(..) if d.limit_spring.is_none() => Self::Distance,
             JointKind3d::Revolute(None, None) => Self::Hinge,
             JointKind3d::Prismatic(None, None) => Self::Rail,
             _ => Self::Joint,

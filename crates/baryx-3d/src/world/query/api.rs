@@ -463,6 +463,21 @@ impl<P: WorldPos3> ReadOnlyQuerySnapshot3d<P> {
 }
 #[cfg(feature = "articulation")]
 impl<P: WorldPos3> World3dCore<P> {
+    /// Resolve a live link collider in constant time, including its generation.
+    pub fn articulation_shape(&self, id: ShapeId) -> Option<(ArticulationLinkId, &ShapeDesc3d)> {
+        self.query_context().articulation_shape(id)
+    }
+    /// Visit link shapes overlapping a world-space AABB. Poses are relative to origin.
+    pub fn visit_articulation_shapes_in_aabb(
+        &self,
+        origin: P,
+        area: Aabb3,
+        filter: impl Into<QueryFilter3d>,
+        visit: impl FnMut(ArticulationLinkId, ShapeId, &ShapeDesc3d, Transform3),
+    ) -> Res {
+        self.query_context()
+            .visit_articulation_shapes_in_aabb(origin, area, filter, visit)
+    }
     /// Closest ray hit on a link, with witnesses in world coordinates.
     pub fn cast_ray_articulation(
         &self,
@@ -557,6 +572,21 @@ impl<P: WorldPos3> World3dCore<P> {
 }
 #[cfg(feature = "articulation")]
 impl<P: WorldPos3> ReadOnlyQuerySnapshot3d<P> {
+    /// Resolve a live link collider in constant time, including its generation.
+    pub fn articulation_shape(&self, id: ShapeId) -> Option<(ArticulationLinkId, &ShapeDesc3d)> {
+        self.query_context().articulation_shape(id)
+    }
+    /// Visit link shapes overlapping a world-space AABB. Poses are relative to origin.
+    pub fn visit_articulation_shapes_in_aabb(
+        &self,
+        origin: P,
+        area: Aabb3,
+        filter: impl Into<QueryFilter3d>,
+        visit: impl FnMut(ArticulationLinkId, ShapeId, &ShapeDesc3d, Transform3),
+    ) -> Res {
+        self.query_context()
+            .visit_articulation_shapes_in_aabb(origin, area, filter, visit)
+    }
     /// Closest ray hit on a link, with witnesses in world coordinates.
     pub fn cast_ray_articulation(
         &self,

@@ -405,6 +405,38 @@ impl Custom {
             .iter()
             .flat_map(|b| b.object.bodies().iter().chain(&b.supports).copied())
     }
+    pub(super) fn slab_supports<'a, P>(
+        &'a self,
+        slab: &'a SleepingIslandSlab3d<P>,
+    ) -> impl Iterator<Item = BodyId> + 'a {
+        self.blocks
+            .iter()
+            .filter(move |block| {
+                block
+                    .object
+                    .bodies()
+                    .iter()
+                    .chain(&block.supports)
+                    .any(|id| slab.bodies.iter().any(|b| b.id == *id))
+            })
+            .flat_map(|block| block.object.bodies().iter().chain(&block.supports).copied())
+    }
+    pub(super) fn has_active<P: WorldPos3>(&self, s: &State<P>) -> bool {
+        self.blocks.iter().any(|b| {
+            let mut active = false;
+            for &id in b.object.bodies() {
+                let Ok(slot) = s.slot(id) else { return true };
+                if slot.set_index == SET_DISABLED {
+                    return false;
+                }
+                active |= slot.body_type() == BodyType::Dynamic && slot.set_index == SET_AWAKE;
+            }
+            active
+        })
+    }
+    pub(super) fn has_prepared_rows(&self) -> bool {
+        !self.blocks.is_empty() && !self.order.is_empty()
+    }
     pub fn edges<'a, P: WorldPos3>(
         &'a self,
         s: &'a State<P>,
@@ -482,6 +514,7 @@ impl Custom {
         changed
     }
     fn retire(&mut self, i: usize, g: &mut PersistentIslandGraph) {
+        self.order.clear();
         Self::unlink_block(&self.blocks[i], g);
         let mut old = self.blocks.remove(i);
         old.object.on_removed();
@@ -903,6 +936,24 @@ impl<P: WorldPos3> World3dCore<P> {
         if self.s.custom.is_empty() {
             return Ok(());
         }
+        // A teleported support can release a cable without changing its endpoints.
+        // Resample on wake so its cached path length reflects the new pose.
+        if !self.s.pending_moves.is_empty() {
+            for i in 0..self.s.custom.blocks.len() {
+                let block = &self.s.custom.blocks[i];
+                if block.object.as_any().is::<cable::CableConstraint>()
+                    && block.object.bodies().iter().any(|id| {
+                        self.s
+                            .pending_moves
+                            .binary_search_by_key(id, |m| m.body_id)
+                            .is_ok_and(|k| self.s.pending_moves[k].woke_up)
+                    })
+                    && let Some(handle) = self.cable_handle(block.id.raw())
+                {
+                    handle.sync_geometry(self)?;
+                }
+            }
+        }
         if self
             .s
             .custom
@@ -924,7 +975,16 @@ impl<P: WorldPos3> World3dCore<P> {
                 let members = b.object.bodies().iter().chain(&b.supports).copied();
                 if members.clone().any(|id| {
                     self.s.slot(id).is_ok_and(|s| {
-                        s.body_type() == BodyType::Dynamic && s.set_index == SET_AWAKE
+                        if s.set_index != SET_AWAKE {
+                            return false;
+                        }
+                        if s.body_type() == BodyType::Dynamic {
+                            return true;
+                        }
+                        let state = self.s.state(s);
+                        self.s.sim(s).target.is_some()
+                            || state.lin_vel != Vec3::ZERO
+                            || state.ang_vel != Vec3::ZERO
                     })
                 }) {
                     self.broad.wakes.bodies.extend(members.filter(|&id| {

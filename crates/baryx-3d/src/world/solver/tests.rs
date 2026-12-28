@@ -811,3 +811,81 @@ fn canonical_prefix_replay_matches_every_bucket_and_mask() {
     }
     assert!(partial);
 }
+
+#[test]
+fn shrinking_local_lanes_are_inert_beside_global_bodies() {
+    fn check<const W: usize>(plan: &PartitionedIslandPlan<W>) {
+        assert_eq!(plan.global_count, 1);
+        let b = &plan.groups[0].spherical.items[0];
+        assert_eq!(b.len, 1);
+        for i in b.len..W {
+            assert_eq!(b.b.linear_x.0[i], 0.);
+            assert_eq!(b.b.angular_xx.0[i], 0.);
+        }
+    }
+    let run = |mode, scheduler: &dyn TaskScheduler, mixed: bool| {
+        let mut w = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                simd_mode: mode,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let a = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        if mixed {
+            w.create_body(BodyDesc3d::kinematic_at(Vec3::Y)).unwrap();
+        }
+        let mut ids = Vec::new();
+        for i in 0..if mixed { 8 } else { 1 } {
+            let p = Vec3::X * (i as f32 * 2.);
+            let b = w.create_body(BodyDesc3d::dynamic_at(p)).unwrap();
+            ids.push(b);
+            w.attach_shape(
+                b,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+            w.create_joint(JointDesc3d::spherical(
+                a,
+                b,
+                JointFrame3d {
+                    local_anchor_a: p + Vec3::Y * 0.1,
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        }
+        w.step_with_scheduler(1. / 60., scheduler).unwrap();
+        for &id in &ids[1..] {
+            w.destroy_body(id).unwrap();
+        }
+        w.step_with_scheduler(1. / 60., scheduler).unwrap();
+        if mixed {
+            if w.solver.w4.islands.count > 0 {
+                check(&w.solver.w4.islands)
+            } else {
+                check(&w.solver.w8.islands)
+            }
+        }
+        (
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+            (w.body_transform(ids[0]), w.body_velocity(ids[0])),
+        )
+    };
+    let expected = run(SimdMode::Scalar4, &InlineScheduler, true);
+    assert_eq!(
+        expected.1,
+        run(SimdMode::Scalar4, &InlineScheduler, false).1
+    );
+    for mode in [
+        SimdMode::Wide4,
+        SimdMode::Auto,
+        #[cfg(target_arch = "x86_64")]
+        SimdMode::Avx2,
+    ] {
+        assert_eq!(expected, run(mode, &InlineScheduler, true));
+        #[cfg(feature = "std")]
+        assert_eq!(expected, run(mode, &ResidentThreadPool::new(8), true));
+    }
+}

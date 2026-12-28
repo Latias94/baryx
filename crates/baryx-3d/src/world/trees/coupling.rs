@@ -330,7 +330,6 @@ impl Row {
         self.apply(v, n * dp, Vec3::ZERO)?;
         self.extra_load += self.cache.lambda + dp;
         self.propagate_lambda = flush_subnormal_f32(self.propagate_lambda + dp);
-        self.peak_lambda = max_f32(self.peak_lambda, self.propagate_lambda);
         if let Some((_, approach)) = &mut self.hit {
             *approach = max_f32(*approach, speed);
         }
@@ -354,7 +353,6 @@ impl Row {
         let new = max_zero_f32(old + (target - self.relative(v, false)?.dot(n)) / k);
         self.apply(v, n * (new - old), Vec3::ZERO)?;
         self.cache.lambda = new;
-        self.peak_lambda = max_f32(self.peak_lambda, new);
         if new > 0. {
             for end in self.ends {
                 if let End::Link { tree, .. } = end {
@@ -431,7 +429,7 @@ impl Row {
                     if k > 0. {
                         let delta = (target_v - vn) / k;
                         self.apply(v, n * delta, Vec3::ZERO)?;
-                        self.peak_lambda = max_f32(self.peak_lambda, self.cache.lambda + delta);
+
                         self.extra_load += self.cache.lambda + delta;
                         self.cache.lambda = 0.;
                         self.cache.tangent = Vec3::ZERO;
@@ -452,7 +450,6 @@ impl Row {
                     let delta = -vn / k;
                     self.extra_load += delta;
                     self.apply(v, n * delta, Vec3::ZERO)?;
-                    self.peak_lambda = max_f32(self.peak_lambda, self.cache.lambda + delta);
                 }
             }
         }
@@ -505,10 +502,10 @@ impl<P: WorldPos3> World3dCore<P> {
         let gravity = self.s.gravity;
         let mut max_steps = 0u32;
         reserve(&mut self.events.quarantined, self.s.trees.entries.len())?;
+        if first {
+            self.s.trees.solved.clear();
+        }
         for e in &mut self.s.trees.entries {
-            if first {
-                e.quarantined = false;
-            }
             e.supported = false;
             if e.sleeping || e.quarantined {
                 e.steps = 0;
@@ -743,7 +740,6 @@ impl<P: WorldPos3> Trees<P> {
             }
             r.incoming = max_zero_f32(-(incoming[0] - incoming[1]).dot(r.cache.n));
             r.propagate_lambda = 0.;
-            r.peak_lambda = 0.;
             r.bounced = false;
             r.cache.last_h = row_h;
             if rigid.config.enable_warm_starting
@@ -764,6 +760,10 @@ impl<P: WorldPos3> Trees<P> {
                 );
                 r.cache.angular = old.angular * scale;
             }
+        }
+        t.rigid_checkpoints.clear();
+        if !t.order.is_empty() {
+            t.rigid_checkpoints.resize(count + t.late.len(), None);
         }
         t.order.sort_unstable();
         for (e, target) in t.entries.iter_mut().zip(&mut t.targets) {
@@ -874,6 +874,17 @@ impl<P: WorldPos3> Trees<P> {
             {
                 continue;
             }
+            for end in row.ends {
+                if let End::Body {
+                    index: Some(i),
+                    mass,
+                    ..
+                } = end
+                    && mass != Vec3::ZERO
+                {
+                    self.rigid_checkpoints[i].get_or_insert(*v.state(i));
+                }
+            }
             let (_, h) = row.step_budget(v.entries);
             let result = match pass {
                 solver::Pass::Warm => row.warm(&mut v, cfg, h).map(|()| false),
@@ -887,6 +898,14 @@ impl<P: WorldPos3> Trees<P> {
                 Err(error) if numerical_tree_error(error) => {
                     if let Some(tree) = v.failed_tree.take() {
                         v.entries[tree].quarantine(events);
+                        Self::restore_coupled(
+                            tree,
+                            &self.rows,
+                            &mut self.rigid_checkpoints,
+                            v.awake,
+                            v.late,
+                        );
+                        continue;
                     } else {
                         for end in row.ends {
                             if let End::Body {
@@ -913,15 +932,44 @@ impl<P: WorldPos3> Trees<P> {
         }
         Ok(())
     }
+    // Restore the rigid endpoints of the failed substep, including late wakes.
+    fn restore_coupled(
+        tree: usize,
+        rows: &[Row],
+        checkpoints: &mut [Option<BodyState3d>],
+        states: &mut [BodyState3d],
+        late: &mut [(BodyId, BodyState3d, u32)],
+    ) {
+        for row in rows {
+            if !row
+                .ends
+                .iter()
+                .any(|end| matches!(end, End::Link { tree: i, .. } if *i == tree))
+            {
+                continue;
+            }
+            for end in row.ends {
+                if let End::Body { index: Some(i), .. } = end
+                    && let Some(saved) = checkpoints.get_mut(i).and_then(Option::take)
+                {
+                    if i < states.len() {
+                        states[i] = saved;
+                    } else {
+                        late[i - states.len()].1 = saved;
+                    }
+                }
+            }
+        }
+    }
     // Integrates articulation poses + FK + coupled joint limits at the rigid Integrate
     // boundary (BEFORE Pass::Relax), then updates row gaps and contact lever arms.
     pub(in crate::world) fn integrate_poses(
         &mut self,
         step: u32,
-        states: &[BodyState3d],
+        states: &mut [BodyState3d],
         events: &mut StepEvents,
     ) -> Res {
-        for (e, &target) in self.entries.iter_mut().zip(&self.targets) {
+        for (tree, (e, &target)) in self.entries.iter_mut().zip(&self.targets).enumerate() {
             if !e.sleeping && !e.quarantined && step < e.steps {
                 let result = match target {
                     TreeStep::Independent(gravity) => e.tree.advance_interval(e.h, gravity, 1),
@@ -929,7 +977,16 @@ impl<P: WorldPos3> Trees<P> {
                 };
                 match result {
                     Ok(()) => (),
-                    Err(error) if numerical_tree_error(error) => e.quarantine(events),
+                    Err(error) if numerical_tree_error(error) => {
+                        e.quarantine(events);
+                        Self::restore_coupled(
+                            tree,
+                            &self.rows,
+                            &mut self.rigid_checkpoints,
+                            states,
+                            &mut self.late,
+                        );
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -1002,8 +1059,9 @@ impl<P: WorldPos3> Trees<P> {
                 continue;
             }
             self.cache.push(r.cache);
+            let normal_impulse = r.cache.lambda + r.extra_load;
             if let Some(([body_a, body_b], approach_speed)) = r.hit
-                && r.peak_lambda > 0.
+                && normal_impulse > 0.
                 && solver::meets_hit_event_threshold(cfg, approach_speed)
             {
                 let [shape_a, shape_b] = r.cache.key.0;
@@ -1013,7 +1071,7 @@ impl<P: WorldPos3> Trees<P> {
                     shape_a,
                     shape_b,
                     kind: ContactEventKind::Hit {
-                        normal_impulse: r.peak_lambda,
+                        normal_impulse,
                         approach_speed,
                     },
                 });
@@ -1021,7 +1079,22 @@ impl<P: WorldPos3> Trees<P> {
         }
         Ok(())
     }
+    fn failed_pair(&self, bodies: [BodyId; 2]) -> bool {
+        bodies.into_iter().any(|id| {
+            id.generation & 1 == 0
+                && self
+                    .get(ArticulationId(id.index, !id.generation))
+                    .is_ok_and(|e| e.quarantined)
+        })
+    }
     pub(in crate::world) fn collect_solved(&self, cache: &mut hooks::HookCache) {
+        for &(shapes, bodies, patch, impulse) in &self.solved {
+            if !self.failed_pair(bodies) {
+                cache.record(shapes, bodies, patch, false, impulse);
+            }
+        }
+    }
+    pub(in crate::world) fn capture_solved(&mut self) {
         if self.pairs_emitted == 0 {
             return;
         }
@@ -1035,7 +1108,7 @@ impl<P: WorldPos3> Trees<P> {
             if first
                 .ends
                 .iter()
-                .any(|end| matches!(end,End::Link{tree,..} if self.entries[*tree].quarantined))
+                .any(|end| matches!(end, End::Link { tree, .. } if self.entries[*tree].quarantined))
             {
                 continue;
             }
@@ -1060,13 +1133,26 @@ impl<P: WorldPos3> Trees<P> {
             }
             result.load = result.point_loads.iter().sum();
             if result.load > 0. || group.iter().any(|row| row.gap <= 0.) {
-                cache.record(
-                    first.cache.key.0,
-                    bodies,
-                    first.cache.key.1 as usize,
-                    false,
-                    result,
-                );
+                // One notification per patch, accumulated in substep order even
+                // when the patch vanishes before the final substep.
+                let shapes = first.cache.key.0;
+                let patch = first.cache.key.1 as usize;
+                match self
+                    .solved
+                    .binary_search_by_key(&(shapes, patch), |r| (r.0, r.2))
+                {
+                    Ok(i) => {
+                        let total = &mut self.solved[i].3;
+                        for (dst, load) in total.point_loads.iter_mut().zip(result.point_loads) {
+                            *dst += load;
+                        }
+                        total.load = total.point_loads.iter().sum();
+                        total.friction += result.friction;
+                        total.rolling += result.rolling;
+                        total.twist += result.twist;
+                    }
+                    Err(i) => self.solved.insert(i, (shapes, bodies, patch, result)),
+                }
             }
         }
     }
@@ -1091,11 +1177,27 @@ impl<P: WorldPos3> Trees<P> {
         let mut end = self.hit_start;
         for i in self.hit_start..contacts.len() {
             let e = contacts[i];
+            if self.failed_pair([e.body_a, e.body_b]) {
+                continue;
+            }
             if end == self.hit_start
                 || (e.shape_a, e.shape_b) != (contacts[end - 1].shape_a, contacts[end - 1].shape_b)
             {
                 contacts[end] = e;
                 end += 1;
+            } else if let (
+                ContactEventKind::Hit {
+                    normal_impulse,
+                    approach_speed,
+                },
+                ContactEventKind::Hit {
+                    normal_impulse: load,
+                    approach_speed: speed,
+                },
+            ) = (&mut contacts[end - 1].kind, e.kind)
+            {
+                *normal_impulse += load;
+                *approach_speed = max_f32(*approach_speed, speed);
             }
         }
         contacts.truncate(end);
@@ -1109,7 +1211,9 @@ impl<P: WorldPos3> Trees<P> {
         cfg: SolverConfig,
         gravity: Vec3,
         events: &mut StepEvents,
+        states: &mut [BodyState3d],
     ) -> Res {
+        let first_failure = events.quarantined.len();
         let pad = cfg.speculative_distance;
         let lin_sq = cfg.sleep_linear_threshold * cfg.sleep_linear_threshold;
         let ang_sq = cfg.sleep_angular_threshold * cfg.sleep_angular_threshold;
@@ -1174,6 +1278,30 @@ impl<P: WorldPos3> Trees<P> {
                 e.sleep_time = 0.;
             }
         }
+        // Bounds validation and origin rebasing can still reject the last substep.
+        for failure in &events.quarantined[first_failure..] {
+            let id = failure.body_id;
+            let tree = self.index(ArticulationId(id.index, !id.generation))?;
+            Self::restore_coupled(
+                tree,
+                &self.rows,
+                &mut self.rigid_checkpoints,
+                states,
+                &mut self.late,
+            );
+        }
+        if events.quarantined.len() != first_failure {
+            events.contacts.retain(|e| {
+                !matches!(e.kind, ContactEventKind::Hit { .. })
+                    || !self.failed_pair([e.body_a, e.body_b])
+            });
+        }
+        self.rigid_checkpoints.fill(None);
+        for e in &mut self.entries {
+            if e.quarantined {
+                e.refresh_aabb(pad)?;
+            }
+        }
         self.rebuild_links()
     }
 }
@@ -1203,6 +1331,79 @@ mod coupling_oracles {
             .unwrap()
     }
 
+    #[test]
+    fn midstep_tree_failure_restores_rigid_and_remains_isolated() {
+        let mut w = world();
+        let id = floating_tree(&mut w);
+        let link = w.articulation_link(id, 0).unwrap();
+        let mut shape = ball(0.5);
+        shape.enable_hit_events = true;
+        w.attach_articulation_shape(link, shape).unwrap();
+        let mut body = BodyDesc3d::dynamic_at(Vec3::X);
+        body.linear_velocity = -Vec3::X * 2.;
+        let b = w.create_body(body).unwrap();
+        w.attach_shape(b, ball(0.5)).unwrap();
+        w.step(0.01).unwrap();
+        assert!(
+            w.events
+                .contacts
+                .iter()
+                .any(|e| matches!(e.kind, ContactEventKind::Hit { .. }))
+        );
+        let cfg = w.s.config;
+        let t = &mut w.s.trees;
+        let e = &mut t.entries[0];
+        e.tree.checkpoint_step();
+        e.cached_aabb = Aabb3::new(Vec3::ZERO, Vec3::ZERO);
+        let mut states = [BodyState3d::default()];
+        t.rows[0].cache.lambda = 2.;
+        t.run_until(
+            &mut 0,
+            usize::MAX,
+            &mut states,
+            cfg,
+            solver::Pass::Warm,
+            0,
+            &mut w.events,
+        )
+        .unwrap();
+        assert_ne!(states[0].lin_vel, Vec3::ZERO);
+        // A later response fails after successful rigid scatter in the same substep.
+        for end in &mut t.rows[0].ends {
+            if let End::Link { point, .. } = end {
+                point.x = f32::NAN;
+            }
+        }
+        t.run_until(
+            &mut 0,
+            usize::MAX,
+            &mut states,
+            cfg,
+            solver::Pass::Push,
+            0,
+            &mut w.events,
+        )
+        .unwrap();
+        assert!(t.entries[0].quarantined);
+        assert_eq!(states[0].lin_vel, Vec3::ZERO);
+        t.dedup_hits(&mut w.events);
+        t.finish_tick(0.01, cfg, Vec3::ZERO, &mut w.events, &mut states)
+            .unwrap();
+        assert!(
+            !w.events
+                .contacts
+                .iter()
+                .any(|e| matches!(e.kind, ContactEventKind::Hit { .. }))
+        );
+        let e = &t.entries[0];
+        assert_eq!(
+            e.cached_aabb,
+            Entry::bounds(&e.tree, &e.shapes, e.origin, cfg.speculative_distance).unwrap()
+        );
+        w.step(0.01).unwrap();
+        assert!(w.s.trees.entries[0].quarantined);
+        assert!(w.events.quarantined.is_empty());
+    }
     #[test]
     fn bad_wrench_and_singular_inverse_are_isolated_to_their_trees() {
         let mut w = world();
@@ -1291,7 +1492,7 @@ mod coupling_oracles {
             ));
         }
         trees
-            .integrate_poses(0, &[], &mut StepEvents::default())
+            .integrate_poses(0, &mut [], &mut StepEvents::default())
             .unwrap();
         assert!((trees.late[0].1.delta_rot.rotate(Vec3::Y) - Vec3::Z).length() < 1e-5);
         assert!((trees.late[1].1.delta_rot.rotate(Vec3::Y) - Vec3::Z).length() < 1e-5);

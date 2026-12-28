@@ -49,6 +49,7 @@ pub(super) struct PointColumns<const W: usize> {
     pub(super) mass: Column<W>,
     pub(super) lambda: Column<W>,
     pub(super) extra_load: Column<W>,
+    pub(super) reported: Column<W>,
 }
 #[derive(Default)]
 pub(super) struct PatchCold<const W: usize> {
@@ -94,6 +95,7 @@ pub(super) struct Patch<const W: usize> {
     pub(super) friction: Column<W>,
     pub(super) coupling: [Column<W>; 2],
     pub(super) peak: Column<W>,
+    pub(super) substep_peak: Column<W>,
     pub(super) count: Column<W>,
     pub(super) paired: Column<W>,
     // Relax-only hot columns grouped together (untouched during Warm and Push).
@@ -386,6 +388,7 @@ impl<const W: usize> Patch<W> {
         self.disabled.fill(0);
         for p in &mut self.points {
             p.extra_load = Default::default();
+            p.reported = Default::default();
         }
         // pack writes every hot column, including unused points. Only inactive
         // lanes lack a new contact. Clear them before any wide predicate.
@@ -550,6 +553,7 @@ impl<const W: usize> Patch<W> {
         self.base.0[i] = base;
         self.friction.0[i] = friction;
         self.peak.0[i] = 0.;
+        self.substep_peak.0[i] = 0.;
         self.count.0[i] = count as f32;
         self.max_points = self.max_points.max(count);
         self.u.set(i, u);
@@ -575,6 +579,7 @@ impl<const W: usize> Patch<W> {
     }
     pub(super) fn pack(&mut self, i: usize, c: &Contact) {
         self.peak.0[i] = 0.;
+        self.substep_peak.0[i] = 0.;
         self.friction.0[i] = c.friction;
         self.base.0[i] = c.base;
         self.spin.0[i] = c.spin;
@@ -709,7 +714,7 @@ impl<const W: usize> Patch<W> {
             }
             let point = &self.points[src];
             w.lambda[k] = point.lambda.0[i];
-            w.reported[k] = flush_subnormal_f32(w.lambda[k] + point.extra_load.0[i]);
+            w.reported[k] = flush_subnormal_f32(point.reported.0[i]);
             src += 1;
         }
         let u = self.u.get(i);
