@@ -107,7 +107,14 @@ impl JointStage<'_> {
                 pair.scalar.clear();
                 let mut count = 0;
                 for &ji in indices {
-                    if rigid_pin(&joints[ji as usize]) {
+                    let joint = &joints[ji as usize];
+                    // The wide pin kernel assumes isotropic translation. Use the full
+                    // diagonal anchor matrix for a locked endpoint on every ISA.
+                    if rigid_pin(joint)
+                        && [joint.desc.body_a, joint.desc.body_b]
+                            .iter()
+                            .all(|id| bodies[id.index as usize].linear_locks.0 == 0)
+                    {
                         let batch = start + count / WIDE;
                         let lane = count % WIDE;
                         if pins.batches.len() == batch {
@@ -652,7 +659,7 @@ impl<const WARM: bool, const PUSH: bool> SimdDispatch for PinKernel<'_, WARM, PU
                                 if fb[lane] > 0. {
                                     let i = off + lane;
                                     let (p, a, b) = crate::joint::anchor_impulse_f64(
-                                        pin.ma[i] + pin.mb[i],
+                                        Vec2::splat(pin.ma[i] + pin.mb[i]),
                                         pin.ia[i],
                                         pin.ib[i],
                                         Vec2::new(ax[lane], ay[lane]),

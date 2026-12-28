@@ -75,6 +75,11 @@ impl World2d {
                 h.push_vec2(b.world_center)?;
                 h.push_vec2(b.force)?;
                 h.push_f32(b.torque)?;
+                if b.velocity_limits != BodyData2d::UNLIMITED {
+                    h.push_u32(u32::from_le_bytes(*b"LIM2"));
+                    h.push_f32(b.velocity_limits.0)?;
+                    h.push_f32(b.velocity_limits.1)?;
+                }
                 h.push_f32(b.mass)?;
                 h.push_f32(b.inv_mass)?;
                 h.push_f32(b.inertia)?;
@@ -92,7 +97,7 @@ impl World2d {
                 if b.sleep_next != u32::MAX {
                     h.push_u32(b.sleep_next);
                 }
-                h.push_u32(u32::from(b.teleported));
+                h.push_u32(u32::from(b.teleported) | (u32::from(b.persistent_wake()) << 1));
                 h.push_u32(u32::from(b.quarantined));
                 h.push_u32(b.first_shape);
                 h.push_u32(b.non_colliding_joint_count);

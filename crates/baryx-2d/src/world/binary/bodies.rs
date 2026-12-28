@@ -26,13 +26,15 @@ fn body_data(w: &mut BinaryWriter<'_>, b: &BodyData2d) -> Result<(), PhysicsErro
     }
     w.u32(b.island_root)?;
     w.u32(b.sleep_next)?;
-    for v in [b.teleported, b.quarantined] {
-        w.u8(v as u8)?;
-    }
+    // A host edit may wake a sleeping body before the next move publication.
+    // Use the same two event bits as the move record for extended bodies.
+    w.u8(u8::from(b.teleported) | (u8::from(b.persistent_wake()) << 1))?;
+    w.u8(u8::from(b.quarantined))?;
     w.u32(b.first_shape)?;
     w.u32(b.non_colliding_joint_count)
 }
 fn read_body(r: &mut BinaryReader<'_>) -> Result<BodyData2d, PhysicsError> {
+    let flags;
     Ok(BodyData2d {
         transform: read_transform(r)?,
         prev_transform: read_transform(r)?,
@@ -44,6 +46,8 @@ fn read_body(r: &mut BinaryReader<'_>) -> Result<BodyData2d, PhysicsError> {
         world_center: read_vec2(r)?,
         mass: r.finite_f32()?,
         inv_mass: r.finite_f32()?,
+        linear_locks: LockedAxes2d::NONE,
+        velocity_limits: BodyData2d::UNLIMITED,
         inertia: r.finite_f32()?,
         inv_inertia: r.finite_f32()?,
         linear_damping: r.finite_f32()?,
@@ -55,8 +59,14 @@ fn read_body(r: &mut BinaryReader<'_>) -> Result<BodyData2d, PhysicsError> {
         disabled: read_bool(r)?,
         island_root: r.u32()?,
         sleep_next: r.u32()?,
-        teleported: read_bool(r)?,
-        woke_up: false,
+        teleported: {
+            flags = r.u8()?;
+            if flags > 3 {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            flags & 1 != 0
+        },
+        woke_up: flags & 2 != 0,
         quarantined: read_bool(r)?,
         first_shape: r.u32()?,
         non_colliding_joint_count: r.u32()?,
@@ -121,6 +131,21 @@ pub(super) fn encode(
             write_dvec2(&mut w, p)?;
         }
     }
+    // Sparse, slot-ordered suffix. The default v1 body section ends above.
+    let capped = world
+        .bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.velocity_limits != BodyData2d::UNLIMITED);
+    let n = capped.clone().count();
+    if n != 0 {
+        write_len(&mut w, n)?;
+        for (i, b) in capped {
+            w.u32(i as u32)?;
+            w.finite_f32(b.velocity_limits.0)?;
+            w.finite_f32(b.velocity_limits.1)?;
+        }
+    }
     Ok(())
 }
 
@@ -159,8 +184,17 @@ pub(super) fn decode(
         .bodies
         .try_reserve(body_len)
         .map_err(|_| PhysicsError::CapacityExceeded)?;
-    for _ in 0..body_len {
-        world.bodies.push(read_body(&mut r)?);
+    for i in 0..body_len {
+        let mut b = read_body(&mut r)?;
+        b.linear_locks = LockedAxes2d(
+            world
+                .body_slots
+                .get(i)
+                .ok_or(PhysicsError::BinaryMalformed)?
+                .locked_axes()
+                .0,
+        );
+        world.bodies.push(b);
     }
     let targets = count(&mut r, slots, 48)?;
     world
@@ -264,6 +298,27 @@ pub(super) fn decode(
     } else {
         Vec::new()
     };
+    if r.remaining() != 0 {
+        let n = count(&mut r, slots, 12)?;
+        if n == 0 {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        let mut prev = None;
+        for _ in 0..n {
+            let i = r.u32()? as usize;
+            let caps = (r.finite_f32()?, r.finite_f32()?);
+            if prev.is_some_and(|p| p >= i)
+                || !world.body_slots.get(i).is_some_and(|s| s.is_alive())
+                || caps.0 < 0.
+                || caps.1 < 0.
+                || caps == BodyData2d::UNLIMITED
+            {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            world.bodies[i].velocity_limits = caps;
+            prev = Some(i);
+        }
+    }
     finish(&r)?;
     Ok(positions)
 }

@@ -230,7 +230,9 @@ pub(super) fn topology(
                     | body_flags::FIXED_ROTATION
                     | body_flags::MASS_OVERRIDE)
                 != 0
-            || slot.locked_axes().0 != 0
+            || b.woke_up != b.persistent_wake()
+            || slot.locked_axes().0 > LockedAxes2d::TRANSLATION_LOCKED.0
+            || b.linear_locks.mask(b.lin_vel) != b.lin_vel
             || slot.set_index != 0
             || slot.local_index != u32::MAX
             || b.non_colliding_joint_count != joint_counts[i]
@@ -329,6 +331,10 @@ pub(super) fn topology(
         if w.body_type(t.id) != Some(BodyType::Kinematic)
             || w.is_body_enabled(t.id) != Some(true)
             || t.world.sub_to_f32(origin.unwrap_or(DVec2::ZERO)) != t.local.p
+            || w.bodies[t.id.index as usize]
+                .linear_locks
+                .mask(t.displacement)
+                != t.displacement
         {
             return Err(InvalidHandle);
         }

@@ -1,5 +1,6 @@
 //! 2D joint substep preparation, warm-starting, and warm-start writeback.
 
+use crate::body::response;
 use baryx_core::solver_sets::Softness;
 use baryx_foundation::math::{Vec2, clamp_f32, flush_subnormal_f32};
 
@@ -125,8 +126,8 @@ impl PreparedJoint2d {
             peak: ReactionPeak::new(&record.desc),
             encoded_a,
             encoded_b,
-            inv_mass_a: body_a.inv_mass,
-            inv_mass_b: body_b.inv_mass,
+            inv_mass_a: body_a.mobility(),
+            inv_mass_b: body_b.mobility(),
             inv_i_a: body_a.inv_inertia,
             inv_i_b: body_b.inv_inertia,
             r_a0,
@@ -202,9 +203,9 @@ impl PreparedJoint2d {
                 } else {
                     self.motor_impulse + self.limit_impulse
                 };
-                sa.lin_vel -= p * self.inv_mass_a;
+                sa.lin_vel -= response(p, self.inv_mass_a);
                 sa.ang_vel -= self.inv_i_a * (r_a.perp_dot(p) + ang);
-                sb.lin_vel += p * self.inv_mass_b;
+                sb.lin_vel += response(p, self.inv_mass_b);
                 sb.ang_vel += self.inv_i_b * (r_b.perp_dot(p) + ang);
             }
             JointKind2d::Distance {
@@ -243,16 +244,16 @@ impl PreparedJoint2d {
                     self.linear_impulse.x
                 };
                 let p = axis * total_axial;
-                sa.lin_vel -= p * self.inv_mass_a;
+                sa.lin_vel -= response(p, self.inv_mass_a);
                 sa.ang_vel -= self.inv_i_a * r_a.perp_dot(p);
-                sb.lin_vel += p * self.inv_mass_b;
+                sb.lin_vel += response(p, self.inv_mass_b);
                 sb.ang_vel += self.inv_i_b * r_b.perp_dot(p);
             }
             JointKind2d::Weld { .. } => {
                 let p = self.linear_impulse;
-                sa.lin_vel -= p * self.inv_mass_a;
+                sa.lin_vel -= response(p, self.inv_mass_a);
                 sa.ang_vel -= self.inv_i_a * (r_a.perp_dot(p) + self.angular_impulse);
-                sb.lin_vel += p * self.inv_mass_b;
+                sb.lin_vel += response(p, self.inv_mass_b);
                 sb.ang_vel += self.inv_i_b * (r_b.perp_dot(p) + self.angular_impulse);
             }
             JointKind2d::Prismatic {
@@ -293,18 +294,18 @@ impl PreparedJoint2d {
                     self.motor_impulse + self.limit_impulse
                 };
                 let p = (perp * perp_imp) + (axis * axial_imp);
-                sa.lin_vel -= p * self.inv_mass_a;
+                sa.lin_vel -= response(p, self.inv_mass_a);
                 sa.ang_vel -=
                     self.inv_i_a * ((s1 * perp_imp) + (a1 * axial_imp) + self.angular_impulse);
-                sb.lin_vel += p * self.inv_mass_b;
+                sb.lin_vel += response(p, self.inv_mass_b);
                 sb.ang_vel +=
                     self.inv_i_b * ((s2 * perp_imp) + (a2 * axial_imp) + self.angular_impulse);
             }
             JointKind2d::Motor { .. } => {
                 let p = self.linear_impulse;
-                sa.lin_vel -= p * self.inv_mass_a;
+                sa.lin_vel -= response(p, self.inv_mass_a);
                 sa.ang_vel -= self.inv_i_a * (r_a.perp_dot(p) + self.angular_impulse);
-                sb.lin_vel += p * self.inv_mass_b;
+                sb.lin_vel += response(p, self.inv_mass_b);
                 sb.ang_vel += self.inv_i_b * (r_b.perp_dot(p) + self.angular_impulse);
             }
             JointKind2d::Wheel {
@@ -341,10 +342,10 @@ impl PreparedJoint2d {
                 let perp_imp = self.linear_impulse.x;
                 let axial_imp = self.linear_impulse.y + self.limit_impulse;
                 let p = (perp * perp_imp) + (axis * axial_imp);
-                sa.lin_vel -= p * self.inv_mass_a;
+                sa.lin_vel -= response(p, self.inv_mass_a);
                 sa.ang_vel -=
                     self.inv_i_a * ((s1 * perp_imp) + (a1 * axial_imp) + self.motor_impulse);
-                sb.lin_vel += p * self.inv_mass_b;
+                sb.lin_vel += response(p, self.inv_mass_b);
                 sb.ang_vel +=
                     self.inv_i_b * ((s2 * perp_imp) + (a2 * axial_imp) + self.motor_impulse);
             }
@@ -357,8 +358,8 @@ impl PreparedJoint2d {
                     self.linear_impulse.y = 0.0;
                 }
                 let p = self.linear_impulse;
-                sa.lin_vel -= p * self.inv_mass_a;
-                sb.lin_vel += p * self.inv_mass_b;
+                sa.lin_vel -= response(p, self.inv_mass_a);
+                sb.lin_vel += response(p, self.inv_mass_b);
             }
             JointKind2d::Pogo { local_axis_a, .. } => {
                 let axis = (sa.delta_rot * self.base_q_a)
@@ -370,9 +371,9 @@ impl PreparedJoint2d {
                 let a2 = r_b.perp_dot(axis);
                 let dp = self.linear_impulse.x;
                 let p = axis * dp;
-                sa.lin_vel -= p * self.inv_mass_a;
+                sa.lin_vel -= response(p, self.inv_mass_a);
                 sa.ang_vel -= self.inv_i_a * (a1 * dp);
-                sb.lin_vel += p * self.inv_mass_b;
+                sb.lin_vel += response(p, self.inv_mass_b);
                 sb.ang_vel += self.inv_i_b * (a2 * dp);
             }
         }

@@ -82,7 +82,8 @@ impl World2d {
     pub fn recycle_snapshot(&mut self, snap: &mut World2dSnapshot) {
         snap.valid = false;
         snap.step_index = 0;
-        snap.body_slots.restore_from(&self.empty_roots.slots);
+        snap.body_slots
+            .restore_from_pooled(&self.empty_roots.slots, &mut self.slot_pool);
         snap.body_user_data.restore_from(&self.empty_roots.users);
         snap.ignored.clone_from(&self.empty_roots.ignored);
         snap.bodies.clear();

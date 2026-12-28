@@ -1,5 +1,6 @@
 //! 2D joint velocity-constraint solving (anchors, motors, limits, springs, and drives).
 
+use crate::body::response;
 use baryx_core::solver_sets::Softness;
 use baryx_foundation::math::{Vec2, clamp_f32};
 
@@ -44,15 +45,17 @@ impl PreparedJoint2d {
             anchor_impulse_f64(mass, ia, ib, ra, rb, rhs, decay)
         };
         self.linear_impulse += p;
-        sa.lin_vel -= p * self.inv_mass_a;
+        sa.lin_vel -= response(p, self.inv_mass_a);
         sa.ang_vel -= ia * ta;
-        sb.lin_vel += p * self.inv_mass_b;
+        sb.lin_vel += response(p, self.inv_mass_b);
         sb.ang_vel += ib * tb;
     }
 
     pub fn solve(&mut self, sa: &mut BodyState2d, sb: &mut BodyState2d, h: f32, use_bias: bool) {
         let m_a = self.inv_mass_a;
         let m_b = self.inv_mass_b;
+        let along =
+            |axis| crate::body::projected_mass(m_a, axis) + crate::body::projected_mass(m_b, axis);
         let i_a = self.inv_i_a;
         let i_b = self.inv_i_b;
 
@@ -182,7 +185,7 @@ impl PreparedJoint2d {
                 };
                 let cr_a = r_a.perp_dot(axis);
                 let cr_b = r_b.perp_dot(axis);
-                let inv_mass = (m_a + m_b) + (i_a * cr_a * cr_a) + (i_b * cr_b * cr_b);
+                let inv_mass = along(axis) + (i_a * cr_a * cr_a) + (i_b * cr_b * cr_b);
                 if inv_mass <= 1.0e-20 {
                     return;
                 }
@@ -205,9 +208,9 @@ impl PreparedJoint2d {
                         self.spring_impulse += d_imp;
                     }
                     let p_sp = axis * d_imp;
-                    sa.lin_vel -= p_sp * m_a;
+                    sa.lin_vel -= response(p_sp, m_a);
                     sa.ang_vel -= i_a * r_a.perp_dot(p_sp);
-                    sb.lin_vel += p_sp * m_b;
+                    sb.lin_vel += response(p_sp, m_b);
                     sb.ang_vel += i_b * r_b.perp_dot(p_sp);
                 }
                 let va_now = sa.lin_vel + Vec2::new(-sa.ang_vel * r_a.y, sa.ang_vel * r_a.x);
@@ -240,9 +243,9 @@ impl PreparedJoint2d {
                     )
                 };
                 let p = axis * applied;
-                sa.lin_vel -= p * m_a;
+                sa.lin_vel -= response(p, m_a);
                 sa.ang_vel -= i_a * r_a.perp_dot(p);
-                sb.lin_vel += p * m_b;
+                sb.lin_vel += response(p, m_b);
                 sb.ang_vel += i_b * r_b.perp_dot(p);
             }
             JointKind2d::Weld {
@@ -303,7 +306,7 @@ impl PreparedJoint2d {
                 // Motor and limits along slide axis.
                 let a1 = (d + r_a).perp_dot(axis);
                 let a2 = r_b.perp_dot(axis);
-                let k_axis = (m_a + m_b) + (i_a * a1 * a1) + (i_b * a2 * a2);
+                let k_axis = along(axis) + (i_a * a1 * a1) + (i_b * a2 * a2);
                 if k_axis > 1.0e-20 {
                     let axis_mass = 1.0 / k_axis;
                     if let Some(sp) = self.spring
@@ -326,9 +329,9 @@ impl PreparedJoint2d {
                             self.spring_impulse += dp;
                         }
                         let p = axis * dp;
-                        sa.lin_vel -= p * m_a;
+                        sa.lin_vel -= response(p, m_a);
                         sa.ang_vel -= i_a * a1 * dp;
-                        sb.lin_vel += p * m_b;
+                        sb.lin_vel += response(p, m_b);
                         sb.ang_vel += i_b * a2 * dp;
                     }
                     if enable_motor {
@@ -340,9 +343,9 @@ impl PreparedJoint2d {
                         self.motor_impulse = clamp_f32(old - axis_mass * cdot, -max_imp, max_imp);
                         let dp = self.motor_impulse - old;
                         let p = axis * dp;
-                        sa.lin_vel -= p * m_a;
+                        sa.lin_vel -= response(p, m_a);
                         sa.ang_vel -= i_a * a1 * dp;
-                        sb.lin_vel += p * m_b;
+                        sb.lin_vel += response(p, m_b);
                         sb.ang_vel += i_b * a2 * dp;
                     }
                     if enable_limit {
@@ -361,9 +364,9 @@ impl PreparedJoint2d {
                             h,
                         );
                         let p = axis * dp;
-                        sa.lin_vel -= p * m_a;
+                        sa.lin_vel -= response(p, m_a);
                         sa.ang_vel -= i_a * a1 * dp;
-                        sb.lin_vel += p * m_b;
+                        sb.lin_vel += response(p, m_b);
                         sb.ang_vel += i_b * a2 * dp;
                     }
                 }
@@ -390,7 +393,8 @@ impl PreparedJoint2d {
                 };
                 // Expand the determinant to avoid cancellation on long arms.
                 let (ia, ib, x, y) = (i_a as f64, i_b as f64, s1 as f64, s2 as f64);
-                let mass = m_a as f64 + m_b as f64;
+                let mass = crate::body::projected_mass(m_a, perp) as f64
+                    + crate::body::projected_mass(m_b, perp) as f64;
                 let k22 = ia + ib;
                 let rhs = cdot + bias;
                 let (u, v) = (rhs.x as f64, rhs.y as f64);
@@ -415,9 +419,9 @@ impl PreparedJoint2d {
                 self.linear_impulse = Vec2::new(self.linear_impulse.x + dp, 0.);
                 self.angular_impulse += da;
                 let p = perp * dp;
-                sa.lin_vel -= p * m_a;
+                sa.lin_vel -= response(p, m_a);
                 sa.ang_vel -= i_a * (s1 * dp + da);
-                sb.lin_vel += p * m_b;
+                sb.lin_vel += response(p, m_b);
                 sb.ang_vel += i_b * (s2 * dp + da);
             }
             JointKind2d::Motor {
@@ -449,9 +453,9 @@ impl PreparedJoint2d {
                     }
                     let dp = next - old;
                     self.linear_impulse = next;
-                    sa.lin_vel -= dp * m_a;
+                    sa.lin_vel -= response(dp, m_a);
                     sa.ang_vel -= i_a * r_a.perp_dot(dp);
-                    sb.lin_vel += dp * m_b;
+                    sb.lin_vel += response(dp, m_b);
                     sb.ang_vel += i_b * r_b.perp_dot(dp);
                 }
                 let inv_i = i_a + i_b;
@@ -504,7 +508,7 @@ impl PreparedJoint2d {
                 // 2. Suspension axial spring and optional linear travel limits along `axis`.
                 let a1 = (d + r_a).perp_dot(axis);
                 let a2 = r_b.perp_dot(axis);
-                let k_axis = (m_a + m_b) + (i_a * a1 * a1) + (i_b * a2 * a2);
+                let k_axis = along(axis) + (i_a * a1 * a1) + (i_b * a2 * a2);
                 if k_axis > 1.0e-20 {
                     let axis_mass = 1.0 / k_axis;
                     if spring_hertz > 0.0 {
@@ -518,9 +522,9 @@ impl PreparedJoint2d {
                             - (soft.impulse_scale * self.linear_impulse.y);
                         self.linear_impulse.y += dp;
                         let p = axis * dp;
-                        sa.lin_vel -= p * m_a;
+                        sa.lin_vel -= response(p, m_a);
                         sa.ang_vel -= i_a * a1 * dp;
-                        sb.lin_vel += p * m_b;
+                        sb.lin_vel += response(p, m_b);
                         sb.ang_vel += i_b * a2 * dp;
                     }
                     if enable_limit {
@@ -539,9 +543,9 @@ impl PreparedJoint2d {
                             h,
                         );
                         let p = axis * dp;
-                        sa.lin_vel -= p * m_a;
+                        sa.lin_vel -= response(p, m_a);
                         sa.ang_vel -= i_a * a1 * dp;
-                        sb.lin_vel += p * m_b;
+                        sb.lin_vel += response(p, m_b);
                         sb.ang_vel += i_b * a2 * dp;
                     }
                 }
@@ -549,7 +553,7 @@ impl PreparedJoint2d {
                 // 3. Point-to-line perpendicular suspension axle constraint.
                 let s1 = (d + r_a).perp_dot(perp);
                 let s2 = r_b.perp_dot(perp);
-                let k_perp = (m_a + m_b) + (i_a * s1 * s1) + (i_b * s2 * s2);
+                let k_perp = along(perp) + (i_a * s1 * s1) + (i_b * s2 * s2);
                 if k_perp > 1.0e-20 {
                     let use_soft = use_bias || self.is_soft;
                     let (bias, ms, is) = if use_soft {
@@ -568,9 +572,9 @@ impl PreparedJoint2d {
                     let dp = (-(1.0 / k_perp) * ((ms * cdot_perp) + bias)) - (is * old_p);
                     self.linear_impulse.x = old_p + dp;
                     let p = perp * dp;
-                    sa.lin_vel -= p * m_a;
+                    sa.lin_vel -= response(p, m_a);
                     sa.ang_vel -= i_a * s1 * dp;
-                    sb.lin_vel += p * m_b;
+                    sb.lin_vel += response(p, m_b);
                     sb.ang_vel += i_b * s2 * dp;
                 }
             }
@@ -580,31 +584,30 @@ impl PreparedJoint2d {
                 max_force,
             } => {
                 let inv_m = m_a + m_b;
-                if inv_m <= 1.0e-20 {
-                    return;
-                }
-                let eff_m = 1.0 / inv_m;
-                if max_force.x > 0.0 {
+
+                if max_force.x > 0.0 && inv_m.x > 1.0e-20 {
+                    let eff_m = 1.0 / inv_m.x;
                     let cdot_x = (sb.lin_vel.x - sa.lin_vel.x) - target_linear_velocity.x;
                     let old = self.linear_impulse.x;
                     let cap = max_force.x * h;
                     let next = clamp_f32(old - (eff_m * cdot_x), -cap, cap);
                     let dx = next - old;
                     self.linear_impulse.x = next;
-                    sa.lin_vel.x -= dx * m_a;
-                    sb.lin_vel.x += dx * m_b;
+                    sa.lin_vel.x -= dx * m_a.x;
+                    sb.lin_vel.x += dx * m_b.x;
                 } else {
                     self.linear_impulse.x = 0.0;
                 }
-                if max_force.y > 0.0 {
+                if max_force.y > 0.0 && inv_m.y > 1.0e-20 {
+                    let eff_m = 1.0 / inv_m.y;
                     let cdot_y = (sb.lin_vel.y - sa.lin_vel.y) - target_linear_velocity.y;
                     let old = self.linear_impulse.y;
                     let cap = max_force.y * h;
                     let next = clamp_f32(old - (eff_m * cdot_y), -cap, cap);
                     let dy = next - old;
                     self.linear_impulse.y = next;
-                    sa.lin_vel.y -= dy * m_a;
-                    sb.lin_vel.y += dy * m_b;
+                    sa.lin_vel.y -= dy * m_a.y;
+                    sb.lin_vel.y += dy * m_b.y;
                 } else {
                     self.linear_impulse.y = 0.0;
                 }
@@ -620,7 +623,7 @@ impl PreparedJoint2d {
                 let d = (dc + r_b) - r_a;
                 let a1 = (d + r_a).perp_dot(axis);
                 let a2 = r_b.perp_dot(axis);
-                let k_axis = (m_a + m_b) + (i_a * a1 * a1) + (i_b * a2 * a2);
+                let k_axis = along(axis) + (i_a * a1 * a1) + (i_b * a2 * a2);
                 if k_axis > 1.0e-20 {
                     let axis_mass = 1.0 / k_axis;
                     let use_soft = use_bias || spring_hertz > 0.0;
@@ -639,9 +642,9 @@ impl PreparedJoint2d {
                     self.linear_impulse.x = old + dp;
                     self.linear_impulse.y = 0.0;
                     let p = axis * dp;
-                    sa.lin_vel -= p * m_a;
+                    sa.lin_vel -= response(p, m_a);
                     sa.ang_vel -= i_a * a1 * dp;
-                    sb.lin_vel += p * m_b;
+                    sb.lin_vel += response(p, m_b);
                     sb.ang_vel += i_b * a2 * dp;
                 }
             }

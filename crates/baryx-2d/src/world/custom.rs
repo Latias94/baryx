@@ -163,7 +163,7 @@ impl<T: UserConstraint2d + Clone + 'static> Erased2d for T {
 struct Endpoint2d {
     body: BodyId,
     encoded: u32,
-    inv_mass: f32,
+    inv_mass: Vec2,
     inv_inertia: f32,
     dynamic: bool,
 }
@@ -550,7 +550,7 @@ impl Custom2d {
                 b.ends.push(Endpoint2d {
                     body,
                     encoded: enc,
-                    inv_mass: bodies[i].inv_mass,
+                    inv_mass: bodies[i].mobility(),
                     inv_inertia: bodies[i].inv_inertia,
                     dynamic: is_active_dyn,
                 });
@@ -584,7 +584,7 @@ impl Custom2d {
                 b.ends.push(Endpoint2d {
                     body: support,
                     encoded: enc,
-                    inv_mass: bodies[i].inv_mass,
+                    inv_mass: bodies[i].mobility(),
                     inv_inertia: bodies[i].inv_inertia,
                     dynamic: true,
                 });
@@ -1055,7 +1055,7 @@ impl CustomBlock2d {
                 return Err(PhysicsError::NonFinite);
             }
             let st = &mut awake[decode_state_index(e.encoded)];
-            st.lin_vel += j_lin * (e.inv_mass * impulse);
+            st.lin_vel += crate::body::response(j_lin, e.inv_mass * impulse);
             st.ang_vel += e.inv_inertia * (j_ang * impulse);
             if !st.lin_vel.is_finite() || !st.ang_vel.is_finite() {
                 return Err(PhysicsError::NonFinite);

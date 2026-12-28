@@ -392,14 +392,19 @@ pub(crate) fn solve_2d_substep_range(
             TaskKind::SolverGang,
             scheduler,
             |base, states, travel| {
-                for ((st, path), &allow_fast) in
-                    states.iter_mut().zip(travel).zip(&fast_rot[base..])
+                for (offset, ((st, path), &allow_fast)) in states
+                    .iter_mut()
+                    .zip(travel)
+                    .zip(&fast_rot[base..])
+                    .enumerate()
                 {
                     let max_ang = if allow_fast {
                         max_ang_bullet
                     } else {
                         max_ang_normal
                     };
+                    let b = &bodies[scratch.dynamic_awake_bodies[base + offset] as usize];
+                    apply_limits(st, b);
                     integrate_dynamic_position_2d(st, path, h, max_ang);
                 }
             },

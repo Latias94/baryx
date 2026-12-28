@@ -219,6 +219,7 @@ mod public_reexport_tests {
         let _: crate::core::DebugDrawFlags = crate::core::DebugDrawFlags::ALL;
         #[cfg(feature = "2d")]
         {
+            let _: crate::d2::LockedAxes2d = crate::d2::LockedAxes2d::NONE;
             let _: crate::d2::DebugColorMode = crate::d2::DebugColorMode::Island;
             let _: crate::d2::DebugShapeMode = crate::d2::DebugShapeMode::SolidWithWireframe;
             let _ = ::core::any::type_name::<crate::d2::StepProfile2d>();

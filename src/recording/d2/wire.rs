@@ -6,8 +6,8 @@ use super::super::{
 use alloc::{sync::Arc, vec::Vec};
 use baryx_2d::{
     BodyDesc2d, Box2d, BreakableJointDesc2d, Capsule2d, ChainSegment2d, Circle2d, CollisionFilter,
-    ConvexPolygon2d, JointDesc2d, JointKind2d, Rot2, ScaledShape2d, Segment2d, Shape2d,
-    ShapeDesc2d, Transform2, Vec2,
+    ConvexPolygon2d, JointDesc2d, JointKind2d, LockedAxes2d, Rot2, ScaledShape2d, Segment2d,
+    Shape2d, ShapeDesc2d, Transform2, Vec2,
 };
 use baryx_foundation::binary::{BinaryReader, BinaryWriter};
 use baryx_foundation::error::PhysicsError;
@@ -104,12 +104,17 @@ fn write_body_desc_2d(w: &mut BinaryWriter<'_>, d: &BodyDesc2d) -> Result<(), Ph
     w.finite_f32(d.gravity_scale)?;
     write_bool(w, d.enable_sleep)?;
     write_bool(w, d.start_asleep)?;
-    write_bool(w, d.fixed_rotation)?;
+    // Preserve the legacy boolean in bit zero and the independent descriptor in bits 1..3.
+    if d.locked_axes.0 > LockedAxes2d::ALL_LOCKED.0 {
+        return Err(PhysicsError::InvalidParameter);
+    }
+    w.u8(u8::from(d.fixed_rotation) | (d.locked_axes.0 << 1))?;
     write_bool(w, d.is_bullet)?;
     w.u64(d.user_data)
 }
 
 fn read_body_desc_2d(r: &mut BinaryReader<'_>) -> Result<BodyDesc2d, PhysicsError> {
+    let locks;
     Ok(BodyDesc2d {
         body_type: body_type_from_u8(r.u8()?)?,
         position: read_vec2(r)?,
@@ -121,7 +126,14 @@ fn read_body_desc_2d(r: &mut BinaryReader<'_>) -> Result<BodyDesc2d, PhysicsErro
         gravity_scale: r.finite_f32()?,
         enable_sleep: read_bool(r)?,
         start_asleep: read_bool(r)?,
-        fixed_rotation: read_bool(r)?,
+        fixed_rotation: {
+            locks = r.u8()?;
+            if locks > 15 {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            locks & 1 != 0
+        },
+        locked_axes: LockedAxes2d(locks >> 1),
         is_bullet: read_bool(r)?,
         user_data: r.u64()?,
     })
@@ -545,4 +557,27 @@ pub(super) fn read_joint_desc_2d(
         break_force,
         break_torque,
     })
+}
+
+#[test]
+fn recorded_body_preserves_legacy_rotation_and_independent_locks() {
+    for fixed_rotation in [false, true] {
+        for bits in 0..=7 {
+            let desc = BodyDesc2d {
+                fixed_rotation,
+                locked_axes: LockedAxes2d(bits),
+                ..Default::default()
+            };
+            let mut bytes = Vec::new();
+            write_body_desc_2d(&mut BinaryWriter::new(&mut bytes), &desc).unwrap();
+            assert_eq!(
+                bytes[bytes.len() - 10],
+                u8::from(fixed_rotation) | (bits << 1)
+            );
+            assert_eq!(
+                read_body_desc_2d(&mut BinaryReader::new(&bytes)).unwrap(),
+                desc
+            );
+        }
+    }
 }

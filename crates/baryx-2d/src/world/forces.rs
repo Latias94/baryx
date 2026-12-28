@@ -515,7 +515,7 @@ impl World2d {
                 let last = committed.last_mut().unwrap();
                 (&mut last.1, &mut last.2)
             };
-            let dv = impulse * b.inv_mass;
+            let dv = b.linear_locks.mask(impulse) * b.inv_mass;
             let next_v = (*cur_v + dv).flush_subnormal();
             let next_w = if b.inv_inertia > 0.0 {
                 let dw = lever.perp_dot(impulse) * b.inv_inertia;

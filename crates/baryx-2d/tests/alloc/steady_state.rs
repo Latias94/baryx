@@ -315,3 +315,32 @@ fn warmed_bullet_wake_and_replay_do_not_allocate() {
     }
     assert_eq!(before, crate::ALLOC.counts());
 }
+
+#[test]
+fn reserved_motion_edits_and_branch_replay_reuse_storage() {
+    crate::measure();
+    let mut w = World2d::new();
+    w.reserve_rollback_capacity(16, 16, 32, 4).unwrap();
+    let id = w.create_body(BodyDesc2d::default()).unwrap();
+    let mut snap = World2dSnapshot::default();
+    let mut moves = Vec::with_capacity(16);
+    let mut tick = || {
+        w.capture_snapshot(&mut snap);
+        w.set_body_locked_axes(id, LockedAxes2d::LOCK_LIN_X)
+            .unwrap();
+        w.set_body_velocity_limits(id, 1., 2.).unwrap();
+        w.set_body_linear_velocity(id, Vec2::splat(2.)).unwrap();
+        w.step(1. / 60.).unwrap();
+        w.copy_moved_bodies_into(&mut moves);
+        w.restore_snapshot(&snap).unwrap();
+        w.recycle_snapshot(&mut snap);
+    };
+    for _ in 0..8 {
+        tick();
+    }
+    let before = crate::ALLOC.counts();
+    for _ in 0..32 {
+        tick();
+    }
+    assert_eq!(before, crate::ALLOC.counts());
+}

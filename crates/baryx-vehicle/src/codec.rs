@@ -20,19 +20,20 @@ use core::{any::Any, marker::PhantomData};
 pub struct VehicleCodec3d<P = Vec3>(PhantomData<P>);
 
 impl<P: WorldPos3 + 'static> VehicleCodec3d<P> {
-    const PRECISION: u8 = if P::IS_F64 { 0x80 } else { 0x40 };
+    const PRECISION: u8 = if P::IS_F64 { 0x80 } else { 0x00 };
 
-    fn decode(bytes: &[u8], legacy_world: bool) -> Result<VehicleConstraint<P>> {
+    fn decode(bytes: &[u8]) -> Result<VehicleConstraint<P>> {
         let _fp = DeterministicFpGuard::enter();
         let mut r = Reader::new(bytes);
         let block_order = r.u32()?;
         let chassis = BodyId::from_raw(r.u32()?, r.u32()?);
         require(!chassis.is_null())?;
-        // Original VEH3 blocks used only the kind. Accept them in a world
-        // whose header establishes precision, or as legacy standalone f32.
+        // Original VEH3 blocks used only the kind (bits 6..7 == 0). Keep f32
+        // wire-identical to v1 (`0x00`), tag f64 payloads with `0x80`, and
+        // check the tag independently of the enclosing world header.
         let tag = r.u8()?;
         let precision = tag & 0xc0;
-        require(precision == Self::PRECISION || (precision == 0 && (legacy_world || !P::IS_F64)))?;
+        require(precision == Self::PRECISION)?;
         let (kind, desc, controls) = match tag & 0x3f {
             0 => (Kind::Car, VehicleDesc3d::read(&mut r)?, Controls::Car),
             1 => {
@@ -67,7 +68,7 @@ impl<P: WorldPos3 + 'static> UserConstraintCodec3d for VehicleCodec3d<P> {
         1
     }
     fn validate_payload(&self, bytes: &[u8]) -> Result {
-        Self::decode(bytes, false).map(drop)
+        Self::decode(bytes).map(drop)
     }
     fn encode_payload(&self, object: &dyn Any, out: &mut Vec<u8>) -> Result<bool> {
         let Some(c) = object.downcast_ref::<VehicleConstraint<P>>() else {
@@ -98,7 +99,7 @@ impl<P: WorldPos3 + 'static> UserConstraintCodec3d for VehicleCodec3d<P> {
         Ok(true)
     }
     fn decode_payload(&self, bodies: &[BodyId], bytes: &[u8]) -> Result<DecodedConstraint3d> {
-        let c = Self::decode(bytes, false)?;
+        let c = Self::decode(bytes)?;
         require(bodies == [c.binding.chassis])?;
         Ok(DecodedConstraint3d::new(c))
     }
@@ -109,7 +110,7 @@ impl<P: WorldPos3 + 'static> UserConstraintCodec3d for VehicleCodec3d<P> {
         is_f64: bool,
     ) -> Result<DecodedConstraint3d> {
         require(P::IS_F64 == is_f64)?;
-        let c = Self::decode(bytes, true)?;
+        let c = Self::decode(bytes)?;
         require(bodies == [c.binding.chassis])?;
         Ok(DecodedConstraint3d::new(c))
     }
@@ -466,7 +467,12 @@ fn precision_tags_and_legacy_world_context_are_checked_independently() {
                 .decode_world_payload(&[body], &bytes, Q::IS_F64)
                 .is_err()
         );
-        bytes[12] &= 0x3f;
+        assert_eq!(bytes[12], if P::IS_F64 { 0x80 } else { 0x00 });
+        assert!(
+            codec
+                .decode_world_payload(&[body], &bytes, Q::IS_F64)
+                .is_err()
+        );
         codec
             .decode_world_payload(&[body], &bytes, P::IS_F64)
             .unwrap();
@@ -475,6 +481,15 @@ fn precision_tags_and_legacy_world_context_are_checked_independently() {
                 .decode_world_payload(&[body], &bytes, P::IS_F64)
                 .is_err()
         );
+        for tag in [0x40, 0xc0] {
+            bytes[12] = tag;
+            assert!(codec.validate_payload(&bytes).is_err());
+            assert!(
+                codec
+                    .decode_world_payload(&[body], &bytes, P::IS_F64)
+                    .is_err()
+            );
+        }
     }
     check::<Vec3, baryx_3d::DVec3>();
     check::<baryx_3d::DVec3, Vec3>();

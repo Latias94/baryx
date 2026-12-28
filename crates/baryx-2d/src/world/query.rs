@@ -747,10 +747,10 @@ macro_rules! queries {
                 let frame = self.frame(point);
                 let (b, r) = frame.arm(id)?;
                 if b.inv_inertia == 0. {
-                    return Some(b.inv_mass);
+                    return Some(b.inverse_mass_along(dir));
                 }
                 let cross = r.x * dir.y - r.y * dir.x;
-                let m = b.inv_mass + b.inv_inertia * cross * cross;
+                let m = b.inverse_mass_along(dir) + b.inv_inertia * cross * cross;
                 m.is_finite().then_some(m)
             }
             /// Cast through the full displacement.

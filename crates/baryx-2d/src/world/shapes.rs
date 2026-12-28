@@ -11,50 +11,14 @@ impl World2d {
         if !self.body_ids.is_valid(body_id.index, body_id.generation) {
             return Err(PhysicsError::InvalidHandle);
         }
-        desc.shape.validate()?;
-        if !desc.local_transform.p.is_finite()
-            || !desc.local_transform.q.is_finite()
-            || !desc.density.is_finite()
-            || !desc.friction.is_finite()
-            || !desc.restitution.is_finite()
-            || !desc.rolling_resistance.is_finite()
-            || !desc.tangent_speed.is_finite()
-        {
-            return Err(PhysicsError::NonFinite);
-        }
-        if desc.density < 0.0
-            || desc.friction < 0.0
-            || !(0.0..=1.0).contains(&desc.restitution)
-            || desc.rolling_resistance < 0.0
-        {
-            return Err(PhysicsError::InvalidParameter);
-        }
         let b_idx = body_id.index as usize;
         let body_type = self
             .body_slots
             .get(b_idx)
             .map(|s| s.body_type())
             .unwrap_or(BodyType::Static);
-        if body_type == BodyType::Dynamic
-            && matches!(
-                desc.shape.primitive(),
-                Shape2d::Segment(_) | Shape2d::ChainSegment(_)
-            )
-        {
-            return Err(PhysicsError::DegenerateShape);
-        }
-
         let body_tf = self.bodies[b_idx].transform;
-        let local_tf = Transform2 {
-            p: desc.local_transform.p,
-            q: bodies::validate_rot2(desc.local_transform.q)?,
-        };
-        let world_tf = compose_transform_2d(body_tf, local_tf);
-        let aabb = desc.shape.compute_aabb(world_tf);
-
-        if !aabb.min.is_finite() || !aabb.max.is_finite() {
-            return Err(PhysicsError::NonFinite);
-        }
+        let (local_tf, aabb) = Self::validate_fixture(&desc, body_type, body_tf)?;
         let body = self.bodies[b_idx];
         let shape = ShapeRecord2d {
             one_way: None,
@@ -116,7 +80,7 @@ impl World2d {
         let body = self.bodies[b_idx];
         self.bodies[b_idx].max_extent = self.compute_body_max_extent(&body);
 
-        if let Some(slot) = self.body_slots.get_mut(b_idx) {
+        if let Some(slot) = self.body_slots.get_mut_pooled(b_idx, &mut self.slot_pool) {
             slot.shape_count += count;
         }
 
@@ -191,28 +155,13 @@ impl World2d {
         {
             return;
         }
-        if let Some(slot) = self.body_slots.get_mut(owner.index as usize) {
+        if let Some(slot) = self
+            .body_slots
+            .get_mut_pooled(owner.index as usize, &mut self.slot_pool)
+        {
             slot.set_flags(slot.flags() & !body_flags::MASS_OVERRIDE);
         }
-        for j in &mut self.joints {
-            if j.alive && (j.desc.body_a == owner || j.desc.body_b == owner) {
-                *j = JointRecord2d {
-                    alive: true,
-                    desc: j.desc,
-                    spring: j.spring,
-                    ..Default::default()
-                };
-            }
-        }
-        for c in self.contacts.iter_mut().chain(&mut self.sleeping_contacts) {
-            if c.body_a == owner || c.body_b == owner {
-                for p in c.manifold.points_mut() {
-                    p.normal_impulse = 0.;
-                    p.tangent_impulse = 0.;
-                }
-                c.manifold.rolling_impulse = 0.;
-            }
-        }
+        self.reset_constraints(owner);
     }
 
     /// Stage the new head and both mass passes before allocating a handle or mutating the world.
@@ -221,6 +170,19 @@ impl World2d {
         b: &mut BodyData2d,
         head: &ShapeRecord2d,
         allow_empty: bool,
+    ) -> Result<(), PhysicsError> {
+        let fixed = self
+            .body_slots
+            .get(head.body_id.index as usize)
+            .is_some_and(|s| s.flags() & body_flags::FIXED_ROTATION != 0);
+        self.compute_mass(b, head, allow_empty, fixed)
+    }
+    pub(super) fn compute_mass(
+        &self,
+        b: &mut BodyData2d,
+        head: &ShapeRecord2d,
+        allow_empty: bool,
+        fixed: bool,
     ) -> Result<(), PhysicsError> {
         let parts =
             core::iter::successors(Some(head), |s| self.shapes.get(s.next_body_shape as usize))
@@ -279,9 +241,10 @@ impl World2d {
         if !inertia.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
-        if let Some(slot) = self.body_slots.get(head.body_id.index as usize)
-            && slot.flags() & body_flags::FIXED_ROTATION == 0
-        {
+        if fixed {
+            b.inertia = 0.;
+            b.inv_inertia = 0.;
+        } else {
             b.inertia = inertia;
             b.inv_inertia = 1.0 / inertia;
         }
@@ -289,6 +252,7 @@ impl World2d {
         // Subtract in local space before a large world translation can round away the edit.
         let shift = b.transform.q.rotate(b.local_center - old_local_center);
         b.lin_vel += Vec2::new(-b.ang_vel * shift.y, b.ang_vel * shift.x);
+        b.lin_vel = b.linear_locks.mask(b.lin_vel);
         b.world_center = center;
         if !b.mass.is_finite()
             || !b.inv_mass.is_finite()
@@ -300,5 +264,52 @@ impl World2d {
             return Err(PhysicsError::NonFinite);
         }
         Ok(())
+    }
+}
+
+impl World2d {
+    pub(super) fn validate_fixture(
+        desc: &ShapeDesc2d,
+        body_type: BodyType,
+        body_tf: Transform2,
+    ) -> Result<(Transform2, Aabb2), PhysicsError> {
+        desc.shape.validate()?;
+        if !desc.local_transform.p.is_finite()
+            || !desc.local_transform.q.is_finite()
+            || !desc.density.is_finite()
+            || !desc.friction.is_finite()
+            || !desc.restitution.is_finite()
+            || !desc.rolling_resistance.is_finite()
+            || !desc.tangent_speed.is_finite()
+        {
+            return Err(PhysicsError::NonFinite);
+        }
+        if desc.density < 0.0
+            || desc.friction < 0.0
+            || !(0.0..=1.0).contains(&desc.restitution)
+            || desc.rolling_resistance < 0.0
+        {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        if body_type == BodyType::Dynamic
+            && matches!(
+                desc.shape.primitive(),
+                Shape2d::Segment(_) | Shape2d::ChainSegment(_)
+            )
+        {
+            return Err(PhysicsError::DegenerateShape);
+        }
+
+        let local_tf = Transform2 {
+            p: desc.local_transform.p,
+            q: bodies::validate_rot2(desc.local_transform.q)?,
+        };
+        let world_tf = compose_transform_2d(body_tf, local_tf);
+        let aabb = desc.shape.compute_aabb(world_tf);
+
+        if !aabb.min.is_finite() || !aabb.max.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        Ok((local_tf, aabb))
     }
 }

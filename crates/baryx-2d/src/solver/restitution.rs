@@ -267,8 +267,8 @@ impl SimdDispatch for Restitution2dKernel<'_> {
                     batch.points[0].total_normal_impulse[i] += x;
                     batch.points[1].total_normal_impulse[i] += y;
                     let p = n * (x + y);
-                    a.lin_vel -= p * batch.inv_mass_a[i];
-                    b.lin_vel += p * batch.inv_mass_b[i];
+                    a.lin_vel -= Vec2::new(p.x * batch.inv_mass_ax[i], p.y * batch.inv_mass_ay[i]);
+                    b.lin_vel += Vec2::new(p.x * batch.inv_mass_bx[i], p.y * batch.inv_mass_by[i]);
                     a.ang_vel -= batch.inv_i_a[i] * (x * ra[0] + y * ra[1]);
                     b.ang_vel += batch.inv_i_b[i] * (x * rb[0] + y * rb[1]);
                     *e = 0.;
@@ -300,9 +300,11 @@ impl SimdDispatch for Restitution2dKernel<'_> {
 
                         let nx = s.load_f32s(&batch.normal_x[off..]);
                         let ny = s.load_f32s(&batch.normal_y[off..]);
-                        let m_a = s.load_f32s(&batch.inv_mass_a[off..]);
+                        let m_a = s.load_f32s(&batch.inv_mass_ax[off..]);
+                        let m_ay = s.load_f32s(&batch.inv_mass_ay[off..]);
                         let i_a = s.load_f32s(&batch.inv_i_a[off..]);
-                        let m_b = s.load_f32s(&batch.inv_mass_b[off..]);
+                        let m_b = s.load_f32s(&batch.inv_mass_bx[off..]);
+                        let m_by = s.load_f32s(&batch.inv_mass_by[off..]);
                         let i_b = s.load_f32s(&batch.inv_i_b[off..]);
 
                         for pt in &mut batch.points {
@@ -348,11 +350,11 @@ impl SimdDispatch for Restitution2dKernel<'_> {
                             let px = s.mul(imp, nx);
                             let py = s.mul(imp, ny);
                             v_ax = s.select(active, s.sub(v_ax, s.mul(m_a, px)), v_ax);
-                            v_ay = s.select(active, s.sub(v_ay, s.mul(m_a, py)), v_ay);
+                            v_ay = s.select(active, s.sub(v_ay, s.mul(m_ay, py)), v_ay);
                             w_a = s.select(active, s.sub(w_a, s.mul(i_a, s.mul(imp, rn_a))), w_a);
 
                             v_bx = s.select(active, s.add(v_bx, s.mul(m_b, px)), v_bx);
-                            v_by = s.select(active, s.add(v_by, s.mul(m_b, py)), v_by);
+                            v_by = s.select(active, s.add(v_by, s.mul(m_by, py)), v_by);
                             w_b = s.select(active, s.add(w_b, s.mul(i_b, s.mul(imp, rn_b))), w_b);
                         }
 

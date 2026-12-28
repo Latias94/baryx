@@ -556,9 +556,14 @@ impl World2d {
                         if n.dot(st.delta_pos - target.delta_pos).abs() <= budget
                             && hit.hit.status != ShapeCastStatus2d::IterationCap
                         {
-                            let (ma, mb) = (self.bodies[i].inv_mass, self.bodies[j].inv_mass);
-                            let shift =
-                                n * (max_f32(0., n.dot(other - free)) * (1. - t) / (ma + mb));
+                            let (ma, mb) = (self.bodies[i].mobility(), self.bodies[j].mobility());
+                            let mass = self.bodies[i].inverse_mass_along(n)
+                                + self.bodies[j].inverse_mass_along(n);
+                            let shift = if mass > 0. {
+                                n * (max_f32(0., n.dot(other - free)) * (1. - t) / mass)
+                            } else {
+                                Vec2::ZERO
+                            };
                             // Recast the retained translation before publishing it.
                             let opt = SweepOptions {
                                 filter,
@@ -567,13 +572,25 @@ impl World2d {
                                 fast_static: false,
                                 angular_travel: 0.,
                             };
-                            self.follow_support(i, &mut st, hit, free + shift * ma, &opt)?;
+                            self.follow_support(
+                                i,
+                                &mut st,
+                                hit,
+                                free + crate::body::response(shift, ma),
+                                &opt,
+                            )?;
                             // The other half of a grazing pair also retained translation.
                             // Reverse the support identity so its own path is validated.
                             let mut reverse = hit;
                             core::mem::swap(&mut reverse.trigger, &mut reverse.surface);
                             reverse.hit.contact_normal = -reverse.hit.contact_normal;
-                            self.follow_support(j, &mut target, reverse, other - shift * mb, &opt)?;
+                            self.follow_support(
+                                j,
+                                &mut target,
+                                reverse,
+                                other - crate::body::response(shift, mb),
+                                &opt,
+                            )?;
                         }
                     }
                     self.solver_scratch.awake_states[decode_state_index(enc)] = target;
@@ -935,12 +952,12 @@ impl World2d {
                         (
                             self.swept_pose(s),
                             self.solver_scratch.body_to_encoded[i],
-                            self.bodies[i].inv_mass,
+                            self.bodies[i].mobility(),
                         )
                     };
                     let (ta, i, ma) = pose(sa);
                     let (tb, j, mb) = pose(sb);
-                    if ma + mb == 0.
+                    if ma + mb == Vec2::ZERO
                         || !sa
                             .shape
                             .compute_aabb(ta)
@@ -958,13 +975,20 @@ impl World2d {
                         depth - penetration_budget(&sa.shape, &sb.shape, self.config.linear_slop);
                     if excess > 0. {
                         worst = max_f32(worst, excess);
-                        let shift = patch.normal * (excess / (ma + mb));
+                        let mass = crate::body::projected_mass(ma, patch.normal)
+                            + crate::body::projected_mass(mb, patch.normal);
+                        if mass == 0. {
+                            continue;
+                        }
+                        let shift = patch.normal * (excess / mass);
                         let states = &mut self.solver_scratch.awake_states;
                         if is_dynamic_state(i) {
-                            states[decode_state_index(i)].delta_pos -= shift * ma;
+                            states[decode_state_index(i)].delta_pos -=
+                                crate::body::response(shift, ma);
                         }
                         if is_dynamic_state(j) {
-                            states[decode_state_index(j)].delta_pos += shift * mb;
+                            states[decode_state_index(j)].delta_pos +=
+                                crate::body::response(shift, mb);
                         }
                     }
                 }
@@ -1220,6 +1244,7 @@ impl World2d {
                 }
                 _ => break,
             };
+            let delta = self.bodies[i].linear_locks.mask(delta);
             if delta == Vec2::ZERO {
                 break;
             }
@@ -1748,12 +1773,15 @@ impl Impact {
         };
         let mass = |v: Vec2| {
             let (x, y) = (r.perp_dot(v), rt.perp_dot(v));
-            a.inv_mass + b.inv_mass + a.inv_inertia * x * x + b.inv_inertia * y * y
+            a.inverse_mass_along(v)
+                + b.inverse_mass_along(v)
+                + a.inv_inertia * x * x
+                + b.inv_inertia * y * y
         };
         let apply = |sa: &mut BodyState2d, sb: &mut BodyState2d, axis: Vec2, impulse: f32| {
-            sa.lin_vel += axis * (a.inv_mass * impulse);
+            sa.lin_vel += a.linear_locks.mask(axis) * (a.inv_mass * impulse);
             sa.ang_vel += r.perp_dot(axis) * a.inv_inertia * impulse;
-            sb.lin_vel -= axis * (b.inv_mass * impulse);
+            sb.lin_vel -= b.linear_locks.mask(axis) * (b.inv_mass * impulse);
             sb.ang_vel -= rt.perp_dot(axis) * b.inv_inertia * impulse;
         };
         let vn = speed(sa, sb).dot(n);
@@ -1767,6 +1795,9 @@ impl Impact {
             apply(sa, sb, n, impulse);
             let tangent = Vec2::new(n.y, -n.x);
             let limit = self.material.friction * impulse;
+            if mass(tangent) == 0. {
+                return Some((impulse, -vn));
+            }
             let jt = clamp_f32(
                 (self.material.tangent_velocity - speed(sa, sb).dot(tangent)) / mass(tangent),
                 -limit,

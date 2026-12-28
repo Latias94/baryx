@@ -89,15 +89,22 @@ pub struct ReconcilePolicy {
 impl Default for ReconcilePolicy {
     fn default() -> Self {
         Self {
-            position_snap_threshold: 0.1,
-            rotation_snap_threshold: 0.1,
-            wake_velocity_threshold: 0.01,
+            position_snap_threshold: Self::DEFAULT_POSITION_SNAP_THRESHOLD,
+            rotation_snap_threshold: Self::DEFAULT_ROTATION_SNAP_THRESHOLD,
+            wake_velocity_threshold: Self::DEFAULT_WAKE_VELOCITY_THRESHOLD,
             preserve_warm_start: true,
             preserve_sleep: true,
         }
     }
 }
 impl ReconcilePolicy {
+    /// Default position snap distance in metres.
+    pub const DEFAULT_POSITION_SNAP_THRESHOLD: f32 = 0.1;
+    /// Default rotation snap angle in radians.
+    pub const DEFAULT_ROTATION_SNAP_THRESHOLD: f32 = 0.1;
+    /// Default wake threshold in m/s or rad/s.
+    pub const DEFAULT_WAKE_VELOCITY_THRESHOLD: f32 = 0.01;
+
     /// Reject non-finite or negative tolerances before any state changes.
     pub fn validate(self) -> Result<(), PhysicsError> {
         for t in [

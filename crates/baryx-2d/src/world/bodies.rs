@@ -80,24 +80,7 @@ impl World2d {
 
     /// Creates a rigid body, validating all finite transform and velocity fields.
     pub fn create_body(&mut self, desc: BodyDesc2d) -> Result<BodyId, PhysicsError> {
-        if !desc.position.is_finite()
-            || !desc.rotation.is_finite()
-            || !desc.linear_velocity.is_finite()
-            || !desc.angular_velocity.is_finite()
-            || !desc.linear_damping.is_finite()
-            || !desc.angular_damping.is_finite()
-            || !desc.gravity_scale.is_finite()
-        {
-            return Err(PhysicsError::NonFinite);
-        }
-        if (desc.start_asleep && (desc.body_type != BodyType::Dynamic || !desc.enable_sleep))
-            || desc.linear_damping < 0.0
-            || desc.angular_damping < 0.0
-        {
-            return Err(PhysicsError::InvalidParameter);
-        }
-
-        let rot = validate_rot2(desc.rotation)?;
+        let rot = Self::validate_body_desc(&desc)?;
         if self.body_ids.next_slot() >= baryx_core::MAX_DENSE_SLOTS {
             return Err(PhysicsError::CapacityExceeded);
         }
@@ -115,17 +98,20 @@ impl World2d {
         if desc.enable_sleep {
             flags |= body_flags::ENABLE_SLEEP;
         }
-        if desc.fixed_rotation {
+        let fixed = desc.fixed_rotation || desc.locked_axes.contains(LockedAxes2d::LOCK_ROT);
+        let linear_locks = desc.locked_axes & LockedAxes2d::TRANSLATION_LOCKED;
+        if fixed {
             flags |= body_flags::FIXED_ROTATION;
         }
         if desc.is_bullet {
             flags |= body_flags::IS_BULLET;
         }
 
-        if let Some(slot) = self.body_slots.get_mut(idx) {
+        if let Some(slot) = self.body_slots.get_mut_pooled(idx, &mut self.slot_pool) {
             *slot = BodySlot::default();
             slot.set_body_type(desc.body_type);
             slot.set_flags(flags);
+            slot.set_locked_axes(baryx_core::solver_sets::LockedAxes3d(linear_locks.0));
             slot.set_alive(true);
         }
         if let Some(data) = self.body_user_data.get_mut(idx) {
@@ -143,26 +129,19 @@ impl World2d {
             lin_vel: if desc.body_type == BodyType::Static {
                 Vec2::ZERO
             } else {
-                desc.linear_velocity.flush_subnormal()
+                linear_locks.mask(desc.linear_velocity.flush_subnormal())
             },
-            ang_vel: if desc.body_type == BodyType::Static || desc.fixed_rotation {
+            ang_vel: if desc.body_type == BodyType::Static || fixed {
                 0.0
             } else {
                 flush_subnormal_f32(desc.angular_velocity)
             },
             world_center: desc.position,
+            linear_locks,
             mass: if is_dyn { 1.0 } else { 0.0 },
             inv_mass: if is_dyn { 1.0 } else { 0.0 },
-            inertia: if is_dyn && !desc.fixed_rotation {
-                1.0
-            } else {
-                0.0
-            },
-            inv_inertia: if is_dyn && !desc.fixed_rotation {
-                1.0
-            } else {
-                0.0
-            },
+            inertia: if is_dyn && !fixed { 1.0 } else { 0.0 },
+            inv_inertia: if is_dyn && !fixed { 1.0 } else { 0.0 },
             linear_damping: flush_subnormal_f32(desc.linear_damping),
             angular_damping: flush_subnormal_f32(desc.angular_damping),
             gravity_scale: flush_subnormal_f32(desc.gravity_scale),
@@ -239,8 +218,9 @@ impl World2d {
             }
             s_cursor = next;
         }
-        if let Some(slot) = self.body_slots.get_mut(b_idx) {
+        if let Some(slot) = self.body_slots.get_mut_pooled(b_idx, &mut self.slot_pool) {
             slot.set_alive(false);
+            slot.set_locked_axes(Default::default());
             slot.shape_count = 0;
         }
         self.bodies[b_idx] = BodyData2d::default();
@@ -296,7 +276,7 @@ impl World2d {
         if b.disabled || b.quarantined {
             return Some((b.world_center, Vec2::ZERO, 0.0));
         }
-        Some((b.world_center, Vec2::splat(b.inv_mass), b.inv_inertia))
+        Some((b.world_center, b.mobility(), b.inv_inertia))
     }
 
     /// Teleports `body_id` to `transform` and wakes it.
@@ -440,7 +420,8 @@ impl World2d {
             if inv_m == 0.0 {
                 return Ok(());
             }
-            let next = self.bodies[idx].lin_vel + impulse * inv_m;
+            let next =
+                self.bodies[idx].lin_vel + self.bodies[idx].linear_locks.mask(impulse) * inv_m;
             if !next.is_finite() {
                 return Err(PhysicsError::NonFinite);
             }
@@ -610,7 +591,7 @@ impl BodyData2d {
         let v = if dynamic && self.inv_mass == 0.0 {
             Vec2::ZERO
         } else {
-            linear.flush_subnormal()
+            self.linear_locks.mask(linear.flush_subnormal())
         };
         let w = if flags & body_flags::FIXED_ROTATION != 0 || (dynamic && self.inv_inertia == 0.0) {
             0.0
@@ -618,5 +599,29 @@ impl BodyData2d {
             flush_subnormal_f32(angular)
         };
         (v, w)
+    }
+}
+
+impl World2d {
+    pub(super) fn validate_body_desc(desc: &BodyDesc2d) -> Result<Rot2, PhysicsError> {
+        if !desc.position.is_finite()
+            || !desc.rotation.is_finite()
+            || !desc.linear_velocity.is_finite()
+            || !desc.angular_velocity.is_finite()
+            || !desc.linear_damping.is_finite()
+            || !desc.angular_damping.is_finite()
+            || !desc.gravity_scale.is_finite()
+        {
+            return Err(PhysicsError::NonFinite);
+        }
+        if desc.locked_axes.0 > LockedAxes2d::ALL_LOCKED.0
+            || (desc.start_asleep && (desc.body_type != BodyType::Dynamic || !desc.enable_sleep))
+            || desc.linear_damping < 0.0
+            || desc.angular_damping < 0.0
+        {
+            return Err(PhysicsError::InvalidParameter);
+        }
+
+        validate_rot2(desc.rotation)
     }
 }

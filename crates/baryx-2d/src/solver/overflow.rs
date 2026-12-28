@@ -3,6 +3,7 @@
 use super::contact::solve_block_lcp_2x2_scalar;
 use super::restitution::RestitutionPass;
 use super::*;
+use crate::body::response;
 
 pub(super) fn warm_start_overflow_2d(
     oc: &mut OverflowContact2d,
@@ -15,9 +16,9 @@ pub(super) fn warm_start_overflow_2d(
     for j in 0..(oc.point_count as usize) {
         let p = n * oc.normal_impulse[j] + Vec2::new(n.y, -n.x) * oc.tangent_impulse[j];
         oc.total_normal_impulse[j] += oc.normal_impulse[j];
-        sa.lin_vel -= p * oc.inv_mass_a;
+        sa.lin_vel -= response(p, oc.inv_mass_a);
         sa.ang_vel -= oc.inv_i_a * oc.r_a[j].perp_dot(p);
-        sb.lin_vel += p * oc.inv_mass_b;
+        sb.lin_vel += response(p, oc.inv_mass_b);
         sb.ang_vel += oc.inv_i_b * oc.r_b[j].perp_dot(p);
     }
     sa.ang_vel -= oc.inv_i_a * oc.rolling_impulse;
@@ -107,9 +108,9 @@ pub(super) fn push_overflow_2d(
             oc.total_normal_impulse[0] += imp0;
             oc.total_normal_impulse[1] += imp1;
             let p = n * (imp0 + imp1);
-            sa.lin_vel -= p * oc.inv_mass_a;
+            sa.lin_vel -= response(p, oc.inv_mass_a);
             sa.ang_vel -= oc.inv_i_a * ((imp0 * rn_a0) + (imp1 * rn_a1));
-            sb.lin_vel += p * oc.inv_mass_b;
+            sb.lin_vel += response(p, oc.inv_mass_b);
             sb.ang_vel += oc.inv_i_b * ((imp0 * rn_b0) + (imp1 * rn_b1));
             write_scalar_state(oc.encoded_a, sa, awake);
             write_scalar_state(oc.encoded_b, sb, awake);
@@ -143,9 +144,9 @@ pub(super) fn push_overflow_2d(
         oc.normal_impulse[j] += imp;
         oc.total_normal_impulse[j] += imp;
         let p = n * imp;
-        sa.lin_vel -= p * oc.inv_mass_a;
+        sa.lin_vel -= response(p, oc.inv_mass_a);
         sa.ang_vel -= oc.inv_i_a * (imp * rn_a);
-        sb.lin_vel += p * oc.inv_mass_b;
+        sb.lin_vel += response(p, oc.inv_mass_b);
         sb.ang_vel += oc.inv_i_b * (imp * rn_b);
     }
     write_scalar_state(oc.encoded_a, sa, awake);
@@ -217,9 +218,9 @@ pub(super) fn solve_overflow_2d(
             oc.total_normal_impulse[1] += imp1;
             total_n_imp = x0 + x1;
             let p = n * (imp0 + imp1);
-            sa.lin_vel -= p * oc.inv_mass_a;
+            sa.lin_vel -= response(p, oc.inv_mass_a);
             sa.ang_vel -= oc.inv_i_a * ((imp0 * rn_a0) + (imp1 * rn_a1));
-            sb.lin_vel += p * oc.inv_mass_b;
+            sb.lin_vel += response(p, oc.inv_mass_b);
             sb.ang_vel += oc.inv_i_b * ((imp0 * rn_b0) + (imp1 * rn_b1));
             used_block = true;
         }
@@ -241,9 +242,9 @@ pub(super) fn solve_overflow_2d(
             oc.total_normal_impulse[j] += imp;
             total_n_imp += oc.normal_impulse[j];
             let p = n * imp;
-            sa.lin_vel -= p * oc.inv_mass_a;
+            sa.lin_vel -= response(p, oc.inv_mass_a);
             sa.ang_vel -= oc.inv_i_a * (imp * rn_a);
-            sb.lin_vel += p * oc.inv_mass_b;
+            sb.lin_vel += response(p, oc.inv_mass_b);
             sb.ang_vel += oc.inv_i_b * (imp * rn_b);
         }
     }
@@ -273,9 +274,9 @@ pub(super) fn solve_overflow_2d(
         let d_t = next_t - oc.tangent_impulse[j];
         oc.tangent_impulse[j] = next_t;
         let p = t * d_t;
-        sa.lin_vel -= p * oc.inv_mass_a;
+        sa.lin_vel -= response(p, oc.inv_mass_a);
         sa.ang_vel -= oc.inv_i_a * (d_t * rt_a);
-        sb.lin_vel += p * oc.inv_mass_b;
+        sb.lin_vel += response(p, oc.inv_mass_b);
         sb.ang_vel += oc.inv_i_b * (d_t * rt_b);
     }
 
@@ -315,8 +316,8 @@ pub(super) fn restitution_overflow_2d(
         oc.total_normal_impulse[0] += x;
         oc.total_normal_impulse[1] += y;
         let p = n * (x + y);
-        sa.lin_vel -= p * oc.inv_mass_a;
-        sb.lin_vel += p * oc.inv_mass_b;
+        sa.lin_vel -= response(p, oc.inv_mass_a);
+        sb.lin_vel += response(p, oc.inv_mass_b);
         sa.ang_vel -= oc.inv_i_a * (x * ra[0] + y * ra[1]);
         sb.ang_vel += oc.inv_i_b * (x * rb[0] + y * rb[1]);
     } else {
@@ -346,9 +347,9 @@ pub(super) fn restitution_overflow_2d(
                 if abs_f32(imp) > 0.0 {
                     oc.total_normal_impulse[j] += imp;
                     let p = n * imp;
-                    sa.lin_vel -= p * oc.inv_mass_a;
+                    sa.lin_vel -= response(p, oc.inv_mass_a);
                     sa.ang_vel -= oc.inv_i_a * (imp * rn_a);
-                    sb.lin_vel += p * oc.inv_mass_b;
+                    sb.lin_vel += response(p, oc.inv_mass_b);
                     sb.ang_vel += oc.inv_i_b * (imp * rn_b);
                 }
             }

@@ -36,6 +36,7 @@ mod inspect;
 mod lifecycle;
 pub use inspect::*;
 mod host;
+mod ingestion;
 pub use host::JointWarmStart2d;
 pub use host::{ContactImpulse2d, JointDrive2d};
 mod prediction;
@@ -125,7 +126,8 @@ use tests::TestPool as IdPool;
 use baryx_foundation::math::WorldTransform2F64;
 
 use crate::body::{
-    BodyData2d, BodyDesc2d, BodyMoveRecord2d, BodyState2d, ShapeDesc2d, ShapeRecord2d,
+    BodyBatchItem2d, BodyData2d, BodyDesc2d, BodyMoveRecord2d, BodyState2d, LockedAxes2d,
+    ShapeDesc2d, ShapeRecord2d,
 };
 use crate::contact::{ContactKey2d, ContactRecord2d};
 use crate::joint::{BreakableJointDesc2d, JointDesc2d, JointKind2d, JointRecord2d};
@@ -195,6 +197,7 @@ pub struct World2d {
     gravity: Vec2,
     config: SolverConfig,
     /// Tier-0 CoW structural directory (mutated only on create/destroy/attach/detach).
+    slot_pool: baryx_foundation::cow::CowPagePool<BodySlot, 256>,
     body_slots: PagedCowVec<BodySlot, 256>,
     body_user_data: PagedCowVec<u64, 512>,
     ignored: baryx_core::IgnoredPairs,
@@ -347,6 +350,7 @@ impl Clone for World2d {
             prev_substep_h: self.prev_substep_h,
             gravity: self.gravity,
             config: self.config,
+            slot_pool: Default::default(),
             body_slots: self.body_slots.clone(),
             body_user_data: self.body_user_data.clone(),
             ignored: self.ignored.clone(),
@@ -437,6 +441,7 @@ impl World2d {
             gravity,
             config,
             empty_roots: Default::default(),
+            slot_pool: Default::default(),
             body_slots: PagedCowVec::new(),
             body_user_data: PagedCowVec::new(),
             ignored: Default::default(),

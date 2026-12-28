@@ -133,9 +133,11 @@ pub(crate) fn prepare_2d_step(
                 let t = Vec2::new(n.y, -n.x);
                 batch.normal_x[lane] = n.x;
                 batch.normal_y[lane] = n.y;
-                batch.inv_mass_a[lane] = ba.inv_mass;
+                batch.inv_mass_ax[lane] = ba.mobility().x;
+                batch.inv_mass_ay[lane] = ba.mobility().y;
                 batch.inv_i_a[lane] = ba.inv_inertia;
-                batch.inv_mass_b[lane] = bb.inv_mass;
+                batch.inv_mass_bx[lane] = bb.mobility().x;
+                batch.inv_mass_by[lane] = bb.mobility().y;
                 batch.inv_i_b[lane] = bb.inv_inertia;
                 batch.friction[lane] = contact.friction;
                 batch.restitution[lane] = contact.restitution;
@@ -159,7 +161,8 @@ pub(crate) fn prepare_2d_step(
                 let sa = read_scalar_state(enc_a, &scratch.awake_states, &scratch.readonly_states);
                 let sb = read_scalar_state(enc_b, &scratch.awake_states, &scratch.readonly_states);
 
-                let mass_sum = ba.inv_mass + bb.inv_mass;
+                let mass_sum = ba.inverse_mass_along(n) + bb.inverse_mass_along(n);
+                let tangent_sum = ba.inverse_mass_along(t) + bb.inverse_mass_along(t);
                 let rad_a = shape_skin_radius(&shapes[contact.shape_a.index as usize].shape);
                 let rad_b = shape_skin_radius(&shapes[contact.shape_b.index as usize].shape);
                 for p_idx in 0..(contact.manifold.point_count as usize).min(2) {
@@ -191,8 +194,9 @@ pub(crate) fn prepare_2d_step(
 
                     let rt_a = r_a.perp_dot(t);
                     let rt_b = r_b.perp_dot(t);
-                    let kt =
-                        mass_sum + (ba.inv_inertia * rt_a * rt_a) + (bb.inv_inertia * rt_b * rt_b);
+                    let kt = tangent_sum
+                        + (ba.inv_inertia * rt_a * rt_a)
+                        + (bb.inv_inertia * rt_b * rt_b);
                     pt.tangent_mass[lane] = if kt > 0.0 { 1.0 / kt } else { 0.0 };
                     pt.normal_impulse[lane] = warm_scale * mp.normal_impulse;
                     pt.tangent_impulse[lane] = warm_scale * mp.tangent_impulse;
@@ -205,7 +209,7 @@ pub(crate) fn prepare_2d_step(
                 }
                 if contact.manifold.point_count == 2 {
                     let block = NormalBlock::prepare(
-                        [ba.inv_mass, bb.inv_mass],
+                        [ba.inverse_mass_along(n), bb.inverse_mass_along(n)],
                         ba.inv_inertia,
                         bb.inv_inertia,
                         an,
@@ -276,9 +280,9 @@ pub(crate) fn prepare_2d_step(
             encoded_a: enc_a,
             encoded_b: enc_b,
             normal: n,
-            inv_mass_a: ba.inv_mass,
+            inv_mass_a: ba.mobility(),
             inv_i_a: ba.inv_inertia,
-            inv_mass_b: bb.inv_mass,
+            inv_mass_b: bb.mobility(),
             inv_i_b: bb.inv_inertia,
             friction: contact.friction,
             restitution: contact.restitution,
@@ -320,13 +324,13 @@ pub(crate) fn prepare_2d_step(
             oc.base_sep[p_idx] = mp.separation - (sep_r_b - sep_r_a).dot(n);
             let rn_a = r_a.perp_dot(n);
             let rn_b = r_b.perp_dot(n);
-            let kn = (ba.inv_mass + bb.inv_mass)
+            let kn = (ba.inverse_mass_along(n) + bb.inverse_mass_along(n))
                 + (ba.inv_inertia * rn_a * rn_a)
                 + (bb.inv_inertia * rn_b * rn_b);
             oc.normal_mass[p_idx] = if kn > 0.0 { 1.0 / kn } else { 0.0 };
             let rt_a = r_a.perp_dot(t);
             let rt_b = r_b.perp_dot(t);
-            let kt = (ba.inv_mass + bb.inv_mass)
+            let kt = (ba.inverse_mass_along(t) + bb.inverse_mass_along(t))
                 + (ba.inv_inertia * rt_a * rt_a)
                 + (bb.inv_inertia * rt_b * rt_b);
             oc.tangent_mass[p_idx] = if kt > 0.0 { 1.0 / kt } else { 0.0 };
@@ -338,7 +342,7 @@ pub(crate) fn prepare_2d_step(
         }
         if oc.point_count == 2 {
             oc.block = NormalBlock::prepare(
-                [oc.inv_mass_a, oc.inv_mass_b],
+                [ba.inverse_mass_along(n), bb.inverse_mass_along(n)],
                 oc.inv_i_a,
                 oc.inv_i_b,
                 oc.r_a.map(|r| r.perp_dot(n)),

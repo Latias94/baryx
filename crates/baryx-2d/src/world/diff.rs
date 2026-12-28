@@ -294,6 +294,14 @@ fn diff_world_2d_core(
                 u64::from(sb.locked_axes().0),
             )
         })
+        .or_else(|| {
+            check_bits_body(
+                id,
+                "pending_wake",
+                u64::from(ba.persistent_wake()),
+                u64::from(bb.persistent_wake()),
+            )
+        })
         .or_else(|| check_bits_body(id, "awake", u64::from(ba.awake), u64::from(bb.awake)))
         .or_else(|| {
             check_bits_body(
@@ -399,6 +407,22 @@ fn diff_world_2d_core(
                 "island_root",
                 u64::from(ba.island_root),
                 u64::from(bb.island_root),
+            )
+        })
+        .or_else(|| {
+            check_bits_body(
+                id,
+                "linear_velocity_limit",
+                f32_bits(ba.velocity_limits.0),
+                f32_bits(bb.velocity_limits.0),
+            )
+        })
+        .or_else(|| {
+            check_bits_body(
+                id,
+                "angular_velocity_limit",
+                f32_bits(ba.velocity_limits.1),
+                f32_bits(bb.velocity_limits.1),
             )
         })
         .or_else(|| check_bits_body(id, "mass", f32_bits(ba.mass), f32_bits(bb.mass)))

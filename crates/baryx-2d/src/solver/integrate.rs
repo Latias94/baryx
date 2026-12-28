@@ -102,8 +102,19 @@ pub(crate) fn integrate_velocity_2d(st: &mut BodyState2d, b: &BodyData2d, gravit
         Vec2::ZERO
     };
     let dw = (h * b.inv_inertia) * b.torque;
-    st.lin_vel = ((st.lin_vel * lin_damp) + dv).flush_subnormal();
+    st.lin_vel = b
+        .linear_locks
+        .mask(((st.lin_vel * lin_damp) + dv).flush_subnormal());
     st.ang_vel = flush_subnormal_f32((st.ang_vel * ang_damp) + dw);
+    apply_limits(st, b);
+}
+
+#[inline]
+pub(crate) fn apply_limits(st: &mut BodyState2d, b: &BodyData2d) {
+    if b.velocity_limits != BodyData2d::UNLIMITED {
+        st.lin_vel = clamp_linear_speed_2d(st.lin_vel, b.velocity_limits.0).flush_subnormal();
+        st.ang_vel = flush_subnormal_f32(clamp_angular_speed_2d(st.ang_vel, b.velocity_limits.1));
+    }
 }
 
 #[inline(always)]

@@ -102,6 +102,117 @@ impl World2d {
 
 type Res<T = ()> = Result<T, PhysicsError>;
 impl World2d {
+    /// Generation-checked owner lookup in constant time.
+    pub fn shape_owner(&self, id: ShapeId) -> Option<BodyId> {
+        if !self.shape_ids.is_valid(id.index, id.generation) {
+            return None;
+        }
+        Some(self.shapes.get(id.index as usize)?.body_id)
+    }
+    /// Replace the linear velocity while retaining angular velocity.
+    pub fn set_body_linear_velocity(&mut self, id: BodyId, v: Vec2) -> Res {
+        let (_, w) = self.body_velocity(id).ok_or(PhysicsError::InvalidHandle)?;
+        self.set_body_velocity(id, v, w)
+    }
+    /// Replace the angular velocity while retaining linear velocity.
+    pub fn set_body_angular_velocity(&mut self, id: BodyId, w: f32) -> Res {
+        let (v, _) = self.body_velocity(id).ok_or(PhysicsError::InvalidHandle)?;
+        self.set_body_velocity(id, v, w)
+    }
+    /// Additional speed limits in m/s and rad/s. Both default to f32::MAX.
+    pub fn body_velocity_limits(&self, id: BodyId) -> Option<(f32, f32)> {
+        Some(self.bodies[self.body_index(id).ok()?].velocity_limits)
+    }
+    /// Set finite nonnegative speed limits on a dynamic body.
+    pub fn set_body_velocity_limits(&mut self, id: BodyId, linear: f32, angular: f32) -> Res {
+        if !linear.is_finite() || !angular.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        if linear < 0. || angular < 0. {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let i = self.dynamic_index(id)?;
+        if self.bodies[i].disabled {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        self.wake_body_internal(i);
+        self.bodies[i].velocity_limits =
+            (flush_subnormal_f32(linear), flush_subnormal_f32(angular));
+        Ok(())
+    }
+    /// World-space translation and rotation locks, including fixed rotation.
+    pub fn body_locked_axes(&self, id: BodyId) -> Option<LockedAxes2d> {
+        let i = self.body_index(id).ok()?;
+        let mut locks = self.bodies[i].linear_locks;
+        if self.body_slots.get(i)?.flags() & body_flags::FIXED_ROTATION != 0 {
+            locks |= LockedAxes2d::LOCK_ROT;
+        }
+        Some(locks)
+    }
+    /// Change mobility in place, retaining attached fixtures, joints and contact witnesses.
+    pub fn set_body_locked_axes(&mut self, id: BodyId, locks: LockedAxes2d) -> Res {
+        if locks.0 > LockedAxes2d::ALL_LOCKED.0 {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let old = self
+            .body_locked_axes(id)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        let i = id.index as usize;
+        let b = &self.bodies[i];
+        if b.quarantined {
+            return Err(PhysicsError::NonFinite);
+        }
+        if locks == old {
+            return Ok(());
+        }
+        let fixed = locks.contains(LockedAxes2d::LOCK_ROT);
+        let mut inertia = b.inertia;
+        let mut inv = b.inv_inertia;
+        if fixed {
+            inv = 0.;
+        } else if old.contains(LockedAxes2d::LOCK_ROT) && b.inv_mass > 0. {
+            // Frozen fixed-rotation bodies may omit their physical inertia.
+            if inertia == 0. {
+                inertia = 1.;
+                if let Some(head) = self.shapes.get(b.first_shape as usize) {
+                    let mut rebuilt = *b;
+                    self.compute_mass(&mut rebuilt, head, true, false)?;
+                    if rebuilt.mass > 0. {
+                        inertia = rebuilt.inertia;
+                    }
+                }
+            }
+            inv = 1. / inertia;
+            if !inv.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+        }
+        let linear = locks & LockedAxes2d::TRANSLATION_LOCKED;
+        let slot = self
+            .body_slots
+            .get_mut_pooled(i, &mut self.slot_pool)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        slot.set_locked_axes(baryx_core::solver_sets::LockedAxes3d(linear.0));
+        slot.set_flags(
+            (slot.flags() & !body_flags::FIXED_ROTATION)
+                | if fixed { body_flags::FIXED_ROTATION } else { 0 },
+        );
+        let b = &mut self.bodies[i];
+        b.linear_locks = linear;
+        b.lin_vel = linear.mask(b.lin_vel);
+        b.inertia = inertia;
+        b.inv_inertia = inv;
+        if fixed {
+            b.ang_vel = 0.;
+        }
+        self.cancel_target(id);
+        self.wake_body_internal(i);
+        self.wake_contact_neighbors(id);
+        self.wake_joint_neighbors(id);
+        self.reset_constraints(id);
+        self.joints_dirty = true;
+        Ok(())
+    }
     fn body_index(&self, id: BodyId) -> Res<usize> {
         self.body_ids
             .is_valid(id.index, id.generation)
@@ -163,7 +274,7 @@ impl World2d {
     pub(super) fn apply_impulse_with_arm(&mut self, id: BodyId, impulse: Vec2, r: Vec2) -> Res {
         let b = self.bodies[id.index as usize];
         let w = b.ang_vel + (r.x * impulse.y - r.y * impulse.x) * b.inv_inertia;
-        let v = b.lin_vel + impulse * b.inv_mass;
+        let v = b.lin_vel + b.linear_locks.mask(impulse) * b.inv_mass;
         if !v.is_finite() || !w.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -223,7 +334,7 @@ impl World2d {
         let i = self.dynamic_index(id)?;
         let slot = self
             .body_slots
-            .get_mut(i)
+            .get_mut_pooled(i, &mut self.slot_pool)
             .ok_or(PhysicsError::InvalidHandle)?;
         slot.set_flags(if enabled {
             slot.flags() | flag
@@ -265,7 +376,7 @@ impl World2d {
         self.bodies[i].gravity_scale = flush_subnormal_f32(scale);
         Ok(())
     }
-    fn reset_constraints(&mut self, id: BodyId) {
+    pub(super) fn reset_constraints(&mut self, id: BodyId) {
         for j in &mut self.joints {
             if j.alive && (j.desc.body_a == id || j.desc.body_b == id) {
                 *j = JointRecord2d {
@@ -311,14 +422,14 @@ impl World2d {
         self.wake_body_internal(i);
         self.reset_constraints(id);
         let b = &mut self.bodies[i];
-        if let Some(slot) = self.body_slots.get_mut(i) {
+        if let Some(slot) = self.body_slots.get_mut_pooled(i, &mut self.slot_pool) {
             slot.set_flags(slot.flags() | body_flags::MASS_OVERRIDE);
         }
         b.mass = mass;
         b.inv_mass = 1. / mass;
         b.local_center = center;
         b.world_center = p;
-        b.lin_vel = v.flush_subnormal();
+        b.lin_vel = b.linear_locks.mask(v.flush_subnormal());
         b.inertia = inertia;
         b.inv_inertia = if self
             .body_slots
@@ -428,7 +539,7 @@ impl World2d {
         }
         self.bodies[i] = b;
         self.body_slots
-            .get_mut(i)
+            .get_mut_pooled(i, &mut self.slot_pool)
             .ok_or(PhysicsError::InvalidHandle)?
             .set_body_type(ty);
         self.reset_constraints(id);
@@ -1223,6 +1334,35 @@ impl World2d {
 }
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
+    /// See [World2d::shape_owner].
+    pub fn shape_owner(&self, id: ShapeId) -> Option<BodyId> {
+        self.inner.shape_owner(id)
+    }
+    /// See [World2d::set_body_linear_velocity].
+    pub fn set_body_linear_velocity(&mut self, id: BodyId, v: Vec2) -> Res {
+        self.inner.set_body_linear_velocity(id, v)
+    }
+    /// See [World2d::set_body_angular_velocity].
+    pub fn set_body_angular_velocity(&mut self, id: BodyId, w: f32) -> Res {
+        self.inner.set_body_angular_velocity(id, w)
+    }
+    /// See [World2d::body_velocity_limits].
+    pub fn body_velocity_limits(&self, id: BodyId) -> Option<(f32, f32)> {
+        self.inner.body_velocity_limits(id)
+    }
+    /// See [World2d::set_body_velocity_limits].
+    pub fn set_body_velocity_limits(&mut self, id: BodyId, linear: f32, angular: f32) -> Res {
+        self.inner.set_body_velocity_limits(id, linear, angular)
+    }
+    /// See [World2d::body_locked_axes].
+    pub fn body_locked_axes(&self, id: BodyId) -> Option<LockedAxes2d> {
+        self.inner.body_locked_axes(id)
+    }
+    /// See [World2d::set_body_locked_axes].
+    pub fn set_body_locked_axes(&mut self, id: BodyId, locks: LockedAxes2d) -> Res {
+        self.inner.set_body_locked_axes(id, locks)
+    }
+
     /// Apply a force at an absolute world point.
     pub fn apply_force_at_point(&mut self, id: BodyId, force: Vec2, point: DVec2) -> Res {
         let i = self.inner.dynamic_index(id)?;

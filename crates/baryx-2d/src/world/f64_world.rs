@@ -131,6 +131,11 @@ impl World2dF64 {
         let world_pos = canonical_position(world_pos);
         desc.position = world_pos.sub_to_f32(self.origin);
         let id = self.inner.create_body(desc)?;
+        self.init_position(id, world_pos);
+        Ok(id)
+    }
+    pub(super) fn init_position(&mut self, id: BodyId, world_pos: DVec2) {
+        let world_pos = canonical_position(world_pos);
         let idx = id.index as usize;
         if self.world_positions.len() <= idx {
             self.world_positions.resize(idx + 1, DVec2::ZERO);
@@ -141,7 +146,6 @@ impl World2dF64 {
                 .extend_from_slice(&self.world_positions[self.previous.len()..]);
         }
         self.previous[idx] = world_pos;
-        Ok(id)
     }
 
     /// Destroys a body and its attached shapes/joints.
@@ -358,7 +362,7 @@ impl World2dF64 {
         if b.disabled || b.quarantined {
             return Some((world_com, Vec2::ZERO, 0.0));
         }
-        Some((world_com, Vec2::splat(b.inv_mass), b.inv_inertia))
+        Some((world_com, b.mobility(), b.inv_inertia))
     }
 
     /// Visit live handles and authoritative `f64` poses, including disabled and sleeping bodies.

@@ -100,7 +100,9 @@ impl World2d {
         let delta_center =
             delta_origin + (q_target.rotate(b.local_center) - b.transform.q.rotate(b.local_center));
         let inv_dt = 1.0 / dt;
-        let lin_vel = (delta_center * inv_dt).flush_subnormal();
+        let lin_vel = b
+            .linear_locks
+            .mask((delta_center * inv_dt).flush_subnormal());
         // Match the solver's `atan(w * h)` per-substep rotation integration (`integrate_rotation_2d`)
         // by inverting `atan` via `w = tan(delta_theta / substeps) / h` so both `step(dt)` and
         // `predicted_step_pose(id, dt)` reach `target_rot` accurately for any substep count.
@@ -147,6 +149,19 @@ impl World2d {
     /// A successful step consumes the target and stops the body. Teleporting cancels it.
     pub fn set_kinematic_target(&mut self, id: BodyId, p: Vec2, q: Rot2) -> Res<()> {
         let current = self.body_transform(id).ok_or(PhysicsError::InvalidHandle)?;
+        if !p.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let locks = self
+            .body_locked_axes(id)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        let mut p = p;
+        if locks.contains(LockedAxes2d::LOCK_LIN_X) {
+            p.x = current.p.x;
+        }
+        if locks.contains(LockedAxes2d::LOCK_LIN_Y) {
+            p.y = current.p.y;
+        }
         self.queue_target(
             id,
             Transform2 { p, q },
@@ -325,6 +340,19 @@ impl World2dF64 {
     /// Prescribe the next kinematic end pose in authoritative world coordinates.
     pub fn set_kinematic_target(&mut self, id: BodyId, p: DVec2, q: Rot2) -> Res<()> {
         let current = self.body_transform(id).ok_or(PhysicsError::InvalidHandle)?;
+        if !p.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let locks = self
+            .body_locked_axes(id)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        let mut p = p;
+        if locks.contains(LockedAxes2d::LOCK_LIN_X) {
+            p.x = current.p.x;
+        }
+        if locks.contains(LockedAxes2d::LOCK_LIN_Y) {
+            p.y = current.p.y;
+        }
         self.inner.queue_target(
             id,
             Transform2 {

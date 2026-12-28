@@ -102,7 +102,7 @@ pub use baryx_geom2d::{
     decompose_polygon_2d_with_radius, solve_planes_2d, submerged_area_2d,
     submerged_area_relative_2d,
 };
-pub use body::{BodyDesc2d, BodyMoveRecord2d, ShapeDesc2d};
+pub use body::{BodyBatchItem2d, BodyDesc2d, BodyMoveRecord2d, LockedAxes2d, ShapeDesc2d};
 pub use joint::{
     BreakableJointDesc2d, JointDesc2d, JointKind2d, JointOptions2d, JointSpring2d, LimitSpring2d,
 };

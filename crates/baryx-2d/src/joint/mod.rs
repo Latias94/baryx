@@ -136,8 +136,8 @@ pub(crate) struct PreparedJoint2d {
     pub peak: ReactionPeak,
     pub encoded_a: u32,
     pub encoded_b: u32,
-    pub inv_mass_a: f32,
-    pub inv_mass_b: f32,
+    pub inv_mass_a: Vec2,
+    pub inv_mass_b: Vec2,
     pub inv_i_a: f32,
     pub inv_i_b: f32,
     pub r_a0: Vec2,
@@ -221,16 +221,16 @@ pub(crate) fn rigid_pin(record: &JointRecord2d) -> bool {
 }
 
 #[inline]
-pub(crate) fn anchor_mass(m: f32, i_a: f32, i_b: f32, r_a: Vec2, r_b: Vec2) -> SymMat2 {
+pub(crate) fn anchor_mass(m: Vec2, i_a: f32, i_b: f32, r_a: Vec2, r_b: Vec2) -> SymMat2 {
     fast_anchor_mass(m, i_a, i_b, r_a, r_b)
         .unwrap_or_else(|| anchor_mass_f64(m, i_a, i_b, r_a, r_b))
 }
 
 #[inline]
-fn fast_anchor_mass(m: f32, i_a: f32, i_b: f32, r_a: Vec2, r_b: Vec2) -> Option<SymMat2> {
-    let kxx = (m + ((r_a.y * r_a.y) * i_a)) + ((r_b.y * r_b.y) * i_b);
+fn fast_anchor_mass(m: Vec2, i_a: f32, i_b: f32, r_a: Vec2, r_b: Vec2) -> Option<SymMat2> {
+    let kxx = (m.x + ((r_a.y * r_a.y) * i_a)) + ((r_b.y * r_b.y) * i_b);
     let kxy = (-(r_a.x * r_a.y) * i_a) - ((r_b.x * r_b.y) * i_b);
-    let kyy = (m + ((r_a.x * r_a.x) * i_a)) + ((r_b.x * r_b.x) * i_b);
+    let kyy = (m.y + ((r_a.x * r_a.x) * i_a)) + ((r_b.x * r_b.x) * i_b);
     let scale = max_f32(kxx, kyy);
     if scale > 0.0 && scale.is_finite() {
         let inv_s = 1.0 / scale;
@@ -251,7 +251,7 @@ fn fast_anchor_mass(m: f32, i_a: f32, i_b: f32, r_a: Vec2, r_b: Vec2) -> Option<
 }
 
 // Rounding K before inversion can reverse the determinant's sign.
-pub(crate) fn anchor_mass_f64(inv_m: f32, ia: f32, ib: f32, ra: Vec2, rb: Vec2) -> SymMat2 {
+pub(crate) fn anchor_mass_f64(inv_m: Vec2, ia: f32, ib: f32, ra: Vec2, rb: Vec2) -> SymMat2 {
     let [xx, xy, yy] = anchor_coefficients(inv_m, ia, ib, ra, rb);
     SymMat2 {
         xx: xx as f32,
@@ -260,12 +260,12 @@ pub(crate) fn anchor_mass_f64(inv_m: f32, ia: f32, ib: f32, ra: Vec2, rb: Vec2) 
     }
 }
 
-fn anchor_coefficients(inv_m: f32, ia: f32, ib: f32, ra: Vec2, rb: Vec2) -> [f64; 3] {
-    let (m, ia, ib) = (inv_m as f64, ia as f64, ib as f64);
+fn anchor_coefficients(inv_m: Vec2, ia: f32, ib: f32, ra: Vec2, rb: Vec2) -> [f64; 3] {
+    let (ia, ib) = (ia as f64, ib as f64);
     let (ax, ay, bx, by) = (ra.x as f64, ra.y as f64, rb.x as f64, rb.y as f64);
-    let xx = m + ay * ay * ia + by * by * ib;
+    let xx = inv_m.x as f64 + ay * ay * ia + by * by * ib;
     let xy = -ax * ay * ia - bx * by * ib;
-    let yy = m + ax * ax * ia + bx * bx * ib;
+    let yy = inv_m.y as f64 + ax * ax * ia + bx * bx * ib;
     let trace = xx + yy;
     if trace <= 0.0 || !trace.is_finite() {
         return [0.; 3];
@@ -283,7 +283,7 @@ fn anchor_coefficients(inv_m: f32, ia: f32, ib: f32, ra: Vec2, rb: Vec2) -> [f64
 // A long arm amplifies even one ulp in the transverse component. Keep the
 // same inverse in f64 through both dot products and the torque calculation.
 pub(crate) fn anchor_impulse_f64(
-    m: f32,
+    m: Vec2,
     ia: f32,
     ib: f32,
     ra: Vec2,

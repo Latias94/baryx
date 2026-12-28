@@ -40,12 +40,15 @@ impl World2d {
         for slot_i in 0..self.solver_scratch.dynamic_awake_bodies.len() {
             let body_idx = self.solver_scratch.dynamic_awake_bodies[slot_i];
             let idx = body_idx as usize;
-            let st = self.solver_scratch.awake_states[slot_i];
+            let mut st = self.solver_scratch.awake_states[slot_i];
+            crate::solver::apply_limits(&mut st, &self.bodies[idx]);
             let slot = self.body_slots.get(idx).copied().unwrap_or_default();
 
-            let delta_pos = st.delta_pos;
+            let delta_pos = self.bodies[idx].linear_locks.mask(st.delta_pos);
             let delta_rot = st.delta_rot;
-            let next_v = st.lin_vel.flush_subnormal();
+            let next_v = self.bodies[idx]
+                .linear_locks
+                .mask(st.lin_vel.flush_subnormal());
             let next_w = flush_subnormal_f32(st.ang_vel);
             let b = &mut self.bodies[idx];
             b.prev_transform = b.transform;

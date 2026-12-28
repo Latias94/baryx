@@ -7,13 +7,84 @@ use baryx_foundation::id::BodyId;
 use baryx_foundation::math::{Aabb2, Rot2, Transform2, Vec2};
 use baryx_geom2d::Shape2d;
 
+/// World-space degrees of freedom constrained to zero velocity.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct LockedAxes2d(pub u8);
+impl LockedAxes2d {
+    /// Free motion.
+    pub const NONE: Self = Self(0);
+    /// Prevent translation along X.
+    pub const LOCK_LIN_X: Self = Self(1);
+    /// Prevent translation along Y.
+    pub const LOCK_LIN_Y: Self = Self(2);
+    /// Prevent rotation.
+    pub const LOCK_ROT: Self = Self(4);
+    /// Prevent all translation.
+    pub const TRANSLATION_LOCKED: Self = Self(3);
+    /// Prevent all rotation.
+    pub const ROTATION_LOCKED: Self = Self::LOCK_ROT;
+    /// Prevent translation and rotation.
+    pub const ALL_LOCKED: Self = Self(7);
+    /// Whether all requested axes are locked.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+    /// Ignore unknown bits.
+    pub const fn from_bits_truncate(bits: u8) -> Self {
+        Self(bits & Self::ALL_LOCKED.0)
+    }
+    pub(crate) fn mask(self, mut v: Vec2) -> Vec2 {
+        if self.contains(Self::LOCK_LIN_X) {
+            v.x = 0.;
+        }
+        if self.contains(Self::LOCK_LIN_Y) {
+            v.y = 0.;
+        }
+        v
+    }
+}
+impl core::ops::BitOr for LockedAxes2d {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+impl core::ops::BitAnd for LockedAxes2d {
+    type Output = Self;
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+impl core::ops::BitOrAssign for LockedAxes2d {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+impl core::ops::BitAndAssign for LockedAxes2d {
+    fn bitand_assign(&mut self, rhs: Self) {
+        self.0 &= rhs.0;
+    }
+}
+
+/// A batch entry with fixtures in attachment order and a world-space position.
+#[derive(Clone, Copy, Debug)]
+pub struct BodyBatchItem2d<'a, P = Vec2> {
+    /// Initial body properties.
+    pub body: BodyDesc2d<P>,
+    /// Fixtures copied into independent shape instances.
+    pub shapes: &'a [ShapeDesc2d],
+    /// Whether the body participates in simulation.
+    pub enabled: bool,
+}
+
 /// Builder descriptor for creating a 2D rigid body in [`crate::World2d`].
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub struct BodyDesc2d {
+pub struct BodyDesc2d<P = Vec2> {
     /// Static, Kinematic, or Dynamic mobility class.
     pub body_type: BodyType,
     /// Initial world position.
-    pub position: Vec2,
+    pub position: P,
     /// Initial world orientation.
     pub rotation: Rot2,
     /// Initial linear velocity (m/s).
@@ -32,17 +103,19 @@ pub struct BodyDesc2d {
     pub start_asleep: bool,
     /// Lock body rotation (`inv_inertia = 0.0`).
     pub fixed_rotation: bool,
+    /// World-space motion locks, combined with the fixed rotation flag.
+    pub locked_axes: LockedAxes2d,
     /// Enable bullet CCD flags.
     pub is_bullet: bool,
     /// Opaque 64-bit host entity handle (e.g. ECS entity bits).
     pub user_data: u64,
 }
 
-impl Default for BodyDesc2d {
+impl<P: Default> Default for BodyDesc2d<P> {
     fn default() -> Self {
         Self {
             body_type: BodyType::Dynamic,
-            position: Vec2::ZERO,
+            position: P::default(),
             rotation: Rot2::IDENTITY,
             linear_velocity: Vec2::ZERO,
             angular_velocity: 0.0,
@@ -52,16 +125,17 @@ impl Default for BodyDesc2d {
             enable_sleep: true,
             start_asleep: false,
             fixed_rotation: false,
+            locked_axes: LockedAxes2d::NONE,
             is_bullet: false,
             user_data: 0,
         }
     }
 }
 
-impl BodyDesc2d {
+impl<P: Default> BodyDesc2d<P> {
     /// Creates a static body descriptor at `position`.
     #[inline]
-    pub fn static_at(position: Vec2) -> Self {
+    pub fn static_at(position: P) -> Self {
         Self {
             body_type: BodyType::Static,
             position,
@@ -71,7 +145,7 @@ impl BodyDesc2d {
 
     /// Creates a kinematic body descriptor at `position`.
     #[inline]
-    pub fn kinematic_at(position: Vec2) -> Self {
+    pub fn kinematic_at(position: P) -> Self {
         Self {
             body_type: BodyType::Kinematic,
             position,
@@ -81,7 +155,7 @@ impl BodyDesc2d {
 
     /// Creates a dynamic body descriptor at `position`.
     #[inline]
-    pub fn dynamic_at(position: Vec2) -> Self {
+    pub fn dynamic_at(position: P) -> Self {
         Self {
             body_type: BodyType::Dynamic,
             position,
@@ -200,6 +274,9 @@ pub(crate) struct BodyData2d {
     pub mass: f32,
     /// Inverse mass (`0.0` for static/kinematic).
     pub inv_mass: f32,
+    /// Solver copy of the directory's two translation bits.
+    pub linear_locks: LockedAxes2d,
+    pub velocity_limits: (f32, f32),
     /// Rotational inertia about center of mass.
     pub inertia: f32,
     /// Inverse rotational inertia (`0.0` for static/kinematic/fixed-rotation).
@@ -222,7 +299,7 @@ pub(crate) struct BodyData2d {
     pub sleep_next: u32,
     /// Whether the body was teleported since the previous step.
     pub teleported: bool,
-    /// Woke from sleep since the last published step. Transient in binary v1.
+    /// Woke from sleep since the last published step.
     pub woke_up: bool,
     /// Whether the body is quarantined by the NaN/Inf firewall.
     pub quarantined: bool,
@@ -248,6 +325,8 @@ impl Default for BodyData2d {
             world_center: Vec2::ZERO,
             mass: 0.0,
             inv_mass: 0.0,
+            linear_locks: LockedAxes2d::NONE,
+            velocity_limits: Self::UNLIMITED,
             inertia: 0.0,
             inv_inertia: 0.0,
             linear_damping: 0.0,
@@ -359,6 +438,39 @@ pub struct BodyMoveRecord2d<T = Transform2> {
     pub fell_asleep: bool,
     /// `true` if the body was teleported directly by the user.
     pub teleported: bool,
-    /// Woke from sleep since the last published step. Transient in binary v1.
+    /// Woke from sleep since the last published step.
     pub woke_up: bool,
+}
+
+impl BodyData2d {
+    pub(crate) const UNLIMITED: (f32, f32) = (f32::MAX, f32::MAX);
+    /// Preserve the original v1 transient wake convention for unextended bodies.
+    pub(crate) fn persistent_wake(&self) -> bool {
+        self.woke_up
+            && (self.linear_locks != LockedAxes2d::NONE || self.velocity_limits != Self::UNLIMITED)
+    }
+    #[inline]
+    pub(crate) fn mobility(&self) -> Vec2 {
+        self.linear_locks.mask(Vec2::splat(self.inv_mass))
+    }
+    #[inline]
+    pub(crate) fn inverse_mass_along(&self, axis: Vec2) -> f32 {
+        projected_mass(self.mobility(), axis)
+    }
+}
+
+/// Keep the original scalar arithmetic for isotropic bodies and unit axes.
+#[inline]
+pub(crate) fn projected_mass(m: Vec2, axis: Vec2) -> f32 {
+    if m.x == m.y {
+        m.x
+    } else {
+        m.x * axis.x * axis.x + m.y * axis.y * axis.y
+    }
+}
+
+/// Apply a diagonal translational inverse mass to an impulse.
+#[inline]
+pub(crate) fn response(p: Vec2, m: Vec2) -> Vec2 {
+    Vec2::new(p.x * m.x, p.y * m.y)
 }

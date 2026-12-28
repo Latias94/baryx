@@ -46,7 +46,7 @@ mod step;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use integrate::{integrate_position_2d, integrate_velocity_2d};
+pub(crate) use integrate::{apply_limits, integrate_position_2d, integrate_velocity_2d};
 pub(crate) use prepare::{PreparedStep2d, prepare_2d_step};
 pub(crate) use step::{finish_2d_step, solve_2d_substep_range};
 
@@ -131,9 +131,11 @@ pub(crate) struct SimdContactBatch2d {
     needs_rolling: bool,
     pub normal_x: [f32; WIDE],
     pub normal_y: [f32; WIDE],
-    pub inv_mass_a: [f32; WIDE],
+    pub inv_mass_ax: [f32; WIDE],
+    pub inv_mass_ay: [f32; WIDE],
     pub inv_i_a: [f32; WIDE],
-    pub inv_mass_b: [f32; WIDE],
+    pub inv_mass_bx: [f32; WIDE],
+    pub inv_mass_by: [f32; WIDE],
     pub inv_i_b: [f32; WIDE],
     pub friction: [f32; WIDE],
     pub restitution: [f32; WIDE],
@@ -160,9 +162,11 @@ impl Default for SimdContactBatch2d {
             needs_rolling: false,
             normal_x: [0.0; WIDE],
             normal_y: [0.0; WIDE],
-            inv_mass_a: [0.0; WIDE],
+            inv_mass_ax: [0.0; WIDE],
+            inv_mass_ay: [0.0; WIDE],
             inv_i_a: [0.0; WIDE],
-            inv_mass_b: [0.0; WIDE],
+            inv_mass_bx: [0.0; WIDE],
+            inv_mass_by: [0.0; WIDE],
             inv_i_b: [0.0; WIDE],
             friction: [0.0; WIDE],
             restitution: [0.0; WIDE],
@@ -243,9 +247,9 @@ pub(crate) struct OverflowContact2d {
     pub encoded_a: u32,
     pub encoded_b: u32,
     pub normal: Vec2,
-    pub inv_mass_a: f32,
+    pub inv_mass_a: Vec2,
     pub inv_i_a: f32,
-    pub inv_mass_b: f32,
+    pub inv_mass_b: Vec2,
     pub inv_i_b: f32,
     pub friction: f32,
     pub restitution: f32,

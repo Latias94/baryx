@@ -152,7 +152,7 @@ fn coupled_drag(
     for _ in 0..16 {
         let j = narrow(drag * scale);
         let t = flush_subnormal_f32((torque * scale) as f32);
-        let next_v = (b.lin_vel + j * b.inv_mass).flush_subnormal();
+        let next_v = (b.lin_vel + b.linear_locks.mask(j) * b.inv_mass).flush_subnormal();
         let next_w = flush_subnormal_f32(b.ang_vel + (arm.perp_dot(j) + t) * b.inv_inertia);
         let vn = DVec2::from(next_v) - DVec2::from(flow);
         let wn = next_w as f64;

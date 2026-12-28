@@ -7,6 +7,7 @@ mod audit;
 mod binary_state;
 mod broadphase_and_contact_regressions_2d;
 mod host_ccd_and_joint_regressions;
+mod host_motion;
 mod impact_lifecycle_and_joints;
 mod physics_2d_gates;
 mod solver_and_joints_2d;

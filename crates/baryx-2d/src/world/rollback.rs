@@ -238,7 +238,8 @@ impl World2d {
             self.bodies.clone_from(&snapshot.bodies);
         }
         self.config = snapshot.config;
-        self.body_slots.restore_from(&snapshot.body_slots);
+        self.body_slots
+            .restore_from_pooled(&snapshot.body_slots, &mut self.slot_pool);
         self.body_user_data.restore_from(&snapshot.body_user_data);
         snapshot.body_ids.copy_into(&mut self.body_ids);
         snapshot.shape_ids.copy_into(&mut self.shape_ids);
@@ -389,5 +390,123 @@ impl World2dF64 {
             self.moves.clone_from(&scratch.moves);
         }
         result
+    }
+}
+
+fn reserve<T>(v: &mut Vec<T>, count: usize) -> Result<(), PhysicsError> {
+    v.try_reserve(count.saturating_sub(v.len()))
+        .map_err(|_| PhysicsError::CapacityExceeded)
+}
+impl World2d {
+    /// Replace the caller's move buffer, retaining its capacity.
+    pub fn copy_moved_bodies_into(&self, out: &mut Vec<BodyMoveRecord2d>) {
+        out.clone_from(&self.moved_bodies);
+    }
+
+    /// Estimate occupied flat simulation and contact storage, excluding scratch and shared pages.
+    pub fn estimated_tier1_bytes(&self) -> usize {
+        use core::mem::size_of_val;
+        size_of_val(self.bodies.as_slice())
+            + size_of_val(self.targets.as_slice())
+            + size_of_val(self.joints.as_slice())
+            + size_of_val(self.active.as_slice())
+            + size_of_val(self.contacts.as_slice())
+            + size_of_val(self.sleeping_contacts.as_slice())
+            + size_of_val(self.passages.as_slice())
+            + size_of_val(self.latches.as_slice())
+            + size_of_val(self.changed_statics.as_slice())
+            + size_of_val(self.unstepped_start_asleep.as_slice())
+    }
+    /// Preallocate hot storage and spare body directory pages. Counts must cover the
+    /// live world and fit the dense index space. Up to 8192 spare pages are supported.
+    /// Warm caller-owned snapshots and scene-dependent scratch before measuring allocations.
+    pub fn reserve_rollback_capacity(
+        &mut self,
+        bodies: usize,
+        shapes: usize,
+        pairs: usize,
+        pages: usize,
+    ) -> Result<(), PhysicsError> {
+        if bodies < self.body_count()
+            || shapes < self.shape_ids.live_count()
+            || pairs < self.candidate_pairs.len()
+            || [bodies, shapes, pairs]
+                .into_iter()
+                .any(|n| n > baryx_core::MAX_DENSE_SLOTS)
+            || pages > 8192
+        {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let bodies = bodies.max(self.bodies.len());
+        let shapes = shapes.max(self.shapes.len());
+        reserve(&mut self.bodies, bodies)?;
+        reserve(&mut self.targets, bodies)?;
+        reserve(&mut self.moved_bodies, bodies)?;
+        reserve(&mut self.active, bodies)?;
+        reserve(&mut self.unstepped_start_asleep, bodies)?;
+        reserve(&mut self.changed_statics, bodies)?;
+        reserve(&mut self.sleep_flags, bodies)?;
+        reserve(&mut self.dense, bodies)?;
+        reserve(&mut self.wake_queue, bodies)?;
+        reserve(&mut self.sweep_blocked, bodies)?;
+        reserve(&mut self.final_solid_time, bodies)?;
+        reserve(&mut self.events.quarantined, bodies)?;
+        reserve(&mut self.solver_scratch.dynamic_awake_bodies, bodies)?;
+        reserve(&mut self.solver_scratch.awake_states, bodies)?;
+        reserve(&mut self.solver_scratch.readonly_states, bodies)?;
+        reserve(&mut self.solver_scratch.awake_travel, bodies)?;
+        reserve(&mut self.solver_scratch.readonly_travel, bodies)?;
+        reserve(&mut self.solver_scratch.awake_allow_fast_rot, bodies)?;
+        reserve(&mut self.solver_scratch.target_angles, bodies)?;
+        reserve(&mut self.solver_scratch.body_to_encoded, bodies)?;
+        reserve(&mut self.shapes, shapes)?;
+        reserve(&mut self.shape_proxies, shapes)?;
+        reserve(&mut self.changed_shapes, shapes)?;
+        reserve(&mut self.moved_mask, shapes)?;
+        reserve(&mut self.sweep_leaves, shapes)?;
+        reserve(&mut self.pair_cache, pairs)?;
+        reserve(&mut self.candidate_pairs, pairs)?;
+        reserve(&mut self.contacts, pairs)?;
+        reserve(&mut self.sleeping_contacts, pairs)?;
+        reserve(&mut self.next_contacts, pairs)?;
+        reserve(&mut self.previous_indices, pairs)?;
+        reserve(&mut self.disabled_pairs, pairs)?;
+        reserve(&mut self.hook_cache, pairs)?;
+        reserve(&mut self.passages, pairs)?;
+        reserve(&mut self.latches, pairs)?;
+        reserve(&mut self.events.contacts, pairs)?;
+        reserve(&mut self.events.sensors, pairs)?;
+        self.pending_lifecycle_events.try_reserve(pairs)?;
+        self.slot_pool.try_reserve_pages_only(pages)?;
+        // Each dirty page may belong to a distinct live branch.
+        self.slot_pool
+            .try_reserve_directories(pages, bodies.div_ceil(256))
+    }
+}
+#[cfg(feature = "f64-world")]
+impl World2dF64 {
+    /// Replace the caller's move buffer with absolute world transforms.
+    pub fn copy_moved_bodies_into(&self, out: &mut Vec<BodyMoveRecord2d<WorldTransform2F64>>) {
+        out.clone_from(&self.moves);
+    }
+    /// Estimate hot storage including both authoritative position tables.
+    pub fn estimated_tier1_bytes(&self) -> usize {
+        self.inner.estimated_tier1_bytes()
+            + core::mem::size_of_val(self.world_positions.as_slice())
+            + core::mem::size_of_val(self.previous.as_slice())
+    }
+    /// Reserve the local world and authoritative position and move buffers.
+    pub fn reserve_rollback_capacity(
+        &mut self,
+        bodies: usize,
+        shapes: usize,
+        pairs: usize,
+        pages: usize,
+    ) -> Result<(), PhysicsError> {
+        self.inner
+            .reserve_rollback_capacity(bodies, shapes, pairs, pages)?;
+        reserve(&mut self.world_positions, bodies)?;
+        reserve(&mut self.previous, bodies)?;
+        reserve(&mut self.moves, bodies)
     }
 }

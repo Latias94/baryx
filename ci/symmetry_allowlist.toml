@@ -47,18 +47,13 @@ only_3d = [
     "static_tree_rebuilds",
     "capture_query_snapshot",
     "capture_query_snapshot_into",
-    "shape_owner",
-    # Transactional ingestion of 3D compound bodies and streamed triangle halos.
-    "create_bodies_batch",
-    "destroy_bodies_batch",
+    # Transactional ingestion of streamed triangle halos.
     "apply_prepared_halo_patches",
     "commit_static_chunks_with_halos",
     "body_apply_gyroscopic_force",       # 3D angular momentum can change the spin axis.
     "set_body_apply_gyroscopic_force",
     "body_enhanced_internal_edge_removal", # 3D surface triangle and hull seams.
     "set_body_enhanced_internal_edge_removal",
-    "body_velocity_limits",             # 3D per-body limits complement the integrator caps.
-    "set_body_velocity_limits",
     # 3D Featherstone reduced-coordinate articulation trees
     "query_articulation_buoyancy",
     "apply_articulation_buoyancy",
@@ -102,12 +97,8 @@ only_3d = [
     "set_articulation_self_collision",
     "set_articulation_targets",
     "wake_articulation",
-    # 3D volume buoyancy, 6-DOF axis locks & velocity split setters
+    # 3D volume buoyancy
     "apply_buoyancy_impulse_from_volume",
-    "body_locked_axes",
-    "set_body_angular_velocity",
-    "set_body_linear_velocity",
-    "set_body_locked_axes",
     # 3D-specific broadphase / triangle cache / streaming chunk diagnostics & cell lifecycle
     "broadphase_rebuilds",
     "clear_triangle_cache",
@@ -115,13 +106,10 @@ only_3d = [
     "commit_due_budgeted",
     "commit_prepared_cell",
     "commit_static_chunks",
-    "copy_moved_bodies_into",
-    "estimated_tier1_bytes",
     "is_body_mounted",
     "mount_static_chunk",
     "queue_static_chunk_mount",
     "queue_static_chunk_unmount",
-    "reserve_rollback_capacity",
     "static_chunk",
     "static_revision",
     "streaming_awake_queries",

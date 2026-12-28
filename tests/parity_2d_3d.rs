@@ -1004,3 +1004,132 @@ fn delta_2d_frame_matches_wire_rotation_and_streaming_f64_commands_and_limits() 
         Err(PhysicsError::BinaryLimitExceeded { .. })
     ));
 }
+
+#[test]
+fn host_motion_and_transaction_contract_across_four_worlds() {
+    use baryx::d2::{BodyBatchItem2d, LockedAxes2d};
+    use baryx::d3::{BodyBatchItem3d, LockedAxes3d};
+    let policy = ReconcilePolicy2d::default();
+    assert_eq!(
+        policy.position_snap_threshold,
+        ReconcilePolicy3d::DEFAULT_POSITION_SNAP_THRESHOLD
+    );
+    assert_eq!(
+        policy.rotation_snap_threshold,
+        ReconcilePolicy3d::DEFAULT_ROTATION_SNAP_THRESHOLD
+    );
+    assert_eq!(
+        policy.wake_velocity_threshold,
+        ReconcilePolicy3d::DEFAULT_WAKE_VELOCITY_THRESHOLD
+    );
+    macro_rules! check {
+        ($world:expr, $batch:ident, $body:expr, $shape:expr, $locks:ident, $v:expr, $spin:expr, $moves:ident) => {{
+            let mut world = $world;
+            for (b, s, p, n) in [
+                (usize::MAX, 8, 8, 8),
+                (8, usize::MAX, 8, 8),
+                (8, 8, usize::MAX, 8),
+                (8, 8, 8, usize::MAX),
+            ] {
+                assert_eq!(
+                    world.reserve_rollback_capacity(b, s, p, n),
+                    Err(PhysicsError::InvalidParameter)
+                );
+            }
+            let item = $batch {
+                body: $body,
+                shapes: &[],
+                enabled: true,
+            };
+            let mut ids = Vec::new();
+            let mut bad = item;
+            bad.body.linear_damping = -1.;
+            assert!(
+                world
+                    .create_bodies_batch(&[item, bad, item], &mut ids)
+                    .is_err()
+            );
+            assert!(ids.is_empty());
+            assert_eq!(world.body_count(), 0);
+            world.create_bodies_batch(&[item, item], &mut ids).unwrap();
+            let id = ids[0];
+            let shape = world.attach_shape(id, $shape).unwrap();
+            world.reserve_rollback_capacity(8, 8, 16, 16).unwrap();
+            assert!(world.estimated_tier1_bytes() > 0);
+            world.set_body_locked_axes(id, $locks::LOCK_LIN_X).unwrap();
+            assert_eq!(world.body_locked_axes(id), Some($locks::LOCK_LIN_X));
+            world.set_body_linear_velocity(id, $v).unwrap();
+            world.set_body_angular_velocity(id, $spin).unwrap();
+            let (v, spin) = world.body_velocity(id).unwrap();
+            assert_eq!(v.x, 0.);
+            assert_eq!(v.y, 4.);
+            assert_eq!(spin, $spin);
+            assert_eq!(
+                world.set_body_velocity_limits(id, -1., 1.),
+                Err(PhysicsError::InvalidParameter)
+            );
+            world.set_body_velocity_limits(id, 2., 1.).unwrap();
+            assert_eq!(world.body_velocity_limits(id), Some((2., 1.)));
+            world.step(DT).unwrap();
+            assert!(world.body_velocity(id).unwrap().0.length() <= 2.00001);
+            let mut moved = Vec::new();
+            world.copy_moved_bodies_into(&mut moved);
+            assert!(!moved.is_empty());
+            let len = moved.len();
+            world.copy_moved_bodies_into(&mut moved);
+            assert_eq!(moved.len(), len);
+            assert_eq!(moved.len(), world.$moves().len());
+            assert!(world.destroy_bodies_batch(&[id, ids[1], id]).is_err());
+            assert_eq!(world.shape_owner(shape), Some(id));
+            world.destroy_bodies_batch(&[ids[1]]).unwrap();
+            assert!(world.destroy_bodies_batch(&ids).is_err());
+            assert_eq!(world.shape_owner(shape), Some(id));
+            world.destroy_bodies_batch(&[id]).unwrap();
+            assert_eq!(world.shape_owner(shape), None);
+            assert_eq!(world.body_locked_axes(id), None);
+            assert_eq!(world.body_velocity_limits(id), None);
+        }};
+    }
+    let disk = || ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap()));
+    let ball = || ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+    check!(
+        World2d::new(),
+        BodyBatchItem2d,
+        BodyDesc2d::dynamic_at(Vec2::ZERO),
+        disk(),
+        LockedAxes2d,
+        Vec2::splat(4.),
+        3.,
+        moved_bodies
+    );
+    check!(
+        World2dF64::new(),
+        BodyBatchItem2d,
+        BodyDesc2d::dynamic_at(DVec2::ZERO),
+        disk(),
+        LockedAxes2d,
+        Vec2::splat(4.),
+        3.,
+        moved_bodies_f64
+    );
+    check!(
+        World3d::new(),
+        BodyBatchItem3d,
+        BodyDesc3d::dynamic_at(Vec3::ZERO),
+        ball(),
+        LockedAxes3d,
+        Vec3::splat(4.),
+        Vec3::Z * 3.,
+        moved_bodies
+    );
+    check!(
+        World3dF64::new(),
+        BodyBatchItem3d,
+        BodyDesc3d::dynamic_at(DVec3::ZERO),
+        ball(),
+        LockedAxes3d,
+        Vec3::splat(4.),
+        Vec3::Z * 3.,
+        moved_bodies
+    );
+}

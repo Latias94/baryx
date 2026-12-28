@@ -23,7 +23,8 @@ fn restitution_preserves_negative_zero_in_inactive_half_batch() {
             let mut batch = SimdContactBatch2d {
                 lane_count: WIDE as u8,
                 normal_x: [1.; WIDE],
-                inv_mass_b: [1.; WIDE],
+                inv_mass_bx: [1.; WIDE],
+                inv_mass_by: [1.; WIDE],
                 inv_i_b: [1.; WIDE],
                 ..Default::default()
             };

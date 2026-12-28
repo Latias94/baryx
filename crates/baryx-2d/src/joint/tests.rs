@@ -187,13 +187,13 @@ fn locked_hinge_crosses_pi_by_short_arc() {
 #[test]
 fn long_pin_preserves_radial_stiffness_and_dissipates_energy() {
     let arm = Vec2::new(12000., 16000.);
-    let inv = anchor_mass(1., 1., 0., arm, Vec2::ZERO);
+    let inv = anchor_mass(Vec2::splat(1.), 1., 0., arm, Vec2::ZERO);
     let radial = Vec2::new(0.6, 0.8);
     let impulse = inv.mul_vec2(radial);
     assert!((impulse - radial).length() < 1e-5);
     let spin = arm.perp_dot(impulse);
     assert!((radial - impulse).length_squared() + spin * spin < 1e-4);
-    let rank_one = anchor_mass(0., 1., 0., arm, Vec2::ZERO);
+    let rank_one = anchor_mass(Vec2::ZERO, 1., 0., arm, Vec2::ZERO);
     let tangent = Vec2::new(-0.8, 0.6);
     assert!((rank_one.mul_vec2(tangent) * arm.length_squared() - tangent).length() < 1e-5);
 }
