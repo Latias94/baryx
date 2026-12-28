@@ -27,10 +27,10 @@ pub fn capture_step_profile_2d(
 ) -> RecordingStepProfile {
     let prof = world.step_profile();
     let stats = world.stats();
-    let broadphase_us = (prof.broadphase_us() + prof.republish_us()) as u64;
-    let narrowphase_us = prof.narrowphase_us() as u64;
-    let solver_us = prof.solver_us() as u64;
-    let total_us = prof.total_us() as u64;
+    let broadphase_us = prof.broadphase_ns().saturating_add(prof.republish_ns()) / 1_000;
+    let narrowphase_us = prof.narrowphase_ns() / 1_000;
+    let solver_us = prof.solver_ns() / 1_000;
+    let total_us = prof.total_ns() / 1_000;
     let mut max_impulse = 0.0_f32;
     world.visit_contact_manifolds(|_, _, m| {
         for pt in m.points() {
