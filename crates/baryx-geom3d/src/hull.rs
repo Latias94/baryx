@@ -7,7 +7,7 @@ use PhysicsError::{CapacityExceeded, DegenerateShape, NonFinite};
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use baryx_foundation::{
     error::PhysicsError,
-    math::{SymMat3, Vec3, abs_f32, max_f32, min_f32},
+    math::{SymMat3, Vec3, abs_f32, max_f32, max_f64, min_f32},
     simd::{Simd, SimdDispatch, SimdLevel, SimdMode, dispatch_simd},
 };
 
@@ -161,15 +161,7 @@ impl ConvexHull3d {
             return Err(DegenerateShape);
         }
 
-        let mut vmin = vertices[0];
-        let mut vmax = vertices[0];
-        for &p in &vertices[1..] {
-            vmin = vmin.min(p);
-            vmax = vmax.max(p);
-        }
-        let abs_max = vmin.abs().max(vmax.abs());
-        let max_extent = abs_max.x + abs_max.y + abs_max.z;
-        let plane_tol = max_f32(2.0e-5, 16.0 * f32::EPSILON * max_extent);
+        let plane_tol = plane_tolerance(vertices);
 
         let mut vertex_degree = vec![0u32; vertices.len()];
         let mut seen_in_face = vec![u32::MAX; vertices.len()];
@@ -300,15 +292,7 @@ impl ConvexHull3d {
         if vertices.len() < 4 || vertices.len() + polygons.len() != count / 2 + 2 {
             return Err(DegenerateShape);
         }
-        let mut vmin = vertices[0];
-        let mut vmax = vertices[0];
-        for &p in &vertices[1..] {
-            vmin = vmin.min(p);
-            vmax = vmax.max(p);
-        }
-        let abs_max = vmin.abs().max(vmax.abs());
-        let max_extent = abs_max.x + abs_max.y + abs_max.z;
-        let plane_tol = max_f32(2.0e-5, 16.0 * f32::EPSILON * max_extent);
+        let plane_tol = plane_tolerance(&vertices);
 
         let mut faces = Vec::new();
         let mut planes = Vec::new();
@@ -718,6 +702,18 @@ impl Triangle {
         }
     }
 }
+fn plane_tolerance(vertices: &[Vec3]) -> f32 {
+    let mut lo = vertices[0];
+    let mut hi = vertices[0];
+    for &p in &vertices[1..] {
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    let span = wide(hi) - wide(lo);
+    let max_extent = max_f64(span.x, max_f64(span.y, span.z));
+    max_f32(2.0e-5, (16.0 * f64::from(f32::EPSILON) * max_extent) as f32)
+}
+
 fn quick_hull(v: &[Vec3], tolerance: Option<f32>) -> Result<Vec<Vec<usize>>, PhysicsError> {
     let mut vmin = v[0];
     let mut vmax = v[0];
@@ -733,7 +729,7 @@ fn quick_hull(v: &[Vec3], tolerance: Option<f32>) -> Result<Vec<Vec<usize>>, Phy
         tolerance.unwrap_or_default(),
         4.0 * f32::EPSILON * max_extent,
     );
-    let points: Vec<_> = v.iter().map(|&p| wide(p) - wide(vmin)).collect();
+    let points: Vec<_> = v.iter().copied().map(wide).collect();
     let hull = crate::quickhull::build(
         &points,
         points.len(),
@@ -853,6 +849,50 @@ mod tests {
     use super::*;
     use crate::Shape3d;
     use baryx_foundation::math::sin_cos;
+    #[test]
+    fn translated_topology_rejects_a_cap_cutting_off_a_retained_vertex() {
+        // Replacing just the -Y face leaves a closed mesh whose new 0-X
+        // triangle excludes Y. No translation can make it convex.
+        let triangles = [0, 2, 1, 0, 1, 4, 1, 3, 4, 3, 0, 4, 0, 3, 2, 1, 2, 3];
+        let points = [
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec3::Z,
+            Vec3::new(0.5, -2e-6, -5e-7),
+        ];
+        for shift in [Vec3::ZERO, Vec3::X * 131_072.] {
+            let vertices = points.map(|p| p + shift);
+            assert_eq!(
+                ConvexHull3d::from_verified_topology(&vertices, &triangles, &[3; 6], 0.)
+                    .unwrap_err(),
+                DegenerateShape
+            );
+        }
+    }
+
+    #[test]
+    fn translated_grazing_cap_preserves_supporting_faces() {
+        let points = [
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec3::Z,
+            Vec3::new(0.5, -2e-6, -5e-7),
+        ];
+        let cook = |shift| {
+            let cloud = points.map(|p| p + shift);
+            let hull = ConvexHull3d::try_from_points(&cloud, 0.).unwrap();
+            assert_eq!(hull.vertices().len(), 5);
+            for (i, plane) in hull.planes().iter().enumerate() {
+                let anchor = hull.vertices()[hull.face_vertex_indices(i).next().unwrap() as usize];
+                assert!(cloud.iter().all(|&p| plane.normal.dot(p - anchor) <= 1e-6));
+            }
+            hull.face_loops_flat()
+        };
+        assert_eq!(cook(Vec3::ZERO), cook(Vec3::X * 131_072.));
+    }
+
     #[test]
     fn noisy_unit_cube_top_cooks_without_losing_closure() {
         let mut seed = 71u32;

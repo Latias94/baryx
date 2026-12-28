@@ -11,7 +11,7 @@ use baryx_foundation::{
         self, BinaryChecksum, BinaryMalformed, BinarySchema, CapacityExceeded, InvalidParameter,
     },
     hash::CanonicalHasher,
-    math::{Quat, Transform3, Vec3, canonicalize_zero_f32, max_f32},
+    math::{DVec3, Quat, Transform3, Vec3, canonicalize_zero_f32, max_f64},
 };
 
 /// Fracture archive signature.
@@ -403,15 +403,15 @@ pub fn build_fracture_blob_from_hulls(
         .map(|(hull, chunk)| {
             hull.vertices()
                 .iter()
-                .map(|&point| chunk.local_transform.transform_point(point))
+                .map(|&point| DVec3::from(chunk.local_transform.q.rotate(point)))
                 .fold(
-                    (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+                    (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
                     |(lo, hi), point| (lo.min(point), hi.max(point)),
                 )
         })
         .zip(&hulls)
         .map(|((lo, hi), h)| {
-            let r = Vec3::splat(h.radius());
+            let r = DVec3::splat(f64::from(h.radius()));
             (lo - r, hi + r)
         })
         .collect();
@@ -424,16 +424,18 @@ pub fn build_fracture_blob_from_hulls(
     let mut bonds = Vec::new();
     for (left, &(lo, hi)) in bounds.iter().enumerate() {
         for (right, &(other_lo, other_hi)) in bounds.iter().enumerate().skip(left + 1) {
-            let gap = lo.max(other_lo) - hi.min(other_hi);
-            // Include rounding of both transformed boxes before the more
-            // precise face test in the relative frame.
+            // Rotate once per shard. Compare each pair in the left shard's
+            // frame so adding a world translation cannot round away a gap.
+            let delta = DVec3::from(chunks[right].local_transform.p)
+                - DVec3::from(chunks[left].local_transform.p);
+            let gap = lo.max(other_lo + delta) - hi.min(other_hi + delta);
             let scale = lo
                 .abs()
                 .max(hi.abs())
                 .max(other_lo.abs())
                 .max(other_hi.abs());
-            let tol = 16. * f32::EPSILON * max_f32(scale.x, max_f32(scale.y, scale.z));
-            let limit = proximity + tol;
+            let tol = 16. * f64::from(f32::EPSILON) * max_f64(scale.x, max_f64(scale.y, scale.z));
+            let limit = f64::from(proximity) + tol;
             if gap.x > limit || gap.y > limit || gap.z > limit {
                 continue;
             }

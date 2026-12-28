@@ -129,12 +129,12 @@ impl<T: BvhItem> Bvh<T> {
 }
 
 impl PointBvh {
-    pub(crate) fn from_points(points: &[DVec3]) -> Self {
+    pub(crate) fn from_points(points: &[DVec3], origin: DVec3) -> Self {
         Self::build(
             points
                 .iter()
                 .enumerate()
-                .map(|(i, &p)| (p, i as u32))
+                .map(|(i, &p)| (p - origin, i as u32))
                 .collect(),
         )
     }
@@ -364,7 +364,7 @@ mod tests {
                     p[i % 3] = (i % 2) as f64 + (random() - 0.5) * 4e-5;
                     points.push(DVec3::new(p[0], p[1], p[2]));
                 }
-                let bvh = PointBvh::from_points(&points);
+                let bvh = PointBvh::from_points(&points, points[0]);
                 let mut stack = Vec::new();
                 let eps = 1e-5;
                 let hull =
@@ -413,7 +413,7 @@ mod tests {
     #[test]
     fn voxel_eye_skips_consumed_tie() {
         let pts = [DVec3::X, DVec3::X + DVec3::Y, DVec3::Z, DVec3::ZERO];
-        let bvh = PointBvh::from_points(&pts);
+        let bvh = PointBvh::from_points(&pts, DVec3::ZERO);
         let used = [true, false, false, false];
         let (_, eye) = bvh
             .farthest_above_plane(DVec3::X, 0., 0., None, &used, &mut Vec::new())
@@ -437,7 +437,7 @@ mod tests {
         let points: Vec<_> = (0..24)
             .map(|i| DVec3::new(f64::from(i), if i % 2 == 0 { -3.0 } else { 1.0 }, 0.0))
             .collect();
-        let bvh = PointBvh::from_points(&points);
+        let bvh = PointBvh::from_points(&points, DVec3::ZERO);
         let mut stack = Vec::new();
         assert_eq!(
             bvh.farthest_above_plane(normal, 1.0, 0.5, Some((2.0, 22)), &[], &mut stack),

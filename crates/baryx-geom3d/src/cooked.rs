@@ -52,12 +52,23 @@ fn point(b: &mut Vec<u8>, v: Vec3) {
         push(b, (x + 0.).to_bits())
     }
 }
-fn read_vec(b: &[u8]) -> Vec3 {
-    Vec3::new(
-        f32::from_bits(word(b)),
-        f32::from_bits(word(&b[4..])),
-        f32::from_bits(word(&b[8..])),
-    )
+fn decode_vectors<T>(
+    items: impl ExactSizeIterator<Item = Result<T, PhysicsError>>,
+) -> Result<Vec<T>, PhysicsError> {
+    let mut v = reserved(items.len())?;
+    for item in items {
+        v.push(item?);
+    }
+    Ok(v)
+}
+fn read_vec(b: &[u8]) -> Result<Vec3, PhysicsError> {
+    // Check the wire bits before numerical comparisons can erase the sign of zero.
+    let bits = [word(b), word(&b[4..]), word(&b[8..])];
+    if bits.contains(&(-0.0f32).to_bits()) {
+        return Err(BinaryMalformed);
+    }
+    let [x, y, z] = bits.map(f32::from_bits);
+    Ok(Vec3::new(x, y, z))
 }
 /// Immutable validated mesh bytes with directly restorable acceleration data.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -347,16 +358,7 @@ impl CookedMeshBlob {
         // Each charged real triangle covers at most one packet and one node.
         // Include discarded input faces so metadata cannot bypass the budget.
         budget.charge(BinaryLimitKind::Triangles, original_count + halo.len() / 36)?;
-        if [verts, normals, halo].iter().any(|section| {
-            section
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .any(|w| word(w) == (-0.0f32).to_bits())
-        }) {
-            return Err(BinaryMalformed);
-        }
-        let normals = decode(normals.as_chunks::<12>().0.iter().map(|b| read_vec(b)))?;
+        let normals = decode_vectors(normals.as_chunks::<12>().0.iter().map(|b| read_vec(b)))?;
         if normals.iter().any(|p| !p.is_finite()) {
             return Err(NonFinite);
         }
@@ -366,7 +368,7 @@ impl CookedMeshBlob {
         {
             return Err(BinaryMalformed);
         }
-        let vertices = decode(verts.as_chunks::<12>().0.iter().map(|v| read_vec(v)))?;
+        let vertices = decode_vectors(verts.as_chunks::<12>().0.iter().map(|v| read_vec(v)))?;
         let indices = decode(
             faces
                 .as_chunks::<12>()
@@ -374,11 +376,11 @@ impl CookedMeshBlob {
                 .iter()
                 .map(|p| [word(p), word(&p[4..]), word(&p[8..])]),
         )?;
-        let ghosts = decode(
+        let ghosts = decode_vectors(
             halo.as_chunks::<36>()
                 .0
                 .iter()
-                .map(|p| [read_vec(p), read_vec(&p[12..]), read_vec(&p[24..])]),
+                .map(|p| Ok([read_vec(p)?, read_vec(&p[12..])?, read_vec(&p[24..])?])),
         )?;
         if vertices
             .iter()
@@ -710,6 +712,45 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn ghost_edge_matches_the_real_split_endpoint_before_canonicalization() {
+        let b = Vec3::X * 8e-6;
+        let mesh = TriMesh3d::try_new_with_ghost_halo(
+            vec![Vec3::ZERO, -Vec3::X, -Vec3::Y, b, Vec3::X, Vec3::Y],
+            vec![[0, 1, 2], [3, 4, 5]],
+            vec![[Vec3::X, b, b - Vec3::Y * 0.01]],
+        )
+        .unwrap();
+        assert_eq!(mesh.accel.fans.canon[3], 0);
+        assert!(!mesh.is_edge_active(1, 0));
+        let blob = CookedMeshBlob::cook(&mesh);
+        let restored = blob.verify_and_load().unwrap();
+        assert!(!restored.is_edge_active(1, 0));
+        assert_eq!(CookedMeshBlob::cook(&restored), blob);
+    }
+
+    #[test]
+    fn signed_zero_in_acceleration_floats_is_noncanonical_even_with_valid_digest() {
+        let mesh = TriMesh3d::try_new_with_ghost_halo(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            vec![[0, 1, 2]],
+            vec![[Vec3::Y, Vec3::X, Vec3::X + Vec3::Y]],
+        )
+        .unwrap();
+        let bytes = CookedMeshBlob::cook(&mesh).0;
+        let section = |id: usize| word(&bytes[HEADER + 16 * id + 4..]) as usize;
+        // Two counts, one four-lane packet, three vertex IDs, four offsets and three neighbors.
+        let ghost_normal = section(6) + 4 * (2 + 4 + 3 + 4 + 3);
+        for offset in [section(5), ghost_normal] {
+            let mut bad = bytes.clone();
+            assert_eq!(word(&bad[offset..]), 0);
+            bad[offset..offset + 4].copy_from_slice(&(-0.0f32).to_le_bytes());
+            let sum = digest(&bad[HEADER + 16 * 8..]);
+            bad[16..48].copy_from_slice(&sum);
+            assert_eq!(CookedMeshBlob::from_bytes(bad), Err(BinaryMalformed));
+        }
+    }
+
     #[test]
     fn forged_welds_and_displaced_ghosts_fail_with_valid_checksums() {
         let far = Vec3::X * 100.;

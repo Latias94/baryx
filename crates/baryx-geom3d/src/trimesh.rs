@@ -62,6 +62,44 @@ pub(crate) struct WeldGeometry<'a> {
     pub ghosts: &'a [[Vec3; 3]],
 }
 impl WeldGeometry<'_> {
+    pub(crate) fn vertex_order(&self, order: &mut Vec<u32>) {
+        let vertices = self.vertices;
+        order.extend((0..vertices.len() as u32).filter(|&i| self.radii[i as usize].is_finite()));
+        order.sort_unstable_by(|&a, &b| {
+            let va = vertices[a as usize];
+            let vb = vertices[b as usize];
+            (va.x + 0.0)
+                .total_cmp(&(vb.x + 0.0))
+                .then((va.y + 0.0).total_cmp(&(vb.y + 0.0)))
+                .then((va.z + 0.0).total_cmp(&(vb.z + 0.0)))
+                .then(a.cmp(&b))
+        });
+    }
+
+    // Match real coordinates before mapping to a fan. A short ghost edge can
+    // resolve two real vertices that welded together at their coarser scale.
+    pub(crate) fn ghost_owner(
+        &self,
+        order: &[u32],
+        canon: &[u32],
+        corner: (Vec3, f64),
+    ) -> Option<u32> {
+        let (v, tol) = corner;
+        let x = f64::from(v.x);
+        let start = order.partition_point(|&i| x - f64::from(self.vertices[i as usize].x) > tol);
+        order[start..]
+            .iter()
+            .map(|&i| i as usize)
+            .take_while(|&i| f64::from(self.vertices[i].x) - x <= tol)
+            .filter(|&i| coincident(corner, (self.vertices[i], self.radii[i])))
+            .min_by_key(|&i| {
+                (wide(self.vertices[i]) - wide(v))
+                    .length_squared()
+                    .to_bits()
+            })
+            .map(|i| canon[i])
+    }
+
     pub(crate) fn corner(&self, face: usize, k: usize) -> (Vec3, f64) {
         if let Some(ids) = self.indices.get(face) {
             let i = ids[k] as usize;
@@ -151,18 +189,14 @@ impl TriMesh3d {
         // Coordinate-keyed spatial vertex clustering welds UV/normal-split duplicate vertices
         // for edge adjacency without mutating the caller's vertex or index buffers.
         // Unreferenced vertices must not become weld representatives.
-        let mut order: Vec<u32> = (0..vertices.len() as u32)
-            .filter(|&i| radii[i as usize].is_finite())
-            .collect();
-        order.sort_unstable_by(|&a, &b| {
-            let va = vertices[a as usize];
-            let vb = vertices[b as usize];
-            (va.x + 0.0)
-                .total_cmp(&(vb.x + 0.0))
-                .then((va.y + 0.0).total_cmp(&(vb.y + 0.0)))
-                .then((va.z + 0.0).total_cmp(&(vb.z + 0.0)))
-                .then(a.cmp(&b))
-        });
+        let weld_geometry = WeldGeometry {
+            vertices: &vertices,
+            radii: &radii,
+            indices: &indices,
+            ghosts: &ghosts,
+        };
+        let mut order = Vec::with_capacity(vertices.len());
+        weld_geometry.vertex_order(&mut order);
         let mut canon = vec![u32::MAX; vertices.len()];
         for i in 0..order.len() {
             let vi = order[i] as usize;
@@ -199,21 +233,6 @@ impl TriMesh3d {
         }
         let mut edge_angles = vec![[0; 3]; indices.len()];
         let mut halo = alloc::collections::BTreeMap::new();
-        // Search in the real weld order. Ghosts never move a representative
-        // or join two otherwise independent real clusters.
-        let weld = |v: Vec3, weld_tol: f64| {
-            let p = wide(v);
-            let start =
-                order.partition_point(|&i| p.x - f64::from(vertices[i as usize].x) > weld_tol);
-            order[start..]
-                .iter()
-                .copied()
-                .take_while(|&i| f64::from(vertices[i as usize].x) - p.x <= weld_tol)
-                .find(|&i| {
-                    canon[i as usize] == i
-                        && coincident((v, weld_tol), (vertices[i as usize], radii[i as usize]))
-                })
-        };
         let mut ghost_ids = Vec::with_capacity(ghosts.len());
         if !ghosts.is_empty() {
             for &points in &ghosts {
@@ -224,7 +243,9 @@ impl TriMesh3d {
                 let j = normals.len();
                 normals.push(normal);
                 let tolerances = weld_radii(points);
-                let ids: [_; 3] = core::array::from_fn(|k| weld(points[k], tolerances[k]));
+                let ids: [_; 3] = core::array::from_fn(|k| {
+                    weld_geometry.ghost_owner(&order, &canon, (points[k], tolerances[k]))
+                });
                 ghost_ids.push(ids);
                 for e in 0..3 {
                     if let (Some(u), Some(v)) = (ids[(e + 1) % 3], ids[e]) {
@@ -234,12 +255,6 @@ impl TriMesh3d {
             }
         }
         let mut adjacent = vec![[u32::MAX; 3]; indices.len()];
-        let weld_geometry = WeldGeometry {
-            vertices: &vertices,
-            radii: &radii,
-            indices: &indices,
-            ghosts: &ghosts,
-        };
         edges.sort_unstable();
         for group in edges.chunk_by(|a, b| a.0 == b.0) {
             for &(_, i, e, forward, u, v) in group {

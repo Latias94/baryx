@@ -335,3 +335,42 @@ fn translated_thin_shards_keep_their_flush_bond() {
     let blob = build_fracture_blob_from_hulls(vec![h; 2], chunks, 0., 1., 0.).unwrap();
     assert_eq!(blob.bonds().len(), 1);
 }
+
+#[test]
+fn representable_gap_requires_the_same_proximity_after_translation() {
+    let hull = ConvexHull3d::from_box(Vec3::splat(0.5)).unwrap();
+    let gap = 1. / 128.;
+    for x in [0., 65_536.] {
+        let chunks = [x, x + 1. + gap].map(|center| CookedFractureChunk {
+            local_transform: Transform3 {
+                p: Vec3::X * center,
+                q: Quat::IDENTITY,
+            },
+            anchored: false,
+        });
+        let cook = |proximity| {
+            build_fracture_blob_from_hulls(
+                vec![hull.clone(); 2],
+                chunks.to_vec(),
+                proximity,
+                1.,
+                0.,
+            )
+            .unwrap()
+        };
+        assert!(
+            baryx_geom3d::manifold::convex_interface_3d(
+                &hull,
+                chunks[0].local_transform,
+                &hull,
+                chunks[1].local_transform,
+                0.,
+            )
+            .is_none()
+        );
+        assert!(cook(0.).bonds().is_empty());
+        let touching = cook(gap);
+        assert_eq!(touching.bonds().len(), 1);
+        assert_eq!(touching.bonds()[0].area, 1.);
+    }
+}

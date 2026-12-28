@@ -126,11 +126,16 @@ pub fn convex_interface_3d(
     let hi = -a.lower(-n);
     let lo = b.lower(n);
     let scale = max_f64(hi - a.lower(n), -b.lower(-n) - lo).abs();
-    // Tangential world translations do not increase the normal gap error.
-    // Bound uncertainty when a placement is too coarse to resolve the shard.
-    let pose_error = f64::from(f32::EPSILON) * n.abs().dot(wide(ta.p).abs().max(wide(tb.p).abs()));
+    // The support vertices already share ta's frame. Bound rotation and
+    // vertex rounding at shard scale, and projection error on the relative
+    // displacement in f64. A common translation contributes no uncertainty.
+    let delta = wide(tb.p) - origin;
+    let projection_error = 4. * f64::EPSILON * n.abs().dot(delta.abs());
     let tol = 4. * f64::from(f32::EPSILON) * scale
-        + min_f64(0.01 * scale, pose_error + a.quantization + b.quantization);
+        + min_f64(
+            0.01 * scale,
+            projection_error + 4. * (a.quantization + b.quantization),
+        );
     if best > f64::from(proximity) + tol {
         return None;
     }

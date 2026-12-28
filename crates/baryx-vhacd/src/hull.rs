@@ -356,6 +356,20 @@ struct Polyhedron {
 }
 
 impl Polyhedron {
+    fn six_volume(&self) -> f64 {
+        let anchor = self.verts[0];
+        let mut volume = 0.;
+        for face in &self.faces {
+            let a = self.verts[face[0]] - anchor;
+            for edge in face[1..].windows(2) {
+                let b = self.verts[edge[0]] - anchor;
+                let c = self.verts[edge[1]] - anchor;
+                volume += a.dot(b.cross(c)).abs();
+            }
+        }
+        volume
+    }
+
     fn edge_count(&self) -> usize {
         self.faces.iter().map(Vec::len).sum::<usize>() / 2
     }
@@ -598,7 +612,7 @@ fn select_farthest_vertices(points: &[DVec3], limit: usize, eps: f64) -> Option<
             eps,
             HullPolicy::Voxel,
             |n, h, best, used| {
-                bvh.get_or_insert_with(|| crate::bvh::PointBvh::from_points(points))
+                bvh.get_or_insert_with(|| crate::bvh::PointBvh::from_points(points, points[0]))
                     .farthest_above_plane(n, h, eps, best, used, &mut stack)
             },
         )?
@@ -719,7 +733,10 @@ fn outer_halfspace_hull(
             break;
         }
         ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        let mut accepted = false;
+        // A long spike need not be the largest source of excess volume.
+        // Compare feasible clips in the same local frame before spending
+        // the remaining vertex budget on a supporting plane.
+        let mut best = None;
         for &(_, idx) in ranked.iter().take(12) {
             let (n, d) = planes[idx];
             if let Some(next) = clip_polyhedron(&poly, n, d, scale)
@@ -727,16 +744,18 @@ fn outer_halfspace_hull(
                 && next.faces.len() <= max_f
                 && next.edge_count() <= max_e
             {
-                poly = next;
-                used[idx] = true;
-                history.push(poly.verts.clone());
-                accepted = true;
-                break;
+                let volume = next.six_volume();
+                if best.as_ref().is_none_or(|&(v, _, _)| volume < v) {
+                    best = Some((volume, idx, next));
+                }
             }
         }
-        if !accepted {
+        let Some((_, idx, next)) = best else {
             break;
-        }
+        };
+        poly = next;
+        used[idx] = true;
+        history.push(poly.verts.clone());
     }
 
     let contain_tol = 5.0e-4 * scale as f32;

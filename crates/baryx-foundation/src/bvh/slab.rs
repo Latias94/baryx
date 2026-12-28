@@ -11,6 +11,42 @@ pub(super) fn padded_limit(t: f32) -> f32 {
     t + t * EXIT_PADDING
 }
 
+/// Intersect the original ray before narrowing. Only the root interval is
+/// padded for relocation. Leaf entries use the closed, unpadded global clip.
+pub(super) fn ray_interval<const N: usize>(
+    origin: [f64; N],
+    dir: [f64; N],
+    bounds: [(f32, f32); N],
+    max_t: f64,
+    pad: f64,
+) -> Option<(f64, f64)> {
+    let mut enter = 0.;
+    let mut exit = max_t;
+    for i in 0..N {
+        let min = f64::from(bounds[i].0) - pad;
+        let max = f64::from(bounds[i].1) + pad;
+        if dir[i] == 0. {
+            if origin[i] < min || origin[i] > max {
+                return None;
+            }
+            continue;
+        }
+        let (near, far) = if dir[i] > 0. { (min, max) } else { (max, min) };
+        let mut lo = (near - origin[i]) / dir[i];
+        let mut hi = (far - origin[i]) / dir[i];
+        if pad > 0. {
+            lo = lo.next_down();
+            hi = hi.next_up();
+        }
+        enter = crate::math::max_f64(enter, lo);
+        exit = crate::math::min_f64(exit, hi);
+        if enter > exit {
+            return None;
+        }
+    }
+    Some((enter, exit))
+}
+
 /// Make the remaining interval exactly representable at a distant endpoint.
 /// Moving the start back keeps the rounded local origin and the clip consistent.
 pub(super) fn rebase_start(enter: f64, max_t: f64) -> f64 {

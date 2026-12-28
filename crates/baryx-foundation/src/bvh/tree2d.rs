@@ -11,6 +11,7 @@ use super::node::{
 use super::slab::{PreparedAxis, padded_limit};
 use crate::math::{
     Aabb2, DVec2, Vec2, canonicalize_zero_f32, canonicalize_zero_f64, max_f64, min_f64,
+    narrow_down_f32, narrow_up_f32,
 };
 use crate::simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4};
 
@@ -269,7 +270,7 @@ impl Bvh4Tree2d {
         F: FnMut(&Bvh4Leaf2d, f32, f32) -> Option<f32>,
     {
         let mut best = None;
-        self.visit_ray_bounded(ray, limit, filter, mode, |leaf, entry, max| {
+        self.visit_ray_bounded(ray, ray.origin, limit, filter, mode, |leaf, entry, max| {
             record_hit(&mut best, leaf, leaf_eval(leaf, entry, max), max)
         });
         best.filter(|hit| hit.t <= limit)
@@ -285,7 +286,7 @@ impl Bvh4Tree2d {
         mode: SimdMode,
         visit: impl FnMut(&Bvh4Leaf2d, f32, f32) -> VisitControl,
     ) {
-        self.visit_ray_bounded(ray, ray.max_t, filter, mode, visit);
+        self.visit_ray_bounded(ray, ray.origin, ray.max_t, filter, mode, visit);
     }
 
     /// Visits leaves by increasing squared point-to-box distance within each node.
@@ -331,6 +332,7 @@ impl Bvh4Tree2d {
     fn visit_ray_bounded(
         &self,
         ray: Ray2d,
+        upper: Vec2,
         limit: f32,
         filter: CollisionFilter,
         mode: SimdMode,
@@ -350,7 +352,7 @@ impl Bvh4Tree2d {
         dispatch_simd4(
             mode,
             RayQuery2d {
-                upper: ray.origin,
+                upper,
                 tree: self,
                 ray,
                 limit,
@@ -823,45 +825,54 @@ impl StaticChunkBvh4_2d {
         let rb = self.tree.root_bounds();
         // Pad the chunk root slightly in f64 so grazing entries never miss before rebasing.
         let pad = 1.0e-3_f64;
-        let bmin = [(rb.min.x as f64) - pad, (rb.min.y as f64) - pad];
-        let bmax = [(rb.max.x as f64) + pad, (rb.max.y as f64) + pad];
         let orig_arr = [rel.x, rel.y];
         let dir_arr = [d64.x, d64.y];
-
-        let mut t_enter = 0.0_f64;
-        let mut t_exit = max_t;
-        for axis in 0..2 {
-            if dir_arr[axis] != 0.0 {
-                let t0 = (bmin[axis] - orig_arr[axis]) / dir_arr[axis];
-                let t1 = (bmax[axis] - orig_arr[axis]) / dir_arr[axis];
-                let lo = min_f64(t0, t1).next_down();
-                let hi = max_f64(t0, t1).next_up();
-                t_enter = max_f64(t_enter, lo);
-                t_exit = min_f64(t_exit, hi);
-            } else if orig_arr[axis] < bmin[axis] || orig_arr[axis] > bmax[axis] {
-                return None;
-            }
-            if t_enter > t_exit {
-                return None;
-            }
-        }
-
+        let (t_enter, t_exit) = super::slab::ray_interval(
+            orig_arr,
+            dir_arr,
+            [(rb.min.x, rb.max.x), (rb.min.y, rb.max.y)],
+            max_t,
+            pad,
+        )?;
         let t_enter = super::slab::rebase_start(t_enter, max_t);
         let rebased_f64 = DVec2::new(rel.x + (d64.x * t_enter), rel.y + (d64.y * t_enter));
         let rebased_origin = Vec2::new(rebased_f64.x as f32, rebased_f64.y as f32);
-        let local_max_t = min_f64(max_t - t_enter, (t_exit - t_enter) + pad) as f32;
-        if !rebased_origin.is_finite() || !local_max_t.is_finite() || local_max_t < 0.0 {
+        let local_max_t = narrow_up_f32(min_f64(max_t - t_enter, (t_exit - t_enter) + pad));
+        // Enclose the true point with directed rounding on each axis. The
+        // existing sweep slabs then account for both signs of the direction.
+        let query = Aabb2::from_f64_offset(Aabb2::new(Vec2::ZERO, Vec2::ZERO), rebased_f64);
+        if !query.min.is_finite() || !query.max.is_finite() || !local_max_t.is_finite() {
             return None;
         }
-        let local_ray = Ray2d {
-            origin: rebased_origin,
+        let ray = Ray2d {
+            origin: query.min,
             dir,
             max_t: local_max_t,
         };
-        self.tree
-            .visit_ray(local_ray, filter, mode, |leaf, entry, limit| {
-                visit(leaf, rebased_origin, entry, limit)
-            });
+        self.tree.visit_ray_bounded(
+            ray,
+            query.max,
+            local_max_t,
+            filter,
+            mode,
+            |leaf, _, limit| {
+                let b = leaf.bounds;
+                let Some((entry, _)) = super::slab::ray_interval(
+                    orig_arr,
+                    dir_arr,
+                    [(b.min.x, b.max.x), (b.min.y, b.max.y)],
+                    max_t,
+                    0.,
+                ) else {
+                    return VisitControl::Continue;
+                };
+                let local = narrow_down_f32(max_f64(0., entry - t_enter));
+                if local > limit {
+                    return VisitControl::Continue;
+                }
+                visit(leaf, rebased_origin, local, limit)
+            },
+        );
         Some(t_enter)
     }
 
@@ -1520,6 +1531,34 @@ mod tests {
         let mut cross = Vec::new();
         tree_a.query_cross_pairs(&tree_b, &mut cross);
         assert_eq!(cross, alloc::vec![(99, 3)]);
+    }
+
+    #[test]
+    fn rebased_ray_includes_only_hits_within_the_closed_global_interval() {
+        let filter = CollisionFilter::ALL;
+        let chunk = StaticChunkBvh4_2d::prepare(
+            DVec2::ZERO,
+            alloc::vec![Bvh4Leaf2d {
+                bounds: Aabb2::new(Vec2::new(2., -1.), Vec2::new(3., 1.)),
+                leaf_id: 7,
+                tie_key: 1,
+                filter,
+            }],
+        );
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+            let cast = |max_t| {
+                chunk.cast_ray_f64_rebased(
+                    DVec2::X * -49_998.,
+                    Vec2::X,
+                    max_t,
+                    filter,
+                    mode,
+                    |_, _, entry, _| Some(entry),
+                )
+            };
+            assert_eq!(cast(50_000.).unwrap().t, 50_000.);
+            assert!(cast(50_000_f64.next_down()).is_none());
+        }
     }
 
     #[test]

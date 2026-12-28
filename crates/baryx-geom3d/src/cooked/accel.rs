@@ -1,7 +1,7 @@
 //! NODE starts with the exact root box, then 64-byte nodes.
 //! LEAF stores original count, packet count, padded compact IDs, canonical
 //! vertices, CSR offsets, adjacency, ghost normals and the CSR corner stream.
-use super::{decode, point, push, read_vec, reserved, word};
+use super::{decode, decode_vectors, point, push, read_vec, reserved, word};
 use crate::{
     TriMesh3d,
     trimesh::{
@@ -90,6 +90,11 @@ fn fans(mut b: &[u8], g: &Geometry<'_>, ghosts: &[[Vec3; 3]]) -> Result<VertexFa
         indices: g.indices,
         ghosts,
     };
+    let mut order = Vec::new();
+    if !ghosts.is_empty() {
+        order = reserved(v)?;
+        weld.vertex_order(&mut order);
+    }
     let offsets = words(&mut b, v + 1)?;
     let adjacent = decode(
         take(&mut b, 3 * n)?
@@ -98,7 +103,7 @@ fn fans(mut b: &[u8], g: &Geometry<'_>, ghosts: &[[Vec3; 3]]) -> Result<VertexFa
             .iter()
             .map(|p| [word(p), word(&p[4..]), word(&p[8..])]),
     )?;
-    let ghost_normals = decode(
+    let ghost_normals = decode_vectors(
         take(&mut b, 3 * ghosts.len())?
             .as_chunks::<12>()
             .0
@@ -138,17 +143,16 @@ fn fans(mut b: &[u8], g: &Geometry<'_>, ghosts: &[[Vec3; 3]]) -> Result<VertexFa
         }
         for &corner in fan {
             let slot = owner.get_mut(corner as usize).ok_or(BinaryMalformed)?;
-            let j = corner as usize / 3;
-            if *slot != EMPTY
-                || (j >= n
-                    && !coincident(
-                        weld.corner(j, corner as usize % 3),
-                        (g.vertices[c], radii[c]),
-                    ))
-            {
+            if *slot != EMPTY {
                 return Err(BinaryMalformed);
             }
             *slot = cv;
+        }
+    }
+    for (k, &stored) in owner[3 * n..].iter().enumerate() {
+        let corner = weld.corner(n + k / 3, k % 3);
+        if stored != weld.ghost_owner(&order, &canon, corner).unwrap_or(EMPTY) {
+            return Err(BinaryMalformed);
         }
     }
     for (i, ids) in g.indices.iter().enumerate() {
@@ -211,7 +215,7 @@ pub(super) fn restore(
     }
     let ids = take(&mut leaves, 4 * count)?;
     let fans = fans(leaves, g, ghosts)?;
-    let bounds = Aabb3::new(read_vec(nodes), read_vec(&nodes[12..]));
+    let bounds = Aabb3::new(read_vec(nodes)?, read_vec(&nodes[12..])?);
     if !bounds.min.is_finite() || !bounds.max.is_finite() || !bounds.intersects(bounds) {
         return Err(BinaryMalformed);
     }
