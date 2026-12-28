@@ -21,6 +21,7 @@ struct ColdSets<P: WorldPos2> {
     disabled_set: PagedCowVec<Row<P>, 32>,
     statics: usize,
 }
+const LOCATION_PAGE_SIZE: usize = 256;
 #[derive(Clone, Copy, Debug)]
 struct Location {
     set: u32,
@@ -37,10 +38,10 @@ impl Default for Location {
 #[derive(Debug, Default)]
 struct Pool<P: WorldPos2> {
     // Keep one displaced shared root until a reusable snapshot drops its reference.
-    prior_locations: Option<PagedCowVec<Location, 256>>,
+    prior_locations: Option<PagedCowVec<Location, LOCATION_PAGE_SIZE>>,
     prior_sleep: Option<SleepingDirectory<Slab<P>>>,
     fixed_pages: CowPagePool<Row<P>, 32>,
-    pages: CowPagePool<Location, 256>,
+    pages: CowPagePool<Location, LOCATION_PAGE_SIZE>,
     roots: Vec<SleepingDirectory<Slab<P>>>,
     slabs: Vec<Arc<Slab<P>>>,
 }
@@ -78,11 +79,10 @@ pub(crate) struct BodyStore<P: WorldPos2 = Vec2> {
     sets: SolverSets<Row<P>, u32, Slab<P>>,
     roots: AwakeRoots,
     cold: ColdSets<P>,
-    locations: PagedCowVec<Location, 256>,
+    locations: PagedCowVec<Location, LOCATION_PAGE_SIZE>,
     sleeping: usize,
     islands: usize,
     disabled: usize,
-    fixed_set_epoch: u64,
     vacant: Row<P>,
     pool: Pool<P>,
 }
@@ -173,8 +173,7 @@ impl<P: WorldPos2> BodyStore<P> {
         self.disabled
     }
     pub(super) fn same_fixed_sets(&self, other: &Self) -> bool {
-        self.fixed_set_epoch == other.fixed_set_epoch
-            && self.disabled == other.disabled
+        self.disabled == other.disabled
             && self.cold.statics == other.cold.statics
             && self
                 .cold
@@ -184,6 +183,31 @@ impl<P: WorldPos2> BodyStore<P> {
                 .cold
                 .disabled_set
                 .shares_directory_with(&other.cold.disabled_set)
+            && self.same_fixed_membership(other)
+    }
+    // Leaving a fixed set changes only the location, not the old cold row.
+    // Forks can perform the same number of edits on different slots. Compare
+    // both endpoints on detached pages, ignoring awake/sleep transitions
+    // handled separately by the incremental proxy refresh.
+    fn same_fixed_membership(&self, other: &Self) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        if self.locations.shares_directory_with(&other.locations) {
+            return true;
+        }
+        let membership = |store: &Self, i| {
+            store.locations.get(i).map(|loc| match loc.set {
+                SET_STATIC | SET_DISABLED | NULL_INDEX => loc.set,
+                _ => SET_AWAKE,
+            })
+        };
+        (0..self.locations.page_count()).all(|page| {
+            let start = page * LOCATION_PAGE_SIZE;
+            self.locations.shares_page_with(&other.locations, page)
+                || (start..self.len().min(start + LOCATION_PAGE_SIZE))
+                    .all(|i| membership(self, i) == membership(other, i))
+        })
     }
     pub(super) fn same_sleepers(&self, other: &Self) -> bool {
         Arc::ptr_eq(
@@ -219,9 +243,7 @@ impl<P: WorldPos2> BodyStore<P> {
     // The reverse index is runtime scratch. Never copy its slot high-water mark
     // into snapshots. Touch only the old and new active ordinals on restore.
     pub(super) fn restore_from(&mut self, source: &Self) {
-        let epoch = self.fixed_set_epoch;
         source.copy_into(self);
-        self.fixed_set_epoch = self.fixed_set_epoch.max(epoch);
         for &root in &self.sets.awake_set.states {
             self.roots.add(root);
         }
@@ -250,7 +272,6 @@ impl<P: WorldPos2> BodyStore<P> {
         dst.sleeping = self.sleeping;
         dst.islands = self.islands;
         dst.disabled = self.disabled;
-        dst.fixed_set_epoch = self.fixed_set_epoch;
         self.sets.copy_sleeping_into_pooled(
             &mut dst.sets,
             &mut dst.pool.roots,
@@ -277,11 +298,6 @@ impl<P: WorldPos2> BodyStore<P> {
     fn locate(&mut self, i: usize, set: u32, local: u32) {
         while self.len() <= i {
             self.locations.push(Location::default());
-        }
-        // Leaving a fixed set does not write its old page.
-        let old = self.locations.get(i).expect("allocated body slot").set;
-        if old != set && (old < FIRST_SLEEPING_SET || set < FIRST_SLEEPING_SET) {
-            self.fixed_set_epoch = self.fixed_set_epoch.saturating_add(1);
         }
         *self
             .locations
@@ -506,28 +522,31 @@ impl<P: WorldPos2> BodyStore<P> {
 #[derive(Debug)]
 pub(super) struct SharedRows<T> {
     rows: Arc<Vec<T>>,
+    // Only the writer that created a generation retains it for recycling.
+    // Snapshot slots and forks borrow it without pinning it in a second pool.
+    owned: bool,
     spares: Vec<Arc<Vec<T>>>,
 }
 impl<T> SharedRows<T> {
-    const MAX_SPARES: usize = 8;
-
     pub(super) fn reserve_spares(&mut self) -> Result<(), PhysicsError> {
         self.spares
-            .try_reserve(Self::MAX_SPARES - self.spares.len())
+            .try_reserve(8_usize.saturating_sub(self.spares.len()))
             .map_err(|_| PhysicsError::CapacityExceeded)
     }
 
-    fn retain_rows(&mut self, rows: Arc<Vec<T>>) {
-        if self.spares.len() == Self::MAX_SPARES {
-            self.spares.remove(0);
+    fn replace(&mut self, next: Arc<Vec<T>>, owned: bool) {
+        let old = core::mem::replace(&mut self.rows, next);
+        if self.owned {
+            self.spares.push(old);
         }
-        self.spares.push(rows);
+        self.owned = owned;
     }
 }
 impl<T> Default for SharedRows<T> {
     fn default() -> Self {
         Self {
             rows: Arc::default(),
+            owned: false,
             spares: Vec::new(),
         }
     }
@@ -536,16 +555,16 @@ impl<T> Clone for SharedRows<T> {
     fn clone(&self) -> Self {
         Self {
             rows: self.rows.clone(),
+            owned: false,
             spares: Vec::new(),
         }
     }
     fn clone_from(&mut self, src: &Self) {
         if !Arc::ptr_eq(&self.rows, &src.rows) {
-            self.spares.retain(|r| !Arc::ptr_eq(r, &src.rows));
-            let old = core::mem::replace(&mut self.rows, src.rows.clone());
-            if Arc::strong_count(&old) == 1 {
-                self.retain_rows(old);
-            }
+            // Restoring our own earlier generation transfers it out of the pool.
+            let index = self.spares.iter().position(|r| Arc::ptr_eq(r, &src.rows));
+            let next = index.map_or_else(|| src.rows.clone(), |i| self.spares.swap_remove(i));
+            self.replace(next, index.is_some());
         }
     }
 }
@@ -566,8 +585,9 @@ impl<T: Clone> core::ops::DerefMut for SharedRows<T> {
                 .map(|i| self.spares.swap_remove(i))
                 .unwrap_or_default();
             Arc::make_mut(&mut next).clone_from(self.rows.as_ref());
-            let old = core::mem::replace(&mut self.rows, next);
-            self.retain_rows(old);
+            self.replace(next, true);
+        } else {
+            self.owned = true;
         }
         Arc::get_mut(&mut self.rows).expect("detached rows")
     }

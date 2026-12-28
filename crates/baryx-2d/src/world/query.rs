@@ -264,6 +264,24 @@ impl<Pos: WorldPos2> Frame<'_, Pos> {
             (DVec2::from(tf.p) - self.anchor).offset(tf.q.rotate(s.local_transform.p))
         }
     }
+    fn fixture_transform(&self, s: &ShapeRecord2d) -> Transform2 {
+        let w = self.world;
+        let i = s.body_id.index as usize;
+        if Pos::DOUBLE {
+            Transform2 {
+                p: w.fixture_position(s).sub_to_f32(self.anchor),
+                q: w.bodies[i].transform.q * s.local_transform.q,
+            }
+        } else {
+            compose_transform_2d(
+                Transform2 {
+                    p: self.position(i),
+                    q: w.bodies[i].transform.q,
+                },
+                s.local_transform,
+            )
+        }
+    }
     fn position(&self, i: usize) -> Vec2 {
         if Pos::DOUBLE {
             self.world.bodies.position(i).sub_to_f32(self.anchor)
@@ -313,25 +331,11 @@ impl<Pos: WorldPos2> Frame<'_, Pos> {
             && filter.excluded_bodies == [None; 4];
         let mut test = |index: u32| {
             let s = &w.shapes[index as usize];
-            let i = s.body_id.index as usize;
             if !unrestricted && !filter.accepts(w, index, s) {
                 return;
             }
             if let Some(generation) = w.shape_ids.generation_of(index) {
-                let tf = if Pos::DOUBLE {
-                    Transform2 {
-                        p: w.fixture_position(s).sub_to_f32(self.anchor),
-                        q: w.bodies[i].transform.q * s.local_transform.q,
-                    }
-                } else {
-                    compose_transform_2d(
-                        Transform2 {
-                            p: self.position(i),
-                            q: w.bodies[i].transform.q,
-                        },
-                        s.local_transform,
-                    )
-                };
+                let tf = self.fixture_transform(s);
                 f(ShapeId::from_raw(index, generation), s, tf);
             }
         };
@@ -1194,14 +1198,7 @@ macro_rules! queries {
                     }
                     let generation = w.shape_ids.generation_of(index)?;
                     let id = ShapeId::from_raw(index, generation);
-                    let bi = s.body_id.index as usize;
-                    let tf = compose_transform_2d(
-                        Transform2 {
-                            p: frame.position(bi),
-                            q: w.bodies[bi].transform.q,
-                        },
-                        s.local_transform,
-                    );
+                    let tf = frame.fixture_transform(s);
                     let h = project_point_2d(&s.shape, tf, Vec2::ZERO, w.config.simd_mode);
                     if h.distance.is_finite()
                         && h.distance <= max_distance

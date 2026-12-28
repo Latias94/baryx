@@ -43,13 +43,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         }
     }
 
-    pub(super) fn step_internal(
-        &mut self,
-        dt: f32,
-        scheduler: &dyn TaskScheduler,
-        filter: Option<&dyn PureParallelContactFilter>,
-        hooks: Option<&dyn PhysicsHooks2d>,
-    ) -> Result<(), PhysicsError> {
+    pub(super) fn validate_step(&self, dt: f32) -> Result<u64, PhysicsError> {
         if !dt.is_finite() || !self.gravity.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -57,13 +51,26 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             return Err(PhysicsError::InvalidParameter);
         }
         self.config.validate()?;
+        self.step_index
+            .checked_add(1)
+            .ok_or(PhysicsError::InvalidParameter)
+    }
+
+    pub(super) fn step_internal(
+        &mut self,
+        dt: f32,
+        scheduler: &dyn TaskScheduler,
+        filter: Option<&dyn PureParallelContactFilter>,
+        hooks: Option<&dyn PhysicsHooks2d>,
+    ) -> Result<(), PhysicsError> {
+        let tick = self.validate_step(dt)?;
         let _fp_guard = DeterministicFpGuard::enter();
 
         self.compact_contacts();
         if hooks.is_some() || !self.custom.is_empty() {
-            self.step_trial(dt, scheduler, filter, hooks)?;
+            self.step_trial(tick, dt, scheduler, filter, hooks)?;
         } else {
-            self.advance(dt, scheduler, filter, hooks, &[])?;
+            self.advance(tick, dt, scheduler, filter, hooks, &[])?;
         }
         self.commit_breakage()?;
         self.targets.clear();
@@ -364,6 +371,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 
     pub(super) fn advance(
         &mut self,
+        tick: u64,
         dt: f32,
         scheduler: &dyn TaskScheduler,
         filter: Option<&dyn PureParallelContactFilter>,
@@ -371,7 +379,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         isolated: &[BodyId],
     ) -> Result<(), PhysicsError> {
         let filter = filter.unwrap_or(&AllowAllContactFilter);
-        let tick = self.step_index + 1;
         self.step_stage_broadphase(tick, dt, filter, isolated)?;
         self.step_stage_narrowphase(tick, filter, hooks, scheduler)?;
         let (cacheable, mut prep) = self.step_stage_islands_and_prepare(tick, dt, scheduler)?;

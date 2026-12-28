@@ -278,111 +278,59 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         Ok(())
     }
 
-    // A moving support may carry us into another obstacle. Sweep that
-    // displacement too, stopping conservatively on an opposing plane.
+    // Register only the proposed continuation. Its contacts and impulses
+    // belong to the same chronological queue as the original free sweeps.
     pub(super) fn follow_support(
         &mut self,
         i: usize,
-        st: &mut BodyState2d,
-        mut impact: Impact,
+        st: &BodyState2d,
+        impact: Impact,
         free: Vec2,
-        ctx: &mut FollowContext<'_>,
-    ) -> Result<(), PhysicsError> {
-        let opt = &SweepOptions {
-            filter: ctx.filter,
-            hooks: ctx.hooks,
-            bullet: self
-                .body_slots
-                .get(i)
-                .is_some_and(|slot| slot.flags() & body_flags::IS_BULLET != 0),
-            fast_static: false,
-            angular_travel: 0.,
+    ) {
+        let start = impact.hit.fraction;
+        let n = impact.hit.contact_normal;
+        let depth = match impact.segments[0] {
+            Segment::Slide(id) => {
+                let prev = self.slides[id];
+                if prev.depth >= 3 || prev.delta.dot(n) < 0. {
+                    return;
+                }
+                prev.depth + 1
+            }
+            _ => 1,
         };
-        let mut elapsed = impact.hit.fraction;
-        for _ in 1..4 {
-            let n = impact.hit.contact_normal;
-            let j = self.shapes[impact.surface.index as usize].body_id.index as usize;
-            let target = self.motion(j).0;
-            let turn = Rot2::from_radians(target.signed_angle * (1. - elapsed));
-            let remaining = target.delta_pos * (1. - elapsed) + turn.rotate(impact.support_arm)
-                - impact.support_arm;
-            let delta = match self.body_type(self.shapes[impact.surface.index as usize].body_id) {
-                Some(BodyType::Dynamic) => free - st.delta_pos,
-                Some(BodyType::Kinematic) => {
-                    let motion = if impact.hit.status == ShapeCastStatus2d::IterationCap {
-                        Vec2::ZERO
-                    } else {
-                        free - st.delta_pos
-                    };
-                    motion + n * max_f32(0., n.dot(remaining - motion))
-                }
-                _ => break,
-            };
-            let delta = self.bodies[i].linear_locks.mask(delta);
-            if delta == Vec2::ZERO {
-                break;
-            }
-            let path = Motion {
-                center: self.bodies[i].world_center + st.delta_pos,
-                rotation: st.delta_rot,
-                delta,
-                angle: 0.,
-                elapsed,
-                last: Some(impact.surface.index),
-            };
-            let mut hits = core::mem::take(&mut self.sweep_followups);
-            hits.clear();
-            let first = ctx.sensors.len();
-            self.collect_impacts(i, path, opt, &mut hits, ctx.sensors);
-            hits.sort_unstable_by(|a, b| b.cmp(a));
-            self.sweep_followups = hits;
-            let mut best = None;
-            for k in 0..self.sweep_followups.len() {
-                best = self.accept_impact(self.sweep_followups[k], opt.hooks)?;
-                if best.is_some() {
-                    break;
-                }
-            }
-            let end = best.map_or(1., |next| elapsed + (1. - elapsed) * next.hit.fraction);
-            for pass in &mut ctx.sensors[first..] {
-                pass.segment_end = Some(end);
-            }
-            let Some(next) = best else {
-                st.delta_pos += delta;
-                break;
-            };
-            impact = next;
-            let t = impact.hit.fraction;
-            st.delta_pos += delta * t;
-            elapsed = end;
-            let j = self.shapes[impact.surface.index as usize].body_id.index as usize;
-            let mut target = self.motion(j).0;
-            if let Some((impulse, approach)) = impact.apply(
-                &self.bodies[i],
-                st,
-                &self.bodies[j],
-                &mut target,
-                self.config.restitution_threshold,
-            ) {
-                self.record_ccd_contact(impact, impulse, approach);
-            }
-            if self
-                .body_slots
-                .get(j)
-                .is_some_and(|s| s.body_type() == BodyType::Dynamic)
-            {
-                let slot = self.ensure_sweep_body(j);
-                if !impact.frozen_target {
-                    clamp_pose(&mut target, elapsed);
-                    ctx.stopped.push((j, elapsed));
-                }
-                self.solver_scratch.awake_states[slot] = target;
-                self.block_sweep(j, elapsed);
-            }
-            if delta.dot(impact.hit.contact_normal) < 0. {
-                break;
-            }
+        if start >= 1. {
+            return;
         }
-        Ok(())
+        let support = self.shapes[impact.surface.index as usize].body_id;
+        let delta = match self.body_type(support) {
+            Some(BodyType::Dynamic) => free - st.delta_pos,
+            Some(BodyType::Kinematic) => {
+                let target = self.motion(support.index as usize).0;
+                let turn = Rot2::from_radians(target.signed_angle * (1. - start));
+                let remaining = target.delta_pos * (1. - start) + turn.rotate(impact.support_arm)
+                    - impact.support_arm;
+                let motion = if impact.hit.status == ShapeCastStatus2d::IterationCap {
+                    Vec2::ZERO
+                } else {
+                    free - st.delta_pos
+                };
+                motion + n * max_f32(0., n.dot(remaining - motion))
+            }
+            _ => return,
+        };
+        let delta = self.bodies[i].linear_locks.mask(delta);
+        if delta != Vec2::ZERO {
+            self.sweep_segments[i] = Segment::Slide(self.slides.len());
+            self.slides.push(Slide {
+                body: i,
+                start,
+                end: 1.,
+                delta,
+                free,
+                support: impact.surface.index,
+                depth,
+            });
+        }
     }
 }

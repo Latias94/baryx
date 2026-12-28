@@ -38,6 +38,66 @@ fn touching(w: &World2d, a: BodyId, b: BodyId) -> bool {
 }
 
 #[test]
+fn restoring_fork_replaces_sleeping_proxies_with_equal_disabled_counts() {
+    let mut left = world();
+    let far = Vec2::X * 20.;
+    let a = disk(&mut left, BodyDesc2d::dynamic_at(Vec2::ZERO));
+    let b = disk(&mut left, BodyDesc2d::dynamic_at(far));
+    for id in [a, b] {
+        left.set_body_enabled(id, false).unwrap();
+    }
+    let mut right = left.clone();
+    for (w, id) in [(&mut left, a), (&mut right, b)] {
+        w.set_body_enabled(id, true).unwrap();
+        w.set_body_sleeping(id, true).unwrap();
+    }
+    let mut snapshot = World2dSnapshot::default();
+    right.capture_snapshot(&mut snapshot);
+    left.restore_snapshot(&snapshot).unwrap();
+    let mut overlaps = Vec::new();
+    for (p, expected) in [(Vec2::ZERO, None), (far, Some(b))] {
+        let ray = Ray2d {
+            origin: p - Vec2::X,
+            dir: Vec2::X,
+            max_t: 2.,
+        };
+        let hit = left.cast_ray(ray, CollisionFilter::ALL);
+        assert_eq!(hit.map(|h| h.body_id), expected);
+        left.overlap_point(p, CollisionFilter::ALL, &mut overlaps);
+        assert_eq!(overlaps, hit.map(|h| h.shape_id).as_slice());
+    }
+}
+
+#[test]
+fn exhausted_tick_rejects_all_step_entries_without_mutation() {
+    struct Hooks;
+    impl PhysicsHooks2d for Hooks {}
+    let mut w = world();
+    bullet(&mut w, Vec2::ZERO, Vec2::X);
+    w.step_index = u64::MAX - 1;
+    w.step(DT).unwrap();
+    assert_eq!(w.step_index, u64::MAX);
+    let mut bytes = Vec::new();
+    w.encode_binary_state(&mut bytes).unwrap();
+    w.decode_binary_state(&bytes).unwrap();
+    let before = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    assert_eq!(w.step(DT), Err(PhysicsError::InvalidParameter));
+    assert_eq!(
+        w.step_with_hooks(DT, &InlineScheduler, &Hooks),
+        Err(PhysicsError::InvalidParameter)
+    );
+    assert_eq!(w.begin_step(DT).err(), Some(PhysicsError::InvalidParameter));
+    assert_eq!(w.step_index, u64::MAX);
+    let mut after = Vec::new();
+    w.encode_binary_state(&mut after).unwrap();
+    assert_eq!(after, bytes);
+    assert_eq!(
+        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        before
+    );
+}
+
+#[test]
 fn restoring_awake_over_disabled_republishes_queries_contacts_and_ccd() {
     let mut w = world();
     let body = disk(&mut w, BodyDesc2d::dynamic_at(Vec2::ZERO));
@@ -73,21 +133,119 @@ fn restoring_awake_over_disabled_republishes_queries_contacts_and_ccd() {
     assert!(w.body_transform(c).unwrap().p.x < 0.);
 }
 
-fn slide(w: &mut World2d) -> BodyId {
+fn slide(w: &mut World2d) -> (BodyId, BodyId) {
     let a = bullet(w, Vec2::ZERO, Vec2::splat(240.));
-    disk(
+    let support = disk(
         w,
         BodyDesc2d {
             start_asleep: true,
             ..BodyDesc2d::dynamic_at(Vec2::new(1.2, 1.))
         },
     );
-    a
+    (a, support)
 }
+
+#[test]
+fn earlier_bullet_collision_supersedes_slide_prediction() {
+    let mut w = world();
+    let (a, _) = slide(&mut w);
+    let b = bullet(&mut w, Vec2::new(1., 2.), Vec2::Y * 60.);
+    let c = bullet(&mut w, Vec2::new(-0.24, 2.15), Vec2::X * 240.);
+    w.step(DT).unwrap();
+    assert!(touching(&w, b, c));
+    for id in [b, c] {
+        let t = w.final_solid_time[id.index as usize];
+        assert!((t - 0.27).abs() < 0.002, "{t}");
+    }
+    // At their new stops C is the first obstacle on the slide (y = 2.03).
+    assert!(touching(&w, a, c));
+    assert!(!touching(&w, a, b));
+    assert!((w.body_transform(a).unwrap().p.y - 2.03).abs() < 0.01);
+}
+
+#[test]
+fn compound_recasts_cannot_skip_an_earlier_static_wall() {
+    let mut w = world();
+    slide(&mut w);
+    let b = bullet(&mut w, Vec2::new(1., 2.), Vec2::Y * 60.);
+    for _ in 0..4 {
+        w.attach_shape(
+            b,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.1).unwrap())),
+        )
+        .unwrap();
+    }
+    let c = bullet(&mut w, Vec2::new(-2.6, 2.65), Vec2::X * 240.);
+    // Without the wall the fifth recast must stop C at the current frontier
+    // when B parks, not at the prospective B-C impact near t = 0.85.
+    let mut jammed = w.clone();
+    jammed.step(DT).unwrap();
+    let stop = jammed.final_solid_time[b.index as usize];
+    assert!((stop - 0.6).abs() < 0.002);
+    assert_eq!(jammed.final_solid_time[c.index as usize], stop);
+    assert!((jammed.body_transform(c).unwrap().p.x + 0.2).abs() < 0.001);
+
+    let wall = disk(&mut w, BodyDesc2d::static_at(Vec2::new(-1., 2.65)));
+    w.step(DT).unwrap();
+    assert!(touching(&w, c, wall));
+    assert!((w.final_solid_time[c.index as usize] - 0.35).abs() < 0.002);
+    assert!((w.body_transform(c).unwrap().p.x + 1.2).abs() < 0.001);
+}
+
+#[test]
+fn slide_crosses_sensor_on_parked_support() {
+    let mut w = world();
+    let (a, support) = slide(&mut w);
+    let mut sensor = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.05).unwrap()));
+    sensor.local_transform.p = Vec2::new(-0.2, 1.);
+    sensor.is_sensor = true;
+    sensor.density = 0.;
+    let id = w.attach_shape(support, sensor).unwrap();
+    w.set_body_sleeping(support, true).unwrap();
+    w.step(DT).unwrap();
+    assert_eq!(w.events.sensors.len(), 2);
+    for (event, entered) in w.events.sensors.iter().zip([true, false]) {
+        assert_eq!(
+            (event.sensor_shape, event.visitor_body, event.entered),
+            (id, a, entered)
+        );
+    }
+}
+
+#[test]
+fn slide_recasts_sensors_when_moving_target_parks() {
+    let mut w = world();
+    let (a, _) = slide(&mut w);
+    let target = bullet(&mut w, Vec2::new(0.2, 2.5), Vec2::X * 60.);
+    disk(&mut w, BodyDesc2d::static_at(Vec2::new(0.7, 2.5)));
+    // Target stops at x = 0.5 after the slide starts. Only the first sensor
+    // lies on the slide then. The second would cross it during free flight.
+    let mut attach = |offset| {
+        let mut sensor = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.05).unwrap()));
+        sensor.local_transform.p = Vec2::X * offset;
+        sensor.is_sensor = true;
+        sensor.density = 0.;
+        w.attach_shape(target, sensor).unwrap()
+    };
+    let parked = attach(0.5);
+    attach(0.175);
+    w.step(DT).unwrap();
+    assert!((w.final_solid_time[target.index as usize] - 0.3).abs() < 0.002);
+    let mut passes = w
+        .events
+        .sensors
+        .iter()
+        .filter(|e| e.visitor_body == a)
+        .map(|e| (e.sensor_shape, e.entered));
+    assert_eq!(passes.next(), Some((parked, true)));
+    assert_eq!(passes.next(), Some((parked, false)));
+    assert_eq!(passes.next(), None);
+}
+
 #[test]
 fn third_bullet_hits_circle_stopped_during_slide() {
     let mut w = world();
-    let a = slide(&mut w);
+    let (a, _) = slide(&mut w);
     let b = bullet(&mut w, Vec2::new(1., 2.), Vec2::Y * 60.);
     let c = bullet(&mut w, Vec2::new(-2.6, 2.65), Vec2::X * 240.);
     w.step_default(DT).unwrap();
@@ -105,7 +263,7 @@ fn third_bullet_hits_circle_stopped_during_slide() {
 #[test]
 fn slide_sensor_passes_exclude_discarded_free_and_blocked_travel() {
     let mut w = world();
-    let a = slide(&mut w);
+    let (a, _) = slide(&mut w);
     disk(&mut w, BodyDesc2d::static_at(Vec2::new(1., 3.)));
     let mut sensor = |p| {
         let id = w.create_body(BodyDesc2d::static_at(p)).unwrap();
@@ -347,6 +505,14 @@ fn cancelling_fixture_offset_keeps_world_and_local_query_center() {
         assert_eq!(out, [id]);
         let hit = w.cast_ray_f64(DVec2::ZERO, Vec2::X, 5., f).unwrap();
         assert_eq!((hit.shape_id, hit.t), (id, 2.5));
+        let surface = DVec2::new(3.5, 0.);
+        for projection in [
+            w.project_point(surface, QueryFilter2d::ALL),
+            w.project_point_within(surface, 0.1, QueryFilter2d::ALL),
+        ] {
+            let h = projection.unwrap().unwrap();
+            assert_eq!((h.shape, h.point, h.distance), (id, surface, 0.));
+        }
     };
     verify(&w);
     w.set_origin(DVec2::new(1., 0.)).unwrap();

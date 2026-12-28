@@ -474,7 +474,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         reserve(&mut self.sleep_flags, bodies)?;
         reserve(&mut self.dense, bodies)?;
         reserve(&mut self.wake_queue, bodies)?;
-        reserve(&mut self.sweep_blocked, bodies)?;
+        reserve(&mut self.sweep_segments, bodies)?;
+        reserve(&mut self.slides, bodies)?;
         reserve(&mut self.blocked_slots, bodies)?;
         reserve(&mut self.final_solid_time, bodies)?;
         reserve(&mut self.events.quarantined, bodies)?;

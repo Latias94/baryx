@@ -224,6 +224,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
 
     pub(super) fn step_trial(
         &mut self,
+        tick: u64,
         dt: f32,
         scheduler: &dyn TaskScheduler,
         filter: Option<&dyn PureParallelContactFilter>,
@@ -236,7 +237,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 return Err(e);
             }
             let isolated = core::mem::take(&mut self.trial.isolated);
-            let result = self.advance(dt, scheduler, filter, hooks, &isolated);
+            let result = self.advance(tick, dt, scheduler, filter, hooks, &isolated);
             self.trial.isolated = isolated;
             if result.is_ok() && !self.collect_trial_retries() {
                 self.undo.recording = false;

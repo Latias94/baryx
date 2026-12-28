@@ -4,6 +4,23 @@ use baryx_core::scheduler::InlineScheduler;
 use baryx_geom2d::Circle2d;
 
 #[test]
+fn profile_nanoseconds_preserve_low_bits_and_saturate() {
+    let large = (1_u64 << 54) + 1;
+    let mut profile = StepProfile2d {
+        nanos: [large, 2, 3, 4, 5, 6, 7],
+        ccd_nanos: 1,
+        ..Default::default()
+    };
+    assert_eq!(profile.broadphase_ns(), large);
+    assert_eq!(profile.narrowphase_ns(), 2);
+    assert_eq!(profile.solver_ns(), 5);
+    assert_eq!(profile.republish_ns(), 7);
+    assert_eq!(profile.total_ns(), large + 27);
+    profile.nanos[4] = u64::MAX;
+    assert_eq!(profile.total_ns(), u64::MAX);
+}
+
+#[test]
 fn named_profile_intervals_count_ccd_once() {
     let profile = StepProfile2d {
         nanos: [1000, 2000, 3000, 4000, 5000, 6000, 7000],

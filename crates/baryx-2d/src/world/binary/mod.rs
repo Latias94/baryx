@@ -347,7 +347,8 @@ fn decode_into<Pos: WorldPos2>(
     } else {
         0.0
     };
-    if tick == u64::MAX || f64_world != has_origin || r.remaining() != 0 {
+    // The final representable tick is a valid checkpoint. Only advancing it fails.
+    if f64_world != has_origin || r.remaining() != 0 {
         return Err(PhysicsError::BinaryMalformed);
     }
     if body_count != body_ids.live_count()

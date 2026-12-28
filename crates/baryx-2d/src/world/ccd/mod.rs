@@ -20,15 +20,38 @@ const RECAST_BUDGET: u8 = 4;
 #[derive(Clone, Debug, Default)]
 pub(super) struct RecastScratch {
     counts: Vec<u8>,
-    stopped: Vec<(usize, f32)>,
-    follow_stops: Vec<(usize, f32)>,
+    stopped: Vec<usize>,
+}
+
+// A queued prediction is valid only while both trajectory segments survive.
+// Each new slide has a distinct index, even for two impacts at the same TOI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Segment {
+    Free,
+    Slide(usize),
+    Parked,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Slide {
+    body: usize,
+    start: f32,
+    end: f32,
+    delta: Vec2,
+    free: Vec2,
+    support: u32,
+    depth: u8,
+}
+impl Slide {
+    fn displacement(self, t: f32) -> Vec2 {
+        self.delta * ((t - self.start) / (1. - self.start))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SensorSweepHit {
     pub toi: f32,
-    // A follow-up segment has its own end, independent of the original free sweep.
-    segment_end: Option<f32>,
+    segments: [Segment; 2],
     pub moving_body: u32,
     pub other_body: u32,
     pub sensor_shape: ShapeId,
@@ -50,7 +73,7 @@ pub(super) struct Impact {
     trigger: ShapeId,
     rear: bool,
     material: SolverContact2d,
-    frozen_target: bool,
+    segments: [Segment; 2],
     target_arm: Vec2,
     support_arm: Vec2,
     arm: Vec2,
@@ -65,7 +88,7 @@ impl Ord for Impact {
             .then(self.rear.cmp(&other.rear))
             .then_with(|| cmp_cast_hit_2d(&other.hit, &self.hit))
             .then_with(|| other.trigger.raw().cmp(&self.trigger.raw()))
-            .then(self.frozen_target.cmp(&other.frozen_target))
+            .then(self.segments.cmp(&other.segments))
     }
 }
 impl PartialOrd for Impact {
@@ -79,12 +102,6 @@ impl PartialEq for Impact {
     }
 }
 impl Eq for Impact {}
-struct FollowContext<'a> {
-    filter: &'a dyn PureParallelContactFilter,
-    hooks: Option<&'a dyn PhysicsHooks2d>,
-    sensors: &'a mut Vec<SensorSweepHit>,
-    stopped: &'a mut Vec<(usize, f32)>,
-}
 struct SweepOptions<'a> {
     filter: &'a dyn PureParallelContactFilter,
     hooks: Option<&'a dyn PhysicsHooks2d>,
@@ -147,6 +164,37 @@ fn bounds(b: Aabb2, c: Vec2, d: Vec2, angle: f32) -> Aabb2 {
     Aabb2::new(b.min - r + d.min(Vec2::ZERO), b.max + r + d.max(Vec2::ZERO))
 }
 impl<Pos: WorldPos2> storage::World2d<Pos> {
+    // Solver displacement is the full prediction in free flight, then the
+    // committed prefix at a slide's start or at the final parked pose.
+    fn remaining_motion(&self, i: usize, elapsed: f32) -> Motion {
+        let st = self.motion(i).0;
+        let mut path = Motion {
+            center: self.bodies[i].world_center,
+            rotation: st.delta_rot,
+            delta: Vec2::ZERO,
+            angle: 0.,
+            elapsed,
+            last: None,
+        };
+        match self.sweep_segments[i] {
+            Segment::Free => {
+                path.center += st.delta_pos * elapsed;
+                path.rotation = Rot2::from_radians(st.signed_angle * elapsed);
+                path.delta = st.delta_pos * (1. - elapsed);
+                path.angle = st.signed_angle * (1. - elapsed);
+            }
+            Segment::Slide(id) => {
+                let slide = self.slides[id];
+                let used = slide.displacement(elapsed);
+                path.center += st.delta_pos + used;
+                path.delta = slide.delta - used;
+                path.last = Some(slide.support);
+            }
+            Segment::Parked => path.center += st.delta_pos,
+        }
+        path
+    }
+
     fn motion(&self, index: usize) -> (BodyState2d, f32) {
         let scratch = &self.solver_scratch;
         let enc = scratch.body_to_encoded[index];

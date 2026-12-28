@@ -348,7 +348,7 @@ fn reserved_motion_edits_and_branch_replay_reuse_storage() {
 #[test]
 fn active_snapshot_rings_reuse_joint_rows_and_logged_shape_ranks() {
     crate::measure();
-    for n in 2..=8 {
+    for n in 2..=16 {
         let mut w = World2d::try_with_config(
             Vec2::ZERO,
             SolverConfig {

@@ -526,13 +526,7 @@ impl<Pos: WorldPos2> Drop for WorldStep2d<'_, Pos> {
 
 impl<Pos: WorldPos2> storage::World2d<Pos> {
     fn prepare_pull_step(&mut self, dt: f32) -> Result<(u64, u32), PhysicsError> {
-        if !dt.is_finite() || !self.gravity.is_finite() {
-            return Err(PhysicsError::NonFinite);
-        }
-        if !(1.0e-8..=1.0e3).contains(&dt) {
-            return Err(PhysicsError::InvalidParameter);
-        }
-        self.config.validate()?;
+        let tick = self.validate_step(dt)?;
         let _fp_guard = DeterministicFpGuard::enter();
 
         self.compact_contacts();
@@ -542,7 +536,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             return Err(e);
         }
 
-        let tick = self.step_index + 1;
         let total_substeps = self
             .config
             .substeps

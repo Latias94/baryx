@@ -232,8 +232,8 @@ pub struct World2dCore<Pos: WorldPos2 = Vec2> {
     recasts: ccd::RecastScratch,
     ccd_contacts: Vec<(usize, ContactRecord2d)>,
     wind_shapes: Vec<ShapeId>,
-    sweep_followups: Vec<ccd::Impact>,
-    sweep_blocked: Vec<bool>,
+    slides: Vec<ccd::Slide>,
+    sweep_segments: Vec<ccd::Segment>,
     blocked_slots: Vec<usize>,
     sweep_sensor_hits: Vec<ccd::SensorSweepHit>,
     final_solid_time: Vec<f32>,
@@ -312,6 +312,27 @@ impl StepProfile2d {
         "finalize",
         "republish",
     ];
+
+    /// Broadphase time in nanoseconds.
+    pub fn broadphase_ns(&self) -> u64 {
+        self.nanos[0]
+    }
+    /// Narrowphase time in nanoseconds.
+    pub fn narrowphase_ns(&self) -> u64 {
+        self.nanos[1]
+    }
+    /// Solver time in nanoseconds.
+    pub fn solver_ns(&self) -> u64 {
+        self.nanos[4]
+    }
+    /// Republish time in nanoseconds.
+    pub fn republish_ns(&self) -> u64 {
+        self.nanos[6]
+    }
+    /// Total time across non-overlapping phases, saturating at u64::MAX.
+    pub fn total_ns(&self) -> u64 {
+        self.nanos.iter().copied().fold(0, u64::saturating_add)
+    }
 
     /// Broadphase phase time in microseconds.
     pub fn broadphase_us(&self) -> f64 {
@@ -428,8 +449,8 @@ impl<Pos: WorldPos2> Clone for World2dCore<Pos> {
             ccd_contacts: Vec::new(),
             recasts: self.recasts.clone(),
             wind_shapes: self.wind_shapes.clone(),
-            sweep_followups: self.sweep_followups.clone(),
-            sweep_blocked: self.sweep_blocked.clone(),
+            slides: self.slides.clone(),
+            sweep_segments: self.sweep_segments.clone(),
             blocked_slots: self.blocked_slots.clone(),
             sweep_sensor_hits: self.sweep_sensor_hits.clone(),
             final_solid_time: self.final_solid_time.clone(),
@@ -536,8 +557,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             ccd_contacts: Vec::new(),
             recasts: Default::default(),
             wind_shapes: Vec::new(),
-            sweep_followups: Vec::new(),
-            sweep_blocked: Vec::new(),
+            slides: Vec::new(),
+            sweep_segments: Vec::new(),
             blocked_slots: Vec::new(),
             sweep_sensor_hits: Vec::new(),
             final_solid_time: Vec::new(),
