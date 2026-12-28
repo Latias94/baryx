@@ -11,7 +11,7 @@
 | Module / Type | Responsibilities |
 | --- | --- |
 | `scheduler` | Pluggable `TaskScheduler` (`InlineScheduler`, `ScopedThreadScheduler`) and pull-model `StepSession` |
-| `disjoint` | Miri-audited `DisjointBodyStates`, `DisjointVerifier`, and single-owner `ResidentThreadPool` / `GangWorker` |
+| `disjoint` | Miri-audited `DisjointBodyStates`, `DisjointVerifier`, and single-owner `ResidentThreadPool` / `SolverGang` |
 | `graph`, `island`, `pair_table` | Deterministic 32-color ground-last constraint graph, island partitioning, and contact pair tables |
 | `solver_sets`, `material` | Three-tier `SolverSets`, `SolverConfig`, and `CoefficientCombineRule` |
 | `rollback`, `reconcile` | Pre-allocated `RollbackRing`, `DigestMode`, `ReconcilePolicy`, `ReconcileOutcome`, and `BodyChangeFlags` |

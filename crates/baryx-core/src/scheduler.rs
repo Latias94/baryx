@@ -665,7 +665,7 @@ mod tests {
     #[cfg(feature = "std")]
     #[test]
     fn recursive_resident_solver_never_waits_on_outer_workers() {
-        use crate::disjoint::{GangSlices, run_solver_gang};
+        use crate::disjoint::run_solver_gang;
         let pool = ResidentThreadPool::new(2);
         for kind in [TaskKind::NarrowPhaseCollide, TaskKind::SolverGang] {
             pool.scope_workers(kind, 2, &|i| {
@@ -673,19 +673,9 @@ mod tests {
                     return;
                 }
                 let mut states = [0u32; 4];
-                run_solver_gang(
-                    GangSlices {
-                        states: &mut states,
-                        read: &mut [0; 5],
-                        budgets: &mut [(); 4],
-                        s0: &mut [(); 0],
-                        s1: &mut [(); 0],
-                        s2: &mut [(); 0],
-                        extra: &mut (),
-                    },
-                    &pool,
-                    |gang| gang.for_each_dense_tri(1, |_, s, _, _| s.fill(1)),
-                )
+                run_solver_gang(&pool, |gang| {
+                    gang.for_each_dense(&mut states, 1, |_, s| s.fill(1))
+                })
                 .unwrap();
                 assert_eq!(states, [1; 4]);
             });

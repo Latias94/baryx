@@ -119,9 +119,6 @@ pub use baryx_core::RollbackParticipant;
 pub use baryx_foundation as foundation;
 pub use baryx_geom3d as geom;
 
-pub use baryx_core::dim::Dim3f32;
-#[cfg(feature = "f64-world")]
-pub use baryx_core::dim::Dim3f64;
 pub use baryx_core::graph::SolverOwner;
 pub use baryx_core::rollback::DigestMode;
 pub use baryx_core::{

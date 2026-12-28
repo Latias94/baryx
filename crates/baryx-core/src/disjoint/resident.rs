@@ -166,7 +166,7 @@ impl TaskScheduler for GangShared<'_> {
         self.workers
     }
     fn scope_workers(&self, _: TaskKind, count: usize, f: &Callback<'_>) {
-        if count == 0 || self.aborted.load(Ordering::Acquire) {
+        if count == 0 {
             return;
         }
         let participants = count.min(self.workers);
@@ -175,6 +175,13 @@ impl TaskScheduler for GangShared<'_> {
                 f(index);
             }
         };
+        if participants == 1 {
+            run(0);
+            return;
+        }
+        if self.aborted.load(Ordering::Acquire) {
+            return;
+        }
         let stage = Stage(&run);
         let ptr = core::ptr::from_ref(&stage).cast_mut().cast();
         // Reserve the single publication slot before changing the join count.
@@ -462,6 +469,9 @@ mod tests {
                 for count in [2, 0, 1, 3, 2, 6, 2] {
                     let calls = [const { AtomicUsize::new(0) }; 6];
                     gang.scope_workers(TaskKind::SolverGang, count, &|i| {
+                        if count == 1 {
+                            assert_eq!(pool.shared.gang_remaining.value.load(Ordering::Relaxed), 0);
+                        }
                         calls[i].fetch_add(1, Ordering::Relaxed);
                     });
                     for (i, n) in calls.iter().enumerate() {

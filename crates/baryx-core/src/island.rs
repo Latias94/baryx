@@ -1,6 +1,6 @@
 //! Flat POD persistent `IslandGraph` for deterministic island sleeping/waking (ADR-0007).
 //!
-//! Uses flat `u32` arrays with zero nested heap pointers so Two-Tier CoW rollback snapshots copy
+//! Uses flat records with zero nested heap pointers so Two-Tier CoW rollback snapshots copy
 //! the entire island topology in-place with zero steady-state allocations.
 
 use alloc::vec::Vec;
@@ -236,9 +236,40 @@ mod tests {
             graph.try_add_body(u32::MAX - 1, true),
             Err(PhysicsError::CapacityExceeded)
         );
-        assert_eq!(graph.body_island.len(), 1);
+        assert_eq!(graph.bodies.len(), 1);
         assert_eq!(graph.free_head, Some(0));
         assert_eq!(graph.try_add_body(1, true), Ok(0));
+    }
+
+    #[test]
+    fn rollback_preserves_retired_chains_when_union_root_differs_from_canonical_id() {
+        let mut graph = PersistentIslandGraph::new();
+        for (id, body) in [9, 7, 4, 12, 3, 8, 1].into_iter().enumerate() {
+            assert_eq!(graph.try_add_body(body, false), Ok(id as u32));
+        }
+        assert_eq!(graph.link_bodies(7, 9), Some(0));
+        assert_eq!(graph.link_bodies(3, 4), Some(2));
+        assert_eq!(graph.link_bodies(3, 12), Some(2));
+        assert!(graph.remove_body(9));
+        assert!(graph.remove_body(4));
+        assert!(graph.remove_body(3));
+        assert_eq!(graph.link_bodies(7, 12), Some(0));
+        graph.mark_edge_removed(5);
+        assert!(graph.remove_body(1));
+        let mut snapshot = PersistentIslandGraph::new();
+        graph.copy_into(&mut snapshot);
+        for g in [&mut graph, &mut snapshot] {
+            let mut order = Vec::new();
+            g.visit_bodies(0, |b| order.push(b));
+            assert_eq!(order, [7, 12]);
+            assert_eq!(g.split_one_island([(7, 12), (8, 12)]), Some(0));
+            assert_eq!(g.island_of(12), Some(1));
+            assert_eq!(g.next_split(), Some(5));
+            for (body, id) in [(9, 4), (4, 2), (3, 0), (1, 6)] {
+                assert_eq!(g.try_add_body(body, true), Ok(id));
+            }
+            assert_eq!(g.island_count(), 6);
+        }
     }
 
     #[test]
@@ -304,36 +335,92 @@ mod tests {
     }
 }
 
+// The union root owns weight and canonical. The canonical node owns the
+// live component and dirty queue links, even when its body has retired.
+#[repr(align(64))]
+#[derive(Clone, Copy, Debug)]
+struct IslandNode {
+    parent: u32,
+    weight: u32,
+    canonical: u32,
+    head: u32,
+    tail: u32,
+    body_count: u32,
+    awake: bool,
+    sleep_time: f32,
+    extra_substeps: u32,
+    extra_iterations: u32,
+    constraint_remove_count: u32,
+    dirty_prev: u32,
+    dirty_next: u32,
+    retired_head: u32,
+    retired_tail: u32,
+    next_free: u32,
+}
+
+impl IslandNode {
+    fn singleton(
+        id: u32,
+        body: u32,
+        awake: bool,
+        sleep_time: f32,
+        extra_substeps: u32,
+        extra_iterations: u32,
+    ) -> Self {
+        Self {
+            parent: id,
+            weight: 1,
+            canonical: id,
+            head: body,
+            tail: body,
+            body_count: 1,
+            awake,
+            sleep_time,
+            extra_substeps,
+            extra_iterations,
+            constraint_remove_count: 0,
+            dirty_prev: NULL_INDEX,
+            dirty_next: NULL_INDEX,
+            retired_head: NULL_INDEX,
+            retired_tail: NULL_INDEX,
+            next_free: NULL_INDEX,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct BodyIslandLink {
+    node: u32,
+    prev: u32,
+    next: u32,
+    splitting: bool,
+}
+
+const _: () = assert!(core::mem::size_of::<IslandNode>() == 64);
+const _: () = assert!(core::mem::size_of::<BodyIslandLink>() == 16);
+
+impl BodyIslandLink {
+    const EMPTY: Self = Self {
+        node: NULL_INDEX,
+        prev: NULL_INDEX,
+        next: NULL_INDEX,
+        splitting: false,
+    };
+}
+
 /// Persistent intrusive components. Each body has a stable union node until removed.
 /// List splicing is constant time. Union by size bounds lookup to at most 31 parent hops,
 /// while the smaller canonical ID wins independently of tree shape.
 #[derive(Clone, Debug, Default)]
 pub struct PersistentIslandGraph {
-    island_head: Vec<u32>,
-    island_tail: Vec<u32>,
-    island_body_count: Vec<u32>,
-    island_awake: Vec<bool>,
-    island_sleep_time: Vec<f32>,
-    island_constraint_remove_count: Vec<u32>,
-    island_extra_substeps: Vec<u32>,
-    island_extra_iterations: Vec<u32>,
-    body_island: Vec<u32>,
-    body_prev: Vec<u32>,
-    body_next: Vec<u32>,
-    parent: Vec<u32>,
-    weight: Vec<u32>,
-    canonical: Vec<u32>,
-    free_head: Option<u32>,
-    retired_head: Vec<u32>,
-    retired_tail: Vec<u32>,
-    next_free: Vec<u32>,
-    splitting: Vec<bool>,
+    nodes: Vec<IslandNode>,
+    bodies: Vec<BodyIslandLink>,
     members: Vec<u32>,
+    free_head: Option<u32>,
     // Intrusive FIFO coalesces removals without starving an older dirty island.
     dirty_head: Option<u32>,
     dirty_tail: Option<u32>,
-    dirty_prev: Vec<u32>,
-    dirty_next: Vec<u32>,
 }
 
 impl PersistentIslandGraph {
@@ -352,133 +439,75 @@ impl PersistentIslandGraph {
         }
         let len = dense_len(body)?;
         if self.free_head.is_none() {
-            let nodes = self.parent.len() + 1;
+            let nodes = self.nodes.len() + 1;
             check_dense_len(nodes)?;
-            for slots in [
-                &mut self.dirty_prev,
-                &mut self.dirty_next,
-                &mut self.retired_head,
-                &mut self.retired_tail,
-                &mut self.next_free,
-                &mut self.parent,
-                &mut self.weight,
-                &mut self.canonical,
-                &mut self.island_head,
-                &mut self.island_tail,
-                &mut self.island_body_count,
-                &mut self.island_constraint_remove_count,
-                &mut self.island_extra_substeps,
-                &mut self.island_extra_iterations,
-            ] {
-                reserve_to(slots, nodes)?;
-            }
-            reserve_to(&mut self.island_awake, nodes)?;
-            reserve_to(&mut self.island_sleep_time, nodes)?;
+            reserve_to(&mut self.nodes, nodes)?;
         }
-        let b = body as usize;
-        if b >= self.body_island.len() {
-            reserve_to(&mut self.body_island, len)?;
-            reserve_to(&mut self.body_prev, len)?;
-            reserve_to(&mut self.body_next, len)?;
-            reserve_to(&mut self.splitting, len)?;
-            self.body_island.resize(len, NULL_INDEX);
-            self.body_prev.resize(len, NULL_INDEX);
-            self.body_next.resize(len, NULL_INDEX);
-            self.splitting.resize(len, false);
+        if len > self.bodies.len() {
+            reserve_to(&mut self.bodies, len)?;
+            self.bodies.resize(len, BodyIslandLink::EMPTY);
         }
-        let id = if let Some(id) = self.free_head {
-            let next = self.next_free[id as usize];
+        let id = self.free_head.unwrap_or(self.nodes.len() as u32);
+        let singleton = IslandNode::singleton(id, body, awake, 0.0, 0, 0);
+        if let Some(slot) = self.nodes.get_mut(id as usize) {
+            let next = slot.next_free;
             self.free_head = (next != NULL_INDEX).then_some(next);
-            id
+            *slot = singleton;
         } else {
-            let id = self.parent.len() as u32;
-            self.dirty_prev.push(NULL_INDEX);
-            self.dirty_next.push(NULL_INDEX);
-            self.retired_head.push(NULL_INDEX);
-            self.retired_tail.push(NULL_INDEX);
-            self.next_free.push(NULL_INDEX);
-            self.parent.push(id);
-            self.weight.push(1);
-            self.canonical.push(id);
-            self.island_head.push(NULL_INDEX);
-            self.island_tail.push(NULL_INDEX);
-            self.island_body_count.push(0);
-            self.island_awake.push(false);
-            self.island_sleep_time.push(0.0);
-            self.island_constraint_remove_count.push(0);
-            self.island_extra_substeps.push(0);
-            self.island_extra_iterations.push(0);
-            id
+            self.nodes.push(singleton);
+        }
+        self.bodies[body as usize] = BodyIslandLink {
+            node: id,
+            ..BodyIslandLink::EMPTY
         };
-        self.body_island[b] = id;
-        self.singleton(body, awake, 0.0, 0, 0);
         Ok(id)
     }
-    fn singleton(&mut self, body: u32, awake: bool, sleep: f32, steps: u32, iterations: u32) {
-        let b = body as usize;
-        let id = self.body_island[b];
-        let i = id as usize;
-        self.parent[i] = id;
-        self.weight[i] = 1;
-        self.canonical[i] = id;
-        self.body_prev[b] = NULL_INDEX;
-        self.body_next[b] = NULL_INDEX;
-        self.island_head[i] = body;
-        self.island_tail[i] = body;
-        self.island_body_count[i] = 1;
-        self.island_awake[i] = awake;
-        self.island_sleep_time[i] = sleep;
-        self.island_constraint_remove_count[i] = 0;
-        self.island_extra_substeps[i] = steps;
-        self.island_extra_iterations[i] = iterations;
-    }
     fn leader(&self, mut id: u32) -> u32 {
-        while self.parent[id as usize] != id {
-            id = self.parent[id as usize];
+        while self.nodes[id as usize].parent != id {
+            id = self.nodes[id as usize].parent;
         }
         id
     }
     fn root(&self, body: u32) -> Option<u32> {
-        let &id = self.body_island.get(body as usize)?;
+        let id = self.bodies.get(body as usize)?.node;
         (id != NULL_INDEX).then(|| self.leader(id))
     }
     fn compress(&mut self, body: u32) -> Option<usize> {
         let root = self.root(body)?;
-        let mut node = self.body_island[body as usize];
+        let mut node = self.bodies[body as usize].node;
         while node != root {
-            node = core::mem::replace(&mut self.parent[node as usize], root);
+            node = core::mem::replace(&mut self.nodes[node as usize].parent, root);
         }
         Some(root as usize)
     }
     /// Resolves a body to the canonical live island ID.
     pub fn island_of(&self, body: u32) -> Option<u32> {
-        Some(self.canonical[self.root(body)? as usize])
+        Some(self.nodes[self.root(body)? as usize].canonical)
     }
     /// Number of live bodies in a canonical island.
     pub fn body_count(&self, id: u32) -> u32 {
-        self.island_body_count
+        self.nodes
             .get(id as usize)
-            .copied()
-            .unwrap_or(0)
+            .map_or(0, |node| node.body_count)
     }
     /// Number of live canonical islands currently tracked.
     pub fn island_count(&self) -> usize {
-        self.island_body_count.iter().filter(|&&c| c > 0).count()
+        self.nodes.iter().filter(|node| node.body_count > 0).count()
     }
     /// Counts live canonical islands that contain at least one body matching `predicate`.
     pub fn count_islands_matching(&self, mut predicate: impl FnMut(u32) -> bool) -> usize {
         let mut count = 0usize;
-        for (id, &body_count) in self.island_body_count.iter().enumerate() {
-            if body_count == 0 {
+        for node in &self.nodes {
+            if node.body_count == 0 {
                 continue;
             }
-            let mut body = self.island_head[id];
+            let mut body = node.head;
             while body != NULL_INDEX {
                 if predicate(body) {
                     count += 1;
                     break;
                 }
-                body = self.body_next[body as usize];
+                body = self.bodies[body as usize].next;
             }
         }
         count
@@ -488,10 +517,10 @@ impl PersistentIslandGraph {
         if self.body_count(id) == 0 {
             return;
         }
-        let mut body = self.island_head[id as usize];
+        let mut body = self.nodes[id as usize].head;
         while body != NULL_INDEX {
             visit(body);
-            body = self.body_next[body as usize];
+            body = self.bodies[body as usize].next;
         }
     }
     /// Updates the island rest state and per-component solver budget.
@@ -506,71 +535,68 @@ impl PersistentIslandGraph {
         if self.body_count(id) == 0 || !sleep.is_finite() || sleep < 0.0 {
             return false;
         }
-        let i = id as usize;
-        self.island_awake[i] = awake;
-        self.island_sleep_time[i] = sleep;
-        self.island_extra_substeps[i] = steps;
-        self.island_extra_iterations[i] = iterations;
+        let node = &mut self.nodes[id as usize];
+        node.awake = awake;
+        node.sleep_time = sleep;
+        node.extra_substeps = steps;
+        node.extra_iterations = iterations;
         true
     }
     /// Returns awake state, rest time, extra substeps and extra iterations.
     pub fn state(&self, id: u32) -> Option<(bool, f32, u32, u32)> {
-        let i = id as usize;
-        (self.body_count(id) > 0).then(|| {
-            (
-                self.island_awake[i],
-                self.island_sleep_time[i],
-                self.island_extra_substeps[i],
-                self.island_extra_iterations[i],
-            )
-        })
+        let node = self.nodes.get(id as usize)?;
+        (node.body_count > 0).then_some((
+            node.awake,
+            node.sleep_time,
+            node.extra_substeps,
+            node.extra_iterations,
+        ))
     }
     /// Splices two lists without traversing either component.
     pub fn link_bodies(&mut self, a: u32, b: u32) -> Option<u32> {
         let mut x = self.compress(a)?;
         let mut y = self.compress(b)?;
         if x == y {
-            return Some(self.canonical[x]);
+            return Some(self.nodes[x].canonical);
         }
-        let i = self.canonical[x].min(self.canonical[y]) as usize;
-        let j = self.canonical[x].max(self.canonical[y]) as usize;
-        if self.weight[x] < self.weight[y] {
+        let i = self.nodes[x].canonical.min(self.nodes[y].canonical) as usize;
+        let j = self.nodes[x].canonical.max(self.nodes[y].canonical) as usize;
+        if self.nodes[x].weight < self.nodes[y].weight {
             core::mem::swap(&mut x, &mut y);
         }
-        self.parent[y] = x as u32;
-        self.weight[x] += self.weight[y];
-        self.canonical[x] = i as u32;
-        let tail = self.island_tail[i];
-        let head = self.island_head[j];
-        self.body_next[tail as usize] = head;
-        self.body_prev[head as usize] = tail;
-        self.island_tail[i] = self.island_tail[j];
-        self.island_body_count[i] += self.island_body_count[j];
-        self.island_body_count[j] = 0;
-        self.island_awake[i] = self.island_awake[i] || self.island_awake[j];
-        self.island_sleep_time[i] =
-            baryx_foundation::math::min_f32(self.island_sleep_time[i], self.island_sleep_time[j]);
-        self.island_extra_substeps[i] =
-            self.island_extra_substeps[i].max(self.island_extra_substeps[j]);
-        self.island_extra_iterations[i] =
-            self.island_extra_iterations[i].max(self.island_extra_iterations[j]);
-        if self.retired_head[j] != NULL_INDEX {
-            if self.retired_head[i] == NULL_INDEX {
-                self.retired_tail[i] = self.retired_tail[j];
+        self.nodes[y].parent = x as u32;
+        self.nodes[x].weight += self.nodes[y].weight;
+        self.nodes[x].canonical = i as u32;
+        // Distinct components have distinct canonical IDs, ordered i < j.
+        let (lower, upper) = self.nodes.split_at_mut(j);
+        let (keep, merged) = (&mut lower[i], &mut upper[0]);
+        self.bodies[keep.tail as usize].next = merged.head;
+        self.bodies[merged.head as usize].prev = keep.tail;
+        keep.tail = merged.tail;
+        keep.body_count += core::mem::take(&mut merged.body_count);
+        keep.awake |= merged.awake;
+        keep.sleep_time = baryx_foundation::math::min_f32(keep.sleep_time, merged.sleep_time);
+        keep.extra_substeps = keep.extra_substeps.max(merged.extra_substeps);
+        keep.extra_iterations = keep.extra_iterations.max(merged.extra_iterations);
+        let removed = merged.constraint_remove_count;
+        if merged.retired_head != NULL_INDEX {
+            let tail = merged.retired_tail as usize;
+            let next = keep.retired_head;
+            if next == NULL_INDEX {
+                keep.retired_tail = merged.retired_tail;
             }
-            self.next_free[self.retired_tail[j] as usize] = self.retired_head[i];
-            self.retired_head[i] = self.retired_head[j];
-            self.retired_head[j] = NULL_INDEX;
+            keep.retired_head = core::mem::replace(&mut merged.retired_head, NULL_INDEX);
+            self.nodes[tail].next_free = next;
         }
-        let removed = self.island_constraint_remove_count[j];
         if removed != 0 {
             self.dequeue(j);
-            if self.island_constraint_remove_count[i] == 0 {
+            if self.nodes[i].constraint_remove_count == 0 {
                 self.enqueue(i);
             }
-            self.island_constraint_remove_count[i] =
-                self.island_constraint_remove_count[i].saturating_add(removed);
-            self.island_constraint_remove_count[j] = 0;
+            self.nodes[i].constraint_remove_count = self.nodes[i]
+                .constraint_remove_count
+                .saturating_add(removed);
+            self.nodes[j].constraint_remove_count = 0;
         }
         Some(i as u32)
     }
@@ -579,30 +605,29 @@ impl PersistentIslandGraph {
         let Some(root) = self.compress(body) else {
             return false;
         };
-        let id = self.canonical[root];
+        let id = self.nodes[root].canonical;
         let i = id as usize;
-        let b = body as usize;
-        let prev = self.body_prev[b];
-        let next = self.body_next[b];
+        let BodyIslandLink {
+            prev, next, node, ..
+        } = core::mem::replace(&mut self.bodies[body as usize], BodyIslandLink::EMPTY);
         if prev == NULL_INDEX {
-            self.island_head[i] = next;
+            self.nodes[i].head = next;
         } else {
-            self.body_next[prev as usize] = next;
+            self.bodies[prev as usize].next = next;
         }
         if next == NULL_INDEX {
-            self.island_tail[i] = prev;
+            self.nodes[i].tail = prev;
         } else {
-            self.body_prev[next as usize] = prev;
+            self.bodies[next as usize].prev = prev;
         }
-        self.island_body_count[i] -= 1;
-        let node = core::mem::replace(&mut self.body_island[b], NULL_INDEX);
-        self.next_free[node as usize] = self.retired_head[i];
-        if self.retired_head[i] == NULL_INDEX {
-            self.retired_tail[i] = node;
+        self.nodes[i].body_count -= 1;
+        self.nodes[node as usize].next_free = self.nodes[i].retired_head;
+        if self.nodes[i].retired_head == NULL_INDEX {
+            self.nodes[i].retired_tail = node;
         }
-        self.retired_head[i] = node;
-        if self.island_body_count[i] == 0 {
-            if self.island_constraint_remove_count[i] != 0 {
+        self.nodes[i].retired_head = node;
+        if self.nodes[i].body_count == 0 {
+            if self.nodes[i].constraint_remove_count != 0 {
                 self.dequeue(i);
             }
             self.clear_component(i);
@@ -614,44 +639,46 @@ impl PersistentIslandGraph {
 
     // The canonical node may itself be retired and never become a singleton again.
     fn clear_component(&mut self, i: usize) {
-        self.island_body_count[i] = 0;
-        self.island_head[i] = NULL_INDEX;
-        self.island_tail[i] = NULL_INDEX;
-        self.island_awake[i] = false;
-        self.island_sleep_time[i] = 0.0;
-        self.island_extra_substeps[i] = 0;
-        self.island_extra_iterations[i] = 0;
-        self.island_constraint_remove_count[i] = 0;
-        if self.retired_head[i] != NULL_INDEX {
-            self.next_free[self.retired_tail[i] as usize] = self.free_head.unwrap_or(NULL_INDEX);
-            self.free_head = Some(self.retired_head[i]);
-            self.retired_head[i] = NULL_INDEX;
-            self.retired_tail[i] = NULL_INDEX;
+        let node = &mut self.nodes[i];
+        node.body_count = 0;
+        node.head = NULL_INDEX;
+        node.tail = NULL_INDEX;
+        node.awake = false;
+        node.sleep_time = 0.0;
+        node.extra_substeps = 0;
+        node.extra_iterations = 0;
+        node.constraint_remove_count = 0;
+        if node.retired_head != NULL_INDEX {
+            let tail = node.retired_tail as usize;
+            let next = self.free_head.replace(node.retired_head);
+            node.retired_head = NULL_INDEX;
+            node.retired_tail = NULL_INDEX;
+            self.nodes[tail].next_free = next.unwrap_or(NULL_INDEX);
         }
     }
     fn enqueue(&mut self, i: usize) {
         let id = i as u32;
-        self.dirty_prev[i] = self.dirty_tail.unwrap_or(NULL_INDEX);
-        self.dirty_next[i] = NULL_INDEX;
+        self.nodes[i].dirty_prev = self.dirty_tail.unwrap_or(NULL_INDEX);
+        self.nodes[i].dirty_next = NULL_INDEX;
         if let Some(tail) = self.dirty_tail {
-            self.dirty_next[tail as usize] = id;
+            self.nodes[tail as usize].dirty_next = id;
         } else {
             self.dirty_head = Some(id);
         }
         self.dirty_tail = Some(id);
     }
     fn dequeue(&mut self, i: usize) {
-        let prev = self.dirty_prev[i];
-        let next = self.dirty_next[i];
+        let prev = self.nodes[i].dirty_prev;
+        let next = self.nodes[i].dirty_next;
         if prev == NULL_INDEX {
             self.dirty_head = (next != NULL_INDEX).then_some(next);
         } else {
-            self.dirty_next[prev as usize] = next;
+            self.nodes[prev as usize].dirty_next = next;
         }
         if next == NULL_INDEX {
             self.dirty_tail = (prev != NULL_INDEX).then_some(prev);
         } else {
-            self.dirty_prev[next as usize] = prev;
+            self.nodes[next as usize].dirty_prev = prev;
         }
     }
     /// Enqueues the first removal on an island. Further removals coalesce.
@@ -660,11 +687,11 @@ impl PersistentIslandGraph {
             return;
         }
         let i = id as usize;
-        if self.island_constraint_remove_count[i] == 0 {
+        if self.nodes[i].constraint_remove_count == 0 {
             self.enqueue(i);
         }
-        self.island_constraint_remove_count[i] =
-            self.island_constraint_remove_count[i].saturating_add(1);
+        self.nodes[i].constraint_remove_count =
+            self.nodes[i].constraint_remove_count.saturating_add(1);
     }
     /// Next component to split, so callers can collect only its remaining edges.
     pub fn next_split(&self) -> Option<u32> {
@@ -677,56 +704,47 @@ impl PersistentIslandGraph {
         self.dequeue(id as usize);
         let (awake, time, steps, iters) = self.state(id)?;
         let i = id as usize;
-        let mut body = self.island_head[i];
+        let mut body = self.nodes[i].head;
         self.clear_component(i);
         self.members.clear();
         while body != NULL_INDEX {
-            let next = self.body_next[body as usize];
+            let link = &mut self.bodies[body as usize];
+            let node = link.node;
             self.members.push(body);
-            self.splitting[body as usize] = true;
-            self.singleton(body, awake, time, steps, iters);
-            body = next;
+            self.nodes[node as usize] =
+                IslandNode::singleton(node, body, awake, time, steps, iters);
+            body = link.next;
+            *link = BodyIslandLink {
+                node,
+                splitting: true,
+                ..BodyIslandLink::EMPTY
+            };
         }
         for (a, b) in edges {
-            if self.splitting.get(a as usize) == Some(&true)
-                && self.splitting.get(b as usize) == Some(&true)
+            if self
+                .bodies
+                .get(a as usize)
+                .is_some_and(|link| link.splitting)
+                && self
+                    .bodies
+                    .get(b as usize)
+                    .is_some_and(|link| link.splitting)
             {
                 self.link_bodies(a, b);
             }
         }
         for &b in &self.members {
-            self.splitting[b as usize] = false;
+            self.bodies[b as usize].splitting = false;
         }
         Some(id)
     }
     /// Copies persistent topology into existing buffers. Scratch starts empty.
     pub fn copy_into(&self, dst: &mut Self) {
         dst.free_head = self.free_head;
-        dst.island_head.clone_from(&self.island_head);
-        dst.island_tail.clone_from(&self.island_tail);
-        dst.island_body_count.clone_from(&self.island_body_count);
-        dst.island_awake.clone_from(&self.island_awake);
-        dst.island_sleep_time.clone_from(&self.island_sleep_time);
-        dst.island_constraint_remove_count
-            .clone_from(&self.island_constraint_remove_count);
-        dst.island_extra_substeps
-            .clone_from(&self.island_extra_substeps);
-        dst.island_extra_iterations
-            .clone_from(&self.island_extra_iterations);
-        dst.body_island.clone_from(&self.body_island);
-        dst.body_prev.clone_from(&self.body_prev);
-        dst.body_next.clone_from(&self.body_next);
-        dst.parent.clone_from(&self.parent);
-        dst.weight.clone_from(&self.weight);
-        dst.canonical.clone_from(&self.canonical);
-        dst.retired_head.clone_from(&self.retired_head);
-        dst.retired_tail.clone_from(&self.retired_tail);
-        dst.next_free.clone_from(&self.next_free);
-        dst.splitting.clone_from(&self.splitting);
         dst.dirty_head = self.dirty_head;
         dst.dirty_tail = self.dirty_tail;
-        dst.dirty_prev.clone_from(&self.dirty_prev);
-        dst.dirty_next.clone_from(&self.dirty_next);
+        dst.nodes.clone_from(&self.nodes);
+        dst.bodies.clone_from(&self.bodies);
         dst.members.clear();
     }
 }

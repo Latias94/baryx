@@ -28,7 +28,7 @@ pub use color::{
 };
 #[cfg(feature = "std")]
 pub use counting::CountingSystem;
-pub use gang::{GangSlices, GangWorker, run_solver_gang};
+pub use gang::{SolverGang, run_solver_gang};
 
 /// Maximum parallel graph colors in the transposed per-body `u32` mask (`0..30`, plus `31` overflow).
 pub const GRAPH_COLOR_COUNT: usize = 32;

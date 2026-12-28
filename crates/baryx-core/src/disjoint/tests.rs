@@ -346,7 +346,7 @@ fn verified_color_table_caches_and_invalidates_cleanly() {
 fn persistent_solver_gang_is_miri_clean_and_panic_safe() {
     use crate::scheduler::{InlineScheduler, ResidentThreadPool, ScopedThreadScheduler};
     let mut verifier = DisjointVerifier::default();
-    // 8 batches of width 2 = 16 disjoint dynamic bodies in color 0, and 4 batches in color 1.
+    // Eight batches touch 32 dynamic bodies, then two batches touch four of them again.
     let mut pairs0 = Vec::new();
     for b in 0..8u32 {
         let base = b * 4;
@@ -369,31 +369,32 @@ fn persistent_solver_gang_is_miri_clean_and_panic_safe() {
         let mut states = vec![0u32; 32];
         let mut read = vec![0u32; 33];
         let mut budgets = vec![1u32; 32];
-        let mut s0 = vec![10u32; 10];
-        let mut s1 = vec![0u32; 4];
-        let mut s2 = vec![0u32; 2];
+        let mut batches = vec![10u32; 10];
         let mut extra = 0usize;
-        run_solver_gang(
-            GangSlices {
-                states: &mut states,
-                read: &mut read,
-                budgets: &mut budgets,
-                s0: &mut s0,
-                s1: &mut s1,
-                s2: &mut s2,
-                extra: &mut extra,
-            },
-            sched,
-            |gang| {
-                for step in 0..3u32 {
-                    gang.for_each_dense_tri(4, |base, st, bg, mirror| {
+        run_solver_gang(sched, |gang| {
+            for step in 0..3u32 {
+                gang.for_each_dense_triple(
+                    &mut states,
+                    &mut budgets,
+                    &mut read[1..],
+                    4,
+                    |base, st, bg, mirror| {
                         for (i, ((v, b), m)) in st.iter_mut().zip(bg).zip(mirror).enumerate() {
                             *v += *b + step;
                             *m = (base + i) as u32;
                         }
-                    })?;
-                    // Parallel color stage over s0[0..8]
-                    gang.for_each_color_s0(0..8, &p0, 16, 1, 2, |mut slice| {
+                    },
+                )?;
+                // Parallel color stage over batches[0..8]
+                gang.for_each_color(
+                    &mut states,
+                    &read,
+                    &p0,
+                    &mut batches[0..8],
+                    16,
+                    1,
+                    2,
+                    |mut slice| {
                         slice.for_each_batch(|batch, a, b| {
                             for i in 0..2 {
                                 a[i] += *batch;
@@ -401,31 +402,40 @@ fn persistent_solver_gang_is_miri_clean_and_panic_safe() {
                             }
                             *batch += 1;
                         });
-                    })?;
-                    // Two consecutive serial stages coalesce with zero barrier in between.
-                    gang.serial(|st, _, _, _, _, _, ex| {
-                        st[0] += 1;
-                        *ex += 1;
-                        Ok(())
-                    })?;
-                    gang.for_each_color_s0(8..10, &p1, 4, 100, 2, |mut slice| {
+                    },
+                )?;
+                // Serial work can borrow caller-local state directly.
+                gang.serial(|| {
+                    states[0] += 1;
+                    extra += 1;
+                    Ok(())
+                })?;
+                gang.for_each_color(
+                    &mut states,
+                    &read,
+                    &p1,
+                    &mut batches[8..10],
+                    4,
+                    100,
+                    2,
+                    |mut slice| {
                         slice.for_each_batch_b_only_io(|batch, mut b| {
                             b.scatter_all_with(|_, item| *item += 2);
                             *batch += 1;
                         });
-                    })?;
-                    // Dense refresh stage reading budgets & mutating s0
-                    gang.for_each_dense_s0(2, |bg, batches| {
-                        for b in batches {
-                            *b += bg[0];
-                        }
-                    })?;
-                }
-                Ok(())
-            },
-        )
+                    },
+                )?;
+                // Dense refresh stage reading budgets & mutating batches
+                gang.for_each_dense(&mut batches, 2, |_, batches| {
+                    for b in batches {
+                        *b += budgets[0];
+                    }
+                })?;
+            }
+            Ok(())
+        })
         .unwrap();
-        (states, read, s0, extra)
+        (states, read, batches, extra)
     };
 
     let expected = run_with(&InlineScheduler);
@@ -434,34 +444,25 @@ fn persistent_solver_gang_is_miri_clean_and_panic_safe() {
     assert_eq!(run_with(&pool), expected);
 
     // Verify worker panic propagates cleanly without hanging peer workers.
-    let mut states = vec![0u32; 32];
-    let mut read = vec![0u32; 33];
-    let mut budgets = vec![1u32; 32];
-    let mut s0 = vec![0u32; 8];
-    let mut s1 = vec![0u32; 0];
-    let mut s2 = vec![0u32; 0];
-    let mut extra = ();
+    let mut states = [0u32; 32];
+    let mut read = [0u32; 33];
+    let mut budgets = [1u32; 32];
+    let mut batches = [0u32; 8];
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = run_solver_gang(
-            GangSlices {
-                states: &mut states,
-                read: &mut read,
-                budgets: &mut budgets,
-                s0: &mut s0,
-                s1: &mut s1,
-                s2: &mut s2,
-                extra: &mut extra,
-            },
-            &pool,
-            |gang| {
-                gang.for_each_dense_tri(4, |base, _, _, _| {
+        let _ = run_solver_gang(&pool, |gang| {
+            gang.for_each_dense_triple(
+                &mut states,
+                &mut budgets,
+                &mut read[1..],
+                4,
+                |base, _, _, _| {
                     if base == 8 {
                         panic!("synthetic worker panic");
                     }
-                })?;
-                gang.for_each_dense_s0(2, |_, _| {})
-            },
-        );
+                },
+            )?;
+            gang.for_each_dense(&mut batches, 2, |_, _| {})
+        });
     }));
     assert!(panic.is_err());
     // Pool remains reusable after a gang panic.
@@ -469,27 +470,33 @@ fn persistent_solver_gang_is_miri_clean_and_panic_safe() {
 }
 
 #[test]
-fn first_stage_error_survives_an_ignored_result() {
-    let result = run_solver_gang(
-        GangSlices {
-            states: &mut [0u32],
-            read: &mut [0; 2],
-            budgets: &mut [()],
-            s0: &mut [()],
-            s1: &mut [()],
-            s2: &mut [()],
-            extra: &mut (),
-        },
-        &crate::scheduler::InlineScheduler,
-        |gang| {
-            let _ = gang.for_each_dense_s1(0, |_, _| panic!("invalid chunk"));
-            assert_eq!(
-                gang.serial(|_, _, _, _, _, _, _| panic!("after abort")),
-                Err(PhysicsError::InvalidParameter)
+fn mismatched_dense_triples_poison_the_session_before_dispatch() {
+    for (b, c) in [(1, 2), (2, 1)] {
+        let result = run_solver_gang(&crate::scheduler::InlineScheduler, |gang| {
+            let err = gang.for_each_dense_triple(
+                &mut [0u32; 2],
+                &mut [0u16; 2][..b],
+                &mut [false; 2][..c],
+                1,
+                |_, _, _, _| panic!("unequal slices"),
             );
-            Ok(())
-        },
-    );
+            assert_eq!(err, Err(PhysicsError::InvalidHandle));
+            gang.for_each_dense(&mut [0], 1, |_, _| panic!("after abort"))
+        });
+        assert_eq!(result, Err(PhysicsError::InvalidHandle));
+    }
+}
+
+#[test]
+fn first_stage_error_survives_an_ignored_result() {
+    let result = run_solver_gang(&crate::scheduler::InlineScheduler, |gang| {
+        let _ = gang.for_each_dense(&mut [()], 0, |_, _| panic!("invalid chunk"));
+        assert_eq!(
+            gang.serial(|| panic!("after abort")),
+            Err(PhysicsError::InvalidParameter)
+        );
+        Ok(())
+    });
     assert_eq!(result, Err(PhysicsError::InvalidParameter));
 }
 
@@ -497,7 +504,7 @@ fn first_stage_error_survives_an_ignored_result() {
 #[test]
 fn gang_owner_is_thread_local_and_runs_once() {
     use std::{cell::Cell, rc::Rc};
-    type Worker = GangWorker<'static, u32, u32, (), (), (), ()>;
+    type Worker = SolverGang<'static>;
     trait AmbiguousIfSend<A> {
         fn check() {}
     }
@@ -512,30 +519,18 @@ fn gang_owner_is_thread_local_and_runs_once() {
     let _ = <Worker as AmbiguousIfSync<_>>::check;
 
     let pool = crate::scheduler::ResidentThreadPool::new(3);
-    let mut extra = Rc::new(Cell::new(0u32));
+    let extra = Rc::new(Cell::new(0u32));
     let local = extra.clone();
     let caller = std::thread::current().id();
-    run_solver_gang(
-        GangSlices {
-            states: &mut [0u32; 6],
-            read: &mut [0; 7],
-            budgets: &mut [(); 6],
-            s0: &mut [(); 0],
-            s1: &mut [(); 0],
-            s2: &mut [(); 0],
-            extra: &mut extra,
-        },
-        &pool,
-        move |gang| {
-            assert_eq!(caller, std::thread::current().id());
-            drop(local);
-            gang.for_each_dense_tri(1, |_, s, _, _| s.fill(1))?;
-            gang.serial(|s, _, _, _, _, _, e| {
-                e.set(e.get() + s.iter().sum::<u32>());
-                Ok(())
-            })
-        },
-    )
+    run_solver_gang(&pool, move |gang| {
+        assert_eq!(caller, std::thread::current().id());
+        let mut states = [0u32; 6];
+        gang.for_each_dense(&mut states, 1, |_, s| s.fill(1))?;
+        gang.serial(|| {
+            local.set(local.get() + states.iter().sum::<u32>());
+            Ok(())
+        })
+    })
     .unwrap();
     assert_eq!(extra.get(), 6);
 }
@@ -573,42 +568,42 @@ fn gang_panics_join_every_chunk_and_poison_serial() {
                 finished.fetch_add(1, Ordering::Release);
             };
             let result = catch_unwind(AssertUnwindSafe(|| {
-                run_solver_gang(
-                    GangSlices {
-                        states: &mut [0u32; 3],
-                        read: &mut [0; 4],
-                        budgets: &mut [(); 3],
-                        s0: &mut [0u32; 3],
-                        s1: &mut [(); 0],
-                        s2: &mut [(); 0],
-                        extra: &mut (),
-                    },
-                    &pool,
-                    |gang| {
-                        let stage = catch_unwind(AssertUnwindSafe(|| {
-                            if color {
-                                gang.for_each_color_s0(0..3, &proof, 3, 1, 1, |mut view| {
+                run_solver_gang(&pool, |gang| {
+                    let stage = catch_unwind(AssertUnwindSafe(|| {
+                        if color {
+                            gang.for_each_color(
+                                &mut [0u32; 3],
+                                &[0; 4],
+                                &proof,
+                                &mut [0u32; 3],
+                                3,
+                                1,
+                                1,
+                                |mut view| {
                                     view.for_each_batch_b_only_io(|slot, _| work(slot));
-                                })
-                            } else {
-                                gang.for_each_dense_tri(1, |_, s, _, _| work(&mut s[0]))
-                            }
-                        }));
-                        assert_eq!(stage.is_err(), panic_on_owner);
-                        assert!(!matches!(stage, Ok(Ok(()))));
-                        assert_eq!(finished.load(Ordering::Acquire), 2);
-                        assert!(
-                            gang.serial(|_, _, _, _, _, _, _| panic!("entered serial"))
-                                .is_err()
-                        );
-                        assert!(
-                            gang.for_each_dense_s0(1, |_, _| panic!("entered dense"))
-                                .is_err()
-                        );
-                        checked = true;
-                        Ok(())
-                    },
-                )
+                                },
+                            )
+                        } else {
+                            gang.for_each_dense_triple(
+                                &mut [0u32; 3],
+                                &mut [(); 3],
+                                &mut [(); 3],
+                                1,
+                                |_, s, _, _| work(&mut s[0]),
+                            )
+                        }
+                    }));
+                    assert_eq!(stage.is_err(), panic_on_owner);
+                    assert!(!matches!(stage, Ok(Ok(()))));
+                    assert_eq!(finished.load(Ordering::Acquire), 2);
+                    assert!(gang.serial(|| panic!("entered serial")).is_err());
+                    assert!(
+                        gang.for_each_dense(&mut [0u32; 3], 1, |_, _| panic!("entered dense"))
+                            .is_err()
+                    );
+                    checked = true;
+                    Ok(())
+                })
             }));
             assert!(checked);
             assert_eq!(result.is_err(), !panic_on_owner);
@@ -740,37 +735,33 @@ fn batch_io_updates_only_selected_fields_and_preserves_untouched_tail() {
             ],
         ),
     ];
-    let mut read_mut = vec![SplitState::default(); dynamic.len() + 1];
+    let readonly = vec![SplitState::default(); dynamic.len() + 1];
     let proof_b = verifier
-        .verify_into_batch_view(dynamic.len(), read_mut.len(), &pairs_b)
+        .verify_into_batch_view(dynamic.len(), readonly.len(), &pairs_b)
         .unwrap();
-    let mut budgets = vec![(); dynamic.len()];
-    let mut s0 = [1.0f32, 2.0f32];
+    let mut batches = [1.0f32, 2.0f32];
     #[cfg(feature = "std")]
     let sched = crate::scheduler::ResidentThreadPool::new(2);
     #[cfg(not(feature = "std"))]
     let sched = crate::scheduler::InlineScheduler;
-    run_solver_gang(
-        GangSlices {
-            states: &mut dynamic,
-            read: &mut read_mut,
-            budgets: &mut budgets,
-            s0: &mut s0,
-            s1: &mut [(); 0],
-            s2: &mut [(); 0],
-            extra: &mut (),
-        },
-        &sched,
-        |gang| {
-            gang.for_each_color_s0(0..2, &proof_b, 6, 1, 4, |mut slice| {
+    run_solver_gang(&sched, |gang| {
+        gang.for_each_color(
+            &mut dynamic,
+            &readonly,
+            &proof_b,
+            &mut batches,
+            6,
+            1,
+            4,
+            |mut slice| {
                 slice.for_each_batch_b_only_io(|delta, mut b| {
                     let mut v0 = [0.0f32; 4];
                     b.visit(|i, st| v0[i] = st.vel[0]);
                     b.scatter_all_with(|i, st| st.vel[0] = v0[i] + *delta);
                 });
-            })
-        },
-    )
+            },
+        )
+    })
     .unwrap();
     assert_eq!(dynamic[0].vel[0], 11.0);
     assert_eq!(dynamic[2].vel[0], 3.0);

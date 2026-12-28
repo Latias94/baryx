@@ -108,9 +108,6 @@ pub use joint::{
 };
 pub use world::*;
 
-pub use baryx_core::dim::Dim2f32;
-#[cfg(feature = "f64-world")]
-pub use baryx_core::dim::Dim2f64;
 pub use baryx_core::rollback::DigestMode;
 // Keep each import independent so exposing any single record fails its own test.
 #[cfg(doctest)]

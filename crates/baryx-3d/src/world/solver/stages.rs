@@ -196,228 +196,241 @@ impl<P: WorldPos3> Context<'_, P> {
         let j_chunk = pack.joints.mass_chunk(cfg.min_parallel_color_constraints);
         let has_tracks = !self.tracks.offsets.is_empty();
         let last_rot_epoch = ::core::sync::atomic::AtomicU32::new(0);
-        let mut extra = (
-            &mut *self.log,
-            &mut *self.tracks,
-            &mut s.custom,
-            #[cfg(feature = "articulation")]
-            (&mut s.trees, &mut s.passage, &mut *self.events),
-        );
+        let states = &mut awake.states;
+        let budgets = &mut *self.budget;
+        if budgets.len() != states.len() {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        let contacts = &mut pack.contacts.items[..pack.contacts.len];
+        let spherical = &mut pack.spherical.items[..pack.spherical.len];
+        let joints = &mut pack.joints.items[..pack.joints.len];
+        let custom = &mut s.custom;
+        let tracks = &mut *self.tracks;
+        #[cfg(feature = "articulation")]
+        let trees = &mut s.trees;
+        #[cfg(feature = "articulation")]
+        let passage = &mut s.passage;
+        #[cfg(feature = "articulation")]
+        let events = &mut *self.events;
 
-        run_solver_gang(
-            GangSlices {
-                states: &mut awake.states,
-                read,
-                budgets: self.budget,
-                s0: &mut pack.contacts.items[..pack.contacts.len],
-                s1: &mut pack.spherical.items[..pack.spherical.len],
-                s2: &mut pack.joints.items[..pack.joints.len],
-                extra: &mut extra,
-            },
-            self.scheduler,
-            |gang| {
-                macro_rules! custom_pass {
-                    ($step:expr, $pass:expr, $iter:expr, $ground:expr) => {
-                        gang.serial(|states, _, _, _, _, _, (_, _, custom, ..)| {
-                            custom.run(
-                                states,
-                                sims,
-                                tick,
-                                $step,
-                                $iter,
-                                match $pass {
-                                    Pass::Warm => custom::Stage::Warm,
-                                    Pass::Push => custom::Stage::Push,
-                                    Pass::Relax => custom::Stage::Relax,
-                                    Pass::Finish | Pass::Propagate => custom::Stage::Store,
-                                },
-                                cfg.enable_warm_starting,
-                                $ground,
-                            )
-                        })?
-                    };
-                }
-                #[cfg(feature = "articulation")]
-                macro_rules! tree_pass {
-                    ($cursor:expr, $stage:expr, $pass:expr, $iter:expr) => {
-                        if TREES
-                            && !($pass == Pass::Finish
-                                && $iter == 0
-                                && cfg.enable_restitution_propagation)
+        run_solver_gang(self.scheduler, |gang| {
+            macro_rules! custom_pass {
+                ($step:expr, $pass:expr, $iter:expr, $ground:expr) => {
+                    gang.serial(|| {
+                        custom.run(
+                            states,
+                            sims,
+                            tick,
+                            $step,
+                            $iter,
+                            match $pass {
+                                Pass::Warm => custom::Stage::Warm,
+                                Pass::Push => custom::Stage::Push,
+                                Pass::Relax => custom::Stage::Relax,
+                                Pass::Finish | Pass::Propagate => custom::Stage::Store,
+                            },
+                            cfg.enable_warm_starting,
+                            $ground,
+                        )
+                    })?
+                };
+            }
+            #[cfg(feature = "articulation")]
+            macro_rules! tree_pass {
+                ($cursor:expr, $stage:expr, $pass:expr, $iter:expr) => {
+                    if TREES
+                        && !($pass == Pass::Finish
+                            && $iter == 0
+                            && cfg.enable_restitution_propagation)
+                    {
+                        gang.serial(|| {
+                            trees.run_until($cursor, $stage, states, cfg, $pass, $iter, events)
+                        })?;
+                    }
+                };
+            }
+            macro_rules! dispatch_pass {
+                ($pass:ident, $step:expr, $iter:expr) => {{
+                    let run_custom = CUSTOM
+                        && Pass::$pass != Pass::Propagate
+                        && !(Pass::$pass == Pass::Finish && $iter != 0);
+                    let mut dynamic_done = false;
+                    #[cfg(feature = "articulation")]
+                    let mut cursor = 0;
+                    for r in runs {
+                        #[cfg(feature = "articulation")]
+                        tree_pass!(&mut cursor, r.stage, Pass::$pass, $iter);
+                        if run_custom && !dynamic_done && r.stage > DYNAMIC_COLOR_COUNT {
+                            custom_pass!($step, Pass::$pass, $iter, false);
+                            dynamic_done = true;
+                        }
+                        if Pass::$pass == Pass::Warm && !cfg.enable_warm_starting {
+                            continue;
+                        }
+                        if (Pass::$pass == Pass::Finish || Pass::$pass == Pass::Propagate)
+                            && r.kind != Kind::Contact
                         {
-                            gang.serial(|states, _, _, _, _, _, (_, _, _, (trees, _, events))| {
-                                trees.run_until($cursor, $stage, states, cfg, $pass, $iter, events)
+                            continue;
+                        }
+                        let t = stages[r.stage];
+                        let start = t.start + r.offset;
+                        let len = r.end - r.first;
+                        let proof = verified[r.stage]
+                            .as_ref()
+                            .map(|v| v.subview(r.offset..r.offset + len))
+                            .transpose()?;
+                        if let Some(proof) = proof {
+                            let grain = r.grain;
+                            match r.kind {
+                                Kind::Contact => gang.for_each_color(
+                                    states,
+                                    read,
+                                    &proof,
+                                    contacts
+                                        .get_mut(r.first..r.end)
+                                        .ok_or(PhysicsError::InvalidHandle)?,
+                                    r.count,
+                                    cfg.min_parallel_color_constraints,
+                                    grain,
+                                    |view| {
+                                        <Width<W> as LaneDispatch<W>>::contact_slice(
+                                            level,
+                                            view,
+                                            Pass::$pass,
+                                            $step,
+                                            $iter,
+                                            cfg,
+                                            r.all_static_a,
+                                            r.all_isotropic,
+                                        )
+                                    },
+                                )?,
+                                Kind::Spherical => gang.for_each_color(
+                                    states,
+                                    read,
+                                    &proof,
+                                    spherical
+                                        .get_mut(r.first..r.end)
+                                        .ok_or(PhysicsError::InvalidHandle)?,
+                                    r.count,
+                                    cfg.min_parallel_color_constraints,
+                                    grain,
+                                    |view| {
+                                        <Width<W> as LaneDispatch<W>>::spherical_slice(
+                                            level,
+                                            view,
+                                            Pass::$pass,
+                                            $step,
+                                            $iter,
+                                            cfg,
+                                            r.all_static_a,
+                                            r.all_isotropic,
+                                        )
+                                    },
+                                )?,
+                                _ => gang.for_each_color(
+                                    states,
+                                    read,
+                                    &proof,
+                                    joints
+                                        .get_mut(r.first..r.end)
+                                        .ok_or(PhysicsError::InvalidHandle)?,
+                                    r.count,
+                                    cfg.min_parallel_color_constraints,
+                                    grain,
+                                    |view| {
+                                        <Width<W> as LaneDispatch<W>>::joints_slice(
+                                            level,
+                                            view,
+                                            Pass::$pass,
+                                            $step,
+                                            $iter,
+                                            cfg,
+                                            paths,
+                                        )
+                                    },
+                                )?,
+                            }
+                        } else {
+                            let indices = &all_indices[start..start + len];
+                            gang.serial(|| {
+                                let args = OverflowArgs {
+                                    level,
+                                    states,
+                                    read,
+                                    indices,
+                                    pass: Pass::$pass,
+                                    step: $step,
+                                    iter: $iter,
+                                    cfg,
+                                    paths,
+                                };
+                                match r.kind {
+                                    Kind::Contact => {
+                                        <Width<W> as LaneDispatch<W>>::overflow_contacts(
+                                            args,
+                                            &mut contacts[r.first..r.end],
+                                        )
+                                    }
+                                    Kind::Spherical => {
+                                        <Width<W> as LaneDispatch<W>>::overflow_spherical(
+                                            args,
+                                            &mut spherical[r.first..r.end],
+                                        )
+                                    }
+                                    _ => <Width<W> as LaneDispatch<W>>::overflow_joints(
+                                        args,
+                                        &mut joints[r.first..r.end],
+                                    ),
+                                }
                             })?;
                         }
-                    };
-                }
-                macro_rules! dispatch_pass {
-                    ($pass:ident, $step:expr, $iter:expr) => {{
-                        let run_custom = CUSTOM
-                            && Pass::$pass != Pass::Propagate
-                            && !(Pass::$pass == Pass::Finish && $iter != 0);
-                        let mut dynamic_done = false;
-                        #[cfg(feature = "articulation")]
-                        let mut cursor = 0;
-                        for r in runs {
-                            #[cfg(feature = "articulation")]
-                            tree_pass!(&mut cursor, r.stage, Pass::$pass, $iter);
-                            if run_custom && !dynamic_done && r.stage > DYNAMIC_COLOR_COUNT {
-                                custom_pass!($step, Pass::$pass, $iter, false);
-                                dynamic_done = true;
-                            }
-                            if Pass::$pass == Pass::Warm && !cfg.enable_warm_starting {
-                                continue;
-                            }
-                            if (Pass::$pass == Pass::Finish || Pass::$pass == Pass::Propagate)
-                                && r.kind != Kind::Contact
-                            {
-                                continue;
-                            }
-                            let t = stages[r.stage];
-                            let start = t.start + r.offset;
-                            let len = r.end - r.first;
-                            let proof = verified[r.stage]
-                                .as_ref()
-                                .map(|v| v.subview(r.offset..r.offset + len))
-                                .transpose()?;
-                            if let Some(proof) = proof {
-                                let grain = r.grain;
-                                match r.kind {
-                                    Kind::Contact => gang.for_each_color_s0(
-                                        r.first..r.end,
-                                        &proof,
-                                        r.count,
-                                        cfg.min_parallel_color_constraints,
-                                        grain,
-                                        |view| {
-                                            <Width<W> as LaneDispatch<W>>::contact_slice(
-                                                level,
-                                                view,
-                                                Pass::$pass,
-                                                $step,
-                                                $iter,
-                                                cfg,
-                                                r.all_static_a,
-                                                r.all_isotropic,
-                                            )
-                                        },
-                                    )?,
-                                    Kind::Spherical => gang.for_each_color_s1(
-                                        r.first..r.end,
-                                        &proof,
-                                        r.count,
-                                        cfg.min_parallel_color_constraints,
-                                        grain,
-                                        |view| {
-                                            <Width<W> as LaneDispatch<W>>::spherical_slice(
-                                                level,
-                                                view,
-                                                Pass::$pass,
-                                                $step,
-                                                $iter,
-                                                cfg,
-                                                r.all_static_a,
-                                                r.all_isotropic,
-                                            )
-                                        },
-                                    )?,
-                                    _ => gang.for_each_color_s2(
-                                        r.first..r.end,
-                                        &proof,
-                                        r.count,
-                                        cfg.min_parallel_color_constraints,
-                                        grain,
-                                        |view| {
-                                            <Width<W> as LaneDispatch<W>>::joints_slice(
-                                                level,
-                                                view,
-                                                Pass::$pass,
-                                                $step,
-                                                $iter,
-                                                cfg,
-                                                paths,
-                                            )
-                                        },
-                                    )?,
-                                }
-                            } else {
-                                let indices = &all_indices[start..start + len];
-                                gang.serial(|states, read, _, s0, s1, s2, _| {
-                                    let args = OverflowArgs {
-                                        level,
-                                        states,
-                                        read,
-                                        indices,
-                                        pass: Pass::$pass,
-                                        step: $step,
-                                        iter: $iter,
-                                        cfg,
-                                        paths,
-                                    };
-                                    match r.kind {
-                                        Kind::Contact => {
-                                            <Width<W> as LaneDispatch<W>>::overflow_contacts(
-                                                args,
-                                                &mut s0[r.first..r.end],
-                                            )
-                                        }
-                                        Kind::Spherical => {
-                                            <Width<W> as LaneDispatch<W>>::overflow_spherical(
-                                                args,
-                                                &mut s1[r.first..r.end],
-                                            )
-                                        }
-                                        _ => <Width<W> as LaneDispatch<W>>::overflow_joints(
-                                            args,
-                                            &mut s2[r.first..r.end],
-                                        ),
-                                    }
-                                })?;
-                            }
-                        }
-                        #[cfg(feature = "articulation")]
-                        tree_pass!(&mut cursor, usize::MAX, Pass::$pass, $iter);
-                        if run_custom {
-                            if !dynamic_done {
-                                custom_pass!($step, Pass::$pass, $iter, false);
-                            }
-                            custom_pass!($step, Pass::$pass, $iter, true);
-                        }
-                    }};
-                }
-
-                for step in 0..steps {
-                    #[cfg(feature = "articulation")]
-                    let mut tree_bounce = false;
-                    #[cfg(feature = "articulation")]
-                    if TREES {
-                        gang.serial(
-                            |states, _, budgets, _, _, _, (_, _, _, (trees, passage, events))| {
-                                if step != 0 {
-                                    trees.refresh_link_passage(&rigid, states, passage)?;
-                                    trees.tree_rows_with_bvh(
-                                        &rigid,
-                                        states,
-                                        passage,
-                                        self.layers,
-                                        self.policy,
-                                        false,
-                                    )?;
-                                }
-                                trees.prepare_trees(
-                                    step, self.graph, &rigid, states, budgets, gravity, events,
-                                )?;
-                                tree_bounce = trees.has_bounce();
-                                Ok(())
-                            },
-                        )?;
                     }
                     #[cfg(feature = "articulation")]
-                    let any_propagation = any_bounce || tree_bounce;
-                    #[cfg(not(feature = "articulation"))]
-                    let any_propagation = any_bounce;
-                    gang.for_each_dense_tri(128, |base, states, budgets, mirror| {
+                    tree_pass!(&mut cursor, usize::MAX, Pass::$pass, $iter);
+                    if run_custom {
+                        if !dynamic_done {
+                            custom_pass!($step, Pass::$pass, $iter, false);
+                        }
+                        custom_pass!($step, Pass::$pass, $iter, true);
+                    }
+                }};
+            }
+
+            for step in 0..steps {
+                #[cfg(feature = "articulation")]
+                let mut tree_bounce = false;
+                #[cfg(feature = "articulation")]
+                if TREES {
+                    gang.serial(|| {
+                        if step != 0 {
+                            trees.refresh_link_passage(&rigid, states, passage)?;
+                            trees.tree_rows_with_bvh(
+                                &rigid,
+                                states,
+                                passage,
+                                self.layers,
+                                self.policy,
+                                false,
+                            )?;
+                        }
+                        trees.prepare_trees(
+                            step, self.graph, &rigid, states, budgets, gravity, events,
+                        )?;
+                        tree_bounce = trees.has_bounce();
+                        Ok(())
+                    })?;
+                }
+                #[cfg(feature = "articulation")]
+                let any_propagation = any_bounce || tree_bounce;
+                #[cfg(not(feature = "articulation"))]
+                let any_propagation = any_bounce;
+                gang.for_each_dense_triple(
+                    states,
+                    budgets,
+                    &mut read[1..],
+                    128,
+                    |base, states, budgets, mirror| {
                         for (i, ((v, r), out)) in
                             states.iter_mut().zip(budgets).zip(mirror).enumerate()
                         {
@@ -433,31 +446,42 @@ impl<P: WorldPos3> Context<'_, P> {
                                 }
                             }
                         }
-                    })?;
-                    if cfg.enable_restitution_propagation
-                        && any_propagation
-                        && cfg.restitution_iterations > 0
-                    {
-                        for i in 0..cfg.restitution_iterations {
-                            dispatch_pass!(Propagate, step, i);
-                        }
+                    },
+                )?;
+                if cfg.enable_restitution_propagation
+                    && any_propagation
+                    && cfg.restitution_iterations > 0
+                {
+                    for i in 0..cfg.restitution_iterations {
+                        dispatch_pass!(Propagate, step, i);
                     }
-                    if cfg.enable_warm_starting || CUSTOM || TREES {
-                        dispatch_pass!(Warm, step, 0);
+                }
+                if cfg.enable_warm_starting || CUSTOM || TREES {
+                    dispatch_pass!(Warm, step, 0);
+                }
+                if step == 0 {
+                    gang.for_each_dense(states, 256, |_, states| sanitize(states))?;
+                    if cfg.enable_determinism_log {
+                        gang.serial(|| {
+                            log_rigid_state(
+                                self.log,
+                                epoch,
+                                DeterminismStage::PostWarmStart,
+                                states,
+                            )
+                        })?;
                     }
-                    if step == 0 {
-                        gang.for_each_dense_tri(256, |_, states, _, _| sanitize(states))?;
-                        if cfg.enable_determinism_log {
-                            gang.serial(|states, _, _, _, _, _, (log, ..)| {
-                                log_rigid_state(log, epoch, DeterminismStage::PostWarmStart, states)
-                            })?;
-                        }
-                    }
-                    for i in 0..iters {
-                        dispatch_pass!(Push, step, i);
-                    }
-                    let rot_epoch = step + 1;
-                    gang.for_each_dense_tri(128, |base, states, budgets, mirror| {
+                }
+                for i in 0..iters {
+                    dispatch_pass!(Push, step, i);
+                }
+                let rot_epoch = step + 1;
+                gang.for_each_dense_triple(
+                    states,
+                    budgets,
+                    &mut read[1..],
+                    128,
+                    |base, states, budgets, mirror| {
                         let mut local_rotated = false;
                         for (i, ((v, r), out)) in
                             states.iter_mut().zip(budgets).zip(mirror).enumerate()
@@ -480,83 +504,81 @@ impl<P: WorldPos3> Context<'_, P> {
                             last_rot_epoch
                                 .store(rot_epoch, ::core::sync::atomic::Ordering::Relaxed);
                         }
+                    },
+                )?;
+                if has_anisotropic
+                    && last_rot_epoch.load(::core::sync::atomic::Ordering::Relaxed) == rot_epoch
+                {
+                    gang.for_each_dense(contacts, c_chunk, |_, batches| {
+                        <Width<W> as LaneDispatch<W>>::refresh_contacts(
+                            level, budgets, batches, rot_epoch,
+                        );
                     })?;
-                    if has_anisotropic
-                        && last_rot_epoch.load(::core::sync::atomic::Ordering::Relaxed) == rot_epoch
-                    {
-                        gang.for_each_dense_s0(c_chunk, |budgets, batches| {
-                            <Width<W> as LaneDispatch<W>>::refresh_contacts(
-                                level, budgets, batches, rot_epoch,
-                            );
-                        })?;
-                        gang.for_each_dense_s1(s_chunk, |budgets, batches| {
-                            <Width<W> as LaneDispatch<W>>::refresh_spherical(
-                                level, budgets, batches, rot_epoch,
-                            );
-                        })?;
-                        gang.for_each_dense_s2(j_chunk, |budgets, batches| {
-                            <Width<W> as LaneDispatch<W>>::refresh_joints(
-                                level, budgets, batches, rot_epoch,
-                            );
-                        })?;
-                    }
-                    if has_tracks {
-                        gang.serial(|states, _, budgets, _, _, _, (_, tracks, ..)| {
-                            for (i, &offset) in tracks.offsets.iter().enumerate() {
-                                if step < budgets[i].steps && !local(i) {
-                                    let v = states[i];
-                                    let parts = tracks.parts[i];
-                                    let end = offset + (step as usize + 1) * parts;
-                                    if parts > 1 {
-                                        let (p, q) = if step == 0 {
-                                            (Vec3::ZERO, Quat::IDENTITY)
-                                        } else {
-                                            tracks.samples[end - parts - 1]
-                                        };
-                                        let angle = v.ang_vel.length() * budgets[i].h;
-                                        let axis = v.ang_vel.normalize_or_zero();
-                                        for j in 1..parts {
-                                            let u = j as f32 / parts as f32;
-                                            let rot = (Quat::from_axis_angle(axis, angle * u) * q)
-                                                .normalize();
-                                            tracks.samples[end - parts + j - 1] =
-                                                (p + (v.delta_pos - p) * u, rot);
-                                        }
-                                    }
-                                    tracks.samples[end - 1] = (v.delta_pos, v.delta_rot);
-                                }
-                            }
-                            Ok(())
-                        })?;
-                    }
-                    #[cfg(feature = "articulation")]
-                    if TREES {
-                        gang.serial(|states, _, _, _, _, _, (_, _, _, (trees, _, events))| {
-                            trees.integrate_poses(step, states, events)
-                        })?;
-                    }
-                    for i in 0..iters {
-                        dispatch_pass!(Relax, step, i);
-                    }
-                    if CUSTOM || TREES || (any_bounce && !cfg.enable_restitution_propagation) {
-                        dispatch_pass!(Finish, step, 0);
-                    }
-                    // Fixed final projection: an unrelated island cannot change the iteration count.
-                    dispatch_pass!(Finish, step, 1);
-                    #[cfg(feature = "articulation")]
-                    if TREES {
-                        gang.serial(|_, _, _, _, _, _, (_, _, _, (trees, _, events))| {
-                            trees.commit_substep(cfg, events)?;
-                            if self.policy.hooks.is_some() {
-                                trees.capture_solved();
-                            }
-                            Ok(())
-                        })?;
-                    }
+                    gang.for_each_dense(spherical, s_chunk, |_, batches| {
+                        <Width<W> as LaneDispatch<W>>::refresh_spherical(
+                            level, budgets, batches, rot_epoch,
+                        );
+                    })?;
+                    gang.for_each_dense(joints, j_chunk, |_, batches| {
+                        <Width<W> as LaneDispatch<W>>::refresh_joints(
+                            level, budgets, batches, rot_epoch,
+                        );
+                    })?;
                 }
-                Ok(())
-            },
-        )?;
+                if has_tracks {
+                    gang.serial(|| {
+                        for (i, &offset) in tracks.offsets.iter().enumerate() {
+                            if step < budgets[i].steps && !local(i) {
+                                let v = states[i];
+                                let parts = tracks.parts[i];
+                                let end = offset + (step as usize + 1) * parts;
+                                if parts > 1 {
+                                    let (p, q) = if step == 0 {
+                                        (Vec3::ZERO, Quat::IDENTITY)
+                                    } else {
+                                        tracks.samples[end - parts - 1]
+                                    };
+                                    let angle = v.ang_vel.length() * budgets[i].h;
+                                    let axis = v.ang_vel.normalize_or_zero();
+                                    for j in 1..parts {
+                                        let u = j as f32 / parts as f32;
+                                        let rot = (Quat::from_axis_angle(axis, angle * u) * q)
+                                            .normalize();
+                                        tracks.samples[end - parts + j - 1] =
+                                            (p + (v.delta_pos - p) * u, rot);
+                                    }
+                                }
+                                tracks.samples[end - 1] = (v.delta_pos, v.delta_rot);
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+                #[cfg(feature = "articulation")]
+                if TREES {
+                    gang.serial(|| trees.integrate_poses(step, states, events))?;
+                }
+                for i in 0..iters {
+                    dispatch_pass!(Relax, step, i);
+                }
+                if CUSTOM || TREES || (any_bounce && !cfg.enable_restitution_propagation) {
+                    dispatch_pass!(Finish, step, 0);
+                }
+                // Fixed final projection: an unrelated island cannot change the iteration count.
+                dispatch_pass!(Finish, step, 1);
+                #[cfg(feature = "articulation")]
+                if TREES {
+                    gang.serial(|| {
+                        trees.commit_substep(cfg, events)?;
+                        if self.policy.hooks.is_some() {
+                            trees.capture_solved();
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            Ok(())
+        })?;
         #[cfg(feature = "articulation")]
         if TREES && steps > 0 {
             s.trees.dedup_hits(self.events);
