@@ -72,7 +72,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             cfg.enhanced_internal_edge_removal,
             self.proxy,
             peers,
-            self.peer_id,
+            self.state.peer_id,
         );
         let candidate = Runtime {
             position,
@@ -174,7 +174,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
                     cfg.enhanced_internal_edge_removal,
                     self.proxy,
                     &[],
-                    self.peer_id,
+                    self.state.peer_id,
                 );
                 motion::can_reach_offset(cfg, start, delta, &mut sweep_scene)
             },
@@ -196,7 +196,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
                 cfg.enhanced_internal_edge_removal,
                 self.proxy,
                 &[],
-                self.peer_id,
+                self.state.peer_id,
             );
             let centered_fit = motion::swap_shape(
                 cfg,
@@ -248,7 +248,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
                         cfg.enhanced_internal_edge_removal,
                         self.proxy,
                         &[],
-                        self.peer_id,
+                        self.state.peer_id,
                     );
                     motion::can_reach_offset(cfg, start, delta, &mut sweep_scene)
                 },
@@ -272,7 +272,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
                 cfg.enhanced_internal_edge_removal,
                 self.proxy,
                 &[],
-                self.peer_id,
+                self.state.peer_id,
             );
             if let Some(state) = motion::swap_shape(
                 cfg,
@@ -313,7 +313,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             cfg.enhanced_internal_edge_removal,
             self.proxy,
             &[],
-            self.peer_id,
+            self.state.peer_id,
         );
         motion::probe_ledge(
             cfg,
@@ -484,7 +484,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             cfg.enhanced_internal_edge_removal,
             self.proxy,
             &[],
-            self.peer_id,
+            self.state.peer_id,
         );
         let mut listener = DefaultContactListener;
         let Some(state) = motion::swap_shape(

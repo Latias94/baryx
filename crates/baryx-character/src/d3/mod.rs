@@ -112,7 +112,6 @@ pub struct CharacterVirtual3d<P: WorldPos3 = Vec3> {
     back_face_mode: BackFaceMode,
     proxy: Option<BodyId>,
     proxy_shape: Option<ShapeId>,
-    peer_id: Option<u64>,
     config_digest: [u8; 32],
     state: Runtime<Vec3, P>,
     rotation: Quat,

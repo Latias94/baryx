@@ -183,7 +183,7 @@ impl<P: WorldPos3> ArticulatedRagdoll3d<P> {
             world.try_core_transaction(&mut CoreCheckpoint3d::default(), |world| {
                 let id = world.create_articulation_at(tree, origin.p)?;
                 let links = attach_colliders(world, id, bones, &bone_in_link)?;
-                state.topology = articulated_topology_digest(&asset, id)?;
+                state.topology = articulated_topology_digest(&asset, id, &state)?;
                 Ok((id, links))
             })?;
         let support = vec![Vec3::ZERO; bones.len()];
@@ -761,9 +761,14 @@ impl<P: WorldPos3> RollbackParticipant<P> for ArticulatedRagdoll3d<P> {
     }
 }
 
-fn articulated_topology_digest(asset: &RagdollAsset3d, id: ArticulationId) -> Res<[u8; 32]> {
+fn articulated_topology_digest(
+    asset: &RagdollAsset3d,
+    id: ArticulationId,
+    state: &ArticulatedControlState,
+) -> Res<[u8; 32]> {
     let mut hash = CanonicalHasher::new("baryx.ragdoll.articulated.v1");
     hash.push_u64(id.raw());
+    state.control.hash_initial_targets(&mut hash);
     crate::pool::hash_asset(&mut hash, asset)?;
     crate::pool::hash_priorities(&mut hash, asset);
     Ok(hash.finalize())

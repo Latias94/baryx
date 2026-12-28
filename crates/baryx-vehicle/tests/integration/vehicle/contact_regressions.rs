@@ -400,3 +400,130 @@ fn zero_load_vehicle_never_wakes_a_sleeping_dynamic_platform() {
         assert_eq!(w.is_body_awake(ground), Some(false));
     }
 }
+
+fn sliding_platform(w: &mut World3d) -> ArticulationId {
+    let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+    for index in 0..3 {
+        let joint = if index == 0 {
+            ArticulationJoint::Prismatic {
+                axis: Vec3::Y,
+                limits: None,
+                drive: None,
+            }
+        } else {
+            ArticulationJoint::Fixed
+        };
+        tree.add_link(
+            index,
+            Transform3::IDENTITY,
+            LinkBody::from_diagonal(if index == 0 { 0.5 } else { 0.25 }, Vec3::ZERO, Vec3::ONE),
+            joint,
+            JointState::default(),
+        )
+        .unwrap();
+    }
+    let tree = w.create_articulation(tree).unwrap();
+    for (i, x) in [-1., 0., 1.].into_iter().enumerate() {
+        let link = w.articulation_link(tree, i + 1).unwrap();
+        let mut shape = ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(0.4, 0.1, 0.4)).unwrap(),
+        ));
+        shape.local_transform.p = Vec3::new(x, -0.1, 0.);
+        w.attach_articulation_shape(link, shape).unwrap();
+    }
+    tree
+}
+
+#[test]
+fn welded_wheel_supports_share_one_normal_impulse_and_replay() {
+    for iterations in 0..=3 {
+        let mut w = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                substeps: 1,
+                extra_solver_iterations: iterations,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let tree = sliding_platform(&mut w);
+        let mut body = BodyDesc3d::dynamic_at(Vec3::Y * REST_HEIGHT);
+        body.fixed_rotation = true;
+        body.linear_velocity = -Vec3::Y;
+        let chassis = box_body(&mut w, body, Vec3::splat(0.125), 1000.);
+        let wheels = [-1., 0., 1.].map(|x| {
+            let mut wheel = WheelDesc3d::new(Vec3::X * x);
+            wheel.suspension.spring = SpringSettings::Rates {
+                stiffness: 100.,
+                bump_damping: 1e7,
+                rebound_damping: 1e7,
+            };
+            wheel
+        });
+        let mut car =
+            VehicleController3d::register(&mut w, 1, chassis, VehicleDesc3d::new(wheels.into()))
+                .unwrap();
+        car.prepare_step(&mut w, DT, Default::default()).unwrap();
+        for i in 0..3 {
+            let sid = car.wheel_state(&w, i).unwrap().shape_id.unwrap();
+            assert_eq!(
+                w.articulation_shape(sid).unwrap().0,
+                w.articulation_link(tree, i + 1).unwrap()
+            );
+        }
+        let mut snapshot = World3dSnapshot::default();
+        w.capture_snapshot(&mut snapshot);
+        let mut registry = CustomConstraintRegistry3d::new();
+        car.register_codec(&mut registry).unwrap();
+        let mut bytes = Vec::new();
+        w.encode_binary_state_with_registry(&mut bytes, &registry)
+            .unwrap();
+        let mut peer = World3d::new();
+        peer.decode_binary_state_with_registry(&bytes, &registry)
+            .unwrap();
+        let id = peer.constraint_handle(car.constraint_id().raw()).unwrap();
+        let rebound = VehicleController3d::rebind(&peer, id, Default::default()).unwrap();
+        rebound.restore_prepared_supports(&mut peer).unwrap();
+        let mut encoded = Vec::new();
+        peer.encode_binary_state_with_registry(&mut encoded, &registry)
+            .unwrap();
+        assert_eq!(bytes, encoded);
+        let run = |w: &mut World3d| {
+            w.step(DT).unwrap();
+            let speed = w
+                .articulation_link_velocity(w.articulation_link(tree, 1).unwrap())
+                .unwrap()
+                .linear
+                .y;
+            assert!(
+                (speed + 1000. / 1001.).abs() < 2e-5,
+                "{iterations}: {speed}"
+            );
+            w.state_digest(DigestMode::ExactInternal).unwrap()
+        };
+        let expected = run(&mut w);
+        assert_eq!(expected, run(&mut peer));
+        w.restore_snapshot(&snapshot).unwrap();
+        assert_eq!(expected, run(&mut w));
+    }
+}
+
+#[test]
+fn destroying_prepared_link_support_removes_suspension_impulse() {
+    let mut w = zero_gravity();
+    let tree = sliding_platform(&mut w);
+    let mut car = single_wheel(
+        &mut w,
+        BodyDesc3d::dynamic_at(Vec3::Y * 0.6),
+        WheelDesc3d::new(Vec3::ZERO),
+    );
+    car.prepare_step(&mut w, DT, Default::default()).unwrap();
+    let before = car.wheel_state(&w, 0).unwrap();
+    assert!(before.grounded && before.compression > 0.);
+    w.destroy_articulation(tree).unwrap();
+    w.step(DT).unwrap();
+    assert_eq!(velocity(&w, &car), Vec3::ZERO);
+    let after = car.wheel_state(&w, 0).unwrap();
+    assert!(!after.grounded && after.contact_body.is_none() && after.shape_id.is_none());
+    assert_eq!(after.suspension_force, 0.);
+}

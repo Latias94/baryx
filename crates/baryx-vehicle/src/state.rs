@@ -1,11 +1,10 @@
-use crate::mobility::{LinkSupport, Mobility};
-#[cfg(test)]
+use crate::mobility::{LinkPair, LinkSupport, Mobility, validate_response};
 use alloc::vec::Vec;
 use baryx_3d::{ShapeId, SymMat3};
 use core::marker::PhantomData;
 
 use baryx_3d::{BodyId, BodyPose3d, DVec3, PhysicsError, Quat, Vec3, WorldPos3};
-use baryx_foundation::math::{canonicalize_zero_f64, flush_subnormal_f32};
+use baryx_foundation::math::{flush_subnormal_f32, flush_subnormal_f64_eps};
 
 use crate::{
     Gear, MotorcycleInput3d, Result, TrackedVehicleInput3d, VehicleInput, desc::MAX_WHEELS, finite,
@@ -410,7 +409,7 @@ impl<P: WorldPos3> FrameCodec<P> {
         }
     }
     // Hash and write the exact same word stream without a temporary byte buffer.
-    pub(crate) fn visit(&self, frame: &Frame<P>, mut emit: impl FnMut(u32)) {
+    pub(crate) fn visit(&self, frame: &Frame<P>, pairs: &[LinkPair], mut emit: impl FnMut(u32)) {
         for word in self.config.as_chunks::<4>().0 {
             emit(u32::from_le_bytes(*word));
         }
@@ -540,10 +539,17 @@ impl<P: WorldPos3> FrameCodec<P> {
                     push_words(&mut emit, row.map(bits));
                 }
             }
+            for pair in pairs {
+                let [i, j] = pair.wheels;
+                emit((i * MAX_WHEELS + j) as u32);
+                for row in pair.relative {
+                    push_words(&mut emit, row.map(bits));
+                }
+            }
         }
     }
 
-    pub(crate) fn decode(&self, bytes: &[u8]) -> Result<Frame<P>> {
+    pub(crate) fn decode(&self, bytes: &[u8]) -> Result<(Frame<P>, Vec<LinkPair>)> {
         require(
             bytes.len() >= 32 && bytes[..32] == self.config && (bytes.len() - 32).is_multiple_of(4),
         )?;
@@ -620,6 +626,7 @@ impl<P: WorldPos3> FrameCodec<P> {
         )?;
         for item in &mut frame.excluded {
             let id = BodyId::from_raw(reader.word()?, reader.word()?);
+            require(!id.is_null() || id.index == 0)?;
             *item = (!id.is_null()).then_some(id);
         }
         for c in &mut frame.corners[..self.wheel_count] {
@@ -657,6 +664,7 @@ impl<P: WorldPos3> FrameCodec<P> {
             *ext = e;
             wheel.aligning_torque = torque;
         }
+        let mut pairs = Vec::new();
         if let Some(mask) = reader.0.next() {
             require(mask != 0 && u64::from(mask) < (1u64 << self.wheel_count))?;
             for i in 0..self.wheel_count {
@@ -664,17 +672,26 @@ impl<P: WorldPos3> FrameCodec<P> {
                     continue;
                 }
                 require(frame.wheels[i].grounded && frame.corners[i].dynamic == 0.)?;
-                let mut inverse = [[0.; 6]; 6];
-                for row in &mut inverse {
-                    for value in row {
-                        *value = reader.scalar()?;
-                    }
-                }
+                let inverse = reader.response()?;
                 frame.links[i] = Some(LinkSupport { id: None, inverse });
             }
-            require(reader.0.next().is_none())?;
+            let mut previous = 0;
+            while let Some(key) = reader.0.next() {
+                let i = key as usize / MAX_WHEELS;
+                let j = key as usize % MAX_WHEELS;
+                require(
+                    key > previous
+                        && i < self.wheel_count
+                        && j < i
+                        && frame.links[i].is_some()
+                        && frame.links[j].is_some()
+                        && frame.wheels[i].contact_body == frame.wheels[j].contact_body,
+                )?;
+                pairs.push(LinkPair::new(&frame, [i, j], reader.response()?)?);
+                previous = key;
+            }
         }
-        Ok(frame)
+        Ok((frame, pairs))
     }
 }
 
@@ -693,9 +710,9 @@ fn bits(value: f32) -> u32 {
 
 fn position<P: WorldPos3>(point: P) -> [u32; 6] {
     let p = point.to_dvec3();
-    let [xl, xh] = split(canonicalize_zero_f64(p.x).to_bits());
-    let [yl, yh] = split(canonicalize_zero_f64(p.y).to_bits());
-    let [zl, zh] = split(canonicalize_zero_f64(p.z).to_bits());
+    let [xl, xh] = split(flush_subnormal_f64_eps(p.x, 1e-20).to_bits());
+    let [yl, yh] = split(flush_subnormal_f64_eps(p.y, 1e-20).to_bits());
+    let [zl, zh] = split(flush_subnormal_f64_eps(p.z, 1e-20).to_bits());
     [xl, xh, yl, yh, zl, zh]
 }
 
@@ -739,6 +756,16 @@ impl<I: Iterator<Item = u32>> Reader<I> {
         let v = mobility.linear;
         require(v.x >= 0. && v.y >= 0. && v.z >= 0. && positive_semidefinite(mobility.angular))?;
         Ok(mobility)
+    }
+    fn response(&mut self) -> Result<crate::mobility::Response> {
+        let mut matrix = [[0.; 6]; 6];
+        for row in &mut matrix {
+            for x in row {
+                *x = self.scalar()?;
+            }
+        }
+        validate_response(&matrix)?;
+        Ok(matrix)
     }
     fn double_word(&mut self) -> Result<u64> {
         Ok(u64::from(self.word()?) | (u64::from(self.word()?) << 32))
@@ -792,8 +819,10 @@ impl<I: Iterator<Item = u32>> Reader<I> {
 
     fn wheel<P: WorldPos3>(&mut self) -> Result<WheelState3d<P>> {
         let body = BodyId::from_raw(self.word()?, self.word()?);
+        require(!body.is_null() || body.index == 0)?;
         let contact_body = (!body.is_null()).then_some(body);
         let shape = ShapeId::from_raw(self.word()?, self.word()?);
+        require(!shape.is_null() || shape.index == 0)?;
         let subshape_id = self.word()?;
         let material_id = self.word()?;
         let effect_id = self.word()?;
@@ -891,20 +920,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tiny_wheel_positions_flush_and_noncanonical_nulls_fail() {
+        let desc = crate::VehicleDesc3d::new(alloc::vec![crate::WheelDesc3d::new(Vec3::ZERO)]);
+        let codec = FrameCodec::<Vec3>::new([0; 32], &desc, Controls::Car);
+        let mut frame = Frame::new(850.);
+        frame.wheels[0].world_wheel_transform.p = Vec3::new(1e-21, -1e-21, -0.);
+        frame.wheels[0].contact_point = Vec3::splat(-1e-21);
+        let mut bytes = Vec::new();
+        codec.visit(&frame, &[], |x| bytes.extend_from_slice(&x.to_le_bytes()));
+        let (decoded, pairs) = codec.decode(&bytes).unwrap();
+        assert_eq!(decoded.wheels[0].contact_point, Vec3::ZERO);
+        assert_eq!(decoded.wheels[0].world_wheel_transform.p, Vec3::ZERO);
+        let mut canonical = Vec::new();
+        codec.visit(&decoded, &pairs, |x| {
+            canonical.extend_from_slice(&x.to_le_bytes())
+        });
+        assert_eq!(canonical, bytes);
+        let excluded = 8 + 6 + frame.setup.words().len();
+        let wheel = excluded + 8 + frame.corners[0].words().len();
+        for index in [excluded, wheel, wheel + 2] {
+            let mut bad = bytes.clone();
+            bad[4 * index..4 * index + 4].copy_from_slice(&7u32.to_le_bytes());
+            assert!(codec.decode(&bad).is_err());
+        }
+    }
+
+    #[test]
     fn frame_round_trip_and_invalid_field_rejection() {
         let desc = crate::VehicleDesc3d::new(alloc::vec![crate::WheelDesc3d::new(Vec3::ZERO); 2]);
         let ext = FrameCodec::<Vec3>::new([0xA5; 32], &desc, Controls::Car);
         let mut base = Vec::new();
-        ext.visit(&Frame::new(850.), |x| {
+        ext.visit(&Frame::new(850.), &[], |x| {
             base.extend_from_slice(&x.to_le_bytes())
         });
         let ext_len = EXT_WHEEL_WORDS * 2 * 4;
         let ext_start = base.len() - ext_len;
 
         // 1. Canonical flat v2 payload with default all-zero ext_wheels round-trips identically.
-        let frame = ext.decode(&base).unwrap();
+        let (frame, pairs) = ext.decode(&base).unwrap();
         let mut reencoded = Vec::new();
-        ext.visit(&frame, |x| reencoded.extend_from_slice(&x.to_le_bytes()));
+        ext.visit(&frame, &pairs, |x| {
+            reencoded.extend_from_slice(&x.to_le_bytes())
+        });
         assert_eq!(reencoded, base);
 
         // 2. Truncated payload (omitting ext_wheels) and trailing bytes must be rejected.
@@ -957,9 +1014,11 @@ mod tests {
         let mut valid = base;
         let mz_off = ext_start + (EXT_WHEEL_WORDS - 1) * 4;
         valid[mz_off..mz_off + 4].copy_from_slice(&12.5f32.to_bits().to_le_bytes());
-        let frame = ext.decode(&valid).unwrap();
+        let (frame, pairs) = ext.decode(&valid).unwrap();
         reencoded.clear();
-        ext.visit(&frame, |x| reencoded.extend_from_slice(&x.to_le_bytes()));
+        ext.visit(&frame, &pairs, |x| {
+            reencoded.extend_from_slice(&x.to_le_bytes())
+        });
         assert_eq!(reencoded, valid);
     }
 }

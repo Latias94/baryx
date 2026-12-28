@@ -731,3 +731,24 @@ fn participant_character2d_f64_rollback_shift_and_binary_roundtrip() {
     }
     assert_eq!(player.position(), advanced_pos);
 }
+
+#[test]
+fn peer_identity_participates_in_rollback() {
+    let mut actor = CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::ZERO).unwrap();
+    let initial = actor.state_digest();
+    let mut unassigned = Vec::new();
+    actor.capture_state(&mut unassigned);
+    for id in [0, u64::MAX] {
+        actor.set_peer_id(Some(id));
+        let assigned = actor.state_digest();
+        assert_ne!(initial, assigned);
+        let mut bytes = Vec::new();
+        actor.capture_state(&mut bytes);
+        actor.restore_state(&unassigned).unwrap();
+        assert_eq!(actor.peer_id(), None);
+        assert_eq!(actor.state_digest(), initial);
+        actor.restore_state(&bytes).unwrap();
+        assert_eq!(actor.peer_id(), Some(id));
+        assert_eq!(actor.state_digest(), assigned);
+    }
+}

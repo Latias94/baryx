@@ -1,5 +1,6 @@
 //! Point mobility of rigid bodies and articulation links at wheel witnesses.
-use crate::{Result, finite, require};
+use crate::{Result, desc::MAX_WHEELS, finite, require, state::Frame};
+use alloc::vec::Vec;
 use baryx_3d::{
     ArticulationLinkId, ArticulationResponseScratch, BodyId, BuoyancySurface3d, DVec3,
     PhysicsError, SymMat3, Vec3, World3dCore, WorldPos3,
@@ -23,28 +24,12 @@ impl Motion {
         self.v += m.translate(j);
         self.w += m.angular.mul_vec3(arm.cross(j));
     }
-
-    pub fn add_support(
-        &mut self,
-        rigid: Mobility,
-        link: Option<&LinkSupport>,
-        arm: Vec3,
-        impulse: Vec3,
-    ) {
-        if let Some(link) = link {
-            let delta = link.response(arm, impulse);
-            self.v += delta.v;
-            self.w += delta.w;
-        } else {
-            self.add(rigid, arm, impulse);
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LinkSupport {
     pub id: Option<ArticulationLinkId>,
-    pub inverse: [[f32; 6]; 6],
+    pub inverse: Response,
 }
 
 impl LinkSupport {
@@ -93,6 +78,7 @@ impl LinkSupport {
                 row[column] = flush_subnormal_f32(value as f32);
             }
         }
+        validate_response(&inverse)?;
         let arm = point.sub_to_f32(pose.p) - center;
         finite(arm.is_finite() && inverse.iter().flatten().all(|v| v.is_finite()))?;
         Ok((
@@ -157,5 +143,131 @@ impl Mobility {
                 && angular.mul_vec3(Vec3::ONE).is_finite(),
         )?;
         Ok((Self { linear, angular }, com))
+    }
+}
+
+pub(crate) type Response = [[f32; 6]; 6];
+
+// Diagonal pivoting keeps the largest remaining pivot first. A singular
+// trailing block must be small throughout, including its off-diagonal terms.
+pub(crate) fn validate_response(response: &Response) -> Result {
+    let mut m = response.map(|row| row.map(f64::from));
+    finite(m.iter().flatten().all(|x| x.is_finite()))?;
+    let scale = m
+        .iter()
+        .flatten()
+        .fold(0f64, |v, x| baryx_foundation::math::max_f64(v, x.abs()));
+    let tol = scale * 32. * f64::from(f32::EPSILON);
+    for i in 0..6 {
+        require(m[i][i] >= 0.)?;
+        for j in 0..i {
+            require((m[i][j] - m[j][i]).abs() <= tol)?;
+        }
+    }
+    for k in 0..6 {
+        let mut pivot = k;
+        for i in k + 1..6 {
+            if m[i][i] > m[pivot][pivot] {
+                pivot = i;
+            }
+        }
+        if m[pivot][pivot] <= tol {
+            return require(
+                m[k..]
+                    .iter()
+                    .all(|row| row[k..].iter().all(|x| x.abs() <= tol)),
+            );
+        }
+        m.swap(k, pivot);
+        for row in &mut m {
+            row.swap(k, pivot);
+        }
+        for i in k + 1..6 {
+            let factor = m[i][k] / m[k][k];
+            for j in k + 1..6 {
+                m[i][j] -= factor * m[k][j];
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LinkPair {
+    pub wheels: [usize; 2],
+    pub relative: Response,
+    pub cross: LinkSupport,
+}
+
+// Each distinct link uses its first wheel as a representative. The same
+// traversal defines the canonical order for capture and binary rebind.
+pub(crate) fn visit_pairs(
+    links: &[Option<LinkSupport>; MAX_WHEELS],
+    mut visit: impl FnMut([usize; 2], ArticulationLinkId, ArticulationLinkId) -> Result,
+) -> Result {
+    let mut unique = [None; MAX_WHEELS];
+    for (i, link) in links.iter().enumerate() {
+        let Some(a) = link.and_then(|l| l.id) else {
+            continue;
+        };
+        if unique[..i].contains(&Some(a)) {
+            continue;
+        }
+        for (j, &b) in unique[..i].iter().enumerate() {
+            if let Some(b) = b
+                && a.articulation() == b.articulation()
+            {
+                visit([i, j], a, b)?;
+            }
+        }
+        unique[i] = Some(a);
+    }
+    Ok(())
+}
+
+impl LinkPair {
+    // Polarization gives the symmetric cross response, which may itself be
+    // indefinite. Only the diagonal and relative PSD matrices go on the wire.
+    // Derive the cross block once, before the first PGS sweep.
+    pub fn new<P>(frame: &Frame<P>, wheels: [usize; 2], relative: Response) -> Result<Self> {
+        let [a, b] = wheels.map(|i| frame.links[i].as_ref());
+        let (Some(a), Some(b)) = (a, b) else {
+            return Err(PhysicsError::InvalidParameter);
+        };
+        let inverse = core::array::from_fn(|r| {
+            core::array::from_fn(|c| {
+                flush_subnormal_f32(
+                    (0.5 * (f64::from(a.inverse[r][c]) + f64::from(b.inverse[r][c])
+                        - f64::from(relative[r][c]))) as f32,
+                )
+            })
+        });
+        finite(inverse.iter().flatten().all(|x| x.is_finite()))?;
+        Ok(Self {
+            wheels,
+            relative,
+            cross: LinkSupport { id: None, inverse },
+        })
+    }
+
+    pub fn sample<P: WorldPos3>(
+        world: &mut World3dCore<P>,
+        frame: &Frame<P>,
+        pairs: &mut Vec<Self>,
+    ) -> Result {
+        pairs.clear();
+        let center = |i: usize| {
+            frame.wheels[i]
+                .contact_point
+                .add_f32(-frame.corners[i].ground_arm)
+        };
+        visit_pairs(&frame.links, |wheels, a, b| {
+            let relative = world
+                .articulation_paired_spatial_response(a, center(wheels[0]), b, center(wheels[1]))?
+                .map(|row| row.map(|x| flush_subnormal_f32(x as f32)));
+            validate_response(&relative)?;
+            pairs.push(Self::new(frame, wheels, relative)?);
+            Ok(())
+        })
     }
 }

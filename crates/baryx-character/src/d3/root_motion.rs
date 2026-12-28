@@ -121,7 +121,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
                     cfg.enhanced_internal_edge_removal,
                     self.proxy,
                     peers,
-                    self.peer_id,
+                    self.state.peer_id,
                 );
                 let axis = Vec3::new(delta.x, delta.y, delta.z);
                 let angular =

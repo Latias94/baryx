@@ -209,6 +209,15 @@ impl ControlStorage {
         Ok((BodyPose3d::new(p, q), Vec3::ZERO, Vec3::ZERO))
     }
 
+    #[cfg(feature = "articulation")]
+    pub(crate) fn hash_initial_targets(&self, hash: &mut CanonicalHasher) {
+        for &(pose, linear, angular) in &self.initial {
+            for word in encode_world_target(pose, linear, angular) {
+                hash.push_u32(word);
+            }
+        }
+    }
+
     fn has_control_payload(&self) -> bool {
         self.explicit
             || self.settings.enabled
@@ -339,14 +348,11 @@ impl ControlStorage {
         bytes: &mut &[u8],
         n: usize,
         is_f64: bool,
-        present: bool,
+        required: bool,
         mut dst: Option<&mut Self>,
     ) -> Res {
         if let Some(s) = dst.as_deref_mut() {
             s.reset_to_default();
-        }
-        if !present {
-            return Ok(());
         }
         let enabled = take_u32(bytes)?;
         check(enabled <= 1)?;
@@ -375,7 +381,12 @@ impl ControlStorage {
         let explicit = take_u32(bytes)?;
         check(
             explicit <= 1
-                && (enabled != 0 || gc_word != 0 || count != 0 || has_bc != 0 || explicit != 0),
+                && (required
+                    || enabled != 0
+                    || gc_word != 0
+                    || count != 0
+                    || has_bc != 0
+                    || explicit != 0),
         )?;
         for i in 0..n {
             let target = decode_world_target(take_array(bytes)?, is_f64)?;
@@ -540,7 +551,7 @@ impl SlotState {
         joints: usize,
         is_f64: bool,
         mut dst: Option<&mut Self>,
-        mut check_index: impl FnMut(u32) -> Res,
+        mut check_joint: impl FnMut(usize, JointId) -> Res,
     ) -> Res {
         let mode_words = take_words(bytes)?;
         let mode = RagdollMode::from_words(mode_words);
@@ -593,8 +604,8 @@ impl SlotState {
                 check(index == 0)?;
             } else {
                 check(generation & 1 == 1 && (index as usize) < baryx_core::MAX_DENSE_SLOTS)?;
-                check_index(index)?;
             }
+            check_joint(j, id)?;
             if j + 1 < bones {
                 check((take_u32(&mut flags)? != 0) == id.is_null())?;
             }
@@ -629,13 +640,13 @@ impl SlotState {
             s.sweep_tick = sweep;
             s.hit_reaction = hit;
         }
-        ControlStorage::decode(
-            bytes,
-            bones,
-            is_f64,
-            payload & 1 != 0,
-            dst.map(|s| &mut s.control),
-        )
+        if payload & 1 == 0 {
+            if let Some(s) = dst {
+                s.control.reset_to_default();
+            }
+            return Ok(());
+        }
+        ControlStorage::decode(bytes, bones, is_f64, false, dst.map(|s| &mut s.control))
     }
     pub(crate) fn mode(&self) -> RagdollMode {
         self.mode
@@ -864,8 +875,30 @@ pub(crate) struct PoolState<T> {
     pub(crate) is_f64: bool,
 }
 impl<T: AsRef<SlotState> + AsMut<SlotState>> PoolState<T> {
+    // The static topology fixes the ordered bone endpoints for each slot and
+    // brace. Bind the live handle sequence (including holes) to those endpoints.
+    // Rollback may cross any number of detach/reattach cycles, so a comparison
+    // against the current generation alone would reject legitimate snapshots.
+    fn binding_hasher(&self) -> CanonicalHasher {
+        let mut hash = CanonicalHasher::new("baryx.ragdoll.joint-bindings.v1");
+        for &word in self.topology.as_chunks::<4>().0 {
+            hash.push_u32(u32::from_le_bytes(word));
+        }
+        hash
+    }
+
+    fn binding_digest(&self) -> [u8; 32] {
+        let mut hash = self.binding_hasher();
+        for slot in &self.slots {
+            for id in &slot.as_ref().live_joints {
+                hash.push_u64(id.unwrap_or(JointId::NULL).raw());
+            }
+        }
+        hash.finalize()
+    }
+
     pub(crate) fn capture_tier1(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.topology);
+        out.extend_from_slice(&self.binding_digest());
         for word in tick_words(self.tick) {
             out.extend_from_slice(&word.to_le_bytes());
         }
@@ -881,7 +914,7 @@ impl<T: AsRef<SlotState> + AsMut<SlotState>> PoolState<T> {
         let (topology, mut bytes) = bytes
             .split_first_chunk::<32>()
             .ok_or(PhysicsError::InvalidParameter)?;
-        check(topology == &self.topology)?;
+        let mut bindings = self.binding_hasher();
         let tick = read_tick(&mut bytes)?;
         let mut base = 0;
         loop {
@@ -896,7 +929,23 @@ impl<T: AsRef<SlotState> + AsMut<SlotState>> PoolState<T> {
                     slot.live_joints.len(),
                     self.is_f64,
                     None,
-                    |index| {
+                    |j, id| {
+                        if base == 0 {
+                            // A live generation cannot migrate to another slot or bone.
+                            // Older generations are checked by the checkpoint binding.
+                            if !id.is_null() && slot.live_joint(j) != Some(id) {
+                                check(
+                                    !self.slots.iter().any(|owner| {
+                                        owner.as_ref().live_joints.contains(&Some(id))
+                                    }),
+                                )?;
+                            }
+                            bindings.push_u64(id.raw());
+                        }
+                        if id.is_null() {
+                            return Ok(());
+                        }
+                        let index = id.index;
                         if index >= base {
                             let offset = (index - base) as usize;
                             if let Some(word) = seen.get_mut(offset / 64) {
@@ -913,6 +962,7 @@ impl<T: AsRef<SlotState> + AsMut<SlotState>> PoolState<T> {
             }
             check(cursor.is_empty())?;
             if next == u32::MAX {
+                check(*topology == bindings.finalize())?;
                 return Ok(tick);
             }
             base = next;
@@ -929,14 +979,14 @@ impl<T: AsRef<SlotState> + AsMut<SlotState>> PoolState<T> {
                 slot.live_joints.len(),
                 self.is_f64,
                 Some(slot),
-                |_| Ok(()),
+                |_, _| Ok(()),
             )?;
         }
         self.tick = tick;
         Ok(())
     }
     pub(crate) fn encode_deterministic(&self, hasher: &mut CanonicalHasher) {
-        for &word in self.topology.as_chunks::<4>().0 {
+        for &word in self.binding_digest().as_chunks::<4>().0 {
             hasher.push_u32(u32::from_le_bytes(word));
         }
         for word in tick_words(self.tick) {
@@ -1001,12 +1051,7 @@ impl ArticulatedControlState {
         encode_hit_reaction(self.hit_reaction)
             .into_iter()
             .for_each(&mut write);
-        if self.control.has_control_payload() {
-            write(1);
-            self.control.visit(&mut write);
-        } else {
-            write(0);
-        }
+        self.control.visit(&mut write);
         if self.prepared_tick.is_some() {
             tick_words(self.prepared_tick).into_iter().for_each(write);
         }
@@ -1047,13 +1092,11 @@ impl ArticulatedControlState {
         if let Some(s) = dst.as_deref_mut() {
             s.hit_reaction = hit;
         }
-        let payload = take_u32(&mut cursor)?;
-        check(payload <= 1)?;
         ControlStorage::decode(
             &mut cursor,
             n,
             is_f64,
-            payload == 1,
+            true,
             dst.as_deref_mut().map(|s| &mut s.control),
         )?;
         let prepared_tick = if cursor.is_empty() {
@@ -1156,7 +1199,9 @@ mod tier1_validation_tests {
         live_joint: JointId,
     ) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(&ext.topology);
+        let mut bindings = ext.binding_hasher();
+        bindings.push_u64(live_joint.raw());
+        out.extend_from_slice(&bindings.finalize());
         for w in tick_words(None) {
             write_u32(&mut out, w);
         }
@@ -1291,7 +1336,11 @@ mod tier1_validation_tests {
         // 10. Duplicate live joint index across two slots must be rejected.
         let mut ext2 = make_ext(2);
         let mut dup = Vec::new();
-        dup.extend_from_slice(&ext2.topology);
+        let mut bindings = ext2.binding_hasher();
+        for _ in 0..2 {
+            bindings.push_u64(init_j.raw());
+        }
+        dup.extend_from_slice(&bindings.finalize());
         for w in tick_words(None) {
             write_u32(&mut dup, w);
         }

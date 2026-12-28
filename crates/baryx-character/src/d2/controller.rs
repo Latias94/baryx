@@ -62,7 +62,6 @@ pub struct CharacterVirtual2d<P = Vec2> {
     pub(super) follow_platform_rotation: bool,
     pub(super) proxy: Option<BodyId>,
     pub(super) proxy_shape: Option<ShapeId>,
-    pub(super) peer_id: Option<u64>,
     pub(super) config_digest: [u8; 32],
     pub(super) state: Runtime<Vec2, P>,
     pub(super) rotation: Rot2,
@@ -97,7 +96,6 @@ impl<P: Copy> Clone for CharacterVirtual2d<P> {
             follow_platform_rotation: self.follow_platform_rotation,
             proxy: self.proxy,
             proxy_shape: self.proxy_shape,
-            peer_id: self.peer_id,
             config_digest: self.config_digest,
             state: self.state,
             rotation: self.rotation,
@@ -144,7 +142,6 @@ impl<P: Position<Vec2> + PartialEq + core::ops::Sub<Output = P>> CharacterVirtua
             follow_platform_rotation,
             proxy,
             proxy_shape,
-            peer_id: None,
             config_digest: digest.finalize(),
             state: Runtime::new(position, dynamic_cfg),
             rotation,
@@ -363,6 +360,9 @@ fn parse_state_2d_array<'a, P: Position<Vec2>>(
     let mut params = DynamicTuning::<Vec2>::read(&mut input, true)?;
     let flags = input.word()?;
     check(flags & !RUNTIME_FLAG_ALL == 0)?;
+    let peer_id = (flags & RUNTIME_FLAG_PEER_ID != 0)
+        .then(|| input.wide())
+        .transpose()?;
     let max_hits_exceeded = flags & RUNTIME_FLAG_MAX_HITS_EXCEEDED != 0;
     let proxy_shape_dirty = flags & RUNTIME_FLAG_PROXY_SHAPE_DIRTY != 0;
     params.enhanced_internal_edge_removal =
@@ -421,6 +421,7 @@ fn parse_state_2d_array<'a, P: Position<Vec2>>(
         }
     }
     let state = Runtime {
+        peer_id,
         position,
         velocity,
         ground,

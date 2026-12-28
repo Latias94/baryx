@@ -51,7 +51,9 @@ impl FaceSweep<'_> {
         end: [Vec3; 3],
         com: Vec3,
     ) -> Option<FaceHit> {
-        let delta = self.end.p - self.start.p;
+        // Interpolate the mass center. The body origin itself follows an arc.
+        let center = self.start.transform_point(com);
+        let delta = self.end.transform_point(com) - center;
         let relative = travel.map(|v| delta - v);
         if self.angular_bound == 0. && relative == [Vec3::ZERO; 3] {
             return None;
@@ -62,9 +64,9 @@ impl FaceSweep<'_> {
             let vertices = core::array::from_fn(|i| start[i] + travel[i] * t);
             let tri = Triangle(vertices);
             let q = self.start.q.slerp(self.end.q, t);
-            let p = self.start.p + delta * t;
+            let p = center + delta * t;
             let tf = Transform3 {
-                p: p + q.rotate(self.local.p),
+                p: p + q.rotate(self.local.p - com),
                 q: q * self.local.q,
             };
             let (rigid, face) = closest_points(self.shape, tf, &tri, Transform3::IDENTITY)?;
@@ -98,7 +100,7 @@ impl FaceSweep<'_> {
                     normal,
                     bary,
                     point,
-                    arm: rigid - p - q.rotate(com),
+                    arm: rigid - p,
                     depth: max_f32(0., depth),
                     toi: t,
                 });

@@ -669,3 +669,189 @@ fn moving_face_hits_stationary_link_between_vertices_at_large_origin() {
         c.manifold().particle_contacts()
     );
 }
+
+fn sliding_platform(w: &mut World3d) -> ArticulationId {
+    let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+    for index in 0..3 {
+        let joint = if index == 0 {
+            ArticulationJoint::Prismatic {
+                axis: Vec3::Y,
+                limits: None,
+                drive: None,
+            }
+        } else {
+            ArticulationJoint::Fixed
+        };
+        tree.add_link(
+            index,
+            Transform3::IDENTITY,
+            LinkBody::from_diagonal(if index == 0 { 0.5 } else { 0.25 }, Vec3::ZERO, Vec3::ONE),
+            joint,
+            JointState::default(),
+        )
+        .unwrap();
+    }
+    let tree = w.create_articulation(tree).unwrap();
+    for (i, x) in [-1., 0., 1.].into_iter().enumerate() {
+        let link = w.articulation_link(tree, i + 1).unwrap();
+        let mut shape = ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(0.4, 0.1, 0.4)).unwrap(),
+        ));
+        shape.local_transform.p = Vec3::new(x, -0.1, 0.);
+        w.attach_articulation_shape(link, shape).unwrap();
+    }
+    tree
+}
+
+#[test]
+fn inelastic_contacts_on_welded_links_cannot_create_kinetic_energy() {
+    let mut w = World3d::new();
+    w.set_gravity(Vec3::ZERO).unwrap();
+    let tree = sliding_platform(&mut w);
+    let asset = SoftBodyAsset3d::try_new(
+        vec![-Vec3::X, Vec3::ZERO, Vec3::X],
+        vec![0.1; 3],
+        vec![0.1; 3],
+        vec![],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let mut soft = SoftBodyController3d::new(
+        asset,
+        BodyPose3d::new(Vec3::Y * 0.1, Quat::IDENTITY),
+        SoftBodyConfig3d {
+            substeps: 1,
+            damping: 0.,
+            friction: 0.,
+            restitution: 0.,
+            collision_margin: 0.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for i in 0..3 {
+        soft.apply_particle_impulse(i, -Vec3::Y * 10.).unwrap();
+    }
+    let particle_energy = |soft: &mut SoftBodyController3d| {
+        soft.particle_velocities()
+            .iter()
+            .map(|v| 5. * v.length_squared())
+            .sum::<f32>()
+    };
+    assert_eq!(particle_energy(&mut soft), 15.);
+    soft.step(&mut w, DT).unwrap();
+    assert_eq!(soft.manifold().len(), 3);
+    for contact in soft.manifold().particle_contacts() {
+        let link = w.articulation_shape(contact.shape).unwrap().0;
+        assert_eq!(
+            link,
+            w.articulation_link(tree, contact.particle + 1).unwrap()
+        );
+    }
+    let link = w.articulation_link(tree, 1).unwrap();
+    let speed = w.articulation_link_velocity(link).unwrap().linear.y;
+    let energy = 0.5 * speed * speed + particle_energy(&mut soft);
+    assert!(speed < -0.9 && energy <= 15., "{speed}, {energy} J");
+}
+
+fn floating_contact(w: &mut World3d, sleep: bool) -> (ArticulationLinkId, SoftBodyController3d) {
+    let mut tree = ArticulationTree::new(
+        Base::Floating(LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::ONE)),
+        Transform3::IDENTITY,
+    )
+    .unwrap();
+    let id = w.create_articulation(tree.clone()).unwrap();
+    let link = w.articulation_link(id, 0).unwrap();
+    w.attach_articulation_shape(
+        link,
+        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.1)).unwrap())),
+    )
+    .unwrap();
+    if sleep {
+        w.save_articulation_state(id, &mut tree).unwrap();
+        w.restore_articulation_state(id, &tree, true, 1.).unwrap();
+    }
+    (link, point(Vec3::Y * 0.19999))
+}
+
+#[test]
+fn floating_root_and_particle_share_free_fall() {
+    let mut w = World3d::new();
+    w.set_gravity(-Vec3::Y * 9.81).unwrap();
+    let (link, mut soft) = floating_contact(&mut w, false);
+    soft.step(&mut w, DT).unwrap();
+    assert!(!soft.manifold().is_empty());
+    assert_eq!(soft.manifold().particle_contacts()[0].impulse, Vec3::ZERO);
+    for v in [
+        soft.particle_velocity(0).unwrap(),
+        w.articulation_link_velocity(link).unwrap().linear,
+    ] {
+        assert!((v.y + 9.81 * DT).abs() < 1e-6, "{v:?}");
+    }
+}
+
+#[test]
+fn light_particle_load_preserves_articulation_sleep() {
+    let mut w = World3d::new();
+    w.set_gravity(Vec3::ZERO).unwrap();
+    let (link, mut soft) = floating_contact(&mut w, true);
+    soft.apply_particle_impulse(0, -Vec3::Y * 0.01).unwrap();
+    soft.step(&mut w, DT).unwrap();
+    assert!(soft.manifold().particle_contacts()[0].impulse.y > 0.);
+    assert_eq!(w.is_articulation_sleeping(link.articulation()), Some(true));
+    assert_eq!(
+        w.articulation_link_velocity(link).unwrap().linear,
+        Vec3::ZERO
+    );
+}
+
+#[test]
+fn rotating_offset_sphere_sweeps_the_mass_center_arc() {
+    let mut w = World3d::new();
+    w.set_gravity(Vec3::ZERO).unwrap();
+    let id = w.create_body(BodyDesc3d::dynamic_at(Vec3::X)).unwrap();
+    w.attach_shape(
+        id,
+        ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.025).unwrap())),
+    )
+    .unwrap();
+    w.set_body_mass_properties(id, 1., -Vec3::X, SymMat3::from_diagonal(Vec3::ONE))
+        .unwrap();
+    w.set_body_angular_velocity(id, Vec3::Z * (std::f32::consts::FRAC_PI_3 / DT))
+        .unwrap();
+    let radial = Vec3::new(0.8660254, 0.5, 0.);
+    let asset = SoftBodyAsset3d::try_new(
+        vec![
+            -radial * 0.06 - Vec3::Z * 0.05,
+            radial * 0.06 - Vec3::Z * 0.05,
+            Vec3::Z * 0.06,
+        ],
+        vec![1.; 3],
+        vec![0.001; 3],
+        vec![],
+        vec![],
+        vec![],
+    )
+    .unwrap()
+    .with_faces(vec![[0, 1, 2]])
+    .unwrap();
+    let mut soft = SoftBodyController3d::new(
+        asset,
+        BodyPose3d::new(radial, Quat::IDENTITY),
+        SoftBodyConfig3d {
+            substeps: 1,
+            damping: 0.,
+            collision_margin: 0.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    soft.step(&mut w, DT).unwrap();
+    assert!(
+        soft.manifold()
+            .particle_contacts()
+            .iter()
+            .any(|hit| hit.body == id && hit.impulse.length() > 0.)
+    );
+}

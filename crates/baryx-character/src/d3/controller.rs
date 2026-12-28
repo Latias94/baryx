@@ -20,7 +20,6 @@ impl<P: WorldPos3> Clone for CharacterVirtual3d<P> {
             back_face_mode: self.back_face_mode,
             proxy: self.proxy,
             proxy_shape: self.proxy_shape,
-            peer_id: self.peer_id,
             config_digest: self.config_digest,
             state: self.state,
             rotation: self.rotation,
@@ -61,7 +60,6 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             back_face_mode,
             proxy,
             proxy_shape,
-            peer_id: None,
             config_digest: digest.finalize(),
             state: Runtime::new(position, dynamic_cfg),
             rotation,
@@ -209,6 +207,9 @@ pub(super) fn parse_state_3d_array<P: WorldPos3>(
     let mut params = DynamicTuning::<Vec3>::read(&mut input, false)?;
     let flags = input.word()?;
     check(flags & !RUNTIME_FLAG_ALL == 0)?;
+    let peer_id = (flags & RUNTIME_FLAG_PEER_ID != 0)
+        .then(|| input.wide())
+        .transpose()?;
     let max_hits_exceeded = flags & RUNTIME_FLAG_MAX_HITS_EXCEEDED != 0;
     let proxy_shape_dirty = flags & RUNTIME_FLAG_PROXY_SHAPE_DIRTY != 0;
     params.enhanced_internal_edge_removal =
@@ -268,6 +269,7 @@ pub(super) fn parse_state_3d_array<P: WorldPos3>(
     }
     check(input.0.is_empty())?;
     let state = Runtime {
+        peer_id,
         position,
         velocity,
         ground,

@@ -248,7 +248,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             cfg.enhanced_internal_edge_removal,
             self.proxy,
             peers,
-            self.peer_id,
+            self.state.peer_id,
         );
         motion::refresh_contacts(
             cfg,
@@ -382,7 +382,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             cfg.enhanced_internal_edge_removal,
             self.proxy,
             peers,
-            self.peer_id,
+            self.state.peer_id,
         );
         self.scratch.reserve_impacts(cfg.sweeps);
         let state = self.scratch.stage_contacts(|pending, scratch| {
@@ -459,7 +459,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             cfg.enhanced_internal_edge_removal,
             self.proxy,
             peers,
-            self.peer_id,
+            self.state.peer_id,
         );
 
         let Some((position, contact)) = motion::stairs(
@@ -512,7 +512,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             cfg.enhanced_internal_edge_removal,
             self.proxy,
             peers,
-            self.peer_id,
+            self.state.peer_id,
         );
 
         let snapped = motion::stick_to_floor(

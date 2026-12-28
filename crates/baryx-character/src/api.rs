@@ -225,18 +225,18 @@ macro_rules! controller_accessors {
     ($point:ty, $vec:ty, $shape:ty, $rotation:ty, $contact:ty, $zero_up:expr) => {
         /// Assigns a stable peer identifier for character-vs-character self-exclusion.
         pub fn with_peer_id(mut self, id: u64) -> Self {
-            self.peer_id = Some(id);
+            self.state.peer_id = Some(id);
             self
         }
 
         /// Returns the configured peer identifier, if any.
         pub fn peer_id(&self) -> Option<u64> {
-            self.peer_id
+            self.state.peer_id
         }
 
         /// Sets or clears the peer identifier used for character-vs-character self-exclusion.
         pub fn set_peer_id(&mut self, id: Option<u64>) {
-            self.peer_id = id;
+            self.state.peer_id = id;
         }
 
         /// The origin of the character in world position precision.

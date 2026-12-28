@@ -27,7 +27,12 @@ pub use manifold::{
 struct CachedBody<P> {
     id: BodyId,
     link: Option<ArticulationLinkId>,
-    response: [[f64; 6]; 6],
+    response: SpatialResponse,
+    link_dv: Vec3,
+    link_dw: Vec3,
+    tree_start: usize,
+    tree_end: usize,
+    pair_base: usize,
     body_type: BodyType,
     was_awake: bool,
     start_pos_world: P,
@@ -66,16 +71,56 @@ struct CachedBody<P> {
     cur_inv_i: SymMat3,
 }
 
+type SpatialResponse = [[f64; 6]; 6];
+
+fn spatial_delta(response: &SpatialResponse, j: Vec3, torque: Vec3) -> (Vec3, Vec3) {
+    let wrench = [j.x, j.y, j.z, torque.x, torque.y, torque.z].map(f64::from);
+    let [x, y, z, wx, wy, wz] = response
+        .each_ref()
+        .map(|row| row.iter().zip(wrench).map(|(m, v)| m * v).sum::<f64>() as f32);
+    (Vec3::new(x, y, z), Vec3::new(wx, wy, wz))
+}
+
+// Only the loaded link owns the wrench. All witnesses on its tree see the
+// velocity change immediately, including when predicting later substeps.
+fn scatter_link_impulse<P: WorldPos3>(
+    bodies: &mut [CachedBody<P>],
+    cross: &[SpatialResponse],
+    source: usize,
+    q: Quat,
+    j: Vec3,
+    l: Vec3,
+) {
+    let j = q.rotate(j);
+    let l = q.rotate(l);
+    let rb = &mut bodies[source];
+    rb.accum_lin_impulse += j;
+    rb.accum_ang_impulse += l;
+    let (start, end, base) = (rb.tree_start, rb.tree_end, rb.pair_base);
+    for (offset, dst) in bodies[start..end].iter_mut().enumerate() {
+        let delta = if source == start + offset {
+            &dst.response
+        } else {
+            let hi = (source - start).max(offset);
+            let lo = (source - start).min(offset);
+            &cross[base + hi * (hi - 1) / 2 + lo]
+        };
+        let (v, w) = spatial_delta(delta, j, l);
+        dst.link_dv += v;
+        dst.link_dw += w;
+        dst.lin_vel_w += v;
+        dst.ang_vel_w += w;
+        dst.lin_vel = q.inv_rotate(dst.lin_vel_w);
+        dst.ang_vel = q.inv_rotate(dst.ang_vel_w);
+        dst.has_impulse = true;
+    }
+}
+
 impl<P: WorldPos3> CachedBody<P> {
     // Spatial response at the inboard frame, linear first. Retain the off-diagonal
     // translation/rotation blocks, which are generally nonzero for constrained links.
     fn link_delta(&self, j: Vec3, torque: Vec3) -> (Vec3, Vec3) {
-        let wrench = [j.x, j.y, j.z, torque.x, torque.y, torque.z].map(f64::from);
-        let [x, y, z, wx, wy, wz] = self
-            .response
-            .each_ref()
-            .map(|row| row.iter().zip(wrench).map(|(m, v)| m * v).sum::<f64>() as f32);
-        (Vec3::new(x, y, z), Vec3::new(wx, wy, wz))
+        spatial_delta(&self.response, j, torque)
     }
 
     fn link_weight(&self, q: Quat, arm: Vec3, axis: Vec3) -> f32 {
@@ -85,21 +130,9 @@ impl<P: WorldPos3> CachedBody<P> {
         max_f32(0., j.dot(v) + l.dot(w))
     }
 
-    fn add_link_impulse(&mut self, q: Quat, j: Vec3, l: Vec3) {
-        let j = q.rotate(j);
-        let l = q.rotate(l);
-        self.accum_lin_impulse += j;
-        self.accum_ang_impulse += l;
-        let (v, w) = self.link_delta(j, l);
-        self.lin_vel_w += v;
-        self.ang_vel_w += w;
-        self.lin_vel = q.inv_rotate(self.lin_vel_w);
-        self.ang_vel = q.inv_rotate(self.ang_vel_w);
-    }
-
     fn sync_dynamic_pose(&mut self, t: f32, h: f32) {
         let (dv_acc, dw_acc) = if self.link.is_some() {
-            self.link_delta(self.accum_lin_impulse, self.accum_ang_impulse)
+            (self.link_dv, self.link_dw)
         } else {
             let dv_acc = Vec3::new(
                 self.accum_lin_impulse.x * self.inv_mass.x,
@@ -214,6 +247,7 @@ pub(crate) struct CollidingShapeCache<P: WorldPos3> {
     bvh_shapes: Vec<ShapeId>,
     moving_shapes: Vec<ShapeId>,
     bodies: Vec<CachedBody<P>>,
+    cross_responses: Vec<SpatialResponse>,
     body_keys: Vec<(BodyId, Option<ArticulationLinkId>)>,
     shapes: Vec<CachedShape>,
     pin_rows: Vec<PinRow>,
@@ -254,6 +288,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             bvh_shapes,
             moving_shapes: Vec::with_capacity(64),
             bodies,
+            cross_responses: Vec::new(),
             body_keys,
             shapes,
             pin_rows,
@@ -311,6 +346,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
     ) -> Result {
         self.bvh_shapes.clear();
         self.bodies.clear();
+        self.cross_responses.clear();
         self.body_keys.clear();
         self.shapes.clear();
         self.pin_rows.clear();
@@ -465,7 +501,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
 
         // The BVH stores current bounds. Extend only the moving-body query,
         // then refine each prospective entrant before calling the listener.
-        let pad = Vec3::splat(c.rigid_sweep_speed * dt);
+        let pad = Vec3::splat(c.rigid_sweep_speed * dt + world.gravity().length() * dt * dt);
         let moving = QueryFilter3d {
             body_types: (1 << BodyType::Dynamic as u8) | (1 << BodyType::Kinematic as u8),
             ..qf
@@ -549,7 +585,11 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 let bounds = desc.shape.compute_aabb(desc.local_transform);
                 let radius = bounds.min.abs().max(bounds.max.abs()).length();
                 let reach = Vec3::splat(
-                    (velocity.linear.length() + velocity.angular.length() * radius) * dt + 1e-4,
+                    (velocity.linear.length()
+                        + velocity.angular.length() * radius
+                        + world_g.length() * dt)
+                        * dt
+                        + 1e-4,
                 );
                 let start = desc.shape.compute_aabb(Transform3 {
                     p: pose.p.sub_to_f32(f.origin) + pose.q.rotate(desc.local_transform.p),
@@ -786,6 +826,75 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 }
             }
         }
+        // Sorted cache keys put all links of a tree in one contiguous run.
+        let mut start = 0;
+        while start < self.bodies.len() {
+            let Some(first) = self.bodies[start].link else {
+                start += 1;
+                continue;
+            };
+            let tree = first.articulation();
+            let mut end = start + 1;
+            while end < self.bodies.len()
+                && self.bodies[end]
+                    .link
+                    .is_some_and(|id| id.articulation() == tree)
+            {
+                end += 1;
+            }
+            let base = self.cross_responses.len();
+            let count = end - start;
+            let pairs = count
+                .checked_mul(count - 1)
+                .ok_or(PhysicsError::CapacityExceeded)?
+                / 2;
+            self.cross_responses
+                .try_reserve(pairs)
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
+            let gravity = if world_g != Vec3::ZERO && self.bodies[start].was_awake {
+                let root = world.articulation_link(tree, 0)?;
+                let root_response = if first == root {
+                    self.bodies[start].response
+                } else {
+                    world.articulation_link_spatial_response(
+                        root,
+                        world.articulation_link_pose(root)?.p,
+                    )?
+                };
+                // A fixed base has identically zero mobility. Uniform gravity
+                // translates every link of a floating tree together.
+                if root_response[0][0] > 0. {
+                    world_g
+                } else {
+                    Vec3::ZERO
+                }
+            } else {
+                Vec3::ZERO
+            };
+            for i in start..end {
+                let (left, right) = self.bodies.split_at_mut(i);
+                let a = &mut right[0];
+                a.tree_start = start;
+                a.tree_end = end;
+                a.pair_base = base;
+                a.gravity_accel = gravity;
+                for b in &left[start..] {
+                    let pair = world.articulation_paired_spatial_response(
+                        a.link.ok_or(PhysicsError::InvalidHandle)?,
+                        a.start_pos_world,
+                        b.link.ok_or(PhysicsError::InvalidHandle)?,
+                        b.start_pos_world,
+                    )?;
+                    // Polarize the relative response (Ja-Jb) M^-1 (Ja-Jb)^T.
+                    self.cross_responses.push(core::array::from_fn(|r| {
+                        core::array::from_fn(|c| {
+                            0.5 * (a.response[r][c] + b.response[r][c] - pair[r][c])
+                        })
+                    }));
+                }
+            }
+            start = end;
+        }
         Ok(())
     }
 }
@@ -796,6 +905,11 @@ impl<P: WorldPos3> CachedBody<P> {
             id,
             link,
             response: [[0.; 6]; 6],
+            link_dv: Vec3::ZERO,
+            link_dw: Vec3::ZERO,
+            tree_start: 0,
+            tree_end: 0,
+            pair_base: 0,
             body_type: BodyType::Static,
             was_awake: false,
             start_pos_world: P::default(),
@@ -1186,7 +1300,14 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                         let j_rb = -j_total * cs_inv_mass_scale_rigid;
                         let l_rb = r2.cross(j_rb);
                         if rb.link.is_some() {
-                            rb.add_link_impulse(ref_q, j_rb, l_rb);
+                            scatter_link_impulse(
+                                &mut self.bodies,
+                                &self.cross_responses,
+                                cs_body_idx,
+                                ref_q,
+                                j_rb,
+                                l_rb,
+                            );
                         } else if local_active {
                             let j_rb_w = ref_q.rotate(j_rb);
                             let l_rb_w = ref_q.rotate(l_rb);
@@ -1214,7 +1335,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                             rb.accum_lin_impulse += j_rb;
                             rb.accum_ang_impulse += l_rb;
                         }
-                        rb.has_impulse = true;
+                        self.bodies[cs_body_idx].has_impulse = true;
                     }
                 }
 
@@ -1288,6 +1409,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             let local_com = rb.local_com;
             let local_pt = cs_local_tf.transform_point(local_center);
             let turn = rotation_angle(rb.prev_rot, rb.cur_rot);
+            let orbit = (local_pt - local_com).length();
             let mut motion = FaceSweep {
                 shape: support,
                 local: cs_local_tf,
@@ -1299,12 +1421,12 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                     p: rb.cur_pos,
                     q: rb.cur_rot,
                 },
-                angular_bound: turn * (local_pt.length() + shape_radius),
+                angular_bound: turn * (orbit + shape_radius),
                 margin: c.collision_margin,
             };
             let s0 = rb.prev_pos + rb.prev_rot.rotate(local_pt);
             let s1 = rb.cur_pos + rb.cur_rot.rotate(local_pt);
-            let pad = Vec3::splat(shape_radius + c.collision_margin + turn * local_pt.length());
+            let pad = Vec3::splat(shape_radius + c.collision_margin + turn * orbit);
             let sweep_lo = s0.min(s1) - pad;
             let sweep_hi = s0.max(s1) + pad;
 
@@ -1469,7 +1591,14 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                     let j_rb = -j_vec * cs_inv_mass_scale_rigid;
                     let l_rb = r2.cross(j_rb);
                     if rb.link.is_some() {
-                        rb.add_link_impulse(ref_q, j_rb, l_rb);
+                        scatter_link_impulse(
+                            &mut self.bodies,
+                            &self.cross_responses,
+                            cs_body_idx,
+                            ref_q,
+                            j_rb,
+                            l_rb,
+                        );
                     } else if local_active {
                         let j_rb_w = ref_q.rotate(j_rb);
                         let l_rb_w = ref_q.rotate(l_rb);
@@ -1508,6 +1637,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                         rb.accum_lin_impulse += j_rb;
                         rb.accum_ang_impulse += l_rb;
                     }
+                    let rb = &mut self.bodies[cs_body_idx];
                     // Recast subsequent faces against the already corrected end pose.
                     motion.end.p = rb.cur_pos;
                     // Subtract the separation supplied by the velocity change after impact.
@@ -1553,6 +1683,13 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 continue;
             }
             if let Some(link) = rb.link {
+                if !rb.was_awake
+                    && self.bodies[rb.tree_start..rb.tree_end].iter().all(|other| {
+                        other.link_dv.length() < sleep_lin && other.link_dw.length() < sleep_ang
+                    })
+                {
+                    continue;
+                }
                 let j = rb.accum_lin_impulse.flush_subnormal();
                 let l = rb.accum_ang_impulse.flush_subnormal();
                 if j != Vec3::ZERO || l != Vec3::ZERO {

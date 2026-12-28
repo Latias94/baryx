@@ -29,7 +29,9 @@ pub(crate) const RUNTIME_FLAG_PROXY_SHAPE_DIRTY: u32 = 1 << 1;
 pub(crate) const RUNTIME_FLAG_ENHANCED_INTERNAL_EDGE_REMOVAL: u32 = 1 << 2;
 pub(crate) const RUNTIME_FLAG_CUSTOM_KNOCKBACK: u32 = 1 << 3;
 pub(crate) const RUNTIME_FLAG_CRUSHED: u32 = 1 << 4;
-pub(crate) const RUNTIME_FLAG_ALL: u32 = RUNTIME_FLAG_MAX_HITS_EXCEEDED
+pub(crate) const RUNTIME_FLAG_PEER_ID: u32 = 1 << 5;
+pub(crate) const RUNTIME_FLAG_ALL: u32 = RUNTIME_FLAG_PEER_ID
+    | RUNTIME_FLAG_MAX_HITS_EXCEEDED
     | RUNTIME_FLAG_PROXY_SHAPE_DIRTY
     | RUNTIME_FLAG_ENHANCED_INTERNAL_EDGE_REMOVAL
     | RUNTIME_FLAG_CUSTOM_KNOCKBACK
@@ -1330,6 +1332,7 @@ impl<V: Vector> DynamicTuning<V> {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Runtime<V, P> {
+    pub(crate) peer_id: Option<u64>,
     pub(crate) position: P,
     pub(crate) velocity: V,
     pub(crate) ground: GroundState,
@@ -1345,6 +1348,7 @@ pub(crate) struct Runtime<V, P> {
 impl<V: Vector, P: Position<V>> Runtime<V, P> {
     pub(crate) fn new(position: P, params: DynamicTuning<V>) -> Self {
         Self {
+            peer_id: None,
             position,
             velocity: V::ZERO,
             ground: GroundState::InAir,
@@ -1369,6 +1373,7 @@ impl<V: Vector, P: Position<V>> Runtime<V, P> {
                 * RUNTIME_FLAG_ENHANCED_INTERNAL_EDGE_REMOVAL)
             | (u32::from(!self.params.knockback.is_default()) * RUNTIME_FLAG_CUSTOM_KNOCKBACK)
             | (u32::from(self.crushed) * RUNTIME_FLAG_CRUSHED)
+            | (u32::from(self.peer_id.is_some()) * RUNTIME_FLAG_PEER_ID)
     }
 
     pub(crate) fn detach(&mut self) {
@@ -1404,6 +1409,9 @@ impl<V: Vector, P: Position<V>> Runtime<V, P> {
     ) {
         self.params.write(out);
         out.word(self.flags_bits());
+        if let Some(id) = self.peer_id {
+            out.wide(id);
+        }
         if !self.params.knockback.is_default() {
             self.params.knockback.write(out);
         }

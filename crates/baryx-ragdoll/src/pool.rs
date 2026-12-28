@@ -37,6 +37,33 @@ impl AsRef<SlotState> for RagdollInstance3d {
     }
 }
 impl RagdollInstance3d {
+    fn joint_bones(&self, j: usize) -> Res<(usize, usize)> {
+        Ok(if j + 1 < self.bodies.len() {
+            (
+                self.asset.bones()[j + 1]
+                    .parent
+                    .ok_or(PhysicsError::InvalidParameter)?,
+                j + 1,
+            )
+        } else {
+            let brace = self.asset.additional_joints()[j + 1 - self.bodies.len()];
+            (brace.bone_a, brace.bone_b)
+        })
+    }
+
+    // Detached participant validation has no world reference. Check the paired
+    // world as well before using a restored handle for any mutation. Missing
+    // handles still go through the normal broken-joint reconciliation path.
+    fn check_joint_owners<P: WorldPos3>(&self, world: &World3dCore<P>) -> Res {
+        for j in 0..self.joints.len() {
+            if let Some(desc) = self.state.live_joint(j).and_then(|id| world.joint_desc(id)) {
+                let (a, b) = self.joint_bones(j)?;
+                check((desc.body_a, desc.body_b) == (self.bodies[a], self.bodies[b]))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Persistent body IDs in bone order, including disabled limbs.
     pub fn body_ids(&self) -> &[BodyId] {
         &self.bodies
@@ -161,6 +188,7 @@ impl RagdollInstance3d {
         live_joint: impl Fn(usize) -> Option<JointId>,
         target: impl Fn(usize) -> Target,
     ) -> Res<bool> {
+        self.check_joint_owners(world)?;
         let mut any_clamped = false;
         for index in 0..self.bodies.len() - 1 {
             let child = index + 1;
@@ -592,6 +620,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
         }
 
         let state = &instance.state;
+        instance.check_joint_owners(world)?;
         let needs_reattach = state.any_detached()
             || (0..instance.joints.len()).any(|j| {
                 state
@@ -880,6 +909,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             .get_mut(slot)
             .ok_or(PhysicsError::InvalidHandle)?;
         check(bone_index > 0 && bone_index < self.asset.bones().len())?;
+        instance.check_joint_owners(world)?;
         let jid = instance
             .state
             .live_joint(bone_index - 1)
@@ -907,6 +937,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                 && instance.mode() != RagdollMode::Parked,
         )?;
         let state = &instance.state;
+        instance.check_joint_owners(world)?;
         if state.is_detached(bone_index) {
             return Ok(());
         }
@@ -939,6 +970,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             .slots
             .get(slot)
             .ok_or(PhysicsError::InvalidHandle)?;
+        instance.check_joint_owners(world)?;
         for idx in 0..instance.joints.len() {
             let joint = instance.state.live_joint(idx);
             if let Some(joint) = joint
@@ -1099,6 +1131,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                 continue;
             }
             let slot = &instance.state;
+            instance.check_joint_owners(world)?;
             if needs_joint_journal(world, &self.asset, slot) {
                 needs_world_mutation = true;
             }
@@ -1290,18 +1323,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                         else {
                             continue;
                         };
-                        let (a, b) = if j + 1 < instance.bodies.len() {
-                            (
-                                self.asset.bones()[j + 1]
-                                    .parent
-                                    .ok_or(PhysicsError::InvalidParameter)?,
-                                j + 1,
-                            )
-                        } else {
-                            let brace =
-                                self.asset.additional_joints()[j + 1 - instance.bodies.len()];
-                            (brace.bone_a, brace.bone_b)
-                        };
+                        let (a, b) = instance.joint_bones(j)?;
                         check(
                             desc.body_a == instance.bodies[a] && desc.body_b == instance.bodies[b],
                         )?;

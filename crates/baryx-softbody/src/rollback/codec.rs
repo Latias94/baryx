@@ -482,7 +482,8 @@ impl<P: WorldPos3> Frame<P> {
             let count = rd.next_u32() as usize;
             self.wind_time = f32::from_bits(rd.next_u32());
             require(
-                (count > 0 || self.wind_time > 0.0)
+                self.wind_time >= 0.
+                    && (count > 0 || self.wind_time > 0.0)
                     && count <= self.max_wind_zones
                     && rd.remaining >= count * WindZone3d::WORDS_PER_ENTRY,
             )?;
@@ -634,6 +635,33 @@ mod tests {
     use alloc::{sync::Arc, vec::Vec};
     use baryx_3d::{BodyPose3d, PhysicsError, Quat};
     use baryx_core::RollbackParticipant;
+
+    #[test]
+    fn negative_wind_time_is_rejected_before_clearing_zones() {
+        use crate::WindZone3d;
+        let asset = SoftBodyAsset3d::cloth_grid(2, 2, 1., 1., 0., 0.).unwrap();
+        let mut controller = SoftBodyController3d::new(
+            asset,
+            BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+            SoftBodyConfig3d::default(),
+        )
+        .unwrap();
+        controller.frame.wind_zone_count = 1;
+        controller.frame.wind_time = 0.25;
+        let mut wind = Vec::new();
+        controller.capture_state(&mut wind);
+        controller.validate_state(&wind).unwrap();
+        let offset = wind.len() - 4 * (1 + WindZone3d::WORDS_PER_ENTRY);
+        assert_eq!(wind[offset..offset + 4], 0.25f32.to_le_bytes());
+        wind[offset..offset + 4].copy_from_slice(&(-1f32).to_le_bytes());
+        assert!(controller.validate_state(&wind).is_err());
+        assert!(controller.restore_state(&wind).is_err());
+        assert_eq!(controller.frame.wind_time, 0.25);
+        controller.clear_wind_zones();
+        wind.clear();
+        controller.capture_state(&mut wind);
+        controller.restore_state(&wind).unwrap();
+    }
 
     #[test]
     fn forged_tail_bits_are_rejected_without_publishing() {

@@ -387,3 +387,73 @@ fn ragdoll_rejects_signed_zero_and_tiny_hit_reaction_words() {
         );
     }
 }
+
+#[cfg(feature = "articulation")]
+#[test]
+fn articulated_default_targets_bind_the_spawn_origin() {
+    let spawn = |x| ArticulatedRagdoll3d::spawn(&mut World3d::new(), asset(2), pose(x)).unwrap();
+    let source = spawn(0.);
+    let mut other = spawn(10.);
+    let mut bytes = Vec::new();
+    let mut shifted = Vec::new();
+    source.capture_state(&mut bytes);
+    other.capture_state(&mut shifted);
+    assert_ne!(&bytes[..32], &shifted[..32]);
+    assert_ne!(&bytes[32..], &shifted[32..]);
+    assert!(other.validate_state(&bytes).is_err());
+    assert!(other.restore_state(&bytes).is_err());
+    spawn(0.).restore_state(&bytes).unwrap();
+}
+
+#[test]
+fn swapped_live_joints_are_rejected_before_either_slot_changes() {
+    let mut world = World3d::new();
+    let asset = asset(2);
+    let mut pool = RagdollPool3d::new(&mut world, asset.clone(), 2, pose(0.)).unwrap();
+    for x in [0., 10.] {
+        let mut bind = [pose(x); 2];
+        asset.write_bind_poses(pose(x), &mut bind).unwrap();
+        pool.spawn(&mut world, RagdollMode::Dynamic, &bind, &bind, DT)
+            .unwrap();
+    }
+    let mut original = Vec::new();
+    pool.capture_state(&mut original);
+    let ids = [0, 1].map(|s| pool.instance(s).unwrap().live_joint_id(0).unwrap());
+    let mut swapped = original.clone();
+    // Slot mode, two targets, two bone modes and two detachment flags.
+    let first = 44 + 4 * (4 + 2 * 8 + 2 * 4 + 2);
+    let second = first + 4 * (4 + 2 * 8 + 2 * 4 + 2 + 2 + 4 + 1);
+    for (offset, id) in [(first, ids[0]), (second, ids[1])] {
+        assert_eq!(original[offset..offset + 4], id.index.to_le_bytes());
+        assert_eq!(
+            original[offset + 4..offset + 8],
+            id.generation.to_le_bytes()
+        );
+    }
+    swapped[first..first + 8].copy_from_slice(&original[second..second + 8]);
+    swapped[second..second + 8].copy_from_slice(&original[first..first + 8]);
+    assert!(pool.validate_state(&swapped).is_err());
+    assert!(pool.restore_state(&swapped).is_err());
+    let mut after = Vec::new();
+    pool.capture_state(&mut after);
+    assert_eq!(after, original);
+    pool.detach_limb(&mut world, 0, 1).unwrap();
+    assert!(world.joint_desc(ids[0]).is_none());
+    assert!(world.joint_desc(ids[1]).is_some());
+    pool.park(&mut world, 0).unwrap();
+    let mut bind = [pose(0.); 2];
+    asset.write_bind_poses(pose(0.), &mut bind).unwrap();
+    pool.spawn(&mut world, RagdollMode::Dynamic, &bind, &bind, DT)
+        .unwrap();
+    let replacement = pool.instance(0).unwrap().live_joint_id(0).unwrap();
+    assert_ne!(replacement, ids[0]);
+    let mut reattached = Vec::new();
+    pool.capture_state(&mut reattached);
+    pool.restore_state(&original).unwrap();
+    assert_eq!(pool.instance(0).unwrap().live_joint_id(0), Some(ids[0]));
+    pool.restore_state(&reattached).unwrap();
+    assert_eq!(
+        pool.instance(0).unwrap().live_joint_id(0),
+        Some(replacement)
+    );
+}

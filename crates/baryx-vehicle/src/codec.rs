@@ -58,9 +58,11 @@ impl<P: WorldPos3 + 'static> VehicleCodec3d<P> {
             _ => return Err(PhysicsError::InvalidParameter),
         };
         let (binding, drive) = Binding::new(block_order, chassis, kind, desc)?;
-        let frame = FrameCodec::<P>::new(binding.config, &binding.desc, controls)
+        let (frame, pairs) = FrameCodec::<P>::new(binding.config, &binding.desc, controls)
             .decode(r.bytes(r.remaining())?)?;
-        Ok(binding.block(frame, drive))
+        let mut block = binding.block(frame, drive);
+        block.pairs = pairs;
+        Ok(block)
     }
 }
 impl<P: WorldPos3 + 'static> UserConstraintCodec3d for VehicleCodec3d<P> {
@@ -97,8 +99,9 @@ impl<P: WorldPos3 + 'static> UserConstraintCodec3d for VehicleCodec3d<P> {
                 d.write(&mut w)?;
             }
         }
-        FrameCodec::new(b.config, &b.desc, c.frame.controls)
-            .visit(&c.frame, |x| out.extend_from_slice(&x.to_le_bytes()));
+        FrameCodec::new(b.config, &b.desc, c.frame.controls).visit(&c.frame, &c.pairs, |x| {
+            out.extend_from_slice(&x.to_le_bytes())
+        });
         Ok(true)
     }
     fn decode_payload(&self, bodies: &[BodyId], bytes: &[u8]) -> Result<DecodedConstraint3d> {
@@ -562,5 +565,46 @@ fn veh3_rejects_nonphysical_and_noncanonical_frame_words() {
             codec.validate_payload(&bad),
             Err(PhysicsError::InvalidParameter)
         );
+    }
+}
+
+#[test]
+fn veh3_rejects_indefinite_and_asymmetric_link_responses() {
+    use crate::mobility::{LinkPair, LinkSupport};
+    let desc = VehicleDesc3d::new(alloc::vec![WheelDesc3d::new(Vec3::ZERO);2]);
+    let (binding, drive) = Binding::new(1, BodyId::from_raw(0, 1), Kind::Car, desc).unwrap();
+    let mut frame = crate::state::Frame::<Vec3>::new(binding.desc.engine.idle_rpm);
+    let identity = core::array::from_fn(|i| core::array::from_fn(|j| if i == j { 1. } else { 0. }));
+    for i in 0..2 {
+        frame.wheels[i].grounded = true;
+        frame.wheels[i].contact_body = Some(BodyId::from_raw(1, 2));
+        frame.wheels[i].shape_id = Some(baryx_3d::ShapeId::from_raw(i as u32, 1));
+        frame.wheels[i].contact_normal = Vec3::Y;
+        frame.corners[i].alignment = 1.;
+        frame.corners[i].reference_speed = 1.;
+        frame.corners[i].forward = Vec3::Z;
+        frame.corners[i].right = Vec3::X;
+        frame.links[i] = Some(LinkSupport {
+            id: None,
+            inverse: identity,
+        });
+    }
+    let mut block = binding.block(frame, drive);
+    block
+        .pairs
+        .push(LinkPair::new(&block.frame, [1, 0], identity).unwrap());
+    let codec = VehicleCodec3d::<Vec3>::default();
+    let mut bytes = Vec::new();
+    codec.encode_payload(&block, &mut bytes).unwrap();
+    codec.validate_payload(&bytes).unwrap();
+    for start in [bytes.len() - 36 * 4, bytes.len() - (3 * 36 + 1) * 4] {
+        for entries in [&[(7usize, -1f32)][..], &[(1, 0.1)], &[(1, 2.), (6, 2.)]] {
+            let mut bad = bytes.clone();
+            for &(index, x) in entries {
+                let pos = start + 4 * index;
+                bad[pos..pos + 4].copy_from_slice(&x.to_le_bytes());
+            }
+            assert!(codec.validate_payload(&bad).is_err());
+        }
     }
 }

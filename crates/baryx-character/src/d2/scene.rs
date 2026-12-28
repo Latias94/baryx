@@ -60,7 +60,7 @@ macro_rules! bind_scene {
             ignored: $owner.ignored_surface,
             passages: &mut $owner.$passages,
             peers: $peers,
-            self_peer_id: $owner.peer_id,
+            self_peer_id: $owner.state.peer_id,
             peer_elapsed: 0.,
             peer_duration: 0.,
             margin: $cfg.margin(),

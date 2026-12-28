@@ -3,7 +3,7 @@ use crate::{
     Result, VehicleDesc3d,
     desc::MAX_WHEELS,
     drivetrain::Drivetrain,
-    mobility::Motion,
+    mobility::{LinkPair, Motion},
     patch::{Patch, budget, project_tire},
     state::{Controls, CornerExt, Frame, FrameCodec},
 };
@@ -80,6 +80,7 @@ impl Binding {
     pub fn block<P: WorldPos3>(&self, frame: Frame<P>, drive: Drivetrain) -> VehicleConstraint<P> {
         VehicleConstraint {
             binding: self.clone(),
+            pairs: Vec::new(),
             frame,
             work: Box::new(Work {
                 drive,
@@ -100,15 +101,19 @@ struct Work {
 }
 pub(crate) struct VehicleConstraint<P> {
     pub binding: Binding,
+    pub(crate) pairs: Vec<LinkPair>,
     pub(crate) frame: Frame<P>,
     work: Box<Work>,
 }
 impl<P: WorldPos3 + 'static> Clone for VehicleConstraint<P> {
     fn clone(&self) -> Self {
-        self.binding.block(self.frame.clone(), self.work.drive)
+        let mut block = self.binding.block(self.frame.clone(), self.work.drive);
+        block.pairs.clone_from(&self.pairs);
+        block
     }
     fn clone_from(&mut self, src: &Self) {
         self.binding = src.binding.clone();
+        self.pairs.clone_from(&src.pairs);
         self.frame.clone_from(&src.frame);
         self.work.drive = src.work.drive;
         self.work.active = false;
@@ -154,6 +159,20 @@ impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
                     .and_then(|support| support.id)
             },
         ));
+    }
+
+    fn sync_live_articulation_supports(&mut self, live: &[ArticulationLinkId]) {
+        for (i, desc) in self.binding.desc.wheels.iter().enumerate() {
+            if let Some(id) = self.frame.links[i].and_then(|link| link.id)
+                && !live.contains(&id)
+            {
+                let c = self.frame.corners[i];
+                self.frame
+                    .detach(i, desc.suspension.max_length, c.brake, c.brake_used);
+            }
+        }
+        self.pairs
+            .retain(|pair| pair.wheels.iter().all(|&i| self.frame.links[i].is_some()));
     }
 
     fn link_jacobian(&self, row: usize, link: ArticulationLinkId) -> (Vec3, Vec3) {
@@ -207,8 +226,11 @@ impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
     }
     fn encode_deterministic(&self, h: &mut CanonicalHasher) -> Result {
         h.push_u32(self.binding.block_order);
-        FrameCodec::new(self.binding.config, &self.binding.desc, self.frame.controls)
-            .visit(&self.frame, |word| h.push_u32(word));
+        FrameCodec::new(self.binding.config, &self.binding.desc, self.frame.controls).visit(
+            &self.frame,
+            &self.pairs,
+            |word| h.push_u32(word),
+        );
         Ok(())
     }
 }
@@ -466,23 +488,13 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                     .contact_body
                     .is_none_or(|id| !live.contains(&id))
             {
-                let wheel = &mut self.frame.wheels[i];
-                *wheel = crate::WheelState3d {
-                    angular_velocity: wheel.angular_velocity,
-                    spin_angle: wheel.spin_angle,
-                    steer_angle: wheel.steer_angle,
-                    world_wheel_transform: wheel.world_wheel_transform,
-                    suspension_length: desc.wheels[i].suspension.max_length,
-                    ..Default::default()
-                };
-                // A lost contact leaves its axle (possibly shared by a belt) braking.
                 let axis = work.drive.wheel(i);
-                self.frame.corners[i] = crate::state::Corner {
-                    brake: axis.limit,
-                    brake_used: axis.impulse,
-                    ..Default::default()
-                };
-                self.frame.ext_corners[i] = Default::default();
+                self.frame.detach(
+                    i,
+                    desc.wheels[i].suspension.max_length,
+                    axis.limit,
+                    axis.impulse,
+                );
             }
         }
         let f = &self.frame;
@@ -537,7 +549,7 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                 let c = f.corners[i];
                 let atten = f.ext_corners[i].rubble_attenuation;
                 let normal = wheel.contact_normal;
-                let ground = &mut supports[work.support[i]];
+                let ground = supports[work.support[i]];
                 let speed = work.velocity[i * STRIDE]
                     + normal.dot(chassis.at(c.arm) - ground.at(c.ground_arm) - c.prescribed);
                 let mut compliance = desc.wheels[i].suspension.bump_stop_compliance;
@@ -582,7 +594,7 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                         max_normal,
                     );
                 chassis.add(mass, c.arm, j);
-                ground.add_support(c.ground, f.links[i].as_ref(), c.ground_arm, -j);
+                f.scatter_support(&mut supports, &self.pairs, work.support[i], c, -j);
                 pivot += c.arm * p.normal();
                 load += p.normal();
             }
@@ -657,7 +669,7 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                 }
                 let c = f.corners[i];
                 let ext = f.ext_corners[i];
-                let ground = &mut supports[work.support[i]];
+                let ground = supports[work.support[i]];
                 let delta = chassis.at(c.arm) - ground.at(c.ground_arm) - c.prescribed;
                 let velocity = Vec2::new(
                     work.velocity[i * STRIDE + 2] + delta.dot(c.forward),
@@ -683,7 +695,7 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                 )?;
                 let j = c.forward * change.x + c.right * change.y;
                 chassis.add(mass, c.arm, j);
-                ground.add_support(c.ground, f.links[i].as_ref(), c.ground_arm, -j);
+                f.scatter_support(&mut supports, &self.pairs, work.support[i], c, -j);
                 if tracks {
                     work.drive
                         .sync(n / 2, [setup.shaft_left, setup.shaft_right]);
@@ -769,4 +781,55 @@ fn custom_tick_budget(ext: CornerExt, total_normal_impulse: f32, dt: f32) -> Vec
         flush_subnormal_f32((ext.custom_long_impulse / dt) * scale),
         flush_subnormal_f32((ext.custom_lat_impulse / dt) * scale),
     )
+}
+
+impl<P: WorldPos3> Frame<P> {
+    fn scatter_support(
+        &self,
+        supports: &mut [Motion; MAX_WHEELS],
+        pairs: &[LinkPair],
+        source: usize,
+        corner: crate::state::Corner,
+        j: Vec3,
+    ) {
+        let Some(link) = self.links[source].as_ref() else {
+            supports[source].add(corner.ground, corner.ground_arm, j);
+            return;
+        };
+        let delta = link.response(corner.ground_arm, j);
+        supports[source].v += delta.v;
+        supports[source].w += delta.w;
+        for pair in pairs {
+            let [a, b] = pair.wheels;
+            let destination = if a == source {
+                b
+            } else if b == source {
+                a
+            } else {
+                continue;
+            };
+            let delta = pair.cross.response(corner.ground_arm, j);
+            supports[destination].v += delta.v;
+            supports[destination].w += delta.w;
+        }
+    }
+    fn detach(&mut self, i: usize, max_length: f32, brake: f32, brake_used: f32) {
+        let wheel = &mut self.wheels[i];
+        *wheel = crate::WheelState3d {
+            angular_velocity: wheel.angular_velocity,
+            spin_angle: wheel.spin_angle,
+            steer_angle: wheel.steer_angle,
+            world_wheel_transform: wheel.world_wheel_transform,
+            suspension_length: max_length,
+            ..Default::default()
+        };
+        // A lost contact leaves its axle (possibly shared by a belt) braking.
+        self.corners[i] = crate::state::Corner {
+            brake,
+            brake_used,
+            ..Default::default()
+        };
+        self.ext_corners[i] = Default::default();
+        self.links[i] = None;
+    }
 }
