@@ -17,11 +17,12 @@ impl ConstraintPlane3d {
         Self { normal, offset: 0. }
     }
 }
-// Polish only the current dual support. Nearly opposing walls can take billions
-// of scalar steps. Certify the direct solution by its multipliers and feasibility.
+// Nearly opposing walls can take billions of scalar steps. Certify the
+// direct solution by its multipliers and feasibility.
 fn polish(input: DVec3, active: &[(DVec3, f64)]) -> Option<DVec3> {
     match *active {
-        [(n, h)] => Some((n.cross(input.cross(n)) + n * h) * (1. / n.length_squared())),
+        [(n, h)] => (n.dot(input) <= h)
+            .then(|| (n.cross(input.cross(n)) + n * h) * (1. / n.length_squared())),
         [(n, h), (m, k)] => {
             let line = n.cross(m);
             let denom = line.length_squared();
@@ -97,6 +98,69 @@ fn inward_direction(active: &[(DVec3, f64)]) -> Option<DVec3> {
 
 const UNBOUNDED_CAP: f32 = f32::MAX * 0.5;
 
+// In three dimensions at most three independent rows are needed to express
+// the optimal correction. Include both sides of each cap: the slow primal
+// iterate may not yet have reached the face that clips the optimum.
+fn polish_subsets(
+    input: DVec3,
+    planes: &[ConstraintPlane3d],
+    cap: Vec3,
+    active: impl Iterator<Item = (DVec3, f64)>,
+) -> Option<(DVec3, Option<DVec3>)> {
+    let mut rows = [(DVec3::ZERO, 0.); 64 + 6];
+    let mut len = 0;
+    for row in active {
+        rows[len] = row;
+        len += 1;
+    }
+    for (axis, c) in [(DVec3::X, cap.x), (DVec3::Y, cap.y), (DVec3::Z, cap.z)] {
+        if c < UNBOUNDED_CAP {
+            rows[len] = (axis, -f64::from(c));
+            rows[len + 1] = (-axis, -f64::from(c));
+            len += 2;
+        }
+    }
+    let mut closest = None;
+    let mut distance = f64::INFINITY;
+    let mut consider = |subset: &[(DVec3, f64)]| {
+        let Some(v) = polish(input, subset) else {
+            return;
+        };
+        let d = (v - input).length_squared();
+        let original = planes.iter().map(|p| (wide(p.normal), f64::from(p.offset)));
+        if d < distance && feasible_projection(v, original, cap) {
+            distance = d;
+            closest = Some((v, inward_direction(subset)));
+        }
+    };
+    let rows = &rows[..len];
+    for (i, &a) in rows.iter().enumerate() {
+        consider(&[a]);
+        for (j, &b) in rows.iter().enumerate().skip(i + 1) {
+            consider(&[a, b]);
+            for &c in &rows[j + 1..] {
+                consider(&[a, b, c]);
+            }
+        }
+    }
+    closest
+}
+
+fn within_cap(v: DVec3, cap: Vec3) -> bool {
+    let inside = |x: f64, c: f32| x.abs() <= f64::from(c) * (1. + 16. * f64::EPSILON);
+    inside(v.x, cap.x) && inside(v.y, cap.y) && inside(v.z, cap.z)
+}
+
+// Only the analytic f64 candidate gets roundoff slack. The returned f32
+// velocity must pass both exact feasibility checks below.
+fn feasible_projection(v: DVec3, mut walls: impl Iterator<Item = (DVec3, f64)>, cap: Vec3) -> bool {
+    within_cap(v, cap)
+        && walls.all(|(n, h)| {
+            let scale = h.abs() + (n.x * v.x).abs() + (n.y * v.y).abs() + (n.z * v.z).abs();
+            n.dot(v) - h >= -16. * f64::EPSILON * scale
+        })
+}
+
 /// Bounded half-space projection with absolute per-axis velocity caps. Up to
 /// 64 distinct directions retain dual impulses. Larger sets use cyclic primal projection.
 /// Invalid inputs or failure to find a feasible velocity stop the body.
@@ -168,10 +232,7 @@ fn project_planes(
             }
         })
     };
-    let within = |v: DVec3| {
-        let inside = |x: f64, c: f32| x.abs() <= f64::from(c) * (1. + 16. * f64::EPSILON);
-        inside(v.x, cap.x) && inside(v.y, cap.y) && inside(v.z, cap.z)
-    };
+    let mut retry_subsets = false;
     for _ in 0..96 {
         let before = best;
         let mut changed = false;
@@ -232,7 +293,7 @@ fn project_planes(
             let mut candidate = active.get(..count).and_then(|rows| polish(input, rows));
             if count == 2
                 && let Some(v) = candidate
-                && !within(v)
+                && !within_cap(v, cap)
             {
                 for (axis, x, c) in [
                     (Vec3::X, v.x, cap.x),
@@ -242,7 +303,7 @@ fn project_planes(
                     if x.abs() > f64::from(c) {
                         active[2] = (wide(axis) * -x.signum(), -f64::from(c));
                         candidate = polish(input, &active);
-                        if candidate.is_some_and(within) {
+                        if candidate.is_some_and(|v| within_cap(v, cap)) {
                             count = 3;
                             break;
                         }
@@ -250,21 +311,27 @@ fn project_planes(
                 }
             }
             if let Some(v) = candidate
-                && within(v)
-                && walls().all(|(n, h)| {
-                    // Only the analytic f64 candidate gets roundoff slack.
-                    // The returned velocity passes both exact checks below.
-                    let scale = h.abs() + (n.x * v.x).abs() + (n.y * v.y).abs() + (n.z * v.z).abs();
-                    n.dot(v) - h >= -16. * f64::EPSILON * scale
-                })
+                && feasible_projection(v, walls(), cap)
             {
                 slide_inward = inward_direction(&active[..count]);
                 best = v;
+                retry_subsets = false;
                 break;
             }
+            retry_subsets = count >= 3;
         }
         if before == best && !changed {
             break;
+        }
+    }
+    // Enumerate once on the final dual support, never in the iteration loop.
+    if retry_subsets {
+        let active = walls()
+            .zip(pushes)
+            .filter_map(|(row, push)| (push > 0.).then_some(row));
+        if let Some((v, dir)) = polish_subsets(input, planes, cap, active) {
+            best = v;
+            slide_inward = dir;
         }
     }
     // Nearest rounding can put a boundary solution just outside a wall.
@@ -568,10 +635,17 @@ mod tests {
                 offset: -1.,
             },
         ];
-        assert_eq!(
-            solve_planes_3d(&planes, Vec3::new(2., -1., 1.), Vec3::splat(10.)),
-            Vec3::new(1., 0., 1.)
-        );
+        for x in [2., 0.] {
+            let input = Vec3::new(x, -1., 1.);
+            assert_eq!(
+                solve_planes_3d(&planes, input, Vec3::splat(10.)),
+                Vec3::new(1., 0., 1.)
+            );
+            assert_eq!(
+                solve_planes_3d(&planes, input, Vec3::new(10., 10., 0.5)),
+                Vec3::new(1., 0., 0.5)
+            );
+        }
     }
 
     #[test]

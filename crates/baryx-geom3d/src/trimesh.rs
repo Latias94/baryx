@@ -68,26 +68,107 @@ pub(crate) struct WeldGeometry<'a> {
     pub indices: &'a [[u32; 3]],
     pub ghosts: &'a [[Vec3; 3]],
 }
+// A sorted sparse grid keeps the cook's lexicographic representative order
+// independent of the search axis. Halo corners use the same local lookup.
+struct VertexGrid {
+    width: f64,
+    entries: Vec<([i64; 3], u32)>,
+}
+impl VertexGrid {
+    fn new(mesh: &WeldGeometry<'_>) -> Result<Self, PhysicsError> {
+        // Every match is limited by the real vertex radius, even for a
+        // much larger ghost. Leave half a cell for division roundoff.
+        let width = 2.
+            * mesh
+                .radii
+                .iter()
+                .copied()
+                .filter(|r| r.is_finite())
+                .fold(0., max_f64);
+        let mut grid = Self {
+            width,
+            entries: reserved(mesh.vertices.len())?,
+        };
+        for (i, &r) in mesh.radii.iter().enumerate() {
+            if r.is_finite() {
+                grid.entries.push((grid.cell(mesh.vertices[i]), i as u32));
+            }
+        }
+        grid.entries.sort_unstable();
+        Ok(grid)
+    }
+
+    fn cell(&self, p: Vec3) -> [i64; 3] {
+        [p.x, p.y, p.z].map(|x| (f64::from(x) / self.width) as i64)
+    }
+
+    fn nearby(&self, p: Vec3) -> impl Iterator<Item = u32> + '_ {
+        let [x, y, z] = self.cell(p);
+        let neighbors = |i: i64| i.saturating_sub(1)..=i.saturating_add(1);
+        neighbors(x).flat_map(move |a| {
+            neighbors(y).flat_map(move |b| {
+                let lo = [a, b, z.saturating_sub(1)];
+                let hi = [a, b, z.saturating_add(1)];
+                let start = self.entries.partition_point(|&(key, _)| key < lo);
+                self.entries[start..]
+                    .iter()
+                    .take_while(move |&&(key, _)| key <= hi)
+                    .map(|&(_, i)| i)
+            })
+        })
+    }
+}
+
 impl WeldGeometry<'_> {
-    fn vertex_order(&self, order: &mut Vec<u32>) {
-        let vertices = self.vertices;
-        order.extend((0..vertices.len() as u32).filter(|&i| self.radii[i as usize].is_finite()));
-        order.sort_unstable_by(|&a, &b| {
-            let va = vertices[a as usize];
-            let vb = vertices[b as usize];
-            (va.x + 0.0)
-                .total_cmp(&(vb.x + 0.0))
-                .then((va.y + 0.0).total_cmp(&(vb.y + 0.0)))
-                .then((va.z + 0.0).total_cmp(&(vb.z + 0.0)))
-                .then(a.cmp(&b))
-        });
+    fn compare_vertices(&self, a: u32, b: u32) -> core::cmp::Ordering {
+        let va = self.vertices[a as usize];
+        let vb = self.vertices[b as usize];
+        (va.x + 0.0)
+            .total_cmp(&(vb.x + 0.0))
+            .then((va.y + 0.0).total_cmp(&(vb.y + 0.0)))
+            .then((va.z + 0.0).total_cmp(&(vb.z + 0.0)))
+            .then(a.cmp(&b))
+    }
+
+    // The serialized map is a certificate: every used vertex points directly
+    // to a preceding or equal, coincident root. Unused vertices have no fan.
+    fn validate_canon(&self, canon: &[u32]) -> Result<(), PhysicsError> {
+        let mut roots = reserved(canon.len())?;
+        for (i, &id) in canon.iter().enumerate() {
+            let j = id as usize;
+            if !self.radii[i].is_finite() {
+                if id != u32::MAX {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+            } else if j == i {
+                roots.push(id);
+            } else if canon.get(j) != Some(&id)
+                || !self.radii[j].is_finite()
+                || self.compare_vertices(id, i as u32).is_gt()
+                || !coincident(
+                    (self.vertices[i], self.radii[i]),
+                    (self.vertices[j], self.radii[j]),
+                )
+            {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+        }
+        // A split at exactly the same coordinates must not hide a reverse edge.
+        roots.sort_unstable_by(|&a, &b| self.compare_vertices(a, b));
+        if roots
+            .windows(2)
+            .any(|pair| self.vertices[pair[0] as usize] == self.vertices[pair[1] as usize])
+        {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        Ok(())
     }
 
     // Match actual endpoints before mapping to fans. A closer isolated
     // vertex must not steal a corner from an oppositely wound real edge.
     fn ghost_owners(
         &self,
-        order: &[u32],
+        grid: &VertexGrid,
         canon: &[u32],
         edges: &[(u32, u32, u32)],
         points: [Vec3; 3],
@@ -97,14 +178,8 @@ impl WeldGeometry<'_> {
         let mut matches = [None; 3];
         for k in 0..3 {
             let prev = (k + 2) % 3;
-            let x = f64::from(points[k].x);
-            let start =
-                order.partition_point(|&i| x - f64::from(self.vertices[i as usize].x) > radii[k]);
-            for &u in &order[start..] {
+            for u in grid.nearby(points[k]) {
                 let i = u as usize;
-                if f64::from(self.vertices[i].x) - x > radii[k] {
-                    break;
-                }
                 if !coincident((points[k], radii[k]), (self.vertices[i], self.radii[i])) {
                     continue;
                 }
@@ -167,40 +242,54 @@ impl WeldGeometry<'_> {
             && coincident(self.corner(i, (e + 1) % 3), self.corner(j, k))
     }
 
-    // Cook and load use the same sorted edges, including missing neighbors.
-    pub(crate) fn bake(
+    fn weld_vertices(&self, grid: &VertexGrid) -> Result<Vec<u32>, PhysicsError> {
+        let mut order = reserved(grid.entries.len())?;
+        order.extend(grid.entries.iter().map(|&(_, id)| id));
+        order.sort_unstable_by(|&a, &b| self.compare_vertices(a, b));
+        let mut canon = reserved(self.vertices.len())?;
+        canon.resize(self.vertices.len(), u32::MAX);
+        for id in order {
+            let i = id as usize;
+            if canon[i] != u32::MAX {
+                continue;
+            }
+            canon[i] = id;
+            let p = self.vertices[i];
+            for other in grid.nearby(p) {
+                let j = other as usize;
+                if canon[j] == u32::MAX
+                    && coincident((p, self.radii[i]), (self.vertices[j], self.radii[j]))
+                {
+                    canon[j] = id;
+                }
+            }
+        }
+        Ok(canon)
+    }
+
+    // A halo supplies unindexed coordinates. Without one, decoding needs
+    // only the serialized representatives and the directed half-edge table.
+    pub(crate) fn restore_topology(
         &self,
+        canon: Vec<u32>,
         normals: &[Vec3],
         ghost_normals: Vec<Vec3>,
     ) -> Result<(qbvh::VertexFans, Vec<[i8; 3]>), PhysicsError> {
-        let (vertices, radii, indices) = (self.vertices, self.radii, self.indices);
-        let mut order = reserved(vertices.len())?;
-        self.vertex_order(&mut order);
-        let mut canon = reserved(vertices.len())?;
-        canon.resize(vertices.len(), u32::MAX);
-        for i in 0..order.len() {
-            let vi = order[i] as usize;
-            if canon[vi] != u32::MAX {
-                continue;
-            }
-            let cid = order[i];
-            canon[vi] = cid;
-            let pi = wide(vertices[vi]);
-            let mut j = i + 1;
-            while j < order.len() {
-                let vj = order[j] as usize;
-                let pj = wide(vertices[vj]);
-                if pj.x - pi.x > radii[vi] {
-                    break;
-                }
-                if canon[vj] == u32::MAX
-                    && coincident((vertices[vi], radii[vi]), (vertices[vj], radii[vj]))
-                {
-                    canon[vj] = cid;
-                }
-                j += 1;
-            }
-        }
+        self.validate_canon(&canon)?;
+        let halo_grid = (!self.ghosts.is_empty())
+            .then(|| VertexGrid::new(self))
+            .transpose()?;
+        self.topology(canon, halo_grid, normals, ghost_normals)
+    }
+
+    fn topology(
+        &self,
+        canon: Vec<u32>,
+        halo_grid: Option<VertexGrid>,
+        normals: &[Vec3],
+        ghost_normals: Vec<Vec3>,
+    ) -> Result<(qbvh::VertexFans, Vec<[i8; 3]>), PhysicsError> {
+        let (vertices, indices) = (self.vertices, self.indices);
         // The third field encodes the original face and corner. Sort by raw
         // origin first only when a halo needs to look up incident edges.
         let mut edges = reserved(3 * (indices.len() + self.ghosts.len()))?;
@@ -210,10 +299,10 @@ impl WeldGeometry<'_> {
             }
         }
         let mut ghost_ids = reserved(self.ghosts.len())?;
-        if !self.ghosts.is_empty() {
+        if let Some(grid) = halo_grid {
             edges.sort_unstable();
             for &points in self.ghosts {
-                ghost_ids.push(self.ghost_owners(&order, &canon, &edges, points));
+                ghost_ids.push(self.ghost_owners(&grid, &canon, &edges, points));
             }
         }
         for (u, v, _) in &mut edges {
@@ -358,7 +447,10 @@ impl TriMesh3d {
             }
             ghost_normals.push(normal);
         }
-        let (fans, edge_angles) = weld.bake(&normals, ghost_normals)?;
+        let grid = VertexGrid::new(&weld)?;
+        let canon = weld.weld_vertices(&grid)?;
+        let halo_grid = (!ghosts.is_empty()).then_some(grid);
+        let (fans, edge_angles) = weld.topology(canon, halo_grid, &normals, ghost_normals)?;
         let accel = Arc::new(qbvh::Accel::build(
             &mut leaves,
             &vertices,
@@ -647,6 +739,24 @@ impl SurfaceTriangle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn planar_wall_weld_candidates_stay_local() {
+        // Count the actual candidate visits instead of using a wall-clock limit.
+        let vertices: Vec<_> = (0..3600)
+            .map(|i| Vec3::new(0., (i / 60) as f32, (i % 60) as f32))
+            .collect();
+        let radii = vec![1e-5; vertices.len()];
+        let weld = WeldGeometry {
+            vertices: &vertices,
+            radii: &radii,
+            indices: &[],
+            ghosts: &[],
+        };
+        let grid = VertexGrid::new(&weld).unwrap();
+        let visits: usize = vertices.iter().map(|&p| grid.nearby(p).count()).sum();
+        assert_eq!(visits, vertices.len());
+    }
+
     #[test]
     fn invalid_faces_and_compacted_ids() {
         let v = vec![Vec3::ZERO, Vec3::X, Vec3::Z];

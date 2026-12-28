@@ -137,8 +137,8 @@ pub fn convex_interface_3d(
     let tol = 4. * f64::from(f32::EPSILON) * scale
         + min_f64(0.01 * scale, projection_error + 4. * (qa + qb));
     let excess = best - f64::from(proximity);
-    if ta.q == Quat::IDENTITY
-        && tb.q == Quat::IDENTITY
+    if ta.q.canonical_hemisphere() == Quat::IDENTITY
+        && tb.q.canonical_hemisphere() == Quat::IDENTITY
         && (n.abs() == DVec3::X || n.abs() == DVec3::Y || n.abs() == DVec3::Z)
     {
         // An axis-aligned projection is exact. A translated flush pose can

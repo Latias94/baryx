@@ -52,10 +52,13 @@ pub(super) fn ray_interval<const N: usize>(
     Some((enter, exit))
 }
 
-/// A refined f32 hit can round below a later leaf's exact entry. Search the
-/// rest of its rounding bin, always bounded by the original query interval.
-pub(super) fn hit_limit(strict: f64, hit: f32) -> f64 {
-    crate::math::min_f64(strict, f64::from(hit.next_up()))
+/// The original query bound has already been applied in f64.
+pub(super) fn within_clip<const ROUNDED_HITS: bool>(entry: f64, clip: f32) -> bool {
+    if ROUNDED_HITS {
+        entry as f32 <= clip
+    } else {
+        entry <= f64::from(clip)
+    }
 }
 
 /// Keep the local callback range finite even for stationary rays whose

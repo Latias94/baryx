@@ -1,7 +1,7 @@
 //! NODE starts with the exact root box, then 64-byte nodes.
 //! LEAF stores original count, packet count, padded compact IDs, canonical
 //! vertices, CSR offsets, adjacency, ghost normals and the CSR corner stream.
-use super::{decode_vectors, point, push, read_vec, reserved, word};
+use super::{decode, decode_vectors, point, push, read_vec, reserved, word};
 use crate::{
     TriMesh3d,
     trimesh::{
@@ -75,7 +75,8 @@ fn validate_normal(v: [Vec3; 3], n: Vec3) -> Result<(), PhysicsError> {
 fn fans(mut b: &[u8], g: &Geometry<'_>, ghosts: &[[Vec3; 3]]) -> Result<VertexFans, PhysicsError> {
     let n = g.indices.len();
     let v = g.vertices.len();
-    let header = take(&mut b, 2 * v + 1 + 3 * n)?;
+    let ids = take(&mut b, v)?;
+    let header = take(&mut b, v + 1 + 3 * n)?;
     let mut radii = reserved(v)?;
     radii.resize(v, f64::INFINITY);
     for &ids in g.indices {
@@ -102,12 +103,9 @@ fn fans(mut b: &[u8], g: &Geometry<'_>, ghosts: &[[Vec3; 3]]) -> Result<VertexFa
     }
     // Reconstruct only the fan topology. Compare every serialized neighbor,
     // including EMPTY, independently of its angle code. Preserve BLAS order.
-    let (fans, angles) = weld.bake(g.normals, ghost_normals)?;
-    let expected = fans
-        .canon
-        .iter()
-        .chain(&fans.offsets)
-        .chain(fans.adjacent.iter().flatten());
+    let canon = decode(ids.as_chunks::<4>().0.iter().map(|w| word(w)))?;
+    let (fans, angles) = weld.restore_topology(canon, g.normals, ghost_normals)?;
+    let expected = fans.offsets.iter().chain(fans.adjacent.iter().flatten());
     let stored = header.as_chunks::<4>().0.iter().chain(b.as_chunks::<4>().0);
     if angles != g.angles
         || !stored

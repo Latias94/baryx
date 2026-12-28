@@ -269,7 +269,7 @@ impl Bvh4Tree2d {
         F: FnMut(&Bvh4Leaf2d, f32, f32) -> Option<f32>,
     {
         let mut best = None;
-        self.visit_ray_bounded(ray, ray.origin, limit, filter, mode, |leaf, entry, max| {
+        self.visit_ray_bounded::<true>(ray, ray.origin, limit, filter, mode, |leaf, entry, max| {
             record_hit(&mut best, leaf, leaf_eval(leaf, entry, max), max)
         });
         best.filter(|hit| hit.t <= limit)
@@ -285,7 +285,7 @@ impl Bvh4Tree2d {
         mode: SimdMode,
         visit: impl FnMut(&Bvh4Leaf2d, f32, f32) -> VisitControl,
     ) {
-        self.visit_ray_bounded(ray, ray.origin, ray.max_t, filter, mode, visit);
+        self.visit_ray_bounded::<false>(ray, ray.origin, ray.max_t, filter, mode, visit);
     }
 
     /// Visits leaves by increasing squared point-to-box distance within each node.
@@ -328,7 +328,7 @@ impl Bvh4Tree2d {
         );
     }
 
-    fn visit_ray_bounded(
+    fn visit_ray_bounded<const ROUNDED_HITS: bool>(
         &self,
         ray: Ray2d,
         upper: Vec2,
@@ -347,11 +347,16 @@ impl Bvh4Tree2d {
                 ],
                 [f64::from(ray.dir.x), f64::from(ray.dir.y)],
                 [(b.min.x, b.max.x), (b.min.y, b.max.y)],
-                super::slab::hit_limit(strict, max),
+                strict,
                 0.,
             ) else {
                 return VisitControl::Continue;
             };
+            // Only refined hits compete in f32 rounding bins. A visitor's
+            // explicit clip is a closed endpoint in the original interval.
+            if !super::slab::within_clip::<ROUNDED_HITS>(entry, max) {
+                return VisitControl::Continue;
+            }
             // A reciprocal product can overshoot even an exact endpoint.
             visit(leaf, crate::math::min_f32(estimate, entry as f32), max)
         });
@@ -404,7 +409,7 @@ impl Bvh4Tree2d {
             return None;
         }
         let mut best = None;
-        self.visit_ray_bounded(
+        self.visit_ray_bounded::<true>(
             Ray2d {
                 origin: bounds.min,
                 dir,
@@ -727,21 +732,20 @@ impl StaticChunkBvh4_2d {
         max_t: f32,
         filter: CollisionFilter,
         mode: SimdMode,
-        mut leaf_eval: F,
+        leaf_eval: F,
     ) -> Option<RayHit2d>
     where
         F: FnMut(&Bvh4Leaf2d, f32, f32) -> Option<f32>,
     {
-        let mut best = None;
-        self.visit_ray_f64(
-            world_origin,
+        if !self.origin.is_finite() {
+            return None;
+        }
+        let local_ray = Ray2d {
+            origin: world_origin.sub_to_f32(self.origin),
             dir,
             max_t,
-            filter,
-            mode,
-            |leaf, entry, max| record_hit(&mut best, leaf, leaf_eval(leaf, entry, max), max),
-        );
-        best
+        };
+        self.tree.cast_ray(local_ray, filter, mode, leaf_eval)
     }
 
     /// Visits nearby ray candidates after subtracting the chunk origin in f64.

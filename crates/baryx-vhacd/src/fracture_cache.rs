@@ -401,7 +401,9 @@ pub fn build_fracture_blob_from_hulls(
         .iter()
         .zip(&chunks)
         .map(|(hull, chunk)| {
-            let q = DQuat::from_f32(chunk.local_transform.q);
+            // Use the same rotation representative as the exact interface
+            // test without changing the caller's serialized pose.
+            let q = DQuat::from_f32(chunk.local_transform.q.canonical_hemisphere());
             hull.vertices()
                 .iter()
                 .map(|&point| q.rotate_vec3(DVec3::from(point)))

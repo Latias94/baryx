@@ -45,6 +45,28 @@ fn rounded_down_polyline_hit_keeps_lower_index_tie() {
     }
 }
 #[test]
+fn polyline_respects_query_limit_immediately_below_one_third() {
+    let line = PolylineBvh2d::try_new(&[V::new(1., -1.), V::new(1., 1.)], &[[0, 1]]).unwrap();
+    let ray = Ray2d {
+        origin: V::ZERO,
+        dir: V::X * 3.,
+        max_t: f32::from_bits(0x3eaa_aaaa),
+    };
+    for mode in MODES {
+        assert!(line.raycast(ray, mode).is_none());
+        assert!(
+            line.raycast(
+                Ray2d {
+                    max_t: ray.max_t.next_up(),
+                    ..ray
+                },
+                mode
+            )
+            .is_some()
+        );
+    }
+}
+#[test]
 fn large_world_quarter_meter_edges_and_interior_diagonal() {
     let o = V::new(50_000., -37_500.);
     let v = tile(0., 0., 0.25).map(|p| o + p);

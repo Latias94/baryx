@@ -171,7 +171,9 @@ pub(crate) fn collect_ray(
             if c.finished() {
                 VisitControl::Stop
             } else {
-                VisitControl::Clip(c.max_t())
+                // The BVH accepts an exact endpoint. Keep the rest of the
+                // hit's rounding bin for ties, filtered by c.max_t() above.
+                VisitControl::Clip(c.max_t().next_up())
             }
         });
     }

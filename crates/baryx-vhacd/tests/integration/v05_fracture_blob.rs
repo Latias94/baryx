@@ -351,6 +351,27 @@ fn translated_thin_shards_keep_their_flush_bond() {
 }
 
 #[test]
+fn axis_aligned_bonds_are_invariant_under_quaternion_sign() {
+    let hull = ConvexHull3d::from_box(Vec3::splat(0.5)).unwrap();
+    let q = Quat::IDENTITY;
+    for distance in [1., 1. + f32::EPSILON] {
+        let cook = |a, b| {
+            let chunks = [(0., a), (distance, b)].map(|(x, q)| CookedFractureChunk {
+                local_transform: Transform3 { p: Vec3::X * x, q },
+                anchored: false,
+            });
+            build_fracture_blob_from_hulls(vec![hull.clone(); 2], chunks.to_vec(), 0., 1., 0.)
+                .unwrap()
+        };
+        let expected = cook(q, q);
+        assert_eq!(expected.bonds().len(), usize::from(distance == 1.));
+        for (a, b) in [(-q, q), (q, -q), (-q, -q)] {
+            assert_eq!(cook(a, b).bonds(), expected.bonds());
+        }
+    }
+}
+
+#[test]
 fn representable_gap_requires_the_same_proximity_after_translation() {
     let hull = ConvexHull3d::from_box(Vec3::splat(0.5)).unwrap();
     let gap = 1. / 128.;

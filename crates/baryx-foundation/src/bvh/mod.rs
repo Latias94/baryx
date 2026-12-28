@@ -153,6 +153,58 @@ mod tests {
             0.
         );
     }
+    #[test]
+    fn ray_visitor_clip_excludes_the_next_float_in_both_dimensions() {
+        macro_rules! check {
+            ($tree:ident, $leaf:ident, $area:ident, $v:ident, $ray:ident) => {{
+                let leaves = [0.5, 1., 1.0_f32.next_up()].map(|t| {
+                    let p = $v::X * t;
+                    $leaf {
+                        bounds: $area::new(p, p.max($v::X)),
+                        filter: CollisionFilter::ALL,
+                        leaf_id: t.to_bits(),
+                        tie_key: 0,
+                    }
+                });
+                let tree = $tree::build_sah(leaves.to_vec());
+                let ray = $ray {
+                    origin: $v::ZERO,
+                    dir: $v::X,
+                    max_t: 2.,
+                };
+                for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+                    let mut seen = Vec::new();
+                    tree.visit_ray(ray, CollisionFilter::ALL, mode, |leaf, _, _| {
+                        seen.push(f32::from_bits(leaf.leaf_id));
+                        VisitControl::Clip(1.)
+                    });
+                    assert_eq!(seen, [0.5, 1.]);
+
+                    // 1/25 lies just above its rounded f32 value. Only the
+                    // closest-hit path may keep this leaf for tie breaking.
+                    let ray = $ray {
+                        dir: $v::X * 25.,
+                        ..ray
+                    };
+                    seen.clear();
+                    tree.visit_ray(ray, CollisionFilter::ALL, mode, |leaf, _, _| {
+                        seen.push(f32::from_bits(leaf.leaf_id));
+                        VisitControl::Clip(1. / 25.)
+                    });
+                    assert_eq!(seen, [0.5]);
+                    seen.clear();
+                    tree.cast_ray(ray, CollisionFilter::ALL, mode, |leaf, _, _| {
+                        seen.push(f32::from_bits(leaf.leaf_id));
+                        Some(1. / 25.)
+                    });
+                    assert_eq!(seen, [0.5, 1.]);
+                }
+            }};
+        }
+        check!(Bvh4Tree2d, Bvh4Leaf2d, Aabb2, Vec2, Ray2d);
+        check!(Bvh4Tree3d, Bvh4Leaf3d, Aabb3, Vec3, Ray3d);
+    }
+
     macro_rules! visitor_test {
         ($name:ident, $tree:ident, $manager:ident, $leaf:ident, $area:ident, $vec:ident, $ray:ident) => {
             #[test]

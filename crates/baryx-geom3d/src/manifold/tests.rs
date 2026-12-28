@@ -66,6 +66,23 @@ fn box_corner_frame_tracks_area_across_yaw_and_breaks_ties_toward_b() {
 }
 
 #[test]
+fn axis_aligned_interface_is_invariant_under_quaternion_sign() {
+    let h = ConvexHull3d::from_box(Vec3::splat(0.5)).unwrap();
+    for distance in [1., 1. + f32::EPSILON] {
+        let other = at(Vec3::X * distance);
+        let expected = convex_interface_3d(&h, I, &h, other, 0.);
+        assert_eq!(expected.map(|p| p.area), (distance == 1.).then_some(1.));
+        for qa in [I.q, -I.q] {
+            for qb in [I.q, -I.q] {
+                let a = Transform3 { q: qa, ..I };
+                let b = Transform3 { q: qb, ..other };
+                assert_eq!(convex_interface_3d(&h, a, &h, b, 0.), expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn tall_hulls_require_proximity_across_a_short_axis_gap() {
     let h = ConvexHull3d::from_box(Vec3::new(0.5, 1024., 0.5)).unwrap();
     for gap in [f32::EPSILON, 1. / 2048.] {

@@ -2,7 +2,7 @@
 #![warn(missing_docs)]
 use super::{
     ALL_FILTERS_OPEN_BIT, Bvh4BuildScratch3d, Bvh4Leaf3d, Bvh4Node3d, Bvh4Tree3d, CHILD_INDEX_MASK,
-    CollisionFilter, DynamicProxyId, EMPTY_SLOT, IS_LEAF_BIT, Ray3d, VisitControl,
+    CollisionFilter, DynamicProxyId, EMPTY_SLOT, IS_LEAF_BIT, Ray3d,
 };
 use crate::{
     PhysicsError,
@@ -114,9 +114,8 @@ impl Manager {
         mode: SimdMode,
         mut refine: impl FnMut(u32) -> Option<f32>,
     ) {
-        self.committed().visit_ray(ray, filter, mode, |leaf, _, _| {
-            refine(leaf.leaf_id).map_or(VisitControl::Continue, VisitControl::Clip)
-        });
+        self.committed()
+            .cast_ray(ray, filter, mode, |leaf, _, _| refine(leaf.leaf_id));
     }
     /// Visit candidate IDs nearest first along a Minkowski-inflated linear AABB sweep
     /// `[bounds + t * dir]` for `t` in `[0.0, max_t]`. Return a conservative upper bound on

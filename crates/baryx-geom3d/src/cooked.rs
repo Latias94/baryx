@@ -589,6 +589,23 @@ mod tests {
     }
 
     #[test]
+    fn zero_angle_back_to_back_faces_still_require_reverse_edges() {
+        let mut mesh = TriMesh3d::try_new(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            vec![[0, 1, 2], [1, 0, 2]],
+        )
+        .unwrap();
+        assert_eq!(mesh.edge_angles[0], [0; 3]);
+        assert_eq!(mesh.accel.fans.adjacent[0], [1; 3]);
+        CookedMeshBlob::cook(&mesh).verify_and_load().unwrap();
+        Arc::get_mut(&mut mesh.accel).unwrap().fans.adjacent[0][0] = u32::MAX;
+        assert_eq!(
+            CookedMeshBlob::cook(&mesh).verify_and_load().unwrap_err(),
+            BinaryMalformed
+        );
+    }
+
+    #[test]
     fn valid_digest_does_not_authorize_invalid_geometry_or_tree() {
         let mesh = TriMesh3d::try_new_with_ghost_halo(
             vec![Vec3::ZERO, Vec3::X, Vec3::Z],
@@ -864,6 +881,33 @@ mod tests {
             mesh.normals[2],
             mesh.vertices[4] - mesh.vertices[3],
         );
+        assert_eq!(
+            CookedMeshBlob::cook(&mesh).verify_and_load().unwrap_err(),
+            BinaryMalformed
+        );
+    }
+
+    #[test]
+    fn planar_wall_roundtrips_and_rejects_an_erased_diagonal() {
+        const SIDE: u32 = 60;
+        let mut vertices = Vec::new();
+        let mut faces = Vec::new();
+        for y in 0..SIDE {
+            for z in 0..SIDE {
+                vertices.push(Vec3::new(0., y as f32, z as f32));
+                if y + 1 < SIDE && z + 1 < SIDE {
+                    let i = y * SIDE + z;
+                    faces.extend([[i, i + SIDE, i + 1], [i + 1, i + SIDE, i + SIDE + 1]]);
+                }
+            }
+        }
+        let mut mesh = TriMesh3d::try_new(vertices, faces).unwrap();
+        let blob = CookedMeshBlob::cook(&mesh);
+        let copy = blob.verify_and_load().unwrap();
+        assert_eq!(copy.accel.fans.adjacent[0][1], 1);
+        assert_eq!(CookedMeshBlob::cook(&copy), blob);
+        Arc::get_mut(&mut mesh.accel).unwrap().fans.adjacent[0][1] = u32::MAX;
+        mesh.edge_angles[0][1] = 0;
         assert_eq!(
             CookedMeshBlob::cook(&mesh).verify_and_load().unwrap_err(),
             BinaryMalformed
