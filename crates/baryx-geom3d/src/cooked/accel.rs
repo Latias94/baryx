@@ -1,16 +1,16 @@
-//! Revision 2. NODE starts with the exact root box, then 64-byte nodes.
+//! NODE starts with the exact root box, then 64-byte nodes.
 //! LEAF stores original count, packet count, padded compact IDs, canonical
 //! vertices, CSR offsets, adjacency, ghost normals and the CSR corner stream.
-use super::{point, push, read_vec, word};
+use super::{decode, point, push, read_vec, reserved, word};
 use crate::{
     TriMesh3d,
     trimesh::{
-        dihedral,
+        WeldGeometry, accumulate_weld_radii, coincident, dihedral,
         qbvh::{Accel, EMPTY, Geometry, LEAF, MAX_DEPTH, Node, Packet, VertexFans},
         triangle_normal,
     },
 };
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 use baryx_foundation::{
     error::PhysicsError::{self, *},
     math::{Aabb3, Vec3},
@@ -60,12 +60,7 @@ fn take<'a>(b: &mut &'a [u8], count: usize) -> Result<&'a [u8], PhysicsError> {
     Ok(data)
 }
 fn words(b: &mut &[u8], count: usize) -> Result<Vec<u32>, PhysicsError> {
-    Ok(take(b, count)?
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| word(b))
-        .collect())
+    decode(take(b, count)?.as_chunks::<4>().0.iter().map(|b| word(b)))
 }
 fn validate_normal(v: [Vec3; 3], n: Vec3) -> Result<(), PhysicsError> {
     if !n.is_finite() {
@@ -84,19 +79,32 @@ fn fans(mut b: &[u8], g: &Geometry<'_>, ghosts: &[[Vec3; 3]]) -> Result<VertexFa
     let n = g.indices.len();
     let v = g.vertices.len();
     let canon = words(&mut b, v)?;
+    let mut radii = reserved(v)?;
+    radii.resize(v, f64::INFINITY);
+    for &ids in g.indices {
+        accumulate_weld_radii(&mut radii, ids, ids.map(|i| g.vertices[i as usize]));
+    }
+    let weld = WeldGeometry {
+        vertices: g.vertices,
+        radii: &radii,
+        indices: g.indices,
+        ghosts,
+    };
     let offsets = words(&mut b, v + 1)?;
-    let adjacent: Vec<_> = take(&mut b, 3 * n)?
-        .as_chunks::<12>()
-        .0
-        .iter()
-        .map(|p| [word(p), word(&p[4..]), word(&p[8..])])
-        .collect();
-    let ghost_normals: Vec<_> = take(&mut b, 3 * ghosts.len())?
-        .as_chunks::<12>()
-        .0
-        .iter()
-        .map(|b| read_vec(b))
-        .collect();
+    let adjacent = decode(
+        take(&mut b, 3 * n)?
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|p| [word(p), word(&p[4..]), word(&p[8..])]),
+    )?;
+    let ghost_normals = decode(
+        take(&mut b, 3 * ghosts.len())?
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|b| read_vec(b)),
+    )?;
     for (&face, &normal) in ghosts.iter().zip(&ghost_normals) {
         validate_normal(face, normal)?;
     }
@@ -111,9 +119,16 @@ fn fans(mut b: &[u8], g: &Geometry<'_>, ghosts: &[[Vec3; 3]]) -> Result<VertexFa
     let corners = words(&mut b, count)?;
     // Check CSR partition and unique incidence in a single pass. Ghost corners
     // need not have a matching real vertex, so only real incidence is mandatory.
-    let mut owner = vec![EMPTY; 3 * (n + ghosts.len())];
+    let mut owner = reserved(3 * (n + ghosts.len()))?;
+    owner.resize(3 * (n + ghosts.len()), EMPTY);
     for (i, &cv) in canon.iter().enumerate() {
-        if cv != EMPTY && canon.get(cv as usize) != Some(&cv) {
+        let c = cv as usize;
+        if (cv != EMPTY) != radii[i].is_finite()
+            || (cv != EMPTY
+                && (canon.get(c) != Some(&cv)
+                    || !radii[c].is_finite()
+                    || !coincident((g.vertices[i], radii[i]), (g.vertices[c], radii[c]))))
+        {
             return Err(BinaryMalformed);
         }
         let range = offsets[i] as usize..offsets[i + 1] as usize;
@@ -123,7 +138,14 @@ fn fans(mut b: &[u8], g: &Geometry<'_>, ghosts: &[[Vec3; 3]]) -> Result<VertexFa
         }
         for &corner in fan {
             let slot = owner.get_mut(corner as usize).ok_or(BinaryMalformed)?;
-            if *slot != EMPTY {
+            let j = corner as usize / 3;
+            if *slot != EMPTY
+                || (j >= n
+                    && !coincident(
+                        weld.corner(j, corner as usize % 3),
+                        (g.vertices[c], radii[c]),
+                    ))
+            {
                 return Err(BinaryMalformed);
             }
             *slot = cv;
@@ -145,7 +167,11 @@ fn fans(mut b: &[u8], g: &Geometry<'_>, ghosts: &[[Vec3; 3]]) -> Result<VertexFa
                 let j = j as usize;
                 if j >= n + ghosts.len()
                     || j == i
-                    || !(0..3).any(|k| owner[3 * j + k] == b && owner[3 * j + (k + 1) % 3] == a)
+                    || !(0..3).any(|k| {
+                        owner[3 * j + k] == b
+                            && owner[3 * j + (k + 1) % 3] == a
+                            && weld.reversed(i, e, j, k)
+                    })
                 {
                     return Err(BinaryMalformed);
                 }
@@ -190,8 +216,9 @@ pub(super) fn restore(
         return Err(BinaryMalformed);
     }
     let mut tree = Accel::new(bounds, fans);
-    let mut seen = vec![false; n];
-    let mut packets = Vec::with_capacity(count);
+    let mut seen = reserved(n)?;
+    seen.resize(n, false);
+    let mut packets = reserved(count)?;
     tree.packets
         .try_reserve_exact(count)
         .map_err(|_| CapacityExceeded)?;
@@ -223,8 +250,9 @@ pub(super) fn restore(
     }
     // Only earlier nodes are addressable. Consuming each child exactly once
     // excludes cycles, shared subtrees and orphans without recursion.
-    let mut pending: Vec<Option<(Aabb3, usize)>> = Vec::new();
-    tree.nodes.reserve_exact((nodes.len() - 24) / 64);
+    let node_count = (nodes.len() - 24) / 64;
+    let mut pending: Vec<Option<(Aabb3, usize)>> = reserved(node_count)?;
+    tree.nodes = reserved(node_count)?;
     for bytes in nodes[24..].as_chunks::<64>().0 {
         let mut node = Node::EMPTY_NODE;
         for (dst, data) in node

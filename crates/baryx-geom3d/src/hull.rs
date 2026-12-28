@@ -93,16 +93,15 @@ impl ConvexHull3d {
         if v.len() < 4 {
             return Err(DegenerateShape);
         }
-        match Self::cook_sorted(&v, radius, 1.0e-6) {
-            // Intersections rounded to f32 may leave nearly planar facets that
-            // cannot close at the finer tolerance. Retry up to the absolute
-            // planarity tolerance used by assemble, keeping all width checks.
-            Err(DegenerateShape) => Self::cook_sorted(&v, radius, 2.0e-5),
+        match Self::cook_sorted(&v, radius, Some(1.0e-6)) {
+            // Nearly coplanar triangles need not form a single convex polygon
+            // at the merge tolerance. Retry with the full f64 triangulation.
+            Err(DegenerateShape) => Self::cook_sorted(&v, radius, None),
             result => result,
         }
     }
 
-    fn cook_sorted(v: &[Vec3], radius: f32, tolerance: f32) -> Result<Self, PhysicsError> {
+    fn cook_sorted(v: &[Vec3], radius: f32, tolerance: Option<f32>) -> Result<Self, PhysicsError> {
         let mut polygons = quick_hull(v, tolerance)?;
         let mut remap = vec![usize::MAX; v.len()];
         for &i in polygons.iter().flatten() {
@@ -719,7 +718,7 @@ impl Triangle {
         }
     }
 }
-fn quick_hull(v: &[Vec3], tolerance: f32) -> Result<Vec<Vec<usize>>, PhysicsError> {
+fn quick_hull(v: &[Vec3], tolerance: Option<f32>) -> Result<Vec<Vec<usize>>, PhysicsError> {
     let mut vmin = v[0];
     let mut vmax = v[0];
     for &p in &v[1..] {
@@ -730,17 +729,27 @@ fn quick_hull(v: &[Vec3], tolerance: f32) -> Result<Vec<Vec<usize>>, PhysicsErro
     // tolerance in the same local frame, keeping the original vertex bits.
     let extent = (wide(vmax) - wide(vmin)) * 0.5;
     let max_extent = (extent.x + extent.y + extent.z) as f32;
-    let eps = max_f32(tolerance, 4.0 * f32::EPSILON * max_extent);
+    let eps = max_f32(
+        tolerance.unwrap_or_default(),
+        4.0 * f32::EPSILON * max_extent,
+    );
     let points: Vec<_> = v.iter().map(|&p| wide(p) - wide(vmin)).collect();
     let hull = crate::quickhull::build(
         &points,
         points.len(),
-        eps as f64,
+        if tolerance.is_some() {
+            f64::from(eps)
+        } else {
+            64. * f64::EPSILON * f64::from(max_extent)
+        },
         crate::quickhull::HullPolicy::Ordered,
     )
     .ok_or(DegenerateShape)?;
     if hull.faces.len() > u16::MAX as usize {
         return Err(CapacityExceeded);
+    }
+    if tolerance.is_none() {
+        return Ok(hull.faces.iter().map(|f| f.tri.to_vec()).collect());
     }
     let mut tris = hull
         .faces
@@ -844,6 +853,31 @@ mod tests {
     use super::*;
     use crate::Shape3d;
     use baryx_foundation::math::sin_cos;
+    #[test]
+    fn noisy_unit_cube_top_cooks_without_losing_closure() {
+        let mut seed = 71u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed as f32 / u32::MAX as f32
+        };
+        for trial in 0..500 {
+            let mut points = Vec::new();
+            for i in 0..8 {
+                points.push(Vec3::new(
+                    (i & 1) as f32,
+                    ((i >> 1) & 1) as f32,
+                    (i >> 2) as f32,
+                ));
+            }
+            for _ in 0..30 {
+                points.push(Vec3::new(random(), 1. + (random() - 0.5) * 6e-5, random()));
+            }
+            assert!(
+                ConvexHull3d::try_from_points(&points, 0.).is_ok(),
+                "trial {trial}"
+            );
+        }
+    }
     fn prism(n: usize) -> ConvexHull3d {
         let mut points = Vec::new();
         for i in 0..n {

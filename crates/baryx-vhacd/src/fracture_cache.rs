@@ -11,7 +11,7 @@ use baryx_foundation::{
         self, BinaryChecksum, BinaryMalformed, BinarySchema, CapacityExceeded, InvalidParameter,
     },
     hash::CanonicalHasher,
-    math::{Quat, Transform3, Vec3, canonicalize_zero_f32},
+    math::{Quat, Transform3, Vec3, canonicalize_zero_f32, max_f32},
 };
 
 /// Fracture archive signature.
@@ -425,7 +425,16 @@ pub fn build_fracture_blob_from_hulls(
     for (left, &(lo, hi)) in bounds.iter().enumerate() {
         for (right, &(other_lo, other_hi)) in bounds.iter().enumerate().skip(left + 1) {
             let gap = lo.max(other_lo) - hi.min(other_hi);
-            if gap.x > proximity || gap.y > proximity || gap.z > proximity {
+            // Include rounding of both transformed boxes before the more
+            // precise face test in the relative frame.
+            let scale = lo
+                .abs()
+                .max(hi.abs())
+                .max(other_lo.abs())
+                .max(other_hi.abs());
+            let tol = 16. * f32::EPSILON * max_f32(scale.x, max_f32(scale.y, scale.z));
+            let limit = proximity + tol;
+            if gap.x > limit || gap.y > limit || gap.z > limit {
                 continue;
             }
             let Some(interface) = baryx_geom3d::manifold::convex_interface_3d(

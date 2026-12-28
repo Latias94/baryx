@@ -130,6 +130,11 @@ impl Builder<'_> {
                 return None;
             }
         }
+        if !normal.is_finite()
+            || (opposite.is_none() && normal.dot(self.interior - self.points[tri[0]]) >= 0.0)
+        {
+            return None;
+        }
         let mut face = Face {
             tri,
             normal,
@@ -138,8 +143,16 @@ impl Builder<'_> {
             eye: tri[0],
             score: 0.0,
         };
+        self.conflicts(&mut face, candidates);
+        Some(face)
+    }
+
+    fn conflicts(&self, face: &mut Face, candidates: impl Iterator<Item = usize>) {
+        let mesh_cut = matches!(self.policy, HullPolicy::MeshCut);
+        face.score = 0.;
+        face.outside.clear();
         for idx in candidates {
-            if self.used[idx] || tri.contains(&idx) {
+            if self.used[idx] || face.tri.contains(&idx) {
                 continue;
             }
             let distance = face.distance(self.points[idx]);
@@ -151,8 +164,26 @@ impl Builder<'_> {
                 }
             }
         }
-        Some(face)
     }
+}
+
+// A unique successor and a traversal covering every edge exactly once prove
+// unit indegree and connectedness. A second loop would pinch the apex.
+fn single_cycle(next: &BTreeMap<usize, usize>) -> bool {
+    let Some(&start) = next.keys().next() else {
+        return false;
+    };
+    let mut at = start;
+    for step in 1..=next.len() {
+        let Some(&to) = next.get(&at) else {
+            return false;
+        };
+        at = to;
+        if at == start {
+            return step >= 3 && step == next.len();
+        }
+    }
+    false
 }
 
 /// Closed triangulation of a possibly vertex-limited hull.
@@ -231,16 +262,22 @@ pub fn build_with_support(
         builder.used[i] = true;
     }
 
-    let mesh_cut = matches!(policy, HullPolicy::MeshCut);
     let mut orphans = Vec::new();
     let mut visible = alloc::collections::BTreeSet::new();
     let mut cap = Vec::new();
 
     let mut stack = Vec::new();
-    for _ in 4..limit.min(points.len()) {
-        let mut active = faces
-            .iter()
-            .filter(|(_, f)| f.score > eps && !builder.used[f.eye]);
+    let mut accepted = 4;
+    while accepted < limit.min(points.len()) {
+        // Several faces may name the same eye. Rebuild stale lists even if
+        // the last cap was rejected. Voxel support may have supplied only
+        // the winning point, so its local list alone is insufficient.
+        for face in faces.values_mut() {
+            if face.score > eps && builder.used[face.eye] {
+                builder.conflicts(face, 0..points.len());
+            }
+        }
+        let mut active = faces.iter().filter(|(_, f)| f.score > eps);
         let best = if matches!(policy, HullPolicy::Ordered) {
             active.next()
         } else {
@@ -250,6 +287,7 @@ pub fn build_with_support(
         let eye = best.eye;
         builder.used[eye] = true;
         let mut horizon = BTreeMap::new();
+        let mut simple = true;
         orphans.clear();
         visible.clear();
         stack.push(start);
@@ -267,21 +305,27 @@ pub fn build_with_support(
                 if faces[&twin].distance(points[eye]) > eps {
                     stack.push(twin);
                 } else {
-                    horizon.insert((u, v), ());
+                    simple &= horizon.insert(u, v).is_none();
                 }
             }
         }
-        if horizon.len() < 3 {
+        if !simple || !single_cycle(&horizon) {
             continue;
         }
-        if mesh_cut {
-            orphans.retain(|&id| !builder.used[id]);
-        }
+        orphans.retain(|&id| !builder.used[id]);
         orphans.sort_unstable();
         orphans.dedup();
 
         cap.clear();
-        let valid = horizon.into_keys().all(|(u, v)| {
+        let valid = horizon.into_iter().all(|(u, v)| {
+            // Each rim edge replaces its visible owner. The simple cycle
+            // pairs all radial edges uniquely and the eye must be new.
+            if !twins.get(&(u, v)).is_some_and(|id| visible.contains(id))
+                || twins.contains_key(&(v, eye))
+                || twins.contains_key(&(eye, u))
+            {
+                return false;
+            }
             if let Some(mut face) = builder.face([u, v, eye], None, orphans.iter().copied()) {
                 if matches!(policy, HullPolicy::Voxel) {
                     // A grazing cap can expose points absent from the visible
@@ -309,6 +353,7 @@ pub fn build_with_support(
         });
         // A failed cap consumes the eye and keeps the previous closed hull.
         if valid {
+            accepted += 1;
             for &id in &visible {
                 for e in faces.remove(&id)?.edges() {
                     twins.remove(&e);
@@ -316,9 +361,7 @@ pub fn build_with_support(
             }
             for face in cap.drain(..) {
                 for e in face.edges() {
-                    if twins.insert(e, next_id).is_some() {
-                        return None;
-                    }
+                    twins.insert(e, next_id);
                 }
                 faces.insert(next_id, face);
                 next_id += 1;
@@ -332,4 +375,46 @@ pub fn build_with_support(
         faces: faces.into_values().collect(),
         interior,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_eye_preserves_the_next_conflict_and_vertex_budget() {
+        let points = [
+            DVec3::ZERO,
+            DVec3::X,
+            DVec3::Y,
+            DVec3::Z,
+            DVec3::new(0.45, 0.45, 0.45),
+            DVec3::new(0.4, 0.4, 0.4),
+        ];
+        let mut reject = true;
+        let hull = build_with_support(&points, 5, 1e-8, HullPolicy::Voxel, |_, _, prior, _| {
+            if core::mem::take(&mut reject) {
+                Some((1., usize::MAX))
+            } else {
+                prior
+            }
+        })
+        .unwrap();
+        let vertices = hull.vertices(&points);
+        assert_eq!(vertices.len(), 5);
+        assert!(vertices.contains(&points[5]));
+        assert!(!vertices.contains(&points[4]));
+    }
+    #[test]
+    fn horizon_excludes_disconnected_loops_and_pinches() {
+        assert!(!single_cycle(&BTreeMap::from([
+            (0, 1),
+            (1, 2),
+            (2, 0),
+            (3, 4),
+            (4, 5),
+            (5, 3)
+        ])));
+        assert!(!single_cycle(&BTreeMap::from([(0, 1), (1, 2), (2, 1)])));
+    }
 }

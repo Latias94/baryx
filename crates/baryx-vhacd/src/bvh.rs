@@ -348,6 +348,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn noisy_cube_caps_are_outward_and_form_a_closed_sphere() {
+        use crate::quickhull::{HullPolicy, build_with_support};
+        use alloc::collections::BTreeMap;
+        let mut seed = 913u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            f64::from(seed) / f64::from(u32::MAX)
+        };
+        for (policy, trials) in [(HullPolicy::Voxel, 200), (HullPolicy::MeshCut, 300)] {
+            for trial in 0..trials {
+                let mut points = Vec::new();
+                for i in 0..60 {
+                    let mut p = [random(), random(), random()];
+                    p[i % 3] = (i % 2) as f64 + (random() - 0.5) * 4e-5;
+                    points.push(DVec3::new(p[0], p[1], p[2]));
+                }
+                let bvh = PointBvh::from_points(&points);
+                let mut stack = Vec::new();
+                let eps = 1e-5;
+                let hull =
+                    build_with_support(&points, points.len(), eps, policy, |n, h, best, used| {
+                        bvh.farthest_above_plane(n, h, eps, best, used, &mut stack)
+                    })
+                    .unwrap();
+                let mut edges = BTreeMap::new();
+                for (id, face) in hull.faces.iter().enumerate() {
+                    let [a, b, c] = face.tri;
+                    assert!(
+                        face.normal.dot(hull.interior - points[a]) < 0.,
+                        "trial {trial}"
+                    );
+                    for edge in [(a, b), (b, c), (c, a)] {
+                        assert!(edges.insert(edge, id).is_none());
+                    }
+                }
+                // Every twin exists and every face is reachable through twins.
+                let mut seen = alloc::vec![false; hull.faces.len()];
+                let mut pending = alloc::vec![0];
+                while let Some(id) = pending.pop() {
+                    if core::mem::replace(&mut seen[id], true) {
+                        continue;
+                    }
+                    let [a, b, c] = hull.faces[id].tri;
+                    pending.extend([edges[&(b, a)], edges[&(c, b)], edges[&(a, c)]]);
+                }
+                assert!(seen.into_iter().all(|v| v), "trial {trial}");
+                assert_eq!(
+                    hull.vertices(&points).len() + hull.faces.len(),
+                    edges.len() / 2 + 2,
+                    "trial {trial}"
+                );
+            }
+        }
+    }
+    #[test]
     fn zero_distance_projection() {
         let bvh = TriBvh::from_triangles(alloc::vec![[DVec3::ZERO, DVec3::X, DVec3::Y]]);
         assert_eq!(

@@ -100,7 +100,7 @@ pub(crate) struct Accel {
     pub nodes: Vec<Node>,
     pub packets: Vec<Packet>,
     base: [f32; 3],
-    step: [f32; 3],
+    step: [f64; 3],
     pub(crate) bounds: Aabb3,
     pub(crate) fans: VertexFans,
 }
@@ -252,6 +252,8 @@ impl Node {
         child: [EMPTY; 4],
     };
 }
+const WIDE_STEP: f64 = f32::MAX as f64 / 65536.;
+
 impl Accel {
     pub fn build(
         faces: &mut [Face],
@@ -281,7 +283,14 @@ impl Accel {
             if span == 0. {
                 0.
             } else {
-                ((span / 65534.) as f32).next_up()
+                let step = span / 65534.;
+                // Keep the two SIMD operations for ordinary spans. Near the
+                // f32 limit the product can overflow before adding the base.
+                if step > WIDE_STEP {
+                    step
+                } else {
+                    f64::from((step as f32).next_up())
+                }
             }
         });
         Self {
@@ -346,10 +355,16 @@ impl Accel {
         if step == 0. {
             return 0;
         }
-        let mut q = ((x as f64 - base as f64) / step as f64) as u16;
+        let mut q = ((x as f64 - base as f64) / step) as u16;
         // Check the actual two rounded operations used by the SIMD decoder,
         // including cancellation near zero and axes with large offsets.
-        let decode = |q: u16| base + step * f32::from(q);
+        let decode = |q: u16| {
+            if step > WIDE_STEP {
+                self.decode_wide(k, q)
+            } else {
+                base + step as f32 * f32::from(q)
+            }
+        };
         if upper {
             while q < u16::MAX && decode(q) < x {
                 q += 1;
@@ -362,12 +377,19 @@ impl Accel {
         q
     }
     #[inline]
+    fn decode_wide(&self, k: usize, q: u16) -> f32 {
+        (f64::from(self.base[k]) + self.step[k] * f64::from(q)) as f32
+    }
+    #[inline]
     pub fn slab<S: Simd4>(&self, s: S, node: &Node, k: usize) -> (S::F32s, S::F32s) {
         let decode = |q: [u16; 4]| {
+            if self.step[k] > WIDE_STEP {
+                return s.load_f32s(&q.map(|v| self.decode_wide(k, v)));
+            }
             let v = s.load_f32s(&q.map(f32::from));
             s.add(
                 s.splat_f32(self.base[k]),
-                s.mul(s.splat_f32(self.step[k]), v),
+                s.mul(s.splat_f32(self.step[k] as f32), v),
             )
         };
         (decode(node.lo[k]), decode(node.hi[k]))
@@ -731,6 +753,23 @@ impl TriMesh3d {
 mod tests {
     use super::*;
     use alloc::vec;
+    #[test]
+    fn extreme_span_decodes_finite_conservative_slabs() {
+        use baryx_foundation::simd::Scalar4Token;
+        for x in [1.7e38, f32::MAX * 0.5] {
+            let mesh =
+                TriMesh3d::try_new(vec![Vec3::X * -x, Vec3::X * x, Vec3::Y], vec![[0, 1, 2]])
+                    .unwrap();
+            let tree = &mesh.accel;
+            let (lo, hi) = tree.slab(Scalar4Token, &tree.nodes[0], 0);
+            assert!(lo.0[0].is_finite() && lo.0[0] <= -x);
+            assert!(hi.0[0].is_finite() && hi.0[0] >= x);
+            let restored = crate::CookedMeshBlob::cook(&mesh)
+                .verify_and_load()
+                .unwrap();
+            assert_eq!(restored.accel.nodes, tree.nodes);
+        }
+    }
     #[test]
     fn swept_aabb_plane_filter_retains_boundary_and_rejects_separated_slabs() {
         let vertices = vec![Vec3::ZERO, Vec3::new(4., 4., 0.), Vec3::new(0., 0., 4.)];

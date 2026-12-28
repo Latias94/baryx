@@ -300,3 +300,38 @@ fn partial_face_overlap_integrates_only_the_common_polygon() {
     assert_eq!(bond.area, 0.375);
     assert_eq!(bond.centroid, Vec3::new(0.5, 0.25, 0.125));
 }
+
+#[test]
+fn translated_thin_shards_keep_their_flush_bond() {
+    let origin = Vec3::new(10., 5., -7.);
+    let q = Quat::from_axis_angle(Vec3::new(1., 2., 3.).normalize_or_zero(), 0.73);
+    // Bake two independently rounded, partially overlapping faces.
+    let shard = |center: Vec3| {
+        let mut vertices = Vec::new();
+        for i in 0..8 {
+            let local = Vec3::new(
+                if i & 1 == 0 { -0.125 } else { 0.125 },
+                if i & 2 == 0 { -0.25 } else { 0.25 },
+                if i & 4 == 0 { -0.025 } else { 0.025 },
+            );
+            vertices.push(origin + q.rotate(center + local));
+        }
+        ConvexHull3d::try_from_points(&vertices, 0.).unwrap()
+    };
+    let hulls = vec![
+        shard(-Vec3::X * 0.125),
+        shard(Vec3::X * 0.125 + Vec3::Y * 0.1),
+    ];
+    let blob =
+        build_fracture_blob_from_hulls(hulls, vec![CookedFractureChunk::default(); 2], 0., 1., 0.)
+            .unwrap();
+    assert_eq!(blob.bonds().len(), 1);
+    assert!((blob.bonds()[0].area - 0.4 * 0.05).abs() < 2e-6);
+
+    let h = ConvexHull3d::from_box(Vec3::new(0.025, 0.25, 0.025)).unwrap();
+    let mut chunks = vec![CookedFractureChunk::default(); 2];
+    chunks[0].local_transform.p = origin;
+    chunks[1].local_transform.p = origin + Vec3::X * 0.05;
+    let blob = build_fracture_blob_from_hulls(vec![h; 2], chunks, 0., 1., 0.).unwrap();
+    assert_eq!(blob.bonds().len(), 1);
+}

@@ -1,9 +1,9 @@
-//! Little-endian mesh interchange. Both versions have a 52-byte header and a directory of
+//! Little-endian mesh interchange. Canonical v1 has a 52-byte header and a directory of
 //! (tag, byte offset, byte length, alignment) u32 tuples. All offsets are absolute.
 //! Payload starts with the literal BARYXMSH.v1 and a NUL, followed by 4-byte aligned
 //! sections in tag order. BLAKE3 covers the entire payload including zero padding.
-//! Cook revision 2 stores a quantized postorder BVH4 and welded vertex fans.
-//! Revision 1 assets require offline recooking. Schema 2 optionally adds MATI.
+//! The required sections store a quantized postorder BVH4 and welded vertex fans.
+//! HALO and MATI are independent optional trailing sections.
 mod accel;
 use crate::{BackFaceMode, TriMesh3d};
 use alloc::sync::Arc;
@@ -19,12 +19,21 @@ use baryx_foundation::{
 const HEADER: usize = 52;
 const DOMAIN: &str = "BARYXMSH.v1";
 const MAGIC: &[u8; 8] = b"BARYXMSH";
-// Schema 1, little endian, 4-byte alignment, cook parameters 2.
-const VERSION: [u8; 8] = [1, 0, 0, 0, 0, 4, 2, 0];
-const VERSION_MATERIALS: [u8; 8] = [2, 0, 0, 0, 0, 4, 2, 0];
+// Schema 1, little endian, 4-byte alignment, cook revision 1.
+const VERSION: [u8; 8] = [1, 0, 0, 0, 0, 4, 1, 0];
 const TAGS: [[u8; 4]; 9] = [
     *b"VERT", *b"TRIS", *b"ORIG", *b"NORM", *b"EDGE", *b"NODE", *b"LEAF", *b"HALO", *b"MATI",
 ];
+fn reserved<T>(len: usize) -> Result<Vec<T>, PhysicsError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| CapacityExceeded)?;
+    Ok(v)
+}
+fn decode<T>(items: impl ExactSizeIterator<Item = T>) -> Result<Vec<T>, PhysicsError> {
+    let mut v = reserved(items.len())?;
+    v.extend(items);
+    Ok(v)
+}
 fn word(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
@@ -64,11 +73,7 @@ impl CookedMeshBlob {
         let start = HEADER + 16 * count;
         let mut b = vec![0; start];
         b[..8].copy_from_slice(MAGIC);
-        b[8..16].copy_from_slice(if materials.is_empty() {
-            &VERSION
-        } else {
-            &VERSION_MATERIALS
-        });
+        b[8..16].copy_from_slice(&VERSION);
         b[48..52].copy_from_slice(&(count as u32).to_le_bytes());
         b.extend(DOMAIN.as_bytes());
         b.push(0);
@@ -248,8 +253,7 @@ impl CookedMeshBlob {
         if b.len() < 16 {
             return Err(BinaryMalformed);
         }
-        let v2 = b[8..16] == VERSION_MATERIALS;
-        if !v2 && b[8..16] != VERSION {
+        if b[8..16] != VERSION {
             return Err(BinarySchema);
         }
         if b.len() < HEADER || b.len() > u32::MAX as usize || !b.len().is_multiple_of(4) {
@@ -267,7 +271,7 @@ impl CookedMeshBlob {
         if b.len() < cursor || &b[start..cursor] != b"BARYXMSH.v1\0" {
             return Err(BinaryMalformed);
         }
-        let has_materials = v2 && &b[start - 16..start - 12] == b"MATI";
+        let has_materials = &b[start - 16..start - 12] == b"MATI";
         if !(7..=8).contains(&(count - usize::from(has_materials))) {
             return Err(BinaryMalformed);
         }
@@ -343,39 +347,39 @@ impl CookedMeshBlob {
         // Each charged real triangle covers at most one packet and one node.
         // Include discarded input faces so metadata cannot bypass the budget.
         budget.charge(BinaryLimitKind::Triangles, original_count + halo.len() / 36)?;
-        let normals: Vec<_> = normals
-            .as_chunks::<12>()
-            .0
-            .iter()
-            .map(|b| read_vec(b))
-            .collect();
+        if [verts, normals, halo].iter().any(|section| {
+            section
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|w| word(w) == (-0.0f32).to_bits())
+        }) {
+            return Err(BinaryMalformed);
+        }
+        let normals = decode(normals.as_chunks::<12>().0.iter().map(|b| read_vec(b)))?;
         if normals.iter().any(|p| !p.is_finite()) {
             return Err(NonFinite);
         }
-        let originals: Vec<_> = ids.as_chunks::<4>().0.iter().map(|v| word(v)).collect();
+        let originals = decode(ids.as_chunks::<4>().0.iter().map(|v| word(v)))?;
         if originals.windows(2).any(|p| p[0] >= p[1])
             || originals.iter().any(|&i| i as usize >= original_count)
         {
             return Err(BinaryMalformed);
         }
-        let vertices: Vec<_> = verts
-            .as_chunks::<12>()
-            .0
-            .iter()
-            .map(|v| read_vec(v))
-            .collect();
-        let indices: Vec<_> = faces
-            .as_chunks::<12>()
-            .0
-            .iter()
-            .map(|p| [word(p), word(&p[4..]), word(&p[8..])])
-            .collect();
-        let ghosts: Vec<_> = halo
-            .as_chunks::<36>()
-            .0
-            .iter()
-            .map(|p| [read_vec(p), read_vec(&p[12..]), read_vec(&p[24..])])
-            .collect();
+        let vertices = decode(verts.as_chunks::<12>().0.iter().map(|v| read_vec(v)))?;
+        let indices = decode(
+            faces
+                .as_chunks::<12>()
+                .0
+                .iter()
+                .map(|p| [word(p), word(&p[4..]), word(&p[8..])]),
+        )?;
+        let ghosts = decode(
+            halo.as_chunks::<36>()
+                .0
+                .iter()
+                .map(|p| [read_vec(p), read_vec(&p[12..]), read_vec(&p[24..])]),
+        )?;
         if vertices
             .iter()
             .chain(ghosts.iter().flatten())
@@ -398,12 +402,13 @@ impl CookedMeshBlob {
         {
             return Err(DegenerateShape);
         }
-        let edge_angles: Vec<_> = edges
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .map(|e| [e[0] as i8, e[1] as i8, e[2] as i8])
-            .collect();
+        let edge_angles = decode(
+            edges
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|e| [e[0] as i8, e[1] as i8, e[2] as i8]),
+        )?;
         let accel = accel::restore(
             nodes,
             &leaves[4..],
@@ -425,13 +430,15 @@ impl CookedMeshBlob {
             original_count,
             ghosts,
             back_face_mode: BackFaceMode::CollideWithBackFaces,
-            material_ids: materials
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .copied()
-                .map(u16::from_le_bytes)
-                .collect(),
+            material_ids: decode(
+                materials
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u16::from_le_bytes),
+            )?
+            .into(),
         })
     }
 }
@@ -549,6 +556,9 @@ mod tests {
         let bytes = CookedMeshBlob::cook(&mesh).0;
         let start = HEADER + 16 * 8;
         for (section, bits, error) in [
+            (0, (-0.0f32).to_bits(), BinaryMalformed),
+            (3, (-0.0f32).to_bits(), BinaryMalformed),
+            (7, (-0.0f32).to_bits(), BinaryMalformed),
             (0, f32::NAN.to_bits(), NonFinite),
             (1, u32::MAX, DegenerateShape),
             (2, u32::MAX, BinaryMalformed),
@@ -559,7 +569,14 @@ mod tests {
             (7, f32::NEG_INFINITY.to_bits(), NonFinite),
         ] {
             let mut bad = bytes.clone();
-            let i = word(&bad[HEADER + 16 * section + 4..]) as usize;
+            let mut i = word(&bad[HEADER + 16 * section + 4..]) as usize;
+            if bits == (-0.0f32).to_bits() {
+                // Flip only the sign of an existing zero, preserving geometry.
+                if section == 7 {
+                    i += 4;
+                }
+                assert_eq!(word(&bad[i..]), 0);
+            }
             bad[i..i + 4].copy_from_slice(&bits.to_le_bytes());
             let sum = digest(&bad[start..]);
             bad[16..48].copy_from_slice(&sum);
@@ -675,6 +692,12 @@ mod tests {
             mesh.with_triangle_materials(vec![42]).unwrap(),
         ] {
             let blob = CookedMeshBlob::cook(&mesh);
+            assert_eq!(&blob.0[8..16], &[1, 0, 0, 0, 0, 4, 1, 0]);
+            for byte in [8, 14] {
+                let mut invalid = blob.0.clone();
+                invalid[byte] = 2;
+                assert_eq!(CookedMeshBlob::from_bytes(invalid), Err(BinarySchema));
+            }
             let loaded = blob
                 .load_with_back_face_mode(BackFaceMode::IgnoreBackFaces)
                 .unwrap();
@@ -687,6 +710,84 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn forged_welds_and_displaced_ghosts_fail_with_valid_checksums() {
+        let far = Vec3::X * 100.;
+        let mut mesh = TriMesh3d::try_new(
+            vec![
+                Vec3::ZERO,
+                Vec3::Z,
+                Vec3::X,
+                far,
+                far + Vec3::Z,
+                far + Vec3::X,
+            ],
+            vec![[0, 1, 2], [3, 4, 5]],
+        )
+        .unwrap();
+        let fans = &mut Arc::get_mut(&mut mesh.accel).unwrap().fans;
+        fans.canon.fill(0);
+        fans.offsets[1..].fill(6);
+        fans.corners = (0..6).collect();
+        assert_eq!(
+            CookedMeshBlob::cook(&mesh).verify_and_load().unwrap_err(),
+            BinaryMalformed
+        );
+
+        let mut mesh = TriMesh3d::try_new_with_ghost_halo(
+            vec![Vec3::ZERO, Vec3::Z, Vec3::X],
+            vec![[0, 1, 2]],
+            vec![[Vec3::X, Vec3::Z, Vec3::X + Vec3::Z]],
+        )
+        .unwrap()
+        .with_triangle_materials(vec![42])
+        .unwrap();
+        let blob = CookedMeshBlob::cook(&mesh);
+        assert_eq!(&blob.0[8..16], &VERSION);
+        assert_eq!(CookedMeshBlob::cook(&blob.verify_and_load().unwrap()), blob);
+        for p in &mut mesh.ghosts[0] {
+            *p += far;
+        }
+        assert_eq!(
+            CookedMeshBlob::cook(&mesh).verify_and_load().unwrap_err(),
+            BinaryMalformed
+        );
+    }
+
+    #[test]
+    fn adjacent_edges_must_match_each_other_even_with_a_common_representative() {
+        // Both split endpoints are within 10 microns of vertex zero, but
+        // their separation is 16 microns. They cannot form a shared edge.
+        let mut mesh = TriMesh3d::try_new(
+            vec![
+                Vec3::ZERO,
+                -Vec3::X,
+                Vec3::Y,
+                Vec3::new(1e-6, 8e-6, 0.),
+                Vec3::X,
+                Vec3::Z,
+                Vec3::new(1e-6, -8e-6, 0.),
+                -Vec3::Z,
+            ],
+            vec![[0, 1, 2], [3, 4, 5], [4, 6, 7]],
+        )
+        .unwrap();
+        let fans = &mesh.accel.fans;
+        assert_eq!((fans.canon[3], fans.canon[6]), (0, 0));
+        assert_eq!(fans.adjacent[1][0], u32::MAX);
+        CookedMeshBlob::cook(&mesh).verify_and_load().unwrap();
+        Arc::get_mut(&mut mesh.accel).unwrap().fans.adjacent[1][0] = 2;
+        mesh.edge_angles[1][0] = crate::trimesh::dihedral(
+            mesh.normals[1],
+            mesh.normals[2],
+            mesh.vertices[4] - mesh.vertices[3],
+        );
+        assert_eq!(
+            CookedMeshBlob::cook(&mesh).verify_and_load().unwrap_err(),
+            BinaryMalformed
+        );
+    }
+
     #[test]
     fn multi_node_blas_and_absent_halo_roundtrip() {
         let mut v = Vec::new();

@@ -41,6 +41,42 @@ fn weld_radii(points: [Vec3; 3]) -> [f64; 3] {
     })
 }
 
+pub(crate) fn accumulate_weld_radii(radii: &mut [f64], ids: [u32; 3], points: [Vec3; 3]) {
+    for (id, radius) in ids.into_iter().zip(weld_radii(points)) {
+        let r = &mut radii[id as usize];
+        *r = min_f64(*r, radius);
+    }
+}
+
+pub(crate) fn coincident((a, ra): (Vec3, f64), (b, rb): (Vec3, f64)) -> bool {
+    let tol = min_f64(ra, rb);
+    (wide(a) - wide(b)).length_squared() <= tol * tol
+}
+
+// Proximity is not transitive. Sharing a representative does not by itself
+// prove that both endpoints of a reversed edge coincide.
+pub(crate) struct WeldGeometry<'a> {
+    pub vertices: &'a [Vec3],
+    pub radii: &'a [f64],
+    pub indices: &'a [[u32; 3]],
+    pub ghosts: &'a [[Vec3; 3]],
+}
+impl WeldGeometry<'_> {
+    pub(crate) fn corner(&self, face: usize, k: usize) -> (Vec3, f64) {
+        if let Some(ids) = self.indices.get(face) {
+            let i = ids[k] as usize;
+            (self.vertices[i], self.radii[i])
+        } else {
+            let points = self.ghosts[face - self.indices.len()];
+            (points[k], weld_radii(points)[k])
+        }
+    }
+    pub(crate) fn reversed(&self, i: usize, e: usize, j: usize, k: usize) -> bool {
+        coincident(self.corner(i, e), self.corner(j, (k + 1) % 3))
+            && coincident(self.corner(i, (e + 1) % 3), self.corner(j, k))
+    }
+}
+
 impl TriMesh3d {
     /// Validates all references, drops zero-area faces and bakes sorted edge adjacency.
     pub fn try_new(vertices: Vec<Vec3>, indices: Vec<[u32; 3]>) -> Result<Self, PhysicsError> {
@@ -99,10 +135,7 @@ impl TriMesh3d {
             if normal == Vec3::ZERO {
                 return false;
             }
-            for (id, radius) in ids.into_iter().zip(weld_radii([a, b, c])) {
-                let r = &mut radii[id as usize];
-                *r = min_f64(*r, radius);
-            }
+            accumulate_weld_radii(&mut radii, ids, [a, b, c]);
             let tri = normals.len();
             normals.push(normal);
             originals.push(original);
@@ -146,8 +179,9 @@ impl TriMesh3d {
                 if pj.x - pi.x > radii[vi] {
                     break;
                 }
-                let tol = min_f64(radii[vi], radii[vj]);
-                if canon[vj] == u32::MAX && (pj - pi).length_squared() <= tol * tol {
+                if canon[vj] == u32::MAX
+                    && coincident((vertices[vi], radii[vi]), (vertices[vj], radii[vj]))
+                {
                     canon[vj] = cid;
                 }
                 j += 1;
@@ -176,10 +210,9 @@ impl TriMesh3d {
                 .copied()
                 .take_while(|&i| f64::from(vertices[i as usize].x) - p.x <= weld_tol)
                 .find(|&i| {
-                    let tol = min_f64(weld_tol, radii[i as usize]);
-                    (wide(vertices[i as usize]) - p).length_squared() <= tol * tol
+                    canon[i as usize] == i
+                        && coincident((v, weld_tol), (vertices[i as usize], radii[i as usize]))
                 })
-                .map(|i| canon[i as usize])
         };
         let mut ghost_ids = Vec::with_capacity(ghosts.len());
         if !ghosts.is_empty() {
@@ -195,12 +228,18 @@ impl TriMesh3d {
                 ghost_ids.push(ids);
                 for e in 0..3 {
                     if let (Some(u), Some(v)) = (ids[(e + 1) % 3], ids[e]) {
-                        halo.entry((u, v)).or_insert_with(Vec::new).push(j);
+                        halo.entry((u, v)).or_insert_with(Vec::new).push((j, e));
                     }
                 }
             }
         }
         let mut adjacent = vec![[u32::MAX; 3]; indices.len()];
+        let weld_geometry = WeldGeometry {
+            vertices: &vertices,
+            radii: &radii,
+            indices: &indices,
+            ghosts: &ghosts,
+        };
         edges.sort_unstable();
         for group in edges.chunk_by(|a, b| a.0 == b.0) {
             for &(_, i, e, forward, u, v) in group {
@@ -210,9 +249,12 @@ impl TriMesh3d {
                 let mut nearest = -2.0;
                 let local = group
                     .iter()
-                    .filter_map(|&(_, j, _, other, _, _)| (forward != other).then_some(j));
+                    .filter_map(|&(_, j, k, other, _, _)| (forward != other).then_some((j, k)));
                 let neighbors = halo.get(&(canon[u as usize], canon[v as usize]));
-                for j in local.chain(neighbors.into_iter().flatten().copied()) {
+                for (j, k) in local.chain(neighbors.into_iter().flatten().copied()) {
+                    if !weld_geometry.reversed(i, e, j, k) {
+                        continue;
+                    }
                     let cos = clamp_f32(normals[i].dot(normals[j]), -1.0, 1.0);
                     if cos <= nearest {
                         continue;

@@ -282,8 +282,6 @@ fn canonical_output_digest(out: &VhacdOutput, shift: Vec3) -> [u8; 32] {
 
 #[test]
 fn layer1_through_hole_and_thin_shell_corpus_voxel_vs_meshcut() {
-    // Both modes now cook clipped surface points. Measure each against the
-    // source volume so a tighter result in one mode cannot fail the other.
     // 1. Torus: raycast through center hole must get 0 hits in BOTH modes.
     let torus = build_torus(2.0, 0.65, 24, 14);
     let torus_vol = torus.signed_volume();
@@ -304,6 +302,12 @@ fn layer1_through_hole_and_thin_shell_corpus_voxel_vs_meshcut() {
     let torus_cut = decompose_mesh(&torus.vertices, &torus.triangles, &torus_cut_params).unwrap();
     assert_valid_output(&torus_voxel, &torus_voxel_params);
     assert_valid_output(&torus_cut, &torus_cut_params);
+    assert!(
+        torus_cut.total_volume / torus_vol < torus_voxel.total_volume / torus_vol,
+        "MeshCut {} vs Voxel {}",
+        torus_cut.total_volume / torus_vol,
+        torus_voxel.total_volume / torus_vol
+    );
     for offset in [
         Vec3::ZERO,
         Vec3::new(0.4, 0.0, 0.0),

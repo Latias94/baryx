@@ -19,7 +19,7 @@
 //!   and mass-property modeling alongside [FluidPlane3d] / [submerged_volume_3d] hydrostatics.
 //! - [HeightField3d::try_modify_samples] and [VoxelGrid3d::try_modify_cells] support local
 //!   in-place terrain edits with localized BVH4 refits.
-//! - [CookedMeshBlob] checks `BARYXMSH` cook revision 2 meshes with BLAKE3 and enforces cumulative
+//! - [CookedMeshBlob] checks `BARYXMSH` v1 meshes with BLAKE3 and enforces cumulative
 //!   resource ceilings via [CookedMeshBlob::load_bytes_with_budget].
 //!
 //! ```rust

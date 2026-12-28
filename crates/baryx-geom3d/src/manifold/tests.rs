@@ -778,3 +778,44 @@ mod oracle_tests {
         );
     }
 }
+
+#[test]
+fn rotated_triangle_midpoints_and_vertical_offsets_preserve_support() {
+    use super::types::reduce_cluster_points;
+    let mut seed = 12345u32;
+    let mut random = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed as f32 / u32::MAX as f32
+    };
+    for trial in 0..200 {
+        let axis = Vec3::new(random() - 0.5, random() - 0.5, random() - 0.5).normalize_or_zero();
+        let q = Quat::from_axis_angle(axis, random() * core::f32::consts::TAU);
+        let n = q.rotate(Vec3::Y);
+        let pt = |id, x, y, z| ManifoldPoint3d {
+            point: q.rotate(Vec3::new(x, y, z)),
+            separation: if id == 0 { -0.005 } else { -0.004 },
+            feature_id: FeatureId3d(id),
+            ..Default::default()
+        };
+        let mut tri = [
+            pt(0, 0., 0., 0.),
+            pt(1, 2., 0., 0.),
+            pt(2, 0., 0., 2.),
+            pt(3, 1., 0., (random() - 0.5) * 2e-5),
+            pt(4, 1., 0., 1. + (random() - 0.5) * 2e-5),
+        ];
+        tri.rotate_left(trial % 5);
+        assert_eq!(reduce_cluster_points(&mut tri, 5, n), 3, "trial {trial}");
+        let mut ids = [tri[0], tri[1], tri[2]].map(|p| p.feature_id.0);
+        ids.sort_unstable();
+        assert_eq!(ids, [0, 1, 2]);
+        let mut line = [
+            pt(0, 1., 0., 0.),
+            pt(1, 0., 0., 0.),
+            pt(2, 2., 0., 0.),
+            pt(3, 1., 10., 0.),
+        ];
+        assert_eq!(reduce_cluster_points(&mut line, 4, n), 2);
+        assert!(((line[1].point - line[0].point).length() - 2.).abs() < 1e-5);
+    }
+}

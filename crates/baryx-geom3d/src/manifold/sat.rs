@@ -405,20 +405,29 @@ fn box_face(
 
 // Coincident edges can exchange clipping planes under arbitrarily small rotations.
 // Assign IDs only after reduction and reference swapping, without reordering witnesses.
-fn box_corners(patch: &mut Manifold3d, face_a: usize, face_b: usize) {
+fn box_corners(patch: &mut Manifold3d, face_a: usize, face_b: usize, ha: [f32; 3], hb: [f32; 3]) {
     if patch.point_count != 4 {
         return;
     }
     // If the entire A face lies inside B, the four surviving vertices
     // belong to A. Keep their own domain when callers reverse the pair.
-    let from_a = patch.points.iter().all(|p| {
-        let planes = p.feature_id.0 as u8;
-        if p.feature_id.0 >> 31 == 0 {
-            planes & 0x0f == 0
-        } else {
-            planes & 0xf0 == 0
-        }
-    });
+    // Equal faces have no unique owner. Choose B for coincident corners
+    // regardless of which face SAT selected for clipping.
+    let dimensions = |h: [f32; 3], face: usize| {
+        let k = face / 2;
+        let mut sides = [h[(k + 1) % 3], h[(k + 2) % 3]];
+        sides.sort_unstable_by(f32::total_cmp);
+        sides
+    };
+    let from_a = dimensions(ha, face_a) != dimensions(hb, face_b)
+        && patch.points.iter().all(|p| {
+            let planes = p.feature_id.0 as u8;
+            if p.feature_id.0 >> 31 == 0 {
+                planes & 0x0f == 0
+            } else {
+                planes & 0xf0 == 0
+            }
+        });
     // The face fixes one vertex bit. The two remaining signs identify the
     // incident vertex independently of yaw and SAT reference selection.
     let face = if from_a { face_a } else { face_b };
@@ -701,10 +710,10 @@ pub(super) fn collide_boxes_3d(
         return polys(pa, pb, limit);
     };
     if face < 6 {
-        box_corners(&mut patch, face, incident);
+        box_corners(&mut patch, face, incident, ha, hb);
     } else {
         patch = patch.flip();
-        box_corners(&mut patch, incident, face - 6);
+        box_corners(&mut patch, incident, face - 6, ha, hb);
     }
     patch
 }
@@ -884,4 +893,33 @@ pub(super) fn poly_sat<'a, const N: usize>(
         }
     }
     result
+}
+
+#[test]
+fn coincident_box_corners_survive_reference_reversal() {
+    let cube = Box3d::try_new(Vec3::splat(0.5)).unwrap();
+    let mut keys = [[0u32; 4]; 2];
+    for (i, face) in [3, 2].into_iter().enumerate() {
+        let delta = if i == 0 { Vec3::Y } else { -Vec3::Y };
+        let (mut patch, _) = box_face(
+            cube,
+            Transform3::default(),
+            cube,
+            face,
+            0.,
+            delta,
+            Mat3::IDENTITY,
+        )
+        .unwrap();
+        if i == 1 {
+            patch = patch.flip();
+        }
+        box_corners(&mut patch, 3, 2, [0.5; 3], [0.5; 3]);
+        assert_eq!(patch.point_count, 4);
+        for p in patch.points() {
+            let c = usize::from(p.local_anchor_b.z > 0.) + 2 * usize::from(p.local_anchor_b.x > 0.);
+            keys[i][c] = p.feature_id.0;
+        }
+    }
+    assert_eq!(keys[0], keys[1]);
 }

@@ -1,7 +1,7 @@
 #[cfg(doc)]
 use super::collide_shapes_3d;
 use crate::{MIN_SHAPE_THICKNESS_3D, local, precision::wide};
-use baryx_foundation::math::{Transform3, Vec3, max_f32, min_f32};
+use baryx_foundation::math::{DVec3, Transform3, Vec3, max_f32, min_f32};
 
 /// Minimum squared distance between distinct manifold points (`1.0 mm` squared).
 pub(super) const CONTACT_DEDUP_SQ: f32 = 1.0e-6;
@@ -218,13 +218,17 @@ pub(super) fn reduce_cluster_points(pts: &mut [ManifoldPoint3d], count: usize, n
     if count == 0 {
         return 0;
     }
+    let normal = wide(n).normalize_or_zero();
+    let tangent = |d: DVec3| d - normal * d.dot(normal);
     // Deduplicate near-coincident points (< 1 mm), keeping the deeper sample (tie by feature ID).
     let mut unique = 0usize;
     for i in 0..count {
         let cand = pts[i];
         let mut merged = false;
         for existing in &mut pts[..unique] {
-            if (cand.point - existing.point).length_squared() < CONTACT_DEDUP_SQ {
+            if tangent(wide(cand.point) - wide(existing.point)).length_squared()
+                < f64::from(CONTACT_DEDUP_SQ)
+            {
                 if cand.separation < existing.separation
                     || (cand.separation == existing.separation
                         && cand.feature_id < existing.feature_id)
@@ -253,40 +257,34 @@ pub(super) fn reduce_cluster_points(pts: &mut [ManifoldPoint3d], count: usize, n
     let cutoff = deepest + if clustered { LINEAR_SLOP } else { 0. };
     let mut first = 0;
     let mut longest = 0.;
+    let mut dir = DVec3::ZERO;
     for (i, p) in pts.iter().enumerate() {
         if p.separation > cutoff {
             continue;
         }
         for q in pts.iter() {
-            let d = (wide(q.point) - wide(p.point)).length_squared();
+            let delta = tangent(wide(q.point) - wide(p.point));
+            let d = delta.length_squared();
             if d > longest {
                 first = i;
                 longest = d;
+                dir = delta;
             }
         }
-    }
-    if unique <= 4 {
-        let start = wide(pts[first].point);
-        let mut last = first;
-        let mut span = 0.;
-        for (i, q) in pts.iter().enumerate() {
-            let d = (wide(q.point) - start).length_squared();
-            if d > span {
-                last = i;
-                span = d;
-            }
-        }
-        let dir = wide(pts[last].point) - start;
-        let side = wide(n).cross(dir);
-        if pts.iter().all(|q| {
-            let h = side.dot(wide(q.point) - start);
-            h * h <= f64::from(CONTACT_DEDUP_SQ) * span
-        }) {
-            return reduce_collinear_points(pts, first, start, dir);
-        }
-        return unique;
     }
     let p = wide(pts[first].point);
+    let side = normal.cross(dir);
+    if pts.iter().all(|q| {
+        let h = side.dot(tangent(wide(q.point) - p));
+        h * h <= f64::from(CONTACT_DEDUP_SQ) * longest
+    }) {
+        return reduce_collinear_points(pts, first, p, dir);
+    }
+    if unique <= 4 {
+        return unique;
+    }
+    let mut triangle = [first; 3];
+    let mut triangle_area = 0.;
     let mut best = 0.;
     let mut best_diag = first;
     let mut best_l = first;
@@ -295,8 +293,8 @@ pub(super) fn reduce_cluster_points(pts: &mut [ManifoldPoint3d], count: usize, n
     // For each diagonal the two triangle areas are independent. Strict opposite
     // signs keep exact triangle/quad areas without pulling in a same-side point.
     for (i, q) in pts.iter().enumerate() {
-        let dx = wide(q.point) - p;
-        let side = wide(n).cross(dx);
+        let dx = tangent(wide(q.point) - p);
+        let side = normal.cross(dx);
         if i == first {
             continue;
         }
@@ -306,7 +304,11 @@ pub(super) fn reduce_cluster_points(pts: &mut [ManifoldPoint3d], count: usize, n
             if i == j || j == first {
                 continue;
             }
-            let signed = side.dot(wide(r.point) - p);
+            let signed = side.dot(tangent(wide(r.point) - p));
+            if signed > triangle_area {
+                triangle_area = signed;
+                triangle = [first, i, j];
+            }
             if signed < lo {
                 lo = signed;
                 l = j;
@@ -325,9 +327,24 @@ pub(super) fn reduce_cluster_points(pts: &mut [ManifoldPoint3d], count: usize, n
             best_h = h;
         }
     }
-    if best <= 0. {
-        let dir = wide(pts[best_diag].point) - p;
-        return reduce_collinear_points(pts, first, p, dir);
+    // A jittered edge sample can increase quad area by a few ulps, or
+    // displace a true corner on a tied diagonal. Prefer the largest triangle
+    // if its three inward half-spaces already cover the patch within 1 mm.
+    let corners = triangle.map(|i| pts[i]);
+    if triangle_area > 0.
+        && (0..3).all(|i| {
+            let a = wide(corners[i].point);
+            let edge = tangent(wide(corners[(i + 1) % 3].point) - a);
+            let inward = normal.cross(edge);
+            let tol2 = f64::from(CONTACT_DEDUP_SQ) * edge.length_squared();
+            pts.iter().all(|q| {
+                let h = inward.dot(tangent(wide(q.point) - a));
+                h >= 0. || h * h <= tol2
+            })
+        })
+    {
+        pts[..3].copy_from_slice(&corners);
+        return 3;
     }
     let mut out = [pts[first]; 4];
     let mut kept = 1;

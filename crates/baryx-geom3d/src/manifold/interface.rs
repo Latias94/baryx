@@ -23,6 +23,7 @@ struct Placed<'a> {
     hull: &'a ConvexHull3d,
     vertices: Vec<DVec3>,
     normals: Vec<DVec3>,
+    quantization: f64,
 }
 impl<'a> Placed<'a> {
     fn new(hull: &'a ConvexHull3d, t: Transform3, origin: DVec3) -> Self {
@@ -37,7 +38,14 @@ impl<'a> Placed<'a> {
             .iter()
             .map(|p| rotate(t.q, wide(p.normal)).normalize_or_zero())
             .collect();
+        let magnitude = hull
+            .vertices()
+            .iter()
+            .map(|&p| wide(p).length())
+            .fold(0., max_f64);
+        let quantization = f64::from(f32::EPSILON) * magnitude;
         Self {
+            quantization,
             hull,
             vertices,
             normals,
@@ -48,6 +56,18 @@ impl<'a> Placed<'a> {
             .face_vertex_indices(i)
             .map(|k| self.vertices[k as usize])
             .collect()
+    }
+    // Perturbing the vertices by one coordinate ulp changes the area
+    // vector in proportion to the perimeter. Thin faces amplify this error.
+    fn angular_error(&self, face: &[DVec3]) -> f64 {
+        let mut perimeter = 0.;
+        let mut area = DVec3::ZERO;
+        for (i, &p) in face.iter().enumerate() {
+            let q = face[(i + 1) % face.len()];
+            perimeter += (q - p).length();
+            area += (p - face[0]).cross(q - face[0]);
+        }
+        min_f64(0.0025, 2. * self.quantization * perimeter / area.length())
     }
     fn lower(&self, n: DVec3) -> f64 {
         self.vertices
@@ -106,7 +126,11 @@ pub fn convex_interface_3d(
     let hi = -a.lower(-n);
     let lo = b.lower(n);
     let scale = max_f64(hi - a.lower(n), -b.lower(-n) - lo).abs();
-    let tol = 4. * f64::from(f32::EPSILON) * scale;
+    // Tangential world translations do not increase the normal gap error.
+    // Bound uncertainty when a placement is too coarse to resolve the shard.
+    let pose_error = f64::from(f32::EPSILON) * n.abs().dot(wide(ta.p).abs().max(wide(tb.p).abs()));
+    let tol = 4. * f64::from(f32::EPSILON) * scale
+        + min_f64(0.01 * scale, pose_error + a.quantization + b.quantization);
     if best > f64::from(proximity) + tol {
         return None;
     }
@@ -127,13 +151,15 @@ pub fn convex_interface_3d(
             .iter()
             .enumerate()
             .max_by(|(_, x), (_, y)| x.dot(dir).total_cmp(&y.dot(dir)))?;
-        (normal.dot(dir) > 0.
-            && normal.cross(dir).length_squared()
-                <= 64. * f64::from(f32::EPSILON) * f64::from(f32::EPSILON))
-        .then(|| h.face(i))
+        (normal.dot(dir) > 0.).then(|| (h.face(i), normal))
     };
-    let reference = facing(&a, n)?;
-    let subject = facing(&b, -n)?;
+    let (reference, na) = facing(&a, n)?;
+    let (subject, nb) = facing(&b, -n)?;
+    let angle_tol =
+        8. * f64::from(f32::EPSILON) + a.angular_error(&reference) + b.angular_error(&subject);
+    if na.dot(nb) >= 0. || na.cross(nb).length_squared() > angle_tol * angle_tol {
+        return None;
+    }
     let mut src = vec![ClipVertex::default(); reference.len() + subject.len()];
     let mut dst = src.clone();
     let mut count = subject.len();
