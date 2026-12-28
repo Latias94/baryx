@@ -315,6 +315,9 @@ pub fn build_with_support(
 
     let mut stack = Vec::new();
     let mut accepted = vec![a, b, c, d];
+    // Seed faces saw the entire cloud. A surviving face never gains unused
+    // points, so each later face needs at most one exhaustive check.
+    let mut checked_until = next_id;
     while accepted.len() < limit.min(points.len()) {
         // Several faces may name the same eye. Rebuild stale lists even if
         // the last cap was rejected. Voxel support may have supplied only
@@ -330,7 +333,18 @@ pub fn build_with_support(
         } else {
             active.max_by_key(|(_, f)| (f.score.to_bits(), f.eye))
         };
-        let Some((&start, best)) = best else { break };
+        let Some((&start, best)) = best else {
+            // A grazing cap can expose a point within eps of every old face.
+            // Voxel already runs its support query when each cap is created.
+            if matches!(policy, HullPolicy::Voxel) || checked_until == next_id {
+                break;
+            }
+            for (_, face) in faces.range_mut(checked_until..) {
+                builder.conflicts(face, 0..points.len());
+            }
+            checked_until = next_id;
+            continue;
+        };
         let eye = best.eye;
         let mut horizon = BTreeMap::new();
         let mut simple = true;
@@ -472,6 +486,32 @@ mod tests {
         assert!(vertices.contains(&points[5]));
         assert!(!vertices.contains(&points[4]));
     }
+    #[test]
+    fn grazing_cap_exposes_a_point_inside_both_seed_tolerances() {
+        let eps = 1e-5;
+        // Both negative coordinates of the last point are within eps, but
+        // the new diagonal plane y + z = 0 excludes it by 0.9 * sqrt(2) eps.
+        let points = [
+            DVec3::ZERO,
+            DVec3::X,
+            DVec3::Y,
+            DVec3::Z,
+            DVec3::new(0.5, -2. * eps, 2. * eps),
+            DVec3::new(0.5, -0.9 * eps, -0.9 * eps),
+        ];
+        for policy in [HullPolicy::Ordered, HullPolicy::Voxel, HullPolicy::MeshCut] {
+            let hull = build(&points, points.len(), eps, policy).unwrap();
+            assert_eq!(hull.vertices(&points), points);
+            for face in &hull.faces {
+                assert!(
+                    points
+                        .iter()
+                        .all(|&p| face.normal.dot(p - points[face.tri[0]]) <= 1e-12)
+                );
+            }
+        }
+    }
+
     #[test]
     fn grazing_eye_removes_every_visible_neighbor_independent_of_conflict_tolerance() {
         let points = [

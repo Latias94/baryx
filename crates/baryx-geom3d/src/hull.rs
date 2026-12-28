@@ -894,6 +894,29 @@ mod tests {
     }
 
     #[test]
+    fn cube_with_two_grazing_ridges_has_supporting_faces() {
+        let mut points = ConvexHull3d::from_box(Vec3::splat(0.5))
+            .unwrap()
+            .vertices()
+            .iter()
+            .map(|&p| p - Vec3::splat(0.5))
+            .collect::<Vec<_>>();
+        points.push(Vec3::new(-0.5, 1.1e-6, 0.9e-6));
+        let tiny = 1. / (1u64 << 45) as f32;
+        points.push(Vec3::new(tiny, -0.5, tiny * 0.5));
+        let hull = ConvexHull3d::try_from_points(&points, 0.).unwrap();
+        for (i, plane) in hull.planes().iter().enumerate() {
+            let anchor = hull.vertices()[hull.face_vertex_indices(i).next().unwrap() as usize];
+            for &p in &points {
+                assert!(
+                    wide(plane.normal).dot(wide(p) - wide(anchor)) <= 1e-9,
+                    "face {i}: {plane:?}, anchor {anchor:?}, point {p:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn noisy_unit_cube_top_cooks_without_losing_closure() {
         let mut seed = 71u32;
         let mut random = || {

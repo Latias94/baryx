@@ -13,11 +13,21 @@ fn scaled_length<const N: usize>(components: [f32; N]) -> f32 {
     if scale == 0.0 {
         return 0.0;
     }
-    let sq = components.into_iter().fold(0.0, |sum, x| {
+    scale * scaled_norm(components, scale)
+}
+
+fn scaled_norm<const N: usize>(components: [f32; N], scale: f32) -> f32 {
+    // Divide directly: the reciprocal of a near-MAX scale can be subnormal.
+    let mut squares = components.map(|x| {
         let y = x / scale;
-        sum + y * y
+        y * y
     });
-    scale * sqrt_f32_nonneg(sq)
+    // When squares underflow, combine small terms first in a canonical
+    // order so moving a component to a different axis cannot change the clip.
+    if scale < sqrt_f32_nonneg(f32::MIN_POSITIVE) {
+        squares.sort_unstable_by(f32::total_cmp);
+    }
+    sqrt_f32_nonneg(squares.into_iter().sum())
 }
 
 #[cold]
@@ -33,21 +43,9 @@ fn normalize_slow_factors<const N: usize>(components: [f32; N]) -> u64 {
     if scale == 0.0 {
         return 0;
     }
-    // Divide directly: the reciprocal of a near-MAX scale can be subnormal.
-    let mut sq = 0.0_f32;
-    for &c in &components {
-        let s = c / scale;
-        sq += s * s;
-    }
-    let len = sqrt_f32_nonneg(sq);
-    // Compare squared magnitudes before rounding the scaled norm or its reciprocal.
-    let threshold = f64::from(SUBNORMAL_FLUSH_THRESHOLD);
-    if scale <= SUBNORMAL_FLUSH_THRESHOLD
-        && components
-            .into_iter()
-            .fold(0.0, |sum, c| sum + f64::from(c) * f64::from(c))
-            <= threshold * threshold
-    {
+    let len = scaled_norm(components, scale);
+    // Compare the same rounded magnitude that length() reports.
+    if scale <= SUBNORMAL_FLUSH_THRESHOLD && scale * len <= SUBNORMAL_FLUSH_THRESHOLD {
         return 0;
     }
     let inv_len = 1.0 / len;
@@ -761,4 +759,25 @@ fn tiny_vector_above_flush_threshold_normalizes() {
         Vec2::new(SUBNORMAL_FLUSH_THRESHOLD, 0.).normalize_or_zero(),
         Vec2::ZERO
     );
+}
+
+#[test]
+fn normalization_uses_the_reported_length_independently_of_axis_order() {
+    let t = SUBNORMAL_FLUSH_THRESHOLD;
+    for large in [t.next_down(), t, t.next_up()] {
+        // At 2.6e-4 each small scaled square is just over half an ULP
+        // at 1. Adding them separately would round up twice.
+        for a in [t * 1e-8, t * 1e-4, t * 2.6e-4, t * 3e-4, t * 5e-4] {
+            let v = Vec3::new(large, a, a);
+            let w = Vec3::new(a, a, large);
+            assert_eq!(v.length().to_bits(), w.length().to_bits());
+            let n = v.normalize_or_zero();
+            assert_eq!(n == Vec3::ZERO, v.length() <= t);
+            assert_eq!(w.normalize_or_zero(), Vec3::new(n.y, n.z, n.x));
+            let pair = Vec2::new(large, a);
+            assert_eq!(pair.normalize_or_zero() == Vec2::ZERO, pair.length() <= t);
+            let quad = Vec4::new(large, a, a, a);
+            assert_eq!(quad.normalize_or_zero() == Vec4::ZERO, quad.length() <= t);
+        }
+    }
 }

@@ -8,13 +8,13 @@ const EXIT_PADDING: f32 = 4.0 * f32::EPSILON;
 /// allowance both when queuing children and after a closer leaf tightens it.
 #[inline(always)]
 pub(super) fn padded_limit(t: f32) -> f32 {
-    t + t * EXIT_PADDING
+    t + crate::math::max_f32(t * EXIT_PADDING, f32::from_bits(1))
 }
 
-/// Intersect the original ray before narrowing. Only the root interval is
+/// Intersect a point or box sweep before narrowing. Only the root interval is
 /// padded for relocation. Leaf entries use the closed, unpadded global clip.
 pub(super) fn ray_interval<const N: usize>(
-    origin: [f64; N],
+    origin: [(f64, f64); N],
     dir: [f64; N],
     bounds: [(f32, f32); N],
     max_t: f64,
@@ -23,17 +23,22 @@ pub(super) fn ray_interval<const N: usize>(
     let mut enter = 0.;
     let mut exit = max_t;
     for i in 0..N {
+        let (lower, upper) = origin[i];
         let min = f64::from(bounds[i].0) - pad;
         let max = f64::from(bounds[i].1) + pad;
         if dir[i] == 0. {
-            if origin[i] < min || origin[i] > max {
+            if upper < min || lower > max {
                 return None;
             }
             continue;
         }
-        let (near, far) = if dir[i] > 0. { (min, max) } else { (max, min) };
-        let mut lo = (near - origin[i]) / dir[i];
-        let mut hi = (far - origin[i]) / dir[i];
+        let (near, far) = if dir[i] > 0. {
+            (min - upper, max - lower)
+        } else {
+            (max - lower, min - upper)
+        };
+        let mut lo = near / dir[i];
+        let mut hi = far / dir[i];
         if pad > 0. {
             lo = lo.next_down();
             hi = hi.next_up();
@@ -45,6 +50,37 @@ pub(super) fn ray_interval<const N: usize>(
         }
     }
     Some((enter, exit))
+}
+
+/// Preserve exact ties when the callback clips to a rounded-down slab entry.
+/// Explicit clips and the original ray bound never get rounding slack.
+pub(super) fn visit_entry(
+    clip: &mut f64,
+    entry: f64,
+    estimate: f32,
+    visit: impl FnOnce(f32) -> super::VisitControl,
+) -> super::VisitControl {
+    // Preserve outward-rounded wide slabs. A reciprocal product can also
+    // overshoot the nearest f32 entry, even at an exact endpoint.
+    let local = crate::math::min_f32(estimate, entry as f32);
+    let control = visit(local);
+    if let super::VisitControl::Clip(t) = control
+        && t >= 0.
+    {
+        let mut bound = f64::from(t);
+        if t == local {
+            bound = crate::math::max_f64(bound, entry);
+        }
+        *clip = crate::math::min_f64(*clip, bound);
+    }
+    control
+}
+
+/// Keep the local callback range finite even for stationary rays whose
+/// global clip exceeds f32::MAX. The original f64 interval gates each leaf.
+pub(super) fn local_limit(enter: f64, exit: f64, max_t: f64, pad: f64) -> f32 {
+    let span = crate::math::min_f64(max_t - enter, (exit - enter) + pad);
+    crate::math::min_f32(narrow_up_f32(span), f32::MAX)
 }
 
 /// Make the remaining interval exactly representable at a distant endpoint.
@@ -121,21 +157,16 @@ impl<S: Simd4> PreparedAxis<S> {
             let (near, far) = if self.dir > 0.0 { (a, b) } else { (b, a) };
             (
                 near,
-                s.add(far, s.mul(s.abs(far), s.splat_f32(EXIT_PADDING))),
+                s.add(
+                    far,
+                    s.max(
+                        s.mul(s.abs(far), s.splat_f32(EXIT_PADDING)),
+                        s.splat_f32(f32::from_bits(1)),
+                    ),
+                ),
             )
         };
         (s.max(enter, near), s.min(exit, far), valid)
-    }
-
-    /// Refine a marginal leaf entry without reciprocal rounding. The SIMD
-    /// masks have already checked parallel axes and the padded exit.
-    #[inline]
-    pub(super) fn entry(self, min: f32, max: f32) -> f32 {
-        if self.dir == 0. {
-            0.
-        } else {
-            wide_interval(self.query, self.dir, min, max).0
-        }
     }
 
     #[cold]
@@ -184,6 +215,12 @@ impl<S: Simd4> PreparedSweep3d<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_padding_survives_subnormal_parameters() {
+        let unit = f32::from_bits(1);
+        assert!(padded_limit(unit) > unit);
+    }
 
     #[test]
     fn overflowing_reciprocal_still_bounds_entry_in_both_directions() {

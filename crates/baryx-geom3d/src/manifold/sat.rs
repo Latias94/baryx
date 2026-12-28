@@ -409,25 +409,14 @@ fn box_corners(patch: &mut Manifold3d, face_a: usize, face_b: usize, ha: [f32; 3
     if patch.point_count != 4 {
         return;
     }
-    // If the entire A face lies inside B, the four surviving vertices
-    // belong to A. Keep their own domain when callers reverse the pair.
-    // Equal faces have no unique owner. Choose B for coincident corners
-    // regardless of which face SAT selected for clipping.
-    let dimensions = |h: [f32; 3], face: usize| {
+    // A flush edge can alternate between incident and clipped vertices.
+    // Use the smaller supporting face as the persistent corner frame, with
+    // B winning equal areas. Widen before multiplying to avoid overflow.
+    let area = |h: [f32; 3], face: usize| {
         let k = face / 2;
-        let mut sides = [h[(k + 1) % 3], h[(k + 2) % 3]];
-        sides.sort_unstable_by(f32::total_cmp);
-        sides
+        f64::from(h[(k + 1) % 3]) * f64::from(h[(k + 2) % 3])
     };
-    let from_a = dimensions(ha, face_a) != dimensions(hb, face_b)
-        && patch.points.iter().all(|p| {
-            let planes = p.feature_id.0 as u8;
-            if p.feature_id.0 >> 31 == 0 {
-                planes & 0x0f == 0
-            } else {
-                planes & 0xf0 == 0
-            }
-        });
+    let from_a = area(ha, face_a) < area(hb, face_b);
     // The face fixes one vertex bit. The two remaining signs identify the
     // incident vertex independently of yaw and SAT reference selection.
     let face = if from_a { face_a } else { face_b };
@@ -922,4 +911,37 @@ fn coincident_box_corners_survive_reference_reversal() {
         }
     }
     assert_eq!(keys[0], keys[1]);
+}
+
+#[test]
+fn flush_plank_edge_keeps_the_smaller_box_corner_ids_under_jitter() {
+    let cube = Box3d::try_new(Vec3::splat(0.5)).unwrap();
+    let plank = Box3d::try_new(Vec3::new(2., 0.5, 0.5)).unwrap();
+    for shift in [-1e-6, 0., 1e-6] {
+        let top = Transform3 {
+            p: Vec3::new(1.5 + shift, 1., shift),
+            q: Quat::IDENTITY,
+        };
+        for reverse in [false, true] {
+            let patch = if reverse {
+                collide_boxes_3d(plank, Transform3::default(), cube, top, 0.002)
+            } else {
+                collide_boxes_3d(cube, top, plank, Transform3::default(), 0.002)
+            };
+            assert_eq!(patch.point_count, 4);
+            for point in patch.points() {
+                let anchor = if reverse {
+                    point.local_anchor_b
+                } else {
+                    point.local_anchor_a
+                };
+                let corner = u8::from(anchor.z > 0.) | (u8::from(anchor.x > 0.) << 1);
+                let pair = if reverse { 26 } else { 19 };
+                assert_eq!(
+                    point.feature_id,
+                    FeatureId3d::box_corner(pair, !reverse, corner)
+                );
+            }
+        }
+    }
 }

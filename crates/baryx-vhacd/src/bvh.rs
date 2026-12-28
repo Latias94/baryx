@@ -372,6 +372,7 @@ mod tests {
                         bvh.farthest_above_plane(n, h, eps, best, used, &mut stack)
                     })
                     .unwrap();
+                let vertices = hull.vertices(&points);
                 let mut edges = BTreeMap::new();
                 for (id, face) in hull.faces.iter().enumerate() {
                     let [a, b, c] = face.tri;
@@ -379,6 +380,12 @@ mod tests {
                         face.normal.dot(hull.interior - points[a]) < 0.,
                         "trial {trial}"
                     );
+                    for &vertex in &vertices {
+                        assert!(
+                            face.normal.dot(vertex - points[a]) <= 1e-9,
+                            "trial {trial}, face {id}, vertex {vertex:?}"
+                        );
+                    }
                     for edge in [(a, b), (b, c), (c, a)] {
                         assert!(edges.insert(edge, id).is_none());
                     }
@@ -395,7 +402,7 @@ mod tests {
                 }
                 assert!(seen.into_iter().all(|v| v), "trial {trial}");
                 assert_eq!(
-                    hull.vertices(&points).len() + hull.faces.len(),
+                    vertices.len() + hull.faces.len(),
                     edges.len() / 2 + 2,
                     "trial {trial}"
                 );

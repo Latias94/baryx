@@ -29,7 +29,7 @@ pub(super) const CYLINDER_TILT_ALIGN_TAN_SQ: f32 = 0.007_654_27;
 /// `new(1, 8 * face_a + face_b, 0xf0 | corner, false)` in input order.
 /// Faces are -X, +X, -Y, +Y, -Z, +Z. For B's face axis k, corner bits 0 and 1
 /// select B's vertex along local (k+1)%3 and (k+2)%3, respectively.
-/// When all four vertices come from A, the prefix is 0xe0 and the axes are A's.
+/// When A has the smaller face area, the prefix is 0xe0 and the axes are A's.
 /// Other face clips retain reference/incident order, supporting plane mask
 /// and reference flip. Call [collide_shapes_3d] directly for the analytic OBB path.
 #[repr(transparent)]

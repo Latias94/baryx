@@ -18,6 +18,7 @@ pub fn encode_solver_config(out: &mut Vec<u8>, c: SolverConfig) -> Result<(), Ph
 /// Writes the low word for BARYXWLD and returns the high word to persist separately.
 #[doc(hidden)]
 pub fn encode_world_solver_config(out: &mut Vec<u8>, c: SolverConfig) -> Result<u32, PhysicsError> {
+    c.validate()?;
     let cutoff = c.min_parallel_color_constraints as u64;
     encode_config(out, c, cutoff as u32)?;
     Ok((cutoff >> 32) as u32)
@@ -288,16 +289,19 @@ mod tests {
 
 #[test]
 fn invalid_contact_frequency_never_writes_a_partial_config() {
-    let mut bytes = Vec::new();
-    assert!(
-        encode_solver_config(
-            &mut bytes,
-            SolverConfig {
-                contact_hertz: 0.,
-                ..Default::default()
-            }
-        )
-        .is_err()
+    let mut bytes = alloc::vec![42];
+    let config = SolverConfig {
+        contact_hertz: 0.,
+        ..Default::default()
+    };
+    assert_eq!(
+        encode_solver_config(&mut bytes, config),
+        Err(PhysicsError::InvalidParameter)
     );
-    assert!(bytes.is_empty());
+    assert_eq!(bytes, [42]);
+    assert_eq!(
+        encode_world_solver_config(&mut bytes, config),
+        Err(PhysicsError::InvalidParameter)
+    );
+    assert_eq!(bytes, [42]);
 }

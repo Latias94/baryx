@@ -50,8 +50,53 @@ fn polish(input: DVec3, active: &[(DVec3, f64)]) -> Option<DVec3> {
     }
 }
 
+// Compare the squared sine of the angle, independent of either normal's
+// scale. Opposite walls still define a wedge, however thin it may be.
+fn insert_wall(walls: &mut [(DVec3, f64)], count: &mut usize, n: DVec3, h: f64) {
+    let nn = n.length_squared();
+    if nn == 0. || *count > walls.len() {
+        return;
+    }
+    for (m, k) in &mut walls[..*count] {
+        let mm = m.length_squared();
+        if n.dot(*m) > 0. && n.cross(*m).length_squared() <= 1e-12 * nn * mm {
+            if h * sqrt(mm) > *k * sqrt(nn) {
+                (*m, *k) = (n, h);
+            }
+            return;
+        }
+    }
+    if let Some(slot) = walls.get_mut(*count) {
+        *slot = (n, h);
+    }
+    *count += 1;
+}
+
+// Equal positive normal speeds give the bisector for two unit rows. For
+// three rows use the adjugate of U times [1, 1, 1], retaining only det's
+// sign because the final direction is normalized. Box faces are rows too.
+fn inward_direction(active: &[(DVec3, f64)]) -> Option<DVec3> {
+    let [(n, _), (m, _), rest @ ..] = active else {
+        return None;
+    };
+    let unit = |v: DVec3| v / sqrt(v.length_squared());
+    let (a, b) = (unit(*n), unit(*m));
+    let mut dir = a + b;
+    if let [(l, _)] = rest {
+        let c = unit(*l);
+        let ab = a.cross(b);
+        let det = ab.dot(c);
+        dir = if det == 0. {
+            dir + c
+        } else {
+            (ab + b.cross(c) + c.cross(a)) * det.signum()
+        };
+    }
+    (dir.length_squared() > 0.).then(|| unit(dir))
+}
+
 /// Bounded half-space projection with absolute per-axis velocity caps. Up to
-/// 64 walls retain dual impulses. Larger sets use cyclic primal projection.
+/// 64 distinct directions retain dual impulses. Larger sets use cyclic primal projection.
 /// Invalid inputs or failure to find a feasible velocity stop the body.
 pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocity: Vec3) -> Vec3 {
     if !velocity.is_finite()
@@ -78,37 +123,39 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
         bound(max_velocity.z),
     );
     let input = wide(velocity);
-    let dual = planes.len() <= 64;
+    // Count distinct directions before choosing the bounded dual solver.
+    // Keep the original planes for the exact f32 and f64 feasibility tests.
+    let mut distinct = [(DVec3::ZERO, 0.); 64];
+    let mut len = 0;
+    for p in planes {
+        insert_wall(&mut distinct, &mut len, wide(p.normal), f64::from(p.offset));
+        if len > distinct.len() {
+            break;
+        }
+    }
+    let dual = len <= distinct.len();
     let mut pushes = [0.0_f64; 64];
     let mut slide_inward = None;
     let mut box_push = DVec3::ZERO;
     let mut best = input;
-    let walls = || planes.iter().map(|p| (wide(p.normal), f64::from(p.offset)));
+    let walls = || {
+        (0..if dual { len } else { planes.len() }).map(|i| {
+            if dual {
+                distinct[i]
+            } else {
+                (wide(planes[i].normal), f64::from(planes[i].offset))
+            }
+        })
+    };
     let within = |v: DVec3| {
-        v.x.abs() <= cap.x as f64 && v.y.abs() <= cap.y as f64 && v.z.abs() <= cap.z as f64
+        let inside = |x: f64, c: f32| x.abs() <= f64::from(c) * (1. + 16. * f64::EPSILON);
+        inside(v.x, cap.x) && inside(v.y, cap.y) && inside(v.z, cap.z)
     };
     for _ in 0..96 {
         let before = best;
         let mut changed = false;
         let mut active = [(DVec3::ZERO, 0.); 3];
         let mut count = 0;
-        let mut record = |n: DVec3, h: f64| {
-            // Parallel constraints of the same sense contribute only their
-            // tightest bound. Keep opposite walls distinct, even in a thin wedge.
-            for (m, k) in active.iter_mut().take(count) {
-                let dot = n.dot(*m);
-                if dot > 0. && n.cross(*m) == DVec3::ZERO {
-                    if h * m.length_squared() > *k * dot {
-                        (*m, *k) = (n, h);
-                    }
-                    return;
-                }
-            }
-            if let Some(slot) = active.get_mut(count) {
-                *slot = (n, h);
-            }
-            count += 1;
-        };
         for (i, (n, h)) in walls().enumerate() {
             let norm2 = n.length_squared();
             if norm2 == 0. {
@@ -121,7 +168,7 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
                 pushes[i] = next;
             }
             if next > 0. {
-                record(n, h);
+                insert_wall(&mut active, &mut count, n, h);
             }
             best += n * (next - old);
         }
@@ -150,11 +197,37 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
                 (Vec3::Z, box_push.z, cap.z),
             ] {
                 if push != 0. {
-                    record(wide(axis) * push.signum(), -f64::from(c));
+                    insert_wall(
+                        &mut active,
+                        &mut count,
+                        wide(axis) * push.signum(),
+                        -f64::from(c),
+                    );
                 }
             }
-            if count <= 3
-                && let Some(v) = polish(input, &active[..count])
+            // The two-wall optimum may already cross a cap even when the
+            // slowly converging primal iterate has not reached it yet.
+            let mut candidate = active.get(..count).and_then(|rows| polish(input, rows));
+            if count == 2
+                && let Some(v) = candidate
+                && !within(v)
+            {
+                for (axis, x, c) in [
+                    (Vec3::X, v.x, cap.x),
+                    (Vec3::Y, v.y, cap.y),
+                    (Vec3::Z, v.z, cap.z),
+                ] {
+                    if x.abs() > f64::from(c) {
+                        active[2] = (wide(axis) * -x.signum(), -f64::from(c));
+                        candidate = polish(input, &active);
+                        if candidate.is_some_and(within) {
+                            count = 3;
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(v) = candidate
                 && within(v)
                 && walls().all(|(n, h)| {
                     // Only the analytic f64 candidate gets roundoff slack.
@@ -163,10 +236,7 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
                     n.dot(v) - h >= -16. * f64::EPSILON * scale
                 })
             {
-                if let [(n, _), (m, _)] = active[..count] {
-                    slide_inward =
-                        Some((n.normalize_or_zero() + m.normalize_or_zero()).normalize_or_zero());
-                }
+                slide_inward = inward_direction(&active[..count]);
                 best = v;
                 break;
             }
@@ -197,7 +267,7 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
         for x in ends(center.x) {
             for y in ends(center.y) {
                 for z in ends(center.z) {
-                    let v = Vec3::new(x, y, z).flush_subnormal();
+                    let v = Vec3::new(x, y, z).min(cap).max(-cap).flush_subnormal();
                     let diff = (wide(v) - best).length_squared();
                     if diff < error && feasible(v) {
                         best_v = Some(v);
@@ -217,7 +287,7 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
         max_f64(best.x.abs(), max_f64(best.y.abs(), best.z.abs())) * f32::EPSILON as f64,
     );
     // In a narrow wedge the rounding cell may be wider than the gap.
-    // Walk the bisector of the two distinct walls, independent of duplicates.
+    // Increase the clearance of every active constraint simultaneously.
     if let Some(dir) = slide_inward {
         for step in [1., 2., 4., 8., 16., 32., 64., 128., 256., 512., 1024.] {
             if let Some(v) = search_cell(best + dir * (step * ulp)) {
@@ -338,34 +408,146 @@ impl InternalEdgeRemovingCollector3d {
     }
 }
 
-#[test]
-fn rotated_acute_wedges_slide_with_duplicate_parallel_walls() {
+#[cfg(test)]
+mod tests {
+    use super::*;
     use baryx_foundation::math::Quat;
-    let mut seed = 41u32;
-    let mut random = || {
-        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-        seed as f32 / u32::MAX as f32
-    };
-    for trial in 0..1000 {
-        let axis = Vec3::new(random() - 0.5, random() - 0.5, random() - 0.5).normalize_or_zero();
-        let q = Quat::from_axis_angle(axis, random() * core::f32::consts::TAU);
-        let slope = 0.002 + 0.05 * random();
-        let n = q.rotate(Vec3::X + Vec3::Y * slope);
-        let m = q.rotate(-Vec3::X + Vec3::Y * slope);
-        let planes = [n, m, n * 2., m, n].map(ConstraintPlane3d::fixed);
-        let input = q.rotate(Vec3::Z - Vec3::Y);
-        for walls in [&planes[..2], &planes[..]] {
-            let v = solve_planes_3d(walls, input, Vec3::splat(10.));
+
+    fn rotated_wedges(trials: usize, mut check: impl FnMut(usize, Quat, Vec3, Vec3)) {
+        let mut seed = 41u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed as f32 / u32::MAX as f32
+        };
+        for trial in 0..trials {
+            let axis =
+                Vec3::new(random() - 0.5, random() - 0.5, random() - 0.5).normalize_or_zero();
+            let q = Quat::from_axis_angle(axis, random() * core::f32::consts::TAU);
+            let slope = 0.002 + 0.05 * random();
+            let n = q.rotate(Vec3::X + Vec3::Y * slope);
+            let m = q.rotate(-Vec3::X + Vec3::Y * slope);
+            check(trial, q, n, m);
+        }
+    }
+
+    fn check_projection(
+        trial: usize,
+        walls: &[ConstraintPlane3d],
+        input: Vec3,
+        cap: Vec3,
+        target: Vec3,
+    ) {
+        let v = solve_planes_3d(walls, input, cap);
+        assert!(
+            (v - target).length() < 0.001,
+            "trial {trial}: {v:?}, expected {target:?}"
+        );
+        assert!(v.x.abs() <= cap.x && v.y.abs() <= cap.y && v.z.abs() <= cap.z);
+        for p in walls {
             assert!(
-                (v - q.rotate(Vec3::Z)).length() < 0.001,
-                "trial {trial}: {v:?}"
+                p.normal.dot(v) >= p.offset && wide(p.normal).dot(wide(v)) >= f64::from(p.offset)
             );
-            for p in walls {
-                assert!(
-                    p.normal.dot(v) >= p.offset
-                        && wide(p.normal).dot(wide(v)) >= f64::from(p.offset)
+        }
+    }
+
+    #[test]
+    fn rotated_acute_wedges_slide_with_duplicate_parallel_walls() {
+        rotated_wedges(1000, |trial, q, n, m| {
+            let planes = [n, m, n * 2., m, n].map(ConstraintPlane3d::fixed);
+            for walls in [&planes[..2], &planes[..]] {
+                check_projection(
+                    trial,
+                    walls,
+                    q.rotate(Vec3::Z - Vec3::Y),
+                    Vec3::splat(10.),
+                    q.rotate(Vec3::Z),
                 );
             }
-        }
+        });
+    }
+
+    #[test]
+    fn rescaled_and_ulp_shifted_walls_preserve_the_wedge_slide() {
+        rotated_wedges(200, |trial, q, n, m| {
+            let shifted = Vec3::new(n.x.next_up(), n.y, n.z);
+            for normals in [[n, m, n * 3., m * 3.], [n, m, shifted, m]] {
+                check_projection(
+                    trial,
+                    &normals.map(ConstraintPlane3d::fixed),
+                    q.rotate(Vec3::Z - Vec3::Y),
+                    Vec3::splat(10.),
+                    q.rotate(Vec3::Z),
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn rotated_acute_corners_move_inside_all_three_walls() {
+        rotated_wedges(200, |trial, q, n, m| {
+            let target = q.rotate(Vec3::Z);
+            let mut walls = [n, m, -target].map(ConstraintPlane3d::fixed);
+            walls[2].offset = -1.;
+            check_projection(
+                trial,
+                &walls,
+                q.rotate(Vec3::Z * 2. - Vec3::Y),
+                Vec3::splat(10.),
+                target,
+            );
+        });
+    }
+
+    #[test]
+    fn velocity_cap_is_the_third_active_wedge_plane() {
+        rotated_wedges(200, |trial, q, n, m| {
+            let target = q.rotate(Vec3::Z);
+            let (cap, outward) =
+                if target.x.abs() >= target.y.abs() && target.x.abs() >= target.z.abs() {
+                    (
+                        Vec3::new(target.x.abs(), 10., 10.),
+                        Vec3::X * target.x.signum(),
+                    )
+                } else if target.y.abs() >= target.z.abs() {
+                    (
+                        Vec3::new(10., target.y.abs(), 10.),
+                        Vec3::Y * target.y.signum(),
+                    )
+                } else {
+                    (
+                        Vec3::new(10., 10., target.z.abs()),
+                        Vec3::Z * target.z.signum(),
+                    )
+                };
+            let input = target - q.rotate(Vec3::Y) + outward * 0.25;
+            check_projection(
+                trial,
+                &[n, m].map(ConstraintPlane3d::fixed),
+                input,
+                cap,
+                target,
+            );
+        });
+    }
+
+    #[test]
+    fn duplicate_walls_do_not_exhaust_the_dual_solver_budget() {
+        let n = Vec3::X + Vec3::Y * 0.002;
+        let m = -Vec3::X + Vec3::Y * 0.002;
+        let mut walls = [ConstraintPlane3d::fixed(n); 128];
+        walls[127] = ConstraintPlane3d::fixed(m);
+        check_projection(0, &walls, Vec3::Z - Vec3::Y, Vec3::splat(10.), Vec3::Z);
+
+        // A later, shorter normal can impose the tighter speed despite its
+        // smaller offset. Retain it even after the first 64 input rows.
+        walls.fill(ConstraintPlane3d {
+            normal: Vec3::Y * 4.,
+            offset: 2.,
+        });
+        walls[100] = ConstraintPlane3d {
+            normal: Vec3::Y,
+            offset: 1.,
+        };
+        check_projection(1, &walls, Vec3::Z, Vec3::splat(10.), Vec3::Z + Vec3::Y);
     }
 }

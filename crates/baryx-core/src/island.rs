@@ -394,18 +394,16 @@ struct BodyIslandLink {
     node: u32,
     prev: u32,
     next: u32,
-    splitting: bool,
 }
 
 const _: () = assert!(core::mem::size_of::<IslandNode>() == 64);
-const _: () = assert!(core::mem::size_of::<BodyIslandLink>() == 16);
+const _: () = assert!(core::mem::size_of::<BodyIslandLink>() == 12);
 
 impl BodyIslandLink {
     const EMPTY: Self = Self {
         node: NULL_INDEX,
         prev: NULL_INDEX,
         next: NULL_INDEX,
-        splitting: false,
     };
 }
 
@@ -416,7 +414,7 @@ impl BodyIslandLink {
 pub struct PersistentIslandGraph {
     nodes: Vec<IslandNode>,
     bodies: Vec<BodyIslandLink>,
-    members: Vec<u32>,
+    split_edges: Vec<(u32, u32)>,
     free_head: Option<u32>,
     // Intrusive FIFO coalesces removals without starving an older dirty island.
     dirty_head: Option<u32>,
@@ -701,45 +699,35 @@ impl PersistentIslandGraph {
     /// Edges outside this component are ignored. Children inherit conservative solver budgets.
     pub fn split_one_island(&mut self, edges: impl IntoIterator<Item = (u32, u32)>) -> Option<u32> {
         let id = self.dirty_head?;
-        self.dequeue(id as usize);
         let (awake, time, steps, iters) = self.state(id)?;
+        // Finish the caller iterator before changing any links or the dirty
+        // queue. Even a retired canonical node stays valid until commit.
+        self.split_edges.clear();
+        for (a, b) in edges {
+            if a != b && self.island_of(a) == Some(id) && self.island_of(b) == Some(id) {
+                self.split_edges.push((a, b));
+            }
+        }
+        self.dequeue(id as usize);
         let i = id as usize;
         let mut body = self.nodes[i].head;
         self.clear_component(i);
-        self.members.clear();
         while body != NULL_INDEX {
             let link = &mut self.bodies[body as usize];
             let node = link.node;
-            self.members.push(body);
             self.nodes[node as usize] =
                 IslandNode::singleton(node, body, awake, time, steps, iters);
             body = link.next;
             *link = BodyIslandLink {
                 node,
-                splitting: true,
                 ..BodyIslandLink::EMPTY
             };
         }
-        struct SplitGuard<'a>(&'a mut PersistentIslandGraph);
-        impl Drop for SplitGuard<'_> {
-            fn drop(&mut self) {
-                for &b in &self.0.members {
-                    self.0.bodies[b as usize].splitting = false;
-                }
-            }
+        for index in 0..self.split_edges.len() {
+            let (a, b) = self.split_edges[index];
+            self.link_bodies(a, b);
         }
-        let guard = SplitGuard(self);
-        for (a, b) in edges {
-            if [a, b].into_iter().all(|i| {
-                guard
-                    .0
-                    .bodies
-                    .get(i as usize)
-                    .is_some_and(|link| link.splitting)
-            }) {
-                guard.0.link_bodies(a, b);
-            }
-        }
+        self.split_edges.clear();
         Some(id)
     }
     /// Copies persistent topology into existing buffers. Scratch starts empty.
@@ -749,7 +737,7 @@ impl PersistentIslandGraph {
         dst.dirty_tail = self.dirty_tail;
         dst.nodes.clone_from(&self.nodes);
         dst.bodies.clone_from(&self.bodies);
-        dst.members.clear();
+        dst.split_edges.clear();
     }
 }
 #[cfg(test)]
@@ -814,17 +802,33 @@ fn dirty_islands_coalesce_and_unlink_before_slot_reuse() {
 
 #[cfg(all(test, panic = "unwind"))]
 #[test]
-fn interrupted_split_clears_component_membership_marks() {
+fn interrupted_split_preserves_topology_and_dirty_queue_for_retry() {
     extern crate std;
     let mut graph = PersistentIslandGraph::new();
-    for i in 0..2 {
+    for i in 0..5 {
         graph.try_add_body(i, true).unwrap();
     }
-    let id = graph.link_bodies(0, 1).unwrap();
-    graph.mark_edge_removed(id);
+    for b in 1..4 {
+        graph.link_bodies(0, b);
+    }
+    graph.remove_body(0);
+    graph.set_state(0, false, 0.5, 2, 3);
+    graph.mark_edge_removed(4);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        graph.split_one_island(core::iter::from_fn(|| panic!("edge source stopped")));
+        let edges =
+            core::iter::once((1, 2)).chain(core::iter::from_fn(|| panic!("edge source stopped")));
+        graph.split_one_island(edges);
     }));
     assert!(result.is_err());
-    assert!(graph.bodies.iter().all(|link| !link.splitting));
+    assert_eq!(graph.next_split(), Some(0));
+    assert_eq!(graph.body_count(0), 3);
+    for b in 1..4 {
+        assert_eq!(graph.island_of(b), Some(0));
+    }
+    assert_eq!(graph.split_one_island([(2, 3), (3, 4)]), Some(0));
+    assert_eq!(graph.next_split(), Some(4));
+    assert_eq!(graph.body_count(1), 1);
+    assert_eq!(graph.body_count(2), 2);
+    assert_eq!(graph.state(2), Some((false, 0.5, 2, 3)));
+    assert_eq!(graph.try_add_body(0, true), Ok(0));
 }

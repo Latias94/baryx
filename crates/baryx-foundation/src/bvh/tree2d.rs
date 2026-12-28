@@ -10,8 +10,7 @@ use super::node::{
 };
 use super::slab::{PreparedAxis, padded_limit};
 use crate::math::{
-    Aabb2, DVec2, Vec2, canonicalize_zero_f32, canonicalize_zero_f64, max_f64, min_f64,
-    narrow_down_f32, narrow_up_f32,
+    Aabb2, DVec2, Vec2, canonicalize_zero_f32, canonicalize_zero_f64, max_f64, narrow_down_f32,
 };
 use crate::simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4};
 
@@ -277,8 +276,8 @@ impl Bvh4Tree2d {
     }
 
     /// Visits ray candidates in front-to-back sibling order. The callback receives
-    /// the leaf, conservative slab entry and current maximum t. Slab padding can
-    /// admit candidates just beyond that maximum, so refine before accepting a hit.
+    /// the leaf, conservative slab entry and current maximum t. Only leaves
+    /// intersecting the closed ray interval reach the callback.
     pub fn visit_ray(
         &self,
         ray: Ray2d,
@@ -336,6 +335,36 @@ impl Bvh4Tree2d {
         limit: f32,
         filter: CollisionFilter,
         mode: SimdMode,
+        mut visit: impl FnMut(&Bvh4Leaf2d, f32, f32) -> VisitControl,
+    ) {
+        // SIMD padding is for traversal only. Test the closed interval before
+        // narrowing the entry, including when a prior hit tightened it.
+        let mut clip = f64::from(crate::math::min_f32(ray.max_t, limit));
+        self.visit_candidates(ray, upper, limit, filter, mode, |leaf, estimate, max| {
+            let b = leaf.bounds;
+            let Some((entry, _)) = super::slab::ray_interval(
+                [
+                    (f64::from(ray.origin.x), f64::from(upper.x)),
+                    (f64::from(ray.origin.y), f64::from(upper.y)),
+                ],
+                [f64::from(ray.dir.x), f64::from(ray.dir.y)],
+                [(b.min.x, b.max.x), (b.min.y, b.max.y)],
+                clip,
+                0.,
+            ) else {
+                return VisitControl::Continue;
+            };
+            super::slab::visit_entry(&mut clip, entry, estimate, |t| visit(leaf, t, max))
+        });
+    }
+
+    fn visit_candidates(
+        &self,
+        ray: Ray2d,
+        upper: Vec2,
+        limit: f32,
+        filter: CollisionFilter,
+        mode: SimdMode,
         visit: impl FnMut(&Bvh4Leaf2d, f32, f32) -> VisitControl,
     ) {
         if self.nodes.is_empty()
@@ -372,35 +401,21 @@ impl Bvh4Tree2d {
         mode: SimdMode,
         mut leaf_eval: impl FnMut(&Bvh4Leaf2d, f32, f32) -> Option<f32>,
     ) -> Option<RayHit2d> {
-        if self.nodes.is_empty()
-            || !bounds.min.is_finite()
-            || !bounds.max.is_finite()
-            || bounds.min.x > bounds.max.x
-            || bounds.min.y > bounds.max.y
-            || !dir.is_finite()
-            || !max_t.is_finite()
-            || max_t < 0.
-            || !self.root_filter.matches(filter)
-        {
+        if !bounds.max.is_finite() || bounds.min.x > bounds.max.x || bounds.min.y > bounds.max.y {
             return None;
         }
         let mut best = None;
-        dispatch_simd4(
-            mode,
-            RayQuery2d {
-                tree: self,
-                ray: Ray2d {
-                    origin: bounds.min,
-                    dir,
-                    max_t,
-                },
-                upper: bounds.max,
-                limit: max_t,
-                filter,
-                visit: |leaf: &Bvh4Leaf2d, entry, max| {
-                    record_hit(&mut best, leaf, leaf_eval(leaf, entry, max), max)
-                },
+        self.visit_ray_bounded(
+            Ray2d {
+                origin: bounds.min,
+                dir,
+                max_t,
             },
+            bounds.max,
+            max_t,
+            filter,
+            mode,
+            |leaf, entry, max| record_hit(&mut best, leaf, leaf_eval(leaf, entry, max), max),
         );
         best
     }
@@ -825,7 +840,7 @@ impl StaticChunkBvh4_2d {
         let rb = self.tree.root_bounds();
         // Pad the chunk root slightly in f64 so grazing entries never miss before rebasing.
         let pad = 1.0e-3_f64;
-        let orig_arr = [rel.x, rel.y];
+        let orig_arr = [rel.x, rel.y].map(|x| (x, x));
         let dir_arr = [d64.x, d64.y];
         let (t_enter, t_exit) = super::slab::ray_interval(
             orig_arr,
@@ -837,11 +852,11 @@ impl StaticChunkBvh4_2d {
         let t_enter = super::slab::rebase_start(t_enter, max_t);
         let rebased_f64 = DVec2::new(rel.x + (d64.x * t_enter), rel.y + (d64.y * t_enter));
         let rebased_origin = Vec2::new(rebased_f64.x as f32, rebased_f64.y as f32);
-        let local_max_t = narrow_up_f32(min_f64(max_t - t_enter, (t_exit - t_enter) + pad));
+        let local_max_t = super::slab::local_limit(t_enter, t_exit, max_t, pad);
         // Enclose the true point with directed rounding on each axis. The
         // existing sweep slabs then account for both signs of the direction.
         let query = Aabb2::from_f64_offset(Aabb2::new(Vec2::ZERO, Vec2::ZERO), rebased_f64);
-        if !query.min.is_finite() || !query.max.is_finite() || !local_max_t.is_finite() {
+        if !query.min.is_finite() || !query.max.is_finite() {
             return None;
         }
         let ray = Ray2d {
@@ -849,7 +864,7 @@ impl StaticChunkBvh4_2d {
             dir,
             max_t: local_max_t,
         };
-        self.tree.visit_ray_bounded(
+        self.tree.visit_candidates(
             ray,
             query.max,
             local_max_t,
@@ -973,7 +988,7 @@ where
     type Output = ();
 
     #[inline(always)]
-    fn call<S: Simd4>(mut self, s: S) -> Self::Output {
+    fn call<S: Simd4>(self, s: S) -> Self::Output {
         let q_filters = s.splat_u32(self.filter.filters);
         let q_memberships = s.splat_u32(self.filter.memberships);
         let zero_u = s.splat_u32(0);
@@ -1030,17 +1045,7 @@ where
                 s.store_f32s(t_enter, &mut entries);
                 (node.child_id, entries, mask)
             },
-            |leaf, mut entry, max| {
-                // The SIMD reciprocal may round an exact endpoint above the clip.
-                // Refine only marginal lanes, leaving the callback limit untouched.
-                if entry > crate::math::min_f32(max, self.limit) {
-                    let bounds = leaf.bounds;
-                    entry = 0.;
-                    entry = crate::math::max_f32(entry, x.entry(bounds.min.x, bounds.max.x));
-                    entry = crate::math::max_f32(entry, y.entry(bounds.min.y, bounds.max.y));
-                }
-                (self.visit)(leaf, entry, max)
-            },
+            self.visit,
         );
     }
 }
@@ -1531,6 +1536,118 @@ mod tests {
         let mut cross = Vec::new();
         tree_a.query_cross_pairs(&tree_b, &mut cross);
         assert_eq!(cross, alloc::vec![(99, 3)]);
+    }
+
+    #[test]
+    fn grazing_at_half_the_smallest_subnormal_survives_simd_pruning() {
+        // Both true times are 2^-150. Multiplying by the rounded reciprocal
+        // of 3 rounds entry up to 2^-149, while the exact exit rounds to zero.
+        let scale = (1u32 << 30) as f32;
+        let distance = 0.5 * (f32::from_bits(1) * scale);
+        let filter = CollisionFilter::ALL;
+        let leaf = Bvh4Leaf2d {
+            bounds: Aabb2::new(Vec2::new(3. * distance, -1.), Vec2::new(1., distance)),
+            leaf_id: 7,
+            tie_key: 1,
+            filter,
+        };
+        // Clipping to the rounded zero must preserve the exact tie.
+        let tree = Bvh4Tree2d::build_sah(alloc::vec![
+            leaf,
+            Bvh4Leaf2d {
+                leaf_id: 8,
+                tie_key: 0,
+                ..leaf
+            }
+        ]);
+        let ray = Ray2d {
+            origin: Vec2::ZERO,
+            dir: Vec2::new(3., 1.) * scale,
+            max_t: f32::from_bits(1),
+        };
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+            let hit = tree.cast_ray(ray, filter, mode, |_, t, _| Some(t)).unwrap();
+            assert_eq!(hit.t, 0.);
+            assert_eq!(hit.leaf_id, 8);
+            assert!(
+                tree.cast_ray(Ray2d { max_t: 0., ..ray }, filter, mode, |_, t, _| Some(t))
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn downward_rounding_cannot_admit_an_entry_past_the_clip() {
+        let filter = CollisionFilter::ALL;
+        let tree = Bvh4Tree2d::build_sah(alloc::vec![Bvh4Leaf2d {
+            bounds: Aabb2::new(Vec2::new(1., -1.), Vec2::new(2., 1.)),
+            leaf_id: 7,
+            tie_key: 1,
+            filter,
+        }]);
+        let ray = Ray2d {
+            origin: Vec2::ZERO,
+            dir: Vec2::X * 3.,
+            max_t: f32::from_bits(0x3eaaaaaa),
+        };
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+            assert!(
+                tree.cast_ray(ray, filter, mode, |_, t, _| Some(t))
+                    .is_none()
+            );
+            let longer = Ray2d { max_t: 1., ..ray };
+            assert!(
+                tree.cast_ray_bounded(longer, ray.max_t, filter, mode, |_, t, _| Some(t))
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn rebased_rays_keep_grazing_corners_exact_endpoints_and_initial_overlap() {
+        let filter = CollisionFilter::ALL;
+        let corner = Aabb2::new(Vec2::new(0., -2.), Vec2::new(1., -1.));
+        let slab = Aabb2::new(Vec2::new(1. / 256., -1.), Vec2::ONE);
+        let end = 50_000. + 1. / 256.;
+        for (bounds, origin, dir, max_t, expected) in [
+            (
+                corner,
+                DVec2::new(-50_000., -50_001.),
+                Vec2::X + Vec2::Y,
+                50_000.8,
+                50_000.,
+            ),
+            (slab, DVec2::X * -50_000., Vec2::X, end, end),
+            (slab, DVec2::X * 0.5, Vec2::ZERO, 1e40, 0.),
+            (slab, DVec2::X * 0.5, Vec2::X * 1e-40, 1e40, 0.),
+        ] {
+            let chunk = StaticChunkBvh4_2d::prepare(
+                DVec2::ZERO,
+                alloc::vec![Bvh4Leaf2d {
+                    bounds,
+                    leaf_id: 7,
+                    tie_key: 1,
+                    filter,
+                }],
+            );
+            for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+                let hit = chunk
+                    .cast_ray_f64_rebased(origin, dir, max_t, filter, mode, |_, _, entry, _| {
+                        Some(entry)
+                    })
+                    .unwrap();
+                if bounds == corner {
+                    // The callback returns the lower f32 neighbor of a local
+                    // entry near 0.001. The global error is at most one local ULP.
+                    assert!(
+                        (0.0..=f64::from(0.001_f32.next_up() - 0.001))
+                            .contains(&(expected - hit.t))
+                    );
+                } else {
+                    assert_eq!(hit.t, expected);
+                }
+            }
+        }
     }
 
     #[test]

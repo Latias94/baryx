@@ -11,7 +11,7 @@ use super::node::{
 use super::slab::{PreparedSweep3d, padded_limit};
 use crate::math::{
     Aabb3, DVec3, Vec3, canonicalize_zero_f32, canonicalize_zero_f64, max_f32, max_f64, min_f32,
-    min_f64, narrow_down_f32, narrow_up_f32,
+    narrow_down_f32, narrow_up_f32,
 };
 use crate::simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4};
 
@@ -295,8 +295,8 @@ impl Bvh4Tree3d {
     }
 
     /// Visits ray candidates in front-to-back sibling order. The callback receives
-    /// the leaf, conservative slab entry and current maximum t. Slab padding can
-    /// admit candidates just beyond that maximum, so refine before accepting a hit.
+    /// the leaf, conservative slab entry and current maximum t. Only leaves
+    /// intersecting the closed ray interval reach the callback.
     pub fn visit_ray(
         &self,
         ray: Ray3d,
@@ -351,6 +351,41 @@ impl Bvh4Tree3d {
     }
 
     fn visit_ray_bounded(
+        &self,
+        ray: Ray3d,
+        upper: Vec3,
+        limit: f32,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        mut visit: impl FnMut(&Bvh4Leaf3d, f32, f32) -> VisitControl,
+    ) {
+        // SIMD padding is for traversal only. Test the closed interval before
+        // narrowing the entry, including when a prior hit tightened it.
+        let mut clip = f64::from(crate::math::min_f32(ray.max_t, limit));
+        self.visit_candidates(ray, upper, limit, filter, mode, |leaf, estimate, max| {
+            let b = leaf.bounds;
+            let Some((entry, _)) = super::slab::ray_interval(
+                [
+                    (f64::from(ray.origin.x), f64::from(upper.x)),
+                    (f64::from(ray.origin.y), f64::from(upper.y)),
+                    (f64::from(ray.origin.z), f64::from(upper.z)),
+                ],
+                [
+                    f64::from(ray.dir.x),
+                    f64::from(ray.dir.y),
+                    f64::from(ray.dir.z),
+                ],
+                [(b.min.x, b.max.x), (b.min.y, b.max.y), (b.min.z, b.max.z)],
+                clip,
+                0.,
+            ) else {
+                return VisitControl::Continue;
+            };
+            super::slab::visit_entry(&mut clip, entry, estimate, |t| visit(leaf, t, max))
+        });
+    }
+
+    fn visit_candidates(
         &self,
         ray: Ray3d,
         upper: Vec3,
@@ -445,36 +480,25 @@ impl Bvh4Tree3d {
     where
         F: FnMut(&Bvh4Leaf3d, f32, f32) -> Option<f32>,
     {
-        if self.nodes.is_empty()
-            || !bounds.min.is_finite()
-            || !bounds.max.is_finite()
+        if !bounds.max.is_finite()
             || bounds.min.x > bounds.max.x
             || bounds.min.y > bounds.max.y
             || bounds.min.z > bounds.max.z
-            || !dir.is_finite()
-            || !max_t.is_finite()
-            || max_t < 0.0
-            || !self.root_filter.matches(filter)
         {
             return None;
         }
         let mut best = None;
-        dispatch_simd4(
-            mode,
-            RayQuery3d {
-                tree: self,
-                ray: Ray3d {
-                    origin: bounds.min,
-                    dir,
-                    max_t,
-                },
-                upper: bounds.max,
-                limit: max_t,
-                filter,
-                visit: |leaf: &Bvh4Leaf3d, entry, max| {
-                    record_hit(&mut best, leaf, leaf_eval(leaf, entry, max), max)
-                },
+        self.visit_ray_bounded(
+            Ray3d {
+                origin: bounds.min,
+                dir,
+                max_t,
             },
+            bounds.max,
+            max_t,
+            filter,
+            mode,
+            |leaf, entry, max| record_hit(&mut best, leaf, leaf_eval(leaf, entry, max), max),
         );
         best
     }
@@ -916,7 +940,7 @@ impl StaticChunkBvh4_3d {
         let rb = self.tree.root_bounds();
         // Pad the chunk root slightly in f64 so grazing entries never miss before rebasing.
         let pad = 1.0e-3_f64;
-        let orig_arr = [rel.x, rel.y, rel.z];
+        let orig_arr = [rel.x, rel.y, rel.z].map(|x| (x, x));
         let dir_arr = [d64.x, d64.y, d64.z];
         let (t_enter, t_exit) = super::slab::ray_interval(
             orig_arr,
@@ -940,11 +964,11 @@ impl StaticChunkBvh4_3d {
             rebased_f64.y as f32,
             rebased_f64.z as f32,
         );
-        let local_max_t = narrow_up_f32(min_f64(max_t - t_enter, (t_exit - t_enter) + pad));
+        let local_max_t = super::slab::local_limit(t_enter, t_exit, max_t, pad);
         // Enclose the true point with directed rounding on each axis. The
         // existing sweep slabs then account for both signs of the direction.
         let query = Aabb3::from_f64_offset(Aabb3::new(Vec3::ZERO, Vec3::ZERO), rebased_f64);
-        if !query.min.is_finite() || !query.max.is_finite() || !local_max_t.is_finite() {
+        if !query.min.is_finite() || !query.max.is_finite() {
             return None;
         }
         let ray = Ray3d {
@@ -952,7 +976,7 @@ impl StaticChunkBvh4_3d {
             dir,
             max_t: local_max_t,
         };
-        self.tree.visit_ray_bounded(
+        self.tree.visit_candidates(
             ray,
             query.max,
             local_max_t,
@@ -1558,7 +1582,7 @@ where
     type Output = ();
 
     #[inline(always)]
-    fn call<S: Simd4>(mut self, s: S) -> Self::Output {
+    fn call<S: Simd4>(self, s: S) -> Self::Output {
         let q_filters = s.splat_u32(self.filter.filters);
         let prepared = PreparedSweep3d::new(
             s,
@@ -1590,21 +1614,7 @@ where
                 }
                 (node.child_id, entries, mask)
             },
-            |leaf, mut entry, max| {
-                // The SIMD reciprocal may round an exact endpoint above the clip.
-                // Refine only marginal lanes, leaving the callback limit untouched.
-                if entry > crate::math::min_f32(max, self.limit) {
-                    let bounds = leaf.bounds;
-                    entry = 0.;
-                    entry =
-                        crate::math::max_f32(entry, prepared.x.entry(bounds.min.x, bounds.max.x));
-                    entry =
-                        crate::math::max_f32(entry, prepared.y.entry(bounds.min.y, bounds.max.y));
-                    entry =
-                        crate::math::max_f32(entry, prepared.z.entry(bounds.min.z, bounds.max.z));
-                }
-                (self.visit)(leaf, entry, max)
-            },
+            self.visit,
         );
     }
 }
@@ -2192,7 +2202,7 @@ mod tests {
                     (hi / d64, lo / d64)
                 };
                 enter = max_f64(enter, t0);
-                exit = min_f64(exit, t1);
+                exit = crate::math::min_f64(exit, t1);
                 if enter > exit {
                     return None;
                 }
@@ -2381,6 +2391,121 @@ mod tests {
                 .expect("expected tied sweep hit");
             assert_eq!(hit.leaf_id, 20);
             assert_eq!(hit.t, 0.15);
+        }
+    }
+
+    #[test]
+    fn grazing_at_half_the_smallest_subnormal_survives_simd_pruning() {
+        // Both true times are 2^-150. Multiplying by the rounded reciprocal
+        // of 3 rounds entry up to 2^-149, while the exact exit rounds to zero.
+        let scale = (1u32 << 30) as f32;
+        let distance = 0.5 * (f32::from_bits(1) * scale);
+        let filter = CollisionFilter::ALL;
+        let leaf = Bvh4Leaf3d {
+            bounds: Aabb3::new(
+                Vec3::new(3. * distance, -1., -1.),
+                Vec3::new(1., distance, 1.),
+            ),
+            leaf_id: 7,
+            tie_key: 1,
+            filter,
+        };
+        // Clipping to the rounded zero must preserve the exact tie.
+        let tree = Bvh4Tree3d::build_sah(alloc::vec![
+            leaf,
+            Bvh4Leaf3d {
+                leaf_id: 8,
+                tie_key: 0,
+                ..leaf
+            }
+        ]);
+        let ray = Ray3d {
+            origin: Vec3::ZERO,
+            dir: Vec3::new(3., 1., 0.) * scale,
+            max_t: f32::from_bits(1),
+        };
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+            let hit = tree.cast_ray(ray, filter, mode, |_, t, _| Some(t)).unwrap();
+            assert_eq!(hit.t, 0.);
+            assert_eq!(hit.leaf_id, 8);
+            assert!(
+                tree.cast_ray(Ray3d { max_t: 0., ..ray }, filter, mode, |_, t, _| Some(t))
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn downward_rounding_cannot_admit_an_entry_past_the_clip() {
+        let filter = CollisionFilter::ALL;
+        let tree = Bvh4Tree3d::build_sah(alloc::vec![Bvh4Leaf3d {
+            bounds: Aabb3::new(Vec3::new(1., -1., -1.), Vec3::new(2., 1., 1.)),
+            leaf_id: 7,
+            tie_key: 1,
+            filter,
+        }]);
+        let ray = Ray3d {
+            origin: Vec3::ZERO,
+            dir: Vec3::X * 3.,
+            max_t: f32::from_bits(0x3eaaaaaa),
+        };
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+            assert!(
+                tree.cast_ray(ray, filter, mode, |_, t, _| Some(t))
+                    .is_none()
+            );
+            let longer = Ray3d { max_t: 1., ..ray };
+            assert!(
+                tree.cast_ray_bounded(longer, ray.max_t, filter, mode, |_, t, _| Some(t))
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn rebased_rays_keep_grazing_corners_exact_endpoints_and_initial_overlap() {
+        let filter = CollisionFilter::ALL;
+        let corner = Aabb3::new(Vec3::new(0., -2., -1.), Vec3::new(1., -1., 1.));
+        let slab = Aabb3::new(Vec3::new(1. / 256., -1., -1.), Vec3::ONE);
+        let end = 50_000. + 1. / 256.;
+        for (bounds, origin, dir, max_t, expected) in [
+            (
+                corner,
+                DVec3::new(-50_000., -50_001., 0.),
+                Vec3::X + Vec3::Y,
+                50_000.8,
+                50_000.,
+            ),
+            (slab, DVec3::X * -50_000., Vec3::X, end, end),
+            (slab, DVec3::X * 0.5, Vec3::ZERO, 1e40, 0.),
+            (slab, DVec3::X * 0.5, Vec3::X * 1e-40, 1e40, 0.),
+        ] {
+            let chunk = StaticChunkBvh4_3d::prepare(
+                DVec3::ZERO,
+                alloc::vec![Bvh4Leaf3d {
+                    bounds,
+                    leaf_id: 7,
+                    tie_key: 1,
+                    filter,
+                }],
+            );
+            for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+                let hit = chunk
+                    .cast_ray_f64_rebased(origin, dir, max_t, filter, mode, |_, _, entry, _| {
+                        Some(entry)
+                    })
+                    .unwrap();
+                if bounds == corner {
+                    // The callback returns the lower f32 neighbor of a local
+                    // entry near 0.001. The global error is at most one local ULP.
+                    assert!(
+                        (0.0..=f64::from(0.001_f32.next_up() - 0.001))
+                            .contains(&(expected - hit.t))
+                    );
+                } else {
+                    assert_eq!(hit.t, expected);
+                }
+            }
         }
     }
 
