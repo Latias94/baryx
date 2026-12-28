@@ -226,6 +226,9 @@ impl LinkPath<'_> {
         Ok((self.origin.offset(frame.p), frame.q))
     }
 }
+// Keep a 64-slot rollback ring warm even when every publication is pinned.
+const MAX_RETIRED_LINK_BVHS: usize = 64;
+
 #[derive(Default)]
 pub(super) struct Trees<P> {
     ids: IdPool,
@@ -235,7 +238,9 @@ pub(super) struct Trees<P> {
     link_bvh: Arc<Bvh4Tree3d>,
     // Topology edits publish immediately. Substeps coalesce pose edits until finish_tick.
     links_dirty: bool,
-    // Retain superseded publications until the last ring reader releases them.
+    // Snapshots copy the publisher identity, never the writer's private pool.
+    writer: Arc<()>,
+    publisher: Option<Arc<()>>,
     link_buffers: Vec<Arc<Bvh4Tree3d>>,
     link_leaves: Vec<Bvh4Leaf3d>,
     link_indices: Vec<(usize, usize)>,
@@ -243,6 +248,8 @@ pub(super) struct Trees<P> {
     spare: Vec<Entry<P>>,
     empty: EmptyTopology,
     cache: Vec<Impulse>,
+    // Validity is tick-local. Both storage arrays retain their high-water capacity.
+    sampling: bool,
     sweeps: Vec<LinkSweep>,
     motions: Vec<ArticulationSweep>,
     dt: f32,
@@ -350,8 +357,11 @@ impl<P: WorldPos3> Trees<P> {
                 .position(|b| Arc::strong_count(b) == 1)
                 .map(|i| self.link_buffers.swap_remove(i))
                 .unwrap_or_default();
-            self.link_buffers
-                .push(::core::mem::replace(&mut self.link_bvh, next));
+            let old = ::core::mem::replace(&mut self.link_bvh, next);
+            self.retire_links(old);
+        }
+        if !self.owns_publication() {
+            self.publisher = Some(self.writer.clone());
         }
         Arc::make_mut(&mut self.link_bvh)
             .try_rebuild_sah_with_scratch(&self.link_leaves, &mut self.link_build)?;
@@ -404,6 +414,7 @@ impl<P: WorldPos3> Trees<P> {
         Ok(id.1 == 0 && !self.get(id.0)?.tree.is_floating())
     }
     fn clear_step(&mut self) {
+        self.sampling = false;
         self.rows.clear();
         self.solved.clear();
         self.rigid_checkpoints.clear();
@@ -425,8 +436,10 @@ impl<P: WorldPos3> Trees<P> {
             rollback::reserve(&mut self.sweeps, n)?;
             self.sweeps.resize_with(n, Default::default);
             rollback::reserve(&mut self.motions, self.entries.len())?;
-            self.motions
-                .resize_with(self.entries.len(), Default::default);
+            if self.entries.len() > self.motions.len() {
+                self.motions
+                    .resize_with(self.entries.len(), Default::default);
+            }
         }
         for (e, motion) in self.entries.iter().zip(&mut self.motions) {
             if e.quarantined || e.shapes.is_empty() || step.is_some_and(|s| s >= e.steps) {
@@ -472,6 +485,9 @@ impl<P: WorldPos3> Trees<P> {
         area: Aabb3,
         mut visit: impl FnMut(ArticulationLinkId, ShapeId, &ShapeDesc3d, LinkPath<'_>) -> Res,
     ) -> Res {
+        if !self.sampling {
+            return Ok(());
+        }
         for (e, motion) in self.entries.iter().zip(&self.motions) {
             for c in e.shapes.iter() {
                 if c.desc.shape.is_empty() {
@@ -638,15 +654,36 @@ impl<P: WorldPos3> Trees<P> {
                 .map(|e| e.tree.state_bytes())
                 .sum::<usize>()
     }
-    // Only the live writer owns retired publications. Snapshot slots must not
-    // pin a second reference to the same spare on their next capture.
-    pub(super) fn retain_displaced_publication(&mut self, next: &Self) {
-        if !Arc::ptr_eq(&self.link_bvh, &next.link_bvh)
-            && Arc::strong_count(&self.link_bvh) > 1
-            && self.link_bvh.leaf_count() != 0
-        {
-            self.link_buffers.push(self.link_bvh.clone());
+    fn owns_publication(&self) -> bool {
+        self.publisher
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(p, &self.writer))
+    }
+    // Only the original publisher may wait for snapshot readers. Two worlds
+    // waiting for each other would keep both strong counts above one forever.
+    fn retire_links(&mut self, old: Arc<Bvh4Tree3d>) {
+        if old.leaf_count() == 0 {
+            return;
         }
+        if Arc::strong_count(&old) == 1 {
+            if self.link_buffers.iter().any(|b| Arc::strong_count(b) == 1) {
+                return;
+            }
+        } else if !self.owns_publication() {
+            return;
+        }
+        // Limit retention even if external readers keep every publication alive.
+        if self.link_buffers.len() == MAX_RETIRED_LINK_BVHS {
+            let Some(i) = self
+                .link_buffers
+                .iter()
+                .position(|b| Arc::strong_count(b) > 1)
+            else {
+                return;
+            };
+            self.link_buffers.remove(i);
+        }
+        self.link_buffers.push(old);
     }
     pub fn copy_to(&self, d: &mut Self) {
         d.clear_step();
@@ -681,12 +718,8 @@ impl<P: WorldPos3> Trees<P> {
             // `rebuild_links` to allocate a fresh BVH after the snapshot is dropped.
             d.link_buffers.retain(|b| !Arc::ptr_eq(b, &self.link_bvh));
             let prev = ::core::mem::replace(&mut d.link_bvh, Arc::clone(&self.link_bvh));
-            if prev.leaf_count() > 0
-                && Arc::strong_count(&prev) == 1
-                && !d.link_buffers.iter().any(|b| Arc::strong_count(b) == 1)
-            {
-                d.link_buffers.push(prev);
-            }
+            d.retire_links(prev);
+            d.publisher.clone_from(&self.publisher);
         }
     }
     pub fn hash(&self, h: &mut CanonicalHasher, exact: bool) -> Res {

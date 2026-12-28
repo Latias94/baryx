@@ -532,8 +532,6 @@ impl<P: WorldPos3> World3dCore<P> {
         if Arc::strong_count(&self.s.sensors.attached_at) == 1 {
             self.s.sensors.spare_order = Some(self.s.sensors.attached_at.clone());
         }
-        #[cfg(feature = "articulation")]
-        self.s.trees.retain_displaced_publication(&snap.s.trees);
         snap.s.copy_to(&mut self.s, &mut self.pools);
         self.s.custom.adopt_handles();
         self.awake_sleep_eligible_count = None;

@@ -1,6 +1,21 @@
 use super::*;
 
 impl Broad {
+    // Keep the persistent pair table and dirty proxy lists for the retry.
+    pub(in crate::world) fn discard_step_scratch(&mut self) {
+        self.candidates.clear();
+        self.candidate_mask.clear();
+        self.moved.clear();
+        self.found.clear();
+        for chunk in &mut self.query_chunks {
+            chunk.clear();
+        }
+        self.wakes.clear();
+        self.wakes.sets.clear();
+        self.wakes.pairs.clear();
+        self.next.clear();
+    }
+
     pub(in crate::world) fn sync_suppressed(&mut self, links: &[Link]) {
         // Sleep retains a subset and body teardown swap-removes. Every insertion
         // (including waking a slab) invalidates even if the net length is unchanged.
@@ -475,11 +490,6 @@ impl<P: WorldPos3> World3dCore<P> {
                     }
                 }
             }
-            if multi_seam_targets
-                && weld(s, &mut b.blocks[..n], &mut b.seam_entries, &mut b.seams, dt)?
-            {
-                persistent = false;
-            }
             s.sensors.next.clear();
             #[cfg(feature = "articulation")]
             if hooks.is_some() && !s.trees.is_empty() {
@@ -503,6 +513,18 @@ impl<P: WorldPos3> World3dCore<P> {
                         self.combiners,
                     )?;
                 }
+            }
+            if multi_seam_targets
+                && weld(
+                    s,
+                    &mut b.blocks[..n],
+                    b.modified_contacts.then_some(&mut b.overrides[..]),
+                    &mut b.seam_entries,
+                    &mut b.seams,
+                    dt,
+                )?
+            {
+                persistent = false;
             }
             // Delay even canonical sorting of live constraints until every
             // capacity check succeeds. A failed retry must preserve their order.

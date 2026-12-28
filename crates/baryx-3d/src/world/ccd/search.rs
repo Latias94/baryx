@@ -1,5 +1,14 @@
 use super::*;
 
+// Aggregate discrete mesh patches occupy slots 0..8.
+fn sweep_patch(target: &Shape3d, primitive: u32) -> usize {
+    if target.is_concave() {
+        8 + primitive as usize
+    } else {
+        0
+    }
+}
+
 impl<P: WorldPos3> SweepScene<'_, P> {
     pub(super) fn sweep_static(
         &self,
@@ -47,6 +56,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
         origin: DVec3,
         travel: Vec3,
         mut edge: ShapeCastHit3d,
+        decisions: Option<&hooks::HookCache>,
     ) -> bool {
         let td = target.data();
         if !ContactWelder::recover(&mut edge, &td.shape, tb) {
@@ -85,7 +95,11 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 || fd.is_sensor
                 || td.filter != fd.filter
                 || self.s.ignored.contains(query.owner, face.owner)
-                || self.s.passage.ignores(face.id, query.owner)
+                || self
+                    .s
+                    .passage
+                    .suppresses(self.s, face, query)
+                    .unwrap_or(true)
                 || self
                     .suppressed
                     .binary_search(&sorted(query.owner, face.owner))
@@ -109,9 +123,6 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 return;
             }
             let tf = relative_instance(self.s.sim(slot), fd, origin);
-            if self.s.passage.behind(face.id, tf, &d.shape, at, margin) {
-                return;
-            }
             geom::manifold::visit_oriented_patches_3d_with_options(
                 &d.shape,
                 at,
@@ -124,7 +135,11 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 },
                 mode,
                 |sub, m, _, _| {
-                    if subshape_material(fd, sub) != mat {
+                    if subshape_material(fd, sub) != mat
+                        || decisions.is_some_and(|cache| {
+                            !cache.can_occlude([a.id, b.id], sweep_patch(&fd.shape, sub))
+                        })
+                    {
                         return;
                     }
                     for j in 0..m.point_count as usize {
@@ -272,21 +287,22 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     return;
                 }
                 if let Some(effects) = &mut effects {
-                    if self.s.passage.ignores(sh.id, b.id) {
-                        return;
-                    }
-                    if self
+                    match self
                         .s
                         .passage
-                        .behind(sh.id, tb, &da.shape, ta, self.s.config.linear_slop)
-                        && self
-                            .s
-                            .passage
-                            .behind_at_start(self.s, sh, self.s.by_index(id.index))
-                            .unwrap_or(true)
+                        .suppresses(self.s, sh, self.s.by_index(id.index))
                     {
-                        effects.passed.push((sh.id, id));
-                        return;
+                        Ok(false) => {}
+                        Ok(true) => {
+                            if !self.s.passage.ignores(sh.id, b.id) {
+                                effects.passed.push((sh.id, id));
+                            }
+                            return;
+                        }
+                        Err(e) => {
+                            error = Some(e);
+                            return;
+                        }
                     }
                 }
                 if s.body_type() == BodyType::Dynamic
@@ -399,7 +415,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                         q: tq * tb.q,
                     };
                     let bound = min_f32(1., ((fraction - t0) / (t1 - t0)).next_up());
-                    let mut accept = |hit: SweepContact| {
+                    let mut accept = |hit: SweepContact, effects: Option<&mut SerialEffects>| {
                         // Suppress only the starting face of the retained interval.
                         if push.is_some_and(|h| {
                             h.key == (id, sh.id, hit.subshape)
@@ -520,13 +536,8 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                             Shape3d::HeightField(_) => primitive / 2,
                             _ => primitive,
                         };
-                        if let Some((h, cache)) = effects.as_mut().and_then(|e| e.hooks.as_mut()) {
-                            // Keep aggregate mesh patches distinct from triangle zero.
-                            let patch = if dc.shape.is_concave() {
-                                8 + primitive as usize
-                            } else {
-                                0
-                            };
+                        if let Some((h, cache)) = effects.and_then(|e| e.hooks.as_mut()) {
+                            let patch = sweep_patch(&dc.shape, primitive);
                             material = match cache.apply(
                                 *h,
                                 material,
@@ -700,10 +711,12 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                     hit.subshape,
                                 )
                                 .is_some_and(|edge| {
-                                    self.hidden_seam(id, at, sh, other, origin, relative, edge)
+                                    self.hidden_seam(
+                                        id, at, sh, other, origin, relative, edge, None,
+                                    )
                                 })
                             {
-                                accept(hit);
+                                accept(hit, None);
                             }
                         }
                     } else {
@@ -719,7 +732,13 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                         + (delta.rotate(arm0) - arm0),
                                     q: delta * start.q,
                                 };
-                                if self.hidden_seam(id, at, sh, other, origin, relative, hit) {
+                                let decisions = effects
+                                    .as_ref()
+                                    .and_then(|e| e.hooks.as_ref())
+                                    .map(|(_, c)| &**c);
+                                if self.hidden_seam(
+                                    id, at, sh, other, origin, relative, hit, decisions,
+                                ) {
                                     return;
                                 }
                             }
@@ -733,16 +752,20 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                     && (hit.separation >= -budget || relative.length_squared().is_finite())
                                     && (t0 == 0. || push.is_some()))
                             {
-                                accept(SweepContact {
-                                    capped: hit.status == ShapeCastStatus::IterationCap,
-                                    initial_overlap: hit.status == ShapeCastStatus::InitialOverlap,
-                                    fraction: hit.fraction,
-                                    normal: hit.contact_normal,
-                                    witness_query: hit.witness_query,
-                                    witness_target: hit.witness_target,
-                                    separation: hit.separation,
-                                    subshape: hit.subshape,
-                                });
+                                accept(
+                                    SweepContact {
+                                        capped: hit.status == ShapeCastStatus::IterationCap,
+                                        initial_overlap: hit.status
+                                            == ShapeCastStatus::InitialOverlap,
+                                        fraction: hit.fraction,
+                                        normal: hit.contact_normal,
+                                        witness_query: hit.witness_query,
+                                        witness_target: hit.witness_target,
+                                        separation: hit.separation,
+                                        subshape: hit.subshape,
+                                    },
+                                    effects.as_deref_mut(),
+                                );
                             }
                         };
                         if enhanced

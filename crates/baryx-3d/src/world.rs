@@ -612,6 +612,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 (self.epoch, self.epoch_kind, self.dirty, self.profile) = publication;
                 ::core::mem::swap(&mut self.s.passage, &mut self.spare_passage);
                 self.swap_outputs();
+                self.broad.discard_step_scratch();
             }
             result
         }

@@ -596,10 +596,9 @@ impl<P: WorldPos3> World3dCore<P> {
         let t = &mut self.s.trees;
         t.dt = dt;
         if !ready {
-            if cfg.enable_dynamic_ccd || !self.s.passage.surfaces.is_empty() {
+            t.sampling = cfg.enable_dynamic_ccd || !self.s.passage.surfaces.is_empty();
+            if t.sampling {
                 t.sample_sweeps(None)?;
-            } else {
-                t.sweeps.clear();
             }
         }
         t.steps = max_steps;
@@ -1084,7 +1083,7 @@ impl<P: WorldPos3> Trees<P> {
                 }
             }
         }
-        if !self.sweeps.is_empty() {
+        if self.sampling {
             self.sample_sweeps(Some(step))?;
         }
         for (_, v, steps) in &mut self.late {
@@ -1434,6 +1433,80 @@ mod coupling_oracles {
         let base = Base::Floating(LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::splat(1.)));
         w.create_articulation(ArticulationTree::new(base, Transform3::default()).unwrap())
             .unwrap()
+    }
+
+    fn moving_sphere_world() -> World3d {
+        let mut source = world();
+        let id = floating_tree(&mut source);
+        let link = source.articulation_link(id, 0).unwrap();
+        source.attach_articulation_shape(link, ball(0.5)).unwrap();
+        source
+            .apply_articulation_link_impulse(link, Vec3::ZERO, Vec3::X, Vec3::ZERO)
+            .unwrap();
+        source
+    }
+
+    #[test]
+    fn pinned_link_publications_cannot_exhaust_recycling_storage() {
+        let mut w = moving_sphere_world();
+        let original = Arc::clone(&w.s.trees.link_bvh);
+        let mut snapshots = Vec::new();
+        for _ in 0..MAX_RETIRED_LINK_BVHS + 8 {
+            let mut snap = World3dSnapshot::default();
+            w.capture_snapshot(&mut snap);
+            snapshots.push(snap);
+            w.step(0.01).unwrap();
+            assert!(w.s.trees.link_buffers.len() <= MAX_RETIRED_LINK_BVHS);
+        }
+        w.restore_snapshot(&snapshots[0]).unwrap();
+        assert!(Arc::ptr_eq(&original, &w.s.trees.link_bvh));
+    }
+
+    #[test]
+    fn cross_world_snapshot_reuse_keeps_link_buffers_bounded() {
+        let mut source = moving_sphere_world();
+        let mut replica = world();
+        let mut snap = World3dSnapshot::default();
+        for _ in 0..64 {
+            source.capture_snapshot(&mut snap);
+            replica.restore_snapshot(&snap).unwrap();
+            assert!(Arc::ptr_eq(
+                &source.s.trees.link_bvh,
+                &replica.s.trees.link_bvh
+            ));
+            source.step(0.01).unwrap();
+            assert!(!Arc::ptr_eq(
+                &source.s.trees.link_bvh,
+                &replica.s.trees.link_bvh
+            ));
+            assert!(source.s.trees.link_buffers.len() <= 2);
+            assert!(replica.s.trees.link_buffers.len() <= 1);
+        }
+    }
+
+    #[test]
+    fn alternating_link_ccd_exposes_only_current_samples() {
+        let mut w = moving_sphere_world();
+        let link = w.articulation_link(w.s.trees.entries[0].id, 0).unwrap();
+        for enabled in [true, false, true] {
+            w.set_config(SolverConfig {
+                enable_dynamic_ccd: enabled,
+                ..*w.config()
+            })
+            .unwrap();
+            let start = w.articulation_link_pose(link).unwrap().p;
+            w.step(0.125).unwrap();
+            let mut seen = 0;
+            w.s.trees
+                .ccd_link_sweeps(Aabb3::new(-Vec3::ONE, Vec3::ONE), |_, _, _, path| {
+                    seen += 1;
+                    assert_eq!(path.at(0.)?.0, start.to_dvec3());
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(seen, usize::from(enabled));
+            assert_eq!(w.s.trees.sweeps.len(), 1);
+        }
     }
 
     #[test]

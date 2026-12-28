@@ -1509,6 +1509,54 @@ fn carried_wall<P: WorldPos3>(
     Some(tb)
 }
 
+#[test]
+fn seam_occluder_must_block_the_sweep_at_tick_start() {
+    struct FacePolicy(ShapeId, ContactResponseMode, ::core::cell::Cell<usize>);
+    impl PhysicsHooks3d for FacePolicy {
+        fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+            if c.shapes.contains(&self.0) {
+                self.2.set(self.2.get() + 1);
+                c.mode = self.1;
+            }
+        }
+    }
+    for mode in [
+        None,
+        Some(ContactResponseMode::Ignore),
+        Some(ContactResponseMode::Solve),
+    ] {
+        let one_way = mode.is_none();
+        let (mut w, left, right, body, _) = hooks::seam_scene();
+        w.set_body_transform(body, Vec3::new(-0.8, 0.45, 0.), Quat::IDENTITY)
+            .unwrap();
+        if one_way {
+            w.set_one_way_surface(left, Some(OneWaySurface3d { normal: Vec3::Y }))
+                .unwrap();
+        }
+        w.publish_with(&InlineScheduler).unwrap();
+        let b = *w.s.sim(w.s.slot(body).unwrap());
+        // The rising path starts behind the platform but reaches the seam
+        // within the one-way tolerance, before any passage latch exists.
+        let v = BodyState3d {
+            delta_pos: Vec3::new(1., if one_way { 0.06 } else { 0. }, 0.),
+            ..Default::default()
+        };
+        let hook = FacePolicy(left, mode.unwrap_or_default(), Default::default());
+        let policy = mode.map(|_| &hook as &dyn PhysicsHooks3d);
+        if policy.is_some() {
+            w.detect(1. / 64., &InlineScheduler, &AllowAllContactFilter, policy)
+                .unwrap();
+        }
+        assert!(!w.s.passage.ignores(left, body));
+        let hit = w
+            .search_ordered(&b, &v, &AllowAllContactFilter, policy, None)
+            .unwrap();
+        let expected = (mode != Some(ContactResponseMode::Solve)).then_some(right);
+        assert_eq!(hit.map(|h| h.key.1), expected, "mode={mode:?}");
+        assert_eq!(hook.2.get(), usize::from(!one_way));
+    }
+}
+
 // Keep canonical shape order for the hook while the cast is query-first.
 fn carried_hit_solves<P: WorldPos3>(
     s: &State<P>,

@@ -275,6 +275,31 @@ fn platform() -> (World3d, ShapeId) {
     (w, shape)
 }
 #[test]
+fn rising_synced_one_way_platform_supports_link_from_above() {
+    let start = -Vec3::Y * 0.05;
+    for desc in [
+        BodyDesc3d::static_at(start),
+        BodyDesc3d::kinematic_at(start),
+    ] {
+        for teleported in [false, true] {
+            let mut w = single();
+            let (body, shape) = add(&mut w, desc, cube(Vec3::new(4., 0.05, 4.)));
+            w.set_one_way_surface(shape, Some(OneWaySurface3d { normal: Vec3::Y }))
+                .unwrap();
+            let (_, link) = floating(&mut w, Vec3::Y * 0.505, -Vec3::Y, ball());
+            w.sync_body_transform(body, -Vec3::Y * 0.02, Quat::IDENTITY, teleported)
+                .unwrap();
+            w.step(DT).unwrap();
+            let vy = speed(&w, link).y;
+            if teleported {
+                assert_eq!(vy, -1.);
+            } else {
+                assert!(vy >= 0., "rising platform lost support: {vy}");
+            }
+        }
+    }
+}
+#[test]
 fn slow_link_passage_survives_center_crossing_and_rewind() {
     let (mut w, platform) = platform();
     let (id, l) = floating(&mut w, -Vec3::Y * 0.6, Vec3::Y * 0.25, ball());

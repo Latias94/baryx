@@ -186,6 +186,7 @@ impl<P: WorldPos3> Context<'_, P> {
                 cold: &s.cold,
                 chunks: &s.chunks,
             },
+            pending_moves: &s.pending_moves,
             materials: &s.materials,
         };
         let runs = &pack.runs;

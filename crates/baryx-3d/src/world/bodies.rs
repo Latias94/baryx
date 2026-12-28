@@ -698,7 +698,17 @@ impl<P: WorldPos3> World3dCore<P> {
             let travel = com_after.sub_to_f32(sim.com());
             adjust_phases(&mut self.s.links, id, sim.rotation, q, travel);
         }
-        if s.set_index == SET_AWAKE {
+        // Static platforms have no velocity state, but passage tests still need
+        // their pre-sync pose. finish_moves omits them from public move events.
+        if s.set_index == SET_AWAKE
+            || (s.set_index == SET_STATIC
+                && self
+                    .s
+                    .passage
+                    .surfaces
+                    .iter()
+                    .any(|surface| surface.1 == id))
+        {
             self.note_move(&sim, false, false, teleported);
         }
         self.proxies(s, true)

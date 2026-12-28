@@ -16,7 +16,7 @@ pub(super) struct NarrowBlock {
     pub(super) has_multi_manifold: bool,
     pub(super) seam_target: Option<ShapeId>,
     pub(super) multi_seam_targets: bool,
-    pub(super) seams: Vec<(ShapeId, ShapeId, usize, bool)>,
+    pub(super) seams: Vec<(PairKey, ShapeId, ShapeId, bool)>,
     pub(super) manifolds: Vec<Manifold3d>,
     pub(super) mesh: Vec<Manifold3d>,
     pub(super) predictions: Vec<[Vec3; 2]>,
@@ -546,9 +546,7 @@ impl NarrowBlock {
                                 }
                                 _ => {}
                             }
-                            for index in start..start + count {
-                                self.seams.push((query.id, target.id, index, flip));
-                            }
+                            self.seams.push((key, query.id, target.id, flip));
                         }
                     }
                 }
@@ -1029,19 +1027,25 @@ pub(super) struct Seam {
 pub(super) fn weld<P: WorldPos3>(
     s: &State<P>,
     blocks: &mut [NarrowBlock],
+    mut overrides: Option<&mut [Vec<SolverContact3d>]>,
     entries: &mut Vec<SeamEntry>,
     items: &mut Vec<Seam>,
     dt: f32,
 ) -> Res<bool> {
     entries.clear();
     for (block, b) in blocks.iter().enumerate() {
-        for &(mover, target, index, flip) in &b.seams {
-            // A suppressed platform cannot hide a neighboring solid seam.
-            if s.passage.surfaces.is_empty()
-                || !s.passage.suppresses(s, s.shape(target)?, s.shape(mover)?)?
-            {
-                entries.push((mover, target, block as u32, index as u32, flip));
+        // Match by canonical pair after policy filtering. A rejected patch can
+        // neither hide its neighbor nor shift another pair's seam indices.
+        let mut seams = b.seams.iter().peekable();
+        let mut start = 0;
+        for &(key, count) in &b.hits {
+            while seams.next_if(|s| s.0 < key).is_some() {}
+            if let Some(&(_, mover, target, flip)) = seams.next_if(|s| s.0 == key) {
+                for index in start..start + count {
+                    entries.push((mover, target, block as u32, index as u32, flip));
+                }
             }
+            start += count;
         }
     }
     entries.sort_unstable_by_key(|&(mover, _, block, index, _)| (mover, block, index));
@@ -1080,6 +1084,12 @@ pub(super) fn weld<P: WorldPos3>(
             let m = blocks[block].manifolds[index];
             let m = if flip { m.flip() } else { m };
             for point in (0..m.point_count as usize).rev() {
+                if overrides
+                    .as_ref()
+                    .is_some_and(|edits| edits[block][index].disabled_points & (1 << point) != 0)
+                {
+                    continue;
+                }
                 let Some(mut hit) = ShapeCastHit3d::from_manifold(&m, point, ta, tb, 0) else {
                     continue;
                 };
@@ -1133,15 +1143,31 @@ pub(super) fn weld<P: WorldPos3>(
                     )
             }) {
                 let m = &mut blocks[e.block].manifolds[e.index];
-                m.points
-                    .copy_within(e.point + 1..m.point_count as usize, e.point);
-                m.point_count -= 1;
+                // Hook point masks refer to original slots. Preserve those slots
+                // when only part of a patch disappears at the seam.
+                if let Some(edits) = &mut overrides
+                    && edits[e.block][e.index].disabled_points != 0
+                {
+                    let edit = &mut edits[e.block][e.index];
+                    edit.disabled_points |= 1 << e.point;
+                    if !edit.solves() {
+                        m.point_count = 0;
+                    }
+                } else {
+                    m.points
+                        .copy_within(e.point + 1..m.point_count as usize, e.point);
+                    m.point_count -= 1;
+                }
                 changed = true;
             }
         }
     }
     if changed {
-        for block in blocks {
+        for (i, block) in blocks.iter_mut().enumerate() {
+            if let Some(edits) = &mut overrides {
+                let mut patches = block.manifolds.iter();
+                edits[i].retain(|_| patches.next().is_some_and(|m| m.point_count != 0));
+            }
             let mut read = 0;
             block.hits.retain_mut(|(_, count)| {
                 let n = *count;

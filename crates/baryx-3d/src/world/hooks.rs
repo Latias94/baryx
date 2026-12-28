@@ -447,6 +447,20 @@ pub(super) struct Passage {
     #[cfg(feature = "articulation")]
     pub requested_links: Vec<(ShapeId, ArticulationLinkId)>,
 }
+// Continuous host edits retain the first pose of the tick. Teleports reset it.
+pub(super) fn passage_start<P: WorldPos3>(
+    mut sim: BodySim3d<P>,
+    moves: &[BodyMoveRecord3d<P>],
+) -> BodySim3d<P> {
+    if let Ok(i) = moves.binary_search_by_key(&sim.id, |m| m.body_id)
+        && !moves[i].teleported
+    {
+        sim.position = moves[i].prev_pose.p;
+        sim.rotation = moves[i].prev_pose.q;
+    }
+    sim
+}
+
 impl Passage {
     pub fn bytes(&self) -> usize {
         let extra = 0;
@@ -557,25 +571,14 @@ impl Passage {
             s.config.linear_slop,
         ) && self.behind_at_start(s, surface, other)?)
     }
-    pub(super) fn behind_at_start<P: WorldPos3>(
+    fn behind_at_start<P: WorldPos3>(
         &self,
         s: &State<P>,
         surface: &ShapeSlot3d,
         other: &ShapeSlot3d,
     ) -> Res<bool> {
-        let previous = |id| -> Res<_> {
-            let mut b = *s.sim(s.slot(id)?);
-            if let Ok(i) = s.pending_moves.binary_search_by_key(&id, |m| m.body_id) {
-                let m = &s.pending_moves[i];
-                if !m.teleported {
-                    b.position = m.prev_pose.p;
-                    b.rotation = m.prev_pose.q;
-                }
-            }
-            Ok(b)
-        };
-        let a = previous(surface.owner)?;
-        let b = previous(other.owner)?;
+        let a = passage_start(*s.sim(s.slot(surface.owner)?), &s.pending_moves);
+        let b = passage_start(*s.sim(s.slot(other.owner)?), &s.pending_moves);
         Ok(self.behind(
             surface.id,
             pose(&a, b.position, surface.data()),
@@ -904,6 +907,16 @@ impl HookCache {
         for &(pair, impulse) in &self.solved {
             h.on_contact_solved(pair, impulse);
         }
+    }
+    // Only confirmed discrete supports may hide an impact with hooks enabled.
+    // Probing must neither invoke callbacks nor depend on CCD traversal order.
+    pub(super) fn can_occlude(&self, shapes: [ShapeId; 2], patch: usize) -> bool {
+        self.edits
+            .binary_search_by_key(&(shapes, patch), |e| e.0)
+            .is_ok_and(|i| {
+                let edit = &self.edits[i].1;
+                edit.from_manifold && edit.solves() && edit.disabled_points == 0
+            })
     }
     pub(super) fn solved_edit(
         &self,
@@ -1256,8 +1269,8 @@ fn terrain_floor_follows_edits() {
     }
 }
 
-#[test]
-fn back_side_first_touch_cannot_weld_away_solid_neighbor() {
+#[cfg(test)]
+pub(super) fn seam_scene() -> (World3d, ShapeId, ShapeId, BodyId, ShapeId) {
     let mut w = World3d::new();
     let [left, right] = [-1., 1.].map(|x| {
         let id = w
@@ -1271,8 +1284,6 @@ fn back_side_first_touch_cannot_weld_away_solid_neighbor() {
         )
         .unwrap()
     });
-    w.set_one_way_surface(left, Some(OneWaySurface3d { normal: Vec3::Y }))
-        .unwrap();
     let mut d = BodyDesc3d::dynamic_at(Vec3::new(-0.1, 0.45, 0.));
     d.enhanced_internal_edge_removal = true;
     let id = w.create_body(d).unwrap();
@@ -1281,6 +1292,33 @@ fn back_side_first_touch_cannot_weld_away_solid_neighbor() {
             id,
             ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
         )
+        .unwrap();
+    (w, left, right, id, ball)
+}
+
+#[test]
+fn ignored_face_cannot_weld_away_solid_neighbor() {
+    struct Ignore(ShapeId, ::core::cell::RefCell<Vec<[ShapeId; 2]>>);
+    impl PhysicsHooks3d for Ignore {
+        fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+            self.1.borrow_mut().push(c.shapes);
+            if c.shapes.contains(&self.0) {
+                c.mode = ContactResponseMode::Ignore;
+            }
+        }
+    }
+    let (mut w, left, right, _, ball) = seam_scene();
+    let hook = Ignore(left, Default::default());
+    w.step_with_hooks(1. / 64., &hook).unwrap();
+    assert_eq!(w.manifold_count(left, ball), 0);
+    assert_eq!(w.manifold_count(right, ball), 1);
+    assert_eq!(*hook.1.borrow(), [[left, ball], [right, ball]]);
+}
+
+#[test]
+fn back_side_first_touch_cannot_weld_away_solid_neighbor() {
+    let (mut w, left, right, id, ball) = seam_scene();
+    w.set_one_way_surface(left, Some(OneWaySurface3d { normal: Vec3::Y }))
         .unwrap();
     w.step(1. / 64.).unwrap();
     assert!(w.s.passage.ignores(left, id));

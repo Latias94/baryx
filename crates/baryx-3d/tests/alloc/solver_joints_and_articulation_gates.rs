@@ -1967,6 +1967,42 @@ fn build_combined_solver_articulation_world(simd_mode: SimdMode) -> World3d {
     w
 }
 
+#[cfg(all(feature = "articulation", feature = "std"))]
+#[test]
+fn alternating_link_ccd_reuses_warmed_sweep_storage() {
+    crate::measure();
+    let mut w = World3d::new();
+    let tree = ArticulationTree::new(
+        Base::Floating(LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::ONE)),
+        Transform3::IDENTITY,
+    )
+    .unwrap();
+    let id = w.create_articulation(tree).unwrap();
+    let link = w.articulation_link(id, 0).unwrap();
+    w.attach_articulation_shape(link, sphere_shape(0.5))
+        .unwrap();
+    let mut snap = World3dSnapshot::default();
+    let mut cycle = || {
+        for enable_dynamic_ccd in [true, false] {
+            w.set_config(SolverConfig {
+                enable_dynamic_ccd,
+                ..*w.config()
+            })
+            .unwrap();
+            w.capture_snapshot(&mut snap);
+            w.step(DT).unwrap();
+        }
+    };
+    for _ in 0..8 {
+        cycle();
+    }
+    let before = crate::ALLOC.counts();
+    for _ in 0..32 {
+        cycle();
+    }
+    assert_eq!(crate::ALLOC.counts(), before);
+}
+
 #[test]
 fn solver_articulation_simd_worker_parity_and_steady_state_zero_alloc() {
     #[cfg(feature = "std")]

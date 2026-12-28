@@ -629,12 +629,18 @@ fn pair_overflow_and_cancel_preserve_one_way_requests_and_publication() {
     let dt = 1. / 64.;
     assert!(!w.needs_step_journal(dt, None));
     assert_eq!(w.step(dt), Err(PhysicsError::CapacityExceeded));
+    assert!(w.broad.candidates.is_empty());
+    assert!(w.broad.moved.is_empty() && w.broad.found.is_empty());
     assert_eq!(observe(&w), before);
     {
         let mut step = w.begin_step(dt).unwrap();
         assert!(step.continue_step().unwrap());
     }
     assert_eq!(observe(&w), before);
+    w.reserve_rollback_capacity(8, 8, 8, 8).unwrap();
+    w.step(dt).unwrap();
+    assert_eq!(w.broad.candidates.len(), 6);
+    assert!(w.s.passage.requests.is_empty());
 }
 
 #[cfg(test)]

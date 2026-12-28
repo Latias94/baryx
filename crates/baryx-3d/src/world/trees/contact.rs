@@ -8,6 +8,7 @@ struct Instance<'a> {
     link: Option<ArticulationLinkId>,
     desc: &'a ShapeDesc3d,
     plane: Option<HalfSpace3d>,
+    start_plane: Option<HalfSpace3d>,
     pose: Transform3,
     // Retain the original rotation for the configured one-way direction.
     surface_pose: Transform3,
@@ -28,6 +29,7 @@ impl<'a> Instance<'a> {
             link: Some(ArticulationLinkId(e.id, c.link)),
             desc: &c.desc,
             plane: None,
+            start_plane: None,
             pose,
             surface_pose: pose,
             start_pose: pose,
@@ -57,10 +59,13 @@ impl<'a> Instance<'a> {
             p: center + sim.rotation.rotate(d.local_transform.p - sim.center),
             q: sim.rotation * d.local_transform.q,
         };
-        let plane = match planes::relative(&sim, d, origin.to_dvec3()) {
+        let start = hooks::passage_start(*s.sim(slot), s.pending_moves);
+        let plane = |body| match planes::relative(body, d, origin.to_dvec3()) {
             Some(Shape3d::HalfSpace(h)) => Some(h),
             _ => None,
         };
+        let start_plane = plane(&start);
+        let plane = plane(&sim);
         let r = sim.rigid(slot.locked_axes().0);
         Self {
             shape: sh.id,
@@ -68,12 +73,9 @@ impl<'a> Instance<'a> {
             link: None,
             desc: d,
             plane,
+            start_plane,
             surface_pose: pose,
-            start_pose: Transform3 {
-                p: s.sim(slot).com().sub_to_f32(origin)
-                    + base_rot.rotate(d.local_transform.p - sim.center),
-                q: base_rot * d.local_transform.q,
-            },
+            start_pose: super::pose(&start, origin, d),
             pose: if plane.is_some() {
                 Transform3::IDENTITY
             } else {
@@ -229,18 +231,19 @@ impl Patches<'_> {
         {
             let key = (b.shape, link);
             if let Err(i) = self.passage.links.binary_search(&key) {
-                // Half-spaces are static, so their relocated equation applies at both endpoints.
-                let behind = |surface, mover| {
+                let behind = |surface, plane, mover| {
                     self.passage.behind_surface(
                         b.shape,
                         surface,
-                        b.plane,
+                        plane,
                         &a.desc.shape,
                         mover,
                         self.cfg.linear_slop,
                     )
                 };
-                if behind(b.surface_pose, a.pose) && behind(b.start_pose, a.start_pose) {
+                if behind(b.surface_pose, b.plane, a.pose)
+                    && behind(b.start_pose, b.start_plane, a.start_pose)
+                {
                     if geom::overlap_shape_3d(
                         &a.desc.shape,
                         a.pose,
@@ -362,6 +365,7 @@ impl Patches<'_> {
 }
 pub(in crate::world) struct RigidBodies<'a, P> {
     pub storage: BodyStorageView<'a, P>,
+    pub pending_moves: &'a [BodyMoveRecord3d<P>],
     pub materials: &'a [(u16, PhysicsMaterial3d)],
 }
 impl<'a, P> ::core::ops::Deref for RigidBodies<'a, P> {
@@ -374,6 +378,7 @@ impl<'a, P: WorldPos3> RigidBodies<'a, P> {
     fn from_state(s: &'a State<P>) -> Self {
         Self {
             storage: s.body_storage(),
+            pending_moves: &s.pending_moves,
             materials: &s.materials,
         }
     }
@@ -597,7 +602,10 @@ impl<P: WorldPos3> Trees<P> {
             let (tree, shape) = broad.indices[i];
             let e = &self.entries[tree];
             let mut a = Instance::link(tree, e, &e.shapes[shape], e.origin)?;
-            if !step_zero && let Some(sample) = self.sweeps.get(a.shape.index as usize) {
+            if !step_zero
+                && self.sampling
+                && let Some(sample) = self.sweeps.get(a.shape.index as usize)
+            {
                 a.start_pose = Transform3 {
                     p: sample
                         .start
@@ -718,6 +726,7 @@ impl<P: WorldPos3> State<P> {
                 cold: &self.cold,
                 chunks: &self.chunks,
             },
+            pending_moves: &self.pending_moves,
             materials: &self.materials,
         };
         self.trees.tree_rows_with_bvh(
