@@ -566,7 +566,7 @@ impl<V, P> CharacterContact<V, P> {
         out.word(self.flags_bits());
     }
 
-    pub(crate) fn read(input: &mut Read<'_>) -> Result<Self>
+    pub(crate) fn read(input: &mut Read<'_>, self_peer_id: Option<u64>) -> Result<Self>
     where
         V: Vector,
         P: Position<V>,
@@ -577,7 +577,9 @@ impl<V, P> CharacterContact<V, P> {
         check(has_peer <= 1)?;
         let peer_raw = input.wide()?;
         let peer = if has_peer != 0 {
-            check(body.is_null() && shape.is_null())?;
+            check(
+                body == BodyId::NULL && shape == ShapeId::NULL && Some(peer_raw) != self_peer_id,
+            )?;
             Some(peer_raw)
         } else {
             check(peer_raw == 0)?;
@@ -1381,12 +1383,16 @@ impl<V: Vector, P: Position<V>> Runtime<V, P> {
         self.support = None;
     }
 
+    pub(crate) fn grounded_support(&self) -> Option<CharacterContact<V, P>> {
+        self.support.filter(|contact| {
+            self.ground == GroundState::OnGround
+                && (contact.peer.is_none() || contact.peer != self.peer_id)
+        })
+    }
+
     pub(crate) fn carry(&self) -> V {
-        if self.ground == GroundState::OnGround {
-            self.support.map_or(V::ZERO, |contact| contact.velocity)
-        } else {
-            V::ZERO
-        }
+        self.grounded_support()
+            .map_or(V::ZERO, |contact| contact.velocity)
     }
 
     pub(crate) fn rebase(&mut self, shift: impl Fn(P) -> P) -> Result {

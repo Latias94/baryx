@@ -225,7 +225,7 @@ macro_rules! controller_accessors {
     ($point:ty, $vec:ty, $shape:ty, $rotation:ty, $contact:ty, $zero_up:expr) => {
         /// Assigns a stable peer identifier for character-vs-character self-exclusion.
         pub fn with_peer_id(mut self, id: u64) -> Self {
-            self.state.peer_id = Some(id);
+            self.set_peer_id(Some(id));
             self
         }
 
@@ -235,8 +235,21 @@ macro_rules! controller_accessors {
         }
 
         /// Sets or clears the peer identifier used for character-vs-character self-exclusion.
+        /// Drops contacts and support from the newly excluded peer, including its carry velocity.
         pub fn set_peer_id(&mut self, id: Option<u64>) {
             self.state.peer_id = id;
+            if let Some(id) = id {
+                if self
+                    .state
+                    .support
+                    .is_some_and(|contact| contact.peer == Some(id))
+                {
+                    self.state.detach();
+                }
+                self.active_contacts
+                    .entries
+                    .retain(|contact| contact.peer != Some(id));
+            }
         }
 
         /// The origin of the character in world position precision.

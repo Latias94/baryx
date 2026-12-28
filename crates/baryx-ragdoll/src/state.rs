@@ -209,7 +209,6 @@ impl ControlStorage {
         Ok((BodyPose3d::new(p, q), Vec3::ZERO, Vec3::ZERO))
     }
 
-    #[cfg(feature = "articulation")]
     pub(crate) fn hash_initial_targets(&self, hash: &mut CanonicalHasher) {
         for &(pose, linear, angular) in &self.initial {
             for word in encode_world_target(pose, linear, angular) {
@@ -910,8 +909,12 @@ impl<T: AsRef<SlotState> + AsMut<SlotState>> PoolState<T> {
 
     // A bounded bitmap covers ordinary dense handles in one pass. For sparse
     // handles resume at the first uncovered index without allocating scratch.
-    pub(crate) fn validate(&self, bytes: &[u8]) -> Res<Option<u64>> {
-        let (topology, mut bytes) = bytes
+    pub(crate) fn validate(
+        &self,
+        bytes: &[u8],
+        check_owner: impl Fn(&T, usize, JointId) -> Res,
+    ) -> Res<Option<u64>> {
+        let (expected_bindings, mut bytes) = bytes
             .split_first_chunk::<32>()
             .ok_or(PhysicsError::InvalidParameter)?;
         let mut bindings = self.binding_hasher();
@@ -921,8 +924,8 @@ impl<T: AsRef<SlotState> + AsMut<SlotState>> PoolState<T> {
             let mut seen = [0u64; 256];
             let mut next = u32::MAX;
             let mut cursor = bytes;
-            for slot in &self.slots {
-                let slot = slot.as_ref();
+            for instance in &self.slots {
+                let slot = instance.as_ref();
                 SlotState::decode(
                     &mut cursor,
                     slot.targets.len(),
@@ -931,14 +934,10 @@ impl<T: AsRef<SlotState> + AsMut<SlotState>> PoolState<T> {
                     None,
                     |j, id| {
                         if base == 0 {
-                            // A live generation cannot migrate to another slot or bone.
-                            // Older generations are checked by the checkpoint binding.
-                            if !id.is_null() && slot.live_joint(j) != Some(id) {
-                                check(
-                                    !self.slots.iter().any(|owner| {
-                                        owner.as_ref().live_joints.contains(&Some(id))
-                                    }),
-                                )?;
+                            // Alternate branches can allocate the same ID to different slots.
+                            // Only the checkpoint's world can establish endpoint ownership.
+                            if !id.is_null() {
+                                check_owner(instance, j, id)?;
                             }
                             bindings.push_u64(id.raw());
                         }
@@ -962,14 +961,22 @@ impl<T: AsRef<SlotState> + AsMut<SlotState>> PoolState<T> {
             }
             check(cursor.is_empty())?;
             if next == u32::MAX {
-                check(*topology == bindings.finalize())?;
+                check(*expected_bindings == bindings.finalize())?;
                 return Ok(tick);
             }
             base = next;
         }
     }
     pub(crate) fn restore_tier1(&mut self, bytes: &[u8]) -> Res {
-        let tick = self.validate(bytes)?;
+        self.restore_tier1_with(bytes, |_, _, _| Ok(()))
+    }
+
+    pub(crate) fn restore_tier1_with(
+        &mut self,
+        bytes: &[u8],
+        check_owner: impl Fn(&T, usize, JointId) -> Res,
+    ) -> Res {
+        let tick = self.validate(bytes, check_owner)?;
         let mut cursor = &bytes[44..];
         for slot in &mut self.slots {
             let slot = slot.as_mut();

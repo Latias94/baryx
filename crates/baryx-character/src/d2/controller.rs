@@ -386,7 +386,7 @@ fn parse_state_2d_array<'a, P: Position<Vec2>>(
     let signature = input.take::<32>()?;
     check(digest_of(profile).is_some_and(|expected| expected == signature))?;
     let support = if matches!(ground, GroundState::OnGround | GroundState::OnSteepGround) {
-        let contact = CharacterContact::<Vec2, P>::read(&mut input)?;
+        let contact = CharacterContact::<Vec2, P>::read(&mut input, peer_id)?;
         check(
             !contact.is_sensor
                 && contact.normal.dot(cfg.up) > 1e-3
@@ -404,7 +404,7 @@ fn parse_state_2d_array<'a, P: Position<Vec2>>(
     let mut last_key = None;
     let mut solid_active = 0usize;
     for slot in active_buf[..active_count].iter_mut() {
-        let contact = CharacterContact::<Vec2, P>::read(&mut input)?;
+        let contact = CharacterContact::<Vec2, P>::read(&mut input, peer_id)?;
         let key = contact.identity_key();
         check(last_key.is_none_or(|prev| prev < key))?;
         last_key = Some(key);

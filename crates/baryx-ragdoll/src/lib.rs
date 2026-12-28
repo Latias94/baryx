@@ -23,7 +23,9 @@
 //! ## Fixed tick and rollback
 //!
 //! Capture the pool's [participant state](baryx_core::RollbackParticipant) alongside
-//! each host snapshot. Call [`RagdollPool3d::step`] to publish active targets and advance
+//! each host snapshot. Restore the world first, then use [`RagdollPool3d::restore_with_world`]
+//! to check the saved joint bindings against that world before installing the pool state.
+//! Call [`RagdollPool3d::step`] to publish active targets and advance
 //! the world, or [`RagdollPool3d::prepare_step`] on each active pool followed by one host
 //! world step.
 //!
@@ -63,7 +65,7 @@
 //! pool.project_joint_positions(&mut world, 2)?;
 //! pool.validate_state(&payload)?;
 //! world.restore_snapshot(&host)?;
-//! pool.restore_state(&payload)?;
+//! pool.restore_with_world(&world, &payload)?;
 //! pool.set_subtree_mode(&mut world, slot, 3, RagdollMode::Dynamic)?;
 //! pool.detach_limb(&mut world, slot, 3)?;
 //! pool.park(&mut world, slot)?;

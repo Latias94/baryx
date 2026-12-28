@@ -38,9 +38,7 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
     scratch.knocked_bodies.clear();
     active.clear();
 
-    let previous_support = state
-        .support
-        .filter(|_| state.ground == GroundState::OnGround);
+    let previous_support = state.grounded_support();
     let mut inherited = if let Some(contact) = previous_support {
         let base_vel = scene
             .predicted_contact_velocity(contact, dt)?
@@ -126,7 +124,7 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
 
     let initial = state;
     let grounded = state.ground == GroundState::OnGround;
-    let support = state.support.filter(|_| grounded);
+    let support = state.grounded_support();
     let surface = support
         .or(previous_support)
         .filter(|c| c.peer.is_none())

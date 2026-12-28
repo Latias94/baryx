@@ -406,6 +406,102 @@ fn articulated_default_targets_bind_the_spawn_origin() {
 }
 
 #[test]
+fn pool_default_targets_bind_the_spawn_origin() {
+    let mut world = World3d::new();
+    let mut empty = World3dSnapshot::default();
+    world.capture_snapshot(&mut empty);
+    let mut spawn = |x| {
+        world.restore_snapshot(&empty).unwrap();
+        let asset = asset(2);
+        let mut bind = [pose(x); 2];
+        asset.write_bind_poses(pose(x), &mut bind).unwrap();
+        let mut pool = RagdollPool3d::new(&mut world, asset, 1, pose(x)).unwrap();
+        pool.spawn(&mut world, RagdollMode::Dynamic, &bind, &bind, DT)
+            .unwrap();
+        pool
+    };
+    let source = spawn(0.);
+    let mut bytes = Vec::new();
+    source.capture_state(&mut bytes);
+    spawn(0.).restore_state(&bytes).unwrap();
+    let mut other = spawn(10.);
+    let mut before = Vec::new();
+    other.capture_state(&mut before);
+    // Default control omits the world targets. Only the binding digest distinguishes them.
+    assert_eq!(&bytes[32..], &before[32..]);
+    assert!(other.validate_state(&bytes).is_err());
+    assert!(other.restore_state(&bytes).is_err());
+    let mut after = Vec::new();
+    other.capture_state(&mut after);
+    assert_eq!(after, before);
+}
+
+#[test]
+fn reverse_reattachment_order_restores_exact_joint_bindings_across_branches() {
+    let mut world = World3d::new();
+    let asset = asset(2);
+    let mut pool = RagdollPool3d::new(&mut world, asset.clone(), 2, pose(0.)).unwrap();
+    let activate = |pool: &mut RagdollPool3d, world: &mut World3d, slot| {
+        let origin = pose(slot as f32 * 10.);
+        let mut bind = [origin; 2];
+        asset.write_bind_poses(origin, &mut bind).unwrap();
+        pool.activate(world, slot, RagdollMode::Dynamic, &bind, &bind, DT)
+            .unwrap();
+    };
+    let handles =
+        |pool: &RagdollPool3d| [0, 1].map(|s| pool.instance(s).unwrap().live_joint_id(0).unwrap());
+    let capture = |pool: &RagdollPool3d| {
+        let mut bytes = Vec::new();
+        pool.capture_state(&mut bytes);
+        bytes
+    };
+    for slot in [0, 1] {
+        activate(&mut pool, &mut world, slot);
+        pool.detach_limb(&mut world, slot, 1).unwrap();
+    }
+    let mut detached = World3dSnapshot::default();
+    world.capture_snapshot(&mut detached);
+    let base = capture(&pool);
+    for slot in [0, 1] {
+        activate(&mut pool, &mut world, slot);
+    }
+    let mut branch = World3dSnapshot::default();
+    world.capture_snapshot(&mut branch);
+    let expected = world.state_digest(DigestMode::ExactInternal).unwrap();
+    let a = capture(&pool);
+    let [first, second] = handles(&pool);
+
+    world.restore_snapshot(&detached).unwrap();
+    pool.restore_state(&base).unwrap();
+    for slot in [1, 0] {
+        activate(&mut pool, &mut world, slot);
+    }
+    assert_eq!(handles(&pool), [second, first]);
+    let b = capture(&pool);
+    let mut swapped = b.clone();
+    swapped[..32].copy_from_slice(&a[..32]);
+    assert!(pool.restore_state(&swapped).is_err());
+    // A has a valid binding digest, but B's world assigns its IDs to opposite slots.
+    assert!(pool.restore_with_world(&world, &a).is_err());
+    assert_eq!(capture(&pool), b);
+
+    world.restore_snapshot(&branch).unwrap();
+    pool.validate_state(&a).unwrap();
+    pool.restore_state(&a).unwrap();
+    assert_eq!(handles(&pool), [first, second]);
+    assert_eq!(capture(&pool), a);
+    pool.restore_state(&b).unwrap();
+    assert!(pool.detach_limb(&mut world, 0, 1).is_err());
+    assert_eq!(capture(&pool), b);
+    pool.restore_with_world(&world, &a).unwrap();
+    assert_eq!(capture(&pool), a);
+    assert_eq!(
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
+        expected
+    );
+}
+
+#[test]
 fn swapped_live_joints_are_rejected_before_either_slot_changes() {
     let mut world = World3d::new();
     let asset = asset(2);

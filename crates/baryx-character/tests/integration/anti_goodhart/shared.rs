@@ -570,6 +570,94 @@ fn manual_stance_change_honors_peers_and_validation() {
     );
 }
 
+fn standing_on_peer(w: &W, peer: &Player) -> Player {
+    let mut ch = Player::new(Settings::new(ball(V::ZERO)), V::Y * 0.64)
+        .unwrap()
+        .with_peer_id(42);
+    ch.refresh_contacts_with(
+        &w.query_view().unwrap(),
+        &[peer.as_peer(7)],
+        &mut baryx_character::DefaultContactListener,
+    )
+    .unwrap();
+    assert_eq!(ch.ground_state(), Ground::OnGround);
+    assert_eq!(ch.ground_contact().unwrap().peer, Some(7));
+    assert!(ch.has_collided_with_peer(7));
+    ch
+}
+
+#[test]
+fn peer_support_and_active_contacts_require_canonical_handles_and_distinct_identity() {
+    let mut w = W::new();
+    sync(&mut w);
+    let peer = Player::new(Settings::new(ball(V::ZERO)), V::ZERO).unwrap();
+    let source = standing_on_peer(&w, &peer);
+    let mut bytes = Vec::new();
+    source.capture_state(&mut bytes);
+    let mut receiver = Player::new(Settings::new(ball(V::ZERO)), V::X).unwrap();
+    receiver.validate_state(&bytes).unwrap();
+    let before = receiver.state_digest();
+
+    // Both records start with null body and shape, the presence flag and the peer ID.
+    let mut prefix = [0u8; 28];
+    prefix[16..20].copy_from_slice(&1u32.to_le_bytes());
+    prefix[20..].copy_from_slice(&7u64.to_le_bytes());
+    let records: Vec<_> = bytes
+        .windows(prefix.len())
+        .enumerate()
+        .filter_map(|(i, window)| (window == prefix).then_some(i))
+        .collect();
+    assert_eq!(records.len(), 2);
+    for start in records {
+        // Generation zero with index one is null, but has a different wire encoding.
+        for (field, raw) in [(0, 1u64 << 32), (8, 1u64 << 32), (20, 42)] {
+            let mut bad = bytes.clone();
+            let offset = start + field;
+            bad[offset..offset + 8].copy_from_slice(&raw.to_le_bytes());
+            assert!(
+                receiver.validate_state(&bad).is_err(),
+                "record {start}, field {field}"
+            );
+            assert!(receiver.restore_state(&bad).is_err());
+            assert_eq!(receiver.state_digest(), before);
+        }
+    }
+}
+
+#[test]
+fn adopting_support_peer_id_drops_cached_contacts_and_prevents_airborne_drift() {
+    let mut w = W::new();
+    sync(&mut w);
+    let mut peer = Player::new(Settings::new(ball(V::ZERO)), V::ZERO).unwrap();
+    let mut ch = standing_on_peer(&w, &peer);
+    let start = ch.position();
+    ch.set_peer_id(None);
+    assert_eq!(ch.ground_contact().unwrap().peer, Some(7));
+    assert!(ch.has_collided_with_peer(7));
+    let built = ch.clone().with_peer_id(7);
+    ch.set_peer_id(Some(7));
+    assert_eq!(ch.state_digest(), built.state_digest());
+    assert_eq!(ch.ground_state(), Ground::InAir);
+    assert!(ch.ground_contact().is_none());
+    assert!(!ch.has_collided_with_peer(7));
+    let mut bytes = Vec::new();
+    ch.capture_state(&mut bytes);
+    ch.restore_state(&bytes).unwrap();
+    peer.set_relative_velocity(V::X * 3.).unwrap();
+    ch.update_with(
+        DT,
+        V::ZERO,
+        &w.query_view().unwrap(),
+        &[peer.as_peer(7)],
+        &mut baryx_character::DefaultContactListener,
+        &mut Commands::default(),
+    )
+    .unwrap();
+    assert_eq!(ch.position(), start);
+    assert_eq!(ch.linear_velocity(), V::ZERO);
+    assert_eq!(ch.ground_state(), Ground::InAir);
+}
+
 #[test]
 fn translating_peer_cannot_pass_through_a_head_on_or_stationary_character() {
     let mut w = W::new();

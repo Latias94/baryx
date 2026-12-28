@@ -51,14 +51,18 @@ impl RagdollInstance3d {
         })
     }
 
+    fn check_joint_owner(&self, j: usize, desc: &JointDesc3d) -> Res {
+        let (a, b) = self.joint_bones(j)?;
+        check((desc.body_a, desc.body_b) == (self.bodies[a], self.bodies[b]))
+    }
+
     // Detached participant validation has no world reference. Check the paired
     // world as well before using a restored handle for any mutation. Missing
     // handles still go through the normal broken-joint reconciliation path.
     fn check_joint_owners<P: WorldPos3>(&self, world: &World3dCore<P>) -> Res {
         for j in 0..self.joints.len() {
             if let Some(desc) = self.state.live_joint(j).and_then(|id| world.joint_desc(id)) {
-                let (a, b) = self.joint_bones(j)?;
-                check((desc.body_a, desc.body_b) == (self.bodies[a], self.bodies[b]))?;
+                self.check_joint_owner(j, desc)?;
             }
         }
         Ok(())
@@ -424,6 +428,16 @@ impl<P: WorldPos3> RagdollPool3d<P> {
         })
     }
 
+    /// Restores a checkpoint after its matching world snapshot has been installed.
+    /// Every live joint must exist in that world and connect the expected ordered
+    /// bone pair. A mismatch leaves the entire pool unchanged.
+    pub fn restore_with_world(&mut self, world: &World3dCore<P>, bytes: &[u8]) -> Res {
+        self.state.restore_tier1_with(bytes, |instance, j, id| {
+            let desc = world.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
+            instance.check_joint_owner(j, desc)
+        })
+    }
+
     /// Immutable skeleton shared by all slots.
     pub fn asset(&self) -> &RagdollAsset3d {
         &self.asset
@@ -664,11 +678,13 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                 }
             }
             // Reset any prior-life break thresholds back to asset defaults (unbreakable).
-            for &jid in joint_scratch.iter().flatten() {
+            for (j, &joint) in joint_scratch.iter().enumerate() {
+                let jid = joint.ok_or(PhysicsError::InvalidHandle)?;
+                let desc = world.joint_desc(jid).ok_or(PhysicsError::InvalidHandle)?;
+                instance.check_joint_owner(j, desc)?;
+                let breakable = desc.break_force.is_some() || desc.break_torque.is_some();
                 world.reset_joint_warm_start(jid)?;
-                if let Some(desc) = world.joint_desc(jid)
-                    && (desc.break_force.is_some() || desc.break_torque.is_some())
-                {
+                if breakable {
                     world.set_joint_break_thresholds(jid, None, None)?;
                 }
             }
@@ -1437,7 +1453,7 @@ impl<P: WorldPos3> RollbackParticipant<P> for RagdollPool3d<P> {
     }
 
     fn validate_state(&self, bytes: &[u8]) -> Result<(), PhysicsError> {
-        self.state.validate(bytes).map(|_| ())
+        self.state.validate(bytes, |_, _, _| Ok(())).map(|_| ())
     }
     fn restore_state(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
         self.state.restore_tier1(bytes)
@@ -1921,6 +1937,10 @@ fn topology_digest(asset: &RagdollAsset3d, instances: &[RagdollInstance3d]) -> R
     let mut hash = CanonicalHasher::new("baryx.ragdoll.topology.v1");
     hash_asset(&mut hash, asset)?;
     hash.push_u64(instances.len() as u64);
+    // All slots share one bind pose. Default control payloads omit these targets.
+    if let Some(instance) = instances.first() {
+        instance.state.control().hash_initial_targets(&mut hash);
+    }
     for instance in instances {
         for &body in instance.body_ids() {
             hash.push_u64(body.raw());
