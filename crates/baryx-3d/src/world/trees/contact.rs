@@ -345,7 +345,7 @@ pub(in crate::world) struct RigidBodies<'a, P> {
     pub shapes: &'a PagedCowVec<ShapeSlot3d, 256>,
     pub sims: &'a [BodySim3d<P>],
     pub sleeping: &'a SleepingDirectory<SleepingIslandSlab3d<P>>,
-    pub cold: &'a Sets<P>,
+    pub cold: &'a ColdSets<P>,
     pub chunks: &'a Chunks,
     pub materials: &'a [(u16, PhysicsMaterial3d)],
 }

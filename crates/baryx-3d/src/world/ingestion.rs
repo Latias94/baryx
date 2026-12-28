@@ -106,8 +106,8 @@ impl<P: WorldPos3> World3dCore<P> {
                     slot.shape_count += 1;
                 }
                 slot.local_index = match slot.set_index {
-                    SET_STATIC => Arc::make_mut(cold).static_set.push(i, sim),
-                    SET_DISABLED => Arc::make_mut(cold).disabled_set.push(i, sim),
+                    SET_STATIC => Arc::make_mut(&mut cold.static_set).push(i, sim),
+                    SET_DISABLED => Arc::make_mut(&mut cold.disabled_set).push(i, sim),
                     _ if item.body.start_asleep => {
                         let mut slab = w.pools.sleep.pop().unwrap_or_default();
                         let dst = Arc::get_mut(&mut slab).ok_or(BAD)?;
@@ -174,7 +174,7 @@ impl<P: WorldPos3> World3dCore<P> {
             let i = slot.local_index as usize;
             let b = match slot.set_index {
                 SET_DISABLED => {
-                    &mut Arc::get_mut(&mut self.s.cold).ok_or(BAD)?.disabled_set.sims[i]
+                    &mut Arc::get_mut(&mut self.s.cold.disabled_set).ok_or(BAD)?.sims[i]
                 }
                 SET_AWAKE => {
                     if mass.0 != Vec3::ZERO {
@@ -242,11 +242,17 @@ impl<P: WorldPos3> World3dCore<P> {
                 result?;
             }
             w.prepare_shape_edit_ids();
-            if items.iter().any(|&id| {
-                w.s.slot(id)
-                    .is_ok_and(|s| matches!(s.set_index, SET_STATIC | SET_DISABLED))
-            }) {
-                Arc::make_mut(&mut w.s.cold);
+            if items
+                .iter()
+                .any(|&id| w.s.slot(id).is_ok_and(|s| s.set_index == SET_STATIC))
+            {
+                Arc::make_mut(&mut w.s.cold.static_set);
+            }
+            if items
+                .iter()
+                .any(|&id| w.s.slot(id).is_ok_and(|s| s.set_index == SET_DISABLED))
+            {
+                Arc::make_mut(&mut w.s.cold.disabled_set);
             }
             w.solver.invalidate_plan();
             w.commit_batch_wakes()?;

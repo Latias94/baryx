@@ -20,7 +20,7 @@ pub struct ReadOnlyQuerySnapshot3d<P: WorldPos3 = Vec3> {
     slots: PagedCowVec<BodySlot, 256>,
     shapes: PagedCowVec<ShapeSlot3d, 256>,
     ids: Arc<Ids>,
-    cold: Arc<Sets<P>>,
+    cold: ColdSets<P>,
     directory: Arc<SleepDirectory<P>>,
     // Drop after the directories so the next writer can reclaim the last reader's pages.
     publication: Option<Arc<()>>,
@@ -43,7 +43,7 @@ pub(in crate::world) struct QueryState<'a, P> {
     pub(super) slots: &'a PagedCowVec<BodySlot, 256>,
     shapes: &'a PagedCowVec<ShapeSlot3d, 256>,
     pub(super) ids: &'a Ids,
-    cold: &'a Sets<P>,
+    cold: &'a ColdSets<P>,
     directory: &'a SleepDirectory<P>,
     awake_sims: &'a [BodySim3d<P>],
 }

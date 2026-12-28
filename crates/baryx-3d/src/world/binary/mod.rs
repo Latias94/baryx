@@ -431,9 +431,10 @@ fn decode_state3<P: WorldPos3>(
     let mut sets = Sets::default();
     sets.awake_set = awake_set;
     sets.replace_sleeping_directory(sleeping);
-    let mut cold = Sets::default();
-    cold.static_set = static_set;
-    cold.disabled_set = disabled_set;
+    let cold = ColdSets {
+        static_set: Arc::new(static_set),
+        disabled_set: Arc::new(disabled_set),
+    };
     let ids = Arc::new(Ids {
         planes: Vec::new(),
         overrides,
@@ -453,7 +454,7 @@ fn decode_state3<P: WorldPos3>(
         shapes,
         users,
         sets,
-        cold: Arc::new(cold),
+        cold,
         continuous,
         custom: Default::default(),
         passage: Default::default(),

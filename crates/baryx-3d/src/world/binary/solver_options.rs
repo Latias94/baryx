@@ -97,17 +97,17 @@ pub(super) fn decode<P: WorldPos3>(bytes: &[u8], s: &mut State<P>) -> Res {
     let r = &mut BinaryReader::new(bytes);
     let counts = [r.u64()?, r.u64()?, r.u64()?];
     check(counts != [0; 3] || r.remaining() > 0)?;
-    let cold = Arc::make_mut(&mut s.cold);
+    let static_set = Arc::make_mut(&mut s.cold.static_set);
+    let disabled_set = Arc::make_mut(&mut s.cold.disabled_set);
     // Take the directory to borrow awake and sleeping storage independently.
     let mut sleepers = ::core::mem::take(s.sets.sleeping_directory_mut());
     let awake = &mut s.sets.awake_set.sims;
     let result = (|| {
         let sleep = Arc::make_mut(&mut sleepers);
-        let mut bodies = cold
-            .static_set
+        let mut bodies = static_set
             .sims
             .iter_mut()
-            .chain(&mut cold.disabled_set.sims)
+            .chain(&mut disabled_set.sims)
             .chain(awake)
             .chain(
                 sleep

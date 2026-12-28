@@ -237,6 +237,17 @@ struct SleepingIslandSlab3d<P> {
 }
 type SleepDirectory<P> = Vec<Option<Arc<SleepingIslandSlab3d<P>>>>;
 type Sets<P> = SolverSets<BodySim3d<P>, BodyState3d, SleepingIslandSlab3d<P>>;
+#[derive(Default, Clone)]
+pub(super) struct ColdSets<P> {
+    pub(super) static_set: Arc<DenseBodySet<BodySim3d<P>>>,
+    pub(super) disabled_set: Arc<DenseBodySet<BodySim3d<P>>>,
+}
+impl<P> ColdSets<P> {
+    pub(super) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.static_set, &other.static_set)
+            && Arc::ptr_eq(&self.disabled_set, &other.disabled_set)
+    }
+}
 #[derive(Default)]
 struct State<P> {
     tick: u64,
@@ -249,7 +260,7 @@ struct State<P> {
     shapes: PagedCowVec<ShapeSlot3d, 256>,
     users: PagedCowVec<u64, 512>,
     sets: Sets<P>,
-    cold: Arc<Sets<P>>,
+    cold: ColdSets<P>,
 
     #[cfg(feature = "articulation")]
     trees: trees::Trees<P>,
@@ -307,8 +318,8 @@ impl<P: WorldPos3> State<P> {
         let i = s.local_index as usize;
         match s.set_index {
             SET_AWAKE => &mut self.sets.awake_set.sims[i],
-            SET_DISABLED => &mut Arc::make_mut(&mut self.cold).disabled_set.sims[i],
-            _ => &mut Arc::make_mut(&mut self.cold).static_set.sims[i],
+            SET_DISABLED => &mut Arc::make_mut(&mut self.cold.disabled_set).sims[i],
+            _ => &mut Arc::make_mut(&mut self.cold.static_set).sims[i],
         }
     }
     fn state(&self, s: BodySlot) -> BodyState3d {

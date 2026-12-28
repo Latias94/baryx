@@ -25,7 +25,7 @@ impl<P: WorldPos3> Snapshot<P> {
             && other.valid
             && a.ignored.shares_root(&b.ignored)
             && Arc::ptr_eq(&a.ids, &b.ids)
-            && Arc::ptr_eq(&a.cold, &b.cold)
+            && a.cold.ptr_eq(&b.cold)
             && Arc::ptr_eq(&a.chunks, &b.chunks)
             && Arc::ptr_eq(&a.materials, &b.materials)
             && Arc::ptr_eq(&a.paths, &b.paths)
@@ -435,7 +435,7 @@ impl<P: WorldPos3> World3dCore<P> {
         // pending writes may have been published long ago. Requeue only diffs.
         self.broad.planes_changed |= (!self.s.ids.planes.is_empty()
             || !snap.s.ids.planes.is_empty())
-            && (!Arc::ptr_eq(&self.s.cold, &snap.s.cold) || !same);
+            && (!self.s.cold.ptr_eq(&snap.s.cold) || !same);
         self.broad.chunks_changed |= !Arc::ptr_eq(&self.s.chunks, &snap.s.chunks);
         self.broad.moved.clear();
         self.broad.candidates.clear();
@@ -932,7 +932,7 @@ impl<P: WorldPos3> State<P> {
 pub struct CoreCheckpoint3d<P: WorldPos3> {
     pub(super) before: Snapshot<P>,
     empty: State<P>,
-    spare_cold: Option<Arc<Sets<P>>>,
+    spare_disabled: Option<Arc<DenseBodySet<BodySim3d<P>>>>,
     #[cfg(feature = "articulation")]
     empty_topology: trees::EmptyTopology,
     pub(super) events: StepEvents,
@@ -967,7 +967,7 @@ impl<P: WorldPos3> CoreCheckpoint3d<P> {
 impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn transaction(&mut self, run: impl FnOnce(&mut Self) -> Res) -> Res {
         let mut j = self.journal.take().unwrap_or_default();
-        let result = self.run_transaction(&mut j, run, false, false);
+        let result = self.run_transaction(&mut j, run, false);
         self.journal = Some(j);
         result
     }
@@ -982,7 +982,7 @@ impl<P: WorldPos3> World3dCore<P> {
         scratch: &mut CoreCheckpoint3d<P>,
         f: impl FnOnce(&mut Self) -> Res<T>,
     ) -> Res<T> {
-        let result = self.run_transaction(scratch, f, true, false);
+        let result = self.run_transaction(scratch, f, true);
         // A host can repeatedly republish a moved pair without ever stepping.
         // Retire duplicate keys here instead of accumulating them until detection.
         if self.broad.keys.len() > self.broad.table.len() {
@@ -1011,9 +1011,13 @@ impl<P: WorldPos3> World3dCore<P> {
         d.trees.release_checkpoint_roots(&j.empty_topology);
         d.release_cold_roots(empty);
         recycle_ids(&mut d.ids, &empty.ids, &mut self.spare_ids);
-        let old_cold = ::core::mem::replace(&mut d.cold, empty.cold.clone());
-        if Arc::strong_count(&old_cold) == 1 && !Arc::ptr_eq(&old_cold, &empty.cold) {
-            j.spare_cold = Some(old_cold);
+        d.cold.static_set.clone_from(&empty.cold.static_set);
+        let old_disabled =
+            ::core::mem::replace(&mut d.cold.disabled_set, empty.cold.disabled_set.clone());
+        if Arc::strong_count(&old_disabled) == 1
+            && !Arc::ptr_eq(&old_disabled, &empty.cold.disabled_set)
+        {
+            j.spare_disabled = Some(old_disabled);
         }
         ::core::mem::replace(&mut d.slots, empty.slots.clone())
             .recycle_into(&mut self.pools.cow.body);
@@ -1028,14 +1032,12 @@ impl<P: WorldPos3> World3dCore<P> {
         );
     }
 
-    // Debris can move slots between awake and disabled but cannot edit statics.
-    // Keep the static vectors in place and journal only the disabled set.
     pub(super) fn debris_transaction<T>(
         &mut self,
         run: impl FnOnce(&mut Self) -> Res<T>,
     ) -> Res<T> {
         let mut j = self.journal.take().unwrap_or_default();
-        let result = self.run_transaction(&mut j, run, true, true);
+        let result = self.run_transaction(&mut j, run, true);
         self.journal = Some(j);
         result
     }
@@ -1044,23 +1046,22 @@ impl<P: WorldPos3> World3dCore<P> {
         j: &mut CoreCheckpoint3d<P>,
         run: impl FnOnce(&mut Self) -> Res<T>,
         preserve_reads: bool,
-        debris: bool,
     ) -> Res<T> {
-        let disabled_only = debris && Arc::strong_count(&self.s.cold) == 1;
         let snap = &mut j.before;
         self.s.copy_to(&mut snap.s, &mut self.pools);
-        if disabled_only {
-            let mut spare = j.spare_cold.take().unwrap_or_default();
+        // Share the immutable static_set in O(1) while journaling only the hot
+        // disabled_set into a recycled spare buffer so activate/park/debris
+        // transitions stay allocation-free in steady state.
+        if preserve_reads {
+            let mut spare = j.spare_disabled.take().unwrap_or_default();
             {
-                let cold = Arc::make_mut(&mut spare);
-                cold.disabled_set
-                    .sims
-                    .clone_from(&self.s.cold.disabled_set.sims);
-                cold.disabled_set
+                let disabled = Arc::make_mut(&mut spare);
+                disabled.sims.clone_from(&self.s.cold.disabled_set.sims);
+                disabled
                     .body_indices
                     .clone_from(&self.s.cold.disabled_set.body_indices);
             }
-            snap.s.cold = spare;
+            snap.s.cold.disabled_set = spare;
         }
         snap.limits = self.limits;
         snap.pages = self.pages;
@@ -1089,19 +1090,13 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut result = run(self);
         let undo = self.pools.cow_undo.take().unwrap_or_default();
         let mut restored = false;
-        let mut reclaimed_cold = None;
+        let mut reclaimed_disabled = None;
         if result.is_err() {
-            if disabled_only {
-                ::core::mem::swap(
-                    &mut Arc::make_mut(&mut self.s.cold).static_set,
-                    &mut Arc::make_mut(&mut snap.s.cold).static_set,
-                );
-            }
             if preserve_reads
-                && !Arc::ptr_eq(&self.s.cold, &snap.s.cold)
-                && !Arc::ptr_eq(&self.s.cold, &j.empty.cold)
+                && !Arc::ptr_eq(&self.s.cold.disabled_set, &snap.s.cold.disabled_set)
+                && !Arc::ptr_eq(&self.s.cold.disabled_set, &j.empty.cold.disabled_set)
             {
-                reclaimed_cold = Some(self.s.cold.clone());
+                reclaimed_disabled = Some(self.s.cold.disabled_set.clone());
             }
             let rollback = self.restore_core(snap, undo.original);
             match rollback {
@@ -1129,10 +1124,10 @@ impl<P: WorldPos3> World3dCore<P> {
             ::core::mem::swap(&mut j.log, &mut self.log);
         }
         self.release_checkpoint(j);
-        if let Some(cold) = reclaimed_cold
-            && Arc::strong_count(&cold) == 1
+        if let Some(disabled) = reclaimed_disabled
+            && Arc::strong_count(&disabled) == 1
         {
-            j.spare_cold = Some(cold);
+            j.spare_disabled = Some(disabled);
         }
         result
     }
@@ -1152,7 +1147,7 @@ mod tests {
         let mut scratch = World3dCoreCheckpoint::default();
         let mut shared = false;
         let result = w.try_core_transaction(&mut scratch, |w| {
-            shared = Arc::strong_count(&w.s.cold) > 1;
+            shared = Arc::strong_count(&w.s.cold.static_set) > 1;
             w.create_body(BodyDesc3d::static_at(Vec3::Y))?;
             Err::<(), _>(BAD)
         });
@@ -1217,7 +1212,8 @@ mod tests {
             );
             let s = &mut w.s;
             assert!(Arc::get_mut(&mut s.ids).is_some());
-            assert!(Arc::get_mut(&mut s.cold).is_some());
+            assert!(Arc::get_mut(&mut s.cold.static_set).is_some());
+            assert!(Arc::get_mut(&mut s.cold.disabled_set).is_some());
             assert!(Arc::get_mut(&mut s.chunks).is_some());
             assert_eq!(Arc::strong_count(s.sets.sleeping_directory()), 1);
             assert!(

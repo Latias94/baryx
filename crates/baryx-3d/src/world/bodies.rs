@@ -90,8 +90,8 @@ impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn put(&mut self, mut s: BodySlot, b: BodySim3d<P>, state: BodyState3d) -> Res {
         let i = b.id.index;
         s.local_index = match s.set_index {
-            SET_STATIC => Arc::make_mut(&mut self.s.cold).static_set.push(i, b),
-            SET_DISABLED => Arc::make_mut(&mut self.s.cold).disabled_set.push(i, b),
+            SET_STATIC => Arc::make_mut(&mut self.s.cold.static_set).push(i, b),
+            SET_DISABLED => Arc::make_mut(&mut self.s.cold.disabled_set).push(i, b),
             _ => {
                 // Moving kinematic endpoints share the component time grid,
                 // but remain read-only during impulse scatter.
@@ -115,21 +115,25 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
     pub(super) fn take(&mut self, s: BodySlot) -> Res {
-        if matches!(s.set_index, SET_STATIC | SET_DISABLED) {
-            Arc::make_mut(&mut self.s.cold);
+        match s.set_index {
+            SET_STATIC => {
+                Arc::make_mut(&mut self.s.cold.static_set);
+            }
+            SET_DISABLED => {
+                Arc::make_mut(&mut self.s.cold.disabled_set);
+            }
+            _ => {}
         }
         self.take_unique(s)
     }
     fn take_unique(&mut self, s: BodySlot) -> Res {
         let i = s.local_index;
         let swap = match s.set_index {
-            SET_STATIC => Arc::get_mut(&mut self.s.cold)
+            SET_STATIC => Arc::get_mut(&mut self.s.cold.static_set)
                 .ok_or(BAD)?
-                .static_set
                 .swap_remove(i),
-            SET_DISABLED => Arc::get_mut(&mut self.s.cold)
+            SET_DISABLED => Arc::get_mut(&mut self.s.cold.disabled_set)
                 .ok_or(BAD)?
-                .disabled_set
                 .swap_remove(i),
             _ => {
                 let id = self.s.sim(s).id;
@@ -475,8 +479,14 @@ impl<P: WorldPos3> World3dCore<P> {
             slot
         };
         self.prepare_shape_edit_ids();
-        if matches!(slot.set_index, SET_STATIC | SET_DISABLED) {
-            Arc::make_mut(&mut self.s.cold);
+        match slot.set_index {
+            SET_STATIC => {
+                Arc::make_mut(&mut self.s.cold.static_set);
+            }
+            SET_DISABLED => {
+                Arc::make_mut(&mut self.s.cold.disabled_set);
+            }
+            _ => {}
         }
         self.retire_body_unchecked(id, slot)
     }
