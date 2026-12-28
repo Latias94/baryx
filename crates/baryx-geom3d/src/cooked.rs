@@ -5,7 +5,7 @@
 //! The required sections store a quantized postorder BVH4 and welded vertex fans.
 //! HALO and MATI are independent optional trailing sections.
 mod accel;
-use crate::{BackFaceMode, TriMesh3d};
+use crate::{BackFaceMode, TriMesh3d, trimesh::reserved};
 use alloc::sync::Arc;
 use alloc::{vec, vec::Vec};
 use baryx_foundation::{
@@ -24,11 +24,6 @@ const VERSION: [u8; 8] = [1, 0, 0, 0, 0, 4, 1, 0];
 const TAGS: [[u8; 4]; 9] = [
     *b"VERT", *b"TRIS", *b"ORIG", *b"NORM", *b"EDGE", *b"NODE", *b"LEAF", *b"HALO", *b"MATI",
 ];
-fn reserved<T>(len: usize) -> Result<Vec<T>, PhysicsError> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(len).map_err(|_| CapacityExceeded)?;
-    Ok(v)
-}
 fn decode<T>(items: impl ExactSizeIterator<Item = T>) -> Result<Vec<T>, PhysicsError> {
     let mut v = reserved(items.len())?;
     v.extend(items);
@@ -547,6 +542,52 @@ mod tests {
         );
         assert!(CookedMeshBlob::load_bytes_unchecked(&b[..b.len() - 4]).is_err());
     }
+    #[test]
+    fn ghost_corner_prefers_the_reverse_edge_over_a_closer_isolated_vertex() {
+        let mesh = TriMesh3d::try_new_with_ghost_halo(
+            vec![
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Vec3::X * 1.6e-5,
+                Vec3::Z,
+                -Vec3::X,
+            ],
+            vec![[0, 1, 2], [3, 4, 5]],
+            vec![[Vec3::X, Vec3::X * 9e-6, -Vec3::Y]],
+        )
+        .unwrap();
+        assert_eq!(mesh.accel.fans.adjacent[0][0], 2);
+        let copy = CookedMeshBlob::cook(&mesh).verify_and_load().unwrap();
+        assert_eq!(copy.accel.fans.adjacent[0][0], 2);
+    }
+
+    #[test]
+    fn valid_digest_cannot_erase_a_flat_real_or_ghost_neighbor() {
+        for ghost in [false, true] {
+            let mut mesh = if ghost {
+                TriMesh3d::try_new_with_ghost_halo(
+                    vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+                    vec![[0, 1, 2]],
+                    vec![[Vec3::X, Vec3::ZERO, -Vec3::Y]],
+                )
+            } else {
+                TriMesh3d::try_new(
+                    vec![Vec3::ZERO, Vec3::X, Vec3::Y, -Vec3::Y],
+                    vec![[0, 1, 2], [1, 0, 3]],
+                )
+            }
+            .unwrap();
+            assert_eq!(mesh.accel.fans.adjacent[0][0], 1);
+            Arc::get_mut(&mut mesh.accel).unwrap().fans.adjacent[0][0] = u32::MAX;
+            mesh.edge_angles[0][0] = 0;
+            assert_eq!(
+                CookedMeshBlob::cook(&mesh).verify_and_load().unwrap_err(),
+                BinaryMalformed
+            );
+        }
+    }
+
     #[test]
     fn valid_digest_does_not_authorize_invalid_geometry_or_tree() {
         let mesh = TriMesh3d::try_new_with_ghost_halo(

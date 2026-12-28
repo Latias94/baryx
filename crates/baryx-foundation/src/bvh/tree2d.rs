@@ -337,9 +337,7 @@ impl Bvh4Tree2d {
         mode: SimdMode,
         mut visit: impl FnMut(&Bvh4Leaf2d, f32, f32) -> VisitControl,
     ) {
-        // SIMD padding is for traversal only. Test the closed interval before
-        // narrowing the entry, including when a prior hit tightened it.
-        let mut clip = f64::from(crate::math::min_f32(ray.max_t, limit));
+        let strict = f64::from(crate::math::min_f32(ray.max_t, limit));
         self.visit_candidates(ray, upper, limit, filter, mode, |leaf, estimate, max| {
             let b = leaf.bounds;
             let Some((entry, _)) = super::slab::ray_interval(
@@ -349,12 +347,13 @@ impl Bvh4Tree2d {
                 ],
                 [f64::from(ray.dir.x), f64::from(ray.dir.y)],
                 [(b.min.x, b.max.x), (b.min.y, b.max.y)],
-                clip,
+                super::slab::hit_limit(strict, max),
                 0.,
             ) else {
                 return VisitControl::Continue;
             };
-            super::slab::visit_entry(&mut clip, entry, estimate, |t| visit(leaf, t, max))
+            // A reciprocal product can overshoot even an exact endpoint.
+            visit(leaf, crate::math::min_f32(estimate, entry as f32), max)
         });
     }
 

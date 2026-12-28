@@ -23,6 +23,21 @@ pub(super) const PARALLEL_EDGE_SIN_SQ: f32 = 2.5e-5;
 /// Tilt threshold (`tan^2(5 deg)`) for aligning cylinder cap octagons toward tilt (Jolt).
 pub(super) const CYLINDER_TILT_ALIGN_TAN_SQ: f32 = 0.007_654_27;
 
+/// Select the persistent corner frame for a four-point box patch in input order.
+/// Supply XYZ half extents and local face indices (-X, +X, -Y, +Y, -Z, +Z).
+/// Use the smaller supporting face, breaking area ties in favor of B. Pass the
+/// result to [FeatureId3d::box_corner] and use the same box's local tangent
+/// signs for the corner bits. True selects A (0xe0), false selects B (0xf0),
+/// independently of which face SAT or an aligned or extruded path clips.
+#[inline]
+pub fn box_corner_from_a(ha: [f32; 3], face_a: usize, hb: [f32; 3], face_b: usize) -> bool {
+    let area = |h: [f32; 3], face: usize| {
+        let k = face / 2;
+        f64::from(h[(k + 1) % 3]) * f64::from(h[(k + 2) % 3])
+    };
+    area(ha, face_a) < area(hb, face_b)
+}
+
 /// Persistent key identifying the features responsible for a contact.
 ///
 /// For a four-corner box patch in [collide_shapes_3d], use

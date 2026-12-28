@@ -41,6 +41,44 @@ fn assert_patch(m: Manifold3d, n: Vec3, gap: f32, count: u8) {
     }
 }
 #[test]
+fn box_corner_frame_tracks_area_across_yaw_and_breaks_ties_toward_b() {
+    let small = [0.5; 3];
+    let wide = [2., 0.5, 0.4];
+    assert!(box_corner_from_a(small, 2, wide, 3));
+    assert!(!box_corner_from_a(wide, 3, small, 2));
+    assert!(!box_corner_from_a(small, 2, small, 3));
+    let a = Box3d::try_new(Vec3::splat(0.5)).unwrap();
+    let b = Box3d::try_new(Vec3::new(2., 0.5, 0.4)).unwrap();
+    for yaw in [0., 0.04] {
+        let t = Transform3 {
+            p: Vec3::Y,
+            q: Quat::from_axis_angle(Vec3::Y, yaw),
+        };
+        let patch = collide_boxes_3d_direct(a, t, b, I, 0.);
+        assert_eq!(patch.point_count, 4);
+        let mut ids = patch.points.map(|p| p.feature_id);
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            [0, 1, 2, 3].map(|c| FeatureId3d::box_corner(19, true, c))
+        );
+    }
+}
+
+#[test]
+fn tall_hulls_require_proximity_across_a_short_axis_gap() {
+    let h = ConvexHull3d::from_box(Vec3::new(0.5, 1024., 0.5)).unwrap();
+    for gap in [f32::EPSILON, 1. / 2048.] {
+        let other = at(Vec3::X * (1. + gap));
+        assert!(convex_interface_3d(&h, I, &h, other, 0.).is_none());
+        assert_eq!(
+            convex_interface_3d(&h, I, &h, other, gap).unwrap().area,
+            2048.
+        );
+    }
+}
+
+#[test]
 fn cylinder_oblique_projection_and_tilted_support() {
     let shape = cube();
     let poly = Poly::new(&shape, I, AUTO).unwrap();

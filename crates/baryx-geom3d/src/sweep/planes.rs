@@ -50,16 +50,16 @@ fn polish(input: DVec3, active: &[(DVec3, f64)]) -> Option<DVec3> {
     }
 }
 
-// Compare the squared sine of the angle, independent of either normal's
-// scale. Opposite walls still define a wedge, however thin it may be.
-fn insert_wall(walls: &mut [(DVec3, f64)], count: &mut usize, n: DVec3, h: f64) {
+// Compare squared sines independently of normal scale. A zero threshold
+// keeps every tilt: products of widened f32 components are exact in f64.
+fn insert_wall(walls: &mut [(DVec3, f64)], count: &mut usize, n: DVec3, h: f64, sin_sq: f64) {
     let nn = n.length_squared();
     if nn == 0. || *count > walls.len() {
         return;
     }
     for (m, k) in &mut walls[..*count] {
         let mm = m.length_squared();
-        if n.dot(*m) > 0. && n.cross(*m).length_squared() <= 1e-12 * nn * mm {
+        if n.dot(*m) > 0. && n.cross(*m).length_squared() <= sin_sq * nn * mm {
             if h * sqrt(mm) > *k * sqrt(nn) {
                 (*m, *k) = (n, h);
             }
@@ -95,6 +95,8 @@ fn inward_direction(active: &[(DVec3, f64)]) -> Option<DVec3> {
     (dir.length_squared() > 0.).then(|| unit(dir))
 }
 
+const UNBOUNDED_CAP: f32 = f32::MAX * 0.5;
+
 /// Bounded half-space projection with absolute per-axis velocity caps. Up to
 /// 64 distinct directions retain dual impulses. Larger sets use cyclic primal projection.
 /// Invalid inputs or failure to find a feasible velocity stop the body.
@@ -109,7 +111,6 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
     {
         return Vec3::ZERO;
     }
-    const UNBOUNDED_CAP: f32 = f32::MAX * 0.5;
     let bound = |v: f32| {
         if v.abs() < UNBOUNDED_CAP {
             v.abs()
@@ -122,13 +123,33 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
         bound(max_velocity.y),
         bound(max_velocity.z),
     );
+    // The reduced solve stabilizes nearly duplicate rows. A tiny tilt can
+    // still constrain tangential motion, so retry with exact collinearity
+    // if no rounded candidate satisfies every original half-space.
     let input = wide(velocity);
+    project_planes(planes, input, cap, 1e-12)
+        .or_else(|| project_planes(planes, input, cap, 0.))
+        .unwrap_or(Vec3::ZERO)
+}
+
+fn project_planes(
+    planes: &[ConstraintPlane3d],
+    input: DVec3,
+    cap: Vec3,
+    sin_sq: f64,
+) -> Option<Vec3> {
     // Count distinct directions before choosing the bounded dual solver.
     // Keep the original planes for the exact f32 and f64 feasibility tests.
     let mut distinct = [(DVec3::ZERO, 0.); 64];
     let mut len = 0;
     for p in planes {
-        insert_wall(&mut distinct, &mut len, wide(p.normal), f64::from(p.offset));
+        insert_wall(
+            &mut distinct,
+            &mut len,
+            wide(p.normal),
+            f64::from(p.offset),
+            sin_sq,
+        );
         if len > distinct.len() {
             break;
         }
@@ -168,7 +189,7 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
                 pushes[i] = next;
             }
             if next > 0. {
-                insert_wall(&mut active, &mut count, n, h);
+                insert_wall(&mut active, &mut count, n, h, sin_sq);
             }
             best += n * (next - old);
         }
@@ -187,7 +208,7 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
             clamp(free.z, cap.z),
         );
         if !best.is_finite() {
-            return Vec3::ZERO;
+            return None;
         }
         if dual {
             box_push = best - free;
@@ -202,6 +223,7 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
                         &mut count,
                         wide(axis) * push.signum(),
                         -f64::from(c),
+                        sin_sq,
                     );
                 }
             }
@@ -258,7 +280,7 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
     };
     let rounded = narrow(best).min(cap).max(-cap).flush_subnormal();
     if feasible(rounded) {
-        return rounded;
+        return Some(rounded);
     }
     let search_cell = |center: DVec3| -> Option<Vec3> {
         let ends = |x| [narrow_down_f32(x), narrow_up_f32(x)];
@@ -279,7 +301,7 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
         best_v
     };
     if let Some(v) = search_cell(best) {
-        return v;
+        return Some(v);
     }
     // Nudge slightly inward along violated constraint normals in increasing f32 ULP steps.
     let ulp = max_f64(
@@ -291,7 +313,7 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
     if let Some(dir) = slide_inward {
         for step in [1., 2., 4., 8., 16., 32., 64., 128., 256., 512., 1024.] {
             if let Some(v) = search_cell(best + dir * (step * ulp)) {
-                return v;
+                return Some(v);
             }
         }
     }
@@ -308,11 +330,11 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
         if plen > 0.0 {
             probe = best + (push * (step * ulp / plen));
             if let Some(v) = search_cell(probe) {
-                return v;
+                return Some(v);
             }
         }
     }
-    Vec3::ZERO
+    None
 }
 /// Moving-query scratch. Retain across all target bodies and flush once. The caller
 /// identifies supporting face hits and candidate edge/vertex hits explicitly.
@@ -528,6 +550,28 @@ mod tests {
                 target,
             );
         });
+    }
+
+    #[test]
+    fn tilted_wall_constrains_motion_between_opposing_planes() {
+        let planes = [
+            ConstraintPlane3d {
+                normal: Vec3::X,
+                offset: 1.,
+            },
+            ConstraintPlane3d {
+                normal: Vec3::new(1., 1. / 2_097_152., 0.),
+                offset: 1.,
+            },
+            ConstraintPlane3d {
+                normal: -Vec3::X,
+                offset: -1.,
+            },
+        ];
+        assert_eq!(
+            solve_planes_3d(&planes, Vec3::new(2., -1., 1.), Vec3::splat(10.)),
+            Vec3::new(1., 0., 1.)
+        );
     }
 
     #[test]

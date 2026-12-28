@@ -159,10 +159,12 @@ pub(crate) fn collect_ray(
     mut test: impl FnMut(u32) -> Option<QueryHit2d>,
 ) {
     if !c.finished() && ray.max_t.is_finite() {
-        let max_t = baryx_foundation::math::min_f32(ray.max_t, c.max_t());
+        // A collector reused across trees may already hold a rounded hit.
+        let max_t = baryx_foundation::math::min_f32(ray.max_t, c.max_t().next_up());
         tree.visit_ray(Ray2d { max_t, ..ray }, filter, mode, |leaf, _, limit| {
             if let Some(h) = test(leaf.leaf_id)
                 && h.t <= limit
+                && h.t <= c.max_t()
             {
                 c.add_hit(h);
             }

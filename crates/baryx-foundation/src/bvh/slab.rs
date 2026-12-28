@@ -52,28 +52,10 @@ pub(super) fn ray_interval<const N: usize>(
     Some((enter, exit))
 }
 
-/// Preserve exact ties when the callback clips to a rounded-down slab entry.
-/// Explicit clips and the original ray bound never get rounding slack.
-pub(super) fn visit_entry(
-    clip: &mut f64,
-    entry: f64,
-    estimate: f32,
-    visit: impl FnOnce(f32) -> super::VisitControl,
-) -> super::VisitControl {
-    // Preserve outward-rounded wide slabs. A reciprocal product can also
-    // overshoot the nearest f32 entry, even at an exact endpoint.
-    let local = crate::math::min_f32(estimate, entry as f32);
-    let control = visit(local);
-    if let super::VisitControl::Clip(t) = control
-        && t >= 0.
-    {
-        let mut bound = f64::from(t);
-        if t == local {
-            bound = crate::math::max_f64(bound, entry);
-        }
-        *clip = crate::math::min_f64(*clip, bound);
-    }
-    control
+/// A refined f32 hit can round below a later leaf's exact entry. Search the
+/// rest of its rounding bin, always bounded by the original query interval.
+pub(super) fn hit_limit(strict: f64, hit: f32) -> f64 {
+    crate::math::min_f64(strict, f64::from(hit.next_up()))
 }
 
 /// Keep the local callback range finite even for stationary rays whose

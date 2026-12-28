@@ -2,7 +2,6 @@
 use super::{SurfaceTriangle, TriMesh3d};
 use alloc::{
     sync::{Arc, Weak},
-    vec,
     vec::Vec,
 };
 use baryx_foundation::{
@@ -121,9 +120,10 @@ impl VertexFans {
         canon: Vec<u32>,
         ghosts: &[[Option<u32>; 3]],
         adjacent: Vec<[u32; 3]>,
-        ghost_normals: &[Vec3],
-    ) -> Self {
-        let mut offsets = vec![0u32; canon.len() + 1];
+        ghost_normals: Vec<Vec3>,
+    ) -> Result<Self, baryx_foundation::PhysicsError> {
+        let mut offsets = super::reserved(canon.len() + 1)?;
+        offsets.resize(canon.len() + 1, 0u32);
         let faces = || {
             indices
                 .iter()
@@ -136,8 +136,10 @@ impl VertexFans {
         for i in 0..canon.len() {
             offsets[i + 1] += offsets[i];
         }
-        let mut cursor = offsets.clone();
-        let mut corners = vec![0; offsets[canon.len()] as usize];
+        let mut cursor = super::reserved(offsets.len())?;
+        cursor.extend_from_slice(&offsets);
+        let mut corners = super::reserved(offsets[canon.len()] as usize)?;
+        corners.resize(offsets[canon.len()] as usize, 0);
         for (i, v) in faces().flatten().enumerate() {
             if let Some(cv) = v {
                 let slot = &mut cursor[cv as usize];
@@ -145,13 +147,13 @@ impl VertexFans {
                 *slot += 1;
             }
         }
-        Self {
+        Ok(Self {
             canon,
             offsets,
             corners,
             adjacent,
-            ghost_normals: ghost_normals.to_vec(),
-        }
+            ghost_normals,
+        })
     }
 }
 type Face = (u32, Aabb3);

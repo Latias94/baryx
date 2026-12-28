@@ -281,6 +281,20 @@ fn flush_diagonal_shards_use_actual_interface_moments() {
 }
 
 #[test]
+fn tall_shards_require_proximity_across_a_short_axis_gap() {
+    let h = ConvexHull3d::from_box(Vec3::new(0.5, 1024., 0.5)).unwrap();
+    let gap = 1. / 2048.;
+    let mut chunks = vec![CookedFractureChunk::default(); 2];
+    chunks[1].local_transform.p = Vec3::X * (1. + gap);
+    for (proximity, count) in [(0., 0), (gap, 1)] {
+        let blob =
+            build_fracture_blob_from_hulls(vec![h.clone(); 2], chunks.clone(), proximity, 1., 0.)
+                .unwrap();
+        assert_eq!(blob.bonds().len(), count);
+    }
+}
+
+#[test]
 fn a_shared_vertex_has_no_interface_area() {
     let h = ConvexHull3d::try_from_points(&[Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], 0.).unwrap();
     let mut chunks = vec![CookedFractureChunk::default(); 2];

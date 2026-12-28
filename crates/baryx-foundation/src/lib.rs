@@ -84,4 +84,5 @@ pub use error::{BinaryLimitKind, PhysicsError};
 pub mod hash;
 pub mod id;
 
-pub use verim::{fp_guard, math, quant, simd};
+pub mod math;
+pub use verim::{fp_guard, quant, simd};

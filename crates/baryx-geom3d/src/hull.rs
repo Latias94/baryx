@@ -7,7 +7,7 @@ use PhysicsError::{CapacityExceeded, DegenerateShape, NonFinite};
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use baryx_foundation::{
     error::PhysicsError,
-    math::{SymMat3, Vec3, abs_f32, max_f32, max_f64, min_f32},
+    math::{DVec3, SymMat3, Vec3, abs_f32, max_f32, min_f32},
     simd::{Simd, SimdDispatch, SimdLevel, SimdMode, dispatch_simd},
 };
 
@@ -161,7 +161,7 @@ impl ConvexHull3d {
             return Err(DegenerateShape);
         }
 
-        let plane_tol = plane_tolerance(vertices);
+        let span = coordinate_span(vertices);
 
         let mut vertex_degree = vec![0u32; vertices.len()];
         let mut seen_in_face = vec![u32::MAX; vertices.len()];
@@ -195,6 +195,7 @@ impl ConvexHull3d {
             }
             let inv_area = 1.0 / area_len;
             let face_n = area * inv_area;
+            let plane_tol = plane_tolerance(face_n, span);
             for &idx in &poly {
                 let d = (face_n.dot(origin - wide(vertices[idx]))) as f32;
                 if !d.is_finite() || abs_f32(d) > plane_tol {
@@ -292,7 +293,7 @@ impl ConvexHull3d {
         if vertices.len() < 4 || vertices.len() + polygons.len() != count / 2 + 2 {
             return Err(DegenerateShape);
         }
-        let plane_tol = plane_tolerance(&vertices);
+        let span = coordinate_span(&vertices);
 
         let mut faces = Vec::new();
         let mut planes = Vec::new();
@@ -326,7 +327,9 @@ impl ConvexHull3d {
                 });
             }
             let inv_area = 1.0 / crate::precision::sqrt(area.length_squared());
-            let normal = narrow(area * inv_area);
+            let face_n = area * inv_area;
+            let normal = narrow(face_n);
+            let plane_tol = plane_tolerance(face_n, span);
             if normal == Vec3::ZERO || !normal.is_finite() {
                 return Err(DegenerateShape);
             }
@@ -702,16 +705,20 @@ impl Triangle {
         }
     }
 }
-fn plane_tolerance(vertices: &[Vec3]) -> f32 {
+fn coordinate_span(vertices: &[Vec3]) -> DVec3 {
     let mut lo = vertices[0];
     let mut hi = vertices[0];
     for &p in &vertices[1..] {
         lo = lo.min(p);
         hi = hi.max(p);
     }
-    let span = wide(hi) - wide(lo);
-    let max_extent = max_f64(span.x, max_f64(span.y, span.z));
-    max_f32(2.0e-5, (16.0 * f64::from(f32::EPSILON) * max_extent) as f32)
+    wide(hi) - wide(lo)
+}
+
+fn plane_tolerance(normal: DVec3, span: DVec3) -> f32 {
+    // Bound the absolute terms of the local dot product on this face.
+    let projected = normal.abs().dot(span);
+    max_f32(2.0e-5, (16.0 * f64::from(f32::EPSILON) * projected) as f32)
 }
 
 fn quick_hull(v: &[Vec3], tolerance: Option<f32>) -> Result<Vec<Vec<usize>>, PhysicsError> {
@@ -849,6 +856,27 @@ mod tests {
     use super::*;
     use crate::Shape3d;
     use baryx_foundation::math::sin_cos;
+    #[test]
+    fn long_box_rejects_a_dimple_in_its_thin_axis() {
+        let h = Vec3::new(4096., 1., 1.);
+        let mut indices: Vec<_> = BOX_FACES[..5].iter().flatten().map(|&i| i as u16).collect();
+        indices.extend([4, 5, 8, 5, 7, 8, 7, 6, 8, 6, 4, 8]);
+        for shift in [Vec3::ZERO, Vec3::X * 131_072.] {
+            let mut vertices: Vec<_> = (0..8).map(|i| box_vertex(h, i) + shift).collect();
+            vertices.push(shift + Vec3::Z * (1. - 3. / 512.));
+            assert_eq!(
+                ConvexHull3d::from_verified_topology(
+                    &vertices,
+                    &indices,
+                    &[4, 4, 4, 4, 4, 3, 3, 3, 3],
+                    0.
+                )
+                .unwrap_err(),
+                DegenerateShape
+            );
+        }
+    }
+
     #[test]
     fn translated_topology_rejects_a_cap_cutting_off_a_retained_vertex() {
         // Replacing just the -Y face leaves a closed mesh whose new 0-X

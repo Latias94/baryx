@@ -6,7 +6,7 @@ use crate::{
     valid_tf,
 };
 use alloc::{vec, vec::Vec};
-use baryx_foundation::math::{DVec3, Transform3, Vec3, max_f64, min_f64};
+use baryx_foundation::math::{DVec3, Quat, Transform3, Vec3, max_f64, min_f64};
 
 /// Positive-area contact between two hulls, in the frame of their poses.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -23,7 +23,7 @@ struct Placed<'a> {
     hull: &'a ConvexHull3d,
     vertices: Vec<DVec3>,
     normals: Vec<DVec3>,
-    quantization: f64,
+    quantization: DVec3,
 }
 impl<'a> Placed<'a> {
     fn new(hull: &'a ConvexHull3d, t: Transform3, origin: DVec3) -> Self {
@@ -41,9 +41,9 @@ impl<'a> Placed<'a> {
         let magnitude = hull
             .vertices()
             .iter()
-            .map(|&p| wide(p).length())
-            .fold(0., max_f64);
-        let quantization = f64::from(f32::EPSILON) * magnitude;
+            .map(|&v| wide(v).abs())
+            .fold(DVec3::ZERO, DVec3::max);
+        let quantization = magnitude * f64::from(f32::EPSILON);
         Self {
             quantization,
             hull,
@@ -59,7 +59,7 @@ impl<'a> Placed<'a> {
     }
     // Perturbing the vertices by one coordinate ulp changes the area
     // vector in proportion to the perimeter. Thin faces amplify this error.
-    fn angular_error(&self, face: &[DVec3]) -> f64 {
+    fn angular_error(&self, face: &[DVec3], normal_error: f64) -> f64 {
         let mut perimeter = 0.;
         let mut area = DVec3::ZERO;
         for (i, &p) in face.iter().enumerate() {
@@ -67,7 +67,7 @@ impl<'a> Placed<'a> {
             perimeter += (q - p).length();
             area += (p - face[0]).cross(q - face[0]);
         }
-        min_f64(0.0025, 2. * self.quantization * perimeter / area.length())
+        min_f64(0.0025, 2. * normal_error * perimeter / area.length())
     }
     fn lower(&self, n: DVec3) -> f64 {
         self.vertices
@@ -131,12 +131,27 @@ pub fn convex_interface_3d(
     // displacement in f64. A common translation contributes no uncertainty.
     let delta = wide(tb.p) - origin;
     let projection_error = 4. * f64::EPSILON * n.abs().dot(delta.abs());
+    // Project local coordinate uncertainty onto the separating normal.
+    let qa = rotate(ta.q.conjugate(), n).abs().dot(a.quantization);
+    let qb = rotate(tb.q.conjugate(), n).abs().dot(b.quantization);
     let tol = 4. * f64::from(f32::EPSILON) * scale
-        + min_f64(
-            0.01 * scale,
-            projection_error + 4. * (a.quantization + b.quantization),
-        );
-    if best > f64::from(proximity) + tol {
+        + min_f64(0.01 * scale, projection_error + 4. * (qa + qb));
+    let excess = best - f64::from(proximity);
+    if ta.q == Quat::IDENTITY
+        && tb.q == Quat::IDENTITY
+        && (n.abs() == DVec3::X || n.abs() == DVec3::Y || n.abs() == DVec3::Z)
+    {
+        // An axis-aligned projection is exact. A translated flush pose can
+        // still round away from contact, but a representable gap must survive.
+        let pa = origin.dot(n);
+        let pb = wide(tb.p).dot(n);
+        if excess > 0.
+            && (pa == pb
+                || ((pa + excess) as f32 != pa as f32 && (pb - excess) as f32 != pb as f32))
+        {
+            return None;
+        }
+    } else if excess > tol {
         return None;
     }
     // For penetration, a shallower edge cross axis rules out a face patch.
@@ -160,8 +175,9 @@ pub fn convex_interface_3d(
     };
     let (reference, na) = facing(&a, n)?;
     let (subject, nb) = facing(&b, -n)?;
-    let angle_tol =
-        8. * f64::from(f32::EPSILON) + a.angular_error(&reference) + b.angular_error(&subject);
+    let angle_tol = 8. * f64::from(f32::EPSILON)
+        + a.angular_error(&reference, qa)
+        + b.angular_error(&subject, qb);
     if na.dot(nb) >= 0. || na.cross(nb).length_squared() > angle_tol * angle_tol {
         return None;
     }

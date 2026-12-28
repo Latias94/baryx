@@ -22,7 +22,7 @@ pub use mesh::{
     visit_contact_patches_3d, visit_oriented_patches_3d, visit_oriented_patches_3d_with_options,
 };
 pub(crate) use triangle::triangle_patch_with_options;
-pub use types::{FeatureId3d, Manifold3d, ManifoldPoint3d};
+pub use types::{FeatureId3d, Manifold3d, ManifoldPoint3d, box_corner_from_a};
 
 use capsule::{Sweep, poly_sweep, sweeps};
 use clip::{clip_supporting_faces, supporting_face_along};

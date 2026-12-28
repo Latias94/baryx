@@ -409,14 +409,7 @@ fn box_corners(patch: &mut Manifold3d, face_a: usize, face_b: usize, ha: [f32; 3
     if patch.point_count != 4 {
         return;
     }
-    // A flush edge can alternate between incident and clipped vertices.
-    // Use the smaller supporting face as the persistent corner frame, with
-    // B winning equal areas. Widen before multiplying to avoid overflow.
-    let area = |h: [f32; 3], face: usize| {
-        let k = face / 2;
-        f64::from(h[(k + 1) % 3]) * f64::from(h[(k + 2) % 3])
-    };
-    let from_a = area(ha, face_a) < area(hb, face_b);
+    let from_a = super::box_corner_from_a(ha, face_a, hb, face_b);
     // The face fixes one vertex bit. The two remaining signs identify the
     // incident vertex independently of yaw and SAT reference selection.
     let face = if from_a { face_a } else { face_b };

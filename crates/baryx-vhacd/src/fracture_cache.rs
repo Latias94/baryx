@@ -11,7 +11,7 @@ use baryx_foundation::{
         self, BinaryChecksum, BinaryMalformed, BinarySchema, CapacityExceeded, InvalidParameter,
     },
     hash::CanonicalHasher,
-    math::{DVec3, Quat, Transform3, Vec3, canonicalize_zero_f32, max_f64},
+    math::{DQuat, DVec3, Quat, Transform3, Vec3, canonicalize_zero_f32},
 };
 
 /// Fracture archive signature.
@@ -401,9 +401,10 @@ pub fn build_fracture_blob_from_hulls(
         .iter()
         .zip(&chunks)
         .map(|(hull, chunk)| {
+            let q = DQuat::from_f32(chunk.local_transform.q);
             hull.vertices()
                 .iter()
-                .map(|&point| DVec3::from(chunk.local_transform.q.rotate(point)))
+                .map(|&point| q.rotate_vec3(DVec3::from(point)))
                 .fold(
                     (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
                     |(lo, hi), point| (lo.min(point), hi.max(point)),
@@ -434,9 +435,13 @@ pub fn build_fracture_blob_from_hulls(
                 .max(hi.abs())
                 .max(other_lo.abs())
                 .max(other_hi.abs());
-            let tol = 16. * f64::from(f32::EPSILON) * max_f64(scale.x, max_f64(scale.y, scale.z));
-            let limit = f64::from(proximity) + tol;
-            if gap.x > limit || gap.y > limit || gap.z > limit {
+            // Keep a conservative allowance for rounding each pose on its own axis.
+            let pose = DVec3::from(chunks[left].local_transform.p)
+                .abs()
+                .max(DVec3::from(chunks[right].local_transform.p).abs());
+            let tol = (scale * 16.).max(pose * 0.5) * f64::from(f32::EPSILON);
+            let limit = DVec3::splat(f64::from(proximity)) + tol;
+            if gap.x > limit.x || gap.y > limit.y || gap.z > limit.z {
                 continue;
             }
             let Some(interface) = baryx_geom3d::manifold::convex_interface_3d(

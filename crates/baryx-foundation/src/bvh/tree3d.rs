@@ -359,9 +359,7 @@ impl Bvh4Tree3d {
         mode: SimdMode,
         mut visit: impl FnMut(&Bvh4Leaf3d, f32, f32) -> VisitControl,
     ) {
-        // SIMD padding is for traversal only. Test the closed interval before
-        // narrowing the entry, including when a prior hit tightened it.
-        let mut clip = f64::from(crate::math::min_f32(ray.max_t, limit));
+        let strict = f64::from(crate::math::min_f32(ray.max_t, limit));
         self.visit_candidates(ray, upper, limit, filter, mode, |leaf, estimate, max| {
             let b = leaf.bounds;
             let Some((entry, _)) = super::slab::ray_interval(
@@ -376,12 +374,13 @@ impl Bvh4Tree3d {
                     f64::from(ray.dir.z),
                 ],
                 [(b.min.x, b.max.x), (b.min.y, b.max.y), (b.min.z, b.max.z)],
-                clip,
+                super::slab::hit_limit(strict, max),
                 0.,
             ) else {
                 return VisitControl::Continue;
             };
-            super::slab::visit_entry(&mut clip, entry, estimate, |t| visit(leaf, t, max))
+            // A reciprocal product can overshoot even an exact endpoint.
+            visit(leaf, crate::math::min_f32(estimate, entry as f32), max)
         });
     }
 
@@ -2432,6 +2431,29 @@ mod tests {
                 tree.cast_ray(Ray3d { max_t: 0., ..ray }, filter, mode, |_, t, _| Some(t))
                     .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn refined_hit_preserves_rounded_tie_at_a_later_slab_entry() {
+        let filter = CollisionFilter::ALL;
+        let leaf = |x, leaf_id| Bvh4Leaf3d {
+            bounds: Aabb3::new(Vec3::new(x, -1., -1.), Vec3::new(2., 1., 1.)),
+            leaf_id,
+            tie_key: 0,
+            filter,
+        };
+        let tree = Bvh4Tree3d::build_sah(alloc::vec![leaf(0., 1), leaf(1., 0)]);
+        let ray = Ray3d {
+            origin: Vec3::ZERO,
+            dir: Vec3::X * 25.,
+            max_t: 1.,
+        };
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+            let hit = tree
+                .cast_ray(ray, filter, mode, |_, _, _| Some(1. / 25.))
+                .unwrap();
+            assert_eq!(hit.leaf_id, 0);
         }
     }
 

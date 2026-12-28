@@ -25,6 +25,13 @@ pub struct TriMesh3d {
     pub(crate) material_ids: Arc<[u16]>,
     pub(crate) original_count: usize,
 }
+pub(crate) fn reserved<T>(len: usize) -> Result<Vec<T>, PhysicsError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len)
+        .map_err(|_| PhysicsError::CapacityExceeded)?;
+    Ok(v)
+}
+
 // Use the shortest local edge to protect small features, with room for
 // coordinate roundoff on translated meshes. Never bridge 1% of an edge.
 fn weld_radii(points: [Vec3; 3]) -> [f64; 3] {
@@ -48,7 +55,7 @@ pub(crate) fn accumulate_weld_radii(radii: &mut [f64], ids: [u32; 3], points: [V
     }
 }
 
-pub(crate) fn coincident((a, ra): (Vec3, f64), (b, rb): (Vec3, f64)) -> bool {
+fn coincident((a, ra): (Vec3, f64), (b, rb): (Vec3, f64)) -> bool {
     let tol = min_f64(ra, rb);
     (wide(a) - wide(b)).length_squared() <= tol * tol
 }
@@ -62,7 +69,7 @@ pub(crate) struct WeldGeometry<'a> {
     pub ghosts: &'a [[Vec3; 3]],
 }
 impl WeldGeometry<'_> {
-    pub(crate) fn vertex_order(&self, order: &mut Vec<u32>) {
+    fn vertex_order(&self, order: &mut Vec<u32>) {
         let vertices = self.vertices;
         order.extend((0..vertices.len() as u32).filter(|&i| self.radii[i as usize].is_finite()));
         order.sort_unstable_by(|&a, &b| {
@@ -76,31 +83,77 @@ impl WeldGeometry<'_> {
         });
     }
 
-    // Match real coordinates before mapping to a fan. A short ghost edge can
-    // resolve two real vertices that welded together at their coarser scale.
-    pub(crate) fn ghost_owner(
+    // Match actual endpoints before mapping to fans. A closer isolated
+    // vertex must not steal a corner from an oppositely wound real edge.
+    fn ghost_owners(
         &self,
         order: &[u32],
         canon: &[u32],
-        corner: (Vec3, f64),
-    ) -> Option<u32> {
-        let (v, tol) = corner;
-        let x = f64::from(v.x);
-        let start = order.partition_point(|&i| x - f64::from(self.vertices[i as usize].x) > tol);
-        order[start..]
-            .iter()
-            .map(|&i| i as usize)
-            .take_while(|&i| f64::from(self.vertices[i].x) - x <= tol)
-            .filter(|&i| coincident(corner, (self.vertices[i], self.radii[i])))
-            .min_by_key(|&i| {
-                (wide(self.vertices[i]) - wide(v))
-                    .length_squared()
-                    .to_bits()
-            })
-            .map(|i| canon[i])
+        edges: &[(u32, u32, u32)],
+        points: [Vec3; 3],
+    ) -> [Option<u32>; 3] {
+        let radii = weld_radii(points);
+        let mut nearest = [None; 3];
+        let mut matches = [None; 3];
+        for k in 0..3 {
+            let prev = (k + 2) % 3;
+            let x = f64::from(points[k].x);
+            let start =
+                order.partition_point(|&i| x - f64::from(self.vertices[i as usize].x) > radii[k]);
+            for &u in &order[start..] {
+                let i = u as usize;
+                if f64::from(self.vertices[i].x) - x > radii[k] {
+                    break;
+                }
+                if !coincident((points[k], radii[k]), (self.vertices[i], self.radii[i])) {
+                    continue;
+                }
+                let error = (wide(self.vertices[i]) - wide(points[k])).length_squared();
+                let key = (error.to_bits(), u);
+                if nearest[k].is_none_or(|old| key < old) {
+                    nearest[k] = Some(key);
+                }
+                // Real u -> v reverses ghost prev -> k. Rank the endpoints
+                // together, breaking equal errors by original vertex index.
+                let first = edges.partition_point(|&(a, _, _)| a < u);
+                for &(a, v, _) in &edges[first..] {
+                    if a != u {
+                        break;
+                    }
+                    let j = v as usize;
+                    if canon[i] == canon[j]
+                        || !coincident(
+                            (points[prev], radii[prev]),
+                            (self.vertices[j], self.radii[j]),
+                        )
+                    {
+                        continue;
+                    }
+                    let total =
+                        error + (wide(self.vertices[j]) - wide(points[prev])).length_squared();
+                    let pair = (total.to_bits(), u, v, k);
+                    if matches[k].is_none_or(|old| pair < old) {
+                        matches[k] = Some(pair);
+                    }
+                }
+            }
+        }
+        // A corner belongs to one fan. Resolve competing edges in order of
+        // endpoint error, then fill isolated corners by distance alone.
+        matches.sort_unstable();
+        let mut owners = [None; 3];
+        for (_, u, v, k) in matches.into_iter().flatten() {
+            let prev = (k + 2) % 3;
+            let (a, b) = (canon[u as usize], canon[v as usize]);
+            if owners[k].is_none_or(|c| c == a) && owners[prev].is_none_or(|c| c == b) {
+                owners[k] = Some(a);
+                owners[prev] = Some(b);
+            }
+        }
+        core::array::from_fn(|k| owners[k].or_else(|| nearest[k].map(|(_, i)| canon[i as usize])))
     }
 
-    pub(crate) fn corner(&self, face: usize, k: usize) -> (Vec3, f64) {
+    fn corner(&self, face: usize, k: usize) -> (Vec3, f64) {
         if let Some(ids) = self.indices.get(face) {
             let i = ids[k] as usize;
             (self.vertices[i], self.radii[i])
@@ -109,9 +162,114 @@ impl WeldGeometry<'_> {
             (points[k], weld_radii(points)[k])
         }
     }
-    pub(crate) fn reversed(&self, i: usize, e: usize, j: usize, k: usize) -> bool {
+    fn reversed(&self, i: usize, e: usize, j: usize, k: usize) -> bool {
         coincident(self.corner(i, e), self.corner(j, (k + 1) % 3))
             && coincident(self.corner(i, (e + 1) % 3), self.corner(j, k))
+    }
+
+    // Cook and load use the same sorted edges, including missing neighbors.
+    pub(crate) fn bake(
+        &self,
+        normals: &[Vec3],
+        ghost_normals: Vec<Vec3>,
+    ) -> Result<(qbvh::VertexFans, Vec<[i8; 3]>), PhysicsError> {
+        let (vertices, radii, indices) = (self.vertices, self.radii, self.indices);
+        let mut order = reserved(vertices.len())?;
+        self.vertex_order(&mut order);
+        let mut canon = reserved(vertices.len())?;
+        canon.resize(vertices.len(), u32::MAX);
+        for i in 0..order.len() {
+            let vi = order[i] as usize;
+            if canon[vi] != u32::MAX {
+                continue;
+            }
+            let cid = order[i];
+            canon[vi] = cid;
+            let pi = wide(vertices[vi]);
+            let mut j = i + 1;
+            while j < order.len() {
+                let vj = order[j] as usize;
+                let pj = wide(vertices[vj]);
+                if pj.x - pi.x > radii[vi] {
+                    break;
+                }
+                if canon[vj] == u32::MAX
+                    && coincident((vertices[vi], radii[vi]), (vertices[vj], radii[vj]))
+                {
+                    canon[vj] = cid;
+                }
+                j += 1;
+            }
+        }
+        // The third field encodes the original face and corner. Sort by raw
+        // origin first only when a halo needs to look up incident edges.
+        let mut edges = reserved(3 * (indices.len() + self.ghosts.len()))?;
+        for (i, ids) in indices.iter().enumerate() {
+            for k in 0..3 {
+                edges.push((ids[k], ids[(k + 1) % 3], (3 * i + k) as u32));
+            }
+        }
+        let mut ghost_ids = reserved(self.ghosts.len())?;
+        if !self.ghosts.is_empty() {
+            edges.sort_unstable();
+            for &points in self.ghosts {
+                ghost_ids.push(self.ghost_owners(&order, &canon, &edges, points));
+            }
+        }
+        for (u, v, _) in &mut edges {
+            *u = canon[*u as usize];
+            *v = canon[*v as usize];
+        }
+        for (i, ids) in ghost_ids.iter().enumerate() {
+            for k in 0..3 {
+                if let (Some(u), Some(v)) = (ids[k], ids[(k + 1) % 3]) {
+                    edges.push((u, v, (3 * (indices.len() + i) + k) as u32));
+                }
+            }
+        }
+        edges.sort_unstable();
+        let mut adjacent = reserved(indices.len())?;
+        adjacent.resize(indices.len(), [u32::MAX; 3]);
+        let mut angles = reserved(indices.len())?;
+        angles.resize(indices.len(), [0; 3]);
+        for &(u, v, id) in &edges {
+            let (i, e) = (id as usize / 3, id as usize % 3);
+            if u == v || i >= indices.len() {
+                continue;
+            }
+            let first = edges.partition_point(|&(a, b, _)| (a, b) < (v, u));
+            let mut nearest = -2.;
+            for &(a, b, other) in &edges[first..] {
+                if (a, b) != (v, u) {
+                    break;
+                }
+                let (j, k) = (other as usize / 3, other as usize % 3);
+                if i == j || !self.reversed(i, e, j, k) {
+                    continue;
+                }
+                // Shallowest continuation wins. Sorted corner IDs put real
+                // faces before ghosts and break normal ties by input order.
+                let normal = if j < indices.len() {
+                    normals[j]
+                } else {
+                    ghost_normals[j - indices.len()]
+                };
+                let cos = clamp_f32(normals[i].dot(normal), -1., 1.);
+                if cos > nearest {
+                    nearest = cos;
+                    adjacent[i][e] = j as u32;
+                    let ids = indices[i];
+                    let dir = vertices[ids[(e + 1) % 3] as usize] - vertices[ids[e] as usize];
+                    angles[i][e] = dihedral(normals[i], normal, dir);
+                    if cos == 1. {
+                        break;
+                    }
+                }
+            }
+        }
+        drop(edges);
+        let fans = qbvh::VertexFans::build(indices, canon, &ghost_ids, adjacent, ghost_normals)?;
+        Ok((fans, angles))
     }
 }
 
@@ -186,116 +344,29 @@ impl TriMesh3d {
         if normals.iter().any(|n| !n.is_finite()) {
             return Err(PhysicsError::NonFinite);
         }
-        // Coordinate-keyed spatial vertex clustering welds UV/normal-split duplicate vertices
-        // for edge adjacency without mutating the caller's vertex or index buffers.
-        // Unreferenced vertices must not become weld representatives.
-        let weld_geometry = WeldGeometry {
+        let weld = WeldGeometry {
             vertices: &vertices,
             radii: &radii,
             indices: &indices,
             ghosts: &ghosts,
         };
-        let mut order = Vec::with_capacity(vertices.len());
-        weld_geometry.vertex_order(&mut order);
-        let mut canon = vec![u32::MAX; vertices.len()];
-        for i in 0..order.len() {
-            let vi = order[i] as usize;
-            if canon[vi] != u32::MAX {
-                continue;
+        let mut ghost_normals = reserved(ghosts.len())?;
+        for &points in &ghosts {
+            let normal = triangle_normal(points);
+            if normal == Vec3::ZERO {
+                return Err(PhysicsError::DegenerateShape);
             }
-            let cid = order[i];
-            canon[vi] = cid;
-            let pi = wide(vertices[vi]);
-            let mut j = i + 1;
-            while j < order.len() {
-                let vj = order[j] as usize;
-                let pj = wide(vertices[vj]);
-                if pj.x - pi.x > radii[vi] {
-                    break;
-                }
-                if canon[vj] == u32::MAX
-                    && coincident((vertices[vi], radii[vi]), (vertices[vj], radii[vj]))
-                {
-                    canon[vj] = cid;
-                }
-                j += 1;
-            }
+            ghost_normals.push(normal);
         }
-        let mut edges = Vec::with_capacity(indices.len() * 3);
-        for (tri, &ids) in indices.iter().enumerate() {
-            for e in 0..3 {
-                let (u, v) = (ids[e], ids[(e + 1) % 3]);
-                let (cu, cv) = (canon[u as usize], canon[v as usize]);
-                if cu != cv {
-                    edges.push(((cu.min(cv), cu.max(cv)), tri, e, cu < cv, u, v));
-                }
-            }
-        }
-        let mut edge_angles = vec![[0; 3]; indices.len()];
-        let mut halo = alloc::collections::BTreeMap::new();
-        let mut ghost_ids = Vec::with_capacity(ghosts.len());
-        if !ghosts.is_empty() {
-            for &points in &ghosts {
-                let normal = triangle_normal(points);
-                if normal == Vec3::ZERO {
-                    return Err(PhysicsError::DegenerateShape);
-                }
-                let j = normals.len();
-                normals.push(normal);
-                let tolerances = weld_radii(points);
-                let ids: [_; 3] = core::array::from_fn(|k| {
-                    weld_geometry.ghost_owner(&order, &canon, (points[k], tolerances[k]))
-                });
-                ghost_ids.push(ids);
-                for e in 0..3 {
-                    if let (Some(u), Some(v)) = (ids[(e + 1) % 3], ids[e]) {
-                        halo.entry((u, v)).or_insert_with(Vec::new).push((j, e));
-                    }
-                }
-            }
-        }
-        let mut adjacent = vec![[u32::MAX; 3]; indices.len()];
-        edges.sort_unstable();
-        for group in edges.chunk_by(|a, b| a.0 == b.0) {
-            for &(_, i, e, forward, u, v) in group {
-                let dir = vertices[v as usize] - vertices[u as usize];
-                // Only oppositely wound neighbors bound an exterior sector. At T-junctions
-                // prefer the shallowest continuation, so a branch cannot activate a flat seam.
-                let mut nearest = -2.0;
-                let local = group
-                    .iter()
-                    .filter_map(|&(_, j, k, other, _, _)| (forward != other).then_some((j, k)));
-                let neighbors = halo.get(&(canon[u as usize], canon[v as usize]));
-                for (j, k) in local.chain(neighbors.into_iter().flatten().copied()) {
-                    if !weld_geometry.reversed(i, e, j, k) {
-                        continue;
-                    }
-                    let cos = clamp_f32(normals[i].dot(normals[j]), -1.0, 1.0);
-                    if cos <= nearest {
-                        continue;
-                    }
-                    nearest = cos;
-                    adjacent[i][e] = j as u32;
-                    edge_angles[i][e] = dihedral(normals[i], normals[j], dir);
-                }
-            }
-        }
-
+        let (fans, edge_angles) = weld.bake(&normals, ghost_normals)?;
         let accel = Arc::new(qbvh::Accel::build(
             &mut leaves,
             &vertices,
             &indices,
             &normals,
             &edge_angles,
-            qbvh::VertexFans::build(
-                &indices,
-                canon,
-                &ghost_ids,
-                adjacent,
-                &normals[indices.len()..],
-            ),
+            fans,
         ));
-        normals.truncate(indices.len());
         Ok(Self {
             originals,
             ghosts,

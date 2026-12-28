@@ -1,11 +1,11 @@
 //! NODE starts with the exact root box, then 64-byte nodes.
 //! LEAF stores original count, packet count, padded compact IDs, canonical
 //! vertices, CSR offsets, adjacency, ghost normals and the CSR corner stream.
-use super::{decode, decode_vectors, point, push, read_vec, reserved, word};
+use super::{decode_vectors, point, push, read_vec, reserved, word};
 use crate::{
     TriMesh3d,
     trimesh::{
-        WeldGeometry, accumulate_weld_radii, coincident, dihedral,
+        WeldGeometry, accumulate_weld_radii,
         qbvh::{Accel, EMPTY, Geometry, LEAF, MAX_DEPTH, Node, Packet, VertexFans},
         triangle_normal,
     },
@@ -59,9 +59,6 @@ fn take<'a>(b: &mut &'a [u8], count: usize) -> Result<&'a [u8], PhysicsError> {
     *b = tail;
     Ok(data)
 }
-fn words(b: &mut &[u8], count: usize) -> Result<Vec<u32>, PhysicsError> {
-    decode(take(b, count)?.as_chunks::<4>().0.iter().map(|b| word(b)))
-}
 fn validate_normal(v: [Vec3; 3], n: Vec3) -> Result<(), PhysicsError> {
     if !n.is_finite() {
         return Err(NonFinite);
@@ -78,7 +75,7 @@ fn validate_normal(v: [Vec3; 3], n: Vec3) -> Result<(), PhysicsError> {
 fn fans(mut b: &[u8], g: &Geometry<'_>, ghosts: &[[Vec3; 3]]) -> Result<VertexFans, PhysicsError> {
     let n = g.indices.len();
     let v = g.vertices.len();
-    let canon = words(&mut b, v)?;
+    let header = take(&mut b, 2 * v + 1 + 3 * n)?;
     let mut radii = reserved(v)?;
     radii.resize(v, f64::INFINITY);
     for &ids in g.indices {
@@ -90,19 +87,6 @@ fn fans(mut b: &[u8], g: &Geometry<'_>, ghosts: &[[Vec3; 3]]) -> Result<VertexFa
         indices: g.indices,
         ghosts,
     };
-    let mut order = Vec::new();
-    if !ghosts.is_empty() {
-        order = reserved(v)?;
-        weld.vertex_order(&mut order);
-    }
-    let offsets = words(&mut b, v + 1)?;
-    let adjacent = decode(
-        take(&mut b, 3 * n)?
-            .as_chunks::<12>()
-            .0
-            .iter()
-            .map(|p| [word(p), word(&p[4..]), word(&p[8..])]),
-    )?;
     let ghost_normals = decode_vectors(
         take(&mut b, 3 * ghosts.len())?
             .as_chunks::<12>()
@@ -113,91 +97,26 @@ fn fans(mut b: &[u8], g: &Geometry<'_>, ghosts: &[[Vec3; 3]]) -> Result<VertexFa
     for (&face, &normal) in ghosts.iter().zip(&ghost_normals) {
         validate_normal(face, normal)?;
     }
-    let count = b.len() / 4;
-    if offsets[0] != 0
-        || offsets[v] as usize != count
-        || count < 3 * n
-        || count > 3 * (n + ghosts.len())
+    for (&ids, &normal) in g.indices.iter().zip(g.normals) {
+        validate_normal(ids.map(|id| g.vertices[id as usize]), normal)?;
+    }
+    // Reconstruct only the fan topology. Compare every serialized neighbor,
+    // including EMPTY, independently of its angle code. Preserve BLAS order.
+    let (fans, angles) = weld.bake(g.normals, ghost_normals)?;
+    let expected = fans
+        .canon
+        .iter()
+        .chain(&fans.offsets)
+        .chain(fans.adjacent.iter().flatten());
+    let stored = header.as_chunks::<4>().0.iter().chain(b.as_chunks::<4>().0);
+    if angles != g.angles
+        || !stored
+            .map(|w| word(w))
+            .eq(expected.chain(&fans.corners).copied())
     {
         return Err(BinaryMalformed);
     }
-    let corners = words(&mut b, count)?;
-    // Check CSR partition and unique incidence in a single pass. Ghost corners
-    // need not have a matching real vertex, so only real incidence is mandatory.
-    let mut owner = reserved(3 * (n + ghosts.len()))?;
-    owner.resize(3 * (n + ghosts.len()), EMPTY);
-    for (i, &cv) in canon.iter().enumerate() {
-        let c = cv as usize;
-        if (cv != EMPTY) != radii[i].is_finite()
-            || (cv != EMPTY
-                && (canon.get(c) != Some(&cv)
-                    || !radii[c].is_finite()
-                    || !coincident((g.vertices[i], radii[i]), (g.vertices[c], radii[c]))))
-        {
-            return Err(BinaryMalformed);
-        }
-        let range = offsets[i] as usize..offsets[i + 1] as usize;
-        let fan = corners.get(range).ok_or(BinaryMalformed)?;
-        if (!fan.is_empty() && cv as usize != i) || fan.windows(2).any(|p| p[0] >= p[1]) {
-            return Err(BinaryMalformed);
-        }
-        for &corner in fan {
-            let slot = owner.get_mut(corner as usize).ok_or(BinaryMalformed)?;
-            if *slot != EMPTY {
-                return Err(BinaryMalformed);
-            }
-            *slot = cv;
-        }
-    }
-    for (k, &stored) in owner[3 * n..].iter().enumerate() {
-        let corner = weld.corner(n + k / 3, k % 3);
-        if stored != weld.ghost_owner(&order, &canon, corner).unwrap_or(EMPTY) {
-            return Err(BinaryMalformed);
-        }
-    }
-    for (i, ids) in g.indices.iter().enumerate() {
-        let face = ids.map(|id| g.vertices[id as usize]);
-        validate_normal(face, g.normals[i])?;
-        for e in 0..3 {
-            let a = owner[3 * i + e];
-            let b = owner[3 * i + (e + 1) % 3];
-            if a == EMPTY || a != canon[ids[e] as usize] {
-                return Err(BinaryMalformed);
-            }
-            let j = adjacent[i][e];
-            let code = if j == EMPTY {
-                0
-            } else {
-                let j = j as usize;
-                if j >= n + ghosts.len()
-                    || j == i
-                    || !(0..3).any(|k| {
-                        owner[3 * j + k] == b
-                            && owner[3 * j + (k + 1) % 3] == a
-                            && weld.reversed(i, e, j, k)
-                    })
-                {
-                    return Err(BinaryMalformed);
-                }
-                let other = if j < n {
-                    g.normals[j]
-                } else {
-                    ghost_normals[j - n]
-                };
-                dihedral(g.normals[i], other, face[(e + 1) % 3] - face[e])
-            };
-            if code != g.angles[i][e] {
-                return Err(BinaryMalformed);
-            }
-        }
-    }
-    Ok(VertexFans {
-        canon,
-        offsets,
-        corners,
-        adjacent,
-        ghost_normals,
-    })
+    Ok(fans)
 }
 
 pub(super) fn restore(

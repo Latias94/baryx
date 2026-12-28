@@ -8,6 +8,43 @@ fn bits(h: QueryHit2d) -> ([u32; 5], u32, u32, u64) {
     )
 }
 #[test]
+fn rounded_down_polyline_hit_keeps_lower_index_tie() {
+    let vertices = [
+        V::new(1., -1.),
+        V::new(1., 1.),
+        V::new(0., -1.),
+        V::new(2., 1.),
+    ];
+    let line = PolylineBvh2d::try_new(&vertices, &[[0, 1], [2, 3]]).unwrap();
+    let ray = Ray2d {
+        origin: V::ZERO,
+        dir: V::X * 25.,
+        max_t: 1.,
+    };
+    for mode in MODES {
+        let hit = line.raycast(ray, mode).unwrap();
+        assert_eq!((hit.t, hit.item_index), (1. / 25., 0));
+        let mut collector = ClosestHitCollector2d {
+            hit: Some(QueryHit2d {
+                item_index: 1,
+                ..hit
+            }),
+        };
+        line.raycast_with_collector(ray, mode, &mut collector);
+        assert_eq!(collector.hit, Some(hit));
+        assert!(
+            line.raycast(
+                Ray2d {
+                    max_t: hit.t,
+                    ..ray
+                },
+                mode
+            )
+            .is_none()
+        );
+    }
+}
+#[test]
 fn large_world_quarter_meter_edges_and_interior_diagonal() {
     let o = V::new(50_000., -37_500.);
     let v = tile(0., 0., 0.25).map(|p| o + p);
