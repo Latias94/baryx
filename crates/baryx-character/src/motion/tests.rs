@@ -121,7 +121,7 @@ impl Scene<Vec2, Vec2> for SweepSample {
         Some(true)
     }
 
-    fn inverse_mass(&self, _: BodyId, _: Vec2, _: Vec2) -> Option<f32> {
+    fn inverse_mass(&mut self, _: BodyId, _: Vec2, _: Vec2) -> Option<f32> {
         Some(1.)
     }
 }

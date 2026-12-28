@@ -6,8 +6,8 @@ use crate::{
     state::*,
 };
 use baryx_3d::{
-    BodyPose3d, BodyType, BodyWrite3d, CommandBuffer3d, PhysicsError, Quat, QueryFilter3d,
-    QueryView3d, Shape3d, Vec3, WorldPos3,
+    ArticulationWrite3d, BodyPose3d, BodyType, BodyWrite3d, CommandBuffer3d, PhysicsError, Quat,
+    QueryFilter3d, QueryView3d, Shape3d, Vec3, WorldPos3,
 };
 use baryx_core::SensorMode;
 
@@ -403,22 +403,25 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
     ) -> Result {
         let proxy = self.prepare_proxy_sync(query, state.profile)?;
         self.scratch.commit_contacts(&mut self.active_contacts);
-        self.link_pushes.stage(
-            &mut self.scratch,
-            state.tuning(self.static_cfg).inverse_mass,
-        );
         for push in &self.scratch.pushes {
-            if push.body.generation & 1 == 0 {
-                self.link_pushes.weight = Some(*push);
-                continue;
+            if let Some(link) = link_id(query, push.body) {
+                commands.push_articulation(
+                    link,
+                    ArticulationWrite3d::ImpulseAtPoint {
+                        linear: push.impulse,
+                        angular: Vec3::ZERO,
+                        point: push.point,
+                    },
+                );
+            } else {
+                commands.push(
+                    push.body,
+                    BodyWrite3d::ImpulseAtPoint {
+                        impulse: push.impulse,
+                        point: push.point,
+                    },
+                );
             }
-            commands.push(
-                push.body,
-                BodyWrite3d::ImpulseAtPoint {
-                    impulse: push.impulse,
-                    point: push.point,
-                },
-            );
         }
         self.rotation = rotation;
         self.state = state;

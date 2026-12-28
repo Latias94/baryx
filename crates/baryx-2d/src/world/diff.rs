@@ -684,9 +684,15 @@ fn diff_world_2d_core(
         let (Some(sa), Some(sb)) = (sa, sb) else {
             continue;
         };
+        let rank_a = ranks_a
+            .get(live_ordinal as usize)
+            .copied()
+            .unwrap_or(live_ordinal + 1);
+        let rank_b = ranks_b
+            .get(live_ordinal as usize)
+            .copied()
+            .unwrap_or(live_ordinal + 1);
         live_ordinal += 1;
-        let rank_a = ranks_a.as_ref().map_or(live_ordinal, |r| r[i]);
-        let rank_b = ranks_b.as_ref().map_or(live_ordinal, |r| r[i]);
         if let Some(d) = diff_shape_record_2d(ida, sa, sb, rank_a, rank_b) {
             return Some(d);
         }

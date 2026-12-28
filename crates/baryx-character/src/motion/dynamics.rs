@@ -22,7 +22,7 @@ pub(super) struct KnockbackCandidate<V> {
 /// predictive planes, `dynamic_constraint_offset`, `last_blocker`, and mid-step sweeps.
 pub(super) fn eval_knockback_candidate<V: Vector, P: Position<V>, S: Scene<V, P>>(
     cfg: Tuning<V>,
-    scene: &S,
+    scene: &mut S,
     hit: Hit<V, P>,
     body_vel: V,
     char_world_vel: V,
@@ -80,7 +80,7 @@ pub(super) fn eval_knockback_candidate<V: Vector, P: Position<V>, S: Scene<V, P>
 /// or `v_approach < min_impact_speed`).
 pub(super) fn dynamic_constraint_offset<V: Vector, P: Position<V>, S: Scene<V, P>>(
     cfg: Tuning<V>,
-    scene: &S,
+    scene: &mut S,
     hit: Hit<V, P>,
     carry: V,
     wish: V,
@@ -139,12 +139,10 @@ pub(super) fn prepare_pushes<V: Vector, P: Position<V>>(
     gravity: V,
     state: Runtime<V, P>,
     previous_support: Option<CharacterContact<V, P>>,
-    scene: &impl Scene<V, P>,
+    scene: &mut impl Scene<V, P>,
     scratch: &mut Scratch<V, P>,
 ) {
     scratch.pushes.clear();
-    #[cfg(feature = "3d")]
-    scratch.deferred.clear();
 
     let budget = min_f64(cfg.max_strength as f64 * dt as f64, f32::MAX as f64) as f32;
     let gravity_len = gravity.length();
@@ -161,6 +159,9 @@ pub(super) fn prepare_pushes<V: Vector, P: Position<V>>(
         && support.can_receive_impulses
         && gravity_len > 0.
         && scene.body_type(support.body) == Some(BodyType::Dynamic)
+        && scene
+            .inverse_mass(support.body, support.position, -g_dir)
+            .is_some_and(|inv| inv > 0.)
     {
         // Only sleeping supports may omit a stationary load.
 
@@ -191,16 +192,20 @@ pub(super) fn prepare_pushes<V: Vector, P: Position<V>>(
     };
 
     scratch.push_candidates.clear();
-    scratch
-        .impacts
-        .sort_unstable_by_key(|impact| (impact.hit.contact.body.raw(), impact.order));
-    for impacts in scratch
-        .impacts
-        .chunk_by(|lhs, rhs| lhs.hit.contact.body == rhs.hit.contact.body)
-    {
+    scratch.impacts.sort_unstable_by_key(|impact| {
+        (scene.push_group_key(impact.hit.contact.body), impact.order)
+    });
+    let mut start = 0;
+    while start < scratch.impacts.len() {
+        let group_key = scene.push_group_key(scratch.impacts[start].hit.contact.body);
+        let mut end = start + 1;
+        while end < scratch.impacts.len()
+            && scene.push_group_key(scratch.impacts[end].hit.contact.body) == group_key
+        {
+            end += 1;
+        }
         let mut strongest: Option<(f32, Push<V, P>)> = None;
-        for impact in impacts {
-            let Impact { hit, velocity, .. } = *impact;
+        for &Impact { hit, velocity, .. } in &scratch.impacts[start..end] {
             let contact = hit.contact;
             if contact.peer.is_some() || contact.is_sensor || !contact.can_receive_impulses {
                 continue;
@@ -229,23 +234,6 @@ pub(super) fn prepare_pushes<V: Vector, P: Position<V>>(
                 0.
             };
             let closing_speed = (other - velocity).dot(normal) + pen_speed;
-            #[cfg(feature = "3d")]
-            if V::LINKS && contact.body.generation & 1 == 0 {
-                if closing_speed.is_finite() && closing_speed > 0. {
-                    if scratch.deferred.is_empty() {
-                        scratch.deferred.reserve(2 * cfg.sweeps as usize);
-                    }
-                    scratch.deferred.push(super::DeferredPush {
-                        body: contact.body,
-                        point: contact.position,
-                        normal,
-                        speed: closing_speed,
-                        order: impact.order,
-                        down: g_dir,
-                    });
-                }
-                continue;
-            }
             let Some(inverse_mass) = scene.inverse_mass(contact.body, contact.position, normal)
             else {
                 continue;
@@ -279,14 +267,11 @@ pub(super) fn prepare_pushes<V: Vector, P: Position<V>>(
         if let Some(candidate) = strongest {
             scratch.push_candidates.push(candidate);
         }
+        start = end;
     }
 
-    // Fair proportional budget distribution instead of BodyId-order starvation (P0-8).
+    // Fair proportional budget distribution across both rigid bodies and articulation links.
     let total: f32 = scratch.push_candidates.iter().map(|(m, _)| *m).sum();
-    #[cfg(feature = "3d")]
-    {
-        scratch.remaining_budget = max_f32(budget - total, 0.);
-    }
     let scale = if total > budget && total > 0. {
         budget / total
     } else {

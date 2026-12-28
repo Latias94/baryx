@@ -4,7 +4,7 @@ use super::*;
 pub(super) struct SensorTable {
     // Indexed by shape slot. Shared with rollback checkpoints until attachment.
     pub attached_at: Arc<Vec<u64>>,
-    pub rank_cache: RankCache,
+    pub rank_cache: baryx_core::binary::ShapeOrderCache,
     pub spare_order: Option<Arc<Vec<u64>>>,
     pub ids: Vec<ShapeId>,
     // v1 snapshots contain overlap events but omit transient non-bounce loads.
@@ -12,13 +12,6 @@ pub(super) struct SensorTable {
     pub prev: Vec<SensorEvent>,
     pub next: Vec<SensorEvent>,
     pub passes: Vec<(f32, SensorEvent)>,
-}
-// Derived scratch only. Restoring another timeline invalidates the epoch.
-#[derive(Default)]
-pub(super) struct RankCache {
-    pub epoch: Option<u64>,
-    pub order: Vec<(u64, usize)>,
-    pub ranks: Vec<u32>,
 }
 pub(super) fn key(e: &SensorEvent) -> (ShapeId, ShapeId) {
     (e.sensor_shape, e.visitor_shape)
@@ -143,28 +136,17 @@ impl<P: WorldPos3> State<P> {
         if cache.epoch == Some(self.ids.shape.epoch()) {
             return alloc::borrow::Cow::Borrowed(&cache.ranks);
         }
-        let mut scratch = RankCache::default();
+        let mut scratch = baryx_core::binary::ShapeOrderCache::default();
         self.fill_shape_order(&mut scratch);
         alloc::borrow::Cow::Owned(scratch.ranks)
     }
     // The legacy format already implies ascending live slot order, including holes.
-    fn fill_shape_order(&self, cache: &mut RankCache) {
-        cache.epoch = Some(self.ids.shape.epoch());
-        cache.ranks.clear();
-        cache.order.clear();
-        let live = || (0..self.shapes.len()).filter(|&i| !self.by_index(i as u32).id.is_null());
-        let epoch = |i: usize| self.sensors.attached_at[i];
-        if live().map(epoch).is_sorted() {
-            return;
-        }
-        cache
-            .order
-            .extend(live().enumerate().map(|(k, i)| (epoch(i), k)));
-        cache.order.sort_unstable();
-        cache.ranks.resize(cache.order.len(), 0);
-        for (i, &(_, slot)) in cache.order.iter().enumerate() {
-            cache.ranks[slot] = i as u32 + 1;
-        }
+    fn fill_shape_order(&self, cache: &mut baryx_core::binary::ShapeOrderCache) {
+        let attached_at = &self.sensors.attached_at;
+        let epochs = (0..self.shapes.len())
+            .filter(|&i| !self.by_index(i as u32).id.is_null())
+            .map(|i| attached_at[i]);
+        cache.fill(self.ids.shape.epoch(), epochs);
     }
 }
 impl<P: WorldPos3> World3dCore<P> {

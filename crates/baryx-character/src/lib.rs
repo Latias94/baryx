@@ -11,11 +11,8 @@
 //! `extended_update` (or `extended_update_with` for peer characters and
 //! [`CharacterContactListener`] hooks including `on_adjust_body_velocity` and
 //! `on_contact_solve`), apply the ordered command stream (`baryx_3d::CommandBuffer3d` in 3D,
-//! or `baryx_2d::CommandBuffer2d` in 2D), then step the world.
-//! For articulated 3D targets, call `apply_character_link_impulses_3d(&mut player, &mut world)?`
-//! after releasing the query view and before stepping. The rigid command buffer
-//! cannot address links. This separate call resolves their effective mass and
-//! applies the latest tick's contact and support impulses.
+//! covering both rigid bodies and articulated links, or `baryx_2d::CommandBuffer2d` in 2D),
+//! then step the world.
 //! Reuse the controller and buffers to retain sweep capacity with zero steady-state
 //! allocations. For deterministic replay, capture and restore the controller as a
 //! `baryx_core::RollbackParticipant` alongside the world. Compare `state_digest()`

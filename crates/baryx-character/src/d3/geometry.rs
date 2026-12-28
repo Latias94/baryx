@@ -363,6 +363,7 @@ pub(super) struct QueryScratch3d<P> {
     pub(super) hits: Vec<WorldShapeCastHit3d<P>>,
     pub(super) excluded: Vec<ShapeId>,
     pub(super) links: Vec<(baryx_3d::ArticulationLinkId, ShapeId, Transform3)>,
+    pub(super) articulation_response: baryx_3d::ArticulationResponseScratch,
     pub(super) padded_hulls: Vec<(Shape3d, f32, Shape3d)>,
     pub(super) saved_contacts: ActiveContacts<Vec3, P>,
 }
@@ -375,6 +376,7 @@ impl<P> Default for QueryScratch3d<P> {
             hits: Vec::new(),
             excluded: Vec::new(),
             links: Vec::new(),
+            articulation_response: baryx_3d::ArticulationResponseScratch::default(),
             padded_hulls: Vec::new(),
             saved_contacts: ActiveContacts::new(),
         }

@@ -28,7 +28,6 @@ impl<P: WorldPos3> Clone for CharacterVirtual3d<P> {
             profiles: self.profiles.clone(),
             query_scratch: QueryScratch3d::default(),
             scratch: Scratch::default(),
-            link_pushes: Default::default(),
         }
     }
 }
@@ -70,7 +69,6 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             profiles: vec![profile(settings.shape)?],
             query_scratch: QueryScratch3d::default(),
             scratch: Scratch::default(),
-            link_pushes: Default::default(),
         })
     }
 
@@ -164,7 +162,6 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         self.active_contacts
             .entries
             .extend_from_slice(&temp[..count]);
-        self.link_pushes.clear();
         self.state = state;
         self.rotation = rotation;
         Ok(())

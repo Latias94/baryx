@@ -1134,8 +1134,33 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
         self.query.is_body_awake(body)
     }
 
-    fn inverse_mass(&self, body: BodyId, point: P, direction: Vec3) -> Option<f32> {
+    fn inverse_mass(&mut self, body: BodyId, point: P, direction: Vec3) -> Option<f32> {
+        if let Some(link) = link_id(self.query, body) {
+            let unit = direction.normalize_or_zero();
+            if unit == Vec3::ZERO {
+                return None;
+            }
+            // Evaluate the directional response along `-unit`, matching the impulse applied
+            // to the link so unilateral joint stops blocking that push report zero mobility.
+            return self
+                .query
+                .articulation_link_impulse_response_with_scratch(
+                    link,
+                    point,
+                    -unit,
+                    &mut self.scratch.articulation_response,
+                )
+                .ok();
+        }
         self.query.inverse_mass_at_point(body, point, direction)
+    }
+
+    fn push_group_key(&self, body: BodyId) -> (u8, u64, u32) {
+        if let Some(link) = link_id(self.query, body) {
+            (1, link.articulation().raw(), link.link_index() as u32)
+        } else {
+            (0, body.raw(), 0)
+        }
     }
 
     fn step_motion_from_velocities(

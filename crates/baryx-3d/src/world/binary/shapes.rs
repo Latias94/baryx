@@ -460,21 +460,18 @@ pub(super) fn read_ref(
 pub(super) fn decode_shape_order<P: WorldPos3>(
     r: &mut BinaryReader<'_>,
     s: &mut State<P>,
-    mut first: Option<u32>,
+    first: Option<u32>,
 ) -> Res {
     let count = s.ids.shape.live_count();
-    let suffix = first.is_some() || r.remaining() != 0;
-    if suffix && r.remaining().checked_add(4 * usize::from(first.is_some())) != count.checked_mul(4)
-    {
-        return Err(PhysicsError::BinaryMalformed);
-    }
-    let mut seen = vec_reserve(if suffix { count } else { 0 })?;
-    if suffix {
-        seen.resize(count, false);
-    }
-    let mut live = 0;
-    let mut inverted = false;
-    let mut prev = 0;
+    let mut ranks = Vec::new();
+    let has_suffix = baryx_core::binary::decode_shape_order_suffix(
+        r,
+        count,
+        s.ids.shape.epoch(),
+        first,
+        &mut ranks,
+    )?;
+    let mut live = 0usize;
     for i in 0..s.shapes.len() {
         let id = s.by_index(i as u32).id;
         if id.is_null() {
@@ -483,27 +480,15 @@ pub(super) fn decode_shape_order<P: WorldPos3>(
         if id.index as usize != i {
             return Err(PhysicsError::BinaryMalformed);
         }
-        live += 1;
-        let rank = if suffix {
-            let rank = match first.take() {
-                Some(x) => x,
-                None => r.u32()?,
-            };
-            if rank == 0
-                || rank as usize > count
-                || ::core::mem::replace(&mut seen[rank as usize - 1], true)
-            {
-                return Err(PhysicsError::BinaryMalformed);
-            }
-            inverted |= rank < prev;
-            prev = rank;
-            rank
+        let rank = if has_suffix {
+            ranks[live]
         } else {
-            live
+            (live + 1) as u32
         };
+        live += 1;
         s.sensors.attach(id, u64::from(rank));
     }
-    if live as usize != count || u64::from(live) > s.ids.shape.epoch() || suffix != inverted {
+    if live != count || (live as u64) > s.ids.shape.epoch() {
         return Err(PhysicsError::BinaryMalformed);
     }
     Ok(())

@@ -236,6 +236,39 @@ pub(super) struct Trees<P> {
     late: Vec<(BodyId, BodyState3d, u32)>,
 }
 impl<P: WorldPos3> Trees<P> {
+    /// Pre-factors ABA impulse-response caches for all live non-quarantined trees
+    /// so read-only query views evaluate directional and spatial responses without
+    /// rebuilding per-tree mass factorizations.
+    pub(super) fn prepare_ab_caches(&mut self) -> Res {
+        for e in &mut self.entries {
+            if !e.quarantined {
+                e.tree.ensure_ab_cache()?;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn validate_write(
+        &self,
+        link: ArticulationLinkId,
+        op: &ArticulationWrite3d<P>,
+    ) -> Res {
+        let e = self.get(link.0)?;
+        e.tree.link_world_pose(link.1)?;
+        if let ArticulationWrite3d::ImpulseAtPoint {
+            linear,
+            angular,
+            point,
+        } = op
+        {
+            finite(
+                linear.is_finite()
+                    && angular.is_finite()
+                    && valid_pos(*point)
+                    && point.sub_to_f32(e.origin).is_finite(),
+            )?;
+        }
+        Ok(())
+    }
     // Validate the entire ordered stream, including cumulative effects on
     // multiple links of a tree, without touching live articulation state.
     pub(super) fn validate_impulses(
@@ -949,6 +982,26 @@ impl<P: WorldPos3> World3dCore<P> {
         e.tree
             .link_impulse_response(id.1, world_point.sub_to_f32(e.origin), unit_dir)
     }
+    /// Read-only directional inverse effective mass of an articulation link along `unit_dir` at `world_point`.
+    ///
+    /// Callable on a published [`QueryView3d`] without mutating the world. Uses the pre-factored
+    /// ABA cache prepared by [`Self::sync_queries`] and reuses caller-owned `scratch`.
+    pub fn articulation_link_impulse_response_with_scratch(
+        &self,
+        id: ArticulationLinkId,
+        world_point: P,
+        unit_dir: Vec3,
+        scratch: &mut crate::articulation::ArticulationResponseScratch,
+    ) -> Res<f32> {
+        finite(valid_pos(world_point))?;
+        let e = self.s.trees.get(id.0)?;
+        e.tree.link_impulse_response_with_scratch(
+            id.1,
+            world_point.sub_to_f32(e.origin),
+            unit_dir,
+            scratch,
+        )
+    }
     /// Rotational inverse effective inertia of an articulation link around `unit_axis`.
     pub fn articulation_link_angular_response(
         &mut self,
@@ -971,6 +1024,22 @@ impl<P: WorldPos3> World3dCore<P> {
         let e = self.s.trees.get_mut(id.0)?;
         e.tree
             .link_spatial_impulse_response(id.1, world_point.sub_to_f32(e.origin))
+    }
+    /// Read-only 6x6 symmetric positive-semidefinite inverse mass/inertia matrix at `world_point`
+    /// using caller-owned `scratch`.
+    pub fn articulation_link_spatial_response_with_scratch(
+        &self,
+        id: ArticulationLinkId,
+        world_point: P,
+        scratch: &mut crate::articulation::ArticulationResponseScratch,
+    ) -> Res<[[f64; 6]; 6]> {
+        finite(valid_pos(world_point))?;
+        let e = self.s.trees.get(id.0)?;
+        e.tree.link_spatial_impulse_response_with_scratch(
+            id.1,
+            world_point.sub_to_f32(e.origin),
+            scratch,
+        )
     }
     /// Paired same-tree directional inverse effective mass `(J_a - J_b) M⁻¹ (J_a - J_b)ᵀ` along `unit_dir`.
     pub fn articulation_paired_impulse_response(

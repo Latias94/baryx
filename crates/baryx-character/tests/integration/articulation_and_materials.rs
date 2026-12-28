@@ -131,13 +131,14 @@ fn door<P: WorldPos3>(mut world: World3dCore<P>, origin: P) {
             &mut commands,
         )
         .unwrap();
-        apply_character_link_impulses_3d(&mut p, &mut world).unwrap();
-        let once = world.articulation_link_velocity(id).unwrap();
-        apply_character_link_impulses_3d(&mut p, &mut world).unwrap();
-        assert_eq!(once, world.articulation_link_velocity(id).unwrap());
         world
             .apply_batch_ordered(core::slice::from_mut(&mut commands))
             .unwrap();
+        let once = world.articulation_link_velocity(id).unwrap();
+        world
+            .apply_batch_ordered(core::slice::from_mut(&mut commands))
+            .unwrap();
+        assert_eq!(once, world.articulation_link_velocity(id).unwrap());
         assert!(policy.seen && p.position().sub_to_f32(origin).x < -0.39);
         assert_eq!(
             world.articulation_link_velocity(id).unwrap().linear.x > 0.01,
@@ -180,15 +181,18 @@ fn bridge<P: WorldPos3>(mut world: World3dCore<P>, origin: P) {
     let mut ride = || {
         world.restore_snapshot(&snapshot).unwrap();
         p.restore_state(&state).unwrap();
+        let mut commands = CommandBuffer3d::default();
         for _ in 0..30 {
             p.update(
                 DT,
                 Vec3::ZERO,
                 &world.sync_queries().unwrap(),
-                &mut CommandBuffer3d::default(),
+                &mut commands,
             )
             .unwrap();
-            apply_character_link_impulses_3d(&mut p, &mut world).unwrap();
+            world
+                .apply_batch_ordered(core::slice::from_mut(&mut commands))
+                .unwrap();
             world.step(DT).unwrap();
             assert_eq!(p.ground_state(), GroundState::OnGround);
             assert!(
@@ -297,14 +301,17 @@ fn hinged_child_receives_torque_and_reports_witness_velocity() {
         world.attach_articulation_shape(child, panel).unwrap();
         let mut p = player(Vec3::Z - Vec3::X);
         p.set_relative_velocity(Vec3::X * 120.).unwrap();
+        let mut commands = CommandBuffer3d::default();
         p.update(
             DT,
             Vec3::ZERO,
             &world.sync_queries().unwrap(),
-            &mut CommandBuffer3d::default(),
+            &mut commands,
         )
         .unwrap();
-        apply_character_link_impulses_3d(&mut p, &mut world).unwrap();
+        world
+            .apply_batch_ordered(core::slice::from_mut(&mut commands))
+            .unwrap();
         let v = world.articulation_link_velocity(child).unwrap();
         assert!(v.angular.y > 0.01);
         p.refresh_contacts(&world.sync_queries().unwrap()).unwrap();
@@ -337,4 +344,84 @@ fn hinged_child_receives_torque_and_reports_witness_velocity() {
             assert_eq!(run(mode, workers), scalar);
         }
     }
+}
+
+#[test]
+fn rigid_and_articulated_pushes_share_command_buffer_budget_and_knockback() {
+    // 1. Fair proportional max_strength budget across a rigid box and an articulated door
+    //    pushed simultaneously in one unified CommandBuffer3d submission.
+    let mut world = World3d::new();
+    world.set_gravity(Vec3::ZERO).unwrap();
+    let rigid = world
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.42, 0.0, -0.35)))
+        .unwrap();
+    world
+        .attach_shape(rigid, block(Vec3::new(0.1, 1.0, 0.35)))
+        .unwrap();
+    let art = link(
+        &mut world,
+        Vec3::new(0.42, 0.0, 0.35),
+        block(Vec3::new(0.1, 1.0, 0.35)),
+    );
+    let mut settings = CharacterSettings3d::new(Shape3d::Sphere(Sphere3d::try_new(0.3).unwrap()));
+    settings.max_strength = 60.0; // budget = 1.0 N·s per tick (tight enough to scale both)
+    let mut p = CharacterVirtual3d::new(settings, Vec3::ZERO).unwrap();
+    p.set_relative_velocity(Vec3::X * 50.0).unwrap();
+    let mut commands = CommandBuffer3d::default();
+    p.update(
+        DT,
+        Vec3::ZERO,
+        &world.sync_queries().unwrap(),
+        &mut commands,
+    )
+    .unwrap();
+    world
+        .apply_batch_ordered(core::slice::from_mut(&mut commands))
+        .unwrap();
+    let rigid_vx = world.body_velocity(rigid).unwrap().0.x;
+    let art_vx = world.articulation_link_velocity(art).unwrap().linear.x;
+    assert!(
+        rigid_vx > 0.01 && art_vx > 0.01,
+        "rigid box ({rigid_vx}) and articulated link ({art_vx}) must both receive proportional shares of max_strength budget"
+    );
+
+    // 2. Dynamic knockback FROM a fast moving articulated link onto the character works
+    //    natively through read-only `articulation_link_impulse_response_with_scratch`.
+    let mut kb_world = World3d::new();
+    let striker = link(
+        &mut kb_world,
+        Vec3::new(0.55, 0.0, 0.0),
+        block(Vec3::splat(0.2)),
+    );
+    kb_world
+        .apply_articulation_link_impulse(
+            striker,
+            Vec3::new(0.55, 0.0, 0.0),
+            -Vec3::X * 150.0,
+            Vec3::ZERO,
+        )
+        .unwrap();
+    let mut kb_settings =
+        CharacterSettings3d::new(Shape3d::Sphere(Sphere3d::try_new(0.3).unwrap()));
+    kb_settings.knockback = KnockbackSettings {
+        enable_dynamic_knockback: true,
+        min_impact_speed: 1.0,
+        mass_ratio_scale: 1.0,
+        max_knockback_speed: 20.0,
+    };
+    let mut defender = CharacterVirtual3d::new(kb_settings, Vec3::ZERO).unwrap();
+    let mut kb_commands = CommandBuffer3d::default();
+    defender
+        .update(
+            DT,
+            Vec3::ZERO,
+            &kb_world.sync_queries().unwrap(),
+            &mut kb_commands,
+        )
+        .unwrap();
+    assert!(
+        defender.linear_velocity().x < -1.0,
+        "fast articulated limb should impart dynamic knockback velocity onto character, got {:?}",
+        defender.linear_velocity()
+    );
 }

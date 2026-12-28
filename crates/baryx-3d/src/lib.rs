@@ -147,8 +147,9 @@ pub use geom::{
 pub mod articulation;
 #[cfg(feature = "articulation")]
 pub use articulation::{
-    ArticulationJoint, ArticulationJointDynamics, ArticulationSoftLimit, ArticulationTree, Base,
-    Drive, IkResult3d, IkSettings3d, IkTarget3d, JointState, LinkBody, SpatialVec6,
+    ArticulationJoint, ArticulationJointDynamics, ArticulationResponseScratch,
+    ArticulationSoftLimit, ArticulationTree, Base, Drive, IkResult3d, IkSettings3d, IkTarget3d,
+    JointState, LinkBody, SpatialVec6,
 };
 pub use geom::{
     BackFaceMode, ConstraintPlane3d, CookedMeshBlob, FeatureId3d, FluidPlane3d, HeightField3d,
@@ -158,7 +159,8 @@ pub use geom::{
 };
 #[cfg(feature = "articulation")]
 pub use world::{
-    ArticulationId, ArticulationLinkId, QueryTarget3d, UnifiedRayHit3d, UnifiedShapeCastHit3d,
+    ArticulationId, ArticulationLinkId, ArticulationWrite3d, QueryTarget3d, UnifiedRayHit3d,
+    UnifiedShapeCastHit3d,
 };
 mod body;
 mod joint;

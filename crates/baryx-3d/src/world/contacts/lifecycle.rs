@@ -622,6 +622,8 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.broad.chunks_changed = false;
         self.broad.chunk_dirty_bounds.clear();
+        #[cfg(feature = "articulation")]
+        self.s.trees.prepare_ab_caches()?;
         self.dirty = false;
         self.epoch = self.epoch.wrapping_add(1);
         Ok(())

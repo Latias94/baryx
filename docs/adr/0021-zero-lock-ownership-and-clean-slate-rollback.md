@@ -61,6 +61,15 @@ Concurrent readers query that captured epoch lock-free while the writer advances
 Readers see new edits on the next publication. A borrowed `QueryView` still serves synchronous
 queries within a tick.
 
+- **Unified rigid and articulated command stream**: `World3dCore::sync_queries` pre-factors
+  Featherstone ABA impulse-response caches so read-only query views serve
+  `articulation_link_impulse_response_with_scratch` (`&self`, caller-owned
+  `ArticulationResponseScratch`, zero steady-state allocations). `CommandBuffer3d` carries both
+  `BodyWrite3d` and `ArticulationWrite3d` in exact `(tick, phase, producer, sequence)` order, so
+  `CharacterVirtual3d` submits rigid and articulation pushes through one unified command stream
+  without a second-class post-update host helper. Native `ArticulationLink` endpoints inside
+  `UserConstraint3d` remain a planned post-v0.6 milestone.
+
 ### Shared persistence and inspection
 
 - `baryx-foundation::binary::delta` owns the canonical `BARYXDLT` framing and quantization.

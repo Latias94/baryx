@@ -280,7 +280,12 @@ pub(crate) trait Scene<V: Vector, P: Position<V>>: SceneVelocity<V, P> {
     ) -> Result;
     fn body_type(&self, body: BodyId) -> Option<BodyType>;
     fn is_body_awake(&self, body: BodyId) -> Option<bool>;
-    fn inverse_mass(&self, body: BodyId, point: P, direction: V) -> Option<f32>;
+    fn inverse_mass(&mut self, body: BodyId, point: P, direction: V) -> Option<f32>;
+    /// Canonical grouping key for merging multiple collider hits on one push target
+    /// (rigid body or multi-shape articulation link) before selecting its strongest reaction.
+    fn push_group_key(&self, body: BodyId) -> (u8, u64, u32) {
+        (0, body.raw(), 0)
+    }
     fn step_motion_from_velocities(
         origin: P,
         linear: V,
@@ -331,24 +336,7 @@ pub(crate) struct Push<V, P> {
     pub(crate) impulse: V,
 }
 
-// Computing the response of an articulated link requires mutable ABA scratch.
-// Preserve the listener-approved approach speed until the host releases its view.
-#[cfg(feature = "3d")]
-#[derive(Clone, Copy)]
-pub(crate) struct DeferredPush<V, P> {
-    pub(crate) body: BodyId,
-    pub(crate) point: P,
-    pub(crate) normal: V,
-    pub(crate) speed: f32,
-    pub(crate) order: usize,
-    pub(crate) down: V,
-}
-
 pub(crate) struct Scratch<V: Vector, P> {
-    #[cfg(feature = "3d")]
-    pub(crate) deferred: Vec<DeferredPush<V, P>>,
-    #[cfg(feature = "3d")]
-    pub(crate) remaining_budget: f32,
     crushed: bool,
     hits: Vec<Hit<V, P>>,
     pub(crate) reduced: Vec<Hit<V, P>>,
@@ -411,10 +399,6 @@ impl<V: Vector, P> Default for Scratch<V, P> {
             impacts: Vec::new(),
             push_candidates: Vec::new(),
             temp_active: ActiveContacts::new(),
-            #[cfg(feature = "3d")]
-            deferred: Vec::new(),
-            #[cfg(feature = "3d")]
-            remaining_budget: 0.,
             pushes: Vec::new(),
         }
     }

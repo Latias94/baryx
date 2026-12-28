@@ -1040,7 +1040,12 @@ macro_rules! scene2d {
                 self.query.is_body_awake(body)
             }
 
-            fn inverse_mass(&self, body: BodyId, point: $point, direction: Vec2) -> Option<f32> {
+            fn inverse_mass(
+                &mut self,
+                body: BodyId,
+                point: $point,
+                direction: Vec2,
+            ) -> Option<f32> {
                 self.query.inverse_mass_at_point(body, point, direction)
             }
 

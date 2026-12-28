@@ -214,8 +214,7 @@ impl<P: WorldPos3> World3dCore<P> {
         self.s.contacts.reserve(pairs)?;
         self.s.pending.try_reserve(pairs)?;
         reserve(&mut self.events.contacts, pairs)?;
-        reserve(&mut self.s.sensors.rank_cache.order, shapes)?;
-        reserve(&mut self.s.sensors.rank_cache.ranks, shapes)?;
+        self.s.sensors.rank_cache.try_reserve(shapes)?;
         reserve(&mut self.s.sensors.ids, shapes)?;
         reserve(&mut self.s.sensors.prev, pairs)?;
         reserve(&mut self.s.sensors.next, pairs)?;

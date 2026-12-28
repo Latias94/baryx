@@ -204,12 +204,8 @@ pub(super) fn encode(world: &World2d, out: &mut Vec<u8>) -> Result<(), PhysicsEr
     }
     // Legacy frames imply ascending slot order. Only histories with a slot-recycling
     // order inversion emit canonical 1-based dense ranks for live shapes.
-    if let Some(ranks) = world.shape_order_ranks() {
-        for (s, rank) in world.shapes.iter().zip(ranks) {
-            if s.alive {
-                w.u32(rank)?;
-            }
-        }
+    for rank in world.shape_order_ranks() {
+        w.u32(rank)?;
     }
     Ok(())
 }
@@ -236,35 +232,16 @@ pub(super) fn decode(
         }
         world.shapes.push(shape);
     }
-    if r.remaining() != 0 {
-        let live_usize = live as usize;
-        let mut seen = Vec::new();
-        seen.try_reserve_exact(live_usize)
-            .map_err(|_| PhysicsError::CapacityExceeded)?;
-        seen.resize(live_usize, false);
-        let mut prev = 0u32;
-        let mut inverted = false;
-        for shape in &mut world.shapes {
-            if !shape.alive {
-                continue;
-            }
-            let rank = r.u32()?;
-            if rank == 0 || rank > live {
-                return Err(PhysicsError::BinaryMalformed);
-            }
-            let slot = &mut seen[(rank - 1) as usize];
-            if *slot {
-                return Err(PhysicsError::BinaryMalformed);
-            }
-            *slot = true;
-            if rank < prev {
-                inverted = true;
-            }
-            prev = rank;
+    let mut ranks = Vec::new();
+    if baryx_core::binary::decode_shape_order_suffix(
+        &mut r,
+        live as usize,
+        world.shape_ids.epoch(),
+        None,
+        &mut ranks,
+    )? {
+        for (shape, rank) in world.shapes.iter_mut().filter(|s| s.alive).zip(ranks) {
             shape.attached_at = u64::from(rank);
-        }
-        if !inverted || u64::from(live) > world.shape_ids.epoch() {
-            return Err(PhysicsError::BinaryMalformed);
         }
     }
     finish(&r)

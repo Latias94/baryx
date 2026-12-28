@@ -784,7 +784,6 @@ fn warmed_link_push_and_sparse_batch_do_not_allocate() {
     };
     use baryx_character::{
         CharacterPeerBatch3d, CharacterPushPeer3d, CharacterSettings3d, CharacterVirtual3d,
-        apply_character_link_impulses_3d,
     };
     let _guard = crate::MEASURE.lock().unwrap();
     let mut world = World3d::new();
@@ -834,7 +833,9 @@ fn warmed_link_push_and_sparse_batch_do_not_allocate() {
                 &mut commands,
             )
             .unwrap();
-        apply_character_link_impulses_3d(&mut players[0], &mut world).unwrap();
+        world
+            .apply_batch_ordered(core::slice::from_mut(&mut commands))
+            .unwrap();
         players[0].capture_state(&mut after);
         players[0].restore_state(&after).unwrap();
     });

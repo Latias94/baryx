@@ -1,14 +1,33 @@
 use super::*;
 
+/// Reusable caller-owned scratch for read-only articulation impulse-response queries.
+///
+/// Reuse across ticks to avoid steady-state heap allocations.
+#[derive(Clone, Default)]
+pub struct ArticulationResponseScratch {
+    work: Vec<Work>,
+    cache: Vec<CachedAbLink>,
+}
+
+impl core::fmt::Debug for ArticulationResponseScratch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ArticulationResponseScratch")
+            .field("links", &self.work.len())
+            .finish()
+    }
+}
+
 impl ArticulationTree {
     // Assemble J^T p first, independently of the mass factorization. The
     // same guarded projection drives both response queries and application.
-    pub(super) fn project_wrench(
-        &mut self,
+    fn project_wrench_into(
+        links: &[Link],
+        states: &[State],
         first: (usize, Vec3),
         second: Option<(usize, Vec3)>,
         linear: Vec3,
         angular: Vec3,
+        work: &mut [Work],
     ) -> Checked<()> {
         if second.is_some_and(|(i, _)| i == first.0) {
             return Err(INVALID);
@@ -16,7 +35,7 @@ impl ArticulationTree {
         let wide = |v: Vec3| DVec3::new(v.x as f64, v.y as f64, v.z as f64);
         let force = wide(vector(linear)?);
         let torque = wide(vector(angular)?);
-        for w in &mut self.work {
+        for w in work.iter_mut() {
             w.p = ZERO;
             w.passive_tau = ZERO;
         }
@@ -24,17 +43,17 @@ impl ArticulationTree {
             .into_iter()
             .filter_map(|(x, k)| x.map(|v| (v, k)))
         {
-            let frame = self.get(i)?.world;
+            let frame = states.get(i).ok_or(PhysicsError::InvalidHandle)?.world;
             let arm = wide(vector(p)?) - wide(frame.p);
             let rotation = DQuat::from_f32(frame.q).normalize_or_identity();
             let m = rotation.inv_rotate_vec3(torque + arm.cross(force)) * sign;
             let f = rotation.inv_rotate_vec3(force) * sign;
-            self.work[i].p = [m.x, m.y, m.z, f.x, f.y, f.z];
+            work[i].p = [m.x, m.y, m.z, f.x, f.y, f.z];
         }
-        for i in (0..self.links.len()).rev() {
-            let l = &self.links[i];
-            let s = self.states[i];
-            let p = self.work[i].p;
+        for i in (0..links.len()).rev() {
+            let l = &links[i];
+            let s = states[i];
+            let p = work[i].p;
             let mut tau = l.st.mul(p);
             // Bound rotation cancellation separately for torques and forces.
             for (r, x) in tau.iter_mut().enumerate().take(l.n) {
@@ -48,49 +67,36 @@ impl ArticulationTree {
                     *x = 0.;
                 }
             }
-            self.work[i].passive_tau = tau;
-            self.work[i].p = ZERO;
-            self.work[i].stops = locks(l.joint, s.joint);
+            work[i].passive_tau = tau;
+            work[i].p = ZERO;
+            work[i].stops = locks(l.joint, s.joint);
             if i > 0 {
-                add_scaled(&mut self.work[l.parent].p, s.x.transpose_mul(p), 1.);
+                add_scaled(&mut work[l.parent].p, s.x.transpose_mul(p), 1.);
             }
         }
         Ok(())
     }
-    pub(super) fn solve_impulse(&mut self) -> Checked<()> {
-        self.ensure_ab_cache()?;
-        Self::solve_rhs_cached(&self.links, &self.states, &self.ab_cache, &mut self.work)?;
-        for _ in 0..(self.links.len() * 2).min(32) {
-            let changed = self.work.iter_mut().enumerate().any(|(i, w)| {
-                w.update_stops(
-                    self.links[i].joint,
-                    self.states[i].joint,
-                    self.soft_limits[i].is_soft(),
-                )
-            });
-            if !changed {
-                return Ok(());
-            }
-            self.solve_with_stops()?;
-        }
-        for (i, (w, l)) in self.work.iter_mut().zip(self.links.iter()).enumerate() {
-            if !self.soft_limits[i].is_soft() {
-                for (stop, candidate) in w
-                    .stops
-                    .iter_mut()
-                    .zip(stop_normals(l.joint, self.states[i].joint))
-                {
-                    if candidate != Vec3::ZERO {
-                        *stop = candidate;
-                    }
-                }
-            }
-        }
-        self.solve_with_stops()
+
+    pub(super) fn project_wrench(
+        &mut self,
+        first: (usize, Vec3),
+        second: Option<(usize, Vec3)>,
+        linear: Vec3,
+        angular: Vec3,
+    ) -> Checked<()> {
+        Self::project_wrench_into(
+            &self.links,
+            &self.states,
+            first,
+            second,
+            linear,
+            angular,
+            &mut self.work,
+        )
     }
 
-    fn solve_with_stops(&mut self) -> Checked<()> {
-        for (w, l) in self.work.iter_mut().zip(self.links.iter()) {
+    fn solve_with_stops_at(links: &[Link], states: &[State], work: &mut [Work]) -> Checked<()> {
+        for (w, l) in work.iter_mut().zip(links.iter()) {
             *w = Work {
                 ia: l.inertia,
                 passive_gamma: l.armature as f64,
@@ -99,8 +105,53 @@ impl ArticulationTree {
                 ..Work::default()
             };
         }
-        self.solve()
+        Self::solve_at(links, states, work)
     }
+
+    fn solve_impulse_with(
+        links: &[Link],
+        states: &[State],
+        soft_limits: &[ArticulationSoftLimit],
+        ab_cache: &[CachedAbLink],
+        work: &mut [Work],
+    ) -> Checked<()> {
+        Self::solve_rhs_cached(links, states, ab_cache, work)?;
+        for _ in 0..(links.len() * 2).min(32) {
+            let changed = work.iter_mut().enumerate().any(|(i, w)| {
+                w.update_stops(links[i].joint, states[i].joint, soft_limits[i].is_soft())
+            });
+            if !changed {
+                return Ok(());
+            }
+            Self::solve_with_stops_at(links, states, work)?;
+        }
+        for (i, (w, l)) in work.iter_mut().zip(links.iter()).enumerate() {
+            if !soft_limits[i].is_soft() {
+                for (stop, candidate) in w
+                    .stops
+                    .iter_mut()
+                    .zip(stop_normals(l.joint, states[i].joint))
+                {
+                    if candidate != Vec3::ZERO {
+                        *stop = candidate;
+                    }
+                }
+            }
+        }
+        Self::solve_with_stops_at(links, states, work)
+    }
+
+    pub(super) fn solve_impulse(&mut self) -> Checked<()> {
+        self.ensure_ab_cache()?;
+        Self::solve_impulse_with(
+            &self.links,
+            &self.states,
+            &self.soft_limits,
+            &self.ab_cache,
+            &mut self.work,
+        )
+    }
+
     pub(super) fn response(
         &mut self,
         first: (usize, Vec3),
@@ -111,6 +162,46 @@ impl ArticulationTree {
         self.project_wrench(first, second, linear, angular)?;
         self.solve_impulse()?;
         let k = self
+            .work
+            .iter()
+            .fold(0., |sum, w| sum + dot(w.passive_tau, w.qdd));
+        finite(max_f64(k, 0.) as f32)
+    }
+
+    fn response_with_scratch(
+        &self,
+        first: (usize, Vec3),
+        second: Option<(usize, Vec3)>,
+        linear: Vec3,
+        angular: Vec3,
+        scratch: &mut ArticulationResponseScratch,
+    ) -> Checked<f32> {
+        let n = self.links.len();
+        scratch.work.resize(n, Work::default());
+        Self::project_wrench_into(
+            &self.links,
+            &self.states,
+            first,
+            second,
+            linear,
+            angular,
+            &mut scratch.work,
+        )?;
+        let ab_cache: &[CachedAbLink] = if self.ab_cache_valid {
+            &self.ab_cache
+        } else {
+            scratch.cache.resize(n, CachedAbLink::default());
+            Self::build_ab_cache_for(&self.links, &self.states, &mut scratch.cache)?;
+            &scratch.cache
+        };
+        Self::solve_impulse_with(
+            &self.links,
+            &self.states,
+            &self.soft_limits,
+            ab_cache,
+            &mut scratch.work,
+        )?;
+        let k = scratch
             .work
             .iter()
             .fold(0., |sum, w| sum + dot(w.passive_tau, w.qdd));
@@ -176,6 +267,23 @@ impl ArticulationTree {
             return Err(INVALID);
         }
         self.response((link, world_point), None, n, Vec3::ZERO)
+    }
+    /// Read-only directional inverse effective mass `nᵀ J M⁻¹ Jᵀ n` using caller-owned scratch.
+    ///
+    /// Uses the tree's pre-factored ABA cache when valid (for example after `World3dCore::sync_queries`)
+    /// and otherwise factors into `scratch` without mutating `self`. Respects active joint stops.
+    pub fn link_impulse_response_with_scratch(
+        &self,
+        link: usize,
+        world_point: Vec3,
+        unit_dir: Vec3,
+        scratch: &mut ArticulationResponseScratch,
+    ) -> Checked<f32> {
+        let n = vector(unit_dir)?;
+        if abs_f32(n.length_squared() - 1.) > 1e-5 {
+            return Err(INVALID);
+        }
+        self.response_with_scratch((link, world_point), None, n, Vec3::ZERO, scratch)
     }
     /// Applies a world point impulse and an additional pure angular impulse.
     /// Updates the base and every coupled joint rate without advancing time.
@@ -248,6 +356,16 @@ impl ArticulationTree {
     ) -> Checked<[[f64; 6]; 6]> {
         self.spatial_response((link, world_point), None)
     }
+    /// Read-only 6x6 symmetric positive-semidefinite inverse effective mass/inertia matrix
+    /// `J M⁻¹ Jᵀ` at `world_point` on `link` using caller-owned scratch.
+    pub fn link_spatial_impulse_response_with_scratch(
+        &self,
+        link: usize,
+        world_point: Vec3,
+        scratch: &mut ArticulationResponseScratch,
+    ) -> Checked<[[f64; 6]; 6]> {
+        self.spatial_response_with_scratch((link, world_point), None, scratch)
+    }
     /// Exact 6x6 paired inverse effective mass/inertia matrix `(J_a - J_b) M⁻¹ (J_a - J_b)ᵀ`
     /// between `link_a` at `p_a` and `link_b` at `p_b` in linear-first world coordinates.
     pub fn paired_spatial_impulse_response(
@@ -262,12 +380,14 @@ impl ArticulationTree {
     // The backward pass transforms each wrench column to the block diagonal
     // ABA basis. Accumulate its Gram matrix directly, without rounding a
     // world-space response or solving unrelated rows independently.
-    pub(super) fn spatial_response(
-        &mut self,
+    fn spatial_response_at(
+        links: &[Link],
+        states: &[State],
+        ab_cache: &[CachedAbLink],
+        work: &mut [Work],
         a: (usize, Vec3),
         b: Option<(usize, Vec3)>,
     ) -> Checked<[Six; 6]> {
-        self.ensure_ab_cache()?;
         let mut out = [ZERO; 6];
         for col in 0..6 {
             let (f, m) = if col < 3 {
@@ -275,9 +395,9 @@ impl ArticulationTree {
             } else {
                 (Vec3::ZERO, AXES[col - 3])
             };
-            self.project_wrench(a, b, f, m)?;
-            Self::solve_rhs_cached(&self.links, &self.states, &self.ab_cache, &mut self.work)?;
-            for (w, cache) in self.work.iter_mut().zip(&self.ab_cache) {
+            Self::project_wrench_into(links, states, a, b, f, m, work)?;
+            Self::solve_rhs_cached(links, states, ab_cache, work)?;
+            for (w, cache) in work.iter_mut().zip(ab_cache) {
                 w.ia.0[col] = w.u;
                 let x = cache.inv.mul(w.u);
                 for row in 0..=col {
@@ -287,5 +407,37 @@ impl ArticulationTree {
             }
         }
         Ok(out)
+    }
+    pub(super) fn spatial_response(
+        &mut self,
+        a: (usize, Vec3),
+        b: Option<(usize, Vec3)>,
+    ) -> Checked<[Six; 6]> {
+        self.ensure_ab_cache()?;
+        Self::spatial_response_at(
+            &self.links,
+            &self.states,
+            &self.ab_cache,
+            &mut self.work,
+            a,
+            b,
+        )
+    }
+    fn spatial_response_with_scratch(
+        &self,
+        a: (usize, Vec3),
+        b: Option<(usize, Vec3)>,
+        scratch: &mut ArticulationResponseScratch,
+    ) -> Checked<[Six; 6]> {
+        let n = self.links.len();
+        scratch.work.resize(n, Work::default());
+        let ab_cache: &[CachedAbLink] = if self.ab_cache_valid {
+            &self.ab_cache
+        } else {
+            scratch.cache.resize(n, CachedAbLink::default());
+            Self::build_ab_cache_for(&self.links, &self.states, &mut scratch.cache)?;
+            &scratch.cache
+        };
+        Self::spatial_response_at(&self.links, &self.states, ab_cache, &mut scratch.work, a, b)
     }
 }

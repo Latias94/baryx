@@ -558,20 +558,30 @@ impl Manager {
                 self.rebuild();
                 self.removed.clear();
             } else {
+                // Count existing leaves whose fat bounds moved before `edit_sparse`
+                // assigns leaf slots to newly inserted proxies. Pure insertion streams
+                // stay O(log N) incremental, while mixed topology + motion frames still
+                // charge the quality watchdog instead of starving under continuous churn.
+                let motion_edits = self
+                    .pending
+                    .iter()
+                    .filter(|&&id| {
+                        self.proxies[id.0 as usize].is_some_and(|p| p.leaf != usize::MAX)
+                    })
+                    .count();
                 self.edit_sparse();
-                if self.active.len() >= 32 {
-                    self.dirty_paths = self.dirty_paths.saturating_add(edits);
-                    if !sparse && self.dirty_paths >= self.active.len().div_ceil(2) {
+                if !sparse && motion_edits > 0 && self.active.len() >= 32 {
+                    self.dirty_paths = self.dirty_paths.saturating_add(motion_edits);
+                    if self.dirty_paths >= self.active.len().div_ceil(2) {
                         self.dirty_paths = 0;
                         let cost = tree_cost(&self.front);
-                        // Rebase after substantial growth. A topology edit alone
-                        // must not defer quality checks on a churning tree.
-                        if self.quality_cost == 0.
-                            || self.active.len() > self.quality_leaves + self.quality_leaves / 4
-                        {
-                            self.quality_cost = cost;
-                            self.quality_leaves = self.active.len();
-                        } else if cost > self.quality_cost * 4. {
+                        let baseline = if self.quality_leaves < 32 {
+                            0.
+                        } else {
+                            self.quality_cost
+                                * (self.active.len() as f64 / self.quality_leaves as f64)
+                        };
+                        if cost > baseline * 4. {
                             self.rebuild();
                         }
                     }
@@ -1008,21 +1018,69 @@ mod incremental_tests {
     #[test]
     fn topology_edits_charge_quality_budget() {
         let mut tree = Manager::default();
-        for i in 0..33 {
-            tree.insert_proxy(
-                Area::new(Vector::ZERO, Vector::ONE),
-                Vector::ZERO,
-                CollisionFilter::ALL,
-                i,
-                i.into(),
-            )
-            .unwrap();
-            if i == 31 {
-                tree.commit_updates(1.);
-            }
+        let mut ids = Vec::new();
+        for i in 0..32 {
+            let p = Vector::X * (i as f32 * 2.);
+            ids.push(
+                tree.insert_proxy(
+                    Area::new(p, p + Vector::ONE),
+                    Vector::ZERO,
+                    CollisionFilter::ALL,
+                    i,
+                    i.into(),
+                )
+                .unwrap(),
+            );
         }
         tree.commit_updates(1.);
+        assert_eq!(tree.rebuild_count(), 1);
+        assert_eq!(tree.dirty_paths, 0);
+
+        // Mixed topology + motion frame: inserting a new proxy alongside a moving existing
+        // proxy must still charge `dirty_paths` (never starved by `topology_dirty`).
+        tree.insert_proxy(
+            Area::new(Vector::ZERO, Vector::ONE),
+            Vector::ZERO,
+            CollisionFilter::ALL,
+            32,
+            32,
+        )
+        .unwrap();
+        let far = Vector::X * 500.;
+        assert!(
+            tree.try_update_proxy(ids[0], Area::new(far, far + Vector::ONE), Vector::ZERO)
+                .unwrap()
+        );
+        tree.commit_updates(1.);
         assert_eq!(tree.dirty_paths, 1);
+
+        // Continuing to spawn/remove 1 proxy per tick while scrambling existing proxies
+        // must still reach the quality threshold and trigger a full SAH rebalance.
+        for step in 0..32u32 {
+            let temp = tree
+                .insert_proxy(
+                    Area::new(Vector::ZERO, Vector::ONE),
+                    Vector::ZERO,
+                    CollisionFilter::ALL,
+                    100 + step,
+                    u64::from(100 + step),
+                )
+                .unwrap();
+            let sign = if step % 2 == 0 { 1. } else { -1. };
+            let target = Vector::X * (sign * (1000. + step as f32 * 50.));
+            tree.try_update_proxy(
+                ids[(step as usize) % ids.len()],
+                Area::new(target, target + Vector::ONE),
+                Vector::ZERO,
+            )
+            .unwrap();
+            tree.commit_updates(1.);
+            assert!(tree.remove_proxy(temp));
+        }
+        assert!(
+            tree.rebuild_count() > 1,
+            "mixed spawn/despawn + motion frames must still trigger SAH rebalance"
+        );
     }
     #[test]
     fn contained_update_rejects_invalid_bounds_without_mutation() {

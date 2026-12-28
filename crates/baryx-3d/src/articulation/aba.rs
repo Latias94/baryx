@@ -80,7 +80,7 @@ impl ArticulationTree {
         Ok(())
     }
 
-    pub(super) fn ensure_ab_cache(&mut self) -> Checked<()> {
+    pub(crate) fn ensure_ab_cache(&mut self) -> Checked<()> {
         if !self.ab_cache_valid {
             Self::build_ab_cache_for(&self.links, &self.states, &mut self.ab_cache)?;
             self.ab_cache_valid = true;

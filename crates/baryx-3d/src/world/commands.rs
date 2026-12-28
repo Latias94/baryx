@@ -34,6 +34,30 @@ pub enum BodyWrite3d<P = Vec3> {
     /// Explicitly activate the owning island.
     Wake,
 }
+/// A single ordered ECS update targeting a reduced-coordinate articulation link.
+#[cfg(feature = "articulation")]
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum ArticulationWrite3d<P = Vec3> {
+    /// Apply a world-space point impulse and an independent angular impulse to the link,
+    /// waking the owning articulation tree on success.
+    ImpulseAtPoint {
+        /// Linear impulse in world space.
+        linear: Vec3,
+        /// Pure angular impulse in world space.
+        angular: Vec3,
+        /// Application point in world space.
+        point: P,
+    },
+    /// Explicitly activate the owning articulation tree.
+    Wake,
+}
+#[derive(Clone, Debug)]
+enum CommandEntry3d<P> {
+    Body(BodyRef3d, BodyWrite3d<P>),
+    #[cfg(feature = "articulation")]
+    Articulation(ArticulationLinkId, ArticulationWrite3d<P>),
+}
 /// Body reference valid within one producer's command sequence.
 #[derive(Clone, Copy, Debug)]
 pub enum BodyRef3d {
@@ -52,7 +76,7 @@ impl From<BodyId> for BodyRef3d {
 pub struct CommandBuffer3d<P = Vec3> {
     key: (u64, u32, u64),
     creates: Vec<BodyDesc3d<P>>,
-    writes: Vec<(BodyRef3d, BodyWrite3d<P>)>,
+    writes: Vec<CommandEntry3d<P>>,
     resolved: Vec<BodyId>,
     staged: Vec<BodyId>,
 }
@@ -72,7 +96,12 @@ impl<P: WorldPos3> CommandBuffer3d<P> {
     }
     /// Append a pose, velocity or force update.
     pub fn push(&mut self, id: impl Into<BodyRef3d>, op: BodyWrite3d<P>) {
-        self.writes.push((id.into(), op));
+        self.writes.push(CommandEntry3d::Body(id.into(), op));
+    }
+    /// Append an ordered impulse or wake update targeting an articulation link.
+    #[cfg(feature = "articulation")]
+    pub fn push_articulation(&mut self, id: ArticulationLinkId, op: ArticulationWrite3d<P>) {
+        self.writes.push(CommandEntry3d::Articulation(id, op));
     }
     /// Read the resolved handle after a successful submission.
     pub fn resolve(&self, id: BodyRef3d) -> Option<BodyId> {
@@ -98,7 +127,10 @@ impl<P: WorldPos3> World3dCore<P> {
             plan.users.push(i / 512);
         }
         for buffer in buffers {
-            for (id, op) in &buffer.writes {
+            for entry in &buffer.writes {
+                let CommandEntry3d::Body(id, op) = entry else {
+                    continue;
+                };
                 let BodyRef3d::Live(id) = *id else { continue };
                 let slot = self.s.slot(id)?;
                 plan.wake(&self.s, slot)?;
@@ -183,7 +215,15 @@ impl<P: WorldPos3> World3dCore<P> {
                     .writes
                     .push(Some((sim, BodyState3d::default(), bits)));
             }
-            for (id, op) in &b.writes {
+            for entry in &b.writes {
+                let (id, op) = match entry {
+                    CommandEntry3d::Body(id, op) => (id, op),
+                    #[cfg(feature = "articulation")]
+                    CommandEntry3d::Articulation(link, op) => {
+                        self.s.trees.validate_write(*link, op)?;
+                        continue;
+                    }
+                };
                 let (ty, k, live_id) = match *id {
                     BodyRef3d::Live(i) => {
                         let s = self.s.editable(i)?;
@@ -299,7 +339,26 @@ impl<P: WorldPos3> World3dCore<P> {
                 for &d in &b.creates {
                     b.staged.push(world.create_body(d)?);
                 }
-                for (id, op) in &b.writes {
+                for entry in &b.writes {
+                    let (id, op) = match entry {
+                        CommandEntry3d::Body(id, op) => (id, op),
+                        #[cfg(feature = "articulation")]
+                        CommandEntry3d::Articulation(link, op) => {
+                            match op {
+                                ArticulationWrite3d::ImpulseAtPoint {
+                                    linear,
+                                    angular,
+                                    point,
+                                } => world.apply_articulation_link_impulse(
+                                    *link, *point, *linear, *angular,
+                                )?,
+                                ArticulationWrite3d::Wake => {
+                                    world.wake_articulation(link.articulation())?;
+                                }
+                            }
+                            continue;
+                        }
+                    };
                     let id = match *id {
                         BodyRef3d::Live(id) => id,
                         BodyRef3d::Deferred(i) => *b.staged.get(i).ok_or(BAD)?,

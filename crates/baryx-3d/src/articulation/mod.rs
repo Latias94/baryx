@@ -20,6 +20,7 @@ mod tests;
 mod types;
 
 use ArticulationJoint::*;
+pub use impulse::ArticulationResponseScratch;
 use kinematics::*;
 use kinematics::{exp, log};
 pub(crate) use kinematics::{init_soft_twist_branch, verify_soft_twist_branch_matches};
