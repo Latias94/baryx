@@ -69,6 +69,8 @@ impl QueryFilter2d {
         Ok(self)
     }
     pub(super) fn accepts(&self, w: &World2d, index: u32, s: &ShapeRecord2d) -> bool {
+        #[cfg(all(test, feature = "std", feature = "f64-world"))]
+        super::tests::FILTER_VISITS.with(|v| v.set(v.get() + 1));
         self.body_types & !7 == 0
             && !w.bodies[s.body_id.index as usize].disabled
             && self.exclude_body != Some(s.body_id)
@@ -642,7 +644,7 @@ impl InlinePatches {
 }
 
 #[inline]
-fn aabb_support_dot(aabb: Aabb2, n: Vec2) -> f32 {
+pub(super) fn aabb_support_dot(aabb: Aabb2, n: Vec2) -> f32 {
     let x = if n.x >= 0.0 { aabb.max.x } else { aabb.min.x };
     let y = if n.y >= 0.0 { aabb.max.y } else { aabb.min.y };
     x * n.x + y * n.y

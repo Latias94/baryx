@@ -88,12 +88,13 @@ impl World2d {
         self.body_slots.try_resize_default(len)?;
         self.body_user_data.try_resize_default(len)?;
         let (index, generation) = self.body_ids.try_alloc()?;
-        let idx = index as usize;
-        if self.bodies.len() <= idx {
-            self.removals.invalidate();
-            self.bodies.resize(idx + 1, BodyData2d::default());
-        }
+        let id = BodyId::from_raw(index, generation);
+        let (body, flags) = Self::prepare_body(desc, rot);
+        self.insert_prepared_body(id, desc, body, flags);
+        Ok(id)
+    }
 
+    pub(super) fn prepare_body(desc: BodyDesc2d, rot: Rot2) -> (BodyData2d, u32) {
         let mut flags = 0u32;
         if desc.enable_sleep {
             flags |= body_flags::ENABLE_SLEEP;
@@ -107,23 +108,12 @@ impl World2d {
             flags |= body_flags::IS_BULLET;
         }
 
-        if let Some(slot) = self.body_slots.get_mut_pooled(idx, &mut self.slot_pool) {
-            *slot = BodySlot::default();
-            slot.set_body_type(desc.body_type);
-            slot.set_flags(flags);
-            slot.set_locked_axes(baryx_core::solver_sets::LockedAxes3d(linear_locks.0));
-            slot.set_alive(true);
-        }
-        if let Some(data) = self.body_user_data.get_mut(idx) {
-            *data = desc.user_data;
-        }
-
         let tf = Transform2 {
             p: desc.position,
             q: rot,
         };
         let is_dyn = desc.body_type == BodyType::Dynamic;
-        self.bodies[idx] = BodyData2d {
+        let body = BodyData2d {
             transform: tf,
             prev_transform: tf,
             lin_vel: if desc.body_type == BodyType::Static {
@@ -149,6 +139,38 @@ impl World2d {
             ..BodyData2d::default()
         };
 
+        (body, flags)
+    }
+
+    pub(super) fn insert_prepared_body(
+        &mut self,
+        id: BodyId,
+        desc: BodyDesc2d,
+        body: BodyData2d,
+        flags: u32,
+    ) {
+        let index = id.index;
+        let idx = index as usize;
+        if self.bodies.len() <= idx {
+            self.removals.invalidate();
+            self.bodies.resize(idx + 1, BodyData2d::default());
+        }
+
+        if let Some(slot) = self.body_slots.get_mut_pooled(idx, &mut self.slot_pool) {
+            *slot = BodySlot::default();
+            slot.set_body_type(desc.body_type);
+            slot.set_flags(flags);
+            slot.set_locked_axes(baryx_core::solver_sets::LockedAxes3d(body.linear_locks.0));
+            slot.set_alive(true);
+        }
+        if let Some(data) = self.body_user_data.get_mut(idx) {
+            *data = desc.user_data;
+        }
+
+        self.bodies[idx] = body;
+        if body.disabled {
+            return;
+        }
         if desc.start_asleep {
             let b = &mut self.bodies[idx];
             b.awake = false;
@@ -164,7 +186,6 @@ impl World2d {
             }
             self.push_active(idx);
         }
-        Ok(BodyId::from_raw(index, generation))
     }
 
     /// Destroys a body together with its attached shapes and connected joints.

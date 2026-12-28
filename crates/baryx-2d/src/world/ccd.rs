@@ -451,12 +451,23 @@ impl World2d {
                     last: None,
                 };
                 let sweep = path.fixture(leaf.leaf_id, shape, body);
-                for tree in [&self.sleeping_bvh, &self.static_bvh] {
-                    tree.committed().query_aabb_with(
+                for (tree, kinematic_only) in [
+                    (self.sleeping_bvh.committed(), false),
+                    (self.static_bvh.committed(), false),
+                    (&self.sweep_bvh, true),
+                ] {
+                    tree.query_aabb_with(
                         leaf.bounds,
                         shape.filter,
                         self.config.simd_mode,
                         |other| {
+                            // Awake dynamics already sweep the relative motion below.
+                            if kinematic_only
+                                && self.body_type(self.shapes[other as usize].body_id)
+                                    != Some(BodyType::Kinematic)
+                            {
+                                return;
+                            }
                             if let Some(hit) = self.sensor_sweep_hit(i, sweep, other, filter) {
                                 sensor_hits.push(hit);
                             }
@@ -542,80 +553,62 @@ impl World2d {
             {
                 self.sweep_blocked[j] = true;
                 self.final_solid_time[j] = min_f32(self.final_solid_time[j], t);
-                let enc = self.solver_scratch.body_to_encoded[j];
-                if is_dynamic_state(enc) {
-                    if !hit.frozen_target {
-                        let other = target.delta_pos;
-                        clamp_pose(&mut target, t);
-                        // At a continuing contact only the closing component is
-                        // constrained. Keep the shared and tangential translation.
-                        let a = &self.shapes[hit.trigger.index as usize].shape;
-                        let b = &self.shapes[hit.surface.index as usize].shape;
-                        let n = hit.hit.contact_normal;
-                        let budget = penetration_budget(a, b, self.config.linear_slop);
-                        if n.dot(st.delta_pos - target.delta_pos).abs() <= budget
-                            && hit.hit.status != ShapeCastStatus2d::IterationCap
-                        {
-                            let (ma, mb) = (self.bodies[i].mobility(), self.bodies[j].mobility());
-                            let mass = self.bodies[i].inverse_mass_along(n)
-                                + self.bodies[j].inverse_mass_along(n);
-                            let shift = if mass > 0. {
-                                n * (max_f32(0., n.dot(other - free)) * (1. - t) / mass)
-                            } else {
-                                Vec2::ZERO
-                            };
-                            // Recast the retained translation before publishing it.
-                            let opt = SweepOptions {
-                                filter,
-                                hooks,
-                                bullet: false,
-                                fast_static: false,
-                                angular_travel: 0.,
-                            };
-                            self.follow_support(
-                                i,
-                                &mut st,
-                                hit,
-                                free + crate::body::response(shift, ma),
-                                &opt,
-                            )?;
-                            // The other half of a grazing pair also retained translation.
-                            // Reverse the support identity so its own path is validated.
-                            let mut reverse = hit;
-                            core::mem::swap(&mut reverse.trigger, &mut reverse.surface);
-                            reverse.hit.contact_normal = -reverse.hit.contact_normal;
-                            self.follow_support(
-                                j,
-                                &mut target,
-                                reverse,
-                                other - crate::body::response(shift, mb),
-                                &opt,
-                            )?;
-                        }
-                    }
-                    self.solver_scratch.awake_states[decode_state_index(enc)] = target;
-                } else {
-                    // No prior trajectory. Publish and validate the new velocity
-                    // through the same writeback path as the original awake set.
-                    self.wake_body_internal(j);
-                    let scratch = &mut self.solver_scratch;
-                    scratch.body_to_encoded[j] =
-                        encode_dynamic_state(scratch.awake_states.len() as u32);
-                    scratch.dynamic_awake_bodies.push(j as u32);
-                    scratch.awake_states.push(target);
-                    if !scratch.awake_travel.is_empty() {
-                        scratch.awake_travel.push(0.);
+                let parked = !is_dynamic_state(self.solver_scratch.body_to_encoded[j]);
+                let target_slot = self.ensure_sweep_body(j);
+                if parked && hit.hit.status != ShapeCastStatus2d::IterationCap {
+                    // Keep only the tangential slide past a previously stationary
+                    // obstacle. Recast it against the rest of the newly awake island.
+                    let n = hit.hit.contact_normal;
+                    let remaining = free - st.delta_pos;
+                    let slide = free - n * remaining.dot(n);
+                    self.follow_support(i, &mut st, hit, slide, filter, hooks)?;
+                } else if !parked && !hit.frozen_target {
+                    let other = target.delta_pos;
+                    clamp_pose(&mut target, t);
+                    // At a continuing contact only the closing component is
+                    // constrained. Keep the shared and tangential translation.
+                    let a = &self.shapes[hit.trigger.index as usize].shape;
+                    let b = &self.shapes[hit.surface.index as usize].shape;
+                    let n = hit.hit.contact_normal;
+                    let budget = penetration_budget(a, b, self.config.linear_slop);
+                    if n.dot(st.delta_pos - target.delta_pos).abs() <= budget
+                        && hit.hit.status != ShapeCastStatus2d::IterationCap
+                    {
+                        let (ma, mb) = (self.bodies[i].mobility(), self.bodies[j].mobility());
+                        let mass = self.bodies[i].inverse_mass_along(n)
+                            + self.bodies[j].inverse_mass_along(n);
+                        let shift = if mass > 0. {
+                            n * (max_f32(0., n.dot(other - free)) * (1. - t) / mass)
+                        } else {
+                            Vec2::ZERO
+                        };
+                        // Recast the retained translation before publishing it.
+                        self.follow_support(
+                            i,
+                            &mut st,
+                            hit,
+                            free + crate::body::response(shift, ma),
+                            filter,
+                            hooks,
+                        )?;
+                        // The other half of a grazing pair also retained translation.
+                        // Reverse the support identity so its own path is validated.
+                        let mut reverse = hit;
+                        core::mem::swap(&mut reverse.trigger, &mut reverse.surface);
+                        reverse.hit.contact_normal = -reverse.hit.contact_normal;
+                        self.follow_support(
+                            j,
+                            &mut target,
+                            reverse,
+                            other - crate::body::response(shift, mb),
+                            filter,
+                            hooks,
+                        )?;
                     }
                 }
+                self.solver_scratch.awake_states[target_slot] = target;
             } else {
-                let opt = SweepOptions {
-                    filter,
-                    hooks,
-                    bullet: false,
-                    fast_static: false,
-                    angular_travel: 0.,
-                };
-                self.follow_support(i, &mut st, hit, free, &opt)?;
+                self.follow_support(i, &mut st, hit, free, filter, hooks)?;
             }
             self.solver_scratch.awake_states[slot] = st;
             if bullets > 0 && t < 1. && self.config.enable_dynamic_ccd {
@@ -1099,6 +1092,7 @@ impl World2d {
                 path.delta,
                 opt.angular_travel,
             );
+            let sweep_sensors = sensor_hits.is_some();
             let mut query = |other| {
                 let candidate = &self.shapes[other as usize];
                 let i = candidate.body_id.index as usize;
@@ -1131,12 +1125,30 @@ impl World2d {
                     &mut query,
                 );
             }
-            if opt.bullet && self.config.enable_dynamic_ccd {
+            if (opt.bullet && self.config.enable_dynamic_ccd) || (opt.fast_static && sweep_sensors)
+            {
                 self.sleeping_bvh.committed().query_aabb_with(
                     swept,
                     moving.filter,
                     self.config.simd_mode,
                     &mut query,
+                );
+            }
+            // The sweep tree predates CCD wakes. Their zero-travel leaves now
+            // live in the awake tree but have no discrete island index.
+            if path.last.is_some() && opt.bullet && self.config.enable_dynamic_ccd {
+                self.awake_bvh.committed().query_aabb_with(
+                    swept,
+                    moving.filter,
+                    self.config.simd_mode,
+                    |other| {
+                        let i = self.shapes[other as usize].body_id.index as usize;
+                        if self.dense[i] == u32::MAX
+                            && is_dynamic_state(self.solver_scratch.body_to_encoded[i])
+                        {
+                            query(other);
+                        }
+                    },
                 );
             }
             self.sweep_bvh
@@ -1186,7 +1198,7 @@ impl World2d {
             return None;
         }
         let (sensor_idx, visitor_idx, sensor_shape, visitor_shape, sensor_body, visitor_body) =
-            if moving.is_sensor && (!target.is_sensor || sweep.id == key.shape_a) {
+            if self.sensor_is_b(key) == (sweep.id == key.shape_b) {
                 let (sm, st) = if sweep.id == key.shape_a {
                     (sid_a, sid_b)
                 } else {
@@ -1214,6 +1226,26 @@ impl World2d {
         })
     }
 
+    // Wake publishes the entire circular sleep list into the awake tree.
+    // Append the same suffix to the solver so finalization consumes each wake once.
+    fn ensure_sweep_body(&mut self, index: usize) -> usize {
+        if !is_dynamic_state(self.solver_scratch.body_to_encoded[index]) {
+            let start = self.active.len();
+            self.wake_body_internal(index);
+            let scratch = &mut self.solver_scratch;
+            for &i in &self.active[start..] {
+                scratch.body_to_encoded[i] =
+                    encode_dynamic_state(scratch.awake_states.len() as u32);
+                scratch.dynamic_awake_bodies.push(i as u32);
+                scratch.awake_states.push(BodyState2d::default());
+                if !scratch.awake_travel.is_empty() {
+                    scratch.awake_travel.push(0.);
+                }
+            }
+        }
+        decode_state_index(self.solver_scratch.body_to_encoded[index])
+    }
+
     // A moving support may carry us into another obstacle. Sweep that
     // displacement too, stopping conservatively on an opposing plane.
     fn follow_support(
@@ -1222,8 +1254,19 @@ impl World2d {
         st: &mut BodyState2d,
         mut impact: Impact,
         free: Vec2,
-        opt: &SweepOptions<'_>,
+        filter: &dyn PureParallelContactFilter,
+        hooks: Option<&dyn PhysicsHooks2d>,
     ) -> Result<(), PhysicsError> {
+        let opt = &SweepOptions {
+            filter,
+            hooks,
+            bullet: self
+                .body_slots
+                .get(i)
+                .is_some_and(|slot| slot.flags() & body_flags::IS_BULLET != 0),
+            fast_static: false,
+            angular_travel: 0.,
+        };
         let mut elapsed = impact.hit.fraction;
         for _ in 1..4 {
             let n = impact.hit.contact_normal;
@@ -1287,6 +1330,19 @@ impl World2d {
             ) {
                 self.record_ccd_contact(impact, impulse, approach);
             }
+            if self
+                .body_slots
+                .get(j)
+                .is_some_and(|s| s.body_type() == BodyType::Dynamic)
+            {
+                let slot = self.ensure_sweep_body(j);
+                if !impact.frozen_target {
+                    clamp_pose(&mut target, elapsed);
+                }
+                self.solver_scratch.awake_states[slot] = target;
+                self.sweep_blocked[j] = true;
+                self.final_solid_time[j] = min_f32(self.final_solid_time[j], elapsed);
+            }
             if delta.dot(impact.hit.contact_normal) < 0. {
                 break;
             }
@@ -1329,6 +1385,7 @@ impl World2d {
         // Only one direction owns a pair of awake bullets. A parked or
         // already clamped target does not initiate a sweep of its own.
         if opt.bullet
+            && last.is_none()
             && !frozen_target
             && slot.flags() & body_flags::IS_BULLET != 0
             && is_dynamic_state(self.solver_scratch.body_to_encoded[ti])
@@ -1494,6 +1551,7 @@ impl World2d {
                 return None;
             }
         }
+        let mut switched_corner = false;
         let mut support_arm = rt;
         if rear {
             if t == 0. && (rel + spin(r, angle) - spin(rt, other_angle)).dot(n) >= 0. {
@@ -1539,7 +1597,6 @@ impl World2d {
             // If a witness is stationary or lifting while rotation swings a different
             // corner into a static surface, advance to the switching corner's impact
             // fraction and transfer the impulse lever arm to that plunging corner.
-            let mut switched_corner = false;
             if let Some(sup) = plane_query
                 && angle != 0.
                 && allow > t
@@ -1566,6 +1623,7 @@ impl World2d {
         // The cast returns one witness, often the first corner of a flat
         // face. Rebuild the patch at TOI in the query COM frame.
         if !rear
+            && !switched_corner
             && !matches!(moving.shape.primitive(), Shape2d::Circle(_))
             && !matches!(shape.primitive(), Shape2d::Circle(_))
         {
@@ -1807,5 +1865,51 @@ impl Impact {
             return Some((impulse, -vn));
         }
         None
+    }
+}
+#[test]
+fn switching_corner_preserves_plunging_arm() {
+    let mut w = World2d::try_with_config(Vec2::ZERO, Default::default()).unwrap();
+    let mut add = |d, x, y| {
+        let b = w.create_body(d).unwrap();
+        w.attach_shape(
+            b,
+            ShapeDesc2d::new(Shape2d::Box(
+                baryx_geom2d::Box2d::try_new(Vec2::new(x, y)).unwrap(),
+            )),
+        )
+        .unwrap()
+    };
+    let floor = add(BodyDesc2d::static_at(Vec2::new(0., -0.5)), 0.2, 0.5);
+    let s = add(BodyDesc2d::dynamic_at(Vec2::Y * 0.5), 1., 0.5);
+    w.solver_scratch
+        .body_to_encoded
+        .resize(2, STATIC_DUMMY_ENCODED);
+    w.solver_scratch
+        .readonly_states
+        .push(BodyState2d::default());
+    w.solver_scratch.readonly_travel.push(0.);
+    w.sweep_blocked.resize(2, false);
+    let opt = SweepOptions {
+        filter: &AllowAllContactFilter,
+        hooks: None,
+        bullet: true,
+        fast_static: false,
+        angular_travel: 0.3,
+    };
+    for angle in [-0.3, 0.3] {
+        let path = Motion {
+            center: Vec2::Y * 0.5,
+            rotation: Rot2::IDENTITY,
+            delta: Vec2::ZERO,
+            angle,
+            elapsed: 0.,
+            last: None,
+        };
+        let shape = &w.shapes[s.index as usize];
+        let sweep = path.fixture(s.index, shape, &w.bodies[shape.body_id.index as usize]);
+        let impact = w.fixture_impact(sweep, floor.index, &opt, None).unwrap();
+        assert!(impact.hit.fraction > 0.001);
+        assert!(impact.arm.x * angle < -0.25, "{impact:?}");
     }
 }

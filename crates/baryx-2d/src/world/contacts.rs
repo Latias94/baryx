@@ -187,10 +187,7 @@ impl World2d {
                 (&self.sleeping_bvh, Layer::Sleeping),
             ] {
                 let inactive = layer != Layer::Awake && p.layer != Layer::Awake;
-                // A static fixture cannot visit a static trigger. Two triggers
-                // still form a single symmetric pair, even when both are fixed.
-                let both_static = layer == Layer::Static && p.layer == Layer::Static;
-                if both_static && !p.sensor {
+                if layer == Layer::Static && p.layer == Layer::Static {
                     continue;
                 }
                 if inactive && self.inactive_sensors == 0 {
@@ -202,9 +199,7 @@ impl World2d {
                     self.config.simd_mode,
                     |other| {
                         if (mask[other as usize] && other <= id)
-                            || (inactive
-                                && (!p.sensor || both_static)
-                                && !self.shapes[other as usize].is_sensor)
+                            || (inactive && !p.sensor && !self.shapes[other as usize].is_sensor)
                         {
                             return;
                         }
@@ -217,6 +212,14 @@ impl World2d {
         for id in self.changed_shapes.drain(..) {
             self.moved_mask[id as usize] = false;
         }
+    }
+
+    // A pair emits one event. The older fixture owns a sensor/sensor
+    // transition, including when the newer fixture reused a lower slot.
+    pub(super) fn sensor_is_b(&self, key: ContactKey2d) -> bool {
+        let a = &self.shapes[key.shape_a as usize];
+        let b = &self.shapes[key.shape_b as usize];
+        b.is_sensor && (!a.is_sensor || b.attached_at < a.attached_at)
     }
 
     // Narrowphase and CCD must see the same handles, order, masks, and joint policy.
@@ -365,7 +368,7 @@ impl World2d {
         let tf_a = compose_transform_2d(self.bodies[ba_idx].transform, sa.local_transform);
         let tf_b = compose_transform_2d(self.bodies[bb_idx].transform, sb.local_transform);
         let is_sensor = sa.is_sensor || sb.is_sensor;
-        let sensor_is_b = !sa.is_sensor && sb.is_sensor;
+        let sensor_is_b = self.sensor_is_b(key);
         let spec = if is_sensor {
             0.0
         } else {

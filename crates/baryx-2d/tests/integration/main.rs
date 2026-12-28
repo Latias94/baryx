@@ -14,6 +14,7 @@ mod solver_and_joints_2d;
 mod spatial_and_solver_determinism_2d;
 #[cfg(feature = "std")]
 mod v04_parity_full;
+mod world_interactions;
 mod world_seams;
 
 // Keep non-std cases from mixed suites when the alloc binary is disabled.

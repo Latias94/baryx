@@ -59,7 +59,7 @@ fn contacts(w: &World2d) -> Result<(), PhysicsError> {
                 || c.rolling_resistance < 0.
                 || !(0.0..=1.).contains(&c.restitution)
                 || c.is_sensor != (a.is_sensor || b.is_sensor)
-                || c.sensor_is_b != (!a.is_sensor && b.is_sensor)
+                || c.sensor_is_b != w.sensor_is_b(c.key)
                 || (c.is_sensor && !c.touching)
                 || c.enable_hit_events != (a.enable_hit_events || b.enable_hit_events)
             {

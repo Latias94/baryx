@@ -18,6 +18,77 @@ impl World2d {
         Ok(h.finalize())
     }
 
+    pub(super) fn hash_pool_state(&self, h: &mut CanonicalHasher) {
+        for pool in [&self.body_ids, &self.shape_ids, &self.joint_ids] {
+            // Nonzero even generations are the free list in ascending reuse order.
+            // Zero is retired. Heap layout and process-local version are irrelevant.
+            h.push_u32(pool.live_count() as u32);
+            h.push_u32(pool.high_water_mark() as u32);
+            for &generation in pool.generations() {
+                h.push_u32(generation);
+            }
+        }
+    }
+    pub(super) fn hash_queued_edits(&self, h: &mut CanonicalHasher) {
+        if !self.unstepped_start_asleep.is_empty() {
+            h.push_u64(u64::MAX - 1);
+            h.push_u64(self.unstepped_start_asleep.len() as u64);
+            for &index in &self.unstepped_start_asleep {
+                h.push_u32(index);
+            }
+        }
+        if !self.changed_statics.is_empty() {
+            h.push_u64(self.changed_statics.len() as u64);
+            for &i in &self.changed_statics {
+                h.push_u32(i as u32);
+            }
+        }
+    }
+    pub(super) fn hash_policies(&self, h: &mut CanonicalHasher) {
+        h.push_u64(self.latches.len() as u64);
+        for l in &self.latches {
+            h.push_u64(l.a.raw());
+            h.push_u64(l.b.raw());
+            h.push_u32(l.value);
+        }
+        h.push_u64(self.passages.len() as u64);
+        for p in &self.passages {
+            h.push_u64(p.body.raw());
+            h.push_u64(p.surface.raw());
+            h.push_u32(p.pending.into());
+            h.push_u64(p.trigger.map_or(0, |s| s.raw()));
+        }
+    }
+    pub(super) fn hash_island_state(&self, h: &mut CanonicalHasher) {
+        h.push_u64(self.islands.islands().len() as u64);
+        for island in self.islands.islands() {
+            h.push_u32(island.root_body);
+            h.push_u32(island.body_count);
+            h.push_u32(u32::from(island.awake));
+            h.push_u32(island.min_sleep_time_bits);
+        }
+    }
+    pub(super) fn hash_pending_ends(&self, h: &mut CanonicalHasher) {
+        // Only contact ends and sensor exits can be queued. Each stream implies its kind.
+        let pending = &self.pending_lifecycle_events;
+        h.push_u64(pending.contacts().len() as u64);
+        for e in ordered_ends(pending.contacts(), |e| (e.shape_a.raw(), e.shape_b.raw())) {
+            h.push_u64(e.shape_a.raw());
+            h.push_u64(e.shape_b.raw());
+            h.push_u64(e.body_a.raw());
+            h.push_u64(e.body_b.raw());
+        }
+        h.push_u64(pending.sensors().len() as u64);
+        for e in ordered_ends(pending.sensors(), |e| {
+            (e.sensor_shape.raw(), e.visitor_shape.raw())
+        }) {
+            h.push_u64(e.sensor_shape.raw());
+            h.push_u64(e.visitor_shape.raw());
+            h.push_u64(e.sensor_body.raw());
+            h.push_u64(e.visitor_body.raw());
+            h.push_u32(u32::from(e.entered));
+        }
+    }
     pub(super) fn hash_state(
         &self,
         h: &mut CanonicalHasher,
@@ -33,15 +104,7 @@ impl World2d {
                 h.push_f32(self.prev_substep_h)?;
             }
             hash_config(h, &self.config)?;
-            for pool in [&self.body_ids, &self.shape_ids, &self.joint_ids] {
-                // Nonzero even generations are the free list in ascending reuse order.
-                // Zero is retired. Heap layout and process-local version are irrelevant.
-                h.push_u32(pool.live_count() as u32);
-                h.push_u32(pool.high_water_mark() as u32);
-                for &generation in pool.generations() {
-                    h.push_u32(generation);
-                }
-            }
+            self.hash_pool_state(h);
         }
         for (idx, b) in self.bodies.iter().enumerate() {
             let Some(slot) = self.body_slots.get(idx) else {
@@ -106,19 +169,7 @@ impl World2d {
         if !exact {
             return Ok(());
         }
-        if !self.unstepped_start_asleep.is_empty() {
-            h.push_u64(u64::MAX - 1);
-            h.push_u64(self.unstepped_start_asleep.len() as u64);
-            for &index in &self.unstepped_start_asleep {
-                h.push_u32(index);
-            }
-        }
-        if !self.changed_statics.is_empty() {
-            h.push_u64(self.changed_statics.len() as u64);
-            for &i in &self.changed_statics {
-                h.push_u32(i as u32);
-            }
-        }
+        self.hash_queued_edits(h);
         // Preserve the existing encoding for worlds without target-driven motion.
         if !self.targets.is_empty() {
             h.push_u64(u64::MAX);
@@ -135,6 +186,10 @@ impl World2d {
             h.push_u32(idx as u32);
             h.push_u64(s.body_id.raw());
             h.push_u32(s.next_body_shape);
+            if s.attached_at != idx as u64 + 1 {
+                h.push_u32(u32::from_le_bytes(*b"ORD2"));
+                h.push_u64(s.attached_at);
+            }
             hash_geometry(h, &s.shape)?;
             h.push_u32(s.material.into());
             h.push_u32(s.one_way.is_some().into());
@@ -165,19 +220,7 @@ impl World2d {
                 );
             }
         }
-        h.push_u64(self.latches.len() as u64);
-        for l in &self.latches {
-            h.push_u64(l.a.raw());
-            h.push_u64(l.b.raw());
-            h.push_u32(l.value);
-        }
-        h.push_u64(self.passages.len() as u64);
-        for p in &self.passages {
-            h.push_u64(p.body.raw());
-            h.push_u64(p.surface.raw());
-            h.push_u32(p.pending.into());
-            h.push_u64(p.trigger.map_or(0, |s| s.raw()));
-        }
+        self.hash_policies(h);
         let default_h_bits = (if self.prev_substep_h == 0.0 {
             0.0
         } else {
@@ -258,32 +301,8 @@ impl World2d {
             h.push_u32(u32::from_le_bytes(*b"CST2"));
             self.custom.hash(h)?;
         }
-        h.push_u64(self.islands.islands().len() as u64);
-        for island in self.islands.islands() {
-            h.push_u32(island.root_body);
-            h.push_u32(island.body_count);
-            h.push_u32(u32::from(island.awake));
-            h.push_u32(island.min_sleep_time_bits);
-        }
-        // Only contact ends and sensor exits can be queued. Each stream implies its kind.
-        let pending = &self.pending_lifecycle_events;
-        h.push_u64(pending.contacts().len() as u64);
-        for e in ordered_ends(pending.contacts(), |e| (e.shape_a.raw(), e.shape_b.raw())) {
-            h.push_u64(e.shape_a.raw());
-            h.push_u64(e.shape_b.raw());
-            h.push_u64(e.body_a.raw());
-            h.push_u64(e.body_b.raw());
-        }
-        h.push_u64(pending.sensors().len() as u64);
-        for e in ordered_ends(pending.sensors(), |e| {
-            (e.sensor_shape.raw(), e.visitor_shape.raw())
-        }) {
-            h.push_u64(e.sensor_shape.raw());
-            h.push_u64(e.visitor_shape.raw());
-            h.push_u64(e.sensor_body.raw());
-            h.push_u64(e.visitor_body.raw());
-            h.push_u32(u32::from(e.entered));
-        }
+        self.hash_island_state(h);
+        self.hash_pending_ends(h);
         Ok(())
     }
 }

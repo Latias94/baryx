@@ -1025,3 +1025,116 @@ fn ca2_p2_4_damping_impulse_velocity_and_gravity_scale_flush_subnormals() {
     assert_eq!(bd.lin_vel.y.to_bits(), 0);
     assert_eq!(bd.ang_vel, 1.0e-20);
 }
+
+#[cfg(all(feature = "std", feature = "f64-world"))]
+extern crate std;
+#[cfg(all(feature = "std", feature = "f64-world"))]
+std::thread_local! {
+    pub(super) static FILTER_VISITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+#[cfg(all(feature = "std", feature = "f64-world"))]
+#[test]
+fn absolute_queries_prune_distant_leaves() {
+    let origin = DVec2::new(1e9, 1e9);
+    let mut w = World2dF64::try_with_origin(origin, Vec2::ZERO, Default::default()).unwrap();
+    let mut ids = Vec::new();
+    for i in 0..128 {
+        let b = w
+            .create_body_f64(
+                origin.offset(Vec2::X * (4. * i as f32)),
+                BodyDesc2d::static_at(Vec2::ZERO),
+            )
+            .unwrap();
+        ids.push(w.attach_shape(b, circle()).unwrap());
+    }
+    w.sync_queries().unwrap();
+    let mut out = Vec::new();
+    let p = origin.offset(Vec2::X * 128.);
+    for point in [false, true] {
+        FILTER_VISITS.with(|v| v.set(0));
+        if point {
+            w.overlap_point(p, QueryFilter2d::ALL, &mut out);
+        } else {
+            w.query_aabb((p, p), QueryFilter2d::ALL, &mut out);
+        }
+        assert_eq!(out, [ids[32]]);
+        assert!(FILTER_VISITS.with(|v| v.get()) < 8);
+    }
+}
+#[test]
+fn exact_state_differences() {
+    let mut a = World2d::new();
+    let b = a.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
+    let k = a.create_body(BodyDesc2d::kinematic_at(Vec2::ZERO)).unwrap();
+    let s = a.attach_shape(k, circle()).unwrap();
+    a.set_kinematic_target(k, Vec2::X, Rot2::IDENTITY).unwrap();
+    for i in 0..7 {
+        let mut other = a.clone();
+        let body = &mut other.bodies[b.index as usize];
+        match i {
+            0 => other.config.contact_hertz += 1.,
+            1 => body.force = Vec2::X,
+            2 => body.torque = 1.,
+            3 => other.prev_substep_h = 0.01,
+            4 => other.targets[0].displacement = Vec2::Y,
+            5 => {
+                other.shapes[s.index as usize].one_way = Some(OneWaySurface2d {
+                    normal: Vec2::Y,
+                    tolerance: 0.01,
+                })
+            }
+            _ => other.changed_statics.push(0),
+        }
+        assert_ne!(
+            a.canonical_digest(DigestMode::ExactInternal),
+            other.canonical_digest(DigestMode::ExactInternal)
+        );
+        let field = match diff_world_state_2d(&a, &other).expect("missing exact difference") {
+            WorldStateDiff2d::GlobalField { field, .. }
+            | WorldStateDiff2d::BodyField { field, .. }
+            | WorldStateDiff2d::ShapeField { field, .. } => field,
+            d => panic!("unexpected difference {d:?}"),
+        };
+        assert_eq!(
+            field,
+            [
+                "config.contact_hertz",
+                "force.x",
+                "torque",
+                "prev_substep_h",
+                "target.displacement.x",
+                "one_way",
+                "queued_edits"
+            ][i]
+        );
+    }
+}
+
+#[test]
+fn digest_fallback_detects_contact_partition() {
+    let mut a = World2d::new();
+    for desc in [
+        BodyDesc2d::static_at(Vec2::ZERO),
+        BodyDesc2d::dynamic_at(Vec2::Y),
+    ] {
+        let b = a.create_body(desc).unwrap();
+        a.attach_shape(b, circle()).unwrap();
+    }
+    a.step_default(1. / 60.).unwrap();
+    let mut b = a.clone();
+    // The detailed comparison merges the two streams by key, while the
+    // exact digest also records which stream owns the contact.
+    assert_eq!(b.contacts.len(), 1);
+    b.sleeping_contacts.append(&mut b.contacts);
+    assert_ne!(
+        a.canonical_digest(DigestMode::ExactInternal),
+        b.canonical_digest(DigestMode::ExactInternal)
+    );
+    assert!(matches!(
+        diff_world_state_2d(&a, &b),
+        Some(WorldStateDiff2d::GlobalField {
+            field: "ExactInternal",
+            ..
+        })
+    ));
+}

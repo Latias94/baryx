@@ -266,14 +266,43 @@ impl World2dF64 {
             return;
         }
         let filter = filter.into();
-        for (i, s) in self.inner.shapes.iter().enumerate() {
-            if !s.alive || !filter.accepts(&self.inner, i as u32, s) {
-                continue;
+        // Round outwards in the solver frame. Exact inclusion still uses
+        // authoritative positions, including sub-ULP offsets at large origins.
+        let bound = |value: f64, origin: f64, sign: f64| {
+            let local = value - origin;
+            if !local.is_finite() {
+                return if local.is_sign_negative() {
+                    -f32::MAX
+                } else {
+                    f32::MAX
+                };
+            }
+            let pad = (local.abs() + 1.) * (4. * f32::EPSILON as f64);
+            baryx_foundation::math::clamp_f64(
+                local + sign * pad,
+                -(f32::MAX as f64),
+                f32::MAX as f64,
+            ) as f32
+        };
+        let area = Aabb2::new(
+            Vec2::new(
+                bound(min.x, self.origin.x, -1.),
+                bound(min.y, self.origin.y, -1.),
+            ),
+            Vec2::new(
+                bound(max.x, self.origin.x, 1.),
+                bound(max.y, self.origin.y, 1.),
+            ),
+        );
+        let mut visit = |i: u32| {
+            let s = &self.inner.shapes[i as usize];
+            if !s.alive || !filter.accepts(&self.inner, i, s) {
+                return;
             }
             let bi = s.body_id.index as usize;
             let b = &self.inner.bodies[bi];
             if b.quarantined {
-                continue;
+                return;
             }
             let bounds = s.shape.compute_aabb(compose_transform_2d(
                 Transform2 {
@@ -289,11 +318,24 @@ impl World2dF64 {
                 && lo.y <= max.y
                 && hi.x >= min.x
                 && hi.y >= min.y
-                && let Some(g) = self.inner.shape_ids.generation_of(i as u32)
+                && let Some(g) = self.inner.shape_ids.generation_of(i)
             {
-                out.push(ShapeId::from_raw(i as u32, g));
+                out.push(ShapeId::from_raw(i, g));
             }
+        };
+        for tree in [
+            &self.inner.static_bvh,
+            &self.inner.sleeping_bvh,
+            &self.inner.awake_bvh,
+        ] {
+            tree.committed().query_aabb_with(
+                area,
+                filter.collision,
+                self.inner.config.simd_mode,
+                &mut visit,
+            );
         }
+        out.sort_unstable_by_key(|id| id.index);
     }
     /// Collect fixtures containing a local Vec2 or an absolute DVec2.
     pub fn overlap_point(

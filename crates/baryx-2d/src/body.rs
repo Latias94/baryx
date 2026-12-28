@@ -351,6 +351,8 @@ impl Default for BodyData2d {
 /// Versioned fixture and derived broadphase bounds indexed by `ShapeId.index`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ShapeRecord2d {
+    /// Shape pool epoch at attachment, independent of slot reuse.
+    pub attached_at: u64,
     pub one_way: Option<crate::OneWaySurface2d>,
     /// Whether this shape slot is currently attached to a live body.
     pub alive: bool,
@@ -394,6 +396,7 @@ impl Default for ShapeRecord2d {
     fn default() -> Self {
         Self {
             alive: false,
+            attached_at: 0,
             one_way: None,
             body_id: BodyId::NULL,
             shape: Shape2d::Circle(baryx_geom2d::Circle2d {

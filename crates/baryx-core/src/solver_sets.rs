@@ -515,6 +515,7 @@ impl SolverConfig {
             return Err(PhysicsError::NonFinite);
         }
         if !(a.iter().all(|&v| (0.0..=1e8).contains(&v))
+            && self.contact_hertz > 0.
             && self.static_hertz_multiplier > 0.
             && (1..=64).contains(&self.substeps)
             && self.extra_substeps <= 64

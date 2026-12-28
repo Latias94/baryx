@@ -174,6 +174,7 @@ fn record_read(
     let enable_hit_events = read_bool(r)?;
     let user_data = r.u64()?;
     Ok(ShapeRecord2d {
+        attached_at: 0,
         one_way,
         alive,
         body_id,
@@ -201,6 +202,14 @@ pub(super) fn encode(world: &World2d, out: &mut Vec<u8>) -> Result<(), PhysicsEr
     for s in &world.shapes {
         record_write(&mut w, s)?;
     }
+    // Legacy frames imply ascending slot order. Only recycled histories
+    // need a suffix, in strictly increasing slot order.
+    for (i, s) in world.shapes.iter().enumerate() {
+        if s.alive && s.attached_at != i as u64 + 1 {
+            w.u32(i as u32)?;
+            w.u64(s.attached_at)?;
+        }
+    }
     Ok(())
 }
 pub(super) fn decode(
@@ -217,8 +226,24 @@ pub(super) fn decode(
         .shapes
         .try_reserve(n)
         .map_err(|_| PhysicsError::CapacityExceeded)?;
-    for _ in 0..n {
-        world.shapes.push(record_read(&mut r, budget)?);
+    for i in 0..n {
+        let mut shape = record_read(&mut r, budget)?;
+        shape.attached_at = i as u64 + 1;
+        world.shapes.push(shape);
+    }
+    let mut next = 0;
+    while r.remaining() != 0 {
+        let i = r.u32()? as usize;
+        let epoch = r.u64()?;
+        let shape = world
+            .shapes
+            .get_mut(i)
+            .ok_or(PhysicsError::BinaryMalformed)?;
+        if !shape.alive || i < next || epoch <= i as u64 + 1 || epoch > world.shape_ids.epoch() {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        shape.attached_at = epoch;
+        next = i + 1;
     }
     finish(&r)
 }
