@@ -45,8 +45,9 @@ jobs:
         run: |
           gh cache list --ref refs/heads/main --limit 1000 --json id,key,createdAt |
             jq -r '
-              map(select(.key | test("^v0-rust-ci-(linux-(lint|wasm|miri|test)|windows-test|macos-test)-")))
-              | group_by(.key | split("-")[:5])[]
+              map(. + {pool: (.key | capture("^(?<p>v0-rust-ci-(?:linux-(?:lint|wasm|miri|test|msrv)|windows-test|macos-test|ubuntu-(?:latest|24\\.04-arm)-verim-cross-isa))-")?.p)})
+              | map(select(.pool != null))
+              | group_by(.pool)[]
               | sort_by(.createdAt) | reverse | .[2:][] | .id' |
             xargs -r -n1 gh cache delete
 
@@ -66,6 +67,7 @@ jobs:
               tools/solver-lab
               bench
               fuzz
+              website/wasm-demo
           - os: ubuntu-latest
             pool: ci-linux-wasm
           - os: ubuntu-latest

@@ -5,7 +5,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 const MAX_COMMANDS: usize = 256;
-type Commands = VecDeque<LiveInspectorCommand>;
+type Commands = VecDeque<(u64, LiveInspectorCommand)>;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HANDSHAKE_BYTES: usize = 4096;
 const MAX_READ_BUF_BYTES: usize = 16_384;
@@ -138,6 +138,7 @@ struct ClientConn<S = TcpStream> {
     max_outbound_bytes: usize,
     fragment_opcode: Option<u8>,
     message: Vec<u8>,
+    commands: Commands,
 }
 
 impl<S: Read + Write> ClientConn<S> {
@@ -153,6 +154,7 @@ impl<S: Read + Write> ClientConn<S> {
             max_outbound_bytes,
             fragment_opcode: None,
             message: Vec::new(),
+            commands: Commands::new(),
         }
     }
 
@@ -210,13 +212,13 @@ impl<S: Read + Write> ClientConn<S> {
         true
     }
 
-    fn poll_lifecycle(&mut self, commands: &mut Commands) -> bool {
+    fn poll_lifecycle(&mut self, next_seq: &mut u64) -> bool {
         match self.state {
             ClientState::Handshaking => {
                 if self.connected_at.elapsed() >= HANDSHAKE_TIMEOUT {
                     return false;
                 }
-                if !self.poll_read(commands) || !self.flush_nonblocking() {
+                if !self.poll_read(next_seq) || !self.flush_nonblocking() {
                     return false;
                 }
                 if self.state == ClientState::Closing {
@@ -225,7 +227,7 @@ impl<S: Read + Write> ClientConn<S> {
                 true
             }
             ClientState::Open => {
-                if !self.poll_read(commands) || !self.flush_nonblocking() {
+                if !self.poll_read(next_seq) || !self.flush_nonblocking() {
                     return false;
                 }
                 if self.state == ClientState::Closing {
@@ -248,7 +250,7 @@ impl<S: Read + Write> ClientConn<S> {
         }
     }
 
-    fn poll_read(&mut self, commands: &mut Commands) -> bool {
+    fn poll_read(&mut self, next_seq: &mut u64) -> bool {
         if self.state == ClientState::Closing {
             return true;
         }
@@ -266,8 +268,8 @@ impl<S: Read + Write> ClientConn<S> {
                     total_read += n;
                     self.read_buf.extend_from_slice(&tmp[..n]);
                     let ok = match self.state {
-                        ClientState::Handshaking => self.try_complete_handshake(commands),
-                        ClientState::Open => self.process_incoming_frames(commands),
+                        ClientState::Handshaking => self.try_complete_handshake(next_seq),
+                        ClientState::Open => self.process_incoming_frames(next_seq),
                         ClientState::Closing => return true,
                     };
                     if !ok {
@@ -285,7 +287,7 @@ impl<S: Read + Write> ClientConn<S> {
         true
     }
 
-    fn try_complete_handshake(&mut self, commands: &mut Commands) -> bool {
+    fn try_complete_handshake(&mut self, next_seq: &mut u64) -> bool {
         let Some(header_end) = self
             .read_buf
             .windows(4)
@@ -318,10 +320,10 @@ impl<S: Read + Write> ClientConn<S> {
             return false;
         }
         // Process any WebSocket frames piggybacked immediately after the HTTP upgrade.
-        self.process_incoming_frames(commands)
+        self.process_incoming_frames(next_seq)
     }
 
-    fn process_incoming_frames(&mut self, commands: &mut Commands) -> bool {
+    fn process_incoming_frames(&mut self, next_seq: &mut u64) -> bool {
         loop {
             if self.read_buf.len() < 2 {
                 return true;
@@ -462,10 +464,12 @@ impl<S: Read + Write> ClientConn<S> {
                         };
                         self.message.clear();
                         if let Ok(cmd) = command {
-                            if commands.len() == MAX_COMMANDS {
+                            if self.commands.len() >= MAX_COMMANDS {
                                 return self.close_with_code(1008);
                             }
-                            commands.push_back(cmd);
+                            let seq = *next_seq;
+                            *next_seq = next_seq.wrapping_add(1);
+                            self.commands.push_back((seq, cmd));
                         }
                     }
                 }
@@ -538,7 +542,8 @@ pub struct LiveInspectorServer {
     listener: TcpListener,
     text_buf: String,
     wire_buf: Vec<u8>,
-    commands: Commands,
+    orphaned_commands: Commands,
+    next_cmd_seq: u64,
     clients: Vec<ClientConn>,
     max_clients: usize,
     max_outbound_bytes: usize,
@@ -557,11 +562,21 @@ impl LiveInspectorServer {
             listener,
             text_buf: String::new(),
             wire_buf: Vec::new(),
-            commands: Commands::with_capacity(MAX_COMMANDS),
+            orphaned_commands: Commands::new(),
+            next_cmd_seq: 0,
             clients: Vec::new(),
             max_clients: DEFAULT_MAX_CLIENTS,
             max_outbound_bytes: MAX_OUTBOUND_QUEUE_BYTES,
         })
+    }
+
+    fn retain_orphaned(orphaned: &mut Commands, mut drained: Commands) {
+        for item in drained.drain(..) {
+            if orphaned.len() >= MAX_COMMANDS {
+                orphaned.pop_front();
+            }
+            orphaned.push_back(item);
+        }
     }
 
     /// Caps the maximum simultaneous client connections accepted by this server (default `16`).
@@ -618,8 +633,15 @@ impl LiveInspectorServer {
     pub fn accept_pending(&mut self) -> usize {
         // 1. Prune timed-out Slowloris handshakes, dead sockets, and finished Closing clients
         //    BEFORE enforcing `self.max_clients` so freed slots are immediately reusable.
-        self.clients
-            .retain_mut(|c| c.poll_lifecycle(&mut self.commands));
+        let mut idx = 0;
+        while idx < self.clients.len() {
+            if self.clients[idx].poll_lifecycle(&mut self.next_cmd_seq) {
+                idx += 1;
+            } else {
+                let removed = self.clients.swap_remove(idx);
+                Self::retain_orphaned(&mut self.orphaned_commands, removed.commands);
+            }
+        }
 
         // 2. Cap accept() iterations per poll so connection floods cannot stall physics.
         let prev_len = self.clients.len();
@@ -648,10 +670,11 @@ impl LiveInspectorServer {
         if self.clients.len() > prev_len {
             let mut i = prev_len;
             while i < self.clients.len() {
-                if self.clients[i].poll_lifecycle(&mut self.commands) {
+                if self.clients[i].poll_lifecycle(&mut self.next_cmd_seq) {
                     i += 1;
                 } else {
-                    self.clients.swap_remove(i);
+                    let removed = self.clients.swap_remove(i);
+                    Self::retain_orphaned(&mut self.orphaned_commands, removed.commands);
                 }
             }
         }
@@ -689,16 +712,32 @@ impl LiveInspectorServer {
         self.broadcast(2, payload)
     }
 
-    /// Pop the oldest command collected by accept_pending or a broadcast.
-    /// Invalid commands are ignored. A client overflowing the shared 256-entry
-    /// FIFO is closed with 1008. Previously queued commands are retained.
+    /// Pop the oldest command collected by `accept_pending` or a broadcast.
+    /// Invalid commands are ignored. Each client has an isolated 256-entry FIFO;
+    /// overflowing a client's quota closes only that client with `1008` without
+    /// affecting other connected clients. Previously queued commands are retained.
     pub fn poll_command(&mut self) -> Option<LiveInspectorCommand> {
-        self.commands.pop_front()
+        let mut best: Option<(u64, Option<usize>)> =
+            self.orphaned_commands.front().map(|&(seq, _)| (seq, None));
+        for (idx, client) in self.clients.iter().enumerate() {
+            if let Some(&(seq, _)) = client.commands.front()
+                && best.is_none_or(|(bseq, _)| seq < bseq)
+            {
+                best = Some((seq, Some(idx)));
+            }
+        }
+        match best {
+            Some((_, None)) => self.orphaned_commands.pop_front().map(|(_, cmd)| cmd),
+            Some((_, Some(idx))) => self.clients[idx].commands.pop_front().map(|(_, cmd)| cmd),
+            None => None,
+        }
     }
 
     /// Append all collected commands in receive order, retaining queue capacity.
     pub fn drain_commands(&mut self, out: &mut Vec<LiveInspectorCommand>) {
-        out.extend(self.commands.drain(..));
+        while let Some(cmd) = self.poll_command() {
+            out.push(cmd);
+        }
     }
 
     fn broadcast(&mut self, opcode: u8, payload: &[u8]) -> usize {
@@ -712,17 +751,27 @@ impl LiveInspectorServer {
 
     fn deliver(&mut self) -> usize {
         let mut delivered = 0usize;
-        self.clients.retain_mut(|c| {
-            if c.state != ClientState::Open {
-                return c.state == ClientState::Handshaking
-                    || (c.state == ClientState::Closing && c.has_pending_write());
+        let mut idx = 0;
+        while idx < self.clients.len() {
+            let keep = {
+                let c = &mut self.clients[idx];
+                if c.state != ClientState::Open {
+                    c.state == ClientState::Handshaking
+                        || (c.state == ClientState::Closing && c.has_pending_write())
+                } else if !c.enqueue(&self.wire_buf) || !c.flush_nonblocking() {
+                    false
+                } else {
+                    delivered += 1;
+                    true
+                }
+            };
+            if keep {
+                idx += 1;
+            } else {
+                let removed = self.clients.swap_remove(idx);
+                Self::retain_orphaned(&mut self.orphaned_commands, removed.commands);
             }
-            if !c.enqueue(&self.wire_buf) || !c.flush_nonblocking() {
-                return false;
-            }
-            delivered += 1;
-            true
-        });
+        }
         delivered
     }
 
@@ -994,7 +1043,7 @@ mod tests {
     #[test]
     fn fragmented_commands_and_interleaved_ping() {
         let mut c = memory_client();
-        let mut q = Commands::new();
+        let mut seq = 0u64;
         let frames = [
             masked(1, br#"{"cmd":"pa"#),
             masked(0x89, b"x"),
@@ -1006,10 +1055,11 @@ mod tests {
         ];
         for b in frames.into_iter().flatten() {
             c.read_buf.push(b);
-            assert!(c.process_incoming_frames(&mut q));
+            assert!(c.process_incoming_frames(&mut seq));
         }
+        let received: Vec<_> = c.commands.iter().map(|&(_, cmd)| cmd).collect();
         assert_eq!(
-            q,
+            received,
             [
                 LiveInspectorCommand::Pause,
                 LiveInspectorCommand::Step { count: 3 }
@@ -1022,7 +1072,7 @@ mod tests {
     fn invalid_text_closes_1007_but_binary_is_opaque() {
         for fragmented in [false, true] {
             let mut c = memory_client();
-            let mut q = Commands::new();
+            let mut seq = 0u64;
             c.read_buf.extend(masked(0x82, &[0xff]));
             if fragmented {
                 c.read_buf.extend(masked(1, &[0xc2]));
@@ -1030,8 +1080,8 @@ mod tests {
             } else {
                 c.read_buf.extend(masked(0x81, &[0xff]));
             }
-            assert!(c.process_incoming_frames(&mut q));
-            assert!(q.is_empty());
+            assert!(c.process_incoming_frames(&mut seq));
+            assert!(c.commands.is_empty());
             assert_eq!(c.stream.get_ref(), &[0x88, 2, 3, 239]);
             assert!(c.state == ClientState::Closing);
         }
@@ -1039,38 +1089,93 @@ mod tests {
     #[test]
     fn bounded_queue_and_fragment_budget() {
         let mut c = memory_client();
-        let mut q = Commands::new();
+        let mut seq = 0u64;
         for _ in 0..=MAX_COMMANDS {
             c.read_buf.extend(masked(0x82, &[0]));
         }
-        assert!(c.process_incoming_frames(&mut q));
-        assert_eq!(q.len(), MAX_COMMANDS);
+        assert!(c.process_incoming_frames(&mut seq));
+        assert_eq!(c.commands.len(), MAX_COMMANDS);
         assert_eq!(c.stream.get_ref(), &[0x88, 2, 3, 240]);
         let mut c = memory_client();
         c.fragment_opcode = Some(1);
         c.message.resize(MAX_READ_BUF_BYTES, 0);
         c.read_buf.extend(masked(0x80, b"x"));
-        assert!(c.process_incoming_frames(&mut q));
+        assert!(c.process_incoming_frames(&mut seq));
         assert_eq!(c.stream.get_ref(), &[0x88, 2, 3, 241]);
     }
 
     #[test]
     fn upgrade_and_piggybacked_command_without_socket() {
         let mut c = ClientConn::new(io::Cursor::new(Vec::new()), 512);
-        let mut q = Commands::new();
+        let mut seq = 0u64;
         c.read_buf.extend_from_slice(
             b"GET / HTTP/1.1\r\nHost: localhost\r\n\
             Upgrade: websocket\r\nConnection: Upgrade\r\n\
             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
         );
         c.read_buf.extend(masked(0x81, br#"{"cmd":"resume"}"#));
-        assert!(c.try_complete_handshake(&mut q));
-        assert_eq!(q, [LiveInspectorCommand::Resume]);
+        assert!(c.try_complete_handshake(&mut seq));
+        let received: Vec<_> = c.commands.iter().map(|&(_, cmd)| cmd).collect();
+        assert_eq!(received, [LiveInspectorCommand::Resume]);
         assert_eq!(
             c.stream.get_ref(),
             b"HTTP/1.1 101 Switching Protocols\r\n\
             Upgrade: websocket\r\nConnection: Upgrade\r\n\
             Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+        );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn noisy_client_command_flood_does_not_disconnect_innocent_client() {
+        let mut server = LiveInspectorServer::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let req = format!(
+            "GET / HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        let mut noisy = connect_nonblocking(addr);
+        write_all_polling(&mut server, &mut noisy, req.as_bytes());
+        poll_until(&mut server, "noisy connected", |s| s.client_count() == 1);
+
+        let mut innocent = connect_nonblocking(addr);
+        write_all_polling(&mut server, &mut innocent, req.as_bytes());
+        poll_until(&mut server, "innocent connected", |s| s.client_count() == 2);
+
+        let mut flood = Vec::new();
+        for _ in 0..MAX_COMMANDS {
+            flood.extend(masked(0x82, &[0]));
+        }
+        write_all_polling(&mut server, &mut noisy, &flood);
+
+        let resume = masked(0x82, &[1]);
+        write_all_polling(&mut server, &mut innocent, &resume);
+        poll_until(&mut server, "innocent command buffered", |s| {
+            s.clients.iter().any(|c| {
+                c.commands
+                    .iter()
+                    .any(|&(_, cmd)| cmd == LiveInspectorCommand::Resume)
+            })
+        });
+        assert_eq!(server.client_count(), 2);
+
+        let overflow = masked(0x82, &[0]);
+        write_all_polling(&mut server, &mut noisy, &overflow);
+        poll_until(&mut server, "noisy closed", |s| s.client_count() == 1);
+
+        let mut drained = Vec::new();
+        server.drain_commands(&mut drained);
+        assert!(drained.contains(&LiveInspectorCommand::Resume));
+        assert_eq!(
+            drained
+                .iter()
+                .filter(|&&c| c == LiveInspectorCommand::Pause)
+                .count(),
+            MAX_COMMANDS
         );
     }
 }

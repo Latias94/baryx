@@ -107,6 +107,9 @@ pub(super) fn write_body_desc_3d<P: WorldPos3>(
     w: &mut BinaryWriter<'_>,
     d: &BodyDesc3d<P>,
 ) -> Result<(), PhysicsError> {
+    if d.locked_axes.0 >= 64 {
+        return Err(PhysicsError::InvalidParameter);
+    }
     w.u8(d.locked_axes.0)?;
     w.u32(d.extra_substeps)?;
     w.u32(d.extra_solver_iterations)?;
@@ -139,7 +142,11 @@ pub(super) fn read_body_desc_3d<P: WorldPos3>(
     r: &mut BinaryReader<'_>,
 ) -> Result<BodyDesc3d<P>, PhysicsError> {
     let mut d = BodyDesc3d::<P>::default();
-    d.locked_axes = LockedAxes3d(r.u8()?);
+    let locked_bits = r.u8()?;
+    if locked_bits >= 64 {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    d.locked_axes = LockedAxes3d(locked_bits);
     d.extra_substeps = r.u32()?;
     d.extra_solver_iterations = r.u32()?;
     d.body_type = body_type_from_u8(r.u8()?)?;
@@ -740,4 +747,38 @@ pub(super) fn read_joint_desc_3d(r: &mut BinaryReader<'_>) -> Result<JointDesc3d
     d.extra_solver_iterations = extra_solver_iterations;
     d.user_data = user_data;
     Ok(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_body_desc_3d_rejects_invalid_locked_axes_bits() {
+        let mut valid = BodyDesc3d::<Vec3>::default();
+        valid.locked_axes = LockedAxes3d(63);
+        let mut bytes = Vec::new();
+        write_body_desc_3d(&mut BinaryWriter::new(&mut bytes), &valid).unwrap();
+        assert_eq!(
+            read_body_desc_3d::<Vec3>(&mut BinaryReader::new(&bytes))
+                .unwrap()
+                .locked_axes,
+            LockedAxes3d(63)
+        );
+        for bad in [64u8, 128, 255] {
+            let mut corrupt = bytes.clone();
+            corrupt[0] = bad;
+            assert_eq!(
+                read_body_desc_3d::<Vec3>(&mut BinaryReader::new(&corrupt)),
+                Err(PhysicsError::BinaryMalformed)
+            );
+            let mut out = Vec::new();
+            let mut invalid = valid;
+            invalid.locked_axes = LockedAxes3d(bad);
+            assert_eq!(
+                write_body_desc_3d(&mut BinaryWriter::new(&mut out), &invalid),
+                Err(PhysicsError::InvalidParameter)
+            );
+        }
+    }
 }

@@ -53,7 +53,9 @@ struct VrmSim {
     saved: Option<SavedMeta>,
     digest: Option<[u8; 32]>,
     out_positions: Vec<f32>,
-    collider_scratch: Vec<LocalCollider3d>,
+    hair_collider_scratch: Vec<LocalCollider3d>,
+    skirt_collider_scratch: Vec<LocalCollider3d>,
+    skirt_roots_scratch: Vec<Vec3>,
 }
 
 #[derive(Clone, Copy)]
@@ -331,7 +333,19 @@ fn parse_colliders(buf: &[f32], start: usize, count: usize, out: &mut Vec<LocalC
     }
     for i in 0..count {
         let base = start + i * 9;
-        let tag = buf[base] as u32;
+        let raw_tag = buf[base];
+        if !raw_tag.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let tag = if raw_tag == 0.0 {
+            0u32
+        } else if raw_tag == 1.0 {
+            1u32
+        } else if raw_tag == 2.0 {
+            2u32
+        } else {
+            return Err(PhysicsError::InvalidParameter);
+        };
         let a = Vec3::new(buf[base + 1], buf[base + 2], buf[base + 3]);
         let b = Vec3::new(buf[base + 4], buf[base + 5], buf[base + 6]);
         let ra = buf[base + 7];
@@ -340,9 +354,24 @@ fn parse_colliders(buf: &[f32], start: usize, count: usize, out: &mut Vec<LocalC
             return Err(PhysicsError::NonFinite);
         }
         let mut col = match tag {
-            0 => LocalCollider3d::sphere(a, ra),
-            1 => LocalCollider3d::tapered_capsule(a, b, ra, rb),
-            2 => LocalCollider3d::plane(a, ra),
+            0 => {
+                if ra < 0.0 {
+                    return Err(PhysicsError::InvalidParameter);
+                }
+                LocalCollider3d::sphere(a, ra)
+            }
+            1 => {
+                if ra < 0.0 || rb < 0.0 {
+                    return Err(PhysicsError::InvalidParameter);
+                }
+                LocalCollider3d::tapered_capsule(a, b, ra, rb)
+            }
+            2 => {
+                if a.dot(a) <= 1e-12 {
+                    return Err(PhysicsError::InvalidParameter);
+                }
+                LocalCollider3d::plane(a, ra)
+            }
             _ => return Err(PhysicsError::InvalidParameter),
         };
         // Silky anime hair & pleated fabric glide smoothly over shoulders/legs instead of sticking.
@@ -516,7 +545,9 @@ pub extern "C" fn vrm_finalize_init() -> u32 {
             saved: None,
             digest: None,
             out_positions: Vec::with_capacity((hair_vert_count + skirt_vert_count) * 3),
-            collider_scratch: Vec::with_capacity(MAX_COLLIDERS),
+            hair_collider_scratch: Vec::with_capacity(MAX_COLLIDERS),
+            skirt_collider_scratch: Vec::with_capacity(MAX_COLLIDERS),
+            skirt_roots_scratch: Vec::with_capacity(MAX_CHAINS),
         };
         if sim.apply_wind().is_err() {
             return 0;
@@ -569,6 +600,39 @@ pub extern "C" fn vrm_step(hair_col_count: u32, skirt_col_count: u32) -> u32 {
             return 0;
         }
 
+        if sim.hair.is_some()
+            && parse_colliders(
+                &rt.staging,
+                hair_col_off,
+                hair_cols,
+                &mut sim.hair_collider_scratch,
+            )
+            .is_err()
+        {
+            return 0;
+        }
+        if sim.skirt.is_some() {
+            sim.skirt_roots_scratch.clear();
+            for k in 0..sim.skirt_root_indices.len() {
+                let b = roots_off + k * 3;
+                let wp = Vec3::new(rt.staging[b], rt.staging[b + 1], rt.staging[b + 2]);
+                if !wp.is_finite() {
+                    return 0;
+                }
+                sim.skirt_roots_scratch.push(wp);
+            }
+            if parse_colliders(
+                &rt.staging,
+                skirt_col_off,
+                skirt_cols,
+                &mut sim.skirt_collider_scratch,
+            )
+            .is_err()
+            {
+                return 0;
+            }
+        }
+
         let res: Res = (|| {
             sim.digest = None;
             let gust_active = sim.spin_gust || sim.gust_ticks > 0;
@@ -588,31 +652,18 @@ pub extern "C" fn vrm_step(hair_col_count: u32, skirt_col_count: u32) -> u32 {
 
             if let Some(hair) = &mut sim.hair {
                 hair.set_reference_frame(head_frame, DT)?;
-                parse_colliders(
-                    &rt.staging,
-                    hair_col_off,
-                    hair_col_count as usize,
-                    &mut sim.collider_scratch,
-                )?;
-                hair.set_local_colliders(&sim.collider_scratch)?;
+                hair.set_local_colliders(&sim.hair_collider_scratch)?;
             }
             if let Some(skirt) = &mut sim.skirt {
                 skirt.set_reference_frame(hips_frame, DT)?;
-                for (k, &root_idx) in sim.skirt_root_indices.iter().enumerate() {
-                    let b = roots_off + k * 3;
-                    let wp = Vec3::new(rt.staging[b], rt.staging[b + 1], rt.staging[b + 2]);
-                    if !wp.is_finite() {
-                        return Err(PhysicsError::NonFinite);
-                    }
+                for (&root_idx, &wp) in sim
+                    .skirt_root_indices
+                    .iter()
+                    .zip(sim.skirt_roots_scratch.iter())
+                {
                     skirt.set_particle_pin(root_idx, wp)?;
                 }
-                parse_colliders(
-                    &rt.staging,
-                    skirt_col_off,
-                    skirt_col_count as usize,
-                    &mut sim.collider_scratch,
-                )?;
-                skirt.set_local_colliders(&sim.collider_scratch)?;
+                skirt.set_local_colliders(&sim.skirt_collider_scratch)?;
             }
 
             sim.apply_wind()?;
@@ -939,5 +990,71 @@ mod tests {
         }
         assert_eq!(digest_all(), gusted);
         assert_eq!(read_out(), gusted_out);
+    }
+
+    #[test]
+    fn vrm_parse_colliders_rejects_nan_negative_and_fractional_tags_and_step_is_atomic() {
+        let mut out = Vec::new();
+        for bad_tag in [f32::NAN, f32::INFINITY, -1.0, 0.5, 3.0] {
+            let buf = [bad_tag, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0];
+            assert!(
+                parse_colliders(&buf, 0, 1, &mut out).is_err(),
+                "tag {bad_tag:?} must fail"
+            );
+        }
+
+        assert_eq!(vrm_begin_init(), 1);
+        write_staging(&[0.0, 0.0, 0.0, 0.0, -0.1, 0.0, 0.0, -0.2, 0.0]);
+        assert_eq!(vrm_add_chain(0, 3), 1);
+        for i in 0..3usize {
+            let a = i as f32 * (std::f32::consts::TAU / 3.0);
+            let (s, c) = sin_cos(a);
+            write_staging(&[
+                0.1 * s,
+                -0.05,
+                0.1 * c,
+                0.14 * s,
+                -0.2,
+                0.14 * c,
+                0.18 * s,
+                -0.35,
+                0.18 * c,
+            ]);
+            assert_eq!(vrm_add_chain(1, 3), 1);
+        }
+        write_staging(&[
+            0.0, 1.4, 0.0, 0.0, 0.0, 0.0, 1.0,
+            0.0, 0.9, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ]);
+        assert_eq!(vrm_finalize_init(), 1);
+        assert_eq!(vrm_toggle_spin_gust(), 1);
+
+        let before_tick = vrm_tick();
+        let before_spin = vrm_spin_angle();
+        let before_digest = digest_all();
+
+        let mut bad_roots = vec![
+            0.1, 1.4, 0.0, 0.0, 0.0, 0.0, 1.0,
+            0.1, 0.9, 0.0, 0.0, 0.0, 0.0, 1.0,
+            0.0, 0.85, 0.1,
+            f32::NAN, 0.85, 0.1,
+            0.0, 0.85, -0.1,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0,
+        ];
+        write_staging(&bad_roots);
+        assert_eq!(vrm_step(1, 1), 0);
+        assert_eq!(vrm_tick(), before_tick);
+        assert_eq!(vrm_spin_angle().to_bits(), before_spin.to_bits());
+        assert_eq!(digest_all(), before_digest);
+
+        bad_roots[17] = 0.1;
+        let skirt_col_tag_idx = 14 + 3 * 3 + 9;
+        bad_roots[skirt_col_tag_idx] = f32::NAN;
+        write_staging(&bad_roots);
+        assert_eq!(vrm_step(1, 1), 0);
+        assert_eq!(vrm_tick(), before_tick);
+        assert_eq!(vrm_spin_angle().to_bits(), before_spin.to_bits());
+        assert_eq!(digest_all(), before_digest);
     }
 }

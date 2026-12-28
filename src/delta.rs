@@ -77,6 +77,7 @@ mod engine {
             quant: DeltaQuantConfig,
             checked: bool,
         ) -> Res<Sample<Self>>;
+        fn quantize_pos(pos: Self::Pos, bits: u8) -> Res<Self::Pos>;
         fn position(
             base: Option<Self::Pos>,
             pos: Self::Pos,
@@ -139,9 +140,15 @@ mod engine {
             self.staged.clear();
             let mut status = Ok(());
             D::visit(w, |id, pos, rot| {
-                match D::sample(w, id, pos, rot, self.quant, checked) {
-                    Ok(sample) => self.staged.push((id, sample)),
-                    Err(e) => status = Err(e),
+                if checked {
+                    match D::sample(w, id, pos, rot, self.quant, true) {
+                        Ok(sample) => self.staged.push((id, sample)),
+                        Err(e) => status = Err(e),
+                    }
+                } else if let Ok(qpos) = D::quantize_pos(pos, self.quant.position_frac_bits)
+                    && let Ok(sample) = D::sample(w, id, qpos, rot, self.quant, true)
+                {
+                    self.staged.push((id, sample));
                 }
             });
             self.staged.sort_unstable_by_key(|v| v.0);
@@ -604,6 +611,10 @@ mod engine {
                             }
                         });
                     }
+                    fn quantize_pos(pos: $pos, bits: u8) -> Res<$pos> {
+                        let dp = DeltaPosition2d::absolute_dvec2(pos.into(), bits)?;
+                        dp.$resolve($pos::default(), bits)
+                    }
                     fn position(
                         base: Option<$pos>,
                         pos: $pos,
@@ -783,6 +794,10 @@ mod engine {
                         f(id, tf.p, tf.q);
                     }
                 });
+            }
+            fn quantize_pos(pos: P, bits: u8) -> Res<P> {
+                let dp = DeltaPosition3d::absolute_dvec3(pos.to_dvec3(), bits)?;
+                Self::resolve(dp, P::default(), bits)
             }
             fn position(base: Option<P>, pos: P, bits: u8) -> Res<(P, Option<DeltaPosition3d>)> {
                 let dp = match base {

@@ -63,6 +63,7 @@ jobs:
             tools/solver-lab
             bench
             fuzz
+            website/wasm-demo
 
       - name: Check boundaries and publication plan
         run: |
@@ -101,6 +102,7 @@ jobs:
         run: |
           cargo nextest run --locked --manifest-path tools/solver-lab/Cargo.toml --config-file .config/nextest.toml --profile ci
           cargo check --locked --manifest-path bench/Cargo.toml --all-targets --all-features
+          cargo nextest run --locked --manifest-path bench/Cargo.toml --config-file .config/nextest.toml --profile ci
           cargo check --locked --manifest-path fuzz/Cargo.toml --all-targets
           cargo test --locked --manifest-path website/wasm-demo/Cargo.toml --lib
 
@@ -318,7 +320,31 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
-          for ex in hello_2d joints_and_terrain_2d hello_3d character_virtual vehicle_3d ragdoll_active joints_3d scene_queries custom_constraints rollback_netcode large_world_f64 ecs_custom_scheduler; do
+          for ex in \
+            anime_hair_and_skirt \
+            binary_persistence_and_reconcile \
+            breakable_and_mechanical_joints \
+            buoyancy_and_destruction \
+            character_virtual \
+            custom_constraints \
+            debug_and_diagnostics \
+            delta_netcode_and_live_inspector \
+            ecs_custom_scheduler \
+            hello_2d \
+            hello_3d \
+            joints_3d \
+            joints_and_terrain_2d \
+            large_world_f64 \
+            motorcycle_and_tracked \
+            offline_recording_diff \
+            physics_control_ragdoll_ik \
+            ragdoll_active \
+            rollback_netcode \
+            scene_queries \
+            softbody_cloth_and_volume \
+            vehicle_3d \
+            voxel_and_vhacd \
+            wheel_car_and_wind_2d; do
             cargo run --locked --all-features --example "$ex"
           done
           cargo run --locked -p verim --example verim_simd_parity

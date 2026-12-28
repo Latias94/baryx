@@ -720,7 +720,8 @@ mod command_stream_recording_2d_tests {
                 let b = spawned[1];
                 cmds.push(RecordedCommand2d::CreateJoint {
                     desc: d2::JointDesc2d::distance(a, b, d2::Vec2::ZERO, d2::Vec2::ZERO, 1.2)
-                        .with_break_force(150.0),
+                        .with_break_force(150.0)
+                        .into(),
                 });
             }
             if tick % 111 == 0 {
@@ -2147,6 +2148,32 @@ mod i4b_closure_tests {
         assert_eq!(
             dst.canonical_digest(DigestMode::ExactInternal).unwrap(),
             replayer.frame(6).unwrap().digest
+        );
+
+        let mut forced = WorldRecorder2d::try_new(dt, "cust-2d-forced")
+            .unwrap()
+            .with_keyframe_interval(100);
+        assert_eq!(
+            forced.record_keyframe(&wa, Some("missing-reg")),
+            Err(PhysicsError::BinaryCapabilityMissing)
+        );
+        forced
+            .record_keyframe_with_registry(&wa, &reg, Some("forced-kf"))
+            .unwrap();
+        let forced_bytes = forced.to_bytes().unwrap();
+        let forced_rep = WorldReplayer2d::from_bytes(&forced_bytes).unwrap();
+        let mut forced_dst = d2::World2d::new();
+        assert_eq!(
+            forced_rep
+                .restore_frame_with_registry(0, &mut forced_dst, &reg)
+                .unwrap(),
+            wa.step_index()
+        );
+        assert_eq!(
+            forced_dst
+                .canonical_digest(DigestMode::ExactInternal)
+                .unwrap(),
+            wa.canonical_digest(DigestMode::ExactInternal).unwrap()
         );
         // With registry + custom stepper, seeking to non-keyframe 4 also succeeds.
         let mut stepped = 0u32;

@@ -80,14 +80,36 @@ pub(super) struct LoadedTrack {
     pub(super) loaded_index: Option<usize>,
 }
 
+fn map_recording_err(e: PhysicsError) -> &'static str {
+    match e {
+        PhysicsError::BinaryChecksum => "BARYXREC checksum mismatch",
+        PhysicsError::BinarySchema => "Unsupported BARYXREC schema or world kind",
+        PhysicsError::CapacityExceeded | PhysicsError::BinaryLimitExceeded { .. } => {
+            "BARYXREC archive exceeds defensive limits"
+        }
+        _ => "Malformed BARYXREC archive",
+    }
+}
+
+fn map_keyframe_err(e: PhysicsError) -> &'static str {
+    match e {
+        PhysicsError::BinaryCapabilityMissing => {
+            "Keyframe requires registered extension unavailable in Web Replayer"
+        }
+        PhysicsError::BinaryChecksum => {
+            "Sparse replay digest diverged from recorded frame (missing host input)"
+        }
+        PhysicsError::BinarySchema => "Unsupported BARYXWLD schema in keyframe",
+        PhysicsError::CapacityExceeded | PhysicsError::BinaryLimitExceeded { .. } => {
+            "Keyframe exceeds Web Replayer memory limits"
+        }
+        _ => "Failed to decode BARYXWLD keyframe",
+    }
+}
+
 impl LoadedTrack {
     pub(super) fn from_bytes(bytes: Vec<u8>) -> Result<Self, &'static str> {
-        let map_err = |e: PhysicsError| match e {
-            PhysicsError::BinaryChecksum => "BARYXREC checksum mismatch",
-            PhysicsError::BinarySchema => "Unsupported BARYXREC schema or world kind",
-            PhysicsError::CapacityExceeded => "BARYXREC archive exceeds defensive limits",
-            _ => "Malformed BARYXREC archive",
-        };
+        let map_err = map_recording_err;
         let limits = RecordingLimits::default();
         let owned_frames = |src: Vec<baryx::recording::RecordingFrame>| -> Vec<StoredFrame> {
             src.into_iter()
@@ -292,19 +314,7 @@ impl LoadedTrack {
             .ok_or("Missing BARYXWLD keyframe blob")?;
         let limits = BinaryLimits::default();
 
-        let err_label = |e: PhysicsError| -> &'static str {
-            match e {
-                PhysicsError::BinaryCapabilityMissing => {
-                    "Keyframe requires registered extension unavailable in Web Replayer"
-                }
-                PhysicsError::BinaryChecksum => {
-                    "Sparse replay digest diverged from recorded frame (missing host input)"
-                }
-                PhysicsError::BinarySchema => "Unsupported BARYXWLD schema in keyframe",
-                PhysicsError::CapacityExceeded => "Keyframe exceeds Web Replayer memory limits",
-                _ => "Failed to decode BARYXWLD keyframe",
-            }
-        };
+        let err_label = map_keyframe_err;
 
         match &mut self.world {
             WorldSlot::D2(w) => {
@@ -420,5 +430,28 @@ impl DivergenceKind {
             Self::Timestep => "timestep",
             Self::WorldKind => "world_kind",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use baryx::foundation::error::BinaryLimitKind;
+
+    #[test]
+    fn replayer_classifies_binary_limit_exceeded_as_limit_error() {
+        let err = PhysicsError::BinaryLimitExceeded {
+            kind: BinaryLimitKind::TotalBytes,
+            limit: 1024,
+            requested: 2048,
+        };
+        assert_eq!(
+            map_recording_err(err),
+            "BARYXREC archive exceeds defensive limits"
+        );
+        assert_eq!(
+            map_keyframe_err(err),
+            "Keyframe exceeds Web Replayer memory limits"
+        );
     }
 }

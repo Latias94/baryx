@@ -1,8 +1,8 @@
 use super::*;
 use crate::delta::{DeltaLimits, decode_delta_header};
 use baryx_foundation::{
-    binary::{BinaryReader as Reader, BinaryWriter as Writer, WorldKind},
-    error::PhysicsError,
+    binary::{BinaryLimits, BinaryReader as Reader, BinaryWriter as Writer, WorldKind},
+    error::{BinaryLimitKind, PhysicsError},
     id::BodyId,
 };
 use core::fmt::Write as _;
@@ -308,6 +308,152 @@ geometries! {
     10 => HalfSpace { normal, offset },
     11 => RoundedTaperedCylinder { half_height, top_radius, bottom_radius, convex_radius },
 }
+const MAX_LABEL_BYTES: usize = 65_536;
+
+fn all_finite_f32<const N: usize>(vals: &[f32; N]) -> bool {
+    vals.iter().all(|v| v.is_finite())
+}
+
+fn validate_body(b: &LiveInspectorBody, err: PhysicsError) -> Result<()> {
+    if b.kind > 2 {
+        return Err(err);
+    }
+    if !all_finite_f32(&b.pos)
+        || !all_finite_f32(&b.rot)
+        || !all_finite_f32(&b.vel)
+        || !all_finite_f32(&b.half_extents)
+        || !all_finite_f32(&b.center)
+        || !all_finite_f32(&b.com)
+    {
+        return Err(PhysicsError::NonFinite);
+    }
+    if b.half_extents.iter().any(|&v| v < 0.0) {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn validate_geometry(g: &LiveInspectorGeometry, err: PhysicsError) -> Result<()> {
+    use LiveInspectorGeometry::*;
+    match *g {
+        Empty | Convex { .. } | Mesh { .. } | HeightField { .. } => Ok(()),
+        Ball { center, radius } => {
+            if !all_finite_f32(&center) || !radius.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            (radius >= 0.0).then_some(()).ok_or(err)
+        }
+        Box { half_extents } => {
+            if !all_finite_f32(&half_extents) {
+                return Err(PhysicsError::NonFinite);
+            }
+            half_extents
+                .iter()
+                .all(|&v| v >= 0.0)
+                .then_some(())
+                .ok_or(err)
+        }
+        Capsule {
+            a,
+            b,
+            radius_a,
+            radius_b,
+        } => {
+            if !all_finite_f32(&a)
+                || !all_finite_f32(&b)
+                || !radius_a.is_finite()
+                || !radius_b.is_finite()
+            {
+                return Err(PhysicsError::NonFinite);
+            }
+            (radius_a >= 0.0 && radius_b >= 0.0)
+                .then_some(())
+                .ok_or(err)
+        }
+        Cylinder {
+            half_height,
+            top_radius,
+            bottom_radius,
+        } => {
+            if !half_height.is_finite() || !top_radius.is_finite() || !bottom_radius.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            (half_height >= 0.0 && top_radius >= 0.0 && bottom_radius >= 0.0)
+                .then_some(())
+                .ok_or(err)
+        }
+        RoundedTaperedCylinder {
+            half_height,
+            top_radius,
+            bottom_radius,
+            convex_radius,
+        } => {
+            if !half_height.is_finite()
+                || !top_radius.is_finite()
+                || !bottom_radius.is_finite()
+                || !convex_radius.is_finite()
+            {
+                return Err(PhysicsError::NonFinite);
+            }
+            (half_height >= 0.0
+                && top_radius >= 0.0
+                && bottom_radius >= 0.0
+                && convex_radius >= 0.0)
+                .then_some(())
+                .ok_or(err)
+        }
+        Segment { a, b, .. } => {
+            if !all_finite_f32(&a) || !all_finite_f32(&b) {
+                return Err(PhysicsError::NonFinite);
+            }
+            Ok(())
+        }
+        Voxels { voxel_size, .. } => {
+            if !all_finite_f32(&voxel_size) {
+                return Err(PhysicsError::NonFinite);
+            }
+            voxel_size.iter().all(|&v| v > 0.0).then_some(()).ok_or(err)
+        }
+        HalfSpace { normal, offset } => {
+            if !all_finite_f32(&normal) || !offset.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            let len_sq = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
+            (len_sq.is_finite() && len_sq > 0.0)
+                .then_some(())
+                .ok_or(err)
+        }
+    }
+}
+
+fn validate_shape(s: &LiveInspectorShape, err: PhysicsError) -> Result<()> {
+    if !all_finite_f32(&s.pos) || !all_finite_f32(&s.rot) {
+        return Err(PhysicsError::NonFinite);
+    }
+    validate_geometry(&s.geometry, err)
+}
+
+fn validate_contact(c: &LiveInspectorContact, err: PhysicsError) -> Result<()> {
+    if !all_finite_f32(&c.point) || !all_finite_f32(&c.normal) || !c.normal_impulse.is_finite() {
+        return Err(PhysicsError::NonFinite);
+    }
+    (c.normal_impulse >= 0.0).then_some(()).ok_or(err)
+}
+
+fn validate_chunk(c: &LiveInspectorChunk) -> Result<()> {
+    if !all_finite_f32(&c.min) || !all_finite_f32(&c.max) {
+        return Err(PhysicsError::NonFinite);
+    }
+    Ok(())
+}
+
+fn validate_line(l: &LiveInspectorLine) -> Result<()> {
+    if !all_finite_f32(&l.a) || !all_finite_f32(&l.b) {
+        return Err(PhysicsError::NonFinite);
+    }
+    Ok(())
+}
+
 fn length(w: &mut Writer<'_>, n: usize) -> Result<()> {
     w.u32(n.try_into().map_err(|_| PhysicsError::CapacityExceeded)?)
 }
@@ -318,25 +464,46 @@ fn write_list<T: Field>(w: &mut Writer<'_>, items: &[T]) -> Result<()> {
     }
     Ok(())
 }
-fn read_list<T: Field>(r: &mut Reader<'_>, out: &mut Vec<T>) -> Result<()> {
+fn read_list_limited<T: Field>(
+    r: &mut Reader<'_>,
+    out: &mut Vec<T>,
+    kind: BinaryLimitKind,
+    max_count: usize,
+    mut validate: impl FnMut(&T) -> Result<()>,
+) -> Result<()> {
     let n = r.u32()? as usize;
+    if n > max_count {
+        return Err(PhysicsError::BinaryLimitExceeded {
+            kind,
+            limit: max_count,
+            requested: n,
+        });
+    }
     out.clear();
     // Never reserve according to an untrusted count. Grow only for complete records.
     for _ in 0..n {
         let item = T::get(r)?;
+        validate(&item)?;
         out.try_reserve(1)
             .map_err(|_| PhysicsError::CapacityExceeded)?;
         out.push(item);
     }
     Ok(())
 }
-fn blob<'a>(r: &mut Reader<'a>) -> Result<&'a [u8]> {
+fn blob_limited<'a>(r: &mut Reader<'a>, max_len: usize) -> Result<&'a [u8]> {
     let n = r.u32()? as usize;
+    if n > max_len {
+        return Err(PhysicsError::BinaryLimitExceeded {
+            kind: BinaryLimitKind::TotalBytes,
+            limit: max_len,
+            requested: n,
+        });
+    }
     r.bytes(n)
 }
 impl LiveInspectorFrame {
-    fn check_delta(&self, bytes: &[u8]) -> Result<()> {
-        let (h, _) = decode_delta_header(bytes, DeltaLimits::default())?;
+    fn check_delta(&self, bytes: &[u8], limits: DeltaLimits) -> Result<()> {
+        let (h, _) = decode_delta_header(bytes, limits)?;
         let kind = match (self.dim, self.is_f64) {
             (2, false) => WorldKind::World2d,
             (2, true) => WorldKind::World2dF64,
@@ -349,10 +516,63 @@ impl LiveInspectorFrame {
         }
         Ok(())
     }
+    fn validate_for_write(&self, delta: Option<&[u8]>) -> Result<bool> {
+        if !matches!(self.dim, 2 | 3) {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        if !self.origin.iter().all(|v| v.is_finite()) || !self.fixed_dt.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        if self.fixed_dt <= 0.0 {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        if self.label.len() > MAX_LABEL_BYTES {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        let exact = delta.is_none() && !self.world_positions.is_empty();
+        if exact && (!self.is_f64 || self.world_positions.len() != self.bodies.len()) {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        if let Some(bytes) = delta {
+            u32::try_from(bytes.len()).map_err(|_| PhysicsError::CapacityExceeded)?;
+            self.check_delta(bytes, DeltaLimits::default())?;
+        } else {
+            u32::try_from(self.bodies.len()).map_err(|_| PhysicsError::CapacityExceeded)?;
+            for b in &self.bodies {
+                validate_body(b, PhysicsError::InvalidParameter)?;
+            }
+            for position in &self.world_positions {
+                if !position.iter().all(|v| v.is_finite()) {
+                    return Err(PhysicsError::NonFinite);
+                }
+            }
+        }
+        u32::try_from(self.shapes.len()).map_err(|_| PhysicsError::CapacityExceeded)?;
+        for s in &self.shapes {
+            validate_shape(s, PhysicsError::InvalidParameter)?;
+        }
+        u32::try_from(self.contacts.len()).map_err(|_| PhysicsError::CapacityExceeded)?;
+        for c in &self.contacts {
+            validate_contact(c, PhysicsError::InvalidParameter)?;
+        }
+        u32::try_from(self.chunks.len()).map_err(|_| PhysicsError::CapacityExceeded)?;
+        for c in &self.chunks {
+            validate_chunk(c)?;
+        }
+        u32::try_from(self.lines.len()).map_err(|_| PhysicsError::CapacityExceeded)?;
+        for l in &self.lines {
+            validate_line(l)?;
+        }
+        u32::try_from(self.telemetry.extensions.len())
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        Ok(exact)
+    }
     /// Replace out with a BARYXLI2 keyframe (None) or an incremental message
     /// (Some authenticated BARYXDLT packet at this tick). Synchronize the delta
     /// encoder at each keyframe. Body positions in keyframes are camera-relative,
     /// whereas deltas use world coordinates. Send another keyframe on topology changes.
+    ///
+    /// Validation completes before `out` is cleared so errors leave `out` intact.
     ///
     /// Layout: magic, dimension, double flag, payload tag, tick, digest, origin,
     /// timestep, UTF-8 label, profile, stats, awake/sleeping islands, optional
@@ -361,21 +581,12 @@ impl LiveInspectorFrame {
     /// Payload tag 0 carries the original body list, 1 carries a delta and 2
     /// adds one absolute f64 triple per body immediately after the body list.
     pub fn write_binary(&self, delta: Option<&[u8]>, out: &mut Vec<u8>) -> Result<()> {
-        if !matches!(self.dim, 2 | 3) {
-            return Err(PhysicsError::InvalidParameter);
-        }
-        if let Some(bytes) = delta {
-            self.check_delta(bytes)?;
-        }
+        let exact = self.validate_for_write(delta)?;
         out.clear();
         let w = &mut Writer::new(out);
         w.bytes(LIVE_INSPECTOR_BINARY_MAGIC)?;
         w.u8(self.dim)?;
         self.is_f64.put(w)?;
-        let exact = delta.is_none() && !self.world_positions.is_empty();
-        if exact && (!self.is_f64 || self.world_positions.len() != self.bodies.len()) {
-            return Err(PhysicsError::InvalidParameter);
-        }
         w.u8(if exact { 2 } else { u8::from(delta.is_some()) })?;
         w.u64(self.tick)?;
         w.bytes(&self.digest)?;
@@ -407,10 +618,29 @@ impl LiveInspectorFrame {
         write_list(w, &self.lines)?;
         write_list(w, &self.telemetry.extensions)
     }
-    /// Refill this frame from binary v2. Returns None for a full keyframe.
-    /// For a delta, bodies is empty and the returned slice borrows the original
-    /// packet for the matching DeltaDecoder. Discard partial output on error.
+    /// Refill this frame from binary v2 using default defensive [`BinaryLimits`].
+    /// Returns `None` for a full keyframe. For a delta, `bodies` is empty and
+    /// the returned slice borrows the original packet for the matching `DeltaDecoder`.
+    /// Discard partial output on error.
     pub fn decode_binary_into<'a>(&mut self, bytes: &'a [u8]) -> Result<Option<&'a [u8]>> {
+        self.decode_binary_with_limits_into(bytes, BinaryLimits::default())
+    }
+    /// Refill this frame from binary v2 while enforcing caller-supplied [`BinaryLimits`].
+    /// Returns `None` for a full keyframe. For a delta, `bodies` is empty and
+    /// the returned slice borrows the original packet for the matching `DeltaDecoder`.
+    /// Discard partial output on error.
+    pub fn decode_binary_with_limits_into<'a>(
+        &mut self,
+        bytes: &'a [u8],
+        limits: BinaryLimits,
+    ) -> Result<Option<&'a [u8]>> {
+        if bytes.len() > limits.max_total_bytes {
+            return Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::TotalBytes,
+                limit: limits.max_total_bytes,
+                requested: bytes.len(),
+            });
+        }
         let r = &mut Reader::new(bytes);
         if r.bytes(8)? != LIVE_INSPECTOR_BINARY_MAGIC {
             return Err(PhysicsError::BinarySchema);
@@ -429,7 +659,11 @@ impl LiveInspectorFrame {
         self.digest.copy_from_slice(r.bytes(32)?);
         self.origin = Field::get(r)?;
         self.fixed_dt = r.finite_f32()?;
-        let label = core::str::from_utf8(blob(r)?).map_err(|_| MALFORMED)?;
+        if self.fixed_dt <= 0.0 {
+            return Err(MALFORMED);
+        }
+        let label_limit = limits.max_total_bytes.min(MAX_LABEL_BYTES);
+        let label = core::str::from_utf8(blob_limited(r, label_limit)?).map_err(|_| MALFORMED)?;
         self.label.clear();
         self.label
             .try_reserve(label.len())
@@ -445,25 +679,70 @@ impl LiveInspectorFrame {
             None
         };
         self.world_positions.clear();
+        let delta_limits = DeltaLimits {
+            max_bodies: limits.max_bodies,
+            max_removed: limits.max_bodies,
+            max_total_bytes: limits.max_total_bytes,
+        };
         let delta = if payload == 1 {
-            let packet = blob(r)?;
-            self.check_delta(packet)?;
+            let packet = blob_limited(r, limits.max_total_bytes)?;
+            self.check_delta(packet, delta_limits)?;
             self.bodies.clear();
             Some(packet)
         } else {
-            read_list(r, &mut self.bodies)?;
+            read_list_limited(
+                r,
+                &mut self.bodies,
+                BinaryLimitKind::Bodies,
+                limits.max_bodies,
+                |b| validate_body(b, MALFORMED),
+            )?;
             if payload == 2 {
                 for _ in &self.bodies {
-                    self.world_positions.push(Field::get(r)?);
+                    let pos = <[f64; 3]>::get(r)?;
+                    self.world_positions
+                        .try_reserve(1)
+                        .map_err(|_| PhysicsError::CapacityExceeded)?;
+                    self.world_positions.push(pos);
                 }
             }
             None
         };
-        read_list(r, &mut self.shapes)?;
-        read_list(r, &mut self.contacts)?;
-        read_list(r, &mut self.chunks)?;
-        read_list(r, &mut self.lines)?;
-        read_list(r, &mut self.telemetry.extensions)?;
+        read_list_limited(
+            r,
+            &mut self.shapes,
+            BinaryLimitKind::Shapes,
+            limits.max_shapes,
+            |s| validate_shape(s, MALFORMED),
+        )?;
+        read_list_limited(
+            r,
+            &mut self.contacts,
+            BinaryLimitKind::Shapes,
+            limits.max_shapes,
+            |c| validate_contact(c, MALFORMED),
+        )?;
+        read_list_limited(
+            r,
+            &mut self.chunks,
+            BinaryLimitKind::Bodies,
+            limits.max_bodies,
+            validate_chunk,
+        )?;
+        read_list_limited(
+            r,
+            &mut self.lines,
+            BinaryLimitKind::Shapes,
+            limits.max_shapes,
+            validate_line,
+        )?;
+        read_list_limited(
+            r,
+            &mut self.telemetry.extensions,
+            BinaryLimitKind::Bodies,
+            limits.max_bodies,
+            |_| Ok(()),
+        )?;
         if r.remaining() != 0 {
             return Err(MALFORMED);
         }
@@ -856,6 +1135,7 @@ mod tests {
             tick: 13,
             origin: [1e9, -1., 3.],
             label: "test".into(),
+            fixed_dt: 1.0 / 60.0,
             ..Default::default()
         };
         f.stats.joints = 7;
@@ -973,6 +1253,7 @@ mod tests {
         let mut f = LiveInspectorFrame {
             dim: 3,
             v: 1,
+            fixed_dt: 1.0 / 60.0,
             ..Default::default()
         };
         let rot = [0., 0., 0., 1.];
@@ -1002,5 +1283,122 @@ mod tests {
         let mut out = Vec::new();
         f.write_binary(None, &mut out).unwrap();
         assert!(out.len() + 10 <= 2 << 20);
+    }
+
+    #[test]
+    fn binary_limits_validation_and_write_atomicity() {
+        let mut f = LiveInspectorFrame {
+            v: 1,
+            dim: 3,
+            tick: 7,
+            fixed_dt: 1.0 / 60.0,
+            label: "ok".into(),
+            ..Default::default()
+        };
+        f.bodies.push(LiveInspectorBody {
+            id: 1,
+            kind: 2,
+            awake: true,
+            pos: [0.; 3],
+            rot: [0., 0., 0., 1.],
+            vel: [0.; 3],
+            half_extents: [0.5; 3],
+            center: [0.; 3],
+            com: [0.; 3],
+        });
+        f.shapes.push(LiveInspectorShape {
+            id: 1,
+            body_id: 1,
+            pos: [0.; 3],
+            rot: [0., 0., 0., 1.],
+            geometry: LiveInspectorGeometry::Ball {
+                center: [0.; 3],
+                radius: 0.5,
+            },
+        });
+        let mut valid = Vec::new();
+        f.write_binary(None, &mut valid).unwrap();
+
+        let mut dst = LiveInspectorFrame::default();
+        assert_eq!(
+            dst.decode_binary_with_limits_into(
+                &valid,
+                BinaryLimits {
+                    max_total_bytes: valid.len() - 1,
+                    ..BinaryLimits::default()
+                }
+            ),
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::TotalBytes,
+                limit: valid.len() - 1,
+                requested: valid.len(),
+            })
+        );
+        assert_eq!(
+            dst.decode_binary_with_limits_into(
+                &valid,
+                BinaryLimits {
+                    max_bodies: 0,
+                    ..BinaryLimits::default()
+                }
+            ),
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Bodies,
+                limit: 0,
+                requested: 1,
+            })
+        );
+        assert_eq!(
+            dst.decode_binary_with_limits_into(
+                &valid,
+                BinaryLimits {
+                    max_shapes: 0,
+                    ..BinaryLimits::default()
+                }
+            ),
+            Err(PhysicsError::BinaryLimitExceeded {
+                kind: BinaryLimitKind::Shapes,
+                limit: 0,
+                requested: 1,
+            })
+        );
+
+        let sentinel = alloc::vec![0xAA, 0xBB, 0xCC];
+        let mut preserved = sentinel.clone();
+        let mut bad_exact = f.clone();
+        bad_exact.world_positions.push([0.0; 3]);
+        assert_eq!(
+            bad_exact.write_binary(None, &mut preserved),
+            Err(PhysicsError::InvalidParameter)
+        );
+        assert_eq!(preserved, sentinel);
+
+        let mut bad_dt = valid.clone();
+        bad_dt[75..79].copy_from_slice(&0.0_f32.to_le_bytes());
+        assert_eq!(
+            dst.decode_binary_into(&bad_dt),
+            Err(PhysicsError::BinaryMalformed)
+        );
+
+        let mut bad_kind = valid.clone();
+        let body_kind_off = 75 + 4 + (4 + 2) + 32 + 20 + 8 + 1 + 4 + 8;
+        assert_eq!(bad_kind[body_kind_off], 2);
+        bad_kind[body_kind_off] = 255;
+        assert_eq!(
+            dst.decode_binary_into(&bad_kind),
+            Err(PhysicsError::BinaryMalformed)
+        );
+
+        let mut bad_radius = valid.clone();
+        let rad_needle = 0.5_f32.to_le_bytes();
+        let last_half = bad_radius
+            .windows(4)
+            .rposition(|w| w == rad_needle)
+            .expect("ball radius present");
+        bad_radius[last_half..last_half + 4].copy_from_slice(&(-1.0_f32).to_le_bytes());
+        assert_eq!(
+            dst.decode_binary_into(&bad_radius),
+            Err(PhysicsError::BinaryMalformed)
+        );
     }
 }

@@ -1641,4 +1641,58 @@ mod delta_audit_regressions {
             }
         }
     }
+
+    #[test]
+    fn sync_baseline_omits_unrepresentable_position_instead_of_poisoning_encoder() {
+        let quant = DeltaQuantConfig {
+            position_frac_bits: 52,
+            ..DeltaQuantConfig::default()
+        };
+
+        {
+            let mut world = d3::World3d::new();
+            let id = world
+                .create_body(d3::BodyDesc3d::dynamic_at(d3::Vec3::new(3000.0, 0.0, 0.0)))
+                .unwrap();
+            let mut enc = DeltaEncoder3d::try_new(quant).unwrap();
+            enc.sync_baseline(&world);
+
+            world
+                .set_body_transform(id, d3::Vec3::new(1.0, 0.0, 0.0), d3::Quat::IDENTITY)
+                .unwrap();
+            let mut out = Vec::new();
+            let frame = enc.encode_delta(&world, &mut out).unwrap();
+            assert_eq!(frame.bodies.len(), 1);
+            assert!(matches!(
+                frame.bodies[0].position,
+                Some(baryx::delta::DeltaPosition3d::Absolute(_))
+            ));
+        }
+
+        {
+            let mut world = d2::World2d::new();
+            let id = world
+                .create_body(d2::BodyDesc2d::dynamic_at(d2::Vec2::new(3000.0, 0.0)))
+                .unwrap();
+            let mut enc = DeltaEncoder2d::try_new(quant).unwrap();
+            enc.sync_baseline(&world);
+
+            world
+                .set_body_transform(
+                    id,
+                    d2::Transform2 {
+                        p: d2::Vec2::new(1.0, 0.0),
+                        q: d2::Rot2::IDENTITY,
+                    },
+                )
+                .unwrap();
+            let mut out = Vec::new();
+            let frame = enc.encode_delta(&world, &mut out).unwrap();
+            assert_eq!(frame.bodies.len(), 1);
+            assert!(matches!(
+                frame.bodies[0].position,
+                Some(baryx::delta::DeltaPosition2d::Absolute(_))
+            ));
+        }
+    }
 }

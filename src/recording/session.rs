@@ -203,7 +203,16 @@ impl<T: RecordableWorld> Recorder<T> {
     }
     /// Forces a keyframe regardless of the configured interval.
     pub fn record_keyframe(&mut self, world: &T, note: Option<&str>) -> Res {
-        self.append(world, &Default::default(), None, validate_note(note)?, true)
+        self.record_keyframe_with_registry(world, &Default::default(), note)
+    }
+    /// Forces a keyframe regardless of the configured interval using registered constraint codecs.
+    pub fn record_keyframe_with_registry(
+        &mut self,
+        world: &T,
+        registry: &T::Registry,
+        note: Option<&str>,
+    ) -> Res {
+        self.append(world, registry, None, validate_note(note)?, true)
     }
     fn append(
         &mut self,
