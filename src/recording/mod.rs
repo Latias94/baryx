@@ -14,7 +14,7 @@ use alloc::{
     vec::Vec,
 };
 #[cfg(any(feature = "2d", feature = "3d"))]
-use baryx_core::{CoefficientCombineRule, rollback::DigestMode};
+use baryx_core::CoefficientCombineRule;
 #[cfg(any(feature = "2d", feature = "3d"))]
 use baryx_foundation::binary::{BinaryLimits, BinaryReader, BinaryWriter, WorldKind, check_limit};
 #[cfg(any(feature = "2d", feature = "3d"))]
@@ -220,13 +220,7 @@ fn read_joint_id(r: &mut BinaryReader<'_>) -> Result<baryx_foundation::id::Joint
 }
 
 #[cfg(any(feature = "2d", feature = "3d"))]
-fn check_command_bytes_limit(bytes: &[u8]) -> Result<(), PhysicsError> {
-    check_limit(
-        BinaryLimitKind::CommandBytes,
-        bytes.len(),
-        MAX_COMMAND_BYTES_PER_FRAME,
-    )
-}
+mod wire;
 
 #[cfg(any(feature = "2d", feature = "3d"))]
 #[derive(Clone, Debug)]
@@ -467,23 +461,11 @@ impl<W: std::io::Write> StreamingRecorderCore<W> {
 enum ReplayerStorage<'a> {
     Borrowed(RecordingArchiveRef<'a>),
     Owned(DecodedRecording),
+    Source(&'a OwnedRecording),
 }
 
 #[cfg(any(feature = "2d", feature = "3d"))]
 impl<'a> ReplayerStorage<'a> {
-    fn decode(bytes: &'a [u8], limits: RecordingLimits) -> Result<Self, PhysicsError> {
-        if bytes.len() >= 8 && &bytes[..8] == STREAM_RECORDING_MAGIC {
-            return Ok(Self::Owned(decode_recording_owned(bytes, limits)?));
-        }
-        match decode_recording(bytes, limits) {
-            Ok(borrowed) => Ok(Self::Borrowed(borrowed)),
-            Err(PhysicsError::BinaryCapabilityMissing) => {
-                Ok(Self::Owned(decode_recording_owned(bytes, limits)?))
-            }
-            Err(e) => Err(e),
-        }
-    }
-
     fn from_decoded(
         decoded: DecodedRecording,
         limits: RecordingLimits,
@@ -529,6 +511,7 @@ impl<'a> ReplayerStorage<'a> {
         match self {
             Self::Borrowed(a) => a.header,
             Self::Owned(o) => o.header,
+            Self::Source(source) => source.header(),
         }
     }
 
@@ -536,6 +519,7 @@ impl<'a> ReplayerStorage<'a> {
         match self {
             Self::Borrowed(a) => a.label,
             Self::Owned(o) => &o.archive.label,
+            Self::Source(source) => source.label(),
         }
     }
 
@@ -543,6 +527,7 @@ impl<'a> ReplayerStorage<'a> {
         match self {
             Self::Borrowed(a) => a.frames.len(),
             Self::Owned(o) => o.archive.frames.len(),
+            Self::Source(source) => source.frame_count(),
         }
     }
 
@@ -550,6 +535,7 @@ impl<'a> ReplayerStorage<'a> {
         match self {
             Self::Borrowed(a) => a.frames.get(index).copied(),
             Self::Owned(o) => o.archive.frames.get(index).map(RecordingFrame::as_ref),
+            Self::Source(source) => source.frame(index),
         }
     }
 
@@ -557,6 +543,7 @@ impl<'a> ReplayerStorage<'a> {
         match self {
             Self::Borrowed(a) => a.find_tick(tick),
             Self::Owned(o) => o.find_tick(tick),
+            Self::Source(source) => source.find_tick(tick),
         }
     }
 
@@ -564,6 +551,7 @@ impl<'a> ReplayerStorage<'a> {
         match self {
             Self::Borrowed(a) => a.nearest_keyframe_at_or_before(index),
             Self::Owned(o) => o.nearest_keyframe_at_or_before(index),
+            Self::Source(source) => source.nearest_keyframe_at_or_before(index),
         }
     }
 
@@ -571,6 +559,7 @@ impl<'a> ReplayerStorage<'a> {
         match self {
             Self::Borrowed(a) => a.clone(),
             Self::Owned(o) => o.as_ref(),
+            Self::Source(source) => source.archive_ref(),
         }
     }
 }
@@ -617,7 +606,11 @@ fn diff_archives_with_restore<D>(
 }
 
 #[cfg(any(feature = "2d", feature = "3d"))]
+mod archive;
+#[cfg(any(feature = "2d", feature = "3d"))]
 mod session;
+#[cfg(any(feature = "2d", feature = "3d"))]
+pub use archive::OwnedRecording;
 #[cfg(any(feature = "2d", feature = "3d"))]
 pub use session::ReplayOptions;
 
@@ -625,14 +618,15 @@ pub use session::ReplayOptions;
 // recorder, streaming writer and replayer all use the same transaction contract.
 #[cfg(any(feature = "2d", feature = "3d"))]
 macro_rules! world_io {
-    ($command:ty,$registry:ty,$encode:ident,$decode:ident,$run:ident) => {
+    ($command:ty, $registry:ty, $encode:path, $decode:path, $run:path,
+     $digest:expr, $keyframe:path, $restore:path) => {
         type Command = $command;
         type Registry = $registry;
         fn tick(&self) -> u64 {
             self.step_index()
         }
         fn digest(&self) -> Result<[u8; 32], PhysicsError> {
-            self.state_digest(DigestMode::ExactInternal)
+            ($digest)(self)
         }
         fn step(&mut self, dt: f32) -> Result<(), PhysicsError> {
             self.step_with_scheduler(dt, &InlineScheduler)
@@ -642,7 +636,7 @@ macro_rules! world_io {
             out: &mut Vec<u8>,
             registry: &Self::Registry,
         ) -> Result<(), PhysicsError> {
-            self.encode_binary_state_with_registry(out, registry)
+            $keyframe(self, out, registry)
         }
         fn restore(
             &mut self,
@@ -650,7 +644,7 @@ macro_rules! world_io {
             registry: &Self::Registry,
             limits: BinaryLimits,
         ) -> Result<(), PhysicsError> {
-            self.decode_binary_state_with_registry_and_limits(bytes, registry, limits)
+            $restore(self, bytes, registry, limits)
         }
         fn transaction<T, E: From<PhysicsError>>(
             &mut self,
@@ -661,8 +655,8 @@ macro_rules! world_io {
         fn encode(commands: &[Self::Command], out: &mut Vec<u8>) -> Result<(), PhysicsError> {
             $encode(commands, out)
         }
-        fn decode(bytes: &[u8]) -> Result<Vec<Self::Command>, PhysicsError> {
-            $decode(bytes)
+        fn decode(bytes: &[u8], max_bytes: usize) -> Result<Vec<Self::Command>, PhysicsError> {
+            $decode(bytes, max_bytes)
         }
         fn apply(
             &mut self,
@@ -732,15 +726,14 @@ macro_rules! diff_api {
 /// 2D offline recording, command-stream replay, and dual-peer diffing helpers.
 #[cfg(feature = "2d")]
 mod d2;
-#[cfg(all(feature = "2d", feature = "std"))]
-pub use d2::StreamingWorldRecorder2d;
 #[cfg(all(feature = "2d", feature = "std", feature = "f64-world"))]
 pub use d2::StreamingWorldRecorder2dF64;
 #[cfg(feature = "2d")]
 pub use d2::{
-    RecordedCommand2d, RecordingDiffReport2d, ReplayOptions2d, WorldRecorder2d, WorldReplayer2d,
-    apply_commands_2d, apply_commands_2d_with_custom, capture_step_profile_2d, decode_commands_2d,
-    diff_recordings_2d, diff_recordings_2d_with_limits, diff_recordings_2d_with_registry,
+    RecordedCommand2d, RecordingDiffReport2d, ReplayOptions2d, WorldRecorder2d,
+    WorldRecorder2dCore, WorldReplayer2d, WorldReplayer2dCore, apply_commands_2d,
+    apply_commands_2d_with_custom, capture_step_profile_2d, decode_commands_2d, diff_recordings_2d,
+    diff_recordings_2d_with_limits, diff_recordings_2d_with_registry,
     diff_recordings_2d_with_worlds, diff_recordings_2d_with_worlds_and_registry,
     encode_commands_2d,
 };
@@ -752,6 +745,8 @@ pub use d2::{
     diff_recordings_2d_f64_with_registry, diff_recordings_2d_f64_with_worlds,
     diff_recordings_2d_f64_with_worlds_and_registry, encode_commands_2d_f64,
 };
+#[cfg(all(feature = "2d", feature = "std"))]
+pub use d2::{StreamingWorldRecorder2d, StreamingWorldRecorder2dCore};
 
 /// 3D offline recording, command-stream replay, and dual-peer diffing helpers.
 #[cfg(feature = "3d")]

@@ -10,25 +10,124 @@ use baryx_vehicle::{
 };
 use verim::math::{abs_f32, clamp_f32, sin_cos};
 
+/// Scene selectors used by the playground's numeric WASM interface.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SceneId {
+    #[default]
+    Pyramid = 0,
+    Tower = 1,
+    Tumbler = 2,
+    Character = 3,
+    Ragdoll = 4,
+    Rollback = 5,
+    Vehicle = 6,
+    JointBridge = 7,
+    Cloth = 8,
+    Buoyancy = 9,
+    BreakableBridge = 10,
+    VoxelTerrain = 11,
+    AnimeCloth = 12,
+    SuspensionCar = 13,
+    StressCitadel = 14,
+    PhysicsAreas = 15,
+    CableCrane = 16,
+    TrackedRamp = 17,
+}
+
+impl SceneId {
+    pub fn from_raw(id: u32) -> Option<Self> {
+        use SceneId::*;
+        const SCENES: [SceneId; 18] = [
+            Pyramid,
+            Tower,
+            Tumbler,
+            Character,
+            Ragdoll,
+            Rollback,
+            Vehicle,
+            JointBridge,
+            Cloth,
+            Buoyancy,
+            BreakableBridge,
+            VoxelTerrain,
+            AnimeCloth,
+            SuspensionCar,
+            StressCitadel,
+            PhysicsAreas,
+            CableCrane,
+            TrackedRamp,
+        ];
+        SCENES.get(id as usize).copied()
+    }
+
+    pub fn drop_at_pointer(self) -> bool {
+        matches!(
+            self,
+            Self::Cloth
+                | Self::Buoyancy
+                | Self::BreakableBridge
+                | Self::StressCitadel
+                | Self::PhysicsAreas
+        )
+    }
+
+    pub fn target_height(self) -> f32 {
+        use SceneId::*;
+        match self {
+            Pyramid => 4.,
+            Tower => 10.,
+            Tumbler => 0.,
+            Character => 1.5,
+            Ragdoll => 1.,
+            Rollback => 2.3,
+            Vehicle => 1.,
+            JointBridge => 2.2,
+            Cloth => 2.4,
+            Buoyancy => 0.,
+            BreakableBridge => 2.2,
+            VoxelTerrain => 1.,
+            AnimeCloth => 0.96,
+            SuspensionCar => 1.1,
+            StressCitadel => 2.8,
+            PhysicsAreas => 3.0,
+            CableCrane => 3.0,
+            TrackedRamp => 1.2,
+        }
+    }
+}
+
+pub enum SpaceActivity {
+    Rigid,
+    Walker(Walker),
+    Ragdoll {
+        pool: Box<RagdollPool3d>,
+        saved: Vec<u8>,
+    },
+    Vehicle(VehicleDemo),
+    Tracked(TrackedDemo),
+    Cloth {
+        controller: SoftBodyController3d,
+        saved: Vec<u8>,
+    },
+    Water(Water),
+    Areas(AreasDemo),
+    Cable(CableDemo),
+    Terrain(crate::draw::Terrain),
+}
+
+pub struct VehicleDemo {
+    pub controller: VehicleController3d,
+    pub phase: u8,
+    pub brake_ticks: u16,
+    saved: (u8, u16),
+}
+
 pub struct Space {
-    pub scene: u32,
+    pub scene: SceneId,
     pub world: World3d,
-    pub snapshot: World3dSnapshot,
-    saved_cloth: Vec<u8>,
-    saved_doll: Vec<u8>,
-    pub walker: Option<Walker>,
-    pub doll: Option<RagdollPool3d>,
-    pub vehicle: Option<VehicleController3d>,
-    pub vehicle_phase: u8,
-    pub vehicle_brake_ticks: u16,
-    saved_vehicle_phase: u8,
-    saved_vehicle_brake_ticks: u16,
-    pub tracked: Option<TrackedDemo>,
-    pub cloth: Option<SoftBodyController3d>,
-    pub water: Option<Water>,
-    pub areas: Option<AreasDemo>,
-    pub cable: Option<CableDemo>,
-    pub terrain: Option<crate::draw::Terrain>,
+    snapshot: World3dSnapshot,
+    pub activity: SpaceActivity,
     pub fractures: Vec<Fracture>,
     saved_fractures: Vec<Fracture>,
     pub blasts: Vec<Blast3d>,
@@ -93,35 +192,27 @@ fn block(world: &mut World3d, body: BodyDesc3d, half: Vec3) -> Res<BodyId> {
 }
 
 impl Space {
-    pub fn new(scene: u32) -> Res<Self> {
+    pub fn new(scene: SceneId) -> Res<Self> {
+        use SceneId::*;
         let mut world = World3d::new();
-        let mut walker = None;
-        let mut doll = None;
-        let mut vehicle = None;
-        let mut tracked = None;
-        let mut cloth = None;
-        let mut water = None;
-        let mut areas = None;
-        let mut cable = None;
-        let mut terrain = None;
         let floor_half = match scene {
-            6 => Vec3::new(9., 0.2, 12.),
-            14 => Vec3::new(16., 0.2, 16.),
-            15 => Vec3::new(11., 0.2, 8.),
-            16 => Vec3::new(16., 0.2, 10.),
-            17 => Vec3::new(10., 0.2, 13.),
+            Vehicle => Vec3::new(9., 0.2, 12.),
+            StressCitadel => Vec3::new(16., 0.2, 16.),
+            PhysicsAreas => Vec3::new(11., 0.2, 8.),
+            CableCrane => Vec3::new(16., 0.2, 10.),
+            TrackedRamp => Vec3::new(10., 0.2, 13.),
             _ => Vec3::new(9., 0.2, 7.),
         };
-        if scene != 11 {
-            let floor = if scene == 9 { -3. } else { 0. };
+        if scene != VoxelTerrain {
+            let floor = if scene == Buoyancy { -3. } else { 0. };
             block(
                 &mut world,
                 BodyDesc3d::static_at(Vec3::Y * (floor - 0.2)),
                 floor_half,
             )?;
         }
-        match scene {
-            1 => {
+        let activity = match scene {
+            Tower => {
                 world.set_config(SolverConfig {
                     substeps: 8,
                     ..Default::default()
@@ -133,8 +224,9 @@ impl Space {
                         Vec3::new(0.92, 0.2, 0.92),
                     )?;
                 }
+                SpaceActivity::Rigid
             }
-            3 => {
+            Character => {
                 for i in 0..6 {
                     let h = (i + 1) as f32 * 0.1;
                     block(
@@ -148,23 +240,26 @@ impl Space {
                     BodyDesc3d::kinematic_at(Vec3::new(3.5, 1., 0.)),
                     Vec3::new(1.5, 0.2, 1.2),
                 )?;
-                walker = Some(Walker {
+                SpaceActivity::Walker(Walker {
                     actor: Walker::start()?,
                     platform,
                     saved: Vec::new(),
                     commands: CommandBuffer3d::new(0, 0, 1),
-                });
+                })
             }
-            4 => {
+            Ragdoll => {
                 let asset = RagdollAsset3d::humanoid_preset()?;
                 let origin = BodyPose3d::new(Vec3::Y * 2.2, Quat::from_axis_angle(Vec3::Z, 0.4));
                 let mut animation = vec![origin; asset.bones().len()];
                 asset.write_bind_poses(origin, &mut animation)?;
                 let mut pool = RagdollPool3d::new(&mut world, asset, 1, origin)?;
                 pool.spawn(&mut world, RagdollMode::Dynamic, &animation, &animation, DT)?;
-                doll = Some(pool);
+                SpaceActivity::Ragdoll {
+                    pool: Box::new(pool),
+                    saved: Vec::new(),
+                }
             }
-            6 => {
+            Vehicle => {
                 // Four low speed bumps along Z to exercise independent wheel suspension.
                 for z in [-3.0, -1.0, 1.0, 3.0] {
                     block(
@@ -197,19 +292,30 @@ impl Space {
                     kind: DifferentialKind::Open,
                     torque_share: 1.0,
                 });
-                vehicle = Some(VehicleController3d::register(&mut world, 1, chassis, desc)?);
+                SpaceActivity::Vehicle(VehicleDemo {
+                    controller: VehicleController3d::register(&mut world, 1, chassis, desc)?,
+                    phase: 0,
+                    brake_ticks: 0,
+                    saved: (0, 0),
+                })
             }
-            8 => cloth = Some(trampoline(&mut world)?),
-            9 => water = Some(Water::new(&mut world)?),
-            11 => terrain = Some(basin(&mut world)?),
+            Cloth => SpaceActivity::Cloth {
+                controller: trampoline(&mut world)?,
+                saved: Vec::new(),
+            },
+            Buoyancy => SpaceActivity::Water(Water::new(&mut world)?),
+            VoxelTerrain => SpaceActivity::Terrain(basin(&mut world)?),
             // Scene 12 (Anime Hair & Skirt) is driven exclusively by the Three.js VRM stage +
             // `vrm_bridge.rs`; no legacy geometric fallback doll is instantiated here.
-            12 => {}
-            14 => build_stress_citadel(&mut world)?,
-            15 => areas = Some(AreasDemo::new(&mut world)?),
-            16 => cable = Some(CableDemo::new(&mut world)?),
-            17 => tracked = Some(TrackedDemo::new(&mut world)?),
-            7 | 10 => {
+            AnimeCloth => SpaceActivity::Rigid,
+            StressCitadel => {
+                build_stress_citadel(&mut world)?;
+                SpaceActivity::Rigid
+            }
+            PhysicsAreas => SpaceActivity::Areas(AreasDemo::new(&mut world)?),
+            CableCrane => SpaceActivity::Cable(CableDemo::new(&mut world)?),
+            TrackedRamp => SpaceActivity::Tracked(TrackedDemo::new(&mut world)?),
+            JointBridge | BreakableBridge => {
                 // Pre-sagged eight-plank revolute suspension bridge with natural slack and damping.
                 world.set_config(SolverConfig {
                     substeps: 8,
@@ -263,7 +369,7 @@ impl Space {
                     );
                     // Leave the abutments intact. The middle pin is the weakest link, with
                     // stronger outer pins so the boulder snaps the center first and cascades outward.
-                    world.create_joint(if scene == 10 && i > 0 {
+                    world.create_joint(if scene == BreakableBridge && i > 0 {
                         hinge.with_break_force(if i == 4 {
                             230.
                         } else if i == 3 || i == 5 {
@@ -296,9 +402,10 @@ impl Space {
                         Vec3::splat(0.36),
                     )?;
                 }
+                SpaceActivity::Rigid
             }
-            _ => {
-                let rows = if scene == 0 { 9 } else { 5 };
+            Pyramid | Rollback => {
+                let rows = if scene == Pyramid { 9 } else { 5 };
                 for row in 0..rows {
                     let width = rows - row;
                     for i in 0..width {
@@ -310,27 +417,15 @@ impl Space {
                         block(&mut world, BodyDesc3d::dynamic_at(p), Vec3::splat(0.5))?;
                     }
                 }
+                SpaceActivity::Rigid
             }
-        }
+            Tumbler | SuspensionCar => return Err(PhysicsError::InvalidParameter),
+        };
         Ok(Self {
             scene,
             world,
             snapshot: World3dSnapshot::default(),
-            saved_cloth: Vec::new(),
-            saved_doll: Vec::new(),
-            walker,
-            doll,
-            vehicle,
-            vehicle_phase: 0,
-            vehicle_brake_ticks: 0,
-            saved_vehicle_phase: 0,
-            saved_vehicle_brake_ticks: 0,
-            tracked,
-            cloth,
-            water,
-            areas,
-            cable,
-            terrain,
+            activity,
             fractures: Vec::new(),
             saved_fractures: Vec::new(),
             blasts: Vec::new(),
@@ -341,226 +436,107 @@ impl Space {
     }
 
     pub fn capture(&mut self) {
-        self.saved_cloth.clear();
-        self.saved_doll.clear();
-        if let Some(c) = &self.cloth {
-            c.capture_state(&mut self.saved_cloth);
-        }
-        if let Some(d) = &self.doll {
-            d.capture_state(&mut self.saved_doll);
-        }
         self.world.capture_snapshot(&mut self.snapshot);
-        if let Some(w) = &mut self.walker {
-            w.saved.clear();
-            w.actor.capture_state(&mut w.saved);
+        match &mut self.activity {
+            SpaceActivity::Cloth { controller, saved } => {
+                saved.clear();
+                controller.capture_state(saved);
+            }
+            SpaceActivity::Ragdoll { pool, saved } => {
+                saved.clear();
+                pool.capture_state(saved);
+            }
+            SpaceActivity::Walker(w) => {
+                w.saved.clear();
+                w.actor.capture_state(&mut w.saved);
+            }
+            SpaceActivity::Areas(a) => a.capture(),
+            SpaceActivity::Cable(c) => c.saved_reel_in = c.reel_in,
+            SpaceActivity::Tracked(t) => t.capture(),
+            SpaceActivity::Vehicle(v) => v.saved = (v.phase, v.brake_ticks),
+            _ => {}
         }
-        if let Some(a) = &mut self.areas {
-            a.capture();
-        }
-        if let Some(c) = &mut self.cable {
-            c.saved_reel_in = c.reel_in;
-        }
-        if let Some(t) = &mut self.tracked {
-            t.capture();
-        }
-        self.saved_vehicle_phase = self.vehicle_phase;
-        self.saved_vehicle_brake_ticks = self.vehicle_brake_ticks;
         self.saved_fractures.clone_from(&self.fractures);
         self.saved_blasts.clone_from(&self.blasts);
         self.saved_stress_wave_seq = self.stress_wave_seq;
     }
 
     pub fn restore(&mut self) -> Res {
-        if let Some(w) = &self.walker {
-            w.actor.validate_state(&w.saved)?;
-        }
-        if let Some(c) = &self.cloth {
-            c.validate_state(&self.saved_cloth)?;
-        }
-        if let Some(d) = &self.doll {
-            d.validate_state(&self.saved_doll)?;
+        match &self.activity {
+            SpaceActivity::Walker(w) => w.actor.validate_state(&w.saved)?,
+            SpaceActivity::Cloth { controller, saved } => controller.validate_state(saved)?,
+            SpaceActivity::Ragdoll { pool, saved } => pool.validate_state(saved)?,
+            _ => {}
         }
         self.world.restore_snapshot(&self.snapshot)?;
-        if let Some(c) = &mut self.cloth {
-            c.restore_state(&self.saved_cloth)?;
+        match &mut self.activity {
+            SpaceActivity::Cloth { controller, saved } => controller.restore_state(saved)?,
+            SpaceActivity::Ragdoll { pool, saved } => pool.restore_state(saved)?,
+            SpaceActivity::Walker(w) => w.actor.restore_state(&w.saved)?,
+            SpaceActivity::Areas(a) => a.restore()?,
+            SpaceActivity::Cable(c) => c.reel_in = c.saved_reel_in,
+            SpaceActivity::Tracked(t) => t.restore(),
+            SpaceActivity::Vehicle(v) => (v.phase, v.brake_ticks) = v.saved,
+            SpaceActivity::Terrain(terrain) => {
+                *terrain = crate::draw::Terrain::new(&self.world, terrain.shape)?
+            }
+            _ => {}
         }
-        if let Some(d) = &mut self.doll {
-            d.restore_state(&self.saved_doll)?;
-        }
-        if let Some(w) = &mut self.walker {
-            w.actor.restore_state(&w.saved)?;
-        }
-        if let Some(a) = &mut self.areas {
-            a.restore()?;
-        }
-        if let Some(c) = &mut self.cable {
-            c.reel_in = c.saved_reel_in;
-        }
-        if let Some(t) = &mut self.tracked {
-            t.restore();
-        }
-        self.vehicle_phase = self.saved_vehicle_phase;
-        self.vehicle_brake_ticks = self.saved_vehicle_brake_ticks;
         self.fractures.clone_from(&self.saved_fractures);
         self.blasts.clone_from(&self.saved_blasts);
         self.stress_wave_seq = self.saved_stress_wave_seq;
-        if let Some(terrain) = &mut self.terrain {
-            *terrain = crate::draw::Terrain::new(&self.world, terrain.shape)?;
-        }
         Ok(())
     }
 
     pub fn step(&mut self, tick: u32) -> Res {
-        if let Some(cloth) = &mut self.cloth {
-            let breeze = sin_cos((tick % 240) as f32 * (std::f32::consts::TAU / 240.)).0;
-            cloth.set_wind(Vec3::new(0.6, 1.8, 0.4) * breeze)?;
-            return cloth.step(&mut self.world, DT);
-        }
-        if let Some(water) = &mut self.water {
-            water.apply(&mut self.world)?;
-        }
-        if let Some(areas) = &mut self.areas {
-            areas.system.apply(&mut self.world, DT)?;
-        }
-        if let Some(walker) = &mut self.walker {
-            walker.update(&mut self.world, tick)?;
-        }
-        if let Some(cable) = &mut self.cable {
-            self.world
-                .update_cable_wrapping(cable.handle.constraint_id())?;
-        }
-        if let Some(tracked) = &mut self.tracked {
-            return tracked.step(&mut self.world);
-        }
-        if let Some(car) = &mut self.vehicle {
-            // Closed-loop Z-shuttle between z = -5.0 and z = +5.0 with Lyapunov-stable
-            // yaw-damped PD lane-centering for both Forward and Reverse gears.
-            let chassis = car.chassis();
-            let pose = self
-                .world
-                .body_transform(chassis)
-                .unwrap_or(BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY));
-            let (lin_v, ang_v) = self
-                .world
-                .body_velocity(chassis)
-                .unwrap_or((Vec3::ZERO, Vec3::ZERO));
-            let fwd = pose.q.rotate(Vec3::Z);
-
-            match self.vehicle_phase {
-                0 => {
-                    self.vehicle_brake_ticks = self.vehicle_brake_ticks.saturating_add(1);
-                    if self.vehicle_brake_ticks >= 20 {
-                        self.vehicle_phase = 1;
-                        self.vehicle_brake_ticks = 0;
-                    }
-                }
-                1 => {
-                    if pose.p.z >= 3.8 {
-                        self.vehicle_phase = 2;
-                        self.vehicle_brake_ticks = 0;
-                    }
-                }
-                2 => {
-                    self.vehicle_brake_ticks = self.vehicle_brake_ticks.saturating_add(1);
-                    if (abs_f32(lin_v.z) < 0.25 && self.vehicle_brake_ticks >= 18)
-                        || self.vehicle_brake_ticks >= 60
-                    {
-                        self.vehicle_phase = 3;
-                        self.vehicle_brake_ticks = 0;
-                    }
-                }
-                3 => {
-                    if pose.p.z <= -3.8 {
-                        self.vehicle_phase = 4;
-                        self.vehicle_brake_ticks = 0;
-                    }
-                }
-                _ => {
-                    self.vehicle_brake_ticks = self.vehicle_brake_ticks.saturating_add(1);
-                    if (abs_f32(lin_v.z) < 0.25 && self.vehicle_brake_ticks >= 18)
-                        || self.vehicle_brake_ticks >= 60
-                    {
-                        self.vehicle_phase = 1;
-                        self.vehicle_brake_ticks = 0;
-                    }
-                }
+        match &mut self.activity {
+            SpaceActivity::Cloth { controller, .. } => {
+                let breeze = sin_cos((tick % 240) as f32 * (std::f32::consts::TAU / 240.)).0;
+                controller.set_wind(Vec3::new(0.6, 1.8, 0.4) * breeze)?;
+                return controller.step(&mut self.world, DT);
             }
-
-            let input = match self.vehicle_phase {
-                0 => VehicleInput {
-                    brake: 0.25,
-                    ..Default::default()
-                },
-                1 => {
-                    let steer = clamp_f32(
-                        -(0.22 * pose.p.x + 0.90 * fwd.x + 0.25 * ang_v.y),
-                        -0.45,
-                        0.45,
-                    );
-                    let throttle = if lin_v.z < 5.2 { 0.48 } else { 0.0 };
-                    VehicleInput {
-                        throttle,
-                        steer,
-                        gear: Some(Gear::Forward(1)),
-                        ..Default::default()
-                    }
-                }
-                3 => {
-                    let steer = clamp_f32(
-                        -(0.22 * pose.p.x - 0.90 * fwd.x - 0.25 * ang_v.y),
-                        -0.45,
-                        0.45,
-                    );
-                    let throttle = if lin_v.z > -5.2 { 0.48 } else { 0.0 };
-                    VehicleInput {
-                        throttle,
-                        steer,
-                        gear: Some(Gear::Reverse),
-                        ..Default::default()
-                    }
-                }
-                _ => VehicleInput {
-                    brake: 1.0,
-                    ..Default::default()
-                },
-            };
-            car.step(&mut self.world, DT, input)
-        } else if let Some(pool) = &mut self.doll {
-            pool.step(&mut self.world, DT)
-        } else {
-            self.world.step(DT)?;
-            for event in self.world.broken_joints() {
-                // Breakable links all start at the positive end of a one-metre plank.
-                if let Some(pose) = self.world.body_transform(event.body_a) {
-                    self.fractures.push(Fracture {
-                        position: pose.p + pose.q.rotate(Vec3::X * 0.5),
-                        tick,
-                    });
-                }
+            SpaceActivity::Water(water) => water.apply(&mut self.world)?,
+            SpaceActivity::Areas(areas) => {
+                areas.system.apply(&mut self.world, DT)?;
             }
-            self.blasts.retain(|b| tick.wrapping_sub(b.tick) <= 45);
-            Ok(())
+            SpaceActivity::Walker(walker) => walker.update(&mut self.world, tick)?,
+            SpaceActivity::Cable(cable) => {
+                self.world
+                    .update_cable_wrapping(cable.handle.constraint_id())?;
+            }
+            SpaceActivity::Tracked(tracked) => return tracked.step(&mut self.world),
+            SpaceActivity::Vehicle(vehicle) => return vehicle.step(&mut self.world),
+            SpaceActivity::Ragdoll { pool, .. } => return pool.step(&mut self.world, DT),
+            _ => {}
         }
+        self.world.step(DT)?;
+        for event in self.world.broken_joints() {
+            // Breakable links all start at the positive end of a one-metre plank.
+            if let Some(pose) = self.world.body_transform(event.body_a) {
+                self.fractures.push(Fracture {
+                    position: pose.p + pose.q.rotate(Vec3::X * 0.5),
+                    tick,
+                });
+            }
+        }
+        self.blasts.retain(|b| tick.wrapping_sub(b.tick) <= 45);
+        Ok(())
     }
 
     pub fn active(&self) -> bool {
-        if let Some(a) = &self.areas {
-            return a.inverted;
+        match &self.activity {
+            SpaceActivity::Areas(a) => a.inverted,
+            SpaceActivity::Cable(c) => c.reel_in,
+            SpaceActivity::Tracked(t) => t.pivot,
+            SpaceActivity::Ragdoll { pool, .. } => pool
+                .instance(0)
+                .is_some_and(|i| matches!(i.mode(), RagdollMode::ActiveDrive { .. })),
+            _ => false,
         }
-        if let Some(c) = &self.cable {
-            return c.reel_in;
-        }
-        if let Some(t) = &self.tracked {
-            return t.pivot;
-        }
-        self.doll
-            .as_ref()
-            .and_then(|p| p.instance(0))
-            .is_some_and(|i| matches!(i.mode(), RagdollMode::ActiveDrive { .. }))
     }
 
     pub fn toggle(&mut self, tick: u32) -> Res {
-        if self.scene == 14 {
+        if self.scene == SceneId::StressCitadel {
             let center = Vec3::new(0.0, 2.2, 0.0);
             let _ = self
                 .world
@@ -574,15 +550,15 @@ impl Space {
             });
             return Ok(());
         }
-        if let Some(a) = &mut self.areas {
+        if let SpaceActivity::Areas(a) = &mut self.activity {
             return a.toggle();
         }
-        if let Some(c) = &mut self.cable {
+        if let SpaceActivity::Cable(c) = &mut self.activity {
             c.reel_in = !c.reel_in;
             let speed = if c.reel_in { -1.15 } else { 1.15 };
             return c.handle.set_reel(&mut self.world, speed, 2.2, 5.8);
         }
-        if let Some(t) = &mut self.tracked {
+        if let SpaceActivity::Tracked(t) = &mut self.activity {
             t.pivot = !t.pivot;
             return Ok(());
         }
@@ -595,7 +571,7 @@ impl Space {
                 max_torque: 290.,
             }
         };
-        if let Some(pool) = &mut self.doll {
+        if let SpaceActivity::Ragdoll { pool, .. } = &mut self.activity {
             pool.set_mode(&mut self.world, 0, mode)?;
             if matches!(mode, RagdollMode::ActiveDrive { .. }) {
                 let mut target: Vec<_> = pool.asset().bones().iter().map(|b| b.bind_pose).collect();
@@ -607,7 +583,7 @@ impl Space {
     }
 
     pub fn launch(&mut self, target: Vec3, direction: Vec3, tick: u32) -> Res {
-        if self.scene == 14 {
+        if self.scene == SceneId::StressCitadel {
             // Stress-test Drop Wave: spawns +12 dynamic shapes in a compact overhead ring (cap 360).
             let cx = clamp_f32(target.x, -6.0, 6.0);
             let cz = clamp_f32(target.z, -6.0, 6.0);
@@ -632,7 +608,7 @@ impl Space {
             }
             return Ok(());
         }
-        if self.scene == 15 {
+        if self.scene == SceneId::PhysicsAreas {
             // Drop a shape right into whichever PhysicsArea the user clicked.
             let px = clamp_f32(target.x, -6.2, 6.2);
             let pz = clamp_f32(target.z, -3.6, 3.6);
@@ -649,17 +625,20 @@ impl Space {
             attach(&mut self.world, desc, shape, 1.0)?;
             return Ok(());
         }
-        if self.scene == 16 {
+        if self.scene == SceneId::CableCrane {
             // Give the heavy wrecking ball a clean swing impulse toward the crate tower.
-            if let Some(c) = &self.cable {
+            if let SpaceActivity::Cable(c) = &self.activity {
                 self.world
                     .apply_impulse(c.ball, Vec3::new(1100.0, 120.0, 0.0))?;
             }
             return Ok(());
         }
-        if (8..=10).contains(&self.scene) {
+        if matches!(
+            self.scene,
+            SceneId::Cloth | SceneId::Buoyancy | SceneId::BreakableBridge
+        ) {
             let (width, depth, height, speed, density, shape) = match self.scene {
-                8 => (
+                SceneId::Cloth => (
                     1.55,
                     1.55,
                     5.4,
@@ -667,7 +646,7 @@ impl Space {
                     2.,
                     Shape3d::Sphere(Sphere3d::try_new(0.42)?),
                 ),
-                9 => (
+                SceneId::Buoyancy => (
                     4.5,
                     2.6,
                     3.2,
@@ -700,6 +679,97 @@ impl Space {
         sphere.density = 4.;
         self.world.attach_shape(id, sphere)?;
         self.world.apply_impulse(id, direction * 35. + Vec3::Y * 2.)
+    }
+}
+
+impl VehicleDemo {
+    fn step(&mut self, world: &mut World3d) -> Res {
+        // Closed-loop Z-shuttle between z = -5.0 and z = +5.0 with Lyapunov-stable
+        // yaw-damped PD lane-centering for both Forward and Reverse gears.
+        let chassis = self.controller.chassis();
+        let pose = world
+            .body_transform(chassis)
+            .unwrap_or(BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY));
+        let (lin_v, ang_v) = world
+            .body_velocity(chassis)
+            .unwrap_or((Vec3::ZERO, Vec3::ZERO));
+        let fwd = pose.q.rotate(Vec3::Z);
+
+        match self.phase {
+            0 => {
+                self.brake_ticks = self.brake_ticks.saturating_add(1);
+                if self.brake_ticks >= 20 {
+                    self.phase = 1;
+                    self.brake_ticks = 0;
+                }
+            }
+            1 => {
+                if pose.p.z >= 3.8 {
+                    self.phase = 2;
+                    self.brake_ticks = 0;
+                }
+            }
+            2 => {
+                self.brake_ticks = self.brake_ticks.saturating_add(1);
+                if (abs_f32(lin_v.z) < 0.25 && self.brake_ticks >= 18) || self.brake_ticks >= 60 {
+                    self.phase = 3;
+                    self.brake_ticks = 0;
+                }
+            }
+            3 => {
+                if pose.p.z <= -3.8 {
+                    self.phase = 4;
+                    self.brake_ticks = 0;
+                }
+            }
+            _ => {
+                self.brake_ticks = self.brake_ticks.saturating_add(1);
+                if (abs_f32(lin_v.z) < 0.25 && self.brake_ticks >= 18) || self.brake_ticks >= 60 {
+                    self.phase = 1;
+                    self.brake_ticks = 0;
+                }
+            }
+        }
+
+        let input = match self.phase {
+            0 => VehicleInput {
+                brake: 0.25,
+                ..Default::default()
+            },
+            1 => {
+                let steer = clamp_f32(
+                    -(0.22 * pose.p.x + 0.90 * fwd.x + 0.25 * ang_v.y),
+                    -0.45,
+                    0.45,
+                );
+                let throttle = if lin_v.z < 5.2 { 0.48 } else { 0.0 };
+                VehicleInput {
+                    throttle,
+                    steer,
+                    gear: Some(Gear::Forward(1)),
+                    ..Default::default()
+                }
+            }
+            3 => {
+                let steer = clamp_f32(
+                    -(0.22 * pose.p.x - 0.90 * fwd.x - 0.25 * ang_v.y),
+                    -0.45,
+                    0.45,
+                );
+                let throttle = if lin_v.z > -5.2 { 0.48 } else { 0.0 };
+                VehicleInput {
+                    throttle,
+                    steer,
+                    gear: Some(Gear::Reverse),
+                    ..Default::default()
+                }
+            }
+            _ => VehicleInput {
+                brake: 1.0,
+                ..Default::default()
+            },
+        };
+        self.controller.step(world, DT, input)
     }
 }
 
@@ -1217,10 +1287,9 @@ fn grid_from_cells(mut solid: impl FnMut(usize, usize, usize) -> bool) -> Res<Sh
 
 impl Space {
     pub fn excavate(&mut self, origin: Vec3, dir: Vec3) -> Res {
-        let terrain = self
-            .terrain
-            .as_mut()
-            .ok_or(PhysicsError::InvalidParameter)?;
+        let SpaceActivity::Terrain(terrain) = &mut self.activity else {
+            return Err(PhysicsError::InvalidParameter);
+        };
         self.world.sync_queries()?;
         let ray = Ray3d {
             origin,

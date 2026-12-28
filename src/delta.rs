@@ -75,7 +75,6 @@ mod engine {
             pos: Self::Pos,
             rot: Self::Orientation,
             quant: DeltaQuantConfig,
-            checked: bool,
         ) -> Res<Sample<Self>>;
         fn quantize_pos(pos: Self::Pos, bits: u8) -> Res<Self::Pos>;
         fn position(
@@ -136,22 +135,16 @@ mod engine {
     }
 
     impl<D: DeltaWorld> Baselines<D> {
-        fn capture(&mut self, w: &D::World, checked: bool) -> Res {
+        fn capture(&mut self, world: &D::World, position: impl Fn(D::Pos) -> Res<D::Pos>) -> Res {
             self.staged.clear();
             let mut status = Ok(());
-            D::visit(w, |id, pos, rot| {
-                if checked {
-                    match D::sample(w, id, pos, rot, self.quant, true) {
-                        Ok(sample) => self.staged.push((id, sample)),
-                        Err(e) => status = Err(e),
-                    }
-                } else if let Ok(qpos) = D::quantize_pos(pos, self.quant.position_frac_bits)
-                    && let Ok(sample) = D::sample(w, id, qpos, rot, self.quant, true)
-                {
-                    self.staged.push((id, sample));
+            D::visit(world, |id, pos, rot| {
+                match position(pos).and_then(|pos| D::sample(world, id, pos, rot, self.quant)) {
+                    Ok(sample) => self.staged.push((id, sample)),
+                    Err(error) => status = Err(error),
                 }
             });
-            self.staged.sort_unstable_by_key(|v| v.0);
+            self.staged.sort_unstable_by_key(|entry| entry.0);
             status
         }
         fn commit(&mut self, tick: u64) {
@@ -164,7 +157,7 @@ mod engine {
             if target < base {
                 return Err(PhysicsError::InvalidParameter);
             }
-            self.capture(w, true)?;
+            self.capture(w, Ok)?;
             self.moves.clear();
             if self.tick != Some(target) {
                 D::moves(w, &mut self.moves);
@@ -286,7 +279,8 @@ mod engine {
         /// Samples a new baseline without emitting a packet. Unrepresentable samples are
         /// omitted so the next encode must validate and send them as absolute updates.
         pub fn sync_baseline(&mut self, world: &D::World) {
-            let _ = self.state.capture(world, false);
+            let bits = self.state.quant.position_frac_bits;
+            let _ = self.state.capture(world, |pos| D::quantize_pos(pos, bits));
             self.state.commit(D::tick(world));
         }
         /// Commits the next packet on success and borrows its frame until the next mutable use.
@@ -310,7 +304,7 @@ mod engine {
     /// Authenticated atomic delta applicator.
     #[derive(Clone, Copy, Debug)]
     pub struct Decoder<D> {
-        limits: DeltaLimits,
+        limits: Option<DeltaLimits>,
         missing_policy: MissingBodyPolicy,
         marker: PhantomData<D>,
     }
@@ -322,18 +316,14 @@ mod engine {
     impl<D> Decoder<D> {
         const fn strict() -> Self {
             Self {
-                limits: DeltaLimits {
-                    max_bodies: 1 << 20,
-                    max_removed: 1 << 20,
-                    max_total_bytes: 16 << 20,
-                },
+                limits: None,
                 missing_policy: MissingBodyPolicy::Strict,
                 marker: PhantomData,
             }
         }
         /// Configures defensive decode limits.
         pub const fn with_limits(mut self, limits: DeltaLimits) -> Self {
-            self.limits = limits;
+            self.limits = Some(limits);
             self
         }
         /// Configures the treatment of unknown handles.
@@ -366,7 +356,7 @@ mod engine {
             checkpoint: &mut D::Checkpoint,
             frame: &mut D::Frame,
         ) -> Res {
-            D::decode(bytes, self.limits, frame)?;
+            D::decode(bytes, self.limits.unwrap_or_default(), frame)?;
             let (removed, bodies) = D::parts(frame)?;
             if removed.is_empty() && bodies.is_empty() {
                 return Ok(());
@@ -398,32 +388,25 @@ mod engine {
     }
 
     trait Velocity: Sized {
-        fn quantized(self, bits: u8, checked: bool) -> Res<Self>;
+        fn quantized(self, bits: u8) -> Res<Self>;
     }
     impl Velocity for f32 {
-        fn quantized(self, bits: u8, checked: bool) -> Res<Self> {
-            if checked {
-                return checked_quantize_dyadic_f32_canonical(self, bits);
-            }
-            // sync_baseline is infallible. Retain handle membership even when the
-            // next checked encode will reject an out-of-range velocity.
-            use baryx_foundation::quant::{dequantize_dyadic_i64, quantize_dyadic_i64};
-            let bits = u32::from(bits);
-            Ok(dequantize_dyadic_i64(quantize_dyadic_i64(f64::from(self), bits), bits) as f32)
+        fn quantized(self, bits: u8) -> Res<Self> {
+            checked_quantize_dyadic_f32_canonical(self, bits)
         }
     }
     macro_rules! vector_velocity {
         ($vec:ty, $($axis:ident),+) => {
             impl Velocity for $vec {
-                fn quantized(self, bits: u8, checked:bool) -> Res<Self> {
-                    Ok(Self::new($(self.$axis.quantized(bits,checked)?),+))
+                fn quantized(self, bits: u8) -> Res<Self> {
+                    Ok(Self::new($(self.$axis.quantized(bits)?),+))
                 }
             }
         };
     }
 
     macro_rules! world_adapter {
-        ($frame:ident,$body:ident,$position:ident,$encode:ident,$decode:ident,$moves:ident,$sleep:ident,$pose:ident) => {
+        ($frame:ident,$body:ident,$position:ident,$encode:ident,$decode:ident,$moves:expr,$sleep:ident,$pose:ident) => {
             type Frame = $frame;
             type Body = $body;
             type PositionDelta = $position;
@@ -431,7 +414,7 @@ mod engine {
                 w.step_index()
             }
             fn moves(w: &Self::World, out: &mut Vec<(BodyId, BodyDeltaFlags)>) {
-                out.extend(w.$moves().iter().map(|m| {
+                out.extend($moves(w).iter().map(|m| {
                     (
                         m.body_id,
                         BodyDeltaFlags {
@@ -448,7 +431,6 @@ mod engine {
                 pos: Self::Pos,
                 rot: Self::Orientation,
                 q: DeltaQuantConfig,
-                checked: bool,
             ) -> Res<Sample<Self>> {
                 let kind = w.body_type(id);
                 let pose_only =
@@ -461,8 +443,8 @@ mod engine {
                 Ok(Sample {
                     pos,
                     rot: Self::pack(rot, q.quat_precision)?,
-                    linear: lv.quantized(q.velocity_frac_bits, checked)?,
-                    angular: av.quantized(q.velocity_frac_bits, checked)?,
+                    linear: lv.quantized(q.velocity_frac_bits)?,
+                    angular: av.quantized(q.velocity_frac_bits)?,
                     awake: w.is_body_awake(id).unwrap_or(false),
                     pose_only,
                     dynamic: !pose_only && kind == Some(BodyType::Dynamic),
@@ -559,100 +541,128 @@ mod engine {
     #[cfg(feature = "2d")]
     mod two {
         use super::*;
-        use baryx_2d::{CoreCheckpoint2d, Rot2, Transform2, Vec2, World2d};
+        use baryx_2d::{
+            BodyMoveRecord2d, CoreCheckpoint2d, Rot2, Transform2, Vec2, World2dCore, WorldPos2,
+        };
         #[cfg(feature = "f64-world")]
-        use baryx_2d::{CoreCheckpoint2dF64, World2dF64, WorldTransform2F64};
-        #[cfg(feature = "f64-world")]
-        use baryx_foundation::math::DVec2;
+        use baryx_2d::{DVec2, WorldTransform2F64};
         vector_velocity!(Vec2, x, y);
 
-        macro_rules! two_dimensional {
-            ($marker:ident,$world:ident,$cp:ident,$pos:ident,$tf:ident,$moves:ident,$get:ident,$set:ident,$resolve:ident) => {
-                #[derive(Clone, Copy, Debug)]
-                pub struct $marker;
-                impl $marker {
-                    fn pack(r: Rot2, _: QuatPrecision) -> Res<u16> {
-                        Ok(pack_rot2_u16(r))
-                    }
-                    fn unpack(bits: u16) -> Rot2 {
-                        unpack_rot2_u16(bits)
-                    }
-                    fn sync(w: &mut $world, b: &BodyDelta2d, mut tf: $tf, bits: u8) -> Res {
-                        if let Some(dp) = b.position {
-                            tf.p = dp.$resolve(tf.p, bits)?;
-                        }
-                        tf.q = b.rotation.unwrap_or(tf.q);
-                        w.$set(b.body_id, tf, b.flags.teleported)
-                    }
-                }
-                impl DeltaWorld for $marker {
-                    type World = $world;
-                    type Checkpoint = $cp;
-                    type Pos = $pos;
-                    type Orientation = Rot2;
-                    type Rot = u16;
-                    type Linear = Vec2;
-                    type Angular = f32;
-                    const KIND: WorldKind = WorldKind::$world;
-                    world_adapter!(
-                        DeltaFrame2d,
-                        BodyDelta2d,
-                        DeltaPosition2d,
-                        encode_delta_2d_into,
-                        decode_delta_2d_into,
-                        $moves,
-                        fell_asleep,
-                        $get
-                    );
-                    fn visit(w: &$world, mut f: impl FnMut(BodyId, $pos, Rot2)) {
-                        w.visit_bodies(|id, tf| f(id, tf.p, tf.q));
-                    }
-                    fn quantize_pos(pos: $pos, bits: u8) -> Res<$pos> {
-                        let dp = DeltaPosition2d::absolute_dvec2(pos.into(), bits)?;
-                        dp.$resolve($pos::default(), bits)
-                    }
-                    fn position(
-                        base: Option<$pos>,
-                        pos: $pos,
-                        bits: u8,
-                    ) -> Res<($pos, Option<DeltaPosition2d>)> {
-                        let dp = match base {
-                            Some(p) => DeltaPosition2d::relative_dvec2(p.into(), pos.into(), bits)?,
-                            None => DeltaPosition2d::absolute_dvec2(pos.into(), bits)?,
-                        };
-                        let p = base.unwrap_or_default();
-                        if matches!(dp, DeltaPosition2d::Relative([0, 0])) {
-                            Ok((p, None))
-                        } else {
-                            Ok((dp.$resolve(p, bits)?, Some(dp)))
-                        }
-                    }
-                }
-            };
+        pub trait DeltaPosition: WorldPos2 {
+            fn moves(world: &World2dCore<Self>) -> &[BodyMoveRecord2d<Self::Transform>];
+            fn pose(position: Self, rotation: Rot2) -> Self::Transform;
+            fn resolve(delta: DeltaPosition2d, base: Self, bits: u8) -> Res<Self>;
         }
-        two_dimensional!(
-            Single,
-            World2d,
-            CoreCheckpoint2d,
-            Vec2,
-            Transform2,
-            moved_bodies,
-            body_transform,
-            sync_body_transform,
-            resolve_vec2
-        );
+
+        impl DeltaPosition for Vec2 {
+            fn moves(world: &World2dCore<Self>) -> &[BodyMoveRecord2d<Self::Transform>] {
+                world.moved_bodies()
+            }
+            fn pose(position: Self, rotation: Rot2) -> Self::Transform {
+                Transform2 {
+                    p: position,
+                    q: rotation,
+                }
+            }
+            fn resolve(delta: DeltaPosition2d, base: Self, bits: u8) -> Res<Self> {
+                delta.resolve_vec2(base, bits)
+            }
+        }
+
         #[cfg(feature = "f64-world")]
-        two_dimensional!(
-            Double,
-            World2dF64,
-            CoreCheckpoint2dF64,
-            DVec2,
-            WorldTransform2F64,
-            moved_bodies_f64,
-            body_transform_f64,
-            sync_body_transform_f64,
-            resolve_dvec2
-        );
+        impl DeltaPosition for DVec2 {
+            fn moves(world: &World2dCore<Self>) -> &[BodyMoveRecord2d<Self::Transform>] {
+                world.moved_bodies()
+            }
+            fn pose(position: Self, rotation: Rot2) -> Self::Transform {
+                WorldTransform2F64 {
+                    p: position,
+                    q: rotation,
+                }
+            }
+            fn resolve(delta: DeltaPosition2d, base: Self, bits: u8) -> Res<Self> {
+                delta.resolve_dvec2(base, bits)
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        pub struct Two<P>(PhantomData<P>);
+
+        impl<P: DeltaPosition> Two<P> {
+            fn pack(rotation: Rot2, _: QuatPrecision) -> Res<u16> {
+                Ok(pack_rot2_u16(rotation))
+            }
+            fn unpack(bits: u16) -> Rot2 {
+                unpack_rot2_u16(bits)
+            }
+            fn sync(
+                world: &mut World2dCore<P>,
+                body: &BodyDelta2d,
+                pose: P::Transform,
+                bits: u8,
+            ) -> Res {
+                let (position, rotation) = P::pose_parts(pose);
+                let position = match body.position {
+                    Some(delta) => P::resolve(delta, position, bits)?,
+                    None => position,
+                };
+                world.sync_body_transform(
+                    body.body_id,
+                    <P as DeltaPosition>::pose(position, body.rotation.unwrap_or(rotation)),
+                    body.flags.teleported,
+                )
+            }
+        }
+
+        impl<P: DeltaPosition<Transform: Default>> DeltaWorld for Two<P> {
+            type World = World2dCore<P>;
+            type Checkpoint = CoreCheckpoint2d<P>;
+            type Pos = P;
+            type Orientation = Rot2;
+            type Rot = u16;
+            type Linear = Vec2;
+            type Angular = f32;
+            const KIND: WorldKind = if P::DOUBLE {
+                WorldKind::World2dF64
+            } else {
+                WorldKind::World2d
+            };
+            world_adapter!(
+                DeltaFrame2d,
+                BodyDelta2d,
+                DeltaPosition2d,
+                encode_delta_2d_into,
+                decode_delta_2d_into,
+                P::moves,
+                fell_asleep,
+                body_transform
+            );
+
+            fn visit(world: &Self::World, mut visit: impl FnMut(BodyId, P, Rot2)) {
+                world.visit_bodies(|id, pose| {
+                    let (position, rotation) = P::pose_parts(pose);
+                    visit(id, position, rotation);
+                });
+            }
+            fn quantize_pos(pos: P, bits: u8) -> Res<P> {
+                let delta = DeltaPosition2d::absolute_dvec2(pos.to_dvec2(), bits)?;
+                P::resolve(delta, P::default(), bits)
+            }
+            fn position(base: Option<P>, pos: P, bits: u8) -> Res<(P, Option<DeltaPosition2d>)> {
+                let delta = match base {
+                    Some(base) => {
+                        DeltaPosition2d::relative_dvec2(base.to_dvec2(), pos.to_dvec2(), bits)?
+                    }
+                    None => DeltaPosition2d::absolute_dvec2(pos.to_dvec2(), bits)?,
+                };
+                let base = base.unwrap_or_default();
+                if matches!(delta, DeltaPosition2d::Relative([0, 0])) {
+                    Ok((base, None))
+                } else {
+                    Ok((P::resolve(delta, base, bits)?, Some(delta)))
+                }
+            }
+        }
         fn shift_baseline<D: DeltaWorld>(
             committed: &mut [(BodyId, Sample<D>)],
             delta: D::Pos,
@@ -674,9 +684,9 @@ mod engine {
             Ok(())
         }
         /// Single-precision 2D encoder.
-        pub type DeltaEncoder2d = Encoder<Single>;
+        pub type DeltaEncoder2d = Encoder<Two<Vec2>>;
         /// Single-precision 2D decoder.
-        pub type DeltaDecoder2d = Decoder<Single>;
+        pub type DeltaDecoder2d = Decoder<Two<Vec2>>;
         impl DeltaEncoder2d {
             /// Creates an encoder using the default lattice.
             pub fn new() -> Self {
@@ -695,10 +705,10 @@ mod engine {
         }
         /// Hybrid 2D encoder tracking authoritative world coordinates.
         #[cfg(feature = "f64-world")]
-        pub type DeltaEncoder2dF64 = Encoder<Double>;
+        pub type DeltaEncoder2dF64 = Encoder<Two<DVec2>>;
         /// Hybrid 2D decoder.
         #[cfg(feature = "f64-world")]
-        pub type DeltaDecoder2dF64 = Decoder<Double>;
+        pub type DeltaDecoder2dF64 = Decoder<Two<DVec2>>;
         #[cfg(feature = "f64-world")]
         impl DeltaEncoder2dF64 {
             /// Creates an encoder using the default lattice.
@@ -781,7 +791,7 @@ mod engine {
                 DeltaPosition3d,
                 encode_delta_3d_into,
                 decode_delta_3d_into,
-                moved_bodies,
+                World3dCore::moved_bodies,
                 went_to_sleep,
                 body_transform
             );

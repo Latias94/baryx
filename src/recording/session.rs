@@ -41,7 +41,7 @@ pub trait RecordableWorld: Sized {
     ) -> Result<T, E>;
     fn step(&mut self, dt: f32) -> Res;
     fn encode(commands: &[Self::Command], out: &mut Vec<u8>) -> Res;
-    fn decode(bytes: &[u8]) -> Res<Vec<Self::Command>>;
+    fn decode(bytes: &[u8], max_bytes: usize) -> Res<Vec<Self::Command>>;
     fn apply(
         &mut self,
         commands: &[Self::Command],
@@ -421,7 +421,10 @@ impl<'a, T: RecordableWorld> Replayer<'a, T> {
         bytes: &'a [u8],
         limits: RecordingLimits,
     ) -> Result<Self, PhysicsError> {
-        let storage = ReplayerStorage::decode(bytes, limits)?;
+        let storage = match super::archive::ParsedArchive::decode(bytes, limits)? {
+            super::archive::ParsedArchive::Borrowed(archive) => ReplayerStorage::Borrowed(archive),
+            super::archive::ParsedArchive::Decoded(archive) => ReplayerStorage::Owned(archive),
+        };
         if storage.header().world_kind != T::KIND {
             return Err(PhysicsError::BinarySchema);
         }
@@ -449,6 +452,18 @@ impl<'a, T: RecordableWorld> Replayer<'a, T> {
         Ok(Self {
             storage: ReplayerStorage::from_decoded(decoded, limits)?,
             limits,
+            marker: PhantomData,
+        })
+    }
+
+    /// Borrows an owned, validated archive without copying frame payloads.
+    pub fn from_recording(recording: &'a OwnedRecording) -> Res<Self> {
+        if recording.header().world_kind != T::KIND {
+            return Err(PhysicsError::BinarySchema);
+        }
+        Ok(Self {
+            storage: ReplayerStorage::Source(recording),
+            limits: recording.limits(),
             marker: PhantomData,
         })
     }
@@ -495,6 +510,38 @@ impl<'a, T: RecordableWorld> Replayer<'a, T> {
         world: &mut T,
         options: ReplayOptions<'_, T, T::Registry>,
     ) -> Res<u64> {
+        if index >= self.frame_count() {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let start = self
+            .storage
+            .nearest_keyframe_at_or_before(index)
+            .ok_or(PhysicsError::BinaryMalformed)?;
+        self.replay_from(start, index, world, true, options)
+    }
+
+    /// Advances from the immediately preceding frame without decoding a keyframe.
+    ///
+    /// The destination world must match the preceding frame's tick and digest.
+    /// If the requested frame has a keyframe, it is restored directly instead.
+    /// Any validation, command, step or digest error leaves the world unchanged.
+    pub fn restore_next_frame(&self, index: usize, world: &mut T) -> Res<u64> {
+        let target = self.frame(index).ok_or(PhysicsError::InvalidParameter)?;
+        if target.world_state.is_some() {
+            return self.restore_frame(index, world);
+        }
+        let start = index.checked_sub(1).ok_or(PhysicsError::InvalidParameter)?;
+        self.replay_from(start, index, world, false, Default::default())
+    }
+
+    fn replay_from(
+        &self,
+        start: usize,
+        index: usize,
+        world: &mut T,
+        restore_keyframe: bool,
+        options: ReplayOptions<'_, T, T::Registry>,
+    ) -> Res<u64> {
         let ReplayOptions {
             registry,
             mut custom_handler,
@@ -503,13 +550,10 @@ impl<'a, T: RecordableWorld> Replayer<'a, T> {
         let storage = &self.storage;
         let limits = self.limits;
         let target = storage.frame(index).ok_or(PhysicsError::InvalidParameter)?;
-        let kf_idx = storage
-            .nearest_keyframe_at_or_before(index)
-            .ok_or(PhysicsError::BinaryMalformed)?;
-        let kf = storage.frame(kf_idx).ok_or(PhysicsError::BinaryMalformed)?;
+        let initial = storage.frame(start).ok_or(PhysicsError::BinaryMalformed)?;
         let total_steps = target
             .tick
-            .checked_sub(kf.tick)
+            .checked_sub(initial.tick)
             .ok_or(PhysicsError::BinaryMalformed)?;
         if total_steps > limits.max_frames as u64 {
             return Err(PhysicsError::BinaryLimitExceeded {
@@ -518,7 +562,6 @@ impl<'a, T: RecordableWorld> Replayer<'a, T> {
                 requested: usize::try_from(total_steps).unwrap_or(usize::MAX),
             });
         }
-        let blob = kf.world_state.ok_or(PhysicsError::BinaryMalformed)?;
         let dt = storage.header().fixed_dt;
         let mut advance = |world: &mut T, tick, dt| match &mut stepper {
             Some(step) => step(world, tick, dt),
@@ -526,18 +569,21 @@ impl<'a, T: RecordableWorld> Replayer<'a, T> {
         };
 
         world.transaction(|world| {
-            match registry {
-                Some(registry) => world.restore(blob, registry, limits.binary_limits)?,
-                None => world.restore(blob, &Default::default(), limits.binary_limits)?,
+            if restore_keyframe {
+                let blob = initial.world_state.ok_or(PhysicsError::BinaryMalformed)?;
+                match registry {
+                    Some(registry) => world.restore(blob, registry, limits.binary_limits)?,
+                    None => world.restore(blob, &Default::default(), limits.binary_limits)?,
+                }
             }
-            if world.tick() != kf.tick {
+            if world.tick() != initial.tick {
                 return Err(PhysicsError::BinaryMalformed);
             }
-            if world.digest()? != kf.digest {
+            if world.digest()? != initial.digest {
                 return Err(PhysicsError::BinaryChecksum);
             }
-            let mut cur_tick = kf.tick;
-            for fi in (kf_idx + 1)..=index {
+            let mut cur_tick = initial.tick;
+            for fi in (start + 1)..=index {
                 let frame = storage.frame(fi).ok_or(PhysicsError::BinaryMalformed)?;
                 if frame.tick <= cur_tick || frame.tick > target.tick {
                     return Err(PhysicsError::BinaryMalformed);
@@ -546,15 +592,8 @@ impl<'a, T: RecordableWorld> Replayer<'a, T> {
                     advance(world, gap_tick, dt)?;
                 }
                 if let Some(cmd_bytes) = frame.commands {
-                    if cmd_bytes.len() > limits.max_command_bytes {
-                        return Err(PhysicsError::BinaryLimitExceeded {
-                            kind: BinaryLimitKind::CommandBytes,
-                            limit: limits.max_command_bytes,
-                            requested: cmd_bytes.len(),
-                        });
-                    }
                     world.apply(
-                        &T::decode(cmd_bytes)?,
+                        &T::decode(cmd_bytes, limits.max_command_bytes)?,
                         |w, tag, payload| match &mut custom_handler {
                             Some(handler) => handler(w, tag, payload),
                             None => Ok(()),

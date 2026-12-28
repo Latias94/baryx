@@ -1,47 +1,24 @@
+mod commands;
 mod wire;
-
-// Keep two concrete enums so existing variant imports and unconstrained constructors
-// still work. Only absolute positions and the command magic depend on precision.
-mod commands {
-    use super::wire::{read_vec2 as read_point, write_vec2 as write_point};
-    use baryx_2d::{Transform2 as WorldTransform, Vec2 as WorldPoint, World2d as World};
-    const CMD2D_MAGIC: &[u8; 4] = b"BC2D";
-    include!("commands.rs");
-    define_commands!(CreateBody);
-}
-
-#[cfg(feature = "f64-world")]
-mod commands_f64 {
-    use super::wire::{read_dvec2 as read_point, write_dvec2 as write_point};
-    use baryx_2d::{
-        DVec2 as WorldPoint, World2dF64 as World, WorldTransform2F64 as WorldTransform,
-    };
-    const CMD2D_MAGIC: &[u8; 4] = b"BD2D";
-    include!("commands.rs");
-    define_commands!(CreateBodyLocal, CreateBody);
-}
-
-#[cfg(feature = "f64-world")]
-use commands_f64::run_commands_2d as run_commands_2d_f64;
-#[cfg(feature = "f64-world")]
-pub use commands_f64::{
-    RecordedCommand2d as RecordedCommand2dF64, apply_commands_2d as apply_commands_2d_f64,
-    apply_commands_2d_with_custom as apply_commands_2d_f64_with_custom,
-    decode_commands_2d as decode_commands_2d_f64, encode_commands_2d as encode_commands_2d_f64,
-};
 
 pub use commands::{
     RecordedCommand2d, apply_commands_2d, apply_commands_2d_with_custom, decode_commands_2d,
     encode_commands_2d,
 };
 
-use super::*;
-use baryx_2d::{CustomConstraintRegistry2d, World2d, WorldStateDiff2d, diff_world_state_2d};
 #[cfg(feature = "f64-world")]
-use baryx_2d::{World2dF64, diff_world_state_2d_f64};
+pub use commands::{
+    RecordedCommand2dF64, apply_commands_2d_f64, apply_commands_2d_f64_with_custom,
+    decode_commands_2d_f64, encode_commands_2d_f64,
+};
+
+use super::*;
+use baryx_2d::{CustomConstraintRegistry2d, Vec2, World2d, World2dCore, WorldStateDiff2d};
+#[cfg(feature = "f64-world")]
+use baryx_2d::{DVec2, World2dF64};
 use baryx_core::scheduler::InlineScheduler;
 use baryx_foundation::math::{abs_f32, max_f32};
-use commands::run_commands_2d;
+use commands::CommandPosition2d;
 
 /// Captures a [`RecordingStepProfile`] from `world.step_profile()`, `world.stats()`,
 /// `world.custom_constraint_count()`, and active/sleeping contact manifolds.
@@ -83,57 +60,58 @@ pub fn capture_step_profile_2d(
     }
 }
 
-trait RecordableWorld2d: session::RecordableWorld<Registry = CustomConstraintRegistry2d> {
-    fn diff(&self, other: &Self) -> Option<WorldStateDiff2d>;
-}
-impl session::RecordableWorld for World2d {
-    const KIND: WorldKind = WorldKind::World2d;
+impl<P: CommandPosition2d> session::RecordableWorld for World2dCore<P> {
+    const KIND: WorldKind = if P::DOUBLE {
+        WorldKind::World2dF64
+    } else {
+        WorldKind::World2d
+    };
     world_io!(
-        RecordedCommand2d,
+        P::Command,
         CustomConstraintRegistry2d,
-        encode_commands_2d,
-        decode_commands_2d,
-        run_commands_2d
+        P::encode,
+        P::decode,
+        P::run,
+        P::digest,
+        P::keyframe,
+        P::restore
     );
+
     fn profile(&self) -> RecordingStepProfile {
         capture_step_profile_2d(self)
-    }
-}
-impl RecordableWorld2d for World2d {
-    fn diff(&self, other: &Self) -> Option<WorldStateDiff2d> {
-        diff_world_state_2d(self, other)
-    }
-}
-#[cfg(feature = "f64-world")]
-impl session::RecordableWorld for World2dF64 {
-    const KIND: WorldKind = WorldKind::World2dF64;
-    world_io!(
-        RecordedCommand2dF64,
-        CustomConstraintRegistry2d,
-        encode_commands_2d_f64,
-        decode_commands_2d_f64,
-        run_commands_2d_f64
-    );
-    fn profile(&self) -> RecordingStepProfile {
-        capture_step_profile_2d(self)
-    }
-}
-#[cfg(feature = "f64-world")]
-impl RecordableWorld2d for World2dF64 {
-    fn diff(&self, other: &Self) -> Option<WorldStateDiff2d> {
-        diff_world_state_2d_f64(self, other)
     }
 }
 
+/// 2D recorder specialized by position precision.
+pub type WorldRecorder2dCore<P> = session::Recorder<World2dCore<P>>;
+/// 2D streaming recorder specialized by position precision.
+#[cfg(feature = "std")]
+pub type StreamingWorldRecorder2dCore<W, P> = session::Stream<W, World2dCore<P>>;
+/// 2D replayer specialized by position precision.
+pub type WorldReplayer2dCore<'a, P> = session::Replayer<'a, World2dCore<P>>;
+
 /// In-memory recorder for World2d.
-pub type WorldRecorder2d = session::Recorder<World2d>;
+pub type WorldRecorder2d = WorldRecorder2dCore<Vec2>;
 /// Streaming recorder for World2d.
 #[cfg(feature = "std")]
-pub type StreamingWorldRecorder2d<W> = session::Stream<W, World2d>;
+pub type StreamingWorldRecorder2d<W> = StreamingWorldRecorder2dCore<W, Vec2>;
 /// Seekable replayer for World2d.
-pub type WorldReplayer2d<'a> = session::Replayer<'a, World2d>;
+pub type WorldReplayer2d<'a> = WorldReplayer2dCore<'a, Vec2>;
 /// Constraint codecs, command handler and stepper for World2d.
 pub type ReplayOptions2d<'a> = ReplayOptions<'a, World2d, CustomConstraintRegistry2d>;
+
+/// In-memory recorder for World2dF64.
+#[cfg(feature = "f64-world")]
+pub type WorldRecorder2dF64 = WorldRecorder2dCore<DVec2>;
+/// Streaming recorder for World2dF64.
+#[cfg(all(feature = "std", feature = "f64-world"))]
+pub type StreamingWorldRecorder2dF64<W> = StreamingWorldRecorder2dCore<W, DVec2>;
+/// Seekable replayer for World2dF64.
+#[cfg(feature = "f64-world")]
+pub type WorldReplayer2dF64<'a> = WorldReplayer2dCore<'a, DVec2>;
+/// Constraint codecs, command handler and stepper for World2dF64.
+#[cfg(feature = "f64-world")]
+pub type ReplayOptions2dF64<'a> = ReplayOptions<'a, World2dF64, CustomConstraintRegistry2d>;
 
 impl WorldRecorder2d {
     /// Validates the fixed time step and session label. Every frame initially includes a keyframe.
@@ -159,20 +137,6 @@ impl<'a> WorldReplayer2d<'a> {
         Self::from_bytes_with_limits(bytes, RecordingLimits::default())
     }
 }
-
-/// In-memory recorder for World2dF64.
-#[cfg(feature = "f64-world")]
-pub type WorldRecorder2dF64 = session::Recorder<World2dF64>;
-/// Streaming recorder for World2dF64.
-#[cfg(feature = "f64-world")]
-#[cfg(feature = "std")]
-pub type StreamingWorldRecorder2dF64<W> = session::Stream<W, World2dF64>;
-/// Seekable replayer for World2dF64.
-#[cfg(feature = "f64-world")]
-pub type WorldReplayer2dF64<'a> = session::Replayer<'a, World2dF64>;
-/// Constraint codecs, command handler and stepper for World2dF64.
-#[cfg(feature = "f64-world")]
-pub type ReplayOptions2dF64<'a> = ReplayOptions<'a, World2dF64, CustomConstraintRegistry2d>;
 
 #[cfg(feature = "f64-world")]
 impl WorldRecorder2dF64 {
@@ -219,23 +183,23 @@ pub struct RecordingDiffReport2d {
 /// Hybrid 2D diff report including authoritative positions.
 #[cfg(feature = "f64-world")]
 pub type RecordingDiffReport2dF64 = RecordingDiffReport2d;
-fn diff_recordings_2d_core<T: RecordableWorld2d>(
+fn diff_recordings_2d_core<P: CommandPosition2d>(
     a_bytes: &[u8],
     b_bytes: &[u8],
-    world_a: &mut T,
-    world_b: &mut T,
+    world_a: &mut World2dCore<P>,
+    world_b: &mut World2dCore<P>,
     registry: &CustomConstraintRegistry2d,
     limits: RecordingLimits,
 ) -> Result<Option<RecordingDiffReport2d>, PhysicsError> {
-    let ra = session::Replayer::<T>::from_bytes_with_limits(a_bytes, limits)?;
-    let rb = session::Replayer::<T>::from_bytes_with_limits(b_bytes, limits)?;
+    let ra = WorldReplayer2dCore::<P>::from_bytes_with_limits(a_bytes, limits)?;
+    let rb = WorldReplayer2dCore::<P>::from_bytes_with_limits(b_bytes, limits)?;
     let view_a = ra.archive_ref();
     let view_b = rb.archive_ref();
     let Some((divergence, state_diff, diff_error, note_a, note_b)) =
         diff_archives_with_restore(&view_a, &view_b, |frame_index| {
             ra.restore_frame_with_registry(frame_index, world_a, registry)?;
             rb.restore_frame_with_registry(frame_index, world_b, registry)?;
-            Ok(world_a.diff(world_b))
+            Ok(P::diff(world_a, world_b))
         })
     else {
         return Ok(None);
@@ -277,6 +241,7 @@ mod tests {
     use super::*;
     use RecordedCommand2dF64 as Command;
     use baryx_2d::{BodyDesc2d, DVec2, Rot2, Vec2, WorldTransform2F64};
+    use baryx_core::rollback::DigestMode;
 
     #[test]
     fn recorder_and_replayer_2d_f64_command_stream_and_custom_handler_roundtrip() {

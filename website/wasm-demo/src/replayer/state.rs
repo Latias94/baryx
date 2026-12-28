@@ -1,5 +1,5 @@
 use super::diff::{
-    canonical_f32_bits, count_divergent_bodies_2d, count_divergent_bodies_3d, escape_json,
+    BodyDifferences, canonical_f32_bits, compare_bodies_2d, compare_bodies_3d, escape_json,
     format_diff_2d, format_diff_3d, hex32,
 };
 use super::render::{draw_diff_overlay, draw_world_slot};
@@ -7,7 +7,7 @@ use super::track::{DivergenceKind, LoadedTrack, WorldSlot};
 use crate::decode_debug_flags;
 use crate::draw::Geometry;
 use baryx::foundation::binary::WorldKind;
-use baryx::recording::ulp_distance_f32;
+use baryx::recording::{RecordingDivergence, find_first_divergence, ulp_distance_f32};
 use baryx_2d::diff_world_state_2d;
 use baryx_3d::diff_world_state_3d;
 use std::fmt::Write as _;
@@ -26,6 +26,7 @@ pub(super) struct ReplayerState {
     pub(super) cam_height: f32,
     pub(super) cam_distance: f32,
     pub(super) primary_diff_body: Option<u64>,
+    differences: Option<BodyDifferences>,
 }
 
 impl Default for ReplayerState {
@@ -44,6 +45,7 @@ impl Default for ReplayerState {
             cam_height: 2.0,
             cam_distance: 13.0,
             primary_diff_body: None,
+            differences: None,
         }
     }
 }
@@ -71,47 +73,35 @@ impl ReplayerState {
         let (Some(a), Some(b)) = (&self.peer_a, &self.peer_b) else {
             return;
         };
-        if a.kind != b.kind {
-            self.divergence_kind = DivergenceKind::WorldKind;
-            self.first_diff_index = 0;
-            self.first_diff_tick = Some(a.frames[0].tick);
+        let Some(diff) =
+            find_first_divergence(&a.recording.archive_ref(), &b.recording.archive_ref())
+        else {
             return;
-        }
-        let dt_a = canonical_f32_bits(a.fixed_dt);
-        let dt_b = canonical_f32_bits(b.fixed_dt);
-        if dt_a != dt_b {
-            self.divergence_kind = DivergenceKind::Timestep;
-            self.first_diff_index = 0;
-            self.first_diff_tick = Some(a.frames[0].tick);
-            return;
-        }
-        let shared = a.frames.len().min(b.frames.len());
-        for i in 0..shared {
-            let fa = &a.frames[i];
-            let fb = &b.frames[i];
-            if fa.tick != fb.tick {
-                self.divergence_kind = DivergenceKind::Tick;
-                self.first_diff_index = i as i32;
-                self.first_diff_tick = Some(fa.tick);
-                return;
+        };
+        let (kind, index, tick) = match diff {
+            RecordingDivergence::WorldKindMismatch { .. } => {
+                (DivergenceKind::WorldKind, 0, a.frame(0).map(|f| f.tick))
             }
-            if fa.digest != fb.digest {
-                self.divergence_kind = DivergenceKind::Digest;
-                self.first_diff_index = i as i32;
-                self.first_diff_tick = Some(fa.tick);
-                return;
+            RecordingDivergence::TimestepMismatch { .. } => {
+                (DivergenceKind::Timestep, 0, a.frame(0).map(|f| f.tick))
             }
-        }
-        if a.frames.len() != b.frames.len() {
-            let longer_tick = if a.frames.len() > shared {
-                a.frames[shared].tick
-            } else {
-                b.frames[shared].tick
-            };
-            self.divergence_kind = DivergenceKind::Length;
-            self.first_diff_index = shared as i32;
-            self.first_diff_tick = Some(longer_tick);
-        }
+            RecordingDivergence::TickMismatch {
+                frame_index,
+                tick_a,
+                ..
+            } => (DivergenceKind::Tick, frame_index, Some(tick_a)),
+            RecordingDivergence::DigestMismatch {
+                frame_index, tick, ..
+            } => (DivergenceKind::Digest, frame_index, Some(tick)),
+            RecordingDivergence::LengthMismatch { frames_a, frames_b } => {
+                let index = frames_a.min(frames_b);
+                let tick = a.frame(index).or_else(|| b.frame(index)).map(|f| f.tick);
+                (DivergenceKind::Length, index, tick)
+            }
+        };
+        self.divergence_kind = kind;
+        self.first_diff_index = index as i32;
+        self.first_diff_tick = tick;
     }
 
     pub(super) fn compute_camera_framing(&mut self) {
@@ -200,13 +190,14 @@ impl ReplayerState {
     pub(super) fn rebuild_summary(&mut self) {
         self.summary_json.clear();
         self.primary_diff_body = None;
+        self.differences = None;
         let total_frames = self.total_frame_count();
         if total_frames == 0 {
             return;
         }
         let idx = self.current_index.min(total_frames - 1);
-        let fa = self.peer_a.as_ref().and_then(|a| a.frames.get(idx));
-        let fb = self.peer_b.as_ref().and_then(|b| b.frames.get(idx));
+        let fa = self.peer_a.as_ref().and_then(|a| a.frame(idx));
+        let fb = self.peer_b.as_ref().and_then(|b| b.frame(idx));
 
         let active_tick = fa
             .map(|f| f.tick)
@@ -216,16 +207,14 @@ impl ReplayerState {
             .peer_a
             .as_ref()
             .and_then(|a| {
-                a.frames
-                    .get(idx)
-                    .zip(a.frames.get(idx + 1))
+                a.frame(idx)
+                    .zip(a.frame(idx + 1))
                     .map(|(cur, nxt)| nxt.tick.saturating_sub(cur.tick))
             })
             .or_else(|| {
                 self.peer_b.as_ref().and_then(|b| {
-                    b.frames
-                        .get(idx)
-                        .zip(b.frames.get(idx + 1))
+                    b.frame(idx)
+                        .zip(b.frame(idx + 1))
                         .map(|(cur, nxt)| nxt.tick.saturating_sub(cur.tick))
                 })
             })
@@ -241,8 +230,8 @@ impl ReplayerState {
             .peer_a
             .as_ref()
             .or(self.peer_b.as_ref())
-            .map_or(1.0 / 60.0, |t| t.fixed_dt);
-        let fixed_dt_b = self.peer_b.as_ref().map(|t| t.fixed_dt);
+            .map_or(1.0 / 60.0, |t| t.recording.header().fixed_dt);
+        let fixed_dt_b = self.peer_b.as_ref().map(|t| t.recording.header().fixed_dt);
         let metadata_only = self.peer_a.as_ref().is_some_and(|t| t.metadata_only)
             || self.peer_b.as_ref().is_some_and(|t| t.metadata_only);
 
@@ -292,26 +281,26 @@ impl ReplayerState {
             .peer_a
             .as_ref()
             .filter(|t| !t.metadata_only)
-            .and_then(|t| t.frames.get(idx).map(|f| (t, f)))
+            .and_then(|t| t.frame(idx).map(|f| (t, f)))
         {
             Some((t, f))
         } else if let Some((t, f)) = self
             .peer_b
             .as_ref()
             .filter(|t| !t.metadata_only)
-            .and_then(|t| t.frames.get(idx).map(|f| (t, f)))
+            .and_then(|t| t.frame(idx).map(|f| (t, f)))
         {
             Some((t, f))
         } else if let Some((t, f)) = self
             .peer_a
             .as_ref()
-            .and_then(|t| t.frames.get(idx).map(|f| (t, f)))
+            .and_then(|t| t.frame(idx).map(|f| (t, f)))
         {
             Some((t, f))
         } else {
             self.peer_b
                 .as_ref()
-                .and_then(|t| t.frames.get(idx).map(|f| (t, f)))
+                .and_then(|t| t.frame(idx).map(|f| (t, f)))
         };
 
         let (bodies, awake, sleeping, islands, contacts, joints, profile) = match active_source {
@@ -412,9 +401,12 @@ impl ReplayerState {
         {
             match (&a.world, &b.world) {
                 (WorldSlot::D3(wa), WorldSlot::D3(wb)) => {
-                    let (count, max_dp) = count_divergent_bodies_3d(wa, wb);
-                    divergent_bodies = count;
-                    max_pos_delta = max_dp;
+                    let differences = compare_bodies_3d(wa, wb);
+                    divergent_bodies = differences.count;
+                    max_pos_delta = differences.max_distance;
+                    if fa.map(|f| f.digest) != fb.map(|f| f.digest) {
+                        self.differences = Some(differences);
+                    }
                     if let Some(d) = diff_world_state_3d(wa, wb) {
                         format_diff_3d(
                             d,
@@ -432,9 +424,12 @@ impl ReplayerState {
                     }
                 }
                 (WorldSlot::D2(wa), WorldSlot::D2(wb)) => {
-                    let (count, max_dp) = count_divergent_bodies_2d(wa, wb);
-                    divergent_bodies = count;
-                    max_pos_delta = max_dp;
+                    let differences = compare_bodies_2d(wa, wb);
+                    divergent_bodies = differences.count;
+                    max_pos_delta = differences.max_distance;
+                    if fa.map(|f| f.digest) != fb.map(|f| f.digest) {
+                        self.differences = Some(differences);
+                    }
                     if let Some(d) = diff_world_state_2d(wa, wb) {
                         format_diff_2d(
                             d,
@@ -471,26 +466,8 @@ impl ReplayerState {
         } else {
             0.0
         };
-        let note_a = self
-            .peer_a
-            .as_ref()
-            .and_then(|a| {
-                a.frames
-                    .get(idx)
-                    .and_then(|f| f.note.as_ref())
-                    .map(|n| n.as_str(&a.bytes))
-            })
-            .unwrap_or("");
-        let note_b = self
-            .peer_b
-            .as_ref()
-            .and_then(|b| {
-                b.frames
-                    .get(idx)
-                    .and_then(|f| f.note.as_ref())
-                    .map(|n| n.as_str(&b.bytes))
-            })
-            .unwrap_or("");
+        let note_a = fa.and_then(|f| f.note).unwrap_or("");
+        let note_b = fb.and_then(|f| f.note).unwrap_or("");
 
         let mut json = String::with_capacity(768);
         let _ = write!(
@@ -518,8 +495,8 @@ impl ReplayerState {
             is_2d,
             fixed_dt,
             fixed_dt_b.map_or_else(|| String::from("null"), |v| format!("{v}")),
-            escape_json(self.peer_a.as_ref().map_or("", |a| a.label.as_str())),
-            escape_json(self.peer_b.as_ref().map_or("", |b| b.label.as_str())),
+            escape_json(self.peer_a.as_ref().map_or("", |a| a.recording.label())),
+            escape_json(self.peer_b.as_ref().map_or("", |b| b.recording.label())),
             self.peer_a.is_some(),
             has_b_track,
             has_a_frame,
@@ -591,11 +568,15 @@ impl ReplayerState {
             _ => {
                 if has_a_frame && let Some(a) = &self.peer_a {
                     draw_world_slot(&a.world, flags, &mut self.geometry);
-                    if has_b_frame && let Some(b) = &self.peer_b {
+                    if has_b_frame
+                        && let Some(b) = &self.peer_b
+                        && let Some(differences) = &self.differences
+                    {
                         draw_diff_overlay(
                             &a.world,
                             &b.world,
                             self.primary_diff_body,
+                            differences,
                             &mut self.geometry,
                         );
                     }

@@ -13,7 +13,7 @@ use baryx_3d::{
 };
 use car2d::Car2d;
 use draw::Geometry;
-use scenes::Space;
+use scenes::{SceneId, Space, SpaceActivity};
 use std::cell::RefCell;
 use tumbler::Tumbler;
 use verim::math::{clamp_f32, max_f32, sin_cos};
@@ -26,11 +26,13 @@ enum Scene {
     Space(Box<Space>),
 }
 struct Demo {
-    id: u32,
+    id: SceneId,
     scene: Scene,
     tick: u32,
     saved: Option<u32>,
     digest: Option<[u8; 32]>,
+    stats: Option<WorldSummary>,
+    telemetry: Option<TelemetrySnapshot>,
     geometry: Geometry,
     camera: [f32; 3],
 }
@@ -78,7 +80,25 @@ impl Demo {
             Scene::Space(s) => s.world.body_count(),
         }
     }
-    fn stats(&self) -> WorldSummary {
+    fn stats(&mut self) -> WorldSummary {
+        if let Some(stats) = self.stats {
+            return stats;
+        }
+        let stats = self.sample_stats();
+        self.stats = Some(stats);
+        stats
+    }
+
+    fn telemetry(&mut self) -> TelemetrySnapshot {
+        if let Some(telemetry) = self.telemetry {
+            return telemetry;
+        }
+        let telemetry = sample_telemetry(self);
+        self.telemetry = Some(telemetry);
+        telemetry
+    }
+
+    fn sample_stats(&self) -> WorldSummary {
         match &self.scene {
             Scene::Plane(t) => {
                 let s = t.world.stats();
@@ -118,68 +138,46 @@ impl Demo {
             Scene::Car2d(c) => c.digest()?,
             Scene::Space(s) => {
                 let world = s.world.state_digest(DigestMode::ExactInternal)?;
-                if let Some(w) = &s.walker {
-                    let mut h = CanonicalHasher::new("baryx.playground.walker.v1");
-                    for chunk in world.as_chunks::<4>().0 {
-                        h.push_u32(u32::from_le_bytes(*chunk));
+                let domain = match &s.activity {
+                    SpaceActivity::Walker(_) => "baryx.playground.walker.v1",
+                    SpaceActivity::Vehicle(_) => "baryx.playground.vehicle.v1",
+                    SpaceActivity::Areas(_) => "baryx.playground.areas.v1",
+                    SpaceActivity::Cable(_) => "baryx.playground.cable.v1",
+                    SpaceActivity::Tracked(_) => "baryx.playground.tracked.v1",
+                    SpaceActivity::Cloth { .. } => "baryx.playground.cloth.v1",
+                    SpaceActivity::Ragdoll { .. } => "baryx.playground.ragdoll.v1",
+                    SpaceActivity::Rigid if s.scene == SceneId::StressCitadel => {
+                        "baryx.playground.stress.v1"
                     }
-                    w.actor.encode_deterministic(&mut h);
-                    h.finalize()
-                } else if s.vehicle.is_some() {
-                    let mut h = CanonicalHasher::new("baryx.playground.vehicle.v1");
-                    for chunk in world.as_chunks::<4>().0 {
-                        h.push_u32(u32::from_le_bytes(*chunk));
+                    _ => {
+                        self.digest = Some(world);
+                        return Ok(world);
                     }
-                    h.push_u32(u32::from(s.vehicle_phase));
-                    h.push_u32(u32::from(s.vehicle_brake_ticks));
-                    h.finalize()
-                } else if let Some(a) = &s.areas {
-                    let mut h = CanonicalHasher::new("baryx.playground.areas.v1");
-                    for chunk in world.as_chunks::<4>().0 {
-                        h.push_u32(u32::from_le_bytes(*chunk));
-                    }
-                    h.push_u32(u32::from(a.inverted));
-                    h.finalize()
-                } else if let Some(c) = &s.cable {
-                    let mut h = CanonicalHasher::new("baryx.playground.cable.v1");
-                    for chunk in world.as_chunks::<4>().0 {
-                        h.push_u32(u32::from_le_bytes(*chunk));
-                    }
-                    h.push_u32(u32::from(c.reel_in));
-                    h.finalize()
-                } else if let Some(t) = &s.tracked {
-                    let mut h = CanonicalHasher::new("baryx.playground.tracked.v1");
-                    for chunk in world.as_chunks::<4>().0 {
-                        h.push_u32(u32::from_le_bytes(*chunk));
-                    }
-                    h.push_u32(if t.dir > 0 { 1 } else { 0 });
-                    h.push_u32(u32::from(t.pivot));
-                    h.push_u32(u32::from(t.brake_ticks));
-                    h.finalize()
-                } else if let Some(c) = &s.cloth {
-                    let mut h = CanonicalHasher::new("baryx.playground.cloth.v1");
-                    for chunk in world.as_chunks::<4>().0 {
-                        h.push_u32(u32::from_le_bytes(*chunk));
-                    }
-                    c.encode_deterministic(&mut h);
-                    h.finalize()
-                } else if let Some(d) = &s.doll {
-                    let mut h = CanonicalHasher::new("baryx.playground.ragdoll.v1");
-                    for chunk in world.as_chunks::<4>().0 {
-                        h.push_u32(u32::from_le_bytes(*chunk));
-                    }
-                    d.encode_deterministic(&mut h);
-                    h.finalize()
-                } else if s.scene == 14 {
-                    let mut h = CanonicalHasher::new("baryx.playground.stress.v1");
-                    for chunk in world.as_chunks::<4>().0 {
-                        h.push_u32(u32::from_le_bytes(*chunk));
-                    }
-                    h.push_u32(s.stress_wave_seq);
-                    h.finalize()
-                } else {
-                    world
+                };
+                let mut h = CanonicalHasher::new(domain);
+                for chunk in world.as_chunks::<4>().0 {
+                    h.push_u32(u32::from_le_bytes(*chunk));
                 }
+                match &s.activity {
+                    SpaceActivity::Walker(w) => w.actor.encode_deterministic(&mut h),
+                    SpaceActivity::Vehicle(v) => {
+                        h.push_u32(u32::from(v.phase));
+                        h.push_u32(u32::from(v.brake_ticks));
+                    }
+                    SpaceActivity::Areas(a) => h.push_u32(u32::from(a.inverted)),
+                    SpaceActivity::Cable(c) => h.push_u32(u32::from(c.reel_in)),
+                    SpaceActivity::Tracked(t) => {
+                        h.push_u32(u32::from(t.dir > 0));
+                        h.push_u32(u32::from(t.pivot));
+                        h.push_u32(u32::from(t.brake_ticks));
+                    }
+                    SpaceActivity::Cloth { controller, .. } => {
+                        controller.encode_deterministic(&mut h)
+                    }
+                    SpaceActivity::Ragdoll { pool, .. } => pool.encode_deterministic(&mut h),
+                    _ => h.push_u32(s.stress_wave_seq),
+                }
+                h.finalize()
             }
         };
         self.digest = Some(bytes);
@@ -196,20 +194,20 @@ fn read<T: Default>(f: impl FnOnce(&mut Demo) -> T) -> T {
 fn edit(f: impl FnOnce(&mut Demo) -> Res) -> u32 {
     read(|d| {
         d.digest = None;
+        d.stats = None;
+        d.telemetry = None;
         u32::from(f(d).is_ok())
     })
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn init_scene(id: u32) -> u32 {
-    if id > 17 {
+    let Some(id) = SceneId::from_raw(id) else {
         return 0;
-    }
-    let scene = if id == 2 {
-        Tumbler::new().map(Box::new).map(Scene::Plane)
-    } else if id == 13 {
-        Car2d::new().map(Box::new).map(Scene::Car2d)
-    } else {
-        Space::new(id).map(Box::new).map(Scene::Space)
+    };
+    let scene = match id {
+        SceneId::Tumbler => Tumbler::new().map(Box::new).map(Scene::Plane),
+        SceneId::SuspensionCar => Car2d::new().map(Box::new).map(Scene::Car2d),
+        _ => Space::new(id).map(Box::new).map(Scene::Space),
     };
     let Ok(scene) = scene else { return 0 };
     STATE.set(Some(Demo {
@@ -218,6 +216,8 @@ pub extern "C" fn init_scene(id: u32) -> u32 {
         tick: 0,
         saved: None,
         digest: None,
+        stats: None,
+        telemetry: None,
         geometry: Geometry::default(),
         camera: [0., 0., 14.],
     }));
@@ -225,7 +225,7 @@ pub extern "C" fn init_scene(id: u32) -> u32 {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn reset_scene() -> u32 {
-    init_scene(read(|d| d.id))
+    init_scene(read(|d| d.id) as u32)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn step_scene() -> u32 {
@@ -261,11 +261,20 @@ fn interact(x: f32, y: f32, dig: bool) -> u32 {
     edit(|d| interact_inner(d, x, y, dig))
 }
 fn interact_inner(d: &mut Demo, x: f32, y: f32, dig: bool) -> Res {
-    if dig && d.id != 11 {
+    if dig && d.id != SceneId::VoxelTerrain {
         return Err(PhysicsError::InvalidParameter);
     }
-    let body_cap = if d.id == 14 { 360 } else { 160 };
-    if !dig && d.id != 12 && d.id != 13 && d.id != 16 && d.count() >= body_cap {
+    let body_cap = if d.id == SceneId::StressCitadel {
+        360
+    } else {
+        160
+    };
+    if !dig
+        && d.id != SceneId::AnimeCloth
+        && d.id != SceneId::SuspensionCar
+        && d.id != SceneId::CableCrane
+        && d.count() >= body_cap
+    {
         return Err(PhysicsError::CapacityExceeded);
     }
     let [yaw, pitch, dist] = d.camera;
@@ -281,17 +290,14 @@ fn interact_inner(d: &mut Demo, x: f32, y: f32, dig: bool) -> Res {
             let (sy, cy) = sin_cos(yaw);
             let (sp, cp) = sin_cos(pitch);
             let dir = Vec3::new(-sy * cp, -sp, -cy * cp);
-            let center = [
-                4., 10., 0., 1.5, 1., 2.3, 1.0, 2.2, 2.4, 0., 2.2, 1., 0.96, 1.1, 2.8, 3.0, 3.0,
-                1.2,
-            ][d.id as usize];
+            let center = d.id.target_height();
             let target = Vec3::Y * center
                 + (Vec3::new(cy, 0., -sy) * x + Vec3::new(-sy * sp, cp, -cy * sp) * y) * dist;
             let eye = Vec3::Y * center - dir * dist;
             let ray = target - eye;
             if dig {
                 s.excavate(eye, ray.normalize_or_zero())
-            } else if (8..=10).contains(&d.id) || d.id == 14 || d.id == 15 {
+            } else if d.id.drop_at_pointer() {
                 // Intersect the perspective ray with the horizontal drop surface.
                 let hit = if ray.y < -0.001 && eye.y > center {
                     eye + ray * ((center - eye.y) / ray.y)
@@ -506,16 +512,20 @@ pub extern "C" fn get_dynamic_body_y(index: u32) -> f32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn get_cloth_vertex_coord(index: u32, axis: u32) -> f32 {
     read(|d| match &mut d.scene {
-        Scene::Space(s) => s
-            .cloth
-            .as_mut()
-            .and_then(|cloth| cloth.particle_positions().get(index as usize))
-            .map_or(f32::NAN, |p| match axis {
-                0 => p.x,
-                1 => p.y,
-                2 => p.z,
-                _ => f32::NAN,
-            }),
+        Scene::Space(s) => {
+            let SpaceActivity::Cloth { controller, .. } = &mut s.activity else {
+                return f32::NAN;
+            };
+            controller
+                .particle_positions()
+                .get(index as usize)
+                .map_or(f32::NAN, |p| match axis {
+                    0 => p.x,
+                    1 => p.y,
+                    2 => p.z,
+                    _ => f32::NAN,
+                })
+        }
         Scene::Plane(_) | Scene::Car2d(_) => f32::NAN,
     })
 }
@@ -606,7 +616,7 @@ fn sample_telemetry(d: &mut Demo) -> TelemetrySnapshot {
                     max_radius = max_f32(max_radius, r_xz);
                 }
             });
-            if let Some(walker) = &s.walker {
+            if let SpaceActivity::Walker(walker) = &s.activity {
                 let p = walker.actor.position();
                 if !p.is_finite() {
                     nonfinite += 1;
@@ -617,7 +627,10 @@ fn sample_telemetry(d: &mut Demo) -> TelemetrySnapshot {
                     max_radius = max_f32(max_radius, r_xz);
                 }
             }
-            if let Some(cloth) = &mut s.cloth {
+            if let SpaceActivity::Cloth {
+                controller: cloth, ..
+            } = &mut s.activity
+            {
                 for &p in cloth.particle_positions() {
                     if !p.is_finite() {
                         nonfinite += 1;
@@ -657,7 +670,7 @@ fn sample_telemetry(d: &mut Demo) -> TelemetrySnapshot {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn telemetry_nonfinite_count() -> u32 {
-    read(|d| sample_telemetry(d).nonfinite)
+    read(|d| d.telemetry().nonfinite)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn telemetry_min_body_y() -> f32 {
@@ -746,7 +759,10 @@ mod tests {
         let digest = |s: &Space| {
             (
                 s.world.state_digest(DigestMode::ExactInternal).unwrap(),
-                s.cloth.as_ref().map(|c| c.state_digest()),
+                match &s.activity {
+                    SpaceActivity::Cloth { controller, .. } => Some(controller.state_digest()),
+                    _ => None,
+                },
             )
         };
         let saved = digest(s);
@@ -796,14 +812,17 @@ mod tests {
 
     #[test]
     fn playground_scene_8_cloth_catches_and_replays() {
-        let mut s = Space::new(8).unwrap();
+        let mut s = Space::new(SceneId::Cloth).unwrap();
         let ball = dynamics(&s)[0];
         let mut low = 2.4_f32;
         let mut rebound = 0_f32;
         for t in 0..100 {
             s.step(t).unwrap();
             assert_all_3d_finite(&s);
-            let nodes = s.cloth.as_mut().unwrap().particle_positions();
+            let SpaceActivity::Cloth { controller, .. } = &mut s.activity else {
+                unreachable!()
+            };
+            let nodes = controller.particle_positions();
             assert!(nodes.iter().all(|p| p.is_finite()));
             low = verim::math::min_f32(low, nodes[nodes.len() / 2].y);
             rebound = max_f32(rebound, s.world.body_velocity(ball).unwrap().0.y);
@@ -819,7 +838,11 @@ mod tests {
 
     #[test]
     fn playground_scene_9_floats_and_sinks() {
-        let mut s = Space::new(9).unwrap();
+        let mut s = Space::new(SceneId::Buoyancy).unwrap();
+        let SpaceActivity::Water(water) = &s.activity else {
+            unreachable!()
+        };
+        let surface = water.surface;
         let ids = dynamics(&s);
         for t in 0..480 {
             s.step(t).unwrap();
@@ -827,10 +850,7 @@ mod tests {
         }
         for (i, &id) in ids.iter().enumerate() {
             let p = s.world.body_transform(id).unwrap().p;
-            let displacement = s
-                .world
-                .query_buoyancy(id, &s.water.as_ref().unwrap().surface)
-                .unwrap();
+            let displacement = s.world.query_buoyancy(id, &surface).unwrap();
             assert!(
                 (displacement.submerged_fraction - [0.5, 0.25, 0.7, 0.42, 1.][i]).abs() < 0.05,
                 "{i} {p:?} {displacement:?}"
@@ -847,7 +867,7 @@ mod tests {
 
     #[test]
     fn playground_scene_10_holds_then_fractures() {
-        let mut s = Space::new(10).unwrap();
+        let mut s = Space::new(SceneId::BreakableBridge).unwrap();
         let ids = dynamics(&s);
         let mut mid = 0.;
         for t in 0..480 {
@@ -885,7 +905,7 @@ mod tests {
 
     #[test]
     fn playground_scene_11_voxel_support_and_replay() {
-        let mut s = Space::new(11).unwrap();
+        let mut s = Space::new(SceneId::VoxelTerrain).unwrap();
         let ids = dynamics(&s);
         for t in 0..480 {
             s.step(t).unwrap();
@@ -908,7 +928,10 @@ mod tests {
         s.capture();
         let dig = |s: &mut Space| {
             s.excavate(Vec3::new(5., 6., 0.), -Vec3::Y).unwrap();
-            let grid = s.terrain.as_ref().unwrap().grid(&s.world).unwrap();
+            let SpaceActivity::Terrain(terrain) = &s.activity else {
+                unreachable!()
+            };
+            let grid = terrain.grid(&s.world).unwrap();
             assert!(!grid.is_solid(10, 2, 5) && grid.is_solid(10, 1, 5));
             digest(s)
         };
@@ -939,7 +962,7 @@ mod tests {
 
     #[test]
     fn playground_scene_0_pyramid_and_cannonball_stay_stable() {
-        let mut space = Space::new(0).unwrap();
+        let mut space = Space::new(SceneId::Pyramid).unwrap();
         for t in 0..240 {
             space.step(t).unwrap();
         }
@@ -965,7 +988,7 @@ mod tests {
 
     #[test]
     fn playground_default_camera_shot_never_hangs_in_midair() {
-        let mut space = Space::new(0).unwrap();
+        let mut space = Space::new(SceneId::Pyramid).unwrap();
         for tick in 0..240 {
             space.step(tick).unwrap();
         }
@@ -1024,7 +1047,7 @@ mod tests {
 
     #[test]
     fn playground_scene_1_tall_stack_remains_upright() {
-        let mut space = Space::new(1).unwrap();
+        let mut space = Space::new(SceneId::Tower).unwrap();
         for t in 0..300 {
             space.step(t).unwrap();
         }
@@ -1119,12 +1142,15 @@ mod tests {
 
     #[test]
     fn playground_scene_3_character_climbs_stairs_and_rides_lift() {
-        let mut space = Space::new(3).unwrap();
+        let mut space = Space::new(SceneId::Character).unwrap();
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
         for t in 0..480 {
             space.step(t).unwrap();
-            let p = space.walker.as_ref().unwrap().actor.position();
+            let SpaceActivity::Walker(walker) = &space.activity else {
+                unreachable!()
+            };
+            let p = walker.actor.position();
             assert!(p.is_finite(), "character non-finite at tick {t}: {p:?}");
             assert!(
                 p.y > -0.2,
@@ -1160,7 +1186,7 @@ mod tests {
 
     #[test]
     fn playground_scene_4_ragdoll_falls_and_toggles_active_drive() {
-        let mut space = Space::new(4).unwrap();
+        let mut space = Space::new(SceneId::Ragdoll).unwrap();
         for t in 0..150 {
             space.step(t).unwrap();
         }
@@ -1184,11 +1210,11 @@ mod tests {
 
     #[test]
     fn playground_scene_5_cannonball_rolls_and_replays_bit_exact() {
-        let mut space = Space::new(5).unwrap();
+        let mut space = Space::new(SceneId::Rollback).unwrap();
         for t in 0..30 {
             space.step(t).unwrap();
         }
-        space.world.capture_snapshot(&mut space.snapshot);
+        space.capture();
         let run_launch = |space: &mut Space| -> (Vec3, [u8; 32]) {
             let before = space.world.body_count();
             space
@@ -1224,7 +1250,7 @@ mod tests {
             )
         };
         let (pos_a, digest_a) = run_launch(&mut space);
-        space.world.restore_snapshot(&space.snapshot).unwrap();
+        space.restore().unwrap();
         let (pos_b, digest_b) = run_launch(&mut space);
         assert_eq!(pos_a, pos_b);
         assert_eq!(digest_a, digest_b);
@@ -1232,12 +1258,21 @@ mod tests {
 
     #[test]
     fn playground_scene_6_vehicle_crosses_speed_bumps_upright() {
-        let mut space = Space::new(6).unwrap();
-        let chassis = space.vehicle.as_ref().unwrap().chassis();
+        let mut space = Space::new(SceneId::Vehicle).unwrap();
+        let vehicle_phase = |space: &Space| {
+            let SpaceActivity::Vehicle(vehicle) = &space.activity else {
+                unreachable!()
+            };
+            vehicle.phase
+        };
+        let SpaceActivity::Vehicle(vehicle) = &space.activity else {
+            unreachable!()
+        };
+        let chassis = vehicle.controller.chassis();
         let mut min_z = f32::INFINITY;
         let mut max_z = f32::NEG_INFINITY;
         let mut max_abs_x = 0.0_f32;
-        let mut prev_phase = space.vehicle_phase;
+        let mut prev_phase = vehicle_phase(&space);
         let mut reversals = 0u32;
         // 3,600 ticks (60 simulated seconds): verify the closed-loop shuttle stays centered on
         // the deck across many forward & reverse speed-bump crossings without drifting off.
@@ -1258,12 +1293,12 @@ mod tests {
             min_z = verim::math::min_f32(min_z, pose.p.z);
             max_z = max_f32(max_z, pose.p.z);
             max_abs_x = max_f32(max_abs_x, verim::math::abs_f32(pose.p.x));
-            if space.vehicle_phase != prev_phase
-                && (space.vehicle_phase == 2 || space.vehicle_phase == 4)
+            if vehicle_phase(&space) != prev_phase
+                && (vehicle_phase(&space) == 2 || vehicle_phase(&space) == 4)
             {
                 reversals += 1;
             }
-            prev_phase = space.vehicle_phase;
+            prev_phase = vehicle_phase(&space);
         }
         assert_all_3d_finite(&space);
         assert!(
@@ -1274,7 +1309,7 @@ mod tests {
 
     #[test]
     fn playground_scene_7_bridge_and_boxes_settle_without_jitter_or_falls() {
-        let mut space = Space::new(7).unwrap();
+        let mut space = Space::new(SceneId::JointBridge).unwrap();
         let mut dynamic_ids = Vec::new();
         space.world.visit_bodies(|id, _| {
             if space.world.body_type(id) == Some(BodyType::Dynamic) {
@@ -1317,7 +1352,7 @@ mod tests {
     }
 
     #[test]
-    fn wave4b_render_debug_and_stats_all_scenes() {
+    fn render_debug_and_stats_all_scenes() {
         assert_eq!(
             decode_debug_flags(0, false),
             DebugDrawFlags {
@@ -1418,8 +1453,8 @@ mod tests {
     }
 
     #[test]
-    fn wave4b_scene_11_terrain_splice_preserves_prefix_layers() {
-        let mut space = Space::new(11).unwrap();
+    fn terrain_splice_preserves_prefix_layers() {
+        let mut space = Space::new(SceneId::VoxelTerrain).unwrap();
         for t in 0..30 {
             space.step(t).unwrap();
         }
@@ -1609,7 +1644,7 @@ mod tests {
 
     #[test]
     fn scene_11_voxel_solid_terrace_colors_and_splice_parity() {
-        let mut space = Space::new(11).unwrap();
+        let mut space = Space::new(SceneId::VoxelTerrain).unwrap();
         for t in 0..20 {
             space.step(t).unwrap();
         }
@@ -1673,7 +1708,7 @@ mod tests {
 
     #[test]
     fn playground_scene_14_stress_citadel_blasts_waves_and_replays() {
-        let mut s = Space::new(14).unwrap();
+        let mut s = Space::new(SceneId::StressCitadel).unwrap();
         assert_eq!(s.world.body_count(), 181, "expected 180 dynamic + 1 floor");
         let tower_bodies: Vec<baryx_3d::BodyId> = dynamics(&s)[96..144].to_vec();
         for t in 0..60 {
@@ -1728,7 +1763,7 @@ mod tests {
 
     #[test]
     fn playground_scene_15_physics_areas_zero_g_orbit_and_replay() {
-        let mut s = Space::new(15).unwrap();
+        let mut s = Space::new(SceneId::PhysicsAreas).unwrap();
         for t in 0..120 {
             s.step(t).unwrap();
             assert_all_3d_finite(&s);
@@ -1766,8 +1801,11 @@ mod tests {
 
     #[test]
     fn playground_scene_16_cable_crane_wraps_and_replays() {
-        let mut s = Space::new(16).unwrap();
-        let ball = s.cable.as_ref().unwrap().ball;
+        let mut s = Space::new(SceneId::CableCrane).unwrap();
+        let SpaceActivity::Cable(cable) = &s.activity else {
+            unreachable!()
+        };
+        let ball = cable.ball;
         let crates: Vec<(baryx_3d::BodyId, Vec3)> = dynamics(&s)
             .into_iter()
             .filter(|&id| id != ball)
@@ -1778,12 +1816,10 @@ mod tests {
             s.step(t).unwrap();
             assert_all_3d_finite(&s);
             let mut pts = [Vec3::ZERO; baryx_3d::MAX_CABLE_NODES];
-            let count = s
-                .cable
-                .as_ref()
-                .unwrap()
-                .handle
-                .nodes_world(&s.world, &mut pts);
+            let SpaceActivity::Cable(cable) = &s.activity else {
+                unreachable!()
+            };
+            let count = cable.handle.nodes_world(&s.world, &mut pts);
             max_nodes = max_nodes.max(count);
         }
         let displaced = crates
@@ -1821,8 +1857,11 @@ mod tests {
 
     #[test]
     fn playground_scene_17_tracked_vehicle_climbs_ramp_and_pivots() {
-        let mut s = Space::new(17).unwrap();
-        let chassis = s.tracked.as_ref().unwrap().controller.chassis();
+        let mut s = Space::new(SceneId::TrackedRamp).unwrap();
+        let SpaceActivity::Tracked(tracked) = &s.activity else {
+            unreachable!()
+        };
+        let chassis = tracked.controller.chassis();
         let mut max_y = 0.0_f32;
         for t in 0..360 {
             s.step(t).unwrap();

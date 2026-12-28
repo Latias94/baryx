@@ -5,41 +5,20 @@ use baryx_2d::{
 use baryx_3d::{
     BodyId as BodyId3d, Shape3d, ShapeDesc3d, ShapeId as ShapeId3d, World3d, WorldStateDiff3d,
 };
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 pub(super) fn canonical_f32_bits(v: f32) -> u32 {
     (if v == 0.0 { 0.0 } else { v }).to_bits()
 }
 
-fn body_shapes_differ_3d(wa: &World3d, wb: &World3d, owner: BodyId3d) -> bool {
-    let mut sa: Vec<(ShapeId3d, ShapeDesc3d)> = Vec::new();
-    let mut sb: Vec<(ShapeId3d, ShapeDesc3d)> = Vec::new();
-    wa.visit_shapes(|id, b, desc| {
-        if b == owner {
-            sa.push((id, desc.clone()));
-        }
-    });
-    wb.visit_shapes(|id, b, desc| {
-        if b == owner {
-            sb.push((id, desc.clone()));
-        }
-    });
-    if sa.len() != sb.len() {
-        return true;
-    }
-    sa.sort_unstable_by_key(|(id, _)| id.raw());
-    sb.sort_unstable_by_key(|(id, _)| id.raw());
-    sa.iter().zip(&sb).any(|((ia, da), (ib, db))| {
-        ia != ib
-            || da.local_transform != db.local_transform
-            || da.friction.to_bits() != db.friction.to_bits()
-            || da.restitution.to_bits() != db.restitution.to_bits()
-            || da.density.to_bits() != db.density.to_bits()
-            || da.is_sensor != db.is_sensor
-            || da.filter != db.filter
-            || shape3d_geom_differs(&da.shape, &db.shape)
-    })
+fn shape_desc_differs_3d(da: &ShapeDesc3d, db: &ShapeDesc3d) -> bool {
+    da.local_transform != db.local_transform
+        || da.friction.to_bits() != db.friction.to_bits()
+        || da.restitution.to_bits() != db.restitution.to_bits()
+        || da.density.to_bits() != db.density.to_bits()
+        || da.is_sensor != db.is_sensor
+        || da.filter != db.filter
+        || shape3d_geom_differs(&da.shape, &db.shape)
 }
 
 fn shape3d_geom_differs(a: &Shape3d, b: &Shape3d) -> bool {
@@ -62,34 +41,14 @@ fn shape3d_geom_differs(a: &Shape3d, b: &Shape3d) -> bool {
     }
 }
 
-fn body_shapes_differ_2d(wa: &World2d, wb: &World2d, owner: BodyId2d) -> bool {
-    let mut sa: Vec<(ShapeId2d, ShapeDesc2d)> = Vec::new();
-    let mut sb: Vec<(ShapeId2d, ShapeDesc2d)> = Vec::new();
-    wa.visit_shapes(|id, b, desc| {
-        if b == owner {
-            sa.push((id, desc.clone()));
-        }
-    });
-    wb.visit_shapes(|id, b, desc| {
-        if b == owner {
-            sb.push((id, desc.clone()));
-        }
-    });
-    if sa.len() != sb.len() {
-        return true;
-    }
-    sa.sort_unstable_by_key(|(id, _)| id.raw());
-    sb.sort_unstable_by_key(|(id, _)| id.raw());
-    sa.iter().zip(&sb).any(|((ia, da), (ib, db))| {
-        ia != ib
-            || da.local_transform != db.local_transform
-            || da.friction.to_bits() != db.friction.to_bits()
-            || da.restitution.to_bits() != db.restitution.to_bits()
-            || da.density.to_bits() != db.density.to_bits()
-            || da.is_sensor != db.is_sensor
-            || da.filter != db.filter
-            || shape2d_geom_differs(&da.shape, &db.shape)
-    })
+fn shape_desc_differs_2d(da: &ShapeDesc2d, db: &ShapeDesc2d) -> bool {
+    da.local_transform != db.local_transform
+        || da.friction.to_bits() != db.friction.to_bits()
+        || da.restitution.to_bits() != db.restitution.to_bits()
+        || da.density.to_bits() != db.density.to_bits()
+        || da.is_sensor != db.is_sensor
+        || da.filter != db.filter
+        || shape2d_geom_differs(&da.shape, &db.shape)
 }
 
 fn shape2d_geom_differs(a: &Shape2d, b: &Shape2d) -> bool {
@@ -114,7 +73,7 @@ fn shape2d_geom_differs(a: &Shape2d, b: &Shape2d) -> bool {
     }
 }
 
-pub(super) fn body_diverges_3d(wa: &World3d, wb: &World3d, id: BodyId3d) -> (bool, f32) {
+fn body_diverges_3d(wa: &World3d, wb: &World3d, id: BodyId3d, shape_diff: bool) -> (bool, f32) {
     match (wa.body_transform(id), wb.body_transform(id)) {
         (Some(pa), Some(pb)) => {
             let dp = (pb.p - pa.p).length();
@@ -126,14 +85,13 @@ pub(super) fn body_diverges_3d(wa: &World3d, wb: &World3d, id: BodyId3d) -> (boo
                 || pa.q.z.to_bits() != pb.q.z.to_bits()
                 || pa.q.w.to_bits() != pb.q.w.to_bits();
             let vel_diff = wa.body_velocity(id) != wb.body_velocity(id);
-            let shape_diff = body_shapes_differ_3d(wa, wb, id);
             (pos_diff || rot_diff || vel_diff || shape_diff, dp)
         }
         _ => (true, 0.0),
     }
 }
 
-pub(super) fn body_diverges_2d(wa: &World2d, wb: &World2d, id: BodyId2d) -> (bool, f32) {
+fn body_diverges_2d(wa: &World2d, wb: &World2d, id: BodyId2d, shape_diff: bool) -> (bool, f32) {
     match (wa.body_transform(id), wb.body_transform(id)) {
         (Some(pa), Some(pb)) => {
             let dp = (pb.p - pa.p).length();
@@ -142,58 +100,101 @@ pub(super) fn body_diverges_2d(wa: &World2d, wb: &World2d, id: BodyId2d) -> (boo
             let rot_diff = pa.q.cos.to_bits() != pb.q.cos.to_bits()
                 || pa.q.sin.to_bits() != pb.q.sin.to_bits();
             let vel_diff = wa.body_velocity(id) != wb.body_velocity(id);
-            let shape_diff = body_shapes_differ_2d(wa, wb, id);
             (pos_diff || rot_diff || vel_diff || shape_diff, dp)
         }
         _ => (true, 0.0),
     }
 }
 
-pub(super) fn count_divergent_bodies_3d(wa: &World3d, wb: &World3d) -> (u32, f32) {
-    let mut ids = BTreeSet::new();
-    wa.visit_bodies(|id, _| {
-        ids.insert(id.raw());
-    });
-    wb.visit_bodies(|id, _| {
-        ids.insert(id.raw());
-    });
-    let mut count = 0u32;
-    let mut max_dp = 0.0_f32;
-    for raw in ids {
-        let id = BodyId3d::from_raw((raw >> 32) as u32, raw as u32);
-        let (div, dp) = body_diverges_3d(wa, wb, id);
-        if div {
-            count += 1;
-            if dp.is_finite() {
-                max_dp = verim::math::max_f32(max_dp, dp);
-            }
-        }
-    }
-    (count, max_dp)
+#[derive(Default)]
+pub(super) struct BodyDifferences {
+    pub(super) count: u32,
+    pub(super) max_distance: f32,
+    peer_b: Vec<bool>,
 }
 
-pub(super) fn count_divergent_bodies_2d(wa: &World2d, wb: &World2d) -> (u32, f32) {
-    let mut ids = BTreeSet::new();
-    wa.visit_bodies(|id, _| {
-        ids.insert(id.raw());
-    });
-    wb.visit_bodies(|id, _| {
-        ids.insert(id.raw());
-    });
-    let mut count = 0u32;
-    let mut max_dp = 0.0_f32;
-    for raw in ids {
-        let id = BodyId2d::from_raw((raw >> 32) as u32, raw as u32);
-        let (div, dp) = body_diverges_2d(wa, wb, id);
-        if div {
-            count += 1;
-            if dp.is_finite() {
-                max_dp = verim::math::max_f32(max_dp, dp);
-            }
+impl BodyDifferences {
+    pub(super) fn peer_b_differs(&self, index: usize) -> bool {
+        self.peer_b.get(index).copied().unwrap_or_default()
+    }
+
+    fn record(&mut self, distance: f32) {
+        self.count += 1;
+        if distance.is_finite() {
+            self.max_distance = verim::math::max_f32(self.max_distance, distance);
         }
     }
-    (count, max_dp)
 }
+
+fn slot<T: Default>(slots: &mut Vec<T>, index: usize) -> &mut T {
+    if slots.len() <= index {
+        slots.resize_with(index + 1, T::default);
+    }
+    &mut slots[index]
+}
+
+// Index by shape slot and compare full handles, including their generations.
+// A changed owner marks both bodies. Only peer B needs a per-body overlay index.
+macro_rules! compare_bodies {
+    ($name:ident, $world:ty, $shape_id:ty, $body_id:ty, $desc:ty, $shape_diff:ident, $body_diff:ident) => {
+        pub(super) fn $name(a: &$world, b: &$world) -> BodyDifferences {
+            let mut shapes: Vec<Option<($shape_id, $body_id, $desc)>> = Vec::new();
+            a.visit_shapes(|id, owner, desc| {
+                *slot(&mut shapes, id.index as usize) = Some((id, owner, desc.clone()));
+            });
+            let mut changed = Vec::new();
+            b.visit_shapes(|id, owner, desc| {
+                if let Some((old_id, old_owner, old_desc)) =
+                    shapes.get_mut(id.index as usize).and_then(Option::take)
+                {
+                    if old_id == id && old_owner == owner && !$shape_diff(&old_desc, desc) {
+                        return;
+                    }
+                    *slot(&mut changed, old_owner.index as usize) = true;
+                }
+                *slot(&mut changed, owner.index as usize) = true;
+            });
+            for (_, owner, _) in shapes.into_iter().flatten() {
+                *slot(&mut changed, owner.index as usize) = true;
+            }
+            let mut result = BodyDifferences::default();
+            b.visit_bodies(|id, _| {
+                let index = id.index as usize;
+                let shape_diff = changed.get(index).copied().unwrap_or_default();
+                let (differs, distance) = $body_diff(a, b, id, shape_diff);
+                if differs {
+                    *slot(&mut result.peer_b, index) = true;
+                    result.record(distance);
+                }
+            });
+            a.visit_bodies(|id, _| {
+                if b.body_transform(id).is_none() {
+                    result.record(0.0);
+                }
+            });
+            result
+        }
+    };
+}
+
+compare_bodies!(
+    compare_bodies_2d,
+    World2d,
+    ShapeId2d,
+    BodyId2d,
+    ShapeDesc2d,
+    shape_desc_differs_2d,
+    body_diverges_2d
+);
+compare_bodies!(
+    compare_bodies_3d,
+    World3d,
+    ShapeId3d,
+    BodyId3d,
+    ShapeDesc3d,
+    shape_desc_differs_3d,
+    body_diverges_3d
+);
 
 #[derive(Clone, Copy)]
 enum FieldValueKind {

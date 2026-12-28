@@ -1,24 +1,27 @@
-use super::super::MAX_SHAPES_PER_CREATE;
+use super::super::wire::{
+    read_body_motion, read_filter, read_flags, read_joint_bodies, read_vec, write_body_motion,
+    write_filter, write_flags, write_joint_bodies, write_vec,
+};
 use super::super::{
-    body_type_from_u8, body_type_to_u8, read_body_id, read_bool, read_opt_combine_rule,
-    read_opt_f32, write_body_id, write_bool, write_opt_combine_rule, write_opt_f32,
+    body_type_from_u8, body_type_to_u8, read_bool, read_opt_combine_rule, read_opt_f32, write_bool,
+    write_opt_combine_rule, write_opt_f32,
 };
 use alloc::{sync::Arc, vec::Vec};
 use baryx_2d::{
-    BodyDesc2d, Box2d, Capsule2d, ChainSegment2d, Circle2d, CollisionFilter, ConvexPolygon2d,
-    JointDesc2d, JointKind2d, LimitSpring2d, LockedAxes2d, Rot2, ScaledShape2d, Segment2d, Shape2d,
-    ShapeDesc2d, Transform2, Vec2,
+    BodyDesc2d, Box2d, Capsule2d, ChainSegment2d, Circle2d, ConvexPolygon2d, JointDesc2d,
+    JointKind2d, LimitSpring2d, LockedAxes2d, Rot2, ScaledShape2d, Segment2d, Shape2d, ShapeDesc2d,
+    Transform2, Vec2,
 };
 use baryx_foundation::binary::{BinaryReader, BinaryWriter};
 use baryx_foundation::error::PhysicsError;
 
 pub(super) fn write_vec2(w: &mut BinaryWriter<'_>, v: Vec2) -> Result<(), PhysicsError> {
-    w.finite_f32(v.x)?;
-    w.finite_f32(v.y)
+    write_vec(w, [v.x, v.y])
 }
 
 pub(super) fn read_vec2(r: &mut BinaryReader<'_>) -> Result<Vec2, PhysicsError> {
-    Ok(Vec2::new(r.finite_f32()?, r.finite_f32()?))
+    let [x, y] = read_vec(r)?;
+    Ok(Vec2::new(x, y))
 }
 
 #[cfg(feature = "f64-world")]
@@ -64,33 +67,13 @@ pub(super) fn write_creation(
     desc: &BodyDesc2d,
     shapes: &[ShapeDesc2d],
 ) -> Result<(), PhysicsError> {
-    if shapes.len() > MAX_SHAPES_PER_CREATE {
-        return Err(PhysicsError::CapacityExceeded);
-    }
-    write_body_desc_2d(w, desc)?;
-    w.u16(shapes.len() as u16)?;
-    for shape in shapes {
-        write_shape_desc_2d(w, shape)?;
-    }
-    Ok(())
+    super::super::wire::write_creation(w, desc, shapes, write_body_desc_2d, write_shape_desc_2d)
 }
 
 pub(super) fn read_creation(
     r: &mut BinaryReader<'_>,
 ) -> Result<(BodyDesc2d, Vec<ShapeDesc2d>), PhysicsError> {
-    let desc = read_body_desc_2d(r)?;
-    let count = r.u16()? as usize;
-    if count > MAX_SHAPES_PER_CREATE {
-        return Err(PhysicsError::CapacityExceeded);
-    }
-    let mut shapes = Vec::new();
-    shapes
-        .try_reserve(count)
-        .map_err(|_| PhysicsError::CapacityExceeded)?;
-    for _ in 0..count {
-        shapes.push(read_shape_desc_2d(r)?);
-    }
-    Ok((desc, shapes))
+    super::super::wire::read_creation(r, read_body_desc_2d, read_shape_desc_2d)
 }
 
 fn write_body_desc_2d(w: &mut BinaryWriter<'_>, d: &BodyDesc2d) -> Result<(), PhysicsError> {
@@ -99,11 +82,11 @@ fn write_body_desc_2d(w: &mut BinaryWriter<'_>, d: &BodyDesc2d) -> Result<(), Ph
     write_rot2(w, d.rotation)?;
     write_vec2(w, d.linear_velocity)?;
     w.finite_f32(d.angular_velocity)?;
-    w.finite_f32(d.linear_damping)?;
-    w.finite_f32(d.angular_damping)?;
-    w.finite_f32(d.gravity_scale)?;
-    write_bool(w, d.enable_sleep)?;
-    write_bool(w, d.start_asleep)?;
+    write_body_motion(
+        w,
+        [d.linear_damping, d.angular_damping, d.gravity_scale],
+        [d.enable_sleep, d.start_asleep],
+    )?;
     // Preserve the legacy boolean in bit zero and the independent descriptor in bits 1..3.
     if d.locked_axes.0 > LockedAxes2d::ALL_LOCKED.0 {
         return Err(PhysicsError::InvalidParameter);
@@ -114,25 +97,29 @@ fn write_body_desc_2d(w: &mut BinaryWriter<'_>, d: &BodyDesc2d) -> Result<(), Ph
 }
 
 fn read_body_desc_2d(r: &mut BinaryReader<'_>) -> Result<BodyDesc2d, PhysicsError> {
-    let locks;
+    let body_type = body_type_from_u8(r.u8()?)?;
+    let position = read_vec2(r)?;
+    let rotation = read_rot2(r)?;
+    let linear_velocity = read_vec2(r)?;
+    let angular_velocity = r.finite_f32()?;
+    let ([linear_damping, angular_damping, gravity_scale], [enable_sleep, start_asleep]) =
+        read_body_motion(r)?;
+    let locks = r.u8()?;
+    if locks > 15 {
+        return Err(PhysicsError::BinaryMalformed);
+    }
     Ok(BodyDesc2d {
-        body_type: body_type_from_u8(r.u8()?)?,
-        position: read_vec2(r)?,
-        rotation: read_rot2(r)?,
-        linear_velocity: read_vec2(r)?,
-        angular_velocity: r.finite_f32()?,
-        linear_damping: r.finite_f32()?,
-        angular_damping: r.finite_f32()?,
-        gravity_scale: r.finite_f32()?,
-        enable_sleep: read_bool(r)?,
-        start_asleep: read_bool(r)?,
-        fixed_rotation: {
-            locks = r.u8()?;
-            if locks > 15 {
-                return Err(PhysicsError::BinaryMalformed);
-            }
-            locks & 1 != 0
-        },
+        body_type,
+        position,
+        rotation,
+        linear_velocity,
+        angular_velocity,
+        linear_damping,
+        angular_damping,
+        gravity_scale,
+        enable_sleep,
+        start_asleep,
+        fixed_rotation: locks & 1 != 0,
         locked_axes: LockedAxes2d(locks >> 1),
         is_bullet: read_bool(r)?,
         user_data: r.u64()?,
@@ -267,8 +254,7 @@ pub(super) fn write_shape_desc_2d(
     write_opt_combine_rule(w, d.restitution_combine_rule)?;
     w.finite_f32(d.rolling_resistance)?;
     w.finite_f32(d.tangent_speed)?;
-    w.u32(d.filter.memberships)?;
-    w.u32(d.filter.filters)?;
+    write_filter(w, d.filter)?;
     write_bool(w, d.is_sensor)?;
     write_bool(w, d.enable_hit_events)?;
     w.u64(d.user_data)
@@ -285,8 +271,7 @@ pub(super) fn read_shape_desc_2d(r: &mut BinaryReader<'_>) -> Result<ShapeDesc2d
     let restitution_combine_rule = read_opt_combine_rule(r)?;
     let rolling_resistance = r.finite_f32()?;
     let tangent_speed = r.finite_f32()?;
-    let memberships = r.u32()?;
-    let filters = r.u32()?;
+    let filter = read_filter(r)?;
     let is_sensor = read_bool(r)?;
     let enable_hit_events = read_bool(r)?;
     let user_data = r.u64()?;
@@ -301,22 +286,20 @@ pub(super) fn read_shape_desc_2d(r: &mut BinaryReader<'_>) -> Result<ShapeDesc2d
         restitution_combine_rule,
         rolling_resistance,
         tangent_speed,
-        filter: CollisionFilter {
-            memberships,
-            filters,
-        },
+        filter,
         is_sensor,
         enable_hit_events,
         user_data,
     })
 }
 
+const JOINT_EXTENSION_BIT: u8 = 1 << 1;
+
 pub(super) fn write_joint_desc_2d(
     w: &mut BinaryWriter<'_>,
     d: &JointDesc2d,
 ) -> Result<(), PhysicsError> {
-    write_body_id(w, d.body_a)?;
-    write_body_id(w, d.body_b)?;
+    write_joint_bodies(w, d.body_a, d.body_b)?;
     match d.kind {
         JointKind2d::Revolute {
             local_anchor_a,
@@ -457,7 +440,7 @@ pub(super) fn write_joint_desc_2d(
     w.finite_f32(d.hertz)?;
     w.finite_f32(d.damping_ratio)?;
     let extended = d.break_impulse.is_some() || d.limit_spring.is_some();
-    w.u8(u8::from(d.collide_connected) | (u8::from(extended) << 1))?;
+    write_flags(w, d.collide_connected, extended, JOINT_EXTENSION_BIT)?;
     if extended {
         write_opt_f32(w, d.break_impulse)?;
         match d.limit_spring {
@@ -475,8 +458,7 @@ pub(super) fn write_joint_desc_2d(
 }
 
 pub(super) fn read_joint_desc_2d(r: &mut BinaryReader<'_>) -> Result<JointDesc2d, PhysicsError> {
-    let body_a = read_body_id(r)?;
-    let body_b = read_body_id(r)?;
+    let (body_a, body_b) = read_joint_bodies(r)?;
     let kind = match r.u8()? {
         0 => JointKind2d::Revolute {
             local_anchor_a: read_vec2(r)?,
@@ -550,12 +532,8 @@ pub(super) fn read_joint_desc_2d(r: &mut BinaryReader<'_>) -> Result<JointDesc2d
     };
     let hertz = r.finite_f32()?;
     let damping_ratio = r.finite_f32()?;
-    let flags = r.u8()?;
-    if flags > 3 {
-        return Err(PhysicsError::BinaryMalformed);
-    }
-    let collide_connected = (flags & 1) != 0;
-    let (break_impulse, limit_spring) = if (flags & 2) != 0 {
+    let (collide_connected, extended) = read_flags(r, JOINT_EXTENSION_BIT)?;
+    let (break_impulse, limit_spring) = if extended {
         let break_impulse = read_opt_f32(r)?;
         let limit_spring = match r.u8()? {
             0 => None,

@@ -1,7 +1,6 @@
-use super::diff::{body_diverges_2d, body_diverges_3d};
+use super::diff::BodyDifferences;
 use super::track::WorldSlot;
 use crate::draw::Geometry;
-use baryx::core::rollback::DigestMode;
 use baryx_2d::{DebugDraw2d, DebugDrawFlags, Shape2d, Vec2};
 use baryx_3d::{DebugDraw3d, Shape3d, Vec3};
 
@@ -228,20 +227,16 @@ pub(super) fn draw_diff_overlay(
     a: &WorldSlot,
     b: &WorldSlot,
     primary_body_raw: Option<u64>,
+    differences: &BodyDifferences,
     g: &mut Geometry,
 ) {
     match (a, b) {
         (WorldSlot::D3(wa), WorldSlot::D3(wb)) => {
-            if wa.state_digest(DigestMode::ExactInternal).ok()
-                == wb.state_digest(DigestMode::ExactInternal).ok()
-            {
-                return;
-            }
             wb.visit_shapes(|_, owner, desc| {
                 let Some(pb) = wb.body_transform(owner) else {
                     return;
                 };
-                if !body_diverges_3d(wa, wb, owner).0 {
+                if !differences.peer_b_differs(owner.index as usize) {
                     return;
                 }
                 let tf = baryx_3d::Transform3 {
@@ -279,16 +274,11 @@ pub(super) fn draw_diff_overlay(
             });
         }
         (WorldSlot::D2(wa), WorldSlot::D2(wb)) => {
-            if wa.canonical_digest(DigestMode::ExactInternal).ok()
-                == wb.canonical_digest(DigestMode::ExactInternal).ok()
-            {
-                return;
-            }
             wb.visit_shapes(|_, owner, desc| {
                 let Some(pb) = wb.body_transform(owner) else {
                     return;
                 };
-                if !body_diverges_2d(wa, wb, owner).0 {
+                if !differences.peer_b_differs(owner.index as usize) {
                     return;
                 }
                 let tf = baryx_2d::Transform2 {

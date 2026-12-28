@@ -18,7 +18,47 @@ impl baryx_3d::DebugDraw3d for LiveInspectorFrame {
     fn point(&mut self, _: baryx_3d::Vec3, _: f32, _: u32) {}
 }
 
+#[cfg(feature = "2d")]
+impl baryx_2d::DebugDraw2d for LiveInspectorFrame {
+    fn line(&mut self, a: baryx_2d::Vec2, b: baryx_2d::Vec2, color: u32) {
+        self.lines.push(LiveInspectorLine {
+            a: xy(a),
+            b: xy(b),
+            color,
+        });
+    }
+
+    fn point(&mut self, _: baryx_2d::Vec2, _: f32, _: u32) {}
+}
+
 impl LiveInspectorFrame {
+    /// Append 2D debug lines in the same camera-relative XY plane as frame capture.
+    #[cfg(feature = "2d")]
+    pub fn push_debug_draw_2d<'a>(
+        &mut self,
+        world: impl Into<LiveInspectorWorld2d<'a>>,
+        origin: DVec2,
+        flags: baryx_2d::DebugDrawFlags,
+    ) -> Result<(), PhysicsError> {
+        if !origin.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        match world.into() {
+            LiveInspectorWorld2d::Single(world) => {
+                let origin = origin.sub_to_f32(DVec2::ZERO);
+                if !origin.is_finite() {
+                    return Err(PhysicsError::NonFinite);
+                }
+                world.debug_draw_relative_to(origin, flags, self);
+            }
+            #[cfg(feature = "f64-world")]
+            LiveInspectorWorld2d::Hybrid(world) => {
+                world.debug_draw_relative_to(origin, flags, self)
+            }
+        }
+        Ok(())
+    }
+
     /// Append fracture bonds using the same camera origin as frame capture.
     #[cfg(feature = "3d")]
     pub fn push_fracture_stress<P: baryx_3d::WorldPos3>(
@@ -101,35 +141,6 @@ pub fn capture_live_frame_2d(
     fixed_dt: f32,
 ) -> Result<LiveInspectorFrame, PhysicsError> {
     try_capture_live_frame_2d_relative(world, DVec2::ZERO, label, fixed_dt)
-}
-
-/// Legacy infallible view. Invalid origins and unavailable digests fall back to
-/// zero. Use try_capture_live_frame_2d_relative for error reporting.
-#[cfg(feature = "2d")]
-pub fn capture_live_frame_2d_relative(
-    world: &baryx_2d::World2d,
-    origin: DVec2,
-    label: &str,
-    fixed_dt: f32,
-) -> LiveInspectorFrame {
-    let mut frame = LiveInspectorFrame::default();
-    let origin = if origin.is_finite() {
-        origin
-    } else {
-        DVec2::ZERO
-    };
-    frame.digest = world
-        .canonical_digest(baryx_core::rollback::DigestMode::ExactInternal)
-        .unwrap_or_default();
-    fill_2d(
-        world.into(),
-        origin,
-        label,
-        fixed_dt,
-        &mut LiveInspectorScratch2d::default(),
-        &mut frame,
-    );
-    frame
 }
 
 /// Project a 2D world about a finite camera origin before narrowing to f32.
@@ -218,7 +229,7 @@ fn fill_world_2d<P: baryx_2d::WorldPos2>(
     let local_origin = world.local_origin();
     let hybrid = P::DOUBLE;
     let stats = world.stats();
-    let ns = &world.step_profile().nanos;
+    let prof = world.step_profile();
     out.v = LIVE_INSPECTOR_PROTOCOL_VERSION;
     out.dim = 2;
     out.origin = [origin.x, origin.y, 0.];
@@ -228,10 +239,10 @@ fn fill_world_2d<P: baryx_2d::WorldPos2>(
     out.label.push_str(label);
     out.fixed_dt = fixed_dt;
     out.profile = LiveInspectorProfile {
-        broadphase_us: ns[0].saturating_add(ns[6]) / 1000,
-        narrowphase_us: ns[1] / 1000,
-        solver_us: ns[4] / 1000,
-        total_us: ns.iter().copied().fold(0, u64::saturating_add) / 1000,
+        broadphase_us: (prof.broadphase_us() + prof.republish_us()) as u64,
+        narrowphase_us: prof.narrowphase_us() as u64,
+        solver_us: prof.solver_us() as u64,
+        total_us: prof.total_us() as u64,
     };
     out.stats = LiveInspectorStats {
         bodies: count(stats.body_count),
@@ -414,8 +425,6 @@ pub fn capture_live_frame_3d_into<P: baryx_3d::WorldPos3>(
     let digest = world.state_digest(DigestMode::ExactInternal)?;
     let prof = world.step_profile();
     let stats = world.stats();
-    let total_ns = prof.nanos.iter().copied().fold(0u64, u64::saturating_add);
-    let broadphase_ns = prof.nanos[0].saturating_add(prof.nanos[8]);
 
     scratch.bounds.clear();
     out_frame.origin = [origin.x, origin.y, origin.z];
@@ -606,10 +615,10 @@ pub fn capture_live_frame_3d_into<P: baryx_3d::WorldPos3>(
     out_frame.digest = digest;
     out_frame.fixed_dt = fixed_dt;
     out_frame.profile = LiveInspectorProfile {
-        broadphase_us: broadphase_ns / 1_000,
-        narrowphase_us: prof.nanos[1] / 1_000,
-        solver_us: prof.nanos[5] / 1_000,
-        total_us: total_ns / 1_000,
+        broadphase_us: (prof.broadphase_us() + prof.republish_us()) as u64,
+        narrowphase_us: prof.narrowphase_us() as u64,
+        solver_us: prof.solver_us() as u64,
+        total_us: prof.total_us() as u64,
     };
     out_frame.stats = LiveInspectorStats {
         bodies: stats.body_count.min(u32::MAX as usize) as u32,
@@ -671,13 +680,18 @@ mod tests {
         let mut shape = ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap()));
         shape.local_transform.p = Vec2::X * 0.5;
         world.attach_shape(body, shape).unwrap();
-        let frame =
-            capture_live_frame_2d_relative(&world, DVec2::new(1.0e8 + 0.25, 2.), "relative", 0.01);
+        let frame = try_capture_live_frame_2d_relative(
+            &world,
+            DVec2::new(1.0e8 + 0.25, 2.),
+            "relative",
+            0.01,
+        )
+        .unwrap();
         assert_eq!(frame.bodies[0].pos, [-0.25, 2., 0.]);
         assert_eq!(frame.bodies[0].center, [0.25, 2., 0.]);
         assert_eq!(
             capture_live_frame_2d(&world, "zero", 0.01).unwrap(),
-            capture_live_frame_2d_relative(&world, DVec2::ZERO, "zero", 0.01)
+            try_capture_live_frame_2d_relative(&world, DVec2::ZERO, "zero", 0.01).unwrap()
         );
     }
 

@@ -910,7 +910,7 @@ fn binary_2d_preserves_per_contact_last_h_and_woke_up_flag() {
 #[test]
 fn delta_2d_frame_matches_wire_rotation_and_streaming_f64_commands_and_limits() {
     use baryx::delta::{DeltaLimits, decode_delta_2d};
-    use baryx::live_inspector::capture_live_frame_2d_relative;
+    use baryx::live_inspector::try_capture_live_frame_2d_relative;
     use baryx::recording::{
         RecordedCommand2dF64, RecordingLimits, StreamChunkConfig, StreamingWorldRecorder2dF64,
         decode_recording_owned,
@@ -935,12 +935,10 @@ fn delta_2d_frame_matches_wire_rotation_and_streaming_f64_commands_and_limits() 
     baryx::delta::encode_delta_2d(frame, &mut reference).unwrap();
     assert_eq!(wire, reference);
 
-    // C-P2-3: capture_live_frame_2d_relative guards non-finite origin cleanly.
-    let live = capture_live_frame_2d_relative(&w2, DVec2::new(f64::NAN, 0.0), "nan-origin", DT);
-    assert!(
-        live.bodies
-            .iter()
-            .all(|b| b.pos.iter().all(|x| x.is_finite()))
+    assert_eq!(
+        try_capture_live_frame_2d_relative(&w2, DVec2::new(f64::NAN, 0.0), "nan-origin", DT)
+            .unwrap_err(),
+        PhysicsError::NonFinite,
     );
 
     // C-P1-4 & C-P2-1: StreamingWorldRecorder2dF64 records commands & from_decoded enforces limits.

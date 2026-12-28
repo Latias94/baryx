@@ -1,6 +1,6 @@
 use super::demo::build_demo_3d;
-use super::diff::count_divergent_bodies_2d;
-use super::track::{FrameStorage, LoadedTrack};
+use super::diff::compare_bodies_2d;
+use super::track::LoadedTrack;
 use super::*;
 use baryx::core::rollback::DigestMode;
 use baryx::recording::{RecordingLimits, WorldRecorder2d};
@@ -108,7 +108,7 @@ fn u64_user_data_is_not_truncated_and_b_only_bodies_are_counted() {
     wd.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
     wd.create_body(BodyDesc2d::dynamic_at(Vec2::new(2.0, 0.0)))
         .unwrap();
-    let (count, _) = count_divergent_bodies_2d(&wc, &wd);
+    let count = compare_bodies_2d(&wc, &wd).count;
     assert_eq!(count, 1);
 
     // Invalid upload must preserve prior active session atomically.
@@ -266,31 +266,37 @@ fn zero_copy_uncompressed_and_same_peer_stats_profile_consistency() {
     w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
     let mut rec = WorldRecorder2d::try_new(dt, "zc").unwrap();
     rec.record_frame(&w, Some("hello")).unwrap();
+    fn borrows_upload(track: &LoadedTrack, payload: &[u8]) -> bool {
+        let upload = track.recording.bytes();
+        let range = upload.as_ptr_range();
+        let payload = payload.as_ptr_range();
+        range.start <= payload.start && payload.end <= range.end
+    }
     let uncompressed = rec.to_bytes().unwrap();
     let track_zc = LoadedTrack::from_bytes(uncompressed).unwrap();
-    assert!(matches!(
-        track_zc.frames[0].world_state,
-        Some(FrameStorage::Slice(_, _))
+    assert!(borrows_upload(
+        &track_zc,
+        track_zc.frame(0).unwrap().world_state.unwrap()
     ));
-    assert!(matches!(
-        track_zc.frames[0].note,
-        Some(FrameStorage::Slice(_, _))
+    assert!(borrows_upload(
+        &track_zc,
+        track_zc.frame(0).unwrap().note.unwrap().as_bytes()
     ));
 
     let mut compressed = Vec::new();
     rec.encode_with_options(RecordingEncodeOptions { compress: true }, &mut compressed)
         .unwrap();
     let track_comp = LoadedTrack::from_bytes(compressed).unwrap();
-    assert!(matches!(
-        track_comp.frames[0].world_state,
-        Some(FrameStorage::Owned(_))
+    assert!(!borrows_upload(
+        &track_comp,
+        track_comp.frame(0).unwrap().world_state.unwrap()
     ));
 
     let chunked = rec.to_chunked_bytes(StreamChunkConfig::default()).unwrap();
     let track_stream = LoadedTrack::from_bytes(chunked).unwrap();
-    assert!(matches!(
-        track_stream.frames[0].world_state,
-        Some(FrameStorage::Owned(_))
+    assert!(!borrows_upload(
+        &track_stream,
+        track_stream.frame(0).unwrap().world_state.unwrap()
     ));
 
     // 2. Metadata-only track with embedded RecordingStepProfile populates entity counts + profile.

@@ -245,9 +245,9 @@ impl Terrain {
 
 impl Geometry {
     pub fn space(&mut self, space: &mut crate::Space, tick: u32, flags: baryx_3d::DebugDrawFlags) {
-        use crate::scenes::{SIDE, pinned};
+        use crate::scenes::{SIDE, SpaceActivity, pinned};
         let world = &space.world;
-        if let Some(terrain) = &space.terrain {
+        if let SpaceActivity::Terrain(terrain) = &space.activity {
             // World3d::debug_draw emits COM triads and velocity arrows before shapes.
             // Split those prefix layers so the terrain shape offset is always exact.
             if flags.center_of_mass || flags.velocities {
@@ -304,7 +304,7 @@ impl Geometry {
         } else {
             world.debug_draw(flags, self);
         }
-        if let Some(w) = &space.walker {
+        if let SpaceActivity::Walker(w) = &space.activity {
             if flags.bodies && flags.shape_mode.draws_solid() {
                 self.character_solid(w.actor.position());
             }
@@ -314,12 +314,13 @@ impl Geometry {
                 self.character(w.actor.position());
             }
         }
-        if let Some(doll) = &space.doll
+        if let SpaceActivity::Ragdoll { pool: doll, .. } = &space.activity
             && (flags.center_of_mass || flags.joint_limits || flags.articulations)
         {
             doll.debug_draw(world, self);
         }
-        if let Some(car) = &space.vehicle {
+        if let SpaceActivity::Vehicle(vehicle) = &space.activity {
+            let car = &vehicle.controller;
             if flags.bodies && flags.shape_mode.draws_solid() {
                 self.vehicle_solid(world, car);
             }
@@ -329,12 +330,15 @@ impl Geometry {
                 self.vehicle(world, car, flags.shape_mode.draws_wireframe());
             }
         }
-        if let Some(tracked) = &space.tracked
+        if let SpaceActivity::Tracked(tracked) = &space.activity
             && flags.bodies
         {
             self.tracked_vehicle(world, tracked, flags.shape_mode.draws_solid());
         }
-        if let Some(cloth) = &mut space.cloth {
+        if let SpaceActivity::Cloth {
+            controller: cloth, ..
+        } = &mut space.activity
+        {
             if flags.bodies && flags.shape_mode.draws_solid() {
                 let nodes = cloth.particle_positions();
                 for z in 0..SIDE - 1 {
@@ -379,13 +383,13 @@ impl Geometry {
                 }
             }
         }
-        if let Some(areas) = &space.areas {
+        if let SpaceActivity::Areas(areas) = &space.activity {
             self.areas_overlay(areas, flags.shape_mode.draws_solid());
         }
-        if let Some(cable) = &space.cable {
+        if let SpaceActivity::Cable(cable) = &space.activity {
             self.cable_overlay(world, cable);
         }
-        if let Some(water) = &space.water {
+        if let SpaceActivity::Water(water) = &space.activity {
             if flags.bodies && flags.shape_mode.draws_solid() {
                 let cols = 6usize;
                 let rows = 4usize;

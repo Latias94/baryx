@@ -1,15 +1,19 @@
+use super::super::wire::{
+    read_body_motion, read_filter, read_flags, read_joint_bodies, read_vec, write_body_motion,
+    write_filter, write_flags, write_joint_bodies, write_vec,
+};
 use super::super::{
-    body_type_from_u8, body_type_to_u8, combine_rule_from_u8, combine_rule_to_u8, read_body_id,
-    read_bool, read_opt_f32, write_body_id, write_bool, write_opt_f32,
+    body_type_from_u8, body_type_to_u8, combine_rule_from_u8, combine_rule_to_u8, read_bool,
+    read_opt_f32, write_bool, write_opt_f32,
 };
 use alloc::{sync::Arc, vec::Vec};
 use baryx_3d::{
-    AngularMotor3d, AngularMotorSpring3d, BodyDesc3d, Box3d, Capsule3d, CollisionFilter,
-    ConvexHull3d, Cylinder3d, DVec3, EmptyShape3d, GearJoint3d, HalfSpace3d, JointAxis3d,
-    JointDesc3d, JointDrive3d, JointFrame3d, JointKind3d, LockedAxes3d, OffsetCenterOfMassShape3d,
-    PathConstraint3d, PathId, PathMotor3d, PathRotationMode3d, PulleyJoint3d, Quat,
-    RackAndPinionJoint3d, ScaledShape3d, Shape3d, ShapeDesc3d, Sphere3d, SwingTwistJoint3d,
-    TaperedCapsule3d, TaperedCylinder3d, Transform3, Vec3, WorldPos3,
+    AngularMotor3d, AngularMotorSpring3d, BodyDesc3d, Box3d, Capsule3d, ConvexHull3d, Cylinder3d,
+    DVec3, EmptyShape3d, GearJoint3d, HalfSpace3d, JointAxis3d, JointDesc3d, JointDrive3d,
+    JointFrame3d, JointKind3d, LockedAxes3d, OffsetCenterOfMassShape3d, PathConstraint3d, PathId,
+    PathMotor3d, PathRotationMode3d, PulleyJoint3d, Quat, RackAndPinionJoint3d, ScaledShape3d,
+    Shape3d, ShapeDesc3d, Sphere3d, SwingTwistJoint3d, TaperedCapsule3d, TaperedCylinder3d,
+    Transform3, Vec3, WorldPos3,
 };
 use baryx_foundation::binary::{BinaryReader, BinaryWriter};
 use baryx_foundation::error::PhysicsError;
@@ -22,13 +26,12 @@ pub(super) const fn is_f64_pos3<P: WorldPos3>() -> bool {
 }
 
 pub(super) fn write_vec3(w: &mut BinaryWriter<'_>, v: Vec3) -> Result<(), PhysicsError> {
-    w.finite_f32(v.x)?;
-    w.finite_f32(v.y)?;
-    w.finite_f32(v.z)
+    write_vec(w, [v.x, v.y, v.z])
 }
 
 pub(super) fn read_vec3(r: &mut BinaryReader<'_>) -> Result<Vec3, PhysicsError> {
-    Ok(Vec3::new(r.finite_f32()?, r.finite_f32()?, r.finite_f32()?))
+    let [x, y, z] = read_vec(r)?;
+    Ok(Vec3::new(x, y, z))
 }
 
 fn write_dvec3(w: &mut BinaryWriter<'_>, v: DVec3) -> Result<(), PhysicsError> {
@@ -91,18 +94,7 @@ fn read_tf3(r: &mut BinaryReader<'_>) -> Result<Transform3, PhysicsError> {
 
 // Bit 0 retains the v1 boolean. Bit 7 signals descriptor-specific fields
 // immediately after it. Default descriptors retain their original byte layout.
-const EXTENDED: u8 = 0x80;
-fn write_flags(w: &mut BinaryWriter<'_>, value: bool, extended: bool) -> Result<(), PhysicsError> {
-    w.u8(u8::from(value) | if extended { EXTENDED } else { 0 })
-}
-fn read_flags(r: &mut BinaryReader<'_>) -> Result<(bool, bool), PhysicsError> {
-    let flags = r.u8()?;
-    if flags & !(EXTENDED | 1) != 0 {
-        return Err(PhysicsError::BinaryMalformed);
-    }
-    Ok((flags & 1 != 0, flags & EXTENDED != 0))
-}
-
+const DESCRIPTOR_EXTENSION_BIT: u8 = 1 << 7;
 pub(super) fn write_body_desc_3d<P: WorldPos3>(
     w: &mut BinaryWriter<'_>,
     d: &BodyDesc3d<P>,
@@ -118,17 +110,17 @@ pub(super) fn write_body_desc_3d<P: WorldPos3>(
     write_quat(w, d.rotation)?;
     write_vec3(w, d.linear_velocity)?;
     write_vec3(w, d.angular_velocity)?;
-    w.finite_f32(d.linear_damping)?;
-    w.finite_f32(d.angular_damping)?;
-    w.finite_f32(d.gravity_scale)?;
-    write_bool(w, d.enable_sleep)?;
-    write_bool(w, d.start_asleep)?;
+    write_body_motion(
+        w,
+        [d.linear_damping, d.angular_damping, d.gravity_scale],
+        [d.enable_sleep, d.start_asleep],
+    )?;
     write_bool(w, d.fixed_rotation)?;
     let extended = d.max_linear_velocity != f32::MAX
         || d.max_angular_velocity != f32::MAX
         || !d.apply_gyroscopic_force
         || d.enhanced_internal_edge_removal;
-    write_flags(w, d.is_bullet, extended)?;
+    write_flags(w, d.is_bullet, extended, DESCRIPTOR_EXTENSION_BIT)?;
     if extended {
         w.finite_f32(d.max_linear_velocity)?;
         w.finite_f32(d.max_angular_velocity)?;
@@ -154,13 +146,12 @@ pub(super) fn read_body_desc_3d<P: WorldPos3>(
     d.rotation = read_quat(r)?;
     d.linear_velocity = read_vec3(r)?;
     d.angular_velocity = read_vec3(r)?;
-    d.linear_damping = r.finite_f32()?;
-    d.angular_damping = r.finite_f32()?;
-    d.gravity_scale = r.finite_f32()?;
-    d.enable_sleep = read_bool(r)?;
-    d.start_asleep = read_bool(r)?;
+    (
+        [d.linear_damping, d.angular_damping, d.gravity_scale],
+        [d.enable_sleep, d.start_asleep],
+    ) = read_body_motion(r)?;
     d.fixed_rotation = read_bool(r)?;
-    let (bullet, extended) = read_flags(r)?;
+    let (bullet, extended) = read_flags(r, DESCRIPTOR_EXTENSION_BIT)?;
     d.is_bullet = bullet;
     if extended {
         d.max_linear_velocity = r.finite_f32()?;
@@ -385,10 +376,14 @@ pub(super) fn write_shape_desc_3d(
     w.u8(combine_rule_to_u8(d.restitution_combine_rule))?;
     w.finite_f32(d.rolling_resistance)?;
     w.finite_f32(d.tangent_speed)?;
-    w.u32(d.filter.memberships)?;
-    w.u32(d.filter.filters)?;
+    write_filter(w, d.filter)?;
     write_bool(w, d.is_sensor)?;
-    write_flags(w, d.enable_hit_events, d.material_id != 0)?;
+    write_flags(
+        w,
+        d.enable_hit_events,
+        d.material_id != 0,
+        DESCRIPTOR_EXTENSION_BIT,
+    )?;
     if d.material_id != 0 {
         w.u16(d.material_id)?;
     }
@@ -407,12 +402,9 @@ pub(super) fn read_shape_desc_3d(r: &mut BinaryReader<'_>) -> Result<ShapeDesc3d
     d.restitution_combine_rule = combine_rule_from_u8(r.u8()?)?;
     d.rolling_resistance = r.finite_f32()?;
     d.tangent_speed = r.finite_f32()?;
-    d.filter = CollisionFilter {
-        memberships: r.u32()?,
-        filters: r.u32()?,
-    };
+    d.filter = read_filter(r)?;
     d.is_sensor = read_bool(r)?;
-    let (events, extended) = read_flags(r)?;
+    let (events, extended) = read_flags(r, DESCRIPTOR_EXTENSION_BIT)?;
     d.enable_hit_events = events;
     if extended {
         d.material_id = r.u16()?;
@@ -483,8 +475,7 @@ pub(super) fn write_joint_desc_3d(
     w: &mut BinaryWriter<'_>,
     d: &JointDesc3d,
 ) -> Result<(), PhysicsError> {
-    write_body_id(w, d.body_a)?;
-    write_body_id(w, d.body_b)?;
+    write_joint_bodies(w, d.body_a, d.body_b)?;
     write_vec3(w, d.frame.local_anchor_a)?;
     write_vec3(w, d.frame.local_anchor_b)?;
     write_quat(w, d.frame.local_rot_a)?;
@@ -603,7 +594,7 @@ pub(super) fn write_joint_desc_3d(
         }
     }
     let extended = d.break_impulse.is_some() || d.limit_spring.is_some();
-    write_flags(w, d.collide_connected, extended)?;
+    write_flags(w, d.collide_connected, extended, DESCRIPTOR_EXTENSION_BIT)?;
     if extended {
         write_opt_f32(w, d.break_impulse)?;
         write_opt_pair(w, d.limit_spring.map(|s| (s.hertz, s.damping_ratio)))?;
@@ -618,8 +609,7 @@ pub(super) fn write_joint_desc_3d(
 }
 
 pub(super) fn read_joint_desc_3d(r: &mut BinaryReader<'_>) -> Result<JointDesc3d, PhysicsError> {
-    let body_a = read_body_id(r)?;
-    let body_b = read_body_id(r)?;
+    let (body_a, body_b) = read_joint_bodies(r)?;
     let frame = JointFrame3d {
         local_anchor_a: read_vec3(r)?,
         local_anchor_b: read_vec3(r)?,
@@ -724,7 +714,7 @@ pub(super) fn read_joint_desc_3d(r: &mut BinaryReader<'_>) -> Result<JointDesc3d
         }
         _ => return Err(PhysicsError::BinaryMalformed),
     };
-    let (collide_connected, extended) = read_flags(r)?;
+    let (collide_connected, extended) = read_flags(r, DESCRIPTOR_EXTENSION_BIT)?;
     let mut d = JointDesc3d::new(body_a, body_b, frame, kind);
     if extended {
         d.break_impulse = read_opt_f32(r)?;

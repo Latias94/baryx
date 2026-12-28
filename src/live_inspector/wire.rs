@@ -21,6 +21,10 @@ impl LiveInspectorFrame {
     ///
     /// Non-finite `f32` values (`NaN`, `+Inf`, `-Inf`) and `-0.0` are normalized to `0` so emitted
     /// numbers always conform to RFC 8259 JSON.
+    ///
+    /// Body IDs retain the v1 numeric `id` field. Above JavaScript's safe integer limit
+    /// (2^53 - 1), `id_exact` also carries the exact unsigned decimal ID as a string.
+    /// Consumers that compare IDs should prefer `id_exact` when present.
     pub fn write_json(&self, out: &mut String) {
         out.push_str("{\"v\":");
         let _ = write!(out, "{}", self.v);
@@ -59,6 +63,9 @@ impl LiveInspectorFrame {
             }
             out.push_str("{\"id\":");
             let _ = write!(out, "{}", b.id);
+            if b.id > (1_u64 << 53) - 1 {
+                let _ = write!(out, ",\"id_exact\":\"{}\"", b.id);
+            }
             out.push_str(",\"kind\":");
             let _ = write!(out, "{}", b.kind);
             out.push_str(",\"awake\":");
@@ -1020,6 +1027,27 @@ impl<'a> Json<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn json_preserves_unsafe_integer_body_ids_as_decimal() {
+        let mut frame = LiveInspectorFrame::default();
+        for id in [(1_u64 << 53) - 1, (1_u64 << 53) + 1] {
+            frame.bodies.push(LiveInspectorBody {
+                id,
+                kind: 2,
+                awake: true,
+                pos: [0.0; 3],
+                rot: [0.0, 0.0, 0.0, 1.0],
+                vel: [0.0; 3],
+                half_extents: [0.5; 3],
+                center: [0.0; 3],
+                com: [0.0; 3],
+            });
+        }
+        let json = frame.to_json();
+        assert!(json.contains(r#""id":9007199254740991,"kind""#));
+        assert!(json.contains(r#""id":9007199254740993,"id_exact":"9007199254740993""#));
+    }
+
     #[test]
     fn json_string_escaping_and_canonical_numbers() {
         let frame = LiveInspectorFrame {

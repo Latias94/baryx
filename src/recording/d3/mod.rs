@@ -78,7 +78,10 @@ impl<P: WorldPos3> session::RecordableWorld for World3dCore<P> {
         CustomConstraintRegistry3d,
         encode_commands_3d_core,
         decode_commands_3d_core,
-        run_commands_3d_core
+        run_commands_3d_core,
+        |world: &Self| world.state_digest(baryx_core::rollback::DigestMode::ExactInternal),
+        Self::encode_binary_state_with_registry,
+        Self::decode_binary_state_with_registry_and_limits
     );
     fn profile(&self) -> RecordingStepProfile {
         capture_step_profile_3d(self)

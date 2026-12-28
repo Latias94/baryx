@@ -234,13 +234,17 @@ pub extern "C" fn replayer_export_a_ptr() -> *const u8 {
     with_replayer(|r| {
         r.peer_a
             .as_ref()
-            .map_or(core::ptr::null(), |a| a.bytes.as_ptr())
+            .map_or(core::ptr::null(), |a| a.recording.bytes().as_ptr())
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn replayer_export_a_len() -> u32 {
-    with_replayer(|r| r.peer_a.as_ref().map_or(0, |a| a.bytes.len() as u32))
+    with_replayer(|r| {
+        r.peer_a
+            .as_ref()
+            .map_or(0, |a| a.recording.bytes().len() as u32)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -248,13 +252,17 @@ pub extern "C" fn replayer_export_b_ptr() -> *const u8 {
     with_replayer(|r| {
         r.peer_b
             .as_ref()
-            .map_or(core::ptr::null(), |b| b.bytes.as_ptr())
+            .map_or(core::ptr::null(), |b| b.recording.bytes().as_ptr())
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn replayer_export_b_len() -> u32 {
-    with_replayer(|r| r.peer_b.as_ref().map_or(0, |b| b.bytes.len() as u32))
+    with_replayer(|r| {
+        r.peer_b
+            .as_ref()
+            .map_or(0, |b| b.recording.bytes().len() as u32)
+    })
 }
 
 #[unsafe(no_mangle)]
