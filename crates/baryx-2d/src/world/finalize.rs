@@ -96,7 +96,7 @@ impl World2d {
                         self.sleep_flags[self.islands.island_root(self.dense[idx]) as usize];
                     !flags.driven
                         && (flags.supported
-                            || self.gravity == Vec2::ZERO
+                            || b.linear_locks.mask(self.gravity) == Vec2::ZERO
                             || b.gravity_scale == 0.
                             || b.inv_mass == 0.)
                 }

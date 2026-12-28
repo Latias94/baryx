@@ -17,10 +17,21 @@ impl World2d {
             .get(b_idx)
             .map(|s| s.body_type())
             .unwrap_or(BodyType::Static);
-        let body_tf = self.bodies[b_idx].transform;
+        let body = &self.bodies[b_idx];
+        let shape = Self::fixture_record(body_id, desc, body_type, body)?;
+        Ok((shape, body_type))
+    }
+    pub(super) fn fixture_record(
+        body_id: BodyId,
+        desc: ShapeDesc2d,
+        body_type: BodyType,
+        body: &BodyData2d,
+    ) -> Result<ShapeRecord2d, PhysicsError> {
+        let body_tf = body.transform;
         let (local_tf, aabb) = Self::validate_fixture(&desc, body_type, body_tf)?;
-        let body = self.bodies[b_idx];
+
         let shape = ShapeRecord2d {
+            attached_at: 0,
             one_way: None,
             alive: true,
             body_id,
@@ -45,7 +56,7 @@ impl World2d {
             aabb,
             next_body_shape: body.first_shape,
         };
-        Ok((shape, body_type))
+        Ok(shape)
     }
     /// Attaches a shape to `body_id` (`1:N` topology) and recomputes body mass properties.
     /// The first non-sensor shape on a dynamic body must supply positive mass.
@@ -86,11 +97,21 @@ impl World2d {
 
         let mut cursor = body.first_shape;
         let mut sensors_only = true;
-        for _ in 0..count {
-            self.stage_shape(cursor);
-            let s = &self.shapes[cursor as usize];
-            cursor = s.next_body_shape;
+        // The intrusive list starts at the last fixture attached.
+        for offset in 0..count {
+            let s = &mut self.shapes[cursor as usize];
+            if s.attached_at == 0 {
+                s.attached_at = self.shape_ids.epoch() - u64::from(offset);
+            }
             sensors_only &= s.is_sensor;
+            let id = cursor;
+            cursor = s.next_body_shape;
+            if !body.disabled {
+                self.stage_shape(id);
+            }
+        }
+        if body.disabled {
+            return;
         }
         self.publish_edits();
         if sensors_only {

@@ -207,7 +207,13 @@ fn check_bits_contact(
 /// Compare two [`World2d`] instances read-only without heap allocation and return the first
 /// exact bit-level divergence, or `None` if all compared simulation state matches bit-for-bit.
 pub fn diff_world_state_2d(a: &World2d, b: &World2d) -> Option<WorldStateDiff2d> {
-    diff_world_2d_core(a, b, None)
+    diff_world_2d_core(a, b, None).or_else(|| {
+        diff_hash(
+            "ExactInternal",
+            a.canonical_digest(DigestMode::ExactInternal),
+            b.canonical_digest(DigestMode::ExactInternal),
+        )
+    })
 }
 
 /// Compare two [`World2dF64`] instances read-only without heap allocation, including their
@@ -230,6 +236,71 @@ pub fn diff_world_state_2d_f64(a: &World2dF64, b: &World2dF64) -> Option<WorldSt
         &b.inner,
         Some((&a.world_positions, &b.world_positions)),
     )
+    .or_else(|| {
+        diff_hash(
+            "ExactInternal",
+            a.canonical_digest(DigestMode::ExactInternal),
+            b.canonical_digest(DigestMode::ExactInternal),
+        )
+    })
+}
+
+// Report the first divergent digest byte, even if the common prefix is long.
+fn diff_hash(
+    field: &'static str,
+    a: Result<[u8; 32], PhysicsError>,
+    b: Result<[u8; 32], PhysicsError>,
+) -> Option<WorldStateDiff2d> {
+    match (a, b) {
+        (Ok(a), Ok(b)) => a
+            .into_iter()
+            .zip(b)
+            .find_map(|(a, b)| check_bits_global(field, a.into(), b.into())),
+        (a, b) => check_bits_global(field, a.is_ok().into(), b.is_ok().into()),
+    }
+}
+
+fn diff_config(a: &SolverConfig, b: &SolverConfig) -> Option<WorldStateDiff2d> {
+    // Match hash_config's exclusion of SIMD selection and diagnostics.
+    macro_rules! compare {
+        ($bits:expr, $($name:ident),+) => {$(
+            if let Some(d) = check_bits_global(
+                concat!("config.", stringify!($name)), ($bits)(a.$name), ($bits)(b.$name),
+            ) {
+                return Some(d);
+            }
+        )+};
+    }
+    compare!(
+        u64::from,
+        substeps,
+        extra_substeps,
+        extra_solver_iterations,
+        enable_warm_starting,
+        enable_sleeping,
+        enable_restitution_propagation,
+        restitution_iterations,
+        enable_dynamic_ccd
+    );
+    compare!(
+        f32_bits,
+        contact_hertz,
+        contact_damping_ratio,
+        static_hertz_multiplier,
+        max_contact_push_speed,
+        restitution_threshold,
+        speculative_distance,
+        linear_slop,
+        sleep_linear_threshold,
+        sleep_angular_threshold,
+        sleep_time_threshold,
+        hit_event_speed_threshold
+    );
+    check_bits_global(
+        "config.min_parallel_color_constraints",
+        a.min_parallel_color_constraints as u64,
+        b.min_parallel_color_constraints as u64,
+    )
 }
 
 fn diff_world_2d_core(
@@ -249,6 +320,47 @@ fn diff_world_2d_core(
         return Some(d);
     }
 
+    if let Some(d) = diff_config(&a.config, &b.config)
+        .or_else(|| {
+            check_bits_global(
+                "prev_substep_h",
+                f32_bits(a.prev_substep_h),
+                f32_bits(b.prev_substep_h),
+            )
+        })
+        .or_else(|| {
+            check_bits_global(
+                "targets.len",
+                a.targets.len() as u64,
+                b.targets.len() as u64,
+            )
+        })
+    {
+        return Some(d);
+    }
+    for (x, y) in a.targets.iter().zip(&b.targets) {
+        for (field, l, r) in [
+            ("target.id", x.id.raw(), y.id.raw()),
+            ("target.world.x", f64_bits(x.world.x), f64_bits(y.world.x)),
+            ("target.world.y", f64_bits(x.world.y), f64_bits(y.world.y)),
+        ] {
+            if let Some(d) = check_bits_body(x.id, field, l, r) {
+                return Some(d);
+            }
+        }
+        for (field, l, r) in [
+            ("target.local.x", x.local.p.x, y.local.p.x),
+            ("target.local.y", x.local.p.y, y.local.p.y),
+            ("target.local.cos", x.local.q.cos, y.local.q.cos),
+            ("target.local.sin", x.local.q.sin, y.local.q.sin),
+            ("target.displacement.x", x.displacement.x, y.displacement.x),
+            ("target.displacement.y", x.displacement.y, y.displacement.y),
+        ] {
+            if let Some(d) = check_bits_body(x.id, field, f32_bits(l), f32_bits(r)) {
+                return Some(d);
+            }
+        }
+    }
     // Bodies
     if a.body_count() != b.body_count() {
         return Some(WorldStateDiff2d::BodyCount {
@@ -486,6 +598,58 @@ fn diff_world_2d_core(
         }) {
             return Some(d);
         }
+        for (field, x, y) in [
+            ("force.x", ba.force.x, bb.force.x),
+            ("force.y", ba.force.y, bb.force.y),
+            ("torque", ba.torque, bb.torque),
+            (
+                "prev_transform.x",
+                ba.prev_transform.p.x,
+                bb.prev_transform.p.x,
+            ),
+            (
+                "prev_transform.y",
+                ba.prev_transform.p.y,
+                bb.prev_transform.p.y,
+            ),
+            (
+                "prev_transform.cos",
+                ba.prev_transform.q.cos,
+                bb.prev_transform.q.cos,
+            ),
+            (
+                "prev_transform.sin",
+                ba.prev_transform.q.sin,
+                bb.prev_transform.q.sin,
+            ),
+            ("world_center.x", ba.world_center.x, bb.world_center.x),
+            ("world_center.y", ba.world_center.y, bb.world_center.y),
+        ] {
+            if let Some(d) = check_bits_body(id, field, f32_bits(x), f32_bits(y)) {
+                return Some(d);
+            }
+        }
+        for (field, x, y) in [
+            ("shape_count", sa.shape_count, sb.shape_count),
+            ("set_index", sa.set_index, sb.set_index),
+            ("local_index", sa.local_index, sb.local_index),
+            ("sleep_next", ba.sleep_next, bb.sleep_next),
+            (
+                "teleported",
+                u32::from(ba.teleported),
+                u32::from(bb.teleported),
+            ),
+            ("first_shape", ba.first_shape, bb.first_shape),
+            (
+                "non_colliding_joint_count",
+                ba.non_colliding_joint_count,
+                bb.non_colliding_joint_count,
+            ),
+        ] {
+            if let Some(d) = check_bits_body(id, field, x.into(), y.into()) {
+                return Some(d);
+            }
+        }
     }
 
     // Shapes
@@ -594,7 +758,7 @@ fn diff_world_2d_core(
         let (Some(ja), Some(jb)) = (ja, jb) else {
             continue;
         };
-        if let Some(d) = diff_joint_record_2d(ida, ja, jb) {
+        if let Some(d) = diff_joint_record_2d(ida, ja, jb, a.prev_substep_h) {
             return Some(d);
         }
     }
@@ -631,7 +795,7 @@ fn diff_world_2d_core(
                 b: pair_b,
             });
         }
-        if let Some(d) = diff_contact_record_2d(pair_a, ca, cb) {
+        if let Some(d) = diff_contact_record_2d(pair_a, ca, cb, a.prev_substep_h) {
             return Some(d);
         }
     }
@@ -652,6 +816,38 @@ fn diff_world_2d_core(
         }
     }
 
+    if a.custom.has_state() || b.custom.has_state() {
+        let custom = |world: &World2d| {
+            let mut h = CanonicalHasher::new("baryx.diff.custom");
+            world.custom.hash(&mut h)?;
+            Ok(h.finalize())
+        };
+        if let Some(d) = diff_hash("UserConstraint2d", custom(a), custom(b)) {
+            return Some(d);
+        }
+    }
+    // Reuse the exact canonical ordering for variable-length state. Neither
+    // temporary collections nor pool heap layout enter the comparison.
+    let group = |world: &World2d, encode: fn(&World2d, &mut CanonicalHasher)| {
+        let mut h = CanonicalHasher::new("baryx.diff.group");
+        encode(world, &mut h);
+        Ok(h.finalize())
+    };
+    for (field, encode) in [
+        (
+            "id_pools",
+            World2d::hash_pool_state as fn(&World2d, &mut CanonicalHasher),
+        ),
+        ("queued_edits", World2d::hash_queued_edits),
+        ("latches_and_passages", World2d::hash_policies),
+        ("compounds", |w, h| w.compounds.hash(h)),
+        ("islands", World2d::hash_island_state),
+        ("pending_ends", World2d::hash_pending_ends),
+    ] {
+        if let Some(d) = diff_hash(field, group(a, encode), group(b, encode)) {
+            return Some(d);
+        }
+    }
     None
 }
 
@@ -672,6 +868,34 @@ fn diff_shape_record_2d(
     a: &ShapeRecord2d,
     b: &ShapeRecord2d,
 ) -> Option<WorldStateDiff2d> {
+    if let Some(d) = check_bits_shape(
+        id,
+        "one_way",
+        a.one_way.is_some().into(),
+        b.one_way.is_some().into(),
+    )
+    .or_else(|| check_bits_shape(id, "attached_at", a.attached_at, b.attached_at))
+    .or_else(|| {
+        check_bits_shape(
+            id,
+            "next_body_shape",
+            a.next_body_shape.into(),
+            b.next_body_shape.into(),
+        )
+    }) {
+        return Some(d);
+    }
+    if let (Some(x), Some(y)) = (a.one_way, b.one_way) {
+        for (field, x, y) in [
+            ("one_way.normal.x", x.normal.x, y.normal.x),
+            ("one_way.normal.y", x.normal.y, y.normal.y),
+            ("one_way.tolerance", x.tolerance, y.tolerance),
+        ] {
+            if let Some(d) = check_bits_shape(id, field, f32_bits(x), f32_bits(y)) {
+                return Some(d);
+            }
+        }
+    }
     check_bits_shape(id, "body_id", a.body_id.raw(), b.body_id.raw())
         .or_else(|| {
             check_bits_shape(
@@ -942,11 +1166,25 @@ fn joint_kind_tag_2d(k: JointKind2d) -> u64 {
     }
 }
 
+// A missing row duration inherits the previous substep on binary restore.
+fn effective_h(h: f32, default_h: f32) -> f32 {
+    if h > 0. { h } else { default_h }
+}
+
 fn diff_joint_record_2d(
     id: JointId,
     a: &JointRecord2d,
     b: &JointRecord2d,
+    default_h: f32,
 ) -> Option<WorldStateDiff2d> {
+    if let Some(d) = check_bits_joint(
+        id,
+        "last_h",
+        f32_bits(effective_h(a.last_h, default_h)),
+        f32_bits(effective_h(b.last_h, default_h)),
+    ) {
+        return Some(d);
+    }
     let (da, db) = (&a.desc, &b.desc);
     if let Some(d) = check_bits_joint(id, "body_a", da.body_a.raw(), db.body_a.raw())
         .or_else(|| check_bits_joint(id, "body_b", da.body_b.raw(), db.body_b.raw()))
@@ -1483,7 +1721,53 @@ fn diff_contact_record_2d(
     shapes: [ShapeId; 2],
     a: &ContactRecord2d,
     b: &ContactRecord2d,
+    default_h: f32,
 ) -> Option<WorldStateDiff2d> {
+    for (field, x, y) in [
+        ("body_a", a.body_a.raw(), b.body_a.raw()),
+        ("body_b", a.body_b.raw(), b.body_b.raw()),
+        ("was_touching", a.was_touching.into(), b.was_touching.into()),
+        ("has_manifold", a.has_manifold.into(), b.has_manifold.into()),
+        ("sensor_is_b", a.sensor_is_b.into(), b.sensor_is_b.into()),
+        (
+            "enable_hit_events",
+            a.enable_hit_events.into(),
+            b.enable_hit_events.into(),
+        ),
+    ] {
+        if let Some(d) = check_bits_contact(shapes, field, x, y) {
+            return Some(d);
+        }
+    }
+    for (field, x, y) in [
+        (
+            "last_h",
+            effective_h(a.last_h, default_h),
+            effective_h(b.last_h, default_h),
+        ),
+        ("friction", a.friction, b.friction),
+        ("restitution", a.restitution, b.restitution),
+        (
+            "rolling_resistance",
+            a.rolling_resistance,
+            b.rolling_resistance,
+        ),
+        ("tangent_speed", a.tangent_speed, b.tangent_speed),
+        (
+            "max_approach_speed",
+            a.max_approach_speed,
+            b.max_approach_speed,
+        ),
+        (
+            "total_normal_impulse",
+            a.total_normal_impulse,
+            b.total_normal_impulse,
+        ),
+    ] {
+        if let Some(d) = check_bits_contact(shapes, field, f32_bits(x), f32_bits(y)) {
+            return Some(d);
+        }
+    }
     if let Some(d) = check_bits_contact(
         shapes,
         "touching",
@@ -1535,10 +1819,26 @@ fn diff_contact_record_2d(
     for (pa, pb) in a.manifold.points().iter().zip(b.manifold.points()) {
         if let Some(d) = check_bits_contact(
             shapes,
-            "point.feature_id",
-            u64::from(pa.feature_id.0),
-            u64::from(pb.feature_id.0),
+            "point.x",
+            f32_bits(pa.point.x),
+            f32_bits(pb.point.x),
         )
+        .or_else(|| {
+            check_bits_contact(
+                shapes,
+                "point.y",
+                f32_bits(pa.point.y),
+                f32_bits(pb.point.y),
+            )
+        })
+        .or_else(|| {
+            check_bits_contact(
+                shapes,
+                "point.feature_id",
+                u64::from(pa.feature_id.0),
+                u64::from(pb.feature_id.0),
+            )
+        })
         .or_else(|| {
             check_bits_contact(
                 shapes,

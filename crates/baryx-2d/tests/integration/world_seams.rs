@@ -733,3 +733,20 @@ fn configured_color_cutoff_dispatches_and_matches_one_worker() {
     }
     assert!(pool.1.load(Ordering::Relaxed) > 0);
 }
+
+#[test]
+fn custom_constraint_diff() {
+    let (mut w, b, _) = scene(3., 0., false);
+    let mut other = w.clone();
+    w.add_custom_constraint(module(1, b)).unwrap();
+    let id = other.add_custom_constraint(module(1, b)).unwrap();
+    other.custom_constraint_mut::<Module>(id).unwrap().state += 1;
+    assert_ne!(exact(&w), exact(&other));
+    assert!(matches!(
+        diff_world_state_2d(&w, &other),
+        Some(WorldStateDiff2d::GlobalField {
+            field: "UserConstraint2d",
+            ..
+        })
+    ));
+}

@@ -6,7 +6,7 @@ const EPS: f32 = 1.0e-4;
 
 // Enumerate straight boundary spans in world space. Rounded polygon cores
 // are offset to the actual face plane. No adjacency table or per-pair allocation.
-fn spans(shape: &Shape2d, tf: Transform2, mut visit: impl FnMut(Vec2, Vec2) -> bool) -> bool {
+fn spans(shape: &Shape2d, tf: Transform2, mut visit: impl FnMut(Vec2, Vec2, Vec2) -> bool) -> bool {
     let world = |v| tf.p + tf.q.rotate(v);
     let rect;
     let p = match shape.primitive() {
@@ -15,14 +15,25 @@ fn spans(shape: &Shape2d, tf: Transform2, mut visit: impl FnMut(Vec2, Vec2) -> b
             &rect
         }
         Shape2d::Polygon(p) => p,
-        Shape2d::ChainSegment(c) => return visit(world(c.a), world(c.b)),
-        Shape2d::Segment(c) => return visit(world(c.a), world(c.b)),
+        Shape2d::ChainSegment(c) => {
+            return visit(world(c.a), world(c.b), tf.q.rotate(c.outward_normal()));
+        }
+        Shape2d::Segment(c) => {
+            let d = c.b - c.a;
+            let n = tf.q.rotate(Vec2::new(-d.y, d.x).normalize_or_zero());
+            let (a, b) = (world(c.a), world(c.b));
+            return visit(a, b, n) || visit(a, b, -n);
+        }
         _ => return false,
     };
     let v = p.vertices();
     p.normals().iter().enumerate().any(|(i, n)| {
         let offset = *n * p.radius;
-        visit(world(v[i] + offset), world(v[(i + 1) % v.len()] + offset))
+        visit(
+            world(v[i] + offset),
+            world(v[(i + 1) % v.len()] + offset),
+            tf.q.rotate(*n),
+        )
     })
 }
 
@@ -53,7 +64,7 @@ impl World2d {
         let pad = Vec2::splat(EPS);
         edge.fraction = 0.; // Both samples use the same instantaneous pose.
         edge.target_id = target as u64;
-        spans(&tile.shape, tf, |a, b| {
+        spans(&tile.shape, tf, |a, b, tile_normal| {
             let (end, far) = if (edge.witness_target - a).length_squared() <= slop * slop {
                 (a, b)
             } else if (edge.witness_target - b).length_squared() <= slop * slop {
@@ -91,10 +102,11 @@ impl World2d {
                             && (q - end).dot(tangent) < 0.
                             && abs_f32((q - end).perp_dot(tangent)) <= EPS
                     };
-                    if !spans(&support.shape, ts, |p, q| extends(p, q) || extends(q, p))
-                        || self
-                            .allowed_pair(ContactKey2d::new(moving, other), filter)
-                            .is_none()
+                    if !spans(&support.shape, ts, |p, q, normal| {
+                        tile_normal.dot(normal) > 1. - EPS && (extends(p, q) || extends(q, p))
+                    }) || self
+                        .allowed_pair(ContactKey2d::new(moving, other), filter)
+                        .is_none()
                     {
                         return;
                     }
@@ -108,7 +120,11 @@ impl World2d {
                             continue;
                         };
                         face.target_id = other as u64;
-                        if abs_f32((face.witness_target - end).dot(face.surface_normal)) > EPS {
+                        if tile_normal.dot(face.surface_normal) <= 1. - EPS
+                            || abs_f32((face.witness_target - end).dot(face.surface_normal)) > EPS
+                            || query::aabb_support_dot(tile.aabb, face.surface_normal)
+                                > end.dot(face.surface_normal) + 2e-4
+                        {
                             continue;
                         }
                         // The collector handles oblique vertex normals. A box can

@@ -139,7 +139,26 @@ fn coupled_drag(
     let kt = response(linear);
     let kn = response(linear + normal_drag);
     let n = DVec2::from(normal);
-    let damp = |x| x * kt + n * ((kn - kt) * dot(n, x));
+    // Eliminate translation with (I + D M)^-1 D, where M is the
+    // diagonal mobility and D = linear I + normal_drag n n^T. Retain the
+    // scalar eigenbasis path for unconstrained bodies.
+    let mobility = b.mobility();
+    let (mx, my) = (mobility.x as f64, mobility.y as f64);
+    let xx = linear + normal_drag * n.x * n.x;
+    let yy = linear + normal_drag * n.y * n.y;
+    let xy = normal_drag * n.x * n.y;
+    let det = linear * (linear + normal_drag);
+    let denom = 1. + xx * mx + yy * my + det * mx * my;
+    let damp = |x: DVec2| {
+        if b.linear_locks == LockedAxes2d::NONE {
+            x * kt + n * ((kn - kt) * dot(n, x))
+        } else {
+            DVec2::new(
+                ((xx + det * my) * x.x + xy * x.y) / denom,
+                (xy * x.x + (yy + det * mx) * x.y) / denom,
+            )
+        }
+    };
     let ii = b.inv_inertia as f64;
     let spin = (w - ii * dot(u, damp(v))) / (1. + ii * (angular + dot(u, damp(u))));
     let drag = damp(v + u * spin) * -1.;
@@ -157,7 +176,10 @@ fn coupled_drag(
         let vn = DVec2::from(next_v) - DVec2::from(flow);
         let wn = next_w as f64;
         let delta = b.mass as f64 * dot(vn - v, vn + v) + b.inertia as f64 * (wn - w) * (wn + w);
-        if delta <= 0. && energy(vn, wn) <= energy(v, w) {
+        // A pinned axis can transfer current work into spin without a
+        // corresponding drop in translational energy in the fluid frame.
+        let work = 2. * dot(DVec2::from(j - b.linear_locks.mask(j)), DVec2::from(flow));
+        if delta <= work && energy(vn, wn) <= energy(v, w) + work {
             return Ok((j, t, next_v, next_w));
         }
         scale *= 0.5;
@@ -264,7 +286,7 @@ impl World2d {
                 * (-displaced * surface.buoyancy_scale as f64 * b.gravity_scale as f64),
         );
         result.buoyancy_impulse = (force * dt).flush_subnormal();
-        let mut total_force = (b.force + force).flush_subnormal();
+        let mut total_force = (b.force + b.linear_locks.mask(force)).flush_subnormal();
         let mut total_torque = flush_subnormal_f32(b.torque + arm.perp_dot(force));
         finite(
             arm.is_finite()
@@ -301,7 +323,10 @@ impl World2d {
         if linear != 0. || angular != 0. || normal_drag != 0. {
             let mut predicted = *b;
             if force != Vec2::ZERO {
-                predicted.lin_vel += (force * b.inv_mass + self.gravity * b.gravity_scale) * dt;
+                predicted.lin_vel += b
+                    .linear_locks
+                    .mask(force * b.inv_mass + self.gravity * b.gravity_scale)
+                    * dt;
                 predicted.ang_vel += arm.perp_dot(force) * b.inv_inertia * dt;
             }
             let (j, t, next_v, next_w) = coupled_drag(
@@ -320,7 +345,7 @@ impl World2d {
             } else {
                 // Integrate the correction alongside its driving force. Applying
                 // it upfront would change the substep displacement at turnaround.
-                total_force += j * (1. / dt);
+                total_force += b.linear_locks.mask(j) * (1. / dt);
                 total_torque += (arm.perp_dot(j) + t) / dt;
                 finite(total_force.is_finite() && total_torque.is_finite())?;
             }

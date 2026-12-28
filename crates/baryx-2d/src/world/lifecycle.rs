@@ -167,6 +167,7 @@ impl World2d {
                 ..Default::default()
             }
         };
+        replacement.attached_at = self.shapes[i].attached_at;
         replacement.next_body_shape = self.shapes[i].next_body_shape;
         // Keep the old link in place for both mass passes, skipping an inactive slot.
         // Detaching or replacing a pure sensor fixture never changes body mass properties,
@@ -405,6 +406,7 @@ impl World2d {
         }
         let desc_pose_unchanged = desc.local_transform == s.local_transform;
         let mut next = self.prepare_shape(s.body_id, desc)?.0;
+        next.attached_at = s.attached_at;
         if desc_pose_unchanged {
             next.local_transform = s.local_transform;
             next.aabb = s.shape.compute_aabb(compose_transform_2d(

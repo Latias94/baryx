@@ -71,7 +71,7 @@ macro_rules! batch_stages {
             })
         }
 
-        #[doc = concat!("Runs a verified parallel color stage over ", stringify!($field), "[range].")]
+        #[doc = concat!("Runs a verified parallel color stage over `", stringify!($field), "[range]`.")]
         #[allow(clippy::too_many_arguments)]
         pub fn $color<const W: usize, F>(
             &mut self,

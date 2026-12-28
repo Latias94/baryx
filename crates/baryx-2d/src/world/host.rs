@@ -531,6 +531,7 @@ impl World2d {
         if b.awake {
             self.active.push(i);
         } else if ty == BodyType::Static {
+            b.velocity_limits = BodyData2d::UNLIMITED;
             b.lin_vel = Vec2::ZERO;
             b.ang_vel = 0.;
             if enabled {
@@ -1216,9 +1217,9 @@ impl World2d {
 pub struct ContactImpulse2d {
     /// Canonical contact normal.
     pub normal: Vec2,
-    /// Sum of normal impulses.
+    /// Solved tick impulse for elastic impacts, otherwise the cached normal load.
     pub load: f32,
-    /// Normal impulses in manifold point order.
+    /// Final warm-start impulses in manifold point order, possibly zero after separation.
     pub point_loads: [f32; 2],
     /// Total signed tangential impulse.
     pub friction: f32,
@@ -1285,7 +1286,8 @@ impl World2d {
         if patch != 0 {
             return None;
         }
-        let m = &self.pair_contact(a, b)?.manifold;
+        let contact = self.pair_contact(a, b)?;
+        let m = &contact.manifold;
         let mut result = ContactImpulse2d {
             normal: m.normal,
             rolling: m.rolling_impulse,
@@ -1295,6 +1297,11 @@ impl World2d {
             *load = p.normal_impulse;
             result.load += p.normal_impulse;
             result.friction += p.tangent_impulse;
+        }
+        // The last substep may have released an elastic contact. Its warm-start
+        // cache then contains no trace of the load reported by the tick's Hit.
+        if contact.restitution > 0. && contact.total_normal_impulse > 0. {
+            result.load = contact.total_normal_impulse;
         }
         Some(result)
     }
