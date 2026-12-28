@@ -182,10 +182,15 @@ impl OwnedRecording {
 
     pub(super) fn nearest_keyframe_at_or_before(&self, index: usize) -> Option<usize> {
         match &self.contents {
-            Contents::Indexed { frames, .. } => frames
-                .get(..=index)?
-                .iter()
-                .rposition(|frame| frame.world_state.is_some()),
+            Contents::Indexed { frames, .. } => {
+                if frames.is_empty() {
+                    return None;
+                }
+                let limit = index.min(frames.len() - 1);
+                frames[..=limit]
+                    .iter()
+                    .rposition(|frame| frame.world_state.is_some())
+            }
             Contents::Decoded(recording) => recording.nearest_keyframe_at_or_before(index),
         }
     }

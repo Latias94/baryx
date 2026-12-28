@@ -56,6 +56,9 @@ struct VrmSim {
     hair_collider_scratch: Vec<LocalCollider3d>,
     skirt_collider_scratch: Vec<LocalCollider3d>,
     skirt_roots_scratch: Vec<Vec3>,
+    step_snapshot: World3dSnapshot,
+    step_hair_backup: Vec<u8>,
+    step_skirt_backup: Vec<u8>,
 }
 
 #[derive(Clone, Copy)]
@@ -361,13 +364,14 @@ fn parse_colliders(buf: &[f32], start: usize, count: usize, out: &mut Vec<LocalC
                 LocalCollider3d::sphere(a, ra)
             }
             1 => {
-                if ra < 0.0 || rb < 0.0 {
+                if ra < 0.0 || rb < 0.0 || !(b - a).length_squared().is_finite() {
                     return Err(PhysicsError::InvalidParameter);
                 }
                 LocalCollider3d::tapered_capsule(a, b, ra, rb)
             }
             2 => {
-                if a.dot(a) <= 1e-12 {
+                let dot = a.dot(a);
+                if !dot.is_finite() || dot <= 1e-12 {
                     return Err(PhysicsError::InvalidParameter);
                 }
                 LocalCollider3d::plane(a, ra)
@@ -548,6 +552,9 @@ pub extern "C" fn vrm_finalize_init() -> u32 {
             hair_collider_scratch: Vec::with_capacity(MAX_COLLIDERS),
             skirt_collider_scratch: Vec::with_capacity(MAX_COLLIDERS),
             skirt_roots_scratch: Vec::with_capacity(MAX_CHAINS),
+            step_snapshot: World3dSnapshot::default(),
+            step_hair_backup: Vec::new(),
+            step_skirt_backup: Vec::new(),
         };
         if sim.apply_wind().is_err() {
             return 0;
@@ -633,6 +640,20 @@ pub extern "C" fn vrm_step(hair_col_count: u32, skirt_col_count: u32) -> u32 {
             }
         }
 
+        let prev_digest = sim.digest;
+        let prev_spin_angle = sim.spin_angle;
+        let prev_gust_ticks = sim.gust_ticks;
+        let prev_tick = sim.tick;
+        let prev_head_frame = sim.head_frame;
+        let prev_hips_frame = sim.hips_frame;
+        sim.world.capture_snapshot(&mut sim.step_snapshot);
+        if let Some(hair) = &sim.hair {
+            hair.capture_state(&mut sim.step_hair_backup);
+        }
+        if let Some(skirt) = &sim.skirt {
+            skirt.capture_state(&mut sim.step_skirt_backup);
+        }
+
         let res: Res = (|| {
             sim.digest = None;
             let gust_active = sim.spin_gust || sim.gust_ticks > 0;
@@ -680,6 +701,22 @@ pub extern "C" fn vrm_step(hair_col_count: u32, skirt_col_count: u32) -> u32 {
             sim.sync_out_positions();
             Ok(())
         })();
+        if res.is_err() {
+            sim.digest = prev_digest;
+            sim.spin_angle = prev_spin_angle;
+            sim.gust_ticks = prev_gust_ticks;
+            sim.tick = prev_tick;
+            sim.head_frame = prev_head_frame;
+            sim.hips_frame = prev_hips_frame;
+            let _ = sim.world.restore_snapshot(&sim.step_snapshot);
+            if let Some(hair) = &mut sim.hair {
+                let _ = hair.restore_state(&sim.step_hair_backup);
+            }
+            if let Some(skirt) = &mut sim.skirt {
+                let _ = skirt.restore_state(&sim.step_skirt_backup);
+            }
+            sim.sync_out_positions();
+        }
         u32::from(res.is_ok())
     })
 }
@@ -1052,6 +1089,20 @@ mod tests {
         let skirt_col_tag_idx = 14 + 3 * 3 + 9;
         bad_roots[skirt_col_tag_idx] = f32::NAN;
         write_staging(&bad_roots);
+        assert_eq!(vrm_step(1, 1), 0);
+        assert_eq!(vrm_tick(), before_tick);
+        assert_eq!(vrm_spin_angle().to_bits(), before_spin.to_bits());
+        assert_eq!(digest_all(), before_digest);
+
+        // Overflowing plane normal [1e20, 0, 0] must fail parse_colliders and leave live state untouched.
+        let mut overflow_plane = bad_roots.clone();
+        let hair_col_idx = 14 + 3 * 3;
+        overflow_plane[hair_col_idx] = 2.0;
+        overflow_plane[hair_col_idx + 1] = 1e20;
+        overflow_plane[hair_col_idx + 2] = 0.0;
+        overflow_plane[hair_col_idx + 3] = 0.0;
+        overflow_plane[skirt_col_tag_idx] = 0.0;
+        write_staging(&overflow_plane);
         assert_eq!(vrm_step(1, 1), 0);
         assert_eq!(vrm_tick(), before_tick);
         assert_eq!(vrm_spin_angle().to_bits(), before_spin.to_bits());

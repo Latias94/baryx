@@ -184,7 +184,7 @@ fn write_json_string(out: &mut String, text: &str) {
 type Result<T> = core::result::Result<T, PhysicsError>;
 const MALFORMED: PhysicsError = PhysicsError::BinaryMalformed;
 /// Binary frame prefix. All multibyte fields are little endian.
-pub const LIVE_INSPECTOR_BINARY_MAGIC: &[u8; 8] = b"BARYXLI2";
+pub const LIVE_INSPECTOR_BINARY_MAGIC: &[u8; 8] = b"BARYXLI1";
 
 trait Field: Sized {
     fn put(&self, w: &mut Writer<'_>) -> Result<()>;
@@ -508,7 +508,121 @@ fn blob_limited<'a>(r: &mut Reader<'a>, max_len: usize) -> Result<&'a [u8]> {
     }
     r.bytes(n)
 }
+fn geometry_encoded_len(g: &LiveInspectorGeometry) -> usize {
+    use LiveInspectorGeometry::*;
+    1 + match g {
+        Empty => 0,
+        Ball { .. } => 16,
+        Box { .. } => 12,
+        Capsule { .. } => 32,
+        Cylinder { .. } => 12,
+        Segment { .. } => 25,
+        Convex { .. } => 4,
+        Mesh { .. } => 8,
+        HeightField { .. } => 8,
+        Voxels { .. } => 24,
+        HalfSpace { .. } => 16,
+        RoundedTaperedCylinder { .. } => 16,
+    }
+}
+
 impl LiveInspectorFrame {
+    fn default_delta_limits() -> DeltaLimits {
+        let limits = BinaryLimits::default();
+        DeltaLimits {
+            max_bodies: limits.max_bodies,
+            max_removed: limits.max_bodies,
+            max_total_bytes: limits.max_total_bytes,
+        }
+    }
+
+    fn encoded_binary_len(&self, delta: Option<&[u8]>, exact: bool) -> Result<usize> {
+        let mut total: usize = 8 + 1 + 1 + 1 + 8 + 32 + 24 + 4 + 4;
+        total = total
+            .checked_add(self.label.len())
+            .and_then(|n| n.checked_add(32 + 20 + 4 + 4 + 1))
+            .ok_or(PhysicsError::CapacityExceeded)?;
+        if self.telemetry.phase_nanos().is_some() {
+            total = total
+                .checked_add(80)
+                .ok_or(PhysicsError::CapacityExceeded)?;
+        }
+        if let Some(bytes) = delta {
+            total = total
+                .checked_add(4)
+                .and_then(|n| n.checked_add(bytes.len()))
+                .ok_or(PhysicsError::CapacityExceeded)?;
+        } else {
+            let body_bytes = self
+                .bodies
+                .len()
+                .checked_mul(86)
+                .ok_or(PhysicsError::CapacityExceeded)?;
+            total = total
+                .checked_add(4)
+                .and_then(|n| n.checked_add(body_bytes))
+                .ok_or(PhysicsError::CapacityExceeded)?;
+            if exact {
+                let pos_bytes = self
+                    .world_positions
+                    .len()
+                    .checked_mul(24)
+                    .ok_or(PhysicsError::CapacityExceeded)?;
+                total = total
+                    .checked_add(pos_bytes)
+                    .ok_or(PhysicsError::CapacityExceeded)?;
+            }
+        }
+        total = total.checked_add(4).ok_or(PhysicsError::CapacityExceeded)?;
+        for s in &self.shapes {
+            total = total
+                .checked_add(16 + 12 + 16 + geometry_encoded_len(&s.geometry))
+                .ok_or(PhysicsError::CapacityExceeded)?;
+        }
+        let overlays = 4usize
+            .checked_add(
+                self.contacts
+                    .len()
+                    .checked_mul(28)
+                    .ok_or(PhysicsError::CapacityExceeded)?,
+            )
+            .and_then(|n| n.checked_add(4))
+            .and_then(|n| {
+                n.checked_add(
+                    self.chunks
+                        .len()
+                        .checked_mul(24)
+                        .ok_or(PhysicsError::CapacityExceeded)
+                        .ok()?,
+                )
+            })
+            .and_then(|n| n.checked_add(4))
+            .and_then(|n| {
+                n.checked_add(
+                    self.lines
+                        .len()
+                        .checked_mul(28)
+                        .ok_or(PhysicsError::CapacityExceeded)
+                        .ok()?,
+                )
+            })
+            .and_then(|n| n.checked_add(4))
+            .and_then(|n| {
+                n.checked_add(
+                    self.telemetry
+                        .extensions
+                        .len()
+                        .checked_mul(12)
+                        .ok_or(PhysicsError::CapacityExceeded)
+                        .ok()?,
+                )
+            })
+            .ok_or(PhysicsError::CapacityExceeded)?;
+        total
+            .checked_add(overlays)
+            .ok_or(PhysicsError::CapacityExceeded)
+    }
+
     fn check_delta(&self, bytes: &[u8], limits: DeltaLimits) -> Result<()> {
         let (h, _) = decode_delta_header(bytes, limits)?;
         let kind = match (self.dim, self.is_f64) {
@@ -542,7 +656,7 @@ impl LiveInspectorFrame {
         }
         if let Some(bytes) = delta {
             u32::try_from(bytes.len()).map_err(|_| PhysicsError::CapacityExceeded)?;
-            self.check_delta(bytes, DeltaLimits::default())?;
+            self.check_delta(bytes, Self::default_delta_limits())?;
         } else {
             u32::try_from(self.bodies.len()).map_err(|_| PhysicsError::CapacityExceeded)?;
             for b in &self.bodies {
@@ -574,12 +688,13 @@ impl LiveInspectorFrame {
             .map_err(|_| PhysicsError::CapacityExceeded)?;
         Ok(exact)
     }
-    /// Replace out with a BARYXLI2 keyframe (None) or an incremental message
-    /// (Some authenticated BARYXDLT packet at this tick). Synchronize the delta
+    /// Replace out with a canonical `BARYXLI1` keyframe (`None`) or an incremental message
+    /// (`Some` authenticated `BARYXDLT` packet at this tick). Synchronize the delta
     /// encoder at each keyframe. Body positions in keyframes are camera-relative,
     /// whereas deltas use world coordinates. Send another keyframe on topology changes.
     ///
-    /// Validation completes before `out` is cleared so errors leave `out` intact.
+    /// Validation and capacity reservation complete before `out` is cleared so errors
+    /// leave `out` intact.
     ///
     /// Layout: magic, dimension, double flag, payload tag, tick, digest, origin,
     /// timestep, UTF-8 label, profile, stats, awake/sleeping islands, optional
@@ -589,6 +704,11 @@ impl LiveInspectorFrame {
     /// adds one absolute f64 triple per body immediately after the body list.
     pub fn write_binary(&self, delta: Option<&[u8]>, out: &mut Vec<u8>) -> Result<()> {
         let exact = self.validate_for_write(delta)?;
+        let needed = self.encoded_binary_len(delta, exact)?;
+        if out.capacity() < needed {
+            out.try_reserve(needed - out.len())
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
+        }
         out.clear();
         let w = &mut Writer::new(out);
         w.bytes(LIVE_INSPECTOR_BINARY_MAGIC)?;
@@ -625,14 +745,14 @@ impl LiveInspectorFrame {
         write_list(w, &self.lines)?;
         write_list(w, &self.telemetry.extensions)
     }
-    /// Refill this frame from binary v2 using default defensive [`BinaryLimits`].
+    /// Refill this frame from canonical `BARYXLI1` binary using default defensive [`BinaryLimits`].
     /// Returns `None` for a full keyframe. For a delta, `bodies` is empty and
     /// the returned slice borrows the original packet for the matching `DeltaDecoder`.
     /// Discard partial output on error.
     pub fn decode_binary_into<'a>(&mut self, bytes: &'a [u8]) -> Result<Option<&'a [u8]>> {
         self.decode_binary_with_limits_into(bytes, BinaryLimits::default())
     }
-    /// Refill this frame from binary v2 while enforcing caller-supplied [`BinaryLimits`].
+    /// Refill this frame from canonical `BARYXLI1` binary while enforcing caller-supplied [`BinaryLimits`].
     /// Returns `None` for a full keyframe. For a delta, `bodies` is empty and
     /// the returned slice borrows the original packet for the matching `DeltaDecoder`.
     /// Discard partial output on error.
@@ -795,7 +915,27 @@ fn body_id(raw: u64) -> BodyId {
 impl LiveInspectorCommand {
     /// Replace out with a one-byte tag (0..5 in enum order), followed by
     /// little-endian fields. Options use a presence byte before the raw ID.
+    ///
+    /// Validation and capacity reservation complete before `out` is cleared so
+    /// errors leave `out` intact.
     pub fn write_binary(self, out: &mut Vec<u8>) -> Result<()> {
+        let needed = match self {
+            Self::Pause | Self::Resume => 1,
+            Self::Step { .. } => 5,
+            Self::Scrub { .. } => 9,
+            Self::Select { body_id: None } => 2,
+            Self::Select { body_id: Some(_) } => 10,
+            Self::PickDrag { target, .. } => {
+                if !target.iter().all(|v| v.is_finite()) {
+                    return Err(PhysicsError::NonFinite);
+                }
+                34
+            }
+        };
+        if out.capacity() < needed {
+            out.try_reserve(needed - out.len())
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
+        }
         out.clear();
         let w = &mut Writer::new(out);
         match self {
@@ -1242,7 +1382,7 @@ mod tests {
         let mut out = Vec::new();
         let mut decoded = LiveInspectorFrame::default();
         f.write_binary(None, &mut out).unwrap();
-        assert_eq!(&out[..8], b"BARYXLI2");
+        assert_eq!(&out[..8], b"BARYXLI1");
         assert_eq!(decoded.decode_binary_into(&out), Ok(None));
         assert_eq!(decoded, f);
         let mut again = Vec::new();
@@ -1400,6 +1540,18 @@ mod tests {
             Err(PhysicsError::InvalidParameter)
         );
         assert_eq!(preserved, sentinel);
+
+        let mut cmd_buf = sentinel.clone();
+        assert_eq!(
+            LiveInspectorCommand::PickDrag {
+                body_id: BodyId::from_raw(3, 1),
+                target: [f64::NAN, 0.0, 0.0],
+                active: true,
+            }
+            .write_binary(&mut cmd_buf),
+            Err(PhysicsError::NonFinite)
+        );
+        assert_eq!(cmd_buf, sentinel);
 
         let mut bad_dt = valid.clone();
         bad_dt[75..79].copy_from_slice(&0.0_f32.to_le_bytes());

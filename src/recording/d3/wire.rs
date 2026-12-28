@@ -158,6 +158,13 @@ pub(super) fn read_body_desc_3d<P: WorldPos3>(
         d.max_angular_velocity = r.finite_f32()?;
         d.apply_gyroscopic_force = read_bool(r)?;
         d.enhanced_internal_edge_removal = read_bool(r)?;
+        if d.max_linear_velocity == f32::MAX
+            && d.max_angular_velocity == f32::MAX
+            && d.apply_gyroscopic_force
+            && !d.enhanced_internal_edge_removal
+        {
+            return Err(PhysicsError::BinaryMalformed);
+        }
     }
     d.user_data = r.u64()?;
     Ok(d)
@@ -408,6 +415,9 @@ pub(super) fn read_shape_desc_3d(r: &mut BinaryReader<'_>) -> Result<ShapeDesc3d
     d.enable_hit_events = events;
     if extended {
         d.material_id = r.u16()?;
+        if d.material_id == 0 {
+            return Err(PhysicsError::BinaryMalformed);
+        }
     }
     d.user_data = r.u64()?;
     Ok(d)
@@ -720,6 +730,9 @@ pub(super) fn read_joint_desc_3d(r: &mut BinaryReader<'_>) -> Result<JointDesc3d
         d.break_impulse = read_opt_f32(r)?;
         d.limit_spring =
             read_opt_pair(r)?.map(|(hz, ratio)| baryx_3d::LimitSpring3d::new(hz, ratio));
+        if d.break_impulse.is_none() && d.limit_spring.is_none() {
+            return Err(PhysicsError::BinaryMalformed);
+        }
     }
     let break_force = read_opt_f32(r)?;
     let break_torque = read_opt_f32(r)?;

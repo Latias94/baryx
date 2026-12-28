@@ -1,4 +1,4 @@
-//! Deterministic `#![no_std]` Live Inspector wire protocol (JSON v1, binary v2) and `std`-gated zero-dependency
+//! Deterministic `#![no_std]` Live Inspector wire protocol (JSON v1, binary `BARYXLI1` v1) and `std`-gated zero-dependency
 //! RFC 6455 WebSocket server.
 //!
 //! Matches the wire schema shared with the Baryx Website Replayer (`v: 1`), enabling live browser

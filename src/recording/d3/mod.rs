@@ -38,10 +38,10 @@ const fn world_kind_3d<P: WorldPos3>() -> WorldKind {
 pub fn capture_step_profile_3d<P: WorldPos3>(world: &World3dCore<P>) -> RecordingStepProfile {
     let prof = world.step_profile();
     let stats = world.stats();
-    let total_ns = prof.nanos.iter().copied().fold(0u64, u64::saturating_add);
-    let broadphase_ns = prof.nanos[0].saturating_add(prof.nanos[8]);
-    let narrowphase_ns = prof.nanos[1];
-    let solver_ns = prof.nanos[5];
+    let broadphase_us = (prof.broadphase_us() + prof.republish_us()) as u64;
+    let narrowphase_us = prof.narrowphase_us() as u64;
+    let solver_us = prof.solver_us() as u64;
+    let total_us = prof.total_us() as u64;
     let mut max_impulse = 0.0_f32;
     world.visit_contact_manifolds(|_, _, m| {
         for pt in m.points() {
@@ -56,10 +56,10 @@ pub fn capture_step_profile_3d<P: WorldPos3>(world: &World3dCore<P>) -> Recordin
         0.0
     };
     RecordingStepProfile {
-        broadphase_us: broadphase_ns / 1_000,
-        narrowphase_us: narrowphase_ns / 1_000,
-        solver_us: solver_ns / 1_000,
-        total_us: total_ns / 1_000,
+        broadphase_us,
+        narrowphase_us,
+        solver_us,
+        total_us,
         body_count: stats.body_count.min(u32::MAX as usize) as u32,
         awake_count: stats.awake_dynamic_body_count.min(u32::MAX as usize) as u32,
         sleeping_count: stats.sleeping_dynamic_body_count.min(u32::MAX as usize) as u32,

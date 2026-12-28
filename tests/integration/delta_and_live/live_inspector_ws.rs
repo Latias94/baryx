@@ -82,10 +82,10 @@ fn localhost_json_binary_commands_and_broadcast() {
             .into_iter()
             .eq(commands.into_iter().flat_map(|cmd| [cmd; 2]))
     );
-    assert_eq!(server.broadcast_binary(b"BARYXLI2"), 1);
+    assert_eq!(server.broadcast_binary(b"BARYXLI1"), 1);
     let mut response = [0; 10];
     client.read_exact(&mut response).unwrap();
-    assert_eq!(&response, b"\x82\x08BARYXLI2");
+    assert_eq!(&response, b"\x82\x08BARYXLI1");
 }
 #[test]
 fn localhost_invalid_utf8_closes_1007() {

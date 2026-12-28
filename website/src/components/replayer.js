@@ -1,6 +1,8 @@
 import { paintDebugBuffers, renderLegend } from './canvas-renderer.js';
 import {
+  encodeLiveInspectorCommandBinary,
   paintLiveInspectorFrame,
+  parseLiveInspectorBinaryFrame,
   parseLiveInspectorFrame,
   validateLiveUrl,
 } from './live-inspector.js';
@@ -125,9 +127,9 @@ class BaryxReplayer extends HTMLElement {
     }
 
     function setOfflineControlsDisabled(disabled) {
-      if (playBtn) playBtn.disabled = disabled;
+      if (playBtn) playBtn.disabled = false;
       if (prevBtn) prevBtn.disabled = disabled;
-      if (nextBtn) nextBtn.disabled = disabled;
+      if (nextBtn) nextBtn.disabled = false;
       if (jumpDiffBtn) {
         jumpDiffBtn.disabled = disabled ? true : !(summary && summary.firstDiffIndex >= 0);
       }
@@ -135,6 +137,18 @@ class BaryxReplayer extends HTMLElement {
       if (demoSelect) demoSelect.disabled = disabled;
       if (peerSelect) peerSelect.disabled = disabled;
     }
+
+    let livePaused = false;
+    function sendLiveCommand(command) {
+      if (!liveSocket || liveSocket.readyState !== WebSocket.OPEN) return false;
+      try {
+        liveSocket.send(encodeLiveInspectorCommandBinary(command));
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    this.sendLiveCommand = sendLiveCommand;
 
     function hideOfflineAnnotations() {
       const noteA = find('[data-note-a]');
@@ -266,7 +280,10 @@ class BaryxReplayer extends HTMLElement {
       }
       liveSocket = ws;
       liveActive = true;
+      livePaused = false;
+      ws.binaryType = 'arraybuffer';
       setOfflineControlsDisabled(true);
+      if (playBtn) playBtn.textContent = zh ? '暂停' : 'Pause';
       hideOfflineAnnotations();
       updateLegend();
       ws.onopen = () => {
@@ -275,19 +292,44 @@ class BaryxReplayer extends HTMLElement {
       };
       ws.onmessage = event => {
         if (liveSocket !== ws) return;
-        if (typeof event.data !== 'string' || event.data.length > MAX_LIVE_MESSAGE_BYTES) {
+        let parsed;
+        if (typeof event.data === 'string') {
+          if (event.data.length > MAX_LIVE_MESSAGE_BYTES) {
+            setLiveStatus(
+              'error',
+              zh
+                ? '忽略超大实时帧（上限 4 MiB）'
+                : 'Ignored oversized live frame (> 4 MiB)',
+            );
+            return;
+          }
+          parsed = parseLiveInspectorFrame(event.data);
+        } else if (event.data instanceof ArrayBuffer) {
+          if (event.data.byteLength > MAX_LIVE_MESSAGE_BYTES) {
+            setLiveStatus(
+              'error',
+              zh
+                ? '忽略超大二进制实时帧（上限 4 MiB）'
+                : 'Ignored oversized binary live frame (> 4 MiB)',
+            );
+            return;
+          }
+          parsed = parseLiveInspectorBinaryFrame(event.data);
+        } else {
           setLiveStatus(
             'error',
             zh
-              ? '忽略非文本或超大实时帧（上限 4 MiB）'
-              : 'Ignored non-text or oversized live frame (> 4 MiB)',
+              ? '忽略不支持的实时帧载荷类型'
+              : 'Ignored unsupported live frame payload type',
           );
           return;
         }
-        const parsed = parseLiveInspectorFrame(event.data);
         if (!parsed.ok) {
           setLiveStatus('error', zh ? `忽略畸形帧：${parsed.error}` : `Malformed frame: ${parsed.error}`);
           return;
+        }
+        if (parsed.frame.delta && liveFrame && liveFrame.dim === parsed.frame.dim) {
+          parsed.frame.bodies = liveFrame.bodies;
         }
         syncLiveFrame(parsed.frame);
       };
@@ -616,12 +658,26 @@ class BaryxReplayer extends HTMLElement {
     dlA.onclick = () => downloadSlot('a');
     dlB.onclick = () => downloadSlot('b');
     playBtn.onclick = () => {
-      if (liveActive) return;
+      if (liveActive) {
+        livePaused = !livePaused;
+        sendLiveCommand({ cmd: livePaused ? 'pause' : 'resume' });
+        playBtn.textContent = zh ? (livePaused ? '继续' : '暂停') : (livePaused ? 'Resume' : 'Pause');
+        return;
+      }
       if (!playing && summary && summary.index >= summary.frameCount - 1) seekTo(0);
       setPlaying(!playing);
     };
     prevBtn.onclick = () => { if (liveActive) return; setPlaying(false); seekTo((summary?.index ?? 0) - 1); };
-    nextBtn.onclick = () => { if (liveActive) return; setPlaying(false); seekTo((summary?.index ?? 0) + 1); };
+    nextBtn.onclick = () => {
+      if (liveActive) {
+        livePaused = true;
+        if (playBtn) playBtn.textContent = zh ? '继续' : 'Resume';
+        sendLiveCommand({ cmd: 'step', count: 1 });
+        return;
+      }
+      setPlaying(false);
+      seekTo((summary?.index ?? 0) + 1);
+    };
     jumpDiffBtn.onclick = () => {
       if (liveActive) return;
       if (summary && summary.firstDiffIndex >= 0) {

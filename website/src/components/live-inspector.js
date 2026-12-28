@@ -1,4 +1,6 @@
-// LiveInspectorFrame v1 protocol validator, parser, and 2D/3D Canvas renderer.
+// LiveInspectorFrame v1 protocol validator, JSON & BARYXLI1 binary parser, command encoder, and 2D/3D Canvas renderer.
+
+export const LIVE_INSPECTOR_BINARY_MAGIC = 'BARYXLI1';
 
 const L1_LEN = Math.hypot(0.42, 0.78, 0.46);
 const L1X = 0.42 / L1_LEN, L1Y = 0.78 / L1_LEN, L1Z = 0.46 / L1_LEN;
@@ -6,6 +8,9 @@ const L2_LEN = Math.hypot(-0.55, 0.25, -0.45);
 const L2X = -0.55 / L2_LEN, L2Y = 0.25 / L2_LEN, L2Z = -0.45 / L2_LEN;
 
 const MAX_LIVE_BODIES = 8192;
+const MAX_LIVE_OVERLAYS = 65536;
+const textDecoder = new TextDecoder('utf-8', { fatal: true });
+const textEncoder = new TextEncoder();
 
 const BOX_FACES = [
   [1, 0, 3, 2], // -Z
@@ -149,8 +154,13 @@ export function parseLiveInspectorFrame(raw) {
     const hz = Math.max(0.02, Number.isFinite(Number(heRaw[2])) ? Math.abs(Number(heRaw[2])) : 0.5);
     const center = parseOptionalPoint(b.center, pos);
     const com = parseOptionalPoint(b.com, pos);
+    const id = nonNegInt(b.id, i);
+    const id_exact = typeof b.id_exact === 'string' && /^\d+$/.test(b.id_exact)
+      ? b.id_exact
+      : String(id);
     bodies.push({
-      id: nonNegInt(b.id, i),
+      id,
+      id_exact,
       kind: nonNegInt(b.kind, 2) & 3,
       awake: Boolean(b.awake),
       pos,
@@ -162,11 +172,56 @@ export function parseLiveInspectorFrame(raw) {
     });
   }
 
+  const contacts = [];
+  if (Array.isArray(obj.contacts)) {
+    const n = Math.min(obj.contacts.length, MAX_LIVE_OVERLAYS);
+    for (let i = 0; i < n; i++) {
+      const c = obj.contacts[i];
+      if (!c || typeof c !== 'object') continue;
+      const point = parseOptionalPoint(c.point, [0, 0, 0]);
+      const normal = parseOptionalPoint(c.normal, [0, 1, 0]);
+      const imp = Number(c.normal_impulse);
+      contacts.push({
+        point,
+        normal,
+        normal_impulse: Number.isFinite(imp) && imp >= 0 ? imp : 0,
+      });
+    }
+  }
+
+  const chunks = [];
+  if (Array.isArray(obj.chunks)) {
+    const n = Math.min(obj.chunks.length, MAX_LIVE_OVERLAYS);
+    for (let i = 0; i < n; i++) {
+      const ch = obj.chunks[i];
+      if (!ch || typeof ch !== 'object') continue;
+      chunks.push({
+        min: parseOptionalPoint(ch.min, [0, 0, 0]),
+        max: parseOptionalPoint(ch.max, [0, 0, 0]),
+      });
+    }
+  }
+
+  const lines = [];
+  if (Array.isArray(obj.lines)) {
+    const n = Math.min(obj.lines.length, MAX_LIVE_OVERLAYS);
+    for (let i = 0; i < n; i++) {
+      const l = obj.lines[i];
+      if (!l || typeof l !== 'object') continue;
+      const color = Number(l.color);
+      lines.push({
+        a: parseOptionalPoint(l.a, [0, 0, 0]),
+        b: parseOptionalPoint(l.b, [0, 0, 0]),
+        color: Number.isFinite(color) ? (color >>> 0) : 0xffffffff,
+      });
+    }
+  }
+
   const stats = {
     bodies: nonNegInt(statsIn.bodies, bodies.length),
     awake: nonNegInt(statsIn.awake, bodies.filter(b => b.kind === 2 && b.awake).length),
     sleeping: nonNegInt(statsIn.sleeping, bodies.filter(b => b.kind === 2 && !b.awake).length),
-    contacts: nonNegInt(statsIn.contacts, 0),
+    contacts: nonNegInt(statsIn.contacts, contacts.length),
     joints: nonNegInt(statsIn.joints, 0),
   };
 
@@ -176,16 +231,408 @@ export function parseLiveInspectorFrame(raw) {
     frame: {
       v: 1,
       dim: obj.dim,
+      is_f64: Boolean(obj.is_f64),
       tick: Math.floor(obj.tick),
+      tick_exact: String(Math.floor(obj.tick)),
       digest: typeof obj.digest === 'string' ? obj.digest : '',
       label: typeof obj.label === 'string' && obj.label ? obj.label : 'live-peer',
       fixed_dt: Number.isFinite(fixedDt) && fixedDt > 0 ? fixedDt : 1 / 60,
+      origin: parseOptionalPoint(obj.origin, [0, 0, 0]),
       profile,
       stats,
       bodies,
+      world_positions: [],
+      shapes: [],
+      contacts,
+      chunks,
+      lines,
+      delta: null,
     },
   };
 }
+
+class BinaryReader {
+  constructor(bytes) {
+    this.bytes = bytes;
+    this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    this.pos = 0;
+  }
+  ensure(n) {
+    if (n < 0 || this.pos + n > this.bytes.byteLength) {
+      throw new Error('Unexpected end of BARYXLI1 frame');
+    }
+  }
+  u8() {
+    this.ensure(1);
+    return this.view.getUint8(this.pos++);
+  }
+  bool() {
+    const v = this.u8();
+    if (v !== 0 && v !== 1) throw new Error('Invalid boolean byte');
+    return v === 1;
+  }
+  u32() {
+    this.ensure(4);
+    const v = this.view.getUint32(this.pos, true);
+    this.pos += 4;
+    return v;
+  }
+  u64() {
+    this.ensure(8);
+    const v = this.view.getBigUint64(this.pos, true);
+    this.pos += 8;
+    return v;
+  }
+  f32() {
+    this.ensure(4);
+    const v = this.view.getFloat32(this.pos, true);
+    this.pos += 4;
+    if (!Number.isFinite(v)) throw new Error('Non-finite f32');
+    return v;
+  }
+  f64() {
+    this.ensure(8);
+    const v = this.view.getFloat64(this.pos, true);
+    this.pos += 8;
+    if (!Number.isFinite(v)) throw new Error('Non-finite f64');
+    return v;
+  }
+  slice(n) {
+    this.ensure(n);
+    const out = this.bytes.subarray(this.pos, this.pos + n);
+    this.pos += n;
+    return out;
+  }
+  vec3f32() { return [this.f32(), this.f32(), this.f32()]; }
+  vec4f32() { return [this.f32(), this.f32(), this.f32(), this.f32()]; }
+  vec3f64() { return [this.f64(), this.f64(), this.f64()]; }
+}
+
+function readGeometry(r) {
+  const tag = r.u8();
+  switch (tag) {
+    case 0: return { kind: 'Empty' };
+    case 1: return { kind: 'Ball', center: r.vec3f32(), radius: r.f32() };
+    case 2: return { kind: 'Box', half_extents: r.vec3f32() };
+    case 3: return { kind: 'Capsule', a: r.vec3f32(), b: r.vec3f32(), radius_a: r.f32(), radius_b: r.f32() };
+    case 4: return { kind: 'Cylinder', half_height: r.f32(), top_radius: r.f32(), bottom_radius: r.f32() };
+    case 5: return { kind: 'Segment', a: r.vec3f32(), b: r.vec3f32(), chain: r.bool() };
+    case 6: return { kind: 'Convex', vertices: r.u32() };
+    case 7: return { kind: 'Mesh', vertices: r.u32(), triangles: r.u32() };
+    case 8: return { kind: 'HeightField', rows: r.u32(), cols: r.u32() };
+    case 9: return { kind: 'Voxels', dims: [r.u32(), r.u32(), r.u32()], voxel_size: r.vec3f32() };
+    case 10: return { kind: 'HalfSpace', normal: r.vec3f32(), offset: r.f32() };
+    case 11: return {
+      kind: 'RoundedTaperedCylinder',
+      half_height: r.f32(),
+      top_radius: r.f32(),
+      bottom_radius: r.f32(),
+      convex_radius: r.f32(),
+    };
+    default: throw new Error(`Unknown LiveInspectorGeometry tag: ${tag}`);
+  }
+}
+
+/**
+ * Decodes a canonical `BARYXLI1` binary frame (`ArrayBuffer` or `Uint8Array`).
+ */
+export function parseLiveInspectorBinaryFrame(input) {
+  const bytes = input instanceof Uint8Array
+    ? input
+    : input instanceof ArrayBuffer
+      ? new Uint8Array(input)
+      : ArrayBuffer.isView(input)
+        ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+        : null;
+  if (!bytes || bytes.byteLength < 8) {
+    return { ok: false, error: 'Binary frame too short' };
+  }
+  try {
+    const r = new BinaryReader(bytes);
+    const magic = textDecoder.decode(r.slice(8));
+    if (magic !== LIVE_INSPECTOR_BINARY_MAGIC) {
+      return { ok: false, error: `Unsupported binary magic: ${magic}` };
+    }
+    const dim = r.u8();
+    if (dim !== 2 && dim !== 3) {
+      return { ok: false, error: `Invalid dimension: ${dim}` };
+    }
+    const is_f64 = r.bool();
+    const payload = r.u8();
+    if (payload > 2 || (payload === 2 && !is_f64)) {
+      return { ok: false, error: `Invalid payload tag: ${payload}` };
+    }
+    const tickBig = r.u64();
+    const digestBytes = r.slice(32);
+    let digest = '';
+    for (let i = 0; i < 32; i++) {
+      digest += digestBytes[i].toString(16).padStart(2, '0');
+    }
+    const origin = r.vec3f64();
+    const fixed_dt = r.f32();
+    if (fixed_dt <= 0) {
+      return { ok: false, error: 'Non-positive fixed_dt' };
+    }
+    const labelLen = r.u32();
+    if (labelLen > 65536) {
+      return { ok: false, error: 'Label exceeds 64 KiB limit' };
+    }
+    const label = textDecoder.decode(r.slice(labelLen)) || 'live-peer';
+    const profile = {
+      broadphase_us: Number(r.u64()),
+      narrowphase_us: Number(r.u64()),
+      solver_us: Number(r.u64()),
+      total_us: Number(r.u64()),
+    };
+    const stats = {
+      bodies: r.u32(),
+      awake: r.u32(),
+      sleeping: r.u32(),
+      contacts: r.u32(),
+      joints: r.u32(),
+    };
+    const awake_islands = r.u32();
+    const sleeping_islands = r.u32();
+    const hasPhaseNanos = r.bool();
+    const phase_nanos = hasPhaseNanos ? Array.from({ length: 10 }, () => r.u64()) : null;
+
+    const bodies = [];
+    const world_positions = [];
+    let delta = null;
+    if (payload === 1) {
+      const deltaLen = r.u32();
+      delta = r.slice(deltaLen).slice();
+    } else {
+      const bodyCount = r.u32();
+      if (bodyCount > MAX_LIVE_OVERLAYS) {
+        return { ok: false, error: 'Body count exceeds browser render cap' };
+      }
+      for (let i = 0; i < bodyCount; i++) {
+        const rawId = r.u64();
+        const kind = r.u8();
+        if (kind > 2) throw new Error(`Invalid body kind: ${kind}`);
+        const awake = r.bool();
+        const pos = r.vec3f32();
+        const rot = r.vec4f32();
+        const vel = r.vec3f32();
+        const half_extents = r.vec3f32();
+        const center = r.vec3f32();
+        const com = r.vec3f32();
+        if (bodies.length < MAX_LIVE_BODIES) {
+          bodies.push({
+            id: Number(rawId),
+            id_exact: rawId.toString(),
+            kind,
+            awake,
+            pos,
+            rot,
+            vel,
+            half_extents: [
+              Math.max(0.02, Math.abs(half_extents[0])),
+              Math.max(0.02, Math.abs(half_extents[1])),
+              Math.max(0.02, Math.abs(half_extents[2])),
+            ],
+            center,
+            com,
+          });
+        }
+      }
+      if (payload === 2) {
+        for (let i = 0; i < bodyCount; i++) {
+          const wp = r.vec3f64();
+          if (i < MAX_LIVE_BODIES) world_positions.push(wp);
+        }
+      }
+    }
+
+    const shapeCount = r.u32();
+    if (shapeCount > MAX_LIVE_OVERLAYS) throw new Error('Shape count exceeds limit');
+    const shapes = [];
+    for (let i = 0; i < shapeCount; i++) {
+      const id = r.u64();
+      const body_id = r.u64();
+      const pos = r.vec3f32();
+      const rot = r.vec4f32();
+      const geometry = readGeometry(r);
+      shapes.push({ id_exact: id.toString(), body_id_exact: body_id.toString(), pos, rot, geometry });
+    }
+
+    const contactCount = r.u32();
+    if (contactCount > MAX_LIVE_OVERLAYS) throw new Error('Contact count exceeds limit');
+    const contacts = [];
+    for (let i = 0; i < contactCount; i++) {
+      const point = r.vec3f32();
+      const normal = r.vec3f32();
+      const normal_impulse = r.f32();
+      if (normal_impulse < 0) throw new Error('Negative contact impulse');
+      contacts.push({ point, normal, normal_impulse });
+    }
+
+    const chunkCount = r.u32();
+    if (chunkCount > MAX_LIVE_OVERLAYS) throw new Error('Chunk count exceeds limit');
+    const chunks = [];
+    for (let i = 0; i < chunkCount; i++) {
+      chunks.push({ min: r.vec3f32(), max: r.vec3f32() });
+    }
+
+    const lineCount = r.u32();
+    if (lineCount > MAX_LIVE_OVERLAYS) throw new Error('Line count exceeds limit');
+    const lines = [];
+    for (let i = 0; i < lineCount; i++) {
+      lines.push({ a: r.vec3f32(), b: r.vec3f32(), color: r.u32() });
+    }
+
+    const extCount = r.u32();
+    if (extCount > MAX_LIVE_OVERLAYS) throw new Error('Extension count exceeds limit');
+    const extensions = [];
+    for (let i = 0; i < extCount; i++) {
+      extensions.push({ id: r.u32(), value: r.u64() });
+    }
+
+    if (r.pos !== bytes.byteLength) {
+      return { ok: false, error: 'Trailing bytes in BARYXLI1 frame' };
+    }
+
+    return {
+      ok: true,
+      frame: {
+        v: 1,
+        dim,
+        is_f64,
+        tick: Number(tickBig),
+        tick_exact: tickBig.toString(),
+        digest,
+        label,
+        fixed_dt,
+        origin,
+        profile,
+        stats,
+        telemetry: { awake_islands, sleeping_islands, phase_nanos, extensions },
+        bodies,
+        world_positions,
+        shapes,
+        contacts,
+        chunks,
+        lines,
+        delta,
+      },
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+function toBigUint64(value, name) {
+  const big = typeof value === 'bigint' ? value : BigInt(value);
+  if (big < 0n || big > 0xffff_ffff_ffff_ffffn) {
+    throw new Error(`${name} out of u64 range`);
+  }
+  return big;
+}
+
+/**
+ * Encodes a `LiveInspectorCommand` to canonical binary bytes (tags 0..5).
+ */
+export function encodeLiveInspectorCommandBinary(command) {
+  if (!command || typeof command !== 'object') {
+    throw new Error('Command must be an object');
+  }
+  switch (command.cmd) {
+    case 'pause':
+      return new Uint8Array([0]);
+    case 'resume':
+      return new Uint8Array([1]);
+    case 'step': {
+      const count = Number(command.count ?? 1);
+      if (!Number.isInteger(count) || count < 0 || count > 0xffff_ffff) {
+        throw new Error('Invalid step count');
+      }
+      const buf = new ArrayBuffer(5);
+      const view = new DataView(buf);
+      view.setUint8(0, 2);
+      view.setUint32(1, count, true);
+      return new Uint8Array(buf);
+    }
+    case 'scrub': {
+      const tick = toBigUint64(command.tick, 'tick');
+      const buf = new ArrayBuffer(9);
+      const view = new DataView(buf);
+      view.setUint8(0, 3);
+      view.setBigUint64(1, tick, true);
+      return new Uint8Array(buf);
+    }
+    case 'select': {
+      if (command.body_id === null || command.body_id === undefined) {
+        return new Uint8Array([4, 0]);
+      }
+      const id = toBigUint64(command.body_id, 'body_id');
+      const buf = new ArrayBuffer(10);
+      const view = new DataView(buf);
+      view.setUint8(0, 4);
+      view.setUint8(1, 1);
+      view.setBigUint64(2, id, true);
+      return new Uint8Array(buf);
+    }
+    case 'pick_drag': {
+      const id = toBigUint64(command.body_id, 'body_id');
+      const target = command.target;
+      if (!Array.isArray(target) || target.length !== 3 || !target.every(v => Number.isFinite(Number(v)))) {
+        throw new Error('Invalid pick_drag target');
+      }
+      const buf = new ArrayBuffer(34);
+      const view = new DataView(buf);
+      view.setUint8(0, 5);
+      view.setBigUint64(1, id, true);
+      view.setFloat64(9, Number(target[0]), true);
+      view.setFloat64(17, Number(target[1]), true);
+      view.setFloat64(25, Number(target[2]), true);
+      view.setUint8(33, command.active ? 1 : 0);
+      return new Uint8Array(buf);
+    }
+    default:
+      throw new Error(`Unknown LiveInspectorCommand: ${String(command.cmd)}`);
+  }
+}
+
+/**
+ * Encodes a `LiveInspectorCommand` to canonical JSON (64-bit IDs/ticks as strings).
+ */
+export function encodeLiveInspectorCommandJson(command) {
+  if (!command || typeof command !== 'object') {
+    throw new Error('Command must be an object');
+  }
+  switch (command.cmd) {
+    case 'pause': return '{"cmd":"pause"}';
+    case 'resume': return '{"cmd":"resume"}';
+    case 'step': {
+      const count = Number(command.count ?? 1);
+      if (!Number.isInteger(count) || count < 0 || count > 0xffff_ffff) {
+        throw new Error('Invalid step count');
+      }
+      return `{"cmd":"step","count":${count}}`;
+    }
+    case 'scrub':
+      return `{"cmd":"scrub","tick":"${toBigUint64(command.tick, 'tick').toString()}"}`;
+    case 'select':
+      if (command.body_id === null || command.body_id === undefined) {
+        return '{"cmd":"select","body_id":null}';
+      }
+      return `{"cmd":"select","body_id":"${toBigUint64(command.body_id, 'body_id').toString()}"}`;
+    case 'pick_drag': {
+      const id = toBigUint64(command.body_id, 'body_id').toString();
+      const target = command.target;
+      if (!Array.isArray(target) || target.length !== 3 || !target.every(v => Number.isFinite(Number(v)))) {
+        throw new Error('Invalid pick_drag target');
+      }
+      const [x, y, z] = target.map(v => (Number(v) === 0 ? 0 : Number(v)));
+      return `{"cmd":"pick_drag","body_id":"${id}","target":[${x},${y},${z}],"active":${Boolean(command.active)}}`;
+    }
+    default:
+      throw new Error(`Unknown LiveInspectorCommand: ${String(command.cmd)}`);
+  }
+}
+
+void textEncoder;
 
 function bodyRgb(body, colorMode) {
   if (colorMode === 1) {
@@ -233,6 +680,7 @@ export function paintLiveInspectorFrame(canvas, frame, camera, opts) {
   const colorMode = (flags >>> 9) & 3;
   const viewMode = (flags >>> 11) & 3;
   const showBodies = (flags & (1 << 13)) === 0;
+  const showContacts = (flags & 4) !== 0;
   const showVel = (flags & 8) !== 0;
   const showCom = (flags & 128) !== 0;
   const focal = Math.min(w, h) * 1.15;
@@ -393,6 +841,88 @@ export function paintLiveInspectorFrame(canvas, frame, camera, opts) {
         ctx.fillStyle = '#ff5555';
         ctx.fillRect(p0[0] - 2.5, p0[1] - 2.5, 5, 5);
       }
+    }
+  }
+
+  // Mounted static chunks bounds overlay
+  if (Array.isArray(frame.chunks) && frame.chunks.length > 0) {
+    ctx.strokeStyle = 'rgba(72, 219, 251, 0.55)';
+    ctx.lineWidth = 1;
+    for (const chunk of frame.chunks) {
+      const [minX, minY, minZ] = chunk.min;
+      const [maxX, maxY, maxZ] = chunk.max;
+      if (is2d) {
+        const c0 = project(minX, minY, 0);
+        const c1 = project(maxX, minY, 0);
+        const c2 = project(maxX, maxY, 0);
+        const c3 = project(minX, maxY, 0);
+        if (c0 && c1 && c2 && c3) {
+          ctx.beginPath();
+          ctx.moveTo(c0[0], c0[1]);
+          ctx.lineTo(c1[0], c1[1]);
+          ctx.lineTo(c2[0], c2[1]);
+          ctx.lineTo(c3[0], c3[1]);
+          ctx.closePath();
+          ctx.stroke();
+        }
+      } else {
+        const corners = [
+          project(minX, minY, minZ), project(maxX, minY, minZ),
+          project(maxX, maxY, minZ), project(minX, maxY, minZ),
+          project(minX, minY, maxZ), project(maxX, minY, maxZ),
+          project(maxX, maxY, maxZ), project(minX, maxY, maxZ),
+        ];
+        for (const [u, v] of BOX_EDGES) {
+          if (corners[u] && corners[v]) {
+            ctx.beginPath();
+            ctx.moveTo(corners[u][0], corners[u][1]);
+            ctx.lineTo(corners[v][0], corners[v][1]);
+            ctx.stroke();
+          }
+        }
+      }
+    }
+  }
+
+  // Contact witnesses & normal impulse arrows
+  if (showContacts && Array.isArray(frame.contacts) && frame.contacts.length > 0) {
+    ctx.lineWidth = 1.4;
+    for (const contact of frame.contacts) {
+      const [px, py, pz] = contact.point;
+      const [nx, ny, nz] = contact.normal;
+      const p0 = project(px, py, pz);
+      if (!p0) continue;
+      ctx.fillStyle = '#ff6b9d';
+      ctx.fillRect(p0[0] - 2, p0[1] - 2, 4, 4);
+      const scale = Math.min(1.2, 0.25 + Math.max(0, contact.normal_impulse) * 0.05);
+      const p1 = project(px + nx * scale, py + ny * scale, pz + nz * scale);
+      if (p1) {
+        ctx.strokeStyle = '#ff9ff3';
+        ctx.beginPath();
+        ctx.moveTo(p0[0], p0[1]);
+        ctx.lineTo(p1[0], p1[1]);
+        ctx.stroke();
+      }
+    }
+  }
+
+  // Host or fracture debug line segments
+  if (Array.isArray(frame.lines) && frame.lines.length > 0) {
+    ctx.lineWidth = 1.5;
+    for (const seg of frame.lines) {
+      const p0 = project(seg.a[0], seg.a[1], seg.a[2]);
+      const p1 = project(seg.b[0], seg.b[1], seg.b[2]);
+      if (!p0 || !p1) continue;
+      const rgba = seg.color >>> 0;
+      const r = (rgba >>> 24) & 0xff;
+      const g = (rgba >>> 16) & 0xff;
+      const b = (rgba >>> 8) & 0xff;
+      const a = ((rgba & 0xff) / 255).toFixed(3);
+      ctx.strokeStyle = `rgba(${r},${g},${b},${a})`;
+      ctx.beginPath();
+      ctx.moveTo(p0[0], p0[1]);
+      ctx.lineTo(p1[0], p1[1]);
+      ctx.stroke();
     }
   }
 }

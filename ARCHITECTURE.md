@@ -150,7 +150,7 @@ Auxiliary excluded workspaces live outside the root `Cargo.lock`:
      with optional `BXLZ` compression. The `website/wasm-demo` browser Replayer delegates replay
      and divergence detection directly to the facade.
    - `live_inspector/` splits capture, wire and WebSocket transport. The two-way protocol sends
-     `BARYXLI2` binary keyframes and incremental frames to the client. Typed commands carry
+     `BARYXLI1` binary keyframes and incremental frames to the client. Typed commands carry
      pause, resume, step, scrub, selection and drag requests back to the host.
 
 ## 4. Verification

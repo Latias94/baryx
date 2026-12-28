@@ -481,6 +481,9 @@ impl<'a> ReplayerStorage<'a> {
             return Err(PhysicsError::BinaryMalformed);
         }
         let frame_count = decoded.archive.frames.len();
+        if decoded.header.frame_count as usize != frame_count {
+            return Err(PhysicsError::BinaryMalformed);
+        }
         if frame_count > limits.max_frames {
             return Err(PhysicsError::BinaryLimitExceeded {
                 kind: BinaryLimitKind::Frames,

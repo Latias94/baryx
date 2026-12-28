@@ -139,6 +139,7 @@ struct ClientConn<S = TcpStream> {
     fragment_opcode: Option<u8>,
     message: Vec<u8>,
     commands: Commands,
+    policy_violated: bool,
 }
 
 impl<S: Read + Write> ClientConn<S> {
@@ -155,6 +156,7 @@ impl<S: Read + Write> ClientConn<S> {
             fragment_opcode: None,
             message: Vec::new(),
             commands: Commands::new(),
+            policy_violated: false,
         }
     }
 
@@ -465,6 +467,8 @@ impl<S: Read + Write> ClientConn<S> {
                         self.message.clear();
                         if let Ok(cmd) = command {
                             if self.commands.len() >= MAX_COMMANDS {
+                                self.policy_violated = true;
+                                self.commands.clear();
                                 return self.close_with_code(1008);
                             }
                             let seq = *next_seq;
@@ -570,13 +574,36 @@ impl LiveInspectorServer {
         })
     }
 
-    fn retain_orphaned(orphaned: &mut Commands, mut drained: Commands) {
-        for item in drained.drain(..) {
-            if orphaned.len() >= MAX_COMMANDS {
-                orphaned.pop_front();
-            }
-            orphaned.push_back(item);
+    fn retain_orphaned(orphaned: &mut Commands, removed: ClientConn) {
+        if removed.policy_violated || removed.commands.is_empty() {
+            return;
         }
+        let mut merged = Commands::with_capacity(
+            (orphaned.len() + removed.commands.len()).min(MAX_COMMANDS + 1),
+        );
+        let mut left = core::mem::take(orphaned).into_iter().peekable();
+        let mut right = removed.commands.into_iter().peekable();
+        loop {
+            let next = match (left.peek(), right.peek()) {
+                (Some(&(ls, _)), Some(&(rs, _))) => {
+                    if ls <= rs {
+                        left.next()
+                    } else {
+                        right.next()
+                    }
+                }
+                (Some(_), None) => left.next(),
+                (None, Some(_)) => right.next(),
+                (None, None) => break,
+            };
+            if let Some(item) = next {
+                if merged.len() >= MAX_COMMANDS {
+                    merged.pop_front();
+                }
+                merged.push_back(item);
+            }
+        }
+        *orphaned = merged;
     }
 
     /// Caps the maximum simultaneous client connections accepted by this server (default `16`).
@@ -639,7 +666,7 @@ impl LiveInspectorServer {
                 idx += 1;
             } else {
                 let removed = self.clients.swap_remove(idx);
-                Self::retain_orphaned(&mut self.orphaned_commands, removed.commands);
+                Self::retain_orphaned(&mut self.orphaned_commands, removed);
             }
         }
 
@@ -674,7 +701,7 @@ impl LiveInspectorServer {
                     i += 1;
                 } else {
                     let removed = self.clients.swap_remove(i);
-                    Self::retain_orphaned(&mut self.orphaned_commands, removed.commands);
+                    Self::retain_orphaned(&mut self.orphaned_commands, removed);
                 }
             }
         }
@@ -714,8 +741,9 @@ impl LiveInspectorServer {
 
     /// Pop the oldest command collected by `accept_pending` or a broadcast.
     /// Invalid commands are ignored. Each client has an isolated 256-entry FIFO;
-    /// overflowing a client's quota closes only that client with `1008` without
-    /// affecting other connected clients. Previously queued commands are retained.
+    /// overflowing a client's quota closes only that client with `1008` and drops
+    /// its unpolled flood without evicting other clients' commands. Commands from
+    /// cleanly disconnected clients remain ordered by global receive sequence.
     pub fn poll_command(&mut self) -> Option<LiveInspectorCommand> {
         let mut best: Option<(u64, Option<usize>)> =
             self.orphaned_commands.front().map(|&(seq, _)| (seq, None));
@@ -769,7 +797,7 @@ impl LiveInspectorServer {
                 idx += 1;
             } else {
                 let removed = self.clients.swap_remove(idx);
-                Self::retain_orphaned(&mut self.orphaned_commands, removed.commands);
+                Self::retain_orphaned(&mut self.orphaned_commands, removed);
             }
         }
         delivered
@@ -1094,7 +1122,8 @@ mod tests {
             c.read_buf.extend(masked(0x82, &[0]));
         }
         assert!(c.process_incoming_frames(&mut seq));
-        assert_eq!(c.commands.len(), MAX_COMMANDS);
+        assert!(c.policy_violated);
+        assert!(c.commands.is_empty());
         assert_eq!(c.stream.get_ref(), &[0x88, 2, 3, 240]);
         let mut c = memory_client();
         c.fragment_opcode = Some(1);
@@ -1169,13 +1198,83 @@ mod tests {
 
         let mut drained = Vec::new();
         server.drain_commands(&mut drained);
-        assert!(drained.contains(&LiveInspectorCommand::Resume));
-        assert_eq!(
-            drained
+        assert_eq!(drained, [LiveInspectorCommand::Resume]);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn out_of_order_disconnect_preserves_fifo_and_flood_does_not_evict_honest_orphans() {
+        let mut server = LiveInspectorServer::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let req = format!(
+            "GET / HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        let mut client_a = connect_nonblocking(addr);
+        write_all_polling(&mut server, &mut client_a, req.as_bytes());
+        poll_until(&mut server, "client_a open", |s| s.client_count() == 1);
+
+        let mut client_b = connect_nonblocking(addr);
+        write_all_polling(&mut server, &mut client_b, req.as_bytes());
+        poll_until(&mut server, "client_b open", |s| s.client_count() == 2);
+
+        let mut flooder = connect_nonblocking(addr);
+        write_all_polling(&mut server, &mut flooder, req.as_bytes());
+        poll_until(&mut server, "flooder open", |s| s.client_count() == 3);
+
+        // Client A sends seq 0 (Step 1), then Client B sends seq 1 (Step 2).
+        let mut step1 = Vec::new();
+        LiveInspectorCommand::Step { count: 1 }
+            .write_binary(&mut step1)
+            .unwrap();
+        write_all_polling(&mut server, &mut client_a, &masked(0x82, &step1));
+        poll_until(&mut server, "client_a queued", |s| {
+            s.clients
                 .iter()
-                .filter(|&&c| c == LiveInspectorCommand::Pause)
-                .count(),
-            MAX_COMMANDS
+                .any(|c| c.commands.iter().any(|&(seq, _)| seq == 0))
+        });
+
+        let mut step2 = Vec::new();
+        LiveInspectorCommand::Step { count: 2 }
+            .write_binary(&mut step2)
+            .unwrap();
+        write_all_polling(&mut server, &mut client_b, &masked(0x82, &step2));
+        poll_until(&mut server, "client_b queued", |s| {
+            s.clients
+                .iter()
+                .any(|c| c.commands.iter().any(|&(seq, _)| seq == 1))
+        });
+
+        // Client B disconnects BEFORE Client A, then Client A disconnects.
+        drop(client_b);
+        poll_until(&mut server, "client_b disconnected", |s| {
+            s.client_count() == 2
+        });
+        drop(client_a);
+        poll_until(&mut server, "client_a disconnected", |s| {
+            s.client_count() == 1
+        });
+
+        // Flooder overflows its 256-entry quota and is closed with 1008.
+        let mut flood = Vec::new();
+        for _ in 0..=MAX_COMMANDS {
+            flood.extend(masked(0x82, &[0]));
+        }
+        write_all_polling(&mut server, &mut flooder, &flood);
+        poll_until(&mut server, "flooder evicted", |s| s.client_count() == 0);
+
+        let mut drained = Vec::new();
+        server.drain_commands(&mut drained);
+        assert_eq!(
+            drained,
+            [
+                LiveInspectorCommand::Step { count: 1 },
+                LiveInspectorCommand::Step { count: 2 },
+            ]
         );
     }
 }

@@ -540,6 +540,9 @@ pub(super) fn read_joint_desc_2d(r: &mut BinaryReader<'_>) -> Result<JointDesc2d
             1 => Some(LimitSpring2d::new(r.finite_f32()?, r.finite_f32()?)),
             _ => return Err(PhysicsError::BinaryMalformed),
         };
+        if break_impulse.is_none() && limit_spring.is_none() {
+            return Err(PhysicsError::BinaryMalformed);
+        }
         (break_impulse, limit_spring)
     } else {
         (None, None)
