@@ -328,7 +328,6 @@ impl<const W: usize> StateIo<W> for DummyIo {
     }
 }
 pub(super) trait ContactMass<S: Simd>: Copy {
-    fn zero(s: S) -> Self;
     fn scaled(self, mass: X<S>, inertia: X<S>) -> Self;
     fn read<const W: usize>(s: S, r: &Mass<W>) -> Self;
     fn had(self, p: V<S>) -> V<S>;
@@ -345,14 +344,6 @@ pub(super) struct FullMass<S: Simd> {
     pub(super) inertia: M<S>,
 }
 impl<S: Simd> ContactMass<S> for FullMass<S> {
-    fn zero(s: S) -> Self {
-        let z = X::splat(s, 0.);
-        let v = V(z, z, z);
-        Self {
-            mass: v,
-            inertia: M(v, v, v),
-        }
-    }
     fn scaled(self, mass: X<S>, inertia: X<S>) -> Self {
         Self {
             mass: self.mass * mass,
@@ -428,10 +419,6 @@ pub(super) struct IsoMass<S: Simd> {
     pub(super) inv_i: X<S>,
 }
 impl<S: Simd> ContactMass<S> for IsoMass<S> {
-    fn zero(s: S) -> Self {
-        let z = X::splat(s, 0.);
-        Self { inv_m: z, inv_i: z }
-    }
     fn scaled(self, mass: X<S>, inertia: X<S>) -> Self {
         Self {
             inv_m: self.inv_m * mass,
@@ -625,11 +612,6 @@ impl<S: Simd, C: ContactMass<S>> ContactBody<S, C> {
     }
 }
 pub(super) trait SideA<S: Simd, C: ContactMass<S>> {
-    const STATIC_B: bool = false;
-    #[inline(always)]
-    fn rotate_b(b: &ContactBody<S, C>, n: V<S>) -> V<S> {
-        if Self::STATIC_B { n } else { b.rotate(n, true) }
-    }
     fn set_mass(&mut self, mass: C);
     fn gather<const W: usize, IO: StateIo<W>>(s: S, r: &Mass<W>, io: &IO, pose: bool) -> Self;
     fn scatter<const W: usize, IO: StateIo<W>>(
@@ -807,11 +789,8 @@ impl<S: Simd, C: ContactMass<S>> SideA<S, C> for StaticSideA {
         (delta.gt(z), delta)
     }
 }
-pub(super) struct DynSideA<S: Simd, C: ContactMass<S>, const FIXED_B: bool = false>(
-    pub(super) ContactBody<S, C>,
-);
-impl<S: Simd, C: ContactMass<S>, const FIXED_B: bool> SideA<S, C> for DynSideA<S, C, FIXED_B> {
-    const STATIC_B: bool = FIXED_B;
+pub(super) struct DynSideA<S: Simd, C: ContactMass<S>>(pub(super) ContactBody<S, C>);
+impl<S: Simd, C: ContactMass<S>> SideA<S, C> for DynSideA<S, C> {
     fn set_mass(&mut self, mass: C) {
         self.0.m = mass;
     }
@@ -842,11 +821,7 @@ impl<S: Simd, C: ContactMass<S>, const FIXED_B: bool> SideA<S, C> for DynSideA<S
     }
     #[inline(always)]
     fn rel_vel(&self, b: &ContactBody<S, C>, ra: V<S>, rb: V<S>) -> V<S> {
-        if FIXED_B {
-            b.v - self.0.vel(ra)
-        } else {
-            b.vel(rb) - self.0.vel(ra)
-        }
+        b.vel(rb) - self.0.vel(ra)
     }
     #[inline(always)]
     fn rel_w(&self, b_w: V<S>) -> V<S> {
@@ -854,18 +829,11 @@ impl<S: Simd, C: ContactMass<S>, const FIXED_B: bool> SideA<S, C> for DynSideA<S
     }
     #[inline(always)]
     fn normal_inv_mass(&self, b: &ContactBody<S, C>, n: V<S>) -> X<S> {
-        if FIXED_B {
-            self.0.m.single_normal_inv_mass(n)
-        } else {
-            self.0.m.normal_inv_mass(b.m, n)
-        }
+        self.0.m.normal_inv_mass(b.m, n)
     }
     #[inline(always)]
     fn point_normal_inv_mass(&self, b: &ContactBody<S, C>, n: V<S>, ra: V<S>, rb: V<S>) -> X<S> {
         let ran = ra.cross(n);
-        if FIXED_B {
-            return self.0.m.single_normal_inv_mass(n) + ran.dot(self.0.m.mul_i(ran));
-        }
         let rbn = rb.cross(n);
         self.0.m.normal_inv_mass(b.m, n) + ran.dot(self.0.m.mul_i(ran)) + rbn.dot(b.m.mul_i(rbn))
     }
@@ -893,13 +861,9 @@ impl<S: Simd, C: ContactMass<S>, const FIXED_B: bool> SideA<S, C> for DynSideA<S
     #[inline(always)]
     fn impulse_pair(&mut self, b: &mut ContactBody<S, C>, ra: V<S>, rb: V<S>, p: V<S>) {
         self.0.v = self.0.v - self.0.m.had(p);
-        if !FIXED_B {
-            b.v = b.v + b.m.had(p);
-        }
+        b.v = b.v + b.m.had(p);
         self.0.w = self.0.w - self.0.m.mul_i(ra.cross(p));
-        if !FIXED_B {
-            b.w = b.w + b.m.mul_i(rb.cross(p));
-        }
+        b.w = b.w + b.m.mul_i(rb.cross(p));
     }
     #[inline(always)]
     fn impulse_pair_masked(
@@ -911,13 +875,9 @@ impl<S: Simd, C: ContactMass<S>, const FIXED_B: bool> SideA<S, C> for DynSideA<S
         mask: S::Mask,
     ) {
         self.0.v = (self.0.v - self.0.m.had(p)).when(mask, self.0.v);
-        if !FIXED_B {
-            b.v = (b.v + b.m.had(p)).when(mask, b.v);
-        }
+        b.v = (b.v + b.m.had(p)).when(mask, b.v);
         self.0.w = (self.0.w - self.0.m.mul_i(ra.cross(p))).when(mask, self.0.w);
-        if !FIXED_B {
-            b.w = (b.w + b.m.mul_i(rb.cross(p))).when(mask, b.w);
-        }
+        b.w = (b.w + b.m.mul_i(rb.cross(p))).when(mask, b.w);
     }
     #[inline(always)]
     fn impulse_block(
@@ -929,27 +889,19 @@ impl<S: Simd, C: ContactMass<S>, const FIXED_B: bool> SideA<S, C> for DynSideA<S
         n: V<S>,
     ) {
         self.0.v = self.0.v - self.0.m.had(force);
-        if !FIXED_B {
-            b.v = b.v + b.m.had(force);
-        }
+        b.v = b.v + b.m.had(force);
         self.0.w = self.0.w - self.0.m.mul_i(ma.cross(n));
-        if !FIXED_B {
-            b.w = b.w + b.m.mul_i(mb.cross(n));
-        }
+        b.w = b.w + b.m.mul_i(mb.cross(n));
     }
     #[inline(always)]
     fn impulse_torque(&mut self, b: &mut ContactBody<S, C>, torque: V<S>) {
         self.0.w = self.0.w - self.0.m.mul_i(torque);
-        if !FIXED_B {
-            b.w = b.w + b.m.mul_i(torque);
-        }
+        b.w = b.w + b.m.mul_i(torque);
     }
     #[inline(always)]
     fn impulse_torque_masked(&mut self, b: &mut ContactBody<S, C>, torque: V<S>, mask: S::Mask) {
         self.0.w = (self.0.w - self.0.m.mul_i(torque)).when(mask, self.0.w);
-        if !FIXED_B {
-            b.w = (b.w + b.m.mul_i(torque)).when(mask, b.w);
-        }
+        b.w = (b.w + b.m.mul_i(torque)).when(mask, b.w);
     }
     #[inline(always)]
     fn finish_impulse(
@@ -966,13 +918,9 @@ impl<S: Simd, C: ContactMass<S>, const FIXED_B: bool> SideA<S, C> for DynSideA<S
         let z = X::splat(s, 0.);
         let one = X::splat(s, 1.);
         let wa = self.0.m.mul_i(ta);
-        let wb = if FIXED_B { V(z, z, z) } else { b.m.mul_i(tb) };
+        let wb = b.m.mul_i(tb);
         let ns = n * sum;
-        let k = if FIXED_B {
-            sum * n.dot(self.0.m.had(ns)) + ta.dot(wa)
-        } else {
-            sum * (n.dot(self.0.m.had(ns)) + n.dot(b.m.had(ns))) + ta.dot(wa) + tb.dot(wb)
-        };
+        let k = sum * (n.dot(self.0.m.had(ns)) + n.dot(b.m.had(ns))) + ta.dot(wa) + tb.dot(wb);
         let linear = sum * n.dot(b.v - self.0.v) + tb.dot(b.w) - ta.dot(self.0.w) - k;
         let q = e * e * k;
         let alpha = (X::splat(s, -2.) * (e * linear) / q.when(q.gt(z), one)).min(one);
@@ -981,13 +929,9 @@ impl<S: Simd, C: ContactMass<S>, const FIXED_B: bool> SideA<S, C> for DynSideA<S
             .when(s.mask_and(q.gt(z), incoming_gt), z);
         let p = n * (delta * sum);
         self.0.v = self.0.v - self.0.m.had(p);
-        if !FIXED_B {
-            b.v = b.v + b.m.had(p);
-        }
+        b.v = b.v + b.m.had(p);
         self.0.w = self.0.w - wa * delta;
-        if !FIXED_B {
-            b.w = b.w + wb * delta;
-        }
+        b.w = b.w + wb * delta;
         (delta.gt(z), delta)
     }
 }

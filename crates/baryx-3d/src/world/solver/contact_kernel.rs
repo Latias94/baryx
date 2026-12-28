@@ -318,529 +318,20 @@ pub(super) fn plane_retract<S: Simd>(
 ) -> (V<S>, X<S>) {
     plane_clamp(u, v, u.dot(old), v.dot(old), cap, need_rem)
 }
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
+/// Builds the relative normal-gap projector for a contact patch at the current substep pose.
+#[inline(always)]
+pub(super) fn build_gap<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
     s: S,
-    c: &mut Patch<W>,
-    a: &mut A,
-    b: &mut ContactBody<S, C>,
-    pass: Pass,
-    step: u32,
-    iter: u32,
-    h: X<S>,
-    cfg: SolverConfig,
-    active: &[bool; W],
-    all_active: bool,
+    c: &Patch<W>,
+    a: &A,
+    b: &ContactBody<S, C>,
+    n: V<S>,
     pose: bool,
-) {
+) -> Gap<S> {
     let z = X::splat(s, 0.);
     let one = X::splat(s, 1.);
-    let four = X::splat(s, 4.);
-    let zero = V(z, z, z);
-    let n = c.normal.read(s);
-    let ra = c.center_ra.read(s);
-    let rb = c.center_rb.read(s);
-
-    let count = c.max_points;
-
-    let mut lambda = c.points.each_ref().map(
-        #[inline(always)]
-        |p| p.lambda.read(s),
-    );
-    if pass == Pass::Warm && !(c.any_measure && step > 0) && !c.has_rolling {
-        let mut empty = c.tangent_u.read(s).eq(z);
-        empty = s.mask_and(empty, c.tangent_v.read(s).eq(z));
-        empty = s.mask_and(empty, c.spin.read(s).eq(z));
-        for l in &lambda[..count] {
-            empty = s.mask_and(empty, l.eq(z));
-        }
-        if !s.any_true(s.mask_not(empty)) {
-            return;
-        }
-    }
-    if pass == Pass::Propagate {
-        if !c.has_restitution {
-            return;
-        }
-        if iter == 0
-            && let Some(cold_mut) = c.cold.as_deref_mut()
-        {
-            for (i, &is_active) in active.iter().enumerate() {
-                if is_active {
-                    cold_mut.propagate_lambda.0[i] = 0.0;
-                    cold_mut.propagate_twist_load.0[i] = 0.0;
-                }
-            }
-        }
-        let Some(cold) = c.cold.as_deref() else {
-            return;
-        };
-        let (da, db, translation) = if pose {
-            (a.rotate_inv(n), A::rotate_b(b, n), n.dot(a.sub_p(b.p)))
-        } else {
-            (n, n, z)
-        };
-        let mut base = c.base.read(s);
-        if pose && c.has_skin_radius {
-            base = base
-                + cold.rad_b.read(s) * (db.dot(n) - one)
-                + cold.rad_a.read(s) * (da.dot(n) - one);
-        }
-        let gap = Gap {
-            translation,
-            da,
-            db,
-            base,
-        };
-        let thresh = X::splat(s, cfg.restitution_threshold);
-        let e_col = cold.restitution.read(s);
-        let has_e = e_col.gt(z);
-        let mut sum_ra = zero;
-        let mut sum_rb = zero;
-        let mut sum_vn = z;
-        let mut sum_arm = z;
-        let mut hit_count = z;
-        let mut max_speed = z;
-        let mut any_hit = z.gt(one);
-        let mut hit_points = [z.gt(one); 4];
-        for (k, hit_point) in hit_points.iter_mut().enumerate().take(count) {
-            let live = c.count.read(s).gt(X::splat(s, k as f32));
-            let (x, y) = c.points[k].arms(s);
-            let vn = n.dot(a.rel_vel(b, x, y));
-            let g = gap.at(x, y);
-            // Only pre-force approach and impulses propagated by other rows bounce.
-            let impact = -vn + cold.force_delta[k].read(s).min(z);
-            let closing = s.mask_and(
-                live,
-                s.mask_and(
-                    has_e,
-                    s.mask_and(impact.gt(thresh), s.mask_not((g + vn * h).gt(z))),
-                ),
-            );
-            *hit_point = closing;
-            any_hit = s.mask_or(any_hit, closing);
-            let w = one.when(closing, z);
-            sum_ra = sum_ra + x * w;
-            sum_rb = sum_rb + y * w;
-            sum_vn = sum_vn + (-vn + e_col * impact).when(closing, z);
-            sum_arm = sum_arm + c.points[k].arm.read(s).when(closing, z);
-            hit_count = hit_count + w;
-            max_speed = max_speed.max(impact.when(closing, z));
-        }
-        if !s.any_true(any_hit) {
-            return;
-        }
-        let inv_n = one / hit_count.when(any_hit, one);
-        let avg_ra = sum_ra * inv_n;
-        let avg_rb = sum_rb * inv_n;
-        let avg_speed = sum_vn * inv_n;
-        let avg_arm = sum_arm * inv_n;
-        let k_eff = a.point_normal_inv_mass(b, n, avg_ra, avg_rb);
-        let valid = s.mask_and(any_hit, k_eff.gt(z));
-        if !s.any_true(valid) {
-            return;
-        }
-        let dp = (avg_speed / k_eff.when(valid, one)).when(valid, z).flush();
-        a.impulse_pair_masked(b, avg_ra, avg_rb, n * dp, valid);
-        let shares = hit_points.map(|hit| (dp * inv_n).when(hit, z).lanes::<W>());
-        let dp_l = dp.lanes::<W>();
-        let arm_l = avg_arm.lanes::<W>();
-        let spd_l = max_speed.lanes::<W>();
-        let valid_l = one.when(valid, z).lanes::<W>();
-        let Some(cold_mut) = c.cold.as_deref_mut() else {
-            return;
-        };
-        for i in 0..W {
-            if !active[i] || valid_l[i] == 0.0 {
-                continue;
-            }
-            let total_prop = flush_subnormal_f32(cold_mut.propagate_lambda.0[i] + dp_l[i]);
-            cold_mut.bounced[i] = true;
-            cold_mut.propagate_lambda.0[i] = total_prop;
-            cold_mut.propagate_twist_load.0[i] =
-                flush_subnormal_f32(cold_mut.propagate_twist_load.0[i] + dp_l[i] * arm_l[i]);
-            c.substep_peak.0[i] = max_f32(c.substep_peak.0[i], total_prop);
-            if c.any_measure {
-                cold_mut.approach.0[i] = max_f32(cold_mut.approach.0[i], spd_l[i]);
-            }
-            for (k, share) in shares.iter().enumerate().take(count) {
-                c.points[k].extra_load.0[i] += share[i];
-                cold_mut.incoming[k].0[i] = 0.0;
-                c.points[k].lambda.0[i] = 0.0;
-            }
-            c.tangent_u.0[i] = 0.0;
-            c.tangent_v.0[i] = 0.0;
-            c.spin.0[i] = 0.0;
-            if c.has_rolling {
-                cold_mut.roll.set(i, Vec3::ZERO);
-            }
-        }
-        return;
-    }
-    if pass == Pass::Finish {
-        if iter == 0 {
-            if cfg.enable_restitution_propagation || !c.has_restitution {
-                return;
-            }
-            let Some(cold) = c.cold.as_deref() else {
-                return;
-            };
-            let thresh = X::splat(s, cfg.restitution_threshold);
-            let mut sum = z;
-            let (mut ta, mut tb) = (zero, zero);
-            let mut any_eligible = z.gt(one);
-            for (k, &l) in lambda.iter().enumerate().take(count) {
-                let eligible = cold.incoming[k].read(s).gt(thresh);
-                let lk = l.when(eligible, z);
-                let (x, y) = c.points[k].arms(s);
-                sum = sum + lk;
-                ta = ta + x.cross(n) * lk;
-                tb = tb + y.cross(n) * lk;
-                any_eligible = s.mask_or(any_eligible, s.mask_and(eligible, lk.gt(z)));
-            }
-            if !s.any_true(any_eligible) {
-                return;
-            }
-            let e = one + cold.restitution.read(s);
-            let (bounced, delta) = a.finish_impulse(b, n, sum, ta, tb, e, any_eligible);
-            if s.any_true(bounced) {
-                let bounced_l = one.when(bounced, z).lanes::<W>();
-                let multipliers = (one + delta).lanes::<W>();
-                let loads = (sum + sum * delta).lanes::<W>();
-                let Some(cold) = c.cold.as_deref_mut() else {
-                    return;
-                };
-                for i in 0..W {
-                    if !active[i] || bounced_l[i] == 0.0 {
-                        continue;
-                    }
-                    cold.bounced[i] = true;
-                    c.substep_peak.0[i] = max_f32(c.substep_peak.0[i], loads[i]);
-                    let mut remaining_load = 0.0;
-                    for k in 0..count {
-                        if cold.incoming[k].0[i] > cfg.restitution_threshold {
-                            cold.incoming[k].0[i] = 0.0;
-                            c.points[k].extra_load.0[i] += c.points[k].lambda.0[i] * multipliers[i];
-                            c.points[k].lambda.0[i] = 0.0;
-                        } else {
-                            remaining_load += c.points[k].lambda.0[i];
-                        }
-                    }
-                    if remaining_load <= 0.0 {
-                        c.tangent_u.0[i] = 0.0;
-                        c.tangent_v.0[i] = 0.0;
-                        c.spin.0[i] = 0.0;
-                        if c.has_rolling {
-                            cold.roll.set(i, Vec3::ZERO);
-                        }
-                    }
-                }
-            }
-            return;
-        }
-        // Pass 1 (iter == 1): pure inelastic non-penetration propagation so resting
-        // lower contacts pushed down by an upper rebound never end the substep with v_n < 0.
-        let mut projected = [z; 4];
-        let (da, db, translation) = if pose {
-            (a.rotate_inv(n), A::rotate_b(b, n), n.dot(a.sub_p(b.p)))
-        } else {
-            (n, n, z)
-        };
-        let mut base = c.base.read(s);
-        if pose
-            && c.has_skin_radius
-            && let Some(cold) = c.cold.as_deref()
-        {
-            base = base
-                + cold.rad_b.read(s) * (db.dot(n) - one)
-                + cold.rad_a.read(s) * (da.dot(n) - one);
-        }
-        let gap = Gap {
-            translation,
-            da,
-            db,
-            base,
-        };
-        // A symmetric four-point support must not acquire a torque from
-        // the order of its corners in this final projection.
-        let mut balanced = z.gt(one);
-        if c.has_balanced
-            && let Some(cold) = c.cold.as_deref()
-        {
-            let speed = n.dot(a.rel_vel(b, ra, rb));
-            balanced = cold.balanced.read(s).gt(z);
-            for pt in &c.points {
-                let (x, y) = pt.arms(s);
-                balanced = s.mask_and(
-                    balanced,
-                    s.mask_and(
-                        n.dot(a.rel_vel(b, x, y)).eq(speed),
-                        s.mask_not(gap.at(x, y).gt(z)),
-                    ),
-                );
-            }
-            let k = a.normal_inv_mass(b, n);
-            let hit = s.mask_and(balanced, s.mask_and(z.gt(speed), k.gt(z)));
-            if s.any_true(hit) {
-                let dp = (-speed / k.when(hit, one)).when(hit, z);
-                a.impulse_pair_masked(b, ra, rb, n * dp, hit);
-                let share = dp / c.count.read(s).max(one);
-                for (k, load) in projected.iter_mut().take(count).enumerate() {
-                    *load = share.when(c.count.read(s).gt(X::splat(s, k as f32)), z);
-                }
-            }
-        }
-        let all_balanced =
-            c.has_balanced && !s.any_true(s.mask_and(c.count.read(s).gt(z), s.mask_not(balanced)));
-        if !all_balanced {
-            let paired = if c.has_paired {
-                c.paired.read(s).gt(z)
-            } else {
-                z.gt(one)
-            };
-            if c.has_paired {
-                let block = s.mask_and(paired, s.mask_not(balanced));
-                if s.any_true(block) {
-                    for k in [0, 2] {
-                        let (x0, y0) = c.points[k].arms(s);
-                        let (x1, y1) = c.points[k + 1].arms(s);
-                        let d0 = gap.at(x0, y0);
-                        let d1 = gap.at(x1, y1);
-                        let v0 = n.dot(a.rel_vel(b, x0, y0));
-                        let v1 = n.dot(a.rel_vel(b, x1, y1));
-                        let diag0 = c.points[k].mass.read(s);
-                        let diag1 = c.points[k + 1].mass.read(s);
-                        let act0 = s.mask_and(block, s.mask_and(s.mask_not(d0.gt(z)), diag0.gt(z)));
-                        let act1 = s.mask_and(block, s.mask_and(s.mask_not(d1.gt(z)), diag1.gt(z)));
-                        let hit = s.mask_or(s.mask_and(act0, z.gt(v0)), s.mask_and(act1, z.gt(v1)));
-                        if s.any_true(hit) {
-                            let cross = c.coupling[k / 2].read(s).when(s.mask_and(act0, act1), z);
-                            let [l0, l1] = normal_block(
-                                s,
-                                diag0.when(act0, z),
-                                cross,
-                                diag1.when(act1, z),
-                                (-v0).when(act0, z),
-                                (-v1).when(act1, z),
-                            );
-                            let u = l0.when(block, z);
-                            let v = l1.when(block, z);
-                            a.impulse_block(b, n * (u + v), x0 * u + x1 * v, y0 * u + y1 * v, n);
-                            projected[k] = projected[k] + u;
-                            projected[k + 1] = projected[k + 1] + v;
-                        }
-                    }
-                }
-            }
-            let point_mask = if c.has_paired {
-                s.mask_and(
-                    c.count.read(s).gt(z),
-                    s.mask_and(s.mask_not(paired), s.mask_not(balanced)),
-                )
-            } else {
-                s.mask_and(c.count.read(s).gt(z), s.mask_not(balanced))
-            };
-            if !c.has_paired || s.any_true(point_mask) {
-                for (k, projection) in projected.iter_mut().enumerate().take(count) {
-                    let (x, y) = c.points[k].arms(s);
-                    let d = gap.at(x, y);
-                    let v_rel = n.dot(a.rel_vel(b, x, y));
-                    let live = s.mask_and(point_mask, c.count.read(s).gt(X::splat(s, k as f32)));
-                    let m = c.points[k].mass.read(s);
-                    let hit = s.mask_and(
-                        live,
-                        s.mask_and(s.mask_not(d.gt(z)), s.mask_and(z.gt(v_rel), m.gt(z))),
-                    );
-                    if s.any_true(hit) {
-                        let dp = (-(m * v_rel)).max(z).when(hit, z).flush();
-                        a.impulse_pair_masked(b, x, y, n * dp, hit);
-                        *projection = *projection + dp;
-                    }
-                }
-            }
-        }
-        if projected.iter().any(|p| s.any_true(p.gt(z))) {
-            // A multi-point patch may still have separated witnesses even
-            // when one corner projects. Use the same eligibility as Relax.
-            let mut eligible = [[true; W]; 4];
-            if count > 1 {
-                for (k, point) in c.points.iter().enumerate().take(count) {
-                    let (x, y) = point.arms(s);
-                    eligible[k] = z
-                        .when(gap.separated(x, y, lambda[k]), one)
-                        .lanes::<W>()
-                        .map(|value| value > 0.);
-                }
-            }
-            let projected = projected.map(|p| p.lanes::<W>());
-            for (i, &enabled) in active.iter().enumerate() {
-                // Another lane's projection cannot turn speculative warm impulses into a hit.
-                if !enabled || !projected[..count].iter().any(|p| p[i] > 0.) {
-                    continue;
-                }
-                let mut load = 0.;
-                for (k, point) in c.points.iter_mut().enumerate().take(count) {
-                    point.extra_load.0[i] += projected[k][i];
-                    if eligible[k][i] {
-                        load += point.lambda.0[i] + point.extra_load.0[i];
-                    }
-                }
-                c.substep_peak.0[i] = max_f32(c.substep_peak.0[i], load);
-            }
-        }
-        // Finish(1) runs exactly once per active substep. Keep the final lambda
-        // for warm starting, and report the sum of completed substeps separately.
-        for (i, &live) in active.iter().enumerate() {
-            if live {
-                c.peak.0[i] += ::core::mem::take(&mut c.substep_peak.0[i]);
-                for p in &mut c.points[..count] {
-                    p.reported.0[i] += p.lambda.0[i] + ::core::mem::take(&mut p.extra_load.0[i]);
-                }
-            }
-        }
-        // Clear propagated-bounce-only friction warm cache after Relax so velocities retain the
-        // bounce friction impulse while the next substep/tick never warm-starts stale separation drag.
-        if cfg.enable_restitution_propagation
-            && c.has_restitution
-            && let Some(cold_mut) = c.cold.as_deref_mut()
-        {
-            for (i, &is_active) in active.iter().enumerate() {
-                if !is_active || cold_mut.propagate_lambda.0[i] <= 0.0 {
-                    continue;
-                }
-                let mut remaining_load = 0.0;
-                for pt in c.points.iter().take(count) {
-                    remaining_load += pt.lambda.0[i];
-                }
-                if remaining_load <= 0.0 {
-                    c.tangent_u.0[i] = 0.0;
-                    c.tangent_v.0[i] = 0.0;
-                    c.spin.0[i] = 0.0;
-                    if c.has_rolling {
-                        cold_mut.roll.set(i, Vec3::ZERO);
-                    }
-                }
-                cold_mut.propagate_lambda.0[i] = 0.0;
-                cold_mut.propagate_twist_load.0[i] = 0.0;
-            }
-        }
-        return;
-    }
-    // Warming a pair uses its combined linear and angular impulses, just as
-    // the paired push/relax sweep does. Keep the uniform centre path first.
-    let mut uniform = if c.has_balanced
-        && let Some(cold) = c.cold.as_deref()
-    {
-        cold.balanced.read(s).gt(z)
-    } else {
-        z.gt(one)
-    };
-    if pass == Pass::Warm {
-        let mut speeds = [z; 4];
-        if c.any_measure && step > 0 {
-            let (da, db, translation) = if pose {
-                (a.rotate_inv(n), A::rotate_b(b, n), n.dot(a.sub_p(b.p)))
-            } else {
-                (n, n, z)
-            };
-            let mut base = c.base.read(s);
-            if pose
-                && c.has_skin_radius
-                && let Some(cold) = c.cold.as_deref()
-            {
-                base = base
-                    + cold.rad_b.read(s) * (db.dot(n) - one)
-                    + cold.rad_a.read(s) * (da.dot(n) - one);
-            }
-            let gap = Gap {
-                translation,
-                da,
-                db,
-                base,
-            };
-            for (k, &l) in lambda.iter().enumerate().take(count) {
-                let (x, y) = c.points[k].arms(s);
-                let v = n.dot(a.rel_vel(b, x, y));
-                let g = gap.at(x, y);
-                let live = c.count.read(s).gt(X::splat(s, k as f32));
-                let mid_hit = s.mask_and(live, s.mask_and(l.eq(z), s.mask_not((g + v * h).gt(z))));
-                speeds[k] = (-v).max(z).when(mid_hit, z);
-                if c.has_balanced {
-                    uniform = s.mask_and(uniform, l.eq(lambda[0]));
-                }
-            }
-        } else if c.has_balanced {
-            for l in &lambda[1..] {
-                uniform = s.mask_and(uniform, l.eq(lambda[0]));
-            }
-        }
-        let all_uniform =
-            c.has_balanced && !s.any_true(s.mask_and(c.count.read(s).gt(z), s.mask_not(uniform)));
-        if c.has_balanced {
-            a.impulse_pair(b, ra, rb, n * ((four * lambda[0]).when(uniform, z)));
-        }
-        if !all_uniform {
-            let paired = if c.has_paired {
-                c.paired.read(s).gt(z)
-            } else {
-                z.gt(one)
-            };
-            if c.has_paired {
-                let block = s.mask_and(paired, s.mask_not(uniform));
-                if s.any_true(block) {
-                    let mut sum = z;
-                    let (mut moment_a, mut moment_b) = (zero, zero);
-                    for (k, l) in lambda.iter().enumerate() {
-                        let (x, y) = c.points[k].arms(s);
-                        let l = l.when(block, z);
-                        sum = sum + l;
-                        moment_a = moment_a + x * l;
-                        moment_b = moment_b + y * l;
-                    }
-                    a.impulse_block(b, n * sum, moment_a, moment_b, n);
-                }
-            }
-            if !c.has_paired || s.any_true(s.mask_and(c.count.read(s).gt(z), s.mask_not(paired))) {
-                for (k, &l) in lambda.iter().enumerate().take(count) {
-                    let (x, y) = c.points[k].arms(s);
-                    let w = if c.has_paired { z.when(paired, l) } else { l };
-                    a.impulse_pair(b, x, y, n * w);
-                }
-            }
-        }
-        // Integrate the cached angular and linear friction impulses together.
-        let tx = c.tangent_u.read(s);
-        let ty = c.tangent_v.read(s);
-        let has_t = s.mask_or(s.mask_not(tx.eq(z)), s.mask_not(ty.eq(z)));
-        if s.any_true(has_t) {
-            let u = c.u.read(s);
-            let v = n.cross(u).flush();
-            let tangent = (u * tx + v * ty).flush();
-            a.impulse_pair_masked(b, ra, rb, tangent, has_t);
-        }
-        if c.resistance {
-            let spin = c.spin.read(s);
-            if c.has_rolling {
-                if let Some(cold) = c.cold.as_deref() {
-                    let p = cold.roll.read(s) + n * spin;
-                    a.impulse_torque(b, p);
-                }
-            } else {
-                let has_spin = s.mask_not(spin.eq(z));
-                if s.any_true(has_spin) {
-                    a.impulse_torque_masked(b, n * spin, has_spin);
-                }
-            }
-        }
-        if c.any_measure && step > 0 {
-            c.record_point_speeds(&speeds, active);
-        }
-        return;
-    }
-    let inv_mass = a.normal_inv_mass(b, n);
     let (da, db, translation) = if pose {
-        (a.rotate_inv(n), A::rotate_b(b, n), n.dot(a.sub_p(b.p)))
+        (a.rotate_inv(n), b.rotate(n, true), n.dot(a.sub_p(b.p)))
     } else {
         (n, n, z)
     };
@@ -852,12 +343,555 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
         base =
             base + cold.rad_b.read(s) * (db.dot(n) - one) + cold.rad_a.read(s) * (da.dot(n) - one);
     }
-    let gap = Gap {
+    Gap {
         translation,
         da,
         db,
         base,
+    }
+}
+
+/// Restitution-propagation pre-pass (`Pass::Propagate`).
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn patch_propagate<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
+    s: S,
+    c: &mut Patch<W>,
+    a: &mut A,
+    b: &mut ContactBody<S, C>,
+    iter: u32,
+    h: X<S>,
+    cfg: SolverConfig,
+    active: &[bool; W],
+    pose: bool,
+) {
+    if !c.has_restitution {
+        return;
+    }
+    if iter == 0
+        && let Some(cold_mut) = c.cold.as_deref_mut()
+    {
+        for (i, &is_active) in active.iter().enumerate() {
+            if is_active {
+                cold_mut.propagate_lambda.0[i] = 0.0;
+                cold_mut.propagate_twist_load.0[i] = 0.0;
+            }
+        }
+    }
+    let Some(cold) = c.cold.as_deref() else {
+        return;
     };
+    let z = X::splat(s, 0.);
+    let one = X::splat(s, 1.);
+    let zero = V(z, z, z);
+    let n = c.normal.read(s);
+    let count = c.max_points;
+    let gap = build_gap(s, c, a, b, n, pose);
+    let thresh = X::splat(s, cfg.restitution_threshold);
+    let e_col = cold.restitution.read(s);
+    let has_e = e_col.gt(z);
+    let mut sum_ra = zero;
+    let mut sum_rb = zero;
+    let mut sum_vn = z;
+    let mut sum_arm = z;
+    let mut hit_count = z;
+    let mut max_speed = z;
+    let mut any_hit = z.gt(one);
+    let mut hit_points = [z.gt(one); 4];
+    for (k, hit_point) in hit_points.iter_mut().enumerate().take(count) {
+        let live = c.count.read(s).gt(X::splat(s, k as f32));
+        let (x, y) = c.points[k].arms(s);
+        let vn = n.dot(a.rel_vel(b, x, y));
+        let g = gap.at(x, y);
+        // Only pre-force approach and impulses propagated by other rows bounce.
+        let impact = -vn + cold.force_delta[k].read(s).min(z);
+        let closing = s.mask_and(
+            live,
+            s.mask_and(
+                has_e,
+                s.mask_and(impact.gt(thresh), s.mask_not((g + vn * h).gt(z))),
+            ),
+        );
+        *hit_point = closing;
+        any_hit = s.mask_or(any_hit, closing);
+        let w = one.when(closing, z);
+        sum_ra = sum_ra + x * w;
+        sum_rb = sum_rb + y * w;
+        sum_vn = sum_vn + (-vn + e_col * impact).when(closing, z);
+        sum_arm = sum_arm + c.points[k].arm.read(s).when(closing, z);
+        hit_count = hit_count + w;
+        max_speed = max_speed.max(impact.when(closing, z));
+    }
+    if !s.any_true(any_hit) {
+        return;
+    }
+    let inv_n = one / hit_count.when(any_hit, one);
+    let avg_ra = sum_ra * inv_n;
+    let avg_rb = sum_rb * inv_n;
+    let avg_speed = sum_vn * inv_n;
+    let avg_arm = sum_arm * inv_n;
+    let k_eff = a.point_normal_inv_mass(b, n, avg_ra, avg_rb);
+    let valid = s.mask_and(any_hit, k_eff.gt(z));
+    if !s.any_true(valid) {
+        return;
+    }
+    let dp = (avg_speed / k_eff.when(valid, one)).when(valid, z).flush();
+    a.impulse_pair_masked(b, avg_ra, avg_rb, n * dp, valid);
+    let shares = hit_points.map(|hit| (dp * inv_n).when(hit, z).lanes::<W>());
+    let dp_l = dp.lanes::<W>();
+    let arm_l = avg_arm.lanes::<W>();
+    let spd_l = max_speed.lanes::<W>();
+    let valid_l = one.when(valid, z).lanes::<W>();
+    let Some(cold_mut) = c.cold.as_deref_mut() else {
+        return;
+    };
+    for i in 0..W {
+        if !active[i] || valid_l[i] == 0.0 {
+            continue;
+        }
+        let total_prop = flush_subnormal_f32(cold_mut.propagate_lambda.0[i] + dp_l[i]);
+        cold_mut.bounced[i] = true;
+        cold_mut.propagate_lambda.0[i] = total_prop;
+        cold_mut.propagate_twist_load.0[i] =
+            flush_subnormal_f32(cold_mut.propagate_twist_load.0[i] + dp_l[i] * arm_l[i]);
+        c.substep_peak.0[i] = max_f32(c.substep_peak.0[i], total_prop);
+        if c.any_measure {
+            cold_mut.approach.0[i] = max_f32(cold_mut.approach.0[i], spd_l[i]);
+        }
+        for (k, share) in shares.iter().enumerate().take(count) {
+            c.points[k].extra_load.0[i] += share[i];
+            cold_mut.incoming[k].0[i] = 0.0;
+            c.points[k].lambda.0[i] = 0.0;
+        }
+        c.tangent_u.0[i] = 0.0;
+        c.tangent_v.0[i] = 0.0;
+        c.spin.0[i] = 0.0;
+        if c.has_rolling {
+            cold_mut.roll.set(i, Vec3::ZERO);
+        }
+    }
+}
+
+/// Restitution (`iter == 0`) and final inelastic projection + reporting (`iter != 0`, `Pass::Finish`).
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn patch_finish<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
+    s: S,
+    c: &mut Patch<W>,
+    a: &mut A,
+    b: &mut ContactBody<S, C>,
+    iter: u32,
+    cfg: SolverConfig,
+    active: &[bool; W],
+    pose: bool,
+) {
+    let z = X::splat(s, 0.);
+    let one = X::splat(s, 1.);
+    let zero = V(z, z, z);
+    let n = c.normal.read(s);
+    let ra = c.center_ra.read(s);
+    let rb = c.center_rb.read(s);
+    let count = c.max_points;
+    let lambda = c.points.each_ref().map(
+        #[inline(always)]
+        |p| p.lambda.read(s),
+    );
+    if iter == 0 {
+        if cfg.enable_restitution_propagation || !c.has_restitution {
+            return;
+        }
+        let Some(cold) = c.cold.as_deref() else {
+            return;
+        };
+        let thresh = X::splat(s, cfg.restitution_threshold);
+        let mut sum = z;
+        let (mut ta, mut tb) = (zero, zero);
+        let mut any_eligible = z.gt(one);
+        for (k, &l) in lambda.iter().enumerate().take(count) {
+            let eligible = cold.incoming[k].read(s).gt(thresh);
+            let lk = l.when(eligible, z);
+            let (x, y) = c.points[k].arms(s);
+            sum = sum + lk;
+            ta = ta + x.cross(n) * lk;
+            tb = tb + y.cross(n) * lk;
+            any_eligible = s.mask_or(any_eligible, s.mask_and(eligible, lk.gt(z)));
+        }
+        if !s.any_true(any_eligible) {
+            return;
+        }
+        let e = one + cold.restitution.read(s);
+        let (bounced, delta) = a.finish_impulse(b, n, sum, ta, tb, e, any_eligible);
+        if s.any_true(bounced) {
+            let bounced_l = one.when(bounced, z).lanes::<W>();
+            let multipliers = (one + delta).lanes::<W>();
+            let loads = (sum + sum * delta).lanes::<W>();
+            let Some(cold) = c.cold.as_deref_mut() else {
+                return;
+            };
+            for i in 0..W {
+                if !active[i] || bounced_l[i] == 0.0 {
+                    continue;
+                }
+                cold.bounced[i] = true;
+                c.substep_peak.0[i] = max_f32(c.substep_peak.0[i], loads[i]);
+                let mut remaining_load = 0.0;
+                for k in 0..count {
+                    if cold.incoming[k].0[i] > cfg.restitution_threshold {
+                        cold.incoming[k].0[i] = 0.0;
+                        c.points[k].extra_load.0[i] += c.points[k].lambda.0[i] * multipliers[i];
+                        c.points[k].lambda.0[i] = 0.0;
+                    } else {
+                        remaining_load += c.points[k].lambda.0[i];
+                    }
+                }
+                if remaining_load <= 0.0 {
+                    c.tangent_u.0[i] = 0.0;
+                    c.tangent_v.0[i] = 0.0;
+                    c.spin.0[i] = 0.0;
+                    if c.has_rolling {
+                        cold.roll.set(i, Vec3::ZERO);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    // Pass 1 (iter == 1): pure inelastic non-penetration propagation so resting
+    // lower contacts pushed down by an upper rebound never end the substep with v_n < 0.
+    let mut projected = [z; 4];
+    let gap = build_gap(s, c, a, b, n, pose);
+    // A symmetric four-point support must not acquire a torque from
+    // the order of its corners in this final projection.
+    let mut balanced = z.gt(one);
+    if c.has_balanced
+        && let Some(cold) = c.cold.as_deref()
+    {
+        let speed = n.dot(a.rel_vel(b, ra, rb));
+        balanced = cold.balanced.read(s).gt(z);
+        for pt in &c.points {
+            let (x, y) = pt.arms(s);
+            balanced = s.mask_and(
+                balanced,
+                s.mask_and(
+                    n.dot(a.rel_vel(b, x, y)).eq(speed),
+                    s.mask_not(gap.at(x, y).gt(z)),
+                ),
+            );
+        }
+        let k = a.normal_inv_mass(b, n);
+        let hit = s.mask_and(balanced, s.mask_and(z.gt(speed), k.gt(z)));
+        if s.any_true(hit) {
+            let dp = (-speed / k.when(hit, one)).when(hit, z);
+            a.impulse_pair_masked(b, ra, rb, n * dp, hit);
+            let share = dp / c.count.read(s).max(one);
+            for (k, load) in projected.iter_mut().take(count).enumerate() {
+                *load = share.when(c.count.read(s).gt(X::splat(s, k as f32)), z);
+            }
+        }
+    }
+    let all_balanced =
+        c.has_balanced && !s.any_true(s.mask_and(c.count.read(s).gt(z), s.mask_not(balanced)));
+    if !all_balanced {
+        let paired = if c.has_paired {
+            c.paired.read(s).gt(z)
+        } else {
+            z.gt(one)
+        };
+        if c.has_paired {
+            let block = s.mask_and(paired, s.mask_not(balanced));
+            if s.any_true(block) {
+                for k in [0, 2] {
+                    let (x0, y0) = c.points[k].arms(s);
+                    let (x1, y1) = c.points[k + 1].arms(s);
+                    let d0 = gap.at(x0, y0);
+                    let d1 = gap.at(x1, y1);
+                    let v0 = n.dot(a.rel_vel(b, x0, y0));
+                    let v1 = n.dot(a.rel_vel(b, x1, y1));
+                    let diag0 = c.points[k].mass.read(s);
+                    let diag1 = c.points[k + 1].mass.read(s);
+                    let act0 = s.mask_and(block, s.mask_and(s.mask_not(d0.gt(z)), diag0.gt(z)));
+                    let act1 = s.mask_and(block, s.mask_and(s.mask_not(d1.gt(z)), diag1.gt(z)));
+                    let hit = s.mask_or(s.mask_and(act0, z.gt(v0)), s.mask_and(act1, z.gt(v1)));
+                    if s.any_true(hit) {
+                        let cross = c.coupling[k / 2].read(s).when(s.mask_and(act0, act1), z);
+                        let [l0, l1] = normal_block(
+                            s,
+                            diag0.when(act0, z),
+                            cross,
+                            diag1.when(act1, z),
+                            (-v0).when(act0, z),
+                            (-v1).when(act1, z),
+                        );
+                        let u = l0.when(block, z);
+                        let v = l1.when(block, z);
+                        a.impulse_block(b, n * (u + v), x0 * u + x1 * v, y0 * u + y1 * v, n);
+                        projected[k] = projected[k] + u;
+                        projected[k + 1] = projected[k + 1] + v;
+                    }
+                }
+            }
+        }
+        let point_mask = if c.has_paired {
+            s.mask_and(
+                c.count.read(s).gt(z),
+                s.mask_and(s.mask_not(paired), s.mask_not(balanced)),
+            )
+        } else {
+            s.mask_and(c.count.read(s).gt(z), s.mask_not(balanced))
+        };
+        if !c.has_paired || s.any_true(point_mask) {
+            for (k, projection) in projected.iter_mut().enumerate().take(count) {
+                let (x, y) = c.points[k].arms(s);
+                let d = gap.at(x, y);
+                let v_rel = n.dot(a.rel_vel(b, x, y));
+                let live = s.mask_and(point_mask, c.count.read(s).gt(X::splat(s, k as f32)));
+                let m = c.points[k].mass.read(s);
+                let hit = s.mask_and(
+                    live,
+                    s.mask_and(s.mask_not(d.gt(z)), s.mask_and(z.gt(v_rel), m.gt(z))),
+                );
+                if s.any_true(hit) {
+                    let dp = (-(m * v_rel)).max(z).when(hit, z).flush();
+                    a.impulse_pair_masked(b, x, y, n * dp, hit);
+                    *projection = *projection + dp;
+                }
+            }
+        }
+    }
+    if projected.iter().any(|p| s.any_true(p.gt(z))) {
+        // A multi-point patch may still have separated witnesses even
+        // when one corner projects. Use the same eligibility as Relax.
+        let mut eligible = [[true; W]; 4];
+        if count > 1 {
+            for (k, point) in c.points.iter().enumerate().take(count) {
+                let (x, y) = point.arms(s);
+                eligible[k] = z
+                    .when(gap.separated(x, y, lambda[k]), one)
+                    .lanes::<W>()
+                    .map(|value| value > 0.);
+            }
+        }
+        let projected = projected.map(|p| p.lanes::<W>());
+        for (i, &enabled) in active.iter().enumerate() {
+            // Another lane's projection cannot turn speculative warm impulses into a hit.
+            if !enabled || !projected[..count].iter().any(|p| p[i] > 0.) {
+                continue;
+            }
+            let mut load = 0.;
+            for (k, point) in c.points.iter_mut().enumerate().take(count) {
+                point.extra_load.0[i] += projected[k][i];
+                if eligible[k][i] {
+                    load += point.lambda.0[i] + point.extra_load.0[i];
+                }
+            }
+            c.substep_peak.0[i] = max_f32(c.substep_peak.0[i], load);
+        }
+    }
+    // Finish(1) runs exactly once per active substep. Keep the final lambda
+    // for warm starting, and report the sum of completed substeps separately.
+    for (i, &live) in active.iter().enumerate() {
+        if live {
+            c.peak.0[i] += ::core::mem::take(&mut c.substep_peak.0[i]);
+            for p in &mut c.points[..count] {
+                p.reported.0[i] += p.lambda.0[i] + ::core::mem::take(&mut p.extra_load.0[i]);
+            }
+        }
+    }
+    // Clear propagated-bounce-only friction warm cache after Relax so velocities retain the
+    // bounce friction impulse while the next substep/tick never warm-starts stale separation drag.
+    if cfg.enable_restitution_propagation
+        && c.has_restitution
+        && let Some(cold_mut) = c.cold.as_deref_mut()
+    {
+        for (i, &is_active) in active.iter().enumerate() {
+            if !is_active || cold_mut.propagate_lambda.0[i] <= 0.0 {
+                continue;
+            }
+            let mut remaining_load = 0.0;
+            for pt in c.points.iter().take(count) {
+                remaining_load += pt.lambda.0[i];
+            }
+            if remaining_load <= 0.0 {
+                c.tangent_u.0[i] = 0.0;
+                c.tangent_v.0[i] = 0.0;
+                c.spin.0[i] = 0.0;
+                if c.has_rolling {
+                    cold_mut.roll.set(i, Vec3::ZERO);
+                }
+            }
+            cold_mut.propagate_lambda.0[i] = 0.0;
+            cold_mut.propagate_twist_load.0[i] = 0.0;
+        }
+    }
+}
+
+/// Warm-start contact kernel (`Pass::Warm`).
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn patch_warm<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
+    s: S,
+    c: &mut Patch<W>,
+    a: &mut A,
+    b: &mut ContactBody<S, C>,
+    step: u32,
+    h: X<S>,
+    active: &[bool; W],
+    pose: bool,
+) {
+    let z = X::splat(s, 0.);
+    let one = X::splat(s, 1.);
+    let four = X::splat(s, 4.);
+    let zero = V(z, z, z);
+    let n = c.normal.read(s);
+    let ra = c.center_ra.read(s);
+    let rb = c.center_rb.read(s);
+    let count = c.max_points;
+    let lambda = c.points.each_ref().map(
+        #[inline(always)]
+        |p| p.lambda.read(s),
+    );
+    if !(c.any_measure && step > 0) && !c.has_rolling {
+        let mut empty = c.tangent_u.read(s).eq(z);
+        empty = s.mask_and(empty, c.tangent_v.read(s).eq(z));
+        empty = s.mask_and(empty, c.spin.read(s).eq(z));
+        for l in &lambda[..count] {
+            empty = s.mask_and(empty, l.eq(z));
+        }
+        if !s.any_true(s.mask_not(empty)) {
+            return;
+        }
+    }
+    // Warming a pair uses its combined linear and angular impulses, just as
+    // the paired push/relax sweep does. Keep the uniform centre path first.
+    let mut uniform = if c.has_balanced
+        && let Some(cold) = c.cold.as_deref()
+    {
+        cold.balanced.read(s).gt(z)
+    } else {
+        z.gt(one)
+    };
+    let mut speeds = [z; 4];
+    if c.any_measure && step > 0 {
+        let gap = build_gap(s, c, a, b, n, pose);
+        for (k, &l) in lambda.iter().enumerate().take(count) {
+            let (x, y) = c.points[k].arms(s);
+            let v = n.dot(a.rel_vel(b, x, y));
+            let g = gap.at(x, y);
+            let live = c.count.read(s).gt(X::splat(s, k as f32));
+            let mid_hit = s.mask_and(live, s.mask_and(l.eq(z), s.mask_not((g + v * h).gt(z))));
+            speeds[k] = (-v).max(z).when(mid_hit, z);
+            if c.has_balanced {
+                uniform = s.mask_and(uniform, l.eq(lambda[0]));
+            }
+        }
+    } else if c.has_balanced {
+        for l in &lambda[1..] {
+            uniform = s.mask_and(uniform, l.eq(lambda[0]));
+        }
+    }
+    let all_uniform =
+        c.has_balanced && !s.any_true(s.mask_and(c.count.read(s).gt(z), s.mask_not(uniform)));
+    if c.has_balanced {
+        a.impulse_pair(b, ra, rb, n * ((four * lambda[0]).when(uniform, z)));
+    }
+    if !all_uniform {
+        let paired = if c.has_paired {
+            c.paired.read(s).gt(z)
+        } else {
+            z.gt(one)
+        };
+        if c.has_paired {
+            let block = s.mask_and(paired, s.mask_not(uniform));
+            if s.any_true(block) {
+                let mut sum = z;
+                let (mut moment_a, mut moment_b) = (zero, zero);
+                for (k, l) in lambda.iter().enumerate() {
+                    let (x, y) = c.points[k].arms(s);
+                    let l = l.when(block, z);
+                    sum = sum + l;
+                    moment_a = moment_a + x * l;
+                    moment_b = moment_b + y * l;
+                }
+                a.impulse_block(b, n * sum, moment_a, moment_b, n);
+            }
+        }
+        if !c.has_paired || s.any_true(s.mask_and(c.count.read(s).gt(z), s.mask_not(paired))) {
+            for (k, &l) in lambda.iter().enumerate().take(count) {
+                let (x, y) = c.points[k].arms(s);
+                let w = if c.has_paired { z.when(paired, l) } else { l };
+                a.impulse_pair(b, x, y, n * w);
+            }
+        }
+    }
+    // Integrate the cached angular and linear friction impulses together.
+    let tx = c.tangent_u.read(s);
+    let ty = c.tangent_v.read(s);
+    let has_t = s.mask_or(s.mask_not(tx.eq(z)), s.mask_not(ty.eq(z)));
+    if s.any_true(has_t) {
+        let u = c.u.read(s);
+        let v = n.cross(u).flush();
+        let tangent = (u * tx + v * ty).flush();
+        a.impulse_pair_masked(b, ra, rb, tangent, has_t);
+    }
+    if c.resistance {
+        let spin = c.spin.read(s);
+        if c.has_rolling {
+            if let Some(cold) = c.cold.as_deref() {
+                let p = cold.roll.read(s) + n * spin;
+                a.impulse_torque(b, p);
+            }
+        } else {
+            let has_spin = s.mask_not(spin.eq(z));
+            if s.any_true(has_spin) {
+                a.impulse_torque_masked(b, n * spin, has_spin);
+            }
+        }
+    }
+    if c.any_measure && step > 0 {
+        c.record_point_speeds(&speeds, active);
+    }
+}
+
+/// Shared normal-impulse sweep for `Push` (`RELAX = false`) and `Relax` (`RELAX = true`).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn solve_normal_sweep<
+    S: Simd,
+    C: ContactMass<S>,
+    A: SideA<S, C>,
+    const W: usize,
+    const RELAX: bool,
+>(
+    s: S,
+    c: &mut Patch<W>,
+    a: &mut A,
+    b: &mut ContactBody<S, C>,
+    n: V<S>,
+    ra: V<S>,
+    rb: V<S>,
+    h: X<S>,
+    cfg: SolverConfig,
+    active: &[bool; W],
+    all_active: bool,
+    pose: bool,
+) -> (X<S>, [X<S>; 4]) {
+    let z = X::splat(s, 0.);
+    let one = X::splat(s, 1.);
+    let four = X::splat(s, 4.);
+    let count = c.max_points;
+    let mut lambda = c.points.each_ref().map(
+        #[inline(always)]
+        |p| p.lambda.read(s),
+    );
+    let mut uniform = if c.has_balanced
+        && let Some(cold) = c.cold.as_deref()
+    {
+        cold.balanced.read(s).gt(z)
+    } else {
+        z.gt(one)
+    };
+    let inv_mass = a.normal_inv_mass(b, n);
+    let gap = build_gap(s, c, a, b, n, pose);
     // Off-centre patches can never take the balanced four-point path.
     // Avoid a second walk over their velocities and gaps in Push and Relax.
     let (mut speed, mut d) = (z, z);
@@ -874,8 +908,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
     }
     let all_uniform =
         c.has_balanced && !s.any_true(s.mask_and(c.count.read(s).gt(z), s.mask_not(uniform)));
-    let relax = pass == Pass::Relax;
-    let (rate, sm, si) = if !relax {
+    let (rate, sm, si) = if !RELAX {
         if c.uniform_soft {
             (
                 X::splat(s, c.soft_scalar[0]),
@@ -904,7 +937,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
     let old = four * lambda[0];
     let next = if c.has_balanced {
         let m_bal = (one / inv_mass.when(inv_mass.gt(z), one)).when(inv_mass.gt(z), z);
-        if relax {
+        if RELAX {
             sweep.update_relax(speed, d, m_bal, old)
         } else {
             sweep.update_push(speed, d, m_bal, inv_mass, old, X::splat(s, 0.25))
@@ -917,7 +950,6 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
         let applied = four * share;
         a.impulse_pair(b, ra, rb, n * (applied - old).when(uniform, z));
     }
-    let mut load = z;
     if all_uniform {
         lambda.fill(share);
     } else {
@@ -932,7 +964,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
                 let eps = X::splat(s, 1e-20);
                 let has_stiff = sm.gt(eps);
                 let zero_stiff = s.mask_not(has_stiff);
-                let ratio = if relax {
+                let ratio = if RELAX {
                     z
                 } else {
                     si * (one / sm.when(has_stiff, one))
@@ -952,7 +984,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
                         cross,
                         lambda[k],
                         lambda[k + 1],
-                        relax,
+                        RELAX,
                     );
                     let row1 = sweep.row(
                         &c.points[k + 1],
@@ -966,11 +998,11 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
                         cross,
                         lambda[k + 1],
                         lambda[k],
-                        relax,
+                        RELAX,
                     );
                     let [mut l0, mut l1] =
                         normal_block(s, row0.diag, cross, row1.diag, row0.rhs, row1.rhs);
-                    if relax {
+                    if RELAX {
                         let tol = X::splat(s, 1e-4);
                         let engaged0 = s.mask_or(
                             s.mask_not(row0.gap.gt(z)),
@@ -1008,7 +1040,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
                 let mass = c.points[k].mass.read(s);
                 let v_rel = n.dot(a.rel_vel(b, x, y));
                 let g = gap.at(x, y);
-                let new = if relax {
+                let new = if RELAX {
                     sweep.update_relax(v_rel, g, mass, *l)
                 } else {
                     sweep.update_push(v_rel, g, mass, inv_mass, *l, one)
@@ -1023,13 +1055,14 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
             }
         }
     }
+    let mut load = z;
     for l in lambda {
         load = load + l;
     }
     // Only witnesses that reached the surface at the integrated pose
     // contribute to Hit or restitution. Keep the warm cache independent.
     let mut compression = z;
-    if relax
+    if RELAX
         && c.any_measure
         && let Some(cold) = c.cold.as_deref_mut()
     {
@@ -1055,7 +1088,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
         for (k, &l) in lambda.iter().enumerate().take(count) {
             c.points[k].lambda.store(s, l);
         }
-        if relax && c.any_measure {
+        if RELAX && c.any_measure {
             c.substep_peak
                 .store(s, c.substep_peak.read(s).max(compression));
         }
@@ -1064,7 +1097,7 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
             #[inline(always)]
             |l| l.lanes::<W>(),
         );
-        let loads = if relax && c.any_measure {
+        let loads = if RELAX && c.any_measure {
             compression.lanes::<W>()
         } else {
             [0.0; W]
@@ -1074,21 +1107,150 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
                 for (k, v) in values.iter().enumerate().take(count) {
                     c.points[k].lambda.0[i] = v[i];
                 }
-                if relax && c.any_measure {
+                if RELAX && c.any_measure {
                     c.substep_peak.0[i] = max_f32(c.substep_peak.0[i], loads[i]);
                 }
             }
         }
     }
-    // Push must retract stale friction before the pose is integrated. Only
-    // Relax solves for new friction, using the same combined yield surface.
+    (load, lambda)
+}
+
+/// Soft-bias normal solve with stale-friction retraction (`Pass::Push`).
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn patch_push<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
+    s: S,
+    c: &mut Patch<W>,
+    a: &mut A,
+    b: &mut ContactBody<S, C>,
+    h: X<S>,
+    cfg: SolverConfig,
+    active: &[bool; W],
+    all_active: bool,
+    pose: bool,
+) {
+    let z = X::splat(s, 0.);
+    let n = c.normal.read(s);
+    let ra = c.center_ra.read(s);
+    let rb = c.center_rb.read(s);
+    let count = c.max_points;
+    let (load, lambda) = solve_normal_sweep::<S, C, A, W, false>(
+        s, c, a, b, n, ra, rb, h, cfg, active, all_active, pose,
+    );
+    // Push must retract stale friction before the pose is integrated.
+    let tx = c.tangent_u.read(s);
+    let ty = c.tangent_v.read(s);
+    let friction = c.friction.read(s);
+    let slide_cap = friction_limit(load, friction);
+    let spin = c.spin.read(s);
+    let has_spin = c.resistance && s.any_true(s.mask_not(spin.eq(z)));
+    let (nx, ny, remaining, t_changed) = plane_clamp_uv(tx, ty, slide_cap, has_spin);
+    if s.any_true(t_changed) {
+        let u = c.u.read(s);
+        let v = n.cross(u).flush();
+        let dt = (u * (nx - tx) + v * (ny - ty)).flush();
+        a.impulse_pair_masked(b, ra, rb, dt, t_changed);
+        if all_active {
+            c.tangent_u.store(s, nx);
+            c.tangent_v.store(s, ny);
+        } else {
+            let nx_l = nx.lanes::<W>();
+            let ny_l = ny.lanes::<W>();
+            for i in 0..W {
+                if active[i] {
+                    c.tangent_u.0[i] = nx_l[i];
+                    c.tangent_v.0[i] = ny_l[i];
+                }
+            }
+        }
+    }
+    if !c.resistance {
+        return;
+    }
+    if has_spin {
+        let mut twist_load = z;
+        for (k, &l) in lambda.iter().enumerate().take(count) {
+            twist_load = twist_load + c.points[k].arm.read(s) * l;
+        }
+        let patch_cap = remaining * friction_limit(twist_load, friction);
+        let cap = if c.has_twist {
+            if let Some(cold) = c.cold.as_deref() {
+                friction_limit(load, cold.twist.read(s)) + patch_cap
+            } else {
+                patch_cap
+            }
+        } else {
+            patch_cap
+        };
+        let twist = spin.min(cap).max(-cap).flush();
+        let tw_changed = s.mask_not(twist.eq(spin));
+        if s.any_true(tw_changed) {
+            a.impulse_torque_masked(b, n * (twist - spin), tw_changed);
+            if all_active {
+                c.spin.store(s, twist);
+            } else {
+                let tw_l = twist.lanes::<W>();
+                for i in 0..W {
+                    if active[i] {
+                        c.spin.0[i] = tw_l[i];
+                    }
+                }
+            }
+        }
+    }
+    if !c.has_rolling {
+        return;
+    }
+    let Some(cold) = c.cold.as_deref_mut() else {
+        return;
+    };
+    let u = c.u.read(s);
+    let v = n.cross(u).flush();
+    let roll = cold.roll.read(s);
+    let roll_cap = friction_limit(load, cold.rolling.read(s));
+    let (r, _) = plane_retract(u, v, roll, roll_cap, false);
+    a.impulse_torque(b, r - roll);
+    if all_active {
+        cold.roll.store(s, r);
+    } else {
+        let r = r.lanes::<W>();
+        for i in 0..W {
+            if active[i] {
+                cold.roll.set(i, r[i]);
+            }
+        }
+    }
+}
+
+/// Velocity-relaxation normal + friction + twist + rolling solve (`Pass::Relax`).
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn patch_relax<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
+    s: S,
+    c: &mut Patch<W>,
+    a: &mut A,
+    b: &mut ContactBody<S, C>,
+    h: X<S>,
+    cfg: SolverConfig,
+    active: &[bool; W],
+    all_active: bool,
+    pose: bool,
+) {
+    let z = X::splat(s, 0.);
+    let n = c.normal.read(s);
+    let ra = c.center_ra.read(s);
+    let rb = c.center_rb.read(s);
+    let count = c.max_points;
+    let (load, lambda) = solve_normal_sweep::<S, C, A, W, true>(
+        s, c, a, b, n, ra, rb, h, cfg, active, all_active, pose,
+    );
     // When Pass::Propagate already applied a normal bounce impulse, carry it
     // into Relax as a friction cone floor (`max(lambda, propagate_lambda)`).
     let tx = c.tangent_u.read(s);
     let ty = c.tangent_v.read(s);
     let friction = c.friction.read(s);
-    let friction_load = if relax
-        && c.has_restitution
+    let friction_load = if c.has_restitution
         && let Some(cold) = c.cold.as_deref()
     {
         load.max(cold.propagate_lambda.read(s))
@@ -1096,87 +1258,6 @@ pub(super) fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W:
         load
     };
     let slide_cap = friction_limit(friction_load, friction);
-    if !relax {
-        let spin = c.spin.read(s);
-        let has_spin = c.resistance && s.any_true(s.mask_not(spin.eq(z)));
-        let (nx, ny, remaining, t_changed) = plane_clamp_uv(tx, ty, slide_cap, has_spin);
-        if s.any_true(t_changed) {
-            let u = c.u.read(s);
-            let v = n.cross(u).flush();
-            let dt = (u * (nx - tx) + v * (ny - ty)).flush();
-            a.impulse_pair_masked(b, ra, rb, dt, t_changed);
-            if all_active {
-                c.tangent_u.store(s, nx);
-                c.tangent_v.store(s, ny);
-            } else {
-                let nx_l = nx.lanes::<W>();
-                let ny_l = ny.lanes::<W>();
-                for i in 0..W {
-                    if active[i] {
-                        c.tangent_u.0[i] = nx_l[i];
-                        c.tangent_v.0[i] = ny_l[i];
-                    }
-                }
-            }
-        }
-        if !c.resistance {
-            return;
-        }
-        if has_spin {
-            let mut twist_load = z;
-            for (k, &l) in lambda.iter().enumerate().take(count) {
-                twist_load = twist_load + c.points[k].arm.read(s) * l;
-            }
-            let patch_cap = remaining * friction_limit(twist_load, friction);
-            let cap = if c.has_twist {
-                if let Some(cold) = c.cold.as_deref() {
-                    friction_limit(load, cold.twist.read(s)) + patch_cap
-                } else {
-                    patch_cap
-                }
-            } else {
-                patch_cap
-            };
-            let twist = spin.min(cap).max(-cap).flush();
-            let tw_changed = s.mask_not(twist.eq(spin));
-            if s.any_true(tw_changed) {
-                a.impulse_torque_masked(b, n * (twist - spin), tw_changed);
-                if all_active {
-                    c.spin.store(s, twist);
-                } else {
-                    let tw_l = twist.lanes::<W>();
-                    for i in 0..W {
-                        if active[i] {
-                            c.spin.0[i] = tw_l[i];
-                        }
-                    }
-                }
-            }
-        }
-        if !c.has_rolling {
-            return;
-        }
-        let Some(cold) = c.cold.as_deref_mut() else {
-            return;
-        };
-        let u = c.u.read(s);
-        let v = n.cross(u).flush();
-        let roll = cold.roll.read(s);
-        let roll_cap = friction_limit(load, cold.rolling.read(s));
-        let (r, _) = plane_retract(u, v, roll, roll_cap, false);
-        a.impulse_torque(b, r - roll);
-        if all_active {
-            cold.roll.store(s, r);
-        } else {
-            let r = r.lanes::<W>();
-            for i in 0..W {
-                if active[i] {
-                    cold.roll.set(i, r[i]);
-                }
-            }
-        }
-        return;
-    }
     let u = c.u.read(s);
     let v = n.cross(u).flush();
     let base_rel = a.rel_vel(b, ra, rb);

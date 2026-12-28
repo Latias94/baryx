@@ -1,8 +1,8 @@
 //! In-process bit-exact differential verification across all compiled SIMD backends.
 
 use super::{
-    Simd, Simd4, Simd4Dispatch, SimdDispatch, SimdLevel, SimdMode, SliceTooShort, dispatch_simd,
-    dispatch_simd4, native_test_levels,
+    MAX_SIMD_LANES, Simd, Simd4, Simd4Dispatch, SimdDispatch, SimdLevel, SimdMode, SliceTooShort,
+    dispatch_simd, dispatch_simd4, native_test_levels,
 };
 use crate::fp_guard::DeterministicFpGuard;
 
@@ -937,5 +937,48 @@ fn binary64_lanes_match_scalar_bits() {
     let _guard = DeterministicFpGuard::enter();
     for level in core::iter::once(SimdLevel::Scalar4).chain(native_test_levels()) {
         assert_eq!(super::dispatch_simd64(level, CheckBinary64), level);
+    }
+}
+
+#[test]
+fn dispatch_simd_w4_and_w8_match_dispatch_simd() {
+    struct Probe([f32; 8]);
+    impl SimdDispatch for Probe {
+        type Output = (usize, SimdLevel, [u32; 4]);
+        #[inline(always)]
+        fn call<S: Simd>(self, s: S) -> Self::Output {
+            let v = s.load_f32s(&self.0);
+            let res = s.flush_subnormal(s.sqrt(s.abs(s.mul_add(v, v, s.splat_f32(1.25)))));
+            let mut lanes = [0u32; MAX_SIMD_LANES];
+            s.store_u32s(s.f32_to_bits(res), &mut lanes[..S::LANES]);
+            (S::LANES, S::LEVEL, [lanes[0], lanes[1], lanes[2], lanes[3]])
+        }
+    }
+
+    let _guard = DeterministicFpGuard::enter();
+    let sample = [-0.0, 1.5, -2.25, 1e-25, 3.0, -4.5, 0.25, 7.0];
+    let (_, _, expected) = dispatch_simd(SimdLevel::Scalar4, Probe(sample));
+
+    for level in core::iter::once(SimdLevel::Scalar4).chain(native_test_levels()) {
+        let (lanes, got_level, bits) = super::dispatch_simd_w4(level, Probe(sample));
+        assert_eq!(lanes, 4);
+        assert_eq!(bits, expected);
+        if level == SimdLevel::Scalar4 {
+            assert_eq!(got_level, SimdLevel::Scalar4);
+        } else {
+            assert_eq!(got_level, SimdLevel::resolve(SimdMode::Wide4));
+        }
+    }
+
+    match super::dispatch_simd_w8(Probe(sample)) {
+        Some((lanes, got_level, bits)) => {
+            assert_eq!(lanes, 8);
+            assert_eq!(bits, expected);
+            assert_eq!(got_level, SimdLevel::detect());
+        }
+        None => {
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            assert!(super::Avx2Token::try_new().is_none());
+        }
     }
 }

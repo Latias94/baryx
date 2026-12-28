@@ -530,6 +530,36 @@ pub fn dispatch_simd<F: SimdDispatch>(level: SimdLevel, f: F) -> F::Output {
     }
 }
 
+/// Dispatches a kernel exclusively to 4-lane backends (`Scalar4`, `Sse2`, `Neon`, `Wasm128`),
+/// degrading [`SimdLevel::Avx2`] to `Sse2` without instantiating 8-lane AVX2 codegen.
+#[inline]
+pub fn dispatch_simd_w4<F: SimdDispatch>(level: SimdLevel, f: F) -> F::Output {
+    match level {
+        SimdLevel::Scalar4 => f.call(Scalar4Token),
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        SimdLevel::Sse2 | SimdLevel::Avx2 => f.call(Sse2Token),
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        SimdLevel::Neon => f.call(NeonToken),
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        SimdLevel::Wasm128 => f.call(Wasm128Token),
+    }
+}
+
+/// Dispatches an 8-lane kernel exclusively to `Avx2` on `x86_64` without instantiating
+/// 4-lane backends. Returns `None` when AVX2 is unavailable or on non-`x86_64` targets.
+#[inline]
+pub fn dispatch_simd_w8<F: SimdDispatch>(f: F) -> Option<F::Output> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        Avx2Token::try_new().map(|token| x86::dispatch_avx2(token, f))
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    {
+        let _ = f;
+        None
+    }
+}
+
 /// Whole-stage dispatch functor restricted to fixed 4-wide backends (`Bvh4` traversal).
 pub trait Simd4Dispatch {
     /// Return value of the dispatched 4-wide kernel.

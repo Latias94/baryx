@@ -415,31 +415,7 @@ impl<P: WorldPos3> BodySim3d<P> {
         self.inv_mass != 0. && bits & 56 != 56 && !isotropic(self.inertia)
     }
     pub(crate) fn world_inv_i(&self, bits: u8, rotation: Quat) -> SymMat3 {
-        let i = self.inertia;
-        let inv_i = if self.inv_mass == 0.0 {
-            SymMat3::ZERO
-        } else if isotropic(i) && i.xx > 0.0 {
-            SymMat3::from_diagonal(Vec3::splat(1.0 / i.xx))
-        } else if bits & 56 != 0 {
-            // Restrict kinetic energy to the free world axes before inversion.
-            let locks = bits >> 3;
-            let mut free = locked(SymMat3::rotate_sym(Mat3::from_quat(rotation), i), locks);
-            // Pad at the same scale to keep the determinant test relative.
-            let pad = max_f32(free.xx, max_f32(free.yy, free.zz));
-            if locks & 1 != 0 {
-                free.xx = pad;
-            }
-            if locks & 2 != 0 {
-                free.yy = pad;
-            }
-            if locks & 4 != 0 {
-                free.zz = pad;
-            }
-            free.inverse_or_zero()
-        } else {
-            SymMat3::rotate_sym(Mat3::from_quat(rotation), i.inverse_or_zero())
-        };
-        locked(inv_i, bits >> 3)
+        compute_world_inv_i(self.inv_mass, self.inertia, bits, rotation)
     }
     pub fn rigid(&self, bits: u8) -> Rigid {
         Rigid {
@@ -449,6 +425,32 @@ impl<P: WorldPos3> BodySim3d<P> {
             ..Rigid::default()
         }
     }
+}
+pub(crate) fn compute_world_inv_i(inv_mass: f32, i: SymMat3, bits: u8, rotation: Quat) -> SymMat3 {
+    let inv_i = if inv_mass == 0.0 {
+        SymMat3::ZERO
+    } else if isotropic(i) && i.xx > 0.0 {
+        SymMat3::from_diagonal(Vec3::splat(1.0 / i.xx))
+    } else if bits & 56 != 0 {
+        // Restrict kinetic energy to the free world axes before inversion.
+        let locks = bits >> 3;
+        let mut free = locked(SymMat3::rotate_sym(Mat3::from_quat(rotation), i), locks);
+        // Pad at the same scale to keep the determinant test relative.
+        let pad = max_f32(free.xx, max_f32(free.yy, free.zz));
+        if locks & 1 != 0 {
+            free.xx = pad;
+        }
+        if locks & 2 != 0 {
+            free.yy = pad;
+        }
+        if locks & 4 != 0 {
+            free.zz = pad;
+        }
+        free.inverse_or_zero()
+    } else {
+        SymMat3::rotate_sym(Mat3::from_quat(rotation), i.inverse_or_zero())
+    };
+    locked(inv_i, bits >> 3)
 }
 pub(crate) fn isotropic(i: SymMat3) -> bool {
     i.xy == 0. && i.xz == 0. && i.yz == 0. && i.xx == i.yy && i.yy == i.zz

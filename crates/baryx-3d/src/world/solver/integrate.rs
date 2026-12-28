@@ -9,6 +9,12 @@ pub(in crate::world) struct Budget {
     pub(super) angular: Vec3,
     pub(super) inv_i: SymMat3,
     pub(super) local_inv_i: SymMat3,
+    pub(super) inertia: SymMat3,
+    pub(super) torque: Vec3,
+    pub(super) rotation: Quat,
+    pub(super) inv_mass: f32,
+    pub(super) linear_damping: f32,
+    pub(super) angular_damping: f32,
     pub(super) rot_epoch: u32,
     pub(super) bits: u8,
     pub(super) kinematic: bool,
@@ -18,22 +24,17 @@ pub(in crate::world) struct Budget {
 }
 impl Budget {
     #[inline]
-    pub(super) fn refresh_inertia<P: WorldPos3>(
-        &mut self,
-        b: &BodySim3d<P>,
-        v: &BodyState3d,
-        rot_epoch: u32,
-    ) -> bool {
+    pub(super) fn refresh_inertia(&mut self, v: &BodyState3d, rot_epoch: u32) -> bool {
         let r = self;
-        let q = v.delta_rot * b.rotation;
+        let q = v.delta_rot * r.rotation;
         let inv_i = if r.bits & 56 == 0 {
             SymMat3::rotate_sym(Mat3::from_quat(q), r.local_inv_i)
         } else {
-            b.world_inv_i(r.bits, q)
+            crate::body::compute_world_inv_i(r.inv_mass, r.inertia, r.bits, q)
         };
         if inv_i != r.inv_i {
             r.inv_i = inv_i;
-            r.angular = inv_i.mul_vec3(b.torque);
+            r.angular = inv_i.mul_vec3(r.torque);
             r.rot_epoch = rot_epoch;
             true
         } else {
@@ -42,26 +43,22 @@ impl Budget {
     }
 
     #[inline(always)]
-    pub(super) fn integrate_velocity<P: WorldPos3>(
-        &mut self,
-        b: &BodySim3d<P>,
-        v: &mut BodyState3d,
-    ) {
+    pub(super) fn integrate_velocity(&mut self, v: &mut BodyState3d) {
         let h = self.h;
         v.lin_vel = mask(
-            ((v.lin_vel + self.linear * h) * (1.0 / (1.0 + h * b.linear_damping)))
+            ((v.lin_vel + self.linear * h) * (1.0 / (1.0 + h * self.linear_damping)))
                 .flush_subnormal(),
             self.bits,
         );
         let mut w = mask(
-            (v.ang_vel + self.angular * h) * (1.0 / (1.0 + h * b.angular_damping)),
+            (v.ang_vel + self.angular * h) * (1.0 / (1.0 + h * self.angular_damping)),
             self.bits >> 3,
         );
         let cap = self.angular_cap();
         w = clamp_vec3_speed(w, cap);
         let w_max = max_f32(abs_f32(w.x), max_f32(abs_f32(w.y), abs_f32(w.z)));
-        let m = b.inertia;
-        if b.motion.gyro
+        let m = self.inertia;
+        if self.motion.gyro
             && w != Vec3::ZERO
             && w_max <= QUARANTINE_VELOCITY_LIMIT
             && (self.bits >> 3).count_ones() < 2
@@ -70,7 +67,7 @@ impl Budget {
             && m.zz > 0.
             && (m.xx != m.yy || m.yy != m.zz || m.xy != 0. || m.xz != 0. || m.yz != 0.)
         {
-            let q = v.delta_rot * b.rotation;
+            let q = v.delta_rot * self.rotation;
             if self.bits & 56 == 0 {
                 w = q.rotate(gyro(m, q.inv_rotate(w), h));
             } else {
@@ -246,6 +243,12 @@ impl<P: WorldPos3> World3dCore<P> {
             bits,
             h,
             motion: b.motion,
+            inertia: b.inertia,
+            torque: b.torque,
+            rotation: b.rotation,
+            inv_mass: b.inv_mass,
+            linear_damping: b.linear_damping,
+            angular_damping: b.angular_damping,
             linear: self.s.gravity * (if b.inv_mass > 0. { b.gravity_scale } else { 0. })
                 + product(b.force, rigid.inv_mass),
             angular: rigid.inv_i.mul_vec3(b.torque),
@@ -257,7 +260,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     .world_inv_i(bits, v.delta_rot * b.rotation)
                     .mul_vec3(b.torque);
             }
-            r.integrate_velocity(b, &mut v);
+            r.integrate_velocity(&mut v);
             r.integrate_position(&mut v);
         }
         r.finish_motion(&mut v);
@@ -276,6 +279,12 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut r = Budget {
             h: dt / steps as f32,
             motion: b.motion,
+            inertia: b.inertia,
+            torque: b.torque,
+            rotation: b.rotation,
+            inv_mass: b.inv_mass,
+            linear_damping: 0.,
+            angular_damping: 0.,
             linear: self.s.gravity * (if b.inv_mass > 0. { b.gravity_scale } else { 0. })
                 + Vec3::ZERO,
             bits: slot.locked_axes().0,
@@ -283,14 +292,9 @@ impl<P: WorldPos3> World3dCore<P> {
             bullet: slot.flags() & body_flags::IS_BULLET != 0,
             ..Default::default()
         };
-        let gravity_only = BodySim3d {
-            linear_damping: 0.,
-            angular_damping: 0.,
-            ..*b
-        };
         for _ in 0..steps {
             if !r.kinematic {
-                r.integrate_velocity(&gravity_only, &mut v);
+                r.integrate_velocity(&mut v);
             }
             r.integrate_position(&mut v);
         }

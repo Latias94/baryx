@@ -36,7 +36,7 @@ use pack::*;
 use patch::*;
 use simd_ops::*;
 use stages::Context;
-use step::{log_state, quarantine_pair, sanitize};
+use step::{log_rigid_state, log_state, quarantine_pair, sanitize};
 use store::*;
 
 // Exact, ordered inputs to greedy coloring. Full generational handles and

@@ -414,18 +414,14 @@ fn finish_projection_keeps_separated_warm_lane_out_of_events_and_digest() {
                     inv_i: one,
                 },
             };
-            patch_contact(
+            patch_finish(
                 s,
                 c,
                 &mut StaticSideA,
                 &mut b,
-                Pass::Finish,
-                0,
                 1,
-                one,
                 w.s.config,
                 &[true; W],
-                true,
                 true,
             );
             for i in 0..W {

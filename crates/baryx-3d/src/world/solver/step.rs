@@ -50,8 +50,7 @@ pub(super) fn sanitize(states: &mut [BodyState3d]) {
         }
     }
 }
-pub(super) fn log_state(
-    #[cfg(feature = "articulation")] trees: Option<&trees::Trees<impl WorldPos3>>,
+pub(super) fn log_rigid_state(
     log: &mut DeterminismLog,
     t: u64,
     stage: DeterminismStage,
@@ -64,12 +63,30 @@ pub(super) fn log_state(
         h.push_vec3(v.delta_pos)?;
         h.push_quat(v.delta_rot)?;
     }
-    #[cfg(feature = "articulation")]
-    if let Some(trees) = trees {
-        trees.hash(&mut h, true)?;
-    }
     log.record(t, stage, h.finalize());
     Ok(())
+}
+pub(super) fn log_state(
+    #[cfg(feature = "articulation")] trees: Option<&trees::Trees<impl WorldPos3>>,
+    log: &mut DeterminismLog,
+    t: u64,
+    stage: DeterminismStage,
+    states: &[BodyState3d],
+) -> Res {
+    #[cfg(feature = "articulation")]
+    if let Some(trees) = trees {
+        let mut h = CanonicalHasher::new("solver");
+        for v in states {
+            h.push_vec3(v.lin_vel)?;
+            h.push_vec3(v.ang_vel)?;
+            h.push_vec3(v.delta_pos)?;
+            h.push_quat(v.delta_rot)?;
+        }
+        trees.hash(&mut h, true)?;
+        log.record(t, stage, h.finalize());
+        return Ok(());
+    }
+    log_rigid_state(log, t, stage, states)
 }
 pub(in crate::world) fn kinematic_index(
     slots: &PagedCowVec<BodySlot, 256>,
@@ -535,6 +552,12 @@ impl<P: WorldPos3> World3dCore<P> {
                             angular,
                             inv_i,
                             local_inv_i,
+                            inertia: b.inertia,
+                            torque: b.torque,
+                            rotation: b.rotation,
+                            inv_mass: b.inv_mass,
+                            linear_damping: b.linear_damping,
+                            angular_damping: b.angular_damping,
                             rot_epoch: 0,
                             bits,
                             motion: b.motion,
@@ -654,6 +677,12 @@ impl<P: WorldPos3> World3dCore<P> {
                     angular,
                     inv_i,
                     local_inv_i,
+                    inertia: b.inertia,
+                    torque: b.torque,
+                    rotation: b.rotation,
+                    inv_mass: b.inv_mass,
+                    linear_damping: b.linear_damping,
+                    angular_damping: b.angular_damping,
                     rot_epoch: 0,
                     bits,
                     motion: b.motion,
@@ -751,9 +780,15 @@ impl<P: WorldPos3> World3dCore<P> {
             log: &mut self.log,
             scheduler,
         };
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         let result = if level.lanes() == 8 {
             ctx.run(level, w8)
         } else {
+            ctx.run(level, w4)
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        let result = {
+            let _ = w8;
             ctx.run(level, w4)
         };
         result?;

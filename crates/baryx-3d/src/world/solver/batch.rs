@@ -138,13 +138,13 @@ impl<const W: usize, D: Rows<W>> SimdDispatch for Refresh<'_, W, D> {
         }
     }
 }
-pub(super) fn refresh_batches<const W: usize, D: Rows<W>>(
+fn refresh_batches_4<D: Rows<4>>(
     level: SimdLevel,
     budget: &[Budget],
-    batches: &mut [Batch<W, D>],
+    batches: &mut [Batch<4, D>],
     rot_epoch: u32,
 ) {
-    dispatch_simd(
+    dispatch_simd_w4(
         level,
         Refresh {
             budget,
@@ -152,6 +152,14 @@ pub(super) fn refresh_batches<const W: usize, D: Rows<W>>(
             rot_epoch,
         },
     );
+}
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+fn refresh_batches_8<D: Rows<8>>(budget: &[Budget], batches: &mut [Batch<8, D>], rot_epoch: u32) {
+    let _ = dispatch_simd_w8(Refresh {
+        budget,
+        batches,
+        rot_epoch,
+    });
 }
 impl<const W: usize, D: Rows<W>> Storage<W, D> {
     pub(super) fn mass_chunk(&self, minimum: usize) -> usize {
@@ -217,8 +225,8 @@ pub(super) fn contact_pass_uses_pose(pass: Pass, step: u32, iter: u32) -> bool {
 }
 
 /// Shared contact-patch execution kernel used by both the fast gang path (`run_contact`) and
-/// the overflow / custom-constraint / articulation path (`Batch::run`), guaranteeing 0-bit
-/// parity across all scheduling paths.
+/// the overflow path (`OverflowContact`), guaranteeing 0-bit parity across all scheduling paths.
+/// Specialized by `const PASS: u8` so each pass compiles only its own small kernel.
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(debug_assertions), inline(always))]
 pub(super) fn solve_contact_patches<
@@ -226,6 +234,7 @@ pub(super) fn solve_contact_patches<
     C: ContactMass<S>,
     A: SideA<S, C>,
     const W: usize,
+    const PASS: u8,
     IOA: StateIo<W>,
     IOB: StateIo<W>,
 >(
@@ -237,7 +246,6 @@ pub(super) fn solve_contact_patches<
     len: usize,
     x: &mut IOA,
     y: &mut IOB,
-    pass: Pass,
     step: u32,
     iter: u32,
     cfg: SolverConfig,
@@ -245,22 +253,10 @@ pub(super) fn solve_contact_patches<
     all_active: bool,
     cold: bool,
 ) {
+    let pass = decode_pass(PASS);
     let pose = contact_pass_uses_pose(pass, step, iter);
     let mut a = A::gather(s, body_a, x, pose);
-    let mut b = if A::STATIC_B {
-        let z = X::splat(s, 0.);
-        let zero = V(z, z, z);
-        ContactBody {
-            v: zero,
-            w: zero,
-            p: zero,
-            q: zero,
-            qw: X::splat(s, 1.),
-            m: C::zero(s),
-        }
-    } else {
-        ContactBody::<S, C>::gather(s, body_b, y, pose)
-    };
+    let mut b = ContactBody::<S, C>::gather(s, body_b, y, pose);
     let h = h_col.read(s);
     let mut prev_scaled = false;
     for c in ::core::iter::once(&mut p.first).chain(&mut p.extra[..p.extra_len]) {
@@ -280,31 +276,11 @@ pub(super) fn solve_contact_patches<
             b.m = C::read(s, body_b);
             prev_scaled = false;
         }
-        if cold {
+        if PASS == Pass::Push as u8 && cold {
             if c.any_measure && step > 0 {
                 let n = c.normal.read(s);
                 let z = X::splat(s, 0.);
-                let one = X::splat(s, 1.);
-                let (da, db, translation) = if pose {
-                    (a.rotate_inv(n), A::rotate_b(&b, n), n.dot(a.sub_p(b.p)))
-                } else {
-                    (n, n, z)
-                };
-                let mut base = c.base.read(s);
-                if pose
-                    && c.has_skin_radius
-                    && let Some(cold_cols) = c.cold.as_deref()
-                {
-                    base = base
-                        + cold_cols.rad_b.read(s) * (db.dot(n) - one)
-                        + cold_cols.rad_a.read(s) * (da.dot(n) - one);
-                }
-                let gap = Gap {
-                    translation,
-                    da,
-                    db,
-                    base,
-                };
+                let gap = build_gap(s, c, &a, &b, n, pose);
                 let mut speeds = [z; 4];
                 for (k, pt) in c.points.iter().take(c.max_points).enumerate() {
                     let (ra, rb) = pt.arms(s);
@@ -335,41 +311,59 @@ pub(super) fn solve_contact_patches<
                 }
             }
         }
-        patch_contact(
-            s, c, &mut a, &mut b, pass, step, iter, h, cfg, active, all_active, pose,
-        );
-        // Rolling drag and the contact-plane impulse share angular DOFs.
-        // Refine this coupled system locally before releasing the batch.
-        if pass == Pass::Relax
-            && c.has_rolling
-            && let Some(cold_cols) = c.cold.as_deref()
-        {
-            let refine = from_fn(|i| active[i] && cold_cols.rolling.0[i] > 0. && c.count.0[i] > 1.);
-            if refine.iter().any(|&v| v) {
-                a.scatter(x, active, all_active);
-                if !A::STATIC_B {
-                    b.scatter(y, active, all_active);
+        if PASS == Pass::Relax as u8 {
+            let mut refine_left = 0u8;
+            let mut refine_mask = [false; W];
+            let mut use_refine = false;
+            loop {
+                let (lane_active, lane_all) = if use_refine {
+                    (&refine_mask, false)
+                } else {
+                    (active, all_active)
+                };
+                patch_relax(s, c, &mut a, &mut b, h, cfg, lane_active, lane_all, pose);
+                if use_refine {
+                    refine_left -= 1;
+                    if refine_left == 0 {
+                        a.scatter(x, &refine_mask, false);
+                        b.scatter(y, &refine_mask, false);
+                        a = A::gather(s, body_a, x, pose);
+                        b = ContactBody::<S, C>::gather(s, body_b, y, pose);
+                        break;
+                    }
+                    continue;
                 }
-                for _ in 0..3 {
-                    patch_contact(
-                        s, c, &mut a, &mut b, pass, step, iter, h, cfg, &refine, false, pose,
-                    );
+                // Rolling drag and the contact-plane impulse share angular DOFs.
+                // Refine this coupled system locally before releasing the batch.
+                if c.has_rolling
+                    && let Some(cold_cols) = c.cold.as_deref()
+                {
+                    refine_mask =
+                        from_fn(|i| active[i] && cold_cols.rolling.0[i] > 0. && c.count.0[i] > 1.);
+                    if refine_mask.iter().any(|&v| v) {
+                        a.scatter(x, active, all_active);
+                        b.scatter(y, active, all_active);
+                        use_refine = true;
+                        refine_left = 3;
+                        continue;
+                    }
                 }
-                a.scatter(x, &refine, false);
-                if !A::STATIC_B {
-                    b.scatter(y, &refine, false);
+                break;
+            }
+        } else {
+            match pass {
+                Pass::Warm => patch_warm(s, c, &mut a, &mut b, step, h, active, pose),
+                Pass::Propagate => {
+                    patch_propagate(s, c, &mut a, &mut b, iter, h, cfg, active, pose)
                 }
-                a = A::gather(s, body_a, x, pose);
-                if !A::STATIC_B {
-                    b = ContactBody::<S, C>::gather(s, body_b, y, pose);
-                }
+                Pass::Finish => patch_finish(s, c, &mut a, &mut b, iter, cfg, active, pose),
+                Pass::Push => patch_push(s, c, &mut a, &mut b, h, cfg, active, all_active, pose),
+                Pass::Relax => {}
             }
         }
     }
     a.scatter(x, active, all_active);
-    if !A::STATIC_B {
-        b.scatter(y, active, all_active);
-    }
+    b.scatter(y, active, all_active);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -446,6 +440,7 @@ impl<const W: usize> Batch<W, Patches<W>> {
         S: Simd,
         C: ContactMass<S>,
         A: SideA<S, C>,
+        const PASS: u8,
         IOA: StateIo<W>,
         IOB: StateIo<W>,
     >(
@@ -453,11 +448,11 @@ impl<const W: usize> Batch<W, Patches<W>> {
         s: S,
         x: &mut IOA,
         y: &mut IOB,
-        pass: Pass,
         step: u32,
         iter: u32,
         cfg: SolverConfig,
     ) {
+        let pass = decode_pass(PASS);
         let enabled = |r: Rate| {
             step < r.steps && (pass == Pass::Finish || pass == Pass::Propagate || iter < r.iters)
         };
@@ -474,8 +469,8 @@ impl<const W: usize> Batch<W, Patches<W>> {
                 *lane = i < self.len && !self.invalid[i] && (self.uniform || enabled(self.rate[i]));
             }
         }
-        let cold = !cfg.enable_warm_starting && pass == Pass::Push && iter == 0;
-        solve_contact_patches::<S, C, A, W, IOA, IOB>(
+        let cold = !cfg.enable_warm_starting && PASS == Pass::Push as u8 && iter == 0;
+        solve_contact_patches::<S, C, A, W, PASS, IOA, IOB>(
             s,
             &mut self.data,
             &self.a,
@@ -484,7 +479,6 @@ impl<const W: usize> Batch<W, Patches<W>> {
             self.len,
             x,
             y,
-            pass,
             step,
             iter,
             cfg,
@@ -664,18 +658,6 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     x.put(i, a.state);
                     y.put(i, b.state);
                 }
-            }
-            return;
-        }
-        if contact_pass_early_out(pass, iter, self.bounce, cfg) {
-            return;
-        }
-        if D::KIND == Kind::Contact {
-            if let View::Contact(p) = self.data.view() {
-                solve_contact_patches::<S, FullMass<S>, DynSideA<S, FullMass<S>>, W, _, _>(
-                    s, p, &self.a, &self.b, &self.h, self.len, x, y, pass, step, iter, cfg,
-                    &active, all_active, cold,
-                );
             }
             return;
         }
@@ -1172,175 +1154,256 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
 
 // A worker callback is a fresh codegen boundary. Re-enter the selected
 // target-feature context here so the whole arithmetic kernel can inline.
-pub(super) struct ContactKernel<
-    'a,
-    const W: usize,
-    const PASS: u8,
-    const STATIC_A: bool,
-    const ISO: bool,
-> {
-    pub(super) view: DisjointColorSlice<'a, BodyState3d, Batch<W, Patches<W>>, W>,
-    pub(super) step: u32,
-    pub(super) iter: u32,
-    pub(super) cfg: SolverConfig,
+#[inline(always)]
+pub(super) const fn decode_pass(pass: u8) -> Pass {
+    if pass == Pass::Warm as u8 {
+        Pass::Warm
+    } else if pass == Pass::Push as u8 {
+        Pass::Push
+    } else if pass == Pass::Relax as u8 {
+        Pass::Relax
+    } else if pass == Pass::Propagate as u8 {
+        Pass::Propagate
+    } else {
+        Pass::Finish
+    }
 }
-impl<const W: usize, const PASS: u8, const STATIC_A: bool, const ISO: bool> SimdDispatch
-    for ContactKernel<'_, W, PASS, STATIC_A, ISO>
+
+trait PairPolicy {
+    fn run_contact<S: Simd, const W: usize, const PASS: u8>(
+        simd: S,
+        view: DisjointColorSlice<'_, BodyState3d, Batch<W, Patches<W>>, W>,
+        step: u32,
+        iter: u32,
+        cfg: SolverConfig,
+    );
+    fn run_spherical<S: Simd, const W: usize>(
+        simd: S,
+        view: DisjointColorSlice<'_, BodyState3d, Batch<W, Anchors<W>>, W>,
+        pass: Pass,
+        step: u32,
+        iter: u32,
+        cfg: SolverConfig,
+    );
+}
+struct StaticIso;
+struct StaticFull;
+struct DynIso;
+struct DynFull;
+
+impl PairPolicy for StaticIso {
+    #[inline(always)]
+    fn run_contact<S: Simd, const W: usize, const PASS: u8>(
+        simd: S,
+        mut view: DisjointColorSlice<'_, BodyState3d, Batch<W, Patches<W>>, W>,
+        step: u32,
+        iter: u32,
+        cfg: SolverConfig,
+    ) {
+        view.for_each_batch_b_only_io(
+            #[inline(always)]
+            |batch, mut y| {
+                let mut dummy = DummyIo;
+                batch.run_contact::<S, IsoMass<S>, StaticSideA, PASS, _, _>(
+                    simd, &mut dummy, &mut y, step, iter, cfg,
+                )
+            },
+        );
+    }
+    #[inline(always)]
+    fn run_spherical<S: Simd, const W: usize>(
+        simd: S,
+        mut view: DisjointColorSlice<'_, BodyState3d, Batch<W, Anchors<W>>, W>,
+        pass: Pass,
+        step: u32,
+        iter: u32,
+        cfg: SolverConfig,
+    ) {
+        view.for_each_batch_b_only_io(
+            #[inline(always)]
+            |batch, mut y| {
+                let mut dummy = DummyIo;
+                batch.run_spherical::<S, IsoMass<S>, StaticSideA, _, _>(
+                    simd, &mut dummy, &mut y, pass, step, iter, cfg,
+                )
+            },
+        );
+    }
+}
+impl PairPolicy for StaticFull {
+    #[inline(always)]
+    fn run_contact<S: Simd, const W: usize, const PASS: u8>(
+        simd: S,
+        mut view: DisjointColorSlice<'_, BodyState3d, Batch<W, Patches<W>>, W>,
+        step: u32,
+        iter: u32,
+        cfg: SolverConfig,
+    ) {
+        view.for_each_batch_b_only_io(
+            #[inline(always)]
+            |batch, mut y| {
+                let mut dummy = DummyIo;
+                batch.run_contact::<S, FullMass<S>, StaticSideA, PASS, _, _>(
+                    simd, &mut dummy, &mut y, step, iter, cfg,
+                )
+            },
+        );
+    }
+    #[inline(always)]
+    fn run_spherical<S: Simd, const W: usize>(
+        simd: S,
+        mut view: DisjointColorSlice<'_, BodyState3d, Batch<W, Anchors<W>>, W>,
+        pass: Pass,
+        step: u32,
+        iter: u32,
+        cfg: SolverConfig,
+    ) {
+        view.for_each_batch_b_only_io(
+            #[inline(always)]
+            |batch, mut y| {
+                let mut dummy = DummyIo;
+                batch.run_spherical::<S, FullMass<S>, StaticSideA, _, _>(
+                    simd, &mut dummy, &mut y, pass, step, iter, cfg,
+                )
+            },
+        );
+    }
+}
+impl PairPolicy for DynIso {
+    #[inline(always)]
+    fn run_contact<S: Simd, const W: usize, const PASS: u8>(
+        simd: S,
+        mut view: DisjointColorSlice<'_, BodyState3d, Batch<W, Patches<W>>, W>,
+        step: u32,
+        iter: u32,
+        cfg: SolverConfig,
+    ) {
+        view.for_each_batch_io(
+            #[inline(always)]
+            |batch, mut x, mut y| {
+                batch.run_contact::<S, IsoMass<S>, DynSideA<S, IsoMass<S>>, PASS, _, _>(
+                    simd, &mut x, &mut y, step, iter, cfg,
+                )
+            },
+        );
+    }
+    #[inline(always)]
+    fn run_spherical<S: Simd, const W: usize>(
+        simd: S,
+        mut view: DisjointColorSlice<'_, BodyState3d, Batch<W, Anchors<W>>, W>,
+        pass: Pass,
+        step: u32,
+        iter: u32,
+        cfg: SolverConfig,
+    ) {
+        view.for_each_batch_io(
+            #[inline(always)]
+            |batch, mut x, mut y| {
+                batch.run_spherical::<S, IsoMass<S>, DynSideA<S, IsoMass<S>>, _, _>(
+                    simd, &mut x, &mut y, pass, step, iter, cfg,
+                )
+            },
+        );
+    }
+}
+impl PairPolicy for DynFull {
+    #[inline(always)]
+    fn run_contact<S: Simd, const W: usize, const PASS: u8>(
+        simd: S,
+        mut view: DisjointColorSlice<'_, BodyState3d, Batch<W, Patches<W>>, W>,
+        step: u32,
+        iter: u32,
+        cfg: SolverConfig,
+    ) {
+        view.for_each_batch_io(
+            #[inline(always)]
+            |batch, mut x, mut y| {
+                batch.run_contact::<S, FullMass<S>, DynSideA<S, FullMass<S>>, PASS, _, _>(
+                    simd, &mut x, &mut y, step, iter, cfg,
+                )
+            },
+        );
+    }
+    #[inline(always)]
+    fn run_spherical<S: Simd, const W: usize>(
+        simd: S,
+        mut view: DisjointColorSlice<'_, BodyState3d, Batch<W, Anchors<W>>, W>,
+        pass: Pass,
+        step: u32,
+        iter: u32,
+        cfg: SolverConfig,
+    ) {
+        view.for_each_batch_io(
+            #[inline(always)]
+            |batch, mut x, mut y| {
+                batch.run_spherical::<S, FullMass<S>, DynSideA<S, FullMass<S>>, _, _>(
+                    simd, &mut x, &mut y, pass, step, iter, cfg,
+                )
+            },
+        );
+    }
+}
+
+struct ContactKernel<'a, const W: usize, const PASS: u8, Pol> {
+    view: DisjointColorSlice<'a, BodyState3d, Batch<W, Patches<W>>, W>,
+    step: u32,
+    iter: u32,
+    cfg: SolverConfig,
+    _policy: ::core::marker::PhantomData<Pol>,
+}
+impl<const W: usize, const PASS: u8, Pol: PairPolicy> SimdDispatch
+    for ContactKernel<'_, W, PASS, Pol>
 {
     type Output = ();
     #[inline(always)]
-    fn call<S: Simd>(mut self, simd: S) {
+    fn call<S: Simd>(self, simd: S) {
         if W != S::LANES {
             return;
         }
-        let pass = if PASS == Pass::Warm as u8 {
-            Pass::Warm
-        } else if PASS == Pass::Push as u8 {
-            Pass::Push
-        } else if PASS == Pass::Relax as u8 {
-            Pass::Relax
-        } else if PASS == Pass::Propagate as u8 {
-            Pass::Propagate
-        } else {
-            Pass::Finish
-        };
-        if STATIC_A {
-            if ISO {
-                self.view.for_each_batch_b_only_io(
-                    #[inline(always)]
-                    |batch, mut y| {
-                        let mut dummy = DummyIo;
-                        batch.run_contact::<S, IsoMass<S>, StaticSideA, _, _>(
-                            simd, &mut dummy, &mut y, pass, self.step, self.iter, self.cfg,
-                        )
-                    },
-                );
-            } else {
-                self.view.for_each_batch_b_only_io(
-                    #[inline(always)]
-                    |batch, mut y| {
-                        let mut dummy = DummyIo;
-                        batch.run_contact::<S, FullMass<S>, StaticSideA, _, _>(
-                            simd, &mut dummy, &mut y, pass, self.step, self.iter, self.cfg,
-                        )
-                    },
-                );
-            }
-        } else if ISO {
-            self.view.for_each_batch_io(
-                #[inline(always)]
-                |batch, mut x, mut y| {
-                    batch.run_contact::<S, IsoMass<S>, DynSideA<S, IsoMass<S>>, _, _>(
-                        simd, &mut x, &mut y, pass, self.step, self.iter, self.cfg,
-                    )
-                },
-            );
-        } else {
-            self.view.for_each_batch_io(
-                #[inline(always)]
-                |batch, mut x, mut y| {
-                    batch.run_contact::<S, FullMass<S>, DynSideA<S, FullMass<S>>, _, _>(
-                        simd, &mut x, &mut y, pass, self.step, self.iter, self.cfg,
-                    )
-                },
-            );
-        }
+        Pol::run_contact::<S, W, PASS>(simd, self.view, self.step, self.iter, self.cfg);
     }
 }
-pub(super) struct SphericalKernel<
-    'a,
-    const W: usize,
-    const PASS: u8,
-    const STATIC_A: bool,
-    const ISO: bool,
-> {
-    pub(super) view: DisjointColorSlice<'a, BodyState3d, Batch<W, Anchors<W>>, W>,
-    pub(super) step: u32,
-    pub(super) iter: u32,
-    pub(super) cfg: SolverConfig,
+
+struct SphericalKernel<'a, const W: usize, const PASS: u8, Pol> {
+    view: DisjointColorSlice<'a, BodyState3d, Batch<W, Anchors<W>>, W>,
+    step: u32,
+    iter: u32,
+    cfg: SolverConfig,
+    _policy: ::core::marker::PhantomData<Pol>,
 }
-impl<const W: usize, const PASS: u8, const STATIC_A: bool, const ISO: bool> SimdDispatch
-    for SphericalKernel<'_, W, PASS, STATIC_A, ISO>
+impl<const W: usize, const PASS: u8, Pol: PairPolicy> SimdDispatch
+    for SphericalKernel<'_, W, PASS, Pol>
 {
     type Output = ();
     #[inline(always)]
-    fn call<S: Simd>(mut self, simd: S) {
+    fn call<S: Simd>(self, simd: S) {
         if W != S::LANES {
             return;
         }
-        let pass = if PASS == Pass::Warm as u8 {
-            Pass::Warm
-        } else if PASS == Pass::Push as u8 {
-            Pass::Push
-        } else {
-            Pass::Relax
-        };
-        if STATIC_A {
-            if ISO {
-                self.view.for_each_batch_b_only_io(
-                    #[inline(always)]
-                    |batch, mut y| {
-                        let mut dummy = DummyIo;
-                        batch.run_spherical::<S, IsoMass<S>, StaticSideA, _, _>(
-                            simd, &mut dummy, &mut y, pass, self.step, self.iter, self.cfg,
-                        )
-                    },
-                );
-            } else {
-                self.view.for_each_batch_b_only_io(
-                    #[inline(always)]
-                    |batch, mut y| {
-                        let mut dummy = DummyIo;
-                        batch.run_spherical::<S, FullMass<S>, StaticSideA, _, _>(
-                            simd, &mut dummy, &mut y, pass, self.step, self.iter, self.cfg,
-                        )
-                    },
-                );
-            }
-        } else if ISO {
-            self.view.for_each_batch_io(
-                #[inline(always)]
-                |batch, mut x, mut y| {
-                    batch.run_spherical::<S, IsoMass<S>, DynSideA<S, IsoMass<S>>, _, _>(
-                        simd, &mut x, &mut y, pass, self.step, self.iter, self.cfg,
-                    )
-                },
-            );
-        } else {
-            self.view.for_each_batch_io(
-                #[inline(always)]
-                |batch, mut x, mut y| {
-                    batch.run_spherical::<S, FullMass<S>, DynSideA<S, FullMass<S>>, _, _>(
-                        simd, &mut x, &mut y, pass, self.step, self.iter, self.cfg,
-                    )
-                },
-            );
-        }
+        Pol::run_spherical(
+            simd,
+            self.view,
+            decode_pass(PASS),
+            self.step,
+            self.iter,
+            self.cfg,
+        );
     }
 }
-pub(super) struct Kernel<'a, const W: usize, D, const PASS: u8> {
-    pub(super) view: DisjointColorSlice<'a, BodyState3d, Batch<W, D>, W>,
-    pub(super) step: u32,
-    pub(super) iter: u32,
-    pub(super) cfg: SolverConfig,
-    pub(super) paths: &'a crate::path::PathRegistry,
+
+struct JointsKernel<'a, const W: usize, const PASS: u8> {
+    view: DisjointColorSlice<'a, BodyState3d, Batch<W, Joints<W>>, W>,
+    step: u32,
+    iter: u32,
+    cfg: SolverConfig,
+    paths: &'a crate::path::PathRegistry,
 }
-impl<const W: usize, D: Rows<W>, const PASS: u8> SimdDispatch for Kernel<'_, W, D, PASS> {
+impl<const W: usize, const PASS: u8> SimdDispatch for JointsKernel<'_, W, PASS> {
     type Output = ();
     #[inline(always)]
     fn call<S: Simd>(mut self, simd: S) {
         if W == S::LANES {
-            let pass = if PASS == Pass::Warm as u8 {
-                Pass::Warm
-            } else if PASS == Pass::Push as u8 {
-                Pass::Push
-            } else if PASS == Pass::Relax as u8 {
-                Pass::Relax
-            } else if PASS == Pass::Propagate as u8 {
-                Pass::Propagate
-            } else {
-                Pass::Finish
-            };
+            let pass = decode_pass(PASS);
             self.view.for_each_batch(
                 #[inline(always)]
                 |batch, x, y| {
@@ -1351,87 +1414,69 @@ impl<const W: usize, D: Rows<W>, const PASS: u8> SimdDispatch for Kernel<'_, W, 
     }
 }
 
-pub(super) struct Task<'a, const W: usize> {
+pub(super) struct OverflowArgs<'a, const W: usize> {
     pub(super) level: SimdLevel,
     pub(super) states: &'a mut [BodyState3d],
     pub(super) read: &'a [BodyState3d],
     pub(super) indices: &'a [([u32; W], [u32; W])],
-    pub(super) proof: Option<VerifiedColorPairs<'a, W>>,
     pub(super) pass: Pass,
     pub(super) step: u32,
     pub(super) iter: u32,
     pub(super) cfg: SolverConfig,
     pub(super) paths: &'a crate::path::PathRegistry,
-    pub(super) scheduler: &'a dyn TaskScheduler,
-    pub(super) count: usize,
-}
-impl<const W: usize> Task<'_, W> {
-    pub(super) fn execute<D: Rows<W>>(self, batches: &mut [Batch<W, D>]) -> Res {
-        let Some(v) = self.proof.as_ref() else {
-            return dispatch_simd(
-                self.level,
-                Overflow {
-                    task: self,
-                    batches,
-                },
-            );
-        };
-        let Self {
-            level,
-            states,
-            read,
-            pass,
-            step,
-            iter,
-            cfg,
-            paths,
-            scheduler,
-            count,
-            ..
-        } = self;
-        baryx_core::disjoint::run_verified_color_stage_with_grain(
-            states,
-            read,
-            v,
-            batches,
-            count,
-            scheduler,
-            cfg.min_parallel_color_constraints,
-            if D::KIND == Kind::Spherical { 128 } else { 32 },
-            |view| {
-                // One target-feature function per pass, with no vector ABI
-                // between the loop and its gather, solve and scatter.
-                macro_rules! apply {
-                    ($phase:ident) => {
-                        dispatch_simd(
-                            level,
-                            Kernel::<W, D, { Pass::$phase as u8 }> {
-                                view,
-                                step,
-                                iter,
-                                cfg,
-                                paths,
-                            },
-                        )
-                    };
-                }
-                match pass {
-                    Pass::Warm => apply!(Warm),
-                    Pass::Push => apply!(Push),
-                    Pass::Relax => apply!(Relax),
-                    Pass::Finish => apply!(Finish),
-                    Pass::Propagate => apply!(Propagate),
-                }
-            },
-        )
-    }
 }
 
 // Overflow has serial dependencies, but its arithmetic still needs the same
 // target-feature boundary. Commit lane zero before gathering the next row.
-pub(super) struct Overflow<'a, 'b, const W: usize, D> {
-    pub(super) task: Task<'a, W>,
-    pub(super) batches: &'b mut [Batch<W, D>],
+struct OverflowContact<'a, 'b, const W: usize, const PASS: u8> {
+    args: OverflowArgs<'a, W>,
+    batches: &'b mut [Batch<W, Patches<W>>],
+}
+impl<const W: usize, const PASS: u8> SimdDispatch for OverflowContact<'_, '_, W, PASS> {
+    type Output = Res;
+    #[inline(always)]
+    fn call<S: Simd>(self, simd: S) -> Res {
+        if S::LANES != W {
+            return Err(BAD);
+        }
+        let OverflowArgs {
+            states,
+            read,
+            indices,
+            step,
+            iter,
+            cfg,
+            ..
+        } = self.args;
+        for (batch, (x, y)) in self.batches.iter_mut().zip(indices) {
+            debug_assert_eq!(batch.len, 1);
+            let get = |id| {
+                if is_dynamic_state(id) {
+                    states[decode_state_index(id)]
+                } else {
+                    read[decode_state_index(id)]
+                }
+            };
+            let mut a = x.map(get);
+            let mut b = y.map(get);
+            batch.run_contact::<S, FullMass<S>, DynSideA<S, FullMass<S>>, PASS, _, _>(
+                simd, &mut a, &mut b, step, iter, cfg,
+            );
+            for (id, st) in [(x[0], a[0]), (y[0], b[0])] {
+                if is_dynamic_state(id) {
+                    let dst = &mut states[decode_state_index(id)];
+                    dst.lin_vel = st.lin_vel;
+                    dst.ang_vel = st.ang_vel;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Overflow<'a, 'b, const W: usize, D> {
+    args: OverflowArgs<'a, W>,
+    batches: &'b mut [Batch<W, D>],
 }
 impl<const W: usize, D: Rows<W>> SimdDispatch for Overflow<'_, '_, W, D> {
     type Output = Res;
@@ -1440,7 +1485,7 @@ impl<const W: usize, D: Rows<W>> SimdDispatch for Overflow<'_, '_, W, D> {
         if S::LANES != W {
             return Err(BAD);
         }
-        let Task {
+        let OverflowArgs {
             states,
             read,
             indices,
@@ -1450,7 +1495,7 @@ impl<const W: usize, D: Rows<W>> SimdDispatch for Overflow<'_, '_, W, D> {
             cfg,
             paths,
             ..
-        } = self.task;
+        } = self.args;
         for (batch, (x, y)) in self.batches.iter_mut().zip(indices) {
             debug_assert_eq!(batch.len, 1);
             let get = |id| {
@@ -1472,6 +1517,395 @@ impl<const W: usize, D: Rows<W>> SimdDispatch for Overflow<'_, '_, W, D> {
             }
         }
         Ok(())
+    }
+}
+
+/// Non-generic crate-local solver dispatch boundary keyed by SIMD lane width.
+/// Keeps every solver kernel monomorphized once inside `baryx-3d` rather than
+/// re-instantiating per `<P: WorldPos3>` in downstream crates.
+pub(super) struct Width<const W: usize>;
+
+pub(super) trait LaneDispatch<const W: usize> {
+    fn refresh_contacts(
+        level: SimdLevel,
+        budget: &[Budget],
+        batches: &mut [Batch<W, Patches<W>>],
+        rot_epoch: u32,
+    );
+    fn refresh_spherical(
+        level: SimdLevel,
+        budget: &[Budget],
+        batches: &mut [Batch<W, Anchors<W>>],
+        rot_epoch: u32,
+    );
+    fn refresh_joints(
+        level: SimdLevel,
+        budget: &[Budget],
+        batches: &mut [Batch<W, Joints<W>>],
+        rot_epoch: u32,
+    );
+    #[allow(clippy::too_many_arguments)]
+    fn contact_slice(
+        level: SimdLevel,
+        view: DisjointColorSlice<'_, BodyState3d, Batch<W, Patches<W>>, W>,
+        pass: Pass,
+        step: u32,
+        iter: u32,
+        cfg: SolverConfig,
+        static_a: bool,
+        iso: bool,
+    );
+    #[allow(clippy::too_many_arguments)]
+    fn spherical_slice(
+        level: SimdLevel,
+        view: DisjointColorSlice<'_, BodyState3d, Batch<W, Anchors<W>>, W>,
+        pass: Pass,
+        step: u32,
+        iter: u32,
+        cfg: SolverConfig,
+        static_a: bool,
+        iso: bool,
+    );
+    fn joints_slice(
+        level: SimdLevel,
+        view: DisjointColorSlice<'_, BodyState3d, Batch<W, Joints<W>>, W>,
+        pass: Pass,
+        step: u32,
+        iter: u32,
+        cfg: SolverConfig,
+        paths: &crate::path::PathRegistry,
+    );
+    fn overflow_contacts(args: OverflowArgs<'_, W>, batches: &mut [Batch<W, Patches<W>>]) -> Res;
+    fn overflow_spherical(args: OverflowArgs<'_, W>, batches: &mut [Batch<W, Anchors<W>>]) -> Res;
+    fn overflow_joints(args: OverflowArgs<'_, W>, batches: &mut [Batch<W, Joints<W>>]) -> Res;
+    fn solve_island_group(
+        level: SimdLevel,
+        group: &mut IslandGroup<W>,
+        cfg: SolverConfig,
+        paths: &crate::path::PathRegistry,
+        sample: bool,
+    );
+}
+
+#[inline(always)]
+fn run_w4<F: SimdDispatch<Output = ()>>(level: SimdLevel, f: F) {
+    dispatch_simd_w4(level, f);
+}
+
+#[inline(always)]
+fn run_w4_res<F: SimdDispatch<Output = Res>>(level: SimdLevel, f: F) -> Res {
+    dispatch_simd_w4(level, f)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+fn run_w8<F: SimdDispatch<Output = ()>>(_level: SimdLevel, f: F) {
+    let _ = dispatch_simd_w8(f);
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+fn run_w8_res<F: SimdDispatch<Output = Res>>(_level: SimdLevel, f: F) -> Res {
+    dispatch_simd_w8(f).ok_or(BAD)?
+}
+
+macro_rules! dispatch_overflow_contacts {
+    ($runner:ident, $W:literal, $args:expr, $batches:expr) => {{
+        let level = $args.level;
+        match $args.pass {
+            Pass::Warm => $runner(
+                level,
+                OverflowContact::<$W, { Pass::Warm as u8 }> {
+                    args: $args,
+                    batches: $batches,
+                },
+            ),
+            Pass::Push => $runner(
+                level,
+                OverflowContact::<$W, { Pass::Push as u8 }> {
+                    args: $args,
+                    batches: $batches,
+                },
+            ),
+            Pass::Relax => $runner(
+                level,
+                OverflowContact::<$W, { Pass::Relax as u8 }> {
+                    args: $args,
+                    batches: $batches,
+                },
+            ),
+            Pass::Finish => $runner(
+                level,
+                OverflowContact::<$W, { Pass::Finish as u8 }> {
+                    args: $args,
+                    batches: $batches,
+                },
+            ),
+            Pass::Propagate => $runner(
+                level,
+                OverflowContact::<$W, { Pass::Propagate as u8 }> {
+                    args: $args,
+                    batches: $batches,
+                },
+            ),
+        }
+    }};
+}
+
+macro_rules! dispatch_contact_policy {
+    ($runner:ident, $level:expr, $W:literal, $view:expr, $pass:expr, $step:expr, $iter:expr, $cfg:expr, $static_a:expr, $iso:expr) => {{
+        macro_rules! go {
+            ($phase:ident, $pol:ty) => {
+                $runner(
+                    $level,
+                    ContactKernel::<$W, { Pass::$phase as u8 }, $pol> {
+                        view: $view,
+                        step: $step,
+                        iter: $iter,
+                        cfg: $cfg,
+                        _policy: ::core::marker::PhantomData,
+                    },
+                )
+            };
+        }
+        macro_rules! by_pol {
+            ($phase:ident) => {
+                match ($static_a, $iso) {
+                    (true, true) => go!($phase, StaticIso),
+                    (true, false) => go!($phase, StaticFull),
+                    (false, true) => go!($phase, DynIso),
+                    (false, false) => go!($phase, DynFull),
+                }
+            };
+        }
+        match $pass {
+            Pass::Warm => by_pol!(Warm),
+            Pass::Push => by_pol!(Push),
+            Pass::Relax => by_pol!(Relax),
+            Pass::Finish => by_pol!(Finish),
+            Pass::Propagate => by_pol!(Propagate),
+        }
+    }};
+}
+
+macro_rules! dispatch_spherical_policy {
+    ($runner:ident, $level:expr, $W:literal, $view:expr, $pass:expr, $step:expr, $iter:expr, $cfg:expr, $static_a:expr, $iso:expr) => {{
+        macro_rules! go {
+            ($phase:ident, $pol:ty) => {
+                $runner(
+                    $level,
+                    SphericalKernel::<$W, { Pass::$phase as u8 }, $pol> {
+                        view: $view,
+                        step: $step,
+                        iter: $iter,
+                        cfg: $cfg,
+                        _policy: ::core::marker::PhantomData,
+                    },
+                )
+            };
+        }
+        macro_rules! by_pol {
+            ($phase:ident) => {
+                match ($static_a, $iso) {
+                    (true, true) => go!($phase, StaticIso),
+                    (true, false) => go!($phase, StaticFull),
+                    (false, true) => go!($phase, DynIso),
+                    (false, false) => go!($phase, DynFull),
+                }
+            };
+        }
+        match $pass {
+            Pass::Warm => by_pol!(Warm),
+            Pass::Push => by_pol!(Push),
+            Pass::Relax => by_pol!(Relax),
+            Pass::Finish | Pass::Propagate => {}
+        }
+    }};
+}
+
+macro_rules! dispatch_joints_pass {
+    ($runner:ident, $level:expr, $W:literal, $view:expr, $pass:expr, $step:expr, $iter:expr, $cfg:expr, $paths:expr) => {{
+        macro_rules! go {
+            ($phase:ident) => {
+                $runner(
+                    $level,
+                    JointsKernel::<$W, { Pass::$phase as u8 }> {
+                        view: $view,
+                        step: $step,
+                        iter: $iter,
+                        cfg: $cfg,
+                        paths: $paths,
+                    },
+                )
+            };
+        }
+        match $pass {
+            Pass::Warm => go!(Warm),
+            Pass::Push => go!(Push),
+            Pass::Relax => go!(Relax),
+            Pass::Finish | Pass::Propagate => {}
+        }
+    }};
+}
+
+impl LaneDispatch<4> for Width<4> {
+    fn refresh_contacts(
+        level: SimdLevel,
+        budget: &[Budget],
+        batches: &mut [Batch<4, Patches<4>>],
+        rot_epoch: u32,
+    ) {
+        refresh_batches_4(level, budget, batches, rot_epoch);
+    }
+    fn refresh_spherical(
+        level: SimdLevel,
+        budget: &[Budget],
+        batches: &mut [Batch<4, Anchors<4>>],
+        rot_epoch: u32,
+    ) {
+        refresh_batches_4(level, budget, batches, rot_epoch);
+    }
+    fn refresh_joints(
+        level: SimdLevel,
+        budget: &[Budget],
+        batches: &mut [Batch<4, Joints<4>>],
+        rot_epoch: u32,
+    ) {
+        refresh_batches_4(level, budget, batches, rot_epoch);
+    }
+    fn contact_slice(
+        level: SimdLevel,
+        view: DisjointColorSlice<'_, BodyState3d, Batch<4, Patches<4>>, 4>,
+        pass: Pass,
+        step: u32,
+        iter: u32,
+        cfg: SolverConfig,
+        static_a: bool,
+        iso: bool,
+    ) {
+        dispatch_contact_policy!(run_w4, level, 4, view, pass, step, iter, cfg, static_a, iso);
+    }
+    fn spherical_slice(
+        level: SimdLevel,
+        view: DisjointColorSlice<'_, BodyState3d, Batch<4, Anchors<4>>, 4>,
+        pass: Pass,
+        step: u32,
+        iter: u32,
+        cfg: SolverConfig,
+        static_a: bool,
+        iso: bool,
+    ) {
+        dispatch_spherical_policy!(run_w4, level, 4, view, pass, step, iter, cfg, static_a, iso);
+    }
+    fn joints_slice(
+        level: SimdLevel,
+        view: DisjointColorSlice<'_, BodyState3d, Batch<4, Joints<4>>, 4>,
+        pass: Pass,
+        step: u32,
+        iter: u32,
+        cfg: SolverConfig,
+        paths: &crate::path::PathRegistry,
+    ) {
+        dispatch_joints_pass!(run_w4, level, 4, view, pass, step, iter, cfg, paths);
+    }
+    fn overflow_contacts(args: OverflowArgs<'_, 4>, batches: &mut [Batch<4, Patches<4>>]) -> Res {
+        dispatch_overflow_contacts!(run_w4_res, 4, args, batches)
+    }
+    fn overflow_spherical(args: OverflowArgs<'_, 4>, batches: &mut [Batch<4, Anchors<4>>]) -> Res {
+        dispatch_simd_w4(args.level, Overflow { args, batches })
+    }
+    fn overflow_joints(args: OverflowArgs<'_, 4>, batches: &mut [Batch<4, Joints<4>>]) -> Res {
+        dispatch_simd_w4(args.level, Overflow { args, batches })
+    }
+    fn solve_island_group(
+        level: SimdLevel,
+        group: &mut IslandGroup<4>,
+        cfg: SolverConfig,
+        paths: &crate::path::PathRegistry,
+        sample: bool,
+    ) {
+        solve_island_group_4(level, group, cfg, paths, sample);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+impl LaneDispatch<8> for Width<8> {
+    fn refresh_contacts(
+        _level: SimdLevel,
+        budget: &[Budget],
+        batches: &mut [Batch<8, Patches<8>>],
+        rot_epoch: u32,
+    ) {
+        refresh_batches_8(budget, batches, rot_epoch);
+    }
+    fn refresh_spherical(
+        _level: SimdLevel,
+        budget: &[Budget],
+        batches: &mut [Batch<8, Anchors<8>>],
+        rot_epoch: u32,
+    ) {
+        refresh_batches_8(budget, batches, rot_epoch);
+    }
+    fn refresh_joints(
+        _level: SimdLevel,
+        budget: &[Budget],
+        batches: &mut [Batch<8, Joints<8>>],
+        rot_epoch: u32,
+    ) {
+        refresh_batches_8(budget, batches, rot_epoch);
+    }
+    fn contact_slice(
+        level: SimdLevel,
+        view: DisjointColorSlice<'_, BodyState3d, Batch<8, Patches<8>>, 8>,
+        pass: Pass,
+        step: u32,
+        iter: u32,
+        cfg: SolverConfig,
+        static_a: bool,
+        iso: bool,
+    ) {
+        dispatch_contact_policy!(run_w8, level, 8, view, pass, step, iter, cfg, static_a, iso);
+    }
+    fn spherical_slice(
+        level: SimdLevel,
+        view: DisjointColorSlice<'_, BodyState3d, Batch<8, Anchors<8>>, 8>,
+        pass: Pass,
+        step: u32,
+        iter: u32,
+        cfg: SolverConfig,
+        static_a: bool,
+        iso: bool,
+    ) {
+        dispatch_spherical_policy!(run_w8, level, 8, view, pass, step, iter, cfg, static_a, iso);
+    }
+    fn joints_slice(
+        level: SimdLevel,
+        view: DisjointColorSlice<'_, BodyState3d, Batch<8, Joints<8>>, 8>,
+        pass: Pass,
+        step: u32,
+        iter: u32,
+        cfg: SolverConfig,
+        paths: &crate::path::PathRegistry,
+    ) {
+        dispatch_joints_pass!(run_w8, level, 8, view, pass, step, iter, cfg, paths);
+    }
+    fn overflow_contacts(args: OverflowArgs<'_, 8>, batches: &mut [Batch<8, Patches<8>>]) -> Res {
+        dispatch_overflow_contacts!(run_w8_res, 8, args, batches)
+    }
+    fn overflow_spherical(args: OverflowArgs<'_, 8>, batches: &mut [Batch<8, Anchors<8>>]) -> Res {
+        dispatch_simd_w8(Overflow { args, batches }).ok_or(BAD)?
+    }
+    fn overflow_joints(args: OverflowArgs<'_, 8>, batches: &mut [Batch<8, Joints<8>>]) -> Res {
+        dispatch_simd_w8(Overflow { args, batches }).ok_or(BAD)?
+    }
+    fn solve_island_group(
+        _level: SimdLevel,
+        group: &mut IslandGroup<8>,
+        cfg: SolverConfig,
+        paths: &crate::path::PathRegistry,
+        sample: bool,
+    ) {
+        solve_island_group_8(group, cfg, paths, sample);
     }
 }
 
