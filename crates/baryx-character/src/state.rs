@@ -51,6 +51,8 @@ pub(crate) fn finite(valid: bool) -> Result {
     valid.then_some(()).ok_or(PhysicsError::NonFinite)
 }
 
+// Structural checks for rigid handles in settings and rollback payloads. Live
+// query targets are resolved by the world, where the owner table is available.
 pub(crate) fn live_body(id: BodyId) -> bool {
     !id.is_null() && id.generation & 1 == 1
 }
@@ -478,7 +480,7 @@ pub enum GroundState {
 /// A character contact with normals pointing from the target toward the character.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CharacterContact<V, P = V> {
-    /// Rigid body, or an even-generation collider key for a 3D articulation.
+    /// Rigid body, or the collider key for a 3D articulation.
     /// Use the shape to resolve the link. Peers have a null body.
     pub body: BodyId,
     /// Target fixture or instance (`ShapeId::NULL` when `peer` is `Some`).
@@ -521,7 +523,7 @@ impl<V, P> CharacterContact<V, P> {
         if self.peer.is_some() {
             2
         } else {
-            u8::from(self.body.generation & 1 == 0)
+            u8::from(!live_body(self.body))
         }
     }
 
@@ -723,7 +725,7 @@ pub(crate) struct Surface {
 
 fn valid_surface<V: Vector>(body: BodyId, shape: ShapeId) -> bool {
     (live_body(body) && live_shape(shape))
-        || (V::LINKS && !shape.is_null() && shape.generation & 1 == 0 && body.raw() == shape.raw())
+        || (V::LINKS && !shape.is_null() && !live_shape(shape) && body.raw() == shape.raw())
 }
 
 impl Surface {

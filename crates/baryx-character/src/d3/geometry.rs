@@ -487,37 +487,22 @@ pub(super) fn link_id<P: WorldPos3>(
     world: &baryx_3d::World3dCore<P>,
     body: BodyId,
 ) -> Option<baryx_3d::ArticulationLinkId> {
-    if body.generation & 1 != 0 || body.is_null() {
-        return None;
+    match world.resolve_query_target(ShapeId::from_raw(body.index, body.generation))? {
+        baryx_3d::ResolvedQueryTarget3d::ArticulationLink { link, .. } => Some(link),
+        baryx_3d::ResolvedQueryTarget3d::Rigid { .. } => None,
     }
-    world
-        .articulation_shape(ShapeId::from_raw(body.index, body.generation))
-        .map(|(id, _)| id)
 }
 
 pub(super) fn descriptor<P: WorldPos3>(
     world: &baryx_3d::World3dCore<P>,
     shape: ShapeId,
 ) -> Option<&baryx_3d::ShapeDesc3d> {
-    if shape.generation & 1 == 0 {
-        world.articulation_shape(shape).map(|(_, desc)| desc)
-    } else {
-        world.shape(shape)
+    match world.resolve_query_target(shape)? {
+        baryx_3d::ResolvedQueryTarget3d::ArticulationLink { shape, .. } => {
+            world.articulation_shape(shape).map(|(_, desc)| desc)
+        }
+        baryx_3d::ResolvedQueryTarget3d::Rigid { shape, .. } => world.shape(shape),
     }
-}
-
-pub(super) fn material(shape: &Shape3d, sub: u32, fallback: u16) -> u32 {
-    let id = match shape.baked() {
-        Shape3d::TriMesh(mesh) => mesh.surface_by_subshape(sub).map(|(_, id)| id),
-        Shape3d::HeightField(g) => g
-            .decode_subshape_id(sub)
-            .map(|(x, z, _)| g.cell_material(x, z)),
-        Shape3d::Voxels(g) => g
-            .decode_subshape_id(sub)
-            .map(|(x, y, z, _, _)| g.cell_material(x, y, z)),
-        _ => None,
-    };
-    u32::from(id.filter(|&id| id != 0).unwrap_or(fallback))
 }
 
 impl<P: WorldPos3> CharacterContact<Vec3, P> {
@@ -527,12 +512,13 @@ impl<P: WorldPos3> CharacterContact<Vec3, P> {
         if self.peer.is_some() {
             return None;
         }
-        if self.shape.generation & 1 == 0 {
-            world
-                .articulation_shape(self.shape)
-                .map(|(id, _)| QueryTarget3d::ArticulationLink(id))
-        } else {
-            world.shape_owner(self.shape).map(QueryTarget3d::RigidBody)
+        match world.resolve_query_target(self.shape)? {
+            baryx_3d::ResolvedQueryTarget3d::ArticulationLink { link, .. } => {
+                Some(QueryTarget3d::ArticulationLink(link))
+            }
+            baryx_3d::ResolvedQueryTarget3d::Rigid { body, .. } => {
+                Some(QueryTarget3d::RigidBody(body))
+            }
         }
     }
 

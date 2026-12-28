@@ -222,10 +222,8 @@ pub(super) fn prepare_pushes<V: Vector, P: Position<V>>(
                     .is_some_and(|s| s.peer.is_none() && s.body == contact.body)
             {
                 state.carry()
-            } else if V::LINKS && contact.body.generation & 1 == 0 {
-                contact.velocity
             } else {
-                scene.contact_velocity(contact).unwrap_or(V::ZERO)
+                scene.impact_target_velocity(contact)
             };
             let pen = max_f32(-contact.separation - cfg.tolerance, 0.);
             let pen_speed = if pen > 0. {
@@ -233,7 +231,6 @@ pub(super) fn prepare_pushes<V: Vector, P: Position<V>>(
             } else {
                 0.
             };
-            let closing_speed = (other - velocity).dot(normal) + pen_speed;
             let Some(inverse_mass) = scene.inverse_mass(contact.body, contact.position, normal)
             else {
                 continue;
@@ -241,10 +238,15 @@ pub(super) fn prepare_pushes<V: Vector, P: Position<V>>(
             if inverse_mass <= 0. {
                 continue;
             }
-            let impulse_mag = closing_speed / (inverse_mass + cfg.inverse_mass);
-            if !impulse_mag.is_finite() || impulse_mag <= 0. {
+            let Ok(impulse_mag) = super::impulse::normal_impulse(
+                other - velocity,
+                normal,
+                pen_speed,
+                [inverse_mass, cfg.inverse_mass],
+                0.,
+            ) else {
                 continue;
-            }
+            };
             let mut impulse_vec = (-normal * impulse_mag).clean();
             if g_dir != V::ZERO {
                 let down_comp = impulse_vec.dot(g_dir);
@@ -272,11 +274,7 @@ pub(super) fn prepare_pushes<V: Vector, P: Position<V>>(
 
     // Fair proportional budget distribution across both rigid bodies and articulation links.
     let total: f32 = scratch.push_candidates.iter().map(|(m, _)| *m).sum();
-    let scale = if total > budget && total > 0. {
-        budget / total
-    } else {
-        1.0
-    };
+    let scale = super::impulse::push_budget_scale(total, budget);
     for &(_, mut push) in &scratch.push_candidates {
         if scale < 1.0 {
             push.impulse = (push.impulse * scale).clean();

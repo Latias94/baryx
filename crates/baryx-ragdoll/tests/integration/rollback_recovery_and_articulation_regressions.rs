@@ -14,6 +14,56 @@ fn asset(n: usize) -> RagdollAsset3d {
 fn pose(x: f32) -> BodyPose3d {
     BodyPose3d::new(Vec3::new(x, 2., 0.), Quat::IDENTITY)
 }
+#[cfg(feature = "articulation")]
+#[test]
+fn articulated_control_prepares_once_per_tick_across_rollback() {
+    let mut world = World3d::new();
+    let asset = asset(2);
+    let local: Vec<_> = asset.bones().iter().map(|bone| bone.bind_pose).collect();
+    let mut ragdoll = ArticulatedRagdoll3d::spawn(&mut world, asset, pose(0.)).unwrap();
+    let gains = RagdollDrive3d {
+        stiffness: 100.,
+        damping: 10.,
+        max_torque: 50.,
+    };
+    let mut unprepared = Vec::new();
+    ragdoll.capture_state(&mut unprepared);
+    ragdoll
+        .prepare_control(&mut world, &local, gains, DT)
+        .unwrap();
+    let mut prepared = Vec::new();
+    ragdoll.capture_state(&mut prepared);
+    assert_ne!(prepared, unprepared);
+    let mut snapshot = World3dSnapshot::default();
+    world.capture_snapshot(&mut snapshot);
+    let expected = world.state_digest(DigestMode::ExactInternal).unwrap();
+
+    world.step(DT).unwrap();
+    ragdoll.step_control(&mut world, &local, gains, DT).unwrap();
+    world.restore_snapshot(&snapshot).unwrap();
+    ragdoll.restore_state(&prepared).unwrap();
+    assert_eq!(
+        ragdoll.prepare_control(&mut world, &local, gains, DT),
+        Err(baryx_3d::PhysicsError::InvalidParameter)
+    );
+    assert_eq!(
+        ragdoll.step_control(&mut world, &local, gains, DT),
+        Err(baryx_3d::PhysicsError::InvalidParameter)
+    );
+    assert_eq!(
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
+        expected
+    );
+    let mut restored = Vec::new();
+    ragdoll.capture_state(&mut restored);
+    assert_eq!(restored, prepared);
+
+    ragdoll.restore_state(&unprepared).unwrap();
+    ragdoll
+        .prepare_control(&mut world, &local, gains, DT)
+        .unwrap();
+}
+
 fn support(pool: &mut RagdollPool3d) {
     pool.set_physics_control(
         0,

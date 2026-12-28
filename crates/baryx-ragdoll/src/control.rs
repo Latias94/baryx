@@ -4,8 +4,8 @@ use alloc::vec::Vec;
 #[cfg(feature = "articulation")]
 use baryx_3d::ArticulationLinkId;
 use baryx_3d::{
-    BodyId, BodyPose3d, BodyType, JointDesc3d, JointFrame3d, JointId, PhysicsError, Quat, Vec3,
-    World3dCore, WorldPos3,
+    BodyId, BodyPose3d, BodyType, ImpulseTarget3d, JointDesc3d, JointFrame3d, JointId,
+    PhysicsError, PointImpulse3d, Quat, Vec3, World3dCore, WorldPos3,
 };
 use baryx_foundation::math::{clamp_f32, flush_subnormal_f32, max_f32, max_f64, sqrt_f64};
 
@@ -410,64 +410,63 @@ impl ClosedLoopEndpoint3d {
         }
     }
 
+    fn impulse_target(self) -> ImpulseTarget3d {
+        match self {
+            #[cfg(feature = "articulation")]
+            Self::ArticulationLink { link, .. } => ImpulseTarget3d::Link(link),
+            Self::RigidBody { body, .. } => ImpulseTarget3d::Rigid(body),
+        }
+    }
+
     fn world_state<P: WorldPos3>(
         self,
         world: &World3dCore<P>,
     ) -> Res<(BodyPose3d<P>, Vec3, Vec3, bool)> {
-        match self {
+        let (pose, angular_velocity, dynamic, local_anchor, local_rot) = match self {
             #[cfg(feature = "articulation")]
             Self::ArticulationLink {
                 link,
                 local_anchor,
                 local_rot,
-            } => {
-                let pose = world.articulation_link_pose(link)?;
-                let vel = world.articulation_link_velocity(link)?;
-                let arm = pose.q.rotate(local_anchor);
-                let anchor_pos = pose.p.add_f32(arm);
-                crate::math::validate_position(anchor_pos)?;
-                let anchor_rot = (pose.q * local_rot).normalize().canonical_hemisphere();
-                let anchor_vel = vel.linear + vel.angular.cross(arm);
-                finite(anchor_vel.is_finite() && vel.angular.is_finite())?;
-                Ok((
-                    BodyPose3d::new(anchor_pos, anchor_rot),
-                    anchor_vel,
-                    vel.angular,
-                    true,
-                ))
-            }
+            } => (
+                world.articulation_link_pose(link)?,
+                world.articulation_link_velocity(link)?.angular,
+                true,
+                local_anchor,
+                local_rot,
+            ),
             Self::RigidBody {
                 body,
                 local_anchor,
                 local_rot,
             } => {
                 let ty = world.body_type(body).ok_or(PhysicsError::InvalidHandle)?;
-                let enabled = world
-                    .is_body_enabled(body)
-                    .ok_or(PhysicsError::InvalidHandle)?;
-                check(enabled)?;
                 let pose = world
                     .body_transform(body)
                     .ok_or(PhysicsError::InvalidHandle)?;
                 let (_, ang_vel) = world
                     .body_velocity(body)
                     .ok_or(PhysicsError::InvalidHandle)?;
-                let arm = pose.q.rotate(local_anchor);
-                let anchor_pos = pose.p.add_f32(arm);
-                crate::math::validate_position(anchor_pos)?;
-                let anchor_rot = (pose.q * local_rot).normalize().canonical_hemisphere();
-                let anchor_vel = world
-                    .velocity_at_point(body, anchor_pos)
-                    .ok_or(PhysicsError::InvalidHandle)?;
-                finite(anchor_vel.is_finite() && ang_vel.is_finite())?;
-                Ok((
-                    BodyPose3d::new(anchor_pos, anchor_rot),
-                    anchor_vel,
+                (
+                    pose,
                     ang_vel,
                     ty == BodyType::Dynamic,
-                ))
+                    local_anchor,
+                    local_rot,
+                )
             }
-        }
+        };
+        finite(local_rot.is_finite())?;
+        let anchor_pos = pose.p.add_f32(pose.q.rotate(local_anchor));
+        let anchor_rot = (pose.q * local_rot).normalize().canonical_hemisphere();
+        let anchor_velocity = world.point_velocity_target(self.impulse_target(), anchor_pos)?;
+        finite(anchor_velocity.is_finite() && angular_velocity.is_finite())?;
+        Ok((
+            BodyPose3d::new(anchor_pos, anchor_rot),
+            anchor_velocity,
+            angular_velocity,
+            dynamic,
+        ))
     }
 
     fn spatial_response<P: WorldPos3>(
@@ -750,19 +749,9 @@ impl ClosedLoopJoint3d {
     /// timestep `dt`. Returns the current anchor separation in metres.
     pub fn solve<P: WorldPos3>(&self, world: &mut World3dCore<P>, dt: f32) -> Res<f32> {
         timestep(dt)?;
-        // Reject self-loops on the same body or link before mutating any state.
-        match (self.end_a, self.end_b) {
-            (
-                ClosedLoopEndpoint3d::RigidBody { body: a, .. },
-                ClosedLoopEndpoint3d::RigidBody { body: b, .. },
-            ) if a == b => return Err(PhysicsError::InvalidParameter),
-            #[cfg(feature = "articulation")]
-            (
-                ClosedLoopEndpoint3d::ArticulationLink { link: a, .. },
-                ClosedLoopEndpoint3d::ArticulationLink { link: b, .. },
-            ) if a == b => return Err(PhysicsError::InvalidParameter),
-            _ => (),
-        }
+        let target_a = self.end_a.impulse_target();
+        let target_b = self.end_b.impulse_target();
+        check(target_a != target_b)?;
         // Pre-validate BOTH endpoints before computing or applying any impulse.
         let (pose_a, vel_a, ang_a, dyn_a) = self.end_a.world_state(world)?;
         let (pose_b, vel_b, ang_b, dyn_b) = self.end_b.world_state(world)?;
@@ -782,22 +771,17 @@ impl ClosedLoopJoint3d {
 
         let dt64 = dt as f64;
         #[cfg(feature = "articulation")]
-        let same_tree_pair = match (self.end_a, self.end_b) {
-            (
-                ClosedLoopEndpoint3d::ArticulationLink { link: la, .. },
-                ClosedLoopEndpoint3d::ArticulationLink { link: lb, .. },
-            ) => {
-                // Probe paired response when both links belong to the same tree.
-                match world.articulation_paired_spatial_response(la, pose_a.p, lb, pose_b.p) {
-                    Ok(k_paired) => Some((la, lb, k_paired)),
-                    Err(PhysicsError::InvalidParameter) => None,
-                    Err(err) => return Err(err),
-                }
+        let paired_k = match (target_a, target_b) {
+            (ImpulseTarget3d::Link(link_a), ImpulseTarget3d::Link(link_b))
+                if link_a.articulation() == link_b.articulation() =>
+            {
+                Some(
+                    world
+                        .articulation_paired_spatial_response(link_a, pose_a.p, link_b, pose_b.p)?,
+                )
             }
             _ => None,
         };
-        #[cfg(feature = "articulation")]
-        let paired_k = same_tree_pair.map(|(_, _, k_paired)| k_paired);
         #[cfg(not(feature = "articulation"))]
         let paired_k: Option<[[f64; 6]; 6]> = None;
         let k_total = if let Some(k_paired) = paired_k {
@@ -921,17 +905,10 @@ impl ClosedLoopJoint3d {
 
         finite(lin_imp.is_finite() && ang_imp.is_finite())?;
         if lin_imp != Vec3::ZERO || ang_imp != Vec3::ZERO {
-            #[cfg(feature = "articulation")]
-            if let Some((la, lb, _)) = same_tree_pair {
-                world.apply_articulation_paired_impulse(
-                    la, pose_a.p, lb, pose_b.p, lin_imp, ang_imp,
-                )?;
-                return Ok(err_p.length());
-            }
-            self.end_a
-                .apply_impulse(world, pose_a.p, lin_imp, ang_imp, dyn_a)?;
-            self.end_b
-                .apply_impulse(world, pose_b.p, -lin_imp, -ang_imp, dyn_b)?;
+            world.apply_paired_impulse(
+                (target_a, pose_a.p, lin_imp, ang_imp),
+                (target_b, pose_b.p, -lin_imp, -ang_imp),
+            )?;
         }
         Ok(err_p.length())
     }

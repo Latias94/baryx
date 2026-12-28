@@ -1,7 +1,7 @@
 use super::CharacterPeer3d;
 use super::geometry::{
     QueryScratch3d, bottom, conveyor_velocity_3d, descriptor, horiz_extent_3d, inflate_shape_3d,
-    lift, link_body, link_id, material, mid_up, shape_center_local_3d, shape_radius_3d,
+    lift, link_body, link_id, mid_up, shape_center_local_3d, shape_radius_3d,
 };
 use crate::{
     motion::{self, Hit, Rotation, Scene, SceneVelocity, StepMotion},
@@ -9,8 +9,9 @@ use crate::{
 };
 use alloc::vec::Vec;
 use baryx_3d::{
-    BackFaceMode, BodyId, BodyPose3d, BodyType, PhysicsError, Quat, QueryFilter3d, QueryView3d,
-    Shape3d, ShapeCastHit3d, ShapeId, ShapeQueryOptions3d, Sphere3d, Transform3, Vec3, WorldPos3,
+    BackFaceMode, BodyId, BodyPose3d, BodyType, ImpulseTarget3d, PhysicsError, PointImpulse3d,
+    Quat, QueryFilter3d, QueryView3d, ResolvedQueryTarget3d, Shape3d, ShapeCastHit3d, ShapeId,
+    ShapeQueryOptions3d, Sphere3d, Transform3, Vec3, WorldPos3,
 };
 use baryx_foundation::math::abs_f32;
 
@@ -95,7 +96,11 @@ impl<P: WorldPos3> Scene3d<'_, P> {
                                     shape,
                                     peer: None,
                                     subshape: sub,
-                                    material: material(&desc.shape, sub, desc.material_id),
+                                    material: u32::from(
+                                        self.query
+                                            .shape_sub_material_id(shape, sub)
+                                            .unwrap_or_default(),
+                                    ),
                                     position: pose.p.shifted(h.witness_target),
                                     normal: h.contact_normal,
                                     surface_normal: -n,
@@ -195,11 +200,10 @@ impl<P: WorldPos3> Scene3d<'_, P> {
         let mut used = 0;
         let mut sweep = |target: &Shape3d,
                          pose: Transform3,
-                         body,
-                         shape,
-                         peer,
-                         padding: f32,
-                         fallback: u16|
+                         body: BodyId,
+                         shape: ShapeId,
+                         peer: Option<u64>,
+                         padding: f32|
          -> Result {
             let emit = |h: baryx_geom3d::ShapeCastHit3d| {
                 if matches!(h.status, Separating | ZeroMotion)
@@ -216,7 +220,11 @@ impl<P: WorldPos3> Scene3d<'_, P> {
                         shape,
                         peer,
                         subshape: h.subshape,
-                        material: material(target, h.subshape, fallback),
+                        material: u32::from(
+                            query
+                                .shape_sub_material_id(shape, h.subshape)
+                                .unwrap_or_default(),
+                        ),
                         position: position.shifted(h.witness_target),
                         normal: h.contact_normal,
                         surface_normal: h.surface_normal,
@@ -315,30 +323,14 @@ impl<P: WorldPos3> Scene3d<'_, P> {
                     p: tf.p.difference(position),
                     q: tf.q,
                 } * desc.local_transform;
-                sweep(
-                    &desc.shape,
-                    pose,
-                    h.body,
-                    h.shape,
-                    None,
-                    0.,
-                    desc.material_id,
-                )?;
+                sweep(&desc.shape, pose, h.body, h.shape, None, 0.)?;
             }
         }
         for &(_, shape, pose) in &self.scratch.links {
             let (_, desc) = query
                 .articulation_shape(shape)
                 .ok_or(PhysicsError::InvalidHandle)?;
-            sweep(
-                &desc.shape,
-                pose,
-                link_body(shape),
-                shape,
-                None,
-                0.,
-                desc.material_id,
-            )?;
+            sweep(&desc.shape, pose, link_body(shape), shape, None, 0.)?;
         }
         for peer in self.peers {
             if self.self_peer_id == Some(peer.id) {
@@ -361,7 +353,6 @@ impl<P: WorldPos3> Scene3d<'_, P> {
                 ShapeId::NULL,
                 Some(peer.id),
                 peer.padding,
-                0,
             )?;
         }
         self.scratch.padded_hulls.truncate(used);
@@ -418,7 +409,7 @@ impl<P: WorldPos3> SceneVelocity<Vec3, P> for VelView3d<'_, P> {
         if let Some(peer_id) = contact.peer {
             return Ok(self.peer_by_id(peer_id).map(|p| p.linear_velocity));
         }
-        if contact.body.generation & 1 == 0 {
+        if link_id(self.query, contact.body).is_some() {
             return Ok(self.contact_velocity(contact));
         }
         if self.query.is_body_enabled(contact.body) != Some(true) {
@@ -888,22 +879,30 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
         }
         candidates.extend(self.scratch.links.iter().map(|&(_, shape, _)| shape));
         for &shape in candidates.iter() {
-            let (body, desc, tf) = if let Some((id, desc)) = query.articulation_shape(shape) {
-                (link_body(shape), desc, query.articulation_link_pose(id)?)
-            } else {
-                let body = query
-                    .shape_owner(shape)
-                    .ok_or(PhysicsError::InvalidHandle)?;
-                if overflow == Some(body) {
-                    continue;
-                }
-                (
-                    body,
-                    query.shape(shape).ok_or(PhysicsError::InvalidHandle)?,
+            let (body, desc, tf) = match query
+                .resolve_query_target(shape)
+                .ok_or(PhysicsError::InvalidHandle)?
+            {
+                ResolvedQueryTarget3d::ArticulationLink { link, shape } => (
+                    link_body(shape),
                     query
-                        .body_transform(body)
-                        .ok_or(PhysicsError::InvalidHandle)?,
-                )
+                        .articulation_shape(shape)
+                        .ok_or(PhysicsError::InvalidHandle)?
+                        .1,
+                    query.articulation_link_pose(link)?,
+                ),
+                ResolvedQueryTarget3d::Rigid { body, shape } => {
+                    if overflow == Some(body) {
+                        continue;
+                    }
+                    (
+                        body,
+                        query.shape(shape).ok_or(PhysicsError::InvalidHandle)?,
+                        query
+                            .body_transform(body)
+                            .ok_or(PhysicsError::InvalidHandle)?,
+                    )
+                }
             };
             let target = (tf.p.to_dvec3() - origin).offset(tf.q.rotate(desc.local_transform.p));
             baryx_geom3d::visit_wide_cast_hits_3d_with_options(
@@ -928,7 +927,11 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
                             shape,
                             peer: None,
                             subshape: h.subshape,
-                            material: material(&desc.shape, h.subshape, desc.material_id),
+                            material: u32::from(
+                                query
+                                    .shape_sub_material_id(shape, h.subshape)
+                                    .unwrap_or_default(),
+                            ),
                             position: P::from_dvec3(origin + h.precise_witnesses[1]),
                             normal: h.contact_normal,
                             surface_normal: h.surface_normal,
@@ -1136,23 +1139,25 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
 
     fn inverse_mass(&mut self, body: BodyId, point: P, direction: Vec3) -> Option<f32> {
         if let Some(link) = link_id(self.query, body) {
-            let unit = direction.normalize_or_zero();
-            if unit == Vec3::ZERO {
-                return None;
-            }
-            // Evaluate the directional response along `-unit`, matching the impulse applied
-            // to the link so unilateral joint stops blocking that push report zero mobility.
+            // Match the direction of the applied load at unilateral joint stops.
             return self
                 .query
-                .articulation_link_impulse_response_with_scratch(
-                    link,
+                .point_impulse_response_target_with_scratch(
+                    ImpulseTarget3d::Link(link),
                     point,
-                    -unit,
+                    -direction,
                     &mut self.scratch.articulation_response,
                 )
                 .ok();
         }
         self.query.inverse_mass_at_point(body, point, direction)
+    }
+
+    fn impact_target_velocity(&self, contact: CharacterContact<Vec3, P>) -> Vec3 {
+        match self.query.resolve_query_target(contact.shape) {
+            Some(ResolvedQueryTarget3d::ArticulationLink { .. }) => contact.velocity,
+            _ => self.contact_velocity(contact).unwrap_or(Vec3::ZERO),
+        }
     }
 
     fn push_group_key(&self, body: BodyId) -> (u8, u64, u32) {

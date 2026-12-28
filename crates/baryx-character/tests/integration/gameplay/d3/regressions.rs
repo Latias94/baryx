@@ -1,5 +1,45 @@
 use super::*;
 
+#[test]
+fn stair_step_preserves_the_push_on_an_approaching_crate() {
+    let mut world = World3d::new();
+    floor(&mut world);
+    let tread = slab(
+        &mut world,
+        Vec3::new(0.5, 0.125, 0.),
+        Vec3::new(0.5, 0.125, 1.),
+    );
+    let body = world
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(-1.35, 0.55, 0.)))
+        .unwrap();
+    let mut shape = ShapeDesc3d::new(cuboid(Vec3::splat(0.25)));
+    shape.density = 200.;
+    world.attach_shape(body, shape).unwrap();
+    world.set_body_linear_velocity(body, Vec3::X * 10.).unwrap();
+    world.sync_queries().unwrap();
+
+    let settings = CharacterSettings3d {
+        knockback: baryx_character::KnockbackSettings {
+            enable_dynamic_knockback: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut controller = CharacterVirtual3d::new(settings, Vec3::new(-0.45, 0.82, 0.)).unwrap();
+    let mut commands = baryx_3d::CommandBuffer3d::default();
+    walk(&mut controller, &world, 0.125, Vec3::X * 2., &mut commands);
+    assert_eq!(
+        controller.ground_body(),
+        Some(tread),
+        "{:?}",
+        controller.position()
+    );
+    world
+        .apply_batch_ordered(std::slice::from_mut(&mut commands))
+        .unwrap();
+    assert!(world.body_velocity(body).unwrap().0.x < 10.);
+}
+
 fn moving_platform(world: &mut World3d, half: Vec3) -> BodyId {
     let body = world
         .create_body(BodyDesc3d::kinematic_at(-Vec3::Y * half.y))

@@ -1,11 +1,11 @@
 use super::CharacterVirtual3d;
-use crate::state::{Position, Result, check, finite};
+use crate::{
+    motion::impulse::normal_impulse,
+    state::{Position, Result, check, finite},
+};
 use alloc::vec::Vec;
 use baryx_3d::{ShapeCastHit3d, ShapeQueryOptions3d, SimdMode, Transform3, Vec3, WorldPos3};
-use baryx_foundation::{
-    fp_guard::DeterministicFpGuard,
-    math::{flush_subnormal_f32, max_zero_f32},
-};
+use baryx_foundation::fp_guard::DeterministicFpGuard;
 
 /// One participant. Its controller must have a unique peer ID.
 pub struct CharacterPushPeer3d<'a, P: WorldPos3 = Vec3> {
@@ -172,18 +172,13 @@ impl<P: WorldPos3> CharacterPeerBatch3d<P> {
                 let pair = &mut self.impulses[k];
                 let (left, right) = self.bodies.split_at_mut(j);
                 let (a, b) = (&mut left[i], &mut right[0]);
-                let inv = flush_subnormal_f32(a.inv_mass + b.inv_mass);
-                if inv == 0. {
-                    continue;
-                }
-                let closing = flush_subnormal_f32(
-                    ((a.velocity + a.delta) - (b.velocity + b.delta))
-                        .flush_subnormal()
-                        .dot(pair.normal),
-                );
-                let next = pair.impulse + closing / inv;
-                finite(next.is_finite() && inv.is_finite())?;
-                let next = flush_subnormal_f32(max_zero_f32(next));
+                let next = normal_impulse(
+                    ((a.velocity + a.delta) - (b.velocity + b.delta)).flush_subnormal(),
+                    pair.normal,
+                    0.,
+                    [a.inv_mass, b.inv_mass],
+                    pair.impulse,
+                )?;
                 let impulse = (pair.normal * (next - pair.impulse)).flush_subnormal();
                 a.delta = (a.delta - impulse * a.inv_mass).flush_subnormal();
                 b.delta = (b.delta + impulse * b.inv_mass).flush_subnormal();

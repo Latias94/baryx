@@ -850,6 +850,13 @@ fn tick_words(tick: Option<u64>) -> [u32; 3] {
     [u32::from(tick.is_some()), raw as u32, (raw >> 32) as u32]
 }
 
+fn read_tick(bytes: &mut &[u8]) -> Res<Option<u64>> {
+    let [present, lo, hi] = take_array::<3>(bytes)?;
+    let tick = (present != 0).then_some(u64::from(lo) | (u64::from(hi) << 32));
+    check(tick_words(tick) == [present, lo, hi])?;
+    Ok(tick)
+}
+
 pub(crate) struct PoolState<T> {
     pub(crate) slots: Vec<T>,
     pub(crate) tick: Option<u64>,
@@ -875,9 +882,7 @@ impl<T: AsRef<SlotState> + AsMut<SlotState>> PoolState<T> {
             .split_first_chunk::<32>()
             .ok_or(PhysicsError::InvalidParameter)?;
         check(topology == &self.topology)?;
-        let [present, lo, hi] = take_array::<3>(&mut bytes)?;
-        let tick = (present != 0).then_some(u64::from(lo) | (u64::from(hi) << 32));
-        check(tick_words(tick) == [present, lo, hi])?;
+        let tick = read_tick(&mut bytes)?;
         let mut base = 0;
         loop {
             let mut seen = [0u64; 256];
@@ -958,6 +963,7 @@ impl<T: AsRef<SlotState> + AsMut<SlotState>> PoolState<T> {
 #[cfg(feature = "articulation")]
 pub(crate) struct ArticulatedControlState {
     pub(crate) topology: [u8; 32],
+    pub(crate) prepared_tick: Option<u64>,
     pub(crate) is_f64: bool,
     bone_count: usize,
     hit_reaction: HitReactionBlend3d,
@@ -973,6 +979,7 @@ impl ArticulatedControlState {
         storage.set_settings(control)?;
         Ok(Self {
             topology: [0; 32],
+            prepared_tick: None,
             is_f64: core::mem::size_of::<P>() == core::mem::size_of::<DVec3>(),
             bone_count: initial_poses.len(),
             hit_reaction: HitReactionBlend3d::default(),
@@ -996,9 +1003,12 @@ impl ArticulatedControlState {
             .for_each(&mut write);
         if self.control.has_control_payload() {
             write(1);
-            self.control.visit(write);
+            self.control.visit(&mut write);
         } else {
             write(0);
+        }
+        if self.prepared_tick.is_some() {
+            tick_words(self.prepared_tick).into_iter().for_each(write);
         }
     }
 }
@@ -1044,9 +1054,19 @@ impl ArticulatedControlState {
             n,
             is_f64,
             payload == 1,
-            dst.map(|s| &mut s.control),
+            dst.as_deref_mut().map(|s| &mut s.control),
         )?;
-        check(cursor.is_empty())
+        let prepared_tick = if cursor.is_empty() {
+            None
+        } else {
+            let tick = read_tick(&mut cursor)?;
+            check(tick.is_some() && cursor.is_empty())?;
+            tick
+        };
+        if let Some(state) = dst {
+            state.prepared_tick = prepared_tick;
+        }
+        Ok(())
     }
 
     pub(crate) fn encode_deterministic(&self, hasher: &mut CanonicalHasher) {

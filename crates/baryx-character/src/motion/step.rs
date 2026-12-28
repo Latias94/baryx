@@ -221,6 +221,7 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
         support,
         dt,
     };
+    let first_slide_impact = scratch.impacts.len();
     let (position, solved, slide_exceeded) = move_shape(
         cfg,
         state.position,
@@ -371,7 +372,19 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
             {
                 state.position = raised;
                 state.velocity = wish;
-                scratch.impacts.clear();
+                scratch.impacts.retain(|impact| {
+                    let contact = impact.hit.contact;
+                    let on_tread = if let Some(peer) = hit.contact.peer {
+                        contact.peer == Some(peer)
+                    } else {
+                        contact.peer.is_none() && contact.surface() == hit.contact.surface()
+                    };
+                    let normal = impact.hit.normal().lateral(cfg.up);
+                    !(impact.order >= first_slide_impact
+                        && on_tread
+                        && blocks_heading(impact.hit)
+                        && normal.dot(raised.difference(pre_stair)) < -cfg.tolerance * 0.5)
+                });
                 let base_vel = point_velocity(scene, hit.contact, Some(dt))?;
                 let vel =
                     adjusted_contact_velocity(scene, listener, hit.contact, base_vel, Some(dt))?

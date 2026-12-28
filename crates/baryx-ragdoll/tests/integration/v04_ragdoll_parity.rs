@@ -1608,6 +1608,133 @@ fn audit_f5_closed_loop_real_effective_inertia_passivity_and_kinematic_atomicity
 }
 
 #[cfg(feature = "articulation")]
+fn floating_loop_endpoint(world: &mut World3d, position: Vec3) -> ClosedLoopEndpoint3d {
+    let tree = ArticulationTree::new(
+        Base::Floating(LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::ONE)),
+        Transform3 {
+            p: position,
+            q: Quat::IDENTITY,
+        },
+    )
+    .unwrap();
+    let tree = world.create_articulation(tree).unwrap();
+    ClosedLoopEndpoint3d::ArticulationLink {
+        link: world.articulation_link(tree, 0).unwrap(),
+        local_anchor: Vec3::ZERO,
+        local_rot: Quat::IDENTITY,
+    }
+}
+
+#[cfg(feature = "articulation")]
+#[test]
+fn closed_loop_preserves_the_first_endpoint_when_the_second_load_overflows() {
+    use baryx_3d::PhysicsError;
+
+    let mut world = World3d::new();
+    let end_a = floating_loop_endpoint(&mut world, Vec3::ZERO);
+    let mut desc = BodyDesc3d::dynamic_at(Vec3::ZERO);
+    desc.fixed_rotation = true;
+    let body = world.create_body(desc).unwrap();
+    world
+        .attach_shape(
+            body,
+            ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+        )
+        .unwrap();
+    let joint = ClosedLoopJoint3d::spherical(
+        end_a,
+        ClosedLoopEndpoint3d::RigidBody {
+            body,
+            local_anchor: Vec3::new(1e20, 1e20, 0.),
+            local_rot: Quat::IDENTITY,
+        },
+        100.,
+        10.,
+        1e25,
+    )
+    .unwrap();
+    let before = world.state_digest(DigestMode::ExactInternal).unwrap();
+    assert_eq!(joint.solve(&mut world, DT), Err(PhysicsError::NonFinite));
+    assert_eq!(
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
+        before
+    );
+
+    let invalid_anchor = ClosedLoopJoint3d {
+        end_b: ClosedLoopEndpoint3d::RigidBody {
+            body,
+            local_anchor: Vec3::splat(f32::NAN),
+            local_rot: Quat::IDENTITY,
+        },
+        ..joint
+    };
+    assert_eq!(
+        invalid_anchor.solve(&mut world, DT),
+        Err(PhysicsError::NonFinite)
+    );
+    assert_eq!(
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
+        before
+    );
+
+    world.set_body_enabled(body, false).unwrap();
+    let before = world.state_digest(DigestMode::ExactInternal).unwrap();
+    assert_eq!(
+        joint.solve(&mut world, DT),
+        Err(PhysicsError::InvalidParameter)
+    );
+    assert_eq!(
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
+        before
+    );
+
+    world.destroy_body(body).unwrap();
+    let before = world.state_digest(DigestMode::ExactInternal).unwrap();
+    assert_eq!(
+        joint.solve(&mut world, DT),
+        Err(PhysicsError::InvalidHandle)
+    );
+    assert_eq!(
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
+        before
+    );
+}
+
+#[cfg(feature = "articulation")]
+#[test]
+fn mixed_and_cross_tree_closed_loops_converge() {
+    for mixed in [true, false] {
+        let mut world = World3d::new();
+        world.set_gravity(Vec3::ZERO).unwrap();
+        let end_a = floating_loop_endpoint(&mut world, Vec3::ZERO);
+        let end_b = if mixed {
+            let body = world.create_body(BodyDesc3d::dynamic_at(Vec3::X)).unwrap();
+            world
+                .attach_shape(
+                    body,
+                    ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+                )
+                .unwrap();
+            ClosedLoopEndpoint3d::RigidBody {
+                body,
+                local_anchor: Vec3::ZERO,
+                local_rot: Quat::IDENTITY,
+            }
+        } else {
+            floating_loop_endpoint(&mut world, Vec3::X)
+        };
+        let joint = ClosedLoopJoint3d::spherical(end_a, end_b, 150., 25., 1000.).unwrap();
+        assert_eq!(joint.solve(&mut world, DT).unwrap(), 1.);
+        for _ in 0..180 {
+            world.step(DT).unwrap();
+            joint.solve(&mut world, DT).unwrap();
+        }
+        let separation = joint.solve(&mut world, DT).unwrap();
+        assert!(separation < 1e-3, "mixed={mixed}, separation={separation}");
+    }
+}
+
+#[cfg(feature = "articulation")]
 #[test]
 fn audit_f6_articulated_per_bone_grav_comp_native_feedforward_and_transactional_step() {
     let mut world = World3d::new();
@@ -1670,6 +1797,7 @@ fn audit_f6_articulated_per_bone_grav_comp_native_feedforward_and_transactional_
 
     // Transactional step_control rollback: fail via NaN in local_targets / invalid dt
     // and confirm drives, feedforward, world-control impulses, and hit_reaction all roll back!
+    world.step(DT).unwrap();
     art.apply_hit_reaction(&mut world, 2, Vec3::new(0.0, 0.0, 5.0), 0.7, 0.25)
         .unwrap();
     let hit_before = art.hit_reaction();

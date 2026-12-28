@@ -2,6 +2,7 @@ mod constraints;
 mod contacts;
 mod dynamics;
 mod ground;
+pub(crate) mod impulse;
 mod probes;
 mod slide;
 mod stairs;
@@ -281,6 +282,9 @@ pub(crate) trait Scene<V: Vector, P: Position<V>>: SceneVelocity<V, P> {
     fn body_type(&self, body: BodyId) -> Option<BodyType>;
     fn is_body_awake(&self, body: BodyId) -> Option<bool>;
     fn inverse_mass(&mut self, body: BodyId, point: P, direction: V) -> Option<f32>;
+    fn impact_target_velocity(&self, contact: CharacterContact<V, P>) -> V {
+        self.contact_velocity(contact).unwrap_or(V::ZERO)
+    }
     /// Canonical grouping key for merging multiple collider hits on one push target
     /// (rigid body or multi-shape articulation link) before selecting its strongest reaction.
     fn push_group_key(&self, body: BodyId) -> (u8, u64, u32) {

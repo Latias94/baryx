@@ -6,12 +6,11 @@ use baryx_3d::{
 };
 use baryx_core::RollbackParticipant;
 use baryx_foundation::hash::CanonicalHasher;
-use baryx_foundation::math::flush_subnormal_f32;
 
 use crate::control::{
     ClosedLoopEndpoint3d, HitReactionBlend3d, PhysicsControlSettings3d, clamp_vec3_len,
 };
-use crate::drive::{Target, motor};
+use crate::drive::{Target, controlled_gains, motor};
 use crate::math::{Res, check, finite, read_poses, sample_velocity, timestep, transform};
 use crate::state::{ControlStorage, PoolState, SlotState};
 use crate::{RagdollAsset3d, RagdollCollisionFilter, RagdollJointLimits3d, RagdollMode};
@@ -162,10 +161,6 @@ impl RagdollInstance3d {
         live_joint: impl Fn(usize) -> Option<JointId>,
         target: impl Fn(usize) -> Target,
     ) -> Res<bool> {
-        let hit_active = hit.is_active();
-        let hit_stiff = hit.stiffness_scale();
-        let hit_damp = hit.damping_scale();
-        let ctrl_enabled = control.control_enabled();
         let mut any_clamped = false;
         for index in 0..self.bodies.len() - 1 {
             let child = index + 1;
@@ -180,17 +175,8 @@ impl RagdollInstance3d {
                 return Err(PhysicsError::InvalidParameter);
             };
             let mode = bone_mode(child);
-            let desired = if let Some(mut g) = mode.drive() {
-                if ctrl_enabled {
-                    let bc = control.bone_control(child);
-                    g.stiffness = flush_subnormal_f32(g.stiffness * bc.stiffness_scale);
-                    g.damping = flush_subnormal_f32(g.damping * bc.damping_scale);
-                    g.max_torque = flush_subnormal_f32(g.max_torque * bc.max_torque_scale);
-                }
-                if hit_active && self.asset.is_in_subtree(child, hit.bone_index) {
-                    g.stiffness = flush_subnormal_f32(g.stiffness * hit_stiff);
-                    g.damping = flush_subnormal_f32(g.damping * hit_damp);
-                }
+            let desired = if let Some(gains) = mode.drive() {
+                let gains = controlled_gains(gains, &self.asset, child, control, hit);
                 let bone = &self.asset.bones()[child];
                 let joint = bone.joint.ok_or(PhysicsError::InvalidParameter)?;
                 let parent = bone.parent.ok_or(PhysicsError::InvalidParameter)?;
@@ -207,7 +193,7 @@ impl RagdollInstance3d {
                     }
                 }
                 motor(
-                    g.limited_by(joint.drive),
+                    gains.limited_by(joint.drive),
                     sample,
                     st.normal_half_cone_angle == 0. && st.plane_half_cone_angle == 0.,
                 )

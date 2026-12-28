@@ -1,4 +1,40 @@
 use super::*;
+
+#[test]
+fn stair_step_preserves_the_push_on_an_approaching_crate() {
+    let mut world = World2d::new();
+    floor(&mut world);
+    let tread = slab(&mut world, Vec2::new(0.5, 0.125), Vec2::new(0.5, 0.125)).0;
+    let body = world
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(-1.35, 0.55)))
+        .unwrap();
+    let mut shape = ShapeDesc2d::new(cuboid(Vec2::splat(0.25)));
+    shape.density = 200.;
+    world.attach_shape(body, shape).unwrap();
+    world.set_body_velocity(body, Vec2::X * 10., 0.).unwrap();
+    world.sync_queries().unwrap();
+
+    let settings = CharacterSettings2d {
+        knockback: baryx_character::KnockbackSettings {
+            enable_dynamic_knockback: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut controller = CharacterVirtual2d::new(settings, Vec2::new(-0.45, 0.82)).unwrap();
+    let mut commands = baryx_2d::CommandBuffer2d::default();
+    walk(&mut controller, &world, 0.125, Vec2::X * 2., &mut commands);
+    assert_eq!(
+        controller.ground_body(),
+        Some(tread),
+        "{:?}",
+        controller.position()
+    );
+    world
+        .apply_batch_ordered(std::slice::from_mut(&mut commands))
+        .unwrap();
+    assert!(world.body_velocity(body).unwrap().0.x < 10.);
+}
 use baryx_2d::foundation::error::PhysicsError;
 
 fn platform(world: &mut World2d, half: Vec2) -> (BodyId, ShapeId) {
