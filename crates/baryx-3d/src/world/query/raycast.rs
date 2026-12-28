@@ -166,7 +166,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                 let n = (b.rotation * d.local_transform.q)
                     .rotate(h.normal)
                     .normalize_or_zero();
-                let gap = (o - instance(b, d)).dot(n.to_dvec3()) - h.offset as f64;
+                let gap = (-instance_offset(b, d, o)).dot(n.to_dvec3()) - h.offset as f64;
                 let speed = dir.to_dvec3().dot(n.to_dvec3());
                 if gap <= 0.0 {
                     if f.treat_convex_as_solid {
@@ -198,13 +198,12 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
             if !proxy && sh.proxy_owner == ProxyOwner::Disabled && !d.shape.is_concave() {
                 return;
             }
-            let origin = instance(b, d);
+            let local = -instance_offset(b, d, o);
             let tf = Transform3 {
                 p: Vec3::ZERO,
                 q: b.rotation * d.local_transform.q,
             };
             if d.shape.is_concave() {
-                let local = DVec3::new(o.x - origin.x, o.y - origin.y, o.z - origin.z);
                 if CLOSEST && let Shape3d::TriMesh(mesh) = d.shape.baked() {
                     if let Some((t, n, i, back)) = mesh.closest_ray_f64_with_mode(
                         tf,
@@ -232,13 +231,9 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                 return;
             }
             if matches!(d.shape.baked(), Shape3d::Sphere(_) | Shape3d::Capsule(_)) {
-                if let Some((t, n, inside)) = round_ray(
-                    d.shape.baked(),
-                    tf.q,
-                    o - origin,
-                    dir,
-                    f.treat_convex_as_solid,
-                ) {
+                if let Some((t, n, inside)) =
+                    round_ray(d.shape.baked(), tf.q, local, dir, f.treat_convex_as_solid)
+                {
                     emit(
                         on_hit,
                         sh,
@@ -257,10 +252,10 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                 && tf.q == Quat::IDENTITY
             {
                 if let Some((enter, enter_n, exit, exit_n, inside)) = slab_interval(
-                    o,
+                    local,
                     dir,
                     *limit,
-                    origin,
+                    DVec3::ZERO,
                     Aabb3::new(-cube.half_extents, cube.half_extents),
                 ) {
                     if inside {
@@ -286,7 +281,8 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                 return;
             }
             let bounds = d.shape.compute_aabb(tf);
-            let Some((entry, _, _, _, inside)) = slab_interval(o, dir, *limit, origin, bounds)
+            let Some((entry, _, _, _, inside)) =
+                slab_interval(local, dir, *limit, DVec3::ZERO, bounds)
             else {
                 return;
             };
@@ -304,7 +300,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
             };
             let cur_limit = *limit;
             let ray = Ray3d {
-                origin: end(o, dir, offset).sub_to_f32(origin),
+                origin: end(local, dir, offset).sub_to_f32(DVec3::ZERO),
                 dir,
                 max_t: min_f32(((cur_limit - offset) as f32).next_up(), f32::MAX),
             };
@@ -611,13 +607,27 @@ pub(in crate::world) fn instance<P: WorldPos3>(b: &BodySim3d<P>, d: &ShapeDesc3d
         .to_dvec3()
         .offset(b.rotation.rotate(d.local_transform.p))
 }
+pub(in crate::world) fn instance_offset<P: WorldPos3>(
+    b: &BodySim3d<P>,
+    d: &ShapeDesc3d,
+    anchor: DVec3,
+) -> DVec3 {
+    if d.local_transform.p == Vec3::ZERO {
+        return b.position.to_dvec3() - anchor;
+    }
+    compensated_offset_3d(
+        b.position.to_dvec3(),
+        b.rotation.rotate(d.local_transform.p),
+        anchor,
+    )
+}
 pub(in crate::world) fn relative_instance<P: WorldPos3>(
     b: &BodySim3d<P>,
     d: &ShapeDesc3d,
     origin: DVec3,
 ) -> Transform3 {
     Transform3 {
-        p: instance(b, d).sub_to_f32(origin),
+        p: instance_offset(b, d, origin).sub_to_f32(DVec3::ZERO),
         q: b.rotation * d.local_transform.q,
     }
 }
@@ -844,5 +854,38 @@ fn rounded_query_origin_keeps_grazing_hits_and_stops_collector() {
                 .unwrap()
                 .is_some()
         );
+    }
+}
+
+#[cfg(all(test, feature = "f64-world"))]
+#[test]
+fn ray_and_overlap_preserve_both_fixture_cancellation_orders() {
+    let large = (1u64 << 54) as f64;
+    for (body, offset, origin, dir) in [
+        (large, 1., large, Vec3::X),
+        (-large, large as f32, 1., -Vec3::X),
+    ] {
+        for shape in [
+            Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()),
+            Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap()),
+        ] {
+            let mut w = World3dF64::new();
+            let id = w
+                .create_body(BodyDesc3d::static_at(DVec3::X * body))
+                .unwrap();
+            let mut d = ShapeDesc3d::new(shape);
+            d.local_transform.p = Vec3::X * offset;
+            w.attach_shape(id, d).unwrap();
+            w.sync_queries().unwrap();
+            let o = DVec3::X * origin;
+            let hit = w
+                .cast_ray_f64(o, dir, 2., QueryFilter3d::ALL)
+                .unwrap()
+                .unwrap();
+            assert_eq!((hit.t, hit.started_inside), (0.5, false));
+            let mut out = Vec::new();
+            w.overlap_point(o, QueryFilter3d::ALL, &mut out).unwrap();
+            assert!(out.is_empty());
+        }
     }
 }

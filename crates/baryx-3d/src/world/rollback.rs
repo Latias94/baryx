@@ -290,8 +290,15 @@ impl<P: WorldPos3> World3dCore<P> {
         self.s.shapes.try_resize_default(shapes)?;
         self.s.users.try_resize_default(bodies)?;
         self.limits = Some((bodies, shapes, pairs));
-        self.pages = pages;
+        self.set_rollback_slots(pages);
         Ok(())
+    }
+    fn set_rollback_slots(&mut self, pages: usize) {
+        self.pages = pages;
+        self.pools.reserved_slots = pages;
+        self.pools.disabled.truncate(recycle_limit(pages));
+        #[cfg(feature = "articulation")]
+        self.s.trees.set_reserved_slots(pages);
     }
     /// Reuse an existing ring slot, returning obsolete unique pages to the pools.
     pub fn capture_snapshot(&mut self, out: &mut Snapshot<P>) {
@@ -532,6 +539,10 @@ impl<P: WorldPos3> World3dCore<P> {
         if Arc::strong_count(&self.s.sensors.attached_at) == 1 {
             self.s.sensors.spare_order = Some(self.s.sensors.attached_at.clone());
         }
+        // A restored publication becomes live again and must leave its writer pool.
+        self.pools
+            .disabled
+            .retain(|b| !Arc::ptr_eq(b, &snap.s.cold.disabled_set));
         snap.s.copy_to(&mut self.s, &mut self.pools);
         self.s.custom.adopt_handles();
         self.awake_sleep_eligible_count = None;
@@ -548,7 +559,7 @@ impl<P: WorldPos3> World3dCore<P> {
         self.broad.relink = true;
         self.proxies_by_shape.resize(self.s.shapes.len(), None);
         self.limits = snap.limits;
-        self.pages = snap.pages;
+        self.set_rollback_slots(snap.pages);
         self.events.clear_preserving_capacity();
         self.log.clear();
         for k in 0..self.broad.moved.len() {

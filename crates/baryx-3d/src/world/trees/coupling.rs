@@ -542,13 +542,9 @@ impl<P: WorldPos3> World3dCore<P> {
         link: ArticulationLinkId,
         wrench: SpatialVec6,
     ) -> Res {
-        let e = self.s.trees.get_mut(link.0)?;
-        let prev = e
-            .tree
-            .links
-            .get(link.1)
-            .ok_or(PhysicsError::InvalidHandle)?
-            .wrench;
+        let i = self.s.trees.live_link(link)?;
+        let e = &mut self.s.trees.entries[i];
+        let prev = e.tree.links[link.1].wrench;
         e.tree.set_external_wrench(link.1, wrench)?;
         let next = e.tree.links[link.1].wrench;
         if next != prev || next.linear != Vec3::ZERO || next.angular != Vec3::ZERO {
@@ -1451,12 +1447,12 @@ mod coupling_oracles {
         let mut w = moving_sphere_world();
         let original = Arc::clone(&w.s.trees.link_bvh);
         let mut snapshots = Vec::new();
-        for _ in 0..MAX_RETIRED_LINK_BVHS + 8 {
+        for _ in 0..recycle_limit(0) + 8 {
             let mut snap = World3dSnapshot::default();
             w.capture_snapshot(&mut snap);
             snapshots.push(snap);
             w.step(0.01).unwrap();
-            assert!(w.s.trees.link_buffers.len() <= MAX_RETIRED_LINK_BVHS);
+            assert!(w.s.trees.link_buffers.len() <= recycle_limit(0));
         }
         w.restore_snapshot(&snapshots[0]).unwrap();
         assert!(Arc::ptr_eq(&original, &w.s.trees.link_bvh));
@@ -2260,5 +2256,277 @@ mod coupling_oracles {
         w.step(1. / 60.).unwrap();
         w.destroy_articulation(link.articulation()).unwrap();
         w.step(1. / 60.).unwrap();
+    }
+
+    fn rebase_hits<P: WorldPos3>(base: P, count: usize) {
+        let mut w = World3dCore::<P>::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                substeps: 1,
+                enable_sleeping: false,
+                enable_dynamic_ccd: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pose = Transform3 {
+            p: Vec3::X * 20.,
+            ..Transform3::IDENTITY
+        };
+        let tree = ArticulationTree::new(
+            Base::Floating(LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::ONE)),
+            pose,
+        )
+        .unwrap();
+        let id = w.create_articulation_at(tree, base).unwrap();
+        let link = w.articulation_link(id, 0).unwrap();
+        w.attach_articulation_shape(link, ball(0.25)).unwrap();
+        for i in 0..count {
+            if i > 0 {
+                let mut next = w.s.trees.entries[0].tree.clone();
+                next.set_base_state(pose, SpatialVec6::default()).unwrap();
+                w.restore_articulation_state(id, &next, false, 0.).unwrap();
+            }
+            let x = 20. * (i + 1) as f32;
+            let mut d = BodyDesc3d::dynamic_at(base.add_f32(Vec3::X * (x - 2.)));
+            d.is_bullet = true;
+            d.linear_velocity = Vec3::X * 64.;
+            let b = w.create_body(d).unwrap();
+            w.attach_shape(b, ball(0.125)).unwrap();
+            w.step(1. / 16.).unwrap();
+            assert_eq!(w.s.trees.entries[0].origin.sub_to_f32(base), Vec3::X * x);
+            assert!(w.body_velocity(b).unwrap().0.x < 64.);
+            assert!(w.articulation_link_velocity(link).unwrap().linear.x > 0.);
+            w.destroy_body(b).unwrap();
+        }
+    }
+    #[test]
+    fn bullet_hits_floating_root_on_first_and_repeated_rebases() {
+        rebase_hits(Vec3::ZERO, 3);
+    }
+    #[cfg(feature = "f64-world")]
+    #[test]
+    fn bullet_hits_rebased_root_in_double_precision_world() {
+        rebase_hits(DVec3::X * 100_000_000.25, 2);
+    }
+    fn eccentric_rotor() -> ArticulationTree {
+        let mut tree = ArticulationTree::new(
+            Base::Floating(LinkBody::from_diagonal(1., Vec3::X, Vec3::ONE)),
+            Transform3::IDENTITY,
+        )
+        .unwrap();
+        tree.set_base_state(
+            Transform3::IDENTITY,
+            SpatialVec6 {
+                linear: -Vec3::Y * 5.44,
+                angular: Vec3::Z * 5.44,
+            },
+        )
+        .unwrap();
+        tree
+    }
+    #[test]
+    fn bullet_intersects_eccentric_root_at_mid_arc() {
+        let mut w = world();
+        let id = w.create_articulation(eccentric_rotor()).unwrap();
+        let link = w.articulation_link(id, 0).unwrap();
+        w.attach_articulation_shape(link, ball(0.005)).unwrap();
+        let (sin, cos) = sin_cos(0.17);
+        let b = bullet(&mut w, Vec3::new(1. - cos, -sin, -1.), Vec3::Z * 32., 0.005);
+        w.step(1. / 16.).unwrap();
+        assert_eq!(w.s.trees.motions[0].steps(), 1);
+        assert!(w.body_velocity(b).unwrap().0.z < 32.);
+        assert!(w.body_transform(b).unwrap().p.z < 0.);
+    }
+    #[cfg(feature = "std")]
+    #[test]
+    fn rebased_rotor_impact_digest_is_width_and_worker_invariant() {
+        let run = |simd_mode, workers| {
+            let mut w = world();
+            w.set_config(SolverConfig {
+                simd_mode,
+                ..*w.config()
+            })
+            .unwrap();
+            let mut tree = eccentric_rotor();
+            let start = Transform3 {
+                p: Vec3::X * 20.,
+                ..Transform3::IDENTITY
+            };
+            tree.set_base_state(start, tree.link_velocity(0).unwrap())
+                .unwrap();
+            let id = w.create_articulation(tree).unwrap();
+            let link = w.articulation_link(id, 0).unwrap();
+            w.attach_articulation_shape(link, ball(0.005)).unwrap();
+            let (sin, cos) = sin_cos(0.17);
+            let b = bullet(
+                &mut w,
+                Vec3::new(21. - cos, -sin, -1.),
+                Vec3::Z * 32.,
+                0.005,
+            );
+            w.step_with_scheduler(1. / 16., &ScopedThreadScheduler::new(workers))
+                .unwrap();
+            assert!(w.body_velocity(b).unwrap().0.z < 32.);
+            w.state_digest(DigestMode::ExactInternal).unwrap()
+        };
+        let expected = run(SimdMode::Scalar4, 1);
+        for mode in [
+            SimdMode::Scalar4,
+            SimdMode::Wide4,
+            #[cfg(target_arch = "x86_64")]
+            SimdMode::Avx2,
+        ] {
+            for workers in 1..=16 {
+                assert_eq!(run(mode, workers), expected, "{mode:?} {workers}");
+            }
+        }
+    }
+    #[test]
+    fn restoring_ccd_pose_preserves_central_and_eccentric_impulse_momentum() {
+        for arm in [Vec3::ZERO, Vec3::X * 0.5] {
+            let mut tree = eccentric_rotor();
+            let mut path = ArticulationSweep::default();
+            path.record(&tree, DVec3::ZERO, true).unwrap();
+            tree.substep(1. / 16., Vec3::ZERO).unwrap();
+            path.record(&tree, DVec3::ZERO, false).unwrap();
+            tree.checkpoint_step();
+            let end = tree.link_world_pose(0).unwrap();
+            tree.set_ccd_pose(Some((&path, 0.5))).unwrap();
+            let com = tree.link_world_pose(0).unwrap().transform_point(Vec3::X);
+            let j = Vec3::Y * 2.;
+            tree.apply_external_impulse(0, com + arm, j, Vec3::ZERO)
+                .unwrap();
+            tree.set_ccd_pose(None).unwrap();
+            assert_eq!(tree.link_world_pose(0).unwrap(), end);
+            let p = tree
+                .total_spatial_momentum(end.transform_point(Vec3::X))
+                .unwrap();
+            assert!((p.linear - j).length() < 3e-6, "{p:?}");
+            assert!(
+                (p.angular - (Vec3::Z * 5.44 + arm.cross(j))).length() < 3e-6,
+                "{p:?}"
+            );
+        }
+    }
+    #[test]
+    fn orthogonal_torque_cannot_mask_unit_hinge_projection() {
+        let mut w = world();
+        let [a, b] = hinged_pair(&mut w, 2., 0., 0.);
+        let p = Vec3::new(1., 0., 2_097_152.);
+        let k = w
+            .articulation_cross_spatial_response(a, p, b, Vec3::X * 2.)
+            .unwrap();
+        assert_eq!(k[1][1], 2.);
+    }
+    #[test]
+    fn com_relative_responses_keep_half_meter_at_large_origin() {
+        let mut w = world();
+        let base = Base::Floating(LinkBody::from_diagonal(1., Vec3::X * 0.5, Vec3::ONE));
+        let origin = Vec3::X * 8_388_608.;
+        let id = w
+            .create_articulation_at(
+                ArticulationTree::new(base, Transform3::IDENTITY).unwrap(),
+                origin,
+            )
+            .unwrap();
+        let link = w.articulation_link(id, 0).unwrap();
+        let offset = Vec3::X * 0.5;
+        let k = w
+            .articulation_link_spatial_response_at_com_offset(link, offset)
+            .unwrap();
+        assert_eq!(k[1][1], 1.25);
+        assert_eq!(
+            w.articulation_cross_spatial_response_at_com_offset(link, offset, link, offset)
+                .unwrap(),
+            k
+        );
+        assert_eq!(
+            w.articulation_link_spatial_response_at_com_offset(link, Vec3::ZERO)
+                .unwrap()[1][1],
+            1.
+        );
+        w.apply_articulation_link_impulse_at_com_offset(link, offset, Vec3::Y, Vec3::ZERO)
+            .unwrap();
+        let v = w.articulation_link_velocity(link).unwrap();
+        assert_eq!(v.angular, Vec3::Z * 0.5);
+        assert_eq!(v.linear + v.angular.cross(Vec3::X), Vec3::Y * 1.25);
+    }
+    #[test]
+    fn restoring_quarantined_tree_does_not_wake_overlapping_sleeper() {
+        let mut w = World3d::new();
+        let id = floating_tree(&mut w);
+        let link = w.articulation_link(id, 0).unwrap();
+        w.attach_articulation_shape(link, ball(0.5)).unwrap();
+        w.s.trees.entries[0].quarantined = true;
+        let b = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+        w.attach_shape(b, ball(0.5)).unwrap();
+        w.set_body_sleeping(b, true).unwrap();
+        w.sync_queries().unwrap();
+        let mut saved = w.s.trees.entries[0].tree.clone();
+        let (sleeping, time) = w.save_articulation_state(id, &mut saved).unwrap();
+        w.restore_articulation_state(id, &saved, sleeping, time)
+            .unwrap();
+        assert_eq!(w.is_body_awake(b), Some(false));
+        saved.saved_world_state = Some((DVec3::ZERO, false));
+        w.restore_articulation_state(id, &saved, sleeping, time)
+            .unwrap();
+        assert_eq!(w.is_body_awake(b), Some(true));
+    }
+    #[test]
+    fn quarantined_tree_rejects_external_wrench_atomically() {
+        let (mut w, _, link) = mixed_load_targets();
+        let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+        assert!(
+            w.set_articulation_link_external_wrench(
+                link,
+                SpatialVec6 {
+                    linear: Vec3::Y,
+                    angular: Vec3::Z
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+    }
+    #[cfg(feature = "f64-world")]
+    #[test]
+    fn link_contact_cancels_large_rigid_fixture_translation_before_narrowing() {
+        let mut w = World3dF64::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                substeps: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let b = w
+            .create_body(BodyDesc3d::static_at(DVec3::X * (-99_999_997.)))
+            .unwrap();
+        let shape = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap()));
+        let mut d = shape.clone();
+        d.local_transform.p = Vec3::X * 100_000_000.;
+        w.attach_shape(b, d).unwrap();
+        let base = Base::Floating(LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::ONE));
+        let id = w
+            .create_articulation_at(
+                ArticulationTree::new(base, Transform3::IDENTITY).unwrap(),
+                DVec3::X * 3.75,
+            )
+            .unwrap();
+        let link = w.articulation_link(id, 0).unwrap();
+        w.attach_articulation_shape(link, shape).unwrap();
+        struct InitialGap(::core::cell::Cell<Option<f32>>);
+        impl PhysicsHooks3d for InitialGap {
+            fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+                if self.0.get().is_none() {
+                    self.0.set(Some(c.separation));
+                }
+            }
+        }
+        let hook = InitialGap(Default::default());
+        w.step_with_hooks(1. / 60., &hook).unwrap();
+        assert_eq!(hook.0.get(), Some(-0.25));
+        assert!(w.articulation_link_pose(link).unwrap().p.x > 3.75);
     }
 }

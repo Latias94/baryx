@@ -398,8 +398,7 @@ impl<P: WorldPos3> World3dCore<P> {
             finite(valid_pos(shift(m.prev_pose.p)) && valid_pos(shift(m.pose.p)))?;
         }
         self.transaction(|world| {
-            let static_set = Arc::make_mut(&mut world.s.cold.static_set);
-            let disabled_set = world.pools.disabled_set_mut(&mut world.s.cold.disabled_set);
+            let disabled_set = world.pools.disabled_set_mut(&mut world.s.cold);
             let rebase = |b: &mut BodySim3d<P>| {
                 b.position = shift(b.position);
                 if let Some((p, _)) = &mut b.target {
@@ -412,8 +411,11 @@ impl<P: WorldPos3> World3dCore<P> {
                 .awake_set
                 .sims
                 .iter_mut()
-                .chain(&mut static_set.sims)
                 .chain(&mut disabled_set.sims)
+                .for_each(rebase);
+            Arc::make_mut(&mut world.s.cold.static_set)
+                .sims
+                .iter_mut()
                 .for_each(rebase);
             let s = &mut world.s;
             let shift_joints = |links: &mut [Link]| -> Res {

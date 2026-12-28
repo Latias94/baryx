@@ -25,6 +25,27 @@ fn spatial_axis(col: usize) -> (Vec3, Vec3) {
     }
 }
 
+// A rotated world load can already contain cancellation before joint
+// projection. Only products along the projected axis contribute to its error.
+const PROJECTION_TOLERANCE: f64 = 8. * f32::EPSILON as f64;
+fn local_load(basis: &DMat3, v: DVec3) -> DVec3 {
+    let project = |axis: DVec3| {
+        let [x, y, z] = [axis.x * v.x, axis.y * v.y, axis.z * v.z];
+        let value = (x + y) + z;
+        let scale = abs_f64(x) + abs_f64(y) + abs_f64(z);
+        if abs_f64(value) <= PROJECTION_TOLERANCE * scale {
+            0.
+        } else {
+            value
+        }
+    };
+    DVec3::new(
+        project(basis.x_axis),
+        project(basis.y_axis),
+        project(basis.z_axis),
+    )
+}
+
 impl ArticulationTree {
     // Assemble J^T p first, independently of the mass factorization. The
     // same guarded projection drives both response queries and application.
@@ -48,6 +69,10 @@ impl ArticulationTree {
             work,
         )
     }
+    fn pivot_arm(states: &[State], (i, p): (usize, Vec3)) -> Checked<(usize, DVec3)> {
+        let pivot = states.get(i).ok_or(PhysicsError::InvalidHandle)?.world.p;
+        Ok((i, DVec3::from(vector(p)?) - DVec3::from(pivot)))
+    }
     fn project_loads(
         links: &[Link],
         states: &[State],
@@ -55,19 +80,36 @@ impl ArticulationTree {
         second: Option<(usize, Vec3, Vec3, Vec3)>,
         work: &mut [Work],
     ) -> Checked<()> {
-        let wide = |v: Vec3| DVec3::new(v.x as f64, v.y as f64, v.z as f64);
+        let load = |(i, p, f, m)| Self::pivot_arm(states, (i, p)).map(|(_, arm)| (i, arm, f, m));
+        Self::project_arms(
+            links,
+            states,
+            load(first)?,
+            second.map(load).transpose()?,
+            work,
+        )
+    }
+    fn project_arms(
+        links: &[Link],
+        states: &[State],
+        first: (usize, DVec3, Vec3, Vec3),
+        second: Option<(usize, DVec3, Vec3, Vec3)>,
+        work: &mut [Work],
+    ) -> Checked<()> {
         for w in work.iter_mut() {
             w.p = ZERO;
             w.passive_tau = ZERO;
         }
-        for (i, p, linear, angular) in core::iter::once(first).chain(second) {
-            let force = wide(vector(linear)?);
-            let torque = wide(vector(angular)?);
+        for (i, arm, linear, angular) in core::iter::once(first).chain(second) {
+            let force = DVec3::from(vector(linear)?);
+            let torque = DVec3::from(vector(angular)?);
             let frame = states.get(i).ok_or(PhysicsError::InvalidHandle)?.world;
-            let arm = wide(vector(p)?) - wide(frame.p);
-            let rotation = DQuat::from_f32(frame.q).normalize_or_identity();
-            let m = rotation.inv_rotate_vec3(torque + arm.cross(force));
-            let f = rotation.inv_rotate_vec3(force);
+            if !arm.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            let basis = DQuat::from_f32(frame.q).normalize_or_identity().to_mat3();
+            let m = local_load(&basis, torque + arm.cross(force));
+            let f = local_load(&basis, force);
             add_scaled(&mut work[i].p, [m.x, m.y, m.z, f.x, f.y, f.z], 1.);
         }
         for i in (0..links.len()).rev() {
@@ -75,15 +117,14 @@ impl ArticulationTree {
             let s = states[i];
             let p = work[i].p;
             let mut tau = l.st.mul(p);
-            // Bound rotation cancellation separately for torques and forces.
+            // Bound cancellation in each joint row independently.
             for (r, x) in tau.iter_mut().enumerate().take(l.n) {
-                let j = if r >= 3 || matches!(l.joint, Prismatic { .. }) {
-                    3
-                } else {
-                    0
-                };
-                let scale = p[j] * p[j] + p[j + 1] * p[j + 1] + p[j + 2] * p[j + 2];
-                if *x * *x <= (64. * f32::EPSILON as f64 * f32::EPSILON as f64) * scale {
+                let scale = l.st.0[r]
+                    .iter()
+                    .zip(p)
+                    .map(|(&a, b)| abs_f64(a * b))
+                    .sum::<f64>();
+                if abs_f64(*x) <= PROJECTION_TOLERANCE * scale {
                     *x = 0.;
                 }
             }
@@ -324,6 +365,25 @@ impl ArticulationTree {
         self.commit_impulses();
         Ok(())
     }
+    pub(crate) fn apply_at_arm(
+        &mut self,
+        link: usize,
+        arm: DVec3,
+        linear: Vec3,
+        angular: Vec3,
+    ) -> Checked<()> {
+        Self::project_arms(
+            &self.links,
+            &self.states,
+            (link, arm, linear, angular),
+            None,
+            &mut self.work,
+        )?;
+        self.solve_impulse()?;
+        self.integrate(1., false)?;
+        self.commit_impulses();
+        Ok(())
+    }
     // Leave live velocities untouched until every tree and rigid wake succeeds.
     pub(crate) fn stage_impulses(
         &mut self,
@@ -405,7 +465,10 @@ impl ArticulationTree {
         world_point: Vec3,
         scratch: &mut ArticulationResponseScratch,
     ) -> Checked<[[f64; 6]; 6]> {
-        self.spatial_response_with_scratch((link, world_point), None, scratch)
+        self.spatial_response_with_scratch(
+            Self::pivot_arm(&self.states, (link, world_point))?,
+            scratch,
+        )
     }
     /// Exact 6x6 paired inverse effective mass/inertia matrix `(J_a - J_b) M⁻¹ (J_a - J_b)ᵀ`
     /// between `link_a` at `p_a` and `link_b` at `p_b` in linear-first world coordinates.
@@ -427,29 +490,43 @@ impl ArticulationTree {
         link_b: usize,
         p_b: Vec3,
     ) -> Checked<[[f64; 6]; 6]> {
+        let a = Self::pivot_arm(&self.states, (link_a, p_a))?;
+        let b = Self::pivot_arm(&self.states, (link_b, p_b))?;
+        self.cross_at_arms(a, b)
+    }
+    pub(crate) fn cross_at_arms(
+        &mut self,
+        (link_a, p_a): (usize, DVec3),
+        (link_b, p_b): (usize, DVec3),
+    ) -> Checked<[Six; 6]> {
         // Canonicalize the product order so reciprocity holds even at the last bit.
-        let key = |i, p: Vec3| (i, p.x.to_bits(), p.y.to_bits(), p.z.to_bits());
+        let key = |i, p: DVec3| (i, p.x.to_bits(), p.y.to_bits(), p.z.to_bits());
         let reverse = key(link_a, p_a) > key(link_b, p_b);
         let (a, b) = if reverse {
             ((link_b, p_b), (link_a, p_a))
         } else {
             ((link_a, p_a), (link_b, p_b))
         };
-        if a == b {
-            return self.spatial_response(a, None);
-        }
         self.ensure_ab_cache()?;
+        if a == b {
+            return Self::spatial_response_at(
+                &self.links,
+                &self.states,
+                &self.ab_cache,
+                &mut self.work,
+                a,
+                None,
+            );
+        }
         let mut out = [ZERO; 6];
         for (source, point) in [(true, a), (false, b)] {
             for axis in 0..6 {
                 let (f, m) = spatial_axis(axis);
-                Self::project_wrench_into(
+                Self::project_arms(
                     &self.links,
                     &self.states,
-                    point,
+                    (point.0, point.1, f, m),
                     None,
-                    f,
-                    m,
                     &mut self.work,
                 )?;
                 Self::solve_rhs_cached(&self.links, &self.states, &self.ab_cache, &mut self.work)?;
@@ -475,13 +552,22 @@ impl ArticulationTree {
         states: &[State],
         ab_cache: &[CachedAbLink],
         work: &mut [Work],
-        a: (usize, Vec3),
-        b: Option<(usize, Vec3)>,
+        a: (usize, DVec3),
+        b: Option<(usize, DVec3)>,
     ) -> Checked<[Six; 6]> {
+        if b.is_some_and(|(i, _)| i == a.0) {
+            return Err(INVALID);
+        }
         let mut out = [ZERO; 6];
         for col in 0..6 {
             let (f, m) = spatial_axis(col);
-            Self::project_wrench_into(links, states, a, b, f, m, work)?;
+            Self::project_arms(
+                links,
+                states,
+                (a.0, a.1, f, m),
+                b.map(|(i, arm)| (i, arm, -f, -m)),
+                work,
+            )?;
             Self::solve_rhs_cached(links, states, ab_cache, work)?;
             for (w, cache) in work.iter_mut().zip(ab_cache) {
                 w.ia.0[col] = w.u;
@@ -505,14 +591,13 @@ impl ArticulationTree {
             &self.states,
             &self.ab_cache,
             &mut self.work,
-            a,
-            b,
+            Self::pivot_arm(&self.states, a)?,
+            b.map(|p| Self::pivot_arm(&self.states, p)).transpose()?,
         )
     }
-    fn spatial_response_with_scratch(
+    pub(crate) fn spatial_response_with_scratch(
         &self,
-        a: (usize, Vec3),
-        b: Option<(usize, Vec3)>,
+        a: (usize, DVec3),
         scratch: &mut ArticulationResponseScratch,
     ) -> Checked<[Six; 6]> {
         let n = self.links.len();
@@ -524,6 +609,13 @@ impl ArticulationTree {
             Self::build_ab_cache_for(&self.links, &self.states, &mut scratch.cache)?;
             &scratch.cache
         };
-        Self::spatial_response_at(&self.links, &self.states, ab_cache, &mut scratch.work, a, b)
+        Self::spatial_response_at(
+            &self.links,
+            &self.states,
+            ab_cache,
+            &mut scratch.work,
+            a,
+            None,
+        )
     }
 }

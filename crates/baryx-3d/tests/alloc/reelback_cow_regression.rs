@@ -409,3 +409,67 @@ fn read_only_diff_after_shape_slot_reuse_allocates_nothing() {
     assert!(diff_world_state_3d(&w, &w).is_none());
     assert_eq!(crate::ALLOC.counts(), before);
 }
+
+#[test]
+fn mirrored_disabled_edits_recycle_after_replica_releases_snapshot() {
+    crate::measure();
+    let mut a = World3d::new();
+    let mut b = World3d::new();
+    a.reserve_rollback_capacity(8, 8, 8, 8).unwrap();
+    let id = a.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+    a.set_body_enabled(id, false).unwrap();
+    let mut snap = World3dSnapshot::default();
+    let mut cycle = |x| {
+        a.capture_snapshot(&mut snap);
+        b.restore_snapshot(&snap).unwrap();
+        a.sync_body_transform(id, Vec3::X * x, Quat::IDENTITY, true)
+            .unwrap();
+        assert_ne!(
+            a.body_transform(id).unwrap().p,
+            b.body_transform(id).unwrap().p
+        );
+    };
+    for i in 1..=8 {
+        cycle(i as f32);
+    }
+    let before = crate::ALLOC.counts();
+    for i in 9..=40 {
+        cycle(i as f32);
+    }
+    assert_eq!(crate::ALLOC.counts(), before);
+}
+
+#[cfg(feature = "articulation")]
+#[test]
+fn reserved_link_bvh_rings_reuse_every_overwritten_slot() {
+    crate::measure();
+    for slots in [64, 65, 72] {
+        let mut w = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+        let base = Base::Floating(LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::ONE));
+        let id = w
+            .create_articulation(ArticulationTree::new(base, Transform3::IDENTITY).unwrap())
+            .unwrap();
+        let link = w.articulation_link(id, 0).unwrap();
+        w.attach_articulation_shape(
+            link,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+        w.apply_articulation_link_impulse(link, Vec3::ZERO, Vec3::X, Vec3::ZERO)
+            .unwrap();
+        w.reserve_rollback_capacity(8, 8, 8, slots).unwrap();
+        let mut ring: Vec<_> = (0..slots).map(|_| World3dSnapshot::default()).collect();
+        let mut cycle = || {
+            for slot in &mut ring {
+                w.capture_snapshot(slot);
+                w.step(0.01).unwrap();
+            }
+        };
+        cycle();
+        cycle();
+        let before = crate::ALLOC.counts();
+        cycle();
+        cycle();
+        assert_eq!(crate::ALLOC.counts(), before, "slots={slots}");
+    }
+}

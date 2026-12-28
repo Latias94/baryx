@@ -434,6 +434,7 @@ fn decode_state3<P: WorldPos3>(
     let cold = ColdSets {
         static_set: Arc::new(static_set),
         disabled_set: Arc::new(disabled_set),
+        disabled_publisher: None,
     };
     let ids = Arc::new(Ids {
         planes: Vec::new(),

@@ -1084,7 +1084,8 @@ pub(super) fn modify<P: WorldPos3>(
             if !sensor && let Some(h) = hooks {
                 let ba = s.sim(s.slot(a.owner)?);
                 let bb = s.sim(s.slot(b.owner)?);
-                edit.geometry(&patch, ba.position.to_dvec3());
+                let anchor = contact_origin(ba, a.data(), bb, b.data());
+                edit.geometry(&patch, anchor.to_dvec3());
                 edit = cache.apply(
                     h,
                     edit,
@@ -1093,8 +1094,8 @@ pub(super) fn modify<P: WorldPos3>(
                 )?;
                 update = Some(edit.latch_state);
                 if edit.geometry_edited() {
-                    let ta = pose(ba, ba.position, a.data());
-                    let tb = pose(bb, ba.position, b.data());
+                    let ta = pose(ba, anchor, a.data());
+                    let tb = pose(bb, anchor, b.data());
                     patch.normal = edit.normal;
                     // A plane's local origin can be arbitrarily far from the finite COM.
                     // Bake the edited gap into the finite anchor so the solver can

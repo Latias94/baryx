@@ -683,7 +683,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
                 let sh = self.s.shape(id)?;
                 let a = sh.data();
-                let ta = pose(&b, b.position, a);
+                let anchor = fixture_origin(&b, a);
+                let ta = pose(&b, anchor, a);
                 let arm = b.rotation.rotate(a.local_transform.p - b.center);
                 let area = if spin == Vec3::ZERO {
                     bounds.union(Aabb3::new(bounds.min + d, bounds.max + d))
@@ -728,7 +729,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         ) {
                             return;
                         }
-                        let tb = pose(self.s.sim(slot), b.position, c);
+                        let tb = pose(self.s.sim(slot), anchor, c);
                         if self.s.passage.ignores(id, other.owner)
                             || self.s.passage.behind(
                                 id,
@@ -757,7 +758,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                     && (hit.status != ShapeCastStatus::Hit
                                         || hit
                                             .contact_normal
-                                            .dot(d + spin.cross(arm + hit.witness_target - ta.p))
+                                            .dot(d + spin.cross(arm + (hit.witness_target - ta.p)))
                                             <= 0.)
                                 {
                                     return;
@@ -783,8 +784,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                         self.combiners,
                                     ) {
                                         Ok(mut edit) => {
-                                            edit.positions[0] = b
-                                                .position
+                                            edit.positions[0] = anchor
                                                 .to_dvec3()
                                                 .offset(hit.witness_target + d * hit.fraction);
                                             edit

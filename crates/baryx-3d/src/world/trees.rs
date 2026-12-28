@@ -79,6 +79,21 @@ impl<P: WorldPos3> Entry<P> {
         self.sleeping = false;
         self.sleep_time = 0.;
     }
+    fn com_arm(&self, link: usize, offset: Vec3) -> Res<(usize, DVec3)> {
+        finite(offset.is_finite())?;
+        let pose = self.tree.link_world_pose(link)?;
+        Ok((
+            link,
+            DVec3::from(pose.q.rotate(self.tree.links[link].com)).offset(offset),
+        ))
+    }
+    fn world_arm(&self, link: usize, point: P) -> Res<(usize, DVec3)> {
+        let pivot = self.tree.link_world_pose(link)?.p;
+        Ok((
+            link,
+            compensated_offset_3d(point.to_dvec3(), -pivot, self.origin.to_dvec3()),
+        ))
+    }
     fn collider_bounds(&self, collider: &Collider, pad: f32) -> Res<Aabb3> {
         Self::bounds(
             &self.tree,
@@ -213,7 +228,6 @@ struct LinkSweep {
 pub(super) struct LinkPath<'a> {
     tree: &'a ArticulationTree,
     motion: &'a ArticulationSweep,
-    origin: DVec3,
     link: usize,
     parts: usize,
 }
@@ -223,11 +237,9 @@ impl LinkPath<'_> {
     }
     pub(super) fn at(&self, time: f32) -> Res<(DVec3, Quat)> {
         let frame = self.motion.pivot(self.tree, self.link, time)?;
-        Ok((self.origin.offset(frame.p), frame.q))
+        Ok((self.motion.origin.offset(frame.p), frame.q))
     }
 }
-// Keep a 64-slot rollback ring warm even when every publication is pinned.
-const MAX_RETIRED_LINK_BVHS: usize = 64;
 
 #[derive(Default)]
 pub(super) struct Trees<P> {
@@ -242,6 +254,7 @@ pub(super) struct Trees<P> {
     writer: Arc<()>,
     publisher: Option<Arc<()>>,
     link_buffers: Vec<Arc<Bvh4Tree3d>>,
+    reserved_slots: usize,
     link_leaves: Vec<Bvh4Leaf3d>,
     link_indices: Vec<(usize, usize)>,
     link_build: Bvh4BuildScratch3d,
@@ -445,7 +458,7 @@ impl<P: WorldPos3> Trees<P> {
             if e.quarantined || e.shapes.is_empty() || step.is_some_and(|s| s >= e.steps) {
                 continue;
             }
-            motion.record(&e.tree, step.is_none())?;
+            motion.record(&e.tree, e.origin.to_dvec3(), step.is_none())?;
             for c in e.shapes.iter() {
                 if c.desc.shape.is_empty() {
                     continue;
@@ -504,7 +517,6 @@ impl<P: WorldPos3> Trees<P> {
                     LinkPath {
                         tree: &e.tree,
                         motion,
-                        origin: e.origin.to_dvec3(),
                         link: c.link,
                         parts: sample.parts,
                     },
@@ -654,6 +666,10 @@ impl<P: WorldPos3> Trees<P> {
                 .map(|e| e.tree.state_bytes())
                 .sum::<usize>()
     }
+    pub(super) fn set_reserved_slots(&mut self, slots: usize) {
+        self.reserved_slots = slots;
+        self.link_buffers.truncate(recycle_limit(slots));
+    }
     fn owns_publication(&self) -> bool {
         self.publisher
             .as_ref()
@@ -673,7 +689,7 @@ impl<P: WorldPos3> Trees<P> {
             return;
         }
         // Limit retention even if external readers keep every publication alive.
-        if self.link_buffers.len() == MAX_RETIRED_LINK_BVHS {
+        if self.link_buffers.len() >= recycle_limit(self.reserved_slots) {
             let Some(i) = self
                 .link_buffers
                 .iter()
@@ -1085,8 +1101,24 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res {
         let i = self.s.trees.live_link(id)?;
         let e = &mut self.s.trees.entries[i];
-        e.tree
-            .apply_external_impulse(id.1, p.sub_to_f32(e.origin), linear, angular)?;
+        let (_, arm) = e.world_arm(id.1, p)?;
+        e.tree.apply_at_arm(id.1, arm, linear, angular)?;
+        e.wake();
+        Ok(())
+    }
+    /// Apply an impulse at a world-axis displacement from the link COM.
+    /// The independent angular impulse is also expressed in world axes.
+    pub fn apply_articulation_link_impulse_at_com_offset(
+        &mut self,
+        id: ArticulationLinkId,
+        offset: Vec3,
+        linear: Vec3,
+        angular: Vec3,
+    ) -> Res {
+        let index = self.s.trees.live_link(id)?;
+        let e = &mut self.s.trees.entries[index];
+        let (_, arm) = e.com_arm(id.1, offset)?;
+        e.tree.apply_at_arm(id.1, arm, linear, angular)?;
         e.wake();
         Ok(())
     }
@@ -1167,8 +1199,16 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<[[f64; 6]; 6]> {
         finite(valid_pos(world_point))?;
         let e = self.s.trees.get_mut(id.0)?;
-        e.tree
-            .link_spatial_impulse_response(id.1, world_point.sub_to_f32(e.origin))
+        let a = e.world_arm(id.1, world_point)?;
+        e.tree.cross_at_arms(a, a)
+    }
+    /// Linear-first inverse spatial mass at a world-axis displacement from the link COM.
+    pub fn articulation_link_spatial_response_at_com_offset(
+        &mut self,
+        id: ArticulationLinkId,
+        offset: Vec3,
+    ) -> Res<[[f64; 6]; 6]> {
+        self.articulation_cross_spatial_response_at_com_offset(id, offset, id, offset)
     }
     /// Read-only 6x6 symmetric positive-semidefinite inverse mass/inertia matrix at `world_point`
     /// using caller-owned `scratch`.
@@ -1180,11 +1220,8 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<[[f64; 6]; 6]> {
         finite(valid_pos(world_point))?;
         let e = self.s.trees.get(id.0)?;
-        e.tree.link_spatial_impulse_response_with_scratch(
-            id.1,
-            world_point.sub_to_f32(e.origin),
-            scratch,
-        )
+        e.tree
+            .spatial_response_with_scratch(e.world_arm(id.1, world_point)?, scratch)
     }
     /// Paired same-tree directional inverse effective mass `(J_a - J_b) M⁻¹ (J_a - J_b)ᵀ` along `unit_dir`.
     pub fn articulation_paired_impulse_response(
@@ -1233,11 +1270,24 @@ impl<P: WorldPos3> World3dCore<P> {
         check(link_a.0 == link_b.0)?;
         finite(valid_pos(p_a) && valid_pos(p_b))?;
         let e = self.s.trees.get_mut(link_a.0)?;
-        e.tree.cross_spatial_impulse_response(
-            link_a.1,
-            p_a.sub_to_f32(e.origin),
-            link_b.1,
-            p_b.sub_to_f32(e.origin),
+        e.tree
+            .cross_at_arms(e.world_arm(link_a.1, p_a)?, e.world_arm(link_b.1, p_b)?)
+    }
+    /// Directed linear-first velocity response at B per impulse at A. Both offsets
+    /// use world axes and are measured from their respective link COMs.
+    pub fn articulation_cross_spatial_response_at_com_offset(
+        &mut self,
+        link_a: ArticulationLinkId,
+        offset_a: Vec3,
+        link_b: ArticulationLinkId,
+        offset_b: Vec3,
+    ) -> Res<[[f64; 6]; 6]> {
+        check(link_a.0 == link_b.0)?;
+        let index = self.s.trees.live_link(link_a)?;
+        let e = &mut self.s.trees.entries[index];
+        e.tree.cross_at_arms(
+            e.com_arm(link_a.1, offset_a)?,
+            e.com_arm(link_b.1, offset_b)?,
         )
     }
     /// Paired same-tree 6x6 symmetric positive-semidefinite inverse mass/inertia matrix in
@@ -1364,8 +1414,10 @@ impl<P: WorldPos3> World3dCore<P> {
             });
         finite(valid_pos(origin))?;
         let bounds = Entry::bounds(src, &e.shapes, origin, pad)?;
-        self.collect_articulation_wakes(id, Some((src, origin)))?;
-        self.commit_wakes()?;
+        if !e.quarantined || !quarantined {
+            self.collect_articulation_wakes(id, Some((src, origin)))?;
+            self.commit_wakes()?;
+        }
         let e = self.s.trees.get_mut(id)?;
         e.tree.copy_state_uniquely_from(src);
         e.tree.saved_world_state = None;

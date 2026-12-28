@@ -209,3 +209,72 @@ fn contained_box_corners_keep_all_warm_impulses_across_fast_paths_and_yaw() {
         }
     }
 }
+
+#[test]
+fn partial_box_overlap_preserves_corner_domain_through_yaw() {
+    let small = Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap());
+    let floor = Shape3d::Box(Box3d::try_new(Vec3::new(2., 0.5, 0.4)).unwrap());
+    let ta = Transform3 {
+        p: Vec3::Y,
+        ..Transform3::IDENTITY
+    };
+    let tb = Transform3::IDENTITY;
+    let flat = aligned_faces(&small, ta, &floor, tb, 0.02).unwrap();
+    let tilted = Transform3 {
+        q: Quat::from_axis_angle(Vec3::Y, 0.04),
+        ..ta
+    };
+    let mut sat = geom::collide_shapes_3d(&small, tilted, &floor, tb, 0.02, SimdMode::Scalar4);
+    sat.points.sort_unstable_by_key(|p| p.feature_id);
+    assert_eq!((flat.point_count, sat.point_count), (4, 4));
+    assert_eq!(
+        flat.points.map(|p| p.feature_id),
+        sat.points.map(|p| p.feature_id)
+    );
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn fixture_frame_preserves_box_penetration_and_solver_response() {
+    let run = |x, offset| {
+        let mut w = World3dF64::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+        let a = w.create_body(BodyDesc3d::static_at(DVec3::X * x)).unwrap();
+        let mut shape = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap()));
+        shape.local_transform.p = Vec3::X * offset;
+        w.attach_shape(a, shape.clone()).unwrap();
+        let b = w
+            .create_body(BodyDesc3d::dynamic_at(DVec3::X * 3.75))
+            .unwrap();
+        shape.local_transform.p = Vec3::ZERO;
+        w.attach_shape(b, shape).unwrap();
+        w.step(1. / 60.).unwrap();
+        assert_eq!(w.step_profile().penetration, 0.25);
+        let p = w.body_transform(b).unwrap().p;
+        assert!(p.x > 3.75);
+        (p, w.body_velocity(b).unwrap())
+    };
+    assert_eq!(run(-99_999_997., 100_000_000.), run(3., 0.));
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn swept_wake_resolves_offset_fixture_before_narrowing() {
+    let mut w = World3dF64::new();
+    let mut mover = BodyDesc3d::kinematic_at(-DVec3::X * 99_999_997.);
+    mover.linear_velocity = Vec3::X * 32.;
+    let moving = w.create_body(mover).unwrap();
+    let mut shape = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.25).unwrap()));
+    shape.local_transform.p = Vec3::X * 100_000_000.;
+    w.attach_shape(moving, shape.clone()).unwrap();
+    let other = w
+        .create_body(BodyDesc3d::dynamic_at(DVec3::X * 4.5))
+        .unwrap();
+    shape.local_transform.p = Vec3::ZERO;
+    w.attach_shape(other, shape).unwrap();
+    w.set_body_sleeping(other, true).unwrap();
+    w.sync_queries().unwrap();
+    assert_eq!(w.is_body_awake(other), Some(false));
+    w.wake_swept(1. / 16., &AllowAllContactFilter, None)
+        .unwrap();
+    assert_eq!(w.is_body_awake(other), Some(true));
+}

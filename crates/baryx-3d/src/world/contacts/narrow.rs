@@ -206,8 +206,9 @@ impl NarrowBlock {
             }
             let ba = s.sim(sa);
             let bc = s.sim(sc);
-            let ta = pose(ba, ba.position, da);
-            let tc = pose(bc, ba.position, dc);
+            let anchor = contact_origin(ba, da, bc, dc);
+            let ta = pose(ba, anchor, da);
+            let tc = pose(bc, anchor, dc);
             let limit = if sensor.is_some() {
                 0.0
             } else {
@@ -252,10 +253,7 @@ impl NarrowBlock {
                     };
                     let origin = query::instance(body, desc);
                     let local_plane = planes::relative(ground, plane, origin).ok_or(BAD)?;
-                    let tf = Transform3 {
-                        p: Vec3::ZERO,
-                        q: body.rotation * desc.local_transform.q,
-                    };
+                    let tf = query::relative_instance(body, desc, origin);
                     let mut m = geom::collide_shape_3d(
                         &desc.shape,
                         tf,
@@ -268,7 +266,7 @@ impl NarrowBlock {
                         let surface = query::relative_instance(ground, plane, origin);
                         for p in &mut m.points[..m.point_count as usize] {
                             p.local_anchor_b = surface.q.inv_rotate(p.local_anchor_b - surface.p);
-                            p.point += origin.sub_to_f32(ba.position.to_dvec3());
+                            p.point += origin.sub_to_f32(anchor.to_dvec3());
                         }
                         self.manifolds.push(if flip { m.flip() } else { m });
                     }
@@ -435,7 +433,7 @@ impl NarrowBlock {
                             };
                             let area = Aabb3::from_f64_offset(
                                 Aabb3::new(x.min(y), x.max(y)),
-                                ba.position.to_dvec3(),
+                                anchor.to_dvec3(),
                             );
                             let mut test_wall = |j: u32| {
                                 let sh = s.by_index(j);
@@ -448,7 +446,7 @@ impl NarrowBlock {
                                 {
                                     blocked = geom::raycast_shape_3d(
                                         &d.shape,
-                                        pose(s.sim(slot), ba.position, d),
+                                        pose(s.sim(slot), anchor, d),
                                         ray,
                                         mode,
                                     )
@@ -657,12 +655,7 @@ pub(super) fn extruded_faces(
     let z1 = [min_f32(a.z, d.z + b.z), min_f32(b.z, -d.z + a.z)];
     let z_first = [z0[usize::from(swap)], z1[usize::from(swap)]];
     let z_second = [z0[usize::from(!swap)], z1[usize::from(!swap)]];
-    // Match SAT's A-corner domain when both tangent intervals come from A.
-    let from_a = (if swap {
-        lo == -a.x && hi == a.x
-    } else {
-        lo > -b.x && hi < b.x
-    }) && a.z + d.z.abs() < b.z;
+    let from_a = geom::manifold::box_corner_from_a([a.x, a.y, a.z], 2, [b.x, b.y, b.z], 2);
     let sign_hy = sign * h.y;
     let neg_sign_ky = -sign * k.y;
     // Since `tr.q` is a pure Z rotation (`x == 0, y == 0`), rotating a point
@@ -883,8 +876,12 @@ pub(super) fn aligned_faces(
     let na = product(n, a);
     let nb = product(n, b);
     let half_gap_n = n * (gap * 0.5);
-    let extent = a + d.abs();
-    let from_a = extent.dot(u) < b.dot(u) && extent.dot(v) < b.dot(v);
+    let from_a = geom::manifold::box_corner_from_a(
+        [a.x, a.y, a.z],
+        usize::from(face) * 2,
+        [b.x, b.y, b.z],
+        usize::from(face) * 2,
+    );
     let face_code = 8 * (2 * face + u8::from(n == axis)) + (2 * face + u8::from(n != axis));
     for (i, p) in m.points.iter_mut().enumerate() {
         let tangent = u * u.dot(if i & 1 == 0 { lo } else { hi })
@@ -1059,7 +1056,8 @@ pub(super) fn weld<P: WorldPos3>(
         let a = query.data();
         let mover_slot = s.slot(query.owner)?;
         let body = s.sim(mover_slot);
-        let ta = pose(body, body.position, a);
+        let anchor = fixture_origin(body, a);
+        let ta = pose(body, anchor, a);
         let radius = match a.shape.baked() {
             Shape3d::Sphere(ball) => ball.radius,
             _ => {
@@ -1080,7 +1078,7 @@ pub(super) fn weld<P: WorldPos3>(
             let index = index_u32 as usize;
             let sh = s.shape(target)?;
             let d = sh.data();
-            let tb = pose(s.sim(s.slot(sh.owner)?), body.position, d);
+            let tb = pose(s.sim(s.slot(sh.owner)?), anchor, d);
             let m = blocks[block].manifolds[index];
             let m = if flip { m.flip() } else { m };
             for point in (0..m.point_count as usize).rev() {

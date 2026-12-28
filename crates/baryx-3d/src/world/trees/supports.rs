@@ -104,10 +104,9 @@ impl<P: WorldPos3> Trees<P> {
             return Ok(());
         }
         let model = &mut self.entries[i].tree;
-        let point = model
-            .link_world_pose(link)?
-            .transform_point(model.links[link].com);
-        model.apply_contact_impulse((link, point), None, j, k)?;
-        self.targets[i].add_load(point - model.link_world_pose(0)?.p, j, k)
+        let pose = model.link_world_pose(link)?;
+        let arm = pose.q.rotate(model.links[link].com);
+        model.apply_contact_impulse((link, pose.p), None, j, k + arm.cross(j))?;
+        self.targets[i].add_load((pose.p - model.link_world_pose(0)?.p) + arm, j, k)
     }
 }

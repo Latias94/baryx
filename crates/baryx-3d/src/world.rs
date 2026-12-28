@@ -243,6 +243,7 @@ type Sets<P> = SolverSets<BodySim3d<P>, BodyState3d, SleepingIslandSlab3d<P>>;
 pub(super) struct ColdSets<P> {
     pub(super) static_set: Arc<DenseBodySet<BodySim3d<P>>>,
     pub(super) disabled_set: Arc<DenseBodySet<BodySim3d<P>>>,
+    disabled_publisher: Option<Arc<()>>,
 }
 impl<P> ColdSets<P> {
     pub(super) fn ptr_eq(&self, other: &Self) -> bool {
@@ -382,6 +383,26 @@ fn proxy_bounds<P: WorldPos3>(sim: &BodySim3d<P>, d: &ShapeDesc3d, distance: f32
     sim.position
         .conservative_world_aabb(Aabb3::new(a.min - pad, a.max + pad))
 }
+// Keep geometry near a fixture, independently of the body's pivot and COM.
+fn fixture_origin<P: WorldPos3>(b: &BodySim3d<P>, d: &ShapeDesc3d) -> P {
+    if P::DOUBLE {
+        P::from_dvec3(query::instance(b, d))
+    } else {
+        b.position
+    }
+}
+fn contact_origin<P: WorldPos3>(
+    a: &BodySim3d<P>,
+    da: &ShapeDesc3d,
+    b: &BodySim3d<P>,
+    db: &ShapeDesc3d,
+) -> P {
+    if P::DOUBLE && matches!(da.shape.baked(), Shape3d::HalfSpace(_)) {
+        fixture_origin(b, db)
+    } else {
+        fixture_origin(a, da)
+    }
+}
 fn pose<P: WorldPos3>(s: &BodySim3d<P>, o: P, d: &ShapeDesc3d) -> Transform3 {
     if P::DOUBLE {
         return query::relative_instance(s, d, o.to_dvec3());
@@ -391,6 +412,12 @@ fn pose<P: WorldPos3>(s: &BodySim3d<P>, o: P, d: &ShapeDesc3d) -> Transform3 {
         q: s.rotation * d.local_transform.q,
     }
 }
+// Keep room for the live writer and transactional checkpoints in addition
+// to the reserved snapshots. Unbudgeted external readers cannot grow this.
+fn recycle_limit(slots: usize) -> usize {
+    slots.saturating_add(4).max(64)
+}
+
 #[derive(Default)]
 struct Pools<P> {
     publications: QueryPublications<P>,
@@ -403,21 +430,41 @@ struct Pools<P> {
     sleep: Vec<Arc<SleepingIslandSlab3d<P>>>,
     freezing: Vec<Arc<SleepingIslandSlab3d<P>>>,
     disabled: Vec<Arc<DenseBodySet<BodySim3d<P>>>>,
+    disabled_writer: Arc<()>,
+    reserved_slots: usize,
 }
 impl<P: WorldPos3> Pools<P> {
     pub(super) fn disabled_set_mut<'a>(
         &mut self,
-        set: &'a mut Arc<DenseBodySet<BodySim3d<P>>>,
+        cold: &'a mut ColdSets<P>,
     ) -> &'a mut DenseBodySet<BodySim3d<P>> {
+        let set = &mut cold.disabled_set;
         if Arc::strong_count(set) > 1 {
-            let mut next = self.disabled.pop().unwrap_or_default();
+            let mut next = self
+                .disabled
+                .iter()
+                .position(|b| Arc::strong_count(b) == 1)
+                .map(|i| self.disabled.swap_remove(i))
+                .unwrap_or_default();
+            let dst = Arc::make_mut(&mut next);
+            dst.sims.clone_from(&set.sims);
+            dst.body_indices.clone_from(&set.body_indices);
+            let old = ::core::mem::replace(set, next);
+            // Only the publisher waits for readers. A replica retaining the
+            // same buffer would prevent either writer from reclaiming it.
+            if old.sims.capacity() > 0
+                && cold
+                    .disabled_publisher
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, &self.disabled_writer))
             {
-                let dst = Arc::make_mut(&mut next);
-                dst.sims.clone_from(&set.sims);
-                dst.body_indices.clone_from(&set.body_indices);
+                if self.disabled.len() >= recycle_limit(self.reserved_slots) {
+                    self.disabled.remove(0);
+                }
+                self.disabled.push(old);
             }
-            *set = next;
         }
+        cold.disabled_publisher = Some(self.disabled_writer.clone());
         Arc::make_mut(set)
     }
 
@@ -529,12 +576,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let i = s.local_index as usize;
         match s.set_index {
             SET_AWAKE => &mut self.s.sets.awake_set.sims[i],
-            SET_DISABLED => {
-                &mut self
-                    .pools
-                    .disabled_set_mut(&mut self.s.cold.disabled_set)
-                    .sims[i]
-            }
+            SET_DISABLED => &mut self.pools.disabled_set_mut(&mut self.s.cold).sims[i],
             _ => &mut Arc::make_mut(&mut self.s.cold.static_set).sims[i],
         }
     }

@@ -91,10 +91,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let i = b.id.index;
         s.local_index = match s.set_index {
             SET_STATIC => Arc::make_mut(&mut self.s.cold.static_set).push(i, b),
-            SET_DISABLED => self
-                .pools
-                .disabled_set_mut(&mut self.s.cold.disabled_set)
-                .push(i, b),
+            SET_DISABLED => self.pools.disabled_set_mut(&mut self.s.cold).push(i, b),
             _ => {
                 // Moving kinematic endpoints share the component time grid,
                 // but remain read-only during impulse scatter.
@@ -123,7 +120,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 Arc::make_mut(&mut self.s.cold.static_set);
             }
             SET_DISABLED => {
-                self.pools.disabled_set_mut(&mut self.s.cold.disabled_set);
+                self.pools.disabled_set_mut(&mut self.s.cold);
             }
             _ => {}
         }
@@ -487,7 +484,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 Arc::make_mut(&mut self.s.cold.static_set);
             }
             SET_DISABLED => {
-                self.pools.disabled_set_mut(&mut self.s.cold.disabled_set);
+                self.pools.disabled_set_mut(&mut self.s.cold);
             }
             _ => {}
         }

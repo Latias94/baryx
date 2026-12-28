@@ -919,7 +919,15 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 && bb.center == Vec3::ZERO;
             let rad_a = rolling_skin_radius(shapes.0);
             let rad_b = rolling_skin_radius(shapes.1);
-            let second = CUSTOM && matches!(shapes.0, Shape3d::HalfSpace(_));
+            // A static fixture has no angular response. Use its own origin for
+            // the gap so the static lever never cancels a huge COM delta.
+            let static_a = P::DOUBLE
+                && sa.body_type() == BodyType::Static
+                && da.local_transform.p != Vec3::ZERO;
+            let static_b = P::DOUBLE
+                && sb.body_type() == BodyType::Static
+                && db.local_transform.p != Vec3::ZERO;
+            let second = CUSTOM && (static_a || matches!(shapes.0, Shape3d::HalfSpace(_)));
             let box_pair = matches!(shapes, (Shape3d::Box(_), Shape3d::Box(_)));
             for (t, w) in s.contacts.warm(p).iter().enumerate() {
                 let m = broad.manifold(p.start + t);
@@ -1049,8 +1057,16 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     let l = c.count;
                     c.count += 1;
                     c.points[l].local = [
-                        local(da, v.local_anchor_a, ba.center, id_a),
-                        local(db, v.local_anchor_b, bb.center, id_b),
+                        if static_a {
+                            da.local_transform.q.rotate(v.local_anchor_a)
+                        } else {
+                            local(da, v.local_anchor_a, ba.center, id_a)
+                        },
+                        if static_b {
+                            db.local_transform.q.rotate(v.local_anchor_b)
+                        } else {
+                            local(db, v.local_anchor_b, bb.center, id_b)
+                        },
                     ];
                     c.points[l].lambda = if warm_scale == 1.0 {
                         w.lambda[index]
@@ -1061,7 +1077,13 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 // Static planes have zero response. Measure the finite COM
                 // against the plane directly so a distant anchor cannot erase
                 // the manifold's sub-millimetre gap during the solve.
-                let mut base = base;
+                let mut base = if static_a {
+                    -query::instance_offset(ba, da, pb.com.to_dvec3()).sub_to_f32(DVec3::ZERO)
+                } else if static_b {
+                    query::instance_offset(bb, db, pa.com.to_dvec3()).sub_to_f32(DVec3::ZERO)
+                } else {
+                    base
+                };
                 let plane = match shapes {
                     (Shape3d::HalfSpace(_), _) => Some((0, ba, da, pb.com)),
                     (_, Shape3d::HalfSpace(_)) => Some((1, bb, db, pa.com)),

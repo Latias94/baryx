@@ -350,16 +350,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         let test_leaf =
             |acc: &mut ClosestLinearAcc, sh: &ShapeSlot3d, b: &BodySim3d<P>| -> Option<f32> {
                 let desc = sh.data();
-                let target = if desc.local_transform.p == Vec3::ZERO {
-                    b.position.to_dvec3()
-                } else {
-                    instance(b, desc)
-                };
-                let delta = DVec3::new(
-                    target.x - origin.x,
-                    target.y - origin.y,
-                    target.z - origin.z,
-                );
+                let delta = instance_offset(b, desc, origin);
                 let q = if desc.local_transform.q == Quat::IDENTITY {
                     b.rotation
                 } else {
@@ -617,16 +608,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         let mut test_shape =
             |acc: &mut SweepAcc<'_>, sh: &ShapeSlot3d, b: &BodySim3d<P>| -> Option<f32> {
                 let desc = sh.data();
-                let target = if desc.local_transform.p == Vec3::ZERO {
-                    b.position.to_dvec3()
-                } else {
-                    instance(b, desc)
-                };
-                let delta = DVec3::new(
-                    target.x - origin.x,
-                    target.y - origin.y,
-                    target.z - origin.z,
-                );
+                let delta = instance_offset(b, desc, origin);
                 let q = if desc.local_transform.q == Quat::IDENTITY {
                     b.rotation
                 } else {

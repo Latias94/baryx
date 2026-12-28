@@ -15,7 +15,8 @@ pub(super) fn relative<P: WorldPos3>(
     let normal = (body.rotation * desc.local_transform.q)
         .rotate(h.normal)
         .normalize_or_zero();
-    let gap = (origin - query::instance(body, desc)).dot(normal.to_dvec3()) - h.offset as f64;
+    let gap =
+        (-query::instance_offset(body, desc, origin)).dot(normal.to_dvec3()) - h.offset as f64;
     Some(Shape3d::HalfSpace(HalfSpace3d {
         normal,
         offset: flush_subnormal_f32(-gap as f32),
@@ -51,7 +52,7 @@ pub(super) fn intersects<P: WorldPos3>(
             area.min.z
         },
     );
-    (corner.to_dvec3() - query::instance(body, desc)).dot(normal.to_dvec3())
+    (-query::instance_offset(body, desc, corner.to_dvec3())).dot(normal.to_dvec3())
         <= h.offset as f64 + margin as f64
 }
 impl<P: WorldPos3> State<P> {

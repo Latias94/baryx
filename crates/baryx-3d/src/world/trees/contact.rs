@@ -1,4 +1,4 @@
-//! Build patches at the start of each common substep in the first tree's frame.
+//! Build patches at the start of each common substep in a shared fixture frame.
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -17,12 +17,30 @@ struct Instance<'a> {
     body_rot: Quat,
     end: End,
 }
+fn link_anchor<P: WorldPos3>(e: &Entry<P>, c: &Collider) -> Res<P> {
+    if !P::DOUBLE {
+        return Ok(e.origin);
+    }
+    let frame = e.tree.link_world_pose(c.link)?;
+    Ok(P::from_dvec3(compensated_offset_3d(
+        e.origin.to_dvec3(),
+        frame.p,
+        -DVec3::from(frame.q.rotate(c.desc.local_transform.p)),
+    )))
+}
+
 impl<'a> Instance<'a> {
     fn link<P: WorldPos3>(tree: usize, e: &'a Entry<P>, c: &'a Collider, origin: P) -> Res<Self> {
         let offset = e.origin.sub_to_f32(origin);
         let link_pose = e.tree.link_world_pose(c.link)?;
         let mut pose = link_pose * c.desc.local_transform;
-        pose.p += offset;
+        if P::DOUBLE {
+            pose.p = compensated_offset_3d(e.origin.to_dvec3(), link_pose.p, origin.to_dvec3())
+                .offset(link_pose.q.rotate(c.desc.local_transform.p))
+                .sub_to_f32(DVec3::ZERO);
+        } else {
+            pose.p += offset;
+        }
         Ok(Self {
             shape: c.id,
             body: e.id.body(),
@@ -52,11 +70,30 @@ impl<'a> Instance<'a> {
     ) -> Self {
         let mut sim = *s.sim(slot);
         let base_rot = sim.rotation;
-        let center = sim.com().sub_to_f32(origin) + state.delta_pos;
+        let center = if P::DOUBLE {
+            compensated_offset_3d(
+                sim.position.to_dvec3(),
+                base_rot.rotate(sim.center),
+                origin.to_dvec3(),
+            )
+            .sub_to_f32(DVec3::ZERO)
+        } else {
+            sim.com().sub_to_f32(origin)
+        } + state.delta_pos;
         sim.rotation = state.delta_rot * sim.rotation;
         let d = sh.data();
         let pose = Transform3 {
-            p: center + sim.rotation.rotate(d.local_transform.p - sim.center),
+            p: if P::DOUBLE {
+                // Rotations advance about the COM. Cancel the body and fixture
+                // translations in wide precision before adding the step delta.
+                let shift = base_rot.rotate(sim.center) - sim.rotation.rotate(sim.center);
+                query::instance_offset(&sim, d, origin.to_dvec3())
+                    .offset(shift)
+                    .offset(state.delta_pos)
+                    .sub_to_f32(DVec3::ZERO)
+            } else {
+                center + sim.rotation.rotate(d.local_transform.p - sim.center)
+            },
             q: sim.rotation * d.local_transform.q,
         };
         let start = hooks::passage_start(*s.sim(slot), s.pending_moves);
@@ -434,11 +471,14 @@ impl<P: WorldPos3> Trees<P> {
                 if c.desc.shape.is_empty() {
                     continue;
                 }
-                let pose = e.tree.link_world_pose(c.link)? * c.desc.local_transform;
-                let b = c.desc.shape.compute_aabb(pose);
-                let bounds = e
-                    .origin
-                    .conservative_world_aabb(Aabb3::new(b.min - pad, b.max + pad));
+                let bounds = if P::DOUBLE {
+                    e.collider_bounds(c, pad.x)?
+                } else {
+                    let pose = e.tree.link_world_pose(c.link)? * c.desc.local_transform;
+                    let b = c.desc.shape.compute_aabb(pose);
+                    e.origin
+                        .conservative_world_aabb(Aabb3::new(b.min - pad, b.max + pad))
+                };
                 finite(bounds.min.is_finite() && bounds.max.is_finite())?;
                 broad.leaves.push(Bvh4Leaf3d {
                     bounds,
@@ -547,7 +587,7 @@ impl<P: WorldPos3> Trees<P> {
                     {
                         continue;
                     }
-                    let origin = s.sim(slot).position;
+                    let origin = fixture_origin(s.sim(slot), sh.data());
                     let pose = Instance::body(
                         s,
                         sh,
@@ -601,7 +641,8 @@ impl<P: WorldPos3> Trees<P> {
         for &(_, i, other) in &broad.candidates {
             let (tree, shape) = broad.indices[i];
             let e = &self.entries[tree];
-            let mut a = Instance::link(tree, e, &e.shapes[shape], e.origin)?;
+            let anchor = link_anchor(e, &e.shapes[shape])?;
+            let mut a = Instance::link(tree, e, &e.shapes[shape], anchor)?;
             if !step_zero
                 && self.sampling
                 && let Some(sample) = self.sweeps.get(a.shape.index as usize)
@@ -610,7 +651,7 @@ impl<P: WorldPos3> Trees<P> {
                     p: sample
                         .start
                         .offset(sample.rotation.rotate(a.desc.local_transform.p))
-                        .sub_to_f32(e.origin.to_dvec3()),
+                        .sub_to_f32(anchor.to_dvec3()),
                     q: sample.rotation * a.desc.local_transform.q,
                 };
             }
@@ -618,7 +659,7 @@ impl<P: WorldPos3> Trees<P> {
                 Other::Link(j) => {
                     let (idx, c) = broad.indices[j];
                     let other = &self.entries[idx];
-                    Instance::link(idx, other, &other.shapes[c], e.origin)?
+                    Instance::link(idx, other, &other.shapes[c], anchor)?
                 }
                 Other::Body(id) => {
                     let sh = s.shape(id)?;
@@ -629,13 +670,13 @@ impl<P: WorldPos3> Trees<P> {
                             sh,
                             slot,
                             self.body_state(awake_states, slot, sh.owner),
-                            e.origin,
+                            anchor,
                         )
                     }
                 }
             };
             let area = a.desc.shape.compute_aabb(a.pose);
-            patches.origin = e.origin.to_dvec3();
+            patches.origin = anchor.to_dvec3();
             patches.pair(a, b, Aabb3::new(area.min - pad, area.max + pad))?;
         }
         Ok(())
@@ -655,12 +696,17 @@ impl<P: WorldPos3> Trees<P> {
         ids: [ShapeId; 2],
     ) -> Res<bool> {
         let mut parts = [None; 2];
-        let origin = self
+        let (entry, collider) = self
             .entries
             .iter()
-            .find(|e| e.shapes.iter().any(|c| ids.contains(&c.id)))
-            .ok_or(BAD)?
-            .origin;
+            .find_map(|e| {
+                e.shapes
+                    .iter()
+                    .find(|c| ids.contains(&c.id))
+                    .map(|c| (e, c))
+            })
+            .ok_or(BAD)?;
+        let origin = link_anchor(entry, collider)?;
         for (id, part) in ids.into_iter().zip(&mut parts) {
             if id.generation & 1 != 0 {
                 let sh = s.shape(id)?;
