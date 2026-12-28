@@ -386,7 +386,10 @@ impl<P: WorldPos3> World3dCore<P> {
         d.trees.release_checkpoint_roots(&journal.empty_topology);
         d.release_cold_roots(empty);
         recycle_ids(&mut d.ids, &empty.ids, &mut self.spare_ids);
-        d.cold.clone_from(&empty.cold);
+        let disabled =
+            ::core::mem::replace(&mut d.cold.disabled_set, empty.cold.disabled_set.clone());
+        self.pools.recycle_disabled(disabled);
+        d.cold.static_set.clone_from(&empty.cold.static_set);
         d.slots
             .restore_from_pooled(&empty.slots, &mut self.pools.cow.body);
         d.users

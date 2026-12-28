@@ -9,8 +9,7 @@ struct Instance<'a> {
     desc: &'a ShapeDesc3d,
     plane: Option<HalfSpace3d>,
     pose: Transform3,
-    // The half-space collision pose is identity after rebasing its equation.
-    // One-way normals and support heights always use the original local frame.
+    // Retain the original rotation for the configured one-way direction.
     surface_pose: Transform3,
     start_pose: Transform3,
     link_pose: Transform3,
@@ -230,19 +229,18 @@ impl Patches<'_> {
         {
             let key = (b.shape, link);
             if let Err(i) = self.passage.links.binary_search(&key) {
-                if self.passage.behind(
-                    b.shape,
-                    b.surface_pose,
-                    &a.desc.shape,
-                    a.pose,
-                    self.cfg.linear_slop,
-                ) && self.passage.behind(
-                    b.shape,
-                    b.start_pose,
-                    &a.desc.shape,
-                    a.start_pose,
-                    self.cfg.linear_slop,
-                ) {
+                // Half-spaces are static, so their relocated equation applies at both endpoints.
+                let behind = |surface, mover| {
+                    self.passage.behind_surface(
+                        b.shape,
+                        surface,
+                        b.plane,
+                        &a.desc.shape,
+                        mover,
+                        self.cfg.linear_slop,
+                    )
+                };
+                if behind(b.surface_pose, a.pose) && behind(b.start_pose, a.start_pose) {
                     if geom::overlap_shape_3d(
                         &a.desc.shape,
                         a.pose,
@@ -601,9 +599,12 @@ impl<P: WorldPos3> Trees<P> {
             let mut a = Instance::link(tree, e, &e.shapes[shape], e.origin)?;
             if !step_zero && let Some(sample) = self.sweeps.get(a.shape.index as usize) {
                 a.start_pose = Transform3 {
-                    p: sample.start.sub_to_f32(e.origin.to_dvec3()),
-                    q: sample.rotation,
-                } * a.desc.local_transform;
+                    p: sample
+                        .start
+                        .offset(sample.rotation.rotate(a.desc.local_transform.p))
+                        .sub_to_f32(e.origin.to_dvec3()),
+                    q: sample.rotation * a.desc.local_transform.q,
+                };
             }
             let b = match other {
                 Other::Link(j) => {

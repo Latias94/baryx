@@ -17,6 +17,14 @@ impl core::fmt::Debug for ArticulationResponseScratch {
     }
 }
 
+fn spatial_axis(col: usize) -> (Vec3, Vec3) {
+    if col < 3 {
+        (AXES[col], Vec3::ZERO)
+    } else {
+        (Vec3::ZERO, AXES[col - 3])
+    }
+}
+
 impl ArticulationTree {
     // Assemble J^T p first, independently of the mass factorization. The
     // same guarded projection drives both response queries and application.
@@ -266,6 +274,12 @@ impl ArticulationTree {
     pub(crate) fn angular_response(&mut self, link: usize, axis: Vec3) -> Checked<f32> {
         self.response((link, Vec3::ZERO), None, Vec3::ZERO, axis)
     }
+    // Keep a TOI arm independent of the absolute pivot. Adding a small arm
+    // to a large f32 pivot and subtracting it again can erase the torque.
+    pub(crate) fn lever_response(&mut self, link: usize, lever: Vec3, axis: Vec3) -> Checked<f32> {
+        let pivot = self.link_world_pose(link)?.p;
+        self.response((link, pivot), None, axis, lever.cross(axis))
+    }
     /// Directional inverse effective mass nᵀ J M⁻¹ Jᵀ n. Mutates scratch only.
     /// This instantaneous response excludes drives and gravity and respects active joint stops.
     pub fn link_impulse_response(
@@ -404,6 +418,55 @@ impl ArticulationTree {
     ) -> Checked<[[f64; 6]; 6]> {
         self.spatial_response((link_a, p_a), Some((link_b, p_b)))
     }
+    /// Directed J_b M^-1 J_a^T in linear-first world coordinates. Rows are
+    /// velocity components at B and columns are unit impulse components at A.
+    pub fn cross_spatial_impulse_response(
+        &mut self,
+        link_a: usize,
+        p_a: Vec3,
+        link_b: usize,
+        p_b: Vec3,
+    ) -> Checked<[[f64; 6]; 6]> {
+        // Canonicalize the product order so reciprocity holds even at the last bit.
+        let key = |i, p: Vec3| (i, p.x.to_bits(), p.y.to_bits(), p.z.to_bits());
+        let reverse = key(link_a, p_a) > key(link_b, p_b);
+        let (a, b) = if reverse {
+            ((link_b, p_b), (link_a, p_a))
+        } else {
+            ((link_a, p_a), (link_b, p_b))
+        };
+        if a == b {
+            return self.spatial_response(a, None);
+        }
+        self.ensure_ab_cache()?;
+        let mut out = [ZERO; 6];
+        for (source, point) in [(true, a), (false, b)] {
+            for axis in 0..6 {
+                let (f, m) = spatial_axis(axis);
+                Self::project_wrench_into(
+                    &self.links,
+                    &self.states,
+                    point,
+                    None,
+                    f,
+                    m,
+                    &mut self.work,
+                )?;
+                Self::solve_rhs_cached(&self.links, &self.states, &self.ab_cache, &mut self.work)?;
+                for (w, cache) in self.work.iter_mut().zip(&self.ab_cache) {
+                    if source {
+                        w.ia.0[axis] = cache.inv.mul(w.u);
+                    } else {
+                        for (col, x) in w.ia.0.iter().enumerate() {
+                            let (i, j) = if reverse { (col, axis) } else { (axis, col) };
+                            out[i][j] += dot(w.u, *x);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
     // The backward pass transforms each wrench column to the block diagonal
     // ABA basis. Accumulate its Gram matrix directly, without rounding a
     // world-space response or solving unrelated rows independently.
@@ -417,11 +480,7 @@ impl ArticulationTree {
     ) -> Checked<[Six; 6]> {
         let mut out = [ZERO; 6];
         for col in 0..6 {
-            let (f, m) = if col < 3 {
-                (AXES[col], Vec3::ZERO)
-            } else {
-                (Vec3::ZERO, AXES[col - 3])
-            };
+            let (f, m) = spatial_axis(col);
             Self::project_wrench_into(links, states, a, b, f, m, work)?;
             Self::solve_rhs_cached(links, states, ab_cache, work)?;
             for (w, cache) in work.iter_mut().zip(ab_cache) {

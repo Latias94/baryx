@@ -323,6 +323,14 @@ impl<P: WorldPos3> Drop for WorldStep3d<'_, P> {
     }
 }
 
+impl<P> State<P> {
+    pub(super) fn next_tick(&self) -> Res<u64> {
+        self.tick
+            .checked_add(1)
+            .ok_or(PhysicsError::InvalidParameter)
+    }
+}
+
 impl<P: WorldPos3> World3dCore<P> {
     fn reserved_step_can_fail_late(&self) -> bool {
         if self.limits.is_none() {
@@ -334,7 +342,11 @@ impl<P: WorldPos3> World3dCore<P> {
         if !self.s.trees.is_empty() {
             return true;
         }
-        !self.s.sensors.ids.is_empty() || self.layers.sleeping.active_proxy(0).is_some()
+        // Fixtureless custom supports can wake before pair capacity is checked.
+        let non_sleeping = self.s.sets.awake_set.sims.len()
+            + self.s.cold.static_set.sims.len()
+            + self.s.cold.disabled_set.sims.len();
+        !self.s.sensors.ids.is_empty() || self.body_count() > non_sleeping
     }
     pub(super) fn needs_step_journal(&self, dt: f32, hooks: Option<&dyn PhysicsHooks3d>) -> bool {
         hooks.is_some()
@@ -419,7 +431,7 @@ impl<P: WorldPos3> World3dCore<P> {
         self.s.pending.finish(&mut self.events);
         self.s.sensors.publish_passes(&mut self.events);
         // Hash the prospective publication before advancing any public clocks or moves.
-        let next_tick = self.s.tick.wrapping_add(1);
+        let next_tick = self.s.next_tick()?;
         let final_digest = if self.s.config.enable_determinism_log {
             Some(self.final_stage_digest(next_tick)?)
         } else {
@@ -473,6 +485,7 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<WorldStep3d<'a, P>> {
         finite(dt.is_finite())?;
         check((1e-8..=1e3).contains(&dt))?;
+        self.s.next_tick()?;
         // Always capture the reusable CoW checkpoint so dropping, aborting, or erroring a
         // `WorldStep3d` on any world rolls back cleanly with zero steady-state heap allocations.
         let (saved_epoch, saved_kind, saved_dirty) = (self.epoch, self.epoch_kind, self.dirty);
@@ -531,24 +544,6 @@ fn reserved_free_flight_skips_journal_and_replays() {
 
 #[test]
 fn late_custom_digest_failure_restores_publication_and_motion() {
-    #[derive(Clone)]
-    struct RejectDigest([BodyId; 1]);
-    impl UserConstraint for RejectDigest {
-        fn bodies(&self) -> &[BodyId] {
-            &self.0
-        }
-    }
-    impl UserConstraint3d for RejectDigest {
-        fn quarantine_on_solver_error(&self) -> bool {
-            true
-        }
-        fn jacobian(&self, _: usize, _: BodyId) -> (Vec3, Vec3) {
-            (Vec3::ZERO, Vec3::ZERO)
-        }
-        fn encode_deterministic(&self, _: &mut CanonicalHasher) -> Res {
-            Err(BAD)
-        }
-    }
     let mut w = World3d::try_with_config(
         Vec3::Y,
         SolverConfig {
@@ -640,4 +635,121 @@ fn pair_overflow_and_cancel_preserve_one_way_requests_and_publication() {
         assert!(step.continue_step().unwrap());
     }
     assert_eq!(observe(&w), before);
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct RejectDigest([BodyId; 1]);
+#[cfg(test)]
+impl UserConstraint for RejectDigest {
+    fn bodies(&self) -> &[BodyId] {
+        &self.0
+    }
+}
+#[cfg(test)]
+impl UserConstraint3d for RejectDigest {
+    fn quarantine_on_solver_error(&self) -> bool {
+        true
+    }
+    fn jacobian(&self, _: usize, _: BodyId) -> (Vec3, Vec3) {
+        (Vec3::ZERO, Vec3::ZERO)
+    }
+    fn encode_deterministic(&self, _: &mut CanonicalHasher) -> Res {
+        Err(BAD)
+    }
+}
+
+#[test]
+fn passage_requests_remain_visible_when_both_digests_fail() {
+    let scene = || {
+        let mut w = World3d::new();
+        let body = w.create_body(BodyDesc3d::dynamic_at(Vec3::Y)).unwrap();
+        let floor = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        let shape = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.).unwrap()));
+        w.attach_shape(body, shape.clone()).unwrap();
+        let platform = w.attach_shape(floor, shape).unwrap();
+        w.set_one_way_surface(platform, Some(OneWaySurface3d { normal: Vec3::Y }))
+            .unwrap();
+        w.register_user_constraint(RejectDigest([body])).unwrap();
+        (w, body, platform)
+    };
+    let (a, _, _) = scene();
+    let (mut b, body, platform) = scene();
+    assert!(matches!(
+        diff_world_state_3d(&a, &b),
+        Some(WorldStateDiff3d::DigestUnavailable)
+    ));
+    b.request_drop_through(body, platform).unwrap();
+    assert!(matches!(
+        diff_world_state_3d(&a, &b),
+        Some(WorldStateDiff3d::Passage)
+    ));
+}
+
+#[test]
+fn failed_pair_reservation_restores_fixtureless_custom_support() {
+    #[derive(Clone)]
+    struct Support([BodyId; 1], BodyId);
+    impl UserConstraint for Support {
+        fn bodies(&self) -> &[BodyId] {
+            &self.0
+        }
+    }
+    impl UserConstraint3d for Support {
+        fn quarantine_on_solver_error(&self) -> bool {
+            true
+        }
+        fn dynamic_support_bodies(&self, out: &mut Vec<BodyId>) {
+            out.push(self.1);
+        }
+        fn jacobian(&self, _: usize, _: BodyId) -> (Vec3, Vec3) {
+            (Vec3::ZERO, Vec3::ZERO)
+        }
+        fn encode_deterministic(&self, h: &mut CanonicalHasher) -> Res {
+            h.push_u64(self.1.raw());
+            Ok(())
+        }
+    }
+    let mut w = World3d::new();
+    w.reserve_rollback_capacity(8, 8, 1, 8).unwrap();
+    let ids = [(); 3].map(|_| {
+        let id = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+        w.attach_shape(
+            id,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.).unwrap())),
+        )
+        .unwrap();
+        id
+    });
+    let mut d = BodyDesc3d::dynamic_at(Vec3::Y * 4.);
+    d.start_asleep = true;
+    let support = w.create_body(d).unwrap();
+    w.register_user_constraint(Support([ids[0]], support))
+        .unwrap();
+    assert_eq!(w.is_body_awake(support), Some(false));
+    let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+    assert_eq!(w.step(1. / 64.), Err(PhysicsError::CapacityExceeded));
+    assert_eq!(w.is_body_awake(support), Some(false));
+    assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+}
+
+#[test]
+fn terminal_snapshot_tick_rejects_push_and_pull_before_mutation() {
+    let mut w = World3d::new();
+    w.create_body(BodyDesc3d::dynamic_at(Vec3::Y)).unwrap();
+    w.s.tick = u64::MAX;
+    let mut bytes = Vec::new();
+    w.encode_binary_state(&mut bytes).unwrap();
+    let mut copy = World3d::new();
+    copy.decode_binary_state(&bytes).unwrap();
+    let before = copy.state_digest(DigestMode::ExactInternal).unwrap();
+    assert_eq!(copy.step(1. / 64.), Err(PhysicsError::InvalidParameter));
+    assert!(matches!(
+        copy.begin_step(1. / 64.),
+        Err(PhysicsError::InvalidParameter)
+    ));
+    assert_eq!(
+        copy.state_digest(DigestMode::ExactInternal).unwrap(),
+        before
+    );
 }

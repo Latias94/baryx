@@ -1037,7 +1037,9 @@ pub(super) fn weld<P: WorldPos3>(
     for (block, b) in blocks.iter().enumerate() {
         for &(mover, target, index, flip) in &b.seams {
             // A suppressed platform cannot hide a neighboring solid seam.
-            if s.passage.active.is_empty() || !s.passage.ignores(target, s.shape(mover)?.owner) {
+            if s.passage.surfaces.is_empty()
+                || !s.passage.suppresses(s, s.shape(target)?, s.shape(mover)?)?
+            {
                 entries.push((mover, target, block as u32, index as u32, flip));
             }
         }

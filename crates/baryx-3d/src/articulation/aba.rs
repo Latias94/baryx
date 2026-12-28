@@ -525,7 +525,14 @@ impl ArticulationTree {
             },
             origin,
         );
-        let mut residual = shift.transpose_mul(target);
+        self.balance_about_root(shift.transpose_mul(target), Some(h))
+    }
+    pub(super) fn balance_about_root(
+        &mut self,
+        mut residual: Six,
+        step: Option<f32>,
+    ) -> Checked<()> {
+        let origin = self.next[0].world.p;
         let mut locked = SpatialMat6::default();
         for (s, link) in self.next.iter().zip(self.links.iter()) {
             let x = about(s.world, origin);
@@ -545,8 +552,10 @@ impl ArticulationTree {
         );
         // The momentum correction can reintroduce the pre-clamp speed.
         let mut corrected = narrow(v)?;
-        corrected.linear = bounded_speed(corrected.linear, MAX_LINEAR_SPEED_3D)?;
-        corrected.angular = bounded_speed(corrected.angular, core::f32::consts::FRAC_PI_2 / h)?;
+        if let Some(h) = step {
+            corrected.linear = bounded_speed(corrected.linear, MAX_LINEAR_SPEED_3D)?;
+            corrected.angular = bounded_speed(corrected.angular, core::f32::consts::FRAC_PI_2 / h)?;
+        }
         self.next[0].v = corrected;
         for (i, link) in self.links.iter().enumerate().skip(1) {
             let parent = self.next[link.parent].v;
@@ -729,7 +738,9 @@ impl ArticulationTree {
 
     /// Total spatial momentum `(angular about origin, linear)` of the tree in world coordinates.
     pub fn total_spatial_momentum(&self, origin: Vec3) -> Checked<SpatialVec6> {
-        let origin = vector(origin)?;
+        narrow(self.momentum_about(vector(origin)?))
+    }
+    pub(super) fn momentum_about(&self, origin: Vec3) -> Six {
         let mut total = ZERO;
         for (link, s) in self.links.iter().zip(&self.states) {
             if link.inertia.0[3][3] == 0. {
@@ -739,6 +750,6 @@ impl ArticulationTree {
             let x = about(s.world, origin);
             add_scaled(&mut total, x.transpose_mul(mv), 1.);
         }
-        narrow(total)
+        total
     }
 }

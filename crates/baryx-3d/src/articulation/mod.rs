@@ -14,6 +14,8 @@ mod impulse;
 mod kinematics;
 mod limits;
 mod spatial;
+mod sweep;
+pub(crate) use sweep::ArticulationSweep;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -38,7 +40,7 @@ pub(crate) use types::{EmptyLinks, Link, State};
 /// Mutations build a candidate state and commit only after successful validation.
 pub struct ArticulationTree {
     // Only populated on reusable single-tree world snapshot buffers.
-    pub(crate) saved_origin: Option<DVec3>,
+    pub(crate) saved_world_state: Option<(DVec3, bool)>,
     pub(crate) links: Arc<Vec<Link>>,
     pub(crate) states: Vec<State>,
     next: Vec<State>,
@@ -125,7 +127,7 @@ impl ArticulationTree {
         };
         let root_dofs = root.n;
         Ok(Self {
-            saved_origin: None,
+            saved_world_state: None,
             links: Arc::new(vec![root]),
             states: vec![state],
             next: vec![state],

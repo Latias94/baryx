@@ -595,6 +595,7 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res {
         finite(dt.is_finite())?;
         check((1e-8..=1e3).contains(&dt))?;
+        self.s.next_tick()?;
         if self.needs_step_journal(dt, hooks) {
             self.transaction(|w| w.step_inner(dt, scheduler, filter, hooks))
         } else {

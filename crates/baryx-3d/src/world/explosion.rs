@@ -528,7 +528,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         return;
                     }
                     result = (|| {
-                        if self.s.trees.fixed_base(id)? {
+                        if !self.s.trees.accepts_area_load(id)? {
                             return Ok(());
                         }
                         if let Some(ExplosionSample3d {

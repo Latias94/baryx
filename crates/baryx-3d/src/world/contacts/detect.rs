@@ -1095,8 +1095,11 @@ impl<P: WorldPos3> World3dCore<P> {
                 h.push_u32(k.shapes().0);
                 h.push_u32(k.shapes().1);
             }
-            self.log
-                .record(s.tick + 1, DeterminismStage::BroadPhasePairs, h.finalize());
+            self.log.record(
+                s.next_tick()?,
+                DeterminismStage::BroadPhasePairs,
+                h.finalize(),
+            );
             for m in b.blocks[..b.candidates.len().div_ceil(BLOCK)]
                 .iter()
                 .flat_map(|block| &block.manifolds)
@@ -1108,7 +1111,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
             self.log.record(
-                s.tick + 1,
+                s.next_tick()?,
                 DeterminismStage::NarrowPhaseManifolds,
                 h.finalize(),
             );

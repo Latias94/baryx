@@ -16,6 +16,10 @@ use shapes::diff_shape_slot_3d;
 /// First exact bit-level divergence detected between two 3D worlds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WorldStateDiff3d<P: WorldPos3 = Vec3> {
+    /// Both exact digests failed, so equality could not be established.
+    DigestUnavailable,
+    /// One-way surfaces, pending requests or persistent latches differ.
+    Passage,
     /// Simulation step indices differ.
     StepIndex {
         /// Step index in world A.
@@ -319,7 +323,8 @@ fn check_art<P: WorldPos3>(
 }
 
 /// Compare two [`World3dCore`] instances read-only without heap allocation and return the first
-/// exact bit-level divergence, or `None` if all compared simulation state matches bit-for-bit.
+/// exact bit-level divergence. A failed digest yields a diagnostic even if both
+/// worlds reject hashing. Only a confirmed match returns None.
 pub fn diff_world_state_3d<P: WorldPos3>(
     a: &World3dCore<P>,
     b: &World3dCore<P>,
@@ -746,8 +751,8 @@ pub fn diff_world_state_3d<P: WorldPos3>(
             .shape
             .high_water_mark()
             .max(b.s.ids.shape.high_water_mark());
-    let ranks_a = a.s.shape_order_ranks();
-    let ranks_b = b.s.shape_order_ranks();
+    let ranks_a = a.s.shape_rank_reader();
+    let ranks_b = b.s.shape_rank_reader();
     let mut live = 0;
     for i in 0..shape_hwm {
         let sa = a.s.shapes.get(i).filter(|s| !s.id.is_null());
@@ -764,12 +769,11 @@ pub fn diff_world_state_3d<P: WorldPos3>(
         let (Some(sa), Some(sb)) = (sa, sb) else {
             continue;
         };
-        let rank = |r: &[u32]| r.get(live).copied().unwrap_or(live as u32 + 1);
         if let Some(d) = check_shape(
             ida,
             "attached_at",
-            rank(&ranks_a).into(),
-            rank(&ranks_b).into(),
+            ranks_a(i, live).into(),
+            ranks_b(i, live).into(),
         ) {
             return Some(d);
         }
@@ -964,18 +968,24 @@ pub fn diff_world_state_3d<P: WorldPos3>(
             }
         }
     }
+    if a.s.passage != b.s.passage {
+        return Some(WorldStateDiff3d::Passage);
+    }
     // Opaque constraints and remaining internal queues have no field-level
     // inspector. Report the first differing digest word if both hashes exist.
-    let digest = |world: &World3dCore<P>, ranks: &[u32]| {
+    let digest = |world: &World3dCore<P>| {
         world.state_digest_at(
             DigestMode::ExactInternal,
             world.s.tick,
             &world.s.pending_moves,
-            ranks,
+            &[], // Canonical ranks were compared field by field above.
         )
     };
-    let left = digest(a, &ranks_a);
-    let right = digest(b, &ranks_b);
+    let left = digest(a);
+    let right = digest(b);
+    if left.is_err() && right.is_err() {
+        return Some(WorldStateDiff3d::DigestUnavailable);
+    }
     let (Ok(left), Ok(right)) = (&left, &right) else {
         return check_global("ExactInternal", left.is_ok().into(), right.is_ok().into());
     };

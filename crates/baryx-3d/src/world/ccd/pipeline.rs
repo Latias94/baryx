@@ -1171,23 +1171,22 @@ impl<P: WorldPos3> World3dCore<P> {
             if n == Vec3::ZERO {
                 return Ok(());
             }
-            // ABA stores the committed link frame. Transport the impact arm and
-            // impulse directions together so both velocity and mass use the TOI pose.
-            let frame = self.articulation_link_pose(link)?;
-            let to_end = (frame.q * hit.target_motion.1.conjugate()).normalize();
-            let p = frame.p.add_f32(to_end.rotate(hit.target_lever));
             let locks = self.s.slot(b.id)?.locked_axes().0;
             let mut candidate = *v;
             let mut approach_speed = 0.;
             let mut load = 0.;
             let mut friction = Vec3::ZERO;
-            if self
-                .s
-                .trees
-                .solve_ccd_contact(link, p, &mut self.events, |tree, point| {
+            if self.s.trees.solve_ccd_contact(
+                link,
+                hit.time,
+                hit.target_lever,
+                &mut self.events,
+                |tree, lever| {
                     let v = &mut candidate;
-                    let velocity = to_end.inv_rotate(tree.link_velocity_at_point(link.1, point)?);
-                    let other_mass = tree.link_impulse_response(link.1, point, to_end.rotate(n))?;
+                    let twist = tree.link_velocity(link.1)?;
+                    let velocity = twist.linear + twist.angular.cross(lever);
+                    finite(velocity.is_finite())?;
+                    let other_mass = tree.lever_response(link.1, lever, n)?;
                     let relative = v.lin_vel + v.ang_vel.cross(hit.lever) - velocity;
                     let speed = relative.dot(n);
                     let mut rigid = BodySim3d {
@@ -1220,11 +1219,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         if hit.friction > 0. {
                             let (tangent, slip) = hit.tangent(n, relative)?;
                             if tangent != Vec3::ZERO {
-                                let kt = tree.link_impulse_response(
-                                    link.1,
-                                    point,
-                                    to_end.rotate(tangent),
-                                )?;
+                                let kt = tree.lever_response(link.1, lever, tangent)?;
                                 let (linear, angular, mass) = response(tangent, kt);
                                 if mass > 0. {
                                     let jt = min_f32(hit.friction * impulse, slip / mass);
@@ -1240,11 +1235,11 @@ impl<P: WorldPos3> World3dCore<P> {
                                 && v.ang_vel.is_finite()
                                 && transmitted.is_finite(),
                         )?;
-                        return Ok(Some(to_end.rotate(transmitted)));
+                        return Ok(Some(transmitted));
                     }
                     Ok(None)
-                })?
-            {
+                },
+            )? {
                 *v = candidate;
                 let (a, c, _) = hit.key;
                 let first = a < c;

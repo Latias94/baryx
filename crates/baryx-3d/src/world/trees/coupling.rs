@@ -31,28 +31,43 @@ impl<P: WorldPos3> Trees<P> {
     pub(in crate::world) fn solve_ccd_contact(
         &mut self,
         id: ArticulationLinkId,
-        point: P,
+        time: f32,
+        lever: Vec3,
         events: &mut StepEvents,
         solve: impl FnOnce(&mut ArticulationTree, Vec3) -> Res<Option<Vec3>>,
     ) -> Res<bool> {
-        let e = self.get_mut(id.0)?;
+        let index = self.index(id.0)?;
+        let e = &mut self.entries[index];
         if e.quarantined {
             return Ok(false);
         }
         e.tree.checkpoint_step();
-        let local = point.sub_to_f32(e.origin);
-        let result = solve(&mut e.tree, local).and_then(|impulse| {
-            if let Some(impulse) = impulse {
+        let path = self.motions.get(index).filter(|m| m.steps() > 0);
+        let result = (|| {
+            if let Some(path) = path {
+                e.tree.set_ccd_pose(Some((path, time)))?;
+            }
+            if let Some(impulse) = solve(&mut e.tree, lever)? {
+                let pivot = e.tree.link_world_pose(id.1)?.p;
                 e.tree
-                    .apply_external_impulse(id.1, local, impulse, Vec3::ZERO)?;
+                    .apply_external_impulse(id.1, pivot, impulse, lever.cross(impulse))?;
+                if path.is_some() {
+                    e.tree.set_ccd_pose(None)?;
+                }
                 e.wake();
+            } else if path.is_some() {
+                e.tree.restore_step_checkpoint();
             }
             Ok(true)
-        });
+        })();
         match result {
             Err(error) if numerical_tree_error(error) => {
                 e.quarantine(events);
                 Ok(false)
+            }
+            Err(error) => {
+                e.tree.restore_step_checkpoint();
+                Err(error)
             }
             other => other,
         }
@@ -1573,8 +1588,8 @@ mod coupling_oracles {
             for _ in 0..2 {
                 let committed =
                     w.s.trees
-                        .solve_ccd_contact(link, pose.p, &mut w.events, |tree, p| {
-                            tree.link_impulse_response(0, p, Vec3::X)?;
+                        .solve_ccd_contact(link, 1., Vec3::ZERO, &mut w.events, |tree, p| {
+                            tree.lever_response(0, p, Vec3::X)?;
                             assert!(!response);
                             Ok(Some(Vec3::splat(f32::NAN)))
                         })
@@ -1694,19 +1709,22 @@ mod coupling_oracles {
             let origin = Vec3::new(0.25, -0.375, 0.125);
             let mut seen = 0;
             w.s.trees
-                .ccd_link_sweeps(area, origin.to_dvec3(), |link, _, _, a, path| {
-                    let &(p, q) = path.last().unwrap();
-                    let b = Transform3 {
-                        p: a.p + p,
-                        q: q * a.q,
+                .ccd_link_sweeps(area, |link, _, _, path| {
+                    let frame = |(p, q): (DVec3, Quat)| Transform3 {
+                        p: p.sub_to_f32(origin.to_dvec3()),
+                        q,
                     };
+                    let a = frame(path.at(0.)?);
+                    let b = frame(path.at(1.)?);
                     seen += 1;
                     assert_eq!(link, l);
                     assert_eq!(a.p, start.p - origin);
                     assert_eq!((a * local).p, (start * local).p - origin);
                     assert_eq!(a.q, start.q);
                     let end = w.articulation_link_pose(l)?;
-                    assert!((b.q.rotate(Vec3::X) - end.q.rotate(Vec3::X)).length() < 1e-6);
+                    for axis in [Vec3::X, Vec3::Y] {
+                        assert!((b.q.rotate(axis) - end.q.rotate(axis)).length() < 1e-6);
+                    }
                     assert!((b.p - (end.p - origin)).length() < 1e-6);
                     assert!(
                         ((b * local).p - (end.p + end.q.rotate(local.p) - origin)).length() < 1e-6
@@ -1753,6 +1771,124 @@ mod coupling_oracles {
         w.set_body_mass_properties(id, 1., Vec3::ZERO, SymMat3::from_diagonal(Vec3::ONE))
             .unwrap();
         id
+    }
+    fn hinged_pair(w: &mut World3d, length: f32, angle: f32, rate: f32) -> [ArticulationLinkId; 2] {
+        let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+        let body = LinkBody::from_diagonal(0.125, Vec3::ZERO, Vec3::splat(0.25));
+        let a = tree
+            .add_link(
+                0,
+                Transform3::IDENTITY,
+                body,
+                ArticulationJoint::Revolute {
+                    axis: Vec3::Z,
+                    limits: None,
+                    drive: None,
+                },
+                JointState {
+                    position: angle,
+                    velocity: Vec3::X * rate,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let b = tree
+            .add_link(
+                a,
+                Transform3 {
+                    p: Vec3::X * length,
+                    q: Quat::IDENTITY,
+                },
+                body,
+                ArticulationJoint::Fixed,
+                JointState::default(),
+            )
+            .unwrap();
+        let id = w.create_articulation(tree).unwrap();
+        [a, b].map(|i| w.articulation_link(id, i).unwrap())
+    }
+
+    #[test]
+    fn eccentric_hinge_directed_blocks_form_rank_one_gram_matrix() {
+        let mut w = world();
+        let [a, b] = hinged_pair(&mut w, 2., 0., 0.);
+        let (p, q) = (Vec3::ZERO, Vec3::X * 2.);
+        let ba = w.articulation_cross_spatial_response(a, p, b, q).unwrap();
+        let ab = w.articulation_cross_spatial_response(b, q, a, p).unwrap();
+        let aa = w.articulation_link_spatial_response(a, p).unwrap();
+        let bb = w.articulation_link_spatial_response(b, q).unwrap();
+        let yz = |k: [[f64; 6]; 6]| [1, 5].map(|i| [k[i][1], k[i][5]]);
+        assert_eq!(yz(ba), [[0., 2.], [0., 1.]]);
+        assert_eq!(yz(ab), [[0., 0.], [2., 1.]]);
+        // Izz = 2 * 0.25 + 0.125 * 2^2 = 1. Exact outer-product
+        // equality proves symmetry and PSD for every coupled wrench.
+        let blocks = [[aa, ab], [ba, bb]];
+        let j = [0., 0., 0., 0., 0., 1., 0., 2., 0., 0., 0., 1.];
+        for i in 0..12 {
+            for k in 0..12 {
+                assert_eq!(blocks[i / 6][k / 6][i % 6][k % 6], j[i] * j[k]);
+            }
+        }
+    }
+    #[test]
+    fn impact_arm_survives_large_pivot_translation() {
+        let mut w = world();
+        let link = moving_link(
+            &mut w,
+            Vec3::X * 8388608.,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            ball(0.5),
+        );
+        let lever = Vec3::X * 0.5;
+        w.s.trees
+            .solve_ccd_contact(link, 0.5, lever, &mut w.events, |tree, arm| {
+                assert_eq!(tree.lever_response(0, arm, Vec3::Y)?, 1.25);
+                Ok(Some(Vec3::Y))
+            })
+            .unwrap();
+        assert_eq!(
+            w.articulation_link_velocity(link).unwrap().angular,
+            Vec3::Z * 0.5
+        );
+    }
+
+    #[test]
+    fn spinning_floating_sphere_preserves_world_linear_momentum_at_impact() {
+        let mut w = world();
+        let mut d = ball(0.5);
+        d.friction = 0.;
+        d.restitution = 0.;
+        let link = moving_link(&mut w, Vec3::ZERO, Vec3::ZERO, Vec3::Z * 4., d);
+        let id = bullet(&mut w, -Vec3::X * 2., Vec3::X * 32., 0.5);
+        w.step(1. / 16.).unwrap();
+        let v = w.body_velocity(id).unwrap().0;
+        let u = w.articulation_link_velocity(link).unwrap().linear;
+        assert!((v - Vec3::X * 16.).length() < 1e-4, "{v:?}");
+        assert!((v + u - Vec3::X * 32.).length() < 1e-5, "{v:?} {u:?}");
+    }
+    #[test]
+    fn parent_hinge_sweeps_child_pivot_through_midpoint() {
+        let mut w = world();
+        let [_, link] = hinged_pair(&mut w, 20., -0.05, 1.6);
+        w.attach_articulation_shape(link, ball(0.005)).unwrap();
+        let id = bullet(&mut w, Vec3::X * 20. - Vec3::Z, Vec3::Z * 32., 0.005);
+        w.step(1. / 16.).unwrap();
+        assert_eq!(w.s.trees.motions[0].steps(), 1);
+        assert!(w.body_velocity(id).unwrap().0.z < 32.);
+        assert!(w.body_transform(id).unwrap().p.z < 0.);
+    }
+    #[test]
+    fn large_cancelling_fixture_offset_keeps_bullet_clear() {
+        let mut w = world();
+        let pivot = Vec3::X * 8388608.;
+        let mut shape = ball(0.05);
+        shape.local_transform.p = -pivot;
+        moving_link(&mut w, pivot, Vec3::ZERO, Vec3::ZERO, shape);
+        let id = bullet(&mut w, Vec3::new(0.2, 0., -1.), Vec3::Z * 32., 0.05);
+        w.step(1. / 16.).unwrap();
+        assert_eq!(w.body_velocity(id).unwrap().0, Vec3::Z * 32.);
+        assert_eq!(w.body_transform(id).unwrap().p, Vec3::new(0.2, 0., 1.));
     }
     #[test]
     fn translating_head_on_impact_uses_instantaneous_link_arm_and_hook_point() {
@@ -1883,6 +2019,95 @@ mod coupling_oracles {
         let mut encoded = Vec::new();
         copy.encode_binary_state(&mut encoded).unwrap();
         assert_eq!(bytes, encoded);
+    }
+    #[test]
+    fn single_tree_restore_preserves_saved_quarantine() {
+        let mut w = world();
+        let id = floating_tree(&mut w);
+        let link = w.articulation_link(id, 0).unwrap();
+        let mut saved = w.s.trees.entries[0].tree.clone();
+        w.s.trees.entries[0].quarantined = true;
+        let (sleeping, time) = w.save_articulation_state(id, &mut saved).unwrap();
+        w.s.trees.entries[0].quarantined = false;
+        w.restore_articulation_state(id, &saved, sleeping, time)
+            .unwrap();
+        assert!(w.s.trees.live_link(link).is_err());
+        assert!(
+            w.s.trees
+                .validate_impulses(
+                    &mut None,
+                    [(link, Vec3::ZERO, Vec3::X, Vec3::ZERO)].into_iter()
+                )
+                .is_err()
+        );
+    }
+    fn mixed_load_targets() -> (World3d, BodyId, ArticulationLinkId) {
+        let mut w = world();
+        let id = w
+            .create_body(BodyDesc3d::dynamic_at(-Vec3::X * 2.))
+            .unwrap();
+        w.attach_shape(id, ball(0.5)).unwrap();
+        let link = moving_link(&mut w, Vec3::X * 2., Vec3::ZERO, Vec3::ZERO, ball(0.5));
+        w.s.trees.entries[0].quarantined = true;
+        (w, id, link)
+    }
+    #[test]
+    fn explosion_excludes_quarantined_link_before_rigid_commit() {
+        let (mut w, id, link) = mixed_load_targets();
+        assert_eq!(
+            w.explode(ExplosionDesc3d::new(Vec3::ZERO, 5., 0., 1.)),
+            Ok(1)
+        );
+        assert!(w.body_velocity(id).unwrap().0.x < 0.);
+        assert_eq!(
+            w.articulation_link_velocity(link).unwrap().linear,
+            Vec3::ZERO
+        );
+    }
+    #[test]
+    fn area_excludes_quarantined_link_before_rigid_commit() {
+        let (mut w, id, link) = mixed_load_targets();
+        let mut areas = PhysicsAreaSystem3d::new();
+        areas
+            .add_area(PhysicsAreaDesc3d {
+                shape: PhysicsAreaShape3d::Sphere { radius: 5. },
+                linear_force: Vec3::Y,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(areas.apply(&mut w, 1. / 64.), Ok(1));
+        w.step(1. / 64.).unwrap();
+        assert!(w.body_velocity(id).unwrap().0.y > 0.);
+        assert_eq!(
+            w.articulation_link_velocity(link).unwrap().linear,
+            Vec3::ZERO
+        );
+    }
+    #[test]
+    fn one_way_link_passage_is_invariant_under_plane_offset_cancellation() {
+        for offset in [0., 1048576.] {
+            let mut w = world();
+            let floor = w
+                .create_body(BodyDesc3d::static_at(-Vec3::Y * offset))
+                .unwrap();
+            let platform = w
+                .attach_shape(
+                    floor,
+                    ShapeDesc3d::new(Shape3d::HalfSpace(
+                        HalfSpace3d::try_new(Vec3::Y, offset).unwrap(),
+                    )),
+                )
+                .unwrap();
+            w.set_one_way_surface(platform, Some(OneWaySurface3d { normal: Vec3::Y }))
+                .unwrap();
+            let link = moving_link(&mut w, Vec3::Y * 0.25, Vec3::ZERO, Vec3::ZERO, ball(0.5));
+            w.step(1. / 64.).unwrap();
+            assert_eq!(w.s.passage.links, [(platform, link)]);
+            assert_eq!(
+                w.articulation_link_velocity(link).unwrap().linear,
+                Vec3::ZERO
+            );
+        }
     }
     #[test]
     fn one_way_plane_blocks_frontal_link_after_speculative_gap() {

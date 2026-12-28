@@ -1,5 +1,6 @@
 //! Reduced-coordinate dynamics and scalar external contact blocks (ADR-0013).
 use super::*;
+use crate::articulation::ArticulationSweep;
 #[path = "binary/articulation.rs"]
 mod wire;
 /// Generational tree handle.
@@ -203,11 +204,27 @@ enum TreeStep {
 }
 #[derive(Default)]
 struct LinkSweep {
-    // Increments relative to the initial pivot, on this tree's substep grid.
-    path: Vec<(Vec3, Quat)>,
+    parts: usize,
     start: DVec3,
+    last: DVec3,
     rotation: Quat,
     bounds: Aabb3,
+}
+pub(super) struct LinkPath<'a> {
+    tree: &'a ArticulationTree,
+    motion: &'a ArticulationSweep,
+    origin: DVec3,
+    link: usize,
+    parts: usize,
+}
+impl LinkPath<'_> {
+    pub(super) fn len(&self) -> usize {
+        self.motion.steps().max(1) * self.parts
+    }
+    pub(super) fn at(&self, time: f32) -> Res<(DVec3, Quat)> {
+        let frame = self.motion.pivot(self.tree, self.link, time)?;
+        Ok((self.origin.offset(frame.p), frame.q))
+    }
 }
 #[derive(Default)]
 pub(super) struct Trees<P> {
@@ -227,6 +244,7 @@ pub(super) struct Trees<P> {
     empty: EmptyTopology,
     cache: Vec<Impulse>,
     sweeps: Vec<LinkSweep>,
+    motions: Vec<ArticulationSweep>,
     dt: f32,
     rows_ready: bool,
     rows: Vec<Row>,
@@ -289,7 +307,7 @@ impl<P: WorldPos3> Trees<P> {
     ) -> Res {
         let mut current = None;
         for (id, p, j, t) in loads {
-            let entry = self.get(id.0)?;
+            let entry = &self.entries[self.live_link(id)?];
             if current != Some(id.0) {
                 if let Some(tree) = trial {
                     tree.clone_from(&entry.tree);
@@ -378,6 +396,10 @@ impl<P: WorldPos3> Trees<P> {
     pub(super) fn shape_desc(&self, id: ShapeId) -> Res<&ShapeDesc3d> {
         Ok(&self.collider(id)?.1.desc)
     }
+    pub(super) fn accepts_area_load(&self, id: ArticulationLinkId) -> Res<bool> {
+        let e = self.get(id.0)?;
+        Ok(!e.quarantined && (id.1 != 0 || e.tree.is_floating()))
+    }
     pub(super) fn fixed_base(&self, id: ArticulationLinkId) -> Res<bool> {
         Ok(id.1 == 0 && !self.get(id.0)?.tree.is_floating())
     }
@@ -399,41 +421,48 @@ impl<P: WorldPos3> Trees<P> {
     // the broad phase, including motion around an offset link pivot.
     fn sample_sweeps(&mut self, step: Option<u32>) -> Res {
         if step.is_none() {
-            rollback::reserve(&mut self.sweeps, self.shape_ids.high_water_mark())?;
-            self.sweeps
-                .resize_with(self.shape_ids.high_water_mark(), Default::default);
+            let n = self.shape_ids.high_water_mark();
+            rollback::reserve(&mut self.sweeps, n)?;
+            self.sweeps.resize_with(n, Default::default);
+            rollback::reserve(&mut self.motions, self.entries.len())?;
+            self.motions
+                .resize_with(self.entries.len(), Default::default);
         }
-
-        for e in &self.entries {
+        for (e, motion) in self.entries.iter().zip(&mut self.motions) {
+            if e.quarantined || e.shapes.is_empty() || step.is_some_and(|s| s >= e.steps) {
+                continue;
+            }
+            motion.record(&e.tree, step.is_none())?;
             for c in e.shapes.iter() {
                 if c.desc.shape.is_empty() {
                     continue;
                 }
                 let frame = e.tree.link_world_pose(c.link)?;
-                let local = c.desc.local_transform;
-                let index = c.id.index as usize;
                 let pivot = e.origin.to_dvec3().offset(frame.p);
-                let b = c.desc.shape.compute_aabb(local);
+                let b = c.desc.shape.compute_aabb(c.desc.local_transform);
                 let radius = b.min.abs().max(b.max.abs()).length();
-                let extent = Vec3::splat(radius);
-                let bounds = Aabb3::from_f64_offset(Aabb3::new(-extent, extent), pivot);
-                let sweep = self.sweeps.get_mut(index).ok_or(BAD)?;
-                if let Some(step) = step {
-                    if step < e.steps {
-                        sweep.bounds = sweep.bounds.union(bounds);
-                        let rotation = if frame.q == sweep.rotation {
-                            Quat::IDENTITY
-                        } else {
-                            (frame.q * sweep.rotation.conjugate()).normalize()
-                        };
-                        sweep.path.push((pivot.sub_to_f32(sweep.start), rotation));
+                let error = motion.chord_error(&e.tree, c.link)?;
+                let extent = Vec3::splat(radius + error);
+                let bounds = |center| Aabb3::from_f64_offset(Aabb3::new(-extent, extent), center);
+                let sweep = self.sweeps.get_mut(c.id.index as usize).ok_or(BAD)?;
+                if step.is_some() {
+                    sweep.bounds = sweep.bounds.union(bounds(pivot)).union(bounds(sweep.last));
+                    // Halving a time interval quarters the chord error. Keep
+                    // work bounded even for very long chains and tiny fixtures.
+                    let size = b.max - b.min;
+                    let tolerance = max_f32(1e-6, min_f32(size.x, min_f32(size.y, size.z)) * 0.01);
+                    while sweep.parts < 256
+                        && error > tolerance * (sweep.parts * sweep.parts) as f32
+                    {
+                        sweep.parts *= 2;
                     }
                 } else {
-                    sweep.path.clear();
+                    sweep.parts = 1;
                     sweep.start = pivot;
                     sweep.rotation = frame.q;
-                    sweep.bounds = bounds;
+                    sweep.bounds = bounds(pivot);
                 }
+                sweep.last = pivot;
             }
         }
         Ok(())
@@ -441,16 +470,9 @@ impl<P: WorldPos3> Trees<P> {
     pub(super) fn ccd_link_sweeps(
         &self,
         area: Aabb3,
-        origin: DVec3,
-        mut visit: impl FnMut(
-            ArticulationLinkId,
-            ShapeId,
-            &ShapeDesc3d,
-            Transform3,
-            &[(Vec3, Quat)],
-        ) -> Res,
+        mut visit: impl FnMut(ArticulationLinkId, ShapeId, &ShapeDesc3d, LinkPath<'_>) -> Res,
     ) -> Res {
-        for e in &self.entries {
+        for (e, motion) in self.entries.iter().zip(&self.motions) {
             for c in e.shapes.iter() {
                 if c.desc.shape.is_empty() {
                     continue;
@@ -459,16 +481,17 @@ impl<P: WorldPos3> Trees<P> {
                 if e.quarantined || !sample.bounds.intersects(area) {
                     continue;
                 }
-                let start = Transform3 {
-                    p: sample.start.sub_to_f32(origin),
-                    q: sample.rotation,
-                };
                 visit(
                     ArticulationLinkId(e.id, c.link),
                     c.id,
                     &c.desc,
-                    start,
-                    &sample.path,
+                    LinkPath {
+                        tree: &e.tree,
+                        motion,
+                        origin: e.origin.to_dvec3(),
+                        link: c.link,
+                        parts: sample.parts,
+                    },
                 )?;
             }
         }
@@ -1165,6 +1188,25 @@ impl<P: WorldPos3> World3dCore<P> {
         e.tree
             .paired_angular_response(link_a.1, link_b.1, unit_axis)
     }
+    /// Directed response J_b M^-1 J_a^T. Column j is the world velocity at B
+    /// from unit impulse j at A, with linear components first on both axes.
+    pub fn articulation_cross_spatial_response(
+        &mut self,
+        link_a: ArticulationLinkId,
+        p_a: P,
+        link_b: ArticulationLinkId,
+        p_b: P,
+    ) -> Res<[[f64; 6]; 6]> {
+        check(link_a.0 == link_b.0)?;
+        finite(valid_pos(p_a) && valid_pos(p_b))?;
+        let e = self.s.trees.get_mut(link_a.0)?;
+        e.tree.cross_spatial_impulse_response(
+            link_a.1,
+            p_a.sub_to_f32(e.origin),
+            link_b.1,
+            p_b.sub_to_f32(e.origin),
+        )
+    }
     /// Paired same-tree 6x6 symmetric positive-semidefinite inverse mass/inertia matrix in
     /// linear-first world coordinates `[vx, vy, vz, wx, wy, wz]` per `[px, py, pz, tx, ty, tz]`.
     pub fn articulation_paired_spatial_response(
@@ -1258,7 +1300,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         Ok(())
     }
-    /// Copy a live articulation tree's state and sleep metadata into a reusable scratch buffer.
+    /// Copy tree state, quarantine and sleep metadata into a reusable scratch buffer.
     pub fn save_articulation_state(
         &self,
         id: ArticulationId,
@@ -1266,10 +1308,10 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<(bool, f32)> {
         let e = self.s.trees.get(id)?;
         out.copy_state_uniquely_from(&e.tree);
-        out.saved_origin = Some(e.origin.to_dvec3());
+        out.saved_world_state = Some((e.origin.to_dvec3(), e.quarantined));
         Ok((e.sleeping, e.sleep_time))
     }
-    /// Restore a live articulation tree's state and sleep metadata from a matching snapshot buffer.
+    /// Restore tree state, quarantine and sleep metadata from a matching snapshot buffer.
     pub fn restore_articulation_state(
         &mut self,
         id: ArticulationId,
@@ -1282,18 +1324,22 @@ impl<P: WorldPos3> World3dCore<P> {
         let pad = self.s.config.speculative_distance;
         let e = self.s.trees.get_mut(id)?;
         check(e.tree.link_count() == src.link_count())?;
-        let origin = src.saved_origin.map_or(e.origin, P::from_dvec3);
+        let (origin, quarantined) = src
+            .saved_world_state
+            .map_or((e.origin, e.quarantined), |(p, quarantined)| {
+                (P::from_dvec3(p), quarantined)
+            });
         finite(valid_pos(origin))?;
         let bounds = Entry::bounds(src, &e.shapes, origin, pad)?;
         self.collect_articulation_wakes(id, Some((src, origin)))?;
         self.commit_wakes()?;
         let e = self.s.trees.get_mut(id)?;
         e.tree.copy_state_uniquely_from(src);
-        e.tree.saved_origin = None;
+        e.tree.saved_world_state = None;
         e.origin = origin;
         e.cached_aabb = bounds;
         e.sleeping = sleeping;
-        e.quarantined = false;
+        e.quarantined = quarantined;
         e.sleep_time = sleep_time;
         self.s.trees.clear_step();
         self.invalidate_link_queries()?;

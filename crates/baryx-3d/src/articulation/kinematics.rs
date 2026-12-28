@@ -442,7 +442,7 @@ impl State {
         };
         narrow(link.st.transpose_mul(rate.wide()))
     }
-    pub(super) fn refresh(&mut self, link: &Link, parent: Self) -> Checked<()> {
+    pub(super) fn local_pose(&self, link: &Link) -> Checked<Transform3> {
         let mut local = link.rest;
         match link.joint {
             Fixed => (),
@@ -454,6 +454,10 @@ impl State {
             }
             Spherical { .. } => local.q = rotation(local.q * self.joint.orientation)?,
         }
+        Ok(local)
+    }
+    pub(super) fn refresh(&mut self, link: &Link, parent: Self) -> Checked<()> {
+        let local = self.local_pose(link)?;
         self.world = pose(parent.world * local)?;
         self.x = SpatialMat6::x(local);
         self.refresh_velocity(link, parent.v)

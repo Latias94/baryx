@@ -433,7 +433,7 @@ pub struct OneWaySurface3d {
     /// Nonzero outward direction, normalized at registration.
     pub normal: Vec3,
 }
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(super) struct Passage {
     // The fourth field is derived once at registration and binary restore. Replacing
     // geometry detaches the surface. Local offsets remain valid across rigid motion.
@@ -534,6 +534,29 @@ impl Passage {
             .binary_search_by_key(&(id, b), |x| (x.0, x.1))
             .is_ok()
     }
+    pub(super) fn suppresses<P: WorldPos3>(
+        &self,
+        s: &State<P>,
+        surface: &ShapeSlot3d,
+        other: &ShapeSlot3d,
+    ) -> Res<bool> {
+        if self.ignores(surface.id, other.owner) {
+            return Ok(true);
+        }
+        if self.surfaces.is_empty() {
+            return Ok(false);
+        }
+        let t = s.sim(s.slot(surface.owner)?);
+        let mover = s.sim(s.slot(other.owner)?);
+        let p = mover.position;
+        Ok(self.behind(
+            surface.id,
+            pose(t, p, surface.data()),
+            &other.data().shape,
+            pose(mover, p, other.data()),
+            s.config.linear_slop,
+        ) && self.behind_at_start(s, surface, other)?)
+    }
     pub(super) fn behind_at_start<P: WorldPos3>(
         &self,
         s: &State<P>,
@@ -569,17 +592,42 @@ impl Passage {
         tm: Transform3,
         slop: f32,
     ) -> bool {
+        self.behind_surface(id, tf, None, mover, tm, slop)
+    }
+    pub(super) fn behind_surface(
+        &self,
+        id: ShapeId,
+        tf: Transform3,
+        plane: Option<HalfSpace3d>,
+        mover: &Shape3d,
+        tm: Transform3,
+        slop: f32,
+    ) -> bool {
         self.surfaces.iter().any(|&(s, _, local, floor)| {
             if s != id {
                 return false;
             }
             let n = tf.q.rotate(local);
-
+            // A relocated half-space already includes the cancelled translation
+            // and offset. Preserve explicitly configured non-geometric directions.
+            if let Some(h) = plane
+                && n.dot(h.normal) >= 1. - 4. * f32::EPSILON
+            {
+                let gap = h.normal.dot(tm.p) - h.offset;
+                return Self::below_floor(
+                    gap - support_height(mover, tm.q.inv_rotate(-h.normal)),
+                    0.,
+                    slop,
+                );
+            }
             let bottom = n.dot(tm.p - tf.p) - support_height(mover, tm.q.inv_rotate(-n));
-            // A resting contact may already be compressed by the speculative solver.
-            let tolerance = 2. * slop + 8. * f32::EPSILON * (1. + floor.abs() + bottom.abs());
-            bottom < floor - tolerance
+            Self::below_floor(bottom, floor, slop)
         })
+    }
+    fn below_floor(bottom: f32, floor: f32, slop: f32) -> bool {
+        // A resting contact may already be compressed by the speculative solver.
+        let tolerance = 2. * slop + 8. * f32::EPSILON * (1. + floor.abs() + bottom.abs());
+        bottom < floor - tolerance
     }
     pub(super) fn latch(&mut self, id: ShapeId, b: BodyId, child: ShapeId) {
         if let Err(i) = self.active.binary_search(&(id, b, child)) {
@@ -994,25 +1042,9 @@ pub(super) fn modify<P: WorldPos3>(
         let mut latch = None;
         if !sensor {
             for (surface, other) in [(a, b), (b, a)] {
-                if s.passage.ignores(surface.id, other.owner) {
+                if s.passage.suppresses(s, surface, other)? {
                     latch = Some((surface.id, other.owner, other.id));
                     break;
-                }
-                if !s.passage.surfaces.is_empty() {
-                    let t = s.sim(s.slot(surface.owner)?);
-                    let mover = s.sim(s.slot(other.owner)?);
-                    let p = mover.position;
-                    if s.passage.behind(
-                        surface.id,
-                        pose(t, p, surface.data()),
-                        &other.data().shape,
-                        pose(mover, p, other.data()),
-                        s.config.linear_slop,
-                    ) && s.passage.behind_at_start(s, surface, other)?
-                    {
-                        latch = Some((surface.id, other.owner, other.id));
-                        break;
-                    }
                 }
             }
         }
@@ -1222,4 +1254,40 @@ fn terrain_floor_follows_edits() {
         other.encode_binary_state(&mut back).unwrap();
         assert_eq!(back, bytes);
     }
+}
+
+#[test]
+fn back_side_first_touch_cannot_weld_away_solid_neighbor() {
+    let mut w = World3d::new();
+    let [left, right] = [-1., 1.].map(|x| {
+        let id = w
+            .create_body(BodyDesc3d::static_at(Vec3::new(x, -0.5, 0.)))
+            .unwrap();
+        w.attach_shape(
+            id,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(1., 0.5, 1.)).unwrap(),
+            )),
+        )
+        .unwrap()
+    });
+    w.set_one_way_surface(left, Some(OneWaySurface3d { normal: Vec3::Y }))
+        .unwrap();
+    let mut d = BodyDesc3d::dynamic_at(Vec3::new(-0.1, 0.45, 0.));
+    d.enhanced_internal_edge_removal = true;
+    let id = w.create_body(d).unwrap();
+    let ball = w
+        .attach_shape(
+            id,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+    w.step(1. / 64.).unwrap();
+    assert!(w.s.passage.ignores(left, id));
+    assert!(
+        w.s.contacts
+            .pairs
+            .iter()
+            .any(|p| p.shapes.contains(&right) && p.shapes.contains(&ball) && p.count > 0)
+    );
 }

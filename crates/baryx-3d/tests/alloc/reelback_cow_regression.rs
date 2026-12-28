@@ -369,3 +369,43 @@ fn v04_solver_config_binary_and_digest_roundtrip() {
         restored.state_digest(DigestMode::ExactInternal).unwrap()
     );
 }
+
+#[test]
+fn reclaimed_read_only_snapshot_reuses_disabled_storage() {
+    crate::measure();
+    let mut w = World3d::new();
+    w.reserve_rollback_capacity(8, 8, 8, 8).unwrap();
+    let body = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+    w.set_body_enabled(body, false).unwrap();
+    let mut snap = World3dSnapshot::default();
+    let mut cycle = |x: f32| {
+        w.capture_snapshot_read_only(&mut snap).unwrap();
+        w.sync_body_transform(body, Vec3::X * x, Quat::IDENTITY, true)
+            .unwrap();
+        w.reclaim_snapshot(&mut snap);
+    };
+    for i in 1..=4 {
+        cycle(i as f32);
+    }
+    let before = crate::ALLOC.counts();
+    for i in 5..=36 {
+        cycle(i as f32);
+    }
+    assert_eq!(crate::ALLOC.counts(), before);
+}
+
+#[test]
+fn read_only_diff_after_shape_slot_reuse_allocates_nothing() {
+    crate::measure();
+    let mut w = World3d::new();
+    let body = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+    let shape = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+    let old = w.attach_shape(body, shape.clone()).unwrap();
+    let other = w.attach_shape(body, shape.clone()).unwrap();
+    w.detach_shape(old).unwrap();
+    let new = w.attach_shape(body, shape).unwrap();
+    assert!(new.index < other.index);
+    let before = crate::ALLOC.counts();
+    assert!(diff_world_state_3d(&w, &w).is_none());
+    assert_eq!(crate::ALLOC.counts(), before);
+}

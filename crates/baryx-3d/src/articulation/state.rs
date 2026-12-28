@@ -7,7 +7,7 @@ impl Clone for ArticulationTree {
         let n = self.states.len();
         let dofs = self.dof_count();
         Self {
-            saved_origin: self.saved_origin,
+            saved_world_state: self.saved_world_state,
             links: self.links.clone(),
             states: self.states.clone(),
             next: vec![State::default(); n],
@@ -41,7 +41,7 @@ impl Clone for ArticulationTree {
     }
     fn clone_from(&mut self, src: &Self) {
         self.links.clone_from(&src.links);
-        self.saved_origin = src.saved_origin;
+        self.saved_world_state = src.saved_world_state;
         self.states.clone_from(&src.states);
         let n = self.states.len();
         self.next.resize(n, State::default());
@@ -208,7 +208,7 @@ impl ArticulationTree {
         } else {
             self.links = Arc::new((*src.links).clone());
         }
-        self.saved_origin = src.saved_origin;
+        self.saved_world_state = src.saved_world_state;
         self.states.clone_from(&src.states);
         let n = self.states.len();
         self.next.resize(n, State::default());

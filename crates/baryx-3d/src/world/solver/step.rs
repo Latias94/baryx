@@ -435,7 +435,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
             self.log.record(
-                s.tick + 1,
+                s.next_tick()?,
                 DeterminismStage::IslandsAndColoring,
                 h.finalize(),
             );

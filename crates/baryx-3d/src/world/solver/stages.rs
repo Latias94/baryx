@@ -109,7 +109,7 @@ impl<P: WorldPos3> Context<'_, P> {
                 if cfg.enable_determinism_log {
                     log_rigid_state(
                         self.log,
-                        s.tick + 1,
+                        s.next_tick()?,
                         DeterminismStage::PostWarmStart,
                         &s.sets.awake_set.states,
                     )?;
@@ -128,7 +128,7 @@ impl<P: WorldPos3> Context<'_, P> {
                         #[cfg(feature = "articulation")]
                         Some(&s.trees),
                         self.log,
-                        s.tick + 1,
+                        s.next_tick()?,
                         DeterminismStage::PostIntegration,
                         &s.sets.awake_set.states,
                     )?;
@@ -165,7 +165,7 @@ impl<P: WorldPos3> Context<'_, P> {
         if plan.count == 0 {
             self.profile.mark(4);
         }
-        let epoch = s.tick + 1;
+        let epoch = s.next_tick()?;
         let paths = s.paths.as_ref();
         let tick = s.tick;
         #[cfg(feature = "articulation")]

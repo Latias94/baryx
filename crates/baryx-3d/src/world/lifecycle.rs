@@ -149,6 +149,26 @@ impl StepProfile3d {
         "republish",
         "events",
     ];
+    /// Broadphase proxy publication in nanoseconds.
+    pub fn broadphase_ns(&self) -> u64 {
+        self.nanos[0]
+    }
+    /// Narrowphase collision detection in nanoseconds.
+    pub fn narrowphase_ns(&self) -> u64 {
+        self.nanos[1]
+    }
+    /// Solver execution in nanoseconds.
+    pub fn solver_ns(&self) -> u64 {
+        self.nanos[5]
+    }
+    /// Updated query publication in nanoseconds.
+    pub fn republish_ns(&self) -> u64 {
+        self.nanos[8]
+    }
+    /// Saturating sum of non-overlapping phases in nanoseconds.
+    pub fn total_ns(&self) -> u64 {
+        self.nanos.iter().copied().fold(0, u64::saturating_add)
+    }
     /// Broadphase proxy publication in microseconds.
     pub fn broadphase_us(&self) -> f64 {
         self.nanos[0] as f64 / 1000.
@@ -252,4 +272,22 @@ fn profile_accessors_keep_ccd_within_finalize() {
     );
     assert_eq!(p.ccd_us(), 0.25);
     assert_eq!(p.total_us(), 5.5);
+}
+
+#[test]
+fn nanosecond_accessors_preserve_integer_precision_and_saturate() {
+    let p = StepProfile3d {
+        nanos: [u64::MAX - 2, 3, 0, 0, 0, 5, 0, 0, 7, 0],
+        ..Default::default()
+    };
+    assert_eq!(
+        [
+            p.broadphase_ns(),
+            p.narrowphase_ns(),
+            p.solver_ns(),
+            p.republish_ns(),
+            p.total_ns()
+        ],
+        [u64::MAX - 2, 3, 5, 7, u64::MAX]
+    );
 }

@@ -415,7 +415,7 @@ impl<P: WorldPos3> PhysicsAreaSystem3d<P> {
         self.link_hits.sort_unstable();
         for group in self.link_hits.chunk_by(|a, b| a.0 == b.0) {
             let id = group[0].0;
-            if world.s.trees.fixed_base(id)? {
+            if !world.s.trees.accepts_area_load(id)? {
                 continue;
             }
             let (body, rigid) = world.link_rigid(id)?;

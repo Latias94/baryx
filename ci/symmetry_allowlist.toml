@@ -59,6 +59,7 @@ only_3d = [
     "apply_articulation_buoyancy",
     "apply_articulation_link_impulse",
     "apply_articulation_paired_impulse",
+    "articulation_cross_spatial_response",
     "articulation_gravity_compensation",
     "articulation_joint_drive",
     "articulation_joint_dynamics",
