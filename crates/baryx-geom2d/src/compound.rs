@@ -2,7 +2,8 @@
 use crate::{
     FluidLine2d, MassProperties2d, Shape2d, SubmergedArea2d,
     precision::{narrow, wide},
-    submerged::{Areas, measure, valid_tf},
+    submerged::{Areas, measure},
+    valid_tf,
 };
 use alloc::vec::Vec;
 use baryx_foundation::{
@@ -10,6 +11,7 @@ use baryx_foundation::{
     error::PhysicsError,
     id::IdPool,
     math::{Aabb2, DVec2, Rot2, Transform2, Vec2},
+    simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4},
 };
 
 pub use baryx_foundation::id::CompoundChildId;
@@ -30,6 +32,12 @@ pub struct CompoundChild2d {
     pub filter: CollisionFilter,
 }
 impl CompoundChild2d {
+    pub(crate) fn placed(&self, t: Transform2) -> Transform2 {
+        Transform2 {
+            p: t.transform_point(self.local_transform.p),
+            q: t.q * self.local_transform.q,
+        }
+    }
     /// Creates a physical child with default surface material and collision masks.
     pub fn new(shape: Shape2d, local_transform: Transform2, density: f32) -> Self {
         Self {
@@ -57,13 +65,125 @@ impl Node {
         }
     }
 }
-/// Editable finite compound with a complete binary AABB hierarchy keyed by slot.
-/// Leaf edits refit only the ancestor path, except when doubling capacity.
+// Complete 4-ary heap. Each lane is either a child block or a stable slot.
+// No child pointers or separate permutation need copying during rollback.
+#[derive(Clone, Copy, Debug)]
+struct Bounds4 {
+    min_x: [f32; 4],
+    min_y: [f32; 4],
+    max_x: [f32; 4],
+    max_y: [f32; 4],
+    offsets: [f64; 4],
+}
+impl Default for Bounds4 {
+    fn default() -> Self {
+        Self {
+            min_x: [f32::INFINITY; 4],
+            min_y: [f32::INFINITY; 4],
+            max_x: [f32::NEG_INFINITY; 4],
+            max_y: [f32::NEG_INFINITY; 4],
+            offsets: [0.; 4],
+        }
+    }
+}
+impl Bounds4 {
+    fn set(&mut self, i: usize, node: Node) {
+        self.min_x[i] = node.bounds.min.x;
+        self.min_y[i] = node.bounds.min.y;
+        self.max_x[i] = node.bounds.max.x;
+        self.max_y[i] = node.bounds.max.y;
+        self.offsets[i] = node.max_offset;
+    }
+    fn bounds(&self, i: usize) -> Aabb2 {
+        Aabb2::new(
+            Vec2::new(self.min_x[i], self.min_y[i]),
+            Vec2::new(self.max_x[i], self.max_y[i]),
+        )
+    }
+    fn merged(&self) -> Node {
+        (0..4).fold(Node::default(), |a, i| {
+            a.union(Node {
+                bounds: self.bounds(i),
+                max_offset: self.offsets[i],
+            })
+        })
+    }
+    fn mask<S: Simd4>(&self, s: S, r: Aabb2) -> u32 {
+        let axis = |lo: &[f32; 4], hi: &[f32; 4], x, y| {
+            s.mask_and(
+                s.cmp_le(s.load_f32s(lo), s.splat_f32(y)),
+                s.cmp_ge(s.load_f32s(hi), s.splat_f32(x)),
+            )
+        };
+        s.bitmask(s.mask_and(
+            axis(&self.min_x, &self.max_x, r.min.x, r.max.x),
+            axis(&self.min_y, &self.max_y, r.min.y, r.max.y),
+        ))
+    }
+}
+
+struct Candidates<'a, F> {
+    shape: &'a MutableCompoundShape2d,
+    region: Aabb2,
+    near: Option<Vec2>,
+    visit: F,
+}
+impl<F: FnMut(u32, &CompoundChild2d, &mut Aabb2) -> bool> Simd4Dispatch for Candidates<'_, F> {
+    type Output = bool;
+    fn call<S: Simd4>(mut self, s: S) -> bool {
+        self.node(s, 0)
+    }
+}
+impl<F: FnMut(u32, &CompoundChild2d, &mut Aabb2) -> bool> Candidates<'_, F> {
+    // Depth is bounded by the 32-bit slot index (at most 16 blocks).
+    fn node<S: Simd4>(&mut self, s: S, index: usize) -> bool {
+        let block = &self.shape.nodes[index];
+        let mut bits = block.mask(s, self.region);
+        let mut order = [0usize; 4];
+        let mut len = 0;
+        while bits != 0 {
+            order[len] = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            len += 1;
+        }
+        if let Some(p) = self.near {
+            let distance = |i| {
+                let b = block.bounds(i);
+                (p.max(b.min).min(b.max) - p).length_squared()
+            };
+            order[..len]
+                .sort_unstable_by(|&a, &b| distance(a).total_cmp(&distance(b)).then(a.cmp(&b)));
+        }
+        for &lane in &order[..len] {
+            // A nearer hit in the previous sibling may have tightened the box.
+            if self.near.is_some() && !block.bounds(lane).intersects(self.region) {
+                continue;
+            }
+            let child = 4 * index + 1 + lane;
+            if child < self.shape.nodes.len() {
+                if self.node(s, child) {
+                    return true;
+                }
+            } else {
+                let slot = child - self.shape.nodes.len();
+                if let Some(Some(c)) = self.shape.children.get(slot)
+                    && (self.visit)(slot as u32, c, &mut self.region)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+/// Editable finite compound with four-wide bounds keyed by child slot.
+/// Leaf edits refit only the ancestor path, except when growing the heap.
 #[derive(Clone, Debug, Default)]
 pub struct MutableCompoundShape2d {
     ids: IdPool,
     children: Vec<Option<CompoundChild2d>>,
-    nodes: Vec<Node>,
+    nodes: Vec<Bounds4>,
+    root: Node,
     allow_surfaces: bool,
 }
 /// Compound geometry with editable children.
@@ -120,7 +240,7 @@ impl MutableCompoundShape2d {
         })
     }
     pub(crate) fn root_bounds(&self) -> Aabb2 {
-        self.nodes.get(1).map_or(Aabb2::EMPTY, |node| node.bounds)
+        self.root.bounds
     }
     pub(crate) fn pose_padding(&self, t: Transform2) -> f64 {
         if t == Transform2::IDENTITY || self.child_count() == 0 {
@@ -133,47 +253,60 @@ impl MutableCompoundShape2d {
         let scale_error = (wide(Vec2::new(t.q.cos, t.q.sin)).length_squared() - 1.).abs();
         // The composed origin and rotation each round in f32. A non-unit
         // rotation also scales core coordinates but not the disk radius.
-        8. * f64::from(f32::EPSILON) * (self.nodes[1].max_offset + size + translation)
+        8. * f64::from(f32::EPSILON) * (self.root.max_offset + size + translation)
             + scale_error * size
     }
     pub(crate) fn visit_bounds(
         &self,
         region: Aabb2,
-        mut visit: impl FnMut(u32, &CompoundChild2d) -> bool,
+        near: Option<Vec2>,
+        mode: SimdMode,
+        visit: impl FnMut(u32, &CompoundChild2d, &mut Aabb2) -> bool,
     ) -> bool {
-        // Walk the complete binary tree in ascending slot order. On a miss,
-        // climb past completed right branches rather than scanning their leaves.
-        let base = self.nodes.len() / 2;
-        let mut k = 1;
-        while k < self.nodes.len() {
-            if self.nodes[k].bounds.intersects(region) {
-                if k < base {
-                    k *= 2;
-                    continue;
-                }
-                if let Some(Some(c)) = self.children.get(k - base)
-                    && visit((k - base) as u32, c)
-                {
-                    return true;
-                }
-            }
-            while k > 1 && k % 2 == 1 {
-                k /= 2
-            }
-            if k == 1 {
-                break;
-            }
-            k += 1;
-        }
-        false
+        self.child_count() != 0
+            && self.root.bounds.intersects(region)
+            && dispatch_simd4(
+                mode,
+                Candidates {
+                    shape: self,
+                    region,
+                    near,
+                    visit,
+                },
+            )
     }
-    fn refit(&mut self, i: usize, a: Node) {
-        let mut k = self.nodes.len() / 2 + i;
-        self.nodes[k] = a;
-        while k > 1 {
-            k /= 2;
-            self.nodes[k] = self.nodes[2 * k].union(self.nodes[2 * k + 1]);
+    fn refit(&mut self, i: usize, mut node: Node) {
+        let mut child = self.nodes.len() + i;
+        while child != 0 {
+            let parent = (child - 1) / 4;
+            self.nodes[parent].set((child - 1) % 4, node);
+            node = self.nodes[parent].merged();
+            child = parent;
         }
+        self.root = node;
+    }
+    fn reserve_slot(&mut self, slot: usize) -> Result<(), PhysicsError> {
+        let old = self.nodes.len();
+        if old != 0 && slot < 3 * old + 1 {
+            return Ok(());
+        }
+        let size = old
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(1))
+            .ok_or(PhysicsError::CapacityExceeded)?;
+        self.nodes
+            .try_reserve_exact(size - old)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        self.nodes.resize(size, Bounds4::default());
+        // Move the old leaf blocks down one level and rebuild internal lanes.
+        self.nodes.copy_within(old / 4..old, old);
+        for k in (0..old).rev() {
+            for lane in 0..4 {
+                let node = self.nodes[4 * k + 1 + lane].merged();
+                self.nodes[k].set(lane, node);
+            }
+        }
+        Ok(())
     }
     fn bounds_for(shape: &Shape2d, t: Transform2) -> Result<Node, PhysicsError> {
         if !valid_tf(t) {
@@ -225,21 +358,7 @@ impl MutableCompoundShape2d {
         }
         let a = Self::bounds_for(&c.shape, c.local_transform)?;
         let i = self.ids.next_slot();
-        let old = self.nodes.len() / 2;
-        if i >= old {
-            let size = old
-                .max(1)
-                .checked_mul(if old == 0 { 2 } else { 4 })
-                .ok_or(PhysicsError::CapacityExceeded)?;
-            self.nodes
-                .try_reserve(size - self.nodes.len())
-                .map_err(|_| PhysicsError::CapacityExceeded)?;
-            self.nodes.resize(size, Node::default());
-            self.nodes.copy_within(old..old * 2, size / 2);
-            for k in (1..size / 2).rev() {
-                self.nodes[k] = self.nodes[2 * k].union(self.nodes[2 * k + 1]);
-            }
-        }
+        self.reserve_slot(i)?;
         self.children
             .try_reserve(1)
             .map_err(|_| PhysicsError::CapacityExceeded)?;

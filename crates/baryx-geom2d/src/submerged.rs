@@ -1,4 +1,5 @@
 //! Analytic displaced areas and first moments in the solid's local frame.
+use crate::valid_tf;
 use crate::{
     Shape2d,
     precision::{narrow, wide},
@@ -93,9 +94,7 @@ pub fn submerged_area_relative_2d(
     )?
     .finish()
 }
-pub(crate) fn valid_tf(tf: Transform2) -> bool {
-    tf.p.is_finite() && abs_f64(wide(Vec2::new(tf.q.cos, tf.q.sin)).length_squared() - 1.) <= 1e-5
-}
+
 #[derive(Default, Clone, Copy)]
 struct Moment {
     area: f64,

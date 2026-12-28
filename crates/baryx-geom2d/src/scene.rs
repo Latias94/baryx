@@ -1,16 +1,16 @@
 //! Static queries without bodies or solver state.
 use crate::{
     AllHitsCollector2d, AnyHitCollector2d, ClosestHitCollector2d, PointProjection2d,
-    QueryCollector2d, QueryHit2d, Shape2d, ShapeCastHit2d, cast_shape_2d,
+    QueryCollector2d, QueryHit2d, Shape2d, ShapeCastHit2d,
+    bounds::valid_box,
+    cast_shape_2d,
+    collector::{collect_ray, nearest_projection},
     distance::query_bounds,
-    intersection_test_2d, raycast_shape_2d,
-    spatial::{Index, valid_box},
-    sweep::valid,
-    try_project_point_2d,
+    intersection_test_2d, raycast_shape_2d, try_project_point_2d, valid_tf,
 };
 use alloc::vec::Vec;
 use baryx_foundation::{
-    bvh::{Bvh4Leaf2d, CollisionFilter, Ray2d},
+    bvh::{Bvh4Leaf2d, Bvh4Tree2d, CollisionFilter, Ray2d},
     error::PhysicsError,
     math::{Aabb2, Transform2, Vec2},
     simd::SimdMode,
@@ -62,7 +62,7 @@ impl StaticSceneBuilder2d {
 #[derive(Default, Debug, Clone)]
 pub struct StaticScene2d {
     items: Vec<StaticSceneItem2d>,
-    index: Index,
+    index: Bvh4Tree2d,
 }
 impl StaticScene2d {
     /// Begin a scene.
@@ -74,11 +74,15 @@ impl StaticScene2d {
         let mut leaves = Vec::with_capacity(items.len());
         for (i, item) in items.iter().enumerate() {
             item.shape.validate()?;
-            if !valid(item.transform) {
+            if !valid_tf(item.transform) {
                 return Err(PhysicsError::InvalidParameter);
             }
+            let bounds = query_bounds(&item.shape, item.transform);
+            if !valid_box(bounds) {
+                return Err(PhysicsError::NonFinite);
+            }
             leaves.push(Bvh4Leaf2d {
-                bounds: query_bounds(&item.shape, item.transform),
+                bounds,
                 leaf_id: i as u32,
                 tie_key: i as u64,
                 filter: item.filter,
@@ -86,7 +90,7 @@ impl StaticScene2d {
         }
         Ok(Self {
             items,
-            index: Index::build(leaves)?,
+            index: Bvh4Tree2d::try_build_sah(leaves)?,
         })
     }
     /// Replace all items atomically on success.
@@ -106,7 +110,7 @@ impl StaticScene2d {
         mode: SimdMode,
         c: &mut impl QueryCollector2d,
     ) {
-        self.index.ray(ray, filter, mode, c, |i| {
+        collect_ray(&self.index, ray, filter, mode, c, |i| {
             let a = &self.items[i as usize];
             let h = raycast_shape_2d(&a.shape, a.transform, ray)?;
             Some(QueryHit2d {
@@ -169,7 +173,7 @@ impl StaticScene2d {
     ) {
         out.clear();
         if valid_box(region) {
-            self.index.tree.query_aabb(region, filter, mode, out);
+            self.index.query_aabb(region, filter, mode, out);
             out.sort_unstable()
         }
     }
@@ -183,7 +187,7 @@ impl StaticScene2d {
         out: &mut Vec<u32>,
     ) {
         out.clear();
-        if !valid(t) || s.validate().is_err() {
+        if !valid_tf(t) || s.validate().is_err() {
             return;
         }
         self.overlap_aabb(query_bounds(s, t), filter, mode, out);
@@ -201,13 +205,13 @@ impl StaticScene2d {
         filter: CollisionFilter,
         mode: SimdMode,
     ) -> Option<SceneHit2d<ShapeCastHit2d>> {
-        if !valid(t) || s.validate().is_err() || !d.is_finite() {
+        if !valid_tf(t) || s.validate().is_err() || !d.is_finite() {
             return None;
         }
         let start = query_bounds(s, t);
         let region = start.union(Aabb2::from_f64_offset(start, d.into()));
         let mut best: Option<SceneHit2d<ShapeCastHit2d>> = None;
-        self.index.tree.query_aabb_with(region, filter, mode, |i| {
+        self.index.query_aabb_with(region, filter, mode, |i| {
             let a = &self.items[i as usize];
             if let Some(mut h) = cast_shape_2d(s, t, d, &a.shape, a.transform, 1., mode)
                 && best.is_none_or(|b| (h.fraction, i) < (b.hit.fraction, b.item_index))
@@ -229,7 +233,7 @@ impl StaticScene2d {
         filter: CollisionFilter,
         mode: SimdMode,
     ) -> Option<SceneHit2d<PointProjection2d>> {
-        let (i, hit) = self.index.nearest(p, filter, mode, |i| {
+        let (i, hit) = nearest_projection(&self.index, p, filter, |i| {
             let a = &self.items[i as usize];
             try_project_point_2d(&a.shape, a.transform, p, mode)
         })?;

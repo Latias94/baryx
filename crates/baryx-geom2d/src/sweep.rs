@@ -1,5 +1,6 @@
 //! Continuous convex queries and moving-body seam filtering.
 use crate::precision::{narrow, wide};
+use crate::valid_tf;
 use crate::{FeatureId, Manifold2d, Shape2d, collide_shapes_2d};
 use alloc::vec::Vec;
 use baryx_foundation::{
@@ -68,8 +69,8 @@ impl ShapeCastHit2d {
         let n = (-m.normal).normalize_or_zero().flush_subnormal();
         let x = world(query, p.local_anchor_a);
         let y = world(target, p.local_anchor_b);
-        if !valid(query)
-            || !valid(target)
+        if !valid_tf(query)
+            || !valid_tf(target)
             || !x.is_finite()
             || !y.is_finite()
             || !p.separation.is_finite()
@@ -125,7 +126,7 @@ pub struct PointProjection2d {
     pub normal: Vec2,
     /// Original primitive ID.
     pub subshape: u32,
-    /// Strict solid interior, excluding the boundary.
+    /// Solid containment including the boundary, identical to the inside field.
     pub is_inside: bool,
     /// Closest vertex (low byte zero) or edge (low byte one).
     pub feature_id: FeatureId,
@@ -169,10 +170,108 @@ impl ConstraintPlane2d {
         Self { normal, offset: 0. }
     }
 }
-/// Euclidean projection onto the feasible velocity region with absolute per-axis
-/// speed caps. Enumerates independent active sets, including the cap planes, so
-/// a later slide cannot reintroduce motion into an earlier wall. Infeasible
-/// systems and invalid inputs stop the body. Use finite caps.
+#[derive(Clone, Copy, Default)]
+struct PlaneRow {
+    normal: DVec2,
+    offset: f64,
+    inv_norm_sq: f64,
+    push: f64,
+}
+impl PlaneRow {
+    fn new(p: ConstraintPlane2d) -> Self {
+        let normal = wide(p.normal);
+        // Fold normalization into the diagonal once. The original coefficients
+        // remain exact in f64 even for very short or nearly parallel normals.
+        let inv_norm_sq = if normal == DVec2::ZERO {
+            0.
+        } else {
+            1. / normal.length_squared()
+        };
+        Self {
+            normal,
+            offset: p.offset.into(),
+            inv_norm_sq,
+            push: 0.,
+        }
+    }
+    fn project(&mut self, v: &mut DVec2) -> f64 {
+        let residual = self.offset - self.normal.dot(*v);
+        let next = max_f64(0., self.push + residual * self.inv_norm_sq);
+        let delta = next - self.push;
+        self.push = next;
+        *v += self.normal * delta;
+        delta
+    }
+}
+
+// A narrow wedge can take arbitrarily many alternating projections. Clip the
+// last pushing wall's tangent against all rows in one pass. Accept the result
+// only if the displacement lies in the cone of the active inward normals.
+fn polish_wall(
+    wall: ConstraintPlane2d,
+    input: DVec2,
+    rows: impl Iterator<Item = ConstraintPlane2d>,
+) -> Option<DVec2> {
+    let n = wide(wall.normal);
+    let h = f64::from(wall.offset);
+    let tangent = DVec2::new(-n.y, n.x);
+    let target = tangent.dot(input);
+    let mut lo = f64::NEG_INFINITY;
+    let mut hi = f64::INFINITY;
+    let mut point = (tangent * target + n * h) * (1. / n.length_squared());
+    let mut blocker = None;
+    for row in rows {
+        let m = wide(row.normal);
+        let k = f64::from(row.offset);
+        let det = n.perp_dot(m);
+        if det == 0. {
+            let (a, b) = if n.x.abs() >= n.y.abs() {
+                (n.x, m.x)
+            } else {
+                (n.y, m.y)
+            };
+            if (b * h - k * a) * a < 0. {
+                return None;
+            }
+            continue;
+        }
+        // Compare absolute tangent coordinates. Subtracting a distant foot
+        // first can invert the interval at a shared vertex.
+        let crossing = DVec2::new((h * m.y - k * n.y) / det, (k * n.x - h * m.x) / det);
+        let t = tangent.dot(crossing);
+        if det > 0. {
+            if t <= lo {
+                continue;
+            }
+            lo = t;
+        } else {
+            if t >= hi {
+                continue;
+            }
+            hi = t;
+        }
+        if lo > hi {
+            return None;
+        }
+        if (det > 0. && t >= target) || (det < 0. && t <= target) {
+            point = crossing;
+            blocker = Some((m, det));
+        }
+    }
+    let displacement = point - input;
+    let optimal = match blocker {
+        Some((m, det)) => {
+            displacement.perp_dot(m) / det >= 0. && n.perp_dot(displacement) / det >= 0.
+        }
+        None => n.dot(displacement) >= 0.,
+    };
+    optimal.then_some(point)
+}
+
+/// Project onto velocity half-spaces and absolute per-axis speed caps. Bounded
+/// dual projected Gauss-Seidel retains up to 64 wall impulses on the stack.
+/// Larger sets stream primal projections. Invalid inputs, conflicting constraints
+/// or failure to find a feasible rounded velocity stop the body. Use finite caps.
 pub fn solve_planes_2d(planes: &[ConstraintPlane2d], velocity: Vec2, max_velocity: Vec2) -> Vec2 {
     if !velocity.is_finite()
         || !max_velocity.is_finite()
@@ -200,91 +299,75 @@ pub fn solve_planes_2d(planes: &[ConstraintPlane2d], velocity: Vec2, max_velocit
             cap_count += 2;
         }
     }
-    let constraints = || {
-        planes
-            .iter()
-            .copied()
-            .chain(cap_planes[..cap_count].iter().copied())
-            .filter_map(|p| {
-                let n = wide(p.normal);
-                let scale = max_f64(n.x.abs(), n.y.abs());
-                (scale > 0.).then(|| (n * (1. / scale), p.offset as f64 / scale))
+    let constraints = || planes.iter().chain(&cap_planes[..cap_count]).copied();
+    let feasible = |v: Vec2| {
+        v.is_finite()
+            && abs_f32(v.x) <= cap.x
+            && abs_f32(v.y) <= cap.y
+            && planes.iter().all(|p| {
+                wide(p.normal).dot(wide(v)) >= f64::from(p.offset) && p.normal.dot(v) >= p.offset
             })
     };
     let input = wide(velocity);
-    if constraints().all(|(n, o)| n.dot(input) >= o) {
+    if feasible(velocity.flush_subnormal()) {
         return velocity.flush_subnormal();
     }
-    let mut best = DVec2::ZERO;
-    let mut cost = f64::INFINITY;
-    let mut consider = |mut v: DVec2| {
-        if !v.is_finite() {
-            return;
-        }
-        // Allow only dot-product roundoff, repair in wide precision, then re-verify
-        // that repairing a later constraint did not push `v` outside an earlier one.
-        let mut nudged = false;
-        for _ in 0..2 {
-            let mut repaired = false;
-            for (n, o) in constraints() {
-                let deficit = o - n.dot(v);
-                if deficit > 0. {
-                    let magnitude = o.abs() + (n.x * v.x).abs() + (n.y * v.y).abs();
-                    if deficit > 32. * f64::EPSILON * magnitude {
-                        return;
-                    }
-                    v += n * (deficit / n.length_squared());
-                    repaired = true;
-                    nudged = true;
-                }
-            }
-            if !repaired {
-                break;
-            }
-        }
-        if nudged {
-            for (n, o) in constraints() {
-                let deficit = o - n.dot(v);
-                if deficit > 0. {
-                    let magnitude = o.abs() + (n.x * v.x).abs() + (n.y * v.y).abs();
-                    if deficit > 32. * f64::EPSILON * magnitude {
-                        return;
-                    }
-                }
-            }
-        }
-        let d = (v - input).length_squared();
-        if d < cost {
-            best = v;
-            cost = d;
-        }
-    };
-    for (i, (n, h)) in constraints().enumerate() {
-        // Build the tangent component directly to avoid cancellation near rest.
-        let tangent = DVec2::new(-n.y, n.x) * n.perp_dot(input);
-        consider((tangent + n * h) * (1. / n.length_squared()));
-        for (m, k) in constraints().take(i) {
-            let det = n.perp_dot(m);
-            if det != 0. {
-                consider(DVec2::new(
-                    (h * m.y - k * n.y) / det,
-                    (k * n.x - h * m.x) / det,
-                ));
-            }
+    const MAX_WALLS: usize = 64;
+    let mut cache = [PlaneRow::default(); MAX_WALLS + 4];
+    let dual = planes.len() <= MAX_WALLS;
+    if dual {
+        for (row, p) in cache.iter_mut().zip(constraints()) {
+            *row = PlaneRow::new(p);
         }
     }
-    if !cost.is_finite() {
+    let mut best = input;
+    let mut solved = false;
+    for iteration in 0..32 {
+        let mut active = None;
+        let mut changed = false;
+        for (i, p) in constraints().enumerate() {
+            let delta = if dual {
+                cache[i].project(&mut best)
+            } else {
+                PlaneRow::new(p).project(&mut best)
+            };
+            changed |= delta != 0.;
+            if delta > 0. {
+                active = Some(p);
+            }
+        }
+        if !changed {
+            solved = feasible(narrow(best));
+            break;
+        }
+        if matches!(iteration, 0 | 3 | 15 | 31)
+            && let Some(wall) = active
+            && let Some(v) = polish_wall(wall, input, constraints())
+        {
+            best = v;
+            solved = true;
+            break;
+        }
+    }
+    // Several redundant rows can keep exchanging impulses for the entire
+    // iteration budget. Certify the minimum on one supporting wall at a time.
+    // There are at most 68 cached rows, independent of the input length.
+    if dual && !solved {
+        // A temporarily slack row can still support the optimum once a
+        // redundant impulse is retracted, so include zero-impulse rows too.
+        if let Some(v) = constraints()
+            .filter(|p| p.normal != Vec2::ZERO)
+            .find_map(|wall| polish_wall(wall, input, constraints()))
+        {
+            best = v;
+        }
+    }
+    if !best.is_finite() {
         return Vec2::ZERO;
     }
     // Nearest rounding can put a boundary solution just outside a wall.
     // Prefer a feasible corner of its f32 rounding cell (or 1-ULP ring) when one exists.
     let mut rounded = narrow(best).min(cap).max(-cap).flush_subnormal();
-    let feasible = |v: Vec2| {
-        v.is_finite()
-            && abs_f32(v.x) <= cap.x
-            && abs_f32(v.y) <= cap.y
-            && constraints().all(|(n, o)| n.dot(wide(v)) >= o)
-    };
     if !feasible(rounded) {
         let mut found = false;
         let mut error = f64::INFINITY;
@@ -317,7 +400,7 @@ pub fn solve_planes_2d(planes: &[ConstraintPlane2d], velocity: Vec2, max_velocit
                     }
                 }
             }
-            if !found && feasible(Vec2::ZERO) {
+            if !found {
                 rounded = Vec2::ZERO;
             }
         }
@@ -421,11 +504,7 @@ impl InternalEdgeRemovingCollector2d {
 fn perp(v: Vec2) -> Vec2 {
     Vec2::new(-v.y, v.x)
 }
-pub(crate) fn valid(t: Transform2) -> bool {
-    t.p.is_finite()
-        && t.q.is_finite()
-        && abs_f32(t.q.cos * t.q.cos + t.q.sin * t.q.sin - 1.) < 0.001
-}
+
 fn world(t: Transform2, p: Vec2) -> Vec2 {
     t.p + t.q.rotate(p)
 }
@@ -440,8 +519,8 @@ pub fn collide_shape_2d(
     margin: f32,
     _mode: SimdMode,
 ) -> Manifold2d {
-    if !valid(ta)
-        || !valid(tb)
+    if !valid_tf(ta)
+        || !valid_tf(tb)
         || a.validate().is_err()
         || b.validate().is_err()
         || !margin.is_finite()
@@ -478,32 +557,20 @@ fn segment_intersection(
     tb: Transform2,
 ) -> Manifold2d {
     let x = wide(ta.q.rotate(a.a));
-    let y = wide(tb.p) - wide(ta.p) + wide(tb.q.rotate(b.a));
-    let u = wide(ta.q.rotate(a.b)) - x;
-    let v = wide(tb.q.rotate(b.b)) - wide(tb.q.rotate(b.a));
-    let d = y - x;
-    let det = u.perp_dot(v);
-    let unit = 0.0..=1.0;
-    let t = if det != 0. {
-        if !unit.contains(&(d.perp_dot(u) / det)) {
-            return Manifold2d::default();
-        }
-        d.perp_dot(v) / det
-    } else {
-        if d.perp_dot(u) != 0. {
-            return Manifold2d::default();
-        }
-        let t0 = d.dot(u) / u.length_squared();
-        let t1 = (d + v).dot(u) / u.length_squared();
-        if max_f64(t0, t1) < 0. {
-            return Manifold2d::default();
-        }
-        max_f64(0., min_f64(t0, t1))
-    };
-    if !unit.contains(&t) {
+    let offset = wide(tb.p) - wide(ta.p);
+    let y = wide(tb.q.rotate(b.a));
+    let z = wide(tb.q.rotate(b.b));
+    let pair = crate::distance::closest_points_segments_2d(
+        x,
+        wide(ta.q.rotate(a.b)),
+        offset + y,
+        offset + z,
+    );
+    if pair.a != pair.b {
         return Manifold2d::default();
     }
-    let p = x + u * t;
+    let p = pair.a;
+    let v = z - y;
     let mut m = Manifold2d {
         normal: -perp(narrow(v)).normalize_or_zero(),
         point_count: 1,
@@ -726,8 +793,8 @@ pub fn cast_relative_2d(
         return None;
     }
     let (a, b) = (a.primitive(), b.primitive());
-    if !valid(start)
-        || !valid(target)
+    if !valid_tf(start)
+        || !valid_tf(target)
         || !d.is_finite()
         || !angle.is_finite()
         || !(0.0..=1.).contains(&end)

@@ -61,7 +61,7 @@ impl RayDirection2d {
         origin: Vec2,
         max_t: f32,
     ) -> Option<ShapeRayHit2d> {
-        if !crate::sweep::valid(tf) || shape.validate().is_err() {
+        if !crate::valid_tf(tf) || shape.validate().is_err() {
             return None;
         }
         let mut hit = self.cast_primitive(shape.primitive(), tf, origin, max_t)?;
@@ -134,30 +134,10 @@ impl RayDirection2d {
 
 /// Returns `true` if world `point` lies inside or on the boundary of `shape` at `tf`.
 pub fn point_in_shape_2d(shape: &Shape2d, tf: Transform2, point: Vec2) -> bool {
-    if !point.is_finite() || !crate::sweep::valid(tf) || shape.validate().is_err() {
-        return false;
-    }
-    let p = tf.q.inv_rotate(narrow(wide(point) - wide(tf.p)));
-    if !p.is_finite() {
-        return false;
-    }
-    match *shape.primitive() {
-        Shape2d::Circle(c) => (p - c.center).length_squared() <= c.radius * c.radius,
-        Shape2d::Box(b) => abs_f32(p.x) <= b.half_extents.x && abs_f32(p.y) <= b.half_extents.y,
-        Shape2d::Polygon(poly) => point_in_polygon_local(&poly, p),
-        Shape2d::Capsule(c) => {
-            let ab = c.b - c.a;
-            let len_sq = ab.length_squared();
-            let t = if len_sq > 1.0e-20 {
-                clamp_f32((p - c.a).dot(ab) / len_sq, 0.0, 1.0)
-            } else {
-                0.0
-            };
-            let closest = c.a + ab * t;
-            (p - closest).length_squared() <= c.radius * c.radius
-        }
-        Shape2d::Scaled(_) | Shape2d::Segment(_) | Shape2d::ChainSegment(_) => false,
-    }
+    // Share the placed, wide-precision core with boundary projection. Inverting
+    // the translation in f32 can erase the gap to an off-center shape.
+    crate::try_project_point_2d(shape, tf, point, baryx_foundation::simd::SimdMode::Auto)
+        .is_some_and(|hit| hit.is_inside)
 }
 
 fn point_in_polygon_local(poly: &ConvexPolygon2d, p: Vec2) -> bool {

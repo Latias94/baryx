@@ -1,9 +1,10 @@
 //! Deterministic local arc tessellation and world-space clipping.
 use crate::{
     ShapeParts2d,
+    bounds::{slab, valid_box},
     precision::{narrow, outward, wide},
-    spatial::{slab, valid_box},
-    sweep::{Core, valid},
+    sweep::Core,
+    valid_tf,
 };
 use alloc::vec::Vec;
 use baryx_foundation::math::{Aabb2, DVec2, Rot2, Transform2, Vec2, atan2};
@@ -126,12 +127,12 @@ impl<S: ShapeParts2d> Outline2d for S {
         cfg: TessellationConfig2d,
         out: &mut Vec<[Vec2; 2]>,
     ) {
-        if !valid(t) {
+        if !valid_tf(t) {
             return;
         }
         let count = cfg.arc_segments.clamp(4, 4096);
         let visit = |_: u32, s: &crate::Shape2d, t: Transform2| {
-            if !valid(t)
+            if !valid_tf(t)
                 || s.validate().is_err()
                 || region.is_some_and(|r| !r.intersects(s.compute_aabb(t)))
             {

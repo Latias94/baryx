@@ -4,7 +4,7 @@ use crate::{
     precision::{narrow, wide},
 };
 use alloc::vec::Vec;
-use baryx_foundation::math::{DVec2, Vec2, max_f64, narrow_up_f32, sqrt_f64};
+use baryx_foundation::math::{Aabb2, DVec2, Vec2, max_f64, min_f64, narrow_up_f32, sqrt_f64};
 
 /// Split a convex ring by dot(normal, point) = offset, positive half first.
 /// Boundary vertices belong to both outputs. Invalid inputs yield empty rings.
@@ -258,4 +258,28 @@ pub fn oriented_bounding_box_2d(points: &[Vec2]) -> Option<Obb2d> {
         axis_y,
         half_extents,
     })
+}
+
+pub(crate) fn valid_box(a: Aabb2) -> bool {
+    a.min.is_finite() && a.max.is_finite() && a.intersects(a)
+}
+/// Inclusive parameter interval for a ray in a box, using wide displacements.
+pub(crate) fn slab(a: Aabb2, p: Vec2, d: DVec2, mut hi: f64) -> Option<(f64, f64)> {
+    let mut lo = 0.;
+    for (min, max, o, v) in [(a.min.x, a.max.x, p.x, d.x), (a.min.y, a.max.y, p.y, d.y)] {
+        if v == 0. {
+            if o < min || o > max {
+                return None;
+            }
+            continue;
+        }
+        let x = (min as f64 - o as f64) / v;
+        let y = (max as f64 - o as f64) / v;
+        lo = max_f64(lo, min_f64(x, y));
+        hi = min_f64(hi, max_f64(x, y));
+        if lo > hi {
+            return None;
+        }
+    }
+    Some((lo, hi))
 }

@@ -115,3 +115,39 @@ fn terrain_columns_interpolation_clipping_and_one_sided_contacts() {
     assert!(HeightField2d::try_new([1.], 0.2, V::ZERO).is_err());
     assert!(HeightField2d::try_new([1., f32::NAN], 1., V::ZERO).is_err());
 }
+
+#[test]
+fn terrain_clips_in_both_directions_and_breaks_knot_ties_by_column() {
+    let h = HeightField2d::try_new([0.; 4097], 1., V::ZERO).unwrap();
+    assert_eq!(h.aabb(at(V::ONE)), Aabb2::new(V::ONE, V::new(4097., 1.)));
+    for sign in [-1., 1.] {
+        let dir = V::new(sign, -1.);
+        let ray = Ray2d {
+            origin: V::X * 2048. - dir,
+            dir,
+            max_t: 4096.,
+        };
+        let hit = h.raycast(ID, ray).unwrap();
+        assert_eq!((hit.t, hit.item_index), (1., 2047));
+        assert!(
+            h.raycast(
+                ID,
+                Ray2d {
+                    dir: V::X * sign,
+                    ..ray
+                }
+            )
+            .is_none()
+        );
+    }
+    let hills = HeightField2d::try_new([0., 2., 0., 2., 0.], 1., V::ZERO).unwrap();
+    for (x, dx, index) in [(0., 1., 0), (4., -1., 3)] {
+        let ray = Ray2d {
+            origin: V::new(x, 1.),
+            dir: V::X * dx,
+            max_t: 4.,
+        };
+        let hit = hills.raycast(ID, ray).unwrap();
+        assert_eq!((hit.t, hit.item_index), (0.5, index));
+    }
+}

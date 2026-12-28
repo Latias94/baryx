@@ -1,9 +1,15 @@
 //! Collector policies shared by analytic and indexed ray queries.
-use crate::{ShapeParts2d, ShapeRayHit2d, raycast_shape_2d, sweep::valid};
+use crate::{
+    PointProjection2d, ShapeParts2d, ShapeRayHit2d,
+    precision::{outward, wide},
+    query::RayDirection2d,
+    valid_tf,
+};
 use alloc::vec::Vec;
 use baryx_foundation::{
-    bvh::Ray2d,
+    bvh::{Bvh4Tree2d, CollisionFilter, Ray2d, VisitControl},
     math::{Transform2, Vec2},
+    simd::SimdMode,
 };
 use core::cmp::Ordering;
 
@@ -119,11 +125,19 @@ pub fn raycast_shape_2d_with_collector(
     ray: Ray2d,
     c: &mut impl QueryCollector2d,
 ) {
-    if valid(t) && !c.finished() {
-        s.visit_parts(t, |id, s, t| {
-            if valid(t)
-                && s.validate().is_ok()
-                && let Some(h) = raycast_shape_2d(s, t, ray)
+    if valid_tf(t)
+        && !c.finished()
+        && ray.origin.is_finite()
+        && ray.dir.is_finite()
+        && ray.max_t.is_finite()
+        && ray.max_t >= 0.
+    {
+        let dir = RayDirection2d::new(ray.dir);
+        let end = wide(ray.origin) + wide(ray.dir) * f64::from(ray.max_t);
+        let region = outward(end, end, 0., 0.)
+            .union(baryx_foundation::math::Aabb2::new(ray.origin, ray.origin));
+        s.visit_region(t, region, |id, s, t| {
+            if let Some(h) = dir.cast(s, t, ray.origin, ray.max_t)
                 && h.t <= c.max_t()
             {
                 c.add_hit(QueryHit2d::new(h, id))
@@ -132,4 +146,55 @@ pub fn raycast_shape_2d_with_collector(
         });
     }
     c.finish()
+}
+
+// Keep the analytic test on the original ray. The BVH limit is inclusive so
+// equal rounded hits can still compete by source ordinal.
+pub(crate) fn collect_ray(
+    tree: &Bvh4Tree2d,
+    ray: Ray2d,
+    filter: CollisionFilter,
+    mode: SimdMode,
+    c: &mut impl QueryCollector2d,
+    mut test: impl FnMut(u32) -> Option<QueryHit2d>,
+) {
+    if !c.finished() && ray.max_t.is_finite() {
+        let max_t = baryx_foundation::math::min_f32(ray.max_t, c.max_t());
+        tree.visit_ray(Ray2d { max_t, ..ray }, filter, mode, |leaf, _, limit| {
+            if let Some(h) = test(leaf.leaf_id)
+                && h.t <= limit
+            {
+                c.add_hit(h);
+            }
+            if c.finished() {
+                VisitControl::Stop
+            } else {
+                VisitControl::Clip(c.max_t())
+            }
+        });
+    }
+    c.finish();
+}
+
+pub(crate) fn nearest_projection(
+    tree: &Bvh4Tree2d,
+    p: Vec2,
+    filter: CollisionFilter,
+    mut test: impl FnMut(u32) -> Option<PointProjection2d>,
+) -> Option<(u32, PointProjection2d)> {
+    let mut best: Option<(u32, PointProjection2d)> = None;
+    tree.visit_closest_point(p, f32::INFINITY, filter, |leaf, _, _| {
+        let i = leaf.leaf_id;
+        if let Some(h) = test(i)
+            && best.is_none_or(|(j, b)| (h.distance, i) < (b.distance, j))
+        {
+            best = Some((i, h));
+            // Account for the rounded distance and the BVH's f32 squared norm.
+            let d = h.distance * (1. + 4. * f32::EPSILON);
+            VisitControl::Clip((d * d).next_up())
+        } else {
+            VisitControl::Continue
+        }
+    });
+    best
 }

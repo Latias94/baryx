@@ -153,8 +153,8 @@ pub fn collide_shapes_2d(
     tf_b: Transform2,
     speculative_distance: f32,
 ) -> Manifold2d {
-    if !crate::sweep::valid(tf_a)
-        || !crate::sweep::valid(tf_b)
+    if !crate::valid_tf(tf_a)
+        || !crate::valid_tf(tf_b)
         || !speculative_distance.is_finite()
         || speculative_distance < 0.
         || shape_a.validate().is_err()

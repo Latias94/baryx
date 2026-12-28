@@ -126,5 +126,11 @@ pub use indexed::*;
 mod scene;
 pub use scene::*;
 mod collector;
+use baryx_foundation::math::{Transform2, abs_f32};
 pub use collector::*;
-mod spatial;
+
+fn valid_tf(t: Transform2) -> bool {
+    t.p.is_finite()
+        && t.q.is_finite()
+        && abs_f32(t.q.cos * t.q.cos + t.q.sin * t.q.sin - 1.) < 0.001
+}

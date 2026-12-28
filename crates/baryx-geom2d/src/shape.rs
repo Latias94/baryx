@@ -510,7 +510,7 @@ impl Shape2d {
 
     /// Computes a tight world-space [`Aabb2`] under `tf`.
     pub fn compute_aabb(&self, tf: Transform2) -> Aabb2 {
-        if self.validate().is_err() || !crate::sweep::valid(tf) {
+        if self.validate().is_err() || !crate::valid_tf(tf) {
             return Aabb2::EMPTY;
         }
         crate::distance::query_bounds(self.primitive(), tf)

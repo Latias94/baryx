@@ -16,7 +16,7 @@ pub fn can_scale_be_rotated(rotation: Rot2, scale: Vec2) -> bool {
     let shear = (f64::from(scale.y) - f64::from(scale.x))
         * f64::from(rotation.cos)
         * f64::from(rotation.sin);
-    crate::submerged::valid_tf(Transform2 {
+    crate::valid_tf(Transform2 {
         p: Vec2::ZERO,
         q: rotation,
     }) && shear.abs() < 1e-6
@@ -35,7 +35,7 @@ pub fn make_scale_valid(rotation: Rot2, scale: Vec2) -> Vec2 {
     if can_scale_be_rotated(rotation, clamped) {
         return clamped;
     }
-    let uniform = sign * (((f64::from(mag.x) + f64::from(mag.y)) * 0.5) as f32);
+    let uniform = sign * uniform_radius_scale(mag);
     if can_scale_be_rotated(rotation, uniform) {
         uniform
     } else {
@@ -56,6 +56,10 @@ fn near_equal_scale(a: f32, b: f32) -> bool {
     let d = f64::from(a) - f64::from(b);
     let m = f64::from(baryx_foundation::math::max_f32(a, b));
     d * d <= 1e-8 * m * m
+}
+// A circular skin uses the mean absolute scale within the uniformity tolerance.
+fn uniform_radius_scale(s: Vec2) -> f32 {
+    ((f64::from(s.x) + f64::from(s.y)) * 0.5) as f32
 }
 impl ScaledShape2d {
     /// Validates the input and the final absolute thickness.
@@ -86,19 +90,23 @@ impl ScaledShape2d {
             Ok(ends)
         };
         let shape = match shape {
-            Shape2d::Circle(c) if near_equal_scale(s.x, s.y) => {
-                Shape2d::Circle(Circle2d::try_new_at(mul(c.center), c.radius * s.x)?)
-            }
-            Shape2d::Capsule(c) if near_equal_scale(s.x, s.y) => Shape2d::Capsule(
-                Capsule2d::try_from_segment(mul(c.a), mul(c.b), c.radius * s.x)?,
+            Shape2d::Circle(c) if near_equal_scale(s.x, s.y) => Shape2d::Circle(
+                Circle2d::try_new_at(mul(c.center), c.radius * uniform_radius_scale(s))?,
             ),
+            Shape2d::Capsule(c) if near_equal_scale(s.x, s.y) => {
+                Shape2d::Capsule(Capsule2d::try_from_segment(
+                    mul(c.a),
+                    mul(c.b),
+                    c.radius * uniform_radius_scale(s),
+                )?)
+            }
             Shape2d::Box(b) => Shape2d::Box(Box2d::try_new(mul(b.half_extents).abs())?),
             Shape2d::Polygon(p) if p.radius == 0. || near_equal_scale(s.x, s.y) => {
                 // Keep every source edge, including very shallow corners which
                 // a new hull search might merge after anisotropic scaling.
                 let mut poly = p;
                 let count = p.count as usize;
-                poly.radius *= s.x;
+                poly.radius *= uniform_radius_scale(s);
                 for v in &mut poly.vertices[..count] {
                     *v = mul(*v)
                 }
@@ -195,7 +203,7 @@ impl ScaledShape2d {
     }
     /// World bounds.
     pub fn world_aabb(&self, tf: Transform2) -> Aabb2 {
-        if crate::sweep::valid(tf) {
+        if crate::valid_tf(tf) {
             self.shape.compute_aabb(tf)
         } else {
             Aabb2::EMPTY

@@ -443,3 +443,98 @@ fn translation_enters_chain_from_ghost_region() {
         assert!(cast(-0.4).is_none());
     }
 }
+
+#[test]
+fn plane_projection_retracts_redundant_pushes_and_clips_caps() {
+    let wall = ConstraintPlane2d::fixed;
+    let cap = V::splat(100.);
+    let input = V::new(-3., -1.);
+    assert_eq!(solve_planes_2d(&[wall(V::X * 3.)], input, cap), -V::Y);
+    // The first diagonal pushes y positive. Its entire impulse must retract
+    // once the moving wall alone determines the closest velocity.
+    let moving = ConstraintPlane2d {
+        normal: V::X,
+        offset: 2.,
+    };
+    for n in [3, 64] {
+        let mut planes = [wall(V::ONE); 64];
+        planes[n - 1] = moving;
+        assert_eq!(solve_planes_2d(&planes[..n], input, cap), V::new(2., -1.));
+    }
+    assert_eq!(
+        solve_planes_2d(&[], input, V::new(2., 0.25)),
+        V::new(-2., -0.25)
+    );
+    assert_eq!(
+        solve_planes_2d(&[wall(V::Y - V::X)], V::X * 10., V::new(6., 2.)),
+        V::splat(2.)
+    );
+    assert_eq!(solve_planes_2d(&[moving, wall(-V::X)], input, cap), V::ZERO);
+    assert_eq!(solve_planes_2d(&[moving], input, V::ONE), V::ZERO);
+}
+
+#[test]
+fn plane_projection_handles_acute_obtuse_and_streamed_walls() {
+    let wall = ConstraintPlane2d::fixed;
+    let cap = V::splat(20.);
+    let corner = V::new(2., 3.);
+    for n in [V::new(-3., 1.), V::ONE] {
+        let active = [V::X, n].map(|normal| ConstraintPlane2d {
+            normal,
+            offset: normal.dot(corner),
+        });
+        let input = corner - V::X * 4. - n;
+        assert_eq!(solve_planes_2d(&active, input, cap), corner);
+    }
+    let mut planes = [wall(V::X); 128];
+    planes[127] = ConstraintPlane2d {
+        normal: V::Y,
+        offset: 3.,
+    };
+    assert_eq!(solve_planes_2d(&planes, -V::ONE, cap), V::Y * 3.);
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let bad = V::new(invalid, 0.);
+        assert_eq!(solve_planes_2d(&[], bad, cap), V::ZERO);
+        assert_eq!(solve_planes_2d(&[], V::ONE, bad), V::ZERO);
+        for plane in [
+            wall(bad),
+            ConstraintPlane2d {
+                normal: V::Y,
+                offset: invalid,
+            },
+            ConstraintPlane2d {
+                normal: V::ZERO,
+                offset: 1.,
+            },
+        ] {
+            assert_eq!(solve_planes_2d(&[plane], V::ONE, cap), V::ZERO);
+        }
+    }
+}
+
+#[test]
+fn crowded_plane_corners_recover_known_projections() {
+    // Construct a feasible vertex with input displacement in the negative
+    // normal cone. The KKT conditions give the exact answer without a solver.
+    let mut seed = 4321_u32;
+    let mut random = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        ((seed >> 16) % 21) as f32 - 10.
+    };
+    for _ in 0..2048 {
+        let target = V::new(random(), random());
+        let mut rows = [ConstraintPlane2d::fixed(V::X); 12];
+        for (i, p) in rows.iter_mut().enumerate() {
+            p.normal = V::new(random(), random());
+            p.offset = p.normal.dot(target) - if i < 2 { 0. } else { random().abs() };
+        }
+        let v0 = target - rows[0].normal * random().abs() - rows[1].normal * random().abs();
+        rows.rotate_left(random().abs() as usize);
+        let got = solve_planes_2d(&rows, v0, V::splat(1000.));
+        assert!(
+            (got - target).length() < 0.0001,
+            "{v0:?} -> {got:?}, expected {target:?}"
+        );
+        assert!(rows.iter().all(|p| p.normal.dot(got) >= p.offset));
+    }
+}

@@ -2,7 +2,8 @@
 use crate::{
     FeatureId, MutableCompoundShape2d, PointProjection2d, Shape2d,
     precision::{narrow, outward, wide},
-    sweep::{Core, valid},
+    sweep::Core,
+    valid_tf,
 };
 use baryx_foundation::{
     math::{Aabb2, DVec2, Transform2, Vec2, clamp_f64, flush_subnormal_f32, sqrt_f64},
@@ -25,6 +26,20 @@ pub trait ShapeParts2d {
     ) -> bool {
         self.visit_parts(tf, visit)
     }
+    /// Visits candidates near a world box. Return the current best distance
+    /// from the callback to prune farther parts. Equal distances remain eligible.
+    fn visit_near(
+        &self,
+        tf: Transform2,
+        _bounds: Aabb2,
+        _mode: SimdMode,
+        mut visit: impl FnMut(u32, &Shape2d, Transform2) -> f32,
+    ) {
+        self.visit_parts(tf, |id, s, t| {
+            visit(id, s, t);
+            false
+        });
+    }
     /// Visits parts in slot order until the callback returns true.
     fn visit_parts(
         &self,
@@ -34,7 +49,7 @@ pub trait ShapeParts2d {
 }
 impl ShapeParts2d for Shape2d {
     fn parts_bounds(&self, t: Transform2) -> Option<Aabb2> {
-        (valid(t) && self.validate().is_ok()).then(|| query_bounds(self, t))
+        (valid_tf(t) && self.validate().is_ok()).then(|| query_bounds(self, t))
     }
     fn visit_parts(
         &self,
@@ -46,7 +61,7 @@ impl ShapeParts2d for Shape2d {
 }
 impl ShapeParts2d for MutableCompoundShape2d {
     fn parts_bounds(&self, t: Transform2) -> Option<Aabb2> {
-        if !valid(t) || self.child_count() == 0 {
+        if !valid_tf(t) || self.child_count() == 0 {
             return Some(Aabb2::EMPTY);
         }
         let b = self.root_bounds();
@@ -74,41 +89,54 @@ impl ShapeParts2d for MutableCompoundShape2d {
         region: Aabb2,
         mut visit: impl FnMut(u32, &Shape2d, Transform2) -> bool,
     ) -> bool {
-        let pad = self.pose_padding(t);
-        let region = outward(wide(region.min), wide(region.max), pad, pad);
-        let local = if t == Transform2::IDENTITY {
-            region
-        } else if region.min.is_finite() && region.max.is_finite() {
-            crate::outline::local_box(t, region)
-        } else {
-            self.root_bounds()
-        };
-        self.visit_bounds(local, |i, c| {
-            visit(
-                i,
-                &c.shape,
-                Transform2 {
-                    p: t.transform_point(c.local_transform.p),
-                    q: t.q * c.local_transform.q,
-                },
-            )
+        let local = self.local_region(t, region, self.pose_padding(t));
+        self.visit_bounds(local, None, SimdMode::Auto, |i, c, _| {
+            visit(i, &c.shape, c.placed(t))
         })
+    }
+    fn visit_near(
+        &self,
+        t: Transform2,
+        bounds: Aabb2,
+        mode: SimdMode,
+        mut visit: impl FnMut(u32, &Shape2d, Transform2) -> f32,
+    ) {
+        let pad = self.pose_padding(t);
+        let near = t.q.inv_rotate(bounds.center() - t.p);
+        let mut limit = f32::INFINITY;
+        self.visit_bounds(self.root_bounds(), Some(near), mode, |i, c, region| {
+            let d = visit(i, &c.shape, c.placed(t));
+            if d < limit {
+                limit = d;
+                let radius = f64::from(d.next_up());
+                *region = self.local_region(
+                    t,
+                    outward(wide(bounds.min), wide(bounds.max), radius, radius),
+                    pad,
+                );
+            }
+            false
+        });
     }
     fn visit_parts(
         &self,
         t: Transform2,
         mut f: impl FnMut(u32, &Shape2d, Transform2) -> bool,
     ) -> bool {
-        self.children().any(|(id, c)| {
-            f(
-                id.index,
-                &c.shape,
-                Transform2 {
-                    p: t.transform_point(c.local_transform.p),
-                    q: t.q * c.local_transform.q,
-                },
-            )
-        })
+        self.children()
+            .any(|(id, c)| f(id.index, &c.shape, c.placed(t)))
+    }
+}
+impl MutableCompoundShape2d {
+    fn local_region(&self, t: Transform2, region: Aabb2, pad: f64) -> Aabb2 {
+        let region = outward(wide(region.min), wide(region.max), pad, pad);
+        if !region.min.is_finite() || !region.max.is_finite() {
+            self.root_bounds()
+        } else if t == Transform2::IDENTITY {
+            region
+        } else {
+            crate::outline::local_box(t, region)
+        }
     }
 }
 impl PointProjection2d {
@@ -125,13 +153,13 @@ pub trait ProjectPoint2d {
     fn project_at(&self, t: Transform2, p: Vec2, mode: SimdMode) -> Option<PointProjection2d>;
 }
 impl<S: ShapeParts2d> ProjectPoint2d for S {
-    fn project_at(&self, t: Transform2, p: Vec2, _: SimdMode) -> Option<PointProjection2d> {
-        if !valid(t) || !p.is_finite() {
+    fn project_at(&self, t: Transform2, p: Vec2, mode: SimdMode) -> Option<PointProjection2d> {
+        if !valid_tf(t) || !p.is_finite() {
             return None;
         }
         let mut best: Option<PointProjection2d> = None;
-        self.visit_parts(t, |id, s, tf| {
-            if valid(tf) && s.validate().is_ok() {
+        self.visit_near(t, Aabb2::new(p, p), mode, |id, s, tf| {
+            if valid_tf(tf) && s.validate().is_ok() {
                 let origin = wide(tf.p);
                 let c = PlacedCore::new(s, tf, origin);
                 if let Some(h) = project_relative(
@@ -141,12 +169,12 @@ impl<S: ShapeParts2d> ProjectPoint2d for S {
                     id,
                     origin,
                     wide(tf.q.rotate(Vec2::Y)),
-                ) && best.is_none_or(|b| h.distance < b.distance)
+                ) && best.is_none_or(|b| (h.distance, id) < (b.distance, b.subshape_id))
                 {
                     best = Some(h)
                 }
             }
-            false
+            best.map_or(f32::INFINITY, |h| h.distance)
         });
         best
     }
@@ -158,7 +186,7 @@ pub fn try_project_point_2d(
     p: Vec2,
     mode: SimdMode,
 ) -> Option<PointProjection2d> {
-    if !valid(t) || !p.is_finite() {
+    if !valid_tf(t) || !p.is_finite() {
         return None;
     }
     s.project_at(t, p, mode)
@@ -257,14 +285,15 @@ fn project_relative<V: Copy + Into<DVec2>>(
         (p - q) * (1. / d)
     };
     let signed = if interior { -d - r } else { d - r };
+    let inside = interior || (r > 0. && signed <= 0.);
     let point = narrow(origin + q + n * r);
     let distance = flush_subnormal_f32(signed.abs() as f32);
     (point.is_finite() && distance.is_finite()).then_some(PointProjection2d {
         point,
         normal: narrow(n),
         distance,
-        inside: interior || (r > 0. && signed <= 0.),
-        is_inside: signed < 0.,
+        inside,
+        is_inside: inside,
         feature_id: feature,
         subshape_id: id,
         subshape: id,
@@ -285,9 +314,9 @@ pub struct SegmentDistance2d {
     /// Squared separation.
     pub distance_sq: f32,
 }
-struct Pair {
-    a: DVec2,
-    b: DVec2,
+pub(crate) struct Pair {
+    pub(crate) a: DVec2,
+    pub(crate) b: DVec2,
     s: f64,
     t: f64,
 }
@@ -296,7 +325,7 @@ impl Pair {
         (self.a - self.b).length_squared()
     }
 }
-fn segments(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> Pair {
+pub(crate) fn closest_points_segments_2d(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> Pair {
     let u = b - a;
     let v = d - c;
     let w = c - a;
@@ -370,7 +399,7 @@ pub fn segment_distance_2d(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2) -> SegmentDis
             distance_sq: f32::INFINITY,
         };
     }
-    let h = segments(wide(a0), wide(a1), wide(b0), wide(b1));
+    let h = closest_points_segments_2d(wide(a0), wide(a1), wide(b0), wide(b1));
     SegmentDistance2d {
         point_a: narrow(h.a),
         point_b: narrow(h.b),
@@ -462,7 +491,7 @@ fn pair(a: &PlacedCore, b: &PlacedCore, origin: DVec2, boolean: bool) -> Option<
     let mut sq = f64::INFINITY;
     for (x, y) in edges(av) {
         for (z, w) in edges(bv) {
-            let h = segments(x, y, z, w);
+            let h = closest_points_segments_2d(x, y, z, w);
             let d = h.sq();
             if d <= r * r {
                 return common(if r == 0. || boolean {
@@ -538,7 +567,7 @@ fn search(
     tb: Transform2,
     boolean: bool,
 ) -> Option<ClosestPoints2d> {
-    if !valid(ta) || !valid(tb) {
+    if !valid_tf(ta) || !valid_tf(tb) {
         return None;
     }
     let root = b.parts_bounds(tb);
@@ -547,47 +576,47 @@ fn search(
     {
         return None;
     }
-    let mut best: Option<ClosestPoints2d> = None;
-    let mut visit_a = |_: u32, a: &Shape2d, ta: Transform2| {
-        if !valid(ta) || a.validate().is_err() {
-            return false;
-        }
-        let origin = wide(ta.p);
-        let ca = PlacedCore::new(a, ta, origin);
-        let limit = if boolean {
-            Some(0.)
-        } else {
-            best.map(|h| h.distance)
-        };
-        let mut visit_b = |_: u32, b: &Shape2d, tb: Transform2| {
-            if !valid(tb) || b.validate().is_err() {
-                return false;
+    let mut best: Option<(ClosestPoints2d, u32, u32)> = None;
+    let mut visit_a = |ia: u32, a: &Shape2d, ta: Transform2| {
+        if valid_tf(ta) && a.validate().is_ok() {
+            let origin = wide(ta.p);
+            let ca = PlacedCore::new(a, ta, origin);
+            let bounds = ca.bounds(origin);
+            let limit = if boolean {
+                Some(0.)
+            } else {
+                best.map(|(h, _, _)| h.distance)
+            };
+            let mut visit_b = |ib: u32, b: &Shape2d, tb: Transform2| {
+                if valid_tf(tb)
+                    && b.validate().is_ok()
+                    && let Some(h) = pair(&ca, &PlacedCore::new(b, tb, origin), origin, boolean)
+                    && best.is_none_or(|(v, i, j)| (h.distance, ia, ib) < (v.distance, i, j))
+                {
+                    best = Some((h, ia, ib));
+                }
+                best.map_or(f32::INFINITY, |(h, _, _)| h.distance)
+            };
+            if let Some(d) = limit {
+                if let Some(region) = candidate_region(bounds, root, d) {
+                    b.visit_region(tb, region, |i, s, t| visit_b(i, s, t) == 0. && boolean);
+                }
+            } else {
+                b.visit_near(tb, bounds, SimdMode::Auto, visit_b);
             }
-            let cb = PlacedCore::new(b, tb, origin);
-            if let Some(h) = pair(&ca, &cb, origin, boolean)
-                && best.is_none_or(|v| h.distance < v.distance)
-            {
-                best = Some(h);
-                return h.distance == 0.;
-            }
-            false
-        };
-        if let Some(limit) = limit {
-            candidate_region(ca.bounds(origin), root, limit)
-                .is_some_and(|region| b.visit_region(tb, region, visit_b))
-        } else {
-            // Seed the bound from the first valid row in stable slot order.
-            b.visit_parts(tb, &mut visit_b)
         }
+        best.map_or(f32::INFINITY, |(h, _, _)| h.distance)
     };
-    if let Some(r) = root
-        && boolean
-    {
-        a.visit_region(ta, r, visit_a);
-    } else {
-        a.visit_parts(ta, &mut visit_a);
+    match root {
+        Some(r) if boolean => {
+            a.visit_region(ta, r, |i, s, t| visit_a(i, s, t) == 0.);
+        }
+        Some(r) => a.visit_near(ta, r, SimdMode::Auto, visit_a),
+        None => {
+            a.visit_parts(ta, |i, s, t| visit_a(i, s, t) == 0.);
+        }
     }
-    best
+    best.map(|(h, _, _)| h)
 }
 /// Closest witnesses, treating chains as geometric edges independent of contact sidedness.
 pub fn closest_points_2d(

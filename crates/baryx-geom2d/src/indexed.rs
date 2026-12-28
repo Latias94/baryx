@@ -2,15 +2,16 @@
 use crate::{
     ClosestHitCollector2d, FeatureId, Outline2d, PointProjection2d, ProjectPoint2d,
     QueryCollector2d, QueryHit2d, ShapeRayHit2d, TessellationConfig2d,
+    bounds::{slab, valid_box},
+    collector::{collect_ray, nearest_projection},
     distance::project_core,
     outline::{emit, local_box},
     precision::{narrow, wide},
-    spatial::{Index, slab, valid_box},
-    sweep::valid,
+    valid_tf,
 };
 use alloc::{collections::BTreeMap, vec::Vec};
 use baryx_foundation::{
-    bvh::{Bvh4Leaf2d, CollisionFilter, Ray2d},
+    bvh::{Bvh4Leaf2d, Bvh4Tree2d, CollisionFilter, Ray2d},
     error::PhysicsError,
     math::{Aabb2, Transform2, Vec2},
     simd::SimdMode,
@@ -48,7 +49,7 @@ pub(crate) fn ray_edge(ray: Ray2d, a: Vec2, b: Vec2) -> Option<ShapeRayHit2d> {
 struct Indexed<const N: usize, V> {
     vertices: V,
     faces: Vec<[u32; N]>,
-    index: Index,
+    index: Bvh4Tree2d,
 }
 impl<const N: usize, V: AsRef<[Vec2]>> Indexed<N, V> {
     fn build(storage: V, faces: Vec<[u32; N]>) -> Result<Self, PhysicsError> {
@@ -78,7 +79,7 @@ impl<const N: usize, V: AsRef<[Vec2]>> Indexed<N, V> {
         Ok(Self {
             vertices: storage,
             faces,
-            index: Index::build(leaves)?,
+            index: Bvh4Tree2d::try_build_sah(leaves)?,
         })
     }
     fn points(&self, id: u32) -> [Vec2; N] {
@@ -145,7 +146,6 @@ macro_rules! indexed_api {
                 if valid_box(r) {
                     self.data
                         .index
-                        .tree
                         .query_aabb_with(r, CollisionFilter::ALL, mode, |id| {
                             let v = self.data.points(id);
                             let edge_hit = |a, b| slab(r, a, wide(b) - wide(a), 1.).is_some();
@@ -179,7 +179,7 @@ macro_rules! indexed_api {
                 mode: SimdMode,
                 c: &mut impl QueryCollector2d,
             ) {
-                self.data.index.ray(r, CollisionFilter::ALL, mode, c, |id| {
+                collect_ray(&self.data.index, r, CollisionFilter::ALL, mode, c, |id| {
                     self.cast(id, r).map(|h| QueryHit2d::new(h, id))
                 })
             }
@@ -196,7 +196,7 @@ macro_rules! indexed_api {
         }
         impl<V: AsRef<[Vec2]>> ProjectPoint2d for $name<V> {
             fn project_at(&self, t: Transform2, p: Vec2, m: SimdMode) -> Option<PointProjection2d> {
-                if !valid(t) {
+                if !valid_tf(t) {
                     return None;
                 }
                 self.project_point(t.q.inv_rotate(p - t.p), m)?
@@ -211,12 +211,12 @@ macro_rules! indexed_api {
                 _: TessellationConfig2d,
                 out: &mut Vec<[Vec2; 2]>,
             ) {
-                if !valid(t) {
+                if !valid_tf(t) {
                     return;
                 }
                 let mut visit = |i| self.for_edges(i, |_, _, a, b| emit(t, r, a, b, out));
                 if let Some(b) = r {
-                    self.data.index.tree.query_aabb_with(
+                    self.data.index.query_aabb_with(
                         local_box(t, b),
                         CollisionFilter::ALL,
                         SimdMode::Auto,
@@ -246,13 +246,11 @@ impl<V: AsRef<[Vec2]>> PolylineBvh2d<V> {
         ray_edge(r, a, b)
     }
     /// Closest point on the segment soup, preserving original segment ordinal.
-    pub fn project_point(&self, p: Vec2, m: SimdMode) -> Option<PointProjection2d> {
-        self.data
-            .index
-            .nearest(p, CollisionFilter::ALL, m, |i| {
-                project_core(&self.data.points(i), 0., p, i)
-            })
-            .map(|(_, h)| h)
+    pub fn project_point(&self, p: Vec2, _: SimdMode) -> Option<PointProjection2d> {
+        nearest_projection(&self.data.index, p, CollisionFilter::ALL, |i| {
+            project_core(&self.data.points(i), 0., p, i)
+        })
+        .map(|(_, h)| h)
     }
 }
 impl<V: AsRef<[Vec2]>> TriangleMesh2d<V> {
@@ -308,7 +306,6 @@ impl<V: AsRef<[Vec2]>> TriangleMesh2d<V> {
         let mut inside = false;
         self.data
             .index
-            .tree
             .query_aabb_with(Aabb2::new(p, p), CollisionFilter::ALL, m, |i| {
                 inside = inside || triangle(self.data.points(i), p)
             });
@@ -317,31 +314,29 @@ impl<V: AsRef<[Vec2]>> TriangleMesh2d<V> {
     /// Project to the closest exposed edge, including from inside a filled triangle.
     pub fn project_point(&self, p: Vec2, m: SimdMode) -> Option<PointProjection2d> {
         let inside = self.contains_point_with_mode(p, m);
-        self.data
-            .index
-            .nearest(p, CollisionFilter::ALL, m, |i| {
-                let mut best: Option<PointProjection2d> = None;
-                self.for_edges(i, |k, [start, end], a, b| {
-                    if let Some(mut h) = project_core(&[a, b], 0., p, i)
-                        && best.is_none_or(|b| h.distance < b.distance)
-                    {
-                        h.feature_id = if h.feature_id == FeatureId::new(0, 0, false) {
-                            FeatureId::new(start as u8, 0, false)
-                        } else if h.feature_id == FeatureId::new(1, 0, false) {
-                            FeatureId::new(end as u8, 0, false)
-                        } else {
-                            FeatureId::new(k as u8, 1, false)
-                        };
-                        h.inside = inside;
-                        h.is_inside = inside && h.distance > 0.;
-                        if inside {
-                            h.normal = (-h.normal).flush_subnormal()
-                        }
-                        best = Some(h)
+        nearest_projection(&self.data.index, p, CollisionFilter::ALL, |i| {
+            let mut best: Option<PointProjection2d> = None;
+            self.for_edges(i, |k, [start, end], a, b| {
+                if let Some(mut h) = project_core(&[a, b], 0., p, i)
+                    && best.is_none_or(|b| h.distance < b.distance)
+                {
+                    h.feature_id = if h.feature_id == FeatureId::new(0, 0, false) {
+                        FeatureId::new(start as u8, 0, false)
+                    } else if h.feature_id == FeatureId::new(1, 0, false) {
+                        FeatureId::new(end as u8, 0, false)
+                    } else {
+                        FeatureId::new(k as u8, 1, false)
+                    };
+                    h.inside = inside;
+                    h.is_inside = inside;
+                    if inside {
+                        h.normal = (-h.normal).flush_subnormal()
                     }
-                });
-                best
-            })
-            .map(|(_, h)| h)
+                    best = Some(h)
+                }
+            });
+            best
+        })
+        .map(|(_, h)| h)
     }
 }

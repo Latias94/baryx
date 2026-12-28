@@ -1,13 +1,14 @@
 //! One-sided regularly sampled terrain and welded tile loops.
 use crate::{
     ChainSegment2d, Manifold2d, Outline2d, PointProjection2d, ProjectPoint2d, QueryHit2d, Shape2d,
-    TessellationConfig2d, build_chain_segments_2d, collide_shape_2d,
+    TessellationConfig2d,
+    bounds::{slab, valid_box},
+    build_chain_segments_2d, collide_shape_2d,
     distance::project_core,
     indexed::ray_edge,
     outline::{emit, local_bounds, local_box},
     precision::wide,
-    spatial::valid_box,
-    sweep::valid,
+    valid_tf,
 };
 use alloc::{collections::BTreeSet, vec::Vec};
 use baryx_foundation::{
@@ -199,6 +200,7 @@ pub struct HeightField2d {
     heights: Vec<f32>,
     step_x: f32,
     offset: Vec2,
+    local_bounds: Aabb2,
 }
 impl HeightField2d {
     /// Validate samples, spacing and the representability of each column.
@@ -207,12 +209,13 @@ impl HeightField2d {
         step_x: f32,
         offset: Vec2,
     ) -> Result<Self, PhysicsError> {
-        let h = Self {
+        let mut h = Self {
             heights: heights.into(),
             step_x,
             offset,
+            local_bounds: Aabb2::EMPTY,
         };
-        h.validate()?;
+        h.local_bounds = h.checked_bounds()?;
         Ok(h)
     }
     /// Untranslated sample heights.
@@ -235,30 +238,41 @@ impl HeightField2d {
     }
     /// Check sample count and all generated chain edges.
     pub fn validate(&self) -> Result<(), PhysicsError> {
+        self.checked_bounds().map(|_| ())
+    }
+    fn checked_bounds(&self) -> Result<Aabb2, PhysicsError> {
         if !self.offset.is_finite() || !self.step_x.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
         if self.step_x <= 0. || self.heights.len() < 2 || self.heights.len() > u32::MAX as usize {
             return Err(PhysicsError::InvalidParameter);
         }
+        let mut a = self.vertex(0);
+        let mut bounds = Aabb2::new(a, a);
         for i in 0..self.last() {
-            let a = self.vertex(i);
             let b = self.vertex(i + 1);
             crate::Segment2d::try_new(a, b)?;
             if a.x >= b.x {
                 return Err(PhysicsError::DegenerateShape);
             }
+            bounds = bounds.union(Aabb2::new(b, b));
+            a = b;
         }
-        Ok(())
+        Ok(bounds)
     }
-    /// Tight world bounds, empty for an invalid transform.
+    /// World bounds of the cached local box. Tight for axis-aligned poses,
+    /// conservative under rotation and empty for an invalid transform.
     pub fn aabb(&self, t: Transform2) -> Aabb2 {
-        if !valid(t) {
+        if !valid_tf(t) {
             return Aabb2::EMPTY;
         }
+        let Aabb2 { min, max } = self.local_bounds;
+        if t == Transform2::IDENTITY {
+            return self.local_bounds;
+        }
         let mut b = Aabb2::EMPTY;
-        for i in 0..=self.last() {
-            let v = t.transform_point(self.vertex(i));
+        for corner in [min, max, Vec2::new(min.x, max.y), Vec2::new(max.x, min.y)] {
+            let v = t.transform_point(corner);
             if !v.is_finite() {
                 return Aabb2::EMPTY;
             }
@@ -297,7 +311,7 @@ impl HeightField2d {
     }
     /// First front-facing hit, with original column index.
     pub fn raycast(&self, t: Transform2, r: Ray2d) -> Option<QueryHit2d> {
-        if !valid(t)
+        if !valid_tf(t)
             || !r.origin.is_finite()
             || !r.dir.is_finite()
             || !r.max_t.is_finite()
@@ -305,17 +319,33 @@ impl HeightField2d {
         {
             return None;
         }
-        let start = wide(r.origin);
-        let end = start + wide(r.dir) * f64::from(r.max_t);
+        let dir = wide(r.dir);
+        let (lo, hi) = slab(self.aabb(t), r.origin, dir, r.max_t.into())?;
+        let at = |time| wide(r.origin) + dir * time;
+        // Step through the rounded column coordinates in ray order. Restrict
+        // the interval again on each improvement, retaining both sides of knots.
+        let span = |end| self.columns(local_bounds(t, [at(lo), at(end)]));
+        let mut columns = span(hi);
+        let forward = dir.x * f64::from(t.q.cos) + dir.y * f64::from(t.q.sin) >= 0.;
         let mut best: Option<QueryHit2d> = None;
-        for i in self.columns(local_bounds(t, [start, end])) {
+        while let Some(i) = if forward {
+            columns.next()
+        } else {
+            columns.next_back()
+        } {
             let a = t.transform_point(self.vertex(i));
             let b = t.transform_point(self.vertex(i + 1));
-            if (wide(b) - wide(a)).perp_dot(wide(r.dir)) < 0.
+            if (wide(b) - wide(a)).perp_dot(dir) < 0.
                 && let Some(h) = ray_edge(r, a, b)
-                && best.is_none_or(|v| h.t < v.t)
+                && best.is_none_or(|v| (h.t, i as u32) < (v.t, v.item_index))
             {
-                best = Some(QueryHit2d::new(h, i as u32))
+                let clipped = span(baryx_foundation::math::min_f64(
+                    f64::from(h.t.next_up()),
+                    hi,
+                ));
+                columns.start = columns.start.max(clipped.start);
+                columns.end = columns.end.min(clipped.end);
+                best = Some(QueryHit2d::new(h, i as u32));
             }
         }
         best
@@ -331,7 +361,7 @@ impl HeightField2d {
 }
 impl ProjectPoint2d for HeightField2d {
     fn project_at(&self, t: Transform2, p: Vec2, _: SimdMode) -> Option<PointProjection2d> {
-        if !valid(t) || !p.is_finite() {
+        if !valid_tf(t) || !p.is_finite() {
             return None;
         }
         let p = t.q.inv_rotate(p - t.p);
@@ -373,7 +403,7 @@ impl Outline2d for HeightField2d {
         _: TessellationConfig2d,
         out: &mut Vec<[Vec2; 2]>,
     ) {
-        if !valid(t) {
+        if !valid_tf(t) {
             return;
         }
         for i in r.map_or(0..self.last(), |b| self.columns(local_box(t, b))) {
@@ -393,7 +423,12 @@ pub fn collide_shape_heightfield_2d(
     out: &mut Vec<(u32, Manifold2d)>,
 ) {
     out.clear();
-    if !valid(t) || !valid(terrain) || s.validate().is_err() || !margin.is_finite() || margin < 0. {
+    if !valid_tf(t)
+        || !valid_tf(terrain)
+        || s.validate().is_err()
+        || !margin.is_finite()
+        || margin < 0.
+    {
         return;
     }
     let b = s.compute_aabb(t);

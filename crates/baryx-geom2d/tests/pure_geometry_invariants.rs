@@ -207,6 +207,7 @@ fn projection_cancels_the_local_center_before_narrowing() {
     for m in MODES {
         let h = project_point_2d(&circle, at(-center), V::X * 0.0055, m);
         assert!(!h.inside && !h.is_inside);
+        assert!(!point_in_shape_2d(&circle, at(-center), V::X * 0.0055));
         assert!((h.signed_distance() - 0.0005).abs() < 1e-9);
         assert_eq!(h.point, V::X * 0.005);
         assert_eq!(h.normal, V::X);
@@ -304,7 +305,8 @@ fn scale_contracts_use_analytic_distances_areas_and_supports() {
             close(h.point, V::Y * s);
             assert_eq!(h.normal, V::Y);
             let h = project_point_2d(&a, ID, V::Y * s, m);
-            assert!(h.inside && !h.is_inside);
+            assert!(h.inside && h.is_inside);
+            assert!(point_in_shape_2d(&a, ID, V::Y * s));
             assert_eq!(h.signed_distance().to_bits(), 0);
         }
         let t = at(V::new(5., 5.) * s);
@@ -492,4 +494,119 @@ fn glam_roundtrip_and_zero_copy_vertex_ingestion() {
             .vertices(),
         line.vertices()
     );
+}
+
+#[test]
+fn compound_edits_preserve_slot_ties_and_prune_distant_children() {
+    let mut shape = MutableCompoundShape2d::new();
+    let first = shape.add_child(disk(0.5), at(V::X * 2.), 1.).unwrap();
+    for i in 1..257 {
+        shape
+            .add_child(disk(0.5), at(V::Y * (i as f32 + 3.)), 1.)
+            .unwrap();
+    }
+    let last = shape.add_child(disk(0.5), at(-V::X * 2.), 1.).unwrap();
+    let snapshot = shape.clone();
+    shape.remove_child(first).unwrap();
+    assert_eq!(
+        project_point_2d(&shape, ID, V::ZERO, M::Auto).subshape_id,
+        last.index
+    );
+    let replacement = shape.add_child(disk(0.5), at(V::X * 50.), 1.).unwrap();
+    assert_eq!(replacement.index, first.index);
+    assert_ne!(replacement.generation, first.generation);
+    shape
+        .replace_child_transform(replacement, at(V::X * 2.))
+        .unwrap();
+    for compound in [&snapshot, &shape] {
+        for mode in MODES {
+            let mut count = 0;
+            compound.visit_near(ID, Aabb2::new(V::ZERO, V::ZERO), mode, |_, _, _| {
+                count += 1;
+                1.5
+            });
+            assert!(count <= 4);
+            let hit = project_point_2d(compound, ID, V::ZERO, mode);
+            assert_eq!((hit.distance, hit.subshape_id), (1.5, first.index));
+        }
+        let ray = Ray2d {
+            origin: -V::X * 4.,
+            dir: V::X,
+            max_t: 8.,
+        };
+        let mut hits = Vec::with_capacity(2);
+        raycast_shape_2d_with_collector(compound, ID, ray, &mut AllHitsCollector2d::new(&mut hits));
+        assert_eq!(hits.len(), 2);
+        assert_eq!(
+            (hits[0].item_index, hits[1].item_index),
+            (last.index, first.index)
+        );
+    }
+}
+
+#[test]
+fn solid_boundaries_are_inside_and_open_edges_are_not() {
+    let edge = Shape2d::Segment(Segment2d::try_new(-V::X, V::X).unwrap());
+    let mesh = TriangleMesh2d::try_new(&[V::ZERO, V::X, V::Y], &[[0, 1, 2]]).unwrap();
+    for m in MODES {
+        for (s, inside) in [
+            (disk(1.), true),
+            (rect(1., 1.), true),
+            (edge.clone(), false),
+        ] {
+            let h = project_point_2d(&s, ID, V::X, m);
+            assert_eq!((h.inside, h.is_inside), (inside, inside));
+            assert_eq!(point_in_shape_2d(&s, ID, V::X), inside);
+            assert_eq!(h.signed_distance().to_bits(), 0);
+        }
+        let h = mesh.project_point(V::X, m).unwrap();
+        assert!(h.inside && h.is_inside);
+        assert_eq!(h.signed_distance().to_bits(), 0);
+    }
+}
+
+#[test]
+fn circular_skins_use_the_mean_absolute_scale_on_either_axis() {
+    let polygon =
+        Shape2d::Polygon(ConvexPolygon2d::try_from_points(&tile(0., 0., 2.), 0.5).unwrap());
+    let capsule = Shape2d::Capsule(Capsule2d::try_vertical(1., 0.5).unwrap());
+    for shape in [disk(0.5), polygon, capsule] {
+        assert!(ScaledShape2d::try_new(shape.clone(), V::new(1., 1.01)).is_err());
+        for scale in [V::new(1., -1.00008), V::new(-1.00008, 1.)] {
+            let scaled = ScaledShape2d::try_new(shape.clone(), scale).unwrap();
+            let r = match scaled.shape() {
+                Shape2d::Circle(c) => c.radius,
+                Shape2d::Capsule(c) => c.radius,
+                Shape2d::Polygon(p) => p.radius,
+                _ => unreachable!(),
+            };
+            assert_eq!(r, 0.5 * 1.00004);
+        }
+    }
+}
+
+#[test]
+fn transform_tolerance_matches_across_geometry_entry_points() {
+    let s = disk(0.5);
+    for (cos, valid) in [(1.0004, true), (1.0006, false), (f32::NAN, false)] {
+        let t = T {
+            q: Rot2 { cos, sin: 0. },
+            ..ID
+        };
+        assert_eq!(
+            try_project_point_2d(&s, t, V::ZERO, M::Auto).is_some(),
+            valid
+        );
+        assert_eq!(can_scale_be_rotated(t.q, V::ONE), valid);
+        assert_eq!(
+            MutableCompoundShape2d::new()
+                .add_child(s.clone(), t, 1.)
+                .is_ok(),
+            valid
+        );
+        assert_eq!(
+            StaticScene2d::try_new(vec![item(s.clone(), t, 1)]).is_ok(),
+            valid
+        );
+    }
 }

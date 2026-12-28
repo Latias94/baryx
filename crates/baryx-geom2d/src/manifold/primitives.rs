@@ -1,6 +1,6 @@
 //! Circle, capsule, and segment narrowphase manifold builders and segment distance helpers.
 
-use baryx_foundation::math::{Transform2, Vec2, clamp_f32, clamp_f64, max_f32, min_f32, sqrt_f32};
+use baryx_foundation::math::{Transform2, Vec2, clamp_f32, max_f32, min_f32, sqrt_f32};
 
 use crate::shape::{Capsule2d, Circle2d, Segment2d};
 
@@ -52,112 +52,14 @@ fn closest_point_on_segment(a: Vec2, b: Vec2, p: Vec2) -> (Vec2, f32) {
     (a + ab * t, t)
 }
 
-#[inline]
-fn closest_point_on_segment_f64(
-    ax: f64,
-    ay: f64,
-    dx: f64,
-    dy: f64,
-    len_sq: f64,
-    px: f64,
-    py: f64,
-) -> (f64, f64, f64) {
-    if len_sq <= 1.0e-20 {
-        return (ax, ay, 0.0);
-    }
-    let t = clamp_f64(((px - ax) * dx + (py - ay) * dy) / len_sq, 0.0, 1.0);
-    (ax + dx * t, ay + dy * t, t)
-}
-
-/// Exact cancellation-free closest points `(pa, pb)` and segment parameters `(s, t)` in `[0, 1]`
-/// between two 2D segments `[a0, a1]` and `[b0, b1]`.
-///
-/// Tests exact `f64` non-zero cross-product intersection before falling back to endpoint
-/// candidates so arbitrarily shallow crossing segments are never dismissed as parallel.
 pub(super) fn closest_points_segments_2d_params(
     a0: Vec2,
     a1: Vec2,
     b0: Vec2,
     b1: Vec2,
 ) -> (Vec2, Vec2, f32, f32) {
-    let (a0x, a0y) = (f64::from(a0.x), f64::from(a0.y));
-    let (a1x, a1y) = (f64::from(a1.x), f64::from(a1.y));
-    let (b0x, b0y) = (f64::from(b0.x), f64::from(b0.y));
-    let (b1x, b1y) = (f64::from(b1.x), f64::from(b1.y));
-    let (d1x, d1y) = (a1x - a0x, a1y - a0y);
-    let (d2x, d2y) = (b1x - b0x, b1y - b0y);
-    let a = d1x * d1x + d1y * d1y;
-    let e = d2x * d2x + d2y * d2y;
-
-    if a <= 1.0e-20 && e <= 1.0e-20 {
-        return (a0, b0, 0.0, 0.0);
-    }
-    if a <= 1.0e-20 {
-        let (pbx, pby, t) = closest_point_on_segment_f64(b0x, b0y, d2x, d2y, e, a0x, a0y);
-        return (a0, Vec2::new(pbx as f32, pby as f32), 0.0, t as f32);
-    }
-    if e <= 1.0e-20 {
-        let (pax, pay, s) = closest_point_on_segment_f64(a0x, a0y, d1x, d1y, a, b0x, b0y);
-        return (Vec2::new(pax as f32, pay as f32), b0, s as f32, 0.0);
-    }
-
-    // Exact f64 cross-product intersection test (mirrors 3D `closest_segments`):
-    // any non-zero cross product with interior `(s, t) in [0, 1]^2` is a true crossing.
-    let cross = d1x * d2y - d1y * d2x;
-    if cross != 0.0 {
-        let rx = b0x - a0x;
-        let ry = b0y - a0y;
-        let s = (rx * d2y - ry * d2x) / cross;
-        let t = (rx * d1y - ry * d1x) / cross;
-        if (0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&t) {
-            let p = Vec2::new((a0x + d1x * s) as f32, (a0y + d1y * s) as f32);
-            return (p, p, s as f32, t as f32);
-        }
-    }
-
-    // Non-intersecting or parallel 2D segments attain minimum distance at one of the 4 endpoints.
-    let (pb0x, pb0y, tb0) = closest_point_on_segment_f64(b0x, b0y, d2x, d2y, e, a0x, a0y);
-    let mut best_pa = (a0x, a0y);
-    let mut best_pb = (pb0x, pb0y);
-    let mut best_s = 0.0f64;
-    let mut best_t = tb0;
-    let mut best_dsq = (pb0x - a0x) * (pb0x - a0x) + (pb0y - a0y) * (pb0y - a0y);
-
-    let (pb1x, pb1y, tb1) = closest_point_on_segment_f64(b0x, b0y, d2x, d2y, e, a1x, a1y);
-    let d1_sq = (pb1x - a1x) * (pb1x - a1x) + (pb1y - a1y) * (pb1y - a1y);
-    if d1_sq < best_dsq {
-        best_dsq = d1_sq;
-        best_pa = (a1x, a1y);
-        best_pb = (pb1x, pb1y);
-        best_s = 1.0;
-        best_t = tb1;
-    }
-
-    let (pa0x, pa0y, sa0) = closest_point_on_segment_f64(a0x, a0y, d1x, d1y, a, b0x, b0y);
-    let d2_sq = (b0x - pa0x) * (b0x - pa0x) + (b0y - pa0y) * (b0y - pa0y);
-    if d2_sq < best_dsq {
-        best_dsq = d2_sq;
-        best_pa = (pa0x, pa0y);
-        best_pb = (b0x, b0y);
-        best_s = sa0;
-        best_t = 0.0;
-    }
-
-    let (pa1x, pa1y, sa1) = closest_point_on_segment_f64(a0x, a0y, d1x, d1y, a, b1x, b1y);
-    let d3_sq = (b1x - pa1x) * (b1x - pa1x) + (b1y - pa1y) * (b1y - pa1y);
-    if d3_sq < best_dsq {
-        best_pa = (pa1x, pa1y);
-        best_pb = (b1x, b1y);
-        best_s = sa1;
-        best_t = 1.0;
-    }
-
-    (
-        Vec2::new(best_pa.0 as f32, best_pa.1 as f32),
-        Vec2::new(best_pb.0 as f32, best_pb.1 as f32),
-        best_s as f32,
-        best_t as f32,
-    )
+    let h = crate::segment_distance_2d(a0, a1, b0, b1);
+    (h.point_a, h.point_b, h.s, h.t)
 }
 
 /// Exact cancellation-free closest points `(pa, pb)` between two 2D segments `[a0, a1]` and `[b0, b1]`.
