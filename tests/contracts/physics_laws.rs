@@ -307,7 +307,7 @@ fn bvh4_zero_false_negative_against_exact_f64_oracle() {
     use baryx::foundation::bvh::{
         Bvh4Leaf2d, Bvh4Leaf3d, Bvh4Tree2d, Bvh4Tree3d, CollisionFilter, Ray2d, Ray3d, VisitControl,
     };
-    use baryx::foundation::math::{Aabb2, Aabb3};
+    use baryx::foundation::math::{Aabb2, Aabb3, clamp_f64};
     use baryx::foundation::simd::SimdMode;
     use std::collections::BTreeSet;
 
@@ -410,8 +410,16 @@ fn bvh4_zero_false_negative_against_exact_f64_oracle() {
             VisitControl::Continue
         });
         for leaf in &leaves2 {
-            let cx = (q2.x as f64).clamp(leaf.bounds.min.x as f64, leaf.bounds.max.x as f64);
-            let cy = (q2.y as f64).clamp(leaf.bounds.min.y as f64, leaf.bounds.max.y as f64);
+            let cx = clamp_f64(
+                q2.x as f64,
+                leaf.bounds.min.x as f64,
+                leaf.bounds.max.x as f64,
+            );
+            let cy = clamp_f64(
+                q2.y as f64,
+                leaf.bounds.min.y as f64,
+                leaf.bounds.max.y as f64,
+            );
             let dx = cx - q2.x as f64;
             let dy = cy - q2.y as f64;
             if dx * dx + dy * dy <= max_d2 as f64 {
@@ -435,9 +443,21 @@ fn bvh4_zero_false_negative_against_exact_f64_oracle() {
             VisitControl::Continue
         });
         for leaf in &leaves3 {
-            let cx = (q3.x as f64).clamp(leaf.bounds.min.x as f64, leaf.bounds.max.x as f64);
-            let cy = (q3.y as f64).clamp(leaf.bounds.min.y as f64, leaf.bounds.max.y as f64);
-            let cz = (q3.z as f64).clamp(leaf.bounds.min.z as f64, leaf.bounds.max.z as f64);
+            let cx = clamp_f64(
+                q3.x as f64,
+                leaf.bounds.min.x as f64,
+                leaf.bounds.max.x as f64,
+            );
+            let cy = clamp_f64(
+                q3.y as f64,
+                leaf.bounds.min.y as f64,
+                leaf.bounds.max.y as f64,
+            );
+            let cz = clamp_f64(
+                q3.z as f64,
+                leaf.bounds.min.z as f64,
+                leaf.bounds.max.z as f64,
+            );
             let dx = cx - q3.x as f64;
             let dy = cy - q3.y as f64;
             let dz = cz - q3.z as f64;
