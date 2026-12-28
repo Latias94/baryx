@@ -3,14 +3,14 @@ use super::{
     clip::{
         SupportingFace, clip_supporting_faces, supporting_face_along, supporting_face_triangle,
     },
-    cylinder::{enrich_poly_cylinder, enrich_poly_cylinder_face},
+    cylinder::enrich_poly_cylinder_face,
     poly::{AXES, Core, Poly},
     sat::{FaceAxis, box_witness, clip_faces, coords, polys},
     types::{FeatureId3d, Manifold3d, edge_axis_bias},
 };
 use crate::{
     BackFaceMode, Box3d, ConvexSupport3d, Shape3d, TriMesh3d,
-    gjk::{InflatedSupport, collide_convex_gjk_epa, convex},
+    gjk::{InflatedSupport, collide_supports, convex},
     hull::{BOX_FACES, box_vertex},
     local,
     precision::{narrow, sqrt, wide},
@@ -18,7 +18,7 @@ use crate::{
     unit_or, world,
 };
 use baryx_foundation::{
-    math::{Aabb3, DVec3, Transform3, Vec3, abs_f32, clamp_f64, max_f32, min_f32},
+    math::{Aabb3, DVec3, Transform3, Vec3, abs_f32, max_f32, min_f32},
     simd::SimdMode,
 };
 
@@ -463,78 +463,36 @@ struct ClippedTriangleSupport {
     count: usize,
 }
 
-impl ConvexSupport3d for ClippedTriangleSupport {
-    fn support(&self, d: Vec3) -> Vec3 {
-        let mut best = self.verts[0];
-        let mut best_dot = best.dot(d);
-        for &q in &self.verts[1..self.count] {
-            let dot = q.dot(d);
-            if dot > best_dot {
-                best_dot = dot;
-                best = q;
-            }
-        }
-        best
-    }
-}
-
 /// Clips a triangle in `f64` against the axis-aligned box `[-half, +half]^3` without allocations.
 fn clip_triangle_to_box_f64(tri: [DVec3; 3], half: f64) -> ([Vec3; 10], usize) {
-    let mut bufs = [[DVec3::ZERO; 10]; 2];
-    bufs[0][..3].copy_from_slice(&tri);
-    let mut src = 0usize;
-    let mut count = 3usize;
+    use super::clip::{ClipVertex, clip_plane};
+    let mut src = [ClipVertex::default(); 10];
+    let mut dst = src;
+    for (slot, p) in src.iter_mut().zip(tri) {
+        slot.p = p;
+    }
+    let mut count = 3;
     for axis in 0..3 {
-        for sign in [-1.0_f64, 1.0_f64] {
-            if count == 0 {
-                return ([Vec3::ZERO; 10], 0);
-            }
-            let dst = 1 - src;
-            let mut out_len = 0usize;
+        for sign in [-1.0, 1.0] {
             let coord = |p: DVec3| match axis {
                 0 => p.x,
                 1 => p.y,
                 _ => p.z,
             };
-            let set_coord = |mut p: DVec3, val: f64| {
+            let pin = |mut p: DVec3| {
                 match axis {
-                    0 => p.x = val,
-                    1 => p.y = val,
-                    _ => p.z = val,
+                    0 => p.x = sign * half,
+                    1 => p.y = sign * half,
+                    _ => p.z = sign * half,
                 }
                 p
             };
-            let mut prev = bufs[src][count - 1];
-            let mut prev_d = half - sign * coord(prev);
-            for i in 0..count {
-                let cur = bufs[src][i];
-                let cur_d = half - sign * coord(cur);
-                let prev_in = prev_d >= 0.0;
-                let cur_in = cur_d >= 0.0;
-                if prev_in != cur_in {
-                    let denom = prev_d - cur_d;
-                    if denom != 0.0 && out_len < 10 {
-                        let t = clamp_f64(prev_d / denom, 0.0, 1.0);
-                        let inter = set_coord(prev + ((cur - prev) * t), sign * half);
-                        bufs[dst][out_len] = inter;
-                        out_len += 1;
-                    }
-                }
-                if cur_in && out_len < 10 {
-                    bufs[dst][out_len] = cur;
-                    out_len += 1;
-                }
-                prev = cur;
-                prev_d = cur_d;
-            }
-            src = dst;
-            count = out_len;
+            count = clip_plane(&src[..count], &mut dst, 0, |p| half - sign * coord(p), pin)
+                .unwrap_or(0);
+            core::mem::swap(&mut src, &mut dst);
         }
     }
-    let mut out = [Vec3::ZERO; 10];
-    for i in 0..count {
-        out[i] = narrow(bufs[src][i]);
-    }
+    let out = src.map(|v| narrow(v.p));
     (out, count)
 }
 
@@ -614,7 +572,7 @@ pub(super) fn prepared_triangle_patch(
             for p in &mut verts[..count] {
                 *p -= center_v;
             }
-            let support_b = ClippedTriangleSupport { verts, count };
+            let support_b = crate::gjk::ShapeSupport::Polygon(&verts[..count]);
             let ta_zero = Transform3 {
                 p: Vec3::ZERO,
                 q: ta.q,
@@ -623,7 +581,7 @@ pub(super) fn prepared_triangle_patch(
                 p: center_v,
                 q: baryx_foundation::math::Quat::IDENTITY,
             };
-            let mut cm = collide_convex_gjk_epa(&support, ta_zero, &support_b, tb_clipped, limit);
+            let mut cm = collide_supports(&support, ta_zero, &support_b, tb_clipped, limit);
             let inv_tb_q = tb.q.conjugate();
             let ta_p = wide(ta.p);
             let tb_p = wide(tb.p);
@@ -636,7 +594,13 @@ pub(super) fn prepared_triangle_patch(
             }
             cm
         } else {
-            collide_convex_gjk_epa(&support, ta, &v, tb, limit)
+            collide_supports(
+                &support,
+                ta,
+                &crate::gjk::ShapeSupport::Triangle(&v),
+                tb,
+                limit,
+            )
         }
     };
     if m.point_count == 0 {
@@ -679,7 +643,7 @@ pub(super) fn prepared_triangle_patch(
             // closest edge may miss the solid, so also try EPA's witness.
             let [u, v, w] = face.vertices.map(wide);
             for seed in [local_projection, witness.local_anchor_b] {
-                let (q, _) = crate::softbody::closest_point_on_triangle_f64(wide(seed), u, v, w);
+                let (q, _) = crate::precision::closest_point_on_triangle_f64(wide(seed), u, v, w);
                 let b = world(tb, narrow(q));
                 let depth = (extreme - b).dot(n);
                 let ray = baryx_foundation::bvh::Ray3d {
@@ -812,45 +776,39 @@ pub(super) fn prepared_triangle_patch(
     }
     // Enrich non-poly convex shapes (Cylinder, TaperedCapsule, LargeGjkEpa) with multi-point
     // supporting-face clipping against the triangle.
-    if poly.is_none() && m.point_count > 0 {
-        let enrich = || {
-            let mut fa = SupportingFace::EMPTY;
-            let mut fb = SupportingFace::EMPTY;
-            supporting_face_along(a, ta, m.normal, extra, mode, &mut fa);
-            let outward_dir = -m.normal;
-            if let Some(ct) = &clipped_tri {
-                if world_tri_n.dot(outward_dir) >= 0.0 {
-                    for &p in &ct.verts[..ct.count] {
-                        fb.push(ta.p + p);
-                    }
-                } else {
-                    for &p in ct.verts[..ct.count].iter().rev() {
-                        fb.push(ta.p + p);
-                    }
-                }
-            } else {
-                supporting_face_triangle(v, normal, tb, outward_dir, &mut fb);
-            }
-            clip_supporting_faces(ta, tb, &fa, &fb, m, limit)
-        };
-        if let Shape3d::Cylinder(cyl) = a
-            && extra == 0.0
-        {
-            let enriched = enrich_poly_cylinder(tri, *cyl, ta, m.flip(), limit).flip();
-            if enriched.point_count > 1 {
-                m = enriched;
-            } else {
-                m = enrich();
-            }
-        } else if matches!(
+    if poly.is_none()
+        && m.point_count > 0
+        && matches!(
             a.baked(),
-            Shape3d::TaperedCapsule(_)
+            Shape3d::Cylinder(_)
+                | Shape3d::TaperedCapsule(_)
                 | Shape3d::TaperedCylinder(_)
                 | Shape3d::ConvexHull(_)
-                | Shape3d::Cylinder(_)
-        ) {
-            m = enrich();
+        )
+    {
+        let mut fa = SupportingFace::EMPTY;
+        let mut fb = SupportingFace::EMPTY;
+        supporting_face_along(a, ta, m.normal, extra, mode, &mut fa);
+        let outward_dir = -m.normal;
+        if let Some(ct) = &clipped_tri {
+            if world_tri_n.dot(outward_dir) >= 0.0 {
+                for &p in &ct.verts[..ct.count] {
+                    fb.push(ta.p + p);
+                }
+            } else {
+                for &p in ct.verts[..ct.count].iter().rev() {
+                    fb.push(ta.p + p);
+                }
+            }
+        } else {
+            supporting_face_triangle(v, normal, tb, outward_dir, &mut fb);
         }
+        // The triangle supplies the plane for tilted cylinder caps.
+        m = if matches!(a.baked(), Shape3d::Cylinder(_)) {
+            clip_supporting_faces(tb, ta, &fb, &fa, m.flip(), limit).flip()
+        } else {
+            clip_supporting_faces(ta, tb, &fa, &fb, m, limit)
+        };
     }
     m
 }

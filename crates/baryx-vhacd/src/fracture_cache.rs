@@ -376,7 +376,7 @@ impl CookedFractureBlob {
     }
 }
 
-/// Builds bonds where transformed hull bounds have a face-sized overlap within proximity.
+/// Builds positive-area bonds between opposing convex faces within proximity.
 pub fn build_fracture_blob_from_hulls(
     hulls: Vec<ConvexHull3d>,
     chunks: Vec<CookedFractureChunk>,
@@ -409,6 +409,11 @@ pub fn build_fracture_blob_from_hulls(
                     |(lo, hi), point| (lo.min(point), hi.max(point)),
                 )
         })
+        .zip(&hulls)
+        .map(|((lo, hi), h)| {
+            let r = Vec3::splat(h.radius());
+            (lo - r, hi + r)
+        })
         .collect();
     if bounds
         .iter()
@@ -419,31 +424,25 @@ pub fn build_fracture_blob_from_hulls(
     let mut bonds = Vec::new();
     for (left, &(lo, hi)) in bounds.iter().enumerate() {
         for (right, &(other_lo, other_hi)) in bounds.iter().enumerate().skip(left + 1) {
-            let overlap_lo = lo.max(other_lo);
-            let overlap_hi = hi.min(other_hi);
-            let span = overlap_hi - overlap_lo;
-            let span = [span.x, span.y, span.z];
-            let mut axes = [0, 1, 2];
-            axes.sort_unstable_by(|&left, &right| {
-                span[left].total_cmp(&span[right]).then(left.cmp(&right))
-            });
-            let area = span[axes[1]] * span[axes[2]];
-            if span[axes[0]] < -proximity
-                || span[axes[1]] <= 0.0
-                || !(area > 0.0 && area.is_finite())
-            {
+            let gap = lo.max(other_lo) - hi.min(other_hi);
+            if gap.x > proximity || gap.y > proximity || gap.z > proximity {
                 continue;
             }
-            let delta = (other_lo + other_hi) - (lo + hi);
-            let delta = [delta.x, delta.y, delta.z];
-            let normal = [Vec3::X, Vec3::Y, Vec3::Z][axes[0]]
-                * if delta[axes[0]] < 0.0 { -1.0 } else { 1.0 };
+            let Some(interface) = baryx_geom3d::manifold::convex_interface_3d(
+                &hulls[left],
+                chunks[left].local_transform,
+                &hulls[right],
+                chunks[right].local_transform,
+                proximity,
+            ) else {
+                continue;
+            };
             bonds.push(CookedFractureBond {
                 a: left as u32,
                 b: right as u32,
-                centroid: (overlap_lo * 0.5 + overlap_hi * 0.5).flush_subnormal(),
-                normal: normal.flush_subnormal(),
-                area,
+                centroid: interface.centroid,
+                normal: interface.normal,
+                area: interface.area,
                 strength,
                 impulse_threshold,
             });

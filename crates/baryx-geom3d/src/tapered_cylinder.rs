@@ -1,7 +1,7 @@
 //! Right circular frustum (tapered cylinder / cone) along local Y and its exact analytic geometry.
 use crate::{
     ConvexSupport3d, Cylinder3d, MIN_SHAPE_THICKNESS_3D, MassProperties3d, Shape3d,
-    precision::{narrow, sqrt, unit, wide},
+    precision::{sqrt, unit, wide},
 };
 use baryx_foundation::{
     error::PhysicsError,
@@ -636,10 +636,6 @@ impl TaperedCylinder3d {
 
     /// Closest boundary point, outward unit normal, and containment flag in local space,
     /// honoring Minkowski `convex_radius` dilation.
-    pub(crate) fn project(&self, p: Vec3) -> (Vec3, Vec3, bool) {
-        let (q, n, inside) = self.project_wide(wide(p));
-        (narrow(q), n, inside)
-    }
     pub(crate) fn project_wide(&self, p: DVec3) -> (DVec3, Vec3, bool) {
         let core = self.core_frustum();
         let (q, n_core, inside) = core.project_f64(p);

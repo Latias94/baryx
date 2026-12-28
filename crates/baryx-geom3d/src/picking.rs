@@ -188,7 +188,7 @@ impl RayQuery {
         if back_face && self.back == BackFaceMode::Cull {
             return true;
         }
-        let r = heightfield::TerrainRay::new(
+        let r = crate::precision::TriangleRay::new(
             self.origin,
             self.dir,
             min_f64(c.max_t(), self.ray.max_t as f64),

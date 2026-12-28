@@ -92,7 +92,11 @@ fn cylinder_pair_projects_to_true_cap_and_protects_witness() {
     let mut base = Manifold3d::with_normal(n);
     let q = tb.p - Vec3::Y * 0.5;
     base.add(I, tb, q + n * 0.03, q, FeatureId3d(99), 0.1);
-    let m = enrich_cylinder_pair(ca, I, cb, tb, base, 0.1);
+    let mut a = clip::SupportingFace::EMPTY;
+    let mut b = clip::SupportingFace::EMPTY;
+    supporting_face_along(&Shape3d::Cylinder(ca), I, n, 0., AUTO, &mut a);
+    supporting_face_along(&Shape3d::Cylinder(cb), tb, -n, 0., AUTO, &mut b);
+    let m = clip_supporting_faces(I, tb, &a, &b, base, 0.1);
     assert_eq!(m.point_count, 4);
     assert!(m.points().contains(&base.points[0]));
     for p in m
@@ -147,7 +151,8 @@ fn cylinder_exterior_edge_keeps_witness_normal_next_to_seam() {
         p: Vec3::new(-0.3, 0.51, 0.),
         q: Quat::from_axis_angle(Vec3::Z, -0.08),
     };
-    let raw = collide_convex_gjk_epa(&convex(&shape, AUTO).unwrap(), ta, &face.vertices, I, 0.1);
+    let raw =
+        crate::collide_convex_gjk_epa(&convex(&shape, AUTO).unwrap(), ta, &face.vertices, I, 0.1);
     assert!(raw.point_count > 0 && raw.normal.x.abs() > 0.01, "{raw:?}");
     assert!(raw.points().iter().all(|p| {
         face.classify_contact_normal(p.local_anchor_b, -raw.normal, false)

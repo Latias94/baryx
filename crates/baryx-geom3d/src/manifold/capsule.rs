@@ -8,46 +8,14 @@ use crate::{
     precision::{narrow, unit, wide},
     unit_or, world,
 };
-use baryx_foundation::math::{DVec3, Transform3, Vec3, abs_f32, clamp_f64, max_f32, min_f32};
+use baryx_foundation::math::{Transform3, Vec3, abs_f32, max_f32, min_f32};
 
 pub(crate) fn segment_point(a: Vec3, b: Vec3, p: Vec3) -> Vec3 {
-    narrow(project(wide(p), wide(a), wide(b) - wide(a)))
-}
-fn project(x: DVec3, origin: DVec3, dir: DVec3) -> DVec3 {
-    let d = dir.length_squared();
-    if d == 0.0 {
-        origin
-    } else {
-        origin + (dir * (clamp_f64((x - origin).dot(dir) / d, 0.0, 1.0)))
-    }
+    narrow(crate::precision::closest_segment(wide(a), wide(b), wide(p)))
 }
 pub(super) fn closest_segments(a: [Vec3; 2], b: [Vec3; 2]) -> (Vec3, Vec3) {
-    let [p, q] = a.map(wide);
-    let [r, s] = b.map(wide);
-    let u = q - p;
-    let v = s - r;
-    let n = u.cross(v);
-    let det = n.length_squared();
-    // Tiny crossing angles can still produce a well-defined interior minimum.
-    if det > 0.0 {
-        let delta = r - p;
-        let x = delta.cross(v).dot(n) / det;
-        let y = delta.cross(u).dot(n) / det;
-        if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
-            return (narrow(p + (u * x)), narrow(r + (v * y)));
-        }
-    }
-    let mut best = (p, project(p, r, v));
-    for (x, y) in [
-        (q, project(q, r, v)),
-        (project(r, p, u), r),
-        (project(s, p, u), s),
-    ] {
-        if (x - y).length_squared() < (best.0 - best.1).length_squared() {
-            best = (x, y);
-        }
-    }
-    (narrow(best.0), narrow(best.1))
+    let d = crate::segment_distance_3d(a[0], a[1], b[0], b[1]);
+    (d.point_a, d.point_b)
 }
 #[derive(Clone, Copy)]
 pub(super) struct Sweep {
@@ -124,33 +92,13 @@ pub(super) fn sweeps(a: Sweep, b: Sweep, limit: f32) -> Manifold3d {
 }
 
 pub(super) fn clip_line(a: Poly<'_>, face: FaceAxis, [p, q]: [Vec3; 2]) -> Option<[Vec3; 2]> {
-    let mut lo = 0.0_f64;
-    let mut hi = 1.0_f64;
-    let f = face.index;
-    let count = a.sides(f);
-    let pw = wide(p);
-    let qw = wide(q);
-    let nw = wide(face.n);
-    for i in 0..count {
-        let v = wide(a.vertex(f, i));
-        let v_next = wide(a.vertex(f, (i + 1) % count));
-        let side = (v_next - v).cross(nw);
-        let x = side.dot(pw - v);
-        let y = side.dot(qw - v);
-        if x > 0.0 && y > 0.0 {
-            return None;
-        }
-        if x > 0.0 {
-            lo = baryx_foundation::math::max_f64(lo, x / (x - y));
-        } else if y > 0.0 {
-            hi = baryx_foundation::math::min_f64(hi, x / (x - y));
-        }
-        if lo > hi {
-            return None;
-        }
-    }
-    let d = qw - pw;
-    Some([narrow(pw + (d * lo)), narrow(pw + (d * hi))])
+    super::clip::clip_segment(
+        [p, q],
+        a.sides(face.index),
+        |i| a.vertex(face.index, i),
+        face.n,
+    )
+    .map(|s| s.map(|(v, _)| v))
 }
 fn box_sphere(a: Poly<'_>, h: Vec3, b: Sweep, limit: f32) -> Manifold3d {
     let p = local(a.tf, b.line[0]);

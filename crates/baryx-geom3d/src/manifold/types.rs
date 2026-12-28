@@ -1,7 +1,7 @@
 #[cfg(doc)]
 use super::collide_shapes_3d;
-use crate::{MIN_SHAPE_THICKNESS_3D, local, perpendicular};
-use baryx_foundation::math::{Transform3, Vec3, abs_f32, max_f32, min_f32};
+use crate::{MIN_SHAPE_THICKNESS_3D, local, precision::wide};
+use baryx_foundation::math::{Transform3, Vec3, max_f32, min_f32};
 
 /// Minimum squared distance between distinct manifold points (`1.0 mm` squared).
 pub(super) const CONTACT_DEDUP_SQ: f32 = 1.0e-6;
@@ -190,41 +190,11 @@ impl Manifold3d {
             self.point_count += 1;
             return;
         }
-        // Only hard-pin a deepest point when it is genuinely deeper by more than LINEAR_SLOP.
-        // Avoid letting 1-ULP interior depth jitter evict an outer support corner.
-        let deepest = self
-            .points
-            .iter()
-            .fold(f32::MAX, |d, q| min_f32(d, q.separation));
-        let force_incoming = p.separation < deepest - LINEAR_SLOP;
-        let current_area = area(&self.points, self.normal);
-        let mut score = if force_incoming {
-            -1.0
-        } else {
-            current_area * 1.01
-        };
-        let mut choice = None;
-        for i in 0..4 {
-            let other_min = self
-                .points
-                .iter()
-                .enumerate()
-                .filter(|&(j, _)| j != i)
-                .fold(f32::MAX, |d, (_, q)| min_f32(d, q.separation));
-            if !force_incoming && self.points[i].separation < other_min - LINEAR_SLOP {
-                continue;
-            }
-            let mut quad = self.points;
-            quad[i] = p;
-            let a = area(&quad, self.normal);
-            if a > score {
-                score = a;
-                choice = Some(i)
-            }
-        }
-        if let Some(i) = choice {
-            self.points[i] = p
-        }
+        let mut candidates = [p; 5];
+        candidates[..4].copy_from_slice(&self.points);
+        let kept = reduce_cluster_points(&mut candidates, 5, self.normal);
+        self.points[..kept].copy_from_slice(&candidates[..kept]);
+        self.point_count = kept as u8;
     }
     pub(super) fn depth(&self) -> f32 {
         self.points()
@@ -232,19 +202,18 @@ impl Manifold3d {
             .fold(f32::MAX, |d, p| min_f32(d, p.separation))
     }
 }
+#[cfg(test)]
 pub(super) fn area(q: &[ManifoldPoint3d; 4], n: Vec3) -> f32 {
     let [a, b, c, d] = q.map(|p| p.point);
-    let score = |x: Vec3, y: Vec3| abs_f32(x.cross(y).dot(n));
+    let score = |x: Vec3, y: Vec3| baryx_foundation::math::abs_f32(x.cross(y).dot(n));
     max_f32(
         score(a - b, c - d),
         max_f32(score(a - c, b - d), score(a - d, b - c)),
     )
 }
 
-/// Global buffered 2D quad reduction modeled after Box3D `b3ReduceCluster` + `b3KeepDeepestPoint`:
-/// deduplicates points within `1 mm`, selects the maximum-span outer pair, third vertex for
-/// maximum triangle area, fourth vertex for maximum outward extension (dropping collinear/interior
-/// duplicates), and overrides with the overall deepest point only if deeper by `> LINEAR_SLOP`.
+/// Keep a deepest witness and maximize projected quadrilateral area.
+/// Ties prefer an outer witness, then input order. No cyclic ordering required.
 pub(super) fn reduce_cluster_points(pts: &mut [ManifoldPoint3d], count: usize, n: Vec3) -> usize {
     if count == 0 {
         return 0;
@@ -271,167 +240,94 @@ pub(super) fn reduce_cluster_points(pts: &mut [ManifoldPoint3d], count: usize, n
             unique += 1;
         }
     }
-    if unique <= 1 {
+    if unique <= 2 {
         return unique;
     }
-    let u = perpendicular(n);
-    let v = n.cross(u);
-    let origin = pts[0].point;
-    let proj = |p: Vec3| -> [f32; 2] {
-        let d = p - origin;
-        [d.dot(u), d.dot(v)]
-    };
-    let cross2 = |a: [f32; 2], b: [f32; 2]| a[0] * b[1] - a[1] * b[0];
-    let sub2 = |a: [f32; 2], b: [f32; 2]| [a[0] - b[0], a[1] - b[1]];
-    let dist2 = |a: [f32; 2], b: [f32; 2]| {
-        let dx = a[0] - b[0];
-        let dy = a[1] - b[1];
-        dx * dx + dy * dy
-    };
-    let better = |score: f32, sep: f32, best_score: f32, best_sep: f32, tol: f32| -> bool {
-        if score > best_score + tol {
-            true
-        } else if score + tol < best_score {
-            false
-        } else if sep < best_sep - LINEAR_SLOP {
-            true
-        } else if sep > best_sep + LINEAR_SLOP {
-            false
-        } else {
-            score > best_score
+    let pts = &mut pts[..unique];
+    // Interior mesh seams can be microns deeper than the support corners.
+    // Treat the existing linear slop as a depth tie for clustered triangles.
+    let deepest = pts.iter().fold(f32::MAX, |d, q| min_f32(d, q.separation));
+    let clustered = pts
+        .iter()
+        .any(|p| p.subshape_a != pts[0].subshape_a || p.subshape_b != pts[0].subshape_b);
+    let cutoff = deepest + if clustered { LINEAR_SLOP } else { 0. };
+    let mut first = 0;
+    let mut longest = 0.;
+    for (i, p) in pts.iter().enumerate() {
+        if p.separation > cutoff {
+            continue;
         }
-    };
-
-    // Step 1: farthest pair in 2D contact plane.
-    let mut best_score = 0.0_f32;
-    let mut best_sep = f32::MAX;
-    let mut i1 = 0usize;
-    let mut i2 = 0usize;
-    for i in 0..unique {
-        let pi = proj(pts[i].point);
-        for j in (i + 1)..unique {
-            let d2 = dist2(pi, proj(pts[j].point));
-            let sep = pts[i].separation + pts[j].separation;
-            if better(d2, sep, best_score, best_sep, CONTACT_DEDUP_SQ) {
-                best_score = d2;
-                best_sep = sep;
-                i1 = i;
-                i2 = j;
+        for q in pts.iter() {
+            let d = (wide(q.point) - wide(p.point)).length_squared();
+            if d > longest {
+                first = i;
+                longest = d;
             }
         }
     }
-    if best_score < CONTACT_DEDUP_SQ {
-        let mut deepest = 0usize;
-        for i in 1..unique {
-            if pts[i].separation < pts[deepest].separation {
-                deepest = i;
+    if unique <= 4 {
+        let start = wide(pts[first].point);
+        let mut last = first;
+        let mut span = 0.;
+        for (i, q) in pts.iter().enumerate() {
+            let d = (wide(q.point) - start).length_squared();
+            if d > span {
+                last = i;
+                span = d;
             }
         }
-        pts[0] = pts[deepest];
-        return 1;
+        let side = wide(n).cross(wide(pts[last].point) - start);
+        if pts.iter().all(|q| {
+            let h = side.dot(wide(q.point) - start);
+            h * h <= f64::from(CONTACT_DEDUP_SQ) * span
+        }) {
+            let ends = [pts[first], pts[last]];
+            pts[..2].copy_from_slice(&ends);
+            return 2;
+        }
+        return unique;
     }
-
-    let mut kept = [i1, i2, 0, 0];
-    let mut kept_count = 2usize;
-
-    if unique >= 3 {
-        let a = proj(pts[i1].point);
-        let b = proj(pts[i2].point);
-        let ba = sub2(b, a);
-        let mut best_area = 0.0_f32;
-        let mut best_signed = 0.0_f32;
-        let mut best_s3 = f32::MAX;
-        let mut i3 = usize::MAX;
-        for (i, pt) in pts.iter().enumerate().take(unique) {
-            if i == i1 || i == i2 {
+    let p = wide(pts[first].point);
+    let mut best = 0.;
+    let mut ids = [first; 4];
+    let mut length = 0.;
+    // For each diagonal the two triangle areas are independent. The extrema
+    // on either side give the maximum sum, including a triangular footprint.
+    for (i, q) in pts.iter().enumerate() {
+        let dx = wide(q.point) - p;
+        let side = wide(n).cross(dx);
+        if i == first {
+            continue;
+        }
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut l, mut h) = (first, first);
+        for (j, r) in pts.iter().enumerate() {
+            if i == j || j == first {
                 continue;
             }
-            let signed = cross2(ba, sub2(proj(pt.point), a));
-            let a_abs = abs_f32(signed);
-            if a_abs > CONTACT_DEDUP_SQ
-                && better(a_abs, pt.separation, best_area, best_s3, CONTACT_DEDUP_SQ)
-            {
-                best_area = a_abs;
-                best_signed = signed;
-                best_s3 = pt.separation;
-                i3 = i;
+            let signed = side.dot(wide(r.point) - p);
+            if signed < lo {
+                lo = signed;
+                l = j;
+            }
+            if signed >= hi {
+                hi = signed;
+                h = j;
             }
         }
-        if i3 != usize::MAX {
-            kept[2] = i3;
-            kept_count = 3;
-            if unique >= 4 {
-                let (pa, mut pb, mut pc) = (a, b, proj(pts[i3].point));
-                if best_signed < 0.0 {
-                    core::mem::swap(&mut pb, &mut pc);
-                }
-                let e_ab = sub2(pb, pa);
-                let e_bc = sub2(pc, pb);
-                let e_ca = sub2(pa, pc);
-                let mut best_ext = 0.0_f32;
-                let mut best_s4 = f32::MAX;
-                let mut i4 = usize::MAX;
-                for (i, pt) in pts.iter().enumerate().take(unique) {
-                    if i == i1 || i == i2 || i == i3 {
-                        continue;
-                    }
-                    let p = proj(pt.point);
-                    let u1 = cross2(sub2(p, pa), e_ab);
-                    let u2 = cross2(sub2(p, pb), e_bc);
-                    let u3 = cross2(sub2(p, pc), e_ca);
-                    let ext = max_f32(u1, max_f32(u2, u3));
-                    if ext > CONTACT_DEDUP_SQ
-                        && better(ext, pt.separation, best_ext, best_s4, CONTACT_DEDUP_SQ)
-                    {
-                        best_ext = ext;
-                        best_s4 = pt.separation;
-                        i4 = i;
-                    }
-                }
-                if i4 != usize::MAX {
-                    kept[3] = i4;
-                    kept_count = 4;
-                }
-            }
+        let score = hi - lo;
+        if score > best || (score == best && dx.length_squared() > length) {
+            best = score;
+            length = dx.length_squared();
+            ids = [first, l, i, h];
         }
     }
-
-    // Override only if the global deepest sample is strictly deeper by > LINEAR_SLOP.
-    let mut deepest = 0usize;
-    for i in 1..unique {
-        if pts[i].separation < pts[deepest].separation {
-            deepest = i;
-        }
+    if best <= 0. {
+        let endpoints = [pts[first], pts[ids[2]]];
+        pts[..2].copy_from_slice(&endpoints);
+        return 2;
     }
-    if !kept[..kept_count].contains(&deepest) {
-        let min_kept = kept[..kept_count]
-            .iter()
-            .fold(f32::MAX, |d, &k| min_f32(d, pts[k].separation));
-        if pts[deepest].separation < min_kept - LINEAR_SLOP {
-            if kept_count < 4 {
-                kept[kept_count] = deepest;
-                kept_count += 1;
-            } else {
-                let mut replace = 0usize;
-                let mut best_quad_area = -1.0_f32;
-                for slot in 0..4 {
-                    let mut cand_quad = [pts[kept[0]], pts[kept[1]], pts[kept[2]], pts[kept[3]]];
-                    cand_quad[slot] = pts[deepest];
-                    let a_val = area(&cand_quad, n);
-                    if a_val > best_quad_area {
-                        best_quad_area = a_val;
-                        replace = slot;
-                    }
-                }
-                kept[replace] = deepest;
-            }
-        }
-    }
-
-    let mut out = [ManifoldPoint3d::default(); 4];
-    for i in 0..kept_count {
-        out[i] = pts[kept[i]];
-    }
-    pts[..kept_count].copy_from_slice(&out[..kept_count]);
-    kept_count
+    let quad = ids.map(|i| pts[i]);
+    pts[..4].copy_from_slice(&quad);
+    4
 }

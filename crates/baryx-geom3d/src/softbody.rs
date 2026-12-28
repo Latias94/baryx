@@ -1,19 +1,13 @@
 //! Zero-allocation soft-body vertex collision primitives against all 3D shapes.
 use crate::{
-    BackFaceMode, ConvexSupport3d, CustomConvexShape3d, Shape3d,
-    gjk::collide_convex_gjk_epa,
-    manifold::segment_point,
-    perpendicular,
-    precision::{narrow, rotate, sqrt, unit, wide},
-    query::{hull_edges, in_face},
+    BackFaceMode, CustomConvexShape3d, Shape3d, Sphere3d,
+    gjk::{InflatedSupport, ShapeSupport, collide_supports},
+    precision::{TriFeature, closest_point_on_triangle_f64, narrow, rotate, sqrt, unit, wide},
     trimesh::SurfaceTriangle,
     unit_or, valid_tf,
 };
 use baryx_foundation::{
-    math::{
-        DVec3, Transform3, Vec3, abs_f32, clamp_f32, flush_subnormal_f32, max_f64, min_f32,
-        min_f64, sqrt_f32,
-    },
+    math::{DVec3, Transform3, Vec3, flush_subnormal_f32, max_f64, min_f64},
     simd::SimdMode,
 };
 
@@ -26,13 +20,6 @@ pub struct SoftBodyVertexHit3d {
     pub penetration: f32,
     /// Stable primitive or subshape ID (`0` for convex solids and half-spaces).
     pub sub_shape_id: u32,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum TriFeature {
-    Face,
-    Edge(usize),
-    Vertex(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -235,99 +222,6 @@ impl SoftBodyTriAccumulator {
     }
 }
 
-/// Exact Ericson Voronoi-region closest point on triangle `(a, b, c)` in `f64`, zero allocations.
-pub(crate) fn closest_point_on_triangle_f64(
-    p: DVec3,
-    a: DVec3,
-    b: DVec3,
-    c: DVec3,
-) -> (DVec3, TriFeature) {
-    let ab = b - a;
-    let ac = c - a;
-    let ap = p - a;
-    let d1 = ab.dot(ap);
-    let d2 = ac.dot(ap);
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return (a, TriFeature::Vertex(0));
-    }
-
-    let bp = p - b;
-    let d3 = ab.dot(bp);
-    let d4 = ac.dot(bp);
-    if d3 >= 0.0 && d4 <= d3 {
-        return (b, TriFeature::Vertex(1));
-    }
-
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let denom = d1 - d3;
-        let v = if denom != 0.0 { d1 / denom } else { 0.0 };
-        return ((a + (ab * v)), TriFeature::Edge(0));
-    }
-
-    let cp = p - c;
-    let d5 = ab.dot(cp);
-    let d6 = ac.dot(cp);
-    if d6 >= 0.0 && d5 <= d6 {
-        return (c, TriFeature::Vertex(2));
-    }
-
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let denom = d2 - d6;
-        let w = if denom != 0.0 { d2 / denom } else { 0.0 };
-        return ((a + (ac * w)), TriFeature::Edge(2));
-    }
-
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let num = d4 - d3;
-        let denom = num + (d5 - d6);
-        let w = if denom != 0.0 { num / denom } else { 0.0 };
-        return ((b + ((c - b) * w)), TriFeature::Edge(1));
-    }
-
-    let sum = va + vb + vc;
-    if sum > 0.0 && sum.is_finite() {
-        let inv = 1.0 / sum;
-        let v = vb * inv;
-        let w = vc * inv;
-        return (((a + (ab * v)) + (ac * w)), TriFeature::Face);
-    }
-
-    // Degenerate zero-area fallback: closest of the three boundary edges.
-    let mut best_q = crate::precision::closest_segment(a, b, p);
-    let mut best_d2 = (p - best_q).length_squared();
-    let mut best_feat = TriFeature::Edge(0);
-    for (edge_idx, (u, v)) in [(1usize, (b, c)), (2usize, (c, a))] {
-        let q = crate::precision::closest_segment(u, v, p);
-        let d2 = (p - q).length_squared();
-        if d2 < best_d2 {
-            best_d2 = d2;
-            best_q = q;
-            best_feat = TriFeature::Edge(edge_idx);
-        }
-    }
-    (best_q, best_feat)
-}
-
-struct PointSphereSupport {
-    center: Vec3,
-    radius: f32,
-}
-
-impl ConvexSupport3d for PointSphereSupport {
-    fn support(&self, _: Vec3) -> Vec3 {
-        self.center
-    }
-    fn radius(&self) -> f32 {
-        self.radius
-    }
-    fn is_valid(&self) -> bool {
-        self.center.is_finite() && self.radius.is_finite() && self.radius >= 0.0
-    }
-}
-
 /// Collides a soft-body vertex (at `local_point` with `vertex_radius`) against any
 /// [`CustomConvexShape3d`] with true signed penetration depth and zero heap allocations.
 pub fn collide_softbody_vertex_custom_convex(
@@ -343,11 +237,20 @@ pub fn collide_softbody_vertex_custom_convex(
     {
         return None;
     }
-    let pt = PointSphereSupport {
+    let pt = Sphere3d {
         center: local_point,
         radius: vertex_radius,
     };
-    let m = collide_convex_gjk_epa(&shape, Transform3::IDENTITY, &pt, Transform3::IDENTITY, 0.0);
+    let m = collide_supports(
+        &InflatedSupport {
+            inner: ShapeSupport::UserShape(shape),
+            extra: 0.,
+        },
+        Transform3::IDENTITY,
+        &ShapeSupport::Sphere(&pt),
+        Transform3::IDENTITY,
+        0.0,
+    );
     let p = m.points().first()?;
     let pen = -p.separation;
     if pen > 0.0 && pen.is_finite() && m.normal.is_finite() && m.normal != Vec3::ZERO {
@@ -403,7 +306,6 @@ impl Shape3d {
         collide_baked_local(
             self.baked(),
             wide(local_point),
-            local_point,
             vertex_radius,
             triangle_thickness,
             mode,
@@ -455,7 +357,6 @@ impl Shape3d {
         let mut hit = collide_baked_local(
             self.baked(),
             p_local_f64,
-            p_local,
             vertex_radius,
             triangle_thickness,
             mode,
@@ -468,7 +369,6 @@ impl Shape3d {
 fn collide_baked_local(
     shape: &Shape3d,
     p_f64: DVec3,
-    p: Vec3,
     vertex_radius: f32,
     triangle_thickness: f32,
     mode: SimdMode,
@@ -485,130 +385,11 @@ fn collide_baked_local(
         }
     };
     match shape {
-        Shape3d::HalfSpace(h) => {
-            let sd = (p_f64.dot(wide(h.normal)) - f64::from(h.offset)) as f32;
-            emit(h.normal, vertex_radius - sd)
-        }
+        // Preserve the replay contract for sphere coupling. Round the local
+        // displacement to f32 and add the radii before subtracting distance.
         Shape3d::Sphere(s) => {
-            let delta = p - s.center;
-            let dist = delta.length();
-            let pen = (s.radius + vertex_radius) - dist;
-            emit(unit_or(delta, Vec3::Y), pen)
-        }
-        Shape3d::Box(b) => {
-            let h = b.half_extents;
-            let q = p.abs() - h;
-            if q.x <= 0.0 && q.y <= 0.0 && q.z <= 0.0 {
-                let dx = -q.x;
-                let dy = -q.y;
-                let dz = -q.z;
-                let (axis, depth, coord) = if dx <= dy && dx <= dz {
-                    (Vec3::X, dx, p.x)
-                } else if dy <= dz {
-                    (Vec3::Y, dy, p.y)
-                } else {
-                    (Vec3::Z, dz, p.z)
-                };
-                let n = if coord < 0.0 { -axis } else { axis };
-                emit(n, depth + vertex_radius)
-            } else {
-                let clamped = p.min(h).max(-h);
-                let delta = p - clamped;
-                let dist = delta.length();
-                emit(unit_or(delta, Vec3::Y), vertex_radius - dist)
-            }
-        }
-        Shape3d::Capsule(c) => {
-            let q = segment_point(c.a, c.b, p);
-            let delta = p - q;
-            let dist = delta.length();
-            let pen = (c.radius + vertex_radius) - dist;
-            emit(unit_or(delta, perpendicular(c.b - c.a)), pen)
-        }
-        Shape3d::Empty(_) => None,
-        Shape3d::TaperedCapsule(c) => {
-            let (q, n, inside) = c.project(p);
-            let dist = (p - q).length();
-            let sd = if inside { -dist } else { dist };
-            emit(n, vertex_radius - sd)
-        }
-        Shape3d::TaperedCylinder(c) => {
-            let (q, n, inside) = c.project(p);
-            let dist = (p - q).length();
-            let sd = if inside { -dist } else { dist };
-            emit(n, vertex_radius - sd)
-        }
-        Shape3d::Cylinder(c) => {
-            let radial = Vec3::new(p.x, 0.0, p.z);
-            let r_len = radial.length();
-            let d_side = r_len - c.radius;
-            let d_cap = abs_f32(p.y) - c.half_height;
-            let axis = unit_or(radial, Vec3::X);
-            let up = if p.y < 0.0 { -Vec3::Y } else { Vec3::Y };
-            if d_side <= 0.0 && d_cap <= 0.0 {
-                let cap_depth = -d_cap;
-                let side_depth = -d_side;
-                if cap_depth <= side_depth {
-                    emit(up, cap_depth + vertex_radius)
-                } else {
-                    emit(axis, side_depth + vertex_radius)
-                }
-            } else {
-                let q = axis * min_f32(r_len, c.radius)
-                    + Vec3::Y * clamp_f32(p.y, -c.half_height, c.half_height);
-                let delta = p - q;
-                let dist = delta.length();
-                let fallback = if d_cap >= d_side { up } else { axis };
-                emit(unit_or(delta, fallback), vertex_radius - dist)
-            }
-        }
-        Shape3d::ConvexHull(h) => {
-            let mut max_sep = f32::NEG_INFINITY;
-            let mut max_n = Vec3::Y;
-            for plane in h.planes() {
-                let d = plane.separation(p);
-                if d > max_sep {
-                    max_sep = d;
-                    max_n = plane.normal;
-                }
-            }
-            let reach = vertex_radius + h.radius();
-            if max_sep <= 0.0 {
-                return emit(max_n, reach - max_sep);
-            }
-            if max_sep >= reach {
-                return None;
-            }
-            // Outside core within reach: exact closest point lies either on a positively-separated
-            // face containing the projection or on one of the undirected core edges.
-            let mut best_dist = reach;
-            let mut best_n = max_n;
-            let mut found = false;
-            for (i, plane) in h.planes().iter().enumerate() {
-                let d = plane.separation(p);
-                if d > 0.0 && d < best_dist && in_face(h, i, p) {
-                    best_dist = d;
-                    best_n = plane.normal;
-                    found = true;
-                }
-            }
-            let mut best_d2 = best_dist * best_dist;
-            for (a, b) in hull_edges(h) {
-                let q = segment_point(a, b, p);
-                let delta = p - q;
-                let d2 = delta.length_squared();
-                if d2 < best_d2 {
-                    best_d2 = d2;
-                    best_dist = sqrt_f32(d2);
-                    best_n = unit_or(delta, max_n);
-                    found = true;
-                }
-            }
-            if found {
-                emit(best_n, reach - best_dist)
-            } else {
-                None
-            }
+            let d = narrow(p_f64) - s.center;
+            emit(unit_or(d, Vec3::Y), (s.radius + vertex_radius) - d.length())
         }
         Shape3d::TriMesh(m) => {
             let mut leaves = 0usize;
@@ -626,11 +407,11 @@ fn collide_baked_local(
         Shape3d::Voxels(v) => {
             v.collide_softbody_vertex_local(p_f64, vertex_radius, triangle_thickness)
         }
-        Shape3d::Scaled(s) => {
-            collide_baked_local(s.shape(), p_f64, p, vertex_radius, triangle_thickness, mode)
-        }
-        Shape3d::OffsetCenterOfMass(o) => {
-            collide_baked_local(o.inner(), p_f64, p, vertex_radius, triangle_thickness, mode)
+        _ => {
+            let (q, n, inside, _) = crate::sweep::project_convex_local(shape, p_f64)?;
+            let d = (q - p_f64).length();
+            let signed = if inside { -d } else { d };
+            emit(n, (f64::from(vertex_radius) - signed) as f32)
         }
     }
 }
@@ -640,6 +421,7 @@ mod tests {
     use super::*;
     use crate::TriMesh3d;
     use alloc::vec::Vec;
+    use baryx_foundation::math::abs_f32;
 
     #[test]
     fn trimesh_10k_softbody_vertex_bvh_prunes_below_64_leaves() {

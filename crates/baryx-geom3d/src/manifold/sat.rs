@@ -45,12 +45,6 @@ pub(super) fn face_axis(a: Poly<'_>, b: Poly<'_>, limit: f32) -> Option<FaceAxis
     }
     Some(best)
 }
-#[derive(Clone, Copy, Default)]
-struct Clip {
-    p: Vec3,
-    in_edge: u8,
-    out_edge: u8,
-}
 pub(super) fn clip_faces<const N: usize>(
     a: Poly<'_>,
     b: Poly<'_>,
@@ -59,133 +53,64 @@ pub(super) fn clip_faces<const N: usize>(
 ) -> Manifold3d {
     let FaceAxis { index, n, .. } = face;
     let incident = b.find_incident_face(n);
-    // Convex polygon intersection has at most the sum of the two vertex counts.
-    let mut buffers = [[Clip::default(); N]; 2];
-    let mut count = b.sides(incident);
-    for (j, c) in buffers[0][..count].iter_mut().enumerate() {
-        let prev_e = b.face_edge_id(incident, (j + count - 1) % count);
-        let cur_e = b.face_edge_id(incident, j);
-        *c = Clip {
-            p: b.vertex(incident, j),
-            in_edge: 0x80 | prev_e,
-            out_edge: 0x80 | cur_e,
-        }
+    use super::clip::{ClipVertex, SupportingFace, clip_polygon};
+    use super::types::reduce_cluster_points;
+    let mut reference = SupportingFace::<N>::EMPTY;
+    let mut subject = SupportingFace::<N>::EMPTY;
+    for i in 0..a.sides(index) {
+        reference.push(a.vertex(index, i));
     }
-    let mut src = 0;
-    let sides = a.sides(index);
-    for i in 0..sides {
-        if count == 0 {
-            break;
-        }
-        let p = a.vertex(index, i);
-        let side = (a.vertex(index, (i + 1) % sides) - p)
-            .cross(n)
-            .normalize_or_zero();
-        let ref_tag = a.face_edge_id(index, i);
-        let mut prev = buffers[src][count - 1];
-        let mut x = side.dot(prev.p - p);
-        let mut len = 0;
-        for j in 0..count {
-            let cur = buffers[src][j];
-            let y = side.dot(cur.p - p);
-            let crossing = (x < 0.0 && y > 0.0) || (x > 0.0 && y < 0.0);
-            // The exact intersection fits seven vertices. Keep the larger
-            // scratch fallback for a numerically degenerate clipped polygon.
-            if N == 8 && len + usize::from(crossing) + usize::from(y <= 0.) > N {
-                return clip_faces::<64>(a, b, face, limit);
-            }
-            if crossing && len < N {
-                let poly_edge = prev.out_edge;
-                let (in_edge, out_edge) = if x < 0.0 {
-                    (poly_edge, ref_tag)
-                } else {
-                    (ref_tag, poly_edge)
-                };
-                buffers[1 - src][len] = Clip {
-                    p: prev.p + (cur.p - prev.p) * (x / (x - y)),
-                    in_edge,
-                    out_edge,
-                };
-                len += 1
-            }
-            if y <= 0.0 && len < N {
-                let mut kept = cur;
-                if x > 0.0 && y == 0.0 {
-                    kept.in_edge = ref_tag;
-                }
-                buffers[1 - src][len] = kept;
-                len += 1
-            }
-            prev = cur;
-            x = y;
-        }
-        src = 1 - src;
-        count = len
+    for i in 0..b.sides(incident) {
+        subject.push(b.vertex(incident, i));
     }
-    let mut m = Manifold3d::with_normal(n);
+    let mut src = [ClipVertex::default(); N];
+    let mut dst = src;
+    let Some(polygon) = clip_polygon(
+        subject.slice(),
+        reference.slice(),
+        n,
+        &mut src,
+        &mut dst,
+        |r, i| {
+            if r {
+                a.face_edge_id(index, i)
+            } else {
+                0x80 | b.face_edge_id(incident, i)
+            }
+        },
+    ) else {
+        if N < 256 {
+            return clip_faces::<256>(a, b, face, limit);
+        }
+        return Manifold3d::default();
+    };
+    let mut points = [ManifoldPoint3d::default(); N];
+    let mut count = 0;
     let origin = a.vertex(index, 0);
-    let mut valid = 0;
-    let mut deepest = 0;
-    let mut min_gap = f32::MAX;
-    for i in 0..count {
-        let c = buffers[src][i];
-        let gap = n.dot(c.p - origin);
-        if gap <= limit + a.margin() + b.margin() {
-            buffers[src][valid] = c;
-            if gap < min_gap {
-                deepest = valid;
-                min_gap = gap
-            }
-            valid += 1;
-        }
-    }
-    let polygon = &mut buffers[src][..valid];
-    if valid > 4 {
-        polygon.rotate_left(deepest);
-        // For a fixed diagonal, the two maximum-area triangles are independent.
-        // Polygon order partitions the candidates into its two open half-planes.
-        let mut best = -1.0;
-        let mut quad = [Clip::default(); 4];
-        for k in 2..valid - 1 {
-            let side = n.cross(polygon[k].p - polygon[0].p);
-            let farthest = |arc: &[Clip]| {
-                let mut pick = arc[0];
-                let mut height = -1.0;
-                for &c in arc {
-                    let h = abs_f32(side.dot(c.p - polygon[0].p));
-                    if h > height {
-                        height = h;
-                        pick = c
-                    }
-                }
-                (pick, height)
-            };
-            let (x, hx) = farthest(&polygon[1..k]);
-            let (y, hy) = farthest(&polygon[k + 1..]);
-            if hx + hy > best {
-                best = hx + hy;
-                quad = [polygon[0], x, polygon[k], y]
-            }
-        }
-        polygon[..4].copy_from_slice(&quad);
-    }
-    for c in &polygon[..valid.min(4)] {
-        let gap = n.dot(c.p - origin);
-        let (lo, hi) = if c.in_edge <= c.out_edge {
-            (c.in_edge, c.out_edge)
-        } else {
-            (c.out_edge, c.in_edge)
-        };
-        let id = FeatureId3d::new(2, lo, hi, false);
+    let mut m = Manifold3d::with_normal(n);
+    for (i, c) in polygon.iter().enumerate() {
+        let p = crate::precision::narrow(c.p);
+        let gap = n.dot(p - origin);
+        let (x, y) = (c.incoming, polygon[(i + 1) % polygon.len()].incoming);
+        let id = FeatureId3d::new(2, x.min(y), x.max(y), false);
+        m.point_count = 0;
         m.add(
             a.tf,
             b.tf,
-            c.p + n * (a.margin() - gap),
-            c.p - n * b.margin(),
+            p + n * (a.margin() - gap),
+            p - n * b.margin(),
             id,
             limit,
-        )
+        );
+        if m.point_count != 0 {
+            points[count] = m.points[0];
+            count += 1;
+        }
     }
+    let kept = reduce_cluster_points(&mut points, count, n);
+    m.points = Default::default();
+    m.points[..kept].copy_from_slice(&points[..kept]);
+    m.point_count = kept as u8;
     m
 }
 // A direction belongs to an edge's Gauss arc exactly when it lies between its
@@ -353,13 +278,6 @@ impl<const CAP: usize> SimdDispatch for EdgeQuery<'_, CAP> {
     }
 }
 // Local coordinates on the reference face, with signed normal distance.
-// Each point carries its two supporting clipping planes for warm starting.
-#[derive(Clone, Copy, Default)]
-struct Clip2d {
-    uv: [f32; 2],
-    depth: f32,
-    planes: u8,
-}
 pub(super) fn coords(v: Vec3) -> [f32; 3] {
     [v.x, v.y, v.z]
 }
@@ -402,14 +320,18 @@ fn box_face(
         }
     }
     let incident = 2 * l + usize::from(d[l] < 0.);
-    let mut bufs = [[Clip2d::default(); 8]; 2];
-    let mut src = 0usize;
+    use super::clip::{ClipVertex, clip_plane};
+    // Project into face coordinates. The third coordinate is signed depth,
+    // interpolated along with the two tangents by the shared clipper.
+    let mut src = [ClipVertex::default(); 8];
+    let mut dst = src;
     for (m, &id) in BOX_FACES[incident].iter().enumerate() {
         let p = coords(t_ab + r_ab.mul_vec3(box_vertex(b.half_extents, id)));
-        bufs[0][m] = Clip2d {
-            uv: [p[i], p[j]],
-            depth: p[k] * sign - h[k],
-            planes: (1 << m) | (1 << ((m + 3) % 4)),
+        let incoming = 1 << ((m + 3) % 4);
+        src[m] = ClipVertex {
+            p: wide(Vec3::new(p[i], p[j], p[k] * sign - h[k])),
+            incoming,
+            tag: [incoming, 1 << m],
         };
     }
     let mut count = 4;
@@ -418,68 +340,66 @@ fn box_face(
             .into_iter()
             .enumerate()
     {
-        if count == 0 {
-            return None;
-        }
-        let dst = src ^ 1;
-        let mut prev = bufs[src][count - 1];
-        let mut x = slope * prev.uv[axis] - bound;
-        let mut len = 0;
-        for m in 0..count {
-            let cur = bufs[src][m];
-            let y = slope * cur.uv[axis] - bound;
-            if (x < 0. && y > 0.) || (x > 0. && y < 0.) {
-                let t = x / (x - y);
-                let mix = |u: f32, v: f32| u + (v - u) * t;
-                let mut uv = [mix(prev.uv[0], cur.uv[0]), mix(prev.uv[1], cur.uv[1])];
-                uv[axis] = slope * bound;
-                *bufs[dst].get_mut(len)? = Clip2d {
-                    uv,
-                    depth: mix(prev.depth, cur.depth),
-                    planes: (prev.planes & cur.planes) | (16 << side),
-                };
-                len += 1;
-            }
-            if y <= 0. {
-                *bufs[dst].get_mut(len)? = cur;
-                len += 1;
-            }
-            prev = cur;
-            x = y;
-        }
-        src = dst;
-        count = len;
+        let bound = f64::from(bound);
+        count = clip_plane(
+            &src[..count],
+            &mut dst,
+            16 << side,
+            |p| bound - slope * if axis == 0 { p.x } else { p.y },
+            |mut p| {
+                if axis == 0 {
+                    p.x = slope * bound
+                } else {
+                    p.y = slope * bound
+                }
+                p
+            },
+        )?;
+        core::mem::swap(&mut src, &mut dst);
     }
     let r_ab_t = r_ab.transpose();
     let mut out = Manifold3d::with_normal(n);
-    for p in &bufs[src][..count] {
-        if p.depth > limit {
+    let mut points = [ManifoldPoint3d::default(); 8];
+    let mut valid = 0;
+    for c in &src[..count] {
+        let p = crate::precision::narrow(c.p);
+        let depth = p.z;
+        if depth > limit {
             continue;
         }
         let mut r = [0.; 3];
-        r[i] = p.uv[0];
-        r[j] = p.uv[1];
+        r[i] = p.x;
+        r[j] = p.y;
         r[k] = sign * h[k];
         let local_a = Vec3::new(r[0], r[1], r[2]);
         let mut b_in_a = r;
-        b_in_a[k] = sign * (h[k] + p.depth);
+        b_in_a[k] = sign * (h[k] + depth);
         let local_b = r_ab_t.mul_vec3(Vec3::new(b_in_a[0], b_in_a[1], b_in_a[2]) - t_ab);
         let offset = ta_mat.mul_vec3(local_a);
-        let point = ta.p + (offset + n * (p.depth * 0.5));
-        if !local_b.is_finite() || !point.is_finite() || !p.depth.is_finite() {
+        let point = ta.p + (offset + n * (depth * 0.5));
+        if !local_b.is_finite() || !point.is_finite() || !depth.is_finite() {
             return None;
         }
-        out.insert(ManifoldPoint3d {
+        points[valid] = ManifoldPoint3d {
             subshape_a: 0,
             subshape_b: 0,
             local_anchor_a: local_a,
             local_anchor_b: local_b,
             point,
-            separation: p.depth + 0.,
+            separation: depth + 0.,
             normal_impulse: 0.,
-            feature_id: FeatureId3d::new(1, (face * 8 + incident) as u8, p.planes, false),
-        });
+            feature_id: FeatureId3d::new(
+                1,
+                (face * 8 + incident) as u8,
+                c.tag[0] | c.tag[1],
+                false,
+            ),
+        };
+        valid += 1;
     }
+    let kept = super::types::reduce_cluster_points(&mut points, valid, n);
+    out.points[..kept].copy_from_slice(&points[..kept]);
+    out.point_count = kept as u8;
     (out.point_count != 0).then_some((out, incident))
 }
 

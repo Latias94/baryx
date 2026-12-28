@@ -131,7 +131,7 @@ impl TriMesh3d {
 }
 impl Cast<'_> {
     fn triangle(&self, vertices: [Vec3; 3]) -> Option<f64> {
-        crate::heightfield::TerrainRay::new(self.origin, self.dir, self.limit).triangle(vertices)
+        crate::precision::TriangleRay::new(self.origin, self.dir, self.limit).triangle(vertices)
     }
 
     #[cold]

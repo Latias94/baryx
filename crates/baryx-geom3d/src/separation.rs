@@ -103,25 +103,13 @@ impl ClosestPoints3d {
         }
     }
 }
-struct Cell(Aabb3);
-impl ConvexSupport3d for Cell {
-    fn support(&self, d: Vec3) -> Vec3 {
-        let a = self.0.min;
-        let b = self.0.max;
-        Vec3::new(
-            if d.x > 0. { b.x } else { a.x },
-            if d.y > 0. { b.y } else { a.y },
-            if d.z > 0. { b.z } else { a.z },
-        )
-    }
-}
 // A primitive callback returns the new maximum separation. Negative means stop.
 fn parts(
     s: &Shape3d,
     area: Aabb3,
     limit: f32,
     m: SimdMode,
-    mut f: impl FnMut(&dyn ConvexSupport3d) -> f32,
+    mut f: impl FnMut(&gjk::ShapeSupport<'_>) -> f32,
 ) {
     if let Some(v) = gjk::convex(s, m) {
         f(&v);
@@ -139,7 +127,7 @@ fn parts(
     let area64 = [wide(area.min), wide(area.max)];
     match s {
         Shape3d::TriMesh(mesh) => mesh.visit_nearest(area64, &mut bound, m, |id, l| {
-            *l = shrink(f(&mesh.triangle(id as usize)));
+            *l = shrink(f(&gjk::ShapeSupport::Triangle(&mesh.triangle(id as usize))));
         }),
         Shape3d::HeightField(h) => heightfield::visit_nearest(
             h.blocks.nodes(),
@@ -150,7 +138,7 @@ fn parts(
             |id, l| {
                 h.visit_block(id, |face| {
                     if *l >= 0. {
-                        *l = shrink(f(&face.vertices));
+                        *l = shrink(f(&gjk::ShapeSupport::Triangle(&face.vertices)));
                     }
                 });
             },
@@ -167,7 +155,7 @@ fn parts(
                     .max(cell.min - area.max)
                     .max(Vec3::ZERO);
                 if wide(gap).length_squared() <= bound {
-                    bound = shrink(f(&Cell(cell)));
+                    bound = shrink(f(&gjk::ShapeSupport::Cell(cell)));
                 }
                 bound < 0.
             });
@@ -175,7 +163,7 @@ fn parts(
         _ => {}
     }
 }
-fn support_bounds(a: &dyn ConvexSupport3d, t: Transform3) -> Aabb3 {
+fn support_bounds(a: &gjk::ShapeSupport<'_>, t: Transform3) -> Aabb3 {
     let extent = |n: Vec3| n.dot(t.transform_point(a.support(t.q.inv_rotate(n)))) + a.radius();
     let hi = Vec3::new(extent(Vec3::X), extent(Vec3::Y), extent(Vec3::Z));
     let lo = -Vec3::new(extent(-Vec3::X), extent(-Vec3::Y), extent(-Vec3::Z));
@@ -183,12 +171,12 @@ fn support_bounds(a: &dyn ConvexSupport3d, t: Transform3) -> Aabb3 {
     Aabb3::new(lo - pad, hi + pad)
 }
 fn pair(
-    a: &dyn ConvexSupport3d,
+    a: &gjk::ShapeSupport<'_>,
     ta: Transform3,
-    b: &dyn ConvexSupport3d,
+    b: &gjk::ShapeSupport<'_>,
     tb: Transform3,
 ) -> Option<ClosestPoints3d> {
-    let (v, x, y) = gjk::cast_core(a, ta, b, tb)?;
+    let (v, x, y) = gjk::CastCache::default().project(*a, ta, *b, tb)?;
     let norm2 = wide(v).length_squared();
     let len = sqrt(norm2);
     let (ra, rb) = (a.radius() as f64, b.radius() as f64);
@@ -380,7 +368,8 @@ pub(crate) fn overlaps_triangle(
         0.,
         m,
         |part| {
-            hit = pair(part, ta, &t, tb).is_some_and(|p| p.distance == 0.);
+            hit = pair(part, ta, &gjk::ShapeSupport::Triangle(&t), tb)
+                .is_some_and(|p| p.distance == 0.);
             if hit { -1. } else { 0. }
         },
     );

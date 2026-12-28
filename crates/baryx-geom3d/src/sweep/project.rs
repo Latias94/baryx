@@ -67,6 +67,74 @@ pub(crate) fn project_precise(
         return None;
     }
     let p = rotate(tf.q.conjugate(), wide(point) - wide(tf.p));
+    let shape = shape.baked();
+    let (q, n, inside, feature_id) = match shape {
+        Shape3d::TriMesh(_) | Shape3d::HeightField(_) | Shape3d::Voxels(_) => {
+            let (best_d2, best_q, best_n, subshape) = match shape {
+                Shape3d::TriMesh(m) => m.project_point_bounded(p, max_d2, mode),
+                Shape3d::HeightField(h) => h.project_point_bounded(p, max_d2, mode),
+                Shape3d::Voxels(v) => v.project_point_bounded(p, max_d2, mode),
+                _ => None,
+            }?;
+            let distance = crate::precision::sqrt(best_d2) as f32;
+            let point = narrow(crate::precision::rotate(tf.q, best_q) + wide(tf.p));
+            if !point.is_finite() || !distance.is_finite() || best_d2 > max_d2 {
+                return None;
+            }
+            let triangle_index = match shape {
+                Shape3d::TriMesh(m) => m.originals.binary_search(&subshape).ok().map(|i| i as u32),
+                _ => Some(subshape),
+            };
+            let is_inside = matches!(shape,Shape3d::Voxels(v) if v.contains_cell_point(narrow(p)));
+            let best_n = if is_inside && distance > 0. {
+                -best_n
+            } else {
+                best_n
+            };
+            return Some((
+                PointProjection3d {
+                    point,
+                    is_inside,
+                    feature_id: FeatureId3d(subshape),
+                    triangle_index,
+                    subshape_id: subshape,
+                    normal: unit_or(tf.q.rotate(best_n), Vec3::Y),
+                    distance: flush_subnormal_f32(distance),
+                    inside: is_inside,
+                    subshape,
+                },
+                best_d2,
+            ));
+        }
+        _ => project_convex_local(shape, p)?,
+    };
+    let d2 = (q - p).length_squared();
+    let distance = sqrt(d2) as f32;
+    let q = narrow(wide(tf.p) + rotate(tf.q, q));
+    if !q.is_finite() || !distance.is_finite() || d2 > max_d2 {
+        return None;
+    }
+    Some((
+        PointProjection3d {
+            point: q.flush_subnormal(),
+            normal: unit_or(tf.q.rotate(n), Vec3::Y),
+            distance: flush_subnormal_f32(distance),
+            inside,
+            is_inside: inside,
+            feature_id,
+            triangle_index: None,
+            subshape_id: 0,
+            subshape: 0,
+        },
+        d2,
+    ))
+}
+
+/// Local boundary point, outward normal, containment and feature on a baked convex.
+pub(crate) fn project_convex_local(
+    shape: &Shape3d,
+    p: DVec3,
+) -> Option<(DVec3, Vec3, bool, FeatureId3d)> {
     let rounded = |q: DVec3, r: f32, fallback: Vec3| {
         let delta = p - q;
         let n = if delta.length_squared() > 0. {
@@ -189,68 +257,7 @@ pub(crate) fn project_precise(
                 rounded(closest, h.radius(), n)
             }
         }
-        Shape3d::Scaled(s) => {
-            return project_precise(s.shape(), tf, point, max_d2, mode);
-        }
-        Shape3d::OffsetCenterOfMass(o) => {
-            return project_precise(o.inner(), tf, point, max_d2, mode);
-        }
-        Shape3d::TriMesh(_) | Shape3d::HeightField(_) | Shape3d::Voxels(_) => {
-            let (best_d2, best_q, best_n, subshape) = match shape {
-                Shape3d::TriMesh(m) => m.project_point_bounded(p, max_d2, mode),
-                Shape3d::HeightField(h) => h.project_point_bounded(p, max_d2, mode),
-                Shape3d::Voxels(v) => v.project_point_bounded(p, max_d2, mode),
-                _ => None,
-            }?;
-            let distance = crate::precision::sqrt(best_d2) as f32;
-            let point = narrow(crate::precision::rotate(tf.q, best_q) + wide(tf.p));
-            if !point.is_finite() || !distance.is_finite() || best_d2 > max_d2 {
-                return None;
-            }
-            let triangle_index = match shape {
-                Shape3d::TriMesh(m) => m.originals.binary_search(&subshape).ok().map(|i| i as u32),
-                _ => Some(subshape),
-            };
-            let is_inside = matches!(shape,Shape3d::Voxels(v) if v.contains_cell_point(narrow(p)));
-            let best_n = if is_inside && distance > 0. {
-                -best_n
-            } else {
-                best_n
-            };
-            return Some((
-                PointProjection3d {
-                    point,
-                    is_inside,
-                    feature_id: FeatureId3d(subshape),
-                    triangle_index,
-                    subshape_id: subshape,
-                    normal: unit_or(tf.q.rotate(best_n), Vec3::Y),
-                    distance: flush_subnormal_f32(distance),
-                    inside: is_inside,
-                    subshape,
-                },
-                best_d2,
-            ));
-        }
+        _ => return None,
     };
-    let d2 = (q - p).length_squared();
-    let distance = sqrt(d2) as f32;
-    let q = narrow(wide(tf.p) + rotate(tf.q, q));
-    if !q.is_finite() || !distance.is_finite() || d2 > max_d2 {
-        return None;
-    }
-    Some((
-        PointProjection3d {
-            point: q.flush_subnormal(),
-            normal: unit_or(tf.q.rotate(n), Vec3::Y),
-            distance: flush_subnormal_f32(distance),
-            inside,
-            is_inside: inside,
-            feature_id,
-            triangle_index: None,
-            subshape_id: 0,
-            subshape: 0,
-        },
-        d2,
-    ))
+    Some((q, n, inside, feature_id))
 }

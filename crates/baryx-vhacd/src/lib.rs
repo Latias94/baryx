@@ -69,7 +69,7 @@ mod neighbors;
 mod observer;
 mod output;
 mod pca;
-mod quickhull;
+use baryx_geom3d::quickhull;
 mod sanitize;
 mod split;
 mod voxelize;

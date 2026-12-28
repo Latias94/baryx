@@ -2,6 +2,8 @@
 
 mod capsule;
 mod clip;
+mod interface;
+pub use interface::{ConvexInterface3d, convex_interface_3d};
 mod cylinder;
 mod mesh;
 mod plane;
@@ -24,14 +26,14 @@ pub use types::{FeatureId3d, Manifold3d, ManifoldPoint3d};
 
 use capsule::{Sweep, poly_sweep, sweeps};
 use clip::{clip_supporting_faces, supporting_face_along};
-use cylinder::{enrich_cylinder_pair, enrich_poly_cylinder};
+
 use plane::plane_patch;
 use poly::Poly;
 use sat::{collide_boxes_3d, polys};
 
 use crate::{
     Box3d, Shape3d, ShapeQueryOptions3d,
-    gjk::{InflatedSupport, collide_convex_gjk_epa, convex},
+    gjk::{InflatedSupport, collide_supports, convex},
     valid_tf,
 };
 use baryx_foundation::{
@@ -158,7 +160,13 @@ pub fn collide_shapes_3d_with_options(
         let mut fb = clip::SupportingFace::EMPTY;
         supporting_face_along(a, ta, base.normal, extra, mode, &mut fa);
         supporting_face_along(b, tb, -base.normal, 0., mode, &mut fb);
-        clip_supporting_faces(ta, tb, &fa, &fb, base, limit)
+        if matches!(a, Shape3d::Cylinder(_))
+            && matches!(b, Shape3d::Box(_) | Shape3d::ConvexHull(_))
+        {
+            clip_supporting_faces(tb, ta, &fb, &fa, base.flip(), limit).flip()
+        } else {
+            clip_supporting_faces(ta, tb, &fa, &fb, base, limit)
+        }
     };
     let m = match (
         Sweep::new_with_extra(a, ta, extra),
@@ -170,70 +178,15 @@ pub fn collide_shapes_3d_with_options(
         (_, Some(y), Some(x), _) => poly_sweep(x, y, limit),
         (Some(x), _, _, Some(y)) => poly_sweep(y, x, limit).flip(),
         (_, _, Some(x), Some(y)) => polys(x, y, limit),
-        (_, _, Some(x), None) => {
-            let base = if let (Some(sa), Some(sb)) = (convex(a, mode), convex(b, mode)) {
-                let ia = InflatedSupport { inner: sa, extra };
-                collide_convex_gjk_epa(&ia, ta, &sb, tb, limit)
-            } else {
-                Manifold3d::default()
-            };
-            if let Shape3d::Cylinder(cyl) = b
-                && extra == 0.0
-            {
-                let enriched = enrich_poly_cylinder(x, *cyl, tb, base, limit);
-                if enriched.point_count > 1 {
-                    enriched
-                } else {
-                    enrich(base)
-                }
-            } else if base.point_count > 0 {
-                enrich(base)
-            } else {
-                base
-            }
-        }
-        (_, _, None, Some(y)) => {
-            let base = if let (Some(sa), Some(sb)) = (convex(a, mode), convex(b, mode)) {
-                let ia = InflatedSupport { inner: sa, extra };
-                collide_convex_gjk_epa(&ia, ta, &sb, tb, limit)
-            } else {
-                Manifold3d::default()
-            };
-            if let Shape3d::Cylinder(cyl) = a
-                && extra == 0.0
-            {
-                let enriched = enrich_poly_cylinder(y, *cyl, ta, base.flip(), limit).flip();
-                if enriched.point_count > 1 {
-                    enriched
-                } else {
-                    enrich(base)
-                }
-            } else if base.point_count > 0 {
-                enrich(base)
-            } else {
-                base
-            }
-        }
         _ => {
-            if let (Some(x), Some(y)) = (convex(a, mode), convex(b, mode)) {
-                let ix = InflatedSupport { inner: x, extra };
-                let base = collide_convex_gjk_epa(&ix, ta, &y, tb, limit);
-                if base.point_count == 0 {
-                    base
-                } else if let (Shape3d::Cylinder(ca), Shape3d::Cylinder(cb)) = (a, b)
-                    && extra == 0.0
-                {
-                    let cap_pair = enrich_cylinder_pair(*ca, ta, *cb, tb, base, limit);
-                    if cap_pair.point_count > 1 {
-                        cap_pair
-                    } else {
-                        enrich(base)
-                    }
-                } else {
-                    enrich(base)
-                }
+            let (Some(x), Some(y)) = (convex(a, mode), convex(b, mode)) else {
+                return Manifold3d::default();
+            };
+            let base = collide_supports(&InflatedSupport { inner: x, extra }, ta, &y, tb, limit);
+            if base.point_count == 0 {
+                base
             } else {
-                Manifold3d::default()
+                enrich(base)
             }
         }
     };

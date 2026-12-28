@@ -9,17 +9,20 @@ use baryx_geom3d::ConvexHull3d;
 use baryx_vhacd::*;
 
 fn blob() -> CookedFractureBlob {
-    let hull = ConvexHull3d::try_from_points(&[Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], 0.).unwrap();
+    // Reflect the middle tetrahedron across two of its faces. The end
+    // chunks share only an edge, so the archive has two area bonds.
+    let hulls = [(-Vec3::X, Vec3::Y), (Vec3::X, Vec3::Y), (Vec3::X, -Vec3::Y)]
+        .map(|(x, y)| ConvexHull3d::try_from_points(&[Vec3::ZERO, x, y, Vec3::Z], 0.).unwrap());
     let chunks = (0..3)
         .map(|i| CookedFractureChunk {
             local_transform: Transform3 {
-                p: Vec3::X * i as f32,
+                p: Vec3::ZERO,
                 q: Quat::IDENTITY,
             },
             anchored: i != 1,
         })
         .collect();
-    build_fracture_blob_from_hulls(vec![hull; 3], chunks, 0., 3.25, 0.125).unwrap()
+    build_fracture_blob_from_hulls(hulls.to_vec(), chunks, 0., 3.25, 0.125).unwrap()
 }
 
 #[test]
@@ -250,4 +253,50 @@ fn negative_bond_direction_roundtrips_component_bits() {
     assert_eq!(bits(a.normal), [(-1f32).to_bits(), 0, 0]);
     assert_eq!(bits(a.normal), bits(b.normal));
     assert_eq!(bits(a.centroid), bits(b.centroid));
+}
+
+fn diagonal_shards(distance: f32, proximity: f32) -> CookedFractureBlob {
+    let hull = ConvexHull3d::from_box(Vec3::new(0.5, 1., 1.5)).unwrap();
+    let q = Quat::from_axis_angle(Vec3::Z, core::f32::consts::FRAC_PI_4);
+    let chunks = [Vec3::ZERO, q.rotate(Vec3::X * distance)].map(|p| CookedFractureChunk {
+        local_transform: Transform3 { p, q },
+        anchored: false,
+    });
+    build_fracture_blob_from_hulls(vec![hull; 2], chunks.to_vec(), proximity, 1., 0.).unwrap()
+}
+#[test]
+fn overlapping_bounds_do_not_bond_disjoint_diagonal_shards() {
+    assert!(diagonal_shards(1.25, 0.01).bonds().is_empty());
+    assert_eq!(diagonal_shards(1.25, 0.26).bonds().len(), 1);
+}
+#[test]
+fn flush_diagonal_shards_use_actual_interface_moments() {
+    let blob = diagonal_shards(1., 0.);
+    assert_eq!(blob.bonds().len(), 1);
+    let b = blob.bonds()[0];
+    let n = (Vec3::X + Vec3::Y).normalize_or_zero();
+    assert!((b.normal - n).length() < 1e-6);
+    assert!((b.area - 6.).abs() < 1e-5);
+    assert!((b.centroid - n * 0.5).length() < 1e-6);
+}
+
+#[test]
+fn a_shared_vertex_has_no_interface_area() {
+    let h = ConvexHull3d::try_from_points(&[Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], 0.).unwrap();
+    let mut chunks = vec![CookedFractureChunk::default(); 2];
+    chunks[1].local_transform.p = Vec3::X;
+    let blob = build_fracture_blob_from_hulls(vec![h; 2], chunks, 0., 1., 0.).unwrap();
+    assert!(blob.bonds().is_empty());
+}
+
+#[test]
+fn partial_face_overlap_integrates_only_the_common_polygon() {
+    let h = ConvexHull3d::from_box(Vec3::splat(0.5)).unwrap();
+    let mut chunks = vec![CookedFractureChunk::default(); 2];
+    chunks[1].local_transform.p = Vec3::new(1., 0.5, 0.25);
+    let blob = build_fracture_blob_from_hulls(vec![h; 2], chunks, 0., 1., 0.).unwrap();
+    assert_eq!(blob.bonds().len(), 1);
+    let bond = blob.bonds()[0];
+    assert_eq!(bond.area, 0.375);
+    assert_eq!(bond.centroid, Vec3::new(0.5, 0.25, 0.125));
 }

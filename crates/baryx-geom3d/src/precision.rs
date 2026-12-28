@@ -58,3 +58,105 @@ pub(crate) fn atan_tail(t2: f64) -> f64 {
     }
     sum
 }
+
+// Project along the dominant axis. Shared vertices use exactly the same shear,
+// so reversing a shared edge only negates its determinant. Defer division to
+// preserve zero edge functions for rays aimed directly at a vertex.
+pub(crate) struct TriangleRay {
+    origin: DVec3,
+    dir: DVec3,
+    axis: usize,
+    limit: f64,
+}
+impl TriangleRay {
+    pub(crate) fn new(origin: DVec3, dir: DVec3, limit: f64) -> Self {
+        let d = [dir.x, dir.y, dir.z];
+        let mut axis = 0;
+        for k in 1..3 {
+            if d[k].abs() > d[axis].abs() {
+                axis = k;
+            }
+        }
+        Self {
+            origin,
+            dir,
+            axis,
+            limit,
+        }
+    }
+    pub(crate) fn triangle(&self, vertices: [Vec3; 3]) -> Option<f64> {
+        let k = self.axis;
+        let i = (k + 1) % 3;
+        let j = (k + 2) % 3;
+        let d = [self.dir.x, self.dir.y, self.dir.z];
+        let [a, b, c] = vertices.map(|v| {
+            let v = wide(v) - self.origin;
+            let p = [v.x, v.y, v.z];
+            [p[i] * d[k] - p[k] * d[i], p[j] * d[k] - p[k] * d[j], p[k]]
+        });
+        let edge = |a: [f64; 3], b: [f64; 3]| a[0] * b[1] - a[1] * b[0];
+        let (u, v, w) = (edge(b, c), edge(c, a), edge(a, b));
+        if (u < 0. || v < 0. || w < 0.) && (u > 0. || v > 0. || w > 0.) {
+            return None;
+        }
+        let det = u + v + w;
+        if det == 0. {
+            return None;
+        }
+        // Cancel the opposite area at a vertex so all incident triangles
+        // produce exactly the same time for the packed-ID tie break.
+        let t = match (u == 0., v == 0., w == 0.) {
+            _ if a[2] == b[2] && b[2] == c[2] => a[2] / d[k],
+            (_, true, true) => a[2] / d[k],
+            (true, _, true) => b[2] / d[k],
+            (true, true, _) => c[2] / d[k],
+            _ => (u * a[2] + v * b[2] + w * c[2]) / (det * d[k]),
+        };
+        (t >= 0. && t <= self.limit).then_some(t)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TriFeature {
+    Face,
+    Edge(usize),
+    Vertex(usize),
+}
+
+/// Use signed edge volumes for the open face, then minimize on the closed
+/// edges. This preserves vertex/edge attribution even for slender triangles.
+pub(crate) fn closest_point_on_triangle_f64(
+    p: DVec3,
+    a: DVec3,
+    b: DVec3,
+    c: DVec3,
+) -> (DVec3, TriFeature) {
+    let edges = [(a, b), (b, c), (c, a)];
+    let n = (b - a).cross(c - a);
+    if n.length_squared() > 0. && edges.iter().all(|&(u, v)| (v - u).cross(p - u).dot(n) > 0.) {
+        return (
+            p - n * ((p - a).dot(n) / n.length_squared()),
+            TriFeature::Face,
+        );
+    }
+    let mut result = (a, TriFeature::Vertex(0));
+    let mut best = f64::INFINITY;
+    for (i, (u, v)) in edges.into_iter().enumerate() {
+        let q = closest_segment(u, v, p);
+        let d = (p - q).length_squared();
+        if d < best {
+            best = d;
+            result = (
+                q,
+                if q == u {
+                    TriFeature::Vertex(i)
+                } else if q == v {
+                    TriFeature::Vertex((i + 1) % 3)
+                } else {
+                    TriFeature::Edge(i)
+                },
+            );
+        }
+    }
+    result
+}

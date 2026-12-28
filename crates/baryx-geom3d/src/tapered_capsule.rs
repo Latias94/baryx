@@ -77,10 +77,6 @@ impl TaperedCapsule3d {
     }
     // Minimize distance to the linearly interpolated ball. At an interior
     // optimum the outward normal has fixed axial component -dr / length.
-    pub(crate) fn project(self, p: Vec3) -> (Vec3, Vec3, bool) {
-        let (q, n, inside) = self.project_wide(wide(p));
-        (narrow(q), n, inside)
-    }
     pub(crate) fn project_wide(self, p: DVec3) -> (DVec3, Vec3, bool) {
         let a = wide(self.a);
         let v = wide(self.b) - a;

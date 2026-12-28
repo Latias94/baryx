@@ -519,7 +519,13 @@ fn translating_box_triangle_sat_matches_gjk_on_1000_random_casts() {
         };
         let motion = |mode| Motion::new(&shape, ta, d, Vec3::ZERO, tb, 1., 128, mode).unwrap();
         let bf = BackFaceMode::DoubleSided;
-        let oracle = motion(SimdMode::Scalar4).advance(&vertices, None, Some(f), bf, None);
+        let oracle = motion(SimdMode::Scalar4).advance(
+            &crate::gjk::ShapeSupport::Triangle(&vertices),
+            None,
+            Some(f),
+            bf,
+            None,
+        );
         let cast = |mode| motion(mode).cast_face(f, bf);
         let result = cast(SimdMode::Scalar4);
         for &mode in BOX_MODES {
@@ -794,4 +800,27 @@ fn cast_rejects_ghost_vertex_cone() {
         SimdMode::Scalar4,
     );
     assert!(hit.is_none_or(|h| h.contact_normal.y > 0.9999), "{hit:?}");
+}
+
+#[test]
+fn rounded_box_tangent_preserves_first_contact_time() {
+    let a = Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap());
+    let cube = Box3d::try_new(Vec3::splat(1.)).unwrap();
+    let ta = Transform3 {
+        p: Vec3::new(-3., 1.5, 0.),
+        ..Transform3::IDENTITY
+    };
+    let d = Vec3::X * 4.;
+    let hit = cast_shape_3d(
+        &a,
+        ta,
+        d,
+        &Shape3d::Box(cube),
+        Transform3::IDENTITY,
+        1.,
+        SimdMode::Scalar4,
+    )
+    .unwrap();
+    assert_eq!(hit.status, ShapeCastStatus::Hit);
+    assert!((hit.precise_fraction - 0.5).abs() <= f64::EPSILON);
 }

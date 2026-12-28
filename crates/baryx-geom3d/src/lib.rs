@@ -96,6 +96,7 @@ pub mod hull;
 pub mod manifold;
 mod precision;
 pub mod query;
+pub mod quickhull;
 pub mod scaled;
 pub mod shape;
 pub mod softbody;

@@ -589,7 +589,21 @@ fn clip_polyhedron(
 
 // Farthest-vertex subset used as a seed for conservative outward expansion.
 fn select_farthest_vertices(points: &[DVec3], limit: usize, eps: f64) -> Option<Vec<DVec3>> {
-    Some(quickhull::build(points, limit, eps, HullPolicy::Voxel)?.vertices(points))
+    let mut bvh = None;
+    let mut stack = Vec::new();
+    Some(
+        quickhull::build_with_support(
+            points,
+            limit,
+            eps,
+            HullPolicy::Voxel,
+            |n, h, best, used| {
+                bvh.get_or_insert_with(|| crate::bvh::PointBvh::from_points(points))
+                    .farthest_above_plane(n, h, eps, best, used, &mut stack)
+            },
+        )?
+        .vertices(points),
+    )
 }
 
 fn candidate_planes(

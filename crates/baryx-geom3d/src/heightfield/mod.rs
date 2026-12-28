@@ -3,7 +3,7 @@ use crate::{
     BackFaceMode, MIN_SHAPE_THICKNESS_3D, Manifold3d, RayCastOptions3d, Shape3d, ShapeRayHit3d,
     local,
     manifold::triangle_patch_with_options,
-    precision::{closest_segment, narrow, rotate, unit, wide},
+    precision::{narrow, rotate, unit, wide},
     relative_pair,
     trimesh::{SurfaceTriangle, dihedral, triangle_normal},
     unit_or, valid_tf,

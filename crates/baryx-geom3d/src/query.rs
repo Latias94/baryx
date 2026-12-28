@@ -32,6 +32,7 @@ pub fn point_in_shape_3d(shape: &Shape3d, tf: Transform3, point: Vec3) -> bool {
     if !point.is_finite() || !valid_tf(tf) || shape.validate().is_err() {
         return false;
     }
+    let shape = shape.baked();
     let precise = || rotate(tf.q.conjugate(), wide(point) - wide(tf.p));
     let p = local(tf, point);
     match shape {
@@ -73,11 +74,12 @@ pub fn point_in_shape_3d(shape: &Shape3d, tf: Transform3, point: Vec3) -> bool {
                     (p - segment_point(a, b, p)).length_squared() <= h.radius() * h.radius()
                 })
         }
-        Shape3d::Scaled(s) => point_in_shape_3d(s.shape(), tf, point),
-        Shape3d::OffsetCenterOfMass(o) => point_in_shape_3d(o.inner(), tf, point),
-        Shape3d::Empty(_) | Shape3d::HeightField(_) | Shape3d::Voxels(_) | Shape3d::TriMesh(_) => {
-            false
-        }
+        Shape3d::Scaled(_)
+        | Shape3d::OffsetCenterOfMass(_)
+        | Shape3d::Empty(_)
+        | Shape3d::HeightField(_)
+        | Shape3d::Voxels(_)
+        | Shape3d::TriMesh(_) => false,
     }
 }
 pub(crate) fn hull_edges(h: &ConvexHull3d) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
@@ -100,7 +102,11 @@ pub(crate) fn in_face(h: &ConvexHull3d, i: usize, p: Vec3) -> bool {
         let a = h.vertices()[e.origin as usize];
         j = e.next;
         let b = h.vertices()[h.half_edges()[j as usize].origin as usize];
-        if (b - a).cross(p - a).dot(h.planes()[i].normal) < 0.0 {
+        if (wide(b) - wide(a))
+            .cross(wide(p) - wide(a))
+            .dot(wide(h.planes()[i].normal))
+            < 0.
+        {
             return false;
         }
     }

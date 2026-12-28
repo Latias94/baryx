@@ -1,0 +1,172 @@
+//! Offline face interfaces between placed convex hulls.
+use super::clip::{ClipVertex, clip_plane};
+use crate::{
+    ConvexHull3d,
+    precision::{narrow, rotate, wide},
+    valid_tf,
+};
+use alloc::{vec, vec::Vec};
+use baryx_foundation::math::{DVec3, Transform3, Vec3, max_f64, min_f64};
+
+/// Positive-area contact between two hulls, in the frame of their poses.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConvexInterface3d {
+    /// Outward unit normal from the first hull towards the second.
+    pub normal: Vec3,
+    /// Area-weighted centroid midway between the supporting surfaces.
+    pub centroid: Vec3,
+    /// Area of the common polygon.
+    pub area: f32,
+}
+
+struct Placed<'a> {
+    hull: &'a ConvexHull3d,
+    vertices: Vec<DVec3>,
+    normals: Vec<DVec3>,
+}
+impl<'a> Placed<'a> {
+    fn new(hull: &'a ConvexHull3d, t: Transform3, origin: DVec3) -> Self {
+        let delta = wide(t.p) - origin;
+        let vertices = hull
+            .vertices()
+            .iter()
+            .map(|&v| delta + rotate(t.q, wide(v)))
+            .collect();
+        let normals = hull
+            .planes()
+            .iter()
+            .map(|p| rotate(t.q, wide(p.normal)).normalize_or_zero())
+            .collect();
+        Self {
+            hull,
+            vertices,
+            normals,
+        }
+    }
+    fn face(&self, i: usize) -> Vec<DVec3> {
+        self.hull
+            .face_vertex_indices(i)
+            .map(|k| self.vertices[k as usize])
+            .collect()
+    }
+    fn lower(&self, n: DVec3) -> f64 {
+        self.vertices
+            .iter()
+            .map(|p| p.dot(n))
+            .fold(f64::INFINITY, min_f64)
+            - f64::from(self.hull.radius())
+    }
+    fn edges(&self) -> impl Iterator<Item = DVec3> + '_ {
+        let edges = self.hull.half_edges();
+        edges
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| *i < e.twin as usize)
+            .map(|(_, e)| {
+                self.vertices[e.origin as usize]
+                    - self.vertices[edges[e.twin as usize].origin as usize]
+            })
+    }
+}
+
+/// Compute the common supporting polygon for offline cooking. Allocates scratch
+/// proportional to hull size so large faces are never sampled or truncated.
+/// Point and edge contacts have zero area and return no interface.
+pub fn convex_interface_3d(
+    a: &ConvexHull3d,
+    ta: Transform3,
+    b: &ConvexHull3d,
+    tb: Transform3,
+    proximity: f32,
+) -> Option<ConvexInterface3d> {
+    if !valid_tf(ta) || !valid_tf(tb) || !proximity.is_finite() || proximity < 0. {
+        return None;
+    }
+    let origin = wide(ta.p);
+    let a = Placed::new(a, ta, origin);
+    let b = Placed::new(b, tb, origin);
+    let mut best = f64::NEG_INFINITY;
+    let mut n = DVec3::ZERO;
+    let gap = |axis: DVec3| b.lower(axis) + a.lower(-axis);
+    // A positive-area closest pair must have parallel opposing support faces.
+    // The maximum face gap provides the normal. Intersection below supplies
+    // the matching upper bound by exhibiting points separated by that gap.
+    for axis in a
+        .normals
+        .iter()
+        .copied()
+        .chain(b.normals.iter().map(|&v| -v))
+    {
+        let d = gap(axis);
+        if d > best {
+            best = d;
+            n = axis;
+        }
+    }
+    let hi = -a.lower(-n);
+    let lo = b.lower(n);
+    let scale = max_f64(hi - a.lower(n), -b.lower(-n) - lo).abs();
+    let tol = 4. * f64::from(f32::EPSILON) * scale;
+    if best > f64::from(proximity) + tol {
+        return None;
+    }
+    // For penetration, a shallower edge cross axis rules out a face patch.
+    if best < -tol {
+        for u in a.edges() {
+            for v in b.edges() {
+                let axis = u.cross(v).normalize_or_zero();
+                if axis != DVec3::ZERO && max_f64(gap(axis), gap(-axis)) > best + tol {
+                    return None;
+                }
+            }
+        }
+    }
+    let facing = |h: &Placed<'_>, dir: DVec3| {
+        let (i, &normal) = h
+            .normals
+            .iter()
+            .enumerate()
+            .max_by(|(_, x), (_, y)| x.dot(dir).total_cmp(&y.dot(dir)))?;
+        (normal.dot(dir) > 0.
+            && normal.cross(dir).length_squared()
+                <= 64. * f64::from(f32::EPSILON) * f64::from(f32::EPSILON))
+        .then(|| h.face(i))
+    };
+    let reference = facing(&a, n)?;
+    let subject = facing(&b, -n)?;
+    let mut src = vec![ClipVertex::default(); reference.len() + subject.len()];
+    let mut dst = src.clone();
+    let mut count = subject.len();
+    let plane = (hi + lo) * 0.5;
+    for (slot, p) in src.iter_mut().zip(subject) {
+        slot.p = p + n * (plane - p.dot(n));
+    }
+    for (i, &p) in reference.iter().enumerate() {
+        let inward = n.cross(reference[(i + 1) % reference.len()] - p);
+        count = clip_plane(&src[..count], &mut dst, 0, |q| inward.dot(q - p), |q| q)?;
+        if count < 3 {
+            return None;
+        }
+        core::mem::swap(&mut src, &mut dst);
+    }
+    let p = src[0].p;
+    let mut twice_area = 0.;
+    let mut moment = DVec3::ZERO;
+    for pair in src[1..count].windows(2) {
+        let u = pair[0].p - p;
+        let v = pair[1].p - p;
+        let w = u.cross(v).dot(n).abs();
+        twice_area += w;
+        moment += (u + v) * w;
+    }
+    let area = (twice_area * 0.5) as f32;
+    if area <= 0. || !area.is_finite() {
+        return None;
+    }
+    let centroid = narrow(origin + p + moment / (3. * twice_area));
+    centroid.is_finite().then_some(ConvexInterface3d {
+        normal: narrow(n),
+        centroid,
+        area,
+    })
+}

@@ -10,10 +10,10 @@ mod types;
 mod tests;
 
 pub use planes::{ConstraintPlane3d, InternalEdgeRemovingCollector3d, solve_planes_3d};
-pub(crate) use project::project_precise;
 pub use project::{
     distance_to_point_3d, project_point_3d, project_point_bounded_3d, try_project_point_3d,
 };
+pub(crate) use project::{project_convex_local, project_precise};
 pub use rounded_box::LinearRoundedBoxSweep3d;
 pub use types::{PointProjection3d, ShapeCastHit3d, ShapeCastStatus, cmp_cast_hit_3d};
 

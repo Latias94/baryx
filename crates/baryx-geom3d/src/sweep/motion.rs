@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     BackFaceMode, FeatureId3d, Shape3d, ShapeQueryOptions3d,
-    gjk::{ConvexSupport3d, InflatedSupport, cast_core, convex},
+    gjk::{CastCache, ConvexSupport3d, InflatedSupport, ShapeSupport, convex},
     manifold::{collide_shapes_3d_with_options, triangle_patch_with_options},
     precision::{narrow, rotate, wide},
     trimesh::SurfaceTriangle,
@@ -574,12 +574,18 @@ impl<'a> Motion<'a> {
                 initial_time = Some(self.box_arc_prefix(cube.half_extents, &tri, f.normal)?);
             }
         }
-        self.advance(&f.vertices, None, Some(f), back_face_mode, initial_time)
+        self.advance(
+            &ShapeSupport::Triangle(&f.vertices),
+            None,
+            Some(f),
+            back_face_mode,
+            initial_time,
+        )
     }
 
     pub(super) fn advance(
         &self,
-        b: &dyn ConvexSupport3d,
+        b: &ShapeSupport<'_>,
         solid: Option<&Shape3d>,
         face: Option<SurfaceTriangle>,
         back_face_mode: BackFaceMode,
@@ -621,6 +627,7 @@ impl<'a> Motion<'a> {
             && wide(self.angular).cross(motion) == DVec3::ZERO;
         let mut endpoint = None;
         let mut passing_back = false;
+        let mut cache = CastCache::default();
         for _ in 0..self.iterations {
             let (q, arm) = self.rotation_at(angle, time);
             let qa = Transform3 { p: Vec3::ZERO, q };
@@ -656,7 +663,7 @@ impl<'a> Motion<'a> {
             let (delta, core_a, core_b) = if linear_toi {
                 (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO)
             } else {
-                cast_core(&a, qa, b, tb)?
+                cache.project(a.inner, qa, *b, tb)?
             };
             let mut gap = delta.length() - a.radius() - b.radius();
             if !gap.is_finite() {
@@ -795,7 +802,7 @@ impl<'a> Motion<'a> {
                         }
                     }
                     if unresolved {
-                        let epa_m = crate::gjk::collide_convex_gjk_epa(&a, qa, b, tb, f32::MAX);
+                        let epa_m = crate::gjk::collide_supports(&a, qa, b, tb, f32::MAX);
                         if let Some(p) = epa_m.points().first()
                             && epa_m.normal != Vec3::ZERO
                             && epa_m.normal.is_finite()

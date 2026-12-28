@@ -152,26 +152,12 @@ pub(crate) fn project_triangle_into(
     if dx * dx + dy * dy + dz * dz > *best_d2 {
         return;
     }
-    let edges = [(a, b), (b, c), (c, a)];
-    let n = crate::trimesh::area_vector(f.vertices);
-    let mut test = |q: DVec3| {
-        let delta = p - q;
-        let d = delta.length_squared();
-        if d <= *best_d2 && best.is_none_or(|(_, _, old_id)| (d, f.id) < (*best_d2, old_id)) {
-            *best_d2 = d;
-            *best = Some((q, if d == 0.0 { f.normal } else { unit(delta) }, f.id));
-        }
-    };
-    if n.length_squared() > 0.0
-        && edges
-            .iter()
-            .all(|&(u, v)| (v - u).cross(p - u).dot(n) >= 0.0)
-    {
-        test(p - (n * ((p - a).dot(n) / n.length_squared())));
-    } else {
-        for (u, v) in edges {
-            test(closest_segment(u, v, p));
-        }
+    let (q, _) = crate::precision::closest_point_on_triangle_f64(p, a, b, c);
+    let delta = p - q;
+    let d = delta.length_squared();
+    if d <= *best_d2 && best.is_none_or(|(_, _, id)| (d, f.id) < (*best_d2, id)) {
+        *best_d2 = d;
+        *best = Some((q, if d == 0. { f.normal } else { unit(delta) }, f.id));
     }
 }
 pub(crate) fn grid_world_aabb(b: Aabb3, tf: Transform3) -> Aabb3 {

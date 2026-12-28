@@ -731,65 +731,22 @@ fn quick_hull(v: &[Vec3], tolerance: f32) -> Result<Vec<Vec<usize>>, PhysicsErro
     let extent = (wide(vmax) - wide(vmin)) * 0.5;
     let max_extent = (extent.x + extent.y + extent.z) as f32;
     let eps = max_f32(tolerance, 4.0 * f32::EPSILON * max_extent);
-    let farthest = |score: &dyn Fn(Vec3) -> f32| {
-        let mut best = (0, 0.0);
-        for (i, &p) in v.iter().enumerate() {
-            let d = score(p);
-            if d > best.1 {
-                best = (i, d)
-            }
-        }
-        best
-    };
-    let a = 0;
-    let (b, _) = farthest(&|p| (p - v[a]).length_squared());
-    let (c, _) = farthest(&|p| (p - v[a]).cross(v[b] - v[a]).length_squared());
-    let base = Triangle::new(v, [a, b, c])?;
-    let (d, height) = farthest(&|p| abs_f32(base.distance(v, p)));
-    if height < eps {
-        return Err(DegenerateShape);
+    let points: Vec<_> = v.iter().map(|&p| wide(p) - wide(vmin)).collect();
+    let hull = crate::quickhull::build(
+        &points,
+        points.len(),
+        eps as f64,
+        crate::quickhull::HullPolicy::Ordered,
+    )
+    .ok_or(DegenerateShape)?;
+    if hull.faces.len() > u16::MAX as usize {
+        return Err(CapacityExceeded);
     }
-    let mut tris = Vec::new();
-    for [i, j, k, other] in [[a, b, c, d], [a, d, b, c], [a, c, d, b], [b, d, c, a]] {
-        let mut t = Triangle::new(v, [i, j, k])?;
-        if t.distance(v, v[other]) > 0.0 {
-            t = Triangle::new(v, [j, i, k])?
-        }
-        tris.push(t);
-    }
-    // A face with no outside points remains final under all later expansions.
-    let mut cursor = 0;
-    let mut used = vec![false; v.len()];
-    for i in [a, b, c, d] {
-        used[i] = true
-    }
-    while cursor < tris.len() {
-        let face = tris[cursor];
-        let (eye, gap) = farthest(&|p| face.distance(v, p));
-        if gap <= eps {
-            cursor += 1;
-            continue;
-        }
-        if used[eye] {
-            return Err(DegenerateShape);
-        }
-        used[eye] = true;
-        let mut horizon = BTreeMap::new();
-        tris.retain(|t| {
-            if t.distance(v, v[eye]) > eps {
-                t.toggle(&mut horizon);
-                false
-            } else {
-                true
-            }
-        });
-        for ((i, j), ()) in horizon {
-            tris.push(Triangle::new(v, [i, j, eye])?)
-        }
-        if tris.len() > u16::MAX as usize {
-            return Err(CapacityExceeded);
-        }
-    }
+    let mut tris = hull
+        .faces
+        .iter()
+        .map(|f| Triangle::new(v, f.tri))
+        .collect::<Result<Vec<_>, _>>()?;
     // Cancel internal diagonals in each supporting plane, then follow its single boundary.
     let mut polygons = Vec::new();
     while let Some(seed) = tris.pop() {

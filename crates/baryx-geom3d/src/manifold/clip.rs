@@ -9,10 +9,12 @@ use super::{
 use crate::{
     Shape3d,
     hull::{BOX_FACES, box_vertex},
-    local, world,
+    local,
+    precision::{narrow, wide},
+    world,
 };
 use baryx_foundation::{
-    math::{Transform3, Vec3, abs_f32, max_f32, min_f32, sqrt_f32},
+    math::{DVec3, Transform3, Vec3, abs_f32, max_f32, min_f32, sqrt_f32},
     simd::SimdMode,
 };
 
@@ -21,17 +23,19 @@ const FACE_SAMPLES: usize = 32;
 const CLIP_CAPACITY: usize = 2 * FACE_SAMPLES;
 
 /// Stack-allocated world-space supporting face or clipped polygon.
-pub(super) struct SupportingFace {
-    vertices: [Vec3; CLIP_CAPACITY],
+pub(super) struct SupportingFace<const N: usize = CLIP_CAPACITY> {
+    vertices: [Vec3; N],
     count: usize,
     // Sampling domain survives polygon clipping, independent of vertex order.
     cap_domain: u8,
+    flat_cap: Option<(Vec3, Vec3, f32)>,
 }
-impl SupportingFace {
+impl<const N: usize> SupportingFace<N> {
     pub(super) const EMPTY: Self = Self {
-        vertices: [Vec3::ZERO; CLIP_CAPACITY],
+        vertices: [Vec3::ZERO; N],
         count: 0,
         cap_domain: 0,
+        flat_cap: None,
     };
     pub(super) fn push(&mut self, v: Vec3) {
         if self.count < self.vertices.len() {
@@ -39,7 +43,18 @@ impl SupportingFace {
             self.count += 1;
         }
     }
-    fn slice(&self) -> &[Vec3] {
+    // Fit the plane from the whole loop, avoiding a nearly collinear first triple.
+    fn projector(&self, dir: Vec3) -> Option<impl Fn(DVec3) -> Vec3> {
+        let origin = wide(self.vertices[0]);
+        let normal = self.slice()[1..].windows(2).fold(DVec3::ZERO, |sum, e| {
+            sum + (wide(e[0]) - origin).cross(wide(e[1]) - origin)
+        });
+        let dir = wide(dir);
+        let d = dir.dot(normal);
+        (d * d > 1e-6 * normal.length_squared())
+            .then_some(move |p: DVec3| narrow(p - dir * ((p - origin).dot(normal) / d)))
+    }
+    pub(super) fn slice(&self) -> &[Vec3] {
         &self.vertices[..self.count]
     }
 }
@@ -55,6 +70,7 @@ pub(super) fn supporting_face_along(
 ) {
     out.count = 0;
     out.cap_domain = 0;
+    out.flat_cap = None;
     let d = tf.q.inv_rotate(outward_dir).normalize_or_zero();
     if d == Vec3::ZERO {
         return;
@@ -104,6 +120,13 @@ pub(super) fn supporting_face_along(
                 } else {
                     Vec3::X
                 };
+                if !aligned {
+                    out.flat_cap = Some((
+                        world(tf, Vec3::Y * cap_y) + inflate,
+                        tf.q.rotate(Vec3::Y) * if d.y >= 0. { 1. } else { -1. },
+                        c.radius,
+                    ));
+                }
                 // CCW winding when viewed from outside (+outward_dir).
                 let v = if d.y >= 0.0 {
                     Vec3::new(u.z, 0.0, -u.x)
@@ -233,6 +256,7 @@ pub(super) fn supporting_face_triangle(
 ) {
     out.count = 0;
     out.cap_domain = 0;
+    out.flat_cap = None;
     let wn = tf.q.rotate(tri_normal);
     if wn.dot(outward_dir) >= 0.0 {
         for p in v {
@@ -251,85 +275,102 @@ pub(super) fn supporting_face_triangle(
 const REFERENCE: u8 = FACE_SAMPLES as u8;
 const VERTEX: u8 = CLIP_CAPACITY as u8;
 #[derive(Clone, Copy, Default)]
-struct ClipVertex {
-    p: Vec3,
-    incoming: u8,
-    tag: [u8; 2],
+pub(super) struct ClipVertex {
+    pub p: DVec3,
+    pub incoming: u8,
+    pub tag: [u8; 2],
 }
 
-fn clip_poly_vs_poly<'a>(
-    poly_to_clip: &[Vec3],
-    clip_poly: &[Vec3],
-    proj_dir: Vec3,
-    mut src: &'a mut [ClipVertex; CLIP_CAPACITY],
-    mut dst: &'a mut [ClipVertex; CLIP_CAPACITY],
-) -> &'a [ClipVertex] {
-    let mut count = poly_to_clip.len();
-    for (i, &p) in poly_to_clip.iter().enumerate() {
-        src[i] = ClipVertex {
-            p,
-            incoming: ((i + count - 1) % count) as u8,
+// One Sutherland-Hodgman step. Strict crossings avoid emitting a vertex
+// twice at a plane boundary. Keep intersections wide until the final plane.
+pub(super) fn clip_plane(
+    src: &[ClipVertex],
+    dst: &mut [ClipVertex],
+    plane: u8,
+    distance: impl Fn(DVec3) -> f64,
+    pin: impl Fn(DVec3) -> DVec3,
+) -> Option<usize> {
+    let Some(last) = src.last() else {
+        return Some(0);
+    };
+    let mut prev = last.p;
+    let mut x = distance(prev);
+    let mut len = 0;
+    for &cur in src {
+        let y = distance(cur.p);
+        if (x < 0. && y > 0.) || (x > 0. && y < 0.) {
+            *dst.get_mut(len)? = ClipVertex {
+                p: pin(prev + (cur.p - prev) * (x / (x - y))),
+                incoming: if x < 0. { plane } else { cur.incoming },
+                tag: [cur.incoming, plane],
+            };
+            len += 1;
+        }
+        if y >= 0. {
+            *dst.get_mut(len)? = if x < 0. && y == 0. {
+                ClipVertex {
+                    incoming: plane,
+                    ..cur
+                }
+            } else {
+                cur
+            };
+            len += 1;
+        }
+        prev = cur.p;
+        x = y;
+    }
+    Some(len)
+}
+
+pub(super) fn clip_polygon<'a>(
+    incident: &[Vec3],
+    reference: &[Vec3],
+    dir: Vec3,
+    mut src: &'a mut [ClipVertex],
+    mut dst: &'a mut [ClipVertex],
+    edge: impl Fn(bool, usize) -> u8,
+) -> Option<&'a [ClipVertex]> {
+    let mut count = incident.len();
+    for (i, &p) in incident.iter().enumerate() {
+        *src.get_mut(i)? = ClipVertex {
+            p: wide(p),
+            incoming: edge(false, (i + count - 1) % count),
             tag: [VERTEX, i as u8],
         };
     }
-    let m = clip_poly.len();
+    let m = reference.len();
     for i in 0..m {
         if count < 2 {
-            return &[];
+            return Some(&[]);
         }
-        let e1 = clip_poly[i];
-        let e2 = clip_poly[(i + 1) % m];
-        // Inward plane normal when clip_poly is CCW viewed from -proj_dir or +proj_dir:
-        // verify orientation against clip_poly's third vertex so winding never inverts clipping!
-        let mut clip_n = (e2 - e1).cross(proj_dir);
-        let probe = clip_poly[(i + 2) % m] - e1;
-        if clip_n.dot(probe) < 0.0 {
-            clip_n = -clip_n;
+        let p = wide(reference[i]);
+        let mut side = (wide(reference[(i + 1) % m]) - p).cross(wide(dir));
+        if side.dot(wide(reference[(i + 2) % m]) - p) < 0. {
+            side = -side;
         }
-        if clip_n.length_squared() <= 1.0e-12 {
-            continue;
-        }
-        let plane = REFERENCE + i as u8;
-        let mut len = 0;
-        let mut emit = |v| {
-            if let Some(slot) = dst.get_mut(len) {
-                *slot = v;
-                len += 1;
-            }
-        };
-        let mut prev = src[count - 1].p;
-        let mut prev_d = (prev - e1).dot(clip_n);
-        for &cur in &src[..count] {
-            let cur_d = (cur.p - e1).dot(clip_n);
-            let entering = prev_d < 0. && cur_d >= 0.;
-            if (entering && cur_d > 0.) || (prev_d > 0. && cur_d < 0.) {
-                let denom = prev_d - cur_d;
-                if abs_f32(denom) > 1.0e-20 {
-                    emit(ClipVertex {
-                        p: prev + (cur.p - prev) * (prev_d / denom),
-                        incoming: if entering { plane } else { cur.incoming },
-                        tag: [cur.incoming, plane],
-                    });
-                }
-            }
-            if cur_d >= 0. {
-                // Entering exactly at a source vertex changes only its incoming edge.
-                emit(if entering && cur_d == 0. {
-                    ClipVertex {
-                        incoming: plane,
-                        ..cur
-                    }
-                } else {
-                    cur
-                });
-            }
-            prev = cur.p;
-            prev_d = cur_d;
-        }
-        count = len;
+        count = clip_plane(
+            &src[..count],
+            dst,
+            edge(true, i),
+            |q| side.dot(q - p),
+            |q| q,
+        )?;
         core::mem::swap(&mut src, &mut dst);
     }
-    if count < 2 { &[] } else { &src[..count] }
+    Some(&src[..count])
+}
+fn clip_poly_vs_poly<'a>(
+    incident: &[Vec3],
+    reference: &[Vec3],
+    dir: Vec3,
+    src: &'a mut [ClipVertex],
+    dst: &'a mut [ClipVertex],
+) -> &'a [ClipVertex] {
+    clip_polygon(incident, reference, dir, src, dst, |r, i| {
+        if r { REFERENCE + i as u8 } else { i as u8 }
+    })
+    .unwrap_or(&[])
 }
 
 fn clip_segment_vs_poly(
@@ -337,17 +378,26 @@ fn clip_segment_vs_poly(
     clip_poly: &[Vec3],
     proj_dir: Vec3,
 ) -> Option<[(Vec3, u8); 2]> {
+    clip_segment(seg, clip_poly.len(), |i| clip_poly[i], proj_dir)
+}
+
+pub(super) fn clip_segment(
+    seg: [Vec3; 2],
+    m: usize,
+    vertex: impl Fn(usize) -> Vec3,
+    proj_dir: Vec3,
+) -> Option<[(Vec3, u8); 2]> {
     let mut tags = [0, 1];
-    let mut lo = 0.0_f32;
-    let mut hi = 1.0_f32;
-    let [p, q] = seg;
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    let [p, q] = seg.map(wide);
     let d = q - p;
-    let m = clip_poly.len();
+
     for i in 0..m {
-        let e1 = clip_poly[i];
-        let e2 = clip_poly[(i + 1) % m];
-        let mut outward = (e2 - e1).cross(proj_dir);
-        let probe = clip_poly[(i + 2) % m] - e1;
+        let e1 = wide(vertex(i));
+        let e2 = wide(vertex((i + 1) % m));
+        let mut outward = (e2 - e1).cross(wide(proj_dir));
+        let probe = wide(vertex((i + 2) % m)) - e1;
         if outward.dot(probe) > 0.0 {
             outward = -outward;
         }
@@ -358,16 +408,16 @@ fn clip_segment_vs_poly(
         }
         if x > 0.0 && x / (x - y) > lo {
             lo = x / (x - y);
-            tags[0] = REFERENCE + i as u8;
+            tags[0] = REFERENCE.wrapping_add(i as u8);
         } else if y > 0.0 && x / (x - y) < hi {
             hi = x / (x - y);
-            tags[1] = REFERENCE + i as u8;
+            tags[1] = REFERENCE.wrapping_add(i as u8);
         }
         if lo > hi {
             return None;
         }
     }
-    Some([(p + d * lo, tags[0]), (p + d * hi, tags[1])])
+    Some([(narrow(p + d * lo), tags[0]), (narrow(p + d * hi), tags[1])])
 }
 
 /// Unified multi-point manifold enrichment from two supporting faces (Jolt `ManifoldBetweenTwoFaces`
@@ -380,10 +430,30 @@ pub(super) fn clip_supporting_faces(
     base: Manifold3d,
     limit: f32,
 ) -> Manifold3d {
-    if base.point_count == 0 || face_a.count < 2 || face_b.count < 2 {
+    if face_a.count < 2 || face_b.count < 2 {
         return base;
     }
     let n = base.normal;
+    // A flat circular face has no preferred azimuth. Anchor its samples to
+    // the reference edge so spinning the cylinder does not shuffle contacts.
+    let mut aligned = SupportingFace::EMPTY;
+    let face_b = if let Some((center, axis, radius)) = face_b.flat_cap
+        && face_a.count >= 3
+    {
+        let tangent = face_a.vertices[1] - face_a.vertices[0];
+        let u = crate::unit_or(
+            tangent - axis * tangent.dot(axis),
+            crate::perpendicular(axis),
+        );
+        let v = axis.cross(u);
+        for (x, y) in OCT {
+            aligned.push(center + (u * x + v * y) * radius);
+        }
+        aligned.cap_domain = face_b.cap_domain;
+        &aligned
+    } else {
+        face_b
+    };
     let mut cands = [ManifoldPoint3d::default(); CLIP_CAPACITY + 4];
     let mut cand_count = 0usize;
     let mut push_pair = |wa: Vec3, wb: Vec3, tag: [u8; 2]| {
@@ -456,45 +526,31 @@ pub(super) fn clip_supporting_faces(
         let mut src = [ClipVertex::default(); CLIP_CAPACITY];
         let mut dst = [ClipVertex::default(); CLIP_CAPACITY];
         let clipped = clip_poly_vs_poly(face_b.slice(), face_a.slice(), n, &mut src, &mut dst);
-        let origin = face_a.vertices[0];
-        let plane_n = (face_a.vertices[1] - origin).cross(face_a.vertices[2] - origin);
-        let denom = n.dot(plane_n);
-        if abs_f32(denom) > 1.0e-3 * plane_n.length() {
-            for &ClipVertex { p: pb, tag, .. } in clipped {
-                let dist = (pb - origin).dot(plane_n) / denom;
-                let pa = pb - n * dist;
-                push_pair(pa, pb, tag);
-            }
+        let Some(project) = face_a.projector(n) else {
+            return base;
+        };
+        for &ClipVertex { p, tag, .. } in clipped {
+            push_pair(project(p), narrow(p), tag);
         }
-    } else if face_a.count >= 3 && face_b.count == 2 {
-        // Polygon A vs segment B.
+    } else {
+        let flip = face_a.count == 2;
+        let (poly, line) = if flip {
+            (face_b, face_a)
+        } else {
+            (face_a, face_b)
+        };
         if let Some(seg) =
-            clip_segment_vs_poly([face_b.vertices[0], face_b.vertices[1]], face_a.slice(), n)
+            clip_segment_vs_poly([line.vertices[0], line.vertices[1]], poly.slice(), n)
         {
-            let origin = face_a.vertices[0];
-            let plane_n = (face_a.vertices[1] - origin).cross(face_a.vertices[2] - origin);
-            let denom = n.dot(plane_n);
-            if abs_f32(denom) > 1.0e-3 * plane_n.length() {
-                for (pb, tag) in seg {
-                    let dist = (pb - origin).dot(plane_n) / denom;
-                    let pa = pb - n * dist;
-                    push_pair(pa, pb, [VERTEX + 2, tag]);
-                }
-            }
-        }
-    } else if face_a.count == 2 && face_b.count >= 3 {
-        // Segment A vs polygon B.
-        if let Some(seg) =
-            clip_segment_vs_poly([face_a.vertices[0], face_a.vertices[1]], face_b.slice(), n)
-        {
-            let origin = face_b.vertices[0];
-            let plane_n = (face_b.vertices[1] - origin).cross(face_b.vertices[2] - origin);
-            let denom = n.dot(plane_n);
-            if abs_f32(denom) > 1.0e-3 * plane_n.length() {
-                for (pa, tag) in seg {
-                    let dist = (origin - pa).dot(plane_n) / denom;
-                    let pb = pa + n * dist;
-                    push_pair(pa, pb, [VERTEX + 3, tag]);
+            let Some(project) = poly.projector(n) else {
+                return base;
+            };
+            for (p, tag) in seg {
+                let q = project(wide(p));
+                if flip {
+                    push_pair(p, q, [VERTEX + 3, tag]);
+                } else {
+                    push_pair(q, p, [VERTEX + 2, tag]);
                 }
             }
         }
@@ -610,7 +666,7 @@ mod tests {
         assert!(clipped.len() > FACE_SAMPLES);
         for n in [Vec3::X, -Vec3::X, Vec3::Z, -Vec3::Z] {
             assert!(a.slice().iter().any(|v| v.dot(n) > 0.9999));
-            assert!(clipped.iter().any(|v| v.p.dot(n) > 0.98));
+            assert!(clipped.iter().any(|v| v.p.dot(wide(n)) > 0.98));
         }
     }
 }
