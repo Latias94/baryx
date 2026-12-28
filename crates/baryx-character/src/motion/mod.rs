@@ -1,4 +1,6 @@
 mod constraints;
+#[cfg(test)]
+mod contact_refresh;
 mod contacts;
 mod dynamics;
 mod ground;
@@ -369,7 +371,7 @@ pub(crate) struct Scratch<V: Vector, P> {
 }
 
 impl<V: Vector, P> Scratch<V, P> {
-    // Shape swaps and motion solves share one staging buffer and never nest.
+    // Contact refreshes, shape swaps and motion solves share one buffer and never nest.
     // A failed solve or follow-up query leaves the published contacts intact.
     pub(crate) fn stage_contacts<T>(
         &mut self,

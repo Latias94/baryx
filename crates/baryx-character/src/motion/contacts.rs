@@ -540,26 +540,30 @@ pub(crate) fn refresh_velocity<V: Vector, P: Position<V>>(
     velocity_at: impl FnOnce(CharacterContact<V, P>) -> Result<Option<V>>,
 ) -> Result {
     // A world query cannot refresh a peer. Its cached support may be an average.
-    if state.support.is_none_or(|contact| contact.peer.is_some()) {
-        return Ok(());
-    }
     let mut next = *state;
-    if let Some(contact) = &mut next.support {
-        if let Some(velocity) = velocity_at(*contact)? {
-            finite(velocity.finite())?;
-            contact.velocity = velocity.clean();
-        } else {
-            next.velocity = (state.velocity + state.carry()).clean();
-            next.detach();
-        }
+    let Some(primary) = next
+        .support
+        .as_mut()
+        .filter(|contact| contact.peer.is_none())
+    else {
+        return Ok(());
+    };
+    // The support normal may be averaged. Conveyor tangents use the surface's own normal.
+    let sample = active
+        .entries
+        .iter_mut()
+        .find(|c| c.identity_key() == primary.identity_key());
+    let surface = sample.as_deref().copied().unwrap_or(*primary);
+    if let Some(velocity) = velocity_at(surface)? {
+        finite(velocity.finite())?;
+        primary.velocity = velocity.clean();
+    } else {
+        next.velocity = (state.velocity + state.carry()).clean();
+        next.detach();
     }
     finite((next.velocity + next.carry()).finite())?;
     if let Some(primary) = next.support {
-        if let Some(sample) = active
-            .entries
-            .iter_mut()
-            .find(|c| c.identity_key() == primary.identity_key())
-        {
+        if let Some(sample) = sample {
             sample.velocity = primary.velocity;
         }
         if let SupportHistory::Complete { refreshed, .. } = &mut next.support_history {
@@ -579,37 +583,39 @@ pub(crate) fn refresh_contacts<V: Vector, P: Position<V>, S: Scene<V, P>>(
     listener: &mut impl CharacterContactListener<V, P>,
     scratch: &mut Scratch<V, P>,
 ) -> Result {
-    scratch.ignored_contacts.clear();
-    active.clear();
-    let world_vel = (state.velocity + state.carry()).clean();
-    let exceeded = gather_contacts(
-        cfg,
-        state.position,
-        0.,
-        None,
-        None,
-        None,
-        scene,
-        listener,
-        scratch,
-        active,
-    )?;
-    state.max_hits_exceeded = exceeded;
-    let was_grounded = state.ground == GroundState::OnGround;
-    let initial_jumping = state.velocity.dot(cfg.up) > DEPART_DEADBAND;
-    classify_ground(
-        cfg,
-        state,
-        world_vel,
-        was_grounded,
-        initial_jumping,
-        scene,
-        scratch,
-        None,
-        active,
-    );
-    active.canonicalize();
-    finite((state.velocity + state.carry()).finite())?;
+    // Support history indexes the canonical contacts, so publish them together.
+    let mut next = *state;
+    scratch.stage_contacts(|pending, scratch| {
+        scratch.ignored_contacts.clear();
+        pending.clear();
+        next.max_hits_exceeded = gather_contacts(
+            cfg,
+            state.position,
+            0.,
+            None,
+            None,
+            None,
+            scene,
+            listener,
+            scratch,
+            pending,
+        )?;
+        classify_ground(
+            cfg,
+            &mut next,
+            (state.velocity + state.carry()).clean(),
+            state.ground == GroundState::OnGround,
+            state.velocity.dot(cfg.up) > DEPART_DEADBAND,
+            scene,
+            scratch,
+            None,
+            pending,
+        );
+        pending.canonicalize();
+        finite((next.velocity + next.carry()).finite())
+    })?;
+    scratch.commit_contacts(active);
+    *state = next;
     Ok(())
 }
 
