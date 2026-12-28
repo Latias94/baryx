@@ -128,8 +128,10 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         for buffer in buffers {
             for entry in &buffer.writes {
-                let CommandEntry3d::Body(id, op) = entry else {
-                    continue;
+                let (id, op) = match entry {
+                    CommandEntry3d::Body(id, op) => (id, op),
+                    #[cfg(feature = "articulation")]
+                    CommandEntry3d::Articulation(_, _) => continue,
                 };
                 let BodyRef3d::Live(id) = *id else { continue };
                 let slot = self.s.slot(id)?;
