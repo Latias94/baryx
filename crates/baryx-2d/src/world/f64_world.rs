@@ -12,6 +12,7 @@ pub(super) fn canonical_position(p: DVec2) -> DVec2 {
 pub struct World2dF64Snapshot {
     pub(super) origin: DVec2,
     pub(super) world_positions: Vec<DVec2>,
+    pub(super) previous: Vec<DVec2>,
     pub(super) inner: World2dSnapshot,
 }
 
@@ -51,11 +52,13 @@ impl World2dF64 {
     /// Previous pose in absolute coordinates.
     pub fn body_prev_transform(&self, id: BodyId) -> Option<WorldTransform2F64> {
         let prev = self.inner.body_prev_transform(id)?;
-        let current = self.inner.body_transform(id)?;
-        let p = self.moves.iter().find(|m| m.body_id == id).map_or_else(
-            || self.world_positions[id.index as usize].offset(prev.p - current.p),
-            |m| m.prev_transform.p,
-        );
+        let i = id.index as usize;
+        // Older binary states may omit the previous table before the first step.
+        let p = self
+            .previous
+            .get(i)
+            .copied()
+            .unwrap_or(self.world_positions[i]);
         Some(WorldTransform2F64 { p, q: prev.q })
     }
 
@@ -133,6 +136,11 @@ impl World2dF64 {
             self.world_positions.resize(idx + 1, DVec2::ZERO);
         }
         self.world_positions[idx] = world_pos;
+        if self.previous.len() < self.world_positions.len() {
+            self.previous
+                .extend_from_slice(&self.world_positions[self.previous.len()..]);
+        }
+        self.previous[idx] = world_pos;
         Ok(id)
     }
 
@@ -732,6 +740,7 @@ impl World2dF64 {
     /// Capture into a reusable slot, replacing any previous contents.
     pub fn capture_snapshot(&self, dst: &mut World2dF64Snapshot) {
         dst.origin = self.origin;
+        dst.previous.clone_from(&self.previous);
         dst.world_positions.clear();
         dst.world_positions.extend_from_slice(&self.world_positions);
         self.inner.capture_snapshot(&mut dst.inner);
@@ -747,14 +756,14 @@ impl World2dF64 {
         let mut before = World2dF64Snapshot::default();
         self.capture_snapshot(&mut before);
         let moves = self.moves.clone();
-        let previous = self.previous.clone();
-        let publication = self.inner.sync_publication();
+        let mut publication = self.inner.sync_publication();
         let result = run(self);
         if result.is_err() {
+            // A whole-world decode may have replaced the binding identity.
+            self.inner.custom.owner = publication.owner.take();
             self.restore_snapshot(&before)?;
             self.inner.restore_publication(publication, &before.inner);
             self.moves = moves;
-            self.previous = previous;
         }
         result
     }
@@ -763,7 +772,6 @@ impl World2dF64 {
     /// Restore authoritative positions only after successful world restoration.
     pub fn restore_snapshot(&mut self, snapshot: &World2dF64Snapshot) -> Result<(), PhysicsError> {
         self.restore_state(snapshot)?;
-        self.previous.clear();
         self.moves.clear();
         self.inner.finish_snapshot_restore();
         Ok(())
@@ -774,6 +782,7 @@ impl World2dF64 {
         snapshot: &World2dF64Snapshot,
     ) -> Result<(), PhysicsError> {
         self.inner.restore_state(&snapshot.inner)?;
+        self.previous.clone_from(&snapshot.previous);
         self.origin = snapshot.origin;
         self.world_positions.clear();
         self.world_positions

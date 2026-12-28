@@ -223,7 +223,7 @@ impl World2d {
         let sensor = shape.is_sensor;
         let old_tf = core::mem::replace(&mut shape.local_transform, tf);
         let old_aabb = core::mem::replace(&mut shape.aabb, aabb);
-        if let Err(e) = self.finish_fixture_change(id, old_aabb, sensor) {
+        if let Err(e) = self.finish_fixture_change(id, old_aabb, sensor, sensor) {
             self.shapes[i].local_transform = old_tf;
             self.shapes[i].aabb = old_aabb;
             return Err(e);

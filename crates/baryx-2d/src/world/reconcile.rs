@@ -438,6 +438,7 @@ impl World2dF64 {
     /// Invalidate the checkpoint and detach its shared pages for reuse.
     pub fn recycle_snapshot(&mut self, snap: &mut World2dF64Snapshot) {
         self.inner.recycle_snapshot(&mut snap.inner);
+        snap.previous.clear();
         snap.world_positions.clear();
         snap.origin = DVec2::ZERO;
     }

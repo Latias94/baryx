@@ -292,7 +292,6 @@ impl World2d {
         &mut self,
         hooks: &dyn PhysicsHooks2d,
     ) -> Result<(), PhysicsError> {
-        self.disabled_pairs.clear();
         let cached_len = self.hook_cache.len();
         // Pass 1: Tier-2 `modify_solver_contacts` on uncached solid pairs; replay cached pairs.
         for c in &mut self.contacts {

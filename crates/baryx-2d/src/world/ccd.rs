@@ -335,6 +335,7 @@ impl World2d {
                     let j = o.body_id.index as usize;
                     if !s.is_sensor
                         && !o.is_sensor
+                        && contacts::padded_bounds(o.aabb, &self.config).intersects(swept)
                         && !self.ignored.contains(s.body_id, o.body_id)
                         && !self.bodies[j].awake
                         && self
@@ -1034,18 +1035,7 @@ impl World2d {
                 )) {
                     return;
                 }
-                if recasts.counts[i] == RECAST_BUDGET {
-                    let key = ContactKey2d::new(id, other);
-                    if self.allowed_pair(key, opt.filter).is_some()
-                        && self.disabled_pairs.binary_search(&key).is_err()
-                    {
-                        recasts.counts[i] += 1;
-                        recasts.stopped.push(i);
-                    }
-                    return;
-                }
-                recasts.counts[i] += 1;
-                if let Some(mut hit) = self.fixture_impact(sweep, other, opt) {
+                if let Some(mut hit) = self.fixture_impact(sweep, other, opt, Some(recasts)) {
                     hit.hit.fraction = t + (1. - t) * hit.hit.fraction;
                     hits.push(hit);
                 }
@@ -1105,7 +1095,7 @@ impl World2d {
                     return;
                 }
 
-                if let Some(hit) = self.fixture_impact(sweep, other, opt) {
+                if let Some(hit) = self.fixture_impact(sweep, other, opt, None) {
                     hits.push(hit);
                 }
             };
@@ -1284,6 +1274,7 @@ impl World2d {
         sweep: FixtureSweep,
         other: u32,
         opt: &SweepOptions<'_>,
+        recasts: Option<&mut RecastScratch>,
     ) -> Option<Impact> {
         let FixtureSweep {
             id,
@@ -1337,6 +1328,15 @@ impl World2d {
             || (opt.hooks.is_some() && self.disabled_pairs.binary_search(&key).is_ok())
         {
             return None;
+        }
+        // Charge only eligible pairs, including the one that triggers a conservative stop.
+        if let Some(recasts) = recasts {
+            let i = moving.body_id.index as usize;
+            recasts.counts[i] += 1;
+            if recasts.counts[i] > RECAST_BUDGET {
+                recasts.stopped.push(i);
+                return None;
+            }
         }
         let tb = &self.bodies[ti];
         let elapsed = if frozen_target { 1. } else { elapsed };

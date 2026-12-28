@@ -78,8 +78,15 @@ pub(super) fn encode(
     #[cfg(feature = "f64-world")]
     if let Some(h) = hybrid {
         write_len(&mut w, h.previous.len())?;
-        for &p in &h.previous {
-            write_dvec2(&mut w, p)?;
+        for (i, &p) in h.previous.iter().enumerate() {
+            // V1 left the history of unmoved static bodies zero-filled. Their
+            // position is already stored at full precision in the body section.
+            let redundant = world
+                .body_slots
+                .get(i)
+                .is_some_and(|slot| slot.body_type() == BodyType::Static)
+                && h.world_positions.get(i) == Some(&p);
+            write_dvec2(&mut w, if redundant { DVec2::ZERO } else { p })?;
         }
         write_len(&mut w, h.moves.len())?;
         for m in &h.moves {

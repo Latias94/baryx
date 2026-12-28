@@ -981,15 +981,14 @@ mod command_stream_recording_2d_tests {
 
 #[cfg(feature = "3d")]
 mod command_stream_recording_3d_tests {
+    #[cfg(feature = "std")]
     use super::*;
     use baryx::core::rollback::DigestMode;
     use baryx::d3::prelude as d3;
     use baryx::recording::{
         RECORDING_SCHEMA_MAJOR, RECORDING_SCHEMA_MINOR, RecordedCommand3d, RecordingEncodeOptions,
-        StreamChunkConfig, StreamingRecordingReader, StreamingWorldRecorder3d, WorldRecorder3d,
-        WorldReplayer3d, decode_recording_owned,
+        WorldRecorder3d, WorldReplayer3d,
     };
-    use std::io::Cursor;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static CLOCK_3D: AtomicU64 = AtomicU64::new(2_000_000);
@@ -1213,8 +1212,14 @@ mod command_stream_recording_3d_tests {
         }
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn streaming_chunked_3d_roundtrip_and_corrupted_chunk_rejection() {
+        use baryx::recording::{
+            StreamChunkConfig, StreamingRecordingReader, StreamingWorldRecorder3d,
+            decode_recording_owned,
+        };
+        use std::io::Cursor;
         let dt = 1.0 / 60.0;
         let (mut w, _, _, runner) = build_3d_arena();
         let mut stream_buf = Vec::new();
@@ -1316,8 +1321,7 @@ mod audit_regression_2d_tests {
     use baryx::core::rollback::DigestMode;
     use baryx::d2::prelude as d2;
     use baryx::recording::{
-        RecordedCommand2d, RecordingFrame, StreamChunkConfig, StreamingWorldRecorder2d,
-        WorldRecorder2d, WorldReplayer2d, apply_commands_2d,
+        RecordedCommand2d, RecordingFrame, WorldRecorder2d, WorldReplayer2d, apply_commands_2d,
     };
     use std::sync::Arc;
 
@@ -1507,42 +1511,46 @@ mod audit_regression_2d_tests {
         );
 
         // 3. StreamingWorldRecorder2d::step_and_record rolls back when sink write fails!
-        struct FailingWriter {
-            allow_writes: usize,
-        }
-        impl std::io::Write for FailingWriter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                if self.allow_writes == 0 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "disk full",
-                    ));
+        #[cfg(feature = "std")]
+        {
+            use baryx::recording::{StreamChunkConfig, StreamingWorldRecorder2d};
+            struct FailingWriter {
+                allow_writes: usize,
+            }
+            impl std::io::Write for FailingWriter {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    if self.allow_writes == 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "disk full",
+                        ));
+                    }
+                    self.allow_writes -= 1;
+                    Ok(buf.len())
                 }
-                self.allow_writes -= 1;
-                Ok(buf.len())
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
             }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
+            // Allow header write (1 write), then fail on first flushed chunk.
+            let mut sw = StreamingWorldRecorder2d::try_new(
+                FailingWriter { allow_writes: 1 },
+                dt,
+                "atomic-stream-2d",
+                StreamChunkConfig {
+                    frames_per_chunk: 1,
+                    max_chunk_bytes: 1 << 16,
+                    compress: false,
+                },
+            )
+            .unwrap();
+            assert!(sw.step_and_record(&mut world, &[], None).is_err());
+            assert_eq!(world.step_index(), 0);
+            assert_eq!(
+                world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+                snap_digest
+            );
         }
-        // Allow header write (1 write), then fail on first flushed chunk.
-        let mut sw = StreamingWorldRecorder2d::try_new(
-            FailingWriter { allow_writes: 1 },
-            dt,
-            "atomic-stream-2d",
-            StreamChunkConfig {
-                frames_per_chunk: 1,
-                max_chunk_bytes: 1 << 16,
-                compress: false,
-            },
-        )
-        .unwrap();
-        assert!(sw.step_and_record(&mut world, &[], None).is_err());
-        assert_eq!(world.step_index(), 0);
-        assert_eq!(
-            world.canonical_digest(DigestMode::ExactInternal).unwrap(),
-            snap_digest
-        );
     }
 }
 
@@ -1552,8 +1560,7 @@ mod audit_regression_3d_tests {
     use baryx::core::rollback::DigestMode;
     use baryx::d3::prelude as d3;
     use baryx::recording::{
-        RecordedCommand3d, RecordingFrame, StreamChunkConfig, StreamingWorldRecorder3d,
-        WorldRecorder3d, WorldReplayer3d, apply_commands_3d,
+        RecordedCommand3d, RecordingFrame, WorldRecorder3d, WorldReplayer3d, apply_commands_3d,
     };
     use std::sync::Arc;
 
@@ -1754,41 +1761,45 @@ mod audit_regression_3d_tests {
             snap_digest
         );
 
-        struct FailingWriter {
-            allow_writes: usize,
-        }
-        impl std::io::Write for FailingWriter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                if self.allow_writes == 0 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "disk full",
-                    ));
+        #[cfg(feature = "std")]
+        {
+            use baryx::recording::{StreamChunkConfig, StreamingWorldRecorder3d};
+            struct FailingWriter {
+                allow_writes: usize,
+            }
+            impl std::io::Write for FailingWriter {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    if self.allow_writes == 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "disk full",
+                        ));
+                    }
+                    self.allow_writes -= 1;
+                    Ok(buf.len())
                 }
-                self.allow_writes -= 1;
-                Ok(buf.len())
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
             }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
+            let mut sw = StreamingWorldRecorder3d::try_new(
+                FailingWriter { allow_writes: 1 },
+                dt,
+                "atomic-stream-3d",
+                StreamChunkConfig {
+                    frames_per_chunk: 1,
+                    max_chunk_bytes: 1 << 16,
+                    compress: false,
+                },
+            )
+            .unwrap();
+            assert!(sw.step_and_record(&mut world, &[], None).is_err());
+            assert_eq!(world.step_index(), 0);
+            assert_eq!(
+                world.state_digest(DigestMode::ExactInternal).unwrap(),
+                snap_digest
+            );
         }
-        let mut sw = StreamingWorldRecorder3d::try_new(
-            FailingWriter { allow_writes: 1 },
-            dt,
-            "atomic-stream-3d",
-            StreamChunkConfig {
-                frames_per_chunk: 1,
-                max_chunk_bytes: 1 << 16,
-                compress: false,
-            },
-        )
-        .unwrap();
-        assert!(sw.step_and_record(&mut world, &[], None).is_err());
-        assert_eq!(world.step_index(), 0);
-        assert_eq!(
-            world.state_digest(DigestMode::ExactInternal).unwrap(),
-            snap_digest
-        );
     }
 }
 
@@ -2181,6 +2192,7 @@ mod i4b_closure_tests {
     }
 
     #[cfg(all(feature = "2d", feature = "f64-world"))]
+    #[cfg(feature = "std")]
     #[test]
     fn f64_world_2d_offline_streaming_seek_and_1_ulp_diff() {
         use baryx::d2::prelude as d2;
@@ -2304,6 +2316,7 @@ mod i4b_closure_tests {
     }
 
     #[cfg(all(feature = "3d", feature = "f64-world"))]
+    #[cfg(feature = "std")]
     #[test]
     fn f64_world_3d_commands_streaming_seek_and_1_ulp_diff() {
         use baryx::d3::prelude as d3;

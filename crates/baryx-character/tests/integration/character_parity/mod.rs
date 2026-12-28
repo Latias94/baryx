@@ -47,12 +47,15 @@ mod d2 {
 
 #[cfg(feature = "3d")]
 mod d3 {
+    #[cfg(feature = "std")]
     pub(super) use baryx_3d::{
         core::{scheduler::ScopedThreadScheduler, solver_sets::SolverConfig},
+        foundation::simd::SimdMode,
+    };
+    pub(super) use baryx_3d::{
         foundation::{
             hash::CanonicalHasher,
             math::{abs_f32, atan2, clamp_f32, cos, max_f32, min_f32, sin, sqrt_f32},
-            simd::SimdMode,
         },
         *,
     };

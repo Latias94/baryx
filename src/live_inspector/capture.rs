@@ -55,8 +55,24 @@ pub struct LiveInspectorScratch2d {
 }
 
 /// Source of authoritative world coordinates for shared 2D capture.
+///
+/// Downstream matches must include a fallback arm even with only the single
+/// precision feature enabled. This keeps them valid if another dependency
+/// later enables hybrid worlds.
+///
+/// ```compile_fail,E0004
+/// use baryx::live_inspector::LiveInspectorWorld2d;
+/// fn check(source: LiveInspectorWorld2d<'_>) {
+///     match source {
+///         LiveInspectorWorld2d::Single(_) => (),
+///         #[cfg(feature = "f64-world")]
+///         LiveInspectorWorld2d::Hybrid(_) => (),
+///     }
+/// }
+/// ```
 #[cfg(feature = "2d")]
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub enum LiveInspectorWorld2d<'a> {
     /// Single-precision source.
     Single(&'a baryx_2d::World2d),
@@ -271,6 +287,7 @@ fn fill_2d(
             scratch.bounds[i] = Some(scratch.bounds[i].map_or(aabb, |b| b.union(aabb)));
         }
     });
+    out.world_positions.clear();
     out.bodies.clear();
     out.bodies.reserve(stats.body_count);
     world.visit_bodies(|id, tf| {
@@ -287,6 +304,9 @@ fn fill_2d(
                 (p, w.body_mobility_world(id).map_or(p, |v| v.0))
             }
         };
+        if hybrid {
+            out.world_positions.push([pos.x, pos.y, 0.]);
+        }
         let relative = xy(pos.sub_to_f32(origin));
         let (half_extents, center) = if let Some(Some(b)) = scratch.bounds.get(id.index as usize) {
             let half = (b.max - b.min) * 0.5;
@@ -315,7 +335,9 @@ fn fill_2d(
             com: xy(com.sub_to_f32(origin)),
         });
     });
-    out.bodies.sort_unstable_by_key(|b| b.id);
+    // Both visitors enumerate live slots in ascending raw ID order. Keep the
+    // exact baseline and the projected bodies in that same order.
+    debug_assert!(out.bodies.windows(2).all(|pair| pair[0].id < pair[1].id));
     out.contacts.clear();
     out.contacts.reserve(stats.contact_point_count);
     world.visit_contact_manifolds(|_, _, m| {
@@ -394,7 +416,7 @@ pub fn capture_live_frame_3d_into<P: baryx_3d::WorldPos3>(
     scratch.bounds.clear();
     out_frame.origin = [origin.x, origin.y, origin.z];
     out_frame.is_f64 = P::IS_F64;
-    out_frame.telemetry.profile = Some(prof.clone());
+    out_frame.telemetry.profile = Some(prof.nanos);
     out_frame.telemetry.awake_islands = count(stats.awake_island_count);
     out_frame.telemetry.sleeping_islands = count(stats.sleeping_island_count);
     out_frame.telemetry.extensions.clear();
@@ -425,6 +447,14 @@ pub fn capture_live_frame_3d_into<P: baryx_3d::WorldPos3>(
                 top_radius: v.radius,
                 bottom_radius: v.radius,
             },
+            Shape3d::TaperedCylinder(v) if v.convex_radius != 0. => {
+                Geometry::RoundedTaperedCylinder {
+                    half_height: v.half_height,
+                    top_radius: v.top_radius,
+                    bottom_radius: v.bottom_radius,
+                    convex_radius: v.convex_radius,
+                }
+            }
             Shape3d::TaperedCylinder(v) => Geometry::Cylinder {
                 half_height: v.half_height,
                 top_radius: v.top_radius,
@@ -485,6 +515,7 @@ pub fn capture_live_frame_3d_into<P: baryx_3d::WorldPos3>(
     });
 
     let bodies = &mut out_frame.bodies;
+    out_frame.world_positions.clear();
     bodies.clear();
     bodies.reserve(stats.body_count);
     world.visit_bodies(|id, pose| {
@@ -496,6 +527,9 @@ pub fn capture_live_frame_3d_into<P: baryx_3d::WorldPos3>(
         let awake = world.is_body_awake(id).unwrap_or(false);
         let (lin, _) = world.body_velocity(id).unwrap_or((Vec3::ZERO, Vec3::ZERO));
         let pos_d = pose.p.to_dvec3();
+        if P::IS_F64 {
+            out_frame.world_positions.push([pos_d.x, pos_d.y, pos_d.z]);
+        }
         let rel_p = pos_d.sub_to_f32(origin);
         let (half_extents, center) = match scratch
             .bounds
@@ -534,8 +568,9 @@ pub fn capture_live_frame_3d_into<P: baryx_3d::WorldPos3>(
             com: [rel_com.x, rel_com.y, rel_com.z],
         });
     });
-    bodies.sort_unstable_by_key(|b| b.id);
-
+    // Both visitors enumerate live slots in ascending raw ID order. Keep the
+    // exact baseline and the projected bodies in that same order.
+    debug_assert!(bodies.windows(2).all(|pair| pair[0].id < pair[1].id));
     let contacts = &mut out_frame.contacts;
     contacts.clear();
     contacts.reserve(stats.contact_point_count);

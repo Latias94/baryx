@@ -138,6 +138,17 @@ pub enum LiveInspectorGeometry {
         /// Lower cap radius.
         bottom_radius: f32,
     },
+    /// Tapered cylinder with rounded cap edges, aligned with local Y.
+    RoundedTaperedCylinder {
+        /// Half-height in meters.
+        half_height: f32,
+        /// Upper cap radius.
+        top_radius: f32,
+        /// Lower cap radius.
+        bottom_radius: f32,
+        /// Edge rounding in meters.
+        convex_radius: f32,
+    },
     /// Two-sided edge or one-sided chain segment.
     Segment {
         /// First endpoint.
@@ -210,17 +221,13 @@ pub struct LiveInspectorExtension {
 
 /// Additional telemetry carried only by binary frames. Only the ten phase
 /// durations of the 3D profile participate in wire serialization and equality.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LiveInspectorTelemetry {
     /// Awake island count.
     pub awake_islands: u32,
     /// Sleeping island count.
     pub sleeping_islands: u32,
-    #[cfg(feature = "3d")]
-    /// Optional 3D step timings.
-    pub profile: Option<baryx_3d::StepProfile3d>,
-    #[cfg(not(feature = "3d"))]
-    /// Optional 3D step timings.
+    /// Optional 3D phase timings in nanoseconds.
     pub profile: Option<[u64; 10]>,
     /// Host metrics in host-supplied order.
     pub extensions: Vec<LiveInspectorExtension>,
@@ -228,22 +235,7 @@ pub struct LiveInspectorTelemetry {
 impl LiveInspectorTelemetry {
     /// Nanoseconds in StepProfile3d phase order.
     pub fn phase_nanos(&self) -> Option<[u64; 10]> {
-        #[cfg(feature = "3d")]
-        {
-            self.profile.as_ref().map(|p| p.nanos)
-        }
-        #[cfg(not(feature = "3d"))]
-        {
-            self.profile
-        }
-    }
-}
-impl PartialEq for LiveInspectorTelemetry {
-    fn eq(&self, other: &Self) -> bool {
-        self.awake_islands == other.awake_islands
-            && self.sleeping_islands == other.sleeping_islands
-            && self.phase_nanos() == other.phase_nanos()
-            && self.extensions == other.extensions
+        self.profile
     }
 }
 /// Self-contained JSON-serializable Live Inspector frame (`v: 1`).
@@ -267,6 +259,9 @@ pub struct LiveInspectorFrame {
     pub stats: LiveInspectorStats,
     /// Sorted live bodies (ascending by `id`).
     pub bodies: Vec<LiveInspectorBody>,
+    /// Absolute positions in body order for hybrid keyframes. Empty for single precision,
+    /// legacy packets and deltas. Use these as the baseline for position deltas.
+    pub world_positions: Vec<[f64; 3]>,
     /// Contact witnesses, omitted from JSON when empty.
     pub contacts: Vec<LiveInspectorContact>,
     /// Mounted static chunk bounds, omitted from JSON when empty.

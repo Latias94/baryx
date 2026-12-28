@@ -78,6 +78,7 @@ impl World2d {
         positions: Option<&WorldPositions<'_>>,
         isolated: &[BodyId],
     ) -> Result<(), PhysicsError> {
+        self.disabled_pairs.clear();
         self.profile.begin();
         if !self.targets.is_empty() {
             self.drive_targets(dt)?;

@@ -229,7 +229,7 @@ pub(crate) enum CustomStage {
 
 #[derive(Default)]
 pub(crate) struct Custom2d {
-    owner: baryx_core::ConstraintOwner,
+    pub(super) owner: Option<Arc<baryx_core::ConstraintOwner>>,
     next: u64,
     blocks: Vec<CustomBlock2d>,
     spare: Vec<CustomBlock2d>,
@@ -260,7 +260,7 @@ impl core::fmt::Debug for Custom2d {
 impl Custom2d {
     pub(super) fn adopt_handles(&mut self) {
         for block in &mut self.blocks {
-            self.owner.adopt(&mut block.id);
+            self.owner.get_or_insert_default().adopt(&mut block.id);
         }
     }
 
@@ -1161,7 +1161,11 @@ impl World2d {
             &mut owners,
         )?;
 
-        let id = self.custom.owner.bind(self.custom.next);
+        let id = self
+            .custom
+            .owner
+            .get_or_insert_default()
+            .bind(self.custom.next);
         let next = id
             .raw()
             .checked_add(1)
