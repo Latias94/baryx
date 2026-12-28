@@ -116,6 +116,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                         body_a: sa.body_id,
                         body_b: sb.body_id,
                         manifold: impact.manifold(),
+                        #[cfg(feature = "f64-world")]
+                        point_error: Default::default(),
                         friction: impact.material.friction,
                         restitution: impact.material.restitution,
                         rolling_resistance: max_f32(sa.rolling_resistance, sb.rolling_resistance),

@@ -219,6 +219,7 @@ pub(super) fn decode(
             id: body_handle(r.u64()?),
             local: read_transform(&mut r)?,
             world: read_dvec2(&mut r)?,
+            error: DVec2::ZERO,
             displacement: read_vec2(&mut r)?,
         });
     }

@@ -688,7 +688,11 @@ impl World2dF64 {
             .zip(decoded.hybrid.previous)
             .enumerate()
         {
-            staged.bodies.history_mut(i).copy_from_slice(&[p, previous]);
+            let h = staged.bodies.history_mut(i);
+            h[..2].copy_from_slice(&[p, previous]);
+            if (0..2).any(|k| h[k] + h[k + 2] != h[k]) {
+                return Err(PhysicsError::BinaryMalformed);
+            }
         }
         staged.refresh_all_proxies();
         if staged.canonical_digest(DigestMode::ExactInternal)? != decoded.digest {

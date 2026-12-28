@@ -521,10 +521,10 @@ fn diff_world_2d_core<Pos: WorldPos2>(
             b: shape_count_b,
         });
     }
-    let ranks_a = a.shape_order_ranks();
-    let ranks_b = b.shape_order_ranks();
+    let ranks_a = a.shape_rank_reader();
+    let ranks_b = b.shape_rank_reader();
     let shape_slots = a.shapes.len().max(b.shapes.len());
-    let mut live_ordinal = 0u32;
+    let mut live_ordinal = 0usize;
     for i in 0..shape_slots {
         let sa = a.shapes.get(i).filter(|s| s.alive);
         let sb = b.shapes.get(i).filter(|s| s.alive);
@@ -544,14 +544,8 @@ fn diff_world_2d_core<Pos: WorldPos2>(
         let (Some(sa), Some(sb)) = (sa, sb) else {
             continue;
         };
-        let rank_a = ranks_a
-            .get(live_ordinal as usize)
-            .copied()
-            .unwrap_or(live_ordinal + 1);
-        let rank_b = ranks_b
-            .get(live_ordinal as usize)
-            .copied()
-            .unwrap_or(live_ordinal + 1);
+        let rank_a = ranks_a(i, live_ordinal).unwrap_or(live_ordinal as u32 + 1);
+        let rank_b = ranks_b(i, live_ordinal).unwrap_or(live_ordinal as u32 + 1);
         live_ordinal += 1;
         if let Some(d) = diff_shape_record_2d(ida, sa, sb, rank_a, rank_b) {
             return Some(d);

@@ -53,7 +53,7 @@ pub(super) struct StepTrial {
 pub(super) struct Undo {
     pub recording: bool,
     pub bodies: Vec<(usize, BodyData2d)>,
-    pub positions: Vec<(usize, [DVec2; 2])>,
+    pub positions: Vec<(usize, [DVec2; 4])>,
     pub joints: Vec<(usize, JointRecord2d)>,
     pub parked: Vec<ContactRecord2d>,
     pub saved_parked: bool,

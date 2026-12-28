@@ -10,6 +10,7 @@ pub(super) struct KinematicTarget {
     pub id: BodyId,
     pub local: Transform2,
     pub world: DVec2,
+    pub error: DVec2,
     // Subtract authoritative positions before narrowing hybrid displacements.
     pub displacement: Vec2,
 }
@@ -155,6 +156,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             id,
             local,
             world,
+            error: DVec2::ZERO,
             displacement,
         };
         match self.targets.binary_search_by_key(&id.index, |t| t.id.index) {

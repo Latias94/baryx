@@ -111,7 +111,7 @@ struct SweepOptions<'a> {
 }
 #[derive(Clone, Copy)]
 struct Motion {
-    center: Vec2,
+    travelled: Vec2,
     rotation: Rot2,
     delta: Vec2,
     angle: f32,
@@ -124,23 +124,51 @@ struct FixtureSweep {
     offset: Vec2,
     start: Transform2,
     pivot: Transform2,
+    fixture_position: DVec2,
     delta: Vec2,
     angle: f32,
     elapsed: f32,
     last: Option<u32>,
 }
+impl FixtureSweep {
+    // Rotation requires a COM pivot. For translation the fixture origin is an
+    // equivalent pivot and keeps both cores small in the cast's local frame.
+    // The physical COM and arm remain untouched for impulse resolution.
+    fn cast_frame<P: WorldPos2>(&self, angle: f32) -> (Transform2, Vec2, DVec2) {
+        if !P::DOUBLE {
+            return (self.pivot, self.offset, self.pivot.p.into());
+        }
+        if angle == 0. {
+            return (self.start, Vec2::ZERO, self.fixture_position);
+        }
+        (
+            self.pivot,
+            self.offset,
+            self.fixture_position
+                .offset(-self.pivot.q.rotate(self.offset)),
+        )
+    }
+}
 impl Motion {
-    fn fixture(self, id: u32, shape: &ShapeRecord2d, body: &BodyData2d) -> FixtureSweep {
-        let q = self.rotation * body.transform.q * shape.local_transform.q;
+    fn fixture<P: WorldPos2>(self, id: u32, w: &World2dCore<P>) -> FixtureSweep {
+        let shape = &w.shapes[id as usize];
+        let body = &w.bodies[shape.body_id.index as usize];
         let offset = arm(shape, body);
+        let (start, fixture_position) = w.sweep_pose(shape, self.rotation, self.travelled);
+        let center = if P::DOUBLE {
+            fixture_position.sub_to_f32(start.q.rotate(offset).into())
+        } else {
+            body.world_center + self.travelled
+        };
         FixtureSweep {
             id,
             offset,
-            pivot: Transform2 { p: self.center, q },
-            start: Transform2 {
-                p: self.center + q.rotate(offset),
-                q,
+            pivot: Transform2 {
+                p: center,
+                q: start.q,
             },
+            fixture_position,
+            start,
             delta: self.delta,
             angle: self.angle,
             elapsed: self.elapsed,
@@ -164,12 +192,41 @@ fn bounds(b: Aabb2, c: Vec2, d: Vec2, angle: f32) -> Aabb2 {
     Aabb2::new(b.min - r + d.min(Vec2::ZERO), b.max + r + d.max(Vec2::ZERO))
 }
 impl<Pos: WorldPos2> storage::World2d<Pos> {
+    // Compose before narrowing at free, sliding and frozen poses alike.
+    fn sweep_pose(
+        &self,
+        s: &ShapeRecord2d,
+        rotation: Rot2,
+        travelled: Vec2,
+    ) -> (Transform2, DVec2) {
+        let i = s.body_id.index as usize;
+        let body = &self.bodies[i];
+        let orientation = rotation * body.transform.q;
+        let q = orientation * s.local_transform.q;
+        if !Pos::DOUBLE {
+            let p = body.world_center + travelled + q.rotate(arm(s, body));
+            return (Transform2 { p, q }, p.into());
+        }
+        let mut frame = self.bodies.fixture_frame(i, self.local_origin(), false);
+        frame.body.q = orientation;
+        let motion = travelled
+            + (body.transform.q.rotate(body.local_center) - orientation.rotate(body.local_center));
+        let p = frame.position(s.local_transform.p).offset(motion);
+        (
+            Transform2 {
+                p: p.sub_to_f32(DVec2::ZERO),
+                q,
+            },
+            p,
+        )
+    }
+
     // Solver displacement is the full prediction in free flight, then the
     // committed prefix at a slide's start or at the final parked pose.
     fn remaining_motion(&self, i: usize, elapsed: f32) -> Motion {
         let st = self.motion(i).0;
         let mut path = Motion {
-            center: self.bodies[i].world_center,
+            travelled: Vec2::ZERO,
             rotation: st.delta_rot,
             delta: Vec2::ZERO,
             angle: 0.,
@@ -178,7 +235,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         };
         match self.sweep_segments[i] {
             Segment::Free => {
-                path.center += st.delta_pos * elapsed;
+                path.travelled = st.delta_pos * elapsed;
                 path.rotation = Rot2::from_radians(st.signed_angle * elapsed);
                 path.delta = st.delta_pos * (1. - elapsed);
                 path.angle = st.signed_angle * (1. - elapsed);
@@ -186,11 +243,11 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             Segment::Slide(id) => {
                 let slide = self.slides[id];
                 let used = slide.displacement(elapsed);
-                path.center += st.delta_pos + used;
+                path.travelled = st.delta_pos + used;
                 path.delta = slide.delta - used;
                 path.last = Some(slide.support);
             }
-            Segment::Parked => path.center += st.delta_pos,
+            Segment::Parked => path.travelled = st.delta_pos,
         }
         path
     }

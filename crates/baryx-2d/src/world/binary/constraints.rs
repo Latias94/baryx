@@ -325,6 +325,8 @@ fn contact_read(r: &mut BinaryReader<'_>) -> Result<ContactRecord2d, PhysicsErro
         body_a,
         body_b,
         manifold,
+        #[cfg(feature = "f64-world")]
+        point_error: Default::default(),
         friction,
         restitution,
         rolling_resistance,

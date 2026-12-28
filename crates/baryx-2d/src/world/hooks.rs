@@ -89,6 +89,7 @@ pub(super) fn behind(
     tm: Transform2,
     policy: OneWaySurface2d,
     bodies: &crate::world::BodyStore<impl crate::WorldPos2>,
+    origin: DVec2,
 ) -> bool {
     let planes = |ts: Transform2, tm: Transform2| {
         let n = ts.q.rotate(policy.normal);
@@ -116,8 +117,12 @@ pub(super) fn behind(
     // Never extend the front-side tolerance through an entire small object.
     let slop = min_f32(policy.tolerance, height * 0.25);
     let was_above = !m.teleported && !s.teleported && {
-        let prev_s = compose_transform_2d(s.prev_transform, surface.local_transform);
-        let prev_m = compose_transform_2d(m.prev_transform, moving.local_transform);
+        let prev_s = bodies
+            .fixture_frame(surface.body_id.index as usize, origin, true)
+            .compose(surface.local_transform);
+        let prev_m = bodies
+            .fixture_frame(moving.body_id.index as usize, origin, true)
+            .compose(moving.local_transform);
         planes(prev_s, prev_m).1 >= -slop
     };
     !was_above
@@ -240,10 +245,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 return true;
             }
             let surface = &self.shapes[p.surface.index as usize];
-            let ts = compose_transform_2d(
-                self.bodies[surface.body_id.index as usize].transform,
-                surface.local_transform,
-            );
+            let ts = self
+                .bodies
+                .relocated_fixture_transform(surface, self.origin.to_dvec2());
             let body = &self.bodies[p.body.index as usize];
             let mut cursor = body.first_shape;
             let mut near = false;
@@ -252,7 +256,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 if s.is_sensor || !s.filter.matches(surface.filter) {
                     continue;
                 }
-                let tm = compose_transform_2d(body.transform, s.local_transform);
+                let tm = self
+                    .bodies
+                    .relocated_fixture_transform(s, self.origin.to_dvec2());
                 let m = collide_shapes_2d(
                     &s.shape,
                     tm,
@@ -278,10 +284,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let a = &self.shapes[l.a.index as usize];
             let b = &self.shapes[l.b.index as usize];
             let tf = |s: &ShapeRecord2d| {
-                compose_transform_2d(
-                    self.bodies[s.body_id.index as usize].transform,
-                    s.local_transform,
-                )
+                self.bodies
+                    .relocated_fixture_transform(s, self.origin.to_dvec2())
             };
             collide_shapes_2d(&two_sided(&a.shape), tf(a), &two_sided(&b.shape), tf(b), 0.)
                 .point_count

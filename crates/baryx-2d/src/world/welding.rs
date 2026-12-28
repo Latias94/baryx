@@ -56,10 +56,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             return false;
         }
         let query = &self.shapes[moving as usize];
-        let tf = compose_transform_2d(
-            self.bodies[tile.body_id.index as usize].transform,
-            tile.local_transform,
-        );
+        let tf = self.fixture_transform(tile);
         let slop = max_f32(EPS, self.config.linear_slop);
         let pad = Vec2::splat(EPS);
         edge.fraction = 0.; // Both samples use the same instantaneous pose.
@@ -93,10 +90,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     {
                         return;
                     }
-                    let ts = compose_transform_2d(
-                        self.bodies[support.body_id.index as usize].transform,
-                        support.local_transform,
-                    );
+                    let ts = self.fixture_transform(support);
                     let extends = |p: Vec2, q: Vec2| {
                         (p - end).length_squared() <= EPS * EPS
                             && (q - end).dot(tangent) < 0.

@@ -86,6 +86,27 @@ pub(super) fn encode(
             write_dvec2(&mut w, m.prev_transform.p)?;
             write_dvec2(&mut w, m.transform.p)?;
         }
+        // Sparse low parts in body, target, active and sleeping contact order.
+        // Worlds that never changed frame retain their original v1 payload.
+        let bodies = (0..h.bodies.len()).map(|i| {
+            let row = h.bodies.history(i);
+            [row[2], row[3]]
+        });
+        let targets = h.targets.iter().map(|t| [t.error, DVec2::ZERO]);
+        let contacts = h
+            .contacts
+            .iter()
+            .chain(&h.sleeping_contacts)
+            .filter(|c| !c.retired)
+            .map(|c| c.point_error);
+        for (i, errors) in bodies.chain(targets).chain(contacts).enumerate() {
+            if errors != [DVec2::ZERO; 2] {
+                write_len(&mut w, i)?;
+                for e in errors {
+                    write_dvec2(&mut w, e)?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -229,6 +250,49 @@ pub(super) fn decode(
                 teleported: m.teleported,
                 woke_up: m.woke_up,
             });
+        }
+        let first_contact = slots.saturating_add(world.targets.len());
+        let first_sleeping = first_contact.saturating_add(world.contacts.len());
+        let limit = first_sleeping.saturating_add(world.sleeping_contacts.len());
+        let mut next = 0;
+        while r.remaining() != 0 {
+            let i = read_len(&mut r, limit)?;
+            let errors = [read_dvec2(&mut r)?, read_dvec2(&mut r)?];
+            if i < next || errors == [DVec2::ZERO; 2] {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            if i < slots {
+                if !world.body_slots.get(i).is_some_and(|s| s.is_alive()) {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                world.bodies.history_mut(i)[2..].copy_from_slice(&errors);
+            } else if i < first_contact {
+                let t = world
+                    .targets
+                    .get_mut(i - slots)
+                    .ok_or(PhysicsError::BinaryMalformed)?;
+                if errors[1] != DVec2::ZERO || t.world + errors[0] != t.world {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                t.error = errors[0];
+            } else {
+                let c = if i < first_sleeping {
+                    world.contacts.get_mut(i - first_contact)
+                } else {
+                    world.sleeping_contacts.get_mut(i - first_sleeping)
+                }
+                .ok_or(PhysicsError::BinaryMalformed)?;
+                for (j, &e) in errors.iter().enumerate() {
+                    let valid = c.manifold.points().get(j).map_or(e == DVec2::ZERO, |p| {
+                        (DVec2::from(p.point) + e).sub_to_f32(DVec2::ZERO) == p.point
+                    });
+                    if !valid {
+                        return Err(PhysicsError::BinaryMalformed);
+                    }
+                }
+                c.point_error = errors;
+            }
+            next = i + 1;
         }
         finish(&r)?;
         return Ok(hybrid);

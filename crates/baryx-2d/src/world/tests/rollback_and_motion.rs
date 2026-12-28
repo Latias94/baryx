@@ -564,3 +564,201 @@ fn authoritative_previous_pose_survives_rebase_diff_and_binary() {
     other.encode_binary_state(&mut replay).unwrap();
     assert_eq!(bytes, replay);
 }
+
+#[test]
+fn kinematic_sensor_crosses_parked_bullet_after_impact() {
+    let mut w = world();
+    let b = bullet(&mut w, Vec2::ZERO, Vec2::X * 240.);
+    disk(&mut w, BodyDesc2d::static_at(Vec2::X * 1.2));
+    let k = w
+        .create_body(BodyDesc2d {
+            linear_velocity: Vec2::Y * 240.,
+            ..BodyDesc2d::kinematic_at(Vec2::new(1., -3.))
+        })
+        .unwrap();
+    let mut s = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.05).unwrap()));
+    s.is_sensor = true;
+    let sensor = w.attach_shape(k, s).unwrap();
+    w.step(DT).unwrap();
+    assert!((w.final_solid_time[b.index as usize] - 0.25).abs() < 0.001);
+    assert!((w.body_transform(b).unwrap().p.x - 1.).abs() < 0.001);
+    let events = w
+        .events
+        .sensors
+        .iter()
+        .filter(|e| e.visitor_body == b && e.sensor_shape == sensor)
+        .map(|e| e.entered);
+    assert!(events.eq([true, false]));
+}
+
+#[cfg(feature = "f64-world")]
+mod fixture_precision {
+    use super::*;
+    fn scene(origin: DVec2) -> World2dF64 {
+        World2dF64::try_with_origin(origin, Vec2::ZERO, Default::default()).unwrap()
+    }
+    fn cancelling_static(w: &mut World2dF64) -> BodyId {
+        let id = w
+            .create_body_f64(
+                DVec2::new(-99_999_997., 0.),
+                BodyDesc2d::static_at(Vec2::ZERO),
+            )
+            .unwrap();
+        let mut shape = circle();
+        shape.local_transform.p = Vec2::X * 100_000_000.;
+        w.attach_shape(id, shape).unwrap();
+        id
+    }
+    #[test]
+    fn bullet_stops_at_cancelling_static_fixture() {
+        let mut w = scene(DVec2::ZERO);
+        let wall = cancelling_static(&mut w);
+        let b = w
+            .create_body(BodyDesc2d {
+                is_bullet: true,
+                linear_velocity: Vec2::X * 240.,
+                ..BodyDesc2d::dynamic_at(Vec2::X)
+            })
+            .unwrap();
+        w.attach_shape(b, circle()).unwrap();
+        w.step(DT).unwrap();
+        let x = w.body_transform(b).unwrap().p.x;
+        assert!((x - 2.).abs() < 0.001, "{x}");
+        assert!(
+            w.contacts
+                .iter()
+                .any(|c| c.touching && c.body_a == wall && c.body_b == b)
+        );
+    }
+    #[test]
+    fn cancelling_static_edit_wakes_sleeping_overlap() {
+        let mut w = scene(DVec2::ZERO);
+        let b = w
+            .create_body(BodyDesc2d {
+                start_asleep: true,
+                ..BodyDesc2d::dynamic_at(Vec2::X * 3.25)
+            })
+            .unwrap();
+        w.attach_shape(b, circle()).unwrap();
+        w.step(DT).unwrap();
+        assert_eq!(w.is_body_awake(b), Some(false));
+        cancelling_static(&mut w);
+        w.step(DT).unwrap();
+        assert_eq!(w.is_body_awake(b), Some(true));
+    }
+    #[test]
+    fn cancelling_kinematic_sensor_crosses_stationary_visitor() {
+        let mut w = scene(DVec2::ZERO);
+        let visitor = w.create_body(BodyDesc2d::static_at(Vec2::X)).unwrap();
+        w.attach_shape(visitor, circle()).unwrap();
+        let k = w
+            .create_body_f64(
+                DVec2::new(-100_000_001., 0.),
+                BodyDesc2d {
+                    linear_velocity: Vec2::X * 240.,
+                    ..BodyDesc2d::kinematic_at(Vec2::ZERO)
+                },
+            )
+            .unwrap();
+        let mut s = circle();
+        s.local_transform.p = Vec2::X * 100_000_000.;
+        s.is_sensor = true;
+        let id = w.attach_shape(k, s).unwrap();
+        w.step(DT).unwrap();
+        let events = w
+            .events
+            .sensors
+            .iter()
+            .map(|e| (e.sensor_shape, e.visitor_body, e.entered));
+        assert!(events.eq([(id, visitor, true), (id, visitor, false)]));
+    }
+    #[test]
+    fn huge_origin_preserves_sub_ulp_fixture_offset() {
+        let origin = DVec2::new(18_014_398_509_481_984., 0.);
+        let mut w = scene(origin);
+        let b = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+        let mut s = circle();
+        s.local_transform.p = Vec2::X;
+        let id = w.attach_shape(b, s).unwrap();
+        w.sync_queries().unwrap();
+        let mut out = Vec::new();
+        w.overlap_point(Vec2::X, CollisionFilter::ALL, &mut out);
+        assert_eq!(out, [id]);
+        w.overlap_point(origin, CollisionFilter::ALL, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(
+            w.cast_ray_f64(origin, Vec2::X, 2., CollisionFilter::ALL)
+                .unwrap()
+                .t,
+            0.5
+        );
+    }
+    #[test]
+    fn contact_publication_survives_origin_round_trip() {
+        let mut w = scene(DVec2::ZERO);
+        for desc in [
+            BodyDesc2d::static_at(Vec2::ZERO),
+            BodyDesc2d::dynamic_at(Vec2::X * 0.75),
+        ] {
+            let b = w.create_body(desc).unwrap();
+            w.attach_shape(b, circle()).unwrap();
+        }
+        w.step(DT).unwrap();
+        let k = w
+            .create_body_f64(DVec2::new(5.123, 0.), BodyDesc2d::kinematic_at(Vec2::ZERO))
+            .unwrap();
+        w.set_kinematic_target(k, DVec2::new(6.125_000_000_1, 0.), Rot2::IDENTITY)
+            .unwrap();
+        let before = w.clone();
+        let point = w.contacts[0].manifold.points()[0].point;
+        let digest = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let delta = DVec2::new(100_000_000., 0.);
+        w.shift_origin(delta).unwrap();
+        let mut bytes = Vec::new();
+        w.encode_binary_state(&mut bytes).unwrap();
+        let mut replay = scene(DVec2::ZERO);
+        replay.decode_binary_state(&bytes).unwrap();
+        let mut encoded = Vec::new();
+        replay.encode_binary_state(&mut encoded).unwrap();
+        assert_eq!(encoded, bytes);
+        w.shift_origin(-delta).unwrap();
+        replay.shift_origin(-delta).unwrap();
+        assert_eq!(diff_world_state_2d_f64(&w, &replay), None);
+        assert_eq!(w.contacts[0].manifold.points()[0].point, point);
+        assert_eq!(diff_world_state_2d_f64(&before, &w), None);
+        for (original, shifted) in before.moved_bodies().iter().zip(w.moved_bodies()) {
+            assert_eq!(original.transform.p, shifted.transform.p);
+            assert_eq!(original.prev_transform.p, shifted.prev_transform.p);
+        }
+        assert_eq!(
+            w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            digest
+        );
+    }
+}
+
+#[test]
+fn distant_anchors_preserve_implicit_distance_spring_sleep_decision() {
+    for (offset, awake) in [(1., false), (2., true)] {
+        let mut w = world();
+        let p = Vec2::X * 100_000_000.;
+        let a = w.create_body(BodyDesc2d::static_at(p)).unwrap();
+        let b = disk(&mut w, BodyDesc2d::dynamic_at(p));
+        let mut desc = JointDesc2d::distance(a, b, Vec2::ZERO, Vec2::X * offset, 1.);
+        if let JointKind2d::Distance {
+            min_length,
+            max_length,
+            ..
+        } = &mut desc.kind
+        {
+            *min_length = 0.;
+            *max_length = 3.;
+        }
+        desc.hertz = 0.001;
+        w.create_joint(desc).unwrap();
+        for _ in 0..120 {
+            w.step_default(DT).unwrap();
+        }
+        assert_eq!(w.is_body_awake(b), Some(awake));
+    }
+}

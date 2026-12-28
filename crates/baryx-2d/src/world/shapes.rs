@@ -18,7 +18,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             .map(|s| s.body_type())
             .unwrap_or(BodyType::Static);
         let body = &self.bodies[b_idx];
-        let shape = Self::fixture_record(body_id, desc, body_type, body)?;
+        let shape = Self::fixture_record(
+            body_id,
+            desc,
+            body_type,
+            body,
+            self.bodies.fixture_frame(b_idx, self.local_origin(), false),
+        )?;
         Ok((shape, body_type))
     }
     pub(super) fn fixture_record(
@@ -26,8 +32,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         desc: ShapeDesc2d,
         body_type: BodyType,
         body: &BodyData2d,
+        body_tf: precision::FixtureFrame,
     ) -> Result<ShapeRecord2d, PhysicsError> {
-        let body_tf = body.transform;
         let (local_tf, aabb) = Self::validate_fixture(&desc, body_type, body_tf)?;
 
         let shape = ShapeRecord2d {
@@ -293,7 +299,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
     pub(super) fn validate_fixture(
         desc: &ShapeDesc2d,
         body_type: BodyType,
-        body_tf: Transform2,
+        body_tf: precision::FixtureFrame,
     ) -> Result<(Transform2, Aabb2), PhysicsError> {
         desc.shape.validate()?;
         if !desc.local_transform.p.is_finite()
@@ -326,7 +332,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             p: desc.local_transform.p,
             q: bodies::validate_rot2(desc.local_transform.q)?,
         };
-        let world_tf = compose_transform_2d(body_tf, local_tf);
+        let world_tf = body_tf.compose(local_tf);
         let aabb = desc.shape.compute_aabb(world_tf);
 
         if !aabb.min.is_finite() || !aabb.max.is_finite() {

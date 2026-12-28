@@ -26,6 +26,29 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             );
         }
     }
+    // A read-only diff cannot refresh the cache. Ascending live slots already
+    // encode their ordinal, so only cold, inverted streams need a rank scan.
+    pub(super) fn shape_rank_reader(&self) -> impl Fn(usize, usize) -> Option<u32> + '_ {
+        let cache = &self.rank_cache.0;
+        let current = cache.epoch == Some(self.shape_ids.epoch());
+        let live = self.shapes.iter().enumerate().filter(|(_, s)| s.alive);
+        let inverted = !current && !live.clone().map(|(_, s)| s.attached_at).is_sorted();
+        move |slot, ordinal| {
+            if current {
+                cache.ranks.get(ordinal).copied()
+            } else if inverted {
+                let key = (self.shapes[slot].attached_at, slot);
+                Some(
+                    1 + live
+                        .clone()
+                        .filter(|(i, s)| (s.attached_at, *i) < key)
+                        .count() as u32,
+                )
+            } else {
+                None
+            }
+        }
+    }
     pub(super) fn shape_order_ranks(&self) -> alloc::borrow::Cow<'_, [u32]> {
         if self.rank_cache.0.epoch == Some(self.shape_ids.epoch()) {
             return alloc::borrow::Cow::Borrowed(&self.rank_cache.0.ranks);
@@ -156,6 +179,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 h.push_u64(self.body_user_data.get(idx).copied().unwrap_or_default());
                 if Pos::DOUBLE {
                     h.push_dvec2(self.bodies.previous(idx))?;
+                    let low = &self.bodies.history(idx)[2..];
+                    if low != [DVec2::ZERO; 2] {
+                        h.push_u32(u32::from_le_bytes(*b"BP64"));
+                        for &e in low {
+                            h.push_dvec2(e)?;
+                        }
+                    }
                 }
                 h.push_vec2(b.prev_transform.p)?;
                 h.push_rot2(b.prev_transform.q)?;
@@ -202,12 +232,16 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             for target in &self.targets {
                 h.push_u64(target.id.raw());
                 h.push_dvec2(target.world)?;
+                if target.error != DVec2::ZERO {
+                    h.push_u32(u32::from_le_bytes(*b"TP64"));
+                    h.push_dvec2(target.error)?;
+                }
                 h.push_vec2(target.local.p)?;
                 h.push_rot2(target.local.q)?;
                 h.push_vec2(target.displacement)?;
             }
         }
-        let shape_ranks = self.shape_order_ranks();
+        let shape_ranks = self.shape_rank_reader();
         for (live_idx, (idx, s)) in self
             .shapes
             .iter()
@@ -218,7 +252,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             h.push_u32(idx as u32);
             h.push_u64(s.body_id.raw());
             h.push_u32(s.next_body_shape);
-            if let Some(&rank) = shape_ranks.get(live_idx) {
+            if let Some(rank) = shape_ranks(idx, live_idx) {
                 h.push_u32(u32::from_le_bytes(*b"ORD2"));
                 h.push_u32(rank);
             }
@@ -469,6 +503,13 @@ fn hash_contact(h: &mut CanonicalHasher, c: &ContactRecord2d) -> Result<(), Phys
     h.push_vec2(c.manifold.normal)?;
     h.push_u32(u32::from(c.manifold.point_count));
     h.push_f32(c.manifold.rolling_impulse)?;
+    #[cfg(feature = "f64-world")]
+    if c.point_error != [DVec2::ZERO; 2] {
+        h.push_u32(u32::from_le_bytes(*b"CP64"));
+        for e in c.point_error {
+            h.push_dvec2(e)?;
+        }
+    }
     for pt in c.manifold.points() {
         h.push_u32(u32::from(pt.feature_id.0));
         h.push_vec2(pt.local_anchor_a)?;

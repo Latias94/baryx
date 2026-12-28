@@ -7,7 +7,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         &mut self,
         items: &[BodyBatchItem2d<'_>],
         out: &mut Vec<BodyId>,
-        init_position: impl Fn(&mut Self, BodyId, usize),
+        absolute: impl Fn(usize) -> Option<DVec2>,
     ) -> Result<(), PhysicsError> {
         if items.is_empty() {
             return Ok(());
@@ -41,7 +41,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         out.try_reserve(items.len()).map_err(|_| capacity)?;
         self.shapes.try_reserve(count).map_err(|_| capacity)?;
         let stage = (|| {
-            for item in items {
+            for (ordinal, item) in items.iter().enumerate() {
                 let desc = item.body;
                 let (mut body, flags) = Self::prepare_body(desc, Self::validate_body_desc(&desc)?);
                 let (index, generation) = bodies.try_alloc()?;
@@ -50,8 +50,16 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     return Err(capacity);
                 }
                 for fixture in item.shapes {
-                    let mut shape =
-                        Self::fixture_record(id, fixture.clone(), desc.body_type, &body)?;
+                    let mut shape = Self::fixture_record(
+                        id,
+                        fixture.clone(),
+                        desc.body_type,
+                        &body,
+                        precision::FixtureFrame {
+                            body: body.transform,
+                            precise: absolute(ordinal).map(|p| p - self.local_origin()),
+                        },
+                    )?;
                     if desc.body_type == BodyType::Dynamic && !shape.is_sensor {
                         self.compute_mass(
                             &mut body,
@@ -106,7 +114,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 self.shapes[slot as usize] = s;
             }
             self.insert_prepared_body(id, item.body, body, flags);
-            init_position(self, id, ordinal);
+            if let Some(p) = absolute(ordinal) {
+                self.bodies.init_position(id.index as usize, p);
+            }
             if !item.shapes.is_empty() {
                 self.finish_attach(id, item.body.body_type, item.shapes.len() as u32);
             }
@@ -147,7 +157,7 @@ impl World2d {
         items: &[BodyBatchItem2d<'_>],
         out: &mut Vec<BodyId>,
     ) -> Result<(), PhysicsError> {
-        self.local_create_bodies_batch(items, out, |_, _, _| {})
+        self.local_create_bodies_batch(items, out, |_| None)
     }
 }
 
@@ -193,8 +203,8 @@ impl World2dF64 {
                 enabled: item.enabled,
             });
         }
-        self.local_create_bodies_batch(&local, out, |w, id, i| {
-            w.init_position(id, items[i].body.position)
+        self.local_create_bodies_batch(&local, out, |i| {
+            Some(precision::canonical_position(items[i].body.position))
         })
     }
 }

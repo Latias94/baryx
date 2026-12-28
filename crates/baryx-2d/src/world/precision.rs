@@ -77,7 +77,8 @@ impl sealed::Sealed for Vec2 {
 }
 #[cfg(feature = "f64-world")]
 impl WorldPos2 for DVec2 {
-    type History = [DVec2; 2];
+    // Current and previous position followed by their frame translation errors.
+    type History = [DVec2; 4];
     const DOUBLE: bool = true;
     fn to_dvec2(self) -> DVec2 {
         self
@@ -116,26 +117,71 @@ impl sealed::Sealed for DVec2 {
         world.change_frame(world.origin, delta)
     }
 }
+// Keep the body origin relative to the requested frame, never an absolute
+// fixture position. At 2^54 even f64 cannot represent a unit offset there.
+#[derive(Clone, Copy)]
+pub(super) struct FixtureFrame {
+    pub(super) body: Transform2,
+    pub(super) precise: Option<DVec2>,
+}
+impl FixtureFrame {
+    pub(super) fn position(self, offset: Vec2) -> DVec2 {
+        let q = self.body.q;
+        let Some(p) = self.precise else {
+            return DVec2::from(self.body.p).offset(q.rotate(offset));
+        };
+        let (c, s) = (f64::from(q.cos), f64::from(q.sin));
+        let (x, y) = (f64::from(offset.x), f64::from(offset.y));
+        p + DVec2::new(c * x - s * y, s * x + c * y)
+    }
+    pub(super) fn compose(self, local: Transform2) -> Transform2 {
+        if self.precise.is_none() {
+            return compose_transform_2d(self.body, local);
+        }
+        Transform2 {
+            p: self.position(local.p).sub_to_f32(DVec2::ZERO),
+            q: self.body.q * local.q,
+        }
+    }
+}
+impl<P: WorldPos2> BodyStore<P> {
+    pub(super) fn fixture_frame(&self, i: usize, anchor: DVec2, previous: bool) -> FixtureFrame {
+        let mut body = if previous {
+            self[i].prev_transform
+        } else {
+            self[i].transform
+        };
+        let precise = if P::DOUBLE {
+            Some(self.history(i)[usize::from(previous)] - anchor)
+        } else {
+            body.p -= anchor.sub_to_f32(DVec2::ZERO);
+            None
+        };
+        FixtureFrame { body, precise }
+    }
+    pub(super) fn relocated_fixture_transform(
+        &self,
+        s: &ShapeRecord2d,
+        anchor: DVec2,
+    ) -> Transform2 {
+        self.fixture_frame(s.body_id.index as usize, anchor, false)
+            .compose(s.local_transform)
+    }
+}
 impl<P: WorldPos2> storage::World2d<P> {
-    // Compose before narrowing so a large fixture offset can cancel the body position.
-    pub(super) fn fixture_position(&self, s: &ShapeRecord2d) -> DVec2 {
+    pub(super) fn fixture_offset(&self, s: &ShapeRecord2d, anchor: DVec2) -> DVec2 {
         let i = s.body_id.index as usize;
-        let q = self.bodies[i].transform.q;
-        let p = s.local_transform.p;
-        let (c, sin) = (f64::from(q.cos), f64::from(q.sin));
-        let (x, y) = (f64::from(p.x), f64::from(p.y));
-        self.bodies.position(i) + DVec2::new(c * x - sin * y, sin * x + c * y)
+        if !P::DOUBLE {
+            let tf = self.bodies[i].transform;
+            return (DVec2::from(tf.p) - anchor).offset(tf.q.rotate(s.local_transform.p));
+        }
+        self.bodies
+            .fixture_frame(i, anchor, false)
+            .position(s.local_transform.p)
     }
     pub(super) fn fixture_transform(&self, s: &ShapeRecord2d) -> Transform2 {
-        let tf = self.bodies[s.body_id.index as usize].transform;
-        if P::DOUBLE {
-            Transform2 {
-                p: self.fixture_position(s).sub_to_f32(self.origin.to_dvec2()),
-                q: tf.q * s.local_transform.q,
-            }
-        } else {
-            compose_transform_2d(tf, s.local_transform)
-        }
+        self.bodies
+            .relocated_fixture_transform(s, self.local_origin())
     }
     /// Create a rigid body. The descriptor position is relative to the solver origin.
     pub fn create_body(&mut self, desc: BodyDesc2d) -> Result<BodyId, PhysicsError> {
@@ -221,6 +267,20 @@ pub(super) fn canonical_position(p: DVec2) -> DVec2 {
     DVec2::new(canonicalize_zero_f64(p.x), canonicalize_zero_f64(p.y))
 }
 
+// Error-free TwoSum followed by renormalization. A large shift must not
+// permanently erase low bits when the caller restores the original frame.
+#[cfg(feature = "f64-world")]
+pub(super) fn translated(p: DVec2, low: DVec2, delta: DVec2) -> (DVec2, DVec2) {
+    let sum = |a: DVec2, b: DVec2| {
+        let hi = a + b;
+        let v = hi - a;
+        (hi, (a - (hi - v)) + (b - v))
+    };
+    let (hi, tail) = sum(p, -delta);
+    let (hi, tail) = sum(hi, tail + low);
+    (canonical_position(hi), canonical_position(tail))
+}
+
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
     /// Creates a hybrid 2D world anchored at `origin: DVec2` (e.g. `100_000_000.0` m).
@@ -256,13 +316,8 @@ impl World2dF64 {
         let world_pos = canonical_position(world_pos);
         desc.position = world_pos.sub_to_f32(self.origin);
         let id = self.local_create_body(desc)?;
-        self.init_position(id, world_pos);
+        self.bodies.init_position(id.index as usize, world_pos);
         Ok(id)
-    }
-    pub(super) fn init_position(&mut self, id: BodyId, world_pos: DVec2) {
-        let world_pos = canonical_position(world_pos);
-        let idx = id.index as usize;
-        self.bodies.history_mut(idx).fill(world_pos);
     }
 
     /// Teleports `body_id` to an authoritative `f64` world transform.
@@ -336,6 +391,7 @@ impl World2dF64 {
     fn change_frame(&mut self, new_origin: DVec2, shift: DVec2) -> Result<(), PhysicsError> {
         let new_origin = canonical_position(new_origin);
         let shifted = |p: DVec2| canonical_position(p - shift);
+        let pose = |h: &[DVec2], i: usize| translated(h[i], h[i + 2], shift);
         let project = |p: DVec2| shifted(p).sub_to_f32(new_origin);
         if !shift.is_finite()
             || self.moves.iter().any(|m| {
@@ -351,32 +407,35 @@ impl World2dF64 {
             if self.body_slots.get(idx).is_some_and(|s| s.is_alive())
                 && !self.bodies[idx].quarantined
             {
-                let wp = shifted(self.bodies.position(idx));
+                let wp = pose(self.bodies.history(idx), 0).0;
                 let local_p = wp.sub_to_f32(new_origin);
                 let b = &self.bodies[idx];
                 self.validate_pose_bounds(idx, local_p, b.transform.q, Some(wp - new_origin))?;
-                if !shifted(self.bodies.previous(idx)).is_finite()
+                let previous = pose(self.bodies.history(idx), 1).0;
+                if !previous.is_finite()
                     || !local_p.is_finite()
-                    || !project(self.bodies.previous(idx)).is_finite()
+                    || !previous.sub_to_f32(new_origin).is_finite()
                     || !(local_p + b.transform.q.rotate(b.local_center)).is_finite()
                 {
                     return Err(PhysicsError::NonFinite);
                 }
             }
         }
-        let delta = if shift == DVec2::ZERO {
-            new_origin.sub_to_f32(self.origin)
-        } else {
-            shift.sub_to_f32(DVec2::ZERO)
-        };
+        let frame_delta = (new_origin - self.origin) + shift;
+        let delta = frame_delta.sub_to_f32(DVec2::ZERO);
         if !delta.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
-        if self.targets.iter().any(|t| !project(t.world).is_finite()) {
+        if self.targets.iter().any(|t| {
+            !translated(t.world, t.error, shift)
+                .0
+                .sub_to_f32(new_origin)
+                .is_finite()
+        }) {
             return Err(PhysicsError::NonFinite);
         }
 
-        self.rebase_publications(delta, shift != DVec2::ZERO, |moves, i, m| {
+        self.rebase_publications(frame_delta, shift != DVec2::ZERO, |moves, i, m| {
             if let Some(record) = moves.get(i) {
                 (
                     project(record.prev_transform.p),
@@ -386,19 +445,37 @@ impl World2dF64 {
                 (m.prev_transform.p - delta, m.transform.p - delta)
             }
         })?;
+        // A live move normally publishes this exact history. Moves can also
+        // refer to retired generations, whose output is independent of the slot.
+        for (i, m) in self.moves.iter_mut().enumerate() {
+            let id = m.body_id;
+            let history = self
+                .body_ids
+                .is_valid(id.index, id.generation)
+                .then(|| self.bodies.history(id.index as usize));
+            let advance = |p, k: usize| match history {
+                Some(h) if h[k] == p => pose(h, k).0,
+                _ => shifted(p),
+            };
+            m.transform.p = advance(m.transform.p, 0);
+            m.prev_transform.p = advance(m.prev_transform.p, 1);
+            if let Some(local) = self.moved_bodies.get_mut(i) {
+                local.transform.p = m.transform.p.sub_to_f32(new_origin);
+                local.prev_transform.p = m.prev_transform.p.sub_to_f32(new_origin);
+            }
+        }
         for t in &mut self.targets {
-            t.world = shifted(t.world);
+            (t.world, t.error) = translated(t.world, t.error, shift);
             t.local.p = t.world.sub_to_f32(new_origin);
         }
         for idx in 0..self.bodies.len() {
             if self.body_slots.get(idx).is_some_and(|s| s.is_alive())
                 && !self.bodies[idx].quarantined
             {
-                let wp = shifted(self.bodies.position(idx));
-                let local_p = wp.sub_to_f32(new_origin);
                 let h = self.bodies.history_mut(idx);
-                h[0] = wp;
-                h[1] = shifted(h[1]);
+                (h[0], h[2]) = pose(h, 0);
+                (h[1], h[3]) = pose(h, 1);
+                let local_p = h[0].sub_to_f32(new_origin);
                 let local_prev = h[1].sub_to_f32(new_origin);
                 let b = &mut self.bodies[idx];
 
@@ -406,10 +483,6 @@ impl World2dF64 {
                 b.prev_transform.p = local_prev;
                 b.world_center = local_p + b.transform.q.rotate(b.local_center);
             }
-        }
-        for m in &mut self.moves {
-            m.transform.p = shifted(m.transform.p);
-            m.prev_transform.p = shifted(m.prev_transform.p);
         }
         self.origin = new_origin;
         self.refresh_all_proxies();

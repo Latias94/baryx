@@ -112,7 +112,11 @@ fn contacts(w: &World2dCore<impl WorldPos2>) -> Result<(), PhysicsError> {
     Ok(())
 }
 
-fn fixtures(w: &World2dCore<impl WorldPos2>) -> Result<(), PhysicsError> {
+fn fixtures(
+    w: &World2dCore<impl WorldPos2>,
+    origin: Option<DVec2>,
+    positions: &[DVec2],
+) -> Result<(), PhysicsError> {
     let mut seen = alloc::vec![false; w.shapes.len()];
     for (i, b) in w.bodies.iter().enumerate() {
         let slot = w.body_slots.get(i).ok_or(InvalidHandle)?;
@@ -146,9 +150,12 @@ fn fixtures(w: &World2dCore<impl WorldPos2>) -> Result<(), PhysicsError> {
             {
                 return Err(InvalidParameter);
             }
-            let bounds = s
-                .shape
-                .compute_aabb(compose_transform_2d(b.transform, s.local_transform));
+            // The decoded positions are staged separately until validation finishes.
+            let frame = precision::FixtureFrame {
+                body: b.transform,
+                precise: origin.map(|o| positions[i] - o),
+            };
+            let bounds = s.shape.compute_aabb(frame.compose(s.local_transform));
             if !b.quarantined && (!bounds.min.is_finite() || !bounds.max.is_finite()) {
                 return Err(PhysicsError::NonFinite);
             }
@@ -338,6 +345,6 @@ pub(super) fn topology(
             return Err(InvalidHandle);
         }
     }
-    fixtures(w)?;
+    fixtures(w, origin, positions)?;
     contacts(w)
 }

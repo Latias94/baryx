@@ -256,38 +256,12 @@ impl<Pos: WorldPos2> Frame<'_, Pos> {
         Ok(())
     }
     fn offset(&self, s: &ShapeRecord2d) -> DVec2 {
-        let i = s.body_id.index as usize;
-        let tf = self.world.bodies[i].transform;
-        if Pos::DOUBLE {
-            self.world.fixture_position(s) - self.anchor
-        } else {
-            (DVec2::from(tf.p) - self.anchor).offset(tf.q.rotate(s.local_transform.p))
-        }
+        self.world.fixture_offset(s, self.anchor)
     }
     fn fixture_transform(&self, s: &ShapeRecord2d) -> Transform2 {
-        let w = self.world;
-        let i = s.body_id.index as usize;
-        if Pos::DOUBLE {
-            Transform2 {
-                p: w.fixture_position(s).sub_to_f32(self.anchor),
-                q: w.bodies[i].transform.q * s.local_transform.q,
-            }
-        } else {
-            compose_transform_2d(
-                Transform2 {
-                    p: self.position(i),
-                    q: w.bodies[i].transform.q,
-                },
-                s.local_transform,
-            )
-        }
-    }
-    fn position(&self, i: usize) -> Vec2 {
-        if Pos::DOUBLE {
-            self.world.bodies.position(i).sub_to_f32(self.anchor)
-        } else {
-            self.world.bodies[i].transform.p - self.local
-        }
+        self.world
+            .bodies
+            .relocated_fixture_transform(s, self.anchor)
     }
     fn arm(&self, id: BodyId) -> Option<(&BodyData2d, Vec2)> {
         let w = self.world;
@@ -296,7 +270,8 @@ impl<Pos: WorldPos2> Frame<'_, Pos> {
         }
         let i = id.index as usize;
         let b = &w.bodies[i];
-        let r = -self.position(i) - b.transform.q.rotate(b.local_center);
+        let frame = w.bodies.fixture_frame(i, self.anchor, false);
+        let r = -frame.position(b.local_center).sub_to_f32(DVec2::ZERO);
         (r.is_finite() && !b.disabled && !b.quarantined).then_some((b, r))
     }
     fn visit(

@@ -193,7 +193,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if body.disabled || shape.is_sensor {
             return;
         }
-        let tf = compose_transform_2d(body.transform, shape.local_transform);
+        let tf = self.fixture_transform(shape);
         let bounds = shape.shape.compute_aabb(tf);
         let pad = Vec2::splat(max_f32(
             self.config.speculative_distance,
@@ -249,9 +249,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                                 .is_some()
                             && collide_shapes_2d(
                                 &s.shape,
-                                compose_transform_2d(body.transform, s.local_transform),
+                                self.fixture_transform(s),
                                 &o.shape,
-                                compose_transform_2d(self.bodies[j].transform, o.local_transform),
+                                self.fixture_transform(o),
                                 self.config.linear_slop,
                             )
                             .point_count
@@ -372,7 +372,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
             let ba = &self.bodies[j.body_a.index as usize];
             let bb = &self.bodies[j.body_b.index as usize];
-            let driven = j.prevents_sleep(ba, bb, tol, self.joints[i].spring);
+            let delta = if Pos::DOUBLE {
+                self.bodies.position(j.body_b.index as usize)
+                    - self.bodies.position(j.body_a.index as usize)
+            } else {
+                DVec2::from(bb.transform.p) - DVec2::from(ba.transform.p)
+            };
+            let driven = j.prevents_sleep(ba, bb, delta, tol, self.joints[i].spring);
             edge(j.body_a, j.body_b, driven);
         }
         for id in self

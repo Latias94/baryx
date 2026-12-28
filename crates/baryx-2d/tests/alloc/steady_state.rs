@@ -385,3 +385,83 @@ fn active_snapshot_rings_reuse_joint_rows_and_logged_shape_ranks() {
         assert_eq!(before, crate::ALLOC.counts(), "ring size {n}");
     }
 }
+
+#[test]
+fn anchor_replay_reuses_displaced_snapshot_rows() {
+    crate::measure();
+    let mut w = World2d::try_with_config(
+        Vec2::ZERO,
+        SolverConfig {
+            sleep_time_threshold: 0.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let a = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::X)).unwrap();
+    w.attach_shape(
+        b,
+        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.1).unwrap())),
+    )
+    .unwrap();
+    w.create_joint(JointDesc2d::distance(a, b, Vec2::ZERO, Vec2::ZERO, 1.))
+        .unwrap();
+    // The second island crosses into sleeping storage during every replay.
+    let c = w.create_body(BodyDesc2d::dynamic_at(Vec2::X * 5.)).unwrap();
+    let d = w.create_body(BodyDesc2d::dynamic_at(Vec2::X * 6.)).unwrap();
+    for id in [c, d] {
+        w.attach_shape(
+            id,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+    }
+    assert_eq!(w.is_body_awake(c), Some(true));
+    let mut anchor = World2dSnapshot::default();
+    let mut slot = World2dSnapshot::default();
+    w.capture_snapshot(&mut anchor);
+    let mut replay = || {
+        w.restore_snapshot(&anchor).unwrap();
+        w.step(1. / 60.).unwrap();
+        assert_eq!(w.is_body_awake(c), Some(false));
+        w.capture_snapshot(&mut slot);
+    };
+    for _ in 0..8 {
+        replay();
+    }
+    let before = crate::ALLOC.counts();
+    for _ in 0..32 {
+        replay();
+    }
+    assert_eq!(before, crate::ALLOC.counts());
+}
+
+#[test]
+fn cold_shape_ranks_do_not_allocate_during_diff() {
+    crate::measure();
+    for logged in [false, true] {
+        let mut w = World2d::try_with_config(
+            Vec2::ZERO,
+            SolverConfig {
+                enable_determinism_log: logged,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let a = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+        let disk = || ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.1).unwrap()));
+        let first = w.attach_shape(a, disk()).unwrap();
+        w.attach_shape(a, disk()).unwrap();
+        w.detach_shape(first).unwrap();
+        assert_eq!(w.attach_shape(a, disk()).unwrap().index, first.index);
+        w.step(1. / 60.).unwrap();
+        let mut slot = World2dSnapshot::default();
+        w.capture_snapshot(&mut slot);
+        let other = w.clone();
+        w.restore_snapshot(&slot).unwrap();
+        let before = crate::ALLOC.counts();
+        assert_eq!(diff_world_state_2d(&w, &w), None);
+        assert_eq!(diff_world_state_2d(&w, &other), None);
+        assert_eq!(before, crate::ALLOC.counts());
+    }
+}

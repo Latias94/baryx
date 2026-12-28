@@ -263,13 +263,14 @@ impl World2dF64 {
                 p: Vec2::ZERO,
                 q: b.transform.q * s.local_transform.q,
             });
-            let p = self.fixture_position(s);
+            let p = self.fixture_offset(s, min);
+            let size = max - min;
             let lo = p.offset(bounds.min);
             let hi = p.offset(bounds.max);
-            if lo.x <= max.x
-                && lo.y <= max.y
-                && hi.x >= min.x
-                && hi.y >= min.y
+            if lo.x <= size.x
+                && lo.y <= size.y
+                && hi.x >= 0.
+                && hi.y >= 0.
                 && let Some(g) = self.shape_ids.generation_of(i)
             {
                 out.push(ShapeId::from_raw(i, g));
@@ -299,11 +300,7 @@ impl World2dF64 {
         self.query_aabb((p, p), filter, out);
         out.retain(|id| {
             let s = &self.shapes[id.index as usize];
-            let bi = s.body_id.index as usize;
-            let tf = Transform2 {
-                p: self.fixture_position(s).sub_to_f32(p),
-                q: self.bodies[bi].transform.q * s.local_transform.q,
-            };
+            let tf = self.bodies.relocated_fixture_transform(s, p);
             point_in_shape_2d(&s.shape, tf, Vec2::ZERO)
         });
     }
@@ -379,9 +376,8 @@ impl World2dF64 {
                 p: Vec2::ZERO,
                 q: b.transform.q * s.local_transform.q,
             };
-            let pos = self.fixture_position(s);
-            let x = world_origin.x - pos.x;
-            let y = world_origin.y - pos.y;
+            let pos = self.fixture_offset(s, world_origin);
+            let (x, y) = (-pos.x, -pos.y);
             let bounds = s.shape.compute_aabb(tf);
             let mut base = 0_f64;
             for (o, d, lo, hi) in [

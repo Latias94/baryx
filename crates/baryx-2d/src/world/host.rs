@@ -553,6 +553,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         c: &ContactRecord2d,
         bodies: &crate::world::BodyStore<Pos>,
         shapes: &[ShapeRecord2d],
+        origin: DVec2,
         linear_slop: f32,
     ) -> Option<baryx_geom2d::Manifold2d> {
         let sa = &shapes[c.shape_a.index as usize];
@@ -560,14 +561,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         if !sa.alive || !sb.alive {
             return None;
         }
-        let tf_a = compose_transform_2d(
-            bodies[c.body_a.index as usize].transform,
-            sa.local_transform,
-        );
-        let tf_b = compose_transform_2d(
-            bodies[c.body_b.index as usize].transform,
-            sb.local_transform,
-        );
+        let tf_a = bodies.relocated_fixture_transform(sa, origin);
+        let tf_b = bodies.relocated_fixture_transform(sb, origin);
         let slop = if c.is_sensor { 0.0 } else { linear_slop };
         let mut m = boxes::collide(&sa.shape, tf_a, &sb.shape, tf_b, slop);
         if m.point_count == 0 {
@@ -594,7 +589,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             if c.retired || !predicate(c, bodies) {
                 return true;
             }
-            let Some(m) = Self::teleported_manifold(c, bodies, shapes, linear_slop) else {
+            let Some(m) =
+                Self::teleported_manifold(c, bodies, shapes, self.origin.to_dvec2(), linear_slop)
+            else {
                 if c.touching {
                     emit_pending_end(pending, c);
                 }
@@ -602,6 +599,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 return false;
             };
             c.manifold = m;
+            #[cfg(feature = "f64-world")]
+            {
+                c.point_error = Default::default();
+            }
             true
         });
         if any_retired {
@@ -659,8 +660,14 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 continue;
             }
             if teleported(c, &self.bodies)
-                && Self::teleported_manifold(c, &self.bodies, &self.shapes, self.config.linear_slop)
-                    .is_none()
+                && Self::teleported_manifold(
+                    c,
+                    &self.bodies,
+                    &self.shapes,
+                    self.local_origin(),
+                    self.config.linear_slop,
+                )
+                .is_none()
             {
                 continue;
             }

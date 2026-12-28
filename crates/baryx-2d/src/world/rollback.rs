@@ -29,10 +29,10 @@ pub struct World2dCoreSnapshot<Pos: WorldPos2 = Vec2> {
     pub(super) shape_revision: Arc<()>,
     pub(super) compounds: Arc<compound::Bindings>,
     pub(super) shapes: Vec<ShapeRecord2d>,
-    pub(super) joints: storage::SharedRows<JointRecord2d>,
+    pub(super) joints: Arc<Vec<JointRecord2d>>,
     pub(super) active: Vec<usize>,
     pub(super) unstepped_start_asleep: Vec<u32>,
-    pub(super) sleeping_contacts: storage::SharedRows<ContactRecord2d>,
+    pub(super) sleeping_contacts: Arc<Vec<ContactRecord2d>>,
     sleeping_totals: (usize, usize),
     pending_contact_wake: bool,
     pub(super) changed_statics: Vec<usize>,
@@ -109,7 +109,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             dst.shapes.clone_from(&self.shapes);
             dst.shape_revision.clone_from(&self.shape_revision);
         }
-        dst.joints.clone_from(&self.joints);
+        self.joints.capture_into(&mut dst.joints);
         dst.passages.clone_from(&self.passages);
         dst.latches.clone_from(&self.latches);
         dst.active.clone_from(&self.active);
@@ -118,9 +118,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         dst.pending_contact_wake = self.pending_contact_wake;
         dst.sleeping_totals = self.sleeping_totals;
         if self.sleeping_totals.0 != self.sleeping_contacts.len() {
-            self.copy_live_contacts(&mut dst.sleeping_contacts, &self.sleeping_contacts);
+            self.copy_live_contacts(
+                Arc::make_mut(&mut dst.sleeping_contacts),
+                &self.sleeping_contacts,
+            );
         } else {
-            dst.sleeping_contacts.clone_from(&self.sleeping_contacts);
+            self.sleeping_contacts
+                .capture_into(&mut dst.sleeping_contacts);
         }
         dst.changed_statics.clone_from(&self.changed_statics);
         self.copy_live_contacts(&mut dst.contacts, &self.contacts);
@@ -317,7 +321,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         } else {
             self.refresh_all_proxies();
         }
-        self.joints.clone_from(&snapshot.joints);
+        self.joints.restore_from(&snapshot.joints);
         self.passages.clone_from(&snapshot.passages);
         self.latches.clone_from(&snapshot.latches);
         self.removals.invalidate();
@@ -328,7 +332,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.pending_contact_wake = snapshot.pending_contact_wake;
         self.sleeping_totals = snapshot.sleeping_totals;
         self.sleeping_contacts
-            .clone_from(&snapshot.sleeping_contacts);
+            .restore_from(&snapshot.sleeping_contacts);
         self.changed_statics.clone_from(&snapshot.changed_statics);
         self.contacts.clear();
         self.joints_dirty = true;

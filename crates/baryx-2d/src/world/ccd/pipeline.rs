@@ -236,16 +236,15 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 if st.delta_pos == Vec2::ZERO && angular_travel == 0. {
                     continue;
                 }
-                let body = &self.bodies[i];
                 let path = Motion {
-                    center: body.world_center,
+                    travelled: Vec2::ZERO,
                     rotation: Rot2::IDENTITY,
                     delta: st.delta_pos,
                     angle: st.signed_angle,
                     elapsed: 0.,
                     last: None,
                 };
-                let sweep = path.fixture(leaf.leaf_id, shape, body);
+                let sweep = path.fixture(leaf.leaf_id, self);
                 for (tree, kinematic_only) in [
                     (self.sleeping_bvh.committed(), false),
                     (self.static_bvh.committed(), false),
@@ -293,7 +292,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 angular_travel,
             };
             let path = Motion {
-                center: self.bodies[i].world_center,
+                travelled: Vec2::ZERO,
                 rotation: Rot2::IDENTITY,
                 delta: st.delta_pos,
                 angle: st.signed_angle,
@@ -453,24 +452,13 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 {
                     continue;
                 }
-                let end_tf = |shape_idx: u32| {
-                    let s = &self.shapes[shape_idx as usize];
-                    let bi = s.body_id.index as usize;
-                    let b = &self.bodies[bi];
-                    let st = self.motion(bi).0;
-                    let q = (st.delta_rot * b.transform.q).normalize() * s.local_transform.q;
-                    Transform2 {
-                        p: b.world_center + st.delta_pos + q.rotate(arm(s, b)),
-                        q,
-                    }
-                };
                 let ss = &self.shapes[sh.sensor_idx as usize];
                 let sv = &self.shapes[sh.visitor_idx as usize];
                 let end_m = collide_shapes_2d(
                     &ss.shape,
-                    end_tf(sh.sensor_idx),
+                    self.swept_pose(ss),
                     &sv.shape,
-                    end_tf(sh.visitor_idx),
+                    self.swept_pose(sv),
                     0.0,
                 );
                 let end_touching =

@@ -2,7 +2,7 @@
 
 use baryx_foundation::error::PhysicsError;
 use baryx_foundation::id::BodyId;
-use baryx_foundation::math::{Vec2, abs_f32};
+use baryx_foundation::math::{DVec2, Vec2, abs_f32};
 
 use crate::body::BodyData2d;
 
@@ -572,11 +572,17 @@ impl JointDesc2d {
         &self,
         ba: &BodyData2d,
         bb: &BodyData2d,
+        origin_delta: DVec2,
         tol: f32,
         spring: Option<JointSpring2d>,
     ) -> bool {
-        let (pa, qa) = (ba.transform.p, ba.transform.q);
-        let (pb, qb) = (bb.transform.p, bb.transform.q);
+        let (qa, qb) = (ba.transform.q, bb.transform.q);
+        // Subtract the origins first. A local drive can be smaller than one
+        // world-space ULP even when both body positions are exactly represented.
+        let gap = |a, b| {
+            let arms = DVec2::from(qb.rotate(b)) - DVec2::from(qa.rotate(a));
+            (origin_delta + arms).sub_to_f32(DVec2::ZERO)
+        };
         let spring = self
             .effective_spring(spring)
             .filter(|s| s.hertz > 0.0 && s.max_effort != Some(0.0));
@@ -593,7 +599,7 @@ impl JointDesc2d {
                 motor_speed,
                 max_motor_torque,
             } => {
-                let gap = (pb + qb.rotate(local_anchor_b)) - (pa + qa.rotate(local_anchor_a));
+                let gap = gap(local_anchor_a, local_anchor_b);
                 if spring.is_some_and(|s| {
                     abs_f32(relative_angle_error(qa, qb, reference_angle + s.target)) > tol
                 }) || gap.length_squared() > tol_sq
@@ -627,8 +633,7 @@ impl JointDesc2d {
                 min_length,
                 max_length,
             } => {
-                let dist =
-                    ((pb + qb.rotate(local_anchor_b)) - (pa + qa.rotate(local_anchor_a))).length();
+                let dist = gap(local_anchor_a, local_anchor_b).length();
                 if spring.is_some_and(|s| abs_f32(dist - s.target) > tol) {
                     return true;
                 }
@@ -643,7 +648,7 @@ impl JointDesc2d {
                 local_anchor_b,
                 reference_angle,
             } => {
-                let gap = (pb + qb.rotate(local_anchor_b)) - (pa + qa.rotate(local_anchor_a));
+                let gap = gap(local_anchor_a, local_anchor_b);
                 gap.length_squared() > tol_sq
                     || abs_f32(relative_angle_error(qa, qb, reference_angle)) > tol
             }
@@ -659,7 +664,7 @@ impl JointDesc2d {
                 motor_speed,
                 max_motor_force,
             } => {
-                let d = (pb + qb.rotate(local_anchor_b)) - (pa + qa.rotate(local_anchor_a));
+                let d = gap(local_anchor_a, local_anchor_b);
                 let axis = qa.rotate(local_axis_a).normalize_or_zero();
                 let perp = Vec2::new(-axis.y, axis.x);
                 if spring.is_some_and(|s| abs_f32(axis.dot(d) - s.target) > tol)
@@ -689,7 +694,7 @@ impl JointDesc2d {
                 if correction_factor <= 0.0 {
                     return false;
                 }
-                let lin_err = pb - (pa + qa.rotate(linear_offset));
+                let lin_err = gap(linear_offset, Vec2::ZERO);
                 let ang_err = abs_f32(relative_angle_error(qa, qb, angular_offset));
                 (max_force > 0.0 && lin_err.length_squared() > tol_sq)
                     || (max_torque > 0.0 && ang_err > tol)
@@ -707,7 +712,7 @@ impl JointDesc2d {
                 spring_hertz,
                 ..
             } => {
-                let d = (pb + qb.rotate(local_anchor_b)) - (pa + qa.rotate(local_anchor_a));
+                let d = gap(local_anchor_a, local_anchor_b);
                 let axis = qa.rotate(local_axis_a).normalize_or_zero();
                 let perp = Vec2::new(-axis.y, axis.x);
                 if abs_f32(perp.dot(d)) > tol || (spring_hertz > 0. && abs_f32(axis.dot(d)) > tol) {
@@ -739,7 +744,7 @@ impl JointDesc2d {
                 rest_length,
                 ..
             } => {
-                let d = (pb + qb.rotate(local_anchor_b)) - (pa + qa.rotate(local_anchor_a));
+                let d = gap(local_anchor_a, local_anchor_b);
                 let axis = qa.rotate(local_axis_a).normalize_or_zero();
                 abs_f32(axis.dot(d) - rest_length) > tol
             }

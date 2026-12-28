@@ -262,9 +262,16 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         clip: Option<Aabb2>,
         flags: DebugDrawFlags,
         sink: &mut dyn DebugDraw2d,
-        body_pos: impl Fn(usize) -> Vec2,
+        origin: DVec2,
         bvh_offset: Vec2,
     ) {
+        let body_pos = |i: usize| {
+            if Pos::DOUBLE {
+                self.bodies.position(i).sub_to_f32(origin)
+            } else {
+                self.bodies[i].transform.p - bvh_offset
+            }
+        };
         if flags.bodies || flags.center_of_mass || flags.velocities {
             for (i, b) in self.bodies.iter().enumerate() {
                 if !self.body_slots.get(i).is_some_and(|s| s.is_alive()) {
@@ -296,13 +303,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     continue;
                 }
                 let bi = s.body_id.index as usize;
-                let tf = compose_transform_2d(
-                    Transform2 {
-                        p: body_pos(bi),
-                        q: self.bodies[bi].transform.q,
-                    },
-                    s.local_transform,
-                );
+                let tf = self.bodies.relocated_fixture_transform(s, origin);
                 let shape_aabb = s.shape.compute_aabb(tf);
                 if !aabb_in_bounds(clip, shape_aabb) {
                     continue;
@@ -525,13 +526,7 @@ impl World2d {
         flags: DebugDrawFlags,
         sink: &mut dyn DebugDraw2d,
     ) {
-        self.debug_draw_core(
-            bounds,
-            flags,
-            sink,
-            |i| self.bodies[i].transform.p - origin,
-            origin,
-        );
+        self.debug_draw_core(bounds, flags, sink, origin.into(), origin);
     }
 }
 
@@ -571,13 +566,7 @@ impl World2dF64 {
         sink: &mut dyn DebugDraw2d,
     ) {
         let bvh_offset = origin.sub_to_f32(self.origin);
-        self.debug_draw_core(
-            bounds,
-            flags,
-            sink,
-            |i| self.bodies.position(i).sub_to_f32(origin),
-            bvh_offset,
-        );
+        self.debug_draw_core(bounds, flags, sink, origin, bvh_offset);
     }
 }
 

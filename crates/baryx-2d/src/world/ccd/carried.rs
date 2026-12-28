@@ -1,15 +1,9 @@
 //! Prescribed support motion, follow-up sweeps and end-pose containment.
 use super::*;
 impl<Pos: WorldPos2> storage::World2d<Pos> {
-    fn swept_pose(&self, s: &ShapeRecord2d) -> Transform2 {
-        let i = s.body_id.index as usize;
-        let body = &self.bodies[i];
-        let st = self.motion(i).0;
-        let q = st.delta_rot * body.transform.q * s.local_transform.q;
-        Transform2 {
-            p: body.world_center + st.delta_pos + q.rotate(arm(s, body)),
-            q,
-        }
+    pub(super) fn swept_pose(&self, s: &ShapeRecord2d) -> Transform2 {
+        let st = self.motion(s.body_id.index as usize).0;
+        self.sweep_pose(s, st.delta_rot, st.delta_pos).0
     }
 
     // Motion of a prescribed support can close a whole chain of gaps after

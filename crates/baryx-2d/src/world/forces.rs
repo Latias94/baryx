@@ -366,12 +366,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             } else {
                 b.transform.p - blast_local
             };
-            let body_tf_rel = Transform2 {
-                p: body_p_rel,
-                q: b.transform.q,
-            };
-            let shape_tf_rel = compose_transform_2d(body_tf_rel, srec.local_transform);
-
+            let shape_tf_rel = self.bodies.relocated_fixture_transform(srec, blast_world);
             let proj =
                 project_point_2d(&srec.shape, shape_tf_rel, Vec2::ZERO, self.config.simd_mode);
             let (distance, closest_rel) = if proj.inside {
@@ -541,14 +536,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     p: Vec2::ZERO,
                     q: b.transform.q * s.local_transform.q,
                 };
-                let pos = self
-                    .bodies
-                    .position(bi)
-                    .offset(b.transform.q.rotate(s.local_transform.p));
-                let rel_origin = Vec2::new(
-                    (blast_world.x - pos.x) as f32,
-                    (blast_world.y - pos.y) as f32,
-                );
+                let rel_origin = -self.fixture_offset(s, blast_world).sub_to_f32(DVec2::ZERO);
                 if !rel_origin.is_finite() {
                     return false;
                 }

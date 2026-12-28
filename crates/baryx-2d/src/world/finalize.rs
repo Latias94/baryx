@@ -35,9 +35,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             for &i in self.active.iter().chain(&self.changed_statics) {
                 let h = self.bodies.history_mut(i);
                 if self.undo.recording {
-                    self.undo.positions.push((i, [h[0], h[1]]));
+                    self.undo.positions.push((i, [h[0], h[1], h[2], h[3]]));
                 }
                 h[1] = h[0];
+                h[3] = h[2];
             }
         }
         if self.config.enable_sleeping {
@@ -87,6 +88,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 continue;
             }
 
+            if Pos::DOUBLE && history[0] != history[1] {
+                history[2] = DVec2::ZERO;
+            }
             b.lin_vel = next_v;
             b.ang_vel = next_w;
             b.force = Vec2::ZERO;
@@ -178,6 +182,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 b.ang_vel = 0.;
                 if let Some(p) = history.first_mut() {
                     *p = target.world;
+                    history[2] = target.error;
                 }
             } else if !commit_motion(
                 b,
@@ -199,6 +204,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     });
                 }
                 continue;
+            } else if Pos::DOUBLE && history[0] != history[1] {
+                history[2] = DVec2::ZERO;
             }
             if b.transform != b.prev_transform
                 || b.teleported

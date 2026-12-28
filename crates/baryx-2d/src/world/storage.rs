@@ -35,11 +35,17 @@ impl Default for Location {
         }
     }
 }
+// The sleeping directory and the location pages are one generation. Keep
+// them on the writer until every snapshot has released that directory.
+#[derive(Debug)]
+struct SleepingGeneration<P: WorldPos2> {
+    root: SleepingDirectory<Slab<P>>,
+    locations: PagedCowVec<Location, LOCATION_PAGE_SIZE>,
+}
 #[derive(Debug, Default)]
 struct Pool<P: WorldPos2> {
-    // Keep one displaced shared root until a reusable snapshot drops its reference.
-    prior_locations: Option<PagedCowVec<Location, LOCATION_PAGE_SIZE>>,
-    prior_sleep: Option<SleepingDirectory<Slab<P>>>,
+    retired: Vec<SleepingGeneration<P>>,
+    owned: bool,
     fixed_pages: CowPagePool<Row<P>, 32>,
     pages: CowPagePool<Location, LOCATION_PAGE_SIZE>,
     roots: Vec<SleepingDirectory<Slab<P>>>,
@@ -111,6 +117,16 @@ impl<P: WorldPos2> BodyStore<P> {
     }
     pub(super) fn history_mut(&mut self, i: usize) -> &mut [DVec2] {
         self.row_mut(i).1.as_mut()
+    }
+    pub(super) fn init_position(&mut self, i: usize, p: DVec2) {
+        let h = self.history_mut(i);
+        h[..2].fill(p);
+        h[2..].fill(DVec2::ZERO);
+    }
+    pub(super) fn set_position(&mut self, i: usize, p: DVec2) {
+        let h = self.history_mut(i);
+        h[0] = p;
+        h[2] = DVec2::ZERO;
     }
     pub(super) fn position(&self, i: usize) -> DVec2 {
         self.history(i)[0]
@@ -243,6 +259,19 @@ impl<P: WorldPos2> BodyStore<P> {
     // The reverse index is runtime scratch. Never copy its slot high-water mark
     // into snapshots. Touch only the old and new active ordinals on restore.
     pub(super) fn restore_from(&mut self, source: &Self) {
+        if !self.same_sleepers(source) {
+            self.retire_sleepers();
+            // Restoring our own generation takes it back out of the pool.
+            let prior = self
+                .pool
+                .retired
+                .iter()
+                .position(|g| Arc::ptr_eq(&g.root, source.sets.sleeping_directory()));
+            if let Some(i) = prior {
+                self.pool.retired.swap_remove(i);
+            }
+            self.pool.owned = prior.is_some();
+        }
         source.copy_into(self);
         for &root in &self.sets.awake_set.states {
             self.roots.add(root);
@@ -304,16 +333,39 @@ impl<P: WorldPos2> BodyStore<P> {
             .get_mut_pooled(i, &mut self.pool.pages)
             .expect("allocated body slot") = Location { set, local };
     }
+    fn retire_sleepers(&mut self) {
+        if self.pool.owned && Arc::strong_count(self.sets.sleeping_directory()) > 1 {
+            self.pool.retired.push(SleepingGeneration {
+                root: self.sets.sleeping_directory().clone(),
+                locations: self.locations.clone(),
+            });
+        }
+    }
     fn prepare_transition(&mut self) {
-        if let Some(old) = self.pool.prior_locations.take() {
-            old.recycle_into(&mut self.pool.pages);
+        let pool = &mut self.pool;
+        let mut i = 0;
+        while i < pool.retired.len() {
+            let Some(entries) = Arc::get_mut(&mut pool.retired[i].root) else {
+                i += 1;
+                continue;
+            };
+            for mut slab in entries.drain(..).flatten() {
+                if Arc::get_mut(&mut slab).is_some() {
+                    pool.slabs.push(slab);
+                }
+            }
+            let generation = pool.retired.swap_remove(i);
+            generation.locations.recycle_into(&mut pool.pages);
+            pool.roots.push(generation.root);
         }
-        if let Some(mut old) = self.pool.prior_sleep.take()
-            && let Some(entries) = Arc::get_mut(&mut old)
-        {
-            entries.clear();
-            self.pool.roots.push(old);
+    }
+    fn prepare_sleeping_write(&mut self) {
+        if Arc::strong_count(self.sets.sleeping_directory()) > 1 {
+            self.prepare_transition();
+            self.retire_sleepers();
+            self.sets.prepare_sleeping_write(&mut self.pool.roots);
         }
+        self.pool.owned = true;
     }
     fn unlink(&mut self, i: usize) {
         let Some(&l) = self.locations.get(i) else {
@@ -335,7 +387,7 @@ impl<P: WorldPos2> BodyStore<P> {
             }
             NULL_INDEX => return,
             s => {
-                self.sets.prepare_sleeping_write(&mut self.pool.roots);
+                self.prepare_sleeping_write();
                 let slab = self.sets.sleeping_set_mut(s).expect("live sleeping slab");
                 let moved = slab.swap_remove(l.local);
                 if slab.sims.is_empty() {
@@ -408,13 +460,7 @@ impl<P: WorldPos2> BodyStore<P> {
     }
     // A complete circular component is frozen in one slab, in its existing wake order.
     pub(super) fn park(&mut self, root: usize) {
-        let shared = Arc::strong_count(self.sets.sleeping_directory()) > 1;
-        if shared {
-            self.prepare_transition();
-            self.pool.prior_locations = Some(self.locations.clone());
-            self.pool.prior_sleep = Some(self.sets.sleeping_directory().clone());
-        }
-        self.sets.prepare_sleeping_write(&mut self.pool.roots);
+        self.prepare_sleeping_write();
         if self.pool.roots.capacity() == 0 {
             self.pool.roots.reserve(2);
         }
@@ -459,7 +505,7 @@ impl<P: WorldPos2> BodyStore<P> {
         if self.pool.roots.capacity() == 0 {
             self.pool.roots.reserve(2);
         }
-        self.sets.prepare_sleeping_write(&mut self.pool.roots);
+        self.prepare_sleeping_write();
         let mut slab = self
             .sets
             .take_sleeping_set(set)
@@ -528,6 +574,18 @@ pub(super) struct SharedRows<T> {
     spares: Vec<Arc<Vec<T>>>,
 }
 impl<T> SharedRows<T> {
+    pub(super) fn capture_into(&self, slot: &mut Arc<Vec<T>>) {
+        // A writer retains its displaced generation in spares before restoring
+        // an anchor or detaching. Releasing this slot unpins it in that pool.
+        Arc::clone_from(slot, &self.rows);
+    }
+    pub(super) fn restore_from(&mut self, src: &Arc<Vec<T>>) {
+        if !Arc::ptr_eq(&self.rows, src) {
+            let index = self.spares.iter().position(|r| Arc::ptr_eq(r, src));
+            let next = index.map_or_else(|| src.clone(), |i| self.spares.swap_remove(i));
+            self.replace(next, index.is_some());
+        }
+    }
     pub(super) fn reserve_spares(&mut self) -> Result<(), PhysicsError> {
         self.spares
             .try_reserve(8_usize.saturating_sub(self.spares.len()))
@@ -560,12 +618,7 @@ impl<T> Clone for SharedRows<T> {
         }
     }
     fn clone_from(&mut self, src: &Self) {
-        if !Arc::ptr_eq(&self.rows, &src.rows) {
-            // Restoring our own earlier generation transfers it out of the pool.
-            let index = self.spares.iter().position(|r| Arc::ptr_eq(r, &src.rows));
-            let next = index.map_or_else(|| src.rows.clone(), |i| self.spares.swap_remove(i));
-            self.replace(next, index.is_some());
-        }
+        self.restore_from(&src.rows);
     }
 }
 impl<T> core::ops::Deref for SharedRows<T> {

@@ -406,7 +406,15 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 return None;
             }
             if let Some(policy) = surface.one_way
-                && hooks::behind(surface, ts, moving, tm, policy, &self.bodies)
+                && hooks::behind(
+                    surface,
+                    ts,
+                    moving,
+                    tm,
+                    policy,
+                    &self.bodies,
+                    self.local_origin(),
+                )
             {
                 let body = moving.body_id;
                 if collide_shapes_2d(&moving.shape, tm, &hooks::two_sided(&surface.shape), ts, 0.)
@@ -488,6 +496,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 body_a: sa.body_id,
                 body_b: sb.body_id,
                 manifold,
+                #[cfg(feature = "f64-world")]
+                point_error: Default::default(),
                 friction: mixed.friction,
                 restitution: mixed.restitution,
                 rolling_resistance: ContactRecord2d::mix_rolling(

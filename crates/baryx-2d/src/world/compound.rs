@@ -215,7 +215,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             return Ok(());
         }
         tf.q = tf.q.normalize();
-        let world_tf = compose_transform_2d(self.bodies[h.body.index as usize].transform, tf);
+        let world_tf = self
+            .bodies
+            .fixture_frame(h.body.index as usize, self.origin.to_dvec2(), false)
+            .compose(tf);
         let aabb = shape.shape.compute_aabb(world_tf);
         if !aabb.min.is_finite() || !aabb.max.is_finite() {
             return Err(PhysicsError::NonFinite);
