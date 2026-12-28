@@ -447,10 +447,11 @@ pub struct BodyMoveRecord2d<T = Transform2> {
 
 impl BodyData2d {
     pub(crate) const UNLIMITED: (f32, f32) = (f32::MAX, f32::MAX);
-    /// Preserve the original v1 transient wake convention for unextended bodies.
-    pub(crate) fn persistent_wake(&self) -> bool {
-        self.woke_up
-            && (self.linear_locks != LockedAxes2d::NONE || self.velocity_limits != Self::UNLIMITED)
+    /// V1 only persists wake notifications for bodies with extended motion constraints.
+    pub(crate) fn motion_flags_v1(&self) -> u8 {
+        let extended =
+            self.linear_locks != LockedAxes2d::NONE || self.velocity_limits != Self::UNLIMITED;
+        u8::from(self.teleported) | (u8::from(self.woke_up && extended) << 1)
     }
     #[inline]
     pub(crate) fn mobility(&self) -> Vec2 {

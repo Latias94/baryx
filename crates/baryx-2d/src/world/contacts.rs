@@ -400,9 +400,10 @@ impl World2d {
         if manifold.point_count == 0 {
             return None;
         }
-        if !is_sensor && self.static_bvh.committed().leaf_count() > 1 {
-            let (moving, tm, tile, ts, m) = if self.body_type(sa.body_id) == Some(BodyType::Static)
-            {
+        let static_a = self.body_slots.get(ba_idx)?.body_type() == BodyType::Static;
+        let static_b = self.body_slots.get(bb_idx)?.body_type() == BodyType::Static;
+        if !is_sensor && (static_a ^ static_b) && self.static_bvh.committed().leaf_count() > 1 {
+            let (moving, tm, tile, ts, m) = if static_a {
                 (key.shape_b, tf_b, key.shape_a, tf_a, manifold.flip())
             } else {
                 (key.shape_a, tf_a, key.shape_b, tf_b, manifold)
@@ -492,9 +493,11 @@ impl World2d {
     ) -> Result<(), PhysicsError> {
         // The merge is linear and canonical. Independent geometry can then be
         // distributed in contiguous ranges. One-way latches require key order.
-        let distribute = self.one_way_count == 0
-            && self.active.len() >= PARALLEL_WORLD_BODIES
-            && self.candidate_pairs.len() >= 512;
+        let distribute =
+            self.candidate_pairs.len() >= self.config.min_parallel_color_constraints.max(512);
+        let one_way = |shapes: &[ShapeRecord2d], a: u32, b: u32| {
+            shapes[a as usize].one_way.is_some() || shapes[b as usize].one_way.is_some()
+        };
         if !distribute {
             self.next_contacts.clear();
         }
@@ -537,6 +540,9 @@ impl World2d {
                 scheduler,
                 |keys, indices, out| {
                     for ((&(a, b), &index), slot) in keys.iter().zip(indices.iter()).zip(out) {
+                        if self.one_way_count != 0 && one_way(&self.shapes, a, b) {
+                            continue;
+                        }
                         if let Some(c) = self.contact_for_pair(
                             ContactKey2d::new(a, b),
                             self.contacts.get(index),
@@ -554,6 +560,29 @@ impl World2d {
             self.previous_indices = previous;
             self.next_contacts = results;
             status?;
+            // Only latch-dependent pairs need a serial replay in canonical key order.
+            if self.one_way_count != 0 {
+                for i in 0..self.candidate_pairs.len() {
+                    let (a, b) = self.candidate_pairs[i];
+                    if !one_way(&self.shapes, a, b) {
+                        continue;
+                    }
+                    let mut passage = None;
+                    if let Some(c) = self.contact_for_pair(
+                        ContactKey2d::new(a, b),
+                        self.contacts.get(self.previous_indices[i]),
+                        filter,
+                        &mut passage,
+                    ) {
+                        self.next_contacts[i] = c;
+                    } else {
+                        self.next_contacts[i].has_manifold = false;
+                    }
+                    if let Some((body, surface, trigger)) = passage {
+                        self.latch(body, surface, Some(trigger));
+                    }
+                }
+            }
             self.next_contacts.retain(|c| c.has_manifold);
         }
 

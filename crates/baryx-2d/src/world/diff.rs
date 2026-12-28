@@ -303,6 +303,18 @@ fn diff_config(a: &SolverConfig, b: &SolverConfig) -> Option<WorldStateDiff2d> {
     )
 }
 
+// Compare in declaration order and stop before evaluating later fields.
+macro_rules! first_diff {
+    ($check:ident, $id:expr; $($name:literal => $left:expr, $right:expr),+ $(,)?) => {{
+        'fields: {
+            $(if let Some(diff) = $check($id, $name, $left, $right) {
+                break 'fields Some(diff);
+            })+
+            None
+        }
+    }};
+}
+
 fn diff_world_2d_core(
     a: &World2d,
     b: &World2d,
@@ -391,119 +403,37 @@ fn diff_world_2d_core(
         let ba = &a.bodies[i];
         let bb = &b.bodies[i];
         let id = ida;
-        if let Some(d) = check_bits_body(
-            id,
-            "body_type",
-            sa.body_type() as u64,
-            sb.body_type() as u64,
-        )
-        .or_else(|| check_bits_body(id, "flags", u64::from(sa.flags()), u64::from(sb.flags())))
-        .or_else(|| {
-            check_bits_body(
-                id,
-                "locked_axes",
-                u64::from(sa.locked_axes().0),
-                u64::from(sb.locked_axes().0),
-            )
-        })
-        .or_else(|| {
-            check_bits_body(
-                id,
-                "pending_wake",
-                u64::from(ba.persistent_wake()),
-                u64::from(bb.persistent_wake()),
-            )
-        })
-        .or_else(|| check_bits_body(id, "awake", u64::from(ba.awake), u64::from(bb.awake)))
-        .or_else(|| {
-            check_bits_body(
-                id,
-                "disabled",
-                u64::from(ba.disabled),
-                u64::from(bb.disabled),
-            )
-        })
-        .or_else(|| {
-            check_bits_body(
-                id,
-                "quarantined",
-                u64::from(ba.quarantined),
-                u64::from(bb.quarantined),
-            )
-        }) {
+        if let Some(d) = first_diff!(check_bits_body, id;
+            "body_type" => sa.body_type() as u64, sb.body_type() as u64,
+            "flags" => u64::from(sa.flags()), u64::from(sb.flags()),
+            "locked_axes" => u64::from(sa.locked_axes().0), u64::from(sb.locked_axes().0),
+            "pending_wake" => u64::from(ba.motion_flags_v1() >> 1), u64::from(bb.motion_flags_v1() >> 1),
+            "awake" => u64::from(ba.awake), u64::from(bb.awake),
+            "disabled" => u64::from(ba.disabled), u64::from(bb.disabled),
+            "quarantined" => u64::from(ba.quarantined), u64::from(bb.quarantined),
+        ) {
             return Some(d);
         }
         if let Some((pa_all, pb_all)) = f64_pos {
             let pa = pa_all.get(i).copied().unwrap_or(DVec2::ZERO);
             let pb = pb_all.get(i).copied().unwrap_or(DVec2::ZERO);
-            if let Some(d) = check_bits_body(id, "world_position.x", f64_bits(pa.x), f64_bits(pb.x))
-                .or_else(|| check_bits_body(id, "world_position.y", f64_bits(pa.y), f64_bits(pb.y)))
-            {
+            if let Some(d) = first_diff!(check_bits_body, id;
+                "world_position.x" => f64_bits(pa.x), f64_bits(pb.x),
+                "world_position.y" => f64_bits(pa.y), f64_bits(pb.y),
+            ) {
                 return Some(d);
             }
         }
-        if let Some(d) = check_bits_body(
-            id,
-            "position.x",
-            f32_bits(ba.transform.p.x),
-            f32_bits(bb.transform.p.x),
+        if let Some(d) = first_diff!(check_bits_body, id;
+            "position.x" => f32_bits(ba.transform.p.x), f32_bits(bb.transform.p.x),
+            "position.y" => f32_bits(ba.transform.p.y), f32_bits(bb.transform.p.y),
+            "rotation.cos" => f32_bits(ba.transform.q.cos), f32_bits(bb.transform.q.cos),
+            "rotation.sin" => f32_bits(ba.transform.q.sin), f32_bits(bb.transform.q.sin),
+            "linear_velocity.x" => f32_bits(ba.lin_vel.x), f32_bits(bb.lin_vel.x),
+            "linear_velocity.y" => f32_bits(ba.lin_vel.y), f32_bits(bb.lin_vel.y),
+            "angular_velocity" => f32_bits(ba.ang_vel), f32_bits(bb.ang_vel),
+            "sleep_time" => f32_bits(ba.sleep_time), f32_bits(bb.sleep_time),
         )
-        .or_else(|| {
-            check_bits_body(
-                id,
-                "position.y",
-                f32_bits(ba.transform.p.y),
-                f32_bits(bb.transform.p.y),
-            )
-        })
-        .or_else(|| {
-            check_bits_body(
-                id,
-                "rotation.cos",
-                f32_bits(ba.transform.q.cos),
-                f32_bits(bb.transform.q.cos),
-            )
-        })
-        .or_else(|| {
-            check_bits_body(
-                id,
-                "rotation.sin",
-                f32_bits(ba.transform.q.sin),
-                f32_bits(bb.transform.q.sin),
-            )
-        })
-        .or_else(|| {
-            check_bits_body(
-                id,
-                "linear_velocity.x",
-                f32_bits(ba.lin_vel.x),
-                f32_bits(bb.lin_vel.x),
-            )
-        })
-        .or_else(|| {
-            check_bits_body(
-                id,
-                "linear_velocity.y",
-                f32_bits(ba.lin_vel.y),
-                f32_bits(bb.lin_vel.y),
-            )
-        })
-        .or_else(|| {
-            check_bits_body(
-                id,
-                "angular_velocity",
-                f32_bits(ba.ang_vel),
-                f32_bits(bb.ang_vel),
-            )
-        })
-        .or_else(|| {
-            check_bits_body(
-                id,
-                "sleep_time",
-                f32_bits(ba.sleep_time),
-                f32_bits(bb.sleep_time),
-            )
-        })
         .or_else(|| {
             ["sleep_drift.com", "sleep_drift.axis"]
                 .into_iter()
@@ -513,89 +443,21 @@ fn diff_world_2d_core(
                     check_bits_body(id, name, bits(ba.sleep_drift[i]), bits(bb.sleep_drift[i]))
                 })
         })
-        .or_else(|| {
-            check_bits_body(
-                id,
-                "island_root",
-                u64::from(ba.island_root),
-                u64::from(bb.island_root),
-            )
-        })
-        .or_else(|| {
-            check_bits_body(
-                id,
-                "linear_velocity_limit",
-                f32_bits(ba.velocity_limits.0),
-                f32_bits(bb.velocity_limits.0),
-            )
-        })
-        .or_else(|| {
-            check_bits_body(
-                id,
-                "angular_velocity_limit",
-                f32_bits(ba.velocity_limits.1),
-                f32_bits(bb.velocity_limits.1),
-            )
-        })
-        .or_else(|| check_bits_body(id, "mass", f32_bits(ba.mass), f32_bits(bb.mass)))
-        .or_else(|| check_bits_body(id, "inv_mass", f32_bits(ba.inv_mass), f32_bits(bb.inv_mass)))
-        .or_else(|| check_bits_body(id, "inertia", f32_bits(ba.inertia), f32_bits(bb.inertia)))
-        .or_else(|| {
-            check_bits_body(
-                id,
-                "inv_inertia",
-                f32_bits(ba.inv_inertia),
-                f32_bits(bb.inv_inertia),
-            )
-        })
-        .or_else(|| {
-            check_bits_body(
-                id,
-                "local_center.x",
-                f32_bits(ba.local_center.x),
-                f32_bits(bb.local_center.x),
-            )
-        })
-        .or_else(|| {
-            check_bits_body(
-                id,
-                "local_center.y",
-                f32_bits(ba.local_center.y),
-                f32_bits(bb.local_center.y),
-            )
-        })
-        .or_else(|| {
-            check_bits_body(
-                id,
-                "linear_damping",
-                f32_bits(ba.linear_damping),
-                f32_bits(bb.linear_damping),
-            )
-        })
-        .or_else(|| {
-            check_bits_body(
-                id,
-                "angular_damping",
-                f32_bits(ba.angular_damping),
-                f32_bits(bb.angular_damping),
-            )
-        })
-        .or_else(|| {
-            check_bits_body(
-                id,
-                "gravity_scale",
-                f32_bits(ba.gravity_scale),
-                f32_bits(bb.gravity_scale),
-            )
-        })
-        .or_else(|| {
-            check_bits_body(
-                id,
-                "user_data",
-                a.body_user_data.get(i).copied().unwrap_or_default(),
-                b.body_user_data.get(i).copied().unwrap_or_default(),
-            )
-        }) {
+        .or_else(|| first_diff!(check_bits_body, id;
+            "island_root" => u64::from(ba.island_root), u64::from(bb.island_root),
+            "linear_velocity_limit" => f32_bits(ba.velocity_limits.0), f32_bits(bb.velocity_limits.0),
+            "angular_velocity_limit" => f32_bits(ba.velocity_limits.1), f32_bits(bb.velocity_limits.1),
+            "mass" => f32_bits(ba.mass), f32_bits(bb.mass),
+            "inv_mass" => f32_bits(ba.inv_mass), f32_bits(bb.inv_mass),
+            "inertia" => f32_bits(ba.inertia), f32_bits(bb.inertia),
+            "inv_inertia" => f32_bits(ba.inv_inertia), f32_bits(bb.inv_inertia),
+            "local_center.x" => f32_bits(ba.local_center.x), f32_bits(bb.local_center.x),
+            "local_center.y" => f32_bits(ba.local_center.y), f32_bits(bb.local_center.y),
+            "linear_damping" => f32_bits(ba.linear_damping), f32_bits(bb.linear_damping),
+            "angular_damping" => f32_bits(ba.angular_damping), f32_bits(bb.angular_damping),
+            "gravity_scale" => f32_bits(ba.gravity_scale), f32_bits(bb.gravity_scale),
+            "user_data" => a.body_user_data.get(i).copied().unwrap_or_default(), b.body_user_data.get(i).copied().unwrap_or_default(),
+        )) {
             return Some(d);
         }
         for (field, x, y) in [
@@ -882,21 +744,11 @@ fn diff_shape_record_2d(
     rank_a: u32,
     rank_b: u32,
 ) -> Option<WorldStateDiff2d> {
-    if let Some(d) = check_bits_shape(
-        id,
-        "one_way",
-        a.one_way.is_some().into(),
-        b.one_way.is_some().into(),
-    )
-    .or_else(|| check_bits_shape(id, "attached_at", rank_a.into(), rank_b.into()))
-    .or_else(|| {
-        check_bits_shape(
-            id,
-            "next_body_shape",
-            a.next_body_shape.into(),
-            b.next_body_shape.into(),
-        )
-    }) {
+    if let Some(d) = first_diff!(check_bits_shape, id;
+        "one_way" => a.one_way.is_some().into(), b.one_way.is_some().into(),
+        "attached_at" => rank_a.into(), rank_b.into(),
+        "next_body_shape" => a.next_body_shape.into(), b.next_body_shape.into(),
+    ) {
         return Some(d);
     }
     if let (Some(x), Some(y)) = (a.one_way, b.one_way) {
@@ -910,115 +762,26 @@ fn diff_shape_record_2d(
             }
         }
     }
-    check_bits_shape(id, "body_id", a.body_id.raw(), b.body_id.raw())
-        .or_else(|| {
-            check_bits_shape(
-                id,
-                "local_transform.p.x",
-                f32_bits(a.local_transform.p.x),
-                f32_bits(b.local_transform.p.x),
-            )
-        })
-        .or_else(|| {
-            check_bits_shape(
-                id,
-                "local_transform.p.y",
-                f32_bits(a.local_transform.p.y),
-                f32_bits(b.local_transform.p.y),
-            )
-        })
-        .or_else(|| {
-            check_bits_shape(
-                id,
-                "local_transform.q.cos",
-                f32_bits(a.local_transform.q.cos),
-                f32_bits(b.local_transform.q.cos),
-            )
-        })
-        .or_else(|| {
-            check_bits_shape(
-                id,
-                "local_transform.q.sin",
-                f32_bits(a.local_transform.q.sin),
-                f32_bits(b.local_transform.q.sin),
-            )
-        })
-        .or_else(|| check_bits_shape(id, "density", f32_bits(a.density), f32_bits(b.density)))
-        .or_else(|| check_bits_shape(id, "friction", f32_bits(a.friction), f32_bits(b.friction)))
-        .or_else(|| {
-            check_bits_shape(
-                id,
-                "restitution",
-                f32_bits(a.restitution),
-                f32_bits(b.restitution),
-            )
-        })
-        .or_else(|| {
-            check_bits_shape(
-                id,
-                "rolling_resistance",
-                f32_bits(a.rolling_resistance),
-                f32_bits(b.rolling_resistance),
-            )
-        })
-        .or_else(|| {
-            check_bits_shape(
-                id,
-                "tangent_speed",
-                f32_bits(a.tangent_speed),
-                f32_bits(b.tangent_speed),
-            )
-        })
-        .or_else(|| {
-            check_bits_shape(
-                id,
-                "filter.memberships",
-                u64::from(a.filter.memberships),
-                u64::from(b.filter.memberships),
-            )
-        })
-        .or_else(|| {
-            check_bits_shape(
-                id,
-                "filter.filters",
-                u64::from(a.filter.filters),
-                u64::from(b.filter.filters),
-            )
-        })
-        .or_else(|| {
-            check_bits_shape(
-                id,
-                "is_sensor",
-                u64::from(a.is_sensor),
-                u64::from(b.is_sensor),
-            )
-        })
-        .or_else(|| {
-            check_bits_shape(
-                id,
-                "enable_hit_events",
-                u64::from(a.enable_hit_events),
-                u64::from(b.enable_hit_events),
-            )
-        })
-        .or_else(|| check_bits_shape(id, "material", u64::from(a.material), u64::from(b.material)))
-        .or_else(|| {
-            check_bits_shape(
-                id,
-                "friction_combine_rule",
-                a.friction_combine_rule as u64,
-                b.friction_combine_rule as u64,
-            )
-        })
-        .or_else(|| {
-            check_bits_shape(
-                id,
-                "restitution_combine_rule",
-                a.restitution_combine_rule as u64,
-                b.restitution_combine_rule as u64,
-            )
-        })
-        .or_else(|| check_bits_shape(id, "user_data", a.user_data, b.user_data))
+    first_diff!(check_bits_shape, id;
+        "body_id" => a.body_id.raw(), b.body_id.raw(),
+        "local_transform.p.x" => f32_bits(a.local_transform.p.x), f32_bits(b.local_transform.p.x),
+        "local_transform.p.y" => f32_bits(a.local_transform.p.y), f32_bits(b.local_transform.p.y),
+        "local_transform.q.cos" => f32_bits(a.local_transform.q.cos), f32_bits(b.local_transform.q.cos),
+        "local_transform.q.sin" => f32_bits(a.local_transform.q.sin), f32_bits(b.local_transform.q.sin),
+        "density" => f32_bits(a.density), f32_bits(b.density),
+        "friction" => f32_bits(a.friction), f32_bits(b.friction),
+        "restitution" => f32_bits(a.restitution), f32_bits(b.restitution),
+        "rolling_resistance" => f32_bits(a.rolling_resistance), f32_bits(b.rolling_resistance),
+        "tangent_speed" => f32_bits(a.tangent_speed), f32_bits(b.tangent_speed),
+        "filter.memberships" => u64::from(a.filter.memberships), u64::from(b.filter.memberships),
+        "filter.filters" => u64::from(a.filter.filters), u64::from(b.filter.filters),
+        "is_sensor" => u64::from(a.is_sensor), u64::from(b.is_sensor),
+        "enable_hit_events" => u64::from(a.enable_hit_events), u64::from(b.enable_hit_events),
+        "material" => u64::from(a.material), u64::from(b.material),
+        "friction_combine_rule" => a.friction_combine_rule as u64, b.friction_combine_rule as u64,
+        "restitution_combine_rule" => a.restitution_combine_rule as u64, b.restitution_combine_rule as u64,
+        "user_data" => a.user_data, b.user_data,
+    )
         .or_else(|| diff_shape_geometry_2d(id, &a.shape, &b.shape))
 }
 
@@ -1039,128 +802,65 @@ fn diff_shape_geometry_2d(id: ShapeId, a: &Shape2d, b: &Shape2d) -> Option<World
         return Some(d);
     }
     match (a, b) {
-        (Shape2d::Circle(x), Shape2d::Circle(y)) => check_bits_shape(
-            id,
-            "circle.center.x",
-            f32_bits(x.center.x),
-            f32_bits(y.center.x),
-        )
-        .or_else(|| {
-            check_bits_shape(
-                id,
-                "circle.center.y",
-                f32_bits(x.center.y),
-                f32_bits(y.center.y),
-            )
-        })
-        .or_else(|| check_bits_shape(id, "circle.radius", f32_bits(x.radius), f32_bits(y.radius))),
-        (Shape2d::Box(x), Shape2d::Box(y)) => check_bits_shape(
-            id,
-            "box.half_extents.x",
-            f32_bits(x.half_extents.x),
-            f32_bits(y.half_extents.x),
-        )
-        .or_else(|| {
-            check_bits_shape(
-                id,
-                "box.half_extents.y",
-                f32_bits(x.half_extents.y),
-                f32_bits(y.half_extents.y),
-            )
-        }),
+        (Shape2d::Circle(x), Shape2d::Circle(y)) => first_diff!(check_bits_shape, id;
+            "circle.center.x" => f32_bits(x.center.x), f32_bits(y.center.x),
+            "circle.center.y" => f32_bits(x.center.y), f32_bits(y.center.y),
+            "circle.radius" => f32_bits(x.radius), f32_bits(y.radius),
+        ),
+        (Shape2d::Box(x), Shape2d::Box(y)) => first_diff!(check_bits_shape, id;
+            "box.half_extents.x" => f32_bits(x.half_extents.x), f32_bits(y.half_extents.x),
+            "box.half_extents.y" => f32_bits(x.half_extents.y), f32_bits(y.half_extents.y),
+        ),
         (Shape2d::Capsule(x), Shape2d::Capsule(y)) => {
-            check_bits_shape(id, "capsule.a.x", f32_bits(x.a.x), f32_bits(y.a.x))
-                .or_else(|| check_bits_shape(id, "capsule.a.y", f32_bits(x.a.y), f32_bits(y.a.y)))
-                .or_else(|| check_bits_shape(id, "capsule.b.x", f32_bits(x.b.x), f32_bits(y.b.x)))
-                .or_else(|| check_bits_shape(id, "capsule.b.y", f32_bits(x.b.y), f32_bits(y.b.y)))
-                .or_else(|| {
-                    check_bits_shape(id, "capsule.radius", f32_bits(x.radius), f32_bits(y.radius))
-                })
+            first_diff!(check_bits_shape, id;
+                "capsule.a.x" => f32_bits(x.a.x), f32_bits(y.a.x),
+                "capsule.a.y" => f32_bits(x.a.y), f32_bits(y.a.y),
+                "capsule.b.x" => f32_bits(x.b.x), f32_bits(y.b.x),
+                "capsule.b.y" => f32_bits(x.b.y), f32_bits(y.b.y),
+                "capsule.radius" => f32_bits(x.radius), f32_bits(y.radius),
+            )
         }
         (Shape2d::Segment(x), Shape2d::Segment(y)) => {
-            check_bits_shape(id, "segment.a.x", f32_bits(x.a.x), f32_bits(y.a.x))
-                .or_else(|| check_bits_shape(id, "segment.a.y", f32_bits(x.a.y), f32_bits(y.a.y)))
-                .or_else(|| check_bits_shape(id, "segment.b.x", f32_bits(x.b.x), f32_bits(y.b.x)))
-                .or_else(|| check_bits_shape(id, "segment.b.y", f32_bits(x.b.y), f32_bits(y.b.y)))
+            first_diff!(check_bits_shape, id;
+                "segment.a.x" => f32_bits(x.a.x), f32_bits(y.a.x),
+                "segment.a.y" => f32_bits(x.a.y), f32_bits(y.a.y),
+                "segment.b.x" => f32_bits(x.b.x), f32_bits(y.b.x),
+                "segment.b.y" => f32_bits(x.b.y), f32_bits(y.b.y),
+            )
         }
         (Shape2d::ChainSegment(x), Shape2d::ChainSegment(y)) => {
-            check_bits_shape(id, "chain.a.x", f32_bits(x.a.x), f32_bits(y.a.x))
-                .or_else(|| check_bits_shape(id, "chain.a.y", f32_bits(x.a.y), f32_bits(y.a.y)))
-                .or_else(|| check_bits_shape(id, "chain.b.x", f32_bits(x.b.x), f32_bits(y.b.x)))
-                .or_else(|| check_bits_shape(id, "chain.b.y", f32_bits(x.b.y), f32_bits(y.b.y)))
-                .or_else(|| {
-                    check_bits_shape(
-                        id,
-                        "chain.ghost1.x",
-                        f32_bits(x.ghost1.x),
-                        f32_bits(y.ghost1.x),
-                    )
-                })
-                .or_else(|| {
-                    check_bits_shape(
-                        id,
-                        "chain.ghost1.y",
-                        f32_bits(x.ghost1.y),
-                        f32_bits(y.ghost1.y),
-                    )
-                })
-                .or_else(|| {
-                    check_bits_shape(
-                        id,
-                        "chain.ghost2.x",
-                        f32_bits(x.ghost2.x),
-                        f32_bits(y.ghost2.x),
-                    )
-                })
-                .or_else(|| {
-                    check_bits_shape(
-                        id,
-                        "chain.ghost2.y",
-                        f32_bits(x.ghost2.y),
-                        f32_bits(y.ghost2.y),
-                    )
-                })
+            first_diff!(check_bits_shape, id;
+                "chain.a.x" => f32_bits(x.a.x), f32_bits(y.a.x),
+                "chain.a.y" => f32_bits(x.a.y), f32_bits(y.a.y),
+                "chain.b.x" => f32_bits(x.b.x), f32_bits(y.b.x),
+                "chain.b.y" => f32_bits(x.b.y), f32_bits(y.b.y),
+                "chain.ghost1.x" => f32_bits(x.ghost1.x), f32_bits(y.ghost1.x),
+                "chain.ghost1.y" => f32_bits(x.ghost1.y), f32_bits(y.ghost1.y),
+                "chain.ghost2.x" => f32_bits(x.ghost2.x), f32_bits(y.ghost2.x),
+                "chain.ghost2.y" => f32_bits(x.ghost2.y), f32_bits(y.ghost2.y),
+            )
         }
         (Shape2d::Polygon(x), Shape2d::Polygon(y)) => {
-            if let Some(d) =
-                check_bits_shape(id, "polygon.count", u64::from(x.count), u64::from(y.count))
-                    .or_else(|| {
-                        check_bits_shape(
-                            id,
-                            "polygon.radius",
-                            f32_bits(x.radius),
-                            f32_bits(y.radius),
-                        )
-                    })
-            {
+            if let Some(d) = first_diff!(check_bits_shape, id;
+                "polygon.count" => u64::from(x.count), u64::from(y.count),
+                "polygon.radius" => f32_bits(x.radius), f32_bits(y.radius),
+            ) {
                 return Some(d);
             }
             for (vx, vy) in x.vertices().iter().zip(y.vertices()) {
-                if let Some(d) =
-                    check_bits_shape(id, "polygon.vertex.x", f32_bits(vx.x), f32_bits(vy.x))
-                        .or_else(|| {
-                            check_bits_shape(id, "polygon.vertex.y", f32_bits(vx.y), f32_bits(vy.y))
-                        })
-                {
+                if let Some(d) = first_diff!(check_bits_shape, id;
+                    "polygon.vertex.x" => f32_bits(vx.x), f32_bits(vy.x),
+                    "polygon.vertex.y" => f32_bits(vx.y), f32_bits(vy.y),
+                ) {
                     return Some(d);
                 }
             }
             None
         }
-        (Shape2d::Scaled(x), Shape2d::Scaled(y)) => check_bits_shape(
-            id,
-            "scaled.scale.x",
-            f32_bits(x.scale().x),
-            f32_bits(y.scale().x),
+        (Shape2d::Scaled(x), Shape2d::Scaled(y)) => first_diff!(check_bits_shape, id;
+            "scaled.scale.x" => f32_bits(x.scale().x), f32_bits(y.scale().x),
+            "scaled.scale.y" => f32_bits(x.scale().y), f32_bits(y.scale().y),
         )
-        .or_else(|| {
-            check_bits_shape(
-                id,
-                "scaled.scale.y",
-                f32_bits(x.scale().y),
-                f32_bits(y.scale().y),
-            )
-        })
         .or_else(|| diff_shape_geometry_2d(id, x.shape(), y.shape())),
         _ => None,
     }
@@ -1200,75 +900,20 @@ fn diff_joint_record_2d(
         return Some(d);
     }
     let (da, db) = (&a.desc, &b.desc);
-    if let Some(d) = check_bits_joint(id, "body_a", da.body_a.raw(), db.body_a.raw())
-        .or_else(|| check_bits_joint(id, "body_b", da.body_b.raw(), db.body_b.raw()))
-        .or_else(|| {
-            check_bits_joint(
-                id,
-                "kind",
-                joint_kind_tag_2d(da.kind),
-                joint_kind_tag_2d(db.kind),
-            )
-        })
-        .or_else(|| {
-            check_bits_joint(
-                id,
-                "break_force",
-                f32_bits(da.break_force.unwrap_or(0.)),
-                f32_bits(db.break_force.unwrap_or(0.)),
-            )
-        })
-        .or_else(|| {
-            check_bits_joint(
-                id,
-                "break_torque",
-                f32_bits(da.break_torque.unwrap_or(0.)),
-                f32_bits(db.break_torque.unwrap_or(0.)),
-            )
-        })
-        .or_else(|| {
-            check_bits_joint(
-                id,
-                "break_impulse",
-                f32_bits(da.break_impulse.unwrap_or(0.)),
-                f32_bits(db.break_impulse.unwrap_or(0.)),
-            )
-        })
-        .or_else(|| {
-            check_bits_joint(
-                id,
-                "limit_hertz",
-                f32_bits(da.limit_spring.map_or(0., |s| s.hertz)),
-                f32_bits(db.limit_spring.map_or(0., |s| s.hertz)),
-            )
-        })
-        .or_else(|| {
-            check_bits_joint(
-                id,
-                "limit_damping_ratio",
-                f32_bits(da.limit_spring.map_or(0., |s| s.damping_ratio)),
-                f32_bits(db.limit_spring.map_or(0., |s| s.damping_ratio)),
-            )
-        })
-        .or_else(|| check_bits_joint(id, "hertz", f32_bits(da.hertz), f32_bits(db.hertz)))
-        .or_else(|| {
-            check_bits_joint(
-                id,
-                "damping_ratio",
-                f32_bits(da.damping_ratio),
-                f32_bits(db.damping_ratio),
-            )
-        })
-        .or_else(|| {
-            check_bits_joint(
-                id,
-                "collide_connected",
-                u64::from(da.collide_connected),
-                u64::from(db.collide_connected),
-            )
-        })
-        .or_else(|| check_bits_joint(id, "user_data", da.user_data, db.user_data))
-    {
+    if let Some(d) = first_diff!(check_bits_joint, id;
+        "body_a" => da.body_a.raw(), db.body_a.raw(),
+        "body_b" => da.body_b.raw(), db.body_b.raw(),
+        "kind" => joint_kind_tag_2d(da.kind), joint_kind_tag_2d(db.kind),
+        "break_force" => f32_bits(da.break_force.unwrap_or(0.)), f32_bits(db.break_force.unwrap_or(0.)),
+        "break_torque" => f32_bits(da.break_torque.unwrap_or(0.)), f32_bits(db.break_torque.unwrap_or(0.)),
+        "break_impulse" => f32_bits(da.break_impulse.unwrap_or(0.)), f32_bits(db.break_impulse.unwrap_or(0.)),
+        "limit_hertz" => f32_bits(da.limit_spring.map_or(0., |s| s.hertz)), f32_bits(db.limit_spring.map_or(0., |s| s.hertz)),
+        "limit_damping_ratio" => f32_bits(da.limit_spring.map_or(0., |s| s.damping_ratio)), f32_bits(db.limit_spring.map_or(0., |s| s.damping_ratio)),
+        "hertz" => f32_bits(da.hertz), f32_bits(db.hertz),
+        "damping_ratio" => f32_bits(da.damping_ratio), f32_bits(db.damping_ratio),
+        "collide_connected" => u64::from(da.collide_connected), u64::from(db.collide_connected),
+        "user_data" => da.user_data, db.user_data,
+    ) {
         return Some(d);
     }
 
@@ -1297,33 +942,19 @@ fn diff_joint_record_2d(
                 max_motor_torque: mt2,
             },
         ) => {
-            if let Some(d) =
-                check_bits_joint(id, "local_anchor_a.x", f32_bits(la1.x), f32_bits(la2.x))
-                    .or_else(|| {
-                        check_bits_joint(id, "local_anchor_a.y", f32_bits(la1.y), f32_bits(la2.y))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "local_anchor_b.x", f32_bits(lb1.x), f32_bits(lb2.x))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "local_anchor_b.y", f32_bits(lb1.y), f32_bits(lb2.y))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "reference_angle", f32_bits(ra1), f32_bits(ra2))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "enable_limit", u64::from(el1), u64::from(el2))
-                    })
-                    .or_else(|| check_bits_joint(id, "lower_angle", f32_bits(lo1), f32_bits(lo2)))
-                    .or_else(|| check_bits_joint(id, "upper_angle", f32_bits(hi1), f32_bits(hi2)))
-                    .or_else(|| {
-                        check_bits_joint(id, "enable_motor", u64::from(em1), u64::from(em2))
-                    })
-                    .or_else(|| check_bits_joint(id, "motor_speed", f32_bits(ms1), f32_bits(ms2)))
-                    .or_else(|| {
-                        check_bits_joint(id, "max_motor_torque", f32_bits(mt1), f32_bits(mt2))
-                    })
-            {
+            if let Some(d) = first_diff!(check_bits_joint, id;
+                "local_anchor_a.x" => f32_bits(la1.x), f32_bits(la2.x),
+                "local_anchor_a.y" => f32_bits(la1.y), f32_bits(la2.y),
+                "local_anchor_b.x" => f32_bits(lb1.x), f32_bits(lb2.x),
+                "local_anchor_b.y" => f32_bits(lb1.y), f32_bits(lb2.y),
+                "reference_angle" => f32_bits(ra1), f32_bits(ra2),
+                "enable_limit" => u64::from(el1), u64::from(el2),
+                "lower_angle" => f32_bits(lo1), f32_bits(lo2),
+                "upper_angle" => f32_bits(hi1), f32_bits(hi2),
+                "enable_motor" => u64::from(em1), u64::from(em2),
+                "motor_speed" => f32_bits(ms1), f32_bits(ms2),
+                "max_motor_torque" => f32_bits(mt1), f32_bits(mt2),
+            ) {
                 return Some(d);
             }
         }
@@ -1343,21 +974,15 @@ fn diff_joint_record_2d(
                 max_length: mx2,
             },
         ) => {
-            if let Some(d) =
-                check_bits_joint(id, "local_anchor_a.x", f32_bits(la1.x), f32_bits(la2.x))
-                    .or_else(|| {
-                        check_bits_joint(id, "local_anchor_a.y", f32_bits(la1.y), f32_bits(la2.y))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "local_anchor_b.x", f32_bits(lb1.x), f32_bits(lb2.x))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "local_anchor_b.y", f32_bits(lb1.y), f32_bits(lb2.y))
-                    })
-                    .or_else(|| check_bits_joint(id, "length", f32_bits(l1), f32_bits(l2)))
-                    .or_else(|| check_bits_joint(id, "min_length", f32_bits(mn1), f32_bits(mn2)))
-                    .or_else(|| check_bits_joint(id, "max_length", f32_bits(mx1), f32_bits(mx2)))
-            {
+            if let Some(d) = first_diff!(check_bits_joint, id;
+                "local_anchor_a.x" => f32_bits(la1.x), f32_bits(la2.x),
+                "local_anchor_a.y" => f32_bits(la1.y), f32_bits(la2.y),
+                "local_anchor_b.x" => f32_bits(lb1.x), f32_bits(lb2.x),
+                "local_anchor_b.y" => f32_bits(lb1.y), f32_bits(lb2.y),
+                "length" => f32_bits(l1), f32_bits(l2),
+                "min_length" => f32_bits(mn1), f32_bits(mn2),
+                "max_length" => f32_bits(mx1), f32_bits(mx2),
+            ) {
                 return Some(d);
             }
         }
@@ -1373,21 +998,13 @@ fn diff_joint_record_2d(
                 reference_angle: ra2,
             },
         ) => {
-            if let Some(d) =
-                check_bits_joint(id, "local_anchor_a.x", f32_bits(la1.x), f32_bits(la2.x))
-                    .or_else(|| {
-                        check_bits_joint(id, "local_anchor_a.y", f32_bits(la1.y), f32_bits(la2.y))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "local_anchor_b.x", f32_bits(lb1.x), f32_bits(lb2.x))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "local_anchor_b.y", f32_bits(lb1.y), f32_bits(lb2.y))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "reference_angle", f32_bits(ra1), f32_bits(ra2))
-                    })
-            {
+            if let Some(d) = first_diff!(check_bits_joint, id;
+                "local_anchor_a.x" => f32_bits(la1.x), f32_bits(la2.x),
+                "local_anchor_a.y" => f32_bits(la1.y), f32_bits(la2.y),
+                "local_anchor_b.x" => f32_bits(lb1.x), f32_bits(lb2.x),
+                "local_anchor_b.y" => f32_bits(lb1.y), f32_bits(lb2.y),
+                "reference_angle" => f32_bits(ra1), f32_bits(ra2),
+            ) {
                 return Some(d);
             }
         }
@@ -1417,43 +1034,21 @@ fn diff_joint_record_2d(
                 max_motor_force: mf2,
             },
         ) => {
-            if let Some(d) =
-                check_bits_joint(id, "local_anchor_a.x", f32_bits(la1.x), f32_bits(la2.x))
-                    .or_else(|| {
-                        check_bits_joint(id, "local_anchor_a.y", f32_bits(la1.y), f32_bits(la2.y))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "local_anchor_b.x", f32_bits(lb1.x), f32_bits(lb2.x))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "local_anchor_b.y", f32_bits(lb1.y), f32_bits(lb2.y))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "local_axis_a.x", f32_bits(ax1.x), f32_bits(ax2.x))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "local_axis_a.y", f32_bits(ax1.y), f32_bits(ax2.y))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "reference_angle", f32_bits(ra1), f32_bits(ra2))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "enable_limit", u64::from(el1), u64::from(el2))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "lower_translation", f32_bits(lo1), f32_bits(lo2))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "upper_translation", f32_bits(hi1), f32_bits(hi2))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "enable_motor", u64::from(em1), u64::from(em2))
-                    })
-                    .or_else(|| check_bits_joint(id, "motor_speed", f32_bits(ms1), f32_bits(ms2)))
-                    .or_else(|| {
-                        check_bits_joint(id, "max_motor_force", f32_bits(mf1), f32_bits(mf2))
-                    })
-            {
+            if let Some(d) = first_diff!(check_bits_joint, id;
+                "local_anchor_a.x" => f32_bits(la1.x), f32_bits(la2.x),
+                "local_anchor_a.y" => f32_bits(la1.y), f32_bits(la2.y),
+                "local_anchor_b.x" => f32_bits(lb1.x), f32_bits(lb2.x),
+                "local_anchor_b.y" => f32_bits(lb1.y), f32_bits(lb2.y),
+                "local_axis_a.x" => f32_bits(ax1.x), f32_bits(ax2.x),
+                "local_axis_a.y" => f32_bits(ax1.y), f32_bits(ax2.y),
+                "reference_angle" => f32_bits(ra1), f32_bits(ra2),
+                "enable_limit" => u64::from(el1), u64::from(el2),
+                "lower_translation" => f32_bits(lo1), f32_bits(lo2),
+                "upper_translation" => f32_bits(hi1), f32_bits(hi2),
+                "enable_motor" => u64::from(em1), u64::from(em2),
+                "motor_speed" => f32_bits(ms1), f32_bits(ms2),
+                "max_motor_force" => f32_bits(mf1), f32_bits(mf2),
+            ) {
                 return Some(d);
             }
         }
@@ -1473,20 +1068,14 @@ fn diff_joint_record_2d(
                 correction_factor: cf2,
             },
         ) => {
-            if let Some(d) =
-                check_bits_joint(id, "linear_offset.x", f32_bits(lo1.x), f32_bits(lo2.x))
-                    .or_else(|| {
-                        check_bits_joint(id, "linear_offset.y", f32_bits(lo1.y), f32_bits(lo2.y))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "angular_offset", f32_bits(ao1), f32_bits(ao2))
-                    })
-                    .or_else(|| check_bits_joint(id, "max_force", f32_bits(mf1), f32_bits(mf2)))
-                    .or_else(|| check_bits_joint(id, "max_torque", f32_bits(mt1), f32_bits(mt2)))
-                    .or_else(|| {
-                        check_bits_joint(id, "correction_factor", f32_bits(cf1), f32_bits(cf2))
-                    })
-            {
+            if let Some(d) = first_diff!(check_bits_joint, id;
+                "linear_offset.x" => f32_bits(lo1.x), f32_bits(lo2.x),
+                "linear_offset.y" => f32_bits(lo1.y), f32_bits(lo2.y),
+                "angular_offset" => f32_bits(ao1), f32_bits(ao2),
+                "max_force" => f32_bits(mf1), f32_bits(mf2),
+                "max_torque" => f32_bits(mt1), f32_bits(mt2),
+                "correction_factor" => f32_bits(cf1), f32_bits(cf2),
+            ) {
                 return Some(d);
             }
         }
@@ -1518,44 +1107,22 @@ fn diff_joint_record_2d(
                 spring_damping_ratio: sd2,
             },
         ) => {
-            if let Some(d) =
-                check_bits_joint(id, "local_anchor_a.x", f32_bits(la1.x), f32_bits(la2.x))
-                    .or_else(|| {
-                        check_bits_joint(id, "local_anchor_a.y", f32_bits(la1.y), f32_bits(la2.y))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "local_anchor_b.x", f32_bits(lb1.x), f32_bits(lb2.x))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "local_anchor_b.y", f32_bits(lb1.y), f32_bits(lb2.y))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "local_axis_a.x", f32_bits(ax1.x), f32_bits(ax2.x))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "local_axis_a.y", f32_bits(ax1.y), f32_bits(ax2.y))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "enable_limit", u64::from(el1), u64::from(el2))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "lower_translation", f32_bits(lo1), f32_bits(lo2))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "upper_translation", f32_bits(hi1), f32_bits(hi2))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "enable_motor", u64::from(em1), u64::from(em2))
-                    })
-                    .or_else(|| check_bits_joint(id, "motor_speed", f32_bits(ms1), f32_bits(ms2)))
-                    .or_else(|| {
-                        check_bits_joint(id, "max_motor_torque", f32_bits(mt1), f32_bits(mt2))
-                    })
-                    .or_else(|| check_bits_joint(id, "spring_hertz", f32_bits(sh1), f32_bits(sh2)))
-                    .or_else(|| {
-                        check_bits_joint(id, "spring_damping_ratio", f32_bits(sd1), f32_bits(sd2))
-                    })
-            {
+            if let Some(d) = first_diff!(check_bits_joint, id;
+                "local_anchor_a.x" => f32_bits(la1.x), f32_bits(la2.x),
+                "local_anchor_a.y" => f32_bits(la1.y), f32_bits(la2.y),
+                "local_anchor_b.x" => f32_bits(lb1.x), f32_bits(lb2.x),
+                "local_anchor_b.y" => f32_bits(lb1.y), f32_bits(lb2.y),
+                "local_axis_a.x" => f32_bits(ax1.x), f32_bits(ax2.x),
+                "local_axis_a.y" => f32_bits(ax1.y), f32_bits(ax2.y),
+                "enable_limit" => u64::from(el1), u64::from(el2),
+                "lower_translation" => f32_bits(lo1), f32_bits(lo2),
+                "upper_translation" => f32_bits(hi1), f32_bits(hi2),
+                "enable_motor" => u64::from(em1), u64::from(em2),
+                "motor_speed" => f32_bits(ms1), f32_bits(ms2),
+                "max_motor_torque" => f32_bits(mt1), f32_bits(mt2),
+                "spring_hertz" => f32_bits(sh1), f32_bits(sh2),
+                "spring_damping_ratio" => f32_bits(sd1), f32_bits(sd2),
+            ) {
                 return Some(d);
             }
         }
@@ -1569,23 +1136,12 @@ fn diff_joint_record_2d(
                 max_force: mf2,
             },
         ) => {
-            if let Some(d) = check_bits_joint(
-                id,
-                "target_linear_velocity.x",
-                f32_bits(tv1.x),
-                f32_bits(tv2.x),
-            )
-            .or_else(|| {
-                check_bits_joint(
-                    id,
-                    "target_linear_velocity.y",
-                    f32_bits(tv1.y),
-                    f32_bits(tv2.y),
-                )
-            })
-            .or_else(|| check_bits_joint(id, "max_force.x", f32_bits(mf1.x), f32_bits(mf2.x)))
-            .or_else(|| check_bits_joint(id, "max_force.y", f32_bits(mf1.y), f32_bits(mf2.y)))
-            {
+            if let Some(d) = first_diff!(check_bits_joint, id;
+                "target_linear_velocity.x" => f32_bits(tv1.x), f32_bits(tv2.x),
+                "target_linear_velocity.y" => f32_bits(tv1.y), f32_bits(tv2.y),
+                "max_force.x" => f32_bits(mf1.x), f32_bits(mf2.x),
+                "max_force.y" => f32_bits(mf1.y), f32_bits(mf2.y),
+            ) {
                 return Some(d);
             }
         }
@@ -1607,29 +1163,17 @@ fn diff_joint_record_2d(
                 spring_damping_ratio: sd2,
             },
         ) => {
-            if let Some(d) =
-                check_bits_joint(id, "local_anchor_a.x", f32_bits(la1.x), f32_bits(la2.x))
-                    .or_else(|| {
-                        check_bits_joint(id, "local_anchor_a.y", f32_bits(la1.y), f32_bits(la2.y))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "local_anchor_b.x", f32_bits(lb1.x), f32_bits(lb2.x))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "local_anchor_b.y", f32_bits(lb1.y), f32_bits(lb2.y))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "local_axis_a.x", f32_bits(ax1.x), f32_bits(ax2.x))
-                    })
-                    .or_else(|| {
-                        check_bits_joint(id, "local_axis_a.y", f32_bits(ax1.y), f32_bits(ax2.y))
-                    })
-                    .or_else(|| check_bits_joint(id, "rest_length", f32_bits(rl1), f32_bits(rl2)))
-                    .or_else(|| check_bits_joint(id, "spring_hertz", f32_bits(sh1), f32_bits(sh2)))
-                    .or_else(|| {
-                        check_bits_joint(id, "spring_damping_ratio", f32_bits(sd1), f32_bits(sd2))
-                    })
-            {
+            if let Some(d) = first_diff!(check_bits_joint, id;
+                "local_anchor_a.x" => f32_bits(la1.x), f32_bits(la2.x),
+                "local_anchor_a.y" => f32_bits(la1.y), f32_bits(la2.y),
+                "local_anchor_b.x" => f32_bits(lb1.x), f32_bits(lb2.x),
+                "local_anchor_b.y" => f32_bits(lb1.y), f32_bits(lb2.y),
+                "local_axis_a.x" => f32_bits(ax1.x), f32_bits(ax2.x),
+                "local_axis_a.y" => f32_bits(ax1.y), f32_bits(ax2.y),
+                "rest_length" => f32_bits(rl1), f32_bits(rl2),
+                "spring_hertz" => f32_bits(sh1), f32_bits(sh2),
+                "spring_damping_ratio" => f32_bits(sd1), f32_bits(sd2),
+            ) {
                 return Some(d);
             }
         }
@@ -1645,90 +1189,25 @@ fn diff_joint_record_2d(
         return Some(d);
     }
     if let (Some(sa), Some(sb)) = (a.spring, b.spring)
-        && let Some(d) =
-            check_bits_joint(id, "spring.hertz", f32_bits(sa.hertz), f32_bits(sb.hertz))
-                .or_else(|| {
-                    check_bits_joint(
-                        id,
-                        "spring.damping_ratio",
-                        f32_bits(sa.damping_ratio),
-                        f32_bits(sb.damping_ratio),
-                    )
-                })
-                .or_else(|| {
-                    check_bits_joint(
-                        id,
-                        "spring.target",
-                        f32_bits(sa.target),
-                        f32_bits(sb.target),
-                    )
-                })
-                .or_else(|| {
-                    check_bits_joint(
-                        id,
-                        "spring.max_effort_present",
-                        u64::from(sa.max_effort.is_some()),
-                        u64::from(sb.max_effort.is_some()),
-                    )
-                })
-                .or_else(|| {
-                    check_bits_joint(
-                        id,
-                        "spring.max_effort",
-                        f32_bits(sa.max_effort.unwrap_or(0.0)),
-                        f32_bits(sb.max_effort.unwrap_or(0.0)),
-                    )
-                })
+        && let Some(d) = first_diff!(check_bits_joint, id;
+            "spring.hertz" => f32_bits(sa.hertz), f32_bits(sb.hertz),
+            "spring.damping_ratio" => f32_bits(sa.damping_ratio), f32_bits(sb.damping_ratio),
+            "spring.target" => f32_bits(sa.target), f32_bits(sb.target),
+            "spring.max_effort_present" => u64::from(sa.max_effort.is_some()), u64::from(sb.max_effort.is_some()),
+            "spring.max_effort" => f32_bits(sa.max_effort.unwrap_or(0.0)), f32_bits(sb.max_effort.unwrap_or(0.0)),
+        )
     {
         return Some(d);
     }
 
-    check_bits_joint(
-        id,
-        "linear_impulse.x",
-        f32_bits(a.linear_impulse.x),
-        f32_bits(b.linear_impulse.x),
+    first_diff!(check_bits_joint, id;
+        "linear_impulse.x" => f32_bits(a.linear_impulse.x), f32_bits(b.linear_impulse.x),
+        "linear_impulse.y" => f32_bits(a.linear_impulse.y), f32_bits(b.linear_impulse.y),
+        "angular_impulse" => f32_bits(a.angular_impulse), f32_bits(b.angular_impulse),
+        "motor_impulse" => f32_bits(a.motor_impulse), f32_bits(b.motor_impulse),
+        "limit_impulse" => f32_bits(a.limit_impulse), f32_bits(b.limit_impulse),
+        "spring_impulse" => f32_bits(a.spring_impulse), f32_bits(b.spring_impulse),
     )
-    .or_else(|| {
-        check_bits_joint(
-            id,
-            "linear_impulse.y",
-            f32_bits(a.linear_impulse.y),
-            f32_bits(b.linear_impulse.y),
-        )
-    })
-    .or_else(|| {
-        check_bits_joint(
-            id,
-            "angular_impulse",
-            f32_bits(a.angular_impulse),
-            f32_bits(b.angular_impulse),
-        )
-    })
-    .or_else(|| {
-        check_bits_joint(
-            id,
-            "motor_impulse",
-            f32_bits(a.motor_impulse),
-            f32_bits(b.motor_impulse),
-        )
-    })
-    .or_else(|| {
-        check_bits_joint(
-            id,
-            "limit_impulse",
-            f32_bits(a.limit_impulse),
-            f32_bits(b.limit_impulse),
-        )
-    })
-    .or_else(|| {
-        check_bits_joint(
-            id,
-            "spring_impulse",
-            f32_bits(a.spring_impulse),
-            f32_bits(b.spring_impulse),
-        )
-    })
 }
 
 fn diff_contact_record_2d(
@@ -1782,133 +1261,29 @@ fn diff_contact_record_2d(
             return Some(d);
         }
     }
-    if let Some(d) = check_bits_contact(
-        shapes,
-        "touching",
-        u64::from(a.touching),
-        u64::from(b.touching),
-    )
-    .or_else(|| {
-        check_bits_contact(
-            shapes,
-            "is_sensor",
-            u64::from(a.is_sensor),
-            u64::from(b.is_sensor),
-        )
-    })
-    .or_else(|| {
-        check_bits_contact(
-            shapes,
-            "point_count",
-            u64::from(a.manifold.point_count),
-            u64::from(b.manifold.point_count),
-        )
-    })
-    .or_else(|| {
-        check_bits_contact(
-            shapes,
-            "normal.x",
-            f32_bits(a.manifold.normal.x),
-            f32_bits(b.manifold.normal.x),
-        )
-    })
-    .or_else(|| {
-        check_bits_contact(
-            shapes,
-            "normal.y",
-            f32_bits(a.manifold.normal.y),
-            f32_bits(b.manifold.normal.y),
-        )
-    })
-    .or_else(|| {
-        check_bits_contact(
-            shapes,
-            "rolling_impulse",
-            f32_bits(a.manifold.rolling_impulse),
-            f32_bits(b.manifold.rolling_impulse),
-        )
-    }) {
+    if let Some(d) = first_diff!(check_bits_contact, shapes;
+        "touching" => u64::from(a.touching), u64::from(b.touching),
+        "is_sensor" => u64::from(a.is_sensor), u64::from(b.is_sensor),
+        "point_count" => u64::from(a.manifold.point_count), u64::from(b.manifold.point_count),
+        "normal.x" => f32_bits(a.manifold.normal.x), f32_bits(b.manifold.normal.x),
+        "normal.y" => f32_bits(a.manifold.normal.y), f32_bits(b.manifold.normal.y),
+        "rolling_impulse" => f32_bits(a.manifold.rolling_impulse), f32_bits(b.manifold.rolling_impulse),
+    ) {
         return Some(d);
     }
     for (pa, pb) in a.manifold.points().iter().zip(b.manifold.points()) {
-        if let Some(d) = check_bits_contact(
-            shapes,
-            "point.x",
-            f32_bits(pa.point.x),
-            f32_bits(pb.point.x),
-        )
-        .or_else(|| {
-            check_bits_contact(
-                shapes,
-                "point.y",
-                f32_bits(pa.point.y),
-                f32_bits(pb.point.y),
-            )
-        })
-        .or_else(|| {
-            check_bits_contact(
-                shapes,
-                "point.feature_id",
-                u64::from(pa.feature_id.0),
-                u64::from(pb.feature_id.0),
-            )
-        })
-        .or_else(|| {
-            check_bits_contact(
-                shapes,
-                "point.local_anchor_a.x",
-                f32_bits(pa.local_anchor_a.x),
-                f32_bits(pb.local_anchor_a.x),
-            )
-        })
-        .or_else(|| {
-            check_bits_contact(
-                shapes,
-                "point.local_anchor_a.y",
-                f32_bits(pa.local_anchor_a.y),
-                f32_bits(pb.local_anchor_a.y),
-            )
-        })
-        .or_else(|| {
-            check_bits_contact(
-                shapes,
-                "point.local_anchor_b.x",
-                f32_bits(pa.local_anchor_b.x),
-                f32_bits(pb.local_anchor_b.x),
-            )
-        })
-        .or_else(|| {
-            check_bits_contact(
-                shapes,
-                "point.local_anchor_b.y",
-                f32_bits(pa.local_anchor_b.y),
-                f32_bits(pb.local_anchor_b.y),
-            )
-        })
-        .or_else(|| {
-            check_bits_contact(
-                shapes,
-                "point.separation",
-                f32_bits(pa.separation),
-                f32_bits(pb.separation),
-            )
-        })
-        .or_else(|| {
-            check_bits_contact(
-                shapes,
-                "point.normal_impulse",
-                f32_bits(pa.normal_impulse),
-                f32_bits(pb.normal_impulse),
-            )
-        })
-        .or_else(|| {
-            check_bits_contact(
-                shapes,
-                "point.tangent_impulse",
-                f32_bits(pa.tangent_impulse),
-                f32_bits(pb.tangent_impulse),
-            )
-        }) {
+        if let Some(d) = first_diff!(check_bits_contact, shapes;
+            "point.x" => f32_bits(pa.point.x), f32_bits(pb.point.x),
+            "point.y" => f32_bits(pa.point.y), f32_bits(pb.point.y),
+            "point.feature_id" => u64::from(pa.feature_id.0), u64::from(pb.feature_id.0),
+            "point.local_anchor_a.x" => f32_bits(pa.local_anchor_a.x), f32_bits(pb.local_anchor_a.x),
+            "point.local_anchor_a.y" => f32_bits(pa.local_anchor_a.y), f32_bits(pb.local_anchor_a.y),
+            "point.local_anchor_b.x" => f32_bits(pa.local_anchor_b.x), f32_bits(pb.local_anchor_b.x),
+            "point.local_anchor_b.y" => f32_bits(pa.local_anchor_b.y), f32_bits(pb.local_anchor_b.y),
+            "point.separation" => f32_bits(pa.separation), f32_bits(pb.separation),
+            "point.normal_impulse" => f32_bits(pa.normal_impulse), f32_bits(pb.normal_impulse),
+            "point.tangent_impulse" => f32_bits(pa.tangent_impulse), f32_bits(pb.tangent_impulse),
+        ) {
             return Some(d);
         }
     }

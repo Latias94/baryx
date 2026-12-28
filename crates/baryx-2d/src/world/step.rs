@@ -3,6 +3,45 @@
 use super::*;
 
 impl World2d {
+    fn propagate_joint_wakes(&mut self) {
+        loop {
+            let before = self.active.len();
+            for &ji in &self.active_joints {
+                let j = &self.joints[ji].desc;
+                for (a, b) in [(j.body_a, j.body_b), (j.body_b, j.body_a)] {
+                    let ia = a.index as usize;
+                    let ib = b.index as usize;
+                    let source = &self.bodies[ia];
+                    if !source.awake || self.bodies[ib].awake {
+                        continue;
+                    }
+                    let wake_partner = match self.body_slots.get(ia).map(|s| s.body_type()) {
+                        Some(BodyType::Dynamic) => true,
+                        Some(BodyType::Kinematic) => {
+                            source.teleported
+                                || source.lin_vel != Vec2::ZERO
+                                || source.ang_vel != 0.
+                        }
+                        _ => false,
+                    };
+                    if wake_partner {
+                        self.wake_queue.push(ib);
+                    }
+                }
+            }
+            self.custom.collect_wakes(
+                &self.body_ids,
+                &self.body_slots,
+                &self.bodies,
+                &mut self.wake_queue,
+            );
+            self.flush_wakes();
+            if self.custom.is_empty() || self.active.len() == before {
+                break;
+            }
+            self.refresh_joints();
+        }
+    }
     /// Advances the simulation by fixed timestep `dt` (`> 0.0`) using `scheduler`.
     ///
     /// Performs **zero heap allocations in steady state** once internal scratch capacities warm up.
@@ -157,70 +196,7 @@ impl World2d {
         if active_kinematics != 0 {
             self.wake_swept_sleepers(dt);
         }
-        if self.custom.is_empty() {
-            for &ji in &self.active_joints {
-                let j = &self.joints[ji].desc;
-                for (a, b) in [(j.body_a, j.body_b), (j.body_b, j.body_a)] {
-                    let ia = a.index as usize;
-                    let ib = b.index as usize;
-                    let source = &self.bodies[ia];
-                    if !source.awake || self.bodies[ib].awake {
-                        continue;
-                    }
-                    let wake_partner = match self.body_slots.get(ia).map(|s| s.body_type()) {
-                        Some(BodyType::Dynamic) => true,
-                        Some(BodyType::Kinematic) => {
-                            source.teleported
-                                || source.lin_vel != Vec2::ZERO
-                                || source.ang_vel != 0.
-                        }
-                        _ => false,
-                    };
-                    if wake_partner {
-                        self.wake_queue.push(ib);
-                    }
-                }
-            }
-            self.flush_wakes();
-        } else {
-            loop {
-                let before = self.active.len();
-                for &ji in &self.active_joints {
-                    let j = &self.joints[ji].desc;
-                    for (a, b) in [(j.body_a, j.body_b), (j.body_b, j.body_a)] {
-                        let ia = a.index as usize;
-                        let ib = b.index as usize;
-                        let source = &self.bodies[ia];
-                        if !source.awake || self.bodies[ib].awake {
-                            continue;
-                        }
-                        let wake_partner = match self.body_slots.get(ia).map(|s| s.body_type()) {
-                            Some(BodyType::Dynamic) => true,
-                            Some(BodyType::Kinematic) => {
-                                source.teleported
-                                    || source.lin_vel != Vec2::ZERO
-                                    || source.ang_vel != 0.
-                            }
-                            _ => false,
-                        };
-                        if wake_partner {
-                            self.wake_queue.push(ib);
-                        }
-                    }
-                }
-                self.custom.collect_wakes(
-                    &self.body_ids,
-                    &self.body_slots,
-                    &self.bodies,
-                    &mut self.wake_queue,
-                );
-                self.flush_wakes();
-                if self.active.len() == before {
-                    break;
-                }
-                self.refresh_joints();
-            }
-        }
+        self.propagate_joint_wakes();
         if self.awake_bvh_dirty {
             self.resume_contacts();
             self.commit_query_epoch();
@@ -269,44 +245,8 @@ impl World2d {
             }
             self.wake_from_contacts();
             if !self.custom.is_empty() {
-                loop {
-                    let before = self.active.len();
-                    self.refresh_joints();
-                    for &ji in &self.active_joints {
-                        let j = &self.joints[ji].desc;
-                        for (a, b) in [(j.body_a, j.body_b), (j.body_b, j.body_a)] {
-                            let ia = a.index as usize;
-                            let ib = b.index as usize;
-                            let source = &self.bodies[ia];
-                            if !source.awake || self.bodies[ib].awake {
-                                continue;
-                            }
-                            let wake_partner = match self.body_slots.get(ia).map(|s| s.body_type())
-                            {
-                                Some(BodyType::Dynamic) => true,
-                                Some(BodyType::Kinematic) => {
-                                    source.teleported
-                                        || source.lin_vel != Vec2::ZERO
-                                        || source.ang_vel != 0.
-                                }
-                                _ => false,
-                            };
-                            if wake_partner {
-                                self.wake_queue.push(ib);
-                            }
-                        }
-                    }
-                    self.custom.collect_wakes(
-                        &self.body_ids,
-                        &self.body_slots,
-                        &self.bodies,
-                        &mut self.wake_queue,
-                    );
-                    self.flush_wakes();
-                    if self.active.len() == before {
-                        break;
-                    }
-                }
+                self.refresh_joints();
+                self.propagate_joint_wakes();
             }
             if !self.awake_bvh_dirty {
                 break;
@@ -402,14 +342,6 @@ impl World2d {
                 }
             }
         }
-        let inline = baryx_core::scheduler::InlineScheduler;
-        let solver_scheduler: &dyn TaskScheduler = if self.active.len() < PARALLEL_WORLD_BODIES
-            && (!self.graph.color(1).contacts.is_empty() || !self.graph.color(1).joints.is_empty())
-        {
-            &inline
-        } else {
-            scheduler
-        };
         let prep = crate::solver::prepare_2d_step(
             tick,
             dt,
@@ -423,7 +355,7 @@ impl World2d {
             &self.graph,
             &mut self.solver_scratch,
             &mut self.pairs_by_color,
-            solver_scheduler,
+            scheduler,
         )?;
         Ok((cacheable, prep))
     }
@@ -504,14 +436,6 @@ impl World2d {
             self.step_stage_islands_and_prepare(tick, dt, scheduler, positions.as_ref())?;
 
         // Stage 5: TGS Soft wide-SIMD substep solver.
-        let inline = baryx_core::scheduler::InlineScheduler;
-        let solver_scheduler: &dyn TaskScheduler = if self.active.len() < PARALLEL_WORLD_BODIES
-            && (!self.graph.color(1).contacts.is_empty() || !self.graph.color(1).joints.is_empty())
-        {
-            &inline
-        } else {
-            scheduler
-        };
         let substeps = prep.substeps;
         crate::solver::solve_2d_substep_range(
             &mut prep,
@@ -522,7 +446,7 @@ impl World2d {
             &mut self.solver_scratch,
             &self.pairs_by_color,
             &mut self.custom,
-            solver_scheduler,
+            scheduler,
         )?;
         let post_warm_digest = crate::solver::finish_2d_step(
             &prep,
@@ -534,7 +458,7 @@ impl World2d {
             &mut self.solver_scratch,
             &self.pairs_by_color,
             &mut self.custom,
-            solver_scheduler,
+            scheduler,
         )?;
         self.step_stage_finalize_and_republish(
             tick,

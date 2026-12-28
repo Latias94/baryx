@@ -1,0 +1,600 @@
+//! Candidate casts, frozen-target recasts and impact selection.
+use super::swept::{Support, fraction_plus_slop};
+use super::*;
+impl World2d {
+    // Other bullets may now strike a body that stopped short of its
+    // predicted path. Recast just the unconsumed interval against its TOI pose.
+    pub(super) fn recast_clamped(
+        &self,
+        index: usize,
+        t: f32,
+        opt: &SweepOptions<'_>,
+        hits: &mut BinaryHeap<Impact>,
+        recasts: &mut RecastScratch,
+    ) {
+        let body = &self.bodies[index];
+        let state = self.motion(index).0;
+        let mut cursor = body.first_shape;
+        while let Some(target) = self.shapes.get(cursor as usize) {
+            let other = cursor;
+            cursor = target.next_body_shape;
+            if target.is_sensor {
+                continue;
+            }
+            let q = state.delta_rot * body.transform.q * target.local_transform.q;
+            let p = body.world_center + state.delta_pos + q.rotate(arm(target, body));
+            let frozen_bounds = target.shape.compute_aabb(Transform2 { p, q });
+            let recast = |id| {
+                let moving = &self.shapes[id as usize];
+                let i = moving.body_id.index as usize;
+                if moving.is_sensor
+                    || self.sweep_blocked[i]
+                    || !is_dynamic_state(self.solver_scratch.body_to_encoded[i])
+                    || !self
+                        .body_slots
+                        .get(i)
+                        .is_some_and(|slot| slot.flags() & body_flags::IS_BULLET != 0)
+                {
+                    return;
+                }
+                if recasts.counts[i] > RECAST_BUDGET {
+                    return;
+                }
+                let st = self.motion(i).0;
+                let b = &self.bodies[i];
+                let path = Motion {
+                    center: b.world_center + st.delta_pos * t,
+                    rotation: Rot2::from_radians(st.signed_angle * t),
+                    delta: st.delta_pos * (1. - t),
+                    angle: st.signed_angle * (1. - t),
+                    elapsed: t,
+                    last: None,
+                };
+                let sweep = path.fixture(id, moving, b);
+                if !frozen_bounds.intersects(bounds(
+                    moving.shape.compute_aabb(sweep.start),
+                    path.center,
+                    path.delta,
+                    abs_f32(path.angle),
+                )) {
+                    return;
+                }
+                if let Some(mut hit) = self.fixture_impact(sweep, other, opt, Some(recasts)) {
+                    hit.hit.fraction = t + (1. - t) * hit.hit.fraction;
+                    hits.push(hit);
+                }
+            };
+            self.sweep_bvh.query_aabb_with(
+                frozen_bounds,
+                target.filter,
+                self.config.simd_mode,
+                recast,
+            );
+        }
+    }
+
+    pub(super) fn collect_impacts(
+        &self,
+        idx: usize,
+        path: Motion,
+        opt: &SweepOptions<'_>,
+        hits: &mut Vec<Impact>,
+        mut sensor_hits: Option<&mut Vec<SensorSweepHit>>,
+    ) {
+        let body = self.bodies[idx];
+        let mut cursor = body.first_shape;
+        while let Some(moving) = self.shapes.get(cursor as usize) {
+            let id = cursor;
+            cursor = moving.next_body_shape;
+            if !moving.alive {
+                continue;
+            }
+            if moving.is_sensor && sensor_hits.is_none() {
+                continue;
+            }
+            let sweep = path.fixture(id, moving, &body);
+            let swept = bounds(
+                moving.shape.compute_aabb(sweep.start),
+                path.center,
+                path.delta,
+                opt.angular_travel,
+            );
+            let sweep_sensors = sensor_hits.is_some();
+            let mut query = |other| {
+                let candidate = &self.shapes[other as usize];
+                let i = candidate.body_id.index as usize;
+                let st = self.motion(i).0;
+                if moving.is_sensor || candidate.is_sensor {
+                    if let Some(sh_out) = sensor_hits.as_deref_mut()
+                        && (opt.bullet
+                            || opt.fast_static
+                            || (self
+                                .body_slots
+                                .get(i)
+                                .is_some_and(|slot| slot.body_type() == BodyType::Kinematic)
+                                && (st.delta_pos != Vec2::ZERO || st.signed_angle != 0.)))
+                        && let Some(sh) = self.sensor_sweep_hit(idx, sweep, other, opt.filter)
+                    {
+                        sh_out.push(sh);
+                    }
+                    return;
+                }
+
+                if let Some(hit) = self.fixture_impact(sweep, other, opt, None) {
+                    hits.push(hit);
+                }
+            };
+            if path.last.is_some() || opt.bullet || opt.fast_static || self.one_way_count != 0 {
+                self.static_bvh.committed().query_aabb_with(
+                    swept,
+                    moving.filter,
+                    self.config.simd_mode,
+                    &mut query,
+                );
+            }
+            if (opt.bullet && self.config.enable_dynamic_ccd) || (opt.fast_static && sweep_sensors)
+            {
+                self.sleeping_bvh.committed().query_aabb_with(
+                    swept,
+                    moving.filter,
+                    self.config.simd_mode,
+                    &mut query,
+                );
+            }
+            // The sweep tree predates CCD wakes. Their zero-travel leaves now
+            // live in the awake tree but have no discrete island index.
+            if path.last.is_some() && opt.bullet && self.config.enable_dynamic_ccd {
+                self.awake_bvh.committed().query_aabb_with(
+                    swept,
+                    moving.filter,
+                    self.config.simd_mode,
+                    |other| {
+                        let i = self.shapes[other as usize].body_id.index as usize;
+                        if self.dense[i] == u32::MAX
+                            && is_dynamic_state(self.solver_scratch.body_to_encoded[i])
+                        {
+                            query(other);
+                        }
+                    },
+                );
+            }
+            self.sweep_bvh
+                .query_aabb_with(swept, moving.filter, self.config.simd_mode, query);
+        }
+    }
+
+    pub(super) fn sensor_sweep_hit(
+        &self,
+        moving_body: usize,
+        sweep: FixtureSweep,
+        other: u32,
+        filter: &dyn PureParallelContactFilter,
+    ) -> Option<SensorSweepHit> {
+        let moving = &self.shapes[sweep.id as usize];
+        let target = &self.shapes[other as usize];
+        let ti = target.body_id.index as usize;
+        if target.body_id == moving.body_id || (!moving.is_sensor && !target.is_sensor) {
+            return None;
+        }
+        let key = ContactKey2d::new(sweep.id, other);
+        let (sid_a, sid_b) = self.allowed_pair(key, filter)?;
+        let (motion, _) = self.motion(ti);
+        let tb = &self.bodies[ti];
+        let target_arm = arm(target, tb);
+        let q = tb.transform.q * target.local_transform.q;
+        let rel = sweep.delta - motion.delta_pos;
+        let relative_center = DVec2::new(
+            tb.world_center.x as f64 - sweep.pivot.p.x as f64,
+            tb.world_center.y as f64 - sweep.pivot.p.y as f64,
+        );
+        let hit = cast_relative_2d(
+            &moving.shape,
+            sweep.pivot,
+            sweep.offset,
+            rel,
+            sweep.angle,
+            &target.shape,
+            relative_center,
+            q,
+            target_arm,
+            motion.signed_angle,
+            1.0,
+            64,
+        )?;
+        if hit.status != ShapeCastStatus2d::Hit || hit.fraction >= 1.0 {
+            return None;
+        }
+        let (sensor_idx, visitor_idx, sensor_shape, visitor_shape, sensor_body, visitor_body) =
+            if self.sensor_is_b(key) == (sweep.id == key.shape_b) {
+                let (sm, st) = if sweep.id == key.shape_a {
+                    (sid_a, sid_b)
+                } else {
+                    (sid_b, sid_a)
+                };
+                (sweep.id, other, sm, st, moving.body_id, target.body_id)
+            } else {
+                let (st, sm) = if other == key.shape_a {
+                    (sid_a, sid_b)
+                } else {
+                    (sid_b, sid_a)
+                };
+                (other, sweep.id, st, sm, target.body_id, moving.body_id)
+            };
+        Some(SensorSweepHit {
+            toi: hit.fraction,
+            moving_body: moving_body as u32,
+            other_body: ti as u32,
+            sensor_shape,
+            visitor_shape,
+            sensor_body,
+            visitor_body,
+            sensor_idx,
+            visitor_idx,
+        })
+    }
+
+    fn fixture_impact(
+        &self,
+        sweep: FixtureSweep,
+        other: u32,
+        opt: &SweepOptions<'_>,
+        recasts: Option<&mut RecastScratch>,
+    ) -> Option<Impact> {
+        let FixtureSweep {
+            id,
+            offset,
+            start,
+            pivot,
+            delta,
+            angle,
+            elapsed,
+            last,
+        } = sweep;
+        let moving = &self.shapes[id as usize];
+        let center = pivot.p;
+        let target = &self.shapes[other as usize];
+        let ti = target.body_id.index as usize;
+        let frozen_target = self.sweep_blocked[ti];
+        let remaining = if frozen_target { 0. } else { 1. - elapsed };
+        let slot = self.body_slots.get(ti)?;
+        if target.is_sensor
+            || Some(other) == last
+            || target.body_id == moving.body_id
+            || (slot.body_type() == BodyType::Dynamic
+                && (!opt.bullet || !self.config.enable_dynamic_ccd))
+        {
+            return None;
+        }
+        // Only one direction owns a pair of awake bullets. A parked or
+        // already clamped target does not initiate a sweep of its own.
+        if opt.bullet
+            && last.is_none()
+            && !frozen_target
+            && slot.flags() & body_flags::IS_BULLET != 0
+            && is_dynamic_state(self.solver_scratch.body_to_encoded[ti])
+            && target.body_id.index < moving.body_id.index
+        {
+            return None;
+        }
+        let (motion, travel) = self.motion(ti);
+        if last.is_none()
+            && !opt.bullet
+            && !opt.fast_static
+            && target.one_way.is_none()
+            && motion.delta_pos == Vec2::ZERO
+            && travel == 0.
+        {
+            return None;
+        }
+        let key = ContactKey2d::new(id, other);
+        let (a, b) = self.allowed_pair(key, opt.filter)?;
+        let (surface, trigger) = if other == key.shape_a { (a, b) } else { (b, a) };
+        if hooks::passing(&self.passages, moving.body_id, surface)
+            || (opt.hooks.is_some() && self.disabled_pairs.binary_search(&key).is_ok())
+        {
+            return None;
+        }
+        // Charge only eligible pairs, including the one that triggers a conservative stop.
+        if let Some(recasts) = recasts {
+            let i = moving.body_id.index as usize;
+            recasts.counts[i] += 1;
+            if recasts.counts[i] > RECAST_BUDGET {
+                recasts.stopped.push(i);
+                return None;
+            }
+        }
+        let tb = &self.bodies[ti];
+        let elapsed = if frozen_target { 1. } else { elapsed };
+        let target_center = tb.world_center + motion.delta_pos * elapsed;
+        let q = Rot2::from_radians(motion.signed_angle * elapsed)
+            * tb.transform.q
+            * target.local_transform.q;
+        let target_arm = arm(target, tb);
+        let tf = Transform2 {
+            q,
+            p: target_center + q.rotate(target_arm),
+        };
+        let rear = target
+            .one_way
+            .is_some_and(|p| hooks::behind(target, tf, moving, start, p, &self.bodies));
+        let rel = delta - motion.delta_pos * remaining;
+        // Rotation of a centered disk changes surface velocity but cannot
+        // separate and re-enter. Keep spin in the impulse calculation only.
+        let sweep_angle = |s: &ShapeRecord2d, arm: Vec2, angle: f32| {
+            if matches!(s.shape.primitive(), Shape2d::Circle(c) if c.center + arm == Vec2::ZERO) {
+                0.
+            } else {
+                angle
+            }
+        };
+        let query_angle = angle;
+        let angle = sweep_angle(moving, offset, angle);
+        let other_angle = sweep_angle(target, target_arm, motion.signed_angle * remaining);
+        let two_sided;
+        let shape = if rear {
+            two_sided = hooks::two_sided(&target.shape);
+            &two_sided
+        } else {
+            &target.shape
+        };
+        let relative_center = DVec2::new(
+            target_center.x as f64 - center.x as f64,
+            target_center.y as f64 - center.y as f64,
+        );
+        let cast = |from: f32| {
+            let rest = 1. - from;
+            let shift = rel * from;
+            let mut origin = pivot;
+            let mut orientation = q;
+            if from != 0. {
+                origin.p += shift;
+                origin.q = (Rot2::from_radians(angle * from) * pivot.q).normalize();
+                orientation = (Rot2::from_radians(other_angle * from) * q).normalize();
+            }
+            let mut hit = cast_relative_2d(
+                &moving.shape,
+                origin,
+                offset,
+                rel * rest,
+                angle * rest,
+                shape,
+                relative_center.offset(-shift),
+                orientation,
+                target_arm,
+                other_angle * rest,
+                1.,
+                128,
+            )?;
+            hit.fraction = from + rest * hit.fraction;
+            Some(hit)
+        };
+        let mut hit = cast(0.)?;
+        // A cast starting just inside the skin reports InitialOverlap even
+        // when moving out. Advance only through that connected overlap, then
+        // let the ordinary angular cast find a later re-entry.
+        if !rear
+            && hit.status == ShapeCastStatus2d::InitialOverlap
+            && (angle != 0. || other_angle != 0.)
+        {
+            let speed = rel.length()
+                + radius(moving.aabb, center) * abs_f32(angle)
+                + radius(target.aabb, target_center) * abs_f32(other_angle);
+            for _ in 0..32 {
+                let r = hit.witness_query - center - rel * hit.fraction;
+                let rt = hit.witness_target - target_center;
+                if hit.status != ShapeCastStatus2d::InitialOverlap
+                    || (rel + spin(r, angle) - spin(rt, other_angle)).dot(hit.contact_normal) <= 0.
+                {
+                    break;
+                }
+                let from = hit.fraction + max_f32(-hit.separation, 8e-6) / speed;
+                if from >= 1. {
+                    return None;
+                }
+                hit = cast(from)?;
+            }
+        }
+        if matches!(
+            hit.status,
+            ShapeCastStatus2d::Separating | ShapeCastStatus2d::ZeroMotion
+        ) || (rear && hit.status == ShapeCastStatus2d::IterationCap)
+        {
+            return None;
+        }
+        let n = hit.contact_normal;
+        let t = hit.fraction;
+        let mut r = hit.witness_query - center - rel * t;
+        let mut rt = hit.witness_target - target_center;
+        // The cast holds the target center fixed. Save body-local witnesses before
+        // adjusting solver arms, then restore the shared translation for world points.
+        let local_anchor = |s: &ShapeRecord2d, q: Rot2, r: Vec2| {
+            let body = &self.bodies[s.body_id.index as usize];
+            body.local_center + s.local_transform.q.rotate(q.inv_rotate(r))
+        };
+        let mut local_query =
+            local_anchor(moving, Rot2::from_radians(query_angle * t) * pivot.q, r);
+        let local_target = local_anchor(
+            target,
+            Rot2::from_radians(motion.signed_angle * remaining * t) * q,
+            rt,
+        );
+        let translation = motion.delta_pos * (remaining * t);
+        hit.witness_query += translation;
+        hit.witness_target += translation;
+        if slot.body_type() == BodyType::Static
+            && self.static_bvh.committed().leaf_count() > 1
+            && !rear
+        {
+            let q = Rot2::from_radians(angle * t) * pivot.q;
+            let pose = Transform2 {
+                p: center + delta * t + q.rotate(offset),
+                q,
+            };
+            if self.hidden_edge(id, pose, other, hit, opt.filter) {
+                return None;
+            }
+        }
+        let mut switched_corner = false;
+        let mut support_arm = rt;
+        if rear {
+            if t == 0. && (rel + spin(r, angle) - spin(rt, other_angle)).dot(n) >= 0. {
+                return None;
+            }
+        } else {
+            let support = |s: &ShapeRecord2d, offset: Vec2, q: Rot2, angle, lever| match s
+                .shape
+                .primitive()
+            {
+                Shape2d::Circle(c) => (Rot2::from_radians(angle * t) * q).rotate(offset + c.center),
+                _ => lever,
+            };
+            let ra = support(moving, offset, pivot.q, angle, r);
+            support_arm = support(target, target_arm, q, other_angle, rt);
+            let plane_query = (other_angle == 0.
+                && slot.body_type() == BodyType::Static
+                && matches!(
+                    shape.primitive(),
+                    Shape2d::Box(_)
+                        | Shape2d::Segment(_)
+                        | Shape2d::ChainSegment(_)
+                        | Shape2d::Polygon(_)
+                ))
+            .then_some(Support {
+                shape: &moving.shape,
+                offset,
+                rotation: pivot.q,
+                angle,
+            });
+            let budget = penetration_budget(&moving.shape, shape, self.config.linear_slop);
+            let allow = fraction_plus_slop(
+                &hit,
+                rel,
+                (ra, angle),
+                (support_arm, other_angle),
+                plane_query,
+                budget,
+            );
+            if allow >= 1. {
+                return None;
+            }
+            // If a witness is stationary or lifting while rotation swings a different
+            // corner into a static surface, advance to the switching corner's impact
+            // fraction and transfer the impulse lever arm to that plunging corner.
+            if let Some(sup) = plane_query
+                && angle != 0.
+                && allow > t
+            {
+                let dt_allow = allow - t;
+                let dr = Rot2::from_radians(angle * dt_allow).rotate(ra) - ra;
+                let witness_intrusion = -n.dot(rel * dt_allow + dr);
+                if witness_intrusion < budget * 0.5 {
+                    hit.fraction = allow;
+                    r = sup.support_arm(-n, allow);
+                    local_query =
+                        local_anchor(moving, Rot2::from_radians(query_angle * allow) * pivot.q, r);
+                    switched_corner = true;
+                }
+            }
+            // Keep the shared TOI pose to within the discrete contact skin.
+            let speed = rel.length()
+                + abs_f32(angle) * ra.length()
+                + abs_f32(other_angle) * support_arm.length();
+            if !switched_corner && hit.status != ShapeCastStatus2d::IterationCap {
+                hit.fraction = min_f32(allow, t + 32. * f32::EPSILON / speed);
+            }
+        }
+        // The cast returns one witness, often the first corner of a flat
+        // face. Rebuild the patch at TOI in the query COM frame.
+        if !rear
+            && !switched_corner
+            && !matches!(moving.shape.primitive(), Shape2d::Circle(_))
+            && !matches!(shape.primitive(), Shape2d::Circle(_))
+        {
+            let qa = Rot2::from_radians(angle * t) * pivot.q;
+            let qb = Rot2::from_radians(other_angle * t) * q;
+            let ta = Transform2 {
+                p: qa.rotate(offset),
+                q: qa,
+            };
+            let tb = Transform2 {
+                p: (target_center - center) - rel * t + qb.rotate(target_arm),
+                q: qb,
+            };
+            let patch = collide_shapes_2d(&moving.shape, ta, shape, tb, 1.0e-5);
+            if patch.point_count == 2
+                && patch.normal.dot(n) < -0.9999
+                && abs_f32(patch.points[0].separation - patch.points[1].separation) <= 1e-5
+            {
+                let [a, b] = patch.points;
+                r = qa.rotate(offset + (a.local_anchor_a + b.local_anchor_a) * 0.5);
+                rt = qb.rotate(target_arm + (a.local_anchor_b + b.local_anchor_b) * 0.5);
+            }
+        }
+        hit.target_id = surface.raw();
+        let material = self.mix_contact_material(
+            &self.shapes[a.index as usize],
+            &self.shapes[b.index as usize],
+        );
+        Some(Impact {
+            local_query,
+            local_target,
+            hit,
+            a,
+            b,
+            surface,
+            trigger,
+            rear,
+            material,
+            frozen_target,
+            target_arm: rt,
+            support_arm,
+            arm: r,
+        })
+    }
+}
+#[test]
+fn switching_corner_preserves_plunging_arm() {
+    let mut w = World2d::try_with_config(Vec2::ZERO, Default::default()).unwrap();
+    let mut add = |d, x, y| {
+        let b = w.create_body(d).unwrap();
+        w.attach_shape(
+            b,
+            ShapeDesc2d::new(Shape2d::Box(
+                baryx_geom2d::Box2d::try_new(Vec2::new(x, y)).unwrap(),
+            )),
+        )
+        .unwrap()
+    };
+    let floor = add(BodyDesc2d::static_at(Vec2::new(0., -0.5)), 0.2, 0.5);
+    let s = add(BodyDesc2d::dynamic_at(Vec2::Y * 0.5), 1., 0.5);
+    w.solver_scratch
+        .body_to_encoded
+        .resize(2, STATIC_DUMMY_ENCODED);
+    w.solver_scratch
+        .readonly_states
+        .push(BodyState2d::default());
+    w.solver_scratch.readonly_travel.push(0.);
+    w.sweep_blocked.resize(2, false);
+    let opt = SweepOptions {
+        filter: &AllowAllContactFilter,
+        hooks: None,
+        bullet: true,
+        fast_static: false,
+        angular_travel: 0.3,
+    };
+    for angle in [-0.3, 0.3] {
+        let path = Motion {
+            center: Vec2::Y * 0.5,
+            rotation: Rot2::IDENTITY,
+            delta: Vec2::ZERO,
+            angle,
+            elapsed: 0.,
+            last: None,
+        };
+        let shape = &w.shapes[s.index as usize];
+        let sweep = path.fixture(s.index, shape, &w.bodies[shape.body_id.index as usize]);
+        let impact = w.fixture_impact(sweep, floor.index, &opt, None).unwrap();
+        assert!(impact.hit.fraction > 0.001);
+        assert!(impact.arm.x * angle < -0.25, "{impact:?}");
+    }
+}

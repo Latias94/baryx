@@ -97,12 +97,10 @@ use baryx_core::island::IslandTracker;
 use baryx_core::rollback::{DigestMode, RollbackSnapshot};
 use baryx_core::scheduler::TaskScheduler;
 
-// Avoid staging a parallel narrow phase and dependent color sweeps on small worlds.
-const PARALLEL_WORLD_BODIES: usize = 1024;
 use baryx_core::solver_sets::{BodySlot, BodyType, SolverConfig, body_flags};
 use baryx_foundation::bvh::{
     Bvh4BuildScratch2d, Bvh4Leaf2d, Bvh4Tree2d, CollisionFilter, DynamicBvh4_2d, DynamicProxyId,
-    Ray2d,
+    Ray2d, VisitControl,
 };
 use baryx_foundation::cow::PagedCowVec;
 use baryx_foundation::error::PhysicsError;
@@ -117,7 +115,7 @@ use baryx_foundation::math::{
 };
 use baryx_foundation::simd::{Provenance, runtime_provenance};
 use baryx_geom2d::{Shape2d, collide_shapes_2d, point_in_shape_2d, query::RayDirection2d};
-use bvh::Traversal;
+
 use contacts::ShapeProxy;
 #[cfg(test)]
 use tests::TestPool as IdPool;
@@ -232,6 +230,7 @@ pub struct World2d {
     sweep_hits: Vec<ccd::Impact>,
     sweep_bvh: Bvh4Tree2d,
     recasts: ccd::RecastScratch,
+    ccd_contacts: Vec<(usize, ContactRecord2d)>,
     wind_shapes: Vec<ShapeId>,
     sweep_followups: Vec<ccd::Impact>,
     sweep_blocked: Vec<bool>,
@@ -259,6 +258,7 @@ pub struct World2d {
     sweep_scratch: Bvh4BuildScratch2d,
     changed_shapes: Vec<u32>,
     moved_mask: Vec<bool>,
+    ccd_hook_start: usize,
     hook_cache: Vec<(ContactKey2d, SolverContact2d)>,
     pair_cache: Vec<(u32, u32)>,
     candidate_pairs: Vec<(u32, u32)>,
@@ -280,6 +280,7 @@ pub struct StepProfile2d {
     last: u64,
     /// Wall time in nanoseconds indexed by [`Self::PHASES`].
     pub nanos: [u64; 7],
+    ccd_nanos: u64,
     /// Candidate shape pairs emitted by broadphase.
     pub broadphase_pairs: usize,
     /// Active non-empty solid contact manifolds after narrowphase.
@@ -310,6 +311,42 @@ impl StepProfile2d {
         "republish",
     ];
 
+    /// Broadphase phase time in microseconds.
+    pub fn broadphase_us(&self) -> f64 {
+        self.nanos[0] as f64 / 1000.0
+    }
+    /// Narrowphase phase time in microseconds.
+    pub fn narrowphase_us(&self) -> f64 {
+        self.nanos[1] as f64 / 1000.0
+    }
+    /// Islands phase time in microseconds.
+    pub fn islands_us(&self) -> f64 {
+        self.nanos[2] as f64 / 1000.0
+    }
+    /// Graph phase time in microseconds.
+    pub fn graph_us(&self) -> f64 {
+        self.nanos[3] as f64 / 1000.0
+    }
+    /// Solver phase time in microseconds.
+    pub fn solver_us(&self) -> f64 {
+        self.nanos[4] as f64 / 1000.0
+    }
+    /// Finalize phase time, including CCD in microseconds.
+    pub fn finalize_us(&self) -> f64 {
+        self.nanos[5] as f64 / 1000.0
+    }
+    /// Republish phase time in microseconds.
+    pub fn republish_us(&self) -> f64 {
+        self.nanos[6] as f64 / 1000.0
+    }
+    /// CCD time within finalization in microseconds.
+    pub fn ccd_us(&self) -> f64 {
+        self.ccd_nanos as f64 / 1000.0
+    }
+    /// Total time across all non-overlapping phases in microseconds.
+    pub fn total_us(&self) -> f64 {
+        self.nanos.iter().map(|&ns| ns as f64).sum::<f64>() / 1000.0
+    }
     fn begin(&mut self) {
         self.broadphase_pairs = 0;
         self.narrowphase_manifolds = 0;
@@ -321,6 +358,7 @@ impl StepProfile2d {
         self.max_penetration = 0.0;
         if let Some(clock) = self.clock {
             self.nanos.fill(0);
+            self.ccd_nanos = 0;
             self.last = clock();
         }
     }
@@ -328,7 +366,7 @@ impl StepProfile2d {
     fn mark(&mut self, i: usize) {
         if let Some(clock) = self.clock {
             let t = clock();
-            self.nanos[i] += t.saturating_sub(self.last);
+            self.nanos[i] = self.nanos[i].saturating_add(t.saturating_sub(self.last));
             self.last = t;
         }
     }
@@ -380,6 +418,7 @@ impl Clone for World2d {
             sleep_flags: self.sleep_flags.clone(),
             sweep_hits: self.sweep_hits.clone(),
             sweep_bvh: self.sweep_bvh.clone(),
+            ccd_contacts: Vec::new(),
             recasts: self.recasts.clone(),
             wind_shapes: self.wind_shapes.clone(),
             sweep_followups: self.sweep_followups.clone(),
@@ -406,6 +445,7 @@ impl Clone for World2d {
             sweep_scratch: self.sweep_scratch.clone(),
             changed_shapes: self.changed_shapes.clone(),
             moved_mask: self.moved_mask.clone(),
+            ccd_hook_start: 0,
             hook_cache: self.hook_cache.clone(),
             pair_cache: self.pair_cache.clone(),
             candidate_pairs: self.candidate_pairs.clone(),
@@ -479,6 +519,7 @@ impl World2d {
             sleep_flags: Vec::new(),
             sweep_hits: Vec::new(),
             sweep_bvh: Default::default(),
+            ccd_contacts: Vec::new(),
             recasts: Default::default(),
             wind_shapes: Vec::new(),
             sweep_followups: Vec::new(),
@@ -502,6 +543,7 @@ impl World2d {
             sweep_scratch: Bvh4BuildScratch2d::default(),
             changed_shapes: Vec::new(),
             moved_mask: Vec::new(),
+            ccd_hook_start: 0,
             hook_cache: Vec::new(),
             pair_cache: Vec::new(),
             candidate_pairs: Vec::new(),

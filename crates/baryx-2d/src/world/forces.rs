@@ -588,15 +588,15 @@ impl World2d {
             };
             {
                 let mut hit = false;
-                let rel_pad = 8.0 * f64::from(f32::EPSILON);
-                self.static_bvh.committed().cast_ray_slab(
+                bvh::visit_hybrid_ray(
+                    self.static_bvh.committed(),
                     blast_local_f64,
                     dir,
                     max_t_f64,
-                    rel_pad,
                     filter.collision,
-                    |leaf, _, _| {
-                        if !hit && test(leaf.leaf_id) {
+                    self.config.simd_mode,
+                    |id, _| {
+                        if !hit && test(id) {
                             hit = true;
                             return Some(0.0);
                         }

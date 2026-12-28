@@ -155,7 +155,7 @@ pub(super) fn solve_block_lcp_2x2_simd<S: Simd>(
     (x0, x1)
 }
 
-/// Scalar 2×2 SPD LCP matching [`solve_block_lcp_2x2_simd`] bit-for-bit (overflow color 31).
+/// Scalar 2×2 SPD LCP matching [`solve_block_lcp_2x2_simd`] bit-for-bit for two-point restitution.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn solve_block_lcp_2x2_scalar(

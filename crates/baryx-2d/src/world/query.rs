@@ -1185,19 +1185,8 @@ macro_rules! queries {
                     && filter.exclude_body.is_none()
                     && filter.exclude_shape.is_none()
                     && filter.excluded_bodies == [None; 4];
-                let rel_pad = if frame.positions.is_some() {
-                    8.0 * f64::from(f32::EPSILON)
-                } else {
-                    0.0
-                };
-                let query_local = DVec2::new(f64::from(frame.local.x), f64::from(frame.local.y));
                 let mut best: Option<WorldPointProjection2d<$point>> = None;
-                let mut best_d2 = if max_distance.is_finite() {
-                    let md = f64::from(max_distance);
-                    md * md
-                } else {
-                    f64::INFINITY
-                };
+                let mut limit = max_distance;
                 let mut project = |index: u32| {
                     let s = &w.shapes[index as usize];
                     if !unrestricted && !filter.accepts(w, index, s) {
@@ -1233,19 +1222,36 @@ macro_rules! queries {
                             inside: h.inside,
                             distance: h.distance,
                         });
-                        let d = f64::from(h.distance);
-                        return Some(d * d);
+                        return Some(h.distance);
                     }
                     None
                 };
                 {
                     for tree in [&w.static_bvh, &w.sleeping_bvh, &w.awake_bvh] {
-                        best_d2 = tree.committed().project_point_best_first(
-                            query_local,
-                            rel_pad,
-                            best_d2,
+                        let tree = tree.committed();
+                        if tree.leaf_count() == 0 {
+                            continue;
+                        }
+                        let bound = |distance| {
+                            bvh::projection_limit(
+                                tree,
+                                frame.local,
+                                distance,
+                                frame.positions.is_some(),
+                            )
+                        };
+                        tree.visit_closest_point(
+                            frame.local,
+                            bound(limit),
                             filter.collision,
-                            |leaf, _| project(leaf.leaf_id),
+                            |leaf, _, _| {
+                                if let Some(distance) = project(leaf.leaf_id) {
+                                    limit = distance;
+                                    VisitControl::Clip(bound(distance))
+                                } else {
+                                    VisitControl::Continue
+                                }
+                            },
                         );
                     }
                 }

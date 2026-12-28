@@ -1,0 +1,295 @@
+//! Resolve accepted impacts and publish a canonical contact stream.
+use super::*;
+impl World2d {
+    // Only run these callbacks once a pair reaches the front of the TOI queue
+    // or a carried pair actually intersects at the end of the sweep.
+    pub(super) fn run_impact_hooks(
+        &mut self,
+        hooks: &dyn PhysicsHooks2d,
+        pair: ContactContext2d,
+        out: &mut SolverContact2d,
+    ) -> Result<(), PhysicsError> {
+        let (a, b) = (pair.a.0, pair.b.0);
+        out.latch_state = hooks::latch_value(&self.latches, a, b);
+        hooks.modify_solver_contacts(pair, out);
+        out.validate()?;
+        if out.enabled {
+            let mut latch = out.latch_state;
+            hooks.ordered_pre_solve(pair, out, &mut latch);
+            out.latch_state = latch;
+            out.validate()?;
+        }
+        hooks::set_latch(&mut self.latches, a, b, out.latch_state);
+        Ok(())
+    }
+
+    // Discrete decisions form a sorted prefix. The appended suffix consists of
+    // sorted runs whose lengths are the set bits of its size, largest first.
+    // Repeated TOIs must reuse vetoes as well as accepted materials.
+    fn cached_material(&self, key: ContactKey2d) -> Option<SolverContact2d> {
+        let (discrete, mut pending) = self.hook_cache.split_at(self.ccd_hook_start);
+        if let Ok(i) = discrete.binary_search_by_key(&key, |e| e.0) {
+            return Some(discrete[i].1);
+        }
+        while !pending.is_empty() {
+            let (run, tail) = pending.split_at(1usize << pending.len().ilog2());
+            if let Ok(i) = run.binary_search_by_key(&key, |e| e.0) {
+                return Some(run[i].1);
+            }
+            pending = tail;
+        }
+        None
+    }
+
+    fn stage_material(&mut self, key: ContactKey2d, material: SolverContact2d) {
+        self.hook_cache.push((key, material));
+        let n = self.hook_cache.len() - self.ccd_hook_start;
+        let run = 1usize << n.trailing_zeros();
+        self.hook_cache[self.ccd_hook_start + n - run..].sort_unstable_by_key(|e| e.0);
+    }
+
+    // Resolve equal-time rear passages before choosing a blocking fixture.
+    pub(super) fn accept_impact(
+        &mut self,
+        mut impact: Impact,
+        hooks: Option<&dyn PhysicsHooks2d>,
+    ) -> Result<Option<Impact>, PhysicsError> {
+        let s = impact.surface;
+        let owner = self.shapes[impact.trigger.index as usize].body_id;
+        if hooks::passing(&self.passages, owner, s) {
+            return Ok(None);
+        }
+        if impact.rear {
+            self.latch(owner, s, Some(impact.trigger));
+            return Ok(None);
+        }
+        if let Some(h) = hooks {
+            let (a, b) = (impact.a, impact.b);
+            let key = ContactKey2d::new(a.index, b.index);
+            match self.cached_material(key) {
+                Some(material) => impact.material = material,
+                None => {
+                    let pair = ContactContext2d {
+                        a: (a, self.shapes[a.index as usize].body_id),
+                        b: (b, self.shapes[b.index as usize].body_id),
+                        normal: impact.normal(),
+                        continuous: true,
+                    };
+                    self.run_impact_hooks(h, pair, &mut impact.material)?;
+                    self.stage_material(key, impact.material);
+                }
+            }
+            if !impact.material.enabled {
+                return Ok(None);
+            }
+        }
+        Ok(Some(impact))
+    }
+
+    pub(super) fn record_ccd_contact(&mut self, impact: Impact, impulse: f32, approach: f32) {
+        let key = ContactKey2d::new(impact.a.index, impact.b.index);
+        match self.contacts.binary_search_by_key(&key, |c| c.key) {
+            Ok(idx) => {
+                let c = &mut self.contacts[idx];
+                c.touching = true;
+                c.total_normal_impulse += impulse;
+                c.max_approach_speed = max_f32(c.max_approach_speed, approach);
+            }
+            Err(_) => {
+                let (sa, sb) = (
+                    &self.shapes[impact.a.index as usize],
+                    &self.shapes[impact.b.index as usize],
+                );
+                let was_touching = self
+                    .next_contacts
+                    .binary_search_by_key(&key, |c| c.key)
+                    .ok()
+                    .is_some_and(|prev| self.next_contacts[prev].touching);
+                self.ccd_contacts.push((
+                    self.ccd_contacts.len(),
+                    ContactRecord2d {
+                        last_h: 0.0,
+                        retired: false,
+                        key,
+                        shape_a: impact.a,
+                        shape_b: impact.b,
+                        body_a: sa.body_id,
+                        body_b: sb.body_id,
+                        manifold: impact.manifold(),
+                        friction: impact.material.friction,
+                        restitution: impact.material.restitution,
+                        rolling_resistance: max_f32(sa.rolling_resistance, sb.rolling_resistance),
+                        tangent_speed: impact.material.tangent_velocity,
+                        has_manifold: true,
+                        touching: true,
+                        was_touching,
+                        is_sensor: false,
+                        sensor_is_b: false,
+                        enable_hit_events: sa.enable_hit_events || sb.enable_hit_events,
+                        max_approach_speed: approach,
+                        total_normal_impulse: impulse,
+                    },
+                ));
+            }
+        }
+    }
+
+    pub(super) fn merge_ccd_contacts(&mut self) {
+        let pending = &mut self.ccd_contacts;
+        if pending.is_empty() {
+            return;
+        }
+        // Keep the earliest manifold and sum impulses in TOI order, even for repeat hits.
+        pending.sort_unstable_by_key(|(order, c)| (c.key, *order));
+        pending.dedup_by(|(_, next), (_, first)| {
+            if first.key != next.key {
+                return false;
+            }
+            first.total_normal_impulse += next.total_normal_impulse;
+            first.max_approach_speed = max_f32(first.max_approach_speed, next.max_approach_speed);
+            true
+        });
+        // New keys are absent from the original sorted stream. Merge from the back.
+        let mut old = self.contacts.len();
+        self.contacts
+            .resize(old + pending.len(), ContactRecord2d::default());
+        while let Some((_, next)) = pending.pop() {
+            while old > 0 && self.contacts[old - 1].key > next.key {
+                self.contacts[old + pending.len()] = self.contacts[old - 1];
+                old -= 1;
+            }
+            self.contacts[old + pending.len()] = next;
+        }
+    }
+}
+impl Impact {
+    fn normal(&self) -> Vec2 {
+        if self.a == self.surface {
+            self.hit.contact_normal
+        } else {
+            -self.hit.contact_normal
+        }
+    }
+
+    fn manifold(&self) -> baryx_geom2d::Manifold2d {
+        let (local_anchor_a, local_anchor_b) = if self.a == self.trigger {
+            (self.local_query, self.local_target)
+        } else {
+            (self.local_target, self.local_query)
+        };
+        let point = baryx_geom2d::ManifoldPoint2d {
+            local_anchor_a,
+            local_anchor_b,
+            point: self.hit.witness_query * 0.5 + self.hit.witness_target * 0.5,
+            separation: self.hit.separation,
+            feature_id: self.hit.feature,
+            ..Default::default()
+        };
+        baryx_geom2d::Manifold2d {
+            normal: self.normal(),
+            point_count: 1,
+            points: [point, Default::default()],
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn apply(
+        self,
+        a: &BodyData2d,
+        sa: &mut BodyState2d,
+        b: &BodyData2d,
+        sb: &mut BodyState2d,
+        threshold: f32,
+    ) -> Option<(f32, f32)> {
+        let n = self.hit.contact_normal;
+        let (r, rt) = (self.arm, self.target_arm);
+        let speed = |sa: &BodyState2d, sb: &BodyState2d| {
+            sa.lin_vel + spin(r, sa.ang_vel) - (sb.lin_vel + spin(rt, sb.ang_vel))
+        };
+        let mass = |v: Vec2| {
+            let (x, y) = (r.perp_dot(v), rt.perp_dot(v));
+            a.inverse_mass_along(v)
+                + b.inverse_mass_along(v)
+                + a.inv_inertia * x * x
+                + b.inv_inertia * y * y
+        };
+        let apply = |sa: &mut BodyState2d, sb: &mut BodyState2d, axis: Vec2, impulse: f32| {
+            sa.lin_vel += a.linear_locks.mask(axis) * (a.inv_mass * impulse);
+            sa.ang_vel += r.perp_dot(axis) * a.inv_inertia * impulse;
+            sb.lin_vel -= b.linear_locks.mask(axis) * (b.inv_mass * impulse);
+            sb.ang_vel -= rt.perp_dot(axis) * b.inv_inertia * impulse;
+        };
+        let vn = speed(sa, sb).dot(n);
+        if vn < 0. && mass(n) > 0. {
+            let e = if -vn >= threshold {
+                self.material.restitution
+            } else {
+                0.
+            };
+            let impulse = -(1. + e) * vn / mass(n);
+            apply(sa, sb, n, impulse);
+            let tangent = Vec2::new(n.y, -n.x);
+            let limit = self.material.friction * impulse;
+            if mass(tangent) == 0. {
+                return Some((impulse, -vn));
+            }
+            let jt = clamp_f32(
+                (self.material.tangent_velocity - speed(sa, sb).dot(tangent)) / mass(tangent),
+                -limit,
+                limit,
+            );
+            apply(sa, sb, tangent, jt);
+            return Some((impulse, -vn));
+        }
+        None
+    }
+}
+
+#[test]
+fn staged_impacts_preserve_first_manifold_and_accumulation_order() {
+    let mut world = World2d::new();
+    let contact = |i, impulse| ContactRecord2d {
+        key: ContactKey2d::new(i, i + 1),
+        total_normal_impulse: impulse,
+        max_approach_speed: impulse,
+        friction: impulse,
+        ..Default::default()
+    };
+    world.contacts.extend([contact(2, 3.), contact(4, 1.)]);
+    for (i, impulse) in [(5, 2.), (3, 1.), (1, 7.), (3, 4.), (3, 2.)] {
+        world
+            .ccd_contacts
+            .push((world.ccd_contacts.len(), contact(i, impulse)));
+    }
+    world.merge_ccd_contacts();
+    assert!(world.ccd_contacts.is_empty());
+    assert_eq!(world.contacts.len(), 5);
+    for (i, c) in world.contacts.iter().enumerate() {
+        assert_eq!(c.key.shape_a, i as u32 + 1);
+    }
+    let c = &world.contacts[2];
+    assert_eq!(
+        (c.friction, c.total_normal_impulse, c.max_approach_speed),
+        (1., 7., 4.)
+    );
+}
+
+#[test]
+fn repeated_toi_finds_cached_decisions_across_sorted_runs() {
+    let mut world = World2d::new();
+    let key = |i| ContactKey2d::new(0, i);
+    for i in (1..=35).rev() {
+        let material = SolverContact2d {
+            friction: 0.,
+            restitution: 0.,
+            tangent_velocity: 0.,
+            enabled: i % 2 == 0,
+            latch_state: i,
+        };
+        world.stage_material(key(i), material);
+        for j in i..=35 {
+            assert_eq!(world.cached_material(key(j)).unwrap().latch_state, j);
+        }
+        assert!(world.cached_material(key(36)).is_none());
+    }
+}

@@ -327,9 +327,15 @@ impl World2d {
 
     fn contact_graph_color(&self, contact_idx: usize, ba: u32, bb: u32) -> u32 {
         let key = contact_idx as u32;
-        for (c, bucket) in self.graph.colors().iter().enumerate() {
+        for (c, bucket) in self
+            .graph
+            .colors()
+            .iter()
+            .chain([self.graph.dynamic_overflow(), self.graph.static_overflow()])
+            .enumerate()
+        {
             if bucket.contacts.binary_search(&key).is_ok() {
-                return PALETTE[c % PALETTE.len()];
+                return PALETTE[c.min(baryx_core::disjoint::OVERFLOW_COLOR_INDEX) % PALETTE.len()];
             }
         }
         PALETTE[((ba ^ bb) as usize) % PALETTE.len()]
@@ -337,9 +343,15 @@ impl World2d {
 
     fn joint_graph_color(&self, joint_idx: usize, ba: u32, bb: u32) -> u32 {
         let key = joint_idx as u32;
-        for (c, bucket) in self.graph.colors().iter().enumerate() {
+        for (c, bucket) in self
+            .graph
+            .colors()
+            .iter()
+            .chain([self.graph.dynamic_overflow(), self.graph.static_overflow()])
+            .enumerate()
+        {
             if bucket.joints.binary_search(&key).is_ok() {
-                return PALETTE[c % PALETTE.len()];
+                return PALETTE[c.min(baryx_core::disjoint::OVERFLOW_COLOR_INDEX) % PALETTE.len()];
             }
         }
         PALETTE[((ba ^ bb) as usize) % PALETTE.len()]

@@ -177,7 +177,7 @@ impl World2d {
                 if b.sleep_next != u32::MAX {
                     h.push_u32(b.sleep_next);
                 }
-                h.push_u32(u32::from(b.teleported) | (u32::from(b.persistent_wake()) << 1));
+                h.push_u32(u32::from(b.motion_flags_v1()));
                 h.push_u32(u32::from(b.quarantined));
                 h.push_u32(b.first_shape);
                 h.push_u32(b.non_colliding_joint_count);

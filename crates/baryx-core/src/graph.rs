@@ -15,7 +15,7 @@
 use alloc::vec::Vec;
 use baryx_foundation::error::PhysicsError;
 
-use crate::disjoint::{DYNAMIC_COLOR_COUNT, GRAPH_COLOR_COUNT, OVERFLOW_COLOR_INDEX};
+use crate::disjoint::{DYNAMIC_COLOR_COUNT, OVERFLOW_COLOR_INDEX};
 use crate::{check_dense_len, dense_len, reserve_to};
 
 /// Bitmask covering dynamic–dynamic parallel colors `0..24`.
@@ -70,7 +70,7 @@ pub enum ColorStage {
     StaticOverflow,
 }
 
-/// Single color bucket storing indices of mutually body-disjoint constraints.
+/// Constraint indices for one stage. Only parallel colors guarantee disjoint bodies.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ColorBucket {
     /// Contact constraint indices assigned to this color.
@@ -132,8 +132,8 @@ pub struct ConstraintGraph {
     dynamic_overflow: ColorBucket,
     static_overflow: ColorBucket,
     mesh_scratch: Vec<(u32, u8)>,
-    /// 31 parallel colors (`0..=30`) + 1 serial scalar overflow color (`31`).
-    colors: [ColorBucket; GRAPH_COLOR_COUNT],
+    /// 31 parallel colors (`0..=30`) only. Tag `31` selects one of the two serial spills.
+    colors: [ColorBucket; OVERFLOW_COLOR_INDEX],
 }
 
 impl Default for ConstraintGraph {
@@ -275,16 +275,14 @@ impl ConstraintGraph {
         }
         Ok(color as usize)
     }
-    // Retain logical bucket 31 for existing 2D callers.
-    fn insert(&mut self, color: usize, ground: bool, mut add: impl FnMut(&mut ColorBucket)) {
-        add(&mut self.colors[color]);
-        if color == OVERFLOW_COLOR_INDEX {
-            add(if ground {
-                &mut self.static_overflow
-            } else {
-                &mut self.dynamic_overflow
-            });
-        }
+    fn insert(&mut self, color: usize, ground: bool, add: impl FnOnce(&mut ColorBucket)) {
+        add(if color != OVERFLOW_COLOR_INDEX {
+            &mut self.colors[color]
+        } else if ground {
+            &mut self.static_overflow
+        } else {
+            &mut self.dynamic_overflow
+        });
     }
 
     /// Adds a contact only if all body indices fit the dense domain.
@@ -364,22 +362,24 @@ impl ConstraintGraph {
             .chain([(ColorStage::StaticOverflow, &self.static_overflow)])
     }
 
-    /// Out-of-range indices route to serial overflow. Use get_color to detect invalid inputs.
-    /// Returns a read-only reference to color bucket `color_index` (`0..32`).
-    #[inline(always)]
+    /// Returns a parallel bucket, or an empty bucket for the overflow tag or an
+    /// invalid index. Use [`Self::ordered_color_stages`] to include both serial spills.
     pub fn color(&self, color_index: usize) -> &ColorBucket {
-        &self.colors[color_index.min(OVERFLOW_COLOR_INDEX)]
+        static EMPTY: ColorBucket = ColorBucket {
+            contacts: Vec::new(),
+            joints: Vec::new(),
+            mesh_contacts: Vec::new(),
+        };
+        self.get_color(color_index).unwrap_or(&EMPTY)
     }
 
-    /// Checked read-only accessor for color bucket `color_index` (`0..32`).
-    #[inline(always)]
+    /// Returns a parallel bucket for indices 0 through 30 only.
     pub fn get_color(&self, color_index: usize) -> Option<&ColorBucket> {
         self.colors.get(color_index)
     }
 
-    /// Returns all 32 color buckets.
-    #[inline(always)]
-    pub fn colors(&self) -> &[ColorBucket; GRAPH_COLOR_COUNT] {
+    /// All parallel buckets in ascending color order, excluding serial spills.
+    pub fn colors(&self) -> &[ColorBucket; OVERFLOW_COLOR_INDEX] {
         &self.colors
     }
 
@@ -446,7 +446,7 @@ mod tests {
                 assert_eq!(c, OVERFLOW_COLOR_INDEX);
             }
         }
-        assert_eq!(graph.color(OVERFLOW_COLOR_INDEX).contacts.len(), 6);
+        assert_eq!(graph.dynamic_overflow().contacts.len(), 6);
 
         // Static contacts use strictly `30..=24` (7 slots) and then spill to overflow color 31
         // without intruding into dynamic colors `0..24`.
@@ -460,7 +460,10 @@ mod tests {
             }
         }
         assert_eq!(static_graph.get_color(32), None);
-        assert!(static_graph.get_color(OVERFLOW_COLOR_INDEX).is_some());
+        assert!(static_graph.get_color(OVERFLOW_COLOR_INDEX).is_none());
+        assert_eq!(static_graph.static_overflow().contacts, [7, 8]);
+        assert_eq!(static_graph.color(usize::MAX).total_count(), 0);
+        assert_eq!(static_graph.colors().len(), OVERFLOW_COLOR_INDEX);
 
         // Duplicate body indices in a single constraint must always spill to overflow color 31.
         assert_eq!(

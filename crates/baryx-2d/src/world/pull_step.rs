@@ -183,16 +183,6 @@ impl<'a> PullStepCore<'a> {
                 {
                     Err(PhysicsError::InvalidParameter)
                 } else {
-                    let inline = InlineScheduler;
-                    let solver_scheduler: &dyn TaskScheduler = if world.active.len()
-                        < PARALLEL_WORLD_BODIES
-                        && (!world.graph.color(1).contacts.is_empty()
-                            || !world.graph.color(1).joints.is_empty())
-                    {
-                        &inline
-                    } else {
-                        self.scheduler
-                    };
                     let r = solve_2d_substep_range(
                         &mut self.prep,
                         start..end,
@@ -202,7 +192,7 @@ impl<'a> PullStepCore<'a> {
                         &mut world.solver_scratch,
                         &world.pairs_by_color,
                         &mut world.custom,
-                        solver_scheduler,
+                        self.scheduler,
                     );
                     if r.is_ok() {
                         self.executed_substeps = end;
@@ -218,16 +208,6 @@ impl<'a> PullStepCore<'a> {
                 {
                     Err(PhysicsError::InvalidParameter)
                 } else {
-                    let inline = InlineScheduler;
-                    let solver_scheduler: &dyn TaskScheduler = if world.active.len()
-                        < PARALLEL_WORLD_BODIES
-                        && (!world.graph.color(1).contacts.is_empty()
-                            || !world.graph.color(1).joints.is_empty())
-                    {
-                        &inline
-                    } else {
-                        self.scheduler
-                    };
                     (|| -> Result<(), PhysicsError> {
                         let post_warm_digest = finish_2d_step(
                             &self.prep,
@@ -239,7 +219,7 @@ impl<'a> PullStepCore<'a> {
                             &mut world.solver_scratch,
                             &world.pairs_by_color,
                             &mut world.custom,
-                            solver_scheduler,
+                            self.scheduler,
                         )?;
                         world.step_stage_finalize_and_republish(
                             self.tick,

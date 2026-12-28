@@ -2,6 +2,29 @@ use super::*;
 use baryx_core::scheduler::InlineScheduler;
 use baryx_geom2d::Circle2d;
 
+#[test]
+fn named_profile_intervals_count_ccd_once() {
+    let profile = StepProfile2d {
+        nanos: [1000, 2000, 3000, 4000, 5000, 6000, 7000],
+        ccd_nanos: 1500,
+        ..Default::default()
+    };
+    assert_eq!(
+        [
+            profile.broadphase_us(),
+            profile.narrowphase_us(),
+            profile.islands_us(),
+            profile.graph_us(),
+            profile.solver_us(),
+            profile.finalize_us(),
+            profile.republish_us()
+        ],
+        [1., 2., 3., 4., 5., 6., 7.]
+    );
+    assert_eq!(profile.ccd_us(), 1.5);
+    assert_eq!(profile.total_us(), 28.);
+}
+
 // Exercise the real creation paths without allocating u32::MAX slots or exposing
 // the foundation pool's private high-water mark. All other operations delegate.
 #[derive(Clone, Debug, Default)]
@@ -803,12 +826,11 @@ fn m4_p1_6_bounded_project_point_visits_sublinear_leaves_and_matches_bruteforce(
 
     let query = Vec2::new(20.8, 12.1);
     let mut leaf_visits = 0usize;
-    w.static_bvh.committed().project_point_best_first(
-        DVec2::new(f64::from(query.x), f64::from(query.y)),
-        0.0,
-        f64::INFINITY,
+    w.static_bvh.committed().visit_closest_point(
+        query,
+        f32::INFINITY,
         CollisionFilter::ALL,
-        |leaf, _| {
+        |leaf, _, _| {
             leaf_visits += 1;
             let s = &w.shapes[leaf.leaf_id as usize];
             let b = &w.bodies[s.body_id.index as usize];
@@ -820,8 +842,7 @@ fn m4_p1_6_bounded_project_point_visits_sublinear_leaves_and_matches_bruteforce(
                 s.local_transform,
             );
             let h = baryx_geom2d::project_point_2d(&s.shape, tf, Vec2::ZERO, w.config.simd_mode);
-            let d = f64::from(h.distance);
-            Some(d * d)
+            VisitControl::Clip(h.distance * h.distance)
         },
     );
     assert!(

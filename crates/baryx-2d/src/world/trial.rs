@@ -39,6 +39,7 @@ pub(super) struct StepTrial {
     pub islands: IslandTracker,
     pub custom: custom::Custom2d,
     pub isolated: Vec<BodyId>,
+    attempts: u8,
     pub events: StepEvents,
     pub pending: PendingEndEvents,
     pub moved: Vec<BodyMoveRecord2d>,
@@ -103,11 +104,20 @@ impl World2d {
             self.custom.copy_to(&mut t.custom);
         }
         t.isolated.clear();
+        t.attempts = 0;
         t.swap_outputs(self);
         self.trial = t;
     }
 
+    const MAX_TRIAL_ATTEMPTS: u8 = 5;
+
     pub(super) fn begin_trial_attempt(&mut self) -> Result<(), PhysicsError> {
+        // One initial attempt plus four cascading quarantine retries. Both push
+        // and pull callers restore the captured publication on exhaustion.
+        if self.trial.attempts >= Self::MAX_TRIAL_ATTEMPTS {
+            return Err(PhysicsError::NonFinite);
+        }
+        self.trial.attempts += 1;
         self.undo.recording = true;
         self.undo.saved_parked = false;
         self.undo.joints.clear();
@@ -209,10 +219,10 @@ impl World2d {
         mut positions: Option<WorldPositions<'_>>,
     ) -> Result<(), PhysicsError> {
         self.begin_trial_capture(positions.as_ref().map_or(&[], |p| p.previous.as_slice()));
-        loop {
+        for _ in 0..Self::MAX_TRIAL_ATTEMPTS {
             if let Err(e) = self.begin_trial_attempt() {
                 self.restore_trial_outputs();
-                break Err(e);
+                return Err(e);
             }
             let isolated = core::mem::take(&mut self.trial.isolated);
             let result = self.advance(
@@ -226,7 +236,7 @@ impl World2d {
             self.trial.isolated = isolated;
             if result.is_ok() && !self.collect_trial_retries() {
                 self.undo.recording = false;
-                break Ok(());
+                return Ok(());
             }
             let is_err = result.is_err();
             if let Err(err) =
@@ -235,11 +245,38 @@ impl World2d {
                 if !is_err {
                     self.restore_trial_outputs();
                 }
-                break Err(err);
+                return Err(err);
             }
             if is_err {
-                break result;
+                return result;
             }
         }
+        self.restore_trial_outputs();
+        Err(PhysicsError::NonFinite)
     }
+}
+
+#[test]
+fn trial_budget_exhaustion_restores_publication_and_resets_next_tick() {
+    let mut world = World2d::new();
+    let body = world.create_body(BodyDesc2d::dynamic_at(Vec2::Y)).unwrap();
+    world
+        .step_with_scheduler(1. / 60., &baryx_core::scheduler::InlineScheduler)
+        .unwrap();
+    let before = world.canonical_digest(DigestMode::ExactInternal).unwrap();
+    world.begin_trial_capture(&[]);
+    for _ in 0..World2d::MAX_TRIAL_ATTEMPTS {
+        world.begin_trial_attempt().unwrap();
+        world.bodies[body.index as usize].lin_vel = Vec2::X;
+        world.abort_trial_attempt(None, false).unwrap();
+    }
+    assert_eq!(world.begin_trial_attempt(), Err(PhysicsError::NonFinite));
+    world.restore_trial_outputs();
+    assert_eq!(
+        world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        before
+    );
+    world.begin_trial_capture(&[]);
+    world.begin_trial_attempt().unwrap();
+    world.abort_trial_attempt(None, true).unwrap();
 }

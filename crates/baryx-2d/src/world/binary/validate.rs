@@ -230,7 +230,7 @@ pub(super) fn topology(
                     | body_flags::FIXED_ROTATION
                     | body_flags::MASS_OVERRIDE)
                 != 0
-            || b.woke_up != b.persistent_wake()
+            || b.woke_up != (b.motion_flags_v1() & 2 != 0)
             || slot.locked_axes().0 > LockedAxes2d::TRANSLATION_LOCKED.0
             || b.linear_locks.mask(b.lin_vel) != b.lin_vel
             || slot.set_index != 0

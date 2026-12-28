@@ -28,7 +28,7 @@ fn body_data(w: &mut BinaryWriter<'_>, b: &BodyData2d) -> Result<(), PhysicsErro
     w.u32(b.sleep_next)?;
     // A host edit may wake a sleeping body before the next move publication.
     // Use the same two event bits as the move record for extended bodies.
-    w.u8(u8::from(b.teleported) | (u8::from(b.persistent_wake()) << 1))?;
+    w.u8(b.motion_flags_v1())?;
     w.u8(u8::from(b.quarantined))?;
     w.u32(b.first_shape)?;
     w.u32(b.non_colliding_joint_count)

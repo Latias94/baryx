@@ -2,11 +2,82 @@
 
 use super::contact::{PushContacts2dKernel, SolveContacts2dKernel, WarmStart2dKernel};
 use super::integrate::{integrate_dynamic_position_2d, integrate_sweep_2d};
-use super::overflow::{
-    push_overflow_2d, restitution_overflow_2d, solve_overflow_2d, warm_start_overflow_2d,
-};
 use super::restitution::{CONTACT_EPS, Restitution2dKernel, RestitutionPass, prepare_impact_wave};
 use super::*;
+
+#[derive(Clone, Copy)]
+enum ContactPass {
+    Solve(Pass),
+    Restitution(RestitutionPass),
+}
+
+struct ContactStages<'a> {
+    config: &'a SolverConfig,
+    pairs: &'a ColorPairs,
+    scheduler: &'a dyn TaskScheduler,
+}
+impl ContactStages<'_> {
+    fn run(
+        &self,
+        prep: &PreparedStep2d,
+        scratch: &mut ScratchSolver2d,
+        index: usize,
+        stage: ColorStage,
+        count: usize,
+        pass: ContactPass,
+    ) -> Result<(), PhysicsError> {
+        if count == 0 {
+            return Ok(());
+        }
+        let batches = &mut scratch.batches_by_color[index];
+        let serial = matches!(
+            stage,
+            ColorStage::DynamicOverflow | ColorStage::StaticOverflow
+        );
+        let chunk = if serial { 1 } else { batches.len() };
+        let total = if serial { 1 } else { count };
+        for (offset, rows) in batches.chunks_mut(chunk).enumerate() {
+            let proof = self
+                .pairs
+                .contacts
+                .stage_proof(prep.proof_start[index] + offset)
+                .ok_or(PhysicsError::InvalidHandle)?;
+            run_verified_color_stage(
+                &mut scratch.awake_states,
+                &scratch.readonly_states,
+                &proof,
+                rows,
+                total,
+                &ColorScheduler(self.scheduler, total),
+                self.config.min_parallel_color_constraints,
+                |slice| match pass {
+                    ContactPass::Solve(Pass::Warm) => {
+                        dispatch_simd(prep.simd_level, WarmStart2dKernel { slice })
+                    }
+                    ContactPass::Solve(Pass::Push) => dispatch_simd(
+                        prep.simd_level,
+                        PushContacts2dKernel {
+                            slice,
+                            inv_h: prep.inv_h,
+                            max_push_speed: self.config.max_contact_push_speed,
+                        },
+                    ),
+                    ContactPass::Solve(Pass::Relax) => dispatch_simd(
+                        prep.simd_level,
+                        SolveContacts2dKernel {
+                            slice,
+                            inv_h: prep.inv_h,
+                        },
+                    ),
+                    ContactPass::Restitution(pass) => {
+                        dispatch_simd(prep.simd_level, Restitution2dKernel { slice, pass })
+                    }
+                },
+            )?;
+        }
+        Ok(())
+    }
+}
 
 /// Executes a contiguous substep range `range` (e.g. `0..substeps` or pull-step chunks) with
 /// bit-identical results regardless of how the range is partitioned.
@@ -32,28 +103,13 @@ pub(crate) fn solve_2d_substep_range(
         h: prep.h,
         warm_scale: prep.warm_scale,
     };
-    let joint_proofs = JointStage::verify_proofs(
-        graph,
-        &pairs_by_color.pin_pairs,
-        &pairs_by_color.joints,
-        scratch,
-    )?;
-    let mut proofs: [Option<baryx_core::disjoint::VerifiedColorPairs<'_, WIDE>>;
-        GRAPH_COLOR_COUNT - 1] = core::array::from_fn(|_| None);
-    for (proof, pairs) in proofs.iter_mut().zip(pairs_by_color.contacts.iter()) {
-        if !pairs.is_empty() {
-            *proof = Some(scratch.verifier.verify_into_batch_view(
-                scratch.awake_states.len(),
-                scratch.readonly_states.len(),
-                pairs,
-            )?);
-        }
-    }
-    let min_par_constraints = config.min_parallel_color_constraints;
+    let contacts = ContactStages {
+        config,
+        pairs: pairs_by_color,
+        scheduler,
+    };
     let h = prep.h;
-    let inv_h = prep.inv_h;
     let gravity = prep.gravity;
-    let simd_level = prep.simd_level;
     let step_index = prep.step_index;
     let substeps = prep.substeps;
 
@@ -74,11 +130,6 @@ pub(crate) fn solve_2d_substep_range(
                     }
                 }
             }
-            for oc in &mut scratch.overflow_contacts {
-                oc.rolling_impulse = 0.0;
-                oc.normal_impulse = [0.0; 2];
-                oc.tangent_impulse = [0.0; 2];
-            }
             scratch.pins.clear_impulses();
             for color in &mut scratch.joint_colors {
                 color.clear_impulses();
@@ -90,7 +141,11 @@ pub(crate) fn solve_2d_substep_range(
 
         // 2a. Integrate velocities (gravity + forces + Padé damping + 1e-20 subnormal flush).
         let count = scratch.awake_states.len();
-        let grain = if count < 2048 { count.max(1) } else { 256 };
+        let grain = if count < config.min_parallel_color_constraints.max(2048) {
+            count.max(1)
+        } else {
+            256
+        };
         for_each_dense_chunk(
             &mut scratch.awake_states,
             grain,
@@ -103,126 +158,52 @@ pub(crate) fn solve_2d_substep_range(
             },
         )?;
 
-        let has_custom = !custom.is_empty();
-
-        // 2b. Warm start all contact components, joints, and custom constraints.
-        if !has_custom {
-            if config.enable_warm_starting {
-                for c in 0..(GRAPH_COLOR_COUNT - 1) {
-                    let total_c = graph.color(c).contacts.len();
-                    if total_c > 0 {
-                        run_verified_color_stage(
-                            &mut scratch.awake_states,
-                            &scratch.readonly_states,
-                            proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
-                            &mut scratch.batches_by_color[c],
-                            total_c,
-                            &ColorScheduler(scheduler, total_c),
-                            min_par_constraints,
-                            |slice| {
-                                dispatch_simd(simd_level, WarmStart2dKernel { slice });
-                            },
-                        )?;
+        // Custom rows close each partition, even on a cold start (prepare only).
+        let mut run_pass = |scratch: &mut ScratchSolver2d,
+                            prep: &PreparedStep2d,
+                            pass: Pass|
+         -> Result<(), PhysicsError> {
+            for (i, (color, bucket)) in graph.ordered_color_stages().enumerate() {
+                let ground = color == ColorStage::StaticOverflow;
+                let spill = ground || color == ColorStage::DynamicOverflow;
+                if config.enable_warm_starting || !matches!(pass, Pass::Warm) {
+                    if !bucket.joints.is_empty() {
+                        match color {
+                            ColorStage::Dynamic(c) | ColorStage::Static(c) => {
+                                stage.run(scratch, c, &pairs_by_color.joints, pass)?
+                            }
+                            _ => stage.overflow(scratch, pass, ground, bucket.joints.len()),
+                        }
                     }
+                    contacts.run(
+                        prep,
+                        scratch,
+                        i,
+                        color,
+                        bucket.contacts.len(),
+                        ContactPass::Solve(pass),
+                    )?;
                 }
-                for oc in &mut scratch.overflow_contacts {
-                    warm_start_overflow_2d(oc, &mut scratch.awake_states, &scratch.readonly_states);
+                if spill && !custom.is_empty() {
+                    let phase = match pass {
+                        Pass::Warm => CustomStage::Warm,
+                        Pass::Push => CustomStage::Push,
+                        Pass::Relax => CustomStage::Relax,
+                    };
+                    custom.run(
+                        &mut scratch.awake_states,
+                        &scratch.readonly_states,
+                        step_index,
+                        substep,
+                        phase,
+                        config.enable_warm_starting,
+                        ground,
+                    )?;
                 }
-                for (c, proof) in joint_proofs.iter().enumerate() {
-                    if let Some(proof) = proof {
-                        stage.run(scratch, c, proof, Pass::Warm)?;
-                    }
-                }
-                stage.overflow(scratch, Pass::Warm);
             }
-        } else {
-            if config.enable_warm_starting {
-                for c in 0..DYNAMIC_COLOR_COUNT {
-                    let total_c = graph.color(c).contacts.len();
-                    if total_c > 0 {
-                        run_verified_color_stage(
-                            &mut scratch.awake_states,
-                            &scratch.readonly_states,
-                            proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
-                            &mut scratch.batches_by_color[c],
-                            total_c,
-                            &ColorScheduler(scheduler, total_c),
-                            min_par_constraints,
-                            |slice| {
-                                dispatch_simd(simd_level, WarmStart2dKernel { slice });
-                            },
-                        )?;
-                    }
-                }
-                for oc in &mut scratch.overflow_contacts {
-                    if is_dynamic_state(oc.encoded_a) && is_dynamic_state(oc.encoded_b) {
-                        warm_start_overflow_2d(
-                            oc,
-                            &mut scratch.awake_states,
-                            &scratch.readonly_states,
-                        );
-                    }
-                }
-                for (c, proof) in joint_proofs.iter().enumerate().take(DYNAMIC_COLOR_COUNT) {
-                    if let Some(proof) = proof {
-                        stage.run(scratch, c, proof, Pass::Warm)?;
-                    }
-                }
-                stage.overflow_filtered(scratch, Pass::Warm, false);
-            }
-            custom.run(
-                &mut scratch.awake_states,
-                &scratch.readonly_states,
-                step_index,
-                substep,
-                CustomStage::Warm,
-                config.enable_warm_starting,
-                false,
-            )?;
-            if config.enable_warm_starting {
-                for c in DYNAMIC_COLOR_COUNT..(GRAPH_COLOR_COUNT - 1) {
-                    let total_c = graph.color(c).contacts.len();
-                    if total_c > 0 {
-                        run_verified_color_stage(
-                            &mut scratch.awake_states,
-                            &scratch.readonly_states,
-                            proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
-                            &mut scratch.batches_by_color[c],
-                            total_c,
-                            &ColorScheduler(scheduler, total_c),
-                            min_par_constraints,
-                            |slice| {
-                                dispatch_simd(simd_level, WarmStart2dKernel { slice });
-                            },
-                        )?;
-                    }
-                }
-                for oc in &mut scratch.overflow_contacts {
-                    if !is_dynamic_state(oc.encoded_a) || !is_dynamic_state(oc.encoded_b) {
-                        warm_start_overflow_2d(
-                            oc,
-                            &mut scratch.awake_states,
-                            &scratch.readonly_states,
-                        );
-                    }
-                }
-                for (c, proof) in joint_proofs.iter().enumerate().skip(DYNAMIC_COLOR_COUNT) {
-                    if let Some(proof) = proof {
-                        stage.run(scratch, c, proof, Pass::Warm)?;
-                    }
-                }
-                stage.overflow_filtered(scratch, Pass::Warm, true);
-            }
-            custom.run(
-                &mut scratch.awake_states,
-                &scratch.readonly_states,
-                step_index,
-                substep,
-                CustomStage::Warm,
-                config.enable_warm_starting,
-                true,
-            )?;
-        }
+            Ok(())
+        };
+        run_pass(scratch, prep, Pass::Warm)?;
         if config.enable_determinism_log && substep == 0 {
             let mut h_warm = CanonicalHasher::new("baryx.stage2d.v1");
             h_warm.push_u64(step_index);
@@ -233,152 +214,8 @@ pub(crate) fn solve_2d_substep_range(
             prep.post_warm_digest = h_warm.finalize();
         }
 
-        // 2c. SolveJoints(use_bias = true) BEFORE PushContacts (bias pass, no friction).
-        // When custom constraints are active, enforce strict ground-last order:
-        // dynamic built-in -> dynamic custom -> ground built-in -> ground custom.
         for _ in 0..=config.extra_solver_iterations {
-            if !has_custom {
-                for (c, proof) in joint_proofs.iter().enumerate() {
-                    if let Some(proof) = proof {
-                        stage.run(scratch, c, proof, Pass::Push)?;
-                    }
-                }
-                stage.overflow(scratch, Pass::Push);
-                for c in 0..(GRAPH_COLOR_COUNT - 1) {
-                    let total_c = graph.color(c).contacts.len();
-                    if total_c > 0 {
-                        run_verified_color_stage(
-                            &mut scratch.awake_states,
-                            &scratch.readonly_states,
-                            proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
-                            &mut scratch.batches_by_color[c],
-                            total_c,
-                            &ColorScheduler(scheduler, total_c),
-                            min_par_constraints,
-                            |slice| {
-                                dispatch_simd(
-                                    simd_level,
-                                    PushContacts2dKernel {
-                                        slice,
-                                        inv_h,
-                                        max_push_speed: config.max_contact_push_speed,
-                                    },
-                                );
-                            },
-                        )?;
-                    }
-                }
-                for oc in &mut scratch.overflow_contacts {
-                    push_overflow_2d(
-                        oc,
-                        &mut scratch.awake_states,
-                        &scratch.readonly_states,
-                        inv_h,
-                        config.max_contact_push_speed,
-                    );
-                }
-            } else {
-                for (c, proof) in joint_proofs.iter().enumerate().take(DYNAMIC_COLOR_COUNT) {
-                    if let Some(proof) = proof {
-                        stage.run(scratch, c, proof, Pass::Push)?;
-                    }
-                }
-                stage.overflow_filtered(scratch, Pass::Push, false);
-                for c in 0..DYNAMIC_COLOR_COUNT {
-                    let total_c = graph.color(c).contacts.len();
-                    if total_c > 0 {
-                        run_verified_color_stage(
-                            &mut scratch.awake_states,
-                            &scratch.readonly_states,
-                            proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
-                            &mut scratch.batches_by_color[c],
-                            total_c,
-                            &ColorScheduler(scheduler, total_c),
-                            min_par_constraints,
-                            |slice| {
-                                dispatch_simd(
-                                    simd_level,
-                                    PushContacts2dKernel {
-                                        slice,
-                                        inv_h,
-                                        max_push_speed: config.max_contact_push_speed,
-                                    },
-                                );
-                            },
-                        )?;
-                    }
-                }
-                for oc in &mut scratch.overflow_contacts {
-                    if is_dynamic_state(oc.encoded_a) && is_dynamic_state(oc.encoded_b) {
-                        push_overflow_2d(
-                            oc,
-                            &mut scratch.awake_states,
-                            &scratch.readonly_states,
-                            inv_h,
-                            config.max_contact_push_speed,
-                        );
-                    }
-                }
-                custom.run(
-                    &mut scratch.awake_states,
-                    &scratch.readonly_states,
-                    step_index,
-                    substep,
-                    CustomStage::Push,
-                    config.enable_warm_starting,
-                    false,
-                )?;
-                for (c, proof) in joint_proofs.iter().enumerate().skip(DYNAMIC_COLOR_COUNT) {
-                    if let Some(proof) = proof {
-                        stage.run(scratch, c, proof, Pass::Push)?;
-                    }
-                }
-                stage.overflow_filtered(scratch, Pass::Push, true);
-                for c in DYNAMIC_COLOR_COUNT..(GRAPH_COLOR_COUNT - 1) {
-                    let total_c = graph.color(c).contacts.len();
-                    if total_c > 0 {
-                        run_verified_color_stage(
-                            &mut scratch.awake_states,
-                            &scratch.readonly_states,
-                            proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
-                            &mut scratch.batches_by_color[c],
-                            total_c,
-                            &ColorScheduler(scheduler, total_c),
-                            min_par_constraints,
-                            |slice| {
-                                dispatch_simd(
-                                    simd_level,
-                                    PushContacts2dKernel {
-                                        slice,
-                                        inv_h,
-                                        max_push_speed: config.max_contact_push_speed,
-                                    },
-                                );
-                            },
-                        )?;
-                    }
-                }
-                for oc in &mut scratch.overflow_contacts {
-                    if !is_dynamic_state(oc.encoded_a) || !is_dynamic_state(oc.encoded_b) {
-                        push_overflow_2d(
-                            oc,
-                            &mut scratch.awake_states,
-                            &scratch.readonly_states,
-                            inv_h,
-                            config.max_contact_push_speed,
-                        );
-                    }
-                }
-                custom.run(
-                    &mut scratch.awake_states,
-                    &scratch.readonly_states,
-                    step_index,
-                    substep,
-                    CustomStage::Push,
-                    config.enable_warm_starting,
-                    true,
-                )?;
-            }
+            run_pass(scratch, prep, Pass::Push)?;
         }
 
         // 2d. Integrate positions.
@@ -433,126 +270,8 @@ pub(crate) fn solve_2d_substep_range(
             );
         }
 
-        // 2e. SolveJoints(use_bias = false) BEFORE SolveContacts (unbiased relax + friction).
         for _ in 0..=config.extra_solver_iterations {
-            if !has_custom {
-                for (c, proof) in joint_proofs.iter().enumerate() {
-                    if let Some(proof) = proof {
-                        stage.run(scratch, c, proof, Pass::Relax)?;
-                    }
-                }
-                stage.overflow(scratch, Pass::Relax);
-                for c in 0..(GRAPH_COLOR_COUNT - 1) {
-                    let total_c = graph.color(c).contacts.len();
-                    if total_c > 0 {
-                        run_verified_color_stage(
-                            &mut scratch.awake_states,
-                            &scratch.readonly_states,
-                            proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
-                            &mut scratch.batches_by_color[c],
-                            total_c,
-                            &ColorScheduler(scheduler, total_c),
-                            min_par_constraints,
-                            |slice| {
-                                dispatch_simd(simd_level, SolveContacts2dKernel { slice, inv_h });
-                            },
-                        )?;
-                    }
-                }
-                for oc in &mut scratch.overflow_contacts {
-                    solve_overflow_2d(
-                        oc,
-                        &mut scratch.awake_states,
-                        &scratch.readonly_states,
-                        inv_h,
-                    );
-                }
-            } else {
-                for (c, proof) in joint_proofs.iter().enumerate().take(DYNAMIC_COLOR_COUNT) {
-                    if let Some(proof) = proof {
-                        stage.run(scratch, c, proof, Pass::Relax)?;
-                    }
-                }
-                stage.overflow_filtered(scratch, Pass::Relax, false);
-                for c in 0..DYNAMIC_COLOR_COUNT {
-                    let total_c = graph.color(c).contacts.len();
-                    if total_c > 0 {
-                        run_verified_color_stage(
-                            &mut scratch.awake_states,
-                            &scratch.readonly_states,
-                            proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
-                            &mut scratch.batches_by_color[c],
-                            total_c,
-                            &ColorScheduler(scheduler, total_c),
-                            min_par_constraints,
-                            |slice| {
-                                dispatch_simd(simd_level, SolveContacts2dKernel { slice, inv_h });
-                            },
-                        )?;
-                    }
-                }
-                for oc in &mut scratch.overflow_contacts {
-                    if is_dynamic_state(oc.encoded_a) && is_dynamic_state(oc.encoded_b) {
-                        solve_overflow_2d(
-                            oc,
-                            &mut scratch.awake_states,
-                            &scratch.readonly_states,
-                            inv_h,
-                        );
-                    }
-                }
-                custom.run(
-                    &mut scratch.awake_states,
-                    &scratch.readonly_states,
-                    step_index,
-                    substep,
-                    CustomStage::Relax,
-                    config.enable_warm_starting,
-                    false,
-                )?;
-                for (c, proof) in joint_proofs.iter().enumerate().skip(DYNAMIC_COLOR_COUNT) {
-                    if let Some(proof) = proof {
-                        stage.run(scratch, c, proof, Pass::Relax)?;
-                    }
-                }
-                stage.overflow_filtered(scratch, Pass::Relax, true);
-                for c in DYNAMIC_COLOR_COUNT..(GRAPH_COLOR_COUNT - 1) {
-                    let total_c = graph.color(c).contacts.len();
-                    if total_c > 0 {
-                        run_verified_color_stage(
-                            &mut scratch.awake_states,
-                            &scratch.readonly_states,
-                            proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
-                            &mut scratch.batches_by_color[c],
-                            total_c,
-                            &ColorScheduler(scheduler, total_c),
-                            min_par_constraints,
-                            |slice| {
-                                dispatch_simd(simd_level, SolveContacts2dKernel { slice, inv_h });
-                            },
-                        )?;
-                    }
-                }
-                for oc in &mut scratch.overflow_contacts {
-                    if !is_dynamic_state(oc.encoded_a) || !is_dynamic_state(oc.encoded_b) {
-                        solve_overflow_2d(
-                            oc,
-                            &mut scratch.awake_states,
-                            &scratch.readonly_states,
-                            inv_h,
-                        );
-                    }
-                }
-                custom.run(
-                    &mut scratch.awake_states,
-                    &scratch.readonly_states,
-                    step_index,
-                    substep,
-                    CustomStage::Relax,
-                    config.enable_warm_starting,
-                    true,
-                )?;
-            }
+            run_pass(scratch, prep, Pass::Relax)?;
         }
         if config.enable_restitution_propagation {
             // Sample the converged impulse once per substep. Warm starts and
@@ -563,13 +282,6 @@ pub(crate) fn solve_2d_substep_range(
                         if p.separation[i] <= CONTACT_EPS {
                             p.compression[i] += p.normal_impulse[i];
                         }
-                    }
-                }
-            }
-            for c in &mut scratch.overflow_contacts {
-                for i in 0..c.point_count as usize {
-                    if c.separation[i] <= CONTACT_EPS {
-                        c.compression[i] += c.normal_impulse[i];
                     }
                 }
             }
@@ -618,9 +330,7 @@ pub(crate) fn finish_2d_step(
 
     // 2f. Revisit inelastic neighbors as well as the original impacts.
     let propagate = config.enable_restitution_propagation;
-    if prep.bounce.iter().any(|&b| b)
-        || scratch.overflow_contacts.iter().any(|c| c.restitution > 0.)
-    {
+    if prep.bounce {
         let wave = propagate
             && prepare_impact_wave(
                 scratch,
@@ -629,18 +339,11 @@ pub(crate) fn finish_2d_step(
                 joints,
                 config.restitution_threshold,
             );
-        let mut proofs: [Option<baryx_core::disjoint::VerifiedColorPairs<'_, WIDE>>;
-            GRAPH_COLOR_COUNT - 1] = core::array::from_fn(|_| None);
-        for (proof, pairs) in proofs.iter_mut().zip(pairs_by_color.contacts.iter()) {
-            if !pairs.is_empty() {
-                *proof = Some(scratch.verifier.verify_into_batch_view(
-                    scratch.awake_states.len(),
-                    scratch.readonly_states.len(),
-                    pairs,
-                )?);
-            }
-        }
-        let min_par_constraints = config.min_parallel_color_constraints;
+        let stages = ContactStages {
+            config,
+            pairs: pairs_by_color,
+            scheduler,
+        };
         let passes = if propagate {
             config.restitution_iterations.max(1)
         } else {
@@ -653,30 +356,15 @@ pub(crate) fn finish_2d_step(
                 unwind: wave && pass == 0,
                 inv_h: prep.inv_h,
             };
-            for c in 0..(GRAPH_COLOR_COUNT - 1) {
-                let total_c = graph.color(c).contacts.len();
-                if total_c > 0 && (propagate || prep.bounce[c]) {
-                    run_verified_color_stage(
-                        &mut scratch.awake_states,
-                        &scratch.readonly_states,
-                        proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
-                        &mut scratch.batches_by_color[c],
-                        total_c,
-                        &ColorScheduler(scheduler, total_c),
-                        min_par_constraints,
-                        |slice| {
-                            dispatch_simd(prep.simd_level, Restitution2dKernel { slice, pass });
-                        },
-                    )?;
-                }
-            }
-            for oc in &mut scratch.overflow_contacts {
-                restitution_overflow_2d(
-                    oc,
-                    &mut scratch.awake_states,
-                    &scratch.readonly_states,
-                    pass,
-                );
+            for (i, (color, bucket)) in graph.ordered_color_stages().enumerate() {
+                stages.run(
+                    prep,
+                    scratch,
+                    i,
+                    color,
+                    bucket.contacts.len(),
+                    ContactPass::Restitution(pass),
+                )?;
             }
         }
     }
@@ -704,28 +392,14 @@ pub(crate) fn finish_2d_step(
             }
         }
     }
-    for oc in &scratch.overflow_contacts {
-        let contact = &mut contacts[oc.contact_index as usize];
-        contact.last_h = prep.h;
-        contact.manifold.rolling_impulse = flush_subnormal_f32(oc.rolling_impulse);
-        let mut total_n = 0.0f32;
-        let mut max_app = 0.0f32;
-        for p_idx in 0..(oc.point_count as usize) {
-            let mp = &mut contact.manifold.points[p_idx];
-            mp.normal_impulse = flush_subnormal_f32(oc.normal_impulse[p_idx]);
-            mp.tangent_impulse = flush_subnormal_f32(oc.tangent_impulse[p_idx]);
-            total_n += oc.total_normal_impulse[p_idx];
-            max_app = max_f32(max_app, -oc.rel_vel[p_idx]);
-        }
-        contact.total_normal_impulse = flush_subnormal_f32(total_n);
-        contact.max_approach_speed = flush_subnormal_f32(max_app);
-    }
-    for color in 0..GRAPH_COLOR_COUNT {
-        for &ji in &graph.color(color).joints {
+    for (_, bucket) in graph.ordered_color_stages() {
+        for &ji in &bucket.joints {
             joints[ji as usize].last_h = prep.h;
         }
     }
-    scratch.pins.store(joints, scheduler)?;
+    scratch
+        .pins
+        .store(joints, scheduler, config.min_parallel_color_constraints)?;
     for color in &scratch.joint_colors {
         color.store(joints);
     }

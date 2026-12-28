@@ -97,29 +97,27 @@ impl World2d {
             Some(h.t)
         };
         {
-            let origin_f64 = DVec2::new(f64::from(ray.origin.x), f64::from(ray.origin.y));
-            let mut limit = f64::from(ray.max_t);
+            let mut limit = ray.max_t;
             for tree in [&self.static_bvh, &self.sleeping_bvh, &self.awake_bvh] {
-                let mut tree_limit = limit;
-                tree.committed().cast_ray_slab(
-                    origin_f64,
-                    ray.dir,
-                    limit,
-                    0.0,
+                tree.committed().visit_ray(
+                    Ray2d {
+                        max_t: limit,
+                        ..ray
+                    },
                     filter.collision,
-                    |leaf, _, cur_limit| {
-                        let max_f32 = baryx_foundation::math::narrow_up_f32(cur_limit);
-                        let t = f64::from(test(leaf.leaf_id, max_f32)?);
-                        if t < tree_limit {
-                            tree_limit = t;
+                    self.config.simd_mode,
+                    |leaf, _, bound| {
+                        if let Some(t) = test(leaf.leaf_id, bound) {
+                            // Predicate queries restart at the original limit for each tree.
+                            if CLOSEST {
+                                limit = min_f32(limit, t);
+                            }
+                            VisitControl::Clip(t)
+                        } else {
+                            VisitControl::Continue
                         }
-                        Some(t)
                     },
                 );
-                // Ordered predicates must still see the original candidate stream across trees.
-                if CLOSEST && tree_limit < limit {
-                    limit = tree_limit;
-                }
             }
         }
         best

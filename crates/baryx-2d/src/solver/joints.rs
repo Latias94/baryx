@@ -2,8 +2,7 @@
 use super::*;
 use crate::joint::{JointKind2d, ReactionPeak, rigid_pin, rigid_softness};
 use baryx_core::disjoint::{
-    VerifiedColorPairs, for_each_dense_chunk, for_each_dense_pair,
-    run_verified_color_stage_with_grain,
+    for_each_dense_chunk, for_each_dense_pair, run_verified_color_stage_with_grain,
 };
 const PIN_GRAIN: usize = 128;
 
@@ -12,6 +11,7 @@ pub(super) struct PinStorage {
     extra_iterations: usize,
     overflow_iterations: [usize; 2],
     batches: Vec<Pins>,
+    count: usize,
     reverse: Vec<usize>,
 }
 use baryx_core::scheduler::TaskKind;
@@ -20,18 +20,14 @@ use baryx_core::scheduler::TaskKind;
 pub(super) struct JointColor {
     iteration: usize,
     pins: core::ops::Range<usize>,
+    pin_count: usize,
     scalar: Vec<PreparedJoint2d>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct JointPairs {
-    scalar: Vec<([u32; 1], [u32; 1])>,
-}
-
-pub(super) struct JointProof<'a> {
-    pins: VerifiedColorPairs<'a, WIDE>,
-    scalar: VerifiedColorPairs<'a, 1>,
-    count: usize,
+    pins: VerifiedColorTable<WIDE>,
+    scalar: VerifiedColorTable<1>,
 }
 
 #[derive(Clone, Copy)]
@@ -54,8 +50,7 @@ impl JointStage<'_> {
     pub(super) fn prepare_data(
         self,
         graph: &ConstraintGraph,
-        pin_pairs: &mut Vec<([u32; WIDE], [u32; WIDE])>,
-        pairs: &mut [JointPairs; OVERFLOW_COLOR_INDEX],
+        pairs: &mut JointPairs,
         scratch: &mut ScratchSolver2d,
         bodies: &[BodyData2d],
         joints: &[JointRecord2d],
@@ -81,9 +76,10 @@ impl JointStage<'_> {
         };
         scratch.overflow_joints.extend(
             graph
-                .color(OVERFLOW_COLOR_INDEX)
+                .dynamic_overflow()
                 .joints
                 .iter()
+                .chain(&graph.static_overflow().joints)
                 .copied()
                 .map(prepare_scalar),
         );
@@ -93,18 +89,12 @@ impl JointStage<'_> {
             pins.reverse.resize(joints.len(), usize::MAX);
         }
         let mut start = 0;
-        for (c, (color, pair)) in scratch
-            .joint_colors
-            .iter_mut()
-            .zip(pairs.iter_mut())
-            .enumerate()
-        {
+        for (c, color) in scratch.joint_colors.iter_mut().enumerate() {
             let indices = &graph.color(c).joints;
             // Retain the partition only alongside a reused graph. A parameter
             // edit can switch pin and scalar paths even with the same endpoints.
             if !scratch.reuse_joint_graph {
                 color.scalar.clear();
-                pair.scalar.clear();
                 let mut count = 0;
                 for &ji in indices {
                     let joint = &joints[ji as usize];
@@ -125,11 +115,10 @@ impl JointStage<'_> {
                         pins.reverse[ji as usize] = batch * WIDE + lane;
                         count += 1;
                     } else {
-                        let joint = prepare_scalar(ji);
-                        pair.scalar.push(([joint.encoded_a], [joint.encoded_b]));
-                        color.scalar.push(joint);
+                        color.scalar.push(prepare_scalar(ji));
                     }
                 }
+                color.pin_count = count;
                 color.pins = start..start + count.div_ceil(WIDE);
             } else {
                 for joint in &mut color.scalar {
@@ -140,98 +129,89 @@ impl JointStage<'_> {
         }
         // One prepare dispatch across all colors. Each color still gets its own proof.
         pins.batches.truncate(start);
-        pin_pairs.resize(
-            start,
-            ([STATIC_DUMMY_ENCODED; WIDE], [STATIC_DUMMY_ENCODED; WIDE]),
-        );
-        let chunk = if start * WIDE < self.cutoff {
-            start.max(1)
-        } else {
-            PIN_GRAIN / WIDE
-        };
-        for_each_dense_pair(
-            &mut pins.batches,
-            pin_pairs,
-            chunk,
-            TaskKind::SolverGang,
-            self.scheduler,
-            |_, pins, pairs| {
-                for (pin, pair) in pins.iter_mut().zip(pairs) {
-                    if pin.len < WIDE {
-                        pair.0[pin.len..].fill(STATIC_DUMMY_ENCODED);
-                        pair.1[pin.len..].fill(STATIC_DUMMY_ENCODED);
+        pins.count = scratch
+            .joint_colors
+            .iter()
+            .map(|color| color.pin_count)
+            .sum();
+        pairs.pins.rebuild(|pin_pairs| {
+            pin_pairs.resize(
+                start,
+                ([STATIC_DUMMY_ENCODED; WIDE], [STATIC_DUMMY_ENCODED; WIDE]),
+            );
+            let chunk = if pins.count < self.cutoff {
+                start.max(1)
+            } else {
+                PIN_GRAIN / WIDE
+            };
+            for_each_dense_pair(
+                &mut pins.batches,
+                pin_pairs,
+                chunk,
+                TaskKind::SolverGang,
+                self.scheduler,
+                |_, pins, pairs| {
+                    for (pin, pair) in pins.iter_mut().zip(pairs) {
+                        if pin.len < WIDE {
+                            pair.0[pin.len..].fill(STATIC_DUMMY_ENCODED);
+                            pair.1[pin.len..].fill(STATIC_DUMMY_ENCODED);
+                        }
+                        pin.h = self.h;
+                        pin.track = false;
+                        for i in 0..pin.len {
+                            let record = &joints[pin.index[i] as usize];
+                            let a = record.desc.body_a.index as usize;
+                            let b = record.desc.body_b.index as usize;
+                            pair.0[i] = encoded[a];
+                            pair.1[i] = encoded[b];
+                            pin.pack(
+                                i,
+                                record,
+                                &bodies[a],
+                                &bodies[b],
+                                super::prepare::impulse_scale(
+                                    self.h,
+                                    record.last_h,
+                                    self.warm_scale,
+                                ),
+                            );
+                        }
                     }
-                    pin.h = self.h;
-                    pin.track = false;
-                    for i in 0..pin.len {
-                        let record = &joints[pin.index[i] as usize];
-                        let a = record.desc.body_a.index as usize;
-                        let b = record.desc.body_b.index as usize;
-                        pair.0[i] = encoded[a];
-                        pair.1[i] = encoded[b];
-                        pin.pack(
-                            i,
-                            record,
-                            &bodies[a],
-                            &bodies[b],
-                            super::prepare::impulse_scale(self.h, record.last_h, self.warm_scale),
-                        );
-                    }
-                }
-            },
-        )?;
-        Ok(())
-    }
-
-    pub(super) fn verify_proofs<'a>(
-        graph: &ConstraintGraph,
-        pin_pairs: &'a [([u32; WIDE], [u32; WIDE])],
-        pairs: &'a [JointPairs; OVERFLOW_COLOR_INDEX],
-        scratch: &mut ScratchSolver2d,
-    ) -> Result<[Option<JointProof<'a>>; OVERFLOW_COLOR_INDEX], PhysicsError> {
-        let mut proofs = core::array::from_fn(|_| None);
+                },
+            )
+        })?;
+        // Pull-step ranges borrow the same proofs without rebuilding verifier stamps.
         let dynamic = scratch.awake_states.len();
         let readonly = scratch.readonly_states.len();
-        for (c, pair) in pairs.iter().enumerate() {
-            let count = graph.color(c).joints.len();
-            if count > 0 {
-                proofs[c] = Some(JointProof {
-                    pins: scratch.verifier.verify_into_batch_view(
-                        dynamic,
-                        readonly,
-                        &pin_pairs[scratch.joint_colors[c].pins.clone()],
-                    )?,
-                    scalar: scratch.verifier.verify_into_batch_view(
-                        dynamic,
-                        readonly,
-                        &pair.scalar,
-                    )?,
-                    count: count - pair.scalar.len(),
-                });
-            }
+        let mut ranges = scratch
+            .joint_colors
+            .each_ref()
+            .map(|color| (color.pins.start, color.pins.end, true));
+        pairs
+            .pins
+            .verify_stages(dynamic, readonly, &ranges, &mut scratch.verifier)?;
+        if !scratch.reuse_joint_graph || !pairs.scalar.is_valid_for(dynamic, readonly) {
+            pairs.scalar.rebuild(|indices| {
+                indices.clear();
+                for (range, color) in ranges.iter_mut().zip(&scratch.joint_colors) {
+                    let start = indices.len();
+                    indices.extend(color.scalar.iter().map(|j| ([j.encoded_a], [j.encoded_b])));
+                    *range = (start, indices.len(), true);
+                }
+                Ok(())
+            })?;
+            pairs
+                .scalar
+                .verify_stages(dynamic, readonly, &ranges, &mut scratch.verifier)?;
         }
-        Ok(proofs)
-    }
-
-    #[cfg(test)]
-    pub(super) fn prepare<'a>(
-        self,
-        graph: &ConstraintGraph,
-        pin_pairs: &'a mut Vec<([u32; WIDE], [u32; WIDE])>,
-        pairs: &'a mut [JointPairs; OVERFLOW_COLOR_INDEX],
-        scratch: &mut ScratchSolver2d,
-        bodies: &[BodyData2d],
-        joints: &[JointRecord2d],
-    ) -> Result<[Option<JointProof<'a>>; OVERFLOW_COLOR_INDEX], PhysicsError> {
-        self.prepare_data(graph, pin_pairs, pairs, scratch, bodies, joints)?;
-        Self::verify_proofs(graph, pin_pairs, pairs, scratch)
+        Ok(())
     }
 
     pub(super) fn run(
         self,
         scratch: &mut ScratchSolver2d,
         c: usize,
-        proof: &JointProof<'_>,
+        pairs: &JointPairs,
         pass: Pass,
     ) -> Result<(), PhysicsError> {
         let color = &mut scratch.joint_colors[c];
@@ -241,10 +221,13 @@ impl JointStage<'_> {
             run_verified_color_stage_with_grain(
                 &mut scratch.awake_states,
                 &scratch.readonly_states,
-                &proof.pins,
+                &pairs
+                    .pins
+                    .stage_proof(c)
+                    .ok_or(PhysicsError::InvalidHandle)?,
                 &mut scratch.pins.batches[color.pins.clone()],
-                proof.count,
-                &ColorScheduler(self.scheduler, proof.count),
+                color.pin_count,
+                &ColorScheduler(self.scheduler, color.pin_count),
                 self.cutoff,
                 PIN_GRAIN,
                 |slice| match pass {
@@ -280,7 +263,10 @@ impl JointStage<'_> {
             run_verified_color_stage(
                 &mut scratch.awake_states,
                 &scratch.readonly_states,
-                &proof.scalar,
+                &pairs
+                    .scalar
+                    .stage_proof(c)
+                    .ok_or(PhysicsError::InvalidHandle)?,
                 &mut color.scalar,
                 count,
                 self.scheduler,
@@ -294,38 +280,23 @@ impl JointStage<'_> {
         }
         Ok(())
     }
-    pub(super) fn overflow(self, scratch: &mut ScratchSolver2d, pass: Pass) {
-        let record_peak = pass.final_iteration(
-            &mut scratch.pins.overflow_iterations[0],
-            scratch.pins.extra_iterations,
-        );
-        for joint in &mut scratch.overflow_joints {
-            let mut a = read_scalar_state(
-                joint.encoded_a,
-                &scratch.awake_states,
-                &scratch.readonly_states,
-            );
-            let mut b = read_scalar_state(
-                joint.encoded_b,
-                &scratch.awake_states,
-                &scratch.readonly_states,
-            );
-            pass.apply(joint, &mut a, &mut b, self.h, record_peak);
-            write_scalar_state(joint.encoded_a, a, &mut scratch.awake_states);
-            write_scalar_state(joint.encoded_b, b, &mut scratch.awake_states);
-        }
-    }
-    pub(super) fn overflow_filtered(self, scratch: &mut ScratchSolver2d, pass: Pass, ground: bool) {
+    pub(super) fn overflow(
+        self,
+        scratch: &mut ScratchSolver2d,
+        pass: Pass,
+        ground: bool,
+        count: usize,
+    ) {
         let record_peak = pass.final_iteration(
             &mut scratch.pins.overflow_iterations[ground as usize],
             scratch.pins.extra_iterations,
         );
-        for joint in &mut scratch.overflow_joints {
-            let is_ground =
-                !is_dynamic_state(joint.encoded_a) || !is_dynamic_state(joint.encoded_b);
-            if is_ground != ground {
-                continue;
-            }
+        let start = if ground {
+            scratch.overflow_joints.len() - count
+        } else {
+            0
+        };
+        for joint in &mut scratch.overflow_joints[start..start + count] {
             let mut a = read_scalar_state(
                 joint.encoded_a,
                 &scratch.awake_states,
@@ -444,11 +415,12 @@ impl PinStorage {
         &self,
         joints: &mut [JointRecord2d],
         scheduler: &dyn TaskScheduler,
+        cutoff: usize,
     ) -> Result<(), PhysicsError> {
         if self.batches.is_empty() {
             return Ok(());
         }
-        if self.batches.len() * WIDE < 1024 || scheduler.worker_count() == 1 {
+        if self.count < cutoff || scheduler.worker_count() == 1 {
             for pin in &self.batches {
                 for i in 0..pin.len {
                     joints[pin.index[i] as usize].linear_impulse =
@@ -779,17 +751,9 @@ mod tests {
             };
             let mut wide = scratch.clone();
             let mut serial = scratch.clone();
-            let mut pin_pairs = Vec::new();
-            let mut pairs = Default::default();
-            let proofs = stage
-                .prepare(
-                    &graph,
-                    &mut pin_pairs,
-                    &mut pairs,
-                    &mut wide,
-                    &bodies,
-                    &records,
-                )
+            let mut pairs = JointPairs::default();
+            stage
+                .prepare_data(&graph, &mut pairs, &mut wide, &bodies, &records)
                 .unwrap();
             for (i, r) in records.iter().enumerate() {
                 let a = 2 * i;
@@ -805,10 +769,9 @@ mod tests {
                 ));
             }
             for pass in [Pass::Warm, Pass::Push, Pass::Relax] {
-                stage
-                    .run(&mut wide, 0, proofs[0].as_ref().unwrap(), pass)
-                    .unwrap();
-                stage.overflow(&mut serial, pass);
+                stage.run(&mut wide, 0, &pairs, pass).unwrap();
+                let count = serial.overflow_joints.len();
+                stage.overflow(&mut serial, pass, false, count);
                 assert!(
                     wide.awake_states
                         .iter()

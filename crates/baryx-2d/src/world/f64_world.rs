@@ -697,21 +697,21 @@ impl World2dF64 {
                 }
             }
         } else {
-            let rel_pad = 8.0 * f64::from(f32::EPSILON);
             for tree in [
                 &self.inner.static_bvh,
                 &self.inner.sleeping_bvh,
                 &self.inner.awake_bvh,
             ] {
                 let mut tree_limit = limit;
-                tree.committed().cast_ray_slab(
+                bvh::visit_hybrid_ray(
+                    tree.committed(),
                     local_origin,
                     dir,
                     limit,
-                    rel_pad,
                     filter.collision,
-                    |leaf, _, cur_limit| {
-                        let t = test(leaf.leaf_id, cur_limit)?;
+                    self.inner.config.simd_mode,
+                    |id, cur_limit| {
+                        let t = test(id, cur_limit)?;
                         if t < tree_limit {
                             tree_limit = t;
                         }

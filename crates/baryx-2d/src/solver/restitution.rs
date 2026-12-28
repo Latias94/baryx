@@ -154,14 +154,6 @@ pub(super) fn prepare_impact_wave(
             );
         }
     }
-    for c in &scratch.overflow_contacts {
-        arm(
-            c.contact_index,
-            c.restitution,
-            c.rel_vel[0],
-            c.compression[0],
-        );
-    }
     // A support, joint or manifold block can already have reacted to the
     // compression. Re-solving only half of that system would double its work.
     // Keep those islands on the accumulated Poisson solve.
@@ -201,10 +193,6 @@ pub(super) fn prepare_impact_wave(
                 0.
             };
         }
-    }
-    for c in &mut scratch.overflow_contacts {
-        c.replay =
-            replay(c.contact_index) && (c.compression[0] > 0. || c.separation[0] <= CONTACT_EPS);
     }
     roots.contains(&true)
 }

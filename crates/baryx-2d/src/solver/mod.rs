@@ -4,11 +4,11 @@
 use alloc::vec::Vec;
 
 use baryx_core::disjoint::{
-    DYNAMIC_COLOR_COUNT, DisjointColorSlice, DisjointVerifier, GRAPH_COLOR_COUNT,
-    OVERFLOW_COLOR_INDEX, STATIC_DUMMY_ENCODED, decode_state_index, is_dynamic_state,
+    DisjointColorSlice, DisjointVerifier, GRAPH_COLOR_COUNT, OVERFLOW_COLOR_INDEX,
+    STATIC_DUMMY_ENCODED, VerifiedColorTable, decode_state_index, is_dynamic_state,
     run_verified_color_stage,
 };
-use baryx_core::graph::ConstraintGraph;
+use baryx_core::graph::{ColorStage, ConstraintGraph};
 use baryx_core::scheduler::TaskScheduler;
 use baryx_core::solver_sets::{Softness, SolverConfig};
 use baryx_foundation::error::PhysicsError;
@@ -39,7 +39,6 @@ fn shape_skin_radius(shape: &Shape2d) -> f32 {
 mod contact;
 mod integrate;
 mod joints;
-mod overflow;
 mod prepare;
 mod restitution;
 mod step;
@@ -52,6 +51,8 @@ pub(crate) use step::{finish_2d_step, solve_2d_substep_range};
 
 use joints::{JointColor, JointPairs, JointStage, Pass};
 const WIDE: usize = 8;
+// Each serial spill occupies a separate physical stage.
+const STAGES: usize = GRAPH_COLOR_COUNT + 1;
 
 // The configured cutoff decides whether to dispatch a color. Above it,
 // avoid waking a full gang for a handful of 32-constraint claims. Keep
@@ -239,48 +240,11 @@ impl NormalBlock {
     }
 }
 
-/// Scalar overflow contact constraint (color `31`, exact same non-FMA equations).
-#[derive(Copy, Clone, Debug)]
-pub(crate) struct OverflowContact2d {
-    block: NormalBlock,
-    pub contact_index: u32,
-    pub encoded_a: u32,
-    pub encoded_b: u32,
-    pub normal: Vec2,
-    pub inv_mass_a: Vec2,
-    pub inv_i_a: f32,
-    pub inv_mass_b: Vec2,
-    pub inv_i_b: f32,
-    pub friction: f32,
-    pub restitution: f32,
-    replay: bool,
-    pub rolling_resistance: f32,
-    pub rolling_mass: f32,
-    pub rolling_impulse: f32,
-    pub tangent_speed: f32,
-    pub softness: Softness,
-    pub point_count: u8,
-    pub r_a: [Vec2; 2],
-    pub r_b: [Vec2; 2],
-    pub sep_r_a: [Vec2; 2],
-    pub sep_r_b: [Vec2; 2],
-    pub base_sep: [f32; 2],
-    separation: [f32; 2],
-    compression: [f32; 2],
-    pub normal_mass: [f32; 2],
-    pub tangent_mass: [f32; 2],
-    pub normal_impulse: [f32; 2],
-    pub tangent_impulse: [f32; 2],
-    pub total_normal_impulse: [f32; 2],
-    pub restitution_impulse: [f32; 2],
-    pub rel_vel: [f32; 2],
-}
-
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ColorPairs {
-    contacts: [Vec<([u32; WIDE], [u32; WIDE])>; OVERFLOW_COLOR_INDEX],
-    pin_pairs: Vec<([u32; WIDE], [u32; WIDE])>,
-    joints: [JointPairs; OVERFLOW_COLOR_INDEX],
+    contacts: VerifiedColorTable<WIDE>,
+    ranges: Vec<(usize, usize, bool)>,
+    joints: JointPairs,
 }
 
 /// Maximum deterministic linear speed for dynamic 2D bodies (Box2D v3 `B2_MAX_LINEAR_SPEED`).
@@ -306,8 +270,7 @@ pub(crate) struct ScratchSolver2d {
     pub body_to_encoded: Vec<u32>,
     pub need_sweep: bool,
     pub reuse_joint_graph: bool,
-    pub batches_by_color: [Vec<SimdContactBatch2d>; GRAPH_COLOR_COUNT - 1],
-    pub overflow_contacts: Vec<OverflowContact2d>,
+    pub batches_by_color: [Vec<SimdContactBatch2d>; STAGES],
     pins: joints::PinStorage,
     joint_colors: [JointColor; OVERFLOW_COLOR_INDEX],
     overflow_joints: Vec<PreparedJoint2d>,
@@ -329,7 +292,6 @@ impl Default for ScratchSolver2d {
             need_sweep: false,
             reuse_joint_graph: false,
             batches_by_color: core::array::from_fn(|_| Vec::new()),
-            overflow_contacts: Vec::new(),
             pins: Default::default(),
             joint_colors: Default::default(),
             overflow_joints: Vec::new(),

@@ -1262,14 +1262,17 @@ impl World2d {
         Some(self.bodies[self.body_index(id).ok()?].gravity_scale)
     }
     fn pair_contact(&self, a: ShapeId, b: ShapeId) -> Option<&ContactRecord2d> {
-        self.contacts
-            .iter()
-            .chain(&self.sleeping_contacts)
-            .find(|c| {
-                !c.retired
+        let key = ContactKey2d::new(a.index, b.index);
+        [&self.contacts, &self.sleeping_contacts]
+            .into_iter()
+            .find_map(|stream| {
+                let i = stream.binary_search_by_key(&key, |c| c.key).ok()?;
+                let c = &stream[i];
+                (!c.retired
                     && !c.is_sensor
                     && c.has_manifold
-                    && ((c.shape_a == a && c.shape_b == b) || (c.shape_a == b && c.shape_b == a))
+                    && ((c.shape_a == a && c.shape_b == b) || (c.shape_a == b && c.shape_b == a)))
+                    .then_some(c)
             })
     }
     /// Number of cached physical manifolds for this exact pair (zero or one).

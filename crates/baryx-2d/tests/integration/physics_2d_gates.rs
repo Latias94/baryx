@@ -793,47 +793,96 @@ fn joints_prismatic_motor_pi_crossing_and_limit_release() {
     }
 }
 
-#[test]
-fn overflow_color_31_and_1_to_16_workers_are_bit_exact() {
-    let build_hub = |mode: SimdMode| -> World2d {
-        let mut world = World2d::try_with_config(
-            Vec2::ZERO,
-            SolverConfig {
-                simd_mode: mode,
-                min_parallel_color_constraints: 1,
-                ..SolverConfig::default()
-            },
+fn build_overflow_hub(mode: SimdMode) -> (World2d, baryx_2d::foundation::id::BodyId) {
+    let mut world = World2d::try_with_config(
+        Vec2::ZERO,
+        SolverConfig {
+            simd_mode: mode,
+            min_parallel_color_constraints: 1,
+            ..SolverConfig::default()
+        },
+    )
+    .unwrap();
+    let hub = world
+        .create_body(BodyDesc2d::dynamic_at(Vec2::ZERO))
+        .unwrap();
+    world
+        .attach_shape(
+            hub,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(2.0).unwrap())),
         )
         .unwrap();
-        let hub = world
-            .create_body(BodyDesc2d::dynamic_at(Vec2::ZERO))
+    // 30 spokes overlapping the hub force > 24 dynamic-dynamic contacts -> overflow color 31!
+    for i in 0..30usize {
+        let angle = (i as f32) * (core::f32::consts::TAU / 30.0);
+        let rot = Rot2::from_radians(angle);
+        let dir = Vec2::new(rot.cos, rot.sin);
+        let mut desc = BodyDesc2d::dynamic_at(dir * 2.25);
+        desc.linear_velocity = -dir * 1.5;
+        let spoke = world.create_body(desc).unwrap();
+        world
+            .attach_shape(
+                spoke,
+                ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.3).unwrap())),
+            )
+            .unwrap();
+    }
+    // Saturate the ground partition of the same hub as well.
+    for i in 0..9 {
+        let rot = Rot2::from_radians(i as f32 * 0.65);
+        let floor = world
+            .create_body(BodyDesc2d::static_at(Vec2::new(rot.cos, rot.sin) * 2.075))
             .unwrap();
         world
             .attach_shape(
-                hub,
-                ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(2.0).unwrap())),
+                floor,
+                ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.1).unwrap())),
             )
             .unwrap();
-        // 30 spokes overlapping the hub force > 24 dynamic-dynamic contacts -> overflow color 31!
-        for i in 0..30usize {
-            let angle = (i as f32) * (core::f32::consts::TAU / 30.0);
-            let rot = Rot2::from_radians(angle);
-            let dir = Vec2::new(rot.cos, rot.sin);
-            let mut desc = BodyDesc2d::dynamic_at(dir * 2.25);
-            desc.linear_velocity = -dir * 1.5;
-            let spoke = world.create_body(desc).unwrap();
-            world
-                .attach_shape(
-                    spoke,
-                    ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.3).unwrap())),
-                )
-                .unwrap();
-        }
-        world
-    };
+    }
+    (world, hub)
+}
 
+#[test]
+fn inactive_custom_row_keeps_dynamic_and_ground_spills_in_order() {
+    use baryx_2d::{
+        UserConstraint, UserConstraint2d,
+        foundation::{error::PhysicsError, hash::CanonicalHasher, id::BodyId},
+    };
+    #[derive(Clone)]
+    struct Passive([BodyId; 1]);
+    impl UserConstraint for Passive {
+        fn bodies(&self) -> &[BodyId] {
+            &self.0
+        }
+    }
+    impl UserConstraint2d for Passive {
+        fn jacobian(&self, _: usize, _: BodyId) -> (Vec2, f32) {
+            (Vec2::X, 0.)
+        }
+        fn encode_deterministic(&self, _: &mut CanonicalHasher) -> Result<(), PhysicsError> {
+            Ok(())
+        }
+    }
+    let (mut plain, hub) = build_overflow_hub(SimdMode::Wide4);
+    let mut custom = plain.clone();
+    custom.add_custom_constraint(Passive([hub])).unwrap();
+    for _ in 0..4 {
+        for w in [&mut plain, &mut custom] {
+            w.step_with_scheduler(1. / 60., &InlineScheduler).unwrap();
+        }
+        let bits = |w: &World2d| {
+            let (v, omega) = w.body_velocity(hub).unwrap();
+            [v.x.to_bits(), v.y.to_bits(), omega.to_bits()]
+        };
+        assert_eq!(bits(&plain), bits(&custom));
+    }
+}
+
+#[test]
+fn overflow_color_31_and_1_to_16_workers_are_bit_exact() {
     let run = |mode: SimdMode, sched: &dyn TaskScheduler| -> [u8; 32] {
-        let mut w = build_hub(mode);
+        let (mut w, _) = build_overflow_hub(mode);
         for _ in 0..30 {
             w.step_with_scheduler(1.0 / 60.0, sched).unwrap();
         }
@@ -845,11 +894,20 @@ fn overflow_color_31_and_1_to_16_workers_are_bit_exact() {
     assert_eq!(ref_scalar, run(SimdMode::Auto, &InlineScheduler));
     #[cfg(feature = "std")]
     for threads in 1..=16 {
-        assert_eq!(
-            ref_scalar,
-            run(SimdMode::Auto, &ResidentThreadPool::new(threads)),
-            "resident overflow hub diverged at {threads} workers"
-        );
+        let pool = ResidentThreadPool::new(threads);
+        for mode in [
+            SimdMode::Scalar4,
+            SimdMode::Wide4,
+            SimdMode::Auto,
+            #[cfg(target_arch = "x86_64")]
+            SimdMode::Avx2,
+        ] {
+            assert_eq!(
+                ref_scalar,
+                run(mode, &pool),
+                "{mode:?} overflow hub diverged at {threads} workers"
+            );
+        }
         assert_eq!(
             ref_scalar,
             run(SimdMode::Auto, &ScopedThreadScheduler::new(threads)),
@@ -1088,7 +1146,7 @@ fn steady_state_reuses_event_buffers_and_queries_after_rollback() {
 }
 
 #[test]
-fn small_pyramid_never_dispatches_worker_tasks() {
+fn pyramid_dispatch_respects_configured_cutoff() {
     struct NoDispatch;
     impl TaskScheduler for NoDispatch {
         fn worker_count(&self) -> usize {
@@ -1119,6 +1177,32 @@ fn small_pyramid_never_dispatches_worker_tasks() {
         ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(32., 0.5)).unwrap())),
     )
     .unwrap();
+    // One rear traversal must not serialize the unrelated stack or lose its latch.
+    let platform = w
+        .create_body(BodyDesc2d::static_at(Vec2::new(50., 0.)))
+        .unwrap();
+    let surface = w
+        .attach_shape(
+            platform,
+            ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(2., 0.1)).unwrap())),
+        )
+        .unwrap();
+    w.set_one_way_surface(
+        surface,
+        Some(baryx_2d::OneWaySurface2d {
+            normal: Vec2::Y,
+            tolerance: 0.,
+        }),
+    )
+    .unwrap();
+    let mut visitor = BodyDesc2d::dynamic_at(Vec2::new(50., -0.25));
+    visitor.linear_velocity = Vec2::Y * 4.;
+    let moving = w.create_body(visitor).unwrap();
+    w.attach_shape(
+        moving,
+        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.25).unwrap())),
+    )
+    .unwrap();
     for row in 0..32 {
         for col in 0..32 - row {
             let p = Vec2::new(
@@ -1133,8 +1217,54 @@ fn small_pyramid_never_dispatches_worker_tasks() {
             .unwrap();
         }
     }
+    let mut serial = w.clone();
+    serial
+        .set_config(SolverConfig {
+            min_parallel_color_constraints: usize::MAX,
+            ..*w.config()
+        })
+        .unwrap();
     for _ in 0..12 {
-        w.step_with_scheduler(1. / 60., &NoDispatch).unwrap();
+        serial.step_with_scheduler(1. / 60., &NoDispatch).unwrap();
+    }
+    #[cfg(feature = "std")]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Counted(ResidentThreadPool, AtomicBool, AtomicBool);
+        impl TaskScheduler for Counted {
+            fn worker_count(&self) -> usize {
+                self.0.worker_count()
+            }
+            fn scope_workers(
+                &self,
+                kind: baryx_2d::core::scheduler::TaskKind,
+                count: usize,
+                f: &(dyn Fn(usize) + Send + Sync),
+            ) {
+                if kind == baryx_2d::core::scheduler::TaskKind::SolverGang {
+                    self.1.store(true, Ordering::Relaxed);
+                }
+                if kind == baryx_2d::core::scheduler::TaskKind::FinalizeBodies {
+                    self.2.store(true, Ordering::Relaxed);
+                }
+                self.0.scope_workers(kind, count, f);
+            }
+        }
+        let pool = Counted(
+            ResidentThreadPool::new(4),
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+        );
+        for _ in 0..12 {
+            w.step_with_scheduler(1. / 60., &pool).unwrap();
+        }
+        assert!(pool.1.load(Ordering::Relaxed));
+        assert!(pool.2.load(Ordering::Relaxed));
+        serial.set_config(*w.config()).unwrap();
+        assert_eq!(
+            serial.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            w.canonical_digest(DigestMode::ExactInternal).unwrap()
+        );
     }
 }
 

@@ -24,7 +24,14 @@ impl World2d {
             sleep_vel <= lin_thresh && abs_f32(b.ang_vel) <= ang_thresh
         };
 
+        let start = self.profile.clock.map(|clock| (clock, clock()));
         self.resolve_sweeps(dt, filter, hooks)?;
+        if let Some((clock, t)) = start {
+            self.profile.ccd_nanos = self
+                .profile
+                .ccd_nanos
+                .saturating_add(clock().saturating_sub(t));
+        }
         if let Some(world) = &mut positions {
             world.previous.resize(world.positions.len(), DVec2::ZERO);
             for &i in self.active.iter().chain(&self.changed_statics) {
