@@ -694,6 +694,16 @@ fn parked_post_step_impulse_refreshes_suspension_and_wakes_ferry() {
     for id in [deck, c.chassis()] {
         assert_eq!(w.is_body_awake(id), Some(false));
     }
+    // Parked frames now refresh every tick. Move the chassis so a stale witness
+    // would be observable even when both bodies settled at an identical pose.
+    let pose = w.body_transform(c.chassis()).unwrap();
+    let shift = 0.25;
+    w.set_body_transform(c.chassis(), pose.p + Vec3::X * shift, pose.q)
+        .unwrap();
+    for id in [deck, c.chassis()] {
+        w.set_body_sleeping(id, true).unwrap();
+        assert_eq!(w.is_body_awake(id), Some(false));
+    }
     c.step_with_stage_hooks(&mut w, DT, Default::default(), &mut Kick)
         .unwrap();
     assert!(velocity(&w, &c).x > 0.99);
@@ -702,7 +712,7 @@ fn parked_post_step_impulse_refreshes_suspension_and_wakes_ferry() {
     }
     let fresh = c.wheel_state(&w, 0).unwrap();
     assert_eq!(fresh.contact_body, Some(deck));
-    assert_ne!(fresh.contact_point, old.contact_point);
+    near(fresh.contact_point.x, old.contact_point.x + shift, 1e-5);
 }
 
 #[test]

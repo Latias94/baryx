@@ -413,6 +413,8 @@ fn parse_state_2d_array<'a, P: Position<Vec2>>(
         }
         *slot = contact;
     }
+    let support_history =
+        SupportHistory::read(&mut input, flags, support, &active_buf[..active_count])?;
     if let Some(contact) = support {
         if ground == GroundState::OnSteepGround {
             check(cfg.steep(contact.surface_normal))?;
@@ -426,6 +428,7 @@ fn parse_state_2d_array<'a, P: Position<Vec2>>(
         velocity,
         ground,
         support,
+        support_history,
         profile,
         departed,
         params,

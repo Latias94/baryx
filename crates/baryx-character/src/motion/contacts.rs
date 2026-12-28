@@ -5,7 +5,7 @@ use super::{
 };
 use crate::state::{
     ActiveContacts, CharacterContact, CharacterContactListener, GroundState, Position, Result,
-    Runtime, Tuning, Vector, cmp_active_priority, finite,
+    Runtime, SupportHistory, Tuning, Vector, cmp_active_priority, finite,
 };
 use alloc::vec::Vec;
 use baryx_core::solver_sets::BodyType;
@@ -536,8 +536,13 @@ pub(super) fn gather_contacts<V: Vector, P: Position<V>, S: Scene<V, P>>(
 
 pub(crate) fn refresh_velocity<V: Vector, P: Position<V>>(
     state: &mut Runtime<V, P>,
+    active: &mut ActiveContacts<V, P>,
     velocity_at: impl FnOnce(CharacterContact<V, P>) -> Result<Option<V>>,
 ) -> Result {
+    // A world query cannot refresh a peer. Its cached support may be an average.
+    if state.support.is_none_or(|contact| contact.peer.is_some()) {
+        return Ok(());
+    }
     let mut next = *state;
     if let Some(contact) = &mut next.support {
         if let Some(velocity) = velocity_at(*contact)? {
@@ -549,6 +554,18 @@ pub(crate) fn refresh_velocity<V: Vector, P: Position<V>>(
         }
     }
     finite((next.velocity + next.carry()).finite())?;
+    if let Some(primary) = next.support {
+        if let Some(sample) = active
+            .entries
+            .iter_mut()
+            .find(|c| c.identity_key() == primary.identity_key())
+        {
+            sample.velocity = primary.velocity;
+        }
+        if let SupportHistory::Complete { refreshed, .. } = &mut next.support_history {
+            *refreshed = true;
+        }
+    }
     *state = next;
     Ok(())
 }

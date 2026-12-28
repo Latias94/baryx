@@ -376,6 +376,85 @@ fn anti_roll_transfers_load_between_extended_suspensions_and_respects_the_floor(
 }
 
 #[test]
+fn sleeping_prepare_after_horizontal_teleport_round_trips_fresh_wheel_geometry() {
+    let mut w = zero_gravity();
+    let floor = floor(&mut w);
+    let chassis = box_body(
+        &mut w,
+        BodyDesc3d::dynamic_at(Vec3::Y * REST_HEIGHT),
+        Vec3::splat(0.125),
+        TEST_MASS,
+    );
+    let mut car = VehicleController3d::register(
+        &mut w,
+        1,
+        chassis,
+        VehicleDesc3d::new(vec![WheelDesc3d::new(Vec3::ZERO)]),
+    )
+    .unwrap();
+    car.prepare_step(&mut w, DT, Default::default()).unwrap();
+    w.step(DT).unwrap();
+    let old = car.wheel_state(&w, 0).unwrap();
+    assert_eq!(old.contact_body, Some(floor));
+    let pose = w.body_transform(chassis).unwrap();
+    let shift = Vec3::X * 3.;
+    w.set_body_transform(chassis, pose.p + shift, pose.q)
+        .unwrap();
+    w.set_body_sleeping(chassis, true).unwrap();
+    car.prepare_step(&mut w, DT, Default::default()).unwrap();
+    assert_eq!(w.is_body_awake(chassis), Some(false));
+    let mut registry = CustomConstraintRegistry3d::new();
+    car.register_codec(&mut registry).unwrap();
+    let mut bytes = Vec::new();
+    w.encode_binary_state_with_registry(&mut bytes, &registry)
+        .unwrap();
+    let mut peer = World3d::new();
+    peer.decode_binary_state_with_registry(&bytes, &registry)
+        .unwrap();
+    let id = peer.constraint_handle(car.constraint_id().raw()).unwrap();
+    let rebound = VehicleController3d::rebind(&peer, id, Default::default()).unwrap();
+    rebound.restore_prepared_supports(&mut peer).unwrap();
+    assert_eq!(peer.is_body_awake(chassis), Some(false));
+    let wheel = rebound.wheel_state(&peer, 0).unwrap();
+    assert_eq!(wheel.contact_body, Some(floor));
+    assert_eq!(wheel.contact_point, old.contact_point + shift);
+    let mut encoded = Vec::new();
+    peer.encode_binary_state_with_registry(&mut encoded, &registry)
+        .unwrap();
+    assert_eq!(encoded, bytes);
+}
+
+#[test]
+fn unloaded_wheel_rebinds_when_another_wheel_wakes_the_same_deck() {
+    let mut w = zero_gravity();
+    let deck = box_body(
+        &mut w,
+        BodyDesc3d::dynamic_at(-Vec3::Y * 0.125),
+        Vec3::new(2., 0.125, 2.),
+        TEST_MASS,
+    );
+    w.set_body_sleeping(deck, true).unwrap();
+    let chassis = box_body(
+        &mut w,
+        BodyDesc3d::dynamic_at(Vec3::Y * REST_HEIGHT),
+        Vec3::splat(0.125),
+        TEST_MASS,
+    );
+    let wheels = vec![
+        WheelDesc3d::new(-Vec3::X),
+        WheelDesc3d::new(Vec3::X - Vec3::Y * 0.1),
+    ];
+    let mut car =
+        VehicleController3d::register(&mut w, 1, chassis, VehicleDesc3d::new(wheels)).unwrap();
+    car.prepare_step(&mut w, DT, Default::default()).unwrap();
+    assert_eq!(car.wheel_state(&w, 0).unwrap().contact_body, Some(deck));
+    assert_eq!(car.wheel_state(&w, 0).unwrap().suspension_force, 0.);
+    assert!(car.wheel_state(&w, 1).unwrap().suspension_force > 0.);
+    assert_eq!(w.is_body_awake(deck), Some(true));
+    car.restore_prepared_supports(&mut w).unwrap();
+}
+
+#[test]
 fn zero_load_vehicle_never_wakes_a_sleeping_dynamic_platform() {
     let mut w = zero_gravity();
     let ground = box_body(
@@ -392,6 +471,12 @@ fn zero_load_vehicle_never_wakes_a_sleeping_dynamic_platform() {
     let mut vehicle = single_wheel(&mut w, body, WheelDesc3d::new(Vec3::ZERO));
     w.reserve_rollback_capacity(8, 8, 16, 0).unwrap();
 
+    vehicle
+        .prepare_step(&mut w, DT, Default::default())
+        .unwrap();
+    vehicle.restore_prepared_supports(&mut w).unwrap();
+    assert_eq!(w.is_body_awake(ground), Some(false));
+    w.step(DT).unwrap();
     for _ in 0..5 {
         vehicle.step(&mut w, DT, VehicleInput::default()).unwrap();
         let wheel = vehicle.wheel_state(&w, 0).unwrap();

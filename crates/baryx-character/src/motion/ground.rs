@@ -5,7 +5,8 @@ use super::{
 };
 use crate::state::{
     ActiveContacts, CharacterContact, CharacterContactListener, GroundState, MAX_ACTIVE_CONTACTS,
-    Position, Result, Runtime, Surface, Tuning, Vector, cmp_active_priority, finite,
+    Position, Result, Runtime, SupportHistory, Surface, Tuning, Vector, cmp_active_priority,
+    finite,
 };
 use baryx_core::solver_sets::BodyType;
 use baryx_foundation::math::{max_f32, min_f32};
@@ -38,65 +39,89 @@ fn in_supporting_volume<V: Vector, P: Position<V>, R: Rotation<V>>(
     shape_local_p.dot(local_up) <= shape_mid_up + cfg.tolerance
 }
 
-/// Rebuild carry from the individual witnesses before dropping a secondary peer.
-pub(crate) fn remove_peer_carry<V: Vector, P: Position<V>, R: Rotation<V>>(
+/// Remove a peer from both the collision history and the final support solve.
+pub(crate) fn exclude_peer<V: Vector, P: Position<V>, R: Rotation<V>>(
     cfg: Tuning<V>,
     state: &mut Runtime<V, P>,
-    active: &[CharacterContact<V, P>],
+    active: &mut ActiveContacts<V, P>,
     peer: u64,
     rotation: R,
     shape_mid: f32,
+    scratch: &mut Scratch<V, P>,
 ) {
-    let Some(support) = &mut state.support else {
-        return;
-    };
-    let primary = active
-        .iter()
-        .find(|c| c.identity_key() == support.identity_key());
-    // A promoted groove averages upward contacts, including steep faces.
-    let groove = primary.is_some_and(|c| cfg.steep(c.surface_normal));
-    let contributes = |c: &CharacterContact<V, P>| {
-        c.had_collision
-            && !c.is_sensor
-            && c.can_push_character
-            && cfg.in_support_band(c.separation)
-            && c.surface_normal.dot(cfg.up) >= GROUND_AVG_MIN_COS
-            && c.normal.dot(cfg.up) > 1e-3
-            && (groove || !cfg.steep(c.surface_normal))
-            && in_supporting_volume(cfg, state.position, rotation, shape_mid, c.position)
-    };
-    if !active
-        .iter()
-        .any(|c| c.peer == Some(peer) && contributes(c))
+    if state.support.is_some_and(|c| c.peer == Some(peer))
+        || matches!(state.support_history, SupportHistory::Incomplete)
     {
-        return;
+        state.detach();
     }
-
-    // Active contacts are canonicalized by identity. Restore the gather order for
-    // bit-identical sums without mutating the rollback cache or allocating.
-    let mut remaining = [&*support; MAX_ACTIVE_CONTACTS];
+    let SupportHistory::Complete {
+        mut samples,
+        mut refreshed,
+    } = state.support_history
+    else {
+        active.entries.retain(|c| c.peer != Some(peer));
+        return;
+    };
+    let Some(primary) = state.support else {
+        return;
+    };
+    let mut remaining = [(primary, 0); MAX_ACTIVE_CONTACTS];
     let mut count = 0;
-    for c in active {
-        if c.peer != Some(peer) && contributes(c) {
-            remaining[count] = c;
+    let mut retained = 0;
+    let mut codes = 0;
+    let mut removed = false;
+    let mut secondary_peer = false;
+    active.entries.retain(|c| {
+        let code = samples & 3;
+        samples >>= 2;
+        if c.peer == Some(peer) {
+            removed |= code != 0;
+            return false;
+        }
+        codes |= code << (2 * retained);
+        retained += 1;
+        if code != 0 {
+            remaining[count] = (*c, (code - 1) as u8);
             count += 1;
+            secondary_peer |= c.peer.is_some() && c.peer != primary.peer;
+        }
+        true
+    });
+    if removed {
+        // Restore the gather order before summing or solving the groove constraints.
+        let contacts = &mut remaining[..count];
+        contacts.sort_unstable_by(|a, b| cmp_active_priority(&a.0, &b.0));
+        state.detach();
+        solve_ground(
+            cfg,
+            state,
+            rotation,
+            shape_mid,
+            &mut scratch.vgroove_constraints,
+            contacts.iter().copied(),
+        );
+        let Some(support) = &mut state.support else {
+            return;
+        };
+        refreshed &= support.identity_key() == primary.identity_key();
+        if refreshed {
+            support.velocity = primary.velocity;
+        }
+        secondary_peer = contacts
+            .iter()
+            .any(|(c, _)| c.peer.is_some() && c.peer != support.peer);
+        if !(state.velocity + support.velocity).finite() {
+            state.detach();
+            return;
         }
     }
-    let velocity = if count > 1 {
-        let contacts = &mut remaining[..count];
-        contacts.sort_unstable_by(|a, b| cmp_active_priority(a, b));
-        let sum = contacts
-            .iter()
-            .fold(V::ZERO, |sum, c| (sum + c.velocity).clean());
-        (sum * (1.0 / count as f32)).clean()
+    state.support_history = if secondary_peer {
+        SupportHistory::Complete {
+            samples: codes,
+            refreshed,
+        }
     } else {
-        // The bounded cache can evict the primary. Never reuse its old average.
-        primary.map_or(V::ZERO, |c| c.velocity)
-    };
-    support.velocity = if (state.velocity + velocity).finite() {
-        velocity
-    } else {
-        V::ZERO
+        SupportHistory::Independent
     };
 }
 
@@ -125,24 +150,12 @@ pub(super) fn classify_ground<V: Vector, P: Position<V>, S: Scene<V, P>>(
     let rotation = scene.rotation();
     let shape_mid = scene.shape_mid_up(cfg.up);
 
-    let mut touching = false;
-    let mut best_walkable: Option<CharacterContact<V, P>> = None;
-    let mut best_steep: Option<CharacterContact<V, P>> = None;
-    let mut walkable_normal_sum = V::ZERO;
-    let mut walkable_vel_sum = V::ZERO;
-    let mut walkable_count: u32 = 0;
-    let mut upward_normal_sum = V::ZERO;
-    let mut upward_vel_sum = V::ZERO;
-    let mut upward_count: u32 = 0;
-
-    scratch.vgroove_constraints.clear();
-    let mut touching_vel_sum = V::ZERO;
-    let mut touching_vel_count: u32 = 0;
-
+    let departed = state.departed;
+    let mut has_peer = false;
     // Scan all evaluated non-ignored contacts (`scratch.hits`) rather than the `max_hits`-capped
     // solver buffer so dense overlapping walls can never blind ground detection to the floor.
-    for i in 0..scratch.hits.len() {
-        let hit = ledge_normal(cfg, scratch.hits[i], advanced_prev);
+    scratch.hits.retain_mut(|raw| {
+        let hit = ledge_normal(cfg, *raw, advanced_prev);
         let mut contact = hit.contact;
         if let Some(carry) =
             carrier.filter(|c| contact.peer.is_none() && contact.body == c.surface.body)
@@ -150,17 +163,16 @@ pub(super) fn classify_ground<V: Vector, P: Position<V>, S: Scene<V, P>>(
             contact.velocity = carry.total_velocity;
         }
         if !hit.confirmed() || contact.is_sensor || !contact.can_push_character {
-            continue;
+            return false;
         }
         if !cfg.in_support_band(contact.separation) {
-            continue;
+            return false;
         }
         let rel_vel = world_vel - contact.velocity;
-        let is_departed = state
-            .departed
-            .is_some_and(|s| contact.peer.is_none() && s.body == contact.body);
+        let is_departed =
+            departed.is_some_and(|s| contact.peer.is_none() && s.body == contact.body);
         if is_departed && rel_vel.dot(cfg.up) > DEPART_DEADBAND {
-            continue;
+            return false;
         }
         // Per-contact live separating check with 1e-4 deadband (P0-9):
         // - If we were already OnGround pre-slide with non-jumping relative velocity, a sudden
@@ -179,14 +191,106 @@ pub(super) fn classify_ground<V: Vector, P: Position<V>, S: Scene<V, P>>(
         active.record(contact);
 
         if separating {
-            continue;
+            return false;
         }
+        raw.contact = contact;
+        has_peer |= contact.peer.is_some();
+        true
+    });
+    let contacts = scratch
+        .hits
+        .iter()
+        .map(|hit| (hit.contact, contact_priority(scene, hit.contact)));
+    let walkable = solve_ground(
+        cfg,
+        state,
+        rotation,
+        shape_mid,
+        &mut scratch.vgroove_constraints,
+        contacts,
+    );
+    if !has_peer || scratch.hits.len() < 2 {
+        return;
+    }
+    let Some(primary) = state.support else {
+        return;
+    };
+    // A walkable floor only averages walkable witnesses. A groove can depend
+    // on any blocking plane, including vertical walls outside the foot volume.
+    if walkable {
+        scratch.hits.retain(|hit| {
+            let c = hit.contact;
+            c.identity_key() == primary.identity_key()
+                || (c.surface_normal.dot(cfg.up) >= GROUND_AVG_MIN_COS
+                    && c.normal.dot(cfg.up) > 1e-3
+                    && !cfg.steep(c.surface_normal)
+                    && in_supporting_volume(cfg, state.position, rotation, shape_mid, c.position))
+        });
+    }
+    if !scratch
+        .hits
+        .iter()
+        .any(|h| h.contact.peer.is_some() && h.contact.peer != primary.peer)
+    {
+        return;
+    }
+    // A sweep can already have recorded a deeper contact under the same key.
+    // Retain the actual final samples and detect eviction or duplicate identities.
+    state.support_history = SupportHistory::Incomplete;
+    if scratch.hits.len() > MAX_ACTIVE_CONTACTS {
+        return;
+    }
+    active.canonicalize();
+    let mut samples = 0;
+    for hit in &scratch.hits {
+        let contact = hit.contact;
+        let priority = contact_priority(scene, contact);
+        let Ok(index) = active
+            .entries
+            .binary_search_by_key(&contact.identity_key(), CharacterContact::identity_key)
+        else {
+            return;
+        };
+        let shift = 2 * index;
+        if (samples >> shift) & 3 != 0 {
+            return;
+        }
+        samples |= u64::from(priority + 1) << shift;
+        active.entries[index] = contact;
+    }
+    state.support_history = SupportHistory::Complete {
+        samples,
+        refreshed: false,
+    };
+}
+
+/// Returns whether a walkable witness won without the groove probe.
+fn solve_ground<V: Vector, P: Position<V>, R: Rotation<V>>(
+    cfg: Tuning<V>,
+    state: &mut Runtime<V, P>,
+    rotation: R,
+    shape_mid: f32,
+    constraints: &mut super::Constraints<V>,
+    contacts: impl Iterator<Item = (CharacterContact<V, P>, u8)>,
+) -> bool {
+    let mut touching = false;
+    let mut best_walkable: Option<CharacterContact<V, P>> = None;
+    let mut best_steep: Option<CharacterContact<V, P>> = None;
+    let mut walkable_normal_sum = V::ZERO;
+    let mut walkable_vel_sum = V::ZERO;
+    let mut walkable_count: u32 = 0;
+    let mut upward_normal_sum = V::ZERO;
+    let mut upward_vel_sum = V::ZERO;
+    let mut upward_count: u32 = 0;
+
+    constraints.clear();
+    let mut touching_vel_sum = V::ZERO;
+    let mut touching_vel_count: u32 = 0;
+
+    for (contact, priority) in contacts {
         touching = true;
-        let prio = contact_priority(scene, contact);
-        let n = hit.normal();
-        scratch
-            .vgroove_constraints
-            .add(n, n.dot(contact.velocity), prio, cfg.constraints, None);
+        let n = contact.response_normal();
+        constraints.add(n, n.dot(contact.velocity), priority, cfg.constraints, None);
         touching_vel_sum = (touching_vel_sum + contact.velocity).clean();
         touching_vel_count += 1;
 
@@ -246,11 +350,8 @@ pub(super) fn classify_ground<V: Vector, P: Position<V>, S: Scene<V, P>>(
         } else {
             contact.velocity
         };
-        let promoted = if touching_vel_count >= 2 && !scratch.vgroove_constraints.planes.is_empty()
-        {
-            let probe = scratch
-                .vgroove_constraints
-                .solve((avg_vel - cfg.up).clean());
+        let promoted = if touching_vel_count >= 2 && !constraints.planes.is_empty() {
+            let probe = constraints.solve((avg_vel - cfg.up).clean());
             let rel_slide = (probe - avg_vel).clean();
 
             rel_slide.dot(cfg.up) >= -1e-3 && rel_slide.length_squared() <= 1e-4
@@ -275,6 +376,7 @@ pub(super) fn classify_ground<V: Vector, P: Position<V>, S: Scene<V, P>>(
     } else if touching {
         state.ground = GroundState::NotSupported;
     }
+    best_walkable.is_some()
 }
 
 pub(crate) fn install_ground<V: Vector, P: Position<V>, S: Scene<V, P>>(
@@ -323,6 +425,7 @@ pub(super) fn set_ground<V: Vector, P: Position<V>>(
     contact: CharacterContact<V, P>,
 ) {
     state.support = Some(contact);
+    state.support_history = SupportHistory::Independent;
     state.departed = None;
     state.ground = if cfg.steep(contact.surface_normal) {
         GroundState::OnSteepGround

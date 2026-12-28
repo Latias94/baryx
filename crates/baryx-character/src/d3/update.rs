@@ -146,10 +146,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
 
     /// Refreshes the cached support velocity using the platform's instantaneous velocity plus conveyor tangent speed.
     pub fn update_ground_velocity(&mut self, query: &QueryView3d<'_, P>) -> Result {
-        motion::refresh_velocity(&mut self.state, |contact| {
-            if contact.peer.is_some() {
-                return Ok(Some(contact.velocity));
-            }
+        motion::refresh_velocity(&mut self.state, &mut self.active_contacts, |contact| {
             if link_id(query, contact.body).is_some() {
                 return Ok(VelView3d { query, peers: &[] }.contact_velocity(contact));
             }
@@ -174,10 +171,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         finite(dt.is_finite())?;
         check((1e-8..=1e3).contains(&dt))?;
         let position = self.state.position;
-        motion::refresh_velocity(&mut self.state, |contact| {
-            if contact.peer.is_some() {
-                return Ok(Some(contact.velocity));
-            }
+        motion::refresh_velocity(&mut self.state, &mut self.active_contacts, |contact| {
             if link_id(query, contact.body).is_some() {
                 let view = VelView3d { query, peers: &[] };
                 if let Some(motion) = view.dynamic_motion(contact.body, dt) {

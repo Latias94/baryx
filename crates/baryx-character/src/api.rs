@@ -236,32 +236,25 @@ macro_rules! controller_accessors {
 
         /// Sets or clears the peer identifier used for character-vs-character self-exclusion.
         /// Drops contacts and support from the newly excluded peer, including its carry velocity.
+        /// If the support depends on peers and its witnesses overflowed the contact cache,
+        /// changing to a new ID detaches the character until the next contact refresh.
         pub fn set_peer_id(&mut self, id: Option<u64>) {
+            if self.state.peer_id == id {
+                return;
+            }
             self.state.peer_id = id;
             if let Some(id) = id {
-                if self
-                    .state
-                    .support
-                    .is_some_and(|contact| contact.peer == Some(id))
-                {
-                    self.state.detach();
-                } else if self.state.ground == GroundState::OnGround
-                    && self.has_collided_with_peer(id)
-                {
-                    let cfg = self.state.tuning(self.static_cfg);
-                    let shape_mid = super::geometry::mid_up(self.shape(), self.rotation, cfg.up);
-                    motion::remove_peer_carry(
-                        cfg,
-                        &mut self.state,
-                        self.active_contacts.as_slice(),
-                        id,
-                        self.rotation,
-                        shape_mid,
-                    );
-                }
-                self.active_contacts
-                    .entries
-                    .retain(|contact| contact.peer != Some(id));
+                let cfg = self.state.tuning(self.static_cfg);
+                let shape_mid = super::geometry::mid_up(self.shape(), self.rotation, cfg.up);
+                motion::exclude_peer(
+                    cfg,
+                    &mut self.state,
+                    &mut self.active_contacts,
+                    id,
+                    self.rotation,
+                    shape_mid,
+                    &mut self.scratch,
+                );
             }
         }
 

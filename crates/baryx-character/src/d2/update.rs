@@ -164,10 +164,7 @@ macro_rules! controller2d_update {
 
             /// Refreshes the cached support point velocity plus conveyor tangent speed from this query epoch.
             pub fn update_ground_velocity(&mut self, query: &QueryView2d<'_, $world>) -> Result {
-                motion::refresh_velocity(&mut self.state, |contact| {
-                    if contact.peer.is_some() {
-                        return Ok(Some(contact.velocity));
-                    }
+                motion::refresh_velocity(&mut self.state, &mut self.active_contacts, |contact| {
                     if query.is_body_enabled(contact.body) == Some(true) {
                         let base = query
                             .velocity_at_point(contact.body, contact.position)
@@ -191,10 +188,7 @@ macro_rules! controller2d_update {
                 finite(dt.is_finite())?;
                 check((1e-8..=1e3).contains(&dt))?;
                 let position = self.state.position;
-                motion::refresh_velocity(&mut self.state, |contact| {
-                    if contact.peer.is_some() {
-                        return Ok(Some(contact.velocity));
-                    }
+                motion::refresh_velocity(&mut self.state, &mut self.active_contacts, |contact| {
                     if query.is_body_enabled(contact.body) != Some(true) {
                         return Ok(None);
                     }

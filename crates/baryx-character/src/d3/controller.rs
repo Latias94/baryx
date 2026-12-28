@@ -260,6 +260,7 @@ pub(super) fn parse_state_3d_array<P: WorldPos3>(
         }
         *slot = contact;
     }
+    let support_history = SupportHistory::read(&mut input, flags, support, &active_buf[..count])?;
     if let Some(contact) = support {
         if ground == GroundState::OnSteepGround {
             check(cfg.steep(contact.surface_normal))?;
@@ -274,6 +275,7 @@ pub(super) fn parse_state_3d_array<P: WorldPos3>(
         velocity,
         ground,
         support,
+        support_history,
         profile,
         departed,
         params,

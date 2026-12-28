@@ -184,7 +184,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
         let pose = world
             .body_transform(self.chassis)
             .ok_or(PhysicsError::InvalidHandle)?;
-        let (_, chassis_com) = Mobility::sample(world, self.chassis, pose.p)?;
+        let (chassis_mobility, chassis_com) = Mobility::sample(world, self.chassis, pose.p)?;
 
         for (i, wheel) in frame.wheels[..self.desc.wheels.len()].iter().enumerate() {
             if !wheel.grounded {
@@ -211,24 +211,49 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                             && links[i].is_none()
                             && world.is_body_enabled(body) == Some(true),
                     )?;
-                    let (ground, com) = Mobility::sample(world, body, wheel.contact_point)?;
-                    require(
-                        corner.ground_arm == wheel.contact_point.sub_to_f32(com).flush_subnormal(),
+                    let desc = self.desc.wheels[i];
+                    let up = pose.q.rotate(-desc.suspension_direction);
+                    let (_, load) = patch::suspension_response(
+                        desc,
+                        chassis_mobility,
+                        chassis_com,
+                        force_point,
+                        up,
+                        corner.compression,
                     )?;
-                    if corner.dynamic > 0. {
-                        require(
-                            world.body_type(body) == Some(BodyType::Dynamic)
-                                && corner.ground == ground,
-                        )?;
-                    } else {
-                        require(corner.ground == Mobility::default())?;
-                    }
+                    require(
+                        corner.load == load
+                            && wheel.compression == max_zero_f32(corner.compression),
+                    )?;
+                    let ground_v = world.try_predicted_velocity_at_point(
+                        body,
+                        wheel.contact_point,
+                        frame.setup.dt,
+                    )?;
+                    let relative =
+                        world.try_velocity_at_point(self.chassis, force_point)? - ground_v;
+                    let expected = patch::RigidSupport::sample(
+                        world,
+                        body,
+                        wheel,
+                        ground_v,
+                        relative,
+                        load,
+                        self.desc.gravity_override.is_some_and(|g| g != Vec3::ZERO),
+                    )?;
+                    require(
+                        corner.ground_arm == expected.arm
+                            && corner.dynamic == expected.dynamic
+                            && corner.ground == expected.mobility
+                            && corner.prescribed == expected.prescribed,
+                    )?;
                 }
                 ResolvedQueryTarget3d::ArticulationLink { link, .. } => {
                     let support = links[i].as_mut().ok_or(PhysicsError::InvalidParameter)?;
                     require(
                         corner.dynamic == 0.
                             && corner.ground == Mobility::default()
+                            && corner.prescribed == Vec3::ZERO
                             && support.id.is_none_or(|id| id == link),
                     )?;
                     let (expected, arm) = LinkSupport::sample(world, link, wheel.contact_point)?;
@@ -1061,6 +1086,22 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                         .map_or(w.contact_point, |p| pose.p.add_f32(pose.q.rotate(p)));
                     let ground_v = patch::support_velocity(world, w, w.contact_point, dt)?;
                     let v = world.try_velocity_at_point(self.chassis, force_point)? - ground_v;
+                    if frame.links[i].is_none()
+                        && let Some(body) = w.contact_body
+                        && world.body_type(body) == Some(BodyType::Dynamic)
+                    {
+                        let support = patch::RigidSupport::sample(
+                            world,
+                            body,
+                            w,
+                            ground_v,
+                            v,
+                            c.load,
+                            desc.gravity_override.is_some_and(|g| g != Vec3::ZERO),
+                        )?;
+                        c.dynamic = support.dynamic;
+                        c.ground = support.mobility;
+                    }
                     patch_vels[i] = Vec2::new(v.dot(c.forward), v.dot(c.right));
                     c.update_speed(d, w.angular_velocity, patch_vels[i])?;
                 }
@@ -1091,7 +1132,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                 world,
                 self.constraint_id,
                 self.chassis,
-                &frame,
+                &mut frame,
                 n,
                 wake || assist_wake,
                 &contacts.pairs,
@@ -1186,21 +1227,32 @@ fn commit_prepared<P: WorldPos3 + 'static>(
     world: &mut World3dCore<P>,
     id: baryx_3d::UserConstraintId,
     chassis: BodyId,
-    frame: &Frame<P>,
+    frame: &mut Frame<P>,
     n: usize,
     wake: bool,
     pairs: &[LinkPair],
 ) -> Result {
-    // Keep duplicate-tick protection in rollback state without waking a parked island.
-    if !wake && world.is_body_awake(chassis) == Some(false) {
-        let parked = VehicleConstraint::<P>::edit_state(world, id, false)?;
-        parked.retain_supports(|id| id.is_some());
-        parked.frame.prepared_tick = frame.prepared_tick;
-        parked.frame.setup.dt = frame.setup.dt;
-        return Ok(());
+    // A parked chassis can move between ticks. Publish the entire sampled frame
+    // and its matching responses even when the island must stay asleep.
+    let activate = wake || world.is_body_awake(chassis) != Some(false);
+    if activate {
+        wake_supports(world, frame, n)?;
+        // A loaded wheel may just have woken the same deck under an unloaded wheel.
+        // No corner on that now-awake body can retain the sleeping shortcut.
+        for (i, corner) in frame.corners[..n].iter_mut().enumerate() {
+            let wheel = &frame.wheels[i];
+            if corner.dynamic == 0.
+                && frame.links[i].is_none()
+                && let Some(body) = wheel.contact_body
+                && world.body_type(body) == Some(BodyType::Dynamic)
+                && world.is_body_awake(body) == Some(true)
+            {
+                corner.dynamic = 1.;
+                corner.ground = Mobility::sample(world, body, wheel.contact_point)?.0;
+            }
+        }
     }
-    wake_supports(world, frame, n)?;
-    let block = VehicleConstraint::<P>::edit_state(world, id, true)?;
+    let block = VehicleConstraint::<P>::edit_state(world, id, activate)?;
     block.frame.clone_from(frame);
     block.pairs.clear();
     block.pairs.extend_from_slice(pairs);
@@ -2366,6 +2418,64 @@ fn prepared_supports_reject_wrong_owners_and_spurious_rigid_link_records() {
         let before = block.frame.clone();
         assert!(car.restore_prepared_supports(&mut world).is_err());
         assert_eq!(car.frame(&world).unwrap(), &before);
+    }
+}
+
+#[test]
+fn prepared_supports_reject_disabled_dynamic_reaction_and_forged_prescribed_velocity_atomically() {
+    use baryx_3d::{BodyDesc3d, Box3d, Shape3d, ShapeDesc3d};
+    let point = Vec3::X + Vec3::Y * 0.2;
+    for deck in [
+        None,
+        Some(BodyDesc3d::static_at(point)),
+        Some(BodyDesc3d::kinematic_at(point)),
+        Some(BodyDesc3d::dynamic_at(point)),
+    ] {
+        let (mut world, mut car) = car_on_decks(&[0.]);
+        if let Some(mut desc) = deck {
+            if desc.body_type == BodyType::Kinematic {
+                desc.linear_velocity = Vec3::Z;
+            }
+            let body = world.create_body(desc).unwrap();
+            world
+                .attach_shape(
+                    body,
+                    ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.1)).unwrap())),
+                )
+                .unwrap();
+        }
+        car.prepare_step(&mut world, 1. / 60., Default::default())
+            .unwrap();
+        car.restore_prepared_supports(&mut world).unwrap();
+        let id = car.constraint_id();
+        let block = world
+            .user_constraint_mut::<VehicleConstraint<Vec3>>(id)
+            .unwrap();
+        assert!(block.frame.links[0].is_some());
+        assert_eq!(block.frame.links[1].is_none(), deck.is_some());
+        let corner = &mut block.frame.corners[1];
+        if corner.dynamic > 0. {
+            corner.dynamic = 0.;
+            corner.ground = Mobility::default();
+        } else {
+            corner.prescribed += Vec3::X;
+        }
+        let codec = crate::state::FrameCodec::new(car.config, &car.desc, block.frame.controls);
+        let mut bytes = Vec::new();
+        codec.visit(&block.frame, &block.pairs, |x| {
+            bytes.extend_from_slice(&x.to_le_bytes())
+        });
+        (block.frame, block.pairs) = codec.decode(&bytes).unwrap();
+        let before = block.clone();
+        assert_eq!(
+            car.restore_prepared_supports(&mut world),
+            Err(PhysicsError::InvalidParameter)
+        );
+        let block = world
+            .user_constraint::<VehicleConstraint<Vec3>>(id)
+            .unwrap();
+        assert_eq!(block.frame, before.frame);
+        assert_eq!(block.pairs, before.pairs);
     }
 }
 

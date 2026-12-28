@@ -571,14 +571,14 @@ impl Probe {
         let force_point = desc
             .force_point
             .map_or(hit.point, |p| pose.p.add_f32(pose.q.rotate(p)));
-        let inverse =
-            context
-                .chassis_mobility
-                .inverse_mass_at_point(context.com, force_point, up)?;
-        let rates = suspension
-            .spring
-            .at_mass(if inverse > 0. { 1. / inverse } else { 1. })?;
-        let load = suspension.preload + rates.stiffness * compression;
+        let (rates, load) = suspension_response(
+            desc,
+            context.chassis_mobility,
+            context.com,
+            force_point,
+            up,
+            compression,
+        )?;
         let road_friction = world
             .material(material)
             .map_or(shape.friction, |m| m.friction);
@@ -660,37 +660,30 @@ impl Probe {
         let ground_v = target_velocity(world, target, hit.point, context.dt)?;
         let v = world.try_velocity_at_point(context.chassis, force_point)? - ground_v;
         if let ResolvedQueryTarget3d::Rigid { body, .. } = target {
-            let (ground, com) = Mobility::sample(world, body, hit.point)?;
-            c.ground_arm = hit.point.sub_to_f32(com).flush_subnormal();
-            finite(c.ground_arm.is_finite())?;
-            match world.body_type(body) {
-                Some(BodyType::Dynamic)
-                    if load > 0.
-                        || v.dot(normal) < 0.
-                        || world.gravity() != Vec3::ZERO
-                        || context.has_gravity_override
-                        || world.is_body_awake(body) == Some(true) =>
-                {
-                    c.dynamic = 1.;
-                    c.ground = ground;
-                    if context.rubble_mass_ratio_threshold > 0.0 {
-                        let chassis_inv = normal.dot(context.chassis_mobility.translate(normal));
-                        let ground_inv = normal.dot(ground.translate(normal));
-                        if chassis_inv > 0.0 && ground_inv > 0.0 {
-                            let mass_ratio = ground_inv / chassis_inv;
-                            if mass_ratio > context.rubble_mass_ratio_threshold {
-                                let scale = clamp_f32(
-                                    context.rubble_mass_ratio_threshold / mass_ratio,
-                                    0.0,
-                                    1.0,
-                                );
-                                ext.rubble_attenuation = flush_subnormal_f32(1.0 - scale);
-                            }
-                        }
+            let support = RigidSupport::sample(
+                world,
+                body,
+                wheel,
+                ground_v,
+                v,
+                load,
+                context.has_gravity_override,
+            )?;
+            c.ground_arm = support.arm;
+            c.dynamic = support.dynamic;
+            c.ground = support.mobility;
+            c.prescribed = support.prescribed;
+            if c.dynamic > 0. && context.rubble_mass_ratio_threshold > 0.0 {
+                let chassis_inv = normal.dot(context.chassis_mobility.translate(normal));
+                let ground_inv = normal.dot(c.ground.translate(normal));
+                if chassis_inv > 0.0 && ground_inv > 0.0 {
+                    let mass_ratio = ground_inv / chassis_inv;
+                    if mass_ratio > context.rubble_mass_ratio_threshold {
+                        let scale =
+                            clamp_f32(context.rubble_mass_ratio_threshold / mass_ratio, 0.0, 1.0);
+                        ext.rubble_attenuation = flush_subnormal_f32(1.0 - scale);
                     }
                 }
-                Some(BodyType::Kinematic) => c.prescribed = ground_v,
-                _ => {}
             }
         }
         let patch_velocity = Vec2::new(v.dot(forward), v.dot(right));
@@ -703,6 +696,70 @@ impl Probe {
             c.warm = 1.;
         }
         Ok((c, ext, patch_velocity))
+    }
+}
+
+pub(crate) fn suspension_response<P: WorldPos3>(
+    desc: WheelDesc3d,
+    chassis: Mobility,
+    com: P,
+    force_point: P,
+    up: Vec3,
+    compression: f32,
+) -> Result<(crate::desc::SpringRates, f32)> {
+    let inverse = chassis.inverse_mass_at_point(com, force_point, up)?;
+    let rates = desc
+        .suspension
+        .spring
+        .at_mass(if inverse > 0. { 1. / inverse } else { 1. })?;
+    let load = desc.suspension.preload + rates.stiffness * compression;
+    Ok((rates, load))
+}
+
+/// The rigid response must be identical during probing and prepared-frame rebind.
+pub(crate) struct RigidSupport {
+    pub arm: Vec3,
+    pub dynamic: f32,
+    pub mobility: Mobility,
+    pub prescribed: Vec3,
+}
+
+impl RigidSupport {
+    pub fn sample<P: WorldPos3>(
+        world: &World3dCore<P>,
+        body: BodyId,
+        wheel: &WheelState3d<P>,
+        ground_velocity: Vec3,
+        relative_velocity: Vec3,
+        load: f32,
+        has_gravity_override: bool,
+    ) -> Result<Self> {
+        let (mobility, com) = Mobility::sample(world, body, wheel.contact_point)?;
+        let arm = wheel.contact_point.sub_to_f32(com).flush_subnormal();
+        finite(arm.is_finite())?;
+        let kind = world
+            .body_type(body)
+            .ok_or(baryx_3d::PhysicsError::InvalidHandle)?;
+        let unloaded_sleeping = world.is_body_awake(body) == Some(false)
+            && load <= 0.
+            && relative_velocity.dot(wheel.contact_normal) >= 0.
+            && world.gravity() == Vec3::ZERO
+            && !has_gravity_override;
+        let coupled = kind == BodyType::Dynamic && !unloaded_sleeping;
+        Ok(Self {
+            arm,
+            dynamic: if coupled { 1. } else { 0. },
+            mobility: if coupled {
+                mobility
+            } else {
+                Mobility::default()
+            },
+            prescribed: if kind == BodyType::Kinematic {
+                ground_velocity
+            } else {
+                Vec3::ZERO
+            },
+        })
     }
 }
 
