@@ -168,7 +168,8 @@ const SCENES = [
   { id: 9,  name: 'buoyancy-3d',      bodies: 6,   ticks: 480,  minY: -3.1,  maxY: 4.5,  maxRadius: 10.0, maxLinSpeed: 20.0, maxAngSpeed: 25.0 },
   { id: 10, name: 'breakable-bridge', bodies: 14,  ticks: 480,  minY: 0.0,   maxY: 6.0,  maxRadius: 10.0, maxLinSpeed: 25.0, maxAngSpeed: 30.0 },
   { id: 11, name: 'voxel-world',      bodies: 13,  ticks: 480,  minY: 0.2,   maxY: 7.0,  maxRadius: 9.0,  maxLinSpeed: 25.0, maxAngSpeed: 30.0 },
-  { id: 13, name: 'wheel-car-2d',     bodies: 10,  ticks: 480,  minY: -1.5,  maxY: 9.0,  maxRadius: 12.0, maxLinSpeed: 35.0, maxAngSpeed: 45.0 },
+  // Boost rim speed 0.44m * 21.5 rad/s = 9.46 m/s gives ~45.1 rad/s rolling spin on 0.21m props.
+  { id: 13, name: 'wheel-car-2d',     bodies: 10,  ticks: 480,  minY: -1.5,  maxY: 9.0,  maxRadius: 12.0, maxLinSpeed: 35.0, maxAngSpeed: 60.0 },
   { id: 14, name: 'stress-citadel',   bodies: 181, ticks: 240,  minY: 0.0,   maxY: 16.0, maxRadius: 16.0, maxLinSpeed: 40.0, maxAngSpeed: 40.0 },
   { id: 15, name: 'gravity-areas',    bodies: 25,  ticks: 360,  minY: 0.0,   maxY: 14.0, maxRadius: 12.0, maxLinSpeed: 35.0, maxAngSpeed: 35.0 },
   { id: 16, name: 'cable-crane',      bodies: 17,  ticks: 360,  minY: 0.0,   maxY: 10.0, maxRadius: 15.0, maxLinSpeed: 30.0, maxAngSpeed: 35.0 },
