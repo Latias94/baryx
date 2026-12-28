@@ -18,6 +18,39 @@ impl World2d {
         Ok(h.finalize())
     }
 
+    /// Computes canonical 1-based attachment-order ranks for live shapes iff at least one
+    /// live shape was attached later than a higher-indexed live shape (slot-recycling inversion).
+    /// Returns `None` without allocating when live shapes already follow ascending slot order.
+    pub(super) fn shape_order_ranks(&self) -> Option<alloc::vec::Vec<u32>> {
+        let mut prev = 0u64;
+        let mut inverted = false;
+        let mut live = 0usize;
+        for s in &self.shapes {
+            if s.alive {
+                live += 1;
+                if s.attached_at < prev {
+                    inverted = true;
+                }
+                prev = s.attached_at;
+            }
+        }
+        if !inverted {
+            return None;
+        }
+        let mut order = alloc::vec::Vec::with_capacity(live);
+        for (idx, s) in self.shapes.iter().enumerate() {
+            if s.alive {
+                order.push((s.attached_at, idx));
+            }
+        }
+        order.sort_unstable();
+        let mut ranks = alloc::vec![0u32; self.shapes.len()];
+        for (rank, &(_, idx)) in order.iter().enumerate() {
+            ranks[idx] = (rank + 1) as u32;
+        }
+        Some(ranks)
+    }
+
     pub(super) fn hash_pool_state(&self, h: &mut CanonicalHasher) {
         for pool in [&self.body_ids, &self.shape_ids, &self.joint_ids] {
             // Nonzero even generations are the free list in ascending reuse order.
@@ -182,13 +215,14 @@ impl World2d {
                 h.push_vec2(target.displacement)?;
             }
         }
+        let shape_ranks = self.shape_order_ranks();
         for (idx, s) in self.shapes.iter().enumerate().filter(|(_, s)| s.alive) {
             h.push_u32(idx as u32);
             h.push_u64(s.body_id.raw());
             h.push_u32(s.next_body_shape);
-            if s.attached_at != idx as u64 + 1 {
+            if let Some(ranks) = &shape_ranks {
                 h.push_u32(u32::from_le_bytes(*b"ORD2"));
-                h.push_u64(s.attached_at);
+                h.push_u32(ranks[idx]);
             }
             hash_geometry(h, &s.shape)?;
             h.push_u32(s.material.into());

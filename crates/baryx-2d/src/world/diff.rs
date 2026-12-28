@@ -661,7 +661,10 @@ fn diff_world_2d_core(
             b: shape_count_b,
         });
     }
+    let ranks_a = a.shape_order_ranks();
+    let ranks_b = b.shape_order_ranks();
     let shape_slots = a.shapes.len().max(b.shapes.len());
+    let mut live_ordinal = 0u32;
     for i in 0..shape_slots {
         let sa = a.shapes.get(i).filter(|s| s.alive);
         let sb = b.shapes.get(i).filter(|s| s.alive);
@@ -681,7 +684,10 @@ fn diff_world_2d_core(
         let (Some(sa), Some(sb)) = (sa, sb) else {
             continue;
         };
-        if let Some(d) = diff_shape_record_2d(ida, sa, sb) {
+        live_ordinal += 1;
+        let rank_a = ranks_a.as_ref().map_or(live_ordinal, |r| r[i]);
+        let rank_b = ranks_b.as_ref().map_or(live_ordinal, |r| r[i]);
+        if let Some(d) = diff_shape_record_2d(ida, sa, sb, rank_a, rank_b) {
             return Some(d);
         }
     }
@@ -867,6 +873,8 @@ fn diff_shape_record_2d(
     id: ShapeId,
     a: &ShapeRecord2d,
     b: &ShapeRecord2d,
+    rank_a: u32,
+    rank_b: u32,
 ) -> Option<WorldStateDiff2d> {
     if let Some(d) = check_bits_shape(
         id,
@@ -874,7 +882,7 @@ fn diff_shape_record_2d(
         a.one_way.is_some().into(),
         b.one_way.is_some().into(),
     )
-    .or_else(|| check_bits_shape(id, "attached_at", a.attached_at, b.attached_at))
+    .or_else(|| check_bits_shape(id, "attached_at", rank_a.into(), rank_b.into()))
     .or_else(|| {
         check_bits_shape(
             id,

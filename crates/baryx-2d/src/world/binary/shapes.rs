@@ -202,12 +202,13 @@ pub(super) fn encode(world: &World2d, out: &mut Vec<u8>) -> Result<(), PhysicsEr
     for s in &world.shapes {
         record_write(&mut w, s)?;
     }
-    // Legacy frames imply ascending slot order. Only recycled histories
-    // need a suffix, in strictly increasing slot order.
-    for (i, s) in world.shapes.iter().enumerate() {
-        if s.alive && s.attached_at != i as u64 + 1 {
-            w.u32(i as u32)?;
-            w.u64(s.attached_at)?;
+    // Legacy frames imply ascending slot order. Only histories with a slot-recycling
+    // order inversion emit canonical 1-based dense ranks for live shapes.
+    if let Some(ranks) = world.shape_order_ranks() {
+        for (s, rank) in world.shapes.iter().zip(ranks) {
+            if s.alive {
+                w.u32(rank)?;
+            }
         }
     }
     Ok(())
@@ -226,24 +227,45 @@ pub(super) fn decode(
         .shapes
         .try_reserve(n)
         .map_err(|_| PhysicsError::CapacityExceeded)?;
-    for i in 0..n {
+    let mut live = 0u32;
+    for _ in 0..n {
         let mut shape = record_read(&mut r, budget)?;
-        shape.attached_at = i as u64 + 1;
+        if shape.alive {
+            live += 1;
+            shape.attached_at = u64::from(live);
+        }
         world.shapes.push(shape);
     }
-    let mut next = 0;
-    while r.remaining() != 0 {
-        let i = r.u32()? as usize;
-        let epoch = r.u64()?;
-        let shape = world
-            .shapes
-            .get_mut(i)
-            .ok_or(PhysicsError::BinaryMalformed)?;
-        if !shape.alive || i < next || epoch <= i as u64 + 1 || epoch > world.shape_ids.epoch() {
+    if r.remaining() != 0 {
+        let live_usize = live as usize;
+        let mut seen = Vec::new();
+        seen.try_reserve_exact(live_usize)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        seen.resize(live_usize, false);
+        let mut prev = 0u32;
+        let mut inverted = false;
+        for shape in &mut world.shapes {
+            if !shape.alive {
+                continue;
+            }
+            let rank = r.u32()?;
+            if rank == 0 || rank > live {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            let slot = &mut seen[(rank - 1) as usize];
+            if *slot {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            *slot = true;
+            if rank < prev {
+                inverted = true;
+            }
+            prev = rank;
+            shape.attached_at = u64::from(rank);
+        }
+        if !inverted || u64::from(live) > world.shape_ids.epoch() {
             return Err(PhysicsError::BinaryMalformed);
         }
-        shape.attached_at = epoch;
-        next = i + 1;
     }
     finish(&r)
 }
