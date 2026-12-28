@@ -298,23 +298,21 @@ pub(super) fn reduce_cluster_points(pts: &mut [ManifoldPoint3d], count: usize, n
     if unique <= 4 {
         return unique;
     }
+    const AREA_TIE_RATIO: f64 = 1.0 - 1.0e-4;
     let mut triangle = [first; 3];
     let mut triangle_area = 0.;
-    let mut best = 0.;
-    let mut best_diag = first;
-    let mut best_l = first;
-    let mut best_h = first;
-    let mut length = 0.;
-    // For each diagonal the two triangle areas are independent. Strict opposite
-    // signs keep exact triangle/quad areas without pulling in a same-side point.
+    let mut max_score = 0.;
+    // Pass 1: find the global maximum projected quadrilateral area and the
+    // largest witness triangle across all candidate diagonals from `first`.
+    // Strict opposite signs keep exact triangle/quad areas without pulling in
+    // a same-side point.
     for (i, q) in pts.iter().enumerate() {
-        let dx = tangent(wide(q.point) - p);
-        let side = normal.cross(dx);
         if i == first {
             continue;
         }
+        let dx = tangent(wide(q.point) - p);
+        let side = normal.cross(dx);
         let (mut lo, mut hi) = (0., 0.);
-        let (mut l, mut h) = (first, first);
         for (j, r) in pts.iter().enumerate() {
             if i == j || j == first {
                 continue;
@@ -326,20 +324,14 @@ pub(super) fn reduce_cluster_points(pts: &mut [ManifoldPoint3d], count: usize, n
             }
             if signed < lo {
                 lo = signed;
-                l = j;
             }
             if signed > hi {
                 hi = signed;
-                h = j;
             }
         }
         let score = hi - lo;
-        if score > best || (score == best && dx.length_squared() > length) {
-            best = score;
-            length = dx.length_squared();
-            best_diag = i;
-            best_l = l;
-            best_h = h;
+        if score > max_score {
+            max_score = score;
         }
     }
     // A jittered edge sample can increase quad area by a few ulps, or
@@ -360,6 +352,113 @@ pub(super) fn reduce_cluster_points(pts: &mut [ManifoldPoint3d], count: usize, n
     {
         pts[..3].copy_from_slice(&corners);
         return 3;
+    }
+    // Pass 2: among diagonals achieving maximal area within floating-point
+    // tie tolerance (e.g. rotated regular hexagons / 10-gons / parallel edges),
+    // choose the opposite side-extremes that maximize combined diagonal span
+    // (`|q - p|^2 + |h - l|^2`), preferring balanced symmetric rectangles over
+    // equal-area asymmetric kites whose off-center centroids bias patch friction.
+    let score_floor = max_score * AREA_TIE_RATIO;
+    let mut best_score = 0.;
+    let mut best_diag = first;
+    let mut best_l = first;
+    let mut best_h = first;
+    let mut best_quad = false;
+    let mut best_span = -1.;
+    let mut best_length = 0.;
+    for (i, q) in pts.iter().enumerate() {
+        if i == first {
+            continue;
+        }
+        let dx = tangent(wide(q.point) - p);
+        let side = normal.cross(dx);
+        let (mut lo, mut hi) = (0., 0.);
+        for (j, r) in pts.iter().enumerate() {
+            if i == j || j == first {
+                continue;
+            }
+            let signed = side.dot(tangent(wide(r.point) - p));
+            if signed < lo {
+                lo = signed;
+            }
+            if signed > hi {
+                hi = signed;
+            }
+        }
+        let score = hi - lo;
+        if score < score_floor {
+            continue;
+        }
+        let lo_bound = lo * AREA_TIE_RATIO;
+        let hi_bound = hi * AREA_TIE_RATIO;
+        let (mut l_lo, mut l_hi) = (first, first);
+        let (mut l_min_proj, mut l_max_proj) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut h_lo, mut h_hi) = (first, first);
+        let (mut h_min_proj, mut h_max_proj) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (j, r) in pts.iter().enumerate() {
+            if i == j || j == first {
+                continue;
+            }
+            let dp = tangent(wide(r.point) - p);
+            let signed = side.dot(dp);
+            if lo < 0. && signed < 0. && signed <= lo_bound {
+                let proj = dx.dot(dp);
+                if proj < l_min_proj {
+                    l_min_proj = proj;
+                    l_lo = j;
+                }
+                if proj > l_max_proj {
+                    l_max_proj = proj;
+                    l_hi = j;
+                }
+            }
+            if hi > 0. && signed > 0. && signed >= hi_bound {
+                let proj = dx.dot(dp);
+                if proj < h_min_proj {
+                    h_min_proj = proj;
+                    h_lo = j;
+                }
+                if proj > h_max_proj {
+                    h_max_proj = proj;
+                    h_hi = j;
+                }
+            }
+        }
+        let l_cands = [l_lo, l_hi];
+        let h_cands = [h_lo, h_hi];
+        let mut l = l_lo;
+        let mut h = h_lo;
+        let mut best_cross = -1.;
+        for cl in l_cands {
+            let pl = wide(pts[cl].point);
+            for ch in h_cands {
+                let cross = tangent(wide(pts[ch].point) - pl).length_squared();
+                if cross > best_cross {
+                    best_cross = cross;
+                    l = cl;
+                    h = ch;
+                }
+            }
+        }
+        let diag_sq = dx.length_squared();
+        let span = diag_sq + best_cross;
+        let is_quad = l != first && h != first;
+        let better = best_diag == first
+            || (is_quad && !best_quad)
+            || (is_quad == best_quad
+                && (span > best_span
+                    || (span == best_span
+                        && (score > best_score
+                            || (score == best_score && diag_sq > best_length)))));
+        if better {
+            best_score = score;
+            best_diag = i;
+            best_l = l;
+            best_h = h;
+            best_quad = is_quad;
+            best_span = span;
+            best_length = diag_sq;
+        }
     }
     let mut out = [pts[first]; 4];
     let mut kept = 1;

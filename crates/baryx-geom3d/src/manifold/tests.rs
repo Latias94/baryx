@@ -874,3 +874,58 @@ fn rotated_triangle_midpoints_and_vertical_offsets_preserve_support() {
         assert!(((line[1].point - line[0].point).length() - 2.).abs() < 1e-5);
     }
 }
+
+#[test]
+fn rotated_regular_even_polygons_reduce_to_balanced_rectangles() {
+    use super::types::reduce_cluster_points;
+    for sides in [6usize, 10usize] {
+        let radius = 0.45_f32;
+        for step in 0..64 {
+            let yaw = step as f32 * (core::f32::consts::TAU / 64.0) + 0.0137;
+            let tilt = Quat::from_axis_angle(
+                Vec3::new(0.6, 0.0, 0.8).normalize_or_zero(),
+                if step % 3 == 0 { 0.35 } else { 0.0 },
+            );
+            let q = tilt * Quat::from_axis_angle(Vec3::Y, yaw);
+            let n = q.rotate(Vec3::Y);
+            let mut pts = Vec::with_capacity(sides);
+            for k in 0..sides {
+                let a = k as f32 * (core::f32::consts::TAU / sides as f32);
+                let (s, c) = baryx_foundation::math::sin_cos(a);
+                let p = q.rotate(Vec3::new(radius * c, 0.0, radius * s));
+                pts.push(ManifoldPoint3d {
+                    point: p,
+                    separation: if k == step % sides {
+                        -0.00011
+                    } else {
+                        -0.00010
+                    },
+                    feature_id: FeatureId3d(k as u32),
+                    ..Default::default()
+                });
+            }
+            pts.rotate_left(step % sides);
+            let kept = reduce_cluster_points(&mut pts, sides, n);
+            assert_eq!(kept, 4, "sides={sides} step={step}");
+            let centroid = (pts[0].point + pts[1].point + pts[2].point + pts[3].point) * 0.25;
+            assert!(
+                centroid.length() < 1.0e-5,
+                "sides={sides} step={step} picked off-center kite: centroid={centroid:?} pts={:?}",
+                &pts[..4]
+            );
+            let expected_area = 2.0
+                * radius
+                * radius
+                * baryx_foundation::math::sin_cos(
+                    core::f32::consts::TAU * ((sides / 4) as f32 / sides as f32),
+                )
+                .0;
+            let quad = [pts[0], pts[1], pts[2], pts[3]];
+            let actual_area = 0.5 * super::types::area(&quad, n);
+            assert!(
+                abs_f32(actual_area - expected_area) < 1.0e-4,
+                "sides={sides} step={step} area mismatch: {actual_area} vs {expected_area}"
+            );
+        }
+    }
+}

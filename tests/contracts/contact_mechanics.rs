@@ -73,14 +73,25 @@ fn flat_contact_patch_torsional_friction_stops_spinning_shapes_3d() {
         let mut prev_wy = 8.0_f32;
         for t in 0..90 {
             w.step(DT).unwrap();
-            let wy = w.body_velocity(id).unwrap().1.y;
+            let (v, ang) = w.body_velocity(id).unwrap();
+            let wy = ang.y;
             assert!(
                 wy >= -1e-3 && wy <= prev_wy + 1e-3,
                 "{name} torsional friction non-passive at t={t}: wy={wy} prev={prev_wy}"
             );
+            let horiz_speed = Vec2::new(v.x, v.z).length();
+            assert!(
+                horiz_speed < 0.02,
+                "{name} gained spurious lateral speed at t={t}: v={v:?}"
+            );
             prev_wy = wy;
         }
         let (_, w_end) = w.body_velocity(id).unwrap();
+        let p_end = w.body_transform(id).unwrap().p;
+        assert!(
+            Vec2::new(p_end.x, p_end.z).length() < 0.01,
+            "{name} drifted horizontally while spinning in place: p={p_end:?}"
+        );
         assert!(
             w_end.length() < 0.05,
             "{name} failed to stop spinning under default friction: w={w_end:?}"
