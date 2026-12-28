@@ -443,6 +443,7 @@ pub struct World3dCore<P: WorldPos3> {
     solver: solver::Scratch<P>,
     combiners: hooks::MaterialCombiners,
     profile: StepProfile3d,
+    spare_passage: hooks::Passage,
     cold_scans: u64,
     dirty: bool,
     epoch: u64,
@@ -484,6 +485,7 @@ impl<P: WorldPos3> Default for World3dCore<P> {
             solver: Default::default(),
             combiners: Default::default(),
             profile: Default::default(),
+            spare_passage: Default::default(),
             cold_scans: 0,
             dirty: false,
             epoch: 0,
@@ -567,9 +569,18 @@ impl<P: WorldPos3> World3dCore<P> {
         if self.needs_step_journal(dt, hooks) {
             self.transaction(|w| w.step_inner(dt, scheduler, filter, hooks))
         } else {
+            let publication = (
+                self.epoch,
+                self.epoch_kind,
+                self.dirty,
+                self.profile.clone(),
+            );
+            self.s.passage.copy_to(&mut self.spare_passage);
             self.swap_outputs();
             let result = self.step_inner(dt, scheduler, filter, hooks);
             if result.is_err() {
+                (self.epoch, self.epoch_kind, self.dirty, self.profile) = publication;
+                ::core::mem::swap(&mut self.s.passage, &mut self.spare_passage);
                 self.swap_outputs();
             }
             result

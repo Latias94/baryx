@@ -335,7 +335,12 @@ impl Bvh4Tree3d {
                 for (slot, &id) in ids.iter().enumerate() {
                     if id != EMPTY_SLOT && self.slot_filter(index, slot).matches(filter) {
                         let b = self.slot_aabb(index, slot);
-                        distances[slot] = (point.max(b.min).min(b.max) - point).length_squared();
+                        let q = point.max(b.min).min(b.max);
+                        distances[slot] = super::distance_lower_bound([
+                            (q.x, point.x),
+                            (q.y, point.y),
+                            (q.z, point.z),
+                        ]);
                         mask |= 1 << slot;
                     }
                 }
@@ -941,6 +946,7 @@ impl StaticChunkBvh4_3d {
             }
         }
 
+        let t_enter = super::slab::rebase_start(t_enter, max_t);
         let rebased_f64 = DVec3::new(
             rel.x + (d64.x * t_enter),
             rel.y + (d64.y * t_enter),
@@ -1546,7 +1552,7 @@ where
     type Output = ();
 
     #[inline(always)]
-    fn call<S: Simd4>(self, s: S) -> Self::Output {
+    fn call<S: Simd4>(mut self, s: S) -> Self::Output {
         let q_filters = s.splat_u32(self.filter.filters);
         let prepared = PreparedSweep3d::new(
             s,
@@ -1578,7 +1584,21 @@ where
                 }
                 (node.child_id, entries, mask)
             },
-            self.visit,
+            |leaf, mut entry, max| {
+                // The SIMD reciprocal may round an exact endpoint above the clip.
+                // Refine only marginal lanes, leaving the callback limit untouched.
+                if entry > crate::math::min_f32(max, self.limit) {
+                    let bounds = leaf.bounds;
+                    entry = 0.;
+                    entry =
+                        crate::math::max_f32(entry, prepared.x.entry(bounds.min.x, bounds.max.x));
+                    entry =
+                        crate::math::max_f32(entry, prepared.y.entry(bounds.min.y, bounds.max.y));
+                    entry =
+                        crate::math::max_f32(entry, prepared.z.entry(bounds.min.z, bounds.max.z));
+                }
+                (self.visit)(leaf, entry, max)
+            },
         );
     }
 }

@@ -28,7 +28,11 @@ pub(super) fn diff_contact_pair_3d<P: WorldPos3>(
         for (field, a, b) in [
             ("material_a", wa.material_a.into(), wb.material_a.into()),
             ("material_b", wa.material_b.into(), wb.material_b.into()),
-            ("bounced", wa.bounced.into(), wb.bounced.into()),
+            (
+                "bounced",
+                wa.has_bounce_report().into(),
+                wb.has_bounce_report().into(),
+            ),
             ("last_h", f32_bits(wa.last_h), f32_bits(wb.last_h)),
         ] {
             if let Some(d) = check_contact(shapes, field, a, b) {

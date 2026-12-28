@@ -233,7 +233,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let dirs = dir_budget(pages);
         self.pools.publications.reserve(dirs)?;
         reserve(&mut self.pools.roots, dirs.saturating_add(2))?;
-        reserve(&mut self.pools.sleep, pages.saturating_add(1))?;
+        reserve(&mut self.pools.sleep, bodies)?;
         for root in &mut self.pools.roots {
             if let Some(entries) = Arc::get_mut(root) {
                 reserve(entries, bodies)?;
@@ -393,8 +393,8 @@ impl<P: WorldPos3> World3dCore<P> {
                     self.pools.roots.push(Arc::new(root));
                 }
             }
-            if self.pools.sleep.capacity() < snap.pages.saturating_add(1) {
-                reserve(&mut self.pools.sleep, snap.pages.saturating_add(1))?;
+            if self.pools.sleep.capacity() < body_cap {
+                reserve(&mut self.pools.sleep, body_cap)?;
                 while self.pools.sleep.len() < snap.pages {
                     self.pools.sleep.push(Arc::default());
                 }
@@ -515,6 +515,13 @@ impl<P: WorldPos3> World3dCore<P> {
         if Arc::strong_count(&self.s.sensors.attached_at) == 1 {
             self.s.sensors.spare_order = Some(self.s.sensors.attached_at.clone());
         }
+        if Arc::strong_count(&self.s.cold.disabled_set) == 1
+            && let Some(j) = self.journal.as_mut()
+        {
+            j.spare_disabled = Some(self.s.cold.disabled_set.clone());
+        }
+        #[cfg(feature = "articulation")]
+        self.s.trees.retain_displaced_publication(&snap.s.trees);
         snap.s.copy_to(&mut self.s, &mut self.pools);
         self.s.custom.adopt_handles();
         self.awake_sleep_eligible_count = None;
@@ -575,13 +582,20 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
         }
-        self.publish()
+        self.publish()?;
+        self.broad.compact_keys();
+        Ok(())
     }
     // Include persistent host edits even when a changed body remains parked.
     pub(super) fn final_stage_digest(&self, tick: u64) -> Res<[u8; 32]> {
         let mut h = CanonicalHasher::new("baryx.post-sleep.v1");
         // finish_moves drains the pending edits in the committed state.
-        let state = self.state_digest_at(DigestMode::ExactInternal, tick, &[])?;
+        let state = self.state_digest_at(
+            DigestMode::ExactInternal,
+            tick,
+            &[],
+            &self.s.shape_order_ranks(),
+        )?;
         for byte in state.as_chunks::<4>().0 {
             h.push_u32(u32::from_le_bytes(*byte));
         }
@@ -621,13 +635,20 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Compute a canonical, width-independent BLAKE3 state digest.
     pub fn state_digest(&self, mode: DigestMode) -> Res<[u8; 32]> {
-        self.state_digest_at(mode, self.s.tick, &self.s.pending_moves)
+        let ranks = (mode == DigestMode::ExactInternal).then(|| self.s.shape_order_ranks());
+        self.state_digest_at(
+            mode,
+            self.s.tick,
+            &self.s.pending_moves,
+            ranks.as_deref().unwrap_or_default(),
+        )
     }
-    fn state_digest_at(
+    pub(super) fn state_digest_at(
         &self,
         mode: DigestMode,
         tick: u64,
         pending_moves: &[BodyMoveRecord3d<P>],
+        ranks: &[u32],
     ) -> Res<[u8; 32]> {
         let exact = mode == DigestMode::ExactInternal;
         let mut h = CanonicalHasher::new("baryx.world3d.v1");
@@ -656,7 +677,7 @@ impl<P: WorldPos3> World3dCore<P> {
         h.push_u64(tick);
         h.push_u32(exact as u32);
         if exact {
-            for &rank in s.shape_order_ranks().iter() {
+            for &rank in ranks {
                 h.push_u32(rank);
             }
             if !s.materials.is_empty() {
@@ -1082,11 +1103,21 @@ impl<P: WorldPos3> World3dCore<P> {
                     .body_indices
                     .clone_from(&self.s.cold.disabled_set.body_indices);
             }
-            snap.s.cold.disabled_set = spare;
+            // If another snapshot pins the original, edit the recycled copy.
+            if Arc::strong_count(&self.s.cold.disabled_set) > 2 {
+                self.s.cold.disabled_set = spare;
+            } else {
+                snap.s.cold.disabled_set = spare;
+            }
         }
         snap.limits = self.limits;
         snap.pages = self.pages;
-        let (epoch, kind, dirty) = (self.epoch, self.epoch_kind, self.dirty);
+        let (epoch, kind, dirty, profile) = (
+            self.epoch,
+            self.epoch_kind,
+            self.dirty,
+            self.profile.clone(),
+        );
         j.moves.clone_from(&self.moves);
         j.candidates.clone_from(&self.broad.candidates);
         if preserve_reads {
@@ -1115,6 +1146,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut reclaimed_disabled = None;
         if result.is_err() {
             self.combiners = combiners;
+            self.profile = profile;
             if preserve_reads
                 && !Arc::ptr_eq(&self.s.cold.disabled_set, &snap.s.cold.disabled_set)
                 && !Arc::ptr_eq(&self.s.cold.disabled_set, &j.empty.cold.disabled_set)
@@ -1206,10 +1238,21 @@ mod tests {
         }
         w.sync_queries().unwrap();
         assert_eq!(w.broad.table.len(), 1);
+        let mut near = World3dSnapshot::default();
+        w.capture_snapshot(&mut near);
         w.sync_body_transform(a, Vec3::X * 100., Quat::IDENTITY, false)
             .unwrap();
         w.sync_queries().unwrap();
         assert_eq!(w.broad.table.len(), 0);
+        let mut far = World3dSnapshot::default();
+        w.capture_snapshot(&mut far);
+        for _ in 0..32 {
+            for (snapshot, n) in [(&near, 1), (&far, 0)] {
+                w.restore_snapshot(snapshot).unwrap();
+                assert_eq!(w.broad.table.len(), n);
+                assert_eq!(w.broad.keys.len(), n);
+            }
+        }
     }
     #[test]
     fn failed_core_restore_does_not_republish_the_old_epoch() {

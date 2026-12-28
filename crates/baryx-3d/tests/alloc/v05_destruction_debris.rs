@@ -555,3 +555,78 @@ fn recycled_order_logged_step_allocations() {
     w.reserve_rollback_capacity(4, 4, 8, 2).unwrap();
     assert_steady(|| w.step(1. / 60.).unwrap());
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn independent_sleeping_slabs_recycle_across_restore() {
+    crate::measure();
+    let dt = 1. / 64.;
+    let mut w = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            sleep_time_threshold: dt,
+            substeps: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    w.reserve_rollback_capacity(64, 64, 128, 4).unwrap();
+    for i in 0..64 {
+        let b = w
+            .create_body(BodyDesc3d::dynamic_at(Vec3::X * (i as f32 * 3.)))
+            .unwrap();
+        w.attach_shape(
+            b,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+    }
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    assert_steady(|| {
+        w.step(dt).unwrap();
+        assert_eq!(w.awake_dynamic_body_count(), 0);
+        w.restore_snapshot(&snap).unwrap();
+    });
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn debris_activation_reuses_disabled_storage_while_snapshot_is_pinned() {
+    crate::measure();
+    let mut w = World3d::new();
+    let sh = cube(Vec3::ZERO);
+    let mut pool = DebrisPool3d::prewarm(&mut w, 4, Vec3::ZERO, &sh, CollisionFilter::ALL).unwrap();
+    w.reserve_rollback_capacity(8, 8, 32, 8).unwrap();
+    let mut snap = World3dSnapshot::default();
+    let mut state = DebrisPoolState3d::default();
+    pool.capture_snapshot(&mut state);
+    w.capture_snapshot(&mut snap);
+    assert_steady(|| {
+        pool.spawn(&mut w, 0, BodyDesc3d::dynamic_at(Vec3::Y), sh.clone())
+            .unwrap();
+        pool.restore_snapshot(&state).unwrap();
+        w.restore_snapshot(&snap).unwrap();
+    });
+}
+
+#[cfg(all(feature = "std", feature = "articulation"))]
+#[test]
+fn link_publications_recycle_across_query_and_world_restore() {
+    crate::measure();
+    let mut w = World3d::new();
+    let base = Base::Floating(LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::ONE));
+    let tree = ArticulationTree::new(base, Transform3::IDENTITY).unwrap();
+    let id = w.create_articulation(tree).unwrap();
+    let link = w.articulation_link(id, 0).unwrap();
+    w.attach_articulation_shape(link, cube(Vec3::ZERO)).unwrap();
+    w.reserve_rollback_capacity(8, 8, 32, 8).unwrap();
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let mut query = w.capture_query_snapshot();
+    assert_steady(|| {
+        w.step(1. / 60.).unwrap();
+        w.capture_query_snapshot_into(&mut query);
+        w.restore_snapshot(&snap).unwrap();
+    });
+}

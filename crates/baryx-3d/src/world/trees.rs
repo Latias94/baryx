@@ -177,6 +177,8 @@ enum End {
 struct Row {
     point_index: usize,
     extra_load: f32,
+    applied_tangent: Vec3,
+    applied_angular: Vec3,
     cache: Impulse,
     ends: [End; 2],
     scale: ContactMassScale3d,
@@ -199,7 +201,10 @@ enum TreeStep {
     Independent(Vec3),
     Coupled([f64; 6]),
 }
+#[derive(Default)]
 struct LinkSweep {
+    // Increments relative to the initial pivot, on this tree's substep grid.
+    path: Vec<(Vec3, Quat)>,
     start: DVec3,
     rotation: Quat,
     bounds: Aabb3,
@@ -353,15 +358,25 @@ impl<P: WorldPos3> Trees<P> {
                 .map(|c| &c.desc),
         ))
     }
-    pub(super) fn shape_desc(&self, id: ShapeId) -> Res<&ShapeDesc3d> {
+    pub(super) fn collider_at(
+        &self,
+        id: ShapeId,
+        origin: DVec3,
+    ) -> Res<(&ShapeDesc3d, Transform3)> {
+        let (entry, collider) = self.collider(id)?;
+        let desc = &collider.desc;
+        let mut frame = entry.tree.link_world_pose(collider.link)?;
+        frame.p = entry.origin.to_dvec3().offset(frame.p).sub_to_f32(origin);
+        Ok((desc, frame * desc.local_transform))
+    }
+    fn collider(&self, id: ShapeId) -> Res<(&Entry<P>, &Collider)> {
         let &(i, j) = self.link_indices.get(id.index as usize).ok_or(BAD)?;
-        let shape = self
-            .entries
-            .get(i)
-            .and_then(|e| e.shapes.get(j))
-            .ok_or(BAD)?;
-        check(shape.id == id)?;
-        Ok(&shape.desc)
+        let entry = self.entries.get(i).ok_or(BAD)?;
+        let shape = entry.shapes.get(j).filter(|c| c.id == id).ok_or(BAD)?;
+        Ok((entry, shape))
+    }
+    pub(super) fn shape_desc(&self, id: ShapeId) -> Res<&ShapeDesc3d> {
+        Ok(&self.collider(id)?.1.desc)
     }
     pub(super) fn fixed_base(&self, id: ArticulationLinkId) -> Res<bool> {
         Ok(id.1 == 0 && !self.get(id.0)?.tree.is_floating())
@@ -378,17 +393,17 @@ impl<P: WorldPos3> Trees<P> {
         self.steps = 0;
         self.pairs_emitted = 0;
         self.any_bounced = false;
-        self.sweeps.clear();
         self.rows_ready = false;
     }
     // Record collider frames before the first push. All samples contribute to
     // the broad phase, including motion around an offset link pivot.
-    fn sample_sweeps(&mut self, first: bool) -> Res {
-        if first {
-            self.sweeps.clear();
-            rollback::reserve(&mut self.sweeps, self.shape_ids.live_count())?;
+    fn sample_sweeps(&mut self, step: Option<u32>) -> Res {
+        if step.is_none() {
+            rollback::reserve(&mut self.sweeps, self.shape_ids.high_water_mark())?;
+            self.sweeps
+                .resize_with(self.shape_ids.high_water_mark(), Default::default);
         }
-        let mut index = 0;
+
         for e in &self.entries {
             for c in e.shapes.iter() {
                 if c.desc.shape.is_empty() {
@@ -396,23 +411,29 @@ impl<P: WorldPos3> Trees<P> {
                 }
                 let frame = e.tree.link_world_pose(c.link)?;
                 let local = c.desc.local_transform;
-                let pose = frame * local;
+                let index = c.id.index as usize;
                 let pivot = e.origin.to_dvec3().offset(frame.p);
                 let b = c.desc.shape.compute_aabb(local);
                 let radius = b.min.abs().max(b.max.abs()).length();
                 let extent = Vec3::splat(radius);
                 let bounds = Aabb3::from_f64_offset(Aabb3::new(-extent, extent), pivot);
-                if first {
-                    self.sweeps.push(LinkSweep {
-                        start: pivot.offset(frame.q.rotate(local.p)),
-                        rotation: pose.q,
-                        bounds,
-                    });
+                let sweep = self.sweeps.get_mut(index).ok_or(BAD)?;
+                if let Some(step) = step {
+                    if step < e.steps {
+                        sweep.bounds = sweep.bounds.union(bounds);
+                        let rotation = if frame.q == sweep.rotation {
+                            Quat::IDENTITY
+                        } else {
+                            (frame.q * sweep.rotation.conjugate()).normalize()
+                        };
+                        sweep.path.push((pivot.sub_to_f32(sweep.start), rotation));
+                    }
                 } else {
-                    let sweep = self.sweeps.get_mut(index).ok_or(BAD)?;
-                    sweep.bounds = sweep.bounds.union(bounds);
+                    sweep.path.clear();
+                    sweep.start = pivot;
+                    sweep.rotation = frame.q;
+                    sweep.bounds = bounds;
                 }
-                index += 1;
             }
         }
         Ok(())
@@ -421,32 +442,34 @@ impl<P: WorldPos3> Trees<P> {
         &self,
         area: Aabb3,
         origin: DVec3,
-        mut visit: impl FnMut(ArticulationLinkId, ShapeId, &ShapeDesc3d, Transform3, Transform3) -> Res,
+        mut visit: impl FnMut(
+            ArticulationLinkId,
+            ShapeId,
+            &ShapeDesc3d,
+            Transform3,
+            &[(Vec3, Quat)],
+        ) -> Res,
     ) -> Res {
-        let mut samples = self.sweeps.iter();
         for e in &self.entries {
             for c in e.shapes.iter() {
                 if c.desc.shape.is_empty() {
                     continue;
                 }
-                let sample = samples.next().ok_or(BAD)?;
+                let sample = self.sweeps.get(c.id.index as usize).ok_or(BAD)?;
                 if e.quarantined || !sample.bounds.intersects(area) {
                     continue;
                 }
-                let frame = e.tree.link_world_pose(c.link)?;
-                let local = c.desc.local_transform;
                 let start = Transform3 {
                     p: sample.start.sub_to_f32(origin),
                     q: sample.rotation,
                 };
-                let end = Transform3 {
-                    p: host::subtract(e.origin.to_dvec3(), origin)
-                        .offset(frame.p)
-                        .offset(frame.q.rotate(local.p))
-                        .sub_to_f32(DVec3::ZERO),
-                    q: frame.q * local.q,
-                };
-                visit(ArticulationLinkId(e.id, c.link), c.id, &c.desc, start, end)?;
+                visit(
+                    ArticulationLinkId(e.id, c.link),
+                    c.id,
+                    &c.desc,
+                    start,
+                    &sample.path,
+                )?;
             }
         }
         Ok(())
@@ -462,6 +485,9 @@ impl<P: WorldPos3> Trees<P> {
     }
     pub(super) fn len(&self) -> usize {
         self.entries.len()
+    }
+    pub(super) fn quarantined(&self, index: usize) -> bool {
+        self.entries[index].quarantined
     }
     pub(super) fn entry_parts(
         &self,
@@ -589,6 +615,16 @@ impl<P: WorldPos3> Trees<P> {
                 .map(|e| e.tree.state_bytes())
                 .sum::<usize>()
     }
+    // Only the live writer owns retired publications. Snapshot slots must not
+    // pin a second reference to the same spare on their next capture.
+    pub(super) fn retain_displaced_publication(&mut self, next: &Self) {
+        if !Arc::ptr_eq(&self.link_bvh, &next.link_bvh)
+            && Arc::strong_count(&self.link_bvh) > 1
+            && self.link_bvh.leaf_count() != 0
+        {
+            self.link_buffers.push(self.link_bvh.clone());
+        }
+    }
     pub fn copy_to(&self, d: &mut Self) {
         d.clear_step();
         self.ids.copy_into(&mut d.ids);
@@ -622,8 +658,8 @@ impl<P: WorldPos3> Trees<P> {
             // `rebuild_links` to allocate a fresh BVH after the snapshot is dropped.
             d.link_buffers.retain(|b| !Arc::ptr_eq(b, &self.link_bvh));
             let prev = ::core::mem::replace(&mut d.link_bvh, Arc::clone(&self.link_bvh));
-            if Arc::strong_count(&prev) == 1
-                && prev.leaf_count() > 0
+            if prev.leaf_count() > 0
+                && Arc::strong_count(&prev) == 1
                 && !d.link_buffers.iter().any(|b| Arc::strong_count(b) == 1)
             {
                 d.link_buffers.push(prev);
@@ -991,7 +1027,8 @@ impl<P: WorldPos3> World3dCore<P> {
         linear: Vec3,
         angular: Vec3,
     ) -> Res {
-        let e = self.s.trees.get_mut(id.0)?;
+        let i = self.s.trees.live_link(id)?;
+        let e = &mut self.s.trees.entries[i];
         e.tree
             .apply_external_impulse(id.1, p.sub_to_f32(e.origin), linear, angular)?;
         e.wake();
@@ -1008,7 +1045,8 @@ impl<P: WorldPos3> World3dCore<P> {
         angular: Vec3,
     ) -> Res {
         check(link_a.0 == link_b.0)?;
-        let e = self.s.trees.get_mut(link_a.0)?;
+        let i = self.s.trees.live_link(link_a)?;
+        let e = &mut self.s.trees.entries[i];
         let origin = e.origin;
         e.tree.apply_paired_impulse(
             link_a.1,

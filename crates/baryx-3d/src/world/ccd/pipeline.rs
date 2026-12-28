@@ -33,6 +33,30 @@ impl<P: WorldPos3> World3dCore<P> {
                     Ok((self.s.sim(slot), 1.))
                 }
             };
+            #[cfg(feature = "articulation")]
+            if e.sensor_shape.generation & 1 == 0 || e.visitor_shape.generation & 1 == 0 {
+                let (link, body, rigid) = if e.sensor_shape.generation & 1 == 0 {
+                    (e.sensor_shape, e.visitor_body, e.visitor_shape)
+                } else {
+                    (e.visitor_shape, e.sensor_body, e.sensor_shape)
+                };
+                let (sim, cutoff) = endpoint(body)?;
+                if time < cutoff {
+                    let desc = self.s.shape(rigid)?.data();
+                    let origin = instance(sim, desc);
+                    let (target, pose) = self.s.trees.collider_at(link, origin)?;
+                    if !geom::overlap_shape_3d(
+                        &desc.shape,
+                        relative_instance(sim, desc, origin),
+                        &target.shape,
+                        pose,
+                        self.s.config.simd_mode,
+                    ) {
+                        self.s.sensors.passes.push((time, e));
+                    }
+                }
+                continue;
+            }
             let (a, ta) = endpoint(e.sensor_body)?;
             let (b, tb) = endpoint(e.visitor_body)?;
             if time >= min_f32(ta, tb) {
@@ -1147,7 +1171,11 @@ impl<P: WorldPos3> World3dCore<P> {
             if n == Vec3::ZERO {
                 return Ok(());
             }
-            let p = b.com().add_f32(v.delta_pos + hit.lever);
+            // ABA stores the committed link frame. Transport the impact arm and
+            // impulse directions together so both velocity and mass use the TOI pose.
+            let frame = self.articulation_link_pose(link)?;
+            let to_end = (frame.q * hit.target_motion.1.conjugate()).normalize();
+            let p = frame.p.add_f32(to_end.rotate(hit.target_lever));
             let locks = self.s.slot(b.id)?.locked_axes().0;
             let mut candidate = *v;
             let mut approach_speed = 0.;
@@ -1158,8 +1186,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 .trees
                 .solve_ccd_contact(link, p, &mut self.events, |tree, point| {
                     let v = &mut candidate;
-                    let velocity = tree.link_velocity_at_point(link.1, point)?;
-                    let other_mass = tree.link_impulse_response(link.1, point, n)?;
+                    let velocity = to_end.inv_rotate(tree.link_velocity_at_point(link.1, point)?);
+                    let other_mass = tree.link_impulse_response(link.1, point, to_end.rotate(n))?;
                     let relative = v.lin_vel + v.ang_vel.cross(hit.lever) - velocity;
                     let speed = relative.dot(n);
                     let mut rigid = BodySim3d {
@@ -1192,7 +1220,11 @@ impl<P: WorldPos3> World3dCore<P> {
                         if hit.friction > 0. {
                             let (tangent, slip) = hit.tangent(n, relative)?;
                             if tangent != Vec3::ZERO {
-                                let kt = tree.link_impulse_response(link.1, point, tangent)?;
+                                let kt = tree.link_impulse_response(
+                                    link.1,
+                                    point,
+                                    to_end.rotate(tangent),
+                                )?;
                                 let (linear, angular, mass) = response(tangent, kt);
                                 if mass > 0. {
                                     let jt = min_f32(hit.friction * impulse, slip / mass);
@@ -1208,7 +1240,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                 && v.ang_vel.is_finite()
                                 && transmitted.is_finite(),
                         )?;
-                        return Ok(Some(transmitted));
+                        return Ok(Some(to_end.rotate(transmitted)));
                     }
                     Ok(None)
                 })?

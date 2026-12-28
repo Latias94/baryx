@@ -355,7 +355,8 @@ impl Row {
             return Ok(false);
         }
         self.apply(v, n * dp, Vec3::ZERO)?;
-        self.extra_load += self.cache.lambda + dp;
+        // Propagation precedes warm starting. The cached load was never applied.
+        self.extra_load += dp;
         self.propagate_lambda = flush_subnormal_f32(self.propagate_lambda + dp);
         if let Some((_, approach)) = &mut self.hit {
             *approach = max_f32(*approach, speed);
@@ -472,6 +473,8 @@ impl Row {
                         self.apply(v, n * delta, Vec3::ZERO)?;
 
                         self.extra_load += self.cache.lambda + delta;
+                        self.applied_tangent += self.cache.tangent;
+                        self.applied_angular += self.cache.angular;
                         self.cache.lambda = 0.;
                         self.cache.tangent = Vec3::ZERO;
                         self.cache.angular = Vec3::ZERO;
@@ -496,6 +499,8 @@ impl Row {
         }
         if cfg.enable_restitution_propagation && self.propagate_lambda > 0.0 {
             if self.cache.lambda <= 0.0 {
+                self.applied_tangent += self.cache.tangent;
+                self.applied_angular += self.cache.angular;
                 self.cache.tangent = Vec3::ZERO;
                 self.cache.angular = Vec3::ZERO;
             }
@@ -576,9 +581,10 @@ impl<P: WorldPos3> World3dCore<P> {
         let t = &mut self.s.trees;
         t.dt = dt;
         if !ready {
-            t.sweeps.clear();
-            if cfg.enable_dynamic_ccd {
-                t.sample_sweeps(true)?;
+            if cfg.enable_dynamic_ccd || !self.s.passage.surfaces.is_empty() {
+                t.sample_sweeps(None)?;
+            } else {
+                t.sweeps.clear();
             }
         }
         t.steps = max_steps;
@@ -1064,7 +1070,7 @@ impl<P: WorldPos3> Trees<P> {
             }
         }
         if !self.sweeps.is_empty() {
-            self.sample_sweeps(false)?;
+            self.sample_sweeps(Some(step))?;
         }
         for (_, v, steps) in &mut self.late {
             if step >= *steps {
@@ -1117,11 +1123,7 @@ impl<P: WorldPos3> Trees<P> {
         }
         Ok(())
     }
-    pub(in crate::world) fn commit_substep(
-        &mut self,
-        cfg: SolverConfig,
-        events: &mut StepEvents,
-    ) -> Res {
+    pub(in crate::world) fn commit_substep(&mut self, events: &mut StepEvents) -> Res {
         self.cache.clear();
         for r in &self.rows {
             if r.ends
@@ -1134,7 +1136,6 @@ impl<P: WorldPos3> Trees<P> {
             let normal_impulse = r.cache.lambda + r.extra_load;
             if let Some(([body_a, body_b], approach_speed)) = r.hit
                 && normal_impulse > 0.
-                && solver::meets_hit_event_threshold(cfg, approach_speed)
             {
                 let [shape_a, shape_b] = r.cache.key.0;
                 events.contacts.push(ContactEvent {
@@ -1198,10 +1199,11 @@ impl<P: WorldPos3> Trees<P> {
             };
             for row in group {
                 result.point_loads[row.point_index] = row.cache.lambda + row.extra_load;
-                result.friction -= row.cache.tangent;
-                let twist = row.cache.angular.dot(row.cache.n);
+                result.friction -= row.applied_tangent + row.cache.tangent;
+                let angular = row.applied_angular + row.cache.angular;
+                let twist = angular.dot(row.cache.n);
                 result.twist += twist;
-                result.rolling -= row.cache.angular - row.cache.n * twist;
+                result.rolling -= angular - row.cache.n * twist;
             }
             result.load = result.point_loads.iter().sum();
             if result.load > 0. || group.iter().any(|row| row.gap <= 0.) {
@@ -1228,7 +1230,7 @@ impl<P: WorldPos3> Trees<P> {
             }
         }
     }
-    pub(in crate::world) fn dedup_hits(&self, events: &mut StepEvents) {
+    pub(in crate::world) fn dedup_hits(&self, cfg: SolverConfig, events: &mut StepEvents) {
         let contacts = &mut events.contacts;
         let hits = &mut contacts[self.hit_start..];
         hits.sort_unstable_by(|a, b| {
@@ -1272,7 +1274,17 @@ impl<P: WorldPos3> Trees<P> {
                 *approach_speed = max_f32(*approach_speed, speed);
             }
         }
-        contacts.truncate(end);
+        let mut i = self.hit_start;
+        for j in self.hit_start..end {
+            if let ContactEventKind::Hit { approach_speed, .. } = contacts[j].kind
+                && !solver::meets_hit_event_threshold(cfg, approach_speed)
+            {
+                continue;
+            }
+            contacts[i] = contacts[j];
+            i += 1;
+        }
+        contacts.truncate(i);
     }
 
     // Absorb large floating-base root displacements (> 16 m) into high-precision `entry.origin`
@@ -1490,7 +1502,7 @@ mod coupling_oracles {
         .unwrap();
         assert!(t.entries[0].quarantined);
         assert_eq!(states[0].lin_vel, Vec3::ZERO);
-        t.dedup_hits(&mut w.events);
+        t.dedup_hits(w.s.config, &mut w.events);
         t.finish_tick(0.01, cfg, Vec3::ZERO, &mut w.events, &mut states)
             .unwrap();
         assert!(
@@ -1682,14 +1694,23 @@ mod coupling_oracles {
             let origin = Vec3::new(0.25, -0.375, 0.125);
             let mut seen = 0;
             w.s.trees
-                .ccd_link_sweeps(area, origin.to_dvec3(), |link, _, _, a, b| {
+                .ccd_link_sweeps(area, origin.to_dvec3(), |link, _, _, a, path| {
+                    let &(p, q) = path.last().unwrap();
+                    let b = Transform3 {
+                        p: a.p + p,
+                        q: q * a.q,
+                    };
                     seen += 1;
                     assert_eq!(link, l);
-                    assert_eq!(a.p, (start * local).p - origin);
+                    assert_eq!(a.p, start.p - origin);
+                    assert_eq!((a * local).p, (start * local).p - origin);
                     assert_eq!(a.q, start.q);
                     let end = w.articulation_link_pose(l)?;
-                    assert_eq!(b.q, end.q);
-                    assert!((b.p - (end.p + end.q.rotate(local.p) - origin)).length() < 1e-6);
+                    assert!((b.q.rotate(Vec3::X) - end.q.rotate(Vec3::X)).length() < 1e-6);
+                    assert!((b.p - (end.p - origin)).length() < 1e-6);
+                    assert!(
+                        ((b * local).p - (end.p + end.q.rotate(local.p) - origin)).length() < 1e-6
+                    );
                     if !rotating {
                         assert_eq!(b.p, Vec3::Y - origin);
                     }
@@ -1698,5 +1719,248 @@ mod coupling_oracles {
                 .unwrap();
             assert_eq!(seen, 1);
         }
+    }
+
+    fn moving_link(
+        w: &mut World3d,
+        p: Vec3,
+        linear: Vec3,
+        angular: Vec3,
+        shape: ShapeDesc3d,
+    ) -> ArticulationLinkId {
+        let pose = Transform3 {
+            p,
+            q: Quat::IDENTITY,
+        };
+        let mut tree = ArticulationTree::new(
+            Base::Floating(LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::ONE)),
+            pose,
+        )
+        .unwrap();
+        tree.set_base_state(pose, SpatialVec6 { linear, angular })
+            .unwrap();
+        let id = w.create_articulation(tree).unwrap();
+        let link = w.articulation_link(id, 0).unwrap();
+        w.attach_articulation_shape(link, shape).unwrap();
+        link
+    }
+    fn bullet(w: &mut World3d, p: Vec3, v: Vec3, r: f32) -> BodyId {
+        let mut body = BodyDesc3d::dynamic_at(p);
+        body.is_bullet = true;
+        body.linear_velocity = v;
+        let id = w.create_body(body).unwrap();
+        w.attach_shape(id, ball(r)).unwrap();
+        w.set_body_mass_properties(id, 1., Vec3::ZERO, SymMat3::from_diagonal(Vec3::ONE))
+            .unwrap();
+        id
+    }
+    #[test]
+    fn translating_head_on_impact_uses_instantaneous_link_arm_and_hook_point() {
+        struct Hook {
+            sensor: bool,
+            point: ::core::cell::Cell<Option<DVec3>>,
+        }
+        impl PhysicsHooks3d for Hook {
+            fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+                self.point.set(Some(c.positions[0]));
+                if self.sensor {
+                    c.mode = ContactResponseMode::Sensor;
+                }
+            }
+        }
+        for sensor in [false, true] {
+            let mut w = world();
+            let link = moving_link(
+                &mut w,
+                Vec3::X * 2.,
+                Vec3::new(-48., 8., 0.),
+                Vec3::ZERO,
+                ball(0.5),
+            );
+            let id = bullet(&mut w, -Vec3::X * 2., Vec3::new(48., 8., 0.), 0.5);
+            let hook = Hook {
+                sensor,
+                point: Default::default(),
+            };
+            w.step_with_hooks(1. / 16., &hook).unwrap();
+            let point = hook.point.get().unwrap();
+            assert!(
+                point.x.abs() < 1e-4 && (point.y - 0.25).abs() < 1e-4,
+                "{point:?}"
+            );
+            let v = w.articulation_link_velocity(link).unwrap();
+            let (linear, angular) = w.body_velocity(id).unwrap();
+            assert!(
+                v.angular.length() < 1e-4 && angular.length() < 1e-4,
+                "{v:?} {angular:?}"
+            );
+            if sensor {
+                assert_eq!(linear.x, 48.);
+                assert_eq!(
+                    w.events
+                        .sensors
+                        .iter()
+                        .map(|e| e.entered)
+                        .collect::<Vec<_>>(),
+                    [true, false]
+                );
+            } else {
+                assert!(
+                    linear.x.abs() < 1e-3 && v.linear.x.abs() < 1e-3,
+                    "{linear:?} {v:?}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn eccentric_link_hits_bullet_outside_endpoint_chord() {
+        for (angle, mid) in [
+            (
+                ::core::f32::consts::FRAC_PI_2,
+                (Vec3::X + Vec3::Y).normalize_or_zero(),
+            ),
+            (::core::f32::consts::TAU, -Vec3::X),
+        ] {
+            let mut w = world();
+            let mut d = ball(0.08);
+            d.local_transform.p = Vec3::X;
+            let link = moving_link(&mut w, Vec3::ZERO, Vec3::ZERO, Vec3::Z * (16. * angle), d);
+
+            let id = bullet(&mut w, mid - Vec3::Z, Vec3::Z * 32., 0.08);
+            w.step(1. / 16.).unwrap();
+            assert!(w.body_velocity(id).unwrap().0.z < 32.);
+            assert!(w.articulation_link_velocity(link).unwrap().linear.z > 0.);
+        }
+    }
+    #[test]
+    fn hit_threshold_applies_to_peak_speed_after_summing_substep_loads() {
+        let mut w = world();
+        let mut shape = ball(0.5);
+        shape.enable_hit_events = true;
+        let floor = w.create_body(BodyDesc3d::static_at(-Vec3::Y)).unwrap();
+        w.attach_shape(floor, shape).unwrap();
+        moving_link(&mut w, Vec3::ZERO, -Vec3::Y * 2., Vec3::ZERO, ball(0.5));
+        w.step(1. / 60.).unwrap();
+        let t = &mut w.s.trees;
+        let mut events = StepEvents::default();
+        t.hit_start = 0;
+        for (speed, load) in [(2., 3.), (0.5, 4.)] {
+            let row = &mut t.rows[0];
+            row.hit.as_mut().unwrap().1 = speed;
+            row.cache.lambda = load;
+            row.extra_load = 0.;
+            t.commit_substep(&mut events).unwrap();
+        }
+        t.dedup_hits(w.s.config, &mut events);
+        assert_eq!(events.contacts.len(), 1);
+        assert!(matches!(
+            events.contacts[0].kind,
+            ContactEventKind::Hit {
+                normal_impulse: 7.,
+                approach_speed: 2.
+            }
+        ));
+    }
+    #[test]
+    fn quarantined_articulation_roundtrips_and_rejects_impulses() {
+        let mut w = world();
+        let id = floating_tree(&mut w);
+        let link = w.articulation_link(id, 0).unwrap();
+        w.s.trees.entries[0].quarantined = true;
+        let digest = w.state_digest(DigestMode::ExactInternal).unwrap();
+        let mut bytes = Vec::new();
+        w.encode_binary_state(&mut bytes).unwrap();
+        let mut copy = world();
+        copy.decode_binary_state(&bytes).unwrap();
+        assert!(
+            copy.apply_articulation_link_impulse(link, Vec3::ZERO, Vec3::X, Vec3::ZERO)
+                .is_err()
+        );
+        assert_eq!(
+            copy.state_digest(DigestMode::ExactInternal).unwrap(),
+            digest
+        );
+        let mut encoded = Vec::new();
+        copy.encode_binary_state(&mut encoded).unwrap();
+        assert_eq!(bytes, encoded);
+    }
+    #[test]
+    fn one_way_plane_blocks_frontal_link_after_speculative_gap() {
+        for q in [
+            Quat::IDENTITY,
+            Quat::from_axis_angle(Vec3::Z, ::core::f32::consts::FRAC_PI_2),
+        ] {
+            let mut w = world();
+            w.s.config.substeps = 4;
+            let n = q.rotate(Vec3::Y);
+            let center = -n * 4.;
+            let mut floor = BodyDesc3d::static_at(center);
+            floor.rotation = q;
+            let body = w.create_body(floor).unwrap();
+            let platform = w
+                .attach_shape(
+                    body,
+                    ShapeDesc3d::new(Shape3d::HalfSpace(
+                        HalfSpace3d::try_new(Vec3::Y, 0.).unwrap(),
+                    )),
+                )
+                .unwrap();
+            w.set_one_way_surface(platform, Some(OneWaySurface3d { normal: Vec3::Y }))
+                .unwrap();
+            let link = moving_link(&mut w, center + n * 0.525, -n * 10., Vec3::ZERO, ball(0.5));
+            w.step(1. / 60.).unwrap();
+            assert!(w.s.passage.links.is_empty());
+            assert!(w.articulation_link_velocity(link).unwrap().linear.dot(n) > -1.);
+        }
+    }
+    #[test]
+    fn dynamic_link_constraint_precedes_ground_without_rigid_batches() {
+        #[derive(Clone)]
+        struct Press([BodyId; 1], ArticulationLinkId, bool);
+        impl UserConstraint for Press {
+            fn bodies(&self) -> &[BodyId] {
+                &self.0
+            }
+            fn prepare_step(&mut self, ctx: &mut ConstraintStageContext<'_>) {
+                assert_eq!(self.2, ctx.step == 0);
+                ctx.rows_mut()[0].max_impulse = 1.;
+            }
+            fn solve_rows(&mut self, ctx: &mut ConstraintStageContext<'_>) {
+                ctx.rows_mut()[0].impulse = 1.;
+            }
+        }
+        impl UserConstraint3d for Press {
+            fn jacobian(&self, _: usize, _: BodyId) -> (Vec3, Vec3) {
+                (Vec3::Y, Vec3::ZERO)
+            }
+            fn articulation_support_links(&self, out: &mut Vec<ArticulationLinkId>) {
+                out.extend([self.1, self.1]);
+            }
+            fn sync_live_articulation_supports(&mut self, live: &[ArticulationLinkId]) {
+                self.2 = live == [self.1];
+            }
+            fn link_jacobian(&self, _: usize, _: ArticulationLinkId) -> (Vec3, Vec3) {
+                (-Vec3::Y, Vec3::ZERO)
+            }
+            fn encode_deterministic(&self, _: &mut CanonicalHasher) -> Res {
+                Ok(())
+            }
+        }
+        let mut w = world();
+        let floor = w.create_body(BodyDesc3d::static_at(-Vec3::Y)).unwrap();
+        w.attach_shape(floor, ball(0.5)).unwrap();
+        let link = moving_link(&mut w, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, ball(0.5));
+        let rigid = w.create_body(BodyDesc3d::dynamic_at(Vec3::Y * 5.)).unwrap();
+        w.set_body_mass_properties(rigid, 1., Vec3::ZERO, SymMat3::from_diagonal(Vec3::ONE))
+            .unwrap();
+        w.register_user_constraint(Press([rigid], link, false))
+            .unwrap();
+        w.step(1. / 60.).unwrap();
+        assert!(w.body_velocity(rigid).unwrap().0.y > 0.);
+        assert!(w.articulation_link_pose(link).unwrap().p.y > -0.01);
+        w.s.trees.entries[0].quarantined = true;
+        w.step(1. / 60.).unwrap();
+        w.destroy_articulation(link.articulation()).unwrap();
+        w.step(1. / 60.).unwrap();
     }
 }

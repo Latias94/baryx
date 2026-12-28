@@ -9,6 +9,10 @@ struct Instance<'a> {
     desc: &'a ShapeDesc3d,
     plane: Option<HalfSpace3d>,
     pose: Transform3,
+    // The half-space collision pose is identity after rebasing its equation.
+    // One-way normals and support heights always use the original local frame.
+    surface_pose: Transform3,
+    start_pose: Transform3,
     link_pose: Transform3,
     body_rot: Quat,
     end: End,
@@ -26,6 +30,8 @@ impl<'a> Instance<'a> {
             desc: &c.desc,
             plane: None,
             pose,
+            surface_pose: pose,
+            start_pose: pose,
             link_pose,
             body_rot: Quat::IDENTITY,
             end: End::Link {
@@ -63,6 +69,12 @@ impl<'a> Instance<'a> {
             link: None,
             desc: d,
             plane,
+            surface_pose: pose,
+            start_pose: Transform3 {
+                p: s.sim(slot).com().sub_to_f32(origin)
+                    + base_rot.rotate(d.local_transform.p - sim.center),
+                q: base_rot * d.local_transform.q,
+            },
             pose: if plane.is_some() {
                 Transform3::IDENTITY
             } else {
@@ -218,10 +230,19 @@ impl Patches<'_> {
         {
             let key = (b.shape, link);
             if let Err(i) = self.passage.links.binary_search(&key) {
-                if self
-                    .passage
-                    .behind(b.shape, b.pose, &a.desc.shape, a.pose, self.cfg.linear_slop)
-                {
+                if self.passage.behind(
+                    b.shape,
+                    b.surface_pose,
+                    &a.desc.shape,
+                    a.pose,
+                    self.cfg.linear_slop,
+                ) && self.passage.behind(
+                    b.shape,
+                    b.start_pose,
+                    &a.desc.shape,
+                    a.start_pose,
+                    self.cfg.linear_slop,
+                ) {
                     if geom::overlap_shape_3d(
                         &a.desc.shape,
                         a.pose,
@@ -308,6 +329,8 @@ impl Patches<'_> {
             self.rows.push(Row {
                 point_index: index,
                 extra_load: 0.,
+                applied_tangent: Vec3::ZERO,
+                applied_angular: Vec3::ZERO,
                 cache: Impulse {
                     key: Key(shapes, sub, p.feature_id),
                     n: -edit.normal,
@@ -575,7 +598,13 @@ impl<P: WorldPos3> Trees<P> {
         for &(_, i, other) in &broad.candidates {
             let (tree, shape) = broad.indices[i];
             let e = &self.entries[tree];
-            let a = Instance::link(tree, e, &e.shapes[shape], e.origin)?;
+            let mut a = Instance::link(tree, e, &e.shapes[shape], e.origin)?;
+            if !step_zero && let Some(sample) = self.sweeps.get(a.shape.index as usize) {
+                a.start_pose = Transform3 {
+                    p: sample.start.sub_to_f32(e.origin.to_dvec3()),
+                    q: sample.rotation,
+                } * a.desc.local_transform;
+            }
             let b = match other {
                 Other::Link(j) => {
                     let (idx, c) = broad.indices[j];

@@ -720,21 +720,25 @@ impl PersistentIslandGraph {
                 ..BodyIslandLink::EMPTY
             };
         }
-        for (a, b) in edges {
-            if self
-                .bodies
-                .get(a as usize)
-                .is_some_and(|link| link.splitting)
-                && self
-                    .bodies
-                    .get(b as usize)
-                    .is_some_and(|link| link.splitting)
-            {
-                self.link_bodies(a, b);
+        struct SplitGuard<'a>(&'a mut PersistentIslandGraph);
+        impl Drop for SplitGuard<'_> {
+            fn drop(&mut self) {
+                for &b in &self.0.members {
+                    self.0.bodies[b as usize].splitting = false;
+                }
             }
         }
-        for &b in &self.members {
-            self.bodies[b as usize].splitting = false;
+        let guard = SplitGuard(self);
+        for (a, b) in edges {
+            if [a, b].into_iter().all(|i| {
+                guard
+                    .0
+                    .bodies
+                    .get(i as usize)
+                    .is_some_and(|link| link.splitting)
+            }) {
+                guard.0.link_bodies(a, b);
+            }
         }
         Some(id)
     }
@@ -806,4 +810,21 @@ fn dirty_islands_coalesce_and_unlink_before_slot_reuse() {
         assert_eq!(g.split_one_island([]), Some(expected));
     }
     assert_eq!(g.next_split(), None);
+}
+
+#[cfg(all(test, panic = "unwind"))]
+#[test]
+fn interrupted_split_clears_component_membership_marks() {
+    extern crate std;
+    let mut graph = PersistentIslandGraph::new();
+    for i in 0..2 {
+        graph.try_add_body(i, true).unwrap();
+    }
+    let id = graph.link_bodies(0, 1).unwrap();
+    graph.mark_edge_removed(id);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        graph.split_one_island(core::iter::from_fn(|| panic!("edge source stopped")));
+    }));
+    assert!(result.is_err());
+    assert!(graph.bodies.iter().all(|link| !link.splitting));
 }

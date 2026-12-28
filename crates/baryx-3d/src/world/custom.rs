@@ -85,6 +85,9 @@ pub trait UserConstraint3d: UserConstraint + Send + Sync {
     /// links are ignored. Include persistent support choices in encode_deterministic.
     #[cfg(feature = "articulation")]
     fn articulation_support_links(&self, _out: &mut Vec<ArticulationLinkId>) {}
+    /// Synchronize transient support state with the deduplicated live links before preparation.
+    #[cfg(feature = "articulation")]
+    fn sync_live_articulation_supports(&mut self, _live: &[ArticulationLinkId]) {}
     /// World-space row Jacobian at the link center of mass, linear part first.
     #[cfg(feature = "articulation")]
     fn link_jacobian(&self, _row: usize, _link: ArticulationLinkId) -> (Vec3, Vec3) {
@@ -731,6 +734,11 @@ impl Custom {
             #[cfg(feature = "articulation")]
             {
                 b.links.resolved.retain(|&(i, _)| s.trees.support_awake(i));
+                b.links.reported.clear();
+                b.links
+                    .reported
+                    .extend(b.links.resolved.iter().map(|&(_, id)| id));
+                b.object.sync_live_articulation_supports(&b.links.reported);
                 for &(i, link) in &b.links.resolved {
                     let owner = link.0.solver_owner();
                     if !b.owners.contains(&owner) {

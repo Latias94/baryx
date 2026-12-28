@@ -551,48 +551,48 @@ fn diff_joint_kind_3d<P: WorldPos3>(
             check_joint(
                 id,
                 "pulley.ground_anchor_a.x",
-                p1.ground_anchor_a.x.to_bits(),
-                p2.ground_anchor_a.x.to_bits(),
+                f64_bits(p1.ground_anchor_a.x),
+                f64_bits(p2.ground_anchor_a.x),
             )
         })
         .or_else(|| {
             check_joint(
                 id,
                 "pulley.ground_anchor_a.y",
-                p1.ground_anchor_a.y.to_bits(),
-                p2.ground_anchor_a.y.to_bits(),
+                f64_bits(p1.ground_anchor_a.y),
+                f64_bits(p2.ground_anchor_a.y),
             )
         })
         .or_else(|| {
             check_joint(
                 id,
                 "pulley.ground_anchor_a.z",
-                p1.ground_anchor_a.z.to_bits(),
-                p2.ground_anchor_a.z.to_bits(),
+                f64_bits(p1.ground_anchor_a.z),
+                f64_bits(p2.ground_anchor_a.z),
             )
         })
         .or_else(|| {
             check_joint(
                 id,
                 "pulley.ground_anchor_b.x",
-                p1.ground_anchor_b.x.to_bits(),
-                p2.ground_anchor_b.x.to_bits(),
+                f64_bits(p1.ground_anchor_b.x),
+                f64_bits(p2.ground_anchor_b.x),
             )
         })
         .or_else(|| {
             check_joint(
                 id,
                 "pulley.ground_anchor_b.y",
-                p1.ground_anchor_b.y.to_bits(),
-                p2.ground_anchor_b.y.to_bits(),
+                f64_bits(p1.ground_anchor_b.y),
+                f64_bits(p2.ground_anchor_b.y),
             )
         })
         .or_else(|| {
             check_joint(
                 id,
                 "pulley.ground_anchor_b.z",
-                p1.ground_anchor_b.z.to_bits(),
-                p2.ground_anchor_b.z.to_bits(),
+                f64_bits(p1.ground_anchor_b.z),
+                f64_bits(p2.ground_anchor_b.z),
             )
         }),
         (JointKind3d::Path(p1), JointKind3d::Path(p2)) => {

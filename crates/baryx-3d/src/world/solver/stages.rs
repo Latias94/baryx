@@ -67,6 +67,7 @@ impl<P: WorldPos3> Context<'_, P> {
         }
         let awake = &mut s.sets.awake_set;
         let read = self.read;
+        read.clear();
         read.resize(awake.states.len() + 1, Default::default());
         let plan = &mut pack.islands;
         let groups = &mut plan.groups[..plan.count];
@@ -262,12 +263,14 @@ impl<P: WorldPos3> Context<'_, P> {
                     #[cfg(feature = "articulation")]
                     let mut cursor = 0;
                     for r in runs {
-                        #[cfg(feature = "articulation")]
-                        tree_pass!(&mut cursor, r.stage, Pass::$pass, $iter);
                         if run_custom && !dynamic_done && r.stage > DYNAMIC_COLOR_COUNT {
+                            #[cfg(feature = "articulation")]
+                            tree_pass!(&mut cursor, DYNAMIC_COLOR_COUNT + 1, Pass::$pass, $iter);
                             custom_pass!($step, Pass::$pass, $iter, false);
                             dynamic_done = true;
                         }
+                        #[cfg(feature = "articulation")]
+                        tree_pass!(&mut cursor, r.stage, Pass::$pass, $iter);
                         if Pass::$pass == Pass::Warm && !cfg.enable_warm_starting {
                             continue;
                         }
@@ -390,12 +393,14 @@ impl<P: WorldPos3> Context<'_, P> {
                             })?;
                         }
                     }
+                    if run_custom && !dynamic_done {
+                        #[cfg(feature = "articulation")]
+                        tree_pass!(&mut cursor, DYNAMIC_COLOR_COUNT + 1, Pass::$pass, $iter);
+                        custom_pass!($step, Pass::$pass, $iter, false);
+                    }
                     #[cfg(feature = "articulation")]
                     tree_pass!(&mut cursor, usize::MAX, Pass::$pass, $iter);
                     if run_custom {
-                        if !dynamic_done {
-                            custom_pass!($step, Pass::$pass, $iter, false);
-                        }
                         custom_pass!($step, Pass::$pass, $iter, true);
                     }
                 }};
@@ -447,6 +452,7 @@ impl<P: WorldPos3> Context<'_, P> {
                                 r.integrate_velocity(v);
                                 if cfg.enable_sleeping && step + 1 == r.steps {
                                     out.lin_vel = v.lin_vel;
+                                    out.ang_vel = v.ang_vel;
                                 }
                             }
                         }
@@ -577,7 +583,7 @@ impl<P: WorldPos3> Context<'_, P> {
                 #[cfg(feature = "articulation")]
                 if TREES {
                     gang.serial(|| {
-                        trees.commit_substep(cfg, events)?;
+                        trees.commit_substep(events)?;
                         if self.policy.hooks.is_some() {
                             trees.capture_solved();
                         }
@@ -589,7 +595,7 @@ impl<P: WorldPos3> Context<'_, P> {
         })?;
         #[cfg(feature = "articulation")]
         if TREES && steps > 0 {
-            s.trees.dedup_hits(self.events);
+            s.trees.dedup_hits(cfg, self.events);
         }
         self.profile.mark(5);
         pack.store(

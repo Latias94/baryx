@@ -123,9 +123,7 @@ impl SensorTable {
 }
 impl<P: WorldPos3> State<P> {
     pub(super) fn prepare_shape_order(&mut self) {
-        if self.config.enable_determinism_log
-            && self.sensors.rank_cache.epoch != Some(self.ids.shape.epoch())
-        {
+        if self.sensors.rank_cache.epoch != Some(self.ids.shape.epoch()) {
             let mut cache = ::core::mem::take(&mut self.sensors.rank_cache);
             self.fill_shape_order(&mut cache);
             self.sensors.rank_cache = cache;
@@ -140,7 +138,7 @@ impl<P: WorldPos3> State<P> {
         self.fill_shape_order(&mut scratch);
         alloc::borrow::Cow::Owned(scratch.ranks)
     }
-    // The legacy format already implies ascending live slot order, including holes.
+    // An empty rank vector implies ascending live slot order, including holes.
     fn fill_shape_order(&self, cache: &mut baryx_core::binary::ShapeOrderCache) {
         let attached_at = &self.sensors.attached_at;
         let epochs = (0..self.shapes.len())

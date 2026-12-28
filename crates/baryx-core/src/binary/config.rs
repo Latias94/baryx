@@ -9,6 +9,7 @@ use baryx_foundation::{
 
 /// Encodes every simulation-affecting [`SolverConfig`] field in the canonical flat 70-byte v1 order.
 pub fn encode_solver_config(out: &mut Vec<u8>, c: SolverConfig) -> Result<(), PhysicsError> {
+    c.validate()?;
     let min_parallel = u32::try_from(c.min_parallel_color_constraints)
         .map_err(|_| PhysicsError::CapacityExceeded)?;
     encode_config(out, c, min_parallel)
@@ -283,4 +284,20 @@ mod tests {
             Err(PhysicsError::InvalidParameter)
         );
     }
+}
+
+#[test]
+fn invalid_contact_frequency_never_writes_a_partial_config() {
+    let mut bytes = Vec::new();
+    assert!(
+        encode_solver_config(
+            &mut bytes,
+            SolverConfig {
+                contact_hertz: 0.,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(bytes.is_empty());
 }

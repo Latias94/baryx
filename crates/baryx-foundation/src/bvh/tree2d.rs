@@ -316,7 +316,9 @@ impl Bvh4Tree2d {
                 for (slot, &id) in ids.iter().enumerate() {
                     if id != EMPTY_SLOT && self.slot_filter(index, slot).matches(filter) {
                         let b = self.slot_aabb(index, slot);
-                        distances[slot] = (point.max(b.min).min(b.max) - point).length_squared();
+                        let q = point.max(b.min).min(b.max);
+                        distances[slot] =
+                            super::distance_lower_bound([(q.x, point.x), (q.y, point.y)]);
                         mask |= 1 << slot;
                     }
                 }
@@ -844,6 +846,7 @@ impl StaticChunkBvh4_2d {
             }
         }
 
+        let t_enter = super::slab::rebase_start(t_enter, max_t);
         let rebased_f64 = DVec2::new(rel.x + (d64.x * t_enter), rel.y + (d64.y * t_enter));
         let rebased_origin = Vec2::new(rebased_f64.x as f32, rebased_f64.y as f32);
         let local_max_t = min_f64(max_t - t_enter, (t_exit - t_enter) + pad) as f32;
@@ -959,7 +962,7 @@ where
     type Output = ();
 
     #[inline(always)]
-    fn call<S: Simd4>(self, s: S) -> Self::Output {
+    fn call<S: Simd4>(mut self, s: S) -> Self::Output {
         let q_filters = s.splat_u32(self.filter.filters);
         let q_memberships = s.splat_u32(self.filter.memberships);
         let zero_u = s.splat_u32(0);
@@ -1016,7 +1019,17 @@ where
                 s.store_f32s(t_enter, &mut entries);
                 (node.child_id, entries, mask)
             },
-            self.visit,
+            |leaf, mut entry, max| {
+                // The SIMD reciprocal may round an exact endpoint above the clip.
+                // Refine only marginal lanes, leaving the callback limit untouched.
+                if entry > crate::math::min_f32(max, self.limit) {
+                    let bounds = leaf.bounds;
+                    entry = 0.;
+                    entry = crate::math::max_f32(entry, x.entry(bounds.min.x, bounds.max.x));
+                    entry = crate::math::max_f32(entry, y.entry(bounds.min.y, bounds.max.y));
+                }
+                (self.visit)(leaf, entry, max)
+            },
         );
     }
 }

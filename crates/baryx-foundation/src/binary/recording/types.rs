@@ -76,8 +76,10 @@ impl RecordingStepProfile {
         let sleeping_count = r.u32()?;
         let contact_count = r.u32()?;
         let joint_count = r.u32()?;
-        let count = r.u32()?;
-        let custom_constraint_count = if custom_count { count } else { 0 };
+        let custom_constraint_count = r.u32()?;
+        if custom_count != (custom_constraint_count != 0) {
+            return Err(PhysicsError::BinaryMalformed);
+        }
         let max_penetration_m = r.finite_f32()?;
         let max_contact_impulse = r.finite_f32()?;
         if max_penetration_m < 0.0 || max_contact_impulse < 0.0 {

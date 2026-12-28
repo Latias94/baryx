@@ -407,3 +407,45 @@ fn torque_prevents_sleep() {
     s.read.resize(2, Default::default());
     assert!(s.prevents_sleep(0, Vec3::ZERO, Vec3::ZERO));
 }
+
+#[test]
+fn torque_sleep_replay_is_independent_of_kinematic_slot_history() {
+    let dt = 1. / 64.;
+    let build = || {
+        World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                substeps: 1,
+                sleep_time_threshold: dt,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let mut source = build();
+    let id = source
+        .create_body(BodyDesc3d::dynamic_at(Vec3::ZERO))
+        .unwrap();
+    source
+        .set_body_mass_properties(id, 1., Vec3::ZERO, SymMat3::from_diagonal(Vec3::ONE))
+        .unwrap();
+    source.apply_torque(id, Vec3::Y * dt).unwrap();
+    let mut snap = World3dSnapshot::default();
+    source.capture_snapshot(&mut snap);
+    let replay = |mut w: World3d| {
+        w.restore_snapshot(&snap).unwrap();
+        w.step(dt).unwrap();
+        (
+            w.is_body_awake(id),
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+        )
+    };
+    let mut reused = build();
+    let mut k = BodyDesc3d::kinematic_at(Vec3::ZERO);
+    k.angular_velocity = Vec3::Y * (1. / 4096.);
+    reused.create_body(k).unwrap();
+    reused.step(dt).unwrap();
+    let fresh = replay(build());
+    assert_eq!(fresh.0, Some(true));
+    assert_eq!(fresh, replay(reused));
+}

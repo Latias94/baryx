@@ -1036,7 +1036,10 @@ pub(super) fn weld<P: WorldPos3>(
     entries.clear();
     for (block, b) in blocks.iter().enumerate() {
         for &(mover, target, index, flip) in &b.seams {
-            entries.push((mover, target, block as u32, index as u32, flip));
+            // A suppressed platform cannot hide a neighboring solid seam.
+            if s.passage.active.is_empty() || !s.passage.ignores(target, s.shape(mover)?.owner) {
+                entries.push((mover, target, block as u32, index as u32, flip));
+            }
         }
     }
     entries.sort_unstable_by_key(|&(mover, _, block, index, _)| (mover, block, index));

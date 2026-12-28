@@ -11,6 +11,21 @@ pub(super) fn padded_limit(t: f32) -> f32 {
     t + t * EXIT_PADDING
 }
 
+/// Make the remaining interval exactly representable at a distant endpoint.
+/// Moving the start back keeps the rounded local origin and the clip consistent.
+pub(super) fn rebase_start(enter: f64, max_t: f64) -> f64 {
+    let remaining = crate::math::narrow_up_f32(max_t - enter);
+    // Never move the rebase away from the chunk when the clip is far beyond it.
+    if remaining.is_finite() && max_t - f64::from(remaining) >= enter - 1.0e-3 {
+        crate::math::max_f64(
+            0.,
+            crate::math::min_f64(enter, max_t - f64::from(remaining)),
+        )
+    } else {
+        enter
+    }
+}
+
 /// Treat a ray as a point sweep so all traversal paths share the same
 /// parallel test, overflow handling and outward rounding.
 #[derive(Copy, Clone)]
@@ -74,6 +89,17 @@ impl<S: Simd4> PreparedAxis<S> {
             )
         };
         (s.max(enter, near), s.min(exit, far), valid)
+    }
+
+    /// Refine a marginal leaf entry without reciprocal rounding. The SIMD
+    /// masks have already checked parallel axes and the padded exit.
+    #[inline]
+    pub(super) fn entry(self, min: f32, max: f32) -> f32 {
+        if self.dir == 0. {
+            0.
+        } else {
+            wide_interval(self.query, self.dir, min, max).0
+        }
     }
 
     #[cold]

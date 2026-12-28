@@ -276,7 +276,7 @@ impl<const W: usize> Pack<W> {
                             if let Some(group) = groups.get(g) {
                                 *v = group.states[j];
                                 if cfg.enable_sleeping {
-                                    out.lin_vel = group.free[j];
+                                    (out.lin_vel, out.ang_vel) = group.free[j];
                                 }
                             }
                         }

@@ -39,6 +39,15 @@ pub enum VisitControl {
 // quarters after 12 levels and incremental insertion also caps descent.
 const TRAVERSAL_STACK_CAP: usize = 128;
 
+// Round only after accumulating all axes. A single upward-rounded product
+// in f32 can otherwise prune a point just inside the inclusive limit.
+fn distance_lower_bound<const N: usize>(axes: [(f32, f32); N]) -> f32 {
+    crate::math::narrow_down_f32(axes.into_iter().fold(0., |sum, (a, b)| {
+        let d = f64::from(a) - f64::from(b);
+        sum + d * d
+    }))
+}
+
 fn visit_ordered<L>(
     leaves: &[L],
     mut limit: f32,
@@ -97,6 +106,53 @@ mod tests {
     };
     use alloc::vec::Vec;
 
+    #[test]
+    fn nearest_and_ray_bounds_keep_inclusive_endpoints() {
+        macro_rules! check {
+            ($tree:ident,$leaf:ident,$area:ident,$v:ident,$dv:ident,$ray:ident,$chunk:ident $(,$extra:expr)?) => {{
+                use crate::math::$dv;
+                let leaf = |p| $leaf { bounds:$area::new(p,p+$v::X),filter:CollisionFilter::ALL,leaf_id:0,tie_key:0 };
+                let p = $v::X * 1.6 + $v::Y * 2.3;
+                assert!(p.length_squared() > 7.85);
+                let mut seen=false;
+                $tree::build_sah(alloc::vec![leaf(p)]).visit_closest_point($v::ZERO,7.85,CollisionFilter::ALL,|_,d,limit| {
+                    assert!(d<=limit);
+                    seen=true;
+                    VisitControl::Stop
+                });
+                assert!(seen);
+                let tree=$tree::build_sah(alloc::vec![leaf($v::X*5.25)]);
+                let ray=$ray{origin:$v::ZERO,dir:$v::X*7.,max_t:0.75};
+                let chunk=$chunk::prepare($dv::ZERO,alloc::vec![leaf($v::ZERO)]);
+                for mode in [SimdMode::Scalar4,SimdMode::Wide4,SimdMode::Auto] {
+                    let filter=CollisionFilter::ALL;
+                    assert_eq!(tree.cast_ray(ray,filter,mode,|_,t,_|Some(t)).unwrap().t,ray.max_t);
+                    assert!(tree.cast_ray(ray,filter,mode,|_,_,t|Some(t.next_up())).is_none());
+                    let far=chunk.cast_ray_f64_rebased($dv::new(-50000.,0.$(, $extra)?),$v::X,50000.,filter,mode,|_,_,t,_|Some(t)).unwrap();
+                    assert_eq!(far.t,50000.);
+                }
+            }};
+        }
+        check!(
+            Bvh4Tree2d,
+            Bvh4Leaf2d,
+            Aabb2,
+            Vec2,
+            DVec2,
+            Ray2d,
+            StaticChunkBvh4_2d
+        );
+        check!(
+            Bvh4Tree3d,
+            Bvh4Leaf3d,
+            Aabb3,
+            Vec3,
+            DVec3,
+            Ray3d,
+            StaticChunkBvh4_3d,
+            0.
+        );
+    }
     macro_rules! visitor_test {
         ($name:ident, $tree:ident, $manager:ident, $leaf:ident, $area:ident, $vec:ident, $ray:ident) => {
             #[test]

@@ -481,7 +481,7 @@ pub(super) fn decode_shape_order<P: WorldPos3>(
             return Err(PhysicsError::BinaryMalformed);
         }
         let rank = if has_suffix {
-            ranks[live]
+            *ranks.get(live).ok_or(PhysicsError::BinaryMalformed)?
         } else {
             (live + 1) as u32
         };
@@ -512,4 +512,49 @@ fn reject_noncanonical_shape_order() {
             Err(PhysicsError::BinaryMalformed)
         );
     }
+}
+
+#[test]
+fn shape_order_rejects_more_records_than_live_handles_in_world_frame() {
+    let mut w = World3d::new();
+    let id = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    for _ in 0..3 {
+        w.attach_shape(
+            id,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.).unwrap())),
+        )
+        .unwrap();
+    }
+    let mut bytes = Vec::new();
+    w.encode_binary_state(&mut bytes).unwrap();
+    let kind = world_kind::<Vec3>();
+    let frame = decode_frame_with_budget(
+        &bytes,
+        kind,
+        &mut BinaryBudget::new(BinaryLimits::default()),
+    )
+    .unwrap();
+    let (meta, state, out, assets, _, _) = sections(frame.payload).unwrap();
+    let mut state = state.to_vec();
+    // Tick, gravity, config length and data, cutoff high word, one body pool.
+    let shape_pool = 8 + 12 + 8 + 70 + 4 + 16 + 4;
+    state[shape_pool..shape_pool + 8].copy_from_slice(&4u64.to_le_bytes());
+    state[shape_pool + 24..shape_pool + 28].copy_from_slice(&2u32.to_le_bytes());
+    state.extend_from_slice(&2u32.to_le_bytes());
+    state.extend_from_slice(&1u32.to_le_bytes());
+    let mut payload = Vec::new();
+    for (tag, version, data) in [
+        (META, 1, meta),
+        (STATE, 2, &state[..]),
+        (SHAPETABLE, 1, assets),
+        (OUTPUTS, 1, out),
+    ] {
+        append_section(&mut payload, tag, version, data).unwrap();
+    }
+    let mut hostile = Vec::new();
+    encode_frame(&mut hostile, kind, frame.required_capabilities, &payload).unwrap();
+    assert_eq!(
+        w.decode_binary_state(&hostile),
+        Err(PhysicsError::BinaryMalformed)
+    );
 }

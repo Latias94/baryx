@@ -20,7 +20,7 @@ pub(super) struct IslandGroup<const W: usize> {
     pub(super) global: Vec<usize>,
     pub(super) states: Vec<BodyState3d>,
     pub(super) budgets: Vec<Budget>,
-    pub(super) free: Vec<Vec3>,
+    pub(super) free: Vec<(Vec3, Vec3)>,
     pub(super) warm: Vec<BodyState3d>,
     pub(super) samples: Vec<(Vec3, Quat)>,
     pub(super) contacts: Storage<W, Patches<W>>,
@@ -288,7 +288,8 @@ where
             samples += budget[i].steps as usize;
         }
         if cfg.enable_sleeping {
-            self.free.resize(self.global.len(), Vec3::ZERO);
+            self.free
+                .resize(self.global.len(), (Vec3::ZERO, Vec3::ZERO));
         }
         let sample = !tracks.offsets.is_empty();
         if sample {
@@ -341,7 +342,7 @@ fn solve_prepared<const W: usize>(
             if step < r.steps {
                 r.integrate_velocity(v);
                 if cfg.enable_sleeping && step + 1 == r.steps {
-                    group.free[i] = v.lin_vel;
+                    group.free[i] = (v.lin_vel, v.ang_vel);
                 }
             }
         }

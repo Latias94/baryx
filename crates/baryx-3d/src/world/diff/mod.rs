@@ -330,6 +330,46 @@ pub fn diff_world_state_3d<P: WorldPos3>(
             b: b.s.tick,
         });
     }
+    // Compare simulation options only. Execution backend and tracing are observational.
+    macro_rules! compare_config {
+        ($bits:expr, $($name:ident),+) => {
+            $(
+                if let Some(d) = check_global(
+                    concat!("config.", stringify!($name)),
+                    ($bits)(a.s.config.$name),
+                    ($bits)(b.s.config.$name),
+                ) {
+                    return Some(d);
+                }
+            )+
+        };
+    }
+    compare_config!(
+        u64::from,
+        substeps,
+        extra_substeps,
+        extra_solver_iterations,
+        enable_warm_starting,
+        enable_sleeping,
+        enable_dynamic_ccd,
+        enable_restitution_propagation,
+        restitution_iterations
+    );
+    compare_config!(|v: usize| v as u64, min_parallel_color_constraints);
+    compare_config!(
+        f32_bits,
+        contact_hertz,
+        contact_damping_ratio,
+        static_hertz_multiplier,
+        max_contact_push_speed,
+        restitution_threshold,
+        speculative_distance,
+        linear_slop,
+        sleep_linear_threshold,
+        sleep_angular_threshold,
+        sleep_time_threshold,
+        hit_event_speed_threshold
+    );
     for index in 0..a.s.materials.len().max(b.s.materials.len()) {
         let left = a.s.materials.get(index);
         let right = b.s.materials.get(index);
@@ -427,9 +467,9 @@ pub fn diff_world_state_3d<P: WorldPos3>(
         if let (Some((p, q)), Some((t, r))) = (ba.target, bb.target) {
             let (p, t) = (p.to_dvec3(), t.to_dvec3());
             for (field, x, y) in [
-                ("target.p.x", p.x.to_bits(), t.x.to_bits()),
-                ("target.p.y", p.y.to_bits(), t.y.to_bits()),
-                ("target.p.z", p.z.to_bits(), t.z.to_bits()),
+                ("target.p.x", f64_bits(p.x), f64_bits(t.x)),
+                ("target.p.y", f64_bits(p.y), f64_bits(t.y)),
+                ("target.p.z", f64_bits(p.z), f64_bits(t.z)),
                 ("target.q.x", f32_bits(q.x), f32_bits(r.x)),
                 ("target.q.y", f32_bits(q.y), f32_bits(r.y)),
                 ("target.q.z", f32_bits(q.z), f32_bits(r.z)),
@@ -926,8 +966,19 @@ pub fn diff_world_state_3d<P: WorldPos3>(
     }
     // Opaque constraints and remaining internal queues have no field-level
     // inspector. Report the first differing digest word if both hashes exist.
-    let left = a.state_digest(DigestMode::ExactInternal).ok()?;
-    let right = b.state_digest(DigestMode::ExactInternal).ok()?;
+    let digest = |world: &World3dCore<P>, ranks: &[u32]| {
+        world.state_digest_at(
+            DigestMode::ExactInternal,
+            world.s.tick,
+            &world.s.pending_moves,
+            ranks,
+        )
+    };
+    let left = digest(a, &ranks_a);
+    let right = digest(b, &ranks_b);
+    let (Ok(left), Ok(right)) = (&left, &right) else {
+        return check_global("ExactInternal", left.is_ok().into(), right.is_ok().into());
+    };
     let fields = [
         "exact_internal[0]",
         "exact_internal[1]",
@@ -996,6 +1047,25 @@ mod regression {
         w
     }
     #[test]
+    fn equal_report_and_lambda_ignore_transient_bounce_flag() {
+        let mut a = scene();
+        let mut b = scene();
+        for w in [&mut a, &mut b] {
+            let patch = &mut w.s.contacts.warm_mut(0)[0];
+            patch.reported = patch.lambda;
+        }
+        b.s.contacts.warm_mut(0)[0].bounced = !a.s.contacts.warm_mut(0)[0].bounced;
+        assert_eq!(diff_world_state_3d(&a, &b), None);
+        b.s.config.contact_hertz += 1.;
+        assert!(matches!(
+            diff_world_state_3d(&a, &b),
+            Some(WorldStateDiff3d::GlobalField {
+                field: "config.contact_hertz",
+                ..
+            })
+        ));
+    }
+    #[test]
     fn diff_names_warm_fields() {
         let a = scene();
         for i in 0..7 {
@@ -1007,7 +1077,10 @@ mod regression {
                 2 => p.subshape_a[0] += 1,
                 3 => p.subshape_b[0] += 1,
                 4 => p.reported[0] += 1.,
-                5 => p.bounced = !p.bounced,
+                5 => {
+                    p.bounced = true;
+                    p.reported[0] = p.lambda[0] + 1.;
+                }
                 _ => p.last_h += 1.,
             }
             assert!(

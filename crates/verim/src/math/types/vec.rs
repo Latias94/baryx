@@ -40,7 +40,14 @@ fn normalize_slow_factors<const N: usize>(components: [f32; N]) -> u64 {
         sq += s * s;
     }
     let len = sqrt_f32_nonneg(sq);
-    if scale <= SUBNORMAL_FLUSH_THRESHOLD / len {
+    // Compare squared magnitudes before rounding the scaled norm or its reciprocal.
+    let threshold = f64::from(SUBNORMAL_FLUSH_THRESHOLD);
+    if scale <= SUBNORMAL_FLUSH_THRESHOLD
+        && components
+            .into_iter()
+            .fold(0.0, |sum, c| sum + f64::from(c) * f64::from(c))
+            <= threshold * threshold
+    {
         return 0;
     }
     let inv_len = 1.0 / len;
@@ -743,4 +750,15 @@ impl Neg for Vec4 {
     fn neg(self) -> Self {
         Self::new(-self.x, -self.y, -self.z, -self.w)
     }
+}
+
+#[test]
+fn tiny_vector_above_flush_threshold_normalizes() {
+    let v = Vec2::new(f32::from_bits(0x1e3cd203), f32::from_bits(0x1ba98707));
+    assert!(v.length() > SUBNORMAL_FLUSH_THRESHOLD);
+    assert!((v.normalize_or_zero().length() - 1.).abs() <= f32::EPSILON);
+    assert_eq!(
+        Vec2::new(SUBNORMAL_FLUSH_THRESHOLD, 0.).normalize_or_zero(),
+        Vec2::ZERO
+    );
 }

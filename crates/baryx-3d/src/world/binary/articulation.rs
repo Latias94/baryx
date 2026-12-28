@@ -322,7 +322,7 @@ impl<P: WorldPos3> Trees<P> {
             w.u32(e.id.1)?;
             posw(w, e.origin)?;
             w.finite_f32(e.sleep_time)?;
-            w.u8(e.sleeping as u8)?;
+            w.u8((e.sleeping as u8) | ((e.quarantined as u8) << 1))?;
             write_tree(w, &e.tree)?;
             w.u64(e.shapes.len() as u64)?;
             for c in e.shapes.iter() {
@@ -376,7 +376,11 @@ impl<P: WorldPos3> Trees<P> {
             let origin = posr(r)?;
             let sleep_time = r.finite_f32()?;
             check(sleep_time >= 0.)?;
-            let sleeping = flag(r)?;
+            let flags = r.u8()?;
+            if flags & !0x03 != 0 {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            let sleeping = flags & 1 != 0;
             let tree = read_tree(r, budget)?;
             let shape_count = r.budget_records(budget, BinaryLimitKind::Shapes, 92)?;
             let owner = id.body();
@@ -400,7 +404,7 @@ impl<P: WorldPos3> Trees<P> {
                 sleeping,
                 cached_aabb: Aabb3::EMPTY,
                 supported: false,
-                quarantined: false,
+                quarantined: flags & 2 != 0,
                 steps: 0,
                 h: 0.,
             };

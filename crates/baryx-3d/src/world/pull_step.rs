@@ -35,6 +35,7 @@ pub struct WorldStepExecutor3d<'a, P: WorldPos3 = Vec3> {
     saved_epoch: u64,
     saved_kind: QueryEpoch3d,
     saved_dirty: bool,
+    saved_profile: StepProfile3d,
     outer_cow: Option<CowPoolUndo>,
     committed: bool,
 }
@@ -144,6 +145,7 @@ impl<P: WorldPos3> WorldStepExecutor3d<'_, P> {
                     self.world.epoch = self.saved_epoch;
                     self.world.epoch_kind = self.saved_kind;
                     self.world.dirty = self.saved_dirty;
+                    self.world.profile.clone_from(&self.saved_profile);
                     self.world.moves.clone_from(&j.moves);
                     self.world.broad.candidates.clone_from(&j.candidates);
                 }
@@ -481,6 +483,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let generation = self.s.tick;
         let mut session = ::core::mem::take(&mut self.session);
         session.begin_step(generation, &STEP_PLAN);
+        let saved_profile = self.profile.clone();
         let mut step = WorldStep3d {
             session: Some(session),
             exec: WorldStepExecutor3d {
@@ -496,6 +499,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 saved_epoch,
                 saved_kind,
                 saved_dirty,
+                saved_profile,
                 outer_cow,
                 committed: false,
             },
@@ -562,7 +566,18 @@ fn late_custom_digest_failure_restores_publication_and_motion() {
     }
     let dt = 1. / 60.;
     w.step(dt).unwrap();
+    let mut clean = World3d::new();
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    clean.restore_snapshot(&snap).unwrap();
     w.register_user_constraint(RejectDigest([body])).unwrap();
+    assert!(matches!(
+        diff_world_state_3d(&clean, &w),
+        Some(WorldStateDiff3d::GlobalField {
+            field: "ExactInternal",
+            ..
+        })
+    ));
     let clocks = (w.s.tick, w.epoch, w.epoch_kind);
     let pose = w.body_transform(body);
     let velocity = w.body_velocity(body);
@@ -587,4 +602,42 @@ fn late_custom_digest_failure_restores_publication_and_motion() {
         assert_eq!(w.events.broken_joints, events.broken_joints);
         assert_eq!(w.log.entries(), log.entries());
     }
+}
+
+#[test]
+fn pair_overflow_and_cancel_preserve_one_way_requests_and_publication() {
+    let mut w = World3d::new();
+    w.reserve_rollback_capacity(8, 8, 1, 8).unwrap();
+    let floor = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    let ball = || ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.).unwrap()));
+    let platform = w.attach_shape(floor, ball()).unwrap();
+    w.set_one_way_surface(platform, Some(OneWaySurface3d { normal: Vec3::Y }))
+        .unwrap();
+    for _ in 0..3 {
+        let id = w.create_body(BodyDesc3d::dynamic_at(Vec3::Y)).unwrap();
+        w.attach_shape(id, ball()).unwrap();
+        w.request_drop_through(id, platform).unwrap();
+    }
+    w.profile.active = 17;
+    let observe = |w: &World3d| {
+        (
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+            w.s.passage.requests.clone(),
+            w.s.passage.active.clone(),
+            w.epoch,
+            w.epoch_kind,
+            w.dirty,
+            alloc::format!("{:?}", w.profile),
+        )
+    };
+    let before = observe(&w);
+    let dt = 1. / 64.;
+    assert!(!w.needs_step_journal(dt, None));
+    assert_eq!(w.step(dt), Err(PhysicsError::CapacityExceeded));
+    assert_eq!(observe(&w), before);
+    {
+        let mut step = w.begin_step(dt).unwrap();
+        assert!(step.continue_step().unwrap());
+    }
+    assert_eq!(observe(&w), before);
 }

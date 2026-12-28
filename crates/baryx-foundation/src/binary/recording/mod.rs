@@ -78,7 +78,7 @@ const FRAME_FLAG_WORLD_STATE: u8 = 1 << 0;
 const FRAME_FLAG_NOTE: u8 = 1 << 1;
 const FRAME_FLAG_COMMANDS: u8 = 1 << 2;
 const FRAME_FLAG_PROFILE: u8 = 1 << 3;
-// V1 profiles used the same word for the retired extension count.
+
 const FRAME_FLAG_CUSTOM_COUNT: u8 = 1 << 4;
 const KNOWN_FRAME_FLAGS: u8 = FRAME_FLAG_WORLD_STATE
     | FRAME_FLAG_NOTE

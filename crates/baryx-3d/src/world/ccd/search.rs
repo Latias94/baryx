@@ -823,9 +823,10 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 && push.is_none()
                 && !self.s.trees.is_empty()
             {
-                self.s
-                    .trees
-                    .ccd_link_sweeps(area, origin, |link, sid, desc, tb0, tb1| {
+                self.s.trees.ccd_link_sweeps(
+                    area,
+                    origin,
+                    |link, sid, desc, tb0, target_path| {
                         let owner = link.0.body();
                         let rigid = (id, b.id, da.user_data);
                         let target = (sid, owner, desc.user_data);
@@ -839,28 +840,38 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                         {
                             return Ok(());
                         }
-                        let samples = if path.is_empty() { &end[1..] } else { path };
-                        let inv_n = 1. / samples.len() as f32;
-                        let target_delta = tb1.p - tb0.p;
-                        let target_spin = turn(tb0.q, tb1.q);
+                        // Merge the two substep grids. Shortest-arc interpolation
+                        // is valid within a solver increment, not across a full turn.
+                        let (mut i, mut j) = (1, 1);
+                        let mut t = 0.;
                         let mut prev = (Vec3::ZERO, Quat::IDENTITY);
-                        for (k, &(p, q)) in samples.iter().enumerate() {
-                            let t = k as f32 * inv_n;
-                            if t >= fraction {
-                                break;
-                            }
+                        let mut pivot = tb0;
+                        while i <= path.len().max(1)
+                            && j <= target_path.len().max(1)
+                            && t < fraction
+                        {
+                            let a_end = i as f32 / path.len().max(1) as f32;
+                            let b_end = j as f32 / target_path.len().max(1) as f32;
+                            let next = min_f32(a_end, b_end);
+                            let (p, q) = sample_path(path, i, next, d, v.delta_rot);
+                            let (tp, tq) =
+                                sample_path(target_path, j, next, Vec3::ZERO, Quat::IDENTITY);
+                            let target_end = Transform3 {
+                                p: tb0.p + tp,
+                                q: tq * tb0.q,
+                            };
+                            let target_spin = turn(pivot.q, target_end.q);
                             let r = prev.1.rotate(arm);
                             let spin = turn(prev.1, q);
                             let start = Transform3 {
                                 p: prev.0 + (r - arm),
                                 q: prev.1 * ta.q,
                             };
-                            let target_step = target_delta * inv_n;
+                            let target_step = target_end.p - pivot.p;
                             let relative = (p - prev.0) - target_step;
-                            let other = Transform3 {
-                                p: tb0.p + target_delta * t,
-                                q: rotate_by(tb0.q, target_spin, t),
-                            };
+
+                            let other = pivot * desc.local_transform;
+                            let target_arm = pivot.q.rotate(desc.local_transform.p);
                             let mut result = None;
                             geom::visit_pivot_hits_3d(
                                 &da.shape,
@@ -870,9 +881,9 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 r,
                                 &desc.shape,
                                 other,
-                                target_spin * inv_n,
-                                Vec3::ZERO,
-                                min_f32(1., (fraction - t) * samples.len() as f32),
+                                target_spin,
+                                target_arm,
+                                min_f32(1., (fraction - t) / (next - t)),
                                 mode,
                                 |h| {
                                     if matches!(
@@ -884,7 +895,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 },
                             );
                             if let Some(h) = result {
-                                let time = (k as f32 + h.fraction) * inv_n;
+                                let time = t + (next - t) * h.fraction;
                                 let key = (id, sid, h.subshape);
                                 if time < fraction
                                     || (time == fraction
@@ -908,10 +919,11 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                         &self.s.materials,
                                         self.combiners,
                                     )?;
-                                    edit.positions[0] = origin.offset(
-                                        h.witness_query
-                                            + (h.witness_target - h.witness_query) * 0.5,
-                                    );
+                                    // Cast witnesses are in the translating pivot frame.
+                                    let contact = h.witness_query
+                                        + (h.witness_target - h.witness_query) * 0.5;
+                                    let world_contact = contact + target_step * h.fraction;
+                                    edit.positions[0] = origin.offset(world_contact);
                                     edit.articulation_links = if rigid_first {
                                         [None, Some(link)]
                                     } else {
@@ -921,6 +933,12 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                         effects.as_mut().and_then(|x| x.hooks.as_mut())
                                     {
                                         edit = cache.apply_link(*hook, edit, 0)?;
+                                        if h.status == ShapeCastStatus::Hit
+                                            && (!edit.geometry_edited() || edit.separation <= 0.)
+                                            && let Some(event) = edit.sensor_event()
+                                        {
+                                            cache.swept_sensors.push((time, event));
+                                        }
                                     }
                                     let hit_tangent_speed = if rigid_first {
                                         edit.tangent_velocity
@@ -933,8 +951,9 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                             prev.0 + (p - prev.0) * h.fraction,
                                             rotate_by(prev.1, spin, h.fraction),
                                         );
-                                        let lever =
-                                            arm + h.witness_query - prev.0 - relative * h.fraction;
+                                        let lever = arm + world_contact - motion.0;
+                                        let impact_rotation =
+                                            rotate_by(pivot.q, target_spin, h.fraction);
                                         let (velocity, _) = edit.surface_at(
                                             b.position.to_dvec3(),
                                             b.rotation.rotate(b.center) + motion.0 + lever,
@@ -953,9 +972,12 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                             capped: h.status == ShapeCastStatus::IterationCap,
                                             lever,
                                             carry: Vec3::ZERO,
-                                            target_motion: (Vec3::ZERO, Quat::IDENTITY),
+                                            target_motion: (
+                                                pivot.p + target_step * h.fraction,
+                                                impact_rotation,
+                                            ),
                                             target_carry: Vec3::ZERO,
-                                            target_lever: Vec3::ZERO,
+                                            target_lever: contact - pivot.p,
                                             bounce: edit.restitution,
                                             friction: edit.friction,
                                             scale: if rigid_first {
@@ -974,9 +996,14 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 }
                             }
                             prev = (p, q);
+                            pivot = target_end;
+                            t = next;
+                            i += usize::from(next == a_end);
+                            j += usize::from(next == b_end);
                         }
                         Ok(())
-                    })?;
+                    },
+                )?;
             }
         }
         error.map_or(Ok(best), Err)
