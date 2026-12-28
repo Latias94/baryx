@@ -269,11 +269,7 @@ fn read_tree(r: &mut BinaryReader<'_>, budget: &mut BinaryBudget) -> Res<Articul
         // those same bits, including after runtime limit changes.
         let mut validated = links[i].joint;
         let mut initial = t.states[i].joint;
-        if t.soft_limits[i].is_soft() {
-            validated.validate_soft(&mut initial)?;
-        } else {
-            validated.validate(&mut initial)?;
-        }
+        validated.validate_stored(&mut initial, t.soft_limits[i].is_soft())?;
         check(validated == links[i].joint && initial == t.states[i].joint)?;
         let expected_branch = art::init_soft_twist_branch(
             links[i].joint,
@@ -621,5 +617,35 @@ mod flat_v1_tree_binary_tests {
         let mut reencoded = Vec::new();
         decoded.encode_binary_state(&mut reencoded).unwrap();
         assert_eq!(bytes, reencoded);
+    }
+
+    #[test]
+    fn read_tree_preserves_non_idempotent_unit_quaternion_and_rejects_unnormalized() {
+        // IEEE-754 f32 quaternion whose `normalize()` shifts by 1-2 ULPs on a second pass.
+        let q = Quat::from_xyzw(0.0, 0.0, -0.010424296, 0.99994564);
+        assert_ne!(q.normalize(), q);
+        let mut joint = ArticulationJoint::Spherical {
+            swing_limit: Some(1.0),
+            twist_limit: Some((-1.0, 1.0)),
+            drive: None,
+        };
+        let mut stored = JointState {
+            position: 0.0,
+            orientation: q,
+            velocity: Vec3::ZERO,
+        };
+        joint.validate_stored(&mut stored, false).unwrap();
+        assert_eq!(stored.orientation, q);
+
+        // Non-unit quaternions within `qr`'s 0.98..=1.02 gate must still be rejected.
+        let mut bad = JointState {
+            position: 0.0,
+            orientation: Quat::from_xyzw(0.0, 0.0, 0.0, 0.995),
+            velocity: Vec3::ZERO,
+        };
+        assert_eq!(
+            joint.validate_stored(&mut bad, false),
+            Err(PhysicsError::InvalidParameter)
+        );
     }
 }

@@ -98,6 +98,24 @@ pub(super) fn validate_stored_axis(axis: Vec3) -> Checked<()> {
     }
     Ok(())
 }
+pub(super) fn validate_stored_orientation(q: Quat) -> Checked<()> {
+    if !q.is_finite() {
+        return Err(PhysicsError::NonFinite);
+    }
+    let flushed = Quat::from_xyzw(
+        flush_subnormal_f32(q.x),
+        flush_subnormal_f32(q.y),
+        flush_subnormal_f32(q.z),
+        flush_subnormal_f32(q.w),
+    );
+    if q != flushed || q != q.canonical_hemisphere() {
+        return Err(INVALID);
+    }
+    if abs_f32(q.dot(q) - 1.) > 8. * f32::EPSILON {
+        return Err(INVALID);
+    }
+    Ok(())
+}
 // Equivalent half-turn quaternions can have either sign after canonicalization.
 pub(super) fn bounded_twist(raw: f32, range: Option<(f32, f32)>) -> f32 {
     match range {
@@ -132,81 +150,33 @@ impl ArticulationJoint {
         }
     }
     pub(crate) fn validate(&mut self, state: &mut JointState) -> Checked<()> {
-        state.position = finite(state.position)?;
-        state.velocity = vector(state.velocity)?;
-        state.orientation = rotation(state.orientation)?;
-        if let Some(Some(d)) = self.drive_mut() {
-            *d = d.validated()?;
-        }
-        match self {
-            Fixed => {
-                if *state != JointState::default() {
-                    return Err(INVALID);
-                }
-            }
-            Revolute { axis, limits, .. } | Prismatic { axis, limits, .. } => {
-                bounds(limits)?;
-                validate_stored_axis(*axis)?;
-                if *axis == Vec3::ZERO
-                    || state.orientation != Quat::IDENTITY
-                    || state.velocity.y != 0.
-                    || state.velocity.z != 0.
-                    || limits.is_some_and(|(a, b)| state.position < a || state.position > b)
-                {
-                    return Err(INVALID);
-                }
-                if limits.is_some_and(|(a, b)| a == b) {
-                    state.velocity = Vec3::ZERO;
-                }
-            }
-            Spherical {
-                swing_limit,
-                twist_limit,
-                ..
-            } => {
-                bounds(twist_limit)?;
-                if state.position != 0. || twist_limit.is_some_and(|(a, b)| a < -PI || b > PI) {
-                    return Err(INVALID);
-                }
-                if let Some((lo, hi)) = *twist_limit {
-                    match crate::joint::normalize_angular_limits(lo, hi) {
-                        crate::joint::AngularLimitRange3d::Free => *twist_limit = None,
-                        crate::joint::AngularLimitRange3d::Locked(a) => *twist_limit = Some((a, a)),
-                        crate::joint::AngularLimitRange3d::Limited(a, b) => {
-                            *twist_limit = Some((a, b))
-                        }
-                    }
-                }
-                if let Some(angle) = swing_limit {
-                    *angle = finite(*angle)?;
-                    if !(0.0..=PI).contains(angle) {
-                        return Err(INVALID);
-                    }
-                    if *angle >= PI - 1e-5 {
-                        *swing_limit = None;
-                    }
-                }
-                let lock_swing = *swing_limit == Some(0.);
-                let lock_twist = twist_limit.is_some_and(|(a, b)| a == b);
-                self.limit_ball_pose(state, None, true)?;
-                if lock_swing {
-                    state.velocity = Vec3::X * state.velocity.x;
-                }
-                if lock_twist && let Some(axis) = safe_twist_axis(state.orientation) {
-                    state.velocity -= axis * state.velocity.dot(axis);
-                }
-            }
-        }
-        Ok(())
+        self.validate_impl(state, false, true)
     }
     // Validate joint descriptor and state when compliant soft limits are enabled:
     // enforces finiteness, unit orientation, drive validity, and locked axes (`lo == hi`,
     // `swing_limit == Some(0.)`, `twist_limit == Some((a, a))`) without clamping compliant
     // overshoot on non-locked axes.
     pub(crate) fn validate_soft(&mut self, state: &mut JointState) -> Checked<()> {
+        self.validate_impl(state, true, true)
+    }
+    // Validate persisted binary state without renormalizing already-unit orientation bits
+    // (IEEE-754 f32 quaternion normalization is not idempotent).
+    pub(crate) fn validate_stored(&mut self, state: &mut JointState, soft: bool) -> Checked<()> {
+        self.validate_impl(state, soft, false)
+    }
+    fn validate_impl(
+        &mut self,
+        state: &mut JointState,
+        soft: bool,
+        normalize_orientation: bool,
+    ) -> Checked<()> {
         state.position = finite(state.position)?;
         state.velocity = vector(state.velocity)?;
-        state.orientation = rotation(state.orientation)?;
+        if normalize_orientation {
+            state.orientation = rotation(state.orientation)?;
+        } else {
+            validate_stored_orientation(state.orientation)?;
+        }
         if let Some(Some(d)) = self.drive_mut() {
             *d = d.validated()?;
         }
@@ -219,11 +189,16 @@ impl ArticulationJoint {
             Revolute { axis, limits, .. } | Prismatic { axis, limits, .. } => {
                 bounds(limits)?;
                 validate_stored_axis(*axis)?;
+                let limit_bad = if soft {
+                    limits.is_some_and(|(a, b)| a == b && state.position != a)
+                } else {
+                    limits.is_some_and(|(a, b)| state.position < a || state.position > b)
+                };
                 if *axis == Vec3::ZERO
                     || state.orientation != Quat::IDENTITY
                     || state.velocity.y != 0.
                     || state.velocity.z != 0.
-                    || limits.is_some_and(|(a, b)| a == b && state.position != a)
+                    || limit_bad
                 {
                     return Err(INVALID);
                 }
@@ -260,13 +235,17 @@ impl ArticulationJoint {
                 }
                 let lock_swing = *swing_limit == Some(0.);
                 let lock_twist = twist_limit.is_some_and(|(a, b)| a == b);
-                if lock_swing || lock_twist {
-                    Spherical {
-                        swing_limit: lock_swing.then_some(0.),
-                        twist_limit: twist_limit.filter(|&(lo, hi)| lo == hi),
-                        drive: None,
+                if soft {
+                    if lock_swing || lock_twist {
+                        Spherical {
+                            swing_limit: lock_swing.then_some(0.),
+                            twist_limit: twist_limit.filter(|&(lo, hi)| lo == hi),
+                            drive: None,
+                        }
+                        .limit_ball_pose(state, None, true)?;
                     }
-                    .limit_ball_pose(state, None, true)?;
+                } else {
+                    self.limit_ball_pose(state, None, true)?;
                 }
                 if lock_swing {
                     state.velocity = Vec3::X * state.velocity.x;

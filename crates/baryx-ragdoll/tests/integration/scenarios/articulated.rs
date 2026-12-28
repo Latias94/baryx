@@ -64,9 +64,15 @@ fn same_humanoid_lands_and_keeps_pivots_coincident_under_impulse() {
         .apply_articulation_link_impulse(links[3], head.p, world_impulse, Vec3::Y * 2.0)
         .unwrap();
     let after_v = world.articulation_link_velocity(links[3]).unwrap();
+    let dv = after_v.linear - before_v.linear;
+    let dw = after_v.angular - before_v.angular;
+    // Even if the humanoid lands axially aligned with +X, pushing the head by
+    // 54 N*s accelerates the full ~70 kg chain by > 0.7 m/s along the impulse
+    // and imparts strong angular velocity around the neck.
+    let impulse_dir = world_impulse.normalize_or_zero();
     assert!(
-        after_v.linear.x - before_v.linear.x > 1.0,
-        "head impulse delta too small: before={before_v:?} after={after_v:?}"
+        dv.dot(impulse_dir) > 0.7 && dv.x > 0.5 && dw.length() > 1.0,
+        "head impulse response too small: before={before_v:?} after={after_v:?}"
     );
     for _ in 0..14 {
         world.step(DT).unwrap();
