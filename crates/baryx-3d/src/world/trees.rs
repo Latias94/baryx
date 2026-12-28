@@ -577,7 +577,19 @@ impl<P: WorldPos3> Trees<P> {
         d.cache.clone_from(&self.cache);
         d.link_indices.clone_from(&self.link_indices);
         d.link_leaves.clone_from(&self.link_leaves);
-        d.link_bvh.clone_from(&self.link_bvh);
+        if !Arc::ptr_eq(&d.link_bvh, &self.link_bvh) {
+            // Preserve the disjoint pool invariant (`link_bvh ∉ link_buffers`) so
+            // restoring a previously published snapshot never self-aliases and forces
+            // `rebuild_links` to allocate a fresh BVH after the snapshot is dropped.
+            d.link_buffers.retain(|b| !Arc::ptr_eq(b, &self.link_bvh));
+            let prev = ::core::mem::replace(&mut d.link_bvh, Arc::clone(&self.link_bvh));
+            if Arc::strong_count(&prev) == 1
+                && prev.leaf_count() > 0
+                && !d.link_buffers.iter().any(|b| Arc::strong_count(b) == 1)
+            {
+                d.link_buffers.push(prev);
+            }
+        }
     }
     pub fn hash(&self, h: &mut CanonicalHasher, exact: bool) -> Res {
         if self.ids.epoch() == 0 {
@@ -1256,6 +1268,12 @@ fn link_snapshot_shares_publication() {
         w.step(1. / 60.).unwrap();
         w.restore_snapshot(&snap).unwrap();
         assert!(Arc::ptr_eq(&published, &w.s.trees.link_bvh));
+        assert!(
+            !w.s.trees
+                .link_buffers
+                .iter()
+                .any(|b| Arc::ptr_eq(b, &w.s.trees.link_bvh))
+        );
         assert_eq!(before, w.state_digest(DigestMode::ExactInternal).unwrap());
         let mut hits = 0;
         w.s.trees.link_bvh.query_aabb_with(
@@ -1266,4 +1284,6 @@ fn link_snapshot_shares_publication() {
         );
         assert_eq!(hits, 1);
     }
+    drop(snap);
+    assert_eq!(Arc::strong_count(&w.s.trees.link_bvh), 1);
 }

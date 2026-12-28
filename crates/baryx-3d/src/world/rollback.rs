@@ -493,9 +493,24 @@ impl<P: WorldPos3> World3dCore<P> {
         if let Some(pools) = next {
             self.pools.install_cow(pools);
         }
-        // Recycle a detached ID directory for repeated restore/break cycles.
+        // Recycle detached directories for repeated restore/edit cycles while
+        // preserving disjointness so a restored Arc never self-aliases a spare slot.
+        for slot in &mut self.spare_ids {
+            if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &snap.s.ids)) {
+                *slot = None;
+            }
+        }
         if Arc::strong_count(&self.s.ids) == 1 {
             stash_spare_ids(&mut self.spare_ids, self.s.ids.clone());
+        }
+        if self
+            .s
+            .sensors
+            .spare_order
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, &snap.s.sensors.attached_at))
+        {
+            self.s.sensors.spare_order = None;
         }
         if Arc::strong_count(&self.s.sensors.attached_at) == 1 {
             self.s.sensors.spare_order = Some(self.s.sensors.attached_at.clone());
