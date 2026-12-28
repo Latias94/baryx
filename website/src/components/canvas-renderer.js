@@ -4,6 +4,18 @@
 
 export const hex = word => (word >>> 0).toString(16).padStart(8, '0');
 
+/** Single source of truth for Playground, Replayer, and Live Inspector debug overlay bitmasks. */
+export const DEBUG_FLAGS = Object.freeze({
+  CONTACTS: 1,
+  AABBS: 2,
+  BVH: 4,
+  VELOCITIES: 8,
+  ISLANDS: 64,
+  COM: 128,
+  JOINTS: 256,
+  HIDE_BODIES: 1 << 13,
+});
+
 const L1_LEN = Math.hypot(0.42, 0.78, 0.46);
 const L1X = 0.42 / L1_LEN, L1Y = 0.78 / L1_LEN, L1Z = 0.46 / L1_LEN;
 const L2_LEN = Math.hypot(-0.55, 0.25, -0.45);
@@ -67,8 +79,8 @@ const GRAPH_PALETTE = new Set([
 
 function isOverlayLine(rgba, flags, colorMode, sceneId) {
   if (OVERLAY_COLORS.has(rgba)) return true;
-  if (rgba === 0x38dffaff && sceneId !== 8 && (flags & 256)) return true;
-  if ((flags & 64) && colorMode < 2 && GRAPH_PALETTE.has(rgba)) return true;
+  if (rgba === 0x38dffaff && sceneId !== 8 && (flags & DEBUG_FLAGS.JOINTS)) return true;
+  if ((flags & DEBUG_FLAGS.ISLANDS) && colorMode < 2 && GRAPH_PALETTE.has(rgba)) return true;
   return false;
 }
 

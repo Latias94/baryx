@@ -1,5 +1,8 @@
 // LiveInspectorFrame v1 protocol validator, JSON & BARYXLI1 binary parser, command encoder, and 2D/3D Canvas renderer.
 
+import { DEBUG_FLAGS } from './canvas-renderer.js';
+
+export { DEBUG_FLAGS };
 export const LIVE_INSPECTOR_BINARY_MAGIC = 'BARYXLI1';
 
 const L1_LEN = Math.hypot(0.42, 0.78, 0.46);
@@ -1002,10 +1005,10 @@ export function paintLiveInspectorFrame(canvas, frame, camera, opts) {
   const { flags = 0 } = opts;
   const colorMode = (flags >>> 9) & 3;
   const viewMode = (flags >>> 11) & 3;
-  const showBodies = (flags & (1 << 13)) === 0;
-  const showContacts = (flags & 4) !== 0;
-  const showVel = (flags & 8) !== 0;
-  const showCom = (flags & 128) !== 0;
+  const showBodies = (flags & DEBUG_FLAGS.HIDE_BODIES) === 0;
+  const showContacts = (flags & DEBUG_FLAGS.CONTACTS) !== 0;
+  const showVel = (flags & DEBUG_FLAGS.VELOCITIES) !== 0;
+  const showCom = (flags & DEBUG_FLAGS.COM) !== 0;
   const focal = Math.min(w, h) * 1.15;
   const sy = Math.sin(yaw), cy = Math.cos(yaw), sp = Math.sin(pitch), cp = Math.cos(pitch);
 

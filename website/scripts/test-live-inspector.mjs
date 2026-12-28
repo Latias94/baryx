@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import {
+  DEBUG_FLAGS,
   LIVE_INSPECTOR_BINARY_MAGIC,
   applyBaryxDeltaToBodies,
   decodeBaryxDelta,
   encodeLiveInspectorCommandBinary,
   encodeLiveInspectorCommandJson,
+  paintLiveInspectorFrame,
   parseLiveInspectorBinaryFrame,
   parseLiveInspectorFrame,
 } from '../src/components/live-inspector.js';
@@ -313,4 +315,49 @@ const BIG_TICK = (1n << 54n) + 7n;
   assert.equal(applyBaryxDeltaToBodies(null, { dim: 3, origin: [0, 0, 0], delta: deltaBytes }).ok, false);
 }
 
-console.log('live-inspector BARYXLI1 + BARYXDLT + command contract tests passed');
+// 5. Shared DEBUG_FLAGS bitmask contract: Contacts uses bit 1 (not BVH bit 4)
+{
+  const makeMockCanvas = () => {
+    const fills = [];
+    const ctx = {
+      setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, closePath() {},
+      stroke() {}, fill() {},
+      fillRect(x, y, w, h) { fills.push({ style: this.fillStyle, x, y, w, h }); },
+      fillStyle: '', strokeStyle: '', lineWidth: 1,
+    };
+    return {
+      fills,
+      canvas: {
+        width: 320, height: 240, clientWidth: 320, clientHeight: 240,
+        getBoundingClientRect: () => ({ width: 320, height: 240 }),
+        getContext: () => ctx,
+      },
+    };
+  };
+  const frame = {
+    dim: 3,
+    bodies: [],
+    contacts: [{ point: [0, 0, 0], normal: [0, 1, 0], normal_impulse: 5.0 }],
+    chunks: [],
+    lines: [],
+  };
+  const cam = { yaw: 0, pitch: 0.2, distance: 10, targetY: 0 };
+
+  const bvhOnly = makeMockCanvas();
+  paintLiveInspectorFrame(bvhOnly.canvas, frame, cam, { flags: DEBUG_FLAGS.BVH });
+  assert.equal(
+    bvhOnly.fills.filter(f => f.style === '#ff6b9d').length,
+    0,
+    'BVH flag must not draw contact witnesses',
+  );
+
+  const contactsOnly = makeMockCanvas();
+  paintLiveInspectorFrame(contactsOnly.canvas, frame, cam, { flags: DEBUG_FLAGS.CONTACTS });
+  assert.equal(
+    contactsOnly.fills.filter(f => f.style === '#ff6b9d').length,
+    1,
+    'CONTACTS flag (bit 1) must draw contact witnesses',
+  );
+}
+
+console.log('live-inspector BARYXLI1 + BARYXDLT + command + overlay bitmask contract tests passed');

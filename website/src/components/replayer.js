@@ -208,22 +208,23 @@ class BaryxReplayer extends HTMLElement {
         yaw = targetYaw = is2d ? 0 : 0.42;
         pitch = targetPitch = is2d ? 0 : 0.28;
       }
+      const tickText = frame.tick_exact ?? String(frame.tick);
       hideOfflineAnnotations();
       statusBadge.hidden = false;
       statusBadge.className = 'diff-badge match';
       statusBadge.textContent = zh
-        ? `实时调试 · ${frame.label} · 步 ${frame.tick}`
-        : `Live · ${frame.label} · Tick ${frame.tick}`;
+        ? `实时调试 · ${frame.label} · 步 ${tickText}`
+        : `Live · ${frame.label} · Tick ${tickText}`;
       setLiveStatus('connected', zh ? `实时流 · ${frame.label}` : `Live · ${frame.label}`);
       readout.textContent = zh
-        ? `实时流 · ${frame.dim}D · 步数 ${frame.tick}`
-        : `Live Stream · ${frame.dim}D · Tick ${frame.tick}`;
+        ? `实时流 · ${frame.dim}D · 步数 ${tickText}`
+        : `Live Stream · ${frame.dim}D · Tick ${tickText}`;
       find('[data-label-a]').textContent = frame.label;
       find('[data-label-b]').textContent = zh ? '实时流模式' : 'Live Inspector';
       find('[data-digest-a]').textContent = frame.digest ? frame.digest.slice(0, 16) + '…' : '—';
       find('[data-digest-a]').title = frame.digest || '';
       find('[data-digest-b]').textContent = '—';
-      find('[data-tick]').textContent = String(frame.tick);
+      find('[data-tick]').textContent = tickText;
       find('[data-count]').textContent = String(frame.stats.bodies);
       find('[data-awake]').textContent = String(frame.stats.awake);
       find('[data-sleeping]').textContent = String(frame.stats.sleeping);
