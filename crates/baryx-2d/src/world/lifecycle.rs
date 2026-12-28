@@ -181,6 +181,7 @@ impl World2d {
         if let Err(e) = self.finish_fixture_change(
             id,
             old_aabb,
+            pure_sensor_edit,
             pure_sensor_edit
                 || (self.shapes[i].alive
                     && self
@@ -200,6 +201,7 @@ impl World2d {
         &mut self,
         id: ShapeId,
         old_aabb: Aabb2,
+        pure_sensor_edit: bool,
         keep_mass: bool,
     ) -> Result<(), PhysicsError> {
         let i = id.index as usize;
@@ -207,8 +209,6 @@ impl World2d {
         let bi = owner.index as usize;
         let mut body = self.bodies[bi];
         let kind = self.body_type(owner).ok_or(PhysicsError::InvalidHandle)?;
-        // A collision-mask edit preserves mass even on a solid support.
-        let pure_sensor_edit = keep_mass && (!self.shapes[i].alive || self.shapes[i].is_sensor);
         if kind == BodyType::Dynamic && !keep_mass {
             self.recompute_body_mass(
                 &mut body,
@@ -414,13 +414,15 @@ impl World2d {
         }
         next.one_way = s.one_way;
         next.next_body_shape = s.next_body_shape;
-        let keep_mass = !affects_mass || (s.is_sensor && next.is_sensor);
+        let pure_sensor_edit = s.is_sensor && next.is_sensor;
+        let keep_mass = !affects_mass || pure_sensor_edit;
         let old_bounds = s.shape.compute_aabb(compose_transform_2d(
             self.bodies[bi].transform,
             s.local_transform,
         ));
         let old = core::mem::replace(&mut self.shapes[i], next);
-        if let Err(error) = self.finish_fixture_change(id, old_bounds, keep_mass) {
+        if let Err(error) = self.finish_fixture_change(id, old_bounds, pure_sensor_edit, keep_mass)
+        {
             self.shapes[i] = old;
             return Err(error);
         }

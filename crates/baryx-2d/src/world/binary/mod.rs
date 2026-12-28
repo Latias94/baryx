@@ -782,13 +782,28 @@ impl World2dF64 {
     ) -> Result<(), PhysicsError> {
         let decoded = decode_into(&self.inner, bytes, limits, WorldKind::World2dF64, registry)?;
         let origin = decoded.origin.ok_or(PhysicsError::BinaryMalformed)?;
-        let staged = Self {
+        let mut staged = Self {
             inner: decoded.world,
             origin,
             world_positions: decoded.positions,
             previous: decoded.hybrid.previous,
             moves: decoded.hybrid.moves,
         };
+        // Recover the implicit previous pose of stationary v1 statics.
+        for (i, p) in staged.previous.iter_mut().enumerate() {
+            if *p == DVec2::ZERO
+                && staged
+                    .inner
+                    .body_slots
+                    .get(i)
+                    .is_some_and(|slot| slot.body_type() == BodyType::Static)
+                && let Some(body) = staged.inner.bodies.get(i)
+                && body.prev_transform.p == body.transform.p
+                && let Some(position) = staged.world_positions.get(i)
+            {
+                *p = *position;
+            }
+        }
         if staged.canonical_digest(DigestMode::ExactInternal)? != decoded.digest {
             return Err(PhysicsError::BinaryMalformed);
         }

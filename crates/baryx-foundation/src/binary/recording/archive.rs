@@ -1,8 +1,8 @@
 use super::{
-    ChunkedRecordingDecoder, DecodedRecording, FRAME_FLAG_COMMANDS, FRAME_FLAG_NOTE,
-    FRAME_FLAG_PROFILE, FRAME_FLAG_WORLD_STATE, HEADER_LEN, KNOWN_FLAGS, KNOWN_FRAME_FLAGS,
-    MAX_COMMAND_BYTES_PER_FRAME, MAX_LABEL_BYTES, MAX_NOTE_BYTES, MAX_RECORDING_DT,
-    MIN_RECORDING_DT, RECORDING_FLAG_COMPRESSED, RECORDING_FLAG_HAS_COMMANDS,
+    ChunkedRecordingDecoder, DecodedRecording, FRAME_FLAG_COMMANDS, FRAME_FLAG_CUSTOM_COUNT,
+    FRAME_FLAG_NOTE, FRAME_FLAG_PROFILE, FRAME_FLAG_WORLD_STATE, HEADER_LEN, KNOWN_FLAGS,
+    KNOWN_FRAME_FLAGS, MAX_COMMAND_BYTES_PER_FRAME, MAX_LABEL_BYTES, MAX_NOTE_BYTES,
+    MAX_RECORDING_DT, MIN_RECORDING_DT, RECORDING_FLAG_COMPRESSED, RECORDING_FLAG_HAS_COMMANDS,
     RECORDING_FLAG_HAS_PROFILES, RECORDING_MAGIC, RECORDING_SCHEMA_MAJOR, RECORDING_SCHEMA_MINOR,
     RecordingArchive, RecordingArchiveRef, RecordingEncodeOptions, RecordingFrame,
     RecordingFrameRef, RecordingHeader, RecordingLimits, RecordingStepProfile,
@@ -61,8 +61,11 @@ pub(super) fn encode_frame_into(
     if frame.commands.is_some() {
         flags |= FRAME_FLAG_COMMANDS;
     }
-    if frame.profile.is_some() {
+    if let Some(profile) = &frame.profile {
         flags |= FRAME_FLAG_PROFILE;
+        if profile.custom_constraint_count != 0 {
+            flags |= FRAME_FLAG_CUSTOM_COUNT;
+        }
     }
     w.u8(flags)?;
     if let Some(state) = &frame.world_state {
@@ -99,7 +102,8 @@ pub(super) fn decode_frame_ref<'a>(
         .try_into()
         .map_err(|_| PhysicsError::BinaryMalformed)?;
     let fflags = p.u8()?;
-    if fflags & !KNOWN_FRAME_FLAGS != 0 {
+    let custom_count = fflags & FRAME_FLAG_CUSTOM_COUNT != 0;
+    if fflags & !KNOWN_FRAME_FLAGS != 0 || (custom_count && fflags & FRAME_FLAG_PROFILE == 0) {
         return Err(PhysicsError::BinaryMalformed);
     }
     let world_state = if fflags & FRAME_FLAG_WORLD_STATE != 0 {
@@ -135,7 +139,7 @@ pub(super) fn decode_frame_ref<'a>(
         None
     };
     let profile = if fflags & FRAME_FLAG_PROFILE != 0 {
-        Some(RecordingStepProfile::decode(p)?)
+        Some(RecordingStepProfile::decode(p, custom_count)?)
     } else {
         None
     };

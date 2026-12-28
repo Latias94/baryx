@@ -47,6 +47,7 @@ impl RollbackSnapshot for World2dSnapshot {
 }
 
 pub(super) struct SyncPublication {
+    pub(super) owner: Option<Arc<baryx_core::ConstraintOwner>>,
     pub(super) events: StepEvents,
     pub(super) moves: Vec<BodyMoveRecord2d>,
     pub(super) log: DeterminismLog,
@@ -130,9 +131,11 @@ impl World2d {
     ) -> Result<T, E> {
         let mut before = World2dSnapshot::default();
         self.capture_snapshot(&mut before);
-        let publication = self.sync_publication();
+        let mut publication = self.sync_publication();
         let result = run(self);
         if result.is_err() {
+            // A whole-world decode may have replaced the binding identity.
+            self.custom.owner = publication.owner.take();
             self.restore_snapshot(&before)?;
             self.restore_publication(publication, &before);
         }
@@ -141,6 +144,7 @@ impl World2d {
 
     pub(super) fn sync_publication(&self) -> SyncPublication {
         SyncPublication {
+            owner: self.custom.owner.clone(),
             events: self.events.clone(),
             moves: self.moved_bodies.clone(),
             log: self.last_log.clone(),
@@ -197,6 +201,7 @@ impl World2d {
         Ok(())
     }
     fn restore_core(&mut self, snapshot: &World2dSnapshot) {
+        self.disabled_pairs.clear();
         snapshot.custom.copy_to(&mut self.custom);
         self.custom.adopt_handles();
         self.undo.recording = false;
@@ -298,6 +303,7 @@ impl CoreCheckpoint2d {
     fn capture(&mut self, w: &World2d) {
         w.capture_core(&mut self.before);
         if let Some(p) = &mut self.publication {
+            p.owner.clone_from(&w.custom.owner);
             p.events.contacts.clone_from(&w.events.contacts);
             p.events.sensors.clone_from(&w.events.sensors);
             p.events.quarantined.clone_from(&w.events.quarantined);
@@ -318,6 +324,7 @@ impl CoreCheckpoint2d {
     }
     fn finish(&mut self, w: &mut World2d, rollback: bool) {
         if rollback && let Some(p) = &mut self.publication {
+            w.custom.owner = p.owner.take();
             w.restore_core(&self.before);
             w.finish_snapshot_restore();
             core::mem::swap(&mut w.events, &mut p.events);

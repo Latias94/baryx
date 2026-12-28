@@ -8,6 +8,8 @@ use d3::Vec3;
 
 const DT: f32 = 1.0 / 64.0;
 
+mod descriptor_and_inspector;
+
 macro_rules! delta_contract {
     ($name:ident, $encoder:ty, $decoder:ty, $build:expr, $step:expr, $teleport:expr,
      $velocity:expr, $angular:expr, $moves:ident, $digest:ident) => {

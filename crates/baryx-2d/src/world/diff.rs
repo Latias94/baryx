@@ -619,7 +619,7 @@ fn diff_world_2d_core(
     for index in 0..max_ign {
         let pa = ia.get(index).copied();
         let pb = ib.get(index).copied();
-        if pa != pb {
+        if pa != pb || a.ignored.masks().get(index) != b.ignored.masks().get(index) {
             return Some(WorldStateDiff2d::IgnoredPair {
                 index,
                 a: pa,

@@ -64,6 +64,134 @@ fn recast_cannot_overwrite_an_unrelated_bullet() {
     check_recast(1);
 }
 #[test]
+fn restored_padding_does_not_wake_a_separated_sleeper() {
+    for moving in [false, true] {
+        let config = SolverConfig {
+            linear_slop: 0.,
+            speculative_distance: 0.,
+            ..Default::default()
+        };
+        let mut w = World2d::try_with_config(Vec2::ZERO, config).unwrap();
+        let source = if moving {
+            BodyDesc2d {
+                linear_velocity: Vec2::Y,
+                ..BodyDesc2d::kinematic_at(Vec2::ZERO)
+            }
+        } else {
+            BodyDesc2d::static_at(Vec2::ZERO)
+        };
+        let a = add(&mut w, source, disk(0.1));
+        let b = add(&mut w, BodyDesc2d::dynamic_at(Vec2::X * 0.21), disk(0.1));
+        w.set_body_sleeping(b, true).unwrap();
+        w.sync_queries().unwrap();
+        let mut snap = World2dSnapshot::default();
+        w.capture_snapshot(&mut snap);
+        let check = |w: &mut World2d| {
+            if moving {
+                w.step_default(DT).unwrap();
+            } else {
+                w.wake_touching(a).unwrap();
+            }
+            assert_eq!(w.is_body_awake(b), Some(false));
+            w.canonical_digest(DigestMode::ExactInternal).unwrap()
+        };
+        let direct = check(&mut w);
+        w.set_config(SolverConfig {
+            speculative_distance: 0.02,
+            ..config
+        })
+        .unwrap();
+        w.sync_queries().unwrap();
+        w.restore_snapshot(&snap).unwrap();
+        assert_eq!(direct, check(&mut w));
+    }
+}
+
+#[test]
+fn mass_override_does_not_hide_solid_to_sensor_transition() {
+    let mut w = world(-10.);
+    add(&mut w, BodyDesc2d::static_at(-Vec2::Y * 0.1), rect(2., 0.1));
+    let id = w
+        .create_body(BodyDesc2d::dynamic_at(Vec2::Y * 0.5))
+        .unwrap();
+    let shape = w.attach_shape(id, disk(0.5)).unwrap();
+    w.set_body_mass_properties(id, 2., Vec2::ZERO, 1.).unwrap();
+    w.set_body_sleeping(id, true).unwrap();
+    assert_eq!(w.is_body_awake(id), Some(false));
+    let mut sensor = disk(0.5);
+    sensor.is_sensor = true;
+    w.replace_shape(shape, sensor).unwrap();
+    assert_eq!(w.is_body_awake(id), Some(true));
+    w.step_default(DT).unwrap();
+    assert!(w.body_transform(id).unwrap().p.y < 0.5);
+}
+
+struct RecastFilter(Vec<ShapeId>);
+impl PureParallelContactFilter for RecastFilter {
+    fn should_collide(&self, a: ShapeId, _: BodyId, _: u64, b: ShapeId, _: BodyId, _: u64) -> bool {
+        !self.0.contains(&a) && !self.0.contains(&b)
+    }
+}
+fn recast_scene(extra: usize) -> (World2d, BodyId, RecastFilter) {
+    let mut w = world(0.);
+    add(
+        &mut w,
+        BodyDesc2d::static_at(-Vec2::Y * 0.1),
+        rect(0.4, 0.1),
+    );
+    let falling = projectile(&mut w, Vec2::Y, -Vec2::Y * 120., false);
+    let mut filter = RecastFilter(Vec::new());
+    for _ in 0..extra {
+        let mut fixture = disk(0.12);
+        fixture.density = 0.;
+        filter.0.push(w.attach_shape(falling, fixture).unwrap());
+    }
+    let bullet = projectile(&mut w, Vec2::new(-1.8, 0.12), Vec2::X * 132., true);
+    (w, bullet, filter)
+}
+#[test]
+fn excluded_overlapping_fixtures_do_not_spend_recast_budget() {
+    let impact = |extra| {
+        let (mut w, b, filter) = recast_scene(extra);
+        w.step_with_filter(DT, &InlineScheduler, &filter).unwrap();
+        w.body_transform(b).unwrap().p.x
+    };
+    let clean = impact(0);
+    assert!((clean + 0.24).abs() < 0.001);
+    assert_eq!(impact(16), clean);
+}
+#[test]
+fn exhausted_recast_after_hook_rollback_matches_clean_step() {
+    struct Disable(BodyId, std::cell::Cell<usize>);
+    impl PhysicsHooks2d for Disable {
+        fn modify_solver_contacts(&self, ctx: ContactContext2d, out: &mut SolverContact2d) {
+            if ctx.a.1 == self.0 || ctx.b.1 == self.0 {
+                self.1.set(self.1.get() + 1);
+                out.enabled = false;
+            }
+        }
+    }
+    let (mut w, b, _) = recast_scene(16);
+    let mut snap = World2dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let step = |w: &mut World2d| {
+        w.step_with_filter(DT, &InlineScheduler, &RecastFilter(Vec::new()))
+            .unwrap();
+        assert!(w.body_transform(b).unwrap().p.x < -0.24);
+        w.canonical_digest(DigestMode::ExactInternal).unwrap()
+    };
+    let clean = step(&mut w);
+    w.restore_snapshot(&snap).unwrap();
+    // Overlap the bullet with every fixture so even the final recast pair is disabled.
+    w.set_body_transform(b, at(Vec2::Y)).unwrap();
+    let disable = Disable(b, std::cell::Cell::new(0));
+    w.step_with_hooks(DT, &InlineScheduler, &disable).unwrap();
+    assert!(disable.1.get() >= 17);
+    w.restore_snapshot(&snap).unwrap();
+    assert_eq!(clean, step(&mut w));
+}
+
+#[test]
 fn lone_bullet_recasts_against_clamped_nonbullet() {
     let mut w = world(0.);
     add(

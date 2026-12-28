@@ -14,6 +14,15 @@ pub(super) struct ShapeProxy {
     sensor: bool,
 }
 
+// Fat leaves are conservative candidates only. Wakes must use the current padding.
+pub(super) fn padded_bounds(a: Aabb2, config: &SolverConfig) -> Aabb2 {
+    let pad = Vec2::splat(max_f32(config.speculative_distance, config.linear_slop));
+    Aabb2::new(
+        (a.min - pad).max(Vec2::splat(-f32::MAX)),
+        (a.max + pad).min(Vec2::splat(f32::MAX)),
+    )
+}
+
 impl World2d {
     fn manager(&mut self, layer: Layer) -> &mut DynamicBvh4_2d {
         match layer {
@@ -47,14 +56,7 @@ impl World2d {
         if !a.min.is_finite() || !a.max.is_finite() {
             return None;
         }
-        let pad = Vec2::splat(max_f32(
-            self.config.speculative_distance,
-            self.config.linear_slop,
-        ));
-        let bounds = Aabb2::new(
-            (a.min - pad).max(Vec2::splat(-f32::MAX)),
-            (a.max + pad).min(Vec2::splat(f32::MAX)),
-        );
+        let bounds = padded_bounds(a, &self.config);
         Some((
             layer,
             Bvh4Leaf2d {

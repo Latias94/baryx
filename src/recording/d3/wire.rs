@@ -89,6 +89,20 @@ fn read_tf3(r: &mut BinaryReader<'_>) -> Result<Transform3, PhysicsError> {
     })
 }
 
+// Bit 0 retains the v1 boolean. Bit 7 signals descriptor-specific fields
+// immediately after it. Default descriptors retain their original byte layout.
+const EXTENDED: u8 = 0x80;
+fn write_flags(w: &mut BinaryWriter<'_>, value: bool, extended: bool) -> Result<(), PhysicsError> {
+    w.u8(u8::from(value) | if extended { EXTENDED } else { 0 })
+}
+fn read_flags(r: &mut BinaryReader<'_>) -> Result<(bool, bool), PhysicsError> {
+    let flags = r.u8()?;
+    if flags & !(EXTENDED | 1) != 0 {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    Ok((flags & 1 != 0, flags & EXTENDED != 0))
+}
+
 pub(super) fn write_body_desc_3d<P: WorldPos3>(
     w: &mut BinaryWriter<'_>,
     d: &BodyDesc3d<P>,
@@ -107,7 +121,17 @@ pub(super) fn write_body_desc_3d<P: WorldPos3>(
     write_bool(w, d.enable_sleep)?;
     write_bool(w, d.start_asleep)?;
     write_bool(w, d.fixed_rotation)?;
-    write_bool(w, d.is_bullet)?;
+    let extended = d.max_linear_velocity != f32::MAX
+        || d.max_angular_velocity != f32::MAX
+        || !d.apply_gyroscopic_force
+        || d.enhanced_internal_edge_removal;
+    write_flags(w, d.is_bullet, extended)?;
+    if extended {
+        w.finite_f32(d.max_linear_velocity)?;
+        w.finite_f32(d.max_angular_velocity)?;
+        write_bool(w, d.apply_gyroscopic_force)?;
+        write_bool(w, d.enhanced_internal_edge_removal)?;
+    }
     w.u64(d.user_data)
 }
 
@@ -129,7 +153,14 @@ pub(super) fn read_body_desc_3d<P: WorldPos3>(
     d.enable_sleep = read_bool(r)?;
     d.start_asleep = read_bool(r)?;
     d.fixed_rotation = read_bool(r)?;
-    d.is_bullet = read_bool(r)?;
+    let (bullet, extended) = read_flags(r)?;
+    d.is_bullet = bullet;
+    if extended {
+        d.max_linear_velocity = r.finite_f32()?;
+        d.max_angular_velocity = r.finite_f32()?;
+        d.apply_gyroscopic_force = read_bool(r)?;
+        d.enhanced_internal_edge_removal = read_bool(r)?;
+    }
     d.user_data = r.u64()?;
     Ok(d)
 }
@@ -350,7 +381,10 @@ pub(super) fn write_shape_desc_3d(
     w.u32(d.filter.memberships)?;
     w.u32(d.filter.filters)?;
     write_bool(w, d.is_sensor)?;
-    write_bool(w, d.enable_hit_events)?;
+    write_flags(w, d.enable_hit_events, d.material_id != 0)?;
+    if d.material_id != 0 {
+        w.u16(d.material_id)?;
+    }
     w.u64(d.user_data)
 }
 
@@ -371,7 +405,11 @@ pub(super) fn read_shape_desc_3d(r: &mut BinaryReader<'_>) -> Result<ShapeDesc3d
         filters: r.u32()?,
     };
     d.is_sensor = read_bool(r)?;
-    d.enable_hit_events = read_bool(r)?;
+    let (events, extended) = read_flags(r)?;
+    d.enable_hit_events = events;
+    if extended {
+        d.material_id = r.u16()?;
+    }
     d.user_data = r.u64()?;
     Ok(d)
 }
@@ -557,7 +595,12 @@ pub(super) fn write_joint_desc_3d(
             w.finite_f32(pc.max_friction_force)?;
         }
     }
-    write_bool(w, d.collide_connected)?;
+    let extended = d.break_impulse.is_some() || d.limit_spring.is_some();
+    write_flags(w, d.collide_connected, extended)?;
+    if extended {
+        write_opt_f32(w, d.break_impulse)?;
+        write_opt_pair(w, d.limit_spring.map(|s| (s.hertz, s.damping_ratio)))?;
+    }
     write_opt_f32(w, d.break_force)?;
     write_opt_f32(w, d.break_torque)?;
     w.finite_f32(d.hertz)?;
@@ -674,7 +717,13 @@ pub(super) fn read_joint_desc_3d(r: &mut BinaryReader<'_>) -> Result<JointDesc3d
         }
         _ => return Err(PhysicsError::BinaryMalformed),
     };
-    let collide_connected = read_bool(r)?;
+    let (collide_connected, extended) = read_flags(r)?;
+    let mut d = JointDesc3d::new(body_a, body_b, frame, kind);
+    if extended {
+        d.break_impulse = read_opt_f32(r)?;
+        d.limit_spring =
+            read_opt_pair(r)?.map(|(hz, ratio)| baryx_3d::LimitSpring3d::new(hz, ratio));
+    }
     let break_force = read_opt_f32(r)?;
     let break_torque = read_opt_f32(r)?;
     let hertz = r.finite_f32()?;
@@ -682,7 +731,6 @@ pub(super) fn read_joint_desc_3d(r: &mut BinaryReader<'_>) -> Result<JointDesc3d
     let extra_substeps = r.u32()?;
     let extra_solver_iterations = r.u32()?;
     let user_data = r.u64()?;
-    let mut d = JointDesc3d::new(body_a, body_b, frame, kind);
     d.collide_connected = collide_connected;
     d.break_force = break_force;
     d.break_torque = break_torque;

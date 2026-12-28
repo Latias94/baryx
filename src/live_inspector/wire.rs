@@ -306,6 +306,7 @@ geometries! {
     8 => HeightField { rows, cols },
     9 => Voxels { dims, voxel_size },
     10 => HalfSpace { normal, offset },
+    11 => RoundedTaperedCylinder { half_height, top_radius, bottom_radius, convex_radius },
 }
 fn length(w: &mut Writer<'_>, n: usize) -> Result<()> {
     w.u32(n.try_into().map_err(|_| PhysicsError::CapacityExceeded)?)
@@ -353,10 +354,12 @@ impl LiveInspectorFrame {
     /// encoder at each keyframe. Body positions in keyframes are camera-relative,
     /// whereas deltas use world coordinates. Send another keyframe on topology changes.
     ///
-    /// Layout: magic, dimension, double flag, delta flag, tick, digest, origin,
+    /// Layout: magic, dimension, double flag, payload tag, tick, digest, origin,
     /// timestep, UTF-8 label, profile, stats, awake/sleeping islands, optional
     /// ten u64 nanos, body list or delta bytes, shapes, contacts, chunks, lines,
     /// host metrics. Lists and blobs use u32 lengths. Booleans use one byte.
+    /// Payload tag 0 carries the original body list, 1 carries a delta and 2
+    /// adds one absolute f64 triple per body immediately after the body list.
     pub fn write_binary(&self, delta: Option<&[u8]>, out: &mut Vec<u8>) -> Result<()> {
         if !matches!(self.dim, 2 | 3) {
             return Err(PhysicsError::InvalidParameter);
@@ -369,7 +372,11 @@ impl LiveInspectorFrame {
         w.bytes(LIVE_INSPECTOR_BINARY_MAGIC)?;
         w.u8(self.dim)?;
         self.is_f64.put(w)?;
-        delta.is_some().put(w)?;
+        let exact = delta.is_none() && !self.world_positions.is_empty();
+        if exact && (!self.is_f64 || self.world_positions.len() != self.bodies.len()) {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        w.u8(if exact { 2 } else { u8::from(delta.is_some()) })?;
         w.u64(self.tick)?;
         w.bytes(&self.digest)?;
         self.origin.put(w)?;
@@ -390,6 +397,9 @@ impl LiveInspectorFrame {
             w.bytes(bytes)?;
         } else {
             write_list(w, &self.bodies)?;
+            for position in &self.world_positions {
+                position.put(w)?;
+            }
         }
         write_list(w, &self.shapes)?;
         write_list(w, &self.contacts)?;
@@ -411,7 +421,10 @@ impl LiveInspectorFrame {
             return Err(MALFORMED);
         }
         self.is_f64 = bool::get(r)?;
-        let incremental = bool::get(r)?;
+        let payload = r.u8()?;
+        if payload > 2 || (payload == 2 && !self.is_f64) {
+            return Err(MALFORMED);
+        }
         self.tick = r.u64()?;
         self.digest.copy_from_slice(r.bytes(32)?);
         self.origin = Field::get(r)?;
@@ -427,27 +440,23 @@ impl LiveInspectorFrame {
         self.telemetry.awake_islands = r.u32()?;
         self.telemetry.sleeping_islands = r.u32()?;
         self.telemetry.profile = if bool::get(r)? {
-            let nanos = <[u64; 10]>::get(r)?;
-            #[cfg(feature = "3d")]
-            {
-                let mut p = baryx_3d::StepProfile3d::default();
-                p.nanos = nanos;
-                Some(p)
-            }
-            #[cfg(not(feature = "3d"))]
-            {
-                Some(nanos)
-            }
+            Some(<[u64; 10]>::get(r)?)
         } else {
             None
         };
-        let delta = if incremental {
+        self.world_positions.clear();
+        let delta = if payload == 1 {
             let packet = blob(r)?;
             self.check_delta(packet)?;
             self.bodies.clear();
             Some(packet)
         } else {
             read_list(r, &mut self.bodies)?;
+            if payload == 2 {
+                for _ in &self.bodies {
+                    self.world_positions.push(Field::get(r)?);
+                }
+            }
             None
         };
         read_list(r, &mut self.shapes)?;
@@ -856,11 +865,7 @@ mod tests {
             id: 2,
             value: u64::MAX,
         });
-        #[cfg(feature = "3d")]
-        {
-            f.telemetry.profile.get_or_insert_default().nanos =
-                core::array::from_fn(|i| i as u64 + 1);
-        }
+        f.telemetry.profile = Some(core::array::from_fn(|i| i as u64 + 1));
         let zero = [0.; 3];
         let rot = [0., 0., 0., 1.];
         f.bodies.push(LiveInspectorBody {

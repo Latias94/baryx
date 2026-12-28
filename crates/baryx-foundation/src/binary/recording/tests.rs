@@ -8,6 +8,27 @@ use crate::error::{BinaryLimitKind, PhysicsError};
 use alloc::{string::ToString, vec, vec::Vec};
 
 #[test]
+fn legacy_profile_extension_count_is_not_a_constraint_count() {
+    // Frozen v1 frame, tick and digest zero, profile only, extension_count = 7.
+    let mut frame = [0u8; 105];
+    frame[40] = 0x08;
+    frame[93] = 7;
+    let decode = |bytes: &[u8]| {
+        archive::decode_frame_ref(
+            &mut crate::binary::BinaryReader::new(bytes),
+            RecordingLimits::default(),
+            &mut None,
+        )
+        .map(|f| f.profile.unwrap().custom_constraint_count)
+    };
+    assert_eq!(decode(&frame), Ok(0));
+    frame[40] = 0x18;
+    assert_eq!(decode(&frame), Ok(7));
+    frame[40] = 0x10;
+    assert_eq!(decode(&frame), Err(PhysicsError::BinaryMalformed));
+}
+
+#[test]
 fn roundtrip_v1_and_divergence_scan() {
     let rec_a = RecordingArchive {
         world_kind: WorldKind::World3d,

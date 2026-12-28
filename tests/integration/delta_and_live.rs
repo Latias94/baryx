@@ -11,14 +11,17 @@ mod live_inspector_ws;
 use baryx::delta::{DELTA_HEADER_LEN, DeltaLimits, DeltaQuantConfig, QuatPrecision};
 use baryx::foundation::error::PhysicsError;
 use baryx::foundation::math::abs_f32;
-use baryx::live_inspector::{
-    LIVE_INSPECTOR_PROTOCOL_VERSION, LiveInspectorServer, compute_websocket_accept,
-};
 
 // ============================================================================
 // Minimal Strict RFC 8259 JSON Parser (Zero External Dependencies)
 // ============================================================================
 
+#[cfg(all(
+    feature = "2d",
+    feature = "3d",
+    feature = "std",
+    not(target_arch = "wasm32")
+))]
 #[derive(Debug, PartialEq)]
 enum JsonVal {
     Null,
@@ -29,6 +32,12 @@ enum JsonVal {
     Obj(Vec<(String, JsonVal)>),
 }
 
+#[cfg(all(
+    feature = "2d",
+    feature = "3d",
+    feature = "std",
+    not(target_arch = "wasm32")
+))]
 impl JsonVal {
     fn as_obj(&self) -> &[(String, JsonVal)] {
         match self {
@@ -81,11 +90,23 @@ impl JsonVal {
     }
 }
 
+#[cfg(all(
+    feature = "2d",
+    feature = "3d",
+    feature = "std",
+    not(target_arch = "wasm32")
+))]
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
 }
 
+#[cfg(all(
+    feature = "2d",
+    feature = "3d",
+    feature = "std",
+    not(target_arch = "wasm32")
+))]
 impl<'a> JsonParser<'a> {
     fn parse(input: &'a str) -> JsonVal {
         let mut p = Self {
@@ -696,11 +717,19 @@ mod delta_3d_tests {
 // Live Inspector JSON Schema (2D & 3D) + Localhost RFC 6455 WebSocket Loopback
 // ============================================================================
 
-#[cfg(all(feature = "2d", feature = "3d"))]
+#[cfg(all(
+    feature = "2d",
+    feature = "3d",
+    feature = "std",
+    not(target_arch = "wasm32")
+))]
 mod live_inspector_tests {
     use super::*;
     use baryx::d2::prelude as d2;
     use baryx::d3::prelude as d3;
+    use baryx::live_inspector::{
+        LIVE_INSPECTOR_PROTOCOL_VERSION, LiveInspectorServer, compute_websocket_accept,
+    };
     use baryx::live_inspector::{capture_live_frame_2d, capture_live_frame_3d};
     use std::io::{Read, Write};
     use std::net::TcpStream;
@@ -1117,66 +1146,6 @@ mod live_inspector_tests {
     }
 
     #[test]
-    fn live_inspector_offset_shape_center_and_true_com_2d_and_3d() {
-        let dt = 1.0 / 60.0;
-
-        // 2D: rotated body at (2, 1) with shape offset at local (1, 0) and custom COM at local (0, 2).
-        let mut w2 = d2::World2d::new();
-        let mut desc2 = d2::BodyDesc2d::dynamic_at(d2::Vec2::new(2.0, 1.0));
-        desc2.rotation = d2::Rot2::from_radians(core::f32::consts::FRAC_PI_2);
-        let b2 = w2.create_body(desc2).unwrap();
-        let mut s2 = d2::ShapeDesc2d::new(d2::Shape2d::Box(
-            d2::Box2d::try_new(d2::Vec2::new(0.5, 0.25)).unwrap(),
-        ));
-        s2.local_transform.p = d2::Vec2::new(1.0, 0.0);
-        w2.attach_shape(b2, s2).unwrap();
-        w2.set_body_mass_properties(b2, 2.0, d2::Vec2::new(0.0, 2.0), 1.0)
-            .unwrap();
-
-        let f2 = capture_live_frame_2d(&w2, "offset-2d", dt).unwrap();
-        assert_eq!(f2.bodies.len(), 1);
-        let body2 = f2.bodies[0];
-        // Local (1, 0) rotated +90 deg = (0, 1) -> world center = (2, 2, 0).
-        assert!(abs_f32(body2.center[0] - 2.0) < 1e-4);
-        assert!(abs_f32(body2.center[1] - 2.0) < 1e-4);
-        assert_eq!(body2.center[2], 0.0);
-        // Local COM (0, 2) rotated +90 deg = (-2, 0) -> world com = (0, 1, 0).
-        assert!(abs_f32(body2.com[0] - 0.0) < 1e-4);
-        assert!(abs_f32(body2.com[1] - 1.0) < 1e-4);
-        assert_eq!(body2.com[2], 0.0);
-
-        // 3D: OffsetCenterOfMassShape3d + offset local shape transform on rotated body.
-        let mut w3 = d3::World3d::new();
-        let mut desc3 = d3::BodyDesc3d::dynamic_at(d3::Vec3::new(3.0, 4.0, 5.0));
-        desc3.rotation = d3::Quat::from_axis_angle(d3::Vec3::Y, core::f32::consts::FRAC_PI_2);
-        let b3 = w3.create_body(desc3).unwrap();
-        let ocom = d3::Shape3d::OffsetCenterOfMass(std::sync::Arc::new(
-            d3::OffsetCenterOfMassShape3d::try_new(
-                std::sync::Arc::new(d3::Shape3d::Box(
-                    d3::Box3d::try_new(d3::Vec3::splat(0.5)).unwrap(),
-                )),
-                d3::Vec3::new(0.0, -0.5, 0.0),
-            )
-            .unwrap(),
-        ));
-        let mut s3 = d3::ShapeDesc3d::new(ocom);
-        s3.local_transform.p = d3::Vec3::new(1.0, 0.0, 0.0);
-        w3.attach_shape(b3, s3).unwrap();
-
-        let f3 = capture_live_frame_3d(&w3, "offset-3d", dt).unwrap();
-        assert_eq!(f3.bodies.len(), 1);
-        let body3 = f3.bodies[0];
-        // Local (1, 0, 0) rotated +90 deg around Y = (0, 0, -1) -> world center = (3, 4, 4).
-        assert!(abs_f32(body3.center[0] - 3.0) < 1e-4);
-        assert!(abs_f32(body3.center[1] - 4.0) < 1e-4);
-        assert!(abs_f32(body3.center[2] - 4.0) < 1e-4);
-        // True world COM includes OffsetCenterOfMass (-0.5 on Y) -> (3, 3.5, 4).
-        assert!(abs_f32(body3.com[0] - 3.0) < 1e-4);
-        assert!(abs_f32(body3.com[1] - 3.5) < 1e-4);
-        assert!(abs_f32(body3.com[2] - 4.0) < 1e-4);
-    }
-
-    #[test]
     fn rfc6455_burst_piggyback_comma_upgrade_http10_and_control_frame_compliance() {
         let mut server = LiveInspectorServer::bind("127.0.0.1:0").unwrap();
 
@@ -1283,6 +1252,73 @@ mod live_inspector_tests {
 // Wave 4 Audit Regression Tests: Delta Quantized Velocity Zero-Spam,
 // Sleep/Wake Authority & World2dF64 Sleep Propagation
 // ============================================================================
+
+#[cfg(all(feature = "2d", feature = "3d"))]
+mod inspector_geometry {
+    use super::*;
+    use baryx::d2::prelude as d2;
+    use baryx::d3::prelude as d3;
+    use baryx::live_inspector::{capture_live_frame_2d, capture_live_frame_3d};
+    #[test]
+    fn live_inspector_offset_shape_center_and_true_com_2d_and_3d() {
+        let dt = 1.0 / 60.0;
+
+        // 2D: rotated body at (2, 1) with shape offset at local (1, 0) and custom COM at local (0, 2).
+        let mut w2 = d2::World2d::new();
+        let mut desc2 = d2::BodyDesc2d::dynamic_at(d2::Vec2::new(2.0, 1.0));
+        desc2.rotation = d2::Rot2::from_radians(core::f32::consts::FRAC_PI_2);
+        let b2 = w2.create_body(desc2).unwrap();
+        let mut s2 = d2::ShapeDesc2d::new(d2::Shape2d::Box(
+            d2::Box2d::try_new(d2::Vec2::new(0.5, 0.25)).unwrap(),
+        ));
+        s2.local_transform.p = d2::Vec2::new(1.0, 0.0);
+        w2.attach_shape(b2, s2).unwrap();
+        w2.set_body_mass_properties(b2, 2.0, d2::Vec2::new(0.0, 2.0), 1.0)
+            .unwrap();
+
+        let f2 = capture_live_frame_2d(&w2, "offset-2d", dt).unwrap();
+        assert_eq!(f2.bodies.len(), 1);
+        let body2 = f2.bodies[0];
+        // Local (1, 0) rotated +90 deg = (0, 1) -> world center = (2, 2, 0).
+        assert!(abs_f32(body2.center[0] - 2.0) < 1e-4);
+        assert!(abs_f32(body2.center[1] - 2.0) < 1e-4);
+        assert_eq!(body2.center[2], 0.0);
+        // Local COM (0, 2) rotated +90 deg = (-2, 0) -> world com = (0, 1, 0).
+        assert!(abs_f32(body2.com[0] - 0.0) < 1e-4);
+        assert!(abs_f32(body2.com[1] - 1.0) < 1e-4);
+        assert_eq!(body2.com[2], 0.0);
+
+        // 3D: OffsetCenterOfMassShape3d + offset local shape transform on rotated body.
+        let mut w3 = d3::World3d::new();
+        let mut desc3 = d3::BodyDesc3d::dynamic_at(d3::Vec3::new(3.0, 4.0, 5.0));
+        desc3.rotation = d3::Quat::from_axis_angle(d3::Vec3::Y, core::f32::consts::FRAC_PI_2);
+        let b3 = w3.create_body(desc3).unwrap();
+        let ocom = d3::Shape3d::OffsetCenterOfMass(std::sync::Arc::new(
+            d3::OffsetCenterOfMassShape3d::try_new(
+                std::sync::Arc::new(d3::Shape3d::Box(
+                    d3::Box3d::try_new(d3::Vec3::splat(0.5)).unwrap(),
+                )),
+                d3::Vec3::new(0.0, -0.5, 0.0),
+            )
+            .unwrap(),
+        ));
+        let mut s3 = d3::ShapeDesc3d::new(ocom);
+        s3.local_transform.p = d3::Vec3::new(1.0, 0.0, 0.0);
+        w3.attach_shape(b3, s3).unwrap();
+
+        let f3 = capture_live_frame_3d(&w3, "offset-3d", dt).unwrap();
+        assert_eq!(f3.bodies.len(), 1);
+        let body3 = f3.bodies[0];
+        // Local (1, 0, 0) rotated +90 deg around Y = (0, 0, -1) -> world center = (3, 4, 4).
+        assert!(abs_f32(body3.center[0] - 3.0) < 1e-4);
+        assert!(abs_f32(body3.center[1] - 4.0) < 1e-4);
+        assert!(abs_f32(body3.center[2] - 4.0) < 1e-4);
+        // True world COM includes OffsetCenterOfMass (-0.5 on Y) -> (3, 3.5, 4).
+        assert!(abs_f32(body3.com[0] - 3.0) < 1e-4);
+        assert!(abs_f32(body3.com[1] - 3.5) < 1e-4);
+        assert!(abs_f32(body3.com[2] - 4.0) < 1e-4);
+    }
+}
 
 #[cfg(all(feature = "2d", feature = "3d"))]
 mod delta_audit_regressions {

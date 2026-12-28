@@ -188,7 +188,9 @@ impl World2d {
             self.config.simd_mode,
             |other| {
                 let other = &self.shapes[other as usize];
-                if !other.is_sensor {
+                if !other.is_sensor
+                    && contacts::padded_bounds(other.aabb, &self.config).intersects(area)
+                {
                     self.wake_queue.push(other.body_id.index as usize);
                 }
             },

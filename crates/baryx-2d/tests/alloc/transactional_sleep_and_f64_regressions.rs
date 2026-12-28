@@ -40,6 +40,52 @@ impl UserConstraint for Counter {
     }
 }
 
+#[test]
+fn failed_world_replacement_preserves_constraint_handles() {
+    crate::measure();
+    let mut w = world();
+    let id = w.create_body(BodyDesc2d::default()).unwrap();
+    let key = w.add_custom_constraint(Counter([id], 7)).unwrap();
+    let mut empty = Vec::new();
+    world().encode_binary_state(&mut empty).unwrap();
+    let result: Result<(), _> = w.try_sync_transaction(|trial| {
+        trial.decode_binary_state(&empty)?;
+        Err(PhysicsError::InvalidParameter)
+    });
+    assert_eq!(result, Err(PhysicsError::InvalidParameter));
+    assert_eq!(w.custom_constraint::<Counter>(key).unwrap().1, 7);
+}
+
+#[test]
+fn ignored_pair_diff_includes_layer_mask() {
+    crate::measure();
+    let mut a = world();
+    let i = a.create_body(BodyDesc2d::default()).unwrap();
+    let j = a.create_body(BodyDesc2d::default()).unwrap();
+    let mut b = a.clone();
+    a.ignore_pair_in_layer(i, j, 1).unwrap();
+    b.ignore_pair_in_layer(i, j, 2).unwrap();
+    assert!(matches!(
+        diff_world_state_2d(&a, &b),
+        Some(WorldStateDiff2d::IgnoredPair { .. })
+    ));
+    #[cfg(feature = "f64-world")]
+    {
+        let mut a = World2dF64::new();
+        let i = a
+            .create_body_f64(DVec2::ZERO, BodyDesc2d::default())
+            .unwrap();
+        let j = a.create_body_f64(DVec2::X, BodyDesc2d::default()).unwrap();
+        let mut b = a.clone();
+        a.ignore_pair_in_layer(i, j, 1).unwrap();
+        b.ignore_pair_in_layer(i, j, 2).unwrap();
+        assert!(matches!(
+            diff_world_state_2d_f64(&a, &b),
+            Some(WorldStateDiff2d::IgnoredPair { .. })
+        ));
+    }
+}
+
 fn dropped_trial_restores_owned_constraint_payload() {
     let mut w = world();
     let id = w.create_body(BodyDesc2d::default()).unwrap();
@@ -158,6 +204,42 @@ mod hybrid {
         w.step_default(DT).unwrap();
         assert_eq!(w.moved_bodies_f64().len(), 1);
         w
+    }
+    #[test]
+    fn previous_position_tracks_static_and_reused_slots() {
+        crate::measure();
+        let mut w = World2dF64::new();
+        let p = DVec2::X * 100_000_001.;
+        let id = w
+            .create_body_f64(p, BodyDesc2d::static_at(Vec2::ZERO))
+            .unwrap();
+        w.step_default(DT).unwrap();
+        let encoded = bytes(&w);
+        w.decode_binary_state(&encoded).unwrap();
+        assert_eq!(bytes(&w), encoded);
+        assert_eq!(w.body_prev_transform(id).unwrap().p, p);
+        w.destroy_body(id).unwrap();
+        let next = w
+            .create_body_f64(p + DVec2::X, BodyDesc2d::default())
+            .unwrap();
+        assert_eq!(next.index, id.index);
+        assert_eq!(w.body_prev_transform(id), None);
+        assert_eq!(w.body_prev_transform(next).unwrap().p, p + DVec2::X);
+    }
+    #[test]
+    fn snapshot_keeps_exact_previous_position_without_move_records() {
+        crate::measure();
+        let mut w = moving_world();
+        let id = w.moved_bodies_f64()[0].body_id;
+        let prev = w.body_prev_transform(id).unwrap();
+        assert_eq!(prev.p, DVec2::X * 1e8);
+        assert_ne!(prev.p, w.body_transform_f64(id).unwrap().p);
+        let mut snapshot = World2dF64Snapshot::default();
+        w.capture_snapshot(&mut snapshot);
+        w.step_default(DT).unwrap();
+        w.restore_snapshot(&snapshot).unwrap();
+        assert!(w.moved_bodies_f64().is_empty());
+        assert_eq!(w.body_prev_transform(id), Some(prev));
     }
     fn bytes(w: &World2dF64) -> Vec<u8> {
         let mut out = Vec::new();
