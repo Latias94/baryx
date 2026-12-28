@@ -779,15 +779,6 @@ impl<P: WorldPos3> Trees<P> {
         }
         Ok(())
     }
-    pub(in crate::world) fn solver_bodies(&self) -> impl Iterator<Item = BodyId> + '_ {
-        self.rows
-            .iter()
-            .flat_map(|row| row.ends)
-            .filter_map(|end| match end {
-                End::Body { id, .. } => Some(id),
-                End::Link { .. } => None,
-            })
-    }
     pub(in crate::world) fn has_bounce(&self) -> bool {
         self.rows.iter().any(|r| r.bounce > 0.0)
     }

@@ -345,3 +345,51 @@ fn disabling_static_participant_retires_dynamic_edges() {
     tick(&mut w, 2);
     assert_eq!(expected, digest(&w));
 }
+
+#[test]
+fn sparse_constraint_lookup_checks_binding_type_and_transaction_owner() {
+    let (mut w, a, _) = scene();
+    let ids: Vec<_> = (0..64)
+        .map(|_| {
+            w.register_user_constraint(Block::new(&[a], Action::Observe))
+                .unwrap()
+        })
+        .collect();
+    for &id in ids.iter().step_by(2) {
+        w.remove_user_constraint(id).unwrap();
+    }
+    let mut bytes = Vec::new();
+    World3d::new().encode_binary_state(&mut bytes).unwrap();
+    let err: Result<(), PhysicsError> = w.try_sync_transaction(|world| {
+        world.decode_binary_state(&bytes)?;
+        Err(PhysicsError::InvalidParameter)
+    });
+    assert_eq!(err, Err(PhysicsError::InvalidParameter));
+    for (i, id) in ids.into_iter().enumerate() {
+        assert_eq!(w.constraint_handle(id.raw()), (i % 2 == 1).then_some(id));
+        let raw = UserConstraintId::from_raw(id.raw());
+        assert!(w.user_constraint::<Block>(raw).is_none());
+        assert!(w.user_constraint_mut::<Block>(raw).is_none());
+        assert!(w.remove_user_constraint(raw).is_err());
+        assert!(w.user_constraint_mut::<u32>(id).is_none());
+        if i % 2 == 1 {
+            w.user_constraint_mut::<Block>(id).unwrap().order = i as u32;
+            assert_eq!(w.user_constraint::<Block>(id).unwrap().order, i as u32);
+        }
+    }
+    w.step(DT).unwrap();
+}
+
+#[test]
+fn opaque_constraint_digest_difference_is_not_reported_as_identical() {
+    let build = |action| {
+        let (mut w, a, _) = scene();
+        w.register_user_constraint(Block::new(&[a], action))
+            .unwrap();
+        w
+    };
+    let a = build(Action::Observe);
+    let b = build(Action::Push);
+    assert_ne!(digest(&a), digest(&b));
+    assert!(diff_world_state_3d(&a, &b).is_some());
+}

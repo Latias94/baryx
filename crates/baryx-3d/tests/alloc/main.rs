@@ -52,19 +52,78 @@ fn enter_test() -> MutexGuard<'static, ()> {
     guard
 }
 
+// Preserve selection flags, but do not let the listing child reopen the
+// parent's output files or change the plain-text format parsed below.
+fn listing_options(args: &[String]) -> (Option<usize>, Vec<&str>) {
+    let mut threads = None;
+    let mut list = Vec::new();
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            list.push(arg);
+            list.extend(args);
+            break;
+        }
+        let (name, value) = arg
+            .split_once('=')
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        match name {
+            "--test-threads" => {
+                if let Some(n) = value
+                    .or_else(|| args.next())
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&n| n > 0)
+                {
+                    threads = Some(n);
+                }
+            }
+            "--logfile" | "--format" | "--color" | "--output" | "-o" => {
+                if value.is_none() {
+                    args.next();
+                }
+            }
+            "--quiet" | "-q" | "--show-output" | "--nocapture" | "--no-capture" => (),
+            _ => list.push(arg),
+        }
+    }
+    (threads, list)
+}
+
+#[test]
+fn listing_uses_last_valid_thread_count_and_preserves_filters() {
+    measure();
+    let args = [
+        "--test-threads=8",
+        "--skip",
+        "slow",
+        "--test-threads",
+        "2",
+        "--test-threads=bad",
+        "--test-threads=0",
+        "--logfile",
+        "results.txt",
+        "--logfile=other.txt",
+        "--format=json",
+        "--output",
+        "out",
+        "--exact",
+        "some_test",
+    ]
+    .map(String::from);
+    assert_eq!(
+        listing_options(&args),
+        (Some(2), vec!["--skip", "slow", "--exact", "some_test"])
+    );
+}
+
 fn test_plan() -> (usize, usize) {
     use std::{env, process::Command, thread};
     if env::var_os("NEXTEST").is_some() {
         return (1, 1);
     }
     let args: Vec<_> = env::args().skip(1).collect();
-    let slots = args
-        .iter()
-        .enumerate()
-        .find_map(|(i, arg)| match arg.as_str() {
-            "--test-threads" => args.get(i + 1)?.parse().ok(),
-            _ => arg.strip_prefix("--test-threads=")?.parse().ok(),
-        })
+    let (threads, list_args) = listing_options(&args);
+    let slots = threads
         .or_else(|| env::var("RUST_TEST_THREADS").ok()?.parse().ok())
         .unwrap_or_else(|| thread::available_parallelism().map_or(1, usize::from));
     if slots == 1 {
@@ -74,7 +133,7 @@ fn test_plan() -> (usize, usize) {
     // Ask libtest to apply the same filters. Listing runs no test bodies.
     let list = Command::new(env::current_exe().unwrap())
         .arg("--list")
-        .args(args)
+        .args(list_args)
         .output()
         .unwrap();
     assert!(list.status.success());

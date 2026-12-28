@@ -161,7 +161,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
             && d == Vec3::ZERO
             && v.delta_rot == Quat::IDENTITY
             && path.is_empty()
-            && self.moving.kinematics.is_none()
+            && self.moving.moving_kinematic_bounds.is_none()
         {
             return Ok(None);
         }
@@ -203,7 +203,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
             );
             let sweep_static =
                 bullet || d.length_squared() >= thresh * thresh || swept.travel >= thresh;
-            if !sweep_static && self.moving.kinematics.is_none() {
+            if !sweep_static && self.moving.moving_kinematic_bounds.is_none() {
                 continue;
             }
             let area = Aabb3::from_f64_offset(swept.bounds, origin);
@@ -756,7 +756,11 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     .query_aabb_with(area, da.filter, mode, |i| test(i, None));
             }
             if (bullet && self.s.config.enable_dynamic_ccd)
-                || self.moving.kinematics.is_some_and(|a| a.intersects(area))
+                || push.is_some()
+                || self
+                    .moving
+                    .moving_kinematic_bounds
+                    .is_some_and(|a| a.intersects(area))
             {
                 self.moving.visit(
                     self.awake,

@@ -110,7 +110,14 @@ impl<P: WorldPos3> Context<'_, P> {
                     )?;
                 }
                 self.profile.mark(5);
-                pack.store(s, self.events, self.scheduler, read, self.tracks)?;
+                pack.store(
+                    s,
+                    self.events,
+                    self.scheduler,
+                    read,
+                    self.tracks,
+                    self.budget,
+                )?;
                 if cfg.enable_determinism_log {
                     log_state(
                         #[cfg(feature = "articulation")]
@@ -688,7 +695,14 @@ impl<P: WorldPos3> Context<'_, P> {
             s.trees.dedup_hits(self.events);
         }
         self.profile.mark(5);
-        pack.store(s, self.events, self.scheduler, read, self.tracks)?;
+        pack.store(
+            s,
+            self.events,
+            self.scheduler,
+            read,
+            self.tracks,
+            self.budget,
+        )?;
         let awake = &mut s.sets.awake_set;
         if cfg.enable_determinism_log {
             if steps == 0 {

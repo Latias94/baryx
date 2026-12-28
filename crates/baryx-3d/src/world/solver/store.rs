@@ -203,6 +203,7 @@ impl<const W: usize> Pack<W> {
         scheduler: &dyn TaskScheduler,
         read: &mut [BodyState3d],
         tracks: &mut Tracks,
+        budgets: &[Budget],
     ) -> Res {
         let plan = &self.islands;
         let groups = &plan.groups[..plan.count];
@@ -281,7 +282,9 @@ impl<const W: usize> Pack<W> {
                         }
                     }
                     if plan.global_count != 0 {
-                        sanitize(states);
+                        for (v, r) in states.iter_mut().zip(&budgets[*base..]) {
+                            r.finish_motion(v);
+                        }
                     }
                     for (p, slot) in pairs.iter_mut().zip(map.iter_mut()) {
                         if slot.batch == usize::MAX {
@@ -359,4 +362,114 @@ impl<const W: usize> Pack<W> {
         }
         Ok(())
     }
+}
+
+#[test]
+fn finish_projection_keeps_separated_warm_lane_out_of_events_and_digest() {
+    struct Finish<'a>(&'a mut World3d);
+    impl SimdDispatch for Finish<'_> {
+        type Output = ();
+        fn call<S: Simd>(self, s: S) {
+            if S::LANES == 8 {
+                run::<S, 8>(s, self.0)
+            } else {
+                run::<S, 4>(s, self.0)
+            }
+        }
+    }
+    fn run<S: Simd, const W: usize>(s: S, w: &mut World3d) {
+        let z = X::splat(s, 0.);
+        let one = X::splat(s, 1.);
+        let zero = V(z, z, z);
+        for start in (0..8).step_by(W) {
+            let mut patches = Patches::<W>::default();
+            let c = &mut patches.first;
+            c.max_points = 2;
+            c.any_measure = true;
+            let cold = c.cold.get_or_insert_with(Box::default);
+            for i in 0..W {
+                let k = start + i;
+                c.count.0[i] = if k == 5 { 2. } else { 1. };
+                if k == 5 {
+                    c.points[1].rb.set(i, Vec3::Y * 0.02);
+                    c.points[1].mass.0[i] = 1.;
+                    c.points[1].lambda.0[i] = 2.;
+                }
+                c.normal.set(i, Vec3::Y);
+                c.base.0[i] = if matches!(k, 4 | 5) { -0.001 } else { 0.01 };
+                c.points[0].mass.0[i] = 1.;
+                c.points[0].lambda.0[i] = if k == 0 { 3. } else { 0. };
+                cold.approach.0[i] = 4.;
+            }
+            let mut b = ContactBody {
+                v: V(z, -one, z),
+                w: zero,
+                p: zero,
+                q: zero,
+                qw: one,
+                m: IsoMass {
+                    inv_m: one,
+                    inv_i: one,
+                },
+            };
+            patch_contact(
+                s,
+                c,
+                &mut StaticSideA,
+                &mut b,
+                Pass::Finish,
+                0,
+                1,
+                one,
+                w.s.config,
+                &[true; W],
+                true,
+                true,
+            );
+            for i in 0..W {
+                store_contact(&patches, start + i, i, 1., &mut w.s, &mut w.events, &[]).unwrap();
+            }
+        }
+    }
+    let case = |mode| {
+        let mut w = World3d::new();
+        w.set_gravity(Vec3::ZERO).unwrap();
+        for i in 0..8 {
+            let p = Vec3::X * (i as f32 * 3.);
+            for d in [
+                BodyDesc3d::static_at(p),
+                BodyDesc3d::dynamic_at(p + Vec3::Y * 1.01),
+            ] {
+                let id = w.create_body(d).unwrap();
+                let mut sphere = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+                sphere.enable_hit_events = true;
+                w.attach_shape(id, sphere).unwrap();
+            }
+        }
+        w.step(1. / 60.).unwrap();
+        assert_eq!(w.s.contacts.pairs.len(), 8);
+        assert!(w.events.contacts.is_empty());
+        dispatch_simd(SimdLevel::resolve(mode), Finish(&mut w));
+        assert_eq!(w.s.contacts.warm_mut(0)[0].lambda[0], 3.);
+        assert!(!w.s.contacts.pairs[0].touching);
+        assert_eq!(w.events.contacts.len(), 4);
+        for pair in w.events.contacts.as_chunks::<2>().0 {
+            assert_eq!(pair[0].kind, ContactEventKind::Begin);
+            assert!(matches!(
+                pair[1].kind,
+                ContactEventKind::Hit {
+                    normal_impulse: 1.,
+                    ..
+                }
+            ));
+        }
+        (
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+            w.events.contacts,
+        )
+    };
+    let expected = case(SimdMode::Scalar4);
+    assert_eq!(case(SimdMode::Wide4), expected);
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(case(SimdMode::Avx2), expected);
 }

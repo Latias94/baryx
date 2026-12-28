@@ -29,6 +29,7 @@ impl<P: WorldPos3> World3dCore<P> {
     }
 
     pub(super) fn slot_mut(&mut self, i: u32) -> Res<&mut BodySlot> {
+        self.prepare_query_write();
         pooled(
             &mut self.s.slots,
             i as usize,
@@ -67,6 +68,7 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
     pub(super) fn preflight_creates(&mut self, count: usize) -> Res {
+        self.prepare_query_write();
         if self.limits.is_none() || count == 0 {
             return Ok(());
         }

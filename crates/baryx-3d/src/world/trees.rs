@@ -89,9 +89,17 @@ impl<P: WorldPos3> Entry<P> {
             if c.desc.shape.is_empty() {
                 continue;
             }
-            let pose = tree.link_world_pose(c.link)? * c.desc.local_transform;
-            let b = c.desc.shape.compute_aabb(pose);
-            let bounds = origin.conservative_world_aabb(Aabb3::new(b.min - expand, b.max + expand));
+            let frame = tree.link_world_pose(c.link)?;
+            let local = c.desc.local_transform;
+            let center = origin
+                .to_dvec3()
+                .offset(frame.p)
+                .offset(frame.q.rotate(local.p));
+            let b = c.desc.shape.compute_aabb(Transform3 {
+                p: Vec3::ZERO,
+                q: frame.q * local.q,
+            });
+            let bounds = Aabb3::from_f64_offset(Aabb3::new(b.min - expand, b.max + expand), center);
             finite(bounds.min.is_finite() && bounds.max.is_finite())?;
             total = total.union(bounds);
         }

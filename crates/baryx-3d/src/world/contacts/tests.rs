@@ -172,3 +172,40 @@ fn changed_feature_needs_a_predicted_anchor_match() {
         assert_eq!(new.lambda[0], expected);
     }
 }
+
+#[test]
+fn contained_box_corners_keep_all_warm_impulses_across_fast_paths_and_yaw() {
+    let small = Vec3::splat(0.5);
+    let floor = Vec3::new(4., 0.5, 4.);
+    let shape = |h| Shape3d::Box(Box3d::try_new(h).unwrap());
+    for (a, b) in [(small, floor), (floor, small)] {
+        let ta = Transform3::IDENTITY;
+        let tb = Transform3 { p: Vec3::Y, ..ta };
+        let flat = aligned_faces(&shape(a), ta, &shape(b), tb, 0.02).unwrap();
+        let old = Warm {
+            normal: flat.normal,
+            ids: flat.points.map(|p| p.feature_id.0),
+            anchors: flat.points.map(|p| [p.local_anchor_a, p.local_anchor_b]),
+            lambda: [1., 2., 3., 4.],
+            count: 4,
+            ..Default::default()
+        };
+        for (axis, angle) in [(Vec3::Y, 0.08), (Vec3::Z, 0.01)] {
+            let tilted = Transform3 {
+                q: Quat::from_axis_angle(axis, angle),
+                ..ta
+            };
+            let mut sat =
+                geom::collide_shapes_3d(&shape(a), tilted, &shape(b), tb, 0.02, SimdMode::Scalar4);
+            sat.points.sort_unstable_by_key(|p| p.feature_id);
+            assert_eq!(sat.points.map(|p| p.feature_id.0), old.ids);
+            if axis == Vec3::Z {
+                let fast = extruded_faces(a, tilted, b, tb, 0.02).unwrap();
+                assert_eq!(fast.points.map(|p| p.feature_id.0), old.ids);
+            }
+            let mut warm = Warm::default();
+            transfer_loads(&old, &sat, &mut warm, [Vec3::ZERO; 2]);
+            assert_eq!(warm.lambda, old.lambda);
+        }
+    }
+}

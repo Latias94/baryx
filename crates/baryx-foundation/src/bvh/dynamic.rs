@@ -211,7 +211,11 @@ impl Manager {
         let Some(p) = self.proxies.get_mut(id.0 as usize).and_then(Option::as_mut) else {
             return false;
         };
-        if contains_aabb(p.fat_aabb, tight) {
+        if tight.min.is_finite()
+            && tight.max.is_finite()
+            && tight.intersects(tight)
+            && contains_aabb(p.fat_aabb, tight)
+        {
             p.tight_aabb = tight;
             true
         } else {
@@ -982,6 +986,23 @@ mod incremental_tests {
         }
         assert!(seen.into_iter().all(|v| v));
         assert!(leaves.into_iter().all(|v| v));
+    }
+
+    #[test]
+    fn contained_update_rejects_invalid_bounds_without_mutation() {
+        let mut tree = Manager::default();
+        let original = Area::new(Vector::ZERO, Vector::ONE);
+        let id = tree
+            .insert_proxy(original, Vector::ZERO, CollisionFilter::ALL, 0, 0)
+            .unwrap();
+        for bad in [
+            Area::new(Vector::ONE, Vector::ZERO),
+            Area::new(Vector::ZERO, Vector::splat(f32::NAN)),
+            Area::new(Vector::splat(f32::INFINITY), Vector::ONE),
+        ] {
+            assert!(!tree.try_update_proxy_tight_contained(id, bad));
+            assert_eq!(tree.proxy(id).unwrap().tight_aabb, original);
+        }
     }
 
     #[test]

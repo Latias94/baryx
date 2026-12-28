@@ -36,6 +36,12 @@ pub(super) const CYLINDER_TILT_ALIGN_TAN_SQ: f32 = 0.007_654_27;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FeatureId3d(pub u32);
 impl FeatureId3d {
+    /// Persistent corner of a four-point box patch. The packed face pair is
+    /// `8 * face_a + face_b` and the low two corner bits select the tangent signs.
+    pub const fn box_corner(face_pair: u8, from_a: bool, corner: u8) -> Self {
+        let domain = if from_a { 0xe0 } else { 0xf0 };
+        Self::new(1, face_pair, domain | (corner & 3), false)
+    }
     /// Packs a contact class, two feature indices and the reference-shape flip bit.
     pub const fn new(kind: u8, a: u8, b: u8, flip: bool) -> Self {
         Self(((flip as u32) << 31) | ((kind as u32) << 16) | ((a as u32) << 8) | b as u32)

@@ -379,6 +379,7 @@ impl WritePlan {
         Ok(())
     }
     pub(super) fn check<P: WorldPos3>(&mut self, w: &mut World3dCore<P>) -> Res {
+        w.prepare_query_write();
         check_pages(
             &mut self.bodies,
             &mut w.s.slots,

@@ -579,3 +579,102 @@ fn ball_drive_uses_allowed_twist_path_with_swing() {
         assert!(q.velocity.x * sign < 0. && q.orientation.twist_angle(Vec3::X) * sign < 2.7);
     }
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn late_link_contact_conserves_rigid_impulse_across_widths_and_workers() {
+    let run = |simd_mode, workers| {
+        let mut w = world(Vec3::ZERO);
+        w.set_config(SolverConfig {
+            simd_mode,
+            substeps: 4,
+            speculative_distance: 0.02,
+            ..*w.config()
+        })
+        .unwrap();
+        let body = add(&mut w, BodyDesc3d::dynamic_at(Vec3::ZERO), ball()).0;
+        w.set_body_mass_properties(
+            body,
+            1.,
+            Vec3::ZERO,
+            SymMat3::from_diagonal(Vec3::splat(0.1)),
+        )
+        .unwrap();
+        let link = floating(&mut w, -Vec3::X * 1.03, Vec3::X * 8., ball()).1;
+        w.step_with_scheduler(DT, &ScopedThreadScheduler::new(workers))
+            .unwrap();
+        let rigid = w.body_velocity(body).unwrap().0;
+        let v = speed(&w, link);
+        assert!(
+            rigid.x > 0. && (rigid + v - Vec3::X * 8.).length() < 1e-5,
+            "{rigid:?} {v:?}"
+        );
+        (rigid, v, digest(&w))
+    };
+    let expected = run(SimdMode::Scalar4, 1);
+    for workers in [1, 8] {
+        for mode in [
+            SimdMode::Scalar4,
+            SimdMode::Wide4,
+            #[cfg(target_arch = "x86_64")]
+            SimdMode::Avx2,
+        ] {
+            assert_eq!(run(mode, workers), expected);
+        }
+    }
+}
+
+#[test]
+fn link_bounds_keep_sub_ulp_offset_after_large_origin_cancellation() {
+    let mut w = world(Vec3::ZERO);
+    let far = Vec3::X * 8_388_608.;
+    let tree = ArticulationTree::new(Base::Fixed, at(far)).unwrap();
+    let id = w.create_articulation_at(tree, -far).unwrap();
+    let link = w.articulation_link(id, 0).unwrap();
+    let mut sphere = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.05).unwrap()));
+    sphere.local_transform.p = Vec3::X * 0.25;
+    w.attach_articulation_shape(link, sphere).unwrap();
+    let ray = Ray3d {
+        origin: Vec3::new(0.25, 1., 0.),
+        dir: -Vec3::Y,
+        max_t: 2.,
+    };
+    let hit = w
+        .sync_queries()
+        .unwrap()
+        .cast_ray_articulation(ray, CollisionFilter::ALL)
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.0, link);
+}
+
+#[test]
+fn long_link_cast_keeps_query_radius_at_cancelled_endpoint() {
+    let mut w = world(Vec3::ZERO);
+    let id = w
+        .create_articulation(ArticulationTree::new(Base::Fixed, at(Vec3::X * 0.2)).unwrap())
+        .unwrap();
+    let link = w.articulation_link(id, 0).unwrap();
+    w.attach_articulation_shape(
+        link,
+        ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.05).unwrap())),
+    )
+    .unwrap();
+    let start = -Vec3::X * 8_388_608.;
+    let query = Shape3d::Sphere(Sphere3d::try_new(0.25).unwrap());
+    let view = w.sync_queries().unwrap();
+    assert_eq!(
+        view.cast_shape_articulation(&query, at(start), -start, CollisionFilter::ALL)
+            .unwrap()
+            .unwrap()
+            .0,
+        link
+    );
+    assert_eq!(
+        view.cast_shape_all_targets(&query, at(start), -start, QueryFilter3d::ALL)
+            .unwrap()
+            .unwrap()
+            .target,
+        QueryTarget3d::ArticulationLink(link)
+    );
+}

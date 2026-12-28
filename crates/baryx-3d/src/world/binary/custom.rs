@@ -99,8 +99,7 @@ impl Custom {
             let len = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
             check_limit(BinaryLimitKind::TotalBytes, len, limits.max_total_bytes)?;
             let bytes = r.bytes(len)?;
-            codec.validate_payload(bytes)?;
-            let object = codec.decode_payload(&ids, bytes)?.0;
+            let object = codec.decode_world_payload(&ids, bytes, P::IS_F64)?.0;
             check(
                 object.bodies() == ids
                     && object.row_count() == nr

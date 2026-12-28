@@ -86,19 +86,50 @@ impl Budget {
         self.motion.clamp(v);
     }
 
+    #[inline]
+    fn bounded_linear(&self, velocity: Vec3) -> Vec3 {
+        let cap = if self.bullet {
+            MAX_BULLET_LINEAR_SPEED_3D
+        } else {
+            MAX_LINEAR_SPEED_3D
+        };
+        clamp_vec3_speed(velocity, min_f32(cap, self.motion.linear))
+    }
+
+    // Apply the same final guard to predictions and both solve paths before CCD.
+    #[inline]
+    pub(super) fn finish_motion(&self, v: &mut BodyState3d) {
+        if step::invalid_state(v)
+            || (!self.kinematic
+                && (exceeds_velocity_limit(v.lin_vel) || exceeds_velocity_limit(v.ang_vel)))
+        {
+            step::quarantine(v);
+        } else if !self.kinematic && extreme_linear_velocity(v.lin_vel) {
+            v.lin_vel = self.bounded_linear(v.lin_vel);
+        }
+    }
+
     #[inline(always)]
     pub(super) fn integrate_position(&self, v: &mut BodyState3d) -> bool {
         let max_rot = ::core::f32::consts::FRAC_PI_2;
         if !self.kinematic {
-            let lin_cap = if self.bullet {
-                MAX_BULLET_LINEAR_SPEED_3D
-            } else {
-                MAX_LINEAR_SPEED_3D
-            };
-            v.lin_vel = clamp_vec3_speed(v.lin_vel, min_f32(lin_cap, self.motion.linear));
+            // Let constraints resolve large finite momenta before testing the
+            // residual velocity. Prescribed kinematic motion has no dynamic cap.
+            if exceeds_velocity_limit(v.lin_vel) || exceeds_velocity_limit(v.ang_vel) {
+                step::quarantine(v);
+                return false;
+            }
+            let travel_velocity = self.bounded_linear(v.lin_vel);
+            // Preserve representable extreme momentum through Relax for joint
+            // reaction measurements. Bound travel now and published speed at writeback.
+            if !extreme_linear_velocity(v.lin_vel) {
+                v.lin_vel = travel_velocity;
+            }
             v.ang_vel = clamp_vec3_speed(v.ang_vel, min_f32(max_rot / self.h, self.motion.angular));
+            v.delta_pos += travel_velocity * self.h;
+        } else {
+            v.delta_pos += v.lin_vel * self.h;
         }
-        v.delta_pos += v.lin_vel * self.h;
         integrate_rotation(v, self.h, self.kinematic)
     }
 }
@@ -212,6 +243,7 @@ impl<P: WorldPos3> World3dCore<P> {
             r.integrate_velocity(b, &mut v);
             r.integrate_position(&mut v);
         }
+        r.finish_motion(&mut v);
         v.finish_velocities(bits);
         v
     }
@@ -245,6 +277,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             r.integrate_position(&mut v);
         }
+        r.finish_motion(&mut v);
         finite(v.flags == 0 && v.lin_vel.is_finite() && v.ang_vel.is_finite())?;
         v.finish_velocities(r.bits);
         Ok(v)

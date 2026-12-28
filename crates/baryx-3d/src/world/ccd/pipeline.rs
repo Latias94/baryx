@@ -720,7 +720,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 scratch.carried_bodies[sa.local_index as usize] = true;
             }
         }
-        let Some(region) = moving.kinematics else {
+        let Some(region) = moving.moving_kinematic_bounds else {
             return Ok(());
         };
         let mode = self.s.config.simd_mode;
@@ -769,7 +769,8 @@ impl<P: WorldPos3> World3dCore<P> {
                             && (walls
                                 || region.intersects(leaf.bounds)
                                     && moving.kinematic_leaves.iter().any(|kin| {
-                                        kin.filter.matches(leaf.filter)
+                                        moving.targets[kin.leaf_id as usize].1 > 0.
+                                            && kin.filter.matches(leaf.filter)
                                             && kin.bounds.intersects(leaf.bounds)
                                     })))
                             && !scratch.carried_moved[i])
@@ -895,11 +896,12 @@ impl<P: WorldPos3> World3dCore<P> {
                         .iter()
                         .map(|p| -p.separation)
                         .fold(0., max_f32);
-                    let excess = depth - penetration_budget(da, db, self.s.config.linear_slop);
-                    let n = patch.normal;
+                    let budget = penetration_budget(da, db, self.s.config.linear_slop);
+                    let mut excess = depth - budget;
+                    let mut n = patch.normal;
                     let (mut ma, mut mb) = (ma, mb);
                     let mut mass = n.dot(product(ma + mb, n));
-                    if excess > 0. && mass > 0. {
+                    if excess > 0. && (mass > 0. || hooks.is_some()) {
                         if let Some(h) = hooks {
                             let contact = SolverContact3d::from_slots(
                                 a,
@@ -924,10 +926,12 @@ impl<P: WorldPos3> World3dCore<P> {
                             if !edit.solves() {
                                 continue;
                             }
+                            excess = -edit.separation - budget;
+                            n = edit.normal;
                             ma = ma * edit.mass_scale.inv_mass[0];
                             mb = mb * edit.mass_scale.inv_mass[1];
                             mass = n.dot(product(ma + mb, n));
-                            if mass <= 0. {
+                            if excess <= 0. || mass <= 0. {
                                 continue;
                             }
                         }

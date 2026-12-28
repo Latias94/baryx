@@ -59,7 +59,7 @@ pub(super) struct CcdScratch {
 
 #[derive(Default)]
 struct MovingShapes {
-    kinematics: Option<Aabb3>,
+    moving_kinematic_bounds: Option<Aabb3>,
     kinematic_leaves: Vec<Bvh4Leaf3d>,
     leaves: Vec<Bvh4Leaf3d>,
     targets: Vec<(u32, f32)>,
@@ -222,7 +222,7 @@ impl MovingShapes {
         self.leaves.clear();
         self.kinematic_leaves.clear();
         self.targets.clear();
-        self.kinematics = None;
+        self.moving_kinematic_bounds = None;
         self.reuse = None;
         self.tree_ready = false;
     }
@@ -261,7 +261,10 @@ impl MovingShapes {
                     continue;
                 }
                 if kinematic && swept.travel > 0. {
-                    self.kinematics = Some(self.kinematics.map_or(bounds, |a| a.union(bounds)));
+                    self.moving_kinematic_bounds = Some(
+                        self.moving_kinematic_bounds
+                            .map_or(bounds, |a| a.union(bounds)),
+                    );
                 }
                 if committed.is_some() && (!kinematic || solver.tracks.bullets) {
                     inflation.include(s.bounds(sh), bounds);
@@ -272,7 +275,7 @@ impl MovingShapes {
                     tie_key: id.raw(),
                     filter: d.filter,
                 };
-                if kinematic && swept.travel > 0. {
+                if kinematic {
                     self.kinematic_leaves.push(leaf);
                 }
                 self.leaves.push(leaf);

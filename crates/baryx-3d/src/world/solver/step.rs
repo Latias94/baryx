@@ -35,14 +35,17 @@ pub(super) fn quarantine(v: &mut BodyState3d) {
         ..Default::default()
     };
 }
+#[inline]
+pub(super) fn invalid_state(v: &BodyState3d) -> bool {
+    v.flags != 0
+        || !v.lin_vel.is_finite()
+        || !v.ang_vel.is_finite()
+        || !v.delta_pos.is_finite()
+        || !v.delta_rot.is_finite()
+}
 pub(super) fn sanitize(states: &mut [BodyState3d]) {
     for v in states {
-        if v.flags != 0
-            || !v.lin_vel.is_finite()
-            || !v.ang_vel.is_finite()
-            || !v.delta_pos.is_finite()
-            || !v.delta_rot.is_finite()
-        {
+        if invalid_state(v) {
             quarantine(v);
         }
     }

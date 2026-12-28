@@ -906,13 +906,107 @@ fn speculative_bounce_has_a_complete_lifecycle() {
 fn kinematic_crusher_cannot_push_a_non_bullet_through_a_wall() {
     #[cfg(feature = "std")]
     crate::measure();
-    let mut w = zero();
-    let (p, _) = add(&mut w, BodyDesc3d::kinematic_at(-Vec3::X * 2.), slab());
-    add(&mut w, BodyDesc3d::static_at(Vec3::X * 1.5), slab());
-    let (id, _) = add(&mut w, BodyDesc3d::default(), sphere(0.5));
-    w.set_kinematic_target(p, Vec3::X * 1.3, Quat::IDENTITY)
+    for wall in [
+        BodyDesc3d::static_at(Vec3::X * 1.5),
+        BodyDesc3d::kinematic_at(Vec3::X * 1.5),
+    ] {
+        let mut w = zero();
+        let (p, _) = add(&mut w, BodyDesc3d::kinematic_at(-Vec3::X * 2.), slab());
+        add(&mut w, wall, slab());
+        let (id, _) = add(&mut w, BodyDesc3d::default(), sphere(0.5));
+        w.set_kinematic_target(p, Vec3::X * 1.3, Quat::IDENTITY)
+            .unwrap();
+        w.step(DT).unwrap();
+        let x = w.body_transform(id).unwrap().p.x;
+        assert!(x > 0. && x < 1., "{x}");
+    }
+}
+
+#[test]
+fn welded_chunk_gap_matches_batch_and_offline_float_origin() {
+    crate::measure();
+    let run = |sequential: bool, offline: bool| {
+        let margin = 1. / 1_048_576.;
+        let b = Vec3::X * margin;
+        let c = b + Vec3::Z;
+        let ghost = [b, c, Vec3::X];
+        let left = TriMesh3d::try_new_with_ghost_halo(
+            vec![-Vec3::X, Vec3::Z, Vec3::ZERO],
+            vec![[0, 1, 2]],
+            vec![ghost],
+        )
         .unwrap();
-    w.step(DT).unwrap();
-    let x = w.body_transform(id).unwrap().p.x;
-    assert!(x > 0. && x < 1., "{x}");
+        let right = TriMesh3d::try_new(ghost.to_vec(), vec![[0, 1, 2]]).unwrap();
+        let origin = DVec3::new(0.1, 0., 0.);
+        let left = prepare_static_chunk_mesh(Arc::new(left), origin).unwrap();
+        let right = prepare_static_chunk_mesh(Arc::new(right), origin).unwrap();
+        let patch = prepare_static_chunk_halo(&left, &[&right]).unwrap();
+        let mut w = zero();
+        w.queue_static_chunk_mount(0, 1, 1, left).unwrap();
+        if sequential {
+            w.commit_static_chunks().unwrap();
+        }
+        w.queue_static_chunk_mount(0, 2, 1, right).unwrap();
+        if offline {
+            w.commit_static_chunks_with_halos(&[patch]).unwrap();
+        } else {
+            w.commit_static_chunks().unwrap();
+        }
+        let hit = w
+            .sync_queries()
+            .unwrap()
+            .cast_ray(
+                Ray3d {
+                    origin: Vec3::new(-0.1, 1., 0.1),
+                    dir: -Vec3::Y,
+                    max_t: 2.,
+                },
+                CollisionFilter::ALL,
+            )
+            .unwrap()
+            .unwrap();
+        let Shape3d::TriMesh(m) = &w.shape(hit.shape_id).unwrap().shape else {
+            unreachable!()
+        };
+        m.ghost_halo().to_vec()
+    };
+    let expected = run(false, false);
+    assert_eq!(expected.len(), 1);
+    assert_eq!(run(true, false), expected);
+    assert_eq!(run(true, true), expected);
+}
+
+#[test]
+fn endpoint_projection_respects_hook_separation_and_normal() {
+    crate::measure();
+    struct Edit(bool);
+    impl PhysicsHooks3d for Edit {
+        fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+            if self.0 {
+                c.separation = 0.01;
+            } else {
+                c.normal = Vec3::Y;
+            }
+        }
+    }
+    for separated in [true, false] {
+        let mut w = zero();
+        let (wall, _) = add(&mut w, BodyDesc3d::kinematic_at(-Vec3::X * 0.41), slab());
+        let (body, _) = add(&mut w, BodyDesc3d::default(), sphere(0.5));
+        if !separated {
+            // The original X normal has zero effective mass. The edited Y axis is mobile.
+            w.set_body_locked_axes(body, LockedAxes3d::LOCK_LIN_X)
+                .unwrap();
+        }
+        w.set_kinematic_target(wall, Vec3::new(-0.41, 0.01, 0.), Quat::IDENTITY)
+            .unwrap();
+        w.step_with_hooks(DT, &Edit(separated)).unwrap();
+        let p = w.body_transform(body).unwrap().p;
+        assert!(p.x.abs() < 1e-5, "{p:?}");
+        if separated {
+            assert_eq!(p, Vec3::ZERO);
+        } else {
+            assert!(p.y > 0.09, "{p:?}");
+        }
+    }
 }

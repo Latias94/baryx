@@ -21,6 +21,8 @@ pub struct ReadOnlyQuerySnapshot3d<P: WorldPos3 = Vec3> {
     ids: Arc<Ids>,
     cold: Arc<Sets<P>>,
     directory: Arc<SleepDirectory<P>>,
+    // Drop after the directories so the next writer can reclaim the last reader's pages.
+    publication: Option<Arc<()>>,
     awake_sims: Arc<Vec<BodySim3d<P>>>,
     #[cfg(feature = "articulation")]
     links: Arc<trees::LinkSnapshot<P>>,
@@ -158,6 +160,7 @@ impl<P: WorldPos3> World3dCore<P> {
             ids: s.ids.clone(),
             cold: s.cold.clone(),
             directory: s.sets.sleeping_directory().clone(),
+            publication: self.pools.publications.current().cloned(),
             awake_sims,
             #[cfg(feature = "articulation")]
             links,
@@ -182,6 +185,7 @@ impl<P: WorldPos3> World3dCore<P> {
         out.ids = s.ids.clone();
         out.cold = s.cold.clone();
         out.directory = s.sets.sleeping_directory().clone();
+        out.publication = self.pools.publications.current().cloned();
     }
 }
 impl<P: WorldPos3> ReadOnlyQuerySnapshot3d<P> {
@@ -205,6 +209,72 @@ impl<P: WorldPos3> ReadOnlyQuerySnapshot3d<P> {
             },
             #[cfg(feature = "articulation")]
             links: trees::LinkView::Frozen(&self.links),
+        }
+    }
+}
+
+// A read-only capture cannot return storage to the mutable rollback pools.
+// Pin its directories on the first subsequent write, then reclaim them when
+// the last publication of that generation has been dropped or overwritten.
+#[derive(Default)]
+pub(in crate::world) struct QueryPublications<P> {
+    available: Vec<Arc<()>>,
+    retired: Vec<QueryRoots<P>>,
+}
+struct QueryRoots<P> {
+    readers: Arc<()>,
+    slots: PagedCowVec<BodySlot, 256>,
+    shapes: PagedCowVec<ShapeSlot3d, 256>,
+    directory: Arc<SleepDirectory<P>>,
+}
+impl<P> QueryPublications<P> {
+    fn current(&self) -> Option<&Arc<()>> {
+        self.available.first()
+    }
+    pub(in crate::world) fn reserve(&mut self, count: usize) -> Res {
+        reserve(&mut self.retired, count)?;
+        reserve(&mut self.available, count)?;
+        while self.available.len() + self.retired.len() < count {
+            self.available.push(Arc::new(()));
+        }
+        Ok(())
+    }
+}
+impl<P: WorldPos3> World3dCore<P> {
+    pub(in crate::world) fn prepare_query_write(&mut self) {
+        let pools = &mut self.pools;
+        let publications = &mut pools.publications;
+        for i in (0..publications.retired.len()).rev() {
+            if Arc::strong_count(&publications.retired[i].readers) != 1 {
+                continue;
+            }
+            let old = publications.retired.swap_remove(i);
+            old.slots.recycle_into(&mut pools.cow.body);
+            old.shapes.recycle_into(&mut pools.cow.shape);
+            let mut directory = old.directory;
+            if let Some(entries) = Arc::get_mut(&mut directory) {
+                for slab in entries.drain(..).flatten() {
+                    if pools.sleep.len() < pools.sleep.capacity() && Arc::strong_count(&slab) == 1 {
+                        pools.sleep.push(slab);
+                    }
+                }
+                if entries.capacity() > 0 && pools.roots.len() < pools.roots.capacity() {
+                    pools.roots.push(directory);
+                }
+            }
+            publications.available.push(old.readers);
+        }
+        if publications
+            .current()
+            .is_some_and(|r| Arc::strong_count(r) > 1)
+        {
+            let readers = publications.available.swap_remove(0);
+            publications.retired.push(QueryRoots {
+                readers,
+                slots: self.s.slots.clone(),
+                shapes: self.s.shapes.clone(),
+                directory: self.s.sets.sleeping_directory().clone(),
+            });
         }
     }
 }
