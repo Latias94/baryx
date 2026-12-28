@@ -574,6 +574,32 @@ pub(super) struct SharedRows<T> {
     spares: Vec<Arc<Vec<T>>>,
 }
 impl<T> SharedRows<T> {
+    fn exclusive(&mut self, init: impl FnOnce(&mut Vec<T>, &Vec<T>)) -> &mut Vec<T> {
+        if Arc::get_mut(&mut self.rows).is_none() {
+            // Each ring slot pins a different generation until its next capture.
+            let mut next = self
+                .spares
+                .iter_mut()
+                .position(|r| Arc::get_mut(r).is_some())
+                .map(|i| self.spares.swap_remove(i))
+                .unwrap_or_default();
+            init(
+                Arc::get_mut(&mut next).expect("exclusive spare"),
+                &self.rows,
+            );
+            self.replace(next, true);
+        } else {
+            self.owned = true;
+        }
+        Arc::get_mut(&mut self.rows).expect("exclusive rows")
+    }
+
+    // A filtered snapshot replaces every row. Never copy a shared generation
+    // just to discard its contents. The slot owns and recycles its filtered roots.
+    pub(super) fn overwrite(&mut self) -> &mut Vec<T> {
+        self.exclusive(|_, _| {})
+    }
+
     pub(super) fn capture_into(&self, slot: &mut Arc<Vec<T>>) {
         // A writer retains its displaced generation in spares before restoring
         // an anchor or detaching. Releasing this slot unpins it in that pool.
@@ -629,20 +655,7 @@ impl<T> core::ops::Deref for SharedRows<T> {
 }
 impl<T: Clone> core::ops::DerefMut for SharedRows<T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        if Arc::get_mut(&mut self.rows).is_none() {
-            // Each ring slot pins a different generation until its next capture.
-            let mut next = self
-                .spares
-                .iter_mut()
-                .position(|r| Arc::get_mut(r).is_some())
-                .map(|i| self.spares.swap_remove(i))
-                .unwrap_or_default();
-            Arc::make_mut(&mut next).clone_from(self.rows.as_ref());
-            self.replace(next, true);
-        } else {
-            self.owned = true;
-        }
-        Arc::get_mut(&mut self.rows).expect("detached rows")
+        self.exclusive(Vec::clone_from)
     }
 }
 impl<'a, T> IntoIterator for &'a SharedRows<T> {

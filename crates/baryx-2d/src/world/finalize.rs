@@ -65,12 +65,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             b.prev_transform = b.transform;
             if !next_v.is_finite()
                 || !next_w.is_finite()
-                || !commit_motion(
-                    b,
-                    delta_pos,
-                    delta_rot,
-                    history.first_mut().map(|p| (p, self.origin.to_dvec2())),
-                )
+                || !commit_motion(b, delta_pos, delta_rot, history, self.origin.to_dvec2())
             {
                 b.lin_vel = Vec2::ZERO;
                 b.ang_vel = 0.0;
@@ -88,9 +83,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 continue;
             }
 
-            if Pos::DOUBLE && history[0] != history[1] {
-                history[2] = DVec2::ZERO;
-            }
             b.lin_vel = next_v;
             b.ang_vel = next_w;
             b.force = Vec2::ZERO;
@@ -188,7 +180,8 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 b,
                 ro.delta_pos,
                 ro.delta_rot,
-                history.first_mut().map(|p| (p, self.origin.to_dvec2())),
+                history,
+                self.origin.to_dvec2(),
             ) {
                 b.lin_vel = Vec2::ZERO;
                 b.ang_vel = 0.0;
@@ -204,8 +197,6 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                     });
                 }
                 continue;
-            } else if Pos::DOUBLE && history[0] != history[1] {
-                history[2] = DVec2::ZERO;
             }
             if b.transform != b.prev_transform
                 || b.teleported
@@ -482,7 +473,8 @@ pub(super) fn commit_motion(
     b: &mut BodyData2d,
     delta: Vec2,
     rotation: Rot2,
-    world_position: Option<(&mut DVec2, DVec2)>,
+    history: &mut [DVec2],
+    origin: DVec2,
 ) -> bool {
     let old_q = b.transform.q;
     let q = if rotation.cos != 1.0 || rotation.sin != 0.0 {
@@ -491,12 +483,14 @@ pub(super) fn commit_motion(
         old_q
     };
     let arm = q.rotate(b.local_center);
-    let (p, center, update) = if let Some((position, origin)) = world_position {
+    let (p, center, update) = if let [position, _, low, _] = history {
         let displacement = delta + (old_q.rotate(b.local_center) - arm);
-        let next = position.offset(displacement);
+        // Integrate both components with their own residual, including motion
+        // smaller than one ulp of the current world coordinate.
+        let (next, tail) = precision::translated(*position, *low, -DVec2::from(displacement));
         let p = next.sub_to_f32(origin);
         let center = p + arm;
-        (p, center, Some((position, next)))
+        (p, center, Some((position, low, next, tail)))
     } else {
         let center = b.world_center + delta;
         (center - arm, center, None)
@@ -504,8 +498,9 @@ pub(super) fn commit_motion(
     if !p.is_finite() || !center.is_finite() || !q.is_finite() {
         return false;
     }
-    if let Some((position, next)) = update {
+    if let Some((position, low, next, tail)) = update {
         *position = next;
+        *low = tail;
     }
     b.transform = Transform2 {
         p: Vec2::new(canonicalize_zero_f32(p.x), canonicalize_zero_f32(p.y)),

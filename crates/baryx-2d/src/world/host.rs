@@ -1335,8 +1335,7 @@ impl World2dF64 {
     /// Apply a force at an absolute world point.
     pub fn apply_force_at_point(&mut self, id: BodyId, force: Vec2, point: DVec2) -> Res {
         let i = self.dynamic_index(id)?;
-        let b = &self.bodies[i];
-        let arm = point.sub_to_f32(self.bodies.position(i)) - b.transform.q.rotate(b.local_center);
+        let arm = -self.bodies.center_offset(i, point);
         self.apply_force_with_arm(i, force, arm)
     }
 }

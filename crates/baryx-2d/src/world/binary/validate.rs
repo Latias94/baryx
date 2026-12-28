@@ -153,7 +153,7 @@ fn fixtures(
             // The decoded positions are staged separately until validation finishes.
             let frame = precision::FixtureFrame {
                 body: b.transform,
-                precise: origin.map(|o| positions[i] - o),
+                precise: origin.map(|o| (positions[i], o)),
             };
             let bounds = s.shape.compute_aabb(frame.compose(s.local_transform));
             if !b.quarantined && (!bounds.min.is_finite() || !bounds.max.is_finite()) {

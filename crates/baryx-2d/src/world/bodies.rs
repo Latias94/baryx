@@ -32,7 +32,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         idx: usize,
         p: Vec2,
         q: Rot2,
-        precise_position: Option<DVec2>,
+        precise_position: Option<(DVec2, DVec2)>,
     ) -> Result<(), PhysicsError> {
         if !p.is_finite() || !q.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -312,7 +312,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 validate_rot2(transform.q)?
             },
         };
-        self.validate_pose_bounds(idx, tf.p, tf.q, absolute.map(|p| p - self.local_origin()))?;
+        self.validate_pose_bounds(idx, tf.p, tf.q, absolute.map(|p| (p, self.local_origin())))?;
         let center = tf.p + tf.q.rotate(self.bodies[idx].local_center);
         if !center.is_finite() {
             return Err(PhysicsError::NonFinite);

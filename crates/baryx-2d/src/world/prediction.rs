@@ -241,28 +241,33 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         Ok(Some(state))
     }
 
-    fn predict_transform(
-        &self,
-        id: BodyId,
-        dt: f32,
-        world_position: Option<(&mut DVec2, DVec2)>,
-    ) -> Res<Transform2> {
+    fn predict_transform(&self, id: BodyId, dt: f32) -> Res<Pos::Transform> {
         let _fp_guard = DeterministicFpGuard::enter();
         let state = self.predicted_state(id, dt)?;
-        let mut b = self.bodies[id.index as usize];
+        let i = id.index as usize;
+        let mut b = self.bodies[i];
+        let mut history = Pos::History::default();
+        let history = history.as_mut();
+        history.copy_from_slice(self.bodies.history(i));
         let Some(state) = state else {
-            return Ok(b.transform);
+            return Ok(Pos::pose(b.transform, history, false));
         };
         if let Some(target) = self.target(id) {
-            if let Some((position, _)) = world_position {
+            if let Some(position) = history.first_mut() {
                 *position = target.world;
             }
-            return Ok(target.local);
+            return Ok(Pos::pose(target.local, history, false));
         }
-        if !commit_motion(&mut b, state.delta_pos, state.delta_rot, world_position) {
+        if !commit_motion(
+            &mut b,
+            state.delta_pos,
+            state.delta_rot,
+            history,
+            self.local_origin(),
+        ) {
             return Err(PhysicsError::NonFinite);
         }
-        Ok(b.transform)
+        Ok(Pos::pose(b.transform, history, false))
     }
 }
 impl World2d {
@@ -318,7 +323,7 @@ impl World2d {
     /// Return the prescribed target exactly, or predict the body origin and rotation
     /// from the unconstrained substep motion. Sleeping bodies keep their current pose.
     pub fn predicted_step_pose(&self, id: BodyId, dt: f32) -> Res<Transform2> {
-        self.predict_transform(id, dt, None)
+        self.predict_transform(id, dt)
     }
 }
 #[cfg(feature = "f64-world")]
@@ -377,11 +382,6 @@ impl World2dF64 {
 
     /// Return the target or predicted unconstrained pose in authoritative world coordinates.
     pub fn predicted_step_pose(&self, id: BodyId, dt: f32) -> Res<WorldTransform2F64> {
-        let mut p = self
-            .body_transform(id)
-            .ok_or(PhysicsError::InvalidHandle)?
-            .p;
-        let pose = self.predict_transform(id, dt, Some((&mut p, self.origin)))?;
-        Ok(WorldTransform2F64 { p, q: pose.q })
+        self.predict_transform(id, dt)
     }
 }

@@ -2,6 +2,15 @@
 use super::*;
 
 impl<Pos: WorldPos2> storage::World2d<Pos> {
+    fn impact_bodies(&self, hit: &Impact) -> [usize; 2] {
+        [hit.trigger, hit.surface].map(|id| self.shapes[id.index as usize].body_id.index as usize)
+    }
+
+    fn current_impact_bodies(&self, hit: &Impact) -> Option<[usize; 2]> {
+        let bodies = self.impact_bodies(hit);
+        (bodies.map(|i| self.sweep_segments[i]) == hit.segments).then_some(bodies)
+    }
+
     fn stop_at(&mut self, i: usize, t: f32) {
         let slot = decode_state_index(self.solver_scratch.body_to_encoded[i]);
         let state = &mut self.solver_scratch.awake_states[slot];
@@ -322,12 +331,10 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             let Some(hit) = hits.pop() else {
                 break;
             };
-            let i = self.shapes[hit.trigger.index as usize].body_id.index as usize;
-            let j = self.shapes[hit.surface.index as usize].body_id.index as usize;
             frontier = hit.hit.fraction;
-            if [self.sweep_segments[i], self.sweep_segments[j]] != hit.segments {
+            let Some([i, j]) = self.current_impact_bodies(&hit) else {
                 continue;
-            }
+            };
             if !is_dynamic_state(self.solver_scratch.body_to_encoded[i]) {
                 continue;
             }
@@ -389,12 +396,20 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
             }
         }
         // Only the last popped time has been verified when the queue jams.
-        for hit in hits.iter() {
-            for (shape, segment) in [hit.trigger, hit.surface].into_iter().zip(hit.segments) {
-                let i = self.shapes[shape.index as usize].body_id.index as usize;
-                if self.sweep_segments[i] == segment
-                    && is_dynamic_state(self.solver_scratch.body_to_encoded[i])
-                {
+        // Validate both segments before parking any endpoint. Otherwise a stop
+        // here could invalidate a second live pair sharing the same body.
+        let mut hits = hits.into_vec();
+        // Partition in place so the full undequeued count remains observable.
+        let mut live = 0;
+        for k in 0..hits.len() {
+            if self.current_impact_bodies(&hits[k]).is_some() {
+                hits.swap(live, k);
+                live += 1;
+            }
+        }
+        for hit in &hits[..live] {
+            for i in self.impact_bodies(hit) {
+                if is_dynamic_state(self.solver_scratch.body_to_encoded[i]) {
                     self.stop_at(i, frontier);
                 }
             }
@@ -405,7 +420,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 self.stop_at(i, 1.);
             }
         }
-        self.sweep_hits = hits.into_vec();
+        self.sweep_hits = hits;
         self.merge_ccd_contacts();
         if self.hook_cache.len() > self.ccd_hook_start {
             self.hook_cache.sort_unstable_by_key(|e| e.0);

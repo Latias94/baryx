@@ -41,6 +41,42 @@ impl UserConstraint for Counter {
 }
 
 #[test]
+fn alternating_captures_reuse_filtered_sleeping_contacts() {
+    crate::measure();
+    let mut a = world();
+    let mut supports = Vec::new();
+    for x in [0., 4.] {
+        let p = Vec2::X * x;
+        let support = a.create_body(BodyDesc2d::static_at(p)).unwrap();
+        let ball = a.create_body(BodyDesc2d::dynamic_at(p + Vec2::Y)).unwrap();
+        a.attach_shape(support, disk()).unwrap();
+        a.attach_shape(ball, disk()).unwrap();
+        supports.push((support, ball));
+    }
+    a.step_default(DT).unwrap();
+    for &(_, ball) in &supports {
+        a.set_body_sleeping(ball, true).unwrap();
+    }
+    let mut b = a.clone();
+    b.destroy_body(supports[0].0).unwrap();
+    let mut slot = World2dSnapshot::default();
+    let mut capture = || {
+        a.capture_snapshot(&mut slot);
+        b.capture_snapshot(&mut slot);
+    };
+    for _ in 0..4 {
+        capture();
+    }
+    let before = crate::ALLOC.counts();
+    for _ in 0..64 {
+        capture();
+    }
+    assert_eq!(crate::ALLOC.counts(), before);
+    a.restore_snapshot(&slot).unwrap();
+    assert_eq!(diff_world_state_2d(&a, &b), None);
+}
+
+#[test]
 fn failed_world_replacement_preserves_constraint_handles() {
     crate::measure();
     let mut w = world();

@@ -38,6 +38,32 @@ fn touching(w: &World2d, a: BodyId, b: BodyId) -> bool {
 }
 
 #[test]
+fn stale_bullet_predictions_leave_the_other_body_in_free_flight() {
+    let mut w = world();
+    let wall = disk(&mut w, BodyDesc2d::static_at(Vec2::X * 1.2));
+    let b = bullet(&mut w, Vec2::ZERO, Vec2::X * 240.);
+    let c = w
+        .create_body(BodyDesc2d {
+            linear_velocity: Vec2::X * 60.,
+            ..BodyDesc2d::dynamic_at(Vec2::X * 2.)
+        })
+        .unwrap();
+    for _ in 0..65 {
+        w.attach_shape(
+            c,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.1).unwrap())),
+        )
+        .unwrap();
+    }
+    w.step_default(DT).unwrap();
+    assert_eq!(w.sweep_hits.len(), 66 - 64);
+    assert!(touching(&w, wall, b));
+    assert!((w.body_transform(b).unwrap().p.x - 1.).abs() < 0.001);
+    assert!(!touching(&w, b, c));
+    assert_eq!(w.body_transform(c).unwrap().p.x, 3.);
+}
+
+#[test]
 fn restoring_fork_replaces_sleeping_proxies_with_equal_disabled_counts() {
     let mut left = world();
     let far = Vec2::X * 20.;
@@ -609,6 +635,196 @@ mod fixture_precision {
         w.attach_shape(id, shape).unwrap();
         id
     }
+    #[test]
+    fn cancelling_static_penetration_resolves_from_narrowphase_depth() {
+        let mut w = World2dF64::try_with_origin(
+            DVec2::ZERO,
+            Vec2::ZERO,
+            SolverConfig {
+                enable_sleeping: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let b = w
+            .create_body_f64(DVec2::new(3.75, 0.), BodyDesc2d::dynamic_at(Vec2::ZERO))
+            .unwrap();
+        w.attach_shape(b, circle()).unwrap();
+        let mut reference = w.clone();
+        let wall = reference
+            .create_body(BodyDesc2d::static_at(Vec2::X * 3.))
+            .unwrap();
+        reference.attach_shape(wall, circle()).unwrap();
+        cancelling_static(&mut w);
+        for step in 0..16 {
+            w.step(DT).unwrap();
+            reference.step(DT).unwrap();
+            if step == 0 {
+                assert_eq!(w.contacts[0].manifold.points()[0].separation, -0.25);
+                assert!(w.body_transform(b).unwrap().p.x > 3.75);
+            }
+            assert_eq!(w.body_transform(b), reference.body_transform(b));
+        }
+        let x = w.body_transform(b).unwrap().p.x;
+        assert!((x - 4.).abs() < 0.005, "{x}");
+    }
+
+    const LARGE: f64 = (1_u64 << 54) as f64;
+    const OFFSETS: [(f64, f32, f64, Vec2); 2] = [
+        (-LARGE, LARGE as f32, 1., Vec2::new(-1., 0.)),
+        (LARGE, 1., LARGE, Vec2::X),
+    ];
+    fn offset_wall(w: &mut World2dF64, body: f64, offset: f32) -> ShapeId {
+        let b = w
+            .create_body_f64(DVec2::new(body, 0.), BodyDesc2d::static_at(Vec2::ZERO))
+            .unwrap();
+        let mut s = circle();
+        s.local_transform.p = Vec2::X * offset;
+        w.attach_shape(b, s).unwrap()
+    }
+
+    #[test]
+    fn fixture_relative_rays_preserve_either_small_term() {
+        for (body, offset, anchor, dir) in OFFSETS {
+            let origin = DVec2::new(anchor, 0.);
+            let mut w = scene(origin);
+            let id = offset_wall(&mut w, body, offset);
+            w.sync_queries().unwrap();
+            let hit = w
+                .cast_ray_f64(origin, dir, 2., CollisionFilter::ALL)
+                .unwrap();
+            assert_eq!((hit.shape_id, hit.t), (id, 0.5));
+            let mut out = Vec::new();
+            w.overlap_point(dir, CollisionFilter::ALL, &mut out);
+            assert_eq!(out, [id]);
+            w.overlap_point(origin, CollisionFilter::ALL, &mut out);
+            assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    fn impulse_uses_the_compensated_center_to_point_arm() {
+        for (body, offset, anchor, dir) in OFFSETS {
+            let point = DVec2::new(anchor, 0.);
+            let mut w = scene(point);
+            let b = w
+                .create_body_f64(DVec2::new(body, 0.), BodyDesc2d::dynamic_at(Vec2::ZERO))
+                .unwrap();
+            w.set_body_mass_properties(b, 1., Vec2::X * offset, 1.)
+                .unwrap();
+            w.apply_impulse_at_point(b, Vec2::Y, point).unwrap();
+            assert_eq!(w.body_velocity(b), Some((Vec2::Y, -dir.x)));
+        }
+    }
+
+    #[test]
+    fn fluid_line_preserves_the_fixture_relative_distance() {
+        for (body, offset, anchor, dir) in OFFSETS {
+            let origin = DVec2::new(anchor, 0.);
+            let mut w = scene(origin);
+            let wall = offset_wall(&mut w, body, offset);
+            let b = w.shape_owner(wall).unwrap();
+            for (normal, fraction) in [(dir, 0.), (-dir, 1.)] {
+                let water = BuoyancySurface2d::try_new(origin, normal, 1.).unwrap();
+                let sample = w.query_buoyancy(b, &water).unwrap();
+                assert_eq!(sample.submerged_fraction, fraction);
+            }
+        }
+    }
+
+    #[test]
+    fn offset_wall_wakes_sleepers_at_the_measured_gap() {
+        for (body, offset, anchor, _) in OFFSETS {
+            let mut w = scene(DVec2::new(anchor, 0.));
+            let b = w
+                .create_body(BodyDesc2d {
+                    start_asleep: true,
+                    ..BodyDesc2d::dynamic_at(Vec2::ZERO)
+                })
+                .unwrap();
+            w.attach_shape(
+                b,
+                ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.75).unwrap())),
+            )
+            .unwrap();
+            w.step(DT).unwrap();
+            assert_eq!(w.is_body_awake(b), Some(false));
+            offset_wall(&mut w, body, offset);
+            w.step(DT).unwrap();
+            assert_eq!(w.is_body_awake(b), Some(true));
+            assert_eq!(w.contacts[0].manifold.points()[0].separation, -0.25);
+        }
+    }
+
+    #[test]
+    fn offset_wall_stops_a_bullet_after_a_quarter_unit() {
+        for (body, offset, anchor, dir) in OFFSETS {
+            let mut w = scene(DVec2::new(anchor, 0.));
+            offset_wall(&mut w, body, offset);
+            let b = w
+                .create_body(BodyDesc2d {
+                    is_bullet: true,
+                    linear_velocity: dir * 60.,
+                    ..BodyDesc2d::dynamic_at(Vec2::ZERO)
+                })
+                .unwrap();
+            w.attach_shape(
+                b,
+                ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.25).unwrap())),
+            )
+            .unwrap();
+            w.step(DT).unwrap();
+            let t = w.final_solid_time[b.index as usize];
+            assert!((t - 0.25).abs() < 0.001, "{t}");
+        }
+    }
+
+    #[test]
+    fn vertical_motion_preserves_shifted_x_through_snapshot_restore() {
+        let mut w = scene(DVec2::ZERO);
+        let b = w
+            .create_body(BodyDesc2d {
+                linear_velocity: Vec2::Y * 60.,
+                ..BodyDesc2d::dynamic_at(Vec2::X * 0.25)
+            })
+            .unwrap();
+        let shift = DVec2::new(LARGE, 0.);
+        w.shift_origin(shift).unwrap();
+        let mut snapshot = Default::default();
+        w.capture_snapshot(&mut snapshot);
+        w.shift_origin(-shift).unwrap();
+        w.restore_snapshot(&snapshot).unwrap();
+        w.step(DT).unwrap();
+        w.shift_origin(-shift).unwrap();
+        assert_eq!(w.body_transform(b).unwrap().p, DVec2::new(0.25, 1.));
+    }
+
+    #[test]
+    fn sub_ulp_motion_accumulates_for_dynamic_and_kinematic_poses() {
+        let shift = DVec2::new(LARGE, 0.);
+        for desc in [
+            BodyDesc2d::dynamic_at(Vec2::ZERO),
+            BodyDesc2d::kinematic_at(Vec2::ZERO),
+        ] {
+            let mut w = scene(DVec2::ZERO);
+            let b = w
+                .create_body(BodyDesc2d {
+                    linear_velocity: Vec2::X * 60.,
+                    ..desc
+                })
+                .unwrap();
+            w.shift_origin(shift).unwrap();
+            for _ in 0..3 {
+                let predicted = w.predicted_step_pose(b, DT).unwrap();
+                w.step(DT).unwrap();
+                assert_eq!(w.body_transform(b), Some(predicted));
+            }
+            w.shift_origin(-shift).unwrap();
+            assert_eq!(w.body_transform(b).unwrap().p.x, 3.);
+            assert_eq!(w.body_prev_transform(b).unwrap().p.x, 2.);
+        }
+    }
+
     #[test]
     fn bullet_stops_at_cancelling_static_fixture() {
         let mut w = scene(DVec2::ZERO);

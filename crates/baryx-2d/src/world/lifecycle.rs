@@ -313,9 +313,7 @@ impl World2dF64 {
             return Err(PhysicsError::NonFinite);
         }
         let i = self.dynamic_index(id)?;
-        let b = &self.bodies[i];
-        let arm =
-            world_point.sub_to_f32(self.bodies.position(i)) - b.transform.q.rotate(b.local_center);
+        let arm = -self.bodies.center_offset(i, world_point);
         self.apply_impulse_with_arm(id, impulse, arm)
     }
 }

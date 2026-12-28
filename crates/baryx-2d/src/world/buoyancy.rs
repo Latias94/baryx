@@ -205,22 +205,35 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         let q = b.transform.q;
         let mut result = BuoyancyResult2d::default();
         let mut moment = DVec2::ZERO;
+        let line = surface.surface_point.into();
         for s in self.solid_fixtures(i) {
+            // Clip in the fixture frame so subtracting the body origin first
+            // cannot erase a small surface coordinate. Accumulate in body space.
+            let (base, offset, point, arm) = if Pos::DOUBLE {
+                (
+                    self.fixture_offset(s, line),
+                    Vec2::ZERO,
+                    DVec2::ZERO,
+                    self.fixture_offset(s, origin),
+                )
+            } else {
+                (origin, q.rotate(s.local_transform.p), line, DVec2::ZERO)
+            };
             let tf = Transform2 {
-                p: q.rotate(s.local_transform.p),
+                p: offset,
                 q: q * s.local_transform.q,
             };
             let part = geom::submerged_area_relative_2d(
                 &s.shape,
-                origin,
+                base,
                 tf,
-                surface.surface_point.into(),
+                point,
                 surface.surface_normal,
             )?;
             result.waterline_width += part.waterline_width;
             result.total_area += part.total_area;
             result.submerged_area += part.submerged_area;
-            moment += DVec2::from(part.center_of_buoyancy) * part.submerged_area;
+            moment += arm.offset(part.center_of_buoyancy) * part.submerged_area;
         }
         let center = if result.submerged_area > 0. {
             result.submerged_fraction = (result.submerged_area / result.total_area) as f32;

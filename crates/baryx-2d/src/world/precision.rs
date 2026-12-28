@@ -1,5 +1,6 @@
 //! Position precision and authoritative transforms for the shared simulation.
 use super::*;
+use baryx_foundation::math::{canonicalize_zero_f64, compensated_offset_2d, compensated_sum3_f64};
 mod sealed {
     use super::*;
     pub trait Sealed: Sized {
@@ -117,22 +118,29 @@ impl sealed::Sealed for DVec2 {
         world.change_frame(world.origin, delta)
     }
 }
-// Keep the body origin relative to the requested frame, never an absolute
-// fixture position. At 2^54 even f64 cannot represent a unit offset there.
+// Keep the absolute body and anchor separate until the fixture offset is known.
+// Either pair of large terms can cancel, leaving the third term significant.
 #[derive(Clone, Copy)]
 pub(super) struct FixtureFrame {
     pub(super) body: Transform2,
-    pub(super) precise: Option<DVec2>,
+    pub(super) precise: Option<(DVec2, DVec2)>,
 }
 impl FixtureFrame {
     pub(super) fn position(self, offset: Vec2) -> DVec2 {
         let q = self.body.q;
-        let Some(p) = self.precise else {
+        let Some((p, anchor)) = self.precise else {
             return DVec2::from(self.body.p).offset(q.rotate(offset));
         };
+        if q == Rot2::IDENTITY || offset == Vec2::ZERO {
+            return compensated_offset_2d(p, offset, anchor);
+        }
+        // Retain the full products of f32 inputs for a rotated, distant fixture.
         let (c, s) = (f64::from(q.cos), f64::from(q.sin));
         let (x, y) = (f64::from(offset.x), f64::from(offset.y));
-        p + DVec2::new(c * x - s * y, s * x + c * y)
+        DVec2::new(
+            compensated_sum3_f64(p.x, c * x - s * y, -anchor.x),
+            compensated_sum3_f64(p.y, s * x + c * y, -anchor.y),
+        )
     }
     pub(super) fn compose(self, local: Transform2) -> Transform2 {
         if self.precise.is_none() {
@@ -145,6 +153,12 @@ impl FixtureFrame {
     }
 }
 impl<P: WorldPos2> BodyStore<P> {
+    pub(super) fn center_offset(&self, i: usize, anchor: DVec2) -> Vec2 {
+        self.fixture_frame(i, anchor, false)
+            .position(self[i].local_center)
+            .sub_to_f32(DVec2::ZERO)
+    }
+
     pub(super) fn fixture_frame(&self, i: usize, anchor: DVec2, previous: bool) -> FixtureFrame {
         let mut body = if previous {
             self[i].prev_transform
@@ -152,7 +166,7 @@ impl<P: WorldPos2> BodyStore<P> {
             self[i].transform
         };
         let precise = if P::DOUBLE {
-            Some(self.history(i)[usize::from(previous)] - anchor)
+            Some((self.history(i)[usize::from(previous)], anchor))
         } else {
             body.p -= anchor.sub_to_f32(DVec2::ZERO);
             None
@@ -173,7 +187,7 @@ impl<P: WorldPos2> storage::World2d<P> {
         let i = s.body_id.index as usize;
         if !P::DOUBLE {
             let tf = self.bodies[i].transform;
-            return (DVec2::from(tf.p) - anchor).offset(tf.q.rotate(s.local_transform.p));
+            return compensated_offset_2d(tf.p.into(), tf.q.rotate(s.local_transform.p), anchor);
         }
         self.bodies
             .fixture_frame(i, anchor, false)
@@ -260,16 +274,12 @@ impl<P: WorldPos2> storage::World2d<P> {
         P::translate(self, delta)
     }
 }
-#[cfg(feature = "f64-world")]
-use baryx_foundation::math::canonicalize_zero_f64;
-#[cfg(feature = "f64-world")]
 pub(super) fn canonical_position(p: DVec2) -> DVec2 {
     DVec2::new(canonicalize_zero_f64(p.x), canonicalize_zero_f64(p.y))
 }
 
 // Error-free TwoSum followed by renormalization. A large shift must not
 // permanently erase low bits when the caller restores the original frame.
-#[cfg(feature = "f64-world")]
 pub(super) fn translated(p: DVec2, low: DVec2, delta: DVec2) -> (DVec2, DVec2) {
     let sum = |a: DVec2, b: DVec2| {
         let hi = a + b;
@@ -410,7 +420,7 @@ impl World2dF64 {
                 let wp = pose(self.bodies.history(idx), 0).0;
                 let local_p = wp.sub_to_f32(new_origin);
                 let b = &self.bodies[idx];
-                self.validate_pose_bounds(idx, local_p, b.transform.q, Some(wp - new_origin))?;
+                self.validate_pose_bounds(idx, local_p, b.transform.q, Some((wp, new_origin)))?;
                 let previous = pose(self.bodies.history(idx), 1).0;
                 if !previous.is_finite()
                     || !local_p.is_finite()

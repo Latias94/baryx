@@ -414,7 +414,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
                 }
             }
 
-            let com_rel = body_p_rel + b.transform.q.rotate(b.local_center);
+            let com_rel = self.bodies.center_offset(b_idx, blast_world);
             let dir = if closest_rel.length_squared() > 100.0 * f32::EPSILON * f32::EPSILON {
                 closest_rel.normalize_or_zero()
             } else if com_rel.length_squared() > 100.0 * f32::EPSILON * f32::EPSILON {

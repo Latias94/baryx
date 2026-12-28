@@ -86,7 +86,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         } else {
             bodies::validate_rot2(pose.q)?
         };
-        self.validate_pose_bounds(i, pose.p, q, absolute.map(|p| p - self.local_origin()))?;
+        self.validate_pose_bounds(i, pose.p, q, absolute.map(|p| (p, self.local_origin())))?;
         let center = pose.p + q.rotate(b.local_center);
         if !center.is_finite() {
             return Err(PhysicsError::NonFinite);

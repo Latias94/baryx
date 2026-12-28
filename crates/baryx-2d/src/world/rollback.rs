@@ -32,7 +32,7 @@ pub struct World2dCoreSnapshot<Pos: WorldPos2 = Vec2> {
     pub(super) joints: Arc<Vec<JointRecord2d>>,
     pub(super) active: Vec<usize>,
     pub(super) unstepped_start_asleep: Vec<u32>,
-    pub(super) sleeping_contacts: Arc<Vec<ContactRecord2d>>,
+    pub(super) sleeping_contacts: storage::SharedRows<ContactRecord2d>,
     sleeping_totals: (usize, usize),
     pending_contact_wake: bool,
     pub(super) changed_statics: Vec<usize>,
@@ -118,13 +118,9 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         dst.pending_contact_wake = self.pending_contact_wake;
         dst.sleeping_totals = self.sleeping_totals;
         if self.sleeping_totals.0 != self.sleeping_contacts.len() {
-            self.copy_live_contacts(
-                Arc::make_mut(&mut dst.sleeping_contacts),
-                &self.sleeping_contacts,
-            );
+            self.copy_live_contacts(dst.sleeping_contacts.overwrite(), &self.sleeping_contacts);
         } else {
-            self.sleeping_contacts
-                .capture_into(&mut dst.sleeping_contacts);
+            dst.sleeping_contacts.clone_from(&self.sleeping_contacts);
         }
         dst.changed_statics.clone_from(&self.changed_statics);
         self.copy_live_contacts(&mut dst.contacts, &self.contacts);
@@ -332,7 +328,7 @@ impl<Pos: WorldPos2> storage::World2d<Pos> {
         self.pending_contact_wake = snapshot.pending_contact_wake;
         self.sleeping_totals = snapshot.sleeping_totals;
         self.sleeping_contacts
-            .restore_from(&snapshot.sleeping_contacts);
+            .clone_from(&snapshot.sleeping_contacts);
         self.changed_statics.clone_from(&snapshot.changed_statics);
         self.contacts.clear();
         self.joints_dirty = true;

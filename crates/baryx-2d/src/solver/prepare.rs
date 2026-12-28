@@ -194,10 +194,10 @@ pub(crate) fn prepare_2d_step(
                         pt.sep_r_ay[lane] = sep_r_a.y;
                         pt.sep_r_bx[lane] = sep_r_b.x;
                         pt.sep_r_by[lane] = sep_r_b.y;
-                        pt.base_sep[lane] = mp.separation - (sep_r_b - sep_r_a).dot(n);
+                        // Keep the measured gap independent of the magnitude of either arm.
+                        pt.base_sep[lane] = mp.separation;
                         pt.compression[lane] = 0.;
-                        pt.separation[lane] =
-                            pt.base_sep[lane] + (Vec2::ZERO + (sep_r_b - sep_r_a)).dot(n);
+                        pt.separation[lane] = mp.separation;
                         let rn_a = r_a.perp_dot(n);
                         let rn_b = r_b.perp_dot(n);
                         an[p_idx] = rn_a;

@@ -270,8 +270,7 @@ impl<Pos: WorldPos2> Frame<'_, Pos> {
         }
         let i = id.index as usize;
         let b = &w.bodies[i];
-        let frame = w.bodies.fixture_frame(i, self.anchor, false);
-        let r = -frame.position(b.local_center).sub_to_f32(DVec2::ZERO);
+        let r = -w.bodies.center_offset(i, self.anchor);
         (r.is_finite() && !b.disabled && !b.quarantined).then_some((b, r))
     }
     fn visit(

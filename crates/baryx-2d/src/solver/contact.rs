@@ -431,9 +431,12 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
 
                     let dpx = s.sub(s.load_f32s(&dpbx[off..]), s.load_f32s(&dpax[off..]));
                     let dpy = s.sub(s.load_f32s(&dpby[off..]), s.load_f32s(&dpay[off..]));
-                    let qac = s.load_f32s(&dqac[off..]);
+                    // Apply (R - I) to each arm. An unchanged rotation contributes
+                    // exactly zero even when a distant fixture has a huge arm.
+                    let one = s.splat_f32(1.0);
+                    let qac = s.sub(s.load_f32s(&dqac[off..]), one);
                     let qas = s.load_f32s(&dqas[off..]);
-                    let qbc = s.load_f32s(&dqbc[off..]);
+                    let qbc = s.sub(s.load_f32s(&dqbc[off..]), one);
                     let qbs = s.load_f32s(&dqbs[off..]);
 
                     let nx = s.load_f32s(&batch.normal_x[off..]);
