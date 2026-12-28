@@ -396,6 +396,50 @@ pub fn diff_world_state_3d<P: WorldPos3>(
         let va = a.s.state(sa);
         let vb = b.s.state(sb);
         let id = ida;
+        for (field, x, y) in [
+            ("steps", u64::from(ba.steps), u64::from(bb.steps)),
+            ("iters", u64::from(ba.iters), u64::from(bb.iters)),
+        ] {
+            if let Some(d) = check_body(id, field, x, y) {
+                return Some(d);
+            }
+        }
+        for (field, x, y) in [
+            ("force.x", f32_bits(ba.force.x), f32_bits(bb.force.x)),
+            ("force.y", f32_bits(ba.force.y), f32_bits(bb.force.y)),
+            ("force.z", f32_bits(ba.force.z), f32_bits(bb.force.z)),
+            ("torque.x", f32_bits(ba.torque.x), f32_bits(bb.torque.x)),
+            ("torque.y", f32_bits(ba.torque.y), f32_bits(bb.torque.y)),
+            ("torque.z", f32_bits(ba.torque.z), f32_bits(bb.torque.z)),
+        ] {
+            if let Some(d) = check_body(id, field, x, y) {
+                return Some(d);
+            }
+        }
+        if let Some(d) = check_body(
+            id,
+            "target",
+            ba.target.is_some().into(),
+            bb.target.is_some().into(),
+        ) {
+            return Some(d);
+        }
+        if let (Some((p, q)), Some((t, r))) = (ba.target, bb.target) {
+            let (p, t) = (p.to_dvec3(), t.to_dvec3());
+            for (field, x, y) in [
+                ("target.p.x", p.x.to_bits(), t.x.to_bits()),
+                ("target.p.y", p.y.to_bits(), t.y.to_bits()),
+                ("target.p.z", p.z.to_bits(), t.z.to_bits()),
+                ("target.q.x", f32_bits(q.x), f32_bits(r.x)),
+                ("target.q.y", f32_bits(q.y), f32_bits(r.y)),
+                ("target.q.z", f32_bits(q.z), f32_bits(r.z)),
+                ("target.q.w", f32_bits(q.w), f32_bits(r.w)),
+            ] {
+                if let Some(d) = check_body(id, field, x, y) {
+                    return Some(d);
+                }
+            }
+        }
         if let Some(d) = check_body(
             id,
             "body_type",
@@ -662,6 +706,9 @@ pub fn diff_world_state_3d<P: WorldPos3>(
             .shape
             .high_water_mark()
             .max(b.s.ids.shape.high_water_mark());
+    let ranks_a = a.s.shape_order_ranks();
+    let ranks_b = b.s.shape_order_ranks();
+    let mut live = 0;
     for i in 0..shape_hwm {
         let sa = a.s.shapes.get(i).filter(|s| !s.id.is_null());
         let sb = b.s.shapes.get(i).filter(|s| !s.id.is_null());
@@ -677,6 +724,16 @@ pub fn diff_world_state_3d<P: WorldPos3>(
         let (Some(sa), Some(sb)) = (sa, sb) else {
             continue;
         };
+        let rank = |r: &[u32]| r.get(live).copied().unwrap_or(live as u32 + 1);
+        if let Some(d) = check_shape(
+            ida,
+            "attached_at",
+            rank(&ranks_a).into(),
+            rank(&ranks_b).into(),
+        ) {
+            return Some(d);
+        }
+        live += 1;
         if let Some(d) = diff_shape_slot_3d(ida, sa, sb) {
             return Some(d);
         }
@@ -806,7 +863,14 @@ pub fn diff_world_state_3d<P: WorldPos3>(
                 b: pb.shapes,
             });
         }
-        if let Some(d) = diff_contact_pair_3d(pa.shapes, ca_store, pa, cb_store, pb) {
+        if let Some(d) = diff_contact_pair_3d(
+            pa.shapes,
+            ca_store,
+            pa,
+            cb_store,
+            pb,
+            [a, b].map(|w| w.s.sensors.decoded_output_tick == Some(w.s.tick)),
+        ) {
             return Some(d);
         }
     }
@@ -827,6 +891,39 @@ pub fn diff_world_state_3d<P: WorldPos3>(
         }
     }
 
+    let (sa, sb) = (&a.s.sensors.prev, &b.s.sensors.prev);
+    if let Some(d) = check_global("sensors.prev.len", sa.len() as u64, sb.len() as u64) {
+        return Some(d);
+    }
+    for (x, y) in sa.iter().zip(sb) {
+        for (field, l, r) in [
+            (
+                "sensors.prev.sensor_shape",
+                x.sensor_shape.raw(),
+                y.sensor_shape.raw(),
+            ),
+            (
+                "sensors.prev.visitor_shape",
+                x.visitor_shape.raw(),
+                y.visitor_shape.raw(),
+            ),
+            (
+                "sensors.prev.sensor_body",
+                x.sensor_body.raw(),
+                y.sensor_body.raw(),
+            ),
+            (
+                "sensors.prev.visitor_body",
+                x.visitor_body.raw(),
+                y.visitor_body.raw(),
+            ),
+            ("sensors.prev.entered", x.entered.into(), y.entered.into()),
+        ] {
+            if let Some(d) = check_global(field, l, r) {
+                return Some(d);
+            }
+        }
+    }
     // Opaque constraints and remaining internal queues have no field-level
     // inspector. Report the first differing digest word if both hashes exist.
     let left = a.state_digest(DigestMode::ExactInternal).ok()?;
@@ -880,4 +977,114 @@ fn next_contact_3d<P: WorldPos3>(
         .flat_map(|c| c.live_pairs().map(move |p| (c, p)))
         .filter(|(_, p)| after.is_none_or(|prev| key_of(p) > prev))
         .min_by_key(|(_, p)| key_of(p))
+}
+
+#[cfg(test)]
+mod regression {
+    use super::*;
+    fn scene() -> World3d {
+        let mut w = World3d::new();
+        for p in [Vec3::ZERO, Vec3::Y] {
+            let b = w.create_body(BodyDesc3d::dynamic_at(p)).unwrap();
+            w.attach_shape(
+                b,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.6).unwrap())),
+            )
+            .unwrap();
+        }
+        w.step(1. / 60.).unwrap();
+        w
+    }
+    #[test]
+    fn diff_names_warm_fields() {
+        let a = scene();
+        for i in 0..7 {
+            let mut b = scene();
+            let p = &mut b.s.contacts.warm_mut(0)[0];
+            match i {
+                0 => p.material_a += 1,
+                1 => p.material_b += 1,
+                2 => p.subshape_a[0] += 1,
+                3 => p.subshape_b[0] += 1,
+                4 => p.reported[0] += 1.,
+                5 => p.bounced = !p.bounced,
+                _ => p.last_h += 1.,
+            }
+            assert!(
+                matches!(
+                    diff_world_state_3d(&a, &b),
+                    Some(WorldStateDiff3d::ContactField { .. })
+                ),
+                "{i}"
+            );
+        }
+    }
+    #[test]
+    fn diff_names_body_shape_sensor_fields() {
+        let a = scene();
+        for i in 0..7 {
+            let mut b = scene();
+            let sim = &mut b.s.sets.awake_set.sims[0];
+            match i {
+                0 => sim.steps += 1,
+                1 => sim.iters += 1,
+                2 => sim.force = Vec3::X,
+                3 => sim.torque = Vec3::Y,
+                4 => sim.target = Some((Vec3::Z, Quat::IDENTITY)),
+                5 => {
+                    b.s.shapes
+                        .get_mut(0)
+                        .unwrap()
+                        .desc
+                        .as_mut()
+                        .unwrap()
+                        .material_id = 3
+                }
+                _ => {
+                    let [x, y] = [b.s.by_index(0), b.s.by_index(1)];
+                    b.s.sensors.prev.push(SensorEvent {
+                        sensor_body: x.owner,
+                        visitor_body: y.owner,
+                        sensor_shape: x.id,
+                        visitor_shape: y.id,
+                        entered: true,
+                    });
+                }
+            }
+            let diff = diff_world_state_3d(&a, &b);
+            assert!(
+                match diff {
+                    Some(WorldStateDiff3d::GlobalField { field, .. }) =>
+                        field.starts_with("sensors"),
+                    Some(
+                        WorldStateDiff3d::BodyField { .. } | WorldStateDiff3d::ShapeField { .. },
+                    ) => true,
+                    _ => false,
+                },
+                "{i}: {diff:?}"
+            );
+        }
+    }
+    #[test]
+    fn diff_names_joint_options() {
+        let mut a = scene();
+        let [x, y] = [a.s.by_index(0).owner, a.s.by_index(1).owner];
+        a.create_joint(JointDesc3d::spherical(x, y, JointFrame3d::default()))
+            .unwrap();
+        for i in 0..4 {
+            let mut b = scene();
+            let mut d = a.s.links[0].desc;
+            match i {
+                0 => d.break_impulse = Some(2.),
+                1 => d.limit_spring = Some(LimitSpring3d::new(1., 0.5)),
+                2 => d.extra_substeps = 1,
+                _ => d.extra_solver_iterations = 1,
+            }
+            b.create_joint(d).unwrap();
+            assert!(matches!(
+                diff_world_state_3d(&a, &b),
+                Some(WorldStateDiff3d::JointField { .. })
+            ));
+        }
+    }
 }

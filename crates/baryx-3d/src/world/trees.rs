@@ -210,6 +210,8 @@ pub(super) struct Trees<P> {
     shape_owners: Vec<BodyId>,
     entries: Vec<Entry<P>>,
     link_bvh: Arc<Bvh4Tree3d>,
+    // Retain superseded publications until the last ring reader releases them.
+    link_buffers: Vec<Arc<Bvh4Tree3d>>,
     link_leaves: Vec<Bvh4Leaf3d>,
     link_indices: Vec<(usize, usize)>,
     link_build: Bvh4BuildScratch3d,
@@ -234,6 +236,33 @@ pub(super) struct Trees<P> {
     late: Vec<(BodyId, BodyState3d, u32)>,
 }
 impl<P: WorldPos3> Trees<P> {
+    // Validate the entire ordered stream, including cumulative effects on
+    // multiple links of a tree, without touching live articulation state.
+    pub(super) fn validate_impulses(
+        &self,
+        trial: &mut Option<ArticulationTree>,
+        loads: impl Iterator<Item = (ArticulationLinkId, P, Vec3, Vec3)>,
+    ) -> Res {
+        let mut current = None;
+        for (id, p, j, t) in loads {
+            let entry = self.get(id.0)?;
+            if current != Some(id.0) {
+                if let Some(tree) = trial {
+                    tree.clone_from(&entry.tree);
+                } else {
+                    *trial = Some(entry.tree.clone());
+                }
+                current = Some(id.0);
+            }
+            trial.as_mut().ok_or(BAD)?.apply_external_impulse(
+                id.1,
+                p.sub_to_f32(entry.origin),
+                j,
+                t,
+            )?;
+        }
+        Ok(())
+    }
     pub(super) fn rebuild_links(&mut self) -> Res {
         self.link_leaves.clear();
         self.link_indices.resize(self.shape_owners.len(), (0, 0));
@@ -250,6 +279,16 @@ impl<P: WorldPos3> Trees<P> {
                     filter: c.desc.filter,
                 });
             }
+        }
+        if Arc::strong_count(&self.link_bvh) > 1 {
+            let next = self
+                .link_buffers
+                .iter()
+                .position(|b| Arc::strong_count(b) == 1)
+                .map(|i| self.link_buffers.swap_remove(i))
+                .unwrap_or_default();
+            self.link_buffers
+                .push(::core::mem::replace(&mut self.link_bvh, next));
         }
         Arc::make_mut(&mut self.link_bvh)
             .try_rebuild_sah_with_scratch(&self.link_leaves, &mut self.link_build)
@@ -505,8 +544,7 @@ impl<P: WorldPos3> Trees<P> {
         d.cache.clone_from(&self.cache);
         d.link_indices.clone_from(&self.link_indices);
         d.link_leaves.clone_from(&self.link_leaves);
-        // Keep independent backing storage across captures and restores.
-        Arc::make_mut(&mut d.link_bvh).rebuild_sah_with_scratch(&d.link_leaves, &mut d.link_build);
+        d.link_bvh.clone_from(&self.link_bvh);
     }
     pub fn hash(&self, h: &mut CanonicalHasher, exact: bool) -> Res {
         if self.ids.epoch() == 0 {
@@ -1123,3 +1161,40 @@ impl<P: WorldPos3> Trees<P> {
 }
 
 pub use queries::{QueryTarget3d, UnifiedRayHit3d, UnifiedShapeCastHit3d};
+
+#[test]
+fn link_snapshot_shares_publication() {
+    use crate::{Base, LinkBody};
+    let mut w = World3d::new();
+    let tree = ArticulationTree::new(
+        Base::Floating(LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::ONE)),
+        Transform3::IDENTITY,
+    )
+    .unwrap();
+    let id = w.create_articulation(tree).unwrap();
+    let link = w.articulation_link(id, 0).unwrap();
+    w.attach_articulation_shape(
+        link,
+        ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+    )
+    .unwrap();
+    let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+    let mut snap = World3dSnapshot::default();
+    for _ in 0..3 {
+        w.capture_snapshot(&mut snap);
+        let published = Arc::clone(&w.s.trees.link_bvh);
+        assert!(Arc::strong_count(&published) >= 3);
+        w.step(1. / 60.).unwrap();
+        w.restore_snapshot(&snap).unwrap();
+        assert!(Arc::ptr_eq(&published, &w.s.trees.link_bvh));
+        assert_eq!(before, w.state_digest(DigestMode::ExactInternal).unwrap());
+        let mut hits = 0;
+        w.s.trees.link_bvh.query_aabb_with(
+            Aabb3::new(-Vec3::ONE, Vec3::ONE),
+            CollisionFilter::ALL,
+            SimdMode::Scalar4,
+            |_| hits += 1,
+        );
+        assert_eq!(hits, 1);
+    }
+}

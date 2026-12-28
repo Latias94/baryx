@@ -206,8 +206,8 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
             }
         };
         if self.dirty {
-            for i in 0..self.s.ids.shape.high_water_mark() {
-                let sh = self.s.by_index(i as u32);
+            for i in self.pending_ids() {
+                let sh = self.s.by_index(i);
                 if sh.proxy_owner != ProxyOwner::Disabled
                     && self.s.bounds(sh).intersects(a)
                     && let Ok(slot) = self.s.slot(sh.owner)
@@ -215,10 +215,13 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                     refine(sh, slot);
                 }
             }
-        } else {
+        }
+        {
             for tree in self.trees(f) {
                 tree.query_aabb_with(a, f.collision, mode, |i| {
-                    let sh = self.s.by_index(i);
+                    let Some(sh) = self.committed_shape(i) else {
+                        return;
+                    };
                     // Committed rigid proxies belong to live shape and body slots.
                     if let Some(&slot) = self.s.slots.get(sh.owner.index as usize) {
                         refine(sh, slot);

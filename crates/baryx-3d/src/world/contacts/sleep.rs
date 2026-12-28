@@ -341,7 +341,9 @@ impl<P: WorldPos3> World3dCore<P> {
                                 local_serial = true;
                                 continue;
                             }
-                            if next.sleep > 0. && solver.prevents_sleep(base + k, state.lin_vel) {
+                            if next.sleep > 0.
+                                && solver.prevents_sleep(base + k, state.lin_vel, state.ang_vel)
+                            {
                                 next.reset_sleep();
                             }
                             *sim = next;
@@ -430,7 +432,8 @@ impl<P: WorldPos3> World3dCore<P> {
                         movement = Vec3::ZERO;
                         quarantined = true;
                     }
-                    if sim.sleep > 0. && self.solver.prevents_sleep(i, state.lin_vel) {
+                    if sim.sleep > 0. && self.solver.prevents_sleep(i, state.lin_vel, state.ang_vel)
+                    {
                         sim.reset_sleep();
                     }
                     self.s.sets.awake_set.sims[i] = sim;
@@ -692,7 +695,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         )?;
                     }
                 }
-                if sim.sleep > 0. && self.solver.prevents_sleep(i, state.lin_vel) {
+                if sim.sleep > 0. && self.solver.prevents_sleep(i, state.lin_vel, state.ang_vel) {
                     sim.reset_sleep();
                 }
                 self.s.sets.awake_set.sims[i] = sim;
@@ -995,5 +998,19 @@ mod h1_tests {
         for workers in [2, 4, 8] {
             assert_eq!(run(workers), expected, "workers={workers}");
         }
+    }
+}
+
+#[test]
+fn reserves_finalize_and_pair_buffers() {
+    let mut w = World3d::new();
+    w.reserve_rollback_capacity(128, 128, 256, 2).unwrap();
+    assert!(w.broad.finalize_proxy.capacity() >= 128);
+    assert!(w.broad.found.capacity() >= 512);
+}
+
+impl Broad {
+    pub(in crate::world) fn reserve_finalize(&mut self, bodies: usize) -> Res {
+        rollback::reserve(&mut self.finalize_proxy, bodies)
     }
 }

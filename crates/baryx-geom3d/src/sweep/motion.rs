@@ -40,8 +40,16 @@ impl Motion<'_> {
             _ => BackFaceMode::CollideWithBackFaces,
         };
         let bf_mode = self.options.back_face_mode.unwrap_or(default_bf);
+        let motion = Motion {
+            mesh: if let Shape3d::TriMesh(m) = b {
+                Some(m.as_ref())
+            } else {
+                None
+            },
+            ..*self
+        };
         let face = |f: SurfaceTriangle| {
-            if let Some(hit) = self.cast_face(f, bf_mode) {
+            if let Some(hit) = motion.cast_face(f, bf_mode) {
                 emit(hit)
             }
         };
@@ -90,6 +98,7 @@ impl Motion<'_> {
 
 const EPS: f32 = 2.0e-6;
 pub(super) struct Motion<'a> {
+    pub(super) mesh: Option<&'a crate::TriMesh3d>,
     shape: &'a Shape3d,
     start: Transform3,
     d: Vec3,
@@ -164,6 +173,7 @@ impl<'a> Motion<'a> {
             return None;
         }
         Some(Self {
+            mesh: None,
             shape,
             start,
             d,
@@ -677,6 +687,7 @@ impl<'a> Motion<'a> {
                         },
                         self.options.active_edge_movement_direction,
                         self.options.extra_convex_radius,
+                        self.mesh,
                     )
                 } else {
                     collide_shapes_3d_with_options(

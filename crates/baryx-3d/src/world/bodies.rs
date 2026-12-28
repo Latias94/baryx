@@ -235,6 +235,8 @@ impl<P: WorldPos3> World3dCore<P> {
         replace: Option<ShapeId>,
         new: Option<&ShapeDesc3d>,
     ) -> Res<(Vec3, f32, SymMat3)> {
+        #[cfg(test)]
+        MASS_PASSES.set(MASS_PASSES.get() + 1);
         if ty != BodyType::Dynamic {
             return Ok((Vec3::ZERO, 0., SymMat3::ZERO));
         }
@@ -941,4 +943,38 @@ pub(super) fn pooled<'a, T: Clone + Default, const N: usize>(
     } else {
         v.get_mut_pooled(i, pool).ok_or(BAD)
     }
+}
+
+#[cfg(test)]
+extern crate std;
+#[cfg(test)]
+std::thread_local! {static MASS_PASSES: ::core::cell::Cell<usize>=const{::core::cell::Cell::new(0)};}
+#[test]
+fn compound_and_cell_single_mass_pass() {
+    let mut w = World3d::new();
+    let d = BodyDesc3d::dynamic_at(Vec3::ZERO);
+    let id = w.create_body(d).unwrap();
+    let mut compound = MutableCompoundShape3d::new();
+    let mut shapes = Vec::new();
+    for i in 0..16 {
+        let s = Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap());
+        let tf = Transform3 {
+            p: Vec3::X * i as f32,
+            q: Quat::IDENTITY,
+        };
+        compound.add_child(s.clone(), tf, 1.).unwrap();
+        let mut desc = ShapeDesc3d::new(s);
+        desc.local_transform = tf;
+        shapes.push(desc);
+    }
+    MASS_PASSES.set(0);
+    w.attach_mutable_compound(id, &compound).unwrap();
+    let a = MASS_PASSES.replace(0);
+    w.commit_prepared_cell(&PreparedPhysicsCell3d {
+        key: CellKey3d(0),
+        bodies: alloc::vec![PreparedBody3d { body: d, shapes }],
+        joints: Vec::new(),
+    })
+    .unwrap();
+    assert_eq!((a, MASS_PASSES.get()), (1, 1));
 }

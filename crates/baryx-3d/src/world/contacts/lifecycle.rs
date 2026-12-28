@@ -319,6 +319,26 @@ impl<P: WorldPos3> World3dCore<P> {
         // A compound static body may support many unrelated islands. Merge
         // the old footprint with any proposed footprint before waking.
         let old = self.s.shape(shape)?;
+        if old.data().is_sensor {
+            if matches!(old.data().shape.baked(), Shape3d::HalfSpace(_)) {
+                return Ok(());
+            }
+            // A last-tick witness may have already left before freezing. Retire
+            // that stale support only, without waking visitors still inside.
+            for event in &self.s.sensors.prev {
+                if event.sensor_shape == shape
+                    && self
+                        .s
+                        .slot(event.visitor_body)
+                        .is_ok_and(|s| s.set_index >= FIRST_SLEEPING_SET)
+                    && let Ok(visitor) = self.s.shape(event.visitor_shape)
+                    && !self.s.bounds(old).intersects(self.s.bounds(visitor))
+                {
+                    self.broad.wakes.bodies.push(event.visitor_body);
+                }
+            }
+            return Ok(());
+        }
         if matches!(old.data().shape.baked(), Shape3d::HalfSpace(_)) {
             self.collect_plane(*self.s.sim(slot), &old.data().clone())
         } else {
@@ -433,6 +453,7 @@ impl<P: WorldPos3> World3dCore<P> {
         self.publish_with(&InlineScheduler)
     }
     pub(in crate::world) fn publish_with(&mut self, scheduler: &dyn TaskScheduler) -> Res {
+        self.s.prepare_shape_order();
         if !self.dirty {
             return Ok(());
         }
@@ -488,6 +509,19 @@ impl<P: WorldPos3> World3dCore<P> {
                 b.moved.push(sh.leaf_id);
             }
         }
+        let awake_moved = b.moved.len();
+        for (changed, tree) in [
+            (statics, &self.layers.static_tree),
+            (sleeping, &self.layers.sleeping),
+        ] {
+            if changed {
+                b.moved.extend(
+                    tree.moved_proxies()
+                        .iter()
+                        .filter_map(|&p| tree.proxy(p).map(|sh| sh.leaf_id)),
+                );
+            }
+        }
         let s = &self.s;
         let fat = |i| {
             let sh = s.by_index(i);
@@ -503,7 +537,14 @@ impl<P: WorldPos3> World3dCore<P> {
         {
             b.dirty_keys = true;
         }
-        b.query_moved(&self.layers.awake, None, mode, scheduler)?;
+        b.moved.truncate(awake_moved);
+        b.query_moved(
+            &self.layers.awake,
+            None,
+            mode,
+            scheduler,
+            self.limits.is_some(),
+        )?;
         self.ingest()?;
         for (owner, changed) in [
             (ProxyOwner::Sleeping, sleeping),
@@ -517,6 +558,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 Some(self.layers.tree(owner).committed()),
                 mode,
                 scheduler,
+                self.limits.is_some(),
             )?;
             self.ingest()?;
             if changed && !self.layers.awake.committed().leaves().is_empty() {
@@ -525,6 +567,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     Some(self.layers.awake.committed()),
                     mode,
                     scheduler,
+                    self.limits.is_some(),
                 )?;
                 self.ingest()?;
             }
@@ -549,7 +592,16 @@ impl<P: WorldPos3> World3dCore<P> {
                         chunk_search(area, self.s.config.speculative_distance),
                         CollisionFilter::ALL,
                         mode,
-                        |id| b.moved.push(id),
+                        |id| {
+                            if b.moved.len() == b.moved.capacity() {
+                                b.moved.sort_unstable();
+                                b.moved.dedup();
+                                if b.moved.binary_search(&id).is_ok() {
+                                    return;
+                                }
+                            }
+                            b.moved.push(id);
+                        },
                     );
                 }
                 b.moved.sort_unstable();
@@ -781,6 +833,7 @@ impl Broad {
         target: Option<&Bvh4Tree3d>,
         mode: SimdMode,
         scheduler: &dyn TaskScheduler,
+        bounded: bool,
     ) -> Res {
         let moved = source.moved_proxies();
         if moved.len() < 128 || scheduler.worker_count() <= 1 {
@@ -793,6 +846,7 @@ impl Broad {
         }
         let other = target.unwrap_or_else(|| source.committed());
         let width = moved.len().div_ceil(self.query_chunks.len()).max(64);
+        let overflow = ::core::sync::atomic::AtomicBool::new(false);
         let chunks = &mut self.query_chunks[..moved.len().div_ceil(width)];
         for_each_dense_chunk(chunks, 1, TaskKind::TreeRebuild, scheduler, |base, outs| {
             for (i, out) in outs.iter_mut().enumerate() {
@@ -805,7 +859,9 @@ impl Broad {
                     let leaf = &source.committed().leaves()[slot];
                     let a = leaf.leaf_id;
                     other.query_aabb_with(leaf.bounds, leaf.filter, mode, |b| {
-                        if target.is_some() {
+                        if bounded && out.len() == out.capacity() {
+                            overflow.store(true, ::core::sync::atomic::Ordering::Relaxed);
+                        } else if target.is_some() {
                             out.push((a, b));
                         } else if a != b {
                             out.push((a.min(b), a.max(b)));
@@ -814,6 +870,16 @@ impl Broad {
                 }
             }
         })?;
+        // Highly skewed spatial partitions may exceed one worker's share.
+        // Retry against the pooled full-size buffer, without growing worker storage.
+        if overflow.into_inner() {
+            if let Some(other) = target {
+                source.query_moved_vs_tree(other, mode, &mut self.found);
+            } else {
+                source.query_moved_self_pairs(mode, &mut self.found);
+            }
+            return Ok(());
+        }
         self.found.clear();
         for out in chunks {
             self.found.append(out);

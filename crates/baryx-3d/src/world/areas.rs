@@ -286,6 +286,8 @@ pub struct PhysicsAreaSystem3d<P: WorldPos3 = Vec3> {
     link_hits: Vec<(ArticulationLinkId, usize, ShapeId)>,
     #[cfg(feature = "articulation")]
     link_loads: Vec<(ArticulationLinkId, P, Vec3, Vec3)>,
+    #[cfg(feature = "articulation")]
+    trial: Option<ArticulationTree>,
 }
 
 /// Persistent volumes for a double-precision position world.
@@ -432,6 +434,17 @@ impl<P: WorldPos3> PhysicsAreaSystem3d<P> {
                 world.gravity(),
                 dt,
             )?;
+            if world.is_articulation_sleeping(id.0) == Some(true)
+                && !wakes_load(
+                    world.s.config,
+                    world.gravity() * body.gravity_scale,
+                    product(force, rigid.inv_mass),
+                    rigid.inv_i.mul_vec3(torque),
+                    dt,
+                )
+            {
+                continue;
+            }
             if force != Vec3::ZERO || torque != Vec3::ZERO {
                 self.link_loads.push((
                     id,
@@ -571,17 +584,27 @@ impl<P: WorldPos3> PhysicsAreaSystem3d<P> {
     pub fn apply(&mut self, world: &mut World3dCore<P>, dt: f32) -> Res<usize> {
         self.evaluate(world, world.gravity(), dt)?;
         #[cfg(feature = "articulation")]
-        self.evaluate_links(world, dt)?;
-        for &(id, _, _) in &self.loads {
-            world.preflight_wake(id)?;
+        {
+            self.evaluate_links(world, dt)?;
+            world
+                .s
+                .trees
+                .validate_impulses(&mut self.trial, self.link_loads.iter().copied())?;
         }
+        world.broad.wakes.clear();
+        for &(id, _, _) in &self.loads {
+            if world.s.slot(id)?.set_index >= FIRST_SLEEPING_SET {
+                world.broad.wakes.bodies.push(id);
+            }
+        }
+        world.preflight_wakes()?;
+        world.commit_wakes()?;
+        // Continuous fields must not reset an awake body's quiet timer.
         for &(id, force, torque) in &self.loads {
-            if force != Vec3::ZERO {
-                world.apply_force(id, force)?;
-            }
-            if torque != Vec3::ZERO {
-                world.apply_torque(id, torque)?;
-            }
+            let slot = world.s.slot(id)?;
+            let b = world.s.sim_mut(slot);
+            b.force = (b.force + force).flush_subnormal();
+            b.torque = (b.torque + torque).flush_subnormal();
         }
         let count = self.loads.len();
         #[cfg(feature = "articulation")]
@@ -655,16 +678,10 @@ impl<P: WorldPos3> PhysicsAreaSystem3d<P> {
             let dv = product(force, rigid.inv_mass);
             let dw = rigid.inv_i.mul_vec3(torque);
             finite(dv.is_finite() && dw.is_finite())?;
-            if slot.set_index >= FIRST_SLEEPING_SET {
-                let below = |v: Vec3, limit: f32| {
-                    let delta = v.to_dvec3() * f64::from(dt);
-                    delta.length_squared() <= f64::from(limit) * f64::from(limit)
-                };
-                if below(dv, world.s.config.sleep_linear_threshold)
-                    && below(dw, world.s.config.sleep_angular_threshold)
-                {
-                    continue;
-                }
+            if slot.set_index >= FIRST_SLEEPING_SET
+                && !wakes_load(world.s.config, gravity * body.gravity_scale, dv, dw, dt)
+            {
+                continue;
             }
             finite((body.force + force).is_finite() && (body.torque + torque).is_finite())?;
             self.loads.push((id, force, torque));
@@ -673,6 +690,16 @@ impl<P: WorldPos3> PhysicsAreaSystem3d<P> {
     }
 }
 
+// Ignore the part of a maintained load that a resting support can balance.
+// A lateral acceleration accumulates over the sleep window, not just one tick.
+pub(super) fn wakes_load(c: SolverConfig, g: Vec3, linear: Vec3, angular: Vec3, dt: f32) -> bool {
+    let n = g.normalize_or_zero();
+    let along = linear.dot(n);
+    let drive = linear - n * max_f32(-g.length(), along);
+    let horizon = max_f32(dt, c.sleep_time_threshold);
+    drive.length() * horizon > c.sleep_linear_threshold
+        || angular.length() * horizon > c.sleep_angular_threshold
+}
 fn point_gravity<P: WorldPos3>(
     pose: BodyPose3d<P>,
     body: &BodySim3d<P>,

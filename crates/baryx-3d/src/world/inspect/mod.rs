@@ -234,7 +234,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         let y = b.transform_point(p.local_anchor_b);
                         p.point = x + (y - x) * 0.5;
                         p.separation = (y - x).dot(w.normal);
-                        p.normal_impulse = w.lambda[i];
+                        p.normal_impulse = w.reported[i];
                         p.feature_id = FeatureId3d(w.ids[i]);
                     }
                     f(pair, patch, &m);
@@ -255,4 +255,22 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         }
     }
+}
+
+#[test]
+fn inspect_uses_reported_impulse() {
+    let mut w = World3d::new();
+    for p in [Vec3::ZERO, Vec3::Y] {
+        let b = w.create_body(BodyDesc3d::dynamic_at(p)).unwrap();
+        w.attach_shape(
+            b,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.6).unwrap())),
+        )
+        .unwrap();
+    }
+    w.step(1. / 60.).unwrap();
+    w.s.contacts.warm_mut(0)[0].reported[0] = 17.;
+    let mut impulse = 0.;
+    w.visit_contact_manifolds(|_, _, m| impulse = m.points[0].normal_impulse);
+    assert_eq!(impulse, 17.);
 }

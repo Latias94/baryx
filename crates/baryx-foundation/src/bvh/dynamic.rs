@@ -55,6 +55,7 @@ pub struct Manager {
     changes: Changes,
     rebuilds: u64,
     quality_cost: f64,
+    quality_leaves: usize,
     dirty_paths: usize,
     links: Topology,
     build: Build,
@@ -435,6 +436,7 @@ impl Manager {
             }
         }
         self.quality_cost = tree_cost(&self.front);
+        self.quality_leaves = self.active.len();
         self.dirty_paths = 0;
     }
 
@@ -541,7 +543,7 @@ impl Manager {
     }
 
     /// Publish edits, allowing a bulk build above the requested churn fraction or
-    /// after extreme quality degradation on bounds-only frames.
+    /// after extreme quality degradation, including mixed topology and bounds edits.
     pub fn commit_updates(&mut self, full_rebuild_fraction: f32) {
         self.commit(full_rebuild_fraction, false);
     }
@@ -557,11 +559,19 @@ impl Manager {
                 self.removed.clear();
             } else {
                 self.edit_sparse();
-                if !sparse && !self.topology_dirty && self.active.len() >= 32 {
+                if self.active.len() >= 32 {
                     self.dirty_paths = self.dirty_paths.saturating_add(edits);
-                    if self.dirty_paths >= self.active.len().div_ceil(2) {
+                    if !sparse && self.dirty_paths >= self.active.len().div_ceil(2) {
                         self.dirty_paths = 0;
-                        if tree_cost(&self.front) > self.quality_cost * 4. {
+                        let cost = tree_cost(&self.front);
+                        // Rebase after substantial growth. A topology edit alone
+                        // must not defer quality checks on a churning tree.
+                        if self.quality_cost == 0.
+                            || self.active.len() > self.quality_leaves + self.quality_leaves / 4
+                        {
+                            self.quality_cost = cost;
+                            self.quality_leaves = self.active.len();
+                        } else if cost > self.quality_cost * 4. {
                             self.rebuild();
                         }
                     }
@@ -583,6 +593,12 @@ impl Manager {
     /// Unique dirty proxy slots at the last commit, sorted by slot.
     pub fn moved_proxies(&self) -> &[DynamicProxyId] {
         &self.moved
+    }
+    /// Live leaves inserted or requeued since the last commit, without duplicates.
+    pub fn pending_leaf_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.pending
+            .iter()
+            .filter_map(|&id| self.proxy(id).map(|p| p.leaf_id))
     }
     /// Replaces output with canonical sorted pairs involving at least one moved leaf.
     pub fn query_moved_self_pairs(&self, mode: SimdMode, out: &mut Vec<(u32, u32)>) {
@@ -615,6 +631,7 @@ impl Manager {
         dst.rebuilds = self.rebuilds;
         dst.margin = self.margin;
         dst.quality_cost = self.quality_cost;
+        dst.quality_leaves = self.quality_leaves;
         dst.dirty_paths = self.dirty_paths;
         dst.topology_dirty = self.topology_dirty;
         dst.front.clone_from(&self.front);
@@ -988,6 +1005,25 @@ mod incremental_tests {
         assert!(leaves.into_iter().all(|v| v));
     }
 
+    #[test]
+    fn topology_edits_charge_quality_budget() {
+        let mut tree = Manager::default();
+        for i in 0..33 {
+            tree.insert_proxy(
+                Area::new(Vector::ZERO, Vector::ONE),
+                Vector::ZERO,
+                CollisionFilter::ALL,
+                i,
+                i.into(),
+            )
+            .unwrap();
+            if i == 31 {
+                tree.commit_updates(1.);
+            }
+        }
+        tree.commit_updates(1.);
+        assert_eq!(tree.dirty_paths, 1);
+    }
     #[test]
     fn contained_update_rejects_invalid_bounds_without_mutation() {
         let mut tree = Manager::default();

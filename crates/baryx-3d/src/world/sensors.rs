@@ -2,15 +2,62 @@
 use super::*;
 #[derive(Default)]
 pub(super) struct SensorTable {
+    // Indexed by shape slot. Shared with rollback checkpoints until attachment.
+    pub attached_at: Arc<Vec<u64>>,
+    pub rank_cache: RankCache,
+    pub spare_order: Option<Arc<Vec<u64>>>,
     pub ids: Vec<ShapeId>,
+    // v1 snapshots contain overlap events but omit transient non-bounce loads.
+    pub decoded_output_tick: Option<u64>,
     pub prev: Vec<SensorEvent>,
     pub next: Vec<SensorEvent>,
     pub passes: Vec<(f32, SensorEvent)>,
+}
+// Derived scratch only. Restoring another timeline invalidates the epoch.
+#[derive(Default)]
+pub(super) struct RankCache {
+    pub epoch: Option<u64>,
+    pub order: Vec<(u64, usize)>,
+    pub ranks: Vec<u32>,
 }
 pub(super) fn key(e: &SensorEvent) -> (ShapeId, ShapeId) {
     (e.sensor_shape, e.visitor_shape)
 }
 impl SensorTable {
+    pub fn attach(&mut self, id: ShapeId, epoch: u64) {
+        if Arc::strong_count(&self.attached_at) > 1
+            && let Some(mut spare) = self.spare_order.take()
+        {
+            Arc::make_mut(&mut spare).clone_from(&self.attached_at);
+            self.attached_at = spare;
+        }
+        let order = Arc::make_mut(&mut self.attached_at);
+        let i = id.index as usize;
+        if i >= order.len() {
+            order.resize(i + 1, 0);
+        }
+        order[i] = epoch;
+    }
+    fn orient(&self, e: &mut SensorEvent) {
+        let a = e.sensor_shape;
+        let b = e.visitor_shape;
+        let rank = |id: ShapeId| {
+            (
+                self.attached_at
+                    .get(id.index as usize)
+                    .copied()
+                    .unwrap_or_default(),
+                id.index,
+            )
+        };
+        if self.ids.binary_search(&b).is_ok()
+            && self.ids.binary_search(&a).is_ok()
+            && rank(b) < rank(a)
+        {
+            ::core::mem::swap(&mut e.sensor_shape, &mut e.visitor_shape);
+            ::core::mem::swap(&mut e.sensor_body, &mut e.visitor_body);
+        }
+    }
     pub fn register(&mut self, id: ShapeId, enabled: bool) {
         match self.ids.binary_search(&id) {
             Ok(i) if !enabled => {
@@ -32,6 +79,11 @@ impl SensorTable {
         });
     }
     pub fn advance(&mut self, out: &mut StepEvents) {
+        for i in 0..self.next.len() {
+            let mut e = self.next[i];
+            self.orient(&mut e);
+            self.next[i] = e;
+        }
         self.next.sort_unstable_by_key(key);
         self.next.dedup_by_key(|e| key(e));
         let mut old = self.prev.iter().peekable();
@@ -57,6 +109,11 @@ impl SensorTable {
         ::core::mem::swap(&mut self.prev, &mut self.next);
     }
     pub fn publish_passes(&mut self, events: &mut StepEvents) {
+        for i in 0..self.passes.len() {
+            let mut e = self.passes[i].1;
+            self.orient(&mut e);
+            self.passes[i].1 = e;
+        }
         self.passes
             .sort_unstable_by_key(|(t, e)| (key(e), t.to_bits()));
         self.passes.dedup_by_key(|(_, e)| key(e));
@@ -68,6 +125,45 @@ impl SensorTable {
                 entered: false,
                 ..e
             });
+        }
+    }
+}
+impl<P: WorldPos3> State<P> {
+    pub(super) fn prepare_shape_order(&mut self) {
+        if self.config.enable_determinism_log
+            && self.sensors.rank_cache.epoch != Some(self.ids.shape.epoch())
+        {
+            let mut cache = ::core::mem::take(&mut self.sensors.rank_cache);
+            self.fill_shape_order(&mut cache);
+            self.sensors.rank_cache = cache;
+        }
+    }
+    pub(super) fn shape_order_ranks(&self) -> alloc::borrow::Cow<'_, [u32]> {
+        let cache = &self.sensors.rank_cache;
+        if cache.epoch == Some(self.ids.shape.epoch()) {
+            return alloc::borrow::Cow::Borrowed(&cache.ranks);
+        }
+        let mut scratch = RankCache::default();
+        self.fill_shape_order(&mut scratch);
+        alloc::borrow::Cow::Owned(scratch.ranks)
+    }
+    // The legacy format already implies ascending live slot order, including holes.
+    fn fill_shape_order(&self, cache: &mut RankCache) {
+        cache.epoch = Some(self.ids.shape.epoch());
+        cache.ranks.clear();
+        cache.order.clear();
+        let live = || (0..self.shapes.len()).filter(|&i| !self.by_index(i as u32).id.is_null());
+        let epoch = |i: usize| self.sensors.attached_at[i];
+        if live().map(epoch).is_sorted() {
+            return;
+        }
+        cache
+            .order
+            .extend(live().enumerate().map(|(k, i)| (epoch(i), k)));
+        cache.order.sort_unstable();
+        cache.ranks.resize(cache.order.len(), 0);
+        for (i, &(_, slot)) in cache.order.iter().enumerate() {
+            cache.ranks[slot] = i as u32 + 1;
         }
     }
 }
@@ -127,6 +223,11 @@ impl<P: WorldPos3> World3dCore<P> {
             let mask = sh.data().filter;
             let mut add = |j| {
                 if eligible(i, j) == Some(true) {
+                    // Multiple dirty chunk bounds can rediscover the same sleeper.
+                    if out.len() == out.capacity() {
+                        out.sort_unstable();
+                        out.dedup();
+                    }
                     out.push(PairKey::new(i, j))
                 }
             };
@@ -179,5 +280,65 @@ impl<P: WorldPos3> World3dCore<P> {
         out.sort_unstable();
         out.dedup();
         Ok(())
+    }
+}
+
+#[test]
+fn recycled_sensor_roles_roundtrip() {
+    let mut w = World3d::new();
+    let a = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    let b = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+    let mut d = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.).unwrap()));
+    d.is_sensor = true;
+    let tmp = w.attach_shape(a, d.clone()).unwrap();
+    let first = w.attach_shape(a, d.clone()).unwrap();
+    w.detach_shape(tmp).unwrap();
+    for _ in 0..2 {
+        let second = w.attach_shape(b, d.clone()).unwrap();
+        assert!(second.index < first.index && second.generation > first.generation);
+        w.step(1. / 60.).unwrap();
+        assert_eq!(key(&w.s.sensors.prev[0]), (first, second));
+        let stamp = w.s.sensors.attached_at[first.index as usize];
+        w.set_shape_density(first, 2.).unwrap();
+        assert_eq!(stamp, w.s.sensors.attached_at[first.index as usize]);
+        w.step(1. / 60.).unwrap();
+        let mut snap = World3dSnapshot::default();
+        w.capture_snapshot(&mut snap);
+        w.detach_shape(second).unwrap();
+        w.restore_snapshot(&snap).unwrap();
+        assert_eq!(key(&w.s.sensors.prev[0]), (first, second));
+        assert_eq!(&*w.s.shape_order_ranks(), &[2, 1]);
+        let mut bytes = Vec::new();
+        w.encode_binary_state(&mut bytes).unwrap();
+        let mut other = World3d::new();
+        other.decode_binary_state(&bytes).unwrap();
+        assert_eq!(
+            other.state_digest(DigestMode::ExactInternal),
+            w.state_digest(DigestMode::ExactInternal)
+        );
+        w = other;
+        w.detach_shape(second).unwrap();
+    }
+}
+
+#[test]
+fn static_and_single_sensor_roles() {
+    let mut w = World3d::new();
+    let mut d = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.).unwrap()));
+    d.is_sensor = true;
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let b = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        ids.push(w.attach_shape(b, d.clone()).unwrap());
+    }
+    w.step(1. / 60.).unwrap();
+    assert!(w.events().sensors.is_empty());
+    let visitor = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+    d.is_sensor = false;
+    let sh = w.attach_shape(visitor, d).unwrap();
+    w.step(1. / 60.).unwrap();
+    assert_eq!(w.s.sensors.prev.len(), 2);
+    for (id, e) in ids.into_iter().zip(&w.s.sensors.prev) {
+        assert_eq!(key(e), (id, sh));
     }
 }

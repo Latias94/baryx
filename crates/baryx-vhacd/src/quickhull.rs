@@ -125,7 +125,7 @@ impl Builder<'_> {
             score: 0.0,
         };
         for idx in candidates {
-            if mesh_cut && tri.contains(&idx) {
+            if self.used[idx] || tri.contains(&idx) {
                 continue;
             }
             let distance = face.distance(self.points[idx]);
@@ -222,12 +222,17 @@ pub(crate) fn build(points: &[DVec3], limit: usize, eps: f64, policy: HullPolicy
                 if !mesh_cut {
                     // A grazing cap can expose points absent from the visible
                     // faces' lists. Use the conflicts as a lower bound for the
-                    // exact Voxel maximum, including already-used points.
+                    // exact maximum among unconsumed Voxel points.
                     let prior = (face.score > eps).then_some((face.score, face.eye));
                     let bvh = point_bvh.get_or_insert_with(|| PointBvh::from_points(points));
-                    if let Some((score, eye)) =
-                        bvh.farthest_above_plane(face.normal, face.offset, eps, prior, &mut stack)
-                    {
+                    if let Some((score, eye)) = bvh.farthest_above_plane(
+                        face.normal,
+                        face.offset,
+                        eps,
+                        prior,
+                        &builder.used,
+                        &mut stack,
+                    ) {
                         if prior != Some((score, eye)) {
                             face.outside.push(eye);
                         }

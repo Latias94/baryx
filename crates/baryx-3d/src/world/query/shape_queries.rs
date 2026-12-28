@@ -809,7 +809,7 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         hits.any(|(face, m, l)| {
             if m != mat
                 || l != layer
-                || face.target_id == hit.target_id
+                || (face.target_id == hit.target_id && face.subshape == hit.subshape)
                 || !ContactWelder::is_face(&face)
             {
                 return false;
@@ -1030,8 +1030,8 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         }
 
         if self.dirty {
-            for i in 0..self.s.ids.shape.high_water_mark() {
-                let sh = self.s.by_index(i as u32);
+            for i in self.pending_ids() {
+                let sh = self.s.by_index(i);
                 if sh.proxy_owner != ProxyOwner::Disabled
                     && aabb_dist_sq_f64(p_dvec, self.s.bounds(sh))
                         <= f64::from(best_dist).next_up() * f64::from(best_dist).next_up()
@@ -1041,10 +1041,13 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                     test_shape(sh, self.s.sim(slot), &mut best_dist);
                 }
             }
-        } else {
+        }
+        {
             for tree in self.trees(f) {
                 visit_bvh4_closest_point(tree, p_dvec, f.collision, &mut best_dist, |leaf, lim| {
-                    let sh = self.s.by_index(leaf.leaf_id);
+                    let Some(sh) = self.committed_shape(leaf.leaf_id) else {
+                        return;
+                    };
                     if let Some(&slot) = self.s.slots.get(sh.owner.index as usize)
                         && f.accepts(sh, slot)
                     {

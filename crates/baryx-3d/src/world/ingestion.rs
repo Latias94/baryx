@@ -70,7 +70,7 @@ impl<P: WorldPos3> World3dCore<P> {
             w.broad.wakes.clear();
             let (slots, users, shapes) = (&mut w.s.slots, &mut w.s.users, &mut w.s.shapes);
             let ids = Arc::make_mut(&mut w.s.ids);
-            let cold = Arc::make_mut(&mut w.s.cold);
+            let cold = &mut w.s.cold;
             let mut fixtures = fixtures.into_iter();
             for (item, q) in items.iter().zip(rotations) {
                 let (i, g) = ids.body.try_alloc()?;
@@ -92,6 +92,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     if j >= shapes.len() {
                         shapes.push(Default::default());
                     }
+                    w.s.sensors.attach(shape, ids.shape.epoch());
                     w.s.sensors.register(shape, d.is_sensor);
                     *pooled(shapes, j, &mut w.pools.cow.shape, w.limits.is_some())? = ShapeSlot3d {
                         sqrt_friction: sqrt_f32(d.friction),
@@ -105,8 +106,8 @@ impl<P: WorldPos3> World3dCore<P> {
                     slot.shape_count += 1;
                 }
                 slot.local_index = match slot.set_index {
-                    SET_STATIC => cold.static_set.push(i, sim),
-                    SET_DISABLED => cold.disabled_set.push(i, sim),
+                    SET_STATIC => Arc::make_mut(cold).static_set.push(i, sim),
+                    SET_DISABLED => Arc::make_mut(cold).disabled_set.push(i, sim),
                     _ if item.body.start_asleep => {
                         let mut slab = w.pools.sleep.pop().unwrap_or_default();
                         let dst = Arc::get_mut(&mut slab).ok_or(BAD)?;
@@ -140,6 +141,19 @@ impl<P: WorldPos3> World3dCore<P> {
             for &id in &out[start..] {
                 w.spawn_body_batch_unchecked(id)?;
             }
+            // All sibling handles are known. Only wake pre-existing islands.
+            let mut siblings = out[start..].to_vec();
+            siblings.sort_unstable();
+            for &id in &out[start..] {
+                let slot = w.s.slot(id)?;
+                if slot.set_index == SET_STATIC {
+                    w.append_static_body(*w.s.sim(slot))?;
+                }
+            }
+            w.broad.wakes.bodies.retain(|id| {
+                siblings.binary_search(id).is_err()
+                    && (w.s.tick != 0 || w.s.slot(*id).is_ok_and(|s| w.s.sim(s).sleep > 0.))
+            });
             w.preflight_wakes()?;
             w.solver.invalidate_plan();
             w.commit_batch_wakes()?;
@@ -172,21 +186,6 @@ impl<P: WorldPos3> World3dCore<P> {
                 set => &mut self.s.sets.sleeping_set_mut(set).ok_or(BAD)?.bodies[i],
             };
             (b.center, b.inv_mass, b.inertia) = mass;
-        }
-        if slot.set_index == SET_STATIC {
-            let n = self.broad.wakes.bodies.len();
-            self.append_static_body(*self.s.sim(slot))?;
-            if self.s.tick == 0 {
-                let mut i = n;
-                while i < self.broad.wakes.bodies.len() {
-                    let other = self.broad.wakes.bodies[i];
-                    if self.s.sim(self.s.slot(other)?).sleep == 0. {
-                        self.broad.wakes.bodies.swap_remove(i);
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
         }
         if slot.set_index != SET_DISABLED {
             self.proxies(slot, true)?;

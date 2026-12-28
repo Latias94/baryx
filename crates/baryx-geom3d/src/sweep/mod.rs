@@ -251,7 +251,8 @@ pub fn cast_shape_trimesh_3d(
     max_fraction: f32,
     mode: SimdMode,
 ) -> Option<ShapeCastHit3d> {
-    let motion = Motion::new(a, ta, d, Vec3::ZERO, tb, max_fraction, 64, mode)?;
+    let mut motion = Motion::new(a, ta, d, Vec3::ZERO, tb, max_fraction, 64, mode)?;
+    motion.mesh = Some(mesh);
     let mut best = None;
     let bf = mesh.back_face_mode();
     mesh.visit_packets(motion.bounds(), mode, true, None, |f| {

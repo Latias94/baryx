@@ -157,12 +157,24 @@ impl<P: WorldPos3> World3dCore<P> {
             joints: Vec::with_capacity(capacities.joints),
         };
         self.transaction(|world| {
-            for body in &cell.bodies {
-                let id = world.create_body(body.body)?;
-                mounted.bodies.push(id);
-                for shape in &body.shapes {
-                    mounted.shapes.push(world.attach_shape(id, shape.clone())?);
+            let items: Vec<_> = cell
+                .bodies
+                .iter()
+                .map(|b| BodyBatchItem3d {
+                    body: b.body,
+                    shapes: &b.shapes,
+                    enabled: true,
+                })
+                .collect();
+            world.create_bodies_batch(&items, &mut mounted.bodies)?;
+            for &id in &mounted.bodies {
+                let start = mounted.shapes.len();
+                let mut next = world.s.sim(world.s.slot(id)?).head;
+                while let Some(shape) = next {
+                    mounted.shapes.push(shape);
+                    next = world.s.shape(shape)?.next;
                 }
+                mounted.shapes[start..].reverse();
             }
             for record in &cell.joints {
                 let mut joint = record.joint;

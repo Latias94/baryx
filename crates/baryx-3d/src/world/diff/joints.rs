@@ -30,6 +30,37 @@ pub(super) fn diff_link_3d<P: WorldPos3>(
     b: &Link,
 ) -> Option<WorldStateDiff3d<P>> {
     let (da, db) = (&a.desc, &b.desc);
+    for (field, x, y) in [
+        (
+            "break_impulse",
+            opt_f32_bits(da.break_impulse),
+            opt_f32_bits(db.break_impulse),
+        ),
+        (
+            "limit_spring.hertz",
+            opt_f32_bits(da.limit_spring.map(|s| s.hertz)),
+            opt_f32_bits(db.limit_spring.map(|s| s.hertz)),
+        ),
+        (
+            "limit_spring.damping_ratio",
+            opt_f32_bits(da.limit_spring.map(|s| s.damping_ratio)),
+            opt_f32_bits(db.limit_spring.map(|s| s.damping_ratio)),
+        ),
+        (
+            "extra_substeps",
+            da.extra_substeps.into(),
+            db.extra_substeps.into(),
+        ),
+        (
+            "extra_solver_iterations",
+            da.extra_solver_iterations.into(),
+            db.extra_solver_iterations.into(),
+        ),
+    ] {
+        if let Some(d) = check_joint(id, field, x, y) {
+            return Some(d);
+        }
+    }
     if let Some(d) = check_joint(id, "body_a", da.body_a.raw(), db.body_a.raw())
         .or_else(|| check_joint(id, "body_b", da.body_b.raw(), db.body_b.raw()))
         .or_else(|| {

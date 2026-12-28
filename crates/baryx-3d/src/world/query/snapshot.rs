@@ -11,6 +11,7 @@ pub struct ReadOnlyQuerySnapshot3d<P: WorldPos3 = Vec3> {
     /// Publication point of that epoch.
     pub kind: QueryEpoch3d,
     dirty: bool,
+    pending: Arc<Vec<u32>>,
     config: SolverConfig,
     awake: Arc<Bvh4Tree3d>,
     sleeping: Arc<Bvh4Tree3d>,
@@ -31,6 +32,8 @@ pub(in crate::world) struct QueryContext3d<'a, P> {
     pub(in crate::world) s: QueryState<'a, P>,
     pub(super) dirty: bool,
     layers: [&'a Bvh4Tree3d; 3],
+    pending: &'a [u32],
+    live: Option<(&'a SpatialLayers3d, &'a [Option<DynamicProxyId>])>,
     #[cfg(feature = "articulation")]
     pub(in crate::world) links: trees::LinkView<'a, P>,
 }
@@ -75,6 +78,8 @@ impl<P: WorldPos3> QueryState<'_, P> {
         }
     }
     pub(super) fn bounds(&self, sh: &ShapeSlot3d) -> Aabb3 {
+        #[cfg(test)]
+        BOUNDS_READS.set(BOUNDS_READS.get() + 1);
         proxy_bounds(
             self.sim(
                 *self
@@ -88,6 +93,37 @@ impl<P: WorldPos3> QueryState<'_, P> {
     }
 }
 impl<P: WorldPos3> QueryContext3d<'_, P> {
+    pub(super) fn pending_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.pending
+            .iter()
+            .copied()
+            .chain(self.live.into_iter().flat_map(|(l, _)| {
+                l.awake
+                    .pending_leaf_ids()
+                    .chain(l.sleeping.pending_leaf_ids())
+                    .chain(l.static_tree.pending_leaf_ids())
+            }))
+    }
+    pub(super) fn committed_shape(&self, i: u32) -> Option<&ShapeSlot3d> {
+        let sh = self.s.shapes.get(i as usize)?;
+        if self.dirty {
+            if sh.proxy_owner == ProxyOwner::Disabled {
+                return None;
+            }
+            if let Some((layers, proxies)) = self.live {
+                if layers
+                    .tree(sh.proxy_owner)
+                    .proxy((*proxies.get(i as usize)?)?)?
+                    .moved
+                {
+                    return None;
+                }
+            } else if self.pending.binary_search(&i).is_ok() {
+                return None;
+            }
+        }
+        Some(sh)
+    }
     pub(super) fn trees(&self, f: QueryFilter3d) -> impl Iterator<Item = &Bvh4Tree3d> {
         self.layers
             .into_iter()
@@ -114,6 +150,8 @@ impl<P: WorldPos3> World3dCore<P> {
         let s = &self.s;
         QueryContext3d {
             dirty: self.dirty,
+            pending: &[],
+            live: self.dirty.then_some((&self.layers, &self.proxies_by_shape)),
             layers: [
                 self.layers.awake.committed(),
                 self.layers.sleeping.committed(),
@@ -137,6 +175,13 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn shape_owner(&self, id: ShapeId) -> Option<BodyId> {
         self.query_context().shape_owner(id)
     }
+    fn capture_pending(&self, out: &mut Vec<u32>) {
+        out.clear();
+        if self.dirty {
+            out.extend(self.query_context().pending_ids());
+            out.sort_unstable();
+        }
+    }
     /// Share the published trees and cold pages, copying only awake simulations and link poses.
     pub fn capture_query_snapshot(&self) -> ReadOnlyQuerySnapshot3d<P> {
         let mut awake_sims: Arc<Vec<BodySim3d<P>>> = Arc::default();
@@ -146,7 +191,10 @@ impl<P: WorldPos3> World3dCore<P> {
         Arc::make_mut(&mut awake_sims).clone_from(&s.sets.awake_set.sims);
         #[cfg(feature = "articulation")]
         Arc::make_mut(&mut links).capture(&s.trees);
+        let mut pending = Vec::new();
+        self.capture_pending(&mut pending);
         ReadOnlyQuerySnapshot3d {
+            pending: Arc::new(pending),
             epoch: self.epoch,
             kind: self.epoch_kind,
             dirty: self.dirty,
@@ -175,6 +223,7 @@ impl<P: WorldPos3> World3dCore<P> {
         out.epoch = self.epoch;
         out.kind = self.epoch_kind;
         out.dirty = self.dirty;
+        self.capture_pending(Arc::make_mut(&mut out.pending));
         out.config = s.config;
         out.awake = self.layers.awake.snapshot();
         out.sleeping = self.layers.sleeping.snapshot();
@@ -196,6 +245,8 @@ impl<P: WorldPos3> ReadOnlyQuerySnapshot3d<P> {
     pub(super) fn query_context(&self) -> QueryContext3d<'_, P> {
         QueryContext3d {
             dirty: self.dirty,
+            pending: &self.pending,
+            live: None,
             layers: [&self.awake, &self.sleeping, &self.static_tree],
             s: QueryState {
                 config: self.config,
@@ -277,4 +328,40 @@ impl<P: WorldPos3> World3dCore<P> {
             });
         }
     }
+}
+
+#[cfg(test)]
+extern crate std;
+#[cfg(test)]
+std::thread_local! {static BOUNDS_READS: ::core::cell::Cell<usize>=const{::core::cell::Cell::new(0)};}
+#[test]
+fn dirty_query_only_visits_changed_proxies() {
+    let mut w = World3d::new();
+    let mut last = BodyId::NULL;
+    for i in 1..=256 {
+        last = w
+            .create_body(BodyDesc3d::static_at(Vec3::X * (i as f32 * 4.)))
+            .unwrap();
+        w.attach_shape(
+            last,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+    }
+    w.sync_queries().unwrap();
+    w.sync_body_transform(last, Vec3::ZERO, Quat::IDENTITY, false)
+        .unwrap();
+    let snapshot = w.capture_query_snapshot();
+    let mut out = Vec::new();
+    BOUNDS_READS.set(0);
+    for q in [w.query_context(), snapshot.query_context()] {
+        q.query_aabb(
+            Aabb3::new(-Vec3::ONE, Vec3::ONE),
+            QueryFilter3d::ALL,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 1);
+    }
+    assert!(BOUNDS_READS.get() <= 2, "{}", BOUNDS_READS.get());
 }

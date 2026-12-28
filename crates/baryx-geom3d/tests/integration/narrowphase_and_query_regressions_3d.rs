@@ -1101,3 +1101,33 @@ fn inflated_box_vs_sphere_preserves_query_margin() {
         }
     }
 }
+
+#[test]
+fn large_hull_straddling_one_sided_edge() {
+    let hull = large_prism(48, 1., 0.5);
+    let mesh = Shape3d::TriMesh(Arc::new(
+        TriMesh3d::try_new(
+            vec![
+                Vec3::new(0., 0., -2.),
+                Vec3::new(0., 0., 2.),
+                Vec3::new(2., 0., 0.),
+            ],
+            vec![[0, 1, 2]],
+        )
+        .unwrap()
+        .with_back_face_mode(BackFaceMode::IgnoreBackFaces),
+    ));
+    let mut out = Vec::new();
+    for x in [-0.2, -0.4, -0.6] {
+        collide_surface_3d(
+            &hull,
+            at(Vec3::new(x, -0.25, 0.)),
+            &mesh,
+            Transform3::IDENTITY,
+            0.01,
+            SimdMode::Scalar4,
+            &mut out,
+        );
+        assert!(out.iter().any(|m| m.normal.y < -0.99), "{x}: {out:?}");
+    }
+}

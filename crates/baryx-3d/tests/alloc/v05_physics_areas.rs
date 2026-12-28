@@ -415,3 +415,49 @@ fn buoyancy_rejects_nonfinite_external_center_and_invalid_fraction() {
         );
     }
 }
+
+#[test]
+fn two_ms2_wind_wakes_sleeper() {
+    #[cfg(feature = "std")]
+    crate::measure();
+    let mut w = World3d::new();
+    let id = body(&mut w, BodyDesc3d::dynamic_at(Vec3::ZERO), 1.);
+    w.set_body_sleeping(id, true).unwrap();
+    let mut areas = PhysicsAreaSystem3d::new();
+    areas
+        .add_area(PhysicsAreaDesc3d {
+            wind: Some(AreaWind3d {
+                velocity: Vec3::X * 2.,
+                air_density: 1.,
+                drag_coefficient: 1.,
+                gust_amplitude: Vec3::ZERO,
+            }),
+            ..box_area(Vec3::ZERO, Vec3::splat(2.))
+        })
+        .unwrap();
+    areas.apply(&mut w, DT).unwrap();
+    assert_eq!(w.is_body_awake(id), Some(true));
+}
+
+#[test]
+fn downward_area_allows_supported_sleep() {
+    #[cfg(feature = "std")]
+    crate::measure();
+    let mut w = World3d::new();
+    body(&mut w, BodyDesc3d::static_at(-Vec3::Y), 1.);
+    let id = body(&mut w, BodyDesc3d::dynamic_at(Vec3::ZERO), 10.);
+    let mut areas = PhysicsAreaSystem3d::new();
+    areas
+        .add_area(PhysicsAreaDesc3d {
+            gravity: AreaGravityMode3d::Additive(-Vec3::Y * 2.),
+            ..box_area(Vec3::ZERO, Vec3::splat(2.))
+        })
+        .unwrap();
+    for tick in 0..360 {
+        areas.apply(&mut w, DT).unwrap();
+        w.step(DT).unwrap();
+        if tick >= 220 {
+            assert_eq!(w.is_body_awake(id), Some(false));
+        }
+    }
+}

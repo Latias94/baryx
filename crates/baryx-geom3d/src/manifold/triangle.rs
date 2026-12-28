@@ -413,6 +413,7 @@ pub(crate) fn triangle_patch_with_options(
     back_face_mode: BackFaceMode,
     movement_dir: Option<Vec3>,
     extra: f32,
+    mesh: Option<&TriMesh3d>,
 ) -> Manifold3d {
     // CCD already rebases on A. With an unrotated target, all box axes
     // and triangle vertices are in the same frame used by the mesh SAT.
@@ -433,7 +434,7 @@ pub(crate) fn triangle_patch_with_options(
             movement_dir,
             extra,
             Some(&prepared),
-            None,
+            mesh,
         );
         // Retain the general SAT for numerically marginal cast witnesses.
         if patch.point_count != 0 {
@@ -451,7 +452,7 @@ pub(crate) fn triangle_patch_with_options(
         movement_dir,
         extra,
         None,
-        None,
+        mesh,
     )
 }
 /// Stack-only polygon support produced by clipping a huge/needle triangle in `f64`
@@ -670,7 +671,8 @@ pub(super) fn prepared_triangle_patch(
         } else if matches!(
             a.baked(),
             Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_) | Shape3d::TaperedCapsule(_)
-        ) {
+        ) || (poly.is_none() && matches!(a.baked(), Shape3d::ConvexHull(_)))
+        {
             // Clamp in the triangle frame. Trace back from the lower support
             // plane to get the actual curved surface at this footprint, not
             // the depth of a distant overhanging tip. For a tilted body the
@@ -729,6 +731,7 @@ pub(super) fn prepared_triangle_patch(
         if action == EdgeFilterResult::SnapToFace
             && let Some(mv) = movement_dir
             && mv != Vec3::ZERO
+            && (mv - n * mv.dot(n)).dot(m.normal) < 0.
             && mv.dot(m.normal) < mv.dot(n)
         {
             action = EdgeFilterResult::Keep;

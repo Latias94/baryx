@@ -352,11 +352,11 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
         }
 
         if self.dirty {
-            for i in 0..self.s.ids.shape.high_water_mark() {
+            for i in self.pending_ids() {
                 if stopped {
                     return Ok(());
                 }
-                let sh = self.s.by_index(i as u32);
+                let sh = self.s.by_index(i);
                 if sh.proxy_owner != ProxyOwner::Disabled
                     && slab_interval(o, dir, limit_f64, DVec3::ZERO, self.s.bounds(sh)).is_some()
                     && let Ok(slot) = self.s.slot(sh.owner)
@@ -372,7 +372,8 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                     );
                 }
             }
-        } else {
+        }
+        {
             for tree in self.trees(f) {
                 if stopped {
                     return Ok(());
@@ -386,7 +387,9 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                     &mut limit_f64,
                     &mut stopped,
                     |leaf, _entry_t, limit, stop| {
-                        let sh = self.s.by_index(leaf.leaf_id);
+                        let Some(sh) = self.committed_shape(leaf.leaf_id) else {
+                            return;
+                        };
                         let Some(&slot) = self.s.slots.get(sh.owner.index as usize) else {
                             return;
                         };

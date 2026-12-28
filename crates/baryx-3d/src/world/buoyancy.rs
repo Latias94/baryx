@@ -367,6 +367,17 @@ impl<P: WorldPos3> World3dCore<P> {
         result.linear_drag_impulse = j;
         result.angular_drag_impulse = t;
         let linear = result.buoyancy_impulse + j;
+        if self.is_articulation_sleeping(id.0) == Some(true)
+            && !areas::wakes_load(
+                self.s.config,
+                self.gravity() * body.gravity_scale,
+                product(linear, rigid.inv_mass) * (1. / dt),
+                rigid.inv_i.mul_vec3(arm.cross(linear) + t) * (1. / dt),
+                dt,
+            )
+        {
+            return Ok(result);
+        }
         if linear != Vec3::ZERO || t != Vec3::ZERO {
             self.apply_articulation_link_impulse(id, result.center_of_buoyancy, linear, t)?;
             result.applied = true;
@@ -568,6 +579,14 @@ impl<P: WorldPos3> World3dCore<P> {
             || force != Vec3::ZERO;
         if result.applied {
             if slot.set_index >= FIRST_SLEEPING_SET {
+                let dv = product(total_force - b.force, rigid.inv_mass)
+                    + (rigid.state.lin_vel - original.state.lin_vel) * (1. / dt);
+                let dw = rigid.inv_i.mul_vec3(total_torque - b.torque)
+                    + (rigid.state.ang_vel - original.state.ang_vel) * (1. / dt);
+                if !areas::wakes_load(self.s.config, self.gravity() * b.gravity_scale, dv, dw, dt) {
+                    result.applied = false;
+                    return Ok(result);
+                }
                 self.wake_body(body)?;
             }
             let slot = self.s.slot(body)?;

@@ -349,13 +349,18 @@ pub(super) struct Tracks {
     pub kinematic: bool,
 }
 impl<P> Scratch<P> {
-    pub(super) fn prevents_sleep(&self, i: usize, velocity: Vec3) -> bool {
+    pub(super) fn prevents_sleep(&self, i: usize, velocity: Vec3, angular: Vec3) -> bool {
         // An articulated contact can wake a body after the rigid solve. It
         // has no substep sample yet and must stay awake for its first solve.
         let Some(b) = self.budget.get(i) else {
             return true;
         };
-        self.read[i + 1].lin_vel == velocity && mask(b.linear, b.bits) != Vec3::ZERO
+        let free = self.read[i + 1];
+        let unopposed = |drive: Vec3, delta: Vec3| {
+            drive.length_squared() > 1.0e-12 && delta.length_squared() <= 1.0e-12
+        };
+        unopposed(mask(b.linear, b.bits), free.lin_vel - velocity)
+            || unopposed(b.angular, free.ang_vel - angular)
     }
     pub(super) fn invalidate_colors(&mut self) {
         self.colors.invalidate();
@@ -388,4 +393,15 @@ impl<P> Scratch<P> {
             &[]
         }
     }
+}
+
+#[test]
+fn torque_prevents_sleep() {
+    let mut s = Scratch::<Vec3>::default();
+    s.budget.push(Budget {
+        angular: Vec3::Y,
+        ..Default::default()
+    });
+    s.read.resize(2, Default::default());
+    assert!(s.prevents_sleep(0, Vec3::ZERO, Vec3::ZERO));
 }

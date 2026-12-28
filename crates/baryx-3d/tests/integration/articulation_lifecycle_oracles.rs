@@ -838,3 +838,59 @@ fn p2_6_bullet_intercepts_transverse_moving_link_end_to_end() {
     let bv = w.body_velocity(bullet).unwrap().0;
     assert!(bv.x < 110., "bullet velocity was not deflected: {bv:?}");
 }
+
+#[test]
+fn calm_link_loads_preserve_sleep() {
+    let mut w = World3d::new();
+    let tree = floating(-Vec3::Y, Vec3::ZERO, Vec3::ZERO);
+    let (id, l) = attach(&mut w, tree.clone(), 0);
+    w.restore_articulation_state(id, &tree, true, 1.).unwrap();
+    let water = BuoyancySurface3d::try_new(Vec3::ZERO, Vec3::Y, 0.001).unwrap();
+    w.apply_articulation_buoyancy(l, &water, H).unwrap();
+    assert_eq!(w.is_articulation_sleeping(id), Some(true));
+    let mut areas = PhysicsAreaSystem3d::new();
+    areas
+        .add_area(PhysicsAreaDesc3d {
+            shape: PhysicsAreaShape3d::Sphere { radius: 4. },
+            gravity: AreaGravityMode3d::Additive(Vec3::X * 0.001),
+            ..Default::default()
+        })
+        .unwrap();
+    areas.apply(&mut w, H).unwrap();
+    assert_eq!(w.is_articulation_sleeping(id), Some(true));
+}
+
+#[test]
+fn explosion_link_error_is_atomic() {
+    let mut w = world();
+    let b = w.create_body(BodyDesc3d::dynamic_at(-Vec3::X)).unwrap();
+    w.attach_shape(b, ball(0.125)).unwrap();
+    let tree = ArticulationTree::new(Base::Floating(body(0.01)), at(Vec3::X)).unwrap();
+    attach(&mut w, tree, 0);
+    let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+    assert!(
+        w.explode(ExplosionDesc3d::new(Vec3::ZERO, 4., 0., 1.0e37))
+            .is_err()
+    );
+    assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+}
+
+#[test]
+fn static_trigger_preserves_sleeping_link() {
+    for detach in [true, false] {
+        let mut w = World3d::new();
+        let a = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        let mut trigger = ball(2.);
+        trigger.is_sensor = true;
+        let sh = w.attach_shape(a, trigger).unwrap();
+        let t = floating(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
+        let (id, _) = attach(&mut w, t.clone(), 0);
+        w.restore_articulation_state(id, &t, true, 1.).unwrap();
+        if detach {
+            w.detach_shape(sh).unwrap();
+        } else {
+            w.set_shape_filter(sh, CollisionFilter::new(2, 0)).unwrap();
+        }
+        assert_eq!(w.is_articulation_sleeping(id), Some(true));
+    }
+}

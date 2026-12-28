@@ -281,9 +281,10 @@ pub struct PreparedHaloPatch3d {
     active: Arc<TriMesh3d>,
     neighbors: Vec<(DVec3, Arc<TriMesh3d>)>,
 }
-fn face_key(t: [DVec3; 3]) -> [[u64; 3]; 3] {
+fn face_key(t: [DVec3; 3]) -> [[i128; 3]; 3] {
     // Cyclic rotations preserve winding. Reversed faces cannot weld.
-    let [a, b, c] = t.map(|p| [p.x, p.y, p.z].map(|v| if v == 0. { 0 } else { v.to_bits() }));
+    let [a, b, c] = t
+        .map(|p| [p.x, p.y, p.z].map(|v| (v * 100_000. + if v < 0. { -0.5 } else { 0.5 }) as i128));
     [a, b, c].min([b, c, a]).min([c, a, b])
 }
 fn halo_area(mesh: &TriMesh3d, origin: DVec3) -> Aabb3 {
@@ -319,7 +320,8 @@ pub fn prepare_static_chunk_halo(
         let local = ghost
             .iter()
             .fold(Aabb3::EMPTY, |b, &v| b.union(Aabb3::new(v, v)));
-        let border = Aabb3::from_f64_offset(local, origin);
+        let pad = Vec3::splat(1.0e-5);
+        let border = Aabb3::from_f64_offset(Aabb3::new(local.min - pad, local.max + pad), origin);
         for (k, &other) in neighbors.iter().enumerate() {
             let Shape3d::TriMesh(m) = &other.shape else {
                 continue;
@@ -466,4 +468,14 @@ impl Operation {
         }
         Ok(())
     }
+}
+
+#[test]
+fn non_dyadic_halo_keys() {
+    let a = DVec3::X * (10. + f64::from(0.3_f32));
+    let b = DVec3::X * f64::from(10.3_f32);
+    assert_eq!(
+        face_key([a, a + DVec3::Y, a + DVec3::Z]),
+        face_key([b, b + DVec3::Y, b + DVec3::Z])
+    );
 }

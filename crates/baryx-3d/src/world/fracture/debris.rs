@@ -162,7 +162,7 @@ impl DebrisPool3d {
     ) -> Res<(DebrisHandle3d, Option<DebrisEvent3d>)> {
         let mut free = self.free.len();
         let mut sequence = self.sequence;
-        let result = world.shape_transaction(|w| {
+        let result = world.debris_transaction(|w| {
             let result = Self::activate(
                 &mut self.slots,
                 &self.free[..free],
@@ -203,7 +203,7 @@ impl DebrisPool3d {
         self.staged.clone_from(&self.slots);
         let mut free = self.free.len();
         let mut sequence = self.sequence;
-        let result = world.shape_transaction(|w| {
+        let result = world.debris_transaction(|w| {
             for item in items.iter().cloned() {
                 let (handle, event) =
                     Self::activate(&mut self.staged, &self.free[..free], &mut sequence, w, item)?;
@@ -360,7 +360,7 @@ impl DebrisPool3d {
         // Parking mutates the disabled set. Use its pooled transaction checkpoint
         // to avoid cloning the cold directory on each pool turnover.
         if parking {
-            world.shape_transaction(apply)?;
+            world.debris_transaction(apply)?;
         } else if changed {
             world.transaction(apply)?;
         }
@@ -429,6 +429,8 @@ impl<P: WorldPos3> World3dCore<P> {
         self.clear_mass_override(id);
         let body = self.s.slot(id)?;
         let mass = self.proposed_mass(body, BodyType::Dynamic, None, None)?;
+        self.s.sets.awake_set.states[body.local_index as usize].lin_vel =
+            self.shifted_velocity(body, mass.0);
         let b = self.s.sim_mut(body);
         (b.center, b.inv_mass, b.inertia) = mass;
         *pooled(

@@ -67,7 +67,10 @@ impl<P: WorldPos3> State<P> {
     }
     fn copy_active_to(&self, d: &mut Self) {
         d.pending_moves.clone_from(&self.pending_moves);
+        d.sensors.rank_cache.epoch = None;
+        d.sensors.attached_at.clone_from(&self.sensors.attached_at);
         d.sensors.ids.clone_from(&self.sensors.ids);
+        d.sensors.decoded_output_tick = self.sensors.decoded_output_tick;
         d.sensors.prev.clone_from(&self.sensors.prev);
         d.ignored.clone_from(&self.ignored);
         d.tick = self.tick;
@@ -180,13 +183,18 @@ impl<P: WorldPos3> World3dCore<P> {
         reserve(&mut a.body_indices, bodies)?;
         reserve(&mut self.proxies_by_shape, shapes)?;
         let b = &mut self.broad;
-        reserve(&mut b.found, pairs)?;
+        self.layers.awake.reserve(shapes)?;
+        self.layers.sleeping.reserve(shapes)?;
+        self.layers.static_tree.reserve(shapes)?;
+        b.reserve_finalize(bodies)?;
+        // A self-query can visit each pair from both endpoints.
+        reserve(&mut b.found, pairs.saturating_mul(2))?;
         if shapes >= 128 {
             for chunk in &mut b.query_chunks {
                 reserve(chunk, pairs.div_ceil(16))?;
             }
         }
-        reserve(&mut b.parked_sensors, pairs)?;
+        reserve(&mut b.parked_sensors, pairs.saturating_mul(3))?;
         reserve(&mut b.keys, pairs)?;
         reserve(&mut b.candidates, pairs)?;
         reserve(&mut b.moved, shapes)?;
@@ -206,6 +214,8 @@ impl<P: WorldPos3> World3dCore<P> {
         self.s.contacts.reserve(pairs)?;
         self.s.pending.try_reserve(pairs)?;
         reserve(&mut self.events.contacts, pairs)?;
+        reserve(&mut self.s.sensors.rank_cache.order, shapes)?;
+        reserve(&mut self.s.sensors.rank_cache.ranks, shapes)?;
         reserve(&mut self.s.sensors.ids, shapes)?;
         reserve(&mut self.s.sensors.prev, pairs)?;
         reserve(&mut self.s.sensors.next, pairs)?;
@@ -488,6 +498,9 @@ impl<P: WorldPos3> World3dCore<P> {
         if Arc::strong_count(&self.s.ids) == 1 {
             stash_spare_ids(&mut self.spare_ids, self.s.ids.clone());
         }
+        if Arc::strong_count(&self.s.sensors.attached_at) == 1 {
+            self.s.sensors.spare_order = Some(self.s.sensors.attached_at.clone());
+        }
         snap.s.copy_to(&mut self.s, &mut self.pools);
         self.s.custom.adopt_handles();
         self.awake_sleep_eligible_count = None;
@@ -623,6 +636,9 @@ impl<P: WorldPos3> World3dCore<P> {
         h.push_u64(s.tick);
         h.push_u32(exact as u32);
         if exact {
+            for &rank in s.shape_order_ranks().iter() {
+                h.push_u32(rank);
+            }
             if !s.materials.is_empty() {
                 h.push_u32(u32::from_le_bytes(*b"MATL"));
                 h.push_u64(s.materials.len() as u64);
@@ -901,6 +917,9 @@ pub type World3dF64CoreCheckpoint = CoreCheckpoint3d<DVec3>;
 
 impl<P: WorldPos3> State<P> {
     fn release_cold_roots(&mut self, empty: &Self) {
+        self.sensors
+            .attached_at
+            .clone_from(&empty.sensors.attached_at);
         self.ignored.clone_from(&empty.ignored);
         self.chunks.clone_from(&empty.chunks);
         self.paths.clone_from(&empty.paths);
@@ -949,7 +968,7 @@ impl<P: WorldPos3> CoreCheckpoint3d<P> {
 impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn transaction(&mut self, run: impl FnOnce(&mut Self) -> Res) -> Res {
         let mut j = self.journal.take().unwrap_or_default();
-        let result = self.run_transaction(&mut j, run, false);
+        let result = self.run_transaction(&mut j, run, false, false);
         self.journal = Some(j);
         result
     }
@@ -964,7 +983,7 @@ impl<P: WorldPos3> World3dCore<P> {
         scratch: &mut CoreCheckpoint3d<P>,
         f: impl FnOnce(&mut Self) -> Res<T>,
     ) -> Res<T> {
-        let result = self.run_transaction(scratch, f, true);
+        let result = self.run_transaction(scratch, f, true, false);
         // A host can repeatedly republish a moved pair without ever stepping.
         // Retire duplicate keys here instead of accumulating them until detection.
         if self.broad.keys.len() > self.broad.table.len() {
@@ -1010,23 +1029,31 @@ impl<P: WorldPos3> World3dCore<P> {
         );
     }
 
+    // Debris can move slots between awake and disabled but cannot edit statics.
+    // Keep the static vectors in place and journal only the disabled set.
+    pub(super) fn debris_transaction<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Res<T>,
+    ) -> Res<T> {
+        let mut j = self.journal.take().unwrap_or_default();
+        let result = self.run_transaction(&mut j, run, true, true);
+        self.journal = Some(j);
+        result
+    }
     fn run_transaction<T>(
         &mut self,
         j: &mut CoreCheckpoint3d<P>,
         run: impl FnOnce(&mut Self) -> Res<T>,
         preserve_reads: bool,
+        debris: bool,
     ) -> Res<T> {
+        let disabled_only = debris && Arc::strong_count(&self.s.cold) == 1;
         let snap = &mut j.before;
         self.s.copy_to(&mut snap.s, &mut self.pools);
-        if preserve_reads {
+        if disabled_only {
             let mut spare = j.spare_cold.take().unwrap_or_default();
-            if let Some(cold) = Arc::get_mut(&mut spare) {
-                cold.static_set
-                    .sims
-                    .clone_from(&self.s.cold.static_set.sims);
-                cold.static_set
-                    .body_indices
-                    .clone_from(&self.s.cold.static_set.body_indices);
+            {
+                let cold = Arc::make_mut(&mut spare);
                 cold.disabled_set
                     .sims
                     .clone_from(&self.s.cold.disabled_set.sims);
@@ -1065,6 +1092,12 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut restored = false;
         let mut reclaimed_cold = None;
         if result.is_err() {
+            if disabled_only {
+                ::core::mem::swap(
+                    &mut Arc::make_mut(&mut self.s.cold).static_set,
+                    &mut Arc::make_mut(&mut snap.s.cold).static_set,
+                );
+            }
             if preserve_reads
                 && !Arc::ptr_eq(&self.s.cold, &snap.s.cold)
                 && !Arc::ptr_eq(&self.s.cold, &j.empty.cold)
@@ -1110,6 +1143,43 @@ impl<P: WorldPos3> World3dCore<P> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn static_checkpoint_is_shared_and_atomic() {
+        let mut w = World3d::new();
+        for _ in 0..2048 {
+            w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        }
+        let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+        let mut scratch = World3dCoreCheckpoint::default();
+        let mut shared = false;
+        let result = w.try_core_transaction(&mut scratch, |w| {
+            shared = Arc::strong_count(&w.s.cold) > 1;
+            w.create_body(BodyDesc3d::static_at(Vec3::Y))?;
+            Err::<(), _>(BAD)
+        });
+        assert_eq!(result, Err(BAD));
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+        assert!(shared);
+    }
+    #[test]
+    fn moved_static_drops_pair() {
+        let mut w = World3d::new();
+        let a = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        let b = w.create_body(BodyDesc3d::dynamic_at(Vec3::Y)).unwrap();
+        for id in [a, b] {
+            w.attach_shape(
+                id,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+        }
+        w.sync_queries().unwrap();
+        assert_eq!(w.broad.table.len(), 1);
+        w.sync_body_transform(a, Vec3::X * 100., Quat::IDENTITY, false)
+            .unwrap();
+        w.sync_queries().unwrap();
+        assert_eq!(w.broad.table.len(), 0);
+    }
     #[test]
     fn failed_core_restore_does_not_republish_the_old_epoch() {
         let mut w = World3d::new();
