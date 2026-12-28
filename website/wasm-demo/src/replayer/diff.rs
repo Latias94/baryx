@@ -204,7 +204,10 @@ enum FieldValueKind {
     Int,
 }
 
-fn classify_diff_field(field: &str) -> FieldValueKind {
+fn classify_diff_field(field: &str, is_2d: bool) -> FieldValueKind {
+    if is_2d && field == "sleep_drift.com" {
+        return FieldValueKind::U64;
+    }
     match field {
         "origin.x"
         | "origin.y"
@@ -337,13 +340,14 @@ fn classify_diff_field(field: &str) -> FieldValueKind {
 
 fn format_typed_bits(
     field: &str,
+    is_2d: bool,
     a_bits: u64,
     b_bits: u64,
     a_bits_s: &mut String,
     b_bits_s: &mut String,
     ulp_s: &mut String,
 ) {
-    match classify_diff_field(field) {
+    match classify_diff_field(field, is_2d) {
         FieldValueKind::F64 => {
             let _ = write!(a_bits_s, "0x{a_bits:016x}");
             let _ = write!(b_bits_s, "0x{b_bits:016x}");
@@ -409,7 +413,7 @@ pub(super) fn format_diff_3d(
             *kind = "GlobalField";
             target.push_str("World");
             field.push_str(f);
-            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+            format_typed_bits(f, false, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
         }
         WorldStateDiff3d::BodyPosition {
             id,
@@ -422,7 +426,7 @@ pub(super) fn format_diff_3d(
             *kind = "BodyPosition";
             let _ = write!(target, "Body({}:{})", id.index, id.generation);
             field.push_str(f);
-            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+            format_typed_bits(f, false, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
         }
         WorldStateDiff3d::BodyField {
             id,
@@ -434,7 +438,7 @@ pub(super) fn format_diff_3d(
             *kind = "BodyField";
             let _ = write!(target, "Body({}:{})", id.index, id.generation);
             field.push_str(f);
-            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+            format_typed_bits(f, false, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
         }
         WorldStateDiff3d::ShapeField {
             id,
@@ -445,7 +449,7 @@ pub(super) fn format_diff_3d(
             *kind = "ShapeField";
             let _ = write!(target, "Shape({}:{})", id.index, id.generation);
             field.push_str(f);
-            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+            format_typed_bits(f, false, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
         }
         WorldStateDiff3d::JointField {
             id,
@@ -456,7 +460,7 @@ pub(super) fn format_diff_3d(
             *kind = "JointField";
             let _ = write!(target, "Joint({}:{})", id.index, id.generation);
             field.push_str(f);
-            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+            format_typed_bits(f, false, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
         }
         WorldStateDiff3d::ContactField {
             shapes,
@@ -471,7 +475,7 @@ pub(super) fn format_diff_3d(
                 shapes[0].index, shapes[0].generation, shapes[1].index, shapes[1].generation
             );
             field.push_str(f);
-            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+            format_typed_bits(f, false, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
         }
         WorldStateDiff3d::BodyCount { a, b } => {
             *kind = "BodyCount";
@@ -514,7 +518,7 @@ pub(super) fn format_diff_2d(
             *kind = "GlobalField";
             target.push_str("World");
             field.push_str(f);
-            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+            format_typed_bits(f, true, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
         }
         WorldStateDiff2d::BodyField {
             id,
@@ -526,7 +530,7 @@ pub(super) fn format_diff_2d(
             *kind = "BodyField";
             let _ = write!(target, "Body({}:{})", id.index, id.generation);
             field.push_str(f);
-            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+            format_typed_bits(f, true, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
         }
         WorldStateDiff2d::ShapeField {
             id,
@@ -537,7 +541,7 @@ pub(super) fn format_diff_2d(
             *kind = "ShapeField";
             let _ = write!(target, "Shape({}:{})", id.index, id.generation);
             field.push_str(f);
-            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+            format_typed_bits(f, true, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
         }
         WorldStateDiff2d::JointField {
             id,
@@ -548,7 +552,7 @@ pub(super) fn format_diff_2d(
             *kind = "JointField";
             let _ = write!(target, "Joint({}:{})", id.index, id.generation);
             field.push_str(f);
-            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+            format_typed_bits(f, true, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
         }
         WorldStateDiff2d::ContactField {
             shapes,
@@ -563,7 +567,7 @@ pub(super) fn format_diff_2d(
                 shapes[0].index, shapes[0].generation, shapes[1].index, shapes[1].generation
             );
             field.push_str(f);
-            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+            format_typed_bits(f, true, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
         }
         WorldStateDiff2d::BodyCount { a, b } => {
             *kind = "BodyCount";
@@ -607,12 +611,30 @@ pub(super) fn escape_json(s: &str) -> String {
 mod tests {
     use super::*;
 
-    fn fmt(field: &str, a: u64, b: u64) -> (String, String, String) {
+    fn fmt_dim(field: &str, is_2d: bool, a: u64, b: u64) -> (String, String, String) {
         let mut a_s = String::new();
         let mut b_s = String::new();
         let mut ulp_s = String::new();
-        format_typed_bits(field, a, b, &mut a_s, &mut b_s, &mut ulp_s);
+        format_typed_bits(field, is_2d, a, b, &mut a_s, &mut b_s, &mut ulp_s);
         (a_s, b_s, ulp_s)
+    }
+
+    fn fmt(field: &str, a: u64, b: u64) -> (String, String, String) {
+        fmt_dim(field, false, a, b)
+    }
+
+    #[test]
+    fn sleep_drift_com_distinguishes_2d_packed_u64_from_3d_scalar_f32() {
+        let a = 1.0_f32.to_bits() as u64;
+        let b = (1.0_f32.to_bits() + 2) as u64;
+        let (a2, b2, ulp2) = fmt_dim("sleep_drift.com", true, a, b);
+        assert_eq!(a2, format!("0x{a:016x}"));
+        assert_eq!(b2, format!("0x{b:016x}"));
+        assert_eq!(ulp2, "");
+        let (a3, b3, ulp3) = fmt_dim("sleep_drift.com", false, a, b);
+        assert_eq!(a3, format!("0x{a:08x}"));
+        assert_eq!(b3, format!("0x{b:08x}"));
+        assert_eq!(ulp3, "2");
     }
 
     #[test]

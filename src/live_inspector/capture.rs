@@ -239,10 +239,10 @@ fn fill_world_2d<P: baryx_2d::WorldPos2>(
     out.label.push_str(label);
     out.fixed_dt = fixed_dt;
     out.profile = LiveInspectorProfile {
-        broadphase_us: (prof.broadphase_us() + prof.republish_us()) as u64,
-        narrowphase_us: prof.narrowphase_us() as u64,
-        solver_us: prof.solver_us() as u64,
-        total_us: prof.total_us() as u64,
+        broadphase_us: prof.broadphase_ns().saturating_add(prof.republish_ns()) / 1_000,
+        narrowphase_us: prof.narrowphase_ns() / 1_000,
+        solver_us: prof.solver_ns() / 1_000,
+        total_us: prof.total_ns() / 1_000,
     };
     out.stats = LiveInspectorStats {
         bodies: count(stats.body_count),
@@ -615,10 +615,10 @@ pub fn capture_live_frame_3d_into<P: baryx_3d::WorldPos3>(
     out_frame.digest = digest;
     out_frame.fixed_dt = fixed_dt;
     out_frame.profile = LiveInspectorProfile {
-        broadphase_us: (prof.broadphase_us() + prof.republish_us()) as u64,
-        narrowphase_us: prof.narrowphase_us() as u64,
-        solver_us: prof.solver_us() as u64,
-        total_us: prof.total_us() as u64,
+        broadphase_us: prof.broadphase_ns().saturating_add(prof.republish_ns()) / 1_000,
+        narrowphase_us: prof.narrowphase_ns() / 1_000,
+        solver_us: prof.solver_ns() / 1_000,
+        total_us: prof.total_ns() / 1_000,
     };
     out_frame.stats = LiveInspectorStats {
         bodies: stats.body_count.min(u32::MAX as usize) as u32,

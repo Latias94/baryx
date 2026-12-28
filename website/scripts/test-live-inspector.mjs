@@ -296,13 +296,23 @@ const BIG_TICK = (1n << 54n) + 7n;
 
   const prevFrame = {
     dim: 3,
+    is_f64: false,
+    tick: 10,
+    tick_exact: '10',
     origin: [0, 0, 0],
     bodies: [
       { id: 1, id_exact: '1', kind: 2, awake: true, pos: [1, 2, 3], rot: [0, 0, 0, 1], vel: [0, 0, 0], half_extents: [0.5, 0.5, 0.5], center: [1, 2, 3], com: [1, 2, 3] },
       { id: 2, id_exact: '2', kind: 2, awake: true, pos: [4, 5, 6], rot: [0, 0, 0, 1], vel: [0, 0, 0], half_extents: [0.5, 0.5, 0.5], center: [4, 5, 6], com: [4, 5, 6] },
     ],
   };
-  const applied = applyBaryxDeltaToBodies(prevFrame, { dim: 3, origin: [0, 0, 0], delta: deltaBytes });
+  const applied = applyBaryxDeltaToBodies(prevFrame, {
+    dim: 3,
+    is_f64: false,
+    tick: 11,
+    tick_exact: '11',
+    origin: [0, 0, 0],
+    delta: deltaBytes,
+  });
   assert.equal(applied.ok, true, `delta apply failed: ${applied.error}`);
   assert.equal(applied.bodies.length, 1);
   assert.equal(applied.bodies[0].id_exact, '1');
@@ -311,8 +321,19 @@ const BIG_TICK = (1n << 54n) + 7n;
   assert.deepEqual(applied.bodies[0].vel, [2, 0, 0]);
   assert.equal(applied.bodies[0].awake, false);
 
-  // Delta before first keyframe must fail cleanly instead of returning empty/stale bodies.
-  assert.equal(applyBaryxDeltaToBodies(null, { dim: 3, origin: [0, 0, 0], delta: deltaBytes }).ok, false);
+  // Delta before first keyframe, tick continuity gaps, target_tick mismatch, and worldKind/is_f64 mismatch must all fail.
+  assert.equal(applyBaryxDeltaToBodies(null, { dim: 3, is_f64: false, tick: 11, tick_exact: '11', origin: [0, 0, 0], delta: deltaBytes }).ok, false);
+  assert.equal(applyBaryxDeltaToBodies({ ...prevFrame, tick: 9, tick_exact: '9' }, { dim: 3, is_f64: false, tick: 11, tick_exact: '11', origin: [0, 0, 0], delta: deltaBytes }).ok, false);
+  assert.equal(applyBaryxDeltaToBodies(prevFrame, { dim: 3, is_f64: false, tick: 12, tick_exact: '12', origin: [0, 0, 0], delta: deltaBytes }).ok, false);
+  assert.equal(applyBaryxDeltaToBodies(prevFrame, { dim: 3, is_f64: true, tick: 11, tick_exact: '11', origin: [0, 0, 0], delta: deltaBytes }).ok, false);
+
+  // Unknown body receiving a Relative delta must be skipped instead of materialized at delta - origin.
+  const appliedUnknown = applyBaryxDeltaToBodies(
+    { ...prevFrame, bodies: [prevFrame.bodies[1]] },
+    { dim: 3, is_f64: false, tick: 11, tick_exact: '11', origin: [100, 0, 0], delta: deltaBytes },
+  );
+  assert.equal(appliedUnknown.ok, true);
+  assert.equal(appliedUnknown.bodies.length, 0, 'unknown body with relative delta must not materialize');
 }
 
 // 5. Shared DEBUG_FLAGS bitmask contract: Contacts uses bit 1 (not BVH bit 4)

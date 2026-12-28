@@ -334,6 +334,10 @@ fn se3_convex_hull_euler_and_outward_winding_law() {
         let p1 = far_hull.vertices()[loop_idx[1] as usize];
         let p2 = far_hull.vertices()[loop_idx[2] as usize];
         let n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+        assert!(
+            n.length_squared() > 0.5,
+            "far-translated hull face {face_idx} must have unit normal"
+        );
         for &v in far_hull.vertices() {
             assert!(
                 n.dot(v - p0) <= 1e-4,
@@ -634,6 +638,10 @@ fn articulated_eccentric_passivity_and_ccd_momentum_law() {
     w.step(1.0 / 16.0).unwrap();
     let (vb, _) = w.body_velocity(bullet).unwrap();
     let vl = w.articulation_link_velocity(link).unwrap().linear;
+    assert!(
+        vl.x > 10.0 && vb.x < 22.0,
+        "rotating floating link CCD must transfer impulse (vb={vb:?}, vl={vl:?})"
+    );
     let p_after = vb + vl;
     assert!(
         (p_after - p_before).length() <= 1e-3,
@@ -730,6 +738,11 @@ fn articulated_eccentric_passivity_and_ccd_momentum_law() {
             .map(|v| 5.0 * v.length_squared())
             .sum();
         let va = sw.articulation_link_velocity(la).unwrap();
+        assert!(
+            va.angular.z.abs() > 0.1,
+            "eccentric hinge coupling must drive the hinge (angular={:?})",
+            va.angular
+        );
         let ke_tree = 0.5 * 1.0 * va.angular.z * va.angular.z;
         assert!(
             ke_particles + ke_tree <= ke_init + 1e-3,
@@ -813,14 +826,20 @@ fn translation_invariance_and_cancelling_offset_law() {
         };
         let wall_shape_id = w.attach_shape(wall_body, wall_shape).unwrap();
         let proj = w
-            .project_point_within(DVec2::new(3.5, 0.0), 0.1, QueryFilter2d::ALL)
+            .project_point_within(DVec2::new(2.45, 0.0), 0.1, QueryFilter2d::ALL)
             .unwrap()
             .expect("project_point_within must find cancelling-offset circle boundary");
-        assert!(proj.distance <= 1e-4, "proj distance={}", proj.distance);
+        assert_eq!(proj.body, wall_body);
+        assert!(
+            (proj.distance - 0.05).abs() <= 1e-4,
+            "proj distance={}",
+            proj.distance
+        );
         let ray = w
             .cast_ray_f64(DVec2::new(1.0, 0.0), Vec2::X, 5.0, QueryFilter2d::ALL)
             .expect("raycast must hit cancelling-offset circle");
-        assert!(ray.body_id == wall_body || ray.body_id == sleeper_id);
+        assert_eq!(ray.body_id, wall_body);
+        assert!((ray.t - 1.5).abs() <= 1e-4, "ray.t={}", ray.t);
 
         w.step_default(DT).unwrap();
         assert_eq!(

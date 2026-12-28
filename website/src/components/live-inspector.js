@@ -446,6 +446,21 @@ export function parseLiveInspectorBinaryFrame(input) {
     if (payload === 1) {
       const deltaLen = r.u32();
       delta = r.slice(deltaLen).slice();
+      const decoded = decodeBaryxDelta(delta);
+      if (!decoded.ok) {
+        return { ok: false, error: `Invalid BARYXDLT payload: ${decoded.error}` };
+      }
+      const d = decoded.delta;
+      if (d.dim !== dim) {
+        return { ok: false, error: `BARYXDLT dim (${d.dim}) mismatches frame dim (${dim})` };
+      }
+      const deltaIsF64 = d.worldKind === 1 || d.worldKind === 3;
+      if (deltaIsF64 !== is_f64) {
+        return { ok: false, error: `BARYXDLT precision (${deltaIsF64}) mismatches frame is_f64 (${is_f64})` };
+      }
+      if (d.targetTick !== tickBig) {
+        return { ok: false, error: `BARYXDLT target_tick (${d.targetTick}) mismatches frame tick (${tickBig})` };
+      }
     } else {
       const bodyCount = r.u32();
       if (bodyCount > MAX_LIVE_OVERLAYS) {
@@ -776,6 +791,29 @@ export function applyBaryxDeltaToBodies(prevFrame, nextFrame) {
   if (d.dim !== nextFrame.dim) {
     return { ok: false, error: `BARYXDLT dim (${d.dim}) mismatches frame dim (${nextFrame.dim})` };
   }
+  const deltaIsF64 = d.worldKind === 1 || d.worldKind === 3;
+  if (deltaIsF64 !== Boolean(nextFrame.is_f64)) {
+    return { ok: false, error: `BARYXDLT precision (${deltaIsF64}) mismatches frame is_f64 (${Boolean(nextFrame.is_f64)})` };
+  }
+  const prevTickRaw = prevFrame.tick_exact ?? prevFrame.tick;
+  const nextTickRaw = nextFrame.tick_exact ?? nextFrame.tick;
+  if (prevTickRaw === undefined || nextTickRaw === undefined) {
+    return { ok: false, error: 'Missing tick metadata on delta frame transition' };
+  }
+  let prevTick;
+  let nextTick;
+  try {
+    prevTick = BigInt(prevTickRaw);
+    nextTick = BigInt(nextTickRaw);
+  } catch {
+    return { ok: false, error: 'Invalid tick metadata on delta frame transition' };
+  }
+  if (d.targetTick !== nextTick) {
+    return { ok: false, error: `BARYXDLT target_tick (${d.targetTick}) mismatches frame tick (${nextTick})` };
+  }
+  if (d.baseTick !== prevTick) {
+    return { ok: false, error: `BARYXDLT base_tick (${d.baseTick}) mismatches previous frame tick (${prevTick})` };
+  }
   const prevOrigin = prevFrame.origin || [0, 0, 0];
   const nextOrigin = nextFrame.origin || [0, 0, 0];
   const originShift = [
@@ -804,11 +842,10 @@ export function applyBaryxDeltaToBodies(prevFrame, nextFrame) {
   for (const u of d.bodies) {
     let body = byId.get(u.id_exact);
     if (!body) {
-      if (nextBodies.length >= MAX_LIVE_BODIES) continue;
+      // A relative delta without a known prior body baseline cannot be materialized safely.
+      if (u.position?.relative || nextBodies.length >= MAX_LIVE_BODIES) continue;
       const pos = u.position
-        ? (u.position.relative
-          ? [u.position.value[0] - nextOrigin[0], u.position.value[1] - nextOrigin[1], u.position.value[2] - nextOrigin[2]]
-          : [u.position.value[0] - nextOrigin[0], u.position.value[1] - nextOrigin[1], u.position.value[2] - nextOrigin[2]])
+        ? [u.position.value[0] - nextOrigin[0], u.position.value[1] - nextOrigin[1], u.position.value[2] - nextOrigin[2]]
         : [0, 0, 0];
       body = {
         id: u.id,

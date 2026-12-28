@@ -138,11 +138,15 @@ fn quick_physics_is_stable_repeatable_and_allocation_free_after_warmup() {
     assert!(get("E15", "car2d_x_m") > 6.5 && get("E15", "car2d_y_m") > 1.35);
     assert_eq!(get("E15", "replay_mismatches"), 0.);
     assert_eq!(get("V1", "false_hole_hits"), 0.);
-    assert_eq!(get("V1", "solid_probe_hits"), 7.);
+    assert_eq!(get("V1", "solid_probe_hits"), 14.);
     assert_eq!(get("V1", "fast_sat_ok"), 1.);
     assert_eq!(get("V1", "blob_roundtrip_ok"), 1.);
-    assert!(get("V1", "torus_meshcut_bloat") >= 0.85 && get("V1", "arch_meshcut_bloat") >= 0.85);
-    assert!(get("V1", "torus_meshcut_bloat") < get("V1", "torus_voxel_bloat"));
+    assert!(
+        get("V1", "torus_meshcut_bloat") >= 0.85
+            && get("V1", "torus_voxel_bloat") >= 0.85
+            && get("V1", "arch_meshcut_bloat") >= 0.85
+    );
+    assert!(get("V1", "torus_meshcut_bloat") <= 1.09 && get("V1", "torus_voxel_bloat") <= 1.12);
     assert!(
         (get("V1", "arch_meshcut_bloat") - 1.0).abs() < 0.01
             && (get("V1", "arch_voxel_bloat") - 1.0).abs() < 0.01

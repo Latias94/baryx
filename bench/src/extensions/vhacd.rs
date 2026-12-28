@@ -305,7 +305,7 @@ pub(super) fn meshcut_quality_gate(scale: Scale) -> ExtensionRecord {
         }
     }
     // Solid positive-hit probe rays: 4 azimuths around the torus ring + left pillar, right pillar,
-    // and lintel of the doorway arch.
+    // and lintel of the doorway arch, verified on BOTH MeshCut and Voxel decompositions.
     let solid_probes = [
         (&torus_cut_ref.hulls, Vec3::new(2.0, 0.0, -3.0), 6.0_f32),
         (&torus_cut_ref.hulls, Vec3::new(0.0, 2.0, -3.0), 6.0_f32),
@@ -314,6 +314,13 @@ pub(super) fn meshcut_quality_gate(scale: Scale) -> ExtensionRecord {
         (&arch_cut_ref.hulls, Vec3::new(0.225, 2.0, -2.0), 4.0_f32),
         (&arch_cut_ref.hulls, Vec3::new(4.775, 2.0, -2.0), 4.0_f32),
         (&arch_cut_ref.hulls, Vec3::new(2.5, 4.475, -2.0), 4.0_f32),
+        (&torus_voxel.hulls, Vec3::new(2.0, 0.0, -3.0), 6.0_f32),
+        (&torus_voxel.hulls, Vec3::new(0.0, 2.0, -3.0), 6.0_f32),
+        (&torus_voxel.hulls, Vec3::new(-2.0, 0.0, -3.0), 6.0_f32),
+        (&torus_voxel.hulls, Vec3::new(0.0, -2.0, -3.0), 6.0_f32),
+        (&arch_voxel.hulls, Vec3::new(0.225, 2.0, -2.0), 4.0_f32),
+        (&arch_voxel.hulls, Vec3::new(4.775, 2.0, -2.0), 4.0_f32),
+        (&arch_voxel.hulls, Vec3::new(2.5, 4.475, -2.0), 4.0_f32),
     ];
     let solid_hits = solid_probes
         .iter()
@@ -344,7 +351,9 @@ pub(super) fn meshcut_quality_gate(scale: Scale) -> ExtensionRecord {
         && torus_blob.checksum() == torus_reencoded.checksum()
         && arch_blob.checksum() == arch_reencoded.checksum();
 
-    let volume_retention_ok = torus_cut_bloat >= 0.85 && arch_cut_bloat >= 0.85;
+    let volume_retention_ok =
+        torus_cut_bloat >= 0.85 && torus_voxel_bloat >= 0.85 && arch_cut_bloat >= 0.85;
+    let torus_tight_ok = torus_cut_bloat <= 1.09 && torus_voxel_bloat <= 1.12;
     let arch_exact_ok =
         (arch_cut_bloat - 1.0).abs() < 0.01 && (arch_voxel_bloat - 1.0).abs() < 0.01;
     let passed = false_hits == 0
@@ -352,7 +361,7 @@ pub(super) fn meshcut_quality_gate(scale: Scale) -> ExtensionRecord {
         && fast_sat_ok
         && blob_roundtrip_ok
         && volume_retention_ok
-        && torus_cut_bloat < torus_voxel_bloat
+        && torus_tight_ok
         && arch_exact_ok;
 
     m.finish(
