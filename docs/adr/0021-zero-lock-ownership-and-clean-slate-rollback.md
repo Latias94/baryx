@@ -78,7 +78,7 @@ queries within a tick.
 - `src/recording/session.rs` shares recording, keyframes and seek across dimensions and precisions.
   Dimension adapters supply commands and world codecs for `BARYXREC` and `BARYXSTR`.
 - `src/live_inspector/` separates capture, wire encoding and WebSocket transport. The two-way
-  binary protocol sends `BARYXLI2` keyframes and deltas downstream and typed commands upstream.
+  binary protocol sends `BARYXLI1` keyframes and deltas downstream and typed commands upstream.
   The host decides when to apply pause, resume, step, scrub, selection and drag requests.
 
 ## Considered Options

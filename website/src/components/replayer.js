@@ -1,5 +1,6 @@
 import { paintDebugBuffers, renderLegend } from './canvas-renderer.js';
 import {
+  applyBaryxDeltaToBodies,
   encodeLiveInspectorCommandBinary,
   paintLiveInspectorFrame,
   parseLiveInspectorBinaryFrame,
@@ -127,9 +128,10 @@ class BaryxReplayer extends HTMLElement {
     }
 
     function setOfflineControlsDisabled(disabled) {
-      if (playBtn) playBtn.disabled = false;
+      const liveReady = liveActive && liveSocket && liveSocket.readyState === WebSocket.OPEN;
+      if (playBtn) playBtn.disabled = disabled && !liveReady;
       if (prevBtn) prevBtn.disabled = disabled;
-      if (nextBtn) nextBtn.disabled = false;
+      if (nextBtn) nextBtn.disabled = disabled && !liveReady;
       if (jumpDiffBtn) {
         jumpDiffBtn.disabled = disabled ? true : !(summary && summary.firstDiffIndex >= 0);
       }
@@ -162,6 +164,7 @@ class BaryxReplayer extends HTMLElement {
       const ws = liveSocket;
       liveSocket = null;
       liveActive = false;
+      livePaused = false;
       liveFrame = null;
       if (ws) {
         ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
@@ -169,6 +172,7 @@ class BaryxReplayer extends HTMLElement {
       }
       if (liveToggleBtn) liveToggleBtn.textContent = zh ? '连接' : 'Connect';
       if (liveUrlInput) liveUrlInput.disabled = false;
+      setPlaying(false);
       setOfflineControlsDisabled(false);
       if (savedOfflineCamera) {
         ({
@@ -288,6 +292,7 @@ class BaryxReplayer extends HTMLElement {
       updateLegend();
       ws.onopen = () => {
         if (liveSocket !== ws) return;
+        setOfflineControlsDisabled(true);
         setLiveStatus('connected', zh ? '已连接 · 等待首帧…' : 'Connected · Waiting for frame…');
       };
       ws.onmessage = event => {
@@ -328,8 +333,16 @@ class BaryxReplayer extends HTMLElement {
           setLiveStatus('error', zh ? `忽略畸形帧：${parsed.error}` : `Malformed frame: ${parsed.error}`);
           return;
         }
-        if (parsed.frame.delta && liveFrame && liveFrame.dim === parsed.frame.dim) {
-          parsed.frame.bodies = liveFrame.bodies;
+        if (parsed.frame.delta) {
+          const applied = applyBaryxDeltaToBodies(liveFrame, parsed.frame);
+          if (!applied.ok) {
+            setLiveStatus(
+              'error',
+              zh ? `增量帧等待关键帧或畸形：${applied.error}` : `Delta frame skipped: ${applied.error}`,
+            );
+            return;
+          }
+          parsed.frame.bodies = applied.bodies;
         }
         syncLiveFrame(parsed.frame);
       };
@@ -659,8 +672,9 @@ class BaryxReplayer extends HTMLElement {
     dlB.onclick = () => downloadSlot('b');
     playBtn.onclick = () => {
       if (liveActive) {
-        livePaused = !livePaused;
-        sendLiveCommand({ cmd: livePaused ? 'pause' : 'resume' });
+        const nextPaused = !livePaused;
+        if (!sendLiveCommand({ cmd: nextPaused ? 'pause' : 'resume' })) return;
+        livePaused = nextPaused;
         playBtn.textContent = zh ? (livePaused ? '继续' : '暂停') : (livePaused ? 'Resume' : 'Pause');
         return;
       }
@@ -670,9 +684,9 @@ class BaryxReplayer extends HTMLElement {
     prevBtn.onclick = () => { if (liveActive) return; setPlaying(false); seekTo((summary?.index ?? 0) - 1); };
     nextBtn.onclick = () => {
       if (liveActive) {
+        if (!sendLiveCommand({ cmd: 'step', count: 1 })) return;
         livePaused = true;
         if (playBtn) playBtn.textContent = zh ? '继续' : 'Resume';
-        sendLiveCommand({ cmd: 'step', count: 1 });
         return;
       }
       setPlaying(false);

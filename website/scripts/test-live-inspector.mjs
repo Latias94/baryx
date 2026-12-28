@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import {
   LIVE_INSPECTOR_BINARY_MAGIC,
+  applyBaryxDeltaToBodies,
+  decodeBaryxDelta,
   encodeLiveInspectorCommandBinary,
   encodeLiveInspectorCommandJson,
   parseLiveInspectorBinaryFrame,
@@ -77,12 +79,25 @@ const BIG_TICK = (1n << 54n) + 7n;
   }
   // 1 world_position (f64)
   w.f64(1001.5); w.f64(-1998.25); w.f64(3003.0);
-  // 1 shape (Ball)
-  w.u32(1);
-  w.u64(99n); w.u64(BIG_BODY_ID);
-  w.f32(0); w.f32(0); w.f32(0);
-  w.f32(0); w.f32(0); w.f32(0); w.f32(1);
-  w.u8(1); w.f32(0); w.f32(0); w.f32(0); w.f32(0.5);
+  // 12 shapes covering all LiveInspectorGeometry tags 0..=11
+  w.u32(12);
+  const pushShapeHeader = id => {
+    w.u64(id); w.u64(BIG_BODY_ID);
+    w.f32(0); w.f32(0); w.f32(0);
+    w.f32(0); w.f32(0); w.f32(0); w.f32(1);
+  };
+  pushShapeHeader(90n); w.u8(0); // Empty
+  pushShapeHeader(91n); w.u8(1); w.f32(0); w.f32(0); w.f32(0); w.f32(0.5); // Ball
+  pushShapeHeader(92n); w.u8(2); w.f32(1); w.f32(2); w.f32(3); // Box
+  pushShapeHeader(93n); w.u8(3); w.f32(0); w.f32(0); w.f32(0); w.f32(0); w.f32(1); w.f32(0); w.f32(0.2); w.f32(0.3); // Capsule
+  pushShapeHeader(94n); w.u8(4); w.f32(1); w.f32(0.4); w.f32(0.5); // Cylinder
+  pushShapeHeader(95n); w.u8(5); w.f32(0); w.f32(0); w.f32(0); w.f32(1); w.f32(0); w.f32(0); w.u8(1); // Segment
+  pushShapeHeader(96n); w.u8(6); w.u32(8); // Convex
+  pushShapeHeader(97n); w.u8(7); w.u32(12); w.u32(6); // Mesh
+  pushShapeHeader(98n); w.u8(8); w.u32(4); w.u32(4); // HeightField
+  pushShapeHeader(99n); w.u8(9); w.u32(2); w.u32(2); w.u32(2); w.f32(0.5); w.f32(0.5); w.f32(0.5); // Voxels
+  pushShapeHeader(100n); w.u8(10); w.f32(0); w.f32(1); w.f32(0); w.f32(0); // HalfSpace
+  pushShapeHeader(101n); w.u8(11); w.f32(1); w.f32(0.4); w.f32(0.6); w.f32(0.1); // RoundedTaperedCylinder
   // 1 contact
   w.u32(1);
   w.f32(1); w.f32(0); w.f32(0);
@@ -112,7 +127,8 @@ const BIG_TICK = (1n << 54n) + 7n;
   assert.equal(f.bodies.length, 1);
   assert.equal(f.bodies[0].id_exact, BIG_BODY_ID.toString());
   assert.deepEqual(f.world_positions, [[1001.5, -1998.25, 3003.0]]);
-  assert.equal(f.shapes.length, 1);
+  assert.equal(f.shapes.length, 12);
+  assert.equal(f.shapes[11].geometry.kind, 'RoundedTaperedCylinder');
   assert.equal(f.contacts.length, 1);
   assert.equal(f.contacts[0].normal_impulse, 4.25);
   assert.equal(f.chunks.length, 1);
@@ -128,6 +144,47 @@ const BIG_TICK = (1n << 54n) + 7n;
   const trailing = new Uint8Array(bytes.byteLength + 1);
   trailing.set(bytes);
   assert.equal(parseLiveInspectorBinaryFrame(trailing).ok, false);
+
+  // Reject negative half_extents, negative ball radius, zero voxel_size, and zero HalfSpace normal.
+  const makeBadShapeFrame = (halfExtentX, writeShape) => {
+    const bw = new Writer();
+    bw.bytes(new TextEncoder().encode(LIVE_INSPECTOR_BINARY_MAGIC));
+    bw.u8(3); bw.u8(0); bw.u8(0);
+    bw.u64(1n);
+    bw.bytes(new Uint8Array(32));
+    bw.f64(0); bw.f64(0); bw.f64(0);
+    bw.f32(1 / 60);
+    bw.u32(0);
+    bw.u64(0); bw.u64(0); bw.u64(0); bw.u64(0);
+    bw.u32(1); bw.u32(1); bw.u32(0); bw.u32(0); bw.u32(0);
+    bw.u32(0); bw.u32(0);
+    bw.u8(0);
+    bw.u32(1);
+    bw.u64(1n); bw.u8(2); bw.u8(1);
+    for (const v of [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, halfExtentX, 0.5, 0.5, 0, 0, 0, 0, 0, 0]) bw.f32(v);
+    bw.u32(writeShape ? 1 : 0);
+    if (writeShape) {
+      bw.u64(1n); bw.u64(1n);
+      bw.f32(0); bw.f32(0); bw.f32(0);
+      bw.f32(0); bw.f32(0); bw.f32(0); bw.f32(1);
+      writeShape(bw);
+    }
+    bw.u32(0); bw.u32(0); bw.u32(0); bw.u32(0);
+    return bw.finish();
+  };
+  assert.equal(parseLiveInspectorBinaryFrame(makeBadShapeFrame(-0.5, null)).ok, false);
+  assert.equal(parseLiveInspectorBinaryFrame(makeBadShapeFrame(0.5, bw => {
+    bw.u8(1); bw.f32(0); bw.f32(0); bw.f32(0); bw.f32(-0.1);
+  })).ok, false);
+  assert.equal(parseLiveInspectorBinaryFrame(makeBadShapeFrame(0.5, bw => {
+    bw.u8(9); bw.u32(1); bw.u32(1); bw.u32(1); bw.f32(0); bw.f32(1); bw.f32(1);
+  })).ok, false);
+  assert.equal(parseLiveInspectorBinaryFrame(makeBadShapeFrame(0.5, bw => {
+    bw.u8(10); bw.f32(0); bw.f32(0); bw.f32(0); bw.f32(0);
+  })).ok, false);
+  assert.equal(parseLiveInspectorBinaryFrame(makeBadShapeFrame(0.5, bw => {
+    bw.u8(10); bw.f32(1e20); bw.f32(0); bw.f32(0); bw.f32(0);
+  })).ok, false);
 }
 
 // 2. JSON v1 parser preserves id_exact > 2^53 - 1 and overlays
@@ -170,14 +227,90 @@ const BIG_TICK = (1n << 54n) + 7n;
   assert.equal(encodeLiveInspectorCommandBinary({ cmd: 'scrub', tick: BIG_TICK }).byteLength, 9);
   assert.deepEqual([...encodeLiveInspectorCommandBinary({ cmd: 'select', body_id: null })], [4, 0]);
   assert.equal(encodeLiveInspectorCommandBinary({ cmd: 'select', body_id: BIG_BODY_ID }).byteLength, 10);
-  assert.equal(
-    encodeLiveInspectorCommandBinary({ cmd: 'pick_drag', body_id: BIG_BODY_ID, target: [1, 2, 3], active: true }).byteLength,
-    34,
-  );
+  const dragNegZero = encodeLiveInspectorCommandBinary({
+    cmd: 'pick_drag',
+    body_id: BIG_BODY_ID,
+    target: [-0.0, -0.0, 3],
+    active: true,
+  });
+  assert.equal(dragNegZero.byteLength, 34);
+  const dragView = new DataView(dragNegZero.buffer, dragNegZero.byteOffset, dragNegZero.byteLength);
+  assert.equal(dragView.getBigUint64(9, true), 0n, '-0.0 must canonicalize to +0.0');
+  assert.equal(dragView.getBigUint64(17, true), 0n, '-0.0 must canonicalize to +0.0');
   assert.equal(
     encodeLiveInspectorCommandJson({ cmd: 'select', body_id: BIG_BODY_ID }),
     `{"cmd":"select","body_id":"${BIG_BODY_ID.toString()}"}`,
   );
 }
 
-console.log('live-inspector BARYXLI1 + command contract tests passed');
+// 4. BARYXDLT incremental delta decoding and body application (updates + removals + sleep)
+{
+  const writeSignedVarint = (w, vBig) => {
+    let z = (vBig << 1n) ^ (vBig < 0n ? -1n : 0n);
+    while (true) {
+      let byte = Number(z & 0x7fn);
+      z >>= 7n;
+      if (z !== 0n) byte |= 0x80;
+      w.u8(byte);
+      if (z === 0n) break;
+    }
+  };
+  const payloadW = new Writer();
+  // Body 1: relative pos (+0.5, -0.25, +1.0) at posFracBits=4 -> (+8, -4, +16), linear vel (2, 0, 0) at velFracBits=4 -> (32, 0, 0), went_to_sleep
+  payloadW.u64(1n);
+  payloadW.u8((1 << 0) | (1 << 1) | (1 << 3) | (1 << 5));
+  writeSignedVarint(payloadW, 8n);
+  writeSignedVarint(payloadW, -4n);
+  writeSignedVarint(payloadW, 16n);
+  writeSignedVarint(payloadW, 32n);
+  writeSignedVarint(payloadW, 0n);
+  writeSignedVarint(payloadW, 0n);
+  // Removed body 2
+  payloadW.u64(2n);
+  const payload = payloadW.finish();
+
+  const dw = new Writer();
+  dw.bytes(new TextEncoder().encode('BARYXDLT'));
+  // schema_major=1, schema_minor=0
+  dw.u8(1); dw.u8(0); dw.u8(0); dw.u8(0);
+  dw.u8(2); // World3d
+  dw.u8(4); // posFracBits
+  dw.u8(4); // velFracBits
+  dw.u8(0); // quatPrecision Bits32
+  dw.u32(0); // flags
+  dw.u64(10n); // base_tick
+  dw.u64(11n); // target_tick
+  dw.u64(1n); // body_count
+  dw.u64(1n); // removed_count
+  dw.u64(BigInt(payload.byteLength));
+  dw.bytes(new Uint8Array(32)); // checksum placeholder
+  dw.bytes(payload);
+  const deltaBytes = dw.finish();
+
+  const decoded = decodeBaryxDelta(deltaBytes);
+  assert.equal(decoded.ok, true, `delta decode failed: ${decoded.error}`);
+  assert.equal(decoded.delta.bodies.length, 1);
+  assert.deepEqual(decoded.delta.removed, ['2']);
+
+  const prevFrame = {
+    dim: 3,
+    origin: [0, 0, 0],
+    bodies: [
+      { id: 1, id_exact: '1', kind: 2, awake: true, pos: [1, 2, 3], rot: [0, 0, 0, 1], vel: [0, 0, 0], half_extents: [0.5, 0.5, 0.5], center: [1, 2, 3], com: [1, 2, 3] },
+      { id: 2, id_exact: '2', kind: 2, awake: true, pos: [4, 5, 6], rot: [0, 0, 0, 1], vel: [0, 0, 0], half_extents: [0.5, 0.5, 0.5], center: [4, 5, 6], com: [4, 5, 6] },
+    ],
+  };
+  const applied = applyBaryxDeltaToBodies(prevFrame, { dim: 3, origin: [0, 0, 0], delta: deltaBytes });
+  assert.equal(applied.ok, true, `delta apply failed: ${applied.error}`);
+  assert.equal(applied.bodies.length, 1);
+  assert.equal(applied.bodies[0].id_exact, '1');
+  assert.deepEqual(applied.bodies[0].pos, [1.5, 1.75, 4.0]);
+  assert.deepEqual(applied.bodies[0].center, [1.5, 1.75, 4.0]);
+  assert.deepEqual(applied.bodies[0].vel, [2, 0, 0]);
+  assert.equal(applied.bodies[0].awake, false);
+
+  // Delta before first keyframe must fail cleanly instead of returning empty/stale bodies.
+  assert.equal(applyBaryxDeltaToBodies(null, { dim: 3, origin: [0, 0, 0], delta: deltaBytes }).ok, false);
+}
+
+console.log('live-inspector BARYXLI1 + BARYXDLT + command contract tests passed');

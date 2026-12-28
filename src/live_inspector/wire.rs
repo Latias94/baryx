@@ -1367,6 +1367,12 @@ mod tests {
                 normal: [0., 1., 0.],
                 offset: 1.,
             },
+            RoundedTaperedCylinder {
+                half_height: 1.,
+                top_radius: 0.5,
+                bottom_radius: 1.0,
+                convex_radius: 0.1,
+            },
         ]
         .into_iter()
         .enumerate()

@@ -647,9 +647,11 @@ pub extern "C" fn vrm_step(hair_col_count: u32, skirt_col_count: u32) -> u32 {
         let prev_head_frame = sim.head_frame;
         let prev_hips_frame = sim.hips_frame;
         sim.world.capture_snapshot(&mut sim.step_snapshot);
+        sim.step_hair_backup.clear();
         if let Some(hair) = &sim.hair {
             hair.capture_state(&mut sim.step_hair_backup);
         }
+        sim.step_skirt_backup.clear();
         if let Some(skirt) = &sim.skirt {
             skirt.capture_state(&mut sim.step_skirt_backup);
         }
@@ -1107,5 +1109,54 @@ mod tests {
         assert_eq!(vrm_tick(), before_tick);
         assert_eq!(vrm_spin_angle().to_bits(), before_spin.to_bits());
         assert_eq!(digest_all(), before_digest);
+
+        // Step multiple valid ticks, verify step_*_backup buffers do not grow unboundedly,
+        // then trigger an in-closure error on tick >= 2 and verify exact transactional rollback.
+        let valid_step = vec![
+            0.0, 1.4, 0.0, 0.0, 0.0, 0.0, 1.0,
+            0.0, 0.9, 0.0, 0.0, 0.0, 0.0, 1.0,
+            0.0, 0.85, 0.1,
+            0.0866, 0.85, -0.05,
+            -0.0866, 0.85, -0.05,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0,
+        ];
+        let mut steady_backup_lens = None;
+        for step_idx in 0..4 {
+            write_staging(&valid_step);
+            assert_eq!(vrm_step(1, 1), 1);
+            let lens = VRM_STATE.with_borrow(|rt| {
+                let s = rt.sim.as_ref().expect("vrm sim active");
+                (s.step_hair_backup.len(), s.step_skirt_backup.len())
+            });
+            assert!(lens.0 > 0 && lens.1 > 0);
+            if step_idx >= 1 {
+                if let Some(expected) = steady_backup_lens {
+                    assert_eq!(
+                        lens, expected,
+                        "step backup buffers must stay constant after warmup"
+                    );
+                } else {
+                    steady_backup_lens = Some(lens);
+                }
+            }
+        }
+
+        let after_valid_tick = vrm_tick();
+        let after_valid_spin = vrm_spin_angle();
+        let after_valid_digest = digest_all();
+
+        // Mutate `hair` cleanly inside the closure, then force an overflow in `skirt.set_particle_pin`
+        // (`wp - hips_frame.p = +3e38 - (-3e38) = +inf`) so the rollback branch must restore `hair`
+        // and `skirt` from `step_*_backup` on tick >= 2.
+        let mut overflowing_frame = valid_step.clone();
+        overflowing_frame[0] = 0.5;
+        overflowing_frame[7] = -3.0e38;
+        overflowing_frame[14] = 3.0e38;
+        write_staging(&overflowing_frame);
+        assert_eq!(vrm_step(1, 1), 0);
+        assert_eq!(vrm_tick(), after_valid_tick);
+        assert_eq!(vrm_spin_angle().to_bits(), after_valid_spin.to_bits());
+        assert_eq!(digest_all(), after_valid_digest);
     }
 }

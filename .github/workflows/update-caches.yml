@@ -5,7 +5,7 @@ on:
     branches: [main]
     paths:
       - "**/Cargo.toml"
-      - Cargo.lock
+      - "**/Cargo.lock"
       - rust-toolchain.toml
       - .config/nextest.toml
       - .github/workflows/ci.yml
@@ -122,9 +122,9 @@ jobs:
           cargo check --locked --workspace --all-features
           cargo build --locked --workspace
           cargo test --locked --manifest-path tools/solver-lab/Cargo.toml --no-run
-          cargo check --locked --manifest-path bench/Cargo.toml --all-targets --all-features
+          cargo test --locked --manifest-path bench/Cargo.toml --all-features --no-run
           cargo check --locked --manifest-path fuzz/Cargo.toml --all-targets
-          cargo check --locked --manifest-path website/wasm-demo/Cargo.toml --all-targets
+          cargo test --locked --manifest-path website/wasm-demo/Cargo.toml --lib --no-run
 
       - name: Warm no_std dependencies
         if: steps.cache.outputs.cache-hit != 'true' && matrix.pool == 'ci-linux-wasm'

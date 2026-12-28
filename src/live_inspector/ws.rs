@@ -578,12 +578,11 @@ impl LiveInspectorServer {
         if removed.policy_violated || removed.commands.is_empty() {
             return;
         }
-        let mut merged = Commands::with_capacity(
-            (orphaned.len() + removed.commands.len()).min(MAX_COMMANDS + 1),
-        );
+        let mut merged =
+            Commands::with_capacity((orphaned.len() + removed.commands.len()).min(MAX_COMMANDS));
         let mut left = core::mem::take(orphaned).into_iter().peekable();
         let mut right = removed.commands.into_iter().peekable();
-        loop {
+        while merged.len() < MAX_COMMANDS {
             let next = match (left.peek(), right.peek()) {
                 (Some(&(ls, _)), Some(&(rs, _))) => {
                     if ls <= rs {
@@ -597,9 +596,6 @@ impl LiveInspectorServer {
                 (None, None) => break,
             };
             if let Some(item) = next {
-                if merged.len() >= MAX_COMMANDS {
-                    merged.pop_front();
-                }
                 merged.push_back(item);
             }
         }
@@ -1276,5 +1272,42 @@ mod tests {
                 LiveInspectorCommand::Step { count: 2 },
             ]
         );
+
+        // Cleanly disconnecting client sending exactly MAX_COMMANDS must not evict older orphans.
+        let mut honest = connect_nonblocking(addr);
+        write_all_polling(&mut server, &mut honest, req.as_bytes());
+        poll_until(&mut server, "honest open", |s| s.client_count() == 1);
+        let mut exact_cap = connect_nonblocking(addr);
+        write_all_polling(&mut server, &mut exact_cap, req.as_bytes());
+        poll_until(&mut server, "exact_cap open", |s| s.client_count() == 2);
+
+        write_all_polling(&mut server, &mut honest, &masked(0x82, &step1));
+        poll_until(&mut server, "honest queued", |s| {
+            s.clients.iter().any(|c| !c.commands.is_empty())
+        });
+        drop(honest);
+        poll_until(&mut server, "honest disconnected", |s| {
+            s.client_count() == 1
+        });
+
+        let mut cap_burst = Vec::new();
+        for _ in 0..MAX_COMMANDS {
+            cap_burst.extend(masked(0x82, &[0]));
+        }
+        write_all_polling(&mut server, &mut exact_cap, &cap_burst);
+        poll_until(&mut server, "exact_cap queued all", |s| {
+            s.clients
+                .first()
+                .is_some_and(|c| c.commands.len() == MAX_COMMANDS)
+        });
+        drop(exact_cap);
+        poll_until(&mut server, "exact_cap closed cleanly", |s| {
+            s.client_count() == 0
+        });
+
+        drained.clear();
+        server.drain_commands(&mut drained);
+        assert_eq!(drained.len(), MAX_COMMANDS);
+        assert_eq!(drained[0], LiveInspectorCommand::Step { count: 1 });
     }
 }

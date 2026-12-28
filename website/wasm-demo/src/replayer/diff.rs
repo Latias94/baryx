@@ -211,13 +211,13 @@ fn classify_diff_field(field: &str) -> FieldValueKind {
         | "origin.z"
         | "world_position.x"
         | "world_position.y"
-        | "world_position.z"
-        | "prev_position.x"
-        | "prev_position.y"
-        | "prev_position.z"
+        | "prev_world_position.x"
+        | "prev_world_position.y"
         | "target.world.x"
         | "target.world.y"
-        | "target.world.z"
+        | "target.p.x"
+        | "target.p.y"
+        | "target.p.z"
         | "pulley.ground_anchor_a.x"
         | "pulley.ground_anchor_a.y"
         | "pulley.ground_anchor_a.z"
@@ -225,12 +225,16 @@ fn classify_diff_field(field: &str) -> FieldValueKind {
         | "pulley.ground_anchor_b.y"
         | "pulley.ground_anchor_b.z" => FieldValueKind::F64,
         "ExactInternal"
+        | "exact_internal[0]"
+        | "exact_internal[1]"
+        | "exact_internal[2]"
+        | "exact_internal[3]"
         | "UserConstraint2d"
-        | "UserConstraint3d"
         | "queued_edits"
         | "latches_and_passages"
         | "compounds"
         | "islands"
+        | "id_pools"
         | "pending_ends"
         | "user_data"
         | "body_a"
@@ -244,8 +248,11 @@ fn classify_diff_field(field: &str) -> FieldValueKind {
         | "compound.shape"
         | "shape.geometry"
         | "island_root"
-        | "sensors.prev.sensor"
-        | "sensors.prev.visitor" => FieldValueKind::U64,
+        | "sleep_drift.axis"
+        | "sensors.prev.sensor_shape"
+        | "sensors.prev.visitor_shape"
+        | "sensors.prev.sensor_body"
+        | "sensors.prev.visitor_body" => FieldValueKind::U64,
         "awake"
         | "sleeping"
         | "disabled"
@@ -255,12 +262,21 @@ fn classify_diff_field(field: &str) -> FieldValueKind {
         | "flags"
         | "locked_axes"
         | "set_index"
+        | "local_index"
+        | "sleep_next"
+        | "teleported"
+        | "first_shape"
+        | "non_colliding_joint_count"
+        | "apply_gyroscopic_force"
+        | "enhanced_internal_edge_removal"
         | "shape_count"
         | "link_count"
         | "point_count"
         | "manifold_count"
         | "polygon.count"
         | "point.feature_id"
+        | "point.subshape_a"
+        | "point.subshape_b"
         | "touching"
         | "was_touching"
         | "has_manifold"
@@ -275,12 +291,15 @@ fn classify_diff_field(field: &str) -> FieldValueKind {
         | "next_body_shape"
         | "friction_combine_rule"
         | "restitution_combine_rule"
+        | "spring.present"
         | "spring.max_effort_present"
+        | "material_id"
         | "material_a"
         | "material_b"
         | "bounced"
         | "steps"
         | "iters"
+        | "target"
         | "targets.len"
         | "sensors.prev.len"
         | "sensors.prev.entered"
@@ -297,17 +316,21 @@ fn classify_diff_field(field: &str) -> FieldValueKind {
         | "generic6dof.axis"
         | "pulley.allow_slack"
         | "swing_twist.has_motor"
+        | "extra_substeps"
+        | "extra_solver_iterations"
+        | "path.rotation_mode"
+        | "path.motor.kind"
         | "material"
         | "articulation"
         | "config.substeps"
-        | "config.velocity_iterations"
-        | "config.enable_sleep"
+        | "config.extra_substeps"
+        | "config.extra_solver_iterations"
+        | "config.enable_sleeping"
         | "config.enable_warm_starting"
-        | "config.enable_ccd"
         | "config.enable_dynamic_ccd"
-        | "config.max_ccd_substeps"
-        | "config.min_parallel_color_constraints"
-        | "config.simd_mode" => FieldValueKind::Int,
+        | "config.enable_restitution_propagation"
+        | "config.restitution_iterations"
+        | "config.min_parallel_color_constraints" => FieldValueKind::Int,
         _ => FieldValueKind::F32,
     }
 }
@@ -578,4 +601,74 @@ pub(super) fn escape_json(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fmt(field: &str, a: u64, b: u64) -> (String, String, String) {
+        let mut a_s = String::new();
+        let mut b_s = String::new();
+        let mut ulp_s = String::new();
+        format_typed_bits(field, a, b, &mut a_s, &mut b_s, &mut ulp_s);
+        (a_s, b_s, ulp_s)
+    }
+
+    #[test]
+    fn emitted_int_u64_f64_fields_format_without_spurious_f32_ulp() {
+        for int_field in [
+            "config.enable_sleeping",
+            "config.extra_substeps",
+            "config.extra_solver_iterations",
+            "config.enable_restitution_propagation",
+            "config.restitution_iterations",
+            "local_index",
+            "sleep_next",
+            "teleported",
+            "first_shape",
+            "non_colliding_joint_count",
+            "spring.present",
+            "target",
+            "apply_gyroscopic_force",
+            "enhanced_internal_edge_removal",
+            "material_id",
+            "extra_substeps",
+            "extra_solver_iterations",
+            "path.rotation_mode",
+            "path.motor.kind",
+            "point.subshape_a",
+            "point.subshape_b",
+        ] {
+            let (a, b, ulp) = fmt(int_field, 0, 1);
+            assert_eq!((a.as_str(), b.as_str(), ulp.as_str()), ("0", "1", ""), "{int_field}");
+        }
+
+        for u64_field in [
+            "sensors.prev.sensor_shape",
+            "sensors.prev.visitor_shape",
+            "sensors.prev.sensor_body",
+            "sensors.prev.visitor_body",
+            "exact_internal[0]",
+            "exact_internal[3]",
+            "id_pools",
+            "sleep_drift.axis",
+        ] {
+            let (a, b, ulp) = fmt(u64_field, 0, 1);
+            assert_eq!(
+                (a.as_str(), b.as_str(), ulp.as_str()),
+                ("0x0000000000000000", "0x0000000000000001", ""),
+                "{u64_field}"
+            );
+        }
+
+        for f64_field in ["prev_world_position.x", "prev_world_position.y", "target.p.z"] {
+            let a = 1.0_f64.to_bits();
+            let b = a + 3;
+            let (a_s, b_s, ulp) = fmt(f64_field, a, b);
+            assert_eq!(a_s, format!("0x{a:016x}"), "{f64_field}");
+            assert_eq!(b_s, format!("0x{b:016x}"), "{f64_field}");
+            assert_eq!(ulp, "3", "{f64_field}");
+        }
+    }
 }

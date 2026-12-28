@@ -471,6 +471,16 @@ impl<'a> ReplayerStorage<'a> {
         limits: RecordingLimits,
     ) -> Result<Self, PhysicsError> {
         let limits = limits.validate()?;
+        if decoded.header.schema_major != RECORDING_SCHEMA_MAJOR
+            || decoded.header.schema_minor != RECORDING_SCHEMA_MINOR
+        {
+            return Err(PhysicsError::BinarySchema);
+        }
+        let known_flags =
+            RECORDING_FLAG_COMPRESSED | RECORDING_FLAG_HAS_COMMANDS | RECORDING_FLAG_HAS_PROFILES;
+        if (decoded.header.flags & !known_flags) != 0 {
+            return Err(PhysicsError::BinarySchema);
+        }
         let dt = decoded.header.fixed_dt;
         if !dt.is_finite()
             || !(MIN_RECORDING_DT..=MAX_RECORDING_DT).contains(&dt)
@@ -481,7 +491,7 @@ impl<'a> ReplayerStorage<'a> {
             return Err(PhysicsError::BinaryMalformed);
         }
         let frame_count = decoded.archive.frames.len();
-        if decoded.header.frame_count as usize != frame_count {
+        if decoded.header.frame_count != frame_count as u64 {
             return Err(PhysicsError::BinaryMalformed);
         }
         if frame_count > limits.max_frames {
@@ -491,21 +501,36 @@ impl<'a> ReplayerStorage<'a> {
                 requested: frame_count,
             });
         }
+        let has_commands_flag = (decoded.header.flags & RECORDING_FLAG_HAS_COMMANDS) != 0;
+        let has_profiles_flag = (decoded.header.flags & RECORDING_FLAG_HAS_PROFILES) != 0;
+        let mut any_commands = false;
+        let mut any_profiles = false;
         let mut prev_tick: Option<u64> = None;
         for f in &decoded.archive.frames {
             if prev_tick.is_some_and(|p| f.tick <= p) {
                 return Err(PhysicsError::BinaryMalformed);
             }
             prev_tick = Some(f.tick);
-            if let Some(cmds) = &f.commands
-                && cmds.len() > limits.max_command_bytes
-            {
-                return Err(PhysicsError::BinaryLimitExceeded {
-                    kind: BinaryLimitKind::CommandBytes,
-                    limit: limits.max_command_bytes,
-                    requested: cmds.len(),
-                });
+            if f.note.as_deref().is_some_and(|n| n.len() > 1024) {
+                return Err(PhysicsError::BinaryMalformed);
             }
+            if let Some(cmds) = &f.commands {
+                any_commands = true;
+                if cmds.len() > limits.max_command_bytes {
+                    return Err(PhysicsError::BinaryLimitExceeded {
+                        kind: BinaryLimitKind::CommandBytes,
+                        limit: limits.max_command_bytes,
+                        requested: cmds.len(),
+                    });
+                }
+            }
+            if let Some(profile) = &f.profile {
+                any_profiles = true;
+                profile.validate()?;
+            }
+        }
+        if any_commands != has_commands_flag || any_profiles != has_profiles_flag {
+            return Err(PhysicsError::BinaryMalformed);
         }
         Ok(Self::Owned(decoded))
     }
@@ -775,3 +800,84 @@ pub use d3::{
 };
 #[cfg(all(feature = "3d", feature = "std"))]
 pub use d3::{StreamingWorldRecorder3d, StreamingWorldRecorder3dCore};
+
+#[cfg(all(test, any(feature = "2d", feature = "3d")))]
+mod replayer_storage_tests {
+    use super::*;
+
+    fn valid_decoded() -> DecodedRecording {
+        let frame = RecordingFrame {
+            tick: 1,
+            digest: [0u8; 32],
+            world_state: None,
+            commands: None,
+            profile: None,
+            note: None,
+        };
+        DecodedRecording {
+            header: RecordingHeader {
+                schema_major: RECORDING_SCHEMA_MAJOR,
+                schema_minor: RECORDING_SCHEMA_MINOR,
+                world_kind: WorldKind::World3d,
+                flags: 0,
+                fixed_dt: 1.0 / 60.0,
+                frame_count: 1,
+            },
+            archive: RecordingArchive {
+                world_kind: WorldKind::World3d,
+                fixed_dt: 1.0 / 60.0,
+                label: "ok".into(),
+                frames: alloc::vec![frame],
+            },
+        }
+    }
+
+    #[test]
+    fn from_decoded_rejects_header_truncation_schema_flags_notes_and_profiles() {
+        assert!(ReplayerStorage::from_decoded(valid_decoded(), RecordingLimits::default()).is_ok());
+
+        // High bits in u64 frame_count must never truncate to match 1 on 32-bit/WASM32.
+        let mut high_count = valid_decoded();
+        high_count.header.frame_count = (1u64 << 32) + 1;
+        assert_eq!(
+            ReplayerStorage::from_decoded(high_count, RecordingLimits::default()).err(),
+            Some(PhysicsError::BinaryMalformed)
+        );
+
+        let mut bad_schema = valid_decoded();
+        bad_schema.header.schema_major = RECORDING_SCHEMA_MAJOR + 1;
+        assert_eq!(
+            ReplayerStorage::from_decoded(bad_schema, RecordingLimits::default()).err(),
+            Some(PhysicsError::BinarySchema)
+        );
+
+        let mut unknown_flag = valid_decoded();
+        unknown_flag.header.flags = 1 << 15;
+        assert_eq!(
+            ReplayerStorage::from_decoded(unknown_flag, RecordingLimits::default()).err(),
+            Some(PhysicsError::BinarySchema)
+        );
+
+        let mut flag_mismatch = valid_decoded();
+        flag_mismatch.header.flags = RECORDING_FLAG_HAS_COMMANDS;
+        assert_eq!(
+            ReplayerStorage::from_decoded(flag_mismatch, RecordingLimits::default()).err(),
+            Some(PhysicsError::BinaryMalformed)
+        );
+
+        let mut long_note = valid_decoded();
+        long_note.archive.frames[0].note = Some("x".repeat(1025));
+        assert_eq!(
+            ReplayerStorage::from_decoded(long_note, RecordingLimits::default()).err(),
+            Some(PhysicsError::BinaryMalformed)
+        );
+
+        let mut bad_profile = valid_decoded();
+        bad_profile.header.flags = RECORDING_FLAG_HAS_PROFILES;
+        bad_profile.archive.frames[0].profile = Some(RecordingStepProfile {
+            max_penetration_m: f32::NAN,
+            ..Default::default()
+        });
+        assert!(ReplayerStorage::from_decoded(bad_profile, RecordingLimits::default()).is_err());
+    }
+}
