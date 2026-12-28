@@ -14,10 +14,10 @@ either can ship without the other. Dependency depth is measured from `verim`.
 | Depth | Crate | Ownership and dependencies |
 | ---: | --- | --- |
 | 0 | `verim` | Allocation-free deterministic `f32`/`f64` math (independent `verim-vX.Y.Z` cadence), optional zero-alloc `serde`, 5-backend `Simd` / `Simd64`, virtual 8-lane slice reducers & safe-domain slice maps, `_eps` overloads, `±qNaN` sign-escape guards, FP guard, and quaternion/dyadic-`i64` quantization with zero mandatory dependencies. |
-| 1 | `baryx-foundation` | DynamicBvh4 for both dimensions (with `f64` slab fallback), paged CoW storage (`try_reserve_pages_only` + `try_reserve_directories`), generational IDs (`BodyId`/`ShapeId`/`JointId`/`CompoundChildId`), safe-default `BinaryLimits` / cumulative `BinaryBudget`, `BARYXDLT` / `BARYXREC` / `BARYXSTR` framing, and BLAKE3 state digests. Re-exports `verim` math and declares `#![forbid(unsafe_code)]`. |
-| 2 | `baryx-core` | Dimension-agnostic orchestration, 32-color constraint graph, single-owner `ResidentThreadPool`/`GangWorker`, rollback, `CoefficientCombineRule`, `BuoyancyWakePolicy`, `UserConstraintId`, reconcile policies, and flat `SolverConfig` / `BARYXWLD` v1 records on top of foundation. |
-| 2 | `baryx-geom2d`, `baryx-geom3d` | Independent shapes (`TaperedCylinder3d`, `OffsetCenterOfMassShape3d`, `EmptyShape3d`, `decompose_polygon_2d`), narrowphase, QBVH4/hot-editable voxel & heightfield/plane geometry, world-free pure-geometry Suite 1–8 (`StaticScene2d`/`3d`, `PolylineBvh2d`, `TriangleMesh2d`, `TriangleBvh3d`, `try_project_point`, `shape_distance`, outline/triangulate/AABB export, `split_mesh_by_plane_3d`), and forwarded `verim/serde` math support on top of foundation. |
-| 3 | `baryx-2d`, `baryx-3d` | World APIs, wide-SIMD TGS Soft contact & joint solvers (`Wheel`/`Filter`/`Mover`/`Pogo`, `PathConstraint3d`), Phase H parallel merge/finalize/graph/store, unified RAII pull-step (`WorldStep2d`/`WorldStep3d`), `World3dCore::body_mobility_world`, `explode`, buoyancy, RNEA/IK articulations, streaming, and flat `BARYXWLD` v1 binary codecs. Each depends on foundation, core, and its own geometry crate. |
+| 1 | `baryx-foundation` | Unified 2D/3D DynamicBvh4 (`Bvh4Tree3d` + `VisitControl::{Continue, Clip, Stop}` ordered `visit_ray`/`visit_closest_point` visitors, `f64` slab fallback), paged CoW storage (`try_reserve_pages_only` + `try_reserve_directories`), generational IDs (`BodyId`/`ShapeId`/`JointId`/`CompoundChildId`), safe-default `BinaryLimits` / cumulative `BinaryBudget`, unified `BARYXDLT` / `BARYXREC` / `BARYXSTR` framing codecs, and BLAKE3 state digests. Re-exports `verim` math and declares `#![forbid(unsafe_code)]`. |
+| 2 | `baryx-core` | Dimension-agnostic orchestration, 32-color constraint graph, single-owner `ResidentThreadPool` / zero-generic `SolverGang`, cache-packed `PersistentIslandGraph`, rollback, `CoefficientCombineRule`, `BuoyancyWakePolicy`, `UserConstraintId`, reconcile policies, and flat `SolverConfig` / `BARYXWLD` v1 records on top of foundation. |
+| 2 | `baryx-geom2d`, `baryx-geom3d` | Independent shapes (`TaperedCylinder3d`, `OffsetCenterOfMassShape3d`, `EmptyShape3d`, `decompose_polygon_2d`), closed `ShapeSupport` narrowphase with unified `SupportingFace` clipper, shared twin-edge QuickHull, single quantized SAH BVH4 (`CookedTriMeshBlob` revision 2 direct $O(N)$ load), bounded dual-PGS plane solvers, flat 4-wide SIMD `MutableCompoundShape2d`/`3d`, $O(\text{dirty})$ voxel & heightfield edits, exact convex fracture bonds, world-free pure-geometry Suite 1–8 (`StaticScene2d`/`3d`, `PolylineBvh2d`, `TriangleMesh2d`, `TriangleBvh3d`, `try_project_point`, `shape_distance`, outline/triangulate/AABB export, `split_mesh_by_plane_3d`), and forwarded `verim/serde` math support on top of foundation. |
+| 3 | `baryx-2d`, `baryx-3d` | Unified `World2dCore<P>` and `World3dCore<P>` (both backed by ADR-0004 `SolverSets`, `PagedCowVec`, `PersistentIslandGraph`, and `PersistentPairTable`), wide-SIMD TGS Soft contact & joint solvers (`Wheel`/`Filter`/`Mover`/`Pogo`, `PathConstraint3d`), Phase H parallel merge/finalize/graph/store, unified RAII pull-step (`WorldStep2d`/`WorldStep3d`), `World3dCore::{body_mobility_world, resolve_query_target, shape_sub_material_id, apply_paired_impulse}`, articulation-supporting `UserConstraint3d` rows, `explode`, buoyancy, RNEA/IK articulations, streaming, and flat `BARYXWLD` v1 binary codecs. Each depends on foundation, core, and its own geometry crate. |
 | 3 | `baryx-vhacd` | Deterministic pure-Rust offline convex decomposition (`Voxel` and CoACD-style `MeshCut`), `sanitize_mesh`, `VhacdObserver` cancellation, and `BARYXVHC` `CookedCompoundBlob` cache (safe-default `BinaryLimits`) on top of foundation and `baryx-geom3d`. |
 | 4 | `baryx-character` | Composable 2D/3D kinematic controller with contact solve hooks, knockback, enhanced seam removal, ledge probing, stance switching, and swimming. |
 | 4 | `baryx-vehicle`, `baryx-ragdoll` | Optional 3D wheeled/motorcycle/tracked vehicles (Pacejka/custom tires, 3-stage hooks, ABS/TCS/ESC, aero, trailers) and ragdolls (dual-space control, RNEA/IK, closed loops, partial ragdoll & limb detachment). |
@@ -42,12 +42,12 @@ Auxiliary excluded workspaces live outside the root `Cargo.lock`:
 | Math & cross-ISA SIMD | `crates/verim/src/{math/, simd/, simd/double/, simd/slice.rs}` |
 | BVH4, CoW & binary wire codecs | `crates/baryx-foundation/src/{bvh/, cow.rs, binary/delta.rs, binary/recording/}`, `crates/baryx-core/src/binary/` |
 | Disjoint worker access and scheduling | `crates/baryx-core/src/{disjoint/, scheduler.rs}` |
-| 2D & 3D collision geometry | `crates/baryx-geom2d/src/manifold/`, `crates/baryx-geom3d/src/{manifold/, sweep/, trimesh/}` |
-| 2D world, solver & joints | `crates/baryx-2d/src/{world/, world/binary/, solver/, joint/}` |
+| 2D & 3D collision geometry | `crates/baryx-geom2d/src/manifold/`, `crates/baryx-geom3d/src/{manifold/, sweep/, trimesh/, heightfield/, quickhull.rs}` |
+| 2D world, solver & joints | `crates/baryx-2d/src/{world/, world/{binary/, ccd/}, solver/, joint/}` |
 | 3D world, solver, joints & articulations | `crates/baryx-3d/src/{world/, world/{binary/, ccd/, contacts/, diff/, inspect/, query/, rollback/, solver/, trees/}, joint/, articulation/}` |
 | Offline convex decomposition | `crates/baryx-vhacd/src/{mesh_cut/, cache.rs}` |
-| Gameplay extensions | `crates/baryx-character/src/{motion/, d2/, d3/}`, `crates/baryx-vehicle/src/controller.rs`, `crates/baryx-ragdoll/src/{pool.rs, articulated.rs}`, `crates/baryx-softbody/src/constraints/` |
-| Facade recording & telemetry | `src/recording/{session.rs, d2/, d3/}`, `src/delta.rs`, `src/live_inspector/{capture.rs, wire.rs, ws.rs}` |
+| Gameplay extensions | `crates/baryx-character/src/{motion/, d2/, d3/}`, `crates/baryx-vehicle/src/{controller.rs, constraint.rs}`, `crates/baryx-ragdoll/src/{pool.rs, articulated.rs}`, `crates/baryx-softbody/src/{constraints/, coupling/, hair/, rollback/}` |
+| Facade recording & telemetry | `src/recording/{archive.rs, wire.rs, session.rs, d2/, d3/}`, `src/delta.rs`, `src/live_inspector/{capture.rs, wire.rs, ws.rs}` |
 
 ## 3. Core Ownership & Data Flow
 
@@ -59,9 +59,9 @@ Auxiliary excluded workspaces live outside the root `Cargo.lock`:
      `MutableCompoundShape2d` / `MutableCompoundShape3d` share `CompoundChildId` incremental editing
      with zero-alloc rollback, and `HalfSpace3d` infinite planes live in a dedicated registry
      outside finite BVH4 bounds (`ADR-0016`).
-   - `SolverSets` separates `fixed_sets[3]` (`Static`, `Disabled`, `Awake`) from immutable
-     `Arc<SleepingSetSlab>` islands. Static contact/joint edge heads live in Tier-1 side-tables so
-     Tier-0 static storage stays 100% read-only during `step()`.
+   - `SolverSets` (shared across both `baryx-2d` and `baryx-3d`) separates `fixed_sets[3]` (`Static`,
+     `Disabled`, `Awake`) from immutable `Arc<SleepingSetSlab>` islands. Static contact/joint edge
+     heads live in Tier-1 side-tables so Tier-0 static storage stays 100% read-only during `step()`.
    - Hot awake velocity/delta state lives in cache-line-aligned AoS `BodyState` (32 B in 2D, 64 B
      in 3D) transposed in registers to/from W4/W8 SIMD lanes; static and sleeping bodies allocate
      zero `BodyState` memory. `World3dCore::body_mobility_world` exposes O(1) axis-locked
@@ -84,15 +84,17 @@ Auxiliary excluded workspaces live outside the root `Cargo.lock`:
 3. **Narrowphase, Ghost-Free Meshes, VHACD & Penetration-Budget CCD (`ADR-0006`, `ADR-0010`, `ADR-0011`, `ADR-0016`, `ADR-0018`)**:
    - 2D uses analytic/SAT + 2-point clipping + `ChainSegment` ghost cones.
    - 3D uses Box3D-derived zero-EPA wide-SIMD SAT for hulls with `(V, F, E) <= 128` (plus fast
-     analytic Box-Box narrowphase, dedicated Box-Triangle SAT with `f64` cancellation fallback, and
-     analytic `TaperedCapsule3d` / `TaperedCylinder3d` / `HalfSpace3d`), Shrunken-Core GJK + bounded
-     safe EPA for smooth primitives and `CustomConvexShape3d`, plus 64 B quantized QBVH4
-     `CookedMeshBlob` with 4-triangle SIMD prefilter, quantized `edge_angles` (1-ring chunk ghost
-     halos, `ScaledShape3d::from_baked` mirror winding flips, `InternalEdgeRemovingCollector3d`), native
-     `VoxelGrid3d`, and offline `baryx-vhacd` (`Voxel` and CoACD-style `MeshCut`).
+     analytic Box-Box narrowphase, dedicated Box-Triangle SAT with `f64` cancellation fallback,
+     unified `SupportingFace` `f64` Sutherland–Hodgman clipping, and analytic `TaperedCapsule3d` /
+     `TaperedCylinder3d` / `HalfSpace3d`), closed `ShapeSupport` Shrunken-Core GJK + min-heap EPA
+     for smooth primitives and `CustomConvexShape3d`, plus a single 64 B quantized SAH QBVH4
+     `CookedMeshBlob` (revision 2 direct $O(N)$ load, zero duplicate float BVH) with 4-triangle SIMD
+     prefilter, quantized `edge_angles` (1-ring chunk ghost halos, `ScaledShape3d::from_baked`
+     mirror winding flips, `InternalEdgeRemovingCollector3d`), native `VoxelGrid3d`, and offline
+     `baryx-vhacd` (`Voxel` and CoACD-style `MeshCut` sharing `baryx-geom3d::quickhull`).
    - 2D and 3D continuous collision detection share a penetration-budget contract across static,
-     kinematic, and dynamic targets with conservative skin-carry re-sweeps. The 3D queue caps
-     recasts at four per body and separately bounds total queue pops (ADR-0022).
+     kinematic, and dynamic targets with conservative skin-carry re-sweeps and bounded per-body
+     recasts and queue pops (ADR-0022).
 4. **32-Color TGS Soft Solver, Parallel Stages & Pull `StepSession` (`ADR-0007`, `ADR-0009`, `ADR-0013`, `ADR-0014`, `ADR-0016`)**:
    - Transposed per-owner `u32` mask over `SolverOwner::{Rigid, Articulation}` executes strict
      ground-last order (`Dynamic(0..23) -> DynamicOverflow -> Static(24..30) -> StaticOverflow`)
@@ -100,9 +102,10 @@ Auxiliary excluded workspaces live outside the root `Cargo.lock`:
      multi-manifold `Inline1 / Slab2 / Slab4 / Slab8` buckets.
    - Both `baryx-2d` and `baryx-3d` run 8-wide SIMD contact and rigid joint kernels (`W8 == W4 ==
      Scalar4`), with Phase H parallel contact merge, constraint graph construction, warm-start
-     store, and body finalize on the single-owner `ResidentThreadPool` / `GangWorker` alongside
-     specialized spherical/`SwingTwist`/articulation limit kernels, built-in breakable joints,
-     mechanical `Gear`/`RackAndPinion`/`Pulley` couplings, deterministic submerged-volume buoyancy,
+     store, and body finalize on the single-owner `ResidentThreadPool` / zero-generic `SolverGang`
+     alongside aligned rigid/articulation contact policies (`solver/policy.rs`), specialized
+     spherical/`SwingTwist`/articulation limit kernels, built-in breakable joints, mechanical
+     `Gear`/`RackAndPinion`/`Pulley` couplings, deterministic submerged-volume buoyancy,
      scale-invariant inertia inversion, energy-bounded 4-point restitution, trace-normalized
      gyroscopic torque, and Duff (2017) branchless tangent bases.
    - `DisjointBodyStates` downgrades `&mut [BodyState]` to `&[UnsafeCell<BodyState>]` before
@@ -110,9 +113,10 @@ Auxiliary excluded workspaces live outside the root `Cargo.lock`:
      `VerifiedColorTable`, performs raw-pointer-only gather/scatter, and routes static/kinematic
      dummy lanes to thread-local scratch.
    - `UserConstraint2d` rows share the 2D substep driver. The 3D `run_solver_gang` stages
-     schedule `UserConstraint3d` rows, including vehicle and cable blocks, alongside rigid
-     constraints and `ArticulationTree` coupling. Numerical failures quarantine the affected
-     tree and emit an event. Transactional 3D body batches publish in caller order (ADR-0022).
+     schedule `UserConstraint3d` rows—including rigid and articulation-coupled vehicle wheel
+     support and cable blocks—alongside rigid constraints and `ArticulationTree` coupling.
+     Numerical failures quarantine the affected tree and emit an event. Transactional 3D body
+     batches publish in caller order (ADR-0022).
 5. **Rollback and host ownership (ADR-0008, ADR-0015, ADR-0021)**
    - Pre-allocated Tier-1 POD snapshot rings (`RollbackRing` + explicit `recycle_snapshot`, with
      dynamic CoW directory-root scaling inside `reserve_rollback_capacity` via
@@ -128,20 +132,23 @@ Auxiliary excluded workspaces live outside the root `Cargo.lock`:
      support is built in. The host supplies the vehicle codec and rebinds its controller using
      the receiver's local constraint handle. Binary readers enforce `BinaryLimits` and cumulative
      `BinaryBudget` checks before committing state. Host participant payloads remain separate.
-   - `World3d` (`Vec3`) and `World3dF64` (`DVec3`) share one sealed `WorldPos3` core.
-     In 3D, `shift_origin(delta)` subtracts the delta from world coordinates. In `World2dF64`,
-     it shifts the local solver frame while preserving authoritative absolute positions.
-     Both dimensions support RAII pull-model stepping (`WorldStep2d` / `WorldStep2dF64` and
-     generic `WorldStep3d<'_, P>` via
-     `begin_step` / `continue_step` / `continue_step_batched` / `finish_step`, with automatic
-     transactional rollback on early drop).
+   - `World2d` (`Vec2`) / `World2dF64` (`DVec2`) share one sealed `WorldPos2` `World2dCore<P>`,
+     and `World3d` (`Vec3`) / `World3dF64` (`DVec3`) share one sealed `WorldPos3` `World3dCore<P>`.
+     Across all four worlds, `shift_origin(delta)` subtracts `delta` from authoritative world
+     coordinates; `World2dF64::rebase_local_origin` shifts only the internal `f32` local solver
+     frame while preserving authoritative `f64` positions.
+     Both dimensions support generic RAII pull-model stepping (`WorldStep2d<'_, P>` and
+     `WorldStep3d<'_, P>` via `begin_step` / `continue_step` / `continue_step_batched` /
+     `finish_step`, with automatic transactional rollback on early drop).
 6. **Replication, recording and inspection (ADR-0020, ADR-0021)**
    - `baryx-foundation::binary::delta` owns `BARYXDLT` v1 ordering, quantization, framing and
-     zero-allocation codecs with reusable storage. The facade tracks body baselines and applies
-     deltas atomically. Full binary checkpoints retain exact state for deterministic rewind.
-   - `recording/session.rs` shares keyframes, commands, profiles and seek logic across both
-     dimensions and precisions. `BARYXREC` v1 archives and chunked `BARYXSTR` v1 streams share
-     the recording reader. Optional `BXLZ` compression reduces storage.
+     zero-allocation codecs with reusable storage. The facade tracks body baselines on unified
+     `World2dCore<P>` / `World3dCore<P>` paths and applies deltas atomically. Full binary
+     checkpoints retain exact state for deterministic rewind.
+   - `recording/{archive.rs, wire.rs, session.rs}` shares keyframes, commands, profiles, seek logic
+     and `BARYXREC` v1 / chunked `BARYXSTR` v1 stream framing across both dimensions and precisions,
+     with optional `BXLZ` compression. The `website/wasm-demo` browser Replayer delegates replay
+     and divergence detection directly to the facade.
    - `live_inspector/` splits capture, wire and WebSocket transport. The two-way protocol sends
      `BARYXLI2` binary keyframes and incremental frames to the client. Typed commands carry
      pause, resume, step, scrub, selection and drag requests back to the host.
