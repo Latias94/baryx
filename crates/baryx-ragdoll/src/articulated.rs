@@ -36,6 +36,13 @@ pub struct ArticulatedRagdoll3d<P: WorldPos3 = Vec3> {
 }
 
 impl<P: WorldPos3> ArticulatedRagdoll3d<P> {
+    /// Replace the buffer with one snapshot. Use [RollbackParticipant::capture_state]
+    /// explicitly to append to a shared buffer.
+    pub fn capture_state(&self, out: &mut Vec<u8>) {
+        out.clear();
+        <Self as RollbackParticipant<P>>::capture_state(self, out);
+    }
+
     /// Builds a floating pelvis and parent-first revolute or spherical links at the bind pose.
     ///
     /// Uses the full central tensor in the pivot frame. The tree backend supports circular

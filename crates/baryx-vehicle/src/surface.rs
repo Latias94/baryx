@@ -57,17 +57,25 @@ pub struct VehicleSurfaceTable3d {
 impl VehicleSurfaceTable3d {
     /// Validate once, rejecting duplicate material IDs and negative coefficients.
     pub fn new(mut entries: Vec<VehicleSurface3d>, fallback: VehicleSurface3d) -> Result<Self> {
+        entries.sort_unstable_by_key(|s| s.material_id);
+        Self::from_sorted(entries, fallback)
+    }
+
+    // Wire order is part of the descriptor's canonical representation.
+    pub(crate) fn from_sorted(
+        entries: Vec<VehicleSurface3d>,
+        fallback: VehicleSurface3d,
+    ) -> Result<Self> {
+        require(
+            entries
+                .windows(2)
+                .all(|w| w[0].material_id < w[1].material_id),
+        )?;
         for s in entries.iter().chain([&fallback]) {
             let c = s.coefficients();
             finite(c.into_iter().all(f32::is_finite))?;
             require(c.into_iter().all(|x| x >= 0.))?;
         }
-        entries.sort_unstable_by_key(|s| s.material_id);
-        require(
-            entries
-                .windows(2)
-                .all(|w| w[0].material_id != w[1].material_id),
-        )?;
         Ok(Self { entries, fallback })
     }
     /// Resolve an unknown material to the fallback coefficients and effect.

@@ -751,6 +751,8 @@ impl<P: WorldPos3> Frame<P> {
                 && self.lod_dt_accum >= 0.0
                 && (self.lod_tick_accum == 0 || self.lod_dt_accum > 0.0)
                 && self.wind_time.is_finite()
+                && self.wind_time >= 0.
+                && self.wind_time.to_bits() == flush_subnormal_f32(self.wind_time).to_bits()
                 && self.recenter_offset.is_finite()
                 && self.ref_pos.to_dvec3().is_finite()
                 && self.prev_ref_pos.to_dvec3().is_finite()

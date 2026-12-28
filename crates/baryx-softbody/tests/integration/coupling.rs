@@ -820,6 +820,17 @@ fn rotating_offset_sphere_sweeps_the_mass_center_arc() {
         .unwrap();
     w.set_body_angular_velocity(id, Vec3::Z * (std::f32::consts::FRAC_PI_3 / DT))
         .unwrap();
+    let mut soft = arc_triangle();
+    soft.step(&mut w, DT).unwrap();
+    assert!(
+        soft.manifold()
+            .particle_contacts()
+            .iter()
+            .any(|hit| hit.body == id && hit.impulse.length() > 0.)
+    );
+}
+
+fn arc_triangle() -> SoftBodyController3d {
     let radial = Vec3::new(0.8660254, 0.5, 0.);
     let asset = SoftBodyAsset3d::try_new(
         vec![
@@ -836,7 +847,7 @@ fn rotating_offset_sphere_sweeps_the_mass_center_arc() {
     .unwrap()
     .with_faces(vec![[0, 1, 2]])
     .unwrap();
-    let mut soft = SoftBodyController3d::new(
+    SoftBodyController3d::new(
         asset,
         BodyPose3d::new(radial, Quat::IDENTITY),
         SoftBodyConfig3d {
@@ -846,14 +857,181 @@ fn rotating_offset_sphere_sweeps_the_mass_center_arc() {
             ..Default::default()
         },
     )
+    .unwrap()
+}
+
+#[test]
+fn eccentric_floating_link_sweeps_the_cloth_at_thirty_degrees() {
+    let mut w = World3d::new();
+    w.set_gravity(Vec3::ZERO).unwrap();
+    let pose = Transform3 {
+        p: Vec3::X,
+        q: Quat::IDENTITY,
+    };
+    let mut tree = ArticulationTree::new(
+        Base::Floating(LinkBody::from_diagonal(1., -Vec3::X, Vec3::ONE)),
+        pose,
+    )
     .unwrap();
+    let omega = std::f32::consts::FRAC_PI_3 / DT;
+    tree.set_base_state(
+        pose,
+        SpatialVec6 {
+            linear: Vec3::Y * omega,
+            angular: Vec3::Z * omega,
+        },
+    )
+    .unwrap();
+    let id = w.create_articulation(tree).unwrap();
+    let link = w.articulation_link(id, 0).unwrap();
+    w.attach_articulation_shape(
+        link,
+        ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.025).unwrap())),
+    )
+    .unwrap();
+    let mut soft = arc_triangle();
+    soft.prepare_step(&mut w, DT, &InlineScheduler).unwrap();
+    assert!(soft.manifold().particle_contacts().iter().any(|hit| {
+        w.articulation_shape(hit.shape).unwrap().0 == link && hit.impulse.length() > 0.
+    }));
+    assert!(w.articulation_link_velocity(link).unwrap().angular.z < omega);
+}
+
+#[test]
+fn free_slider_and_particle_share_gravity_until_compensated() {
+    for compensation in [0., 0.5, 1.] {
+        let mut w = World3d::new();
+        w.set_gravity(-Vec3::Y * 10.).unwrap();
+        let tree = sliding_platform(&mut w);
+        w.set_articulation_gravity_compensation(tree, compensation)
+            .unwrap();
+        // Only the middle link is cached. All three masses ride the same free axis.
+        let mut soft = point(Vec3::Y * 0.09999);
+        soft.prepare_step(&mut w, 0.01, &InlineScheduler).unwrap();
+        assert!(!soft.manifold().is_empty());
+        let v = w
+            .articulation_link_velocity(w.articulation_link(tree, 1).unwrap())
+            .unwrap();
+        assert!((v.linear.y + 0.05 * compensation).abs() < 1e-5, "{v:?}");
+        if compensation == 0. {
+            assert!(
+                soft.manifold()
+                    .particle_contacts()
+                    .iter()
+                    .all(|hit| hit.impulse.length() < 1e-6)
+            );
+        }
+    }
+}
+
+#[test]
+fn gravity_prediction_leaves_numerical_quarantine_to_the_host() {
+    let mut w = World3d::new();
+    w.set_gravity(-Vec3::Y * 10.).unwrap();
+    let tree = sliding_platform(&mut w);
+    let link = w.articulation_link(tree, 1).unwrap();
+    w.set_articulation_link_external_wrench(
+        link,
+        SpatialVec6 {
+            linear: -Vec3::Y * 1e24,
+            angular: Vec3::ZERO,
+        },
+    )
+    .unwrap();
+    let mut soft = point(Vec3::Y * 0.09999);
     soft.step(&mut w, DT).unwrap();
-    assert!(
-        soft.manifold()
-            .particle_contacts()
-            .iter()
-            .any(|hit| hit.body == id && hit.impulse.length() > 0.)
-    );
+    assert_eq!(w.events().quarantined.len(), 1);
+    soft.step(&mut w, DT).unwrap();
+    assert!(soft.manifold().is_empty());
+}
+
+#[test]
+fn falling_cloth_skips_a_quarantined_link_across_ticks() {
+    let mut w = World3d::new();
+    let (link, _) = floating_contact(&mut w, false);
+    w.set_articulation_link_external_wrench(
+        link,
+        SpatialVec6 {
+            linear: Vec3::Y * 1e24,
+            angular: Vec3::ZERO,
+        },
+    )
+    .unwrap();
+    w.step(DT).unwrap();
+    assert_eq!(w.events().quarantined.len(), 1);
+    let asset =
+        SoftBodyAsset3d::cloth_grid_with_options(3, 3, 0.05, 1., 0., 0., 0., Some(&[])).unwrap();
+    let mut cloth = SoftBodyController3d::new(
+        asset,
+        BodyPose3d::new(
+            Vec3::new(-0.05, 0.105, 0.05),
+            Quat::from_axis_angle(Vec3::X, std::f32::consts::FRAC_PI_2),
+        ),
+        Default::default(),
+    )
+    .unwrap();
+    for _ in 0..8 {
+        cloth.step(&mut w, DT).unwrap();
+        assert!(cloth.manifold().is_empty());
+    }
+    assert!(cloth.particle_positions().iter().all(|p| p.y < 0.1));
+}
+
+#[test]
+fn off_pivot_tip_speed_wakes_a_slow_hinge() {
+    check_hinge_wake(4., false);
+}
+
+#[test]
+fn slow_hinge_wakes_when_an_uncached_child_moves_fast() {
+    check_hinge_wake(0.25, true);
+}
+
+fn check_hinge_wake(arm: f32, child: bool) {
+    let mut w = World3d::new();
+    w.set_gravity(Vec3::ZERO).unwrap();
+    let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+    tree.add_link(
+        0,
+        Transform3::IDENTITY,
+        LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::ONE),
+        ArticulationJoint::Revolute {
+            axis: Vec3::Z,
+            limits: None,
+            drive: None,
+        },
+        JointState::default(),
+    )
+    .unwrap();
+    if child {
+        tree.add_link(
+            1,
+            Transform3 {
+                p: Vec3::X * 4.,
+                q: Quat::IDENTITY,
+            },
+            LinkBody::from_diagonal(0.01, Vec3::ZERO, Vec3::splat(0.01)),
+            ArticulationJoint::Fixed,
+            JointState::default(),
+        )
+        .unwrap();
+    }
+    let id = w.create_articulation(tree.clone()).unwrap();
+    let link = w.articulation_link(id, 1).unwrap();
+    let mut shape = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.1)).unwrap()));
+    shape.local_transform.p = Vec3::X * arm;
+    w.attach_articulation_shape(link, shape).unwrap();
+    w.restore_articulation_state(id, &tree, true, 1.).unwrap();
+    let mut soft = point(Vec3::new(arm, 0.19999, 0.));
+    soft.apply_particle_impulse(0, -Vec3::Y * 0.1).unwrap();
+    soft.prepare_step(&mut w, DT, &InlineScheduler).unwrap();
+    assert_eq!(w.is_articulation_sleeping(id), Some(false));
+    let twist = w.articulation_link_velocity(link).unwrap();
+    assert!(twist.angular.length() < w.config().sleep_angular_threshold);
+    assert!(twist.angular.length() * 4. > w.config().sleep_linear_threshold);
+    if child {
+        assert!(twist.angular.length() * arm < w.config().sleep_linear_threshold);
+    }
 }
 
 #[test]

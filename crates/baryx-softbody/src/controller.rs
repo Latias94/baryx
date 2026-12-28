@@ -286,6 +286,13 @@ impl<P: WorldPos3> RollbackParticipant<P> for SoftBodyController3d<P> {
     }
 }
 impl<P: WorldPos3> SoftBodyController3d<P> {
+    /// Replace the buffer with one snapshot. Use [RollbackParticipant::capture_state]
+    /// explicitly to append to a shared buffer.
+    pub fn capture_state(&self, out: &mut Vec<u8>) {
+        out.clear();
+        <Self as RollbackParticipant<P>>::capture_state(self, out);
+    }
+
     fn stage_snapshot<'a>(&self, bytes: &'a [u8]) -> Result<&'a [[u8; 4]]> {
         let (base, mask) = if bytes.len() % 4 == 1 {
             let size = self.solver.manual_pins.len() * 4 + 1;

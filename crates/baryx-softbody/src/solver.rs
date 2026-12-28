@@ -416,7 +416,7 @@ impl<P: WorldPos3> Solver<P> {
             }
 
             if has_wind_zones {
-                f.wind_time += h;
+                f.wind_time = flush_subnormal_f32(f.wind_time + h);
             }
             let offset = if f.local_frame_active && f.ref_has_delta {
                 f.prev_ref_pos.sub_to_f32(f.ref_pos) * (1.0 - sub_alpha)

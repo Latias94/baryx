@@ -169,17 +169,9 @@ impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
     }
 
     fn sync_live_articulation_supports(&mut self, live: &[ArticulationLinkId]) {
-        for (i, desc) in self.binding.desc.wheels.iter().enumerate() {
-            if let Some(id) = self.frame.links[i].and_then(|link| link.id)
-                && !live.contains(&id)
-            {
-                let c = self.frame.corners[i];
-                self.frame
-                    .detach(i, desc.suspension.max_length, c.brake, c.brake_used);
-            }
-        }
-        self.pairs
-            .retain(|pair| pair.wheels.iter().all(|&i| self.frame.links[i].is_some()));
+        // A current-tick import still needs explicit rebind. Leave its unbound
+        // witnesses in place so prepare_step suppresses the entire block.
+        self.retain_supports(|id| id.is_none_or(|id| live.contains(&id)));
     }
 
     fn link_jacobian(&self, row: usize, link: ArticulationLinkId) -> (Vec3, Vec3) {
@@ -247,12 +239,13 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
     }
     fn prepare_step(&mut self, ctx: &mut ConstraintStageContext<'_>) {
         self.work.active = false;
-        let f = &self.frame;
-        if f.prepared_tick != Some(ctx.step) || f.setup.dt <= 0. {
+        if self.frame.prepared_tick != Some(ctx.step) {
+            self.retain_supports(|id| id.is_some());
             ctx.rows_mut().fill(Default::default());
             return;
         }
-        if f.links.iter().flatten().any(|support| support.id.is_none()) {
+        let f = &self.frame;
+        if f.setup.dt <= 0. || f.links.iter().flatten().any(|support| support.id.is_none()) {
             ctx.rows_mut().fill(Default::default());
             return;
         }
@@ -466,6 +459,21 @@ impl Drivetrain {
     }
 }
 impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
+    // A pair is valid only while both of its wheel witnesses survive.
+    pub(crate) fn retain_supports(&mut self, keep: impl Fn(Option<ArticulationLinkId>) -> bool) {
+        for (i, desc) in self.binding.desc.wheels.iter().enumerate() {
+            if let Some(link) = self.frame.links[i]
+                && !keep(link.id)
+            {
+                let c = self.frame.corners[i];
+                self.frame
+                    .detach(i, desc.suspension.max_length, c.brake, c.brake_used);
+            }
+        }
+        self.pairs
+            .retain(|pair| pair.wheels.iter().all(|&i| self.frame.links[i].is_some()));
+    }
+
     pub(crate) fn drivetrain(&self) -> Drivetrain {
         self.work.drive
     }

@@ -7,6 +7,69 @@ use baryx_softbody::*;
 mod v05;
 
 #[test]
+fn sliding_link_prediction_reuses_tree_storage() {
+    let _guard = crate::MEASURE.lock().unwrap();
+    let mut world = World3d::new();
+    world.set_gravity(-Vec3::Y * 10.).unwrap();
+    let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+    tree.add_link(
+        0,
+        Transform3::IDENTITY,
+        LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::ONE),
+        ArticulationJoint::Prismatic {
+            axis: Vec3::Y,
+            limits: None,
+            drive: None,
+        },
+        JointState::default(),
+    )
+    .unwrap();
+    let id = world.create_articulation(tree).unwrap();
+    let link = world.articulation_link(id, 1).unwrap();
+    world
+        .attach_articulation_shape(
+            link,
+            ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.1)).unwrap())),
+        )
+        .unwrap();
+    let mut soft = SoftBodyController3d::new(
+        SoftBodyAsset3d::try_new(
+            vec![Vec3::ZERO],
+            vec![1.],
+            vec![0.1],
+            vec![],
+            vec![],
+            vec![],
+        )
+        .unwrap(),
+        BodyPose3d::new(Vec3::Y * 0.19999, Quat::IDENTITY),
+        SoftBodyConfig3d {
+            damping: 0.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut snapshot = World3dSnapshot::default();
+    world.capture_snapshot(&mut snapshot);
+    let mut payload = Vec::new();
+    soft.capture_state(&mut payload);
+    let mut tick = || {
+        soft.step(&mut world, 0.01).unwrap();
+        assert!(!soft.manifold().is_empty());
+        world.restore_snapshot(&snapshot).unwrap();
+        soft.restore_state(&payload).unwrap();
+    };
+    for _ in 0..4 {
+        tick();
+    }
+    let before = COUNTER.counts();
+    for _ in 0..16 {
+        tick();
+    }
+    assert_eq!(before, COUNTER.counts());
+}
+
+#[test]
 fn step_capture_restore_reuse_storage() {
     let _guard = crate::MEASURE.lock().unwrap();
     distant_static_shapes_are_not_candidates();

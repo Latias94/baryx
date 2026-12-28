@@ -553,3 +553,38 @@ fn swapped_live_joints_are_rejected_before_either_slot_changes() {
         Some(replacement)
     );
 }
+
+#[test]
+fn pool_capture_replaces_one_snapshot_and_trait_appends() {
+    let mut pool = RagdollPool3d::new(&mut World3d::new(), asset(1), 1, pose(0.)).unwrap();
+    let mut bytes = Vec::new();
+    pool.capture_state(&mut bytes);
+    let first = bytes.clone();
+    assert!(!first.is_empty());
+    pool.capture_state(&mut bytes);
+    assert_eq!(bytes, first);
+    pool.restore_state(&bytes).unwrap();
+    RollbackParticipant::capture_state(&pool, &mut bytes);
+    assert_eq!(
+        bytes.split_at(first.len()),
+        (first.as_slice(), first.as_slice())
+    );
+}
+
+#[cfg(feature = "articulation")]
+#[test]
+fn articulated_capture_replaces_one_snapshot_and_trait_appends() {
+    let mut ragdoll = ArticulatedRagdoll3d::spawn(&mut World3d::new(), asset(2), pose(0.)).unwrap();
+    let mut bytes = Vec::new();
+    ragdoll.capture_state(&mut bytes);
+    let first = bytes.clone();
+    assert!(!first.is_empty());
+    ragdoll.capture_state(&mut bytes);
+    assert_eq!(bytes, first);
+    ragdoll.restore_state(&bytes).unwrap();
+    RollbackParticipant::capture_state(&ragdoll, &mut bytes);
+    assert_eq!(
+        bytes.split_at(first.len()),
+        (first.as_slice(), first.as_slice())
+    );
+}

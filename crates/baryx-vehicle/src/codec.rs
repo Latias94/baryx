@@ -219,7 +219,7 @@ impl Wire for Arc<VehicleSurfaceTable3d> {
         self.fallback.write(w)
     }
     fn read(r: &mut Reader<'_>) -> Result<Self> {
-        Ok(Arc::new(VehicleSurfaceTable3d::new(
+        Ok(Arc::new(VehicleSurfaceTable3d::from_sorted(
             Vec::read(r)?,
             VehicleSurface3d::read(r)?,
         )?))
@@ -499,6 +499,28 @@ fn precision_tags_and_legacy_world_context_are_checked_independently() {
     }
     check::<Vec3, baryx_3d::DVec3>();
     check::<baryx_3d::DVec3, Vec3>();
+}
+
+#[test]
+fn surface_wire_order_is_canonical() {
+    let entry = |material_id| VehicleSurface3d {
+        material_id,
+        ..Default::default()
+    };
+    let table =
+        Arc::new(VehicleSurfaceTable3d::new(alloc::vec![entry(7), entry(2)], entry(0)).unwrap());
+    let mut bytes = Vec::new();
+    table.write(&mut Writer::new(&mut bytes)).unwrap();
+    let decoded = Arc::<VehicleSurfaceTable3d>::read(&mut Reader::new(&bytes)).unwrap();
+    assert_eq!(decoded.entries, [entry(2), entry(7)]);
+    let mut encoded = Vec::new();
+    decoded.write(&mut Writer::new(&mut encoded)).unwrap();
+    assert_eq!(encoded, bytes);
+    bytes.clear();
+    let mut writer = Writer::new(&mut bytes);
+    alloc::vec![entry(7), entry(2)].write(&mut writer).unwrap();
+    entry(0).write(&mut writer).unwrap();
+    assert!(Arc::<VehicleSurfaceTable3d>::read(&mut Reader::new(&bytes)).is_err());
 }
 
 #[test]

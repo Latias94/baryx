@@ -343,6 +343,13 @@ pub struct RagdollPool3d<P: WorldPos3 = Vec3> {
 }
 
 impl<P: WorldPos3> RagdollPool3d<P> {
+    /// Replace the buffer with one snapshot. Use [RollbackParticipant::capture_state]
+    /// explicitly to append to a shared buffer.
+    pub fn capture_state(&self, out: &mut Vec<u8>) {
+        out.clear();
+        <Self as RollbackParticipant<P>>::capture_state(self, out);
+    }
+
     /// Preallocates every body and joint, parks the slots, and prepares rollback storage.
     /// Call before taking gameplay snapshots. Use an origin clear of invalid world bounds.
     pub fn new(

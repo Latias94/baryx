@@ -406,3 +406,20 @@ fn cleared_wind_clock_survives_binary_replay() {
     assert_eq!(a.state_digest(), b.state_digest());
     assert_eq!(a.particle_positions(), b.particle_positions());
 }
+
+#[test]
+fn soft_body_capture_replaces_one_snapshot_and_trait_appends() {
+    let mut soft = make(Vec3::ZERO);
+    let mut bytes = Vec::new();
+    soft.capture_state(&mut bytes);
+    let first = bytes.clone();
+    assert!(!first.is_empty());
+    soft.capture_state(&mut bytes);
+    assert_eq!(bytes, first);
+    soft.restore_state(&bytes).unwrap();
+    RollbackParticipant::capture_state(&soft, &mut bytes);
+    assert_eq!(
+        bytes.split_at(first.len()),
+        (first.as_slice(), first.as_slice())
+    );
+}
