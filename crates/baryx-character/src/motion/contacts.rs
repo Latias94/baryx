@@ -5,7 +5,7 @@ use super::{
 };
 use crate::state::{
     ActiveContacts, CharacterContact, CharacterContactListener, GroundState, Position, Result,
-    Runtime, Tuning, Vector, finite,
+    Runtime, Tuning, Vector, cmp_active_priority, finite,
 };
 use alloc::vec::Vec;
 use baryx_core::solver_sets::BodyType;
@@ -334,13 +334,7 @@ fn reduce_and_record_hits<V: Vector, P: Position<V>>(
     reduced: &mut Vec<Hit<V, P>>,
     active: &mut ActiveContacts<V, P>,
 ) -> bool {
-    raw.sort_unstable_by(|a, b| {
-        a.contact
-            .is_sensor
-            .cmp(&b.contact.is_sensor)
-            .then_with(|| a.contact.separation.total_cmp(&b.contact.separation))
-            .then_with(|| a.contact.identity_key().cmp(&b.contact.identity_key()))
-    });
+    raw.sort_unstable_by(|a, b| cmp_active_priority(&a.contact, &b.contact));
     reduced.clear();
     let mut exceeded = false;
     let mut counts = [1u32; 256];

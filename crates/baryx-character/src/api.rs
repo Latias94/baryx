@@ -245,6 +245,19 @@ macro_rules! controller_accessors {
                     .is_some_and(|contact| contact.peer == Some(id))
                 {
                     self.state.detach();
+                } else if self.state.ground == GroundState::OnGround
+                    && self.has_collided_with_peer(id)
+                {
+                    let cfg = self.state.tuning(self.static_cfg);
+                    let shape_mid = super::geometry::mid_up(self.shape(), self.rotation, cfg.up);
+                    motion::remove_peer_carry(
+                        cfg,
+                        &mut self.state,
+                        self.active_contacts.as_slice(),
+                        id,
+                        self.rotation,
+                        shape_mid,
+                    );
                 }
                 self.active_contacts
                     .entries

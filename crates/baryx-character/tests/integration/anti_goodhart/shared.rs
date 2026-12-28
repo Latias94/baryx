@@ -625,6 +625,75 @@ fn peer_support_and_active_contacts_require_canonical_handles_and_distinct_ident
 }
 
 #[test]
+fn excluding_secondary_peer_removes_its_carry_without_detaching_primary() {
+    let mut w = W::new();
+    sync(&mut w);
+    let primary = Player::new(Settings::new(ball(V::ZERO)), V::ZERO).unwrap();
+    let mut secondary = primary.clone();
+    secondary.set_relative_velocity(V::X * 2.).unwrap();
+    let mut ch = Player::new(Settings::new(ball(V::ZERO)), V::Y * 0.64).unwrap();
+    ch.refresh_contacts_with(
+        &w.query_view().unwrap(),
+        &[primary.as_peer(1), secondary.as_peer(2)],
+        &mut baryx_character::DefaultContactListener,
+    )
+    .unwrap();
+    assert_eq!(ch.ground_contact().unwrap().peer, Some(1));
+    assert!(ch.has_collided_with_peer(2));
+    assert_eq!(ch.ground_velocity(), V::X);
+    assert_eq!(ch.linear_velocity(), V::X);
+
+    let built = ch.clone().with_peer_id(2);
+    ch.set_peer_id(Some(2));
+    assert_eq!(ch.ground_state(), Ground::OnGround);
+    assert_eq!(ch.ground_contact().unwrap().peer, Some(1));
+    assert!(ch.has_collided_with_peer(1));
+    assert!(!ch.has_collided_with_peer(2));
+    assert_eq!(ch.ground_velocity(), V::ZERO);
+    assert_eq!(ch.linear_velocity(), V::ZERO);
+    assert_eq!(ch.state_digest(), built.state_digest());
+}
+
+#[test]
+#[cfg(feature = "f64-world")]
+fn excluding_peers_after_restore_averages_only_remaining_ground_contacts() {
+    let mut w = W64::new();
+    w.sync_queries().unwrap();
+    let origin = P64::splat(50_000.);
+    let floor = Player::new(Settings::new(ball(V::ZERO)), origin).unwrap();
+    let mut ch = Player::new(Settings::new(ball(V::ZERO)), origin.offset(V::Y * 0.64)).unwrap();
+    let mut peers = [
+        floor.as_peer(1),
+        floor.as_peer(2),
+        floor.as_peer(3),
+        floor.as_peer(4),
+    ];
+    peers[1].linear_velocity = V::X * 2.;
+    peers[2].linear_velocity = V::X * 10.;
+    peers[3].position = ch.position().offset(V::X * 0.64);
+    peers[3].linear_velocity = V::Y * 8.;
+    ch.refresh_contacts_with(
+        &w.query_view().unwrap(),
+        &peers,
+        &mut baryx_character::DefaultContactListener,
+    )
+    .unwrap();
+    assert!(ch.has_collided_with_peer(4));
+    assert_eq!(ch.ground_velocity(), V::X * 4.);
+    let mut bytes = Vec::new();
+    ch.capture_state(&mut bytes);
+    ch.set_position(P64::ZERO).unwrap();
+    ch.restore_state(&bytes).unwrap();
+
+    ch.set_peer_id(Some(2));
+    assert_eq!(ch.ground_velocity(), V::X * 5.);
+    ch.set_peer_id(Some(3));
+    assert_eq!(ch.ground_velocity(), V::ZERO);
+    assert_eq!(ch.ground_contact().unwrap().peer, Some(1));
+    assert_eq!(ch.ground_state(), Ground::OnGround);
+}
+
+#[test]
 fn adopting_support_peer_id_drops_cached_contacts_and_prevents_airborne_drift() {
     let mut w = W::new();
     sync(&mut w);

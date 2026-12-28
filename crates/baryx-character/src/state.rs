@@ -711,7 +711,7 @@ impl<V: Vector, P: Position<V>> ActiveContacts<V, P> {
     }
 }
 
-fn cmp_active_priority<V, P>(
+pub(crate) fn cmp_active_priority<V, P>(
     a: &CharacterContact<V, P>,
     b: &CharacterContact<V, P>,
 ) -> CmpOrdering {

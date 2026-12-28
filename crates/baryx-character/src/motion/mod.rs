@@ -26,7 +26,7 @@ use baryx_foundation::id::BodyId;
 use baryx_foundation::math::abs_f32;
 
 pub(crate) use self::contacts::{evaluate_sweep_hit, refresh_contacts, refresh_velocity};
-pub(crate) use self::ground::{install_ground, stick_to_floor};
+pub(crate) use self::ground::{install_ground, remove_peer_carry, stick_to_floor};
 pub(crate) use self::probes::{
     can_reach_offset, can_reach_shape_switch, generate_clearance_offsets, probe_ledge, swap_shape,
 };

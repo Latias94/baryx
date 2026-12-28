@@ -11,6 +11,8 @@ mod d2 {
         foundation::math::{Rot2 as Q, Vec2 as V},
         geom::{Box2d, Capsule2d, Circle2d, Shape2d as Shape},
     };
+    #[cfg(feature = "f64-world")]
+    use baryx_2d::{World2dF64 as W64, foundation::math::DVec2 as P64};
     use baryx_character::{
         CharacterSettings2d as Settings, CharacterVirtual2d as Player, GroundState2d as Ground,
     };
@@ -125,6 +127,8 @@ mod d3 {
         BodyDesc3d as Body, BodyId, Box3d, Capsule3d, CommandBuffer3d as Commands, Quat as Q,
         Shape3d as Shape, ShapeDesc3d as Fixture, Sphere3d, Vec3 as V, World3d as W,
     };
+    #[cfg(feature = "f64-world")]
+    use baryx_3d::{DVec3 as P64, World3dF64 as W64};
     use baryx_character::{
         CharacterSettings3d as Settings, CharacterVirtual3d as Player, GroundState3d as Ground,
     };

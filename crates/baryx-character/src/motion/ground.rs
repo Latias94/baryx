@@ -4,8 +4,8 @@ use super::{
     Carrier, CastStatus, DEPART_DEADBAND, GROUND_AVG_MIN_COS, Hit, Rotation, Scene, Scratch,
 };
 use crate::state::{
-    ActiveContacts, CharacterContact, CharacterContactListener, GroundState, Position, Result,
-    Runtime, Surface, Tuning, Vector, finite,
+    ActiveContacts, CharacterContact, CharacterContactListener, GroundState, MAX_ACTIVE_CONTACTS,
+    Position, Result, Runtime, Surface, Tuning, Vector, cmp_active_priority, finite,
 };
 use baryx_core::solver_sets::BodyType;
 use baryx_foundation::math::{max_f32, min_f32};
@@ -36,6 +36,68 @@ fn in_supporting_volume<V: Vector, P: Position<V>, R: Rotation<V>>(
     let shape_local_p = local_p - cfg.shape_offset;
     let local_up = rotation.inverse().apply(cfg.up);
     shape_local_p.dot(local_up) <= shape_mid_up + cfg.tolerance
+}
+
+/// Rebuild carry from the individual witnesses before dropping a secondary peer.
+pub(crate) fn remove_peer_carry<V: Vector, P: Position<V>, R: Rotation<V>>(
+    cfg: Tuning<V>,
+    state: &mut Runtime<V, P>,
+    active: &[CharacterContact<V, P>],
+    peer: u64,
+    rotation: R,
+    shape_mid: f32,
+) {
+    let Some(support) = &mut state.support else {
+        return;
+    };
+    let primary = active
+        .iter()
+        .find(|c| c.identity_key() == support.identity_key());
+    // A promoted groove averages upward contacts, including steep faces.
+    let groove = primary.is_some_and(|c| cfg.steep(c.surface_normal));
+    let contributes = |c: &CharacterContact<V, P>| {
+        c.had_collision
+            && !c.is_sensor
+            && c.can_push_character
+            && cfg.in_support_band(c.separation)
+            && c.surface_normal.dot(cfg.up) >= GROUND_AVG_MIN_COS
+            && c.normal.dot(cfg.up) > 1e-3
+            && (groove || !cfg.steep(c.surface_normal))
+            && in_supporting_volume(cfg, state.position, rotation, shape_mid, c.position)
+    };
+    if !active
+        .iter()
+        .any(|c| c.peer == Some(peer) && contributes(c))
+    {
+        return;
+    }
+
+    // Active contacts are canonicalized by identity. Restore the gather order for
+    // bit-identical sums without mutating the rollback cache or allocating.
+    let mut remaining = [&*support; MAX_ACTIVE_CONTACTS];
+    let mut count = 0;
+    for c in active {
+        if c.peer != Some(peer) && contributes(c) {
+            remaining[count] = c;
+            count += 1;
+        }
+    }
+    let velocity = if count > 1 {
+        let contacts = &mut remaining[..count];
+        contacts.sort_unstable_by(|a, b| cmp_active_priority(a, b));
+        let sum = contacts
+            .iter()
+            .fold(V::ZERO, |sum, c| (sum + c.velocity).clean());
+        (sum * (1.0 / count as f32)).clean()
+    } else {
+        // The bounded cache can evict the primary. Never reuse its old average.
+        primary.map_or(V::ZERO, |c| c.velocity)
+    };
+    support.velocity = if (state.velocity + velocity).finite() {
+        velocity
+    } else {
+        V::ZERO
+    };
 }
 
 #[allow(clippy::too_many_arguments)]
