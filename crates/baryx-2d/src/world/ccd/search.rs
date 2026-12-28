@@ -1,7 +1,7 @@
 //! Candidate casts, frozen-target recasts and impact selection.
 use super::swept::{Support, fraction_plus_slop};
 use super::*;
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     // Other bullets may now strike a body that stopped short of its
     // predicted path. Recast just the unconsumed interval against its TOI pose.
     pub(super) fn recast_clamped(
@@ -552,6 +552,7 @@ impl World2d {
         })
     }
 }
+
 #[test]
 fn switching_corner_preserves_plunging_arm() {
     let mut w = World2d::try_with_config(Vec2::ZERO, Default::default()).unwrap();

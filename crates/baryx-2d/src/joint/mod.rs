@@ -7,9 +7,7 @@ mod solve;
 #[cfg(test)]
 mod tests;
 
-pub use desc::{
-    BreakableJointDesc2d, JointDesc2d, JointKind2d, JointOptions2d, JointSpring2d, LimitSpring2d,
-};
+pub use desc::{JointDesc2d, JointKind2d, JointSpring2d, LimitSpring2d};
 
 use baryx_core::solver_sets::Softness;
 use baryx_foundation::id::BodyId;
@@ -26,7 +24,7 @@ pub(crate) struct JointRecord2d {
     /// Whether this joint slot is alive.
     pub alive: bool,
     /// Joint definition.
-    pub desc: JointOptions2d,
+    pub desc: JointDesc2d,
     /// Optional unified spring overlay (for `Revolute`, `Prismatic`, or `Distance`).
     pub spring: Option<JointSpring2d>,
     /// Cached linear warm-start impulse.
@@ -46,7 +44,7 @@ impl Default for JointRecord2d {
         Self {
             alive: false,
             last_h: 0.0,
-            desc: JointDesc2d::revolute(BodyId::NULL, BodyId::NULL, Vec2::ZERO, Vec2::ZERO).into(),
+            desc: JointDesc2d::revolute(BodyId::NULL, BodyId::NULL, Vec2::ZERO, Vec2::ZERO),
             spring: None,
             linear_impulse: Vec2::ZERO,
             angular_impulse: 0.0,
@@ -68,7 +66,7 @@ pub(crate) struct ReactionPeak {
     pub h: f32,
 }
 impl ReactionPeak {
-    pub fn new(desc: &JointOptions2d) -> Self {
+    pub fn new(desc: &JointDesc2d) -> Self {
         Self {
             enabled: desc.breakable(),
             ..Self::default()

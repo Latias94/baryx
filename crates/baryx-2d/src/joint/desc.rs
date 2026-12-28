@@ -219,6 +219,14 @@ pub struct JointDesc2d {
     pub collide_connected: bool,
     /// Opaque 64-bit caller metadata.
     pub user_data: u64,
+    /// Maximum force in newtons, or no force limit.
+    pub break_force: Option<f32>,
+    /// Maximum torque in newton metres, or no torque limit.
+    pub break_torque: Option<f32>,
+    /// Independent compliance for revolute, prismatic or distance limits.
+    pub limit_spring: Option<LimitSpring2d>,
+    /// Maximum linear reaction impulse per substep, in N s.
+    pub break_impulse: Option<f32>,
 }
 
 /// Compliance applied only to the active joint stop, independent of the drive spring.
@@ -239,42 +247,7 @@ impl LimitSpring2d {
     }
 }
 
-/// Additional joint settings. Both older descriptor types convert with no options set.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct JointOptions2d {
-    /// Geometry, drive, and reaction limits.
-    pub descriptor: BreakableJointDesc2d,
-    /// Independent compliance for revolute, prismatic or distance limits.
-    pub limit_spring: Option<LimitSpring2d>,
-    /// Maximum linear reaction impulse per substep, in N s.
-    pub break_impulse: Option<f32>,
-}
-impl From<BreakableJointDesc2d> for JointOptions2d {
-    fn from(descriptor: BreakableJointDesc2d) -> Self {
-        Self {
-            descriptor,
-            limit_spring: None,
-            break_impulse: None,
-        }
-    }
-}
-impl From<JointDesc2d> for JointOptions2d {
-    fn from(d: JointDesc2d) -> Self {
-        BreakableJointDesc2d::from(d).into()
-    }
-}
-impl core::ops::Deref for JointOptions2d {
-    type Target = BreakableJointDesc2d;
-    fn deref(&self) -> &Self::Target {
-        &self.descriptor
-    }
-}
-impl core::ops::DerefMut for JointOptions2d {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.descriptor
-    }
-}
-impl JointOptions2d {
+impl JointDesc2d {
     /// Set independent stop compliance.
     pub fn with_limit_spring(mut self, spring: LimitSpring2d) -> Self {
         self.limit_spring = Some(spring);
@@ -297,12 +270,14 @@ impl JointOptions2d {
     }
     /// Whether any reaction threshold is configured.
     pub fn breakable(&self) -> bool {
-        self.break_impulse.is_some() || self.descriptor.breakable()
+        self.break_impulse.is_some() || self.has_reaction_limits()
     }
     pub(crate) fn validate_limits(&self) -> Result<(), baryx_foundation::error::PhysicsError> {
         use baryx_foundation::error::PhysicsError;
-        self.descriptor.validate_limits()?;
-        if let Some(x) = self.break_impulse {
+        for x in [self.break_force, self.break_torque, self.break_impulse]
+            .into_iter()
+            .flatten()
+        {
             if !x.is_finite() {
                 return Err(PhysicsError::NonFinite);
             }
@@ -328,101 +303,14 @@ impl JointOptions2d {
         }
         Ok(())
     }
-}
-
-/// A [JointDesc2d] with optional reaction limits. Kept separate so existing
-/// exhaustive descriptor literals remain valid. Both forms can be passed to create_joint.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BreakableJointDesc2d {
-    /// Joint geometry and drive parameters.
-    pub joint: JointDesc2d,
-    /// Maximum force in newtons, or no force limit.
-    pub break_force: Option<f32>,
-    /// Maximum torque in newton metres, or no torque limit.
-    pub break_torque: Option<f32>,
-}
-impl core::ops::Deref for BreakableJointDesc2d {
-    type Target = JointDesc2d;
-    fn deref(&self) -> &JointDesc2d {
-        &self.joint
-    }
-}
-impl core::ops::DerefMut for BreakableJointDesc2d {
-    fn deref_mut(&mut self) -> &mut JointDesc2d {
-        &mut self.joint
-    }
-}
-impl From<JointDesc2d> for BreakableJointDesc2d {
-    fn from(joint: JointDesc2d) -> Self {
-        Self {
-            joint,
-            break_force: None,
-            break_torque: None,
-        }
-    }
-}
-impl BreakableJointDesc2d {
-    /// Attach independent limit compliance, preserving the drive.
-    pub fn with_limit_spring(self, spring: LimitSpring2d) -> JointOptions2d {
-        JointOptions2d::from(self).with_limit_spring(spring)
-    }
-    /// Set a linear impulse threshold in N s.
-    pub fn with_break_impulse(self, impulse: f32) -> JointOptions2d {
-        JointOptions2d::from(self).with_break_impulse(impulse)
-    }
-    /// Whether either threshold is configured.
-    pub fn breakable(&self) -> bool {
+    // The v1 reaction section predates impulse limits.
+    pub(crate) fn has_reaction_limits(&self) -> bool {
         self.break_force.is_some() || self.break_torque.is_some()
-    }
-    /// Set the force limit in newtons.
-    pub fn with_break_force(mut self, force: f32) -> Self {
-        self.break_force = Some(force);
-        self
-    }
-    /// Set the torque limit in newton metres.
-    pub fn with_break_torque(mut self, torque: f32) -> Self {
-        self.break_torque = Some(torque);
-        self
-    }
-    pub(crate) fn validate_limits(&self) -> Result<(), baryx_foundation::error::PhysicsError> {
-        use baryx_foundation::error::PhysicsError;
-        for x in [self.break_force, self.break_torque].into_iter().flatten() {
-            if !x.is_finite() {
-                return Err(PhysicsError::NonFinite);
-            }
-            if x <= 0. {
-                return Err(PhysicsError::InvalidParameter);
-            }
-        }
-        Ok(())
-    }
-}
-impl JointDesc2d {
-    /// Attach independent limit compliance, preserving the drive.
-    pub fn with_limit_spring(self, spring: LimitSpring2d) -> JointOptions2d {
-        JointOptions2d::from(self).with_limit_spring(spring)
-    }
-    /// Set a linear impulse threshold in N s.
-    pub fn with_break_impulse(self, impulse: f32) -> JointOptions2d {
-        JointOptions2d::from(self).with_break_impulse(impulse)
     }
     /// Associates opaque host metadata with this joint.
     pub const fn with_user_data(mut self, data: u64) -> Self {
         self.user_data = data;
         self
-    }
-
-    /// Plain descriptors have no reaction limits.
-    pub fn breakable(&self) -> bool {
-        false
-    }
-    /// Add a force limit in newtons, validated at creation.
-    pub fn with_break_force(self, force: f32) -> BreakableJointDesc2d {
-        BreakableJointDesc2d::from(self).with_break_force(force)
-    }
-    /// Add a torque limit in newton metres, validated at creation.
-    pub fn with_break_torque(self, torque: f32) -> BreakableJointDesc2d {
-        BreakableJointDesc2d::from(self).with_break_torque(torque)
     }
 
     /// Creates a revolute (hinge) joint descriptor with sensible rigid defaults.
@@ -451,6 +339,10 @@ impl JointDesc2d {
             damping_ratio: 1.0,
             collide_connected: false,
             user_data: 0,
+            break_force: None,
+            break_torque: None,
+            break_impulse: None,
+            limit_spring: None,
         }
     }
 
@@ -477,6 +369,10 @@ impl JointDesc2d {
             damping_ratio: 1.0,
             collide_connected: false,
             user_data: 0,
+            break_force: None,
+            break_torque: None,
+            break_impulse: None,
+            limit_spring: None,
         }
     }
 
@@ -500,6 +396,10 @@ impl JointDesc2d {
             damping_ratio: 1.0,
             collide_connected: false,
             user_data: 0,
+            break_force: None,
+            break_torque: None,
+            break_impulse: None,
+            limit_spring: None,
         }
     }
 
@@ -531,6 +431,10 @@ impl JointDesc2d {
             damping_ratio: 1.0,
             collide_connected: false,
             user_data: 0,
+            break_force: None,
+            break_torque: None,
+            break_impulse: None,
+            limit_spring: None,
         }
     }
 
@@ -563,6 +467,10 @@ impl JointDesc2d {
             damping_ratio: 1.0,
             collide_connected: false,
             user_data: 0,
+            break_force: None,
+            break_torque: None,
+            break_impulse: None,
+            limit_spring: None,
         }
     }
 
@@ -578,6 +486,10 @@ impl JointDesc2d {
             damping_ratio: 1.0,
             collide_connected: false,
             user_data: 0,
+            break_force: None,
+            break_torque: None,
+            break_impulse: None,
+            limit_spring: None,
         }
     }
 
@@ -600,6 +512,10 @@ impl JointDesc2d {
             damping_ratio: 1.0,
             collide_connected: false,
             user_data: 0,
+            break_force: None,
+            break_torque: None,
+            break_impulse: None,
+            limit_spring: None,
         }
     }
 
@@ -631,6 +547,10 @@ impl JointDesc2d {
             damping_ratio: 1.0,
             collide_connected: false,
             user_data: 0,
+            break_force: None,
+            break_torque: None,
+            break_impulse: None,
+            limit_spring: None,
         }
     }
 

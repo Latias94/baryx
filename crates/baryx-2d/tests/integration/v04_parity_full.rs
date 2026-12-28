@@ -1586,7 +1586,7 @@ fn layer3_far_origin_world2d_f64_wheel_chain_explode_wind_kinematic_and_pull_ste
                 w.step_with_scheduler(DT, &InlineScheduler).unwrap();
             }
             if step == 20 {
-                w.shift_origin(DVec2::new(1000.0, -500.0)).unwrap();
+                w.rebase_local_origin(DVec2::new(1000.0, -500.0)).unwrap();
             }
         }
 

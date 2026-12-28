@@ -376,7 +376,7 @@ impl Custom2d {
         &mut self,
         body_ids: &IdPool,
         body_slots: &PagedCowVec<BodySlot, 256>,
-        bodies: &[BodyData2d],
+        bodies: &crate::world::BodyStore<impl crate::WorldPos2>,
     ) -> Result<(), PhysicsError> {
         for b in &mut self.blocks {
             if b.object.bodies() != b.permanent {
@@ -407,7 +407,7 @@ impl Custom2d {
         &self,
         body_ids: &IdPool,
         body_slots: &PagedCowVec<BodySlot, 256>,
-        bodies: &[BodyData2d],
+        bodies: &crate::world::BodyStore<impl crate::WorldPos2>,
         wake_queue: &mut Vec<usize>,
     ) {
         for b in &self.blocks {
@@ -456,10 +456,10 @@ impl Custom2d {
 
     pub(super) fn connect(
         &self,
-        islands: &mut IslandTracker,
+        islands: &mut ActiveIslands,
         body_ids: &IdPool,
         body_slots: &PagedCowVec<BodySlot, 256>,
-        bodies: &[BodyData2d],
+        bodies: &crate::world::BodyStore<impl crate::WorldPos2>,
         dense: &[u32],
     ) {
         for b in &self.blocks {
@@ -490,7 +490,7 @@ impl Custom2d {
     pub(super) fn sleep_preventing_bodies<'a>(
         &'a self,
         body_ids: &'a IdPool,
-        bodies: &'a [BodyData2d],
+        bodies: &'a crate::world::BodyStore<impl crate::WorldPos2>,
     ) -> impl Iterator<Item = BodyId> + 'a {
         self.blocks
             .iter()
@@ -503,7 +503,7 @@ impl Custom2d {
         &mut self,
         body_ids: &IdPool,
         body_slots: &PagedCowVec<BodySlot, 256>,
-        bodies: &[BodyData2d],
+        bodies: &crate::world::BodyStore<impl crate::WorldPos2>,
         dense: &[u32],
         scratch: &ScratchSolver2d,
         graph: &mut ConstraintGraph,
@@ -856,7 +856,7 @@ impl Custom2d {
         r: &mut BinaryReader<'_>,
         budget: &mut BinaryBudget,
         reg: &CustomConstraintRegistry2d,
-        world: &World2d,
+        world: &World2dCore<impl WorldPos2>,
     ) -> Result<Self, PhysicsError> {
         let limits = budget.limits();
         let next = r.u64()?;
@@ -989,7 +989,11 @@ impl Custom2d {
 
 impl CustomBlock2d {
     #[inline]
-    fn block_is_active(&self, body_ids: &IdPool, bodies: &[BodyData2d]) -> bool {
+    fn block_is_active(
+        &self,
+        body_ids: &IdPool,
+        bodies: &crate::world::BodyStore<impl crate::WorldPos2>,
+    ) -> bool {
         !self.object.bodies().iter().any(|&id| {
             !body_ids.is_valid(id.index, id.generation)
                 || bodies[id.index as usize].disabled
@@ -1120,7 +1124,7 @@ fn validate_custom_rows(rows: &[ConstraintRow]) -> Result<(), PhysicsError> {
     Ok(())
 }
 
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Number of active world-owned constraint blocks.
     pub fn custom_constraint_count(&self) -> usize {
         self.custom.blocks.len()
@@ -1249,50 +1253,5 @@ impl World2d {
         }
         self.flush_wakes();
         self.custom.blocks[i].object.any().downcast_mut()
-    }
-}
-
-#[cfg(feature = "f64-world")]
-impl World2dF64 {
-    /// Number of active world-owned constraint blocks.
-    pub fn custom_constraint_count(&self) -> usize {
-        self.inner.custom_constraint_count()
-    }
-    /// Resolve a serialized ordinal to a handle bound to this world.
-    pub fn constraint_handle(&self, ordinal: u64) -> Option<UserConstraintId> {
-        self.inner.constraint_handle(ordinal)
-    }
-
-    /// Registers a registry-serializable K-body [`UserConstraint2d`] block.
-    #[inline]
-    pub fn add_custom_constraint<T: UserConstraint2d + Clone + 'static>(
-        &mut self,
-        object: T,
-    ) -> Result<UserConstraintId, PhysicsError> {
-        self.inner.add_custom_constraint(object)
-    }
-
-    /// Removes a previously registered [`UserConstraint2d`] block.
-    #[inline]
-    pub fn remove_custom_constraint(&mut self, id: UserConstraintId) -> Result<(), PhysicsError> {
-        self.inner.remove_custom_constraint(id)
-    }
-
-    /// Borrows a live registered [`UserConstraint2d`] by ID and concrete type.
-    #[inline]
-    pub fn custom_constraint<T: UserConstraint2d + 'static>(
-        &self,
-        id: UserConstraintId,
-    ) -> Option<&T> {
-        self.inner.custom_constraint(id)
-    }
-
-    /// Mutably borrows a live registered [`UserConstraint2d`] by ID and concrete type.
-    #[inline]
-    pub fn custom_constraint_mut<T: UserConstraint2d + 'static>(
-        &mut self,
-        id: UserConstraintId,
-    ) -> Option<&mut T> {
-        self.inner.custom_constraint_mut(id)
     }
 }

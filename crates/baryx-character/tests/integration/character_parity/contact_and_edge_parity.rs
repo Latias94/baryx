@@ -320,7 +320,7 @@ mod d2 {
         world
             .attach_shape(ledge, ShapeDesc2d::new(rect(Vec2::new(1.0, 0.5))))
             .unwrap();
-        world.shift_origin(origin).unwrap();
+        world.rebase_local_origin(origin).unwrap();
         world.sync_queries().unwrap();
         let query = world.query_view().unwrap();
 

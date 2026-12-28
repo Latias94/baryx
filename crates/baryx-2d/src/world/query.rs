@@ -68,7 +68,12 @@ impl QueryFilter2d {
         }
         Ok(self)
     }
-    pub(super) fn accepts(&self, w: &World2d, index: u32, s: &ShapeRecord2d) -> bool {
+    pub(super) fn accepts(
+        &self,
+        w: &World2dCore<impl WorldPos2>,
+        index: u32,
+        s: &ShapeRecord2d,
+    ) -> bool {
         #[cfg(all(test, feature = "std", feature = "f64-world"))]
         super::tests::FILTER_VISITS.with(|v| v.set(v.get() + 1));
         self.body_types & !7 == 0
@@ -137,10 +142,10 @@ impl QueryView2d<'_> {
 impl QueryView2d<'_, World2dF64> {
     /// Resolve a live fixture generation in constant time.
     pub fn shape_owner(&self, id: ShapeId) -> Option<BodyId> {
-        if !self.world.inner.shape_ids.is_valid(id.index, id.generation) {
+        if !self.world.shape_ids.is_valid(id.index, id.generation) {
             return None;
         }
-        Some(self.world.inner.shapes.get(id.index as usize)?.body_id)
+        Some(self.world.shapes.get(id.index as usize)?.body_id)
     }
 }
 impl<W> core::ops::Deref for QueryView2d<'_, W> {
@@ -205,11 +210,10 @@ pub struct WorldPointProjection2d<P = Vec2> {
     pub distance: f32,
 }
 
-struct Frame<'a> {
-    world: &'a World2d,
+struct Frame<'a, P: WorldPos2 = Vec2> {
+    world: &'a World2dCore<P>,
     anchor: DVec2,
     local: Vec2,
-    positions: Option<&'a [DVec2]>,
 }
 impl World2d {
     fn frame(&self, p: Vec2) -> Frame<'_> {
@@ -217,18 +221,16 @@ impl World2d {
             world: self,
             anchor: DVec2::ZERO.offset(p),
             local: p,
-            positions: None,
         }
     }
 }
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
-    fn frame(&self, p: DVec2) -> Frame<'_> {
+    fn frame(&self, p: DVec2) -> Frame<'_, DVec2> {
         Frame {
-            world: &self.inner,
+            world: self,
             anchor: p,
             local: p.sub_to_f32(self.origin),
-            positions: Some(&self.world_positions),
         }
     }
 }
@@ -246,7 +248,7 @@ impl Offset for DVec2 {
         self.offset(d)
     }
 }
-impl Frame<'_> {
+impl<Pos: WorldPos2> Frame<'_, Pos> {
     fn validate_origin(&self) -> Res<()> {
         if !self.local.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -256,17 +258,19 @@ impl Frame<'_> {
     fn offset(&self, s: &ShapeRecord2d) -> DVec2 {
         let i = s.body_id.index as usize;
         let tf = self.world.bodies[i].transform;
-        let p = self
-            .positions
-            .map_or_else(|| DVec2::ZERO.offset(tf.p), |positions| positions[i]);
-        DVec2::new(p.x - self.anchor.x, p.y - self.anchor.y)
-            .offset(tf.q.rotate(s.local_transform.p))
+        let p = if Pos::DOUBLE {
+            self.world.bodies.position(i)
+        } else {
+            DVec2::from(tf.p)
+        };
+        (p - self.anchor).offset(tf.q.rotate(s.local_transform.p))
     }
     fn position(&self, i: usize) -> Vec2 {
-        self.positions.map_or_else(
-            || self.world.bodies[i].transform.p - self.local,
-            |p| p[i].sub_to_f32(self.anchor),
-        )
+        if Pos::DOUBLE {
+            self.world.bodies.position(i).sub_to_f32(self.anchor)
+        } else {
+            self.world.bodies[i].transform.p - self.local
+        }
     }
     fn arm(&self, id: BodyId) -> Option<(&BodyData2d, Vec2)> {
         let w = self.world;
@@ -695,15 +699,6 @@ fn is_hidden_by_patch(e: &SweepSample2d, f: &CoplanarPatch2d, d: Vec2) -> bool {
 macro_rules! queries {
     ($world:ty,$point:ty,$transform:ty) => {
         impl $world {
-            /// Borrow the current query trees, including edits since the last step.
-            pub fn query_view(&self) -> Res<QueryView2d<'_, Self>> {
-                let frame = self.frame(<$point>::ZERO);
-                Ok(QueryView2d {
-                    world: self,
-                    epoch: frame.world.epoch,
-                    kind: frame.world.epoch_kind,
-                })
-            }
             /// Predicted point velocity including rotation around the current center of mass.
             pub fn try_predicted_velocity_at_point(
                 &self,
@@ -1237,7 +1232,7 @@ macro_rules! queries {
                                 tree,
                                 frame.local,
                                 distance,
-                                frame.positions.is_some(),
+                                <$point as WorldPos2>::DOUBLE,
                             )
                         };
                         tree.visit_closest_point(
@@ -1263,3 +1258,14 @@ macro_rules! queries {
 queries!(World2d, Vec2, Transform2);
 #[cfg(feature = "f64-world")]
 queries!(World2dF64, DVec2, WorldTransform2F64);
+
+impl<P: WorldPos2> storage::World2d<P> {
+    /// Borrow the current query trees, including edits since the last step.
+    pub fn query_view(&self) -> Res<QueryView2d<'_, Self>> {
+        Ok(QueryView2d {
+            world: self,
+            epoch: self.epoch,
+            kind: self.epoch_kind,
+        })
+    }
+}

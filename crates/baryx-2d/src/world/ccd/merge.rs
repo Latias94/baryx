@@ -1,6 +1,6 @@
 //! Resolve accepted impacts and publish a canonical contact stream.
 use super::*;
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     // Only run these callbacks once a pair reaches the front of the TOI queue
     // or a carried pair actually intersects at the end of the sweep.
     pub(super) fn run_impact_hooks(
@@ -162,6 +162,7 @@ impl World2d {
         }
     }
 }
+
 impl Impact {
     fn normal(&self) -> Vec2 {
         if self.a == self.surface {

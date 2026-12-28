@@ -207,7 +207,7 @@ fn check_bits_contact(
 /// Compare two [`World2d`] instances read-only without heap allocation and return the first
 /// exact bit-level divergence, or `None` if all compared simulation state matches bit-for-bit.
 pub fn diff_world_state_2d(a: &World2d, b: &World2d) -> Option<WorldStateDiff2d> {
-    diff_world_2d_core(a, b, None).or_else(|| {
+    diff_world_2d_core(a, b).or_else(|| {
         diff_hash(
             "ExactInternal",
             a.canonical_digest(DigestMode::ExactInternal),
@@ -220,10 +220,10 @@ pub fn diff_world_state_2d(a: &World2d, b: &World2d) -> Option<WorldStateDiff2d>
 /// floating origins and double-precision authoritative body positions.
 #[cfg(feature = "f64-world")]
 pub fn diff_world_state_2d_f64(a: &World2dF64, b: &World2dF64) -> Option<WorldStateDiff2d> {
-    if a.inner.step_index != b.inner.step_index {
+    if a.step_index != b.step_index {
         return Some(WorldStateDiff2d::StepIndex {
-            a: a.inner.step_index,
-            b: b.inner.step_index,
+            a: a.step_index,
+            b: b.step_index,
         });
     }
     if let Some(d) = check_bits_global("origin.x", f64_bits(a.origin.x), f64_bits(b.origin.x))
@@ -231,12 +231,7 @@ pub fn diff_world_state_2d_f64(a: &World2dF64, b: &World2dF64) -> Option<WorldSt
     {
         return Some(d);
     }
-    diff_world_2d_core(
-        &a.inner,
-        &b.inner,
-        Some((&a.world_positions, &b.world_positions)),
-    )
-    .or_else(|| {
+    diff_world_2d_core(a, b).or_else(|| {
         diff_hash(
             "ExactInternal",
             a.canonical_digest(DigestMode::ExactInternal),
@@ -315,10 +310,9 @@ macro_rules! first_diff {
     }};
 }
 
-fn diff_world_2d_core(
-    a: &World2d,
-    b: &World2d,
-    f64_pos: Option<(&[DVec2], &[DVec2])>,
+fn diff_world_2d_core<Pos: WorldPos2>(
+    a: &World2dCore<Pos>,
+    b: &World2dCore<Pos>,
 ) -> Option<WorldStateDiff2d> {
     if a.step_index != b.step_index {
         return Some(WorldStateDiff2d::StepIndex {
@@ -414,9 +408,9 @@ fn diff_world_2d_core(
         ) {
             return Some(d);
         }
-        if let Some((pa_all, pb_all)) = f64_pos {
-            let pa = pa_all.get(i).copied().unwrap_or(DVec2::ZERO);
-            let pb = pb_all.get(i).copied().unwrap_or(DVec2::ZERO);
+        if Pos::DOUBLE {
+            let pa = a.bodies.position(i);
+            let pb = b.bodies.position(i);
             if let Some(d) = first_diff!(check_bits_body, id;
                 "world_position.x" => f64_bits(pa.x), f64_bits(pb.x),
                 "world_position.y" => f64_bits(pa.y), f64_bits(pb.y),
@@ -638,7 +632,7 @@ fn diff_world_2d_core(
     }
 
     // Contacts (active + sleeping in canonical ContactKey2d order)
-    let count_contacts = |w: &World2d| {
+    let count_contacts = |w: &World2dCore<Pos>| {
         w.contacts
             .iter()
             .chain(&w.sleeping_contacts)
@@ -691,7 +685,7 @@ fn diff_world_2d_core(
     }
 
     if a.custom.has_state() || b.custom.has_state() {
-        let custom = |world: &World2d| {
+        let custom = |world: &World2dCore<Pos>| {
             let mut h = CanonicalHasher::new("baryx.diff.custom");
             world.custom.hash(&mut h)?;
             Ok(h.finalize())
@@ -702,7 +696,7 @@ fn diff_world_2d_core(
     }
     // Reuse the exact canonical ordering for variable-length state. Neither
     // temporary collections nor pool heap layout enter the comparison.
-    let group = |world: &World2d, encode: fn(&World2d, &mut CanonicalHasher)| {
+    let group = |world: &World2dCore<Pos>, encode: fn(&World2dCore<Pos>, &mut CanonicalHasher)| {
         let mut h = CanonicalHasher::new("baryx.diff.group");
         encode(world, &mut h);
         Ok(h.finalize())
@@ -710,13 +704,13 @@ fn diff_world_2d_core(
     for (field, encode) in [
         (
             "id_pools",
-            World2d::hash_pool_state as fn(&World2d, &mut CanonicalHasher),
+            World2dCore::<Pos>::hash_pool_state as fn(&World2dCore<Pos>, &mut CanonicalHasher),
         ),
-        ("queued_edits", World2d::hash_queued_edits),
-        ("latches_and_passages", World2d::hash_policies),
+        ("queued_edits", World2dCore::<Pos>::hash_queued_edits),
+        ("latches_and_passages", World2dCore::<Pos>::hash_policies),
         ("compounds", |w, h| w.compounds.hash(h)),
-        ("islands", World2d::hash_island_state),
-        ("pending_ends", World2d::hash_pending_ends),
+        ("islands", World2dCore::<Pos>::hash_island_state),
+        ("pending_ends", World2dCore::<Pos>::hash_pending_ends),
     ] {
         if let Some(d) = diff_hash(field, group(a, encode), group(b, encode)) {
             return Some(d);
@@ -725,8 +719,8 @@ fn diff_world_2d_core(
     None
 }
 
-fn next_contact_2d(
-    w: &World2d,
+fn next_contact_2d<Pos: WorldPos2>(
+    w: &World2dCore<Pos>,
     after: Option<(ContactKey2d, u64, u64)>,
 ) -> Option<&ContactRecord2d> {
     let key_of = |c: &ContactRecord2d| (c.key, c.shape_a.raw(), c.shape_b.raw());

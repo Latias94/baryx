@@ -3,12 +3,15 @@ use super::*;
 use PhysicsError::{BinaryMalformed, InvalidHandle};
 use baryx_core::events::JointBrokenEvent;
 pub(super) const TAG: u32 = u32::from_le_bytes(*b"JCP2");
-pub(super) fn encode(world: &World2d, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
+pub(super) fn encode(
+    world: &World2dCore<impl WorldPos2>,
+    out: &mut Vec<u8>,
+) -> Result<(), PhysicsError> {
     let limits = world
         .joints
         .iter()
         .enumerate()
-        .filter(|(_, j)| j.alive && j.desc.descriptor.breakable());
+        .filter(|(_, j)| j.alive && j.desc.has_reaction_limits());
     let n = limits.clone().count();
     let options = world.joints.iter().enumerate().filter(|(_, j)| {
         j.alive && (j.desc.limit_spring.is_some() || j.desc.break_impulse.is_some())
@@ -60,7 +63,7 @@ pub(super) fn encode(world: &World2d, out: &mut Vec<u8>) -> Result<(), PhysicsEr
 }
 pub(super) fn decode(
     bytes: &[u8],
-    world: &mut World2d,
+    world: &mut World2dCore<impl WorldPos2>,
     budget: &BinaryBudget,
 ) -> Result<(), PhysicsError> {
     let limits = budget.limits();
@@ -78,15 +81,12 @@ pub(super) fn decode(
             .get_mut(i as usize)
             .filter(|j| j.alive)
             .ok_or(InvalidHandle)?;
-        for target in [
-            &mut j.desc.descriptor.break_force,
-            &mut j.desc.descriptor.break_torque,
-        ] {
+        for target in [&mut j.desc.break_force, &mut j.desc.break_torque] {
             let bits = r.u32()?;
             *target = (bits != 0).then(|| f32::from_bits(bits));
         }
         j.desc.validate_limits()?;
-        if !j.desc.descriptor.breakable() {
+        if !j.desc.has_reaction_limits() {
             return Err(BinaryMalformed);
         }
     }

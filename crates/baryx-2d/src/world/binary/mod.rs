@@ -56,7 +56,7 @@ fn canon_substep_h(h: f32) -> f32 {
 
 // Omit zero windows to preserve the v1 byte stream and digest of legacy frames.
 fn encode_sleep_drift(
-    world: &World2d,
+    world: &World2dCore<impl WorldPos2>,
     out: &mut Vec<u8>,
     bytes: &mut Vec<u8>,
 ) -> Result<(), PhysicsError> {
@@ -74,7 +74,10 @@ fn encode_sleep_drift(
     }
     Ok(())
 }
-fn decode_sleep_drift(bytes: &[u8], world: &mut World2d) -> Result<(), PhysicsError> {
+fn decode_sleep_drift(
+    bytes: &[u8],
+    world: &mut World2dCore<impl WorldPos2>,
+) -> Result<(), PhysicsError> {
     let mut r = BinaryReader::new(bytes);
     let mut next = 0;
     if bytes.is_empty() {
@@ -104,7 +107,10 @@ fn decode_sleep_drift(bytes: &[u8], world: &mut World2d) -> Result<(), PhysicsEr
     Ok(())
 }
 
-fn encode_substep_h(world: &World2d, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
+fn encode_substep_h(
+    world: &World2dCore<impl WorldPos2>,
+    out: &mut Vec<u8>,
+) -> Result<(), PhysicsError> {
     let default_bits = canon_substep_h(world.prev_substep_h).to_bits();
     let active: Vec<(u32, f32)> = world
         .contacts
@@ -153,7 +159,10 @@ fn encode_substep_h(world: &World2d, out: &mut Vec<u8>) -> Result<(), PhysicsErr
     append_section(out, SUBSTEP_H, 1, &bytes)
 }
 
-fn decode_substep_h(bytes: &[u8], world: &mut World2d) -> Result<(), PhysicsError> {
+fn decode_substep_h(
+    bytes: &[u8],
+    world: &mut World2dCore<impl WorldPos2>,
+) -> Result<(), PhysicsError> {
     let default_bits = canon_substep_h(world.prev_substep_h).to_bits();
     let mut r = BinaryReader::new(bytes);
     let mut total = 0usize;
@@ -322,7 +331,7 @@ fn read_pool_generations(
     Ok(generations)
 }
 fn encode_meta(
-    w: &World2d,
+    w: &World2dCore<impl WorldPos2>,
     out: &mut Vec<u8>,
     origin: Option<DVec2>,
     digest: [u8; 32],
@@ -382,8 +391,8 @@ fn any_section<'a>(
     Ok((tag, r.bytes(len)?))
 }
 
-struct Staged {
-    world: World2d,
+struct Staged<Pos: WorldPos2> {
+    world: World2dCore<Pos>,
     digest: [u8; 32],
     #[cfg(feature = "f64-world")]
     origin: Option<DVec2>,
@@ -392,13 +401,13 @@ struct Staged {
     #[cfg(feature = "f64-world")]
     hybrid: outputs::Hybrid,
 }
-fn decode_into(
-    receiver: &World2d,
+fn decode_into<Pos: WorldPos2>(
+    receiver: &World2dCore<Pos>,
     bytes: &[u8],
     limits: BinaryLimits,
     expected: WorldKind,
     registry: &CustomConstraintRegistry2d,
-) -> Result<Staged, PhysicsError> {
+) -> Result<Staged<Pos>, PhysicsError> {
     let _guard = DeterministicFpGuard::enter();
     let mut budget = BinaryBudget::new(limits);
     let frame = decode_frame_with_budget(bytes, expected, &mut budget)?;
@@ -462,7 +471,7 @@ fn decode_into(
         return Err(PhysicsError::BinaryMalformed);
     }
 
-    let mut world = World2d::from_validated(gravity, config);
+    let mut world = World2dCore::<Pos>::from_validated(gravity, config);
     world.step_index = tick;
     world.prev_substep_h = prev_substep_h;
     world.body_ids = body_ids;
@@ -519,7 +528,7 @@ fn decode_into(
     })
 }
 fn restore_topology(
-    world: &mut World2d,
+    world: &mut World2dCore<impl WorldPos2>,
     sections: &mut BinaryReader<'_>,
     budget: &mut BinaryBudget,
     origin: Option<DVec2>,
@@ -530,7 +539,22 @@ fn restore_topology(
     constraints::decode(section(sections, CONSTRAINTS, budget)?, world, budget)?;
     islands::decode(section(sections, ISLANDS, budget)?, world)?;
     validate::topology(world, origin, &positions)?;
+    world.count_parked();
+    world.pending_contact_wake = true;
     world.recompute_all_max_extents();
+    for i in 0..world.bodies.len() {
+        if !world.body_slots.get(i).is_some_and(|s| s.is_alive()) {
+            world.bodies.remove(i);
+        } else if world.bodies[i].sleep_next != u32::MAX && world.bodies[i].island_root == i as u32
+        {
+            world.bodies.park(i);
+        }
+    }
+    world.sensor_count = world
+        .shapes
+        .iter()
+        .filter(|s| s.alive && s.is_sensor)
+        .count();
     world.one_way_count = world
         .shapes
         .iter()
@@ -555,7 +579,7 @@ fn restore_topology(
 }
 fn decode_custom(
     bytes: &[u8],
-    world: &mut World2d,
+    world: &mut World2dCore<impl WorldPos2>,
     budget: &mut BinaryBudget,
     registry: &CustomConstraintRegistry2d,
 ) -> Result<(), PhysicsError> {
@@ -575,21 +599,17 @@ fn capabilities(custom: &custom::Custom2d) -> u32 {
     caps
 }
 fn encode_all(
-    w: &World2d,
+    w: &World2dCore<impl WorldPos2>,
     out: &mut Vec<u8>,
     origin: Option<DVec2>,
     #[cfg(feature = "f64-world")] hybrid: Option<&World2dF64>,
     digest: [u8; 32],
     registry: &CustomConstraintRegistry2d,
 ) -> Result<(), PhysicsError> {
-    #[cfg(feature = "f64-world")]
-    let positions = hybrid.map(|h| h.world_positions.as_slice());
-    #[cfg(not(feature = "f64-world"))]
-    let positions = None;
     let mut payload = Vec::new();
     encode_meta(w, &mut payload, origin, digest)?;
     let mut section = Vec::new();
-    bodies::encode(w, &mut section, positions)?;
+    bodies::encode(w, &mut section, origin.is_some())?;
     append_section(&mut payload, BODIES, 1, &section)?;
     section.clear();
     shapes::encode(w, &mut section)?;
@@ -723,7 +743,7 @@ impl World2dF64 {
         registry: &CustomConstraintRegistry2d,
     ) -> Result<(), PhysicsError> {
         encode_all(
-            &self.inner,
+            self,
             out,
             Some(self.origin),
             Some(self),
@@ -780,29 +800,25 @@ impl World2dF64 {
         registry: &CustomConstraintRegistry2d,
         limits: BinaryLimits,
     ) -> Result<(), PhysicsError> {
-        let decoded = decode_into(&self.inner, bytes, limits, WorldKind::World2dF64, registry)?;
+        let decoded = decode_into(self, bytes, limits, WorldKind::World2dF64, registry)?;
         let origin = decoded.origin.ok_or(PhysicsError::BinaryMalformed)?;
         let mut staged = Self {
-            inner: decoded.world,
             origin,
-            world_positions: decoded.positions,
-            previous: decoded.hybrid.previous,
             moves: decoded.hybrid.moves,
+            ..decoded.world
         };
-        // Recover the implicit previous pose of stationary v1 statics.
-        for (i, p) in staged.previous.iter_mut().enumerate() {
-            if *p == DVec2::ZERO
+        for (i, p) in decoded.positions.into_iter().enumerate() {
+            let mut previous = decoded.hybrid.previous.get(i).copied().unwrap_or(p);
+            if previous == DVec2::ZERO
                 && staged
-                    .inner
                     .body_slots
                     .get(i)
-                    .is_some_and(|slot| slot.body_type() == BodyType::Static)
-                && let Some(body) = staged.inner.bodies.get(i)
-                && body.prev_transform.p == body.transform.p
-                && let Some(position) = staged.world_positions.get(i)
+                    .is_some_and(|s| s.body_type() == BodyType::Static)
+                && staged.bodies[i].prev_transform.p == staged.bodies[i].transform.p
             {
-                *p = *position;
+                previous = p;
             }
+            staged.bodies.history_mut(i).copy_from_slice(&[p, previous]);
         }
         if staged.canonical_digest(DigestMode::ExactInternal)? != decoded.digest {
             return Err(PhysicsError::BinaryMalformed);
@@ -843,7 +859,7 @@ mod flat_v1_tests {
         ] {
             w.unstepped_start_asleep = list;
             let mut bytes = Vec::new();
-            bodies::encode(&w, &mut bytes, None).unwrap();
+            bodies::encode(&w, &mut bytes, false).unwrap();
             let mut dst = World2d::new();
             dst.body_ids = w.body_ids.clone();
             assert_eq!(

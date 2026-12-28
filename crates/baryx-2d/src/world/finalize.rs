@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Commit solver motion, then resolve sleep and contact transitions.
     pub(super) fn finalize_step(
         &mut self,
@@ -10,7 +10,6 @@ impl World2d {
         dt: f32,
         filter: &dyn PureParallelContactFilter,
         hooks: Option<&dyn PhysicsHooks2d>,
-        mut positions: Option<WorldPositions<'_>>,
     ) -> Result<(), PhysicsError> {
         let lin_thresh = self.config.sleep_linear_threshold;
         let ang_thresh = self.config.sleep_angular_threshold;
@@ -32,10 +31,13 @@ impl World2d {
                 .ccd_nanos
                 .saturating_add(clock().saturating_sub(t));
         }
-        if let Some(world) = &mut positions {
-            world.previous.resize(world.positions.len(), DVec2::ZERO);
+        if Pos::DOUBLE {
             for &i in self.active.iter().chain(&self.changed_statics) {
-                world.previous[i] = world.positions[i];
+                let h = self.bodies.history_mut(i);
+                if self.undo.recording {
+                    self.undo.positions.push((i, [h[0], h[1]]));
+                }
+                h[1] = h[0];
             }
         }
         if self.config.enable_sleeping {
@@ -57,7 +59,8 @@ impl World2d {
                 .linear_locks
                 .mask(st.lin_vel.flush_subnormal());
             let next_w = flush_subnormal_f32(st.ang_vel);
-            let b = &mut self.bodies[idx];
+            let (b, history) = self.bodies.row_mut(idx);
+            let history = history.as_mut();
             b.prev_transform = b.transform;
             if !next_v.is_finite()
                 || !next_w.is_finite()
@@ -65,9 +68,7 @@ impl World2d {
                     b,
                     delta_pos,
                     delta_rot,
-                    positions
-                        .as_mut()
-                        .map(|world| (&mut world.positions[idx], world.origin)),
+                    history.first_mut().map(|p| (p, self.origin.to_dvec2())),
                 )
             {
                 b.lin_vel = Vec2::ZERO;
@@ -168,22 +169,21 @@ impl World2d {
             } else {
                 BodyState2d::default()
             };
-            let b = &mut self.bodies[idx];
+            let (b, history) = self.bodies.row_mut(idx);
+            let history = history.as_mut();
             if let Some(target) = prediction::target_for(&self.targets, idx) {
                 b.transform = target.local;
                 b.world_center = target.local.p;
                 b.lin_vel = Vec2::ZERO;
                 b.ang_vel = 0.;
-                if let Some(world) = positions.as_mut() {
-                    world.positions[idx] = target.world;
+                if let Some(p) = history.first_mut() {
+                    *p = target.world;
                 }
             } else if !commit_motion(
                 b,
                 ro.delta_pos,
                 ro.delta_rot,
-                positions
-                    .as_mut()
-                    .map(|world| (&mut world.positions[idx], world.origin)),
+                history.first_mut().map(|p| (p, self.origin.to_dvec2())),
             ) {
                 b.lin_vel = Vec2::ZERO;
                 b.ang_vel = 0.0;
@@ -202,9 +202,7 @@ impl World2d {
             }
             if b.transform != b.prev_transform
                 || b.teleported
-                || positions
-                    .as_ref()
-                    .is_some_and(|world| world.positions[idx] != world.previous[idx])
+                || (Pos::DOUBLE && history[0] != history[1])
             {
                 if let Some(gen_val) = self.body_ids.generation_of(idx as u32) {
                     self.moved_bodies.push(BodyMoveRecord2d {
@@ -244,7 +242,7 @@ impl World2d {
                 }
             }
         }
-        self.record_stage_digest(tick, DeterminismStage::PostIntegration, positions.as_ref());
+        self.record_stage_digest(tick, DeterminismStage::PostIntegration);
 
         // The solve can promote speculative contacts. Joints and extension
         // dependencies are fixed for this trial, so only add new dynamic edges.
@@ -329,7 +327,11 @@ impl World2d {
             for j in 0..self.moved_bodies.len() {
                 let m = &self.moved_bodies[j];
                 if m.fell_asleep {
-                    self.stage_body(m.body_id.index as usize);
+                    let i = m.body_id.index as usize;
+                    if self.bodies[i].island_root == m.body_id.index {
+                        self.bodies.park(i);
+                    }
+                    self.stage_body(i);
                 }
             }
             self.publish_edits();
@@ -344,7 +346,11 @@ impl World2d {
     pub(super) fn publish_quarantined(&mut self) {
         if !self.events.quarantined.is_empty() {
             for i in 0..self.events.quarantined.len() {
-                self.stage_body(self.events.quarantined[i].body_id.index as usize);
+                let idx = self.events.quarantined[i].body_id.index as usize;
+                if let Some(slot) = self.body_slots.get(idx) {
+                    self.bodies.assign(idx, self.bodies[idx], slot.body_type());
+                }
+                self.stage_body(idx);
             }
             self.publish_edits();
         }
@@ -396,12 +402,7 @@ impl World2d {
             .finalize_with_pending(&mut self.pending_lifecycle_events);
     }
 
-    pub(super) fn record_stage_digest(
-        &mut self,
-        step_num: u64,
-        stage: DeterminismStage,
-        positions: Option<&WorldPositions<'_>>,
-    ) {
+    pub(super) fn record_stage_digest(&mut self, step_num: u64, stage: DeterminismStage) {
         if !self.config.enable_determinism_log {
             return;
         }
@@ -447,8 +448,8 @@ impl World2d {
                 for (idx, b) in self.bodies.iter().enumerate() {
                     if self.body_slots.get(idx).is_some_and(|slot| slot.is_alive()) {
                         h.push_u32(idx as u32);
-                        if let Some(world) = positions {
-                            let _ = h.push_dvec2(world.positions[idx]);
+                        if Pos::DOUBLE {
+                            let _ = h.push_dvec2(self.bodies.position(idx));
                         }
                         let _ = h.push_vec2(b.transform.p);
                         let _ = h.push_rot2(b.transform.q);
@@ -458,14 +459,10 @@ impl World2d {
                 }
             }
             DeterminismStage::PostSleepAndEvents => {
-                if let Some(world) = positions {
-                    let _ = h.push_dvec2(world.origin);
+                if Pos::DOUBLE {
+                    let _ = h.push_dvec2(self.origin.to_dvec2());
                 }
-                let _ = self.hash_state(
-                    &mut h,
-                    DigestMode::ExactInternal,
-                    positions.map(|world| &*world.positions),
-                );
+                let _ = self.hash_state(&mut h, DigestMode::ExactInternal);
                 digest::hash_events(&mut h, &self.events);
             }
         }

@@ -57,7 +57,7 @@ pub(crate) fn prepare_2d_step(
     prev_substep_h: f32,
     gravity: Vec2,
     config: &SolverConfig,
-    bodies: &mut [BodyData2d],
+    bodies: &mut crate::world::BodyStore<impl crate::WorldPos2>,
     shapes: &[ShapeRecord2d],
     contacts: &[ContactRecord2d],
     joints: &[JointRecord2d],

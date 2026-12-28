@@ -11,7 +11,7 @@ pub(super) fn historical(pool: &IdPool, index: u32, generation: u32) -> Result<(
     Ok(())
 }
 pub(super) fn event(
-    w: &World2d,
+    w: &World2dCore<impl WorldPos2>,
     a: ShapeId,
     b: ShapeId,
     x: BodyId,
@@ -30,13 +30,13 @@ pub(super) fn event(
     }
     Ok(())
 }
-fn shape(w: &World2d, id: ShapeId) -> Result<&ShapeRecord2d, PhysicsError> {
+fn shape(w: &World2dCore<impl WorldPos2>, id: ShapeId) -> Result<&ShapeRecord2d, PhysicsError> {
     if !w.shape_ids.is_valid(id.index, id.generation) {
         return Err(InvalidHandle);
     }
     w.shapes.get(id.index as usize).ok_or(InvalidHandle)
 }
-fn contacts(w: &World2d) -> Result<(), PhysicsError> {
+fn contacts(w: &World2dCore<impl WorldPos2>) -> Result<(), PhysicsError> {
     for stream in [&w.contacts, &w.sleeping_contacts] {
         if !stream.is_sorted_by(|a, b| a.key < b.key) {
             return Err(BinaryMalformed);
@@ -112,7 +112,7 @@ fn contacts(w: &World2d) -> Result<(), PhysicsError> {
     Ok(())
 }
 
-fn fixtures(w: &World2d) -> Result<(), PhysicsError> {
+fn fixtures(w: &World2dCore<impl WorldPos2>) -> Result<(), PhysicsError> {
     let mut seen = alloc::vec![false; w.shapes.len()];
     for (i, b) in w.bodies.iter().enumerate() {
         let slot = w.body_slots.get(i).ok_or(InvalidHandle)?;
@@ -182,7 +182,7 @@ fn fixtures(w: &World2d) -> Result<(), PhysicsError> {
 }
 
 pub(super) fn topology(
-    w: &World2d,
+    w: &World2dCore<impl WorldPos2>,
     origin: Option<DVec2>,
     positions: &[DVec2],
 ) -> Result<(), PhysicsError> {
@@ -236,7 +236,6 @@ pub(super) fn topology(
             || slot.set_index != 0
             || slot.local_index != u32::MAX
             || b.non_colliding_joint_count != joint_counts[i]
-            || (b.island_root != u32::MAX && b.island_root as usize >= n)
         {
             return Err(InvalidHandle);
         }

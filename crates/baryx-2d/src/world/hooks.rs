@@ -88,7 +88,7 @@ pub(super) fn behind(
     moving: &ShapeRecord2d,
     tm: Transform2,
     policy: OneWaySurface2d,
-    bodies: &[BodyData2d],
+    bodies: &crate::world::BodyStore<impl crate::WorldPos2>,
 ) -> bool {
     let planes = |ts: Transform2, tm: Transform2| {
         let n = ts.q.rotate(policy.normal);
@@ -151,7 +151,7 @@ pub(super) fn set_latch(latches: &mut Vec<ContactLatch>, a: ShapeId, b: ShapeId,
         _ => {}
     }
 }
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Install, update or remove the policy of a static or kinematic shape.
     pub fn set_one_way_surface(
         &mut self,
@@ -374,6 +374,8 @@ impl World2d {
         self.contacts.retain(|c| c.is_sensor || c.has_manifold);
         Ok(())
     }
+}
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Step with pair, manifold and ordered pre-solve hooks.
     pub fn step_with_hooks(
         &mut self,
@@ -381,39 +383,6 @@ impl World2d {
         scheduler: &dyn TaskScheduler,
         hooks: &dyn PhysicsHooks2d,
     ) -> Result<(), PhysicsError> {
-        self.step_internal(dt, scheduler, Some(hooks.pair_filter()), Some(hooks), None)
-    }
-}
-#[cfg(feature = "f64-world")]
-impl World2dF64 {
-    /// Set a local blocking normal on a platform.
-    pub fn set_one_way_surface(
-        &mut self,
-        id: ShapeId,
-        p: Option<OneWaySurface2d>,
-    ) -> Result<(), PhysicsError> {
-        self.inner.set_one_way_surface(id, p)
-    }
-    /// Pass through the platform until full separation.
-    pub fn request_drop_through(&mut self, b: BodyId, s: ShapeId) -> Result<(), PhysicsError> {
-        self.inner.request_drop_through(b, s)
-    }
-    /// Step with all three contact hook tiers.
-    pub fn step_with_hooks(
-        &mut self,
-        dt: f32,
-        scheduler: &dyn TaskScheduler,
-        hooks: &dyn PhysicsHooks2d,
-    ) -> Result<(), PhysicsError> {
-        self.step_hybrid(dt, scheduler, Some(hooks.pair_filter()), Some(hooks))
-    }
-    /// Step with the same pure pair filter as the local world.
-    pub fn step_with_filter(
-        &mut self,
-        dt: f32,
-        scheduler: &dyn TaskScheduler,
-        filter: &dyn PureParallelContactFilter,
-    ) -> Result<(), PhysicsError> {
-        self.step_hybrid(dt, scheduler, Some(filter), None)
+        self.step_internal(dt, scheduler, Some(hooks.pair_filter()), Some(hooks))
     }
 }

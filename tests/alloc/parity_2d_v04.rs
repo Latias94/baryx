@@ -27,7 +27,10 @@ macro_rules! check_joint_edits {
             .create_joint(pin.with_break_force(12.).with_break_torque(7.))
             .unwrap();
         let plain: Option<&JointDesc2d> = $w.joint_desc(j);
-        assert_eq!(plain, Some(&pin));
+        assert_eq!(
+            plain,
+            Some(&pin.with_break_force(12.).with_break_torque(7.))
+        );
         let mut visited = None;
         $w.visit_joints(|id, d| visited = Some((id, *d)));
         let (id, mut edit) = visited.unwrap();
@@ -45,12 +48,13 @@ macro_rules! check_joint_edits {
         }
         $w.set_joint_parameters(id, edit).unwrap();
         let expected = edit.with_break_force(12.).with_break_torque(7.);
-        assert_eq!($w.breakable_joint_desc(j), Some(&expected));
+        assert_eq!($w.joint_desc(j), Some(&expected));
         assert_eq!($w.joint_break_limits(j), Some((Some(12.), Some(7.))));
         let mut full = None;
-        $w.visit_breakable_joints(|id, d| full = Some((id, *d)));
+        $w.visit_joints(|id, d| full = Some((id, *d)));
         assert_eq!(full, Some((j, expected)));
-        $w.set_breakable_joint_parameters(j, edit.with_break_torque(4.))
+        edit.break_force = None;
+        $w.set_joint_parameters(j, edit.with_break_torque(4.))
             .unwrap();
         assert_eq!($w.joint_break_limits(j), Some((None, Some(4.))));
         $w.destroy_joint(j).unwrap();
@@ -597,7 +601,7 @@ fn far_origin_preserves_submillimetre_draft() {
     let q = w.query_buoyancy(b, &s).unwrap();
     assert!((q.submerged_area - 0.50025).abs() < 1e-9);
     assert!((q.center_of_buoyancy.y - p.y + 0.249875).abs() < 2e-8);
-    w.shift_origin(p).unwrap();
+    w.rebase_local_origin(p).unwrap();
     assert_eq!(q, w.query_buoyancy(b, &s).unwrap());
     let a = w
         .create_body_f64(p, BodyDesc2d::static_at(Vec2::ZERO))

@@ -30,7 +30,7 @@ impl RemovalIndex {
     }
 }
 
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     pub(super) fn push_active(&mut self, i: usize) {
         self.removals.record_active(i, self.active.len());
         self.active.push(i);
@@ -39,7 +39,9 @@ impl World2d {
         self.removals.invalidate();
         if core::mem::take(&mut self.removals.retired) {
             self.contacts.retain(|c| !c.retired);
-            self.sleeping_contacts.retain(|c| !c.retired);
+            if self.sleeping_totals.0 != self.sleeping_contacts.len() {
+                self.sleeping_contacts.retain(|c| !c.retired);
+            }
         }
     }
     pub(super) fn copy_live_contacts(
@@ -119,7 +121,12 @@ impl World2d {
                 let c = if k < self.contacts.len() {
                     &mut self.contacts[k]
                 } else {
-                    &mut self.sleeping_contacts[k - self.contacts.len()]
+                    let c = &mut self.sleeping_contacts[k - self.contacts.len()];
+                    if !c.retired {
+                        self.sleeping_totals.0 -= 1;
+                        self.sleeping_totals.1 -= c.manifold.points().len();
+                    }
+                    c
                 };
                 let live = !c.retired;
                 if live && c.touching {
@@ -140,7 +147,7 @@ impl World2d {
     }
 }
 
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Detach a fixture and retire its generational handle.
     pub fn detach_shape(&mut self, id: ShapeId) -> Result<(), PhysicsError> {
         self.change_fixture(id, None)
@@ -194,6 +201,8 @@ impl World2d {
             return Err(e);
         }
         self.one_way_count -= usize::from(old.one_way.is_some());
+        self.sensor_count = self.sensor_count - usize::from(old.is_sensor)
+            + usize::from(self.shapes[i].alive && self.shapes[i].is_sensor);
         Ok(())
     }
 
@@ -279,6 +288,7 @@ impl World2d {
                 false
             });
         }
+        self.count_parked();
         self.pending_lifecycle_events.sort_canonical();
         self.stage_shape(id.index);
         self.publish_edits();
@@ -292,49 +302,9 @@ impl World2d {
         Ok(())
     }
 }
+
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
-    /// Retire a fixture and its passage policy.
-    pub fn detach_shape(&mut self, id: ShapeId) -> Result<(), PhysicsError> {
-        self.inner.detach_shape(id)
-    }
-    /// Replace a fixture, keeping the shape handle.
-    pub fn replace_shape(&mut self, id: ShapeId, d: ShapeDesc2d) -> Result<(), PhysicsError> {
-        self.inner.replace_shape(id, d)
-    }
-
-    /// Validate configuration before creating a hybrid world.
-    pub fn try_with_config(g: Vec2, c: SolverConfig) -> Result<Self, PhysicsError> {
-        Self::try_with_origin(DVec2::ZERO, g, c)
-    }
-    /// Create a body with a position relative to the current origin.
-    pub fn create_body(&mut self, d: BodyDesc2d) -> Result<BodyId, PhysicsError> {
-        self.create_body_f64(self.origin.offset(d.position), d)
-    }
-    /// Teleport to an authoritative position.
-    pub fn set_body_transform(
-        &mut self,
-        id: BodyId,
-        t: WorldTransform2F64,
-    ) -> Result<(), PhysicsError> {
-        self.set_body_transform_f64(id, t)
-    }
-    /// Authoritative position and orientation.
-    pub fn body_transform(&self, id: BodyId) -> Option<WorldTransform2F64> {
-        self.body_transform_f64(id)
-    }
-    /// Assign velocity in world axes.
-    pub fn set_body_velocity(&mut self, id: BodyId, v: Vec2, a: f32) -> Result<(), PhysicsError> {
-        self.inner.set_body_velocity(id, v, a)
-    }
-    /// Apply a force at the center of mass.
-    pub fn apply_force(&mut self, id: BodyId, v: Vec2) -> Result<(), PhysicsError> {
-        self.inner.apply_force(id, v)
-    }
-    /// Apply a linear impulse.
-    pub fn apply_impulse(&mut self, id: BodyId, v: Vec2) -> Result<(), PhysicsError> {
-        self.inner.apply_impulse(id, v)
-    }
     /// Apply a world-space impulse at an authoritative world point.
     pub fn apply_impulse_at_point(
         &mut self,
@@ -345,47 +315,14 @@ impl World2dF64 {
         if !world_point.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
-        let i = self.inner.dynamic_index(id)?;
-        let b = &self.inner.bodies[i];
+        let i = self.dynamic_index(id)?;
+        let b = &self.bodies[i];
         let arm =
-            world_point.sub_to_f32(self.world_positions[i]) - b.transform.q.rotate(b.local_center);
-        self.inner.apply_impulse_with_arm(id, impulse, arm)
-    }
-    /// Apply a continuous scalar torque for the next step.
-    pub fn apply_torque(&mut self, id: BodyId, torque: f32) -> Result<(), PhysicsError> {
-        self.inner.apply_torque(id, torque)
-    }
-    /// Apply an instantaneous angular impulse.
-    pub fn apply_angular_impulse(&mut self, id: BodyId, impulse: f32) -> Result<(), PhysicsError> {
-        self.inner.apply_angular_impulse(id, impulse)
-    }
-    /// Wake a live body and its sleeping island.
-    pub fn wake_body(&mut self, id: BodyId) -> Result<(), PhysicsError> {
-        self.inner.wake_body(id)
-    }
-    /// Put a dynamic body's island to sleep (`sleeping == true`) or wake it (`sleeping == false`).
-    pub fn set_body_sleeping(&mut self, id: BodyId, sleeping: bool) -> Result<(), PhysicsError> {
-        self.inner.set_body_sleeping(id, sleeping)
-    }
-    /// Wake every sleeping body currently touching or jointed to `id`.
-    pub fn wake_touching(&mut self, id: BodyId) -> Result<(), PhysicsError> {
-        self.inner.wake_touching(id)
-    }
-    /// Set acceleration due to gravity.
-    pub fn set_gravity(&mut self, g: Vec2) -> Result<(), PhysicsError> {
-        self.inner.set_gravity(g)
+            world_point.sub_to_f32(self.bodies.position(i)) - b.transform.q.rotate(b.local_center);
+        self.apply_impulse_with_arm(id, impulse, arm)
     }
 }
-// Preserve read-only local-space APIs alongside the authoritative f64 queries.
-#[cfg(feature = "f64-world")]
-impl core::ops::Deref for World2dF64 {
-    type Target = World2d;
-    fn deref(&self) -> &World2d {
-        &self.inner
-    }
-}
-
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     // Preserve the handle, passage policy and all unrelated fixture fields.
     fn edit_fixture(
         &mut self,
@@ -428,6 +365,8 @@ impl World2d {
             self.shapes[i] = old;
             return Err(error);
         }
+        self.sensor_count =
+            self.sensor_count - usize::from(old.is_sensor) + usize::from(self.shapes[i].is_sensor);
         Ok(())
     }
     /// Move a fixture relative to its owner, retaining its one-way policy.

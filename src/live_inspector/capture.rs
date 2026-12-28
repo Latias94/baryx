@@ -197,14 +197,26 @@ fn fill_2d(
     scratch: &mut LiveInspectorScratch2d,
     out: &mut LiveInspectorFrame,
 ) {
+    match source {
+        LiveInspectorWorld2d::Single(w) => fill_world_2d(w, origin, label, fixed_dt, scratch, out),
+        #[cfg(feature = "f64-world")]
+        LiveInspectorWorld2d::Hybrid(w) => fill_world_2d(w, origin, label, fixed_dt, scratch, out),
+    }
+}
+#[cfg(feature = "2d")]
+fn fill_world_2d<P: baryx_2d::WorldPos2>(
+    world: &baryx_2d::World2dCore<P>,
+    origin: DVec2,
+    label: &str,
+    fixed_dt: f32,
+    scratch: &mut LiveInspectorScratch2d,
+    out: &mut LiveInspectorFrame,
+) {
     use baryx_2d::Shape2d;
     use baryx_core::solver_sets::BodyType;
     use baryx_foundation::math::max_f32;
-    let (world, local_origin, hybrid) = match source {
-        LiveInspectorWorld2d::Single(w) => (w, DVec2::ZERO, false),
-        #[cfg(feature = "f64-world")]
-        LiveInspectorWorld2d::Hybrid(w) => (w.inner(), w.origin(), true),
-    };
+    let local_origin = world.local_origin();
+    let hybrid = P::DOUBLE;
     let stats = world.stats();
     let ns = &world.step_profile().nanos;
     out.v = LIVE_INSPECTOR_PROTOCOL_VERSION;
@@ -291,26 +303,18 @@ fn fill_2d(
     out.bodies.clear();
     out.bodies.reserve(stats.body_count);
     world.visit_bodies(|id, tf| {
-        let (pos, com) = match source {
-            LiveInspectorWorld2d::Single(w) => (
-                DVec2::from(tf.p),
-                DVec2::from(w.body_mobility_world(id).map_or(tf.p, |v| v.0)),
-            ),
-            #[cfg(feature = "f64-world")]
-            LiveInspectorWorld2d::Hybrid(w) => {
-                let p = w
-                    .body_transform_f64(id)
-                    .map_or_else(|| local_origin.offset(tf.p), |t| t.p);
-                (p, w.body_mobility_world(id).map_or(p, |v| v.0))
-            }
-        };
+        let (p, rotation) = P::pose_parts(tf);
+        let pos = p.to_dvec2();
+        let com = world
+            .body_mobility_world(id)
+            .map_or(pos, |v| v.0.to_dvec2());
         if hybrid {
             out.world_positions.push([pos.x, pos.y, 0.]);
         }
         let relative = xy(pos.sub_to_f32(origin));
         let (half_extents, center) = if let Some(Some(b)) = scratch.bounds.get(id.index as usize) {
             let half = (b.max - b.min) * 0.5;
-            let mid = pos.offset(tf.q.rotate((b.min + b.max) * 0.5));
+            let mid = pos.offset(rotation.rotate((b.min + b.max) * 0.5));
             (
                 [max_f32(half.x, 0.02), max_f32(half.y, 0.02), 0.1],
                 xy(mid.sub_to_f32(origin)),
@@ -328,7 +332,7 @@ fn fill_2d(
             kind,
             awake: world.is_body_awake(id).unwrap_or(false),
             pos: relative,
-            rot: orientation(tf.q),
+            rot: orientation(rotation),
             vel: xy(world.body_velocity(id).map_or(Vec2::ZERO, |v| v.0)),
             half_extents,
             center,

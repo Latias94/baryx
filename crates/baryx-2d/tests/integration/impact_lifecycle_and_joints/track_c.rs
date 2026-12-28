@@ -424,7 +424,7 @@ fn independent_soft_stops_push_only_outside_the_range() {
                     },
                     disk(0.2),
                 );
-                let mut d = JointOptions2d::from(limited(kind, a, b));
+                let mut d = limited(kind, a, b);
                 if soft {
                     d = d.with_limit_spring(LimitSpring2d::new(1., 0.5));
                 }

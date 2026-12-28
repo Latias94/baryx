@@ -41,6 +41,89 @@ pub struct WorldRayHit2dF64 {
     pub user_data: u64,
 }
 
+impl<Pos: WorldPos2> storage::World2d<Pos> {
+    /// Queries all shapes whose exact AABB overlaps `aabb` and matches `filter` (**0 allocations**
+    /// once caller's `out` buffer has capacity).
+    pub(super) fn local_query_aabb(
+        &self,
+        aabb: Aabb2,
+        filter: impl Into<QueryFilter2d>,
+        out: &mut Vec<ShapeId>,
+    ) {
+        out.clear();
+        let filter = filter.into();
+        if !aabb.min.is_finite() || !aabb.max.is_finite() {
+            return;
+        }
+        let mut push_if_exact = |idx: u32| {
+            let Some(srec) = self.shapes.get(idx as usize) else {
+                return;
+            };
+            if !srec.alive || !filter.accepts(self, idx, srec) {
+                return;
+            }
+            let b_idx = srec.body_id.index as usize;
+            if self.bodies.get(b_idx).is_some_and(|b| b.quarantined) {
+                return;
+            }
+            let bounds = srec.aabb;
+            if !bounds.intersects(aabb) {
+                return;
+            }
+            if let Some(gen_val) = self.shape_ids.generation_of(idx) {
+                out.push(ShapeId::from_raw(idx, gen_val));
+            }
+        };
+        {
+            self.static_bvh.committed().query_aabb_with(
+                aabb,
+                filter.collision,
+                self.config.simd_mode,
+                &mut push_if_exact,
+            );
+            self.sleeping_bvh.committed().query_aabb_with(
+                aabb,
+                filter.collision,
+                self.config.simd_mode,
+                &mut push_if_exact,
+            );
+            self.awake_bvh.committed().query_aabb_with(
+                aabb,
+                filter.collision,
+                self.config.simd_mode,
+                &mut push_if_exact,
+            );
+        }
+        out.sort_unstable_by_key(|sid| sid.raw());
+        out.dedup();
+    }
+
+    /// Returns all shapes containing `point` and matching `filter` (**0 allocations** once `out`
+    /// has capacity).
+    pub(super) fn local_overlap_point(
+        &self,
+        point: Vec2,
+        filter: impl Into<QueryFilter2d>,
+        out: &mut Vec<ShapeId>,
+    ) {
+        out.clear();
+        if !point.is_finite() {
+            return;
+        }
+        let eps = Vec2::splat(1.0e-5);
+        self.local_query_aabb(Aabb2::new(point - eps, point + eps), filter, out);
+        out.retain(|sid| {
+            let Some(srec) = self.shapes.get(sid.index as usize) else {
+                return false;
+            };
+            let Some(bdata) = self.bodies.get(srec.body_id.index as usize) else {
+                return false;
+            };
+            let w_tf = compose_transform_2d(bdata.transform, srec.local_transform);
+            point_in_shape_2d(&srec.shape, w_tf, point)
+        });
+    }
+}
 impl World2d {
     /// Deterministic nearest 2D raycast across all three trees (**0 allocations**).
     pub fn cast_ray(&self, ray: Ray2d, filter: impl Into<QueryFilter2d>) -> Option<WorldRayHit2d> {
@@ -60,6 +143,339 @@ impl World2d {
         self.cast_ray_impl::<false>(ray, filter.into(), predicate)
     }
 
+    /// Queries all shapes whose exact AABB overlaps `aabb` and matches `filter` (**0 allocations**
+    /// once caller's `out` buffer has capacity).
+    pub fn query_aabb(
+        &self,
+        aabb: Aabb2,
+        filter: impl Into<QueryFilter2d>,
+        out: &mut Vec<ShapeId>,
+    ) {
+        self.local_query_aabb(aabb, filter, out)
+    }
+
+    /// Returns all shapes containing `point` and matching `filter` (**0 allocations** once `out`
+    /// has capacity).
+    pub fn overlap_point(
+        &self,
+        point: Vec2,
+        filter: impl Into<QueryFilter2d>,
+        out: &mut Vec<ShapeId>,
+    ) {
+        self.local_overlap_point(point, filter, out)
+    }
+}
+
+#[cfg(feature = "f64-world")]
+/// Local or absolute point accepted by [World2dF64::overlap_point].
+pub enum QueryPoint2dF64 {
+    /// Position relative to the floating origin.
+    Local(Vec2),
+    /// Absolute double-precision position.
+    Absolute(DVec2),
+}
+#[cfg(feature = "f64-world")]
+impl From<Vec2> for QueryPoint2dF64 {
+    fn from(point: Vec2) -> Self {
+        Self::Local(point)
+    }
+}
+#[cfg(feature = "f64-world")]
+impl From<DVec2> for QueryPoint2dF64 {
+    fn from(point: DVec2) -> Self {
+        Self::Absolute(point)
+    }
+}
+#[cfg(feature = "f64-world")]
+/// Hybrid query bounds in the local solver frame or absolute world coordinates.
+pub enum WorldAabb2F64 {
+    /// Single-precision bounds relative to the current origin.
+    Local(Aabb2),
+    /// Absolute double-precision lower and upper corners.
+    Absolute(DVec2, DVec2),
+}
+#[cfg(feature = "f64-world")]
+impl From<(DVec2, DVec2)> for WorldAabb2F64 {
+    fn from((min, max): (DVec2, DVec2)) -> Self {
+        Self::Absolute(min, max)
+    }
+}
+#[cfg(feature = "f64-world")]
+impl From<Aabb2> for WorldAabb2F64 {
+    fn from(b: Aabb2) -> Self {
+        Self::Local(b)
+    }
+}
+#[cfg(feature = "f64-world")]
+impl World2dF64 {
+    /// Query a local Aabb2 or absolute (min, max) double-precision corners.
+    pub fn query_aabb(
+        &self,
+        bounds: impl Into<WorldAabb2F64>,
+        filter: impl Into<QueryFilter2d>,
+        out: &mut Vec<ShapeId>,
+    ) {
+        out.clear();
+        let (min, max) = match bounds.into() {
+            WorldAabb2F64::Local(local) => return self.local_query_aabb(local, filter, out),
+            WorldAabb2F64::Absolute(min, max) => (min, max),
+        };
+        if !min.is_finite() || !max.is_finite() || min.x > max.x || min.y > max.y {
+            return;
+        }
+        let filter = filter.into();
+        // Round outwards in the solver frame. Exact inclusion still uses
+        // authoritative positions, including sub-ULP offsets at large origins.
+        let bound = |value: f64, origin: f64, sign: f64| {
+            let local = value - origin;
+            if !local.is_finite() {
+                return if local.is_sign_negative() {
+                    -f32::MAX
+                } else {
+                    f32::MAX
+                };
+            }
+            let pad = (local.abs() + 1.) * (4. * f32::EPSILON as f64);
+            baryx_foundation::math::clamp_f64(
+                local + sign * pad,
+                -(f32::MAX as f64),
+                f32::MAX as f64,
+            ) as f32
+        };
+        let area = Aabb2::new(
+            Vec2::new(
+                bound(min.x, self.origin.x, -1.),
+                bound(min.y, self.origin.y, -1.),
+            ),
+            Vec2::new(
+                bound(max.x, self.origin.x, 1.),
+                bound(max.y, self.origin.y, 1.),
+            ),
+        );
+        let mut visit = |i: u32| {
+            let s = &self.shapes[i as usize];
+            if !s.alive || !filter.accepts(self, i, s) {
+                return;
+            }
+            let bi = s.body_id.index as usize;
+            let b = &self.bodies[bi];
+            if b.quarantined {
+                return;
+            }
+            let bounds = s.shape.compute_aabb(compose_transform_2d(
+                Transform2 {
+                    p: Vec2::ZERO,
+                    q: b.transform.q,
+                },
+                s.local_transform,
+            ));
+            let p = self.bodies.position(bi);
+            let lo = p.offset(bounds.min);
+            let hi = p.offset(bounds.max);
+            if lo.x <= max.x
+                && lo.y <= max.y
+                && hi.x >= min.x
+                && hi.y >= min.y
+                && let Some(g) = self.shape_ids.generation_of(i)
+            {
+                out.push(ShapeId::from_raw(i, g));
+            }
+        };
+        for tree in [&self.static_bvh, &self.sleeping_bvh, &self.awake_bvh] {
+            tree.committed().query_aabb_with(
+                area,
+                filter.collision,
+                self.config.simd_mode,
+                &mut visit,
+            );
+        }
+        out.sort_unstable_by_key(|id| id.index);
+    }
+    /// Collect fixtures containing a local Vec2 or an absolute DVec2.
+    pub fn overlap_point(
+        &self,
+        point: impl Into<QueryPoint2dF64>,
+        filter: impl Into<QueryFilter2d>,
+        out: &mut Vec<ShapeId>,
+    ) {
+        let p = match point.into() {
+            QueryPoint2dF64::Local(local) => return self.local_overlap_point(local, filter, out),
+            QueryPoint2dF64::Absolute(absolute) => absolute,
+        };
+        self.query_aabb((p, p), filter, out);
+        out.retain(|id| {
+            let s = &self.shapes[id.index as usize];
+            let bi = s.body_id.index as usize;
+            let tf = Transform2 {
+                p: self.bodies.position(bi).sub_to_f32(p),
+                q: self.bodies[bi].transform.q,
+            };
+            point_in_shape_2d(
+                &s.shape,
+                compose_transform_2d(tf, s.local_transform),
+                Vec2::ZERO,
+            )
+        });
+    }
+}
+
+#[cfg(feature = "f64-world")]
+impl World2dF64 {
+    /// Raycast relative to each authoritative fixture position using conservative `f64`-slab
+    /// BVH traversal with dynamic `limit` tightening and `f64` maximum distance.
+    pub fn cast_ray_f64(
+        &self,
+        world_origin: DVec2,
+        dir: Vec2,
+        max_t: f64,
+        filter: impl Into<QueryFilter2d>,
+    ) -> Option<WorldRayHit2dF64> {
+        self.cast_ray_f64_impl::<true>(world_origin, dir, max_t, filter.into(), |_, _| true)
+    }
+
+    /// Raycast relative to each authoritative fixture position with a read-only predicate
+    /// and `f64` maximum distance.
+    pub fn cast_ray_f64_with_predicate<P>(
+        &self,
+        world_origin: DVec2,
+        dir: Vec2,
+        max_t: f64,
+        filter: impl Into<QueryFilter2d>,
+        predicate: P,
+    ) -> Option<WorldRayHit2dF64>
+    where
+        P: FnMut(ShapeId, BodyId) -> bool,
+    {
+        self.cast_ray_f64_impl::<false>(world_origin, dir, max_t, filter.into(), predicate)
+    }
+
+    pub(super) fn cast_ray_f64_impl<const CLOSEST: bool>(
+        &self,
+        world_origin: DVec2,
+        dir: Vec2,
+        max_t: f64,
+        filter: QueryFilter2d,
+        mut predicate: impl FnMut(ShapeId, BodyId) -> bool,
+    ) -> Option<WorldRayHit2dF64> {
+        if !world_origin.is_finite()
+            || !dir.is_finite()
+            || (dir.x == 0.0 && dir.y == 0.0)
+            || !max_t.is_finite()
+            || max_t < 0.0
+        {
+            return None;
+        }
+        let direction = RayDirection2d::new(dir);
+        let mut best: Option<WorldRayHit2dF64> = None;
+        let dx = f64::from(dir.x);
+        let dy = f64::from(dir.y);
+        let mut limit = max_t;
+        let mut test = |i: u32, cur_limit: f64| -> Option<f64> {
+            let s = &self.shapes[i as usize];
+            if !s.alive || !filter.accepts(self, i, s) {
+                return None;
+            }
+            let bi = s.body_id.index as usize;
+            let b = &self.bodies[bi];
+            if b.quarantined {
+                return None;
+            }
+            let generation = self.shape_ids.generation_of(i)?;
+            let shape_id = ShapeId::from_raw(i, generation);
+            if !predicate(shape_id, s.body_id) {
+                return None;
+            }
+            let tf = Transform2 {
+                p: Vec2::ZERO,
+                q: b.transform.q * s.local_transform.q,
+            };
+            let pos = self
+                .bodies
+                .position(bi)
+                .offset(b.transform.q.rotate(s.local_transform.p));
+            let x = world_origin.x - pos.x;
+            let y = world_origin.y - pos.y;
+            let bounds = s.shape.compute_aabb(tf);
+            let mut base = 0_f64;
+            for (o, d, lo, hi) in [
+                (x, dx, bounds.min.x, bounds.max.x),
+                (y, dy, bounds.min.y, bounds.max.y),
+            ] {
+                if d != 0. {
+                    let near = if d > 0. { lo } else { hi };
+                    let t = (f64::from(near) - o) / d - 1. / d.abs();
+                    if t > base {
+                        base = t
+                    }
+                }
+            }
+            if base > cur_limit {
+                return None;
+            }
+            let origin = Vec2::new((x + dx * base) as f32, (y + dy * base) as f32);
+            let local_max_t = baryx_foundation::math::narrow_up_f32(
+                baryx_foundation::math::min_f64(cur_limit - base, f64::from(f32::MAX)),
+            );
+            let hit = direction.cast(&s.shape, tf, origin, local_max_t)?;
+            let t = base + f64::from(hit.t);
+            if t > cur_limit
+                || (t == cur_limit && best.is_some_and(|old| old.shape_id.raw() <= shape_id.raw()))
+            {
+                return None;
+            }
+            if best.is_none_or(|old| (t, shape_id.raw()) < (old.t, old.shape_id.raw())) {
+                best = Some(WorldRayHit2dF64 {
+                    started_inside: base == 0. && point_in_shape_2d(&s.shape, tf, origin),
+                    t,
+                    point: DVec2::new(world_origin.x + dx * t, world_origin.y + dy * t),
+                    normal: hit.normal,
+                    shape_id,
+                    body_id: s.body_id,
+                    user_data: s.user_data,
+                });
+            }
+            Some(t)
+        };
+        let local_origin = DVec2::new(
+            world_origin.x - self.origin.x,
+            world_origin.y - self.origin.y,
+        );
+        if !local_origin.is_finite() {
+            for i in 0..self.shapes.len() {
+                if let Some(t) = test(i as u32, limit)
+                    && t < limit
+                {
+                    limit = t;
+                }
+            }
+        } else {
+            for tree in [&self.static_bvh, &self.sleeping_bvh, &self.awake_bvh] {
+                let mut tree_limit = limit;
+                bvh::visit_hybrid_ray(
+                    tree.committed(),
+                    local_origin,
+                    dir,
+                    limit,
+                    filter.collision,
+                    self.config.simd_mode,
+                    |id, cur_limit| {
+                        let t = test(id, cur_limit)?;
+                        if t < tree_limit {
+                            tree_limit = t;
+                        }
+                        Some(t)
+                    },
+                );
+                if CLOSEST && tree_limit < limit {
+                    limit = tree_limit;
+                }
+            }
+        }
+        best
+    }
+}
+
+impl<P: WorldPos2> storage::World2d<P> {
     pub(super) fn cast_ray_impl<const CLOSEST: bool>(
         &self,
         ray: Ray2d,
@@ -121,244 +537,5 @@ impl World2d {
             }
         }
         best
-    }
-
-    /// Queries all shapes whose exact AABB overlaps `aabb` and matches `filter` (**0 allocations**
-    /// once caller's `out` buffer has capacity).
-    pub fn query_aabb(
-        &self,
-        aabb: Aabb2,
-        filter: impl Into<QueryFilter2d>,
-        out: &mut Vec<ShapeId>,
-    ) {
-        out.clear();
-        let filter = filter.into();
-        if !aabb.min.is_finite() || !aabb.max.is_finite() {
-            return;
-        }
-        let mut push_if_exact = |idx: u32| {
-            let Some(srec) = self.shapes.get(idx as usize) else {
-                return;
-            };
-            if !srec.alive || !filter.accepts(self, idx, srec) {
-                return;
-            }
-            let b_idx = srec.body_id.index as usize;
-            if self.bodies.get(b_idx).is_some_and(|b| b.quarantined) {
-                return;
-            }
-            let bounds = srec.aabb;
-            if !bounds.intersects(aabb) {
-                return;
-            }
-            if let Some(gen_val) = self.shape_ids.generation_of(idx) {
-                out.push(ShapeId::from_raw(idx, gen_val));
-            }
-        };
-        {
-            self.static_bvh.committed().query_aabb_with(
-                aabb,
-                filter.collision,
-                self.config.simd_mode,
-                &mut push_if_exact,
-            );
-            self.sleeping_bvh.committed().query_aabb_with(
-                aabb,
-                filter.collision,
-                self.config.simd_mode,
-                &mut push_if_exact,
-            );
-            self.awake_bvh.committed().query_aabb_with(
-                aabb,
-                filter.collision,
-                self.config.simd_mode,
-                &mut push_if_exact,
-            );
-        }
-        out.sort_unstable_by_key(|sid| sid.raw());
-        out.dedup();
-    }
-
-    /// Returns all shapes containing `point` and matching `filter` (**0 allocations** once `out`
-    /// has capacity).
-    pub fn overlap_point(
-        &self,
-        point: Vec2,
-        filter: impl Into<QueryFilter2d>,
-        out: &mut Vec<ShapeId>,
-    ) {
-        out.clear();
-        if !point.is_finite() {
-            return;
-        }
-        let eps = Vec2::splat(1.0e-5);
-        self.query_aabb(Aabb2::new(point - eps, point + eps), filter, out);
-        out.retain(|sid| {
-            let Some(srec) = self.shapes.get(sid.index as usize) else {
-                return false;
-            };
-            let Some(bdata) = self.bodies.get(srec.body_id.index as usize) else {
-                return false;
-            };
-            let w_tf = compose_transform_2d(bdata.transform, srec.local_transform);
-            point_in_shape_2d(&srec.shape, w_tf, point)
-        });
-    }
-}
-
-#[cfg(feature = "f64-world")]
-/// Local or absolute point accepted by [World2dF64::overlap_point].
-pub enum QueryPoint2dF64 {
-    /// Position relative to the floating origin.
-    Local(Vec2),
-    /// Absolute double-precision position.
-    Absolute(DVec2),
-}
-#[cfg(feature = "f64-world")]
-impl From<Vec2> for QueryPoint2dF64 {
-    fn from(point: Vec2) -> Self {
-        Self::Local(point)
-    }
-}
-#[cfg(feature = "f64-world")]
-impl From<DVec2> for QueryPoint2dF64 {
-    fn from(point: DVec2) -> Self {
-        Self::Absolute(point)
-    }
-}
-#[cfg(feature = "f64-world")]
-/// Hybrid query bounds in the local solver frame or absolute world coordinates.
-pub enum WorldAabb2F64 {
-    /// Single-precision bounds relative to the current origin.
-    Local(Aabb2),
-    /// Absolute double-precision lower and upper corners.
-    Absolute(DVec2, DVec2),
-}
-#[cfg(feature = "f64-world")]
-impl From<(DVec2, DVec2)> for WorldAabb2F64 {
-    fn from((min, max): (DVec2, DVec2)) -> Self {
-        Self::Absolute(min, max)
-    }
-}
-#[cfg(feature = "f64-world")]
-impl From<Aabb2> for WorldAabb2F64 {
-    fn from(b: Aabb2) -> Self {
-        Self::Local(b)
-    }
-}
-#[cfg(feature = "f64-world")]
-impl World2dF64 {
-    /// Query a local Aabb2 or absolute (min, max) double-precision corners.
-    pub fn query_aabb(
-        &self,
-        bounds: impl Into<WorldAabb2F64>,
-        filter: impl Into<QueryFilter2d>,
-        out: &mut Vec<ShapeId>,
-    ) {
-        out.clear();
-        let (min, max) = match bounds.into() {
-            WorldAabb2F64::Local(local) => return self.inner.query_aabb(local, filter, out),
-            WorldAabb2F64::Absolute(min, max) => (min, max),
-        };
-        if !min.is_finite() || !max.is_finite() || min.x > max.x || min.y > max.y {
-            return;
-        }
-        let filter = filter.into();
-        // Round outwards in the solver frame. Exact inclusion still uses
-        // authoritative positions, including sub-ULP offsets at large origins.
-        let bound = |value: f64, origin: f64, sign: f64| {
-            let local = value - origin;
-            if !local.is_finite() {
-                return if local.is_sign_negative() {
-                    -f32::MAX
-                } else {
-                    f32::MAX
-                };
-            }
-            let pad = (local.abs() + 1.) * (4. * f32::EPSILON as f64);
-            baryx_foundation::math::clamp_f64(
-                local + sign * pad,
-                -(f32::MAX as f64),
-                f32::MAX as f64,
-            ) as f32
-        };
-        let area = Aabb2::new(
-            Vec2::new(
-                bound(min.x, self.origin.x, -1.),
-                bound(min.y, self.origin.y, -1.),
-            ),
-            Vec2::new(
-                bound(max.x, self.origin.x, 1.),
-                bound(max.y, self.origin.y, 1.),
-            ),
-        );
-        let mut visit = |i: u32| {
-            let s = &self.inner.shapes[i as usize];
-            if !s.alive || !filter.accepts(&self.inner, i, s) {
-                return;
-            }
-            let bi = s.body_id.index as usize;
-            let b = &self.inner.bodies[bi];
-            if b.quarantined {
-                return;
-            }
-            let bounds = s.shape.compute_aabb(compose_transform_2d(
-                Transform2 {
-                    p: Vec2::ZERO,
-                    q: b.transform.q,
-                },
-                s.local_transform,
-            ));
-            let p = self.world_positions[bi];
-            let lo = p.offset(bounds.min);
-            let hi = p.offset(bounds.max);
-            if lo.x <= max.x
-                && lo.y <= max.y
-                && hi.x >= min.x
-                && hi.y >= min.y
-                && let Some(g) = self.inner.shape_ids.generation_of(i)
-            {
-                out.push(ShapeId::from_raw(i, g));
-            }
-        };
-        for tree in [
-            &self.inner.static_bvh,
-            &self.inner.sleeping_bvh,
-            &self.inner.awake_bvh,
-        ] {
-            tree.committed().query_aabb_with(
-                area,
-                filter.collision,
-                self.inner.config.simd_mode,
-                &mut visit,
-            );
-        }
-        out.sort_unstable_by_key(|id| id.index);
-    }
-    /// Collect fixtures containing a local Vec2 or an absolute DVec2.
-    pub fn overlap_point(
-        &self,
-        point: impl Into<QueryPoint2dF64>,
-        filter: impl Into<QueryFilter2d>,
-        out: &mut Vec<ShapeId>,
-    ) {
-        let p = match point.into() {
-            QueryPoint2dF64::Local(local) => return self.inner.overlap_point(local, filter, out),
-            QueryPoint2dF64::Absolute(absolute) => absolute,
-        };
-        self.query_aabb((p, p), filter, out);
-        out.retain(|id| {
-            let s = &self.inner.shapes[id.index as usize];
-            let bi = s.body_id.index as usize;
-            let tf = Transform2 {
-                p: self.world_positions[bi].sub_to_f32(p),
-                q: self.inner.bodies[bi].transform.q,
-            };
-            point_in_shape_2d(
-                &s.shape,
-                compose_transform_2d(tf, s.local_transform),
-                Vec2::ZERO,
-            )
-        });
     }
 }

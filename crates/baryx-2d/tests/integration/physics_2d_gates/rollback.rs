@@ -263,7 +263,14 @@ fn hybrid_digest_preserves_world_precision_and_pending_exits() {
         .create_body_f64(DVec2::new(p.x + 0.001, p.y), BodyDesc2d::default())
         .unwrap();
     let visitor = w.create_body_f64(p, BodyDesc2d::default()).unwrap();
-    assert_eq!(exact(w.inner()), exact(other.inner()));
+    assert_eq!(
+        p.sub_to_f32(w.origin()),
+        other
+            .body_transform(visitor)
+            .unwrap()
+            .p
+            .sub_to_f32(other.origin())
+    );
     for mode in [DigestMode::Semantic, DigestMode::ExactInternal] {
         assert_ne!(
             w.canonical_digest(mode).unwrap(),

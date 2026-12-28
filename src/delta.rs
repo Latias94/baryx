@@ -605,11 +605,7 @@ mod engine {
                         $get
                     );
                     fn visit(w: &$world, mut f: impl FnMut(BodyId, $pos, Rot2)) {
-                        Self::local(w).visit_bodies(|id, _| {
-                            if let Some(tf) = w.$get(id) {
-                                f(id, tf.p, tf.q);
-                            }
-                        });
+                        w.visit_bodies(|id, tf| f(id, tf.p, tf.q));
                     }
                     fn quantize_pos(pos: $pos, bits: u8) -> Res<$pos> {
                         let dp = DeltaPosition2d::absolute_dvec2(pos.into(), bits)?;
@@ -645,11 +641,6 @@ mod engine {
             sync_body_transform,
             resolve_vec2
         );
-        impl Single {
-            fn local(w: &World2d) -> &World2d {
-                w
-            }
-        }
         #[cfg(feature = "f64-world")]
         two_dimensional!(
             Double,
@@ -662,11 +653,25 @@ mod engine {
             sync_body_transform_f64,
             resolve_dvec2
         );
-        #[cfg(feature = "f64-world")]
-        impl Double {
-            fn local(w: &World2dF64) -> &World2d {
-                w.inner()
+        fn shift_baseline<D: DeltaWorld>(
+            committed: &mut [(BodyId, Sample<D>)],
+            delta: D::Pos,
+        ) -> Res
+        where
+            D::Pos: baryx_2d::WorldPos2 + core::ops::Sub<Output = D::Pos> + core::ops::SubAssign,
+        {
+            use baryx_2d::WorldPos2;
+            if !delta.to_dvec2().is_finite()
+                || committed
+                    .iter()
+                    .any(|(_, s)| !(s.pos - delta).to_dvec2().is_finite())
+            {
+                return Err(PhysicsError::NonFinite);
             }
+            for (_, s) in committed {
+                s.pos -= delta;
+            }
+            Ok(())
         }
         /// Single-precision 2D encoder.
         pub type DeltaEncoder2d = Encoder<Single>;
@@ -679,19 +684,7 @@ mod engine {
             }
             /// Rebases the committed positions atomically after a shared origin shift.
             pub fn shift_origin(&mut self, delta: Vec2) -> Res {
-                if !delta.is_finite()
-                    || self
-                        .state
-                        .committed
-                        .iter()
-                        .any(|(_, s)| !(s.pos - delta).is_finite())
-                {
-                    return Err(PhysicsError::NonFinite);
-                }
-                for (_, s) in &mut self.state.committed {
-                    s.pos -= delta;
-                }
-                Ok(())
+                shift_baseline(&mut self.state.committed, delta)
             }
         }
         impl DeltaDecoder2d {
@@ -711,6 +704,10 @@ mod engine {
             /// Creates an encoder using the default lattice.
             pub fn new() -> Self {
                 Self::default()
+            }
+            /// Rebases the committed positions atomically after a shared origin shift.
+            pub fn shift_origin(&mut self, delta: DVec2) -> Res {
+                shift_baseline(&mut self.state.committed, delta)
             }
         }
         #[cfg(feature = "f64-world")]

@@ -1167,12 +1167,7 @@ fn w2_05_joints_spring_clamp_zero_hertz_distance_fallback_wheel_motor_and_breaka
         let mut sd = circle_desc(1.0);
         sd.density = 10.0;
         wm.attach_shape(b, sd.clone()).unwrap();
-        let mut jd = BreakableJointDesc2d::from(JointDesc2d::mover(
-            g,
-            b,
-            Vec2::new(100.0, 0.0),
-            Vec2::new(6.0, 0.0),
-        ));
+        let mut jd = JointDesc2d::mover(g, b, Vec2::new(100.0, 0.0), Vec2::new(6.0, 0.0));
         jd.break_force = Some(6.0);
         let jm = wm.create_joint(jd).unwrap();
         for _ in 0..5 {
@@ -1191,8 +1186,7 @@ fn w2_05_joints_spring_clamp_zero_hertz_distance_fallback_wheel_motor_and_breaka
         let wg = ww.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
         let wb = ww.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
         ww.attach_shape(wb, sd.clone()).unwrap();
-        let mut wjd =
-            BreakableJointDesc2d::from(JointDesc2d::wheel(wg, wb, Vec2::ZERO, Vec2::ZERO, Vec2::Y));
+        let mut wjd = JointDesc2d::wheel(wg, wb, Vec2::ZERO, Vec2::ZERO, Vec2::Y);
         wjd.break_torque = Some(6.0);
         let jw = ww.create_joint(wjd).unwrap();
         ww.set_joint_drive(
@@ -1219,13 +1213,7 @@ fn w2_05_joints_spring_clamp_zero_hertz_distance_fallback_wheel_motor_and_breaka
         let sg = ws.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
         let sb = ws.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
         ws.attach_shape(sb, sd).unwrap();
-        let mut sjd = BreakableJointDesc2d::from(JointDesc2d::prismatic(
-            sg,
-            sb,
-            Vec2::ZERO,
-            Vec2::ZERO,
-            Vec2::X,
-        ));
+        let mut sjd = JointDesc2d::prismatic(sg, sb, Vec2::ZERO, Vec2::ZERO, Vec2::X);
         sjd.break_force = Some(6.0);
         let js = ws.create_joint(sjd).unwrap();
         ws.set_joint_spring(
@@ -2147,7 +2135,7 @@ fn phase_i1_2d_3d_symmetry_mobility_shift_origin_debug_draw_and_reexports() {
 
         // Floating-origin rebase must NOT fire constraint rebasing on extensions!
         let pos_before = wf.body_transform_f64(b1).unwrap().p;
-        wf.shift_origin(DVec2::new(128.0, -64.0)).unwrap();
+        wf.rebase_local_origin(DVec2::new(128.0, -64.0)).unwrap();
         wf.set_origin(origin).unwrap();
         assert_eq!(wf.custom_constraint::<ShiftCounter>(key).unwrap().1, 0);
         assert_eq!(wf.body_transform_f64(b1).unwrap().p, pos_before);

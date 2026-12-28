@@ -37,7 +37,7 @@ fn spans(shape: &Shape2d, tf: Transform2, mut visit: impl FnMut(Vec2, Vec2, Vec2
     })
 }
 
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     // Query only the seam endpoint. A flush neighbor must supply a real
     // support at the moving pose, even for a late hit many tiles into a cast.
     pub(super) fn hidden_edge(

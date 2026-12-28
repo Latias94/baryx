@@ -2,7 +2,10 @@
 use super::*;
 
 // Sensor transitions remain live regardless of either body's sleep state.
-fn live_contact(c: &ContactRecord2d, bodies: &[BodyData2d]) -> bool {
+fn live_contact(
+    c: &ContactRecord2d,
+    bodies: &crate::world::BodyStore<impl crate::WorldPos2>,
+) -> bool {
     c.is_sensor || bodies[c.body_a.index as usize].awake || bodies[c.body_b.index as usize].awake
 }
 
@@ -45,7 +48,7 @@ impl BodyData2d {
     }
 }
 
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     pub(super) fn wake_contact_neighbors(&mut self, id: BodyId) {
         for c in self.contacts.iter().chain(&self.sleeping_contacts) {
             if c.retired || c.is_sensor {
@@ -96,8 +99,26 @@ impl World2d {
             self.wake_body_internal(i);
         }
     }
+    pub(super) fn count_parked(&mut self) {
+        self.sleeping_totals = self
+            .sleeping_contacts
+            .iter()
+            .filter(|c| !c.retired)
+            .fold((0, 0), |(n, p), c| (n + 1, p + c.manifold.points().len()));
+    }
     pub(super) fn resume_contacts(&mut self) {
         self.compact_contacts();
+        // Only a wake can make a parked contact live. Unrelated joint edits
+        // and rollback cache invalidation must not walk the cold stream.
+        if !core::mem::take(&mut self.pending_contact_wake)
+            || self.sleeping_contacts.is_empty()
+            || !self
+                .sleeping_contacts
+                .iter()
+                .any(|c| live_contact(c, &self.bodies))
+        {
+            return;
+        }
         self.undo.save_parked(&self.sleeping_contacts);
         let len = self.contacts.len();
         self.sleeping_contacts.retain(|c| {
@@ -110,6 +131,7 @@ impl World2d {
         });
         if self.contacts.len() != len {
             self.contacts.sort_unstable_by_key(|c| c.key);
+            self.count_parked();
         }
     }
     pub(super) fn park_contacts(&mut self) {
@@ -120,6 +142,8 @@ impl World2d {
                 true
             } else {
                 self.undo.save_parked(&self.sleeping_contacts);
+                self.sleeping_totals.0 += 1;
+                self.sleeping_totals.1 += c.manifold.points().len();
                 self.sleeping_contacts.push(*c);
                 false
             }
@@ -243,8 +267,8 @@ impl World2d {
         }
         self.flush_wakes();
     }
-    pub(super) fn gather_pairs(&mut self) {
-        self.refresh_pairs();
+    pub(super) fn gather_pairs(&mut self) -> Result<(), PhysicsError> {
+        self.refresh_pairs()?;
         // The tree's extra margin is historical. Only exact padded overlaps may
         // enter the canonical pair stream, including immediately after rollback.
         let pad = Vec2::splat(max_f32(
@@ -256,12 +280,32 @@ impl World2d {
             Aabb2::new(a.min - pad, a.max + pad)
         };
         self.candidate_pairs.clear();
-        self.candidate_pairs.extend(
-            self.pair_cache
-                .iter()
-                .copied()
-                .filter(|&(a, b)| padded(a).intersects(padded(b))),
-        );
+        for &i in &self.active {
+            self.pair_table.visit_body_pairs(i as u32, |key| {
+                let (a, b) = key.shapes();
+                let first = self.shapes[a as usize].body_id.index as usize;
+                if (first == i || !self.bodies[first].awake) && padded(a).intersects(padded(b)) {
+                    self.candidate_pairs.push((a, b));
+                }
+            });
+        }
+        for &sensor in &self.inactive_sensors {
+            let owner = self.shapes[sensor as usize].body_id.index;
+            self.pair_table.visit_body_pairs(owner, |key| {
+                let (a, b) = key.shapes();
+                let sa = &self.shapes[a as usize];
+                let sb = &self.shapes[b as usize];
+                if sensor == if sa.is_sensor { a } else { b }
+                    && !self.bodies[sa.body_id.index as usize].awake
+                    && !self.bodies[sb.body_id.index as usize].awake
+                    && padded(a).intersects(padded(b))
+                {
+                    self.candidate_pairs.push((a, b));
+                }
+            });
+        }
+        self.candidate_pairs.sort_unstable();
+        Ok(())
     }
 
     pub(super) fn wake_from_contacts(&mut self) {
@@ -397,7 +441,8 @@ impl World2d {
         for (d, &i) in self.active.iter().enumerate() {
             let root = self.islands.island_root(d as u32);
             if root != u32::MAX {
-                self.bodies[i].island_root = self.active[root as usize] as u32;
+                self.bodies
+                    .set_awake_root(i, self.active[root as usize] as u32);
             }
         }
     }

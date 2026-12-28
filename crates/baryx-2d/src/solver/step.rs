@@ -86,7 +86,7 @@ pub(crate) fn solve_2d_substep_range(
     prep: &mut PreparedStep2d,
     range: core::ops::Range<u32>,
     config: &SolverConfig,
-    bodies: &mut [BodyData2d],
+    bodies: &mut crate::world::BodyStore<impl crate::WorldPos2>,
     graph: &ConstraintGraph,
     scratch: &mut ScratchSolver2d,
     pairs_by_color: &ColorPairs,
@@ -296,7 +296,7 @@ pub(crate) fn solve_2d_substep_range(
 pub(crate) fn finish_2d_step(
     prep: &PreparedStep2d,
     config: &SolverConfig,
-    bodies: &mut [BodyData2d],
+    bodies: &mut crate::world::BodyStore<impl crate::WorldPos2>,
     contacts: &mut [ContactRecord2d],
     joints: &mut [JointRecord2d],
     graph: &ConstraintGraph,

@@ -36,14 +36,14 @@ pub(super) struct StepTrial {
     pub contacts: Vec<ContactRecord2d>,
     pub passages: Vec<Passage>,
     pub latches: Vec<hooks::ContactLatch>,
-    pub islands: IslandTracker,
+    pub islands: ActiveIslands,
     pub custom: custom::Custom2d,
     pub isolated: Vec<BodyId>,
     attempts: u8,
     pub events: StepEvents,
     pub pending: PendingEndEvents,
     pub moved: Vec<BodyMoveRecord2d>,
-    pub previous: Vec<DVec2>,
+
     pub log: DeterminismLog,
 }
 
@@ -53,10 +53,11 @@ pub(super) struct StepTrial {
 pub(super) struct Undo {
     pub recording: bool,
     pub bodies: Vec<(usize, BodyData2d)>,
-    pub positions: Vec<(usize, DVec2)>,
+    pub positions: Vec<(usize, [DVec2; 2])>,
     pub joints: Vec<(usize, JointRecord2d)>,
     pub parked: Vec<ContactRecord2d>,
     pub saved_parked: bool,
+    pending_contact_wake: bool,
 }
 
 impl Undo {
@@ -70,15 +71,15 @@ impl Undo {
 }
 
 impl StepTrial {
-    pub(super) fn swap_outputs(&mut self, w: &mut World2d) {
+    pub(super) fn swap_outputs(&mut self, w: &mut World2dCore<impl WorldPos2>) {
         core::mem::swap(&mut self.events, &mut w.events);
         core::mem::swap(&mut self.moved, &mut w.moved_bodies);
         core::mem::swap(&mut self.log, &mut w.last_log);
     }
 }
 
-impl World2d {
-    pub(super) fn begin_trial_capture(&mut self, previous: &[DVec2]) {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
+    pub(super) fn begin_trial_capture(&mut self) {
         let mut t = core::mem::take(&mut self.trial);
         t.publication = TrialPublication {
             step_index: self.step_index,
@@ -89,8 +90,7 @@ impl World2d {
             awake_bvh_dirty: self.awake_bvh_dirty,
             sleeping_bvh_dirty: self.sleeping_bvh_dirty,
         };
-        t.previous.clear();
-        t.previous.extend_from_slice(previous);
+
         t.active.clone_from(&self.active);
         t.unstepped_start_asleep
             .clone_from(&self.unstepped_start_asleep);
@@ -119,6 +119,7 @@ impl World2d {
         }
         self.trial.attempts += 1;
         self.undo.recording = true;
+        self.undo.pending_contact_wake = self.pending_contact_wake;
         self.undo.saved_parked = false;
         self.undo.joints.clear();
         self.undo.positions.clear();
@@ -149,7 +150,6 @@ impl World2d {
 
     pub(super) fn abort_trial_attempt(
         &mut self,
-        positions: Option<WorldPositions<'_>>,
         restore_outputs: bool,
     ) -> Result<(), PhysicsError> {
         self.undo.recording = false;
@@ -157,12 +157,13 @@ impl World2d {
         if t.custom.needs_sync(&self.custom) {
             t.custom.copy_to(&mut self.custom);
         }
+        self.pending_contact_wake = self.undo.pending_contact_wake;
+        self.reset_active_indices();
         self.active.clone_from(&t.active);
         self.unstepped_start_asleep
             .clone_from(&t.unstepped_start_asleep);
         self.changed_statics.clone_from(&t.changed_statics);
-        self.dense.clear();
-        self.solver_scratch.body_to_encoded.clear();
+
         self.wake_queue.clear();
         self.joint_topology_len = None;
         self.contacts.clone_from(&t.contacts);
@@ -170,20 +171,31 @@ impl World2d {
         self.latches.clone_from(&t.latches);
         t.islands.copy_into(&mut self.islands);
         self.pending_lifecycle_events.copy_from(&t.pending);
-        if let Some(world) = positions {
-            world.previous.clone_from(&t.previous);
-            for &(i, v) in self.undo.positions.iter().rev() {
-                world.positions[i] = v;
-            }
+        for &(i, v) in self.undo.positions.iter().rev() {
+            self.bodies.history_mut(i).copy_from_slice(&v);
         }
         for &(i, v) in self.undo.bodies.iter().rev() {
-            self.bodies[i] = v;
+            if self.bodies[i].awake == v.awake && self.bodies[i].quarantined == v.quarantined {
+                if v.awake && self.bodies[i].island_root != v.island_root {
+                    self.bodies.set_awake_root(i, v.island_root);
+                }
+                self.bodies[i] = v;
+            } else if let Some(slot) = self.body_slots.get(i) {
+                self.bodies.assign(i, v, slot.body_type());
+            }
+        }
+        for &(i, _) in &self.undo.bodies {
+            if self.bodies[i].sleep_next != u32::MAX && self.bodies[i].island_root == i as u32 {
+                self.bodies.park(i);
+            }
         }
         for &(i, v) in self.undo.joints.iter().rev() {
             self.joints[i] = v;
         }
         if self.undo.saved_parked {
-            self.sleeping_contacts.clone_from(&self.undo.parked);
+            self.sleeping_contacts.clear();
+            self.sleeping_contacts.extend_from_slice(&self.undo.parked);
+            self.count_parked();
         }
         self.static_bvh_dirty = true;
         self.sleeping_bvh_dirty = true;
@@ -216,32 +228,22 @@ impl World2d {
         scheduler: &dyn TaskScheduler,
         filter: Option<&dyn PureParallelContactFilter>,
         hooks: Option<&dyn PhysicsHooks2d>,
-        mut positions: Option<WorldPositions<'_>>,
     ) -> Result<(), PhysicsError> {
-        self.begin_trial_capture(positions.as_ref().map_or(&[], |p| p.previous.as_slice()));
+        self.begin_trial_capture();
         for _ in 0..Self::MAX_TRIAL_ATTEMPTS {
             if let Err(e) = self.begin_trial_attempt() {
                 self.restore_trial_outputs();
                 return Err(e);
             }
             let isolated = core::mem::take(&mut self.trial.isolated);
-            let result = self.advance(
-                dt,
-                scheduler,
-                filter,
-                hooks,
-                positions.as_mut().map(WorldPositions::borrow),
-                &isolated,
-            );
+            let result = self.advance(dt, scheduler, filter, hooks, &isolated);
             self.trial.isolated = isolated;
             if result.is_ok() && !self.collect_trial_retries() {
                 self.undo.recording = false;
                 return Ok(());
             }
             let is_err = result.is_err();
-            if let Err(err) =
-                self.abort_trial_attempt(positions.as_mut().map(WorldPositions::borrow), is_err)
-            {
+            if let Err(err) = self.abort_trial_attempt(is_err) {
                 if !is_err {
                     self.restore_trial_outputs();
                 }
@@ -264,11 +266,11 @@ fn trial_budget_exhaustion_restores_publication_and_resets_next_tick() {
         .step_with_scheduler(1. / 60., &baryx_core::scheduler::InlineScheduler)
         .unwrap();
     let before = world.canonical_digest(DigestMode::ExactInternal).unwrap();
-    world.begin_trial_capture(&[]);
+    world.begin_trial_capture();
     for _ in 0..World2d::MAX_TRIAL_ATTEMPTS {
         world.begin_trial_attempt().unwrap();
         world.bodies[body.index as usize].lin_vel = Vec2::X;
-        world.abort_trial_attempt(None, false).unwrap();
+        world.abort_trial_attempt(false).unwrap();
     }
     assert_eq!(world.begin_trial_attempt(), Err(PhysicsError::NonFinite));
     world.restore_trial_outputs();
@@ -276,7 +278,7 @@ fn trial_budget_exhaustion_restores_publication_and_resets_next_tick() {
         world.canonical_digest(DigestMode::ExactInternal).unwrap(),
         before
     );
-    world.begin_trial_capture(&[]);
+    world.begin_trial_capture();
     world.begin_trial_attempt().unwrap();
-    world.abort_trial_attempt(None, true).unwrap();
+    world.abort_trial_attempt(true).unwrap();
 }

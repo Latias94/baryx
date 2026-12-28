@@ -115,7 +115,7 @@ impl RestitutionPass {
 // Keep displacement, friction, and persistent support impulses intact.
 pub(super) fn prepare_impact_wave(
     scratch: &mut ScratchSolver2d,
-    bodies: &[BodyData2d],
+    bodies: &crate::world::BodyStore<impl crate::WorldPos2>,
     contacts: &[ContactRecord2d],
     joints: &[JointRecord2d],
     threshold: f32,

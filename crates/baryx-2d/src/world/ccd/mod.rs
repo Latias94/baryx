@@ -137,7 +137,7 @@ fn bounds(b: Aabb2, c: Vec2, d: Vec2, angle: f32) -> Aabb2 {
     let r = Vec2::splat(radius(b, c) * min_f32(2., angle));
     Aabb2::new(b.min - r + d.min(Vec2::ZERO), b.max + r + d.max(Vec2::ZERO))
 }
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     fn motion(&self, index: usize) -> (BodyState2d, f32) {
         let scratch = &self.solver_scratch;
         let enc = scratch.body_to_encoded[index];
@@ -155,6 +155,7 @@ impl World2d {
         }
     }
 }
+
 fn clamp_pose(st: &mut BodyState2d, t: f32) {
     st.delta_pos = st.delta_pos * t;
     st.signed_angle *= t;

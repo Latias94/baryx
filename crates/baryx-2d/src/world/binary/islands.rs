@@ -2,7 +2,10 @@
 //! the active list, so archive membership independently of current body slots.
 use super::*;
 
-pub(super) fn encode(world: &World2d, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
+pub(super) fn encode(
+    world: &World2dCore<impl WorldPos2>,
+    out: &mut Vec<u8>,
+) -> Result<(), PhysicsError> {
     let mut w = BinaryWriter::new(out);
     let tracker = &world.islands;
     let members = (0..world.bodies.len() as u32).filter(|&i| tracker.island_root(i) != u32::MAX);
@@ -15,7 +18,10 @@ pub(super) fn encode(world: &World2d, out: &mut Vec<u8>) -> Result<(), PhysicsEr
     Ok(())
 }
 
-pub(super) fn decode(bytes: &[u8], world: &mut World2d) -> Result<(), PhysicsError> {
+pub(super) fn decode(
+    bytes: &[u8],
+    world: &mut World2dCore<impl WorldPos2>,
+) -> Result<(), PhysicsError> {
     let mut r = BinaryReader::new(bytes);
     let n = count(&mut r, world.bodies.len(), 9)?;
     let tracker = &mut world.islands;
@@ -38,7 +44,7 @@ pub(super) fn decode(bytes: &[u8], world: &mut World2d) -> Result<(), PhysicsErr
         tracker.try_register_dynamic(i, awake, !awake)?;
         tracker.union_dynamic(root, i);
     }
-    // finalize derives member counts and the zero timer bits used by IslandTracker.
+    // finalize derives member counts and the zero timer bits used by ActiveIslands.
     tracker.finalize(true);
     finish(&r)
 }

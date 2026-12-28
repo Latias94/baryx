@@ -196,7 +196,10 @@ fn record_read(
         next_body_shape,
     })
 }
-pub(super) fn encode(world: &World2d, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
+pub(super) fn encode(
+    world: &World2dCore<impl WorldPos2>,
+    out: &mut Vec<u8>,
+) -> Result<(), PhysicsError> {
     let mut w = BinaryWriter::new(out);
     write_len(&mut w, world.shapes.len())?;
     for s in &world.shapes {
@@ -211,7 +214,7 @@ pub(super) fn encode(world: &World2d, out: &mut Vec<u8>) -> Result<(), PhysicsEr
 }
 pub(super) fn decode(
     bytes: &[u8],
-    world: &mut World2d,
+    world: &mut World2dCore<impl WorldPos2>,
     budget: &mut BinaryBudget,
 ) -> Result<(), PhysicsError> {
     let mut r = BinaryReader::new(bytes);

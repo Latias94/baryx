@@ -486,7 +486,7 @@ fn hybrid_scene(mode: SimdMode, base: DVec2) -> (World2dF64, [baryx_foundation::
     let (s, m, k) = populate!(a);
     a.set_kinematic_target(k, base + DVec2::new(10.000_000_1, 4.), Rot2::IDENTITY)
         .unwrap();
-    a.shift_origin(DVec2::new(0.125, 0.)).unwrap();
+    a.rebase_local_origin(DVec2::new(0.125, 0.)).unwrap();
     a.sync_queries().unwrap();
     (a, [s, m])
 }

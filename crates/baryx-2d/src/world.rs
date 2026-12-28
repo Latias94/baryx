@@ -61,21 +61,32 @@ mod bodies;
 mod contacts;
 #[cfg(test)]
 mod core_tests;
-#[cfg(feature = "f64-world")]
-mod f64_world;
 mod finalize;
+mod islands;
 mod joints;
+mod precision;
 mod raycast;
 mod rollback;
 mod shapes;
 mod step;
+mod storage;
+pub(crate) use storage::BodyStore;
 
+pub use precision::WorldPos2;
+/// Simulation with single-precision positions.
+pub type World2d = World2dCore<Vec2>;
+/// Simulation with authoritative double-precision positions.
 #[cfg(feature = "f64-world")]
-pub use f64_world::{World2dF64, World2dF64Snapshot};
+pub type World2dF64 = World2dCore<DVec2>;
+/// Reusable snapshot of the single-precision world.
+pub type World2dSnapshot = World2dCoreSnapshot<Vec2>;
+/// Reusable snapshot of the double-precision world.
+#[cfg(feature = "f64-world")]
+pub type World2dF64Snapshot = World2dCoreSnapshot<DVec2>;
 pub use raycast::WorldRayHit2d;
 #[cfg(feature = "f64-world")]
 pub use raycast::{QueryPoint2dF64, WorldAabb2F64, WorldRayHit2dF64};
-pub use rollback::{CoreCheckpoint2d, World2dCoreCheckpoint, World2dSnapshot};
+pub use rollback::{CoreCheckpoint2d, World2dCoreCheckpoint, World2dCoreSnapshot};
 #[cfg(feature = "f64-world")]
 pub use rollback::{CoreCheckpoint2dF64, World2dF64CoreCheckpoint};
 
@@ -93,9 +104,9 @@ use baryx_core::events::{
     PureParallelContactFilter, QuarantineEvent, SensorEvent, StepEvents,
 };
 use baryx_core::graph::ConstraintGraph;
-use baryx_core::island::IslandTracker;
 use baryx_core::rollback::{DigestMode, RollbackSnapshot};
 use baryx_core::scheduler::TaskScheduler;
+use islands::ActiveIslands;
 
 use baryx_core::solver_sets::{BodySlot, BodyType, SolverConfig, body_flags};
 use baryx_foundation::bvh::{
@@ -128,7 +139,7 @@ use crate::body::{
     ShapeDesc2d, ShapeRecord2d,
 };
 use crate::contact::{ContactKey2d, ContactRecord2d};
-use crate::joint::{BreakableJointDesc2d, JointDesc2d, JointKind2d, JointRecord2d};
+use crate::joint::{JointDesc2d, JointKind2d, JointRecord2d};
 use crate::solver::ScratchSolver2d;
 
 /// Deterministic world-level callback combining two shapes' surface coefficients:
@@ -144,24 +155,7 @@ impl core::fmt::Debug for Combiner2d {
     }
 }
 
-/// Optional authoritative positions, borrowed only during hybrid integration.
-struct WorldPositions<'a> {
-    origin: DVec2,
-    positions: &'a mut [DVec2],
-    previous: &'a mut Vec<DVec2>,
-}
-
-impl WorldPositions<'_> {
-    fn borrow(&mut self) -> WorldPositions<'_> {
-        WorldPositions {
-            origin: self.origin,
-            positions: self.positions,
-            previous: self.previous,
-        }
-    }
-}
-
-/// Owns the bodies, shapes and contacts of one `f32` simulation.
+/// Owns the bodies, shapes and contacts of a simulation in position precision P.
 ///
 /// Keep body handles between ticks. Apply edits, advance by a fixed duration
 /// with [Self::step_default] or a host scheduler via [Self::step], then read
@@ -184,8 +178,11 @@ impl WorldPositions<'_> {
 /// [PhysicsError::InvalidParameter] for a finite duration at or below zero.
 /// Reuse the world and warm its scratch buffers for allocation-free steady-state steps.
 #[derive(Debug)]
-pub struct World2d {
-    empty_roots: reconcile::EmptyRoots,
+pub struct World2dCore<Pos: WorldPos2 = Vec2> {
+    origin: Pos,
+
+    moves: Vec<BodyMoveRecord2d<Pos::Transform>>,
+    empty_roots: reconcile::EmptyRoots<Pos>,
     custom: custom::Custom2d,
     friction_combiner: Option<Combiner2d>,
     restitution_combiner: Option<Combiner2d>,
@@ -202,18 +199,20 @@ pub struct World2d {
     body_ids: IdPool,
     shape_ids: IdPool,
     joint_ids: IdPool,
-    /// Tier-1 flat POD arrays.
-    bodies: Vec<BodyData2d>,
+    /// Dense awake rows and shared cold sets.
+    bodies: BodyStore<Pos>,
     targets: Vec<KinematicTarget>,
     // Geometry and descriptors change only at topology boundaries. AABB caches
     // are rebuilt on restore and never participate in a snapshot digest.
     shape_revision: Arc<()>,
     compounds: Arc<compound::Bindings>,
     shapes: Vec<ShapeRecord2d>,
-    joints: Vec<JointRecord2d>,
+    joints: storage::SharedRows<JointRecord2d>,
     active: Vec<usize>,
     unstepped_start_asleep: Vec<u32>,
-    sleeping_contacts: Vec<ContactRecord2d>,
+    sleeping_contacts: storage::SharedRows<ContactRecord2d>,
+    sleeping_totals: (usize, usize),
+    pending_contact_wake: bool,
     changed_statics: Vec<usize>,
     contacts: Vec<ContactRecord2d>,
     passages: Vec<Passage>,
@@ -225,7 +224,7 @@ pub struct World2d {
     joint_topology_len: Option<usize>,
     trial: trial::StepTrial,
     undo: trial::Undo,
-    islands: IslandTracker,
+    islands: ActiveIslands,
     sleep_flags: Vec<SleepFlags>,
     sweep_hits: Vec<ccd::Impact>,
     sweep_bvh: Bvh4Tree2d,
@@ -234,6 +233,7 @@ pub struct World2d {
     wind_shapes: Vec<ShapeId>,
     sweep_followups: Vec<ccd::Impact>,
     sweep_blocked: Vec<bool>,
+    blocked_slots: Vec<usize>,
     sweep_sensor_hits: Vec<ccd::SensorSweepHit>,
     final_solid_time: Vec<f32>,
     one_way_count: usize,
@@ -254,13 +254,14 @@ pub struct World2d {
     /// Pre-allocated scratch buffers keeping `step()` allocation-free in steady state.
     sweep_leaves: Vec<Bvh4Leaf2d>,
     shape_proxies: Vec<Option<ShapeProxy>>,
-    inactive_sensors: usize,
+    inactive_sensors: Vec<u32>,
+    sensor_count: usize,
     sweep_scratch: Bvh4BuildScratch2d,
     changed_shapes: Vec<u32>,
     moved_mask: Vec<bool>,
     ccd_hook_start: usize,
     hook_cache: Vec<(ContactKey2d, SolverContact2d)>,
-    pair_cache: Vec<(u32, u32)>,
+    pair_table: baryx_core::pair_table::PersistentPairTable,
     candidate_pairs: Vec<(u32, u32)>,
     next_contacts: Vec<ContactRecord2d>,
     previous_indices: Vec<usize>,
@@ -372,9 +373,11 @@ impl StepProfile2d {
     }
 }
 
-impl Clone for World2d {
+impl<Pos: WorldPos2> Clone for World2dCore<Pos> {
     fn clone(&self) -> Self {
         Self {
+            origin: self.origin,
+            moves: self.moves.clone(),
             empty_roots: self.empty_roots.clone(),
             custom: {
                 let mut copy = self.custom.clone();
@@ -404,6 +407,8 @@ impl Clone for World2d {
             active: self.active.clone(),
             unstepped_start_asleep: self.unstepped_start_asleep.clone(),
             sleeping_contacts: self.sleeping_contacts.clone(),
+            sleeping_totals: self.sleeping_totals,
+            pending_contact_wake: self.pending_contact_wake,
             changed_statics: self.changed_statics.clone(),
             contacts: self.contacts.clone(),
             passages: self.passages.clone(),
@@ -423,6 +428,7 @@ impl Clone for World2d {
             wind_shapes: self.wind_shapes.clone(),
             sweep_followups: self.sweep_followups.clone(),
             sweep_blocked: self.sweep_blocked.clone(),
+            blocked_slots: self.blocked_slots.clone(),
             sweep_sensor_hits: self.sweep_sensor_hits.clone(),
             final_solid_time: self.final_solid_time.clone(),
             one_way_count: self.one_way_count,
@@ -441,13 +447,14 @@ impl Clone for World2d {
             awake_bvh_dirty: self.awake_bvh_dirty,
             sweep_leaves: self.sweep_leaves.clone(),
             shape_proxies: self.shape_proxies.clone(),
-            inactive_sensors: self.inactive_sensors,
+            inactive_sensors: self.inactive_sensors.clone(),
+            sensor_count: self.sensor_count,
             sweep_scratch: self.sweep_scratch.clone(),
             changed_shapes: self.changed_shapes.clone(),
             moved_mask: self.moved_mask.clone(),
             ccd_hook_start: 0,
             hook_cache: self.hook_cache.clone(),
-            pair_cache: self.pair_cache.clone(),
+            pair_table: self.pair_table.clone(),
             candidate_pairs: self.candidate_pairs.clone(),
             next_contacts: self.next_contacts.clone(),
             previous_indices: self.previous_indices.clone(),
@@ -462,13 +469,13 @@ impl Clone for World2d {
     }
 }
 
-impl Default for World2d {
+impl<Pos: WorldPos2> Default for World2dCore<Pos> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Creates an empty 2D world with standard downward gravity `(0.0, -9.81)`.
     pub fn new() -> Self {
         Self::from_validated(Vec2::new(0.0, -9.81), SolverConfig::default())
@@ -476,6 +483,8 @@ impl World2d {
 
     fn from_validated(gravity: Vec2, config: SolverConfig) -> Self {
         Self {
+            origin: Pos::default(),
+            moves: Vec::new(),
             step_index: 0,
             prev_substep_h: 0.0,
             gravity,
@@ -488,15 +497,17 @@ impl World2d {
             body_ids: IdPool::new(),
             shape_ids: IdPool::new(),
             joint_ids: IdPool::new(),
-            bodies: Vec::new(),
+            bodies: BodyStore::default(),
             targets: Vec::new(),
             shape_revision: Arc::default(),
             compounds: Arc::default(),
             shapes: Vec::new(),
-            joints: Vec::new(),
+            joints: Default::default(),
             active: Vec::new(),
             unstepped_start_asleep: Vec::new(),
-            sleeping_contacts: Vec::new(),
+            sleeping_contacts: Default::default(),
+            sleeping_totals: (0, 0),
+            pending_contact_wake: false,
             changed_statics: Vec::new(),
             contacts: Vec::new(),
             passages: Vec::new(),
@@ -508,7 +519,7 @@ impl World2d {
             graph: ConstraintGraph::new(),
             trial: Default::default(),
             undo: Default::default(),
-            islands: IslandTracker::new(),
+            islands: ActiveIslands::default(),
             custom: custom::Custom2d::default(),
             friction_combiner: None,
             restitution_combiner: None,
@@ -524,6 +535,7 @@ impl World2d {
             wind_shapes: Vec::new(),
             sweep_followups: Vec::new(),
             sweep_blocked: Vec::new(),
+            blocked_slots: Vec::new(),
             sweep_sensor_hits: Vec::new(),
             final_solid_time: Vec::new(),
             static_bvh: DynamicBvh4_2d::default(),
@@ -539,13 +551,14 @@ impl World2d {
             sleeping_bvh_dirty: false,
             sweep_leaves: Vec::new(),
             shape_proxies: Vec::new(),
-            inactive_sensors: 0,
+            inactive_sensors: Vec::new(),
+            sensor_count: 0,
             sweep_scratch: Bvh4BuildScratch2d::default(),
             changed_shapes: Vec::new(),
             moved_mask: Vec::new(),
             ccd_hook_start: 0,
             hook_cache: Vec::new(),
-            pair_cache: Vec::new(),
+            pair_table: Default::default(),
             candidate_pairs: Vec::new(),
             next_contacts: Vec::new(),
             previous_indices: Vec::new(),
@@ -652,12 +665,6 @@ impl World2d {
         count
     }
 
-    /// Published moves include every active dynamic body, even at rest, and moved kinematics.
-    #[inline(always)]
-    pub fn moved_bodies(&self) -> &[BodyMoveRecord2d] {
-        &self.moved_bodies
-    }
-
     /// Canonically sorted deterministic events from the most recent `step`.
     #[inline(always)]
     pub fn events(&self) -> &StepEvents {
@@ -682,6 +689,13 @@ impl World2d {
     #[inline(always)]
     pub fn step_profile(&self) -> &StepProfile2d {
         &self.profile
+    }
+}
+impl World2d {
+    /// Published moves include every active dynamic body, even at rest, and moved kinematics.
+    #[inline(always)]
+    pub fn moved_bodies(&self) -> &[BodyMoveRecord2d] {
+        &self.moved_bodies
     }
 }
 

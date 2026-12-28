@@ -5,9 +5,9 @@ use super::super::{
 };
 use alloc::{sync::Arc, vec::Vec};
 use baryx_2d::{
-    BodyDesc2d, Box2d, BreakableJointDesc2d, Capsule2d, ChainSegment2d, Circle2d, CollisionFilter,
-    ConvexPolygon2d, JointDesc2d, JointKind2d, JointOptions2d, LimitSpring2d, LockedAxes2d, Rot2,
-    ScaledShape2d, Segment2d, Shape2d, ShapeDesc2d, Transform2, Vec2,
+    BodyDesc2d, Box2d, Capsule2d, ChainSegment2d, Circle2d, CollisionFilter, ConvexPolygon2d,
+    JointDesc2d, JointKind2d, LimitSpring2d, LockedAxes2d, Rot2, ScaledShape2d, Segment2d, Shape2d,
+    ShapeDesc2d, Transform2, Vec2,
 };
 use baryx_foundation::binary::{BinaryReader, BinaryWriter};
 use baryx_foundation::error::PhysicsError;
@@ -313,11 +313,11 @@ pub(super) fn read_shape_desc_2d(r: &mut BinaryReader<'_>) -> Result<ShapeDesc2d
 
 pub(super) fn write_joint_desc_2d(
     w: &mut BinaryWriter<'_>,
-    d: &JointOptions2d,
+    d: &JointDesc2d,
 ) -> Result<(), PhysicsError> {
-    write_body_id(w, d.joint.body_a)?;
-    write_body_id(w, d.joint.body_b)?;
-    match d.joint.kind {
+    write_body_id(w, d.body_a)?;
+    write_body_id(w, d.body_b)?;
+    match d.kind {
         JointKind2d::Revolute {
             local_anchor_a,
             local_anchor_b,
@@ -454,10 +454,10 @@ pub(super) fn write_joint_desc_2d(
             w.finite_f32(spring_damping_ratio)?;
         }
     }
-    w.finite_f32(d.joint.hertz)?;
-    w.finite_f32(d.joint.damping_ratio)?;
+    w.finite_f32(d.hertz)?;
+    w.finite_f32(d.damping_ratio)?;
     let extended = d.break_impulse.is_some() || d.limit_spring.is_some();
-    w.u8(u8::from(d.joint.collide_connected) | (u8::from(extended) << 1))?;
+    w.u8(u8::from(d.collide_connected) | (u8::from(extended) << 1))?;
     if extended {
         write_opt_f32(w, d.break_impulse)?;
         match d.limit_spring {
@@ -469,12 +469,12 @@ pub(super) fn write_joint_desc_2d(
             }
         }
     }
-    w.u64(d.joint.user_data)?;
+    w.u64(d.user_data)?;
     write_opt_f32(w, d.break_force)?;
     write_opt_f32(w, d.break_torque)
 }
 
-pub(super) fn read_joint_desc_2d(r: &mut BinaryReader<'_>) -> Result<JointOptions2d, PhysicsError> {
+pub(super) fn read_joint_desc_2d(r: &mut BinaryReader<'_>) -> Result<JointDesc2d, PhysicsError> {
     let body_a = read_body_id(r)?;
     let body_b = read_body_id(r)?;
     let kind = match r.u8()? {
@@ -569,20 +569,16 @@ pub(super) fn read_joint_desc_2d(r: &mut BinaryReader<'_>) -> Result<JointOption
     let user_data = r.u64()?;
     let break_force = read_opt_f32(r)?;
     let break_torque = read_opt_f32(r)?;
-    Ok(JointOptions2d {
-        descriptor: BreakableJointDesc2d {
-            joint: JointDesc2d {
-                body_a,
-                body_b,
-                kind,
-                hertz,
-                damping_ratio,
-                collide_connected,
-                user_data,
-            },
-            break_force,
-            break_torque,
-        },
+    Ok(JointDesc2d {
+        body_a,
+        body_b,
+        kind,
+        hertz,
+        damping_ratio,
+        collide_connected,
+        user_data,
+        break_force,
+        break_torque,
         limit_spring,
         break_impulse,
     })
@@ -592,7 +588,7 @@ pub(super) fn read_joint_desc_2d(r: &mut BinaryReader<'_>) -> Result<JointOption
 fn recorded_joint_2d_preserves_limit_spring_and_break_impulse_and_legacy_wire() {
     let a = baryx_2d::BodyId::from_raw(0, 1);
     let b = baryx_2d::BodyId::from_raw(1, 1);
-    let legacy: JointOptions2d = JointDesc2d::distance(a, b, Vec2::ZERO, Vec2::ZERO, 1.5).into();
+    let legacy: JointDesc2d = JointDesc2d::distance(a, b, Vec2::ZERO, Vec2::ZERO, 1.5);
     let mut legacy_bytes = Vec::new();
     write_joint_desc_2d(&mut BinaryWriter::new(&mut legacy_bytes), &legacy).unwrap();
     assert_eq!(

@@ -71,7 +71,7 @@ impl From<CompoundChild2d> for ShapeDesc2d {
         d
     }
 }
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Atomically attach each live child, preserving local IDs and unused generations.
     /// Subsequent descriptor edits are independent of this binding.
     pub fn attach_mutable_compound(
@@ -229,42 +229,5 @@ impl World2d {
             return Err(e);
         }
         Ok(())
-    }
-}
-
-#[cfg(feature = "f64-world")]
-impl World2dF64 {
-    /// Attach a compound with local child poses.
-    pub fn attach_mutable_compound(
-        &mut self,
-        body: BodyId,
-        desc: &MutableCompoundShape2d,
-    ) -> Res<CompoundHandle2d> {
-        self.inner.attach_mutable_compound(body, desc)
-    }
-    /// Resolve a child to its fixture.
-    pub fn compound_child_shape_id(&self, h: CompoundHandle2d, c: CompoundChildId) -> Res<ShapeId> {
-        self.inner.compound_child_shape_id(h, c)
-    }
-    /// Add a child fixture.
-    pub fn add_compound_child(
-        &mut self,
-        h: CompoundHandle2d,
-        c: impl Into<ShapeDesc2d>,
-    ) -> Res<CompoundChildId> {
-        self.inner.add_compound_child(h, c)
-    }
-    /// Retire a child and its fixture.
-    pub fn remove_compound_child(&mut self, h: CompoundHandle2d, c: CompoundChildId) -> Res {
-        self.inner.remove_compound_child(h, c)
-    }
-    /// Move a child in body-local coordinates.
-    pub fn update_compound_child_transform(
-        &mut self,
-        h: CompoundHandle2d,
-        c: CompoundChildId,
-        tf: Transform2,
-    ) -> Res {
-        self.inner.update_compound_child_transform(h, c, tf)
     }
 }

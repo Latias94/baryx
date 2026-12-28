@@ -1,9 +1,9 @@
 //! Ordered, transactional host body edits.
 use super::*;
 
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Append handles in caller order. A failure leaves the world and output unchanged.
-    pub fn create_bodies_batch(
+    pub(super) fn local_create_bodies_batch(
         &mut self,
         items: &[BodyBatchItem2d<'_>],
         out: &mut Vec<BodyId>,
@@ -142,6 +142,16 @@ impl World2d {
         Ok(())
     }
 }
+impl World2d {
+    /// Append handles in caller order. A failure leaves the world and output unchanged.
+    pub fn create_bodies_batch(
+        &mut self,
+        items: &[BodyBatchItem2d<'_>],
+        out: &mut Vec<BodyId>,
+    ) -> Result<(), PhysicsError> {
+        self.local_create_bodies_batch(items, out)
+    }
+}
 
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
@@ -162,7 +172,7 @@ impl World2dF64 {
                 return Err(PhysicsError::NonFinite);
             }
             let position =
-                f64_world::canonical_position(item.body.position).sub_to_f32(self.origin);
+                precision::canonical_position(item.body.position).sub_to_f32(self.origin);
             let body = BodyDesc2d {
                 position,
                 body_type: item.body.body_type,
@@ -185,29 +195,10 @@ impl World2dF64 {
                 enabled: item.enabled,
             });
         }
-        self.world_positions
-            .try_reserve(items.len())
-            .map_err(|_| capacity)?;
-        self.previous
-            .try_reserve(
-                self.world_positions
-                    .len()
-                    .saturating_sub(self.previous.len())
-                    + items.len(),
-            )
-            .map_err(|_| capacity)?;
         let start = out.len();
-        self.inner.create_bodies_batch(&local, out)?;
+        self.local_create_bodies_batch(&local, out)?;
         for (item, &id) in items.iter().zip(&out[start..]) {
             self.init_position(id, item.body.position);
-        }
-        Ok(())
-    }
-    /// Retire distinct live handles and their absolute positions atomically.
-    pub fn destroy_bodies_batch(&mut self, items: &[BodyId]) -> Result<(), PhysicsError> {
-        self.inner.destroy_bodies_batch(items)?;
-        for id in items {
-            self.world_positions[id.index as usize] = DVec2::ZERO;
         }
         Ok(())
     }

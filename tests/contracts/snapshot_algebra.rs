@@ -733,7 +733,9 @@ fn axiom3_large_world_50km_origin_rebase_sleep_reconcile_idempotency() {
     wake!(a, Vec2::new(0.1, 0.6));
     wake!(b, Vec3::new(0.1, 0.6, 0.));
     let mut p = a.world.body_transform(a.active).unwrap();
-    a.world.shift_origin(DVec2::new(0.375, -0.125)).unwrap();
+    a.world
+        .rebase_local_origin(DVec2::new(0.375, -0.125))
+        .unwrap();
     assert_eq!(a.world.body_transform(a.active).unwrap().p, p.p);
     p.p.x += 0.000_001;
     a.world

@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     fn propagate_joint_wakes(&mut self) {
         loop {
             let before = self.active.len();
@@ -42,26 +42,6 @@ impl World2d {
             self.refresh_joints();
         }
     }
-    /// Advances the simulation by fixed timestep `dt` (`> 0.0`) using `scheduler`.
-    ///
-    /// Performs **zero heap allocations in steady state** once internal scratch capacities warm up.
-    pub fn step_with_scheduler(
-        &mut self,
-        dt: f32,
-        scheduler: &dyn TaskScheduler,
-    ) -> Result<(), PhysicsError> {
-        self.step_internal(dt, scheduler, None, None, None)
-    }
-
-    /// Advances the simulation by `dt` with a pure read-only [`PureParallelContactFilter`].
-    pub fn step_with_filter(
-        &mut self,
-        dt: f32,
-        scheduler: &dyn TaskScheduler,
-        filter: &dyn PureParallelContactFilter,
-    ) -> Result<(), PhysicsError> {
-        self.step_internal(dt, scheduler, Some(filter), None, None)
-    }
 
     pub(super) fn step_internal(
         &mut self,
@@ -69,7 +49,6 @@ impl World2d {
         scheduler: &dyn TaskScheduler,
         filter: Option<&dyn PureParallelContactFilter>,
         hooks: Option<&dyn PhysicsHooks2d>,
-        mut positions: Option<WorldPositions<'_>>,
     ) -> Result<(), PhysicsError> {
         if !dt.is_finite() || !self.gravity.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -82,30 +61,14 @@ impl World2d {
 
         self.compact_contacts();
         if hooks.is_some() || !self.custom.is_empty() {
-            self.step_trial(
-                dt,
-                scheduler,
-                filter,
-                hooks,
-                positions.as_mut().map(WorldPositions::borrow),
-            )?;
+            self.step_trial(dt, scheduler, filter, hooks)?;
         } else {
-            self.advance(
-                dt,
-                scheduler,
-                filter,
-                hooks,
-                positions.as_mut().map(WorldPositions::borrow),
-                &[],
-            )?;
+            self.advance(dt, scheduler, filter, hooks, &[])?;
         }
         self.commit_breakage()?;
         self.targets.clear();
-        self.record_stage_digest(
-            self.step_index,
-            DeterminismStage::PostSleepAndEvents,
-            positions.as_ref(),
-        );
+        self.record_stage_digest(self.step_index, DeterminismStage::PostSleepAndEvents);
+        Pos::publish(self);
         Ok(())
     }
 
@@ -114,7 +77,6 @@ impl World2d {
         tick: u64,
         dt: f32,
         filter: &dyn PureParallelContactFilter,
-        positions: Option<&WorldPositions<'_>>,
         isolated: &[BodyId],
     ) -> Result<(), PhysicsError> {
         self.disabled_pairs.clear();
@@ -201,10 +163,10 @@ impl World2d {
             self.resume_contacts();
             self.commit_query_epoch();
         }
-        self.gather_pairs();
+        self.gather_pairs()?;
         self.profile.broadphase_pairs = self.candidate_pairs.len();
         self.profile.mark(0);
-        self.record_stage_digest(tick, DeterminismStage::BroadPhasePairs, positions);
+        self.record_stage_digest(tick, DeterminismStage::BroadPhasePairs);
         Ok(())
     }
 
@@ -214,7 +176,6 @@ impl World2d {
         filter: &dyn PureParallelContactFilter,
         hooks: Option<&dyn PhysicsHooks2d>,
         scheduler: &dyn TaskScheduler,
-        positions: Option<&WorldPositions<'_>>,
     ) -> Result<(), PhysicsError> {
         // Stage 2: Narrowphase & sorted $O(C + P)$ merge-join persistence with warm-start matching.
         self.prune_passages(true);
@@ -254,7 +215,7 @@ impl World2d {
             core::mem::swap(&mut self.contacts, &mut self.next_contacts);
             self.resume_contacts();
             self.commit_query_epoch();
-            self.gather_pairs();
+            self.gather_pairs()?;
             self.update_contacts_narrowphase(filter, scheduler)?;
         }
         self.profile.broadphase_pairs = self.candidate_pairs.len();
@@ -273,7 +234,7 @@ impl World2d {
         self.profile.narrowphase_manifolds = active_manifolds;
         self.profile.max_penetration = max_penetration;
         self.profile.mark(1);
-        self.record_stage_digest(tick, DeterminismStage::NarrowPhaseManifolds, positions);
+        self.record_stage_digest(tick, DeterminismStage::NarrowPhaseManifolds);
         Ok(())
     }
 
@@ -282,7 +243,6 @@ impl World2d {
         tick: u64,
         dt: f32,
         scheduler: &dyn TaskScheduler,
-        positions: Option<&WorldPositions<'_>>,
     ) -> Result<(bool, crate::solver::PreparedStep2d), PhysicsError> {
         // Stage 3: Persistent island connectivity & wake propagation across touching contacts/joints.
         self.refresh_joints();
@@ -330,16 +290,11 @@ impl World2d {
         self.profile.awake_bodies = self.solver_scratch.dynamic_awake_bodies.len();
         self.profile.active_joints = self.active_joints.len();
         self.profile.mark(3);
-        self.record_stage_digest(tick, DeterminismStage::IslandsAndColoring, positions);
+        self.record_stage_digest(tick, DeterminismStage::IslandsAndColoring);
 
         if self.undo.recording {
             for &ji in &self.active_joints {
                 self.undo.joints.push((ji, self.joints[ji]));
-            }
-            if let Some(p) = positions {
-                for &i in &self.active {
-                    self.undo.positions.push((i, p.positions[i]));
-                }
             }
         }
         let prep = crate::solver::prepare_2d_step(
@@ -369,7 +324,6 @@ impl World2d {
         post_warm_digest: [u8; 32],
         filter: &dyn PureParallelContactFilter,
         hooks: Option<&dyn PhysicsHooks2d>,
-        positions: Option<WorldPositions<'_>>,
     ) -> Result<(), PhysicsError> {
         self.collect_breakage();
         self.joint_topology_len = cacheable.then_some(self.active.len());
@@ -386,24 +340,12 @@ impl World2d {
         }
 
         // Stage 6: Finalize transforms, CCD, output quarantine, sleep timers, events, MovedBodies.
-        self.finalize_step(tick, dt, filter, hooks, positions)?;
+        self.finalize_step(tick, dt, filter, hooks)?;
         self.prune_passages(false);
         self.prune_latches();
         self.pending_lifecycle_events.clear_preserving_capacity();
         self.profile.islands = self.islands.islands().len();
-        let mut sleeping_bodies = 0usize;
-        for (idx, b) in self.bodies.iter().enumerate() {
-            if let Some(slot) = self.body_slots.get(idx)
-                && slot.is_alive()
-                && slot.body_type() == BodyType::Dynamic
-                && !b.disabled
-                && !b.quarantined
-                && !b.awake
-            {
-                sleeping_bodies += 1;
-            }
-        }
-        self.profile.sleeping_bodies = sleeping_bodies;
+        self.profile.sleeping_bodies = self.bodies.sleeping_count();
         self.profile.mark(5);
         // Keep exact fixture bounds current. Reuse the tree while every padded
         // bound still fits the proxy used for its last build.
@@ -425,15 +367,13 @@ impl World2d {
         scheduler: &dyn TaskScheduler,
         filter: Option<&dyn PureParallelContactFilter>,
         hooks: Option<&dyn PhysicsHooks2d>,
-        mut positions: Option<WorldPositions<'_>>,
         isolated: &[BodyId],
     ) -> Result<(), PhysicsError> {
         let filter = filter.unwrap_or(&AllowAllContactFilter);
         let tick = self.step_index + 1;
-        self.step_stage_broadphase(tick, dt, filter, positions.as_ref(), isolated)?;
-        self.step_stage_narrowphase(tick, filter, hooks, scheduler, positions.as_ref())?;
-        let (cacheable, mut prep) =
-            self.step_stage_islands_and_prepare(tick, dt, scheduler, positions.as_ref())?;
+        self.step_stage_broadphase(tick, dt, filter, isolated)?;
+        self.step_stage_narrowphase(tick, filter, hooks, scheduler)?;
+        let (cacheable, mut prep) = self.step_stage_islands_and_prepare(tick, dt, scheduler)?;
 
         // Stage 5: TGS Soft wide-SIMD substep solver.
         let substeps = prep.substeps;
@@ -453,22 +393,18 @@ impl World2d {
             &self.config,
             &mut self.bodies,
             &mut self.contacts,
-            &mut self.joints,
+            if self.active_joints.is_empty() {
+                &mut []
+            } else {
+                &mut self.joints
+            },
             &self.graph,
             &mut self.solver_scratch,
             &self.pairs_by_color,
             &mut self.custom,
             scheduler,
         )?;
-        self.step_stage_finalize_and_republish(
-            tick,
-            dt,
-            cacheable,
-            post_warm_digest,
-            filter,
-            hooks,
-            positions.as_mut().map(WorldPositions::borrow),
-        )
+        self.step_stage_finalize_and_republish(tick, dt, cacheable, post_warm_digest, filter, hooks)
     }
 
     pub(super) fn build_constraint_graph_and_states(
@@ -608,20 +544,29 @@ impl World2d {
         Ok(())
     }
 }
-impl World2d {
-    /// Step with an explicit pair filter and optional ordered hooks.
-    pub fn step_with_options(
+impl<Pos: WorldPos2> storage::World2d<Pos> {
+    /// Advances the simulation by fixed timestep `dt` (`> 0.0`) using `scheduler`.
+    ///
+    /// Performs **zero heap allocations in steady state** once internal scratch capacities warm up.
+    pub fn step_with_scheduler(
+        &mut self,
+        dt: f32,
+        scheduler: &dyn TaskScheduler,
+    ) -> Result<(), PhysicsError> {
+        self.step_internal(dt, scheduler, None, None)
+    }
+
+    /// Advances the simulation by `dt` with a pure read-only [`PureParallelContactFilter`].
+    pub fn step_with_filter(
         &mut self,
         dt: f32,
         scheduler: &dyn TaskScheduler,
         filter: &dyn PureParallelContactFilter,
-        hooks: Option<&dyn PhysicsHooks2d>,
     ) -> Result<(), PhysicsError> {
-        self.step_internal(dt, scheduler, Some(filter), hooks, None)
+        self.step_internal(dt, scheduler, Some(filter), None)
     }
 }
-#[cfg(feature = "f64-world")]
-impl World2dF64 {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Step with an explicit pair filter and optional ordered hooks.
     pub fn step_with_options(
         &mut self,
@@ -630,6 +575,6 @@ impl World2dF64 {
         filter: &dyn PureParallelContactFilter,
         hooks: Option<&dyn PhysicsHooks2d>,
     ) -> Result<(), PhysicsError> {
-        self.step_hybrid(dt, scheduler, Some(filter), hooks)
+        self.step_internal(dt, scheduler, Some(filter), hooks)
     }
 }

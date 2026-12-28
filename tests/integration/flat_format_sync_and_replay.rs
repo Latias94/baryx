@@ -628,7 +628,7 @@ fn hybrid_creation_keeps_absolute_position_and_decodes_legacy_local_creation() {
         .step_and_record(&mut source, &commands, None)
         .unwrap();
     let mut id = None;
-    source.inner().visit_bodies(|handle, _| id = Some(handle));
+    source.visit_bodies(|handle, _| id = Some(handle));
     let body_id = id.unwrap();
     assert_eq!(source.body_transform_f64(body_id).unwrap().p, position);
     let bytes = recorder.to_bytes().unwrap();
@@ -657,7 +657,7 @@ fn hybrid_creation_keeps_absolute_position_and_decodes_legacy_local_creation() {
         }]
     );
     apply_commands_2d_f64(&mut dst, &commands).unwrap();
-    dst.inner().visit_bodies(|id, _| {
+    dst.visit_bodies(|id, _| {
         if id != body_id {
             assert_eq!(
                 dst.body_transform_f64(id).unwrap().p,

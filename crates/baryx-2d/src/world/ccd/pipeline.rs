@@ -1,7 +1,14 @@
 //! Initial sweeps, bounded TOI queue and sensor publication.
 use super::*;
 
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
+    pub(super) fn block_sweep(&mut self, i: usize, time: f32) {
+        if !self.sweep_blocked[i] {
+            self.blocked_slots.push(i);
+            self.sweep_blocked[i] = true;
+        }
+        self.final_solid_time[i] = min_f32(self.final_solid_time[i], time);
+    }
     pub(in crate::world) fn wake_swept_sleepers(&mut self, dt: f32) {
         if self.sleeping_bvh.committed().leaf_count() == 0 {
             return;
@@ -104,9 +111,13 @@ impl World2d {
         }
         self.sweep_bvh
             .rebuild_sah_with_scratch(&self.sweep_leaves, &mut self.sweep_scratch);
-        self.sweep_blocked.clear();
+        // Dynamic targets can park between sweeps. Reset only slots written by
+        // the previous sweep, including those no longer in the active list.
+        for i in self.blocked_slots.drain(..) {
+            self.sweep_blocked[i] = false;
+            self.final_solid_time[i] = 1.;
+        }
         self.sweep_blocked.resize(self.bodies.len(), false);
-        self.final_solid_time.clear();
         self.final_solid_time.resize(self.bodies.len(), 1.0);
         let mut bullets = 0;
         let mut hits = core::mem::take(&mut self.sweep_hits);
@@ -199,8 +210,11 @@ impl World2d {
         // without repeatedly sorting the remaining M initial predictions.
         let mut hits = BinaryHeap::from(hits);
         let mut recasts = core::mem::take(&mut self.recasts);
-        recasts.counts.clear();
         recasts.counts.resize(self.bodies.len(), 0);
+        // Recasts originate exclusively from the awake sweep tree.
+        for &i in &self.active {
+            recasts.counts[i] = 0;
+        }
         // Stale entries consume the same budget as accepted hits (ADR-0022).
         let max_pops = self
             .solver_scratch
@@ -224,11 +238,10 @@ impl World2d {
             let Some(hit) = self.accept_impact(hit, hooks)? else {
                 continue;
             };
-            self.sweep_blocked[i] = true;
             let slot = decode_state_index(enc);
             let mut st = self.solver_scratch.awake_states[slot];
             let t = hit.hit.fraction;
-            self.final_solid_time[i] = min_f32(self.final_solid_time[i], t);
+            self.block_sweep(i, t);
             let free = st.delta_pos;
             clamp_pose(&mut st, t);
             let mut target = self.motion(j).0;
@@ -246,8 +259,7 @@ impl World2d {
                 .get(j)
                 .is_some_and(|s| s.body_type() == BodyType::Dynamic)
             {
-                self.sweep_blocked[j] = true;
-                self.final_solid_time[j] = min_f32(self.final_solid_time[j], t);
+                self.block_sweep(j, t);
                 let parked = !is_dynamic_state(self.solver_scratch.body_to_encoded[j]);
                 let target_slot = self.ensure_sweep_body(j);
                 if parked && hit.hit.status != ShapeCastStatus2d::IterationCap {
@@ -323,8 +335,7 @@ impl World2d {
                 while let Some(body) = recasts.stopped.pop() {
                     let slot = decode_state_index(self.solver_scratch.body_to_encoded[body]);
                     clamp_pose(&mut self.solver_scratch.awake_states[slot], t);
-                    self.final_solid_time[body] = t;
-                    self.sweep_blocked[body] = true;
+                    self.block_sweep(body, t);
                     self.recast_clamped(body, t, &opt, &mut hits, &mut recasts);
                 }
             }
@@ -340,8 +351,7 @@ impl World2d {
                         &mut self.solver_scratch.awake_states[decode_state_index(enc)],
                         t,
                     );
-                    self.sweep_blocked[i] = true;
-                    self.final_solid_time[i] = t;
+                    self.block_sweep(i, t);
                 }
             }
         }

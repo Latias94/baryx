@@ -11,7 +11,7 @@ pub(super) fn validate_rot2(q: Rot2) -> Result<Rot2, PhysicsError> {
     }
     Ok(q.normalize())
 }
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     pub(super) fn mark_static_changed(&mut self, idx: usize) {
         if !self.changed_statics.contains(&idx) {
             self.changed_statics.push(idx);
@@ -79,7 +79,7 @@ impl World2d {
     }
 
     /// Creates a rigid body, validating all finite transform and velocity fields.
-    pub fn create_body(&mut self, desc: BodyDesc2d) -> Result<BodyId, PhysicsError> {
+    pub(super) fn local_create_body(&mut self, desc: BodyDesc2d) -> Result<BodyId, PhysicsError> {
         let rot = Self::validate_body_desc(&desc)?;
         if self.body_ids.next_slot() >= baryx_core::MAX_DENSE_SLOTS {
             return Err(PhysicsError::CapacityExceeded);
@@ -153,7 +153,6 @@ impl World2d {
         let idx = index as usize;
         if self.bodies.len() <= idx {
             self.removals.invalidate();
-            self.bodies.resize(idx + 1, BodyData2d::default());
         }
 
         if let Some(slot) = self.body_slots.get_mut_pooled(idx, &mut self.slot_pool) {
@@ -167,7 +166,7 @@ impl World2d {
             *data = desc.user_data;
         }
 
-        self.bodies[idx] = body;
+        self.bodies.assign(idx, body, desc.body_type);
         if body.disabled {
             return;
         }
@@ -178,6 +177,7 @@ impl World2d {
             b.ang_vel = 0.;
             b.sleep_next = index;
             b.island_root = index;
+            self.bodies.park(idx);
             self.unstepped_start_asleep.push(index);
             self.sleeping_bvh_dirty = true;
         } else if desc.body_type != BodyType::Static {
@@ -230,6 +230,7 @@ impl World2d {
             let s_idx = s_cursor as usize;
             let next = self.shapes[s_idx].next_body_shape;
             if self.shapes[s_idx].alive {
+                self.sensor_count -= usize::from(self.shapes[s_idx].is_sensor);
                 self.one_way_count -= usize::from(self.shapes[s_idx].one_way.is_some());
                 self.shapes[s_idx] = ShapeRecord2d::default();
                 self.stage_shape(s_cursor);
@@ -244,7 +245,8 @@ impl World2d {
             slot.set_locked_axes(Default::default());
             slot.shape_count = 0;
         }
-        self.bodies[b_idx] = BodyData2d::default();
+        self.bodies.remove(b_idx);
+
         self.body_ids.free(body_id.index, body_id.generation);
         self.publish_edits();
         if was_static {
@@ -255,9 +257,9 @@ impl World2d {
         Ok(())
     }
 
-    /// Reads the current world transform of `body_id`.
+    /// Pose relative to the solver origin, for validating local fixture bounds.
     #[inline]
-    pub fn body_transform(&self, body_id: BodyId) -> Option<Transform2> {
+    pub fn body_local_transform(&self, body_id: BodyId) -> Option<Transform2> {
         if !self.body_ids.is_valid(body_id.index, body_id.generation) {
             return None;
         }
@@ -283,34 +285,8 @@ impl World2d {
         Some(self.bodies[body_id.index as usize].awake)
     }
 
-    /// O(1) world-space center of mass, inverse mass vector, and inverse rotational inertia for
-    /// a live body.
-    ///
-    /// Returns `Some((world_com, inv_mass_xy, inv_inertia))`, or `None` if `id` is not a live
-    /// body handle. Static, kinematic, disabled, and quarantined bodies report zero mobility.
-    #[inline]
-    pub fn body_mobility_world(&self, id: BodyId) -> Option<(Vec2, Vec2, f32)> {
-        if !self.body_ids.is_valid(id.index, id.generation) {
-            return None;
-        }
-        let b = &self.bodies[id.index as usize];
-        if b.disabled || b.quarantined {
-            return Some((b.world_center, Vec2::ZERO, 0.0));
-        }
-        Some((b.world_center, b.mobility(), b.inv_inertia))
-    }
-
-    /// Teleports `body_id` to `transform` and wakes it.
-    pub fn set_body_transform(
-        &mut self,
-        body_id: BodyId,
-        transform: Transform2,
-    ) -> Result<(), PhysicsError> {
-        self.sync_body_transform(body_id, transform, true)
-    }
-
     /// Apply an authoritative pose, preserving contact history on ordinary motion.
-    pub fn sync_body_transform(
+    pub(super) fn local_sync_body_transform(
         &mut self,
         body_id: BodyId,
         transform: Transform2,
@@ -457,7 +433,7 @@ impl World2d {
         &mut self,
         delta: Vec2,
         translate_world: bool,
-        moved: impl Fn(usize, &BodyMoveRecord2d) -> (Vec2, Vec2),
+        moved: impl Fn(&[BodyMoveRecord2d<Pos::Transform>], usize, &BodyMoveRecord2d) -> (Vec2, Vec2),
     ) -> Result<(), PhysicsError> {
         if self
             .contacts
@@ -470,7 +446,7 @@ impl World2d {
                     .any(|p| !(p.point - delta).is_finite())
             })
             || self.moved_bodies.iter().enumerate().any(|(i, m)| {
-                let (prev, next) = moved(i, m);
+                let (prev, next) = moved(&self.moves, i, m);
                 !prev.is_finite() || !next.is_finite()
             })
         {
@@ -485,7 +461,7 @@ impl World2d {
             }
         }
         for (i, m) in self.moved_bodies.iter_mut().enumerate() {
-            (m.prev_transform.p, m.transform.p) = moved(i, m);
+            (m.prev_transform.p, m.transform.p) = moved(&self.moves, i, m);
         }
         Ok(())
     }
@@ -496,7 +472,7 @@ impl World2d {
     ///
     /// Returns [`PhysicsError::NonFinite`] if `delta` or any shifted body, target, contact, or
     /// move coordinate overflows single precision.
-    pub fn shift_origin(&mut self, delta: Vec2) -> Result<(), PhysicsError> {
+    pub(super) fn shift_local(&mut self, delta: Vec2) -> Result<(), PhysicsError> {
         if !delta.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -522,7 +498,7 @@ impl World2d {
                 }
             }
         }
-        self.rebase_publications(delta, true, |_, m| {
+        self.rebase_publications(delta, true, |_, _, m| {
             (m.prev_transform.p - delta, m.transform.p - delta)
         })?;
         for idx in 0..self.bodies.len() {
@@ -570,6 +546,8 @@ impl World2d {
         {
             if !self.bodies[idx].awake {
                 // A circular list lets any member wake its entire parked component.
+                self.pending_contact_wake = true;
+                self.bodies.wake(idx);
                 let mut member = idx;
                 loop {
                     let body = &mut self.bodies[member];
@@ -599,7 +577,6 @@ impl World2d {
         }
     }
 }
-
 impl BodyData2d {
     pub(super) fn constrained_velocity(
         &self,
@@ -623,7 +600,7 @@ impl BodyData2d {
     }
 }
 
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     pub(super) fn validate_body_desc(desc: &BodyDesc2d) -> Result<Rot2, PhysicsError> {
         if !desc.position.is_finite()
             || !desc.rotation.is_finite()

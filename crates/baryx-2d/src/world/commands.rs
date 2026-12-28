@@ -255,10 +255,10 @@ impl World2dF64 {
                             self.apply_angular_impulse(id, *imp)?;
                         }
                         BodyWrite2d::SetShape(sid, desc) => {
-                            if !self.inner.shape_ids.is_valid(sid.index, sid.generation) {
+                            if !self.shape_ids.is_valid(sid.index, sid.generation) {
                                 return Err(PhysicsError::InvalidHandle);
                             }
-                            if self.inner.shapes[sid.index as usize].body_id != id {
+                            if self.shapes[sid.index as usize].body_id != id {
                                 return Err(PhysicsError::InvalidParameter);
                             }
                             self.replace_shape(*sid, desc.clone())?;

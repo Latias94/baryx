@@ -720,8 +720,7 @@ mod command_stream_recording_2d_tests {
                 let b = spawned[1];
                 cmds.push(RecordedCommand2d::CreateJoint {
                     desc: d2::JointDesc2d::distance(a, b, d2::Vec2::ZERO, d2::Vec2::ZERO, 1.2)
-                        .with_break_force(150.0)
-                        .into(),
+                        .with_break_force(150.0),
                 });
             }
             if tick % 111 == 0 {

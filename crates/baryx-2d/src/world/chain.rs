@@ -187,7 +187,7 @@ impl ChainHandle2d {
     }
 }
 
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Atomically constructs and attaches a ghost-vertex chain to a static or kinematic body.
     ///
     /// Every segment's `ghost1` / `ghost2` neighbors are computed automatically so rolling and
@@ -359,46 +359,5 @@ impl World2d {
             self.detach_shape(id)?;
         }
         Ok(())
-    }
-}
-
-#[cfg(feature = "f64-world")]
-impl World2dF64 {
-    /// Atomically constructs and attaches a ghost-vertex chain to a static or kinematic body.
-    #[inline]
-    pub fn attach_chain(
-        &mut self,
-        body_id: BodyId,
-        desc: &ChainDesc2d,
-    ) -> Result<ChainHandle2d, PhysicsError> {
-        self.inner.attach_chain(body_id, desc)
-    }
-
-    /// Updates material properties and combine rules on a single chain segment in place.
-    #[inline]
-    pub fn set_chain_segment_material(
-        &mut self,
-        chain: &ChainHandle2d,
-        segment_index: usize,
-        material: ChainMaterial2d,
-    ) -> Result<(), PhysicsError> {
-        self.inner
-            .set_chain_segment_material(chain, segment_index, material)
-    }
-
-    /// Updates material properties and combine rules uniformly across every segment of `chain`.
-    #[inline]
-    pub fn set_chain_all_materials(
-        &mut self,
-        chain: &ChainHandle2d,
-        material: ChainMaterial2d,
-    ) -> Result<(), PhysicsError> {
-        self.inner.set_chain_all_materials(chain, material)
-    }
-
-    /// Detaches all segments belonging to `chain` from its owning body.
-    #[inline]
-    pub fn detach_chain(&mut self, chain: &ChainHandle2d) -> Result<(), PhysicsError> {
-        self.inner.detach_chain(chain)
     }
 }

@@ -286,6 +286,10 @@ fn m2_13_revolute_pi_validation_and_branch_cut_straddling() {
     // Out-of-domain limits (> pi) and inverted limits (l > u) must be rejected.
     for (l, u) in [(2.0, 4.0), (-4.0, 0.0), (1.0, -1.0)] {
         let bad = JointDesc2d {
+            break_force: None,
+            break_torque: None,
+            break_impulse: None,
+            limit_spring: None,
             body_a: a,
             body_b: b,
             kind: JointKind2d::Revolute {
@@ -306,6 +310,10 @@ fn m2_13_revolute_pi_validation_and_branch_cut_straddling() {
 
     // Valid near-pi range `[2.5, 3.05]`: body stays cleanly bounded without ±pi branch-cut snap.
     let near_pi = JointDesc2d {
+        break_force: None,
+        break_torque: None,
+        break_impulse: None,
+        limit_spring: None,
         body_a: a,
         body_b: b,
         kind: JointKind2d::Revolute {
@@ -705,6 +713,10 @@ fn m3_p1_8_remove_custom_constraint_wakes_and_motor_prevents_sleep() {
         let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
         w.attach_shape(b, box_desc(0.5, 0.5)).unwrap();
         let motor = JointDesc2d {
+            break_force: None,
+            break_torque: None,
+            break_impulse: None,
+            limit_spring: None,
             body_a: a,
             body_b: b,
             kind: JointKind2d::Motor {
@@ -1767,4 +1779,70 @@ fn cd_06_step_dt_matches_3d_finite_safe_range() {
     assert!(w.body_transform(b).unwrap().p.is_finite());
     w.step_default(1.0e3).unwrap();
     assert!(w.body_transform(b).unwrap().p.is_finite());
+}
+
+#[cfg(all(feature = "std", feature = "f64-world"))]
+#[test]
+fn hybrid_parked_branch_replay_matches_all_workers_and_widths() {
+    let origin = DVec2::new(1e9, -1e9);
+    let run = |simd_mode, workers| {
+        let pool = ResidentThreadPool::new(workers);
+        let mut w = World2dF64::try_with_origin(
+            origin,
+            Vec2::ZERO,
+            SolverConfig {
+                simd_mode,
+                min_parallel_color_constraints: 1,
+                sleep_time_threshold: 0.,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut ids = Vec::new();
+        for i in 0..32 {
+            let p = DVec2::new(origin.x + i as f64 + 0.000125, origin.y);
+            let id = w
+                .create_body_f64(p, BodyDesc2d::dynamic_at(Vec2::ZERO))
+                .unwrap();
+            w.attach_shape(id, circle_desc(0.5)).unwrap();
+            ids.push(id);
+        }
+        w.step_with_scheduler(DT, &pool).unwrap();
+        assert_eq!(w.stats().sleeping_dynamic_body_count, 32);
+        let mut snapshot = baryx_2d::World2dF64Snapshot::default();
+        let before = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+        w.capture_snapshot(&mut snapshot);
+        let replay = |w: &mut World2dF64| {
+            w.apply_impulse(ids[0], Vec2::X).unwrap();
+            for _ in 0..3 {
+                w.step_with_scheduler(DT, &pool).unwrap();
+            }
+            w.canonical_digest(DigestMode::ExactInternal).unwrap()
+        };
+        let expected = replay(&mut w);
+        w.restore_snapshot(&snapshot).unwrap();
+        assert_eq!(
+            w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            before
+        );
+        w.capture_snapshot(&mut snapshot);
+        w.restore_snapshot(&snapshot).unwrap();
+        assert_eq!(replay(&mut w), expected);
+        expected
+    };
+    let expected = run(SimdMode::Scalar4, 1);
+    for workers in 1..=16 {
+        for mode in [
+            SimdMode::Scalar4,
+            SimdMode::Wide4,
+            #[cfg(target_arch = "x86_64")]
+            SimdMode::Avx2,
+        ] {
+            assert_eq!(
+                run(mode, workers),
+                expected,
+                "{mode:?} at {workers} workers"
+            );
+        }
+    }
 }

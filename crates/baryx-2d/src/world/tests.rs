@@ -166,7 +166,7 @@ fn stage_digest_covers_normal_feature_velocity_and_event_payloads() {
     w.step_with_scheduler(1.0 / 60.0, &InlineScheduler).unwrap();
     fn digest(w: &mut World2d, stage: DeterminismStage) -> [u8; 32] {
         w.last_log.clear();
-        w.record_stage_digest(w.step_index, stage, None);
+        w.record_stage_digest(w.step_index, stage);
         w.last_log.entries()[0].digest
     }
     let narrow = DeterminismStage::NarrowPhaseManifolds;
@@ -365,13 +365,10 @@ fn hybrid_sleeping_queries_tie_break_and_replay_through_rebase() {
         );
         assert_eq!(all, [ids[0].1, ids[1].1, ids[2].1]);
         let start = -Vec2::X * 2.;
-        let ray = Ray2d {
-            origin: start,
-            dir: Vec2::X,
-            max_t: 4.,
-        };
         assert_eq!(
-            w.cast_ray(ray, CollisionFilter::ALL).unwrap().shape_id,
+            w.cast_ray_f64(origin.offset(start), Vec2::X, 4., CollisionFilter::ALL)
+                .unwrap()
+                .shape_id,
             ids[0].1
         );
         w.set_origin(origin.offset(Vec2::Y)).unwrap();
@@ -621,16 +618,31 @@ fn shifted_manifolds_and_moves_round_trip_in_both_frames() {
     assert_eq!(w.canonical_digest(mode).unwrap(), before);
     #[cfg(feature = "f64-world")]
     {
-        let mut hybrid = World2dF64::new();
-        hybrid.world_positions = w
-            .bodies
-            .iter()
-            .map(|b| DVec2::ZERO.offset(b.transform.p))
-            .collect();
-        hybrid.inner = w.clone();
+        let mut hybrid = World2dF64::try_with_config(Vec2::ZERO, w.config).unwrap();
+        for y in [0., 4.] {
+            for x in [0., 1.] {
+                let mut desc = BodyDesc2d::dynamic_at(Vec2::ZERO);
+                desc.enable_sleep = y == 0.;
+                let id = hybrid.create_body_f64(DVec2::new(x, y), desc).unwrap();
+                hybrid.attach_shape(id, circle()).unwrap();
+            }
+        }
+        hybrid.step(1. / 60.).unwrap();
+        assert_eq!(hybrid.moved_bodies().len(), moves.len());
         let before = hybrid.canonical_digest(mode).unwrap();
         hybrid.set_origin(DVec2::ZERO.offset(delta)).unwrap();
-        verify(hybrid.inner());
+        assert_eq!(
+            hybrid.contacts[0].manifold.points()[0].point,
+            initial[0] - delta
+        );
+        assert_eq!(
+            hybrid.sleeping_contacts[0].manifold.points()[0].point,
+            initial[1] - delta
+        );
+        for (old, new) in moves.iter().zip(&hybrid.moved_bodies) {
+            assert_eq!(new.prev_transform.p, old.prev_transform.p - delta);
+            assert_eq!(new.transform.p, old.transform.p - delta);
+        }
         hybrid.set_origin(DVec2::ZERO).unwrap();
         assert_eq!(hybrid.canonical_digest(mode).unwrap(), before);
     }
@@ -663,7 +675,7 @@ fn hybrid_sub_ulp_kinematic_motion_is_published_and_logged() {
         let end = DVec2::new(start.x + dx, 0.);
         w.set_kinematic_target(b, end, Rot2::IDENTITY).unwrap();
         w.step_with_scheduler(1. / 60., &InlineScheduler).unwrap();
-        assert!(w.inner.targets.is_empty());
+        assert!(w.targets.is_empty());
         assert_eq!(w.moved_bodies_f64().len(), 1);
         let m = w.moved_bodies_f64()[0];
         assert_eq!(
@@ -672,8 +684,8 @@ fn hybrid_sub_ulp_kinematic_motion_is_published_and_logged() {
         );
         let log = w.last_determinism_log().entries().to_vec();
         w.set_origin(start).unwrap();
-        assert_eq!(w.moved_bodies()[0].prev_transform.p, Vec2::ZERO);
-        assert_eq!(w.moved_bodies()[0].transform.p, Vec2::X * dx as f32);
+        assert_eq!(w.moved_bodies[0].prev_transform.p, Vec2::ZERO);
+        assert_eq!(w.moved_bodies[0].transform.p, Vec2::X * dx as f32);
         assert_eq!(w.moved_bodies_f64(), [m]);
         log
     };
@@ -1158,4 +1170,81 @@ fn digest_fallback_detects_contact_partition() {
             ..
         })
     ));
+}
+
+#[test]
+fn rollback_restages_reparked_sleepers_and_shares_unchanged_sets() {
+    let mut world = World2d::new();
+    let id = world
+        .create_body(BodyDesc2d::dynamic_at(Vec2::ZERO))
+        .unwrap();
+    let shape = world.attach_shape(id, circle()).unwrap();
+    world.set_body_sleeping(id, true).unwrap();
+    world.sync_queries().unwrap();
+    let mut before = World2dSnapshot::default();
+    world.capture_snapshot(&mut before);
+    assert!(world.bodies.same_sleepers(&before.bodies));
+    assert!(world.bodies.same_fixed_sets(&before.bodies));
+    let digest = world.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let ray = |w: &World2d| {
+        w.cast_ray(
+            baryx_foundation::bvh::Ray2d {
+                origin: -Vec2::X * 2.,
+                dir: Vec2::X,
+                max_t: 4.,
+            },
+            CollisionFilter::ALL,
+        )
+        .map(|h| h.shape_id)
+    };
+    assert_eq!(ray(&world), Some(shape));
+    world
+        .set_body_transform(
+            id,
+            Transform2 {
+                p: Vec2::Y * 12.,
+                q: Rot2::IDENTITY,
+            },
+        )
+        .unwrap();
+    world.set_body_sleeping(id, true).unwrap();
+    world.sync_queries().unwrap();
+    assert_eq!(ray(&world), None);
+    world.restore_snapshot(&before).unwrap();
+    assert_eq!(ray(&world), Some(shape));
+    let mut after = World2dSnapshot::default();
+    world.capture_snapshot(&mut after);
+    assert!(after.bodies.same_sleepers(&before.bodies));
+    world.restore_snapshot(&after).unwrap();
+    assert_eq!(
+        world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        digest
+    );
+}
+
+#[test]
+fn awake_islands_survive_root_removal_and_slot_reuse_until_next_solve() {
+    let mut w = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
+    let mut ids = Vec::new();
+    for x in 0..3 {
+        let b = w
+            .create_body(BodyDesc2d::dynamic_at(Vec2::X * x as f32))
+            .unwrap();
+        w.attach_shape(b, circle()).unwrap();
+        ids.push(b);
+    }
+    w.step(1. / 60.).unwrap();
+    assert_eq!(w.stats().awake_island_count, 1);
+    w.destroy_body(ids[0]).unwrap();
+    assert_eq!(w.stats().awake_island_count, 1);
+    let mut snapshot = World2dSnapshot::default();
+    w.capture_snapshot(&mut snapshot);
+    let new = w
+        .create_body(BodyDesc2d::dynamic_at(Vec2::Y * 10.))
+        .unwrap();
+    assert_eq!(new.index, ids[0].index);
+    assert_eq!(w.stats().awake_island_count, 2);
+    w.step(1. / 60.).unwrap();
+    w.restore_snapshot(&snapshot).unwrap();
+    assert_eq!(w.stats().awake_island_count, 1);
 }

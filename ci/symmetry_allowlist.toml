@@ -9,6 +9,9 @@
 [world]
 # World2d vs World3dCore / World3d
 only_2d = [
+    # Explicit local fixture checks and absolute poses for the hybrid inspector.
+    "body_local_transform",
+    "local_origin",
     # 2D area-based buoyancy & 2D planar wind helpers
     "apply_buoyancy_impulse_from_area",
     "apply_wind",
@@ -27,19 +30,16 @@ only_2d = [
     "project_point_within",
     "set_body_target_transform",
     # 2D custom constraint & breakable/spring joint APIs (3D uses user_constraint / set_joint_break_thresholds)
-    "breakable_joint_desc",
     "custom_constraint",
     "custom_constraint_mut",
     "joint_break_limits",
     "joint_spring",
     "add_custom_constraint",
     "remove_custom_constraint",
-    "set_breakable_joint_parameters",
     "set_joint_break_limits",
     "set_joint_spring",
     "set_joint_spring_limits",
     "set_joint_spring_target",
-    "visit_breakable_joints",
 ]
 
 only_3d = [
@@ -210,9 +210,7 @@ only_2d = []
 only_3d = []
 
 [delta_encoder_2d_f64]
-# World2dF64::shift_origin rebases only the internal f32 local frame without moving authoritative
-# f64 world coordinates, so DeltaEncoder2dF64 baselines intentionally do not expose `shift_origin`.
-only_f32 = ["shift_origin"]
+only_f32 = []
 only_f64 = []
 
 [delta_decoder_2d_f64]

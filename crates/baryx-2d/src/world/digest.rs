@@ -1,23 +1,8 @@
 //! Canonical rollback encoding. Excludes derived query caches, scratch and execution identities.
 
 use super::*;
-use baryx_foundation::math::DVec2;
 
-impl World2d {
-    /// Hashes public kinematics or the full simulation state for deterministic replay.
-    pub fn state_digest(&self, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
-        self.canonical_digest(mode)
-    }
-    /// Compatibility alias for the canonical state digest.
-    pub fn canonical_digest(&self, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
-        let mut h = CanonicalHasher::new(match mode {
-            DigestMode::Semantic => "baryx.world2d.v1",
-            DigestMode::ExactInternal => "baryx.world2d.exact.v4",
-        });
-        self.hash_state(&mut h, mode, None)?;
-        Ok(h.finalize())
-    }
-
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Computes canonical 1-based dense attachment-order ranks for live shapes in ascending
     /// slot order iff at least one slot-recycling inversion exists; returns an empty vector
     /// without allocating when live shapes already follow ascending slot order.
@@ -110,7 +95,6 @@ impl World2d {
         &self,
         h: &mut CanonicalHasher,
         mode: DigestMode,
-        positions: Option<&[DVec2]>,
     ) -> Result<(), PhysicsError> {
         let exact = mode == DigestMode::ExactInternal;
         self.ignored.encode_canonical(h);
@@ -133,10 +117,10 @@ impl World2d {
             h.push_u32(idx as u32);
             h.push_u32(slot.body_type() as u32);
             h.push_u32(u32::from(b.awake) | (u32::from(b.disabled) << 1));
-            if let Some(world) = positions {
-                h.push_dvec2(world[idx])?;
+            if Pos::DOUBLE {
+                h.push_dvec2(self.bodies.position(idx))?;
             }
-            if exact || positions.is_none() {
+            if exact || !Pos::DOUBLE {
                 h.push_vec2(b.transform.p)?;
             }
             h.push_rot2(b.transform.q)?;
@@ -292,7 +276,7 @@ impl World2d {
                 h.push_u32(u32::from_le_bytes(*b"BIM2"));
                 h.push_f32(x)?;
             }
-            if j.desc.descriptor.breakable() {
+            if j.desc.has_reaction_limits() {
                 h.push_u32(u32::from_le_bytes(*b"BRK2"));
                 h.push_u32(j.desc.break_force.unwrap_or(0.).to_bits());
                 h.push_u32(j.desc.break_torque.unwrap_or(0.).to_bits());
@@ -330,6 +314,21 @@ impl World2d {
         Ok(())
     }
 }
+impl World2d {
+    /// Hashes public kinematics or the full simulation state for deterministic replay.
+    pub fn state_digest(&self, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
+        self.canonical_digest(mode)
+    }
+    /// Compatibility alias for the canonical state digest.
+    pub fn canonical_digest(&self, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
+        let mut h = CanonicalHasher::new(match mode {
+            DigestMode::Semantic => "baryx.world2d.v1",
+            DigestMode::ExactInternal => "baryx.world2d.exact.v4",
+        });
+        self.hash_state(&mut h, mode)?;
+        Ok(h.finalize())
+    }
+}
 
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
@@ -346,8 +345,7 @@ impl World2dF64 {
         if mode == DigestMode::ExactInternal {
             h.push_dvec2(self.origin)?;
         }
-        self.inner
-            .hash_state(&mut h, mode, Some(&self.world_positions))?;
+        self.hash_state(&mut h, mode)?;
         Ok(h.finalize())
     }
 }

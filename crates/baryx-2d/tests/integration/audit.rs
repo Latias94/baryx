@@ -344,7 +344,10 @@ fn sub_ulp_motion_accumulates_in_world_coordinates() {
         w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     }
     assert!((w.body_transform_f64(b).unwrap().p.x - 1_000_001.0).abs() < 1e-6);
-    assert_eq!(w.inner().body_transform(b).unwrap().p.x, 1_000_001.0);
+    assert_eq!(
+        w.body_transform(b).unwrap().p.sub_to_f32(w.origin()).x,
+        1_000_001.0
+    );
 }
 
 #[test]

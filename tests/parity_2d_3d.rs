@@ -301,7 +301,7 @@ fn parity_reconcile_sleeping_body_respects_policy_across_all_worlds() {
     )
     .unwrap();
     w2f.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
-    assert_eq!(w2f.inner().is_body_awake(b2f), Some(false));
+    assert_eq!(w2f.is_body_awake(b2f), Some(false));
     let outcome2f = w2f
         .reconcile_body_state(
             b2f,
@@ -315,7 +315,7 @@ fn parity_reconcile_sleeping_body_respects_policy_across_all_worlds() {
         )
         .unwrap();
     assert_eq!(outcome2f, ReconcileOutcome2d::SoftReconciled);
-    assert_eq!(w2f.inner().is_body_awake(b2f), Some(false));
+    assert_eq!(w2f.is_body_awake(b2f), Some(false));
 
     // World3d
     let mut w3 = World3d::new();
@@ -488,18 +488,17 @@ fn parity_delta_shift_origin_and_reusable_into_across_all_four_worlds() {
         let mut enc = DeltaEncoder2dF64::new();
         let dec = DeltaDecoder2dF64::new();
         enc.sync_baseline(&src);
-        // World2dF64::shift_origin rebases only the internal f32 local frame; authoritative f64
-        // coordinates stay invariant so the delta encoder naturally emits 0 bodies with no rebase.
         let shift = DVec2::new(25_000.0, -10.0);
+        let mut buf = Vec::new();
+        src.rebase_local_origin(shift).unwrap();
+        dst.rebase_local_origin(shift).unwrap();
+        assert_eq!(src.body_transform(b_src).unwrap().p, start);
+        assert!(enc.encode_delta(&src, &mut buf).unwrap().bodies.is_empty());
         src.shift_origin(shift).unwrap();
         dst.shift_origin(shift).unwrap();
-
-        let mut buf = Vec::new();
-        let empty = enc.encode_delta(&src, &mut buf).unwrap();
-        assert!(
-            empty.bodies.is_empty(),
-            "2D-F64 shift_origin should emit 0-body delta"
-        );
+        enc.shift_origin(shift).unwrap();
+        assert_eq!(src.body_transform(b_src).unwrap().p, start - shift);
+        assert!(enc.encode_delta(&src, &mut buf).unwrap().bodies.is_empty());
 
         src.step_with_scheduler(DT, &InlineScheduler2d).unwrap();
         enc.encode_delta(&src, &mut buf).unwrap();

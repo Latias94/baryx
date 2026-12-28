@@ -186,7 +186,7 @@ fn coupled_drag(
     }
     Ok((Vec2::ZERO, 0., b.lin_vel, b.ang_vel))
 }
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     fn solid_fixtures(&self, i: usize) -> impl Iterator<Item = &ShapeRecord2d> {
         core::iter::successors(self.shapes.get(self.bodies[i].first_shape as usize), |s| {
             self.shapes.get(s.next_body_shape as usize)
@@ -366,6 +366,7 @@ impl World2d {
         Ok(result)
     }
 }
+
 impl World2d {
     /// Measure solid fixtures without waking the body. Overlapping areas add independently.
     pub fn query_buoyancy(
@@ -432,7 +433,7 @@ impl World2dF64 {
             .body_transform_f64(body)
             .ok_or(PhysicsError::InvalidHandle)?
             .p;
-        self.inner.displacement(
+        self.displacement(
             body.index as usize,
             origin,
             surface,
@@ -477,7 +478,6 @@ impl World2dF64 {
         wake: BuoyancyWakePolicy,
         quadratic_drag: f32,
     ) -> Res<BuoyancyResult2d<DVec2>> {
-        self.inner
-            .apply_sample(body, result, surface, dt, wake, quadratic_drag)
+        self.apply_sample(body, result, surface, dt, wake, quadratic_drag)
     }
 }

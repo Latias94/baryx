@@ -222,46 +222,14 @@ fn projected_width_2d(shape: &Shape2d, tf: Transform2, perp: Vec2) -> f32 {
     }
 }
 
-impl World2d {
-    /// Applies a radial blast impulse to all dynamic bodies matching `desc.filter` within
-    /// `desc.radius + desc.falloff`, returning the number of distinct bodies affected.
-    ///
-    /// Shapes are evaluated in canonical `(BodyId, ShapeId)` order for strict determinism.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PhysicsError::NonFinite`] if any numeric parameter or resulting velocity is
-    /// non-finite, or [`PhysicsError::InvalidParameter`] if `radius < 0.0`, `falloff < 0.0`,
-    /// or `desc.filter.body_types` contains unknown bits.
-    pub fn explode(&mut self, desc: ExplosionDesc2d<Vec2>) -> Result<usize, PhysicsError> {
-        Ok(self
-            .explode_with_scratch(desc, &mut ExplosionScratch2d::default())?
-            .affected_bodies)
-    }
-    /// Apply a blast with reusable buffers and optional per-fixture samples.
-    pub fn explode_with_scratch(
-        &mut self,
-        desc: ExplosionDesc2d,
-        scratch: &mut ExplosionScratch2d,
-    ) -> Result<ExplosionReport2d, PhysicsError> {
-        let result = self.explode_core(
-            desc.position.into(),
-            None,
-            desc.position,
-            None,
-            desc,
-            scratch,
-            |v| desc.position + v,
-        );
-        scratch.finish(result)
-    }
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     #[allow(clippy::too_many_arguments)]
     fn explode_core<P>(
         &mut self,
         blast_world: DVec2,
         world_origin: Option<DVec2>,
         blast_local: Vec2,
-        world_positions: Option<&[DVec2]>,
+
         desc: ExplosionDesc2d<P>,
         scratch: &mut ExplosionScratch2d<P>,
         point: impl Fn(Vec2) -> P,
@@ -393,8 +361,8 @@ impl World2d {
             let b = &self.bodies[b_idx];
 
             // Rebase body origin into the explosion-centered frame for far-origin invariance.
-            let body_p_rel = if let Some(positions) = world_positions {
-                positions[b_idx].sub_to_f32(blast_world)
+            let body_p_rel = if Pos::DOUBLE {
+                self.bodies.position(b_idx).sub_to_f32(blast_world)
             } else {
                 b.transform.p - blast_local
             };
@@ -440,7 +408,6 @@ impl World2d {
                         blast_world,
                         blast_local_f64,
                         blast_local,
-                        world_positions,
                         ray_dir,
                         max_t,
                         occ_filter,
@@ -549,13 +516,13 @@ impl World2d {
         blast_world: DVec2,
         blast_local_f64: DVec2,
         blast_local: Vec2,
-        world_positions: Option<&[DVec2]>,
+
         dir: Vec2,
         max_t: f32,
         filter: QueryFilter2d,
         extra: Option<BodyId>,
     ) -> bool {
-        if let Some(positions) = world_positions {
+        if Pos::DOUBLE {
             let direction = RayDirection2d::new(dir);
             let max_t_f64 = f64::from(max_t);
             let test = |s_idx: u32| -> bool {
@@ -574,7 +541,10 @@ impl World2d {
                     p: Vec2::ZERO,
                     q: b.transform.q * s.local_transform.q,
                 };
-                let pos = positions[bi].offset(b.transform.q.rotate(s.local_transform.p));
+                let pos = self
+                    .bodies
+                    .position(bi)
+                    .offset(b.transform.q.rotate(s.local_transform.p));
                 let rel_origin = Vec2::new(
                     (blast_world.x - pos.x) as f32,
                     (blast_world.y - pos.y) as f32,
@@ -612,8 +582,8 @@ impl World2d {
                 max_t,
             };
             match extra {
-                Some(id) => self.cast_ray_with_predicate(ray, filter, |_, body| body != id),
-                None => self.cast_ray(ray, filter),
+                Some(id) => self.cast_ray_impl::<false>(ray, filter, |_, body| body != id),
+                None => self.cast_ray_impl::<true>(ray, filter, |_, _| true),
             }
             .is_some()
         }
@@ -935,6 +905,39 @@ impl World2d {
         Ok(())
     }
 }
+impl World2d {
+    /// Applies a radial blast impulse to all dynamic bodies matching `desc.filter` within
+    /// `desc.radius + desc.falloff`, returning the number of distinct bodies affected.
+    ///
+    /// Shapes are evaluated in canonical `(BodyId, ShapeId)` order for strict determinism.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PhysicsError::NonFinite`] if any numeric parameter or resulting velocity is
+    /// non-finite, or [`PhysicsError::InvalidParameter`] if `radius < 0.0`, `falloff < 0.0`,
+    /// or `desc.filter.body_types` contains unknown bits.
+    pub fn explode(&mut self, desc: ExplosionDesc2d<Vec2>) -> Result<usize, PhysicsError> {
+        Ok(self
+            .explode_with_scratch(desc, &mut ExplosionScratch2d::default())?
+            .affected_bodies)
+    }
+    /// Apply a blast with reusable buffers and optional per-fixture samples.
+    pub fn explode_with_scratch(
+        &mut self,
+        desc: ExplosionDesc2d,
+        scratch: &mut ExplosionScratch2d,
+    ) -> Result<ExplosionReport2d, PhysicsError> {
+        let result = self.explode_core(
+            desc.position.into(),
+            None,
+            desc.position,
+            desc,
+            scratch,
+            |v| desc.position + v,
+        );
+        scratch.finish(result)
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn accumulate_polygon_wind(
@@ -993,32 +996,16 @@ impl World2dF64 {
         desc: ExplosionDesc2d<DVec2>,
         scratch: &mut ExplosionScratch2d<DVec2>,
     ) -> Result<ExplosionReport2d, PhysicsError> {
-        let result = self.inner.explode_core(
+        let result = self.explode_core(
             desc.position,
             Some(self.origin),
             desc.position.sub_to_f32(self.origin),
-            Some(&self.world_positions),
             desc,
             scratch,
             |v| desc.position.offset(v),
         );
+
         scratch.finish(result)
-    }
-
-    /// Applies aerodynamic drag and lift to a single shape.
-    #[inline]
-    pub fn apply_wind(&mut self, shape_id: ShapeId, desc: WindDesc2d) -> Result<(), PhysicsError> {
-        self.inner.apply_wind(shape_id, desc)
-    }
-
-    /// Applies aerodynamic drag and lift to every solid shape on `body_id`.
-    #[inline]
-    pub fn apply_wind_to_body(
-        &mut self,
-        body_id: BodyId,
-        desc: WindDesc2d,
-    ) -> Result<(), PhysicsError> {
-        self.inner.apply_wind_to_body(body_id, desc)
     }
 }
 

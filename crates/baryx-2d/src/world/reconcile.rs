@@ -4,13 +4,14 @@ use baryx_foundation::math::atan2;
 
 // Empty directory handles let expired slots detach without allocating a new Arc.
 #[derive(Clone, Debug, Default)]
-pub(super) struct EmptyRoots {
+pub(super) struct EmptyRoots<Pos: WorldPos2> {
+    bodies: BodyStore<Pos>,
     slots: PagedCowVec<BodySlot, 256>,
     users: PagedCowVec<u64, 512>,
     ignored: baryx_core::IgnoredPairs,
 }
 
-impl World2dSnapshot {
+impl<Pos: WorldPos2> World2dCoreSnapshot<Pos> {
     fn body(&self, id: BodyId) -> Option<&BodyData2d> {
         if !self.valid || !self.body_ids.is_valid(id.index, id.generation) {
             return None;
@@ -21,10 +22,6 @@ impl World2dSnapshot {
     pub fn tick(&self) -> u64 {
         self.step_index
     }
-    /// Captured pose of this exact generation.
-    pub fn body_transform(&self, id: BodyId) -> Option<Transform2> {
-        Some(self.body(id)?.transform)
-    }
     /// Captured linear and angular velocity.
     pub fn body_velocity(&self, id: BodyId) -> Option<(Vec2, f32)> {
         let b = self.body(id)?;
@@ -33,6 +30,12 @@ impl World2dSnapshot {
     /// Captured awake membership.
     pub fn is_body_awake(&self, id: BodyId) -> Option<bool> {
         Some(self.body(id)?.awake)
+    }
+}
+impl World2dSnapshot {
+    /// Captured pose of this exact generation.
+    pub fn body_transform(&self, id: BodyId) -> Option<Transform2> {
+        Some(self.body(id)?.transform)
     }
     /// Compare this generation with the current world without restoring it.
     pub fn body_change_flags(&self, current: &World2d, id: BodyId) -> BodyChangeFlags {
@@ -45,62 +48,18 @@ impl World2dSnapshot {
         )
     }
 }
-impl World2d {
-    /// Apply a correction and an optional authoritative sleep decision atomically.
-    /// A sleeping body has zero velocity. None keeps the policy's normal wake rules.
-    pub fn reconcile_body_state_with_sleep(
-        &mut self,
-        id: BodyId,
-        pose: Transform2,
-        lin_vel: Vec2,
-        ang_vel: f32,
-        mut policy: ReconcilePolicy,
-        authoritative_sleeping: Option<bool>,
-    ) -> Result<ReconcileOutcome, PhysicsError> {
-        let Some(sleep) = authoritative_sleeping else {
-            return self.reconcile_body_state(id, pose, lin_vel, ang_vel, policy);
-        };
-        if !sleep {
-            policy.preserve_sleep = false;
-            return self.reconcile_body_state(id, pose, lin_vel, ang_vel, policy);
-        }
-        self.try_core_transaction(&mut Default::default(), |world| {
-            let outcome = world.reconcile_body_state(id, pose, lin_vel, ang_vel, policy)?;
-            let changed = world.is_body_awake(id) == Some(true);
-            world.set_body_sleeping(id, true)?;
-            Ok(if changed && outcome == ReconcileOutcome::Skipped {
-                ReconcileOutcome::SoftReconciled
-            } else {
-                outcome
-            })
-        })
-    }
-
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Invalidate an evicted checkpoint and release shared directories. The 2D
     /// engine uses reference-counted pages without a fixed page budget. Hot
     /// buffers and immutable geometry remain available for the next capture.
-    pub fn recycle_snapshot(&mut self, snap: &mut World2dSnapshot) {
+    pub fn recycle_snapshot(&mut self, snap: &mut World2dCoreSnapshot<Pos>) {
         snap.valid = false;
         snap.step_index = 0;
         snap.body_slots
             .restore_from_pooled(&self.empty_roots.slots, &mut self.slot_pool);
         snap.body_user_data.restore_from(&self.empty_roots.users);
         snap.ignored.clone_from(&self.empty_roots.ignored);
-        snap.bodies.clear();
-    }
-    /// Apply an authoritative pose and velocities to a live movable body. Small
-    /// corrections retain contact impulses. Call [Self::sync_queries] after edits.
-    pub fn reconcile_body_state(
-        &mut self,
-        id: BodyId,
-        pose: Transform2,
-        lin_vel: Vec2,
-        ang_vel: f32,
-        policy: ReconcilePolicy,
-    ) -> Result<ReconcileOutcome, PhysicsError> {
-        let old = self.body_transform(id).ok_or(PhysicsError::InvalidHandle)?;
-        let delta = DVec2::from(pose.p) - DVec2::from(old.p);
-        self.reconcile_local(id, pose, delta, (lin_vel, ang_vel), policy)
+        self.empty_roots.bodies.copy_into(&mut snap.bodies);
     }
     fn reconcile_local(
         &mut self,
@@ -138,7 +97,7 @@ impl World2d {
             delta.x * delta.x + delta.y * delta.y,
             abs_f32(atan2(rot.sin, rot.cos)),
         ) {
-            self.set_body_transform(id, pose)?;
+            self.local_sync_body_transform(id, pose, true)?;
             for c in self.contacts.iter_mut().chain(&mut self.sleeping_contacts) {
                 if !c.retired && (c.body_a == id || c.body_b == id) {
                     if c.touching {
@@ -148,6 +107,7 @@ impl World2d {
                     self.removals.retired = true;
                 }
             }
+            self.count_parked();
             self.set_body_velocity(id, v, w)?;
             return Ok(ReconcileOutcome::Teleported);
         }
@@ -163,7 +123,7 @@ impl World2d {
             && v == b.lin_vel
             && w == b.ang_vel
             && (b.awake || !wake)
-            && self.pending_kinematic_target(id).is_none()
+            && self.target(id).is_none()
         {
             return Ok(ReconcileOutcome::Skipped);
         }
@@ -369,25 +329,58 @@ impl World2d {
         false
     }
 }
+impl World2d {
+    /// Apply a correction and an optional authoritative sleep decision atomically.
+    /// A sleeping body has zero velocity. None keeps the policy's normal wake rules.
+    pub fn reconcile_body_state_with_sleep(
+        &mut self,
+        id: BodyId,
+        pose: Transform2,
+        lin_vel: Vec2,
+        ang_vel: f32,
+        mut policy: ReconcilePolicy,
+        authoritative_sleeping: Option<bool>,
+    ) -> Result<ReconcileOutcome, PhysicsError> {
+        let Some(sleep) = authoritative_sleeping else {
+            return self.reconcile_body_state(id, pose, lin_vel, ang_vel, policy);
+        };
+        if !sleep {
+            policy.preserve_sleep = false;
+            return self.reconcile_body_state(id, pose, lin_vel, ang_vel, policy);
+        }
+        self.try_core_transaction(&mut Default::default(), |world| {
+            let outcome = world.reconcile_body_state(id, pose, lin_vel, ang_vel, policy)?;
+            let changed = world.is_body_awake(id) == Some(true);
+            world.set_body_sleeping(id, true)?;
+            Ok(if changed && outcome == ReconcileOutcome::Skipped {
+                ReconcileOutcome::SoftReconciled
+            } else {
+                outcome
+            })
+        })
+    }
+    /// Apply an authoritative pose and velocities to a live movable body. Small
+    /// corrections retain contact impulses. Call [Self::sync_queries] after edits.
+    pub fn reconcile_body_state(
+        &mut self,
+        id: BodyId,
+        pose: Transform2,
+        lin_vel: Vec2,
+        ang_vel: f32,
+        policy: ReconcilePolicy,
+    ) -> Result<ReconcileOutcome, PhysicsError> {
+        let old = self.body_transform(id).ok_or(PhysicsError::InvalidHandle)?;
+        let delta = DVec2::from(pose.p) - DVec2::from(old.p);
+        self.reconcile_local(id, pose, delta, (lin_vel, ang_vel), policy)
+    }
+}
 
 #[cfg(feature = "f64-world")]
 impl World2dF64Snapshot {
-    /// Captured tick, or zero for an empty slot.
-    pub fn tick(&self) -> u64 {
-        self.inner.tick()
-    }
     /// Absolute position and orientation, independent of the floating origin.
     pub fn body_transform(&self, id: BodyId) -> Option<(DVec2, Rot2)> {
-        let q = self.inner.body_transform(id)?.q;
-        Some((*self.world_positions.get(id.index as usize)?, q))
-    }
-    /// Captured linear and angular velocity.
-    pub fn body_velocity(&self, id: BodyId) -> Option<(Vec2, f32)> {
-        self.inner.body_velocity(id)
-    }
-    /// Captured awake membership.
-    pub fn is_body_awake(&self, id: BodyId) -> Option<bool> {
-        self.inner.is_body_awake(id)
+        let q = self.body(id)?.transform.q;
+        Some((self.bodies.position(id.index as usize), q))
     }
     /// Compare absolute poses, velocities and sleep state for this generation.
     pub fn body_change_flags(&self, current: &World2dF64, id: BodyId) -> BodyChangeFlags {
@@ -435,14 +428,6 @@ impl World2dF64 {
             })
         })
     }
-
-    /// Invalidate the checkpoint and detach its shared pages for reuse.
-    pub fn recycle_snapshot(&mut self, snap: &mut World2dF64Snapshot) {
-        self.inner.recycle_snapshot(&mut snap.inner);
-        snap.previous.clear();
-        snap.world_positions.clear();
-        snap.origin = DVec2::ZERO;
-    }
     /// Reconcile in absolute world coordinates before converting to the local frame.
     pub fn reconcile_body_state(
         &mut self,
@@ -460,9 +445,8 @@ impl World2dF64 {
             q: pose.q,
         };
         let outcome =
-            self.inner
-                .reconcile_local(id, local, pose.p - old.p, (lin_vel, ang_vel), policy)?;
-        self.world_positions[id.index as usize] = f64_world::canonical_position(pose.p);
+            self.reconcile_local(id, local, pose.p - old.p, (lin_vel, ang_vel), policy)?;
+        self.bodies.history_mut(id.index as usize)[0] = precision::canonical_position(pose.p);
         Ok(outcome)
     }
 }

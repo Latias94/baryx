@@ -11,9 +11,9 @@
 //! - Direct queries see edits immediately. Synchronize to publish a new query view. A ray starting inside a solid or on its
 //!   boundary returns `t = 0` with `started_inside` set. Read `moved_bodies()` and
 //!   `events()` after each step to update the host incrementally.
-//! - [World2d] always uses `f32`; `World2d::shift_origin` translates the world frame. `f64-world` adds `World2dF64`, where `shift_origin` / `set_origin`
-//!   rebase only the internal local solver frame while leaving authoritative `f64` world
-//!   positions unchanged.
+//! - [World2d] always uses f32. Both precisions translate authoritative positions with
+//!   `shift_origin`. The optional double-precision world also provides `rebase_local_origin`
+//!   and `set_origin` to move only the local solver frame.
 //! - Supports ghost-vertex terrain chains ([ChainDesc2d]), radial explosions ([ExplosionDesc2d]),
 //!   aerodynamic wind ([WindDesc2d]), fluid buoyancy ([BuoyancySurface2d]), unified joint springs
 //!   ([JointSpring2d]), custom constraints ([UserConstraint2d]), transactional `BARYXWLD` binary
@@ -103,9 +103,7 @@ pub use baryx_geom2d::{
     submerged_area_relative_2d,
 };
 pub use body::{BodyBatchItem2d, BodyDesc2d, BodyMoveRecord2d, LockedAxes2d, ShapeDesc2d};
-pub use joint::{
-    BreakableJointDesc2d, JointDesc2d, JointKind2d, JointOptions2d, JointSpring2d, LimitSpring2d,
-};
+pub use joint::{JointDesc2d, JointKind2d, JointSpring2d, LimitSpring2d};
 pub use world::*;
 
 pub use baryx_core::rollback::DigestMode;

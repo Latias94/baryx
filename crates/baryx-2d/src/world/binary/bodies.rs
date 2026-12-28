@@ -75,9 +75,9 @@ fn read_body(r: &mut BinaryReader<'_>) -> Result<BodyData2d, PhysicsError> {
 }
 
 pub(super) fn encode(
-    world: &World2d,
+    world: &World2dCore<impl WorldPos2>,
     out: &mut Vec<u8>,
-    positions: Option<&[DVec2]>,
+    hybrid: bool,
 ) -> Result<(), PhysicsError> {
     let mut w = BinaryWriter::new(out);
     write_len(&mut w, world.body_slots.len())?;
@@ -101,7 +101,7 @@ pub(super) fn encode(
         )?;
     }
     write_len(&mut w, world.bodies.len())?;
-    for b in &world.bodies {
+    for b in world.bodies.iter() {
         body_data(&mut w, b)?;
     }
     write_len(&mut w, world.targets.len())?;
@@ -124,10 +124,11 @@ pub(super) fn encode(
     for &index in &world.unstepped_start_asleep {
         w.u32(index)?;
     }
-    w.u8(positions.is_some() as u8)?;
-    if let Some(values) = positions {
-        write_len(&mut w, values.len())?;
-        for &p in values {
+    w.u8(hybrid as u8)?;
+    if hybrid {
+        write_len(&mut w, world.bodies.len())?;
+        for i in 0..world.bodies.len() {
+            let p = world.bodies.position(i);
             write_dvec2(&mut w, p)?;
         }
     }
@@ -151,7 +152,7 @@ pub(super) fn encode(
 
 pub(super) fn decode(
     bytes: &[u8],
-    world: &mut World2d,
+    world: &mut World2dCore<impl WorldPos2>,
     budget: &BinaryBudget,
     f64_world: bool,
 ) -> Result<Vec<DVec2>, PhysicsError> {
@@ -194,7 +195,19 @@ pub(super) fn decode(
                 .locked_axes()
                 .0,
         );
-        world.bodies.push(b);
+        // The runtime membership index uses this slot before full topology validation.
+        if b.island_root != u32::MAX && b.island_root as usize >= slots {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        world.bodies.assign(
+            i,
+            b,
+            world
+                .body_slots
+                .get(i)
+                .ok_or(PhysicsError::InvalidHandle)?
+                .body_type(),
+        );
     }
     let targets = count(&mut r, slots, 48)?;
     world

@@ -15,14 +15,10 @@ pub struct JointWarmStart2d {
     /// Last substep duration.
     pub last_h: f32,
 }
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Seconds accumulated towards sleep for a live body.
     pub fn body_sleep_time(&self, id: BodyId) -> Option<f32> {
         Some(self.bodies[self.body_index(id).ok()?].sleep_time)
-    }
-    /// Pose before the last integration.
-    pub fn body_prev_transform(&self, id: BodyId) -> Option<Transform2> {
-        Some(self.bodies[self.body_index(id).ok()?].prev_transform)
     }
     /// Cached impulses and previous substep duration.
     pub fn joint_warm_start(&self, id: JointId) -> Option<JointWarmStart2d> {
@@ -99,9 +95,8 @@ impl World2d {
         Ok(())
     }
 }
-
 type Res<T = ()> = Result<T, PhysicsError>;
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Generation-checked owner lookup in constant time.
     pub fn shape_owner(&self, id: ShapeId) -> Option<BodyId> {
         if !self.shape_ids.is_valid(id.index, id.generation) {
@@ -231,14 +226,6 @@ impl World2d {
         }
         Ok(i)
     }
-    /// Advance on the calling thread.
-    pub fn step_default(&mut self, dt: f32) -> Res {
-        self.step(dt)
-    }
-    /// Advance one fixed tick on the calling thread.
-    pub fn step(&mut self, dt: f32) -> Result<(), PhysicsError> {
-        self.step_with_scheduler(dt, &baryx_core::scheduler::InlineScheduler)
-    }
     /// Host metadata for a live body.
     pub fn body_user_data(&self, id: BodyId) -> Option<u64> {
         self.body_user_data.get(self.body_index(id).ok()?).copied()
@@ -265,11 +252,6 @@ impl World2d {
             enable_hit_events: s.enable_hit_events,
             user_data: s.user_data,
         })
-    }
-    /// Apply a world impulse and its angular moment about the current mass center.
-    pub fn apply_impulse_at_point(&mut self, id: BodyId, impulse: Vec2, world_point: Vec2) -> Res {
-        let i = self.dynamic_index(id)?;
-        self.apply_impulse_with_arm(id, impulse, world_point - self.bodies[i].world_center)
     }
     pub(super) fn apply_impulse_with_arm(&mut self, id: BodyId, impulse: Vec2, r: Vec2) -> Res {
         let b = self.bodies[id.index as usize];
@@ -516,6 +498,7 @@ impl World2d {
                 self.removals.retired = true;
             }
         }
+        self.count_parked();
         self.compact_contacts();
         self.pending_lifecycle_events.sort_canonical();
         self.cancel_target(id);
@@ -538,7 +521,7 @@ impl World2d {
                 self.mark_static_changed(i);
             }
         }
-        self.bodies[i] = b;
+        self.bodies.assign(i, b, ty);
         self.body_slots
             .get_mut_pooled(i, &mut self.slot_pool)
             .ok_or(PhysicsError::InvalidHandle)?
@@ -568,7 +551,7 @@ impl World2d {
     }
     fn teleported_manifold(
         c: &ContactRecord2d,
-        bodies: &[BodyData2d],
+        bodies: &crate::world::BodyStore<Pos>,
         shapes: &[ShapeRecord2d],
         linear_slop: f32,
     ) -> Option<baryx_geom2d::Manifold2d> {
@@ -600,7 +583,7 @@ impl World2d {
     }
     fn reconcile_teleported_contacts(
         &mut self,
-        mut predicate: impl FnMut(&ContactRecord2d, &[BodyData2d]) -> bool,
+        mut predicate: impl FnMut(&ContactRecord2d, &crate::world::BodyStore<Pos>) -> bool,
     ) {
         let mut any_retired = false;
         let bodies = &self.bodies;
@@ -647,14 +630,14 @@ impl World2d {
         if !self.bodies[i].awake {
             return Ok(());
         }
-        let teleported = |c: &ContactRecord2d, bodies: &[BodyData2d]| {
+        let teleported = |c: &ContactRecord2d, bodies: &crate::world::BodyStore<Pos>| {
             (c.body_a == id || c.body_b == id)
                 && (bodies[c.body_a.index as usize].teleported
                     || bodies[c.body_b.index as usize].teleported)
         };
         // Build from live edges as joints may have changed since the last solver pass.
         // Use body indices here so no stale dense solver indices can enter a manual edit.
-        let mut graph = IslandTracker::new();
+        let mut graph = ActiveIslands::default();
         graph.try_begin_frame(self.bodies.len())?;
         for &k in &self.active {
             if let Some(slot) = self.body_slots.get(k)
@@ -721,6 +704,7 @@ impl World2d {
             self.unstepped_start_asleep.retain(|&idx| idx != k as u32);
         }
         self.bodies[root as usize].sleep_next = next;
+        self.bodies.park(root as usize);
         self.active.retain(|&k| self.bodies[k].awake);
         // Also retire stale teleported contacts on any other island member about to be parked.
         self.reconcile_teleported_contacts(|c, bodies| {
@@ -746,6 +730,23 @@ impl World2d {
         Ok(())
     }
 }
+impl<Pos: WorldPos2> storage::World2d<Pos> {
+    /// Advance on the calling thread.
+    pub fn step_default(&mut self, dt: f32) -> Res {
+        self.step(dt)
+    }
+    /// Advance one fixed tick on the calling thread.
+    pub fn step(&mut self, dt: f32) -> Result<(), PhysicsError> {
+        self.step_with_scheduler(dt, &baryx_core::scheduler::InlineScheduler)
+    }
+}
+impl World2d {
+    /// Apply a world impulse and its angular moment about the current mass center.
+    pub fn apply_impulse_at_point(&mut self, id: BodyId, impulse: Vec2, world_point: Vec2) -> Res {
+        let i = self.dynamic_index(id)?;
+        self.apply_impulse_with_arm(id, impulse, world_point - self.bodies[i].world_center)
+    }
+}
 
 /// A hinge or slider velocity target and its effort budget.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -755,33 +756,22 @@ pub struct JointDrive2d {
     /// Maximum torque or force.
     pub max_effort: f32,
 }
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Borrow the live joint descriptor without waking either endpoint.
     pub fn joint_desc(&self, id: JointId) -> Option<&JointDesc2d> {
-        self.breakable_joint_desc(id).map(|d| &d.joint)
-    }
-    /// Borrow the live descriptor including its optional reaction limits.
-    pub fn breakable_joint_desc(&self, id: JointId) -> Option<&BreakableJointDesc2d> {
         if !self.joint_ids.is_valid(id.index, id.generation) {
             return None;
         }
         self.joints
             .get(id.index as usize)
             .filter(|j| j.alive)
-            .map(|j| &j.desc.descriptor)
+            .map(|j| &j.desc)
     }
     /// Return the force and torque limits, or None for a stale handle.
     pub fn joint_break_limits(&self, id: JointId) -> Option<(Option<f32>, Option<f32>)> {
-        self.breakable_joint_desc(id)
-            .map(|d| (d.break_force, d.break_torque))
+        self.joint_desc(id).map(|d| (d.break_force, d.break_torque))
     }
-    fn edit_joint(
-        &mut self,
-        id: JointId,
-        d: BreakableJointDesc2d,
-        motor: bool,
-        limits: bool,
-    ) -> Res {
+    fn edit_joint(&mut self, id: JointId, d: JointDesc2d, motor: bool, limits: bool) -> Res {
         let old = self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
         if !d.hertz.is_finite() || !d.damping_ratio.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -798,7 +788,7 @@ impl World2d {
         d.validate_limits()?;
         validate_joint_kind(&d.kind)?;
         let j = &mut self.joints[id.index as usize];
-        j.desc.descriptor = d;
+        j.desc = d;
         if motor {
             j.motor_impulse = 0.;
         }
@@ -1047,16 +1037,9 @@ impl World2d {
         Ok(())
     }
     /// Replace targets, offsets, motor budgets and compliance on an existing joint.
-    /// Preserve reaction limits. The kind, endpoints and collision policy must match.
+    /// The kind, endpoints and collision policy must match.
     pub fn set_joint_parameters(&mut self, id: JointId, joint: JointDesc2d) -> Res {
-        let old = *self
-            .breakable_joint_desc(id)
-            .ok_or(PhysicsError::InvalidHandle)?;
-        self.set_breakable_joint_parameters(id, BreakableJointDesc2d { joint, ..old })
-    }
-    /// Replace joint parameters and both optional reaction limits together.
-    pub fn set_breakable_joint_parameters(&mut self, id: JointId, d: BreakableJointDesc2d) -> Res {
-        self.edit_joint(id, d, true, true)
+        self.edit_joint(id, joint, true, true)
     }
     /// Update frequency in Hz and dimensionless damping ratio.
     pub fn set_joint_softness(&mut self, id: JointId, hertz: f32, damping_ratio: f32) -> Res {
@@ -1134,9 +1117,7 @@ impl World2d {
 
     /// Set a hinge, slider, or wheel motor. Pass None to disable it.
     pub fn set_joint_drive(&mut self, id: JointId, drive: Option<JointDrive2d>) -> Res {
-        let mut d = *self
-            .breakable_joint_desc(id)
-            .ok_or(PhysicsError::InvalidHandle)?;
+        let mut d = *self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
         match &mut d.kind {
             JointKind2d::Revolute {
                 enable_motor,
@@ -1168,9 +1149,7 @@ impl World2d {
     }
     /// Update distance bounds or optional hinge/slider/wheel limits. Equal distance bounds set a rest length.
     pub fn set_joint_limits(&mut self, id: JointId, limits: Option<(f32, f32)>) -> Res {
-        let mut d = *self
-            .breakable_joint_desc(id)
-            .ok_or(PhysicsError::InvalidHandle)?;
+        let mut d = *self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
         match &mut d.kind {
             JointKind2d::Revolute {
                 enable_limit,
@@ -1226,12 +1205,7 @@ pub struct ContactImpulse2d {
     /// Rolling resistance impulse.
     pub rolling: f32,
 }
-impl World2d {
-    /// Accumulate a force and its moment about the center of mass atomically.
-    pub fn apply_force_at_point(&mut self, id: BodyId, force: Vec2, point: Vec2) -> Res {
-        let i = self.dynamic_index(id)?;
-        self.apply_force_with_arm(i, force, point - self.bodies[i].world_center)
-    }
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     fn apply_force_with_arm(&mut self, i: usize, force: Vec2, arm: Vec2) -> Res {
         let b = &mut self.bodies[i];
         let next = b.force + force;
@@ -1342,78 +1316,20 @@ impl World2d {
         self.restitution_combiner.as_ref().map(|c| c.0.clone())
     }
 }
+impl World2d {
+    /// Accumulate a force and its moment about the center of mass atomically.
+    pub fn apply_force_at_point(&mut self, id: BodyId, force: Vec2, point: Vec2) -> Res {
+        let i = self.dynamic_index(id)?;
+        self.apply_force_with_arm(i, force, point - self.bodies[i].world_center)
+    }
+}
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
-    /// See [World2d::shape_owner].
-    pub fn shape_owner(&self, id: ShapeId) -> Option<BodyId> {
-        self.inner.shape_owner(id)
-    }
-    /// See [World2d::set_body_linear_velocity].
-    pub fn set_body_linear_velocity(&mut self, id: BodyId, v: Vec2) -> Res {
-        self.inner.set_body_linear_velocity(id, v)
-    }
-    /// See [World2d::set_body_angular_velocity].
-    pub fn set_body_angular_velocity(&mut self, id: BodyId, w: f32) -> Res {
-        self.inner.set_body_angular_velocity(id, w)
-    }
-    /// See [World2d::body_velocity_limits].
-    pub fn body_velocity_limits(&self, id: BodyId) -> Option<(f32, f32)> {
-        self.inner.body_velocity_limits(id)
-    }
-    /// See [World2d::set_body_velocity_limits].
-    pub fn set_body_velocity_limits(&mut self, id: BodyId, linear: f32, angular: f32) -> Res {
-        self.inner.set_body_velocity_limits(id, linear, angular)
-    }
-    /// See [World2d::body_locked_axes].
-    pub fn body_locked_axes(&self, id: BodyId) -> Option<LockedAxes2d> {
-        self.inner.body_locked_axes(id)
-    }
-    /// See [World2d::set_body_locked_axes].
-    pub fn set_body_locked_axes(&mut self, id: BodyId, locks: LockedAxes2d) -> Res {
-        self.inner.set_body_locked_axes(id, locks)
-    }
-
     /// Apply a force at an absolute world point.
     pub fn apply_force_at_point(&mut self, id: BodyId, force: Vec2, point: DVec2) -> Res {
-        let i = self.inner.dynamic_index(id)?;
-        let b = &self.inner.bodies[i];
-        let arm = point.sub_to_f32(self.world_positions[i]) - b.transform.q.rotate(b.local_center);
-        self.inner.apply_force_with_arm(i, force, arm)
-    }
-    /// See [World2d::set_shape_local_transform].
-    pub fn set_shape_local_transform(&mut self, id: ShapeId, value: Transform2) -> Res {
-        self.inner.set_shape_local_transform(id, value)
-    }
-    /// See [World2d::set_shape_filter].
-    pub fn set_shape_filter(
-        &mut self,
-        id: ShapeId,
-        value: baryx_foundation::bvh::CollisionFilter,
-    ) -> Res {
-        self.inner.set_shape_filter(id, value)
-    }
-    /// See [World2d::set_shape_sensor].
-    pub fn set_shape_sensor(&mut self, id: ShapeId, value: bool) -> Res {
-        self.inner.set_shape_sensor(id, value)
-    }
-    /// See [World2d::set_shape_density].
-    pub fn set_shape_density(&mut self, id: ShapeId, value: f32) -> Res {
-        self.inner.set_shape_density(id, value)
-    }
-    /// See [World2d::set_shape_tangent_speed].
-    pub fn set_shape_tangent_speed(&mut self, id: ShapeId, value: f32) -> Res {
-        self.inner.set_shape_tangent_speed(id, value)
-    }
-    /// See [World2d::set_joint_user_data].
-    pub fn set_joint_user_data(&mut self, id: JointId, value: u64) -> Res {
-        self.inner.set_joint_user_data(id, value)
-    }
-    /// See [World2d::reset_joint_warm_start].
-    pub fn reset_joint_warm_start(&mut self, id: JointId) -> Res {
-        self.inner.reset_joint_warm_start(id)
-    }
-    /// See [World2d::clear_body_forces].
-    pub fn clear_body_forces(&mut self, id: BodyId) -> Res {
-        self.inner.clear_body_forces(id)
+        let i = self.dynamic_index(id)?;
+        let b = &self.bodies[i];
+        let arm = point.sub_to_f32(self.bodies.position(i)) - b.transform.q.rotate(b.local_center);
+        self.apply_force_with_arm(i, force, arm)
     }
 }

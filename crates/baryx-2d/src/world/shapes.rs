@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     pub(super) fn prepare_shape(
         &self,
         body_id: BodyId,
@@ -103,6 +103,7 @@ impl World2d {
             if s.attached_at == 0 {
                 s.attached_at = self.shape_ids.epoch() - u64::from(offset);
             }
+            self.sensor_count += usize::from(s.is_sensor);
             sensors_only &= s.is_sensor;
             let id = cursor;
             cursor = s.next_body_shape;
@@ -288,7 +289,7 @@ impl World2d {
     }
 }
 
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     pub(super) fn validate_fixture(
         desc: &ShapeDesc2d,
         body_type: BodyType,

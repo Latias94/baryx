@@ -4,7 +4,9 @@ use super::*;
 
 /// Two-Tier CoW zero-allocation rollback snapshot of [`World2d`] (ADR-0008).
 #[derive(Clone, Debug, Default)]
-pub struct World2dSnapshot {
+pub struct World2dCoreSnapshot<Pos: WorldPos2 = Vec2> {
+    pub(super) origin: Pos,
+
     pub(super) valid: bool,
     pub(super) bvh_dirty: (bool, bool, bool),
     pub(super) custom: custom::Custom2d,
@@ -20,26 +22,28 @@ pub struct World2dSnapshot {
     pub(super) body_ids: IdPool,
     pub(super) shape_ids: IdPool,
     pub(super) joint_ids: IdPool,
-    pub(super) bodies: Vec<BodyData2d>,
+    pub(super) bodies: BodyStore<Pos>,
     pub(super) targets: Vec<KinematicTarget>,
     // Geometry and descriptors change only at topology boundaries. AABB caches
     // are rebuilt on restore and never participate in a snapshot digest.
     pub(super) shape_revision: Arc<()>,
     pub(super) compounds: Arc<compound::Bindings>,
     pub(super) shapes: Vec<ShapeRecord2d>,
-    pub(super) joints: Vec<JointRecord2d>,
+    pub(super) joints: storage::SharedRows<JointRecord2d>,
     pub(super) active: Vec<usize>,
     pub(super) unstepped_start_asleep: Vec<u32>,
-    pub(super) sleeping_contacts: Vec<ContactRecord2d>,
+    pub(super) sleeping_contacts: storage::SharedRows<ContactRecord2d>,
+    sleeping_totals: (usize, usize),
+    pending_contact_wake: bool,
     pub(super) changed_statics: Vec<usize>,
     pub(super) contacts: Vec<ContactRecord2d>,
     pub(super) passages: Vec<Passage>,
     pub(super) latches: Vec<hooks::ContactLatch>,
     pub(super) pending_lifecycle_events: PendingEndEvents,
-    pub(super) islands: IslandTracker,
+    pub(super) islands: ActiveIslands,
 }
 
-impl RollbackSnapshot for World2dSnapshot {
+impl<Pos: WorldPos2> RollbackSnapshot for World2dCoreSnapshot<Pos> {
     #[inline(always)]
     fn step_index(&self) -> u64 {
         self.step_index
@@ -58,11 +62,11 @@ pub(super) struct SyncPublication {
     pub(super) restitution: Option<Combiner2d>,
 }
 
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Captures a Two-Tier CoW rollback snapshot in-place into `dst` (**0 steady-state allocations**).
     pub fn capture_snapshot_read_only(
         &self,
-        dst: &mut World2dSnapshot,
+        dst: &mut World2dCoreSnapshot<Pos>,
     ) -> Result<(), PhysicsError> {
         if dst.valid {
             return Err(PhysicsError::InvalidParameter);
@@ -71,15 +75,16 @@ impl World2d {
         Ok(())
     }
     /// Release shared roots while retaining storage for subsequent captures.
-    pub fn reclaim_snapshot(&mut self, dst: &mut World2dSnapshot) {
+    pub fn reclaim_snapshot(&mut self, dst: &mut World2dCoreSnapshot<Pos>) {
         self.recycle_snapshot(dst);
     }
     /// Capture into a reusable slot, replacing any previous contents.
-    pub fn capture_snapshot(&self, dst: &mut World2dSnapshot) {
+    pub fn capture_snapshot(&self, dst: &mut World2dCoreSnapshot<Pos>) {
         self.capture_core(dst);
     }
-    fn capture_core(&self, dst: &mut World2dSnapshot) {
+    fn capture_core(&self, dst: &mut World2dCoreSnapshot<Pos>) {
         dst.valid = true;
+        dst.origin = self.origin;
         dst.bvh_dirty = (
             self.static_bvh_dirty,
             self.sleeping_bvh_dirty,
@@ -98,21 +103,25 @@ impl World2d {
         self.joint_ids.copy_into(&mut dst.joint_ids);
         dst.compounds.clone_from(&self.compounds);
 
-        dst.bodies.clear();
-        dst.bodies.extend_from_slice(&self.bodies);
+        self.bodies.copy_into(&mut dst.bodies);
         dst.targets.clone_from(&self.targets);
         if !Arc::ptr_eq(&dst.shape_revision, &self.shape_revision) {
             dst.shapes.clone_from(&self.shapes);
             dst.shape_revision.clone_from(&self.shape_revision);
         }
-        dst.joints.clear();
-        dst.joints.extend_from_slice(&self.joints);
+        dst.joints.clone_from(&self.joints);
         dst.passages.clone_from(&self.passages);
         dst.latches.clone_from(&self.latches);
         dst.active.clone_from(&self.active);
         dst.unstepped_start_asleep
             .clone_from(&self.unstepped_start_asleep);
-        self.copy_live_contacts(&mut dst.sleeping_contacts, &self.sleeping_contacts);
+        dst.pending_contact_wake = self.pending_contact_wake;
+        dst.sleeping_totals = self.sleeping_totals;
+        if self.sleeping_totals.0 != self.sleeping_contacts.len() {
+            self.copy_live_contacts(&mut dst.sleeping_contacts, &self.sleeping_contacts);
+        } else {
+            dst.sleeping_contacts.clone_from(&self.sleeping_contacts);
+        }
         dst.changed_statics.clone_from(&self.changed_statics);
         self.copy_live_contacts(&mut dst.contacts, &self.contacts);
         dst.pending_lifecycle_events
@@ -129,15 +138,17 @@ impl World2d {
         &mut self,
         run: impl FnOnce(&mut Self) -> Result<T, E>,
     ) -> Result<T, E> {
-        let mut before = World2dSnapshot::default();
+        let mut before = World2dCoreSnapshot::default();
         self.capture_snapshot(&mut before);
         let mut publication = self.sync_publication();
+        let moves = self.moves.clone();
         let result = run(self);
         if result.is_err() {
             // A whole-world decode may have replaced the binding identity.
             self.custom.owner = publication.owner.take();
             self.restore_snapshot(&before)?;
             self.restore_publication(publication, &before);
+            self.moves = moves;
         }
         result
     }
@@ -156,7 +167,11 @@ impl World2d {
         }
     }
 
-    pub(super) fn restore_publication(&mut self, saved: SyncPublication, before: &World2dSnapshot) {
+    pub(super) fn restore_publication(
+        &mut self,
+        saved: SyncPublication,
+        before: &World2dCoreSnapshot<Pos>,
+    ) {
         self.events = saved.events;
         self.moved_bodies = saved.moves;
         self.last_log = saved.log;
@@ -173,8 +188,10 @@ impl World2d {
     }
 
     /// Restores the world state bit-for-bit from `snapshot` (**0 steady-state allocations**).
-    /// Restore world state, including world-owned constraints.
-    pub fn restore_snapshot(&mut self, snapshot: &World2dSnapshot) -> Result<(), PhysicsError> {
+    pub fn restore_snapshot(
+        &mut self,
+        snapshot: &World2dCoreSnapshot<Pos>,
+    ) -> Result<(), PhysicsError> {
         self.restore_state(snapshot)?;
         self.finish_snapshot_restore();
         Ok(())
@@ -183,6 +200,7 @@ impl World2d {
     pub(super) fn finish_snapshot_restore(&mut self) {
         self.events.clear_preserving_capacity();
         self.moved_bodies.clear();
+        self.moves.clear();
         self.last_log.clear();
 
         // A public restore publishes a new query epoch with rebuilt caches.
@@ -193,20 +211,35 @@ impl World2d {
     }
 
     // Command rollback restores simulation state within the same committed tick.
-    pub(super) fn restore_state(&mut self, snapshot: &World2dSnapshot) -> Result<(), PhysicsError> {
+    pub(super) fn restore_state(
+        &mut self,
+        snapshot: &World2dCoreSnapshot<Pos>,
+    ) -> Result<(), PhysicsError> {
         if !snapshot.valid {
             return Err(PhysicsError::InvalidHandle);
         }
         self.restore_core(snapshot);
         Ok(())
     }
-    fn restore_core(&mut self, snapshot: &World2dSnapshot) {
+    // An interrupted solve can leave only its active slots populated. Keep the
+    // sentinel entries for sleeping and static slots across rollback and retry.
+    pub(super) fn reset_active_indices(&mut self) {
+        for &i in &self.active {
+            if let Some(d) = self.dense.get_mut(i) {
+                *d = u32::MAX;
+            }
+            if let Some(enc) = self.solver_scratch.body_to_encoded.get_mut(i) {
+                *enc = STATIC_DUMMY_ENCODED;
+            }
+        }
+    }
+    fn restore_core(&mut self, snapshot: &World2dCoreSnapshot<Pos>) {
         self.disabled_pairs.clear();
+        self.origin = snapshot.origin;
         snapshot.custom.copy_to(&mut self.custom);
         self.custom.adopt_handles();
         self.undo.recording = false;
-        self.dense.clear();
-        self.solver_scratch.body_to_encoded.clear();
+        self.reset_active_indices();
         self.wake_queue.clear();
         self.joint_topology_len = None;
         self.ignored.clone_from(&snapshot.ignored);
@@ -218,25 +251,34 @@ impl World2d {
             && self.bodies.len() == snapshot.bodies.len()
             && self.config.linear_slop == snapshot.config.linear_slop
             && self.config.speculative_distance == snapshot.config.speculative_distance;
-        // The POD copy is already linear. Record changed poses and layer transitions
-        // during that pass so unchanged statics never recompute bounds or touch a tree.
+        let same_layout = same_layout && self.bodies.same_fixed_sets(&snapshot.bodies);
         if same_layout {
-            for (i, (old, new)) in self.bodies.iter_mut().zip(&snapshot.bodies).enumerate() {
+            let same_sleepers = self.bodies.same_sleepers(&snapshot.bodies);
+            if !same_sleepers {
+                snapshot
+                    .bodies
+                    .changed_sleeping_poses(&self.bodies, &mut self.wake_queue);
+            }
+            // Include both endpoints for sleep and wake transitions.
+            for &id in self.bodies.awake().iter().chain(if same_sleepers {
+                &[]
+            } else {
+                snapshot.bodies.awake()
+            }) {
+                let i = id as usize;
+                let old = &self.bodies[i];
+                let new = &snapshot.bodies[i];
                 if new.first_shape != u32::MAX
                     && (old.transform != new.transform
                         || old.awake != new.awake
                         || old.disabled != new.disabled
-                        || old.quarantined != new.quarantined
-                        || self.body_slots.get(i).map(|s| s.body_type())
-                            != snapshot.body_slots.get(i).map(|s| s.body_type()))
+                        || old.quarantined != new.quarantined)
                 {
                     self.wake_queue.push(i);
                 }
-                *old = *new;
             }
-        } else {
-            self.bodies.clone_from(&snapshot.bodies);
         }
+        self.bodies.restore_from(&snapshot.bodies);
         self.config = snapshot.config;
         self.body_slots
             .restore_from_pooled(&snapshot.body_slots, &mut self.slot_pool);
@@ -250,6 +292,11 @@ impl World2d {
         if !same_shapes {
             self.shapes.clone_from(&snapshot.shapes);
             self.shape_revision.clone_from(&snapshot.shape_revision);
+            self.sensor_count = self
+                .shapes
+                .iter()
+                .filter(|s| s.alive && s.is_sensor)
+                .count();
             self.one_way_count = self
                 .shapes
                 .iter()
@@ -264,8 +311,7 @@ impl World2d {
         } else {
             self.refresh_all_proxies();
         }
-        self.joints.clear();
-        self.joints.extend_from_slice(&snapshot.joints);
+        self.joints.clone_from(&snapshot.joints);
         self.passages.clone_from(&snapshot.passages);
         self.latches.clone_from(&snapshot.latches);
         self.removals.invalidate();
@@ -273,6 +319,8 @@ impl World2d {
         self.active.clone_from(&snapshot.active);
         self.unstepped_start_asleep
             .clone_from(&snapshot.unstepped_start_asleep);
+        self.pending_contact_wake = snapshot.pending_contact_wake;
+        self.sleeping_totals = snapshot.sleeping_totals;
         self.sleeping_contacts
             .clone_from(&snapshot.sleeping_contacts);
         self.changed_statics.clone_from(&snapshot.changed_statics);
@@ -294,15 +342,17 @@ impl World2d {
 
 /// Reusable core-only checkpoint. Hot vectors retain capacity between transactions.
 #[derive(Default)]
-pub struct CoreCheckpoint2d {
-    before: World2dSnapshot,
+pub struct CoreCheckpoint2d<Pos: WorldPos2 = Vec2> {
+    moves: Vec<BodyMoveRecord2d<Pos::Transform>>,
+    before: World2dCoreSnapshot<Pos>,
     publication: Option<SyncPublication>,
 }
 /// Scratch for [World2d::try_core_transaction].
 pub type World2dCoreCheckpoint = CoreCheckpoint2d;
-impl CoreCheckpoint2d {
-    fn capture(&mut self, w: &World2d) {
+impl<Pos: WorldPos2> CoreCheckpoint2d<Pos> {
+    fn capture(&mut self, w: &World2dCore<Pos>) {
         w.capture_core(&mut self.before);
+        self.moves.clone_from(&w.moves);
         if let Some(p) = &mut self.publication {
             p.owner.clone_from(&w.custom.owner);
             p.events.contacts.clone_from(&w.events.contacts);
@@ -323,11 +373,12 @@ impl CoreCheckpoint2d {
             self.publication = Some(w.sync_publication());
         }
     }
-    fn finish(&mut self, w: &mut World2d, rollback: bool) {
+    fn finish(&mut self, w: &mut World2dCore<Pos>, rollback: bool) {
         if rollback && let Some(p) = &mut self.publication {
             w.custom.owner = p.owner.take();
             w.restore_core(&self.before);
             w.finish_snapshot_restore();
+            core::mem::swap(&mut w.moves, &mut self.moves);
             core::mem::swap(&mut w.events, &mut p.events);
             core::mem::swap(&mut w.moved_bodies, &mut p.moves);
             core::mem::swap(&mut w.last_log, &mut p.log);
@@ -341,13 +392,13 @@ impl CoreCheckpoint2d {
         w.recycle_snapshot(&mut self.before);
     }
 }
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Commit on success or restore core state, query epoch and published outputs on error.
     /// Host-owned state remains the caller’s responsibility.
     /// Reuse scratch for allocation-free steady-state edits after warmup.
     pub fn try_core_transaction<T>(
         &mut self,
-        scratch: &mut CoreCheckpoint2d,
+        scratch: &mut CoreCheckpoint2d<Pos>,
         f: impl FnOnce(&mut Self) -> Result<T, PhysicsError>,
     ) -> Result<T, PhysicsError> {
         scratch.capture(self);
@@ -356,62 +407,27 @@ impl World2d {
         result
     }
 }
+
 #[cfg(feature = "f64-world")]
-/// Reusable hybrid checkpoint including authoritative positions and move records.
-#[derive(Default)]
-pub struct CoreCheckpoint2dF64 {
-    core: CoreCheckpoint2d,
-    positions: Vec<DVec2>,
-    previous: Vec<DVec2>,
-    moves: Vec<BodyMoveRecord2d<WorldTransform2F64>>,
-}
+/// Reusable checkpoint for a double-precision world.
+pub type CoreCheckpoint2dF64 = CoreCheckpoint2d<DVec2>;
 #[cfg(feature = "f64-world")]
 /// Scratch for [World2dF64::try_core_transaction].
 pub type World2dF64CoreCheckpoint = CoreCheckpoint2dF64;
-#[cfg(feature = "f64-world")]
-impl World2dF64 {
-    /// As [World2d::try_core_transaction], including the floating origin and absolute poses.
-    pub fn try_core_transaction<T>(
-        &mut self,
-        scratch: &mut CoreCheckpoint2dF64,
-        f: impl FnOnce(&mut Self) -> Result<T, PhysicsError>,
-    ) -> Result<T, PhysicsError> {
-        scratch.core.capture(&self.inner);
-        let origin = self.origin;
-        scratch.positions.clone_from(&self.world_positions);
-        scratch.previous.clone_from(&self.previous);
-        scratch.moves.clone_from(&self.moves);
-        let result = f(self);
-        scratch.core.finish(&mut self.inner, result.is_err());
-        if result.is_err() {
-            self.origin = origin;
-            self.world_positions.clone_from(&scratch.positions);
-            self.previous.clone_from(&scratch.previous);
-            self.moves.clone_from(&scratch.moves);
-        }
-        result
-    }
-}
 
 fn reserve<T>(v: &mut Vec<T>, count: usize) -> Result<(), PhysicsError> {
     v.try_reserve(count.saturating_sub(v.len()))
         .map_err(|_| PhysicsError::CapacityExceeded)
 }
-impl World2d {
-    /// Replace the caller's move buffer, retaining its capacity.
-    pub fn copy_moved_bodies_into(&self, out: &mut Vec<BodyMoveRecord2d>) {
-        out.clone_from(&self.moved_bodies);
-    }
-
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Estimate occupied flat simulation and contact storage, excluding scratch and shared pages.
     pub fn estimated_tier1_bytes(&self) -> usize {
         use core::mem::size_of_val;
-        size_of_val(self.bodies.as_slice())
+        self.bodies.awake().len() * core::mem::size_of::<(BodyData2d, Pos::History)>()
             + size_of_val(self.targets.as_slice())
             + size_of_val(self.joints.as_slice())
             + size_of_val(self.active.as_slice())
             + size_of_val(self.contacts.as_slice())
-            + size_of_val(self.sleeping_contacts.as_slice())
             + size_of_val(self.passages.as_slice())
             + size_of_val(self.latches.as_slice())
             + size_of_val(self.changed_statics.as_slice())
@@ -439,7 +455,11 @@ impl World2d {
         }
         let bodies = bodies.max(self.bodies.len());
         let shapes = shapes.max(self.shapes.len());
-        reserve(&mut self.bodies, bodies)?;
+        if Pos::DOUBLE {
+            reserve(&mut self.moves, bodies)?;
+        }
+        self.bodies
+            .try_reserve(bodies.saturating_sub(self.bodies.len()))?;
         reserve(&mut self.targets, bodies)?;
         reserve(&mut self.moved_bodies, bodies)?;
         reserve(&mut self.active, bodies)?;
@@ -449,6 +469,7 @@ impl World2d {
         reserve(&mut self.dense, bodies)?;
         reserve(&mut self.wake_queue, bodies)?;
         reserve(&mut self.sweep_blocked, bodies)?;
+        reserve(&mut self.blocked_slots, bodies)?;
         reserve(&mut self.final_solid_time, bodies)?;
         reserve(&mut self.events.quarantined, bodies)?;
         reserve(&mut self.solver_scratch.dynamic_awake_bodies, bodies)?;
@@ -464,7 +485,7 @@ impl World2d {
         reserve(&mut self.changed_shapes, shapes)?;
         reserve(&mut self.moved_mask, shapes)?;
         reserve(&mut self.sweep_leaves, shapes)?;
-        reserve(&mut self.pair_cache, pairs)?;
+
         reserve(&mut self.candidate_pairs, pairs)?;
         reserve(&mut self.contacts, pairs)?;
         reserve(&mut self.sleeping_contacts, pairs)?;
@@ -483,30 +504,16 @@ impl World2d {
             .try_reserve_directories(pages, bodies.div_ceil(256))
     }
 }
+impl World2d {
+    /// Replace the caller's move buffer, retaining its capacity.
+    pub fn copy_moved_bodies_into(&self, out: &mut Vec<BodyMoveRecord2d>) {
+        out.clone_from(&self.moved_bodies);
+    }
+}
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
     /// Replace the caller's move buffer with absolute world transforms.
     pub fn copy_moved_bodies_into(&self, out: &mut Vec<BodyMoveRecord2d<WorldTransform2F64>>) {
         out.clone_from(&self.moves);
-    }
-    /// Estimate hot storage including both authoritative position tables.
-    pub fn estimated_tier1_bytes(&self) -> usize {
-        self.inner.estimated_tier1_bytes()
-            + core::mem::size_of_val(self.world_positions.as_slice())
-            + core::mem::size_of_val(self.previous.as_slice())
-    }
-    /// Reserve the local world and authoritative position and move buffers.
-    pub fn reserve_rollback_capacity(
-        &mut self,
-        bodies: usize,
-        shapes: usize,
-        pairs: usize,
-        pages: usize,
-    ) -> Result<(), PhysicsError> {
-        self.inner
-            .reserve_rollback_capacity(bodies, shapes, pairs, pages)?;
-        reserve(&mut self.world_positions, bodies)?;
-        reserve(&mut self.previous, bodies)?;
-        reserve(&mut self.moves, bodies)
     }
 }

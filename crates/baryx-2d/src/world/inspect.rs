@@ -87,81 +87,38 @@ const PALETTE: [u32; 16] = [
     0x64b5f6ff, 0xffb74dff, 0x9575cdff, 0x4dd0e1ff, 0xe57373ff, 0xdce775ff, 0x7986cbff, 0xa1887fff,
 ];
 
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Collect live body, shape, joint, contact, island, and broadphase counters without heap allocation.
     pub fn stats(&self) -> WorldStats2d {
-        let mut s = WorldStats2d::default();
-        for (idx, b) in self.bodies.iter().enumerate() {
-            let Some(slot) = self.body_slots.get(idx) else {
+        let mut s = WorldStats2d {
+            body_count: self.body_ids.live_count(),
+            shape_count: self.shape_ids.live_count(),
+            sensor_shape_count: self.sensor_count,
+            joint_count: self.joint_ids.live_count(),
+            disabled_body_count: self.bodies.disabled_count(),
+            static_body_count: self.bodies.static_count(),
+            sleeping_dynamic_body_count: self.bodies.sleeping_count(),
+            sleeping_island_count: self.bodies.sleeping_islands(),
+            awake_island_count: self.bodies.awake_roots(),
+            ..Default::default()
+        };
+        for &i in &self.active {
+            let b = &self.bodies[i];
+            if self
+                .body_slots
+                .get(i)
+                .is_some_and(|slot| slot.body_type() == BodyType::Kinematic)
+            {
+                s.kinematic_body_count += 1;
                 continue;
-            };
-            if !slot.is_alive() {
-                continue;
             }
-            s.body_count += 1;
-            if b.disabled {
-                s.disabled_body_count += 1;
-                continue;
-            }
-            match slot.body_type() {
-                BodyType::Static => s.static_body_count += 1,
-                BodyType::Kinematic => s.kinematic_body_count += 1,
-                BodyType::Dynamic => {
-                    s.dynamic_body_count += 1;
-                    if b.quarantined {
-                        continue;
-                    }
-                    if b.awake {
-                        s.awake_dynamic_body_count += 1;
-                        let root = b.island_root;
-                        if root == u32::MAX || root == idx as u32 {
-                            s.awake_island_count += 1;
-                        } else {
-                            let root_alive_awake = (root as usize) < self.bodies.len()
-                                && self.body_slots.get(root as usize).is_some_and(|rs| {
-                                    rs.is_alive() && rs.body_type() == BodyType::Dynamic
-                                })
-                                && self.bodies[root as usize].awake
-                                && !self.bodies[root as usize].disabled
-                                && !self.bodies[root as usize].quarantined;
-                            if !root_alive_awake {
-                                let seen_earlier = (0..idx).any(|j| {
-                                    self.body_slots.get(j).is_some_and(|js| {
-                                        js.is_alive() && js.body_type() == BodyType::Dynamic
-                                    }) && self.bodies[j].awake
-                                        && !self.bodies[j].disabled
-                                        && !self.bodies[j].quarantined
-                                        && self.bodies[j].island_root == root
-                                });
-                                if !seen_earlier {
-                                    s.awake_island_count += 1;
-                                }
-                            }
-                        }
-                    } else {
-                        s.sleeping_dynamic_body_count += 1;
-                        let root = b.island_root;
-                        if root == u32::MAX || root == idx as u32 {
-                            s.sleeping_island_count += 1;
-                        }
-                    }
-                }
-            }
+            s.awake_dynamic_body_count += 1;
+            s.awake_island_count += usize::from(b.island_root == u32::MAX);
         }
-        for sh in &self.shapes {
-            if sh.alive {
-                s.shape_count += 1;
-                if sh.is_sensor {
-                    s.sensor_shape_count += 1;
-                }
-            }
-        }
-        for j in &self.joints {
-            if j.alive {
-                s.joint_count += 1;
-            }
-        }
-        for c in self.contacts.iter().chain(&self.sleeping_contacts) {
+        s.dynamic_body_count =
+            s.body_count - s.disabled_body_count - s.static_body_count - s.kinematic_body_count;
+        (s.contact_pair_count, s.contact_point_count) = self.sleeping_totals;
+        for c in &self.contacts {
             if !c.retired {
                 s.contact_pair_count += 1;
                 s.contact_point_count += c.manifold.points().len();
@@ -172,17 +129,6 @@ impl World2d {
             + self.sleeping_bvh.committed().nodes().len()
             + self.awake_bvh.committed().nodes().len();
         s
-    }
-
-    /// Visit live handles and poses, including disabled and sleeping bodies.
-    pub fn visit_bodies(&self, mut f: impl FnMut(BodyId, Transform2)) {
-        for (i, b) in self.bodies.iter().enumerate() {
-            if self.body_slots.get(i).is_some_and(|s| s.is_alive())
-                && let Some(g) = self.body_ids.generation_of(i as u32)
-            {
-                f(BodyId::from_raw(i as u32, g), b.transform);
-            }
-        }
     }
     /// Visit each live fixture, owner and physical descriptor.
     pub fn visit_shapes(&self, mut f: impl FnMut(ShapeId, BodyId, &ShapeDesc2d)) {
@@ -199,10 +145,6 @@ impl World2d {
     }
     /// Visit every joint, including sleeping islands.
     pub fn visit_joints(&self, mut f: impl FnMut(JointId, &JointDesc2d)) {
-        self.visit_breakable_joints(|id, d| f(id, &d.joint));
-    }
-    /// Visit every live joint with its optional reaction limits, in slot order.
-    pub fn visit_breakable_joints(&self, mut f: impl FnMut(JointId, &BreakableJointDesc2d)) {
         for (i, j) in self.joints.iter().enumerate() {
             if j.alive
                 && let Some(g) = self.joint_ids.generation_of(i as u32)
@@ -226,48 +168,6 @@ impl World2d {
                 f(node);
             }
         }
-    }
-    /// Emit selected layers without mutating simulation or query state.
-    pub fn debug_draw(&self, flags: DebugDrawFlags, sink: &mut dyn DebugDraw2d) {
-        self.debug_draw_in_bounds(None, flags, sink);
-    }
-
-    /// Emit selected layers, optionally culling geometry outside `bounds` (world coordinates).
-    pub fn debug_draw_in_bounds(
-        &self,
-        bounds: Option<Aabb2>,
-        flags: DebugDrawFlags,
-        sink: &mut dyn DebugDraw2d,
-    ) {
-        self.debug_draw_relative_to_in_bounds(Vec2::ZERO, bounds, flags, sink);
-    }
-
-    /// Emit selected debug layers relative to `origin`, subtracting `origin` from world coordinates.
-    pub fn debug_draw_relative_to(
-        &self,
-        origin: Vec2,
-        flags: DebugDrawFlags,
-        sink: &mut dyn DebugDraw2d,
-    ) {
-        self.debug_draw_relative_to_in_bounds(origin, None, flags, sink);
-    }
-
-    /// Emit selected debug layers relative to `origin`, optionally culling geometry outside
-    /// `bounds` (specified in the `origin`-relative frame).
-    pub fn debug_draw_relative_to_in_bounds(
-        &self,
-        origin: Vec2,
-        bounds: Option<Aabb2>,
-        flags: DebugDrawFlags,
-        sink: &mut dyn DebugDraw2d,
-    ) {
-        self.debug_draw_core(
-            bounds,
-            flags,
-            sink,
-            |i| self.bodies[i].transform.p - origin,
-            origin,
-        );
     }
 
     fn body_color(&self, body_idx: usize, mode: DebugColorMode) -> u32 {
@@ -590,6 +490,50 @@ impl World2d {
         }
     }
 }
+impl World2d {
+    /// Emit selected layers without mutating simulation or query state.
+    pub fn debug_draw(&self, flags: DebugDrawFlags, sink: &mut dyn DebugDraw2d) {
+        self.debug_draw_in_bounds(None, flags, sink);
+    }
+
+    /// Emit selected layers, optionally culling geometry outside `bounds` (world coordinates).
+    pub fn debug_draw_in_bounds(
+        &self,
+        bounds: Option<Aabb2>,
+        flags: DebugDrawFlags,
+        sink: &mut dyn DebugDraw2d,
+    ) {
+        self.debug_draw_relative_to_in_bounds(Vec2::ZERO, bounds, flags, sink);
+    }
+
+    /// Emit selected debug layers relative to `origin`, subtracting `origin` from world coordinates.
+    pub fn debug_draw_relative_to(
+        &self,
+        origin: Vec2,
+        flags: DebugDrawFlags,
+        sink: &mut dyn DebugDraw2d,
+    ) {
+        self.debug_draw_relative_to_in_bounds(origin, None, flags, sink);
+    }
+
+    /// Emit selected debug layers relative to `origin`, optionally culling geometry outside
+    /// `bounds` (specified in the `origin`-relative frame).
+    pub fn debug_draw_relative_to_in_bounds(
+        &self,
+        origin: Vec2,
+        bounds: Option<Aabb2>,
+        flags: DebugDrawFlags,
+        sink: &mut dyn DebugDraw2d,
+    ) {
+        self.debug_draw_core(
+            bounds,
+            flags,
+            sink,
+            |i| self.bodies[i].transform.p - origin,
+            origin,
+        );
+    }
+}
 
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
@@ -627,17 +571,11 @@ impl World2dF64 {
         sink: &mut dyn DebugDraw2d,
     ) {
         let bvh_offset = origin.sub_to_f32(self.origin);
-        self.inner.debug_draw_core(
+        self.debug_draw_core(
             bounds,
             flags,
             sink,
-            |i| {
-                self.world_positions
-                    .get(i)
-                    .copied()
-                    .unwrap_or_else(|| self.origin.offset(self.inner.bodies[i].transform.p))
-                    .sub_to_f32(origin)
-            },
+            |i| self.bodies.position(i).sub_to_f32(origin),
             bvh_offset,
         );
     }

@@ -485,7 +485,7 @@ fn sub_ulp_motion_and_absolute_contacts_survive_f64_rebase() {
     world
         .attach_shape(floor, ShapeDesc2d::new(cuboid(Vec2::new(3., 0.25))))
         .unwrap();
-    world.shift_origin(origin).unwrap();
+    world.rebase_local_origin(origin).unwrap();
     world.sync_queries().unwrap();
     let start = origin.offset(Vec2::Y * 0.82);
     let mut player = CharacterVirtual2dF64::new(CharacterSettings2d::default(), start).unwrap();
@@ -499,7 +499,7 @@ fn sub_ulp_motion_and_absolute_contacts_survive_f64_rebase() {
     assert_eq!(player.ground_body(), Some(floor));
     let support = player.ground_position();
     let next = origin.offset(Vec2::new(100., 25.));
-    world.shift_origin(next).unwrap();
+    world.rebase_local_origin(next).unwrap();
 
     assert_eq!(player.ground_position(), support);
     world.sync_queries().unwrap();
@@ -658,7 +658,7 @@ fn participant_character2d_f64_rollback_shift_and_binary_roundtrip() {
     world
         .attach_shape(floor_id, ShapeDesc2d::new(cuboid(Vec2::new(6., 0.25))))
         .unwrap();
-    world.shift_origin(origin).unwrap();
+    world.rebase_local_origin(origin).unwrap();
     world.sync_queries().unwrap();
 
     let start = origin.offset(Vec2::Y * 0.82);
@@ -708,7 +708,7 @@ fn participant_character2d_f64_rollback_shift_and_binary_roundtrip() {
 
     // Hybrid local frame shift keeps absolute DVec2 character coordinates intact.
     let next = origin.offset(Vec2::new(100., 25.));
-    world.shift_origin(next).unwrap();
+    world.rebase_local_origin(next).unwrap();
     assert_eq!(player.position(), saved_pos);
     assert_eq!(player.ground_position(), saved_support);
 

@@ -715,6 +715,10 @@ fn joints_prismatic_motor_pi_crossing_and_limit_release() {
             )
             .unwrap();
         let jdesc = JointDesc2d {
+            break_force: None,
+            break_torque: None,
+            break_impulse: None,
+            limit_spring: None,
             body_a: anchor,
             body_b: slider,
             kind: JointKind2d::Prismatic {
@@ -768,6 +772,10 @@ fn joints_prismatic_motor_pi_crossing_and_limit_release() {
             )
             .unwrap();
         let jdesc = JointDesc2d {
+            break_force: None,
+            break_torque: None,
+            break_impulse: None,
+            limit_spring: None,
             body_a: anchor,
             body_b: rotor,
             kind: JointKind2d::Motor {

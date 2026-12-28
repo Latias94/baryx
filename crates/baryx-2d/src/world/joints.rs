@@ -2,13 +2,9 @@
 
 use super::*;
 
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Creates a 2D constraint joint connecting `desc.body_a` and `desc.body_b`.
-    pub fn create_joint(
-        &mut self,
-        desc: impl Into<crate::JointOptions2d>,
-    ) -> Result<JointId, PhysicsError> {
-        let desc = desc.into();
+    pub fn create_joint(&mut self, desc: JointDesc2d) -> Result<JointId, PhysicsError> {
         desc.validate_limits()?;
         if desc.body_a == desc.body_b
             || !self

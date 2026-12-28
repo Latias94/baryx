@@ -467,7 +467,7 @@ fn build_2d_f64_golden_world(simd_mode: SimdMode) -> World2dF64 {
     for _ in 0..18 {
         w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     }
-    w.shift_origin(DVec2::new(0.375, -0.125)).unwrap();
+    w.rebase_local_origin(DVec2::new(0.375, -0.125)).unwrap();
     for _ in 0..6 {
         w.step_with_scheduler(DT, &InlineScheduler).unwrap();
     }

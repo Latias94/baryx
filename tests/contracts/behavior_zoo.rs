@@ -761,6 +761,10 @@ fn all_2d_shapes_and_all_2d_joint_kinds_behave_stably_under_gravity() {
     )
     .unwrap();
     w.create_joint(JointDesc2d {
+        break_force: None,
+        break_torque: None,
+        break_impulse: None,
+        limit_spring: None,
         body_a: pris_a,
         body_b: pris_b,
         kind: JointKind2d::Prismatic {
@@ -795,6 +799,10 @@ fn all_2d_shapes_and_all_2d_joint_kinds_behave_stably_under_gravity() {
     )
     .unwrap();
     w.create_joint(JointDesc2d {
+        break_force: None,
+        break_torque: None,
+        break_impulse: None,
+        limit_spring: None,
         body_a: mot_a,
         body_b: mot_b,
         kind: JointKind2d::Motor {

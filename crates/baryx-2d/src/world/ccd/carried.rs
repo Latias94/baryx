@@ -1,6 +1,6 @@
 //! Prescribed support motion, follow-up sweeps and end-pose containment.
 use super::*;
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     fn swept_pose(&self, s: &ShapeRecord2d) -> Transform2 {
         let i = s.body_id.index as usize;
         let body = &self.bodies[i];
@@ -372,8 +372,7 @@ impl World2d {
                     clamp_pose(&mut target, elapsed);
                 }
                 self.solver_scratch.awake_states[slot] = target;
-                self.sweep_blocked[j] = true;
-                self.final_solid_time[j] = min_f32(self.final_solid_time[j], elapsed);
+                self.block_sweep(j, elapsed);
             }
             if delta.dot(impact.hit.contact_normal) < 0. {
                 break;

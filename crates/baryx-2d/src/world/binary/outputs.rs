@@ -10,7 +10,7 @@ pub(super) struct Hybrid {
 }
 
 pub(super) fn encode(
-    world: &World2d,
+    world: &World2dCore<impl WorldPos2>,
     out: &mut Vec<u8>,
     #[cfg(feature = "f64-world")] hybrid: Option<&World2dF64>,
 ) -> Result<(), PhysicsError> {
@@ -77,15 +77,16 @@ pub(super) fn encode(
     }
     #[cfg(feature = "f64-world")]
     if let Some(h) = hybrid {
-        write_len(&mut w, h.previous.len())?;
-        for (i, &p) in h.previous.iter().enumerate() {
+        write_len(&mut w, h.bodies.len())?;
+        for i in 0..h.bodies.len() {
+            let p = h.bodies.previous(i);
             // V1 left the history of unmoved static bodies zero-filled. Their
             // position is already stored at full precision in the body section.
             let redundant = world
                 .body_slots
                 .get(i)
                 .is_some_and(|slot| slot.body_type() == BodyType::Static)
-                && h.world_positions.get(i) == Some(&p);
+                && h.bodies.position(i) == p;
             write_dvec2(&mut w, if redundant { DVec2::ZERO } else { p })?;
         }
         write_len(&mut w, h.moves.len())?;
@@ -99,7 +100,7 @@ pub(super) fn encode(
 
 pub(super) fn decode(
     bytes: &[u8],
-    world: &mut World2d,
+    world: &mut World2dCore<impl WorldPos2>,
     _f64_world: bool,
     budget: &BinaryBudget,
 ) -> Result<Hybrid, PhysicsError> {

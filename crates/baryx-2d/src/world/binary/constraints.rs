@@ -403,6 +403,10 @@ fn joint_read(r: &mut BinaryReader<'_>) -> Result<JointRecord2d, PhysicsError> {
         last_h: 0.0,
         alive,
         desc: JointDesc2d {
+            break_force: None,
+            break_torque: None,
+            break_impulse: None,
+            limit_spring: None,
             body_a,
             body_b,
             kind,
@@ -410,8 +414,7 @@ fn joint_read(r: &mut BinaryReader<'_>) -> Result<JointRecord2d, PhysicsError> {
             damping_ratio,
             collide_connected,
             user_data,
-        }
-        .into(),
+        },
         linear_impulse,
         angular_impulse,
         motor_impulse,
@@ -421,7 +424,10 @@ fn joint_read(r: &mut BinaryReader<'_>) -> Result<JointRecord2d, PhysicsError> {
     })
 }
 
-pub(super) fn encode(world: &World2d, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
+pub(super) fn encode(
+    world: &World2dCore<impl WorldPos2>,
+    out: &mut Vec<u8>,
+) -> Result<(), PhysicsError> {
     let mut w = BinaryWriter::new(out);
     write_len(&mut w, world.joints.len())?;
     for j in &world.joints {
@@ -470,7 +476,7 @@ pub(super) fn encode(world: &World2d, out: &mut Vec<u8>) -> Result<(), PhysicsEr
 
 pub(super) fn decode(
     bytes: &[u8],
-    world: &mut World2d,
+    world: &mut World2dCore<impl WorldPos2>,
     budget: &BinaryBudget,
 ) -> Result<(), PhysicsError> {
     let limits = budget.limits();

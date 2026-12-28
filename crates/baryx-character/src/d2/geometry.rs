@@ -5,8 +5,7 @@ use crate::{
 };
 use alloc::vec::Vec;
 use baryx_2d::{
-    BuoyancySurface2d, InternalEdgeRemovingCollector2d, QueryFilter2d, World2d,
-    WorldShapeCastHit2d,
+    BuoyancySurface2d, InternalEdgeRemovingCollector2d, QueryFilter2d, WorldShapeCastHit2d,
     geom::{Capsule2d, Circle2d, Shape2d},
 };
 use baryx_foundation::{
@@ -219,7 +218,7 @@ pub(super) fn merge_proxy_filter_2d(
 }
 
 pub(super) fn conveyor_velocity_2d(
-    world: &World2d,
+    world: &baryx_2d::World2dCore<impl baryx_2d::WorldPos2>,
     contact: CharacterContact<Vec2, impl Copy>,
 ) -> Vec2 {
     if contact.peer.is_some() {
@@ -312,7 +311,10 @@ pub(super) fn profile(shape: Shape2d) -> Result<Profile<Shape2d>> {
     })
 }
 
-pub(super) fn lift<P: Copy>(world: &World2d, hit: WorldShapeCastHit2d<P>) -> Hit<Vec2, P> {
+pub(super) fn lift<P: Copy>(
+    world: &baryx_2d::World2dCore<impl baryx_2d::WorldPos2>,
+    hit: WorldShapeCastHit2d<P>,
+) -> Hit<Vec2, P> {
     let is_sensor = world.shape(hit.shape).is_some_and(|desc| desc.is_sensor);
     Hit {
         fraction: hit.fraction,

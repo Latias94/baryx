@@ -45,7 +45,9 @@ use commands::run_commands_2d;
 
 /// Captures a [`RecordingStepProfile`] from `world.step_profile()`, `world.stats()`,
 /// `world.custom_constraint_count()`, and active/sleeping contact manifolds.
-pub fn capture_step_profile_2d(world: &World2d) -> RecordingStepProfile {
+pub fn capture_step_profile_2d(
+    world: &baryx_2d::World2dCore<impl baryx_2d::WorldPos2>,
+) -> RecordingStepProfile {
     let prof = world.step_profile();
     let stats = world.stats();
     let total_ns = prof.nanos.iter().copied().fold(0u64, u64::saturating_add);
@@ -113,7 +115,7 @@ impl session::RecordableWorld for World2dF64 {
         run_commands_2d_f64
     );
     fn profile(&self) -> RecordingStepProfile {
-        capture_step_profile_2d(self.inner())
+        capture_step_profile_2d(self)
     }
 }
 #[cfg(feature = "f64-world")]

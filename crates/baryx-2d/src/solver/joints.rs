@@ -52,7 +52,7 @@ impl JointStage<'_> {
         graph: &ConstraintGraph,
         pairs: &mut JointPairs,
         scratch: &mut ScratchSolver2d,
-        bodies: &[BodyData2d],
+        bodies: &crate::world::BodyStore<impl crate::WorldPos2>,
         joints: &[JointRecord2d],
     ) -> Result<(), PhysicsError> {
         // The graph guarantees disjoint owners within each color. Run the
@@ -687,7 +687,7 @@ mod tests {
         graph.clear_for_awake_set(22);
         let mut scratch = ScratchSolver2d::default();
         scratch.readonly_states.push(BodyState2d::default());
-        let mut bodies = Vec::new();
+        let mut bodies = crate::world::BodyStore::<Vec2>::default();
         let mut records = Vec::new();
         for i in 0..22 {
             let f = i as f32 + 1.;
@@ -700,7 +700,11 @@ mod tests {
                 ..Default::default()
             };
             body.transform.q = Rot2::from_radians(f * 0.32);
-            bodies.push(body);
+            bodies.assign(
+                bodies.len(),
+                body,
+                baryx_core::solver_sets::BodyType::Dynamic,
+            );
             scratch.body_to_encoded.push(encode_dynamic_state(i));
             scratch.awake_states.push(BodyState2d {
                 lin_vel: Vec2::new(1.5, -0.03 * f),
@@ -716,8 +720,7 @@ mod tests {
                         BodyId::from_raw(i, 1),
                         Vec2::new(0.5, 0.12),
                         Vec2::new(-0.43, 0.21),
-                    )
-                    .into(),
+                    ),
                     linear_impulse: Vec2::new(f * 0.02, -0.3),
                     alive: true,
                     ..Default::default()

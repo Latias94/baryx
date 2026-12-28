@@ -12,6 +12,7 @@ pub(super) struct ShapeProxy {
     layer: Layer,
     handle: DynamicProxyId,
     sensor: bool,
+    sensor_index: usize,
 }
 
 // Fat leaves are conservative candidates only. Wakes must use the current padding.
@@ -23,7 +24,7 @@ pub(super) fn padded_bounds(a: Aabb2, config: &SolverConfig) -> Aabb2 {
     )
 }
 
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     fn manager(&mut self, layer: Layer) -> &mut DynamicBvh4_2d {
         match layer {
             Layer::Static => &mut self.static_bvh,
@@ -95,7 +96,14 @@ impl World2d {
         } else {
             if let Some(p) = old {
                 self.manager(p.layer).remove_leaf(p.handle);
-                self.inactive_sensors -= usize::from(p.sensor && p.layer != Layer::Awake);
+                if p.sensor && p.layer != Layer::Awake {
+                    self.inactive_sensors.swap_remove(p.sensor_index);
+                    if let Some(&other) = self.inactive_sensors.get(p.sensor_index)
+                        && let Some(moved) = &mut self.shape_proxies[other as usize]
+                    {
+                        moved.sensor_index = p.sensor_index;
+                    }
+                }
             }
             self.shape_proxies[i] = None;
             if let Some((layer, leaf, sensor)) = next {
@@ -106,8 +114,11 @@ impl World2d {
                         layer,
                         handle,
                         sensor,
+                        sensor_index: self.inactive_sensors.len(),
                     });
-                    self.inactive_sensors += usize::from(sensor && layer != Layer::Awake);
+                    if sensor && layer != Layer::Awake {
+                        self.inactive_sensors.push(id);
+                    }
                 }
             }
         }
@@ -159,16 +170,17 @@ impl World2d {
         self.awake_bvh_dirty = false;
     }
 
-    // One persistent sorted table covers awake pairs and inactive sensor overlaps.
+    // Invalidate incident edges only. Pair order is determined at publication.
     // Changes invalidate both endpoints before slot reuse. Exact AABB filtering and
     // policy callbacks still run every tick, even inside an unchanged fat proxy.
-    pub(super) fn refresh_pairs(&mut self) {
+    pub(super) fn refresh_pairs(&mut self) -> Result<(), PhysicsError> {
         if self.changed_shapes.is_empty() {
-            return;
+            return Ok(());
         }
         let mask = &self.moved_mask;
-        self.pair_cache
-            .retain(|&(a, b)| !mask[a as usize] && !mask[b as usize]);
+        self.pair_table
+            .prune_separated_for_moved(&self.changed_shapes, |_, _| false);
+        let mut result = Ok(());
         for &id in &self.changed_shapes {
             let Some(p) = self.shape_proxies[id as usize] else {
                 continue;
@@ -190,7 +202,7 @@ impl World2d {
                 if layer == Layer::Static && p.layer == Layer::Static {
                     continue;
                 }
-                if inactive && self.inactive_sensors == 0 {
+                if inactive && self.inactive_sensors.is_empty() {
                     continue;
                 }
                 other_tree.committed().query_aabb_with(
@@ -203,15 +215,22 @@ impl World2d {
                         {
                             return;
                         }
-                        self.pair_cache.push((id.min(other), id.max(other)));
+                        let key = baryx_core::pair_table::PairKey::new(id, other);
+                        let (a, b) = key.shapes();
+                        let a = self.shapes[a as usize].body_id.index;
+                        let b = self.shapes[b as usize].body_id.index;
+                        if a != b && result.is_ok() {
+                            result = self.pair_table.insert_or_touch(key, a, b).map(|_| ());
+                        }
                     },
                 );
             }
         }
-        self.pair_cache.sort_unstable();
+        result?;
         for id in self.changed_shapes.drain(..) {
             self.moved_mask[id as usize] = false;
         }
+        Ok(())
     }
 
     // A pair emits one event. The older fixture owns a sensor/sensor

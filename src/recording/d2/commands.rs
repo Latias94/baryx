@@ -8,7 +8,7 @@ use super::wire::{
     write_joint_desc_2d, write_rot2, write_shape_desc_2d, write_vec2,
 };
 use alloc::vec::Vec;
-use baryx_2d::{BodyDesc2d, BodyId, JointId, JointOptions2d, Rot2, ShapeDesc2d, Vec2};
+use baryx_2d::{BodyDesc2d, BodyId, JointDesc2d, JointId, Rot2, ShapeDesc2d, Vec2};
 use baryx_foundation::binary::{BinaryReader, BinaryWriter};
 use baryx_foundation::error::PhysicsError;
 
@@ -137,7 +137,7 @@ macro_rules! define_commands {
             /// Create a 2D joint (with optional break thresholds and limit springs).
             CreateJoint {
                 /// Joint descriptor, optional break thresholds, and optional limit spring.
-                desc: JointOptions2d,
+                desc: JointDesc2d,
             },
             /// Destroy a live 2D joint.
             DestroyJoint {

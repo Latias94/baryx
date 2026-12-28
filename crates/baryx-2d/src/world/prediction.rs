@@ -33,7 +33,7 @@ pub(super) fn target_for(targets: &[KinematicTarget], index: usize) -> Option<&K
         .ok()?;
     targets.get(i)
 }
-impl World2d {
+impl<Pos: WorldPos2> storage::World2d<Pos> {
     /// Mobility class of a live body.
     pub fn body_type(&self, id: BodyId) -> Option<BodyType> {
         if !self.body_ids.is_valid(id.index, id.generation) {
@@ -47,25 +47,6 @@ impl World2d {
             let b = &self.bodies[id.index as usize];
             !b.disabled && !b.quarantined
         })
-    }
-    /// Sets the linear and angular velocities of a kinematic body so it reaches `target` in `dt`
-    /// seconds (`Box2D v3` `b2Body_SetTargetTransform`), waking touching or jointed bodies when
-    /// the resulting motion exceeds the configured sleep thresholds.
-    ///
-    /// Unlike [`Self::set_kinematic_target`], this drives the body purely through its velocity and
-    /// does not snap its pose at end-of-step; call with the stationary pose to stop smoothly so
-    /// resting dynamic riders can fall asleep.
-    pub fn set_body_target_transform(
-        &mut self,
-        id: BodyId,
-        target: Transform2,
-        dt: f32,
-    ) -> Res<()> {
-        if !target.p.is_finite() || !target.q.is_finite() || !dt.is_finite() {
-            return Err(PhysicsError::NonFinite);
-        }
-        let current = self.body_transform(id).ok_or(PhysicsError::InvalidHandle)?;
-        self.set_body_target_transform_core(id, target.p - current.p, target.q, dt)
     }
 
     fn set_body_target_transform_core(
@@ -144,31 +125,6 @@ impl World2d {
         }
         Ok(())
     }
-
-    /// Prescribe the next kinematic end pose. Fixed rotation keeps the current orientation.
-    /// A successful step consumes the target and stops the body. Teleporting cancels it.
-    pub fn set_kinematic_target(&mut self, id: BodyId, p: Vec2, q: Rot2) -> Res<()> {
-        let current = self.body_transform(id).ok_or(PhysicsError::InvalidHandle)?;
-        if !p.is_finite() {
-            return Err(PhysicsError::NonFinite);
-        }
-        let locks = self
-            .body_locked_axes(id)
-            .ok_or(PhysicsError::InvalidHandle)?;
-        let mut p = p;
-        if locks.contains(LockedAxes2d::LOCK_LIN_X) {
-            p.x = current.p.x;
-        }
-        if locks.contains(LockedAxes2d::LOCK_LIN_Y) {
-            p.y = current.p.y;
-        }
-        self.queue_target(
-            id,
-            Transform2 { p, q },
-            DVec2::ZERO.offset(p),
-            p - current.p,
-        )
-    }
     fn queue_target(
         &mut self,
         id: BodyId,
@@ -212,12 +168,8 @@ impl World2d {
             self.targets.remove(i);
         }
     }
-    fn target(&self, id: BodyId) -> Option<&KinematicTarget> {
+    pub(super) fn target(&self, id: BodyId) -> Option<&KinematicTarget> {
         target_for(&self.targets, id.index as usize).filter(|t| t.id == id)
-    }
-    /// Prescribed end pose of a live kinematic body, if any.
-    pub fn pending_kinematic_target(&self, id: BodyId) -> Option<Transform2> {
-        Some(self.target(id)?.local)
     }
     pub(super) fn drive_targets(&mut self, dt: f32) -> Res<()> {
         // Validate all derived speeds before changing the first body.
@@ -287,12 +239,6 @@ impl World2d {
         Ok(Some(state))
     }
 
-    /// Return the prescribed target exactly, or predict the body origin and rotation
-    /// from the unconstrained substep motion. Sleeping bodies keep their current pose.
-    pub fn predicted_step_pose(&self, id: BodyId, dt: f32) -> Res<Transform2> {
-        self.predict_transform(id, dt, None)
-    }
-
     fn predict_transform(
         &self,
         id: BodyId,
@@ -317,6 +263,62 @@ impl World2d {
         Ok(b.transform)
     }
 }
+impl World2d {
+    /// Sets the linear and angular velocities of a kinematic body so it reaches `target` in `dt`
+    /// seconds (`Box2D v3` `b2Body_SetTargetTransform`), waking touching or jointed bodies when
+    /// the resulting motion exceeds the configured sleep thresholds.
+    ///
+    /// Unlike [`Self::set_kinematic_target`], this drives the body purely through its velocity and
+    /// does not snap its pose at end-of-step; call with the stationary pose to stop smoothly so
+    /// resting dynamic riders can fall asleep.
+    pub fn set_body_target_transform(
+        &mut self,
+        id: BodyId,
+        target: Transform2,
+        dt: f32,
+    ) -> Res<()> {
+        if !target.p.is_finite() || !target.q.is_finite() || !dt.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let current = self.body_transform(id).ok_or(PhysicsError::InvalidHandle)?;
+        self.set_body_target_transform_core(id, target.p - current.p, target.q, dt)
+    }
+
+    /// Prescribe the next kinematic end pose. Fixed rotation keeps the current orientation.
+    /// A successful step consumes the target and stops the body. Teleporting cancels it.
+    pub fn set_kinematic_target(&mut self, id: BodyId, p: Vec2, q: Rot2) -> Res<()> {
+        let current = self.body_transform(id).ok_or(PhysicsError::InvalidHandle)?;
+        if !p.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let locks = self
+            .body_locked_axes(id)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        let mut p = p;
+        if locks.contains(LockedAxes2d::LOCK_LIN_X) {
+            p.x = current.p.x;
+        }
+        if locks.contains(LockedAxes2d::LOCK_LIN_Y) {
+            p.y = current.p.y;
+        }
+        self.queue_target(
+            id,
+            Transform2 { p, q },
+            DVec2::ZERO.offset(p),
+            p - current.p,
+        )
+    }
+    /// Prescribed end pose of a live kinematic body, if any.
+    pub fn pending_kinematic_target(&self, id: BodyId) -> Option<Transform2> {
+        Some(self.target(id)?.local)
+    }
+
+    /// Return the prescribed target exactly, or predict the body origin and rotation
+    /// from the unconstrained substep motion. Sleeping bodies keep their current pose.
+    pub fn predicted_step_pose(&self, id: BodyId, dt: f32) -> Res<Transform2> {
+        self.predict_transform(id, dt, None)
+    }
+}
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
     /// Sets the linear and angular velocities of a kinematic body so it reaches `target`
@@ -333,8 +335,7 @@ impl World2dF64 {
         }
         let current = self.body_transform(id).ok_or(PhysicsError::InvalidHandle)?;
         let delta_origin = target.p.sub_to_f32(current.p);
-        self.inner
-            .set_body_target_transform_core(id, delta_origin, target.q, dt)
+        self.set_body_target_transform_core(id, delta_origin, target.q, dt)
     }
 
     /// Prescribe the next kinematic end pose in authoritative world coordinates.
@@ -353,7 +354,7 @@ impl World2dF64 {
         if locks.contains(LockedAxes2d::LOCK_LIN_Y) {
             p.y = current.p.y;
         }
-        self.inner.queue_target(
+        self.queue_target(
             id,
             Transform2 {
                 p: p.sub_to_f32(self.origin),
@@ -365,7 +366,7 @@ impl World2dF64 {
     }
     /// Prescribed end pose in authoritative world coordinates, if any.
     pub fn pending_kinematic_target(&self, id: BodyId) -> Option<WorldTransform2F64> {
-        let t = self.inner.target(id)?;
+        let t = self.target(id)?;
         Some(WorldTransform2F64 {
             p: t.world,
             q: t.local.q,
@@ -378,9 +379,7 @@ impl World2dF64 {
             .body_transform(id)
             .ok_or(PhysicsError::InvalidHandle)?
             .p;
-        let pose = self
-            .inner
-            .predict_transform(id, dt, Some((&mut p, self.origin)))?;
+        let pose = self.predict_transform(id, dt, Some((&mut p, self.origin)))?;
         Ok(WorldTransform2F64 { p, q: pose.q })
     }
 }

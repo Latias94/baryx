@@ -7,7 +7,7 @@ use crate::{
     state::*,
 };
 use alloc::{vec, vec::Vec};
-use baryx_2d::{BackFaceMode2d, QueryFilter2d, ShapeDesc2d, World2d, geom::Shape2d};
+use baryx_2d::{BackFaceMode2d, QueryFilter2d, ShapeDesc2d, geom::Shape2d};
 
 #[cfg(feature = "f64-world")]
 use baryx_foundation::math::DVec2;
@@ -17,7 +17,11 @@ use baryx_foundation::{
     id::{BodyId, ShapeId},
     math::{Rot2, Transform2, Vec2},
 };
-pub(super) fn validate_proxy_shape(world: &World2d, body: BodyId, desc: &ShapeDesc2d) -> Result {
+pub(super) fn validate_proxy_shape(
+    world: &baryx_2d::World2dCore<impl baryx_2d::WorldPos2>,
+    body: BodyId,
+    desc: &ShapeDesc2d,
+) -> Result {
     desc.shape.validate()?;
     let local = desc.local_transform;
     let q = validate_rotation(local.q)?;
@@ -40,7 +44,7 @@ pub(super) fn validate_proxy_shape(world: &World2d, body: BodyId, desc: &ShapeDe
             && desc.rolling_resistance >= 0.,
     )?;
     let tf = world
-        .body_transform(body)
+        .body_local_transform(body)
         .ok_or(PhysicsError::InvalidHandle)?;
     let bounds = desc.shape.compute_aabb(Transform2 {
         p: tf.p + tf.q.rotate(local.p),

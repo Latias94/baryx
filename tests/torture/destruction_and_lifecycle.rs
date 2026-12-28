@@ -916,7 +916,7 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
         }
         assert_eq!(p64.ground_body(), Some(floor64));
 
-        // Reconcile f64 crate & character, shift local origin, then BARYXWLD fork!
+        // Reconcile, rebase the solver frame, then translate both world and character.
         let ctf = w64.body_transform_f64(crate64).unwrap();
         let (cv, cw) = w64.body_velocity(crate64).unwrap();
         assert_eq!(
@@ -934,12 +934,21 @@ fn rug_pull_2d_and_f64_character_one_way_chain_reconcile_and_fork() {
             Outcome2d::SoftReconciled
         );
         let pre_shift = p64.position();
-        w64.shift_origin(DVec2::new(64.0, -32.0)).unwrap();
+        let crate_position = w64.body_transform(crate64).unwrap().p;
+        let rebase = DVec2::new(64.0, -32.0);
+        w64.rebase_local_origin(rebase).unwrap();
+        assert_eq!(w64.origin(), origin + rebase);
+        assert_eq!(w64.body_transform(crate64).unwrap().p, crate_position);
+        assert_eq!(p64.position(), pre_shift);
+        let shift = DVec2::new(11.5, -3.25);
+        w64.shift_origin(shift).unwrap();
+        p64.shift_origin(shift).unwrap();
         assert_eq!(
-            p64.position(),
-            pre_shift,
-            "hybrid World2dF64 local origin shift keeps absolute DVec2 character position intact"
+            w64.body_transform(crate64).unwrap().p,
+            crate_position - shift
         );
+        assert_eq!(p64.position(), pre_shift - shift);
+        assert_eq!(p64.ground_body(), Some(floor64));
         w64.sync_queries().unwrap();
 
         let mut bin64 = Vec::new();

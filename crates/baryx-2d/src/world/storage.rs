@@ -1,0 +1,549 @@
+//! Slot handles stay stable when bodies migrate between dense solver sets.
+//! The v1 slot fields are reserved, so the runtime directory is separate.
+use super::*;
+use baryx_core::solver_sets::{
+    DenseBodySet, FIRST_SLEEPING_SET, NULL_INDEX, SET_AWAKE, SET_DISABLED, SET_STATIC,
+    SleepingDirectory, SolverSets,
+};
+use baryx_foundation::cow::CowPagePool;
+use core::ops::{Index, IndexMut};
+
+// Internal generic spelling for shared impls. The public World2d alias is always f32.
+pub(super) use super::World2dCore as World2d;
+// The single-precision specialization stores no extra coordinates.
+type Row<P> = (BodyData2d, <P as WorldPos2>::History);
+type Slab<P> = DenseBodySet<Row<P>>;
+#[derive(Debug, Clone, Default)]
+struct ColdSets<P: WorldPos2> {
+    // Fixed sets need no dense solver iteration. Index by handle to detach only
+    // the edited page when e.g. a joint breaks against a static anchor.
+    static_set: PagedCowVec<Row<P>, 32>,
+    disabled_set: PagedCowVec<Row<P>, 32>,
+    statics: usize,
+}
+#[derive(Clone, Copy, Debug)]
+struct Location {
+    set: u32,
+    local: u32,
+}
+impl Default for Location {
+    fn default() -> Self {
+        Self {
+            set: NULL_INDEX,
+            local: NULL_INDEX,
+        }
+    }
+}
+#[derive(Debug, Default)]
+struct Pool<P: WorldPos2> {
+    // Keep one displaced shared root until a reusable snapshot drops its reference.
+    prior_locations: Option<PagedCowVec<Location, 256>>,
+    prior_sleep: Option<SleepingDirectory<Slab<P>>>,
+    fixed_pages: CowPagePool<Row<P>, 32>,
+    pages: CowPagePool<Location, 256>,
+    roots: Vec<SleepingDirectory<Slab<P>>>,
+    slabs: Vec<Arc<Slab<P>>>,
+}
+// A root slot can be destroyed or reused before the next solve. Count its
+// surviving members without changing the last solve's archived root labels.
+#[derive(Debug, Default)]
+struct AwakeRoots {
+    members: Vec<u32>,
+    distinct: usize,
+}
+impl AwakeRoots {
+    fn add(&mut self, root: u32) {
+        if root == NULL_INDEX {
+            return;
+        }
+        let i = root as usize;
+        if self.members.len() <= i {
+            self.members.resize(i + 1, 0);
+        }
+        self.distinct += usize::from(self.members[i] == 0);
+        self.members[i] += 1;
+    }
+    fn remove(&mut self, root: u32) {
+        if root != NULL_INDEX {
+            let n = &mut self.members[root as usize];
+            *n -= 1;
+            self.distinct -= usize::from(*n == 0);
+        }
+    }
+}
+#[derive(Debug, Default)]
+pub(crate) struct BodyStore<P: WorldPos2 = Vec2> {
+    // Each awake row remembers the root it contributed to, even while a manual
+    // sleep edit is rewriting the body's circular links for a new component.
+    sets: SolverSets<Row<P>, u32, Slab<P>>,
+    roots: AwakeRoots,
+    cold: ColdSets<P>,
+    locations: PagedCowVec<Location, 256>,
+    sleeping: usize,
+    islands: usize,
+    disabled: usize,
+    vacant: Row<P>,
+    pool: Pool<P>,
+}
+impl<P: WorldPos2> Clone for BodyStore<P> {
+    fn clone(&self) -> Self {
+        let mut dst = Self::default();
+        dst.restore_from(self);
+        dst
+    }
+    fn clone_from(&mut self, source: &Self) {
+        self.restore_from(source);
+    }
+}
+impl<P: WorldPos2> BodyStore<P> {
+    pub(crate) fn len(&self) -> usize {
+        self.locations.len()
+    }
+    pub(crate) fn get_mut(&mut self, i: usize) -> Option<&mut BodyData2d> {
+        (self.locations.get(i)?.set != NULL_INDEX).then(|| &mut self[i])
+    }
+    pub(crate) fn get(&self, i: usize) -> Option<&BodyData2d> {
+        self.row(i).map(|r| &r.0)
+    }
+    pub(super) fn history(&self, i: usize) -> &[DVec2] {
+        self.row(i).expect("allocated slot").1.as_ref()
+    }
+    pub(super) fn history_mut(&mut self, i: usize) -> &mut [DVec2] {
+        self.row_mut(i).1.as_mut()
+    }
+    pub(super) fn position(&self, i: usize) -> DVec2 {
+        self.history(i)[0]
+    }
+    pub(super) fn previous(&self, i: usize) -> DVec2 {
+        self.history(i)[1]
+    }
+    fn row(&self, i: usize) -> Option<&Row<P>> {
+        let l = *self.locations.get(i)?;
+        let sims = match l.set {
+            SET_AWAKE => &self.sets.awake_set.sims,
+            SET_STATIC => return self.cold.static_set.get(i),
+            SET_DISABLED => return self.cold.disabled_set.get(i),
+            NULL_INDEX => return Some(&self.vacant),
+            s => {
+                &self.sets.sleeping_directory()[(s - FIRST_SLEEPING_SET) as usize]
+                    .as_ref()?
+                    .sims
+            }
+        };
+        sims.get(l.local as usize)
+    }
+    pub(crate) fn iter(
+        &self,
+    ) -> impl ExactSizeIterator<Item = &BodyData2d> + DoubleEndedIterator + Clone {
+        (0..self.len()).map(|i| &self[i])
+    }
+    pub(super) fn awake(&self) -> &[u32] {
+        &self.sets.awake_set.body_indices
+    }
+    pub(super) fn awake_roots(&self) -> usize {
+        self.roots.distinct
+    }
+    pub(super) fn set_awake_root(&mut self, i: usize, root: u32) {
+        let loc = self.locations.get(i).expect("live body");
+        debug_assert_eq!(loc.set, SET_AWAKE);
+        let old = &mut self.sets.awake_set.states[loc.local as usize];
+        if *old != root {
+            self.roots.remove(*old);
+            self.roots.add(root);
+            *old = root;
+        }
+        self.sets.awake_set.sims[loc.local as usize].0.island_root = root;
+    }
+    pub(super) fn sleeping_count(&self) -> usize {
+        self.sleeping
+    }
+    pub(super) fn sleeping_islands(&self) -> usize {
+        self.islands
+    }
+    pub(super) fn static_count(&self) -> usize {
+        self.cold.statics
+    }
+    pub(super) fn disabled_count(&self) -> usize {
+        self.disabled
+    }
+    pub(super) fn same_fixed_sets(&self, other: &Self) -> bool {
+        self.cold
+            .static_set
+            .shares_directory_with(&other.cold.static_set)
+            && self
+                .cold
+                .disabled_set
+                .shares_directory_with(&other.cold.disabled_set)
+    }
+    pub(super) fn same_sleepers(&self, other: &Self) -> bool {
+        Arc::ptr_eq(
+            self.sets.sleeping_directory(),
+            other.sets.sleeping_directory(),
+        )
+    }
+    // A body can wake, move and fall asleep again between two snapshots.
+    // Only replaced slabs can have changed poses at both sleeping endpoints.
+    pub(super) fn changed_sleeping_poses(&self, old: &Self, out: &mut Vec<usize>) {
+        let previous = old.sets.sleeping_directory();
+        for (index, entry) in self.sets.sleeping_directory().iter().enumerate() {
+            let Some(slab) = entry else { continue };
+            if previous
+                .get(index)
+                .and_then(Option::as_ref)
+                .is_some_and(|s| Arc::ptr_eq(s, slab))
+            {
+                continue;
+            }
+            for (&id, (body, _)) in slab.body_indices.iter().zip(&slab.sims) {
+                let i = id as usize;
+                if body.first_shape != u32::MAX
+                    && !old[i].awake
+                    && old[i].transform != body.transform
+                {
+                    out.push(i);
+                }
+            }
+        }
+    }
+    // The reverse index is runtime scratch. Never copy its slot high-water mark
+    // into snapshots. Touch only the old and new active ordinals on restore.
+    pub(super) fn restore_from(&mut self, source: &Self) {
+        source.copy_into(self);
+        for &root in &self.sets.awake_set.states {
+            self.roots.add(root);
+        }
+    }
+    pub(super) fn copy_into(&self, dst: &mut Self) {
+        let src = &self.sets.awake_set;
+        let hot = &mut dst.sets.awake_set;
+        if dst.roots.distinct != 0 {
+            for &root in &hot.states {
+                dst.roots.remove(root);
+            }
+        }
+        hot.sims.clone_from(&src.sims);
+        hot.states.clone_from(&src.states);
+        hot.body_indices.clone_from(&src.body_indices);
+        dst.prepare_transition();
+        dst.locations
+            .restore_from_pooled(&self.locations, &mut dst.pool.pages);
+        dst.cold
+            .static_set
+            .restore_from_pooled(&self.cold.static_set, &mut dst.pool.fixed_pages);
+        dst.cold
+            .disabled_set
+            .restore_from_pooled(&self.cold.disabled_set, &mut dst.pool.fixed_pages);
+        dst.cold.statics = self.cold.statics;
+        dst.sleeping = self.sleeping;
+        dst.islands = self.islands;
+        dst.disabled = self.disabled;
+        self.sets.copy_sleeping_into_pooled(
+            &mut dst.sets,
+            &mut dst.pool.roots,
+            &mut dst.pool.slabs,
+        );
+    }
+    pub(super) fn try_reserve(&mut self, n: usize) -> Result<(), PhysicsError> {
+        let a = &mut self.sets.awake_set;
+        let err = |_| PhysicsError::CapacityExceeded;
+        a.sims.try_reserve(n).map_err(err)?;
+        a.states.try_reserve(n).map_err(err)?;
+        a.body_indices.try_reserve(n).map_err(err)?;
+        self.roots
+            .members
+            .try_reserve(
+                self.len()
+                    .saturating_add(n)
+                    .saturating_sub(self.roots.members.len()),
+            )
+            .map_err(err)?;
+        self.sets
+            .try_reserve_sleeping_vacancies(self.len().saturating_add(n))
+    }
+    fn locate(&mut self, i: usize, set: u32, local: u32) {
+        while self.len() <= i {
+            self.locations.push(Location::default());
+        }
+        *self
+            .locations
+            .get_mut_pooled(i, &mut self.pool.pages)
+            .expect("allocated body slot") = Location { set, local };
+    }
+    fn prepare_transition(&mut self) {
+        if let Some(old) = self.pool.prior_locations.take() {
+            old.recycle_into(&mut self.pool.pages);
+        }
+        if let Some(mut old) = self.pool.prior_sleep.take()
+            && let Some(entries) = Arc::get_mut(&mut old)
+        {
+            entries.clear();
+            self.pool.roots.push(old);
+        }
+    }
+    fn unlink(&mut self, i: usize) {
+        let Some(&l) = self.locations.get(i) else {
+            return;
+        };
+        let moved = match l.set {
+            SET_AWAKE => {
+                self.roots
+                    .remove(self.sets.awake_set.states[l.local as usize]);
+                self.sets.awake_set.swap_remove(l.local)
+            }
+            SET_STATIC => {
+                self.cold.statics -= 1;
+                None
+            }
+            SET_DISABLED => {
+                self.disabled -= usize::from(self[i].disabled);
+                None
+            }
+            NULL_INDEX => return,
+            s => {
+                self.sets.prepare_sleeping_write(&mut self.pool.roots);
+                let slab = self.sets.sleeping_set_mut(s).expect("live sleeping slab");
+                let moved = slab.swap_remove(l.local);
+                if slab.sims.is_empty() {
+                    self.release(s);
+                }
+                self.sleeping -= 1;
+                moved
+            }
+        };
+        if let Some((j, local)) = moved {
+            self.locate(j as usize, l.set, local);
+        }
+    }
+    pub(super) fn remove(&mut self, i: usize) {
+        if P::DOUBLE {
+            // V1 retains previous poses for retired slots until generation reuse.
+            let prev = self.previous(i);
+            self.unlink(i);
+            let local = self.store_fixed(i, SET_DISABLED, Default::default());
+            self.locate(i, SET_DISABLED, local);
+            self.history_mut(i)[1] = prev;
+        } else {
+            self.unlink(i);
+            self.locate(i, NULL_INDEX, NULL_INDEX);
+        }
+    }
+    fn release(&mut self, set: u32) {
+        self.islands -= 1;
+        if let Some(mut slab) = self.sets.take_sleeping_set(set)
+            && Arc::get_mut(&mut slab).is_some()
+        {
+            self.pool.slabs.push(slab);
+        }
+    }
+    fn store_fixed(&mut self, i: usize, set: u32, row: Row<P>) -> u32 {
+        let rows = if set == SET_STATIC {
+            &mut self.cold.static_set
+        } else {
+            &mut self.cold.disabled_set
+        };
+        while rows.len() <= i {
+            rows.push(Default::default());
+        }
+        *rows
+            .get_mut_pooled(i, &mut self.pool.fixed_pages)
+            .expect("allocated slot") = row;
+        i as u32
+    }
+    pub(crate) fn assign(&mut self, i: usize, b: BodyData2d, kind: BodyType) {
+        let history = self.row(i).map_or_else(Default::default, |r| r.1);
+        self.unlink(i);
+        let row = (b, history);
+        let id = i as u32;
+        let (set, local) = if b.disabled || b.quarantined {
+            self.disabled += usize::from(b.disabled);
+            (SET_DISABLED, self.store_fixed(i, SET_DISABLED, row))
+        } else if kind == BodyType::Static {
+            self.cold.statics += 1;
+            (SET_STATIC, self.store_fixed(i, SET_STATIC, row))
+        } else {
+            let root = if kind == BodyType::Dynamic {
+                b.island_root
+            } else {
+                NULL_INDEX
+            };
+            self.roots.add(root);
+            (SET_AWAKE, self.sets.awake_set.push(id, row, root))
+        };
+        self.locate(i, set, local);
+    }
+    // A complete circular component is frozen in one slab, in its existing wake order.
+    pub(super) fn park(&mut self, root: usize) {
+        let shared = Arc::strong_count(self.sets.sleeping_directory()) > 1;
+        if shared {
+            self.prepare_transition();
+            self.pool.prior_locations = Some(self.locations.clone());
+            self.pool.prior_sleep = Some(self.sets.sleeping_directory().clone());
+        }
+        self.sets.prepare_sleeping_write(&mut self.pool.roots);
+        if self.pool.roots.capacity() == 0 {
+            self.pool.roots.reserve(2);
+        }
+        if self.pool.slabs.capacity() <= self.islands {
+            self.pool
+                .slabs
+                .reserve(self.islands + 1 - self.pool.slabs.len());
+        }
+        let mut slab = self.pool.slabs.pop().unwrap_or_default();
+        let data = Arc::make_mut(&mut slab);
+        data.sims.clear();
+        data.body_indices.clear();
+        let mut i = root;
+        loop {
+            let row = *self.row(i).expect("live body");
+            self.unlink(i);
+            data.push(i as u32, row);
+            i = row.0.sleep_next as usize;
+            if i == root {
+                break;
+            }
+        }
+        self.islands += 1;
+        self.sleeping += data.sims.len();
+        let set = self.sets.alloc_sleeping_set(slab);
+        let mut i = root;
+        let mut local = 0;
+        loop {
+            self.locate(i, set, local);
+            i = self[i].sleep_next as usize;
+            if i == root {
+                break;
+            }
+            local += 1;
+        }
+    }
+    pub(super) fn wake(&mut self, i: usize) {
+        let set = self.locations.get(i).expect("live body").set;
+        if set < FIRST_SLEEPING_SET {
+            return;
+        }
+        if self.pool.roots.capacity() == 0 {
+            self.pool.roots.reserve(2);
+        }
+        self.sets.prepare_sleeping_write(&mut self.pool.roots);
+        let mut slab = self
+            .sets
+            .take_sleeping_set(set)
+            .expect("live sleeping slab");
+        self.islands -= 1;
+        self.sleeping -= slab.sims.len();
+        for (&id, &b) in slab.body_indices.iter().zip(&slab.sims) {
+            self.roots.add(b.0.island_root);
+            let local = self.sets.awake_set.push(id, b, b.0.island_root);
+            self.locate(id as usize, SET_AWAKE, local);
+        }
+        if Arc::get_mut(&mut slab).is_some() {
+            self.pool.slabs.push(slab);
+        }
+    }
+}
+impl<P: WorldPos2> Index<usize> for BodyStore<P> {
+    type Output = BodyData2d;
+    fn index(&self, i: usize) -> &Self::Output {
+        self.get(i).expect("body index in bounds")
+    }
+}
+impl<P: WorldPos2> IndexMut<usize> for BodyStore<P> {
+    fn index_mut(&mut self, i: usize) -> &mut Self::Output {
+        &mut self.row_mut(i).0
+    }
+}
+impl<P: WorldPos2> BodyStore<P> {
+    pub(super) fn row_mut(&mut self, i: usize) -> &mut Row<P> {
+        let l = *self.locations.get(i).expect("body index in bounds");
+        let sims = match l.set {
+            SET_AWAKE => &mut self.sets.awake_set.sims,
+            SET_STATIC => {
+                return self
+                    .cold
+                    .static_set
+                    .get_mut_pooled(i, &mut self.pool.fixed_pages)
+                    .expect("static body");
+            }
+            SET_DISABLED => {
+                return self
+                    .cold
+                    .disabled_set
+                    .get_mut_pooled(i, &mut self.pool.fixed_pages)
+                    .expect("disabled body");
+            }
+            s => {
+                &mut self
+                    .sets
+                    .sleeping_set_mut(s)
+                    .expect("live sleeping slab")
+                    .sims
+            }
+        };
+        &mut sims[l.local as usize]
+    }
+}
+// Snapshot roots for sorted contact streams and slot-ordered constraint records.
+// A displaced allocation can be reused as soon as the last branch releases it.
+#[derive(Debug)]
+pub(super) struct SharedRows<T> {
+    rows: Arc<Vec<T>>,
+    spare: Option<Arc<Vec<T>>>,
+}
+impl<T> Default for SharedRows<T> {
+    fn default() -> Self {
+        Self {
+            rows: Arc::default(),
+            spare: None,
+        }
+    }
+}
+impl<T> Clone for SharedRows<T> {
+    fn clone(&self) -> Self {
+        Self {
+            rows: self.rows.clone(),
+            spare: None,
+        }
+    }
+    fn clone_from(&mut self, src: &Self) {
+        if !Arc::ptr_eq(&self.rows, &src.rows) {
+            let old = core::mem::replace(&mut self.rows, src.rows.clone());
+            if Arc::strong_count(&old) == 1 {
+                self.spare = Some(old);
+            }
+        }
+    }
+}
+impl<T> core::ops::Deref for SharedRows<T> {
+    type Target = Vec<T>;
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+impl<T: Clone> core::ops::DerefMut for SharedRows<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        if Arc::get_mut(&mut self.rows).is_none() {
+            let mut next = self.spare.take().unwrap_or_default();
+            Arc::make_mut(&mut next).clone_from(self.rows.as_ref());
+            self.spare = Some(core::mem::replace(&mut self.rows, next));
+        }
+        Arc::get_mut(&mut self.rows).expect("detached rows")
+    }
+}
+impl<'a, T> IntoIterator for &'a SharedRows<T> {
+    type Item = &'a T;
+    type IntoIter = core::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+impl<'a, T: Clone> IntoIterator for &'a mut SharedRows<T> {
+    type Item = &'a mut T;
+    type IntoIter = core::slice::IterMut<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        if self.is_empty() {
+            [].iter_mut()
+        } else {
+            self.iter_mut()
+        }
+    }
+}
