@@ -379,16 +379,16 @@ fn proxy_bounds<P: WorldPos3>(sim: &BodySim3d<P>, d: &ShapeDesc3d, distance: f32
         });
         return P::from_dvec3(p).conservative_world_aabb(Aabb3::new(a.min - pad, a.max + pad));
     }
-    let a = d.shape.compute_aabb(pose(sim, sim.position, d));
+    let a = d.shape.compute_aabb(pose(sim, sim.position.to_dvec3(), d));
     sim.position
         .conservative_world_aabb(Aabb3::new(a.min - pad, a.max + pad))
 }
 // Keep geometry near a fixture, independently of the body's pivot and COM.
-fn fixture_origin<P: WorldPos3>(b: &BodySim3d<P>, d: &ShapeDesc3d) -> P {
-    if P::DOUBLE {
-        P::from_dvec3(query::instance(b, d))
+fn fixture_origin<P: WorldPos3>(b: &BodySim3d<P>, d: &ShapeDesc3d) -> DVec3 {
+    if P::DOUBLE || d.local_transform.p != Vec3::ZERO {
+        query::instance(b, d)
     } else {
-        b.position
+        b.position.to_dvec3()
     }
 }
 fn contact_origin<P: WorldPos3>(
@@ -396,19 +396,21 @@ fn contact_origin<P: WorldPos3>(
     da: &ShapeDesc3d,
     b: &BodySim3d<P>,
     db: &ShapeDesc3d,
-) -> P {
-    if P::DOUBLE && matches!(da.shape.baked(), Shape3d::HalfSpace(_)) {
+) -> DVec3 {
+    if (P::DOUBLE || da.local_transform.p != Vec3::ZERO || db.local_transform.p != Vec3::ZERO)
+        && matches!(da.shape.baked(), Shape3d::HalfSpace(_))
+    {
         fixture_origin(b, db)
     } else {
         fixture_origin(a, da)
     }
 }
-fn pose<P: WorldPos3>(s: &BodySim3d<P>, o: P, d: &ShapeDesc3d) -> Transform3 {
-    if P::DOUBLE {
-        return query::relative_instance(s, d, o.to_dvec3());
+fn pose<P: WorldPos3>(s: &BodySim3d<P>, o: DVec3, d: &ShapeDesc3d) -> Transform3 {
+    if P::DOUBLE || d.local_transform.p != Vec3::ZERO {
+        return query::relative_instance(s, d, o);
     }
     Transform3 {
-        p: s.position.sub_to_f32(o) + s.rotation.rotate(d.local_transform.p),
+        p: s.position.to_dvec3().sub_to_f32(o),
         q: s.rotation * d.local_transform.q,
     }
 }

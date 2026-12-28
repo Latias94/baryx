@@ -785,7 +785,6 @@ impl<P: WorldPos3> World3dCore<P> {
                                     ) {
                                         Ok(mut edit) => {
                                             edit.positions[0] = anchor
-                                                .to_dvec3()
                                                 .offset(hit.witness_target + d * hit.fraction);
                                             edit
                                         }

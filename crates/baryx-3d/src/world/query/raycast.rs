@@ -639,7 +639,7 @@ pub(super) fn relative_shape<'a, P: WorldPos3>(
 ) -> (&'a Shape3d, Transform3) {
     match plane {
         Some(h) => (h, Transform3::IDENTITY),
-        None => (&desc.shape, pose(body, origin, desc)),
+        None => (&desc.shape, pose(body, origin.to_dvec3(), desc)),
     }
 }
 // Solve both hemispheres and the finite cylindrical band in the instance

@@ -153,7 +153,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if flags.bodies || flags.sensors || flags.aabbs {
             self.visit_shapes(|_, id, d| {
                 let Ok(slot) = self.s.slot(id) else { return };
-                let tf = pose(self.s.sim(slot), origin, d);
+                let tf = pose(self.s.sim(slot), origin.to_dvec3(), d);
                 if let Shape3d::HalfSpace(h) = d.shape.baked() {
                     if let Some(box_b) = clip {
                         let n = tf.q.rotate(h.normal);

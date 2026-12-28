@@ -1496,7 +1496,7 @@ mod coupling_oracles {
             w.s.trees
                 .ccd_link_sweeps(Aabb3::new(-Vec3::ONE, Vec3::ONE), |_, _, _, path| {
                     seen += 1;
-                    assert_eq!(path.at(0.)?.0, start.to_dvec3());
+                    assert_eq!(path.origin().offset(path.at(0.)?.p), start.to_dvec3());
                     Ok(())
                 })
                 .unwrap();
@@ -1779,9 +1779,10 @@ mod coupling_oracles {
             let mut seen = 0;
             w.s.trees
                 .ccd_link_sweeps(area, |link, _, _, path| {
-                    let frame = |(p, q): (DVec3, Quat)| Transform3 {
-                        p: p.sub_to_f32(origin.to_dvec3()),
-                        q,
+                    let frame = |local: Transform3| Transform3 {
+                        p: compensated_offset_3d(path.origin(), local.p, origin.to_dvec3())
+                            .sub_to_f32(DVec3::ZERO),
+                        q: local.q,
                     };
                     let a = frame(path.at(0.)?);
                     let b = frame(path.at(1.)?);

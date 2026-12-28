@@ -266,7 +266,7 @@ impl NarrowBlock {
                         let surface = query::relative_instance(ground, plane, origin);
                         for p in &mut m.points[..m.point_count as usize] {
                             p.local_anchor_b = surface.q.inv_rotate(p.local_anchor_b - surface.p);
-                            p.point += origin.sub_to_f32(anchor.to_dvec3());
+                            p.point += origin.sub_to_f32(anchor);
                         }
                         self.manifolds.push(if flip { m.flip() } else { m });
                     }
@@ -431,10 +431,8 @@ impl NarrowBlock {
                                 dir: y - x,
                                 max_t: 1.,
                             };
-                            let area = Aabb3::from_f64_offset(
-                                Aabb3::new(x.min(y), x.max(y)),
-                                anchor.to_dvec3(),
-                            );
+                            let area =
+                                Aabb3::from_f64_offset(Aabb3::new(x.min(y), x.max(y)), anchor);
                             let mut test_wall = |j: u32| {
                                 let sh = s.by_index(j);
                                 let d = sh.data();

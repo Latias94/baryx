@@ -669,22 +669,13 @@ impl Probe {
                 load,
                 context.has_gravity_override,
             )?;
-            c.ground_arm = support.arm;
-            c.dynamic = support.dynamic;
-            c.ground = support.mobility;
-            c.prescribed = support.prescribed;
-            if c.dynamic > 0. && context.rubble_mass_ratio_threshold > 0.0 {
-                let chassis_inv = normal.dot(context.chassis_mobility.translate(normal));
-                let ground_inv = normal.dot(c.ground.translate(normal));
-                if chassis_inv > 0.0 && ground_inv > 0.0 {
-                    let mass_ratio = ground_inv / chassis_inv;
-                    if mass_ratio > context.rubble_mass_ratio_threshold {
-                        let scale =
-                            clamp_f32(context.rubble_mass_ratio_threshold / mass_ratio, 0.0, 1.0);
-                        ext.rubble_attenuation = flush_subnormal_f32(1.0 - scale);
-                    }
-                }
-            }
+            support.apply_to_corner(
+                &mut c,
+                &mut ext,
+                context.chassis_mobility,
+                normal,
+                context.rubble_mass_ratio_threshold,
+            );
         }
         let patch_velocity = Vec2::new(v.dot(forward), v.dot(right));
         if old.shape_id == wheel.shape_id
@@ -720,11 +711,42 @@ pub(crate) fn suspension_response<P: WorldPos3>(
 pub(crate) struct RigidSupport {
     pub arm: Vec3,
     pub dynamic: f32,
+    pub can_be_passive: bool,
     pub mobility: Mobility,
     pub prescribed: Vec3,
 }
 
 impl RigidSupport {
+    pub fn rubble_attenuation(&self, chassis: Mobility, normal: Vec3, threshold: f32) -> f32 {
+        if threshold <= 0. {
+            return 0.;
+        }
+        let chassis_inv = normal.dot(chassis.translate(normal));
+        let ground_inv = normal.dot(self.mobility.translate(normal));
+        if chassis_inv > 0. && ground_inv > 0. {
+            let ratio = ground_inv / chassis_inv;
+            if ratio > threshold {
+                return flush_subnormal_f32(1. - clamp_f32(threshold / ratio, 0., 1.));
+            }
+        }
+        0.
+    }
+
+    pub fn apply_to_corner(
+        &self,
+        c: &mut Corner,
+        ext: &mut CornerExt,
+        chassis: Mobility,
+        normal: Vec3,
+        threshold: f32,
+    ) {
+        c.ground_arm = self.arm;
+        c.dynamic = self.dynamic;
+        c.ground = self.mobility;
+        c.prescribed = self.prescribed;
+        ext.rubble_attenuation = self.rubble_attenuation(chassis, normal, threshold);
+    }
+
     pub fn sample<P: WorldPos3>(
         world: &World3dCore<P>,
         body: BodyId,
@@ -740,16 +762,19 @@ impl RigidSupport {
         let kind = world
             .body_type(body)
             .ok_or(baryx_3d::PhysicsError::InvalidHandle)?;
-        let unloaded_sleeping = world.is_body_awake(body) == Some(false)
+        let can_be_passive = kind == BodyType::Dynamic
             && load <= 0.
             && relative_velocity.dot(wheel.contact_normal) >= 0.
             && world.gravity() == Vec3::ZERO
             && !has_gravity_override;
+        let unloaded_sleeping = can_be_passive && world.is_body_awake(body) == Some(false);
         let coupled = kind == BodyType::Dynamic && !unloaded_sleeping;
         Ok(Self {
             arm,
             dynamic: if coupled { 1. } else { 0. },
-            mobility: if coupled {
+            can_be_passive,
+            // Retain the response even when another constraint must wake this body.
+            mobility: if kind == BodyType::Dynamic {
                 mobility
             } else {
                 Mobility::default()

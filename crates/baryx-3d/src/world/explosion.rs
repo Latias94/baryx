@@ -588,7 +588,7 @@ impl<P: WorldPos3> World3dCore<P> {
             };
             let d = sh.data();
             let b = self.s.sim(slot);
-            let rel_tf = pose(b, desc.position, d);
+            let rel_tf = pose(b, desc.position.to_dvec3(), d);
             let Some(ExplosionSample3d {
                 offset: apply_pt,
                 impulse: j,

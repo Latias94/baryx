@@ -235,9 +235,12 @@ impl LinkPath<'_> {
     pub(super) fn len(&self) -> usize {
         self.motion.steps().max(1) * self.parts
     }
-    pub(super) fn at(&self, time: f32) -> Res<(DVec3, Quat)> {
-        let frame = self.motion.pivot(self.tree, self.link, time)?;
-        Ok((self.motion.origin.offset(frame.p), frame.q))
+    pub(super) fn origin(&self) -> DVec3 {
+        self.motion.origin
+    }
+    // Keep the pivot local until the sweep's query origin is known.
+    pub(super) fn at(&self, time: f32) -> Res<Transform3> {
+        self.motion.pivot(self.tree, self.link, time)
     }
 }
 

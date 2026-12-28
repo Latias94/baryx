@@ -331,6 +331,67 @@ fn c1_p1_7_mixed_support_wake() {
     near(vel(&w, ids[0]).x, 2., 1e-5);
     near(vel(&w, ids[2]).x, -2., 1e-5);
 }
+#[test]
+fn passive_supports_join_in_solver_order_only_while_awake() {
+    #[derive(Clone)]
+    struct Decks {
+        chassis: BodyId,
+        passive: BodyId,
+        active: BodyId,
+        live: Vec<BodyId>,
+    }
+    impl UserConstraint for Decks {
+        fn bodies(&self) -> &[BodyId] {
+            std::slice::from_ref(&self.chassis)
+        }
+        fn prepare_step(&mut self, ctx: &mut ConstraintStageContext<'_>) {
+            self.live.clear();
+            self.live.extend_from_slice(ctx.live_supports());
+        }
+        fn solve_rows(&mut self, _: &mut ConstraintStageContext<'_>) {}
+    }
+    impl UserConstraint3d for Decks {
+        fn dynamic_support_bodies(&self, out: &mut Vec<BodyId>) {
+            out.push(self.active);
+        }
+        fn passive_dynamic_support_bodies(&self, out: &mut Vec<BodyId>) {
+            out.extend([self.active, self.passive, self.chassis, self.passive]);
+        }
+        fn jacobian(&self, _: usize, _: BodyId) -> (Vec3, Vec3) {
+            (O, O)
+        }
+        fn encode_deterministic(&self, h: &mut CanonicalHasher) -> Result<(), PhysicsError> {
+            h.push_u64(self.passive.raw());
+            h.push_u64(self.active.raw());
+            Ok(())
+        }
+    }
+    let mut w = world();
+    let [chassis, passive, active] = [O, X, X * 2.].map(|p| mass(&mut w, p, 1.));
+    w.set_body_sleeping(passive, true).unwrap();
+    w.set_body_sleeping(active, true).unwrap();
+    let id = w
+        .register_user_constraint(Decks {
+            chassis,
+            passive,
+            active,
+            live: Vec::new(),
+        })
+        .unwrap();
+    w.step(DT).unwrap();
+    assert_eq!(w.is_body_awake(passive), Some(false));
+    assert_eq!(w.user_constraint::<Decks>(id).unwrap().live, [active]);
+    w.wake_body(passive).unwrap();
+    w.step(DT).unwrap();
+    assert_eq!(
+        w.user_constraint::<Decks>(id).unwrap().live,
+        [passive, active]
+    );
+    w.destroy_body(passive).unwrap();
+    w.step(DT).unwrap();
+    assert_eq!(w.user_constraint::<Decks>(id).unwrap().live, [active]);
+}
+
 fn line() -> Arc<PathConstraintPathHermite3d> {
     Arc::new(
         PathConstraintPathHermite3d::try_new(
@@ -1078,4 +1139,103 @@ fn cancelling_fixture_contact_preserves_gap_and_translation_in_both_orders() {
             assert!((a.3 - b.3).abs() <= 1.5e-8);
         }
     }
+}
+
+#[cfg(all(feature = "articulation", feature = "f64-world"))]
+#[test]
+fn head_on_link_sweeps_preserve_sub_ulp_pivots() {
+    let run = |x, child| {
+        let mut w = World3dF64::try_with_config(O, config()).unwrap();
+        let offset = Transform3 {
+            p: X,
+            q: Quat::IDENTITY,
+        };
+        let mut tree = ArticulationTree::new(
+            Base::Fixed,
+            if child { Transform3::IDENTITY } else { offset },
+        )
+        .unwrap();
+        if child {
+            tree.add_link(
+                0,
+                offset,
+                LinkBody::from_diagonal(1., O, Vec3::ONE),
+                ArticulationJoint::Fixed,
+                JointState::default(),
+            )
+            .unwrap();
+        }
+        let tree = w
+            .create_articulation_at(tree, DVec3::new(x, 0., 0.))
+            .unwrap();
+        let link = w.articulation_link(tree, usize::from(child)).unwrap();
+        let mut shape = sphere(0.25);
+        shape.enable_hit_events = true;
+        w.attach_articulation_shape(link, shape.clone()).unwrap();
+        let mut desc = BodyDesc3d::dynamic_at(DVec3::new(x, -2., 0.));
+        desc.is_bullet = true;
+        desc.linear_velocity = Y * 64.;
+        let bullet = w.create_body(desc).unwrap();
+        shape.local_transform.p = X;
+        let source = w.attach_shape(bullet, shape).unwrap();
+        w.step(1. / 16.).unwrap();
+        let y = w.body_transform(bullet).unwrap().p.y;
+        let velocity = w.body_velocity(bullet).unwrap();
+        let hits = w
+            .events()
+            .contacts
+            .iter()
+            .filter_map(|event| match event.kind {
+                ContactEventKind::Hit { normal_impulse, .. } => {
+                    assert!([event.shape_a, event.shape_b].contains(&source));
+                    Some(normal_impulse)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(matches!(hits.as_slice(), [j] if *j > 0.), "{hits:?}");
+        assert!(y <= -0.5 && velocity.0.y <= 0., "{y} {velocity:?}");
+        (y.to_bits(), velocity, hits[0].to_bits())
+    };
+    for child in [false, true] {
+        assert_eq!(run(0., child), run((1_u64 << 54) as f64, child));
+    }
+}
+
+#[test]
+fn shared_fixture_translation_preserves_box_penetration_in_either_order() {
+    let run = |reverse: bool| {
+        let mut w = world();
+        let mut spawn = |right| {
+            let mut shape = cuboid(Vec3::splat(0.5));
+            shape.local_transform.p = X * 1_048_576.;
+            add(
+                &mut w,
+                BodyDesc3d::dynamic_at(if right { X * 0.9375 } else { O }),
+                shape,
+            )
+            .0
+        };
+        let mut bodies = [spawn(reverse), spawn(!reverse)];
+        if reverse {
+            bodies.reverse();
+        }
+        // Inspect the initial manifold before integration moves the boxes apart.
+        struct Gaps(std::cell::Cell<[f32; 4]>);
+        impl PhysicsHooks3d for Gaps {
+            fn modify_solver_contacts(&self, contact: &mut SolverContact3d) {
+                self.0.set(contact.separations);
+            }
+        }
+        let gaps = Gaps(Default::default());
+        w.step_with_hooks(DT, &gaps).unwrap();
+        assert_eq!(gaps.0.get(), [-0.0625; 4]);
+        let result = bodies.map(|id| (w.body_transform(id).unwrap(), w.body_velocity(id).unwrap()));
+        assert!(
+            result[0].0.p.x < 0. && result[1].0.p.x > 0.9375,
+            "{result:?}"
+        );
+        result
+    };
+    assert_eq!(run(false), run(true));
 }

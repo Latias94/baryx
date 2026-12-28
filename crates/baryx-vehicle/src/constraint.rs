@@ -3,7 +3,7 @@ use crate::{
     Result, VehicleDesc3d,
     desc::MAX_WHEELS,
     drivetrain::Drivetrain,
-    mobility::{LinkPair, Motion},
+    mobility::{LinkPair, Mobility, Motion},
     patch::{Patch, budget, project_tire},
     state::{Controls, CornerExt, Frame, FrameCodec},
 };
@@ -94,6 +94,7 @@ impl Binding {
                 patches: [Patch::default(); MAX_WHEELS],
                 velocity: [0.; MAX_VEHICLE_ROWS],
                 support: [0; MAX_WHEELS],
+                coupled: [false; MAX_WHEELS],
                 active: false,
             }),
         }
@@ -104,6 +105,7 @@ struct Work {
     patches: [Patch; MAX_WHEELS],
     velocity: [f32; MAX_VEHICLE_ROWS],
     support: [usize; MAX_WHEELS],
+    coupled: [bool; MAX_WHEELS],
     active: bool,
 }
 pub(crate) struct VehicleConstraint<P> {
@@ -152,6 +154,20 @@ impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
         {
             if c.dynamic > 0.
                 && let Some(id) = w.contact_body
+                && !out.contains(&id)
+            {
+                out.push(id);
+            }
+        }
+    }
+    fn passive_dynamic_support_bodies(&self, out: &mut Vec<BodyId>) {
+        let f = &self.frame;
+        for i in 0..self.binding.desc.wheels.len() {
+            let c = f.corners[i];
+            if c.dynamic == 0.
+                && f.links[i].is_none()
+                && c.ground != Mobility::default()
+                && let Some(id) = f.wheels[i].contact_body
                 && !out.contains(&id)
             {
                 out.push(id);
@@ -210,7 +226,7 @@ impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
         let i = row / STRIDE;
         let c = f.corners[i];
         let w = f.wheels[i];
-        if !w.grounded || (!chassis && (f.links[i].is_some() || w.contact_body != Some(body))) {
+        if !w.grounded || (!chassis && (!self.work.coupled[i] || w.contact_body != Some(body))) {
             return zero;
         }
         let n = self.wheel_row_axis(row);
@@ -255,9 +271,31 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
             self.binding.tracks,
             self.binding.desc.wheels.len(),
         );
+        let live = ctx.live_supports();
         for i in 0..self.binding.desc.wheels.len() {
+            // The host has closed all wakes for the tick. Passive contacts use the
+            // same response as active ones only when their deck is now live.
+            let coupled = self.frame.links[i].is_none()
+                && self.frame.wheels[i]
+                    .contact_body
+                    .is_some_and(|id| live.contains(&id));
+            self.work.coupled[i] = coupled;
+            if self.frame.corners[i].dynamic > 0. && !coupled {
+                let axis = self.work.drive.wheel(i);
+                self.frame.detach(
+                    i,
+                    self.binding.desc.wheels[i].suspension.max_length,
+                    axis.limit,
+                    axis.impulse,
+                );
+            }
             let f = &self.frame;
             let c = f.corners[i];
+            let ground = if coupled {
+                c.ground
+            } else {
+                Mobility::default()
+            };
             let w = f.wheels[i];
             let r = if self.binding.tracks {
                 1.
@@ -272,7 +310,7 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
                 self.work.drive.wheel(i).inertia,
                 |axis| {
                     let support = link.map_or_else(
-                        || c.ground.response(c.ground_arm, axis),
+                        || ground.response(c.ground_arm, axis),
                         |link| link.response(c.ground_arm, axis).at(c.ground_arm),
                     );
                     f.setup.chassis.response(c.arm, axis) + support
@@ -298,7 +336,7 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
             let w = self.frame.wheels[i];
             let c = self.frame.corners[i];
             let row = &mut rows[i * STRIDE..][..STRIDE];
-            if !w.grounded || (step == 0 && (c.warm == 0. || c.dynamic > 0.)) {
+            if !w.grounded || (step == 0 && (c.warm == 0. || self.work.coupled[i])) {
                 row.fill(Default::default());
             }
             // Never replay impact, motor or brake impulses. Only the persistent
@@ -488,22 +526,6 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
         let n = desc.wheels.len();
         let tracks = self.binding.tracks;
         let work = &mut *self.work;
-        let live = ctx.live_supports();
-        for i in 0..n {
-            if self.frame.corners[i].dynamic > 0.
-                && self.frame.wheels[i]
-                    .contact_body
-                    .is_none_or(|id| !live.contains(&id))
-            {
-                let axis = work.drive.wheel(i);
-                self.frame.detach(
-                    i,
-                    desc.wheels[i].suspension.max_length,
-                    axis.limit,
-                    axis.impulse,
-                );
-            }
-        }
         let f = &self.frame;
         let setup = f.setup;
         let mass = setup.chassis;
@@ -554,7 +576,11 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                     continue;
                 }
                 let c = f.corners[i];
-                let atten = f.ext_corners[i].rubble_attenuation;
+                let atten = if work.coupled[i] {
+                    f.ext_corners[i].rubble_attenuation
+                } else {
+                    0.
+                };
                 let normal = wheel.contact_normal;
                 let ground = supports[work.support[i]];
                 let speed = work.velocity[i * STRIDE]
@@ -601,7 +627,9 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                         max_normal,
                     );
                 chassis.add(mass, c.arm, j);
-                f.scatter_support(&mut supports, &self.pairs, work.support[i], c, -j);
+                if work.coupled[i] || f.links[i].is_some() {
+                    f.scatter_support(&mut supports, &self.pairs, work.support[i], c, -j);
+                }
                 pivot += c.arm * p.normal();
                 load += p.normal();
             }
@@ -702,7 +730,9 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                 )?;
                 let j = c.forward * change.x + c.right * change.y;
                 chassis.add(mass, c.arm, j);
-                f.scatter_support(&mut supports, &self.pairs, work.support[i], c, -j);
+                if work.coupled[i] || f.links[i].is_some() {
+                    f.scatter_support(&mut supports, &self.pairs, work.support[i], c, -j);
+                }
                 if tracks {
                     work.drive
                         .sync(n / 2, [setup.shaft_left, setup.shaft_right]);

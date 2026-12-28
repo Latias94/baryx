@@ -272,7 +272,11 @@ impl<P: WorldPos3> QueryContext3d<'_, P> {
                 Shape3d::HalfSpace(_) => planes::intersects(b, d, a, 0.),
                 _ => b
                     .position
-                    .conservative_world_aabb(d.shape.compute_aabb(pose(b, b.position, d)))
+                    .conservative_world_aabb(d.shape.compute_aabb(pose(
+                        b,
+                        b.position.to_dvec3(),
+                        d,
+                    )))
                     .intersects(a),
             };
             if overlaps {

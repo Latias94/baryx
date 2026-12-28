@@ -66,28 +66,25 @@ impl<'a> Instance<'a> {
         sh: &'a ShapeSlot3d,
         slot: BodySlot,
         state: BodyState3d,
-        origin: P,
+        origin: DVec3,
     ) -> Self {
+        let d = sh.data();
+        let wide = P::DOUBLE || d.local_transform.p != Vec3::ZERO;
         let mut sim = *s.sim(slot);
         let base_rot = sim.rotation;
-        let center = if P::DOUBLE {
-            compensated_offset_3d(
-                sim.position.to_dvec3(),
-                base_rot.rotate(sim.center),
-                origin.to_dvec3(),
-            )
-            .sub_to_f32(DVec3::ZERO)
+        let center = if wide {
+            compensated_offset_3d(sim.position.to_dvec3(), base_rot.rotate(sim.center), origin)
+                .sub_to_f32(DVec3::ZERO)
         } else {
-            sim.com().sub_to_f32(origin)
+            sim.com().to_dvec3().sub_to_f32(origin)
         } + state.delta_pos;
         sim.rotation = state.delta_rot * sim.rotation;
-        let d = sh.data();
         let pose = Transform3 {
-            p: if P::DOUBLE {
+            p: if wide {
                 // Rotations advance about the COM. Cancel the body and fixture
                 // translations in wide precision before adding the step delta.
                 let shift = base_rot.rotate(sim.center) - sim.rotation.rotate(sim.center);
-                query::instance_offset(&sim, d, origin.to_dvec3())
+                query::instance_offset(&sim, d, origin)
                     .offset(shift)
                     .offset(state.delta_pos)
                     .sub_to_f32(DVec3::ZERO)
@@ -97,7 +94,7 @@ impl<'a> Instance<'a> {
             q: sim.rotation * d.local_transform.q,
         };
         let start = hooks::passage_start(*s.sim(slot), s.pending_moves);
-        let plane = |body| match planes::relative(body, d, origin.to_dvec3()) {
+        let plane = |body| match planes::relative(body, d, origin) {
             Some(Shape3d::HalfSpace(h)) => Some(h),
             _ => None,
         };
@@ -596,7 +593,7 @@ impl<P: WorldPos3> Trees<P> {
                         origin,
                     )
                     .pose;
-                    let bounds = origin.conservative_world_aabb(sh.data().shape.compute_aabb(pose));
+                    let bounds = Aabb3::from_f64_offset(sh.data().shape.compute_aabb(pose), origin);
                     broad.collect(
                         &self.entries,
                         sh.id,
@@ -670,7 +667,7 @@ impl<P: WorldPos3> Trees<P> {
                             sh,
                             slot,
                             self.body_state(awake_states, slot, sh.owner),
-                            anchor,
+                            anchor.to_dvec3(),
                         )
                     }
                 }
@@ -719,7 +716,7 @@ impl<P: WorldPos3> Trees<P> {
                     sh,
                     slot,
                     self.body_state(awake_states, slot, sh.owner),
-                    origin,
+                    origin.to_dvec3(),
                 ));
             } else {
                 for (i, e) in self.entries.iter().enumerate() {

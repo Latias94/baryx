@@ -118,6 +118,8 @@ impl Custom {
                 live: Vec::new(),
                 supports: Vec::new(),
                 prev_supports: Vec::new(),
+                passive_supports: Vec::new(),
+                prev_passive_supports: Vec::new(),
                 #[cfg(feature = "articulation")]
                 links: Default::default(),
                 owners,

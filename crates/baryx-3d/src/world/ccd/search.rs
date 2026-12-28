@@ -861,6 +861,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                         let (mut i, mut j) = (1, 1);
                         let mut t = 0.;
                         let mut prev = (Vec3::ZERO, Quat::IDENTITY);
+                        let tree_origin = target_path.origin();
                         let mut pivot = target_path.at(0.)?;
                         while i <= path.len().max(1) && j <= target_path.len() && t < fraction {
                             let a_end = i as f32 / path.len().max(1) as f32;
@@ -868,21 +869,25 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                             let next = min_f32(a_end, b_end);
                             let (p, q) = sample_path(path, i, next, d, v.delta_rot);
                             let target_end = target_path.at(next)?;
-                            let target_spin = turn(pivot.1, target_end.1);
+                            let target_spin = turn(pivot.q, target_end.q);
                             let r = prev.1.rotate(arm);
                             let spin = turn(prev.1, q);
                             let start = Transform3 {
                                 p: ta.p + prev.0 + (r - arm),
                                 q: prev.1 * ta.q,
                             };
-                            let target_step = target_end.0.sub_to_f32(pivot.0);
+                            let target_step = target_end.p - pivot.p;
                             let relative = (p - prev.0) - target_step;
 
-                            let target_arm = pivot.1.rotate(desc.local_transform.p);
+                            let target_arm = pivot.q.rotate(desc.local_transform.p);
                             let other = Transform3 {
-                                p: compensated_offset_3d(pivot.0, target_arm, origin)
-                                    .sub_to_f32(DVec3::ZERO),
-                                q: pivot.1 * desc.local_transform.q,
+                                p: compensated_offset_3d(
+                                    tree_origin - origin,
+                                    pivot.p,
+                                    -DVec3::from(target_arm),
+                                )
+                                .sub_to_f32(DVec3::ZERO),
+                                q: pivot.q * desc.local_transform.q,
                             };
                             let mut result = None;
                             geom::visit_pivot_hits_3d(
@@ -965,6 +970,8 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                         );
                                         let lever = arm + (world_contact - ta.p - motion.0);
                                         let impact = target_path.at(time)?;
+                                        let impact_rel =
+                                            compensated_offset_3d(tree_origin, impact.p, origin);
                                         let (velocity, _) = edit.surface_at(
                                             b.position.to_dvec3(),
                                             b.rotation.rotate(b.center) + motion.0 + lever,
@@ -983,14 +990,13 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                             capped: h.status == ShapeCastStatus::IterationCap,
                                             lever,
                                             carry: Vec3::ZERO,
-                                            target_motion: (impact.0.sub_to_f32(origin), impact.1),
+                                            target_motion: (
+                                                impact_rel.sub_to_f32(DVec3::ZERO),
+                                                impact.q,
+                                            ),
                                             target_carry: Vec3::ZERO,
-                                            target_lever: compensated_offset_3d(
-                                                origin,
-                                                world_contact,
-                                                impact.0,
-                                            )
-                                            .sub_to_f32(DVec3::ZERO),
+                                            target_lever: (DVec3::from(world_contact) - impact_rel)
+                                                .sub_to_f32(DVec3::ZERO),
                                             bounce: edit.restitution,
                                             friction: edit.friction,
                                             scale: if rigid_first {

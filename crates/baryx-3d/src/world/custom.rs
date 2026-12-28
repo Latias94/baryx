@@ -81,6 +81,9 @@ pub trait UserConstraint3d: UserConstraint + Send + Sync {
     /// the world deduplicates by full [`BodyId`] and ignores destroyed, disabled, or
     /// non-dynamic handles cleanly without retiring the constraint.
     fn dynamic_support_bodies(&self, _out: &mut Vec<BodyId>) {}
+    /// Append dynamic bodies that may participate only if independently awake.
+    /// These supports never propagate wakes. Active supports take precedence.
+    fn passive_dynamic_support_bodies(&self, _out: &mut Vec<BodyId>) {}
     /// Append transient support links before island linking. Stale and quarantined
     /// links are ignored. Include persistent support choices in encode_deterministic.
     #[cfg(feature = "articulation")]
@@ -227,11 +230,36 @@ struct Block {
     live: Vec<BodyId>,
     supports: Vec<BodyId>,
     prev_supports: Vec<BodyId>,
+    passive_supports: Vec<BodyId>,
+    prev_passive_supports: Vec<BodyId>,
     owners: Vec<SolverOwner>,
     ends: Vec<Endpoint>,
     steps: u32,
     iters: u32,
     h: f32,
+}
+impl Block {
+    fn reset_supports(&mut self) {
+        self.live.clear();
+        self.supports.clear();
+        self.prev_supports.clear();
+        self.passive_supports.clear();
+        self.prev_passive_supports.clear();
+    }
+    fn solver_members(&self) -> impl Iterator<Item = BodyId> + Clone + '_ {
+        self.object
+            .bodies()
+            .iter()
+            .chain(&self.supports)
+            .chain(&self.passive_supports)
+            .copied()
+    }
+    fn tracks_support(&self, id: BodyId) -> bool {
+        self.supports.contains(&id)
+            || self.prev_supports.contains(&id)
+            || self.passive_supports.contains(&id)
+            || self.prev_passive_supports.contains(&id)
+    }
 }
 impl Clone for Block {
     fn clone(&self) -> Self {
@@ -246,6 +274,8 @@ impl Clone for Block {
             live: Vec::new(),
             supports: Vec::new(),
             prev_supports: Vec::new(),
+            passive_supports: Vec::new(),
+            prev_passive_supports: Vec::new(),
             #[cfg(feature = "articulation")]
             links: Default::default(),
             owners: Vec::new(),
@@ -262,8 +292,7 @@ impl Clone for Block {
         self.candidate.resize(b.count, ConstraintRow::default());
         self.before.resize(b.count, 0.);
         self.count = b.count;
-        self.supports.clear();
-        self.prev_supports.clear();
+        self.reset_supports();
         b.object.copy_into(&mut self.object);
     }
 }
@@ -396,6 +425,8 @@ impl Custom {
         for b in &mut self.blocks {
             ::core::mem::swap(&mut b.prev_supports, &mut b.supports);
             b.supports.clear();
+            ::core::mem::swap(&mut b.prev_passive_supports, &mut b.passive_supports);
+            b.passive_supports.clear();
             #[cfg(feature = "articulation")]
             {
                 // A disabled chassis skips solving, but its cached support IDs
@@ -412,7 +443,7 @@ impl Custom {
                 .iter()
                 .any(|&id| lookup(id).is_some_and(|slot| slot.set_index == SET_DISABLED))
             {
-                if !b.prev_supports.is_empty() {
+                if !b.prev_supports.is_empty() || !b.prev_passive_supports.is_empty() {
                     Self::unlink_block(b, g);
                     changed = true;
                 }
@@ -429,15 +460,22 @@ impl Custom {
                 );
             }
             b.object.dynamic_support_bodies(&mut b.supports);
-            b.supports.retain(|&id| {
+            b.object
+                .passive_dynamic_support_bodies(&mut b.passive_supports);
+            let eligible = |id: BodyId| {
                 !permanent.contains(&id)
                     && lookup(id).is_some_and(|slot| {
                         slot.set_index != SET_DISABLED && slot.body_type() == BodyType::Dynamic
                     })
-            });
-            b.supports.sort_unstable_by_key(|id| id.raw());
-            b.supports.dedup();
-            if b.supports != b.prev_supports {
+            };
+            b.supports.retain(|&id| eligible(id));
+            b.passive_supports
+                .retain(|&id| eligible(id) && !b.supports.contains(&id));
+            for supports in [&mut b.supports, &mut b.passive_supports] {
+                supports.sort_unstable_by_key(|id| id.raw());
+                supports.dedup();
+            }
+            if b.supports != b.prev_supports || b.passive_supports != b.prev_passive_supports {
                 Self::unlink_block(b, g);
                 changed = true;
             }
@@ -445,9 +483,7 @@ impl Custom {
         changed
     }
     pub(super) fn solver_bodies(&self) -> impl Iterator<Item = BodyId> + '_ {
-        self.blocks
-            .iter()
-            .flat_map(|b| b.object.bodies().iter().chain(&b.supports).copied())
+        self.blocks.iter().flat_map(Block::solver_members)
     }
     pub(super) fn slab_supports<'a, P>(
         &'a self,
@@ -490,16 +526,12 @@ impl Custom {
             let enabled = ids
                 .iter()
                 .all(|&id| s.slot(id).is_ok_and(|slot| slot.set_index != SET_DISABLED));
-            let active = ids
-                .iter()
-                .chain(b.supports.iter())
-                .copied()
-                .filter(move |&id| {
-                    enabled
-                        && s.slot(id).is_ok_and(|slot| {
-                            slot.body_type() == BodyType::Dynamic && slot.set_index == SET_AWAKE
-                        })
-                });
+            let active = b.solver_members().filter(move |&id| {
+                enabled
+                    && s.slot(id).is_ok_and(|slot| {
+                        slot.body_type() == BodyType::Dynamic && slot.set_index == SET_AWAKE
+                    })
+            });
             active
                 .clone()
                 .zip(active.skip(1))
@@ -515,13 +547,9 @@ impl Custom {
             let enabled = members
                 .iter()
                 .all(|&id| s.slot(id).is_ok_and(|slot| slot.set_index != SET_DISABLED));
-            let active = members
-                .iter()
-                .chain(&block.supports)
-                .copied()
-                .filter(move |&id| {
-                    enabled && s.slot(id).is_ok_and(|slot| slot.set_index == SET_AWAKE)
-                });
+            let active = block.solver_members().filter(move |&id| {
+                enabled && s.slot(id).is_ok_and(|slot| slot.set_index == SET_AWAKE)
+            });
             active.clone().zip(active.skip(1)).map(|(a, b)| [a, b])
         })
     }
@@ -532,12 +560,10 @@ impl Custom {
             .flat_map(|b| b.object.bodies().iter().chain(b.supports.iter()).copied())
     }
     fn unlink_block(block: &Block, g: &mut PersistentIslandGraph) {
-        for &id in block
-            .object
-            .bodies()
-            .iter()
-            .chain(block.supports.iter())
-            .chain(block.prev_supports.iter())
+        for id in block
+            .solver_members()
+            .chain(block.prev_supports.iter().copied())
+            .chain(block.prev_passive_supports.iter().copied())
         {
             if let Some(island) = g.island_of(id.index) {
                 g.mark_edge_removed(island);
@@ -547,10 +573,7 @@ impl Custom {
     pub fn participant_changed(&self, id: BodyId, g: &mut PersistentIslandGraph) -> bool {
         let mut changed = false;
         for block in &self.blocks {
-            if block.object.bodies().contains(&id)
-                || block.supports.contains(&id)
-                || block.prev_supports.contains(&id)
-            {
+            if block.object.bodies().contains(&id) || block.tracks_support(id) {
                 Self::unlink_block(block, g);
                 changed = true;
             }
@@ -561,6 +584,7 @@ impl Custom {
         self.order.clear();
         Self::unlink_block(&self.blocks[i], g);
         let mut old = self.blocks.remove(i);
+        old.reset_supports();
         old.object.on_removed();
         self.spare.push(old);
     }
@@ -568,13 +592,15 @@ impl Custom {
         for i in (0..self.blocks.len()).rev() {
             if self.blocks[i].object.bodies().contains(&id) {
                 self.retire(i, g);
-            } else if self.blocks[i].supports.contains(&id)
-                || self.blocks[i].prev_supports.contains(&id)
-            {
+            } else if self.blocks[i].tracks_support(id) {
                 // Transient support deletion must NOT destroy the constraint (CPR-P1-13).
                 Self::unlink_block(&self.blocks[i], g);
-                self.blocks[i].supports.retain(|&s| s != id);
-                self.blocks[i].prev_supports.retain(|&s| s != id);
+                let block = &mut self.blocks[i];
+                block.supports.retain(|&s| s != id);
+                block.prev_supports.retain(|&s| s != id);
+                block.passive_supports.retain(|&s| s != id);
+                block.prev_passive_supports.retain(|&s| s != id);
+                block.live.retain(|&s| s != id);
             }
         }
     }
@@ -713,8 +739,8 @@ impl Custom {
             check(!any_sleeping)?;
             // Append live, awake transient dynamic support bodies cleanly without failing
             // if a support was destroyed, disabled, or sleeping.
-            b.live.clear();
-            for &support in &b.supports {
+            let first_support = b.ends.len();
+            for &support in b.supports.iter().chain(&b.passive_supports) {
                 let Ok(slot) = s.slot(support) else {
                     continue;
                 };
@@ -729,13 +755,20 @@ impl Custom {
                     steps = steps.max(x);
                     iters = iters.max(y);
                 }
-                b.live.push(support);
                 b.ends.push(Endpoint {
                     body: support,
                     slot,
                     rigid: s.sim(slot).rigid(slot.locked_axes().0),
                 });
             }
+            // The two sets are individually sorted. Keep the combined solver
+            // order independent of which constraint woke each body.
+            let supports = &mut b.ends[first_support..];
+            if !b.supports.is_empty() && !b.passive_supports.is_empty() {
+                supports.sort_unstable_by_key(|end| end.body.raw());
+            }
+            b.live.clear();
+            b.live.extend(supports.iter().map(|end| end.body));
             #[cfg(feature = "articulation")]
             {
                 b.links.resolved.retain(|&(i, _)| s.trees.support_awake(i));
@@ -1315,9 +1348,7 @@ impl<P: WorldPos3> World3dCore<P> {
             block.rows.resize(count, ConstraintRow::default());
             block.before.resize(count, 0.);
             block.candidate.resize(count, ConstraintRow::default());
-            block.supports.clear();
-            block.prev_supports.clear();
-            block.live.clear();
+            block.reset_supports();
             block.owners = owners;
             block.ends.clear();
             self.s.custom.blocks.push(block);
@@ -1333,6 +1364,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 live: Vec::new(),
                 supports: Vec::new(),
                 prev_supports: Vec::new(),
+                passive_supports: Vec::new(),
+                prev_passive_supports: Vec::new(),
                 #[cfg(feature = "articulation")]
                 links: Default::default(),
                 ends: Vec::new(),

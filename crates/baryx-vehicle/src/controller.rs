@@ -243,7 +243,14 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                     )?;
                     require(
                         corner.ground_arm == expected.arm
-                            && corner.dynamic == expected.dynamic
+                            && (corner.dynamic == expected.dynamic
+                                || (expected.can_be_passive && corner.dynamic == 0.))
+                            && frame.ext_corners[i].rubble_attenuation
+                                == expected.rubble_attenuation(
+                                    chassis_mobility,
+                                    wheel.contact_normal,
+                                    self.desc.rubble_mass_ratio_threshold,
+                                )
                             && corner.ground == expected.mobility
                             && corner.prescribed == expected.prescribed,
                     )?;
@@ -253,6 +260,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                     require(
                         corner.dynamic == 0.
                             && corner.ground == Mobility::default()
+                            && frame.ext_corners[i].rubble_attenuation == 0.
                             && corner.prescribed == Vec3::ZERO
                             && support.id.is_none_or(|id| id == link),
                     )?;
@@ -1076,35 +1084,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             let chassis_impulsed = collide_wrenches.impulse != Vec3::ZERO
                 || collide_wrenches.angular_impulse != Vec3::ZERO;
             if chassis_impulsed {
-                for (i, (&d, w)) in desc.wheels.iter().zip(&frame.wheels[..n]).enumerate() {
-                    if !w.grounded {
-                        continue;
-                    }
-                    let c = &mut frame.corners[i];
-                    let force_point = d
-                        .force_point
-                        .map_or(w.contact_point, |p| pose.p.add_f32(pose.q.rotate(p)));
-                    let ground_v = patch::support_velocity(world, w, w.contact_point, dt)?;
-                    let v = world.try_velocity_at_point(self.chassis, force_point)? - ground_v;
-                    if frame.links[i].is_none()
-                        && let Some(body) = w.contact_body
-                        && world.body_type(body) == Some(BodyType::Dynamic)
-                    {
-                        let support = patch::RigidSupport::sample(
-                            world,
-                            body,
-                            w,
-                            ground_v,
-                            v,
-                            c.load,
-                            desc.gravity_override.is_some_and(|g| g != Vec3::ZERO),
-                        )?;
-                        c.dynamic = support.dynamic;
-                        c.ground = support.mobility;
-                    }
-                    patch_vels[i] = Vec2::new(v.dot(c.forward), v.dot(c.right));
-                    c.update_speed(d, w.angular_velocity, patch_vels[i])?;
-                }
+                hook_stage.refresh_contacts(world, pose, &mut frame, Some(&mut patch_vels))?;
             }
 
             apply_tire_callback(
@@ -1127,13 +1107,11 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             )?;
             assists.apply(world, self.chassis)?;
             frame.prepared_tick = Some(tick);
-            validate_frame_finiteness(&frame, n, dt)?;
-            commit_prepared(
+            hook_stage.commit_prepared(
                 world,
                 self.constraint_id,
-                self.chassis,
+                pose,
                 &mut frame,
-                n,
                 wake || assist_wake,
                 &contacts.pairs,
             )?;
@@ -1173,6 +1151,18 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                     world.wake_body(self.chassis)?;
                 }
                 loads.apply(world, self.chassis)?;
+                if scheduler.is_none() && loads.is_nonzero() {
+                    // Preparation-only hooks still run before the world's solve.
+                    hook_stage.refresh_contacts(world, pose, &mut frame, None)?;
+                    hook_stage.commit_prepared(
+                        world,
+                        self.constraint_id,
+                        pose,
+                        &mut frame,
+                        true,
+                        &contacts.pairs,
+                    )?;
+                }
             }
             Ok(())
         })
@@ -1223,43 +1213,83 @@ fn contact_requires_wake<P: WorldPos3>(
             }))
 }
 
-fn commit_prepared<P: WorldPos3 + 'static>(
-    world: &mut World3dCore<P>,
-    id: baryx_3d::UserConstraintId,
-    chassis: BodyId,
-    frame: &mut Frame<P>,
-    n: usize,
-    wake: bool,
-    pairs: &[LinkPair],
-) -> Result {
-    // A parked chassis can move between ticks. Publish the entire sampled frame
-    // and its matching responses even when the island must stay asleep.
-    let activate = wake || world.is_body_awake(chassis) != Some(false);
-    if activate {
-        wake_supports(world, frame, n)?;
-        // A loaded wheel may just have woken the same deck under an unloaded wheel.
-        // No corner on that now-awake body can retain the sleeping shortcut.
-        for (i, corner) in frame.corners[..n].iter_mut().enumerate() {
-            let wheel = &frame.wheels[i];
-            if corner.dynamic == 0.
-                && frame.links[i].is_none()
-                && let Some(body) = wheel.contact_body
-                && world.body_type(body) == Some(BodyType::Dynamic)
-                && world.is_body_awake(body) == Some(true)
+impl HookStage<'_> {
+    fn refresh_contacts<P: WorldPos3>(
+        &self,
+        world: &World3dCore<P>,
+        pose: BodyPose3d<P>,
+        frame: &mut Frame<P>,
+        mut speeds: Option<&mut [Vec2; MAX_WHEELS]>,
+    ) -> Result {
+        for (i, (&d, w)) in self.desc.wheels.iter().zip(&frame.wheels).enumerate() {
+            if !w.grounded {
+                continue;
+            }
+            let force_point = d
+                .force_point
+                .map_or(w.contact_point, |p| pose.p.add_f32(pose.q.rotate(p)));
+            let ground_v = patch::support_velocity(world, w, w.contact_point, self.dt)?;
+            let v = world.try_velocity_at_point(self.chassis, force_point)? - ground_v;
+            let c = &mut frame.corners[i];
+            if frame.links[i].is_none()
+                && let Some(body) = w.contact_body
             {
-                corner.dynamic = 1.;
-                corner.ground = Mobility::sample(world, body, wheel.contact_point)?.0;
+                let support = patch::RigidSupport::sample(
+                    world,
+                    body,
+                    w,
+                    ground_v,
+                    v,
+                    c.load,
+                    self.desc.gravity_override.is_some_and(|g| g != Vec3::ZERO),
+                )?;
+                support.apply_to_corner(
+                    c,
+                    &mut frame.ext_corners[i],
+                    frame.setup.chassis,
+                    w.contact_normal,
+                    self.desc.rubble_mass_ratio_threshold,
+                );
+            }
+            if let Some(speeds) = speeds.as_deref_mut() {
+                speeds[i] = Vec2::new(v.dot(c.forward), v.dot(c.right));
+                c.update_speed(d, w.angular_velocity, speeds[i])?;
             }
         }
+        Ok(())
     }
-    let block = VehicleConstraint::<P>::edit_state(world, id, activate)?;
-    block.frame.clone_from(frame);
-    block.pairs.clear();
-    block.pairs.extend_from_slice(pairs);
-    Ok(())
+
+    fn commit_prepared<P: WorldPos3 + 'static>(
+        &self,
+        world: &mut World3dCore<P>,
+        id: baryx_3d::UserConstraintId,
+        pose: BodyPose3d<P>,
+        frame: &mut Frame<P>,
+        wake: bool,
+        pairs: &[LinkPair],
+    ) -> Result {
+        // A parked chassis can move between ticks. Publish its full response even if asleep.
+        let n = self.desc.wheels.len();
+        let activate = wake || world.is_body_awake(self.chassis) != Some(false);
+        if activate && wake_supports(world, frame, n)? {
+            // A loaded wheel can wake the deck beneath an unloaded wheel.
+            self.refresh_contacts(world, pose, frame, None)?;
+        }
+        validate_frame_finiteness(frame, n, self.dt)?;
+        let block = VehicleConstraint::<P>::edit_state(world, id, activate)?;
+        block.frame.clone_from(frame);
+        block.pairs.clear();
+        block.pairs.extend_from_slice(pairs);
+        Ok(())
+    }
 }
 
-fn wake_supports<P: WorldPos3>(world: &mut World3dCore<P>, frame: &Frame<P>, n: usize) -> Result {
+fn wake_supports<P: WorldPos3>(
+    world: &mut World3dCore<P>,
+    frame: &Frame<P>,
+    n: usize,
+) -> Result<bool> {
+    let mut woke = false;
     for (c, w) in frame.corners[..n].iter().zip(&frame.wheels) {
         if let Some(ResolvedQueryTarget3d::ArticulationLink { link, .. }) =
             w.shape_id.and_then(|sid| world.resolve_query_target(sid))
@@ -1272,9 +1302,10 @@ fn wake_supports<P: WorldPos3>(world: &mut World3dCore<P>, frame: &Frame<P>, n: 
             && world.is_body_awake(support) == Some(false)
         {
             world.wake_body(support)?;
+            woke = true;
         }
     }
-    Ok(())
+    Ok(woke)
 }
 
 fn refresh_meshes<P: WorldPos3 + 'static>(

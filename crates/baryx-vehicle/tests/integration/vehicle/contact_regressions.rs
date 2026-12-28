@@ -612,3 +612,135 @@ fn destroying_prepared_link_support_removes_suspension_impulse() {
     assert!(!after.grounded && after.contact_body.is_none() && after.shape_id.is_none());
     assert_eq!(after.suspension_force, 0.);
 }
+
+fn light_deck(sleeping: bool) -> (World3d, BodyId) {
+    let mut w = zero_gravity();
+    let mut body = BodyDesc3d::dynamic_at(-Vec3::Y * 0.125);
+    body.fixed_rotation = true;
+    let deck = box_body(&mut w, body, Vec3::new(2., 0.125, 2.), 16.);
+    if sleeping {
+        w.set_body_sleeping(deck, true).unwrap();
+    }
+    (w, deck)
+}
+
+fn deck_vehicle(
+    w: &mut World3d,
+    order: u32,
+    x: f32,
+    load: f32,
+    threshold: f32,
+) -> VehicleController3d {
+    let chassis = box_body(
+        w,
+        BodyDesc3d::dynamic_at(Vec3::new(x, REST_HEIGHT, 0.)),
+        Vec3::splat(0.125),
+        TEST_MASS,
+    );
+    let mut wheel = WheelDesc3d::new(Vec3::ZERO);
+    wheel.suspension.preload = load;
+    let mut desc = VehicleDesc3d::new(vec![wheel]);
+    desc.rubble_mass_ratio_threshold = threshold;
+    VehicleController3d::register(w, order, chassis, desc).unwrap()
+}
+
+fn replay_prepared_tick(w: &mut World3d, cars: &[&VehicleController3d]) {
+    let mut registry = CustomConstraintRegistry3d::new();
+    cars[0].register_codec(&mut registry).unwrap();
+    let mut bytes = Vec::new();
+    w.encode_binary_state_with_registry(&mut bytes, &registry)
+        .unwrap();
+    let mut peer = World3d::new();
+    peer.decode_binary_state_with_registry(&bytes, &registry)
+        .unwrap();
+    for car in cars {
+        let id = peer.constraint_handle(car.constraint_id().raw()).unwrap();
+        let rebound = VehicleController3d::rebind(&peer, id, Default::default()).unwrap();
+        rebound.restore_prepared_supports(&mut peer).unwrap();
+    }
+    let mut rebound = Vec::new();
+    peer.encode_binary_state_with_registry(&mut rebound, &registry)
+        .unwrap();
+    assert_eq!(bytes, rebound);
+    w.step(DT).unwrap();
+    peer.step(DT).unwrap();
+    assert_eq!(
+        w.state_digest(DigestMode::ExactInternal).unwrap(),
+        peer.state_digest(DigestMode::ExactInternal).unwrap()
+    );
+}
+
+struct DownwardImpulse {
+    after_collide: bool,
+}
+impl VehicleStepHooks for DownwardImpulse {
+    fn post_collide(&mut self, ctx: &mut VehicleHookContext<'_>) {
+        if self.after_collide {
+            ctx.add_chassis_impulse(-Vec3::Y * TEST_MASS);
+        }
+    }
+    fn post_step(&mut self, ctx: &mut VehicleHookContext<'_>) {
+        if !self.after_collide {
+            ctx.add_chassis_impulse(-Vec3::Y * TEST_MASS);
+        }
+    }
+}
+
+fn hook_deck_response(after_collide: bool, sleeping: bool, threshold: f32) -> (f32, f32) {
+    let (mut w, deck) = light_deck(sleeping);
+    let mut car = deck_vehicle(&mut w, 1, 0., 0., threshold);
+    car.prepare_step_with_hooks(
+        &mut w,
+        DT,
+        Default::default(),
+        &mut DownwardImpulse { after_collide },
+    )
+    .unwrap();
+    replay_prepared_tick(&mut w, &[&car]);
+    let deck_speed = w.body_velocity(deck).unwrap().0.y;
+    let chassis_speed = w.body_velocity(car.chassis()).unwrap().0.y;
+    assert!(deck_speed < 0. && chassis_speed > -1.);
+    near(deck_speed * 16., -(chassis_speed + 1.) * TEST_MASS, 0.001);
+    (deck_speed, chassis_speed)
+}
+
+#[test]
+fn post_step_impulse_replays_with_dynamic_deck_reaction() {
+    assert_eq!(
+        hook_deck_response(false, true, 4.),
+        hook_deck_response(false, false, 4.)
+    );
+}
+
+#[test]
+fn post_collide_wake_preserves_light_deck_attenuation() {
+    let response = hook_deck_response(true, true, 4.);
+    assert_eq!(response, hook_deck_response(true, false, 4.));
+    assert_ne!(response, hook_deck_response(true, true, 0.));
+}
+
+#[test]
+fn unloaded_vehicle_couples_when_a_second_vehicle_wakes_the_deck() {
+    let run = |sleeping, threshold| {
+        let (mut w, deck) = light_deck(sleeping);
+        let mut a = deck_vehicle(&mut w, 1, -1., 0., threshold);
+        let mut b = deck_vehicle(&mut w, 2, 1., 64., 0.);
+        // A force changes velocity during integration, leaving the probe unloaded.
+        w.apply_force(a.chassis(), -Vec3::Y * (TEST_MASS / DT))
+            .unwrap();
+        a.prepare_step(&mut w, DT, Default::default()).unwrap();
+        assert_eq!(a.wheel_state(&w, 0).unwrap().suspension_force, 0.);
+        assert_eq!(w.is_body_awake(deck), Some(!sleeping));
+        b.prepare_step(&mut w, DT, Default::default()).unwrap();
+        assert_eq!(w.is_body_awake(deck), Some(true));
+        replay_prepared_tick(&mut w, &[&a, &b]);
+        let forces = [a, b].map(|car| car.wheel_state(&w, 0).unwrap().suspension_force);
+        let speed = w.body_velocity(deck).unwrap().0.y;
+        assert!(forces[0] > 0. && speed < 0.);
+        near(-speed * 16., (forces[0] + forces[1]) * DT, 0.001);
+        (speed, forces)
+    };
+    let response = run(true, 4.);
+    assert_eq!(response, run(false, 4.));
+    assert_ne!(response, run(true, 0.));
+}

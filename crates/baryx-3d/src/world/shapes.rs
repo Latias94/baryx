@@ -706,7 +706,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                 let other_sim = self.s.sim(other_slot);
                                 let other_rel = other.data().shape.compute_aabb(pose(
                                     other_sim,
-                                    sim.position,
+                                    sim.position.to_dvec3(),
                                     other.data(),
                                 ));
                                 if other_rel.intersects(rel_padded) {

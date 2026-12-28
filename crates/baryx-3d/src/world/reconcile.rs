@@ -75,9 +75,9 @@ impl<P: WorldPos3> World3dCore<P> {
                     bodies.map(|body| if body.id == old.id { candidate } else { body });
                 geom::collide_shapes_3d(
                     &first.data().shape,
-                    pose(left, position, first.data()),
+                    pose(left, position.to_dvec3(), first.data()),
                     &second.data().shape,
-                    pose(right, position, second.data()),
+                    pose(right, position.to_dvec3(), second.data()),
                     slop,
                     self.s.config.simd_mode,
                 )
@@ -123,11 +123,11 @@ impl<P: WorldPos3> World3dCore<P> {
                 {
                     return;
                 }
-                let tb = pose(self.s.sim(slot), position, d);
+                let tb = pose(self.s.sim(slot), position.to_dvec3(), d);
                 let overlaps = |body| {
                     geom::overlap_shape_3d(
                         &a.shape,
-                        pose(body, position, a),
+                        pose(body, position.to_dvec3(), a),
                         &d.shape,
                         tb,
                         self.s.config.simd_mode,

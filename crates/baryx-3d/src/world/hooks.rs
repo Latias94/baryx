@@ -562,7 +562,7 @@ impl Passage {
         }
         let t = s.sim(s.slot(surface.owner)?);
         let mover = s.sim(s.slot(other.owner)?);
-        let p = mover.position;
+        let p = fixture_origin(mover, other.data());
         Ok(self.behind(
             surface.id,
             pose(t, p, surface.data()),
@@ -579,11 +579,12 @@ impl Passage {
     ) -> Res<bool> {
         let a = passage_start(*s.sim(s.slot(surface.owner)?), &s.pending_moves);
         let b = passage_start(*s.sim(s.slot(other.owner)?), &s.pending_moves);
+        let p = fixture_origin(&b, other.data());
         Ok(self.behind(
             surface.id,
-            pose(&a, b.position, surface.data()),
+            pose(&a, p, surface.data()),
             &other.data().shape,
-            pose(&b, b.position, other.data()),
+            pose(&b, p, other.data()),
             s.config.linear_slop,
         ))
     }
@@ -728,11 +729,12 @@ impl<P: WorldPos3> State<P> {
         }
         let ba = self.sim(sa);
         let bb = self.sim(sb);
+        let anchor = contact_origin(ba, a.data(), bb, b.data());
         Ok(geom::overlap_shape_3d(
             &a.data().shape,
-            pose(ba, ba.position, a.data()),
+            pose(ba, anchor, a.data()),
             &b.data().shape,
-            pose(bb, ba.position, b.data()),
+            pose(bb, anchor, b.data()),
             self.config.simd_mode,
         ))
     }
@@ -1085,7 +1087,7 @@ pub(super) fn modify<P: WorldPos3>(
                 let ba = s.sim(s.slot(a.owner)?);
                 let bb = s.sim(s.slot(b.owner)?);
                 let anchor = contact_origin(ba, a.data(), bb, b.data());
-                edit.geometry(&patch, anchor.to_dvec3());
+                edit.geometry(&patch, anchor);
                 edit = cache.apply(
                     h,
                     edit,

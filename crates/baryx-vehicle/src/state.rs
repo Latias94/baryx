@@ -202,6 +202,7 @@ impl Setup {
 }
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub(crate) struct Corner {
+    // A wake request, independent of the stored mobility of a passive deck.
     pub dynamic: f32,
     pub alignment: f32,
     pub compression: f32,
