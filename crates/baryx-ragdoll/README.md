@@ -89,6 +89,9 @@ intact. `activate` snaps a slot and transfers velocity from two world-space samp
 - **Position projection** — Call `pool.project_joint_positions(&mut world, iterations)`
   after a step to reduce anchor separation under extreme impulses. Zero iterations
   leave the world unchanged. Detached constraints are skipped.
+- **Shared worlds** — Call `prepare_step` on each pool, advance the world once, then call
+  `finish_step` on each pool before taking snapshots. This retires broken joints and
+  releases collision exclusions across newly detached limbs.
 - **Rollback** — Both ragdoll types implement `baryx_core::RollbackParticipant`.
   Capture each payload in a cleared, reusable buffer alongside the host snapshot.
   Validate all payloads before restoring the world, then restore each participant

@@ -26,8 +26,9 @@
 //! each host snapshot. Restore the world first, then use [`RagdollPool3d::restore_with_world`]
 //! to check the saved joint bindings against that world before installing the pool state.
 //! Call [`RagdollPool3d::step`] to publish active targets and advance
-//! the world, or [`RagdollPool3d::prepare_step`] on each active pool followed by one host
-//! world step.
+//! the world. For a shared world, call [`RagdollPool3d::prepare_step`] on every pool,
+//! step the world once, then call [`RagdollPool3d::finish_step`] on every pool before
+//! capturing snapshots. This reconciles any joints broken by the host step.
 //!
 //! ```rust
 //! use baryx_3d::{BodyPose3d, PhysicsError, Quat, Vec3, World3d};

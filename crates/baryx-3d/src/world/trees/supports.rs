@@ -27,6 +27,9 @@ impl<P: WorldPos3> Trees<P> {
     pub(in crate::world) fn support_awake(&self, i: usize) -> bool {
         !self.entries[i].sleeping && !self.entries[i].quarantined
     }
+    pub(in crate::world) fn support_live(&self, i: usize) -> bool {
+        !self.entries[i].quarantined
+    }
     pub(in crate::world) fn support_steps(&self, i: usize) -> u32 {
         self.entries[i].steps
     }

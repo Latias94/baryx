@@ -461,15 +461,7 @@ impl Drivetrain {
 impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
     // A pair is valid only while both of its wheel witnesses survive.
     pub(crate) fn retain_supports(&mut self, keep: impl Fn(Option<ArticulationLinkId>) -> bool) {
-        for (i, desc) in self.binding.desc.wheels.iter().enumerate() {
-            if let Some(link) = self.frame.links[i]
-                && !keep(link.id)
-            {
-                let c = self.frame.corners[i];
-                self.frame
-                    .detach(i, desc.suspension.max_length, c.brake, c.brake_used);
-            }
-        }
+        self.frame.retain_supports(&self.binding.desc, keep);
         self.pairs
             .retain(|pair| pair.wheels.iter().all(|&i| self.frame.links[i].is_some()));
     }
@@ -799,6 +791,21 @@ fn custom_tick_budget(ext: CornerExt, total_normal_impulse: f32, dt: f32) -> Vec
 }
 
 impl<P: WorldPos3> Frame<P> {
+    pub(crate) fn retain_supports(
+        &mut self,
+        desc: &VehicleDesc3d,
+        keep: impl Fn(Option<ArticulationLinkId>) -> bool,
+    ) {
+        for (i, desc) in desc.wheels.iter().enumerate() {
+            if let Some(link) = self.links[i]
+                && !keep(link.id)
+            {
+                let c = self.corners[i];
+                self.detach(i, desc.suspension.max_length, c.brake, c.brake_used);
+            }
+        }
+    }
+
     fn scatter_support(
         &self,
         supports: &mut [Motion; MAX_WHEELS],
@@ -974,4 +981,57 @@ fn eccentric_hinge_transfers_wheel_impulses_reciprocally_without_adding_energy()
     let v = w.body_velocity(chassis).unwrap().0;
     let energy = 5. * v.length_squared() + 0.5 * omega * omega;
     assert!(omega < -0.8 && energy <= 5. + 1e-5, "{omega}, {energy} J");
+}
+
+#[test]
+fn eccentric_wheel_jacobian_matches_com_response_at_large_origins() {
+    use crate::{VehicleController3d, WheelDesc3d};
+    use baryx_3d::*;
+    let run = |origin: Vec3| {
+        let mut world = World3d::new();
+        let body = LinkBody::from_diagonal(1., Vec3::X * 0.5, Vec3::ONE);
+        let tree = ArticulationTree::new(Base::Floating(body), Transform3::IDENTITY).unwrap();
+        let tree = world.create_articulation_at(tree, origin).unwrap();
+        let link = world.articulation_link(tree, 0).unwrap();
+        let mut road = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.25)).unwrap()));
+        road.local_transform.p = Vec3::X - Vec3::Y * 0.25;
+        world.attach_articulation_shape(link, road).unwrap();
+        let chassis = world
+            .create_body(BodyDesc3d::dynamic_at(origin + Vec3::Y * 0.7))
+            .unwrap();
+        world
+            .attach_shape(
+                chassis,
+                ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.1)).unwrap())),
+            )
+            .unwrap();
+        let mut car = VehicleController3d::register(
+            &mut world,
+            1,
+            chassis,
+            VehicleDesc3d::new(alloc::vec![WheelDesc3d::new(Vec3::X)]),
+        )
+        .unwrap();
+        car.prepare_step(&mut world, 1. / 60., Default::default())
+            .unwrap();
+        let block = world
+            .user_constraint_mut::<VehicleConstraint<Vec3>>(car.constraint_id())
+            .unwrap();
+        let c = block.frame.corners[0];
+        let mut supports = [Motion::default(); MAX_WHEELS];
+        block
+            .frame
+            .scatter_support(&mut supports, &block.pairs, 0, c, Vec3::Y);
+        assert_eq!(supports[0].at(c.ground_arm).y, 1.25);
+        block.work.active = true;
+        let (j, l) = block.link_jacobian(0, link);
+        world
+            .apply_articulation_link_impulse_at_com_offset(link, Vec3::ZERO, -j, -l)
+            .unwrap();
+        let v = world.articulation_link_velocity(link).unwrap();
+        assert_eq!(v.angular, Vec3::Z * 0.5);
+        assert_eq!(v.linear + v.angular.cross(Vec3::X), Vec3::Y * 1.25);
+        (v.linear, v.angular)
+    };
+    assert_eq!(run(Vec3::ZERO), run(Vec3::X * 8_388_608.));
 }

@@ -75,7 +75,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             }; MAX_WHEELS * 3 + 1],
             len: 0,
         };
-        let frame = self.frame(world)?;
+        let frame = self.live_frame(world)?;
         if frame.prepared_tick.is_none() {
             return Ok(out);
         }

@@ -998,6 +998,28 @@ impl Custom {
         }
         Ok(())
     }
+
+    #[cfg(feature = "articulation")]
+    pub fn sync_live_articulation_supports<P: WorldPos3>(&mut self, trees: &Trees<P>) {
+        for &(_, _, _, index) in &self.order {
+            let b = &mut self.blocks[index];
+            if b.links
+                .resolved
+                .iter()
+                .any(|&(tree, _)| !trees.support_live(tree))
+            {
+                b.links
+                    .resolved
+                    .retain(|&(tree, _)| trees.support_live(tree));
+                b.links.reported.clear();
+                b.links
+                    .reported
+                    .extend(b.links.resolved.iter().map(|&(_, id)| id));
+                b.object.sync_live_articulation_supports(&b.links.reported);
+                b.clear();
+            }
+        }
+    }
 }
 fn dependencies<P: WorldPos3>(
     object: &dyn UserConstraint3d,

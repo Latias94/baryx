@@ -588,3 +588,70 @@ fn articulated_capture_replaces_one_snapshot_and_trait_appends() {
         (first.as_slice(), first.as_slice())
     );
 }
+
+#[test]
+fn split_step_breakage_round_trips_before_the_next_prepare() {
+    let mut world = World3d::new();
+    let asset = RagdollAsset3d::humanoid_preset().unwrap();
+    let mut bind = vec![pose(0.); asset.bones().len()];
+    asset.write_bind_poses(pose(0.), &mut bind).unwrap();
+    let mut pool = RagdollPool3d::new(&mut world, asset, 1, pose(0.)).unwrap();
+    let slot = pool
+        .spawn(&mut world, RagdollMode::Dynamic, &bind, &bind, DT)
+        .unwrap();
+    pool.set_limb_break_thresholds(&mut world, slot, 5, Some(50.), Some(10.))
+        .unwrap();
+    let forearm = pool.instance(slot).unwrap().body_ids()[5];
+    world.apply_impulse(forearm, -Vec3::X * 40.).unwrap();
+    pool.prepare_step(&mut world, DT).unwrap();
+    world.step(DT).unwrap();
+    assert!(!world.events().broken_joints.is_empty());
+    pool.finish_step(&mut world).unwrap();
+    assert_eq!(pool.instance(slot).unwrap().live_joint_id(4), None);
+    let mut snapshot = World3dSnapshot::default();
+    let mut bytes = Vec::new();
+    world.capture_snapshot(&mut snapshot);
+    pool.capture_state(&mut bytes);
+    pool.park(&mut world, slot).unwrap();
+    world.restore_snapshot(&snapshot).unwrap();
+    pool.restore_with_world(&world, &bytes).unwrap();
+    assert_eq!(pool.is_limb_detached(slot, 5), Some(true));
+    let mut restored = Vec::new();
+    pool.capture_state(&mut restored);
+    assert_eq!(bytes, restored);
+}
+
+#[test]
+fn failed_limb_cleanup_rolls_back_earlier_slots_and_collision_exclusions() {
+    let mut world = World3d::new();
+    let preset = RagdollAsset3d::humanoid_preset().unwrap();
+    let asset = RagdollAsset3d::new(preset.bones()[..2].to_vec(), &[(0, 1)]).unwrap();
+    let mut pool = RagdollPool3d::new(&mut world, asset.clone(), 2, pose(0.)).unwrap();
+    for x in [0., 5.] {
+        let mut bind = [pose(x); 2];
+        asset.write_bind_poses(pose(x), &mut bind).unwrap();
+        pool.spawn(&mut world, RagdollMode::Dynamic, &bind, &bind, DT)
+            .unwrap();
+    }
+    world
+        .destroy_joint(pool.instance(0).unwrap().live_joint_id(0).unwrap())
+        .unwrap();
+    world
+        .destroy_body(pool.instance(1).unwrap().body_ids()[1])
+        .unwrap();
+    assert!(world.events().broken_joints.is_empty());
+    let digest = world.state_digest(DigestMode::ExactInternal).unwrap();
+    let mut before = Vec::new();
+    pool.capture_state(&mut before);
+    assert_eq!(
+        pool.finish_step(&mut world),
+        Err(baryx_3d::PhysicsError::InvalidHandle)
+    );
+    let mut after = Vec::new();
+    pool.capture_state(&mut after);
+    assert_eq!(after, before);
+    assert_eq!(
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
+        digest
+    );
+}

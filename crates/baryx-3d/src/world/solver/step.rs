@@ -727,6 +727,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 &mut self.events,
                 &mut self.s.sets.awake_set.states,
             )?;
+            self.s.custom.sync_live_articulation_supports(&self.s.trees);
             self.commit_tree_wakes()?;
         }
         Ok(())

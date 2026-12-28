@@ -134,13 +134,6 @@ fn scatter_link_impulse<P: WorldPos3>(
 }
 
 impl<P: WorldPos3> CachedBody<P> {
-    // Floating links use the COM, anchored links the inboard pivot. All twists,
-    // responses and wrenches in a tree must refer to the same points.
-    fn response_point(&self) -> P {
-        self.start_pos_world
-            .add_f32(self.start_rot.rotate(self.local_com))
-    }
-
     // Spatial response at the prediction point, linear first. Retain the off-diagonal
     // translation/rotation blocks, which are generally nonzero for constrained links.
     fn link_delta(&self, j: Vec3, torque: Vec3) -> (Vec3, Vec3) {
@@ -869,11 +862,9 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 let link = rb.link.ok_or(PhysicsError::InvalidHandle)?;
                 let pose = world.articulation_link_pose(link)?;
                 let velocity = world.articulation_link_velocity(link)?;
-                let offset = if floating {
-                    floating_com_offset(world, link)?
-                } else {
-                    Vec3::ZERO
-                };
+                // Keep the COM in the simulation frame. Reconstructing a world-space
+                // point would lose small offsets at large tree origins.
+                let offset = link_com_offset(world, link)?;
                 rb.start_pos_world = pose.p;
                 rb.start_pos = pose.p.sub_to_f32(f.origin);
                 rb.local_com = pose.q.inv_rotate(offset);
@@ -908,17 +899,18 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 a.tree_end = end;
                 a.pair_base = base;
                 let link = a.link.ok_or(PhysicsError::InvalidHandle)?;
-                a.response = world.articulation_link_spatial_response(link, a.response_point())?;
+                a.response =
+                    world.articulation_link_spatial_response_at_com_offset(link, Vec3::ZERO)?;
                 if a.response.iter().flatten().any(|&v| v != 0.) {
                     a.body_type = BodyType::Dynamic;
                 }
                 for b in &left[start..] {
                     // Store high index -> low index. Reciprocity gives the reverse transpose.
-                    let pair = world.articulation_cross_spatial_response(
+                    let pair = world.articulation_cross_spatial_response_at_com_offset(
                         link,
-                        a.response_point(),
+                        Vec3::ZERO,
                         b.link.ok_or(PhysicsError::InvalidHandle)?,
-                        b.response_point(),
+                        Vec3::ZERO,
                     )?;
                     self.cross_responses.push(pair);
                 }
@@ -942,10 +934,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
 
 // As in vehicle support sampling, a dry buoyancy query exposes the COM
 // relative to the inboard frame without subtracting rounded global positions.
-fn floating_com_offset<P: WorldPos3>(
-    world: &World3dCore<P>,
-    link: ArticulationLinkId,
-) -> Result<Vec3> {
+fn link_com_offset<P: WorldPos3>(world: &World3dCore<P>, link: ArticulationLinkId) -> Result<Vec3> {
     let surface = BuoyancySurface3d::try_new(
         P::from_dvec3(DVec3::new(0., -f64::from(f32::MAX), 0.)),
         Vec3::Y,
@@ -977,15 +966,18 @@ fn tree_load_wakes<P: WorldPos3>(
         return Ok(false);
     }
     for rb in bodies {
-        let index = rb.link.ok_or(PhysicsError::InvalidHandle)?.link_index();
-        let point = scratch
-            .link_world_pose(index)?
-            .transform_point(rb.local_com);
+        let link = rb.link.ok_or(PhysicsError::InvalidHandle)?;
+        let index = link.link_index();
+        // The scratch tree accepts pivot-space wrenches. Shift the torque
+        // directly instead of rounding a COM point and subtracting the pivot.
+        let pivot = scratch.link_world_pose(index)?.p;
+        let j = rb.accum_lin_impulse.flush_subnormal();
+        let arm = link_com_offset(world, link)?;
         scratch.apply_external_impulse(
             index,
-            point,
-            rb.accum_lin_impulse.flush_subnormal(),
-            rb.accum_ang_impulse.flush_subnormal(),
+            pivot,
+            j,
+            rb.accum_ang_impulse.flush_subnormal() + arm.cross(j),
         )?;
     }
     let mut cached = bodies.iter().filter_map(|rb| rb.link).peekable();
@@ -1856,7 +1848,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 let j = rb.accum_lin_impulse.flush_subnormal();
                 let l = rb.accum_ang_impulse.flush_subnormal();
                 if j != Vec3::ZERO || l != Vec3::ZERO {
-                    world.apply_articulation_link_impulse(link, rb.response_point(), j, l)?;
+                    world.apply_articulation_link_impulse_at_com_offset(link, Vec3::ZERO, j, l)?;
                 }
                 continue;
             }
@@ -1992,4 +1984,60 @@ fn probe_dynamic_mass_properties<P: WorldPos3>(
         .ok_or(PhysicsError::InvalidHandle)?;
     let com_offset = com.sub_to_f32(origin).flush_subnormal();
     Ok((com_offset, inv_mass, inv_i))
+}
+
+#[test]
+fn eccentric_link_contact_predicts_and_applies_the_same_impulse_at_large_origins() {
+    use baryx_3d::{BodyPose3d, Box3d, LinkBody, ShapeDesc3d, World3d};
+    let run = |origin: Vec3| {
+        let mut world = World3d::new();
+        world.set_gravity(Vec3::ZERO).unwrap();
+        let body = LinkBody::from_diagonal(1., Vec3::X * 0.5, Vec3::ONE);
+        let tree = ArticulationTree::new(Base::Floating(body), Transform3::IDENTITY).unwrap();
+        let tree = world.create_articulation_at(tree, origin).unwrap();
+        let link = world.articulation_link(tree, 0).unwrap();
+        let mut road = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.25)).unwrap()));
+        road.local_transform.p = Vec3::X - Vec3::Y * 0.25;
+        world.attach_articulation_shape(link, road).unwrap();
+        world.sync_queries().unwrap();
+        let asset = SoftBodyAsset3d::try_new(
+            alloc::vec![Vec3::ZERO],
+            alloc::vec![1.],
+            alloc::vec![0.1],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let cfg = SoftBodyConfig3d::default();
+        let frame = Frame::new(
+            &asset,
+            BodyPose3d::new(origin + Vec3::X, Quat::IDENTITY),
+            cfg,
+        )
+        .unwrap();
+        let mut cache = CollidingShapeCache::new(&asset, cfg).unwrap();
+        cache
+            .determine_colliding_shapes(&mut world, &asset, cfg, &frame, 1. / 60., None)
+            .unwrap();
+        let rb = &cache.bodies[0];
+        let arm = frame.x[0] - rb.cur_com;
+        assert_eq!(arm, Vec3::X * 0.5);
+        let weight = rb.link_weight(Quat::IDENTITY, arm, Vec3::Y);
+        assert_eq!(weight, 1.25);
+        scatter_link_impulse(
+            &mut cache.bodies,
+            &cache.cross_responses,
+            0,
+            Quat::IDENTITY,
+            Vec3::Y,
+            arm.cross(Vec3::Y),
+        );
+        cache.flush_impulses(&mut world).unwrap();
+        let v = world.articulation_link_velocity(link).unwrap();
+        assert_eq!(v.angular, Vec3::Z * 0.5);
+        assert_eq!(v.linear + v.angular.cross(Vec3::X), Vec3::Y * weight);
+        (v.linear, v.angular)
+    };
+    assert_eq!(run(Vec3::ZERO), run(Vec3::X * 8_388_608.));
 }

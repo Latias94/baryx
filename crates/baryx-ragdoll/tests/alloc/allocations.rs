@@ -132,6 +132,11 @@ fn failed_multi_body_transitions() {
     pair_pool
         .activate(&mut world, 0, RagdollMode::Kinematic, &poses, &poses, dt)
         .unwrap();
+    pair_pool.prepare_step(&mut world, dt).unwrap();
+    world.step(dt).unwrap();
+    let before = COUNTER.counts();
+    pair_pool.finish_step(&mut world).unwrap();
+    assert_eq!(COUNTER.counts(), before);
     // A one-way surface prevents only the second migration to dynamic.
     let blocker = world
         .attach_shape(

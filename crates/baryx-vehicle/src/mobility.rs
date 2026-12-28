@@ -37,7 +37,7 @@ impl LinkSupport {
         world: &mut World3dCore<P>,
         id: ArticulationLinkId,
         point: P,
-    ) -> Result<(Self, Vec3, P)> {
+    ) -> Result<(Self, Vec3)> {
         let pose = world.articulation_link_pose(id)?;
         // The host's dry buoyancy sample exposes the COM offset from the inboard frame.
         let surface = BuoyancySurface3d::try_new(
@@ -48,10 +48,14 @@ impl LinkSupport {
         let dry = world.query_articulation_buoyancy(id, &surface)?;
         require(dry.submerged_volume == 0.)?;
         let offset = dry.relative_center_of_buoyancy;
-        let center = pose.p.add_f32(offset);
-        let arm = point.sub_to_f32(pose.p) - offset;
+
+        let arm = (point.sub_to_f32(pose.p) - offset).flush_subnormal();
         finite(arm.is_finite())?;
-        let inverse = narrow(world.articulation_link_spatial_response(id, center)?);
+        // The host scatters link_jacobian at the exact COM. Never round it to a world point.
+        let mut inverse =
+            narrow(world.articulation_link_spatial_response_at_com_offset(id, Vec3::ZERO)?)?;
+        let active = active_axes(&inverse);
+        restrict_axes(&mut inverse, active, active);
         validate_response(&inverse)?;
         Ok((
             Self {
@@ -59,7 +63,6 @@ impl LinkSupport {
                 inverse,
             },
             arm,
-            center,
         ))
     }
 
@@ -68,8 +71,26 @@ impl LinkSupport {
     }
 }
 
-fn narrow(block: [[f64; 6]; 6]) -> Response {
-    block.map(|row| row.map(|x| flush_subnormal_f32(x as f32)))
+fn narrow(block: [[f64; 6]; 6]) -> Result<Response> {
+    let m = block.map(|row| row.map(|x| flush_subnormal_f32(x as f32)));
+    finite(m.iter().flatten().all(|x| x.is_finite()))?;
+    Ok(m)
+}
+
+fn active_axes(m: &Response) -> [bool; 6] {
+    core::array::from_fn(|i| m[i][i] != 0.)
+}
+
+// A zero diagonal in a PSD matrix implies a zero row and column across the
+// entire coupled system. Apply this projection only to trusted host samples.
+fn restrict_axes(m: &mut Response, rows: [bool; 6], cols: [bool; 6]) {
+    for (row, active) in m.iter_mut().zip(rows) {
+        for (x, enabled) in row.iter_mut().zip(cols) {
+            if !active || !enabled {
+                *x = 0.;
+            }
+        }
+    }
 }
 
 fn apply_response(matrix: &Response, transpose: bool, arm: Vec3, impulse: Vec3) -> Motion {
@@ -289,11 +310,22 @@ impl LinkPair {
         wheels: [usize; 2],
         a: ArticulationLinkId,
         b: ArticulationLinkId,
-        centers: &[P; MAX_WHEELS],
+        links: &[Option<LinkSupport>; MAX_WHEELS],
     ) -> Result<Self> {
-        let [pa, pb] = wheels.map(|i| centers[i]);
-        let cross = narrow(world.articulation_cross_spatial_response(a, pa, b, pb)?);
-        finite(cross.iter().flatten().all(|x| x.is_finite()))?;
+        let [Some(src), Some(dst)] = wheels.map(|i| links[i].as_ref()) else {
+            return Err(PhysicsError::InvalidParameter);
+        };
+        let mut cross = narrow(world.articulation_cross_spatial_response_at_com_offset(
+            a,
+            Vec3::ZERO,
+            b,
+            Vec3::ZERO,
+        )?)?;
+        restrict_axes(
+            &mut cross,
+            active_axes(&dst.inverse),
+            active_axes(&src.inverse),
+        );
         Ok(Self { wheels, cross })
     }
 

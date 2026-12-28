@@ -168,7 +168,9 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             .ok_or(PhysicsError::InvalidHandle)?;
         if block.frame.prepared_tick != Some(world.step_index()) {
             // Historical responses cannot be rebound against a later world pose.
-            if block.frame.links.iter().flatten().any(|s| s.id.is_none()) {
+            let unbound = block.frame.links.iter().flatten().any(|s| s.id.is_none());
+            self.finish_step(world)?;
+            if unbound {
                 VehicleConstraint::<P>::edit_state(world, self.constraint_id, false)?
                     .retain_supports(|id| id.is_some());
             }
@@ -179,7 +181,11 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
         let frame = block.frame.clone();
         let count = block.pairs.len();
         let mut links = frame.links;
-        let mut centers = [P::default(); MAX_WHEELS];
+        let pose = world
+            .body_transform(self.chassis)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        let (_, chassis_com) = Mobility::sample(world, self.chassis, pose.p)?;
+
         for (i, wheel) in frame.wheels[..self.desc.wheels.len()].iter().enumerate() {
             if !wheel.grounded {
                 require(links[i].is_none())?;
@@ -189,28 +195,51 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             let owner = world
                 .shape_owner(shape)
                 .ok_or(PhysicsError::InvalidHandle)?;
-            require(wheel.contact_body == Some(owner))?;
+            require(wheel.contact_body == Some(owner) && owner != self.chassis)?;
+            let corner = frame.corners[i];
+            let force_point = self.desc.wheels[i]
+                .force_point
+                .map_or(wheel.contact_point, |p| pose.p.add_f32(pose.q.rotate(p)));
+            require(corner.arm == force_point.sub_to_f32(chassis_com).flush_subnormal())?;
             match world
                 .resolve_query_target(shape)
                 .ok_or(PhysicsError::InvalidHandle)?
             {
                 ResolvedQueryTarget3d::Rigid { body, .. } => {
-                    require(body == owner && links[i].is_none())?
+                    require(
+                        body == owner
+                            && links[i].is_none()
+                            && world.is_body_enabled(body) == Some(true),
+                    )?;
+                    let (ground, com) = Mobility::sample(world, body, wheel.contact_point)?;
+                    require(
+                        corner.ground_arm == wheel.contact_point.sub_to_f32(com).flush_subnormal(),
+                    )?;
+                    if corner.dynamic > 0. {
+                        require(
+                            world.body_type(body) == Some(BodyType::Dynamic)
+                                && corner.ground == ground,
+                        )?;
+                    } else {
+                        require(corner.ground == Mobility::default())?;
+                    }
                 }
                 ResolvedQueryTarget3d::ArticulationLink { link, .. } => {
                     let support = links[i].as_mut().ok_or(PhysicsError::InvalidParameter)?;
-                    require(frame.corners[i].dynamic == 0.)?;
-                    let (expected, _, center) =
-                        LinkSupport::sample(world, link, wheel.contact_point)?;
-                    require(support.inverse == expected.inverse)?;
+                    require(
+                        corner.dynamic == 0.
+                            && corner.ground == Mobility::default()
+                            && support.id.is_none_or(|id| id == link),
+                    )?;
+                    let (expected, arm) = LinkSupport::sample(world, link, wheel.contact_point)?;
+                    require(corner.ground_arm == arm && support.inverse == expected.inverse)?;
                     *support = expected;
-                    centers[i] = center;
                 }
             }
         }
         let mut index = 0;
         visit_pairs(&links, |wheels, a, b| {
-            let expected = LinkPair::sample(world, wheels, a, b, &centers)?;
+            let expected = LinkPair::sample(world, wheels, a, b, &links)?;
             let block = world
                 .user_constraint::<VehicleConstraint<P>>(self.constraint_id)
                 .ok_or(PhysicsError::InvalidHandle)?;
@@ -232,6 +261,16 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
     pub(crate) fn frame<'a>(&self, world: &'a World3dCore<P>) -> Result<&'a Frame<P>> {
         load_constraint_frame(world, self.constraint_id)
     }
+    // A tree can fail after the last solver callback. World snapshots restore
+    // the tree's quarantine bit even when the event list has been cleared.
+    pub(crate) fn live_frame(&self, world: &World3dCore<P>) -> Result<Frame<P>> {
+        let mut frame = self.frame(world)?.clone();
+        frame.retain_supports(&self.desc, |id| {
+            id.is_none_or(|link| patch::live_link_pose(world, link).is_some())
+        });
+        Ok(frame)
+    }
+
     pub(crate) fn store_frame(&self, world: &mut World3dCore<P>, frame: &Frame<P>) -> Result {
         store_constraint_frame(world, self.constraint_id, frame)
     }
@@ -386,10 +425,14 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
 
     /// Last wheel sample, including the pose and contact state restored by rollback.
     pub fn wheel_state(&self, world: &World3dCore<P>, index: usize) -> Result<WheelState3d<P>> {
-        self.frame(world)?.wheels[..self.desc.wheels.len()]
-            .get(index)
-            .copied()
-            .ok_or(PhysicsError::InvalidParameter)
+        let frame = self.frame(world)?;
+        require(index < self.desc.wheels.len())?;
+        if let Some(link) = frame.links[index].and_then(|s| s.id)
+            && patch::live_link_pose(world, link).is_none()
+        {
+            return Ok(self.live_frame(world)?.wheels[index]);
+        }
+        Ok(frame.wheels[index])
     }
 
     /// Correct the chassis and wheel samples together before preparing a tick.
@@ -547,6 +590,8 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
     ///
     /// Preparation reports elastic preload. The world publishes solved loads
     /// after coupling the rows with contacts and joints on every substep.
+    /// Call [Self::finish_step] after the shared world step to retire failed
+    /// supports from the raw constraint cache before serialization.
     pub fn prepare_step(
         &mut self,
         world: &mut World3dCore<P>,
@@ -554,6 +599,12 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
         input: VehicleInput,
     ) -> Result {
         self.advance(world, dt, Drive::Car(input), None)
+    }
+
+    /// Remove lost link witnesses and their pair blocks after a shared world step.
+    /// Wheel telemetry already excludes quarantined links without this call.
+    pub fn finish_step(&self, world: &mut World3dCore<P>) -> Result {
+        retire_failed_supports(world, self.constraint_id)
     }
 
     /// Prepares this vehicle and advances the world by a fixed tick. The
@@ -701,7 +752,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
         let _fp = DeterministicFpGuard::enter();
         finite(dt.is_finite())?;
         require((1.0e-8..=1.0e3).contains(&dt))?;
-        let previous = load_constraint_frame(world, self.constraint_id)?.clone();
+        let previous = self.live_frame(world)?;
         let mut frame = previous.clone();
         let mut drivetrain = load_constraint_drive(world, self.constraint_id)?;
         let tick = world.step_index();
@@ -924,13 +975,12 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                 bike.filter(&mut frame, dt, supported);
             }
 
-            let mut centers = [P::default(); MAX_WHEELS];
             for (i, id) in link_ids.into_iter().enumerate() {
                 frame.links[i] = if let Some(id) = id {
-                    let (support, arm, center) =
+                    let (support, arm) =
                         LinkSupport::sample(world, id, frame.wheels[i].contact_point)?;
                     frame.corners[i].ground_arm = arm;
-                    centers[i] = center;
+
                     Some(support)
                 } else {
                     None
@@ -940,7 +990,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             visit_pairs(&frame.links, |wheels, a, b| {
                 contacts
                     .pairs
-                    .push(LinkPair::sample(world, wheels, a, b, &centers)?);
+                    .push(LinkPair::sample(world, wheels, a, b, &frame.links)?);
                 Ok(())
             })?;
             let hook_wheels = contact_samples(desc, &frame, &previous, &patch_vels);
@@ -1054,18 +1104,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                 world.step_with_scheduler(dt, scheduler)?;
                 // A tree can fail after the solver's initial live-link synchronization.
                 if !world.events().quarantined.is_empty() {
-                    let failed = &world.events().quarantined;
-                    let stored = load_constraint_frame(world, self.constraint_id)?;
-                    let lost = core::array::from_fn::<_, MAX_WHEELS, _>(|i| {
-                        let owner = stored.wheels[i].contact_body;
-                        stored.links[i]?
-                            .id
-                            .filter(|_| failed.iter().any(|e| Some(e.body_id) == owner))
-                    });
-                    if lost.iter().any(Option::is_some) {
-                        VehicleConstraint::<P>::edit_state(world, self.constraint_id, false)?
-                            .retain_supports(|id| !lost.contains(&id));
-                    }
+                    retire_failed_supports(world, self.constraint_id)?;
                 }
                 if !staged_parked || world.is_body_awake(self.chassis) != Some(false) {
                     final_pose =
@@ -1097,6 +1136,23 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             Ok(())
         })
     }
+}
+
+fn retire_failed_supports<P: WorldPos3 + 'static>(
+    world: &mut World3dCore<P>,
+    id: baryx_3d::UserConstraintId,
+) -> Result {
+    let frame = load_constraint_frame(world, id)?;
+    let lost = frame.links.map(|support| {
+        support?
+            .id
+            .filter(|&link| patch::live_link_pose(world, link).is_none())
+    });
+    if lost.iter().any(Option::is_some) {
+        VehicleConstraint::<P>::edit_state(world, id, false)?
+            .retain_supports(|link| link.is_none() || !lost.contains(&link));
+    }
+    Ok(())
 }
 
 fn contact_requires_wake<P: WorldPos3>(
@@ -1758,6 +1814,11 @@ macro_rules! controller_api {
                 self.vehicle.restore_prepared_supports(world)
             }
 
+            /// Retire failed support links after the shared world step, before serialization.
+            pub fn finish_step(&self, world: &mut World3dCore<P>) -> Result {
+                self.vehicle.finish_step(world)
+            }
+
             /// Validates and registers this controller with the given solver order.
             /// Register before taking snapshots and keep the controller with this world.
             pub fn register(
@@ -1871,12 +1932,17 @@ macro_rules! controller_api {
                     .ok_or(PhysicsError::InvalidHandle)?;
                 let mut state = $state {
                     config: self.vehicle.config,
-                    frame: block.frame.clone(),
+                    frame: self.vehicle.live_frame(world)?,
                     pairs: [crate::mobility::LinkPair::default(); $cap * ($cap - 1) / 2],
-                    pair_count: block.pairs.len(),
+                    pair_count: 0,
                 };
-                require(state.pair_count <= state.pairs.len())?;
-                state.pairs[..state.pair_count].copy_from_slice(&block.pairs);
+                require(block.pairs.len() <= state.pairs.len())?;
+                for pair in &block.pairs {
+                    if pair.wheels.iter().all(|&i| state.frame.links[i].is_some()) {
+                        state.pairs[state.pair_count] = *pair;
+                        state.pair_count += 1;
+                    }
+                }
                 Ok(state)
             }
 
@@ -2034,7 +2100,11 @@ fn car_on_decks(offsets: &[f32]) -> (baryx_3d::World3d, VehicleController3d) {
             let mut road = shape();
             road.local_transform.p = Vec3::new(x, 0., z);
             world.attach_articulation_shape(link, road).unwrap();
-            wheels.push(crate::WheelDesc3d::new(Vec3::new(x, 0., z)));
+            let mut wheel = crate::WheelDesc3d::new(Vec3::new(x, 0., z));
+            if z < 0. && i == 1 {
+                wheel.probe = crate::WheelProbeMode::SphereCast;
+            }
+            wheels.push(wheel);
         }
     }
     let car =
@@ -2105,6 +2175,16 @@ fn sleeping_post_tick_import_retires_unbound_supports_without_waking() {
 
 #[test]
 fn quarantining_one_deck_preserves_the_other_decks_wheels_and_pair() {
+    check_deck_quarantine(false);
+}
+
+#[test]
+fn split_step_quarantine_preserves_live_deck_and_exposes_floor() {
+    check_deck_quarantine(true);
+}
+
+#[cfg(test)]
+fn check_deck_quarantine(split: bool) {
     let (mut world, mut car) = car_on_decks(&[-1., 1.]);
     let dt = 1. / 60.;
     let mut before = baryx_3d::World3dSnapshot::default();
@@ -2126,6 +2206,10 @@ fn quarantining_one_deck_preserves_the_other_decks_wheels_and_pair() {
     assert!(filtered.frame.wheels[..2].iter().all(|w| !w.grounded));
     assert_eq!(&filtered.frame.wheels[2..4], &block.frame.wheels[2..4]);
     world.restore_snapshot(&before).unwrap();
+    if split {
+        car.prepare_step(&mut world, dt, Default::default())
+            .unwrap();
+    }
     world
         .set_articulation_link_external_wrench(
             bad,
@@ -2135,10 +2219,32 @@ fn quarantining_one_deck_preserves_the_other_decks_wheels_and_pair() {
             },
         )
         .unwrap();
-    car.step(&mut world, dt, Default::default()).unwrap();
+    if split {
+        world.step(dt).unwrap();
+    } else {
+        car.step(&mut world, dt, Default::default()).unwrap();
+    }
     let events = &world.events().quarantined;
     assert_eq!(events.len(), 1, "{events:?}, failed deck {owner:?}");
     assert_eq!(events[0].body_id, owner);
+    if split {
+        world.capture_snapshot(&mut before);
+        for restored in [false, true] {
+            if restored {
+                world.restore_snapshot(&before).unwrap();
+            }
+            for i in 0..4 {
+                assert_eq!(car.wheel_state(&world, i).unwrap().grounded, i >= 2);
+            }
+            let block = world
+                .user_constraint::<VehicleConstraint<Vec3>>(id)
+                .unwrap();
+            assert_eq!(block.pairs, [expected]);
+            assert!(block.frame.wheels[..2].iter().all(|w| !w.grounded));
+            assert!(block.frame.links[..2].iter().all(Option::is_none));
+        }
+        car.finish_step(&mut world).unwrap();
+    }
     let block = world
         .user_constraint::<VehicleConstraint<Vec3>>(id)
         .unwrap();
@@ -2150,6 +2256,32 @@ fn quarantining_one_deck_preserves_the_other_decks_wheels_and_pair() {
         [2, 3].map(|i| block.frame.links[i].unwrap().id.unwrap()),
         healthy
     );
+    if split {
+        use baryx_3d::{BodyDesc3d, Box3d, Shape3d, ShapeDesc3d};
+        let floor = world
+            .create_body(BodyDesc3d::static_at(Vec3::new(0., -0.1, -1.)))
+            .unwrap();
+        world
+            .attach_shape(
+                floor,
+                ShapeDesc3d::new(Shape3d::Box(
+                    Box3d::try_new(Vec3::new(2., 0.1, 0.5)).unwrap(),
+                )),
+            )
+            .unwrap();
+        car.set_friction_combiner(Some(Arc::new(move |hit: &crate::WheelSurfaceContact| {
+            assert_ne!(hit.ground_body, owner);
+            (1., 1.)
+        })));
+        car.prepare_step(&mut world, dt, Default::default())
+            .unwrap();
+        for i in 0..2 {
+            assert_eq!(
+                car.wheel_state(&world, i).unwrap().contact_body,
+                Some(floor)
+            );
+        }
+    }
 }
 
 #[test]
@@ -2235,4 +2367,111 @@ fn prepared_supports_reject_wrong_owners_and_spurious_rigid_link_records() {
         assert!(car.restore_prepared_supports(&mut world).is_err());
         assert_eq!(car.frame(&world).unwrap(), &before);
     }
+}
+
+#[test]
+fn forged_ground_arm_rejects_the_entire_prepared_payload() {
+    use baryx_3d::{BodyDesc3d, Box3d, Shape3d, ShapeDesc3d};
+    for rigid in [false, true] {
+        let (mut world, mut car) = car_on_decks(&[0.]);
+        if rigid {
+            let deck = world
+                .create_body(BodyDesc3d::dynamic_at(Vec3::X + Vec3::Y * 0.2))
+                .unwrap();
+            world
+                .attach_shape(
+                    deck,
+                    ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.1)).unwrap())),
+                )
+                .unwrap();
+        }
+        car.prepare_step(&mut world, 1. / 60., Default::default())
+            .unwrap();
+        car.restore_prepared_supports(&mut world).unwrap();
+        let id = car.constraint_id();
+        let block = world
+            .user_constraint_mut::<VehicleConstraint<Vec3>>(id)
+            .unwrap();
+        assert_eq!(block.frame.corners[1].dynamic > 0., rigid);
+        block.frame.corners[1].ground_arm += Vec3::X;
+        let codec = crate::state::FrameCodec::new(car.config, &car.desc, block.frame.controls);
+        let mut bytes = Vec::new();
+        codec.visit(&block.frame, &block.pairs, |x| {
+            bytes.extend_from_slice(&x.to_le_bytes())
+        });
+        (block.frame, block.pairs) = codec.decode(&bytes).unwrap();
+        let before = block.clone();
+        assert_eq!(
+            car.restore_prepared_supports(&mut world),
+            Err(PhysicsError::InvalidParameter)
+        );
+        let block = world
+            .user_constraint::<VehicleConstraint<Vec3>>(id)
+            .unwrap();
+        assert_eq!(block.frame, before.frame);
+        assert_eq!(block.pairs, before.pairs);
+    }
+}
+
+#[test]
+fn flushed_hinge_axis_is_absent_from_self_and_cross_responses_after_rebind() {
+    use baryx_3d::{
+        ArticulationJoint, ArticulationTree, Base, BodyDesc3d, Box3d, JointState, LinkBody,
+        Shape3d, ShapeDesc3d, Transform3, World3d,
+    };
+    let mut world = World3d::new();
+    let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+    let hinge = ArticulationJoint::Revolute {
+        axis: Vec3::Z,
+        limits: None,
+        drive: None,
+    };
+    let body = LinkBody::from_diagonal(1., Vec3::X * 1e-11, Vec3::ONE);
+    tree.add_link(0, Transform3::IDENTITY, body, hinge, JointState::default())
+        .unwrap();
+    tree.add_link(
+        1,
+        Transform3::IDENTITY,
+        body,
+        ArticulationJoint::Fixed,
+        JointState::default(),
+    )
+    .unwrap();
+    let tree = world.create_articulation(tree).unwrap();
+    let shape = || ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.1)).unwrap()));
+    let chassis = world
+        .create_body(BodyDesc3d::dynamic_at(Vec3::Y * 0.7))
+        .unwrap();
+    world.attach_shape(chassis, shape()).unwrap();
+    let mut wheels = Vec::new();
+    for (i, x) in [-1., 1.].into_iter().enumerate() {
+        let link = world.articulation_link(tree, i + 1).unwrap();
+        let mut road = shape();
+        road.local_transform.p = Vec3::X * x;
+        world.attach_articulation_shape(link, road).unwrap();
+        wheels.push(crate::WheelDesc3d::new(Vec3::X * x));
+    }
+    let mut car =
+        VehicleController3d::register(&mut world, 1, chassis, VehicleDesc3d::new(wheels)).unwrap();
+    car.prepare_step(&mut world, 1. / 60., Default::default())
+        .unwrap();
+    let block = world
+        .user_constraint_mut::<VehicleConstraint<Vec3>>(car.constraint_id())
+        .unwrap();
+    for m in [
+        block.frame.links[0].unwrap().inverse,
+        block.frame.links[1].unwrap().inverse,
+        block.pairs[0].cross,
+    ] {
+        assert_eq!(m[1], [0.; 6]);
+        assert!(m.iter().all(|row| row[1] == 0.));
+        assert!(m[5][5] > 0.);
+    }
+    let codec = crate::state::FrameCodec::new(car.config, &car.desc, block.frame.controls);
+    let mut bytes = Vec::new();
+    codec.visit(&block.frame, &block.pairs, |x| {
+        bytes.extend_from_slice(&x.to_le_bytes())
+    });
+    (block.frame, block.pairs) = codec.decode(&bytes).unwrap();
+    car.restore_prepared_supports(&mut world).unwrap();
 }

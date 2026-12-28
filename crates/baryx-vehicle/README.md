@@ -76,8 +76,11 @@ fn main() -> Result<(), PhysicsError> {
 ## Rollback and steady-state allocation
 
 Register each controller with an enabled dynamic chassis before taking world snapshots.
-Call `prepare_step` once per controller per tick and then step the world, or call `step`
-/ `step_with_stage_hooks` to advance one vehicle and the world together. Failed calls roll back
+In shared worlds, call `prepare_step` on each controller, step the world once, then call
+`finish_step` on each controller before saving. Wheel telemetry filters quarantined links
+immediately. The final call also removes their cached witnesses and pair blocks from the
+world-owned constraint. For a single vehicle, `step` and `step_with_stage_hooks` handle all
+three stages. Failed calls roll back
 the core transaction, including all vehicle frames, solver caches, and published events. Reapply the same inputs when replaying.
 
 Controllers reuse query, contact, and core checkpoint buffers after warm-up, including

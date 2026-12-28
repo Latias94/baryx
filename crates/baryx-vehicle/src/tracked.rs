@@ -310,7 +310,7 @@ impl<P: WorldPos3 + 'static> TrackedVehicleController3d<P> {
     /// Reads both track banks including changes from rollback and origin shifts.
     pub fn telemetry(&self, world: &World3dCore<P>) -> Result<TrackedVehicleTelemetry3d<P>> {
         let _fp = DeterministicFpGuard::enter();
-        let frame = self.vehicle.frame(world)?;
+        let frame = self.vehicle.live_frame(world)?;
         let n = self.desc.roadwheels_per_side;
         let bank = |start: usize| {
             let wheels = &frame.wheels[start..start + n];

@@ -1,7 +1,7 @@
 use baryx_3d::{
-    Aabb3, BodyId, BodyPose3d, BodyType, DVec3, Quat, QueryFilter3d, QueryTarget3d,
-    ResolvedQueryTarget3d, Shape3d, ShapeCastScratch3d, ShapeCastStatus, ShapeId, Transform3, Vec3,
-    World3dCore, WorldPos3,
+    Aabb3, BodyId, BodyPose3d, BodyType, DVec3, ImpulseTarget3d, PointImpulse3d, Quat,
+    QueryFilter3d, QueryTarget3d, ResolvedQueryTarget3d, Shape3d, ShapeCastScratch3d,
+    ShapeCastStatus, ShapeId, Transform3, Vec3, World3dCore, WorldPos3,
     geom::{PointProjection3d, project_point_3d},
 };
 use baryx_foundation::math::{
@@ -66,6 +66,19 @@ struct ProbeRay<P> {
     normal: Vec3,
 }
 
+// Published leaves can survive quarantine. Test participation before ranking
+// a hit or running any material callbacks, just like soft-body coupling.
+pub(crate) fn live_link_pose<P: WorldPos3>(
+    world: &World3dCore<P>,
+    link: baryx_3d::ArticulationLinkId,
+) -> Option<BodyPose3d<P>> {
+    let pose = world.articulation_link_pose(link).ok()?;
+    world
+        .point_velocity_target(ImpulseTarget3d::Link(link), pose.p)
+        .ok()?;
+    Some(pose)
+}
+
 // Keep the filtered rigid collector for backfaces, rejected walls and terrain IDs.
 // Mixed queries break exact ties in favor of rigid bodies.
 fn probe_ray<P: WorldPos3>(
@@ -108,6 +121,9 @@ fn probe_ray<P: WorldPos3>(
         Aabb3::from_f64_offset(bounds, origin),
         filter,
         |link, sid, desc, tf| {
+            if live_link_pose(world, link).is_none() {
+                return;
+            }
             let Some(h) = baryx_geom3d::raycast_shape_3d_with_options(
                 &desc.shape,
                 tf,
@@ -253,7 +269,7 @@ impl Probe {
                 filter,
                 |link, sid, desc, tf| {
                     let target = QueryTarget3d::ArticulationLink(link);
-                    let Ok(link_pose) = query.articulation_link_pose(link) else {
+                    let Some(link_pose) = live_link_pose(query, link) else {
                         return;
                     };
                     let relative = (link_pose.p.to_dvec3() - origin)
@@ -460,6 +476,7 @@ impl Probe {
         let mount = BodyPose3d::new(pose.p.add_f32(pose.q.rotate(desc.mount)), steered);
         let predicted = if context.predict
             && let (Some(body), Some(shape_id)) = (old.contact_body, old.shape_id)
+            && world.shape_owner(shape_id) == Some(body)
             && world.body_type(body) == Some(BodyType::Static)
             && world.is_body_enabled(body) == Some(true)
             && world.shape(shape_id).is_some_and(|s| !s.is_sensor)
@@ -627,7 +644,7 @@ impl Probe {
         wheel.suspension_length = clamp_f32(length, suspension.min_length, suspension.max_length);
         wheel.compression = max_zero_f32(compression);
         let mut c = Corner {
-            arm: force_point.sub_to_f32(context.com),
+            arm: force_point.sub_to_f32(context.com).flush_subnormal(),
             forward,
             right,
             alignment: max_f32(0.5, normal.dot(up)),
@@ -642,26 +659,20 @@ impl Probe {
         let mut ext = CornerExt::default();
         let ground_v = target_velocity(world, target, hit.point, context.dt)?;
         let v = world.try_velocity_at_point(context.chassis, force_point)? - ground_v;
-        let body_type = match target {
-            ResolvedQueryTarget3d::Rigid { body, .. } => world.body_type(body),
-            ResolvedQueryTarget3d::ArticulationLink { .. } => None,
-        };
-        match body_type {
-            Some(BodyType::Dynamic) => {
-                if load > 0.
-                    || v.dot(normal) < 0.
-                    || world.gravity() != Vec3::ZERO
-                    || context.has_gravity_override
-                    || world.is_body_awake(hit.body) == Some(true)
+        if let ResolvedQueryTarget3d::Rigid { body, .. } = target {
+            let (ground, com) = Mobility::sample(world, body, hit.point)?;
+            c.ground_arm = hit.point.sub_to_f32(com).flush_subnormal();
+            finite(c.ground_arm.is_finite())?;
+            match world.body_type(body) {
+                Some(BodyType::Dynamic)
+                    if load > 0.
+                        || v.dot(normal) < 0.
+                        || world.gravity() != Vec3::ZERO
+                        || context.has_gravity_override
+                        || world.is_body_awake(body) == Some(true) =>
                 {
-                    let origin = world
-                        .body_transform(hit.body)
-                        .ok_or(baryx_3d::PhysicsError::InvalidHandle)?
-                        .p;
-                    let (ground, com) = Mobility::sample(world, hit.body, origin)?;
                     c.dynamic = 1.;
                     c.ground = ground;
-                    c.ground_arm = hit.point.sub_to_f32(com);
                     if context.rubble_mass_ratio_threshold > 0.0 {
                         let chassis_inv = normal.dot(context.chassis_mobility.translate(normal));
                         let ground_inv = normal.dot(ground.translate(normal));
@@ -678,9 +689,9 @@ impl Probe {
                         }
                     }
                 }
+                Some(BodyType::Kinematic) => c.prescribed = ground_v,
+                _ => {}
             }
-            Some(BodyType::Kinematic) => c.prescribed = ground_v,
-            _ => {}
         }
         let patch_velocity = Vec2::new(v.dot(forward), v.dot(right));
         if old.shape_id == wheel.shape_id

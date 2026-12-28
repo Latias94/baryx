@@ -58,14 +58,18 @@ impl RagdollInstance3d {
 
     // Detached participant validation has no world reference. Check the paired
     // world as well before using a restored handle for any mutation. Missing
-    // handles still go through the normal broken-joint reconciliation path.
-    fn check_joint_owners<P: WorldPos3>(&self, world: &World3dCore<P>) -> Res {
+    // handles are reported separately so finish_step can reconcile them.
+    fn check_joint_owners<P: WorldPos3>(&self, world: &World3dCore<P>) -> Res<bool> {
+        let mut missing = false;
         for j in 0..self.joints.len() {
-            if let Some(desc) = self.state.live_joint(j).and_then(|id| world.joint_desc(id)) {
-                self.check_joint_owner(j, desc)?;
+            if let Some(id) = self.state.live_joint(j) {
+                match world.joint_desc(id) {
+                    Some(desc) => self.check_joint_owner(j, desc)?,
+                    None => missing = true,
+                }
             }
         }
-        Ok(())
+        Ok(missing)
     }
 
     /// Persistent body IDs in bone order, including disabled limbs.
@@ -436,6 +440,8 @@ impl<P: WorldPos3> RagdollPool3d<P> {
     }
 
     /// Restores a checkpoint after its matching world snapshot has been installed.
+    /// For a shared world, capture both snapshots only after calling [Self::prepare_step]
+    /// on every pool, stepping the world once, and calling [Self::finish_step] on every pool.
     /// Every live joint must exist in that world and connect the expected ordered
     /// bone pair. A mismatch leaves the entire pool unchanged.
     pub fn restore_with_world(&mut self, world: &World3dCore<P>, bytes: &[u8]) -> Res {
@@ -1181,6 +1187,9 @@ impl<P: WorldPos3> RagdollPool3d<P> {
 
     /// Publish changed motor targets, evaluate dual-space `PhysicsControl` balance forces and
     /// gravity compensation torques, and advance hit-reaction recovery timers once before stepping.
+    ///
+    /// With multiple pools, call this on each pool, then call `world.step(dt)` once.
+    /// Call [Self::finish_step] on every pool before capturing world and pool snapshots.
     pub fn prepare_step(&mut self, world: &mut World3dCore<P>, dt: f32) -> Res {
         let needs_world_mutation = self.preflight_prepare(world, dt)?;
         let tick = world.step_index();
@@ -1363,13 +1372,44 @@ impl<P: WorldPos3> RagdollPool3d<P> {
         })
     }
 
+    /// Reconcile broken joints and collision exclusions after a shared world step.
+    /// Call once per pool after the host steps the world and before taking snapshots.
+    /// Repeated calls are harmless. Intact pools need no transaction or allocation.
+    pub fn finish_step(&mut self, world: &mut World3dCore<P>) -> Res {
+        let mut missing = false;
+        for instance in &self.state.slots {
+            if instance.mode() == RagdollMode::Parked {
+                continue;
+            }
+            // The event list only covers the most recent tick. Also catch joints
+            // removed by the host, and validate surviving braces before cutting.
+            missing |= instance.check_joint_owners(world)?;
+        }
+        if !missing {
+            return Ok(());
+        }
+        for (instance, journal) in self.state.slots.iter().zip(&mut self.slot_journals) {
+            journal.capture(&instance.state);
+        }
+        let result = world.try_core_transaction(&mut self.checkpoint, |world| {
+            sync_active_joints(world, &self.asset, &mut self.state.slots)
+        });
+        if result.is_err() {
+            for (instance, journal) in self.state.slots.iter_mut().zip(&self.slot_journals) {
+                journal.restore(&mut instance.state);
+            }
+        }
+        result
+    }
+
     /// Drives and steps a world containing this pool on the calling thread.
     pub fn step(&mut self, world: &mut World3dCore<P>, dt: f32) -> Res {
         self.step_with_scheduler(world, dt, &InlineScheduler)
     }
 
     /// Drives and steps using the given scheduler. With several pools or other filters,
-    /// call each pool's [Self::prepare_step], then step the world once.
+    /// call each pool's [Self::prepare_step], step the world once, then call each
+    /// pool's [Self::finish_step] before capturing any snapshots.
     pub fn step_with_scheduler(
         &mut self,
         world: &mut World3dCore<P>,
@@ -1411,11 +1451,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                 return result;
             }
             if !world.events().broken_joints.is_empty() {
-                for instance in &mut self.state.slots {
-                    if instance.mode() != RagdollMode::Parked {
-                        sync_broken_joints(world, &self.asset, instance)?;
-                    }
-                }
+                return self.finish_step(world);
             }
             return Ok(());
         }
@@ -1435,11 +1471,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             )?;
             world.step_with_scheduler(dt, scheduler)?;
             if !world.events().broken_joints.is_empty() {
-                for instance in &mut self.state.slots {
-                    if instance.mode() != RagdollMode::Parked {
-                        sync_broken_joints(world, &self.asset, instance)?;
-                    }
-                }
+                sync_active_joints(world, &self.asset, &mut self.state.slots)?;
             }
             Ok(())
         });
@@ -1585,6 +1617,19 @@ fn needs_joint_journal<P: WorldPos3>(
             .joint_desc(id)
             .is_none_or(|desc| desc.break_force.is_some() || desc.break_torque.is_some())
     })
+}
+
+fn sync_active_joints<P: WorldPos3>(
+    world: &mut World3dCore<P>,
+    asset: &RagdollAsset3d,
+    instances: &mut [RagdollInstance3d],
+) -> Res {
+    for instance in instances {
+        if instance.mode() != RagdollMode::Parked {
+            sync_broken_joints(world, asset, instance)?;
+        }
+    }
+    Ok(())
 }
 
 fn sync_broken_joints<P: WorldPos3>(

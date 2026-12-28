@@ -22,7 +22,8 @@
 //! Vehicles use `+Z` forward, `+Y` up, and `+X` right in chassis-local space. Wheels are
 //! virtual and should have no corresponding collision shapes. Register every controller
 //! before taking rollback snapshots. Use [`VehicleController3d::prepare_step`] before the
-//! world's fixed tick to compose several controllers, or [`VehicleController3d::step`] /
+//! world's fixed tick and [`VehicleController3d::finish_step`] afterward to remove
+//! quarantined link caches before saving a shared world. Use [`VehicleController3d::step`] /
 //! [`VehicleController3d::step_with_stage_hooks`] for a single vehicle. Reapply the same tick
 //! inputs when replaying a snapshot.
 //!
@@ -78,6 +79,8 @@
 //!         bike.prepare_stored(world, dt)?;
 //!         tank.prepare_step(world, dt, pivot)?;
 //!         world.step(dt)?;
+//!         bike.finish_step(world)?;
+//!         tank.finish_step(world)?;
 //!     }
 //!     Ok(())
 //! }
