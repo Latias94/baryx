@@ -801,11 +801,12 @@ impl<P: WorldPos3> World3dCore<P> {
                 || (!(first
                     && (walls
                         || region.intersects(leaf.bounds)
-                            && moving.kinematic_leaves.iter().any(|kin| {
-                                moving.targets[kin.leaf_id as usize].1 > 0.
-                                    && kin.filter.matches(leaf.filter)
-                                    && kin.bounds.intersects(leaf.bounds)
-                            })))
+                            && moving
+                                .moving_kinematic_bodies
+                                .iter()
+                                .any(|(bounds, filter)| {
+                                    filter.matches(leaf.filter) && bounds.intersects(leaf.bounds)
+                                })))
                     && !scratch.carried_moved[i])
             {
                 continue;

@@ -276,30 +276,31 @@ pub(super) fn reduce_cluster_points(pts: &mut [ManifoldPoint3d], count: usize, n
                 span = d;
             }
         }
-        let side = wide(n).cross(wide(pts[last].point) - start);
+        let dir = wide(pts[last].point) - start;
+        let side = wide(n).cross(dir);
         if pts.iter().all(|q| {
             let h = side.dot(wide(q.point) - start);
             h * h <= f64::from(CONTACT_DEDUP_SQ) * span
         }) {
-            let ends = [pts[first], pts[last]];
-            pts[..2].copy_from_slice(&ends);
-            return 2;
+            return reduce_collinear_points(pts, first, start, dir);
         }
         return unique;
     }
     let p = wide(pts[first].point);
     let mut best = 0.;
-    let mut ids = [first; 4];
+    let mut best_diag = first;
+    let mut best_l = first;
+    let mut best_h = first;
     let mut length = 0.;
-    // For each diagonal the two triangle areas are independent. The extrema
-    // on either side give the maximum sum, including a triangular footprint.
+    // For each diagonal the two triangle areas are independent. Strict opposite
+    // signs keep exact triangle/quad areas without pulling in a same-side point.
     for (i, q) in pts.iter().enumerate() {
         let dx = wide(q.point) - p;
         let side = wide(n).cross(dx);
         if i == first {
             continue;
         }
-        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut lo, mut hi) = (0., 0.);
         let (mut l, mut h) = (first, first);
         for (j, r) in pts.iter().enumerate() {
             if i == j || j == first {
@@ -310,7 +311,7 @@ pub(super) fn reduce_cluster_points(pts: &mut [ManifoldPoint3d], count: usize, n
                 lo = signed;
                 l = j;
             }
-            if signed >= hi {
+            if signed > hi {
                 hi = signed;
                 h = j;
             }
@@ -319,15 +320,65 @@ pub(super) fn reduce_cluster_points(pts: &mut [ManifoldPoint3d], count: usize, n
         if score > best || (score == best && dx.length_squared() > length) {
             best = score;
             length = dx.length_squared();
-            ids = [first, l, i, h];
+            best_diag = i;
+            best_l = l;
+            best_h = h;
         }
     }
     if best <= 0. {
-        let endpoints = [pts[first], pts[ids[2]]];
-        pts[..2].copy_from_slice(&endpoints);
-        return 2;
+        let dir = wide(pts[best_diag].point) - p;
+        return reduce_collinear_points(pts, first, p, dir);
     }
-    let quad = ids.map(|i| pts[i]);
-    pts[..4].copy_from_slice(&quad);
-    4
+    let mut out = [pts[first]; 4];
+    let mut kept = 1;
+    if best_l != first {
+        out[kept] = pts[best_l];
+        kept += 1;
+    }
+    out[kept] = pts[best_diag];
+    kept += 1;
+    if best_h != first {
+        out[kept] = pts[best_h];
+        kept += 1;
+    }
+    pts[..kept].copy_from_slice(&out[..kept]);
+    kept
+}
+
+fn reduce_collinear_points(
+    pts: &mut [ManifoldPoint3d],
+    first: usize,
+    start: baryx_foundation::math::DVec3,
+    dir: baryx_foundation::math::DVec3,
+) -> usize {
+    let mut lo_i = first;
+    let mut hi_i = first;
+    let mut lo_t = 0.;
+    let mut hi_t = 0.;
+    for (i, q) in pts.iter().enumerate() {
+        let t = (wide(q.point) - start).dot(dir);
+        if t < lo_t {
+            lo_t = t;
+            lo_i = i;
+        }
+        if t > hi_t {
+            hi_t = t;
+            hi_i = i;
+        }
+    }
+    if lo_i == hi_i {
+        pts[0] = pts[first];
+        return 1;
+    }
+    if first != lo_i
+        && first != hi_i
+        && pts[first].separation < min_f32(pts[lo_i].separation, pts[hi_i].separation) - LINEAR_SLOP
+    {
+        let triple = [pts[lo_i], pts[first], pts[hi_i]];
+        pts[..3].copy_from_slice(&triple);
+        return 3;
+    }
+    let ends = [pts[lo_i], pts[hi_i]];
+    pts[..2].copy_from_slice(&ends);
+    2
 }

@@ -60,6 +60,7 @@ pub(super) struct CcdScratch {
 #[derive(Default)]
 struct MovingShapes {
     moving_kinematic_bounds: Option<Aabb3>,
+    moving_kinematic_bodies: Vec<(Aabb3, CollisionFilter)>,
     kinematic_leaves: Vec<Bvh4Leaf3d>,
     leaves: Vec<Bvh4Leaf3d>,
     targets: Vec<(u32, f32)>,
@@ -194,6 +195,7 @@ impl CcdScratch {
         reserve(&mut self.versions, bodies)?;
         reserve(&mut self.recasts, shapes)?;
         reserve(&mut self.recast_count, bodies)?;
+        reserve(&mut self.moving.moving_kinematic_bodies, bodies)?;
         reserve(&mut self.moving.kinematic_leaves, shapes)?;
         reserve(&mut self.pushes, bodies)?;
         reserve(&mut self.carried_bodies, bodies)?;
@@ -220,6 +222,7 @@ impl CcdScratch {
 impl MovingShapes {
     fn clear(&mut self) {
         self.leaves.clear();
+        self.moving_kinematic_bodies.clear();
         self.kinematic_leaves.clear();
         self.targets.clear();
         self.moving_kinematic_bounds = None;
@@ -243,6 +246,7 @@ impl MovingShapes {
                 continue;
             }
             let path = solver.path(i);
+            let mut kin_body: Option<(Aabb3, CollisionFilter)> = None;
             let mut cursor = b.head;
             while let Some(id) = cursor {
                 let sh = s.shape(id)?;
@@ -265,6 +269,16 @@ impl MovingShapes {
                         self.moving_kinematic_bounds
                             .map_or(bounds, |a| a.union(bounds)),
                     );
+                    kin_body = Some(match kin_body {
+                        None => (bounds, d.filter),
+                        Some((a, f)) => (
+                            a.union(bounds),
+                            CollisionFilter {
+                                memberships: f.memberships | d.filter.memberships,
+                                filters: f.filters | d.filter.filters,
+                            },
+                        ),
+                    });
                 }
                 if committed.is_some() && (!kinematic || solver.tracks.bullets) {
                     inflation.include(s.bounds(sh), bounds);
@@ -280,6 +294,9 @@ impl MovingShapes {
                 }
                 self.leaves.push(leaf);
                 self.targets.push((id.index, swept.travel));
+            }
+            if let Some(entry) = kin_body {
+                self.moving_kinematic_bodies.push(entry);
             }
         }
         if self.leaves.len() > LINEAR_TARGETS {

@@ -341,7 +341,7 @@ pub(super) fn clip_polygon<'a>(
     }
     let m = reference.len();
     for i in 0..m {
-        if count < 2 {
+        if count == 0 {
             return Some(&[]);
         }
         let p = wide(reference[i]);

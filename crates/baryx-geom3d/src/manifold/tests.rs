@@ -699,4 +699,82 @@ mod oracle_tests {
         assert_eq!((m.points[0].feature_id.0 >> 16) & 0xff, 3, "{m:?}");
         assert!(abs_f32(m.depth() + 0.001) < 1.0e-5, "{m:?}");
     }
+
+    #[test]
+    fn clip_polygon_preserves_single_vertex_corner_touch() {
+        let reference = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ];
+        // Incident quad touches reference only at shared corner (1, 0, 1).
+        let incident = [
+            Vec3::new(1.0, 0.0, 1.0),
+            Vec3::new(2.0, 0.0, 1.0),
+            Vec3::new(2.0, 0.0, 2.0),
+            Vec3::new(1.0, 0.0, 2.0),
+        ];
+        let mut src = [super::clip::ClipVertex::default(); 16];
+        let mut dst = src;
+        let clipped = super::clip::clip_polygon(
+            &incident,
+            &reference,
+            Vec3::Y,
+            &mut src,
+            &mut dst,
+            |r, i| if r { i as u8 } else { 0x80 | i as u8 },
+        )
+        .unwrap();
+        assert_eq!(clipped.len(), 1);
+        let p = crate::precision::narrow(clipped[0].p);
+        assert!((p - Vec3::new(1.0, 0.0, 1.0)).length() < 1.0e-5, "{p:?}");
+    }
+
+    #[test]
+    fn reduce_cluster_points_preserves_collinear_span_and_exact_triangles() {
+        let pt = |x: f32, z: f32, sep: f32, id: u32| ManifoldPoint3d {
+            point: Vec3::new(x, 0.0, z),
+            separation: sep,
+            feature_id: FeatureId3d(id),
+            ..Default::default()
+        };
+        // 3 collinear samples where the midpoint is slightly deeper (within slop):
+        // the reducer must keep the full [0, 2] lever arm rather than dropping one end.
+        let mut col3 = [
+            pt(0.0, 0.0, -0.001, 1),
+            pt(1.0, 0.0, -0.002, 2),
+            pt(2.0, 0.0, -0.001, 3),
+        ];
+        let k3 = super::types::reduce_cluster_points(&mut col3, 3, Vec3::Y);
+        assert_eq!(k3, 2);
+        let span3 = abs_f32(col3[0].point.x - col3[1].point.x);
+        assert!(
+            abs_f32(span3 - 2.0) < 1.0e-5,
+            "collinear span lost: {col3:?}"
+        );
+
+        // 5 samples forming a triangle with two extra edge points: must emit the
+        // exact 3 triangle corners with no duplicate or redundant edge vertex.
+        let mut tri5 = [
+            pt(0.0, 0.0, -0.005, 1),
+            pt(1.0, 0.0, -0.004, 2),
+            pt(2.0, 0.0, -0.004, 3),
+            pt(1.0, 1.0, -0.004, 4),
+            pt(0.0, 2.0, -0.004, 5),
+        ];
+        let k5 = super::types::reduce_cluster_points(&mut tri5, 5, Vec3::Y);
+        assert_eq!(k5, 3, "expected 3 triangle corners: {:?}", &tri5[..k5]);
+        let mut xs: Vec<i32> = tri5[..k5]
+            .iter()
+            .map(|p| (p.point.x as i32) * 10 + (p.point.z as i32))
+            .collect();
+        xs.sort_unstable();
+        assert_eq!(
+            xs,
+            vec![0, 2, 20],
+            "wrong triangle corners: {:?}",
+            &tri5[..k5]
+        );
+    }
 }
