@@ -689,7 +689,7 @@ mod tests {
 
     #[test]
     fn box_trimesh_narrowphase_fast_path_matches_reference_and_cross_isa() {
-        use baryx_foundation::{bvh::CollisionFilter, math::Quat};
+        use baryx_foundation::math::Quat;
         let mut state = 0x5ac0_9e11u32;
         let mut random = || {
             state = state.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -758,9 +758,8 @@ mod tests {
                 };
                 let prepared = (extra == 0.).then(|| MeshBox::new(cube, at));
                 let mut expected = Vec::new();
-                mesh.bvh().query_aabb_with(
+                mesh.query_aabb_triangles(
                     padded(shape.compute_aabb(pose), limit, extra),
-                    CollisionFilter::ALL,
                     scalar,
                     |id| {
                         let face = mesh.surface_face(id);

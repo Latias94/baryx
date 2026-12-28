@@ -138,16 +138,9 @@ fn parts(
     };
     let area64 = [wide(area.min), wide(area.max)];
     match s {
-        Shape3d::TriMesh(mesh) => heightfield::visit_nearest(
-            mesh.bvh().nodes(),
-            mesh.bvh().leaves(),
-            area64,
-            &mut bound,
-            m,
-            |id, l| {
-                *l = shrink(f(&mesh.triangle(id as usize)));
-            },
-        ),
+        Shape3d::TriMesh(mesh) => mesh.visit_nearest(area64, &mut bound, m, |id, l| {
+            *l = shrink(f(&mesh.triangle(id as usize)));
+        }),
         Shape3d::HeightField(h) => heightfield::visit_nearest(
             h.blocks.nodes(),
             h.blocks.leaves(),

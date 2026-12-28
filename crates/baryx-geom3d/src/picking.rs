@@ -151,30 +151,6 @@ impl RayQuery {
             ..self
         }
     }
-    fn entry(self, b: Aabb3, limit: f64) -> Option<f64> {
-        let mut lo = 0.;
-        let mut hi = limit;
-        for (p, d, a, z) in [
-            (self.origin.x, self.dir.x, b.min.x, b.max.x),
-            (self.origin.y, self.dir.y, b.min.y, b.max.y),
-            (self.origin.z, self.dir.z, b.min.z, b.max.z),
-        ] {
-            let x = (a as f64 - p).next_down();
-            let y = (z as f64 - p).next_up();
-            if d == 0. {
-                if x > 0. || y < 0. {
-                    return None;
-                }
-            } else {
-                lo = max_f64(lo, min_f64(x / d, y / d).next_down());
-                hi = min_f64(hi, max_f64(x / d, y / d).next_up());
-                if lo > hi {
-                    return None;
-                }
-            }
-        }
-        Some(lo)
-    }
     pub fn walk(
         self,
         tree: &Bvh4Tree3d,
@@ -182,15 +158,28 @@ impl RayQuery {
         c: &mut dyn QueryCollector3d,
         mut leaf: impl FnMut(u32, &mut dyn QueryCollector3d) -> bool,
     ) -> bool {
-        dispatch_simd4(
+        self.walk_tree(
+            RayTree::Full(tree.nodes(), tree.leaves(), filter),
+            c,
+            &mut leaf,
+        )
+    }
+    fn walk_tree(
+        self,
+        tree: RayTree<'_>,
+        c: &mut dyn QueryCollector3d,
+        mut leaf: impl FnMut(u32, &mut dyn QueryCollector3d) -> bool,
+    ) -> bool {
+        walk_ray(
+            tree,
+            self.origin,
+            self.dir,
+            self.ray.max_t as f64,
             self.mode,
-            Walk {
-                q: self,
-                nodes: tree.nodes(),
-                leaves: tree.leaves(),
-                filter,
-                c,
-                leaf: &mut leaf,
+            |id, limit| {
+                let keep = leaf(id, c);
+                *limit = min_f64(*limit, c.max_t());
+                keep
             },
         )
     }
@@ -229,55 +218,144 @@ impl RayQuery {
         })
     }
 }
-struct Walk<'a, F> {
-    q: RayQuery,
-    nodes: &'a [Bvh4Node3d],
-    leaves: &'a [Bvh4Leaf3d],
-    filter: CollisionFilter,
-    c: &'a mut dyn QueryCollector3d,
-    leaf: &'a mut F,
+pub(crate) fn entry(origin: DVec3, dir: DVec3, b: Aabb3, limit: f64) -> Option<f64> {
+    let mut lo = 0.;
+    let mut hi = limit;
+    for (p, d, a, z) in [
+        (origin.x, dir.x, b.min.x, b.max.x),
+        (origin.y, dir.y, b.min.y, b.max.y),
+        (origin.z, dir.z, b.min.z, b.max.z),
+    ] {
+        let x = (a as f64 - p).next_down();
+        let y = (z as f64 - p).next_up();
+        if d == 0. {
+            if x > 0. || y < 0. {
+                return None;
+            }
+        } else {
+            lo = max_f64(lo, min_f64(x / d, y / d).next_down());
+            hi = min_f64(hi, max_f64(x / d, y / d).next_up());
+            if lo > hi {
+                return None;
+            }
+        }
+    }
+    Some(lo)
 }
-impl<F: FnMut(u32, &mut dyn QueryCollector3d) -> bool> Simd4Dispatch for Walk<'_, F> {
+pub(crate) enum RayTree<'a> {
+    Full(&'a [Bvh4Node3d], &'a [Bvh4Leaf3d], CollisionFilter),
+    Mesh(&'a TriMesh3d),
+}
+struct Walk<'a, F> {
+    tree: RayTree<'a>,
+    origin: DVec3,
+    dir: DVec3,
+    limit: f64,
+    leaf: F,
+}
+pub(crate) fn walk_ray(
+    tree: RayTree<'_>,
+    origin: DVec3,
+    dir: DVec3,
+    limit: f64,
+    mode: SimdMode,
+    leaf: impl FnMut(u32, &mut f64) -> bool,
+) -> bool {
+    dispatch_simd4(
+        mode,
+        Walk {
+            tree,
+            origin,
+            dir,
+            limit,
+            leaf,
+        },
+    )
+}
+impl<F: FnMut(u32, &mut f64) -> bool> Simd4Dispatch for Walk<'_, F> {
     type Output = bool;
     fn call<S: Simd4>(self, s: S) -> bool {
-        if self.nodes.is_empty() {
-            return true;
-        }
-        let q = self.q;
-        let limit = q.ray.max_t as f64;
+        let Walk {
+            tree,
+            origin,
+            dir,
+            mut limit,
+            mut leaf,
+        } = self;
+        let root = match tree {
+            RayTree::Full(nodes, _, _) => {
+                if nodes.is_empty() {
+                    return true;
+                }
+                0
+            }
+            RayTree::Mesh(m) => (m.accel.nodes.len() - 1) as u32,
+        };
         // Reject lanes outside the segment envelope before the precise f64 slab test.
-        let end = q.origin + (q.dir * limit);
+        let end = origin + (dir * limit);
         let span = |p: f64, e: f64| {
             let pad = (p.abs() + e.abs()) * 8. * f64::EPSILON;
             ((min_f64(p, e) - pad) as f32, (max_f64(p, e) + pad) as f32)
         };
-        let x = span(q.origin.x, end.x);
-        let y = span(q.origin.y, end.y);
-        let z = span(q.origin.z, end.z);
+        let x = span(origin.x, end.x);
+        let y = span(origin.y, end.y);
+        let z = span(origin.z, end.z);
         let mask = |a: &[f32; 4], b: &[f32; 4], (l, h): (f32, f32)| {
             s.mask_and(
                 s.cmp_le(s.load_f32s(a), s.splat_f32(h.next_up())),
                 s.cmp_ge(s.load_f32s(b), s.splat_f32(l.next_down())),
             )
         };
-        let mut stack = [(0., 0u32); 128];
+        let mut stack = [(0., root); 128];
         let mut len = 1;
         while len > 0 {
             len -= 1;
             let (near, id) = stack[len];
-            let max_t = min_f64(limit, self.c.max_t());
+            let max_t = limit;
             if near > max_t {
                 continue;
             }
             let idx = (id & CHILD_INDEX_MASK) as usize;
             if id & IS_LEAF_BIT != 0 {
-                let l = self.leaves[idx];
-                if self.filter.matches(l.filter) && !(self.leaf)(l.leaf_id, self.c) {
-                    return false;
+                match tree {
+                    RayTree::Full(_, leaves, filter) => {
+                        let l = leaves[idx];
+                        if filter.matches(l.filter) && !leaf(l.leaf_id, &mut limit) {
+                            return false;
+                        }
+                    }
+                    RayTree::Mesh(m) => {
+                        let p = &m.accel.packets[idx];
+                        for &i in &p.ids[..p.valid.count_ones() as usize] {
+                            if !leaf(i, &mut limit) {
+                                return false;
+                            }
+                        }
+                    }
                 }
                 continue;
             }
-            let n = &self.nodes[idx];
+            let mut decoded = Bvh4Node3d::EMPTY;
+            let n = match tree {
+                RayTree::Full(nodes, _, _) => &nodes[idx],
+                RayTree::Mesh(m) => {
+                    let node = &m.accel.nodes[idx];
+                    decoded.child_id = node.child;
+                    for (k, (a, b)) in [
+                        (&mut decoded.min_x, &mut decoded.max_x),
+                        (&mut decoded.min_y, &mut decoded.max_y),
+                        (&mut decoded.min_z, &mut decoded.max_z),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let (lo, hi) = m.accel.slab(s, node, k);
+                        s.store_f32s(lo, a);
+                        s.store_f32s(hi, b);
+                    }
+                    &decoded
+                }
+            };
             let active = s.bitmask(s.mask_and(
                 mask(&n.min_x, &n.max_x, x),
                 s.mask_and(mask(&n.min_y, &n.max_y, y), mask(&n.min_z, &n.max_z, z)),
@@ -288,7 +366,10 @@ impl<F: FnMut(u32, &mut dyn QueryCollector3d) -> bool> Simd4Dispatch for Walk<'_
                 if child == EMPTY_SLOT || active & (1 << i) == 0 {
                     continue;
                 }
-                if let Some(t) = q.entry(lane(n, i), max_t) {
+                if let Some(t) = entry(origin, dir, lane(n, i), max_t) {
+                    if len == stack.len() {
+                        return false;
+                    }
                     let mut j = len;
                     while j > base && stack[j - 1].0 < t {
                         stack[j] = stack[j - 1];
@@ -377,14 +458,14 @@ impl TriangleBvh3d {
     pub fn bvh(&self) -> &Bvh4Tree3d {
         &self.tree
     }
-    /// Estimated resident bytes including vector capacity and BVH node filters, excluding allocator metadata.
+    /// Estimated bytes including geometry capacities, live BVH nodes, leaves and filters, excluding allocator metadata.
     pub fn memory_bytes(&self) -> usize {
         size_of::<Self>()
             + self.vertices.capacity() * size_of::<Vec3>()
             + self.indices.capacity() * 12
             + self.originals.capacity() * 4
             + core::mem::size_of_val(self.tree.leaves())
-            + self.tree.leaves().len() * (size_of::<Bvh4Node3d>() + 16)
+            + self.tree.node_count() * (size_of::<Bvh4Node3d>() + size_of::<[u32; 4]>())
     }
     pub(crate) fn face(&self, id: u32) -> SurfaceTriangle {
         let k = id as usize;
@@ -539,7 +620,7 @@ pub fn raycast_shape_3d_with_collector(
 }
 pub(crate) fn collect_shape(shape: &Shape3d, q: RayQuery, c: &mut dyn QueryCollector3d) -> bool {
     match shape.baked() {
-        Shape3d::TriMesh(m) => q.walk(m.bvh(), CollisionFilter::ALL, c, |id, c| {
+        Shape3d::TriMesh(m) => q.walk_tree(RayTree::Mesh(m), c, |id, c| {
             q.triangle(m.surface_face(id), c)
         }),
         s @ (Shape3d::HeightField(_) | Shape3d::Voxels(_)) => {
@@ -562,16 +643,10 @@ pub(crate) fn collect_shape(shape: &Shape3d, q: RayQuery, c: &mut dyn QueryColle
                 }
                 keep
             };
-            dispatch_simd4(
-                q.mode,
-                Walk {
-                    q,
-                    nodes: blocks.nodes(),
-                    leaves: blocks.leaves(),
-                    filter: CollisionFilter::ALL,
-                    c,
-                    leaf: &mut leaf,
-                },
+            q.walk_tree(
+                RayTree::Full(blocks.nodes(), blocks.leaves(), CollisionFilter::ALL),
+                c,
+                &mut leaf,
             )
         }
         _ => {

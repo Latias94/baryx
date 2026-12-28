@@ -361,7 +361,7 @@ fn halo_and_cooked_roundtrip() {
     let m = chunk();
     assert_eq!(m.original_subshape_id(0), Some(1));
     assert_eq!(m.edge_angles()[0], [0, -1, 0]);
-    assert_eq!(m.bvh().leaf_count(), 1);
+    assert_eq!(m.indices().len(), 1);
     let blob = CookedMeshBlob::cook(&m);
     let bytes = blob.to_bytes();
     assert_eq!(&bytes[..8], b"BARYXMSH");
@@ -415,8 +415,8 @@ fn mirrored_surfaces_rebake_edges_and_normals() {
         assert_eq!(m.normals()[0], n);
         assert_eq!(m.edge_angles()[0][1], -1);
         assert_eq!(m.original_subshape_id(0), Some(1));
-        let hf = ScaledHeightField3d::try_new(Arc::new(flat()), s).unwrap();
-        let v = hf.grid().triangle(0, 0, 0).unwrap();
+        let hf = flat().scaled(s).unwrap();
+        let v = hf.triangle(0, 0, 0).unwrap();
         assert!((v[1] - v[0]).cross(v[2] - v[0]).dot(n) > 0.);
         let p = V::new(0.2 * s.x, 0., 0.2 * s.z);
         let r = Ray3d {
@@ -425,7 +425,12 @@ fn mirrored_surfaces_rebake_edges_and_normals() {
             max_t: 5.,
         };
         assert_eq!(scaled.raycast(T::default(), r, MODE).unwrap().normal, n);
-        assert_eq!(hf.raycast(T::default(), r).unwrap().normal, n);
+        assert_eq!(
+            raycast_heightfield_3d(&hf, T::default(), r, r.max_t)
+                .unwrap()
+                .normal,
+            n
+        );
         let h = cast_against_scaled_3d(
             &ball(),
             at(r.origin),
@@ -607,3 +612,61 @@ fn valley_retains_both_slopes_and_no_internal_normal() {
 }
 
 mod audit;
+
+#[test]
+fn velocity_projection_handles_slanted_walls_large_sets_and_conflicts() {
+    let wall = ConstraintPlane3d::fixed;
+    let cap = V::splat(f32::MAX);
+    let solve = |walls: &[ConstraintPlane3d]| solve_planes_3d(walls, -V::X - V::Y + V::Z, cap);
+    assert_eq!(solve(&[wall(V::X)]), -V::Y + V::Z);
+    for n in [V::Y + V::X * 0.5, V::Y - V::X * 2.] {
+        assert_eq!(solve(&[wall(V::X), wall(n), wall(n)]), V::Z);
+    }
+    assert_eq!(solve(&[wall(V::X), wall(V::Y), wall(-V::Z)]), V::ZERO);
+    let mut many = [wall(V::X); 128];
+    many[127] = wall(V::Y);
+    assert_eq!(solve(&many), V::Z);
+    let must = |normal| ConstraintPlane3d { normal, offset: 1. };
+    assert_eq!(solve(&[must(V::X), must(-V::X)]), V::ZERO);
+    assert_eq!(
+        solve(&[must(V::X), must(V::Y), must(-V::X - V::Y)]),
+        V::ZERO
+    );
+    assert_eq!(solve(&[must(V::ZERO)]), V::ZERO);
+    assert_eq!(solve(&[wall(V::splat(f32::NAN))]), V::ZERO);
+    assert_eq!(solve_planes_3d(&[], V::X, V::splat(f32::INFINITY)), V::ZERO);
+    assert_eq!(solve_planes_3d(&[must(V::X)], V::Y, V::splat(0.5)), V::ZERO);
+}
+#[test]
+fn compound_slabs_preserve_live_ids_and_ties() {
+    let mut c = MutableCompoundShape3d::new();
+    let first = c.add_child(ball(), T::IDENTITY, 1.).unwrap();
+    for i in 1..9 {
+        c.add_child(ball(), at(V::X * (i as f32 * 2.)), 1.).unwrap();
+    }
+    let last = c.add_child(ball(), T::IDENTITY, 1.).unwrap();
+    c.remove_child(first).unwrap();
+    let r = Ray3d {
+        origin: V::Y * 2.,
+        dir: -V::Y,
+        max_t: 4.,
+    };
+    assert_eq!(c.raycast(T::IDENTITY, r, MODE).unwrap().0, last);
+    let reused = c.add_child(ball(), T::IDENTITY, 1.).unwrap();
+    assert_eq!(reused.index, first.index);
+    assert_ne!(reused, first);
+    for mode in [M::Auto, M::Scalar4, M::Wide4] {
+        let mut ids = Vec::new();
+        c.query_aabb(ball().compute_aabb(T::IDENTITY), mode, |id, _| ids.push(id));
+        assert_eq!(ids, [reused, last]);
+        assert_eq!(c.raycast(T::IDENTITY, r, mode).unwrap().0, reused);
+        assert_eq!(
+            project_point_compound_3d(&c, T::IDENTITY, r.origin, mode)
+                .unwrap()
+                .subshape_id,
+            reused.index
+        );
+    }
+    c.replace_child_transform(reused, at(V::Z * 3.)).unwrap();
+    assert_eq!(c.raycast(T::IDENTITY, r, MODE).unwrap().0, last);
+}

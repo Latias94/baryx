@@ -2,7 +2,6 @@
 use crate::{precision::wide, trimesh::SurfaceTriangle, *};
 use alloc::{collections::BTreeMap, vec::Vec};
 use baryx_foundation::{
-    bvh::CollisionFilter,
     math::{Aabb3, Transform3, Vec3, atan2, max_f64, min_f64, sin_cos},
     simd::SimdMode,
 };
@@ -108,11 +107,7 @@ impl<'a> Writer<'a> {
 }
 fn surface(shape: &Shape3d, area: Aabb3, mode: SimdMode, mut visit: impl FnMut(SurfaceTriangle)) {
     match shape.baked() {
-        Shape3d::TriMesh(m) => m
-            .bvh()
-            .query_aabb_with(area, CollisionFilter::ALL, mode, |id| {
-                visit(m.surface_face(id))
-            }),
+        Shape3d::TriMesh(m) => m.query_aabb_triangles(area, mode, |id| visit(m.surface_face(id))),
         Shape3d::Voxels(v) => v.visit(area, mode, visit),
         Shape3d::HeightField(h) => {
             let s = h.scale();
@@ -231,14 +226,9 @@ pub fn get_compound_triangles_in_aabb_3d(
         return;
     }
     let area = local_box(tf, region);
-    c.visit_bounds(
-        1,
-        &mut (),
-        &|_, a| area.intersects(a),
-        &mut |_, _, child| {
-            get_triangles_in_aabb_3d(&child.shape, tf * child.local_transform, region, cfg, v, i)
-        },
-    );
+    c.query_aabb(area, SimdMode::Auto, |_, child| {
+        get_triangles_in_aabb_3d(&child.shape, tf * child.local_transform, region, cfg, v, i)
+    });
 }
 // Exact endpoints keep the same seam vertices on faces, strips and caps.
 fn arc(a: Vec3, b: Vec3, i: u32, n: u32) -> Vec3 {

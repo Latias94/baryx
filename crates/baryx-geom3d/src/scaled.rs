@@ -1,10 +1,9 @@
 //! Immutable local diagonal scaling. Baryx owns reflection and winding reversal.
 use crate::precision::{narrow, sqrt};
 use crate::{
-    Box3d, Capsule3d, Cylinder3d, HalfSpace3d, HeightField3d, Manifold3d, MassProperties3d,
-    Shape3d, ShapeCastHit3d, ShapeRayHit3d, Sphere3d, TriMesh3d, cast_shape_3d,
-    cast_shape_heightfield_3d, collide_shape_3d, collide_shape_heightfield_3d,
-    raycast_heightfield_3d, raycast_shape_3d,
+    Box3d, Capsule3d, Cylinder3d, HalfSpace3d, Manifold3d, MassProperties3d, Shape3d,
+    ShapeCastHit3d, ShapeRayHit3d, Sphere3d, TriMesh3d, cast_shape_3d, collide_shape_3d,
+    raycast_shape_3d,
 };
 use alloc::{sync::Arc, vec::Vec};
 use baryx_foundation::{
@@ -298,7 +297,7 @@ impl ScaledShape3d {
     pub fn shape(&self) -> &Shape3d {
         &self.shape
     }
-    /// Locally modifies height samples on a scaled [`HeightField3d`] in place (copy-on-write on
+    /// Locally modifies height samples on a scaled [`crate::HeightField3d`] in place (copy-on-write on
     /// shared `Arc` handles), returning the scaled local-space dirty AABB.
     pub fn try_modify_heightfield_samples(
         &mut self,
@@ -387,75 +386,6 @@ pub fn cast_against_scaled_3d(
 ) -> Option<ShapeCastHit3d> {
     cast_shape_3d(a, ta, d, b.shape(), tb, end, mode)
 }
-/// Instance with signed grid spacing, rebaked adjacency and unchanged cell IDs.
-#[derive(Clone, Debug)]
-pub struct ScaledHeightField3d {
-    grid: Arc<HeightField3d>,
-    scale: Vec3,
-}
-impl ScaledHeightField3d {
-    /// Bakes a possibly mirrored terrain instance.
-    pub fn try_new(grid: Arc<HeightField3d>, scale: Vec3) -> Result<Self, PhysicsError> {
-        check(scale)?;
-        Ok(Self {
-            grid: Arc::new(grid.scaled(scale)?),
-            scale,
-        })
-    }
-    /// Instance scale.
-    pub fn scale(&self) -> Vec3 {
-        self.scale
-    }
-    /// True for an odd number of reflections.
-    pub fn is_mirrored(&self) -> bool {
-        odd(self.scale)
-    }
-    /// True for equal absolute axis scales.
-    pub fn is_uniform(&self) -> bool {
-        uniform(self.scale)
-    }
-    /// Transformed terrain in instance-local space.
-    pub fn grid(&self) -> &HeightField3d {
-        &self.grid
-    }
-    /// Conservative world bounds.
-    pub fn world_aabb(&self, tf: Transform3) -> Aabb3 {
-        self.grid.world_aabb(tf)
-    }
-    /// Terrain has no solid mass.
-    pub fn mass_properties(&self, _density: f32) -> MassProperties3d {
-        MassProperties3d::default()
-    }
-    /// Intersect the transformed terrain.
-    pub fn raycast(&self, tf: Transform3, ray: Ray3d) -> Option<ShapeRayHit3d> {
-        raycast_heightfield_3d(&self.grid, tf, ray, ray.max_t)
-    }
-    /// Sweep a convex shape against the transformed terrain.
-    pub fn cast(
-        &self,
-        a: &Shape3d,
-        ta: Transform3,
-        d: Vec3,
-        tb: Transform3,
-        end: f32,
-        mode: SimdMode,
-    ) -> Option<ShapeCastHit3d> {
-        cast_shape_heightfield_3d(a, ta, d, &self.grid, tb, end, mode)
-    }
-    /// Gather transformed terrain contacts.
-    pub fn collide(
-        &self,
-        a: &Shape3d,
-        ta: Transform3,
-        tb: Transform3,
-        margin: f32,
-        mode: SimdMode,
-        out: &mut Vec<(u32, Manifold3d)>,
-    ) {
-        collide_shape_heightfield_3d(a, ta, &self.grid, tb, margin, mode, out)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

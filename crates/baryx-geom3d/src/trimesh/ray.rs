@@ -95,7 +95,7 @@ impl TriMesh3d {
         if d[axis] == 0. || !origin.is_finite() || !dir.is_finite() {
             return None;
         }
-        let root = self.bvh.root_bounds();
+        let root = self.local_bounds();
         let extent = xyz(root.min.abs().max(root.max.abs()));
         let o = [origin.x, origin.y, origin.z];
         // In the fast domain, all reciprocal products fit in f32. Bound the
@@ -130,36 +130,8 @@ impl TriMesh3d {
     }
 }
 impl Cast<'_> {
-    // Match the watertight dominant-axis predicate used by the surface visitor.
     fn triangle(&self, vertices: [Vec3; 3]) -> Option<f64> {
-        let k = self.axis;
-        let i = (k + 1) % 3;
-        let j = (k + 2) % 3;
-        let d = [self.dir.x, self.dir.y, self.dir.z];
-        let [a, b, c] = vertices.map(|v| {
-            let v = wide(v) - self.origin;
-            let p = [v.x, v.y, v.z];
-            [p[i] * d[k] - p[k] * d[i], p[j] * d[k] - p[k] * d[j], p[k]]
-        });
-        let edge = |a: [f64; 3], b: [f64; 3]| a[0] * b[1] - a[1] * b[0];
-        let (u, v, w) = (edge(b, c), edge(c, a), edge(a, b));
-        if (u < 0. || v < 0. || w < 0.) && (u > 0. || v > 0. || w > 0.) {
-            return None;
-        }
-        let det = u + v + w;
-        if det == 0. {
-            return None;
-        }
-        // Cancel the opposite area at a vertex so all incident triangles
-        // produce exactly the same time for the packed-ID tie break.
-        let t = match (u == 0., v == 0., w == 0.) {
-            _ if a[2] == b[2] && b[2] == c[2] => a[2] / d[k],
-            (_, true, true) => a[2] / d[k],
-            (true, _, true) => b[2] / d[k],
-            (true, true, _) => c[2] / d[k],
-            _ => (u * a[2] + v * b[2] + w * c[2]) / (det * d[k]),
-        };
-        (t >= 0. && t <= self.limit).then_some(t)
+        crate::heightfield::TerrainRay::new(self.origin, self.dir, self.limit).triangle(vertices)
     }
 
     #[cold]

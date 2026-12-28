@@ -207,12 +207,24 @@ pub(crate) fn raycast_shape_3d_precise(
                 return raycast_shape_3d_precise(ocm.inner(), tf, ray, options, simd_mode);
             }
             Shape3d::HeightField(h) => {
-                return crate::raycast_heightfield_3d_with_options(h, tf, ray, ray.max_t, options)
-                    .map(|h| (h, h.t as f64));
+                return crate::heightfield::raycast_grid_3d(
+                    crate::heightfield::Grid::Heights(h),
+                    tf,
+                    ray,
+                    ray.max_t,
+                    options.back_face_mode,
+                    simd_mode,
+                );
             }
             Shape3d::Voxels(v) => {
-                return crate::raycast_voxels_3d_with_options(v, tf, ray, ray.max_t, options)
-                    .map(|h| (h, h.t as f64));
+                return crate::heightfield::raycast_grid_3d(
+                    crate::heightfield::Grid::Voxels(v),
+                    tf,
+                    ray,
+                    ray.max_t,
+                    options.back_face_mode,
+                    simd_mode,
+                );
             }
             Shape3d::TriMesh(m) => {
                 let (t, n, i, back) = m.closest_local_with_mode(

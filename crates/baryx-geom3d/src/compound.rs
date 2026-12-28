@@ -7,10 +7,11 @@ use crate::{
 };
 use alloc::{sync::Arc, vec::Vec};
 use baryx_foundation::{
-    bvh::CollisionFilter,
+    bvh::{CollisionFilter, Ray3d},
     error::PhysicsError,
     id::IdPool,
     math::{Aabb3, DVec3, Mat3, Quat, SymMat3, Transform3, Vec3, clamp_f64},
+    simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4},
 };
 
 pub use baryx_foundation::id::CompoundChildId;
@@ -43,13 +44,43 @@ impl CompoundChild3d {
         }
     }
 }
-/// Editable finite compound with a complete binary AABB hierarchy keyed by slot.
-/// Leaf edits refit only the ancestor path, except when doubling capacity.
+#[derive(Clone, Debug)]
+#[repr(align(32))]
+struct Slab {
+    lo: [[f32; 4]; 3],
+    hi: [[f32; 4]; 3],
+}
+impl Slab {
+    const EMPTY: Self = Self {
+        lo: [[f32::INFINITY; 4]; 3],
+        hi: [[f32::NEG_INFINITY; 4]; 3],
+    };
+    fn lane(&self, i: usize) -> Aabb3 {
+        let point = |v: &[[f32; 4]; 3]| Vec3::new(v[0][i], v[1][i], v[2][i]);
+        Aabb3::new(point(&self.lo), point(&self.hi))
+    }
+    fn mask<S: Simd4>(&self, s: S, b: Aabb3) -> u32 {
+        let mut mask = 15;
+        for (k, (lo, hi)) in [(b.min.x, b.max.x), (b.min.y, b.max.y), (b.min.z, b.max.z)]
+            .into_iter()
+            .enumerate()
+        {
+            mask &= s.bitmask(s.mask_and(
+                s.cmp_le(s.load_f32s(&self.lo[k]), s.splat_f32(hi)),
+                s.cmp_ge(s.load_f32s(&self.hi[k]), s.splat_f32(lo)),
+            ));
+        }
+        mask
+    }
+}
+/// Editable finite compound. Four adjacent child slots share a SIMD bounds slab.
+/// Empty lanes retain inverted bounds and never change other child IDs.
 #[derive(Clone, Debug, Default)]
 pub struct MutableCompoundShape3d {
     ids: IdPool,
     children: Vec<Option<CompoundChild3d>>,
-    bounds: Vec<Aabb3>,
+    bounds: Vec<Slab>,
+    root: Aabb3,
     allow_surfaces: bool,
 }
 impl MutableCompoundShape3d {
@@ -113,11 +144,32 @@ impl MutableCompoundShape3d {
         })
     }
     fn refit(&mut self, i: usize, a: Aabb3) {
-        let mut k = self.bounds.len() / 2 + i;
-        self.bounds[k] = a;
-        while k > 1 {
-            k /= 2;
-            self.bounds[k] = self.bounds[2 * k].union(self.bounds[2 * k + 1]);
+        let lane = i % 4;
+        let slab = &mut self.bounds[i / 4];
+        let old = slab.lane(lane);
+        for (k, (lo, hi)) in [(a.min.x, a.max.x), (a.min.y, a.max.y), (a.min.z, a.max.z)]
+            .into_iter()
+            .enumerate()
+        {
+            slab.lo[k][lane] = lo;
+            slab.hi[k][lane] = hi;
+        }
+        let b = self.root;
+        if self.child_count() == 1 && a.intersects(a) {
+            self.root = a;
+        } else if old.intersects(old)
+            && (old.min.x == b.min.x
+                || old.min.y == b.min.y
+                || old.min.z == b.min.z
+                || old.max.x == b.max.x
+                || old.max.y == b.max.y
+                || old.max.z == b.max.z)
+        {
+            self.root = self.bounds.iter().fold(Aabb3::EMPTY, |b, s| {
+                (0..4).fold(b, |b, l| b.union(s.lane(l)))
+            });
+        } else {
+            self.root = b.union(a);
         }
     }
     fn bounds_for(shape: &Shape3d, t: Transform3) -> Result<Aabb3, PhysicsError> {
@@ -159,20 +211,10 @@ impl MutableCompoundShape3d {
         }
         let a = Self::bounds_for(&c.shape, c.local_transform)?;
         let i = self.ids.next_slot();
-        let old = self.bounds.len() / 2;
-        if i >= old {
-            let size = old
-                .max(1)
-                .checked_mul(if old == 0 { 2 } else { 4 })
-                .ok_or(PhysicsError::CapacityExceeded)?;
+        if i / 4 == self.bounds.len() {
             self.bounds
-                .try_reserve(size - self.bounds.len())
+                .try_reserve(1)
                 .map_err(|_| PhysicsError::CapacityExceeded)?;
-            self.bounds.resize(size, Aabb3::EMPTY);
-            self.bounds.copy_within(old..old * 2, size / 2);
-            for k in (1..size / 2).rev() {
-                self.bounds[k] = self.bounds[2 * k].union(self.bounds[2 * k + 1]);
-            }
         }
         self.children
             .try_reserve(1)
@@ -180,6 +222,9 @@ impl MutableCompoundShape3d {
         let (index, generation) = self.ids.try_alloc()?;
         if i == self.children.len() {
             self.children.push(None)
+        }
+        if i / 4 == self.bounds.len() {
+            self.bounds.push(Slab::EMPTY);
         }
         self.children[i] = Some(c);
         self.refit(i, a);
@@ -218,7 +263,7 @@ impl MutableCompoundShape3d {
             return Aabb3::EMPTY;
         }
         if tf.q == baryx_foundation::math::Quat::IDENTITY {
-            return Aabb3::from_f64_offset(self.bounds[1], tf.p.into());
+            return Aabb3::from_f64_offset(self.root, tf.p.into());
         }
         self.children().fold(Aabb3::EMPTY, |a, (_, c)| {
             a.union(c.shape.compute_aabb(Transform3 {
@@ -379,25 +424,132 @@ impl MutableCompoundShape3d {
 
 /// Compound geometry backed by the editable descriptor's refittable binary BVH.
 pub type CompoundShape3d = MutableCompoundShape3d;
+struct Scan<'a, T, W, F> {
+    compound: &'a CompoundShape3d,
+    state: &'a mut T,
+    window: W,
+    visit: F,
+}
+impl<T, W: Fn(&T) -> Aabb3, F: FnMut(&mut T, u32, Aabb3, &CompoundChild3d)> Simd4Dispatch
+    for Scan<'_, T, W, F>
+{
+    type Output = ();
+    fn call<S: Simd4>(mut self, s: S) {
+        for (block, slab) in self.compound.bounds.iter().enumerate() {
+            let mut mask = slab.mask(s, (self.window)(self.state));
+            while mask != 0 {
+                let l = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let i = block * 4 + l;
+                if let Some(Some(c)) = self.compound.children.get(i) {
+                    (self.visit)(self.state, i as u32, slab.lane(l), c);
+                }
+            }
+        }
+    }
+}
 impl MutableCompoundShape3d {
-    pub(crate) fn visit_bounds<T>(
+    fn scan<T>(
         &self,
-        k: usize,
+        mode: SimdMode,
         state: &mut T,
-        accept: &impl Fn(&T, Aabb3) -> bool,
-        visit: &mut impl FnMut(&mut T, u32, &CompoundChild3d),
+        window: impl Fn(&T) -> Aabb3,
+        visit: impl FnMut(&mut T, u32, Aabb3, &CompoundChild3d),
     ) {
-        let Some(&b) = self.bounds.get(k) else { return };
-        if !b.intersects(b) || !accept(state, b) {
+        dispatch_simd4(
+            mode,
+            Scan {
+                compound: self,
+                state,
+                window,
+                visit,
+            },
+        );
+    }
+    /// Visits live children overlapping a local box, in ascending slot order.
+    pub fn query_aabb(
+        &self,
+        area: Aabb3,
+        mode: SimdMode,
+        mut visit: impl FnMut(CompoundChildId, &CompoundChild3d),
+    ) {
+        if !area.intersects(area) {
             return;
         }
-        let base = self.bounds.len() / 2;
-        if k < base {
-            self.visit_bounds(2 * k, state, accept, visit);
-            self.visit_bounds(2 * k + 1, state, accept, visit)
-        } else if let Some(Some(child)) = self.children.get(k - base) {
-            visit(state, (k - base) as u32, child)
+        self.scan(
+            mode,
+            &mut (),
+            |_| area,
+            |_, index, _, c| {
+                if let Some(generation) = self.ids.generation_of(index) {
+                    visit(CompoundChildId { index, generation }, c);
+                }
+            },
+        );
+    }
+    /// Closest child hit. Equal precise times prefer the lowest live slot.
+    /// The child handle is separate from the hit's own surface subshape ID.
+    pub fn raycast(
+        &self,
+        tf: Transform3,
+        ray: Ray3d,
+        mode: SimdMode,
+    ) -> Option<(CompoundChildId, crate::ShapeRayHit3d)> {
+        if !valid_tf(tf)
+            || !ray.origin.is_finite()
+            || !ray.dir.is_finite()
+            || !ray.max_t.is_finite()
+            || ray.max_t < 0.
+        {
+            return None;
         }
+        let inv = tf.q.conjugate();
+        let o = crate::precision::rotate(inv, wide(ray.origin) - wide(tf.p));
+        let d = crate::precision::rotate(inv, wide(ray.dir));
+        let mut best: Option<(f64, u32, crate::ShapeRayHit3d)> = None;
+        self.scan(
+            mode,
+            &mut best,
+            |best| {
+                let limit = best.map_or(ray.max_t as f64, |b| b.0);
+                let end = o + d * limit;
+                let axis = |a: f64, b: f64| {
+                    let pad = (a.abs() + b.abs()) * 16. * f64::EPSILON;
+                    (
+                        ((baryx_foundation::math::min_f64(a, b) - pad) as f32).next_down(),
+                        ((baryx_foundation::math::max_f64(a, b) + pad) as f32).next_up(),
+                    )
+                };
+                let (x, u) = axis(o.x, end.x);
+                let (y, v) = axis(o.y, end.y);
+                let (z, w) = axis(o.z, end.z);
+                Aabb3::new(Vec3::new(x, y, z), Vec3::new(u, v, w))
+            },
+            |best, i, b, c| {
+                let limit = best.map_or(ray.max_t as f64, |b| b.0);
+                if crate::picking::entry(o, d, b, limit).is_none() {
+                    return;
+                }
+                if let Some((hit, t)) = crate::query::raycast_shape_3d_precise(
+                    &c.shape,
+                    tf * c.local_transform,
+                    ray,
+                    crate::RayCastOptions3d::default(),
+                    mode,
+                ) && best.is_none_or(|old| (t, i) < (old.0, old.1))
+                {
+                    *best = Some((t, i, hit));
+                }
+            },
+        );
+        let (_, index, h) = best?;
+        Some((
+            CompoundChildId {
+                index,
+                generation: self.ids.generation_of(index)?,
+            },
+            h,
+        ))
     }
 }
 /// Projects onto the nearest child boundary. Equal distances prefer the lowest live slot.
@@ -412,15 +564,22 @@ pub fn project_point_compound_3d(
     }
     let p = crate::local(tf, p);
     let mut best: Option<(crate::PointProjection3d, f64)> = None;
-    c.visit_bounds(
-        1,
+    c.scan(
+        mode,
         &mut best,
-        &|best, b| {
-            best.is_none_or(|(_, d2)| {
-                (wide(p.min(b.max).max(b.min)) - wide(p)).length_squared() <= d2
-            })
+        |best| {
+            let r = best.map_or(f32::INFINITY, |(_, d)| {
+                (baryx_foundation::math::sqrt_f64(d) as f32).next_up()
+            });
+            let r = Vec3::splat(r);
+            Aabb3::new(p - r, p + r)
         },
-        &mut |best, id, child| {
+        |best, id, b, child| {
+            if best.is_some_and(|(_, d)| {
+                (wide(p.min(b.max).max(b.min)) - wide(p)).length_squared() > d
+            }) {
+                return;
+            }
             if let Some((mut h, d2)) = crate::sweep::project_precise(
                 &child.shape,
                 child.local_transform,

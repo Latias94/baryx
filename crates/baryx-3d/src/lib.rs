@@ -150,9 +150,9 @@ pub use articulation::{
 };
 pub use geom::{
     BackFaceMode, ConstraintPlane3d, CookedMeshBlob, FeatureId3d, FluidPlane3d, HeightField3d,
-    InternalEdgeRemovingCollector3d, RayCastOptions3d, ScaledHeightField3d, ScaledShape3d,
-    ShapeCastHit3d, ShapeCastStatus, ShapeQueryOptions3d, SubmergedVolume3d, solve_planes_3d,
-    submerged_volume_3d, submerged_volume_relative_3d,
+    InternalEdgeRemovingCollector3d, RayCastOptions3d, ScaledShape3d, ShapeCastHit3d,
+    ShapeCastStatus, ShapeQueryOptions3d, SubmergedVolume3d, solve_planes_3d, submerged_volume_3d,
+    submerged_volume_relative_3d,
 };
 #[cfg(feature = "articulation")]
 pub use world::{

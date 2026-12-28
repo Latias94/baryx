@@ -21,9 +21,10 @@ submerged-volume hydrostatics, or mesh cooking without a rigid-body simulation w
   `get_triangles_in_aabb_3d`, and `split_mesh_by_plane_3d`.
 - **Hydrostatics**: `FluidPlane3d`, `submerged_volume_3d`, and large-coordinate
   `submerged_volume_relative_3d` (exact analytical/clipped volume and center of buoyancy).
-- **Authenticated mesh interchange (`BARYXMSH` v1)**: `CookedMeshBlob` stores little-endian
-  mesh geometry and BVH4 caches authenticated by BLAKE3, with safe-default `BinaryLimits` and
-  cumulative `CookedMeshBlob::load_bytes_with_budget` / `load_embedded_bytes_with_budget`.
+- **Cooked mesh interchange (`BARYXMSH` cook revision 2)**: `CookedMeshBlob` stores little-endian
+  geometry, welded vertex fans and quantized BVH4 packets with a BLAKE3 checksum.
+  Recook revision 1 assets before loading them. The loader applies default `BinaryLimits` and
+  cumulative budgets via `CookedMeshBlob::load_bytes_with_budget` / `load_embedded_bytes_with_budget`.
 
 ## Quickstart
 

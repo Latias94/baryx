@@ -464,7 +464,7 @@ impl Shape3d {
             Self::HeightField(h) => h.world_aabb(tf),
             Self::Voxels(v) => v.world_aabb(tf),
             Self::Scaled(s) => s.world_aabb(tf),
-            Self::TriMesh(m) => crate::heightfield::grid_world_aabb(m.bvh().root_bounds(), tf),
+            Self::TriMesh(m) => crate::heightfield::grid_world_aabb(m.local_bounds(), tf),
         }
     }
     /// Checked solid mass and inverse tensor. Rejects unrepresentable results.

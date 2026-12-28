@@ -332,14 +332,13 @@ pub fn prepare_static_chunk_halo(
             let o = other.blas.origin;
             let query = Aabb3::from_f64_offset(border, DVec3::new(-o.x, -o.y, -o.z));
             let mut found = false;
-            m.bvh()
-                .query_aabb_with(query, CollisionFilter::ALL, SimdMode::Auto, |i| {
-                    if !found {
-                        found = face_key(
-                            m.indices()[i as usize].map(|j| o.offset(m.vertices()[j as usize])),
-                        ) == key;
-                    }
-                });
+            m.query_aabb_triangles(query, SimdMode::Auto, |i| {
+                if !found {
+                    found = face_key(
+                        m.indices()[i as usize].map(|j| o.offset(m.vertices()[j as usize])),
+                    ) == key;
+                }
+            });
             if found {
                 if !contributors[k] {
                     patch.neighbors.push((o, m.clone()));
@@ -361,7 +360,7 @@ impl<P: WorldPos3> World3dCore<P> {
     fn halo_target(&self, origin: DVec3, mesh: &Arc<TriMesh3d>) -> Res<ShapeId> {
         // Match the precision used by queue_static_chunk_mount for offline jobs.
         let origin = P::from_dvec3(origin).to_dvec3();
-        let area = Aabb3::from_f64_offset(mesh.bvh().root_bounds(), origin);
+        let area = Aabb3::from_f64_offset(mesh.local_bounds(), origin);
         let mut found = None;
         self.s.chunks.tree.query_aabb_with(
             area,

@@ -2,10 +2,10 @@
 use crate::BackFaceMode;
 use crate::precision::{sqrt, unit, wide};
 use alloc::{sync::Arc, vec, vec::Vec};
-mod qbvh;
+pub(crate) mod qbvh;
 mod ray;
 use baryx_foundation::{
-    bvh::{Bvh4Leaf3d, Bvh4Tree3d, CHILD_INDEX_MASK, CollisionFilter},
+    bvh::CHILD_INDEX_MASK,
     error::PhysicsError,
     math::{Aabb3, DVec3, Vec3, acos, clamp_f32, max_f32, max_f64, min_f64, sin_cos},
 };
@@ -14,16 +14,15 @@ pub use qbvh::MeshCandidateCache3d;
 /// Immutable triangle soup with baked active edges, vertex-cone adjacency, and a local BVH4.
 #[derive(Clone, Debug)]
 pub struct TriMesh3d {
-    vertices: Vec<Vec3>,
-    indices: Vec<[u32; 3]>,
-    normals: Vec<Vec3>,
-    edge_angles: Vec<[i8; 3]>,
-    bvh: Bvh4Tree3d,
-    accel: Arc<qbvh::Accel>,
-    back_face_mode: BackFaceMode,
+    pub(crate) vertices: Vec<Vec3>,
+    pub(crate) indices: Vec<[u32; 3]>,
+    pub(crate) normals: Vec<Vec3>,
+    pub(crate) edge_angles: Vec<[i8; 3]>,
+    pub(crate) accel: Arc<qbvh::Accel>,
+    pub(crate) back_face_mode: BackFaceMode,
     pub(crate) originals: Vec<u32>,
     pub(crate) ghosts: Vec<[Vec3; 3]>,
-    material_ids: Arc<[u16]>,
+    pub(crate) material_ids: Arc<[u16]>,
     pub(crate) original_count: usize,
 }
 // Use the shortest local edge to protect small features, with room for
@@ -71,11 +70,11 @@ impl TriMesh3d {
         {
             return Err(PhysicsError::CapacityExceeded);
         }
-        // Reserve headroom for the V1 u32 directory and 32-bit Vec limits.
+        // Reserve headroom for the cooked u32 directory and 32-bit Vec limits.
         let upper = 256
-            + vertices.len() as u64 * 12
+            + vertices.len() as u64 * 20
             + indices.len() as u64 * 256
-            + ghosts.len() as u64 * 36;
+            + ghosts.len() as u64 * 64;
         if upper > u32::MAX as u64 || upper > isize::MAX as u64 {
             return Err(PhysicsError::CapacityExceeded);
         }
@@ -107,12 +106,7 @@ impl TriMesh3d {
             let tri = normals.len();
             normals.push(normal);
             originals.push(original);
-            leaves.push(Bvh4Leaf3d {
-                bounds: Aabb3::new(a.min(b).min(c), a.max(b).max(c)),
-                leaf_id: tri as u32,
-                tie_key: tri as u64,
-                filter: CollisionFilter::ALL,
-            });
+            leaves.push((tri as u32, Aabb3::new(a.min(b).min(c), a.max(b).max(c))));
             true
         });
         if normals.is_empty() {
@@ -230,9 +224,8 @@ impl TriMesh3d {
             }
         }
 
-        let bvh = Bvh4Tree3d::try_build_sah(leaves)?;
         let accel = Arc::new(qbvh::Accel::build(
-            &bvh,
+            &mut leaves,
             &vertices,
             &indices,
             &normals,
@@ -253,7 +246,6 @@ impl TriMesh3d {
             indices,
             normals,
             edge_angles,
-            bvh,
             accel,
             back_face_mode: BackFaceMode::CollideWithBackFaces,
             material_ids: Arc::from([]),
@@ -333,9 +325,20 @@ impl TriMesh3d {
     pub fn edge_angles(&self) -> &[[i8; 3]] {
         &self.edge_angles
     }
-    /// Local acceleration structure with one leaf per retained triangle.
-    pub fn bvh(&self) -> &Bvh4Tree3d {
-        &self.bvh
+    /// Exact local bounds of retained faces, excluding unreferenced vertices and ghosts.
+    pub fn local_bounds(&self) -> Aabb3 {
+        self.accel.bounds
+    }
+    /// Visits compact triangle indices whose local AABBs overlap the closed query box.
+    pub fn query_aabb_triangles(
+        &self,
+        bounds: Aabb3,
+        mode: baryx_foundation::simd::SimdMode,
+        mut visit: impl FnMut(u32),
+    ) {
+        if bounds.intersects(self.local_bounds()) {
+            self.visit_packets(bounds, mode, false, None, |face| visit(face.tri_idx));
+        }
     }
     /// Whether the front side of this edge may contribute a distinct collision normal. Invalid indices return false.
     pub fn is_edge_active(&self, tri_idx: usize, edge_idx: usize) -> bool {
@@ -537,8 +540,8 @@ mod tests {
             Err(PhysicsError::NonFinite)
         ));
         let m = TriMesh3d::try_new(v, vec![[0, 0, 1], [0, 2, 1]]).unwrap();
-        assert_eq!(m.bvh().leaf_count(), 1);
-        assert_eq!(m.bvh().leaves()[0].leaf_id, 0);
+        assert_eq!(m.accel.packets.len(), 1);
+        assert_eq!(m.accel.packets[0].ids[0], 0);
         assert_eq!(m.normals(), &[Vec3::Y]);
         let m = m.with_triangle_materials(vec![7, 31]).unwrap();
         assert_eq!(m.surface_by_subshape(0), None);

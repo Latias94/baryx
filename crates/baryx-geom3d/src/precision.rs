@@ -1,7 +1,5 @@
 //! Double-precision intermediates for cancellation-sensitive geometric predicates.
-use baryx_foundation::math::{
-    Aabb3, DVec3, Quat, Vec3, clamp_f64, narrow_down_f32, narrow_up_f32, sqrt_f32,
-};
+use baryx_foundation::math::{Aabb3, DVec3, Quat, Vec3, clamp_f64, narrow_down_f32, narrow_up_f32};
 
 pub(crate) fn wide(v: Vec3) -> DVec3 {
     DVec3::new(v.x as f64, v.y as f64, v.z as f64)
@@ -20,27 +18,7 @@ pub(crate) fn unit(v: DVec3) -> Vec3 {
     }
 }
 
-// Scale by an even power of two to keep the Route-A seed in [1, 4), even
-// for squared areas outside the f32 range. Two Newton steps recover f64 precision.
-pub(crate) fn sqrt(x: f64) -> f64 {
-    if x == 0.0 || !x.is_finite() {
-        return x;
-    }
-    let exp = ((x.to_bits() >> 52) as i32 - 1023) >> 1;
-    let scale = f64::from_bits(((exp + 1023) as u64) << 52);
-    let scaled = if exp >= -511 {
-        let inv_scale2 = f64::from_bits(((-2 * exp + 1023) as u64) << 52);
-        x * inv_scale2
-    } else {
-        let inv_scale = f64::from_bits(((-exp + 1023) as u64) << 52);
-        (x * inv_scale) * inv_scale
-    };
-    let mut y = scale * sqrt_f32(scaled as f32) as f64;
-    for _ in 0..2 {
-        y = (y + x / y) * 0.5;
-    }
-    y
-}
+pub(crate) use baryx_foundation::math::sqrt_f64 as sqrt;
 
 pub(crate) fn rotate(q: Quat, v: DVec3) -> DVec3 {
     let axis = wide(Vec3::new(q.x, q.y, q.z));

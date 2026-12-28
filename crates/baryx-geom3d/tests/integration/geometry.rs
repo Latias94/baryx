@@ -794,7 +794,7 @@ fn needle_triangles_and_signed_fold_vertex_seams() {
 }
 
 #[test]
-fn packed_mesh_rays_match_the_all_hit_visitor_after_v1_load() {
+fn packed_mesh_rays_match_the_all_hit_visitor_after_load() {
     let Shape3d::TriMesh(strip) = terrain_strip(0, 0) else {
         unreachable!()
     };
@@ -956,5 +956,42 @@ fn packed_box_sat_matches_single_triangle_intersections() {
                 "case {i}: {m:?} {expected:?}"
             );
         }
+    }
+}
+
+#[test]
+fn cooked_halo_preserves_query_and_contact_bits() {
+    let source = TriMesh3d::try_new_with_ghost_halo(
+        vec![Vec3::ZERO, Vec3::Z, Vec3::X],
+        vec![[0, 0, 1], [0, 1, 2], [0, 0, 0]],
+        vec![[Vec3::X, Vec3::Z, Vec3::X + Vec3::Z]],
+    )
+    .unwrap()
+    .with_triangle_materials(vec![0, 65535, 11])
+    .unwrap();
+    let blob = CookedTriMeshBlob::cook(&source);
+    let copy = CookedTriMeshBlob::load_bytes(blob.to_bytes()).unwrap();
+    assert_eq!(copy.ghost_halo(), source.ghost_halo());
+    assert_eq!(copy.triangle_materials(), source.triangle_materials());
+    let ray = Ray3d {
+        origin: Vec3::new(0.25, 2., 0.25),
+        dir: -Vec3::Y,
+        max_t: 4.,
+    };
+    let probe = Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap());
+    let sample = |mesh, mode| {
+        let s = Shape3d::TriMesh(Arc::new(mesh));
+        let tf = Transform3::IDENTITY;
+        let at = |p| Transform3 { p, ..tf };
+        let m = collide_shapes_3d(&probe, at(Vec3::new(0.25, 0.48, 0.25)), &s, tf, 0., mode);
+        assert!(m.point_count > 0);
+        let r = raycast_shape_3d(&s, tf, ray, mode).unwrap();
+        let c = cast_shape_3d(&probe, at(ray.origin), ray.dir * 4., &s, tf, 1., mode).unwrap();
+        let p = project_point_3d(&s, tf, ray.origin, mode);
+        (m, r, c, p, query_bits(&m, &r, &c))
+    };
+    let reference = sample(source, MODES[0]);
+    for &mode in MODES {
+        assert_eq!(sample(copy.clone(), mode), reference);
     }
 }

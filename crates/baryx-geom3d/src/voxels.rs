@@ -1,4 +1,4 @@
-//! Immutable voxel terrain with a BVH4 over exposed 4 by 4 by 4 cell blocks.
+//! Editable voxel terrain with a BVH4 over exposed 4 by 4 by 4 cell blocks.
 use crate::{
     BackFaceMode, MIN_SHAPE_THICKNESS_3D,
     heightfield::{
@@ -30,7 +30,9 @@ pub struct VoxelGrid3d {
     blocks: TerrainBvh4,
     bounds: Aabb3,
     mirrored: bool,
-    filled: bool,
+    solid_count: usize,
+    // XOR mask reused for last-write-wins batches and atomic rollback.
+    changes: Vec<u8>,
     back_face_mode: BackFaceMode,
 }
 
@@ -161,13 +163,10 @@ impl VoxelGrid3d {
                 return Err(DegenerateShape);
             }
         }
-        let filled = occupied
-            .iter()
-            .map(|b| b.count_ones() as usize)
-            .sum::<usize>()
-            == count;
+        let solid_count = occupied.iter().map(|b| b.count_ones() as usize).sum();
         let mut grid = Self {
-            filled,
+            solid_count,
+            changes: vec![0; occupied.len()],
             dims,
             voxel_size,
             occupied,
@@ -183,38 +182,45 @@ impl VoxelGrid3d {
             for y in (0..ny).step_by(BLOCK as usize) {
                 for x in (0..nx).step_by(BLOCK as usize) {
                     let origin = [x, y, z];
-                    let mut bounds = Aabb3::EMPTY;
-                    grid.cells(origin, |c| {
-                        if (0..6).any(|f| !grid.solid(neighbor(c, f))) {
-                            bounds = bounds.union(grid.cell_bounds(c));
-                        }
+                    // Give inactive blocks a stable spatial slot, then mask them
+                    // with inverted bounds. Exposure can change without a rebuild.
+                    let end = [
+                        (x + BLOCK).min(nx),
+                        (y + BLOCK).min(ny),
+                        (z + BLOCK).min(nz),
+                    ];
+                    let a = grid.vertex(origin);
+                    let b = grid.vertex(end);
+                    let id = index(dims, origin);
+                    leaves.push(Bvh4Leaf3d {
+                        bounds: Aabb3::new(a.min(b), a.max(b)),
+                        leaf_id: id,
+                        tie_key: id.into(),
+                        filter: CollisionFilter::ALL,
                     });
-                    if bounds.min.is_finite() {
-                        let id = index(dims, origin);
-                        leaves.push(Bvh4Leaf3d {
-                            bounds,
-                            leaf_id: id,
-                            tie_key: id.into(),
-                            filter: CollisionFilter::ALL,
-                        });
-                        // Every occupied extremum necessarily has an exposed face.
-                        grid.bounds = grid.bounds.union(bounds);
-                    }
                 }
             }
         }
+        grid.blocks = TerrainBvh4::try_build_sah(leaves)?;
+        for i in 0..grid.blocks.leaves().len() {
+            let leaf = grid.blocks.leaves()[i];
+            grid.refit_block(grid.coords(leaf.leaf_id));
+        }
+        #[cfg(test)]
+        grid.blocks.reset_refits();
+        grid.bounds = grid.blocks.root_bounds;
         let b = grid.bounds;
         if !b.min.is_finite() || !b.max.is_finite() || !(b.max - b.min).length_squared().is_finite()
         {
             return Err(NonFinite);
         }
-        grid.blocks = TerrainBvh4::try_build_sah(leaves)?;
+
         Ok(grid)
     }
 
     /// Whether the entire grid is one unperforated rectangular solid.
     pub fn is_filled(&self) -> bool {
-        self.filled
+        self.solid_count == self.dims.into_iter().product::<u32>() as usize
     }
     /// Number of cells along X, Y and Z.
     pub fn dims(&self) -> [u32; 3] {
@@ -232,26 +238,35 @@ impl VoxelGrid3d {
     pub fn local_aabb(&self) -> Aabb3 {
         self.bounds
     }
-    fn solid_in(dims: Cell, occ: &[u8], c: Cell) -> bool {
-        let [nx, ny, nz] = dims;
-        if c[0] >= nx || c[1] >= ny || c[2] >= nz {
-            return false;
-        }
-        let i = index(dims, c);
-        occ[(i / 8) as usize] & (1 << (i % 8)) != 0
+    fn ordinal(&self, origin: Cell) -> usize {
+        index(
+            self.dims.map(|x| x.div_ceil(BLOCK)),
+            origin.map(|x| x / BLOCK),
+        ) as usize
     }
-
-    fn exposed_block_bounds_in(&self, occ: &[u8], block_origin: Cell) -> Aabb3 {
+    fn affected_blocks(&self, c: Cell, mut emit: impl FnMut(Cell)) {
+        let origin = c.map(|x| x / BLOCK * BLOCK);
+        emit(origin);
+        for f in 0..6 {
+            let nb = neighbor(c, f);
+            let block = nb.map(|x| x / BLOCK * BLOCK);
+            if block != origin && self.cell(nb).is_some() {
+                emit(block);
+            }
+        }
+    }
+    fn refit_block(&mut self, origin: Cell) {
+        let bounds = self.exposed_bounds(origin, |c| self.solid(c));
+        self.blocks.refit(self.ordinal(origin), bounds);
+    }
+    fn exposed_bounds(&self, [x, y, z]: Cell, solid: impl Fn(Cell) -> bool) -> Aabb3 {
         let [nx, ny, nz] = self.dims;
-        let [ox, oy, oz] = block_origin;
         let mut bounds = Aabb3::EMPTY;
-        for k in oz..(oz + BLOCK).min(nz) {
-            for j in oy..(oy + BLOCK).min(ny) {
-                for i in ox..(ox + BLOCK).min(nx) {
+        for k in z..(z + BLOCK).min(nz) {
+            for j in y..(y + BLOCK).min(ny) {
+                for i in x..(x + BLOCK).min(nx) {
                     let c = [i, j, k];
-                    if Self::solid_in(self.dims, occ, c)
-                        && (0..6).any(|f| !Self::solid_in(self.dims, occ, neighbor(c, f)))
-                    {
+                    if solid(c) && (0..6).any(|f| !solid(neighbor(c, f))) {
                         bounds = bounds.union(self.cell_bounds(c));
                     }
                 }
@@ -259,7 +274,16 @@ impl VoxelGrid3d {
         }
         bounds
     }
-
+    fn check_bounds(b: Aabb3) -> Result<(), PhysicsError> {
+        if !b.intersects(b) {
+            return Err(PhysicsError::DegenerateShape);
+        }
+        if !b.min.is_finite() || !b.max.is_finite() || !(b.max - b.min).length_squared().is_finite()
+        {
+            return Err(PhysicsError::NonFinite);
+        }
+        Ok(())
+    }
     /// Read-only preflight for [`Self::try_modify_cells`].
     ///
     /// Validates all coordinates, checks whether occupancy actually changes, verifies the grid
@@ -271,213 +295,108 @@ impl VoxelGrid3d {
         &self,
         edits: &[([u32; 3], bool)],
     ) -> Result<Option<(Vec<Aabb3>, Aabb3)>, PhysicsError> {
-        let Some((regions, new_bounds, _, _, _)) = self.plan_modify_cells(edits)? else {
-            return Ok(None);
-        };
-        Ok(Some((regions, new_bounds)))
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn plan_modify_cells(
-        &self,
-        edits: &[([u32; 3], bool)],
-    ) -> Result<Option<(Vec<Aabb3>, Aabb3, Vec<u8>, bool, Vec<(u32, Aabb3)>)>, PhysicsError> {
-        use PhysicsError::*;
-        if edits.is_empty() {
-            return Ok(None);
+        use alloc::collections::BTreeMap;
+        let mut values = BTreeMap::new();
+        for &(c, solid) in edits {
+            self.cell(c).ok_or(PhysicsError::InvalidParameter)?;
+            values.insert(c, solid);
         }
-        let [nx, ny, nz] = self.dims;
-        for &([x, y, z], _) in edits {
-            if x >= nx || y >= ny || z >= nz {
-                return Err(InvalidParameter);
-            }
-        }
-        let mut next_occ = Vec::new();
-        next_occ
-            .try_reserve_exact(self.occupied.len())
-            .map_err(|_| CapacityExceeded)?;
-        next_occ.extend_from_slice(&self.occupied);
-        for &(cell, solid) in edits {
-            let bit = index(self.dims, cell) as usize;
-            if solid {
-                next_occ[bit / 8] |= 1u8 << (bit % 8);
-            } else {
-                next_occ[bit / 8] &= !(1u8 << (bit % 8));
-            }
-        }
-        let count = (u64::from(nx) * u64::from(ny) * u64::from(nz)) as usize;
-        if count & 7 != 0 {
-            next_occ[count / 8] &= (1u8 << (count % 8)) - 1;
-        }
-        // Detect true no-op (including cancelling duplicate edits).
-        if next_occ == self.occupied {
-            return Ok(None);
-        }
-        let ones: usize = next_occ.iter().map(|b| b.count_ones() as usize).sum();
-        if ones == 0 {
-            return Err(DegenerateShape);
-        }
-
-        // Collect ONLY cells whose final occupancy changed, grouped by 4x4x4 cluster block so
-        // disjoint edits (e.g. `[0,0,0]` and `[100,0,0]`) stay separate dirty AABBs.
-        let mut cluster_cells: Vec<(u32, Cell)> = Vec::new();
-        let mut dirty_blocks: Vec<u32> = Vec::new();
-        for &(cell, _) in edits {
-            let bit = index(self.dims, cell);
-            let old_s = self.occupied[(bit / 8) as usize] & (1u8 << (bit % 8)) != 0;
-            let new_s = next_occ[(bit / 8) as usize] & (1u8 << (bit % 8)) != 0;
-            if old_s == new_s {
+        let mut dirty = BTreeMap::new();
+        let mut regions = BTreeMap::new();
+        for (&c, &value) in &values {
+            if value == self.solid(c) {
                 continue;
             }
-            let origin = [
-                (cell[0] / BLOCK) * BLOCK,
-                (cell[1] / BLOCK) * BLOCK,
-                (cell[2] / BLOCK) * BLOCK,
-            ];
-            let block_id = index(self.dims, origin);
-            cluster_cells.push((block_id, cell));
-            dirty_blocks.push(block_id);
-            for face in 0..6 {
-                let nb = neighbor(cell, face);
-                if nb[0] < nx && nb[1] < ny && nb[2] < nz {
-                    let n_origin = [
-                        (nb[0] / BLOCK) * BLOCK,
-                        (nb[1] / BLOCK) * BLOCK,
-                        (nb[2] / BLOCK) * BLOCK,
-                    ];
-                    dirty_blocks.push(index(self.dims, n_origin));
-                }
-            }
+            let b = regions.entry(self.ordinal(c)).or_insert(Aabb3::EMPTY);
+            *b = b.union(self.cell_bounds(c));
+            self.affected_blocks(c, |origin| {
+                dirty.insert(self.ordinal(origin), origin);
+            });
         }
-        cluster_cells.sort_unstable_by_key(|&(bid, _)| bid);
-        let mut dirty_regions: Vec<Aabb3> = Vec::new();
-        let mut idx_c = 0;
-        while idx_c < cluster_cells.len() {
-            let bid = cluster_cells[idx_c].0;
-            let mut region = Aabb3::EMPTY;
-            while idx_c < cluster_cells.len() && cluster_cells[idx_c].0 == bid {
-                region = region.union(self.cell_bounds(cluster_cells[idx_c].1));
-                idx_c += 1;
-            }
-            dirty_regions.push(region);
+        if dirty.is_empty() {
+            return Ok(None);
         }
-
-        dirty_blocks.sort_unstable();
-        dirty_blocks.dedup();
-
-        // Compute new bounds for each dirty block and proposed total bounds BEFORE mutating self.
-        let mut block_updates: Vec<(u32, Aabb3)> = Vec::new();
-        block_updates
-            .try_reserve(dirty_blocks.len())
-            .map_err(|_| CapacityExceeded)?;
-        for &block_id in &dirty_blocks {
-            let b = self.exposed_block_bounds_in(&next_occ, self.coords(block_id));
-            block_updates.push((block_id, b));
-        }
-
-        let mut new_bounds = Aabb3::EMPTY;
-        for l in self.blocks.leaves() {
-            if dirty_blocks.binary_search(&l.leaf_id).is_err() {
-                new_bounds = new_bounds.union(l.bounds);
-            }
-        }
-        for &(_, b) in &block_updates {
-            if b.min.is_finite() {
-                new_bounds = new_bounds.union(b);
-            }
-        }
-        if !new_bounds.min.is_finite()
-            || !new_bounds.max.is_finite()
-            || !(new_bounds.max - new_bounds.min)
-                .length_squared()
-                .is_finite()
-        {
-            return Err(NonFinite);
-        }
-        Ok(Some((
-            dirty_regions,
-            new_bounds,
-            next_occ,
-            ones == count,
-            block_updates,
-        )))
+        let bounds = self.blocks.preview(dirty.into_iter().map(|(i, c)| {
+            (
+                i,
+                self.exposed_bounds(c, |q| {
+                    values.get(&q).copied().unwrap_or_else(|| self.solid(q))
+                }),
+            )
+        }));
+        Self::check_bounds(bounds)?;
+        Ok(Some((regions.into_values().collect(), bounds)))
     }
 
-    /// Locally updates voxel occupancy for `edits` atomically, locally refits affected 4x4x4
-    /// BVH4 leaves+ancestors when block topology is unchanged (rebuilding SAH only when blocks
-    /// appear or vanish), and returns the local-space AABB enclosing all modified cells (or
-    /// [`Aabb3::EMPTY`] when `edits` is empty or leaves occupancy unchanged).
-    ///
-    /// Rejects out-of-bounds coordinates with [`PhysicsError::InvalidParameter`] and rejects
-    /// clearing the last remaining solid cell with [`PhysicsError::DegenerateShape`] without
-    /// mutating the grid.
-    pub fn try_modify_cells(&mut self, edits: &[([u32; 3], bool)]) -> Result<Aabb3, PhysicsError> {
-        let Some((dirty_regions, new_bounds, next_occ, filled, block_updates)) =
-            self.plan_modify_cells(edits)?
-        else {
-            return Ok(Aabb3::EMPTY);
-        };
-
-        // Check whether the set of active exposed 4x4x4 blocks changed.
-        let topology_unchanged = block_updates.iter().all(|&(block_id, b)| {
-            let existed = self.blocks.has_leaf_id(block_id);
-            let exists_now = b.min.is_finite();
-            existed == exists_now
+    /// Applies a last-write-wins batch with no heap allocation. Only changed
+    /// cells and neighboring blocks can gain or lose exposed faces. Empty or
+    /// invalid results leave occupancy and bounds unchanged.
+    pub fn try_modify_cells(&mut self, edits: &[(Cell, bool)]) -> Result<Aabb3, PhysicsError> {
+        if edits.iter().any(|&(c, _)| self.cell(c).is_none()) {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        for &(c, value) in edits {
+            let i = index(self.dims, c) as usize;
+            let mask = 1 << (i % 8);
+            if self.solid(c) != value {
+                self.occupied[i / 8] ^= mask;
+                self.changes[i / 8] ^= mask;
+                if value {
+                    self.solid_count += 1;
+                } else {
+                    self.solid_count -= 1;
+                }
+            }
+        }
+        let dirty = self.refit_changes(edits);
+        let result = Self::check_bounds(self.blocks.root_bounds);
+        if result.is_err() {
+            // Clear each reverted bit so duplicate edits undo exactly once.
+            for &(c, _) in edits {
+                let i = index(self.dims, c) as usize;
+                let mask = 1 << (i % 8);
+                if self.changes[i / 8] & mask != 0 {
+                    self.occupied[i / 8] ^= mask;
+                    self.changes[i / 8] &= !mask;
+                    if self.solid(c) {
+                        self.solid_count += 1;
+                    } else {
+                        self.solid_count -= 1;
+                    }
+                }
+            }
+            for &(c, _) in edits {
+                self.refit_neighbors(c);
+            }
+            result?;
+        }
+        for &(c, _) in edits {
+            self.changes[index(self.dims, c) as usize / 8] = 0;
+        }
+        self.bounds = self.blocks.root_bounds;
+        Ok(dirty)
+    }
+    fn refit_neighbors(&mut self, c: Cell) {
+        let mut blocks = [[0; 3]; 7];
+        let mut len = 0;
+        self.affected_blocks(c, |b| {
+            blocks[len] = b;
+            len += 1;
         });
-
-        if topology_unchanged {
-            // Prepare parent links before committing any state mutation.
-            self.blocks.ensure_links()?;
-            let mut active_updates = Vec::new();
-            active_updates
-                .try_reserve(block_updates.len())
-                .map_err(|_| PhysicsError::CapacityExceeded)?;
-            for &(block_id, b) in &block_updates {
-                if b.min.is_finite() {
-                    active_updates.push((block_id, b));
-                }
-            }
-            self.blocks.refit_dirty_blocks(&active_updates)?;
-            self.occupied = next_occ;
-            self.filled = filled;
-            self.bounds = new_bounds;
-        } else {
-            // Topology changed (a block became newly exposed or completely empty/buried).
-            // Build the replacement BVH4 BEFORE mutating `self.occupied`.
-            let mut leaves: Vec<Bvh4Leaf3d> = Vec::new();
-            leaves
-                .try_reserve(self.blocks.leaves().len() + block_updates.len())
-                .map_err(|_| PhysicsError::CapacityExceeded)?;
-            for &l in self.blocks.leaves() {
-                if block_updates
-                    .binary_search_by_key(&l.leaf_id, |&(bid, _)| bid)
-                    .is_err()
-                {
-                    leaves.push(l);
-                }
-            }
-            for &(block_id, b) in &block_updates {
-                if b.min.is_finite() {
-                    leaves.push(Bvh4Leaf3d {
-                        bounds: b,
-                        leaf_id: block_id,
-                        tie_key: block_id.into(),
-                        filter: CollisionFilter::ALL,
-                    });
-                }
-            }
-            leaves.sort_unstable_by_key(|l| l.tie_key);
-            self.blocks.rebuild_from(leaves)?;
-            self.occupied = next_occ;
-            self.filled = filled;
-            self.bounds = new_bounds;
+        for &b in &blocks[..len] {
+            self.refit_block(b);
         }
-
-        let mut union_dirty = Aabb3::EMPTY;
-        for r in dirty_regions {
-            union_dirty = union_dirty.union(r);
+    }
+    fn refit_changes(&mut self, edits: &[(Cell, bool)]) -> Aabb3 {
+        let mut dirty = Aabb3::EMPTY;
+        for &(c, _) in edits {
+            let i = index(self.dims, c) as usize;
+            if self.changes[i / 8] & (1 << (i % 8)) != 0 {
+                dirty = dirty.union(self.cell_bounds(c));
+                self.refit_neighbors(c);
+            }
         }
-        Ok(union_dirty)
+        dirty
     }
     /// Conservative bounds of the transformed grid.
     pub fn world_aabb(&self, tf: Transform3) -> Aabb3 {
@@ -545,7 +464,7 @@ impl VoxelGrid3d {
         if !self.bounds.intersects(b) {
             return;
         }
-        if self.filled {
+        if self.is_filled() {
             f(self.bounds);
             return;
         }
@@ -620,20 +539,20 @@ impl VoxelGrid3d {
         core::array::from_fn(|i| {
             let u = edges[i];
             if u == 6 {
-                return 0;
+                return -1;
             }
             let side = neighbor(c, u);
             let adjacent = if self.solid(neighbor(side, face)) {
                 -self.normal(u)
             } else if self.solid(side) {
-                return 0;
+                return -1;
             } else {
                 self.normal(u)
             };
             dihedral(n, adjacent, vertices[(i + 1) % 3] - vertices[i])
         })
     }
-    /// Signed fold codes for edges 01, 12, 20. Flat edges are zero, convex
+    /// Signed fold codes for edges 01, 12, 20. Smooth seams are -1, convex
     /// folds positive and concave folds negative, including after reflection.
     pub fn edge_angles(&self, x: u32, y: u32, z: u32, face: u8, tri: u8) -> Option<[i8; 3]> {
         let c = [x, y, z];
@@ -679,9 +598,7 @@ impl VoxelGrid3d {
                         if !b.intersects(Aabb3::new(p.min(q).min(r), p.max(q).max(r))) {
                             continue;
                         }
-                        // The mesh kernel reserves 0 for open boundaries and -1 for smooth seams.
                         self.angles(c, face, vertices, edges)
-                            .map(|a| if a == 0 { -1 } else { a })
                     } else {
                         [0; 3]
                     };
@@ -913,7 +830,14 @@ mod tests {
         });
         assert_eq!(seen, [8; 6]);
         let g = VoxelGrid3d::try_new([12; 3], Vec3::splat(1.), vec![255; 216], None).unwrap();
-        assert_eq!(g.blocks.leaves().len(), 26);
+        assert_eq!(
+            g.blocks
+                .leaves()
+                .iter()
+                .filter(|l| l.bounds.intersects(l.bounds))
+                .count(),
+            26
+        );
         let mut count = 0;
         g.visit_triangles(|_, _| count += 1);
         assert_eq!(count, 12 * 12 * 12);
@@ -945,8 +869,8 @@ mod tests {
                 let center = (g.vertex([x, y, z]) + g.vertex([x + 1, y + 1, z + 1])) * 0.5;
                 assert!((b - a).cross(c - a).dot(a - center) > 0.);
                 let angles = g.edge_angles(x, y, z, face, t).unwrap();
-                assert!(angles.contains(&0));
-                assert_eq!(angles.map(|a| if a == 0 { -1 } else { a }), f.angles);
+                assert!(angles.contains(&-1));
+                assert_eq!(angles, f.angles);
                 indices.push(f.vertices.map(|v| {
                     let i = vertices.iter().position(|&p| p == v).unwrap_or_else(|| {
                         vertices.push(v);
@@ -1052,7 +976,7 @@ mod tests {
             coords.push([x, 0, 0]);
         }
         let mut grid = VoxelGrid3d::try_from_coords(Vec3::splat(1.0), &coords).unwrap();
-        assert_eq!(grid.blocks.rebuild_count(), 1);
+        assert_eq!(grid.blocks.leaves().len(), 26);
         assert_eq!(grid.blocks.refit_count(), 0);
 
         // Empty and unchanged / self-canceling edits are pure no-ops.
@@ -1061,7 +985,7 @@ mod tests {
             .try_modify_cells(&[([0, 0, 0], false), ([0, 0, 0], true)])
             .unwrap();
         assert!(!noop.intersects(noop));
-        assert_eq!(grid.blocks.rebuild_count(), 1);
+        assert_eq!(grid.blocks.leaves().len(), 26);
         assert_eq!(grid.blocks.refit_count(), 0);
 
         // Disjoint edits at x=0 and x=100 stay separate dirty AABBs (never covering x=50).
@@ -1082,7 +1006,7 @@ mod tests {
             .try_modify_cells(&[([0, 0, 0], false), ([103, 0, 0], false)])
             .unwrap();
         assert!(dirty.intersects(dirty));
-        assert_eq!(grid.blocks.rebuild_count(), 1);
+        assert_eq!(grid.blocks.leaves().len(), 26);
         assert!(grid.blocks.refit_count() >= 1);
         assert!(!grid.is_solid(0, 0, 0));
         assert!(!grid.is_solid(103, 0, 0));
@@ -1097,5 +1021,32 @@ mod tests {
         );
         assert_eq!(tiny.occupied, before_occ);
         assert_eq!(tiny.bounds, before_bounds);
+    }
+
+    #[test]
+    fn activating_and_emptying_blocks_matches_fresh_grid() {
+        let mut g = VoxelGrid3d::try_new(
+            [64, 1, 1],
+            Vec3::splat(1.),
+            vec![1, 0, 0, 0, 0, 0, 0, 128],
+            None,
+        )
+        .unwrap();
+        let slots = g.blocks.nodes().as_ptr();
+        for edits in [
+            [([0, 0, 0], false), ([4, 0, 0], true)],
+            [([4, 0, 0], false), ([3, 0, 0], true)],
+            [([63, 0, 0], false), ([44, 0, 0], true)],
+        ] {
+            let (_, expected) = g.preflight_modify_cells(&edits).unwrap().unwrap();
+            g.try_modify_cells(&edits).unwrap();
+            let fresh =
+                VoxelGrid3d::try_new(g.dims, g.voxel_size, g.occupied.clone(), None).unwrap();
+            assert_eq!(slots, g.blocks.nodes().as_ptr());
+            assert_eq!(expected, g.local_aabb());
+            assert_eq!(g.local_aabb(), fresh.local_aabb());
+            assert_eq!(g.blocks.nodes(), fresh.blocks.nodes());
+            assert_eq!(g.blocks.leaves(), fresh.blocks.leaves());
+        }
     }
 }

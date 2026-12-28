@@ -1,4 +1,4 @@
-//! Runtime-only acceleration. V1 keeps the original SAH tree and compact IDs.
+//! Four-lane triangle packets and a single postorder, quantized SAH BVH4.
 use super::{SurfaceTriangle, TriMesh3d};
 use alloc::{
     sync::{Arc, Weak},
@@ -6,27 +6,26 @@ use alloc::{
     vec::Vec,
 };
 use baryx_foundation::{
-    bvh::{Bvh4Tree3d, CollisionFilter},
     math::{Aabb3, DVec3, Vec3, max_f64},
     simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4},
 };
 
-pub(super) const LEAF: u32 = 1 << 31;
-pub(super) const EMPTY: u32 = u32::MAX;
-// The V1 size guard permits fewer than 2^24 faces. This balanced tree
-// has at most three pending siblings per level, including the leaf level.
-pub(super) const STACK: usize = 40;
-#[derive(Debug)]
+pub(crate) const LEAF: u32 = 1 << 31;
+pub(crate) const EMPTY: u32 = u32::MAX;
+// After twelve SAH levels the splitter switches to balanced quarters.
+pub(crate) const MAX_DEPTH: usize = 32;
+pub(super) const STACK: usize = 1 + MAX_DEPTH * 3;
+#[derive(Debug, PartialEq)]
 #[repr(C, align(64))]
-pub(super) struct Node {
-    lo: [[u16; 4]; 3],
-    hi: [[u16; 4]; 3],
+pub(crate) struct Node {
+    pub(crate) lo: [[u16; 4]; 3],
+    pub(crate) hi: [[u16; 4]; 3],
     pub child: [u32; 4],
 }
 const _: () = assert!(size_of::<Node>() == 64);
 #[derive(Debug, Default)]
 #[repr(C, align(16))]
-pub(super) struct Packet {
+pub(crate) struct Packet {
     pub v: [[[f32; 4]; 3]; 3],
     normal: [[f32; 4]; 3],
     pub ids: [u32; 4],
@@ -97,23 +96,24 @@ impl Packet {
     }
 }
 #[derive(Debug)]
-pub(super) struct Accel {
+pub(crate) struct Accel {
     pub nodes: Vec<Node>,
     pub packets: Vec<Packet>,
     base: [f32; 3],
     step: [f32; 3],
-    fans: VertexFans,
+    pub(crate) bounds: Aabb3,
+    pub(crate) fans: VertexFans,
 }
 
 /// Real and halo corners share one CSR index. Face numbers after the real
 /// prefix refer to non-colliding ghosts and never enter the BVH.
 #[derive(Debug)]
-pub(super) struct VertexFans {
-    canon: Vec<u32>,
-    offsets: Vec<u32>,
-    corners: Vec<u32>,
-    adjacent: Vec<[u32; 3]>,
-    ghost_normals: Vec<Vec3>,
+pub(crate) struct VertexFans {
+    pub(crate) canon: Vec<u32>,
+    pub(crate) offsets: Vec<u32>,
+    pub(crate) corners: Vec<u32>,
+    pub(crate) adjacent: Vec<[u32; 3]>,
+    pub(crate) ghost_normals: Vec<Vec3>,
 }
 impl VertexFans {
     pub fn build(
@@ -154,16 +154,127 @@ impl VertexFans {
         }
     }
 }
+type Face = (u32, Aabb3);
+fn union(faces: &[Face]) -> Aabb3 {
+    faces.iter().fold(Aabb3::EMPTY, |b, f| b.union(f.1))
+}
+
+// Split in place. Strict comparisons give axis/bin ties a stable order.
+fn split(faces: &mut [Face], depth: usize) -> usize {
+    let half = faces.len() / 2;
+    if depth >= 12 || faces.len() <= 4 {
+        return half;
+    }
+    let bounds = union(faces);
+    let area = |b: Aabb3| {
+        let d = crate::precision::wide(b.max) - crate::precision::wide(b.min);
+        d.x * d.y + d.y * d.z + d.z * d.x
+    };
+    let bin = |f: &Face, k: usize| {
+        let min = xyz(bounds.min)[k] as f64;
+        let span = xyz(bounds.max)[k] as f64 - min;
+        let center = (xyz(f.1.min)[k] as f64 + xyz(f.1.max)[k] as f64) * 0.5;
+        (((center - min) * 8. / span) as usize).min(7)
+    };
+    let mut best = (f64::INFINITY, 0, 0);
+    for k in 0..3 {
+        if xyz(bounds.min)[k] == xyz(bounds.max)[k] {
+            continue;
+        }
+        let mut bins = [(0usize, Aabb3::EMPTY); 8];
+        for f in faces.iter() {
+            let b = &mut bins[bin(f, k)];
+            b.0 += 1;
+            b.1 = b.1.union(f.1);
+        }
+        let mut right = [Aabb3::EMPTY; 8];
+        for i in (1..8).rev() {
+            right[i] = bins[i]
+                .1
+                .union(if i == 7 { Aabb3::EMPTY } else { right[i + 1] });
+        }
+        let (mut n, mut left) = (0, Aabb3::EMPTY);
+        for i in 0..7 {
+            n += bins[i].0;
+            left = left.union(bins[i].1);
+            if n == 0 || n == faces.len() {
+                continue;
+            }
+            let cost = area(left) * n as f64 + area(right[i + 1]) * (faces.len() - n) as f64;
+            if cost < best.0 {
+                best = (cost, k, i);
+            }
+        }
+    }
+    if !best.0.is_finite() {
+        return half;
+    }
+    let mut mid = 0;
+    for i in 0..faces.len() {
+        if bin(&faces[i], best.1) <= best.2 {
+            faces.swap(i, mid);
+            mid += 1;
+        }
+    }
+    mid
+}
+
+pub(crate) struct Geometry<'a> {
+    pub vertices: &'a [Vec3],
+    pub indices: &'a [[u32; 3]],
+    pub normals: &'a [Vec3],
+    pub angles: &'a [[i8; 3]],
+}
+impl Packet {
+    pub(crate) fn insert(&mut self, l: usize, id: u32, g: &Geometry<'_>) -> Aabb3 {
+        let i = id as usize;
+        let mut bounds = Aabb3::EMPTY;
+        for (v, index) in self.v.iter_mut().zip(g.indices[i]) {
+            let p = g.vertices[index as usize];
+            bounds = bounds.union(Aabb3::new(p, p));
+            for (dst, x) in v.iter_mut().zip(xyz(p)) {
+                dst[l] = x;
+            }
+        }
+        for (dst, x) in self.normal.iter_mut().zip(xyz(g.normals[i])) {
+            dst[l] = x;
+        }
+        self.ids[l] = id;
+        self.angles[l] = g.angles[i];
+        self.valid |= 1 << l;
+        bounds
+    }
+}
+impl Node {
+    pub(crate) const EMPTY_NODE: Self = Self {
+        lo: [[0; 4]; 3],
+        hi: [[0; 4]; 3],
+        child: [EMPTY; 4],
+    };
+}
 impl Accel {
     pub fn build(
-        tree: &Bvh4Tree3d,
+        faces: &mut [Face],
         vertices: &[Vec3],
         indices: &[[u32; 3]],
         normals: &[Vec3],
         angles: &[[i8; 3]],
         fans: VertexFans,
     ) -> Self {
-        let root = tree.root_bounds();
+        let mut tree = Self::new(union(faces), fans);
+        tree.build_node(
+            faces,
+            0,
+            &Geometry {
+                vertices,
+                indices,
+                normals,
+                angles,
+            },
+        );
+        tree
+    }
+    pub(crate) fn new(root: Aabb3, fans: VertexFans) -> Self {
         let base = xyz(root.min);
         let step = core::array::from_fn(|k| {
             let span = xyz(root.max)[k] as f64 - base[k] as f64;
@@ -173,67 +284,62 @@ impl Accel {
                 ((span / 65534.) as f32).next_up()
             }
         });
-        let n = indices.len().div_ceil(4);
-        let mut out = Self {
+        Self {
+            bounds: root,
             base,
             step,
-            nodes: Vec::with_capacity(n / 3 + 12),
-            packets: Vec::with_capacity(n),
+            nodes: Vec::new(),
+            packets: Vec::new(),
             fans,
-        };
-        // Both cached and uncached visits are subsequences of this legacy order.
-        let mut level = Vec::with_capacity(n);
-        let mut count = 0;
-        tree.query_aabb_with(root, CollisionFilter::ALL, SimdMode::Scalar4, |id| {
-            let l = count % 4;
-            let i = id as usize;
-            if l == 0 {
-                level.push((LEAF | (count / 4) as u32, Aabb3::EMPTY));
-                out.packets.push(Packet::default());
-            }
-            let packet = &mut out.packets[count / 4];
-            let bounds = &mut level[count / 4].1;
-            for (v, index) in packet.v.iter_mut().zip(indices[i]) {
-                let p = vertices[index as usize];
-                *bounds = bounds.union(Aabb3::new(p, p));
-                for (dst, x) in v.iter_mut().zip(xyz(p)) {
-                    dst[l] = x;
-                }
-            }
-            for (dst, x) in packet.normal.iter_mut().zip(xyz(normals[i])) {
-                dst[l] = x;
-            }
-            packet.ids[l] = id;
-            packet.angles[l] = angles[i];
-            packet.valid |= 1 << l;
-            count += 1;
-        });
-        loop {
-            let mut next = Vec::with_capacity(level.len().div_ceil(4));
-            for children in level.chunks(4) {
-                let mut node = Node {
-                    lo: [[0; 4]; 3],
-                    hi: [[0; 4]; 3],
-                    child: [EMPTY; 4],
-                };
-                let mut bounds = Aabb3::EMPTY;
-                for (l, &(id, b)) in children.iter().enumerate() {
-                    bounds = bounds.union(b);
-                    node.child[l] = id;
-                    for k in 0..3 {
-                        node.lo[k][l] = out.encode(k, xyz(b.min)[k], false);
-                        node.hi[k][l] = out.encode(k, xyz(b.max)[k], true);
-                    }
-                }
-                next.push((out.nodes.len() as u32, bounds));
-                out.nodes.push(node);
-            }
-            if next.len() <= 1 {
-                break;
-            }
-            level = next;
         }
-        out
+    }
+    fn build_node(&mut self, faces: &mut [Face], depth: usize, g: &Geometry<'_>) -> u32 {
+        let mut node = Node::EMPTY_NODE;
+        let mut ends = [faces.len(); 4];
+        if faces.len() > 4 {
+            let mid = split(faces, depth);
+            ends[1] = mid;
+            ends[0] = if mid > 4 {
+                split(&mut faces[..mid], depth)
+            } else {
+                mid
+            };
+            if faces.len() - mid > 4 {
+                ends[2] = mid + split(&mut faces[mid..], depth);
+            }
+        }
+        let mut start = 0;
+        let mut lane = 0;
+        for end in ends {
+            if end == start {
+                continue;
+            }
+            let group = &mut faces[start..end];
+            let child = if group.len() <= 4 {
+                let mut p = Packet::default();
+                for (l, f) in group.iter().enumerate() {
+                    p.insert(l, f.0, g);
+                }
+                let id = LEAF | self.packets.len() as u32;
+                self.packets.push(p);
+                id
+            } else {
+                self.build_node(group, depth + 1, g)
+            };
+            self.set_lane(&mut node, lane, child, union(group));
+            start = end;
+            lane += 1;
+        }
+        let id = self.nodes.len() as u32;
+        self.nodes.push(node);
+        id
+    }
+    pub(crate) fn set_lane(&self, node: &mut Node, l: usize, id: u32, b: Aabb3) {
+        node.child[l] = id;
+        for k in 0..3 {
+            node.lo[k][l] = self.encode(k, xyz(b.min)[k], false);
+            node.hi[k][l] = self.encode(k, xyz(b.max)[k], true);
+        }
     }
     fn encode(&self, k: usize, x: f32, upper: bool) -> u16 {
         let (base, step) = (self.base[k], self.step[k]);
@@ -459,53 +565,30 @@ impl<F: FnMut(SurfaceTriangle)> Simd4Dispatch for Query<'_, F> {
         };
     }
 }
-struct SoftBodyVertexQuery<'a> {
-    mesh: &'a TriMesh3d,
-    p: DVec3,
-    vertex_radius: f32,
-    triangle_thickness: f32,
-    visited_leaves: &'a mut usize,
+struct Nearest<'a, F> {
+    tree: &'a Accel,
+    area: [DVec3; 2],
+    limit: &'a mut f64,
+    visit: F,
 }
-impl Simd4Dispatch for SoftBodyVertexQuery<'_> {
-    type Output = Option<crate::SoftBodyVertexHit3d>;
-    fn call<S: Simd4>(self, s: S) -> Self::Output {
-        let tree = &self.mesh.accel;
-        if tree.nodes.is_empty() {
-            return None;
-        }
-        let p = self.p;
-        let p_arr = [p.x, p.y, p.z];
-        let mut acc = crate::softbody::SoftBodyTriAccumulator::new(
-            self.vertex_radius,
-            self.triangle_thickness,
-            self.mesh.back_face_mode(),
-        );
-        let mut stack = [(0.0_f64, 0u32); 64];
-        stack[0] = (0.0, (tree.nodes.len() - 1) as u32);
+impl<F: FnMut(&Packet, &mut f64)> Simd4Dispatch for Nearest<'_, F> {
+    type Output = ();
+    fn call<S: Simd4>(mut self, s: S) {
+        let tree = self.tree;
+        let [lo, hi] = self.area;
+        let low = [lo.x, lo.y, lo.z];
+        let high = [hi.x, hi.y, hi.z];
+        let mut stack = [(0.0_f64, 0u32); STACK];
+        stack[0] = (0., (tree.nodes.len() - 1) as u32);
         let mut len = 1usize;
-
         while len != 0 {
             len -= 1;
             let (node_d2, id) = stack[len];
-            if node_d2 > acc.best_d2 {
+            if node_d2 > *self.limit {
                 continue;
             }
             if id & LEAF != 0 {
-                *self.visited_leaves += 1;
-                let packet = &tree.packets[(id & !LEAF) as usize];
-                let mut mask = packet.valid;
-                while mask != 0 {
-                    let l = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let face = SurfaceTriangle {
-                        vertices: packet.vertices(l),
-                        normal: packet.normal(l),
-                        angles: packet.angles[l],
-                        id: self.mesh.originals[packet.ids[l] as usize],
-                        tri_idx: packet.ids[l],
-                    };
-                    acc.test_triangle(p, face);
-                }
+                (self.visit)(&tree.packets[(id & !LEAF) as usize], self.limit);
             } else {
                 let node = &tree.nodes[id as usize];
                 let mut lo_arr = [[0.0_f32; 4]; 3];
@@ -524,14 +607,11 @@ impl Simd4Dispatch for SoftBodyVertexQuery<'_> {
                     for k in 0..3 {
                         let d = max_f64(
                             0.0,
-                            max_f64(
-                                lo_arr[k][l] as f64 - p_arr[k],
-                                p_arr[k] - hi_arr[k][l] as f64,
-                            ),
+                            max_f64(lo_arr[k][l] as f64 - high[k], low[k] - hi_arr[k][l] as f64),
                         );
                         d2 += d * d;
                     }
-                    if d2 <= acc.best_d2 && len < stack.len() {
+                    if d2 <= *self.limit && len < stack.len() {
                         let mut pos = len;
                         while pos > base && stack[pos - 1].0 < d2 {
                             stack[pos] = stack[pos - 1];
@@ -543,10 +623,33 @@ impl Simd4Dispatch for SoftBodyVertexQuery<'_> {
                 }
             }
         }
-        acc.finish(p)
     }
 }
 impl TriMesh3d {
+    pub(crate) fn visit_nearest(
+        &self,
+        area: [DVec3; 2],
+        limit: &mut f64,
+        mode: SimdMode,
+        mut emit: impl FnMut(u32, &mut f64),
+    ) {
+        dispatch_simd4(
+            mode,
+            Nearest {
+                tree: &self.accel,
+                area,
+                limit,
+                visit: |p: &Packet, l: &mut f64| {
+                    for &id in &p.ids[..p.valid.count_ones() as usize] {
+                        emit(id, l);
+                        if *l < 0. {
+                            break;
+                        }
+                    }
+                },
+            },
+        );
+    }
     pub(crate) fn visit_packets(
         &self,
         b: Aabb3,
@@ -566,7 +669,7 @@ impl TriMesh3d {
             },
         );
     }
-    /// Best-first projection on the full-precision BVH shared with tile selection.
+    /// Best-first projection on the quantized mesh hierarchy.
     pub(crate) fn project_point_bounded(
         &self,
         p: DVec3,
@@ -574,16 +677,9 @@ impl TriMesh3d {
         mode: SimdMode,
     ) -> Option<(f64, DVec3, Vec3, u32)> {
         let mut best = None;
-        crate::heightfield::visit_nearest(
-            self.bvh().nodes(),
-            self.bvh().leaves(),
-            [p, p],
-            &mut limit,
-            mode,
-            |id, l| {
-                crate::heightfield::project_triangle_into(p, self.surface_face(id), l, &mut best);
-            },
-        );
+        self.visit_nearest([p, p], &mut limit, mode, |id, l| {
+            crate::heightfield::project_triangle_into(p, self.surface_face(id), l, &mut best);
+        });
         best.map(|(q, n, id)| (limit, q, n, id))
     }
     pub(crate) fn surface_face(&self, id: u32) -> SurfaceTriangle {
@@ -606,16 +702,28 @@ impl TriMesh3d {
         mode: SimdMode,
         visited_leaves: &mut usize,
     ) -> Option<crate::SoftBodyVertexHit3d> {
+        let mut acc = crate::softbody::SoftBodyTriAccumulator::new(
+            vertex_radius,
+            triangle_thickness,
+            self.back_face_mode(),
+        );
+        let mut limit = acc.best_d2;
         dispatch_simd4(
             mode,
-            SoftBodyVertexQuery {
-                mesh: self,
-                p,
-                vertex_radius,
-                triangle_thickness,
-                visited_leaves,
+            Nearest {
+                tree: &self.accel,
+                area: [p, p],
+                limit: &mut limit,
+                visit: |packet: &Packet, l: &mut f64| {
+                    *visited_leaves += 1;
+                    for &id in &packet.ids[..packet.valid.count_ones() as usize] {
+                        acc.test_triangle(p, self.surface_face(id));
+                    }
+                    *l = acc.best_d2;
+                },
             },
-        )
+        );
+        acc.finish(p)
     }
 }
 
@@ -652,7 +760,7 @@ mod tests {
         }
     }
     #[test]
-    fn packed_visits_are_legacy_subsequences_even_on_flat_and_extreme_axes() {
+    fn packed_visits_match_brute_force_even_on_flat_and_extreme_axes() {
         for scale in [1e-14, 1., 1e16, 1e32] {
             let mut vertices = vec![];
             let mut indices = vec![];
@@ -669,15 +777,18 @@ mod tests {
                 let r = Vec3::splat((i % 3) as f32 * scale);
                 let bounds = Aabb3::new(p - r, p + r);
                 let mut expected = vec![];
-                mesh.bvh()
-                    .query_aabb_with(bounds, CollisionFilter::ALL, SimdMode::Scalar4, |id| {
-                        expected.push(id)
-                    });
+                for id in 0..mesh.indices().len() {
+                    let [a, b, c] = mesh.triangle(id);
+                    if bounds.intersects(Aabb3::new(a.min(b).min(c), a.max(b).max(c))) {
+                        expected.push(id as u32);
+                    }
+                }
                 for mode in [SimdMode::Auto, SimdMode::Scalar4, SimdMode::Wide4] {
                     let mut actual = vec![];
                     mesh.visit_packets(bounds, mode, false, Some(&mut cache), |f| {
                         actual.push(f.id)
                     });
+                    actual.sort_unstable();
                     assert_eq!(expected, actual, "{bounds:?} {mode:?}");
                 }
             }
