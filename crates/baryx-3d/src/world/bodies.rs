@@ -91,7 +91,10 @@ impl<P: WorldPos3> World3dCore<P> {
         let i = b.id.index;
         s.local_index = match s.set_index {
             SET_STATIC => Arc::make_mut(&mut self.s.cold.static_set).push(i, b),
-            SET_DISABLED => Arc::make_mut(&mut self.s.cold.disabled_set).push(i, b),
+            SET_DISABLED => self
+                .pools
+                .disabled_set_mut(&mut self.s.cold.disabled_set)
+                .push(i, b),
             _ => {
                 // Moving kinematic endpoints share the component time grid,
                 // but remain read-only during impulse scatter.
@@ -120,7 +123,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 Arc::make_mut(&mut self.s.cold.static_set);
             }
             SET_DISABLED => {
-                Arc::make_mut(&mut self.s.cold.disabled_set);
+                self.pools.disabled_set_mut(&mut self.s.cold.disabled_set);
             }
             _ => {}
         }
@@ -351,7 +354,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     self.shifted_velocity(s, mass.0);
             }
         }
-        let b = self.s.sim_mut(s);
+        let b = self.sim_mut(s);
         if empty {
             b.force = Vec3::ZERO;
             b.torque = Vec3::ZERO;
@@ -484,7 +487,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 Arc::make_mut(&mut self.s.cold.static_set);
             }
             SET_DISABLED => {
-                Arc::make_mut(&mut self.s.cold.disabled_set);
+                self.pools.disabled_set_mut(&mut self.s.cold.disabled_set);
             }
             _ => {}
         }
@@ -641,7 +644,7 @@ impl<P: WorldPos3> World3dCore<P> {
         self.slot_mut(id.index)?.set_locked_axes(locks);
         let s = self.s.slot(id)?;
         if s.set_index == SET_AWAKE {
-            self.s.sim_mut(s).target = None;
+            self.sim_mut(s).target = None;
             let v = &mut self.s.sets.awake_set.states[s.local_index as usize];
             v.lin_vel = mask(v.lin_vel, locks.0);
             v.ang_vel = mask(v.ang_vel, locks.0 >> 3);
@@ -686,7 +689,7 @@ impl<P: WorldPos3> World3dCore<P> {
             self.wake_dependents(id)?;
         }
         let s = self.s.slot(id)?;
-        let b = self.s.sim_mut(s);
+        let b = self.sim_mut(s);
         b.position = p;
         b.rotation = q;
         b.target = None;
@@ -728,7 +731,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let s = self.s.slot(id)?;
         check(s.body_type() == BodyType::Kinematic && s.set_index == SET_AWAKE)?;
         let target = self.locked_target(self.s.sim(s), s.locked_axes().0, p, q)?;
-        self.s.sim_mut(s).target = Some(target);
+        self.sim_mut(s).target = Some(target);
         Ok(())
     }
     pub(super) fn locked_target(
@@ -763,7 +766,7 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn clear_body_forces(&mut self, id: BodyId) -> Res {
         let slot = self.s.editable(id)?;
         if slot.set_index == SET_AWAKE {
-            self.s.sim_mut(slot).clear_forces();
+            self.sim_mut(slot).clear_forces();
         }
         Ok(())
     }
@@ -781,7 +784,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let torque = point.map_or(t, |p| p.sub_to_f32(self.s.sim(s).com()).cross(v));
         finite(torque.is_finite())?;
         let s = self.movable(id)?;
-        let b = self.s.sim_mut(s);
+        let b = self.sim_mut(s);
         if instant {
             let r = b.rigid(s.locked_axes().0);
             let st = &mut self.s.sets.awake_set.states[s.local_index as usize];

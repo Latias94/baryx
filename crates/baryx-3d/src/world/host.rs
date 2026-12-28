@@ -201,7 +201,7 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn set_body_enhanced_internal_edge_removal(&mut self, id: BodyId, enabled: bool) -> Res {
         self.dynamic_slot(id)?;
         let slot = self.movable(id)?;
-        self.s.sim_mut(slot).motion.enhanced_edges = enabled;
+        self.sim_mut(slot).motion.enhanced_edges = enabled;
         Ok(())
     }
     /// Whether the body uses torque-free gyroscopic motion.
@@ -212,7 +212,7 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn set_body_apply_gyroscopic_force(&mut self, id: BodyId, enabled: bool) -> Res {
         self.dynamic_slot(id)?;
         let slot = self.movable(id)?;
-        self.s.sim_mut(slot).motion.gyro = enabled;
+        self.sim_mut(slot).motion.gyro = enabled;
         Ok(())
     }
     /// Additional linear and angular speed limits of a body.
@@ -226,7 +226,7 @@ impl<P: WorldPos3> World3dCore<P> {
         check(linear >= 0. && angular >= 0.)?;
         self.dynamic_slot(id)?;
         let slot = self.movable(id)?;
-        let limits = &mut self.s.sim_mut(slot).motion;
+        let limits = &mut self.sim_mut(slot).motion;
         limits.linear = flush_subnormal_f32(linear);
         limits.angular = flush_subnormal_f32(angular);
         Ok(())
@@ -237,7 +237,7 @@ impl<P: WorldPos3> World3dCore<P> {
         check(linear >= 0. && angular >= 0.)?;
         self.dynamic_slot(id)?;
         let s = self.movable(id)?;
-        let b = self.s.sim_mut(s);
+        let b = self.sim_mut(s);
         b.linear_damping = flush_subnormal_f32(linear);
         b.angular_damping = flush_subnormal_f32(angular);
         Ok(())
@@ -247,7 +247,7 @@ impl<P: WorldPos3> World3dCore<P> {
         finite(scale.is_finite())?;
         self.dynamic_slot(id)?;
         let s = self.movable(id)?;
-        self.s.sim_mut(s).gravity_scale = flush_subnormal_f32(scale);
+        self.sim_mut(s).gravity_scale = flush_subnormal_f32(scale);
         Ok(())
     }
     fn change_flag(&mut self, id: BodyId, flag: u32, enabled: bool) -> Res {
@@ -357,7 +357,7 @@ impl<P: WorldPos3> World3dCore<P> {
             let i = self.broad.members[k];
             let s = *self.s.slots.get(i as usize).ok_or(BAD)?;
             let threshold = self.s.config.sleep_time_threshold;
-            let b = self.s.sim_mut(s);
+            let b = self.sim_mut(s);
             b.clear_forces();
             b.sleep = threshold;
             let b = *self.s.sim(s);
@@ -398,22 +398,24 @@ impl<P: WorldPos3> World3dCore<P> {
             finite(valid_pos(shift(m.prev_pose.p)) && valid_pos(shift(m.pose.p)))?;
         }
         self.transaction(|world| {
-            let s = &mut world.s;
-            let static_set = Arc::make_mut(&mut s.cold.static_set);
-            let disabled_set = Arc::make_mut(&mut s.cold.disabled_set);
+            let static_set = Arc::make_mut(&mut world.s.cold.static_set);
+            let disabled_set = world.pools.disabled_set_mut(&mut world.s.cold.disabled_set);
             let rebase = |b: &mut BodySim3d<P>| {
                 b.position = shift(b.position);
                 if let Some((p, _)) = &mut b.target {
                     *p = shift(*p);
                 }
             };
-            s.sets
+            world
+                .s
+                .sets
                 .awake_set
                 .sims
                 .iter_mut()
                 .chain(&mut static_set.sims)
                 .chain(&mut disabled_set.sims)
                 .for_each(rebase);
+            let s = &mut world.s;
             let shift_joints = |links: &mut [Link]| -> Res {
                 for link in links {
                     if let JointKind3d::Pulley(p) = &mut link.desc.kind {

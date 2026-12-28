@@ -63,13 +63,12 @@ fn cooked_mesh_preserves_original_indices_and_rejects_bad_mati() {
     crate::measure();
     let v1 = CookedMeshBlob::cook(&mesh());
     assert_eq!(v1.to_bytes()[8], 1);
-    let mut optional = v1.to_bytes().to_vec();
-    optional[8] = 2;
+    assert_eq!(v1.to_bytes()[14], 1);
+    let mut bad_schema = v1.to_bytes().to_vec();
+    bad_schema[8] = 2;
     assert_eq!(
-        CookedMeshBlob::load_bytes(&optional)
-            .unwrap()
-            .triangle_material(0),
-        0
+        CookedMeshBlob::load_bytes(&bad_schema).unwrap_err(),
+        PhysicsError::BinarySchema
     );
     let plain = v1.verify_and_load().unwrap();
     assert_eq!(plain.triangle_material(1), 0);
@@ -83,7 +82,8 @@ fn cooked_mesh_preserves_original_indices_and_rejects_bad_mati() {
     .unwrap();
     let blob = CookedMeshBlob::cook(&m);
     let bytes = blob.to_bytes();
-    assert_eq!(bytes[8], 2);
+    assert_eq!(bytes[8], 1);
+    assert_eq!(bytes[14], 1);
     let halo = m
         .with_active_halo(vec![[Vec3::ZERO, Vec3::X, Vec3::Z]])
         .unwrap();

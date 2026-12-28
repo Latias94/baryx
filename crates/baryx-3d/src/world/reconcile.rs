@@ -259,7 +259,7 @@ impl<P: WorldPos3> World3dCore<P> {
             let state = &mut self.s.sets.awake_set.states[slot.local_index as usize];
             state.lin_vel = v;
             state.ang_vel = w;
-            let sim = self.s.sim_mut(slot);
+            let sim = self.sim_mut(slot);
             sim.target = None;
             sim.position = pose.p;
             sim.rotation = q;

@@ -230,7 +230,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let slot = self.s.slot(id)?;
         if slot.set_index < FIRST_SLEEPING_SET {
             if slot.set_index == SET_AWAKE {
-                self.s.sim_mut(slot).reset_sleep();
+                self.sim_mut(slot).reset_sleep();
             }
             return Ok(());
         }

@@ -61,6 +61,11 @@ impl<P: WorldPos3> State<P> {
         ::core::mem::replace(&mut d.slots, self.slots.clone()).recycle_into(&mut pools.cow.body);
         ::core::mem::replace(&mut d.users, self.users.clone()).recycle_into(&mut pools.cow.user);
         ::core::mem::replace(&mut d.shapes, self.shapes.clone()).recycle_into(&mut pools.cow.shape);
+        if !Arc::ptr_eq(&d.cold.disabled_set, &self.cold.disabled_set) {
+            let old =
+                ::core::mem::replace(&mut d.cold.disabled_set, self.cold.disabled_set.clone());
+            pools.recycle_disabled(old);
+        }
         self.sets
             .copy_sleeping_into_pooled(&mut d.sets, &mut pools.roots, &mut pools.sleep);
         self.copy_active_to(d);
@@ -246,6 +251,18 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         while self.pools.sleep.len() < pages {
             self.pools.sleep.push(Arc::default());
+        }
+        for set in &mut self.pools.disabled {
+            if let Some(dst) = Arc::get_mut(set) {
+                reserve(&mut dst.sims, bodies)?;
+                reserve(&mut dst.body_indices, bodies)?;
+            }
+        }
+        while self.pools.disabled.len() < 2 {
+            let mut set = DenseBodySet::default();
+            reserve(&mut set.sims, bodies)?;
+            reserve(&mut set.body_indices, bodies)?;
+            self.pools.disabled.push(Arc::new(set));
         }
         // The foundation cache only grows. A new hard budget must not
         // inherit spare pages (or a recycling limit) from the old one.
@@ -514,11 +531,6 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         if Arc::strong_count(&self.s.sensors.attached_at) == 1 {
             self.s.sensors.spare_order = Some(self.s.sensors.attached_at.clone());
-        }
-        if Arc::strong_count(&self.s.cold.disabled_set) == 1
-            && let Some(j) = self.journal.as_mut()
-        {
-            j.spare_disabled = Some(self.s.cold.disabled_set.clone());
         }
         #[cfg(feature = "articulation")]
         self.s.trees.retain_displaced_publication(&snap.s.trees);
@@ -974,7 +986,6 @@ impl<P: WorldPos3> State<P> {
 pub struct CoreCheckpoint3d<P: WorldPos3> {
     pub(super) before: Snapshot<P>,
     empty: State<P>,
-    spare_disabled: Option<Arc<DenseBodySet<BodySim3d<P>>>>,
     #[cfg(feature = "articulation")]
     empty_topology: trees::EmptyTopology,
     pub(super) events: StepEvents,
@@ -1056,11 +1067,7 @@ impl<P: WorldPos3> World3dCore<P> {
         d.cold.static_set.clone_from(&empty.cold.static_set);
         let old_disabled =
             ::core::mem::replace(&mut d.cold.disabled_set, empty.cold.disabled_set.clone());
-        if Arc::strong_count(&old_disabled) == 1
-            && !Arc::ptr_eq(&old_disabled, &empty.cold.disabled_set)
-        {
-            j.spare_disabled = Some(old_disabled);
-        }
+        self.pools.recycle_disabled(old_disabled);
         ::core::mem::replace(&mut d.slots, empty.slots.clone())
             .recycle_into(&mut self.pools.cow.body);
         ::core::mem::replace(&mut d.users, empty.users.clone())
@@ -1091,25 +1098,6 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<T> {
         let snap = &mut j.before;
         self.s.copy_to(&mut snap.s, &mut self.pools);
-        // Share the immutable static_set in O(1) while journaling only the hot
-        // disabled_set into a recycled spare buffer so activate/park/debris
-        // transitions stay allocation-free in steady state.
-        if preserve_reads {
-            let mut spare = j.spare_disabled.take().unwrap_or_default();
-            {
-                let disabled = Arc::make_mut(&mut spare);
-                disabled.sims.clone_from(&self.s.cold.disabled_set.sims);
-                disabled
-                    .body_indices
-                    .clone_from(&self.s.cold.disabled_set.body_indices);
-            }
-            // If another snapshot pins the original, edit the recycled copy.
-            if Arc::strong_count(&self.s.cold.disabled_set) > 2 {
-                self.s.cold.disabled_set = spare;
-            } else {
-                snap.s.cold.disabled_set = spare;
-            }
-        }
         snap.limits = self.limits;
         snap.pages = self.pages;
         let (epoch, kind, dirty, profile) = (
@@ -1143,16 +1131,9 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut result = run(self);
         let undo = self.pools.cow_undo.take().unwrap_or_default();
         let mut restored = false;
-        let mut reclaimed_disabled = None;
         if result.is_err() {
             self.combiners = combiners;
             self.profile = profile;
-            if preserve_reads
-                && !Arc::ptr_eq(&self.s.cold.disabled_set, &snap.s.cold.disabled_set)
-                && !Arc::ptr_eq(&self.s.cold.disabled_set, &j.empty.cold.disabled_set)
-            {
-                reclaimed_disabled = Some(self.s.cold.disabled_set.clone());
-            }
             let rollback = self.restore_core(snap, undo.original);
             match rollback {
                 Ok(()) => {
@@ -1179,11 +1160,6 @@ impl<P: WorldPos3> World3dCore<P> {
             ::core::mem::swap(&mut j.log, &mut self.log);
         }
         self.release_checkpoint(j);
-        if let Some(disabled) = reclaimed_disabled
-            && Arc::strong_count(&disabled) == 1
-        {
-            j.spare_disabled = Some(disabled);
-        }
         result
     }
 }

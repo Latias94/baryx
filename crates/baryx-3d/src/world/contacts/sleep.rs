@@ -743,9 +743,10 @@ impl<P: WorldPos3> World3dCore<P> {
                     if slot.set_index != SET_AWAKE {
                         continue;
                     }
-                    let sim = self.s.sim_mut(slot);
+                    let sim = self.sim_mut(slot);
                     sim.reset_sleep();
-                    if let Some(id) = self.islands.island_of(sim.id.index)
+                    let body_index = sim.id.index;
+                    if let Some(id) = self.islands.island_of(body_index)
                         && let Some((_, _, x, y)) = self.islands.state(id)
                     {
                         self.islands.set_state(id, true, 0., x, y);

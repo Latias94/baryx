@@ -354,14 +354,6 @@ impl<P: WorldPos3> State<P> {
     fn sim(&self, slot: BodySlot) -> &BodySim3d<P> {
         self.body_storage().sim(slot)
     }
-    fn sim_mut(&mut self, s: BodySlot) -> &mut BodySim3d<P> {
-        let i = s.local_index as usize;
-        match s.set_index {
-            SET_AWAKE => &mut self.sets.awake_set.sims[i],
-            SET_DISABLED => &mut Arc::make_mut(&mut self.cold.disabled_set).sims[i],
-            _ => &mut Arc::make_mut(&mut self.cold.static_set).sims[i],
-        }
-    }
     fn state(&self, s: BodySlot) -> BodyState3d {
         if s.set_index == SET_AWAKE {
             self.sets.awake_set.states[s.local_index as usize]
@@ -410,6 +402,30 @@ struct Pools<P> {
     cow_undo: Option<CowPoolUndo>,
     sleep: Vec<Arc<SleepingIslandSlab3d<P>>>,
     freezing: Vec<Arc<SleepingIslandSlab3d<P>>>,
+    disabled: Vec<Arc<DenseBodySet<BodySim3d<P>>>>,
+}
+impl<P: WorldPos3> Pools<P> {
+    pub(super) fn disabled_set_mut<'a>(
+        &mut self,
+        set: &'a mut Arc<DenseBodySet<BodySim3d<P>>>,
+    ) -> &'a mut DenseBodySet<BodySim3d<P>> {
+        if Arc::strong_count(set) > 1 {
+            let mut next = self.disabled.pop().unwrap_or_default();
+            {
+                let dst = Arc::make_mut(&mut next);
+                dst.sims.clone_from(&set.sims);
+                dst.body_indices.clone_from(&set.body_indices);
+            }
+            *set = next;
+        }
+        Arc::make_mut(set)
+    }
+
+    pub(super) fn recycle_disabled(&mut self, old: Arc<DenseBodySet<BodySim3d<P>>>) {
+        if Arc::strong_count(&old) == 1 && old.sims.capacity() > 0 && self.disabled.len() < 8 {
+            self.disabled.push(old);
+        }
+    }
 }
 #[derive(Default)]
 struct CowPools {
@@ -509,6 +525,19 @@ pub struct BodyPose3d<P = Vec3> {
 }
 
 impl<P: WorldPos3> World3dCore<P> {
+    pub(super) fn sim_mut(&mut self, s: BodySlot) -> &mut BodySim3d<P> {
+        let i = s.local_index as usize;
+        match s.set_index {
+            SET_AWAKE => &mut self.s.sets.awake_set.sims[i],
+            SET_DISABLED => {
+                &mut self
+                    .pools
+                    .disabled_set_mut(&mut self.s.cold.disabled_set)
+                    .sims[i]
+            }
+            _ => &mut Arc::make_mut(&mut self.s.cold.static_set).sims[i],
+        }
+    }
     /// Step synchronously on the calling thread.
     pub fn step(&mut self, dt: f32) -> Res {
         self.step_with_scheduler(dt, &InlineScheduler)

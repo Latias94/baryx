@@ -237,7 +237,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.reset_links(owner);
             }
         } else {
-            self.s.sim_mut(s).head = Some(id);
+            self.sim_mut(s).head = Some(id);
         }
         self.slot_mut(owner.index)?.shape_count += 1;
         if standalone {
@@ -266,7 +266,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let next = self.s.shape(id)?.next;
         let mut cursor = self.s.sim(s).head;
         if cursor == Some(id) {
-            self.s.sim_mut(s).head = next;
+            self.sim_mut(s).head = next;
         } else {
             while let Some(i) = cursor {
                 cursor = self.s.shape(i)?.next;

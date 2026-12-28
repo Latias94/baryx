@@ -430,7 +430,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             self.awake_sleep_eligible_count = None;
             *self.slot_mut(id.index)? = next;
-            *self.s.sim_mut(next) = sim;
+            *self.sim_mut(next) = sim;
             self.s.sets.awake_set.states[next.local_index as usize] = state;
         }
         let sh = self.shape_mut(slot.shape)?;
@@ -442,7 +442,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let mass = self.proposed_mass(body, BodyType::Dynamic, None, None)?;
         self.s.sets.awake_set.states[body.local_index as usize].lin_vel =
             self.shifted_velocity(body, mass.0);
-        let b = self.s.sim_mut(body);
+        let b = self.sim_mut(body);
         (b.center, b.inv_mass, b.inertia) = mass;
         *pooled(
             &mut self.s.users,

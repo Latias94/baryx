@@ -590,7 +590,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.wake_body(body)?;
             }
             let slot = self.s.slot(body)?;
-            let sim = self.s.sim_mut(slot);
+            let sim = self.sim_mut(slot);
             sim.force = total_force.flush_subnormal();
             sim.torque = total_torque.flush_subnormal();
             rigid.state.lin_vel = rigid.state.lin_vel.flush_subnormal();

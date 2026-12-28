@@ -397,7 +397,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                 world.wake_body(id)?;
                             }
                             let slot = world.s.slot(id)?;
-                            world.s.sim_mut(slot).add_continuous_load(*force, *torque);
+                            world.sim_mut(slot).add_continuous_load(*force, *torque);
                         }
                         Force(v) => world.apply_force(id, *v)?,
                         Torque(v) => world.apply_torque(id, *v)?,

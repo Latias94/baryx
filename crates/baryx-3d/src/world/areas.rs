@@ -602,7 +602,7 @@ impl<P: WorldPos3> PhysicsAreaSystem3d<P> {
         // Continuous fields must not reset an awake body's quiet timer.
         for &(id, force, torque) in &self.loads {
             let slot = world.s.slot(id)?;
-            world.s.sim_mut(slot).add_continuous_load(force, torque);
+            world.sim_mut(slot).add_continuous_load(force, torque);
         }
         let count = self.loads.len();
         #[cfg(feature = "articulation")]
@@ -1033,7 +1033,7 @@ fn continuous_commands_preserve_awake_drift_and_wake_sleepers() {
     direct.step(dt).unwrap();
     assert_eq!(direct.is_body_awake(asleep), Some(false));
     let slot = direct.s.slot(awake).unwrap();
-    let sim = direct.s.sim_mut(slot);
+    let sim = direct.sim_mut(slot);
     assert!(sim.sleep > 0.);
     sim.sleep_drift[0] = Vec3::Z * 0.0001;
     sim.force = Vec3::Z * 1e-25;

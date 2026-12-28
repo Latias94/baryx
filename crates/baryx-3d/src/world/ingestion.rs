@@ -107,7 +107,10 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
                 slot.local_index = match slot.set_index {
                     SET_STATIC => Arc::make_mut(&mut cold.static_set).push(i, sim),
-                    SET_DISABLED => Arc::make_mut(&mut cold.disabled_set).push(i, sim),
+                    SET_DISABLED => w
+                        .pools
+                        .disabled_set_mut(&mut cold.disabled_set)
+                        .push(i, sim),
                     _ if item.body.start_asleep => {
                         let mut slab = w.pools.sleep.pop().unwrap_or_default();
                         let dst = Arc::get_mut(&mut slab).ok_or(BAD)?;
@@ -252,7 +255,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 .iter()
                 .any(|&id| w.s.slot(id).is_ok_and(|s| s.set_index == SET_DISABLED))
             {
-                Arc::make_mut(&mut w.s.cold.disabled_set);
+                w.pools.disabled_set_mut(&mut w.s.cold.disabled_set);
             }
             w.solver.invalidate_plan();
             w.commit_batch_wakes()?;
