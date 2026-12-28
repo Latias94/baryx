@@ -776,6 +776,53 @@ impl<P: WorldPos3> World3dCore<P> {
                 .is_some_and(|(_, t, _, _)| t > 0.0 && t >= c.sleep_time_threshold)
         });
         if !self.broad.sleep.is_empty() {
+            if self.s.custom.has_passive_supports() {
+                // Passive supports couple awake islands during solving without
+                // propagating wakes across sleep. Split any freezing island
+                // touched by a passive support using only non-passive edges.
+                let mut split_any = false;
+                self.broad.members.clear();
+                for &root in &self.broad.sleep {
+                    if self.s.custom.root_has_passive_support(root, &self.islands) {
+                        self.islands.visit_bodies(root, |body_index| {
+                            self.broad.members.push(body_index);
+                        });
+                        self.islands.mark_edge_removed(root);
+                        split_any = true;
+                    }
+                }
+                if split_any {
+                    while self.islands.next_split().is_some() {
+                        let contacts = self
+                            .s
+                            .contacts
+                            .live_pairs()
+                            .filter(|p| p.sensor.is_none())
+                            .map(|p| (p.bodies[0].index, p.bodies[1].index));
+                        let joints = self
+                            .s
+                            .links
+                            .iter()
+                            .map(|l| (l.desc.body_a.index, l.desc.body_b.index));
+                        let active_custom = self.s.custom.active_edges(&self.s);
+                        self.islands
+                            .split_one_island(contacts.chain(joints).chain(active_custom));
+                    }
+                    self.broad.sleep.retain(|&root| {
+                        self.islands
+                            .state(root)
+                            .is_some_and(|(_, t, _, _)| t > 0.0 && t >= c.sleep_time_threshold)
+                    });
+                    for &body_index in &self.broad.members {
+                        if let Some(root) = self.islands.island_of(body_index) {
+                            self.broad.sleep.push(root);
+                        }
+                    }
+                    self.broad.sleep.sort_unstable();
+                    self.broad.sleep.dedup();
+                    self.broad.relink = true;
+                }
+            }
             // Only newly parked islands generate a transition. A soft pose
             // correction can also stage a body that was already asleep.
             for record in &mut self.staging {

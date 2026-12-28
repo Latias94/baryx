@@ -272,15 +272,27 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
             self.binding.desc.wheels.len(),
         );
         let live = ctx.live_supports();
+        let sleeping = ctx.sleeping_supports();
         for i in 0..self.binding.desc.wheels.len() {
             // The host has closed all wakes for the tick. Passive contacts use the
-            // same response as active ones only when their deck is now live.
-            let coupled = self.frame.links[i].is_none()
-                && self.frame.wheels[i]
-                    .contact_body
-                    .is_some_and(|id| live.contains(&id));
+            // same response as active ones only when their deck is now live, stay
+            // uncoupled if the deck is still alive and sleeping, and detach if the
+            // deck was destroyed or disabled before the solve.
+            let body = self.frame.wheels[i].contact_body;
+            let has_dynamic_deck = self.frame.links[i].is_none()
+                && self.frame.corners[i].ground != Mobility::default();
+            let coupled =
+                self.frame.links[i].is_none() && body.is_some_and(|id| live.contains(&id));
+            let sleeping_passive = has_dynamic_deck
+                && self.frame.corners[i].dynamic == 0.
+                && body.is_some_and(|id| sleeping.contains(&id));
             self.work.coupled[i] = coupled;
-            if self.frame.corners[i].dynamic > 0. && !coupled {
+            if (self.frame.corners[i].dynamic > 0. && !coupled)
+                || (has_dynamic_deck
+                    && self.frame.corners[i].dynamic == 0.
+                    && !coupled
+                    && !sleeping_passive)
+            {
                 let axis = self.work.drive.wheel(i);
                 self.frame.detach(
                     i,

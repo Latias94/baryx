@@ -116,6 +116,7 @@ impl Custom {
                 before: vec![0.; nr],
                 count: nr,
                 live: Vec::new(),
+                sleeping_passive: Vec::new(),
                 supports: Vec::new(),
                 prev_supports: Vec::new(),
                 passive_supports: Vec::new(),

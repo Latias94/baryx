@@ -57,6 +57,7 @@ pub struct ConstraintStageContext<'a> {
     pub use_bias: bool,
     /// Reusable scalar row storage owned by the solver.
     supports: &'a [BodyId],
+    sleeping_supports: &'a [BodyId],
     rows: &'a mut [ConstraintRow],
 }
 impl<'a> ConstraintStageContext<'a> {
@@ -76,6 +77,7 @@ impl<'a> ConstraintStageContext<'a> {
             block_order,
             use_bias,
             supports: &[],
+            sleeping_supports: &[],
             rows,
         }
     }
@@ -84,9 +86,19 @@ impl<'a> ConstraintStageContext<'a> {
         self.supports = supports;
         self
     }
+    /// Bind enabled, sleeping passive dynamic supports so constraints can distinguish
+    /// still-sleeping decks from destroyed or disabled handles.
+    pub fn with_sleeping_supports(mut self, supports: &'a [BodyId]) -> Self {
+        self.sleeping_supports = supports;
+        self
+    }
     /// Sorted unique awake dynamic supports, excluding permanent endpoints.
     pub fn live_supports(&self) -> &[BodyId] {
         self.supports
+    }
+    /// Sorted unique enabled, sleeping passive dynamic supports.
+    pub fn sleeping_supports(&self) -> &[BodyId] {
+        self.sleeping_supports
     }
     /// Inspect the active rows.
     pub fn rows(&self) -> &[ConstraintRow] {

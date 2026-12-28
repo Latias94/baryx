@@ -1251,9 +1251,10 @@ impl HookStage<'_> {
                     self.desc.rubble_mass_ratio_threshold,
                 );
             }
+            let patch_v = Vec2::new(v.dot(c.forward), v.dot(c.right));
+            c.update_speed(d, w.angular_velocity, patch_v)?;
             if let Some(speeds) = speeds.as_deref_mut() {
-                speeds[i] = Vec2::new(v.dot(c.forward), v.dot(c.right));
-                c.update_speed(d, w.angular_velocity, speeds[i])?;
+                speeds[i] = patch_v;
             }
         }
         Ok(())

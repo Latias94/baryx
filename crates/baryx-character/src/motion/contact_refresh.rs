@@ -99,6 +99,51 @@ macro_rules! contact_refresh_tests {
                 assert_eq!(actor.ground_velocity(), V::X);
             }
         }
+
+        #[test]
+        fn refresh_velocity_uses_current_contact_position_on_rotating_platform() {
+            let mut world = World::new();
+            let platform = world.create_body(Body::kinematic_at(-V::Y * 0.1)).unwrap();
+            world
+                .attach_shape(platform, Fixture::new(wide_deck()))
+                .unwrap();
+            let query = world.sync_queries().unwrap();
+
+            // Start slightly embedded at x = -0.5 and glide right to x ~ +0.5 in one tick:
+            // ActiveContacts retains the deeper start sample under the same identity key
+            // while state.support moves to the final contact position at x ~ +0.5.
+            let mut actor = player(V::X * -0.5 + V::Y * 0.295);
+            actor.set_linear_velocity(V::X * 60.0).unwrap();
+            let mut cmds = Commands::default();
+            actor
+                .update(1. / 60., V::Y * -9.81, &query, &mut cmds)
+                .unwrap();
+
+            let cached_pos = actor
+                .active_contacts()
+                .iter()
+                .find(|c| c.body == platform)
+                .expect("platform contact should be cached")
+                .position;
+            let contact_pos = actor.ground_contact().unwrap().position;
+            assert!(
+                cached_pos.x < -0.4 && contact_pos.x > 0.4,
+                "expected stale start sample and moved final support: cached={cached_pos:?} final={contact_pos:?}"
+            );
+
+            // Now spin the platform and refresh ground velocity: the refreshed velocity
+            // must be sampled at `contact_pos` (x ~ +0.5), NOT at `cached_pos` (x ~ -0.5).
+            let omega = 2.0;
+            set_world_spin(&mut world, platform, omega);
+            let query = world.sync_queries().unwrap();
+            actor.update_ground_velocity(&query).unwrap();
+            let expected = expected_rotating_velocity(contact_pos, omega);
+            let actual = actor.ground_velocity();
+            assert!(
+                (actual - expected).length() < 1e-3,
+                "ground velocity used stale contact position: actual={actual:?} expected={expected:?} cached={cached_pos:?} final={contact_pos:?}"
+            );
+        }
     };
 }
 
@@ -106,7 +151,7 @@ macro_rules! contact_refresh_tests {
 mod d2 {
     use crate::{CharacterSettings2d as Settings, CharacterVirtual2d as Player};
     use baryx_2d::{
-        BodyDesc2d as Body, ShapeDesc2d as Fixture, World2d as World,
+        BodyDesc2d as Body, CommandBuffer2d as Commands, ShapeDesc2d as Fixture, World2d as World,
         foundation::math::Vec2 as V,
         geom::{Box2d, Circle2d, Shape2d as Shape},
     };
@@ -122,6 +167,19 @@ mod d2 {
         Shape::Box(Box2d::try_new(V::new(2., 0.1)).unwrap())
     }
 
+    fn wide_deck() -> Shape {
+        Shape::Box(Box2d::try_new(V::new(6., 0.1)).unwrap())
+    }
+
+    fn set_world_spin(world: &mut World, body: baryx_2d::BodyId, omega: f32) {
+        world.set_body_angular_velocity(body, omega).unwrap();
+    }
+
+    fn expected_rotating_velocity(contact_pos: V, omega: f32) -> V {
+        let r = contact_pos - V::new(0., -0.1);
+        V::new(-omega * r.y, omega * r.x)
+    }
+
     contact_refresh_tests!();
 }
 
@@ -129,8 +187,8 @@ mod d2 {
 mod d3 {
     use crate::{CharacterSettings3d as Settings, CharacterVirtual3d as Player};
     use baryx_3d::{
-        BodyDesc3d as Body, Box3d, Shape3d as Shape, ShapeDesc3d as Fixture, Sphere3d, Vec3 as V,
-        World3d as World,
+        BodyDesc3d as Body, Box3d, CommandBuffer3d as Commands, Shape3d as Shape,
+        ShapeDesc3d as Fixture, Sphere3d, Vec3 as V, World3d as World,
     };
 
     fn ball() -> Shape {
@@ -142,6 +200,21 @@ mod d3 {
 
     fn deck() -> Shape {
         Shape::Box(Box3d::try_new(V::new(2., 0.1, 2.)).unwrap())
+    }
+
+    fn wide_deck() -> Shape {
+        Shape::Box(Box3d::try_new(V::new(6., 0.1, 6.)).unwrap())
+    }
+
+    fn set_world_spin(world: &mut World, body: baryx_3d::BodyId, omega: f32) {
+        world
+            .set_body_angular_velocity(body, V::new(0., 0., omega))
+            .unwrap();
+    }
+
+    fn expected_rotating_velocity(contact_pos: V, omega: f32) -> V {
+        let r = contact_pos - V::new(0., -0.1, 0.);
+        V::new(0., 0., omega).cross(r)
     }
 
     contact_refresh_tests!();

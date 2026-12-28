@@ -548,12 +548,19 @@ pub(crate) fn refresh_velocity<V: Vector, P: Position<V>>(
     else {
         return Ok(());
     };
-    // The support normal may be averaged. Conveyor tangents use the surface's own normal.
+    // Always keep `primary`'s current contact position for rotating platforms;
+    // only borrow the un-averaged surface normal from `active` when peer
+    // averaging recorded the exact final primary sample in `Complete` history.
     let sample = active
         .entries
         .iter_mut()
         .find(|c| c.identity_key() == primary.identity_key());
-    let surface = sample.as_deref().copied().unwrap_or(*primary);
+    let mut surface = *primary;
+    if matches!(next.support_history, SupportHistory::Complete { .. })
+        && let Some(sample) = sample.as_deref()
+    {
+        surface.surface_normal = sample.surface_normal;
+    }
     if let Some(velocity) = velocity_at(surface)? {
         finite(velocity.finite())?;
         primary.velocity = velocity.clean();

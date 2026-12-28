@@ -1202,6 +1202,140 @@ fn head_on_link_sweeps_preserve_sub_ulp_pivots() {
     }
 }
 
+#[cfg(all(feature = "articulation", feature = "f64-world"))]
+#[test]
+fn head_on_link_sweeps_preserve_cancelling_tree_origin_and_pivot() {
+    let run = |large: f64| {
+        let mut w = World3dF64::try_with_config(O, config()).unwrap();
+        let tree = ArticulationTree::new(
+            Base::Fixed,
+            Transform3 {
+                p: Vec3::new(-(large as f32), 0., 0.),
+                q: Quat::IDENTITY,
+            },
+        )
+        .unwrap();
+        let tree = w
+            .create_articulation_at(tree, DVec3::new(large, 0., 0.))
+            .unwrap();
+        let link = w.articulation_link(tree, 0).unwrap();
+        let mut target_shape = sphere(0.25);
+        target_shape.local_transform.p = X;
+        target_shape.enable_hit_events = true;
+        w.attach_articulation_shape(link, target_shape).unwrap();
+
+        let mut desc = BodyDesc3d::dynamic_at(DVec3::new(1., -2., 0.));
+        desc.is_bullet = true;
+        desc.linear_velocity = Y * 64.;
+        let bullet = w.create_body(desc).unwrap();
+        let mut bullet_shape = sphere(0.25);
+        bullet_shape.enable_hit_events = true;
+        let source = w.attach_shape(bullet, bullet_shape).unwrap();
+        w.step(1. / 16.).unwrap();
+
+        let y = w.body_transform(bullet).unwrap().p.y;
+        let velocity = w.body_velocity(bullet).unwrap();
+        let hits = w
+            .events()
+            .contacts
+            .iter()
+            .filter_map(|event| match event.kind {
+                ContactEventKind::Hit { normal_impulse, .. } => {
+                    assert!([event.shape_a, event.shape_b].contains(&source));
+                    Some(normal_impulse)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(matches!(hits.as_slice(), [j] if *j > 0.), "{hits:?}");
+        assert!(y <= -0.5 && velocity.0.y <= 0., "{y} {velocity:?}");
+        (y.to_bits(), velocity, hits[0].to_bits())
+    };
+    assert_eq!(run(0.), run((1_u64 << 54) as f64));
+}
+
+#[test]
+fn passive_dynamic_support_does_not_propagate_wakes_across_sleep_cycle() {
+    #[derive(Clone)]
+    struct PassivePair {
+        owner: BodyId,
+        passive: BodyId,
+        coupled_ticks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl baryx_3d::UserConstraint for PassivePair {
+        fn bodies(&self) -> &[BodyId] {
+            std::slice::from_ref(&self.owner)
+        }
+        fn prepare_step(&mut self, ctx: &mut baryx_3d::ConstraintStageContext<'_>) {
+            if ctx.live_supports().contains(&self.passive) {
+                self.coupled_ticks
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+    impl baryx_3d::UserConstraint3d for PassivePair {
+        fn prevents_sleep(&self) -> bool {
+            false
+        }
+        fn passive_dynamic_support_bodies(&self, out: &mut Vec<BodyId>) {
+            out.push(self.passive);
+        }
+        fn row_count(&self) -> usize {
+            1
+        }
+        fn jacobian(&self, _: usize, _: BodyId) -> (Vec3, Vec3) {
+            (Vec3::ZERO, Vec3::ZERO)
+        }
+        fn encode_deterministic(
+            &self,
+            h: &mut baryx_foundation::hash::CanonicalHasher,
+        ) -> Result<(), PhysicsError> {
+            h.push_u64(self.owner.raw());
+            h.push_u64(self.passive.raw());
+            Ok(())
+        }
+    }
+
+    let mut w = World3d::try_with_config(O, SolverConfig::default()).unwrap();
+    let (a, _) = add(&mut w, BodyDesc3d::dynamic_at(X * -5.), sphere(0.3));
+    let (b, _) = add(&mut w, BodyDesc3d::dynamic_at(X * 5.), sphere(0.3));
+    let coupled_ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    w.register_user_constraint(PassivePair {
+        owner: a,
+        passive: b,
+        coupled_ticks: coupled_ticks.clone(),
+    })
+    .unwrap();
+
+    // Both bodies start awake, solve together, then settle into sleep.
+    for _ in 0..120 {
+        w.step(DT).unwrap();
+    }
+    assert!(
+        coupled_ticks.load(std::sync::atomic::Ordering::Relaxed) > 0,
+        "awake passive pair should have solved together before sleeping"
+    );
+    assert_eq!(w.is_body_awake(a), Some(false));
+    assert_eq!(w.is_body_awake(b), Some(false));
+
+    // Waking owner `a` must NOT wake passive support `b` via a shared sleeping slab.
+    w.wake_body(a).unwrap();
+    w.step(DT).unwrap();
+    assert_eq!(w.is_body_awake(a), Some(true));
+    assert_eq!(w.is_body_awake(b), Some(false));
+
+    // Let `a` sleep again, then verify waking `b` does NOT wake `a`.
+    for _ in 0..120 {
+        w.step(DT).unwrap();
+    }
+    assert_eq!(w.is_body_awake(a), Some(false));
+    assert_eq!(w.is_body_awake(b), Some(false));
+    w.wake_body(b).unwrap();
+    w.step(DT).unwrap();
+    assert_eq!(w.is_body_awake(b), Some(true));
+    assert_eq!(w.is_body_awake(a), Some(false));
+}
+
 #[test]
 fn shared_fixture_translation_preserves_box_penetration_in_either_order() {
     let run = |reverse: bool| {

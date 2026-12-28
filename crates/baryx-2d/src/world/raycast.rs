@@ -508,8 +508,7 @@ impl<P: WorldPos2> storage::World2d<P> {
                 filter.collision,
                 self.config.simd_mode,
                 |leaf, _, bound| match test(leaf.leaf_id, bound, &mut best) {
-                    Some(t) if CLOSEST => VisitControl::Clip(clip(t)),
-                    Some(t) => VisitControl::Clip(t),
+                    Some(t) => VisitControl::Clip(clip(t)),
                     None => VisitControl::Continue,
                 },
             );
@@ -562,6 +561,10 @@ mod tests {
                 }
                 let hit = world.cast_ray(ray, QueryFilter2d::ALL).unwrap();
                 assert_eq!((hit.t, hit.shape_id), (t, first));
+                let pred_hit = world
+                    .cast_ray_with_predicate(ray, QueryFilter2d::ALL, |_, _| true)
+                    .unwrap();
+                assert_eq!((pred_hit.t, pred_hit.shape_id), (t, first));
             }
         }
     }

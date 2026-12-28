@@ -881,10 +881,11 @@ impl<P: WorldPos3> SweepScene<'_, P> {
 
                             let target_arm = pivot.q.rotate(desc.local_transform.p);
                             let other = Transform3 {
-                                p: compensated_offset_3d(
-                                    tree_origin - origin,
+                                p: baryx_foundation::math::compensated_offset2_3d(
+                                    tree_origin,
                                     pivot.p,
-                                    -DVec3::from(target_arm),
+                                    target_arm,
+                                    origin,
                                 )
                                 .sub_to_f32(DVec3::ZERO),
                                 q: pivot.q * desc.local_transform.q,
@@ -971,7 +972,12 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                         let lever = arm + (world_contact - ta.p - motion.0);
                                         let impact = target_path.at(time)?;
                                         let impact_rel =
-                                            compensated_offset_3d(tree_origin, impact.p, origin);
+                                            baryx_foundation::math::compensated_offset2_3d(
+                                                tree_origin,
+                                                impact.p,
+                                                Vec3::ZERO,
+                                                origin,
+                                            );
                                         let (velocity, _) = edit.surface_at(
                                             b.position.to_dvec3(),
                                             b.rotation.rotate(b.center) + motion.0 + lever,

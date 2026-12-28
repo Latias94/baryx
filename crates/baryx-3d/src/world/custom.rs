@@ -228,6 +228,7 @@ struct Block {
     before: Vec<f32>,
     count: usize,
     live: Vec<BodyId>,
+    sleeping_passive: Vec<BodyId>,
     supports: Vec<BodyId>,
     prev_supports: Vec<BodyId>,
     passive_supports: Vec<BodyId>,
@@ -241,6 +242,7 @@ struct Block {
 impl Block {
     fn reset_supports(&mut self) {
         self.live.clear();
+        self.sleeping_passive.clear();
         self.supports.clear();
         self.prev_supports.clear();
         self.passive_supports.clear();
@@ -272,6 +274,7 @@ impl Clone for Block {
             before: vec![0.; self.count],
             count: self.count,
             live: Vec::new(),
+            sleeping_passive: Vec::new(),
             supports: Vec::new(),
             prev_supports: Vec::new(),
             passive_supports: Vec::new(),
@@ -538,6 +541,39 @@ impl Custom {
                 .map(|(a, b)| (a.index, b.index))
         })
     }
+    /// Active (wake-propagating) dynamic edges, excluding passive-only supports.
+    pub fn active_edges<'a, P: WorldPos3>(
+        &'a self,
+        s: &'a State<P>,
+    ) -> impl Iterator<Item = (u32, u32)> + 'a {
+        self.blocks.iter().flat_map(move |b| {
+            let ids = b.object.bodies();
+            let enabled = ids
+                .iter()
+                .all(|&id| s.slot(id).is_ok_and(|slot| slot.set_index != SET_DISABLED));
+            let active = ids.iter().chain(&b.supports).copied().filter(move |&id| {
+                enabled
+                    && s.slot(id).is_ok_and(|slot| {
+                        slot.body_type() == BodyType::Dynamic && slot.set_index == SET_AWAKE
+                    })
+            });
+            active
+                .clone()
+                .zip(active.skip(1))
+                .map(|(a, b)| (a.index, b.index))
+        })
+    }
+    pub fn has_passive_supports(&self) -> bool {
+        self.blocks.iter().any(|b| !b.passive_supports.is_empty())
+    }
+    pub fn root_has_passive_support(&self, root: u32, g: &PersistentIslandGraph) -> bool {
+        self.blocks.iter().any(|b| {
+            !b.passive_supports.is_empty()
+                && b.passive_supports
+                    .iter()
+                    .any(|id| g.island_of(id.index) == Some(root))
+        })
+    }
     pub fn kinematic_edges<'a, P: WorldPos3>(
         &'a self,
         s: &'a State<P>,
@@ -601,6 +637,7 @@ impl Custom {
                 block.passive_supports.retain(|&s| s != id);
                 block.prev_passive_supports.retain(|&s| s != id);
                 block.live.retain(|&s| s != id);
+                block.sleeping_passive.retain(|&s| s != id);
             }
         }
     }
@@ -769,6 +806,16 @@ impl Custom {
             }
             b.live.clear();
             b.live.extend(supports.iter().map(|end| end.body));
+            b.sleeping_passive.clear();
+            for &support in &b.passive_supports {
+                if let Ok(slot) = s.slot(support)
+                    && slot.set_index != SET_AWAKE
+                    && slot.set_index != SET_DISABLED
+                    && slot.body_type() == BodyType::Dynamic
+                {
+                    b.sleeping_passive.push(support);
+                }
+            }
             #[cfg(feature = "articulation")]
             {
                 b.links.resolved.retain(|&(i, _)| s.trees.support_awake(i));
@@ -813,7 +860,8 @@ impl Custom {
                     false,
                     &mut b.candidate[..b.count],
                 )
-                .with_live_supports(&b.live),
+                .with_live_supports(&b.live)
+                .with_sleeping_supports(&b.sleeping_passive),
             );
             if let Err(error) = validate(&b.candidate[..b.count]) {
                 b.handle_solver_error(error, &mut s.sets.awake_set.states)?;
@@ -895,7 +943,8 @@ impl Custom {
                                 apply_bias,
                                 &mut b.candidate[..count],
                             )
-                            .with_live_supports(&b.live),
+                            .with_live_supports(&b.live)
+                            .with_sleeping_supports(&b.sleeping_passive),
                         );
                         validate(&b.candidate[..count])?;
                         #[cfg(feature = "articulation")]
@@ -914,7 +963,8 @@ impl Custom {
                                 apply_bias,
                                 &mut b.candidate[..count],
                             )
-                            .with_live_supports(&b.live),
+                            .with_live_supports(&b.live)
+                            .with_sleeping_supports(&b.sleeping_passive),
                         );
                         validate(&b.candidate[..count])?;
                         for i in 0..count {
@@ -949,7 +999,8 @@ impl Custom {
                                     apply_bias,
                                     &mut b.candidate[..count],
                                 )
-                                .with_live_supports(&b.live),
+                                .with_live_supports(&b.live)
+                                .with_sleeping_supports(&b.sleeping_passive),
                             );
                             validate(&b.candidate[..count])?;
                             check(
@@ -982,7 +1033,8 @@ impl Custom {
                                 apply_bias,
                                 &mut b.candidate[..count],
                             )
-                            .with_live_supports(&b.live),
+                            .with_live_supports(&b.live)
+                            .with_sleeping_supports(&b.sleeping_passive),
                         );
                         validate(&b.candidate[..count])?;
                         for i in 0..count {
@@ -1007,7 +1059,8 @@ impl Custom {
                                 apply_bias,
                                 &mut b.candidate[..count],
                             )
-                            .with_live_supports(&b.live),
+                            .with_live_supports(&b.live)
+                            .with_sleeping_supports(&b.sleeping_passive),
                         );
                         validate(&b.candidate[..count])?;
                         return Ok(false);
@@ -1362,6 +1415,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 before: vec![0.; count],
                 count,
                 live: Vec::new(),
+                sleeping_passive: Vec::new(),
                 supports: Vec::new(),
                 prev_supports: Vec::new(),
                 passive_supports: Vec::new(),

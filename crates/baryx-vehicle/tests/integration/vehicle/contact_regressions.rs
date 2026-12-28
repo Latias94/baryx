@@ -744,3 +744,71 @@ fn unloaded_vehicle_couples_when_a_second_vehicle_wakes_the_deck() {
     assert_eq!(response, run(false, 4.));
     assert_ne!(response, run(true, 0.));
 }
+
+#[test]
+fn destroyed_or_disabled_passive_support_detaches_without_phantom_load() {
+    for destroy in [true, false] {
+        let (mut w, deck) = light_deck(true);
+        let mut car = deck_vehicle(&mut w, 1, 0., 0., 0.);
+        car.prepare_step(&mut w, DT, Default::default()).unwrap();
+        assert_eq!(w.is_body_awake(deck), Some(false));
+        assert!(car.wheel_state(&w, 0).unwrap().grounded);
+        if destroy {
+            w.destroy_body(deck).unwrap();
+        } else {
+            w.set_body_enabled(deck, false).unwrap();
+        }
+        w.apply_force(car.chassis(), -Vec3::Y * (TEST_MASS / DT))
+            .unwrap();
+        w.step(DT).unwrap();
+        let after = car.wheel_state(&w, 0).unwrap();
+        assert!(
+            !after.grounded && after.contact_body.is_none() && after.suspension_force == 0.,
+            "destroy={destroy}: expected detached wheel, got {after:?}"
+        );
+        near(w.body_velocity(car.chassis()).unwrap().0.y, -1.0, 1e-4);
+    }
+}
+
+#[test]
+fn post_step_lateral_impulse_updates_tire_speed_parameters() {
+    struct LateralImpulse(f32);
+    impl VehicleStepHooks for LateralImpulse {
+        fn post_step(&mut self, ctx: &mut VehicleHookContext<'_>) {
+            ctx.add_chassis_impulse(Vec3::X * (TEST_MASS * self.0));
+        }
+    }
+
+    let run = |use_post_step: bool| {
+        let mut w = zero_gravity();
+        let _floor = box_body(
+            &mut w,
+            BodyDesc3d::static_at(-Vec3::Y * 0.125),
+            Vec3::new(4., 0.125, 4.),
+            TEST_MASS,
+        );
+        let chassis = box_body(
+            &mut w,
+            BodyDesc3d::dynamic_at(Vec3::Y * REST_HEIGHT),
+            Vec3::splat(0.125),
+            TEST_MASS,
+        );
+        let mut wheel = WheelDesc3d::new(Vec3::ZERO);
+        wheel.suspension.preload = 200.;
+        let desc = VehicleDesc3d::new(vec![wheel]);
+        let mut car = VehicleController3d::register(&mut w, 1, chassis, desc).unwrap();
+        if !use_post_step {
+            w.apply_impulse(chassis, Vec3::X * (TEST_MASS * 2.0))
+                .unwrap();
+            car.prepare_step(&mut w, DT, Default::default()).unwrap();
+        } else {
+            car.prepare_step_with_hooks(&mut w, DT, Default::default(), &mut LateralImpulse(2.0))
+                .unwrap();
+        }
+        replay_prepared_tick(&mut w, &[&car]);
+        w.body_velocity(chassis).unwrap().0
+    };
+    let from_pre_impulse = run(false);
+    let from_post_step = run(true);
+    assert_eq!(from_pre_impulse, from_post_step);
+}
