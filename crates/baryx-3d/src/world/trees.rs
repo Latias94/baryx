@@ -181,8 +181,9 @@ struct Row {
     ends: [End; 2],
     scale: ContactMassScale3d,
     gap: f32,
-    target: f32,
+    soft: Softness,
     incoming: f32,
+    force_delta: f32,
     propagate_lambda: f32,
     bounced: bool,
     friction: f32,
@@ -228,6 +229,9 @@ pub(super) struct Trees<P> {
     graph: ConstraintGraph,
     bounds: Option<Box<contact::LinkBounds>>,
     targets: Vec<TreeStep>,
+    support_trial: supports::SupportTrial,
+    keep_awake: Vec<bool>,
+    support_pairs: Vec<(usize, usize)>,
     previous_drives: Vec<Option<Drive>>,
     pub steps: u32,
     pub pairs_emitted: usize,
@@ -366,6 +370,8 @@ impl<P: WorldPos3> Trees<P> {
         self.rows.clear();
         self.solved.clear();
         self.rigid_checkpoints.clear();
+        self.support_pairs.clear();
+        self.keep_awake.clear();
         self.order.clear();
         self.targets.clear();
         self.late.clear();
@@ -534,6 +540,33 @@ impl<P: WorldPos3> Trees<P> {
     }
     pub(super) fn collect_all_wakes(&self, out: &mut Vec<usize>) {
         out.extend(0..self.entries.len());
+    }
+    pub(super) fn live_link(&self, id: ArticulationLinkId) -> Res<usize> {
+        let i = self.index(id.0)?;
+        let e = &self.entries[i];
+        if e.quarantined || id.1 >= e.tree.link_count() {
+            return Err(BAD);
+        }
+        Ok(i)
+    }
+    pub(super) fn point_velocity(&self, id: ArticulationLinkId, p: P) -> Res<Vec3> {
+        let e = &self.entries[self.live_link(id)?];
+        e.tree.link_velocity_at_point(id.1, p.sub_to_f32(e.origin))
+    }
+    pub(super) fn stage_impulses(
+        &mut self,
+        tree: usize,
+        a: (usize, P, Vec3, Vec3),
+        b: Option<(usize, P, Vec3, Vec3)>,
+    ) -> Res {
+        let e = &mut self.entries[tree];
+        let local = |(i, p, j, k): (usize, P, Vec3, Vec3)| (i, p.sub_to_f32(e.origin), j, k);
+        e.tree.stage_impulses(local(a), b.map(local))
+    }
+    pub(super) fn commit_impulses(&mut self, tree: usize) {
+        let e = &mut self.entries[tree];
+        e.tree.commit_impulses();
+        e.wake();
     }
     fn index(&self, id: ArticulationId) -> Res<usize> {
         self.entries
@@ -1234,6 +1267,7 @@ mod contact;
 pub(super) use contact::RigidBodies;
 mod coupling;
 mod queries;
+mod supports;
 pub(super) use queries::{LinkSnapshot, LinkView};
 
 impl<P: WorldPos3> Trees<P> {

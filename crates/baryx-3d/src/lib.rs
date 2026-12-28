@@ -164,6 +164,12 @@ mod joint;
 mod mass;
 mod path;
 mod world;
+pub use world::{ImpulseTarget3d, PointImpulse3d, ResolvedQueryTarget3d};
+/// Collider-preserving query targets. The root QueryTarget3d with articulation
+/// enabled remains the owner-only target used by unified ray and shape casts.
+pub mod query {
+    pub use crate::ResolvedQueryTarget3d as QueryTarget3d;
+}
 pub use baryx_foundation::math::{
     Aabb3, DVec3, Quat, SymMat3, Transform3, Vec3, WorldTransform3F64,
 };
@@ -178,6 +184,8 @@ pub use path::{
     PathConstraint3d, PathConstraintPathHermite3d, PathHermitePoint3d, PathId, PathMotor3d,
     PathRotationMode3d, PathSample3d,
 };
+#[cfg(not(feature = "articulation"))]
+pub use query::QueryTarget3d;
 pub use world::areas::*;
 /// Default defensive budgets for 3D worlds, including a 4096 by 4096 cell
 /// heightfield. Each cell and each of its shared corner samples uses four bytes.

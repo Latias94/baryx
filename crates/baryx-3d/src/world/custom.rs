@@ -81,6 +81,15 @@ pub trait UserConstraint3d: UserConstraint + Send + Sync {
     /// the world deduplicates by full [`BodyId`] and ignores destroyed, disabled, or
     /// non-dynamic handles cleanly without retiring the constraint.
     fn dynamic_support_bodies(&self, _out: &mut Vec<BodyId>) {}
+    /// Append transient support links before island linking. Stale and quarantined
+    /// links are ignored. Include persistent support choices in encode_deterministic.
+    #[cfg(feature = "articulation")]
+    fn articulation_support_links(&self, _out: &mut Vec<ArticulationLinkId>) {}
+    /// World-space row Jacobian at the link center of mass, linear part first.
+    #[cfg(feature = "articulation")]
+    fn link_jacobian(&self, _row: usize, _link: ArticulationLinkId) -> (Vec3, Vec3) {
+        (Vec3::ZERO, Vec3::ZERO)
+    }
     /// Opt into sequential solve_row calls instead of solve_rows.
     fn sequential_rows(&self) -> bool {
         false
@@ -196,7 +205,15 @@ struct Endpoint {
     slot: BodySlot,
     rigid: Rigid,
 }
+#[cfg(feature = "articulation")]
+#[derive(Default)]
+struct SupportLinks {
+    reported: Vec<ArticulationLinkId>,
+    resolved: Vec<(usize, ArticulationLinkId)>,
+}
 struct Block {
+    #[cfg(feature = "articulation")]
+    links: SupportLinks,
     id: UserConstraintId,
     ordinal: u32,
     object: Box<dyn Erased>,
@@ -226,6 +243,8 @@ impl Clone for Block {
             live: Vec::new(),
             supports: Vec::new(),
             prev_supports: Vec::new(),
+            #[cfg(feature = "articulation")]
+            links: Default::default(),
             owners: Vec::new(),
             ends: Vec::new(),
             steps: 0,
@@ -361,6 +380,7 @@ impl Custom {
         &mut self,
         slots: &PagedCowVec<BodySlot, 256>,
         body_ids: &IdPool,
+        #[cfg(feature = "articulation")] trees: &Trees<impl WorldPos3>,
         g: &mut PersistentIslandGraph,
     ) -> bool {
         let lookup = |id: BodyId| -> Option<BodySlot> {
@@ -373,6 +393,8 @@ impl Custom {
         for b in &mut self.blocks {
             ::core::mem::swap(&mut b.prev_supports, &mut b.supports);
             b.supports.clear();
+            #[cfg(feature = "articulation")]
+            b.links.resolved.clear();
             let permanent = b.object.bodies();
             if permanent
                 .iter()
@@ -383,6 +405,20 @@ impl Custom {
                     changed = true;
                 }
                 continue;
+            }
+            #[cfg(feature = "articulation")]
+            {
+                let links = &mut b.links;
+                links.reported.clear();
+                b.object.articulation_support_links(&mut links.reported);
+                links.reported.sort_unstable();
+                links.reported.dedup();
+                links.resolved.extend(
+                    links
+                        .reported
+                        .iter()
+                        .filter_map(|&id| Some((trees.live_link(id).ok()?, id))),
+                );
             }
             b.object.dynamic_support_bodies(&mut b.supports);
             b.supports.retain(|&id| {
@@ -542,6 +578,72 @@ impl Custom {
             .iter()
             .any(|block| !block.object.quarantine_on_solver_error())
     }
+    #[cfg(feature = "articulation")]
+    pub(super) fn active_trees(&self, step: u32) -> impl Iterator<Item = (usize, bool)> + '_ {
+        self.order
+            .iter()
+            .map(|x| &self.blocks[x.3])
+            .filter(move |b| step < b.steps)
+            .flat_map(|b| {
+                b.links
+                    .resolved
+                    .iter()
+                    .map(|&(tree, _)| (tree, b.object.prevents_sleep()))
+            })
+    }
+    // Propagate the maximum substep count across transient supports together
+    // with contact and kinematic edges. Rigid members already share an island.
+    #[cfg(feature = "articulation")]
+    pub(super) fn sync_link_budgets(
+        &self,
+        trees: &mut Trees<impl WorldPos3>,
+        cfg: SolverConfig,
+        g: &mut PersistentIslandGraph,
+    ) -> bool {
+        let mut changed = false;
+        for b in &self.blocks {
+            if b.links.resolved.is_empty() {
+                continue;
+            }
+            let roots = || {
+                b.object
+                    .bodies()
+                    .iter()
+                    .chain(&b.supports)
+                    .map(|id| id.index)
+            };
+            let mut steps = b
+                .links
+                .resolved
+                .iter()
+                .map(|&(i, _)| trees.support_steps(i))
+                .max()
+                .unwrap_or(0);
+            if steps == 0 {
+                continue;
+            }
+            for index in roots() {
+                if let Some((_, _, extra, _)) = g.island_of(index).and_then(|r| g.state(r)) {
+                    steps = steps.max(cfg.substeps + extra);
+                }
+            }
+            for &(i, _) in &b.links.resolved {
+                if trees.support_awake(i) {
+                    changed |= trees.raise_support_steps(i, steps);
+                }
+            }
+            for index in roots() {
+                if let Some(root) = g.island_of(index)
+                    && let Some((awake, time, extra, iters)) = g.state(root)
+                    && cfg.substeps + extra < steps
+                {
+                    g.set_state(root, awake, time, steps - cfg.substeps, iters);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
     pub fn prepare<P: WorldPos3>(
         &mut self,
         s: &mut State<P>,
@@ -626,6 +728,17 @@ impl Custom {
                     rigid: s.sim(slot).rigid(slot.locked_axes().0),
                 });
             }
+            #[cfg(feature = "articulation")]
+            {
+                b.links.resolved.retain(|&(i, _)| s.trees.support_awake(i));
+                for &(i, link) in &b.links.resolved {
+                    let owner = link.0.solver_owner();
+                    if !b.owners.contains(&owner) {
+                        b.owners.push(owner);
+                    }
+                    steps = steps.max(s.trees.support_steps(i) - s.config.substeps);
+                }
+            }
             b.steps = s.config.substeps + steps;
             b.iters = iters + 1;
             b.h = dt / b.steps as f32;
@@ -667,6 +780,7 @@ impl Custom {
     #[allow(clippy::too_many_arguments)]
     pub fn run<P: WorldPos3>(
         &mut self,
+        #[cfg(feature = "articulation")] trees: &mut Trees<P>,
         states: &mut [BodyState3d],
         sims: &[BodySim3d<P>],
         tick: u64,
@@ -697,6 +811,31 @@ impl Custom {
             let count = b.count;
             b.candidate.resize(count, ConstraintRow::default());
             b.candidate[..count].copy_from_slice(&b.rows[..count]);
+            #[cfg(feature = "articulation")]
+            if !b.links.resolved.is_empty() {
+                if b.links
+                    .resolved
+                    .iter()
+                    .any(|&(tree, _)| !trees.support_awake(tree))
+                {
+                    b.clear();
+                    continue;
+                }
+                if matches!(phase, Stage::Warm) {
+                    for e in &b.ends {
+                        if e.slot.body_type() == BodyType::Dynamic {
+                            trees.checkpoint_support_body(
+                                &b.links.resolved,
+                                e.slot.local_index as usize,
+                                states,
+                            );
+                        }
+                    }
+                }
+                if !matches!(phase, Stage::Store) {
+                    trees.checkpoint_supports(&b.links.resolved);
+                }
+            }
             let result = (|| {
                 let apply_bias = matches!(phase, Stage::Push);
                 match phase {
@@ -713,6 +852,8 @@ impl Custom {
                             .with_live_supports(&b.live),
                         );
                         validate(&b.candidate[..count])?;
+                        #[cfg(feature = "articulation")]
+                        b.report_support_velocities(trees)?;
                         if !warm {
                             b.rows[..count].copy_from_slice(&b.candidate[..count]);
                             b.clear();
@@ -732,13 +873,22 @@ impl Custom {
                         validate(&b.candidate[..count])?;
                         for i in 0..count {
                             let imp = b.candidate[i].impulse;
-                            b.scatter(i, imp)?;
+                            b.scatter(
+                                i,
+                                imp,
+                                #[cfg(feature = "articulation")]
+                                trees,
+                            )?;
                         }
                     }
                     Stage::Push | Stage::Relax if b.object.sequential_rows() => {
                         b.before.resize(count, 0.);
                         for i in 0..count {
-                            let velocity = b.velocity(i)?;
+                            let velocity = b.velocity(
+                                i,
+                                #[cfg(feature = "articulation")]
+                                trees,
+                            )?;
                             for j in 0..count {
                                 b.before[j] = b.candidate[j].impulse;
                             }
@@ -760,12 +910,21 @@ impl Custom {
                                 (0..count).all(|j| j == i || b.candidate[j].impulse == b.before[j]),
                             )?;
                             let delta = b.candidate[i].impulse - b.before[i];
-                            b.scatter(i, delta)?;
+                            b.scatter(
+                                i,
+                                delta,
+                                #[cfg(feature = "articulation")]
+                                trees,
+                            )?;
                         }
                     }
                     Stage::Push | Stage::Relax => {
                         for i in 0..count {
-                            let v = b.velocity(i)?;
+                            let v = b.velocity(
+                                i,
+                                #[cfg(feature = "articulation")]
+                                trees,
+                            )?;
                             b.object.row_velocity(i, v);
                         }
                         b.object.solve_rows(
@@ -782,10 +941,17 @@ impl Custom {
                         validate(&b.candidate[..count])?;
                         for i in 0..count {
                             let delta = b.candidate[i].impulse - b.rows[i].impulse;
-                            b.scatter(i, delta)?;
+                            b.scatter(
+                                i,
+                                delta,
+                                #[cfg(feature = "articulation")]
+                                trees,
+                            )?;
                         }
                     }
                     Stage::Store => {
+                        #[cfg(feature = "articulation")]
+                        b.report_support_velocities(trees)?;
                         b.object.store_impulses(
                             &ConstraintStageContext::new(
                                 tick,
@@ -807,6 +973,10 @@ impl Custom {
                 Ok(true) => (),
                 Ok(false) => continue,
                 Err(error) => {
+                    #[cfg(feature = "articulation")]
+                    if !b.links.resolved.is_empty() && !matches!(phase, Stage::Store) {
+                        trees.restore_supports();
+                    }
                     b.handle_solver_error(error, states)?;
                     continue;
                 }
@@ -896,7 +1066,21 @@ impl Block {
             row.impulse = 0.;
         }
     }
-    fn velocity(&self, i: usize) -> Res<f32> {
+    #[cfg(feature = "articulation")]
+    fn report_support_velocities(&mut self, trees: &Trees<impl WorldPos3>) -> Res {
+        if !self.links.resolved.is_empty() {
+            for i in 0..self.count {
+                let v = self.velocity(i, trees)?;
+                self.object.row_velocity(i, v);
+            }
+        }
+        Ok(())
+    }
+    fn velocity(
+        &self,
+        i: usize,
+        #[cfg(feature = "articulation")] trees: &Trees<impl WorldPos3>,
+    ) -> Res<f32> {
         let mut v = 0.;
         for e in &self.ends {
             if e.slot.set_index == SET_AWAKE {
@@ -904,10 +1088,21 @@ impl Block {
                 v += j.dot(e.rigid.state.lin_vel) + k.dot(e.rigid.state.ang_vel);
             }
         }
+        #[cfg(feature = "articulation")]
+        for &(tree, link) in &self.links.resolved {
+            let (j, k) = self.object.link_jacobian(i, link);
+            let velocity = trees.support_velocity(tree, link.1)?;
+            v += j.dot(velocity.linear) + k.dot(velocity.angular);
+        }
         finite(v.is_finite())?;
         Ok(v)
     }
-    fn scatter(&mut self, i: usize, impulse: f32) -> Res {
+    fn scatter(
+        &mut self,
+        i: usize,
+        impulse: f32,
+        #[cfg(feature = "articulation")] trees: &mut Trees<impl WorldPos3>,
+    ) -> Res {
         finite(impulse.is_finite())?;
         for e in &mut self.ends {
             if e.slot.body_type() != BodyType::Dynamic {
@@ -918,6 +1113,11 @@ impl Block {
             v.lin_vel += product(e.rigid.inv_mass, j * impulse);
             v.ang_vel += e.rigid.inv_i.mul_vec3(k * impulse);
             finite(v.lin_vel.is_finite() && v.ang_vel.is_finite())?;
+        }
+        #[cfg(feature = "articulation")]
+        for &(tree, link) in &self.links.resolved {
+            let (j, k) = self.object.link_jacobian(i, link);
+            trees.scatter_support(tree, link.1, j * impulse, k * impulse)?;
         }
         Ok(())
     }
@@ -954,11 +1154,13 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
         }
-        if self
-            .s
-            .custom
-            .refresh_supports(&self.s.slots, &self.s.ids.body, &mut self.islands)
-        {
+        if self.s.custom.refresh_supports(
+            &self.s.slots,
+            &self.s.ids.body,
+            #[cfg(feature = "articulation")]
+            &self.s.trees,
+            &mut self.islands,
+        ) {
             self.broad.relink = true;
         }
         self.close_support_wakes()
@@ -973,7 +1175,7 @@ impl<P: WorldPos3> World3dCore<P> {
             self.broad.wakes.clear();
             for b in &self.s.custom.blocks {
                 let members = b.object.bodies().iter().chain(&b.supports).copied();
-                if members.clone().any(|id| {
+                let active = members.clone().any(|id| {
                     self.s.slot(id).is_ok_and(|s| {
                         if s.set_index != SET_AWAKE {
                             return false;
@@ -986,7 +1188,22 @@ impl<P: WorldPos3> World3dCore<P> {
                             || state.lin_vel != Vec3::ZERO
                             || state.ang_vel != Vec3::ZERO
                     })
-                }) {
+                });
+                #[cfg(feature = "articulation")]
+                let active = active
+                    || (!b.links.resolved.is_empty()
+                        && (b.object.prevents_sleep()
+                            || b.links
+                                .resolved
+                                .iter()
+                                .any(|&(i, _)| self.s.trees.support_awake(i))));
+                if active {
+                    #[cfg(feature = "articulation")]
+                    for &(tree, link) in &b.links.resolved {
+                        if self.is_articulation_sleeping(link.0) == Some(true) {
+                            self.broad.wakes.trees.push(tree);
+                        }
+                    }
                     self.broad.wakes.bodies.extend(members.filter(|&id| {
                         self.s
                             .slot(id)
@@ -994,7 +1211,10 @@ impl<P: WorldPos3> World3dCore<P> {
                     }));
                 }
             }
-            if self.broad.wakes.bodies.is_empty() {
+            let empty = self.broad.wakes.bodies.is_empty();
+            #[cfg(feature = "articulation")]
+            let empty = empty && self.broad.wakes.trees.is_empty();
+            if empty {
                 break;
             }
             self.preflight_wakes()?;
@@ -1085,6 +1305,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 live: Vec::new(),
                 supports: Vec::new(),
                 prev_supports: Vec::new(),
+                #[cfg(feature = "articulation")]
+                links: Default::default(),
                 ends: Vec::new(),
                 owners,
                 steps: 0,

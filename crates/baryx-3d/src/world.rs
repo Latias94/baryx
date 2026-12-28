@@ -61,6 +61,8 @@ use contacts::*;
 pub use query::*;
 pub use rollback::*;
 mod bodies;
+mod impulses;
+pub use impulses::{ImpulseTarget3d, PointImpulse3d};
 mod ingestion;
 pub use ingestion::BodyBatchItem3d;
 mod joints;

@@ -357,6 +357,9 @@ impl<P: WorldPos3> World3dCore<P> {
             #[cfg(feature = "articulation")]
             if s.trees.any_awake() {
                 s.trees.sync_connected_budgets(cfg, g, &s.slots, kinematics);
+                if s.custom.sync_link_budgets(&mut s.trees, cfg, g) {
+                    continue;
+                }
             }
             let uniform = kinematics.is_empty()
                 || (topology.unique_islands.iter().all(|&root| {

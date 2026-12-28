@@ -140,13 +140,8 @@ impl<P: WorldPos3> Velocities<'_, P> {
                 let result = model
                     .apply_contact_impulse((link, point), None, p, t)
                     .and_then(|_| model.link_world_pose(0));
-                let m = t + (point - self.check_tree(tree, result)?.p).cross(p);
-                let TreeStep::Coupled(target) = &mut self.targets[tree] else {
-                    return Err(BAD);
-                };
-                for (x, v) in target.iter_mut().zip([m.x, m.y, m.z, p.x, p.y, p.z]) {
-                    *x += v as f64;
-                }
+                let root = self.check_tree(tree, result)?.p;
+                self.targets[tree].add_load(point - root, p, t)?;
             }
             End::Body {
                 index: Some(i),
@@ -173,6 +168,48 @@ fn capped(v: Vec3, limit: f32) -> Vec3 {
     }
 }
 impl Row {
+    fn normal_speed<P: WorldPos3>(
+        &self,
+        entries: &mut [Entry<P>],
+        awake_states: &[BodyState3d],
+        late: &[(BodyId, BodyState3d, u32)],
+        events: &mut StepEvents,
+    ) -> Res<f32> {
+        let count = awake_states.len();
+        let mut incoming = [Vec3::ZERO; 2];
+        for (value, end) in incoming.iter_mut().zip(self.ends) {
+            *value = match end {
+                End::Link {
+                    tree, link, point, ..
+                } => {
+                    let e = &mut entries[tree];
+                    match e.tree.link_velocity_at_point(link, point) {
+                        Ok(v) => v,
+                        Err(error) if numerical_tree_error(error) => {
+                            e.quarantine(events);
+                            Vec3::ZERO
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                End::Body {
+                    index: Some(idx),
+                    arm,
+                    ..
+                } => {
+                    let state = if idx < count {
+                        awake_states[idx]
+                    } else {
+                        late[idx - count].1
+                    };
+                    state.lin_vel + state.ang_vel.cross(arm)
+                }
+                _ => Vec3::ZERO,
+            };
+        }
+        Ok((incoming[0] - incoming[1]).dot(self.cache.n))
+    }
+
     fn step_budget<P: WorldPos3>(&self, entries: &[Entry<P>]) -> (u32, f32) {
         let mut steps = 0u32;
         let mut h = 0.0f32;
@@ -278,16 +315,6 @@ impl Row {
     }
     fn warm<P: WorldPos3>(&mut self, v: &mut Velocities<'_, P>, cfg: SolverConfig, h: f32) -> Res {
         let n = self.cache.n;
-        // Baumgarte push or speculative margin only; restitution runs in Pass::Finish
-        // after Integrate and zero-bias Relax (CPR-P0-5 / M8-A1).
-        self.target = if self.gap > 0. {
-            -self.gap / h
-        } else {
-            min_f32(
-                cfg.max_contact_push_speed,
-                max_zero_f32(-self.gap - cfg.linear_slop) * 0.2 / h,
-            )
-        };
         if (self.gap <= cfg.linear_slop || self.gap - self.incoming * h <= 0.0)
             && self.incoming > 0.0
             && let Some((_, approach)) = &mut self.hit
@@ -315,15 +342,15 @@ impl Row {
         }
         let n = self.cache.n;
         let vn = self.relative(v, false)?.dot(n);
-        let speed = -vn;
-        if speed <= cfg.restitution_threshold || self.gap + vn * h > 0.0 {
+        let speed = solver::policy::link_impact_speed(vn, self.force_delta);
+        if !solver::policy::can_bounce(speed, cfg) || self.gap + vn * h > 0.0 {
             return Ok(false);
         }
         let k = self.inverse(v, n, false)?;
         if k <= 0.0 || !k.is_finite() {
             return Ok(false);
         }
-        let dp = flush_subnormal_f32((1.0 + self.bounce) * speed / k);
+        let dp = flush_subnormal_f32(solver::policy::link_bounce_delta(vn, self.bounce, speed) / k);
         if dp <= 0.0 || !dp.is_finite() {
             return Ok(false);
         }
@@ -339,18 +366,32 @@ impl Row {
         self.bounced = true;
         Ok(true)
     }
-    fn solve_velocity<P: WorldPos3>(&mut self, v: &mut Velocities<'_, P>, push: bool) -> Res {
+    fn solve_velocity<P: WorldPos3>(
+        &mut self,
+        v: &mut Velocities<'_, P>,
+        cfg: SolverConfig,
+        push: bool,
+    ) -> Res {
         if !push && self.gap > 0. && self.cache.lambda == 0. && self.propagate_lambda == 0. {
             return Ok(());
         }
         let n = self.cache.n;
-        let target = if push { self.target } else { 0. };
         let k = self.inverse(v, n, false)?;
         if k <= 0. {
             return Ok(());
         }
         let old = self.cache.lambda;
-        let new = max_zero_f32(old + (target - self.relative(v, false)?.dot(n)) / k);
+        let new = solver::policy::link_load(
+            self.soft,
+            cfg,
+            self.cache.last_h,
+            self.gap,
+            self.relative(v, false)?.dot(n),
+            k,
+            old,
+            push,
+        );
+        finite(new.is_finite())?;
         self.apply(v, n * (new - old), Vec3::ZERO)?;
         self.cache.lambda = new;
         if new > 0. {
@@ -419,7 +460,7 @@ impl Row {
                 return Ok(false);
             }
             if self.gap <= cfg.linear_slop
-                && self.incoming > cfg.restitution_threshold
+                && solver::policy::can_bounce(self.incoming, cfg)
                 && self.bounce > 0.
             {
                 let target_v = self.incoming * self.bounce;
@@ -608,6 +649,7 @@ impl<P: WorldPos3> Trees<P> {
         &mut self,
         step: u32,
         graph: &ConstraintGraph,
+        custom: &Custom,
         rigid: &RigidBodies<'_, P>,
         awake_states: &[BodyState3d],
         budgets: &[solver::Budget],
@@ -627,6 +669,14 @@ impl<P: WorldPos3> Trees<P> {
         t.targets.clear();
         t.targets
             .resize(t.entries.len(), TreeStep::Independent(gravity));
+        t.keep_awake.resize(t.entries.len(), false);
+        if step == 0 {
+            t.keep_awake.fill(false);
+        }
+        for (tree, prevent) in custom.active_trees(step) {
+            t.targets[tree] = TreeStep::Coupled([0.; 6]);
+            t.keep_awake[tree] |= prevent;
+        }
         t.any_bounced = false;
         reserve(&mut t.order, t.rows.len())?;
         reserve(&mut t.cache, t.rows.len())?;
@@ -707,51 +757,41 @@ impl<P: WorldPos3> Trees<P> {
             };
             t.order.push((stage, i));
             // Capture pre-gravity, pre-warm incoming approach velocity for Pass::Finish restitution.
-            let mut incoming = [Vec3::ZERO; 2];
-            for (value, end) in incoming.iter_mut().zip(r.ends) {
-                *value = match end {
-                    End::Link {
-                        tree, link, point, ..
-                    } => {
-                        let e = &mut t.entries[tree];
-                        match e.tree.link_velocity_at_point(link, point) {
-                            Ok(v) => v,
-                            Err(error) if numerical_tree_error(error) => {
-                                e.quarantine(events);
-                                Vec3::ZERO
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    End::Body {
-                        index: Some(idx),
-                        arm,
-                        ..
-                    } => {
-                        let state = if idx < count {
-                            awake_states[idx]
-                        } else {
-                            t.late[idx - count].1
-                        };
-                        state.lin_vel + state.ang_vel.cross(arm)
-                    }
-                    _ => Vec3::ZERO,
-                };
-            }
-            r.incoming = max_zero_f32(-(incoming[0] - incoming[1]).dot(r.cache.n));
+            let vn = r.normal_speed(&mut t.entries, awake_states, &t.late, events)?;
+            r.incoming = max_zero_f32(-vn);
+            r.force_delta = vn;
             r.propagate_lambda = 0.;
             r.bounced = false;
             r.cache.last_h = row_h;
+            // Nominal masses select compliance only. The actual solve uses ABA.
+            let mass = |end| -> Res<f32> {
+                Ok(match end {
+                    End::Link { tree, link, .. } => {
+                        let model = &t.entries[tree].tree;
+                        if link == 0 && !model.is_floating() {
+                            0.
+                        } else {
+                            1. / model.links[link].inertia.0[3][3] as f32
+                        }
+                    }
+                    End::Body { id, .. } => rigid.sim(rigid.slot(id)?).inv_mass,
+                })
+            };
+            let [a, b] = r.ends;
+            let (a, b) = (mass(a)?, mass(b)?);
+            r.soft = solver::policy::pair_softness(
+                solver::policy::contact_softness(rigid.config, row_h),
+                a == 0. || b == 0.,
+                a,
+                b,
+                rigid.config.contact_hertz,
+            );
             if rigid.config.enable_warm_starting
                 && let Ok(k) = t.cache.binary_search_by_key(&r.cache.key, |c| c.key)
                 && t.cache[k].n.dot(r.cache.n) > 0.99
             {
                 let old = t.cache[k];
-                let scale = if old.last_h > 0. {
-                    min_f32(row_h / old.last_h, 4.0)
-                } else {
-                    1.0
-                };
+                let scale = solver::policy::warm_scale(row_h, old.last_h);
                 let lambda = old.lambda * scale;
                 r.cache.lambda = lambda;
                 r.cache.tangent = capped(
@@ -762,6 +802,7 @@ impl<P: WorldPos3> Trees<P> {
             }
         }
         t.rigid_checkpoints.clear();
+        t.support_pairs.clear();
         if !t.order.is_empty() {
             t.rigid_checkpoints.resize(count + t.late.len(), None);
         }
@@ -775,6 +816,23 @@ impl<P: WorldPos3> Trees<P> {
                     Err(error) if numerical_tree_error(error) => e.quarantine(events),
                     Err(error) => return Err(error),
                 }
+            }
+        }
+        Ok(())
+    }
+    // Sample before the first propagation pass, once both ABA and rigid forces
+    // have been integrated and before any row can transfer momentum.
+    pub(in crate::world) fn measure_force_delta(
+        &mut self,
+        states: &[BodyState3d],
+        events: &mut StepEvents,
+    ) -> Res {
+        for &(_, i) in &self.order {
+            let row = &mut self.rows[i];
+            if row.bounce > 0. {
+                row.force_delta =
+                    row.normal_speed(&mut self.entries, states, &self.late, events)?
+                        - row.force_delta;
             }
         }
         Ok(())
@@ -888,8 +946,8 @@ impl<P: WorldPos3> Trees<P> {
             let (_, h) = row.step_budget(v.entries);
             let result = match pass {
                 solver::Pass::Warm => row.warm(&mut v, cfg, h).map(|()| false),
-                solver::Pass::Push => row.solve_velocity(&mut v, true).map(|()| false),
-                solver::Pass::Relax => row.solve_velocity(&mut v, false).map(|()| false),
+                solver::Pass::Push => row.solve_velocity(&mut v, cfg, true).map(|()| false),
+                solver::Pass::Relax => row.solve_velocity(&mut v, cfg, false).map(|()| false),
                 solver::Pass::Finish => row.solve_finish(&mut v, cfg, iter),
                 solver::Pass::Propagate => row.solve_propagate(&mut v, cfg, h, iter),
             };
@@ -901,6 +959,7 @@ impl<P: WorldPos3> Trees<P> {
                         Self::restore_coupled(
                             tree,
                             &self.rows,
+                            &self.support_pairs,
                             &mut self.rigid_checkpoints,
                             v.awake,
                             v.late,
@@ -936,10 +995,18 @@ impl<P: WorldPos3> Trees<P> {
     fn restore_coupled(
         tree: usize,
         rows: &[Row],
+        supports: &[(usize, usize)],
         checkpoints: &mut [Option<BodyState3d>],
         states: &mut [BodyState3d],
         late: &mut [(BodyId, BodyState3d, u32)],
     ) {
+        for &(owner, i) in supports {
+            if owner == tree
+                && let Some(saved) = checkpoints[i].take()
+            {
+                states[i] = saved;
+            }
+        }
         for row in rows {
             if !row
                 .ends
@@ -986,6 +1053,7 @@ impl<P: WorldPos3> Trees<P> {
                         Self::restore_coupled(
                             tree,
                             &self.rows,
+                            &self.support_pairs,
                             &mut self.rigid_checkpoints,
                             states,
                             &mut self.late,
@@ -1221,7 +1289,7 @@ impl<P: WorldPos3> Trees<P> {
         let pad = cfg.speculative_distance;
         let lin_sq = cfg.sleep_linear_threshold * cfg.sleep_linear_threshold;
         let ang_sq = cfg.sleep_angular_threshold * cfg.sleep_angular_threshold;
-        for e in &mut self.entries {
+        for (tree, e) in self.entries.iter_mut().enumerate() {
             if e.sleeping || e.quarantined {
                 continue;
             }
@@ -1271,6 +1339,7 @@ impl<P: WorldPos3> Trees<P> {
                 Err(error) => return Err(error),
             }
             if cfg.enable_sleeping
+                && !self.keep_awake.get(tree).copied().unwrap_or(false)
                 && e.tree.can_sleep(lin_sq, ang_sq)
                 && (!e.tree.is_floating() || gravity == Vec3::ZERO || e.supported)
             {
@@ -1290,6 +1359,7 @@ impl<P: WorldPos3> Trees<P> {
             Self::restore_coupled(
                 tree,
                 &self.rows,
+                &self.support_pairs,
                 &mut self.rigid_checkpoints,
                 states,
                 &mut self.late,

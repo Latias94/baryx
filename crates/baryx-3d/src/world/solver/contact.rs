@@ -97,14 +97,6 @@ pub(super) fn inv(x: f32) -> f32 {
     if x > 0.0 { 1.0 / x } else { 0.0 }
 }
 
-pub(super) fn contact_softness(config: SolverConfig, h: f32) -> [Softness; 2] {
-    let hz = config.contact_hertz;
-    let zeta = config.contact_damping_ratio;
-    [
-        Softness::from_hertz_zeta(hz, zeta, h),
-        Softness::from_hertz_zeta_with_cap(hz * config.static_hertz_multiplier, zeta, h, 0.25),
-    ]
-}
 #[inline]
 pub(super) fn centroid(
     n: Vec3,

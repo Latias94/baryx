@@ -98,7 +98,7 @@ impl<S: Simd> Gap<S> {
         let s = d.0;
         let z = X::splat(s, 0.);
         s.mask_or(
-            d.gt(X::splat(s, 1e-4)),
+            d.gt(X::splat(s, policy::ENGAGED_GAP)),
             s.mask_and(d.gt(z), s.mask_not(lambda.gt(z))),
         )
     }
@@ -173,7 +173,10 @@ impl<S: Simd> Sweep<S> {
         let bias = (d / self.h).when(spec, z);
         let engaged = s.mask_or(
             s.mask_not(spec),
-            s.mask_and(old.gt(z), s.mask_not(d.gt(X::splat(s, 1e-4)))),
+            s.mask_and(
+                old.gt(z),
+                s.mask_not(d.gt(X::splat(s, policy::ENGAGED_GAP))),
+            ),
         );
         let next = (old - m * (v + bias)).max(z);
         next.when(engaged, next.min(old)).when(m.gt(z), z).flush()
@@ -387,7 +390,7 @@ pub(super) fn patch_propagate<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const 
     let n = c.normal.read(s);
     let count = c.max_points;
     let gap = build_gap(s, c, a, b, n, pose);
-    let thresh = X::splat(s, cfg.restitution_threshold);
+
     let e_col = cold.restitution.read(s);
     let has_e = e_col.gt(z);
     let mut sum_ra = zero;
@@ -404,12 +407,15 @@ pub(super) fn patch_propagate<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const 
         let vn = n.dot(a.rel_vel(b, x, y));
         let g = gap.at(x, y);
         // Only pre-force approach and impulses propagated by other rows bounce.
-        let impact = -vn + cold.force_delta[k].read(s).min(z);
+        let impact = policy::impact_speed(-vn, cold.force_delta[k].read(s));
         let closing = s.mask_and(
             live,
             s.mask_and(
                 has_e,
-                s.mask_and(impact.gt(thresh), s.mask_not((g + vn * h).gt(z))),
+                s.mask_and(
+                    policy::restitution_mask(impact, cfg),
+                    s.mask_not((g + vn * h).gt(z)),
+                ),
             ),
         );
         *hit_point = closing;
@@ -417,7 +423,7 @@ pub(super) fn patch_propagate<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const 
         let w = one.when(closing, z);
         sum_ra = sum_ra + x * w;
         sum_rb = sum_rb + y * w;
-        sum_vn = sum_vn + (-vn + e_col * impact).when(closing, z);
+        sum_vn = sum_vn + policy::bounce_delta(vn, e_col, impact).when(closing, z);
         sum_arm = sum_arm + c.points[k].arm.read(s).when(closing, z);
         hit_count = hit_count + w;
         max_speed = max_speed.max(impact.when(closing, z));
@@ -503,12 +509,12 @@ pub(super) fn patch_finish<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: 
         let Some(cold) = c.cold.as_deref() else {
             return;
         };
-        let thresh = X::splat(s, cfg.restitution_threshold);
+
         let mut sum = z;
         let (mut ta, mut tb) = (zero, zero);
         let mut any_eligible = z.gt(one);
         for (k, &l) in lambda.iter().enumerate().take(count) {
-            let eligible = cold.incoming[k].read(s).gt(thresh);
+            let eligible = policy::restitution_mask(cold.incoming[k].read(s), cfg);
             let lk = l.when(eligible, z);
             let (x, y) = c.points[k].arms(s);
             sum = sum + lk;
@@ -536,7 +542,7 @@ pub(super) fn patch_finish<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: 
                 c.substep_peak.0[i] = max_f32(c.substep_peak.0[i], loads[i]);
                 let mut remaining_load = 0.0;
                 for k in 0..count {
-                    if cold.incoming[k].0[i] > cfg.restitution_threshold {
+                    if policy::can_bounce(cold.incoming[k].0[i], cfg) {
                         cold.incoming[k].0[i] = 0.0;
                         c.points[k].extra_load.0[i] += c.points[k].lambda.0[i] * multipliers[i];
                         c.points[k].lambda.0[i] = 0.0;
@@ -1003,7 +1009,7 @@ fn solve_normal_sweep<
                     let [mut l0, mut l1] =
                         normal_block(s, row0.diag, cross, row1.diag, row0.rhs, row1.rhs);
                     if RELAX {
-                        let tol = X::splat(s, 1e-4);
+                        let tol = X::splat(s, policy::ENGAGED_GAP);
                         let engaged0 = s.mask_or(
                             s.mask_not(row0.gap.gt(z)),
                             s.mask_and(lambda[k].gt(z), s.mask_not(row0.gap.gt(tol))),

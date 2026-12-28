@@ -188,3 +188,5 @@ mod v05_phase_h2_ccd_sleep;
 mod v05_phase_h2_solver;
 mod v05_physics_areas;
 mod world_core_edge_cases;
+
+mod mixed_targets;

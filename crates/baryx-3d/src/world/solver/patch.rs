@@ -318,7 +318,7 @@ impl<const W: usize> Patch<W> {
         };
         let count = self.max_points;
         for (k, sp) in speeds.iter().enumerate().take(count) {
-            let inc = (*sp + cold.force_delta[k].read(sp.0).min(X::splat(sp.0, 0.))).lanes::<W>();
+            let inc = policy::impact_speed(*sp, cold.force_delta[k].read(sp.0)).lanes::<W>();
             for i in 0..W {
                 if active[i] && cold.measure.0[i] != 0. && inc[i] > 0.0 {
                     cold.incoming[k].0[i] = max_f32(cold.incoming[k].0[i], inc[i]);

@@ -220,6 +220,8 @@ impl<P: WorldPos3> Context<'_, P> {
                 ($step:expr, $pass:expr, $iter:expr, $ground:expr) => {
                     gang.serial(|| {
                         custom.run(
+                            #[cfg(feature = "articulation")]
+                            trees,
                             states,
                             sims,
                             tick,
@@ -417,7 +419,7 @@ impl<P: WorldPos3> Context<'_, P> {
                             )?;
                         }
                         trees.prepare_trees(
-                            step, self.graph, &rigid, states, budgets, gravity, events,
+                            step, self.graph, custom, &rigid, states, budgets, gravity, events,
                         )?;
                         tree_bounce = trees.has_bounce();
                         Ok(())
@@ -454,6 +456,10 @@ impl<P: WorldPos3> Context<'_, P> {
                     && any_propagation
                     && cfg.restitution_iterations > 0
                 {
+                    #[cfg(feature = "articulation")]
+                    if TREES && tree_bounce {
+                        gang.serial(|| trees.measure_force_delta(states, events))?;
+                    }
                     for i in 0..cfg.restitution_iterations {
                         dispatch_pass!(Propagate, step, i);
                     }

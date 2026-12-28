@@ -11,6 +11,8 @@ mod island_groups;
 mod joints;
 mod pack;
 mod patch;
+pub(super) mod policy;
+use policy::contact_softness;
 mod simd_ops;
 mod stages;
 mod step;

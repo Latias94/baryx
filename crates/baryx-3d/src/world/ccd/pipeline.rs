@@ -684,8 +684,36 @@ impl<P: WorldPos3> World3dCore<P> {
         filter: &dyn PureParallelContactFilter,
         hooks: Option<&dyn PhysicsHooks3d>,
     ) -> Res {
+        self.seed_carried_bodies();
+        let Some(region) = self.broad.ccd.moving.moving_kinematic_bounds else {
+            return Ok(());
+        };
+        self.begin_carried_projection()?;
+        for iter in 0..16 {
+            let mut worst = 0.;
+            self.broad.ccd.carried_next.fill(false);
+            // The wall pass uses the current endpoints, including bodies first
+            // reached in this iteration. Probe all walls once for deep starts.
+            for walls in [false, true] {
+                self.gather_carried_pairs(region, iter == 0, walls, filter)?;
+                for k in 0..self.broad.ccd.carried.len() {
+                    let pair = self.broad.ccd.carried[k];
+                    worst = max_f32(worst, self.project_carried_pair(pair, hooks)?);
+                }
+            }
+            if worst <= 1e-4 {
+                break;
+            }
+            ::core::mem::swap(
+                &mut self.broad.ccd.carried_moved,
+                &mut self.broad.ccd.carried_next,
+            );
+        }
+        self.clamp_carried_motion(filter, hooks)
+    }
+
+    fn seed_carried_bodies(&mut self) {
         let scratch = &mut self.broad.ccd;
-        let moving = &scratch.moving;
         // Also seed awake dynamic bodies that are already in discrete contact
         // with a moving kinematic body (e.g. a rotating tumbler wall).
         for pair in self.s.contacts.live_pairs() {
@@ -720,10 +748,10 @@ impl<P: WorldPos3> World3dCore<P> {
                 scratch.carried_bodies[sa.local_index as usize] = true;
             }
         }
-        let Some(region) = moving.moving_kinematic_bounds else {
-            return Ok(());
-        };
-        let mode = self.s.config.simd_mode;
+    }
+
+    fn begin_carried_projection(&mut self) -> Res {
+        let scratch = &mut self.broad.ccd;
         let state_len = scratch.states.len();
         scratch.before_projection.clear();
         scratch
@@ -749,226 +777,249 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         }
         scratch.carried_next.resize(state_len, false);
-        for iter in 0..16 {
-            let mut worst = 0.;
-            self.broad.ccd.carried_next.fill(false);
-            // The wall pass uses the current endpoints, including bodies first
-            // reached in this iteration. Probe all walls once for deep starts.
-            for walls in [false, true] {
-                let scratch = &mut self.broad.ccd;
-                let moving = &scratch.moving;
-                let pairs = &mut scratch.carried;
-                pairs.clear();
-                for (leaf, &(index, _)) in moving.leaves.iter().zip(&moving.targets) {
-                    let sh = self.s.by_index(index);
-                    let slot = self.s.slot(sh.owner)?;
-                    let i = slot.local_index as usize;
-                    if slot.body_type() != BodyType::Dynamic
-                        || slot.flags() & body_flags::IS_BULLET != 0
-                        || (!(iter == 0
-                            && (walls
-                                || region.intersects(leaf.bounds)
-                                    && moving.kinematic_leaves.iter().any(|kin| {
-                                        moving.targets[kin.leaf_id as usize].1 > 0.
-                                            && kin.filter.matches(leaf.filter)
-                                            && kin.bounds.intersects(leaf.bounds)
-                                    })))
-                            && !scratch.carried_moved[i])
-                    {
-                        continue;
-                    }
-                    let mut body = *self.s.sim(slot);
-                    (body.position, body.rotation) = body.integrated_pose(scratch.states[i]);
-                    let area = proxy_bounds(&body, sh.data(), self.s.config.linear_slop);
-                    moving.visit(
-                        self.layers.awake.committed(),
-                        area,
-                        leaf.filter,
-                        mode,
-                        !walls,
-                        |j, _| {
-                            let other = self.s.by_index(j);
-                            let Ok(target) = self.s.slot(other.owner) else {
-                                return;
-                            };
-                            if sh.owner == other.owner
-                                || target.flags() & body_flags::IS_BULLET != 0
-                                || (target.body_type() == BodyType::Kinematic) != walls
-                            {
-                                return;
-                            }
-                            // A diagonal wall covers much of the scene in world space.
-                            // Cull in the wall frame before sorting or invoking hooks.
-                            if walls && let Shape3d::Box(cube) = other.data().shape.baked() {
-                                let wall = self.s.sim(target);
-                                let (p, q) = wall.target.unwrap_or_else(|| {
-                                    wall.integrated_pose(
-                                        scratch.states[target.local_index as usize],
-                                    )
-                                });
-                                let t = other.data().local_transform;
-                                let center = q.inv_rotate(body.position.sub_to_f32(p)) - t.p;
-                                let local = Transform3 {
-                                    p: t.q.inv_rotate(
-                                        center
-                                            + q.inv_rotate(
-                                                body.rotation.rotate(sh.data().local_transform.p),
-                                            ),
-                                    ),
-                                    q: (q * t.q).conjugate()
-                                        * (body.rotation * sh.data().local_transform.q),
-                                };
-                                let h = cube.half_extents + Vec3::splat(self.s.config.linear_slop);
-                                if !sh
-                                    .data()
-                                    .shape
-                                    .compute_aabb(local)
-                                    .intersects(Aabb3::new(-h, h))
-                                {
-                                    return;
-                                }
-                            }
-                            let (a, b) = if sh.id < other.id {
-                                (sh, other)
-                            } else {
-                                (other, sh)
-                            };
-                            if !self.s.ignored.contains(a.owner, b.owner)
-                                && self
-                                    .broad
-                                    .suppressed
-                                    .binary_search(&sorted(a.owner, b.owner))
-                                    .is_err()
-                                && filter.should_collide(
-                                    a.id,
-                                    a.owner,
-                                    a.data().user_data,
-                                    b.id,
-                                    b.owner,
-                                    b.data().user_data,
-                                )
-                            {
-                                pairs.push((a.id, b.id));
-                            }
-                        },
-                    );
-                }
-                pairs.sort_unstable();
-                pairs.dedup();
-                for k in 0..self.broad.ccd.carried.len() {
-                    let (a, b) = self.broad.ccd.carried[k];
-                    let (a, b) = (self.s.shape(a)?, self.s.shape(b)?);
-                    let (sa, sb) = (self.s.slot(a.owner)?, self.s.slot(b.owner)?);
-                    let (i, j) = (sa.local_index as usize, sb.local_index as usize);
-                    let origin = self.s.sim(sa).com();
-                    let pose = |slot: BodySlot, shape: &ShapeDesc3d| {
-                        let idx = slot.local_index as usize;
-                        let body = self.s.sim(slot);
-                        let state = self.broad.ccd.states[idx];
-                        let mut endpoint = *body;
-                        (endpoint.position, endpoint.rotation) =
-                            body.target.unwrap_or_else(|| body.integrated_pose(state));
-                        let tf = relative_instance(&endpoint, shape, origin.to_dvec3());
-                        (tf, mask(Vec3::splat(body.inv_mass), slot.locked_axes().0))
+        Ok(())
+    }
+
+    fn gather_carried_pairs(
+        &mut self,
+        region: Aabb3,
+        first: bool,
+        walls: bool,
+        filter: &dyn PureParallelContactFilter,
+    ) -> Res {
+        let mode = self.s.config.simd_mode;
+        let scratch = &mut self.broad.ccd;
+        let moving = &scratch.moving;
+        let pairs = &mut scratch.carried;
+        pairs.clear();
+        for (leaf, &(index, _)) in moving.leaves.iter().zip(&moving.targets) {
+            let sh = self.s.by_index(index);
+            let slot = self.s.slot(sh.owner)?;
+            let i = slot.local_index as usize;
+            if slot.body_type() != BodyType::Dynamic
+                || slot.flags() & body_flags::IS_BULLET != 0
+                || (!(first
+                    && (walls
+                        || region.intersects(leaf.bounds)
+                            && moving.kinematic_leaves.iter().any(|kin| {
+                                moving.targets[kin.leaf_id as usize].1 > 0.
+                                    && kin.filter.matches(leaf.filter)
+                                    && kin.bounds.intersects(leaf.bounds)
+                            })))
+                    && !scratch.carried_moved[i])
+            {
+                continue;
+            }
+            let mut body = *self.s.sim(slot);
+            (body.position, body.rotation) = body.integrated_pose(scratch.states[i]);
+            let area = proxy_bounds(&body, sh.data(), self.s.config.linear_slop);
+            moving.visit(
+                self.layers.awake.committed(),
+                area,
+                leaf.filter,
+                mode,
+                !walls,
+                |j, _| {
+                    let other = self.s.by_index(j);
+                    let Ok(target) = self.s.slot(other.owner) else {
+                        return;
                     };
-                    let (ta, ma) = pose(sa, a.data());
-                    let (tb, mb) = pose(sb, b.data());
-                    let (da, db) = (&a.data().shape, &b.data().shape);
-                    if !da.compute_aabb(ta).intersects(db.compute_aabb(tb)) {
-                        continue;
-                    }
-                    if self.s.passage.ignores(a.id, b.owner)
-                        || self.s.passage.ignores(b.id, a.owner)
-                        || self
-                            .s
-                            .passage
-                            .behind(a.id, ta, db, tb, self.s.config.linear_slop)
-                        || self
-                            .s
-                            .passage
-                            .behind(b.id, tb, da, ta, self.s.config.linear_slop)
+                    if sh.owner == other.owner
+                        || target.flags() & body_flags::IS_BULLET != 0
+                        || (target.body_type() == BodyType::Kinematic) != walls
                     {
-                        continue;
+                        return;
                     }
-                    let patch = geom::collide_shape_3d(da, ta, db, tb, 0., mode);
-                    let depth = patch
-                        .points()
-                        .iter()
-                        .map(|p| -p.separation)
-                        .fold(0., max_f32);
-                    let budget = penetration_budget(da, db, self.s.config.linear_slop);
-                    let mut excess = depth - budget;
-                    let mut n = patch.normal;
-                    let (mut ma, mut mb) = (ma, mb);
-                    let mut mass = n.dot(product(ma + mb, n));
-                    if excess > 0. && (mass > 0. || hooks.is_some()) {
-                        if let Some(h) = hooks {
-                            let contact = SolverContact3d::from_slots(
-                                a,
-                                b,
-                                n,
-                                -depth,
-                                [
-                                    contact_material(a.data(), patch.points[0].subshape_a),
-                                    contact_material(b.data(), patch.points[0].subshape_b),
-                                ],
-                                &self.s.materials,
-                                self.combiners,
-                            )?;
-                            let mut contact = contact;
-                            contact.geometry(&patch, origin.to_dvec3());
-                            let edit = self.broad.hook_cache.apply(
-                                h,
-                                contact,
-                                0,
-                                self.s.passage.get(contact.shapes),
-                            )?;
-                            if !edit.solves() {
-                                continue;
-                            }
-                            excess = -edit.separation - budget;
-                            n = edit.normal;
-                            ma = ma * edit.mass_scale.inv_mass[0];
-                            mb = mb * edit.mass_scale.inv_mass[1];
-                            mass = n.dot(product(ma + mb, n));
-                            if excess <= 0. || mass <= 0. {
-                                continue;
-                            }
-                        }
-                        worst = max_f32(worst, excess);
-                        let distance = excess / mass;
-                        finite(distance.is_finite())?;
-                        let shift = n * distance;
-                        finite(shift.is_finite() && ma.is_finite() && mb.is_finite())?;
-                        let da_shift = product(ma, shift);
-                        let db_shift = product(mb, shift);
-                        finite(
-                            da_shift.is_finite()
-                                && db_shift.is_finite()
-                                && (self.broad.ccd.states[i].delta_pos - da_shift).is_finite()
-                                && (self.broad.ccd.states[j].delta_pos + db_shift).is_finite(),
-                        )?;
-                        if da_shift != Vec3::ZERO {
-                            self.broad.ccd.states[i].delta_pos -= da_shift;
-                            self.broad.ccd.carried_next[i] = true;
-                            self.broad.ccd.carried_moved[i] = true;
-                        }
-                        if db_shift != Vec3::ZERO {
-                            self.broad.ccd.states[j].delta_pos += db_shift;
-                            self.broad.ccd.carried_next[j] = true;
-                            self.broad.ccd.carried_moved[j] = true;
+                    // A diagonal wall covers much of the scene in world space.
+                    // Cull in the wall frame before sorting or invoking hooks.
+                    if walls && let Shape3d::Box(cube) = other.data().shape.baked() {
+                        let wall = self.s.sim(target);
+                        let (p, q) = wall.target.unwrap_or_else(|| {
+                            wall.integrated_pose(scratch.states[target.local_index as usize])
+                        });
+                        let t = other.data().local_transform;
+                        let center = q.inv_rotate(body.position.sub_to_f32(p)) - t.p;
+                        let local = Transform3 {
+                            p: t.q.inv_rotate(
+                                center
+                                    + q.inv_rotate(
+                                        body.rotation.rotate(sh.data().local_transform.p),
+                                    ),
+                            ),
+                            q: (q * t.q).conjugate()
+                                * (body.rotation * sh.data().local_transform.q),
+                        };
+                        let h = cube.half_extents + Vec3::splat(self.s.config.linear_slop);
+                        if !sh
+                            .data()
+                            .shape
+                            .compute_aabb(local)
+                            .intersects(Aabb3::new(-h, h))
+                        {
+                            return;
                         }
                     }
-                }
-            }
-            if worst <= 1e-4 {
-                break;
-            }
-            ::core::mem::swap(
-                &mut self.broad.ccd.carried_moved,
-                &mut self.broad.ccd.carried_next,
+                    let (a, b) = if sh.id < other.id {
+                        (sh, other)
+                    } else {
+                        (other, sh)
+                    };
+                    if !self.s.ignored.contains(a.owner, b.owner)
+                        && self
+                            .broad
+                            .suppressed
+                            .binary_search(&sorted(a.owner, b.owner))
+                            .is_err()
+                        && filter.should_collide(
+                            a.id,
+                            a.owner,
+                            a.data().user_data,
+                            b.id,
+                            b.owner,
+                            b.data().user_data,
+                        )
+                    {
+                        pairs.push((a.id, b.id));
+                    }
+                },
             );
         }
+        pairs.sort_unstable();
+        pairs.dedup();
+        Ok(())
+    }
+
+    // Resolve one ordered pair and return the excess used for the convergence test.
+    fn project_carried_pair(
+        &mut self,
+        (a, b): (ShapeId, ShapeId),
+        hooks: Option<&dyn PhysicsHooks3d>,
+    ) -> Res<f32> {
+        let mode = self.s.config.simd_mode;
+        let (a, b) = (self.s.shape(a)?, self.s.shape(b)?);
+        let (sa, sb) = (self.s.slot(a.owner)?, self.s.slot(b.owner)?);
+        let (i, j) = (sa.local_index as usize, sb.local_index as usize);
+        let origin = self.s.sim(sa).com();
+        let pose = |slot: BodySlot, shape: &ShapeDesc3d| {
+            let idx = slot.local_index as usize;
+            let body = self.s.sim(slot);
+            let state = self.broad.ccd.states[idx];
+            let mut endpoint = *body;
+            (endpoint.position, endpoint.rotation) =
+                body.target.unwrap_or_else(|| body.integrated_pose(state));
+            let tf = relative_instance(&endpoint, shape, origin.to_dvec3());
+            (tf, mask(Vec3::splat(body.inv_mass), slot.locked_axes().0))
+        };
+        let (ta, ma) = pose(sa, a.data());
+        let (tb, mb) = pose(sb, b.data());
+        let (da, db) = (&a.data().shape, &b.data().shape);
+        if !da.compute_aabb(ta).intersects(db.compute_aabb(tb)) {
+            return Ok(0.);
+        }
+        if self.s.passage.ignores(a.id, b.owner)
+            || self.s.passage.ignores(b.id, a.owner)
+            || self
+                .s
+                .passage
+                .behind(a.id, ta, db, tb, self.s.config.linear_slop)
+            || self
+                .s
+                .passage
+                .behind(b.id, tb, da, ta, self.s.config.linear_slop)
+        {
+            return Ok(0.);
+        }
+        let patch = geom::collide_shape_3d(da, ta, db, tb, 0., mode);
+        let depth = patch
+            .points()
+            .iter()
+            .map(|p| -p.separation)
+            .fold(0., max_f32);
+        let budget = penetration_budget(da, db, self.s.config.linear_slop);
+        let mut excess = depth - budget;
+        let mut n = patch.normal;
+        let (mut ma, mut mb) = (ma, mb);
+        let mut mass = n.dot(product(ma + mb, n));
+        if excess > 0. && (mass > 0. || hooks.is_some()) {
+            if let Some(h) = hooks {
+                let contact = SolverContact3d::from_slots(
+                    a,
+                    b,
+                    n,
+                    -depth,
+                    [
+                        contact_material(a.data(), patch.points[0].subshape_a),
+                        contact_material(b.data(), patch.points[0].subshape_b),
+                    ],
+                    &self.s.materials,
+                    self.combiners,
+                )?;
+                let mut contact = contact;
+                contact.geometry(&patch, origin.to_dvec3());
+                let edit = self.broad.hook_cache.apply(
+                    h,
+                    contact,
+                    0,
+                    self.s.passage.get(contact.shapes),
+                )?;
+                if !edit.solves() {
+                    return Ok(0.);
+                }
+                excess = -edit.separation - budget;
+                n = edit.normal;
+                ma = ma * edit.mass_scale.inv_mass[0];
+                mb = mb * edit.mass_scale.inv_mass[1];
+                mass = n.dot(product(ma + mb, n));
+                if excess <= 0. || mass <= 0. {
+                    return Ok(0.);
+                }
+            }
+            self.shift_carried_endpoints(i, j, ma, mb, n, excess / mass)?;
+            return Ok(excess);
+        }
+        Ok(0.)
+    }
+
+    fn shift_carried_endpoints(
+        &mut self,
+        i: usize,
+        j: usize,
+        ma: Vec3,
+        mb: Vec3,
+        n: Vec3,
+        distance: f32,
+    ) -> Res {
+        finite(distance.is_finite())?;
+        let shift = n * distance;
+        finite(shift.is_finite() && ma.is_finite() && mb.is_finite())?;
+        let da_shift = product(ma, shift);
+        let db_shift = product(mb, shift);
+        finite(
+            da_shift.is_finite()
+                && db_shift.is_finite()
+                && (self.broad.ccd.states[i].delta_pos - da_shift).is_finite()
+                && (self.broad.ccd.states[j].delta_pos + db_shift).is_finite(),
+        )?;
+        if da_shift != Vec3::ZERO {
+            self.broad.ccd.states[i].delta_pos -= da_shift;
+            self.broad.ccd.carried_next[i] = true;
+            self.broad.ccd.carried_moved[i] = true;
+        }
+        if db_shift != Vec3::ZERO {
+            self.broad.ccd.states[j].delta_pos += db_shift;
+            self.broad.ccd.carried_next[j] = true;
+            self.broad.ccd.carried_moved[j] = true;
+        }
+        Ok(())
+    }
+
+    fn clamp_carried_motion(
+        &mut self,
+        filter: &dyn PureParallelContactFilter,
+        hooks: Option<&dyn PhysicsHooks3d>,
+    ) -> Res {
+        let mode = self.s.config.simd_mode;
+        let state_len = self.broad.ccd.states.len();
         // Projection can drive a chain beyond its original swept bounds.
         // Static containment takes precedence over a prescribed pusher.
         let static_tree = self.layers.static_tree.committed();
@@ -1006,69 +1057,20 @@ impl<P: WorldPos3> World3dCore<P> {
                 let mut error = None;
                 let mut test = |j| {
                     let other = self.s.by_index(j);
+                    let Some(tb) = carried_wall(
+                        &self.s,
+                        &self.broad.ccd.states,
+                        &self.broad.suppressed,
+                        sh,
+                        other,
+                        ta,
+                        delta,
+                        origin,
+                        filter,
+                    ) else {
+                        return;
+                    };
                     let dc = other.data();
-                    let Ok(slot) = self.s.slot(other.owner) else {
-                        return;
-                    };
-                    if dc.is_sensor
-                        || !dc.filter.matches(d.filter)
-                        || self.s.ignored.contains(body.id, other.owner)
-                        || self
-                            .broad
-                            .suppressed
-                            .binary_search(&sorted(body.id, other.owner))
-                            .is_ok()
-                    {
-                        return;
-                    }
-                    let (a, b) = if sh.id < other.id {
-                        (sh, other)
-                    } else {
-                        (other, sh)
-                    };
-                    if !filter.should_collide(
-                        a.id,
-                        a.owner,
-                        a.data().user_data,
-                        b.id,
-                        b.owner,
-                        b.data().user_data,
-                    ) {
-                        return;
-                    }
-                    let mut wall = *self.s.sim(slot);
-                    match slot.body_type() {
-                        BodyType::Static => (),
-                        BodyType::Kinematic if slot.set_index == SET_AWAKE => {
-                            (wall.position, wall.rotation) = wall.target.unwrap_or_else(|| {
-                                wall.integrated_pose(
-                                    self.broad.ccd.states[slot.local_index as usize],
-                                )
-                            });
-                        }
-                        _ => return,
-                    }
-                    let tb = relative_instance(&wall, dc, origin);
-                    if self.s.passage.ignores(other.id, sh.owner)
-                        || self.s.passage.behind(
-                            other.id,
-                            tb,
-                            &d.shape,
-                            ta,
-                            self.s.config.linear_slop,
-                        )
-                    {
-                        return;
-                    }
-                    // Endpoint contacts were resolved in the wall pass. A short
-                    // correction cannot traverse a box wall, and recasting it from
-                    // an initial overlap can undo the other wall's corner correction.
-                    if slot.body_type() == BodyType::Kinematic
-                        && matches!(dc.shape.baked(), Shape3d::Box(_))
-                        && delta.length_squared() < width(&dc.shape) * width(&dc.shape)
-                    {
-                        return;
-                    }
                     geom::visit_pivot_hits_3d(
                         &d.shape,
                         ta,
@@ -1086,49 +1088,21 @@ impl<P: WorldPos3> World3dCore<P> {
                                 return;
                             }
                             if let Some(hook) = hooks {
-                                let edit = match SolverContact3d::from_slots(
-                                    a,
-                                    b,
-                                    if a.id == id {
-                                        -h.contact_normal
-                                    } else {
-                                        h.contact_normal
-                                    },
-                                    h.separation,
-                                    [a, b].map(|slot| {
-                                        if slot.id == id {
-                                            slot.data().material_id
-                                        } else {
-                                            subshape_material(slot.data(), h.subshape)
-                                        }
-                                    }),
-                                    &self.s.materials,
+                                match carried_hit_solves(
+                                    &self.s,
                                     self.combiners,
-                                ) {
-                                    Ok(mut e) => {
-                                        e.positions[0] = origin.offset(
-                                            h.witness_query
-                                                + (h.witness_target - h.witness_query) * 0.5,
-                                        );
-                                        e
-                                    }
-                                    Err(e) => {
-                                        error = Some(e);
-                                        return;
-                                    }
-                                };
-                                match self.broad.hook_cache.apply(
+                                    &mut self.broad.hook_cache,
                                     hook,
-                                    edit,
-                                    0,
-                                    self.s.passage.get(edit.shapes),
+                                    [sh, other],
+                                    origin,
+                                    h,
                                 ) {
-                                    Ok(e) if !e.solves() => return,
+                                    Ok(true) => (),
+                                    Ok(false) => return,
                                     Err(e) => {
                                         error = Some(e);
                                         return;
                                     }
-                                    _ => (),
                                 }
                             }
                             fraction = h.fraction;
@@ -1435,4 +1409,112 @@ pub(super) fn sample_path(
     let (end, rot) = path[index - 1];
     let alpha = t * path.len() as f32 - (index - 1) as f32;
     (p + (end - p) * alpha, rotate_by(q, turn(q, rot), alpha))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn carried_wall<P: WorldPos3>(
+    s: &State<P>,
+    states: &[BodyState3d],
+    suppressed: &[(BodyId, BodyId)],
+    sh: &ShapeSlot3d,
+    other: &ShapeSlot3d,
+    ta: Transform3,
+    delta: Vec3,
+    origin: DVec3,
+    filter: &dyn PureParallelContactFilter,
+) -> Option<Transform3> {
+    let d = sh.data();
+    let dc = other.data();
+    let Ok(slot) = s.slot(other.owner) else {
+        return None;
+    };
+    if dc.is_sensor
+        || !dc.filter.matches(d.filter)
+        || s.ignored.contains(sh.owner, other.owner)
+        || suppressed
+            .binary_search(&sorted(sh.owner, other.owner))
+            .is_ok()
+    {
+        return None;
+    }
+    let (a, b) = if sh.id < other.id {
+        (sh, other)
+    } else {
+        (other, sh)
+    };
+    if !filter.should_collide(
+        a.id,
+        a.owner,
+        a.data().user_data,
+        b.id,
+        b.owner,
+        b.data().user_data,
+    ) {
+        return None;
+    }
+    let mut wall = *s.sim(slot);
+    match slot.body_type() {
+        BodyType::Static => (),
+        BodyType::Kinematic if slot.set_index == SET_AWAKE => {
+            (wall.position, wall.rotation) = wall
+                .target
+                .unwrap_or_else(|| wall.integrated_pose(states[slot.local_index as usize]));
+        }
+        _ => return None,
+    }
+    let tb = relative_instance(&wall, dc, origin);
+    if s.passage.ignores(other.id, sh.owner)
+        || s.passage
+            .behind(other.id, tb, &d.shape, ta, s.config.linear_slop)
+    {
+        return None;
+    }
+    // Endpoint contacts were resolved in the wall pass. A short
+    // correction cannot traverse a box wall, and recasting it from
+    // an initial overlap can undo the other wall's corner correction.
+    if slot.body_type() == BodyType::Kinematic
+        && matches!(dc.shape.baked(), Shape3d::Box(_))
+        && delta.length_squared() < width(&dc.shape) * width(&dc.shape)
+    {
+        return None;
+    }
+    Some(tb)
+}
+
+// Keep canonical shape order for the hook while the cast is query-first.
+fn carried_hit_solves<P: WorldPos3>(
+    s: &State<P>,
+    combiners: hooks::MaterialCombiners,
+    cache: &mut hooks::HookCache,
+    hook: &dyn PhysicsHooks3d,
+    [query, wall]: [&ShapeSlot3d; 2],
+    origin: DVec3,
+    hit: ShapeCastHit3d,
+) -> Res<bool> {
+    let (a, b, normal) = if query.id < wall.id {
+        (query, wall, -hit.contact_normal)
+    } else {
+        (wall, query, hit.contact_normal)
+    };
+    let materials = [a, b].map(|slot| {
+        if slot.id == query.id {
+            slot.data().material_id
+        } else {
+            subshape_material(slot.data(), hit.subshape)
+        }
+    });
+    let mut edit = SolverContact3d::from_slots(
+        a,
+        b,
+        normal,
+        hit.separation,
+        materials,
+        &s.materials,
+        combiners,
+    )?;
+    edit.positions[0] =
+        origin.offset(hit.witness_query + (hit.witness_target - hit.witness_query) * 0.5);
+    Ok(cache
+        .apply(hook, edit, 0, s.passage.get(edit.shapes))?
+        .solves())
 }

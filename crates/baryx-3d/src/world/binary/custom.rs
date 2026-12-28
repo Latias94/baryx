@@ -118,6 +118,8 @@ impl Custom {
                 live: Vec::new(),
                 supports: Vec::new(),
                 prev_supports: Vec::new(),
+                #[cfg(feature = "articulation")]
+                links: Default::default(),
                 owners,
                 ends: Vec::new(),
                 steps: 0,

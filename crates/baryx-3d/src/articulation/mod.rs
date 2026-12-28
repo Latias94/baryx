@@ -56,7 +56,7 @@ pub struct ArticulationTree {
     next_soft_twist_branch: Vec<Option<f32>>,
     checkpoint_soft_twist_branch: Vec<Option<f32>>,
     rnea_a: Vec<Six>,
-    rnea_f: Vec<Six>,
+    pub(crate) rnea_f: Vec<Six>,
     ik_chain: Vec<usize>,
     ik_jac: Vec<Six>,
     ik_delta: Vec<f64>,

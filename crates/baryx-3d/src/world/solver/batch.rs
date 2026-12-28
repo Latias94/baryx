@@ -338,13 +338,12 @@ pub(super) fn solve_contact_patches<
                 if c.has_rolling
                     && let Some(cold_cols) = c.cold.as_deref()
                 {
-                    refine_mask =
-                        from_fn(|i| active[i] && cold_cols.rolling.0[i] > 0. && c.count.0[i] > 1.);
+                    refine_mask = policy::rolling_lanes(active, &cold_cols.rolling.0, &c.count.0);
                     if refine_mask.iter().any(|&v| v) {
                         a.scatter(x, active, all_active);
                         b.scatter(y, active, all_active);
                         use_refine = true;
-                        refine_left = 3;
+                        refine_left = policy::ROLLING_REFINEMENTS;
                         continue;
                     }
                 }
@@ -793,11 +792,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 let mut frame = d.frame;
                 frame.local_anchor_a -= ba.center;
                 frame.local_anchor_b -= bb.center;
-                let warm_scale = if l.cache.last_h > 0.0 && l.cache.last_h != rate.h {
-                    min_f32(rate.h / l.cache.last_h, 4.0)
-                } else {
-                    1.0
-                };
+                let warm_scale = policy::warm_scale(rate.h, l.cache.last_h);
                 if let View::Spherical(j) = batch.data.view() {
                     let linear = if !s.config.enable_warm_starting || l.cache.linear == Vec3::ZERO {
                         Vec3::ZERO
@@ -903,23 +898,13 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             };
             let ground = sa.body_type() != BodyType::Dynamic || sb.body_type() != BodyType::Dynamic;
             let softness = prep.soft[rate.steps as usize].ok_or(BAD)?;
-            let light = max_f32(ba.inv_mass, bb.inv_mass);
-            let heavy = min_f32(ba.inv_mass, bb.inv_mass);
-            // Approach the ground-contact compliance when the heavy endpoint
-            // barely responds. Both endpoints still receive the same impulse.
-            let soft =
-                if !ground && heavy > 0. && heavy < light * 0.01 && s.config.contact_hertz < 60. {
-                    let k = (1. - heavy / (light * 0.01)) * (1. - s.config.contact_hertz / 60.);
-                    let [d, g] = softness;
-                    Softness {
-                        bias_rate: d.bias_rate + k * max_f32(0., g.bias_rate - d.bias_rate),
-                        mass_scale: d.mass_scale + k * max_f32(0., g.mass_scale - d.mass_scale),
-                        impulse_scale: d.impulse_scale
-                            + k * min_f32(0., g.impulse_scale - d.impulse_scale),
-                    }
-                } else {
-                    softness[ground as usize]
-                };
+            let soft = policy::pair_softness(
+                softness,
+                ground,
+                ba.inv_mass,
+                bb.inv_mass,
+                s.config.contact_hertz,
+            );
             let shapes = (da.shape.baked(), db.shape.baked());
             let cap = matches!(
                 shapes,
@@ -980,11 +965,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 };
                 let corners =
                     box_pair || m.points[0].feature_id == FeatureId3d::new(1, 0x7f, 0xf0, false);
-                let warm_scale = if w.last_h > 0.0 && w.last_h != rate.h {
-                    min_f32(rate.h / w.last_h, 4.0)
-                } else {
-                    1.0
-                };
+                let warm_scale = policy::warm_scale(rate.h, w.last_h);
                 let (w_slide, w_roll, w_spin) = if warm_scale == 1.0 {
                     (w.slide, w.roll, w.spin)
                 } else {

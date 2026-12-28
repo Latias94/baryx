@@ -10,6 +10,8 @@ pub(super) use raycast::*;
 mod snapshot;
 pub use snapshot::*;
 mod api;
+mod targets;
+pub use targets::QueryTarget3d as ResolvedQueryTarget3d;
 /// Selects which shapes a ray, sweep or overlap can hit.
 ///
 /// Start with [Self::ALL] and narrow it by layer, body type, handle or [SensorMode].

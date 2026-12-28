@@ -32,23 +32,35 @@ impl ArticulationTree {
         if second.is_some_and(|(i, _)| i == first.0) {
             return Err(INVALID);
         }
+        Self::project_loads(
+            links,
+            states,
+            (first.0, first.1, linear, angular),
+            second.map(|(i, p)| (i, p, -linear, -angular)),
+            work,
+        )
+    }
+    fn project_loads(
+        links: &[Link],
+        states: &[State],
+        first: (usize, Vec3, Vec3, Vec3),
+        second: Option<(usize, Vec3, Vec3, Vec3)>,
+        work: &mut [Work],
+    ) -> Checked<()> {
         let wide = |v: Vec3| DVec3::new(v.x as f64, v.y as f64, v.z as f64);
-        let force = wide(vector(linear)?);
-        let torque = wide(vector(angular)?);
         for w in work.iter_mut() {
             w.p = ZERO;
             w.passive_tau = ZERO;
         }
-        for ((i, p), sign) in [(Some(first), 1.), (second, -1.)]
-            .into_iter()
-            .filter_map(|(x, k)| x.map(|v| (v, k)))
-        {
+        for (i, p, linear, angular) in core::iter::once(first).chain(second) {
+            let force = wide(vector(linear)?);
+            let torque = wide(vector(angular)?);
             let frame = states.get(i).ok_or(PhysicsError::InvalidHandle)?.world;
             let arm = wide(vector(p)?) - wide(frame.p);
             let rotation = DQuat::from_f32(frame.q).normalize_or_identity();
-            let m = rotation.inv_rotate_vec3(torque + arm.cross(force)) * sign;
-            let f = rotation.inv_rotate_vec3(force) * sign;
-            work[i].p = [m.x, m.y, m.z, f.x, f.y, f.z];
+            let m = rotation.inv_rotate_vec3(torque + arm.cross(force));
+            let f = rotation.inv_rotate_vec3(force);
+            add_scaled(&mut work[i].p, [m.x, m.y, m.z, f.x, f.y, f.z], 1.);
         }
         for i in (0..links.len()).rev() {
             let l = &links[i];
@@ -294,11 +306,22 @@ impl ArticulationTree {
         linear_impulse: Vec3,
         angular_impulse: Vec3,
     ) -> Checked<()> {
-        self.project_wrench((link, world_point), None, linear_impulse, angular_impulse)?;
-        self.solve_impulse()?;
-        self.integrate(1., false)?;
-        core::mem::swap(&mut self.states, &mut self.next);
+        self.stage_impulses((link, world_point, linear_impulse, angular_impulse), None)?;
+        self.commit_impulses();
         Ok(())
+    }
+    // Leave live velocities untouched until every tree and rigid wake succeeds.
+    pub(crate) fn stage_impulses(
+        &mut self,
+        first: (usize, Vec3, Vec3, Vec3),
+        second: Option<(usize, Vec3, Vec3, Vec3)>,
+    ) -> Checked<()> {
+        Self::project_loads(&self.links, &self.states, first, second, &mut self.work)?;
+        self.solve_impulse()?;
+        self.integrate(1., false)
+    }
+    pub(crate) fn commit_impulses(&mut self) {
+        core::mem::swap(&mut self.states, &mut self.next);
     }
     /// Exact paired self-collision inverse effective mass `(J_a - J_b) M⁻¹ (J_a - J_b)ᵀ` along `unit_dir`
     /// computed in one ABA pass with `+n` on `link_a` and `-n` on `link_b`.
@@ -340,10 +363,14 @@ impl ArticulationTree {
         linear_a: Vec3,
         angular_a: Vec3,
     ) -> Checked<()> {
-        self.project_wrench((link_a, p_a), Some((link_b, p_b)), linear_a, angular_a)?;
-        self.solve_impulse()?;
-        self.integrate(1., false)?;
-        core::mem::swap(&mut self.states, &mut self.next);
+        if link_a == link_b {
+            return Err(INVALID);
+        }
+        self.stage_impulses(
+            (link_a, p_a, linear_a, angular_a),
+            Some((link_b, p_b, -linear_a, -angular_a)),
+        )?;
+        self.commit_impulses();
         Ok(())
     }
     /// Exact 6x6 symmetric positive-semidefinite inverse effective mass/inertia matrix
