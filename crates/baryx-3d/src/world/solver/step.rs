@@ -478,7 +478,7 @@ impl<P: WorldPos3> World3dCore<P> {
         // Each worker owns its outputs and reduces only the scheduling hints.
         let prepare_body = |i: usize,
                             v: &mut BodyState3d,
-                            body_out: &mut SlimBody<P>,
+                            body_out: &mut SlimBody,
                             budget_out: &mut Budget,
                             sample: &mut bool| {
             let b = &sims[i];
@@ -517,7 +517,6 @@ impl<P: WorldPos3> World3dCore<P> {
             };
             let iso_i = isotropic(inv_i);
             *body_out = SlimBody {
-                com: b.com(),
                 inv_mass,
                 inv_i,
                 rotation: b.rotation,

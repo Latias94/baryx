@@ -88,11 +88,11 @@ impl<P: WorldPos3> Entry<P> {
         ))
     }
     fn world_arm(&self, link: usize, point: P) -> Res<(usize, DVec3)> {
+        finite(valid_pos(point))?;
         let pivot = self.tree.link_world_pose(link)?.p;
-        Ok((
-            link,
-            compensated_offset_3d(point.to_dvec3(), -pivot, self.origin.to_dvec3()),
-        ))
+        let arm = compensated_offset_3d(point.to_dvec3(), -pivot, self.origin.to_dvec3());
+        finite(arm.is_finite())?;
+        Ok((link, arm))
     }
     fn collider_bounds(&self, collider: &Collider, pad: f32) -> Res<Aabb3> {
         Self::bounds(
@@ -302,19 +302,16 @@ impl<P: WorldPos3> Trees<P> {
         op: &ArticulationWrite3d<P>,
     ) -> Res {
         let e = self.get(link.0)?;
-        e.tree.link_world_pose(link.1)?;
         if let ArticulationWrite3d::ImpulseAtPoint {
             linear,
             angular,
             point,
         } = op
         {
-            finite(
-                linear.is_finite()
-                    && angular.is_finite()
-                    && valid_pos(*point)
-                    && point.sub_to_f32(e.origin).is_finite(),
-            )?;
+            finite(linear.is_finite() && angular.is_finite())?;
+            e.world_arm(link.1, *point)?;
+        } else {
+            e.tree.link_world_pose(link.1)?;
         }
         Ok(())
     }
@@ -336,12 +333,8 @@ impl<P: WorldPos3> Trees<P> {
                 }
                 current = Some(id.0);
             }
-            trial.as_mut().ok_or(BAD)?.apply_external_impulse(
-                id.1,
-                p.sub_to_f32(entry.origin),
-                j,
-                t,
-            )?;
+            let (link, arm) = entry.world_arm(id.1, p)?;
+            trial.as_mut().ok_or(BAD)?.apply_at_arm(link, arm, j, t)?;
         }
         Ok(())
     }
@@ -628,7 +621,12 @@ impl<P: WorldPos3> Trees<P> {
     }
     pub(super) fn point_velocity(&self, id: ArticulationLinkId, p: P) -> Res<Vec3> {
         let e = &self.entries[self.live_link(id)?];
-        e.tree.link_velocity_at_point(id.1, p.sub_to_f32(e.origin))
+        let (link, arm) = e.world_arm(id.1, p)?;
+        let v = e.tree.link_velocity(link)?;
+        let velocity =
+            (DVec3::from(v.linear) + DVec3::from(v.angular).cross(arm)).sub_to_f32(DVec3::ZERO);
+        finite(velocity.is_finite())?;
+        Ok(velocity.flush_subnormal())
     }
     pub(super) fn stage_impulses(
         &mut self,
@@ -637,8 +635,9 @@ impl<P: WorldPos3> Trees<P> {
         b: Option<(usize, P, Vec3, Vec3)>,
     ) -> Res {
         let e = &mut self.entries[tree];
-        let local = |(i, p, j, k): (usize, P, Vec3, Vec3)| (i, p.sub_to_f32(e.origin), j, k);
-        e.tree.stage_impulses(local(a), b.map(local))
+        let load =
+            |(i, p, j, k): (usize, P, Vec3, Vec3)| e.world_arm(i, p).map(|(i, arm)| (i, arm, j, k));
+        e.tree.stage_at_arms(load(a)?, b.map(load).transpose()?)
     }
     pub(super) fn commit_impulses(&mut self, tree: usize) {
         let e = &mut self.entries[tree];
@@ -1135,12 +1134,9 @@ impl<P: WorldPos3> World3dCore<P> {
         check(link_a.0 == link_b.0)?;
         let i = self.s.trees.live_link(link_a)?;
         let e = &mut self.s.trees.entries[i];
-        let origin = e.origin;
-        e.tree.apply_paired_impulse(
-            link_a.1,
-            p_a.sub_to_f32(origin),
-            link_b.1,
-            p_b.sub_to_f32(origin),
+        e.tree.apply_paired_at_arms(
+            e.world_arm(link_a.1, p_a)?,
+            e.world_arm(link_b.1, p_b)?,
             linear,
             angular,
         )?;
@@ -1154,10 +1150,9 @@ impl<P: WorldPos3> World3dCore<P> {
         world_point: P,
         unit_dir: Vec3,
     ) -> Res<f32> {
-        finite(valid_pos(world_point))?;
         let e = self.s.trees.get_mut(id.0)?;
         e.tree
-            .link_impulse_response(id.1, world_point.sub_to_f32(e.origin), unit_dir)
+            .directional_at_arms(e.world_arm(id.1, world_point)?, None, unit_dir)
     }
     /// Read-only directional inverse effective mass of an articulation link along `unit_dir` at `world_point`.
     ///
@@ -1170,14 +1165,9 @@ impl<P: WorldPos3> World3dCore<P> {
         unit_dir: Vec3,
         scratch: &mut crate::articulation::ArticulationResponseScratch,
     ) -> Res<f32> {
-        finite(valid_pos(world_point))?;
         let e = self.s.trees.get(id.0)?;
-        e.tree.link_impulse_response_with_scratch(
-            id.1,
-            world_point.sub_to_f32(e.origin),
-            unit_dir,
-            scratch,
-        )
+        e.tree
+            .directional_at_arm_with_scratch(e.world_arm(id.1, world_point)?, unit_dir, scratch)
     }
     /// Rotational inverse effective inertia of an articulation link around `unit_axis`.
     pub fn articulation_link_angular_response(
@@ -1197,7 +1187,6 @@ impl<P: WorldPos3> World3dCore<P> {
         id: ArticulationLinkId,
         world_point: P,
     ) -> Res<[[f64; 6]; 6]> {
-        finite(valid_pos(world_point))?;
         let e = self.s.trees.get_mut(id.0)?;
         let a = e.world_arm(id.1, world_point)?;
         e.tree.cross_at_arms(a, a)
@@ -1218,7 +1207,6 @@ impl<P: WorldPos3> World3dCore<P> {
         world_point: P,
         scratch: &mut crate::articulation::ArticulationResponseScratch,
     ) -> Res<[[f64; 6]; 6]> {
-        finite(valid_pos(world_point))?;
         let e = self.s.trees.get(id.0)?;
         e.tree
             .spatial_response_with_scratch(e.world_arm(id.1, world_point)?, scratch)
@@ -1233,14 +1221,10 @@ impl<P: WorldPos3> World3dCore<P> {
         unit_dir: Vec3,
     ) -> Res<f32> {
         check(link_a.0 == link_b.0)?;
-        finite(valid_pos(p_a) && valid_pos(p_b))?;
         let e = self.s.trees.get_mut(link_a.0)?;
-        let origin = e.origin;
-        e.tree.paired_impulse_response(
-            link_a.1,
-            p_a.sub_to_f32(origin),
-            link_b.1,
-            p_b.sub_to_f32(origin),
+        e.tree.directional_at_arms(
+            e.world_arm(link_a.1, p_a)?,
+            Some(e.world_arm(link_b.1, p_b)?),
             unit_dir,
         )
     }
@@ -1268,7 +1252,6 @@ impl<P: WorldPos3> World3dCore<P> {
         p_b: P,
     ) -> Res<[[f64; 6]; 6]> {
         check(link_a.0 == link_b.0)?;
-        finite(valid_pos(p_a) && valid_pos(p_b))?;
         let e = self.s.trees.get_mut(link_a.0)?;
         e.tree
             .cross_at_arms(e.world_arm(link_a.1, p_a)?, e.world_arm(link_b.1, p_b)?)
@@ -1300,14 +1283,10 @@ impl<P: WorldPos3> World3dCore<P> {
         p_b: P,
     ) -> Res<[[f64; 6]; 6]> {
         check(link_a.0 == link_b.0)?;
-        finite(valid_pos(p_a) && valid_pos(p_b))?;
         let e = self.s.trees.get_mut(link_a.0)?;
-        let origin = e.origin;
-        e.tree.paired_spatial_impulse_response(
-            link_a.1,
-            p_a.sub_to_f32(origin),
-            link_b.1,
-            p_b.sub_to_f32(origin),
+        e.tree.spatial_at_arms(
+            e.world_arm(link_a.1, p_a)?,
+            Some(e.world_arm(link_b.1, p_b)?),
         )
     }
     /// Read the compliant soft-limit spring-damper descriptor on a child link.

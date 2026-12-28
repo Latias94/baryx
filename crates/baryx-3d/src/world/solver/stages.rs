@@ -6,7 +6,7 @@ pub(super) struct Context<'a, P> {
     #[cfg(feature = "articulation")]
     pub(super) layers: &'a SpatialLayers3d,
     pub(super) tracks: &'a mut Tracks,
-    pub(super) prepared: &'a mut Preparation<P>,
+    pub(super) prepared: &'a mut Preparation,
     pub(super) profile: &'a mut StepProfile3d,
     pub(super) s: &'a mut State<P>,
     pub(super) islands: &'a PersistentIslandGraph,

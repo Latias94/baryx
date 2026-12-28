@@ -458,10 +458,7 @@ impl<P: WorldPos3> Pools<P> {
                     .as_ref()
                     .is_some_and(|p| Arc::ptr_eq(p, &self.disabled_writer))
             {
-                if self.disabled.len() >= recycle_limit(self.reserved_slots) {
-                    self.disabled.remove(0);
-                }
-                self.disabled.push(old);
+                self.stash_disabled(old);
             }
         }
         cold.disabled_publisher = Some(self.disabled_writer.clone());
@@ -469,9 +466,20 @@ impl<P: WorldPos3> Pools<P> {
     }
 
     pub(super) fn recycle_disabled(&mut self, old: Arc<DenseBodySet<BodySim3d<P>>>) {
-        if Arc::strong_count(&old) == 1 && old.sims.capacity() > 0 && self.disabled.len() < 8 {
-            self.disabled.push(old);
+        if Arc::strong_count(&old) == 1 && old.sims.capacity() > 0 {
+            self.stash_disabled(old);
         }
+    }
+
+    fn stash_disabled(&mut self, old: Arc<DenseBodySet<BodySim3d<P>>>) {
+        if self.disabled.len() >= recycle_limit(self.reserved_slots) {
+            // Excess readers may pin old generations. Keep exclusive writers reusable.
+            let Some(i) = self.disabled.iter().position(|b| Arc::strong_count(b) > 1) else {
+                return;
+            };
+            self.disabled.remove(i);
+        }
+        self.disabled.push(old);
     }
 }
 #[derive(Default)]
@@ -503,7 +511,7 @@ pub struct World3dCore<P: WorldPos3> {
     events: StepEvents,
     log: DeterminismLog,
     session: StepSession,
-    solver: solver::Scratch<P>,
+    solver: solver::Scratch,
     combiners: hooks::MaterialCombiners,
     profile: StepProfile3d,
     spare_passage: hooks::Passage,

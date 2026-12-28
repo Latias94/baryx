@@ -114,7 +114,7 @@ impl<P: WorldPos3> World3dCore<P> {
         v: &BodyState3d,
         slot: BodySlot,
         d: &ShapeDesc3d,
-        solver: &solver::Scratch<P>,
+        solver: &solver::Scratch,
         c: SolverConfig,
         dt: f32,
     ) -> bool {

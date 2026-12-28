@@ -2110,6 +2110,250 @@ mod coupling_oracles {
                 .is_err()
         );
     }
+
+    #[cfg(feature = "f64-world")]
+    #[test]
+    fn distant_pivot_preserves_directional_spatial_and_point_velocity_response() {
+        let mut w = World3dCore::<DVec3>::new();
+        let pivot = Vec3::X * 16_777_216.;
+        let root = Transform3 {
+            p: pivot,
+            q: Quat::IDENTITY,
+        };
+        let base = Base::Floating(LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::ONE));
+        let tree = ArticulationTree::new(base, root).unwrap();
+        let id = w.create_articulation(tree).unwrap();
+        let link = w.articulation_link(id, 0).unwrap();
+        let p = DVec3::from(pivot) + DVec3::X;
+        let mut scratch = crate::ArticulationResponseScratch::default();
+        let k = w.articulation_link_spatial_response(link, p).unwrap();
+        assert_eq!(k[1][1], 2.);
+        assert_eq!(
+            k,
+            w.articulation_cross_spatial_response(link, p, link, p)
+                .unwrap()
+        );
+        assert_eq!(
+            k,
+            w.articulation_link_spatial_response_with_scratch(link, p, &mut scratch)
+                .unwrap()
+        );
+        let response = w
+            .articulation_link_impulse_response(link, p, Vec3::Y)
+            .unwrap();
+        assert_eq!(f64::from(response), k[1][1]);
+        assert_eq!(
+            response,
+            w.articulation_link_impulse_response_with_scratch(link, p, Vec3::Y, &mut scratch)
+                .unwrap()
+        );
+        use crate::{ImpulseTarget3d, PointImpulse3d};
+        let target = ImpulseTarget3d::Link(link);
+        let before = w.point_velocity_target(target, p).unwrap();
+        w.apply_articulation_link_impulse(link, p, Vec3::Y, Vec3::ZERO)
+            .unwrap();
+        let after = w.point_velocity_target(target, p).unwrap();
+        assert_eq!(after - before, Vec3::Y * response);
+        // Stage two signed loads on the same link. The net force is zero,
+        // leaving just the moment about the pivot.
+        w.apply_paired_impulse(
+            (target, p, -Vec3::Y, Vec3::ZERO),
+            (target, DVec3::from(pivot), Vec3::Y, Vec3::ZERO),
+        )
+        .unwrap();
+        let twist = w.articulation_link_velocity(link).unwrap();
+        assert_eq!(twist.linear, Vec3::Y);
+        assert_eq!(twist.angular, Vec3::ZERO);
+    }
+
+    #[cfg(feature = "f64-world")]
+    fn distant_hinge(
+        w: &mut World3dCore<DVec3>,
+        mass: f32,
+    ) -> (ArticulationLinkId, ArticulationLinkId) {
+        let pose = Transform3 {
+            p: Vec3::X * 16_777_216.,
+            q: Quat::IDENTITY,
+        };
+        let mut tree = ArticulationTree::new(Base::Fixed, pose).unwrap();
+        tree.add_link(
+            0,
+            Transform3::IDENTITY,
+            LinkBody::from_diagonal(mass, Vec3::X, Vec3::splat(mass)),
+            ArticulationJoint::Revolute {
+                axis: Vec3::Z,
+                limits: None,
+                drive: None,
+            },
+            JointState::default(),
+        )
+        .unwrap();
+        let id = w.create_articulation(tree).unwrap();
+        (
+            w.articulation_link(id, 0).unwrap(),
+            w.articulation_link(id, 1).unwrap(),
+        )
+    }
+
+    #[cfg(feature = "f64-world")]
+    #[test]
+    fn distant_pivot_paired_response_matches_applied_impulse() {
+        let mut w = World3dCore::<DVec3>::new();
+        let (base, child) = distant_hinge(&mut w, 0.5);
+        let p = DVec3::X * 16_777_217.;
+        let k = w
+            .articulation_paired_spatial_response(child, p, base, p)
+            .unwrap();
+        assert_eq!(k[1][1], 1.);
+        let response = w
+            .articulation_paired_impulse_response(child, p, base, p, Vec3::Y)
+            .unwrap();
+        assert_eq!(f64::from(response), k[1][1]);
+        w.apply_articulation_paired_impulse(child, p, base, p, Vec3::Y, Vec3::ZERO)
+            .unwrap();
+        let relative = w.s.trees.point_velocity(child, p).unwrap()
+            - w.s.trees.point_velocity(base, p).unwrap();
+        assert_eq!(relative, Vec3::Y * response);
+    }
+
+    #[cfg(feature = "f64-world")]
+    #[test]
+    fn distant_pivot_overflow_rejects_explosion_and_area_before_any_target_changes() {
+        for blast in [true, false] {
+            let mut w =
+                World3dCore::<DVec3>::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+            let p = DVec3::X * 16_777_217.;
+            let origin = p - DVec3::Y * 2.;
+            let rigid = w
+                .create_body(BodyDesc3d::dynamic_at(origin - DVec3::Y))
+                .unwrap();
+            w.attach_shape(rigid, ball(0.5)).unwrap();
+            let base = Base::Floating(LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::ONE));
+            let first = w
+                .create_articulation_at(
+                    ArticulationTree::new(base, Transform3::IDENTITY).unwrap(),
+                    origin - DVec3::X,
+                )
+                .unwrap();
+            let first = w.articulation_link(first, 0).unwrap();
+            w.attach_articulation_shape(first, ball(0.5)).unwrap();
+            // A load through the pivot is harmless. One metre away the same load
+            // exceeds f32 joint rates, even though its linear impulse is finite.
+            let (_, last) = distant_hinge(&mut w, 0.005);
+            let mut shape = ball(0.5);
+            shape.local_transform.p = Vec3::X;
+            w.attach_articulation_shape(last, shape).unwrap();
+            w.sync_queries().unwrap();
+            let mut areas = PhysicsAreaSystem3d::new();
+            let mut apply = |w: &mut World3dCore<DVec3>, load| {
+                if blast {
+                    w.explode(ExplosionDesc3d::new(origin, 5., 0., load))
+                } else {
+                    let id = areas
+                        .add_area(PhysicsAreaDesc3d {
+                            pose: BodyPose3d::new(origin, Quat::IDENTITY),
+                            shape: PhysicsAreaShape3d::Sphere { radius: 5. },
+                            linear_force: Vec3::Y * load,
+                            ..Default::default()
+                        })
+                        .unwrap();
+                    let result = areas.apply(w, 1.);
+                    areas.remove_area(id).unwrap();
+                    result
+                }
+            };
+            let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+            assert_eq!(apply(&mut w, 1.0e37), Err(PhysicsError::NonFinite));
+            assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+            assert_eq!(apply(&mut w, 1.), Ok(3));
+            assert!(w.articulation_link_velocity(last).unwrap().angular.z > 0.);
+        }
+    }
+
+    #[derive(Clone)]
+    struct ChassisSupport([BodyId; 1], Option<ArticulationLinkId>);
+    impl UserConstraint for ChassisSupport {
+        fn bodies(&self) -> &[BodyId] {
+            &self.0
+        }
+    }
+    impl UserConstraint3d for ChassisSupport {
+        fn jacobian(&self, _: usize, _: BodyId) -> (Vec3, Vec3) {
+            (Vec3::Y, Vec3::ZERO)
+        }
+        fn articulation_support_links(&self, out: &mut Vec<ArticulationLinkId>) {
+            out.extend(self.1);
+        }
+        fn sync_live_articulation_supports(&mut self, live: &[ArticulationLinkId]) {
+            self.1 = live.first().copied();
+        }
+        fn encode_deterministic(&self, h: &mut CanonicalHasher) -> Res {
+            if let Some(link) = self.1 {
+                link.hash(h);
+            }
+            Ok(())
+        }
+    }
+    fn supported_chassis(w: &mut World3d) -> (BodyId, ArticulationLinkId, UserConstraintId) {
+        let link = moving_link(w, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, ball(0.25));
+        let body = w.create_body(BodyDesc3d::dynamic_at(Vec3::Y * 5.)).unwrap();
+        w.attach_shape(body, ball(0.25)).unwrap();
+        let handle = w
+            .register_user_constraint(ChassisSupport([body], Some(link)))
+            .unwrap();
+        (body, link, handle)
+    }
+    #[test]
+    fn disabled_chassis_support_clears_on_tree_quarantine() {
+        let mut w = world();
+        let (body, link, handle) = supported_chassis(&mut w);
+        w.set_body_enabled(body, false).unwrap();
+        Arc::make_mut(&mut w.s.trees.entries[0].tree.links)[0]
+            .wrench
+            .linear
+            .x = f32::NAN;
+        w.step(1. / 64.).unwrap();
+        assert_eq!(w.events.quarantined[0].body_id, link.0.body());
+        assert_eq!(w.user_constraint::<ChassisSupport>(handle).unwrap().1, None);
+    }
+    #[test]
+    fn late_ccd_quarantine_clears_chassis_support_before_publication() {
+        let mut w = world();
+        let (_, link, handle) = supported_chassis(&mut w);
+        bullet(&mut w, -Vec3::X * 2., Vec3::X * 64., 0.125);
+        let dt = 1. / 16.;
+        w.prepare_step_stages(dt).unwrap();
+        for stage in [
+            TaskKind::BroadPhasePairs,
+            TaskKind::NarrowPhaseCollide,
+            TaskKind::SolverGang,
+        ] {
+            w.execute_step_stage(stage, dt, &InlineScheduler, &AllowAllContactFilter, None)
+                .unwrap();
+        }
+        assert!(w.events.quarantined.is_empty());
+        assert_eq!(
+            w.user_constraint::<ChassisSupport>(handle).unwrap().1,
+            Some(link)
+        );
+        // Force a failed ABA response only after the solver's finish_tick.
+        let tree = &mut w.s.trees.entries[0].tree;
+        for i in 0..6 {
+            Arc::make_mut(&mut tree.links)[0].inertia.0[i][i] = 1.0e-40;
+        }
+        tree.checkpoint_step();
+        tree.restore_step_checkpoint();
+        w.execute_step_stage(
+            TaskKind::FinalizeBodies,
+            dt,
+            &InlineScheduler,
+            &AllowAllContactFilter,
+            None,
+        )
+        .unwrap();
+        assert_eq!(w.events.quarantined[0].body_id, link.0.body());
+        assert_eq!(w.user_constraint::<ChassisSupport>(handle).unwrap().1, None);
+    }
     fn mixed_load_targets() -> (World3d, BodyId, ArticulationLinkId) {
         let mut w = world();
         let id = w

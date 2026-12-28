@@ -166,8 +166,7 @@ impl Topology {
     }
 }
 #[derive(Clone, Copy, Default)]
-struct SlimBody<P> {
-    com: P,
+struct SlimBody {
     inv_mass: Vec3,
     inv_i: SymMat3,
     rotation: Quat,
@@ -176,7 +175,7 @@ struct SlimBody<P> {
     isotropic: bool,
     is_static: bool,
 }
-impl<P: WorldPos3> SlimBody<P> {
+impl SlimBody {
     #[inline(always)]
     fn rigid(self) -> Rigid {
         Rigid {
@@ -188,16 +187,16 @@ impl<P: WorldPos3> SlimBody<P> {
     }
 }
 #[derive(Default)]
-struct Preparation<P> {
+struct Preparation {
     topology: Topology,
-    bodies: Vec<SlimBody<P>>,
+    bodies: Vec<SlimBody>,
     has_rotating: bool,
     // dt and material settings are constant within a tick. Index by substeps.
     soft: Vec<Option<[Softness; 2]>>,
 }
-impl<P: WorldPos3> Preparation<P> {
+impl Preparation {
     #[inline(always)]
-    fn endpoint(&self, slot: BodySlot, sim: &BodySim3d<P>) -> SlimBody<P> {
+    fn endpoint<P: WorldPos3>(&self, slot: BodySlot, sim: &BodySim3d<P>) -> SlimBody {
         if slot.set_index == SET_AWAKE {
             self.bodies[slot.local_index as usize]
         } else {
@@ -206,7 +205,6 @@ impl<P: WorldPos3> Preparation<P> {
             let inv_i = p.rigid.inv_i;
             let iso_i = isotropic(inv_i);
             SlimBody {
-                com: p.com,
                 inv_mass,
                 inv_i,
                 rotation: p.rigid.rotation,
@@ -221,8 +219,8 @@ impl<P: WorldPos3> Preparation<P> {
     }
 }
 #[derive(Default)]
-pub(super) struct Scratch<P> {
-    prepared: Preparation<P>,
+pub(super) struct Scratch {
+    prepared: Preparation,
     pub tracks: Tracks,
     graph: ConstraintGraph,
     colors: CanonicalColors,
@@ -285,7 +283,7 @@ impl Kind {
     }
 }
 
-impl<P> Scratch<P> {
+impl Scratch {
     pub(super) fn reserve(&mut self, bodies: usize, pairs: usize, mode: SimdMode) -> Res {
         self.invalidate_colors();
         self.colors.reserve(pairs)?;
@@ -350,7 +348,7 @@ pub(super) struct Tracks {
     samples: Vec<(Vec3, Quat)>,
     pub kinematic: bool,
 }
-impl<P> Scratch<P> {
+impl Scratch {
     pub(super) fn prevents_sleep(&self, i: usize, velocity: Vec3, angular: Vec3) -> bool {
         // An articulated contact can wake a body after the rigid solve. It
         // has no substep sample yet and must stay awake for its first solve.
@@ -377,7 +375,7 @@ impl<P> Scratch<P> {
         self.w8.verified.invalidate();
     }
     #[inline]
-    pub(in crate::world) fn has_no_phase_joints(&self, s: &State<P>) -> bool
+    pub(in crate::world) fn has_no_phase_joints<P>(&self, s: &State<P>) -> bool
     where
         P: WorldPos3,
     {
@@ -399,7 +397,7 @@ impl<P> Scratch<P> {
 
 #[test]
 fn torque_prevents_sleep() {
-    let mut s = Scratch::<Vec3>::default();
+    let mut s = Scratch::default();
     s.budget.push(Budget {
         angular: Vec3::Y,
         ..Default::default()

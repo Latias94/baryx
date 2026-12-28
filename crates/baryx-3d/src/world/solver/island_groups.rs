@@ -270,7 +270,7 @@ where
         &mut self,
         s: &State<P>,
         broad: &Broad,
-        prep: &Preparation<P>,
+        prep: &Preparation,
         budget: &[Budget],
         tracks: &Tracks,
         combiners: hooks::MaterialCombiners,

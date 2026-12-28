@@ -397,7 +397,16 @@ impl Custom {
             ::core::mem::swap(&mut b.prev_supports, &mut b.supports);
             b.supports.clear();
             #[cfg(feature = "articulation")]
-            b.links.resolved.clear();
+            {
+                // A disabled chassis skips solving, but its cached support IDs
+                // must still track tree quarantine and destruction.
+                let links = &mut b.links;
+                links.resolved.clear();
+                links.reported.clear();
+                b.object.articulation_support_links(&mut links.reported);
+                links.reported.sort_unstable();
+                links.reported.dedup();
+            }
             let permanent = b.object.bodies();
             if permanent
                 .iter()
@@ -412,10 +421,6 @@ impl Custom {
             #[cfg(feature = "articulation")]
             {
                 let links = &mut b.links;
-                links.reported.clear();
-                b.object.articulation_support_links(&mut links.reported);
-                links.reported.sort_unstable();
-                links.reported.dedup();
                 links.resolved.extend(
                     links
                         .reported
@@ -1001,20 +1006,13 @@ impl Custom {
 
     #[cfg(feature = "articulation")]
     pub fn sync_live_articulation_supports<P: WorldPos3>(&mut self, trees: &Trees<P>) {
-        for &(_, _, _, index) in &self.order {
-            let b = &mut self.blocks[index];
-            if b.links
-                .resolved
-                .iter()
-                .any(|&(tree, _)| !trees.support_live(tree))
-            {
+        for b in &mut self.blocks {
+            let count = b.links.reported.len();
+            b.links.reported.retain(|&id| trees.live_link(id).is_ok());
+            if b.links.reported.len() != count {
                 b.links
                     .resolved
                     .retain(|&(tree, _)| trees.support_live(tree));
-                b.links.reported.clear();
-                b.links
-                    .reported
-                    .extend(b.links.resolved.iter().map(|&(_, id)| id));
                 b.object.sync_live_articulation_supports(&b.links.reported);
                 b.clear();
             }

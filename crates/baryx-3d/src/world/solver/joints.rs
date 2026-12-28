@@ -140,7 +140,7 @@ pub(super) fn spherical_kernel<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const
     }
     let (ra, rb, inv_k) = if j.pose_epoch != pose_id {
         let ra = a.rotate_fwd(j.ra.read(s));
-        let rb = b.rotate(j.rb.read(s), false);
+        let rb = b.rotate(j.rb.read(s));
         let gap = j.base.read(s) + a.sub_p(b.p) + (rb - ra);
         j.cur_ra.store(s, ra);
         j.cur_rb.store(s, rb);
@@ -657,8 +657,8 @@ impl<const W: usize> Joints<W> {
                 all_active,
             );
         }
-        let mut ra = a.0.rotate(self.anchors.ra.read(s), false);
-        let rb = b.rotate(self.anchors.rb.read(s), false);
+        let mut ra = a.0.rotate(self.anchors.ra.read(s));
+        let rb = b.rotate(self.anchors.rb.read(s));
         let gap = self.anchors.base.read(s) + (b.p - a.0.p) + (rb - ra);
         let mut qa = [Quat::IDENTITY; W];
         let mut err = [Vec3::ZERO; W];

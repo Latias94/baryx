@@ -286,7 +286,7 @@ pub(super) fn solve_contact_patches<
                     let (ra, rb) = pt.arms(s);
                     let l = pt.lambda.read(s);
                     let v = n.dot(a.rel_vel(&b, ra, rb));
-                    let g = gap.at(ra, rb);
+                    let g = gap.at(ra, rb, pt.separation.read(s));
                     let live = c.count.read(s).gt(X::splat(s, k as f32));
                     let mid_hit =
                         s.mask_and(live, s.mask_and(l.eq(z), s.mask_not((g + v * h).gt(z))));
@@ -709,7 +709,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
         s: &State<P>,
         broad: &Broad,
         budget: &[Budget],
-        prep: &Preparation<P>,
+        prep: &Preparation,
         combiners: hooks::MaterialCombiners,
         rebuild: bool,
     ) -> Res {
@@ -778,7 +778,6 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             batch.isotropic &= pa.isotropic && pb.isotropic;
             batch.a.set_fast(i, &a, pa.isotropic);
             batch.b.set_fast(i, &b, pb.isotropic);
-            let base = bb.com_delta(ba);
             let rate = budget[owners(sa, sb).0[0] as usize];
             batch.h.0[i] = rate.h;
             batch.rate[i] = Rate {
@@ -787,6 +786,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             };
             batch.uniform &= batch.rate[i] == batch.rate[0];
             if kind != Kind::Contact {
+                let base = bb.com_delta(ba);
                 let l = &s.links[k];
                 let d = &l.desc;
                 let mut frame = d.frame;
@@ -919,8 +919,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 && bb.center == Vec3::ZERO;
             let rad_a = rolling_skin_radius(shapes.0);
             let rad_b = rolling_skin_radius(shapes.1);
-            // A static fixture has no angular response. Use its own origin for
-            // the gap so the static lever never cancels a huge COM delta.
+            // Static fixtures need only the local patch geometry for friction.
             let static_a = P::DOUBLE
                 && sa.body_type() == BodyType::Static
                 && da.local_transform.p != Vec3::ZERO;
@@ -1012,7 +1011,6 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                         m,
                         &a,
                         &b,
-                        base,
                         pa.is_static,
                         soft,
                         friction,
@@ -1047,7 +1045,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     if identity {
                         x
                     } else {
-                        d.local_transform.p + d.local_transform.q.rotate(x) - center
+                        (d.local_transform.p - center) + d.local_transform.q.rotate(x)
                     }
                 };
                 for (index, v) in m.points().iter().enumerate() {
@@ -1056,6 +1054,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     }
                     let l = c.count;
                     c.count += 1;
+                    c.points[l].separation = v.separation;
                     c.points[l].local = [
                         if static_a {
                             da.local_transform.q.rotate(v.local_anchor_a)
@@ -1074,41 +1073,17 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                         flush_subnormal_f32(w.lambda[index] * warm_scale)
                     };
                 }
-                // Static planes have zero response. Measure the finite COM
-                // against the plane directly so a distant anchor cannot erase
-                // the manifold's sub-millimetre gap during the solve.
-                let mut base = if static_a {
-                    -query::instance_offset(ba, da, pb.com.to_dvec3()).sub_to_f32(DVec3::ZERO)
-                } else if static_b {
-                    query::instance_offset(bb, db, pa.com.to_dvec3()).sub_to_f32(DVec3::ZERO)
-                } else {
-                    base
-                };
-                let plane = match shapes {
-                    (Shape3d::HalfSpace(_), _) => Some((0, ba, da, pb.com)),
-                    (_, Shape3d::HalfSpace(_)) => Some((1, bb, db, pa.com)),
+                // The plane anchor has no angular response and can be arbitrarily far away.
+                if let Some(side) = match shapes {
+                    (Shape3d::HalfSpace(_), _) => Some(0),
+                    (_, Shape3d::HalfSpace(_)) => Some(1),
                     _ => None,
-                };
-                if !response.geometry_edited()
-                    && let Some((side, body, desc, origin)) = plane
-                    && let Some(Shape3d::HalfSpace(h)) =
-                        planes::relative(body, desc, origin.to_dvec3())
-                {
-                    base = c.normal * (-h.offset);
+                } {
                     for point in &mut c.points[..c.count] {
                         point.local[side] = Vec3::ZERO;
                     }
                 }
-                c.prepare(
-                    &a,
-                    &b,
-                    base,
-                    soft,
-                    pa.is_static,
-                    iso_a,
-                    iso_b,
-                    s.config.simd_mode,
-                );
+                c.prepare(&a, &b, soft, pa.is_static, iso_a, iso_b, s.config.simd_mode);
                 if c.measure || c.restitution > 0.0 {
                     // Capture tick-start per-point approach speed BEFORE integrate_velocity
                     // and Warm so resting contacts have incoming == 0 and graph color order

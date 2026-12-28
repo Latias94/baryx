@@ -473,3 +473,38 @@ fn reserved_link_bvh_rings_reuse_every_overwritten_slot() {
         assert_eq!(crate::ALLOC.counts(), before, "slots={slots}");
     }
 }
+
+#[test]
+fn restoring_same_anchor_reuses_disabled_writer_across_reserved_rings() {
+    crate::measure();
+    for slots in [9, 65] {
+        let mut w = World3d::new();
+        w.reserve_rollback_capacity(8, 8, 8, slots).unwrap();
+        let id = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+        w.set_body_enabled(id, false).unwrap();
+        let mut ring: Vec<_> = (0..slots).map(|_| World3dSnapshot::default()).collect();
+        for (i, slot) in ring.iter_mut().enumerate() {
+            w.capture_snapshot(slot);
+            w.sync_body_transform(id, Vec3::X * (i + 1) as f32, Quat::IDENTITY, true)
+                .unwrap();
+        }
+        let mut edit = |x| {
+            w.restore_snapshot(&ring[0]).unwrap();
+            assert_eq!(w.body_transform(id).unwrap().p, Vec3::ZERO);
+            w.sync_body_transform(id, Vec3::X * x, Quat::IDENTITY, true)
+                .unwrap();
+            assert_eq!(w.body_transform(id).unwrap().p.x, x);
+        };
+        edit(1.);
+        edit(2.);
+        let before = crate::ALLOC.counts();
+        for i in 3..=2 * slots + 3 {
+            edit(i as f32);
+        }
+        assert_eq!(crate::ALLOC.counts(), before, "{slots} slots");
+        for (i, slot) in ring.iter().enumerate() {
+            w.restore_snapshot(slot).unwrap();
+            assert_eq!(w.body_transform(id).unwrap().p.x, i as f32);
+        }
+    }
+}

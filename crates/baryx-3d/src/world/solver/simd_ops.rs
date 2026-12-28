@@ -602,9 +602,14 @@ impl<S: Simd, C: ContactMass<S>> ContactBody<S, C> {
         io.scatter_velocities(active, all_active, &vx, &vy, &vz, &wx, &wy, &wz);
     }
     #[cfg_attr(not(debug_assertions), inline(always))]
-    pub(super) fn rotate(&self, n: V<S>, inverse: bool) -> V<S> {
+    pub(super) fn inverse_rotation_delta(&self, n: V<S>) -> V<S> {
         let t = self.q.cross(n) * X::splat(self.qw.0, 2.0);
-        n + t * if inverse { -self.qw } else { self.qw } + self.q.cross(t)
+        self.q.cross(t) - t * self.qw
+    }
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(super) fn rotate(&self, n: V<S>) -> V<S> {
+        let t = self.q.cross(n) * X::splat(self.qw.0, 2.0);
+        n + t * self.qw + self.q.cross(t)
     }
     #[cfg_attr(not(debug_assertions), inline(always))]
     pub(super) fn vel(&self, r: V<S>) -> V<S> {
@@ -620,7 +625,7 @@ pub(super) trait SideA<S: Simd, C: ContactMass<S>> {
         active: &[bool; W],
         all_active: bool,
     );
-    fn rotate_inv(&self, n: V<S>) -> V<S>;
+    fn inverse_rotation_delta(&self, n: V<S>) -> V<S>;
     fn rotate_fwd(&self, n: V<S>) -> V<S>;
     fn sub_p(&self, b_p: V<S>) -> V<S>;
     fn rel_vel(&self, b: &ContactBody<S, C>, ra: V<S>, rb: V<S>) -> V<S>;
@@ -676,8 +681,9 @@ impl<S: Simd, C: ContactMass<S>> SideA<S, C> for StaticSideA {
     ) {
     }
     #[inline(always)]
-    fn rotate_inv(&self, n: V<S>) -> V<S> {
-        n
+    fn inverse_rotation_delta(&self, n: V<S>) -> V<S> {
+        let z = X::splat(n.0.0, 0.);
+        V(z, z, z)
     }
     #[inline(always)]
     fn rotate_fwd(&self, n: V<S>) -> V<S> {
@@ -808,12 +814,12 @@ impl<S: Simd, C: ContactMass<S>> SideA<S, C> for DynSideA<S, C> {
         self.0.scatter(io, active, all_active);
     }
     #[inline(always)]
-    fn rotate_inv(&self, n: V<S>) -> V<S> {
-        self.0.rotate(n, true)
+    fn inverse_rotation_delta(&self, n: V<S>) -> V<S> {
+        self.0.inverse_rotation_delta(n)
     }
     #[inline(always)]
     fn rotate_fwd(&self, n: V<S>) -> V<S> {
-        self.0.rotate(n, false)
+        self.0.rotate(n)
     }
     #[inline(always)]
     fn sub_p(&self, b_p: V<S>) -> V<S> {

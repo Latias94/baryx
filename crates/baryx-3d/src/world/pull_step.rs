@@ -412,7 +412,11 @@ impl<P: WorldPos3> World3dCore<P> {
                     self.s.trees.collect_solved(&mut self.broad.hook_cache);
                 }
                 self.stage_moves();
-                self.finalize(dt, filter, scheduler, hooks)
+                self.finalize(dt, filter, scheduler, hooks)?;
+                // CCD can quarantine a link after the solver finished its tick.
+                #[cfg(feature = "articulation")]
+                self.s.custom.sync_live_articulation_supports(&self.s.trees);
+                Ok(())
             }
             .and_then(|_| {
                 self.profile.mark(7);

@@ -494,7 +494,6 @@ fn isotropic_columns_match_general_prepare_bit_for_bit() {
         for c in [
             p.tangent_u,
             p.tangent_v,
-            p.base,
             p.spin,
             p.friction,
             p.coupling[0],
@@ -510,13 +509,12 @@ fn isotropic_columns_match_general_prepare_bit_for_bit() {
             col(c);
         }
         for pt in p.points {
-            for c in pt
-                .ra
-                .0
-                .into_iter()
-                .chain(pt.rb.0)
-                .chain([pt.arm, pt.mass, pt.lambda])
-            {
+            for c in pt.ra.0.into_iter().chain(pt.rb.0).chain([
+                pt.separation,
+                pt.arm,
+                pt.mass,
+                pt.lambda,
+            ]) {
                 col(c);
             }
         }
@@ -595,6 +593,7 @@ fn isotropic_columns_match_general_prepare_bit_for_bit() {
                 ..Default::default()
             };
             let base = vector();
+            let normal = m.normal;
             let soft = contact_softness(SolverConfig::default(), 1. / (60. + i as f32))
                 [usize::from(static_a)];
             let scale = if round % 3 == 0 { 0.6 } else { 1. };
@@ -612,15 +611,17 @@ fn isotropic_columns_match_general_prepare_bit_for_bit() {
             for (k, p) in m.points_mut().iter_mut().enumerate() {
                 p.local_anchor_a = if balanced { Vec3::Y } else { vector() };
                 p.local_anchor_b = if balanced { -Vec3::Y } else { vector() };
+                p.separation = normal.dot(base + (p.local_anchor_b - p.local_anchor_a));
+                c.points[k].separation = p.separation;
                 c.points[k].local = [p.local_anchor_a, p.local_anchor_b];
                 c.points[k].lambda = flush_subnormal_f32(lambda[k] * scale);
             }
             let mode = [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto][round % 3];
             direct.prepare_isotropic(
-                i, &m, &a, &b, base, static_a, soft, c.friction, paired, &lambda, scale, c.tangent,
+                i, &m, &a, &b, static_a, soft, c.friction, paired, &lambda, scale, c.tangent,
                 c.spin, mode,
             );
-            c.prepare(&a, &b, base, soft, static_a, a.inv_i.xx, b.inv_i.xx, mode);
+            c.prepare(&a, &b, soft, static_a, a.inv_i.xx, b.inv_i.xx, mode);
             reference.pack(i, &c);
         }
         assert_eq!(bits(&direct), bits(&reference), "round {round}");

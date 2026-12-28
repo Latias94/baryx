@@ -89,12 +89,10 @@ pub(super) struct Gap<S: Simd> {
     pub(super) translation: X<S>,
     pub(super) da: V<S>,
     pub(super) db: V<S>,
-    pub(super) base: X<S>,
 }
 impl<S: Simd> Gap<S> {
     #[inline(always)]
-    fn separated(&self, x: V<S>, y: V<S>, lambda: X<S>) -> S::Mask {
-        let d = self.at(x, y);
+    fn separated(&self, d: X<S>, lambda: X<S>) -> S::Mask {
         let s = d.0;
         let z = X::splat(s, 0.);
         s.mask_or(
@@ -103,8 +101,8 @@ impl<S: Simd> Gap<S> {
         )
     }
     #[inline(always)]
-    pub(super) fn at(&self, x: V<S>, y: V<S>) -> X<S> {
-        self.translation + (self.db.dot(y) - self.da.dot(x)) + self.base
+    pub(super) fn at(&self, x: V<S>, y: V<S>, separation: X<S>) -> X<S> {
+        separation + (self.translation + (self.db.dot(y) - self.da.dot(x)))
     }
 }
 // Keep every vector operation inside the caller's target-feature boundary.
@@ -155,7 +153,9 @@ impl<S: Simd> Sweep<S> {
         let decay = z.when(spec, si * k_scale * inv_mult);
         let denom = mass + decay;
         let safe_denom = denom.when(denom.gt(z), one);
-        (old - (one / safe_denom) * (mass * m * (v + bias) + decay * old))
+        // Factor the compliance term before rounding the new accumulated load.
+        // Subtracting a nearly equal decay impulse loses the residual at lift-off.
+        ((mass / safe_denom) * (old - m * (v + bias)))
             .max(z)
             .when(s.mask_and(m.gt(z), denom.gt(z)), z)
             .flush()
@@ -202,7 +202,7 @@ impl<S: Simd> Sweep<S> {
         let z = X::splat(s, 0.);
         let (x, y) = p.arms(s);
         let diag = p.mass.read(s);
-        let d = gap.at(x, y);
+        let d = gap.at(x, y, p.separation.read(s));
         let spec = d.gt(z);
         let bias = if relax {
             (d / self.h).when(spec, z)
@@ -332,25 +332,28 @@ pub(super) fn build_gap<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usi
     pose: bool,
 ) -> Gap<S> {
     let z = X::splat(s, 0.);
-    let one = X::splat(s, 1.);
-    let (da, db, translation) = if pose {
-        (a.rotate_inv(n), b.rotate(n, true), n.dot(a.sub_p(b.p)))
+    let zero = V(z, z, z);
+    // n dot (R - I) r = ((R^T - I) n) dot r. Project only the change
+    // in each arm, so an unchanged pose preserves the measured gap exactly.
+    let (da, db, mut translation) = if pose {
+        (
+            a.inverse_rotation_delta(n),
+            b.inverse_rotation_delta(n),
+            n.dot(a.sub_p(b.p)),
+        )
     } else {
-        (n, n, z)
+        (zero, zero, z)
     };
-    let mut base = c.base.read(s);
     if pose
         && c.has_skin_radius
         && let Some(cold) = c.cold.as_deref()
     {
-        base =
-            base + cold.rad_b.read(s) * (db.dot(n) - one) + cold.rad_a.read(s) * (da.dot(n) - one);
+        translation = translation + cold.rad_b.read(s) * db.dot(n) + cold.rad_a.read(s) * da.dot(n);
     }
     Gap {
         translation,
         da,
         db,
-        base,
     }
 }
 
@@ -405,7 +408,7 @@ pub(super) fn patch_propagate<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const 
         let live = c.count.read(s).gt(X::splat(s, k as f32));
         let (x, y) = c.points[k].arms(s);
         let vn = n.dot(a.rel_vel(b, x, y));
-        let g = gap.at(x, y);
+        let g = gap.at(x, y, c.points[k].separation.read(s));
         // Only pre-force approach and impulses propagated by other rows bounce.
         let impact = policy::impact_speed(-vn, cold.force_delta[k].read(s));
         let closing = s.mask_and(
@@ -580,7 +583,7 @@ pub(super) fn patch_finish<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: 
                 balanced,
                 s.mask_and(
                     n.dot(a.rel_vel(b, x, y)).eq(speed),
-                    s.mask_not(gap.at(x, y).gt(z)),
+                    s.mask_not(gap.at(x, y, pt.separation.read(s)).gt(z)),
                 ),
             );
         }
@@ -609,8 +612,8 @@ pub(super) fn patch_finish<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: 
                 for k in [0, 2] {
                     let (x0, y0) = c.points[k].arms(s);
                     let (x1, y1) = c.points[k + 1].arms(s);
-                    let d0 = gap.at(x0, y0);
-                    let d1 = gap.at(x1, y1);
+                    let d0 = gap.at(x0, y0, c.points[k].separation.read(s));
+                    let d1 = gap.at(x1, y1, c.points[k + 1].separation.read(s));
                     let v0 = n.dot(a.rel_vel(b, x0, y0));
                     let v1 = n.dot(a.rel_vel(b, x1, y1));
                     let diag0 = c.points[k].mass.read(s);
@@ -648,7 +651,7 @@ pub(super) fn patch_finish<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: 
         if !c.has_paired || s.any_true(point_mask) {
             for (k, projection) in projected.iter_mut().enumerate().take(count) {
                 let (x, y) = c.points[k].arms(s);
-                let d = gap.at(x, y);
+                let d = gap.at(x, y, c.points[k].separation.read(s));
                 let v_rel = n.dot(a.rel_vel(b, x, y));
                 let live = s.mask_and(point_mask, c.count.read(s).gt(X::splat(s, k as f32)));
                 let m = c.points[k].mass.read(s);
@@ -672,7 +675,10 @@ pub(super) fn patch_finish<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: 
             for (k, point) in c.points.iter().enumerate().take(count) {
                 let (x, y) = point.arms(s);
                 eligible[k] = z
-                    .when(gap.separated(x, y, lambda[k]), one)
+                    .when(
+                        gap.separated(gap.at(x, y, point.separation.read(s)), lambda[k]),
+                        one,
+                    )
                     .lanes::<W>()
                     .map(|value| value > 0.);
             }
@@ -782,7 +788,7 @@ pub(super) fn patch_warm<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: us
         for (k, &l) in lambda.iter().enumerate().take(count) {
             let (x, y) = c.points[k].arms(s);
             let v = n.dot(a.rel_vel(b, x, y));
-            let g = gap.at(x, y);
+            let g = gap.at(x, y, c.points[k].separation.read(s));
             let live = c.count.read(s).gt(X::splat(s, k as f32));
             let mid_hit = s.mask_and(live, s.mask_and(l.eq(z), s.mask_not((g + v * h).gt(z))));
             speeds[k] = (-v).max(z).when(mid_hit, z);
@@ -904,11 +910,17 @@ fn solve_normal_sweep<
     if c.has_balanced {
         let (x, y) = c.points[0].arms(s);
         speed = n.dot(a.rel_vel(b, x, y));
-        d = gap.at(x, y);
+        d = gap.at(x, y, c.points[0].separation.read(s));
         for (k, &l) in lambda.iter().enumerate().take(count).skip(1) {
             let (x, y) = c.points[k].arms(s);
             let v = n.dot(a.rel_vel(b, x, y));
-            uniform = s.mask_and(uniform, s.mask_and(v.eq(speed), gap.at(x, y).eq(d)));
+            uniform = s.mask_and(
+                uniform,
+                s.mask_and(
+                    v.eq(speed),
+                    gap.at(x, y, c.points[k].separation.read(s)).eq(d),
+                ),
+            );
             uniform = s.mask_and(uniform, l.eq(lambda[0]));
         }
     }
@@ -1045,7 +1057,7 @@ fn solve_normal_sweep<
                 let (x, y) = c.points[k].arms(s);
                 let mass = c.points[k].mass.read(s);
                 let v_rel = n.dot(a.rel_vel(b, x, y));
-                let g = gap.at(x, y);
+                let g = gap.at(x, y, c.points[k].separation.read(s));
                 let new = if RELAX {
                     sweep.update_relax(v_rel, g, mass, *l)
                 } else {
@@ -1074,7 +1086,7 @@ fn solve_normal_sweep<
     {
         for (k, l) in lambda.iter().enumerate().take(count) {
             let (x, y) = c.points[k].arms(s);
-            let separated = gap.separated(x, y, *l);
+            let separated = gap.separated(gap.at(x, y, c.points[k].separation.read(s)), *l);
             compression = compression + z.when(separated, *l);
             let inc = cold.incoming[k].read(s);
             let next_inc = z.when(separated, inc);

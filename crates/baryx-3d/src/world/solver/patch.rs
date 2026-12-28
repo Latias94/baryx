@@ -43,6 +43,7 @@ impl<const W: usize> Triplet<W> {
 }
 #[derive(Clone, Copy, Default)]
 pub(super) struct PointColumns<const W: usize> {
+    pub(super) separation: Column<W>,
     pub(super) ra: Triplet<W>,
     pub(super) rb: Triplet<W>,
     pub(super) arm: Column<W>,
@@ -90,7 +91,6 @@ pub(super) struct Patch<const W: usize> {
     pub(super) u: Triplet<W>,
     pub(super) tangent_u: Column<W>,
     pub(super) tangent_v: Column<W>,
-    pub(super) base: Column<W>,
     pub(super) spin: Column<W>,
     pub(super) friction: Column<W>,
     pub(super) coupling: [Column<W>; 2],
@@ -436,7 +436,6 @@ impl<const W: usize> Patch<W> {
         m: &Manifold3d,
         a: &Rigid,
         b: &Rigid,
-        base: Vec3,
         static_a: bool,
         soft: Softness,
         friction: f32,
@@ -449,7 +448,6 @@ impl<const W: usize> Patch<W> {
     ) {
         let n = m.normal;
         let count = m.point_count as usize;
-        let base = n.dot(base);
         let (ia, ib) = (a.inv_i.xx, b.inv_i.xx);
         let linear_mass = if static_a {
             b.inv_mass
@@ -474,7 +472,7 @@ impl<const W: usize> Patch<W> {
                 p.local_anchor_b
             };
             arms[k] = (x, y);
-            let gap = base + n.dot(y - x);
+            let gap = p.separation;
             let weight = if gap > 0. {
                 1. / (1. + gap * 1000.)
             } else {
@@ -508,6 +506,7 @@ impl<const W: usize> Patch<W> {
                 inv(diag)
             };
             let dst = &mut self.points[k];
+            dst.separation.0[i] = p.separation;
             dst.ra.set(i, x);
             dst.rb.set(i, y);
             dst.mass.0[i] = mass;
@@ -520,6 +519,7 @@ impl<const W: usize> Patch<W> {
             };
         }
         for dst in &mut self.points[count..] {
+            dst.separation.0[i] = 0.;
             dst.ra.set(i, Vec3::ZERO);
             dst.rb.set(i, Vec3::ZERO);
             dst.mass.0[i] = 0.;
@@ -550,7 +550,6 @@ impl<const W: usize> Patch<W> {
         self.spin.0[i] = spin;
         self.resistance |= spin != 0. || (count > 1 && friction > 0.);
         self.normal.set(i, n);
-        self.base.0[i] = base;
         self.friction.0[i] = friction;
         self.peak.0[i] = 0.;
         self.substep_peak.0[i] = 0.;
@@ -581,7 +580,6 @@ impl<const W: usize> Patch<W> {
         self.peak.0[i] = 0.;
         self.substep_peak.0[i] = 0.;
         self.friction.0[i] = c.friction;
-        self.base.0[i] = c.base;
         self.spin.0[i] = c.spin;
         self.count.0[i] = c.count as f32;
         self.max_points = self.max_points.max(c.count);
@@ -647,6 +645,7 @@ impl<const W: usize> Patch<W> {
         self.center_ra.set(i, c.center.ra);
         self.center_rb.set(i, c.center.rb);
         for (p, v) in self.points.iter_mut().zip(c.points) {
+            p.separation.0[i] = v.separation;
             p.ra.set(i, v.ra);
             p.rb.set(i, v.rb);
             p.arm.0[i] = v.arm;

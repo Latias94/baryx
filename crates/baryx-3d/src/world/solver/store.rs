@@ -394,11 +394,12 @@ fn finish_projection_keeps_separated_warm_lane_out_of_events_and_digest() {
                 c.count.0[i] = if k == 5 { 2. } else { 1. };
                 if k == 5 {
                     c.points[1].rb.set(i, Vec3::Y * 0.02);
+                    c.points[1].separation.0[i] = 0.019;
                     c.points[1].mass.0[i] = 1.;
                     c.points[1].lambda.0[i] = 2.;
                 }
                 c.normal.set(i, Vec3::Y);
-                c.base.0[i] = if matches!(k, 4 | 5) { -0.001 } else { 0.01 };
+                c.points[0].separation.0[i] = if matches!(k, 4 | 5) { -0.001 } else { 0.01 };
                 c.points[0].mass.0[i] = 1.;
                 c.points[0].lambda.0[i] = if k == 0 { 3. } else { 0. };
                 cold.approach.0[i] = 4.;

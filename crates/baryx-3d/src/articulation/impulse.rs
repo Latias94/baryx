@@ -52,8 +52,8 @@ impl ArticulationTree {
     fn project_wrench_into(
         links: &[Link],
         states: &[State],
-        first: (usize, Vec3),
-        second: Option<(usize, Vec3)>,
+        first: (usize, DVec3),
+        second: Option<(usize, DVec3)>,
         linear: Vec3,
         angular: Vec3,
         work: &mut [Work],
@@ -61,7 +61,7 @@ impl ArticulationTree {
         if second.is_some_and(|(i, _)| i == first.0) {
             return Err(INVALID);
         }
-        Self::project_loads(
+        Self::project_arms(
             links,
             states,
             (first.0, first.1, linear, angular),
@@ -72,22 +72,6 @@ impl ArticulationTree {
     fn pivot_arm(states: &[State], (i, p): (usize, Vec3)) -> Checked<(usize, DVec3)> {
         let pivot = states.get(i).ok_or(PhysicsError::InvalidHandle)?.world.p;
         Ok((i, DVec3::from(vector(p)?) - DVec3::from(pivot)))
-    }
-    fn project_loads(
-        links: &[Link],
-        states: &[State],
-        first: (usize, Vec3, Vec3, Vec3),
-        second: Option<(usize, Vec3, Vec3, Vec3)>,
-        work: &mut [Work],
-    ) -> Checked<()> {
-        let load = |(i, p, f, m)| Self::pivot_arm(states, (i, p)).map(|(_, arm)| (i, arm, f, m));
-        Self::project_arms(
-            links,
-            states,
-            load(first)?,
-            second.map(load).transpose()?,
-            work,
-        )
     }
     fn project_arms(
         links: &[Link],
@@ -148,8 +132,10 @@ impl ArticulationTree {
         Self::project_wrench_into(
             &self.links,
             &self.states,
-            first,
-            second,
+            Self::pivot_arm(&self.states, first)?,
+            second
+                .map(|p| Self::pivot_arm(&self.states, p))
+                .transpose()?,
             linear,
             angular,
             &mut self.work,
@@ -220,7 +206,32 @@ impl ArticulationTree {
         linear: Vec3,
         angular: Vec3,
     ) -> Checked<f32> {
-        self.project_wrench(first, second, linear, angular)?;
+        self.response_at_arms(
+            Self::pivot_arm(&self.states, first)?,
+            second
+                .map(|p| Self::pivot_arm(&self.states, p))
+                .transpose()?,
+            linear,
+            angular,
+        )
+    }
+
+    fn response_at_arms(
+        &mut self,
+        first: (usize, DVec3),
+        second: Option<(usize, DVec3)>,
+        linear: Vec3,
+        angular: Vec3,
+    ) -> Checked<f32> {
+        Self::project_wrench_into(
+            &self.links,
+            &self.states,
+            first,
+            second,
+            linear,
+            angular,
+            &mut self.work,
+        )?;
         self.solve_impulse()?;
         let k = self
             .work
@@ -229,23 +240,38 @@ impl ArticulationTree {
         finite(max_f64(k, 0.) as f32)
     }
 
-    fn response_with_scratch(
+    fn unit_direction(dir: Vec3) -> Checked<Vec3> {
+        let n = vector(dir)?;
+        if abs_f32(n.length_squared() - 1.) > 1e-5 {
+            return Err(INVALID);
+        }
+        Ok(n)
+    }
+    pub(crate) fn directional_at_arms(
+        &mut self,
+        first: (usize, DVec3),
+        second: Option<(usize, DVec3)>,
+        unit_dir: Vec3,
+    ) -> Checked<f32> {
+        let n = Self::unit_direction(unit_dir)?;
+        self.response_at_arms(first, second, n, Vec3::ZERO)
+    }
+    pub(crate) fn directional_at_arm_with_scratch(
         &self,
-        first: (usize, Vec3),
-        second: Option<(usize, Vec3)>,
-        linear: Vec3,
-        angular: Vec3,
+        first: (usize, DVec3),
+        unit_dir: Vec3,
         scratch: &mut ArticulationResponseScratch,
     ) -> Checked<f32> {
+        let linear = Self::unit_direction(unit_dir)?;
         let n = self.links.len();
         scratch.work.resize(n, Work::default());
         Self::project_wrench_into(
             &self.links,
             &self.states,
             first,
-            second,
+            None,
             linear,
-            angular,
+            Vec3::ZERO,
             &mut scratch.work,
         )?;
         let ab_cache: &[CachedAbLink] = if self.ab_cache_valid {
@@ -329,11 +355,11 @@ impl ArticulationTree {
         world_point: Vec3,
         unit_dir: Vec3,
     ) -> Checked<f32> {
-        let n = vector(unit_dir)?;
-        if abs_f32(n.length_squared() - 1.) > 1e-5 {
-            return Err(INVALID);
-        }
-        self.response((link, world_point), None, n, Vec3::ZERO)
+        self.directional_at_arms(
+            Self::pivot_arm(&self.states, (link, world_point))?,
+            None,
+            unit_dir,
+        )
     }
     /// Read-only directional inverse effective mass `nᵀ J M⁻¹ Jᵀ n` using caller-owned scratch.
     ///
@@ -346,11 +372,11 @@ impl ArticulationTree {
         unit_dir: Vec3,
         scratch: &mut ArticulationResponseScratch,
     ) -> Checked<f32> {
-        let n = vector(unit_dir)?;
-        if abs_f32(n.length_squared() - 1.) > 1e-5 {
-            return Err(INVALID);
-        }
-        self.response_with_scratch((link, world_point), None, n, Vec3::ZERO, scratch)
+        self.directional_at_arm_with_scratch(
+            Self::pivot_arm(&self.states, (link, world_point))?,
+            unit_dir,
+            scratch,
+        )
     }
     /// Applies a world point impulse and an additional pure angular impulse.
     /// Updates the base and every coupled joint rate without advancing time.
@@ -361,9 +387,8 @@ impl ArticulationTree {
         linear_impulse: Vec3,
         angular_impulse: Vec3,
     ) -> Checked<()> {
-        self.stage_impulses((link, world_point, linear_impulse, angular_impulse), None)?;
-        self.commit_impulses();
-        Ok(())
+        let (_, arm) = Self::pivot_arm(&self.states, (link, world_point))?;
+        self.apply_at_arm(link, arm, linear_impulse, angular_impulse)
     }
     pub(crate) fn apply_at_arm(
         &mut self,
@@ -372,25 +397,17 @@ impl ArticulationTree {
         linear: Vec3,
         angular: Vec3,
     ) -> Checked<()> {
-        Self::project_arms(
-            &self.links,
-            &self.states,
-            (link, arm, linear, angular),
-            None,
-            &mut self.work,
-        )?;
-        self.solve_impulse()?;
-        self.integrate(1., false)?;
+        self.stage_at_arms((link, arm, linear, angular), None)?;
         self.commit_impulses();
         Ok(())
     }
     // Leave live velocities untouched until every tree and rigid wake succeeds.
-    pub(crate) fn stage_impulses(
+    pub(crate) fn stage_at_arms(
         &mut self,
-        first: (usize, Vec3, Vec3, Vec3),
-        second: Option<(usize, Vec3, Vec3, Vec3)>,
+        first: (usize, DVec3, Vec3, Vec3),
+        second: Option<(usize, DVec3, Vec3, Vec3)>,
     ) -> Checked<()> {
-        Self::project_loads(&self.links, &self.states, first, second, &mut self.work)?;
+        Self::project_arms(&self.links, &self.states, first, second, &mut self.work)?;
         self.solve_impulse()?;
         self.integrate(1., false)
     }
@@ -407,11 +424,11 @@ impl ArticulationTree {
         p_b: Vec3,
         unit_dir: Vec3,
     ) -> Checked<f32> {
-        let n = vector(unit_dir)?;
-        if abs_f32(n.length_squared() - 1.) > 1e-5 {
-            return Err(INVALID);
-        }
-        self.response((link_a, p_a), Some((link_b, p_b)), n, Vec3::ZERO)
+        self.directional_at_arms(
+            Self::pivot_arm(&self.states, (link_a, p_a))?,
+            Some(Self::pivot_arm(&self.states, (link_b, p_b))?),
+            unit_dir,
+        )
     }
     pub(crate) fn paired_angular_response(
         &mut self,
@@ -437,10 +454,24 @@ impl ArticulationTree {
         linear_a: Vec3,
         angular_a: Vec3,
     ) -> Checked<()> {
+        self.apply_paired_at_arms(
+            Self::pivot_arm(&self.states, (link_a, p_a))?,
+            Self::pivot_arm(&self.states, (link_b, p_b))?,
+            linear_a,
+            angular_a,
+        )
+    }
+    pub(crate) fn apply_paired_at_arms(
+        &mut self,
+        (link_a, p_a): (usize, DVec3),
+        (link_b, p_b): (usize, DVec3),
+        linear_a: Vec3,
+        angular_a: Vec3,
+    ) -> Checked<()> {
         if link_a == link_b {
             return Err(INVALID);
         }
-        self.stage_impulses(
+        self.stage_at_arms(
             (link_a, p_a, linear_a, angular_a),
             Some((link_b, p_b, -linear_a, -angular_a)),
         )?;
@@ -585,14 +616,24 @@ impl ArticulationTree {
         a: (usize, Vec3),
         b: Option<(usize, Vec3)>,
     ) -> Checked<[Six; 6]> {
+        self.spatial_at_arms(
+            Self::pivot_arm(&self.states, a)?,
+            b.map(|p| Self::pivot_arm(&self.states, p)).transpose()?,
+        )
+    }
+    pub(crate) fn spatial_at_arms(
+        &mut self,
+        a: (usize, DVec3),
+        b: Option<(usize, DVec3)>,
+    ) -> Checked<[Six; 6]> {
         self.ensure_ab_cache()?;
         Self::spatial_response_at(
             &self.links,
             &self.states,
             &self.ab_cache,
             &mut self.work,
-            Self::pivot_arm(&self.states, a)?,
-            b.map(|p| Self::pivot_arm(&self.states, p)).transpose()?,
+            a,
+            b,
         )
     }
     pub(crate) fn spatial_response_with_scratch(

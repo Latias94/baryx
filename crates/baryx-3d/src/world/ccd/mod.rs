@@ -110,16 +110,18 @@ fn sphere_at_pivot(shape: &Shape3d, arm: Vec3) -> bool {
     arm == Vec3::ZERO && matches!(shape.baked(), Shape3d::Sphere(s) if s.center == Vec3::ZERO)
 }
 
+// The rounded fixture origin is only an anchor. Both fixtures can have
+// nonzero residuals even when their world positions coincide.
+fn sweep_frame<P: WorldPos3>(body: &BodySim3d<P>, shape: &ShapeDesc3d) -> (DVec3, Transform3) {
+    let origin = instance(body, shape);
+    (origin, relative_instance(body, shape, origin))
+}
+
 // Each solver increment takes the short rotation arc. The rotated shape at
 // both endpoints bounds the chord of every point. For a point at radius r,
 // the sagitta is at most r * sin(half_angle)^2 for angles up to pi.
-fn swept_shape(
-    shape: &Shape3d,
-    start: Quat,
-    arm: Vec3,
-    base: Aabb3,
-    path: &[(Vec3, Quat)],
-) -> SweptShape {
+fn swept_shape(shape: &Shape3d, start: Transform3, arm: Vec3, path: &[(Vec3, Quat)]) -> SweptShape {
+    let base = shape.compute_aabb(start);
     let mut out = SweptShape {
         bounds: base,
         travel: 0.,
@@ -131,14 +133,19 @@ fn swept_shape(
     for &(next, rotation) in path {
         let mut pad = 0.;
         if !sphere_at_pivot && rotation != q {
-            let r = *radius
-                .get_or_insert_with(|| (base.min + arm).abs().max((base.max + arm).abs()).length());
+            let r = *radius.get_or_insert_with(|| {
+                let pivot = start.p - arm;
+                (base.min - pivot)
+                    .abs()
+                    .max((base.max - pivot).abs())
+                    .length()
+            });
             let arc = rotation * q.conjugate();
             let sin2 = Vec3::new(arc.x, arc.y, arc.z).length_squared();
             let offset = rotation.rotate(arm) - arm;
             local = shape.compute_aabb(Transform3 {
-                p: offset,
-                q: rotation * start,
+                p: start.p + offset,
+                q: rotation * start.q,
             });
             pad = r * (sin2 + 8. * f32::EPSILON);
             out.travel += r * turn(q, rotation).length();
@@ -233,7 +240,7 @@ impl MovingShapes {
     fn prepare<P: WorldPos3>(
         &mut self,
         s: &State<P>,
-        solver: &Scratch<P>,
+        solver: &Scratch,
 
         committed: Option<&Bvh4Tree3d>,
     ) -> Res {
@@ -255,11 +262,9 @@ impl MovingShapes {
                 if d.is_sensor || d.shape.is_empty() {
                     continue;
                 }
-                let origin = instance(b, d);
-                let q = b.rotation * d.local_transform.q;
+                let (origin, start) = sweep_frame(b, d);
                 let arm = b.rotation.rotate(d.local_transform.p - b.center);
-                let base = d.shape.compute_aabb(Transform3 { p: Vec3::ZERO, q });
-                let swept = swept_shape(&d.shape, q, arm, base, path);
+                let swept = swept_shape(&d.shape, start, arm, path);
                 let bounds = Aabb3::from_f64_offset(swept.bounds, origin);
                 if !bounds.min.is_finite() || !bounds.max.is_finite() {
                     continue;

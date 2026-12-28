@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Point {
+    pub(super) separation: f32,
     pub(super) local: [Vec3; 2],
     pub(super) ra: Vec3,
     pub(super) rb: Vec3,
@@ -31,7 +32,6 @@ pub(super) struct Contact {
     pub(super) rad_b: f32,
     pub(super) points: [Point; 4],
     pub(super) count: usize,
-    pub(super) base: f32,
     pub(super) soft: Softness,
     pub(super) center: Point,
     pub(super) tangent: Vec3,
@@ -186,7 +186,6 @@ impl Contact {
         &mut self,
         a: &Rigid,
         b: &Rigid,
-        base: Vec3,
         soft: Softness,
         static_a: bool,
         iso_a: f32,
@@ -194,7 +193,6 @@ impl Contact {
         mode: SimdMode,
     ) {
         let n = self.normal;
-        self.base = n.dot(base);
         self.soft = soft;
         let rot_a = a.rotation != Quat::IDENTITY;
         let rot_b = b.rotation != Quat::IDENTITY;
@@ -221,7 +219,7 @@ impl Contact {
             } else {
                 p.local[1]
             };
-            let gap = self.base + n.dot(p.rb - p.ra);
+            let gap = p.separation;
             // Continuous positive tail avoids a discontinuity when the last point lifts off.
             let weight = if gap > 0.0 {
                 1.0 / (1.0 + gap * 1000.0)

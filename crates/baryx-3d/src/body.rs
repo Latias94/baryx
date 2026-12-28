@@ -399,13 +399,12 @@ impl<P: WorldPos3> BodySim3d<P> {
             .canonical_hemisphere();
         let p = self
             .position
-            .add_f32(state.delta_pos + self.rotation.rotate(self.center) - q.rotate(self.center));
+            .add_f32(state.delta_pos - (q.rotate(self.center) - self.rotation.rotate(self.center)));
         (p, q)
     }
 
-    pub(crate) fn prepared(&self, bits: u8, encoded_state: u32) -> PreparedBody<P> {
+    pub(crate) fn prepared(&self, bits: u8, encoded_state: u32) -> PreparedBody {
         PreparedBody {
-            com: self.com(),
             rigid: self.rigid(bits),
             encoded_state,
         }
@@ -457,8 +456,7 @@ pub(crate) fn isotropic(i: SymMat3) -> bool {
 }
 /// Tick-start geometry and current world inertia. Mutable velocities stay in the dense state array.
 #[derive(Clone, Copy)]
-pub(crate) struct PreparedBody<P> {
-    pub com: P,
+pub(crate) struct PreparedBody {
     pub rigid: Rigid,
     pub encoded_state: u32,
 }

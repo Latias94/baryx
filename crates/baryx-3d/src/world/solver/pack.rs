@@ -88,7 +88,7 @@ impl<const W: usize> Pack<W> {
     }
 }
 
-impl<P> Scratch<P> {
+impl Scratch {
     pub(in crate::world) fn reserve_groups(
         &mut self,
         bodies: usize,
@@ -150,7 +150,7 @@ impl<const W: usize> Pack<W> {
         broad: &Broad,
         budget: &[Budget],
         scheduler: &dyn TaskScheduler,
-        prep: &Preparation<P>,
+        prep: &Preparation,
         combiners: hooks::MaterialCombiners,
     ) -> Res {
         let rebuild = !self.planned;

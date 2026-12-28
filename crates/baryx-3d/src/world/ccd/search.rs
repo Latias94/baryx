@@ -195,12 +195,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
             if da.is_sensor || da.shape.is_concave() || da.shape.is_empty() {
                 continue;
             }
-            let origin = instance(b, da);
-            let ta = Transform3 {
-                p: Vec3::ZERO,
-                q: b.rotation * da.local_transform.q,
-            };
-            let bounds = da.shape.compute_aabb(ta);
+            let (origin, ta) = sweep_frame(b, da);
             let thresh = sweep_threshold(&da.shape, self.s.config);
             let arm = b.rotation.rotate(da.local_transform.p - b.center);
             let end = [
@@ -209,9 +204,8 @@ impl<P: WorldPos3> SweepScene<'_, P> {
             ];
             let swept = swept_shape(
                 &da.shape,
-                ta.q,
+                ta,
                 arm,
-                bounds,
                 if push.is_some() {
                     &end
                 } else if path.is_empty() {
@@ -405,7 +399,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     let angular = sweep_spin(&da.shape, arm, rotation);
                     let arm0 = q.rotate(arm);
                     let start = Transform3 {
-                        p: p + arm0 - arm,
+                        p: ta.p + p + (arm0 - arm),
                         q: q * ta.q,
                     };
                     let relative = end - p - (te - tp);
@@ -424,7 +418,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                         }) {
                             return;
                         }
-                        let r = arm + hit.witness_query - p - relative * hit.fraction;
+                        let r = arm0 + (hit.witness_query - start.p - relative * hit.fraction);
                         let target_lever = hit.witness_target - other.p + target_arm0;
                         let toi = t0 + (t1 - t0) * hit.fraction;
                         let at = |u| {
@@ -878,7 +872,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                             let r = prev.1.rotate(arm);
                             let spin = turn(prev.1, q);
                             let start = Transform3 {
-                                p: prev.0 + (r - arm),
+                                p: ta.p + prev.0 + (r - arm),
                                 q: prev.1 * ta.q,
                             };
                             let target_step = target_end.0.sub_to_f32(pivot.0);
@@ -886,7 +880,8 @@ impl<P: WorldPos3> SweepScene<'_, P> {
 
                             let target_arm = pivot.1.rotate(desc.local_transform.p);
                             let other = Transform3 {
-                                p: pivot.0.offset(target_arm).sub_to_f32(origin),
+                                p: compensated_offset_3d(pivot.0, target_arm, origin)
+                                    .sub_to_f32(DVec3::ZERO),
                                 q: pivot.1 * desc.local_transform.q,
                             };
                             let mut result = None;
@@ -968,7 +963,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                             prev.0 + (p - prev.0) * h.fraction,
                                             rotate_by(prev.1, spin, h.fraction),
                                         );
-                                        let lever = arm + world_contact - motion.0;
+                                        let lever = arm + (world_contact - ta.p - motion.0);
                                         let impact = target_path.at(time)?;
                                         let (velocity, _) = edit.surface_at(
                                             b.position.to_dvec3(),
@@ -990,9 +985,12 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                             carry: Vec3::ZERO,
                                             target_motion: (impact.0.sub_to_f32(origin), impact.1),
                                             target_carry: Vec3::ZERO,
-                                            target_lever: origin
-                                                .offset(world_contact)
-                                                .sub_to_f32(impact.0),
+                                            target_lever: compensated_offset_3d(
+                                                origin,
+                                                world_contact,
+                                                impact.0,
+                                            )
+                                            .sub_to_f32(DVec3::ZERO),
                                             bounce: edit.restitution,
                                             friction: edit.friction,
                                             scale: if rigid_first {

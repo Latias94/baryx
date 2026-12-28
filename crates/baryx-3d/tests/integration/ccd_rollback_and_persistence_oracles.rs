@@ -980,3 +980,102 @@ fn c6_p1_1_and_6_signed_surfaces() {
         }
     }
 }
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn solid_and_sensor_sweeps_preserve_shared_sub_ulp_fixture_translation() {
+    let run = |x, sensor| {
+        let mut w = World3dF64::try_with_config(O, config()).unwrap();
+        let target = w
+            .create_body(BodyDesc3d::static_at(DVec3::new(x, 0., 0.)))
+            .unwrap();
+        let mut d = sphere(0.2);
+        d.local_transform.p = X;
+        d.is_sensor = sensor;
+        w.attach_shape(target, d.clone()).unwrap();
+        let mut desc = BodyDesc3d::dynamic_at(DVec3::new(x, -2., 0.));
+        desc.is_bullet = true;
+        desc.linear_velocity = Y * 64.;
+        let bullet = w.create_body(desc).unwrap();
+        d.is_sensor = false;
+        w.attach_shape(bullet, d).unwrap();
+        w.step(1. / 16.).unwrap();
+        let y = w.body_transform(bullet).unwrap().p.y;
+        let v = w.body_velocity(bullet).unwrap();
+        let events = w
+            .events()
+            .sensors
+            .iter()
+            .map(|e| e.entered)
+            .collect::<Vec<_>>();
+        if sensor {
+            assert_eq!(events, [true, false]);
+            assert_eq!(y, 2.);
+        } else {
+            assert!(y < 0. && v.0.y < 64.);
+        }
+        (y.to_bits(), v, events)
+    };
+    for sensor in [false, true] {
+        assert_eq!(run(0., sensor), run((1_u64 << 54) as f64, sensor));
+    }
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn cancelling_fixture_contact_preserves_gap_and_translation_in_both_orders() {
+    for kind in [BodyType::Static, BodyType::Kinematic, BodyType::Dynamic] {
+        for reverse in [false, true] {
+            let run = |offset: f32| {
+                let mut w = World3dF64::try_with_config(O, SolverConfig::default()).unwrap();
+                let mut add = |support| {
+                    let x = if support {
+                        3. - f64::from(offset)
+                    } else {
+                        3.75
+                    };
+                    let p = DVec3::new(x, 0., 0.);
+                    let b = match if support { kind } else { BodyType::Dynamic } {
+                        BodyType::Dynamic => BodyDesc3d::dynamic_at(p),
+                        BodyType::Kinematic => BodyDesc3d::kinematic_at(p),
+                        BodyType::Static => BodyDesc3d::static_at(p),
+                    };
+                    let id = w.create_body(b).unwrap();
+                    let mut shape = cuboid(Vec3::splat(0.5));
+                    if support {
+                        shape.local_transform.p = X * offset;
+                    }
+                    w.attach_shape(id, shape).unwrap();
+                    id
+                };
+                let (first, second) = (add(!reverse), add(reverse));
+                let (support, probe) = if reverse {
+                    (second, first)
+                } else {
+                    (first, second)
+                };
+                w.step(DT).unwrap();
+                let probe_pose = w.body_transform(probe).unwrap();
+                let support_x = w.body_transform(support).unwrap().p.x + f64::from(offset);
+                assert!(probe_pose.p.x > 3.75);
+                if kind == BodyType::Dynamic {
+                    assert!(support_x < 3.);
+                }
+                (
+                    probe_pose,
+                    w.body_velocity(probe).unwrap(),
+                    w.body_velocity(support).unwrap(),
+                    support_x,
+                )
+            };
+            let a = run(0.);
+            let b = run(100_000_000.);
+            assert_eq!(
+                (a.0, a.1, a.2),
+                (b.0, b.1, b.2),
+                "{kind:?} reverse={reverse}"
+            );
+            assert!((a.3 - b.3).abs() <= 1.5e-8);
+        }
+    }
+}

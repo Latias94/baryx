@@ -101,11 +101,10 @@ impl<P: WorldPos3> World3dCore<P> {
                 let end = [(v.delta_pos, v.delta_rot)];
                 let path = self.solver.path(i);
                 let path = if path.is_empty() { &end[..] } else { path };
-                let q = b.rotation * d.local_transform.q;
+                let (origin, start) = sweep_frame(b, d);
                 let arm = b.rotation.rotate(d.local_transform.p - b.center);
-                let area = d.shape.compute_aabb(Transform3 { p: Vec3::ZERO, q });
-                let swept = swept_shape(&d.shape, q, arm, area, path);
-                let bounds = Aabb3::from_f64_offset(swept.bounds, instance(b, d));
+                let swept = swept_shape(&d.shape, start, arm, path);
+                let bounds = Aabb3::from_f64_offset(swept.bounds, origin);
                 if bounds.min.is_finite() && bounds.max.is_finite() {
                     moving.push(Bvh4Leaf3d {
                         bounds,
@@ -143,16 +142,10 @@ impl<P: WorldPos3> World3dCore<P> {
                     continue;
                 }
                 let arm = b.rotation.rotate(da.local_transform.p - b.center);
-                let origin = instance(b, da);
-                let base = b.rotation * da.local_transform.q;
-                let initial = Transform3 {
-                    p: Vec3::ZERO,
-                    q: base,
-                };
-                let bounds = da.shape.compute_aabb(initial);
+                let (origin, initial) = sweep_frame(b, da);
                 let end = [(v.delta_pos, v.delta_rot)];
                 let path = if path.is_empty() { &end[..] } else { path };
-                let swept = swept_shape(&da.shape, base, arm, bounds, path);
+                let swept = swept_shape(&da.shape, initial, arm, path);
                 let scan_static = da.is_sensor
                     || slot.flags() & body_flags::IS_BULLET != 0
                     || swept.travel >= sweep_threshold(&da.shape, self.s.config);
@@ -293,8 +286,8 @@ impl<P: WorldPos3> World3dCore<P> {
                         let dt = next - t;
                         let r = prev.1.rotate(arm);
                         let start = Transform3 {
-                            p: prev.0 + (r - arm),
-                            q: prev.1 * base,
+                            p: initial.p + prev.0 + (r - arm),
+                            q: prev.1 * initial.q,
                         };
                         let rot = other_prev.1;
                         let rt = rot.rotate(other_arm);
@@ -1060,7 +1053,8 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             let body = self.s.sets.awake_set.sims[i];
             let rotation = v.delta_rot * body.rotation;
-            let origin = body.com().to_dvec3().offset(start);
+            // Recast the projection from the same compensated fixture frame
+            // used by the primary sweep, including its integrated rotation.
             let mut cursor = body.head;
             let mut fraction = 1.;
             while let Some(id) = cursor {
@@ -1070,10 +1064,10 @@ impl<P: WorldPos3> World3dCore<P> {
                 if d.is_sensor || d.shape.is_concave() || d.shape.is_empty() {
                     continue;
                 }
-                let ta = Transform3 {
-                    p: rotation.rotate(d.local_transform.p - body.center),
-                    q: rotation * d.local_transform.q,
-                };
+                let (origin, mut ta) = sweep_frame(&body, d);
+                let local = d.local_transform.p - body.center;
+                ta.p += start + (rotation.rotate(local) - body.rotation.rotate(local));
+                ta.q = rotation * d.local_transform.q;
                 let bb = d.shape.compute_aabb(ta);
                 let area = Aabb3::from_f64_offset(
                     bb.union(Aabb3::new(bb.min + delta, bb.max + delta)),
