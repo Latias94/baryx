@@ -266,6 +266,7 @@ fn se3_convex_hull_euler_and_outward_winding_law() {
             .unwrap_or_else(|e| panic!("SE(3) trial {trial} failed try_from_points: {e:?}"));
         let verts = hull.vertices();
         let faces = hull.faces();
+        let mut directed = BTreeSet::new();
         let mut edges = BTreeSet::new();
         let mut used_verts = BTreeSet::new();
         let centroid =
@@ -282,13 +283,30 @@ fn se3_convex_hull_euler_and_outward_winding_law() {
                 n.dot(p0 - centroid) > 0.0,
                 "SE(3) trial {trial}: inverted face normal!"
             );
+            let unit_n = n.normalize_or_zero();
+            for &v in verts {
+                assert!(
+                    unit_n.dot(v - p0) <= 1e-4,
+                    "SE(3) trial {trial}: non-convex hull vertex outside face {face_idx}"
+                );
+            }
             for k in 0..loop_idx.len() {
                 let a = loop_idx[k];
                 let b = loop_idx[(k + 1) % loop_idx.len()];
+                assert!(
+                    directed.insert((a, b)),
+                    "SE(3) trial {trial}: duplicate directed edge ({a}, {b})"
+                );
                 used_verts.insert(a);
                 let edge = if a < b { (a, b) } else { (b, a) };
                 edges.insert(edge);
             }
+        }
+        for &(a, b) in &directed {
+            assert!(
+                directed.contains(&(b, a)),
+                "SE(3) trial {trial}: missing manifold twin for edge ({a}, {b})"
+            );
         }
         let v = used_verts.len() as isize;
         let e = edges.len() as isize;
@@ -298,6 +316,30 @@ fn se3_convex_hull_euler_and_outward_winding_law() {
             2,
             "SE(3) trial {trial}: Euler characteristic V({v}) - E({e}) + F({f}) != 2"
         );
+    }
+
+    // Far-from-origin translated noisy cube must remain strictly convex.
+    let shift = Vec3::new(131_072.0, 0.0, 0.0);
+    let far_pts = [
+        shift,
+        shift + Vec3::X,
+        shift + Vec3::Y,
+        shift + Vec3::Z,
+        shift + Vec3::new(0.5, -2e-6, -5e-7),
+    ];
+    let far_hull = ConvexHull3d::try_from_points(&far_pts, 0.0).unwrap();
+    for face_idx in 0..far_hull.faces().len() {
+        let loop_idx: Vec<u16> = far_hull.face_vertex_indices(face_idx).collect();
+        let p0 = far_hull.vertices()[loop_idx[0] as usize];
+        let p1 = far_hull.vertices()[loop_idx[1] as usize];
+        let p2 = far_hull.vertices()[loop_idx[2] as usize];
+        let n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+        for &v in far_hull.vertices() {
+            assert!(
+                n.dot(v - p0) <= 1e-4,
+                "far-translated hull must remain strictly convex"
+            );
+        }
     }
 }
 
@@ -471,7 +513,7 @@ fn bvh4_zero_false_negative_against_exact_f64_oracle() {
         }
     }
 
-    // 2D ray endpoint hit check as well.
+    // 2D ray endpoint hit check, negative-direction hit, out-of-range miss (< 1/3), and max_dist_sq == 0 tie.
     let tree2_ray = Bvh4Tree2d::try_build_sah(vec![Bvh4Leaf2d {
         bounds: Aabb2::new(Vec2::new(5.25_f32, -1.0), Vec2::new(6.25_f32, 1.0)),
         leaf_id: 9,
@@ -490,4 +532,437 @@ fn bvh4_zero_false_negative_against_exact_f64_oracle() {
         |_, entry, _| Some(entry),
     );
     assert_eq!(hit2.map(|h| h.leaf_id), Some(9));
+
+    let neg_hit2 = tree2_ray.cast_ray(
+        Ray2d {
+            origin: Vec2::new(11.5, 0.0),
+            dir: Vec2::new(-7.0, 0.0),
+            max_t: 0.75,
+        },
+        CollisionFilter::ALL,
+        SimdMode::Auto,
+        |_, entry, _| Some(entry),
+    );
+    assert_eq!(neg_hit2.map(|h| h.leaf_id), Some(9));
+
+    let third_tree3 = Bvh4Tree3d::try_build_sah(vec![Bvh4Leaf3d {
+        bounds: Aabb3::new(Vec3::new(1.0, -1.0, -1.0), Vec3::new(2.0, 1.0, 1.0)),
+        leaf_id: 11,
+        tie_key: 11,
+        filter: CollisionFilter::ALL,
+    }])
+    .unwrap();
+    let just_below_third = f32::from_bits(0x3eaa_aaaa);
+    assert!(
+        third_tree3
+            .cast_ray(
+                Ray3d {
+                    origin: Vec3::ZERO,
+                    dir: Vec3::new(3.0, 0.0, 0.0),
+                    max_t: just_below_third,
+                },
+                CollisionFilter::ALL,
+                SimdMode::Auto,
+                |_, entry, _| Some(entry),
+            )
+            .is_none(),
+        "out-of-range ray just below 1/3 must not false-hit"
+    );
+
+    let mut zero_dist_seen = BTreeSet::new();
+    third_tree3.visit_closest_point(
+        Vec3::new(1.0, 0.0, 0.0),
+        0.0,
+        CollisionFilter::ALL,
+        |leaf, _, _| {
+            zero_dist_seen.insert(leaf.leaf_id);
+            VisitControl::Continue
+        },
+    );
+    assert!(
+        zero_dist_seen.contains(&11),
+        "exact boundary max_dist_sq == 0.0 must visit touching leaf"
+    );
+}
+
+#[cfg(feature = "articulation")]
+#[test]
+fn articulated_eccentric_passivity_and_ccd_momentum_law() {
+    use baryx::d3::{
+        ArticulationJoint, ArticulationTree, Base, JointState, LinkBody, Quat, SpatialVec6,
+        SymMat3, Transform3,
+    };
+
+    // 1. Spinning floating-base articulation sphere hit head-on by rigid bullet in CCD:
+    //    total world linear momentum must be conserved with zero phantom transverse impulse.
+    let cfg = SolverConfig {
+        substeps: 1,
+        enable_sleeping: false,
+        ..Default::default()
+    };
+    let mut w = World3d::try_with_config(Vec3::ZERO, cfg).unwrap();
+    let mut tree = ArticulationTree::new(
+        Base::Floating(LinkBody::from_diagonal(1.0, Vec3::ZERO, Vec3::ONE)),
+        Transform3::IDENTITY,
+    )
+    .unwrap();
+    tree.set_base_state(
+        Transform3::IDENTITY,
+        SpatialVec6 {
+            linear: Vec3::ZERO,
+            angular: Vec3::Z * 4.0,
+        },
+    )
+    .unwrap();
+    let art = w.create_articulation(tree).unwrap();
+    let link = w.articulation_link(art, 0).unwrap();
+    let mut link_shape = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+    link_shape.friction = 0.0;
+    link_shape.restitution = 0.0;
+    w.attach_articulation_shape(link, link_shape.clone())
+        .unwrap();
+
+    let mut bullet_desc = BodyDesc3d::dynamic_at(Vec3::new(-2.0, 0.0, 0.0));
+    bullet_desc.linear_velocity = Vec3::new(32.0, 0.0, 0.0);
+    bullet_desc.is_bullet = true;
+    let bullet = w.create_body(bullet_desc).unwrap();
+    w.attach_shape(bullet, link_shape).unwrap();
+    w.set_body_mass_properties(bullet, 1.0, Vec3::ZERO, SymMat3::from_diagonal(Vec3::ONE))
+        .unwrap();
+    let p_before = Vec3::new(32.0, 0.0, 0.0);
+
+    w.step(1.0 / 16.0).unwrap();
+    let (vb, _) = w.body_velocity(bullet).unwrap();
+    let vl = w.articulation_link_velocity(link).unwrap().linear;
+    let p_after = vb + vl;
+    assert!(
+        (p_after - p_before).length() <= 1e-3,
+        "rotating floating link CCD violated linear momentum: before={p_before:?}, after={p_after:?}"
+    );
+
+    // 2. Eccentric Z-hinge 2-link articulated tree + zero-restitution softbody particles:
+    //    total kinetic energy must never increase above initial kinetic energy.
+    #[cfg(feature = "softbody")]
+    {
+        use baryx::d3::BodyPose3d;
+        use baryx::softbody::{SoftBodyAsset3d, SoftBodyConfig3d, SoftBodyController3d};
+
+        let mut sw = World3d::try_with_config(Vec3::ZERO, cfg).unwrap();
+        let mut htree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+        let a_idx = htree
+            .add_link(
+                0,
+                Transform3::IDENTITY,
+                LinkBody::from_diagonal(0.125, Vec3::ZERO, Vec3::new(0.25, 0.25, 0.25)),
+                ArticulationJoint::Revolute {
+                    axis: Vec3::Z,
+                    limits: None,
+                    drive: None,
+                },
+                JointState::default(),
+            )
+            .unwrap();
+        let b_idx = htree
+            .add_link(
+                a_idx,
+                Transform3 {
+                    p: Vec3::new(2.0, 0.0, 0.0),
+                    q: Quat::IDENTITY,
+                },
+                LinkBody::from_diagonal(0.125, Vec3::ZERO, Vec3::new(0.25, 0.25, 0.25)),
+                ArticulationJoint::Fixed,
+                JointState::default(),
+            )
+            .unwrap();
+        let art_id = sw.create_articulation(htree).unwrap();
+        let la = sw.articulation_link(art_id, a_idx).unwrap();
+        let lb = sw.articulation_link(art_id, b_idx).unwrap();
+        let mut plate_a = ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(0.25, 0.1, 0.2)).unwrap(),
+        ));
+        plate_a.local_transform = Transform3 {
+            p: Vec3::new(1.0, -0.1, 0.5),
+            q: Quat::IDENTITY,
+        };
+        plate_a.friction = 0.0;
+        plate_a.restitution = 0.0;
+        sw.attach_articulation_shape(la, plate_a).unwrap();
+        let mut plate_b = ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(0.25, 0.1, 0.2)).unwrap(),
+        ));
+        plate_b.local_transform = Transform3 {
+            p: Vec3::new(-1.0, -0.1, -0.5),
+            q: Quat::IDENTITY,
+        };
+        plate_b.friction = 0.0;
+        plate_b.restitution = 0.0;
+        sw.attach_articulation_shape(lb, plate_b).unwrap();
+
+        let asset = SoftBodyAsset3d::try_new(
+            vec![Vec3::new(1.0, 0.05, 0.5), Vec3::new(1.0, 0.05, -0.5)],
+            vec![0.1, 0.1], // mass = 10 each
+            vec![0.05, 0.05],
+            vec![],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let mut soft = SoftBodyController3d::new(
+            asset,
+            BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+            SoftBodyConfig3d {
+                substeps: 1,
+                damping: 0.0,
+                friction: 0.0,
+                restitution: 0.0,
+                collision_margin: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        soft.apply_particle_impulse(0, -Vec3::Y * 10.0).unwrap();
+        soft.apply_particle_impulse(1, -Vec3::Y * 10.0).unwrap();
+        let ke_init = 10.0_f32;
+        soft.step(&mut sw, DT).unwrap();
+        let ke_particles: f32 = soft
+            .particle_velocities()
+            .iter()
+            .map(|v| 5.0 * v.length_squared())
+            .sum();
+        let va = sw.articulation_link_velocity(la).unwrap();
+        let ke_tree = 0.5 * 1.0 * va.angular.z * va.angular.z;
+        assert!(
+            ke_particles + ke_tree <= ke_init + 1e-3,
+            "eccentric hinge coupling injected kinetic energy: {} > {ke_init}",
+            ke_particles + ke_tree
+        );
+    }
+}
+
+#[test]
+fn translation_invariance_and_cancelling_offset_law() {
+    use baryx::foundation::math::{Quat, Transform3};
+    use baryx::geom3d::ConvexHull3d;
+    use baryx::geom3d::manifold::convex_interface_3d;
+
+    // 1. Far-from-origin translation must not synthesize false fracture interface bonds.
+    let box_corners = [
+        Vec3::new(-0.5, -0.5, -0.5),
+        Vec3::new(0.5, -0.5, -0.5),
+        Vec3::new(-0.5, 0.5, -0.5),
+        Vec3::new(0.5, 0.5, -0.5),
+        Vec3::new(-0.5, -0.5, 0.5),
+        Vec3::new(0.5, -0.5, 0.5),
+        Vec3::new(-0.5, 0.5, 0.5),
+        Vec3::new(0.5, 0.5, 0.5),
+    ];
+    let box_hull = ConvexHull3d::try_from_points(&box_corners, 0.0).unwrap();
+    let near = convex_interface_3d(
+        &box_hull,
+        Transform3 {
+            p: Vec3::ZERO,
+            q: Quat::IDENTITY,
+        },
+        &box_hull,
+        Transform3 {
+            p: Vec3::new(1.0078125, 0.0, 0.0),
+            q: Quat::IDENTITY,
+        },
+        0.0,
+    );
+    let far = convex_interface_3d(
+        &box_hull,
+        Transform3 {
+            p: Vec3::new(65_536.0, 0.0, 0.0),
+            q: Quat::IDENTITY,
+        },
+        &box_hull,
+        Transform3 {
+            p: Vec3::new(65_536.0 + 1.0078125, 0.0, 0.0),
+            q: Quat::IDENTITY,
+        },
+        0.0,
+    );
+    assert!(near.is_none() && far.is_none());
+
+    // 2. World2dF64 cancelling large body + fixture offset must match origin across
+    //    point projection, raycast, CCD, and static edit wake.
+    #[cfg(feature = "f64-world")]
+    {
+        use baryx::d2::{BodyDesc2d, DVec2, QueryFilter2d, World2dF64};
+        use baryx::foundation::math::{Rot2, Transform2};
+
+        let mut w = World2dF64::new();
+        let mut sleeper = BodyDesc2d::dynamic_at(Vec2::ZERO);
+        sleeper.start_asleep = true;
+        let sleeper_id = w.create_body_f64(DVec2::new(3.25, 0.0), sleeper).unwrap();
+        let c05 = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap()));
+        w.attach_shape(sleeper_id, c05.clone()).unwrap();
+        assert_eq!(w.is_body_awake(sleeper_id), Some(false));
+
+        let wall_body = w
+            .create_body_f64(
+                DVec2::new(-99_999_997.0, 0.0),
+                BodyDesc2d::static_at(Vec2::ZERO),
+            )
+            .unwrap();
+        let mut wall_shape = c05;
+        wall_shape.local_transform = Transform2 {
+            p: Vec2::new(100_000_000.0, 0.0),
+            q: Rot2::IDENTITY,
+        };
+        let wall_shape_id = w.attach_shape(wall_body, wall_shape).unwrap();
+        let proj = w
+            .project_point_within(DVec2::new(3.5, 0.0), 0.1, QueryFilter2d::ALL)
+            .unwrap()
+            .expect("project_point_within must find cancelling-offset circle boundary");
+        assert!(proj.distance <= 1e-4, "proj distance={}", proj.distance);
+        let ray = w
+            .cast_ray_f64(DVec2::new(1.0, 0.0), Vec2::X, 5.0, QueryFilter2d::ALL)
+            .expect("raycast must hit cancelling-offset circle");
+        assert!(ray.body_id == wall_body || ray.body_id == sleeper_id);
+
+        w.step_default(DT).unwrap();
+        assert_eq!(
+            w.is_body_awake(sleeper_id),
+            Some(true),
+            "cancelling-offset static attach must wake overlapping sleeper on step"
+        );
+        // Re-park sleeper overlapping the cancelling-offset static shape, then detach it to
+        // verify immediate `wake_shape_footprint` cancellation too.
+        w.set_body_transform_f64(
+            sleeper_id,
+            baryx::d2::WorldTransform2F64 {
+                p: DVec2::new(3.25, 0.0),
+                q: Rot2::IDENTITY,
+            },
+        )
+        .unwrap();
+        w.set_body_sleeping(sleeper_id, true).unwrap();
+        w.detach_shape(wall_shape_id).unwrap();
+        assert_eq!(
+            w.is_body_awake(sleeper_id),
+            Some(true),
+            "detaching cancelling-offset static shape must immediately wake overlapping sleeper"
+        );
+
+        // Re-attach the cancelling-offset circle and shoot a CCD bullet at it.
+        let mut wall_shape = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap()));
+        wall_shape.local_transform = Transform2 {
+            p: Vec2::new(100_000_000.0, 0.0),
+            q: Rot2::IDENTITY,
+        };
+        w.attach_shape(wall_body, wall_shape).unwrap();
+        w.destroy_body(sleeper_id).unwrap();
+        let mut bullet = BodyDesc2d::dynamic_at(Vec2::ZERO);
+        bullet.linear_velocity = Vec2::new(300.0, 0.0);
+        bullet.is_bullet = true;
+        let bullet_id = w.create_body_f64(DVec2::new(1.0, 0.0), bullet).unwrap();
+        w.attach_shape(
+            bullet_id,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.1).unwrap())),
+        )
+        .unwrap();
+        w.step_default(DT).unwrap();
+        let bx = w.body_transform(bullet_id).unwrap().p.x;
+        assert!(
+            bx < 3.0,
+            "CCD bullet tunneled through cancelling-offset circle at x=3 (bx={bx})"
+        );
+    }
+}
+
+#[cfg(feature = "articulation")]
+#[test]
+fn quarantined_entity_cross_subsystem_isolation_law() {
+    use baryx::d3::{
+        ArticulationTree, Base, ExplosionDesc3d, LinkBody, PhysicsAreaDesc3d, PhysicsAreaShape3d,
+        PhysicsAreaSystem3d, Quat, SpatialVec6, Transform3,
+    };
+
+    let mut w = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+    let ball = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+    let active = w
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(-2.0, 0.0, 0.0)))
+        .unwrap();
+    w.attach_shape(active, ball.clone()).unwrap();
+
+    // Force an articulation into quarantined state via extreme overflowing velocity.
+    let mut tree = ArticulationTree::new(
+        Base::Floating(LinkBody::from_diagonal(1.0, Vec3::ZERO, Vec3::ONE)),
+        Transform3 {
+            p: Vec3::new(2.0, 0.0, 0.0),
+            q: Quat::IDENTITY,
+        },
+    )
+    .unwrap();
+    tree.set_base_state(
+        Transform3 {
+            p: Vec3::new(2.0, 0.0, 0.0),
+            q: Quat::IDENTITY,
+        },
+        SpatialVec6 {
+            linear: Vec3::new(1.0e37, 0.0, 0.0),
+            angular: Vec3::ZERO,
+        },
+    )
+    .unwrap();
+    let art = w.create_articulation(tree.clone()).unwrap();
+    let link = w.articulation_link(art, 0).unwrap();
+    w.attach_articulation_shape(link, ball).unwrap();
+    w.step(DT).unwrap();
+    assert!(
+        w.apply_articulation_link_impulse(link, Vec3::ZERO, Vec3::X, Vec3::ZERO)
+            .is_err(),
+        "extreme articulation should be quarantined"
+    );
+
+    // 1. save_articulation_state -> restore_articulation_state must preserve quarantine.
+    w.save_articulation_state(art, &mut tree).unwrap();
+    w.restore_articulation_state(art, &tree, false, 0.0)
+        .unwrap();
+    assert!(
+        w.apply_articulation_link_impulse(link, Vec3::ZERO, Vec3::X, Vec3::ZERO)
+            .is_err(),
+        "single-tree save/restore must not resurrect quarantined articulation"
+    );
+
+    // 2. Explosion & PhysicsAreaSystem3d must succeed cleanly without partial errors on quarantined trees.
+    let blast = ExplosionDesc3d::new(Vec3::ZERO, 5.0, 0.0, 2.0);
+    w.explode(blast).unwrap();
+    assert!(w.body_velocity(active).unwrap().0.x < 0.0);
+
+    let mut areas = PhysicsAreaSystem3d::new();
+    let area = PhysicsAreaDesc3d {
+        shape: PhysicsAreaShape3d::Sphere { radius: 5.0 },
+        linear_force: Vec3::new(-5.0, 0.0, 0.0),
+        ..Default::default()
+    };
+    areas.add_area(area).unwrap();
+    areas.apply(&mut w, DT).unwrap();
+
+    // 3. SoftBodyController3d touching a quarantined articulation must not abort permanently.
+    #[cfg(feature = "softbody")]
+    {
+        use baryx::d3::BodyPose3d;
+        use baryx::softbody::{SoftBodyAsset3d, SoftBodyConfig3d, SoftBodyController3d};
+
+        let asset = SoftBodyAsset3d::try_new(
+            vec![Vec3::new(2.0, 0.4, 0.0), Vec3::new(2.1, 0.4, 0.0)],
+            vec![1.0, 1.0],
+            vec![0.1, 0.1],
+            vec![],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let mut soft = SoftBodyController3d::new(
+            asset,
+            BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+            SoftBodyConfig3d::default(),
+        )
+        .unwrap();
+        soft.step(&mut w, DT)
+            .expect("softbody touching quarantined articulation must not abort");
+    }
 }

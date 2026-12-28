@@ -930,3 +930,160 @@ fn axiom4_dirty_slot_cross_history_restore_and_error_atomicity() {
         );
     }
 }
+
+#[test]
+fn axiom5_y_forked_branch_rollback_and_cross_world_pool_boundedness() {
+    use baryx::d2::{Circle2d, QueryFilter2d, World2dSnapshot};
+    use baryx::foundation::bvh::Ray2d;
+
+    // 1. Y-forked 2D Disabled -> Sleeping branch restore with identical fixed_set_epoch:
+    //    restoring Branch B onto Branch A must publish B's BVH proxy and remove A's stale proxy.
+    let mut base = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
+    let circle = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap()));
+    let a = base
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(-5.0, 0.0)))
+        .unwrap();
+    let b = base
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(5.0, 0.0)))
+        .unwrap();
+    base.attach_shape(a, circle.clone()).unwrap();
+    base.attach_shape(b, circle).unwrap();
+    base.set_body_enabled(a, false).unwrap();
+    base.set_body_enabled(b, false).unwrap();
+
+    let mut snap_base = World2dSnapshot::default();
+    base.capture_snapshot(&mut snap_base);
+
+    let mut branch_a = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
+    let mut branch_b = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
+    branch_a.restore_snapshot(&snap_base).unwrap();
+    branch_b.restore_snapshot(&snap_base).unwrap();
+
+    branch_a.set_body_enabled(a, true).unwrap();
+    branch_a.set_body_sleeping(a, true).unwrap();
+    branch_b.set_body_enabled(b, true).unwrap();
+    branch_b.set_body_sleeping(b, true).unwrap();
+
+    let mut snap_b = World2dSnapshot::default();
+    branch_b.capture_snapshot(&mut snap_b);
+    branch_a.restore_snapshot(&snap_b).unwrap();
+
+    let ray_a = Ray2d {
+        origin: Vec2::new(-8.0, 0.0),
+        dir: Vec2::X,
+        max_t: 6.0,
+    };
+    let ray_b = Ray2d {
+        origin: Vec2::new(2.0, 0.0),
+        dir: Vec2::X,
+        max_t: 6.0,
+    };
+    assert!(
+        branch_a.cast_ray(ray_a, QueryFilter2d::ALL).is_none(),
+        "stale proxy for A survived Y-forked restore"
+    );
+    assert_eq!(
+        branch_a
+            .cast_ray(ray_b, QueryFilter2d::ALL)
+            .map(|h| h.body_id),
+        Some(b),
+        "live proxy for B missing after Y-forked restore"
+    );
+
+    // 2. Y-forked RagdollPool3d reverse-order slot activation + overwrite capture_state SSOT.
+    #[cfg(feature = "ragdoll")]
+    {
+        use baryx::d3::{BodyPose3d, Quat, World3d, World3dSnapshot};
+        use baryx::ragdoll::{RagdollAsset3d, RagdollMode, RagdollPool3d};
+
+        let mut rw = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+        let asset = RagdollAsset3d::humanoid_preset().unwrap();
+        let mut pool = RagdollPool3d::new(
+            &mut rw,
+            asset.clone(),
+            2,
+            BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+        )
+        .unwrap();
+        let n = asset.bones().len();
+        let bind = vec![BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY); n];
+        pool.activate(&mut rw, 0, RagdollMode::Dynamic, &bind, &bind, DT)
+            .unwrap();
+        pool.activate(&mut rw, 1, RagdollMode::Dynamic, &bind, &bind, DT)
+            .unwrap();
+        pool.detach_limb(&mut rw, 0, 1).unwrap();
+        pool.detach_limb(&mut rw, 1, 1).unwrap();
+
+        // Inherent capture_state must overwrite without growing buffer on repeated calls.
+        let mut s_world = World3dSnapshot::default();
+        let mut s_pool = Vec::new();
+        rw.capture_snapshot(&mut s_world);
+        pool.capture_state(&mut s_pool);
+        let len_once = s_pool.len();
+        pool.capture_state(&mut s_pool);
+        assert_eq!(
+            s_pool.len(),
+            len_once,
+            "inherent capture_state must overwrite"
+        );
+
+        // Branch A activates (0, 1).
+        pool.activate(&mut rw, 0, RagdollMode::Dynamic, &bind, &bind, DT)
+            .unwrap();
+        pool.activate(&mut rw, 1, RagdollMode::Dynamic, &bind, &bind, DT)
+            .unwrap();
+        let mut a_world = World3dSnapshot::default();
+        let mut a_pool = Vec::new();
+        rw.capture_snapshot(&mut a_world);
+        pool.capture_state(&mut a_pool);
+
+        // Restore S, then Branch B activates (1, 0) in reverse order.
+        rw.restore_snapshot(&s_world).unwrap();
+        pool.restore_with_world(&rw, &s_pool).unwrap();
+        pool.activate(&mut rw, 1, RagdollMode::Dynamic, &bind, &bind, DT)
+            .unwrap();
+        pool.activate(&mut rw, 0, RagdollMode::Dynamic, &bind, &bind, DT)
+            .unwrap();
+
+        // Cross-branch restore from B directly back to A must succeed cleanly.
+        rw.restore_snapshot(&a_world).unwrap();
+        pool.restore_with_world(&rw, &a_pool)
+            .expect("Y-forked ragdoll cross-branch restore must succeed");
+    }
+
+    // 3. 64-iteration cross-world A.capture -> B.restore -> A.step with articulated tree.
+    #[cfg(feature = "articulation")]
+    {
+        use baryx::d3::{
+            ArticulationTree, Base, LinkBody, Quat, Sphere3d, Transform3, World3d, World3dSnapshot,
+        };
+
+        let mut wa = World3d::new();
+        let mut wb = World3d::new();
+        let tree = ArticulationTree::new(
+            Base::Floating(LinkBody::from_diagonal(1.0, Vec3::ZERO, Vec3::ONE)),
+            Transform3 {
+                p: Vec3::Y * 3.0,
+                q: Quat::IDENTITY,
+            },
+        )
+        .unwrap();
+        let art = wa.create_articulation(tree).unwrap();
+        let link = wa.articulation_link(art, 0).unwrap();
+        wa.attach_articulation_shape(
+            link,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+        let mut snap = World3dSnapshot::default();
+        for _ in 0..64 {
+            wa.capture_snapshot(&mut snap);
+            wb.restore_snapshot(&snap).unwrap();
+            assert_eq!(
+                wa.state_digest(DigestMode::ExactInternal).unwrap(),
+                wb.state_digest(DigestMode::ExactInternal).unwrap()
+            );
+            wa.step(DT).unwrap();
+        }
+    }
+}

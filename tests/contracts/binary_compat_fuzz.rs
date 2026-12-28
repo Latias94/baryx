@@ -3030,24 +3030,57 @@ fn structure_aware_resigned_semantic_corruption_matrix() {
             PhysicsError::BinarySchema
         );
 
-        // Inject -0.0 into VERT section and re-sign BARYXMSH BLAKE3 header digest (bytes 16..48).
+        let resign_msh = |buf: &mut [u8]| {
+            let dir_count = u32::from_le_bytes(buf[48..52].try_into().unwrap()) as usize;
+            let payload_start = 52 + dir_count * 16;
+            let mut h = CanonicalHasher::new("BARYXMSH.v1");
+            for chunk in buf[payload_start + 12..].as_chunks::<4>().0 {
+                h.push_u32(u32::from_le_bytes(*chunk));
+            }
+            buf[16..48].copy_from_slice(&h.finalize());
+        };
+        let sec_offset = |buf: &[u8], tag: &[u8; 4]| -> usize {
+            let dir_count = u32::from_le_bytes(buf[48..52].try_into().unwrap()) as usize;
+            for i in 0..dir_count {
+                let off = 52 + i * 16;
+                if &buf[off..off + 4] == tag {
+                    return u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap()) as usize;
+                }
+            }
+            panic!("missing section {:?}", core::str::from_utf8(tag));
+        };
+
+        // Inject -0.0 into VERT section and re-sign BARYXMSH BLAKE3 header digest.
         let mut neg_zero = bytes.to_vec();
-        let vert_dir = neg_zero
-            .windows(4)
-            .position(|w| w == b"VERT")
-            .expect("VERT directory entry");
-        let vert_off =
-            u32::from_le_bytes(neg_zero[vert_dir + 4..vert_dir + 8].try_into().unwrap()) as usize;
+        let vert_off = sec_offset(&neg_zero, b"VERT");
         neg_zero[vert_off..vert_off + 4].copy_from_slice(&(-0.0_f32).to_bits().to_le_bytes());
-        let dir_count = u32::from_le_bytes(neg_zero[48..52].try_into().unwrap()) as usize;
-        let payload_start = 52 + dir_count * 16;
-        let mut h = CanonicalHasher::new("BARYXMSH.v1");
-        for chunk in neg_zero[payload_start + 12..].as_chunks::<4>().0 {
-            h.push_u32(u32::from_le_bytes(*chunk));
-        }
-        neg_zero[16..48].copy_from_slice(&h.finalize());
+        resign_msh(&mut neg_zero);
         assert_eq!(
             CookedMeshBlob::load_bytes(&neg_zero).unwrap_err(),
+            PhysicsError::BinaryMalformed
+        );
+
+        // Inject -0.0 into NODE root AABB min.x and re-sign.
+        let mut neg_node = bytes.to_vec();
+        let node_off = sec_offset(&neg_node, b"NODE");
+        neg_node[node_off..node_off + 4].copy_from_slice(&(-0.0_f32).to_bits().to_le_bytes());
+        resign_msh(&mut neg_node);
+        assert_eq!(
+            CookedMeshBlob::load_bytes(&neg_node).unwrap_err(),
+            PhysicsError::BinaryMalformed
+        );
+
+        // Spoof distant vertex 3's canon index in LEAF (pointing x=100 vertex to x=0 vertex 0) and re-sign.
+        let mut spoof_canon = bytes.to_vec();
+        let leaf_off = sec_offset(&spoof_canon, b"LEAF");
+        let packets_len =
+            u32::from_le_bytes(spoof_canon[leaf_off + 4..leaf_off + 8].try_into().unwrap())
+                as usize;
+        let canon3_off = leaf_off + 8 + packets_len * 16 + 3 * 4;
+        spoof_canon[canon3_off..canon3_off + 4].copy_from_slice(&0u32.to_le_bytes());
+        resign_msh(&mut spoof_canon);
+        assert_eq!(
+            CookedMeshBlob::load_bytes(&spoof_canon).unwrap_err(),
             PhysicsError::BinaryMalformed
         );
     }
